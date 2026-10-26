@@ -292,16 +292,19 @@ export function Segmented<V extends string>({
   options,
   className,
   size = 'md',
+  'aria-label': ariaLabel,
 }: {
   value: V
   onChange: (v: V) => void
   options: { value: V; label: React.ReactNode }[]
   className?: string
   size?: 'sm' | 'md'
+  'aria-label'?: string
 }) {
   return (
     <div
       role="radiogroup"
+      aria-label={ariaLabel}
       className={cn(
         'inline-flex shrink-0 items-center gap-0.5 rounded-full border border-border-light bg-fill-weak',
         size === 'sm' ? 'h-8 p-0.5' : 'h-10 p-[3px]',

@@ -1,17 +1,17 @@
 import * as React from 'react'
 import { createFileRoute, useBlocker } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ClipboardPaste, Copy, Eye, EyeOff, Info, KeyRound, Lock, Plus, Trash2, X } from 'lucide-react'
+import { Copy, Eye, EyeOff, Info, KeyRound, Lock, Plus, Trash2, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { Environment, Variable, VariableInput } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { secretInputProps, validVarKey } from '@/lib/form'
-import { parseDotenv } from '@/lib/dotenv'
 import { useLang, useT, errorText, relTime } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
-import { Mono } from '@/components/common'
+import { Mono, Segmented } from '@/components/common'
+import { RawVariables } from '@/components/variables-raw'
 import { ConfirmDialog } from '@/components/confirm'
 import { envLabel as envLabelOf } from '@/components/preview'
 import { Badge, Chip } from '@/components/ui/badge'
@@ -19,7 +19,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Field, Input, NativeSelect, Textarea } from '@/components/ui/input'
+import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch, Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 
@@ -51,8 +51,16 @@ function VariablesTab() {
   const [drafts, setDrafts] = React.useState<Draft[]>([])
   // Drafts belong to the environment they were typed in; a save always goes there.
   const [draftEnv, setDraftEnv] = React.useState(env.id)
-  const [bulkOpen, setBulkOpen] = React.useState(false)
   const [copyOpen, setCopyOpen] = React.useState(false)
+  // Developer mode: the variables as a .env document (components/variables-raw.tsx).
+  const [mode, setMode] = React.useState<'table' | 'raw'>('table')
+  const [rawDirty, setRawDirty] = React.useState(false)
+  const [leaveRaw, setLeaveRaw] = React.useState(false)
+  const switchMode = (m: 'table' | 'raw') => {
+    if (m === mode) return
+    if (m === 'table' && rawDirty) setLeaveRaw(true)
+    else setMode(m)
+  }
   // Value errors appear only after a save attempt; nobody needs "required" while still typing the key.
   const [attempted, setAttempted] = React.useState(false)
 
@@ -128,22 +136,30 @@ function VariablesTab() {
           title={t.variables.title}
           description={t.variables.subtitle}
           actions={
-            canWrite && (
-              <>
+            <>
+              <Segmented<'table' | 'raw'>
+                size="sm"
+                value={mode}
+                onChange={switchMode}
+                aria-label={t.variables.modeLabel}
+                options={[
+                  { value: 'table', label: t.variables.modeTable },
+                  { value: 'raw', label: t.variables.modeRaw },
+                ]}
+              />
+              {canWrite && (
                 <Button size="sm" onClick={() => setCopyOpen(true)} className={cn(env.kind !== 'preview' && 'hidden sm:inline-flex')}>
                   <Copy />
                   <span className="hidden sm:inline">{t.variables.copyFrom}</span>
                 </Button>
-                <Button size="sm" onClick={() => setBulkOpen(true)}>
-                  <ClipboardPaste />
-                  <span className="hidden sm:inline">{t.variables.bulk}</span>
-                </Button>
+              )}
+              {canWrite && mode === 'table' && (
                 <Button size="sm" variant="primary" onClick={() => setDrafts((d) => [...d, emptyDraft()])}>
                   <Plus />
                   {t.variables.add}
                 </Button>
-              </>
-            )
+              )}
+            </>
           }
         />
         {env.kind === 'preview' && (
@@ -152,6 +168,18 @@ function VariablesTab() {
           </div>
         )}
 
+        {mode === 'raw' ? (
+          vars.isPending ? (
+            <TableSkeleton rows={5} cols={1} />
+          ) : vars.isError ? (
+            <div className="p-4">
+              <Callout tone="danger">{errorText(t, vars.error)}</Callout>
+            </div>
+          ) : (
+            <RawVariables org={org} serviceId={svc.id} env={env} envs={envs} items={mine} canWrite={canWrite} onDirtyChange={setRawDirty} />
+          )
+        ) : (
+          <>
         {drafts.length > 0 && (
           <div className="mx-2 mt-3 rounded-lg border border-border-light bg-fill-weak p-3 sm:mx-5">
             <div className="flex flex-col gap-3">
@@ -208,13 +236,14 @@ function VariablesTab() {
         ) : (
           <VarTable org={org} env={env} items={mine} canWrite={canWrite} />
         )}
+          </>
+        )}
       </Card>
       <p className="flex items-center gap-1.5 px-1 font-desc text-xs text-description">
         <Info className="size-3.5 shrink-0" />
         {t.variables.pendingDeploy}
       </p>
 
-      <BulkDialog open={bulkOpen} onOpenChange={setBulkOpen} saving={save.isPending} onSave={(items) => save.mutate({ envId: env.id, items: items.map((i) => ({ ...i, service_id: svc.id })) }, { onSuccess: () => setBulkOpen(false) })} />
       <ConfirmDialog
         open={blocker.status === 'blocked'}
         onOpenChange={(o) => !o && blocker.reset?.()}
@@ -226,6 +255,19 @@ function VariablesTab() {
           setDrafts([])
           setAttempted(false)
           blocker.proceed?.()
+        }}
+      />
+      <ConfirmDialog
+        open={leaveRaw}
+        onOpenChange={setLeaveRaw}
+        title={t.variables.discardTitle}
+        body={t.variables.rawDiscardBody}
+        danger
+        confirmLabel={t.variables.discardConfirm}
+        onConfirm={() => {
+          setLeaveRaw(false)
+          setRawDirty(false)
+          setMode('table')
         }}
       />
       <CopyDialog org={org} env={env} envs={envs} open={copyOpen} onOpenChange={setCopyOpen} />
@@ -501,80 +543,6 @@ function ReplaceRow({ org, env, v, onDone }: { org: string; env: Environment; v:
         </Button>
       </div>
     </form>
-  )
-}
-
-function BulkDialog({
-  open,
-  onOpenChange,
-  onSave,
-  saving,
-}: {
-  open: boolean
-  onOpenChange: (v: boolean) => void
-  onSave: (items: { key: string; value: string; build_time: boolean }[]) => void
-  saving: boolean
-}) {
-  const t = useT()
-  const [text, setText] = React.useState('')
-  const [buildTime, setBuildTime] = React.useState(false)
-  React.useEffect(() => {
-    if (!open) setText('')
-  }, [open])
-  const parsed = React.useMemo(() => parseDotenv(text), [text])
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        title={t.variables.bulk}
-        description={t.variables.bulkHint}
-        footer={
-          <>
-            <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
-            <Button
-              variant="primary"
-              disabled={parsed.items.length === 0}
-              loading={saving}
-              onClick={() => onSave(parsed.items.map((i) => ({ ...i, build_time: buildTime })))}
-            >
-              {t.common.save}
-              {parsed.items.length > 0 && <span className="tabular-nums opacity-80">({parsed.items.length})</span>}
-            </Button>
-          </>
-        }
-      >
-        <div className="flex flex-col gap-3">
-          <Textarea
-            autoFocus
-            rows={9}
-            spellCheck={false}
-            placeholder={'DATABASE_URL=postgres://…\nREDIS_URL=redis://…\n# comment'}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            className="min-h-48 bg-fill-weak font-mono text-sm leading-relaxed"
-            aria-label={t.variables.bulk}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-desc text-description">
-              {text.trim() ? t.variables.bulkParsed(parsed.items.length) : ''}
-              {parsed.bad.length > 0 && <span className="ml-2 text-danger-fg">{t.variables.bulkInvalid(parsed.bad.join(', '))}</span>}
-            </span>
-            <label className="inline-flex items-center gap-1.5 text-subtitle">
-              <Switch checked={buildTime} onCheckedChange={setBuildTime} />
-              {t.variables.buildTime}
-            </label>
-          </div>
-          {parsed.items.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {parsed.items.map((i) => (
-                <Chip key={i.key} mono>
-                  {i.key}
-                </Chip>
-              ))}
-            </div>
-          )}
-        </div>
-      </DialogContent>
-    </Dialog>
   )
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { cleanArgs, commandPatch, sameArgs } from './command'
+import { argvPreview, cleanArgs, commandPatch, sameArgs, shellQuote } from './command'
 
 const shC = ['sh', '-c', 'npm run migrate && npm start']
 
@@ -24,5 +24,27 @@ describe('cleanArgs / sameArgs', () => {
   it('compares element-wise, undefined as empty', () => {
     expect(sameArgs(undefined, [])).toBe(true)
     expect(sameArgs(['a b'], ['a', 'b'])).toBe(false)
+  })
+})
+
+describe('argv preview', () => {
+  it('quotes only what a shell would split or expand', () => {
+    expect(shellQuote('npm')).toBe('npm')
+    expect(shellQuote('--port=3000')).toBe('--port=3000')
+    expect(shellQuote('npm run migrate && npm start')).toBe(`'npm run migrate && npm start'`)
+    expect(shellQuote(`it's`)).toBe(`'it'\\''s'`)
+    expect(shellQuote('$HOME')).toBe(`'$HOME'`)
+  })
+  it('one part per argument, empty rows dropped', () => {
+    expect(argvPreview([...shC, '', '--verbose'])).toEqual([
+      { text: 'sh', kind: 'program' },
+      { text: ' ', kind: 'space' },
+      { text: '-c', kind: 'flag' },
+      { text: ' ', kind: 'space' },
+      { text: `'npm run migrate && npm start'`, kind: 'quoted' },
+      { text: ' ', kind: 'space' },
+      { text: '--verbose', kind: 'flag' },
+    ])
+    expect(argvPreview([''])).toEqual([])
   })
 })

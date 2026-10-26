@@ -25,6 +25,11 @@ export function DialogContent({
     <D.Portal>
       <D.Overlay className="fixed inset-0 z-50 bg-overlay data-[state=open]:animate-fade-in" />
       <D.Content
+        // In a code editor that keeps Tab for indenting, the first Esc releases Tab (WCAG 2.1.2)
+        // instead of closing the dialog and dropping what was typed; the next Esc closes it.
+        onEscapeKeyDown={(e) => {
+          if (e.target instanceof HTMLElement && e.target.dataset.codeEditor === 'capture') e.preventDefault()
+        }}
         className={cn(
           'fixed inset-x-0 bottom-0 z-50 flex max-h-[92dvh] flex-col rounded-t-xl bg-surface shadow-modal outline-none ring-[0.5px] ring-border data-[state=open]:animate-pop-in',
           'sm:inset-auto sm:left-1/2 sm:top-[12vh] sm:max-h-[80vh] sm:w-[calc(100vw-2rem)] sm:max-w-[480px] sm:-translate-x-1/2 sm:rounded-lg',
