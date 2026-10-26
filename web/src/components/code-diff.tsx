@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { CatchBoundary } from '@tanstack/react-router'
 import { foldDiff, lineDiff } from '@/lib/config'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
@@ -27,19 +28,6 @@ function useMedia(query: string): boolean {
   )
 }
 
-class Fallback extends React.Component<{ fallback: React.ReactNode; children: React.ReactNode }, { failed: boolean }> {
-  state = { failed: false }
-  static getDerivedStateFromError() {
-    return { failed: true }
-  }
-  componentDidCatch(e: unknown) {
-    console.warn('diff view unavailable', e)
-  }
-  render() {
-    return this.state.failed ? this.props.fallback : this.props.children
-  }
-}
-
 export function CodeDiff({
   before,
   after,
@@ -61,11 +49,12 @@ export function CodeDiff({
       data-layout={wide ? 'split' : 'unified'}
       className={cn('max-h-[50vh] min-w-0 overflow-auto rounded-lg border border-border-light bg-[var(--hl-bg)] scrollbar-thin', className)}
     >
-      <Fallback fallback={plain}>
+      {/* If the diff chunk fails to load or render, the plain diff stays. */}
+      <CatchBoundary getResetKey={() => before + '\u0000' + after} errorComponent={() => plain} onCatch={(e) => console.warn('diff view unavailable', e)}>
         <React.Suspense fallback={plain}>
           <Impl before={before} after={after} language={language} layout={wide ? 'split' : 'unified'} />
         </React.Suspense>
-      </Fallback>
+      </CatchBoundary>
     </div>
   )
 }
