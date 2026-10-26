@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -57,6 +58,16 @@ type session struct {
 // jittered exponential backoff forever; it returns early only for configuration errors
 // (not enrolled, Docker unreachable at start, unusable directories).
 func Run(ctx context.Context, cfg Config, deps Deps) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	err := run(ctx, cfg, deps, func() { cancel(ErrRestart) })
+	if errors.Is(context.Cause(ctx), ErrRestart) {
+		return ErrRestart
+	}
+	return err
+}
+
+func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	explicitBackend := cfg.BackendIP != ""
 	cfg.defaults()
 	if cfg.PanelAddr == "" {
@@ -224,6 +235,10 @@ func Run(ctx context.Context, cfg Config, deps Deps) error {
 		envProxies: envProxies,
 		extPorts:   &externalPortGuard{},
 		config:     cfgSrv,
+	}
+	a.disp.updater = newSelfUpdater(cfg.Version, a.log, a.disp.caPEM, restart)
+	if deps.SelfUpdate != nil {
+		deps.SelfUpdate(a.disp.updater)
 	}
 	if edgeRun != nil && edgeRun.srv != nil {
 		a.disp.edge = edgeRun.srv
@@ -420,6 +435,8 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		Containers:             containers,
 		Edge:                   a.edge.status(),
 		Config:                 a.configStatus(),
+		Arch:                   runtime.GOARCH,
+		SelfUpdate:             a.disp.updater != nil,
 	}, nil
 }
 

@@ -52,6 +52,8 @@ type dispatcher struct {
 	extPorts *externalPortGuard // refuses external ports the node uses; nil: not checked
 
 	config ConfigServer // node-local project config; nil: SetConfig is refused
+
+	updater *selfUpdater // UpdateAgent (self-update); nil: refused
 }
 
 func (d *dispatcher) result(ctx context.Context, res *agentpb.CommandResult) {
@@ -417,6 +419,20 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(err, red)
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Backup{Backup: r}}
+
+	case *agentpb.PanelMessage_UpdateAgent:
+		if d.updater == nil {
+			return &agentpb.CommandResult{Error: "self-update is not available on this agent"}
+		}
+		restart, err := d.updater.apply(ctx, c.UpdateAgent)
+		if err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		if restart {
+			// The result is queued right after this returns; the restart waits a second for it.
+			d.updater.restartSoon()
+		}
+		return ok()
 
 	case *agentpb.PanelMessage_Mesh:
 		if d.meshNode != nil {

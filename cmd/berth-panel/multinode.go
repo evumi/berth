@@ -47,7 +47,7 @@ func (m *multiNodeFlags) register() {
 	flag.StringVar(&m.registryAddr, "registry-addr", "",
 		"registry address agents use, IP:PORT on the backend network (default: <control node mesh IP>:5000; required without a mesh)")
 	flag.StringVar(&m.agentBinaries, "agent-binaries", "",
-		"directory with berth-agent-linux-amd64 / -arm64 served at /downloads/ for install.sh")
+		"directory with berth-agent-linux-amd64 / -arm64 served at /downloads/ for install.sh and agent self-updates; upgrades install new agents there (default <data-dir>/agent-binaries)")
 	flag.DurationVar(&m.offlineGrace, "offline-grace", 2*time.Minute,
 		"redeploy services off a node that stays offline this long (negative: never)")
 	flag.BoolVar(&m.insecureHTTP, "insecure-http", false,

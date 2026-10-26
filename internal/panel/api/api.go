@@ -104,6 +104,8 @@ type Deps struct {
 	Credentials CredentialRevealer
 	// Config manages project config documents (config.go). Nil: those routes answer 503.
 	Config ConfigService
+	// Updates is the self-update manager (updates.go). Nil: those routes answer 503.
+	Updates Updates
 }
 
 type server struct {
@@ -188,6 +190,16 @@ func (s *server) routes() http.Handler {
 				r.Post("/join-tokens", s.createJoinToken)
 				r.Patch("/{node}", s.patchNode)
 				r.Delete("/{node}", s.deleteNode)
+			})
+			r.Route("/updates", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getUpdates)
+				r.Post("/check", s.checkUpdates)
+				r.Patch("/settings", s.patchUpdateSettings)
+				r.Put("/token", s.putUpdateToken)
+				r.Delete("/token", s.deleteUpdateToken)
+				r.Post("/upgrade", s.postUpgrade)
+				r.Post("/agents", s.postUpdateAgents)
 			})
 
 			r.Route("/orgs/{org}", func(r chi.Router) {

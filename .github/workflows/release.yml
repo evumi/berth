@@ -4,6 +4,10 @@
 #   3. npm    @evumi/berth-config at the tag's version, on npmjs.org and on GitHub Packages
 #
 # Secrets: NPM_TOKEN (npm automation token with publish rights on the @evumi scope).
+# MINISIGN_SECRET_KEY (optional; MINISIGN_PASSWORD if the key is encrypted): signs SHA256SUMS
+# into SHA256SUMS.minisig, which panels verify against the public key built into them before
+# they self-update (internal/panel/updates.ReleasePublicKey). Without it the release is
+# published unsigned with a warning: panels then install it only after an admin confirms.
 # GITHUB_TOKEN is provided by Actions.
 name: Release
 
@@ -111,6 +115,20 @@ jobs:
           cp out/berth-panel-linux-* out/berth-agent-linux-* dist/
           (cd dist && sha256sum * > SHA256SUMS)
           cat dist/SHA256SUMS
+      - name: Sign SHA256SUMS
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+            echo "::warning title=Unsigned release::MINISIGN_SECRET_KEY is not set, so SHA256SUMS is not signed. Panels install this release only after an admin confirms an unsigned version, and never automatically."
+            exit 0
+          fi
+          # Refuses a key whose public half is not the one built into the panel.
+          go run ./tools/release-sign -trusted-comment "berth ${TAG} SHA256SUMS" dist/SHA256SUMS
+          cat dist/SHA256SUMS.minisig
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
