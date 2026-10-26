@@ -186,8 +186,27 @@ func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 	}
 	h.s = newServer(d)
 	h.s.heartbeat = 50 * time.Millisecond
-	h.srv = httptest.NewServer(h.rec.wrap(h.s.routes()))
-	t.Cleanup(func() { h.srv.Close(); db.Close() })
+	// Hijacked (WebSocket) requests outlive srv.Close, and a terminal handler that is still ending
+	// its session writes to the store. Wait for every handler before closing the database, or the
+	// temp dir is removed while SQLite recreates its -wal file.
+	var inflight sync.WaitGroup
+	routes := h.rec.wrap(h.s.routes())
+	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inflight.Add(1)
+		defer inflight.Done()
+		routes.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		h.srv.Close()
+		done := make(chan struct{})
+		go func() { inflight.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Log("handlers still running 10s after the server closed")
+		}
+		db.Close()
+	})
 	return h
 }
 
