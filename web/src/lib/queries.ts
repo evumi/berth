@@ -37,8 +37,10 @@ export const qk = {
   cronJobs: (org: string, p: string, env: string) => ['org', org, 'project', p, 'cron', 'jobs', env] as const,
   cronRuns: (org: string, p: string, job: string, env: string) => ['org', org, 'project', p, 'cron', 'runs', job, env] as const,
   cronRun: (org: string, p: string, run: string) => ['org', org, 'project', p, 'cron', 'run', run] as const,
-  githubApp: (org?: string) => ['github', 'app', org ?? ''] as const,
+  githubApp: ['github', 'app'] as const,
+  githubAppSettings: ['platform', 'github-app'] as const,
   githubRepos: (org: string) => ['org', org, 'github', 'repos'] as const,
+  githubInstallations: (org: string) => ['org', org, 'github', 'installations'] as const,
   nodes: ['nodes'] as const,
   updates: ['updates'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
@@ -113,8 +115,10 @@ export const q = {
       retry: false,
       refetchInterval: (query) => (valkeyBusy(query.state.data) ? 2_000 : false),
     }),
-  githubApp: (org?: string) =>
-    queryOptions({ queryKey: qk.githubApp(org), queryFn: () => api.githubApp(org), staleTime: 5 * 60_000 }),
+  githubApp: () => queryOptions({ queryKey: qk.githubApp, queryFn: api.githubApp, staleTime: 60_000 }),
+  githubAppSettings: () => queryOptions({ queryKey: qk.githubAppSettings, queryFn: api.githubAppSettings }),
+  githubInstallations: (org: string) =>
+    queryOptions({ queryKey: qk.githubInstallations(org), queryFn: () => api.githubInstallations(org), staleTime: 60_000 }),
   // The API caches repositories for a minute; no point asking more often.
   githubRepos: (org: string) =>
     queryOptions({ queryKey: qk.githubRepos(org), queryFn: () => api.githubRepos(org), staleTime: 60_000, retry: false }),

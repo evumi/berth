@@ -64,7 +64,7 @@ berth-panel --data-dir /var/lib/berth/panel --base-domain apps.example.com \
 4. 证书签发后点「切换到 https://berth.example.com」。之后安装脚本、加入节点命令、预览登录跳转、GitHub 链接都用新地址；会话按域名区分，需要在新地址重新登录。节点连接的 gRPC 地址不变。安装脚本只通过 https 提供，所以用 IP 装的控制面要绑好域名后才能加入其他节点（本机第一个节点用 `bootstrap-join.env`）。
 5. 可选打开「只允许通过域名访问」：用 IP 或 http 访问会跳转到域名（`localhost` / `127.0.0.1` 除外，供 SSH 隧道救急）。
 
-配了 GitHub App 的话，切换后要到 GitHub 上把 App 的 Setup URL 和 Webhook URL 改成界面里给出的新地址。
+在界面里创建了 GitHub App 的话，切换后到「设置 → 平台 → GitHub App」点「更新 Webhook 地址」（通过 GitHub API 自动改），再按提示到 GitHub 的 App 设置里把 Setup URL 和 Callback URL 改成新地址（GitHub 没有改这两项的 API），改完点「我已在 GitHub 上更新」。
 域名填错把自己锁在外面时：停掉 panel，执行 `berth-panel --data-dir /var/lib/berth/panel --reset-panel-domain`，再启动，就回到 `--panel-url`（或 `--http` 地址）。
 
 也可以一开始就用 `--panel-url https://berth.example.com --http 127.0.0.1:7000` 启动（界面里绑定的域名优先，`--panel-url` 一直保留可用）。
@@ -112,7 +112,7 @@ curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example
 | 镜像仓库 | `--registry`、`--registry-addr` |
 | 多个入口节点 | `--http <控制节点内网 IP>:7000` |
 | 预览环境通配符证书 | `BERTH_CLOUDFLARE_TOKEN` |
-| GitHub App | `--github-app-id`、`--github-app-slug`、`--github-private-key`、`--github-webhook-secret-file` |
+| GitHub App | 不用参数：平台管理员在「设置 → 平台 → GitHub App」（或团队设置里没有 App 时的提示卡片）点「创建 GitHub App」，跳到 GitHub 确认后凭据自动加密保存，立即生效、不用重启。之后每个团队在「设置 → GitHub 连接」或新建服务时点「连接 GitHub」，选账号和仓库并确认 GitHub 身份即可。无界面安装也可以用参数指定已有的 App：`--github-app-id`、`--github-app-slug`、`--github-private-key`、`--github-webhook-secret-file`，再加 `--github-client-id` 和 `--github-client-secret-file`（或 `BERTH_GITHUB_CLIENT_SECRET`）开启连接时的 GitHub 身份验证；给了 `--github-app-id` 就以参数为准，界面只读。GitHub Enterprise 或本地模拟器用 `--github-api-url`、`--github-url` |
 | 邮件通知 | `--smtp-host`、`--smtp-user`、`--smtp-from`、`BERTH_SMTP_PASSWORD` |
 | 静态 git 克隆令牌（可选） | `BERTH_GIT_TOKEN` 或 `--git-token-file`，必须同时给 `--git-token-hosts`（逗号分隔，主机名精确匹配，含端口）和 `--git-token-orgs`（逗号分隔的组织 id）；只在仓库主机和组织都在名单里时才带上，否则匿名克隆。缺任一名单时令牌不生效。没走 GitHub App 的服务（包括 App 连接被移除的）也一样 |
 

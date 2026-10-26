@@ -30,7 +30,6 @@ const logsDown = flag('logs', 'up') === 'down'
 const enrollOff = flag('enroll', 'on') === 'off'
 // ?quota=full → deploys answer 429 like an org over its memory limit
 const quotaFull = flag('quota', 'ok') === 'full'
-const ghConnected = ghMode === 'connected'
 // ?admin=0 → the signed-in user is not a platform admin
 const platformAdmin = flag('admin', '1') !== '0'
 // ?role=member|viewer → the signed-in user has that role in org_harbor (default owner)
@@ -293,25 +292,159 @@ on('POST', '/orgs/:org/environments/:env/wake', (m) => {
 })
 
 // ---------- GitHub ----------
-on('GET', '/github/app', (_m, _b, url) => {
-  if (ghMode === 'off') return json(200, { configured: false, install_url: '' })
-  const org = url.searchParams.get('org')
-  // The real URL goes to github.com/apps/<app>/installations/new; GitHub then sends the browser
-  // to the panel's setup URL, which redirects back to settings. The mock skips the round trip.
+// States (persisted per tab, see flag()):
+//   ?gh=connected (default): app created from the UI, org_harbor has two installations
+//   ?gh=none: app created, nothing connected   ?gh=off: no app yet
+//   ?ghapp=flags: the app comes from startup flags (read only)   ?ghurl=moved: panel URL changed
+//   ?ghinst=stale: one installation is suspended and one gone on GitHub
+// GitHub itself is simulated by simulateGitHub(): the page "goes to GitHub" and comes back the
+// way the panel's redirect would send it.
+const ghFromFlags = flag('ghapp', 'ui') === 'flags'
+const ghMoved = flag('ghurl', 'same') === 'moved'
+// What GitHub has registered (moves with the address updates below).
+const ghReg = { webhook_url: '', setup_url: '', callback_url: '' }
+const ghStale = flag('ghinst', 'ok') === 'stale'
+flag('ghsim', 'ok') // read by simulateGitHub from sessionStorage
+let ghConfigured = ghMode !== 'off'
+// The panel URL the mock reports is the page's own origin, as on a panel opened at its address.
+const PANEL = typeof location === 'undefined' ? 'https://berth.example.com' : location.origin
+const ghURLs = (base: string) => ({
+  homepage: base,
+  webhook_url: `${base}/api/v1/github/webhook`,
+  setup_url: `${base}/api/v1/github/setup`,
+  callback_url: `${base}/api/v1/github/oauth/callback`,
+})
+const ghPerms = { contents: 'read', metadata: 'read', pull_requests: 'write', statuses: 'write' }
+function ghStatus() {
+  const base = ghMoved ? 'https://panel.harbor.dev' : PANEL
+  const s: Record<string, unknown> = {
+    configured: ghConfigured,
+    source: ghFromFlags ? 'flags' : ghConfigured ? 'ui' : 'none',
+    public: false,
+    oauth: ghConfigured && !ghFromFlags,
+    permissions: ghPerms,
+    events: ['pull_request', 'push'],
+    urls: ghURLs(base),
+    needs_url_update: false,
+    panel_url: base,
+    public_https: true,
+    default_name: 'berth-berth-example-com',
+    web_url: 'https://github.com',
+  }
+  if (ghConfigured) {
+    Object.assign(s, { app_id: 104233, slug: 'berth-harbor', html_url: 'https://github.com/apps/berth-harbor' })
+    if (!ghFromFlags)
+      Object.assign(s, {
+        name: 'berth-harbor',
+        owner: 'harbor',
+        owner_type: 'Organization',
+        settings_url: 'https://github.com/organizations/harbor/settings/apps/berth-harbor',
+        created_at: '2026-10-20T09:12:00Z',
+        registered: { ...ghURLs(PANEL), ...Object.fromEntries(Object.entries(ghReg).filter(([, v]) => v)) },
+      })
+    const reg = s.registered as Record<string, string> | undefined
+    const urls = s.urls as Record<string, string>
+    if (reg) s.needs_url_update = reg.webhook_url !== urls.webhook_url || reg.setup_url !== urls.setup_url || reg.callback_url !== urls.callback_url
+  }
+  return s
+}
+type MockInst = { installation_id: number; account_login: string; account_type: string; repository_selection: string; status: string; manage_url: string; connected_at: string }
+const ghInstalls: MockInst[] =
+  ghMode === 'connected'
+    ? [
+        { installation_id: 51, account_login: 'harbor', account_type: 'Organization', repository_selection: 'selected', status: ghStale ? 'suspended' : 'active', manage_url: 'https://github.com/organizations/harbor/settings/installations/51', connected_at: '2026-10-20T09:20:00Z' },
+        { installation_id: 52, account_login: 'linxz', account_type: 'User', repository_selection: 'all', status: 'active', manage_url: 'https://github.com/settings/installations/52', connected_at: '2026-10-21T02:40:00Z' },
+        ...(ghStale ? [{ installation_id: 53, account_login: 'old-team', account_type: '', repository_selection: '', status: 'missing', manage_url: '', connected_at: '2026-09-01T08:00:00Z' }] : []),
+      ]
+    : []
+const ghUnavailable = () => err(503, 'unavailable', 'the GitHub App is not available')
+const ghAdmin = () => (platformAdmin ? null : err(403, 'forbidden', 'platform admin only'))
+on('GET', '/github/app', () =>
+  json(200, {
+    configured: ghConfigured,
+    slug: ghConfigured ? 'berth-harbor' : '',
+    html_url: ghConfigured ? 'https://github.com/apps/berth-harbor' : '',
+    source: ghFromFlags ? 'flags' : ghConfigured ? 'ui' : 'none',
+    oauth: ghConfigured,
+    platform_admin: platformAdmin,
+    can_create: platformAdmin && !ghConfigured && !ghFromFlags,
+  }),
+)
+on('GET', '/platform/github-app', () => ghAdmin() ?? json(200, ghStatus()))
+on('POST', '/platform/github-app/manifest', (_m, b) => {
+  const denied = ghAdmin()
+  if (denied) return denied
+  if (ghConfigured || ghFromFlags) return err(409, 'conflict', 'a GitHub App is already configured; disconnect it first')
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,33}$/.test(b?.name ?? '')) return err(422, 'invalid', '1–34 characters: letters, digits, spaces, ".", "_" or "-"', 'name')
+  if (b.owner === 'organization' && !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(b.organization ?? ''))
+    return err(422, 'invalid', 'a GitHub organization name', 'organization')
+  const action = b.owner === 'organization' ? `https://github.com/organizations/${b.organization}/settings/apps/new` : 'https://github.com/settings/apps/new'
   return json(200, {
-    configured: true,
-    install_url: org ? `/o/${org}/settings?github=connected&gh=connected` : 'https://github.com/apps/berth-dev/installations/new',
+    action_url: `${action}?state=mock`,
+    manifest: { name: b.name, url: PANEL, public: !!b.public },
+    state: 'mock',
+    form_url: `/api/v1/github/manifest/form?state=mock&org=${encodeURIComponent(b.org ?? 'org_harbor')}`,
   })
 })
+on('POST', '/platform/github-app/urls', (_m, b) => {
+  const denied = ghAdmin()
+  if (denied) return denied
+  if (!ghConfigured) return ghUnavailable()
+  const urls = ghStatus().urls as ReturnType<typeof ghURLs>
+  ghReg.webhook_url = urls.webhook_url
+  if (b?.confirm_manual) Object.assign(ghReg, { setup_url: urls.setup_url, callback_url: urls.callback_url })
+  return json(200, ghStatus())
+})
+on('DELETE', '/platform/github-app', () => {
+  const denied = ghAdmin()
+  if (denied) return denied
+  if (ghFromFlags) return err(409, 'conflict', 'the GitHub App is configured by startup flags; change it there')
+  sessionStorage.setItem('berth_mock_gh', 'off')
+  ghConfigured = false
+  return json(204, undefined)
+})
+on('GET', '/orgs/:org/github/installations', (m) => (ghConfigured ? list(m[1] === 'org_harbor' ? ghInstalls : []) : ghUnavailable()))
+on('DELETE', '/orgs/:org/github/installations/:id', (m) => {
+  if (!ghConfigured) return ghUnavailable()
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'owner role required')
+  const i = ghInstalls.findIndex((x) => m[1] === 'org_harbor' && x.installation_id === Number(m[2]))
+  if (i < 0) return err(404, 'not_found', 'installation not found')
+  ghInstalls.splice(i, 1)
+  if (ghInstalls.length === 0) sessionStorage.setItem('berth_mock_gh', 'none')
+  return json(204, undefined)
+})
 on('GET', '/orgs/:org/github/repos', (m) => {
-  if (ghMode === 'off') return err(503, 'unavailable', 'the GitHub App is not configured')
-  return list(m[1] === 'org_harbor' && ghConnected ? F.githubRepos : [])
+  if (!ghConfigured) return ghUnavailable()
+  const live = new Set(ghInstalls.filter((i) => i.status === 'active').map((i) => i.installation_id))
+  return list(m[1] === 'org_harbor' ? F.githubRepos.filter((r) => live.has(r.installation_id)) : [])
 })
-on('POST', '/orgs/:org/github/installations', (m, b) => {
-  if (ghMode === 'off') return err(503, 'unavailable', 'the GitHub App is not configured')
-  if (!b?.state) return err(422, 'invalid', 'state is required', 'state')
-  return json(201, { id: rid('ghi'), org_id: m[1], installation_id: b.installation_id, account_login: 'harbor', created_at: new Date().toISOString() })
+on('POST', '/orgs/:org/github/connect', (m, b) => {
+  if (!ghConfigured) return ghUnavailable()
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'member role required')
+  const ret = typeof b?.return_to === 'string' && b.return_to.startsWith(`/o/${m[1]}/`) ? b.return_to : `/o/${m[1]}/settings`
+  return json(200, { url: `https://github.com/apps/berth-harbor/installations/new?state=mock&return=${encodeURIComponent(ret)}` })
 })
+
+/**
+ * Plays GitHub for the mock: given where the page would go, returns where GitHub (and then the
+ * panel's redirect) would send the browser back, after updating the persisted mock state.
+ * ?ghsim=deny makes the next connect come back as "the GitHub user cannot access it".
+ */
+export function simulateGitHub(url: string): string | null {
+  const u = new URL(url, location.origin)
+  if (u.pathname === '/api/v1/github/manifest/form') {
+    sessionStorage.setItem('berth_mock_gh', 'none')
+    sessionStorage.setItem('berth_mock_ghapp', 'ui')
+    return `/o/${u.searchParams.get('org') ?? 'org_harbor'}/settings/platform?github_app=created`
+  }
+  if (u.pathname.endsWith('/installations/new')) {
+    const ret = u.searchParams.get('return') ?? '/o/org_harbor/settings'
+    if (sessionStorage.getItem('berth_mock_ghsim') === 'deny') return `${ret}?github=error&reason=not_accessible`
+    sessionStorage.setItem('berth_mock_gh', 'connected')
+    return `${ret}?github=connected`
+  }
+  return null
+}
 
 // ---------- services ----------
 function latest(svc: string, env: string) {
@@ -361,7 +494,7 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
   if (!b.name || !/^[a-z][a-z0-9-]*$/.test(b.name)) return err(422, 'invalid', 'name must be lowercase letters, digits, dashes', 'name')
   if (F.services.some((s) => s.project_id === m[2] && s.slug === b.name)) return err(409, 'conflict', `service "${b.name}" already exists`, 'name')
   if (b.source?.github_repo_id) {
-    const r = ghConnected ? F.githubRepos.find((x) => x.id === b.source.github_repo_id) : undefined
+    const r = ghInstalls.length > 0 ? F.githubRepos.find((x) => x.id === b.source.github_repo_id) : undefined
     if (!r) return err(422, 'invalid', "this repository is not available to the org's GitHub App installations", 'source.github_repo_id')
     b.source = { ...b.source, repo_url: r.clone_url, branch: b.source.branch || r.default_branch }
   }

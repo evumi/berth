@@ -634,7 +634,72 @@ export interface ChannelInput {
 // GitHub App (docs/API.md "GitHub").
 export interface GitHubApp {
   configured: boolean
-  install_url: string
+  slug: string
+  html_url: string
+  /** ui: created from the UI; flags: given by startup flags; none: no app. */
+  source: 'ui' | 'flags' | 'none'
+  oauth: boolean
+  platform_admin: boolean
+  /** The caller may create the app now (platform admin, no app yet). */
+  can_create: boolean
+}
+
+export interface GitHubAppURLs {
+  homepage: string
+  webhook_url: string
+  setup_url: string
+  callback_url: string
+  redirect_url?: string
+}
+
+/** GET /platform/github-app. Never holds a secret. */
+export interface GitHubAppStatus {
+  configured: boolean
+  source: 'ui' | 'flags' | 'none'
+  app_id?: number
+  slug?: string
+  name?: string
+  owner?: string
+  owner_type?: 'User' | 'Organization' | string
+  public: boolean
+  html_url?: string
+  settings_url?: string
+  created_at?: string
+  oauth: boolean
+  permissions: Record<string, string>
+  events: string[]
+  urls: GitHubAppURLs
+  registered?: GitHubAppURLs
+  needs_url_update: boolean
+  panel_url: string
+  public_https: boolean
+  default_name: string
+  web_url: string
+}
+
+export interface GitHubManifestInput {
+  owner: 'user' | 'organization'
+  organization?: string
+  name: string
+  public: boolean
+  org?: string
+}
+
+export interface GitHubManifestStart {
+  action_url: string
+  manifest: unknown
+  state: string
+  form_url: string
+}
+
+export interface GitHubInstallationView {
+  installation_id: number
+  account_login: string
+  account_type: 'User' | 'Organization' | ''
+  repository_selection: 'all' | 'selected' | ''
+  status: 'active' | 'suspended' | 'missing' | 'unknown'
+  manage_url: string
+  connected_at: string
 }
 
 export interface GitHubRepo {
@@ -816,7 +881,7 @@ export interface PanelDomainState {
   /** The active domain's certificate while it differs from `domain`. */
   active_cert?: PanelCert
   /** Only with a GitHub App: the values to set on GitHub. */
-  github?: { setup_url: string; webhook_url: string }
+  github?: { setup_url: string; webhook_url: string; callback_url?: string }
   /** Agents keep dialing this; a switch never changes it. */
   grpc_address: string
   updated_at?: string

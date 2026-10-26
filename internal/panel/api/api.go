@@ -83,6 +83,9 @@ type Deps struct {
 	GitHub        GitHubApp
 	GitHubWebhook http.Handler
 	Previews      Previews
+	// GitHubSettings creates and manages the GitHub App from the UI (platform admins). Nil:
+	// those routes answer 503.
+	GitHubSettings GitHubSettings
 	// P2: compose, templates, databases, backups, notifications (p2.go).
 	P2 P2Deps
 	// RegistryAddr is the panel registry's host:port ("" or nil: no registry). User images
@@ -188,6 +191,12 @@ func (s *server) routes() http.Handler {
 		r.Post("/setup", s.postSetup)
 		r.Post("/auth/login", s.login)
 		r.Post("/github/webhook", s.githubWebhook) // public; HMAC-verified
+		// Browser redirects back from GitHub (GET, so no CSRF header): each needs the session
+		// its single-use state is bound to, and sends a browser without one to the sign-in page.
+		r.Get("/github/setup", s.githubSetup)
+		r.Get("/github/oauth/callback", s.githubOAuthCallback)
+		r.Get("/github/manifest/form", s.githubManifestForm)
+		r.Get("/github/manifest/callback", s.githubManifestCallback)
 
 		r.Group(func(r chi.Router) {
 			r.Use(m.RequireUser, m.RequireCSRF)
@@ -195,8 +204,15 @@ func (s *server) routes() http.Handler {
 			r.Get("/me", s.me)
 			r.Post("/orgs", s.createOrg)
 			r.Get("/github/app", s.githubApp)
-			r.Get("/github/setup", s.githubSetup)
 			r.Get("/templates", s.listTemplates)
+
+			r.Route("/platform/github-app", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getGitHubAppSettings)
+				r.Post("/manifest", s.startGitHubManifest)
+				r.Post("/urls", s.updateGitHubAppURLs)
+				r.Delete("/", s.deleteGitHubApp)
+			})
 
 			r.Route("/nodes", func(r chi.Router) {
 				r.Use(s.requireAdmin)
@@ -278,7 +294,9 @@ func (s *server) routes() http.Handler {
 				r.Get("/deployments/{deployment}/build-log", s.buildLog)
 				r.Get("/deployments/{deployment}/stream", s.streamDeployment)
 
-				r.With(member).Post("/github/installations", s.connectInstallation)
+				r.With(member).Post("/github/connect", s.connectGitHub)
+				r.Get("/github/installations", s.listInstallations)
+				r.With(owner).Delete("/github/installations/{installation}", s.unlinkInstallation)
 				r.Get("/github/repos", s.githubRepos)
 				r.With(owner).Put("/backup-target", s.putBackupTarget)
 				r.Get("/notifications", s.getNotifications)

@@ -166,7 +166,7 @@ func newWorld(t *testing.T) *world {
 	w := &world{t: t, ctx: ctx, db: db, box: box, gh: githubtest.New(t), orch: &fakeOrch{}, hb: &fakeHB{counts: map[string]int64{}},
 		clk: &clock{t: time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)}, whSec: secret, quota: &fakeQuota{}}
 	w.app = github.New(github.Config{AppID: w.gh.AppID, Slug: "berth", PrivateKey: w.gh.Key, WebhookSecret: secret,
-		StateKey: []byte("0123456789abcdef0123456789abcdef"), APIURL: w.gh.URL, PanelURL: "https://panel.example.com",
+		APIURL: w.gh.URL, PanelURL: "https://panel.example.com",
 		Now: w.clk.Now, Sleep: func(context.Context, time.Duration) error { return nil }})
 	w.fb = github.NewFeedback(w.app, db, nil)
 	w.m = previews.New(previews.Config{BaseDomain: "example.com", Now: w.clk.Now,

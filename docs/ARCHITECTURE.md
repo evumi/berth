@@ -496,8 +496,10 @@ reuse; there is no VACUUM.
   tunnel), nor ACME challenges, `/api/v1/github/webhook`, `/v1/config` and the gate. HSTS
   (`max-age=31536000`, no `includeSubDomains`) only on https requests for the domain while
   it is on. `berth-panel --reset-panel-domain` (panel stopped) deletes the setting when a
-  wrong value locks the admin out. The GitHub App's Setup and Webhook URLs live on GitHub;
-  the UI shows the new values to paste there.
+  wrong value locks the admin out. After a switch the GitHub App's webhook URL is updated
+  through GitHub's API (`PATCH /app/hook/config`, "Update webhook address" in the GitHub App
+  section); its Setup and Callback URLs have no API, so the UI shows the new values to paste on
+  GitHub and records when the admin confirms.
 - Hostnames without a custom domain: `<service>-<env>.<org>.<base domain>` if a base domain is
   configured, else `<service>-<env>-<org>.<ip>.sslip.io`.
 - Preview hostnames: `<service>-<env name>.<org slug>.preview.<base domain>` (env name
@@ -544,6 +546,36 @@ reuse; there is no VACUUM.
 - **P1**: multi-node (enrollment, Headscale mesh, scheduler placement, registry, cross-node load
   balancing, offline-node failover; §10), GitHub App (webhooks, installation tokens, PR previews, fork approval, PR
   comments), rolling + canary, preview wildcard certs, preview sleep/wake.
+  **GitHub App setup (`internal/panel/github`, manifest.go, install.go, oauth.go, states.go).**
+  No flags needed: a platform admin creates the app from the UI with GitHub's App Manifest flow
+  (the panel serves a page that posts the manifest to `github.com/settings/apps/new` or
+  `/organizations/<org>/settings/apps/new`; GitHub redirects back with a code the panel converts
+  through `POST /app-manifests/{code}/conversions`). The app id, slug, OAuth client and owner are
+  stored in `system_settings` (`github_app`), the private key, webhook secret and client secret
+  sealed with the master key (`secrets.Box.SealCertKey`, AAD `system:github-app|<field>`), and
+  swapped into the running `github.App` (`SetCredentials`, an atomic pointer that also drops the
+  token, repository and installation caches): webhooks, clone tokens and feedback use the new
+  app at once, no restart. Removing it swaps in "no app". Flags (`--github-app-id`, key, webhook
+  secret, optional `--github-client-id`/secret) win when `--github-app-id` is set, so headless
+  installs stay deterministic; the UI shows them read only. `--github-api-url` and
+  `--github-url` point the panel at GitHub Enterprise or an emulator. Requested permissions:
+  contents read, metadata read, pull_requests write (the preview comment via the issue comments
+  API), statuses write; events push and pull_request (installation events come to every app).
+  Orgs connect accounts with the install flow: install page → Setup URL → GitHub user
+  authorization → OAuth callback, where the installation is bound only if it appears in that
+  user's `GET /user/installations` (the user token is used once and revoked, never stored), it
+  belongs to this app, and no other org holds it (`github_installations.installation_id` is
+  unique; another org gets the same "cannot connect" whoever holds it). Each round trip has its
+  own state: 256 random bits in memory, bound to the user, the session cookie and the flow,
+  single use, 30 min (authorize 10 min); redirect targets are panel paths of the org only. An
+  org may hold several installations (personal account and organizations); unlinking one keeps
+  it installed on GitHub and disconnects the org's services of its repositories. Installations
+  GitHub no longer knows (uninstalled, or of a replaced app) show as "missing" and are skipped
+  when listing repositories. Tests run against `githubtest`, a fake that also plays GitHub's
+  browser pages (the devserver serves it under `/__github` with `--fake-github`, used by
+  `pnpm e2e:real`); `emulate_test.go` (tag `emulate`) checks the app JWT, token scoping and signed
+  webhook delivery against vercel-labs/emulate, which lacks the manifest, user-installation and
+  repository-listing endpoints.
   Webhook replay protection: a delivery is claimed (`github_deliveries`, 24 h) by its id and by
   the SHA-256 of the signed body, marked done after processing and forgotten when processing
   fails (GitHub's redelivery then runs it again; a claim left `processing` by a restart expires

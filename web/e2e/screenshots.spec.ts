@@ -299,13 +299,13 @@ for (const [vp, size] of Object.entries(viewports)) {
         if (!darkOnly) {
           // The panel's setup redirect lands here with the outcome.
           await page.goto(`${ORG}/settings?github=error&reason=invalid`)
-          await expect(card.getByText('安装链接已过期', { exact: false })).toBeVisible()
+          await expect(card.getByText('这次连接的链接已失效', { exact: false })).toBeVisible()
           await expect(page).toHaveURL(/\/settings$/)
           // One toast and the callout, not a toast per mount.
           await expect(page.getByText('GitHub 没有连接成功')).toHaveCount(2)
           await shot(page, n('16b-github-return-error'))
           await page.goto(`${ORG}/settings?gh=off`)
-          await expect(card.getByText('这台面板还没有配置 GitHub App')).toBeVisible()
+          await expect(card.getByText('先创建 GitHub App')).toBeVisible()
           await shot(page, n('16c-github-not-configured'))
         }
       })
@@ -339,7 +339,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         // GitHub App configured but nothing installed yet: the public URL path, with a nudge.
         await page.goto(`${ORG}/projects/prj_shop/new?gh=none`)
         await page.getByLabel('仓库地址').fill('https://github.com/harbor/shop-admin')
-        await expect(page.getByText('连接 GitHub 后可以直接选仓库', { exact: false })).toBeVisible()
+        await expect(page.getByTestId('wizard-github-gate').getByTestId('github-connect')).toBeVisible()
         await shot(page, n('04-wizard-1-source'))
         await page.getByRole('button', { name: '下一步' }).click()
         await page.getByLabel(/自己的域名/).fill('admin.harbor.dev')
