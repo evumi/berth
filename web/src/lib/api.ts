@@ -2,6 +2,11 @@
 import type {
   AuditEntry,
   BerthNode,
+  CapabilityName,
+  KvInput,
+  KvItem,
+  KvValue,
+  ProjectCapabilities,
   CheckHint,
   ConfigDocument,
   ConfigToken,
@@ -79,6 +84,8 @@ export type ErrorCode =
   | 'not_implemented'
   | 'internal'
   | 'github_error'
+  | 'confirm_required'
+  | 'capability_disabled'
   | 'network'
 
 const KNOWN_CODES = new Set<string>([
@@ -94,6 +101,8 @@ const KNOWN_CODES = new Set<string>([
   'not_implemented',
   'internal',
   'github_error',
+  'confirm_required',
+  'capability_disabled',
 ])
 
 /** Error envelope: {"error": {"code", "message", "field?"}}. */
@@ -290,6 +299,23 @@ export const api = {
   revokeShareLink: (org: string, link: string) => request<void>(`${o(org)}/share-links/${id(link)}`, { method: 'DELETE' }),
   deleteProject: (org: string, project: string) =>
     request<void>(`${o(org)}/projects/${id(project)}`, { method: 'DELETE' }),
+  // Capabilities (cron, KV, queues, alarms) and the project's Valkey behind KV/queues/alarms.
+  capabilities: (org: string, project: string) =>
+    request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities`),
+  /** Disabling the last Valkey-backed capability deletes the instance: `confirm` must be the project name. */
+  setCapability: (org: string, project: string, name: CapabilityName, enabled: boolean, confirm?: string) =>
+    request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities/${id(name)}`, {
+      method: 'PUT',
+      body: enabled || confirm === undefined ? { enabled } : { enabled, confirm },
+    }),
+  kvKeys: (org: string, project: string, env: string, opts: { prefix?: string; cursor?: string; limit?: number }) =>
+    list<KvItem>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv`, opts),
+  kvGet: (org: string, project: string, env: string, key: string) =>
+    request<KvValue>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`),
+  kvPut: (org: string, project: string, env: string, key: string, body: KvInput) =>
+    request<unknown>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'PUT', body }),
+  kvDelete: (org: string, project: string, env: string, key: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'DELETE' }),
   environments: (org: string, project: string) =>
     list<Environment>(`${o(org)}/projects/${id(project)}/environments`),
   /** `head_sha` pins the commit the member reviewed; a newer push answers 409. */

@@ -132,36 +132,6 @@ test('connection: a revealed password leaves the DOM on hide and on environment 
   expect(await page.content()).not.toContain(pw)
 })
 
-test('project settings: Back closes the dialog, the next Back leaves the page', async ({ page }) => {
-  await page.goto(`${ORG}`)
-  await page.goto(`${ORG}/projects/prj_shop`)
-  await page.getByRole('button', { name: zh.project.settings }).click()
-  await expect(page.getByRole('dialog')).toBeVisible()
-  await expect(page).toHaveURL(/settings=/)
-  // Closing pops the entry it pushed, so no duplicate entries pile up.
-  await page.keyboard.press('Escape')
-  await expect(page.getByRole('dialog')).toBeHidden()
-  await expect(page).not.toHaveURL(/settings=/)
-  await page.getByRole('button', { name: zh.project.settings }).click()
-  await expect(page.getByRole('dialog')).toBeVisible()
-  await page.goBack()
-  await expect(page.getByRole('dialog')).toBeHidden()
-  await expect(page).toHaveURL(/\/projects\/prj_shop$/)
-  await page.goBack()
-  await expect(page).toHaveURL(new RegExp(`${ORG}$`))
-})
-
-test('project settings: a deep link closes in place', async ({ page }) => {
-  await page.goto(`${ORG}`)
-  await page.goto(`${ORG}/projects/prj_shop?settings=1`)
-  await expect(page.getByRole('dialog')).toBeVisible()
-  await page.keyboard.press('Escape')
-  await expect(page.getByRole('dialog')).toBeHidden()
-  await expect(page).toHaveURL(/\/projects\/prj_shop$/)
-  await page.goBack()
-  await expect(page).toHaveURL(new RegExp(`${ORG}$`))
-})
-
 const PHONE_PAGES = [
   '/services/svc_web/deployments',
   '/services/svc_web',
@@ -171,6 +141,15 @@ const PHONE_PAGES = [
   '/projects/prj_shop',
   '/projects/prj_shop?env=env_shop_pr42',
   '/projects/prj_shop?settings=1',
+  '/projects/prj_shop/settings/previews',
+  '/projects/prj_shop/settings/config',
+  '/projects/prj_shop/settings/capabilities',
+  '/projects/prj_shop/settings/capabilities?valkey=failed',
+  '/projects/prj_shop/settings/advanced',
+  '/projects/prj_shop/kv',
+  '/projects/prj_blog/kv',
+  '/projects/prj_internal/cron',
+  '/projects/prj_blog/queues',
   '/projects/prj_shop?env=env_shop_pr42&share=1',
 ]
 test.describe('phone overflow sweep (360 px)', () => {

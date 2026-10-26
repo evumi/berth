@@ -839,3 +839,48 @@ export interface PanelDnsCheck {
   expected: { ip: string; node: string }[]
   message: string
 }
+
+// ---------- Project capabilities (cron, KV, queues, alarms) ----------
+
+export type CapabilityName = 'cron' | 'kv' | 'queues' | 'alarms'
+/** Capabilities that live in the project's one Valkey instance. */
+export const VALKEY_CAPABILITIES: readonly CapabilityName[] = ['kv', 'queues', 'alarms']
+
+export type ValkeyStatus = 'none' | 'provisioning' | 'ready' | 'failed' | 'deleting'
+
+export interface ProjectValkey {
+  status: ValkeyStatus
+  /** Why provisioning failed; '' otherwise. */
+  error?: string
+  memory_limit_mb: number
+  used_bytes: number
+  node_id?: string
+  updated_at?: string
+}
+
+export type ProjectCapabilities = Record<CapabilityName, { enabled: boolean }> & { valkey: ProjectValkey }
+
+export type KvEncoding = 'utf8' | 'base64'
+
+export interface KvItem {
+  key: string
+  /** Valkey type: string, hash, list, set, zset, stream. */
+  type: string
+  size: number
+  /** Seconds until the key expires; absent, 0 or negative: it does not expire. */
+  ttl_seconds?: number | null
+}
+
+export interface KvValue {
+  key: string
+  value: string
+  encoding: KvEncoding
+  ttl_seconds?: number | null
+}
+
+export interface KvInput {
+  value: string
+  encoding: KvEncoding
+  /** 0: no expiry. */
+  ttl_seconds: number
+}

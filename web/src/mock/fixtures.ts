@@ -1004,3 +1004,75 @@ export const updateStatus: UpdateStatus = {
     { id: 'node_sg1', name: 'singapore-1', ingress: true, status: 'offline', version: 'v0.4.0', update: 'offline' },
   ],
 }
+
+// ---------- capabilities and KV ----------
+
+export interface CapState {
+  cron: boolean
+  kv: boolean
+  queues: boolean
+  alarms: boolean
+  valkey: {
+    status: 'none' | 'provisioning' | 'ready' | 'failed' | 'deleting'
+    error: string
+    memory_limit_mb: number
+    used_bytes: number
+    node_id: string
+    updated_at: string
+  }
+  /** When a provisioning/deleting instance settles (ms since epoch). */
+  settleAt?: number
+}
+
+const noValkey = (): CapState['valkey'] => ({ status: 'none', error: '', memory_limit_mb: 64, used_bytes: 0, node_id: '', updated_at: ago(60 * 24 * 25) })
+
+// prj_shop: KV on with a running instance; prj_blog: nothing; prj_internal: cron only.
+export const capabilities: Record<string, CapState> = {
+  prj_shop: {
+    cron: false,
+    kv: true,
+    queues: false,
+    alarms: false,
+    valkey: { status: 'ready', error: '', memory_limit_mb: 64, used_bytes: 3_712_448, node_id: 'node_tokyo1', updated_at: ago(60 * 24 * 3) },
+  },
+  prj_blog: { cron: false, kv: false, queues: false, alarms: false, valkey: noValkey() },
+  prj_internal: { cron: true, kv: false, queues: false, alarms: false, valkey: noValkey() },
+}
+export const capsOf = (project: string): CapState =>
+  (capabilities[project] ??= { cron: false, kv: false, queues: false, alarms: false, valkey: noValkey() })
+
+export interface KvEntry {
+  type: string
+  /** utf8 text, or base64 when `binary`. */
+  value: string
+  binary?: boolean
+  size?: number
+  expiresAt?: number
+}
+
+const kvSeed = (): Map<string, KvEntry> => {
+  const m = new Map<string, KvEntry>()
+  const later = (s: number) => now + s * 1000
+  m.set('config:feature-flags', { type: 'string', value: JSON.stringify({ checkout_v2: true, gift_cards: false }) })
+  m.set('greeting', { type: 'string', value: '你好，Berth' })
+  m.set('stats:orders:today', { type: 'string', value: '1284' })
+  m.set('rate:ip:203.0.113.7', { type: 'string', value: '17', expiresAt: later(48) })
+  m.set('cart:usr_8812', { type: 'hash', value: '{"sku_1001":"2","sku_2040":"1"}', size: 96 })
+  m.set('queue:emails', { type: 'list', value: '["welcome:usr_8812","receipt:ord_5521"]', size: 210 })
+  m.set('leaderboard:weekly', { type: 'zset', value: '[["lin",420],["chen",388]]', size: 180 })
+  m.set('thumb:sku_1001', { type: 'string', value: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', binary: true })
+  for (let i = 1; i <= 64; i++) {
+    const id = (0x3a7f + i * 977).toString(16)
+    m.set(`session:${id}`, { type: 'string', value: JSON.stringify({ user: `usr_${1000 + i}`, cart: i % 3 }), expiresAt: later(3600 * (i % 5 + 1) + i * 37) })
+  }
+  for (let i = 1; i <= 6; i++) m.set(`cache:product:${1000 + i}`, { type: 'string', value: JSON.stringify({ id: 1000 + i, name: `商品 ${i}`, price: 99 * i }), expiresAt: later(600 + i * 60) })
+  return m
+}
+
+export const kvData: Record<string, Map<string, KvEntry>> = {
+  env_shop_prod: kvSeed(),
+  env_shop_pr42: new Map([
+    ['greeting', { type: 'string', value: 'hello from PR #42' }],
+    ['session:pr42a', { type: 'string', value: '{"user":"usr_test"}', expiresAt: now + 1800_000 }],
+  ]),
+}
