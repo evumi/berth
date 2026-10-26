@@ -1,7 +1,7 @@
 /* Berth preview toolbar. Loaded only inside the toolbar's shadow root. Tokens follow the panel's
    warm neutral palette (web/src/styles.css). */
 :host {
-  --bt-surface: #ffffffeb;
+  --bt-surface: #ffffff;
   --bt-solid: #ffffff;
   --bt-border: #49150024;
   --bt-sep: #60200014;
@@ -25,7 +25,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :host {
-    --bt-surface: #242321eb;
+    --bt-surface: #242321;
     --bt-solid: #2b2a29;
     --bt-border: #ffe8dc2e;
     --bt-sep: #ffdcc61a;
@@ -99,8 +99,6 @@
   background: var(--bt-surface);
   border: 1px solid var(--bt-border);
   box-shadow: var(--bt-shadow);
-  -webkit-backdrop-filter: saturate(1.6) blur(14px);
-  backdrop-filter: saturate(1.6) blur(14px);
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 0.15s, box-shadow 0.15s;

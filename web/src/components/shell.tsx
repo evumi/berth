@@ -507,7 +507,7 @@ function CommandMenu({ org, open, onOpenChange }: { org: string; open: boolean; 
   return (
     <D.Root open={open} onOpenChange={onOpenChange}>
       <D.Portal>
-        <D.Overlay className="fixed inset-0 z-50 bg-overlay backdrop-blur-[2px] data-[state=open]:animate-fade-in" />
+        <D.Overlay className="fixed inset-0 z-50 bg-overlay data-[state=open]:animate-fade-in" />
         <D.Content
           className="fixed left-1/2 top-[12vh] z-50 flex max-h-[70vh] w-[calc(100vw-2rem)] max-w-[560px] -translate-x-1/2 flex-col overflow-hidden rounded-lg bg-surface shadow-modal outline-none ring-[0.5px] ring-border data-[state=open]:animate-pop-in"
           aria-describedby={undefined}
@@ -935,7 +935,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
                 </button>
               </D.Trigger>
               <D.Portal>
-                <D.Overlay className="fixed inset-0 z-40 bg-overlay backdrop-blur-[2px] data-[state=open]:animate-fade-in" />
+                <D.Overlay className="fixed inset-0 z-40 bg-overlay data-[state=open]:animate-fade-in" />
                 <D.Content className="fixed inset-x-0 top-0 z-50 max-h-dvh overflow-y-auto rounded-b-xl bg-surface p-3 pb-4 shadow-modal outline-none data-[state=open]:animate-pop-in">
                   <D.Title className="sr-only">{t.nav.menu}</D.Title>
                   <D.Description className="sr-only">{t.nav.menu}</D.Description>
@@ -968,7 +968,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
           </div>
         </div>
       </header>
-      <div className="sticky top-0 z-30 border-b border-border-light bg-[color-mix(in_oklab,var(--bg)_88%,transparent)] backdrop-blur-md">
+      <div className="sticky top-0 z-30 border-b border-border-light bg-[color-mix(in_oklab,var(--bg)_97%,transparent)]">
         <div className="flex h-11 items-stretch overflow-x-auto px-2 scrollbar-none sm:px-4">
           {service ? (
             <span ref={setTabsEl} className="contents" />
