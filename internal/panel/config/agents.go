@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -31,6 +32,9 @@ type Agents struct {
 	// PublicURL is the panel's public URL (no path): BERTH_CONFIG_URL for nodes that do not
 	// serve config.
 	PublicURL string
+	// PublicURLFunc, when set, is read instead of PublicURL (panelurl.Provider.URL): containers
+	// started after a switch to the panel domain get the new URL.
+	PublicURLFunc func() string
 	// Wait bounds the pre-start push (default 10 s); a slow push never fails the deployment.
 	Wait time.Duration
 }
@@ -72,6 +76,9 @@ func (a Agents) prepare(ctx context.Context, nodeID string, run *agentpb.RunCont
 		c.Env = map[string]string{}
 	}
 	c.Env[EnvURL] = a.PublicURL
+	if a.PublicURLFunc != nil {
+		c.Env[EnvURL] = strings.TrimRight(a.PublicURLFunc(), "/")
+	}
 	c.Env[EnvToken] = tok
 	c.ConfigGateway = true
 	c.Redact = append(c.Redact, tok)

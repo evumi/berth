@@ -45,6 +45,9 @@ import type {
   ExternalAccessResult,
   ImportResult,
   NotificationSettings,
+  PanelDnsCheck,
+  PanelDomainInput,
+  PanelDomainState,
   Template,
   User,
   Variable,
@@ -384,6 +387,16 @@ export const api = {
   deleteNode: (node: string) => request<void>(`/nodes/${id(node)}`, { method: 'DELETE' }),
   setNodePublicAddress: (node: string, publicAddress: string) =>
     request<BerthNode>(`/nodes/${id(node)}`, { method: 'PATCH', body: { public_address: publicAddress } }),
+
+  // Panel domain (platform admin)
+  panelDomain: () => request<PanelDomainState>('/platform/panel-domain'),
+  putPanelDomain: (body: PanelDomainInput) => request<PanelDomainState>('/platform/panel-domain', { method: 'PUT', body }),
+  deletePanelDomain: () => request<void>('/platform/panel-domain', { method: 'DELETE' }),
+  switchPanelDomain: () => request<PanelDomainState>('/platform/panel-domain/switch', { method: 'POST' }),
+  checkPanelDomainDns: async (domain: string): Promise<PanelDnsCheck> => {
+    const r = await request<PanelDnsCheck>('/platform/panel-domain/dns-check', { method: 'POST', body: { domain } })
+    return { ...r, resolved: r.resolved ?? [], expected: r.expected ?? [] }
+  },
 
   // GitHub App
   githubApp: (org?: string) => request<GitHubApp>('/github/app', { query: { org } }),

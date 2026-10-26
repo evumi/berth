@@ -778,6 +778,132 @@ test('deleting a service with a volume says the data goes, asks for its name, an
   expect(after.status()).toBe(404)
 })
 
+test('platform: bind a panel domain, get its certificate, switch, https only, remove', async () => {
+  // The devserver resolves names offline: "missing." → no records, "wrong." → 203.0.113.99,
+  // anything else → the fixture ingress node tokyo-1 (198.51.100.20) and --public-ip.
+  const PD = 'panel.example.net'
+  const putDomain = () => page.waitForResponse((r) => r.url().endsWith('/api/v1/platform/panel-domain') && r.request().method() === 'PUT')
+  await page.goto(`/o/${orgId}/settings`)
+  const origin = new URL(page.url()).origin
+  await page.getByRole('link', { name: 'Platform', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Panel domain' })).toBeVisible()
+  await expect(page.getByTestId('panel-url')).toContainText(origin)
+  await expect(page.getByTestId('panel-cert')).toHaveCount(0)
+
+  const input = page.getByLabel('Domain', { exact: true })
+  const checkDns = page.getByRole('button', { name: 'Check DNS' })
+  const dns = page.getByTestId('dns-result')
+  await input.fill('missing.example.net')
+  await checkDns.click()
+  await expect(dns.getByText('No DNS records')).toBeVisible()
+  await input.fill('wrong.example.net')
+  await checkDns.click()
+  await expect(dns.getByText('Resolves somewhere else')).toBeVisible()
+  await expect(dns.getByText('203.0.113.99')).toBeVisible()
+  await expect(dns.getByRole('button', { name: 'Save anyway' })).toBeVisible()
+  // Saving it anyway without the flag: the API refuses, the page keeps the DNS answer.
+  let put = putDomain()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  expect((await put).status()).toBe(422)
+  await expect(dns.getByText('Resolves somewhere else')).toBeVisible()
+
+  await input.fill(PD)
+  await checkDns.click()
+  await expect(dns.getByText('Resolves correctly')).toBeVisible()
+  // Resolved and expected both list the ingress node's address, with its name.
+  await expect(dns.getByText('198.51.100.20')).toHaveCount(2)
+  await expect(dns.getByText('tokyo-1')).toBeVisible()
+  await shot('40-panel-domain-dns-ok')
+  put = putDomain()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  const saved = await put
+  expect(saved.status(), await saved.text()).toBe(200)
+  expect(saved.request().postDataJSON()).toEqual({ domain: PD })
+  const cert = page.getByTestId('panel-cert')
+  await expect(cert.getByText('Waiting for issue')).toBeVisible()
+  // Saving does not change the panel URL.
+  await expect(page.getByTestId('panel-url')).toContainText(origin)
+  await expect(page.getByTestId('panel-github-urls').getByText(`https://${PD}/api/v1/github/webhook`)).toBeVisible()
+  await shot('41-panel-domain-pending')
+
+  // The CA refuses: the page (polling while pending) shows the error and the retry.
+  let dev = await page.request.post('/__dev/panel-domain-cert', { data: { status: 'failed' } })
+  expect(dev.status(), await dev.text()).toBe(204)
+  await expect(cert.getByText('The certificate could not be issued')).toBeVisible({ timeout: 15_000 })
+  await expect(cert.getByText(/urn:ietf:params:acme:error:unauthorized/)).toBeVisible()
+  await expect(cert.getByRole('button', { name: /Switch to/ })).toHaveCount(0)
+  const sw = await page.request.post('/api/v1/platform/panel-domain/switch', {
+    headers: { 'X-Berth-CSRF': (await page.context().cookies()).find((c) => c.name === 'berth_csrf')!.value },
+  })
+  expect(sw.status()).toBe(409)
+  await shot('42-panel-domain-failed')
+
+  dev = await page.request.post('/__dev/panel-domain-cert', { data: { status: 'issued' } })
+  expect(dev.status(), await dev.text()).toBe(204)
+  await page.reload()
+  await expect(cert.getByText('Issued', { exact: true })).toBeVisible()
+  await expect(cert.getByText(/^Valid until /)).toBeVisible()
+  const httpsOnly = page.getByRole('switch', { name: /Only allow access through the domain/ })
+  await expect(httpsOnly).toBeDisabled()
+  await cert.getByRole('button', { name: `Switch to https://${PD}` }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText('The old address keeps working.')).toBeVisible()
+  const switched = page.waitForResponse((r) => r.url().endsWith('/api/v1/platform/panel-domain/switch'))
+  await dialog.getByRole('button', { name: 'Switch', exact: true }).click()
+  const swr = await switched
+  expect(swr.status(), await swr.text()).toBe(200)
+  expect((await swr.json()).panel_url).toBe(`https://${PD}`)
+  await expect(page.getByTestId('panel-url')).toContainText(`https://${PD}`)
+  await expect(page.getByRole('link', { name: `Open https://${PD}` })).toHaveAttribute('href', `https://${PD}/o/${orgId}/settings/platform`)
+
+  // Loopback keeps working with https only on, so this page stays usable.
+  put = putDomain()
+  await httpsOnly.click()
+  const on = await put
+  expect(on.status(), await on.text()).toBe(200)
+  expect(on.request().postDataJSON()).toEqual({ domain: PD, https_only: true })
+  await expect(httpsOnly).toBeChecked()
+  await page.reload()
+  await expect(httpsOnly).toBeChecked()
+  await expect(page.getByText(`The panel uses https://${PD}`)).toBeVisible()
+  await shot('43-panel-domain-switched')
+
+  await page.getByRole('button', { name: 'Remove domain' }).click()
+  await expect(page.getByRole('dialog').getByText(`The panel URL goes back to ${origin}`, { exact: false })).toBeVisible()
+  const removed = page.waitForResponse((r) => r.url().endsWith('/api/v1/platform/panel-domain') && r.request().method() === 'DELETE')
+  await page.getByRole('dialog').getByRole('button', { name: 'Remove domain' }).click()
+  expect((await removed).status()).toBe(204)
+  await expect(page.getByTestId('panel-cert')).toHaveCount(0)
+  await expect(page.getByTestId('panel-url')).toContainText(origin)
+  await expect(input).toHaveValue('')
+  const after = await (await page.request.get('/api/v1/platform/panel-domain')).json()
+  expect(after).toMatchObject({ domain: '', active: '', https_only: false })
+})
+
+test('platform: someone who is not a platform admin gets no Platform tab and a 403', async ({ browser }) => {
+  const ctx = await browser.newContext({ locale: 'en-US' })
+  await ctx.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
+  const p2 = await ctx.newPage()
+  const platformCalls: string[] = []
+  p2.on('request', (r) => {
+    if (r.url().includes('/api/v1/platform/')) platformCalls.push(r.url())
+  })
+  await p2.goto('/login')
+  await p2.getByLabel('Email').fill(SEED.email)
+  await p2.getByLabel('Password').fill('bob-password-123')
+  await p2.getByRole('button', { name: 'Sign in' }).click()
+  await expect(p2.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible()
+  await p2.goto(`/o/${orgId}/settings`)
+  await expect(p2.getByRole('link', { name: 'Notifications' })).toBeVisible()
+  await expect(p2.getByRole('link', { name: 'Platform', exact: true })).toHaveCount(0)
+  await p2.goto(`/o/${orgId}/settings/platform`)
+  await expect(p2.getByText('Only platform admins can change platform settings')).toBeVisible()
+  expect(platformCalls).toEqual([])
+  const res = await p2.request.get('/api/v1/platform/panel-domain')
+  expect(res.status()).toBe(403)
+  await ctx.close()
+})
+
 test('no response ever carried the secret, and nothing failed', async () => {
   const all = await Promise.all(bodies)
   expect(all.length).toBeGreaterThan(20)

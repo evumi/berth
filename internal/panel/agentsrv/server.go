@@ -40,6 +40,10 @@ type Config struct {
 	ServerNames []string
 	// PanelURL is the panel's public base URL, used in the install command (serves /install.sh).
 	PanelURL string
+	// PanelURLFunc, when set, is read instead of PanelURL for every install command
+	// (panelurl.Provider.URL), so join commands follow a switch to the panel domain. A value
+	// that is not shell-safe or not http(s) falls back to PanelURL.
+	PanelURLFunc func() string
 	// AdvertiseAddr is host:port agents dial (the gRPC listener as seen from nodes).
 	AdvertiseAddr string
 	// HeartbeatTimeout marks a node offline when nothing arrives for this long (default 30 s).
@@ -638,12 +642,26 @@ func (s *Server) CreateJoinToken(ctx context.Context, ingress bool, createdBy st
 // (internal/panel/install) also starts Traefik when --ingress is given.
 func (s *Server) InstallCommand(token string, ingress bool) string {
 	panelURL := strings.TrimRight(s.cfg.PanelURL, "/")
+	if s.cfg.PanelURLFunc != nil {
+		if u := strings.TrimRight(s.cfg.PanelURLFunc(), "/"); validInstallURL(u) {
+			panelURL = u
+		}
+	}
 	cmd := fmt.Sprintf("curl -fsSL %s/install.sh | sh -s -- --panel %s --token %s --ca-sha256 %s",
 		panelURL, s.cfg.AdvertiseAddr, token, s.Fingerprint())
 	if ingress {
 		cmd += " --ingress"
 	}
 	return cmd
+}
+
+// validInstallURL accepts a shell-safe http(s) URL (it is interpolated into a command).
+func validInstallURL(u string) bool {
+	if u == "" || !shellSafe.MatchString(u) {
+		return false
+	}
+	p, err := url.Parse(u)
+	return err == nil && (p.Scheme == "https" || p.Scheme == "http") && p.Host != ""
 }
 
 // RemoveNode revokes the node's certificate, ends its stream and hands its instances to the

@@ -169,10 +169,14 @@ func (f *Feedback) reportDeployment(ctx context.Context, orgID, depID string) {
 }
 
 func (f *Feedback) serviceURL(orgID, serviceID string) string {
-	if f.app.cfg.PanelURL == "" {
+	pu := f.app.cfg.PanelURL
+	if f.app.cfg.PanelURLFunc != nil {
+		pu = strings.TrimRight(f.app.cfg.PanelURLFunc(), "/")
+	}
+	if pu == "" {
 		return ""
 	}
-	return f.app.cfg.PanelURL + "/o/" + orgID + "/services/" + serviceID
+	return pu + "/o/" + orgID + "/services/" + serviceID
 }
 
 // url is the service's public URL in an environment (its generated domain first).

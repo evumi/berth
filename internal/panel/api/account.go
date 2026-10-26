@@ -168,10 +168,10 @@ func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *core.Us
 	if err := s.d.Store.System().CreateSession(r.Context(), hash, u.ID, exp); err != nil {
 		return err
 	}
-	auth.SetSessionCookies(w, tok, csrf, exp, s.d.Secure)
+	auth.SetSessionCookies(w, tok, csrf, exp, s.secure(r))
 	// Mark this browser as one that logged in to the account (login limiting, auth/device.go).
 	dexp := s.now().Add(auth.DeviceTTL)
-	auth.SetDeviceCookie(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, u.Email, dexp), dexp, s.d.Secure)
+	auth.SetDeviceCookie(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, u.Email, dexp), dexp, s.secure(r))
 	return nil
 }
 
@@ -237,7 +237,7 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	auth.ClearSessionCookies(w, s.d.Secure)
+	auth.ClearSessionCookies(w, s.secure(r))
 	// Terminals opened with this session end now (they re-check the session).
 	s.termReg.recheck("", s.user(r).ID)
 	noContent(w)

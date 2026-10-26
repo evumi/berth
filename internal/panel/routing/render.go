@@ -32,6 +32,10 @@ type Options struct {
 	PanelBackend string // default http://127.0.0.1:7000
 	// PanelHost, when set, routes https://<PanelHost> to the panel.
 	PanelHost string
+	// PanelHosts adds panel hostnames evaluated at every render (the panel domain set from the
+	// UI and one waiting for its switch, panelurl.Provider.Hosts). They are routed and reserved
+	// like PanelHost.
+	PanelHosts func() []string
 	// HealthInterval is Traefik's active health check period for user services.
 	HealthInterval time.Duration // default 10s
 
@@ -65,7 +69,7 @@ type Options struct {
 // tenant domains with these names are never routed.
 func ReservedHosts(opt Options) map[string]bool {
 	out := map[string]bool{}
-	if h := strings.ToLower(strings.TrimSuffix(opt.PanelHost, ".")); h != "" {
+	for _, h := range panelHosts(opt) {
 		out[h] = true
 	}
 	for _, p := range opt.Passthrough {
@@ -73,6 +77,26 @@ func ReservedHosts(opt Options) map[string]bool {
 			out[h] = true
 		}
 	}
+	return out
+}
+
+// panelHosts are the valid panel hostnames, lowercase, sorted, without duplicates.
+func panelHosts(opt Options) []string {
+	all := []string{opt.PanelHost}
+	if opt.PanelHosts != nil {
+		all = append(all, opt.PanelHosts()...)
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range all {
+		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		if h == "" || seen[h] || !validHost.MatchString(h) {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -283,13 +307,19 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	}
 	hosts := map[string]bool{}
 	reserved := ReservedHosts(opt)
-	if opt.PanelHost != "" && validHost.MatchString(strings.ToLower(opt.PanelHost)) {
-		// Explicit top priority: a tenant router for the same host must never win.
+	if ph := panelHosts(opt); len(ph) > 0 {
+		// Explicit top priority: a tenant router for the same host must never win. One router
+		// for all panel names (--panel-url's, the active panel domain, one waiting for its
+		// switch), so the name of the router stays "berth-panel".
+		rules := make([]string, len(ph))
+		for i, h := range ph {
+			rules[i] = hostRule(h)
+			hosts[h] = true
+		}
 		d.HTTP.Routers["berth-panel"] = router{
-			EntryPoints: []string{"websecure"}, Rule: hostRule(strings.ToLower(opt.PanelHost)),
+			EntryPoints: []string{"websecure"}, Rule: strings.Join(rules, " || "),
 			Priority: 1 << 30, Service: panelService, TLS: &struct{}{},
 		}
-		hosts[strings.ToLower(opt.PanelHost)] = true
 	}
 
 	// Group routed instances per (service, env), then per weight.

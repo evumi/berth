@@ -117,6 +117,10 @@ func run() error {
 	}
 	previewGate := gate.New(gate.Config{Store: db, Keys: keys, PanelURL: "http://" + *addr, Log: log.With("component", "gate")})
 	cfgSvc := &projconfig.Service{Store: db, Box: box, Log: log.With("component", "config")} // no agents: nothing to push
+	pu, pd, err := newDevPanelDomain(db, *addr, *publicIP)
+	if err != nil {
+		return err
+	}
 	apiH := api.New(api.Deps{
 		Config: cfgSvc,
 		Shares: previewGate,
@@ -124,6 +128,7 @@ func run() error {
 		P2: api.P2Deps{Databases: dbs, Backups: bk, Notify: notifier},
 		// no agents: terminals answer "node offline", except an echo shell on one fixture node
 		Terminals: terms,
+		PanelURL:  pu, PanelDomain: pd,
 	})
 	var ui http.Handler = webui.Handler()
 	if *webDir != "" {
@@ -139,6 +144,7 @@ func run() error {
 	mux.Handle("/v1/config/", cfgSvc.PublicHandler())
 	if *devFixtures {
 		mux.HandleFunc("POST /__dev/fixtures", fixtures(db, terms))
+		mux.HandleFunc("POST /__dev/panel-domain-cert", devPanelDomainCert(db, pd))
 	}
 	mux.Handle("/", ui)
 

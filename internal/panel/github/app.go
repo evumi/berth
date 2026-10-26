@@ -42,6 +42,9 @@ type Config struct {
 	StateKey []byte
 	// PanelURL is the public panel URL, used for links in statuses and comments.
 	PanelURL string
+	// PanelURLFunc, when set, is read instead of PanelURL (panelurl.Provider.Public), so links
+	// follow a switch to the panel domain.
+	PanelURLFunc func() string
 
 	APIURL     string // default https://api.github.com
 	WebURL     string // default https://github.com

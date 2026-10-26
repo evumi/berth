@@ -71,6 +71,13 @@ type SystemStore interface {
 	PutACMEToken(ctx context.Context, token, keyAuth string, expires time.Time) error
 	ACMEToken(ctx context.Context, token string, now time.Time) (string, error)
 
+	// System settings: platform-wide values a platform admin changes at runtime, by key, as
+	// a JSON document of the package that owns the key ("panel_domain": paneldomain).
+	// SystemSetting of an unset key is core.ErrNotFound; DeleteSystemSetting of one is nil.
+	SystemSetting(ctx context.Context, key string) ([]byte, error)
+	PutSystemSetting(ctx context.Context, key string, value []byte) error
+	DeleteSystemSetting(ctx context.Context, key string) error
+
 	// Work queue: deployments waiting for the orchestrator across all orgs. Returns (orgID,
 	// deploymentID) pairs; the orchestrator then loads them through Org(orgID).
 	QueuedDeployments(ctx context.Context, limit int) ([][2]string, error)
