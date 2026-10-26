@@ -42,6 +42,7 @@ import (
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
+	"github.com/evumi/berth/internal/panel/updates"
 	"github.com/evumi/berth/internal/panel/webui"
 )
 
@@ -68,7 +69,8 @@ type config struct {
 	panelDomain    domainFlags    // panel domain set from the UI (paneldomain.go)
 	deployLogKeep  int            // log retention (owner: orchestrator)
 	deployLogDays  int
-	pprofAddr      string // loopback pprof endpoint (off by default)
+	update         updateFlags // self-update (update.go)
+	pprofAddr      string      // loopback pprof endpoint (off by default)
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -190,6 +192,7 @@ func main() {
 	c.multi.register()
 	c.edge.register()
 	c.gate.register()
+	c.update.register()
 	c.panelDomain.register()
 	showVersion := flag.Bool("version", false, "print the version")
 	flag.Parse()
@@ -215,10 +218,26 @@ func main() {
 	}
 	slog.SetDefault(log)
 
+	// Self-update: a new binary on trial rolls back when it cannot start (update.go).
+	guard, err := updates.StartGuard(c.dataDir, version, log)
+	if errors.Is(err, updates.ErrRolledBack) {
+		log.Error("update rolled back", "err", err)
+		restartSelf(log)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, c, log); err != nil {
+	err = run(ctx, c, log, guard)
+	stop()
+	switch {
+	case errors.Is(err, errRestart):
+		restartSelf(log)
+	case err != nil:
 		log.Error("berth-panel stopped", "err", err)
+		// A new version that failed (migrations, listeners, not serving) restores the old one.
+		if rerr := guard.Rollback(err); rerr != nil {
+			log.Error("update rolled back", "err", rerr)
+			restartSelf(log)
+		}
 		os.Exit(1)
 	}
 }
@@ -235,10 +254,19 @@ func checkRetentionFlags(keep, days int) error {
 	return nil
 }
 
-func run(ctx context.Context, c config, log *slog.Logger) error {
+func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) (runErr error) {
 	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
 		return err
 	}
+	// The updater and the trial watchdog end the panel through this context's cause.
+	ctx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	defer func() {
+		if cause := context.Cause(ctx); runErr == nil && (errors.Is(cause, errRestart) || errors.Is(cause, errTrialTimeout)) {
+			runErr = cause
+		}
+	}()
+	c.multi.agentBinaries = agentBinDir(c) // /downloads/ and upgrades share it
 	if err := debugsrv.Start(ctx, c.pprofAddr, log); err != nil {
 		return err
 	}
@@ -376,8 +404,24 @@ func run(ctx context.Context, c config, log *slog.Logger) error {
 	}
 	orch.SetStatusHook(feedback)
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
+	// ---- self-update (update.go) ----
+	updTok, err := c.update.token()
+	if err != nil {
+		return err
+	}
+	updMgr := updates.New(updates.Config{
+		Version: version, DataDir: c.dataDir, DBPath: filepath.Join(c.dataDir, "berth.db"),
+		Repo: c.update.repo, NPMURL: c.update.npmURL, GitHubAPI: c.update.githubAPI, EnvToken: updTok,
+		AgentBinDir: c.multi.agentBinaries, PanelURL: pu.URL, CheckInterval: c.update.checkInterval,
+		Log: log.With("component", "updates"),
+	}, updates.Deps{
+		Store: db, Sealer: tokenSealer{box}, DB: db, Nodes: db.System(), Agents: reg, Routes: router,
+		Guard: guard, Audit: platformAudit(db, log), Restart: func() { cancelRun(errRestart) },
+	})
+	// ---- end self-update ----
 	srv.SetHooks(agentsrv.Hooks{
 		OnHello: func(ctx context.Context, n core.Node, h *agentpb.Hello) {
+			updMgr.OnHello(n, h)
 			go mn.mesh.OnHello(ctx, n, h) // a join can take a while; it must not delay route pushes
 			ew.NodeConnected(n.ID)
 			cfgSync.NodeConnected(n.ID, h.GetConfig().GetRunning())
@@ -475,6 +519,7 @@ func run(ctx context.Context, c config, log *slog.Logger) error {
 		ExternalAllowlists:    orch,
 		Credentials:           box,
 		Config:                cfgSvc,
+		Updates:               updMgr,
 		PanelURL:              pu,
 		PanelDomain:           pd,
 	}))
@@ -520,6 +565,8 @@ func run(ctx context.Context, c config, log *slog.Logger) error {
 			errc <- err
 		}
 	}()
+	go watchHealth(ctx, guard, httpLis.Addr(), cancelRun, log)
+	go func() { _ = updMgr.Run(ctx) }()
 	go pruneMetrics(ctx, db, log)
 	go func() { _ = prev.Run(ctx) }()
 	data.run(ctx)

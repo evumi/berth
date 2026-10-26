@@ -1,7 +1,7 @@
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
-import type { Deployment, DeployStatus, Domain, LogLine, Service, VariableInput } from '@/lib/types'
+import type { Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
 
 const BASE = '/api/v1'
@@ -791,6 +791,130 @@ on('DELETE', '/nodes/:n', (m) => {
   if (i < 0) return err(404, 'not_found', 'node not found')
   F.nodes.splice(i, 1)
   return json(204, undefined)
+})
+
+// ---------- updates (platform admin) ----------
+// ?upd=available (default) | uptodate | publishing | unsigned | dev | unavailable | error |
+//      rolledback | running → the state GET /updates starts in. An upgrade started from the UI
+//      walks through the steps on a clock (and the panel is "away" while it restarts).
+const updMode = flag('upd', 'available')
+const U = structuredClone(F.updateStatus)
+if (updMode === 'uptodate') Object.assign(U, { latest: U.current, available: false, notes: '' })
+if (updMode === 'publishing') Object.assign(U, { available: false, publishing: true })
+if (updMode === 'unsigned') Object.assign(U, { signed: false })
+if (updMode === 'dev') Object.assign(U, { current: 'dev', dev: true, available: false })
+if (updMode === 'error')
+  Object.assign(U, {
+    available: false,
+    error: 'GET https://api.github.com/repos/evumi/berth/releases/tags/v0.5.0: 401 Bad credentials',
+    error_code: 'token_invalid',
+  })
+if (updMode === 'rolledback')
+  U.last_result = {
+    from: 'v0.4.2',
+    to: 'v0.5.0',
+    ok: false,
+    rolled_back: true,
+    error: 'migrations failed: 0021_example.sql: near "TABL": syntax error',
+    at: F.ago(30),
+  }
+if (updMode === 'running')
+  Object.assign(U, {
+    current: 'v0.5.0',
+    available: false,
+    upgrade: { state: 'agents', target: 'v0.5.0', started_at: F.ago(3), agents: { total: 4, done: 1, failed: 0, node: 'home-nas' } },
+  })
+let upgradeStarted = 0
+const STEP_MS = 1500
+function updateState(): UpdateStatus | 'away' {
+  if (!upgradeStarted) return U
+  const t = Date.now() - upgradeStarted
+  const target = U.upgrade.target!
+  const steps = ['downloading', 'verifying', 'backing_up', 'installing', 'restarting'] as const
+  const i = Math.floor(t / STEP_MS)
+  if (i < steps.length) {
+    U.upgrade = { ...U.upgrade, state: steps[i]! }
+    return U
+  }
+  if (t < (steps.length + 2) * STEP_MS) return 'away'
+  U.current = target
+  U.available = false
+  const online = U.nodes.filter((n) => n.status === 'online' && n.update !== 'manual')
+  const done = Math.min(online.length, Math.floor((t - (steps.length + 2) * STEP_MS) / STEP_MS))
+  online.forEach((n, k) => {
+    if (k < done) Object.assign(n, { version: target, update: 'current' })
+    else if (k === done) n.update = 'updating'
+    else n.update = 'pending'
+  })
+  U.upgrade = {
+    ...U.upgrade,
+    state: done >= online.length ? 'done' : 'agents',
+    agents: { total: online.length, done, failed: 0, node: online[done]?.name },
+    finished_at: done >= online.length ? new Date().toISOString() : undefined,
+  }
+  if (done >= online.length) {
+    U.last_result = { from: 'v0.4.2', to: target, ok: true, rolled_back: false, at: new Date().toISOString() }
+    upgradeStarted = 0
+  }
+  return U
+}
+function updGuard(): Response | null {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin only')
+  if (updMode === 'unavailable') return err(503, 'unavailable', 'updates are not configured')
+  return null
+}
+const updReply = () => {
+  const s = updateState()
+  if (s === 'away') throw new TypeError('Failed to fetch')
+  return json(200, s)
+}
+on('GET', '/updates', () => updGuard() ?? updReply())
+on('POST', '/updates/check', () => updGuard() ?? (U.checked_at = new Date().toISOString(), updReply()))
+on('PATCH', '/updates/settings', (_m, b) => {
+  const g = updGuard()
+  if (g) return g
+  for (const k of ['window_start', 'window_end'] as const) {
+    if (b[k] !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(b[k])) return err(422, 'invalid', `${k} must be HH:MM`, k)
+  }
+  for (const k of ['auto_upgrade', 'window_start', 'window_end', 'prerelease'] as const) {
+    if (b[k] !== undefined) (U.settings as unknown as Record<string, unknown>)[k] = b[k]
+  }
+  return updReply()
+})
+on('PUT', '/updates/token', (_m, b) => {
+  const g = updGuard()
+  if (g) return g
+  const tok = String(b?.token ?? '').trim()
+  if (tok.length < 20 || /\s/.test(tok)) return err(422, 'invalid', 'token is not a GitHub token', 'token')
+  Object.assign(U.settings, { token_set: true, token_last4: tok.slice(-4), token_source: 'settings' })
+  if (U.error_code === 'token_missing' || U.error_code === 'token_invalid') Object.assign(U, { error: '', error_code: '' })
+  return updReply()
+})
+on('DELETE', '/updates/token', () => {
+  const g = updGuard()
+  if (g) return g
+  Object.assign(U.settings, { token_set: false, token_last4: '', token_source: '' })
+  return updReply()
+})
+on('POST', '/updates/upgrade', (_m, b) => {
+  const g = updGuard()
+  if (g) return g
+  if (upgradeStarted || ['downloading', 'verifying', 'backing_up', 'installing', 'restarting', 'agents'].includes(U.upgrade.state))
+    return err(409, 'conflict', 'an upgrade is already running')
+  if (!U.available || b?.version !== U.latest) return err(409, 'conflict', 'version is not the available update')
+  if (!U.signed && !b?.allow_unsigned) return err(422, 'invalid', 'the release is not signed', 'allow_unsigned')
+  upgradeStarted = Date.now()
+  U.upgrade = { state: 'downloading', target: U.latest, started_at: new Date().toISOString() }
+  return json(202, updateState())
+})
+on('POST', '/updates/agents', (_m, b) => {
+  const g = updGuard()
+  if (g) return g
+  const ids: string[] | undefined = b?.node_ids
+  for (const n of U.nodes) {
+    if ((n.update === 'pending' || n.update === 'failed') && (!ids || ids.includes(n.id))) n.update = 'updating'
+  }
+  return json(202, updateState())
 })
 
 // ---------- platform: panel domain ----------

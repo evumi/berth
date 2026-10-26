@@ -22,6 +22,7 @@ import (
 	"github.com/evumi/berth/internal/agent"
 	"github.com/evumi/berth/internal/agent/build"
 	"github.com/evumi/berth/internal/debugsrv"
+	"github.com/evumi/berth/internal/selfupdate"
 )
 
 var version = "dev"
@@ -160,6 +161,16 @@ func run(ctx context.Context, args []string) error {
 	defer b.Close()
 
 	err = agent.Run(ctx, cfg, agent.Deps{Builder: b})
+	if errors.Is(err, agent.ErrRestart) {
+		// UpdateAgent replaced the binary: systemd (Restart=always) starts the new one when this
+		// process exits; without a supervisor it replaces this process.
+		exe, xerr := selfupdate.Executable()
+		if xerr != nil {
+			return xerr
+		}
+		cfg.Logger.Info("restarting with the new agent binary", "supervised", selfupdate.Supervised())
+		return selfupdate.Restart(exe)
+	}
 	if errors.Is(err, agent.ErrNotEnrolled) {
 		return errors.New("this node is not enrolled yet: run `berth-agent enroll` with the command from the panel")
 	}

@@ -49,6 +49,8 @@ import type {
   PanelDomainInput,
   PanelDomainState,
   Template,
+  UpdateSettingsInput,
+  UpdateStatus,
   User,
   Variable,
   VariableInput,
@@ -388,6 +390,16 @@ export const api = {
   setNodePublicAddress: (node: string, publicAddress: string) =>
     request<BerthNode>(`/nodes/${id(node)}`, { method: 'PATCH', body: { public_address: publicAddress } }),
 
+  // Updates (platform admin)
+  updates: () => request<UpdateStatus>('/updates'),
+  checkUpdates: () => request<UpdateStatus>('/updates/check', { method: 'POST' }),
+  patchUpdateSettings: (body: UpdateSettingsInput) => request<UpdateStatus>('/updates/settings', { method: 'PATCH', body }),
+  setUpdateToken: (token: string) => request<UpdateStatus>('/updates/token', { method: 'PUT', body: { token } }),
+  clearUpdateToken: () => request<UpdateStatus>('/updates/token', { method: 'DELETE' }),
+  startUpgrade: (version: string, allowUnsigned: boolean) =>
+    request<UpdateStatus>('/updates/upgrade', { method: 'POST', body: { version, allow_unsigned: allowUnsigned } }),
+  updateAgents: (nodeIds?: string[]) =>
+    request<UpdateStatus>('/updates/agents', { method: 'POST', body: nodeIds?.length ? { node_ids: nodeIds } : {} }),
   // Panel domain (platform admin)
   panelDomain: () => request<PanelDomainState>('/platform/panel-domain'),
   putPanelDomain: (body: PanelDomainInput) => request<PanelDomainState>('/platform/panel-domain', { method: 'PUT', body }),

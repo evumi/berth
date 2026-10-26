@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tansta
 import { Dialog as D } from 'radix-ui'
 import {
   ArrowRight,
+  ArrowUpCircle,
   Boxes,
   Check,
   ChevronsUpDown,
@@ -31,6 +32,7 @@ import { q } from '@/lib/queries'
 import type { Me, Role } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { commandKeyHint, isCommandShortcut, otherOverlayOpen } from '@/lib/keys'
+import { dismissVersion, dismissedVersion, fmtVersion } from '@/lib/updates'
 import { setTheme, useTheme, type ThemePref } from '@/lib/theme'
 import { setLang, useLang, useT, errorText } from '@/i18n'
 import { Lockup, Logo } from './common'
@@ -670,6 +672,8 @@ interface TabItem {
   hash?: string
   /** Shown with an orange dot: things that need a look. */
   warn?: number
+  /** A plain dot without a count (an update is available). */
+  dot?: string
 }
 
 function useOrgTabs(org: string): TabItem[] {
@@ -679,7 +683,10 @@ function useOrgTabs(org: string): TabItem[] {
   const nodes = useQuery({ ...q.nodes(), enabled: me.platform_admin })
   const nodeWarn = (nodes.data?.items ?? []).filter((n) => n.status !== 'online' || (n.warnings?.length ?? 0) > 0).length
   const items: TabItem[] = [{ to: '/o/$org', label: t.nav.projects, icon: FolderKanban, exact: true }]
+  const updates = useQuery({ ...q.updates(), enabled: me.platform_admin })
   if (me.platform_admin) items.push({ to: '/o/$org/nodes', label: t.nav.nodes, icon: Server, warn: nodeWarn })
+  if (me.platform_admin)
+    items.push({ to: '/o/$org/updates', label: t.nav.updates, icon: ArrowUpCircle, dot: updates.data?.available ? t.nav.updateAvailable : undefined })
   items.push({ to: '/o/$org/members', label: t.nav.members, icon: Users })
   if (role === 'owner') items.push({ to: '/o/$org/audit', label: t.nav.audit, icon: ScrollText })
   items.push({ to: '/o/$org/settings', label: t.nav.settings, icon: Settings })
@@ -718,6 +725,9 @@ function TabLinks({ org, items }: { org: string; items: TabItem[] }) {
                   <span className="size-1.5 rounded-full bg-warning" aria-hidden />
                   {it.warn}
                 </span>
+              )}
+              {it.dot && (
+                <span className="size-1.5 rounded-full bg-info" role="img" aria-label={it.dot} title={it.dot} />
               )}
             </span>
           </Link>
@@ -787,6 +797,49 @@ export function ScopeTabs({ label, children }: { label: string; children: React.
       {children}
     </nav>,
     el,
+  )
+}
+
+/**
+ * "Berth vX is available · View update", for platform admins only, until dismissed for that
+ * version (the dismissal lives in localStorage; without storage it simply shows again).
+ */
+function UpdateBanner({ org }: { org: string }) {
+  const t = useT()
+  const me = useMe()
+  const path = useRouterState({ select: (s) => s.location.pathname })
+  const { data } = useQuery({ ...q.updates(), enabled: me.platform_admin })
+  const [dismissed, setDismissed] = React.useState(() => dismissedVersion())
+  if (!me.platform_admin || !data?.available || data.dev || !data.latest) return null
+  if (dismissed === data.latest || path.startsWith(`/o/${org}/updates`)) return null
+  const v = fmtVersion(data.latest)
+  return (
+    <div
+      className="-mb-2 flex items-center gap-2 rounded-lg border border-info-border bg-info-bg py-1.5 pl-3 pr-1.5 text-base text-info-fg animate-fade-in"
+      role="status"
+      data-testid="update-banner"
+    >
+      <ArrowUpCircle className="size-4 shrink-0" />
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-medium">{t.updates.banner(v)}</span>
+        <span aria-hidden> · </span>
+        <Link to="/o/$org/updates" params={{ org }} className="underline decoration-info-border underline-offset-4 hover:decoration-current">
+          {t.updates.bannerLink}
+        </Link>
+      </span>
+      <button
+        type="button"
+        aria-label={t.updates.bannerDismiss}
+        title={t.updates.bannerDismiss}
+        onClick={() => {
+          dismissVersion(data.latest)
+          setDismissed(data.latest)
+        }}
+        className="grid size-7 shrink-0 place-items-center rounded-full hover:bg-[color-mix(in_oklab,currentColor_12%,transparent)]"
+      >
+        <X className="size-4" />
+      </button>
+    </div>
   )
 }
 
@@ -914,6 +967,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
       </div>
       <TabsTarget.Provider value={tabsEl}>
         <main id="content" className={cn(containerCls, 'flex min-w-0 flex-1 animate-reveal flex-col gap-6 pb-16 pt-8 max-sm:pt-6')}>
+          <UpdateBanner org={org} />
           {children}
         </main>
       </TabsTarget.Provider>

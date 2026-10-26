@@ -201,4 +201,6 @@ type Deps struct {
 	Config ConfigServer
 	// DialOptions are appended to the panel dial options (tests).
 	DialOptions []grpc.DialOption
+	// SelfUpdate lets tests replace the updater's executable, version check and client.
+	SelfUpdate func(*selfUpdater)
 }

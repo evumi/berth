@@ -105,6 +105,8 @@ type Deps struct {
 	Credentials CredentialRevealer
 	// Config manages project config documents (config.go). Nil: those routes answer 503.
 	Config ConfigService
+	// Updates is the self-update manager (updates.go). Nil: those routes answer 503.
+	Updates Updates
 	// PanelURL is the effective panel URL (panelurl.Provider): its hostnames are reserved like
 	// PanelHost, its origins accepted like PanelOrigin (old and new during a switch), and it
 	// decides the cookies' Secure flag per request (overriding Secure). Nil: the static fields.
@@ -195,6 +197,16 @@ func (s *server) routes() http.Handler {
 				r.Post("/join-tokens", s.createJoinToken)
 				r.Patch("/{node}", s.patchNode)
 				r.Delete("/{node}", s.deleteNode)
+			})
+			r.Route("/updates", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getUpdates)
+				r.Post("/check", s.checkUpdates)
+				r.Patch("/settings", s.patchUpdateSettings)
+				r.Put("/token", s.putUpdateToken)
+				r.Delete("/token", s.deleteUpdateToken)
+				r.Post("/upgrade", s.postUpgrade)
+				r.Post("/agents", s.postUpdateAgents)
 			})
 
 			r.Route("/platform/panel-domain", func(r chi.Router) {

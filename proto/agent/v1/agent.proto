@@ -81,6 +81,10 @@ message Hello {
   // The node-local config listener (ARCHITECTURE "Config"). Unset (older agents): the node
   // serves no config, so the panel pushes it none and containers read the panel's /v1/config.
   ConfigStatus config = 19;
+  // Self-update (ARCHITECTURE §19): the agent's GOARCH and whether it understands UpdateAgent.
+  // Unset (older agents): the panel shows the node as "upgrade by hand" and never sends it.
+  string arch = 20;
+  bool self_update = 21;
 }
 
 message ConfigStatus {
@@ -255,7 +259,19 @@ message PanelMessage {
     RemoveVolumes remove_volumes = 29;
     RemoveNetwork remove_network = 30;
     SetConfig config = 31;
+    UpdateAgent update_agent = 32;
   }
+}
+
+// UpdateAgent replaces the agent binary (ARCHITECTURE §19). The agent downloads url (the
+// panel's /downloads/berth-agent-linux-<arch>), refuses it unless its SHA-256 equals sha256
+// (which arrives over this mTLS stream, so the download channel needs no trust of its own) and
+// `<binary> version` prints version, swaps it in next to its executable (keeping .prev), answers
+// ok and then exits so systemd starts the new binary. Older agents answer "unknown command".
+message UpdateAgent {
+  string version = 1;
+  string sha256 = 2;
+  string url = 3;
 }
 
 // ExecStart opens an interactive TTY exec session in a managed container. request_id becomes the

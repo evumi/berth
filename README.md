@@ -68,6 +68,33 @@ berth-panel --data-dir /var/lib/berth/panel --base-domain apps.example.com \
 
 也可以一开始就用 `--panel-url https://berth.example.com --http 127.0.0.1:7000` 启动（界面里绑定的域名优先，`--panel-url` 一直保留可用）。
 
+控制节点建议用 systemd 跑，自动升级依赖它在面板退出后重新拉起（`Restart=always`）。二进制所在目录要让服务用户可写，面板才能原地替换自己：
+
+```ini
+# /etc/systemd/system/berth-panel.service
+[Unit]
+Description=Berth panel
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=berth
+Group=berth
+# /opt/berth 归 berth 用户所有：升级时新二进制写在旧的旁边再原子替换，旧的留作 berth-panel.prev
+ExecStart=/opt/berth/berth-panel --data-dir /var/lib/berth/panel \
+  --panel-url https://berth.example.com --base-domain apps.example.com \
+  --acme-email ops@example.com --http 127.0.0.1:7000 --grpc 0.0.0.0:7001
+# 可选：无界面安装时的 GitHub 令牌（界面里保存的优先）
+# Environment=BERTH_UPDATE_GITHUB_TOKEN_FILE=/etc/berth/github-token
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+面板访问 Docker 需要 `berth` 用户在 `docker` 组里（或直接以 root 运行）。不在 systemd 下运行时，面板升级后会用 exec 原地重启自己。
+
 其他节点：在界面「节点 → 添加节点」拿到一行命令（令牌只显示一次），在新服务器上以 root 执行：
 
 ```sh
@@ -100,7 +127,10 @@ curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example
    - 单独的二进制和 `SHA256SUMS`
 3. 发布 npm 包 `@evumi/berth-config`，版本同标签：npmjs.org 一份（公开），GitHub Packages 一份（跟随仓库可见性）。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。
 
-仓库需要配置的 Secret：`NPM_TOKEN`（有 `@evumi` 作用域发布权限的 npm automation token）。
+仓库需要配置的 Secret：
+
+- `NPM_TOKEN`：有 `@evumi` 作用域发布权限的 npm automation token。
+- `MINISIGN_SECRET_KEY`：给 `SHA256SUMS` 签名（生成 `SHA256SUMS.minisig`），面板升级前用内置公钥（`internal/panel/updates.ReleasePublicKey`）验签。值是 minisign 私钥文件的完整内容；私钥加了密码时再配 `MINISIGN_PASSWORD`。没配时发布照常进行，但会打警告，这个版本面板不会自动升级，只能管理员手动确认「未签名的版本」后安装。签名工具 `tools/release-sign` 会拒绝公钥对不上的私钥。
 
 用发布包部署控制节点：
 
@@ -110,6 +140,18 @@ tar -xzf berth_v0.0.1_linux_amd64.tar.gz && cd berth_v0.0.1_linux_amd64
 ./berth-panel --data-dir /var/lib/berth/panel --agent-binaries ./agent-binaries \
   --panel-url https://berth.example.com --base-domain apps.example.com --acme-email ops@example.com
 ```
+
+## 升级
+
+面板每 6 小时（以及在「更新」页点「立即检查」时）查一次 npm 上 `@evumi/berth-config` 的最新版本（和面板同版本号），有新版本且 GitHub Release 的文件都传完了，平台管理员会在顶部看到「Berth vX 可用」。还在构建中的版本显示「发布中」，稍后自动重查。
+
+1. **GitHub 令牌**：发布在私有仓库 `evumi/berth`，下载需要令牌。在 GitHub 建一个 fine-grained token，只选这个仓库，权限只给 Contents: Read-only，然后在「更新」页保存（只写不读，界面只显示后 4 位）。无界面安装也可以用 `BERTH_UPDATE_GITHUB_TOKEN` 或 `--update-github-token-file`。用 fork 或镜像时改 `--update-repo owner/name`。
+2. **升级**：点「升级」。面板下载对应架构的 tar 包和 `SHA256SUMS`，验签名和每个文件的 sha256，跑一次新二进制的 `--version`，用 `VACUUM INTO` 备份数据库到 `<data-dir>/backups/`（保留最近 3 份），把新的 agent 放到 `/downloads/` 的目录（`--agent-binaries`，默认 `<data-dir>/agent-binaries`），然后原子替换自己的二进制（旧的留作 `.prev`）并重启。重启期间面板界面断开几秒到一分钟，应用不受影响。
+3. **回滚**：新版本如果迁移失败、60 秒内没起来、或者连续崩溃 3 次，会自动换回 `.prev`、恢复数据库备份和 agent 文件，再由 systemd 拉起旧版本；「更新」页会显示失败原因，自动升级不会再试这个版本。
+4. **节点**：面板升级成功后逐台升级 agent：普通节点每批 3 台，入口节点一台一台来，等它带着新版本重连、路由确认后才继续；任何一台失败就停下。离线的节点显示「待升级」（开了自动升级则重连时自动升级）；太老、不认识升级命令的 agent 显示「需要手动升级」和一行命令。
+5. **自动升级**（默认关闭）：在「更新」页打开，并设置时间窗口（UTC，默认 03:00–05:00）。只自动安装有签名的稳定版；预发布版要另开「预发布」开关。
+
+面板支持比自己旧一个版本的 agent（协议只做增量扩展），所以升级过程中新旧 agent 可以同时在线。
 
 ## 目录
 

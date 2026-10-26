@@ -353,6 +353,54 @@ ports; the reason is appended), the edge proxy of an ingress node not running (p
 hostnames answer 503 there; the reason is appended), mesh traffic relayed through DERP, and gVisor (`runsc`) missing. Clients show them as they are
 and must not parse them.
 
+## Updates (platform; self-update of the panel and the agents, ARCHITECTURE §19)
+
+Platform admins only (403 for everyone else). Every write is audited in the platform org.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/updates` | the update status (below) |
+| POST | `/updates/check` | checks now (npm, then the GitHub release when npm has a newer version) and returns the status. At most one check per 30 s: an earlier call answers the cached status |
+| PATCH | `/updates/settings` | `{auto_upgrade?, window_start?, window_end?, prerelease?}` (`window_*` are `HH:MM` in UTC; the window may wrap past midnight; equal start and end = all day) → status. 422 with `field` for a bad time. Audited `update.settings` |
+| PUT | `/updates/token` | `{token}`: the GitHub token used to read the release repository (fine-grained, read-only Contents on that repository). Sealed with the master key; never returned (the status shows `token_last4`). 422 `field: token` when empty or not a plausible token. Audited `update.token_set` (no value) |
+| DELETE | `/updates/token` | forgets the stored token (an env/file token still applies) → status. Audited `update.token_cleared` |
+| POST | `/updates/upgrade` | `{version, allow_unsigned?}` → 202 status. `version` must equal the status' `latest` while `available`; else 409 `conflict`. A release without `SHA256SUMS.minisig` needs `allow_unsigned: true` (else 422 `field: allow_unsigned`). 409 while an upgrade or agent rollout runs. Audited `update.started` |
+| POST | `/updates/agents` | `{node_ids?}`: rolls the agents to the panel's version (all lagging online nodes when omitted) → 202 status. 409 while one runs, 422 `field: node_ids` for an unknown or offline node or one that cannot update itself. Audited `update.agents_started` |
+
+Status:
+
+```
+{
+  current: "v0.0.2",            // the running panel
+  dev: false,                   // a development build: never offered an update
+  latest: "v0.0.3",             // newest release on npm for the channel ("" = unknown)
+  available: true,              // latest > current and its GitHub release has every asset
+  publishing: false,            // npm has latest but the release or an asset is missing yet ("发布中")
+  signed: true,                 // the release has SHA256SUMS.minisig
+  notes: "markdown text",       // release body (untrusted text; render as plain text)
+  release_url: "https://github.com/<repo>/releases/tag/v0.0.3",
+  published_at: "...",
+  checked_at: "...", next_check_at: "...",
+  error: "", error_code: "",    // last check: token_missing | token_invalid | not_found | rate_limited | network | ""
+  settings: {repo, auto_upgrade, window_start: "03:00", window_end: "05:00", prerelease,
+             token_set, token_last4, token_source: "settings" | "env" | ""},
+  restart: "systemd" | "exec",  // how the panel restarts itself after the binary swap
+  upgrade: {                    // the current or last upgrade of this process (state "idle" when none)
+    state: "idle" | "downloading" | "verifying" | "backing_up" | "installing" | "restarting" | "agents" | "done" | "failed",
+    target, error, started_at, finished_at,
+    agents: {total, done, failed, node?: "<node being updated>"}
+  },
+  last_result: {from, to, ok, rolled_back, error, at} | null,  // the last panel swap, kept across restarts
+  nodes: [{id, name, ingress, status, version,
+           update: "current" | "pending" | "updating" | "failed" | "manual" | "offline",
+           error?, manual_command?}]
+}
+```
+
+`nodes[].update`: `current` runs the panel's version; `pending` lags and can update itself ("待升级");
+`updating` is in the running rollout; `failed` failed in the last rollout (`error`); `manual` is
+an agent too old to update itself (`manual_command` is the one-line command to run on the node);
+`offline` lags and is not connected (updated when it reconnects with `auto_upgrade` on).
 ## Panel domain (platform admins)
 
 A platform admin binds a domain to the panel after installing it by IP (ARCHITECTURE §6

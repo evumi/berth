@@ -345,6 +345,9 @@ reuse; there is no VACUUM.
   neither.
   `SetConfig` (project config, §18) answers `ok` once the whole message is applied; an invalid
   entry refuses the whole message.
+  `UpdateAgent` (§19) answers `ok` once the new binary is in place, then the agent restarts;
+  agents older than it answer "unknown command". The panel supports agents one version older:
+  the protocol only grows additively.
   `StreamLogs` ends with a `LogChunk{eof:true}` followed by its `CommandResult`. `Ping` and
   `StopStream` answer immediately; `StopStream` with a `Build`'s request id cancels the build.
   Teardown (§17): `RemoveContainer.instance_id`, `RemoveVolumes` (`RemoveVolumesResult.removed`)
@@ -510,7 +513,10 @@ reuse; there is no VACUUM.
 ## 8. Data directories
 
 - Panel: `--data-dir` (default `./.berth/panel`): `berth.db` (platform settings such as the
-  panel domain in its `system_settings` table), `master.key`, `ca/`.
+  panel domain in its `system_settings` table), `master.key`, `ca/`,
+  `agent-binaries/` (served at `/downloads/` unless `--agent-binaries` names another directory),
+  `updates/` (`pending.json`, `last-result.json`, the staged release, `agents-prev/`; §19) and
+  `backups/pre-<tag>-<ts>.db` (the newest 3 pre-upgrade database copies).
 - Agent: `--data-dir` (default `./.berth/agent`): `node.json` (id, cert, key, ca; 0600),
   `traefik/dynamic/` (0700, files 0600), `traefik/routes-state.json` (last applied version),
   `envproxies-state.json` (last applied `ApplyEnvProxies`, restored at start; 0600),
@@ -1459,3 +1465,91 @@ panel's public `/v1/config`, the agent push), `internal/panel/api/config.go`,
   (`TestRenderConfigException`), `internal/agent/configserver_test.go` (dispatcher), and the
   `//go:build docker` `internal/agent/configsrv/config_docker_test.go` (dind: two orgs, two
   projects, production and preview).
+
+## 19. Self-update
+
+Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/selfupdate`
+(semver, the atomic swap and the restart, shared by panel and agent), the agent's
+`selfupdate.go`, `cmd/berth-panel/update.go`, `tools/release-sign`.
+
+- **Discovery**: every 6 h (`--update-check-interval`), 30 s after start and on demand (at
+  most once per 30 s), the panel reads `dist-tags` of `@evumi/berth-config` from the public npm
+  registry (abbreviated metadata, no auth); the SDK is published with the same version as the
+  binaries. `latest` is the stable channel; `next` is considered only with the "prerelease"
+  setting. Only when that version is newer (semver, prereleases before their release) than the
+  running one does the panel ask GitHub (`GET /repos/{repo}/releases/tags/v<version>`, repo
+  from `--update-repo`, default `evumi/berth`) with the admin's token. A missing release, a
+  draft, or a missing `berth_<tag>_linux_<arch>.tar.gz` / `SHA256SUMS` means "publishing"
+  (npm publishes before the binaries finish building): checked again in 15 min. Errors back
+  off 15 min, 30 min, ... up to the interval; a development build (`version` not semver) is
+  never offered an update. GitHub is never asked while the panel is current.
+- **Token**: a fine-grained token with read-only Contents on the release repository, stored
+  through `PUT /updates/token` sealed with the master key (`SealCertKey`, id
+  `system:update-github-token`, table `update_settings`, migration 0020), shown only as
+  `last4`; `BERTH_UPDATE_GITHUB_TOKEN` / `--update-github-token-file` for headless installs (the
+  stored token wins). Asset downloads go to the API with `Accept: application/octet-stream`;
+  GitHub redirects to a storage host, and the client drops `Authorization` on any redirect to
+  another host or scheme.
+- **Signing**: the release workflow signs `SHA256SUMS` with minisign (`tools/release-sign`,
+  secret `MINISIGN_SECRET_KEY`, prehashed Ed25519) into `SHA256SUMS.minisig`; the panel embeds
+  the public key (`updates.ReleasePublicKey`, key id `A0CDA3D514D9BD8E`) and verifies it before
+  it trusts any checksum (pure-Go `github.com/jedisct1/go-minisign`, MIT). A bad signature is a
+  hard failure. A release without one (v0.0.1, or a workflow run without the secret, which
+  warns) is installed only when the admin confirms "unsigned" (`allow_unsigned`), never
+  automatically. Rotating the key needs a release signed with the old key that ships the new
+  public key.
+- **Panel upgrade** (`POST /updates/upgrade`, or automatically in the window): refused up front
+  when the binary's directory is not writable by the panel's user. Steps:
+  `downloading` (SHA256SUMS, the signature, the archive for the panel's GOARCH into
+  `<data dir>/updates/<tag>/`) → `verifying` (signature, archive checksum, extract only the
+  expected regular files with size caps, panel and both agents checked against the single-binary
+  entries of SHA256SUMS, `berth-panel --version` must print the tag) → `backing_up`
+  (`VACUUM INTO <data dir>/backups/pre-<tag>-<ts>.db`, newest 3 kept; master key and CA are
+  files the new binary reuses as they are) → `installing` (the new agents into the
+  `/downloads/` directory: `--agent-binaries`, default `<data dir>/agent-binaries`; the
+  replaced ones are kept in `updates/agents-prev/`) → `restarting`: `pending.json` is written,
+  then the new panel is written next to the executable (symlinks resolved), fsynced and renamed
+  over it, the old one kept as `<exe>.prev`. The panel then shuts down cleanly (HTTP drained,
+  store closed) and exits with status 75 under a supervisor (`INVOCATION_ID`/`NOTIFY_SOCKET`
+  from systemd, or `BERTH_SUPERVISED=1`; the unit needs `Restart=always`), else re-executes
+  itself (`execve`). Apps keep running: only the panel UI/API is away for a few seconds.
+- **Rollback** (`updates.Guard`, first thing in `main`): the new binary finds `pending.json`
+  with `to` = its version and is on trial. It counts its starts; it is healthy once its own
+  HTTP API answers (`/api/v1/setup`), which deletes `pending.json` and writes
+  `last-result.json`. If `run` fails (a migration, a listener), it does not serve within 60 s,
+  or it already had 3 starts without becoming healthy (crashes before the guard could act), it
+  restores `<exe>.prev`, the database backup (removing the failed run's `-wal`/`-shm`) and the
+  agent binaries, marks `pending.json` `rolled_back` and exits, so the supervisor starts the old
+  panel, which records the failed result (shown in the UI; that version is not retried
+  automatically). An old binary that starts with a `pending.json` for another version (the swap
+  never happened) discards it and restores the agents.
+- **Agent rollout**: after a healthy panel upgrade (and on `POST /updates/agents`), the panel
+  sends `UpdateAgent{version, sha256, url}` to connected agents whose Hello says
+  `self_update` (field 21; `arch` field 20). The URL is `<panel URL>/downloads/berth-agent-linux-<arch>`;
+  the SHA-256 comes over the mTLS stream, so the download needs no trust of its own (system
+  roots plus the panel CA). The agent verifies the digest, runs `<new> version`, swaps itself
+  next to its executable (keeping `.prev`), answers ok and exits 75 a second later for systemd
+  (`berth-agent.service` has `Restart=always`), or re-executes itself. Workers go in batches of 3,
+  ingress nodes one at a time and last; a node counts as done when it reconnects on the new
+  version and, for an ingress node, `RefreshNode` confirms its routes. The rollout stops at the
+  first failure. Nodes offline during the rollout are updated when they reconnect if automatic
+  upgrades are on, else shown "pending". Agents without `self_update` are shown "manual" with a
+  one-line command.
+- **Version skew**: the panel supports agents one version older (the protocol only grows
+  additively: new fields and new commands; an old agent answers "unknown command" to a new
+  command and the panel keeps working with what its Hello reports). A newer agent with an older
+  panel is not supported, which is why a rolled-back panel also restores the agent binaries it
+  serves.
+- **Automatic upgrades** (off by default): only signed releases, only inside the window
+  (`HH:MM`–`HH:MM` UTC, default 03:00–05:00, may wrap midnight), never a version that already
+  rolled back; audited with an empty actor.
+- **Proven by**: `internal/selfupdate` (semver incl. prereleases, swap/restore, checksum, size
+  cap), `internal/panel/updates` (npm/GitHub fakes: publishing, 401/403/rate limit, 404 repo,
+  token not sent to the storage host; signature good/bad/missing/swapped sums; tampered archive;
+  wrong `--version`; guard: healthy, rollback, too many starts, interrupted swap; full upgrade
+  with backups pruned and rollback restoring binary, DB and agents; unwritable binary; auto
+  window and unsigned refusal; rollout batches, one ingress at a time, stop on failure, routes
+  must confirm, old agents), `internal/agent/selfupdate_test.go` (UpdateAgent end to end over
+  the stream: bad digest, wrong version, bad URL, same version, swap and restart),
+  `internal/panel/api/updates_test.go` (platform admin only, token never returned or stored in
+  clear, validation, audit).

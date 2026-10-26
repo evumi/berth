@@ -702,6 +702,93 @@ export interface ConfigToken {
   previous_valid_until?: string
 }
 
+// ---------- Updates (platform admin; docs/API.md "Updates") ----------
+
+export type UpgradeState =
+  | 'idle'
+  | 'downloading'
+  | 'verifying'
+  | 'backing_up'
+  | 'installing'
+  | 'restarting'
+  | 'agents'
+  | 'done'
+  | 'failed'
+
+export type UpdateErrorCode = 'token_missing' | 'token_invalid' | 'not_found' | 'rate_limited' | 'network' | ''
+
+export type NodeUpdateState = 'current' | 'pending' | 'updating' | 'failed' | 'manual' | 'offline'
+
+export interface UpdateSettings {
+  repo: string
+  auto_upgrade: boolean
+  /** HH:MM, UTC. */
+  window_start: string
+  window_end: string
+  prerelease: boolean
+  token_set: boolean
+  token_last4?: string
+  token_source: 'settings' | 'env' | ''
+}
+
+export interface UpgradeProgress {
+  state: UpgradeState
+  target?: string
+  error?: string
+  started_at?: string
+  finished_at?: string
+  agents?: { total: number; done: number; failed: number; node?: string }
+}
+
+export interface UpdateResult {
+  from: string
+  to: string
+  ok: boolean
+  rolled_back: boolean
+  error?: string
+  at: string
+}
+
+export interface UpdateNode {
+  id: string
+  name: string
+  ingress: boolean
+  status: NodeStatus
+  version: string
+  update: NodeUpdateState
+  error?: string
+  manual_command?: string
+}
+
+export interface UpdateStatus {
+  current: string
+  dev: boolean
+  latest: string
+  available: boolean
+  publishing: boolean
+  signed: boolean
+  /** Release body: untrusted text, rendered as plain text. */
+  notes: string
+  release_url?: string
+  published_at?: string
+  checked_at?: string
+  next_check_at?: string
+  error?: string
+  error_code?: UpdateErrorCode
+  settings: UpdateSettings
+  restart: string
+  upgrade: UpgradeProgress
+  last_result: UpdateResult | null
+  nodes: UpdateNode[]
+}
+
+export interface UpdateSettingsInput {
+  auto_upgrade?: boolean
+  window_start?: string
+  window_end?: string
+  prerelease?: boolean
+}
+
 // ---------- Panel domain (platform admins; docs/API.md "Panel domain") ----------
 
 /** 'none' while no domain is set ('' from older panels). */
