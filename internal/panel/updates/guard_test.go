@@ -1,6 +1,7 @@
 package updates
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"os"
@@ -79,8 +80,14 @@ func TestGuardHealthy(t *testing.T) {
 	if err != nil || !g.Trial() {
 		t.Fatalf("trial: %v %v", g.Trial(), err)
 	}
+	waited := make(chan bool)
+	go func() { waited <- g.WaitHealthy(context.Background()) }()
 	if !g.Healthy() {
 		t.Fatal("the update asked for the agents")
+	}
+	// The manager starts before the panel serves; it waits for the trial to end.
+	if !<-waited {
+		t.Fatal("WaitHealthy must report the requested agent rollout")
 	}
 	if g.Trial() || !g.AgentsRequested() {
 		t.Fatal("after Healthy")
@@ -157,7 +164,7 @@ func TestGuardInterruptedSwap(t *testing.T) {
 
 func TestGuardNothingPending(t *testing.T) {
 	g, err := StartGuard(t.TempDir(), "v0.0.1", quiet)
-	if err != nil || g.Trial() || g.Healthy() {
+	if err != nil || g.Trial() || g.Healthy() || g.WaitHealthy(context.Background()) {
 		t.Fatal("no pending update")
 	}
 	if err := g.Rollback(errors.New("x")); err != nil {

@@ -1,6 +1,7 @@
 package updates
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,14 +110,15 @@ type Guard struct {
 	mu      sync.Mutex
 	pending *Pending // non-nil while this process is on trial
 	healthy bool
-	agents  bool // the finished update asked for an agent rollout
+	done    chan struct{} // closed when the trial ends healthy
+	agents  bool          // the finished update asked for an agent rollout
 }
 
 // StartGuard runs first thing in main, before the database is opened. It returns
 // ErrRolledBack when this binary had too many failed starts and was replaced by the previous
 // one: the caller must exit right away.
 func StartGuard(dataDir, version string, log *slog.Logger) (*Guard, error) {
-	g := &Guard{dataDir: dataDir, version: version, log: log}
+	g := &Guard{dataDir: dataDir, version: version, log: log, done: make(chan struct{})}
 	var p Pending
 	err := readJSON(pendingPath(dataDir), &p)
 	if errors.Is(err, os.ErrNotExist) {
@@ -172,6 +174,7 @@ func (g *Guard) Healthy() bool {
 	}
 	g.healthy = true
 	g.agents = p.Agents
+	close(g.done)
 	g.mu.Unlock()
 	g.finish(Result{From: p.From, To: p.To, OK: true})
 	if p.AgentPrev != "" {
@@ -219,6 +222,23 @@ func (g *Guard) AgentsRequested() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.agents
+}
+
+// WaitHealthy waits for the trial to end healthy and reports whether the update asked for an
+// agent rollout. It returns false at once when this process is not on trial.
+func (g *Guard) WaitHealthy(ctx context.Context) bool {
+	g.mu.Lock()
+	trial := g.pending != nil
+	g.mu.Unlock()
+	if !trial {
+		return false
+	}
+	select {
+	case <-g.done:
+		return g.AgentsRequested()
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (g *Guard) finish(r Result) {

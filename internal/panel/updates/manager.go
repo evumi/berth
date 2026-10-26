@@ -345,8 +345,11 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.ctx = ctx
 	m.check.nextCheck = m.now().Add(m.cfg.FirstCheck)
 	m.mu.Unlock()
-	if m.d.Guard != nil && m.d.Guard.AgentsRequested() {
+	if m.d.Guard != nil {
 		go func() {
+			if !m.d.Guard.WaitHealthy(ctx) {
+				return
+			}
 			// Agents reconnect within seconds of the panel restart; give them a moment.
 			select {
 			case <-ctx.Done():
