@@ -2,6 +2,7 @@
 # Berth node installer, served by the panel at /install.sh.
 #
 #   curl -fsSL <panel>/install.sh | sh -s -- --panel HOST:7001 --token TOKEN --ca-sha256 FP [--ingress]
+#   curl -fsSL <panel>/install.sh | sh -s -- --gvisor-only     (add gVisor to an installed node)
 #
 # Only the values below are filled in by the panel (from its own configuration and the agent
 # binaries on its disk, validated server-side). Everything else comes from flags, which are
@@ -34,15 +35,22 @@ BACKEND_IP=''
 PUBLIC_IP=''
 NODE_NAME=''
 CHECK_ONLY=0
+GVISOR=1
+GVISOR_ONLY=0
+YES=0
 
 die() {
 	printf 'berth install: %s\n' "$*" >&2
 	exit 1
 }
+step() { printf 'berth install: %s\n' "$*"; }
+info() { printf 'berth install:   %s\n' "$*"; }
+warn() { printf 'berth install: warning: %s\n' "$*" >&2; }
 
 usage() {
 	cat <<'USAGE'
 usage: install.sh --panel HOST:PORT --token TOKEN --ca-sha256 FINGERPRINT [options]
+       install.sh --gvisor-only [--yes]
 
   --panel HOST:PORT      panel gRPC address (from the join command)
   --token TOKEN          one-time join token
@@ -52,6 +60,10 @@ usage: install.sh --panel HOST:PORT --token TOKEN --ca-sha256 FINGERPRINT [optio
   --backend-ip IP        address container ports publish on (default: mesh IP, else 127.0.0.1)
   --public-ip IP         public IP of this node
   --hostname NAME        node name shown in the panel (default: system hostname)
+  --no-gvisor            do not install gVisor (runsc); user containers then use runc
+  --gvisor-only          only install gVisor on a node that is already installed, then
+                         restart berth-agent (no other argument needed)
+  --yes                  restart Docker for gVisor without asking even when containers run
   --check-args           validate the arguments, print them and exit
 USAGE
 }
@@ -60,6 +72,57 @@ need_value() {
 	[ "$2" -ge 2 ] || die "$1 needs a value"
 }
 
+check_basics() {
+	[ "$(id -u)" = 0 ] || die "run as root (curl ... | sudo sh -s -- ...)"
+	command -v curl >/dev/null 2>&1 || die "curl is required"
+	command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required (coreutils)"
+	command -v systemctl >/dev/null 2>&1 || die "systemd is required"
+	if ! command -v docker >/dev/null 2>&1; then
+		die "Docker is required. Install Docker Engine first: https://docs.docker.com/engine/install/ (e.g. curl -fsSL https://get.docker.com | sh)"
+	fi
+	docker info >/dev/null 2>&1 || die "Docker is installed but not running (systemctl start docker)"
+}
+
+# download_agent fetches this architecture's agent into $TMP/berth-agent and checks it. The
+# checksum is part of this script (computed by the panel from the binary on its disk), not
+# fetched next to the binary, so a swapped download cannot bring its own.
+download_agent() {
+	case "$(uname -m)" in
+	x86_64 | amd64) ARCH=amd64; WANT=$AGENT_SHA256_AMD64 ;;
+	aarch64 | arm64) ARCH=arm64; WANT=$AGENT_SHA256_ARM64 ;;
+	*) die "unsupported architecture: $(uname -m)" ;;
+	esac
+	case "$WANT" in
+	'') die "the panel has no berth-agent binary for $ARCH (panel flag --agent-binaries)" ;;
+	*[!a-f0-9]*) die "malformed agent checksum in the installer" ;;
+	esac
+	[ "${#WANT}" = 64 ] || die "malformed agent checksum in the installer"
+	TMP=$(mktemp -d)
+	trap 'rm -rf "$TMP"' EXIT
+	trap 'exit 130' INT TERM
+	echo "berth install: downloading berth-agent ($ARCH)"
+	curl -fsSL "$PANEL_URL/downloads/berth-agent-linux-$ARCH" -o "$TMP/berth-agent" || die "download failed"
+	GOT=$(sha256sum "$TMP/berth-agent" | cut -d ' ' -f 1)
+	[ "$WANT" = "$GOT" ] || die "checksum mismatch for the downloaded agent"
+	chmod 0755 "$TMP/berth-agent"
+}
+
+# gvisor_only adds gVisor to a node that is already installed. The panel's current agent
+# (verified like an install) does the daemon.json merge, so an older installed agent works too.
+gvisor_only() {
+	check_basics
+	download_agent
+	GV_AGENT=$TMP/berth-agent
+	gvisor_setup
+	if [ "$GV_NEW" = 1 ] && systemctl is-active --quiet berth-agent.service; then
+		systemctl restart berth-agent.service || die "systemctl restart berth-agent failed"
+		echo "berth install: restarted berth-agent; the node page shows gVisor within a minute"
+	elif [ "$GV_READY" = 1 ]; then
+		echo "berth install: gVisor is active; the node page shows it within a minute"
+	fi
+}
+
+[[template "gvisor.sh"]]
 main() {
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -78,11 +141,20 @@ while [ $# -gt 0 ]; do
 	--public-ip=*) PUBLIC_IP=${1#*=}; shift ;;
 	--hostname) need_value "$1" $#; NODE_NAME=$2; shift 2 ;;
 	--hostname=*) NODE_NAME=${1#*=}; shift ;;
+	--no-gvisor) GVISOR=0; shift ;;
+	--gvisor) GVISOR=1; shift ;;
+	--gvisor-only) GVISOR_ONLY=1; shift ;;
+	--yes | -y) YES=1; shift ;;
 	--check-args) CHECK_ONLY=1; shift ;;
 	-h | --help) usage; exit 0 ;;
 	*) die "unknown argument: $1 (see --help)" ;;
 	esac
 done
+
+if [ "$GVISOR_ONLY" = 1 ]; then
+	gvisor_only
+	exit 0
+fi
 
 # ---------- validation: every value ends up in argv or the systemd unit ----------
 
@@ -132,21 +204,14 @@ if [ "$INSECURE" = 1 ]; then
 fi
 
 if [ "$CHECK_ONLY" = 1 ]; then
-	printf 'panel=%s\ntoken=%s\nca_sha256=%s\ningress=%s\ndata_dir=%s\nbackend_ip=%s\npublic_ip=%s\nhostname=%s\n' \
-		"$PANEL" "$TOKEN" "$CA_SHA256" "$INGRESS" "$DATA_DIR" "$BACKEND_IP" "$PUBLIC_IP" "$NODE_NAME"
+	printf 'panel=%s\ntoken=%s\nca_sha256=%s\ningress=%s\ndata_dir=%s\nbackend_ip=%s\npublic_ip=%s\nhostname=%s\ngvisor=%s\n' \
+		"$PANEL" "$TOKEN" "$CA_SHA256" "$INGRESS" "$DATA_DIR" "$BACKEND_IP" "$PUBLIC_IP" "$NODE_NAME" "$GVISOR"
 	exit 0
 fi
 
 # ---------- host checks ----------
 
-[ "$(id -u)" = 0 ] || die "run as root (curl ... | sudo sh -s -- ...)"
-command -v curl >/dev/null 2>&1 || die "curl is required"
-command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required (coreutils)"
-command -v systemctl >/dev/null 2>&1 || die "systemd is required"
-if ! command -v docker >/dev/null 2>&1; then
-	die "Docker is required. Install Docker Engine first: https://docs.docker.com/engine/install/ (e.g. curl -fsSL https://get.docker.com | sh)"
-fi
-docker info >/dev/null 2>&1 || die "Docker is installed but not running (systemctl start docker)"
+check_basics
 if [ ! -c /dev/net/tun ]; then
 	if [ "$MESH" = 1 ]; then
 		die "/dev/net/tun is missing: the node mesh needs TUN (on a VPS, enable TUN/TAP in the provider panel)"
@@ -157,27 +222,9 @@ if [ "$MESH" = 1 ] && ! command -v tailscale >/dev/null 2>&1; then
 	die "the panel runs a node mesh: install the Tailscale client first (https://tailscale.com/download/linux, e.g. curl -fsSL https://tailscale.com/install.sh | sh). The panel logs it in to its own Headscale; do not log in to tailscale.com."
 fi
 
-case "$(uname -m)" in
-x86_64 | amd64) ARCH=amd64; WANT=$AGENT_SHA256_AMD64 ;;
-aarch64 | arm64) ARCH=arm64; WANT=$AGENT_SHA256_ARM64 ;;
-*) die "unsupported architecture: $(uname -m)" ;;
-esac
-
 # ---------- agent binary ----------
 
-# The checksum is part of this script (computed by the panel from the binary on its disk),
-# not fetched next to the binary, so a swapped download cannot bring its own.
-case "$WANT" in
-'') die "the panel has no berth-agent binary for $ARCH (panel flag --agent-binaries)" ;;
-*[!a-f0-9]*) die "malformed agent checksum in the installer" ;;
-esac
-[ "${#WANT}" = 64 ] || die "malformed agent checksum in the installer"
-TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT INT TERM
-echo "berth install: downloading berth-agent ($ARCH)"
-curl -fsSL "$PANEL_URL/downloads/berth-agent-linux-$ARCH" -o "$TMP/berth-agent" || die "download failed"
-GOT=$(sha256sum "$TMP/berth-agent" | cut -d ' ' -f 1)
-[ "$WANT" = "$GOT" ] || die "checksum mismatch for the downloaded agent"
+download_agent
 mkdir -p "$(dirname "$BIN")"
 cp "$TMP/berth-agent" "$BIN.new"
 chmod 0755 "$BIN.new"
@@ -200,6 +247,15 @@ fi
 if [ -n "$REGISTRY_ADDR" ]; then
 	"$BIN" trust-registry --data-dir "$ROOT$DATA_DIR" --server "$REGISTRY_ADDR" --certs-dir "$ROOT/etc/docker/certs.d" ||
 		die "could not trust the panel registry"
+fi
+
+# ---------- gVisor ----------
+
+if [ "$GVISOR" = 1 ]; then
+	GV_AGENT=$BIN
+	gvisor_setup
+else
+	echo "berth install: skipping gVisor (--no-gvisor): user containers use Docker's default runtime (runc)"
 fi
 
 # ---------- Traefik (ingress nodes) ----------

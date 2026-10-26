@@ -629,6 +629,29 @@ behaves exactly as in P0 (nodes publish on their `--backend-ip`, LAN mode).
   on `<data dir>/traefik/dynamic` mounted at the same path) and installs
   `berth-agent.service`. Join command:
   `curl -fsSL <panel>/install.sh | sh -s -- --panel <grpc> --token <t> --ca-sha256 <fp> [--ingress]`.
+  It also sets up gVisor unless `--no-gvisor` (`--gvisor-only` does just that on an installed
+  node): runsc from gVisor's signed apt repository, else the release tarball checked against
+  its `.sha512`; a `runsc do` probe first (a kernel that cannot run it leaves Docker alone);
+  `berth-agent setup-runtime` merges the runtime into `/etc/docker/daemon.json` (backup kept);
+  Docker restarts only when no container runs, live-restore is on, or the operator confirms
+  (`--yes`); a `docker run --runtime=runsc` smoke test, and on failure the runtime is removed
+  again. gVisor problems only warn: containers then use runc. The shell code is
+  `internal/panel/install/gvisor.sh`, shared verbatim with the control-node installer.
+- **Control-node install** (`scripts/install.sh`, attached to every release and listed in the
+  signed `SHA256SUMS`): one POSIX sh script installs the panel, the local agent (first ingress +
+  worker, enrolled with `bootstrap-join.env`), Traefik (same flags as above) and gVisor from a
+  GitHub release (API asset downloads with a token from a 0600 header file) or `--from-dir`.
+  It verifies the signature when `minisign` is present and every sha256 before running
+  anything it downloaded. Layout: `/opt/berth/berth-panel` in a directory owned by the `berth`
+  user (the self-update swaps it in place, §19), `/usr/local/bin/berth-agent` (root), data in
+  `/var/lib/berth/{panel,agent}`, flags in `/etc/berth/{panel,agent}.env` (0600), units with
+  `Restart=always` and `StartLimitIntervalSec=0` (the update guard needs restarts). The panel
+  runs unprivileged under a systemd sandbox (write access to its data and binary directories
+  only; no Docker unless `--registry`); the agent runs as root (Docker, iptables, tailscale).
+  Before a domain is bound the panel listens on `0.0.0.0:7000` with no `--panel-url`, and
+  `--advertise-grpc <public IP>:7001`; binding a panel domain (§6) moves it to HTTPS.
+  Reruns are idempotent (settings kept in `/etc/berth/install.env`, unchanged services not
+  restarted, a DB copy before a version change, no silent downgrade); `--uninstall [--purge]`.
 - **ACL policy** (rendered from the node list, pushed only when it changes, every 30 s and on
   node changes): one host alias per node with a verified tailnet IP; ingress nodes may reach
   workers' published port range (Docker's ephemeral range, `32768-60999`, configurable);

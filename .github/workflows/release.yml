@@ -1,6 +1,7 @@
 # Release on a version tag (v0.0.1, v0.1.0, v1.2.3-rc.1 …):
 #   1. test   go vet + go test -race, web typecheck + unit tests, JS SDK tests
 #   2. build  berth-panel / berth-agent for linux amd64 + arm64, web UI embedded, GitHub Release
+#             (with scripts/install.sh, the control-node installer, as the asset install.sh)
 #   3. npm    @evumi/berth-config and @evumi/berth at the tag's version, on npmjs.org and on
 #             GitHub Packages
 #
@@ -130,6 +131,8 @@ jobs:
           done
           # Single binaries for scripted installs.
           cp out/berth-panel-linux-* out/berth-agent-linux-* dist/
+          # The control-node installer, listed in (and signed with) SHA256SUMS like the binaries.
+          cp scripts/install.sh dist/install.sh
           (cd dist && sha256sum * > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: Sign SHA256SUMS

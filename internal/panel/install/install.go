@@ -32,6 +32,13 @@ const DefaultTraefikImage = "traefik:v3.5.4@sha256:4df0a50fcf71b454c0d7ad1767577
 //go:embed install.sh.tmpl
 var scriptTmpl string
 
+// gvisorScript is the gVisor part of the node installer, also copied verbatim into the
+// control-node installer (scripts/install.sh; a test keeps the copies identical). It has no
+// template actions.
+//
+//go:embed gvisor.sh
+var gvisorScript string
+
 // Binaries served under /downloads/.
 var binaries = []string{"berth-agent-linux-amd64", "berth-agent-linux-arm64"}
 
@@ -99,6 +106,9 @@ func New(cfg Config) (*Handler, error) {
 	}
 	t, err := template.New("install.sh").Delims("[[", "]]").Option("missingkey=error").Parse(scriptTmpl)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := t.New("gvisor.sh").Parse(gvisorScript); err != nil {
 		return nil, err
 	}
 	return &Handler{cfg: cfg, tmpl: t, sums: map[string]sumEntry{}, disabled: disabled, insecure: insecure}, nil

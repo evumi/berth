@@ -52,50 +52,47 @@ cd web && pnpm typecheck && pnpm build && pnpm screenshots && pnpm e2e:real
 
 ## 服务器安装
 
-控制节点可以先用 IP 装起来，再在界面里绑定域名：
+一条命令把一台新的 Linux 服务器（amd64 / arm64，systemd，已装 Docker Engine）装成控制节点：面板、本机 agent（第一个入口 + 工作节点）、Traefik（80/443，自动 HTTPS）和 gVisor。仓库和发布是私有的，下载要 GitHub 令牌；在登录了 `gh` 的机器上：
 
 ```sh
-berth-panel --data-dir /var/lib/berth/panel --base-domain apps.example.com \
-  --acme-email ops@example.com --http 0.0.0.0:7000 --grpc 0.0.0.0:7001 --public-ip <服务器公网 IP>
+gh release download --repo evumi/berth --pattern install.sh --output - | sudo sh
+# 带参数：... | sudo sh -s -- --domain berth.example.com --acme-email ops@example.com
 ```
 
-1. 打开 `http://<服务器 IP>:7000` 完成初始化（7000 端口只在装机时临时放开，绑好域名后建议防火墙关掉）。
-2. 把域名（如 `berth.example.com`）的 A/AAAA 记录指向入口节点的公网 IP。
+脚本本身也是发布里的文件（列在签过名的 `SHA256SUMS` 里），可以先下载、校验、看一遍再 `sudo sh install.sh [参数]`。仓库公开后不需要 gh：`curl -fsSL https://github.com/evumi/berth/releases/latest/download/install.sh | sudo sh`。
+
+脚本按顺序：检查 root、架构、systemd、Docker、`/dev/net/tun`（只有多服务器组网需要，缺了只警告）、端口 80/443/7000/7001 和磁盘；下载最新发布（`--version vX.Y.Z` 指定版本），先校验 `SHA256SUMS` 的签名（装了 `minisign` 时，用内置的发布公钥；`--require-signature` 时没签名或没 minisign 就停）和每个文件的 sha256，校验通过之前不运行任何下载的程序；然后安装、启动并注册本机节点，最后打印面板地址。
+
+- **令牌**：`--github-token-file <文件>`，或环境变量 `GITHUB_TOKEN`（`sudo -E`），或 `gh auth token`（root 没登录时用 sudo 前的用户的）。令牌只写进临时目录里 0600 的请求头文件交给 curl，不出现在命令行参数和输出里。fine-grained 令牌只给这个仓库的 Contents: Read-only 就够。
+- **离线安装**：把发布里的 `berth_<版本>_linux_<架构>.tar.gz`、`SHA256SUMS`（和 `SHA256SUMS.minisig`、`install.sh`）放到一个目录，`sudo sh install.sh --from-dir <目录>`。
+- **参数**（都会记在 `/etc/berth/install.env`，重跑时沿用；传空值如 `--domain ''` 清掉）：`--domain berth.example.com`（一开始就绑面板域名，立即申请证书）、`--acme-email`、`--base-domain apps.example.com`、`--public-ip`（默认自动探测：默认路由的公网地址，否则云厂商元数据）、`--http`（默认 `0.0.0.0:7000`）、`--data-dir`（默认 `/var/lib/berth`）、`--no-traefik`（自带 Traefik 时）、`--no-gvisor`。没装 Docker 时加 `--install-docker`（用 get.docker.com）。
+- **gVisor**：默认安装（Debian/Ubuntu 用 gVisor 官方签名的 apt 源，其他系统用官方发布包并校验 sha512），用 `berth-agent setup-runtime` 把 `runsc` 合并进 `/etc/docker/daemon.json`（保留原有配置，旧文件留作 `.bak`），重启 Docker 后用一个测试容器确认能跑。机器上已经有容器在跑而 Docker 没开 `live-restore` 时，重启 Docker 会让它们重启，脚本先问（`--yes` 不问；没有终端时跳过并说明怎么补做）。内核或虚拟化不支持 gVisor 时只警告，用户容器继续用 runc。已有节点补装：控制节点重跑安装脚本（`--gvisor` 取消之前的 `--no-gvisor`），其他节点执行 `curl -fsSL https://<面板域名>/install.sh | sudo sh -s -- --gvisor-only`。
+
+装完后：
+
+1. 打开 `http://<服务器 IP>:7000` 创建第一个管理员（在这之前，能访问这个端口的人都能抢先创建，所以装完马上做）。
+2. 把域名（如 `berth.example.com`）的 A/AAAA 记录指向这台服务器。
 3. 「设置 → 平台 → 面板域名」填入域名：先检查 DNS（显示解析到的地址和期望的入口节点地址），保存后自动申请证书（Let's Encrypt HTTP-01，经入口节点的 Traefik；配了 `BERTH_CLOUDFLARE_TOKEN` 时预览通配符走 DNS-01）。
-4. 证书签发后点「切换到 https://berth.example.com」。之后安装脚本、加入节点命令、预览登录跳转、GitHub 链接都用新地址；会话按域名区分，需要在新地址重新登录。节点连接的 gRPC 地址不变。安装脚本只通过 https 提供，所以用 IP 装的控制面要绑好域名后才能加入其他节点（本机第一个节点用 `bootstrap-join.env`）。
-5. 可选打开「只允许通过域名访问」：用 IP 或 http 访问会跳转到域名（`localhost` / `127.0.0.1` 除外，供 SSH 隧道救急）。
+4. 证书签发后点「切换到 https://berth.example.com」。之后安装脚本、加入节点命令、预览登录跳转、GitHub 链接都用新地址；会话按域名区分，需要在新地址重新登录。节点连接的 gRPC 地址不变。节点安装脚本只通过 https 提供，所以要绑好域名后才能加入其他节点。
+5. 防火墙关掉 7000（或重跑安装脚本加 `--http 127.0.0.1:7000`）；可选打开「只允许通过域名访问」：用 IP 或 http 访问会跳转到域名（`localhost` / `127.0.0.1` 除外，供 SSH 隧道救急）。
 
 在界面里创建了 GitHub App 的话，切换后到「设置 → 平台 → GitHub App」点「更新 Webhook 地址」（通过 GitHub API 自动改），再按提示到 GitHub 的 App 设置里把 Setup URL 和 Callback URL 改成新地址（GitHub 没有改这两项的 API），改完点「我已在 GitHub 上更新」。
-域名填错把自己锁在外面时：停掉 panel，执行 `berth-panel --data-dir /var/lib/berth/panel --reset-panel-domain`，再启动，就回到 `--panel-url`（或 `--http` 地址）。
+域名填错把自己锁在外面时：`systemctl stop berth-panel`，执行 `sudo -u berth berth-panel --data-dir /var/lib/berth/panel --reset-panel-domain`，再 `systemctl start berth-panel`，就回到 `http://<IP>:7000`。
 
-也可以一开始就用 `--panel-url https://berth.example.com --http 127.0.0.1:7000` 启动（界面里绑定的域名优先，`--panel-url` 一直保留可用）。
+装好的东西：
 
-控制节点建议用 systemd 跑，自动升级依赖它在面板退出后重新拉起（`Restart=always`）。二进制所在目录要让服务用户可写，面板才能原地替换自己：
+| 位置 | 内容 |
+|---|---|
+| `/opt/berth/berth-panel` | 面板二进制，目录归 `berth` 用户：面板自升级时把新版本写在旁边再原子替换，旧的留作 `berth-panel.prev`。`/usr/local/bin/berth-panel` 链接到它 |
+| `/usr/local/bin/berth-agent` | agent（root 运行，自升级同样留 `.prev`） |
+| `/var/lib/berth/panel`、`/var/lib/berth/agent` | 数据（0700）；新节点下载的 agent 在 `panel/agent-binaries/` |
+| `/etc/berth/panel.env`、`agent.env` | 启动参数（0600）。安装脚本每次重写 `BERTH_*_ARGS` 一行；自己加的参数写在 `BERTH_PANEL_EXTRA_ARGS` / `BERTH_AGENT_EXTRA_ARGS`，密钥（如 `BERTH_SMTP_PASSWORD=`）单独一行，重跑都会保留 |
+| `berth-panel.service`、`berth-agent.service` | `Restart=always`（自升级后以退出码 75 退出，由 systemd 拉起新版本）。面板以 `berth` 用户运行，带 systemd 沙箱，只能写自己的数据和二进制目录；它单机时不需要 Docker（只有 `--registry` 用到，届时把 `berth` 加进 `docker` 组）。agent 要操作 Docker、iptables 隔离规则和 tailscale，所以是 root |
+| 容器 `berth-traefik` | 固定版本的 Traefik，host 网络，80/443，API 和 metrics 只在 127.0.0.1 |
 
-```ini
-# /etc/systemd/system/berth-panel.service
-[Unit]
-Description=Berth panel
-After=network-online.target docker.service
-Wants=network-online.target
-
-[Service]
-User=berth
-Group=berth
-# /opt/berth 归 berth 用户所有：升级时新二进制写在旧的旁边再原子替换，旧的留作 berth-panel.prev
-ExecStart=/opt/berth/berth-panel --data-dir /var/lib/berth/panel \
-  --panel-url https://berth.example.com --base-domain apps.example.com \
-  --acme-email ops@example.com --http 127.0.0.1:7000 --grpc 0.0.0.0:7001
-# 可选：无界面安装时的 GitHub 令牌（界面里保存的优先）
-# Environment=BERTH_UPDATE_GITHUB_TOKEN_FILE=/etc/berth/github-token
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-```
-
-面板访问 Docker 需要 `berth` 用户在 `docker` 组里（或直接以 root 运行）。不在 systemd 下运行时，面板升级后会用 exec 原地重启自己。
+- **重跑**：同一条命令随时可以重跑，用于修复或升级：数据保留，版本变化时先停面板、把数据库备份到 `panel/backups/install-pre-*.db`（保留 3 份）再换二进制；没变的东西不重启。不会装比现有更旧的版本（`--allow-downgrade` 例外）。
+- **日志**：`journalctl -u berth-panel -f`、`journalctl -u berth-agent -f`、`docker logs -f berth-traefik`。
+- **卸载**：`sudo sh install.sh --uninstall` 停掉并删除服务、Traefik 和二进制，保留数据、设置、gVisor 和应用容器（再装一遍就接上）；加 `--purge` 连数据、Berth 的应用容器/网络/卷、以及安装脚本加的 gVisor 和 daemon.json 里的 runsc 一起删（先确认，`--yes` 不问）。
 
 其他节点：在界面「节点 → 添加节点」拿到一行命令（令牌只显示一次），在新服务器上以 root 执行：
 
@@ -103,9 +100,9 @@ WantedBy=multi-user.target
 curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example.com:7001 --token <令牌> --ca-sha256 <指纹> [--ingress]
 ```
 
-脚本会检查 Docker 和 `/dev/net/tun`，校验并安装 agent，注册节点，写 systemd 服务；入口节点还会启动 Traefik（80/443）。
+脚本会检查 Docker 和 `/dev/net/tun`，校验并安装 agent，注册节点，装 gVisor（`--no-gvisor` 跳过），写 systemd 服务；入口节点还会启动 Traefik（80/443）。控制节点的 7001/tcp 要对它们开放。
 
-多服务器需要再配：
+多服务器需要再配（加在 `/etc/berth/panel.env` 的 `BERTH_PANEL_EXTRA_ARGS`，密钥写成单独的环境变量行）：
 
 | 功能 | 参数 |
 |---|---|
@@ -126,7 +123,7 @@ curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example
 1. 跑测试：Go vet、`go test -race`、前端类型检查和单元测试、JS SDK 测试。
 2. 构建 linux amd64 / arm64 的 `berth-panel`、`berth-agent`（内嵌前端，版本号取自标签），发 GitHub Release：
    - `berth_<版本>_linux_<架构>.tar.gz`：`berth-panel`、`berth-agent`、`agent-binaries/`（两种架构的 agent，供 `--agent-binaries` 给新节点下载）
-   - 单独的二进制和 `SHA256SUMS`
+   - 单独的二进制、控制节点安装脚本 `install.sh`（`scripts/install.sh`）和覆盖它们全部的 `SHA256SUMS`
 3. 发布 npm 包 `@evumi/berth-config` 和 `@evumi/berth`，版本同标签：npmjs.org 一份（公开），GitHub Packages 一份（跟随仓库可见性）。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。
 
 仓库需要配置的 Secret：
@@ -136,14 +133,7 @@ curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example
 - `NPM_TOKEN`：有 `@evumi` 作用域发布权限的 npm automation token。
 - `MINISIGN_SECRET_KEY`：给 `SHA256SUMS` 签名（生成 `SHA256SUMS.minisig`），面板升级前用内置公钥（`internal/panel/updates.ReleasePublicKey`）验签。值是 minisign 私钥文件的完整内容；私钥加了密码时再配 `MINISIGN_PASSWORD`。没配时发布照常进行，但会打警告，这个版本面板不会自动升级，只能管理员手动确认「未签名的版本」后安装。签名工具 `tools/release-sign` 会拒绝公钥对不上的私钥。
 
-用发布包部署控制节点：
-
-```sh
-sha256sum -c SHA256SUMS --ignore-missing   # 和 tar 包在同一目录
-tar -xzf berth_v0.0.1_linux_amd64.tar.gz && cd berth_v0.0.1_linux_amd64
-./berth-panel --data-dir /var/lib/berth/panel --agent-binaries ./agent-binaries \
-  --panel-url https://berth.example.com --base-domain apps.example.com --acme-email ops@example.com
-```
+用发布包部署控制节点：见上面「服务器安装」（`install.sh`，离线时 `--from-dir`）。
 
 ## 升级
 
