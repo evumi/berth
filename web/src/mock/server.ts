@@ -793,6 +793,123 @@ on('DELETE', '/nodes/:n', (m) => {
   return json(204, undefined)
 })
 
+// ---------- platform: panel domain ----------
+// DNS works like the devserver's fake resolver: names starting "missing." have no records,
+// "wrong." resolve to 203.0.113.99, everything else to the ingress node tokyo-1 (198.51.100.20).
+// Certificates: a saved domain starts pending and the first GET after the save (the page's
+// 5 s poll) moves it to issued, or to failed for names starting "fail."; names starting
+// "pending." stay pending. ?pd=pending|failed|ready|switched starts from that state instead.
+const PD_BOOTSTRAP = 'http://203.0.113.10:7000'
+const pd = {
+  domain: '',
+  active: '',
+  https_only: false,
+  cert: { status: 'none' } as { status: string; error?: string; not_after?: string; retry_at?: string },
+  /** GETs left before a pending certificate settles. */
+  settleIn: 0,
+  updated_at: '',
+  switched_at: '',
+}
+const issuedCert = () => ({ status: 'issued', not_after: new Date(Date.now() + 89 * 86400_000).toISOString() })
+const failedCert = (d: string) => ({
+  status: 'failed',
+  error: `acme: error: 403 :: urn:ietf:params:acme:error:unauthorized :: Invalid response from http://${d}/.well-known/acme-challenge/x: 404`,
+  retry_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+})
+{
+  const preset = flag('pd', 'none')
+  const at = new Date(Date.now() - 3 * 3600_000).toISOString()
+  if (preset !== 'none') Object.assign(pd, { domain: preset === 'failed' ? 'fail.harbor.dev' : 'panel.harbor.dev', updated_at: at })
+  if (preset === 'pending') Object.assign(pd, { domain: 'pending.harbor.dev', cert: { status: 'pending' } })
+  if (preset === 'failed') pd.cert = failedCert(pd.domain)
+  if (preset === 'ready' || preset === 'switched') pd.cert = issuedCert()
+  if (preset === 'switched') Object.assign(pd, { active: pd.domain, https_only: true, switched_at: at })
+}
+function pdView() {
+  return {
+    domain: pd.domain,
+    active: pd.active,
+    https_only: pd.https_only && !!pd.active,
+    panel_url: pd.active ? `https://${pd.active}` : PD_BOOTSTRAP,
+    bootstrap_url: PD_BOOTSTRAP,
+    cert: pd.domain ? pd.cert : { status: 'none' },
+    ...(pd.active && pd.active !== pd.domain ? { active_cert: issuedCert() } : {}),
+    ...(ghMode !== 'off' && (pd.domain || pd.active)
+      ? { github: { setup_url: `https://${pd.domain || pd.active}/api/v1/github/setup`, webhook_url: `https://${pd.domain || pd.active}/api/v1/github/webhook` } }
+      : {}),
+    grpc_address: '203.0.113.10:7001',
+    updated_at: pd.updated_at || '0001-01-01T00:00:00Z',
+    switched_at: pd.switched_at || '0001-01-01T00:00:00Z',
+  }
+}
+function pdDns(domain: string) {
+  const expected = [
+    { ip: '198.51.100.20', node: 'tokyo-1' },
+    { ip: '203.0.113.10', node: '' },
+  ]
+  if (domain.startsWith('missing.'))
+    return { domain, status: 'not_found', resolved: [], expected, message: `${domain} has no A or AAAA records yet; add one pointing to 198.51.100.20` }
+  if (domain.startsWith('wrong.'))
+    return {
+      domain,
+      status: 'mismatch',
+      resolved: ['203.0.113.99'],
+      expected,
+      message: `${domain} resolves to 203.0.113.99, not to an ingress node (expected 198.51.100.20 or 203.0.113.10)`,
+    }
+  return { domain, status: 'ok', resolved: ['198.51.100.20'], expected, message: '' }
+}
+const pdInvalid = (d: string) =>
+  !/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(d) || d.startsWith('localhost') || /^[0-9.]+$/.test(d)
+const pdGuard = () => (platformAdmin ? null : err(403, 'forbidden', 'platform admins only'))
+on('GET', '/platform/panel-domain', () => {
+  const no = pdGuard()
+  if (no) return no
+  if (pd.domain && pd.cert.status === 'pending' && !pd.domain.startsWith('pending.') && --pd.settleIn <= 0)
+    pd.cert = pd.domain.startsWith('fail.') ? failedCert(pd.domain) : issuedCert()
+  return json(200, pdView())
+})
+on('PUT', '/platform/panel-domain', (_m, b) => {
+  const no = pdGuard()
+  if (no) return no
+  const d = String(b?.domain ?? '').trim().toLowerCase().replace(/\.$/, '')
+  if (d !== pd.domain) {
+    if (pdInvalid(d)) return err(422, 'invalid', 'domain must be one hostname such as berth.example.com (no scheme, port, IP or wildcard)', 'domain')
+    if (F.domains.some((x) => x.hostname === d)) return err(409, 'conflict', "this hostname is already a service's domain; remove it there first")
+    const dns = pdDns(d)
+    if (!b.skip_dns_check && dns.status !== 'ok') return err(422, 'invalid', dns.message, 'domain')
+    Object.assign(pd, { domain: d, cert: { status: 'pending' }, settleIn: 1 })
+  }
+  if (typeof b?.https_only === 'boolean') {
+    if (b.https_only && !pd.active) return err(422, 'invalid', 'switch the panel to the domain before redirecting other addresses to it', 'https_only')
+    pd.https_only = b.https_only
+  }
+  pd.updated_at = new Date().toISOString()
+  return json(200, pdView())
+})
+on('DELETE', '/platform/panel-domain', () => {
+  const no = pdGuard()
+  if (no) return no
+  Object.assign(pd, { domain: '', active: '', https_only: false, cert: { status: 'none' }, updated_at: '', switched_at: '' })
+  return json(204, undefined)
+})
+on('POST', '/platform/panel-domain/switch', () => {
+  const no = pdGuard()
+  if (no) return no
+  if (!pd.domain) return err(409, 'conflict', 'no panel domain is set')
+  if (pd.domain === pd.active) return err(409, 'conflict', 'the panel already uses this domain')
+  if (pd.cert.status !== 'issued') return err(409, 'conflict', 'the domain has no certificate yet; wait until it is issued')
+  Object.assign(pd, { active: pd.domain, switched_at: new Date().toISOString() })
+  return json(200, pdView())
+})
+on('POST', '/platform/panel-domain/dns-check', (_m, b) => {
+  const no = pdGuard()
+  if (no) return no
+  const d = String(b?.domain ?? '').trim().toLowerCase().replace(/\.$/, '')
+  if (pdInvalid(d)) return err(422, 'invalid', 'domain must be one hostname such as berth.example.com (no scheme, port, IP or wildcard)', 'domain')
+  return json(200, pdDns(d))
+})
+
 // ---------- P2: templates, compose, databases, backups, notifications ----------
 const DB = {
   postgres: { version: '17', image: 'postgres:17.11-alpine', port: 5432, url: 'POSTGRES_URL', mem: 512, mount: '/var/lib/postgresql/data', creds: ['POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB'] },

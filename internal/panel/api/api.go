@@ -24,6 +24,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -104,6 +105,12 @@ type Deps struct {
 	Credentials CredentialRevealer
 	// Config manages project config documents (config.go). Nil: those routes answer 503.
 	Config ConfigService
+	// PanelURL is the effective panel URL (panelurl.Provider): its hostnames are reserved like
+	// PanelHost, its origins accepted like PanelOrigin (old and new during a switch), and it
+	// decides the cookies' Secure flag per request (overriding Secure). Nil: the static fields.
+	PanelURL *panelurl.Provider
+	// PanelDomain is the platform panel domain setting (paneldomain.go). Nil: 503.
+	PanelDomain PanelDomain
 }
 
 type server struct {
@@ -188,6 +195,15 @@ func (s *server) routes() http.Handler {
 				r.Post("/join-tokens", s.createJoinToken)
 				r.Patch("/{node}", s.patchNode)
 				r.Delete("/{node}", s.deleteNode)
+			})
+
+			r.Route("/platform/panel-domain", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getPanelDomain)
+				r.Put("/", s.putPanelDomain)
+				r.Delete("/", s.deletePanelDomain)
+				r.Post("/switch", s.switchPanelDomain)
+				r.Post("/dns-check", s.checkPanelDomainDNS)
 			})
 
 			r.Route("/orgs/{org}", func(r chi.Router) {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/paneldomain"
 )
 
 // Error is an API error with a message that is safe to show. Handlers return it for
@@ -69,7 +70,13 @@ func mapError(err error) *Error {
 		return e
 	}
 	var mbe *http.MaxBytesError
+	var pin *paneldomain.InputError
+	var pst *paneldomain.ErrState
 	switch {
+	case errors.As(err, &pin):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: pin.Message, Field: pin.Field}
+	case errors.As(err, &pst):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: pst.Message}
 	case errors.Is(err, auth.ErrCSRF):
 		return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "missing or invalid CSRF token"}
 	case errors.As(err, &mbe):

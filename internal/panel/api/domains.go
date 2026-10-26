@@ -182,7 +182,11 @@ func (s *server) platformHost(host string) bool {
 // reservedHost reports the panel's own hostname and the mesh hostnames (Headscale, DERP): a
 // tenant domain with one of them would take over the panel's or the mesh's traffic.
 func (s *server) reservedHost(host string) bool {
-	for _, h := range append([]string{s.d.PanelHost}, s.d.ReservedHosts...) {
+	all := append([]string{s.d.PanelHost}, s.d.ReservedHosts...)
+	if s.d.PanelURL != nil {
+		all = append(all, s.d.PanelURL.Hosts()...) // the panel domain, read now: it changes at runtime
+	}
+	for _, h := range all {
 		if h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), "."); h != "" && h == host {
 			return true
 		}

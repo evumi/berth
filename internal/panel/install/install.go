@@ -39,6 +39,11 @@ var binaries = []string{"berth-agent-linux-amd64", "berth-agent-linux-arm64"}
 type Config struct {
 	// PanelURL is the public base URL the script downloads from (https in production).
 	PanelURL string
+	// PanelURLFunc, when set, is read for every request instead of PanelURL
+	// (panelurl.Provider.URL), so the script follows a switch to the panel domain (and an
+	// https domain lifts the "not https" refusal). A value that is not a plain http(s) URL is
+	// ignored and PanelURL is used.
+	PanelURLFunc func() string
 	// BinDir holds berth-agent-linux-amd64 and berth-agent-linux-arm64. Empty: downloads 404.
 	BinDir string
 	// TraefikImage for ingress nodes (default DefaultTraefikImage).
@@ -82,20 +87,9 @@ type sumEntry struct {
 // New validates the configuration that ends up inside the script.
 func New(cfg Config) (*Handler, error) {
 	cfg.PanelURL = strings.TrimRight(cfg.PanelURL, "/")
-	if !urlRE.MatchString(cfg.PanelURL) {
-		return nil, fmt.Errorf("install: panel URL %q is not a plain http(s) URL", cfg.PanelURL)
-	}
-	u, err := url.Parse(cfg.PanelURL)
+	disabled, insecure, err := checkURL(cfg.PanelURL, cfg.InsecureHTTP)
 	if err != nil {
-		return nil, fmt.Errorf("install: panel URL %q: %w", cfg.PanelURL, err)
-	}
-	disabled := ""
-	insecure := u.Scheme == "http"
-	if insecure && !loopbackHost(u.Hostname()) && !cfg.InsecureHTTP {
-		// The panel still starts (LAN setups without --panel-url end up here); only the
-		// installer refuses to serve.
-		disabled = fmt.Sprintf("the panel URL %s is not https, so nodes would download the agent in clear text; "+
-			"set --panel-url to an https URL, or start the panel with --insecure-http", cfg.PanelURL)
+		return nil, err
 	}
 	if cfg.TraefikImage == "" {
 		cfg.TraefikImage = DefaultTraefikImage
@@ -107,8 +101,39 @@ func New(cfg Config) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{cfg: cfg, tmpl: t, sums: map[string]sumEntry{}, disabled: disabled,
-		insecure: insecure && !loopbackHost(u.Hostname())}, nil
+	return &Handler{cfg: cfg, tmpl: t, sums: map[string]sumEntry{}, disabled: disabled, insecure: insecure}, nil
+}
+
+// checkURL validates a panel URL for the script: an error when it is not a plain http(s) URL;
+// disabled says why the installer refuses it (http on a non-loopback host without
+// --insecure-http); insecure is http on a non-loopback host that is allowed.
+func checkURL(panelURL string, allowHTTP bool) (disabled string, insecure bool, err error) {
+	if !urlRE.MatchString(panelURL) {
+		return "", false, fmt.Errorf("install: panel URL %q is not a plain http(s) URL", panelURL)
+	}
+	u, err := url.Parse(panelURL)
+	if err != nil {
+		return "", false, fmt.Errorf("install: panel URL %q: %w", panelURL, err)
+	}
+	plain := u.Scheme == "http" && !loopbackHost(u.Hostname())
+	if plain && !allowHTTP {
+		// The panel still starts (LAN setups without --panel-url end up here); only the
+		// installer refuses to serve.
+		return fmt.Sprintf("the panel URL %s is not https, so nodes would download the agent in clear text; "+
+			"set --panel-url to an https URL (or bind a panel domain in Settings), or start the panel with --insecure-http", panelURL), false, nil
+	}
+	return "", plain, nil
+}
+
+// current is the panel URL for this request and what checkURL says about it.
+func (h *Handler) current() (panelURL, disabled string, insecure bool) {
+	if h.cfg.PanelURLFunc != nil {
+		u := strings.TrimRight(h.cfg.PanelURLFunc(), "/")
+		if d, ins, err := checkURL(u, h.cfg.InsecureHTTP); err == nil {
+			return u, d, ins
+		}
+	}
+	return h.cfg.PanelURL, h.disabled, h.insecure
 }
 
 // loopbackHost reports whether host is localhost or a loopback IP (local development, where
@@ -121,8 +146,14 @@ func loopbackHost(host string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
+// SetPanelURLFunc sets Config.PanelURLFunc. Call it before serving.
+func (h *Handler) SetPanelURLFunc(f func() string) { h.cfg.PanelURLFunc = f }
+
 // Disabled explains why /install.sh is refused, or is "" when it is served.
-func (h *Handler) Disabled() string { return h.disabled }
+func (h *Handler) Disabled() string {
+	_, d, _ := h.current()
+	return d
+}
 
 // ErrNoBinary means the agent binary for an architecture is not on disk, so the script has
 // no checksum to verify it against.
@@ -132,8 +163,9 @@ var ErrNoBinary = errors.New("install: agent binary not available")
 // and baked in, so a tampered download cannot come with a matching checksum from the same
 // origin.
 func (h *Handler) Script() ([]byte, error) {
-	if h.disabled != "" {
-		return nil, errors.New("install: " + h.disabled)
+	panelURL, disabled, insecureHTTP := h.current()
+	if disabled != "" {
+		return nil, errors.New("install: " + disabled)
 	}
 	reg := ""
 	if h.cfg.RegistryAddr != nil {
@@ -147,7 +179,7 @@ func (h *Handler) Script() ([]byte, error) {
 		mesh = "1"
 	}
 	insecure := "0"
-	if h.insecure {
+	if insecureHTTP {
 		insecure = "1"
 	}
 	sums := map[string]string{}
@@ -165,7 +197,7 @@ func (h *Handler) Script() ([]byte, error) {
 	}
 	var b bytes.Buffer
 	err := h.tmpl.Execute(&b, map[string]string{
-		"PanelURL": h.cfg.PanelURL, "TraefikImage": h.cfg.TraefikImage, "RegistryAddr": reg, "Mesh": mesh,
+		"PanelURL": panelURL, "TraefikImage": h.cfg.TraefikImage, "RegistryAddr": reg, "Mesh": mesh,
 		"Insecure": insecure, "SHA256Amd64": sums["amd64"], "SHA256Arm64": sums["arm64"],
 	})
 	return b.Bytes(), err
@@ -204,9 +236,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/install.sh":
 		s, err := h.Script()
-		if h.disabled != "" {
+		if disabled := h.Disabled(); disabled != "" {
 			// Plain text, not a script: `curl -f | sh` fails on the status and shows nothing.
-			http.Error(w, "installer disabled: "+h.disabled, http.StatusServiceUnavailable)
+			http.Error(w, "installer disabled: "+disabled, http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {

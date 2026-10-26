@@ -34,6 +34,7 @@ type Store struct {
 	joinTokens  map[string]*core.JoinToken // by hex hash
 	nodes       map[string]*core.Node
 	certs       map[string]*core.Certificate
+	settings    map[string][]byte
 	acme        map[string]acmeToken
 	metrics     []store.MetricPoint
 	installs    map[string]*core.GitHubInstallation
@@ -372,6 +373,36 @@ func (y *system) Certificates(ctx context.Context) ([]core.Certificate, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+func (y *system) SystemSetting(ctx context.Context, key string) ([]byte, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.settings[key]
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (y *system) PutSystemSetting(ctx context.Context, key string, value []byte) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settings == nil {
+		s.settings = map[string][]byte{}
+	}
+	s.settings[key] = append([]byte(nil), value...)
+	return nil
+}
+
+func (y *system) DeleteSystemSetting(ctx context.Context, key string) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.settings, key)
+	return nil
 }
 
 func (y *system) PutACMEToken(ctx context.Context, token, keyAuth string, exp time.Time) error {

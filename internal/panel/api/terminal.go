@@ -183,7 +183,8 @@ func (e *termError) Error() string { return e.code + ": " + e.message }
 
 // sameOrigin is the WebSocket CSRF defence next to the token: browsers always send Origin on
 // WebSocket handshakes, and a page on another origin must not reach a terminal with the
-// user's cookies. The origin must be the configured panel origin or the request's own host.
+// user's cookies. The origin must be a panel origin (--panel-url's, the panel domain's, also
+// the one being switched to or from) or the request's own host.
 func (s *server) sameOrigin(r *http.Request) bool {
 	o := r.Header.Get("Origin")
 	if o == "" {
@@ -193,11 +194,13 @@ func (s *server) sameOrigin(r *http.Request) bool {
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.Path != "" {
 		return false
 	}
-	if s.d.Secure && u.Scheme != "https" {
+	if s.secure(r) && u.Scheme != "https" {
 		return false
 	}
-	if s.d.PanelOrigin != "" && strings.EqualFold(strings.TrimSuffix(s.d.PanelOrigin, "/"), u.Scheme+"://"+u.Host) {
-		return true
+	for _, o := range s.panelOrigins() {
+		if strings.EqualFold(o, u.Scheme+"://"+u.Host) {
+			return true
+		}
 	}
 	return strings.EqualFold(u.Host, r.Host)
 }

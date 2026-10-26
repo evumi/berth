@@ -353,6 +353,23 @@ func (s *systemStore) Certificates(ctx context.Context) ([]core.Certificate, err
 	return out, rows.Err()
 }
 
+func (s *systemStore) SystemSetting(ctx context.Context, key string) ([]byte, error) {
+	var v []byte
+	err := s.d.q.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, key).Scan(&v)
+	return v, mapErr(err, "setting")
+}
+
+func (s *systemStore) PutSystemSetting(ctx context.Context, key string, value []byte) error {
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO system_settings(key, value, updated_at) VALUES (?,?,?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`, key, value, ts(now()))
+	return mapErr(err, "setting")
+}
+
+func (s *systemStore) DeleteSystemSetting(ctx context.Context, key string) error {
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM system_settings WHERE key = ?`, key)
+	return mapErr(err, "setting")
+}
+
 func (s *systemStore) PutACMEToken(ctx context.Context, token, keyAuth string, expires time.Time) error {
 	_, err := s.d.q.ExecContext(ctx, `INSERT INTO acme_tokens(token, key_auth, expires_at) VALUES (?,?,?)
 		ON CONFLICT(token) DO UPDATE SET key_auth=excluded.key_auth, expires_at=excluded.expires_at`, token, keyAuth, ts(expires))
