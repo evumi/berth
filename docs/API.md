@@ -427,7 +427,8 @@ State:
   "cert": {"status": "pending", "error": "", "not_after": "…", "retry_at": "…"},
   "active_cert": {…},                  // only while active is set and differs from domain
   "github": {"setup_url": "https://berth.example.com/api/v1/github/setup",
-             "webhook_url": "https://berth.example.com/api/v1/github/webhook"}, // only with a GitHub App
+             "webhook_url": "https://berth.example.com/api/v1/github/webhook",
+             "callback_url": "https://berth.example.com/api/v1/github/oauth/callback"}, // only with a GitHub App
   "grpc_address": "203.0.113.7:7001",  // agents keep dialing this; never changed by a switch
   "updated_at": "…", "switched_at": "…"
 }
@@ -444,32 +445,83 @@ After a switch, the panel URL in install commands (`POST /nodes/join-tokens`, `/
 gate redirects and the edge table, GitHub statuses, share links and toolbar links,
 `BERTH_CONFIG_URL` of containers started from then on, cookies' `Secure` flag and the
 terminal's Origin check follow at once; the previous origin stays accepted. The GitHub App's
-Setup URL and Webhook URL are configured on GitHub and must be changed there (`github` holds
-the new values). The admin's session is per host: on the new address they sign in again.
+webhook follows through `POST /platform/github-app/urls`; its Setup URL and Callback URL are
+configured on GitHub and must be changed there (`github` holds the new values). The admin's session is per host: on the new address they sign in again.
 Access through the panel's listener by IP:port keeps working unless `https_only` is on, and by
 loopback (`localhost`, `127.0.0.1`, `[::1]`) always. `berth-panel --reset-panel-domain` (panel
 stopped) removes the setting when a wrong value locks the admin out.
 
 ## GitHub (P1)
 
+The GitHub App is created from the UI by a platform admin (GitHub's App Manifest flow) and each
+org connects its GitHub accounts with "Connect GitHub" (install + user authorization). No flag
+and no restart are needed; flags (`--github-app-id` …) remain for headless installs and win when
+set (the UI then shows the app read only, `source: "flags"`).
+
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/github/app?org=` | `{configured, install_url}`. With `org` (caller needs the member role there) the URL carries a signed install `state` bound to that org and the caller, valid 1 h |
-| GET | `/github/setup?installation_id=&state=` | the GitHub App's **Setup URL** (browser redirect after install, session cookie required): connects the installation, then redirects to `/o/{org}/settings?github=connected` (or `?github=error&reason=<code>`) |
-| POST | `/orgs/{org}/github/installations` | member: `{installation_id, state}` → installation (201). Same checks as the setup URL; for clients that handle the redirect themselves |
-| GET | `/orgs/{org}/github/repos` | repos of the org's installations (cached 1 min): `[{id, full_name, clone_url, html_url, default_branch, private, installation_id}]` |
+| GET | `/github/app` | any signed-in user → `{configured, slug, html_url, source: "ui"\|"flags"\|"none", oauth, platform_admin, can_create}`. `can_create`: the caller is a platform admin and there is no app |
+| GET | `/platform/github-app` | platform admin → status (below). Never holds a secret |
+| POST | `/platform/github-app/manifest` | platform admin: `{owner: "user"\|"organization", organization?, name, public, org?}` → `{action_url, manifest, state, form_url}`. `name` 1–34 chars (`[A-Za-z0-9][A-Za-z0-9 ._-]*`), `organization` a GitHub login (422 with `field`). `org` is the Berth org whose platform settings the browser returns to (must be one the caller belongs to). 409 `conflict` when an app exists or flags configure it. The browser then opens `form_url` |
+| GET | `/github/manifest/form?state=` | browser page (the admin's own session only) that posts `manifest` to `action_url` (`https://github.com/settings/apps/new?state=…` or `/organizations/<org>/settings/apps/new?state=…`). Its own CSP: `form-action` the GitHub origin only, script by nonce |
+| GET | `/github/manifest/callback?code=&state=` | the manifest's **Redirect URL**: GitHub sends the browser back with a one-hour code. The panel consumes the state, re-checks that the caller is a platform admin, converts the code (`POST /app-manifests/{code}/conversions`), stores the app and swaps it in at once, then redirects to `/o/{org}/settings/platform?github_app=created` (or `?github_app=error&reason=<code>`). Audited `platform.github_app.create` |
+| POST | `/platform/github-app/urls` | platform admin: `{confirm_manual?}` → status. Points the app's webhook at the current panel URL through `PATCH /app/hook/config` (app JWT). GitHub has no API for the Setup and Callback URLs: with `confirm_manual: true` the panel records that the admin changed them on GitHub. Audited `platform.github_app.urls` |
+| DELETE | `/platform/github-app` | platform admin → 204. Forgets the stored app (it stays on GitHub; the status links to it) and turns GitHub off at once. Org connections stay recorded and come back only with the same app. 409 with flags. Audited `platform.github_app.delete` |
+| POST | `/orgs/{org}/github/connect` | member: `{return_to?}` → `{url}`: the app's install page with a single-use state bound to the caller, their session and the org. `return_to` is a path inside `/o/{org}/` (anything else becomes `/o/{org}/settings`) |
+| GET | `/github/setup?installation_id=&setup_action=&state=` | the app's **Setup URL** (browser). Consumes the install state, re-checks the member role, checks the installation with the app JWT, then redirects to GitHub's user authorization (`/login/oauth/authorize`, second state). `setup_action=request` (an organization member asked its owners) goes back with `?github=requested`. Without a valid state (an installation changed on GitHub): back to the org that holds it with `?github=updated`, else `/?github=error` |
+| GET | `/github/oauth/callback?code=&state=` | the app's **Callback URL**: exchanges the code for a user token, lists `GET /user/installations`, revokes the token (`DELETE /applications/{client_id}/token`) and connects the installation only if this GitHub user can access it. Redirects to `return_to?github=connected` or `?github=error&reason=<code>` |
+| GET | `/orgs/{org}/github/installations` | `[{installation_id, account_login, account_type: "User"\|"Organization", repository_selection: "all"\|"selected", status: "active"\|"suspended"\|"missing"\|"unknown", manage_url, connected_at}]` (GitHub's view cached 1 min; `missing`: uninstalled, or an installation of an app the panel no longer uses) |
+| DELETE | `/orgs/{org}/github/installations/{installation_id}` | owner → 204. Unlinks it from the org (it stays installed on GitHub) and disconnects the org's services of its repositories (`github_repo_id` cleared, `repo_url` kept; when the repositories cannot be listed, every connected service no remaining installation reaches). Another org's installation is 404. Audited `github.disconnect` |
+| GET | `/orgs/{org}/github/repos` | repos of the org's installations (cached 1 min): `[{id, full_name, clone_url, html_url, default_branch, private, installation_id}]`. Uninstalled or suspended installations are skipped |
 | POST | `/github/webhook` | public; HMAC-SHA256 `X-Hub-Signature-256` required (constant-time), empty secret rejects all (503). Replays answer 200 and do nothing: a delivery is recognised for 24 h by its `X-GitHub-Delivery` id **and** by the SHA-256 of the signed body (the id is not signed). A copy that arrives while the same delivery is still being processed answers 503 with `Retry-After: 60` (GitHub retries it). Valid events answer 202 and are processed after the response; a delivery whose processing failed is forgotten, so a redelivery from GitHub (same id and body) processes it again |
 
-- **Connecting an installation.** GitHub cannot tell the panel which GitHub user installed the
-  app without user OAuth, so the panel accepts an installation only when: the `state` verifies
-  for this org and the calling user; the installation exists for this app (checked with the app
-  JWT); it was created or updated after the state was issued (minus 2 min skew), so an old
-  installation id cannot be claimed with a fresh state; and it is not linked to another org.
-  Errors: bad or expired state `422 invalid` (`field: state`), unknown installation `404`, an
-  installation linked to another org `409 conflict` "cannot connect this installation" (checked
-  last and worded so it does not say who holds it), GitHub failures `502 github_error`, app not
-  configured `503`. Other conflicts (for example on approve or wake) are the generic `409
-  conflict`.
+Status (`GET /platform/github-app`):
+
+```
+{
+  "configured": true, "source": "ui",            // ui | flags | none
+  "app_id": 104233, "slug": "berth-acme", "name": "berth-acme",
+  "owner": "acme", "owner_type": "Organization", "public": false,
+  "html_url": "https://github.com/apps/berth-acme",
+  "settings_url": "https://github.com/organizations/acme/settings/apps/berth-acme",
+  "created_at": "…", "oauth": true,              // connects verify the GitHub user
+  "permissions": {"contents": "read", "metadata": "read", "pull_requests": "write", "statuses": "write"},
+  "events": ["pull_request", "push"],
+  "urls": {"homepage": "…", "webhook_url": "…/api/v1/github/webhook", "setup_url": "…/api/v1/github/setup",
+           "callback_url": "…/api/v1/github/oauth/callback", "redirect_url": "…/api/v1/github/manifest/callback"},
+  "registered": {…},                             // what GitHub has, as far as the panel knows (ui apps)
+  "needs_url_update": false,                     // registered differs from urls
+  "panel_url": "https://berth.example.com", "public_https": true,
+  "default_name": "berth-berth-example-com", "web_url": "https://github.com"
+}
+```
+
+`urls` are built from the public panel URL (panel domain, else `--panel-url`), else from the
+address the browser reached the panel at. `public_https` is false for http, IP or `localhost`
+addresses: the app can still be created, but GitHub cannot deliver webhooks until the panel has
+a public https address (then use `POST /platform/github-app/urls`).
+
+- **Permissions.** `contents: read` (clone tokens, branch heads), `metadata: read` (required),
+  `pull_requests: write` (the preview comment, through the issue comments API), `statuses:
+  write` (a commit status per deployment). Events: `push`, `pull_request`; GitHub sends
+  `installation` and `installation_repositories` to every app.
+- **Secrets.** The private key, webhook secret and OAuth client secret are sealed with the
+  master key in `system_settings` (`github_app`); no API returns them and they are never logged.
+  User OAuth tokens are never stored: each lives only for one `GET /user/installations` and is
+  revoked right after.
+- **States.** Every round trip (create, install, authorize) carries its own state: 256 random
+  bits kept in the panel's memory, bound to the user and the session cookie that started it,
+  for one kind of flow, accepted once, valid 30 min (authorize: 10 min). A state shown by another
+  user or session is refused without being used up. A panel restart forgets them (start again).
+  Redirect targets are panel paths only.
+- **Connecting an installation.** The installation must exist for this app (app JWT), the GitHub
+  user who authorizes must be able to access it (`/user/installations`), and it must not be
+  linked to another org (`github_installations.installation_id` is unique). An app given by
+  flags without `--github-client-id`/secret cannot verify the user; it falls back to accepting
+  only an installation created or updated after the state was issued (minus 2 min). Failures
+  come back as `?github=error&reason=`: `invalid`/`state` (state), `not_accessible` (this GitHub
+  user cannot see it), `conflict` (another org; worded so it does not say who), `not_found`,
+  `denied` (cancelled on GitHub), `github_error`, `forbidden`, `unavailable`.
 - **Services.** `POST /projects/{project}/services` accepts `source.github_repo_id` for git
   sources only when one of the org's installations can access that repository (verified against
   GitHub, else `422`, field `source.github_repo_id`). `repo_url` is then replaced by the
@@ -486,9 +538,11 @@ stopped) removes the setting when a wrong value locks the admin out.
   deployment of the service in production that did not fail or get cancelled is already that
   commit. `pull_request` `opened|reopened|synchronize|closed` manage previews (below).
   `installation` `deleted` removes the link and disconnects the services of its repositories;
-  `installation_repositories` `removed` disconnects the services of the removed repositories
-  (`github_repo_id` cleared, `repo_url` kept). The org always comes from the panel's own
-  installation table, never from the payload.
+  other `installation` actions (`suspend`, `unsuspend`, `new_permissions_accepted`) and
+  `installation_repositories` `added` drop the cached tokens, repositories and installation
+  details; `installation_repositories` `removed` also disconnects the services of the removed
+  repositories (`github_repo_id` cleared, `repo_url` kept). The org always comes from the
+  panel's own installation table, never from the payload.
 - **Feedback.** Every deployment of a connected service sets a commit status
   (`berth/<service>/<environment>`: pending → success | failure | error) and every preview keeps
   one pull request comment up to date (edited in place, recreated if deleted) with each

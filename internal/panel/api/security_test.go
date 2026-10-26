@@ -93,25 +93,27 @@ func TestGitHubConflictMessages(t *testing.T) {
 	if e := mapError(githubErr(fmt.Errorf("create deployment: %w", core.ErrConflict))); e.Status != 409 || strings.Contains(e.Message, "org") {
 		t.Fatalf("plain conflict: %+v", e)
 	}
+	// Without OAuth (an app given by flags without a client): the installation is checked for
+	// freshness, then for its org. Another org gets "conflict" and nothing else.
 	gh := githubtest.New(t)
 	h := newHarness(t, withGitHub(gh))
 	w := setupWorld(t, h)
 	c := w.owner
-	stateFor := func(org string) string {
-		var app struct {
-			InstallURL string `json:"install_url"`
-		}
-		c.must(200, "GET", "/github/app?org="+org, nil, &app)
-		u, _ := url.Parse(app.InstallURL)
-		return u.Query().Get("state")
+	connect := func(org string, id int64) string {
+		var conn struct{ URL string }
+		c.must(200, "POST", "/orgs/"+org+"/github/connect", nil, &conn)
+		u, _ := url.Parse(conn.URL)
+		_, loc := c.browse("/github/setup?installation_id=" + fmt.Sprint(id) + "&setup_action=install&state=" + u.Query().Get("state"))
+		return loc
 	}
 	gh.AddInstallation(100, "acme", time.Now().Add(time.Second), githubtest.Repo{ID: 11, FullName: "acme/web"})
-	c.must(201, "POST", "/orgs/"+w.orgA+"/github/installations", map[string]any{"installation_id": 100, "state": stateFor(w.orgA)}, nil)
+	if loc := connect(w.orgA, 100); loc != "/o/"+w.orgA+"/settings?github=connected" {
+		t.Fatalf("connect: %s", loc)
+	}
 	var orgB core.Org
 	c.must(201, "POST", "/orgs", map[string]string{"name": "Bravo"}, &orgB)
-	res := c.do("POST", "/orgs/"+orgB.ID+"/github/installations", map[string]any{"installation_id": 100, "state": stateFor(orgB.ID)})
-	if res.status != 409 || !strings.Contains(string(res.body), "cannot connect this installation") || strings.Contains(string(res.body), "another org") {
-		t.Fatalf("installation of another org: %d %s", res.status, res.body)
+	if loc := connect(orgB.ID, 100); loc != "/o/"+orgB.ID+"/settings?github=error&reason=conflict" {
+		t.Fatalf("installation of another org: %s", loc)
 	}
 	if e := mapError(githubErr(github.ErrInstallationUnavailable)); e.Message != "cannot connect this installation" {
 		t.Fatalf("%+v", e)

@@ -19,7 +19,10 @@ import type {
   DeployEvent,
   DeployStatus,
   GitHubApp,
-  GitHubInstallation,
+  GitHubAppStatus,
+  GitHubInstallationView,
+  GitHubManifestInput,
+  GitHubManifestStart,
   GitHubRepo,
   Domain,
   Environment,
@@ -437,10 +440,20 @@ export const api = {
   },
 
   // GitHub App
-  githubApp: (org?: string) => request<GitHubApp>('/github/app', { query: { org } }),
-  connectGitHub: (org: string, body: { installation_id: number; state: string }) =>
-    request<GitHubInstallation>(`${o(org)}/github/installations`, { method: 'POST', body }),
+  githubApp: () => request<GitHubApp>('/github/app'),
+  /** The app's install page on GitHub, with a single-use state for this org and session. */
+  connectGitHub: (org: string, returnTo?: string) =>
+    request<{ url: string }>(`${o(org)}/github/connect`, { method: 'POST', body: returnTo ? { return_to: returnTo } : {} }),
   githubRepos: (org: string) => list<GitHubRepo>(`${o(org)}/github/repos`),
+  githubInstallations: (org: string) => list<GitHubInstallationView>(`${o(org)}/github/installations`),
+  unlinkInstallation: (org: string, id: number) =>
+    request<void>(`${o(org)}/github/installations/${id}`, { method: 'DELETE' }),
+  githubAppSettings: () => request<GitHubAppStatus>('/platform/github-app'),
+  startGitHubManifest: (body: GitHubManifestInput) =>
+    request<GitHubManifestStart>('/platform/github-app/manifest', { method: 'POST', body }),
+  updateGitHubAppURLs: (confirmManual: boolean) =>
+    request<GitHubAppStatus>('/platform/github-app/urls', { method: 'POST', body: { confirm_manual: confirmManual } }),
+  deleteGitHubApp: () => request<void>('/platform/github-app', { method: 'DELETE' }),
 
   // Templates and compose (dry_run: plan without writing)
   templates: () => list<Template>('/templates'),

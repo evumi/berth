@@ -73,6 +73,8 @@ func run() error {
 	var seed seeds
 	flag.Var(&seed, "seed-user", "email:password of an extra user, created right after /setup succeeds (repeatable)")
 	devFixtures := flag.Bool("dev-fixtures", false, "serve POST /__dev/fixtures, which seeds nodes, previews and a live deployment for UI tests")
+	fakeGitHub := flag.Bool("fake-github", false, "serve a fake GitHub under /__github and use it for the GitHub App (create, install, authorize)")
+	githubURL := flag.String("github-url", "", "GitHub API and web URL to use instead (e.g. a local emulator); empty without --fake-github: no GitHub")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -122,7 +124,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	apiH := api.New(api.Deps{
+	mux := http.NewServeMux()
+	var ghDeps func(*api.Deps)
+	if *fakeGitHub || *githubURL != "" {
+		app, set, wh, err := newDevGitHub(context.Background(), db, box, *addr, *githubURL, *fakeGitHub, mux, log.With("component", "github"))
+		if err != nil {
+			return err
+		}
+		ghDeps = func(d *api.Deps) { d.GitHub, d.GitHubSettings, d.GitHubWebhook = app, set, wh }
+	}
+	deps := api.Deps{
 		Config: cfgSvc,
 		Shares: previewGate,
 		Store:  db, Secrets: box, Credentials: box, BaseDomain: *baseDomain, PublicIP: *publicIP, Logger: log,
@@ -132,7 +143,11 @@ func run() error {
 		PanelURL:  pu, PanelDomain: pd,
 		// No agents: switches and the Valkey record work; a Valkey stays "provisioning".
 		Capabilities: &capabilities.Manager{Store: db, Box: box, Log: log.With("component", "capabilities")},
-	})
+	}
+	if ghDeps != nil {
+		ghDeps(&deps)
+	}
+	apiH := api.New(deps)
 	var ui http.Handler = webui.Handler()
 	if *webDir != "" {
 		if _, err := fs.Stat(os.DirFS(*webDir), "."); err != nil {
@@ -140,7 +155,6 @@ func run() error {
 		}
 		ui = webui.New(os.DirFS(*webDir))
 	}
-	mux := http.NewServeMux()
 	mux.Handle("/api/v1/", seedAfterSetup(db, seed, log, apiH))
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler())

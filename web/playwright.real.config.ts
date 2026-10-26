@@ -21,7 +21,7 @@ export default defineConfig({
     viewport: { width: 1440, height: 900 },
   },
   webServer: {
-    command: `go run -tags devserver ./internal/panel/api/devserver --addr 127.0.0.1:${PORT} --web-dir web/dist/client --base-domain berth.example.com --seed-user ${SEED_USER.email}:${SEED_USER.password} --dev-fixtures`,
+    command: `go run -tags devserver ./internal/panel/api/devserver --addr 127.0.0.1:${PORT} --web-dir web/dist/client --base-domain berth.example.com --seed-user ${SEED_USER.email}:${SEED_USER.password} --dev-fixtures --fake-github`,
     cwd: '..',
     env: { GOTOOLCHAIN: 'auto' },
     url: `http://127.0.0.1:${PORT}/api/v1/setup`,
