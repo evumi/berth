@@ -1,0 +1,275 @@
+package docker
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// Labels the agent owns. The panel sets the berth.org/project/env/service/deployment/instance
+// labels; LabelInstance is what makes a container "managed".
+const (
+	LabelInstance   = "berth.instance"
+	LabelManaged    = "berth.managed"
+	LabelRedactEnv  = "berth.redact-env" // comma-separated env keys whose values are redacted from logs
+	LabelTest       = "berth.test"
+	NetworkPrefix   = "berth-"
+	RuntimeGVisor   = "runsc"
+	defaultPids     = 2048
+	defaultStopWait = 10
+)
+
+// systemEnv are injected by the panel and are not secret; redacting e.g. PORT=8080 would mask
+// every port number in the logs.
+var systemEnv = map[string]bool{
+	"BERTH_SERVICE": true, "BERTH_ENVIRONMENT": true, "PORT": true, "PREVIEW_URL": true, "PR_NUMBER": true,
+	// an address, not a secret (the token, BERTH_CONFIG_TOKEN, is redacted)
+	"BERTH_CONFIG_URL": true,
+}
+
+// droppedCaps are removed on top of Docker's default set: raw sockets (ARP/ICMP spoofing on the
+// shared bridge) and device node creation have no place in a web workload.
+var droppedCaps = []string{"NET_RAW", "MKNOD"}
+
+var (
+	volumeNameRE  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$`)
+	networkNameRE = regexp.MustCompile(`^berth-[a-zA-Z0-9][a-zA-Z0-9_.-]{0,120}$`)
+	containerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,200}$`)
+	envKeyRE      = regexp.MustCompile(`^[^=\x00]+$`)
+)
+
+// BridgePrefix starts the Linux interface name of every network EnsureNetwork creates, so the
+// east-west isolation rules (internal/agent/eastwest) cover new networks with one wildcard,
+// before any rewrite of the rules.
+const BridgePrefix = "bth-"
+
+// BridgeName is the interface name of a Berth network: BridgePrefix + 11 hex characters of the
+// network name's SHA-256 (Linux allows 15 characters).
+func BridgeName(network string) string {
+	h := sha256.Sum256([]byte(network))
+	return BridgePrefix + hex.EncodeToString(h[:])[:11]
+}
+
+// ErrInvalid marks a request the agent refuses to run.
+var ErrInvalid = errors.New("invalid request")
+
+func invalid(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
+}
+
+func validateNetworkName(n string) error {
+	if !networkNameRE.MatchString(n) {
+		return invalid("network name must match berth-<id>")
+	}
+	return nil
+}
+
+// validateVolume accepts only named Docker volumes. Anything that could be read as a host path
+// (slashes, dots, ~, drive letters) is rejected because Docker would bind-mount it.
+func validateVolume(v *agentpb.VolumeMount) error {
+	if !volumeNameRE.MatchString(v.GetName()) {
+		return invalid("volume %q: only named volumes are allowed", v.GetName())
+	}
+	if strings.HasPrefix(v.GetName(), ".") || strings.Contains(v.GetName(), "..") {
+		return invalid("volume %q: only named volumes are allowed", v.GetName())
+	}
+	p := v.GetMountPath()
+	if !path.IsAbs(p) || path.Clean(p) != p || p == "/" || strings.ContainsAny(p, ":\x00") {
+		return invalid("volume %q: mount path must be an absolute, clean path other than /", v.GetName())
+	}
+	return nil
+}
+
+func validateRun(req *agentpb.RunContainer) error {
+	if req.GetInstanceId() == "" {
+		return invalid("instance_id is required")
+	}
+	if !containerName.MatchString(req.GetName()) {
+		return invalid("container name %q", req.GetName())
+	}
+	if err := checkImageRef(req.GetImage()); err != nil {
+		return err
+	}
+	if n := req.GetNetwork(); n != "" {
+		if err := validateNetworkName(n); err != nil {
+			return err
+		}
+	} else if len(req.GetNetworkAliases()) > 0 {
+		return invalid("network aliases need a network")
+	}
+	if p := req.GetContainerPort(); p < 0 || p > 65535 {
+		return invalid("container port %d", p)
+	}
+	if req.GetCpuMilli() < 0 || req.GetMemoryMb() < 0 {
+		return invalid("negative resources")
+	}
+	for k := range req.GetEnv() {
+		if !envKeyRE.MatchString(k) {
+			return invalid("env key %q", k)
+		}
+	}
+	if v, ok := req.GetLabels()[LabelInstance]; ok && v != req.GetInstanceId() {
+		return invalid("label %s does not match instance_id", LabelInstance)
+	}
+	seen := map[string]bool{}
+	for _, v := range req.GetVolumes() {
+		if err := validateVolume(v); err != nil {
+			return err
+		}
+		if seen[v.GetMountPath()] {
+			return invalid("duplicate mount path %q", v.GetMountPath())
+		}
+		seen[v.GetMountPath()] = true
+	}
+	if len(req.GetExternalPorts()) > 0 && (req.GetNetwork() == "" || req.GetContainerPort() <= 0) {
+		return invalid("external ports need a network and a container port")
+	}
+	return ValidateExternalPorts(req.GetExternalPorts())
+}
+
+// redactEnvKeys lists the env keys whose values are secret (everything but system variables).
+func redactEnvKeys(env map[string]string) []string {
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		if !systemEnv[k] && !strings.Contains(k, ",") {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// createOptions translates a RunContainer into Docker create options. It is a pure function so
+// the security-relevant settings are unit-tested without Docker.
+func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime string) client.ContainerCreateOptions {
+	labels := map[string]string{}
+	for k, v := range req.GetLabels() {
+		labels[k] = v
+	}
+	labels[LabelInstance] = req.GetInstanceId()
+	labels[LabelManaged] = "1"
+	delete(labels, LabelExternal) // agent-owned: only external_ports below set it
+	if ext := req.GetExternalPorts(); len(ext) > 0 {
+		labels[LabelExternal] = externalLabel(ext)
+	}
+	if keys := redactEnvKeys(req.GetEnv()); len(keys) > 0 {
+		labels[LabelRedactEnv] = strings.Join(keys, ",")
+	}
+
+	env := make([]string, 0, len(req.GetEnv()))
+	for k, v := range req.GetEnv() {
+		env = append(env, k+"="+v)
+	}
+	sort.Strings(env)
+
+	pids := int64(defaultPids)
+	stopTimeout := defaultStopWait
+	cfg := &container.Config{
+		Image:       req.GetImage(),
+		Env:         env,
+		Labels:      labels,
+		StopTimeout: &stopTimeout,
+	}
+	if len(req.GetCommand()) > 0 {
+		cfg.Cmd = append([]string(nil), req.GetCommand()...)
+	}
+
+	host := &container.HostConfig{
+		LogConfig: container.LogConfig{
+			Type:   "json-file",
+			Config: map[string]string{"max-size": "10m", "max-file": "5"},
+		},
+		// on-failure (not unless-stopped) so a crash loop ends and the panel sees the instance die.
+		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyOnFailure, MaximumRetryCount: 5},
+		CapDrop:       append([]string(nil), droppedCaps...),
+		SecurityOpt:   []string{"no-new-privileges:true"},
+		Privileged:    false,
+		Runtime:       runtime,
+		Resources: container.Resources{
+			PidsLimit: &pids,
+		},
+	}
+	if m := req.GetMemoryMb(); m > 0 {
+		host.Memory = int64(m) << 20
+		host.MemorySwap = host.Memory // no swap beyond the limit
+	}
+	if c := req.GetCpuMilli(); c > 0 {
+		host.NanoCPUs = int64(c) * 1_000_000
+	}
+	for _, v := range req.GetVolumes() {
+		host.Mounts = append(host.Mounts, mount.Mount{Type: mount.TypeVolume, Source: v.GetName(), Target: v.GetMountPath()})
+	}
+	if p := req.GetContainerPort(); p > 0 {
+		port, _ := network.PortFrom(uint16(p), network.TCP)
+		cfg.ExposedPorts = network.PortSet{port: {}}
+		// HostPort "" lets Docker pick a free port; it is read back after start.
+		host.PortBindings = network.PortMap{port: {{HostIP: backendIP, HostPort: ""}}}
+	}
+	// Database external access: the same container port again, on every host address (the
+	// unspecified HostIP: 0.0.0.0 and ::), at the fixed host port. The BERTH-EXTERNAL chains
+	// (internal/agent/eastwest) filter the sources.
+	for _, e := range req.GetExternalPorts() {
+		port, _ := network.PortFrom(uint16(e.GetContainerPort()), network.TCP)
+		if cfg.ExposedPorts == nil {
+			cfg.ExposedPorts = network.PortSet{}
+		}
+		if host.PortBindings == nil {
+			host.PortBindings = network.PortMap{}
+		}
+		cfg.ExposedPorts[port] = struct{}{}
+		host.PortBindings[port] = append(host.PortBindings[port], network.PortBinding{HostPort: strconv.Itoa(int(e.GetHostPort()))})
+	}
+	var netCfg *network.NetworkingConfig
+	if n := req.GetNetwork(); n != "" {
+		host.NetworkMode = container.NetworkMode(n)
+		netCfg = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{
+			n: {Aliases: append([]string(nil), req.GetNetworkAliases()...)},
+		}}
+	}
+	return client.ContainerCreateOptions{Name: req.GetName(), Config: cfg, HostConfig: host, NetworkingConfig: netCfg}
+}
+
+// backendAddr reads the published host port of containerPort from an inspect result. External
+// ports (berth.external) are bound on every address and are never the backend address.
+func backendAddr(ins container.InspectResponse, containerPort int32, backendIP netip.Addr) (string, bool) {
+	if containerPort <= 0 || ins.NetworkSettings == nil {
+		return "", containerPort <= 0
+	}
+	var ext map[string]bool
+	if ins.Config != nil {
+		ext = externalHostPorts(ins.Config.Labels)
+	}
+	port, _ := network.PortFrom(uint16(containerPort), network.TCP)
+	for _, b := range ins.NetworkSettings.Ports[port] {
+		if b.HostPort == "" || ext[b.HostPort] {
+			continue
+		}
+		if b.HostIP.IsValid() && !b.HostIP.IsUnspecified() && b.HostIP != backendIP {
+			continue
+		}
+		if _, err := strconv.Atoi(b.HostPort); err != nil {
+			continue
+		}
+		return netip.AddrPortFrom(backendIP, mustPort(b.HostPort)).String(), true
+	}
+	return "", false
+}
+
+func mustPort(s string) uint16 {
+	n, _ := strconv.Atoi(s)
+	return uint16(n)
+}

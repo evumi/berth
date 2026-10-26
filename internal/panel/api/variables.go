@@ -1,0 +1,250 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+const (
+	maxValueLen     = 64 << 10
+	maxVariablesReq = 500
+)
+
+// variableView is the only shape a variable leaves the server in: never the value.
+type variableView struct {
+	ID        string    `json:"id"`
+	Key       string    `json:"key"`
+	Last4     string    `json:"last4"`
+	ServiceID string    `json:"service_id"`
+	BuildTime bool      `json:"build_time"`
+	UpdatedAt time.Time `json:"updated_at"`
+	UpdatedBy string    `json:"updated_by"`
+}
+
+func viewVariable(v *core.Variable) variableView {
+	return variableView{ID: v.ID, Key: v.Key, Last4: v.Last4, ServiceID: v.ServiceID, BuildTime: v.BuildTime, UpdatedAt: v.UpdatedAt, UpdatedBy: v.UpdatedBy}
+}
+
+func (s *server) listVariables(w http.ResponseWriter, r *http.Request) {
+	os := s.org(r)
+	env, err := os.Environment(r.Context(), chi.URLParam(r, "env"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	vars, err := os.Variables(r.Context(), env.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]variableView, len(vars))
+	for i := range vars {
+		out[i] = viewVariable(&vars[i])
+	}
+	writeJSON(w, http.StatusOK, items(out))
+}
+
+type putVariablesReq struct {
+	Items []struct {
+		Key       string  `json:"key"`
+		Value     *string `json:"value"`
+		ServiceID string  `json:"service_id"`
+		BuildTime bool    `json:"build_time"`
+	} `json:"items"`
+}
+
+// serviceInProject loads a service of this org that belongs to projectID.
+func serviceInProject(ctx context.Context, os store.OrgStore, serviceID, projectID string) error {
+	svc, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return err
+	}
+	if svc.ProjectID != projectID {
+		return notFound("service")
+	}
+	return nil
+}
+
+func (s *server) putVariables(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.d.Secrets == nil {
+		s.writeError(w, r, unavailable("secrets"))
+		return
+	}
+	os := s.org(r)
+	env, err := os.Environment(ctx, chi.URLParam(r, "env"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req putVariablesReq
+	if err := decode(w, r, &req, variablesBodySize); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if len(req.Items) == 0 || len(req.Items) > maxVariablesReq {
+		s.writeError(w, r, invalid("items", "items must hold 1 to "+itoa(maxVariablesReq)+" variables"))
+		return
+	}
+	seen := map[[2]string]bool{}
+	for i, it := range req.Items {
+		f := "items[" + itoa(i) + "]"
+		switch {
+		case !validVarKey(it.Key):
+			s.writeError(w, r, invalid(f+".key", "keys match ^[A-Za-z_][A-Za-z0-9_]{0,127}$ and must not start with BERTH_"))
+			return
+		case it.Value == nil:
+			s.writeError(w, r, invalid(f+".value", "value is required"))
+			return
+		case len(*it.Value) > maxValueLen:
+			s.writeError(w, r, invalid(f+".value", "values are limited to 64 KiB"))
+			return
+		case seen[[2]string{it.ServiceID, it.Key}]:
+			s.writeError(w, r, invalid(f+".key", "duplicate key "+it.Key))
+			return
+		}
+		seen[[2]string{it.ServiceID, it.Key}] = true
+		if it.ServiceID != "" {
+			if err := serviceInProject(ctx, os, it.ServiceID, env.ProjectID); err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+		}
+	}
+	user := s.user(r).ID
+	out := make([]variableView, 0, len(req.Items))
+	err = s.d.Store.Tx(ctx, func(st store.Store) error {
+		tos := st.Org(os.OrgID())
+		for _, it := range req.Items {
+			v := &core.Variable{OrgID: os.OrgID(), ProjectID: env.ProjectID, EnvironmentID: env.ID, ServiceID: it.ServiceID,
+				Key: it.Key, BuildTime: it.BuildTime, UpdatedBy: user, UpdatedAt: s.now()}
+			if err := s.d.Secrets.EncryptVariable(ctx, v, []byte(*it.Value)); err != nil {
+				return err
+			}
+			if err := tos.SetVariable(ctx, v); err != nil {
+				return err
+			}
+			out = append(out, viewVariable(v))
+		}
+		return nil
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	for _, v := range out {
+		s.audit(r, os, "variable.set", "variable:"+v.ID, map[string]any{"key": v.Key, "environment_id": env.ID, "service_id": v.ServiceID})
+	}
+	writeJSON(w, http.StatusOK, items(out))
+}
+
+func (s *server) deleteVariable(w http.ResponseWriter, r *http.Request) {
+	os := s.org(r)
+	id := chi.URLParam(r, "variable")
+	if err := os.DeleteVariable(r.Context(), id); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// The store has no single-variable getter, so the entry names the id; set entries carry
+	// the key for the same id.
+	s.audit(r, os, "variable.delete", "variable:"+id, nil)
+	noContent(w)
+}
+
+type copyVariablesReq struct {
+	FromEnvironment string   `json:"from_environment"`
+	Keys            []string `json:"keys"`
+}
+
+// copyVariables re-encrypts selected keys from one environment into another of the same
+// project. Values never leave the server; this is the explicit copy that rule 7 requires
+// before a preview sees production values.
+func (s *server) copyVariables(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.d.Secrets == nil {
+		s.writeError(w, r, unavailable("secrets"))
+		return
+	}
+	os := s.org(r)
+	to, err := os.Environment(ctx, chi.URLParam(r, "env"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req copyVariablesReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if len(req.Keys) == 0 || len(req.Keys) > maxVariablesReq {
+		s.writeError(w, r, invalid("keys", "keys must list 1 to "+itoa(maxVariablesReq)+" keys"))
+		return
+	}
+	want := map[string]bool{}
+	for _, k := range req.Keys {
+		if !validVarKey(k) {
+			s.writeError(w, r, invalid("keys", "invalid key "+k))
+			return
+		}
+		want[k] = true
+	}
+	from, err := os.Environment(ctx, req.FromEnvironment)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if from.ProjectID != to.ProjectID {
+		s.writeError(w, r, notFound("environment"))
+		return
+	}
+	if from.ID == to.ID {
+		s.writeError(w, r, invalid("from_environment", "source and target environment are the same"))
+		return
+	}
+	src, err := os.Variables(ctx, from.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	found := map[string]bool{}
+	out := []variableView{}
+	user := s.user(r).ID
+	err = s.d.Store.Tx(ctx, func(st store.Store) error {
+		tos := st.Org(os.OrgID())
+		for i := range src {
+			v := &src[i]
+			if !want[v.Key] {
+				continue
+			}
+			found[v.Key] = true
+			dst := &core.Variable{OrgID: os.OrgID(), ProjectID: to.ProjectID, EnvironmentID: to.ID, ServiceID: v.ServiceID,
+				Key: v.Key, BuildTime: v.BuildTime, UpdatedBy: user, UpdatedAt: s.now()}
+			if err := s.d.Secrets.Reencrypt(ctx, v, dst); err != nil {
+				return err
+			}
+			if err := tos.SetVariable(ctx, dst); err != nil {
+				return err
+			}
+			out = append(out, viewVariable(dst))
+		}
+		return nil
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	missing := []string{}
+	for _, k := range req.Keys {
+		if !found[k] {
+			missing = append(missing, k)
+		}
+	}
+	s.audit(r, os, "variable.copy", "environment:"+to.ID, map[string]any{"from_environment": from.ID, "keys": req.Keys})
+	writeJSON(w, http.StatusOK, map[string]any{"items": out, "next": "", "copied": len(out), "missing": missing})
+}

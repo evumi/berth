@@ -1,0 +1,617 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/scheduler"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Config tunes the orchestrator. Zero values get the defaults noted.
+type Config struct {
+	// DataDir holds the deploy journal (restart recovery). Empty keeps it in memory only.
+	DataDir string
+	// PollInterval is how often the queue is polled without a Kick (default 2 s).
+	PollInterval time.Duration
+	// CancelPoll is how often an active deployment re-reads its status to notice a cancel
+	// (default 1 s; every Kick also triggers a re-read).
+	CancelPoll time.Duration
+	// Concurrency is the number of deployments processed at once (default 4).
+	Concurrency int
+	// LocalImagePrefix marks images built by Berth that exist only in the build node's Docker
+	// store (P0 has no registry): they are never pulled and their instances stay on the nodes
+	// that have them. Default "berth/".
+	LocalImagePrefix string
+	// OfflineGrace is how long a node may stay disconnected before the services with live
+	// instances on it are redeployed elsewhere (default 2 min; negative disables; P1).
+	OfflineGrace time.Duration
+	// Timeouts per step (defaults: build 60 min, pull 15 min, run 5 min, routes 2 min).
+	BuildTimeout, PullTimeout, RunTimeout, RouteTimeout time.Duration
+	// RouteRetry is the pause between route re-pushes while an ingress node has not confirmed
+	// them; old instances are not stopped until every connected ingress node has (default 5 s).
+	RouteRetry time.Duration
+	// ConfirmTimeout bounds how long a deployment waits for every connected ingress node to
+	// confirm routes before it stops old instances (default 10 min). Past it the old
+	// instances are kept running out of the routes, with a warning, and stopped by a
+	// background reconciler once the confirmations arrive. Waits never hold a worker slot.
+	ConfirmTimeout time.Duration
+	// Sleep waits for d or until ctx ends (drain). Tests replace it.
+	// ExternalPolicy is the reserved-port policy for database external access (the panel's own
+	// ports on top of dbexternal's fixed list); the same one the API validates with.
+	ExternalPolicy dbexternal.Policy
+	// Log retention (retention.go), per service and environment: build logs and timelines are
+	// kept for the LogKeep newest deployments created within LogMaxAge (defaults 10 and 5
+	// days), and swept every LogSweep (default 1 h; negative disables the periodic sweep).
+	LogKeep   int
+	LogMaxAge time.Duration
+	LogSweep  time.Duration
+	// CleanupRetry is how often the cleanup queue (cleanup.go) is retried for connected nodes
+	// (default 30 s; negative disables the periodic retry, Hello still runs it).
+	CleanupRetry time.Duration
+	Sleep        func(ctx context.Context, d time.Duration) error
+	Now          func() time.Time
+	Log          *slog.Logger
+}
+
+func (c *Config) defaults() {
+	if c.PollInterval == 0 {
+		c.PollInterval = 2 * time.Second
+	}
+	if c.CancelPoll == 0 {
+		c.CancelPoll = time.Second
+	}
+	if c.Concurrency == 0 {
+		c.Concurrency = 4
+	}
+	if c.LocalImagePrefix == "" {
+		c.LocalImagePrefix = "berth/"
+	}
+	if c.OfflineGrace == 0 {
+		c.OfflineGrace = 2 * time.Minute
+	}
+	if c.BuildTimeout == 0 {
+		c.BuildTimeout = 60 * time.Minute
+	}
+	if c.PullTimeout == 0 {
+		c.PullTimeout = 15 * time.Minute
+	}
+	if c.RunTimeout == 0 {
+		c.RunTimeout = 5 * time.Minute
+	}
+	if c.RouteTimeout == 0 {
+		c.RouteTimeout = 2 * time.Minute
+	}
+	if c.RouteRetry == 0 {
+		c.RouteRetry = 5 * time.Second
+	}
+	if c.ConfirmTimeout == 0 {
+		c.ConfirmTimeout = 10 * time.Minute
+	}
+	if c.LogKeep <= 0 {
+		c.LogKeep = DefaultLogKeep
+	}
+	if c.LogMaxAge <= 0 {
+		c.LogMaxAge = DefaultLogMaxAge
+	}
+	if c.LogSweep == 0 {
+		c.LogSweep = time.Hour
+	}
+	if c.CleanupRetry == 0 {
+		c.CleanupRetry = 30 * time.Second
+	}
+	if c.Sleep == nil {
+		c.Sleep = func(ctx context.Context, d time.Duration) error {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Log == nil {
+		c.Log = slog.Default()
+	}
+}
+
+// Deps are the orchestrator's collaborators.
+type Deps struct {
+	Store     store.Store
+	Agents    Agents
+	Placer    Placer
+	Router    Router
+	Secrets   SecretResolver
+	GitTokens GitTokenSource // nil: anonymous clones
+	Hooks     Hooks          // P2 hooks (hooks.go)
+	Registry  ImageRegistry  // nil: no registry (P0, single node)
+}
+
+// Orchestrator implements core.DeployNotifier, core.LogSource, core.RouteRefresher,
+// core.ServiceStopper and core.Teardown.
+type Orchestrator struct {
+	cfg     Config
+	store   store.Store
+	agents  Agents
+	placer  Placer
+	router  Router
+	secrets SecretResolver
+	git     GitTokenSource
+	hooks   Hooks
+	reg     ImageRegistry
+	log     *slog.Logger
+	hub     *hub
+	journal *journal
+
+	kick chan struct{}
+
+	mu       sync.Mutex
+	runCtx   context.Context
+	active   map[string]*activeRun    // service|env -> the running deployment
+	held     map[string]int           // "svc|env", "svc|" or "|env": a stop is in progress, no run starts
+	bcast    chan struct{}            // closed and replaced on every Kick
+	inflight map[string]bool          // instance ids being created or drained
+	cleanup  map[string][]cleanupItem // node -> queued removals (cleanup.go), mirrored in the store
+	flushing map[string]bool          // nodes whose queue is being run
+	waiting  map[string]bool          // deployments told they wait for a node
+	offline  map[string]*time.Timer   // node -> pending failover (P1)
+	parked   int                      // active runs waiting for route confirmations (no worker slot)
+	kept     map[string]keptInst      // old instance id -> kept running until routes are confirmed
+	runs     map[string]*run          // deployment id -> run in progress (address updates)
+	wg       sync.WaitGroup           // deployment workers
+	bg       sync.WaitGroup           // drains
+}
+
+var (
+	_ core.DeployNotifier = (*Orchestrator)(nil)
+	_ core.LogSource      = (*Orchestrator)(nil)
+	_ core.RouteRefresher = (*Orchestrator)(nil)
+	_ core.ServiceStopper = (*Orchestrator)(nil)
+	_ core.Teardown       = (*Orchestrator)(nil)
+)
+
+// New builds an orchestrator. Call Run to start processing.
+func New(cfg Config, d Deps) (*Orchestrator, error) {
+	cfg.defaults()
+	if d.Store == nil || d.Agents == nil || d.Placer == nil || d.Router == nil || d.Secrets == nil {
+		return nil, errors.New("deploy: Store, Agents, Placer, Router and Secrets are required")
+	}
+	if d.GitTokens == nil {
+		d.GitTokens = StaticGitToken("")
+	}
+	j, err := openJournal(cfg.DataDir, cfg.Log)
+	if err != nil {
+		return nil, fmt.Errorf("deploy journal: %w", err)
+	}
+	return &Orchestrator{
+		cfg: cfg, store: d.Store, agents: d.Agents, placer: d.Placer, router: d.Router,
+		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
+		offline: map[string]*time.Timer{},
+		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
+		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushing: map[string]bool{}, waiting: map[string]bool{},
+		kept: map[string]keptInst{}, runs: map[string]*run{},
+		runCtx: context.Background(),
+	}, nil
+}
+
+// Kick wakes the queue loop and makes active deployments re-check for cancellation.
+func (o *Orchestrator) Kick() {
+	select {
+	case o.kick <- struct{}{}:
+	default:
+	}
+	o.mu.Lock()
+	close(o.bcast)
+	o.bcast = make(chan struct{})
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) kicked() <-chan struct{} {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.bcast
+}
+
+// RefreshRoutes implements core.RouteRefresher.
+func (o *Orchestrator) RefreshRoutes(ctx context.Context) error {
+	return o.router.RefreshRoutes(ctx)
+}
+
+// Run recovers from a previous run, then processes the queue until ctx ends. On return all
+// workers have stopped.
+func (o *Orchestrator) Run(ctx context.Context) error {
+	o.mu.Lock()
+	o.runCtx = ctx
+	o.mu.Unlock()
+	o.loadCleanup(ctx)
+	o.recover(ctx)
+	o.recoverTeardowns(ctx)
+	kept := o.keptIDs()
+	rctx, cancel := context.WithTimeout(ctx, o.cfg.RouteTimeout)
+	if err := o.router.RefreshRoutes(rctx); err != nil {
+		o.log.Warn("re-push routes at startup", "err", err)
+	} else {
+		o.stopKept(ctx, kept)
+	}
+	cancel()
+	o.sweepLeftovers(ctx, "") // after the routes above no longer include them
+	var rec sync.WaitGroup
+	rec.Add(3)
+	go func() { defer rec.Done(); o.reconcileKept(ctx) }()
+	go func() { defer rec.Done(); o.logRetentionLoop(ctx) }()
+	go func() { defer rec.Done(); o.cleanupLoop(ctx) }()
+
+	t := time.NewTicker(o.cfg.PollInterval)
+	defer t.Stop()
+	for {
+		o.dispatch(ctx)
+		select {
+		case <-ctx.Done():
+			o.wg.Wait()
+			o.bg.Wait()
+			rec.Wait()
+			return nil
+		case <-t.C:
+		case <-o.kick:
+		}
+	}
+}
+
+func (o *Orchestrator) dispatch(ctx context.Context) {
+	pairs, err := o.store.System().QueuedDeployments(ctx, 500)
+	if err != nil {
+		if ctx.Err() == nil {
+			o.log.Error("load deployment queue", "err", err)
+		}
+		return
+	}
+	groups := map[string][]*core.Deployment{}
+	for _, p := range pairs {
+		d, err := o.store.Org(p[0]).Deployment(ctx, p[1])
+		if err != nil || d.Status != core.DeployQueued {
+			continue
+		}
+		k := d.ServiceID + "|" + d.EnvironmentID
+		groups[k] = append(groups[k], d)
+	}
+	keys := make([]string, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	// With no worker online (e.g. agents still reconnecting after a panel restart) deployments
+	// stay queued instead of failing; OnHello kicks the queue when a node connects.
+	noWorker := false
+	if len(keys) > 0 {
+		_, err := o.placer.BuildNode(ctx)
+		noWorker = errors.Is(err, scheduler.ErrNoNode)
+	}
+	for _, k := range keys {
+		g := groups[k]
+		sort.SliceStable(g, func(i, j int) bool { return g[i].CreatedAt.Before(g[j].CreatedAt) })
+		newest := g[len(g)-1]
+		for _, old := range g[:len(g)-1] {
+			o.cancelQueued(ctx, old, newest.ID)
+		}
+		if noWorker {
+			o.noteWaiting(ctx, newest)
+			continue
+		}
+		o.mu.Lock()
+		busy := o.active[k] != nil || o.heldLocked(newest.ServiceID, newest.EnvironmentID)
+		full := len(o.active)-o.parked >= o.cfg.Concurrency
+		if busy || full || ctx.Err() != nil {
+			o.mu.Unlock()
+			continue
+		}
+		wctx, cancel := context.WithCancelCause(ctx)
+		ar := &activeRun{cancel: cancel, done: make(chan struct{})}
+		o.active[k] = ar
+		delete(o.waiting, newest.ID)
+		o.wg.Add(1)
+		o.mu.Unlock()
+		go func(d *core.Deployment) {
+			defer o.wg.Done()
+			defer func() {
+				o.mu.Lock()
+				delete(o.active, k)
+				o.mu.Unlock()
+				cancel(nil)
+				close(ar.done)
+				o.Kick()
+			}()
+			defer o.pruneLogs(d.OrgID, d.ServiceID, d.EnvironmentID)
+			o.process(wctx, d)
+		}(newest)
+	}
+}
+
+// noteWaiting adds one timeline entry per deployment that is held in the queue.
+func (o *Orchestrator) noteWaiting(ctx context.Context, d *core.Deployment) {
+	o.mu.Lock()
+	seen := o.waiting[d.ID]
+	o.waiting[d.ID] = true
+	o.mu.Unlock()
+	if !seen {
+		o.event(ctx, o.store.Org(d.OrgID), d.ID, "", "Waiting for a worker node to come online.")
+	}
+}
+
+func (o *Orchestrator) cancelQueued(ctx context.Context, d *core.Deployment, newer string) {
+	os := o.store.Org(d.OrgID)
+	if err := os.UpdateDeploymentStatus(ctx, d.ID, core.DeployQueued, core.DeployCancelled, "", o.cfg.Now()); err != nil {
+		return
+	}
+	o.event(ctx, os, d.ID, core.DeployCancelled, fmt.Sprintf("Cancelled because a newer deployment (%s) of this service was queued.", newer))
+	o.hub.publish(d.OrgID, d.ID, core.DeployUpdate{Status: core.DeployCancelled})
+}
+
+// event records a timeline entry and streams it. The message must already be scrubbed.
+func (o *Orchestrator) event(ctx context.Context, os store.OrgStore, depID string, st core.DeployStatus, msg string) {
+	e := &core.DeployEvent{DeploymentID: depID, At: o.cfg.Now(), Status: st, Message: msg}
+	if err := os.AddDeployEvent(ctx, e); err != nil {
+		o.log.Warn("add deploy event", "deployment", depID, "err", err)
+	}
+	o.hub.publish(os.OrgID(), depID, core.DeployUpdate{Event: e})
+}
+
+// ---------- agent helpers ----------
+
+// call sends a command and turns a failed result into an error.
+func (o *Orchestrator) call(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	res, err := o.agents.Send(ctx, nodeID, cmd)
+	if err != nil {
+		return nil, err
+	}
+	if !res.GetOk() {
+		msg := res.GetError()
+		if msg == "" {
+			msg = "the agent reported an error without details"
+		}
+		return res, errors.New(msg)
+	}
+	return res, nil
+}
+
+func (o *Orchestrator) markInflight(ids ...string) {
+	o.mu.Lock()
+	for _, id := range ids {
+		o.inflight[id] = true
+	}
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) clearInflight(ids ...string) {
+	o.mu.Lock()
+	for _, id := range ids {
+		delete(o.inflight, id)
+	}
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) refresh(ctx context.Context) error {
+	rctx, cancel := context.WithTimeout(ctx, o.cfg.RouteTimeout)
+	defer cancel()
+	return o.router.RefreshRoutes(rctx)
+}
+
+// activeRun is a deployment being processed; done closes when its worker has returned (after
+// its failure handling, so nothing it reverts can land after a stop).
+type activeRun struct {
+	cancel context.CancelCauseFunc
+	done   chan struct{}
+}
+
+func (o *Orchestrator) heldLocked(svc, env string) bool {
+	return o.held[svc+"|"+env] > 0 || o.held[svc+"|"] > 0 || o.held["|"+env] > 0
+}
+
+// stopRuns keeps new deployments matching hold ("svc|", "|env") from starting, cancels the
+// running ones with cause and waits until they have finished, so their failure handling
+// (route reverts) cannot run after the caller stops the instances. Call release when done.
+func (o *Orchestrator) stopRuns(ctx context.Context, hold string, cause error) (release func()) {
+	release, _ = o.stopRunsN(ctx, hold, cause)
+	return release
+}
+
+// stopRunsN is stopRuns that also says how many running deployments it cancelled.
+func (o *Orchestrator) stopRunsN(ctx context.Context, hold string, cause error) (release func(), cancelled int) {
+	o.mu.Lock()
+	o.held[hold]++
+	var wait []chan struct{}
+	for k, ar := range o.active {
+		if strings.HasPrefix(hold, "|") && strings.HasSuffix(k, hold) || !strings.HasPrefix(hold, "|") && strings.HasPrefix(k, hold) {
+			ar.cancel(cause)
+			wait = append(wait, ar.done)
+		}
+	}
+	o.mu.Unlock()
+	for _, d := range wait {
+		select {
+		case <-d:
+		case <-ctx.Done():
+			o.log.Warn("stop: a running deployment did not finish in time", "key", hold)
+		}
+	}
+	return func() {
+		o.mu.Lock()
+		if o.held[hold]--; o.held[hold] <= 0 {
+			delete(o.held, hold)
+		}
+		o.mu.Unlock()
+		o.Kick()
+	}, len(wait)
+}
+
+// ---------- waiting for route confirmations ----------
+
+// park takes a run that waits for ingress confirmations out of the Concurrency count, so a
+// stuck ingress never keeps other deployments from starting. Call the returned func when the
+// wait is over.
+func (o *Orchestrator) park() (unpark func()) {
+	o.mu.Lock()
+	o.parked++
+	o.mu.Unlock()
+	o.Kick()
+	return func() {
+		o.mu.Lock()
+		o.parked--
+		o.mu.Unlock()
+	}
+}
+
+// keptInst is an old instance left running (draining, weight 0) because not every connected
+// ingress confirmed routes without it in time.
+type keptInst struct {
+	org, dep, node, container string
+	grace                     int
+}
+
+// keep hands instances to the reconciler. They stay in flight (no sweep stops them) and the
+// deployment's journal entry stays until they are stopped.
+func (o *Orchestrator) keep(orgID, depID string, insts []core.Instance, grace int) {
+	o.mu.Lock()
+	for _, i := range insts {
+		o.kept[i.ID] = keptInst{org: orgID, dep: depID, node: i.NodeID, container: i.ContainerID, grace: grace}
+		o.inflight[i.ID] = true
+	}
+	o.mu.Unlock()
+}
+
+// unkeep forgets an instance stopped by someone else (StopService, StopEnvironment).
+func (o *Orchestrator) unkeep(id string) {
+	o.mu.Lock()
+	if _, ok := o.kept[id]; ok {
+		delete(o.kept, id)
+		delete(o.inflight, id)
+	}
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) keeps(depID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, k := range o.kept {
+		if k.dep == depID {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) keptIDs() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]string, 0, len(o.kept))
+	for id := range o.kept {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// reconcileKept re-pushes routes every RouteRetry while instances are kept, and stops them
+// once a push is confirmed by every ingress that must confirm (a degraded ingress stops
+// counting after its grace period, see routing.Options).
+func (o *Orchestrator) reconcileKept(ctx context.Context) {
+	t := time.NewTicker(o.cfg.RouteRetry)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		ids := o.keptIDs()
+		if len(ids) == 0 {
+			continue
+		}
+		// Only instances kept before the push started: their routes were written before it.
+		if err := o.refresh(ctx); err == nil {
+			o.stopKept(ctx, ids)
+		}
+	}
+}
+
+// stopKept stops the given kept instances (routes without them were just confirmed) and
+// clears the journal entries of deployments with nothing kept any more.
+func (o *Orchestrator) stopKept(ctx context.Context, ids []string) {
+	o.mu.Lock()
+	var list []keptInst
+	var instIDs []string
+	for _, id := range ids {
+		if k, ok := o.kept[id]; ok {
+			list = append(list, k)
+			instIDs = append(instIDs, id)
+			delete(o.kept, id)
+		}
+	}
+	o.mu.Unlock()
+	perDep := map[string]int{}
+	org := map[string]string{}
+	for n, k := range list {
+		id := instIDs[n]
+		os := o.store.Org(k.org)
+		// Stopped only once the container is: a failed stop leaves the row draining, and the
+		// next sweep (or a stateful recreate) stops it.
+		i, err := os.Instance(ctx, id)
+		switch {
+		case err != nil || i.State != core.InstanceDraining:
+			o.clearInflight(id) // stopped by someone else meanwhile
+		case o.removeInstance(*i, k.grace, core.InstanceStopped) != nil:
+			o.mu.Lock()
+			o.kept[id] = k // still running: the reconciler tries again
+			o.mu.Unlock()
+		default:
+			if os.UpdateInstanceRouting(ctx, id, core.InstanceDraining, core.InstanceStopped, 0) == nil {
+				perDep[k.dep]++
+			}
+			o.clearInflight(id)
+		}
+		org[k.dep] = k.org
+	}
+	for dep, orgID := range org {
+		if n := perDep[dep]; n > 0 {
+			o.event(ctx, o.store.Org(orgID), dep, "", fmt.Sprintf("Every connected ingress node confirmed the routes; stopped %d previous instance(s) that were kept running until then.", n))
+		}
+		if !o.keeps(dep) {
+			if err := o.journal.remove(dep); err != nil {
+				o.log.Warn("deploy journal", "err", err)
+			}
+		}
+	}
+}
+
+// noteAddr updates the in-memory copy of a new instance a running deployment holds, after a
+// reconnected agent reported a new address for it (health checks use the copy).
+func (o *Orchestrator) noteAddr(instanceID, addr string) {
+	o.mu.Lock()
+	runs := make([]*run, 0, len(o.runs))
+	for _, r := range o.runs {
+		runs = append(runs, r)
+	}
+	o.mu.Unlock()
+	for _, r := range runs {
+		r.mu.Lock()
+		for _, i := range r.newInsts {
+			if i.ID == instanceID {
+				i.BackendAddr = addr
+			}
+		}
+		r.mu.Unlock()
+	}
+}

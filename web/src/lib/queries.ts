@@ -1,0 +1,135 @@
+import { queryOptions } from '@tanstack/react-query'
+import { api, ApiError } from './api'
+import type { ServiceEnvStatus, ServiceWithStatus } from './types'
+
+// One key prefix per resource so mutations can invalidate precisely.
+export const qk = {
+  setup: ['setup'] as const,
+  me: ['me'] as const,
+  org: (org: string) => ['org', org] as const,
+  members: (org: string) => ['org', org, 'members'] as const,
+  audit: (org: string) => ['org', org, 'audit'] as const,
+  projects: (org: string) => ['org', org, 'projects'] as const,
+  project: (org: string, p: string) => ['org', org, 'project', p] as const,
+  environments: (org: string, p: string) => ['org', org, 'project', p, 'environments'] as const,
+  services: (org: string, p: string) => ['org', org, 'project', p, 'services'] as const,
+  service: (org: string, s: string) => ['org', org, 'service', s] as const,
+  check: (org: string, s: string) => ['org', org, 'service', s, 'check'] as const,
+  instances: (org: string, s: string, env: string) => ['org', org, 'service', s, 'instances', env] as const,
+  deployments: (org: string, s: string, env: string) => ['org', org, 'service', s, 'deployments', env] as const,
+  // Under the service prefix, so every mutation that refreshes the service refreshes it too.
+  deploymentPages: (org: string, s: string, env: string, status: string) =>
+    ['org', org, 'service', s, 'deployment-pages', env, status] as const,
+  deployment: (org: string, d: string) => ['org', org, 'deployment', d] as const,
+  buildLog: (org: string, d: string) => ['org', org, 'deployment', d, 'build-log'] as const,
+  domains: (org: string, s: string, env: string) => ['org', org, 'service', s, 'domains', env] as const,
+  metrics: (org: string, s: string, env: string, since: string) =>
+    ['org', org, 'service', s, 'metrics', env, since] as const,
+  variables: (org: string, env: string) => ['org', org, 'env', env, 'variables'] as const,
+  shareLinks: (org: string, env: string) => ['org', org, 'env', env, 'share-links'] as const,
+  config: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env] as const,
+  configVersions: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env, 'versions'] as const,
+  configTokens: (org: string, p: string) => ['org', org, 'project', p, 'config-tokens'] as const,
+  githubApp: (org?: string) => ['github', 'app', org ?? ''] as const,
+  githubRepos: (org: string) => ['org', org, 'github', 'repos'] as const,
+  nodes: ['nodes'] as const,
+  links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
+  connection: (org: string, s: string, env: string) => ['org', org, 'service', s, 'connection', env] as const,
+  backups: (org: string, s: string) => ['org', org, 'service', s, 'backups'] as const,
+  backupTarget: (org: string) => ['org', org, 'backup-target'] as const,
+  notifications: (org: string) => ['org', org, 'notifications'] as const,
+  templates: ['templates'] as const,
+}
+
+export const q = {
+  setup: () => queryOptions({ queryKey: qk.setup, queryFn: api.setupStatus, staleTime: 60_000 }),
+  me: () =>
+    queryOptions({
+      queryKey: qk.me,
+      queryFn: async () => {
+        try {
+          return await api.me()
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 401) return null
+          throw e
+        }
+      },
+      staleTime: 60_000,
+    }),
+  org: (org: string) => queryOptions({ queryKey: qk.org(org), queryFn: () => api.org(org) }),
+  members: (org: string) => queryOptions({ queryKey: qk.members(org), queryFn: () => api.members(org) }),
+  projects: (org: string) => queryOptions({ queryKey: qk.projects(org), queryFn: () => api.projects(org) }),
+  project: (org: string, p: string) =>
+    queryOptions({ queryKey: qk.project(org, p), queryFn: () => api.project(org, p) }),
+  environments: (org: string, p: string) =>
+    queryOptions({ queryKey: qk.environments(org, p), queryFn: () => api.environments(org, p) }),
+  services: (org: string, p: string) =>
+    queryOptions({ queryKey: qk.services(org, p), queryFn: () => api.services(org, p), refetchInterval: 15_000 }),
+  service: (org: string, s: string) =>
+    queryOptions({ queryKey: qk.service(org, s), queryFn: () => api.service(org, s) }),
+  instances: (org: string, s: string, env: string) =>
+    queryOptions({ queryKey: qk.instances(org, s, env), queryFn: () => api.instances(org, s, env), refetchInterval: 15_000 }),
+  check: (org: string, s: string) =>
+    queryOptions({ queryKey: qk.check(org, s), queryFn: () => api.serviceCheck(org, s) }),
+  deployments: (org: string, s: string, env: string) =>
+    queryOptions({
+      queryKey: qk.deployments(org, s, env),
+      queryFn: () => api.deployments(org, s, env, 30),
+    }),
+  deployment: (org: string, d: string) =>
+    queryOptions({ queryKey: qk.deployment(org, d), queryFn: () => api.deployment(org, d) }),
+  buildLog: (org: string, d: string) =>
+    queryOptions({ queryKey: qk.buildLog(org, d), queryFn: () => api.buildLog(org, d), staleTime: Infinity }),
+  domains: (org: string, s: string, env: string) =>
+    queryOptions({ queryKey: qk.domains(org, s, env), queryFn: () => api.domains(org, s, env) }),
+  metrics: (org: string, s: string, env: string, since: string) =>
+    queryOptions({
+      queryKey: qk.metrics(org, s, env, since),
+      queryFn: () => api.metrics(org, s, env, since),
+      refetchInterval: 60_000,
+    }),
+  variables: (org: string, env: string) =>
+    queryOptions({ queryKey: qk.variables(org, env), queryFn: () => api.variables(org, env) }),
+  shareLinks: (org: string, env: string) =>
+    queryOptions({ queryKey: qk.shareLinks(org, env), queryFn: () => api.shareLinks(org, env) }),
+  config: (org: string, p: string, env: string) =>
+    queryOptions({ queryKey: qk.config(org, p, env), queryFn: () => api.config(org, p, env) }),
+  configTokens: (org: string, p: string) =>
+    queryOptions({ queryKey: qk.configTokens(org, p), queryFn: () => api.configTokens(org, p) }),
+  githubApp: (org?: string) =>
+    queryOptions({ queryKey: qk.githubApp(org), queryFn: () => api.githubApp(org), staleTime: 5 * 60_000 }),
+  // The API caches repositories for a minute; no point asking more often.
+  githubRepos: (org: string) =>
+    queryOptions({ queryKey: qk.githubRepos(org), queryFn: () => api.githubRepos(org), staleTime: 60_000, retry: false }),
+  nodes: () => queryOptions({ queryKey: qk.nodes, queryFn: api.nodes, refetchInterval: 15_000 }),
+  links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
+  connection: (org: string, s: string, env: string) =>
+    queryOptions({ queryKey: qk.connection(org, s, env), queryFn: () => api.connection(org, s, env) }),
+  backups: (org: string, s: string) =>
+    queryOptions({
+      queryKey: qk.backups(org, s),
+      queryFn: () => api.backups(org, s),
+      // A running backup finishes in the background; follow it without a stream.
+      refetchInterval: (query) => (query.state.data?.items.some((b) => b.status === 'running') ? 3_000 : false),
+    }),
+  backupTarget: (org: string) => queryOptions({ queryKey: qk.backupTarget(org), queryFn: () => api.backupTarget(org) }),
+  notifications: (org: string) =>
+    queryOptions({ queryKey: qk.notifications(org), queryFn: () => api.notifications(org), retry: false }),
+  templates: () =>
+    queryOptions({
+      queryKey: qk.templates,
+      queryFn: async () => {
+        try {
+          return (await api.templates()).items
+        } catch {
+          return []
+        }
+      },
+      staleTime: Infinity,
+    }),
+}
+
+/** The service's summary for one environment, from GET /projects/{p}/services. */
+export function serviceStatusFor(svc: ServiceWithStatus, envId: string): ServiceEnvStatus | undefined {
+  return svc.environments?.find((x) => x.environment_id === envId)
+}

@@ -1,0 +1,1413 @@
+# Berth architecture
+
+This is the contract between packages. If the code and this file disagree, fix one of them in
+the same change.
+
+## 1. Processes
+
+```
+                ┌──────────────── control node ────────────────┐
+ browser ─HTTPS─▶ Traefik (host network) ──▶ berth-panel :7000 (API + SPA + SQLite)
+                │                       └──▶ headscale :8085  (mesh control, P1)
+                └──────────────────────┬────────────────────────┘
+                                       │ gRPC over mTLS, agent dials panel :7001
+          ┌────────────────────────────┼──────────────────────────────┐
+     node A (ingress+worker)       node B (worker)               node C (worker)
+     berth-agent, Traefik,         berth-agent, buildkitd,       ...
+     buildkitd, user containers    user containers
+          └───────── mesh 100.64.0.0/10 (tailscaled → headscale, P1) ─────────┘
+```
+
+- **berth-panel** (`cmd/berth-panel`): REST API under `/api/v1`, serves the SPA, owns SQLite,
+  schedules and orchestrates deployments, renders Traefik routes, issues certificates, runs the
+  agent gRPC server. One process.
+- **berth-agent** (`cmd/berth-agent`): one per node. Dials the panel, runs commands against the
+  local Docker daemon and buildkitd, health-checks containers, writes Traefik dynamic config
+  files (ingress nodes), streams logs and metrics. Holds no tenant state on disk except Docker's
+  own container state.
+- **Traefik v3** per ingress node, `network_mode: host`, file provider watching
+  `<agent data dir>/traefik/dynamic/`. The agent writes files atomically (temp file + rename).
+- **headscale** (P1, optional): its own process on the control node (pinned binary + systemd;
+  tests use the pinned `headscale/headscale` image), `policy.mode: database`, embedded DERP
+  (TLS on the Headscale port, reached through Traefik's SNI passthrough on 443, see
+  "Multi-ingress routing" in §10; STUN on UDP
+  3478, the only UDP port opened, control node only). The panel talks to it **only** through
+  the REST API (`/api/v1`, API key from `BERTH_HEADSCALE_API_KEY`); see §10.
+- **tailscaled** (P1) on every node, installed by the operator; the agent drives it with the
+  `tailscale` CLI (argv only). Containers are never registered as tailnet nodes.
+- **registry** (P1, optional): a pinned `registry:2` container on the control node run by the
+  panel through the Docker API, published only on the control node's mesh IP (or a LAN IP),
+  htpasswd + TLS from the panel CA; see §10.
+- **buildkitd** per node, run by the agent as a container on demand, one per org
+  (`berth-buildkit-<orgid>`), so build caches never cross orgs.
+  Rootless when the host allows unprivileged user namespaces, else the standard image with only
+  `CAP_SYS_ADMIN` (+ unconfined seccomp/AppArmor, private cgroup ns), never `--privileged`, no
+  host mounts, no published ports, its own bridge network and state volume per org. The agent
+  reaches it through the Docker exec API (`buildctl dial-stdio`). Images pinned by digest.
+  Railpack plans are generated in-process; its `mise` helper at `/tmp/railpack/mise` is
+  installed from a pinned, checksum-verified release.
+
+## 2. Tenancy model
+
+```
+User ──< Membership (role: owner|member|viewer) >── Org ──< Project ──< Environment
+                                                              │            (production | preview)
+                                                              └──< Service ──< Deployment ──< Instance
+                                                                     └──< Domain
+Variables belong to (project, environment) and optionally a single service.
+```
+
+- An Org is the isolation boundary. Every tenant row carries `org_id`.
+- A Project has exactly one `production` environment, created with the project, and zero or more
+  `preview` environments (P1), one per (GitHub base repository id, PR number): a project with
+  services from two repositories has a PR #5 of each. Unique index
+  `environments(project_id, pr_repo_id, pr_number)`; names `pr-<n>`, or `pr-<n>-<repo>` in
+  multi-repository projects (`previews.EnvName`).
+- A Service is one deployable unit: a git repo (Dockerfile or Railpack), an image, a database
+  (P2), or one service of a compose file (P2). Its config is per project; per-environment
+  differences are variables and domains only.
+- Docker network per (project, environment): `berth-<envid>`. Services of the same environment
+  reach each other by service slug (Docker DNS alias), across nodes through the environment's
+  east-west proxy (§11). Nothing else is attached to it.
+- Docker volume per (org, service, environment, volume label):
+  `berth-<orgid>-<serviceid>-<envid>-<name>`, built from server-side ids only, so no two
+  services, environments or orgs ever share a volume.
+
+## 3. Deploy flow (zero downtime, all source types)
+
+The orchestrator (`internal/panel/deploy`) drives a deployment through these states:
+
+`queued → building → starting → healthy → switching → live`
+with failure exits `failed` (old version untouched, except a partial rolling update or a
+recreate past the stop, below) and `rolled_back`, and `superseded` for the
+previous live deployment once the new one is live.
+
+1. **queued**: API creates a Deployment row (status `queued`) and enqueues it. One active
+   deployment per (service, environment); a newer one cancels an older queued one.
+   **Preview pinning (rule 7)**: every deployment of a preview environment is queued with what
+   it runs (`previews.PinDeployment`, used by webhooks, approve, wake and the API): services of
+   the pull request's repository get the environment's approved `head_sha` read at queue time;
+   services of other repositories get their branch head (GitHub App) or the image of their last
+   live deployment, else build their configured branch (never pull request code). When a fork
+   push moves a preview to `pending_approval`, its queued, building and starting deployments are
+   cancelled. The orchestrator re-reads the environment when a run starts, after the image is
+   resolved and before every batch of instances, and fails the deployment if it is
+   `pending_approval` or `deleted`; it never takes a build ref from the environment's head (a
+   preview deployment of the pull request's repository without a commit builds the commit live
+   in that environment, or fails).
+2. **building** (git sources): the scheduler picks a build node; the panel sends `Build` to its
+   agent with the clone URL + short-lived token (GitHub App services: GitHub's `clone_url` for
+   the service's repository id, https on the configured GitHub host, never the stored
+   `repo_url`; `deploy.GitCloneSource`), build settings, and build-time secrets. The
+   agent clones with go-git, builds with BuildKit (Dockerfile frontend, or the Railpack frontend
+   when there is no Dockerfile), and loads the image into the local Docker image store (P0) or
+   pushes it to the panel registry (P1). Image tag: `berth/<serviceid>:<deploymentid>` locally,
+   `<registry host:port>/<orgid>/<serviceid>:<deploymentid>` with the registry (instances of a
+   pushed image may run on any worker; local images stay on the build node).
+   Image sources skip this step and `PullImage` instead.
+3. **starting**: the scheduler places `replicas` instances. For each, the panel sends
+   `RunContainer` with the image, env (decrypted variables + system variables), the env
+   network, resource limits, runtime (`runsc` if the node advertises it), labels, and the
+   container port. The agent publishes the container port on the node's backend address
+   (`127.0.0.1` on a single node, the mesh IP in P1) at an agent-chosen free host port and
+   returns it. A database with external access (§14) also gets `external_ports`: the same
+   container port published on every host address at its reserved host port.
+4. **healthy**: the agent health-checks each instance until it passes `healthy_threshold` times
+   in a row, or fails after `start_timeout` (or at once when the container exits). Any instance
+   failing → stop new instances, deployment `failed`, routes untouched. The whole start-up
+   check runs on the agent (one `CheckHealth` command, one result), so no probe pays a panel
+   round trip.
+   - **Probe**: a database service gets an engine probe (`CheckHealth.probe`, from
+     `databases.HealthProbe`): Postgres a StartupMessage, ready on an authentication request,
+     not ready on SQLSTATE 57P03 (starting up, recovering, shutting down), like `pg_isready`;
+     MySQL the server greeting (protocol 10 handshake, not an error packet); Redis `PING` after
+     `AUTH` with the password the agent reads from the container's own `REDIS_PASSWORD` (it
+     never travels in the command), ready on `+PONG` (`-LOADING` is not; a server answering
+     `NOAUTH` counts as up); MongoDB `hello` over OP_MSG, ready on `ok: 1`; libSQL has no engine
+     probe, its HTTP `/health` path already answers only when sqld serves. They are network
+     probes from the agent, never `docker exec`. Other services: the HTTP `path` if set (2xx/3xx;
+     redirects are not followed), else TCP. The TCP probe connects and then waits 100 ms for the
+     peer to hang up: Docker's userland proxy accepts on a published port even when nothing
+     listens in the container yet and then closes at once, so a bare connect proved nothing. An
+     agent that does not know a `probe` value (older agents, engines without one) uses the path
+     or TCP. The probe's detail (shown on the timeline) is redacted on the agent with the
+     container's secret values and the probe password, like its logs (rule 5): an engine error
+     or a backend echoing a request can quote them.
+   - **Cadence**: the first probe runs as soon as the container is started. A failure is retried
+     after 100 ms, each next gap 1.25 times longer, up to `interval_seconds` (reached after about
+     9 s of failures); a pass is confirmed 200 ms later (never more than `interval_seconds`). So
+     an app that is up within a fraction of a second is healthy about 0.3 s after its start with
+     the default threshold of 2, while one that boots slowly is probed at most once per interval
+     after the first seconds. `interval_seconds` is the slowest start-up probe rate, not a fixed
+     wait; once an instance is healthy, steady-state checks are Traefik's (every 10 s on the
+     health path, §6).
+5. **switching**: the panel updates the route table: the service's servers become the new
+   instances (blue-green), a weighted mix (canary), or a growing subset (rolling, batch by
+   batch: start batch → healthy → add to routes → drain matching old batch). It renders Traefik
+   dynamic config and sends `ApplyRoutes` to every ingress agent; each agent writes the file
+   atomically and confirms by polling Traefik's API (`--traefik-api`, dev `127.0.0.1:18082`, path
+   `/api/http/services`) until the new servers appear. Instance route writes are field-level
+   CAS on the instance state (`UpdateInstanceRouting`: state and weight only), and so are
+   reverts after a failure, so a revert never puts back an instance that a stop took down
+   meanwhile. Addresses are written on their own (`UpdateInstanceAddr`: a started container, or
+   an agent Hello that republished a port, which also updates the running deployment's
+   in-memory copy), so no route write from an older copy undoes an address fix, and no
+   address fix undoes a route change. A canary replaces an earlier
+   canary: the stable deployment keeps `100 - canary`, earlier canary instances are drained
+   and their deployment is superseded.
+   **Rolling failures**: a batch that fails after earlier batches took traffic removes only
+   itself; the serving new instances and the remaining old ones stay routed and the deployment
+   is `failed` with "Partially rolled out: N new, M old serving." (never zero routed while a
+   healthy instance exists). A failure in the first batch leaves the old version untouched.
+   The same holds across a panel restart: the journal records the batches that took over
+   traffic (`serving_instances`, written before their routes change) and the old instances
+   already stopped (`stopped_instances`). Recovery restores the old routing of the old
+   instances still running, keeps routed every serving new instance that passes a one-shot
+   health check (an agent that cannot be reached yet counts as healthy: it was serving, and
+   node failover handles a node that stays away), removes only the others, and fails the
+   deployment with "... Partially rolled out: N new, M old serving." If nothing else would be
+   left serving, any routed healthy new instance is kept as well (blue-green or recreate
+   crashes without a journal).
+6. **live**: after `drain_seconds` (default 30) the old instances get `StopContainer` (SIGTERM,
+   then SIGKILL after `stop_grace_seconds`) and are removed. The previous deployment becomes
+   `superseded`. Old instances are never stopped while a connected ingress node that must
+   confirm has not confirmed the routes that exclude them (an ingress still on the old routes
+   would send traffic to a stopped container, whose host port may be reused). The wait never
+   holds a worker slot, so one bad ingress cannot stall other deployments:
+   - blue-green, canary and the last rolling batch drain in the background after the
+     deployment is `live`, re-pushing every 5 s (`RouteRetry`) for at most `ConfirmTimeout`
+     (default 10 min). Past it the deployment stays `live` with a warning on its timeline, the
+     old instances keep running out of the routes ("kept"), and a background reconciler
+     re-pushes every 5 s and stops them as soon as a push is confirmed;
+   - earlier rolling batches do not wait: if one more push is not confirmed, their old
+     instances keep running (out of the routes) and the final drain takes them along;
+   - recreate must stop the old version before it starts the new one, so it waits (not
+     counted toward `Concurrency`) for at most `ConfirmTimeout`, then stops it anyway with a
+     warning (the service is down during a recreate in any case).
+   Routes are rendered under the refresher's lock and pushed outside it, one queue per node
+   (an older snapshot queued behind a newer one is covered by it and not sent), so a slow node
+   delays nobody else, and every push respects its caller's context. A push cut short by its
+   own caller's context is not recorded and covers nothing: the older caller queued behind it
+   pushes itself. An ingress node that accepts but does not confirm `DegradedAfter` (3)
+   pushes in a row, or does not answer a push within its timeout (60 s; a hung agent or
+   Traefik), is **degraded**: it gets a node warning (written as that one field, so it never
+   undoes a concurrent status or Hello write; heartbeats keep it) and, `DegradedGrace`
+   (2 min) later, no longer counts as a node that must confirm; pushes to it continue and its
+   first confirmation clears the state. A node that disconnects drops out at once, also in
+   the middle of a push (its failed push does not fail the caller; it gets the routes on
+   reconnect). A reconnect (Hello) or leaving the ingress list resets the degraded state: a
+   node that comes back must confirm again, with a new grace period. The deploy journal
+   (`<data dir>/deploy-journal.json`, written
+   to a temp file, fsynced, renamed, directory fsynced) keeps a deployment until its drain is
+   done or its kept instances are stopped, so a restart mid-drain hands the old instances to
+   the reconciler, which stops them once the startup route push is confirmed. A journal that
+   does not parse is moved aside (`deploy-journal.json.corrupt-<unix ms>`, logged as an error)
+   and recovery falls back to the store's active deployments. At startup and on every agent
+   Hello the panel also stops draining (or healthy, weight 0) instances of superseded, failed
+   or cancelled deployments that nothing is draining or keeping.
+
+**An instance is marked stopped (or failed) only once its container is stopped.** Every stop
+(drain, recreate, cleanup of a failed deployment, kept instances, preview close, service
+delete, recovery) sends `StopContainer`; when that fails (node unreachable, Docker error) the
+row stays `draining` with weight 0, the container is queued for the node's reconnect (with
+its service and environment) in the durable cleanup queue (§17), and the next sweep tries
+again. A start whose `RunContainer` did not report back (failed, cancelled, timed out: the agent
+may still be creating the container, or one exited during start) is followed by
+`RemoveContainer{instance_id}`: the agent waits for that start, removes every container of the
+instance and refuses any later start of it, so no cancel or delete can leave a container behind. Recovery after a panel restart
+removes an interrupted deployment's containers at once when the node is connected (its Hello
+may have been handled before recovery ran: the agent server and the orchestrator start
+together) and queues them otherwise; it also finishes stops the journal recorded
+(`stopped_instances`) whose `StopContainer` may never have reached the agent.
+
+**Stops** (`StopEnvironment`: preview close or sleep; `DeleteService`/`DeleteProject`, §17) first
+hold the (service, environment) pairs so no new deployment starts, cancel the running deployment
+and wait until its failure handling is done, and only then take the instances out of the routes
+and stop them. A cancelled build is cancelled on its node too (`StopStream` with the build's
+request id).
+
+Strategy `recreate` (stateful services): place → network + image pull on the target node(s)
+→ stop old → start new → health → route. Everything that does not need the old version gone
+runs before the stop, while the deployment can still be cancelled, so the outage is stop +
+start + health check (not the pull), and a failed pull leaves the old version serving. With
+the start-up cadence of step 4 and the Traefik settings of §6 that is close to the app's own
+stop and start time: measured on one node, nginx with a volume about 0.6-0.8 s (old stop
+~0.12 s, create + start ~0.1 s, health ~0.3 s, route ~0.1 s), Postgres ~0.25 s for clients on
+the environment network (they reach the new container by its alias as soon as it listens). It is
+the only strategy with downtime and the UI says so. The deployment moves to `switching` before it stops
+the old version, so it cannot be cancelled from then on (a cancel could not bring the old
+version back); a failure after that says the previous version was already stopped. Its new
+instances are journaled as serving once the old version is stopped, so a restart before it is
+`live` keeps them.
+
+**A stateful service never has two running containers on its volumes.** A recreate stops every
+non-terminal instance of the service in the environment, not only the routed ones: copies
+still draining, kept after an unconfirmed switch (taken from the reconciler first), or left
+`starting`/`draining` by a crash. If any of those stops fails, the deployment fails with "the
+previous version could not be stopped" and the new copy is not started; old instances that
+were not stopped go back into the routes. Independently, no copy of a stateful service with
+volumes starts (any strategy, any path) while another non-terminal instance of it exists in
+the environment or one of its containers is queued for removal. A stateful service without
+volumes (marked stateful only to run one copy) goes on with a warning when an old copy cannot
+be reached, so it can still fail over from a node that is gone.
+
+**Volumes are node-local.** Every instance of a service with volumes runs on the node that
+holds them (`run.volumeNode`). That node is stored per (service, environment)
+(`volume_nodes`, `OrgStore.VolumeNode`) when a copy first gets a container, so no number of
+deployments that fail before getting one loses it. Data from before the table falls back to
+the node of the serving instances, else of the newest non-failed instance that got a container
+in that environment, across all deployments (and is then recorded); the first placement of
+several copies puts them all on one node. Placement never rejects that node for capacity (the
+scheduler falls back to it), so the copy being replaced never blocks its successor. When that
+node cannot run the service (offline, excluded) the deployment fails instead of starting on
+empty volumes elsewhere, so failover does not move services with volumes. A node that was
+removed releases the pin (the stored row is cleared), with a warning event (the service starts
+on new, empty volumes).
+
+**`volume_overlap`** (per service, default off): the app tolerates two copies mounting its
+volumes at the same time (uploads, caches; not SQLite or other embedded databases). The service
+is then not stateful: bluegreen, rolling and canary apply and replicas may exceed 1, all on the
+volume node. Database services refuse it (422 `volume_overlap`): a database's data directory is
+never mounted twice. Without it, a service with volumes is always stateful
+(`core.Service.Defaults`, also applied by the orchestrator to stored rows); migration 0015
+made existing services with volumes stateful, or `volume_overlap` when they already ran
+several replicas on them. On a service without volumes the flag is ignored and does not touch
+`stateful`.
+
+Rollback = new deployment of a previous image (no rebuild).
+
+**Deployment log** (`internal/panel/deploy/deploylog.go`). Every deployment, whatever its
+source, writes a log into its `build_logs` row (1 MB cap, retention below) and streams it live as
+`build_log` chunks: a build's output, then the run phase. The panel writes its own lines
+(section headers `==> Build|Deploy|Live|Failed|Cancelled`, "Pulling X on node N…", "Started
+container …", the health result) and copies agent lines tagged with the request id of
+`PullImage{progress}` (aggregated pull progress, at most about one line a second, then Docker's
+Digest/Status and a summary) and `CheckHealth{stream_output}` (the container's stdout/stderr
+from its start until the result, through the same redaction as `StreamLogs` plus
+`CheckHealth.redact` and the container's secrets, capped at 500 lines / 256 KB per check with
+the last 50 lines always sent after a failure). The panel prefixes container lines with
+`[<instance short id>] ` and redacts everything again before storing it. Agents send these chunks
+before the result on the same stream, so the panel drains them without waiting; an older agent
+sends none and the log has only the panel's lines. Services without a port are not health
+checked, so their log has no container output.
+
+**Deployment log retention** (`internal/panel/deploy/retention.go`). Deployment rows are kept
+forever (history, rollback). Their build logs (`build_logs`) and timelines (`deploy_events`)
+are kept per (service, environment) only for deployments that are among the newest
+`--deploy-log-keep` (default 10) **and** created within `--deploy-log-days` (default 5); both
+must be at least 1 (the panel refuses to start with 0 or less).
+Deployments that are not terminal and `live` ones always keep theirs (and still count towards
+the newest N), so the service overview always has the serving deployment's log, and so do
+`failed` deployments that still have a routed instance (a partial rolling update); previews and
+production are counted separately. A pruned deployment gets `logs_pruned = 1`; later
+`AppendBuildLog` / `AddDeployEvent` calls for it write nothing, so a late drain message cannot
+leave a one-line timeline. Retention runs for a service and environment right after one of its
+deployments leaves the worker, and as a sweep at startup and every hour:
+`SystemStore.DeployLogScopes` names the (org, service, environment) triples that have a
+deployment `PruneDeployLogs` would prune (ranked the same way), so the hourly sweep never
+re-runs for a scope with nothing to prune, and each is pruned through `Org(org).PruneDeployLogs`, in batches of 100 deployments per
+transaction. Deleted log rows return their pages to SQLite's freelist, which later writes
+reuse; there is no VACUUM.
+
+## 4. Agent protocol (`proto/agent/v1/agent.proto`)
+
+- The agent opens one bidirectional stream `AgentService.Connect` to the panel.
+- First message: `Hello` (node id, version, capabilities: docker version, runsc available,
+  TUN available, mesh IP, roles, `isolation` + `isolation_error`: whether the east-west
+  isolation rules are in place, §11; `external_allowlist` + `external_allowlist_error` +
+  `external_ports`: whether database external port allowlists are enforced, §14; `public_ip`).
+  Then periodic `Heartbeat` (metrics, mesh state, isolation, external allowlist) every 10 s.
+  The panel turns Hello/Heartbeat state into `Node.warnings`.
+- Panel → agent: `Command` with a unique `request_id`. Agent → panel: `CommandResult` with the
+  same id. Commands are idempotent by `request_id`; the agent caches results for 10 minutes.
+- Streaming outputs (build logs, container logs, container events) are agent → panel messages
+  tagged with the `request_id` or `stream_id` that started them.
+- Terminal sessions (§13) are the exception to request/result: `ExecStart` (its `request_id` is
+  the stream id) and the `ExecInput`/`ExecResize`/`ExecClose` that follow are never cached or
+  retried and get no `CommandResult`; the agent answers with `ExecOutput` messages, the last one
+  with `eof`. A session lives as long as the stream it started on.
+- Result semantics: `ok=false` means the command itself failed. `CheckHealth` always returns
+  `ok=true` with `HealthResult{healthy, detail}`; unhealthy is `healthy=false`. `ApplyRoutes`
+  returns `ok=true, confirmed=false` with a warning in `error` when Traefik did not show the
+  services within 15 s, and for a stale version (then `version` is the applied one).
+  `ApplyEnvProxies` returns `EnvProxiesResult{version, isolation}`; `ok=false` when a proxy
+  could not be brought in line (the panel retries the same version), a warning in `error` for
+  a stale version (then `version` is the applied one).
+  `ApplyRoutes.edge` carries the edge proxy's host table (§15); the agent applies it before it
+  writes the document, and an `ApplyRoutes` that is stale for the Traefik writer changes
+  neither.
+  `SetConfig` (project config, §18) answers `ok` once the whole message is applied; an invalid
+  entry refuses the whole message.
+  `StreamLogs` ends with a `LogChunk{eof:true}` followed by its `CommandResult`. `Ping` and
+  `StopStream` answer immediately; `StopStream` with a `Build`'s request id cancels the build.
+  Teardown (§17): `RemoveContainer.instance_id`, `RemoveVolumes` (`RemoveVolumesResult.removed`)
+  and `RemoveNetwork`; agents without them answer an error and the panel keeps the entry queued
+  (an unknown instance removal is dropped: the agent's Hello reconciliation covers it). `use_runsc` on a node without runsc is an error, never a
+  silent fallback. A duplicate `request_id` while running waits for the same result; a command
+  cut short by a disconnect is not cached.
+- **Mesh join (P1)**: after a node's Hello the panel checks the Hello `backend_ip` against
+  Headscale's node list. If it is not one of the node's tailnet addresses (and Hello says
+  `tun`), the panel creates a one-time pre-auth key (10 min, `reusable=false`, tagged
+  `tag:berth-worker`, plus `tag:berth-ingress` for ingress nodes) and sends `JoinMesh` with
+  empty `tags` (the key carries them; Headscale rejects advertised tags on a tagged key). The
+  agent writes the key to a 0600 file, runs `tailscale up --login-server=... --auth-key=file:...
+  --hostname=berth-<nodeid> --accept-dns=false --reset`, reads its IPv4 from
+  `tailscale status --json`, records it in `<data dir>/mesh.json`, publishes new ports on it
+  and answers `MeshResult{mesh_ip, relayed}`. The panel stores `Node.BackendIP = mesh_ip`.
+  Heartbeats carry `mesh_ip` and `mesh_relayed` (the agent pings, every minute, the ingress
+  peers, or every Berth peer when it is an ingress itself; DERP-only answers mean relayed);
+  changes update the node row and the ACL policy. Until a node is verified in the mesh the
+  scheduler gives it no work. Without Headscale configured none of this runs.
+- **Enrollment**: the panel creates a one-time join token (24 h). The install command passes
+  the token and the panel's CA fingerprint. The agent calls `Enroll` (TLS, server cert pinned
+  by fingerprint, no client cert) with the token and a CSR; the panel returns a client cert
+  signed by the panel CA (`CN=node:<nodeid>`). All later calls use mTLS. Certs rotate at 2/3
+  of their 30-day lifetime.
+
+## 5. Variables and secrets (`internal/panel/secrets`)
+
+- Master key (KEK): 32 random bytes in `<data dir>/master.key` (0600), outside the DB. Later KMS.
+- One data key (DEK) per org, AES-256-GCM, stored wrapped by the KEK in `org_keys`.
+- Each variable value: AES-256-GCM with the org DEK, random 12-byte nonce,
+  AAD = `org_id|project_id|environment_id|service_id|key`, so a ciphertext copied to another
+  row or org does not decrypt.
+- Stored with `last4`: the last 4 chars of values of 20+ chars, the last 2 for 12–19, none
+  below 12 (shown as `••••abcd`, or `••••` when empty).
+- `secrets.Resolve(ctx, orgStore, envID, serviceID) map[string]string` is the only bulk
+  decrypting call. It is used by the orchestrator right before `RunContainer`/`Build`.
+- The one exception to write-only variables: `secrets.Box.RevealDatabaseCredentials(ctx,
+  orgStore, envID, serviceID)` decrypts the credential variables of a **database** service
+  (only that service's own rows, only the keys `databases.CredentialKeys` lists for its engine:
+  `POSTGRES_USER/PASSWORD/DB`, `MYSQL_ROOT_PASSWORD/USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`,
+  `MONGO_INITDB_ROOT_USERNAME/PASSWORD`), so members can connect from outside (§14). A value
+  the user replaced is revealed as it is now (it is still the credential). The service must
+  have been **created as** that database: `services.created_database_kind` (migration 0016) is
+  set by the store on insert from the source and never updated, and the reveal requires it to
+  equal the current `source.database_kind`; `PATCH` also refuses to change `source.type` to or
+  from `database` and to change a database's engine. So an app whose source were turned into a
+  "database" never reveals its own variables that happen to carry credential key names
+  (existing database services were marked by the migration). Anything else is
+  `ErrInvalid`; the API (`POST .../connection/reveal`, member+) rate limits it per user,
+  answers `no-store` and audits `database.credentials_revealed` without values. The web keeps
+  revealed values in component state only (never the query cache), masked by default.
+- System variables injected at run time: `BERTH_SERVICE`, `BERTH_ENVIRONMENT`, `PORT`, and for
+  previews `PREVIEW_URL`, `PR_NUMBER`. System variables are not secrets and are not redacted.
+  Platform variables `BERTH_CONFIG_URL` (not secret) and `BERTH_CONFIG_TOKEN` (secret, redacted)
+  are added by the config wrapper (§18); users cannot set `BERTH_*` keys.
+- The agent also redacts every non-system env value of a container; it records which env keys to
+  redact in the agent-owned label `berth.redact-env` so this survives agent restarts. Values
+  shorter than 4 characters are not redacted (too many false positives).
+
+## 6. Routing and certificates
+
+- `internal/panel/routing` turns the route table into one Traefik dynamic config document per
+  ingress node: routers (Host rules from domains, `websecure` entrypoint, TLS with a
+  certificate from the file store), services (`loadBalancer` with server URLs
+  `http://<backend addr>:<host port>`, health check), weighted services for canary, and a
+  high-priority router for `/.well-known/acme-challenge/` on `web` pointing to the panel.
+  The panel router (`--panel-url` host) also has an explicit top priority, and tenant domains
+  equal to the panel, Headscale or DERP host are never rendered (the API refuses them too).
+  Hostnames of environments whose project protects them or shows the toolbar there point at
+  the ingress node's local edge proxy instead (`berth-edge`, §15); their backends are in the
+  edge table, not in Traefik services.
+- Traefik's `healthCheck` on a service with a health path (every 10 s) is the steady-state check;
+  the start-up check is the agent's (§3).
+- The agent writes `berth.yaml` through a temp file in `<dynamic dir>/.staging` (temp files a
+  crash left there are removed when the agent starts) and renames it into place, so Traefik's non-recursive watch on the dynamic dir sees one event, already with
+  the new content. A temp file in the dir itself would first hand Traefik an unchanged
+  config, and Traefik's provider throttle (`providers.providersThrottleDuration`, default 2 s:
+  after applying a config it waits that long before the next) would hold the real change back.
+  Ingress nodes run Traefik with `--providers.providersThrottleDuration=200ms` (install script,
+  dev script), so a route push that follows another closely (a recreate's "old version out"
+  then "new version in", now well under 2 s apart) is applied within 200 ms. A node installed
+  before keeps the 2 s default until its Traefik container is recreated with the flag (rerun
+  the install script); everything works, a recreate's outage is then at least ~2 s.
+- Route versions are `<sequence>-<hash>`; the sequence is persisted in `<data dir>/route-seq`
+  so it keeps growing across restarts and clock steps. Pushes go to every connected ingress node
+  (also nodes not mesh-ready yet). An agent that reports a newer applied version ignored the
+  push: the panel moves its sequence past that version and pushes again; that is never counted
+  as a confirmation.
+- `internal/panel/certs` uses lego. HTTP-01: the panel answers challenges itself (tokens in
+  memory + SQLite), so it does not matter which ingress receives them. DNS-01 (Cloudflare) for
+  preview wildcards `*.<org>.preview.<base domain>`. Certs are stored with the key encrypted by
+  the KEK and pushed to ingress agents as files in the Traefik dynamic dir
+  (`tls.certificates`). Cert paths in the YAML use the literal placeholder `${BERTH_CERT_DIR}`
+  (`${BERTH_CERT_DIR}/<certid>.crt|.key`); the agent substitutes the directory as Traefik sees it
+  and writes `CertFile.name` + `.crt` / `.key` there. Renew with ARI when the CA supports it, else at 1/3 lifetime left.
+  Orders per sync: the panel's own names first, then renewals (soonest expiry first), then
+  first issuances one org at a time (round robin). Caps: 20 orders per hour overall, and at most
+  half of that per org for first issuances (renewals are exempt), so one org adding many
+  domains cannot starve the others.
+- Hostnames without a custom domain: `<service>-<env>.<org>.<base domain>` if a base domain is
+  configured, else `<service>-<env>-<org>.<ip>.sslip.io`.
+- Preview hostnames: `<service>-<env name>.<org slug>.preview.<base domain>` (env name
+  `pr-<n>` or `pr-<n>-<repo>`; one label under the per-org wildcard), else the sslip.io form. Hostnames of sleeping or starting previews route to
+  the panel's wake page, which redeploys the env's last live images.
+
+## 7. Logs and metrics
+
+- Containers use Docker's `json-file` driver with `max-size=10m,max-file=5`; Docker does the
+  retention. The agent reads logs through the Docker API (`ContainerLogs`, follow + since/tail),
+  redacts, and streams them to the panel on demand (`StreamLogs` command, `LogChunk`
+  messages). The panel fans them out to browsers over SSE.
+- Deployment logs (build output, pull progress, start-up output; §3) are streamed the same way
+  and also persisted by the panel (last 1 MB per deployment) in SQLite, subject to deployment
+  log retention (§3).
+- Ingress agents scrape Traefik's Prometheus endpoint (`--traefik-metrics`, Traefik flags
+  `--metrics.prometheus=true --metrics.prometheus.addrouterslabels=true` on a loopback
+  entrypoint) and report cumulative `traefik_router_requests_total` per router in
+  `Heartbeat.router_requests`; the panel turns increases into preview `last_active`.
+- Heartbeat carries node metrics and per-container CPU/mem/net from `ContainerStats`. The panel
+  keeps 7 days at 1-minute resolution.
+
+## 8. Data directories
+
+- Panel: `--data-dir` (default `./.berth/panel`): `berth.db`, `master.key`, `ca/`.
+- Agent: `--data-dir` (default `./.berth/agent`): `node.json` (id, cert, key, ca; 0600),
+  `traefik/dynamic/` (0700, files 0600), `traefik/routes-state.json` (last applied version),
+  `envproxies-state.json` (last applied `ApplyEnvProxies`, restored at start; 0600),
+  `external-allowlist.json` (allowlists set by `SetExternalAllowlist` since a database
+  container was created, by container id; 0600; §14).
+- Panel `gate/` (0700): `signing.key` (Ed25519 seed of the preview gate key, 0600) and
+  `previous.pub` (the key before the last rotation). The agent keeps the edge table in memory
+  only.
+
+## 9. Phases
+
+- **P0**: single node (panel + agent on one host), orgs/projects/envs/services, git (public or
+  token) + Dockerfile/Railpack + image sources, zero-downtime deploys with rollback, Traefik +
+  certificates, variables, logs, deployment history, gVisor when available.
+- **P1**: multi-node (enrollment, Headscale mesh, scheduler placement, registry, cross-node load
+  balancing, offline-node failover; §10), GitHub App (webhooks, installation tokens, PR previews, fork approval, PR
+  comments), rolling + canary, preview wildcard certs, preview sleep/wake.
+  Webhook replay protection: a delivery is claimed (`github_deliveries`, 24 h) by its id and by
+  the SHA-256 of the signed body, marked done after processing and forgotten when processing
+  fails (GitHub's redelivery then runs it again; a claim left `processing` by a restart expires
+  after the processing timeout + 1 min). Pushes older than the latest processed push of the
+  branch (`repository.pushed_at`, `github_push_heads`) and pushes of the commit a service already
+  runs or is deploying are ignored. A delivery that arrives while the same delivery (id or body)
+  is still processing gets 503 with `Retry-After`, so GitHub retries it instead of dropping it
+  if the first copy fails. A pull request `synchronize` whose head is already stored is a
+  duplicate only when every service of the pull request's repository has a deployment of that
+  commit (or the preview waits for approval): the head is stored before the deployments are
+  queued, so a redelivery of an event that failed half way queues them. On shutdown the panel
+  waits (30 s at most) for accepted events before it closes the store; deliveries that arrive
+  once it waits get 503 with `Retry-After` before they are claimed. The preview limit
+  (`max_previews`, else the panel's `--max-previews`, default 10; pending and sleeping count) is
+  checked before a preview is created or revived, under a per-org lock held until the creation
+  it allows (events run concurrently, so two pull requests opened at once cannot both take the
+  last slot); over it the pull request gets one comment and nothing is created or put to
+  sleep. An event writes the preview row with a CAS on the status and head it read
+  (`UpdateEnvironmentIf`), re-reading and deciding again on a conflict, so a `synchronize`
+  racing a `closed` never brings the closed preview back (a close that won the race stands).
+  The same number caps awake (active and pending) previews: waking
+  or approving one past it puts the least recently active ones to sleep. Preview status changes
+  are CAS (`UpdateEnvironmentStatus`; approve also checks the head it approves), and traffic
+  accounting writes only `last_active`, so none of them undoes another.
+- **P2**: roles/quotas/audit UI, compose (compose-go) and templates, project databases with S3
+  backups, notifications.
+
+## 10. Multi-node (P1)
+
+Packages: `internal/panel/mesh` (Headscale client, join flow, ACL policy),
+`internal/panel/registry`, `internal/panel/install`, `internal/agent/mesh` and the agent's
+`meshnode.go`. Everything is optional; with no Headscale and no registry configured the panel
+behaves exactly as in P0 (nodes publish on their `--backend-ip`, LAN mode).
+
+- **Install**: `GET /install.sh` is a POSIX sh script. Only the panel's own configuration is
+  baked in (panel URL, pinned Traefik image, registry address, whether a mesh is required,
+  whether http is allowed, and the SHA-256 of each agent binary, computed when the script is
+  served from the file on disk), each validated and single-quoted; every per-node value is a
+  flag, validated against a strict character set and always quoted (`--data-dir` must be a
+  normalized absolute path and not a system directory such as `/`, `/etc`, `/usr`, `/var`,
+  `/home`, `/root`). The body is one `main` function called on the last line, so a truncated
+  download runs nothing. The panel URL must be https unless its host is loopback; with plain
+  http elsewhere the installer answers 503 unless the panel runs with `--insecure-http`, and
+  then the script prints a warning. It checks root, Docker, `/dev/net/tun` (required with a
+  mesh) and `tailscale` (with a mesh), downloads `GET /downloads/berth-agent-linux-<arch>`,
+  verifies it against the checksum baked into the script (not one fetched from the same
+  origin; `<file>.sha256` is still served for manual checks), installs `/usr/local/bin/berth-agent`, enrolls (token
+  through `BERTH_JOIN_TOKEN`, not argv), writes the registry CA into
+  `/etc/docker/certs.d/<registry>/ca.crt` (`berth-agent trust-registry`), starts Traefik on
+  `--ingress` nodes (pinned image, host network, :80/:443, API on 127.0.0.1:8082, file provider
+  on `<data dir>/traefik/dynamic` mounted at the same path) and installs
+  `berth-agent.service`. Join command:
+  `curl -fsSL <panel>/install.sh | sh -s -- --panel <grpc> --token <t> --ca-sha256 <fp> [--ingress]`.
+- **ACL policy** (rendered from the node list, pushed only when it changes, every 30 s and on
+  node changes): one host alias per node with a verified tailnet IP; ingress nodes may reach
+  workers' published port range (Docker's ephemeral range, `32768-60999`, configurable);
+  workers may reach other workers' published range (east-west proxies, §11); every
+  node may reach the control node's gRPC (and registry) port; ingress nodes may reach the
+  panel HTTP port when it listens beyond loopback; nothing else. Rules use host aliases, not
+  tags, so a removed node loses access at the next push even if deleting it from Headscale
+  failed. The control node is the Headscale node owning one of the panel host's addresses.
+- **Registry**: one credential pair generated by the panel (password sealed with the master
+  key in `<data dir>/registry/credentials.json`; htpasswd bcrypt), TLS certificate from the
+  panel CA for the registry IP (`CA.IssueServerCert`, not persisted with the gRPC cert), auth
+  and TLS files copied into the container (no bind mounts), storage in a named volume, port
+  published on the backend IP only. The container is recreated when the address or material
+  changes. Agents write the panel CA (pinned at enrollment) to Docker's certs.d before every
+  pull or push with registry credentials. Builds produce the image locally and the agent pushes
+  it through dockerd (BuildKit runs in its own container and does not see certs.d).
+  The credential is shared by every org, so `RunContainer`/`PullImage` carry `RegistryAuth`
+  only for `<registry>/<this org>/<this service>:<deployment>` where that deployment is of this
+  service and recorded exactly that image (its build, or the source of a rollback or move).
+  The API refuses user images (service create/patch, compose and template imports) whose
+  registry host is the panel registry's, or that start with the local-build prefix `berth/`
+  (also `docker.io/berth/`), with 422; the orchestrator also fails a deployment whose image
+  source starts with `berth/`. Follow-up: per-org pull credentials (a token-auth server in
+  front of `registry:2`, scoped to `<org>/*`); htpasswd has no per-repository ACL.
+- **Failover**: a node that stays disconnected longer than `--offline-grace` (default 2 min)
+  gets one redeploy queued per service with live instances on it, keeping the live image when
+  it can run anywhere (registry or external image); Traefik health checks drop the dead
+  backends in the meantime. Nothing is queued when no other worker is online. Services with
+  volumes are queued too but fail placement (their volumes are on the dead node, §3) and come
+  back with the node. Containers left
+  on the node are removed when it reconnects (Hello reconciliation).
+- **Removal**: `DELETE /nodes/{id}` also deletes the node from Headscale and drops it from the
+  policy. Before its certificate is revoked the orchestrator (`NodeRemoved`) stops its containers
+  while it is still connected, marks every instance on it `stopped` (whether or not it answered:
+  nothing waits for a node that is gone, so routes, external port holds and a stateful service's
+  single-copy guard release), drops its cleanup queue, and queues one redeploy per service that
+  ran there (closed or sleeping previews and deleted services excepted). Volumes on the machine
+  are not touched (the data may be wanted; the operator removes it); `DeleteNode` unpins external
+  access and the next deployment of a service with volumes releases its volume pin with a
+  warning and starts on new, empty volumes.
+- **Multi-ingress routing**: routing renders one variant of the dynamic config for the control
+  node's Traefik (the node whose backend IP is one of the panel host's addresses; loopback on a
+  single host) and one for every other ingress node. They differ in two places:
+  - *Panel backend* (UI, wake page, ACME HTTP-01 answers), from `--http`:
+    `127.0.0.1:7000` (default) → every Traefik uses loopback, which only works on the control
+    node (a warning is logged per other ingress node); `<control mesh IP>:7000` → every Traefik
+    uses the mesh address (the recommended multi-ingress setting; the ACL opens the port to
+    ingress nodes); `0.0.0.0:7000` → loopback on the control node, `<control mesh IP>:7000` on
+    the others (keep the port firewalled from the internet).
+  - *Headscale and DERP* (`--headscale-public-host mesh.<domain>`, `--derp-host derp.<domain>`,
+    `--headscale-tls-backend host:port`, default the host:port of `--headscale-url`): TCP
+    routers `HostSNI(<host>)` with `tls.passthrough: true` on `websecure`, only in the control
+    node's variant (Headscale, its DERP and the STUN port all live there, so these names must
+    resolve to the control node). Traefik checks TCP routers before HTTP routers on the same
+    entrypoint, so they share :443 with every HTTP route. Passthrough for the control endpoint
+    too, not an HTTP router: Headscale terminates TLS itself on one listener for both the
+    Noise control protocol (`POST /ts2021` with `Upgrade: tailscale-control-protocol`) and
+    DERP (`Upgrade: DERP`); Traefik's Go reverse proxy would forward those upgrades, but
+    passthrough leaves nothing to get wrong (no HTTP/2 or header rewriting between client and
+    Headscale, DERP keeps its certificate-embedded fast start) and needs no second plaintext
+    listener. Headscale needs a certificate for both names; with Let's Encrypt use
+    `tls_letsencrypt_challenge_type: TLS-ALPN-01`, which works through the passthrough
+    (HTTP-01 on :80 belongs to the panel's ACME route).
+
+## 11. East-west traffic and isolation
+
+Environment networks are per-node bridges, so a service's slug resolves only to containers on
+the same node. Packages: `internal/panel/eastwest` (computation, pushes, orchestrator hooks)
+and `internal/agent/eastwest` (proxies, iptables).
+
+- **What the panel computes** (`eastwest.Compute`, from the live route table, every instance
+  and service loaded through `Org(instance.org)`): for every connected node and every
+  environment with a live instance (starting, healthy or draining) on that node, the services
+  of *that environment* that have routed instances (healthy, weight > 0) on other nodes and
+  none on this one, with their container port and those instances' backend addresses (mesh
+  IP:published port). Grouping is by (org, environment); a service of another org or an
+  environment that would span two projects is never listed. A service with a routed local
+  instance is left to Docker DNS (a proxy alias next to it would split traffic); loopback
+  backends (single host) are skipped.
+- **When**: `ApplyEnvProxies` (the node's full set, version `%016d-<hash>`, monotonic across
+  nodes) is sent to every connected node whose set changed or was not acknowledged, after every
+  route refresh (switch, drain, rollback, stop: the `eastwest.Router` wrapper), after a
+  container stop/remove, and synchronously (bounded 20 s) before every `RunContainer` (the
+  `eastwest.Agents` wrapper; the instance row exists by then, so a new instance can reach a
+  database on another node from its first second), on node connect/disconnect/removal/mesh-IP
+  change, and every 30 s. Triggers are debounced (250 ms); syncs are serialized; a node that
+  reconnects is sent its set again.
+- **Proxies** (agent): per (environment, node) one system container
+  `berth-envproxy-<envid>` (more, `-<n>`, only when two proxied services use the same port: a
+  container has one address per network) on `berth-<envid>` with network aliases = the listed
+  slugs. Image: pinned `haproxy:3.4.7-alpine@sha256:…` (66 MB). TCP mode, round robin,
+  `timeout connect 2s`, `retries 2` with `option redispatch 1` (a failed connect goes to the
+  next backend), active TCP checks every 3 s (down after 2 failures, up after 1 success).
+  HAProxy rather than Traefik: Traefik's TCP load balancer does not retry a failed dial on
+  another server, and its entrypoints (ports) are static configuration, so a port change would
+  mean a restart anyway; HAProxy reloads its whole config in place (`SIGUSR2` to the
+  master-worker, existing connections stay on the old worker). Rule 6 needs no exception: the
+  config is copied into the container through the Docker archive API (as for the registry),
+  there is no bind mount, no published port, no capability (`CapDrop: ALL`; low ports through
+  the namespaced `net.ipv4.ip_unprivileged_port_start=0` sysctl), `no-new-privileges`, 128 MB,
+  256 pids, `unless-stopped`. Labels: `berth.system=envproxy`, `berth.org`, `berth.project`,
+  `berth.env`, slot, aliases and a key over image + network + aliases. Never `berth.instance`,
+  so no user-container code path (stop, remove, logs, reconciliation) touches them. A changed
+  backend list is a reload; a changed alias set starts a new container before the old one
+  (renamed `-replaced`) is removed; environments no longer listed lose their proxies. The agent
+  validates everything (env id, network = `berth-<envid>`, aliases are DNS labels, backends are
+  IP:port, only the three labels), restores its last set from `envproxies-state.json` at start
+  and re-reconciles every 30 s.
+- **Isolation** (agent, needs root; `internal/agent/eastwest/iptables.go`): two chains the
+  agent owns and rewrites whole with `iptables-restore --noflush` (argv only, the document on
+  stdin; declaring a chain flushes it, other chains are untouched), for IPv4 and IPv6, jumped to
+  from the top of `DOCKER-USER` (`BERTH-ISOLATION`) and `INPUT` (`BERTH-ISOLATION-INPUT`).
+  They match traffic from Berth bridges only: every network the agent creates gets a bridge
+  named `bth-<11 hex of sha256(name)>` (`com.docker.network.bridge.name`), covered by one
+  `bth-+` rule even before the next rewrite; older `berth-*` networks (and the per-org buildkitd
+  networks, which run tenant build steps) are listed by interface. Forwarded traffic, matched
+  on the conntrack original destination so Docker's DNAT of published ports cannot route
+  around it: into a Berth bridge from any other interface, a new connection that Docker did not
+  DNAT (a host next to the node routing a container subnet via the node and dialing a container
+  address directly; Docker before 28 forwards it) → drop, whatever the source (published ports,
+  traffic within the bridge, replies and the host's own processes, which use OUTPUT, are
+  unaffected); established/related → allowed; each proxy container (source IP **and** its
+  bridge, so another bridge cannot spoof it) → exactly its listed backend IP:port pairs →
+  allowed; → mesh ranges (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) → drop; DNS (original destination port 53) → allowed;
+  → any of the host's own addresses, link-local (`169.254.0.0/16`, `fe80::/10`) or the cloud
+  metadata endpoints outside it (Azure's WireServer `168.63.129.16`, AWS's IPv6 IMDS
+  `fd00:ec2::254`; DNS to them stays allowed by the rule above) → drop;
+  anything else (the internet) → allowed. To the host itself: established/related, DNS and
+  TCP 80/443 on non-mesh addresses (the public ingress, reachable from the internet anyway; it
+  lets a service call another's public hostname on an ingress node) → allowed, TCP to the
+  container's own bridge gateway on the config port (§18; `-i <bridge> -d <gateway>`, never
+  another bridge's gateway) → allowed, everything
+  else (dockerd, SSH, the agent, the bridge gateway) → drop. Separate environments were already
+  separate bridges, which Docker isolates from each other.
+  Without root (or without `DOCKER-USER`, or when `iptables-restore` fails) the agent logs a
+  warning, keeps running proxies and user containers, and reports `isolation=false` with the
+  reason in Hello, every Heartbeat and `EnvProxiesResult`; the panel shows it in
+  `Node.warnings`. An IPv6 failure counts only when a Berth network has IPv6 enabled.
+- **Mesh ACL**: worker ↔ worker on the published range is what lets a proxy on one node dial an
+  instance on another. It does not weaken tenant isolation: the ACL is node to node, and on each
+  node the isolation chain lets only an environment's own proxy container reach the backend
+  pairs the panel listed for that environment, which are instances of the same environment;
+  user containers, other environments' proxies and the host's other processes on other bridges
+  get nothing new. Without the isolation rules (warned) any container on a worker could reach
+  any published port on other workers, which is why the panel surfaces the missing isolation.
+- **Published ports** stay bound to the backend address only (mesh IP, or loopback on one
+  host; `createOptions` sets `HostIP`), never `0.0.0.0`. The one exception is a database's
+  opt-in external port (§14), on every address and filtered by its own chain.
+- **Proven** by `internal/agent/eastwest/eastwest_docker_test.go` (two `docker:dind` nodes on a
+  test network whose subnet stands in for the mesh range; iptables run inside node A's network
+  namespace, never the host's): env X reaches env X's db on node B by slug through the proxy
+  (with a dead first backend, so every request also exercises the retry); a user container of
+  env X cannot reach the backend directly, node A's dockerd on its mesh or gateway address, and
+  env Y (another org) on the same node can neither resolve the slug nor reach the proxy or the
+  backend; a container off Berth's bridges is unaffected; a reload, a second proxy slot and
+  removal work. `internal/panel/mesh/mesh_docker_test.go` shows the ACL with a real Headscale.
+
+## 12. Hardening notes (from the 2026-10-26 security review)
+
+- **Built images carry `berth.org`** in their config (set by the builder, overriding any
+  Dockerfile `LABEL`). The agent refuses to run an image under `berth/` or with a `berth.org`
+  label that differs from the container's org; `berth/` images are never pulled. Images built
+  before this change have no label, so rolling back to them is refused until a rebuild.
+- **Registry images are per-org on a shared node.** Image ids (`sha256:<hex>`, a bare hex
+  prefix) are refused by the panel and the agent, which would otherwise resolve them against
+  everything in the node's store; digests are accepted only as `name@sha256:<64 hex>`. The
+  agent records in `<data dir>/image-pulls.json` which principal obtained each image id from a
+  registry: an org that pulled it with its own `RegistryAuth`, or "anyone" after an anonymous
+  pull. Before org X's container is created from an image X has not obtained (cached by another
+  org, by a panel pre-pull, which carries no org, or by an older agent), the agent pulls it
+  again with X's credentials or anonymously, and a failed pull refuses the run. A pull always
+  asks the registry for the manifest, so the registry's access control decides. Check, pull and
+  create hold a per-image-name lock so another org's pull cannot move the tag in between.
+  Images that are no longer pullable (deleted from the registry) cannot be rolled back to.
+- **buildkitd** networks use `bth-…` bridge names so the isolation chain covers them from the
+  first build; the agent refreshes isolation before starting a buildkitd. Default limits: 4096
+  pids, min(4 GiB, half the host's memory), min(2, host/2) CPUs (`--buildkit-*` flags). The
+  limits are recorded in the `berth.buildkit.limits` label; a daemon created with other limits
+  is recreated (cache volume kept) on its next use with no build in flight.
+- **Git checkouts** resolve every symlink through the others and reject any that leave the
+  checkout: 40 hops per lookup, 10,000 links, targets of at most 4 KiB and 256 components, and
+  1,000,000 path components resolved per tree in total (a trie of link paths, each link resolved
+  once and reused, O(1) per component, context checked while resolving). Railpack path settings
+  (`RAILPACK_*_FILE|_PATH|_DIR|_ROOT`, config file, shell script, static root) must stay inside
+  the source. Railpack/mise messages reach users only as bounded first lines.
+- **Railpack reads the checkout on the host** through `filepath.Join(source, name)` (its
+  `app.App` has no pluggable filesystem, so planning cannot run on an `os.Root` view). Globs
+  go through `os.DirFS` and stay inside; names taken from repository files do not. In v0.43.0
+  that is the Rust provider's workspace `members`/`default-members` (it reads
+  `<member>/Cargo.toml`), so before planning the agent parses the root `Cargo.toml` and each
+  listed member's, and refuses members, excludes, `package.workspace` and every `path` entry
+  (path dependencies, `[patch]`, `[lib]`, `[[bin]]`) that leaves the source, lexically or
+  through a symlink. Go workspaces are found by globbing `go.mod` (go.work `use` lines are not
+  read) and Node workspaces by globbing `package.json`; every other provider reads fixed
+  names. A Railpack upgrade must re-audit the providers.
+- **Host-side dials** (git clone, S3 backups) go through `internal/agent/netguard`: loopback,
+  link-local, multicast, reserved, metadata and the host's own addresses are always refused;
+  RFC 1918, CGNAT/mesh and ULA need `--allow-private-dials`. Even then, the node's Docker bridge
+  subnets (`berth-*` and `bth-*` networks, buildkitd networks, `docker0`) are refused on every
+  port, and the published-port range (Docker's ephemeral range, at least `32768-60999`) is
+  refused on the mesh ranges and the LAN backend ranges, so a clone or backup cannot reach
+  another org's container directly. The deny list is read from Docker on demand (at most 2 s
+  old); when Docker cannot be asked and no list from the last minute exists, private addresses
+  are refused. The panel applies the same address rules to backup targets
+  (`--backup-allow-private` for development).
+- **LAN mode isolation**: without a mesh, user containers are also kept off the backend range
+  (`--backend-cidr`; default the prefix of the host interface that carries a private backend
+  IP, or its /24 or /64 when no interface has it; `off` disables). A public or unknown backend
+  IP makes the node report isolation as "partial", and so does a default range narrower than
+  the network it probably belongs to (a cloud VPC: narrower than /16 in 10/8 or 172.16/12,
+  /24 in 192.168/16, /56 for IPv6), because other nodes in other subnets stay reachable until
+  `--backend-cidr` names the VPC range. The forward chain's DNS exception matches the conntrack
+  original destination port 53 (`--ctorigdstport`), not the post-DNAT port, so a published port
+  mapped to a container's port 53 is not an exception. It cannot be narrowed to the Docker
+  resolver's address: the embedded DNS server forwards from the container's namespace to the
+  host's upstream resolvers, which can be anywhere.
+- **Enrollment pinning**: a pinned CA must sign the presented leaf, and a pinned leaf must be the
+  leaf; a chain that merely contains the CA certificate is refused.
+- **Login limiting** (`internal/panel/auth/ratelimit.go`, numbers in API.md "Login limits") keys
+  clients by address block, IPv4 /32 and IPv6 /64, so rotating addresses inside one allocation
+  buys nothing; IPv4 /24 and IPv6 /48 have a secondary cap. A (client, email) pair backs off
+  exponentially. The per-email cap applies to every client, including ones never seen before:
+  once an email had 100 attempts in its 15-minute window, each client waits 30 s before its
+  first attempt and doubles from there. The wait is fixed when the client is first refused, so
+  the owner on a fresh browser gets in within 30 s however hard the account is attacked. A
+  browser that logged in before carries a known-device cookie (`berth_device`, 90 days,
+  HMAC-SHA256 over user id, email and expiry with `auth.DeviceKey(master key)`) and skips the
+  per-email cap, never its pair backoff. Limits live in this process only (one panel). The pair
+  table holds 50,000 entries; an attacker able to churn more than a tenth of it between the
+  owner's first refusal and retry could make the owner start the 30 s wait again.
+- **Trusted proxies**: the client IP comes from `X-Forwarded-For` only when the peer is a trusted
+  proxy. Loopback (Traefik on the panel host) is always trusted; `--trusted-proxy` adds CIDRs or
+  addresses to it (`auth.ParseTrustedProxies`), and only `--trusted-proxy=none` removes loopback
+  too. IPv4-mapped prefixes (`::ffff:10.0.0.0/104`) are stored as IPv4, which is how peers are
+  compared. The right-most entry that is not itself a trusted proxy is the client.
+- **Preview deployments are pinned** to a commit at enqueue time; runs re-check that the
+  environment is not pending approval or deleted before building and before starting.
+
+Round 2 (orchestrator and previews):
+
+- **No stale full-row writes.** Instances are written field by field (`UpdateInstanceAddr`,
+  `UpdateInstanceRouting` with a CAS on the state), environments too
+  (`UpdateEnvironmentLastActive`, `UpdateEnvironmentStatus` with a CAS on the status and, for
+  approvals, the head). An agent reconnect, a route switch, a sweep, a sleep, a wake and an
+  approval no longer undo each other.
+- **Restart mid rolling update** keeps the new instances that already serve and pass a health
+  check, and never leaves zero routed while a healthy instance exists (§3).
+- **One unconfirming ingress cannot stall deployments**: confirmation waits are bounded
+  (`ConfirmTimeout`, then old instances are kept and stopped later by a reconciler), never hold
+  a worker slot, route pushes do not hold the refresher lock across agent calls and respect the
+  caller's context, and a node that keeps not confirming is degraded (node warning) and stops
+  counting after a grace period (§3).
+- **The deploy journal** is fsynced (file and directory); a corrupt one is moved aside instead
+  of blocking startup.
+- **Webhook redeliveries** are never silently dropped: 503 while the first copy is still
+  processing, and a redelivered `synchronize` re-queues a commit whose deployments were never
+  queued. Shutdown waits for accepted events.
+- **`--max-previews`** is the default creation limit (it was ignored in favour of the built-in
+  10); sleeping and pending previews count.
+
+## 13. In-browser terminal
+
+Browser ⇄ panel (WebSocket, `internal/panel/api/terminal.go`) ⇄ agent (the Connect stream:
+`ExecStart`/`ExecInput`/`ExecResize`/`ExecClose` down, `ExecOutput` up, stream id = the
+`ExecStart` request id; `internal/panel/agentsrv/exec.go`, `internal/agent/exec.go`) ⇄ Docker
+exec with a TTY (`internal/agent/docker/exec.go`). API contract in API.md "Terminal".
+
+- **Who**: owners, members when the org sets `terminal_for_members` (migration 0007, default
+  off), never viewers. The instance is loaded through `Org(org)` (another org's id is 404 before
+  the handshake), must be `starting|healthy|draining` with a container on a node whose row is
+  online and whose agent is connected (`Registry.OpenTerminal` does not wait for a reconnect).
+- **Handshake CSRF**: session cookie, `Origin` equal to the panel origin or the request host, and
+  the `berth_csrf` value as `?csrf=` (constant-time compare). The origin check is the
+  panel's, so the WebSocket library's own check is turned off.
+- **Agent side**: argv only. The panel maps `?shell=` through a fixed table (`/bin/sh`,
+  `/bin/bash`, `/bin/ash`); an empty argv makes the agent stat (`ContainerStatPath`, no exec)
+  `/bin/sh`, `/bin/bash`, `/bin/ash`, `/bin/busybox` in that order and run the first (`busybox
+  sh` for the last). `Env` adds only `TERM=xterm-256color`. The container must carry
+  `berth.instance` equal to the request's instance id and no `berth.system` label, so env proxies,
+  buildkitd, Traefik, the registry and other instances are "not found". Under `runsc` the exec
+  runs inside the sandbox through the same API (not exercised by the tests: the development host
+  has no gVisor; see "Ending a session" for the one difference).
+- **Limits**: 16 sessions per node (agent `Config.MaxExecSessions`, mirrored on the panel so it
+  refuses with `node_session_limit` before relaying), at most 8 of them for one org
+  (`node_share_limit`), 3 per user and 10 per org per panel process, 15 minutes without input,
+  1 hour per session, 64 KiB per input message, 256 queued input messages per session on the
+  agent. Input is paced by a token bucket in the panel (256 KiB/s, 64 KiB burst); while it waits
+  the panel does not read the socket, so the backlog stays in the browser's TCP window. On the
+  node stream, which every command for that node shares, terminal input, resize and close go
+  through a bounded per-session queue (64 messages) and one writer goroutine; if the queue stays
+  full or one send takes longer than 5 s, the session ends (`node_busy`) instead of holding the
+  browser. (The stream's send lock itself is shared, so a stuck stream still delays other
+  commands to that node until the agent is dropped by its heartbeat timeout.) Output is read in 16 KiB chunks
+  through a token bucket (1 MiB/s, 256 KiB burst); waiting for tokens stops the reads, so a flood
+  blocks the process's writes instead of filling memory. The panel buffers 256 output messages
+  per session and ends the session (`output_overflow`) rather than block the node's stream.
+  Agent output goes through the same per-session queue as everything else (256 messages), so a
+  slow panel stream backs up to the PTY too.
+- **Redaction (best effort)**: output passes through `redact.Stream` with the values the
+  container's logs are redacted with (RunContainer redact values seen by this agent, plus the
+  values of the env keys in `berth.redact-env`, read from the container). Unlike logs, a terminal
+  cannot wait for a newline: the stream emits everything that can no longer be part of a match
+  and holds back only a tail that is a prefix of some secret, releasing it after 30 ms of quiet.
+  A value printed in pieces with pauses, or transformed (hex, reversed, split by the program,
+  base64 at an odd offset), is not caught. **A terminal is a shell inside the container with the
+  container's environment: anyone allowed to open one can read every variable value** (`env`
+  output is masked, `env | base32` or `od -c /proc/1/environ` is not) and anything else the
+  process can. That is why it is owner-only by default
+  and the UI says so in a permanent warning bar. Input is never redacted, logged or audited.
+- **Ending a session**: Docker cannot kill an exec process, and closing the attach connection
+  does not end it (the shim keeps the PTY open; verified). On close, idle/max timeout or a
+  disconnect of the panel stream, the agent signals the exec's session: it reads the exec PID
+  from `ExecInspect` and sends SIGHUP to every process on the host whose session id is that PID
+  **and** whose `/proc/<pid>/cgroup` names the container (so a recycled PID or a PID from another
+  namespace hits nothing), then SIGKILL after 2 s, then drops the connection after 1 s more. This
+  needs a root agent in the host PID namespace (the production install). A non-root agent cannot
+  signal container processes; under gVisor the reported PID may not be a host PID, and the cgroup
+  check then refuses it. In both cases the session still ends and frees its slot, but the process
+  keeps running without a terminal until it exits on its own (a shell waiting for input does not;
+  it remains until the container is replaced).
+- **Panel restarts / node disconnects**: sessions belong to one agent stream; when it ends the
+  agent hangs up its sessions and the panel ends the socket with `node_offline`.
+- **Revocation**: access is checked when the socket opens and again on every 30 s ping: the
+  login session (`SessionUser`, so expiry and logout count), the membership and its role against
+  `terminal_for_members`, and the instance (same container, still starting/healthy/draining).
+  A registry of open terminals keyed by (org, user) lets `DELETE`/`PATCH` of a member, an org
+  PATCH that changes `terminal_for_members` and logout trigger the same check at once. A failed
+  check sends `{"type":"error","code":"revoked"}` (or `not_found` for a stopped instance), closes
+  with 1008, stops relaying input and output, and hangs the process up. Store errors other than
+  "not found" keep the session (the next tick checks again). Session expiry has no hook: it is
+  noticed within 30 s.
+- **Browser**: `@wterm/react` (WebAssembly core). The CSP allows `'wasm-unsafe-eval'` (WebAssembly
+  compilation only, no JavaScript eval) and `style-src-attr 'unsafe-inline'` (wterm colours cells
+  with style attributes; `<style>` elements still need the nonce) and nothing else unsafe.
+- **Proven by**: `internal/agent/exec_test.go` (fake runtime: echo, redaction across writes,
+  resize, exit codes, close/idle/max/limits, SIGHUP→SIGKILL→drop, rate limit),
+  `internal/agent/exec_docker_test.go` (`//go:build docker`, busybox: echo with a redacted env
+  value, `stty size` before and after resize, exit code, idle timeout, refusal of system
+  containers, other instances and shell-less images; as root it also checks that close kills the
+  shell and its jobs), `internal/panel/agentsrv/exec_test.go` and `exec_queue_test.go` (stuck
+  node stream), `internal/panel/api/terminal_test.go` (handshake, Origin, CSRF, cross-org,
+  roles/setting, caps including per node, relay, audit without content),
+  `internal/panel/api/terminal_revoke_test.go` (each revocation path, periodic re-check, input
+  rate) and the
+  real-panel browser suite (`web/e2e-real`, against the devserver's echo shell).
+
+## 14. Database external access
+
+An opt-in public port for a database service (Dokploy's "external credentials"). Packages:
+`internal/panel/dbexternal` (rules, port reservation), `internal/panel/api/external.go`,
+`internal/panel/deploy/external.go`, `internal/agent/docker/external.go` (publishing, label) and
+`internal/agent/eastwest/external.go` (the allowlist chains). API contract in API.md "Database
+connection and external access".
+
+- **Scope**: database services (`source.type = database`) only, production environment only
+  (previews stay internal). One setting per service: `enabled`, `requested_port` (0 = auto),
+  the assigned `port`, `allow_cidrs`, and the node the port is reserved on
+  (`database_external_access`, migration 0008). Each instance started with an external port
+  records it (`database_external_holds`, migration 0016, written before `RunContainer`).
+- **Ports**: 1024-65535, never a platform port (22, 80, 443, 3478, 7000, 7001, 8082, 8083, 8085,
+  8090, 18080, 18081, 18082, 18083, 18090, 18443, 41641: SSH, the ingress, the panel, Headscale
+  and STUN, Traefik's API and metrics as `install.sh` and the agent's defaults set them, the
+  agent's edge proxy (`install.sh` 8090, default 18090), development ports and the tailnet; the
+  panel's own `--http`/`--grpc` ports, the registry port) and never Docker's ephemeral range
+  32768-60999, where backend ports are published and which the mesh ACL opens between nodes. An
+  external port is bound on every address, so a loopback port of the platform would be taken
+  over (the edge's, which Traefik sends every protected hostname to). The agent checks again
+  with the node's real values: `RunContainer` with an external port equal to its `--edge`,
+  Traefik API or metrics port, or one any host process listens on (`/proc/net/tcp{,6}`, any
+  address), fails before any rule or container is created. Reserved per node: an enabled row
+  placed on the node (unique index on `(node_id, port)` where `node_id <> ''`) and the hold of a
+  live (starting, healthy, draining) instance on the node, which keeps a port that was turned off
+  or moved reserved while its container still publishes it ("closing"); `SetExternalAccess`
+  checks the holds inside its write transaction. A database not placed yet reserves nothing (so
+  no org can squat a port on every node): its port is checked when a deployment places it. Auto
+  picks from 20000-29999 and keeps its port while it stays free; a concurrent pick that loses
+  the unique index picks again. The port check is cross-org (the system query returns port
+  numbers only), and a conflict says only "used by another database on this node".
+- **Placement**: the port is reserved where the database runs: the API takes the node of the
+  running production instance; a database not placed yet reserves it on its first deployment
+  (`RunContainer` time; auto re-picks if taken there, a custom port fails the deployment with a
+  clear message). An enabled database is pinned to that node (its data volume is there too): a
+  deployment while the node is offline fails instead of moving it. A pin to a node that was
+  removed is not: `DeleteNode` clears `node_id` of every row placed there (migration 0016 does
+  it for nodes already gone), the API drops such a pin on the next change, and a deployment
+  that still finds one ignores it with a warning event and reserves the port where it lands.
+- **Changes**: the toggle and the port are part of the container (Docker port bindings), so
+  changing them queues a deployment with `trigger: config` (recreate: brief downtime; the API
+  response and the UI say so). Until that deployment has replaced the container (it may fail,
+  e.g. on an image pull), the old container still publishes the old port: the port stays
+  reserved through its hold, the API reports `state: closing` with `closing_ports`, and it is
+  closed at once with `SetExternalAllowlist` carrying `ExternalPort.closed` (every source
+  dropped; also sent as `allow_cidrs ["0.0.0.0/32", "::/128"]`, which no client has, so an agent
+  without the flag drops every source too). Turning access back on while that container holds
+  the port reopens it with the current list. An allowlist-only change is pushed live:
+  `SetExternalAllowlist` to the node of the running instance, which rewrites its rules without a
+  restart; if the node cannot be told (offline, older agent) a redeploy is queued instead, so the
+  stored list always ends up in force.
+- **Agent, publishing**: `RunContainer.external_ports` (`{container_port, host_port,
+  allow_cidrs}`, validated again: host port outside the ephemeral range, canonical prefixes,
+  at most 8 ports and 50 ranges) adds a second binding of the container port with an
+  unspecified host IP (Docker binds `0.0.0.0` and `::`): cloud public IPs are usually NAT'd to
+  the interface address, so binding a specific public IP would not work. The backend binding
+  stays as it is and `backend_addr`/reconciliation ignore the external host ports. The ports
+  are recorded in the agent-owned label `berth.external` (JSON; a panel label of that name is
+  dropped), which is how the rules survive agent restarts; `RunContainerResult.
+  external_host_ports` says what Docker bound (an agent without the feature leaves it empty and
+  the panel fails the start rather than claim a port that is not open).
+- **Agent, allowlist** (in the same `iptables-restore --noflush` document as §11's chains, for
+  IPv4 and IPv6): `BERTH-EXTERNAL`, jumped to from `DOCKER-USER`, per external port: `-o <the
+  container's bridge> -p tcp -m conntrack --ctstate DNAT --ctorigdstport <host port>
+  --ctreplsrcport <container port>` from each allowed range of that family → RETURN, else DROP.
+  `BERTH-EXTERNAL-INPUT`, jumped to from `INPUT`: the same host port arriving on any interface but
+  `lo` (Docker's userland proxy, e.g. IPv6 clients of an IPv4-only network) → allowed ranges
+  only. An empty allowlist writes no rule (open to all; the API flags `open_to_all`); a list
+  whose entries are all unreadable stays closed, as does a port set `closed` (persisted in the
+  agent's override file, so it stays closed across agent restarts). Rules for a container about
+  to be created are written before `RunContainer` creates it, so the port is never open in
+  between. Only one container can publish a host port, and the INPUT rule matches the port
+  alone, so per host port only one container's rules are written: a running container's, else
+  the one about to be created, else the newest stopped one (its rules must exist before Docker
+  restarts it); a stale stopped container never applies its list to the database that holds the
+  port now. Containers that are gone lose their rules and overrides at the next rewrite (every
+  30 s, on every apply). Direct routing to the container address (not DNAT'd, so never matched
+  here) is dropped by §11's chain.
+- **Tenant isolation**: the external port gives other tenants nothing: a container on any Berth
+  bridge that dials a host address (including the node's own public-facing address) is dropped
+  by §11's chain (matched on the conntrack original destination, before Docker's DNAT can route
+  around it), and the userland-proxy path is dropped by `BERTH-ISOLATION-INPUT`. Containers of
+  the database's own environment use the slug. What remains is the public internet: a tenant's
+  container can still reach the port the way any internet client can, through the public IP
+  when the cloud hairpins NAT (then its source is the node's public address, which the
+  allowlist does not include unless added).
+- **Not enforced**: the chains need root. Without it (or when `iptables-restore` fails, or the
+  IPv6 document fails on a host with a global IPv6 address, since Docker also binds `::`) the
+  port still works but every source can connect; the agent reports `external_allowlist=false`
+  with the reason, the panel adds a node warning when the node publishes external ports, and
+  the API returns `allowlist_enforced: false` per database so the UI warns "白名单未生效", with
+  a fixed reason (`allowlist_error_code`: `not_root`, `docker_iptables_off`, `ipv6_failed`,
+  `firewall_failed`; the node's raw iptables or Docker output stays on the platform admins'
+  Nodes page). An allowlist that includes the mesh ranges or a node's backend address is
+  accepted with a warning (`allowlist_internal_range`): those sources are the platform's own
+  nodes and containers. After a
+  Docker restart (which recreates `DOCKER-USER` empty) the rules are back within 30 s, as for
+  isolation.
+- **External host** (`external.host`, with `host_source`), first that is set:
+  1. `admin`: the node's `public_address`, an IP or DNS name a platform admin sets on the
+     Nodes page (`PATCH /nodes/{node}`, migration 0011). Agents never write it (`UpsertNode`
+     keeps it on conflict, `UpdateNodeIfSerial` leaves it out).
+  2. `node`: the node's `public_ip` as its agent reports it in Hello and every Heartbeat: the
+     agent's `--public-ip`; else the default-route IPv4 address when public; else the cloud
+     metadata service's external IPv4 (link-local `169.254.169.254`, asked in parallel with
+     1-3 s timeouts, no proxy, no redirects: GCP `.../access-configs/0/external-ip` with
+     `Metadata-Flavor: Google`, AWS IMDSv2 token then `public-ipv4`, Azure, DigitalOcean,
+     Hetzner); else a public default-route IPv6 address. Re-detected every 10 minutes (a
+     failed detection keeps the last address; an empty heartbeat field never clears it). No
+     third-party "what is my IP" service is called.
+  3. `panel`: the panel's `--public-ip`, unless it is loopback or unspecified (the default
+     `127.0.0.1` would make a broken URL).
+  Otherwise `host` is `""`, no URL is built, and the UI explains how to set it. The cloud
+  security group must allow the port; Berth cannot.
+- **Credentials**: `GET .../connection` never carries a value: the user, database, the
+  variable holding the password and a URL template with a `<password>` placeholder. Members
+  and owners can reveal the current values and the full internal and external URLs with
+  `POST .../connection/reveal` (§5; viewers cannot), masked in the UI until the eye or a copy
+  button is pressed. **The databases do not enable TLS by default, so credentials and data
+  cross the internet in clear text**; the UI says so and recommends an allowlist (or a tunnel,
+  or TLS configured in the database). Audit: `database.external_access` with enabled, port,
+  requested port, ranges and what was done (redeploy, live push), never credentials;
+  `database.credentials_revealed` with the environment for every reveal, never the values.
+- **Proven by**: `internal/panel/dbexternal` (reserved ports, CIDR parsing, assignment and
+  uniqueness), `internal/panel/store/sqlite/external_test.go` and the cross-tenant cases,
+  `internal/panel/api/external_test.go` (validation, 409 across orgs without leaking, role,
+  redeploy vs live push, closing: closed push, reserved until replaced, audit, no password in
+  any response), `internal/panel/api/crossorg_external_test.go` (other org's ids 404, pin to a
+  removed node dropped), `internal/panel/api/reveal_source_change_test.go` (an app turned into a
+  database by PATCH, or behind the API's back, reveals nothing),
+  `internal/panel/deploy/external_closing_test.go` (a disable whose redeploy fails keeps the
+  port reserved; pin to a removed node ignored), `internal/agent/extports_test.go` (the agent
+  refuses its own and host-occupied ports), `internal/panel/api/reveal_test.go`
+  (reveal: viewer 403, CSRF, cross-org 404, non-database 422, replaced values, IPv6 URL, audit
+  without values, `no-store`, rate limit; node public address and host precedence),
+  `internal/panel/secrets` (only the database's own credential keys decrypt),
+  `internal/agent/publicip_test.go` (detection order, metadata providers against a fake
+  link-local server, last-known address kept), `internal/panel/deploy/external_test.go`
+  (ports only for enabled production databases, pinning, port taken at placement, old agents),
+  `internal/agent/docker/external_test.go` (bindings, label, backend address), golden rule
+  documents in `internal/agent/eastwest/testdata` (IPv4/IPv6, empty list, several ports; also
+  checked with `iptables-restore --test`), and two `//go:build docker` tests: a real Postgres
+  published on a test port and queried from the host with SCRAM over its external port
+  (`internal/agent/docker/external_docker_test.go`), and the allowlist enforced inside a
+  `docker:dind` node, including that tenants on the node cannot reach the port through the
+  node's address (`internal/agent/eastwest/external_docker_test.go`), and that a host routing
+  the container subnet via the node cannot reach the container address directly while the
+  published port, the backend address (from another node and from the node itself) and the
+  slug still work, on Docker 27 and 29 (`external_route_docker_test.go`,
+  `BERTH_TEST_DIND_IMAGE=docker:27-dind`).
+
+## 15. Preview protection and toolbar
+
+Packages: `internal/gatetoken` (token format, shared), `internal/panel/gate` (authorize
+endpoint, share link signing, the edge table), `internal/agent/edge` (the proxy) and
+`web/toolbar` (built into `internal/agent/edge/assets`). API contract in API.md "Preview
+protection and toolbar".
+
+```
+ browser ──https──▶ Traefik (ingress) ── Host(`<protected or toolbar host>`) ──▶ edge 127.0.0.1:8090 ──▶ backends
+    │                    │                                                   (gate, /_berth/*, inject)   (mesh IP:port)
+    │                    └── /.well-known/acme-challenge/ (web) ──▶ panel (unchanged)
+    │
+    │ 1. GET https://web-pr-1.acme.preview.example.com/dash   (no cookie)
+    │    ◀── 302 <panel>/gate/authorize?host=…&rd=/dash&state=N   N = id ‖ S ‖ H(B)
+    │        + Set-Cookie __Host-berth_bind=B (30 d, kept if present)   + __Host-berth_gate_state_<id>=S (10 min)
+    │ 2. GET <panel>/gate/authorize?…  (panel session; else 302 /login?next=…, back here after login)
+    │    panel: host → domain (System().AllDomains) → Org(domain.org): environment, project;
+    │           membership(org, user) any role; environment protected
+    │    ◀── 302 https://web-pr-1…/_berth/callback?t=<gate token, nonce N>&rd=/dash
+    │ 3. GET /_berth/callback   edge: signature, host, org+env, expiry, state_<id> == S, H(bind) == H(B)
+    │    ◀── 302 /dash   + Set-Cookie __Host-berth_gate=<token>; Secure; HttpOnly; SameSite=Lax; Max-Age=<left>
+    │        (refused: 302 rd once to restart, then 302 /_berth/signin-failed; never a page at the token URL)
+    │ 4. GET /dash  (gate + bind cookie)   edge: verify token and binding, strip Berth cookies /
+    │        _berth_share / X-Berth-* (also X_Berth_*), proxy, mark the response private,
+    │        stream-inject <script src="/_berth/toolbar.js" defer data-berth-toolbar> before </body>
+```
+
+- **Which hostnames.** `gate.EdgeInput` (called by the route refresher on every render) takes
+  every domain whose environment's project has `protection.previews|production` or
+  `toolbar.previews|production` on for that environment kind (defaults: previews protected and
+  with the toolbar, production neither; projects created before have the same). Their routers
+  keep their names (`dom-<id>`, `wake-<id>`, so preview activity still counts) and point at the
+  `berth-edge` service, whose URL is the literal `${BERTH_EDGE_URL}` that the agent replaces
+  (`--edge`, default `127.0.0.1:18090`; `install.sh` passes `127.0.0.1:8090`) on nodes whose
+  edge runs (see "Edge availability"). The ACME router is untouched. A (service, environment) whose every domain goes through the edge gets no
+  Traefik service; the edge holds its backends (weighted like a canary, with active health
+  checks on the service's health path every 10 s and passive skipping of a backend that refused
+  a connection for 10 s). Sleeping or starting previews keep their wake behaviour: the edge
+  host's backend is the panel (the same per-ingress panel backend as the wake router), behind
+  the gate, without the toolbar.
+- **Edge table** (`ApplyRoutes.edge`): per hostname org, environment, service, protected,
+  toolbar, forward_user, backends, health path and the toolbar's metadata (environment,
+  branch, commit, PR link, latest deployment status, panel links); the gate's public keys, the
+  revoked share link ids that have not expired, the panel URL. It is part of the route hash,
+  so a change produces a new route version; it is not secret and lives only in the agent's
+  memory (a restarted agent gets it again with the routes pushed on Hello). The edge only
+  ever dials backends listed in it.
+- **Tokens** (`internal/gatetoken`): `v1.<base64url(JSON claims)>.<base64url(Ed25519 sig)>`,
+  the signature over `"berth-gate-v1\0" + claims segment`. Claims `{typ: gate|share, kid, host
+  (gate), org, env, sub, email (gate), iat, exp, jti, nonce (gate)}`; `kid` is the first 8 bytes
+  of the public key's SHA-256. Gate tokens live 12 h and are bound to one hostname, org and
+  environment; share tokens to one environment (any of its hostnames) and org, at most 7 days,
+  `jti` = the share link id. Tokens are checked against every key the edge has (current and
+  previous), with 60 s of clock skew on `iat`. The panel signs with the current key in
+  `<data dir>/gate/signing.key`; `--rotate-gate-key` makes a new one current and keeps the old
+  public key until the next rotation.
+- **Cookies.** All HttpOnly, SameSite=Lax, `Path=/`, no `Domain`. Over https
+  (`X-Forwarded-Proto` from the local Traefik) every name has the `__Host-` prefix (`Secure`,
+  so no other hostname can set, overwrite or read it) and **only the prefixed names are read**:
+  a plain `berth_gate` a sibling hostname set with `Domain=<parent>` is ignored. Over plain http
+  (only local development without Traefik's TLS) the plain names are used, without that
+  guarantee.
+  - `berth_gate`: the gate token, Max-Age = its remaining lifetime.
+  - `berth_bind`: a random browser secret (32 bytes, 30 days, kept across logins). The gate
+    token's nonce carries its hash, and the edge accepts a gate cookie only with the bind
+    cookie it was issued for, on every request. A token that leaks on its own (the callback
+    URL, a log line) opens nothing.
+  - `berth_gate_state_<id>`: one per login flow (10 min), so two tabs that both need a login do
+    not overwrite each other's state; at most 4 per browser, the oldest dropped first.
+  - `berth_share`: a share token from a share link opened in a browser (Max-Age = its lifetime);
+    the edge then redirects to the URL without `_berth_share` (no token in history or
+    `Referer`), removing only that pair from the query (the rest stays byte for byte, `&` and
+    `;` both separate). Share cookies are not bound: the share token is itself the bearer
+    secret, and whoever can read the cookie could read the link. A member's gate cookie wins
+    over a share link opened in the same browser (the parameter is stripped, the login kept).
+    Share tokens that older edges put into `berth_gate` are still accepted there.
+  - `berth_gate_retry` (2 min): a refused callback restarts the login once; a second refusal
+    lands on `/_berth/signin-failed?rd=` instead of looping.
+  Gate tokens issued before the binding (a nonce without the bind hash) are refused after an
+  upgrade, so members sign in once more.
+  The app never sees Berth's cookies, `_berth_share` or client-sent `X-Berth-*` headers (also
+  spelled with `_`, which CGI/WSGI/Rack servers map to the same `HTTP_X_BERTH_*`); it gets
+  Traefik's `X-Forwarded-For/Proto/Host`, the original `Host`, and `X-Berth-User` (email) only
+  when the project sets `protection.forward_user`. Responses on protected hostnames are made
+  private for shared caches: `public` and `s-maxage` are dropped, `private` is added unless the
+  response is `no-store`, and `Vary: Cookie` is added; toolbar hostnames add `Vary: Accept` to
+  HTML responses (injection depends on it).
+- **Trust model.** Traefik is the only peer of the edge (loopback listener, enforced at start),
+  so its `X-Forwarded-*` are trusted. The panel decides who may enter (membership of the
+  hostname's org, read through the org-scoped store after the platform-wide hostname lookup);
+  the edge only verifies signatures and scope, so a compromised tenant app cannot mint access
+  to another host, and a token for one host or environment never opens another. The nonce
+  stops login CSRF (planting someone else's token): the callback needs the token's nonce to
+  name a state cookie and a bind cookie that only the edge sets on that hostname, and every
+  later request needs the bind cookie again. `rd` is always a same-origin path, and an invalid
+  or revoked `_berth_share` is removed before it (it never reaches the panel's logs). Paths
+  under `/_berth/` are Berth's on these hostnames. Signing out is `POST /_berth/logout` from
+  the same origin (`Sec-Fetch-Site: same-origin`, or a matching `Origin`); `GET` only shows a
+  confirmation, so a cross-site link or image cannot sign anyone out.
+- **Revocation limits.** A gate token is not revoked server side: a member removed from the
+  org, or a project that turned protection off and on again, keeps access to hostnames already
+  opened until the cookie expires (at most 12 h); logging out of the panel does not end it
+  (`POST /_berth/logout` does, per hostname, and drops the bind cookie). Share links are revoked through the deny list, which
+  reaches the edges with the next route push (immediately on `DELETE`, and with every later
+  route change); rotating the gate key twice invalidates every token.
+- **Toolbar.** `toolbar.js` (IIFE, no dependencies, under 25 KB with its CSS) mounts one
+  `<berth-toolbar>` element with a Shadow DOM, styled only by `/_berth/toolbar.css` inside the
+  shadow root, so the app's CSS cannot reach it and its CSS cannot leak. It reads
+  `/_berth/toolbar.json` (same origin) and makes no other request except the sign-out `POST`.
+  On an unprotected hostname `toolbar.json` is public, so it is reduced to
+  `{env: {kind}, status, protected: false, reduced: true}`: no commit message, branch, pull
+  request (it names the repository), panel links or ids. Injection happens only for `GET`
+  navigations (`Accept: text/html`) answered `200 text/html`, not for downloads
+  (`Content-Disposition: attachment`) or encodings other than identity and gzip (the edge asks
+  the backend for `identity`; gzip is decoded on the fly when a backend ignores that).
+  **Injection streams**: bytes go out as the backend sends them (streaming SSR keeps its early
+  flushes), except what follows the last `</body>` seen so far, held until the next one or the
+  end (at most 64 KiB, `InjectHold`); at the end the script goes in before the last `</body>`.
+  A page without one, or whose tail after it outgrew the hold, is sent unchanged (nothing is
+  appended). The response becomes chunked (`Content-Length` removed) and a strong `ETag` weak.
+  At most 256 pages are injected at once per edge (`MaxInjecting`); past that pages go out
+  without the toolbar, so injection memory stays under about 256 × 96 KiB whatever tenants
+  send. Production gets it only when
+  `toolbar.production` is on. **CSP:** the script is same-origin, so `script-src 'self'` allows
+  it; an app whose policy does not include `'self'` (nonces or hashes only, or
+  `require-trusted-types-for` without a policy) blocks the toolbar, and the page works as
+  before.
+- **Edge availability.** The edge binds its port before Traefik is pointed at it. An ingress
+  agent reports `Hello.edge` / `Heartbeat.edge` (`EdgeStatus{running, port, error}`), stored as
+  `core.Node.EdgeProxy` and `EdgePort` (migration 0014). The refresher renders each ingress
+  node's document for its own edge (`routing.Options.NoEdge`): on nodes whose edge is not
+  running (`--edge off`, port busy, stopped, or an agent older than the edge, which reports
+  nothing) protected hostnames route to `berth-edge-unavailable`, a service without servers
+  (Traefik answers 503), toolbar-only hostnames get direct routes without the toolbar, and no
+  edge table goes along. Other tenants' routes always apply. If a document still names
+  `${BERTH_EDGE_URL}` on such a node (the panel has not seen the change yet), the agent writes
+  it with `http://127.0.0.1:1` (fail closed, 502) instead of refusing the document. A heartbeat
+  that changes the edge state re-pushes that node's routes. The node shows a warning while its
+  edge is down. The edge port is never a database external port on that node (the agent
+  refuses it; the panel can reserve `EdgePort`).
+  - **Upgrade order**: upgrade the panel first, then the agents. Until an ingress agent
+    reconnects with a version that reports its edge, the panel treats it as edge-less, so
+    protected previews answer 503 there (never open) and toolbars are off; they come back on
+    that node's Hello.
+  - **`--tenant-https-port`** (panel): the port of Traefik's websecure entrypoint in tenant
+    URLs the gate builds (login callback, share links); 0 means 443. Development uses 18443.
+- **Proven by**: `internal/gatetoken` (signature, domain separation, expiry, rotation),
+  `internal/agent/edge` (redirect vs 401, callback state and binding, concurrent logins,
+  plain cookies ignored over https, cookies, share and revoked share, member cookie kept with a
+  share link, header and cookie stripping incl. `X_Berth_*`, cache headers, query kept byte for
+  byte, logout POST and origin check, reduced toolbar.json, websockets, streaming, streamed
+  injection with gzip upstream, first byte before the backend finishes, bounded memory for
+  concurrent large pages and the injection budget, attachment / non-HTML untouched, weighted
+  balancing, a dead backend, concurrent health checks), `internal/agent` (edge port busy or
+  off: reported, fail closed, routes still applied, port refused for databases),
+  `internal/agent/traefik` (edge URL replaced by the closed URL without an edge),
+  `internal/panel/gate` (authorize: no session, non-member, cross-org host, unprotected
+  environment, open-redirect attempts, malformed input; key ring rotation; and an end-to-end
+  test with the real refresher, gate and edge on loopback), `internal/panel/routing`
+  (`testdata/edge*.golden`, no-edge documents, per-node variants),
+  `internal/panel/api/protection_test.go` (push failures surface as `routes_warning`), and the toolbar's
+  Playwright suite (`web/playwright.toolbar.config.ts`, a page served by the real edge).
+
+## 16. libSQL databases
+
+The fifth database kind (`internal/panel/databases/libsql.go`): Turso's open-source server
+`sqld` on `ghcr.io/tursodatabase/libsql-server:v0.24.33`, port 8080 (Hrana over HTTP and
+WebSocket), data in `/var/lib/sqld`, HTTP health check `GET /health` (no token needed).
+
+- **Auth.** sqld has no users; it verifies EdDSA JWTs against the public key in
+  `SQLD_AUTH_JWT_KEY` (raw Ed25519, base64url). Each environment gets its own key pair. The
+  server and every linked service see the public key and a full-access token
+  (`LIBSQL_AUTH_TOKEN`) only. The private key (the 32-byte seed) is sealed with the org DEK by
+  `secrets.Box.SealOrgSecret` (purpose `database-key`, id `<service>/<environment>`, so a row
+  copied to another database does not open) in `database_signing_keys` (migration 0012,
+  org-scoped store, cascades with the service and the environment). It never becomes a
+  variable, an env value or an API field. `databases.CredentialKeys("libsql")` is the token
+  only, so the connection reveal (§5) returns the token (as `password`) and credential-free
+  `http://` URLs, never the public key variable or the signing key.
+- **Fail closed.** Without `SQLD_AUTH_JWT_KEY` sqld would accept every client, so
+  `PrepareDeploy` restores a deleted public key (and `SQLD_NODE=standalone`, which keeps the
+  unauthenticated gRPC replication port 5001 closed) from the stored key, and refuses the
+  deployment when there is none. An edited, invalid key makes sqld refuse to start.
+- **Backups.** The image has no dump tool, so the agent fetches `GET /dump` (a consistent SQL
+  dump in one transaction) itself, from the container's backend port binding: the binding with
+  a specific host IP (loopback or mesh) on port 8080, read from the inspected, Berth-managed
+  container, never from the panel; external-access bindings (unspecified host IP) are skipped,
+  so the dump never leaves the host. The panel mints a read-only token for each backup
+  (`a: ro`, 7 h expiry) from the sealed key, so backups keep working when a user replaces
+  `LIBSQL_AUTH_TOKEN` and the full token never travels for a backup. The response is
+  streamed through gzip to S3 like the other kinds; a dump that does not end with `COMMIT;` is
+  a failed backup. Restore is a Hrana `sequence` request (API.md).
+- **Proven by**: `internal/panel/databases/libsql_test.go` (token verifies with the public key
+  and not with another; no variable carries the private key in any encoding; per-environment
+  keys; repair; fail closed; backup token claims), `internal/panel/store/sqlite` CRUD and
+  cross-tenant cases for the key table, `internal/panel/api/libsql_test.go` (create, patch,
+  connection view, external URL, backup command, no token in any response or in the database
+  file, other org 404), `internal/agent/backup/libsql_test.go` (binding choice, truncated dump,
+  refused token, no redirects) and two `//go:build docker` tests on the real image:
+  `internal/agent/backup` (dump to MinIO, wrong token refused, no object left) and
+  `internal/panel/backups/e2e_libsql_docker_test.go` (created by the manager, deployed by the
+  real orchestrator onto a real agent, missing/foreign/expired/read-only tokens refused,
+  Hrana write and read with the generated token, no private key in the container env, backup
+  through the panel, restore into a second server).
+
+## 17. Deletion and teardown
+
+`internal/panel/deploy/teardown.go` (orchestrator), `cleanup.go` (the cleanup queue),
+`internal/agent/docker/teardown.go` (agent side), `databases.Manager.ServiceDeleting` (links).
+API contract in API.md "Deleting a service or a project".
+
+- **What a delete removes.** `DELETE` of a service (any kind: app, database incl. libSQL,
+  template-installed, compose-imported, all the same path) or of a project (every service, every
+  environment, production and previews): deployments in progress (and their builds) and queued
+  ones, every container in every environment and every state (starting, healthy, draining, kept
+  for an unconfirmed ingress), routes and edge table entries (the hostnames go with the domain
+  rows; certificates of names no domain uses are not renewed or pushed), database external access
+  (the published port closes with the container; the agent rewrites `BERTH-EXTERNAL` and its
+  override file at once after a removal, not only at the next 30 s pass; reservations and holds go
+  with the rows), the volumes (below), environment networks of a deleted project, and the rows:
+  deployments, build logs and events, instances and their metrics, variables, domains, external
+  access and holds, `database_signing_keys`, backup schedules and backup records, links, volume
+  pins, share links (with the environment). East-west proxies follow the live instances (a route
+  refresh triggers their sync).
+- **Volumes: deleted with the service** (like Railway and Render, where a volume belongs to its
+  service). The agent removes every volume named `berth-<org>-<service>-` (and `<env>-` for one
+  environment); ids are lowercase panel ids without `-`, checked by the agent, so the prefix names
+  one service of one org and never a system volume (buildkitd, registry). A volume still used by a
+  container is not removed (Docker refuses; no force): it stays queued until the container is
+  gone. **Backups in S3 are kept** (`[<prefix>/]<org>/<service>/<env>/...`; no new backups and no
+  more retention pruning for a deleted service). The web confirmation lists the volumes that go,
+  says backups are kept, names linked services and the public port, and requires the name.
+- **Linked services**: the link variables a deleted database set on them (`LinkKeys`) are
+  removed in every environment, except a key another remaining database of the same kind also
+  sets on that service. Like Railway's broken references: the linked services keep running with
+  the old value until their next deployment, which no longer has it. Audited
+  (`unlinked_variables`, keys only).
+- **Order (crash safety and races).** 1. tombstone: `services.deleting_at` (project:
+  `projects.deleting_at` and all its services; migration 0017); `CreateDeployment`,
+  `CreateService` and `CreateEnvironment` refuse a tombstoned service or project (`ErrNotFound`),
+  and every run re-reads the service with the environment before building and before every batch
+  (`checkEnv`), failing with "the service is being deleted". 2. hold the service's runs and cancel
+  them, waiting for their failure handling (a start in flight is removed by instance id, a build
+  is cancelled on its node); cancel queued deployments. 3. queue the data removals (volumes,
+  networks) durably for every node that ran something of it (its volume pin, live instances,
+  instances of its last 100 deployments per environment). 4. take every live instance out of the
+  routes, push, stop them in parallel; a node that is not connected is not waited for (its
+  containers are queued). 5. the link hook, delete the rows, release the hold, push routes, run
+  the queue on the connected nodes. A crash anywhere leaves the tombstone, and `Run` finishes the
+  delete at startup (idempotent). A delete runs detached from the request (5 min bound), so a
+  client that goes away does not stop it half way.
+- **The cleanup queue** (`removals`, migration 0017; a system table keyed by node, entries
+  `container | instance | volumes | network` with their org, deterministic ids so queueing twice
+  is one entry). Mirrored in memory, loaded at startup, retried on every Hello and every 30 s for
+  connected nodes; containers first, then volumes, then networks; attempts and the last error are
+  kept. A data removal is sent only when its target is gone (service row missing or tombstoned,
+  environment missing or `deleted`, project tombstoned); one whose target lives for 10 minutes
+  (a reopened pull request, a delete that did not go through) is dropped, so it never removes
+  live data. `DeleteNode` drops a removed node's entries. Independently, an agent's Hello lists
+  its managed containers (label `berth.instance`) and the panel removes every one whose instance
+  is not live (a deleted service's rows are gone, so all of its containers qualify), after routes
+  were pushed to that node.
+- **Previews.** `closed` (and turning `previews_enabled` off, which closes every open preview of
+  the project; a `closed` event also reaches projects that turned previews off) runs
+  `TeardownEnvironment`: data removals queued, then the status CAS to `deleted`, then
+  `StopEnvironment` (cancel, hold, stop), the environment's volume pins released, the queue run;
+  the preview manager then deletes its domains and revokes its share links (a reopened pull
+  request never revives an old link). Sleep (idle or the preview limit) only stops containers and
+  keeps volumes. A fork's `pending_approval` preview is closed the same way. A crash between the
+  status change and the stop is finished at startup and on Hello (`sweepTornDown`: live instances
+  of a `deleted` preview are torn down, of a `sleeping` one stopped).
+- **Proven by** `internal/panel/deploy/teardown_test.go` (delete removes everything and nothing of
+  other services; delete while building, pulling and starting: run cancelled, build cancelled on
+  the agent, in-flight container removed by instance id, nothing started afterwards; node offline
+  then reconnect, also across a panel restart, containers before volumes; crash after the
+  tombstone; project with previews on two nodes; node removal with a stateful service, which then
+  redeploys elsewhere; preview teardown and a reopen race; a crashed preview close; data removals
+  wait for their target; a volume in use stays queued), `internal/panel/api/teardown_test.go`
+  (real orchestrator behind the API: report, audit without values, link variables, other org
+  404, project delete, previews off), `internal/panel/databases/teardown_test.go`,
+  `internal/panel/previews/teardown_test.go`, `internal/panel/store/sqlite/teardown_test.go`
+  (tombstones, queue, metrics, cross-tenant cases), `internal/agent/teardown_test.go` and
+  `internal/agent/docker/teardown_test.go` (prefix rules), and the `//go:build docker`
+  `internal/agent/docker/teardown_docker_test.go` (volumes of one service only, in-use refused,
+  network ownership, removal of an instance whose start is in progress, later start refused).
+
+## 18. Project config
+
+One JSON document per (project, environment) that apps read at run time (feature flags,
+limits, URLs; never secrets: every org member can read it). Packages: `internal/configdoc`
+(format, digest, tokens, the `/v1/config` handler, long polls, rate limit; shared, standard
+library only), `internal/panel/config` (management service, token, preview snapshot, the
+panel's public `/v1/config`, the agent push), `internal/panel/api/config.go`,
+`internal/agent/configsrv` (the node-local listener and cache) and the INPUT exception in
+`internal/agent/eastwest/iptables.go`. API contract in API.md "Config"; the read protocol also in
+`docs/openapi/config.yaml`.
+
+```
+ container (env E, bridge bth-…E)                     node agent                          panel
+   GET http://<gw E>:7300/v1/config ──INPUT──▶ configsrv listener on <gw E>:7300
+   Authorization: Bearer bcfg_…        (iptables: -i bth-…E -d <gw E> --dport 7300 only)
+                                       local addr <gw E> → network berth-<E> → cache[E]
+                                       token SHA-256 ∈ E's hashes (current; rotated until expiry)
+                                                ▲ SetConfig{upsert|prune|remove} (gRPC, mTLS)
+                                                └──────────────────────────────── Syncer: on write,
+                                                                    before RunContainer, on Hello
+                                                                    (full), every minute (diff)
+```
+
+- **Store** (migration 0018, org-scoped, every method in the cross-tenant test):
+  `config_documents` (current canonical document, version, digest, size), `config_versions`
+  (the newest 50 per environment, pruned in the write transaction), `config_tokens` (SHA-256 of
+  the token for lookups, a copy sealed with the org DEK through `secrets.Box.SealOrgSecret`
+  (purpose `config-token`, id = environment) so new containers can be given it, and the
+  rotated token's hash with its expiry). All cascade with the environment, project and org.
+  `ConfigTokenByHash` is the one platform-wide query (the panel's public endpoint); everything
+  after it goes through `Org(token.org)`.
+- **Format**: `configdoc.Canonical` parses with numbers kept as written, requires an object and
+  top-level keys `^[A-Za-z0-9_.-]{1,256}$`, and re-encodes with keys sorted at every level, no
+  whitespace, no HTML escaping; 512 KB max. `digest` = hex of the first 16 bytes of its SHA-256;
+  the ETag is the quoted digest. Writes are optimistic (`base_version`; the version check, the
+  org's 5 MB total over current documents and the version insert run in one IMMEDIATE
+  transaction). An equal document writes no version.
+- **Tokens**: `bcfg_` + 32 random bytes (base64url), one per environment, created on the first
+  `RunContainer` of the environment (`config.Agents`, which wraps the orchestrator's agent
+  connection outside the east-west wrapper): the wrapper adds `BERTH_CONFIG_URL` (the panel's
+  public URL), `BERTH_CONFIG_TOKEN`, `config_gateway: true` and the token to `redact`. The
+  agent replaces `BERTH_CONFIG_URL` with `http://<gateway>:<port>` when it serves that network;
+  an agent without the feature leaves the panel URL. The token is redacted from logs (it is not
+  a system variable); the URL is not. Rotation (`POST .../config/rotate-token`) keeps the old
+  hash valid for 10 minutes on the panel and on agents (expiry carried in `SetConfig`); running
+  containers keep the old token until they are redeployed, so rotation is followed by a
+  redeploy. A second rotation inside those 10 minutes drops the first old token.
+- **Push** (`config.Syncer`): only to agents whose Hello carries `config.running`, and only the
+  environments with live instances (starting, healthy, draining) on that node. Per node, pushes
+  are serialized and built from the store inside the node's lock, so they apply in order. Hello
+  forgets what the node had and sends a full sync (`prune` + `keep_env_ids`; split into messages
+  of at most 3 MB of documents, under the agent's 4 MB gRPC limit). A write pushes that
+  environment to the nodes hosting or caching it; `RunContainer` pushes it to its node first
+  (bounded 10 s, never fails the deployment); every minute a diff (changed entries, removals of
+  environments that left the node). The agent validates every entry (network = `berth-<env>`,
+  digest matches, object) and refuses a message whole.
+- **Agent** (`configsrv`, `--config-port`, default 7300, `off` disables): one listener per
+  gateway address of every environment network (networks labelled `berth.managed`, not
+  buildkitd's), opened on `EnsureNetwork`, before a `RunContainer` that asks for it, when a push
+  names a network that exists, at start, and by a 30 s reconcile that also closes listeners of
+  removed networks. A new listener refreshes the isolation rules first. The request's local
+  address picks the network, the network the environment; the token must hash to one of that
+  environment's (constant-time compare); anything else is 401, an environment not cached is 503.
+  The cache is memory only: a restarted agent serves 503 until the panel's full sync, while a
+  running agent keeps serving when the panel is down. 200 requests/s per environment (burst
+  200). Long polls (`?wait=1..60` with `If-None-Match`) wait on a channel closed by the next
+  push that changes the digest, re-check the token after waking, and answer 304 at the end of
+  the wait. The port is reserved against database external ports (agent and panel).
+- **Isolation**: the only new opening is `BERTH-ISO-IN: -i <bridge> -d <its gateway> -p tcp
+  --dport <port> -j RETURN` per environment bridge (IPv4 and, for networks with IPv6, IPv6),
+  before the chain's drops; another bridge's gateway, other ports and other host addresses stay
+  dropped. Without root the rules are not installed (the node already reports isolation as not
+  enforced) and the listener still answers; the token is then what keeps environments apart.
+- **Panel endpoint**: `<panel>/v1/config[/key]` serves the same protocol (the token alone selects
+  the environment), for local development and nodes without the listener; long polls there wake
+  on the in-process write notifier.
+- **Previews**: `previews.Manager` copies production's current document into a preview right
+  before it copies the preview variables (so a fork preview gets it when approved), as version
+  1 with `action: snapshot`, only when the preview has none; closing a preview deletes its
+  document, versions and token (a reopened preview gets a fresh snapshot).
+- **Proven by**: `internal/configdoc` (canonical form, digest, warnings, diff, tokens, handler:
+  304, weak and list ETags, long poll wake-up within 500 ms and timeout, re-auth after a wake-up,
+  bad `wait`, rate limit), `internal/panel/store/sqlite/config_test.go` (versions, pruning, CAS,
+  quota, tokens, rotation, cascades, cross-tenant cases), `internal/panel/config` (only hosted
+  environments pushed, change and removal pushes, Hello full sync, old agents skipped, injection
+  before the start, preview snapshot and drop, 512 KB and 5 MB), `internal/panel/api/config_test.go`
+  (validation fields, 409, 422 quota, audit without values, versions, rollback, viewer, CSRF,
+  other project 404, rotation overlap on the public endpoint, long poll on the panel),
+  `internal/panel/previews/config_test.go`, `internal/agent/configsrv` (environments told apart
+  by gateway, another environment's token refused, rotation expiry, prune, refused pushes,
+  listener closed with its network, long poll on a push), `internal/agent/eastwest`
+  (`TestRenderConfigException`), `internal/agent/configserver_test.go` (dispatcher), and the
+  `//go:build docker` `internal/agent/configsrv/config_docker_test.go` (dind: two orgs, two
+  projects, production and preview).

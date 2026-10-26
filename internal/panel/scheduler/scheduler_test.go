@@ -1,0 +1,114 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/evumi/berth/internal/core"
+)
+
+type nodes []core.Node
+
+func (n nodes) ListNodes(context.Context) ([]core.Node, error) { return n, nil }
+
+type usage struct {
+	down map[string]bool
+	used map[string]int
+}
+
+func (u usage) Connected(id string) bool { return !u.down[id] }
+func (u usage) MemoryUsedMB(id string) (int, bool) {
+	v, ok := u.used[id]
+	return v, ok
+}
+
+func node(id string, mem int, worker, ingress bool, st core.NodeStatus) core.Node {
+	return core.Node{ID: id, MemoryMB: mem, Worker: worker, Ingress: ingress, Status: st}
+}
+
+func TestSpread(t *testing.T) {
+	c := func(id string, free int) Candidate { return Candidate{Node: core.Node{ID: id}, FreeMB: free} }
+	tests := []struct {
+		name     string
+		cands    []Candidate
+		replicas int
+		mem      int
+		want     []string
+		err      error
+	}{
+		{"no nodes", nil, 1, 100, nil, ErrNoNode},
+		{"single node takes all", []Candidate{c("a", 4000)}, 3, 512, []string{"a", "a", "a"}, nil},
+		{"spread across nodes", []Candidate{c("a", 4000), c("b", 3000), c("c", 2000)}, 3, 512, []string{"a", "b", "c"}, nil},
+		{"most free first, then wrap", []Candidate{c("b", 1000), c("a", 4000)}, 3, 512, []string{"a", "b", "a"}, nil},
+		{"never share when another fits", []Candidate{c("a", 4000), c("b", 600)}, 2, 512, []string{"a", "b"}, nil},
+		{"share when the other does not fit", []Candidate{c("a", 4000), c("b", 100)}, 2, 512, []string{"a", "a"}, nil},
+		{"overcommit when nothing fits", []Candidate{c("a", 100), c("b", 200)}, 2, 512, []string{"b", "a"}, nil},
+		{"tie broken by id", []Candidate{c("b", 1000), c("a", 1000)}, 1, 100, []string{"a"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Spread(tt.cands, tt.replicas, tt.mem)
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("err = %v, want %v", err, tt.err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSchedulerFilters(t *testing.T) {
+	ns := nodes{
+		node("n1", 8000, true, true, core.NodeOnline),
+		node("n2", 8000, true, false, core.NodeOnline),
+		node("n3", 8000, true, false, core.NodeOffline),
+		node("n4", 8000, false, true, core.NodeOnline),
+		node("n5", 8000, true, true, core.NodeOnline), // store says online, stream is down
+	}
+	u := usage{down: map[string]bool{"n5": true}, used: map[string]int{"n1": 7000, "n2": 1000}}
+	s := New(ns, u)
+	ctx := context.Background()
+
+	ws, err := s.Workers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, w := range ws {
+		ids = append(ids, w.Node.ID)
+	}
+	if !reflect.DeepEqual(ids, []string{"n2", "n1"}) {
+		t.Fatalf("workers = %v", ids)
+	}
+	b, err := s.BuildNode(ctx)
+	if err != nil || b.ID != "n2" {
+		t.Fatalf("build node = %v, %v", b.ID, err)
+	}
+	ing, _ := s.IngressNodes(ctx)
+	if len(ing) != 2 || ing[0].ID != "n1" || ing[1].ID != "n4" {
+		t.Fatalf("ingress = %v", ing)
+	}
+	placed, err := s.Place(ctx, 2, 512, nil)
+	if err != nil || placed[0].ID != "n2" || placed[1].ID != "n1" {
+		t.Fatalf("place = %v, %v", placed, err)
+	}
+	placed, err = s.Place(ctx, 2, 512, []string{"n1"})
+	if err != nil || placed[0].ID != "n1" || placed[1].ID != "n1" {
+		t.Fatalf("restricted place = %v, %v", placed, err)
+	}
+	s.SetExclude(func(id string) bool { return id == "n2" })
+	if b, _ := s.BuildNode(ctx); b.ID != "n1" {
+		t.Fatalf("excluded node chosen: %v", b.ID)
+	}
+	// Excluded (e.g. not mesh-ready) ingress nodes still get route pushes while connected.
+	s.SetExclude(func(id string) bool { return id == "n2" || id == "n4" })
+	if ing, _ := s.IngressNodes(ctx); len(ing) != 2 || ing[1].ID != "n4" {
+		t.Fatalf("ingress with exclude = %v", ing)
+	}
+	if _, err := New(nodes{}, nil).BuildNode(ctx); !errors.Is(err, ErrNoNode) {
+		t.Fatalf("want ErrNoNode, got %v", err)
+	}
+}

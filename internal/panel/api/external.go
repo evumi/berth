@@ -1,0 +1,541 @@
+package api
+
+// Database connection info and external access (docs/API.md "Database connection and external
+// access", ARCHITECTURE "Database external access"). The rules live in internal/panel/dbexternal;
+// these handlers load everything through the org-scoped store, validate, store, and queue the
+// redeploy (a published port can only change with a new container) or push a changed allowlist
+// to the running node.
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/netip"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// ExternalAllowlists pushes a running database instance's allowlist to its node without a
+// restart (*deploy.Orchestrator). closed: no source may connect (a port that is being turned
+// off or moved, until the container without it replaces this one). Nil: allowlist changes
+// redeploy the database instead.
+type ExternalAllowlists interface {
+	SetExternalAllowlist(ctx context.Context, orgID, instanceID string, hostPort, containerPort int, cidrs []string, closed bool) error
+}
+
+// External access states (externalConn.State).
+const (
+	extStateDisabled = "disabled"
+	extStateEnabled  = "enabled"
+	// extStateClosing: a live container still publishes a port the setting no longer has (off,
+	// or moved to another port). The port stays reserved on its node, closed to every source,
+	// until a deployment without it has replaced the container.
+	extStateClosing = "closing"
+)
+
+type internalConn struct {
+	Host             string `json:"host"`
+	Port             int    `json:"port"`
+	User             string `json:"user"`
+	Database         string `json:"database"`
+	PasswordVariable string `json:"password_variable"`
+	URLTemplate      string `json:"url_template"`
+	URLVariable      string `json:"url_variable"`
+	// LinkVariables are every variable linked services receive (libSQL: URL and token).
+	LinkVariables []string `json:"link_variables"`
+}
+
+type externalConn struct {
+	Available         bool     `json:"available"`
+	Enabled           bool     `json:"enabled"`
+	RequestedPort     int      `json:"requested_port"`
+	Port              int      `json:"port"`
+	AllowCIDRs        []string `json:"allow_cidrs"`
+	OpenToAll         bool     `json:"open_to_all"`
+	Host              string   `json:"host"`
+	HostSource        string   `json:"host_source"`
+	NodeID            string   `json:"node_id"`
+	URLTemplate       string   `json:"url_template"`
+	AllowlistEnforced *bool    `json:"allowlist_enforced"`
+	// AllowlistError is a fixed message for AllowlistErrorCode, never the node's raw error
+	// (iptables or Docker output is node-level detail; platform admins see it on GET /nodes).
+	AllowlistError     string `json:"allowlist_error"`
+	AllowlistErrorCode string `json:"allowlist_error_code"`
+	State              string `json:"state"`
+	// ClosingPorts are ports a live container of this database still publishes (closed).
+	ClosingPorts []int `json:"closing_ports"`
+}
+
+// allowlistReason maps an agent's raw allowlist error to a fixed code and message for tenants.
+func allowlistReason(raw string) (code, msg string) {
+	l := strings.ToLower(raw)
+	switch {
+	case raw == "":
+		return "", ""
+	case strings.Contains(l, "not run as root") || strings.Contains(l, "permission denied") || strings.Contains(l, "not permitted"):
+		return "not_root", "The node's agent does not run as root, so it cannot program the firewall."
+	case strings.Contains(l, "docker-user"):
+		return "docker_iptables_off", "Docker on the node does not manage iptables, so the firewall rules cannot be attached."
+	case strings.Contains(l, "ip6tables") || strings.Contains(l, "ipv6"):
+		return "ipv6_failed", "The node could not program its IPv6 firewall rules."
+	}
+	return "firewall_failed", "The node could not program its firewall rules; a platform admin can see the details on the Nodes page."
+}
+
+// internalRanges are Berth's own address ranges: an allowlist that includes them lets other
+// nodes and their containers in, not the user's clients.
+var internalRanges = []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")}
+
+// overlapsInternal reports whether an allowlist (not open to all) includes the mesh ranges or a
+// node's backend address.
+func (s *server) overlapsInternal(ctx context.Context, cidrs []string) bool {
+	var backends []netip.Addr
+	if ns, err := s.d.Store.System().ListNodes(ctx); err == nil {
+		for _, n := range ns {
+			if a, err := netip.ParseAddr(n.BackendIP); err == nil && !a.IsLoopback() && !a.IsUnspecified() {
+				backends = append(backends, a.Unmap())
+			}
+		}
+	}
+	for _, c := range cidrs {
+		p, err := netip.ParsePrefix(c)
+		if err != nil || p.Bits() == 0 {
+			continue
+		}
+		for _, r := range internalRanges {
+			if p.Overlaps(r) {
+				return true
+			}
+		}
+		for _, a := range backends {
+			if p.Contains(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type connectionView struct {
+	EnvironmentID string       `json:"environment_id"`
+	Internal      internalConn `json:"internal"`
+	External      externalConn `json:"external"`
+}
+
+type hint struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type externalAccessReq struct {
+	Enabled    *bool    `json:"enabled"`
+	Port       int      `json:"port"`
+	AllowCIDRs []string `json:"allow_cidrs"`
+}
+
+type redeployView struct {
+	Queued       bool   `json:"queued"`
+	DeploymentID string `json:"deployment_id,omitempty"`
+}
+
+type externalAccessResp struct {
+	Connection       *connectionView `json:"connection"`
+	Redeploy         redeployView    `json:"redeploy"`
+	AllowlistApplied bool            `json:"allowlist_applied"`
+	Warnings         []hint          `json:"warnings"`
+}
+
+// externalPolicy is the panel's reserved-port policy: the fixed list plus its own ports.
+func (s *server) externalPolicy() dbexternal.Policy {
+	p := dbexternal.Policy{Extra: append([]int(nil), s.d.ExternalReservedPorts...)}
+	if s.d.RegistryAddr != nil {
+		if port := dbexternal.PortOf(s.d.RegistryAddr()); port > 0 {
+			p.Extra = append(p.Extra, port)
+		}
+	}
+	return p
+}
+
+func productionEnv(ctx context.Context, os store.OrgStore, projectID string) (*core.Environment, error) {
+	envs, err := os.Environments(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range envs {
+		if envs[i].Kind == core.EnvProduction {
+			return &envs[i], nil
+		}
+	}
+	return nil, notFound("production environment")
+}
+
+// runningInstance is the newest instance of the service in env that has a container.
+func runningInstance(ctx context.Context, os store.OrgStore, serviceID, envID string) (*core.Instance, error) {
+	insts, err := os.ServiceInstances(ctx, serviceID, envID)
+	if err != nil {
+		return nil, err
+	}
+	sort.SliceStable(insts, func(i, j int) bool { return insts[i].CreatedAt.After(insts[j].CreatedAt) })
+	for i := range insts {
+		switch insts[i].State {
+		case core.InstanceStarting, core.InstanceHealthy, core.InstanceDraining:
+			return &insts[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// existingNode returns id when the node still exists, "" when it was removed (a pin to a
+// removed node is dropped; the next deployment reserves the port where it lands).
+func (s *server) existingNode(ctx context.Context, id string) (string, error) {
+	if id == "" {
+		return "", nil
+	}
+	if _, err := s.d.Store.System().Node(ctx, id); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	return id, nil
+}
+
+// closingHolds are the live holds of svc whose port the setting a no longer publishes.
+func closingHolds(holds []store.ExternalHold, a *store.ExternalAccess) []store.ExternalHold {
+	var out []store.ExternalHold
+	for _, h := range holds {
+		if a.Enabled && h.Port == a.Port && (a.NodeID == "" || h.NodeID == a.NodeID) {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+func (s *server) externalAccessOf(ctx context.Context, os store.OrgStore, serviceID string) (*store.ExternalAccess, error) {
+	a, err := os.ExternalAccess(ctx, serviceID)
+	if errors.Is(err, core.ErrNotFound) {
+		return &store.ExternalAccess{ServiceID: serviceID, AllowCIDRs: []string{}}, nil
+	}
+	return a, err
+}
+
+// connection builds the view of svc (a database) in env.
+func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (*connectionView, error) {
+	kind := svc.Source.DatabaseKind
+	k, _ := databases.Lookup(kind)
+	port := svc.Port
+	if port == 0 {
+		port = k.Port
+	}
+	c := databases.ConnectionOf(kind)
+	v := &connectionView{EnvironmentID: env.ID, Internal: internalConn{
+		Host: svc.Slug, Port: port, User: c.User, Database: c.Database, PasswordVariable: c.PasswordVariable,
+		URLTemplate: databases.URLTemplate(kind, svc.Slug, port), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind),
+	}}
+	a, err := s.externalAccessOf(ctx, os, svc.ID)
+	if err != nil {
+		return nil, err
+	}
+	ext := externalConn{Available: env.Kind == core.EnvProduction, AllowCIDRs: a.AllowCIDRs, RequestedPort: a.RequestedPort, NodeID: a.NodeID,
+		State: extStateDisabled, ClosingPorts: []int{}}
+	if ext.AllowCIDRs == nil {
+		ext.AllowCIDRs = []string{}
+	}
+	if ext.Available {
+		holds, err := os.ExternalHolds(ctx, svc.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range closingHolds(holds, a) {
+			if !slices.Contains(ext.ClosingPorts, h.Port) {
+				ext.ClosingPorts = append(ext.ClosingPorts, h.Port)
+			}
+		}
+		sort.Ints(ext.ClosingPorts)
+		switch {
+		case len(ext.ClosingPorts) > 0:
+			ext.State = extStateClosing
+		case a.Enabled:
+			ext.State = extStateEnabled
+		}
+	}
+	if ext.Available && a.Enabled {
+		ext.Enabled, ext.Port, ext.OpenToAll = true, a.Port, dbexternal.OpenToAll(a.AllowCIDRs)
+		ext.Host, ext.HostSource = s.externalHost(nil)
+		if a.NodeID != "" {
+			// The node row is a system table; its id came from this org's own row.
+			if n, err := s.d.Store.System().Node(ctx, a.NodeID); err == nil {
+				ext.Host, ext.HostSource = s.externalHost(n)
+				if n.ExternalPorts > 0 || n.ExternalAllowlist || n.ExternalAllowlistError != "" {
+					enforced := n.ExternalAllowlist
+					ext.AllowlistEnforced = &enforced
+					if !enforced {
+						ext.AllowlistErrorCode, ext.AllowlistError = allowlistReason(n.ExternalAllowlistError)
+						if ext.AllowlistErrorCode == "" {
+							ext.AllowlistErrorCode, ext.AllowlistError = allowlistReason("unknown")
+						}
+					}
+				}
+			} else if !errors.Is(err, core.ErrNotFound) {
+				return nil, err
+			}
+		}
+		if ext.Host != "" && ext.Port > 0 {
+			ext.URLTemplate = databases.URLTemplate(kind, ext.Host, ext.Port)
+		}
+	} else if !ext.Available {
+		ext.RequestedPort, ext.NodeID, ext.AllowCIDRs = 0, "", []string{}
+	}
+	v.External = ext
+	return v, nil
+}
+
+func (s *server) getConnection(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	os := s.org(r)
+	var env *core.Environment
+	if id := r.URL.Query().Get("environment"); id != "" {
+		env, err = s.envForService(ctx, os, svc, id)
+	} else {
+		env, err = productionEnv(ctx, os, svc.ProjectID)
+	}
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	v, err := s.connection(ctx, os, svc, env)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func externalErr(err error) error {
+	var ce *dbexternal.CIDRError
+	switch {
+	case errors.As(err, &ce):
+		return invalid("allow_cidrs["+strconv.Itoa(ce.Index)+"]", ce.Error())
+	case errors.Is(err, dbexternal.ErrPortRange), errors.Is(err, dbexternal.ErrPortReserved):
+		return invalid("port", errMessage(err))
+	case errors.Is(err, dbexternal.ErrPortTaken), errors.Is(err, dbexternal.ErrNoFreePort):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: errMessage(err), Field: "port"}
+	}
+	return err
+}
+
+// errMessage drops the sentinel suffix (": invalid") from a dbexternal error.
+func errMessage(err error) string {
+	m := err.Error()
+	for _, suf := range []string{": " + core.ErrInvalid.Error(), ": " + core.ErrConflict.Error()} {
+		if len(m) > len(suf) && m[len(m)-len(suf):] == suf {
+			return m[:len(m)-len(suf)]
+		}
+	}
+	return m
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req externalAccessReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.Enabled == nil {
+		s.writeError(w, r, invalid("enabled", "enabled is required"))
+		return
+	}
+	pol := s.externalPolicy()
+	if req.Port != 0 {
+		if err := pol.Allowed(req.Port); err != nil {
+			s.writeError(w, r, externalErr(err))
+			return
+		}
+	}
+	cidrs, openToAll, err := dbexternal.ParseCIDRs(req.AllowCIDRs)
+	if err != nil {
+		s.writeError(w, r, externalErr(err))
+		return
+	}
+	os := s.org(r)
+	env, err := productionEnv(ctx, os, svc.ProjectID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	old, err := s.externalAccessOf(ctx, os, svc.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	inst, err := runningInstance(ctx, os, svc.ID, env.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	pin, err := s.existingNode(ctx, old.NodeID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	a := &store.ExternalAccess{ServiceID: svc.ID, Enabled: *req.Enabled, RequestedPort: req.Port, Port: old.Port,
+		AllowCIDRs: cidrs, NodeID: pin, UpdatedBy: s.user(r).ID, UpdatedAt: s.now()}
+	if inst != nil && inst.NodeID != "" {
+		if n, err := s.existingNode(ctx, inst.NodeID); err != nil {
+			s.writeError(w, r, err)
+			return
+		} else if n != "" {
+			a.NodeID = n // the port is reserved where the data volume is
+		}
+	}
+	if err := dbexternal.Assign(ctx, s.d.Store, os.OrgID(), a, pol); err != nil {
+		s.writeError(w, r, externalErr(err))
+		return
+	}
+
+	resp := externalAccessResp{Warnings: []hint{}}
+	toggled := old.Enabled != a.Enabled
+	portChanged := a.Enabled && old.Enabled && old.Port != a.Port
+	cidrsChanged := !sameStrings(old.AllowCIDRs, a.AllowCIDRs)
+	redeploy := toggled || portChanged
+	deployed := inst != nil
+	if !deployed {
+		if d, err := os.LiveDeployment(ctx, svc.ID, env.ID); err == nil && d != nil {
+			deployed = true
+		}
+	}
+	holds, err := os.ExternalHolds(ctx, svc.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	push := func(instID string, hostPort, containerPort int, cidrs []string, closed bool) error {
+		if s.d.ExternalAllowlists == nil {
+			return errors.New("no orchestrator attached")
+		}
+		pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		return s.d.ExternalAllowlists.SetExternalAllowlist(pctx, os.OrgID(), instID, hostPort, containerPort, cidrs, closed)
+	}
+	// Ports a live container publishes that the setting no longer has: closed to every source
+	// right away; they stay reserved until a container without them has replaced it.
+	closing := closingHolds(holds, a)
+	closeFailed := false
+	for _, h := range closing {
+		if err := push(h.InstanceID, h.Port, h.ContainerPort, nil, true); err != nil {
+			closeFailed = true
+			s.log.WarnContext(ctx, "closing an external port live failed", "service", svc.ID, "instance", h.InstanceID, "err", err)
+		}
+	}
+	if a.Enabled && (cidrsChanged || toggled) {
+		// Same port on a live container: rewrite the node's rules live (also reopens a port
+		// that was closing and is enabled again). If the node cannot be told (offline, older
+		// agent), a new container carries the list instead.
+		var targets []store.ExternalHold
+		for _, h := range holds {
+			if h.Port == a.Port && h.NodeID == a.NodeID {
+				targets = append(targets, h)
+			}
+		}
+		if len(targets) == 0 && inst != nil && len(holds) == 0 && !redeploy {
+			// an instance started before holds were recorded
+			targets = append(targets, store.ExternalHold{InstanceID: inst.ID, Port: a.Port, ContainerPort: svc.Port})
+		}
+		if len(targets) > 0 {
+			applied := true
+			for _, h := range targets {
+				if err := push(h.InstanceID, h.Port, h.ContainerPort, a.AllowCIDRs, false); err != nil {
+					applied = false
+					s.log.WarnContext(ctx, "external allowlist push failed; redeploying", "service", svc.ID, "err", err)
+				}
+			}
+			resp.AllowlistApplied = applied
+			if !redeploy {
+				redeploy = !applied
+			}
+		}
+	}
+	if redeploy && deployed {
+		if s.d.Deploys == nil {
+			resp.Warnings = append(resp.Warnings, hint{"redeploy_unavailable", "No deployment orchestrator is attached: redeploy the database for the change to take effect."})
+		} else {
+			d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "config", CreatedBy: s.user(r).ID}
+			if err := s.enqueue(r, os, d); err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			resp.Redeploy = redeployView{Queued: true, DeploymentID: d.ID}
+			resp.Warnings = append(resp.Warnings, hint{"redeploy_queued", "The database is being recreated with the new setting; it is unavailable for a short time."})
+		}
+	}
+	if a.Enabled && !deployed {
+		resp.Warnings = append(resp.Warnings, hint{"not_deployed", "The database has not been deployed yet; the port opens on its first deployment."})
+	}
+	if a.Enabled && openToAll {
+		resp.Warnings = append(resp.Warnings, hint{"open_to_all", "Every IP address may connect: add allowed IP ranges."})
+	}
+	if a.Enabled && !openToAll && s.overlapsInternal(ctx, a.AllowCIDRs) {
+		resp.Warnings = append(resp.Warnings, hint{"allowlist_internal_range", "The allowlist includes Berth's internal network (the node mesh 100.64.0.0/10 or fd7a:115c:a1e0::/48, or a node's backend address): those addresses are the platform's nodes and their containers, not your clients."})
+	}
+	if len(closing) > 0 {
+		resp.Warnings = append(resp.Warnings, hint{"closing", "The old port is closed and stays reserved until the database runs without it."})
+		if closeFailed {
+			resp.Warnings = append(resp.Warnings, hint{"closing_not_applied", "The node could not be told to close the old port now; it closes when the redeploy replaces the container."})
+		}
+	}
+	s.audit(r, os, "database.external_access", "service:"+svc.ID, map[string]any{
+		"enabled": a.Enabled, "port": a.Port, "requested_port": a.RequestedPort, "allow_cidrs": a.AllowCIDRs,
+		"redeploy": resp.Redeploy.Queued, "allowlist_applied": resp.AllowlistApplied, "closing_ports": len(closing),
+	})
+	v, err := s.connection(ctx, os, svc, env)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if v.External.AllowlistEnforced != nil && !*v.External.AllowlistEnforced && a.Enabled {
+		resp.Warnings = append(resp.Warnings, hint{"allowlist_not_enforced", "The node cannot enforce the IP allowlist (its agent is not root or iptables failed): every address can reach the port."})
+	}
+	resp.Connection = v
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// externalRoutes registers the routes (called inside /orgs/{org}).
+func (s *server) externalRoutes(r chi.Router) {
+	r.Get("/services/{service}/connection", s.getConnection)
+	r.With(s.mw.RequireRole(core.RoleMember)).Post("/services/{service}/connection/reveal", s.revealCredentials)
+	r.With(s.mw.RequireRole(core.RoleMember)).Put("/services/{service}/external-access", s.putExternalAccess)
+}

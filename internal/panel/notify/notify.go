@@ -1,0 +1,550 @@
+// Package notify delivers org notifications (deployment failed/live, container crash loops,
+// certificates expiring or failing, nodes going offline, failed backups) to per-org channels:
+// signed webhooks, Slack incoming webhooks, Telegram bots and email. Channel secrets (webhook
+// URLs, signing secrets, bot tokens) are sealed with the org DEK and only shown as last4.
+//
+// Messages are plain sentences in the org's language (zh by default, en optional) built from
+// names and ids only; variable values never reach them.
+package notify
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/evumi/berth/internal/panel/secrets"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/mail"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// SMTP is the panel's mail relay (flags). Empty Host disables email channels.
+type SMTP struct {
+	Host     string
+	Port     int // 587 (STARTTLS) by default; 465 = implicit TLS
+	Username string
+	Password string
+	From     string
+	// Insecure allows a relay without TLS (local development).
+	Insecure bool
+}
+
+// Config tunes the notifier.
+type Config struct {
+	SMTP SMTP
+	// AllowPrivate lets webhooks reach loopback and private addresses (development and
+	// tests). By default those are refused so a webhook cannot probe the panel's network.
+	AllowPrivate bool
+	// TelegramAPI is the Bot API base URL (tests point it at a fake).
+	TelegramAPI string
+	// Retries per delivery (default 3) with exponential backoff from RetryBase (default 2 s).
+	Retries   int
+	RetryBase time.Duration
+	Timeout   time.Duration // per attempt, default 10 s
+	Log       *slog.Logger
+	Now       func() time.Time
+}
+
+// Notifier sends events and holds the channel configuration logic.
+type Notifier struct {
+	cfg   Config
+	store store.Store
+	box   Box
+	http  *http.Client
+	log   *slog.Logger
+	wg    sync.WaitGroup
+
+	mu        sync.Mutex
+	deaths    map[string][]time.Time // instance -> recent exits
+	crashSent map[string]time.Time   // instance -> last crash-loop notice
+	nodeState map[string]core.NodeStatus
+	certSent  map[string]bool // cert id|not_after or domain id|error
+}
+
+// New builds a notifier.
+func New(cfg Config, st store.Store, box Box) *Notifier {
+	if cfg.Retries <= 0 {
+		cfg.Retries = 3
+	}
+	if cfg.RetryBase <= 0 {
+		cfg.RetryBase = 2 * time.Second
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 10 * time.Second
+	}
+	if cfg.TelegramAPI == "" {
+		cfg.TelegramAPI = "https://api.telegram.org"
+	}
+	if cfg.SMTP.Port == 0 {
+		cfg.SMTP.Port = 587
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	dialer := &net.Dialer{Timeout: cfg.Timeout}
+	if !cfg.AllowPrivate {
+		dialer.Control = denyPrivate
+	}
+	tr := &http.Transport{
+		Proxy:               nil, // never route notifications through an environment proxy
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: cfg.Timeout,
+		MaxIdleConns:        10,
+		IdleConnTimeout:     30 * time.Second,
+	}
+	return &Notifier{
+		cfg: cfg, store: st, box: box, log: cfg.Log,
+		http: &http.Client{Transport: tr, Timeout: cfg.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse // a redirect could point at an internal address
+		}},
+		deaths: map[string][]time.Time{}, crashSent: map[string]time.Time{}, nodeState: map[string]core.NodeStatus{}, certSent: map[string]bool{},
+	}
+}
+
+// denyPrivate runs after DNS resolution, so a hostname that resolves to an internal address
+// (or rebinds to one) is refused too.
+func denyPrivate(network, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || isCGNAT(ip) {
+		return errors.New("notification target resolves to a private or local address")
+	}
+	return nil
+}
+
+// isCGNAT covers 100.64.0.0/10, which is also the node mesh range.
+func isCGNAT(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 100 && v4[1]&0xc0 == 64
+}
+
+// Wait blocks until in-flight deliveries finish (tests, shutdown).
+func (n *Notifier) Wait() { n.wg.Wait() }
+
+// ---------- channel configuration ----------
+
+// ChannelInput is one channel in a PUT. Secret fields are write-only: omitted on an existing
+// channel (same id) they keep their stored value.
+type ChannelInput struct {
+	ID     string   `json:"id"`
+	Kind   string   `json:"kind"`
+	Target string   `json:"target"` // email recipient, Telegram chat id
+	Events []string `json:"events"`
+	// Secrets.
+	URL           *string `json:"url"`            // webhook, slack
+	SigningSecret *string `json:"signing_secret"` // webhook (HMAC-SHA256 key)
+	BotToken      *string `json:"bot_token"`      // telegram
+}
+
+// ChannelView is what the API returns.
+type ChannelView struct {
+	ID          string    `json:"id"`
+	Kind        string    `json:"kind"`
+	Target      string    `json:"target,omitempty"`
+	SecretLast4 string    `json:"secret_last4,omitempty"`
+	Events      []string  `json:"events"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// Settings is the GET/PUT document.
+type Settings struct {
+	Language string        `json:"language"`
+	Items    []ChannelView `json:"items"`
+}
+
+// channelSecret is the sealed part of a channel.
+type channelSecret struct {
+	URL           string `json:"url,omitempty"`
+	SigningSecret string `json:"signing_secret,omitempty"`
+	BotToken      string `json:"bot_token,omitempty"`
+}
+
+// InputError is a validation problem safe to show.
+type InputError struct{ Field, Msg string }
+
+func (e *InputError) Error() string { return e.Msg }
+func (e *InputError) Unwrap() error { return core.ErrInvalid }
+
+const maxChannels = 20
+
+func view(c store.NotificationChannel) ChannelView {
+	ev := c.Events
+	if ev == nil {
+		ev = []string{}
+	}
+	return ChannelView{ID: c.ID, Kind: c.Kind, Target: c.Target, SecretLast4: c.SecretLast4, Events: ev, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
+}
+
+// Get returns the org's settings.
+func (n *Notifier) Get(ctx context.Context, orgID string) (*Settings, error) {
+	os := n.store.Org(orgID)
+	lang, err := os.NotifyLanguage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	chans, err := os.NotificationChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := &Settings{Language: lang, Items: []ChannelView{}}
+	for _, c := range chans {
+		out.Items = append(out.Items, view(c))
+	}
+	return out, nil
+}
+
+func validWebURL(raw string, needHTTPS bool) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || len(raw) > 2048 || strings.ContainsAny(raw, " \r\n\t") {
+		return false
+	}
+	return u.Scheme == "https" || (!needHTTPS && u.Scheme == "http")
+}
+
+func validChatID(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	if s[0] == '@' {
+		for _, r := range s[1:] {
+			if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+				return false
+			}
+		}
+		return len(s) > 1
+	}
+	_, err := strconv.ParseInt(s, 10, 64)
+	return err == nil
+}
+
+// Put replaces the org's channels (and language when lang is non-empty).
+func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInput) (*Settings, error) {
+	os := n.store.Org(orgID)
+	if lang != "" && lang != "zh" && lang != "en" {
+		return nil, &InputError{"language", "language must be zh or en"}
+	}
+	if len(in) > maxChannels {
+		return nil, &InputError{"items", fmt.Sprintf("at most %d channels", maxChannels)}
+	}
+	cur, err := os.NotificationChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]store.NotificationChannel{}
+	for _, c := range cur {
+		byID[c.ID] = c
+	}
+	out := make([]store.NotificationChannel, 0, len(in))
+	for i, c := range in {
+		f := "items[" + strconv.Itoa(i) + "]"
+		old, exists := byID[c.ID]
+		if c.ID != "" && !exists {
+			return nil, &InputError{f + ".id", "unknown channel id; omit id to add a channel"}
+		}
+		if exists && old.Kind != c.Kind {
+			return nil, &InputError{f + ".kind", "a channel's kind cannot change; remove it and add a new one"}
+		}
+		var sec channelSecret
+		if exists && len(old.SecretCipher) > 0 {
+			pt, err := Open(ctx, n.box, orgID, "notify", old.ID, old.SecretCipher, old.SecretNonce)
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(pt, &sec); err != nil {
+				return nil, err
+			}
+			clear(pt)
+		}
+		set := func(dst *string, v *string) {
+			if v != nil {
+				*dst = strings.TrimSpace(*v)
+			}
+		}
+		set(&sec.URL, c.URL)
+		set(&sec.SigningSecret, c.SigningSecret)
+		set(&sec.BotToken, c.BotToken)
+		ch := store.NotificationChannel{ID: c.ID, Kind: c.Kind, Target: strings.TrimSpace(c.Target), Events: c.Events, UpdatedAt: n.cfg.Now().UTC()}
+		if exists {
+			ch.CreatedAt = old.CreatedAt
+		}
+		if ch.ID == "" {
+			ch.ID = ids.New("ntf")
+		}
+		seen := map[string]bool{}
+		for _, e := range c.Events {
+			if !ValidKind(e) {
+				return nil, &InputError{f + ".events", "unknown event " + strconv.Quote(e) + "; events are " + strings.Join(Kinds, ", ")}
+			}
+			if seen[e] {
+				return nil, &InputError{f + ".events", "duplicate event " + e}
+			}
+			seen[e] = true
+		}
+		var last4 string
+		switch c.Kind {
+		case "webhook":
+			if !validWebURL(sec.URL, false) {
+				return nil, &InputError{f + ".url", "webhook channels need an http(s) url without credentials"}
+			}
+			if len(sec.SigningSecret) < 16 {
+				return nil, &InputError{f + ".signing_secret", "webhook channels need a signing_secret of at least 16 characters"}
+			}
+			sec.BotToken, ch.Target = "", ""
+			last4 = tail(sec.URL)
+		case "slack":
+			if !validWebURL(sec.URL, !n.cfg.AllowPrivate) { // http only in development
+				return nil, &InputError{f + ".url", "slack channels need the https incoming webhook url"}
+			}
+			sec.SigningSecret, sec.BotToken, ch.Target = "", "", ""
+			last4 = tail(sec.URL)
+		case "telegram":
+			if len(sec.BotToken) < 20 || strings.ContainsAny(sec.BotToken, "/?# \n") {
+				return nil, &InputError{f + ".bot_token", "telegram channels need the bot token from @BotFather"}
+			}
+			if !validChatID(ch.Target) {
+				return nil, &InputError{f + ".target", "target must be the numeric chat id or @channelname"}
+			}
+			sec.URL, sec.SigningSecret = "", ""
+			last4 = tail(sec.BotToken)
+		case "email":
+			if n.cfg.SMTP.Host == "" {
+				return nil, &InputError{f + ".kind", "email is not configured on this panel (start it with --smtp-host)"}
+			}
+			a, err := mail.ParseAddress(ch.Target)
+			if err != nil || a.Name != "" || a.Address != ch.Target || strings.ContainsAny(ch.Target, "\r\n") {
+				return nil, &InputError{f + ".target", "target must be one email address"}
+			}
+			sec = channelSecret{}
+		default:
+			return nil, &InputError{f + ".kind", "kind must be webhook, slack, telegram or email"}
+		}
+		if sec != (channelSecret{}) {
+			b, _ := json.Marshal(sec)
+			ch.SecretCipher, ch.SecretNonce, _, err = Seal(ctx, n.box, orgID, "notify", ch.ID, b)
+			clear(b)
+			if err != nil {
+				return nil, err
+			}
+			ch.SecretLast4 = last4
+		}
+		out = append(out, ch)
+	}
+	err = n.store.Tx(ctx, func(tx store.Store) error {
+		t := tx.Org(orgID)
+		if lang != "" {
+			if err := t.SetNotifyLanguage(ctx, lang); err != nil {
+				return err
+			}
+		}
+		return t.ReplaceNotificationChannels(ctx, out)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return n.Get(ctx, orgID)
+}
+
+// tail is the visible end of a secret, by the same rule as variables (secrets.Last4).
+func tail(s string) string { return secrets.Last4(s) }
+
+// ---------- delivery ----------
+
+// Notify delivers e to the org's subscribed channels in the background.
+func (n *Notifier) Notify(e Event) {
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if err := n.deliver(ctx, e); err != nil {
+			n.log.Warn("notification", "org", e.OrgID, "event", e.Kind, "err", err)
+		}
+	}()
+}
+
+func subscribed(c store.NotificationChannel, kind string) bool {
+	if len(c.Events) == 0 {
+		return true
+	}
+	for _, e := range c.Events {
+		if e == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *Notifier) deliver(ctx context.Context, e Event) error {
+	os := n.store.Org(e.OrgID)
+	chans, err := os.NotificationChannels(ctx)
+	if err != nil || len(chans) == 0 {
+		return err
+	}
+	lang, err := os.NotifyLanguage(ctx)
+	if err != nil {
+		return err
+	}
+	title, text := Render(lang, e)
+	var errs []error
+	for _, c := range chans {
+		if !subscribed(c, e.Kind) {
+			continue
+		}
+		var sec channelSecret
+		if len(c.SecretCipher) > 0 {
+			pt, err := Open(ctx, n.box, e.OrgID, "notify", c.ID, c.SecretCipher, c.SecretNonce)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			err = json.Unmarshal(pt, &sec)
+			clear(pt)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
+		err := n.retry(ctx, func() error { return n.send(ctx, c, sec, e, title, text) })
+		if err != nil {
+			// The error names the channel, never its URL or token.
+			errs = append(errs, fmt.Errorf("channel %s (%s): %w", c.ID, c.Kind, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// permanent marks an error that retrying cannot fix.
+type permanent struct{ error }
+
+func (n *Notifier) retry(ctx context.Context, f func() error) error {
+	var err error
+	delay := n.cfg.RetryBase
+	for i := 0; i < n.cfg.Retries; i++ {
+		if err = f(); err == nil {
+			return nil
+		}
+		var p permanent
+		if errors.As(err, &p) || i == n.cfg.Retries-1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
+	return err
+}
+
+// WebhookPayload is the JSON body of webhook notifications.
+type WebhookPayload struct {
+	Event        string    `json:"event"`
+	OrgID        string    `json:"org_id"`
+	Project      string    `json:"project,omitempty"`
+	Service      string    `json:"service,omitempty"`
+	ServiceID    string    `json:"service_id,omitempty"`
+	Environment  string    `json:"environment,omitempty"`
+	DeploymentID string    `json:"deployment_id,omitempty"`
+	Node         string    `json:"node,omitempty"`
+	Hostname     string    `json:"hostname,omitempty"`
+	Title        string    `json:"title"`
+	Message      string    `json:"message"`
+	At           time.Time `json:"at"`
+}
+
+// Sign returns the X-Berth-Signature value: hex HMAC-SHA256 over "<timestamp>.<body>".
+func Sign(secret, timestamp string, body []byte) string {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte(timestamp))
+	m.Write([]byte("."))
+	m.Write(body)
+	return "sha256=" + hex.EncodeToString(m.Sum(nil))
+}
+
+func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec channelSecret, e Event, title, text string) error {
+	switch c.Kind {
+	case "webhook":
+		now := n.cfg.Now().UTC()
+		body, _ := json.Marshal(WebhookPayload{Event: e.Kind, OrgID: e.OrgID, Project: e.Project, Service: e.Service, ServiceID: e.ServiceID,
+			Environment: e.Environment, DeploymentID: e.DeploymentID, Node: e.Node, Hostname: e.Hostname, Title: title, Message: text, At: now})
+		ts := strconv.FormatInt(now.Unix(), 10)
+		return n.post(ctx, sec.URL, body, map[string]string{
+			"X-Berth-Event": e.Kind, "X-Berth-Timestamp": ts, "X-Berth-Signature": Sign(sec.SigningSecret, ts, body),
+		})
+	case "slack":
+		body, _ := json.Marshal(map[string]string{"text": "*" + title + "*\n" + text})
+		return n.post(ctx, sec.URL, body, nil)
+	case "telegram":
+		body, _ := json.Marshal(map[string]any{"chat_id": c.Target, "text": title + "\n" + text, "disable_web_page_preview": true})
+		return n.post(ctx, strings.TrimRight(n.cfg.TelegramAPI, "/")+"/bot"+sec.BotToken+"/sendMessage", body, nil)
+	case "email":
+		return n.sendMail(ctx, c.Target, title, text)
+	}
+	return permanent{fmt.Errorf("unknown channel kind %s", c.Kind)}
+}
+
+func (n *Notifier) post(ctx context.Context, target string, body []byte, headers map[string]string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return permanent{errors.New("invalid target URL")}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Berth-Notifications/1")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := n.http.Do(req)
+	if err != nil {
+		// url.Error quotes the URL, which can hold a token: keep only the cause.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return errors.New(scrubURL(err.Error(), target))
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		return nil
+	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
+		return fmt.Errorf("target answered %d", resp.StatusCode)
+	default:
+		return permanent{fmt.Errorf("target answered %d", resp.StatusCode)}
+	}
+}
+
+func scrubURL(msg, target string) string {
+	if target != "" {
+		msg = strings.ReplaceAll(msg, target, "<url>")
+	}
+	if u, err := url.Parse(target); err == nil && u.Path != "" {
+		msg = strings.ReplaceAll(msg, u.Path, "<path>")
+	}
+	return msg
+}

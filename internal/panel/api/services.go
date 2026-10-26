@@ -1,0 +1,389 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// checkQuota verifies the org stays within its limits once svc exists (replacing the stored
+// version on update). The rules live in internal/panel/quota (see quota.go in this package).
+func (s *server) checkQuota(ctx context.Context, os store.OrgStore, svc *core.Service, _ bool) error {
+	return quotaError(s.quotaChecker().CheckServices(ctx, os, svc))
+}
+
+type envStatus struct {
+	EnvironmentID string            `json:"environment_id"`
+	Name          string            `json:"name"`
+	Kind          core.EnvKind      `json:"kind"`
+	Status        core.DeployStatus `json:"status,omitempty"` // latest deployment's status, empty if never deployed
+	DeploymentID  string            `json:"deployment_id,omitempty"`
+	LiveID        string            `json:"live_deployment_id,omitempty"`
+	// UpdatedAt is when the latest deployment finished, or was created while still running.
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+	// URL is https://<first custom domain>, else the generated hostname; empty without domains.
+	URL string `json:"url,omitempty"`
+	// Instances counts the live deployment's healthy instances.
+	Instances int `json:"instances"`
+}
+
+type serviceView struct {
+	core.Service
+	Environments []envStatus `json:"environments"`
+}
+
+func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	p, err := os.Project(ctx, chi.URLParam(r, "project"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	svcs, err := os.Services(ctx, p.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	envs, err := os.Environments(ctx, p.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]serviceView, 0, len(svcs))
+	for _, svc := range svcs {
+		v := serviceView{Service: svc, Environments: []envStatus{}}
+		for _, e := range envs {
+			if e.Status == core.EnvDeleted {
+				continue
+			}
+			st, err := s.envSummary(ctx, os, &svc, &e)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			v.Environments = append(v.Environments, st)
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, items(out))
+}
+
+func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Service, e *core.Environment) (envStatus, error) {
+	st := envStatus{EnvironmentID: e.ID, Name: e.Name, Kind: e.Kind}
+	ds, err := os.Deployments(ctx, svc.ID, e.ID, 1)
+	if err != nil {
+		return st, err
+	}
+	if len(ds) > 0 {
+		d := ds[0]
+		st.Status, st.DeploymentID = d.Status, d.ID
+		at := d.CreatedAt
+		if !d.FinishedAt.IsZero() {
+			at = d.FinishedAt
+		}
+		at = at.UTC()
+		st.UpdatedAt = &at
+	}
+	live, err := os.LiveDeployment(ctx, svc.ID, e.ID)
+	switch {
+	case err == nil:
+		st.LiveID = live.ID
+		ins, err := os.Instances(ctx, live.ID)
+		if err != nil {
+			return st, err
+		}
+		for _, in := range ins {
+			if in.State == core.InstanceHealthy {
+				st.Instances++
+			}
+		}
+	case !errors.Is(err, core.ErrNotFound):
+		return st, err
+	}
+	doms, err := os.Domains(ctx, svc.ID, e.ID)
+	if err != nil {
+		return st, err
+	}
+	for _, d := range doms {
+		if !d.Generated {
+			st.URL = "https://" + d.Hostname
+			break
+		}
+		if st.URL == "" {
+			st.URL = "https://" + d.Hostname
+		}
+	}
+	return st, nil
+}
+
+func (s *server) createService(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	p, err := os.Project(ctx, chi.URLParam(r, "project"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var svc core.Service
+	if err := decode(w, r, &svc, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// Server-owned fields are never taken from the client. GitHubRepoID is accepted only for a
+	// repository of the org's GitHub App installations (checked against GitHub), so a service
+	// cannot subscribe to someone else's repository.
+	svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = "", os.OrgID(), p.ID, s.now()
+	if err := s.checkGitHubRepo(ctx, os, &svc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	svc.Slug = slugify(svc.Name)
+	svc.Defaults()
+	if err := s.normalize(&svc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	unlock := lockQuota(os.OrgID()) // check + insert are atomic per org
+	if err := s.checkQuota(ctx, os, &svc, true); err != nil {
+		unlock()
+		s.writeError(w, r, err)
+		return
+	}
+	err = os.CreateService(ctx, &svc)
+	unlock()
+	if err != nil {
+		if errors.Is(err, core.ErrConflict) {
+			err = &Error{Status: http.StatusConflict, Code: codeConflict, Message: "a service with this name already exists in the project", Field: "name"}
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID})
+	writeJSON(w, http.StatusCreated, svc)
+}
+
+func (s *server) getService(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.org(r).Service(r.Context(), chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, svc)
+}
+
+// patchService merges the JSON body onto the stored service (fields absent from the body keep
+// their value; arrays are replaced), then re-validates. It does not deploy.
+func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	cur, err := os.Service(ctx, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := requireJSON(r); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, defaultBodyLimit)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	next := *cur
+	next.Command = append([]string(nil), cur.Command...)
+	next.Volumes = append([]core.Volume(nil), cur.Volumes...)
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&next); err != nil {
+		s.writeError(w, r, invalid("", "malformed JSON body"))
+		return
+	}
+	// A source type change replaces the source instead of merging stale fields.
+	var probe struct {
+		Source *core.Source `json:"source"`
+	}
+	_ = json.Unmarshal(body, &probe)
+	if probe.Source != nil && probe.Source.Type != "" && probe.Source.Type != cur.Source.Type {
+		next.Source = *probe.Source
+	}
+	next.ID, next.OrgID, next.ProjectID, next.CreatedAt, next.Slug = cur.ID, cur.OrgID, cur.ProjectID, cur.CreatedAt, cur.Slug
+	// A database is a database for life: its credential variables can be revealed (AGENTS.md
+	// rule 3), so an app must never become one (its own secrets would become revealable), and a
+	// database never becomes an app or another engine (its data volume belongs to its engine).
+	if (cur.Source.Type == core.SourceDatabase) != (next.Source.Type == core.SourceDatabase) {
+		s.writeError(w, r, invalid("source.type", "a service cannot be turned into a database, or a database into another kind of service: create a new service instead"))
+		return
+	}
+	if cur.Source.Type == core.SourceDatabase && next.Source.DatabaseKind != cur.Source.DatabaseKind {
+		s.writeError(w, r, invalid("source.database_kind", "the engine of a database cannot be changed: create a new database instead"))
+		return
+	}
+	next.Source.GitHubRepoID = cur.Source.GitHubRepoID
+	// The repository of a GitHub App service is its repository id; its URL is GitHub's. A
+	// different URL would send the installation token elsewhere, so it is refused (create a
+	// new service, or disconnect the repository, to change it).
+	if cur.Source.GitHubRepoID != 0 && next.Source.Type == core.SourceGit && next.Source.RepoURL != cur.Source.RepoURL &&
+		!github.SameRepoURL(next.Source.RepoURL, cur.Source.RepoURL) {
+		s.writeError(w, r, invalid("source.repo_url", "this service is connected to a GitHub repository through the GitHub App; its repository URL cannot be changed"))
+		return
+	}
+	if cur.Source.GitHubRepoID != 0 && next.Source.Type == core.SourceGit {
+		next.Source.RepoURL = cur.Source.RepoURL // GitHub's spelling
+	}
+	overlapTransition(cur, &next, body)
+	next.Defaults()
+	if err := s.normalize(&next); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.checkQuota(ctx, os, &next, false); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := os.UpdateService(ctx, &next); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var meta map[string]any
+	if next.VolumeOverlap != cur.VolumeOverlap {
+		// a data-safety setting: say who turned it on or off (same shape as org.update)
+		meta = map[string]any{"changes": map[string]any{"volume_overlap": map[string]any{"old": cur.VolumeOverlap, "new": next.VolumeOverlap}}}
+	}
+	s.audit(r, os, "service.update", "service:"+next.ID, meta)
+	writeJSON(w, http.StatusOK, next)
+}
+
+// overlapTransition keeps a PATCH that only flips volume_overlap coherent: turning it on moves
+// a stateful service off the forced recreate strategy (to bluegreen) unless the body names a
+// strategy; turning it off makes a service with volumes stateful again (recreate, one replica)
+// unless the body says otherwise.
+func overlapTransition(cur *core.Service, next *core.Service, body []byte) {
+	var keys map[string]json.RawMessage
+	_ = json.Unmarshal(body, &keys)
+	_, hasStrategy := keys["strategy"]
+	_, hasStateful := keys["stateful"]
+	_, hasReplicas := keys["replicas"]
+	switch {
+	case next.VolumeOverlap && !cur.VolumeOverlap:
+		if !hasStrategy && next.Strategy == core.StrategyRecreate {
+			next.Strategy = core.StrategyBlueGreen
+		}
+	case !next.VolumeOverlap && cur.VolumeOverlap && len(next.Volumes) > 0:
+		if !hasStateful {
+			next.Stateful = true
+		}
+		if next.Stateful && !hasReplicas {
+			next.Replicas = 1
+		}
+	}
+}
+
+func (s *server) stopService(r *http.Request, serviceID string) error {
+	if s.d.Stopper == nil {
+		return nil
+	}
+	return s.d.Stopper.StopService(r.Context(), membership(r).OrgID, serviceID)
+}
+
+// deleteService deletes the service with everything it runs and stores (ARCHITECTURE §17):
+// deployments in progress are cancelled, every container in every environment is stopped and
+// removed (queued for a node that cannot be reached), its domains and routes go, its volumes are
+// removed once the containers are gone, link variables it gave other services are removed, and
+// its backups in S3 are kept. The response is what was done.
+func (s *server) deleteService(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Teardown != nil {
+		rep, err := s.d.Teardown.DeleteService(ctx, os.OrgID(), svc.ID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.certsChanged()
+		rep = teardownView(rep)
+		s.audit(r, os, "service.delete", "service:"+svc.ID, teardownAudit(svc.Name, rep))
+		writeJSON(w, http.StatusOK, rep)
+		return
+	}
+	if err := s.stopService(r, svc.ID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := os.DeleteService(ctx, svc.ID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.routesChanged(ctx)
+	s.audit(r, os, "service.delete", "service:"+svc.ID, map[string]any{"name": svc.Name})
+	noContent(w)
+}
+
+// Hint is a zero-downtime readiness hint. The web app localizes by Code.
+type Hint struct {
+	Level   string `json:"level"` // warn | info
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// Hints returns zero-downtime readiness hints for a service configuration.
+func Hints(svc *core.Service) []Hint {
+	var hs []Hint
+	add := func(level, code, msg string) { hs = append(hs, Hint{level, code, msg}) }
+	if svc.Public && svc.Port == 0 {
+		add("warn", "public_without_port", "The service is public but exposes no port, so it cannot receive traffic. Set the container port.")
+	}
+	// Databases speak their own protocol, so a TCP check is the right one for them.
+	if svc.Port > 0 && svc.Health.Path == "" && svc.Source.Type != core.SourceDatabase {
+		add("warn", "no_health_path", "No HTTP health check path is set; readiness is only a TCP connect, so traffic may switch before the app can serve requests.")
+	}
+	if svc.Stateful {
+		add("warn", "stateful_recreate", "Stateful services are deployed with the recreate strategy: the service is briefly unavailable on every deploy, from stopping the old instance until the new one passes its health check.")
+	} else if svc.Strategy == core.StrategyRecreate {
+		add("warn", "recreate_downtime", "The recreate strategy stops the old instance before starting the new one, so every deploy has downtime. Use bluegreen for zero downtime.")
+	}
+	if svc.Replicas == 1 && svc.Strategy == core.StrategyRecreate && !svc.Stateful {
+		add("info", "single_replica_recreate", "One replica with recreate means the service is unavailable during each deploy and while its node restarts.")
+	} else if svc.Replicas == 1 && svc.Port > 0 {
+		add("info", "single_replica", "One replica: deploys are zero-downtime, but a crash or node failure makes the service unavailable until it restarts.")
+	}
+	if len(svc.Volumes) > 0 && svc.VolumeOverlap {
+		add("info", "volume_overlap", "Two copies of the service may mount its volumes at the same time during a deploy (volume_overlap). Every copy runs on the node that holds the volumes.")
+	} else if len(svc.Volumes) > 0 && !svc.Stateful {
+		add("warn", "volumes_not_stateful", "The service has volumes but is not marked stateful; during a bluegreen deploy two instances share the same volumes.")
+	}
+	if svc.DrainSecs < 5 && svc.Port > 0 {
+		add("info", "short_drain", "The drain period is under 5 seconds; in-flight requests to the old version may be cut off.")
+	}
+	if svc.StopGrace < 2 {
+		add("info", "short_stop_grace", "The stop grace period is under 2 seconds; the app may be killed before it shuts down cleanly.")
+	}
+	if svc.Health.StartTimeoutSecs < svc.Health.IntervalSeconds*svc.Health.HealthyThreshold {
+		add("warn", "start_timeout_too_short", "The start timeout is shorter than the health interval times the healthy threshold, so a deploy fails unless the app is ready almost at once.")
+	}
+	return hs
+}
+
+func (s *server) checkService(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.org(r).Service(r.Context(), chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items(Hints(svc)))
+}

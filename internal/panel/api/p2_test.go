@@ -1,0 +1,324 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/backups"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/notify"
+	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/templates"
+)
+
+type p2Agents struct {
+	mu   sync.Mutex
+	cmds []*agentpb.RunBackup
+}
+
+func (a *p2Agents) Send(_ context.Context, _ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	a.mu.Lock()
+	a.cmds = append(a.cmds, m.GetBackup())
+	a.mu.Unlock()
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Backup{Backup: &agentpb.BackupResult{ObjectKey: m.GetBackup().GetObjectKey(), SizeBytes: 10}}}, nil
+}
+
+type noObjects struct{}
+
+func (noObjects) List(context.Context, string, string) ([]backups.Object, error) { return nil, nil }
+func (noObjects) Remove(context.Context, string, string) error                   { return nil }
+
+func p2Harness(t *testing.T) (*harness, *world, *p2Agents) {
+	h := newHarness(t)
+	dbs := &databases.Manager{Store: h.db, Secrets: h.box}
+	ag := &p2Agents{}
+	h.s.d.P2 = P2Deps{
+		Databases: dbs,
+		Backups:   backups.New(backups.Config{LookupIP: publicDNS, S3: func(*store.BackupTarget, string) (backups.ObjectStore, error) { return noObjects{}, nil }}, h.db, h.box, dbs, ag, nil),
+		Notify:    notify.New(notify.Config{}, h.db, h.box),
+	}
+	return h, setupWorld(t, h), ag
+}
+
+func TestDatabaseService(t *testing.T) {
+	h, w, ag := p2Harness(t)
+	c := w.owner
+	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/services"
+	var db databaseView
+	c.must(201, "POST", base, map[string]any{"name": "main-db", "public": true, "port": 80, "replicas": 3,
+		"source": map[string]any{"type": "database", "database_kind": "postgres", "image": "evil/image:1"}, "link_to": []string{w.svc}}, &db)
+	if db.Public || db.Port != 5432 || !db.Stateful || db.Replicas != 1 || db.Source.Image != "postgres:17.11-alpine" ||
+		db.URLKey != "POSTGRES_URL" || len(db.LinkTo) != 1 || db.LinkTo[0] != w.svc || db.BackupHour != 3 || db.Resources.MemoryMB != 512 {
+		t.Fatalf("database %+v", db)
+	}
+	// Credentials and the URL are variables: listed with last4, never with values.
+	r := c.must(200, "GET", "/orgs/"+w.orgA+"/environments/"+w.prod+"/variables", nil, nil)
+	if !strings.Contains(string(r.body), `"key":"POSTGRES_URL"`) || !strings.Contains(string(r.body), `"key":"POSTGRES_PASSWORD"`) ||
+		strings.Contains(string(r.body), "postgres://") {
+		t.Fatalf("variables %s", r.body)
+	}
+	if strings.Contains(string(h.rawDB()), "postgres://app:") {
+		t.Fatal("the connection URL is stored in plain text")
+	}
+	// Never public, never a domain.
+	if r := c.do("POST", "/orgs/"+w.orgA+"/services/"+db.ID+"/domains", map[string]string{"environment_id": w.prod, "hostname": "db.example.com"}); r.status != 422 {
+		t.Fatalf("domain on a database: %d %s", r.status, r.body)
+	}
+	var patched core.Service
+	c.must(200, "PATCH", "/orgs/"+w.orgA+"/services/"+db.ID, map[string]any{"public": true, "volumes": []map[string]string{}}, &patched)
+	if patched.Public || len(patched.Volumes) != 1 {
+		t.Fatalf("patch made the database public or dropped its volume: %+v", patched)
+	}
+	c.must(422, "POST", base, map[string]any{"name": "x", "source": map[string]any{"type": "database", "database_kind": "oracle"}}, nil)
+	c.must(422, "POST", base, map[string]any{"name": "y", "source": map[string]any{"type": "database", "database_kind": "postgres", "database_version": "9"}}, nil)
+
+	// Link a second app later.
+	var v databaseView
+	c.must(200, "POST", "/orgs/"+w.orgA+"/services/"+db.ID+"/links", map[string]string{"service_id": w.svc2}, &v)
+	if len(v.LinkTo) != 2 {
+		t.Fatalf("links %+v", v.LinkTo)
+	}
+	c.must(204, "DELETE", "/orgs/"+w.orgA+"/services/"+db.ID+"/links/"+w.svc2, nil, nil)
+	c.must(422, "POST", "/orgs/"+w.orgA+"/services/"+w.svc+"/links", map[string]string{"service_id": w.svc2}, nil) // not a database
+
+	// Backups: target first (owner only, write-only secret), then a live instance.
+	member := h.login("member@example.com", "member password")
+	tgt := map[string]any{"endpoint": "https://s3.example.com", "bucket": "acme-backups", "access_key": "AKIA", "secret_key": "s3-very-secret-key-1234"}
+	member.must(403, "PUT", "/orgs/"+w.orgA+"/backup-target", tgt, nil)
+	r = c.must(200, "PUT", "/orgs/"+w.orgA+"/backup-target", tgt, nil)
+	if strings.Contains(string(r.body), "s3-very-secret") || !strings.Contains(string(r.body), `"secret_key_last4":"1234"`) {
+		t.Fatalf("target %s", r.body)
+	}
+	if strings.Contains(string(h.rawDB()), "s3-very-secret-key") {
+		t.Fatal("S3 secret stored in plain text")
+	}
+	if r := c.do("POST", "/orgs/"+w.orgA+"/services/"+db.ID+"/backups", nil); r.status != 422 || !strings.Contains(string(r.body), "not running") {
+		t.Fatalf("backup of a stopped database: %d %s", r.status, r.body)
+	}
+	ctx := context.Background()
+	os := h.db.Org(w.orgA)
+	dep := &core.Deployment{ServiceID: db.ID, EnvironmentID: w.prod, Trigger: "manual"}
+	if err := os.CreateDeployment(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CreateInstance(ctx, &core.Instance{DeploymentID: dep.ID, NodeID: "nod_1", ContainerID: "ctr_1", State: core.InstanceHealthy}); err != nil {
+		t.Fatal(err)
+	}
+	var b struct {
+		ID, Status, ObjectKey string
+	}
+	r = c.must(201, "POST", "/orgs/"+w.orgA+"/services/"+db.ID+"/backups", nil, &b)
+	if !strings.Contains(string(r.body), `"status":"running"`) || !strings.HasPrefix(string(r.body), "{") {
+		t.Fatalf("backup %s", r.body)
+	}
+	h.s.d.P2.Backups.Wait()
+	var list list[map[string]any]
+	c.must(200, "GET", "/orgs/"+w.orgA+"/services/"+db.ID+"/backups", nil, &list)
+	if len(list.Items) != 1 || list.Items[0]["status"] != "succeeded" || !strings.HasPrefix(list.Items[0]["object_key"].(string), w.orgA+"/"+db.ID+"/") {
+		t.Fatalf("backups %+v", list.Items)
+	}
+	if len(ag.cmds) != 1 || ag.cmds[0].GetContainerId() != "ctr_1" || ag.cmds[0].GetDbEnv()["PGPASSWORD"] == "" {
+		t.Fatalf("agent command %v", ag.cmds)
+	}
+	c.must(200, "PUT", "/orgs/"+w.orgA+"/services/"+db.ID+"/backup-schedule", map[string]int{"hour": -1}, nil)
+	c.must(422, "PUT", "/orgs/"+w.orgA+"/services/"+db.ID+"/backup-schedule", map[string]int{"hour": 24}, nil)
+	c.must(200, "GET", "/orgs/"+w.orgA+"/backup-target", nil, nil)
+	c.must(204, "DELETE", "/orgs/"+w.orgA+"/backup-target", nil, nil)
+	c.must(404, "GET", "/orgs/"+w.orgA+"/backup-target", nil, nil)
+}
+
+func TestComposeImport(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	c := w.owner
+	path := "/orgs/" + w.orgA + "/projects/" + w.project + "/compose"
+	doc := `
+services:
+  api:
+    image: ghcr.io/acme/api:2.1.0
+    ports: ["8080:3000"]
+    environment:
+      JWT_SECRET: compose-file-secret-value
+    privileged: true
+  cache:
+    image: redis:7.4.11-alpine
+    volumes: [cache-data:/data]
+volumes:
+  cache-data: {}
+`
+	var dry importResult
+	c.must(200, "POST", path+"?dry_run=1", map[string]string{"compose_yaml": doc}, &dry)
+	if len(dry.Planned) != 2 || len(dry.Services) != 0 || strings.Contains(string(c.do("POST", path+"?dry_run=1", map[string]string{"compose_yaml": doc}).body), "compose-file-secret") {
+		t.Fatalf("dry run %+v", dry)
+	}
+	svcs, _ := h.db.Org(w.orgA).Services(context.Background(), w.project)
+	if len(svcs) != 2 {
+		t.Fatalf("dry run created services: %d", len(svcs))
+	}
+	var res importResult
+	r := c.must(201, "POST", path, map[string]string{"compose_yaml": doc}, &res)
+	if strings.Contains(string(r.body), "compose-file-secret") {
+		t.Fatal("variable value echoed")
+	}
+	if len(res.Services) != 2 || len(res.Warnings) < 2 {
+		t.Fatalf("result %+v", res)
+	}
+	byName := map[string]core.Service{}
+	for _, s := range res.Services {
+		byName[s.Name] = s
+	}
+	if api := byName["api"]; api.Port != 3000 || !api.Public || api.Source.Image != "ghcr.io/acme/api:2.1.0" {
+		t.Fatalf("api %+v", api)
+	}
+	if cache := byName["cache"]; !cache.Stateful || cache.Strategy != core.StrategyRecreate || cache.Volumes[0].Name != "cache-data" {
+		t.Fatalf("cache %+v", cache)
+	}
+	vars := c.must(200, "GET", "/orgs/"+w.orgA+"/environments/"+w.prod+"/variables", nil, nil)
+	if !strings.Contains(string(vars.body), `"key":"JWT_SECRET"`) || strings.Contains(string(vars.body), "compose-file-secret") {
+		t.Fatalf("variables %s", vars.body)
+	}
+	if strings.Contains(string(h.rawDB()), "compose-file-secret-value") {
+		t.Fatal("compose value stored in plain text")
+	}
+	// Importing the same names again conflicts; bind mounts and build-only services are refused.
+	if r := c.do("POST", path, map[string]string{"compose_yaml": doc}); r.status != 422 || !strings.Contains(string(r.body), "already exists") {
+		t.Fatalf("re-import: %d %s", r.status, r.body)
+	}
+	if r := c.do("POST", path, map[string]string{"compose_yaml": "services:\n  x:\n    image: a:1\n    volumes: ['/:/host']\n"}); r.status != 422 || !strings.Contains(string(r.body), "bind mount") {
+		t.Fatalf("bind mount: %d %s", r.status, r.body)
+	}
+	if r := c.do("POST", path, map[string]string{"compose_yaml": "services:\n  x:\n    build: .\n"}); r.status != 422 || !strings.Contains(string(r.body), "repo_url") {
+		t.Fatalf("build only: %d %s", r.status, r.body)
+	}
+	var built importResult
+	c.must(201, "POST", path, map[string]any{"compose_yaml": "services:\n  worker2:\n    build: ./w\n", "repo_url": "https://github.com/acme/mono"}, &built)
+	if built.Services[0].Source.Type != core.SourceGit || built.Services[0].Source.Subdir != "w" {
+		t.Fatalf("built %+v", built.Services[0])
+	}
+	// Images are validated like the service API does.
+	if r := c.do("POST", path, map[string]string{"compose_yaml": "services:\n  y:\n    image: 'Not An Image!'\n"}); r.status != 422 {
+		t.Fatalf("bad image: %d %s", r.status, r.body)
+	}
+}
+
+func TestComposeAndTemplateQuota(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	c := w.owner
+	if err := h.db.Org(w.orgA).UpdateQuotas(context.Background(), &core.Org{Name: "Acme Inc", MaxServices: 3}); err != nil {
+		t.Fatal(err)
+	}
+	doc := "services:\n  a:\n    image: a:1\n  b:\n    image: b:1\n"
+	r := c.do("POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/compose", map[string]string{"compose_yaml": doc})
+	if r.status != 429 || r.errCode() != "quota_exceeded" || !strings.Contains(string(r.body), "limit of 3 services") {
+		t.Fatalf("compose quota: %d %s", r.status, r.body)
+	}
+	r = c.do("POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/umami", map[string]any{})
+	if r.status != 429 {
+		t.Fatalf("template quota: %d %s", r.status, r.body)
+	}
+	// Memory quota on deployment creation after lowering the limit.
+	if err := h.db.Org(w.orgA).UpdateQuotas(context.Background(), &core.Org{Name: "Acme Inc", MaxMemoryMB: 100}); err != nil {
+		t.Fatal(err)
+	}
+	r = c.do("POST", "/orgs/"+w.orgA+"/services/"+w.svc+"/deployments", map[string]string{"environment_id": w.prod})
+	if r.status != 429 || !strings.Contains(string(r.body), "cannot deploy") {
+		t.Fatalf("deployment quota: %d %s", r.status, r.body)
+	}
+}
+
+// TestEveryTemplateThroughAPI dry-runs every catalog template through the real service
+// validation, then installs one.
+func TestEveryTemplateThroughAPI(t *testing.T) {
+	_, w, _ := p2Harness(t)
+	c := w.owner
+	var cat list[templates.Template]
+	c.must(200, "GET", "/templates", nil, &cat)
+	if len(cat.Items) != len(templates.All()) || len(cat.Items) == 0 {
+		t.Fatalf("catalog %d", len(cat.Items))
+	}
+	for _, tpl := range cat.Items {
+		vars := map[string]string{}
+		for _, v := range tpl.Variables {
+			if v.Required {
+				vars[v.Key] = "https://site.example.com"
+			}
+		}
+		var res importResult
+		c.must(200, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/"+tpl.ID+"?dry_run=1", map[string]any{"variables": vars}, &res)
+		if len(res.Planned) != len(tpl.Services) || (tpl.Database != nil) != (res.Database != nil) {
+			t.Fatalf("%s: %+v", tpl.ID, res)
+		}
+		for _, p := range res.Planned {
+			if p.Service.Port == 0 || !p.Service.Public {
+				t.Errorf("%s/%s: not reachable", tpl.ID, p.Service.Name)
+			}
+		}
+	}
+	var res importResult
+	r := c.must(201, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/umami", map[string]any{}, &res)
+	if len(res.Services) != 1 || res.Database == nil || res.Database.Source.DatabaseKind != "postgres" || strings.Contains(string(r.body), "postgresql://") {
+		t.Fatalf("umami %s", r.body)
+	}
+	var v databaseView
+	c.must(200, "GET", "/orgs/"+w.orgA+"/services/"+res.Database.ID+"/links", nil, &v)
+	if len(v.LinkTo) != 1 || v.LinkTo[0] != res.Services[0].ID {
+		t.Fatalf("links %+v", v)
+	}
+	c.must(422, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/ghost", map[string]any{}, nil) // SITE_URL required
+	c.must(422, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/memos", map[string]any{"variables": map[string]string{"NOPE": "1"}}, nil)
+	c.must(404, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/nope", map[string]any{}, nil)
+}
+
+func TestNotificationsAPI(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	c := w.owner
+	path := "/orgs/" + w.orgA + "/notifications"
+	var st notify.Settings
+	c.must(200, "GET", path, nil, &st)
+	if st.Language != "zh" || len(st.Items) != 0 {
+		t.Fatalf("defaults %+v", st)
+	}
+	member := h.login("member@example.com", "member password")
+	body := map[string]any{"language": "en", "items": []map[string]any{
+		{"kind": "slack", "url": "https://hooks.slack.com/services/T0/B0/slack-secret-token", "events": []string{"deployment.failed"}},
+		{"kind": "webhook", "url": "https://hooks.example.com/berth?token=webhook-token-value", "signing_secret": "signing-secret-0123456789"},
+	}}
+	member.must(403, "PUT", path, body, nil)
+	r := c.must(200, "PUT", path, body, &st)
+	for _, s := range []string{"slack-secret-token", "webhook-token-value", "signing-secret", "hooks.slack.com"} {
+		if strings.Contains(string(r.body), s) || strings.Contains(string(h.rawDB()), s) {
+			t.Fatalf("%s leaked or stored in clear: %s", s, r.body)
+		}
+	}
+	if st.Language != "en" || len(st.Items) != 2 || st.Items[0].SecretLast4 != "oken" {
+		t.Fatalf("settings %+v", st)
+	}
+	member.must(200, "GET", path, nil, nil)
+	c.must(422, "PUT", path, map[string]any{"items": []map[string]any{{"kind": "webhook", "url": "https://x.example.com"}}}, nil)
+	c.must(422, "PUT", path, map[string]any{"items": []map[string]any{{"kind": "email", "target": "a@example.com"}}}, nil) // no SMTP
+
+	// Deliveries carry no variable values: deployment failures come with the scrubbed reason.
+	got := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := make([]byte, 4096)
+		n, _ := r.Body.Read(b)
+		got <- string(b[:n])
+	}))
+	defer srv.Close()
+	n := notify.New(notify.Config{AllowPrivate: true}, h.db, h.box)
+	if _, err := n.Put(context.Background(), w.orgA, "en", []notify.ChannelInput{{Kind: "slack", URL: &srv.URL}}); err != nil {
+		t.Fatal(err)
+	}
+	n.DeploymentFinished(w.orgA, core.Deployment{ID: w.dep}, core.Service{Name: "web", ProjectID: w.project}, core.Environment{Name: "production"},
+		core.DeployFailed, "Instance x failed its health check: password=***.")
+	n.Wait()
+	msg := <-got
+	if !strings.Contains(msg, "Deployment failed: Shop / web (production)") || strings.Contains(msg, secretA) {
+		t.Fatalf("message %s", msg)
+	}
+}

@@ -1,0 +1,101 @@
+import * as React from 'react'
+import { DropdownMenu as M, Tooltip as T, Switch as S, Collapsible as C } from 'radix-ui'
+import { cn } from '@/lib/utils'
+
+export const Menu = M.Root
+export const MenuTrigger = M.Trigger
+export const MenuGroup = M.Group
+export const MenuRadioGroup = M.RadioGroup
+
+export function MenuContent({
+  className,
+  align = 'start',
+  ...props
+}: React.ComponentProps<typeof M.Content>) {
+  return (
+    <M.Portal>
+      <M.Content
+        align={align}
+        sideOffset={6}
+        className={cn(
+          'z-50 min-w-52 overflow-hidden rounded-lg bg-surface-medium p-1 shadow-popover ring-[0.5px] ring-border-light data-[state=open]:animate-pop-in',
+          className,
+        )}
+        {...props}
+      />
+    </M.Portal>
+  )
+}
+
+const itemCls =
+  'relative flex min-h-9 cursor-default select-none items-center gap-2 rounded-md px-2 py-2 text-base text-body outline-none data-[disabled]:text-disabled data-[highlighted]:bg-fill-weak [&_svg]:size-4 [&_svg]:shrink-0 [&_svg]:text-subtitle'
+
+export function MenuItem({ className, ...props }: React.ComponentProps<typeof M.Item>) {
+  return <M.Item className={cn(itemCls, className)} {...props} />
+}
+
+export function MenuRadioItem({ className, children, ...props }: React.ComponentProps<typeof M.RadioItem>) {
+  return (
+    <M.RadioItem className={cn(itemCls, 'pr-8', className)} {...props}>
+      {children}
+      <M.ItemIndicator className="absolute right-2.5 inline-flex">
+        <svg viewBox="0 0 16 16" className="size-3.5 !text-title" fill="none" aria-hidden>
+          <path d="m3.5 8.5 3 3 6-7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </M.ItemIndicator>
+    </M.RadioItem>
+  )
+}
+
+export function MenuLabel({ className, ...props }: React.ComponentProps<typeof M.Label>) {
+  return <M.Label className={cn('px-2 pb-1 pt-2 text-xs font-medium text-description', className)} {...props} />
+}
+
+export function MenuSeparator() {
+  return <M.Separator className="mx-2 my-1 h-px bg-border-light" />
+}
+
+export function Tooltip({
+  content,
+  children,
+  side = 'top',
+}: {
+  content: React.ReactNode
+  children: React.ReactNode
+  side?: 'top' | 'bottom' | 'left' | 'right'
+}) {
+  return (
+    <T.Provider delayDuration={300}>
+      <T.Root>
+        <T.Trigger asChild>{children}</T.Trigger>
+        <T.Portal>
+          <T.Content
+            side={side}
+            sideOffset={6}
+            className="z-50 max-w-80 rounded-sm bg-surface-strong px-2 py-1 font-desc text-xs text-body shadow-popover ring-[0.5px] ring-border-light data-[state=delayed-open]:animate-fade-in"
+          >
+            {content}
+          </T.Content>
+        </T.Portal>
+      </T.Root>
+    </T.Provider>
+  )
+}
+
+export function Switch({ className, ...props }: React.ComponentProps<typeof S.Root>) {
+  return (
+    <S.Root
+      className={cn(
+        'peer inline-flex h-6 w-[42px] shrink-0 cursor-pointer items-center rounded-full bg-border p-[3px] transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-primary',
+        className,
+      )}
+      {...props}
+    >
+      <S.Thumb className="block size-[18px] rounded-full bg-white shadow-xs transition-transform duration-200 ease-out data-[state=checked]:translate-x-[18px] dark:data-[state=checked]:bg-black" />
+    </S.Root>
+  )
+}
+
+export const Collapsible = C.Root
+export const CollapsibleTrigger = C.Trigger
+export const CollapsibleContent = C.Content

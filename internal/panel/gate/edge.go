@@ -1,0 +1,148 @@
+package gate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/routing"
+)
+
+var _ routing.EdgeSource = (*Gate)(nil)
+
+// EdgeInput decides which domains go through the edge: every domain of an environment whose
+// project protects it or shows the toolbar there. Each domain's environment, project and
+// service are loaded through the domain's own org.
+func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.EdgeInput, error) {
+	revoked, err := g.c.Store.System().RevokedShareLinks(ctx, g.c.Now())
+	if err != nil {
+		return nil, fmt.Errorf("revoked share links: %w", err)
+	}
+	out := &routing.EdgeInput{PanelURL: g.c.PanelURL, PublicKeys: g.PublicKeys(), Revoked: revoked, Hosts: map[string]routing.EdgeHost{}}
+	type envKey struct{ org, id string }
+	envs := map[envKey]*core.Environment{}
+	projects := map[envKey]*core.Project{}
+	metas := map[[3]string]*agentpb.EdgeDeployment{}
+	skip := func(err error) bool { return errors.Is(err, core.ErrNotFound) }
+	for _, d := range domains {
+		os := g.c.Store.Org(d.OrgID)
+		ek := envKey{d.OrgID, d.EnvironmentID}
+		env, ok := envs[ek]
+		if !ok {
+			env, err = os.Environment(ctx, d.EnvironmentID)
+			if skip(err) {
+				envs[ek] = nil
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			envs[ek] = env
+		}
+		if env == nil || env.Status == core.EnvDeleted {
+			continue
+		}
+		pk := envKey{d.OrgID, env.ProjectID}
+		p, ok := projects[pk]
+		if !ok {
+			p, err = os.Project(ctx, env.ProjectID)
+			if skip(err) {
+				projects[pk] = nil
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			projects[pk] = p
+		}
+		if p == nil {
+			continue
+		}
+		protected, toolbar := p.Protected(env.Kind), p.ToolbarOn(env.Kind)
+		if !protected && !toolbar {
+			continue
+		}
+		mk := [3]string{d.OrgID, d.ServiceID, d.EnvironmentID}
+		meta, ok := metas[mk]
+		if !ok {
+			meta, err = g.deployment(ctx, d, env, p, protected)
+			if skip(err) {
+				metas[mk] = nil
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			metas[mk] = meta
+		}
+		if meta == nil {
+			continue
+		}
+		out.Hosts[d.ID] = routing.EdgeHost{Protected: protected, Toolbar: toolbar, ForwardUser: protected && p.Protection.ForwardUser, Deployment: meta}
+	}
+	return out, nil
+}
+
+// deployment is the toolbar's metadata for one (service, environment).
+func (g *Gate) deployment(ctx context.Context, d core.Domain, env *core.Environment, p *core.Project, protected bool) (*agentpb.EdgeDeployment, error) {
+	os := g.c.Store.Org(d.OrgID)
+	svc, err := os.Service(ctx, d.ServiceID)
+	if err != nil {
+		return nil, err
+	}
+	m := &agentpb.EdgeDeployment{EnvName: env.Name, EnvKind: string(env.Kind), ServiceName: svc.Name, Branch: svc.Source.Branch}
+	if env.Kind == core.EnvPreview {
+		m.Branch, m.CommitSha, m.PrNumber = env.Branch, env.HeadSHA, int32(env.PRNumber)
+		if l, err := os.PreviewLink(ctx, env.ID); err == nil && l.RepoFullName != "" && env.PRNumber > 0 {
+			m.PrUrl = g.c.GitHubWebURL + "/" + l.RepoFullName + "/pull/" + strconv.Itoa(env.PRNumber)
+		}
+	}
+	deps, err := os.Deployments(ctx, svc.ID, env.ID, 1)
+	if err != nil {
+		return nil, err
+	}
+	shown := (*core.Deployment)(nil)
+	if live, err := os.LiveDeployment(ctx, svc.ID, env.ID); err == nil {
+		shown = live
+	} else if len(deps) > 0 {
+		shown = &deps[0]
+	}
+	if shown != nil {
+		m.DeploymentId, m.Status = shown.ID, string(shown.Status)
+		if shown.CommitSHA != "" {
+			m.CommitSha = shown.CommitSHA
+		}
+		m.CommitMessage = firstLine(shown.CommitMessage, 200)
+	}
+	if len(deps) > 0 && deps[0].ID != m.DeploymentId {
+		// A newer deployment is under way or failed: the toolbar shows that state.
+		m.Status = string(deps[0].Status)
+	}
+	if g.c.PanelURL != "" {
+		envQ := "?" + url.Values{"env": {env.ID}}.Encode()
+		base := g.c.PanelURL + "/o/" + url.PathEscape(d.OrgID)
+		m.OpenUrl = base + "/services/" + url.PathEscape(svc.ID) + envQ
+		m.LogsUrl = base + "/services/" + url.PathEscape(svc.ID) + "/logs" + envQ
+		if protected {
+			m.ShareUrl = base + "/projects/" + url.PathEscape(p.ID) + "?" + url.Values{"env": {env.ID}, "share": {"1"}}.Encode()
+		}
+	}
+	return m, nil
+}
+
+func firstLine(s string, max int) string {
+	for i, c := range s {
+		if c == '\n' || c == '\r' {
+			s = s[:i]
+			break
+		}
+	}
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max-1]) + "…"
+	}
+	return s
+}

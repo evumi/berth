@@ -1,0 +1,293 @@
+package backups
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/notify"
+	"github.com/evumi/berth/internal/panel/secrets"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+type fakeAgents struct {
+	mu   sync.Mutex
+	cmds []*agentpb.RunBackup
+	node []string
+	fail string
+}
+
+func (f *fakeAgents) Send(_ context.Context, node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b := m.GetBackup()
+	f.cmds = append(f.cmds, b)
+	f.node = append(f.node, node)
+	if f.fail != "" {
+		return &agentpb.CommandResult{Error: f.fail}, nil
+	}
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Backup{Backup: &agentpb.BackupResult{ObjectKey: b.GetObjectKey(), SizeBytes: 4096}}}, nil
+}
+
+type fakeS3 struct {
+	objs    []Object
+	removed []string
+}
+
+func (f *fakeS3) List(_ context.Context, bucket, prefix string) ([]Object, error) {
+	var out []Object
+	for _, o := range f.objs {
+		if strings.HasPrefix(o.Key, prefix) {
+			out = append(out, o)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeS3) Remove(_ context.Context, bucket, key string) error {
+	f.removed = append(f.removed, key)
+	return nil
+}
+
+type env struct {
+	ms      *memstore.Store
+	box     *secrets.Box
+	org     string
+	prod    *core.Environment
+	preview *core.Environment
+	db      *core.Service
+	agents  *fakeAgents
+	s3      *fakeS3
+	events  chan notify.Event
+	m       *Manager
+	now     time.Time
+}
+
+func newOrg(t *testing.T, ms *memstore.Store, box *secrets.Box) string {
+	id := ids.New(ids.Org)
+	k, _ := box.NewOrgKey(id)
+	if err := ms.System().CreateOrg(context.Background(), &core.Org{ID: id, Slug: id}, "usr_x", k); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func setup(t *testing.T) *env {
+	t.Helper()
+	ctx := context.Background()
+	ms := memstore.New()
+	kek := make([]byte, 32)
+	_, _ = rand.Read(kek)
+	box, _ := secrets.New(kek, ms.System())
+	e := &env{ms: ms, box: box, agents: &fakeAgents{}, s3: &fakeS3{}, events: make(chan notify.Event, 4),
+		now: time.Date(2026, 10, 26, 3, 30, 0, 0, time.UTC)}
+	e.org = newOrg(t, ms, box)
+	os := ms.Org(e.org)
+	p := &core.Project{ID: ids.New(ids.Project), Name: "shop"}
+	var err error
+	if e.prod, err = os.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	e.preview = &core.Environment{ID: ids.New(ids.Environment), ProjectID: p.ID, Kind: core.EnvPreview, Name: "pr-7", Status: core.EnvActive}
+	if err := os.CreateEnvironment(ctx, e.preview); err != nil {
+		t.Fatal(err)
+	}
+	dbs := &databases.Manager{Store: ms, Secrets: box}
+	e.db = &core.Service{ProjectID: p.ID, Name: "pg", Slug: "pg", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres"}}
+	e.db.Defaults()
+	_ = databases.Normalize(e.db)
+	if err := dbs.Create(ctx, ms, e.org, e.db, databases.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	e.m = New(Config{LookupIP: publicDNS, Now: func() time.Time { return e.now }, S3: func(*store.BackupTarget, string) (ObjectStore, error) { return e.s3, nil }},
+		ms, box, dbs, e.agents, func(ev notify.Event) { e.events <- ev })
+	return e
+}
+
+func (e *env) live(t *testing.T) { e.liveIn(t, e.prod) }
+
+func (e *env) liveIn(t *testing.T, en *core.Environment) {
+	ctx := context.Background()
+	os := e.ms.Org(e.org)
+	d := &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: e.db.ID, EnvironmentID: en.ID, Status: core.DeployLive}
+	_ = os.CreateDeployment(ctx, d)
+	if err := os.CreateInstance(ctx, &core.Instance{ID: ids.New(ids.Instance), DeploymentID: d.ID, ServiceID: e.db.ID, EnvironmentID: en.ID,
+		NodeID: "nod_db", ContainerID: "ctr_db", State: core.InstanceHealthy}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+func (e *env) target(t *testing.T) {
+	if _, err := e.m.PutTarget(context.Background(), e.org, "usr_x", TargetInput{Endpoint: "https://s3.example.com", Region: "us-east-1",
+		Bucket: "backups", Prefix: "/berth/", AccessKey: "AKIA", SecretKey: ptr("s3-secret-key-0123456789"), RetentionDays: 7}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTarget(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	bad := []TargetInput{
+		{Endpoint: "http://s3.example.com", Bucket: "b-1", AccessKey: "a", SecretKey: ptr("x")},
+		{Endpoint: "https://s3.example.com/path", Bucket: "b-1", AccessKey: "a", SecretKey: ptr("x")},
+		{Endpoint: "https://s3.example.com", Bucket: "Bad_Bucket", AccessKey: "a", SecretKey: ptr("x")},
+		{Endpoint: "https://s3.example.com", Bucket: "b-1", Prefix: "../x", AccessKey: "a", SecretKey: ptr("x")},
+		{Endpoint: "https://s3.example.com", Bucket: "b-1", SecretKey: ptr("x")},
+		{Endpoint: "https://s3.example.com", Bucket: "b-1", AccessKey: "a"}, // first PUT needs the secret
+	}
+	for _, in := range bad {
+		if _, err := e.m.PutTarget(ctx, e.org, "", in); !errors.Is(err, core.ErrInvalid) {
+			t.Errorf("%+v: %v", in, err)
+		}
+	}
+	e.target(t)
+	got, _ := e.ms.Org(e.org).BackupTarget(ctx)
+	v := ViewOf(got)
+	if v.SecretKeyLast4 != "6789" || v.Prefix != "berth" || strings.Contains(string(got.SecretCipher), "s3-secret") {
+		t.Fatalf("view %+v", v)
+	}
+	// Update without the secret keeps it.
+	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "https://s3.example.com", Bucket: "backups2", AccessKey: "AKIA"}); err != nil {
+		t.Fatal(err)
+	}
+	_, secret, err := e.m.target(ctx, e.org)
+	if err != nil || secret != "s3-secret-key-0123456789" {
+		t.Fatalf("secret kept: %q %v", secret, err)
+	}
+	// Development mode allows http endpoints (and a local MinIO with AllowPrivate).
+	e.m.cfg.AllowHTTP, e.m.cfg.AllowPrivate = true, true
+	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "http://127.0.0.1:9000", Bucket: "b-1", AccessKey: "a"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunNowSuccessAndRetention(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	if _, err := e.m.Run(ctx, e.org, e.db.ID, RunOptions{}); err != ErrNoTarget {
+		t.Fatalf("no target: %v", err)
+	}
+	e.target(t)
+	if _, err := e.m.Run(ctx, e.org, e.db.ID, RunOptions{}); !errors.Is(err, core.ErrInvalid) || !strings.Contains(err.Error(), "not running") {
+		t.Fatalf("not running: %v", err)
+	}
+	e.live(t)
+	prefix := "berth/" + e.org + "/" + e.db.ID + "/" + e.prod.ID + "/"
+	e.s3.objs = []Object{
+		{Key: prefix + "2026-10-01T03:00:00Z.sql.gz", LastModified: e.now.Add(-25 * 24 * time.Hour)},
+		{Key: prefix + "2026-10-24T03:00:00Z.sql.gz", LastModified: e.now.Add(-2 * 24 * time.Hour)},
+		{Key: prefix + "notes.txt", LastModified: e.now.Add(-90 * 24 * time.Hour)},
+		{Key: "berth/" + e.org + "/svc_other/2026-01-01T03:00:00Z.sql.gz", LastModified: e.now.Add(-300 * 24 * time.Hour)},
+	}
+	b, err := e.m.Run(ctx, e.org, e.db.ID, RunOptions{By: "usr_x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != store.BackupRunning || b.ObjectKey != prefix+"2026-10-26T03:30:00Z.sql.gz" {
+		t.Fatalf("record %+v", b)
+	}
+	e.m.Wait()
+	got, _ := e.ms.Org(e.org).Backup(ctx, b.ID)
+	if got.Status != store.BackupSucceeded || got.SizeBytes != 4096 || got.FinishedAt.IsZero() {
+		t.Fatalf("finished %+v", got)
+	}
+	cmd := e.agents.cmds[0]
+	if e.agents.node[0] != "nod_db" || cmd.GetContainerId() != "ctr_db" || cmd.GetKind() != "postgres" || cmd.GetDbEnv()["PGPASSWORD"] == "" ||
+		cmd.GetTarget().GetSecretKey() != "s3-secret-key-0123456789" || cmd.GetTarget().GetBucket() != "backups" {
+		t.Fatalf("command %v", cmd)
+	}
+	if len(e.s3.removed) != 1 || e.s3.removed[0] != prefix+"2026-10-01T03:00:00Z.sql.gz" {
+		t.Fatalf("retention removed %v", e.s3.removed)
+	}
+}
+
+func TestFailureNotifiesWithoutSecrets(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	e.target(t)
+	e.live(t)
+	e.agents.fail = "upload failed: InvalidAccessKeyId for s3-secret-key-0123456789"
+	b, err := e.m.Run(ctx, e.org, e.db.ID, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.m.Wait()
+	got, _ := e.ms.Org(e.org).Backup(ctx, b.ID)
+	if got.Status != store.BackupFailed || strings.Contains(got.Error, "s3-secret") || !strings.Contains(got.Error, "***") {
+		t.Fatalf("record %+v", got)
+	}
+	select {
+	case ev := <-e.events:
+		if ev.Kind != notify.BackupFailed || ev.Service != "pg" || ev.Project != "shop" || strings.Contains(ev.Detail, "s3-secret") {
+			t.Fatalf("event %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no notification")
+	}
+}
+
+func TestScheduleOncePerDay(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	e.target(t)
+	e.live(t)
+	if err := e.ms.Org(e.org).SetBackupSchedule(ctx, e.db.ID, 4); err != nil {
+		t.Fatal(err)
+	}
+	e.m.Tick(ctx) // 03:30, not due
+	e.m.Wait()
+	if len(e.agents.cmds) != 0 {
+		t.Fatal("ran before the hour")
+	}
+	e.now = e.now.Add(time.Hour) // 04:30
+	e.m.Tick(ctx)
+	e.m.Wait()
+	e.now = e.now.Add(10 * time.Minute)
+	e.m.Tick(ctx)
+	e.m.Wait()
+	if len(e.agents.cmds) != 1 {
+		t.Fatalf("runs = %d", len(e.agents.cmds))
+	}
+	e.now = e.now.Add(24 * time.Hour)
+	e.m.Tick(ctx)
+	e.m.Wait()
+	if len(e.agents.cmds) != 2 {
+		t.Fatalf("next day runs = %d", len(e.agents.cmds))
+	}
+	list, _ := e.ms.Org(e.org).Backups(ctx, e.db.ID, 10)
+	if len(list) != 2 || list[0].Trigger != "scheduled" {
+		t.Fatalf("records %+v", list)
+	}
+}
+
+func TestCrossTenant(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	e.target(t)
+	e.live(t)
+	other := newOrg(t, e.ms, e.box)
+	if _, err := e.m.Run(ctx, other, e.db.ID, RunOptions{}); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("org B backed up A's database: %v", err)
+	}
+	if _, _, err := e.m.target(ctx, other); err != ErrNoTarget {
+		t.Fatalf("org B sees a target: %v", err)
+	}
+	// A's sealed secret copied into B's target does not open there.
+	a, _ := e.ms.Org(e.org).BackupTarget(ctx)
+	cp := *a
+	_ = e.ms.Org(other).PutBackupTarget(ctx, &cp)
+	if _, _, err := e.m.target(ctx, other); err == nil {
+		t.Fatal("A's secret decrypted for org B")
+	}
+}

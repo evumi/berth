@@ -1,0 +1,172 @@
+package docker
+
+import (
+	"errors"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/moby/moby/api/types/events"
+	"github.com/moby/moby/api/types/mount"
+
+	"github.com/evumi/berth/internal/agent/redact"
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+func validReq() *agentpb.RunContainer {
+	return &agentpb.RunContainer{
+		InstanceId: "inst1", Image: "nginx:alpine", Name: "berth-web-inst1",
+		Network: "berth-env1", NetworkAliases: []string{"web"},
+		Env:           map[string]string{"SECRET": "hunter2hunter2", "PORT": "8080"},
+		Labels:        map[string]string{"berth.org": "o1"},
+		ContainerPort: 80, CpuMilli: 500, MemoryMb: 256,
+		Volumes: []*agentpb.VolumeMount{{Name: "berth-data-1", MountPath: "/data"}},
+	}
+}
+
+func TestValidateRun(t *testing.T) {
+	tests := []struct {
+		name string
+		mod  func(r *agentpb.RunContainer)
+		ok   bool
+	}{
+		{"valid", func(*agentpb.RunContainer) {}, true},
+		{"no network", func(r *agentpb.RunContainer) { r.Network, r.NetworkAliases = "", nil }, true},
+		{"host path volume", func(r *agentpb.RunContainer) { r.Volumes[0].Name = "/var/run/docker.sock" }, false},
+		{"relative path volume", func(r *agentpb.RunContainer) { r.Volumes[0].Name = "./data" }, false},
+		{"dotdot volume", func(r *agentpb.RunContainer) { r.Volumes[0].Name = "a..b" }, false},
+		{"home volume", func(r *agentpb.RunContainer) { r.Volumes[0].Name = "~/x" }, false},
+		{"windows path", func(r *agentpb.RunContainer) { r.Volumes[0].Name = "C:\\x" }, false},
+		{"mount root", func(r *agentpb.RunContainer) { r.Volumes[0].MountPath = "/" }, false},
+		{"mount relative", func(r *agentpb.RunContainer) { r.Volumes[0].MountPath = "data" }, false},
+		{"mount unclean", func(r *agentpb.RunContainer) { r.Volumes[0].MountPath = "/a/../etc" }, false},
+		{"mount with options", func(r *agentpb.RunContainer) { r.Volumes[0].MountPath = "/data:rw" }, false},
+		{"host network", func(r *agentpb.RunContainer) { r.Network = "host" }, false},
+		{"bridge network", func(r *agentpb.RunContainer) { r.Network = "bridge" }, false},
+		{"container network", func(r *agentpb.RunContainer) { r.Network = "container:abc" }, false},
+		{"no instance", func(r *agentpb.RunContainer) { r.InstanceId = "" }, false},
+		{"bad image", func(r *agentpb.RunContainer) { r.Image = "-bad" }, false},
+		{"bad name", func(r *agentpb.RunContainer) { r.Name = "../x" }, false},
+		{"label mismatch", func(r *agentpb.RunContainer) { r.Labels[LabelInstance] = "other" }, false},
+		{"bad env", func(r *agentpb.RunContainer) { r.Env["A=B"] = "x" }, false},
+		{"bad port", func(r *agentpb.RunContainer) { r.ContainerPort = 70000 }, false},
+		{"aliases without network", func(r *agentpb.RunContainer) { r.Network = "" }, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := validReq()
+			tt.mod(r)
+			err := validateRun(r)
+			if (err == nil) != tt.ok {
+				t.Fatalf("err = %v", err)
+			}
+			if err != nil && !errors.Is(err, ErrInvalid) {
+				t.Fatalf("not ErrInvalid: %v", err)
+			}
+		})
+	}
+}
+
+func TestCreateOptionsSecurity(t *testing.T) {
+	ip := netip.MustParseAddr("127.0.0.1")
+	opts := createOptions(validReq(), ip, "runsc")
+	h := opts.HostConfig
+	if h.Privileged || len(h.Binds) != 0 || len(h.CapAdd) != 0 || h.PublishAllPorts {
+		t.Fatalf("unsafe host config: %+v", h)
+	}
+	if strings.Join(h.SecurityOpt, ",") != "no-new-privileges:true" {
+		t.Fatalf("security opts %v", h.SecurityOpt)
+	}
+	if !strings.Contains(strings.Join(h.CapDrop, ","), "NET_RAW") {
+		t.Fatalf("cap drop %v", h.CapDrop)
+	}
+	if h.Runtime != "runsc" || h.NanoCPUs != 500_000_000 || h.Memory != 256<<20 || h.PidsLimit == nil || *h.PidsLimit <= 0 {
+		t.Fatalf("resources %+v", h.Resources)
+	}
+	if h.LogConfig.Type != "json-file" || h.LogConfig.Config["max-size"] != "10m" || h.LogConfig.Config["max-file"] != "5" {
+		t.Fatalf("log config %+v", h.LogConfig)
+	}
+	if h.RestartPolicy.Name != "on-failure" || h.RestartPolicy.MaximumRetryCount != 5 {
+		t.Fatalf("restart %+v", h.RestartPolicy)
+	}
+	for _, m := range h.Mounts {
+		if m.Type != mount.TypeVolume {
+			t.Fatalf("non-volume mount %+v", m)
+		}
+	}
+	for p, bs := range h.PortBindings {
+		if p.Num() != 80 || len(bs) != 1 || bs[0].HostIP != ip || bs[0].HostPort != "" {
+			t.Fatalf("binding %v %+v", p, bs)
+		}
+	}
+	l := opts.Config.Labels
+	if l[LabelInstance] != "inst1" || l[LabelManaged] != "1" || l[LabelRedactEnv] != "SECRET" || l["berth.org"] != "o1" {
+		t.Fatalf("labels %v", l)
+	}
+	if got := opts.NetworkingConfig.EndpointsConfig["berth-env1"].Aliases; len(got) != 1 || got[0] != "web" {
+		t.Fatalf("aliases %v", got)
+	}
+	if string(h.NetworkMode) != "berth-env1" {
+		t.Fatalf("network mode %s", h.NetworkMode)
+	}
+}
+
+func TestEnvSecrets(t *testing.T) {
+	got := envSecrets([]string{"PATH=/usr/bin", "SECRET=abc=def", "PORT=80", "TOKEN=t"}, "SECRET,TOKEN")
+	if strings.Join(got, "|") != "abc=def|t" {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestLogPipe(t *testing.T) {
+	var lines []LogLine
+	p := newLogPipe(redact.New([]string{"supersecret"}), "inst", true, func(l LogLine) {
+		lines = append(lines, LogLine{At: l.At, Stderr: l.Stderr, InstanceID: l.InstanceID, Data: append([]byte(nil), l.Data...)})
+	})
+	in := "2026-10-26T01:02:03.000000004Z hello super" + "secret\n2026-10-26T01:02:04Z second line\nnot-a-timestamp line\n"
+	// byte-by-byte to exercise header buffering
+	for i := 0; i < len(in); i++ {
+		_, _ = p.Write([]byte{in[i]})
+	}
+	p.flush()
+	if len(lines) != 3 {
+		t.Fatalf("lines %+v", lines)
+	}
+	if string(lines[0].Data) != "hello ***\n" || lines[0].At.Nanosecond() != 4 || !lines[0].Stderr || lines[0].InstanceID != "inst" {
+		t.Fatalf("line0 %+v %q", lines[0], lines[0].Data)
+	}
+	if string(lines[1].Data) != "second line\n" || !lines[1].At.Equal(time.Date(2026, 10, 26, 1, 2, 4, 0, time.UTC)) {
+		t.Fatalf("line1 %q", lines[1].Data)
+	}
+	if string(lines[2].Data) != "not-a-timestamp line\n" {
+		t.Fatalf("line2 %q", lines[2].Data)
+	}
+}
+
+func TestToEvent(t *testing.T) {
+	m := events.Message{Action: "health_status: unhealthy", Time: 5, Actor: events.Actor{ID: "c1", Attributes: map[string]string{LabelInstance: "i1"}}}
+	ev := toEvent(m)
+	if ev == nil || ev.Action != "health_status" || ev.InstanceId != "i1" || ev.ContainerId != "c1" || ev.AtUnix != 5 {
+		t.Fatalf("%+v", ev)
+	}
+	m = events.Message{Action: "die", Actor: events.Actor{ID: "c1", Attributes: map[string]string{LabelInstance: "i1", "exitCode": "137"}}}
+	if ev := toEvent(m); ev == nil || ev.ExitCode != 137 {
+		t.Fatalf("%+v", ev)
+	}
+	if toEvent(events.Message{Action: "attach", Actor: events.Actor{Attributes: map[string]string{LabelInstance: "i"}}}) != nil {
+		t.Fatal("attach forwarded")
+	}
+}
+
+func TestCPUMilli(t *testing.T) {
+	t0 := time.Unix(100, 0)
+	prev := cpuSample{total: 1_000_000_000, at: t0}
+	cur := cpuSample{total: 1_500_000_000, at: t0.Add(time.Second)}
+	if got := cpuMilli(prev, cur, true); got != 500 {
+		t.Fatalf("got %d", got)
+	}
+	if cpuMilli(prev, cur, false) != 0 || cpuMilli(cur, prev, true) != 0 {
+		t.Fatal("expected 0")
+	}
+}

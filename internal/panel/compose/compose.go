@@ -1,0 +1,679 @@
+// Package compose turns a Docker Compose file into Berth services. It parses with compose-go
+// (never the docker compose CLI) and maps what Berth can run safely:
+//
+//   - image, or build when the caller also names a git repository (build-only services are
+//     rejected otherwise); image wins when both are present
+//   - the first container port of ports (else expose) becomes Service.Port; host ports are
+//     never published and are reported; services with ports are public
+//   - environment values become encrypted variables of the service in production
+//   - command (entrypoint is reported: Berth keeps the image entrypoint)
+//   - healthcheck: a curl/wget URL on localhost becomes the HTTP path, anything else TCP
+//   - depends_on orders creation only; Berth deploys services independently
+//   - named volumes only (bind mounts and host paths are rejected per service); services with
+//     volumes are stateful (recreate, one replica) until the user turns on volume_overlap
+//   - deploy.replicas / scale and deploy.resources.limits
+//
+// Every other key is listed as a warning; nothing is dropped silently. Files referenced by the
+// compose file (env_file, include, extends.file, secrets, configs) are never read.
+package compose
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/compose-spec/compose-go/v2/loader"
+	"github.com/compose-spec/compose-go/v2/types"
+	"gopkg.in/yaml.v3"
+
+	"github.com/evumi/berth/internal/core"
+)
+
+// MaxFileSize bounds the compose document.
+const MaxFileSize = 256 << 10
+
+// MaxServices bounds one import.
+const MaxServices = 50
+
+// Warning is one thing the import could not honour. Service is empty for top-level keys.
+type Warning struct {
+	Service string `json:"service,omitempty"`
+	Key     string `json:"key"`
+	Message string `json:"message"`
+}
+
+// Planned is one service the import would create.
+type Planned struct {
+	Service core.Service `json:"service"`
+	// Variables lists the keys stored for the service (values are never returned).
+	Variables []string `json:"variables"`
+	DependsOn []string `json:"depends_on,omitempty"`
+	// ComposeName is the service's name in the file.
+	ComposeName string `json:"compose_name"`
+
+	values map[string]string
+}
+
+// Values returns the variable values to store (callers encrypt them immediately).
+func (p *Planned) Values() map[string]string { return p.values }
+
+// Plan is the result of Parse: services in creation order (dependencies first) and warnings.
+type Plan struct {
+	Services []*Planned `json:"services"`
+	Warnings []Warning  `json:"warnings"`
+}
+
+// Problem is a reason a service (or the file) cannot be imported.
+type Problem struct {
+	Service string `json:"service,omitempty"`
+	Message string `json:"message"`
+}
+
+// Error lists every problem found; the import is all or nothing.
+type Error struct{ Problems []Problem }
+
+func (e *Error) Error() string {
+	parts := make([]string, len(e.Problems))
+	for i, p := range e.Problems {
+		if p.Service != "" {
+			parts[i] = p.Service + ": " + p.Message
+		} else {
+			parts[i] = p.Message
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (e *Error) Unwrap() error { return core.ErrInvalid }
+
+// Options tune Parse.
+type Options struct {
+	// RepoURL and Branch turn build-only services into git services.
+	RepoURL string
+	Branch  string
+	// Env is the interpolation environment (${VAR}). Nothing is read from the process
+	// environment. Missing variables become empty strings and a warning.
+	Env map[string]string
+}
+
+var (
+	// Lowercase names are accepted because some images need them (Ghost reads database__client).
+	varKeyRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	volumeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,62}$`)
+	healthURLRe  = regexp.MustCompile(`https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::([0-9]{1,5}))?(/[^\s'"|;&>)]*)?`)
+)
+
+// Slugify lowercases, maps every run of non [a-z0-9] to '-', trims and caps at 32 chars. It
+// matches the API's service slugs.
+func Slugify(name string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(name) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+			dash = false
+		} else if !dash && b.Len() > 0 {
+			b.WriteByte('-')
+			dash = true
+		}
+	}
+	s := b.String()
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return strings.Trim(s, "-")
+}
+
+// Parse reads a compose document and returns the plan. A *Error lists every service that
+// cannot be imported.
+func Parse(ctx context.Context, doc []byte, opt Options) (*Plan, error) {
+	if len(doc) == 0 {
+		return nil, &Error{[]Problem{{Message: "compose_yaml is empty"}}}
+	}
+	if len(doc) > MaxFileSize {
+		return nil, &Error{[]Problem{{Message: fmt.Sprintf("the compose file is larger than %d KiB", MaxFileSize>>10)}}}
+	}
+	plan := &Plan{Warnings: []Warning{}}
+	raw, err := rawModel(doc)
+	if err != nil {
+		return nil, err
+	}
+	plan.Warnings = append(plan.Warnings, scanKeys(raw)...)
+
+	missing := map[string]bool{}
+	env := types.Mapping{}
+	for k, v := range opt.Env {
+		env[k] = v
+	}
+	details := types.ConfigDetails{
+		WorkingDir:  "/berth-compose-import", // never read: no paths are resolved
+		ConfigFiles: []types.ConfigFile{{Filename: "compose.yaml", Content: doc}},
+		Environment: env,
+	}
+	project, err := loader.LoadWithContext(ctx, details, func(o *loader.Options) {
+		o.SetProjectName("import", true)
+		o.SkipInclude = true
+		o.SkipExtends = true
+		o.SkipResolveEnvironment = true
+		o.SkipResolveLabels = true
+		o.ResolvePaths = false
+		o.SkipConsistencyCheck = false
+		o.Profiles = []string{"*"}
+		o.ResourceLoaders = nil
+		lookup := o.Interpolate.LookupValue
+		o.Interpolate.LookupValue = func(k string) (string, bool) {
+			v, ok := lookup(k)
+			if !ok {
+				missing[k] = true
+			}
+			return v, ok
+		}
+	})
+	if err != nil {
+		return nil, &Error{[]Problem{{Message: "the compose file is not valid: " + loaderMessage(err)}}}
+	}
+	for _, k := range sortedKeys(missing) {
+		plan.Warnings = append(plan.Warnings, Warning{Key: "${" + k + "}", Message: "variable " + k + " is not set; it was replaced by an empty string"})
+	}
+	if len(project.Services) == 0 {
+		return nil, &Error{[]Problem{{Message: "the compose file defines no services"}}}
+	}
+	if len(project.Services) > MaxServices {
+		return nil, &Error{[]Problem{{Message: fmt.Sprintf("at most %d services can be imported at once", MaxServices)}}}
+	}
+
+	var problems []Problem
+	slugs := map[string]string{}
+	byName := map[string]*Planned{}
+	for _, name := range sortedKeys(project.Services) {
+		sc := project.Services[name]
+		p, warns, probs := mapService(name, sc, project, opt)
+		plan.Warnings = append(plan.Warnings, warns...)
+		problems = append(problems, probs...)
+		if p == nil {
+			continue
+		}
+		if other, dup := slugs[p.Service.Slug]; dup {
+			problems = append(problems, Problem{Service: name, Message: fmt.Sprintf("its name gives the same service name (%s) as %s", p.Service.Slug, other)})
+			continue
+		}
+		slugs[p.Service.Slug] = name
+		byName[name] = p
+	}
+	if len(problems) > 0 {
+		return nil, &Error{problems}
+	}
+	order, err := topo(byName)
+	if err != nil {
+		return nil, err
+	}
+	plan.Services = order
+	return plan, nil
+}
+
+func loaderMessage(err error) string {
+	// compose-go messages name keys and services, not values, except for type errors that
+	// can quote a scalar; keep the first line, capped.
+	msg := err.Error()
+	if i := strings.IndexByte(msg, '\n'); i >= 0 {
+		msg = msg[:i]
+	}
+	if len(msg) > 300 {
+		msg = msg[:300] + "…"
+	}
+	return msg
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// topo orders services so dependencies come first; ties by name.
+func topo(byName map[string]*Planned) ([]*Planned, error) {
+	var out []*Planned
+	state := map[string]int{} // 1 visiting, 2 done
+	var visit func(n string, path []string) error
+	visit = func(n string, path []string) error {
+		switch state[n] {
+		case 1:
+			return &Error{[]Problem{{Message: "depends_on has a cycle: " + strings.Join(append(path, n), " -> ")}}}
+		case 2:
+			return nil
+		}
+		state[n] = 1
+		p := byName[n]
+		for _, d := range p.DependsOn {
+			if _, ok := byName[d]; !ok {
+				continue
+			}
+			if err := visit(d, append(path, n)); err != nil {
+				return err
+			}
+		}
+		state[n] = 2
+		out = append(out, p)
+		return nil
+	}
+	for _, n := range sortedKeys(byName) {
+		if err := visit(n, nil); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func secs(d *types.Duration) int {
+	if d == nil {
+		return 0
+	}
+	return int(math.Ceil(time.Duration(*d).Seconds()))
+}
+
+func mapService(name string, sc types.ServiceConfig, project *types.Project, opt Options) (*Planned, []Warning, []Problem) {
+	var warns []Warning
+	var probs []Problem
+	warn := func(key, msg string) { warns = append(warns, Warning{Service: name, Key: key, Message: msg}) }
+	fail := func(msg string) { probs = append(probs, Problem{Service: name, Message: msg}) }
+
+	svc := core.Service{Name: name, Slug: Slugify(name)}
+	if svc.Slug == "" {
+		fail("the service name must contain letters or digits")
+		return nil, warns, probs
+	}
+	if svc.Slug != name {
+		warn("name", fmt.Sprintf("the service is reachable as %q on the environment network, not %q; update references to it", svc.Slug, name))
+	}
+
+	switch {
+	case sc.Image != "":
+		svc.Source = core.Source{Type: core.SourceImage, Image: sc.Image, ComposeService: name}
+		if sc.Build != nil {
+			warn("build", "both image and build are set; the image is deployed and build is ignored")
+		}
+	case sc.Build != nil:
+		if opt.RepoURL == "" {
+			fail("it only has build (no image); give repo_url so it can be built from git, or set an image")
+			return nil, warns, probs
+		}
+		src := core.Source{Type: core.SourceGit, RepoURL: opt.RepoURL, Branch: opt.Branch, ComposeService: name}
+		ctxDir := strings.TrimPrefix(strings.TrimSpace(sc.Build.Context), "./")
+		switch {
+		case ctxDir == "" || ctxDir == ".":
+		case strings.Contains(ctxDir, "://") || strings.HasPrefix(ctxDir, "git@"):
+			fail("build.context must be a directory of repo_url, not a remote URL")
+			return nil, warns, probs
+		default:
+			src.Subdir = strings.TrimSuffix(ctxDir, "/")
+		}
+		src.DockerfilePath = strings.TrimPrefix(sc.Build.Dockerfile, "./")
+		if src.DockerfilePath == "Dockerfile" {
+			src.DockerfilePath = ""
+		}
+		if sc.Build.DockerfileInline != "" {
+			fail("build.dockerfile_inline is not supported; commit the Dockerfile to the repository")
+			return nil, warns, probs
+		}
+		if len(sc.Build.Args) > 0 {
+			warn("build.args", "build args are not passed; set them as variables marked build_time (they are mounted as build secrets)")
+		}
+		svc.Source = src
+	default:
+		fail("it has neither image nor build")
+		return nil, warns, probs
+	}
+
+	// Ports.
+	for i, p := range sc.Ports {
+		if p.Published != "" || p.HostIP != "" {
+			warn("ports", fmt.Sprintf("host port %s is ignored: Berth never publishes host ports; traffic reaches the container port %d through the ingress", hostPort(p), p.Target))
+		}
+		if p.Protocol == "udp" {
+			warn("ports", fmt.Sprintf("UDP port %d is not supported (HTTP ingress only)", p.Target))
+			continue
+		}
+		if svc.Port == 0 {
+			svc.Port = int(p.Target)
+			svc.Public = true
+		} else if int(p.Target) != svc.Port && i > 0 {
+			warn("ports", fmt.Sprintf("only the first container port (%d) is routed; port %d is reachable only inside the environment network", svc.Port, p.Target))
+		}
+	}
+	if svc.Port == 0 && len(sc.Expose) > 0 {
+		n, err := strconv.Atoi(strings.SplitN(sc.Expose[0], "/", 2)[0])
+		if err == nil && n > 0 && n < 65536 {
+			svc.Port = n
+		}
+	}
+
+	// Environment: every value is stored as an encrypted variable.
+	values := map[string]string{}
+	for _, k := range sortedKeys(sc.Environment) {
+		v := sc.Environment[k]
+		switch {
+		case strings.HasPrefix(strings.ToUpper(k), "BERTH_"):
+			warn("environment", "variable "+k+" is ignored: the BERTH_ prefix is reserved")
+		case !varKeyRe.MatchString(k):
+			warn("environment", "variable "+strconv.Quote(k)+" is ignored: names must match ^[A-Za-z_][A-Za-z0-9_]*$")
+		case v == nil:
+			warn("environment", "variable "+k+" has no value in the file; set it in the service's variables")
+		case len(*v) > 64<<10:
+			fail("variable " + k + " is longer than 64 KiB")
+		default:
+			if k == "PORT" && svc.Port > 0 && *v != strconv.Itoa(svc.Port) {
+				warn("environment", "PORT is set by Berth to the container port; the value from the file is overridden at run time")
+			}
+			values[k] = *v
+		}
+	}
+	if len(sc.EnvFiles) > 0 {
+		warn("env_file", "env files are not read; set those variables in the service's variables")
+	}
+
+	// Command and entrypoint.
+	if len(sc.Command) > 0 {
+		svc.Command = append([]string(nil), sc.Command...)
+	}
+	if len(sc.Entrypoint) > 0 {
+		warn("entrypoint", "overriding the entrypoint is not supported; the image's entrypoint runs with the command")
+	}
+
+	// Health check.
+	mapHealth(&svc, sc.HealthCheck, warn)
+
+	// Volumes: named only.
+	anon := 0
+	for _, v := range sc.Volumes {
+		switch v.Type {
+		case types.VolumeTypeVolume:
+			src := v.Source
+			if src == "" {
+				anon++
+				src = fmt.Sprintf("anon-%d", anon)
+				warn("volumes", fmt.Sprintf("the anonymous volume at %s became the named volume %s", v.Target, src))
+			} else if tv, ok := project.Volumes[src]; ok {
+				if tv.External {
+					warn("volumes", "external volume "+src+" is not shared; the service gets its own volume of that name")
+				}
+				if tv.Driver != "" && tv.Driver != "local" || len(tv.DriverOpts) > 0 {
+					warn("volumes", "the driver settings of volume "+src+" are ignored; Berth uses local named volumes")
+				}
+			}
+			n := strings.ToLower(src)
+			if !volumeNameRe.MatchString(n) {
+				fail("volume name " + strconv.Quote(src) + " is invalid (lowercase letters, digits, '.', '_', '-')")
+				continue
+			}
+			if v.ReadOnly {
+				warn("volumes", "volume "+n+" is mounted read-write (read_only is not supported)")
+			}
+			svc.Volumes = append(svc.Volumes, core.Volume{Name: n, MountPath: v.Target})
+		case types.VolumeTypeBind:
+			fail(fmt.Sprintf("bind mount of a host path to %s is not allowed; use a named volume", v.Target))
+		case types.VolumeTypeTmpfs:
+			warn("volumes", "tmpfs at "+v.Target+" is not supported and was ignored")
+		default:
+			fail(fmt.Sprintf("volume type %s at %s is not allowed; use a named volume", v.Type, v.Target))
+		}
+	}
+
+	// Replicas and resources.
+	if sc.Scale != nil || (sc.Deploy != nil && sc.Deploy.Replicas != nil) {
+		svc.Replicas = sc.GetScale()
+	}
+	if sc.Deploy != nil {
+		if l := sc.Deploy.Resources.Limits; l != nil {
+			if l.NanoCPUs > 0 {
+				svc.Resources.CPUMilli = int(math.Ceil(float64(l.NanoCPUs) * 1000))
+			}
+			if l.MemoryBytes > 0 {
+				svc.Resources.MemoryMB = int(math.Ceil(float64(l.MemoryBytes) / (1 << 20)))
+			}
+		}
+		if sc.Deploy.Resources.Reservations != nil {
+			warn("deploy.resources.reservations", "reservations are ignored; only limits apply")
+		}
+	}
+	if sc.CPUS > 0 && svc.Resources.CPUMilli == 0 {
+		svc.Resources.CPUMilli = int(math.Ceil(float64(sc.CPUS) * 1000))
+	}
+	if sc.MemLimit > 0 && svc.Resources.MemoryMB == 0 {
+		svc.Resources.MemoryMB = int(math.Ceil(float64(sc.MemLimit) / (1 << 20)))
+	}
+	if g := secs(sc.StopGracePeriod); g > 0 {
+		svc.StopGrace = g
+	}
+	if len(svc.Volumes) > 0 {
+		svc.Stateful = true
+		if svc.Replicas > 1 {
+			warn("deploy.replicas", fmt.Sprintf("the service has volumes, so it runs as one stateful replica instead of %d; if two copies may share its volumes, turn on volume_overlap in its settings to run more", svc.Replicas))
+		}
+		svc.Replicas = 1
+	}
+
+	var deps []string
+	for _, d := range sortedKeys(sc.DependsOn) {
+		deps = append(deps, d)
+		if c := sc.DependsOn[d].Condition; c == types.ServiceConditionHealthy || c == types.ServiceConditionCompletedSuccessfully {
+			warn("depends_on", fmt.Sprintf("condition %s on %s only orders creation; Berth deploys services independently", c, d))
+		}
+	}
+	svc.Defaults()
+	p := &Planned{Service: svc, DependsOn: deps, ComposeName: name, values: values}
+	p.Variables = sortedKeys(values)
+	if p.Variables == nil {
+		p.Variables = []string{}
+	}
+	return p, warns, probs
+}
+
+func hostPort(p types.ServicePortConfig) string {
+	if p.HostIP != "" {
+		return p.HostIP + ":" + p.Published
+	}
+	return p.Published
+}
+
+// mapHealth turns a compose health check into Berth's: an HTTP path when the test fetches a
+// localhost URL with curl or wget on the service port, else TCP.
+func mapHealth(svc *core.Service, hc *types.HealthCheckConfig, warn func(key, msg string)) {
+	if hc == nil {
+		return
+	}
+	if hc.Disable || (len(hc.Test) > 0 && hc.Test[0] == "NONE") {
+		warn("healthcheck", "the health check is disabled in the file; Berth still checks that the port accepts connections")
+		return
+	}
+	if iv := secs(hc.Interval); iv > 0 {
+		svc.Health.IntervalSeconds = min(iv, 300)
+	}
+	if to := secs(hc.Timeout); to > 0 {
+		svc.Health.TimeoutSeconds = min(to, 300)
+	}
+	if sp := secs(hc.StartPeriod); sp > 0 {
+		svc.Health.StartTimeoutSecs = min(max(120, sp+60), 3600)
+	}
+	if len(hc.Test) < 2 {
+		return
+	}
+	var cmd string
+	switch hc.Test[0] {
+	case "CMD-SHELL":
+		cmd = strings.Join(hc.Test[1:], " ")
+	case "CMD":
+		cmd = strings.Join(hc.Test[1:], " ")
+	default:
+		cmd = strings.Join(hc.Test, " ")
+	}
+	tool := strings.Fields(cmd)
+	isFetch := len(tool) > 0 && (strings.HasSuffix(tool[0], "curl") || strings.HasSuffix(tool[0], "wget"))
+	m := healthURLRe.FindStringSubmatch(cmd)
+	if !isFetch || m == nil {
+		warn("healthcheck", "the health check command cannot run from outside the container; Berth checks that the port accepts connections (TCP) instead")
+		return
+	}
+	if svc.Port == 0 {
+		warn("healthcheck", "the service exposes no port, so the HTTP health check cannot be used")
+		return
+	}
+	port := 80
+	if strings.HasPrefix(m[0], "https") {
+		port = 443
+	}
+	if m[1] != "" {
+		port, _ = strconv.Atoi(m[1])
+	}
+	if port != svc.Port {
+		warn("healthcheck", fmt.Sprintf("the health check uses port %d but the service port is %d; Berth uses a TCP check instead", port, svc.Port))
+		return
+	}
+	path := m[2]
+	if path == "" {
+		path = "/"
+	}
+	if u, err := url.Parse(path); err == nil && u.Path != "" {
+		path = u.RequestURI()
+	}
+	svc.Health.Path = path
+}
+
+// ---- raw key scan ----
+
+func rawModel(doc []byte) (map[string]any, error) {
+	var raw map[string]any
+	if err := yaml.Unmarshal(doc, &raw); err != nil {
+		return nil, &Error{[]Problem{{Message: "the compose file is not valid YAML"}}}
+	}
+	if raw == nil {
+		return nil, &Error{[]Problem{{Message: "the compose file is empty"}}}
+	}
+	return raw, nil
+}
+
+// Supported keys are mapped by mapService; ignoredOK keys carry no behaviour Berth needs.
+var (
+	supportedService = map[string]bool{
+		"image": true, "build": true, "ports": true, "expose": true, "environment": true, "env_file": true,
+		"command": true, "entrypoint": true, "healthcheck": true, "depends_on": true, "volumes": true,
+		"deploy": true, "scale": true, "cpus": true, "mem_limit": true, "stop_grace_period": true,
+	}
+	supportedDeploy = map[string]bool{"replicas": true, "resources": true}
+	// Keys that weaken isolation get an explicit explanation.
+	securityKeys = map[string]string{
+		"privileged":          "privileged mode is never allowed",
+		"cap_add":             "extra Linux capabilities are not granted",
+		"cap_drop":            "capability settings are managed by Berth",
+		"devices":             "host devices are not available to containers",
+		"device_cgroup_rules": "host devices are not available to containers",
+		"network_mode":        "services always join their environment's network",
+		"networks":            "services always join their environment's network and reach each other by service name",
+		"pid":                 "the host PID namespace is never shared",
+		"ipc":                 "the host IPC namespace is never shared",
+		"uts":                 "the host UTS namespace is never shared",
+		"userns_mode":         "user namespace settings are managed by Berth",
+		"extra_hosts":         "custom /etc/hosts entries are not supported",
+		"dns":                 "custom DNS servers are not supported",
+		"dns_search":          "custom DNS search domains are not supported",
+		"dns_opt":             "custom DNS options are not supported",
+		"secrets":             "secret files are not mounted; store secrets as variables",
+		"configs":             "config files are not mounted; use variables or bake them into the image",
+		"security_opt":        "security options are managed by Berth",
+		"sysctls":             "sysctls are not supported",
+		"ulimits":             "ulimits are not supported",
+		"cgroup_parent":       "cgroup settings are managed by Berth",
+		"cgroup":              "cgroup settings are managed by Berth",
+		"runtime":             "the container runtime is chosen by Berth (gVisor when available)",
+		"gpus":                "GPUs are not supported",
+		"volumes_from":        "volumes cannot be shared between services",
+		"links":               "links are not needed: services reach each other by service name",
+		"external_links":      "links to outside containers are not supported",
+		"container_name":      "container names are assigned by Berth",
+		"hostname":            "hostnames are assigned by Berth (the service name)",
+		"restart":             "Berth manages restarts",
+		"user":                "running as another user is not supported; set USER in the image",
+		"working_dir":         "the working directory comes from the image",
+		"labels":              "container labels are assigned by Berth",
+		"logging":             "logs are collected by Berth",
+		"profiles":            "profiles are ignored; every service is imported",
+		"extends":             "extends is not followed; inline the settings",
+		"read_only":           "read-only root filesystems are not supported",
+		"tmpfs":               "tmpfs mounts are not supported",
+		"shm_size":            "shared memory size is not configurable",
+		"stop_signal":         "containers are stopped with SIGTERM",
+		"platform":            "the node's platform is used",
+		"pull_policy":         "images are pulled on every deployment",
+		"init":                "init is not configurable",
+		"tty":                 "TTYs are not attached",
+		"stdin_open":          "stdin is not attached",
+		"oom_kill_disable":    "the OOM killer cannot be disabled",
+		"storage_opt":         "storage options are not supported",
+		"post_start":          "lifecycle hooks are not supported",
+		"pre_stop":            "lifecycle hooks are not supported",
+		"pre_start":           "lifecycle hooks are not supported",
+		"develop":             "compose watch is not supported",
+		"provider":            "service providers are not supported",
+		"models":              "models are not supported",
+	}
+	topLevel = map[string]string{
+		"networks": "custom networks are ignored; each environment has one network",
+		"secrets":  "secret files are not read; store secrets as variables",
+		"configs":  "config files are not read",
+		"include":  "included files are not read; paste their services into this file",
+		"models":   "models are not supported",
+	}
+)
+
+// scanKeys reports every key Berth does not map, from the raw document (so a key compose-go
+// silently accepts is still reported).
+func scanKeys(raw map[string]any) []Warning {
+	var out []Warning
+	for _, k := range sortedKeys(raw) {
+		switch {
+		case k == "services" || k == "volumes" || k == "name" || k == "version" || strings.HasPrefix(k, "x-"):
+		case topLevel[k] != "":
+			out = append(out, Warning{Key: k, Message: topLevel[k]})
+		default:
+			out = append(out, Warning{Key: k, Message: "top-level key " + k + " is not supported and was ignored"})
+		}
+	}
+	services, _ := raw["services"].(map[string]any)
+	for _, name := range sortedKeys(services) {
+		def, _ := services[name].(map[string]any)
+		for _, k := range sortedKeys(def) {
+			switch {
+			case strings.HasPrefix(k, "x-"):
+			case supportedService[k]:
+				if k == "deploy" {
+					d, _ := def[k].(map[string]any)
+					for _, dk := range sortedKeys(d) {
+						if !supportedDeploy[dk] && !strings.HasPrefix(dk, "x-") {
+							out = append(out, Warning{Service: name, Key: "deploy." + dk, Message: "deploy." + dk + " is not supported and was ignored"})
+						}
+					}
+				}
+			case securityKeys[k] != "":
+				out = append(out, Warning{Service: name, Key: k, Message: k + " is ignored: " + securityKeys[k]})
+			default:
+				out = append(out, Warning{Service: name, Key: k, Message: k + " is not supported and was ignored"})
+			}
+		}
+	}
+	return out
+}
+
+// IsError reports whether err is a compose import error (a user problem, not a failure).
+func IsError(err error) bool {
+	var e *Error
+	return errors.As(err, &e)
+}

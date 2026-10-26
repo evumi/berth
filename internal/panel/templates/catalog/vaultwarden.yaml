@@ -1,0 +1,41 @@
+id: vaultwarden
+name: Vaultwarden
+icon: vaultwarden
+website: https://github.com/dani-garcia/vaultwarden
+description:
+  en: Lightweight Bitwarden-compatible password manager server.
+  zh: 轻量级、兼容 Bitwarden 客户端的密码管理服务。
+variables:
+  - key: ADMIN_TOKEN
+    description:
+      en: Token for the /admin page; leave empty to disable it. Variables are write-only, so choose a value you keep.
+      zh: /admin 管理页面的令牌，留空则关闭该页面。变量只写不读，请填写你自己保存好的值。
+    default: ""
+  - key: DOMAIN
+    description:
+      en: Public URL, e.g. https://vault.example.com (needed for attachments and WebAuthn).
+      zh: 公开地址，例如 https://vault.example.com（附件和 WebAuthn 需要）。
+    default: ""
+  - key: SIGNUPS_ALLOWED
+    description:
+      en: Whether new users may sign up (true or false).
+      zh: 是否允许新用户自行注册（true 或 false）。
+    default: "false"
+compose: |
+  services:
+    vaultwarden:
+      image: vaultwarden/server:1.37.4
+      ports: ["80"]
+      environment:
+        ADMIN_TOKEN: ${ADMIN_TOKEN}
+        DOMAIN: ${DOMAIN}
+        SIGNUPS_ALLOWED: ${SIGNUPS_ALLOWED}
+      volumes:
+        - vw-data:/data
+      healthcheck:
+        test: ["CMD", "curl", "-f", "http://localhost:80/alive"]
+      deploy:
+        resources:
+          limits: {cpus: "0.5", memory: 256M}
+  volumes:
+    vw-data: {}

@@ -1,0 +1,783 @@
+// Package databases creates project database services (source.type = database): Postgres,
+// MySQL, Redis, MongoDB and libSQL on pinned images, stateful (recreate) with one named volume,
+// generated credentials stored as variables of the database service, and a connection URL
+// variable (<KIND>_URL; libSQL also LIBSQL_AUTH_TOKEN) injected into every linked service.
+//
+// Credentials are per environment: each environment (production and every preview) gets its
+// own randomly generated password the first time the database is created or deployed there,
+// so previews never see production credentials (AGENTS.md rule 7).
+package databases
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/url"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Kind describes one supported database engine.
+type Kind struct {
+	Name    string
+	Version string // the only supported major version
+	Image   string // pinned tag
+	Port    int
+	Mount   string // data directory inside the container
+	URLKey  string // variable injected into linked services
+	Ext     string // backup file extension (before .gz)
+	// MemoryMB is the default memory limit.
+	MemoryMB int
+	// StartTimeout covers first-boot initialisation.
+	StartTimeout int
+	// HealthPath is the HTTP health check path; empty means a TCP check.
+	HealthPath string
+}
+
+var kinds = map[string]Kind{
+	"postgres": {Name: "postgres", Version: "17", Image: "postgres:17.11-alpine", Port: 5432, Mount: "/var/lib/postgresql/data",
+		URLKey: "POSTGRES_URL", Ext: "sql", MemoryMB: 512, StartTimeout: 180},
+	"mysql": {Name: "mysql", Version: "8.4", Image: "mysql:8.4.13", Port: 3306, Mount: "/var/lib/mysql",
+		URLKey: "MYSQL_URL", Ext: "sql", MemoryMB: 1024, StartTimeout: 300},
+	"redis": {Name: "redis", Version: "7", Image: "redis:7.4.11-alpine", Port: 6379, Mount: "/data",
+		URLKey: "REDIS_URL", Ext: "rdb", MemoryMB: 256, StartTimeout: 120},
+	"mongodb": {Name: "mongodb", Version: "8", Image: "mongo:8.0.34", Port: 27017, Mount: "/data/db",
+		URLKey: "MONGODB_URL", Ext: "archive", MemoryMB: 1024, StartTimeout: 180},
+	// sqld's HTTP port serves Hrana over HTTP and WebSocket; /health answers without a token.
+	"libsql": {Name: "libsql", Version: "0.24", Image: "ghcr.io/tursodatabase/libsql-server:v0.24.33", Port: 8080, Mount: "/var/lib/sqld",
+		URLKey: LibSQLURLKey, Ext: "sql", MemoryMB: 256, StartTimeout: 120, HealthPath: "/health"},
+}
+
+// Lookup returns the kind for name.
+func Lookup(name string) (Kind, bool) {
+	k, ok := kinds[name]
+	return k, ok
+}
+
+// Kinds lists the supported kinds in a stable order.
+func Kinds() []Kind {
+	return []Kind{kinds["postgres"], kinds["mysql"], kinds["redis"], kinds["mongodb"], kinds["libsql"]}
+}
+
+// Variable keys of the database service itself. Users are fixed names; passwords are random.
+const (
+	dbUser = "app"
+	dbName = "app"
+)
+
+// Credentials are the values generated for one environment.
+type Credentials struct {
+	User     string
+	Password string
+	Database string
+	// RootPassword is set for MySQL (root) and is the root password for MongoDB.
+	RootPassword string
+	// key is libSQL's token signing key, set only on freshly generated credentials. It is
+	// stored sealed (database_signing_keys), never as a variable.
+	key ed25519.PrivateKey
+}
+
+// Generate returns fresh credentials for kind. For libSQL, Password is the full-access token.
+func Generate(kind string) Credentials {
+	if kind == "libsql" {
+		return newLibSQLCredentials(time.Now())
+	}
+	c := Credentials{User: dbUser, Password: Password(32), Database: dbName}
+	switch kind {
+	case "mysql":
+		c.RootPassword = Password(32)
+	case "mongodb":
+		c.User, c.RootPassword = "root", c.Password
+	case "redis":
+		c.User, c.Database = "default", "0"
+	}
+	return c
+}
+
+const alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+// Password returns n random alphanumeric characters (URL-safe, shell-safe, ~5.95 bits each).
+func Password(n int) string {
+	b := make([]byte, n)
+	max := big.NewInt(int64(len(alnum)))
+	for i := range b {
+		v, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			panic("databases: crypto/rand failed: " + err.Error())
+		}
+		b[i] = alnum[v.Int64()]
+	}
+	return string(b)
+}
+
+// ServiceVariables are the variables stored on the database service (the image reads them).
+func ServiceVariables(kind string, c Credentials) map[string]string {
+	switch kind {
+	case "postgres":
+		return map[string]string{"POSTGRES_USER": c.User, "POSTGRES_PASSWORD": c.Password, "POSTGRES_DB": c.Database}
+	case "mysql":
+		return map[string]string{"MYSQL_ROOT_PASSWORD": c.RootPassword, "MYSQL_USER": c.User, "MYSQL_PASSWORD": c.Password, "MYSQL_DATABASE": c.Database}
+	case "redis":
+		return map[string]string{"REDIS_PASSWORD": c.Password}
+	case "mongodb":
+		return map[string]string{"MONGO_INITDB_ROOT_USERNAME": c.User, "MONGO_INITDB_ROOT_PASSWORD": c.Password}
+	case "libsql":
+		return libsqlServiceVariables(c)
+	}
+	return nil
+}
+
+// CredentialKeys are the variables of the database service that hold its credentials for kind
+// (the keys ServiceVariables generates). They are the only variables the panel may reveal
+// (secrets.Box.RevealDatabaseCredentials; ARCHITECTURE §5). libSQL's are the token only: its
+// public key and node mode are not secrets, and its private key is never a variable.
+func CredentialKeys(kind string) []string {
+	switch kind {
+	case "postgres":
+		return []string{"POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"}
+	case "mysql":
+		return []string{"MYSQL_ROOT_PASSWORD", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"}
+	case "redis":
+		return []string{"REDIS_PASSWORD"}
+	case "mongodb":
+		return []string{"MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD"}
+	case "libsql":
+		return []string{LibSQLTokenKey}
+	}
+	return nil
+}
+
+// credentialKey is the variable whose presence means an environment is provisioned.
+func credentialKey(kind string) string {
+	switch kind {
+	case "postgres":
+		return "POSTGRES_PASSWORD"
+	case "mysql":
+		return "MYSQL_PASSWORD"
+	case "redis":
+		return "REDIS_PASSWORD"
+	case "mongodb":
+		return "MONGO_INITDB_ROOT_PASSWORD"
+	case "libsql":
+		return LibSQLTokenKey
+	}
+	return ""
+}
+
+// CredentialsFromEnv reads credentials back from the database service's resolved variables.
+func CredentialsFromEnv(kind string, env map[string]string) (Credentials, bool) {
+	var c Credentials
+	switch kind {
+	case "postgres":
+		c = Credentials{User: env["POSTGRES_USER"], Password: env["POSTGRES_PASSWORD"], Database: env["POSTGRES_DB"]}
+		if c.User == "" {
+			c.User = "postgres"
+		}
+		if c.Database == "" {
+			c.Database = c.User
+		}
+	case "mysql":
+		c = Credentials{User: env["MYSQL_USER"], Password: env["MYSQL_PASSWORD"], Database: env["MYSQL_DATABASE"], RootPassword: env["MYSQL_ROOT_PASSWORD"]}
+	case "redis":
+		c = Credentials{User: "default", Password: env["REDIS_PASSWORD"], Database: "0"}
+	case "mongodb":
+		c = Credentials{User: env["MONGO_INITDB_ROOT_USERNAME"], Password: env["MONGO_INITDB_ROOT_PASSWORD"], RootPassword: env["MONGO_INITDB_ROOT_PASSWORD"]}
+	case "libsql":
+		c = Credentials{Password: env[LibSQLTokenKey]}
+	default:
+		return c, false
+	}
+	return c, c.Password != ""
+}
+
+// URL is the connection string linked services receive. host is the database service slug,
+// which resolves on the environment's network.
+//
+// libSQL's URL carries no credentials (the token is LIBSQL_AUTH_TOKEN) and is http://: the
+// server has no TLS, and the official clients read libsql:// as TLS (https/wss) unless ?tls=0
+// is added, while http:// (Hrana over HTTP) works as is (checked with @libsql/client 0.18).
+func URL(kind, host string, c Credentials) string {
+	return URLAt(kind, host, kinds[kind].Port, c)
+}
+
+// URLAt is URL for an explicit host and port (the external address, or a database whose
+// service port differs from the default). IPv6 hosts are bracketed.
+func URLAt(kind, host string, port int, c Credentials) string {
+	hp := net.JoinHostPort(host, strconv.Itoa(port))
+	u := url.UserPassword(c.User, c.Password).String()
+	switch kind {
+	case "libsql":
+		return "http://" + hp
+	case "postgres":
+		return "postgres://" + u + "@" + hp + "/" + url.PathEscape(c.Database) + "?sslmode=disable"
+	case "mysql":
+		return "mysql://" + u + "@" + hp + "/" + url.PathEscape(c.Database)
+	case "redis":
+		return "redis://" + u + "@" + hp + "/0"
+	case "mongodb":
+		return "mongodb://" + u + "@" + hp + "/?authSource=admin"
+	}
+	return ""
+}
+
+// LinkVariables are the variables a service linked to the database receives.
+func LinkVariables(kind, host string, c Credentials) map[string]string {
+	vals := map[string]string{kinds[kind].URLKey: URL(kind, host, c)}
+	if kind == "libsql" {
+		vals[LibSQLTokenKey] = c.Password
+	}
+	return vals
+}
+
+// LinkKeys are the keys of LinkVariables.
+func LinkKeys(kind string) []string {
+	if kind == "libsql" {
+		return []string{LibSQLURLKey, LibSQLTokenKey}
+	}
+	return []string{kinds[kind].URLKey}
+}
+
+// DumpEnv is what the agent's dump tool needs (RunBackup.db_env); never sent anywhere else.
+func DumpEnv(kind string, c Credentials) map[string]string {
+	switch kind {
+	case "postgres":
+		return map[string]string{"PGUSER": c.User, "PGPASSWORD": c.Password, "PGDATABASE": c.Database}
+	case "mysql":
+		return map[string]string{"MYSQL_PWD": c.RootPassword, "BERTH_DB_USER": "root", "BERTH_DB_NAME": c.Database}
+	case "redis":
+		return map[string]string{"REDISCLI_AUTH": c.Password}
+	case "mongodb":
+		return map[string]string{"BERTH_DB_USER": c.User, "BERTH_DB_PASSWORD": c.Password}
+	case "libsql":
+		return map[string]string{"BERTH_DB_TOKEN": c.Password}
+	}
+	return nil
+}
+
+// redisCommand starts Redis with the password from REDIS_PASSWORD. The official image has no
+// env setting for it, and putting the password in the command would expose it through the
+// service API (commands are not secret), so a constant script expands it at run time. The
+// script text never contains user input. It re-enters the image entrypoint so Redis still
+// drops root and owns its data directory.
+var redisCommand = []string{"sh", "-c", `exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD"`}
+
+// IsDatabase reports whether svc is a database service.
+func IsDatabase(svc *core.Service) bool { return svc.Source.Type == core.SourceDatabase }
+
+// Normalize forces the fields a database service must have, after core.Service.Defaults. It
+// is used on create and on every update so a database never becomes public or loses its
+// volume. Resources and the health timing remain configurable.
+func Normalize(svc *core.Service) error {
+	k, ok := kinds[svc.Source.DatabaseKind]
+	if !ok {
+		return fmt.Errorf("database_kind must be postgres, mysql, redis, mongodb or libsql")
+	}
+	if v := svc.Source.DatabaseVersion; v != "" && v != k.Version {
+		return fmt.Errorf("%s version %s is not available; supported: %s", k.Name, v, k.Version)
+	}
+	svc.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name, DatabaseVersion: k.Version, Image: k.Image}
+	svc.Public = false
+	svc.Port = k.Port
+	svc.Replicas = 1
+	svc.Stateful = true
+	svc.Strategy = core.StrategyRecreate
+	svc.Canary = 0
+	svc.Health.Path = k.HealthPath // "" = TCP
+	if svc.Health.StartTimeoutSecs < k.StartTimeout {
+		svc.Health.StartTimeoutSecs = k.StartTimeout
+	}
+	svc.Command = nil
+	if k.Name == "redis" {
+		svc.Command = append([]string(nil), redisCommand...)
+	}
+	svc.Volumes = []core.Volume{{Name: "data", MountPath: k.Mount}}
+	return nil
+}
+
+// Encrypter is the slice of secrets.Box that stores variables (*secrets.Box satisfies it).
+type Encrypter interface {
+	EncryptVariable(ctx context.Context, v *core.Variable, value []byte) error
+}
+
+// Resolver decrypts the variables a service sees (*secrets.Box satisfies it). It is used to
+// read a database's credentials when a link is added later and to build backup commands.
+type Resolver interface {
+	Resolve(ctx context.Context, os store.OrgStore, envID, serviceID string) (map[string]string, []string, error)
+}
+
+// Secrets is all three.
+type Secrets interface {
+	Encrypter
+	Resolver
+	KeySealer
+}
+
+// Manager provisions database services.
+type Manager struct {
+	Store   store.Store
+	Secrets Secrets
+	Now     func() time.Time
+	// DefaultBackupHour is the UTC hour 0-23 of the daily backup for new databases; nil means 3.
+	// A pointer, so that 0 (midnight) is a real choice.
+	DefaultBackupHour *int
+}
+
+// BuiltinBackupHour is the default when Manager.DefaultBackupHour is nil.
+const BuiltinBackupHour = 3
+
+func (m *Manager) now() time.Time {
+	if m.Now != nil {
+		return m.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// ErrNotDatabase is returned when an operation needs a database service.
+var ErrNotDatabase = fmt.Errorf("the service is not a database: %w", core.ErrInvalid)
+
+// activeEnvs are the project's environments that can run services.
+func activeEnvs(ctx context.Context, os store.OrgStore, projectID string) ([]core.Environment, error) {
+	envs, err := os.Environments(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	out := envs[:0]
+	for _, e := range envs {
+		if e.Status != core.EnvDeleted {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+// CreateOptions are the inputs of Create beyond the service itself.
+type CreateOptions struct {
+	LinkTo []string // service ids in the same project
+	// Credentials, when set, are used for the production environment (templates generate them
+	// up front so their other services can reference them).
+	Credentials *Credentials
+	UpdatedBy   string
+}
+
+// Create stores svc (already Normalized, with ProjectID and Slug set) with its credentials in
+// every active environment, its backup schedule and links, in one transaction on st (which
+// may already be a transaction, e.g. a template install).
+func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc *core.Service, opt CreateOptions) error {
+	if !IsDatabase(svc) {
+		return ErrNotDatabase
+	}
+	if svc.ID == "" {
+		svc.ID = ids.New(ids.Service)
+	}
+	if svc.CreatedAt.IsZero() {
+		svc.CreatedAt = m.now()
+	}
+	svc.OrgID = orgID
+	return st.Tx(ctx, func(st store.Store) error {
+		os := st.Org(orgID)
+		for _, id := range opt.LinkTo {
+			t, err := os.Service(ctx, id)
+			if err != nil {
+				return err
+			}
+			if t.ProjectID != svc.ProjectID {
+				return fmt.Errorf("link_to: service %s: %w", id, core.ErrNotFound)
+			}
+			if IsDatabase(t) {
+				return fmt.Errorf("link_to: %s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
+			}
+		}
+		if err := os.CreateService(ctx, svc); err != nil {
+			return err
+		}
+		envs, err := activeEnvs(ctx, os, svc.ProjectID)
+		if err != nil {
+			return err
+		}
+		creds := map[string]Credentials{}
+		for _, e := range envs {
+			c := Generate(svc.Source.DatabaseKind)
+			if opt.Credentials != nil && e.Kind == core.EnvProduction {
+				c = *opt.Credentials
+			}
+			creds[e.ID] = c
+			if err := m.provision(ctx, os, &e, svc, c, opt.UpdatedBy); err != nil {
+				return err
+			}
+		}
+		hour := BuiltinBackupHour
+		if m.DefaultBackupHour != nil {
+			hour = *m.DefaultBackupHour
+		}
+		if err := os.SetBackupSchedule(ctx, svc.ID, hour); err != nil {
+			return err
+		}
+		for _, id := range opt.LinkTo {
+			if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: svc.ID, ServiceID: id, CreatedAt: m.now()}); err != nil {
+				return err
+			}
+			for _, e := range envs {
+				if err := m.setVars(ctx, os, &e, id, LinkVariables(svc.Source.DatabaseKind, svc.Slug, creds[e.ID]), opt.UpdatedBy); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// provision stores freshly generated credentials of db in env: its variables and, for libSQL,
+// the sealed signing key.
+func (m *Manager) provision(ctx context.Context, os store.OrgStore, env *core.Environment, db *core.Service, c Credentials, by string) error {
+	kind := db.Source.DatabaseKind
+	if kind == "libsql" {
+		if err := m.storeKey(ctx, os, db.ID, env.ID, c); err != nil {
+			return err
+		}
+	}
+	return m.setVars(ctx, os, env, db.ID, ServiceVariables(kind, c), by)
+}
+
+func (m *Manager) setVars(ctx context.Context, os store.OrgStore, env *core.Environment, serviceID string, vals map[string]string, by string) error {
+	for k, v := range vals {
+		vr := &core.Variable{ID: ids.New(ids.Variable), OrgID: os.OrgID(), ProjectID: env.ProjectID, EnvironmentID: env.ID, ServiceID: serviceID, Key: k,
+			UpdatedBy: by, UpdatedAt: m.now()}
+		if err := m.Secrets.EncryptVariable(ctx, vr, []byte(v)); err != nil {
+			return err
+		}
+		if err := os.SetVariable(ctx, vr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasVar(vars []core.Variable, serviceID, key string) bool {
+	for _, v := range vars {
+		if v.ServiceID == serviceID && v.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureCredentials provisions the database in env if it has no credentials there yet and
+// returns them.
+func (m *Manager) ensureCredentials(ctx context.Context, os store.OrgStore, db *core.Service, env *core.Environment) (Credentials, error) {
+	vars, err := os.Variables(ctx, env.ID)
+	if err != nil {
+		return Credentials{}, err
+	}
+	kind := db.Source.DatabaseKind
+	if !hasVar(vars, db.ID, credentialKey(kind)) {
+		c := Generate(kind)
+		return c, m.provision(ctx, os, env, db, c, "")
+	}
+	if kind == "libsql" {
+		if err := m.repairLibSQL(ctx, os, db, env, vars); err != nil {
+			return Credentials{}, err
+		}
+	}
+	resolved, _, err := m.Secrets.Resolve(ctx, os, env.ID, db.ID)
+	if err != nil {
+		return Credentials{}, err
+	}
+	c, ok := CredentialsFromEnv(kind, resolved)
+	if !ok {
+		return Credentials{}, fmt.Errorf("the credentials of database %s are incomplete in %s: %w", db.Name, env.Name, core.ErrInvalid)
+	}
+	return c, nil
+}
+
+// Link links serviceID to the database and sets the URL variable in every active environment.
+func (m *Manager) Link(ctx context.Context, orgID, databaseID, serviceID, by string) error {
+	return m.Store.Tx(ctx, func(st store.Store) error {
+		os := st.Org(orgID)
+		db, err := os.Service(ctx, databaseID)
+		if err != nil {
+			return err
+		}
+		if !IsDatabase(db) {
+			return ErrNotDatabase
+		}
+		t, err := os.Service(ctx, serviceID)
+		if err != nil {
+			return err
+		}
+		if t.ProjectID != db.ProjectID {
+			return fmt.Errorf("service %s: %w", serviceID, core.ErrNotFound)
+		}
+		if IsDatabase(t) {
+			return fmt.Errorf("%s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
+		}
+		if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now()}); err != nil {
+			return err
+		}
+		envs, err := activeEnvs(ctx, os, db.ProjectID)
+		if err != nil {
+			return err
+		}
+		for _, e := range envs {
+			c, err := m.ensureCredentials(ctx, os, db, &e)
+			if err != nil {
+				return err
+			}
+			if err := m.setVars(ctx, os, &e, t.ID, LinkVariables(db.Source.DatabaseKind, db.Slug, c), by); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Unlink removes the link. The URL variable is left in place (the user may rely on it) and
+// can be deleted like any variable.
+func (m *Manager) Unlink(ctx context.Context, orgID, databaseID, serviceID string) error {
+	os := m.Store.Org(orgID)
+	db, err := os.Service(ctx, databaseID)
+	if err != nil {
+		return err
+	}
+	if !IsDatabase(db) {
+		return ErrNotDatabase
+	}
+	return os.DeleteServiceLink(ctx, databaseID, serviceID)
+}
+
+// ServiceDeleting removes, when db is a database being deleted, the link variables it gave its
+// linked services in every environment (their values name a host that no longer exists). A key
+// another remaining database linked to the same service also sets (two databases of one kind)
+// is kept. The linked services keep running with the old values until their next deployment.
+// Wire it as deploy.Hooks.ServiceDeleting. It returns "<service>/<environment>/<key>" for each
+// variable removed, never a value.
+func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *core.Service) ([]string, error) {
+	if !IsDatabase(db) {
+		return nil, nil
+	}
+	if p, err := os.Project(ctx, db.ProjectID); err != nil || p.Deleting {
+		return nil, err // the whole project goes: nothing to keep consistent
+	}
+	links, err := os.ServiceLinks(ctx, db.ID)
+	if err != nil || len(links) == 0 {
+		return nil, err
+	}
+	keys := LinkKeys(db.Source.DatabaseKind)
+	// Keys still owned by another database linked to the same service.
+	svcs, err := os.Services(ctx, db.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	keep := map[string]map[string]bool{} // service -> key
+	for i := range svcs {
+		other := &svcs[i]
+		if other.ID == db.ID || other.Deleting || !IsDatabase(other) {
+			continue
+		}
+		ol, err := os.ServiceLinks(ctx, other.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range ol {
+			for _, k := range LinkKeys(other.Source.DatabaseKind) {
+				if keep[l.ServiceID] == nil {
+					keep[l.ServiceID] = map[string]bool{}
+				}
+				keep[l.ServiceID][k] = true
+			}
+		}
+	}
+	linked := map[string]bool{}
+	for _, l := range links {
+		linked[l.ServiceID] = true
+	}
+	envs, err := os.Environments(ctx, db.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	var errs []error
+	for _, e := range envs {
+		vars, err := os.Variables(ctx, e.ID)
+		if err != nil {
+			return removed, err
+		}
+		for _, v := range vars {
+			if !linked[v.ServiceID] || !slices.Contains(keys, v.Key) || keep[v.ServiceID][v.Key] {
+				continue
+			}
+			if err := os.DeleteVariable(ctx, v.ID); err != nil && !errors.Is(err, core.ErrNotFound) {
+				errs = append(errs, err)
+				continue
+			}
+			removed = append(removed, v.ServiceID+"/"+e.ID+"/"+v.Key)
+		}
+	}
+	for _, l := range links {
+		if err := os.DeleteServiceLink(ctx, db.ID, l.ServiceID); err != nil && !errors.Is(err, core.ErrNotFound) {
+			errs = append(errs, err)
+		}
+	}
+	sort.Strings(removed)
+	return removed, errors.Join(errs...)
+}
+
+// PrepareDeploy runs before a deployment resolves its variables. A database deployed in an
+// environment for the first time (e.g. a new preview) gets fresh credentials there; a service
+// linked to databases gets their URL variables in that environment if it lacks them.
+func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) error {
+	if IsDatabase(svc) {
+		_, err := m.ensureCredentials(ctx, os, svc, env)
+		return err
+	}
+	svcs, err := os.Services(ctx, svc.ProjectID)
+	if err != nil {
+		return err
+	}
+	var vars []core.Variable
+	for i := range svcs {
+		db := &svcs[i]
+		if !IsDatabase(db) {
+			continue
+		}
+		links, err := os.ServiceLinks(ctx, db.ID)
+		if err != nil {
+			return err
+		}
+		linked := false
+		for _, l := range links {
+			linked = linked || l.ServiceID == svc.ID
+		}
+		if !linked {
+			continue
+		}
+		if vars == nil {
+			if vars, err = os.Variables(ctx, env.ID); err != nil {
+				return err
+			}
+		}
+		kind := db.Source.DatabaseKind
+		var missing []string
+		for _, key := range LinkKeys(kind) {
+			if !hasVar(vars, svc.ID, key) {
+				missing = append(missing, key)
+			}
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		c, err := m.ensureCredentials(ctx, os, db, env)
+		if err != nil {
+			return err
+		}
+		all := LinkVariables(kind, db.Slug, c)
+		vals := map[string]string{}
+		for _, key := range missing {
+			vals[key] = all[key]
+		}
+		if err := m.setVars(ctx, os, env, svc.ID, vals, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BackupCredentials returns the dump tool environment for the database in env.
+func (m *Manager) BackupCredentials(ctx context.Context, os store.OrgStore, db *core.Service, envID string) (map[string]string, error) {
+	if !IsDatabase(db) {
+		return nil, ErrNotDatabase
+	}
+	resolved, _, err := m.Secrets.Resolve(ctx, os, envID, db.ID)
+	if err != nil {
+		return nil, err
+	}
+	c, ok := CredentialsFromEnv(db.Source.DatabaseKind, resolved)
+	if !ok {
+		return nil, errors.New("the database has no credentials in this environment")
+	}
+	if db.Source.DatabaseKind == "libsql" {
+		return m.libsqlBackupEnv(ctx, os, db, envID, c)
+	}
+	return DumpEnv(db.Source.DatabaseKind, c), nil
+}
+
+// RestoreHint is the documented manual restore command per kind (restore is not automated).
+func RestoreHint(kind string) string {
+	switch kind {
+	case "postgres":
+		return "gunzip -c backup.sql.gz | docker exec -i -e PGPASSWORD <container> psql -U app -d app"
+	case "mysql":
+		return "gunzip -c backup.sql.gz | docker exec -i -e MYSQL_PWD <container> mysql -u root"
+	case "redis":
+		return "stop the service, gunzip the .rdb.gz into the data volume as dump.rdb (with appendonly off for the first start), then start it"
+	case "mongodb":
+		return "gunzip backup.archive.gz; docker cp backup.archive <container>:/tmp/; docker exec -it <container> mongorestore --archive=/tmp/backup.archive --drop -u root --authenticationDatabase admin (prompts for the password)"
+	case "libsql":
+		return `into an empty database: gunzip -c backup.sql.gz | jq -Rs '{requests: [{type: "sequence", sql: .}, {type: "close"}]}' | curl -fsS -H "Authorization: Bearer $LIBSQL_AUTH_TOKEN" --data-binary @- "$LIBSQL_URL/v2/pipeline"`
+	}
+	return ""
+}
+
+// PasswordPlaceholder stands for the password in URLTemplate; clients show it localized.
+const PasswordPlaceholder = "<password>"
+
+// Connection is how a client reaches the database, without the password: the user and
+// database Berth generated (a user who changed POSTGRES_USER etc. sees the default here) and
+// the variable of the database service that holds the password.
+type Connection struct {
+	User             string
+	Database         string
+	PasswordVariable string
+}
+
+// ConnectionOf returns the connection details of kind.
+func ConnectionOf(kind string) Connection {
+	switch kind {
+	case "postgres":
+		return Connection{User: dbUser, Database: dbName, PasswordVariable: "POSTGRES_PASSWORD"}
+	case "mysql":
+		return Connection{User: dbUser, Database: dbName, PasswordVariable: "MYSQL_PASSWORD"}
+	case "redis":
+		return Connection{User: "default", Database: "0", PasswordVariable: "REDIS_PASSWORD"}
+	case "mongodb":
+		return Connection{User: "root", Database: "admin", PasswordVariable: "MONGO_INITDB_ROOT_PASSWORD"}
+	case "libsql":
+		// No user or database: the token is the credential.
+		return Connection{PasswordVariable: LibSQLTokenKey}
+	}
+	return Connection{}
+}
+
+// URLTemplate is URL for host:port with PasswordPlaceholder instead of the password, so it can
+// be shown (rule 3: the API never decrypts a variable). libSQL's URL has no credentials at all.
+func URLTemplate(kind, host string, port int) string {
+	c := ConnectionOf(kind)
+	hp := net.JoinHostPort(host, strconv.Itoa(port))
+	u := url.User(c.User).String() + ":" + PasswordPlaceholder
+	switch kind {
+	case "libsql":
+		return "http://" + hp
+	case "postgres":
+		return "postgres://" + u + "@" + hp + "/" + url.PathEscape(c.Database) + "?sslmode=disable"
+	case "mysql":
+		return "mysql://" + u + "@" + hp + "/" + url.PathEscape(c.Database)
+	case "redis":
+		return "redis://" + u + "@" + hp + "/0"
+	case "mongodb":
+		return "mongodb://" + u + "@" + hp + "/?authSource=admin"
+	}
+	return ""
+}
+
+// ValidKind reports whether name is supported; used for friendly API errors.
+func ValidKind(name string) bool { _, ok := kinds[strings.ToLower(name)]; return ok }

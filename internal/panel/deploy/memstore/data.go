@@ -1,0 +1,309 @@
+package memstore
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// P2 tables, mirroring store/sqlite/data.go.
+type dataTables struct {
+	targets   map[string]*store.BackupTarget // org -> target
+	backups   map[string]*store.Backup
+	schedules map[string]*store.BackupSchedule // service -> schedule
+	links     map[[2]string]*store.ServiceLink // (database, service)
+	channels  map[string][]store.NotificationChannel
+	langs     map[string]string
+}
+
+// tables must be called with the lock held.
+func (s *Store) tables() *dataTables {
+	if s.data == nil {
+		s.data = &dataTables{
+			targets: map[string]*store.BackupTarget{}, backups: map[string]*store.Backup{},
+			schedules: map[string]*store.BackupSchedule{}, links: map[[2]string]*store.ServiceLink{},
+			channels: map[string][]store.NotificationChannel{}, langs: map[string]string{},
+		}
+	}
+	return s.data
+}
+
+// svc must be called with the lock held.
+func (o *orgStore) svc(id string) (*core.Service, error) {
+	if sv, ok := o.s.services[id]; ok && sv.OrgID == o.org {
+		return sv, nil
+	}
+	return nil, notFound("service", id)
+}
+
+func (o *orgStore) BackupTarget(ctx context.Context) (*store.BackupTarget, error) {
+	defer o.lock()()
+	if t, ok := o.s.tables().targets[o.org]; ok {
+		return cp(t), nil
+	}
+	return nil, notFound("backup target", o.org)
+}
+
+func (o *orgStore) PutBackupTarget(ctx context.Context, t *store.BackupTarget) error {
+	defer o.lock()()
+	if _, ok := o.s.orgs[o.org]; !ok {
+		return notFound("org", o.org)
+	}
+	if t.Endpoint == "" || t.Bucket == "" || len(t.SecretCipher) == 0 {
+		return fmt.Errorf("backup target: %w", core.ErrInvalid)
+	}
+	t.OrgID = o.org
+	if t.UpdatedAt.IsZero() {
+		t.UpdatedAt = time.Now().UTC()
+	}
+	o.s.tables().targets[o.org] = cp(t)
+	return nil
+}
+
+func (o *orgStore) DeleteBackupTarget(ctx context.Context) error {
+	defer o.lock()()
+	d := o.s.tables()
+	if _, ok := d.targets[o.org]; !ok {
+		return notFound("backup target", o.org)
+	}
+	delete(d.targets, o.org)
+	return nil
+}
+
+func (o *orgStore) CreateBackup(ctx context.Context, b *store.Backup) error {
+	defer o.lock()()
+	sv, err := o.svc(b.ServiceID)
+	if err != nil {
+		return err
+	}
+	if b.EnvironmentID != "" {
+		e, ok := o.s.envs[b.EnvironmentID]
+		if !ok || e.OrgID != o.org || e.ProjectID != sv.ProjectID {
+			return notFound("environment", b.EnvironmentID)
+		}
+	}
+	if b.ID == "" {
+		b.ID = ids.New("bak")
+	}
+	if b.At.IsZero() {
+		b.At = time.Now().UTC()
+	}
+	if b.Status == "" {
+		b.Status = store.BackupRunning
+	}
+	b.OrgID = o.org
+	o.s.tables().backups[b.ID] = cp(b)
+	return nil
+}
+
+func (o *orgStore) UpdateBackup(ctx context.Context, b *store.Backup) error {
+	defer o.lock()()
+	x, ok := o.s.tables().backups[b.ID]
+	if !ok || x.OrgID != o.org {
+		return notFound("backup", b.ID)
+	}
+	x.Status, x.ObjectKey, x.SizeBytes, x.Error, x.FinishedAt = b.Status, b.ObjectKey, b.SizeBytes, b.Error, b.FinishedAt
+	return nil
+}
+
+func (o *orgStore) Backup(ctx context.Context, id string) (*store.Backup, error) {
+	defer o.lock()()
+	if x, ok := o.s.tables().backups[id]; ok && x.OrgID == o.org {
+		return cp(x), nil
+	}
+	return nil, notFound("backup", id)
+}
+
+func (o *orgStore) Backups(ctx context.Context, serviceID string, limit int) ([]store.Backup, error) {
+	defer o.lock()()
+	var out []store.Backup
+	for _, b := range o.s.tables().backups {
+		if b.OrgID == o.org && b.ServiceID == serviceID {
+			out = append(out, *b)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].At.Equal(out[j].At) {
+			return out[i].At.After(out[j].At)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (o *orgStore) SetBackupSchedule(ctx context.Context, serviceID string, hour int) error {
+	defer o.lock()()
+	if hour < -1 || hour > 23 {
+		return fmt.Errorf("backup hour: %w", core.ErrInvalid)
+	}
+	if _, err := o.svc(serviceID); err != nil {
+		return err
+	}
+	o.s.tables().schedules[serviceID] = &store.BackupSchedule{OrgID: o.org, ServiceID: serviceID, Hour: hour}
+	return nil
+}
+
+func (o *orgStore) BackupScheduleOf(ctx context.Context, serviceID string) (*store.BackupSchedule, error) {
+	defer o.lock()()
+	if x, ok := o.s.tables().schedules[serviceID]; ok && x.OrgID == o.org {
+		if _, err := o.svc(serviceID); err == nil {
+			return cp(x), nil
+		}
+	}
+	return nil, notFound("backup schedule", serviceID)
+}
+
+func (y *system) BackupSchedules(ctx context.Context) ([]store.BackupSchedule, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []store.BackupSchedule
+	for id, x := range s.tables().schedules {
+		if sv, ok := s.services[id]; ok && sv.OrgID == x.OrgID && x.Hour >= 0 {
+			out = append(out, *x)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].OrgID+out[i].ServiceID < out[j].OrgID+out[j].ServiceID })
+	return out, nil
+}
+
+func (o *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) error {
+	defer o.lock()()
+	if l.DatabaseID == "" || l.ServiceID == "" || l.DatabaseID == l.ServiceID {
+		return fmt.Errorf("service link: %w", core.ErrInvalid)
+	}
+	db, err := o.svc(l.DatabaseID)
+	if err != nil {
+		return err
+	}
+	sv, err := o.svc(l.ServiceID)
+	if err != nil {
+		return err
+	}
+	if db.ProjectID != sv.ProjectID {
+		return notFound("service", l.ServiceID)
+	}
+	k := [2]string{l.DatabaseID, l.ServiceID}
+	d := o.s.tables()
+	if _, ok := d.links[k]; ok {
+		return nil
+	}
+	if l.CreatedAt.IsZero() {
+		l.CreatedAt = time.Now().UTC()
+	}
+	l.OrgID = o.org
+	d.links[k] = cp(l)
+	return nil
+}
+
+func (o *orgStore) ServiceLinks(ctx context.Context, databaseID string) ([]store.ServiceLink, error) {
+	defer o.lock()()
+	var out []store.ServiceLink
+	for k, l := range o.s.tables().links {
+		if l.OrgID != o.org || k[0] != databaseID {
+			continue
+		}
+		// Rows of deleted services disappear like the SQL cascade.
+		if _, err := o.svc(k[0]); err != nil {
+			continue
+		}
+		if _, err := o.svc(k[1]); err != nil {
+			continue
+		}
+		out = append(out, *l)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ServiceID < out[j].ServiceID })
+	return out, nil
+}
+
+func (o *orgStore) DeleteServiceLink(ctx context.Context, databaseID, serviceID string) error {
+	defer o.lock()()
+	k := [2]string{databaseID, serviceID}
+	d := o.s.tables()
+	if l, ok := d.links[k]; !ok || l.OrgID != o.org {
+		return notFound("service link", serviceID)
+	}
+	delete(d.links, k)
+	return nil
+}
+
+func (o *orgStore) NotificationChannels(ctx context.Context) ([]store.NotificationChannel, error) {
+	defer o.lock()()
+	src := o.s.tables().channels[o.org]
+	out := make([]store.NotificationChannel, len(src))
+	for i, c := range src {
+		c.Events = append([]string(nil), c.Events...)
+		out[i] = c
+	}
+	return out, nil
+}
+
+func (o *orgStore) ReplaceNotificationChannels(ctx context.Context, chans []store.NotificationChannel) error {
+	defer o.lock()()
+	if _, ok := o.s.orgs[o.org]; !ok {
+		return notFound("org", o.org)
+	}
+	d := o.s.tables()
+	for org, list := range d.channels {
+		if org == o.org {
+			continue
+		}
+		for _, c := range list {
+			for _, n := range chans {
+				if n.ID != "" && n.ID == c.ID {
+					return fmt.Errorf("notification channel: %w", core.ErrConflict)
+				}
+			}
+		}
+	}
+	out := make([]store.NotificationChannel, len(chans))
+	now := time.Now().UTC()
+	for i := range chans {
+		c := &chans[i]
+		if c.ID == "" {
+			c.ID = ids.New("ntf")
+		}
+		if c.CreatedAt.IsZero() {
+			c.CreatedAt = now
+		}
+		if c.UpdatedAt.IsZero() {
+			c.UpdatedAt = now
+		}
+		if c.Events == nil {
+			c.Events = []string{}
+		}
+		c.OrgID = o.org
+		out[i] = *c
+		out[i].Events = append([]string(nil), c.Events...)
+	}
+	d.channels[o.org] = out
+	return nil
+}
+
+func (o *orgStore) NotifyLanguage(ctx context.Context) (string, error) {
+	defer o.lock()()
+	if l, ok := o.s.tables().langs[o.org]; ok {
+		return l, nil
+	}
+	return "zh", nil
+}
+
+func (o *orgStore) SetNotifyLanguage(ctx context.Context, lang string) error {
+	defer o.lock()()
+	if lang != "zh" && lang != "en" {
+		return fmt.Errorf("language: %w", core.ErrInvalid)
+	}
+	if _, ok := o.s.orgs[o.org]; !ok {
+		return notFound("org", o.org)
+	}
+	o.s.tables().langs[o.org] = lang
+	return nil
+}

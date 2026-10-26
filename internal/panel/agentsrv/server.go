@@ -1,0 +1,681 @@
+package agentsrv
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Config configures the agent gRPC server.
+type Config struct {
+	// DataDir is the panel data dir; the CA lives in <DataDir>/ca.
+	DataDir string
+	// ServerNames are the SANs (DNS names or IPs) of the gRPC listener certificate. They must
+	// include the host part of AdvertiseAddr.
+	ServerNames []string
+	// PanelURL is the panel's public base URL, used in the install command (serves /install.sh).
+	PanelURL string
+	// AdvertiseAddr is host:port agents dial (the gRPC listener as seen from nodes).
+	AdvertiseAddr string
+	// HeartbeatTimeout marks a node offline when nothing arrives for this long (default 30 s).
+	HeartbeatTimeout time.Duration
+	// ReconnectGrace is how long an in-flight command waits for a dropped agent to come back
+	// (default 15 s).
+	ReconnectGrace time.Duration
+	// JoinTokenTTL is the lifetime of join tokens (default 24 h).
+	JoinTokenTTL time.Duration
+	Logger       *slog.Logger
+}
+
+// Server implements EnrollService, AgentService and core.NodeAdmin.
+type Server struct {
+	agentpb.UnimplementedEnrollServiceServer
+	agentpb.UnimplementedAgentServiceServer
+
+	cfg  Config
+	st   store.Store
+	ca   *CA
+	reg  *Registry
+	log  *slog.Logger
+	cert tls.Certificate
+	now  func() time.Time
+
+	removedMu sync.Mutex
+	removed   map[string]bool
+}
+
+var _ core.NodeAdmin = (*Server)(nil)
+
+// shellSafe guards values pasted into the install command shown to admins.
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9._:/\[\]-]+$`)
+
+// NewServer loads or creates the CA and the listener certificate.
+func NewServer(cfg Config, st store.Store) (*Server, error) {
+	if cfg.HeartbeatTimeout == 0 {
+		cfg.HeartbeatTimeout = 30 * time.Second
+	}
+	if cfg.ReconnectGrace == 0 {
+		cfg.ReconnectGrace = 15 * time.Second
+	}
+	if cfg.JoinTokenTTL == 0 {
+		cfg.JoinTokenTTL = 24 * time.Hour
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.DataDir == "" {
+		return nil, errors.New("agentsrv: DataDir is required")
+	}
+	for _, v := range []string{cfg.PanelURL, cfg.AdvertiseAddr} {
+		if v != "" && !shellSafe.MatchString(v) {
+			return nil, fmt.Errorf("agentsrv: %q contains characters not allowed in the install command", v)
+		}
+	}
+	if cfg.PanelURL != "" {
+		if u, err := url.Parse(cfg.PanelURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+			return nil, fmt.Errorf("agentsrv: PanelURL %q must be an http(s) URL", cfg.PanelURL)
+		}
+	}
+	sans := slices.Clone(cfg.ServerNames)
+	if host, _, err := net.SplitHostPort(cfg.AdvertiseAddr); err == nil && host != "" {
+		sans = append(sans, host)
+	}
+	if len(sans) == 0 {
+		sans = []string{"127.0.0.1", "localhost"}
+	}
+	ca, err := LoadOrCreateCA(filepath.Join(cfg.DataDir, "ca"))
+	if err != nil {
+		return nil, err
+	}
+	cert, err := ca.ServerCert(sans)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{cfg: cfg, st: st, ca: ca, log: cfg.Logger, cert: cert, now: time.Now, removed: map[string]bool{}}
+	s.reg = newRegistry(st, cfg.Logger, cfg.ReconnectGrace)
+	return s, nil
+}
+
+// CA returns the panel CA.
+func (s *Server) CA() *CA { return s.ca }
+
+// Fingerprint is the CA fingerprint agents pin (--ca-sha256).
+func (s *Server) Fingerprint() string { return s.ca.Fingerprint() }
+
+// Registry returns the connection registry (command sending, log streams, node usage).
+func (s *Server) Registry() *Registry { return s.reg }
+
+// SetHooks installs orchestrator callbacks. Call before Serve.
+func (s *Server) SetHooks(h Hooks) { s.reg.setHooks(h) }
+
+// Excluded reports whether a node is being removed (for the scheduler).
+func (s *Server) Excluded(nodeID string) bool {
+	s.removedMu.Lock()
+	defer s.removedMu.Unlock()
+	return s.removed[nodeID]
+}
+
+// TLSConfig is the listener config: client certificates are optional at the TLS layer (Enroll
+// has none) and enforced per RPC on AgentService.
+func (s *Server) TLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{s.cert},
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+		ClientCAs:    s.ca.Pool(),
+	}
+}
+
+// GRPCServer returns a gRPC server with TLS credentials and both services registered.
+func (s *Server) GRPCServer(opts ...grpc.ServerOption) *grpc.Server {
+	opts = append([]grpc.ServerOption{
+		grpc.Creds(credentials.NewTLS(s.TLSConfig())),
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
+		grpc.MaxRecvMsgSize(16 << 20),
+	}, opts...)
+	g := grpc.NewServer(opts...)
+	agentpb.RegisterEnrollServiceServer(g, s)
+	agentpb.RegisterAgentServiceServer(g, s)
+	return g
+}
+
+// Serve runs the gRPC server on lis and the metrics flusher until ctx ends.
+func (s *Server) Serve(ctx context.Context, lis net.Listener) error {
+	s.MarkAllOffline(ctx)
+	g := s.GRPCServer()
+	go s.Run(ctx)
+	go func() {
+		<-ctx.Done()
+		stopped := make(chan struct{})
+		go func() { g.GracefulStop(); close(stopped) }()
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			g.Stop()
+		}
+	}()
+	err := g.Serve(lis)
+	if errors.Is(err, grpc.ErrServerStopped) {
+		return nil
+	}
+	return err
+}
+
+// MarkAllOffline resets nodes a previous panel process left "online": no agent is connected to
+// this process yet. Serve calls it before accepting connections.
+func (s *Server) MarkAllOffline(ctx context.Context) {
+	nodes, err := s.st.System().ListNodes(ctx)
+	if err != nil {
+		s.log.Warn("reset node status", "err", err)
+		return
+	}
+	for _, n := range nodes {
+		if n.Status == core.NodeOnline && !s.reg.Connected(n.ID) {
+			_ = s.st.System().SetNodeStatus(ctx, n.ID, core.NodeOffline, n.LastSeen)
+		}
+	}
+}
+
+// Run flushes 1-minute metric points until ctx ends. Serve starts it; call it yourself only when
+// you run the grpc.Server from GRPCServer on your own.
+func (s *Server) Run(ctx context.Context) {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	prune := time.NewTicker(time.Hour)
+	defer prune.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.reg.metrics.flush(fctx, s.now(), true)
+			cancel()
+			return
+		case <-t.C:
+			if err := s.reg.metrics.flush(ctx, s.now(), false); err != nil {
+				s.log.Warn("flush metrics", "err", err)
+			}
+		case <-prune.C:
+			if err := s.st.System().PruneMetrics(ctx, s.now().Add(-7*24*time.Hour)); err != nil {
+				s.log.Warn("prune metrics", "err", err)
+			}
+		}
+	}
+}
+
+// ---------- EnrollService ----------
+
+// HashToken is how join tokens are stored.
+func HashToken(token string) []byte {
+	h := sha256.Sum256([]byte(token))
+	return h[:]
+}
+
+func (s *Server) Enroll(ctx context.Context, req *agentpb.EnrollRequest) (*agentpb.EnrollResponse, error) {
+	if req.GetJoinToken() == "" || len(req.GetCsrDer()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "join token and CSR are required")
+	}
+	// Validate the CSR before burning the token.
+	if csr, err := x509.ParseCertificateRequest(req.GetCsrDer()); err != nil || csr.CheckSignature() != nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid CSR")
+	}
+	tok, err := s.st.System().UseJoinToken(ctx, HashToken(req.GetJoinToken()), s.now())
+	if err != nil {
+		s.log.Warn("enrollment rejected", "reason", err)
+		return nil, status.Error(codes.PermissionDenied, "join token is invalid, expired or already used")
+	}
+	id := NewID("node_")
+	cert, err := s.ca.SignNode(req.GetCsrDer(), id)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	name := strings.TrimSpace(req.GetHostname())
+	if name == "" || len(name) > 128 {
+		name = id
+	}
+	now := s.now()
+	n := &core.Node{
+		ID: id, Name: name, Status: core.NodePending, Ingress: tok.Ingress, Worker: true,
+		CertSerial: SerialString(cert), LastSeen: now, CreatedAt: now,
+	}
+	if err := s.st.System().UpsertNode(ctx, n); err != nil {
+		return nil, status.Error(codes.Internal, "could not save node")
+	}
+	s.log.Info("node enrolled", "node", id, "name", name, "ingress", tok.Ingress)
+	return &agentpb.EnrollResponse{NodeId: id, CertDer: cert.Raw, CaDer: s.ca.Cert().Raw, Ingress: tok.Ingress}, nil
+}
+
+// ---------- AgentService ----------
+
+// authNode checks the mTLS client certificate: it must chain to the panel CA (done by TLS),
+// carry CN=node:<id> of a known node and be one of the node's current serials.
+func (s *Server) authNode(ctx context.Context) (*core.Node, *x509.Certificate, error) {
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return nil, nil, status.Error(codes.Unauthenticated, "no peer")
+	}
+	ti, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(ti.State.VerifiedChains) == 0 || len(ti.State.VerifiedChains[0]) == 0 {
+		return nil, nil, status.Error(codes.Unauthenticated, "client certificate required")
+	}
+	leaf := ti.State.VerifiedChains[0][0]
+	cn := leaf.Subject.CommonName
+	if !strings.HasPrefix(cn, nodeCNPrefix) {
+		return nil, nil, status.Error(codes.PermissionDenied, "certificate is not a node certificate")
+	}
+	id := strings.TrimPrefix(cn, nodeCNPrefix)
+	if s.Excluded(id) {
+		return nil, nil, status.Error(codes.PermissionDenied, "node was removed")
+	}
+	n, err := s.st.System().Node(ctx, id)
+	if err != nil {
+		return nil, nil, status.Error(codes.PermissionDenied, "unknown node")
+	}
+	if !slices.Contains(serials(n.CertSerial), SerialString(leaf)) {
+		return nil, nil, status.Error(codes.PermissionDenied, "certificate was revoked")
+	}
+	return n, leaf, nil
+}
+
+// CertSerial holds the current serial and, after a renewal, the previous one, so an agent that
+// lost the Renew response can still connect with its old certificate until it expires.
+func serials(v string) []string {
+	if v == "" {
+		return nil
+	}
+	return strings.Split(v, ",")
+}
+
+func (s *Server) Renew(ctx context.Context, req *agentpb.RenewRequest) (*agentpb.RenewResponse, error) {
+	n, leaf, err := s.authNode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := s.ca.SignNode(req.GetCsrDer(), n.ID)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	prev := n.CertSerial
+	n.CertSerial = SerialString(cert) + "," + SerialString(leaf)
+	// CAS on the serial: a node removed (row deleted, serial revoked) while this call was in
+	// flight must not come back with a fresh certificate.
+	if err := s.st.System().UpdateNodeIfSerial(ctx, n, prev); err != nil {
+		if errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrConflict) {
+			return nil, status.Error(codes.PermissionDenied, "node was removed or its certificate changed")
+		}
+		return nil, status.Error(codes.Internal, "could not save node")
+	}
+	return &agentpb.RenewResponse{CertDer: cert.Raw}, nil
+}
+
+func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+	n, _, err := s.authNode(ctx)
+	if err != nil {
+		return err
+	}
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	hello := first.GetHello()
+	if hello == nil {
+		return status.Error(codes.InvalidArgument, "the first message must be Hello")
+	}
+	if hello.GetNodeId() != "" && hello.GetNodeId() != n.ID {
+		return status.Error(codes.PermissionDenied, "Hello node id does not match the certificate")
+	}
+	now := s.now()
+	n.Status = core.NodeOnline
+	n.LastSeen = now
+	n.Version = hello.GetVersion()
+	n.Runsc = hello.GetRunsc()
+	n.BackendIP = hello.GetBackendIp()
+	n.PublicIP = hello.GetPublicIp()
+	n.CPUMilli = int(hello.GetCpuMilli())
+	n.MemoryMB = int(hello.GetMemoryMb())
+	n.MeshRelayed = hello.GetMeshRelayed()
+	n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts = hello.GetExternalAllowlist(), hello.GetExternalAllowlistError(), int(hello.GetExternalPorts())
+	n.EdgeProxy, n.EdgePort = hello.GetEdge().GetRunning(), int(hello.GetEdge().GetPort())
+	n.Warnings = append(NodeWarnings(n.MeshRelayed, n.Runsc, hello.GetIsolation(), hello.GetIsolationError()),
+		ExternalWarnings(n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts)...)
+	n.Warnings = append(n.Warnings, EdgeWarnings(n.Ingress, hello.GetEdge())...)
+	if err := s.st.System().UpdateNodeIfSerial(ctx, n, n.CertSerial); err != nil {
+		if errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrConflict) {
+			return status.Error(codes.PermissionDenied, "node was removed or its certificate changed")
+		}
+		return status.Error(codes.Internal, "could not save node")
+	}
+
+	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel}
+	s.reg.register(c)
+	s.log.Info("node connected", "node", n.ID, "version", n.Version, "ingress", n.Ingress)
+	hooks := s.reg.getHooks()
+	if hooks.OnHello != nil {
+		node := *n
+		go hooks.OnHello(ctx, node, hello)
+	}
+
+	var lastMu sync.Mutex
+	last := now
+	ms := &meshSeen{ip: n.BackendIP, relayed: n.MeshRelayed, iso: hello.GetIsolation(), isoErr: hello.GetIsolationError(), pub: n.PublicIP,
+		ext: n.ExternalAllowlist, extErr: n.ExternalAllowlistError, extPorts: n.ExternalPorts,
+		edge: hello.GetEdge()}
+	recvErr := make(chan error, 1)
+	go func() {
+		for {
+			m, err := stream.Recv()
+			if err != nil {
+				recvErr <- err
+				return
+			}
+			lastMu.Lock()
+			last = s.now()
+			lastMu.Unlock()
+			s.handle(ctx, n.ID, m, hooks, ms)
+		}
+	}()
+
+	tick := time.NewTicker(min(5*time.Second, s.cfg.HeartbeatTimeout/3))
+	defer tick.Stop()
+	var result error
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			result = status.Error(codes.Canceled, "connection replaced or closed")
+			break loop
+		case err := <-recvErr:
+			result = err
+			break loop
+		case <-tick.C:
+			lastMu.Lock()
+			idle := s.now().Sub(last)
+			lastMu.Unlock()
+			if idle > s.cfg.HeartbeatTimeout {
+				s.log.Warn("node missed heartbeats; disconnecting", "node", n.ID, "idle", idle.Round(time.Second))
+				result = status.Error(codes.DeadlineExceeded, "missed heartbeats")
+				break loop
+			}
+		}
+	}
+	cancel()
+	current := s.reg.unregister(c)
+	close(c.done)
+	if current {
+		sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := s.st.System().SetNodeStatus(sctx, n.ID, core.NodeOffline, s.now()); err != nil {
+			s.log.Warn("mark node offline", "node", n.ID, "err", err)
+		}
+		scancel()
+		if hooks.OnDisconnect != nil {
+			go hooks.OnDisconnect(n.ID)
+		}
+		s.log.Info("node disconnected", "node", n.ID)
+	}
+	if errors.Is(result, context.Canceled) {
+		return nil
+	}
+	return result
+}
+
+// meshSeen is the node's mesh and isolation state as last stored, per connection (P1).
+type meshSeen struct {
+	ip      string
+	relayed bool
+	iso     bool
+	isoErr  string
+	// database external access allowlists
+	ext      bool
+	extErr   string
+	extPorts int
+	// public IP (empty heartbeats, e.g. older agents, never clear it)
+	pub string
+	// edge proxy (ingress nodes); nil: never reported (older agent)
+	edge *agentpb.EdgeStatus
+}
+
+// Node warnings, shown with the node (GET /nodes). Each names the fix.
+const (
+	WarnRelayed     = "Mesh traffic is relayed through DERP (direct UDP between nodes is blocked): it works, with extra latency through the control node. Open UDP 41641 between nodes."
+	WarnNoRunsc     = "gVisor (runsc) is not installed: user containers run with the default runc runtime."
+	WarnNoIsolation = "Container network isolation is not enforced: containers on this node can reach mesh and host addresses."
+	WarnNoExternal  = "Database external access IP allowlists are not enforced: the databases published on this node accept connections from every address."
+)
+
+// ExternalWarnings is the external-access warning of a node, only when it publishes external
+// ports (a node without any has nothing to filter).
+func ExternalWarnings(enforced bool, why string, ports int) []string {
+	if enforced || ports == 0 {
+		return nil
+	}
+	msg := WarnNoExternal
+	if why != "" {
+		msg += " Reason: " + why
+	}
+	return []string{msg}
+}
+
+// WarnNoEdge: an ingress node whose edge proxy is not listening.
+const WarnNoEdge = "The edge proxy (preview protection and toolbar) is not running on this ingress node: protected hostnames answer 503 here and toolbars are not injected. Start the agent with a free --edge address (not --edge off)."
+
+// EdgeWarnings is the warning of an ingress node without a running edge proxy.
+func EdgeWarnings(ingress bool, st *agentpb.EdgeStatus) []string {
+	if !ingress || st.GetRunning() {
+		return nil
+	}
+	msg := WarnNoEdge
+	if why := st.GetError(); why != "" {
+		msg += " Reason: " + why
+	} else if st == nil {
+		msg += " The agent did not report it (older agent?)."
+	}
+	return []string{msg}
+}
+
+// NodeWarnings lists what is wrong with a node, from its latest Hello or Heartbeat.
+func NodeWarnings(relayed, runsc, isolation bool, isolationErr string) []string {
+	w := []string{}
+	if !isolation {
+		msg := WarnNoIsolation
+		if isolationErr != "" {
+			msg += " Reason: " + isolationErr
+		} else {
+			msg += " The agent did not report it (older agent?)."
+		}
+		w = append(w, msg)
+	}
+	if relayed {
+		w = append(w, WarnRelayed)
+	}
+	if !runsc {
+		w = append(w, WarnNoRunsc)
+	}
+	return w
+}
+
+// recordMesh stores a heartbeat's mesh IP as the node's backend IP and its DERP-only flag, and
+// the isolation state, when they changed. A relayed node works but adds latency through the
+// control node; it is flagged (Node.MeshRelayed, Node.Warnings) and logged.
+func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Heartbeat, hooks Hooks, ms *meshSeen) {
+	ip := hb.GetMeshIp()
+	meshChanged := ip != "" && (ip != ms.ip || hb.GetMeshRelayed() != ms.relayed)
+	isoChanged := hb.GetIsolation() != ms.iso || hb.GetIsolationError() != ms.isoErr
+	extChanged := hb.GetExternalAllowlist() != ms.ext || hb.GetExternalAllowlistError() != ms.extErr || int(hb.GetExternalPorts()) != ms.extPorts
+	pub := hb.GetPublicIp()
+	pubChanged := pub != "" && pub != ms.pub
+	// Heartbeats without the field (older agents) never change the Hello's edge state.
+	edgeChanged := hb.GetEdge() != nil && !proto.Equal(hb.GetEdge(), ms.edge)
+	if !meshChanged && !isoChanged && !extChanged && !pubChanged && !edgeChanged {
+		return
+	}
+	n, err := s.st.System().Node(ctx, nodeID)
+	if err != nil {
+		return
+	}
+	if meshChanged {
+		n.BackendIP, n.MeshRelayed = ip, hb.GetMeshRelayed()
+	}
+	if pubChanged {
+		n.PublicIP = pub
+	}
+	n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts = hb.GetExternalAllowlist(), hb.GetExternalAllowlistError(), int(hb.GetExternalPorts())
+	edgeSt := ms.edge
+	if hb.GetEdge() != nil {
+		edgeSt = hb.GetEdge()
+	}
+	n.EdgeProxy, n.EdgePort = edgeSt.GetRunning(), int(edgeSt.GetPort())
+	// The degraded-ingress warning is the route refresher's, not the agent's: keep it. (A
+	// Hello drops it: a reconnect restarts the refresher's degraded accounting.)
+	degraded := slices.Contains(n.Warnings, routing.WarnRoutesUnconfirmed)
+	n.Warnings = append(NodeWarnings(n.MeshRelayed, n.Runsc, hb.GetIsolation(), hb.GetIsolationError()),
+		ExternalWarnings(n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts)...)
+	n.Warnings = append(n.Warnings, EdgeWarnings(n.Ingress, edgeSt)...)
+	if degraded {
+		n.Warnings = append(n.Warnings, routing.WarnRoutesUnconfirmed)
+	}
+	if err := s.st.System().UpdateNodeIfSerial(ctx, n, n.CertSerial); err != nil {
+		s.log.Warn("update node mesh state", "node", nodeID, "err", err)
+		return
+	}
+	if edgeChanged {
+		if !edgeSt.GetRunning() {
+			s.log.Warn("ingress node's edge proxy is not running; its protected hostnames fail closed", "node", nodeID, "reason", edgeSt.GetError())
+		}
+		ms.edge = edgeSt
+		if hooks.OnEdgeChanged != nil {
+			go hooks.OnEdgeChanged(nodeID)
+		}
+	}
+	if extChanged && !n.ExternalAllowlist && n.ExternalPorts > 0 {
+		s.log.Warn("node does not enforce database external access allowlists", "node", nodeID, "reason", n.ExternalAllowlistError)
+	}
+	ms.ext, ms.extErr, ms.extPorts = n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts
+	if pubChanged {
+		s.log.Info("node public IP changed", "node", nodeID, "public_ip", pub)
+		ms.pub = pub
+	}
+	if isoChanged && !hb.GetIsolation() {
+		s.log.Warn("node does not enforce container network isolation", "node", nodeID, "reason", hb.GetIsolationError())
+	}
+	ms.iso, ms.isoErr = hb.GetIsolation(), hb.GetIsolationError()
+	if !meshChanged {
+		return
+	}
+	if n.MeshRelayed && !ms.relayed {
+		s.log.Warn("node reaches the mesh only through DERP (UDP blocked?); traffic is relayed by the control node", "node", nodeID)
+	}
+	ms.ip, ms.relayed = ip, n.MeshRelayed
+	if hooks.OnNodeChanged != nil {
+		go hooks.OnNodeChanged(nodeID)
+	}
+}
+
+func (s *Server) handle(ctx context.Context, nodeID string, m *agentpb.AgentMessage, hooks Hooks, ms *meshSeen) {
+	switch x := m.GetMsg().(type) {
+	case *agentpb.AgentMessage_Result:
+		s.reg.deliverResult(x.Result)
+	case *agentpb.AgentMessage_Log:
+		s.reg.deliverLog(nodeID, x.Log)
+	case *agentpb.AgentMessage_ExecOutput:
+		s.reg.deliverExec(nodeID, x.ExecOutput)
+	case *agentpb.AgentMessage_Heartbeat:
+		s.reg.recordHeartbeat(ctx, nodeID, x.Heartbeat)
+		s.recordMesh(ctx, nodeID, x.Heartbeat, hooks, ms)
+		if err := s.st.System().SetNodeStatus(ctx, nodeID, core.NodeOnline, s.now()); err != nil && ctx.Err() == nil {
+			s.log.Warn("update node status", "node", nodeID, "err", err)
+		}
+	case *agentpb.AgentMessage_Event:
+		if hooks.OnEvent != nil {
+			go hooks.OnEvent(nodeID, x.Event)
+		}
+	case *agentpb.AgentMessage_Hello:
+		s.log.Warn("ignoring a second Hello", "node", nodeID)
+	}
+}
+
+// ---------- core.NodeAdmin ----------
+
+// CreateJoinToken stores a one-time token (hash only) and returns it with the install command.
+func (s *Server) CreateJoinToken(ctx context.Context, ingress bool, createdBy string) (string, string, time.Time, error) {
+	token := NewID("bjt_") + strings.ToLower(NewID(""))
+	exp := s.now().Add(s.cfg.JoinTokenTTL)
+	t := &core.JoinToken{ID: NewID("jtk_"), TokenHash: HashToken(token), Ingress: ingress, ExpiresAt: exp, CreatedBy: createdBy}
+	if err := s.st.System().CreateJoinToken(ctx, t); err != nil {
+		return "", "", time.Time{}, fmt.Errorf("create join token: %w", err)
+	}
+	return token, s.InstallCommand(token, ingress), exp, nil
+}
+
+// InstallCommand is the one-liner shown to the admin. Every interpolated value is checked
+// against shellSafe (config at startup, the token by construction). The install script
+// (internal/panel/install) also starts Traefik when --ingress is given.
+func (s *Server) InstallCommand(token string, ingress bool) string {
+	panelURL := strings.TrimRight(s.cfg.PanelURL, "/")
+	cmd := fmt.Sprintf("curl -fsSL %s/install.sh | sh -s -- --panel %s --token %s --ca-sha256 %s",
+		panelURL, s.cfg.AdvertiseAddr, token, s.Fingerprint())
+	if ingress {
+		cmd += " --ingress"
+	}
+	return cmd
+}
+
+// RemoveNode revokes the node's certificate, ends its stream and hands its instances to the
+// orchestrator (OnNodeRemoved). The node row is deleted when the store supports it, otherwise
+// it stays as an offline, revoked, non-schedulable record.
+func (s *Server) RemoveNode(ctx context.Context, nodeID string) error {
+	n, err := s.st.System().Node(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	s.removedMu.Lock()
+	s.removed[nodeID] = true
+	s.removedMu.Unlock()
+	hooks := s.reg.getHooks()
+	if hooks.OnNodeRemoved != nil {
+		hooks.OnNodeRemoved(ctx, nodeID)
+	}
+	n.CertSerial = ""
+	n.Status = core.NodeOffline
+	n.Worker = false
+	n.Ingress = false
+	if err := s.st.System().UpsertNode(ctx, n); err != nil {
+		return fmt.Errorf("revoke node: %w", err)
+	}
+	s.reg.Disconnect(nodeID)
+	if d, ok := s.st.System().(interface {
+		DeleteNode(ctx context.Context, id string) error
+	}); ok {
+		if err := d.DeleteNode(ctx, nodeID); err != nil {
+			return fmt.Errorf("delete node: %w", err)
+		}
+	}
+	s.log.Info("node removed", "node", nodeID)
+	return nil
+}

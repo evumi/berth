@@ -1,0 +1,238 @@
+import * as React from 'react'
+import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
+import { useMutation, useQueries, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
+import { ChevronDown, FolderKanban, FolderPlus, GitPullRequest, Search, Server, UserPlus } from 'lucide-react'
+import { api } from '@/lib/api'
+import { q, qk, serviceStatusFor } from '@/lib/queries'
+import type { DeployStatus, Project, ServiceWithStatus } from '@/lib/types'
+import { useLang, useT, errorText, relTime } from '@/i18n'
+import { can, useMe, useOrgRole } from '@/components/shell'
+import { pageDefaults } from '@/components/route-defaults'
+import { Dot, PageHeader, statusTone } from '@/components/common'
+import { SourceIcon, sourceLabel } from '@/components/source'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent } from '@/components/ui/dialog'
+import { Field, IconInput, Input } from '@/components/ui/input'
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/menu'
+import { EmptyState, Skeleton } from '@/components/ui/feedback'
+import { Tile } from '@/components/ui/card'
+
+export const Route = createFileRoute('/o/$org/')({
+  loader: ({ context, params }) => context.queryClient.ensureQueryData(q.projects(params.org)),
+  ...pageDefaults,
+  component: ProjectsPage,
+})
+
+function ProjectsPage() {
+  const t = useT()
+  const { org } = Route.useParams()
+  const role = useOrgRole(org)
+  const me = useMe()
+  const navigate = useNavigate()
+  const { data } = useSuspenseQuery(q.projects(org))
+  const [open, setOpen] = React.useState(false)
+  const [filter, setFilter] = React.useState('')
+  const needle = filter.trim().toLowerCase()
+  const shown = needle ? data.items.filter((p) => p.name.toLowerCase().includes(needle)) : data.items
+  const canWrite = can(role, 'member')
+  const newBtn = canWrite && (
+    <Button variant="primary" onClick={() => setOpen(true)}>
+      <FolderPlus />
+      {t.projects.new}
+    </Button>
+  )
+  const addNew = canWrite && (
+    <Menu>
+      <MenuTrigger asChild>
+        <Button variant="primary" className="pr-3">
+          {t.nav.addNew}
+          <ChevronDown />
+        </Button>
+      </MenuTrigger>
+      <MenuContent align="end" className="w-56">
+        <MenuItem onSelect={() => setOpen(true)}>
+          <FolderPlus />
+          {t.projects.new}
+        </MenuItem>
+        {(role === 'owner' || me.platform_admin) && <MenuSeparator />}
+        {role === 'owner' && (
+          <MenuItem onSelect={() => navigate({ to: '/o/$org/members', params: { org } })}>
+            <UserPlus />
+            {t.members.add}
+          </MenuItem>
+        )}
+        {me.platform_admin && (
+          <MenuItem onSelect={() => navigate({ to: '/o/$org/nodes', params: { org } })}>
+            <Server />
+            {t.nodes.add}
+          </MenuItem>
+        )}
+      </MenuContent>
+    </Menu>
+  )
+  return (
+    <>
+      <PageHeader title={t.projects.title} description={t.projects.subtitle} actions={data.items.length > 0 && addNew} />
+      {data.items.length === 0 ? (
+        <EmptyState
+          className="rounded-lg border border-dashed border-border bg-surface-medium"
+          icon={FolderKanban}
+          title={t.projects.emptyTitle}
+          body={t.projects.emptyBody}
+          action={newBtn}
+        />
+      ) : (
+        <div className="flex flex-col gap-4">
+          {data.items.length > 3 && (
+            <IconInput
+              icon={<Search />}
+              inputSize="lg"
+              placeholder={t.projects.search}
+              aria-label={t.projects.search}
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              wrapperClassName="w-full sm:max-w-sm"
+              className="bg-surface"
+            />
+          )}
+          {shown.length === 0 ? (
+            <EmptyState className="rounded-lg border border-dashed border-border" icon={Search} title={t.projects.noMatch} />
+          ) : (
+            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+              {shown.map((p) => (
+                <ProjectCard key={p.id} org={org} project={p} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      <CreateProjectDialog org={org} open={open} onOpenChange={setOpen} />
+    </>
+  )
+}
+
+// Worst first: what the card's dot shows for the project as a whole.
+const rank: Record<ReturnType<typeof statusTone>, number> = { danger: 4, warn: 3, progress: 2, ok: 1, neutral: 0 }
+
+function mainService(items: ServiceWithStatus[]): ServiceWithStatus | undefined {
+  return items.find((s) => s.source.type !== 'database' && s.public) ?? items.find((s) => s.source.type !== 'database') ?? items[0]
+}
+
+function ProjectCard({ org, project }: { org: string; project: Project }) {
+  const t = useT()
+  const lang = useLang()
+  const [services, envs] = useQueries({ queries: [q.services(org, project.id), q.environments(org, project.id)] })
+  const prod = envs.data?.items.find((e) => e.kind === 'production')
+  const previews = envs.data?.items.filter((e) => e.kind === 'preview' && e.status !== 'deleted').length ?? 0
+  const items = services.data?.items ?? []
+  const st = items.map((s) => (prod ? serviceStatusFor(s, prod.id) : undefined))
+  const statuses: (DeployStatus | 'none')[] = st.map((x) => x?.status ?? 'none')
+  const worst = statuses.reduce<DeployStatus | 'none'>((w, s) => (rank[statusTone(s)] > rank[statusTone(w)] ? s : w), 'none')
+  const last = st.map((x) => x?.updated_at).filter((x): x is string => !!x && !!statuses.length).sort().at(-1)
+  const main = mainService(items)
+  const domain = st.find((x) => x?.url)?.url
+  const loading = services.isPending || envs.isPending
+  return (
+    <Link
+      to="/o/$org/projects/$project"
+      params={{ org, project: project.id }}
+      className="group relative flex min-h-[172px] flex-col rounded-lg border border-border-light bg-surface-medium p-4 shadow-xs transition-[border-color,box-shadow] duration-100 hover:border-border hover:shadow-card"
+    >
+      <div className="flex items-start gap-3">
+        {main ? (
+          <SourceIcon service={main} className="size-10 rounded-[12px] bg-surface" />
+        ) : (
+          <Tile sm className="size-10 rounded-[12px] text-base font-medium text-title">
+            {project.name.slice(0, 1).toUpperCase()}
+          </Tile>
+        )}
+        <div className="min-w-0 flex-1">
+          <h3 className="truncate text-md font-medium text-title">{project.name}</h3>
+          {loading ? (
+            <Skeleton className="mt-1.5 h-3 w-32" />
+          ) : domain ? (
+            <p className="truncate font-mono text-xs text-description">{domain.replace(/^https?:\/\//, '')}</p>
+          ) : (
+            <p className="truncate font-desc text-xs text-description">{t.projects.services(items.length)}</p>
+          )}
+        </div>
+      </div>
+      {loading ? (
+        <Skeleton className="mt-5 h-5 w-40" />
+      ) : main ? (
+        <div className="mt-5 inline-flex min-w-0 max-w-full items-center gap-1.5 self-start rounded-full border border-border-light bg-fill-weak px-2.5 py-1 font-mono text-xs text-subtitle">
+          <span className="truncate">{sourceLabel(main.source)}</span>
+          {main.source.type === 'git' && main.source.branch && <span className="shrink-0 text-description">· {main.source.branch}</span>}
+        </div>
+      ) : (
+        <p className="mt-5 font-desc text-sm text-description">{t.project.emptyTitle}</p>
+      )}
+      <div className="mt-auto flex min-w-0 items-center gap-2 pt-5 font-desc text-sm text-description">
+        {items.length > 0 && <Dot tone={statusTone(worst)} pulse={statusTone(worst) === 'progress'} className="size-2" />}
+        <span className="min-w-0 truncate">
+          {items.length === 0 ? t.projects.createdAt(relTime(lang, project.created_at)) : last ? t.projects.deployedAt(relTime(lang, last)) : t.projects.noDeploys}
+        </span>
+        <span className="ml-auto flex shrink-0 items-center gap-3">
+          {project.previews_enabled && (
+            <span className="inline-flex items-center gap-1">
+              <GitPullRequest className="size-3.5" />
+              <span className="tabular-nums">{previews}</span>
+              <span className="sr-only">{t.projects.previews(previews)}</span>
+            </span>
+          )}
+        </span>
+      </div>
+    </Link>
+  )
+}
+
+function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: boolean; onOpenChange: (v: boolean) => void }) {
+  const t = useT()
+  const qc = useQueryClient()
+  const navigate = useNavigate()
+  const [name, setName] = React.useState('')
+  const m = useMutation({
+    mutationFn: () => api.createProject(org, name.trim()),
+    onSuccess: (res) => {
+      void qc.invalidateQueries({ queryKey: qk.projects(org) })
+      qc.setQueryData(qk.project(org, res.project.id), res.project)
+      onOpenChange(false)
+      setName('')
+      navigate({ to: '/o/$org/projects/$project', params: { org, project: res.project.id } })
+    },
+  })
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        title={t.projects.createTitle}
+        description={t.projects.createHint}
+        footer={
+          <>
+            <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
+            <Button variant="primary" type="submit" form="new-project" loading={m.isPending} disabled={!name.trim()}>
+              {t.common.create}
+            </Button>
+          </>
+        }
+      >
+        <form
+          id="new-project"
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (name.trim()) m.mutate()
+          }}
+        >
+          <Field label={t.projects.name} htmlFor="project-name" error={m.error ? errorText(t, m.error) : undefined}>
+            <Input
+              id="project-name"
+              autoFocus
+              placeholder={t.projects.namePlaceholder}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </Field>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}

@@ -1,0 +1,475 @@
+package deploy
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"sort"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+const restartMsg = "The panel restarted while this deployment was in progress. Its new instances were removed and the previous version keeps serving."
+
+// recover fails deployments a previous panel process left in progress, puts the routes they
+// were changing back, and removes their containers: at once when the node is connected (its
+// Hello may have been handled before recover ran), else when it reconnects. A row is marked
+// stopped or failed only once its container is; until then it stays draining, so no stateful
+// copy starts next to it.
+func (o *Orchestrator) recover(ctx context.Context) {
+	for _, e := range o.journal.entries() {
+		o.recoverOne(ctx, e)
+		if o.keeps(e.DeploymentID) {
+			continue // removed once its kept instances are stopped
+		}
+		if err := o.journal.remove(e.DeploymentID); err != nil {
+			o.log.Warn("deploy journal", "err", err)
+		}
+	}
+	// Deployments the journal does not know about (e.g. the journal file was lost), when the
+	// store can list them.
+	if lister, ok := o.store.System().(interface {
+		ActiveDeployments(ctx context.Context) ([][2]string, error)
+	}); ok {
+		pairs, err := lister.ActiveDeployments(ctx)
+		if err != nil {
+			o.log.Warn("list active deployments", "err", err)
+		}
+		for _, p := range pairs {
+			o.recoverOne(ctx, journalEntry{OrgID: p[0], DeploymentID: p[1]})
+		}
+	}
+}
+
+func (o *Orchestrator) recoverOne(ctx context.Context, e journalEntry) {
+	os := o.store.Org(e.OrgID)
+	d, err := os.Deployment(ctx, e.DeploymentID)
+	if err != nil {
+		return
+	}
+	news, _ := os.Instances(ctx, d.ID)
+	switch d.Status {
+	case core.DeployLive, core.DeploySuperseded:
+		// The switch happened; only the drain of the old instances was interrupted.
+		o.finishInterruptedDrain(ctx, os, d, e)
+		return
+	case core.DeployQueued:
+		return // never started; the queue picks it up again
+	}
+	stoppedOld := map[string]bool{}
+	for _, id := range e.Stopped {
+		stoppedOld[id] = true
+	}
+	svc, _ := os.Service(ctx, d.ServiceID)
+	grace := 10
+	if svc != nil && svc.StopGrace > 0 {
+		grace = svc.StopGrace
+	}
+	// Old instances the run had journaled as stopped: the crash may have come before the stop
+	// reached the agent. They were out of the routes; finish the stop.
+	if len(e.Stopped) > 0 {
+		cur, _ := os.ServiceInstances(ctx, d.ServiceID, d.EnvironmentID)
+		for _, i := range cur {
+			if stoppedOld[i.ID] && i.DeploymentID != d.ID {
+				o.stopInstance(ctx, os, i, grace, core.InstanceStopped)
+			}
+		}
+	}
+	if e.RoutesTouched && len(e.Old) > 0 {
+		cur, _ := os.ServiceInstances(ctx, d.ServiceID, d.EnvironmentID)
+		byID := map[string]core.Instance{}
+		for _, i := range cur {
+			byID[i.ID] = i
+		}
+		for _, old := range e.Old {
+			i, ok := byID[old.ID]
+			if !ok || stoppedOld[old.ID] || i.State == core.InstanceStopped || i.State == core.InstanceFailed {
+				continue
+			}
+			_ = os.UpdateInstanceRouting(ctx, i.ID, i.State, old.State, old.Weight)
+		}
+	}
+	// What else serves the service in this environment once the old routing is back.
+	oldServing := 0
+	if cur, err := os.ServiceInstances(ctx, d.ServiceID, d.EnvironmentID); err == nil {
+		for _, i := range cur {
+			if i.DeploymentID != d.ID && i.State == core.InstanceHealthy && i.Weight > 0 {
+				oldServing++
+			}
+		}
+	}
+	// New instances that had already taken over traffic (finished rolling batches, or a
+	// recreate past the stop of the old version) stay routed while they pass a health check:
+	// removing them could leave nothing serving. If nothing else serves, any routed new
+	// instance that is healthy stays (never zero routed while a healthy instance exists).
+	serving := map[string]bool{}
+	for _, id := range e.Serving {
+		serving[id] = true
+	}
+	keep := map[string]bool{}
+	routed := func(i core.Instance) bool { return i.State == core.InstanceHealthy && i.Weight > 0 }
+	for _, i := range news {
+		if serving[i.ID] && routed(i) && o.stillHealthy(ctx, svc, i) {
+			keep[i.ID] = true
+		}
+	}
+	if len(keep) == 0 && oldServing == 0 && d.Status != core.DeployCancelled {
+		for _, i := range news {
+			if routed(i) && o.stillHealthy(ctx, svc, i) {
+				keep[i.ID] = true
+			}
+		}
+	}
+	state := core.InstanceFailed
+	if d.Status == core.DeployCancelled {
+		state = core.InstanceStopped
+	}
+	for _, i := range news {
+		if keep[i.ID] || i.State == core.InstanceStopped || i.State == core.InstanceFailed {
+			continue
+		}
+		o.stopInstance(ctx, os, i, grace, state)
+	}
+	msg := restartMsg
+	switch {
+	case len(keep) > 0:
+		msg = fmt.Sprintf("The panel restarted while this deployment was in progress. %d new instance(s) that were already serving passed a health check and keep serving; the other new instances were removed. Partially rolled out: %d new, %d old serving.",
+			len(keep), len(keep), oldServing)
+	case oldServing == 0 && (len(e.Old) > 0 || len(e.Stopped) > 0):
+		msg = "The panel restarted while this deployment was in progress. Its new instances were removed, and the previous version had already been stopped, so nothing serves until a deployment succeeds."
+	}
+	if !d.Status.Terminal() {
+		if err := os.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployFailed, msg, o.cfg.Now()); err == nil {
+			o.event(ctx, os, d.ID, core.DeployFailed, msg)
+		}
+	}
+	o.log.Info("recovered interrupted deployment", "deployment", d.ID, "was", d.Status, "kept_serving", len(keep), "old_serving", oldServing)
+}
+
+// stillHealthy health-checks an instance once at recovery. A node that cannot be reached (its
+// agent is likely still reconnecting to the restarted panel) does not count as unhealthy: the
+// instance was serving, and node failover handles a node that stays away.
+func (o *Orchestrator) stillHealthy(ctx context.Context, svc *core.Service, i core.Instance) bool {
+	if svc == nil || svc.Port == 0 || i.BackendAddr == "" {
+		return true
+	}
+	h := svc.Health
+	timeout := max(h.TimeoutSeconds, 1)
+	start := max(3*timeout, 10)
+	cctx, cancel := context.WithTimeout(ctx, time.Duration(start+10)*time.Second)
+	defer cancel()
+	probe, pwEnv := databases.HealthProbe(svc)
+	res, err := o.agents.Send(cctx, i.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: &agentpb.CheckHealth{
+		BackendAddr: i.BackendAddr, Path: h.Path, IntervalSeconds: 1, TimeoutSeconds: int32(timeout),
+		HealthyThreshold: 1, StartTimeoutSeconds: int32(start), ContainerId: i.ContainerID,
+		Probe: probe, ProbePasswordEnv: pwEnv,
+	}}})
+	if err != nil {
+		o.log.Warn("recovery: could not health-check a serving instance; keeping it", "instance", i.ID, "node", i.NodeID, "err", err)
+		return true
+	}
+	if !res.GetOk() {
+		return false
+	}
+	if hr := res.GetHealth(); hr != nil && !hr.GetHealthy() {
+		return false
+	}
+	return true
+}
+
+// finishInterruptedDrain hands the old instances a crash left draining to the kept set: they
+// are stopped once every connected ingress confirms routes without them (right after the
+// startup route push, usually).
+func (o *Orchestrator) finishInterruptedDrain(ctx context.Context, os store.OrgStore, d *core.Deployment, e journalEntry) {
+	if len(e.Old) == 0 {
+		return
+	}
+	cur, _ := os.ServiceInstances(ctx, d.ServiceID, d.EnvironmentID)
+	want := map[string]bool{}
+	for _, x := range e.Old {
+		want[x.ID] = true
+	}
+	grace := 10
+	if svc, err := os.Service(ctx, d.ServiceID); err == nil && svc.StopGrace > 0 {
+		grace = svc.StopGrace
+	}
+	var keep []core.Instance
+	for _, i := range cur {
+		if want[i.ID] && i.State == core.InstanceDraining {
+			keep = append(keep, i)
+		}
+	}
+	if len(keep) > 0 {
+		o.keep(e.OrgID, d.ID, keep, grace)
+	}
+}
+
+// stopInstance takes an instance out of the routes and stops its container now (queued for
+// the node's reconnect when that fails). The row gets `to` only once the container is stopped;
+// until then it stays draining with weight 0, which keeps a stateful service from starting a
+// second copy and lets the next sweep try again.
+func (o *Orchestrator) stopInstance(ctx context.Context, os store.OrgStore, i core.Instance, grace int, to core.InstanceState) {
+	if i.State != core.InstanceDraining || i.Weight != 0 {
+		if err := os.UpdateInstanceRouting(ctx, i.ID, i.State, core.InstanceDraining, 0); err != nil {
+			return // changed meanwhile (someone else stops it)
+		}
+	}
+	if err := o.removeInstance(i, grace, to); err != nil {
+		o.log.Warn("instance left draining: its container could not be stopped yet", "instance", i.ID, "node", i.NodeID, "err", err)
+		return
+	}
+	_ = os.UpdateInstanceRouting(ctx, i.ID, core.InstanceDraining, to, 0)
+}
+
+// OnHello reconciles a node that (re)connected: live instances whose port changed get the new
+// address and ingress nodes receive the current routes first, then queued removals run,
+// containers the panel no longer knows are removed, and leftovers of finished deployments on
+// the node are stopped. Routes go first so an ingress node never routes to a container that
+// is removed while it still has the routes of before its disconnect. Wire it as
+// agentsrv.Hooks.OnHello.
+func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agentpb.Hello) {
+	defer o.Kick() // deployments may be waiting for a node
+	o.cancelFailover(node.ID)
+	changed := false
+	var untracked []string // container ids
+	if len(hello.GetContainers()) > 0 {
+		live, err := o.store.System().AllLiveInstances(ctx)
+		if err != nil {
+			o.log.Warn("reconcile node: load instances", "node", node.ID, "err", err)
+		} else {
+			byID := map[string]core.Instance{}
+			for _, i := range live {
+				byID[i.ID] = i
+			}
+			o.mu.Lock()
+			inflight := maps.Clone(o.inflight)
+			o.mu.Unlock()
+			for _, c := range hello.GetContainers() {
+				id := c.GetInstanceId()
+				if id == "" {
+					continue
+				}
+				if inst, ok := byID[id]; ok {
+					if addr := c.GetBackendAddr(); inst.NodeID == node.ID && addr != "" && addr != inst.BackendAddr {
+						// Only the address: a whole row from this copy would undo routing
+						// changes a deployment made since it was read.
+						if err := o.store.Org(inst.OrgID).UpdateInstanceAddr(ctx, inst.ID, "", addr); err == nil {
+							changed = true
+							o.noteAddr(inst.ID, addr)
+						}
+					}
+					continue
+				}
+				if inflight[id] {
+					continue
+				}
+				untracked = append(untracked, c.GetContainerId())
+			}
+		}
+	}
+	rctx, cancel := context.WithTimeout(ctx, o.cfg.RouteTimeout)
+	var err error
+	switch {
+	case changed:
+		err = o.router.RefreshRoutes(rctx)
+	case node.Ingress:
+		err = o.router.RefreshNode(rctx, node.ID)
+	}
+	cancel()
+	if err != nil {
+		o.log.Warn("push routes to reconnected node", "node", node.ID, "err", err)
+	}
+	o.flushCleanup(node.ID)
+	for _, id := range untracked {
+		o.log.Info("removing a container the panel no longer tracks", "node", node.ID, "container", id)
+		_ = o.removeContainer(node.ID, cleanupItem{container: id}, 10)
+	}
+	if len(untracked) > 0 {
+		o.flushCleanup(node.ID) // volumes those containers still held
+	}
+	o.sweepLeftovers(ctx, node.ID)
+	o.sweepTornDown(ctx, node.ID)
+}
+
+// sweepLeftovers stops instances (on nodeID, or everywhere for "") that are still draining,
+// or healthy without traffic, although their deployment is over (superseded, failed or
+// cancelled) and nothing in this process is draining them: what a crash mid-drain leaves when
+// the journal does not know them. Routes already exclude them (weight 0), so they are stopped
+// right away.
+func (o *Orchestrator) sweepLeftovers(ctx context.Context, nodeID string) {
+	live, err := o.store.System().AllLiveInstances(ctx)
+	if err != nil {
+		o.log.Warn("sweep leftover instances", "err", err)
+		return
+	}
+	o.mu.Lock()
+	inflight := maps.Clone(o.inflight)
+	busy := map[string]bool{}
+	for _, i := range live {
+		k := i.ServiceID + "|" + i.EnvironmentID
+		busy[k] = o.active[k] != nil || o.heldLocked(i.ServiceID, i.EnvironmentID)
+	}
+	o.mu.Unlock()
+	for _, i := range live {
+		if nodeID != "" && i.NodeID != nodeID || inflight[i.ID] || busy[i.ServiceID+"|"+i.EnvironmentID] {
+			continue
+		}
+		if i.State != core.InstanceDraining && (i.State != core.InstanceHealthy || i.Weight != 0) {
+			continue
+		}
+		os := o.store.Org(i.OrgID)
+		d, err := os.Deployment(ctx, i.DeploymentID)
+		if err != nil {
+			continue
+		}
+		switch d.Status {
+		case core.DeploySuperseded, core.DeployFailed, core.DeployCancelled:
+		default:
+			continue
+		}
+		o.log.Info("stopping a leftover instance of a finished deployment", "instance", i.ID, "deployment", d.ID, "was", i.State)
+		o.stopInstance(ctx, os, i, 10, core.InstanceStopped)
+	}
+}
+
+// OnEvent records container crashes on the deployment timeline. Wire it as agentsrv.Hooks.OnEvent.
+func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
+	var msg string
+	switch ev.GetAction() {
+	case "die":
+		msg = fmt.Sprintf("Instance %s exited with code %d.", ev.GetInstanceId(), ev.GetExitCode())
+	case "oom":
+		msg = fmt.Sprintf("Instance %s ran out of memory.", ev.GetInstanceId())
+	default:
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	live, err := o.store.System().AllLiveInstances(ctx)
+	if err != nil {
+		return
+	}
+	for _, i := range live {
+		if i.ID == ev.GetInstanceId() {
+			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", msg)
+			o.log.Warn("instance exited", "node", nodeID, "instance", i.ID, "action", ev.GetAction(), "exit_code", ev.GetExitCode())
+			return
+		}
+	}
+}
+
+// moveOff queues one redeploy per service with live instances on the node (see failover.go).
+func (o *Orchestrator) moveOff(ctx context.Context, nodeID, why string) {
+	live, err := o.store.System().AllLiveInstances(ctx)
+	if err != nil {
+		o.log.Error("move services off node: load instances", "node", nodeID, "err", err)
+		return
+	}
+	o.queueMoves(ctx, live, nodeID, why)
+}
+
+// queueMoves queues one redeploy per (service, environment) with an instance in live on the node.
+func (o *Orchestrator) queueMoves(ctx context.Context, live []core.Instance, nodeID, why string) {
+	type key struct{ org, svc, env string }
+	seen := map[key]bool{}
+	for _, i := range live {
+		k := key{i.OrgID, i.ServiceID, i.EnvironmentID}
+		if i.NodeID != nodeID || seen[k] {
+			continue
+		}
+		seen[k] = true
+		os := o.store.Org(i.OrgID)
+		svc, err := os.Service(ctx, i.ServiceID)
+		if err != nil || svc.Deleting {
+			continue
+		}
+		if env, err := os.Environment(ctx, i.EnvironmentID); err != nil || env.Status == core.EnvDeleted || env.Status == core.EnvSleeping {
+			continue // a closed or sleeping preview has nothing to move
+		}
+		d := &core.Deployment{
+			ID: newID("dep_"), OrgID: i.OrgID, ProjectID: svc.ProjectID, ServiceID: svc.ID,
+			EnvironmentID: i.EnvironmentID, Status: core.DeployQueued, Trigger: "config",
+			CreatedAt: o.cfg.Now(),
+		}
+		o.keepImage(ctx, os, d)
+		if err := os.CreateDeployment(ctx, d); err != nil {
+			o.log.Error("move services off node: queue redeploy", "service", svc.ID, "err", err)
+			continue
+		}
+		o.event(ctx, os, d.ID, core.DeployQueued, fmt.Sprintf("Queued to move the service off node %s, %s.", nodeID, why))
+	}
+	if len(seen) > 0 {
+		o.Kick()
+	}
+}
+
+// StopService implements core.ServiceStopper. Call it before deleting the service row: it reads
+// the service to find its environments (it falls back to the live route table otherwise).
+func (o *Orchestrator) StopService(ctx context.Context, orgID, serviceID string) error {
+	defer o.stopRuns(ctx, serviceID+"|", errServiceStopped)()
+
+	os := o.store.Org(orgID)
+	envs := map[string]bool{}
+	if svc, err := os.Service(ctx, serviceID); err == nil {
+		list, err := os.Environments(ctx, svc.ProjectID)
+		if err != nil {
+			return fmt.Errorf("list environments: %w", err)
+		}
+		for _, e := range list {
+			envs[e.ID] = true
+		}
+	} else {
+		live, err := o.store.System().AllLiveInstances(ctx)
+		if err != nil {
+			return fmt.Errorf("load instances: %w", err)
+		}
+		for _, i := range live {
+			if i.OrgID == orgID && i.ServiceID == serviceID {
+				envs[i.EnvironmentID] = true
+			}
+		}
+	}
+	envIDs := make([]string, 0, len(envs))
+	for e := range envs {
+		envIDs = append(envIDs, e)
+	}
+	sort.Strings(envIDs)
+
+	var stop []core.Instance
+	for _, env := range envIDs {
+		if ds, err := os.Deployments(ctx, serviceID, env, 100); err == nil {
+			for _, d := range ds {
+				if d.Status == core.DeployQueued {
+					_ = os.UpdateDeploymentStatus(ctx, d.ID, core.DeployQueued, core.DeployCancelled, "", o.cfg.Now())
+				}
+			}
+		}
+		insts, err := os.ServiceInstances(ctx, serviceID, env)
+		if err != nil {
+			return fmt.Errorf("load instances: %w", err)
+		}
+		for _, i := range insts {
+			switch i.State {
+			case core.InstanceStarting, core.InstanceHealthy, core.InstanceDraining:
+				if err := os.UpdateInstanceRouting(ctx, i.ID, "", core.InstanceDraining, 0); err != nil {
+					return fmt.Errorf("update instance: %w", err)
+				}
+				stop = append(stop, i)
+			}
+		}
+	}
+	routeErr := o.refresh(ctx)
+	for _, i := range stop {
+		o.unkeep(i.ID)
+		i.State, i.Weight = core.InstanceDraining, 0
+		o.stopInstance(ctx, os, i, 10, core.InstanceStopped) // left draining (and queued) if it cannot be stopped now
+	}
+	if routeErr != nil {
+		return fmt.Errorf("instances stopped, but %w", routeErr)
+	}
+	return nil
+}

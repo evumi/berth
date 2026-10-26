@@ -1,0 +1,30 @@
+id: metabase
+name: Metabase
+icon: metabase
+website: https://www.metabase.com
+description:
+  en: Business intelligence dashboards and questions over your databases, with its own PostgreSQL.
+  zh: 基于你的数据库构建报表和看板的商业智能工具，自带 PostgreSQL 存储配置。
+database:
+  name: metabase-db
+  kind: postgres
+  link_to: [metabase]
+compose: |
+  services:
+    metabase:
+      image: metabase/metabase:v0.64.3.4
+      ports: ["3000"]
+      environment:
+        MB_DB_TYPE: postgres
+        MB_DB_HOST: ${DB_HOST}
+        MB_DB_PORT: ${DB_PORT}
+        MB_DB_DBNAME: ${DB_NAME}
+        MB_DB_USER: ${DB_USER}
+        MB_DB_PASS: ${DB_PASSWORD}
+      healthcheck:
+        test: ["CMD-SHELL", "curl -f http://localhost:3000/api/health || exit 1"]
+        interval: 10s
+        start_period: 300s
+      deploy:
+        resources:
+          limits: {cpus: "2", memory: 1536M}

@@ -1,0 +1,71 @@
+package deploy
+
+import (
+	"encoding/base64"
+	"net/url"
+	"sort"
+	"strings"
+)
+
+// Redactor removes secret values from text that leaves the orchestrator (errors, events, build
+// logs). It matches each value and its base64 and URL-encoded forms, like the agent does.
+type Redactor struct {
+	needles []string
+}
+
+// NewRedactor builds a Redactor; empty values are ignored.
+func NewRedactor(values ...[]string) *Redactor {
+	seen := map[string]bool{}
+	var n []string
+	add := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			n = append(n, s)
+		}
+	}
+	for _, vs := range values {
+		for _, v := range vs {
+			if v == "" {
+				continue
+			}
+			add(v)
+			add(base64.StdEncoding.EncodeToString([]byte(v)))
+			add(base64.RawStdEncoding.EncodeToString([]byte(v)))
+			add(base64.URLEncoding.EncodeToString([]byte(v)))
+			add(url.QueryEscape(v))
+			add(url.PathEscape(v))
+		}
+	}
+	// Longest first so a value that contains another is replaced whole.
+	sort.Slice(n, func(i, j int) bool { return len(n[i]) > len(n[j]) })
+	return &Redactor{needles: n}
+}
+
+// Add returns a Redactor that also covers values.
+func (r *Redactor) Add(values ...string) *Redactor {
+	return NewRedactor(r.needles, values)
+}
+
+// Values returns the plain values (and encodings) the Redactor matches.
+func (r *Redactor) Values() []string { return append([]string(nil), r.needles...) }
+
+// String scrubs s.
+func (r *Redactor) String(s string) string {
+	if r == nil {
+		return s
+	}
+	for _, v := range r.needles {
+		if strings.Contains(s, v) {
+			s = strings.ReplaceAll(s, v, "***")
+		}
+	}
+	return s
+}
+
+// Bytes scrubs b.
+func (r *Redactor) Bytes(b []byte) []byte {
+	if r == nil || len(r.needles) == 0 {
+		return b
+	}
+	return []byte(r.String(string(b)))
+}

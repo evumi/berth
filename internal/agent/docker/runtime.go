@@ -1,0 +1,568 @@
+// Package docker runs user containers on the local Docker Engine through the moby API client.
+//
+// Every operation that takes a container id refuses containers without the berth.instance label,
+// so a bad id from the panel can never stop or read a container the agent does not manage.
+package docker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/distribution/reference"
+	"github.com/moby/moby/api/pkg/authconfig"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/registry"
+	"github.com/moby/moby/client"
+
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// Options configures a Runtime.
+type Options struct {
+	BackendIP string // address published ports bind to
+	Logger    *slog.Logger
+	// ExtraLabels are added to every container and network created (tests use berth.test=1).
+	ExtraLabels map[string]string
+	// Pulls records which org obtained which registry image (imagegate.go). Share one across
+	// the Runtimes of an agent; nil means a fresh in-memory ledger.
+	Pulls *PullLedger
+}
+
+// Runtime is safe for concurrent use.
+type Runtime struct {
+	cli       *client.Client
+	backendIP netip.Addr
+	log       *slog.Logger
+	extra     map[string]string
+	pulls     *PullLedger
+
+	locks keyedMutex
+
+	runscMu   sync.Mutex
+	runscAt   time.Time
+	runscHave bool
+
+	redactMu sync.Mutex
+	redact   map[string][]string // instance id -> RunContainer.redact (memory only)
+
+	statsMu sync.Mutex
+	prev    map[string]cpuSample
+
+	removedMu sync.Mutex
+	removed   map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
+}
+
+// New connects to the Docker daemon from the environment (DOCKER_HOST or the default socket)
+// and negotiates the API version, so it works with Engine 29 (API 1.52) and later.
+func New(ctx context.Context, opts Options) (*Runtime, error) {
+	ip := opts.BackendIP
+	if ip == "" {
+		ip = "127.0.0.1"
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return nil, fmt.Errorf("backend ip: %w", err)
+	}
+	cli, err := client.New(client.FromEnv)
+	if err != nil {
+		return nil, fmt.Errorf("docker client: %w", err)
+	}
+	if _, err := cli.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
+		cli.Close()
+		return nil, fmt.Errorf("docker ping: %w", err)
+	}
+	log := opts.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	pulls := opts.Pulls
+	if pulls == nil {
+		pulls = NewPullLedger("", log)
+	}
+	return &Runtime{
+		cli: cli, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls,
+		redact: map[string][]string{}, prev: map[string]cpuSample{},
+	}, nil
+}
+
+// Close releases the client.
+func (r *Runtime) Close() error { return r.cli.Close() }
+
+// Client exposes the underlying client (the builder runs buildkitd containers with it).
+func (r *Runtime) Client() *client.Client { return r.cli }
+
+// Capabilities is what the node reports in Hello.
+type Capabilities struct {
+	DockerVersion string
+	Runsc         bool
+	NCPU          int
+	MemTotalBytes int64
+}
+
+// Capabilities queries docker info.
+func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
+	info, err := r.cli.Info(ctx, client.InfoOptions{})
+	if err != nil {
+		return Capabilities{}, fmt.Errorf("docker info: %w", err)
+	}
+	_, runsc := info.Info.Runtimes[RuntimeGVisor]
+	r.runscMu.Lock()
+	r.runscHave, r.runscAt = runsc, time.Now()
+	r.runscMu.Unlock()
+	return Capabilities{
+		DockerVersion: info.Info.ServerVersion,
+		Runsc:         runsc,
+		NCPU:          info.Info.NCPU,
+		MemTotalBytes: info.Info.MemTotal,
+	}, nil
+}
+
+func (r *Runtime) hasRunsc(ctx context.Context) (bool, error) {
+	r.runscMu.Lock()
+	fresh := time.Since(r.runscAt) < time.Minute
+	have := r.runscHave
+	r.runscMu.Unlock()
+	if fresh {
+		return have, nil
+	}
+	c, err := r.Capabilities(ctx)
+	return c.Runsc, err
+}
+
+func managedFilter() client.Filters {
+	return client.Filters{}.Add("label", LabelInstance)
+}
+
+// ListManaged returns every managed container, running or not, for Hello reconciliation.
+func (r *Runtime) ListManaged(ctx context.Context) ([]*agentpb.RunningContainer, error) {
+	res, err := r.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: managedFilter()})
+	if err != nil {
+		return nil, fmt.Errorf("list containers: %w", err)
+	}
+	out := make([]*agentpb.RunningContainer, 0, len(res.Items))
+	for _, c := range res.Items {
+		rc := &agentpb.RunningContainer{
+			InstanceId:  c.Labels[LabelInstance],
+			ContainerId: c.ID,
+			State:       string(c.State),
+		}
+		ext := externalHostPorts(c.Labels)
+		for _, p := range c.Ports {
+			if ext[strconv.Itoa(int(p.PublicPort))] {
+				continue
+			}
+			if p.PublicPort != 0 && p.Type == "tcp" && (p.IP == r.backendIP || !p.IP.IsValid()) {
+				rc.BackendAddr = netip.AddrPortFrom(r.backendIP, p.PublicPort).String()
+				break
+			}
+		}
+		out = append(out, rc)
+	}
+	return out, nil
+}
+
+// EnsureNetwork creates the bridge network if it does not exist. It is idempotent.
+func (r *Runtime) EnsureNetwork(ctx context.Context, req *agentpb.EnsureNetwork) error {
+	name := req.GetName()
+	if err := validateNetworkName(name); err != nil {
+		return err
+	}
+	unlock := r.locks.lock("net:" + name)
+	defer unlock()
+	if ok, err := r.networkOK(ctx, name); ok || err != nil {
+		return err
+	}
+	labels := map[string]string{}
+	for k, v := range req.GetLabels() {
+		labels[k] = v
+	}
+	for k, v := range r.extra {
+		labels[k] = v
+	}
+	labels[LabelManaged] = "1"
+	_, err := r.cli.NetworkCreate(ctx, name, client.NetworkCreateOptions{
+		Driver:   "bridge",
+		Internal: false,
+		Labels:   labels,
+		Options:  map[string]string{"com.docker.network.bridge.name": BridgeName(name)},
+	})
+	if err != nil && (cerrdefs.IsConflict(err) || cerrdefs.IsAlreadyExists(err)) {
+		// created concurrently by someone else
+		if ok, ierr := r.networkOK(ctx, name); ok || ierr != nil {
+			return ierr
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("create network %s: %w", name, err)
+	}
+	return nil
+}
+
+func (r *Runtime) networkOK(ctx context.Context, name string) (bool, error) {
+	n, err := r.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect network %s: %w", name, err)
+	}
+	if n.Network.Driver != "bridge" {
+		return false, fmt.Errorf("network %s exists with driver %s", name, n.Network.Driver)
+	}
+	return true, nil
+}
+
+// RunContainer creates and starts a container, or returns the existing one for the same
+// instance id, and reports the published backend address.
+func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (*agentpb.RunContainerResult, error) {
+	if err := validateRun(req); err != nil {
+		return nil, err
+	}
+	unlock := r.locks.lock("inst:" + req.GetInstanceId())
+	defer unlock()
+	if r.wasRemoved(req.GetInstanceId()) {
+		return nil, errors.New("this instance was removed by the panel; it is not started again")
+	}
+
+	if len(req.GetRedact()) > 0 {
+		r.redactMu.Lock()
+		r.redact[req.GetInstanceId()] = append([]string(nil), req.GetRedact()...)
+		r.redactMu.Unlock()
+	}
+
+	runtime := ""
+	if req.GetUseRunsc() {
+		ok, err := r.hasRunsc(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, errors.New("runsc requested but the gVisor runtime is not registered with Docker")
+		}
+		runtime = RuntimeGVisor
+	}
+
+	id, err := r.findInstance(ctx, req.GetInstanceId())
+	if err != nil {
+		return nil, err
+	}
+	created := false
+	if id == "" {
+		org := req.GetLabels()[LabelOrg]
+		unlockImg := r.pulls.lockImage(req.GetImage())
+		defer unlockImg() // held through create, so the tag checked is the tag created from
+		imgLabels, err := admitImage(ctx, cliImages{r}, r.pulls, req.GetImage(), org, req.GetRegistryAuth())
+		if err != nil {
+			return nil, err
+		}
+		if err := imageOrgAllowed(req.GetImage(), imgLabels, org); err != nil {
+			return nil, err
+		}
+		opts := createOptions(req, r.backendIP, runtime)
+		for k, v := range r.extra {
+			opts.Config.Labels[k] = v
+		}
+		res, err := r.cli.ContainerCreate(ctx, opts)
+		if cerrdefs.IsConflict(err) {
+			// name taken: ours (lost cache) or a foreign container
+			ins, ierr := r.cli.ContainerInspect(ctx, req.GetName(), client.ContainerInspectOptions{})
+			if ierr == nil && ins.Container.Config != nil && ins.Container.Config.Labels[LabelInstance] == req.GetInstanceId() {
+				res.ID, err = ins.Container.ID, nil
+			} else {
+				return nil, fmt.Errorf("container name %s is already in use", req.GetName())
+			}
+		} else if err == nil {
+			created = true
+		}
+		if err != nil {
+			return nil, fmt.Errorf("create container: %w", err)
+		}
+		id = res.ID
+	}
+
+	ins, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("inspect container: %w", err)
+	}
+	if ins.Container.State == nil || !ins.Container.State.Running {
+		if _, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
+			if created {
+				// leave nothing half-made behind, so a retry starts clean
+				_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+			}
+			return nil, fmt.Errorf("start container: %w", err)
+		}
+	}
+
+	if req.GetContainerPort() <= 0 {
+		return &agentpb.RunContainerResult{ContainerId: id}, nil
+	}
+	// The binding appears once the container is running; it can lag start by a moment.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ins, err = r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("inspect container: %w", err)
+		}
+		if addr, ok := backendAddr(ins.Container, req.GetContainerPort(), r.backendIP); ok {
+			return &agentpb.RunContainerResult{ContainerId: id, BackendAddr: addr,
+				ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts())}, nil
+		}
+		if st := ins.Container.State; st != nil && !st.Running && !st.Restarting {
+			return nil, fmt.Errorf("container exited during start (exit code %d)", st.ExitCode)
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("container port was not published")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func (r *Runtime) findInstance(ctx context.Context, instanceID string) (string, error) {
+	res, err := r.cli.ContainerList(ctx, client.ContainerListOptions{
+		All:     true,
+		Filters: client.Filters{}.Add("label", LabelInstance+"="+instanceID),
+	})
+	if err != nil {
+		return "", fmt.Errorf("list containers: %w", err)
+	}
+	for _, c := range res.Items {
+		if c.State == container.StateRemoving || c.State == container.StateDead {
+			continue
+		}
+		return c.ID, nil
+	}
+	return "", nil
+}
+
+func encodeAuth(a *agentpb.RegistryAuth) (string, error) {
+	if a == nil || (a.GetUsername() == "" && a.GetPassword() == "") {
+		return "", nil
+	}
+	return authconfig.Encode(registry.AuthConfig{
+		Username:      a.GetUsername(),
+		Password:      a.GetPassword(),
+		ServerAddress: a.GetServer(),
+	})
+}
+
+// LabelOrg is the org label the panel sets on containers and the builder sets on images.
+const LabelOrg = "berth.org"
+
+// LocalImagePrefix starts the tag of images built on this node (berth/<service>:<deployment>).
+const LocalImagePrefix = "berth/"
+
+func isLocalBuild(image string) bool {
+	if strings.HasPrefix(image, LocalImagePrefix) {
+		return true
+	}
+	n, err := reference.ParseNormalizedNamed(image)
+	return err == nil && strings.HasPrefix(reference.FamiliarName(n), LocalImagePrefix)
+}
+
+// imageOrgAllowed keeps one org from running another org's build that happens to be in the
+// node's image store (by its berth/ tag or by image id): an image the builder labelled with an
+// org runs only in a container of that org, and a berth/ image must carry the label.
+func imageOrgAllowed(image string, imageLabels map[string]string, containerOrg string) error {
+	owner, labelled := imageLabels[LabelOrg]
+	if !labelled && !isLocalBuild(image) {
+		return nil // a registry image that Berth did not build
+	}
+	if owner == "" || containerOrg == "" || owner != containerOrg {
+		return fmt.Errorf("%w: image %s does not belong to this org", ErrInvalid, image)
+	}
+	return nil
+}
+
+// PullImage pulls image with optional registry credentials (a pre-pull: it carries no org, so
+// it records nothing in the ledger; RunContainer pulls again for an org that has not).
+func (r *Runtime) PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
+	if isLocalBuild(image) {
+		return invalid("image %s is built on the node and never pulled", image)
+	}
+	unlock := r.pulls.lockImage(image)
+	defer unlock()
+	return r.pull(ctx, image, auth)
+}
+
+func (r *Runtime) pull(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
+	if _, err := parseImage(image); err != nil {
+		return err
+	}
+	enc, err := encodeAuth(auth)
+	if err != nil {
+		return fmt.Errorf("registry auth: %w", err)
+	}
+	resp, err := r.cli.ImagePull(ctx, image, client.ImagePullOptions{RegistryAuth: enc})
+	if err != nil {
+		return fmt.Errorf("pull %s: %w", image, err)
+	}
+	defer resp.Close()
+	if fn := PullProgress(ctx); fn != nil {
+		return pullMessages(ctx, resp, image, fn)
+	}
+	if err := resp.Wait(ctx); err != nil {
+		return fmt.Errorf("pull %s: %w", image, err)
+	}
+	return nil
+}
+
+func parseImage(image string) (string, error) {
+	if err := checkImageRef(image); err != nil {
+		return "", err
+	}
+	return image, nil
+}
+
+// inspectManaged inspects a container and refuses unmanaged ones. found=false means not found.
+func (r *Runtime) inspectManaged(ctx context.Context, id string) (container.InspectResponse, bool, error) {
+	if id == "" {
+		return container.InspectResponse{}, false, invalid("container_id is required")
+	}
+	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return container.InspectResponse{}, false, nil
+	}
+	if err != nil {
+		return container.InspectResponse{}, false, fmt.Errorf("inspect container: %w", err)
+	}
+	if res.Container.Config == nil || res.Container.Config.Labels[LabelInstance] == "" {
+		return container.InspectResponse{}, false, fmt.Errorf("container %s is not managed by berth", id)
+	}
+	return res.Container, true, nil
+}
+
+// StopContainer sends SIGTERM and SIGKILL after the grace period. A missing container is fine.
+func (r *Runtime) StopContainer(ctx context.Context, req *agentpb.StopContainer) error {
+	ins, found, err := r.inspectManaged(ctx, req.GetContainerId())
+	if err != nil || !found {
+		return err
+	}
+	grace := int(req.GetGraceSeconds())
+	if grace <= 0 {
+		grace = defaultStopWait
+	}
+	_, err = r.cli.ContainerStop(ctx, ins.ID, client.ContainerStopOptions{Timeout: &grace})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("stop container: %w", err)
+	}
+	return nil
+}
+
+// RemoveContainer force-removes a container and its anonymous volumes. Named volumes are never
+// removed by Docker on container removal, so service data survives.
+func (r *Runtime) RemoveContainer(ctx context.Context, containerID string) error {
+	ins, found, err := r.inspectManaged(ctx, containerID)
+	if err != nil || !found {
+		return err
+	}
+	_, err = r.cli.ContainerRemove(ctx, ins.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("remove container: %w", err)
+	}
+	if inst := ins.Config.Labels[LabelInstance]; inst != "" {
+		r.redactMu.Lock()
+		delete(r.redact, inst)
+		r.redactMu.Unlock()
+	}
+	return nil
+}
+
+// ContainerRunning implements health.ContainerState.
+func (r *Runtime) ContainerRunning(ctx context.Context, containerID string) (bool, string, error) {
+	ins, found, err := r.inspectManaged(ctx, containerID)
+	if err != nil {
+		return false, "", err
+	}
+	if !found {
+		return false, "container not found", nil
+	}
+	st := ins.State
+	if st == nil {
+		return false, "unknown state", nil
+	}
+	// a restarting container has crashed at least once: that is a failed start, not a slow one
+	if st.Running && !st.Restarting {
+		return true, "", nil
+	}
+	detail := fmt.Sprintf("%s (exit code %d)", st.Status, st.ExitCode)
+	if st.OOMKilled {
+		detail += ", out of memory"
+	}
+	return false, detail, nil
+}
+
+// ContainerEnv implements health.ContainerEnv: one variable of a managed container's environment,
+// for an engine probe's password. The value stays on the agent.
+func (r *Runtime) ContainerEnv(ctx context.Context, containerID, key string) (string, bool, error) {
+	ins, found, err := r.inspectManaged(ctx, containerID)
+	if err != nil || !found || ins.Config == nil {
+		return "", false, err
+	}
+	for _, kv := range ins.Config.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+			return v, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// ContainerSecrets implements health.ContainerSecrets: the values the agent redacts from this
+// container's logs (RunContainer.redact seen by this agent and its own secret env variables), so
+// a probe detail that echoes one never leaves the agent (rule 5).
+func (r *Runtime) ContainerSecrets(ctx context.Context, containerID string) ([]string, error) {
+	ins, found, err := r.inspectManaged(ctx, containerID)
+	if err != nil || !found || ins.Config == nil {
+		return nil, err
+	}
+	r.redactMu.Lock()
+	values := append([]string(nil), r.redact[ins.Config.Labels[LabelInstance]]...)
+	r.redactMu.Unlock()
+	return append(values, envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])...), nil
+}
+
+type keyedMutex struct {
+	mu sync.Mutex
+	m  map[string]*keyedEntry
+}
+
+type keyedEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (k *keyedMutex) lock(key string) (unlock func()) {
+	k.mu.Lock()
+	if k.m == nil {
+		k.m = map[string]*keyedEntry{}
+	}
+	e := k.m[key]
+	if e == nil {
+		e = &keyedEntry{}
+		k.m[key] = e
+	}
+	e.refs++
+	k.mu.Unlock()
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		k.mu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(k.m, key)
+		}
+		k.mu.Unlock()
+	}
+}

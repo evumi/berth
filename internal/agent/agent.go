@@ -1,0 +1,563 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
+
+	"github.com/evumi/berth/internal/agent/backup"
+	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/health"
+	"github.com/evumi/berth/internal/agent/mesh"
+	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/agent/traefik"
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// outQueue is the per-session send buffer in front of the single writer goroutine.
+const outQueue = 256
+
+type agent struct {
+	cfg  Config
+	log  *slog.Logger
+	rt   Runtime
+	id   *identityHolder
+	disp *dispatcher
+	node *nodeMetrics
+	// routers scrapes Traefik router request counts on ingress nodes (nil elsewhere).
+	routers *routerMetrics
+	mesh    *meshNode
+	// envProxies runs east-west proxies and isolation; nil with a fake runtime.
+	envProxies EnvProxies
+	edge       *edgeRunner // ingress nodes; nil otherwise
+	// pubIP detects and caches the node's public IP (publicip.go); nil: interface only.
+	pubIP *publicIPWatcher
+
+	sessMu sync.Mutex
+	sess   *session
+}
+
+type session struct {
+	out  chan *agentpb.AgentMessage
+	done chan struct{}
+}
+
+// Run connects to the panel and serves commands until ctx is cancelled. It reconnects with
+// jittered exponential backoff forever; it returns early only for configuration errors
+// (not enrolled, Docker unreachable at start, unusable directories).
+func Run(ctx context.Context, cfg Config, deps Deps) error {
+	explicitBackend := cfg.BackendIP != ""
+	cfg.defaults()
+	if cfg.PanelAddr == "" {
+		return errors.New("panel address is required")
+	}
+	ident, err := LoadIdentity(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	holder, err := newIdentityHolder(ident)
+	if err != nil {
+		return err
+	}
+	// P1: a node that joined the mesh publishes on its mesh IP, also after a restart.
+	joiner := &mesh.Joiner{Exec: deps.MeshExec, TempDir: cfg.DataDir}
+	ms, joined := loadMeshState(cfg.DataDir)
+	if joined && !explicitBackend {
+		mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		ip, err := joiner.MeshIP(mctx)
+		cancel()
+		if err != nil {
+			cfg.Logger.Warn("mesh IP unavailable at start; using the last known one", "err", err, "mesh_ip", ms.MeshIP)
+			ip = ms.MeshIP
+		}
+		cfg.BackendIP = ip
+	}
+	rt := deps.Runtime
+	if rt == nil {
+		d, err := newMeshRuntime(ctx, docker.Options{
+			BackendIP: cfg.BackendIP, Logger: cfg.Logger,
+			Pulls: docker.NewPullLedger(filepath.Join(cfg.DataDir, "image-pulls.json"), cfg.Logger),
+		})
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		rt = d
+	}
+	pusher := deps.Pusher
+	if pusher == nil && deps.Runtime == nil {
+		p, err := newDockerPusher()
+		if err != nil {
+			return err
+		}
+		defer p.Close()
+		pusher = p
+	}
+	envProxies := deps.EnvProxies
+	var proxyLoop interface {
+		Run(ctx context.Context, every time.Duration)
+	}
+	if envProxies == nil && deps.Runtime == nil {
+		m, closeFn, err := newEnvProxies(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer closeFn()
+		envProxies, proxyLoop = m, m
+	}
+	// A new buildkitd network gets the isolation rules before its first build.
+	if hb, ok := deps.Builder.(interface {
+		SetNetworkHook(func(context.Context) error)
+	}); ok {
+		if r, ok := envProxies.(interface{ Refresh(context.Context) error }); ok {
+			hb.SetNetworkHook(r.Refresh)
+		}
+	}
+	// Project config: served on each environment bridge's gateway (configserver.go).
+	cfgSrv := deps.Config
+	var cfgLoop interface {
+		Run(ctx context.Context, every time.Duration)
+	}
+	if cfgSrv == nil && deps.Runtime == nil && cfg.ConfigPort > 0 {
+		s, closeFn, err := newConfigServer(ctx, cfg, envProxies)
+		if err != nil {
+			return err
+		}
+		defer closeFn()
+		cfgSrv, cfgLoop = s, s
+	}
+	mn := &meshNode{joiner: joiner, dataDir: cfg.DataDir, rt: rt, backend: cfg.BackendIP, explicit: explicitBackend, joined: joined}
+	if joined {
+		mn.meshIP = cfg.BackendIP
+	}
+	routes := &traefik.Writer{
+		Dir:       cfg.TraefikDynamicDir,
+		StateFile: filepath.Join(cfg.DataDir, "traefik", "routes-state.json"),
+		APIURL:    cfg.TraefikAPI,
+	}
+	if err := routes.Init(); err != nil {
+		return err
+	}
+	reserveTraefikPorts(cfg) // never a database external port (extports.go)
+	if cfg.ConfigPort > 0 {
+		docker.ReserveHostPorts(cfg.ConfigPort) // nor the config listener's
+	}
+	edgeRun := startEdge(ctx, cfg, ident.Ingress, routes)
+
+	a := &agent{
+		cfg:  cfg,
+		log:  cfg.Logger.With("node_id", ident.NodeID),
+		rt:   rt,
+		id:   holder,
+		node: &nodeMetrics{procRoot: "/proc", diskPath: cfg.DataDir},
+		mesh: mn,
+
+		envProxies: envProxies,
+		edge:       edgeRun,
+	}
+	// The public IP for Hello and Heartbeat. Cloud metadata is asked only by the real agent
+	// (tests with a fake runtime must not depend on the host they run on).
+	a.pubIP = &publicIPWatcher{explicit: cfg.PublicIP, route: defaultRouteAddr}
+	if deps.Runtime == nil {
+		a.pubIP.metadata = func(ctx context.Context) string { return cloudMetadataIP(ctx, metadataClient, metadataHost) }
+	}
+	if ip := a.pubIP.refresh(ctx); ip != "" && cfg.PublicIP == "" {
+		a.log.Info("detected public IP", "public_ip", ip)
+	}
+	go a.pubIP.run(ctx, publicIPRefresh)
+	bk := deps.Backup
+	if bk == nil {
+		r, err := backup.New()
+		if err != nil {
+			return err
+		}
+		r.Dial = netguard.Policy{AllowPrivate: cfg.AllowPrivateDials}
+		dd := cfg.DialDeny
+		if dd == nil && deps.Runtime == nil {
+			if dd, err = NewDialDenyList(cfg); err != nil {
+				return err
+			}
+		}
+		if dd != nil {
+			r.Dial.Deny = dd.Rules
+		}
+		defer r.Close()
+		bk = r
+	}
+	if ident.Ingress {
+		a.routers = &routerMetrics{url: cfg.TraefikMetrics, log: a.log}
+	}
+	a.disp = &dispatcher{
+		log:     a.log,
+		rt:      rt,
+		builder: deps.Builder,
+		backup:  bk,
+		health:  &health.Checker{State: rt},
+		routes:  routes,
+		mesh:    joiner,
+		cache:   newResultCache(cfg.ResultTTL),
+		cmdSem:  make(chan struct{}, cfg.MaxConcurrent),
+		logSem:  make(chan struct{}, cfg.MaxStreams),
+		send:    a.send,
+		streams: map[string]context.CancelFunc{},
+
+		meshNode: mn,
+		nodeID:   ident.NodeID,
+		certsDir: cfg.DockerCertsDir,
+		caPEM: func() []byte {
+			id, _ := holder.get()
+			return []byte(id.CAPEM)
+		},
+		pusher: pusher,
+
+		envProxies: envProxies,
+		extPorts:   &externalPortGuard{},
+		config:     cfgSrv,
+	}
+	if edgeRun != nil && edgeRun.srv != nil {
+		a.disp.edge = edgeRun.srv
+	}
+	execer, _ := rt.(Execer)
+	a.disp.exec = newExecManager(a.log, execer, execLimits{MaxSessions: cfg.MaxExecSessions}, a.send)
+
+	dial := []grpc.DialOption{
+		grpc.WithTransportCredentials(credentials.NewTLS(holder.clientTLS(hostOnly(cfg.PanelAddr)))),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
+	}
+	conn, err := grpc.NewClient(cfg.PanelAddr, append(dial, deps.DialOptions...)...)
+	if err != nil {
+		return fmt.Errorf("dial panel: %w", err)
+	}
+	defer conn.Close()
+	client := agentpb.NewAgentServiceClient(conn)
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	wg.Add(4)
+	go func() { defer wg.Done(); a.meshLoop(ctx) }()
+	go func() { defer wg.Done(); a.eventsLoop(ctx) }()
+	go func() { defer wg.Done(); a.renewLoop(ctx, conn) }()
+	go func() { defer wg.Done(); a.sweepLoop(ctx) }()
+	if proxyLoop != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); proxyLoop.Run(ctx, 30*time.Second) }()
+	}
+	if cfgLoop != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); cfgLoop.Run(ctx, 30*time.Second) }()
+	}
+
+	attempt := 0
+	for {
+		start := time.Now()
+		err := a.session(ctx, client)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if time.Since(start) > time.Minute {
+			attempt = 0
+		}
+		delay := backoff(attempt, cfg.ReconnectMin, cfg.ReconnectMax)
+		attempt++
+		a.log.Warn("panel stream ended, reconnecting", "err", err, "in", delay.Round(time.Millisecond))
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+	}
+}
+
+// backoff is full-jitter exponential backoff.
+func backoff(attempt int, min, max time.Duration) time.Duration {
+	d := min
+	for i := 0; i < attempt && d < max; i++ {
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	return min/2 + time.Duration(rand.Int64N(int64(d-min/2)+1))
+}
+
+func (a *agent) session(ctx context.Context, client agentpb.AgentServiceClient) error {
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := client.Connect(sctx)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	hello, err := a.hello(sctx)
+	if err != nil {
+		return err
+	}
+	if err := stream.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Hello{Hello: hello}}); err != nil {
+		return fmt.Errorf("send hello: %w", err)
+	}
+	a.log.Info("connected to panel", "containers", len(hello.GetContainers()))
+
+	s := &session{out: make(chan *agentpb.AgentMessage, outQueue), done: make(chan struct{})}
+	a.sessMu.Lock()
+	a.sess = s
+	a.sessMu.Unlock()
+	defer func() {
+		a.sessMu.Lock()
+		if a.sess == s {
+			a.sess = nil
+		}
+		a.sessMu.Unlock()
+		close(s.done)
+	}()
+
+	errc := make(chan error, 2)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	wg.Add(2)
+	// the only goroutine that calls stream.Send after Hello
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-sctx.Done():
+				return
+			case m := <-s.out:
+				if err := stream.Send(m); err != nil {
+					errc <- fmt.Errorf("send: %w", err)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		a.heartbeatLoop(sctx, s)
+	}()
+
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			select {
+			case werr := <-errc:
+				return werr
+			default:
+			}
+			if errors.Is(err, io.EOF) {
+				return errors.New("panel closed the stream")
+			}
+			return fmt.Errorf("recv: %w", err)
+		}
+		a.disp.handle(ctx, sctx, msg)
+	}
+}
+
+// send queues m on the current session. It returns false (dropping m) when there is no session
+// or ctx ends; results stay in the idempotency cache, so the panel's retry still gets them.
+func (a *agent) send(ctx context.Context, m *agentpb.AgentMessage) bool {
+	a.sessMu.Lock()
+	s := a.sess
+	a.sessMu.Unlock()
+	if s == nil {
+		return false
+	}
+	select {
+	case s.out <- m:
+		return true
+	case <-s.done:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
+	ident, _ := a.id.get()
+	caps, err := a.rt.Capabilities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	containers, err := a.rt.ListManaged(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_, tunErr := os.Stat("/dev/net/tun")
+	backend, _, relayed := a.mesh.snapshot()
+	iso, isoErr := a.isolation()
+	ext, extErr, extN := a.externalAllowlist()
+	return &agentpb.Hello{
+		Isolation:              iso,
+		IsolationError:         isoErr,
+		ExternalAllowlist:      ext,
+		ExternalAllowlistError: extErr,
+		ExternalPorts:          int32(extN),
+		NodeId:                 ident.NodeID,
+		Version:                a.cfg.Version,
+		DockerVersion:          caps.DockerVersion,
+		Runsc:                  caps.Runsc,
+		Tun:                    tunErr == nil,
+		BackendIp:              backend,
+		MeshRelayed:            relayed,
+		PublicIp:               a.publicIP(),
+		Ingress:                ident.Ingress,
+		CpuMilli:               int32(caps.NCPU * 1000),
+		MemoryMb:               int32(caps.MemTotalBytes >> 20),
+		Containers:             containers,
+		Edge:                   a.edge.status(),
+		Config:                 a.configStatus(),
+	}, nil
+}
+
+// isolation reports the east-west isolation state for Hello and Heartbeat.
+func (a *agent) isolation() (bool, string) {
+	if a.envProxies == nil {
+		return false, "east-west proxies are not available with this runtime"
+	}
+	return a.envProxies.Isolation()
+}
+
+// externalAllowlist reports the database external access allowlist state.
+func (a *agent) externalAllowlist() (bool, string, int) {
+	if e, ok := a.envProxies.(ExternalPorts); ok {
+		return e.ExternalAllowlist()
+	}
+	return false, "database external access is not available with this runtime", 0
+}
+
+func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
+	t := time.NewTicker(a.cfg.HeartbeatInterval)
+	defer t.Stop()
+	a.node.sample() // prime the CPU delta
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		n := a.node.sample()
+		sctx, cancel := context.WithTimeout(ctx, a.cfg.HeartbeatInterval)
+		stats, err := a.rt.Stats(sctx)
+		cancel()
+		if err != nil {
+			a.log.Warn("container stats", "err", err)
+		}
+		_, meshIP, relayed := a.mesh.snapshot()
+		iso, isoErr := a.isolation()
+		ext, extErr, extN := a.externalAllowlist()
+		hb := &agentpb.Heartbeat{
+			Isolation:              iso,
+			IsolationError:         isoErr,
+			ExternalAllowlist:      ext,
+			ExternalAllowlistError: extErr,
+			ExternalPorts:          int32(extN),
+			MeshIp:                 meshIP,
+			MeshRelayed:            relayed,
+			PublicIp:               a.publicIP(),
+			AtUnix:                 time.Now().Unix(),
+			CpuUsedMilli:           n.cpuUsedMilli,
+			MemoryUsedMb:           n.memUsedMB,
+			DiskFreeMb:             n.diskFreeMB,
+			Containers:             stats,
+			Edge:                   a.edge.status(),
+		}
+		hb.RouterRequests = a.routers.sample(ctx)
+		select {
+		case s.out <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// meshLoop refreshes the mesh IP and DERP-only detection once the node joined.
+func (a *agent) meshLoop(ctx context.Context) {
+	t := time.NewTicker(a.cfg.MeshCheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		rctx, cancel := context.WithTimeout(ctx, a.cfg.MeshCheckInterval)
+		if err := a.mesh.refresh(rctx); err != nil && ctx.Err() == nil {
+			a.log.Warn("mesh status", "err", err)
+		}
+		cancel()
+	}
+}
+
+func (a *agent) eventsLoop(ctx context.Context) {
+	attempt := 0
+	for {
+		start := time.Now()
+		err := a.rt.Events(ctx, func(ev *agentpb.ContainerEvent) {
+			a.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Event{Event: ev}})
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(start) > time.Minute {
+			attempt = 0
+		}
+		delay := backoff(attempt, time.Second, 30*time.Second)
+		attempt++
+		a.log.Warn("docker events stream ended", "err", err, "retry_in", delay.Round(time.Millisecond))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (a *agent) renewLoop(ctx context.Context, conn grpc.ClientConnInterface) {
+	check := func() {
+		renewed, err := renew(ctx, conn, a.id, a.cfg.DataDir, time.Now())
+		if err != nil {
+			a.log.Warn("certificate renewal failed", "err", err)
+		} else if renewed {
+			_, leaf := a.id.get()
+			a.log.Info("certificate renewed", "not_after", leaf.NotAfter)
+		}
+	}
+	check()
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			check()
+		}
+	}
+}
+
+func (a *agent) sweepLoop(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a.disp.cache.sweep()
+		}
+	}
+}

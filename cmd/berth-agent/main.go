@@ -1,0 +1,187 @@
+// Command berth-agent runs on every node and executes panel commands against local Docker.
+//
+//	berth-agent enroll --panel HOST:7001 --token TOKEN --ca-sha256 FP [--data-dir DIR]
+//	berth-agent run    --panel HOST:7001 [--data-dir DIR] [--backend-ip IP] [--traefik-api URL]
+//	berth-agent trust-registry --server HOST:PORT [--data-dir DIR] [--certs-dir DIR]
+//
+// enroll also reads the token from BERTH_JOIN_TOKEN, so it stays out of argv.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"strconv"
+	"syscall"
+
+	"github.com/evumi/berth/internal/agent"
+	"github.com/evumi/berth/internal/agent/build"
+)
+
+var version = "dev"
+
+func main() {
+	// A soft memory limit makes the GC return memory after bursts (builds, Railpack planning)
+	// instead of holding the high-water mark. GOMEMLIMIT overrides it.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(160 << 20)
+	}
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var err error
+	switch os.Args[1] {
+	case "enroll":
+		err = enroll(ctx, os.Args[2:])
+	case "run":
+		err = run(ctx, os.Args[2:])
+	case "trust-registry":
+		err = trustRegistry(os.Args[2:])
+	case "version":
+		fmt.Println(version)
+	default:
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "berth-agent:", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: berth-agent enroll|run|trust-registry|version [flags]")
+}
+
+func enroll(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
+	panel := fs.String("panel", "", "panel gRPC address host:port")
+	token := fs.String("token", "", "one-time join token")
+	fp := fs.String("ca-sha256", "", "panel CA certificate SHA-256 fingerprint")
+	dataDir := fs.String("data-dir", "/var/lib/berth/agent", "agent data directory")
+	hostname := fs.String("hostname", "", "node name (default: system hostname)")
+	_ = fs.Parse(args)
+	if *token == "" {
+		*token = os.Getenv("BERTH_JOIN_TOKEN")
+	}
+	if *panel == "" || *token == "" || *fp == "" {
+		return errors.New("enroll needs --panel, --token and --ca-sha256")
+	}
+	if *hostname == "" {
+		*hostname, _ = os.Hostname()
+	}
+	if err := agent.Enroll(ctx, *panel, *token, *fp, *dataDir, *hostname); err != nil {
+		return err
+	}
+	fmt.Println("enrolled; start the agent with: berth-agent run --panel", *panel, "--data-dir", *dataDir)
+	return nil
+}
+
+func run(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	cfg := agent.Config{Version: version}
+	fs.StringVar(&cfg.PanelAddr, "panel", "", "panel gRPC address host:port")
+	fs.StringVar(&cfg.DataDir, "data-dir", "/var/lib/berth/agent", "agent data directory")
+	fs.StringVar(&cfg.BackendIP, "backend-ip", "", "address container ports are published on (default 127.0.0.1; mesh IP on multi-node)")
+	fs.StringVar(&cfg.PublicIP, "public-ip", "", "public IP of this node (ingress, and the host shown for database external access; empty: a public default-route address, else the cloud metadata external IP (GCP, AWS, Azure, DigitalOcean, Hetzner))")
+	fs.StringVar(&cfg.TraefikAPI, "traefik-api", "", "Traefik API URL (default http://127.0.0.1:18082)")
+	fs.StringVar(&cfg.TraefikDynamicDir, "traefik-dynamic-dir", "", "Traefik file provider directory (default <data-dir>/traefik/dynamic)")
+	// P1 previews: idle detection from Traefik's per-router request counters.
+	fs.StringVar(&cfg.TraefikMetrics, "traefik-metrics", "", "Traefik Prometheus metrics URL for per-router request counts (default http://127.0.0.1:18083/metrics; off disables)")
+	fs.StringVar(&cfg.DockerCertsDir, "docker-certs-dir", "", "Docker certs.d directory where the panel registry CA is trusted (default /etc/docker/certs.d)")
+	jsonLogs := fs.Bool("json-logs", false, "log as JSON")
+	// ---- builder / agent-runtime flags (security fixes) ----
+	bkMemMB := fs.Int64("buildkit-memory-mb", 0, "buildkitd memory limit in MiB (0: min(4096, half the host); -1: unlimited)")
+	bkCPUs := fs.Float64("buildkit-cpus", 0, "buildkitd CPU limit (0: min(2, half the host's CPUs); -1: unlimited)")
+	bkPids := fs.Int64("buildkit-pids", 0, "buildkitd pids limit (0: 4096; -1: unlimited)")
+	allowPrivate := fs.Bool("allow-private-dials", false, "let git clones and backup uploads reach private, CGNAT/mesh and ULA addresses (self-hosted forges or S3)")
+	fs.StringVar(&cfg.BackendCIDR, "backend-cidr", "", "LAN range of the nodes' backend addresses that user containers may not reach (default: the interface prefix of a private --backend-ip off the mesh)")
+	// ---- end ----
+	// ---- edge proxy (preview protection and toolbar; owner: agent-runtime) ----
+	fs.StringVar(&cfg.EdgeAddr, "edge", "", "loopback address of the edge proxy for protected and toolbar hostnames, ingress nodes (default 127.0.0.1:18090; off disables it: protected hostnames then answer 503 on this node and toolbars are not injected)")
+	// ---- end edge ----
+	// ---- project config (owner: agent-runtime) ----
+	configPort := fs.String("config-port", "7300", "port of the project config listener on every environment bridge's gateway (BERTH_CONFIG_URL); off disables it (apps then read the panel's /v1/config)")
+	// ---- end project config ----
+	_ = fs.Parse(args)
+	if cfg.PanelAddr == "" {
+		return errors.New("run needs --panel")
+	}
+	switch *configPort {
+	case "off":
+		cfg.ConfigPort = -1
+	default:
+		p, err := strconv.Atoi(*configPort)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("--config-port must be a port number or off, not %q", *configPort)
+		}
+		cfg.ConfigPort = p
+	}
+	cfg.Logger = newLogger(*jsonLogs)
+	cfg.AllowPrivateDials = *allowPrivate
+
+	// Host-side dials never reach other tenants' containers, even with --allow-private-dials.
+	deny, err := agent.NewDialDenyList(cfg)
+	if err != nil {
+		return err
+	}
+	cfg.DialDeny = deny
+	bcfg := build.Config{Logger: cfg.Logger, AllowPrivateGit: *allowPrivate, BuildkitPidsLimit: *bkPids, DialDeny: deny.Rules}
+	if *bkMemMB != 0 {
+		bcfg.BuildkitMemoryBytes = *bkMemMB << 20
+		if *bkMemMB < 0 {
+			bcfg.BuildkitMemoryBytes = -1
+		}
+	}
+	if *bkCPUs != 0 {
+		bcfg.BuildkitNanoCPUs = int64(*bkCPUs * 1e9)
+		if *bkCPUs < 0 {
+			bcfg.BuildkitNanoCPUs = -1
+		}
+	}
+	b, err := build.New(bcfg)
+	if err != nil {
+		return fmt.Errorf("builder: %w", err)
+	}
+	defer b.Close()
+
+	err = agent.Run(ctx, cfg, agent.Deps{Builder: b})
+	if errors.Is(err, agent.ErrNotEnrolled) {
+		return errors.New("this node is not enrolled yet: run `berth-agent enroll` with the command from the panel")
+	}
+	return err
+}
+
+func newLogger(json bool) *slog.Logger {
+	if json {
+		return slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, nil))
+}
+
+// trustRegistry writes the panel CA (from node.json, pinned at enrollment) into Docker's certs.d
+// for the panel registry. install.sh runs it; the agent also does it before each registry pull.
+func trustRegistry(args []string) error {
+	fs := flag.NewFlagSet("trust-registry", flag.ExitOnError)
+	server := fs.String("server", "", "registry host:port")
+	dataDir := fs.String("data-dir", "/var/lib/berth/agent", "agent data directory")
+	certsDir := fs.String("certs-dir", "/etc/docker/certs.d", "Docker certs.d directory")
+	_ = fs.Parse(args)
+	if *server == "" {
+		return errors.New("trust-registry needs --server")
+	}
+	id, err := agent.LoadIdentity(*dataDir)
+	if err != nil {
+		return err
+	}
+	return agent.TrustRegistry(*certsDir, *server, []byte(id.CAPEM))
+}

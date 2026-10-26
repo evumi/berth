@@ -1,0 +1,619 @@
+// Command berth-panel is the control plane: REST API, SPA, orchestrator and agent gRPC server.
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/agentsrv"
+	"github.com/evumi/berth/internal/panel/api"
+	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/certs"
+	projconfig "github.com/evumi/berth/internal/panel/config"
+	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/deploy"
+	"github.com/evumi/berth/internal/panel/eastwest"
+	"github.com/evumi/berth/internal/panel/gate"
+	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/previews"
+	"github.com/evumi/berth/internal/panel/quota"
+	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/scheduler"
+	"github.com/evumi/berth/internal/panel/secrets"
+	"github.com/evumi/berth/internal/panel/store/sqlite"
+	"github.com/evumi/berth/internal/panel/webui"
+)
+
+var version = "dev"
+
+type config struct {
+	dataDir        string
+	httpAddr       string
+	grpcAddr       string
+	advertiseGRPC  string
+	panelURL       string
+	baseDomain     string
+	publicIP       string
+	acmeEmail      string
+	acmeDir        string
+	acmeOff        bool
+	jsonLogs       bool
+	trustedProxies string
+	gh             githubFlags
+	p2             p2Flags        // P2 data & ecosystem (p2.go)
+	multi          multiNodeFlags // P1 multi-node (mesh, registry, installer)
+	edge           edgeFlags      // east-west + multi-ingress routing (eastwest.go)
+	gate           gateFlags      // preview protection and toolbar (gate.go)
+	deployLogKeep  int            // log retention (owner: orchestrator)
+	deployLogDays  int
+}
+
+// ---- P1 GitHub App + previews (owner: github/previews) ----
+
+type githubFlags struct {
+	appID             int64
+	slug              string
+	keyFile           string
+	webhookSecretFile string
+	apiURL            string
+	webURL            string
+	previewIdleHours  int
+	maxPreviews       int
+	gitTokenFile      string
+	gitTokenHosts     string
+	gitTokenOrgs      string
+}
+
+func (g *githubFlags) register() {
+	flag.Int64Var(&g.appID, "github-app-id", envInt64("BERTH_GITHUB_APP_ID"), "GitHub App id (env BERTH_GITHUB_APP_ID)")
+	flag.StringVar(&g.slug, "github-app-slug", os.Getenv("BERTH_GITHUB_APP_SLUG"), "GitHub App URL name, as in github.com/apps/<slug> (env BERTH_GITHUB_APP_SLUG)")
+	flag.StringVar(&g.keyFile, "github-private-key", os.Getenv("BERTH_GITHUB_PRIVATE_KEY_FILE"), "path of the GitHub App private key PEM (env BERTH_GITHUB_PRIVATE_KEY_FILE)")
+	flag.StringVar(&g.webhookSecretFile, "github-webhook-secret-file", os.Getenv("BERTH_GITHUB_WEBHOOK_SECRET_FILE"),
+		"file holding the GitHub webhook secret (or env BERTH_GITHUB_WEBHOOK_SECRET); without one every webhook is rejected")
+	flag.StringVar(&g.apiURL, "github-api-url", "https://api.github.com", "GitHub API base URL (GitHub Enterprise: https://<host>/api/v3)")
+	flag.StringVar(&g.webURL, "github-url", "https://github.com", "GitHub web URL (install links)")
+	flag.IntVar(&g.previewIdleHours, "preview-idle-hours", 24, "default hours without traffic or deploys before a preview sleeps (projects override)")
+	flag.IntVar(&g.maxPreviews, "max-previews", 10, "default preview environments per org (org max_previews overrides): no new preview is created at the limit (sleeping and pending previews count), and the least recently used ones are put to sleep while more are awake")
+	// ---- static clone token (owner: orchestrator) ----
+	flag.StringVar(&g.gitTokenFile, "git-token-file", os.Getenv("BERTH_GIT_TOKEN_FILE"),
+		"file holding a static git clone token (or env BERTH_GIT_TOKEN); used only with --git-token-hosts and --git-token-orgs")
+	flag.StringVar(&g.gitTokenHosts, "git-token-hosts", "", "comma-separated hosts (exact match) that receive the static git token")
+	flag.StringVar(&g.gitTokenOrgs, "git-token-orgs", "", "comma-separated org ids whose services may use the static git token")
+}
+
+// staticGitToken is the opt-in operator token: sent only to listed hosts for listed orgs.
+func staticGitToken(g githubFlags, log *slog.Logger) (deploy.ScopedGitToken, error) {
+	tok := os.Getenv("BERTH_GIT_TOKEN")
+	if g.gitTokenFile != "" {
+		b, err := os.ReadFile(g.gitTokenFile)
+		if err != nil {
+			return deploy.ScopedGitToken{}, fmt.Errorf("git token: %w", err)
+		}
+		tok = string(b)
+	}
+	s := deploy.NewScopedGitToken(tok, g.gitTokenHosts, g.gitTokenOrgs)
+	if s.Token != "" && !s.Enabled() {
+		log.Warn("a static git token is set but --git-token-hosts or --git-token-orgs is empty; it is not used")
+	}
+	return s, nil
+}
+
+func envInt64(name string) int64 {
+	n, _ := strconv.ParseInt(os.Getenv(name), 10, 64)
+	return n
+}
+
+// newGitHubApp builds the app from flags. Secrets come from files or env, never argv. The
+// install-state key is derived from the master key, so it survives restarts without a new file.
+func newGitHubApp(c config, kek []byte, panelURL string, log *slog.Logger) (*github.App, error) {
+	cfg := github.Config{AppID: c.gh.appID, Slug: c.gh.slug, APIURL: c.gh.apiURL, WebURL: c.gh.webURL,
+		PanelURL: panelURL, Log: log}
+	if c.gh.keyFile != "" {
+		k, err := github.LoadPrivateKey(c.gh.keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("github app key: %w", err)
+		}
+		cfg.PrivateKey = k
+	}
+	cfg.WebhookSecret = os.Getenv("BERTH_GITHUB_WEBHOOK_SECRET")
+	if c.gh.webhookSecretFile != "" {
+		b, err := os.ReadFile(c.gh.webhookSecretFile)
+		if err != nil {
+			return nil, fmt.Errorf("github webhook secret: %w", err)
+		}
+		cfg.WebhookSecret = strings.TrimSpace(string(b))
+	}
+	m := hmac.New(sha256.New, kek)
+	m.Write([]byte("berth-github-install-state-v1"))
+	cfg.StateKey = m.Sum(nil)
+	app := github.New(cfg)
+	if app.Configured() {
+		log.Info("GitHub App configured", "app_id", c.gh.appID, "slug", c.gh.slug)
+	} else if c.gh.appID != 0 || c.gh.keyFile != "" {
+		log.Warn("GitHub App is missing its id, private key or webhook secret; GitHub features are off")
+	}
+	return app, nil
+}
+
+// ---- end P1 GitHub App + previews ----
+
+func main() {
+	// A soft memory limit makes the GC return memory after bursts (builds, Railpack planning)
+	// instead of holding the high-water mark. GOMEMLIMIT overrides it.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(128 << 20)
+	}
+	var c config
+	flag.StringVar(&c.dataDir, "data-dir", "/var/lib/berth/panel", "panel data directory (database, master key, CA)")
+	flag.StringVar(&c.httpAddr, "http", "127.0.0.1:7000", "HTTP listen address (API + UI); Traefik fronts it")
+	flag.StringVar(&c.grpcAddr, "grpc", "0.0.0.0:7001", "agent gRPC listen address")
+	flag.StringVar(&c.advertiseGRPC, "advertise-grpc", "", "host:port agents dial (default: the gRPC listen address, 127.0.0.1 if unspecified)")
+	flag.StringVar(&c.panelURL, "panel-url", "", "public URL of the panel, e.g. https://berth.example.com (empty: local only)")
+	flag.StringVar(&c.baseDomain, "base-domain", "", "base domain for generated hostnames (empty: sslip.io on --public-ip)")
+	flag.StringVar(&c.publicIP, "public-ip", "127.0.0.1", "public IP of the ingress, used for sslip.io names")
+	flag.StringVar(&c.acmeEmail, "acme-email", "", "ACME account email")
+	flag.StringVar(&c.acmeDir, "acme-directory", "letsencrypt", "letsencrypt | staging | pebble | <directory URL>")
+	flag.BoolVar(&c.acmeOff, "no-acme", false, "do not issue certificates (local development)")
+	flag.BoolVar(&c.jsonLogs, "json-logs", false, "log as JSON")
+	// ---- login limiting (owner: panel-core) ----
+	flag.StringVar(&c.trustedProxies, "trusted-proxy", "", "comma-separated CIDRs or addresses of reverse proxies whose X-Forwarded-For names the client, in addition to loopback (Traefik on this host), which is always trusted; \"none\" trusts no proxy, not even loopback")
+	// ---- deployment log retention (owner: orchestrator) ----
+	flag.IntVar(&c.deployLogKeep, "deploy-log-keep", deploy.DefaultLogKeep, "build logs and deploy timelines kept per service and environment: the newest N deployments (the live and running ones always keep theirs); at least 1")
+	flag.IntVar(&c.deployLogDays, "deploy-log-days", int(deploy.DefaultLogMaxAge/(24*time.Hour)), "build logs and deploy timelines older than this many days are deleted (deployment rows stay); at least 1")
+	// ---- end deployment log retention ----
+	c.gh.register()
+	c.p2.register()
+	c.multi.register()
+	c.edge.register()
+	c.gate.register()
+	showVersion := flag.Bool("version", false, "print the version")
+	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
+	if err := checkRetentionFlags(c.deployLogKeep, c.deployLogDays); err != nil {
+		fmt.Fprintln(os.Stderr, "berth-panel:", err)
+		os.Exit(2)
+	}
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if c.jsonLogs {
+		log = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	}
+	slog.SetDefault(log)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, c, log); err != nil {
+		log.Error("berth-panel stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+// checkRetentionFlags refuses values that cannot mean what they say: 0 would keep no log at
+// all (or, as the orchestrator reads zero, silently the default), so both must be at least 1.
+func checkRetentionFlags(keep, days int) error {
+	if keep < 1 {
+		return fmt.Errorf("--deploy-log-keep must be at least 1 (got %d)", keep)
+	}
+	if days < 1 {
+		return fmt.Errorf("--deploy-log-days must be at least 1 (got %d)", days)
+	}
+	return nil
+}
+
+func run(ctx context.Context, c config, log *slog.Logger) error {
+	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
+		return err
+	}
+	db, err := sqlite.Open(filepath.Join(c.dataDir, "berth.db"))
+	if err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	defer db.Close()
+	box, err := secrets.Open(filepath.Join(c.dataDir, "master.key"), db.System())
+	if err != nil {
+		return fmt.Errorf("master key: %w", err)
+	}
+
+	grpcLis, err := net.Listen("tcp", c.grpcAddr)
+	if err != nil {
+		return fmt.Errorf("grpc listen: %w", err)
+	}
+	advertise := c.advertiseGRPC
+	if advertise == "" {
+		advertise = grpcLis.Addr().String()
+		if host, port, _ := net.SplitHostPort(advertise); host == "0.0.0.0" || host == "::" {
+			advertise = net.JoinHostPort("127.0.0.1", port)
+		}
+	}
+	advHost, _, _ := net.SplitHostPort(advertise)
+	panelURL := c.panelURL
+	if panelURL == "" {
+		panelURL = "http://" + c.httpAddr
+	}
+	panelHost := ""
+	if u, err := url.Parse(c.panelURL); err == nil && c.panelURL != "" {
+		panelHost = u.Hostname()
+	}
+
+	srv, err := agentsrv.NewServer(agentsrv.Config{
+		DataDir:       c.dataDir,
+		ServerNames:   uniq([]string{advHost, "127.0.0.1", "localhost", panelHost}),
+		PanelURL:      panelURL,
+		AdvertiseAddr: advertise,
+		Logger:        log.With("component", "agentsrv"),
+	}, db)
+	if err != nil {
+		return fmt.Errorf("agent server: %w", err)
+	}
+	// P1 GitHub App: clone tokens, webhooks, PR feedback.
+	kek, err := secrets.LoadOrCreateKEK(filepath.Join(c.dataDir, "master.key"))
+	if err != nil {
+		return fmt.Errorf("master key: %w", err)
+	}
+	ghApp, err := newGitHubApp(c, kek, c.panelURL, log.With("component", "github"))
+	deviceKey := auth.DeviceKey(kek) // known-device login cookies (panel-core)
+	clear(kek)
+	if err != nil {
+		return err
+	}
+	feedback := github.NewFeedback(ghApp, db, log.With("component", "github"))
+	reg := srv.Registry()
+	mn, err := c.multi.setup(c, db, srv, box, log)
+	if err != nil {
+		return err
+	}
+	sched := scheduler.New(db.System(), reg)
+	// P1: nodes not in the mesh yet get no work (their ports would not be reachable).
+	sched.SetExclude(func(id string) bool { return srv.Excluded(id) || !mn.mesh.Ready(id) })
+	// ---- east-west + multi-ingress routing (owner: orchestrator; eastwest.go) ----
+	passthrough, err := c.edge.passthrough(c.multi.headscaleURL)
+	if err != nil {
+		return err
+	}
+	localPanel, remotePanel, remotePanelPort := panelBackends(c.httpAddr)
+	router := routing.NewRefresher(db, reg, sched, box, routing.Options{
+		PanelHost:          panelHost,
+		PanelBackend:       localPanel,
+		RemotePanelBackend: remotePanel,
+		RemotePanelPort:    remotePanelPort,
+		Passthrough:        passthrough,
+		SeqFile:            filepath.Join(c.dataDir, "route-seq"),
+	}, log.With("component", "routing"))
+	data := newP2(c.p2, db, box, reg, log) // P2 data & ecosystem (p2.go)
+	router.SetControl(isControlNode)
+	// Preview protection and toolbar (gate.go): edges get the gate's keys and host table.
+	previewGate, err := newGate(c.gate, c.dataDir, panelURL, c.gh.webURL, db, log.With("component", "gate"))
+	if err != nil {
+		return err
+	}
+	router.SetEdge(previewGate)
+	ew := newEastWest(db, srv, log)
+	// ---- project config (ARCHITECTURE "Config") ----
+	cfgSync := &projconfig.Syncer{Store: db, Sender: reg, Log: log.With("component", "config")}
+	cfgSvc := &projconfig.Service{Store: db, Box: box, Pusher: cfgSync, Log: log.With("component", "config")}
+	// ---- end project config ----
+	// ---- end east-west ----
+	gitTok, err := staticGitToken(c.gh, log)
+	if err != nil {
+		return err
+	}
+	gitTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
+	deps := deploy.Deps{
+		Store: db, Agents: projconfig.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/")}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: data.deployHooks(),
+		GitTokens: gitTokens,
+	}
+	if mn.registry != nil {
+		deps.Registry = mn.registry
+	}
+	// ---- database external access: the panel's own ports are never a database's ----
+	ownPorts := listenPorts(c.httpAddr, c.grpcAddr)
+	extPolicy := dbexternal.Policy{Extra: ownPorts, More: func() []int {
+		if p := dbexternal.PortOf(mn.registry.Addr()); p > 0 {
+			return []int{p}
+		}
+		return nil
+	}}
+	orch, err := deploy.New(deploy.Config{DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace,
+		ExternalPolicy: extPolicy, LogKeep: c.deployLogKeep, LogMaxAge: time.Duration(c.deployLogDays) * 24 * time.Hour}, deps)
+	if err != nil {
+		return fmt.Errorf("orchestrator: %w", err)
+	}
+	orch.SetStatusHook(feedback)
+	mn.mesh.OnJoined(func(string) { orch.Kick() })
+	srv.SetHooks(agentsrv.Hooks{
+		OnHello: func(ctx context.Context, n core.Node, h *agentpb.Hello) {
+			go mn.mesh.OnHello(ctx, n, h) // a join can take a while; it must not delay route pushes
+			ew.NodeConnected(n.ID)
+			cfgSync.NodeConnected(n.ID, h.GetConfig().GetRunning())
+			orch.OnHello(ctx, n, h)
+		},
+		OnEvent: func(node string, ev *agentpb.ContainerEvent) {
+			orch.OnEvent(node, ev)
+			data.notify.ContainerEvent(node, ev)
+		},
+		OnDisconnect: func(id string) {
+			orch.NodeDisconnected(id)
+			ew.NodeGone(id)
+			cfgSync.NodeGone(id)
+		},
+		OnNodeRemoved: func(ctx context.Context, id string) {
+			mn.mesh.NodeRemoved(ctx, id)
+			orch.NodeRemoved(ctx, id)
+			ew.NodeGone(id)
+			cfgSync.NodeGone(id)
+		},
+		OnNodeChanged: func(id string) {
+			mn.mesh.NodeChanged(id)
+			ew.Trigger() // backends on that node have a new mesh address
+		},
+		// ---- edge proxy: a node whose edge stopped (or came back) gets its own routes ----
+		OnEdgeChanged: func(id string) {
+			if err := router.RefreshNode(context.Background(), id); err != nil {
+				log.Warn("refresh routes after edge change", "node", id, "err", err)
+			}
+		},
+	})
+
+	var certReq core.CertRequester
+	var certMgr *certs.Manager
+	if !c.acmeOff {
+		certMgr, err = certs.New(certs.Config{
+			DataDir:         c.dataDir,
+			Email:           c.acmeEmail,
+			DirectoryURL:    acmeDirectory(c.acmeDir),
+			BaseDomain:      c.baseDomain,
+			ExtraHosts:      nonEmpty(panelHost),
+			CloudflareToken: os.Getenv("BERTH_CLOUDFLARE_TOKEN"),
+			Log:             log.With("component", "certs"),
+		}, db, box, orch)
+		if err != nil {
+			return fmt.Errorf("certificates: %w", err)
+		}
+		certReq = certMgr
+	}
+
+	prev := previews.New(previews.Config{
+		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
+		ProductionHostname: func(svc, env, org string) string {
+			return api.GeneratedHostname(svc, env, org, c.baseDomain, c.publicIP)
+		},
+		DefaultIdleHours: c.gh.previewIdleHours, DefaultMaxPreviews: c.gh.maxPreviews,
+		Log: log.With("component", "previews"),
+	}, previews.Deps{Store: db, Deploys: orch, Stopper: orch, Routes: orch, Certs: certReq, Secrets: box,
+		Notifier: feedback, Heartbeats: reg, Quota: previewQuota(c.gh.maxPreviews), Branches: gitTokens, Config: cfgSvc})
+	webhook := &github.Webhook{App: ghApp, Store: db, Handler: prev, Log: log.With("component", "github")}
+
+	mux := http.NewServeMux()
+	trusted, err := auth.ParseTrustedProxies(c.trustedProxies)
+	if err != nil {
+		return fmt.Errorf("--trusted-proxy: %w", err)
+	}
+	mux.Handle("/api/", api.New(api.Deps{
+		Store: db, Secrets: box,
+		Deploys: orch, Logs: orch, Nodes: srv, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
+		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
+		Secure: strings.HasPrefix(c.panelURL, "https://"),
+		Logger: log.With("component", "api"),
+		GitHub: ghApp, GitHubWebhook: webhook, Previews: prev,
+		P2:             data.apiDeps(),
+		TrustedProxies: trusted,
+		DeviceKey:      deviceKey,
+		// nil-safe: a nil *registry.Registry has no address.
+		RegistryAddr: mn.registry.Addr,
+		PanelHost:    panelHost,
+		// in-browser terminals (ARCHITECTURE §13)
+		Terminals:     srv.Registry(),
+		PanelOrigin:   panelOrigin(c.panelURL),
+		ReservedHosts: passthroughHosts(passthrough),
+		Shares:        previewGate,
+		// database external access
+		ExternalReservedPorts: ownPorts,
+		ExternalAllowlists:    orch,
+		Credentials:           box,
+		Config:                cfgSvc,
+	}))
+	mux.Handle(gate.AuthorizePath, previewGate)
+	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
+	mux.Handle("/v1/config/", cfgSvc.PublicHandler())
+	if certMgr != nil {
+		mux.Handle(certs.ChallengePath, certMgr.ChallengeHandler())
+	}
+	mux.Handle("/install.sh", mn.install)
+	mux.Handle("/downloads/", mn.install)
+	mux.Handle("/", webui.Handler())
+
+	httpLis, err := net.Listen("tcp", c.httpAddr)
+	if err != nil {
+		return fmt.Errorf("http listen: %w", err)
+	}
+	// Hostnames of sleeping or starting previews reach the panel; they get the wake page.
+	hs := &http.Server{Handler: prev.WakeHandler(mux), ReadHeaderTimeout: 10 * time.Second}
+
+	errc := make(chan error, 8)
+	// P1 loops return nil when their feature is off; only real failures stop the panel.
+	go func() {
+		if err := mn.mesh.Run(ctx); err != nil {
+			errc <- err
+		}
+	}()
+	go func() {
+		if err := mn.runRegistry(ctx); err != nil {
+			errc <- err
+		}
+	}()
+	go func() { errc <- srv.Serve(ctx, grpcLis) }()
+	go func() { errc <- orch.Run(ctx) }()
+	go func() { errc <- runEastWest(ctx, ew) }()
+	go func() { errc <- cfgSync.Run(ctx) }()
+	if certMgr != nil {
+		go func() { errc <- certMgr.Run(ctx) }()
+	}
+	go func() {
+		if err := hs.Serve(httpLis); !errors.Is(err, http.ErrServerClosed) {
+			errc <- err
+		}
+	}()
+	go pruneMetrics(ctx, db, log)
+	go func() { _ = prev.Run(ctx) }()
+	data.run(ctx)
+	if err := bootstrapJoin(ctx, c, db, srv, log); err != nil {
+		log.Warn("bootstrap join token", "err", err)
+	}
+
+	log.Info("berth-panel ready", "version", version, "http", c.httpAddr, "grpc", grpcLis.Addr().String(),
+		"advertise", advertise, "ca_sha256", srv.Fingerprint())
+	select {
+	case <-ctx.Done():
+	case err := <-errc:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			log.Error("component failed", "err", err)
+		}
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = hs.Shutdown(shutdown)
+	drainWebhooks(webhook, 30*time.Second, log)
+	return nil
+}
+
+// ---- previews and webhooks (owner: orchestrator) ----
+
+// previewQuota is the preview limit checker: --max-previews is the default for orgs without
+// their own max_previews (before, the checker ignored the flag and used the built-in 10).
+func previewQuota(maxPreviews int) quota.Checker {
+	return quota.Checker{Defaults: core.Org{MaxPreviews: maxPreviews}}
+}
+
+// drainWebhooks waits (bounded) for accepted webhook events after the HTTP server stopped, so
+// they finish and record their delivery before the store closes. One cut short stays claimed
+// as processing and is processed again by a redelivery once its claim is stale.
+func drainWebhooks(w interface{ Drain(context.Context) bool }, limit time.Duration, log *slog.Logger) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	if !w.Drain(ctx) {
+		log.Warn("shutdown: webhook events still processing; GitHub redeliveries will process them again")
+		return false
+	}
+	return true
+}
+
+// ---- end previews and webhooks ----
+
+// bootstrapJoin writes a join command for the first node when no node exists yet, so a
+// single-host install can enroll its local agent without the UI.
+func bootstrapJoin(ctx context.Context, c config, db *sqlite.DB, srv *agentsrv.Server, log *slog.Logger) error {
+	nodes, err := db.System().ListNodes(ctx)
+	if err != nil || len(nodes) > 0 {
+		return err
+	}
+	token, cmd, expires, err := srv.CreateJoinToken(ctx, true, "bootstrap")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(c.dataDir, "bootstrap-join.env")
+	body := fmt.Sprintf("BERTH_JOIN_TOKEN=%s\nBERTH_CA_SHA256=%s\nBERTH_JOIN_EXPIRES=%s\n# %s\n",
+		token, srv.Fingerprint(), expires.UTC().Format(time.RFC3339), cmd)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		return err
+	}
+	log.Info("no nodes yet: wrote a join token for the first node", "file", path)
+	return nil
+}
+
+func pruneMetrics(ctx context.Context, db *sqlite.DB, log *slog.Logger) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := db.System().PruneMetrics(ctx, time.Now().Add(-7*24*time.Hour)); err != nil {
+				log.Warn("prune metrics", "err", err)
+			}
+		}
+	}
+}
+
+func acmeDirectory(v string) string {
+	switch v {
+	case "", "letsencrypt":
+		return certs.LetsEncrypt
+	case "staging":
+		return certs.LetsEncryptStaging
+	case "pebble":
+		return certs.PebbleLocal
+	}
+	return v
+}
+
+func uniq(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func passthroughHosts(ps []routing.Passthrough) []string {
+	var out []string
+	for _, p := range ps {
+		out = append(out, p.Host)
+	}
+	return out
+}
+
+func nonEmpty(s ...string) []string {
+	var out []string
+	for _, v := range s {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// panelOrigin is scheme://host[:port] of the panel URL ("" when unset or malformed).
+func panelOrigin(panelURL string) string {
+	u, err := url.Parse(panelURL)
+	if err != nil || panelURL == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// listenPorts are the ports of listen addresses (host:port), for the external access policy.
+func listenPorts(addrs ...string) []int {
+	var out []int
+	for _, a := range addrs {
+		if p := dbexternal.PortOf(a); p > 0 {
+			out = append(out, p)
+		}
+	}
+	return out
+}

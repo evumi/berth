@@ -1,0 +1,378 @@
+package agent
+
+// P1 multi-node: mesh membership, the backend address switch after joining, the private
+// registry's CA trust and image pushes through the local Docker daemon.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/moby/moby/api/pkg/authconfig"
+	"github.com/moby/moby/api/types/registry"
+	"github.com/moby/moby/client"
+
+	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/mesh"
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// MeshFile records that this node joined the mesh, so a restart keeps publishing on the mesh IP.
+const MeshFile = "mesh.json"
+
+type meshState struct {
+	LoginServer string    `json:"login_server"`
+	MeshIP      string    `json:"mesh_ip"`
+	JoinedAt    time.Time `json:"joined_at"`
+}
+
+func loadMeshState(dataDir string) (*meshState, bool) {
+	b, err := os.ReadFile(filepath.Join(dataDir, MeshFile))
+	if err != nil {
+		return nil, false
+	}
+	var s meshState
+	if json.Unmarshal(b, &s) != nil || s.MeshIP == "" {
+		return nil, false
+	}
+	return &s, true
+}
+
+func saveMeshState(dataDir string, s *meshState) error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dataDir, MeshFile+".tmp")
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dataDir, MeshFile))
+}
+
+// BackendSwitcher is implemented by runtimes that can move newly published ports to another
+// address (the mesh IP after JoinMesh). Containers already running keep their old binding.
+type BackendSwitcher interface {
+	SetBackendIP(ctx context.Context, ip string) error
+}
+
+// meshRuntime wraps the Docker runtime so the backend IP can change after a mesh join without
+// restarting the agent: docker.Runtime fixes its publish address at construction.
+type meshRuntime struct {
+	opts docker.Options
+
+	mu  sync.RWMutex
+	cur *docker.Runtime
+	old []*docker.Runtime // kept open: in-flight calls may still use them
+}
+
+func newMeshRuntime(ctx context.Context, opts docker.Options) (*meshRuntime, error) {
+	d, err := docker.New(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &meshRuntime{opts: opts, cur: d}, nil
+}
+
+func (m *meshRuntime) rt() *docker.Runtime {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cur
+}
+
+// Exec implements Execer.
+func (m *meshRuntime) Exec(ctx context.Context, req *agentpb.ExecStart) (*ExecHandle, error) {
+	p, err := m.rt().Exec(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &ExecHandle{Proc: p, Argv: p.Argv, Redact: p.Redact}, nil
+}
+
+func (m *meshRuntime) SetBackendIP(ctx context.Context, ip string) error {
+	opts := m.opts
+	opts.BackendIP = ip
+	d, err := docker.New(ctx, opts)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.old = append(m.old, m.cur)
+	m.cur, m.opts = d, opts
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *meshRuntime) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, o := range m.old {
+		_ = o.Close()
+	}
+	return m.cur.Close()
+}
+
+func (m *meshRuntime) Capabilities(ctx context.Context) (docker.Capabilities, error) {
+	return m.rt().Capabilities(ctx)
+}
+func (m *meshRuntime) ListManaged(ctx context.Context) ([]*agentpb.RunningContainer, error) {
+	return m.rt().ListManaged(ctx)
+}
+func (m *meshRuntime) EnsureNetwork(ctx context.Context, req *agentpb.EnsureNetwork) error {
+	return m.rt().EnsureNetwork(ctx, req)
+}
+func (m *meshRuntime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (*agentpb.RunContainerResult, error) {
+	return m.rt().RunContainer(ctx, req)
+}
+func (m *meshRuntime) StopContainer(ctx context.Context, req *agentpb.StopContainer) error {
+	return m.rt().StopContainer(ctx, req)
+}
+func (m *meshRuntime) RemoveContainer(ctx context.Context, id string) error {
+	return m.rt().RemoveContainer(ctx, id)
+}
+func (m *meshRuntime) RemoveInstance(ctx context.Context, instanceID string) error {
+	return m.rt().RemoveInstance(ctx, instanceID)
+}
+func (m *meshRuntime) RemoveVolumes(ctx context.Context, req *agentpb.RemoveVolumes) ([]string, error) {
+	return m.rt().RemoveVolumes(ctx, req)
+}
+func (m *meshRuntime) RemoveNetwork(ctx context.Context, req *agentpb.RemoveNetwork) error {
+	return m.rt().RemoveNetwork(ctx, req)
+}
+
+// The teardown commands must reach Docker through the runtime the agent really uses.
+var (
+	_ InstanceRemover = (*meshRuntime)(nil)
+	_ DataRemover     = (*meshRuntime)(nil)
+	_ InstanceRemover = (*docker.Runtime)(nil)
+	_ DataRemover     = (*docker.Runtime)(nil)
+)
+
+func (m *meshRuntime) PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
+	return m.rt().PullImage(ctx, image, auth)
+}
+func (m *meshRuntime) ContainerRunning(ctx context.Context, id string) (bool, string, error) {
+	return m.rt().ContainerRunning(ctx, id)
+}
+func (m *meshRuntime) ContainerEnv(ctx context.Context, id, key string) (string, bool, error) {
+	return m.rt().ContainerEnv(ctx, id, key)
+}
+func (m *meshRuntime) ContainerSecrets(ctx context.Context, id string) ([]string, error) {
+	return m.rt().ContainerSecrets(ctx, id)
+}
+func (m *meshRuntime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(docker.LogLine)) error {
+	return m.rt().Logs(ctx, req, emit)
+}
+func (m *meshRuntime) Events(ctx context.Context, emit func(*agentpb.ContainerEvent)) error {
+	return m.rt().Events(ctx, emit)
+}
+func (m *meshRuntime) Stats(ctx context.Context) ([]*agentpb.ContainerStats, error) {
+	return m.rt().Stats(ctx)
+}
+
+// ---------- mesh membership ----------
+
+// meshNode tracks this node's mesh address and relay state for Hello and Heartbeat.
+type meshNode struct {
+	joiner  *mesh.Joiner
+	dataDir string
+	rt      Runtime
+
+	mu       sync.Mutex
+	backend  string // current backend IP (what new ports publish on)
+	explicit bool   // --backend-ip was given: never switch
+	meshIP   string
+	relayed  bool
+	joined   bool
+}
+
+func (m *meshNode) snapshot() (backend, meshIP string, relayed bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.backend, m.meshIP, m.relayed
+}
+
+// join runs `tailscale up`, records the result and moves the backend address to the mesh IP.
+func (m *meshNode) join(ctx context.Context, req *agentpb.JoinMesh, hostname string) (*agentpb.MeshResult, error) {
+	if err := m.joiner.Join(ctx, &mesh.Request{
+		LoginServer: req.GetLoginServer(), AuthKey: req.GetAuthKey(), Tags: req.GetTags(), Hostname: hostname,
+	}); err != nil {
+		return nil, err
+	}
+	var ip string
+	var err error
+	// tailscaled may need a moment after `up` returns to report its address.
+	for i := 0; i < 20; i++ {
+		if ip, err = m.joiner.MeshIP(ctx); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("joined, but no mesh IP: %w", err)
+	}
+	if err := saveMeshState(m.dataDir, &meshState{LoginServer: req.GetLoginServer(), MeshIP: ip, JoinedAt: time.Now().UTC()}); err != nil {
+		return nil, fmt.Errorf("save mesh state: %w", err)
+	}
+	if err := m.useBackend(ctx, ip); err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	relayed, _, _ := m.joiner.Relayed(rctx)
+	cancel()
+	m.mu.Lock()
+	m.meshIP, m.relayed, m.joined = ip, relayed, true
+	m.mu.Unlock()
+	return &agentpb.MeshResult{MeshIp: ip, Relayed: relayed}, nil
+}
+
+func (m *meshNode) useBackend(ctx context.Context, ip string) error {
+	m.mu.Lock()
+	explicit, cur := m.explicit, m.backend
+	m.mu.Unlock()
+	if explicit || cur == ip {
+		return nil
+	}
+	if sw, ok := m.rt.(BackendSwitcher); ok {
+		if err := sw.SetBackendIP(ctx, ip); err != nil {
+			return fmt.Errorf("publish on the mesh IP: %w", err)
+		}
+	}
+	m.mu.Lock()
+	m.backend = ip
+	m.mu.Unlock()
+	return nil
+}
+
+// refresh re-reads the mesh IP and relay state (periodically, once joined).
+func (m *meshNode) refresh(ctx context.Context) error {
+	m.mu.Lock()
+	joined := m.joined
+	m.mu.Unlock()
+	if !joined {
+		return nil
+	}
+	ip, err := m.joiner.MeshIP(ctx)
+	if err != nil {
+		return err
+	}
+	if err := m.useBackend(ctx, ip); err != nil {
+		return err
+	}
+	relayed, checked, err := m.joiner.Relayed(ctx)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.meshIP = ip
+	if checked > 0 {
+		m.relayed = relayed
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// meshHostname is the Headscale name for a node id (a DNS label).
+func meshHostname(nodeID string) string {
+	var b strings.Builder
+	b.WriteString("berth-")
+	for _, r := range strings.ToLower(nodeID) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	s := b.String()
+	if len(s) > 63 {
+		s = s[:63]
+	}
+	return strings.TrimRight(s, "-")
+}
+
+// ---------- private registry ----------
+
+var registryHostRE = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$`)
+
+// TrustRegistry writes the panel CA as <certsDir>/<server>/ca.crt so the local Docker daemon
+// accepts the panel registry's certificate (Docker reads certs.d on every connection). The CA
+// comes from node.json, which was pinned by fingerprint at enrollment.
+func TrustRegistry(certsDir, server string, caPEM []byte) error {
+	if !registryHostRE.MatchString(server) || strings.Contains(server, "..") {
+		return fmt.Errorf("invalid registry address %q", server)
+	}
+	if len(caPEM) == 0 {
+		return errors.New("no CA certificate")
+	}
+	dir := filepath.Join(certsDir, server)
+	path := filepath.Join(dir, "ca.crt")
+	if cur, err := os.ReadFile(path); err == nil && bytes.Equal(cur, caPEM) {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, caPEM, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (d *dispatcher) trustRegistry(auth *agentpb.RegistryAuth) error {
+	if auth.GetServer() == "" || d.certsDir == "" || d.caPEM == nil {
+		return nil
+	}
+	return TrustRegistry(d.certsDir, auth.GetServer(), d.caPEM())
+}
+
+// ImagePusher pushes a locally loaded image (Deps.Pusher; default: the local Docker daemon).
+type ImagePusher interface {
+	PushImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error
+}
+
+// dockerPusher pushes through dockerd, which trusts the registry CA via certs.d. BuildKit runs
+// in its own container and would need the CA in its config to push directly.
+type dockerPusher struct{ cli *client.Client }
+
+func newDockerPusher() (*dockerPusher, error) {
+	cli, err := client.New(client.FromEnv)
+	if err != nil {
+		return nil, err
+	}
+	return &dockerPusher{cli: cli}, nil
+}
+
+func (p *dockerPusher) Close() error { return p.cli.Close() }
+
+func (p *dockerPusher) PushImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
+	enc := ""
+	if auth != nil {
+		var err error
+		enc, err = authconfig.Encode(registry.AuthConfig{Username: auth.GetUsername(), Password: auth.GetPassword(), ServerAddress: auth.GetServer()})
+		if err != nil {
+			return err
+		}
+	}
+	resp, err := p.cli.ImagePush(ctx, image, client.ImagePushOptions{RegistryAuth: enc})
+	if err != nil {
+		return fmt.Errorf("push %s: %w", image, err)
+	}
+	defer resp.Close()
+	if err := resp.Wait(ctx); err != nil {
+		return fmt.Errorf("push %s: %w", image, err)
+	}
+	return nil
+}

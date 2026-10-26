@@ -1,0 +1,842 @@
+# Panel REST API (`/api/v1`)
+
+JSON in and out. Times are RFC 3339 UTC; an unset time is sent as `0001-01-01T00:00:00Z` and
+means "absent". IDs are opaque strings (prefix + 20 random base32 chars, e.g. `prj_…`, `svc_…`).
+
+## Conventions
+
+- **Auth**: cookie `berth_session` (HttpOnly, Secure when TLS, SameSite=Lax), opaque token whose
+  SHA-256 is stored. State-changing requests also need header `X-Berth-CSRF` equal to cookie
+  `berth_csrf` (double submit). `berth_csrf` is deliberately **not** HttpOnly (same Secure and
+  SameSite flags, same lifetime) so the SPA can read it from `document.cookie`; it is not a
+  credential on its own. Login and setup set both cookies; logout clears both. API tokens for
+  CLI are out of scope until later.
+- **Known-device cookie**: a successful login or setup also sets `berth_device` (HttpOnly,
+  `SameSite=Strict`, `Path=/api/v1/auth`, 90 days), a value signed with a key derived from the
+  panel master key and bound to the user id and email. It is not a credential (it never logs
+  anyone in and logout keeps it); it only exempts that browser from the per-email login cap
+  (see `POST /auth/login`).
+- **Org scoping**: every tenant route is under `/api/v1/orgs/{org}` where `{org}` is the org id.
+  Middleware loads the caller's membership; no membership → `404`. Role checks: viewer = read,
+  member = write, owner = members, quotas, deleting projects, reading the audit log.
+- **Errors**: `{"error": {"code": "...", "message": "human readable", "field": "optional"}}`.
+  Codes: `not_found` 404, `conflict` 409, `invalid` 422 (and 415, below), `forbidden` 403,
+  `unauthorized` 401, `quota_exceeded` 429 (422 for the config 5 MB cap, see Config), `rate_limited` 429 (login; with `Retry-After`),
+  `too_large` 413, `unavailable` 503 (a backing service is not configured, e.g. no deployment
+  orchestrator, log source or node enrollment), `not_implemented` 501, `internal` 500 (generic
+  message), `storage_unreachable` 422 (backup target endpoint refused or not reachable; no
+  network details, see Backups). `field` names the offending input with dots and indexes as in the request body
+  (`name`, `source.image`, `health.path`, `items[2].value`, `hostname`); it is omitted when the
+  error is not about one field. Requests with a body must be `Content-Type: application/json`
+  (else 415 `invalid`). Messages are English, safe to show, and never contain secret values;
+  clients localize by `code`.
+- Creates return 201, deletes and logout 204.
+- **Lists**: every list endpoint (each GET below that returns several objects, and the
+  variables PUT/copy responses) answers `{"items": [...], "next": "cursor or empty"}`; `items`
+  is never null. Only the audit log and a service's deployments page today; elsewhere `next` is `""`.
+- **Live updates**: SSE endpoints send `event: <type>\ndata: <json>\n\n`.
+
+## Auth and account
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/setup` | `{needs_setup: bool}`; true when there are no users |
+| POST | `/setup` | `{email, password, name, org_name}`; only when no users; creates owner + first org, logs in |
+| POST | `/auth/login` | `{email, password}` → sets cookies, `{user}`. Rate limited (below): 429 `rate_limited` with `Retry-After` in seconds |
+| POST | `/auth/logout` | also ends at once every open terminal of this session (`revoked`, see Terminal) |
+| GET | `/me` | `{user, orgs: [{org, role}], platform_admin, base_domain, public_ip}`. `base_domain` is the platform base domain (may be `""`), `public_ip` the address used for `sslip.io` names; together they let a client preview generated hostnames (see Domains) |
+| POST | `/orgs` | `{name}` → org (caller becomes owner) |
+
+**Login limits.** Clients are keyed by address block: an IPv4 client by its address, an IPv6
+client by its /64 (the client address comes from `X-Forwarded-For` only when the peer is a
+trusted proxy, `--trusted-proxy`). A (client, email) pair gets 10 attempts, then waits 1 s, 2 s,
+4 s, ... (at most 15 min) between attempts; a success or 15 quiet minutes reset it. Each client
+may make 300 attempts per 15 minutes across all emails, each IPv4 /24 or IPv6 /48 1,000. Each
+email may get 100 attempts per 15-minute window from all clients together; after that, for
+the rest of the window, a client must wait 30 s before its first attempt on that email and twice
+as long before each following one (at most 15 min). Retrying early does not extend the wait, so
+the owner on a fresh browser gets in after at most 30 s during an attack; a browser with a valid
+known-device cookie for that email skips the per-email cap entirely (its own pair backoff still
+applies).
+
+## Org
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}` | org |
+| PATCH | `/orgs/{org}` | owner: `{name?, terminal_for_members?}`; quota fields (`max_services`, `max_memory_mb`, `max_cpu_milli`, `max_previews`) need a platform admin. Only the fields sent are written, so concurrent PATCHes of different fields do not undo each other. Audited as `org.update` with meta `{"changes": {"<field>": {"old": ..., "new": ...}}}` for each field whose value changed. Turning `terminal_for_members` off ends members' open terminals at once |
+| GET | `/orgs/{org}/members` | list of `{user, role}` |
+| POST | `/orgs/{org}/members` | owner: `{email, role}` → 201 `{user, role}`; the user must exist (404 `not_found` otherwise; invites later), 409 if already a member |
+| PATCH | `/orgs/{org}/members/{user}` | owner: `{role}` → `{user, role}`; `{user}` is the user id; the last owner cannot be demoted (409). Open terminals of that user in the org that the new role does not allow end at once |
+| DELETE | `/orgs/{org}/members/{user}` | owner; the user's open terminals in the org end at once |
+| GET | `/orgs/{org}/audit?before=&limit=` | owner: newest first, `limit` 1–200 (default 50). Items `{id, org_id, actor_id, action, target, meta?, at}`; `meta` is a JSON string. When a full page comes back, `next` is an opaque cursor (the last entry's time and id) to pass as `before` for the following page; entries that share a timestamp are neither skipped nor repeated. `before` also accepts an RFC 3339 time (entries strictly older; kept for older clients). A malformed `before` is 422 `invalid` |
+
+## Projects and environments
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/projects` | |
+| POST | `/orgs/{org}/projects` | `{name}` → `{project, production_environment}` |
+| GET/PATCH/DELETE | `/orgs/{org}/projects/{project}` | PATCH `{name?, previews_enabled?, preview_idle_hours?, protection?, toolbar?}` (see "Preview protection and toolbar"); turning `previews_enabled` off tears down every open preview of the project at once (as a closed pull request, below; audited `project.previews_closed`). DELETE (owner) deletes every service in every environment (production and previews) like a service DELETE, then the project → 200 delete report (below) |
+| GET | `/orgs/{org}/projects/{project}/environments` | |
+| POST | `/orgs/{org}/environments/{env}/approve` | member: approve a fork PR preview (P1) |
+| POST | `/orgs/{org}/environments/{env}/wake` | P1 |
+
+## Services
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances}]`, one entry per non-deleted environment (see below) |
+| POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, volumes, stateful, volume_overlap`); defaults applied; returns service. Does not deploy. |
+| GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below) |
+| GET | `/orgs/{org}/services/{service}/check` | zero-downtime readiness hints, list of `{level: warn|info, code, message}` (codes below) |
+
+**Deleting a service or a project** (ARCHITECTURE §17). In order: the service is marked
+deleting (no deployment is created or started for it any more; a `POST .../deployments` answers
+404), deployments in progress are cancelled (a build is cancelled on its node, a container whose
+start was in flight is removed by instance id), queued ones are cancelled, its volumes (and, for a
+project, its environment networks) are queued for removal on every node that held them, every
+container in every environment is taken out of the routes and stopped, link variables a deleted
+database gave its linked services are removed (`POSTGRES_URL`, `LIBSQL_URL` + `LIBSQL_AUTH_TOKEN`,
+...; a key another remaining database of the same kind also sets on that service is kept; the
+linked services keep running with the old value until their next deployment), the rows go
+(deployments, logs, events, variables, domains, external access, holds, signing keys, backup
+schedule, volume pins, metrics), and routes are pushed without its hostnames (their certificates
+are no longer renewed). Volumes are removed once their containers are gone. A node that cannot be
+reached does not hold the delete up: its containers and volumes are queued durably and removed
+when it reconnects. **Backups already in S3 are kept** (`[<prefix>/]<org>/<service>/...` in the
+org's bucket; no new backups are taken and retention no longer prunes them). The answer:
+
+```json
+{"services": ["svc_…"], "containers_stopped": 2, "containers_queued": 0, "deployments_cancelled": 1,
+ "volumes_removed": ["berth-org_…-svc_…-env_…-data"], "volumes_queued": 0,
+ "domains": ["api.example.com"], "external_ports": [25432],
+ "unlinked_variables": ["svc_web/env_prod/POSTGRES_URL"], "warnings": ["…"]}
+```
+
+Lists are always arrays. `containers_queued` / `volumes_queued` count what waits for a node to
+reconnect; `warnings` (optional) says so in words, and reports a route push that did not reach
+every ingress yet. Never a variable value. Audited as `service.delete` / `project.delete` with the
+same fields.
+
+Service list `environments[]` entries:
+
+- `status`, `deployment_id`: the latest deployment in that environment; both absent when it was
+  never deployed there.
+- `live_deployment_id`: the deployment serving traffic, if any.
+- `updated_at`: when the latest deployment finished, or when it was created while it is running.
+- `url`: `https://` + the first custom domain, else the generated hostname; absent when the
+  service has no domain in that environment.
+- `instances`: healthy instances of the live deployment (0 when nothing is live).
+
+Service body rules:
+
+- `source`: `{type: git, repo_url, branch?, subdir?, dockerfile_path?}` or
+  `{type: image, image}`; fields of the other type are dropped. `image` must not be in the
+  panel registry (its host) or start with `berth/` (`docker.io/berth/`): those names are
+  reserved for images Berth builds (422 `source.image`; also for compose/template imports).
+- Defaults for zero/absent fields: `replicas` 1, `strategy` `bluegreen` (`recreate` when
+  `stateful`), `health` `{interval_seconds: 2, timeout_seconds: 2, healthy_threshold: 2,
+  start_timeout_seconds: 120}` (no `path` = TCP connect; Postgres, MySQL, Redis and MongoDB services use their
+  engine's readiness probe instead), `resources` `{cpu_milli: 1000,
+  memory_mb: 512}`, `drain_seconds` 30, `stop_grace_seconds` 10. `canary_percent` (1–99) is
+  required for `canary` and reset to 0 for the other strategies.
+- Health timing: the start-up check probes right after the container starts, retries a failure
+  after 100 ms with gaps growing 1.25x up to `interval_seconds`, and confirms a pass 200 ms later,
+  so `interval_seconds` is the slowest start-up probe rate, not a wait per probe. `timeout_seconds`
+  bounds one probe, `healthy_threshold` counts passes in a row, `start_timeout_seconds` bounds the
+  whole check (ARCHITECTURE §3 step 4).
+- A service with `volumes` is always `stateful` (forced `true`, so `recreate` and `replicas` 1;
+  a body with `replicas` above 1 gets 422 `replicas`) unless `volume_overlap` is on: two copies
+  never share a volume by accident. (Migration 0015 applied this to existing services: those
+  that already ran several replicas on their volumes got `volume_overlap`, the others
+  `stateful`.)
+- `volume_overlap` (default `false`): two copies may mount the service's volumes at the same
+  time during a deploy, so a service with volumes deploys without downtime. It makes a service
+  with volumes non-stateful (`stateful` is forced `false`); every copy still runs on the node
+  that holds the volumes. Database services reject it (422, field `volume_overlap`). On a
+  service without volumes it means nothing: it is cleared and `stateful` is left as it was. A
+  PATCH that turns it on moves `strategy: recreate` to `bluegreen` unless the body names a
+  strategy; a PATCH that turns it off makes a service with volumes `stateful` again
+  (`recreate`, `replicas` 1). A change is audited as `service.update` with
+  `meta.changes.volume_overlap: {old, new}`.
+- PATCH merges the body onto the stored service: absent fields keep their value, including
+  fields nested in `source`, `health` and `resources`; send `""` to clear a string such as
+  `health.path` or `source.subdir`. Arrays are replaced, so `command: []` clears the command.
+  Changing `source.type` replaces the whole source. The name (and so the slug) is kept on PATCH
+  unless sent; the slug never changes. A service never becomes a database and a database never
+  becomes another kind of service or another engine: changing `source.type` to or from
+  `database` is 422 field `source.type`, changing `source.database_kind` 422 field
+  `source.database_kind` (a database's credentials can be revealed, AGENTS.md rule 3).
+- A service connected through the GitHub App (`source.github_repo_id` set) keeps its
+  repository: a PATCH whose `source.repo_url` differs from the stored one (ignoring case, a
+  trailing `/` and `.git`) is `422 invalid`, field `source.repo_url`. Create a new service to
+  build another repository.
+
+Readiness hint codes (`check`), each with an English `message`:
+
+| Code | Level | Meaning |
+|---|---|---|
+| `public_without_port` | warn | public but `port` is 0, so nothing can reach it |
+| `no_health_path` | warn | a port but no `health.path`: readiness is only a TCP connect |
+| `stateful_recreate` | warn | stateful services always deploy with recreate (briefly down: stop old → new healthy, about the app's stop + start time) |
+| `recreate_downtime` | warn | strategy `recreate` on a non-stateful service (downtime) |
+| `single_replica_recreate` | info | one replica + recreate: down during each deploy and node restart |
+| `single_replica` | info | one replica with a port: zero-downtime deploys, but no redundancy |
+| `volumes_not_stateful` | warn | volumes on a non-stateful service without `volume_overlap`; no longer produced for saved services (volumes imply `stateful`), kept for older clients |
+| `volume_overlap` | info | `volume_overlap` is on: copies share the volumes during deploys, all on the volume node |
+| `short_drain` | info | `drain_seconds` < 5 with a port |
+| `short_stop_grace` | info | `stop_grace_seconds` < 2 |
+| `start_timeout_too_short` | warn | `start_timeout_seconds` < `interval_seconds` × `healthy_threshold`, so a deploy fails unless the app is ready almost at once |
+
+## Variables (write-only)
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/environments/{env}/variables` | list of `{id, key, last4, service_id, build_time, updated_at, updated_by}`, never values; `service_id` `""` = all services of the environment |
+| PUT | `/orgs/{org}/environments/{env}/variables` | member: `{items: [{key, value, service_id?, build_time?}]}` upsert 1–500 by (service_id, key); value required. Returns the stored rows as a list (same shape as GET) |
+| DELETE | `/orgs/{org}/variables/{variable}` | member |
+| POST | `/orgs/{org}/environments/{env}/variables/copy` | member: `{from_environment, keys: [...]}` copy selected keys server side (e.g. production → preview, same project); values never leave the server; returns `{items: [copied rows], next: "", copied: n, missing: [keys not found]}` |
+
+Keys: `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, not starting with `BERTH_` (any case). Values up to 64 KiB.
+`last4` is the last 4 characters of values of 20 characters or more, the last 2 for 12–19, and
+`""` for shorter values, so a hint never gives away a large share of a short secret (the web
+shows `••••` when it is empty). The backup target's `secret_key_last4` follows the same rule.
+
+## Domains
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/services/{service}/domains?environment=` | list of `{id, service_id, environment_id, hostname, generated, cert_status, cert_error?, created_at}` |
+| POST | `/orgs/{org}/services/{service}/domains` | member: `{environment_id, hostname}` → 201 domain. Hostname is lowercased; it must not be under the platform base domain (or `sslip.io` without one) unless it is the generated name; never the panel host, the Headscale or DERP host (422); unique across all orgs (409, `field: hostname`) |
+| DELETE | `/orgs/{org}/domains/{domain}` | member |
+
+Generated hostname of a service in an environment: `<service slug>-<env name>.<org slug>.<base_domain>`
+when `base_domain` is set, else `<service slug>-<env name>-<org slug>.<public_ip>.sslip.io`; each
+DNS label is cut to 63 characters. The service slug is the name lowercased with runs of other
+characters turned into `-`, at most 32 characters.
+
+## Deployments
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/orgs/{org}/services/{service}/deployments` | member: `{environment_id, ref?}` → 201 deployment (status queued). `ref` is a 7–40 hex commit SHA (git services only). In a preview environment without `ref`, a git service of the pull request's repository is queued with the preview's approved head commit (`commit_sha` is set in the answer; 409 when the preview has none or is `pending_approval`/`deleted`), and a git service of another repository with its branch head (GitHub App services), else the image of its last live deployment in the preview or in production, else its configured branch. Cancels older queued deployments of the same service+env. A public service with a port gets its generated domain on the first deployment request in each environment. 503 `unavailable` when the panel runs without a deployment orchestrator (nothing is created) |
+| POST | `/orgs/{org}/deployments/{deployment}/rollback` | member: no body → 201 new deployment reusing that deployment's image (422 when it has none); 503 like above |
+| POST | `/orgs/{org}/deployments/{deployment}/cancel` | member: no body → the deployment, now `cancelled`; only before `switching` (else 409); a `recreate` deployment enters `switching` before it stops the previous version, so it cannot be cancelled after that |
+| GET | `/orgs/{org}/services/{service}/deployments?environment=&status=&before=&limit=` | newest first, all environments unless `environment` is set; `status` is a comma-separated list of statuses (any of them matches); `limit` 1–100 (default 20). When a full page comes back, `next` is an opaque cursor (the last deployment's time and id) to pass as `before`; deployments that share a timestamp are neither skipped nor repeated. An unknown status or malformed `before` is 422 `invalid` |
+| GET | `/orgs/{org}/deployments/{deployment}` | `{deployment, events, instances}` |
+| GET | `/orgs/{org}/deployments/{deployment}/build-log` | text/plain, the stored deployment log (last 1 MB); empty once the logs were pruned. Every source has one: for a repository source the build output, then for every source the run phase (image pull summary, container start, each instance's start-up output until its health check, prefixed `[<instance short id>] `, redacted, then the route switch). Sections start with `==> ` (`Build`, `Deploy`, `Live`, `Failed`, `Cancelled`). Deployments made before this log existed, or run by older agents, have fewer lines (no pull progress or container output) |
+| GET (SSE) | `/orgs/{org}/deployments/{deployment}/stream` | see below |
+
+Every deployment carries `logs_pruned` (bool): its build log and events were deleted by log
+retention (per service and environment, the newest 10 deployments created within 5 days keep
+theirs; running and live deployments always do; panel flags `--deploy-log-keep` and
+`--deploy-log-days`, each at least 1). The deployment itself, and rolling back to it, stay available.
+
+Deployment stream events, in order:
+
+1. `status` `{status, error?}`: the current status. For a terminal status the stream then closes.
+2. For a running deployment with a stored build log: one `build_log` `{chunk}` holding the whole
+   log so far, then live events:
+   - `status` `{status, error?}` on every transition; `error` (human readable, no secrets) is
+     set on a terminal status when the deployment failed. The stream closes after a terminal
+     status.
+   - `event`: a DeployEvent `{deployment_id, at, status?, message}`.
+   - `build_log` `{chunk}`: new deployment log text (UTF-8, may hold several lines; the name is
+     historical, it carries the run phase too).
+   - `: ping` comments every 15 s.
+
+The replay starts from the beginning on every (re)connect, so a client resets its log text
+when the stream opens. A chunk published while the stored log is read can appear twice. Without
+a deployment orchestrator the stream answers 503 `unavailable` for a running deployment.
+
+## Logs and metrics
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET (SSE) | `/orgs/{org}/services/{service}/logs?environment=&tail=200&follow=1&instance=&since=` | event `log`: `{instance_id, at, stderr, line}`; `since` (RFC 3339, nanoseconds allowed) starts after that time, so a client reconnects with the `at` of the last line it showed; nodes apply it with whole-second precision, so the rest of that second comes again and the client drops lines it already has; a malformed `since` is 422 |
+| GET | `/orgs/{org}/services/{service}/metrics?environment=&since=` | list of `{instance_id, points: [{at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes}]}` for the instances currently running; `since` defaults to 1 h ago, at most 7 days back |
+
+Metric points are 1-minute buckets, oldest first. `cpu_milli` and `memory_mb` are the bucket's
+averages. `net_rx_bytes` / `net_tx_bytes` are **per-point deltas**: bytes received / sent since
+the instance's previous point (normally the minute before; longer across gaps). The panel
+stores Docker's cumulative counters and the API converts; a point with no earlier point, or
+after a counter reset (container restart), counts the whole counter. Rate = delta ÷ seconds
+since the previous point (60 for the first).
+
+## Terminal
+
+An interactive shell in a running instance's container (ARCHITECTURE §13).
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/services/{service}/instances?environment=` | running instances (`starting`, `healthy`, `draining`) of the service in the environment (default production), newest first: `{id, deployment_id, node_id, node_name, node_online, state, created_at}` |
+| GET (WebSocket) | `/orgs/{org}/instances/{instance}/terminal?csrf=&cols=80&rows=24&shell=` | see below |
+
+**Permission.** Owners; members only when the org's `terminal_for_members` is true (default
+false, owners change it with `PATCH /orgs/{org}`); viewers never.
+
+**Handshake.** Answered with a plain HTTP error, and the socket never opens, when: there is no
+session (401), the caller is not a member of the org (404), the instance is not one of the org's
+(404, also for another org's id), the `Origin` header is missing or is neither the panel origin
+(`--panel-url`) nor the request's own host (`https://` only on a TLS panel) (403), or the
+`csrf` query parameter is missing or differs from the `berth_csrf` cookie (403; browsers cannot
+set headers on a WebSocket, so the double-submit token travels in the query). A request that is
+not a WebSocket upgrade gets the HTTP error of the first failing check, else 400.
+
+Query: `cols` 1–500 and `rows` 1–200 (defaults 80×24), `shell` `sh` | `bash` | `ash` (absolute
+`/bin/<name>`) or absent: the first of `/bin/sh`, `/bin/bash`, `/bin/ash`, `busybox sh` that
+exists in the image. Nothing else from the request reaches the command line.
+
+**After the upgrade** every failure is one text frame and a close (1008):
+`{"type":"error","code":"<code>","message":"<English, safe to show>"}`. Codes: `forbidden`
+(role or org setting), `not_found` (the instance or its container is not running), `invalid`
+(bad `cols`/`rows`/`shell`), `node_offline` (the node is offline or disconnected, also during a
+session), `session_limit` (3 per user and 10 per org on the panel, 16 per node on the agent),
+`node_session_limit` (the panel already relays 16 terminals to the instance's node),
+`node_share_limit` (the org already has 8 terminals, half of the node's slots, on that node),
+`unavailable` (a panel without the agent server), `no_shell`, `idle_timeout` (15 minutes without
+input), `max_duration` (1 hour), input frames over 64 KiB (the socket is closed with 1009,
+message too big; split pastes into smaller frames), `output_overflow` (the browser fell 256 messages
+behind), `input_overflow` (the process does not read its input), `node_busy` (the node's stream
+did not take terminal input for 5 s), `revoked` (see below), `internal`.
+
+**Revocation.** An open terminal re-checks its access every 30 s, and at once when a member is
+removed or has their role changed, when `terminal_for_members` changes, and on logout: the
+login session must still be valid, the caller still a member whose role may open terminals
+(owner, or member while `terminal_for_members` is on), and the instance still running in the
+same container. A failed check ends the socket with
+`{"type":"error","code":"revoked","message":"..."}` and close 1008 (`not_found` instead when the
+instance stopped), and hangs the process up. An expired session is noticed at the next 30 s check.
+
+**Framing.**
+
+- Binary frames are terminal bytes in both directions: keystrokes (UTF-8) from the browser, PTY
+  output from the container (passed through the agent's redactor, best effort; see §13 of the
+  architecture: a shell can still print environment values in other forms).
+- Server → client text: `{"type":"ready","shell":"/bin/sh"}` once the process runs, and when it
+  ends `{"type":"exit","code":N}` followed by a normal close (1000). `code` is -1 when unknown.
+- Client → server text: `{"type":"resize","cols":N,"rows":N}` (clamped to the limits above);
+  other text frames are ignored.
+- The client ends a session by closing the socket; the process is hung up (SIGHUP, then SIGKILL
+  2 s later). The panel pings every 30 s.
+- Input is paced at 256 KiB/s per session after a 64 KiB burst: the panel stops reading the
+  socket while it waits, so a large paste arrives intact, only slower.
+
+**Audit.** `terminal.open` and `terminal.close` (target `instance:<id>`, meta `instance`,
+`service`, `environment`, `shell`, and on close `duration_seconds`, `exit_code`, `reason`:
+`exit`, `closed`, `revoked` or an error code). Typed input and output are never logged or audited.
+
+## Nodes (platform; P1, visible to owners of the first org = platform admins)
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/nodes` | admin: list of nodes |
+| POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
+| PATCH | `/nodes/{node}` | admin: `{public_address}`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`. Returns the node. Audited as `node.public_address` in the platform org |
+| DELETE | `/nodes/{node}` | admin: stops the node's containers while it is still connected, marks every instance on it stopped (out of the routes; its external ports and its stateful services' single-copy guard are released), drops its cleanup queue and its external-access pins, revokes its certificate, removes it from Headscale and queues a redeploy of each service that ran there. Data volumes on the machine are left alone; services with volumes start on new, empty ones elsewhere (with a warning) |
+
+Platform admin = owner role in the org created by `/setup`.
+
+A node is `{id, name, status, ingress, worker, backend_ip, public_ip?, public_address, mesh_relayed, runsc,
+version, cpu_milli, memory_mb, external_allowlist, external_allowlist_error?, external_ports,
+edge_proxy, edge_port?, warnings, last_seen, created_at}` (`public_ip`: what the agent detected: its `--public-ip`, a
+public interface address or the cloud metadata external IP, refreshed by heartbeats;
+`public_address`: the admin's override, `""` when unset; `external_*`: whether the agent enforces database external
+port allowlists, why not, and how many external ports it publishes; `edge_proxy`: an ingress
+node's edge proxy is listening, `edge_port` its loopback port, never a database external port). `warnings` is always an array
+(empty when all is well) of human-readable sentences for the operator, refreshed from the
+agent's Hello and heartbeats; one per problem, currently: container network isolation not
+enforced (the agent is not root, iptables failed, or an older agent; the reason is appended),
+database external access allowlists not enforced (only on a node that publishes external
+ports; the reason is appended), the edge proxy of an ingress node not running (protected
+hostnames answer 503 there; the reason is appended), mesh traffic relayed through DERP, and gVisor (`runsc`) missing. Clients show them as they are
+and must not parse them.
+
+## GitHub (P1)
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/github/app?org=` | `{configured, install_url}`. With `org` (caller needs the member role there) the URL carries a signed install `state` bound to that org and the caller, valid 1 h |
+| GET | `/github/setup?installation_id=&state=` | the GitHub App's **Setup URL** (browser redirect after install, session cookie required): connects the installation, then redirects to `/o/{org}/settings?github=connected` (or `?github=error&reason=<code>`) |
+| POST | `/orgs/{org}/github/installations` | member: `{installation_id, state}` → installation (201). Same checks as the setup URL; for clients that handle the redirect themselves |
+| GET | `/orgs/{org}/github/repos` | repos of the org's installations (cached 1 min): `[{id, full_name, clone_url, html_url, default_branch, private, installation_id}]` |
+| POST | `/github/webhook` | public; HMAC-SHA256 `X-Hub-Signature-256` required (constant-time), empty secret rejects all (503). Replays answer 200 and do nothing: a delivery is recognised for 24 h by its `X-GitHub-Delivery` id **and** by the SHA-256 of the signed body (the id is not signed). A copy that arrives while the same delivery is still being processed answers 503 with `Retry-After: 60` (GitHub retries it). Valid events answer 202 and are processed after the response; a delivery whose processing failed is forgotten, so a redelivery from GitHub (same id and body) processes it again |
+
+- **Connecting an installation.** GitHub cannot tell the panel which GitHub user installed the
+  app without user OAuth, so the panel accepts an installation only when: the `state` verifies
+  for this org and the calling user; the installation exists for this app (checked with the app
+  JWT); it was created or updated after the state was issued (minus 2 min skew), so an old
+  installation id cannot be claimed with a fresh state; and it is not linked to another org.
+  Errors: bad or expired state `422 invalid` (`field: state`), unknown installation `404`, an
+  installation linked to another org `409 conflict` "cannot connect this installation" (checked
+  last and worded so it does not say who holds it), GitHub failures `502 github_error`, app not
+  configured `503`. Other conflicts (for example on approve or wake) are the generic `409
+  conflict`.
+- **Services.** `POST /projects/{project}/services` accepts `source.github_repo_id` for git
+  sources only when one of the org's installations can access that repository (verified against
+  GitHub, else `422`, field `source.github_repo_id`). `repo_url` is then replaced by the
+  repository's clone URL and an empty `branch` by its default branch. Deployments of such a
+  service clone GitHub's `clone_url` for that repository id (looked up through the installation,
+  cached 1 min; it must be https on the configured GitHub host), never the stored `repo_url`,
+  with an installation token scoped to that one repository with `contents:read`. The
+  repository URL of such a service cannot be changed (see Services).
+- **Webhook events.** `push` to a service's branch (empty branch = the repository's default
+  branch) queues a production deployment (`trigger: push`, commit SHA and first line of the
+  message) of every git service connected to that repository in the org that owns the
+  installation. A push is ignored when its `repository.pushed_at` is older than the latest push
+  processed for that branch (or the same push again), and per service when the newest
+  deployment of the service in production that did not fail or get cancelled is already that
+  commit. `pull_request` `opened|reopened|synchronize|closed` manage previews (below).
+  `installation` `deleted` removes the link and disconnects the services of its repositories;
+  `installation_repositories` `removed` disconnects the services of the removed repositories
+  (`github_repo_id` cleared, `repo_url` kept). The org always comes from the panel's own
+  installation table, never from the payload.
+- **Feedback.** Every deployment of a connected service sets a commit status
+  (`berth/<service>/<environment>`: pending → success | failure | error) and every preview keeps
+  one pull request comment up to date (edited in place, recreated if deleted) with each
+  service's status and URL. Feedback is sent in the background with retries and rate-limit
+  waits; it never delays a deployment and never contains variable values or error text.
+
+## Previews (P1)
+
+- Created by GitHub `pull_request` webhooks for projects with `previews_enabled` that have a
+  service connected to the pull request's repository. A preview is keyed by (project, base
+  repository id, PR number): pull requests of two repositories with the same number are two
+  previews. Environment name `pr-<n>`; in a project whose services come from more than one
+  GitHub repository, `pr-<n>-<repo>` (the repository name in lowercase letters, digits and `-`,
+  at most 20 characters; `pr-<n>-r<repo id>` if that name is taken). The environment carries
+  `pr_repo_id`.
+- `GET /orgs/{org}/projects/{project}/environments` lists them (`kind = preview`, `status`,
+  `pr_number`, `branch`, `head_sha`, `from_fork`, `last_active`, `url` = the first generated
+  hostname).
+- Deploys: services connected to the pull request's repository deploy its head commit
+  (`trigger: pr`) on `opened`, `reopened` and `synchronize`; every other service of the project
+  is started once, when nothing of it runs in the preview. Every preview deployment is queued
+  with its commit (the approved head for the pull request's repository; the branch head or last
+  live image for others), and the orchestrator refuses to build or start anything in a preview
+  that is `pending_approval` or `deleted` (the deployment fails with that reason). `closed`
+  (also for a project that turned previews off since) marks it `deleted`, cancels its
+  deployments, stops every instance, removes its volumes and its environment network on every
+  node (queued for a node that cannot be reached), deletes its domains and revokes its share
+  links. Its rows, variables and history stay; `reopened` reuses it, on new, empty volumes. A
+  sleeping preview keeps its volumes (sleep only stops containers).
+- Hostnames: `<service>-<env name>.<org slug>.preview.<base domain>` (covered by the wildcard
+  `*.<org slug>.preview.<base domain>` with DNS-01), else
+  `<service>-<env name>-<org slug>.<public ip>.sslip.io`. System variables `PREVIEW_URL`
+  (`https://` + the service's generated hostname) and `PR_NUMBER`.
+- **Fork pull requests** (head repository differs from the base) start as `pending_approval`:
+  nothing is deployed and no variable is copied. `POST /environments/{env}/approve` (member,
+  optional body `{head_sha}`: when set it must equal the commit waiting for approval, else 409;
+  also 409 when a new commit arrived while the approval was being recorded) copies the preview
+  keys and deploys. Every new commit on a fork goes back to
+  `pending_approval`: its queued, building and starting deployments are cancelled, and the
+  approved version's instances keep running until the next approval.
+- **Variables** (rule 7): a preview starts with no variables except the keys the project lists
+  in `preview_copy_keys`, copied server side from production when the preview is created (fork:
+  when approved). Set them with `PATCH /projects/{project}` `{preview_copy_keys: ["KEY", ...]}`
+  (at most 200 valid keys; the list replaces the previous one; `GET`/`PATCH` of a project return
+  it). Other preview variables are set like any environment's; `variables/copy` copies chosen
+  keys later.
+- **Sleep and wake.** A preview with neither traffic nor deployments for `preview_idle_hours`
+  (default 24) goes `sleeping`: its containers stop, deployment rows stay, and its hostnames
+  route to the panel, which serves a small page ("正在唤醒预览环境…", HTTP 503, refreshes every
+  5 s) and wakes it by redeploying the images of its last live deployments (`trigger: wake`, no
+  rebuild). `POST /environments/{env}/wake` does the same (409 unless it is a sleeping preview;
+  an active one is returned unchanged). Traffic comes from Traefik's per-router request
+  counters (scraped by ingress agents).
+- **Limit.** An org has at most `max_previews` (default: the panel's `--max-previews`, 10
+  unless set) previews that are not deleted (`active`, `sleeping` and `pending_approval` all
+  count). A pull request that would create one
+  more (or reopen a deleted one) gets no preview and one plain-language PR comment saying why
+  (on `opened`/`reopened`); nothing else is put to sleep for it. A later push to the pull request
+  creates the preview once there is room (a push that raced the close of its pull request never
+  brings the closed preview back). When the limit is lowered below the number of awake
+  previews, waking or approving one puts the least recently active `active` ones to sleep.
+
+## Preview protection and toolbar
+
+ARCHITECTURE "Preview protection and toolbar" has the flow and the trust model.
+
+- **Project settings.** Every project carries
+  `protection: {previews, production, forward_user}` (defaults `true`, `false`, `false`) and
+  `toolbar: {previews, production}` (defaults `true`, `false`) in `GET`/list/`PATCH` of
+  `/orgs/{org}/projects/{project}`. `PATCH` takes partial objects
+  (`{"protection": {"production": true}}`); absent fields keep their value. Member role.
+  A change is audited (`project.protection`) and pushed to the ingress nodes before the
+  response. When that push did not reach every ingress node the change is still saved and the
+  response adds `routes_warning` (a sentence, naming no node): protection may not be in force
+  everywhere until the next route push. Projects that existed before this feature have previews protected and the toolbar
+  on previews.
+  - A **protected** environment answers only visitors signed in to Berth as a member (any role)
+    of the org, or holding a share link. Browsers are sent to the panel to sign in; other
+    clients (no `Accept: text/html`, or not `GET`/`HEAD`) get `401` with
+    `WWW-Authenticate: Berth realm="preview"`.
+  - `forward_user` adds `X-Berth-User: <email>` to requests of signed-in visitors (not share
+    link visitors). Any `X-Berth-*` header a client sends is always removed, also spelled
+    with `_` (`X_Berth_User`).
+  - Responses of protected environments are `Cache-Control: private` (an app's `public` and
+    `s-maxage` are dropped; `no-store` stays) with `Vary: Cookie`.
+  - The **toolbar** is injected into `200 text/html` responses of browser navigations, while
+    streaming (the response is chunked; `Vary: Accept`).
+  - An ingress node whose edge proxy is not running answers protected hostnames with 503 and
+    serves toolbar-only hostnames without the toolbar (ARCHITECTURE "Edge availability").
+  - Paths under `/_berth/` on every protected or toolbar hostname belong to Berth and never
+    reach the app.
+- **Gate (panel, not under `/api/v1`).** `GET /gate/authorize?host=<hostname>&rd=<path>&state=<s>`
+  is where an edge sends a browser. Without a panel session: `302 /login?next=<this URL>`.
+  Unknown hostname: 404; caller not a member of the hostname's org: 403; environment not
+  protected: `302` to the hostname without a token. Otherwise `302
+  https://<hostname>/_berth/callback?t=<gate token>&rd=<path>`. `rd` must be a path on the same
+  origin (else `/`); `state` is 16 to 64 of `[A-Za-z0-9_-]` (else 400) and becomes the token's
+  `nonce` (the edge sends 50 characters: flow id, state secret, bind cookie hash). Pages, not
+  JSON. Tenant URLs use `https` and `--tenant-https-port` (0: 443).
+- **Edge paths** (on the tenant hostname):
+  - `GET /_berth/callback?t=&rd=`: sets the gate cookie, `302 rd`. Refused (bad token, no
+    matching state or bind cookie): `302 rd` once (the login restarts), then `302
+    /_berth/signin-failed?rd=` (a page). Never a page at the URL that holds the token.
+  - `GET /_berth/logout`: a confirmation page with a sign-out button. `POST /_berth/logout`
+    from the same origin (`Sec-Fetch-Site: same-origin`, else `Origin` must be the hostname;
+    otherwise 403): clears the gate, share and bind cookies, `303 /_berth/logout?done=1`.
+  - `GET /_berth/toolbar.js|toolbar.css` (public).
+  - `GET /_berth/toolbar.json`: behind the gate on protected hostnames:
+    `{host, env: {name, kind}, service, branch, commit: {sha, message}, pr: {number, url} | null,
+    status, protected, links: {open, logs, share, pr}, logout}`. On unprotected hostnames
+    (public): `{env: {kind}, status, protected: false, reduced: true}` only.
+- **Share links.**
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/environments/{env}/share-links` | any role: `{items: [share link]}` newest first, at most 200; links that expired or were revoked more than 7 days ago are left out |
+| POST | `/orgs/{org}/environments/{env}/share-links` | member: `{ttl_hours?}` (1–168, default 24; an empty body, with or without `Content-Type`, is `{}`) → 201 `{share_link, url}`. `url` = `https://<host>/?_berth_share=<token>` is returned only here. 409 when the environment is not protected or has no hostname; 503 when the panel has no gate |
+| DELETE | `/orgs/{org}/share-links/{id}` | member: revoke → 204 (also when already revoked); edges refuse it from the route push. When that push did not reach every ingress node: 200 `{revoked: true, routes_warning}` (the link may still open the environment there until the next push) |
+
+Share link: `{id, org_id, environment_id, host, created_by, created_by_email?, created_at,
+expires_at, revoked_at}` (`revoked_at` null while active; `created_by_email` is left out when
+the creator's account no longer exists). Creating and revoking are audited
+(`share_link.create`, `share_link.revoke`); sign-ins through the gate are not.
+The link opens every hostname of that environment. Opening it in a browser sets the share
+cookie and redirects to the same URL without `_berth_share` (other query parameters kept as
+they were). A browser already signed in as a member keeps that login.
+
+## Templates, compose and databases (P2)
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid, default?, required}]}]}` |
+| POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}}` → 201 `{services, database?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, warnings}` without writing |
+| POST | `/orgs/{org}/projects/{project}/compose` | member: `{compose_yaml, repo_url?, branch?}` → 201 `{services, warnings}`; `?dry_run=1` → 200 `{services: [], planned: [{service, variables: [keys], depends_on, compose_name}], warnings}`. All or nothing: any rejected service is 422 with every problem in `message` |
+| POST | `/orgs/{org}/projects/{project}/services` (`source.type = database`) | member: `{name, source: {type: database, database_kind, database_version?}, resources?, link_to?: [service ids], backup_hour?}` → 201 service + `{link_to, backup_hour, url_variable, link_variables}` |
+| GET | `/orgs/{org}/services/{service}/links` | database services: `{...service, link_to, backup_hour, url_variable, link_variables}` |
+| POST | `/orgs/{org}/services/{service}/links` | member: `{service_id}`: link an application later; its `link_variables` (`<KIND>_URL`, for libSQL also `LIBSQL_AUTH_TOKEN`) are set in every environment |
+| DELETE | `/orgs/{org}/services/{service}/links/{target}` | member: removes the link; the URL variable stays (delete it like any variable) |
+| POST | `/orgs/{org}/services/{service}/backups` | member, database services: `{environment_id?}` (default production; body optional) → 201 `{id, service_id, environment_id, status: running, trigger, object_key, at}`; the dump runs in the background. 422 without a target or a running instance, 409 while one runs |
+| GET | `/orgs/{org}/services/{service}/backups?limit=` | newest first: `{items: [{id, at, finished_at, status: running\|succeeded\|failed\|expired, trigger: manual\|scheduled, object_key, size_bytes, error}]}` |
+| PUT | `/orgs/{org}/services/{service}/backup-schedule` | member: `{hour}`: UTC hour 0-23 of the daily backup (0 = midnight), -1 disables it; anything else is 422. New databases get the panel flag `--backup-hour` (0-23, default 3; other values fail at startup), or `backup_hour` from the create body (same range) |
+| PUT | `/orgs/{org}/backup-target` | owner: `{endpoint, region?, bucket, prefix?, access_key, secret_key, retention_days?}` → `{endpoint, region, bucket, prefix, access_key, secret_key_last4, retention_days, updated_at}`. `secret_key` is write-only (sealed with the org key); omit it to keep the stored one. `endpoint` must be https (http only with `--backup-allow-http`) and must not resolve to a loopback, private (RFC 1918, ULA), CGNAT/mesh (`100.64.0.0/10`), link-local/metadata or panel-host address (allowed only with `--backup-allow-private`, for development); otherwise 422 `storage_unreachable` "backup storage is not reachable" with `field: endpoint`, details in the panel log. `retention_days` default 14 |
+| GET | `/orgs/{org}/backup-target` | the same view, 404 when none |
+| DELETE | `/orgs/{org}/backup-target` | owner |
+
+### Database connection and external access
+
+A dedicated route rather than `PATCH /services/{service}`: the setting belongs to the database's
+production instance, not to the service config, and a change may recreate the database.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/services/{service}/connection?environment=` | viewer; database services only (422 otherwise); default production. Below |
+| POST | `/orgs/{org}/services/{service}/connection/reveal?environment=` | member (viewers 403; CSRF applies); database services only (422 otherwise); default production. The one place a variable value is returned (AGENTS.md rule 3). Below |
+| PUT | `/orgs/{org}/services/{service}/external-access` | member: `{enabled, port?, allow_cidrs?}` → 200 below; database services only (422) |
+
+`GET .../connection`:
+
+```
+{environment_id,
+ internal: {host: <slug>, port, user, database, password_variable, url_template, url_variable,
+           link_variables},
+ external: {available, enabled, state, closing_ports, requested_port, port, allow_cidrs,
+            open_to_all, host, host_source, node_id, url_template, allowlist_enforced,
+            allowlist_error, allowlist_error_code}}
+```
+
+`POST .../connection/reveal` (no body):
+
+```
+{environment_id, user, password, database, internal_url, external_url}
+```
+
+- Only for a service created as the database it is (`source.type` and `database_kind` cannot
+  be changed by `PATCH`, so an app's own variables never become revealable): anything else is
+  422.
+- The current values of the database service's own credential variables (only the keys its
+  engine generates, ARCHITECTURE §5; a value the user replaced is returned as it is now), the
+  full internal URL (`<slug>:<port>`) and, while external access is on and the host is known,
+  the full external URL (`external_url`, else `""`; IPv6 hosts bracketed). `database` is `""`
+  for MongoDB, `0` for Redis. libSQL: `password` is the auth token (`LIBSQL_AUTH_TOKEN`),
+  `user` and `database` are `""`, and the URLs carry no credentials (`http://<host>:<port>`);
+  the signing key is never revealed.
+- `Cache-Control: no-store` (as every API response). Clients keep the values in memory only,
+  for as long as they are shown (the web: component state, masked by default, dropped after
+  5 minutes, on environment change and on leaving the page).
+- Audit `database.credentials_revealed`, target `service:<id>`, meta `{environment_id,
+  environment}`; never the values.
+- Rate limit: 20 reveals per user per 5 minutes (sliding), then 429 `rate_limited` with
+  `Retry-After`. 409 when the environment has no credentials yet (a preview where the database
+  was never deployed). Another org's service is 404.
+
+- No value is decrypted here (rule 3; values come only from `.../reveal`): `user` and
+  `database` are the generated defaults (`app`/`app` for Postgres and MySQL, `default`/`0` for
+  Redis, `root`/`admin` for MongoDB, empty for libSQL), `password_variable` names the database
+  service's variable that holds the password (`POSTGRES_PASSWORD`, `MYSQL_PASSWORD`,
+  `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_PASSWORD`; for libSQL the auth token,
+  `LIBSQL_AUTH_TOKEN`), and `url_template` is the connection URL with the literal placeholder
+  `<password>` (e.g. `postgres://app:<password>@main-db:5432/app?sslmode=disable`; JSON escapes
+  `<` and `>` as `\u003c`/`\u003e`). libSQL's URL has no credentials and no placeholder
+  (`http://main-db:8080`; the token goes in the client's auth token option). `url_variable` is
+  the URL variable linked services receive, `link_variables` all of them (`["LIBSQL_URL",
+  "LIBSQL_AUTH_TOKEN"]` for libSQL, `[url_variable]` otherwise).
+- `external.available` is false outside production (external access is production-only; the
+  other fields are then empty). `requested_port` 0 means auto. `port` is the assigned host port
+  while enabled, else 0. `host` is the node's admin-set `public_address` (`host_source:
+  "admin"`), else the public IP its agent reported (`"node"`: `--public-ip`, interface or cloud
+  metadata), else the panel's `--public-ip` unless loopback/unspecified (`"panel"`), else `""`
+  (`host_source: ""`; the client explains how to set it). `url_template` is empty while
+  disabled or while `host` is unknown. `allowlist_enforced` is `null`
+  until the node has reported, `false` when its agent cannot enforce the allowlist: the port
+  then accepts every address. `allowlist_error_code` says why (`not_root`,
+  `docker_iptables_off`, `ipv6_failed`, `firewall_failed`) and `allowlist_error` is its fixed
+  message; the node's raw error (iptables or Docker output) is only on the platform admins'
+  `GET /nodes`. `open_to_all`: enabled with an empty list or `0.0.0.0/0` / `::/0`.
+- `state`: `disabled`, `enabled`, or `closing` while a running container of the database still
+  publishes a port the setting no longer has (access turned off, or moved to another port).
+  `closing_ports` lists those ports: they are closed to every source right away (pushed to the
+  node) and stay reserved on their node until a deployment without them has replaced the
+  container, so no other database can be given them while the old container holds them (also
+  when that redeploy fails).
+
+`PUT .../external-access` body and rules:
+
+- `enabled` is required. `port`: 0 (auto, picked from 20000-29999; the current port is kept
+  while it stays free) or 1024-65535, not reserved: 22, 80, 443, 3478, 7000, 7001, 8082, 8083,
+  8085, 8090, 18080, 18081, 18082, 18083, 18090, 18443, 41641 (SSH, ingress, panel, Headscale
+  and STUN, Traefik's API and metrics, the agent's edge proxy, development ports, the tailnet),
+  the panel's `--http`/`--grpc` ports, the registry port, and 32768-60999 (Docker's ephemeral
+  range, used for backend ports) → 422 `field: port`. A port already reserved on the database's
+  node by another database (enabled there, or still published by a running container that is
+  closing; any org) → 409 `field: port`, without saying whose. A database that has not been
+  placed on a node reserves nothing: its port is checked when its first deployment places it
+  (auto picks again, a custom port that is taken there fails the deployment with a clear
+  message). The node's agent also refuses a port that one of its own listeners (edge proxy,
+  Traefik) or any other host process already uses.
+- `allow_cidrs`: at most 50 IPv4/IPv6 prefixes or single addresses (`/32`, `/128`), stored
+  normalized (host bits cleared, sorted, duplicates removed, IPv4-mapped IPv6 unmapped); zones are
+  refused; a bad entry is 422 `field: allow_cidrs[i]`. Empty (or absent) = every address
+  (`open_to_all` and a warning); `0.0.0.0/0` is accepted only when sent. A list that includes
+  Berth's internal ranges (the mesh `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or a node's backend
+  address) is accepted with the warning `allowlist_internal_range`: those sources are the
+  platform's nodes and their containers.
+- Response `{connection, redeploy: {queued, deployment_id?}, allowlist_applied, warnings:
+  [{code, message}]}`. Turning access on or off, or changing the port, while the database has an
+  instance or a live deployment in production queues a deployment (`trigger: config`, recreate:
+  the database is down briefly). An allowlist-only change is sent to the running node and
+  applied without a restart (`allowlist_applied: true`); when the node cannot be reached a
+  redeploy is queued instead. A port that is turned off or moved is closed on the running
+  container at once (`state: closing`, above). Turning access back on while the old container
+  still has the port reopens it there with the current list. Warning codes: `redeploy_queued`,
+  `not_deployed` (the port opens on the first deployment), `open_to_all`,
+  `allowlist_internal_range`, `allowlist_not_enforced`, `closing` (the old port is closed and
+  stays reserved until replaced), `closing_not_applied` (the node could not be told; the port
+  closes when the container is replaced), `redeploy_unavailable` (no orchestrator attached).
+- Audit `database.external_access`, target `service:<id>`, meta `{enabled, port,
+  requested_port, allow_cidrs, redeploy, allowlist_applied, closing_ports}` (`closing_ports`:
+  how many). Never credentials.
+- Security: the databases do not enable TLS by default, so credentials and data cross the
+  internet in clear text; the cloud security group must also allow the port.
+
+**Compose mapping.** Parsed with compose-go; no file is ever read (`env_file`, `include`,
+`extends.file`, `secrets`, `configs` are reported, not followed) and `${VAR}` interpolation sees no
+process environment (unset variables become empty and are reported).
+
+- `image`, or `build` when `repo_url` is given (git service; `build.context` → `subdir`,
+  `build.dockerfile` → `dockerfile_path`). Build-only services without `repo_url` are rejected.
+  Image wins when both are set.
+- `ports`: the first container port becomes the service port and makes it public; host ports are
+  never published and are reported. `expose` alone gives an internal port.
+- `environment`: every value becomes an encrypted variable of that service in production.
+  Lowercase keys are accepted (some images need them, e.g. Ghost's `database__client`).
+- `command` is kept; `entrypoint` is reported (the image entrypoint runs).
+- `healthcheck`: a `curl`/`wget` of `http://localhost:<service port>/path` becomes the HTTP
+  health path; anything else becomes the TCP check. `interval`, `timeout`, `start_period` map.
+- `depends_on` only orders creation; Berth deploys services independently.
+- Named volumes only; bind mounts and host paths reject the service. Services with volumes are
+  stateful (recreate strategy, one replica); turn on `volume_overlap` afterwards for
+  zero-downtime deploys when the app tolerates two copies on the same volumes.
+- `deploy.replicas` / `scale`, `deploy.resources.limits` (`cpus`, `memory`), `cpus`,
+  `mem_limit`, `stop_grace_period`.
+- Every other key is a warning naming the key and why: `privileged`, `cap_add`, `devices`,
+  `network_mode`, `networks`, `pid`, `ipc`, `extra_hosts`, `secrets`, `configs`, `restart`,
+  `user`, `labels`, `sysctls`, `ulimits`, `security_opt`, ... Unknown keys that are not valid
+  compose are a 422.
+- Services reach each other by service slug: a compose name that is not a valid slug
+  (`my_db`) is renamed (`my-db`) with a warning.
+
+**Database services.** Kinds and pinned images: `postgres` 17 (`postgres:17.11-alpine`),
+`mysql` 8.4 (`mysql:8.4.13`), `redis` 7 (`redis:7.4.11-alpine`), `mongodb` 8 (`mongo:8.0.34`),
+`libsql` 0.24 (`ghcr.io/tursodatabase/libsql-server:v0.24.33`, Turso's open-source `sqld`).
+Always stateful, one replica, recreate, one named volume `data`, TCP health check (libSQL: HTTP
+`GET /health` on port 8080, which needs no token), never public and never a domain
+(create/patch force it, `POST .../domains` is 422). Credentials are random
+per environment (previews get their own the first time they deploy the database) and stored as
+variables of the database service (`POSTGRES_USER/PASSWORD/DB`, `MYSQL_ROOT_PASSWORD`,
+`MYSQL_USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME/PASSWORD`).
+Linked services get `POSTGRES_URL` / `MYSQL_URL` / `REDIS_URL` / `MONGODB_URL` with the database's
+slug as host (e.g. `postgres://app:…@main-db:5432/app?sslmode=disable`). Changing a password
+variable later does not change the password inside an initialised database.
+
+**libSQL.** sqld authenticates clients with JWTs (EdDSA). Per environment Berth generates an
+Ed25519 key pair and stores on the database service `SQLD_AUTH_JWT_KEY` (the public key,
+base64url), `SQLD_NODE=standalone` (no gRPC replication listener) and `LIBSQL_AUTH_TOKEN` (a
+full-access token, claims `{"a": "rw", "iat"}`, no expiry). The private key is never a
+variable: it is sealed with the org key (`database_signing_keys`, purpose `database-key`) and
+used by the panel to mint tokens, today the read-only token of each backup. A deployment puts a
+deleted `SQLD_AUTH_JWT_KEY` or `SQLD_NODE` back from the stored key (without the public key sqld
+would accept every client) and fails when there is nothing to restore from. Linked services get
+`LIBSQL_URL=http://<slug>:8080` and `LIBSQL_AUTH_TOKEN`; with `@libsql/client`:
+`createClient({url: process.env.LIBSQL_URL, authToken: process.env.LIBSQL_AUTH_TOKEN})`. Use
+`http://` (or `ws://`): the clients read `libsql://` as TLS, which this server does not have
+(`libsql://host:port?tls=0` also works). Replacing `LIBSQL_AUTH_TOKEN` with a token signed by
+another key locks the apps out; the server only trusts `SQLD_AUTH_JWT_KEY`.
+
+**Backups.** The panel sends `RunBackup` to the node that runs the database instance; the agent
+runs the dump in the container through the Docker exec API (argv only, credentials in the exec
+environment, or a 0600 file for mongodump) and streams it gzip'ed to S3 as a multipart upload:
+`pg_dump --clean --if-exists`, `mysqldump --single-transaction`, `redis-cli --rdb -`,
+`mongodump --archive`. libSQL's image has no dump tool: the agent sends `GET /dump` (sqld's SQL
+dump of the whole database in one transaction) to the container's backend port binding, which
+it reads from the managed container itself (never an address from the panel), with a read-only
+token the panel minted for that backup (`{"a": "ro"}`, expires after 7 h); a dump that does not
+end with `COMMIT;` counts as failed. Object key
+`[<prefix>/]<org>/<service>/<environment>/<RFC 3339 with nanoseconds>.<sql|rdb|archive>.gz`.
+After each successful backup, objects of that service and environment older than
+`retention_days` are deleted (only keys directly under that environment's prefix ending in
+`.gz`; for production also keys written before the environment was part of the key,
+`<org>/<service>/<time>.gz`) and their records become `expired`. The panel's own S3 client
+(retention) re-checks the resolved address on every connection, uses no proxy and follows no
+redirects. A backup whose upload failed to connect (DNS, TCP, TLS) records the error
+`storage_unreachable: backup storage is not reachable`; the details stay in the panel log. S3
+API errors (for example AccessDenied) are shown as is.
+A failed backup sends a `backup.failed` notification. Restore is manual:
+
+| Kind | Restore |
+|---|---|
+| postgres | `gunzip -c backup.sql.gz \| docker exec -i -e PGPASSWORD <container> psql -U app -d app` |
+| mysql | `gunzip -c backup.sql.gz \| docker exec -i -e MYSQL_PWD <container> mysql -u root` |
+| redis | stop the service, put the gunzipped file into the `data` volume as `dump.rdb` (with `appendonly` off for that start), start it |
+| mongodb | `gunzip backup.archive.gz`, `docker cp` it into the container, `mongorestore --archive=<file> --drop -u root --authenticationDatabase admin` |
+| libsql | into an empty database (a new libSQL service, or after dropping the tables), as one Hrana `sequence`: `gunzip -c backup.sql.gz \| jq -Rs '{requests: [{type: "sequence", sql: .}, {type: "close"}]}' \| curl -fsS -H "Authorization: Bearer $LIBSQL_AUTH_TOKEN" --data-binary @- "$LIBSQL_URL/v2/pipeline"` (the URL and token of that database, e.g. through external access or from a linked service) |
+
+**Volumes.** A service volume's `name` is a label. The Docker volume is
+`berth-<org id>-<service id>-<environment id>-<name>`, so services, environments (previews) and
+orgs never share data. Volumes created before this naming (P0/P1 dev installs) are not migrated;
+they stay on the node unused.
+
+**Quotas** (org fields, 0 = panel default `DefaultQuotas`, else built-in: 50 services, 32768 MB,
+32000 millicores, 10 previews). Memory and CPU are the sum over all services of replicas × per
+instance limit. Checked on service create/update, database create, compose and template import
+(all new services at once) and before every deployment is queued (create, rollback); violations
+are 429 `quota_exceeded` with the numbers in `message`.
+
+## Notifications (P2)
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/notifications` | `{language: zh\|en, items: [{id, kind, target?, secret_last4?, events, created_at, updated_at}]}` |
+| PUT | `/orgs/{org}/notifications` | owner: `{language?, items: [{id?, kind, target?, url?, signing_secret?, bot_token?, events: [...]}]}` replaces the list. Secrets are write-only: on an existing channel (same `id`) an omitted secret keeps its value. At most 20 channels |
+
+| Kind | Fields |
+|---|---|
+| `webhook` | `url` (secret), `signing_secret` (≥ 16 chars, secret). `POST` JSON `{event, org_id, project, service, service_id, environment, deployment_id, node, hostname, title, message, at}` with headers `X-Berth-Event`, `X-Berth-Timestamp` (unix seconds) and `X-Berth-Signature: sha256=<hex HMAC-SHA256(signing_secret, "<timestamp>.<body>")>` |
+| `slack` | `url`: the incoming webhook URL (secret, https) |
+| `telegram` | `bot_token` (secret), `target`: numeric chat id or `@channel` |
+| `email` | `target`: one address; sent through the panel's SMTP relay (`--smtp-host`, `--smtp-port`, `--smtp-user`, `--smtp-from`, password in `BERTH_SMTP_PASSWORD`); not available without it |
+
+Events (`events` empty = all): `deployment.failed`, `deployment.live`, `container.crash_loop`
+(an instance exits more than 3 times in 5 minutes; at most one notice per instance per 30
+minutes), `certificate.expiring` (14 days before expiry), `certificate.failed`, `node.offline`
+(to the platform admins' org and every org with instances on the node), `backup.failed`.
+Messages are plain sentences in the org's language (`zh` default) built from names and ids; they
+never contain variable values (failure reasons are the already redacted deployment or backup
+errors). Delivery retries 3 times with backoff on network errors, 429 and 5xx; redirects are not
+followed, and targets that resolve to loopback, private, link-local or CGNAT addresses are
+refused unless the panel runs with `--notify-allow-private`.
+
+## Config (project configuration)
+
+One JSON document per (project, environment), read by the apps of that environment over the
+node-local network (ARCHITECTURE "Config"). **Not for secrets**: every org member (viewer and
+up) can read it; use variables for secrets.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/environments/{env}/config` | `{environment_id, version, digest, document, size, updated_at, updated_by, updated_by_email, warnings}`. Before the first write: `version` 0, `document` `{}`, `digest` of `{}`, `size` 2 |
+| PUT | `/orgs/{org}/projects/{project}/environments/{env}/config` | member: `{document, base_version}` → the same shape (the new version). `base_version` must be the stored version (0 before the first write), else 409 `conflict` (field `base_version`; someone saved in between). 422 `invalid` with `field` for: `document` not an object, too large (more than 524,288 bytes canonical), a top-level key not matching `^[A-Za-z0-9_.-]{1,256}$` (`field` = `document.<key>` with the key cut to 64 characters). 422 `quota_exceeded` (field `document`) when the org's current documents would exceed 5,242,880 bytes in total. A write equal to the stored document creates no version and returns it unchanged. `warnings` never block |
+| GET | `.../environments/{env}/config/versions?before=&limit=` | newest first, `limit` 1–50 (default 20), `before` a version number (versions strictly older). Items `{version, digest, size, action, source_version, created_at, created_by, created_by_email}` without the document; `action` is `update`, `rollback` or `snapshot` (copied from production when the preview was created), `source_version` the version a rollback restored (0 otherwise). `next` is the last item's version when a full page came back. Only the newest 50 versions are kept |
+| GET | `.../environments/{env}/config/versions/{n}` | `{version, digest, size, action, source_version, created_at, created_by, created_by_email, document}`; 404 for a pruned or unknown version |
+| POST | `.../environments/{env}/config/rollback` | member: `{version, base_version}` → a new version whose document equals version `version` (same shape as GET, `warnings` included). 409 like PUT, 404 for an unknown version |
+| GET | `/orgs/{org}/projects/{project}/config/tokens` | items `{environment_id, environment_name, created_at, previous_valid_until}` per environment of the project that has a token (one is created on the first deployment). Never a token value |
+| POST | `/orgs/{org}/projects/{project}/config/rotate-token` | member: optional `{environment_id}` (absent: every environment of the project) → `{items}` like GET tokens. The old token keeps working for 10 minutes (`previous_valid_until`); a new deployment injects the new one, so redeploy the services within that time |
+
+Rules:
+
+- **Canonical form.** Documents are stored and served canonical: keys sorted at every level,
+  no insignificant whitespace, numbers as written, `<`, `>` and `&` not escaped. `digest` is the
+  first 16 bytes of the SHA-256 of those bytes, in hex (32 characters); `size` their length.
+  Key order and formatting of the input are not kept.
+- **Warnings** (`[{path, code}]`, also on PUT and rollback): `path` names the value (`a.b[2].c`,
+  dots between object keys), never the value itself; `code` is `secret_pattern` (a string that
+  looks like a credential: `sk_live_`, `rk_live_`, `AKIA` + 16, `ghp_`/`gho_`/`ghs_`/`github_pat_`,
+  `xoxb-`/`xoxp-`, `-----BEGIN`) or `secret_key_name` (a key named like `*secret*`,
+  `*token*`, `*password*`, `*passwd*`, `*key*` holding a string of 16 or more characters without
+  spaces and at least 3 bits of entropy per character). At most 20 warnings.
+- **Audit**: `config.update`, `config.rollback` with meta `{environment_id, version,
+  base_version, added, removed, changed}` (top-level key names only, at most 50 each, never
+  values); `config.rotate_token` with `{environments}`.
+- **Previews**: a preview environment starts with a copy of production's current document
+  (`action: snapshot`, version 1) when it is created (fork previews: when approved), then the two
+  change independently. Closing a preview deletes its document, versions and token; deleting a
+  project or environment deletes them too.
+- The production document of a project and each preview document count toward the org's 5 MB;
+  versions do not.
+
+### Reading config from an app (`/v1/config`)
+
+Every service container gets two platform variables (write-only, never shown by the API;
+`BERTH_CONFIG_TOKEN` is redacted from logs):
+
+- `BERTH_CONFIG_URL`: `http://<gateway IP of the environment's network on this node>:7300`
+  (IPv6 in brackets), served by the node's agent from memory; when the node does not serve
+  config (agent `--config-port off`, older agents), the panel's public URL.
+- `BERTH_CONFIG_TOKEN`: `bcfg_` + 43 base64url characters (32 random bytes), one per (org,
+  project, environment); the panel stores its SHA-256 (and a copy sealed with the org key for
+  injection).
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `$BERTH_CONFIG_URL/v1/config` | 200 `application/json`, the whole document. Headers `ETag: "<digest>"`, `Berth-Config-Version: <n>`, `Cache-Control: no-store`. No document yet: 200 `{}`, version 0 |
+| GET | `$BERTH_CONFIG_URL/v1/config/{key}` | 200 the value of top-level `key` as JSON (any JSON type), same headers; 404 `not_found` when absent |
+
+- `Authorization: Bearer <token>` is required: 401 `unauthorized` without it or with a token
+  that is not this environment's (on the agent the environment is the network the request came
+  in on; a token of another environment is refused there). On the panel the token alone selects
+  the environment.
+- `If-None-Match: "<digest>"` → 304 while the document is unchanged. With `?wait=<seconds>`
+  (1–60) and `If-None-Match` the request is held: 200 as soon as the document changes, 304 when
+  the wait ends. A `wait` outside 1–60 or not a number is 400 `bad_request`.
+- Errors: `{"error": {"code", "message"}}` with codes `unauthorized` 401, `not_found` 404,
+  `bad_request` 400, `rate_limited` 429 (with `Retry-After: 1`), `unavailable` 503 (the agent
+  has not received this environment's config from the panel yet).
+- Limits: 200 requests per second per environment (burst 200) on each agent and on the panel.
+- `BERTH_CONFIG_URL` is a base URL without a path; clients append `/v1/config`. The read
+  protocol is also described in `docs/openapi/config.yaml`; the SDKs are in `sdk/` (`docs/sdk-config.md`).
+  Methods other than GET and HEAD are 405 `bad_request`; a `{key}` is percent-encoded and names
+  a top-level key only (a path with more segments is 404).

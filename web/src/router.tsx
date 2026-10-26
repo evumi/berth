@@ -1,0 +1,50 @@
+import { createRouter } from '@tanstack/react-router'
+import { MutationCache, QueryCache, QueryClient } from '@tanstack/react-query'
+import { routeTree } from './routeTree.gen'
+import { ApiError } from './lib/api'
+import { applyCspNonce } from './lib/csp'
+
+export function getRouter() {
+  applyCspNonce()
+  // A 401 anywhere means the session is gone: drop every cached query and mutation (another
+  // account may sign in next on this tab) and go to the login page.
+  const onAuthError = (err: unknown) => {
+    if (!(err instanceof ApiError) || err.status !== 401 || typeof window === 'undefined') return
+    if (location.pathname === '/login' || location.pathname === '/setup') return
+    queryClient.clear()
+    queryClient.setQueryData(['me'], null)
+    void router.navigate({ to: '/login', search: { next: location.pathname + location.search } })
+  }
+  const queryClient: QueryClient = new QueryClient({
+    queryCache: new QueryCache({ onError: onAuthError }),
+    mutationCache: new MutationCache({ onError: onAuthError }),
+    defaultOptions: {
+      queries: {
+        staleTime: 10_000,
+        refetchOnWindowFocus: false,
+        retry: (count, err) => {
+          if (err instanceof ApiError && err.status < 500) return false
+          return count < 2
+        },
+      },
+    },
+  })
+  // The mock screenshot suite inspects the caches; never exposed in a real build.
+  if (import.meta.env.VITE_MOCK === '1' && typeof window !== 'undefined')
+    (window as unknown as { __berthQueryClient: QueryClient }).__berthQueryClient = queryClient
+  const router = createRouter({
+    routeTree,
+    context: { queryClient },
+    scrollRestoration: true,
+    defaultPreload: 'intent',
+    // Query owns caching; loaders only warm it.
+    defaultPreloadStaleTime: 0,
+  })
+  return router
+}
+
+declare module '@tanstack/react-router' {
+  interface Register {
+    router: ReturnType<typeof getRouter>
+  }
+}

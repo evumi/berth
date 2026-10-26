@@ -1,0 +1,321 @@
+package sqlite
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// dataFixture is org A's P2 data.
+type dataFixture struct {
+	db      *core.Service
+	backup  *store.Backup
+	channel store.NotificationChannel
+}
+
+func buildData(t *testing.T, db *DB, g *graph) *dataFixture {
+	t.Helper()
+	ctx := context.Background()
+	os := db.Org(g.org.ID)
+	f := &dataFixture{}
+	f.db = &core.Service{ProjectID: g.project.ID, Slug: "pg", Name: "pg", Stateful: true,
+		Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres", Image: "postgres:17"}}
+	f.db.Defaults()
+	must(t, os.CreateService(ctx, f.db))
+	must(t, os.PutBackupTarget(ctx, &store.BackupTarget{Endpoint: "https://s3.example.com", Bucket: "b-" + g.org.Slug,
+		AccessKey: "AK", SecretCipher: []byte("c"), SecretNonce: []byte("n"), SecretLast4: "wxyz", RetentionDays: 7}))
+	f.backup = &store.Backup{ServiceID: f.db.ID, EnvironmentID: g.prod.ID, Trigger: "manual", ObjectKey: g.org.ID + "/k"}
+	must(t, os.CreateBackup(ctx, f.backup))
+	must(t, os.SetBackupSchedule(ctx, f.db.ID, 3))
+	must(t, os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: f.db.ID, ServiceID: g.service.ID}))
+	chans := []store.NotificationChannel{{Kind: "webhook", SecretCipher: []byte("c"), SecretNonce: []byte("n"), Events: []string{"deployment.failed"}}}
+	must(t, os.ReplaceNotificationChannels(ctx, chans))
+	f.channel = chans[0]
+	must(t, os.SetNotifyLanguage(ctx, "en"))
+	port := 20001
+	if g.org.Slug != "alpha" {
+		port = 20002
+	}
+	must(t, os.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: f.db.ID, Enabled: true, Port: port,
+		AllowCIDRs: []string{"203.0.113.0/24"}, NodeID: "node_shared"}))
+	must(t, os.HoldExternalPort(ctx, &store.ExternalHold{InstanceID: g.instance.ID, NodeID: "nod_x", Port: port + 100, ContainerPort: 80}))
+	must(t, os.PutDatabaseKey(ctx, &store.DatabaseKey{ServiceID: f.db.ID, EnvironmentID: g.prod.ID, PublicKey: "pub-" + g.org.Slug,
+		KeyCipher: []byte("c-" + g.org.Slug), KeyNonce: []byte("n")}))
+	return f
+}
+
+// dataCrossTenant returns the cross-tenant cases for the DataStore methods (merged into
+// TestCrossTenant so the method coverage check includes them) and a check that A is intact.
+func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testing.T), func(*testing.T)) {
+	ctx := context.Background()
+	fa := buildData(t, db, a)
+	fb := buildData(t, db, b)
+	sb := db.Org(b.org.ID)
+	notFound := func(t *testing.T, err error) {
+		t.Helper()
+		if !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("want ErrNotFound, got %v", err)
+		}
+	}
+	cases := map[string]func(*testing.T){
+		"BackupTarget": func(t *testing.T) {
+			bt, err := sb.BackupTarget(ctx)
+			must(t, err)
+			if bt.OrgID != b.org.ID || bt.Bucket != "b-bravo" {
+				t.Fatalf("got another org's target: %+v", bt)
+			}
+		},
+		"PutBackupTarget": func(t *testing.T) {
+			// The org comes from the store, never from the argument.
+			must(t, sb.PutBackupTarget(ctx, &store.BackupTarget{OrgID: a.org.ID, Endpoint: "https://evil", Bucket: "b-bravo",
+				AccessKey: "AK", SecretCipher: []byte("c"), SecretNonce: []byte("n")}))
+			notFound(t, db.Org("org_doesnotexist").PutBackupTarget(ctx, &store.BackupTarget{Endpoint: "https://x", Bucket: "x",
+				SecretCipher: []byte("c"), SecretNonce: []byte("n")}))
+		},
+		"DeleteBackupTarget": func(t *testing.T) {
+			notFound(t, db.Org("org_doesnotexist").DeleteBackupTarget(ctx))
+		},
+		"CreateBackup": func(t *testing.T) {
+			notFound(t, sb.CreateBackup(ctx, &store.Backup{ServiceID: fa.db.ID}))
+			notFound(t, sb.CreateBackup(ctx, &store.Backup{ServiceID: fb.db.ID, EnvironmentID: a.prod.ID}))
+		},
+		"UpdateBackup": func(t *testing.T) {
+			notFound(t, sb.UpdateBackup(ctx, &store.Backup{ID: fa.backup.ID, Status: store.BackupFailed, Error: "evil"}))
+		},
+		"Backup": func(t *testing.T) {
+			_, err := sb.Backup(ctx, fa.backup.ID)
+			notFound(t, err)
+		},
+		"Backups": func(t *testing.T) {
+			l, err := sb.Backups(ctx, fa.db.ID, 10)
+			must(t, err)
+			if len(l) != 0 {
+				t.Fatal("listed A's backups")
+			}
+		},
+		"SetBackupSchedule": func(t *testing.T) { notFound(t, sb.SetBackupSchedule(ctx, fa.db.ID, 5)) },
+		"BackupScheduleOf": func(t *testing.T) {
+			_, err := sb.BackupScheduleOf(ctx, fa.db.ID)
+			notFound(t, err)
+		},
+		"AddServiceLink": func(t *testing.T) {
+			notFound(t, sb.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: fa.db.ID, ServiceID: b.service.ID}))
+			notFound(t, sb.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: fb.db.ID, ServiceID: a.service.ID}))
+		},
+		"ServiceLinks": func(t *testing.T) {
+			l, err := sb.ServiceLinks(ctx, fa.db.ID)
+			must(t, err)
+			if len(l) != 0 {
+				t.Fatal("listed A's links")
+			}
+		},
+		"DeleteServiceLink": func(t *testing.T) { notFound(t, sb.DeleteServiceLink(ctx, fa.db.ID, a.service.ID)) },
+		"NotificationChannels": func(t *testing.T) {
+			l, err := sb.NotificationChannels(ctx)
+			must(t, err)
+			for _, c := range l {
+				if c.OrgID != b.org.ID || c.ID == fa.channel.ID {
+					t.Fatal("listed A's channel")
+				}
+			}
+		},
+		"ReplaceNotificationChannels": func(t *testing.T) {
+			// Reusing A's channel id must not take it over.
+			err := sb.ReplaceNotificationChannels(ctx, []store.NotificationChannel{{ID: fa.channel.ID, Kind: "slack"}})
+			if !errors.Is(err, core.ErrConflict) {
+				t.Fatalf("want conflict, got %v", err)
+			}
+			l, _ := sb.NotificationChannels(ctx)
+			if len(l) != 1 || l[0].ID != fb.channel.ID {
+				t.Fatalf("B's channels changed by a failed replace: %+v", l)
+			}
+		},
+		"NotifyLanguage": func(t *testing.T) {
+			l, err := db.Org("org_doesnotexist").NotifyLanguage(ctx)
+			must(t, err)
+			if l != "zh" {
+				t.Fatal("default language")
+			}
+		},
+		"ExternalAccess": func(t *testing.T) {
+			_, err := sb.ExternalAccess(ctx, fa.db.ID)
+			notFound(t, err)
+			own, err := sb.ExternalAccess(ctx, fb.db.ID)
+			must(t, err)
+			if own.OrgID != b.org.ID || own.Port != 20002 {
+				t.Fatalf("B's own row: %+v", own)
+			}
+		},
+		"SetExternalAccess": func(t *testing.T) {
+			notFound(t, sb.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: fa.db.ID, Enabled: true, Port: 20009, NodeID: "node_shared"}))
+			// A's port on the same node is taken for B too, and B only learns "conflict".
+			err := sb.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: fb.db.ID, Enabled: true, Port: 20001, NodeID: "node_shared"})
+			if !errors.Is(err, core.ErrConflict) {
+				t.Fatalf("want conflict, got %v", err)
+			}
+		},
+		"HoldExternalPort": func(t *testing.T) {
+			notFound(t, sb.HoldExternalPort(ctx, &store.ExternalHold{InstanceID: a.instance.ID, NodeID: "nod_x", Port: 20199, ContainerPort: 80}))
+		},
+		"ExternalHolds": func(t *testing.T) {
+			hs, err := sb.ExternalHolds(ctx, a.service.ID)
+			must(t, err)
+			if len(hs) != 0 {
+				t.Fatalf("A's holds listed for B: %+v", hs)
+			}
+			hs, err = sb.ExternalHolds(ctx, b.service.ID)
+			must(t, err)
+			if len(hs) != 1 || hs[0].InstanceID != b.instance.ID || hs[0].Port != 20102 {
+				t.Fatalf("B's own holds: %+v", hs)
+			}
+		},
+		"DatabaseKey": func(t *testing.T) {
+			_, err := sb.DatabaseKey(ctx, fa.db.ID, a.prod.ID)
+			notFound(t, err)
+			// B's own service with A's environment id is not found either.
+			_, err = sb.DatabaseKey(ctx, fb.db.ID, a.prod.ID)
+			notFound(t, err)
+			own, err := sb.DatabaseKey(ctx, fb.db.ID, b.prod.ID)
+			must(t, err)
+			if own.OrgID != b.org.ID || own.PublicKey != "pub-bravo" || string(own.KeyCipher) != "c-bravo" {
+				t.Fatalf("B's own key: %+v", own)
+			}
+		},
+		"PutDatabaseKey": func(t *testing.T) {
+			k := func(svc, env string) *store.DatabaseKey {
+				return &store.DatabaseKey{OrgID: b.org.ID, ServiceID: svc, EnvironmentID: env, PublicKey: "evil", KeyCipher: []byte("x"), KeyNonce: []byte("n")}
+			}
+			notFound(t, sb.PutDatabaseKey(ctx, k(fa.db.ID, a.prod.ID)))
+			notFound(t, sb.PutDatabaseKey(ctx, k(fa.db.ID, b.prod.ID)))
+			notFound(t, sb.PutDatabaseKey(ctx, k(fb.db.ID, a.prod.ID)))
+		},
+		"SetNotifyLanguage": func(t *testing.T) {
+			notFound(t, db.Org("org_doesnotexist").SetNotifyLanguage(ctx, "en"))
+			must(t, sb.SetNotifyLanguage(ctx, "zh"))
+		},
+	}
+	intact := func(t *testing.T) {
+		sa := db.Org(a.org.ID)
+		bt, err := sa.BackupTarget(ctx)
+		must(t, err)
+		if bt.Endpoint != "https://s3.example.com" || bt.Bucket != "b-alpha" {
+			t.Errorf("A's target changed: %+v", bt)
+		}
+		bk, err := sa.Backup(ctx, fa.backup.ID)
+		must(t, err)
+		if bk.Status != store.BackupRunning || bk.Error != "" {
+			t.Errorf("A's backup changed: %+v", bk)
+		}
+		sc, err := sa.BackupScheduleOf(ctx, fa.db.ID)
+		must(t, err)
+		if sc.Hour != 3 {
+			t.Errorf("A's schedule changed: %+v", sc)
+		}
+		links, _ := sa.ServiceLinks(ctx, fa.db.ID)
+		if len(links) != 1 {
+			t.Errorf("A's links = %d", len(links))
+		}
+		ch, _ := sa.NotificationChannels(ctx)
+		if len(ch) != 1 || ch[0].ID != fa.channel.ID || ch[0].Kind != "webhook" {
+			t.Errorf("A's channels changed: %+v", ch)
+		}
+		if l, _ := sa.NotifyLanguage(ctx); l != "en" {
+			t.Errorf("A's language = %s", l)
+		}
+		all, err := db.System().BackupSchedules(ctx)
+		must(t, err)
+		if len(all) != 2 {
+			t.Errorf("schedules across orgs = %d", len(all))
+		}
+		ea, err := sa.ExternalAccess(ctx, fa.db.ID)
+		must(t, err)
+		if !ea.Enabled || ea.Port != 20001 || ea.NodeID != "node_shared" || len(ea.AllowCIDRs) != 1 {
+			t.Errorf("A's external access changed: %+v", ea)
+		}
+		if hs, err := sa.ExternalHolds(ctx, a.service.ID); err != nil || len(hs) != 1 || hs[0].Port != 20101 || hs[0].NodeID != "nod_x" {
+			t.Errorf("A's holds changed: %+v %v", hs, err)
+		}
+		dk, err := sa.DatabaseKey(ctx, fa.db.ID, a.prod.ID)
+		must(t, err)
+		if dk.PublicKey != "pub-alpha" || string(dk.KeyCipher) != "c-alpha" {
+			t.Errorf("A's database key changed: %+v", dk)
+		}
+	}
+	return cases, intact
+}
+
+func TestDataCRUD(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "alpha", 1)
+	f := buildData(t, db, g)
+	os := db.Org(g.org.ID)
+
+	f.backup.Status, f.backup.SizeBytes, f.backup.FinishedAt = store.BackupSucceeded, 42, time.Now()
+	must(t, os.UpdateBackup(ctx, f.backup))
+	later := &store.Backup{ServiceID: f.db.ID, Trigger: "scheduled", At: time.Now().Add(time.Hour)}
+	must(t, os.CreateBackup(ctx, later))
+	l, err := os.Backups(ctx, f.db.ID, 10)
+	must(t, err)
+	if len(l) != 2 || l[0].ID != later.ID || l[1].SizeBytes != 42 || l[1].Status != store.BackupSucceeded {
+		t.Fatalf("backups = %+v", l)
+	}
+	must(t, os.SetBackupSchedule(ctx, f.db.ID, -1))
+	if all, _ := db.System().BackupSchedules(ctx); len(all) != 0 {
+		t.Fatal("disabled schedule listed")
+	}
+	if err := os.SetBackupSchedule(ctx, f.db.ID, 24); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("hour 24: %v", err)
+	}
+	// Links are idempotent and vanish with the service.
+	must(t, os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: f.db.ID, ServiceID: g.service.ID}))
+	if l, _ := os.ServiceLinks(ctx, f.db.ID); len(l) != 1 {
+		t.Fatalf("links = %d", len(l))
+	}
+	must(t, os.DeleteServiceLink(ctx, f.db.ID, g.service.ID))
+	if l, _ := os.ServiceLinks(ctx, f.db.ID); len(l) != 0 {
+		t.Fatal("link not deleted")
+	}
+	// Signing keys: replaced in place, scoped to the service's project, gone with the service.
+	must(t, os.PutDatabaseKey(ctx, &store.DatabaseKey{ServiceID: f.db.ID, EnvironmentID: g.prod.ID, PublicKey: "pub2", KeyCipher: []byte("c2"), KeyNonce: []byte("n2")}))
+	if k, err := os.DatabaseKey(ctx, f.db.ID, g.prod.ID); err != nil || k.PublicKey != "pub2" || string(k.KeyCipher) != "c2" || string(k.KeyNonce) != "n2" {
+		t.Fatalf("key = %+v, %v", k, err)
+	}
+	if err := os.PutDatabaseKey(ctx, &store.DatabaseKey{ServiceID: f.db.ID, EnvironmentID: g.prod.ID}); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("empty key: %v", err)
+	}
+	otherEnv, err := os.CreateProject(ctx, &core.Project{Name: "other", Slug: "other"})
+	must(t, err)
+	if err := os.PutDatabaseKey(ctx, &store.DatabaseKey{ServiceID: f.db.ID, EnvironmentID: otherEnv.ID, PublicKey: "p", KeyCipher: []byte("c"), KeyNonce: []byte("n")}); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("environment of another project: %v", err)
+	}
+	must(t, os.DeleteService(ctx, f.db.ID))
+	if l, _ := os.Backups(ctx, f.db.ID, 10); len(l) != 0 {
+		t.Fatal("backups survived the service")
+	}
+	var keys int
+	must(t, db.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM database_signing_keys WHERE service_id = ?`, f.db.ID).Scan(&keys))
+	if keys != 0 {
+		t.Fatal("signing key survived the service")
+	}
+	// Replace keeps ids and secrets as given.
+	ch, _ := os.NotificationChannels(ctx)
+	ch[0].Events = []string{"backup.failed", "node.offline"}
+	ch = append(ch, store.NotificationChannel{Kind: "email", Target: "ops@example.com"})
+	must(t, os.ReplaceNotificationChannels(ctx, ch))
+	got, _ := os.NotificationChannels(ctx)
+	if len(got) != 2 || got[0].ID != f.channel.ID || string(got[0].SecretCipher) != "c" || len(got[0].Events) != 2 || got[1].Target != "ops@example.com" {
+		t.Fatalf("channels = %+v", got)
+	}
+	if err := os.SetNotifyLanguage(ctx, "fr"); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("fr: %v", err)
+	}
+	must(t, os.DeleteBackupTarget(ctx))
+	if _, err := os.BackupTarget(ctx); !errors.Is(err, core.ErrNotFound) {
+		t.Fatal("target not deleted")
+	}
+}

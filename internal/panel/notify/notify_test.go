@@ -1,0 +1,413 @@
+package notify
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/secrets"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+type fixture struct {
+	ms  *memstore.Store
+	box *secrets.Box
+	org string
+	n   *Notifier
+}
+
+func newOrg(t *testing.T, ms *memstore.Store, box *secrets.Box) string {
+	t.Helper()
+	id := ids.New(ids.Org)
+	key, err := box.NewOrgKey(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.System().CreateOrg(context.Background(), &core.Org{ID: id, Slug: id, Name: id}, "usr_x", key); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func setup(t *testing.T, cfg Config) *fixture {
+	t.Helper()
+	ms := memstore.New()
+	kek := make([]byte, 32)
+	_, _ = rand.Read(kek)
+	box, err := secrets.New(kek, ms.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RetryBase == 0 {
+		cfg.RetryBase = time.Millisecond
+	}
+	cfg.AllowPrivate = true
+	f := &fixture{ms: ms, box: box}
+	f.org = newOrg(t, ms, box)
+	f.n = New(cfg, ms, box)
+	return f
+}
+
+func ptr(s string) *string { return &s }
+
+type hook struct {
+	mu    sync.Mutex
+	reqs  []*http.Request
+	body  [][]byte
+	fails atomic.Int32 // answer 503 this many times first
+	srv   *httptest.Server
+}
+
+func newHook(t *testing.T) *hook {
+	h := &hook{}
+	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		h.mu.Lock()
+		h.reqs = append(h.reqs, r)
+		h.body = append(h.body, b)
+		h.mu.Unlock()
+		if h.fails.Add(-1) >= 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+func (h *hook) count() int { h.mu.Lock(); defer h.mu.Unlock(); return len(h.reqs) }
+
+func TestPutValidatesAndHidesSecrets(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t, Config{})
+	bad := []struct {
+		in    ChannelInput
+		field string
+	}{
+		{ChannelInput{Kind: "webhook", URL: ptr("ftp://x")}, ".url"},
+		{ChannelInput{Kind: "webhook", URL: ptr("https://u:p@x.example/h"), SigningSecret: ptr("0123456789abcdef")}, ".url"},
+		{ChannelInput{Kind: "webhook", URL: ptr("https://x.example/h"), SigningSecret: ptr("short")}, ".signing_secret"},
+		{ChannelInput{Kind: "slack", URL: ptr("ftp://hooks.slack.com/x")}, ".url"},
+		{ChannelInput{Kind: "telegram", BotToken: ptr("123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ"), Target: "not a chat"}, ".target"},
+		{ChannelInput{Kind: "email", Target: "ops@example.com"}, ".kind"}, // no SMTP configured
+		{ChannelInput{Kind: "pager"}, ".kind"},
+		{ChannelInput{Kind: "slack", URL: ptr("https://hooks.slack.com/services/T/B/XXXXXXXX"), Events: []string{"nope"}}, ".events"},
+		{ChannelInput{ID: "ntf_unknown", Kind: "slack", URL: ptr("https://hooks.slack.com/services/T/B/XXXXXXXX")}, ".id"},
+	}
+	for _, c := range bad {
+		_, err := f.n.Put(ctx, f.org, "", []ChannelInput{c.in})
+		var ie *InputError
+		if !errors.As(err, &ie) || !strings.HasSuffix(ie.Field, c.field) || !errors.Is(err, core.ErrInvalid) {
+			t.Errorf("%+v: %v", c.in, err)
+		}
+	}
+	slackURL := "https://hooks.slack.com/services/T000/B000/secrettokenABCD"
+	s, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
+		{Kind: "slack", URL: ptr(slackURL), Events: []string{DeploymentFailed}},
+		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "-1001234"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(s)
+	if strings.Contains(string(raw), "secrettoken") || strings.Contains(string(raw), "telegram-bot-token") || strings.Contains(string(raw), "hooks.slack.com") {
+		t.Fatalf("secret leaked: %s", raw)
+	}
+	if s.Language != "en" || len(s.Items) != 2 || s.Items[0].SecretLast4 != "ABCD" || s.Items[1].SecretLast4 != "WXYZ" || s.Items[1].Target != "-1001234" {
+		t.Fatalf("settings = %s", raw)
+	}
+	// Re-PUT without secrets keeps them; the stored ciphertext is not the plaintext.
+	again, err := f.n.Put(ctx, f.org, "", []ChannelInput{{ID: s.Items[0].ID, Kind: "slack", Events: []string{DeploymentLive}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Items) != 1 || again.Items[0].SecretLast4 != "ABCD" || again.Language != "en" {
+		t.Fatalf("again = %+v", again)
+	}
+	chans, _ := f.ms.Org(f.org).NotificationChannels(ctx)
+	if strings.Contains(string(chans[0].SecretCipher), "secrettoken") {
+		t.Fatal("secret stored in plain text")
+	}
+	// A ciphertext moved to another org does not open.
+	other := newOrg(t, f.ms, f.box)
+	if _, err := Open(ctx, f.box, other, "notify", chans[0].ID, chans[0].SecretCipher, chans[0].SecretNonce); err == nil {
+		t.Fatal("cross-org open succeeded")
+	}
+	// Org B cannot reference A's channel id.
+	if _, err := f.n.Put(ctx, other, "", []ChannelInput{{ID: chans[0].ID, Kind: "slack"}}); err == nil {
+		t.Fatal("org B updated A's channel")
+	}
+	if g, _ := f.n.Get(ctx, other); len(g.Items) != 0 {
+		t.Fatal("org B sees A's channels")
+	}
+}
+
+func TestWebhookSignedRetriedAndFiltered(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t, Config{Retries: 3})
+	h := newHook(t)
+	h.fails.Store(2)
+	secret := "whsec-0123456789abcdef"
+	if _, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: "webhook", URL: ptr(h.srv.URL + "/hook?token=abc"), SigningSecret: ptr(secret),
+		Events: []string{DeploymentFailed}}}); err != nil {
+		t.Fatal(err)
+	}
+	f.n.Notify(Event{Kind: DeploymentLive, OrgID: f.org, Service: "web"}) // not subscribed
+	f.n.Notify(Event{Kind: DeploymentFailed, OrgID: f.org, Project: "shop", Service: "web", Environment: "production", DeploymentID: "dep_1",
+		Detail: "Instance ins_1 failed its health check: GET /health: 500."})
+	f.n.Wait()
+	if h.count() != 3 {
+		t.Fatalf("attempts = %d (want 2 failures + 1 success)", h.count())
+	}
+	h.mu.Lock()
+	r, body := h.reqs[2], h.body[2]
+	h.mu.Unlock()
+	if r.Header.Get("X-Berth-Event") != DeploymentFailed || r.Header.Get("X-Berth-Signature") != Sign(secret, r.Header.Get("X-Berth-Timestamp"), body) {
+		t.Fatalf("bad signature headers: %v", r.Header)
+	}
+	var p WebhookPayload
+	if err := json.Unmarshal(body, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Event != DeploymentFailed || p.Service != "web" || !strings.Contains(p.Message, "部署") || !strings.Contains(p.Message, "原因") {
+		t.Fatalf("payload = %+v (zh is the default language)", p)
+	}
+}
+
+func TestSlackTelegramEmail(t *testing.T) {
+	ctx := context.Background()
+	smtpSrv := newFakeSMTP(t)
+	f := setup(t, Config{SMTP: SMTP{Host: "127.0.0.1", Port: smtpSrv.port, From: "berth@example.com", Insecure: true}})
+	slack := newHook(t)
+	tg := newHook(t)
+	f.n.cfg.TelegramAPI = tg.srv.URL
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
+		{Kind: "slack", URL: ptr(slack.srv.URL + "/services/T/B/token")},
+		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "@ops_channel"},
+		{Kind: "email", Target: "ops@example.com"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.n.Notify(Event{Kind: BackupFailed, OrgID: f.org, Project: "shop", Service: "pg", Environment: "production", Detail: "pg_dump exited with code 1"})
+	f.n.Wait()
+	if slack.count() != 1 || tg.count() != 1 {
+		t.Fatalf("slack %d telegram %d", slack.count(), tg.count())
+	}
+	var sm map[string]string
+	_ = json.Unmarshal(slack.body[0], &sm)
+	if !strings.Contains(sm["text"], "Backup failed: shop / pg (production)") {
+		t.Fatalf("slack text %q", sm["text"])
+	}
+	if tg.reqs[0].URL.Path != "/bot123456:telegram-bot-token-WXYZ/sendMessage" {
+		t.Fatalf("telegram path %s", tg.reqs[0].URL.Path)
+	}
+	var tm map[string]any
+	_ = json.Unmarshal(tg.body[0], &tm)
+	if tm["chat_id"] != "@ops_channel" {
+		t.Fatalf("telegram body %v", tm)
+	}
+	msg := smtpSrv.wait(t)
+	if !strings.Contains(msg.rcpt, "ops@example.com") || !strings.Contains(msg.data, "Subject: Backup failed") {
+		t.Fatalf("mail %+v", msg)
+	}
+	body := msg.data[strings.Index(msg.data, "\r\n\r\n")+4:]
+	plain, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(strings.TrimSpace(body), "\r\n", ""))
+	if err != nil || !strings.Contains(string(plain), "pg_dump exited") {
+		t.Fatalf("mail body %q %v", plain, err)
+	}
+}
+
+func TestPrivateTargetsRefusedByDefault(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t, Config{Retries: 1})
+	h := newHook(t)
+	f.n = New(Config{Retries: 1}, f.ms, f.box) // AllowPrivate false
+	if _, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: "webhook", URL: ptr(h.srv.URL + "/x"), SigningSecret: ptr("0123456789abcdef")}}); err != nil {
+		t.Fatal(err)
+	}
+	err := f.n.deliver(ctx, Event{Kind: NodeOffline, OrgID: f.org, Node: "n1"})
+	if err == nil || !strings.Contains(err.Error(), "private or local") || strings.Contains(err.Error(), h.srv.URL) {
+		t.Fatalf("err = %v", err)
+	}
+	if h.count() != 0 {
+		t.Fatal("request reached a loopback target")
+	}
+	for _, ip := range []string{"10.0.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.5", "::1", "0.0.0.0"} {
+		if denyPrivate("tcp", net.JoinHostPort(ip, "80"), nil) == nil {
+			t.Errorf("%s allowed", ip)
+		}
+	}
+	if denyPrivate("tcp", "93.184.216.34:443", nil) != nil {
+		t.Error("public address refused")
+	}
+}
+
+func TestCrashLoopNodeAndCertWatchers(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
+	f := setup(t, Config{Now: func() time.Time { return now }})
+	h := newHook(t)
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "slack", URL: ptr(h.srv.URL + "/services/x")}}); err != nil {
+		t.Fatal(err)
+	}
+	os := f.ms.Org(f.org)
+	p := &core.Project{ID: ids.New(ids.Project), Name: "shop"}
+	env, _ := os.CreateProject(ctx, p)
+	svc := &core.Service{ID: ids.New(ids.Service), ProjectID: p.ID, Name: "web", Slug: "web"}
+	_ = os.CreateService(ctx, svc)
+	dep := &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: svc.ID, EnvironmentID: env.ID, Status: core.DeployLive}
+	_ = os.CreateDeployment(ctx, dep)
+	inst := &core.Instance{ID: ids.New(ids.Instance), DeploymentID: dep.ID, ServiceID: svc.ID, EnvironmentID: env.ID, NodeID: "nod_1", State: core.InstanceHealthy}
+	_ = os.CreateInstance(ctx, inst)
+
+	for i := 0; i < 3; i++ {
+		f.n.ContainerEvent("nod_1", &agentpb.ContainerEvent{InstanceId: inst.ID, Action: "die"})
+	}
+	f.n.Wait()
+	if h.count() != 0 {
+		t.Fatal("three exits are not a crash loop")
+	}
+	f.n.ContainerEvent("nod_1", &agentpb.ContainerEvent{InstanceId: inst.ID, Action: "die"})
+	f.n.ContainerEvent("nod_1", &agentpb.ContainerEvent{InstanceId: inst.ID, Action: "die"}) // suppressed
+	f.n.Wait()
+	if h.count() != 1 || !strings.Contains(string(h.body[0]), "exited 4 times") {
+		t.Fatalf("crash loop: %d %s", h.count(), h.body)
+	}
+
+	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_1", Name: "edge-1", Status: core.NodeOnline})
+	f.n.CheckNodes(ctx)
+	_ = f.ms.System().SetNodeStatus(ctx, "nod_1", core.NodeOffline, now)
+	f.n.CheckNodes(ctx)
+	f.n.CheckNodes(ctx)
+	f.n.Wait()
+	if h.count() != 2 || !strings.Contains(string(h.body[1]), "Node offline: edge-1") {
+		t.Fatalf("node offline: %d", h.count())
+	}
+
+	d := &core.Domain{ID: ids.New(ids.Domain), ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: "shop.example.com", CertStatus: "failed", CertError: "dns"}
+	_ = os.CreateDomain(ctx, d)
+	_ = f.ms.System().UpsertCertificate(ctx, &core.Certificate{ID: "crt_1", Domains: []string{"*.example.com"}, NotAfter: now.Add(5 * 24 * time.Hour)})
+	f.n.CheckCertificates(ctx)
+	f.n.CheckCertificates(ctx)
+	f.n.Wait()
+	if h.count() != 4 {
+		t.Fatalf("cert notices = %d", h.count()-2)
+	}
+	all := string(h.body[2]) + string(h.body[3])
+	if !strings.Contains(all, "could not be issued") || !strings.Contains(all, "expires in 5 days") {
+		t.Fatalf("cert bodies: %s", all)
+	}
+}
+
+func TestRenderNeverEmpty(t *testing.T) {
+	for _, k := range Kinds {
+		for _, lang := range []string{"zh", "en"} {
+			title, text := Render(lang, Event{Kind: k, Service: "s", Hostname: "h", Node: "n"})
+			if title == "" || text == "" || title == k {
+				t.Errorf("%s/%s: %q %q", k, lang, title, text)
+			}
+		}
+	}
+}
+
+var _ store.Store = (*memstore.Store)(nil)
+
+// ---- fake SMTP ----
+
+type mailMsg struct{ rcpt, data string }
+
+type fakeSMTP struct {
+	port int
+	msgs chan mailMsg
+}
+
+func newFakeSMTP(t *testing.T) *fakeSMTP {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	s := &fakeSMTP{port: l.Addr().(*net.TCPAddr).Port, msgs: make(chan mailMsg, 4)}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go s.serve(c)
+		}
+	}()
+	return s
+}
+
+func (s *fakeSMTP) serve(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	say := func(l string) { _, _ = c.Write([]byte(l + "\r\n")) }
+	say("220 fake ESMTP")
+	var m mailMsg
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		cmd := strings.ToUpper(strings.TrimSpace(line))
+		switch {
+		case strings.HasPrefix(cmd, "EHLO"), strings.HasPrefix(cmd, "HELO"):
+			say("250 fake")
+		case strings.HasPrefix(cmd, "MAIL FROM"):
+			say("250 ok")
+		case strings.HasPrefix(cmd, "RCPT TO"):
+			m.rcpt = line
+			say("250 ok")
+		case cmd == "DATA":
+			say("354 go")
+			var b strings.Builder
+			for {
+				l, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if l == ".\r\n" {
+					break
+				}
+				b.WriteString(l)
+			}
+			m.data = b.String()
+			s.msgs <- m
+			say("250 queued")
+		case cmd == "QUIT":
+			say("221 bye")
+			return
+		default:
+			say("250 ok")
+		}
+	}
+}
+
+func (s *fakeSMTP) wait(t *testing.T) mailMsg {
+	select {
+	case m := <-s.msgs:
+		return m
+	case <-time.After(5 * time.Second):
+		t.Fatal("no mail")
+		return mailMsg{}
+	}
+}

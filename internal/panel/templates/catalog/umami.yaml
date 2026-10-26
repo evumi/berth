@@ -1,0 +1,32 @@
+id: umami
+name: Umami
+icon: umami
+website: https://umami.is
+description:
+  en: Simple, privacy-friendly web analytics, backed by PostgreSQL.
+  zh: 简洁、注重隐私的网站访问统计，使用 PostgreSQL 存储数据。
+database:
+  name: umami-db
+  kind: postgres
+  link_to: [umami]
+variables:
+  - key: APP_SECRET
+    description:
+      en: Secret used to sign login sessions.
+      zh: 用于签名登录会话的密钥。
+    generate: secret
+compose: |
+  services:
+    umami:
+      image: umamisoftware/umami:3.4.1
+      ports: ["3000"]
+      environment:
+        DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:${DB_PORT}/${DB_NAME}
+        APP_SECRET: ${APP_SECRET}
+      healthcheck:
+        test: ["CMD-SHELL", "curl -f http://localhost:3000/api/heartbeat || exit 1"]
+        interval: 5s
+        start_period: 90s
+      deploy:
+        resources:
+          limits: {cpus: "1", memory: 512M}

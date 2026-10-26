@@ -1,0 +1,46 @@
+import { describe, expect, it } from 'vitest'
+import { en } from '@/i18n/en'
+import { zh } from '@/i18n/zh'
+import type { Service } from '@/lib/types'
+import { projectDeleteImpact, serviceDeleteImpact } from './delete-impact'
+
+const app = { source: { type: 'image', image: 'nginx:1' }, volumes: [] } as unknown as Service
+const withVolume = { source: { type: 'image', image: 'app:1' }, volumes: [{ name: 'uploads', mount_path: '/u' }] } as unknown as Service
+const db = { source: { type: 'database', database_kind: 'postgres' }, volumes: [{ name: 'data', mount_path: '/var/lib/postgresql/data' }] } as unknown as Service
+
+describe('serviceDeleteImpact', () => {
+  it('says containers and domains go for every service, and nothing about data without volumes', () => {
+    const lines = serviceDeleteImpact(en, app, {})
+    expect(lines.map((l) => l.text)).toEqual([en.deleteImpact.containers, en.deleteImpact.domains])
+    expect(lines.every((l) => l.tone === 'info')).toBe(true)
+  })
+  it('warns that volumes and their data are deleted', () => {
+    const lines = serviceDeleteImpact(en, withVolume, {})
+    const v = lines.find((l) => l.tone === 'danger')
+    expect(v?.text).toContain('uploads')
+    expect(v?.text).toContain('cannot be undone')
+  })
+  it('for a database: backups kept, the public port closed, linked services and their variables named', () => {
+    const lines = serviceDeleteImpact(zh, db, { linked: ['web', 'worker'], linkVariables: ['POSTGRES_URL'], externalPort: 25432 })
+    const text = lines.map((l) => l.text).join('\n')
+    expect(text).toContain(zh.deleteImpact.backupsKept)
+    expect(text).toContain('25432')
+    const linked = lines.find((l) => l.text.includes('POSTGRES_URL'))
+    expect(linked?.tone).toBe('danger')
+    expect(linked?.text).toContain('web、worker')
+  })
+  it('does not mention links or a port when there are none', () => {
+    const text = serviceDeleteImpact(en, db, { linked: [] }).map((l) => l.text).join('\n')
+    expect(text).not.toContain('linked services')
+    expect(text).not.toContain('public port')
+  })
+})
+
+describe('projectDeleteImpact', () => {
+  it('counts services and previews and names the services with data', () => {
+    const lines = projectDeleteImpact(en, [{ name: 'web', volumes: [] }, { name: 'pg', volumes: [{ name: 'data', mount_path: '/d' }] }] as unknown as Service[], 2)
+    expect(lines[0]?.text).toBe('Stops and removes every container of 2 services in production and 2 previews.')
+    expect(lines.find((l) => l.tone === 'danger')?.text).toContain('pg')
+    expect(projectDeleteImpact(en, [], 0)[0]?.text).toBe('Stops and removes every container of 0 services in production.')
+  })
+})

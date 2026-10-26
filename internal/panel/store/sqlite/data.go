@@ -1,0 +1,326 @@
+package sqlite
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// P2 tables (migration 0003): backups, database links, notification channels.
+
+// ---- backup target ----
+
+func (s *orgStore) BackupTarget(ctx context.Context) (*store.BackupTarget, error) {
+	var t store.BackupTarget
+	var up int64
+	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, endpoint, region, bucket, prefix, access_key, secret_cipher, secret_nonce, secret_last4,
+		retention_days, updated_by, updated_at FROM backup_targets WHERE org_id = ?`, s.org).
+		Scan(&t.OrgID, &t.Endpoint, &t.Region, &t.Bucket, &t.Prefix, &t.AccessKey, &t.SecretCipher, &t.SecretNonce, &t.SecretLast4,
+			&t.RetentionDays, &t.UpdatedBy, &up)
+	if err != nil {
+		return nil, mapErr(err, "backup target")
+	}
+	t.UpdatedAt = fromTS(up)
+	return &t, nil
+}
+
+func (s *orgStore) PutBackupTarget(ctx context.Context, t *store.BackupTarget) error {
+	if t.Endpoint == "" || t.Bucket == "" || len(t.SecretCipher) == 0 || len(t.SecretNonce) == 0 {
+		return fmt.Errorf("backup target: endpoint, bucket and secret required: %w", core.ErrInvalid)
+	}
+	t.OrgID = s.org
+	if t.UpdatedAt.IsZero() {
+		t.UpdatedAt = now()
+	}
+	return s.tx(ctx, func(x *orgStore) error {
+		if _, err := x.Get(ctx); err != nil {
+			return err
+		}
+		_, err := x.d.q.ExecContext(ctx, `INSERT INTO backup_targets(org_id, endpoint, region, bucket, prefix, access_key, secret_cipher,
+			secret_nonce, secret_last4, retention_days, updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(org_id) DO UPDATE SET endpoint=excluded.endpoint, region=excluded.region, bucket=excluded.bucket,
+			prefix=excluded.prefix, access_key=excluded.access_key, secret_cipher=excluded.secret_cipher, secret_nonce=excluded.secret_nonce,
+			secret_last4=excluded.secret_last4, retention_days=excluded.retention_days, updated_by=excluded.updated_by, updated_at=excluded.updated_at`,
+			x.org, t.Endpoint, t.Region, t.Bucket, t.Prefix, t.AccessKey, t.SecretCipher, t.SecretNonce, t.SecretLast4, t.RetentionDays,
+			t.UpdatedBy, ts(t.UpdatedAt))
+		return mapErr(err, "backup target")
+	})
+}
+
+func (s *orgStore) DeleteBackupTarget(ctx context.Context) error {
+	res, err := s.d.q.ExecContext(ctx, `DELETE FROM backup_targets WHERE org_id = ?`, s.org)
+	return affected(res, err, "backup target")
+}
+
+// ---- backups ----
+
+const backupCols = `id, org_id, service_id, environment_id, status, trigger, object_key, size_bytes, error, created_by, created_at, finished_at`
+
+func scanBackup(sc scanner) (*store.Backup, error) {
+	var b store.Backup
+	var st string
+	var at, fin int64
+	if err := sc.Scan(&b.ID, &b.OrgID, &b.ServiceID, &b.EnvironmentID, &st, &b.Trigger, &b.ObjectKey, &b.SizeBytes, &b.Error,
+		&b.CreatedBy, &at, &fin); err != nil {
+		return nil, err
+	}
+	b.Status, b.At, b.FinishedAt = store.BackupStatus(st), fromTS(at), fromTS(fin)
+	return &b, nil
+}
+
+func (s *orgStore) CreateBackup(ctx context.Context, b *store.Backup) error {
+	if b.ID == "" {
+		b.ID = ids.New("bak")
+	}
+	if b.At.IsZero() {
+		b.At = now()
+	}
+	if b.Status == "" {
+		b.Status = store.BackupRunning
+	}
+	b.OrgID = s.org
+	return s.tx(ctx, func(x *orgStore) error {
+		svc, err := x.Service(ctx, b.ServiceID)
+		if err != nil {
+			return err
+		}
+		if b.EnvironmentID != "" {
+			env, err := x.Environment(ctx, b.EnvironmentID)
+			if err != nil {
+				return err
+			}
+			if env.ProjectID != svc.ProjectID {
+				return fmt.Errorf("backup: environment %s: %w", b.EnvironmentID, core.ErrNotFound)
+			}
+		}
+		_, err = x.d.q.ExecContext(ctx, `INSERT INTO backups(`+backupCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			b.ID, x.org, b.ServiceID, b.EnvironmentID, b.Status, b.Trigger, b.ObjectKey, b.SizeBytes, b.Error, b.CreatedBy,
+			ts(b.At), ts(b.FinishedAt))
+		return mapErr(err, "backup")
+	})
+}
+
+func (s *orgStore) UpdateBackup(ctx context.Context, b *store.Backup) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE backups SET status = ?, object_key = ?, size_bytes = ?, error = ?, finished_at = ?
+		WHERE org_id = ? AND id = ?`, b.Status, b.ObjectKey, b.SizeBytes, b.Error, ts(b.FinishedAt), s.org, b.ID)
+	return affected(res, err, "backup")
+}
+
+func (s *orgStore) Backup(ctx context.Context, id string) (*store.Backup, error) {
+	b, err := scanBackup(s.d.q.QueryRowContext(ctx, `SELECT `+backupCols+` FROM backups WHERE org_id = ? AND id = ?`, s.org, id))
+	return b, mapErr(err, "backup")
+}
+
+func (s *orgStore) Backups(ctx context.Context, serviceID string, limit int) ([]store.Backup, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+backupCols+` FROM backups WHERE org_id = ? AND service_id = ?
+		ORDER BY created_at DESC, id DESC LIMIT ?`, s.org, serviceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.Backup
+	for rows.Next() {
+		b, err := scanBackup(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *b)
+	}
+	return out, rows.Err()
+}
+
+// ---- schedules ----
+
+func (s *orgStore) SetBackupSchedule(ctx context.Context, serviceID string, hour int) error {
+	if hour < -1 || hour > 23 {
+		return fmt.Errorf("backup hour: %w", core.ErrInvalid)
+	}
+	return s.tx(ctx, func(x *orgStore) error {
+		if _, err := x.Service(ctx, serviceID); err != nil {
+			return err
+		}
+		_, err := x.d.q.ExecContext(ctx, `INSERT INTO backup_schedules(service_id, org_id, hour) VALUES (?,?,?)
+			ON CONFLICT(service_id) DO UPDATE SET hour = excluded.hour`, serviceID, x.org, hour)
+		return mapErr(err, "backup schedule")
+	})
+}
+
+func (s *orgStore) BackupScheduleOf(ctx context.Context, serviceID string) (*store.BackupSchedule, error) {
+	var b store.BackupSchedule
+	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, service_id, hour FROM backup_schedules WHERE org_id = ? AND service_id = ?`, s.org, serviceID).
+		Scan(&b.OrgID, &b.ServiceID, &b.Hour)
+	if err != nil {
+		return nil, mapErr(err, "backup schedule")
+	}
+	return &b, nil
+}
+
+func (s *systemStore) BackupSchedules(ctx context.Context) ([]store.BackupSchedule, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, service_id, hour FROM backup_schedules WHERE hour >= 0 ORDER BY org_id, service_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.BackupSchedule
+	for rows.Next() {
+		var b store.BackupSchedule
+		if err := rows.Scan(&b.OrgID, &b.ServiceID, &b.Hour); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// ---- links ----
+
+func (s *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) error {
+	if l.DatabaseID == "" || l.ServiceID == "" || l.DatabaseID == l.ServiceID {
+		return fmt.Errorf("service link: %w", core.ErrInvalid)
+	}
+	if l.CreatedAt.IsZero() {
+		l.CreatedAt = now()
+	}
+	l.OrgID = s.org
+	return s.tx(ctx, func(x *orgStore) error {
+		db, err := x.Service(ctx, l.DatabaseID)
+		if err != nil {
+			return err
+		}
+		svc, err := x.Service(ctx, l.ServiceID)
+		if err != nil {
+			return err
+		}
+		if db.ProjectID != svc.ProjectID {
+			return fmt.Errorf("service link: service %s: %w", l.ServiceID, core.ErrNotFound)
+		}
+		_, err = x.d.q.ExecContext(ctx, `INSERT INTO service_links(org_id, database_id, service_id, created_at) VALUES (?,?,?,?)
+			ON CONFLICT(database_id, service_id) DO NOTHING`, x.org, l.DatabaseID, l.ServiceID, ts(l.CreatedAt))
+		return mapErr(err, "service link")
+	})
+}
+
+func (s *orgStore) ServiceLinks(ctx context.Context, databaseID string) ([]store.ServiceLink, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, database_id, service_id, created_at FROM service_links
+		WHERE org_id = ? AND database_id = ? ORDER BY created_at, service_id`, s.org, databaseID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.ServiceLink
+	for rows.Next() {
+		var l store.ServiceLink
+		var c int64
+		if err := rows.Scan(&l.OrgID, &l.DatabaseID, &l.ServiceID, &c); err != nil {
+			return nil, err
+		}
+		l.CreatedAt = fromTS(c)
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) DeleteServiceLink(ctx context.Context, databaseID, serviceID string) error {
+	res, err := s.d.q.ExecContext(ctx, `DELETE FROM service_links WHERE org_id = ? AND database_id = ? AND service_id = ?`, s.org, databaseID, serviceID)
+	return affected(res, err, "service link")
+}
+
+// ---- notifications ----
+
+func (s *orgStore) NotificationChannels(ctx context.Context) ([]store.NotificationChannel, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT id, org_id, kind, target, secret_cipher, secret_nonce, secret_last4, events, created_at, updated_at
+		FROM notification_channels WHERE org_id = ? ORDER BY created_at, id`, s.org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.NotificationChannel
+	for rows.Next() {
+		var c store.NotificationChannel
+		var events string
+		var cr, up int64
+		if err := rows.Scan(&c.ID, &c.OrgID, &c.Kind, &c.Target, &c.SecretCipher, &c.SecretNonce, &c.SecretLast4, &events, &cr, &up); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(events), &c.Events); err != nil {
+			return nil, fmt.Errorf("notification channel %s: decode: %w", c.ID, err)
+		}
+		c.CreatedAt, c.UpdatedAt = fromTS(cr), fromTS(up)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ReplaceNotificationChannels deletes the org's channels and inserts chans. Ids are kept when
+// set (so a caller can carry encrypted secrets over), but an id owned by another org conflicts
+// on the primary key and fails the whole replacement.
+func (s *orgStore) ReplaceNotificationChannels(ctx context.Context, chans []store.NotificationChannel) error {
+	return s.tx(ctx, func(x *orgStore) error {
+		if _, err := x.Get(ctx); err != nil {
+			return err
+		}
+		if _, err := x.d.q.ExecContext(ctx, `DELETE FROM notification_channels WHERE org_id = ?`, x.org); err != nil {
+			return err
+		}
+		for i := range chans {
+			c := &chans[i]
+			if c.ID == "" {
+				c.ID = ids.New("ntf")
+			}
+			n := now()
+			if c.CreatedAt.IsZero() {
+				c.CreatedAt = n
+			}
+			if c.UpdatedAt.IsZero() {
+				c.UpdatedAt = n
+			}
+			c.OrgID = x.org
+			if c.Events == nil {
+				c.Events = []string{}
+			}
+			_, err := x.d.q.ExecContext(ctx, `INSERT INTO notification_channels(id, org_id, kind, target, secret_cipher, secret_nonce,
+				secret_last4, events, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+				c.ID, x.org, c.Kind, c.Target, c.SecretCipher, c.SecretNonce, c.SecretLast4, jsonCol(c.Events), ts(c.CreatedAt), ts(c.UpdatedAt))
+			if err != nil {
+				return mapErr(err, "notification channel")
+			}
+		}
+		return nil
+	})
+}
+
+func (s *orgStore) NotifyLanguage(ctx context.Context) (string, error) {
+	var lang string
+	err := s.d.q.QueryRowContext(ctx, `SELECT language FROM notification_settings WHERE org_id = ?`, s.org).Scan(&lang)
+	if err != nil {
+		if mapped := mapErr(err, "notification settings"); isNotFound(mapped) {
+			return "zh", nil
+		}
+		return "", err
+	}
+	return lang, nil
+}
+
+func (s *orgStore) SetNotifyLanguage(ctx context.Context, lang string) error {
+	if lang != "zh" && lang != "en" {
+		return fmt.Errorf("language: %w", core.ErrInvalid)
+	}
+	return s.tx(ctx, func(x *orgStore) error {
+		if _, err := x.Get(ctx); err != nil {
+			return err
+		}
+		_, err := x.d.q.ExecContext(ctx, `INSERT INTO notification_settings(org_id, language) VALUES (?, ?)
+			ON CONFLICT(org_id) DO UPDATE SET language = excluded.language`, x.org, lang)
+		return mapErr(err, "notification settings")
+	})
+}
+
+func isNotFound(err error) bool { return errors.Is(err, core.ErrNotFound) }

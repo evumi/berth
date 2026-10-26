@@ -1,0 +1,72 @@
+{
+  "hosts": [
+    {
+      "host": "shop.example.org",
+      "org_id": "org1",
+      "env_id": "env_prod",
+      "service_id": "svc_web",
+      "toolbar": true,
+      "backends": [
+        {
+          "url": "http://10.0.0.3:32003",
+          "weight": 100
+        }
+      ],
+      "health_path": "/healthz",
+      "deployment": {
+        "env_name": "production",
+        "env_kind": "production"
+      }
+    },
+    {
+      "host": "web-pr-1.acme.preview.example.com",
+      "org_id": "org1",
+      "env_id": "env_pr1",
+      "service_id": "svc_web",
+      "protected": true,
+      "toolbar": true,
+      "backends": [
+        {
+          "url": "http://10.0.0.1:32001",
+          "weight": 90
+        },
+        {
+          "url": "http://10.0.0.2:32002",
+          "weight": 10
+        }
+      ],
+      "health_path": "/healthz",
+      "deployment": {
+        "env_name": "pr-1",
+        "env_kind": "preview",
+        "status": "live"
+      }
+    },
+    {
+      "host": "web-pr-2.acme.preview.example.com",
+      "org_id": "org1",
+      "env_id": "env_pr2",
+      "service_id": "svc_web",
+      "protected": true,
+      "backends": [
+        {
+          "url": "http://127.0.0.1:7000",
+          "weight": 1
+        }
+      ],
+      "deployment": {
+        "env_name": "pr-2",
+        "env_kind": "preview"
+      },
+      "wake": true
+    }
+  ],
+  "gate_public_keys": [
+    "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+  ],
+  "revoked_share_ids": [
+    "shr_a",
+    "shr_b"
+  ],
+  "panel_url": "https://berth.example.com"
+}

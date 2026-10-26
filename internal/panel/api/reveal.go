@@ -1,0 +1,227 @@
+package api
+
+// Revealing a database's credentials: the one narrow exception to write-only variables
+// (AGENTS.md rule 3, ARCHITECTURE §5 and §14). Members and owners only, database services only,
+// decrypted inside internal/panel/secrets, rate limited per user, audited without the values.
+
+import (
+	"context"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/audit"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// CredentialRevealer decrypts a database service's own credential variables
+// (*secrets.Box.RevealDatabaseCredentials). Nothing else in the API decrypts.
+type CredentialRevealer interface {
+	RevealDatabaseCredentials(ctx context.Context, os store.OrgStore, envID, serviceID string) (map[string]string, error)
+}
+
+// Reveal rate limit: per user, across services. The page keeps revealed values while it is
+// open, so a person needs one call per database and environment they look at.
+const (
+	revealLimit  = 20
+	revealWindow = 5 * time.Minute
+)
+
+type revealLimiter struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+// allow records a reveal by user at now, or returns how long to wait.
+func (l *revealLimiter) allow(user string, now time.Time) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.hits == nil {
+		l.hits = map[string][]time.Time{}
+	}
+	cut := now.Add(-revealWindow)
+	h := l.hits[user]
+	i := 0
+	for i < len(h) && !h[i].After(cut) {
+		i++
+	}
+	h = h[i:]
+	if len(h) >= revealLimit {
+		l.hits[user] = h
+		return false, h[0].Sub(cut)
+	}
+	l.hits[user] = append(h, now)
+	if len(l.hits) > 10000 { // forget idle users
+		for u, t := range l.hits {
+			if len(t) == 0 || !t[len(t)-1].After(cut) {
+				delete(l.hits, u)
+			}
+		}
+	}
+	return true, 0
+}
+
+type revealView struct {
+	EnvironmentID string `json:"environment_id"`
+	User          string `json:"user"`
+	Password      string `json:"password"`
+	Database      string `json:"database"`
+	InternalURL   string `json:"internal_url"`
+	// ExternalURL is empty unless external access is on and the public host is known.
+	ExternalURL string `json:"external_url"`
+}
+
+func (s *server) revealCredentials(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !svc.CreatedAsDatabase() {
+		// Defense in depth: PATCH refuses to turn a service into a database, and only a service
+		// created as this database reveals anything.
+		s.writeError(w, r, invalid("", "credentials can only be revealed for a service created as a database"))
+		return
+	}
+	os := s.org(r)
+	var env *core.Environment
+	if id := r.URL.Query().Get("environment"); id != "" {
+		env, err = s.envForService(ctx, os, svc, id)
+	} else {
+		env, err = productionEnv(ctx, os, svc.ProjectID)
+	}
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Credentials == nil {
+		s.writeError(w, r, unavailable("revealing credentials"))
+		return
+	}
+	if ok, wait := s.reveals.allow(s.user(r).ID, s.now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many credential reveals; try again in a few minutes"})
+		return
+	}
+	vals, err := s.d.Credentials.RevealDatabaseCredentials(ctx, os, env.ID, svc.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	kind := svc.Source.DatabaseKind
+	c, ok := databases.CredentialsFromEnv(kind, vals)
+	clear(vals)
+	if !ok {
+		s.writeError(w, r, conflict("the database has no credentials in this environment yet: deploy it there first"))
+		return
+	}
+	conn, err := s.connection(ctx, os, svc, env)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	v := revealView{EnvironmentID: env.ID, User: c.User, Password: c.Password, Database: c.Database,
+		InternalURL: databases.URLAt(kind, conn.Internal.Host, conn.Internal.Port, c)}
+	if e := conn.External; e.Enabled && e.Host != "" && e.Port > 0 {
+		v.ExternalURL = databases.URLAt(kind, e.Host, e.Port, c)
+	}
+	// Who saw which database's credentials, never the values.
+	s.audit(r, os, "database.credentials_revealed", "service:"+svc.ID, map[string]any{"environment_id": env.ID, "environment": env.Name})
+	writeJSON(w, http.StatusOK, v)
+}
+
+// ---- node public address (platform admins) ----
+
+// externalHost is the public host users connect to: the admin's address for the node, else
+// what the node's agent reported (its --public-ip, a public interface address or the cloud
+// metadata IP), else the panel's --public-ip unless that is a loopback or unspecified address
+// (the built-in default 127.0.0.1 would make a broken URL). ("", "") when unknown.
+func (s *server) externalHost(n *core.Node) (host, source string) {
+	if n != nil && n.PublicAddress != "" {
+		return n.PublicAddress, "admin"
+	}
+	if n != nil && n.PublicIP != "" {
+		return n.PublicIP, "node"
+	}
+	p := s.d.PublicIP
+	if ip, err := netip.ParseAddr(p); err == nil {
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return "", ""
+		}
+		return ip.String(), "panel"
+	}
+	if p != "" {
+		return p, "panel"
+	}
+	return "", ""
+}
+
+type patchNodeReq struct {
+	PublicAddress *string `json:"public_address"`
+}
+
+// validPublicAddress accepts "" (clear), an IP address without a zone, or a DNS name.
+func validPublicAddress(a string) (string, bool) {
+	a = strings.ToLower(strings.TrimSpace(a))
+	if a == "" {
+		return "", true
+	}
+	if ip, err := netip.ParseAddr(a); err == nil {
+		if ip.Zone() != "" || ip.IsUnspecified() {
+			return "", false
+		}
+		return ip.Unmap().String(), true
+	}
+	a = strings.TrimSuffix(a, ".")
+	return a, validHostname(a)
+}
+
+func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := chi.URLParam(r, "node")
+	if _, err := s.d.Store.System().Node(ctx, id); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req patchNodeReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.PublicAddress == nil {
+		s.writeError(w, r, invalid("public_address", "public_address is required"))
+		return
+	}
+	addr, ok := validPublicAddress(*req.PublicAddress)
+	if !ok {
+		s.writeError(w, r, invalid("public_address", "public_address must be an IP address or a DNS name"))
+		return
+	}
+	if err := s.d.Store.System().SetNodePublicAddress(ctx, id, addr); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// Platform actions are recorded in the platform org's log (its owners are the admins).
+	if orgID, err := s.d.Store.System().FirstOrgID(ctx); err == nil && orgID != "" {
+		if err := audit.Record(ctx, s.d.Store.Org(orgID), s.user(r).ID, "node.public_address", "node:"+id, map[string]any{"public_address": addr}); err != nil {
+			s.log.ErrorContext(ctx, "audit", "action", "node.public_address", "err", err)
+		}
+	}
+	n, err := s.d.Store.System().Node(ctx, id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if n.Warnings == nil {
+		n.Warnings = []string{}
+	}
+	writeJSON(w, http.StatusOK, n)
+}

@@ -1,0 +1,280 @@
+// Package eastwest gives services of one environment on different nodes a way to reach each
+// other by slug (docs/ARCHITECTURE.md, "East-west traffic and isolation").
+//
+// For every environment the panel lists for this node, the agent runs one or more system proxy
+// containers (berth-envproxy-<envid>, pinned HAProxy) on the environment's network. Their
+// network aliases are the slugs of services that have no routed instance on this node, and
+// they forward TCP <alias>:<port> to the remote backends (mesh IP:published port) with a
+// connect timeout, active health checks and a retry on the next backend.
+//
+// The isolation half (iptables.go) keeps every container on a berth-* bridge off the mesh and
+// host addresses, except each proxy container, which may reach exactly its listed backends.
+package eastwest
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// Container labels. Proxy containers never carry berth.instance, so the user-container code
+// paths (stop, remove, logs, Hello reconciliation) never see them.
+const (
+	LabelSystem  = "berth.system"
+	SystemProxy  = "envproxy"
+	LabelOrg     = "berth.org"
+	LabelProject = "berth.project"
+	LabelEnv     = "berth.env"
+	LabelSlot    = "berth.envproxy.slot"
+	LabelAliases = "berth.envproxy.aliases"
+	// LabelKey covers what cannot change on a running container (image, network, aliases).
+	LabelKey = "berth.envproxy.key"
+
+	NamePrefix = "berth-envproxy-"
+
+	// MaxServicesPerEnv bounds one environment's proxy set (and the generated config).
+	MaxServicesPerEnv = 256
+	maxBackends       = 64
+)
+
+// DefaultImage is the pinned proxy image (multi-arch index digest).
+const DefaultImage = "haproxy:3.4.7-alpine@sha256:2caaf8b1a1ef67f3f1ea9b721f2821675d3ba4500fb518e23884fecb93e8dbaa"
+
+var (
+	envIDRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,63}$`)
+	aliasRE   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	labelIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+)
+
+// ErrInvalid marks a request the agent refuses.
+var ErrInvalid = errors.New("invalid env proxy request")
+
+func invalid(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, a...))
+}
+
+// Service is one proxied service: clients dial Alias:Port.
+type Service struct {
+	Alias    string
+	Port     int
+	Backends []netip.AddrPort // sorted, deduplicated
+}
+
+// Proxy is one proxy container. An environment needs more than one when two proxied services
+// listen on the same port: a container has one address per network, so every alias on it
+// shares the port space.
+type Proxy struct {
+	EnvID    string
+	Network  string
+	Slot     int
+	Name     string
+	Labels   map[string]string // org, project, env (validated)
+	Services []Service         // sorted by alias
+}
+
+// Aliases are the network aliases of the container.
+func (p Proxy) Aliases() []string {
+	out := make([]string, len(p.Services))
+	for i, s := range p.Services {
+		out[i] = s.Alias
+	}
+	return out
+}
+
+// Key changes whenever the container must be recreated rather than reloaded.
+func (p Proxy) Key(image string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "v1\x00%s\x00%s\x00%s", image, p.Network, strings.Join(p.Aliases(), ","))
+	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// Backends lists every backend of the proxy (the iptables allowlist of its container).
+func (p Proxy) Backends() []netip.AddrPort {
+	seen := map[netip.AddrPort]bool{}
+	var out []netip.AddrPort
+	for _, s := range p.Services {
+		for _, b := range s.Backends {
+			if !seen[b] {
+				seen[b] = true
+				out = append(out, b)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return addrPortLess(out[i], out[j]) })
+	return out
+}
+
+func addrPortLess(a, b netip.AddrPort) bool {
+	if c := a.Addr().Compare(b.Addr()); c != 0 {
+		return c < 0
+	}
+	return a.Port() < b.Port()
+}
+
+// ProxyName is the container name of an environment's proxy slot.
+func ProxyName(envID string, slot int) string {
+	if slot == 0 {
+		return NamePrefix + envID
+	}
+	return NamePrefix + envID + "-" + strconv.Itoa(slot)
+}
+
+// Plan validates a request and turns it into proxy containers, sorted by name. Services without
+// backends are dropped (nothing to forward to). The output is deterministic.
+func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
+	var out []Proxy
+	seenEnv := map[string]bool{}
+	for _, e := range req.GetEnvs() {
+		envID := e.GetEnvId()
+		if !envIDRE.MatchString(envID) {
+			return nil, invalid("environment id %q", envID)
+		}
+		if seenEnv[envID] {
+			return nil, invalid("environment %s listed twice", envID)
+		}
+		seenEnv[envID] = true
+		// The proxy of env X may only join env X's network.
+		if e.GetNetwork() != "berth-"+envID {
+			return nil, invalid("environment %s: network must be berth-%s", envID, envID)
+		}
+		labels := map[string]string{LabelEnv: envID}
+		for k, v := range e.GetLabels() {
+			switch k {
+			case LabelOrg, LabelProject:
+				if !labelIDRE.MatchString(v) {
+					return nil, invalid("environment %s: label %s", envID, k)
+				}
+				labels[k] = v
+			case LabelEnv:
+				if v != envID {
+					return nil, invalid("environment %s: label %s does not match", envID, k)
+				}
+			default:
+				return nil, invalid("environment %s: unexpected label %q", envID, k)
+			}
+		}
+		if len(e.GetServices()) > MaxServicesPerEnv {
+			return nil, invalid("environment %s: more than %d services", envID, MaxServicesPerEnv)
+		}
+		var svcs []Service
+		seenAlias := map[string]bool{}
+		for _, s := range e.GetServices() {
+			alias := s.GetAlias()
+			if !aliasRE.MatchString(alias) {
+				return nil, invalid("environment %s: alias %q", envID, alias)
+			}
+			if seenAlias[alias] {
+				return nil, invalid("environment %s: alias %s listed twice", envID, alias)
+			}
+			seenAlias[alias] = true
+			if s.GetPort() < 1 || s.GetPort() > 65535 {
+				return nil, invalid("environment %s: %s: port %d", envID, alias, s.GetPort())
+			}
+			if len(s.GetBackends()) > maxBackends {
+				return nil, invalid("environment %s: %s: more than %d backends", envID, alias, maxBackends)
+			}
+			seenB := map[netip.AddrPort]bool{}
+			var backends []netip.AddrPort
+			for _, b := range s.GetBackends() {
+				ap, err := netip.ParseAddrPort(b)
+				if err != nil || ap.Port() == 0 || !ap.Addr().IsValid() || ap.Addr().IsUnspecified() || ap.Addr().Zone() != "" {
+					return nil, invalid("environment %s: %s: backend %q", envID, alias, b)
+				}
+				ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+				if !seenB[ap] {
+					seenB[ap] = true
+					backends = append(backends, ap)
+				}
+			}
+			if len(backends) == 0 {
+				continue
+			}
+			sort.Slice(backends, func(i, j int) bool { return addrPortLess(backends[i], backends[j]) })
+			svcs = append(svcs, Service{Alias: alias, Port: int(s.GetPort()), Backends: backends})
+		}
+		if len(svcs) == 0 {
+			continue
+		}
+		sort.Slice(svcs, func(i, j int) bool { return svcs[i].Alias < svcs[j].Alias })
+		out = append(out, slots(envID, e.GetNetwork(), labels, svcs)...)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// slots packs services into as few containers as possible with unique ports per container,
+// first fit in alias order (stable while the set does not change).
+func slots(envID, netName string, labels map[string]string, svcs []Service) []Proxy {
+	var ps []Proxy
+	var used []map[int]bool
+	for _, s := range svcs {
+		placed := false
+		for i := range ps {
+			if !used[i][s.Port] {
+				used[i][s.Port] = true
+				ps[i].Services = append(ps[i].Services, s)
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			n := len(ps)
+			l := map[string]string{}
+			for k, v := range labels {
+				l[k] = v
+			}
+			ps = append(ps, Proxy{EnvID: envID, Network: netName, Slot: n, Name: ProxyName(envID, n), Labels: l, Services: []Service{s}})
+			used = append(used, map[int]bool{s.Port: true})
+		}
+	}
+	return ps
+}
+
+// Config renders the HAProxy configuration of a proxy. Every interpolated value was validated
+// by Plan (aliases are DNS labels, backends parsed addresses), so nothing can break the syntax.
+//
+// TCP mode, round robin, a 2 s connect timeout and two retries that redispatch to another
+// backend; active TCP checks every 3 s take a dead backend out after two failures and put it
+// back after one success.
+func (p Proxy) Config() []byte {
+	var b strings.Builder
+	b.WriteString("# Generated by berth-agent for environment " + p.EnvID + "; do not edit.\n")
+	b.WriteString(`global
+    maxconn 20000
+    log stdout format raw local0 notice
+
+defaults
+    mode tcp
+    log global
+    option dontlognull
+    timeout connect 2s
+    timeout client 1h
+    timeout server 1h
+    timeout check 2s
+    retries 2
+    option redispatch 1
+    default-server inter 3s fall 2 rise 1
+`)
+	for _, s := range p.Services {
+		fmt.Fprintf(&b, "\nfrontend fe_%s\n    bind :%d\n    default_backend be_%s\n", s.Alias, s.Port, s.Alias)
+		fmt.Fprintf(&b, "\nbackend be_%s\n    balance roundrobin\n", s.Alias)
+		for i, be := range s.Backends {
+			fmt.Fprintf(&b, "    server b%d %s check\n", i, be.String())
+		}
+	}
+	return []byte(b.String())
+}
+
+// ConfigHash identifies a rendered config.
+func ConfigHash(cfg []byte) string {
+	h := sha256.Sum256(cfg)
+	return hex.EncodeToString(h[:])[:24]
+}

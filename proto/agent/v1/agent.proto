@@ -1,0 +1,587 @@
+syntax = "proto3";
+
+package berth.agent.v1;
+
+option go_package = "github.com/evumi/berth/internal/agentpb;agentpb";
+
+// Enrollment runs over TLS with the panel certificate pinned by fingerprint and no client
+// certificate. Everything else requires the mTLS client certificate issued here.
+service EnrollService {
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+}
+
+service AgentService {
+  // One long-lived stream per agent. The first agent message must be Hello.
+  rpc Connect(stream AgentMessage) returns (stream PanelMessage);
+  // Certificate rotation before expiry, authenticated by the current client certificate.
+  rpc Renew(RenewRequest) returns (RenewResponse);
+}
+
+message EnrollRequest {
+  string join_token = 1;
+  bytes csr_der = 2;
+  string hostname = 3;
+}
+
+message EnrollResponse {
+  string node_id = 1;
+  bytes cert_der = 2;
+  bytes ca_der = 3;
+  bool ingress = 4;
+}
+
+message RenewRequest { bytes csr_der = 1; }
+message RenewResponse { bytes cert_der = 1; }
+
+// ---------- agent -> panel ----------
+
+message AgentMessage {
+  oneof msg {
+    Hello hello = 1;
+    Heartbeat heartbeat = 2;
+    CommandResult result = 3;
+    LogChunk log = 4;
+    ContainerEvent event = 5;
+    ExecOutput exec_output = 6;
+  }
+}
+
+message Hello {
+  string node_id = 1;
+  string version = 2;
+  string docker_version = 3;
+  bool runsc = 4;          // gVisor runtime registered with Docker
+  bool tun = 5;            // /dev/net/tun present
+  string backend_ip = 6;   // address published container ports bind to
+  // --public-ip, else the default-route interface address when it is a public (global
+  // unicast, not private) address, else the external IP from the cloud metadata service (GCP,
+  // AWS, Azure, DigitalOcean, Hetzner), else empty. Database external access shows it to users
+  // unless an admin set the node's public address.
+  string public_ip = 7;
+  bool ingress = 8;
+  int32 cpu_milli = 9;
+  int32 memory_mb = 10;
+  bool mesh_relayed = 11;  // tailscaled reports DERP-only paths
+  // Containers the agent currently manages (berth.instance label), for reconciliation.
+  repeated RunningContainer containers = 12;
+  // East-west isolation: true when the agent programmed its BERTH-ISOLATION iptables chains
+  // (needs root). False (old agents too) means user containers are not kept off the mesh and
+  // host addresses; isolation_error says why.
+  bool isolation = 13;
+  string isolation_error = 14;
+  // Database external access: true when the agent programmed its BERTH-EXTERNAL chains, so the
+  // allow_cidrs of published external ports are enforced (needs root, like isolation).
+  // external_ports counts the external ports this node publishes now.
+  bool external_allowlist = 15;
+  string external_allowlist_error = 16;
+  int32 external_ports = 17;
+  // Ingress nodes: the edge proxy (preview protection and toolbar). Unset (non-ingress nodes,
+  // older agents): no edge, so the panel never routes a hostname through it on this node.
+  EdgeStatus edge = 18;
+  // The node-local config listener (ARCHITECTURE "Config"). Unset (older agents): the node
+  // serves no config, so the panel pushes it none and containers read the panel's /v1/config.
+  ConfigStatus config = 19;
+}
+
+message ConfigStatus {
+  bool running = 1;   // the agent serves /v1/config on each environment bridge's gateway
+  int32 port = 2;     // --config-port
+  string error = 3;   // why not (--config-port off, a listener failed)
+}
+
+message EdgeStatus {
+  bool running = 1;   // listening; Traefik may send protected and toolbar hostnames to it
+  int32 port = 2;     // loopback listen port (reserved: never a database external port)
+  string error = 3;   // why not running (--edge off, port busy, stopped)
+}
+
+message RunningContainer {
+  string instance_id = 1;
+  string container_id = 2;
+  string state = 3;        // docker state: running | exited | ...
+  string backend_addr = 4;
+}
+
+message Heartbeat {
+  int64 at_unix = 1;
+  int32 cpu_used_milli = 2;
+  int32 memory_used_mb = 3;
+  int32 disk_free_mb = 4;
+  repeated ContainerStats containers = 5;
+  bool mesh_relayed = 6;
+  // Ingress nodes: cumulative request count per Traefik router (name@file), from Traefik's
+  // metrics, so the panel can tell idle previews (P1 sleep/wake).
+  map<string, int64> router_requests = 7;
+  string mesh_ip = 8;      // current tailscale IPv4, empty when not joined
+  bool isolation = 9;      // as in Hello; may change at run time
+  string isolation_error = 10;
+  bool external_allowlist = 11; // as in Hello
+  string external_allowlist_error = 12;
+  int32 external_ports = 13;
+  // As in Hello. The agent re-detects it every few minutes (cloud metadata), so a changed
+  // public IP reaches the panel without a reconnect. Empty: unknown (or an older agent).
+  string public_ip = 14;
+  EdgeStatus edge = 15;    // as in Hello; changes when the edge stops
+}
+
+message ContainerStats {
+  string instance_id = 1;
+  int32 cpu_milli = 2;
+  int32 memory_mb = 3;
+  int64 net_rx_bytes = 4;
+  int64 net_tx_bytes = 5;
+}
+
+message CommandResult {
+  string request_id = 1;
+  bool ok = 2;
+  string error = 3;        // human readable, never contains secret values
+  oneof result {
+    RunContainerResult run = 10;
+    BuildResult build = 11;
+    HealthResult health = 12;
+    ApplyRoutesResult routes = 13;
+    BackupResult backup = 14;
+    MeshResult mesh = 15;
+    EnvProxiesResult env_proxies = 16;
+    RemoveVolumesResult remove_volumes = 17;
+  }
+}
+
+// RemoveVolumesResult names the volumes RemoveVolumes removed (already gone ones are not listed).
+message RemoveVolumesResult { repeated string removed = 1; }
+
+message RunContainerResult {
+  string container_id = 1;
+  string backend_addr = 2; // host:port
+  // Host ports published for RunContainer.external_ports (agents without the feature leave it
+  // empty, which the panel treats as a failure when it asked for external ports).
+  repeated int32 external_host_ports = 3;
+}
+
+message BuildResult {
+  string image = 1;
+  string commit_sha = 2;
+  string commit_message = 3;
+  string builder = 4;      // dockerfile | railpack
+}
+
+message HealthResult { bool healthy = 1; string detail = 2; }
+
+message ApplyRoutesResult { string version = 1; bool confirmed = 2; }
+
+message BackupResult { string object_key = 1; int64 size_bytes = 2; }
+
+message MeshResult { string mesh_ip = 1; bool relayed = 2; }
+
+// EnvProxiesResult answers ApplyEnvProxies. version is the applied one (newer than the request
+// for a stale request). isolation as in Hello: proxies run either way, but without isolation
+// any container could reach the backends directly.
+message EnvProxiesResult {
+  string version = 1;
+  bool isolation = 2;
+  string isolation_error = 3;
+}
+
+enum LogKind {
+  LOG_KIND_UNSPECIFIED = 0;
+  LOG_KIND_BUILD = 1;
+  LOG_KIND_CONTAINER = 2;
+  // Deployment log lines of a PullImage{progress} or CheckHealth{stream_output} command:
+  // aggregated pull progress, or the container's start-up output (redacted, capped).
+  LOG_KIND_DEPLOY = 3;
+}
+
+message LogChunk {
+  string stream_id = 1;    // request_id of Build, StreamLogs, PullImage{progress} or CheckHealth{stream_output}
+  LogKind kind = 2;
+  string instance_id = 3;
+  int64 at_unix_nano = 4;
+  bool stderr = 5;
+  bytes data = 6;          // already redacted by the agent
+  bool eof = 7;
+}
+
+message ContainerEvent {
+  string instance_id = 1;
+  string container_id = 2;
+  string action = 3;       // die | oom | health_status | start | stop
+  int32 exit_code = 4;
+  int64 at_unix = 5;
+}
+
+// ExecOutput is terminal output of an exec session (stream_id = the ExecStart request_id),
+// already passed through the agent's redactor. The last message of a session has eof=true with
+// exit_code (-1 when unknown) or error (human readable: refused, limits, timeouts).
+message ExecOutput {
+  string stream_id = 1;
+  bytes data = 2;
+  bool eof = 3;
+  int32 exit_code = 4;
+  string error = 5;
+  // error_code is machine readable when error is set: not_found | no_shell | session_limit |
+  // idle_timeout | max_duration | invalid | internal.
+  string error_code = 6;
+  // shell is the argv[0] that was started; set on the first message of a session (data empty).
+  string shell = 7;
+}
+
+// ---------- panel -> agent ----------
+
+message PanelMessage {
+  string request_id = 1;
+  oneof cmd {
+    RunContainer run = 10;
+    StopContainer stop = 11;
+    RemoveContainer remove = 12;
+    PullImage pull = 13;
+    Build build = 14;
+    CheckHealth health = 15;
+    ApplyRoutes routes = 16;
+    StreamLogs logs = 17;
+    StopStream stop_stream = 18;
+    EnsureNetwork network = 19;
+    JoinMesh mesh = 20;
+    Ping ping = 21;
+    RunBackup backup = 22;
+    ApplyEnvProxies env_proxies = 23;
+    // Interactive terminal (no CommandResult; answered with ExecOutput messages).
+    ExecStart exec_start = 24;
+    ExecInput exec_input = 25;
+    ExecResize exec_resize = 26;
+    ExecClose exec_close = 27;
+    SetExternalAllowlist external_allowlist = 28;
+    // Teardown of deleted services and environments (ARCHITECTURE §17).
+    RemoveVolumes remove_volumes = 29;
+    RemoveNetwork remove_network = 30;
+    SetConfig config = 31;
+  }
+}
+
+// ExecStart opens an interactive TTY exec session in a managed container. request_id becomes the
+// session's stream_id. argv is executed as is (never through a shell string); empty argv means
+// the first of /bin/sh, /bin/bash, /bin/ash, busybox sh that exists in the container. The agent
+// refuses containers without berth.instance and containers whose berth.instance differs from
+// instance_id.
+message ExecStart {
+  string instance_id = 1;
+  string container_id = 2;
+  repeated string argv = 3;
+  int32 cols = 4;
+  int32 rows = 5;
+}
+
+message ExecInput {
+  string stream_id = 1;
+  bytes data = 2;          // at most 64 KiB per message
+}
+
+message ExecResize {
+  string stream_id = 1;
+  int32 cols = 2;
+  int32 rows = 3;
+}
+
+// ExecClose hangs up a session: stdin is closed and the exec connection dropped after a short
+// grace. The agent answers with the final ExecOutput{eof}.
+message ExecClose { string stream_id = 1; }
+
+message Ping {}
+
+message EnsureNetwork {
+  string name = 1;         // berth-<envid>
+  map<string, string> labels = 2;
+}
+
+message RunContainer {
+  string instance_id = 1;
+  string image = 2;
+  string name = 3;         // berth-<service slug>-<instance id>
+  string network = 4;
+  repeated string network_aliases = 5; // service slug
+  map<string, string> env = 6;         // plain values: only ever sent over mTLS
+  map<string, string> labels = 7;      // berth.org, berth.project, berth.env, berth.service, berth.deployment, berth.instance
+  int32 container_port = 8;            // 0: not published
+  int32 cpu_milli = 9;
+  int32 memory_mb = 10;
+  bool use_runsc = 11;
+  repeated string command = 12;
+  repeated VolumeMount volumes = 13;   // named volumes only
+  RegistryAuth registry_auth = 14;
+  // Values the agent must redact from every log line of this container.
+  repeated string redact = 15;
+  // Database external access: container ports also published on every host address (0.0.0.0
+  // and ::) at a fixed host port, filtered by allow_cidrs in the agent's BERTH-EXTERNAL chains.
+  // Only the panel sets them, only for database services that enabled external access.
+  repeated ExternalPort external_ports = 16;
+  // config_gateway: env BERTH_CONFIG_URL holds the panel's public URL as a fallback; an agent
+  // that serves config on this network's gateway replaces it with http://<gateway>:<port>.
+  // Older agents ignore it and the container reads the panel.
+  bool config_gateway = 17;
+}
+
+message ExternalPort {
+  int32 container_port = 1;
+  int32 host_port = 2;          // 1024-65535, outside the agent's ephemeral publish range
+  repeated string allow_cidrs = 3; // empty: every source address (unless closed)
+  // closed: no source may connect, whatever allow_cidrs says (SetExternalAllowlist of a port that
+  // is being turned off or moved, until a container without it replaces this one). The panel
+  // also sends allow_cidrs ["0.0.0.0/32", "::/128"], which no client has, for older agents.
+  bool closed = 4;
+}
+
+// SetExternalAllowlist replaces the allow_cidrs of a running container's external ports
+// without restarting it (the ports themselves can only change with a new container).
+message SetExternalAllowlist {
+  string instance_id = 1;
+  string container_id = 2;
+  repeated ExternalPort external_ports = 3;
+}
+
+message VolumeMount { string name = 1; string mount_path = 2; }
+
+message RegistryAuth { string server = 1; string username = 2; string password = 3; }
+
+message StopContainer {
+  string container_id = 1;
+  int32 grace_seconds = 2;
+}
+
+// RemoveContainer force-removes a managed container. With instance_id (and no container_id) it
+// removes every container labeled berth.instance=<instance_id>, waits for a RunContainer of that
+// instance still in progress to end first, and refuses a later RunContainer of it (the panel
+// sends this when a start failed or was cancelled, so a start the agent was still working on
+// never leaves a container behind). Agents without instance_id support answer
+// "container_id is required".
+message RemoveContainer {
+  string container_id = 1;
+  string instance_id = 2;
+}
+
+// RemoveVolumes removes the named volumes of a deleted service (environment_id empty) or of one
+// environment of it: every volume whose name starts with berth-<org_id>-<service_id>-[<env>-].
+// The ids are lowercase and contain no '-', so the prefix names one service only. Volumes still
+// used by a container are not removed (ok=false, the panel retries); nothing else is touched.
+message RemoveVolumes {
+  string org_id = 1;
+  string service_id = 2;
+  string environment_id = 3;
+}
+
+// RemoveNetwork removes the environment network berth-<environment_id> of a deleted environment,
+// only when its berth.org and berth.env labels match and no container is attached.
+message RemoveNetwork {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message PullImage {
+  string image = 1;
+  RegistryAuth auth = 2;
+  // progress asks for aggregated pull progress (a few lines, at most about one per second) as
+  // LogChunk{kind: DEPLOY, stream_id: request_id}, ending with eof before the result. Older
+  // agents ignore it and send none.
+  bool progress = 3;
+}
+
+message Build {
+  string org_id = 1;       // selects the per-org buildkitd
+  string project_id = 2;   // cache key prefix
+  string service_id = 3;
+  string deployment_id = 4;
+  string repo_url = 5;     // https
+  string ref = 6;          // branch or commit sha
+  string git_token = 7;    // short-lived; used as basic auth password, never logged
+  string subdir = 8;
+  string dockerfile_path = 9; // relative to subdir; empty: auto
+  string image = 10;       // tag to produce
+  map<string, string> build_secrets = 11; // mounted as BuildKit secrets, ids = keys
+  map<string, string> build_env = 12;     // non-secret: Dockerfile build args; for Railpack delivered as session secrets
+  RegistryAuth push = 13;  // P1: push target; empty = load into local docker
+  repeated string redact = 14;
+}
+
+message CheckHealth {
+  string backend_addr = 1;
+  string path = 2;         // empty: TCP
+  int32 interval_seconds = 3;
+  int32 timeout_seconds = 4;
+  int32 healthy_threshold = 5;
+  int32 start_timeout_seconds = 6;
+  string container_id = 7; // fail fast if the container exits
+  // Engine-aware readiness for database services: "postgres", "mysql", "redis" or "mongodb"
+  // speak the engine's protocol to the port instead of a TCP connect (a database accepts
+  // connections before it can serve them). Empty or unknown: path (HTTP) or TCP as before, so
+  // an older agent that ignores the field still health-checks the port.
+  string probe = 8;
+  // Container env variable holding the password the probe authenticates with (Redis: a server
+  // with requirepass answers NOAUTH before it reports LOADING). Read by the agent from the
+  // container it started; the value never travels in this message.
+  string probe_password_env = 9;
+  // stream_output asks for the container's stdout/stderr from its start until the result, as
+  // LogChunk{kind: DEPLOY, stream_id: request_id} (one line per chunk, redacted like StreamLogs,
+  // capped per check; on failure the last lines are always included), ending with eof before
+  // the result. Older agents ignore it and send none.
+  bool stream_output = 10;
+  // Values the agent redacts from that output on top of what StreamLogs redacts (the same list
+  // as RunContainer.redact).
+  repeated string redact = 11;
+}
+
+// ApplyRoutes replaces the whole dynamic config on an ingress node.
+message ApplyRoutes {
+  string version = 1;      // monotonic; agent ignores older versions
+  bytes traefik_yaml = 2;  // full dynamic config document
+  repeated CertFile certs = 3;
+  // Services the agent must see in Traefik's API before confirming.
+  repeated string expect_services = 4;
+  // Edge proxy configuration (preview protection and toolbar, ARCHITECTURE "Preview protection
+  // and toolbar"). Routers in traefik_yaml point protected and toolbar hostnames at the agent's
+  // local edge through the literal ${BERTH_EDGE_URL}; the agent applies this before it writes
+  // the document. Absent: no hostname goes through the edge.
+  ApplyEdge edge = 5;
+}
+
+// ApplyEdge replaces the edge proxy's whole host table. Nothing in it is secret (public keys,
+// deployment metadata, backend addresses); the agent keeps it in memory only.
+message ApplyEdge {
+  string version = 1;                   // the ApplyRoutes version it travels with
+  repeated EdgeHost hosts = 2;
+  // Ed25519 public keys (32 bytes) that sign gate and share tokens: the current key first,
+  // then the previous one during a rotation.
+  repeated bytes gate_public_keys = 3;
+  // Share link ids (token jti) revoked before they expire.
+  repeated string revoked_share_ids = 4;
+  string panel_url = 5;                 // public panel URL, for /gate/authorize redirects
+}
+
+message EdgeHost {
+  string host = 1;                      // lowercase hostname, no port
+  string org_id = 2;
+  string env_id = 3;
+  string service_id = 4;
+  bool protected = 5;                   // require a gate cookie or share token
+  bool toolbar = 6;                     // inject the toolbar into HTML responses
+  bool forward_user = 7;                // add X-Berth-User (email) for gated visitors
+  repeated EdgeBackend backends = 8;    // empty: 503
+  string health_path = 9;               // active HTTP check; empty: passive only
+  EdgeDeployment deployment = 10;       // toolbar metadata
+  // wake: the environment is asleep or starting and backends are the panel (wake page). The
+  // gate still applies; the toolbar does not.
+  bool wake = 11;
+}
+
+message EdgeBackend {
+  string url = 1;                       // http://host:port
+  int32 weight = 2;                     // canary weight; 0 counts as 1
+}
+
+message EdgeDeployment {
+  string env_name = 1;                  // production | pr-12 | pr-12-<repo>
+  string env_kind = 2;                  // production | preview
+  string service_name = 3;
+  string branch = 4;
+  string commit_sha = 5;
+  string commit_message = 6;
+  int32 pr_number = 7;
+  string pr_url = 8;
+  string status = 9;                    // deployment status
+  string deployment_id = 10;
+  string open_url = 11;                 // panel page of the service in this environment
+  string logs_url = 12;
+  string share_url = 13;                // panel page that creates a share link ("" when unprotected)
+}
+
+message CertFile {
+  string name = 1;         // file stem, e.g. cert id
+  bytes cert_pem = 2;
+  bytes key_pem = 3;       // decrypted by the panel, written 0600
+}
+
+message StreamLogs {
+  string instance_id = 1;
+  string container_id = 2;
+  bool follow = 3;
+  int32 tail = 4;
+  int64 since_unix = 5;
+  repeated string redact = 6;
+}
+
+// StopStream ends a log stream, or cancels a Build in progress, by the request id that started
+// it. Unknown ids are a no-op.
+message StopStream { string stream_id = 1; }
+
+message JoinMesh {
+  string login_server = 1; // headscale URL
+  string auth_key = 2;     // one-time pre-auth key
+  repeated string tags = 3;
+}
+
+// RunBackup dumps a database container through the Docker exec API (argv only) and streams the
+// dump to S3-compatible storage (libsql: sqld's GET /dump over the container's backend port, db_env
+// BERTH_DB_TOKEN). Credentials arrive here and are never logged (P2).
+message RunBackup {
+  string container_id = 1;
+  string kind = 2;              // postgres | mysql | redis | mongodb | libsql
+  map<string, string> db_env = 3; // credentials the dump tool needs (e.g. PGPASSWORD)
+  S3Target target = 4;
+  string object_key = 5;        // <org>/<service>/<timestamp>.<ext>.gz
+}
+
+message S3Target {
+  string endpoint = 1;          // https URL
+  string region = 2;
+  string bucket = 3;
+  string access_key = 4;
+  string secret_key = 5;
+}
+
+// ApplyEnvProxies replaces this node's east-west proxy set. For every environment with
+// instances on this node, services that have no instance here but do elsewhere are reachable
+// by their slug through a per-(env, node) proxy container on the env network, which forwards
+// TCP to the remote backends. The agent must allow each proxy to reach exactly its listed
+// backends and nothing else; user containers may never reach mesh or host addresses directly.
+message ApplyEnvProxies {
+  string version = 1;            // monotonic; older versions are ignored
+  repeated EnvProxy envs = 2;    // full set: envs not listed get their proxy removed
+}
+
+message EnvProxy {
+  string env_id = 1;
+  string network = 2;            // berth-<envid>
+  map<string, string> labels = 3; // berth.org, berth.project, berth.env
+  repeated ProxiedService services = 4;
+}
+
+message ProxiedService {
+  string alias = 1;              // service slug (Docker DNS alias on the env network)
+  int32 port = 2;                // container port the clients dial
+  repeated string backends = 3;  // remote host:port (mesh IP + published port)
+}
+
+// SetConfig updates the node's in-memory config cache (ARCHITECTURE "Config"). The panel sends
+// only environments with instances on this node. With prune, every cached environment that is
+// neither in keep_env_ids nor in upsert is dropped (a full sync, which may span several
+// messages: the first prunes, the rest only upsert). remove_env_ids are dropped either way.
+message SetConfig {
+  repeated EnvConfig upsert = 1;
+  bool prune = 2;
+  repeated string keep_env_ids = 3;
+  repeated string remove_env_ids = 4;
+}
+
+message EnvConfig {
+  string org_id = 1;
+  string project_id = 2;
+  string env_id = 3;
+  string network = 4;                  // berth-<envid>: requests arriving on its gateway are this env's
+  int64 version = 5;                   // 0: no document yet (document is {})
+  string digest = 6;                   // configdoc.Digest(document)
+  bytes document = 7;                  // canonical JSON object
+  repeated ConfigTokenHash tokens = 8; // accepted Bearer tokens
+}
+
+message ConfigTokenHash {
+  bytes sha256 = 1;                    // SHA-256 of the token string
+  int64 expires_unix = 2;              // 0: no expiry (the current token); else a rotated one
+}

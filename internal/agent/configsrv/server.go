@@ -1,0 +1,447 @@
+// Package configsrv is the agent's node-local project config service (ARCHITECTURE "Config"):
+// an in-memory cache of the documents the panel pushes (only environments with instances on
+// this node), served at /v1/config on the gateway address of each environment's bridge. The
+// bridge a request arrives on names the environment; the Bearer token must be that
+// environment's. Reads keep working while the panel is unreachable.
+package configsrv
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/configdoc"
+)
+
+// Net is one environment bridge network on this node.
+type Net struct {
+	Name     string
+	Gateways []netip.Addr
+}
+
+// Docker is what the server needs from the container engine.
+type Docker interface {
+	// EnvNetworks lists the environment networks (berth-* bridges the agent created for
+	// RunContainer, not buildkitd's).
+	EnvNetworks(ctx context.Context) ([]Net, error)
+	// EnvNetwork inspects one; ok=false when it does not exist or is not an environment network.
+	EnvNetwork(ctx context.Context, name string) (Net, bool, error)
+}
+
+// Config wires a Server.
+type Config struct {
+	Port   int // listen port on every gateway; <= 0 disables the server
+	Docker Docker
+	// OnListen runs after a listener was added (the isolation rules let containers reach it).
+	OnListen func(ctx context.Context) error
+	Log      *slog.Logger
+	Now      func() time.Time
+	// Limiter bounds requests per environment (default 200/s, burst 200).
+	Limiter *configdoc.Limiter
+}
+
+type tokenHash struct {
+	sum     []byte
+	expires time.Time // zero: none
+}
+
+type entry struct {
+	network string
+	snap    configdoc.Snapshot
+	tokens  []tokenHash
+	changed chan struct{}
+}
+
+type listener struct {
+	network string
+	ln      net.Listener
+}
+
+// Server is safe for concurrent use.
+type Server struct {
+	cfg  Config
+	http *http.Server
+
+	mu        sync.RWMutex
+	envs      map[string]*entry    // env id
+	byNet     map[string]string    // network -> env id
+	listeners map[string]*listener // gateway address -> listener
+	netGWs    map[string][]string  // network -> gateway addresses listened on
+	failed    map[string]string    // network -> listen error
+	closed    bool
+}
+
+// New builds a server; call Reconcile to start listening.
+func New(cfg Config) *Server {
+	if cfg.Log == nil {
+		cfg.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Limiter == nil {
+		cfg.Limiter = &configdoc.Limiter{}
+	}
+	s := &Server{cfg: cfg, envs: map[string]*entry{}, byNet: map[string]string{}, listeners: map[string]*listener{},
+		netGWs: map[string][]string{}, failed: map[string]string{}}
+	s.http = &http.Server{
+		Handler:           s.mux(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		WriteTimeout:      90 * time.Second, // above the longest wait (60 s)
+		MaxHeaderBytes:    16 << 10,
+		ErrorLog:          slog.NewLogLogger(cfg.Log.Handler(), slog.LevelDebug),
+	}
+	return s
+}
+
+func (s *Server) mux() http.Handler {
+	h := &configdoc.Handler{Source: s, Limiter: s.cfg.Limiter}
+	m := http.NewServeMux()
+	m.Handle("/v1/config", h)
+	m.Handle("/v1/config/", h)
+	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	return m
+}
+
+// Handler serves the protocol (tests).
+func (s *Server) Handler() http.Handler { return s.http.Handler }
+
+// Enabled reports whether the server listens at all.
+func (s *Server) Enabled() bool { return s.cfg.Port > 0 }
+
+// Status is what Hello reports.
+func (s *Server) Status() *agentpb.ConfigStatus {
+	if !s.Enabled() {
+		return &agentpb.ConfigStatus{Error: "the config listener is off (--config-port off)"}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st := &agentpb.ConfigStatus{Running: true, Port: int32(s.cfg.Port)}
+	if len(s.failed) > 0 {
+		nets := make([]string, 0, len(s.failed))
+		for n := range s.failed {
+			nets = append(nets, n)
+		}
+		sort.Strings(nets)
+		st.Error = fmt.Sprintf("not listening on %d network(s), e.g. %s: %s", len(nets), nets[0], s.failed[nets[0]])
+	}
+	return st
+}
+
+// ---- cache ----
+
+var envIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$`)
+
+func validate(e *agentpb.EnvConfig) error {
+	if !envIDRE.MatchString(e.GetEnvId()) {
+		return fmt.Errorf("config: bad environment id %q", e.GetEnvId())
+	}
+	if e.GetNetwork() != "berth-"+strings.ToLower(e.GetEnvId()) {
+		return fmt.Errorf("config: environment %s: network must be berth-<env id>", e.GetEnvId())
+	}
+	if len(e.GetDocument()) > configdoc.MaxDocumentBytes {
+		return fmt.Errorf("config: environment %s: document too large", e.GetEnvId())
+	}
+	if _, err := configdoc.TopLevel(e.GetDocument()); err != nil {
+		return fmt.Errorf("config: environment %s: document is not a JSON object", e.GetEnvId())
+	}
+	if configdoc.Digest(e.GetDocument()) != e.GetDigest() {
+		return fmt.Errorf("config: environment %s: digest does not match the document", e.GetEnvId())
+	}
+	for _, t := range e.GetTokens() {
+		if len(t.GetSha256()) != 32 {
+			return fmt.Errorf("config: environment %s: bad token hash", e.GetEnvId())
+		}
+	}
+	return nil
+}
+
+// Apply updates the cache (agentpb.SetConfig). The whole message is refused if any entry is
+// invalid, so the cache never holds half of a push.
+func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
+	for _, e := range req.GetUpsert() {
+		if err := validate(e); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	keep := map[string]bool{}
+	for _, id := range req.GetKeepEnvIds() {
+		keep[id] = true
+	}
+	for _, e := range req.GetUpsert() {
+		keep[e.GetEnvId()] = true
+	}
+	drop := func(id string) {
+		if e, ok := s.envs[id]; ok {
+			close(e.changed) // long polls re-check and find the environment gone
+			delete(s.byNet, e.network)
+			delete(s.envs, id)
+		}
+	}
+	if req.GetPrune() {
+		for id := range s.envs {
+			if !keep[id] {
+				drop(id)
+			}
+		}
+	}
+	for _, id := range req.GetRemoveEnvIds() {
+		drop(id)
+	}
+	var nets []string
+	for _, u := range req.GetUpsert() {
+		ne := &entry{network: u.GetNetwork(), snap: configdoc.Snapshot{Version: u.GetVersion(), Digest: u.GetDigest(),
+			Doc: append([]byte(nil), u.GetDocument()...)}}
+		for _, t := range u.GetTokens() {
+			th := tokenHash{sum: append([]byte(nil), t.GetSha256()...)}
+			if t.GetExpiresUnix() > 0 {
+				th.expires = time.Unix(t.GetExpiresUnix(), 0)
+			}
+			ne.tokens = append(ne.tokens, th)
+		}
+		old := s.envs[u.GetEnvId()]
+		switch {
+		case old == nil:
+			ne.changed = make(chan struct{})
+		case old.snap.Digest != ne.snap.Digest || old.network != ne.network:
+			close(old.changed)
+			ne.changed = make(chan struct{})
+			delete(s.byNet, old.network)
+		default:
+			ne.changed = old.changed // same document: waiters keep waiting
+		}
+		s.envs[u.GetEnvId()] = ne
+		s.byNet[ne.network] = u.GetEnvId()
+		if _, ok := s.netGWs[ne.network]; !ok {
+			nets = append(nets, ne.network)
+		}
+	}
+	s.mu.Unlock()
+	// Environments whose network exists here but has no listener yet (an agent restart before
+	// the reconcile) get one now.
+	for _, n := range nets {
+		s.Network(ctx, n)
+	}
+	return nil
+}
+
+// Lookup implements configdoc.Source: the request's local address names the bridge, so the
+// environment; the token must be one of that environment's.
+func (s *Server) Lookup(r *http.Request, tok string) (string, configdoc.Snapshot, <-chan struct{}, error) {
+	la, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	ta, ok := la.(*net.TCPAddr)
+	if !ok {
+		return "", configdoc.Snapshot{}, nil, configdoc.ErrUnauthorized
+	}
+	ip, _ := netip.AddrFromSlice(ta.IP)
+	key := ip.Unmap().String()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	l := s.listeners[key]
+	if l == nil {
+		return "", configdoc.Snapshot{}, nil, configdoc.ErrUnauthorized
+	}
+	id, ok := s.byNet[l.network]
+	if !ok {
+		return "", configdoc.Snapshot{}, nil, configdoc.ErrUnavailable
+	}
+	e := s.envs[id]
+	sum := configdoc.HashToken(tok)
+	now := s.cfg.Now()
+	for _, t := range e.tokens {
+		if configdoc.HashEqual(t.sum, sum) && (t.expires.IsZero() || now.Before(t.expires)) {
+			return id, e.snap, e.changed, nil
+		}
+	}
+	return "", configdoc.Snapshot{}, nil, configdoc.ErrUnauthorized
+}
+
+// Cached lists the cached environment ids (tests, debugging).
+func (s *Server) Cached() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]string, 0, len(s.envs))
+	for id := range s.envs {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ---- listeners ----
+
+// URL is the config URL of a network ("" when nothing listens on it).
+func (s *Server) URL(network string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.urlLocked(network)
+}
+
+func (s *Server) urlLocked(network string) string {
+	gws := s.netGWs[network]
+	if len(gws) == 0 {
+		return ""
+	}
+	// IPv4 first: every container of an env network has IPv4, not all have IPv6.
+	best := gws[0]
+	for _, g := range gws {
+		if a, err := netip.ParseAddr(g); err == nil && a.Is4() {
+			best = g
+			break
+		}
+	}
+	return "http://" + net.JoinHostPort(best, strconv.Itoa(s.cfg.Port))
+}
+
+// Network makes sure the network's gateways are listened on and returns its config URL ("":
+// disabled, not an environment network, or every listen failed).
+func (s *Server) Network(ctx context.Context, name string) string {
+	if !s.Enabled() || s.cfg.Docker == nil {
+		return ""
+	}
+	if u := s.URL(name); u != "" {
+		return u
+	}
+	n, ok, err := s.cfg.Docker.EnvNetwork(ctx, name)
+	if err != nil || !ok {
+		if err != nil {
+			s.cfg.Log.Warn("config listener: inspect network", "network", name, "err", err)
+		}
+		return ""
+	}
+	if s.listen([]Net{n}) {
+		s.onListen(ctx)
+	}
+	return s.URL(name)
+}
+
+// Reconcile listens on every environment network and closes listeners of networks that are
+// gone. Run it at start and periodically.
+func (s *Server) Reconcile(ctx context.Context) error {
+	if !s.Enabled() || s.cfg.Docker == nil {
+		return nil
+	}
+	nets, err := s.cfg.Docker.EnvNetworks(ctx)
+	if err != nil {
+		return err
+	}
+	added := s.listen(nets)
+	have := map[string]bool{}
+	for _, n := range nets {
+		have[n.Name] = true
+	}
+	s.mu.Lock()
+	for name, gws := range s.netGWs {
+		if have[name] {
+			continue
+		}
+		for _, g := range gws {
+			if l := s.listeners[g]; l != nil {
+				_ = l.ln.Close()
+				delete(s.listeners, g)
+			}
+		}
+		delete(s.netGWs, name)
+		delete(s.failed, name)
+	}
+	for name := range s.failed {
+		if !have[name] {
+			delete(s.failed, name)
+		}
+	}
+	s.mu.Unlock()
+	if added {
+		s.onListen(ctx)
+	}
+	return nil
+}
+
+func (s *Server) onListen(ctx context.Context) {
+	if s.cfg.OnListen == nil {
+		return
+	}
+	if err := s.cfg.OnListen(ctx); err != nil {
+		s.cfg.Log.Warn("config listener: isolation rules", "err", err)
+	}
+}
+
+// listen opens listeners for the networks' gateways that have none; it reports whether one
+// was added.
+func (s *Server) listen(nets []Net) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	added := false
+	for _, n := range nets {
+		for _, gw := range n.Gateways {
+			gw = gw.Unmap().WithZone("")
+			key := gw.String()
+			if !gw.IsValid() || gw.IsLinkLocalUnicast() || s.listeners[key] != nil {
+				continue
+			}
+			ln, err := net.Listen("tcp", net.JoinHostPort(key, strconv.Itoa(s.cfg.Port)))
+			if err != nil {
+				s.failed[n.Name] = err.Error()
+				s.cfg.Log.Warn("config listener", "network", n.Name, "addr", key, "err", err)
+				continue
+			}
+			delete(s.failed, n.Name)
+			s.listeners[key] = &listener{network: n.Name, ln: ln}
+			s.netGWs[n.Name] = append(s.netGWs[n.Name], key)
+			added = true
+			go func() {
+				if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+					s.cfg.Log.Warn("config listener stopped", "addr", key, "err", err)
+				}
+			}()
+		}
+	}
+	return added
+}
+
+// Run reconciles every interval until ctx ends, then closes every listener.
+func (s *Server) Run(ctx context.Context, every time.Duration) {
+	if !s.Enabled() {
+		return
+	}
+	if every <= 0 {
+		every = 30 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.Close()
+			return
+		case <-t.C:
+		}
+		if err := s.Reconcile(ctx); err != nil && ctx.Err() == nil {
+			s.cfg.Log.Warn("config listeners", "err", err)
+		}
+	}
+}
+
+// Close stops every listener and open connection.
+func (s *Server) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	_ = s.http.Close()
+}

@@ -1,0 +1,64 @@
+{
+  "tagOwners": {
+    "tag:berth-ingress": [
+      "berth@"
+    ],
+    "tag:berth-worker": [
+      "berth@"
+    ]
+  },
+  "hosts": {
+    "berth-control": "100.64.0.1/32",
+    "berth-node-ctl": "100.64.0.1/32",
+    "berth-node-ing2": "100.64.0.2/32",
+    "berth-node-wrk2": "100.64.0.3/32"
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": [
+        "berth-node-ctl",
+        "berth-node-ing2"
+      ],
+      "dst": [
+        "berth-node-ctl:32768-60999",
+        "berth-node-ing2:32768-60999",
+        "berth-node-wrk2:32768-60999"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": [
+        "berth-node-ctl",
+        "berth-node-ing2",
+        "berth-node-wrk2"
+      ],
+      "dst": [
+        "berth-node-ctl:32768-60999",
+        "berth-node-ing2:32768-60999",
+        "berth-node-wrk2:32768-60999"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": [
+        "berth-node-ctl",
+        "berth-node-ing2",
+        "berth-node-wrk2"
+      ],
+      "dst": [
+        "berth-control:5000,7001"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": [
+        "berth-node-ctl",
+        "berth-node-ing2"
+      ],
+      "dst": [
+        "berth-control:7000"
+      ]
+    }
+  ]
+}

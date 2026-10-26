@@ -1,0 +1,486 @@
+package gitsrc
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
+
+	"github.com/evumi/berth/internal/agent/netguard"
+)
+
+func TestValidateURL(t *testing.T) {
+	tests := []struct {
+		url        string
+		allowLocal bool
+		ok         bool
+	}{
+		{"https://github.com/acme/app.git", false, true},
+		{"https://git.example.com:8443/acme/app", false, true},
+		{"http://github.com/acme/app.git", false, false},
+		{"ssh://git@github.com/acme/app.git", false, false},
+		{"git@github.com:acme/app.git", false, false},
+		{"git://github.com/acme/app.git", false, false},
+		{"https://user:pass@github.com/acme/app.git", false, false},
+		{"https://token@github.com/acme/app.git", false, false},
+		{"https://github.com/acme/app.git?x=1", false, false},
+		{"https://github.com/acme/app.git#frag", false, false},
+		{"https:///acme/app.git", false, false},
+		{"https://github.com/acme/app .git", false, false},
+		{"ext::sh -c touch% /tmp/pwned", false, false},
+		{"file:///tmp/repo", false, false},
+		{"file:///tmp/repo", true, true},
+		{"file://host/tmp/repo", true, false},
+		{"file:relative", true, false},
+		{"", false, false},
+		{"/tmp/repo", true, false},
+	}
+	for _, tt := range tests {
+		_, err := ValidateURL(tt.url, tt.allowLocal)
+		if (err == nil) != tt.ok {
+			t.Errorf("ValidateURL(%q, %v) err = %v, want ok=%v", tt.url, tt.allowLocal, err, tt.ok)
+		}
+		if err != nil && !errors.Is(err, ErrInvalidURL) {
+			t.Errorf("ValidateURL(%q) err %v is not ErrInvalidURL", tt.url, err)
+		}
+	}
+}
+
+func TestValidateURLErrorDoesNotEchoCredentials(t *testing.T) {
+	_, err := ValidateURL("https://x-access-token:supersecret@github.com/a/b", false)
+	if err == nil || strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestValidateRef(t *testing.T) {
+	good := []string{"", "main", "feature/x", "v1.2.3", "refs/heads/main", strings.Repeat("a", 40)}
+	bad := []string{"-main", "--upload-pack=x", "a..b", "a b", "a~1", "a^", "a:b", "a\\b", "a@{1}", "x.lock", "/abs", "x/", "a\x00b", "a//b"}
+	for _, r := range good {
+		if err := ValidateRef(r); err != nil {
+			t.Errorf("ValidateRef(%q) = %v", r, err)
+		}
+	}
+	for _, r := range bad {
+		if err := ValidateRef(r); err == nil {
+			t.Errorf("ValidateRef(%q) accepted", r)
+		}
+	}
+}
+
+func TestIsCommitSHA(t *testing.T) {
+	if !IsCommitSHA("0123456789abcdef0123456789abcdef01234567") {
+		t.Fatal("sha not detected")
+	}
+	for _, s := range []string{"main", "0123456", "0123456789ABCDEF0123456789abcdef01234567", strings.Repeat("a", 41)} {
+		if IsCommitSHA(s) {
+			t.Errorf("IsCommitSHA(%q) = true", s)
+		}
+	}
+}
+
+func TestCleanRelPath(t *testing.T) {
+	tests := []struct {
+		in, want string
+		ok       bool
+	}{
+		{"", ".", true},
+		{".", ".", true},
+		{"./", ".", true},
+		{"apps/web", "apps/web", true},
+		{"./apps/web/", "apps/web", true},
+		{"apps/../web", "web", true},
+		{"apps\\web", "apps/web", true},
+		{"..", "", false},
+		{"../x", "", false},
+		{"apps/../../x", "", false},
+		{"/etc", "", false},
+		{"\\etc", "", false},
+		{"a\x00b", "", false},
+	}
+	for _, tt := range tests {
+		got, err := CleanRelPath(tt.in)
+		if (err == nil) != tt.ok || got != tt.want {
+			t.Errorf("CleanRelPath(%q) = %q, %v; want %q ok=%v", tt.in, got, err, tt.want, tt.ok)
+		}
+		if err != nil && !errors.Is(err, ErrPathEscape) {
+			t.Errorf("CleanRelPath(%q) err %v is not ErrPathEscape", tt.in, err)
+		}
+	}
+}
+
+func TestJoinWithinRejectsSymlinkEscape(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(root, "apps", "web"), 0o755))
+	must(t, os.Symlink(outside, filepath.Join(root, "escape")))
+	must(t, os.Symlink("apps", filepath.Join(root, "inner")))
+
+	if got, err := JoinWithin(root, "apps/web"); err != nil || got != filepath.Join(root, "apps", "web") {
+		t.Fatalf("apps/web: %q %v", got, err)
+	}
+	if got, err := JoinWithin(root, "inner/web"); err != nil || got != filepath.Join(root, "apps", "web") {
+		t.Fatalf("inner/web: %q %v", got, err)
+	}
+	for _, p := range []string{"escape", "escape/x", "../", "/etc"} {
+		if _, err := JoinWithin(root, p); err == nil {
+			t.Errorf("JoinWithin(%q) accepted", p)
+		}
+	}
+}
+
+func TestSymlinkWithin(t *testing.T) {
+	tests := []struct {
+		name, target string
+		ok           bool
+	}{
+		{"a/link", "../b", true},
+		{"a/link", "b/c", true},
+		{"link", "a/../b", true},
+		{"a/link", "../../b", false},
+		{"link", "..", false},
+		{"link", "/etc/passwd", false},
+		{"link", "", false},
+	}
+	for _, tt := range tests {
+		if got := symlinkWithin(nil, tt.name, tt.target); got != tt.ok {
+			t.Errorf("symlinkWithin(%q, %q) = %v", tt.name, tt.target, got)
+		}
+	}
+}
+
+func TestSymlinkWithinFollowsOtherLinks(t *testing.T) {
+	up := strings.Repeat("l/", 12) + strings.Repeat("../", 12) + "etc/hostname"
+	tests := []struct {
+		links map[string]string
+		name  string
+		ok    bool
+	}{
+		{map[string]string{"l": ".", "package.json": up}, "package.json", false},
+		{map[string]string{"a/up": "..", "x": "a/up/a/up/.."}, "x", false},
+		{map[string]string{"a/b": "../c", "c/d": "x", "link": "a/b/d"}, "link", true},
+		{map[string]string{"loop1": "loop2", "loop2": "loop1"}, "loop1", false},
+		{map[string]string{"d/abs": "/etc", "x": "d/abs/passwd"}, "x", false},
+	}
+	for _, tt := range tests {
+		if got := symlinkWithin(tt.links, tt.name, tt.links[tt.name]); got != tt.ok {
+			t.Errorf("%v: symlinkWithin(%q) = %v, want %v", tt.links, tt.name, got, tt.ok)
+		}
+	}
+}
+
+func TestCloneRejectsSymlinkChainEscape(t *testing.T) {
+	f := newFixture(t)
+	up := strings.Repeat("l/", 12) + strings.Repeat("../", 12) + "etc/hostname"
+	f.commit(t, "c", map[string]string{"l": "symlink:.", "package.json": "symlink:" + up})
+	co, err := Clone(context.Background(), Options{URL: f.url(), AllowLocal: true, TempDir: t.TempDir()})
+	if err == nil {
+		co.Close()
+		t.Fatal("symlink chain that escapes the checkout was accepted")
+	}
+	if !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("err = %v, want ErrPathEscape", err)
+	}
+}
+
+func TestScrub(t *testing.T) {
+	tok := "ghs_abc+/def=="
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
+	in := strings.Join([]string{
+		"raw " + tok,
+		"query " + url.QueryEscape(tok),
+		"path " + url.PathEscape(tok),
+		"b64 " + base64.StdEncoding.EncodeToString([]byte(tok)),
+		"b64url " + base64.RawURLEncoding.EncodeToString([]byte(tok)),
+		"Authorization: Basic " + basic,
+	}, "\n")
+	out := Scrub(in, tok)
+	for _, leak := range []string{tok, url.QueryEscape(tok), basic, base64.StdEncoding.EncodeToString([]byte(tok))} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("scrubbed output still contains %q:\n%s", leak, out)
+		}
+	}
+	if Scrub("nothing", "") != "nothing" {
+		t.Fatal("empty token changed input")
+	}
+}
+
+func TestScrubErrKeepsSentinels(t *testing.T) {
+	err := scrubErr(errors.Join(ErrTooLarge, errors.New("token=sekrit")), "sekrit")
+	if strings.Contains(err.Error(), "sekrit") {
+		t.Fatalf("token leaked: %v", err)
+	}
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatal("lost ErrTooLarge")
+	}
+	if errors.Unwrap(err) != nil {
+		t.Fatal("scrubbed error must not expose the original")
+	}
+}
+
+func TestFirstLine(t *testing.T) {
+	if got := firstLine("\nfix: thing\r\n\nbody"); got != "fix: thing" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestDialControl(t *testing.T) {
+	strict := context.Background()
+	lan := context.WithValue(context.Background(), policyKey{}, netguard.Policy{AllowPrivate: true})
+	for _, a := range []string{"127.0.0.1:443", "[::1]:443", "169.254.169.254:443", "0.0.0.0:443",
+		"10.0.0.5:443", "192.168.1.10:443", "100.64.0.7:443", "[fd7a:115c:a1e0::1]:443", "[::ffff:10.0.0.5]:443"} {
+		if err := dialControl(strict, "tcp", a, nil); !errors.Is(err, netguard.ErrNotAllowed) {
+			t.Errorf("%s allowed by default (%v)", a, err)
+		}
+	}
+	for _, a := range []string{"127.0.0.1:443", "169.254.169.254:443", "100.100.100.200:80"} {
+		if err := dialControl(lan, "tcp", a, nil); err == nil {
+			t.Errorf("%s allowed with --allow-private-dials", a)
+		}
+	}
+	if err := dialControl(lan, "tcp", "10.0.0.5:443", nil); err != nil {
+		t.Errorf("private forge refused with --allow-private-dials: %v", err)
+	}
+	if err := dialControl(strict, "tcp", "140.82.112.3:443", nil); err != nil {
+		t.Errorf("public address refused: %v", err)
+	}
+}
+
+// A clone URL pointing at a private address fails with "address not allowed" only, never the
+// resolved address or a connection detail.
+func TestClonePrivateAddressRefused(t *testing.T) {
+	for _, u := range []string{"https://10.1.2.3:8443/acme/app.git", "https://127.0.0.1:1/acme/app.git"} {
+		_, err := Clone(context.Background(), Options{URL: u, TempDir: t.TempDir(), Timeout: 10 * time.Second})
+		if !errors.Is(err, netguard.ErrNotAllowed) {
+			t.Fatalf("%s: err = %v", u, err)
+		}
+		if strings.Contains(err.Error(), "10.1.2.3") || strings.Contains(err.Error(), "127.0.0.1") || strings.Contains(err.Error(), "dial") {
+			t.Fatalf("%s: error reveals the address: %v", u, err)
+		}
+	}
+}
+
+// ---- clones from a local repository ----
+
+type fixture struct {
+	dir  string
+	repo *git.Repository
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	repo, err := git.PlainInitWithOptions(dir, &git.PlainInitOptions{
+		InitOptions: git.InitOptions{DefaultBranch: plumbing.NewBranchReferenceName("main")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fixture{dir: dir, repo: repo}
+}
+
+func (f *fixture) commit(t *testing.T, msg string, files map[string]string) plumbing.Hash {
+	t.Helper()
+	wt, err := f.repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range files {
+		p := filepath.Join(f.dir, filepath.FromSlash(name))
+		must(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		if strings.HasPrefix(content, "symlink:") {
+			must(t, os.Symlink(strings.TrimPrefix(content, "symlink:"), p))
+		} else {
+			must(t, os.WriteFile(p, []byte(content), 0o644))
+		}
+		if _, err := wt.Add(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := wt.Commit(msg, &git.CommitOptions{Author: &object.Signature{Name: "t", Email: "t@example.com", When: time.Now()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func (f *fixture) url() string { return "file://" + f.dir }
+
+func TestCloneLocal(t *testing.T) {
+	f := newFixture(t)
+	first := f.commit(t, "first commit\n\nbody", map[string]string{"README": "v1", "apps/web/index.js": "1"})
+	second := f.commit(t, "second", map[string]string{"README": "v2"})
+	ref, err := f.repo.CreateTag("v1", first, nil)
+	if err != nil || ref == nil {
+		t.Fatal(err)
+	}
+	must(t, f.repo.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("feature"), first)))
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	tests := []struct {
+		name, ref, subdir string
+		wantSHA           plumbing.Hash
+		wantMsg, readme   string
+	}{
+		{"default head", "", "", second, "second", "v2"},
+		{"branch", "main", "", second, "second", "v2"},
+		{"other branch", "feature", "", first, "first commit", "v1"},
+		{"tag", "v1", "", first, "first commit", "v1"},
+		{"full ref", "refs/heads/main", "", second, "second", "v2"},
+		{"sha", first.String(), "apps/web", first, "first commit", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			co, err := Clone(ctx, Options{URL: f.url(), Ref: tt.ref, Subdir: tt.subdir, AllowLocal: true, TempDir: tmp})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer co.Close()
+			if co.CommitSHA != tt.wantSHA.String() || co.CommitMessage != tt.wantMsg {
+				t.Fatalf("got %s %q", co.CommitSHA, co.CommitMessage)
+			}
+			if tt.readme != "" {
+				b, err := os.ReadFile(filepath.Join(co.Dir, "README"))
+				if err != nil || string(b) != tt.readme {
+					t.Fatalf("README = %q, %v", b, err)
+				}
+			}
+			if tt.subdir != "" && co.Dir != filepath.Join(co.Root, filepath.FromSlash(tt.subdir)) {
+				t.Fatalf("dir %s", co.Dir)
+			}
+			parent := filepath.Dir(co.Root)
+			must(t, co.Close())
+			if _, err := os.Stat(parent); !os.IsNotExist(err) {
+				t.Fatalf("checkout not removed: %v", err)
+			}
+		})
+	}
+	// No temp directories left behind.
+	if ents, _ := os.ReadDir(tmp); len(ents) != 0 {
+		t.Fatalf("leftover temp dirs: %v", ents)
+	}
+}
+
+func TestCloneLocalErrors(t *testing.T) {
+	f := newFixture(t)
+	f.commit(t, "c", map[string]string{"big": strings.Repeat("x", 4096), "dir/file": "x"})
+	tmp := t.TempDir()
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		opts Options
+		is   error
+	}{
+		{"not allowed", Options{URL: f.url()}, ErrInvalidURL},
+		{"bad ref", Options{URL: f.url(), Ref: "-x", AllowLocal: true}, ErrInvalidRef},
+		{"missing branch", Options{URL: f.url(), Ref: "nope", AllowLocal: true}, ErrInvalidRef},
+		{"missing sha", Options{URL: f.url(), Ref: strings.Repeat("a", 40), AllowLocal: true}, ErrInvalidRef},
+		{"subdir escape", Options{URL: f.url(), Subdir: "../..", AllowLocal: true}, ErrPathEscape},
+		{"too large", Options{URL: f.url(), AllowLocal: true, MaxBytes: 1024}, ErrTooLarge},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.opts.TempDir = tmp
+			_, err := Clone(ctx, c.opts)
+			if !errors.Is(err, c.is) {
+				t.Fatalf("err = %v, want %v", err, c.is)
+			}
+		})
+	}
+	if _, err := Clone(ctx, Options{URL: f.url(), Subdir: "nope", AllowLocal: true, TempDir: tmp}); err == nil {
+		t.Fatal("missing subdir accepted")
+	}
+	if ents, _ := os.ReadDir(tmp); len(ents) != 0 {
+		t.Fatalf("leftover temp dirs: %v", ents)
+	}
+}
+
+func TestCloneRejectsEscapingSymlink(t *testing.T) {
+	f := newFixture(t)
+	f.commit(t, "c", map[string]string{"package.json": "symlink:/etc/passwd"})
+	_, err := Clone(context.Background(), Options{URL: f.url(), AllowLocal: true, TempDir: t.TempDir()})
+	if !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("err = %v", err)
+	}
+
+	g := newFixture(t)
+	g.commit(t, "c", map[string]string{"real/file": "x", "link": "symlink:real/file"})
+	co, err := Clone(context.Background(), Options{URL: g.url(), AllowLocal: true, TempDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("internal symlink rejected: %v", err)
+	}
+	co.Close()
+}
+
+func TestCloneCanceled(t *testing.T) {
+	f := newFixture(t)
+	f.commit(t, "c", map[string]string{"a": "b"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Clone(ctx, Options{URL: f.url(), AllowLocal: true, TempDir: t.TempDir()})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCloneHTTPSErrorHasNoToken(t *testing.T) {
+	// Loopback is refused by the dialer, so this fails fast without network access.
+	tok := "ghs_TOPSECRETTOKEN"
+	_, err := Clone(context.Background(), Options{URL: "https://127.0.0.1:1/acme/app.git", Token: tok, TempDir: t.TempDir(), Timeout: 10 * time.Second})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), tok) || strings.Contains(err.Error(), base64.StdEncoding.EncodeToString([]byte("x-access-token:"+tok))) {
+		t.Fatalf("token leaked: %v", err)
+	}
+	if !errors.Is(err, netguard.ErrNotAllowed) {
+		t.Fatalf("expected dial refusal, got %v", err)
+	}
+}
+
+// TestClonePublicHTTPS hits GitHub; run with BERTH_TEST_NETWORK=1.
+func TestClonePublicHTTPS(t *testing.T) {
+	if os.Getenv("BERTH_TEST_NETWORK") == "" {
+		t.Skip("set BERTH_TEST_NETWORK=1")
+	}
+	const repoURL = "https://github.com/octocat/Hello-World.git"
+	const sha = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"
+	ctx := context.Background()
+	for _, ref := range []string{"", "master", sha} {
+		co, err := Clone(ctx, Options{URL: repoURL, Ref: ref, TempDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("ref %q: %v", ref, err)
+		}
+		if ref == sha && co.CommitSHA != sha {
+			t.Fatalf("sha %s", co.CommitSHA)
+		}
+		if _, err := os.Stat(filepath.Join(co.Dir, "README")); err != nil {
+			t.Fatalf("ref %q: %v", ref, err)
+		}
+		co.Close()
+	}
+	if _, err := Clone(ctx, Options{URL: repoURL, TempDir: t.TempDir(), MaxBytes: 10}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("size limit: %v", err)
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}

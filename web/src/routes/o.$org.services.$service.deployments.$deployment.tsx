@@ -1,0 +1,332 @@
+import * as React from 'react'
+import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
+import { useQuery } from '@tanstack/react-query'
+import { ArrowLeft, ArrowUpRight, Ban, FileQuestion, GitBranch, GitCommitHorizontal, Package, Radio, RotateCw, Undo2 } from 'lucide-react'
+import { ApiError } from '@/lib/api'
+import { q, serviceStatusFor } from '@/lib/queries'
+import { isTerminal } from '@/lib/types'
+import { cn, shortSha } from '@/lib/utils'
+import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
+import { can, useOrgRole } from '@/components/shell'
+import { useServiceEnv } from '@/components/service-ctx'
+import { CopyButton, DeployStatusBadge, ErrorState, Segmented } from '@/components/common'
+import { envLabel } from '@/components/preview'
+import { DeployProgress, deployDuration, useDeploymentStream } from '@/components/deploy'
+import {
+  BuildLogViewer,
+  DeployTimeline,
+  PrunedNotice,
+  RedeployConfirm,
+  RollbackConfirm,
+  UserAvatar,
+  branchFor,
+  cancellable,
+  envSearch,
+  parseDetailSearch,
+  rollbackable,
+  useCancelDeployment,
+  useUserName,
+} from '@/components/deployment'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card } from '@/components/ui/card'
+import { Callout, EmptyState, Skeleton } from '@/components/ui/feedback'
+
+export const Route = createFileRoute('/o/$org/services/$service/deployments/$deployment')({
+  validateSearch: parseDetailSearch,
+  component: DeploymentPage,
+})
+
+function DeploymentPage() {
+  const t = useT()
+  const { deployment: id } = Route.useParams()
+  const { org, svc, env } = useServiceEnv()
+  const from = Route.useSearch()
+  const detail = useQuery(q.deployment(org, id))
+  // Back to the list as it was: every environment or this one (by id: the list reads no ?env as
+  // all), and its status filter.
+  const back = (
+    <Link
+      to="/o/$org/services/$service/deployments"
+      params={{ org, service: svc.id }}
+      search={{ ...(from.all ? {} : { env: env.id }), ...(from.status ? { status: from.status } : {}) }}
+      className="inline-flex items-center gap-1.5 self-start rounded-full px-1 py-0.5 text-sm font-medium text-description transition-colors hover:text-title"
+    >
+      <ArrowLeft className="size-4" />
+      {t.deployments.allDeployments}
+    </Link>
+  )
+  if (detail.isPending) {
+    return (
+      <div className="flex flex-col gap-4">
+        {back}
+        <Card className="p-5">
+          <Skeleton className="h-6 w-72 max-w-full" />
+          <Skeleton className="mt-3 h-4 w-48" />
+          <Skeleton className="mt-8 h-24 w-full" />
+        </Card>
+      </div>
+    )
+  }
+  // A deployment of another service (or org) is "not found": the page never shows it.
+  const missing = (detail.error instanceof ApiError && detail.error.status === 404) || (detail.data && detail.data.deployment.service_id !== svc.id)
+  if (missing || !detail.data) {
+    return (
+      <div className="flex flex-col gap-4">
+        {back}
+        <Card>
+          {missing ? (
+            <EmptyState icon={FileQuestion} title={t.deployments.notFoundTitle} body={t.deployments.notFoundBody} />
+          ) : (
+            <ErrorState error={detail.error} onRetry={() => void detail.refetch()} className="m-4" />
+          )}
+        </Card>
+      </div>
+    )
+  }
+  return <Detail key={id} back={back} />
+}
+
+function MetaItem({ label, children, className }: { label: React.ReactNode; children: React.ReactNode; className?: string }) {
+  return (
+    <div className={cn('flex min-w-0 flex-col gap-1', className)}>
+      <dt className="font-desc text-sm text-description">{label}</dt>
+      <dd className="min-w-0 text-base text-title">{children}</dd>
+    </div>
+  )
+}
+
+function Detail({ back }: { back: React.ReactNode }) {
+  const t = useT()
+  const lang = useLang()
+  const navigate = useNavigate()
+  const { deployment: id } = Route.useParams()
+  const { org, svc } = useServiceEnv()
+  const role = useOrgRole(org)
+  const canWrite = can(role, 'member')
+  const userName = useUserName(org)
+  const detail = useQuery(q.deployment(org, id))
+  const dep = detail.data!.deployment
+  const events = detail.data?.events ?? []
+  const envs = useQuery(q.environments(org, svc.project_id)).data?.items ?? []
+  const env = envs.find((e) => e.id === dep.environment_id)
+  const summaries = useQuery(q.services(org, svc.project_id))
+  const summary = summaries.data?.items.find((x) => x.id === svc.id)
+  const st = summary ? serviceStatusFor(summary, dep.environment_id) : undefined
+  const isLive = dep.status === 'live' || st?.live_deployment_id === dep.id
+  const db = svc.source.type === 'database'
+  const domains = useQuery({ ...q.domains(org, svc.id, dep.environment_id), enabled: isLive && !db })
+  const hosts = (domains.data?.items ?? []).map((d) => d.hostname)
+  const { log, conn, active } = useDeploymentStream(org, dep)
+  const skipBuild = svc.source.type !== 'git'
+  // Every deployment has a log (build output for git, then pull, start-up output and the route
+  // switch for every source), and for a failure it holds the crash output, so it is the default.
+  const [view, setView] = React.useState<'log' | 'events'>('log')
+  const stored = useQuery({ ...q.buildLog(org, dep.id), enabled: !active && !dep.logs_pruned && view === 'log' })
+  const logText = active ? log : (stored.data ?? '')
+  const [dialog, setDialog] = React.useState<'rollback' | 'redeploy' | null>(null)
+  const cancel = useCancelDeployment(org, dep)
+  const deployable = !env || (env.status !== 'pending_approval' && env.status !== 'deleted')
+  const canCancel = canWrite && cancellable(dep.status)
+  const canRollback = canWrite && deployable && !isLive && rollbackable(dep)
+  const canRedeploy = canWrite && deployable && isTerminal(dep.status)
+  const duration = deployDuration(t, dep)
+  const branch = branchFor(svc, env)
+  const who = dep.created_by ? userName(dep.created_by) : ''
+  const finished = dep.finished_at && Date.parse(dep.finished_at) > 0 ? dep.finished_at : undefined
+  const from = Route.useSearch()
+  const search = { ...envSearch(env), ...from }
+  const viewOptions = [
+    { value: 'log' as const, label: t.deployments.deployLog },
+    { value: 'events' as const, label: t.deployments.timeline },
+  ]
+
+  return (
+    <div className="flex flex-col gap-4">
+      {back}
+      <Card className={cn('overflow-hidden', active && 'border-info-border')}>
+        {active && <div className="indeterminate h-0.5 bg-info-bg" aria-hidden />}
+        <div className="flex flex-col gap-5 p-4 sm:p-5">
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <DeployStatusBadge status={dep.status} />
+                {isLive && <Badge tone="ok">{t.deployments.live}</Badge>}
+                {env && <Badge tone="neutral">{envLabel(t, env)}</Badge>}
+                {active && (
+                  <span className="inline-flex items-center gap-1.5 font-desc text-xs text-info-fg">
+                    <Radio className="size-3.5" />
+                    {conn === 'lost' ? t.deployments.reconnecting : conn === 'polling' ? t.deployments.polling : t.deployments.streaming}
+                  </span>
+                )}
+              </div>
+              <h2 className="mt-3 flex min-w-0 items-center gap-2 text-2xl font-medium tracking-[-0.01em] text-title max-sm:text-xl">
+                {dep.commit_sha ? (
+                  <GitCommitHorizontal className="size-5 shrink-0 text-description" />
+                ) : (
+                  <Package className="size-5 shrink-0 text-description" />
+                )}
+                <span className="min-w-0 [overflow-wrap:anywhere]">{dep.commit_message || dep.image || dep.id}</span>
+              </h2>
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-2 max-sm:[&>*]:flex-1">
+              {isLive && st?.url && (
+                <Button asChild variant="outline" className="bg-surface">
+                  <a href={st.url} target="_blank" rel="noreferrer">
+                    <ArrowUpRight />
+                    {t.service.open}
+                  </a>
+                </Button>
+              )}
+              {canCancel && (
+                <Button variant="secondary" loading={cancel.isPending} onClick={() => cancel.mutate()} title={t.deployments.cancelHint}>
+                  <Ban />
+                  {t.deployments.cancel}
+                </Button>
+              )}
+              {canRollback && (
+                <Button variant="secondary" onClick={() => setDialog('rollback')}>
+                  <Undo2 />
+                  {t.deployments.rollbackShort}
+                </Button>
+              )}
+              {canRedeploy && (
+                <Button variant="primary" onClick={() => setDialog('redeploy')}>
+                  <RotateCw />
+                  {t.deployments.redeploy}
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <dl className="grid grid-cols-2 gap-x-6 gap-y-4 border-t border-border-light pt-4 sm:grid-cols-3 lg:grid-cols-4">
+            <MetaItem label={t.deployments.deploymentId} className="col-span-2 sm:col-span-1">
+              <span className="flex min-w-0 items-center gap-1">
+                <span className="truncate font-mono text-sm">{dep.id}</span>
+                <CopyButton value={dep.id} className="-my-1 shrink-0" />
+              </span>
+            </MetaItem>
+            <MetaItem label={t.deployments.source} className="col-span-2 sm:col-span-1">
+              <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-mono text-sm">
+                {branch && (
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <GitBranch className="size-3.5 shrink-0 text-description" />
+                    <span className="truncate">{branch}</span>
+                  </span>
+                )}
+                {dep.commit_sha && (
+                  <span className="inline-flex items-center gap-1.5" title={dep.commit_sha}>
+                    <GitCommitHorizontal className="size-3.5 text-description" />
+                    {shortSha(dep.commit_sha)}
+                  </span>
+                )}
+                {!dep.commit_sha && dep.image && (
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <Package className="size-3.5 shrink-0 text-description" />
+                    <span className="truncate">{dep.image}</span>
+                  </span>
+                )}
+                {!branch && !dep.commit_sha && !dep.image && <span className="font-desc text-description">—</span>}
+              </span>
+            </MetaItem>
+            <MetaItem label={t.deployments.trigger}>
+              <span className="font-desc">{t.trigger[dep.trigger] ?? dep.trigger}</span>
+            </MetaItem>
+            <MetaItem label={t.deployments.creator}>
+              {who ? (
+                <span className="flex min-w-0 items-center gap-2 font-desc">
+                  <UserAvatar name={who} className="size-5 text-[10px]" />
+                  <span className="truncate">{who}</span>
+                </span>
+              ) : (
+                <span className="font-desc text-description">—</span>
+              )}
+            </MetaItem>
+            <MetaItem label={t.deployments.createdAt}>
+              <span className="font-desc" title={fmtDateTime(lang, dep.created_at)}>
+                {fmtDateTime(lang, dep.created_at)}
+                <span className="text-description"> · {relTime(lang, dep.created_at)}</span>
+              </span>
+            </MetaItem>
+            <MetaItem label={t.deployments.finishedAt}>
+              <span className="font-desc">{finished ? fmtDateTime(lang, finished) : <span className="text-description">{t.deployments.notFinished}</span>}</span>
+            </MetaItem>
+            <MetaItem label={t.deployments.duration}>
+              <span className="font-desc tabular-nums">{duration ?? '—'}</span>
+            </MetaItem>
+            {isLive && !db && (
+              <MetaItem label={t.deployments.domainsServed} className="col-span-2 sm:col-span-3 lg:col-span-4">
+                {hosts.length ? (
+                  <ul className="flex flex-wrap gap-x-4 gap-y-1">
+                    {hosts.map((h) => (
+                      <li key={h} className="min-w-0">
+                        <a
+                          href={`https://${h}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex max-w-full items-center gap-1 rounded-xs font-mono text-sm text-title underline decoration-border underline-offset-4 hover:decoration-current"
+                        >
+                          <span className="truncate">{h}</span>
+                          <ArrowUpRight className="size-3.5 shrink-0 text-description" />
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <span className="font-desc text-description">{t.deployments.noDomain}</span>
+                )}
+              </MetaItem>
+            )}
+          </dl>
+        </div>
+      </Card>
+
+      {dep.status === 'failed' && (
+        <Callout tone="danger" title={t.deployments.failedReason}>
+          <span className="block text-title [overflow-wrap:anywhere]">{dep.error || t.statusHelp.failed}</span>
+          <span className="mt-1 block">{t.deployments.oldStillServing}</span>
+        </Callout>
+      )}
+
+      <Card className="flex flex-col gap-4 p-4 sm:p-5">
+        {dep.logs_pruned ? (
+          <PrunedNotice />
+        ) : (
+          <>
+            <div className="py-1"><DeployProgress deployment={dep} events={events} skipBuild={skipBuild} /></div>
+            <div className="flex flex-col gap-3">
+              <Segmented size="sm" value={view} onChange={setView} options={viewOptions} className="self-start" />
+              {view === 'log' ? (
+                !active && stored.isPending ? (
+                  <div className="h-64 w-full animate-skeleton rounded-md bg-term-bg" />
+                ) : logText ? (
+                  <BuildLogViewer depId={dep.id} text={logText} className="max-h-[60vh] min-h-40" />
+                ) : (
+                  <p className="rounded-md border border-dashed border-border-light px-4 py-6 text-center font-desc text-base text-description">
+                    {active ? t.common.loading : t.deployments.noDeployLog}
+                  </p>
+                )
+              ) : (
+                <DeployTimeline events={events} loading={detail.isFetching} />
+              )}
+            </div>
+          </>
+        )}
+      </Card>
+
+      {dialog === 'rollback' && <RollbackConfirm org={org} dep={dep} onDone={() => setDialog(null)} />}
+      {dialog === 'redeploy' && (
+        <RedeployConfirm
+          org={org}
+          dep={dep}
+          svc={svc}
+          env={env}
+          onDone={(nd) => {
+            setDialog(null)
+            if (nd) navigate({ to: '/o/$org/services/$service/deployments/$deployment', params: { org, service: svc.id, deployment: nd.id }, search })
+          }}
+        />
+      )}
+    </div>
+  )
+}

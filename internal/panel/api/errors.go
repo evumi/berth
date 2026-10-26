@@ -1,0 +1,111 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/auth"
+)
+
+// Error is an API error with a message that is safe to show. Handlers return it for
+// validation and state errors; anything else is mapped from the core sentinels with a generic
+// message so internal error text (and anything it might contain) never reaches the client.
+type Error struct {
+	Status  int
+	Code    string
+	Message string
+	Field   string
+}
+
+func (e *Error) Error() string { return e.Code + ": " + e.Message }
+
+// Error codes beyond docs/API.md's list: rate_limited (429), unavailable (503),
+// not_implemented (501), too_large (413).
+const (
+	codeNotFound       = "not_found"
+	codeConflict       = "conflict"
+	codeInvalid        = "invalid"
+	codeForbidden      = "forbidden"
+	codeUnauthorized   = "unauthorized"
+	codeQuota          = "quota_exceeded"
+	codeInternal       = "internal"
+	codeRateLimited    = "rate_limited"
+	codeUnavailable    = "unavailable"
+	codeNotImplemented = "not_implemented"
+	codeTooLarge       = "too_large"
+)
+
+func invalid(field, msg string) error {
+	return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: msg, Field: field}
+}
+
+func conflict(msg string) error {
+	return &Error{Status: http.StatusConflict, Code: codeConflict, Message: msg}
+}
+
+func notFound(what string) error {
+	return &Error{Status: http.StatusNotFound, Code: codeNotFound, Message: what + " not found"}
+}
+
+func forbidden(msg string) error {
+	return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: msg}
+}
+
+func quota(msg string) error {
+	return &Error{Status: http.StatusTooManyRequests, Code: codeQuota, Message: msg}
+}
+
+func unavailable(what string) error {
+	return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: what + " is not available"}
+}
+
+var errNotImplemented = &Error{Status: http.StatusNotImplemented, Code: codeNotImplemented, Message: "not implemented yet"}
+
+// mapError turns any error into the wire error. It is the only place statuses are chosen.
+func mapError(err error) *Error {
+	var e *Error
+	if errors.As(err, &e) {
+		return e
+	}
+	var mbe *http.MaxBytesError
+	switch {
+	case errors.Is(err, auth.ErrCSRF):
+		return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "missing or invalid CSRF token"}
+	case errors.As(err, &mbe):
+		return &Error{Status: http.StatusRequestEntityTooLarge, Code: codeTooLarge, Message: "request body too large"}
+	case errors.Is(err, core.ErrNotFound):
+		return &Error{Status: http.StatusNotFound, Code: codeNotFound, Message: "not found"}
+	case errors.Is(err, core.ErrConflict):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "conflicts with an existing object or the current state"}
+	case errors.Is(err, core.ErrInvalid):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: "invalid request"}
+	case errors.Is(err, core.ErrForbidden):
+		return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "not allowed"}
+	case errors.Is(err, core.ErrUnauthorized):
+		return &Error{Status: http.StatusUnauthorized, Code: codeUnauthorized, Message: "login required"}
+	case errors.Is(err, core.ErrQuotaExceeded):
+		return &Error{Status: http.StatusTooManyRequests, Code: codeQuota, Message: "quota exceeded"}
+	}
+	return &Error{Status: http.StatusInternalServerError, Code: codeInternal, Message: "internal error"}
+}
+
+type errorBody struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Field   string `json:"field,omitempty"`
+	} `json:"error"`
+}
+
+func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	e := mapError(err)
+	if e.Status >= 500 && e.Status != http.StatusNotImplemented && e.Status != http.StatusServiceUnavailable {
+		// Store and dependency errors never carry variable values (see secrets), so they are
+		// safe to log; they are still not sent to the client.
+		s.log.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	}
+	var b errorBody
+	b.Error.Code, b.Error.Message, b.Error.Field = e.Code, e.Message, e.Field
+	writeJSON(w, e.Status, b)
+}

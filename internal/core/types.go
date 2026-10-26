@@ -1,0 +1,540 @@
+// Package core holds the domain types shared by the panel, the agent and the API.
+// It has no dependencies beyond the standard library.
+package core
+
+import (
+	"errors"
+	"strings"
+	"time"
+)
+
+// Sentinel errors. Store implementations return these (wrapped is fine) so the API layer can
+// map them in one place.
+var (
+	ErrNotFound      = errors.New("not found")
+	ErrConflict      = errors.New("conflict")
+	ErrInvalid       = errors.New("invalid")
+	ErrForbidden     = errors.New("forbidden")
+	ErrUnauthorized  = errors.New("unauthorized")
+	ErrQuotaExceeded = errors.New("quota exceeded")
+)
+
+type Role string
+
+const (
+	RoleOwner  Role = "owner"
+	RoleMember Role = "member"
+	RoleViewer Role = "viewer"
+)
+
+// Can reports whether the role may perform an action of the given level.
+func (r Role) Can(level Role) bool {
+	rank := map[Role]int{RoleViewer: 1, RoleMember: 2, RoleOwner: 3}
+	return rank[r] >= rank[level] && rank[level] > 0
+}
+
+type User struct {
+	ID           string    `json:"id"`
+	Email        string    `json:"email"`
+	Name         string    `json:"name"`
+	PasswordHash string    `json:"-"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type Org struct {
+	ID        string    `json:"id"`
+	Slug      string    `json:"slug"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	// Quotas; zero means the platform default.
+	MaxServices int `json:"max_services"`
+	MaxMemoryMB int `json:"max_memory_mb"`
+	MaxCPUMilli int `json:"max_cpu_milli"`
+	MaxPreviews int `json:"max_previews"`
+	// TerminalForMembers lets members (not only owners) open terminals into containers.
+	TerminalForMembers bool `json:"terminal_for_members"`
+}
+
+type Membership struct {
+	OrgID     string    `json:"org_id"`
+	UserID    string    `json:"user_id"`
+	Role      Role      `json:"role"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Project struct {
+	ID        string    `json:"id"`
+	OrgID     string    `json:"org_id"`
+	Slug      string    `json:"slug"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	// Preview settings (P1).
+	PreviewsEnabled  bool `json:"previews_enabled"`
+	PreviewIdleHours int  `json:"preview_idle_hours"`
+	// Deployment protection and the preview toolbar (ARCHITECTURE "Preview protection and
+	// toolbar"). New projects get DefaultProtection and DefaultToolbar.
+	Protection Protection      `json:"protection"`
+	Toolbar    ToolbarSettings `json:"toolbar"`
+	// Deleting: the project is being deleted (tombstone, see Service.Deleting); no service or
+	// environment is created in it any more.
+	Deleting bool `json:"deleting,omitempty"`
+}
+
+// Protection says which environments need a Berth login of an org member (or a share link).
+type Protection struct {
+	Previews   bool `json:"previews"`
+	Production bool `json:"production"`
+	// ForwardUser adds X-Berth-User (the visitor's email) to requests the app receives.
+	ForwardUser bool `json:"forward_user"`
+}
+
+// ToolbarSettings says where the edge injects the preview toolbar into HTML pages.
+type ToolbarSettings struct {
+	Previews   bool `json:"previews"`
+	Production bool `json:"production"`
+}
+
+var (
+	DefaultProtection = Protection{Previews: true}
+	DefaultToolbar    = ToolbarSettings{Previews: true}
+)
+
+// Protected reports whether environments of this kind need a login.
+func (p *Project) Protected(kind EnvKind) bool {
+	if kind == EnvProduction {
+		return p.Protection.Production
+	}
+	return p.Protection.Previews
+}
+
+// ToolbarOn reports whether environments of this kind get the toolbar.
+func (p *Project) ToolbarOn(kind EnvKind) bool {
+	if kind == EnvProduction {
+		return p.Toolbar.Production
+	}
+	return p.Toolbar.Previews
+}
+
+// ShareLink lets anyone holding its URL into one protected environment until it expires or is
+// revoked. The signed token is returned once, at creation, and never stored.
+type ShareLink struct {
+	ID             string     `json:"id"`
+	OrgID          string     `json:"org_id"`
+	EnvironmentID  string     `json:"environment_id"`
+	Host           string     `json:"host"`
+	CreatedBy      string     `json:"created_by"`
+	CreatedByEmail string     `json:"created_by_email,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ExpiresAt      time.Time  `json:"expires_at"`
+	RevokedAt      *time.Time `json:"revoked_at"`
+}
+
+type EnvKind string
+
+const (
+	EnvProduction EnvKind = "production"
+	EnvPreview    EnvKind = "preview"
+)
+
+type EnvStatus string
+
+const (
+	EnvActive   EnvStatus = "active"
+	EnvSleeping EnvStatus = "sleeping"
+	EnvPending  EnvStatus = "pending_approval" // fork PR waiting for a member
+	EnvDeleted  EnvStatus = "deleted"
+)
+
+type Environment struct {
+	ID        string    `json:"id"`
+	OrgID     string    `json:"org_id"`
+	ProjectID string    `json:"project_id"`
+	Kind      EnvKind   `json:"kind"`
+	Name      string    `json:"name"` // "production", "pr-123" or "pr-123-<repo>" (see previews.EnvName)
+	Status    EnvStatus `json:"status"`
+	// Preview only.
+	PRNumber int `json:"pr_number,omitempty"`
+	// PRRepoID is the GitHub id of the pull request's base repository: preview environments
+	// are keyed by (project, repository, PR number), since two repositories of one project
+	// have their own PR numbers.
+	PRRepoID   int64     `json:"pr_repo_id,omitempty"`
+	Branch     string    `json:"branch,omitempty"`
+	HeadSHA    string    `json:"head_sha,omitempty"`
+	FromFork   bool      `json:"from_fork,omitempty"`
+	LastActive time.Time `json:"last_active,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type SourceType string
+
+const (
+	SourceGit      SourceType = "git"
+	SourceImage    SourceType = "image"
+	SourceCompose  SourceType = "compose"  // P2: one service of a compose file
+	SourceDatabase SourceType = "database" // P2
+)
+
+type Strategy string
+
+const (
+	StrategyBlueGreen Strategy = "bluegreen"
+	StrategyRolling   Strategy = "rolling"
+	StrategyCanary    Strategy = "canary"
+	StrategyRecreate  Strategy = "recreate"
+)
+
+// Source describes where a service's code or image comes from. Only the fields for Type are set.
+type Source struct {
+	Type SourceType `json:"type"`
+	// git
+	RepoURL        string `json:"repo_url,omitempty"` // https URL
+	Branch         string `json:"branch,omitempty"`
+	Subdir         string `json:"subdir,omitempty"`
+	DockerfilePath string `json:"dockerfile_path,omitempty"` // empty: auto (Dockerfile if present, else Railpack)
+	GitHubRepoID   int64  `json:"github_repo_id,omitempty"`  // P1, set when connected through the GitHub App
+	// image
+	Image string `json:"image,omitempty"`
+	// database (P2)
+	DatabaseKind    string `json:"database_kind,omitempty"` // postgres | mysql | redis | mongodb | libsql
+	DatabaseVersion string `json:"database_version,omitempty"`
+	// compose (P2)
+	ComposeFile    string `json:"compose_file,omitempty"`
+	ComposeService string `json:"compose_service,omitempty"`
+}
+
+type HealthCheck struct {
+	Path             string `json:"path,omitempty"` // empty: TCP connect
+	IntervalSeconds  int    `json:"interval_seconds"`
+	TimeoutSeconds   int    `json:"timeout_seconds"`
+	HealthyThreshold int    `json:"healthy_threshold"`
+	StartTimeoutSecs int    `json:"start_timeout_seconds"`
+}
+
+type Resources struct {
+	CPUMilli int `json:"cpu_milli"` // 1000 = 1 CPU
+	MemoryMB int `json:"memory_mb"`
+}
+
+type Service struct {
+	ID        string      `json:"id"`
+	OrgID     string      `json:"org_id"`
+	ProjectID string      `json:"project_id"`
+	Slug      string      `json:"slug"`
+	Name      string      `json:"name"`
+	Source    Source      `json:"source"`
+	Port      int         `json:"port"` // container port; 0 = not exposed (worker / internal)
+	Public    bool        `json:"public"`
+	Replicas  int         `json:"replicas"`
+	Strategy  Strategy    `json:"strategy"`
+	Canary    int         `json:"canary_percent,omitempty"`
+	Health    HealthCheck `json:"health"`
+	Resources Resources   `json:"resources"`
+	DrainSecs int         `json:"drain_seconds"`
+	StopGrace int         `json:"stop_grace_seconds"`
+	Command   []string    `json:"command,omitempty"`
+	Stateful  bool        `json:"stateful"` // forces recreate, never two copies
+	Volumes   []Volume    `json:"volumes,omitempty"`
+	// VolumeOverlap: the app tolerates two copies mounting its volumes at the same time (uploads,
+	// caches), so it deploys without downtime instead of as a stateful recreate. Every copy still
+	// runs on the node that holds the volumes. Never allowed for database services.
+	VolumeOverlap bool      `json:"volume_overlap"`
+	CreatedAt     time.Time `json:"created_at"`
+	// CreatedDatabaseKind is the database kind the service was created as ("" for anything
+	// else). The store sets it on insert and never changes it; the credential reveal (AGENTS.md
+	// rule 3) requires it to equal Source.DatabaseKind, so a service whose source was turned
+	// into a database never reveals its own variables. Not part of the API.
+	CreatedDatabaseKind string `json:"-"`
+	// Deleting is the tombstone of a delete in progress (or interrupted by a crash, which the
+	// orchestrator finishes at startup): no deployment is created or started for it any more.
+	// The store sets it (MarkServiceDeleting); UpdateService never writes it.
+	Deleting bool `json:"deleting,omitempty"`
+}
+
+// CreatedAsDatabase reports whether s was created as the database it is now.
+func (s *Service) CreatedAsDatabase() bool {
+	return s.Source.Type == SourceDatabase && s.CreatedDatabaseKind != "" && s.CreatedDatabaseKind == s.Source.DatabaseKind
+}
+
+// Volume is a named Docker volume owned by the service. Host paths are never allowed.
+type Volume struct {
+	Name      string `json:"name"`
+	MountPath string `json:"mount_path"`
+}
+
+// Defaults fills zero fields with platform defaults.
+func (s *Service) Defaults() {
+	if s.Replicas == 0 {
+		s.Replicas = 1
+	}
+	if s.Strategy == "" {
+		s.Strategy = StrategyBlueGreen
+	}
+	// A service with volumes is stateful (one copy at a time) unless it declares that two copies
+	// may share them. volume_overlap without volumes means nothing and changes nothing.
+	switch {
+	case len(s.Volumes) == 0:
+	case s.VolumeOverlap && s.Source.Type != SourceDatabase:
+		s.Stateful = false
+	default:
+		s.Stateful = true
+	}
+	if s.Stateful {
+		s.Strategy = StrategyRecreate
+	}
+	if s.Health.IntervalSeconds == 0 {
+		s.Health.IntervalSeconds = 2
+	}
+	if s.Health.TimeoutSeconds == 0 {
+		s.Health.TimeoutSeconds = 2
+	}
+	if s.Health.HealthyThreshold == 0 {
+		s.Health.HealthyThreshold = 2
+	}
+	if s.Health.StartTimeoutSecs == 0 {
+		s.Health.StartTimeoutSecs = 120
+	}
+	if s.Resources.CPUMilli == 0 {
+		s.Resources.CPUMilli = 1000
+	}
+	if s.Resources.MemoryMB == 0 {
+		s.Resources.MemoryMB = 512
+	}
+	if s.DrainSecs == 0 {
+		s.DrainSecs = 30
+	}
+	if s.StopGrace == 0 {
+		s.StopGrace = 10
+	}
+}
+
+type DeployStatus string
+
+const (
+	DeployQueued     DeployStatus = "queued"
+	DeployBuilding   DeployStatus = "building"
+	DeployStarting   DeployStatus = "starting"
+	DeployHealthy    DeployStatus = "healthy"
+	DeploySwitching  DeployStatus = "switching"
+	DeployLive       DeployStatus = "live"
+	DeployFailed     DeployStatus = "failed"
+	DeployRolledBack DeployStatus = "rolled_back"
+	DeploySuperseded DeployStatus = "superseded"
+	DeployCancelled  DeployStatus = "cancelled"
+)
+
+// Terminal reports whether no further transition happens.
+func (s DeployStatus) Terminal() bool {
+	switch s {
+	case DeployLive, DeployFailed, DeployRolledBack, DeploySuperseded, DeployCancelled:
+		return true
+	}
+	return false
+}
+
+type Deployment struct {
+	ID            string       `json:"id"`
+	OrgID         string       `json:"org_id"`
+	ProjectID     string       `json:"project_id"`
+	ServiceID     string       `json:"service_id"`
+	EnvironmentID string       `json:"environment_id"`
+	Status        DeployStatus `json:"status"`
+	Trigger       string       `json:"trigger"` // manual | push | pr | rollback | config
+	CommitSHA     string       `json:"commit_sha,omitempty"`
+	CommitMessage string       `json:"commit_message,omitempty"`
+	Image         string       `json:"image,omitempty"`
+	RollbackOf    string       `json:"rollback_of,omitempty"` // deployment id whose image is reused
+	Error         string       `json:"error,omitempty"`       // human readable, no secrets
+	CreatedBy     string       `json:"created_by,omitempty"`
+	CreatedAt     time.Time    `json:"created_at"`
+	StartedAt     time.Time    `json:"started_at,omitempty"`
+	FinishedAt    time.Time    `json:"finished_at,omitempty"`
+	// LogsPruned: the build log and timeline were deleted by log retention; the row stays.
+	LogsPruned bool `json:"logs_pruned"`
+}
+
+// DeployEvent is one line of a deployment's timeline.
+type DeployEvent struct {
+	DeploymentID string       `json:"deployment_id"`
+	At           time.Time    `json:"at"`
+	Status       DeployStatus `json:"status,omitempty"`
+	Message      string       `json:"message"`
+}
+
+type InstanceState string
+
+const (
+	InstanceStarting InstanceState = "starting"
+	InstanceHealthy  InstanceState = "healthy"
+	InstanceDraining InstanceState = "draining"
+	InstanceStopped  InstanceState = "stopped"
+	InstanceFailed   InstanceState = "failed"
+)
+
+// Instance is one running container of a deployment.
+type Instance struct {
+	ID            string        `json:"id"`
+	OrgID         string        `json:"org_id"`
+	DeploymentID  string        `json:"deployment_id"`
+	ServiceID     string        `json:"service_id"`
+	EnvironmentID string        `json:"environment_id"`
+	NodeID        string        `json:"node_id"`
+	ContainerID   string        `json:"container_id"`
+	BackendAddr   string        `json:"backend_addr"` // host:port the ingress dials
+	State         InstanceState `json:"state"`
+	Weight        int           `json:"weight"` // routing weight, 0 = not routed
+	CreatedAt     time.Time     `json:"created_at"`
+}
+
+type Variable struct {
+	ID            string    `json:"id"`
+	OrgID         string    `json:"org_id"`
+	ProjectID     string    `json:"project_id"`
+	EnvironmentID string    `json:"environment_id"`
+	ServiceID     string    `json:"service_id,omitempty"` // empty: all services of the env
+	Key           string    `json:"key"`
+	Ciphertext    []byte    `json:"-"`
+	Nonce         []byte    `json:"-"`
+	Last4         string    `json:"last4"`
+	BuildTime     bool      `json:"build_time"` // also available as a build secret
+	UpdatedBy     string    `json:"updated_by,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type OrgKey struct {
+	OrgID      string    `json:"org_id"`
+	WrappedDEK []byte    `json:"-"`
+	KEKVersion int       `json:"kek_version"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type Domain struct {
+	ID            string    `json:"id"`
+	OrgID         string    `json:"org_id"`
+	ServiceID     string    `json:"service_id"`
+	EnvironmentID string    `json:"environment_id"`
+	Hostname      string    `json:"hostname"`
+	Generated     bool      `json:"generated"`   // platform-assigned name
+	CertStatus    string    `json:"cert_status"` // pending | issued | failed
+	CertError     string    `json:"cert_error,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type NodeStatus string
+
+const (
+	NodeOnline  NodeStatus = "online"
+	NodeOffline NodeStatus = "offline"
+	NodePending NodeStatus = "pending"
+)
+
+type Node struct {
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	Status    NodeStatus `json:"status"`
+	Ingress   bool       `json:"ingress"`
+	Worker    bool       `json:"worker"`
+	BackendIP string     `json:"backend_ip"` // 127.0.0.1 single-node, mesh IP in P1
+	// PublicIP is what the agent reports: its --public-ip, else a public default-route
+	// interface address, else the cloud metadata address.
+	PublicIP string `json:"public_ip,omitempty"`
+	// PublicAddress is a platform admin's override (IP or DNS name) shown to users as the
+	// node's public host (database external access). Empty: PublicIP. Agents never write it.
+	PublicAddress string `json:"public_address"`
+	MeshRelayed   bool   `json:"mesh_relayed"`
+	Runsc         bool   `json:"runsc"`
+	Version       string `json:"version"`
+	CPUMilli      int    `json:"cpu_milli"`
+	MemoryMB      int    `json:"memory_mb"`
+	// Warnings are human-readable problems of the node the operator should fix (mesh traffic
+	// relayed, container isolation not enforced, no gVisor). Set from Hello and Heartbeats.
+	Warnings []string `json:"warnings"`
+	// ExternalAllowlist: the agent enforces the allow_cidrs of database external ports
+	// (BERTH-EXTERNAL chains, needs root). ExternalPorts counts the ports it publishes.
+	ExternalAllowlist      bool   `json:"external_allowlist"`
+	ExternalAllowlistError string `json:"external_allowlist_error,omitempty"`
+	ExternalPorts          int    `json:"external_ports"`
+	// EdgeProxy: an ingress node's edge proxy (preview protection and toolbar) is listening,
+	// as its agent last reported. False (older agents, --edge off, port busy): routing sends it
+	// no hostname through the edge; protected ones answer 503 there. EdgePort is the edge's
+	// loopback listen port (also when it is not running: the port is the agent's), which no
+	// database external port may use on this node.
+	EdgeProxy  bool      `json:"edge_proxy"`
+	EdgePort   int       `json:"edge_port,omitempty"`
+	CertSerial string    `json:"-"`
+	LastSeen   time.Time `json:"last_seen"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type JoinToken struct {
+	ID        string    `json:"id"`
+	TokenHash []byte    `json:"-"`
+	Ingress   bool      `json:"ingress"`
+	ExpiresAt time.Time `json:"expires_at"`
+	UsedAt    time.Time `json:"used_at,omitempty"`
+	CreatedBy string    `json:"created_by"`
+}
+
+type Certificate struct {
+	ID         string    `json:"id"`
+	Domains    []string  `json:"domains"`
+	CertPEM    []byte    `json:"-"`
+	KeyCipher  []byte    `json:"-"` // private key encrypted with the KEK
+	KeyNonce   []byte    `json:"-"`
+	NotAfter   time.Time `json:"not_after"`
+	RenewAfter time.Time `json:"renew_after"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type AuditEntry struct {
+	ID      string    `json:"id"`
+	OrgID   string    `json:"org_id"`
+	ActorID string    `json:"actor_id"`
+	Action  string    `json:"action"`         // e.g. variable.set, deployment.create, member.add
+	Target  string    `json:"target"`         // type:id
+	Meta    string    `json:"meta,omitempty"` // JSON, never contains secret values
+	At      time.Time `json:"at"`
+}
+
+// GitHubInstallation links an org to a GitHub App installation (P1).
+type GitHubInstallation struct {
+	ID             string    `json:"id"`
+	OrgID          string    `json:"org_id"`
+	InstallationID int64     `json:"installation_id"`
+	AccountLogin   string    `json:"account_login"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// RemovalKind is what a Removal removes from a node.
+type RemovalKind string
+
+const (
+	RemoveContainerKind RemovalKind = "container" // ContainerID (stop, then remove)
+	RemoveInstanceKind  RemovalKind = "instance"  // every container of InstanceID (a start whose result is unknown)
+	RemoveVolumesKind   RemovalKind = "volumes"   // the volumes of ServiceID (in EnvironmentID, or all when "")
+	RemoveNetworkKind   RemovalKind = "network"   // the network of EnvironmentID
+)
+
+// Removal is one entry of the durable cleanup queue: something a stop, a delete or a teardown
+// still has to remove from a node that could not be reached (or refused, e.g. a volume still in
+// use). The panel retries it when the node connects (Hello) and every 30 s while it is
+// connected. Containers are removed before volumes and networks.
+type Removal struct {
+	ID            string      `json:"id"` // deterministic per (kind, node, target): queueing twice is one entry
+	OrgID         string      `json:"org_id"`
+	NodeID        string      `json:"node_id"`
+	Kind          RemovalKind `json:"kind"`
+	ContainerID   string      `json:"container_id,omitempty"`
+	InstanceID    string      `json:"instance_id,omitempty"`
+	ServiceID     string      `json:"service_id,omitempty"`
+	EnvironmentID string      `json:"environment_id,omitempty"`
+	// To is the state the instance row (InstanceID) gets once its container is stopped.
+	To        InstanceState `json:"to,omitempty"`
+	Attempts  int           `json:"attempts"`
+	LastError string        `json:"last_error,omitempty"`
+	CreatedAt time.Time     `json:"created_at"`
+}
+
+// RemovalID is the queue key of a removal.
+func RemovalID(kind RemovalKind, nodeID string, target ...string) string {
+	return string(kind) + ":" + nodeID + ":" + strings.Join(target, ":")
+}

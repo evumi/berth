@@ -1,0 +1,112 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+// nodeMetrics samples host CPU, memory and disk from procfs. CPU is the delta since the previous
+// sample, so the first heartbeat reports 0.
+type nodeMetrics struct {
+	procRoot string // "/proc"; tests point it at a fixture
+	diskPath string
+
+	mu        sync.Mutex
+	prevBusy  uint64
+	prevTotal uint64
+	have      bool
+}
+
+type nodeSample struct {
+	cpuUsedMilli int32
+	memUsedMB    int32
+	memTotalMB   int32
+	diskFreeMB   int32
+}
+
+func (m *nodeMetrics) sample() nodeSample {
+	var s nodeSample
+	if busy, total, ok := m.readCPU(); ok {
+		m.mu.Lock()
+		if m.have && total > m.prevTotal && busy >= m.prevBusy {
+			frac := float64(busy-m.prevBusy) / float64(total-m.prevTotal)
+			s.cpuUsedMilli = int32(frac * float64(runtime.NumCPU()) * 1000)
+		}
+		m.prevBusy, m.prevTotal, m.have = busy, total, true
+		m.mu.Unlock()
+	}
+	if total, avail, ok := m.readMem(); ok {
+		s.memTotalMB = int32(total >> 10)
+		s.memUsedMB = int32((total - avail) >> 10)
+	}
+	if m.diskPath != "" {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(m.diskPath, &st); err == nil {
+			s.diskFreeMB = int32(st.Bavail * uint64(st.Bsize) >> 20)
+		}
+	}
+	return s
+}
+
+// readCPU returns busy and total jiffies from the aggregate "cpu" line.
+func (m *nodeMetrics) readCPU() (busy, total uint64, ok bool) {
+	b, err := os.ReadFile(filepath.Join(m.procRoot, "stat"))
+	if err != nil {
+		return 0, 0, false
+	}
+	line, _, _ := bytes.Cut(b, []byte("\n"))
+	f := strings.Fields(string(line))
+	if len(f) < 5 || f[0] != "cpu" {
+		return 0, 0, false
+	}
+	for i, v := range f[1:] {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return 0, 0, false
+		}
+		// guest and guest_nice (fields 9, 10) are already counted in user and nice
+		if i >= 8 {
+			break
+		}
+		total += n
+		if i != 3 && i != 4 { // idle, iowait
+			busy += n
+		}
+	}
+	return busy, total, true
+}
+
+// readMem returns MemTotal and MemAvailable in KiB.
+func (m *nodeMetrics) readMem() (total, avail uint64, ok bool) {
+	f, err := os.Open(filepath.Join(m.procRoot, "meminfo"))
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	var gotT, gotA bool
+	for sc.Scan() {
+		k, v, found := strings.Cut(sc.Text(), ":")
+		if !found {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
+		if err != nil {
+			continue
+		}
+		switch k {
+		case "MemTotal":
+			total, gotT = n, true
+		case "MemAvailable":
+			avail, gotA = n, true
+		}
+	}
+	return total, avail, gotT && gotA && avail <= total
+}

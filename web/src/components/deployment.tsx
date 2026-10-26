@@ -1,0 +1,499 @@
+// Pieces shared by the service overview, the deployment list and the deployment detail page.
+import * as React from 'react'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  Ban,
+  Check,
+  Download,
+  Ellipsis,
+  Ellipsis as Dot3,
+  GitBranch,
+  GitCommitHorizontal,
+  Hammer,
+  HeartPulse,
+  Package,
+  Play,
+  RotateCw,
+  ScrollText,
+  Search,
+  Shuffle,
+  Undo2,
+  X,
+  type LucideIcon,
+} from 'lucide-react'
+import { api } from '@/lib/api'
+import { q, qk } from '@/lib/queries'
+import type { Deployment, DeployEvent, DeployStatus, Environment, List, Service } from '@/lib/types'
+import { cn, shortId, shortSha } from '@/lib/utils'
+import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
+import { toastError } from '@/components/shell'
+import { CopyButton, Dot, statusTone } from '@/components/common'
+import { ConfirmDialog } from '@/components/confirm'
+import { envLabel } from '@/components/preview'
+import { TerminalLog, deployDuration } from '@/components/deploy'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { IconInput } from '@/components/ui/input'
+import { toast } from '@/components/ui/feedback'
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Tooltip } from '@/components/ui/menu'
+
+export function useUserName(org: string) {
+  const { data } = useQuery(q.members(org))
+  return (id?: string) => (id ? (data?.items.find((m) => m.user.id === id)?.user.name ?? shortId(id)) : '')
+}
+
+/** The API cancels only before traffic switches. */
+export const cancellable = (s: DeployStatus) => s === 'queued' || s === 'building' || s === 'starting'
+
+/** Rolling back reuses the image of a deployment that once served. */
+export const rollbackable = (d: Deployment, liveId?: string) =>
+  !!d.image && d.id !== liveId && (d.status === 'live' || d.status === 'superseded')
+
+/** The branch a deployment came from: the preview's branch, else the service's configured one. */
+export function branchFor(svc: Service, env?: Environment): string | undefined {
+  if (svc.source.type !== 'git') return undefined
+  return env?.kind === 'preview' ? env.branch || undefined : svc.source.branch || undefined
+}
+
+/** Status filter groups of the deployments list and the API statuses each one asks for. */
+export const STATUS_GROUPS = {
+  all: [],
+  active: ['queued', 'building', 'starting', 'healthy', 'switching'],
+  live: ['live'],
+  failed: ['failed'],
+  superseded: ['superseded', 'rolled_back'],
+  cancelled: ['cancelled'],
+} as const satisfies Record<string, readonly DeployStatus[]>
+export type StatusGroup = keyof typeof STATUS_GROUPS
+
+export function parseStatusGroup(v: unknown): Exclude<StatusGroup, 'all'> | undefined {
+  return typeof v === 'string' && v !== 'all' && Object.hasOwn(STATUS_GROUPS, v) ? (v as Exclude<StatusGroup, 'all'>) : undefined
+}
+
+/** The deployments list's own search params (?env comes from the service layout). */
+export interface DeploymentsSearch {
+  status?: Exclude<StatusGroup, 'all'>
+}
+
+/**
+ * The detail page's: what its back link restores. `all` = the list showed every environment
+ * (else it showed the deployment's), `status` = its status filter.
+ */
+export interface DeploymentDetailSearch extends DeploymentsSearch {
+  all?: true
+}
+
+export function parseDetailSearch(s: Record<string, unknown>): DeploymentDetailSearch {
+  const status = parseStatusGroup(s.status)
+  return { ...(s.all === true || s.all === 'true' || s.all === '1' ? { all: true as const } : {}), ...(status ? { status } : {}) }
+}
+
+/** Search params that open a deployment's environment in the service pages (production = none). */
+export function envSearch(env?: Environment): { env?: string } {
+  return env && env.kind !== 'production' ? { env: env.id } : {}
+}
+
+export function useRollback(org: string, dep: Deployment) {
+  const t = useT()
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.rollback(org, dep.id),
+    onSuccess: (nd) => {
+      toast(t.deployments.rollbackOk)
+      qc.setQueryData(qk.deployments(org, dep.service_id, dep.environment_id), (old: List<Deployment> | undefined) =>
+        old ? { ...old, items: [nd, ...old.items] } : old,
+      )
+      qc.setQueryData(qk.deployment(org, nd.id), { deployment: nd, events: [], instances: [] })
+      void qc.invalidateQueries({ queryKey: qk.service(org, dep.service_id) })
+    },
+    onError: (e) => toastError(t, e),
+  })
+}
+
+/**
+ * Deploys the deployment's code again: a git deployment of production rebuilds its commit; a
+ * preview (pinned to its pull request head, rule 7) or an image service deploys as configured.
+ */
+export function useRedeploy(org: string, dep: Deployment, svc: Service, env?: Environment) {
+  const t = useT()
+  const qc = useQueryClient()
+  const ref = svc.source.type === 'git' && env?.kind === 'production' && dep.commit_sha && /^[0-9a-f]{7,40}$/.test(dep.commit_sha) ? dep.commit_sha : undefined
+  const m = useMutation({
+    mutationFn: () => api.deploy(org, dep.service_id, { environment_id: dep.environment_id, ...(ref ? { ref } : {}) }),
+    onSuccess: (nd) => {
+      toast(t.deployments.redeployOk)
+      qc.setQueryData(qk.deployment(org, nd.id), { deployment: nd, events: [], instances: [] })
+      void qc.invalidateQueries({ queryKey: qk.service(org, dep.service_id) })
+      void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
+    },
+    onError: (e) => toastError(t, e),
+  })
+  return { ...m, rebuildsCommit: !!ref }
+}
+
+export function useCancelDeployment(org: string, dep: Deployment) {
+  const t = useT()
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.cancelDeployment(org, dep.id),
+    onSuccess: () => {
+      toast(t.deployments.cancelOk)
+      void qc.invalidateQueries({ queryKey: qk.service(org, dep.service_id) })
+      void qc.invalidateQueries({ queryKey: qk.deployment(org, dep.id) })
+    },
+    onError: (e) => toastError(t, e),
+  })
+}
+
+export function RollbackConfirm({ org, dep, onDone }: { org: string; dep: Deployment; onDone: () => void }) {
+  const t = useT()
+  const m = useRollback(org, dep)
+  return (
+    <ConfirmDialog
+      open
+      onOpenChange={(v) => !v && onDone()}
+      title={t.deployments.rollback}
+      body={
+        <>
+          {t.deployments.rollbackConfirm}
+          <span className="mt-2 block font-mono text-xs text-description">{dep.commit_message || dep.image}</span>
+        </>
+      }
+      loading={m.isPending}
+      onConfirm={() => m.mutate(undefined, { onSettled: onDone })}
+    />
+  )
+}
+
+export function RedeployConfirm({
+  org,
+  dep,
+  svc,
+  env,
+  onDone,
+}: {
+  org: string
+  dep: Deployment
+  svc: Service
+  env?: Environment
+  onDone: (created?: Deployment) => void
+}) {
+  const t = useT()
+  const m = useRedeploy(org, dep, svc, env)
+  return (
+    <ConfirmDialog
+      open
+      onOpenChange={(v) => !v && onDone()}
+      title={t.deployments.redeploy}
+      body={
+        <>
+          {m.rebuildsCommit ? t.deployments.redeployConfirm : t.deployments.redeployConfirmImage}
+          {(dep.commit_message || dep.commit_sha) && (
+            <span className="mt-2 block font-mono text-xs text-description">
+              {dep.commit_sha ? `${shortSha(dep.commit_sha)} · ` : ''}
+              {dep.commit_message}
+            </span>
+          )}
+        </>
+      }
+      loading={m.isPending}
+      onConfirm={() => m.mutate(undefined, { onSuccess: (nd) => onDone(nd), onError: () => onDone() })}
+    />
+  )
+}
+
+const stepIcon: Partial<Record<DeployStatus, LucideIcon>> = {
+  queued: Dot3,
+  building: Hammer,
+  starting: Play,
+  healthy: HeartPulse,
+  switching: Shuffle,
+  superseded: Dot3,
+}
+
+/** The deployment's timeline (过程): one row per event. */
+export function DeployTimeline({ events, loading, className }: { events: DeployEvent[]; loading?: boolean; className?: string }) {
+  const t = useT()
+  const lang = useLang()
+  return (
+    <ol className={cn('animate-fade-in', className)}>
+      {events.length === 0 && <li className="py-3 font-desc text-base text-description">{loading ? t.common.loading : '—'}</li>}
+      {events.map((e, i) => {
+        const tone = e.status === 'failed' || e.status === 'cancelled' ? 'bad' : e.status === 'live' ? 'ok' : e.status === 'rolled_back' ? 'warn' : ''
+        const Icon = tone === 'bad' ? X : tone === 'ok' ? Check : tone === 'warn' ? Undo2 : e.status ? (stepIcon[e.status] ?? Dot3) : Dot3
+        return (
+          <li key={i} className="grid grid-cols-[28px_minmax(0,1fr)_auto] items-start gap-2.5 border-b border-border-light py-2.5 last:border-b-0">
+            <span
+              className={cn(
+                'grid size-7 place-items-center rounded-full bg-fill-weak text-subtitle [&_svg]:size-3.5',
+                tone === 'ok' && 'bg-success-bg text-success-fg',
+                tone === 'bad' && 'bg-danger-bg text-danger-fg',
+                tone === 'warn' && 'bg-warning-bg text-warning-fg',
+              )}
+              aria-hidden
+            >
+              <Icon />
+            </span>
+            <span className="min-w-0 pt-1 font-desc text-base text-body [overflow-wrap:anywhere]">
+              {e.status ? <span className="font-sans font-medium text-title">{t.status[e.status]} · </span> : ''}
+              {e.message}
+            </span>
+            <span className="whitespace-nowrap pt-1.5 font-mono text-xs tabular-nums text-description">
+              {new Date(e.at).toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en', { hour12: false })}
+            </span>
+          </li>
+        )
+      })}
+    </ol>
+  )
+}
+
+/** The build log with a search box (filters lines, keeps their numbers), copy and download. */
+export function BuildLogViewer({ depId, text, className }: { depId: string; text: string; className?: string }) {
+  const t = useT()
+  const [filter, setFilter] = React.useState('')
+  const needle = filter.trim().toLowerCase()
+  const matches = React.useMemo(
+    () => (needle ? text.replace(/\n$/, '').split('\n').filter((l) => l.toLowerCase().includes(needle)).length : 0),
+    [text, needle],
+  )
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `deployment-${depId}.log`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      <div className="flex min-w-0 items-center gap-1.5">
+        <IconInput
+          icon={<Search />}
+          inputSize="sm"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          placeholder={t.deployments.searchLog}
+          aria-label={t.deployments.searchLog}
+          wrapperClassName="min-w-0 flex-1 sm:max-w-72"
+          className="pl-9 text-sm"
+        />
+        {needle && <span className="hidden whitespace-nowrap font-desc text-xs text-description sm:inline">{t.deployments.logMatches(matches)}</span>}
+        <span className="ml-auto flex shrink-0 items-center gap-0.5">
+          <CopyButton value={text} ariaLabel={t.deployments.copyLog} />
+          <Tooltip content={t.deployments.downloadLog}>
+            <Button size="icon-sm" variant="ghost" onClick={download} aria-label={t.deployments.downloadLog}>
+              <Download />
+            </Button>
+          </Tooltip>
+        </span>
+      </div>
+      <TerminalLog text={text} filter={filter} emptyText={t.deployments.noLogMatch} className={className} />
+    </div>
+  )
+}
+
+/** Log retention removed this deployment's log and timeline; the record stays. */
+export function PrunedNotice({ className }: { className?: string }) {
+  const t = useT()
+  return (
+    <div className={cn('flex flex-col items-center gap-2 rounded-lg border border-dashed border-border-light px-5 py-8 text-center', className)}>
+      <span className="grid size-9 place-items-center rounded-full bg-fill-weak text-description [&_svg]:size-4" aria-hidden>
+        <ScrollText />
+      </span>
+      <p className="text-base font-medium text-title">{t.deployments.pruned}</p>
+      <p className="max-w-md text-pretty font-desc text-sm text-description">{t.deployments.prunedBody}</p>
+    </div>
+  )
+}
+
+export function UserAvatar({ name, className }: { name: string; className?: string }) {
+  return (
+    <span
+      className={cn(
+        'grid size-6 shrink-0 place-items-center rounded-full bg-surface font-sans text-[11px] font-medium text-title shadow-[var(--shadow-default),0_0_0_1px_var(--border-light)]',
+        className,
+      )}
+      aria-hidden
+    >
+      {name.slice(0, 1).toUpperCase()}
+    </span>
+  )
+}
+
+/**
+ * One deployment in a Vercel-style list. The whole row opens the detail page (a stretched
+ * link); the row menu sits above it.
+ */
+export function DeploymentRow({
+  org,
+  dep,
+  svc,
+  env,
+  isLive,
+  canWrite,
+  liveId,
+  back,
+}: {
+  org: string
+  dep: Deployment
+  svc: Service
+  env?: Environment
+  isLive: boolean
+  canWrite: boolean
+  liveId?: string
+  /** The list's filters, for the detail page's back link. */
+  back?: DeploymentDetailSearch
+}) {
+  const t = useT()
+  const lang = useLang()
+  const userName = useUserName(org)
+  const navigate = useNavigate()
+  const [dialog, setDialog] = React.useState<'rollback' | 'redeploy' | null>(null)
+  const cancel = useCancelDeployment(org, dep)
+  const tone = statusTone(dep.status)
+  const dur = deployDuration(t, dep)
+  const branch = branchFor(svc, env)
+  const who = dep.created_by ? userName(dep.created_by) : (t.trigger[dep.trigger] ?? dep.trigger)
+  const title = dep.commit_message || dep.image || shortId(dep.id)
+  const deployable = !env || (env.status !== 'pending_approval' && env.status !== 'deleted')
+  const canRollback = canWrite && deployable && rollbackable(dep, liveId)
+  const canRedeploy = canWrite && deployable && dep.status !== 'queued'
+  const canCancel = canWrite && cancellable(dep.status)
+  const search = { ...envSearch(env), ...back }
+  return (
+    <li className="group relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 px-4 py-3 transition-colors hover:bg-fill-weak lg:grid-cols-[minmax(0,10rem)_minmax(0,9rem)_minmax(0,1fr)_minmax(0,11rem)_auto] lg:gap-x-5">
+      <Link
+        to="/o/$org/services/$service/deployments/$deployment"
+        params={{ org, service: dep.service_id, deployment: dep.id }}
+        search={search}
+        className="absolute inset-0 rounded-[inherit] focus-visible:outline-offset-[-2px]"
+        aria-label={`${t.deployments.open}: ${title}`}
+      />
+      {/* id + environment */}
+      <div className="hidden min-w-0 flex-col gap-1 lg:flex">
+        <span className="truncate font-mono text-sm font-medium text-title">{shortId(dep.id)}</span>
+        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {env && <Badge tone="neutral">{envLabel(t, env)}</Badge>}
+          {isLive && <Badge tone="ok">{t.deployments.live}</Badge>}
+        </span>
+      </div>
+      {/* status */}
+      <Tooltip content={t.statusHelp[dep.status]}>
+        <div className="hidden w-max min-w-0 lg:block">
+          <span className="inline-flex items-center gap-2 whitespace-nowrap text-base text-title">
+            <Dot tone={tone} pulse={tone === 'progress'} className="size-2" />
+            {t.status[dep.status]}
+          </span>
+          <div className="pl-4 font-desc text-xs text-description">
+            {dur ?? (tone === 'progress' ? '…' : '—')}
+            {dep.logs_pruned && <span className="text-helper"> · {t.deployments.pruned}</span>}
+          </div>
+        </div>
+      </Tooltip>
+      {/* commit */}
+      <div className="min-w-0">
+        <div className="flex min-w-0 items-center gap-2">
+          <Dot tone={tone} pulse={tone === 'progress'} className="size-2 lg:hidden" />
+          <span className="truncate text-base font-medium text-title">{title}</span>
+        </div>
+        <div className="mt-0.5 flex min-w-0 items-center gap-x-2.5 gap-y-0.5 overflow-hidden font-mono text-xs text-description max-lg:pl-4">
+          {branch && (
+            <span className="inline-flex min-w-0 items-center gap-1">
+              <GitBranch className="size-3 shrink-0" />
+              <span className="truncate">{branch}</span>
+            </span>
+          )}
+          {dep.commit_sha ? (
+            <span className="inline-flex shrink-0 items-center gap-1">
+              <GitCommitHorizontal className="size-3" />
+              {shortSha(dep.commit_sha)}
+            </span>
+          ) : dep.image && dep.commit_message ? (
+            <span className="inline-flex min-w-0 items-center gap-1">
+              <Package className="size-3 shrink-0" />
+              <span className="truncate">{dep.image}</span>
+            </span>
+          ) : null}
+          <span className="shrink-0 font-desc">{t.trigger[dep.trigger] ?? dep.trigger}</span>
+          {/* Phones: environment, live and time here, the desktop columns are hidden. */}
+          <span className="shrink-0 font-desc lg:hidden">{relTime(lang, dep.created_at)}</span>
+        </div>
+        {(env || isLive) && (
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-4 lg:hidden">
+            {env && <Badge tone="neutral">{envLabel(t, env)}</Badge>}
+            {isLive && <Badge tone="ok">{t.deployments.live}</Badge>}
+            <span className="font-desc text-xs text-description">
+              {t.status[dep.status]}
+              {dep.logs_pruned && <span className="text-helper"> · {t.deployments.pruned}</span>}
+            </span>
+          </div>
+        )}
+      </div>
+      {/* when + who */}
+      <div className="hidden min-w-0 items-center justify-end gap-2.5 lg:flex">
+        <span className="min-w-0 text-right">
+          <span className="block truncate text-sm text-subtitle" title={fmtDateTime(lang, dep.created_at)}>
+            {relTime(lang, dep.created_at)}
+          </span>
+          <span className="block truncate text-xs text-description">{who}</span>
+        </span>
+        <UserAvatar name={who} />
+      </div>
+      <div className="relative z-10 self-center">
+        <Menu>
+          <MenuTrigger asChild>
+            <Button size="icon-sm" variant="ghost" aria-label={t.deployments.more} title={t.deployments.more}>
+              <Ellipsis />
+            </Button>
+          </MenuTrigger>
+          <MenuContent align="end">
+            <MenuItem
+              onSelect={() =>
+                navigate({ to: '/o/$org/services/$service/deployments/$deployment', params: { org, service: dep.service_id, deployment: dep.id }, search })
+              }
+            >
+              <ScrollText />
+              {t.deployments.showDetails}
+            </MenuItem>
+            {(canRedeploy || canRollback || canCancel) && <MenuSeparator />}
+            {canRedeploy && (
+              <MenuItem onSelect={() => setDialog('redeploy')}>
+                <RotateCw />
+                {t.deployments.redeploy}
+              </MenuItem>
+            )}
+            {canRollback && (
+              <MenuItem onSelect={() => setDialog('rollback')}>
+                <Undo2 />
+                {t.deployments.rollback}
+              </MenuItem>
+            )}
+            {canCancel && (
+              <MenuItem onSelect={() => cancel.mutate()}>
+                <Ban />
+                {t.deployments.cancel}
+              </MenuItem>
+            )}
+          </MenuContent>
+        </Menu>
+      </div>
+      {dialog === 'rollback' && <RollbackConfirm org={org} dep={dep} onDone={() => setDialog(null)} />}
+      {dialog === 'redeploy' && (
+        <RedeployConfirm
+          org={org}
+          dep={dep}
+          svc={svc}
+          env={env}
+          onDone={(nd) => {
+            setDialog(null)
+            if (nd) navigate({ to: '/o/$org/services/$service/deployments/$deployment', params: { org, service: nd.service_id, deployment: nd.id }, search })
+          }}
+        />
+      )}
+    </li>
+  )
+}

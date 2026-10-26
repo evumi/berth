@@ -1,0 +1,357 @@
+// Package traefik writes the dynamic configuration of the node's Traefik (file provider) and
+// confirms through Traefik's API that it was loaded.
+//
+// Layout under Dir (the directory the file provider watches):
+//
+//	berth.yaml           the whole dynamic config from the panel
+//	certs/<name>.crt     certificate chain, 0600
+//	certs/<name>.key     private key, 0600
+//
+// The literal token ${BERTH_CERT_DIR} in the YAML is replaced with the absolute certs directory,
+// so the panel can reference certificate files without knowing the agent's data dir.
+package traefik
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// CertDirToken is replaced in the YAML with the absolute certificate directory.
+const CertDirToken = "${BERTH_CERT_DIR}"
+
+// EdgeURLToken is replaced with the URL of the node's edge proxy (internal/agent/edge).
+const EdgeURLToken = "${BERTH_EDGE_URL}"
+
+// EdgeClosedURL replaces EdgeURLToken on a node without an edge: nothing listens on port 1, so
+// Traefik answers 502 and protected hostnames never reach their app.
+const EdgeClosedURL = "http://127.0.0.1:1"
+
+const (
+	configFile = "berth.yaml"
+	certsDir   = "certs"
+	// stagingDir holds the config's temp file. Traefik watches only the top of the dynamic dir;
+	// a temp file there would hand it an unchanged config first, and its provider throttle
+	// (providersThrottleDuration, 2 s by default) would then hold back the real one.
+	stagingDir = ".staging"
+)
+
+var certNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// Writer applies route documents. It is safe for concurrent use; applies are serialized.
+type Writer struct {
+	Dir            string // watched dynamic dir
+	StateFile      string // last applied version; must be outside Dir
+	APIURL         string // e.g. http://127.0.0.1:18082
+	HTTP           *http.Client
+	ConfirmTimeout time.Duration // default 15s
+	PollInterval   time.Duration // default 250ms
+	// EdgeURL is the local edge proxy (http://127.0.0.1:<port>); empty: no edge on this node.
+	// A document that still routes to it (the panel has not learned yet that this node has no
+	// edge) is applied with those routers pointing at EdgeClosedURL, so they fail closed (502)
+	// while every other route applies.
+	EdgeURL string
+
+	mu sync.Mutex
+}
+
+// Init creates the dynamic and certificate directories.
+func (w *Writer) Init() error {
+	for _, sub := range []string{certsDir, stagingDir} {
+		if err := os.MkdirAll(filepath.Join(w.Dir, sub), 0o700); err != nil {
+			return fmt.Errorf("create traefik dynamic dir: %w", err)
+		}
+	}
+	// Traefik reads the directory; it runs as root on the host, so 0700 is enough.
+	// Temp files of writes cut short by a crash or power loss are never renamed: drop them.
+	if stale, err := filepath.Glob(filepath.Join(w.Dir, stagingDir, ".tmp-*")); err == nil {
+		for _, f := range stale {
+			_ = os.Remove(f)
+		}
+	}
+	return nil
+}
+
+// Stale reports whether version is older than the applied one (the edge table travels with
+// the routes and follows the same order).
+func (w *Writer) Stale(version string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	last, err := w.lastVersion()
+	return err == nil && last != "" && version != "" && versionLess(version, last)
+}
+
+// ErrStale is returned (wrapped in the warning) when the version is older than the applied one.
+var ErrStale = errors.New("stale route version ignored")
+
+// Apply writes certs and config. ok=false (err != nil) only when the files could not be
+// written. A config Traefik did not pick up in time yields confirmed=false and a warning.
+func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agentpb.ApplyRoutesResult, warning string, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if req.GetVersion() == "" {
+		return nil, "", errors.New("route version is required")
+	}
+	last, err := w.lastVersion()
+	if err != nil {
+		return nil, "", err
+	}
+	if last != "" && versionLess(req.GetVersion(), last) {
+		return &agentpb.ApplyRoutesResult{Version: last}, fmt.Sprintf("%v: %s < applied %s", ErrStale, req.GetVersion(), last), nil
+	}
+	if err := w.Init(); err != nil {
+		return nil, "", err
+	}
+	certDir := filepath.Join(w.Dir, certsDir)
+	keep := map[string]bool{}
+	for _, c := range req.GetCerts() {
+		if !certNameRE.MatchString(c.GetName()) || strings.Contains(c.GetName(), "..") {
+			return nil, "", fmt.Errorf("invalid certificate name %q", c.GetName())
+		}
+		if len(c.GetCertPem()) == 0 || len(c.GetKeyPem()) == 0 {
+			return nil, "", fmt.Errorf("certificate %q: empty cert or key", c.GetName())
+		}
+		crt, key := c.GetName()+".crt", c.GetName()+".key"
+		if err := writeAtomic(certDir, crt, c.GetCertPem(), 0o600); err != nil {
+			return nil, "", err
+		}
+		if err := writeAtomic(certDir, key, c.GetKeyPem(), 0o600); err != nil {
+			return nil, "", err
+		}
+		keep[crt], keep[key] = true, true
+	}
+	absCertDir, err := filepath.Abs(certDir)
+	if err != nil {
+		return nil, "", err
+	}
+	doc := bytes.ReplaceAll(req.GetTraefikYaml(), []byte(CertDirToken), []byte(absCertDir))
+	if bytes.Contains(doc, []byte(EdgeURLToken)) {
+		edge := w.EdgeURL
+		if edge == "" {
+			edge = EdgeClosedURL
+		}
+		doc = bytes.ReplaceAll(doc, []byte(EdgeURLToken), []byte(edge))
+	}
+	if err := writeAtomicVia(filepath.Join(w.Dir, stagingDir), w.Dir, configFile, doc, 0o600); err != nil {
+		return nil, "", err
+	}
+	if err := w.saveVersion(req.GetVersion()); err != nil {
+		return nil, "", err
+	}
+	// Stale certs go only after the config no longer references them.
+	if entries, err := os.ReadDir(certDir); err == nil {
+		for _, e := range entries {
+			n := e.Name()
+			if keep[n] || e.IsDir() {
+				continue
+			}
+			if strings.HasSuffix(n, ".crt") || strings.HasSuffix(n, ".key") || strings.HasPrefix(n, ".tmp-") {
+				_ = os.Remove(filepath.Join(certDir, n))
+			}
+		}
+	}
+
+	res = &agentpb.ApplyRoutesResult{Version: req.GetVersion()}
+	missing, err := w.confirm(ctx, req.GetExpectServices())
+	if err != nil {
+		return res, "routes written but not confirmed: " + err.Error(), nil
+	}
+	if len(missing) > 0 {
+		return res, "routes written but Traefik does not show services: " + strings.Join(missing, ", "), nil
+	}
+	res.Confirmed = true
+	return res, "", nil
+}
+
+func (w *Writer) confirm(ctx context.Context, expect []string) (missing []string, err error) {
+	if len(expect) == 0 {
+		return nil, nil
+	}
+	timeout := w.ConfirmTimeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	poll := w.PollInterval
+	if poll <= 0 {
+		poll = 250 * time.Millisecond
+	}
+	client := w.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	want := make([]string, 0, len(expect))
+	for _, s := range expect {
+		if !strings.Contains(s, "@") {
+			s += "@file"
+		}
+		want = append(want, s)
+	}
+	// known: a poll succeeded, so missing is real. A poll cut short by the deadline must not
+	// replace that answer with a transport error.
+	known := false
+	for {
+		have, lerr := listServices(ctx, client, strings.TrimRight(w.APIURL, "/")+"/api/http/services")
+		if lerr == nil {
+			known = true
+			missing = missing[:0]
+			for _, s := range want {
+				if !have[s] {
+					missing = append(missing, s)
+				}
+			}
+			if len(missing) == 0 {
+				return nil, nil
+			}
+		}
+		t := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			if known {
+				return missing, nil
+			}
+			return nil, lerr
+		case <-t.C:
+		}
+	}
+}
+
+func listServices(ctx context.Context, client *http.Client, url string) (map[string]bool, error) {
+	have := map[string]bool{}
+	// Traefik paginates with per_page/page and an X-Next-Page header.
+	for page := 1; page > 0; {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+"?per_page=1000&page="+strconv.Itoa(page), nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("traefik api: %w", err)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("traefik api: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("traefik api: status %d", resp.StatusCode)
+		}
+		var items []struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(body, &items); err != nil {
+			return nil, fmt.Errorf("traefik api: %w", err)
+		}
+		for _, it := range items {
+			have[it.Name] = true
+		}
+		next, _ := strconv.Atoi(resp.Header.Get("X-Next-Page"))
+		if next <= page {
+			break
+		}
+		page = next
+	}
+	return have, nil
+}
+
+// versionLess compares numerically when both versions are integers, else lexically.
+func versionLess(a, b string) bool {
+	ai, aerr := strconv.ParseUint(a, 10, 64)
+	bi, berr := strconv.ParseUint(b, 10, 64)
+	if aerr == nil && berr == nil {
+		return ai < bi
+	}
+	return a < b
+}
+
+type state struct {
+	Version string `json:"version"`
+}
+
+func (w *Writer) lastVersion() (string, error) {
+	if w.StateFile == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(w.StateFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read route state: %w", err)
+	}
+	var s state
+	if err := json.Unmarshal(b, &s); err != nil {
+		return "", nil // corrupt state: accept the next version rather than wedge routing
+	}
+	return s.Version, nil
+}
+
+func (w *Writer) saveVersion(v string) error {
+	if w.StateFile == "" {
+		return nil
+	}
+	b, _ := json.Marshal(state{Version: v})
+	dir := filepath.Dir(w.StateFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return writeAtomic(dir, filepath.Base(w.StateFile), b, 0o600)
+}
+
+// writeAtomic writes dir/name via a temp file in the same dir, fsync and rename, so Traefik never
+// sees a partial file.
+func writeAtomic(dir, name string, data []byte, mode os.FileMode) error {
+	return writeAtomicVia(dir, dir, name, data, mode)
+}
+
+// writeAtomicVia is writeAtomic with the temp file in stage, a directory on dir's filesystem.
+func writeAtomicVia(stage, dir, name string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(stage, ".tmp-"+name+"-*")
+	if err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(mode); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	ok = true
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return nil
+}

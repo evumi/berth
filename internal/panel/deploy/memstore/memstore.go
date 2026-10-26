@@ -1,0 +1,1223 @@
+// Package memstore is an in-memory store.Store for orchestrator tests. It follows the same
+// org-scoping rules as the real store (IDs of other orgs are core.ErrNotFound) but has no
+// transactions: Tx simply runs fn against the same store.
+package memstore
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+const buildLogCap = 1 << 20
+
+type acmeToken struct {
+	keyAuth string
+	expires time.Time
+}
+
+// Store is safe for concurrent use.
+type Store struct {
+	mu sync.Mutex
+
+	users       map[string]*core.User
+	sessions    map[string]sessionRow
+	orgs        map[string]*core.Org
+	members     map[string]map[string]core.Membership // org -> user -> m
+	orgKeys     map[string]*core.OrgKey
+	joinTokens  map[string]*core.JoinToken // by hex hash
+	nodes       map[string]*core.Node
+	certs       map[string]*core.Certificate
+	acme        map[string]acmeToken
+	metrics     []store.MetricPoint
+	installs    map[string]*core.GitHubInstallation
+	projects    map[string]*core.Project
+	envs        map[string]*core.Environment
+	services    map[string]*core.Service
+	variables   map[string]*core.Variable
+	domains     map[string]*core.Domain
+	deployments map[string]*core.Deployment
+	events      map[string][]core.DeployEvent
+	buildLogs   map[string][]byte
+	instances   map[string]*core.Instance
+	audit       []core.AuditEntry
+	data        *dataTables                      // P2 tables (data.go), created on first use
+	external    map[string]*store.ExternalAccess // service id -> row (external.go)
+	holds       map[string]*store.ExternalHold   // instance id -> external port hold (external.go)
+	dbKeys      map[string]*store.DatabaseKey    // service|env -> row (dbkeys.go), created on first use
+	p1          p1Tables                         // GitHub + previews (previews.go)
+	shares      map[string]*core.ShareLink       // preview protection (sharelinks.go), created on first use
+	volumeNodes map[string]string                // org|service|env -> node (pins.go), created on first use
+	cfg         configTables                     // project config (config.go)
+	removals    map[string]core.Removal          // durable cleanup queue (teardown.go), created on first use
+
+	// StatusHook, when set, is called after every successful deployment status change (tests use
+	// it to inject cancellations at precise points). It runs without the lock held.
+	StatusHook func(id string, to core.DeployStatus)
+}
+
+type sessionRow struct {
+	userID  string
+	expires time.Time
+}
+
+// New returns an empty store.
+func New() *Store {
+	return &Store{
+		users: map[string]*core.User{}, sessions: map[string]sessionRow{}, orgs: map[string]*core.Org{},
+		members: map[string]map[string]core.Membership{}, orgKeys: map[string]*core.OrgKey{},
+		joinTokens: map[string]*core.JoinToken{}, nodes: map[string]*core.Node{},
+		certs: map[string]*core.Certificate{}, acme: map[string]acmeToken{},
+		installs: map[string]*core.GitHubInstallation{}, projects: map[string]*core.Project{},
+		envs: map[string]*core.Environment{}, services: map[string]*core.Service{},
+		variables: map[string]*core.Variable{}, domains: map[string]*core.Domain{},
+		deployments: map[string]*core.Deployment{}, events: map[string][]core.DeployEvent{},
+		buildLogs: map[string][]byte{}, instances: map[string]*core.Instance{},
+	}
+}
+
+var _ store.Store = (*Store)(nil)
+
+func (s *Store) Org(orgID string) store.OrgStore                          { return &orgStore{s: s, org: orgID} }
+func (s *Store) System() store.SystemStore                                { return (*system)(s) }
+func (s *Store) Tx(ctx context.Context, fn func(store.Store) error) error { return fn(s) }
+func (s *Store) Close() error                                             { return nil }
+
+func cp[T any](v *T) *T { c := *v; return &c }
+
+func notFound(kind, id string) error { return fmt.Errorf("%s %s: %w", kind, id, core.ErrNotFound) }
+
+// ---------- system ----------
+
+type system Store
+
+func (y *system) st() *Store { return (*Store)(y) }
+
+func (y *system) CreateUser(ctx context.Context, u *core.User) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, x := range s.users {
+		if x.Email == u.Email {
+			return core.ErrConflict
+		}
+	}
+	s.users[u.ID] = cp(u)
+	return nil
+}
+
+func (y *system) UserByID(ctx context.Context, id string) (*core.User, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u, ok := s.users[id]; ok {
+		return cp(u), nil
+	}
+	return nil, notFound("user", id)
+}
+
+func (y *system) UserByEmail(ctx context.Context, email string) (*core.User, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, u := range s.users {
+		if u.Email == email {
+			return cp(u), nil
+		}
+	}
+	return nil, notFound("user", email)
+}
+
+func (y *system) CountUsers(ctx context.Context) (int, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.users), nil
+}
+
+func (y *system) FirstOrgID(ctx context.Context) (string, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var first *core.Org
+	for _, o := range s.orgs {
+		if first == nil || o.CreatedAt.Before(first.CreatedAt) {
+			first = o
+		}
+	}
+	if first == nil {
+		return "", notFound("org", "")
+	}
+	return first.ID, nil
+}
+
+func (y *system) CreateSession(ctx context.Context, h []byte, userID string, exp time.Time) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[string(h)] = sessionRow{userID, exp}
+	return nil
+}
+
+func (y *system) SessionUser(ctx context.Context, h []byte, now time.Time) (*core.User, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.sessions[string(h)]
+	if !ok || now.After(r.expires) {
+		return nil, core.ErrUnauthorized
+	}
+	u, ok := s.users[r.userID]
+	if !ok {
+		return nil, core.ErrUnauthorized
+	}
+	return cp(u), nil
+}
+
+func (y *system) DeleteSession(ctx context.Context, h []byte) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, string(h))
+	return nil
+}
+
+func (y *system) CreateOrg(ctx context.Context, o *core.Org, ownerID string, key *core.OrgKey) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.orgs[o.ID]; ok {
+		return core.ErrConflict
+	}
+	s.orgs[o.ID] = cp(o)
+	s.members[o.ID] = map[string]core.Membership{ownerID: {OrgID: o.ID, UserID: ownerID, Role: core.RoleOwner, CreatedAt: time.Now()}}
+	if key != nil {
+		s.orgKeys[o.ID] = cp(key)
+	}
+	return nil
+}
+
+func (y *system) OrgsForUser(ctx context.Context, userID string) ([]core.Org, []core.Membership, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var orgs []core.Org
+	var ms []core.Membership
+	for id, m := range s.members {
+		if mm, ok := m[userID]; ok {
+			orgs = append(orgs, *s.orgs[id])
+			ms = append(ms, mm)
+		}
+	}
+	return orgs, ms, nil
+}
+
+func (y *system) Membership(ctx context.Context, orgID, userID string) (*core.Membership, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m, ok := s.members[orgID][userID]; ok {
+		return &m, nil
+	}
+	return nil, notFound("membership", userID)
+}
+
+func (y *system) OrgKey(ctx context.Context, orgID string) (*core.OrgKey, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if k, ok := s.orgKeys[orgID]; ok {
+		return cp(k), nil
+	}
+	return nil, notFound("org key", orgID)
+}
+
+func (y *system) CreateJoinToken(ctx context.Context, t *core.JoinToken) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.joinTokens[fmt.Sprintf("%x", t.TokenHash)] = cp(t)
+	return nil
+}
+
+func (y *system) UseJoinToken(ctx context.Context, h []byte, now time.Time) (*core.JoinToken, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.joinTokens[fmt.Sprintf("%x", h)]
+	if !ok || !t.UsedAt.IsZero() || now.After(t.ExpiresAt) {
+		return nil, fmt.Errorf("join token: %w", core.ErrUnauthorized)
+	}
+	t.UsedAt = now
+	return cp(t), nil
+}
+
+func (y *system) UpsertNode(ctx context.Context, n *core.Node) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := cp(n)
+	if cur, ok := s.nodes[n.ID]; ok {
+		c.PublicAddress = cur.PublicAddress // admin-owned, as in sqlite
+	}
+	s.nodes[n.ID] = c
+	return nil
+}
+
+func (y *system) UpdateNodeIfSerial(ctx context.Context, n *core.Node, serial string) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.nodes[n.ID]
+	if !ok {
+		return notFound("node", n.ID)
+	}
+	if cur.CertSerial != serial {
+		return fmt.Errorf("node %s: certificate changed: %w", n.ID, core.ErrConflict)
+	}
+	c := cp(n)
+	c.CreatedAt, c.PublicAddress = cur.CreatedAt, cur.PublicAddress
+	s.nodes[n.ID] = c
+	return nil
+}
+
+func (y *system) Node(ctx context.Context, id string) (*core.Node, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n, ok := s.nodes[id]; ok {
+		return cp(n), nil
+	}
+	return nil, notFound("node", id)
+}
+
+func (y *system) ListNodes(ctx context.Context) ([]core.Node, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]core.Node, 0, len(s.nodes))
+	for _, n := range s.nodes {
+		out = append(out, *n)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (y *system) SetNodeStatus(ctx context.Context, id string, st core.NodeStatus, seen time.Time) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[id]
+	if !ok {
+		return notFound("node", id)
+	}
+	n.Status, n.LastSeen = st, seen
+	return nil
+}
+
+func (y *system) SetNodePublicAddress(ctx context.Context, id, addr string) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[id]
+	if !ok {
+		return notFound("node", id)
+	}
+	n.PublicAddress = addr
+	return nil
+}
+
+// DeleteNode removes a node row.
+func (y *system) DeleteNode(ctx context.Context, id string) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.nodes, id)
+	for k, r := range s.removals {
+		if r.NodeID == id {
+			delete(s.removals, k)
+		}
+	}
+	for _, a := range s.externalRows() {
+		if a.NodeID == id {
+			a.NodeID = "" // unpinned, as in sqlite
+		}
+	}
+	return nil
+}
+
+func (y *system) UpsertCertificate(ctx context.Context, c *core.Certificate) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c2 := cp(c)
+	c2.Domains = append([]string(nil), c.Domains...)
+	s.certs[c.ID] = c2
+	return nil
+}
+
+func (y *system) Certificates(ctx context.Context) ([]core.Certificate, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]core.Certificate, 0, len(s.certs))
+	for _, c := range s.certs {
+		out = append(out, *c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (y *system) PutACMEToken(ctx context.Context, token, keyAuth string, exp time.Time) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.acme[token] = acmeToken{keyAuth, exp}
+	return nil
+}
+
+func (y *system) ACMEToken(ctx context.Context, token string, now time.Time) (string, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.acme[token]
+	if !ok || now.After(t.expires) {
+		return "", notFound("acme token", token)
+	}
+	return t.keyAuth, nil
+}
+
+func (y *system) QueuedDeployments(ctx context.Context, limit int) ([][2]string, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ds []*core.Deployment
+	for _, d := range s.deployments {
+		if d.Status == core.DeployQueued {
+			ds = append(ds, d)
+		}
+	}
+	sort.Slice(ds, func(i, j int) bool { return ds[i].CreatedAt.Before(ds[j].CreatedAt) })
+	var out [][2]string
+	for _, d := range ds {
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		out = append(out, [2]string{d.OrgID, d.ID})
+	}
+	return out, nil
+}
+
+func (y *system) ActiveDeployments(ctx context.Context) ([][2]string, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out [][2]string
+	for _, d := range s.deployments {
+		switch d.Status {
+		case core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
+			out = append(out, [2]string{d.OrgID, d.ID})
+		}
+	}
+	return out, nil
+}
+
+// active mirrors the SQLite store: "live" means starting, healthy or draining.
+func active(i *core.Instance) bool {
+	return i.State == core.InstanceStarting || i.State == core.InstanceHealthy || i.State == core.InstanceDraining
+}
+
+// AllLiveInstances returns every active instance, whatever its deployment's status.
+func (y *system) AllLiveInstances(ctx context.Context) ([]core.Instance, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.Instance
+	for _, i := range s.instances {
+		if active(i) {
+			out = append(out, *i)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out, nil
+}
+
+func (y *system) AllDomains(ctx context.Context) ([]core.Domain, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.Domain
+	for _, d := range s.domains {
+		out = append(out, *d)
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out, nil
+}
+
+func (y *system) PutMetrics(ctx context.Context, pts []store.MetricPoint) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.metrics = append(s.metrics, pts...)
+	return nil
+}
+
+func (y *system) PruneMetrics(ctx context.Context, before time.Time) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.metrics[:0]
+	for _, p := range s.metrics {
+		if !p.At.Before(before) {
+			kept = append(kept, p)
+		}
+	}
+	s.metrics = kept
+	return nil
+}
+
+func (y *system) InstallationByGitHubID(ctx context.Context, id int64) (*core.GitHubInstallation, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, i := range s.installs {
+		if i.InstallationID == id {
+			return cp(i), nil
+		}
+	}
+	return nil, notFound("installation", fmt.Sprint(id))
+}
+
+// AllMetrics returns every stored metric point (test helper).
+func (s *Store) AllMetrics() []store.MetricPoint {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]store.MetricPoint(nil), s.metrics...)
+}
+
+// ---------- org ----------
+
+type orgStore struct {
+	s   *Store
+	org string
+}
+
+func (o *orgStore) OrgID() string { return o.org }
+
+func (o *orgStore) lock() func() { o.s.mu.Lock(); return o.s.mu.Unlock }
+
+func (o *orgStore) Get(ctx context.Context) (*core.Org, error) {
+	defer o.lock()()
+	if x, ok := o.s.orgs[o.org]; ok {
+		return cp(x), nil
+	}
+	return nil, notFound("org", o.org)
+}
+
+func (o *orgStore) UpdateQuotas(ctx context.Context, org *core.Org) error {
+	defer o.lock()()
+	x, ok := o.s.orgs[o.org]
+	if !ok {
+		return notFound("org", o.org)
+	}
+	x.MaxServices, x.MaxMemoryMB, x.MaxCPUMilli, x.MaxPreviews = org.MaxServices, org.MaxMemoryMB, org.MaxCPUMilli, org.MaxPreviews
+	x.Name, x.TerminalForMembers = org.Name, org.TerminalForMembers
+	return nil
+}
+
+func (o *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
+	defer o.lock()()
+	x, ok := o.s.orgs[o.org]
+	if !ok {
+		return notFound("org", o.org)
+	}
+	set := func(dst *int, v *int) {
+		if v != nil {
+			*dst = *v
+		}
+	}
+	if u.Name != nil {
+		x.Name = *u.Name
+	}
+	set(&x.MaxServices, u.MaxServices)
+	set(&x.MaxMemoryMB, u.MaxMemoryMB)
+	set(&x.MaxCPUMilli, u.MaxCPUMilli)
+	set(&x.MaxPreviews, u.MaxPreviews)
+	if u.TerminalForMembers != nil {
+		x.TerminalForMembers = *u.TerminalForMembers
+	}
+	return nil
+}
+
+func (o *orgStore) Members(ctx context.Context) ([]core.Membership, []core.User, error) {
+	defer o.lock()()
+	var ms []core.Membership
+	var us []core.User
+	for uid, m := range o.s.members[o.org] {
+		ms = append(ms, m)
+		if u, ok := o.s.users[uid]; ok {
+			us = append(us, *u)
+		}
+	}
+	return ms, us, nil
+}
+
+func (o *orgStore) AddMember(ctx context.Context, userID string, role core.Role) error {
+	defer o.lock()()
+	if o.s.members[o.org] == nil {
+		o.s.members[o.org] = map[string]core.Membership{}
+	}
+	o.s.members[o.org][userID] = core.Membership{OrgID: o.org, UserID: userID, Role: role, CreatedAt: time.Now()}
+	return nil
+}
+
+func (o *orgStore) SetMemberRole(ctx context.Context, userID string, role core.Role) error {
+	defer o.lock()()
+	m, ok := o.s.members[o.org][userID]
+	if !ok {
+		return notFound("member", userID)
+	}
+	m.Role = role
+	o.s.members[o.org][userID] = m
+	return nil
+}
+
+func (o *orgStore) RemoveMember(ctx context.Context, userID string) error {
+	defer o.lock()()
+	delete(o.s.members[o.org], userID)
+	return nil
+}
+
+func (o *orgStore) CreateProject(ctx context.Context, p *core.Project) (*core.Environment, error) {
+	defer o.lock()()
+	p2 := cp(p)
+	p2.OrgID = o.org
+	o.s.projects[p.ID] = p2
+	env := &core.Environment{ID: "env_" + p.ID, OrgID: o.org, ProjectID: p.ID, Kind: core.EnvProduction, Name: "production", Status: core.EnvActive, CreatedAt: time.Now()}
+	o.s.envs[env.ID] = env
+	return cp(env), nil
+}
+
+func (o *orgStore) Project(ctx context.Context, id string) (*core.Project, error) {
+	defer o.lock()()
+	if p, ok := o.s.projects[id]; ok && p.OrgID == o.org {
+		return cp(p), nil
+	}
+	return nil, notFound("project", id)
+}
+
+func (o *orgStore) Projects(ctx context.Context) ([]core.Project, error) {
+	defer o.lock()()
+	var out []core.Project
+	for _, p := range o.s.projects {
+		if p.OrgID == o.org {
+			out = append(out, *p)
+		}
+	}
+	return out, nil
+}
+
+func (o *orgStore) UpdateProject(ctx context.Context, p *core.Project) error {
+	defer o.lock()()
+	if x, ok := o.s.projects[p.ID]; !ok || x.OrgID != o.org {
+		return notFound("project", p.ID)
+	}
+	p2 := cp(p)
+	p2.OrgID = o.org
+	o.s.projects[p.ID] = p2
+	return nil
+}
+
+func (o *orgStore) DeleteProject(ctx context.Context, id string) error {
+	defer o.lock()()
+	if x, ok := o.s.projects[id]; !ok || x.OrgID != o.org {
+		return notFound("project", id)
+	}
+	for sid, sv := range o.s.services {
+		if sv.OrgID == o.org && sv.ProjectID == id {
+			o.s.cascadeServiceLocked(sid)
+		}
+	}
+	for eid, e := range o.s.envs {
+		if e.OrgID != o.org || e.ProjectID != id {
+			continue
+		}
+		delete(o.s.envs, eid)
+		for k, v := range o.s.variables {
+			if v.EnvironmentID == eid {
+				delete(o.s.variables, k)
+			}
+		}
+		for k, l := range o.s.shares {
+			if l.EnvironmentID == eid {
+				delete(o.s.shares, k)
+			}
+		}
+		if o.s.p1.links != nil {
+			delete(o.s.p1.links, eid)
+		}
+	}
+	delete(o.s.projects, id)
+	return nil
+}
+
+func (o *orgStore) CreateEnvironment(ctx context.Context, e *core.Environment) error {
+	defer o.lock()()
+	if p, ok := o.s.projects[e.ProjectID]; ok && p.Deleting {
+		return fmt.Errorf("project %s is being deleted: %w", e.ProjectID, core.ErrNotFound)
+	}
+	for _, x := range o.s.envs {
+		if x.ProjectID != e.ProjectID || x.ID == e.ID {
+			continue
+		}
+		// As SQLite: names are unique per project, and so is a preview's (repository, PR).
+		if x.Name == e.Name || (e.Kind == core.EnvPreview && x.Kind == core.EnvPreview && e.PRRepoID != 0 &&
+			x.PRRepoID == e.PRRepoID && x.PRNumber == e.PRNumber) {
+			return core.ErrConflict
+		}
+	}
+	e2 := cp(e)
+	e2.OrgID = o.org
+	o.s.envs[e.ID] = e2
+	return nil
+}
+
+func (o *orgStore) Environment(ctx context.Context, id string) (*core.Environment, error) {
+	defer o.lock()()
+	if e, ok := o.s.envs[id]; ok && e.OrgID == o.org {
+		return cp(e), nil
+	}
+	return nil, notFound("environment", id)
+}
+
+func (o *orgStore) Environments(ctx context.Context, projectID string) ([]core.Environment, error) {
+	defer o.lock()()
+	var out []core.Environment
+	for _, e := range o.s.envs {
+		if e.OrgID == o.org && e.ProjectID == projectID {
+			out = append(out, *e)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out, nil
+}
+
+func (o *orgStore) EnvironmentForPR(ctx context.Context, projectID string, repoID int64, pr int) (*core.Environment, error) {
+	defer o.lock()()
+	for _, e := range o.s.envs {
+		if e.OrgID == o.org && e.ProjectID == projectID && e.Kind == core.EnvPreview && e.PRRepoID == repoID && e.PRNumber == pr {
+			return cp(e), nil
+		}
+	}
+	return nil, notFound("environment", fmt.Sprint(pr))
+}
+
+func (o *orgStore) UpdateEnvironment(ctx context.Context, e *core.Environment) error {
+	defer o.lock()()
+	if x, ok := o.s.envs[e.ID]; !ok || x.OrgID != o.org {
+		return notFound("environment", e.ID)
+	}
+	e2 := cp(e)
+	e2.OrgID = o.org
+	o.s.envs[e.ID] = e2
+	return nil
+}
+
+func (o *orgStore) UpdateEnvironmentLastActive(ctx context.Context, id string, at time.Time) error {
+	defer o.lock()()
+	x, ok := o.s.envs[id]
+	if !ok || x.OrgID != o.org {
+		return notFound("environment", id)
+	}
+	if at.After(x.LastActive) {
+		e2 := cp(x)
+		e2.LastActive = at
+		o.s.envs[id] = e2
+	}
+	return nil
+}
+
+func (o *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from, to core.EnvStatus, ifHead string, lastActive time.Time) error {
+	defer o.lock()()
+	x, ok := o.s.envs[id]
+	if !ok || x.OrgID != o.org {
+		return notFound("environment", id)
+	}
+	if x.Status != from || ifHead != "" && x.HeadSHA != ifHead {
+		return fmt.Errorf("environment %s is %s, not %s: %w", id, x.Status, from, core.ErrConflict)
+	}
+	e2 := cp(x)
+	e2.Status = to
+	if !lastActive.IsZero() {
+		e2.LastActive = lastActive
+	}
+	o.s.envs[id] = e2
+	return nil
+}
+
+func (o *orgStore) CreateService(ctx context.Context, sv *core.Service) error {
+	defer o.lock()()
+	if p, ok := o.s.projects[sv.ProjectID]; ok && p.Deleting {
+		return fmt.Errorf("project %s is being deleted: %w", sv.ProjectID, core.ErrNotFound)
+	}
+	sv.CreatedDatabaseKind = ""
+	if sv.Source.Type == core.SourceDatabase {
+		sv.CreatedDatabaseKind = sv.Source.DatabaseKind
+	}
+	s2 := cp(sv)
+	s2.OrgID = o.org
+	o.s.services[sv.ID] = s2
+	return nil
+}
+
+func (o *orgStore) Service(ctx context.Context, id string) (*core.Service, error) {
+	defer o.lock()()
+	if sv, ok := o.s.services[id]; ok && sv.OrgID == o.org {
+		return cp(sv), nil
+	}
+	return nil, notFound("service", id)
+}
+
+func (o *orgStore) Services(ctx context.Context, projectID string) ([]core.Service, error) {
+	defer o.lock()()
+	var out []core.Service
+	for _, sv := range o.s.services {
+		if sv.OrgID == o.org && sv.ProjectID == projectID {
+			out = append(out, *sv)
+		}
+	}
+	return out, nil
+}
+
+func (o *orgStore) UpdateService(ctx context.Context, sv *core.Service) error {
+	defer o.lock()()
+	x, ok := o.s.services[sv.ID]
+	if !ok || x.OrgID != o.org {
+		return notFound("service", sv.ID)
+	}
+	s2 := cp(sv)
+	s2.OrgID = o.org
+	s2.CreatedDatabaseKind = x.CreatedDatabaseKind // set on insert only, as in sqlite
+	o.s.services[sv.ID] = s2
+	return nil
+}
+
+func (o *orgStore) DeleteService(ctx context.Context, id string) error {
+	defer o.lock()()
+	if x, ok := o.s.services[id]; !ok || x.OrgID != o.org {
+		return notFound("service", id)
+	}
+	o.s.cascadeServiceLocked(id)
+	return nil
+}
+
+func (o *orgStore) CountServices(ctx context.Context) (int, error) {
+	defer o.lock()()
+	n := 0
+	for _, sv := range o.s.services {
+		if sv.OrgID == o.org {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (o *orgStore) SetVariable(ctx context.Context, v *core.Variable) error {
+	defer o.lock()()
+	for id, x := range o.s.variables {
+		if x.OrgID == o.org && x.EnvironmentID == v.EnvironmentID && x.ServiceID == v.ServiceID && x.Key == v.Key {
+			delete(o.s.variables, id)
+		}
+	}
+	v2 := cp(v)
+	v2.OrgID = o.org
+	o.s.variables[v.ID] = v2
+	return nil
+}
+
+func (o *orgStore) Variables(ctx context.Context, envID string) ([]core.Variable, error) {
+	defer o.lock()()
+	var out []core.Variable
+	for _, v := range o.s.variables {
+		if v.OrgID == o.org && v.EnvironmentID == envID {
+			out = append(out, *v)
+		}
+	}
+	return out, nil
+}
+
+func (o *orgStore) DeleteVariable(ctx context.Context, id string) error {
+	defer o.lock()()
+	if x, ok := o.s.variables[id]; !ok || x.OrgID != o.org {
+		return notFound("variable", id)
+	}
+	delete(o.s.variables, id)
+	return nil
+}
+
+func (o *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
+	defer o.lock()()
+	for _, x := range o.s.domains {
+		if x.Hostname == d.Hostname {
+			return core.ErrConflict
+		}
+		// Like the SQLite unique index: one generated domain per (service, environment).
+		if d.Generated && x.Generated && x.ServiceID == d.ServiceID && x.EnvironmentID == d.EnvironmentID {
+			return core.ErrConflict
+		}
+	}
+	d2 := cp(d)
+	d2.OrgID = o.org
+	o.s.domains[d.ID] = d2
+	return nil
+}
+
+func (o *orgStore) Domains(ctx context.Context, serviceID, envID string) ([]core.Domain, error) {
+	defer o.lock()()
+	var out []core.Domain
+	for _, d := range o.s.domains {
+		if d.OrgID == o.org && (serviceID == "" || d.ServiceID == serviceID) && (envID == "" || d.EnvironmentID == envID) {
+			out = append(out, *d)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Hostname < out[b].Hostname })
+	return out, nil
+}
+
+func (o *orgStore) UpdateDomain(ctx context.Context, d *core.Domain) error {
+	defer o.lock()()
+	if x, ok := o.s.domains[d.ID]; !ok || x.OrgID != o.org {
+		return notFound("domain", d.ID)
+	}
+	d2 := cp(d)
+	d2.OrgID = o.org
+	o.s.domains[d.ID] = d2
+	return nil
+}
+
+func (o *orgStore) DeleteDomain(ctx context.Context, id string) error {
+	defer o.lock()()
+	if x, ok := o.s.domains[id]; !ok || x.OrgID != o.org {
+		return notFound("domain", id)
+	}
+	delete(o.s.domains, id)
+	return nil
+}
+
+func (o *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) error {
+	defer o.lock()()
+	if sv, ok := o.s.services[d.ServiceID]; !ok || sv.OrgID != o.org {
+		return notFound("service", d.ServiceID) // as sqlite (foreign key)
+	} else if sv.Deleting {
+		return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)
+	}
+	d2 := cp(d)
+	d2.OrgID = o.org
+	if d2.CreatedAt.IsZero() {
+		d2.CreatedAt = time.Now()
+	}
+	o.s.deployments[d.ID] = d2
+	return nil
+}
+
+func (o *orgStore) Deployment(ctx context.Context, id string) (*core.Deployment, error) {
+	defer o.lock()()
+	if d, ok := o.s.deployments[id]; ok && d.OrgID == o.org {
+		return cp(d), nil
+	}
+	return nil, notFound("deployment", id)
+}
+
+func (o *orgStore) Deployments(ctx context.Context, serviceID, envID string, limit int) ([]core.Deployment, error) {
+	defer o.lock()()
+	var out []core.Deployment
+	for _, d := range o.s.deployments {
+		if d.OrgID == o.org && d.ServiceID == serviceID && (envID == "" || d.EnvironmentID == envID) {
+			out = append(out, *d)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].CreatedAt.After(out[b].CreatedAt) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (o *orgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, to core.DeployStatus, errMsg string, at time.Time) error {
+	o.s.mu.Lock()
+	d, ok := o.s.deployments[id]
+	if !ok || d.OrgID != o.org {
+		o.s.mu.Unlock()
+		return notFound("deployment", id)
+	}
+	if d.Status != from {
+		o.s.mu.Unlock()
+		return fmt.Errorf("deployment %s is %s, not %s: %w", id, d.Status, from, core.ErrConflict)
+	}
+	d.Status = to
+	if errMsg != "" {
+		d.Error = errMsg
+	}
+	if d.StartedAt.IsZero() && from == core.DeployQueued {
+		d.StartedAt = at
+	}
+	if to.Terminal() {
+		d.FinishedAt = at
+	}
+	hook := o.s.StatusHook
+	o.s.mu.Unlock()
+	if hook != nil {
+		hook(id, to)
+	}
+	return nil
+}
+
+func (o *orgStore) SetDeploymentImage(ctx context.Context, id, image, sha, msg string) error {
+	defer o.lock()()
+	d, ok := o.s.deployments[id]
+	if !ok || d.OrgID != o.org {
+		return notFound("deployment", id)
+	}
+	d.Image, d.CommitSHA, d.CommitMessage = image, sha, msg
+	return nil
+}
+
+func (o *orgStore) LiveDeployment(ctx context.Context, serviceID, envID string) (*core.Deployment, error) {
+	defer o.lock()()
+	var best *core.Deployment
+	for _, d := range o.s.deployments {
+		if d.OrgID == o.org && d.ServiceID == serviceID && d.EnvironmentID == envID && d.Status == core.DeployLive {
+			if best == nil || d.CreatedAt.After(best.CreatedAt) {
+				best = d
+			}
+		}
+	}
+	if best == nil {
+		return nil, notFound("live deployment", serviceID)
+	}
+	return cp(best), nil
+}
+
+func (o *orgStore) AddDeployEvent(ctx context.Context, e *core.DeployEvent) error {
+	defer o.lock()()
+	d, ok := o.s.deployments[e.DeploymentID]
+	if !ok || d.OrgID != o.org {
+		return notFound("deployment", e.DeploymentID)
+	}
+	if d.LogsPruned {
+		return nil
+	}
+	o.s.events[e.DeploymentID] = append(o.s.events[e.DeploymentID], *e)
+	return nil
+}
+
+func (o *orgStore) DeployEvents(ctx context.Context, id string) ([]core.DeployEvent, error) {
+	defer o.lock()()
+	d, ok := o.s.deployments[id]
+	if !ok || d.OrgID != o.org {
+		return nil, notFound("deployment", id)
+	}
+	return append([]core.DeployEvent(nil), o.s.events[id]...), nil
+}
+
+func (o *orgStore) AppendBuildLog(ctx context.Context, id string, chunk []byte) error {
+	defer o.lock()()
+	d, ok := o.s.deployments[id]
+	if !ok || d.OrgID != o.org {
+		return notFound("deployment", id)
+	}
+	if d.LogsPruned {
+		return nil
+	}
+	b := append(o.s.buildLogs[id], chunk...)
+	if len(b) > buildLogCap {
+		b = bytes.Clone(b[len(b)-buildLogCap:])
+	}
+	o.s.buildLogs[id] = b
+	return nil
+}
+
+func (o *orgStore) BuildLog(ctx context.Context, id string) ([]byte, error) {
+	defer o.lock()()
+	d, ok := o.s.deployments[id]
+	if !ok || d.OrgID != o.org {
+		return nil, notFound("deployment", id)
+	}
+	return bytes.Clone(o.s.buildLogs[id]), nil
+}
+
+func (o *orgStore) CreateInstance(ctx context.Context, i *core.Instance) error {
+	defer o.lock()()
+	i2 := cp(i)
+	i2.OrgID = o.org
+	if i2.CreatedAt.IsZero() {
+		i2.CreatedAt = time.Now()
+	}
+	o.s.instances[i.ID] = i2
+	return nil
+}
+
+func (o *orgStore) UpdateInstance(ctx context.Context, i *core.Instance) error {
+	defer o.lock()()
+	x, ok := o.s.instances[i.ID]
+	if !ok || x.OrgID != o.org {
+		return notFound("instance", i.ID)
+	}
+	i2 := cp(i)
+	i2.OrgID = o.org
+	o.s.instances[i.ID] = i2
+	return nil
+}
+
+func (o *orgStore) UpdateInstanceAddr(ctx context.Context, id, containerID, backendAddr string) error {
+	defer o.lock()()
+	x, ok := o.s.instances[id]
+	if !ok || x.OrgID != o.org {
+		return notFound("instance", id)
+	}
+	i2 := cp(x)
+	if containerID != "" {
+		i2.ContainerID = containerID
+	}
+	i2.BackendAddr = backendAddr
+	o.s.instances[id] = i2
+	return nil
+}
+
+func (o *orgStore) UpdateInstanceRouting(ctx context.Context, id string, from, to core.InstanceState, weight int) error {
+	defer o.lock()()
+	x, ok := o.s.instances[id]
+	if !ok || x.OrgID != o.org {
+		return notFound("instance", id)
+	}
+	if from != "" && x.State != from {
+		return fmt.Errorf("instance %s is %s, not %s: %w", id, x.State, from, core.ErrConflict)
+	}
+	i2 := cp(x)
+	i2.State, i2.Weight = to, weight
+	o.s.instances[id] = i2
+	return nil
+}
+
+func (o *orgStore) UpdateInstanceIfState(ctx context.Context, i *core.Instance, from core.InstanceState) error {
+	defer o.lock()()
+	x, ok := o.s.instances[i.ID]
+	if !ok || x.OrgID != o.org {
+		return notFound("instance", i.ID)
+	}
+	if x.State != from {
+		return fmt.Errorf("instance %s is %s, not %s: %w", i.ID, x.State, from, core.ErrConflict)
+	}
+	i2 := cp(i)
+	i2.OrgID = o.org
+	o.s.instances[i.ID] = i2
+	return nil
+}
+
+func (o *orgStore) Instances(ctx context.Context, depID string) ([]core.Instance, error) {
+	defer o.lock()()
+	var out []core.Instance
+	for _, i := range o.s.instances {
+		if i.OrgID == o.org && i.DeploymentID == depID {
+			out = append(out, *i)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out, nil
+}
+
+func (o *orgStore) Instance(ctx context.Context, id string) (*core.Instance, error) {
+	defer o.lock()()
+	if i, ok := o.s.instances[id]; ok && i.OrgID == o.org {
+		c := *i
+		return &c, nil
+	}
+	return nil, notFound("instance", id)
+}
+
+func (o *orgStore) ServiceInstances(ctx context.Context, serviceID, envID string) ([]core.Instance, error) {
+	defer o.lock()()
+	var out []core.Instance
+	for _, i := range o.s.instances {
+		if i.OrgID == o.org && i.ServiceID == serviceID && i.EnvironmentID == envID && active(i) {
+			out = append(out, *i)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out, nil
+}
+
+func (o *orgStore) Metrics(ctx context.Context, ids []string, since time.Time) ([]store.MetricPoint, error) {
+	defer o.lock()()
+	want := map[string]bool{}
+	for _, id := range ids {
+		want[id] = true
+	}
+	var out []store.MetricPoint
+	for _, p := range o.s.metrics {
+		if p.OrgID == o.org && want[p.InstanceID] && !p.At.Before(since) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (o *orgStore) Audit(ctx context.Context, e *core.AuditEntry) error {
+	defer o.lock()()
+	e2 := *e
+	e2.OrgID = o.org
+	o.s.audit = append(o.s.audit, e2)
+	return nil
+}
+
+func (o *orgStore) AuditLog(ctx context.Context, limit int, before store.AuditCursor) ([]core.AuditEntry, error) {
+	defer o.lock()()
+	var out []core.AuditEntry
+	seen := false // same-time entries inserted before the cursor entry come after it (newest first)
+	for _, e := range o.s.audit {
+		if e.OrgID == o.org && before.ID != "" && e.ID == before.ID {
+			seen = true
+			continue
+		}
+		if e.OrgID == o.org && (before.At.IsZero() || e.At.Before(before.At) || (e.At.Equal(before.At) && before.ID != "" && !seen)) {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (o *orgStore) AddInstallation(ctx context.Context, inst *core.GitHubInstallation) error {
+	defer o.lock()()
+	i2 := cp(inst)
+	i2.OrgID = o.org
+	o.s.installs[inst.ID] = i2
+	return nil
+}
+
+func (o *orgStore) Installations(ctx context.Context) ([]core.GitHubInstallation, error) {
+	defer o.lock()()
+	var out []core.GitHubInstallation
+	for _, i := range o.s.installs {
+		if i.OrgID == o.org {
+			out = append(out, *i)
+		}
+	}
+	return out, nil
+}
+
+func (o *orgStore) ServicesByRepo(ctx context.Context, repoID int64) ([]core.Service, error) {
+	defer o.lock()()
+	var out []core.Service
+	for _, sv := range o.s.services {
+		if sv.OrgID == o.org && sv.Source.GitHubRepoID == repoID {
+			out = append(out, *sv)
+		}
+	}
+	return out, nil
+}

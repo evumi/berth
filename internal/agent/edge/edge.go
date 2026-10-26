@@ -1,0 +1,352 @@
+// Package edge is the ingress agent's HTTP proxy for protected and toolbar hostnames
+// (ARCHITECTURE "Preview protection and toolbar"). Traefik terminates TLS and routes those
+// hostnames to it on loopback; the edge checks the gate cookie or share token, serves
+// /_berth/* (login callback, logout, toolbar assets and metadata), proxies to the backends and
+// injects the toolbar into HTML pages.
+//
+// The host table comes from the panel in ApplyRoutes.edge and lives in memory only.
+package edge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/gatetoken"
+)
+
+// URLToken is replaced in the Traefik document with the edge's URL (see traefik.Writer).
+const URLToken = "${BERTH_EDGE_URL}"
+
+// Config configures the edge. Zero values get defaults.
+type Config struct {
+	// Addr is the loopback listen address (default 127.0.0.1:18090; install.sh uses :8090).
+	Addr string
+	Log  *slog.Logger
+	Now  func() time.Time
+	// Transport reaches the backends (tests). Default: a dedicated http.Transport.
+	Transport http.RoundTripper
+	// HealthInterval is the active health check period for hosts with a health path (10 s).
+	HealthInterval time.Duration
+	// AssetsDir serves toolbar.js/css from disk instead of the embedded copies (development).
+	AssetsDir string
+	// InjectHold is the most an injected page may send after its last </body> before the
+	// edge stops waiting for the end to inject there (64 KiB; see injectToolbar).
+	InjectHold int
+	// MaxInjecting bounds the pages being injected at once, edge-wide (256); past it pages go
+	// out without the toolbar. Memory for injection is about MaxInjecting × (InjectHold + 32 KiB).
+	MaxInjecting int
+	// HealthConcurrency bounds the active health checks running at once (16).
+	HealthConcurrency int
+}
+
+// Server is the edge proxy. Create it with New; it is safe for concurrent use.
+type Server struct {
+	cfg   Config
+	log   *slog.Logger
+	tab   atomic.Pointer[table]
+	mu    sync.Mutex // serializes Apply
+	pools map[string]*pool
+	tr    http.RoundTripper
+
+	injecting chan struct{} // MaxInjecting slots
+
+	running atomic.Bool
+	stopErr atomic.Pointer[string]
+}
+
+type table struct {
+	version  string
+	hosts    map[string]*hostEntry
+	keys     gatetoken.Keys
+	revoked  map[string]bool
+	panelURL string
+}
+
+type hostEntry struct {
+	cfg           *agentpb.EdgeHost
+	pool          *pool
+	toolbar       []byte // toolbar.json for visitors past the gate
+	toolbarPublic []byte // toolbar.json on unprotected hosts: environment kind and status only
+}
+
+// New returns an edge with an empty host table (every host answers 404).
+func New(cfg Config) *Server {
+	if cfg.Addr == "" {
+		cfg.Addr = "127.0.0.1:18090"
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.HealthInterval <= 0 {
+		cfg.HealthInterval = 10 * time.Second
+	}
+	if cfg.InjectHold <= 0 {
+		cfg.InjectHold = 64 << 10
+	}
+	if cfg.MaxInjecting <= 0 {
+		cfg.MaxInjecting = 256
+	}
+	if cfg.HealthConcurrency <= 0 {
+		cfg.HealthConcurrency = 16
+	}
+	s := &Server{cfg: cfg, log: cfg.Log, pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting)}
+	s.tr = cfg.Transport
+	if s.tr == nil {
+		s.tr = &http.Transport{
+			Proxy:                 nil,
+			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			MaxIdleConns:          256,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       90 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		}
+	}
+	s.tab.Store(&table{hosts: map[string]*hostEntry{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})
+	return s
+}
+
+// URL is what Traefik dials ("http://" + Addr).
+func (s *Server) URL() string { return "http://" + s.cfg.Addr }
+
+// Version is the applied table version ("" before the first Apply).
+func (s *Server) Version() string { return s.tab.Load().version }
+
+var validHost = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+
+// ErrStale: the table is older than the applied one and was ignored.
+var ErrStale = errors.New("stale edge version ignored")
+
+// Apply replaces the host table. A nil message clears it. Invalid hosts and backends are
+// skipped (the panel validates them; one bad entry must not take the others down).
+func (s *Server) Apply(ae *agentpb.ApplyEdge) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.tab.Load()
+	if ae.GetVersion() != "" && cur.version != "" && versionLess(ae.GetVersion(), cur.version) {
+		return fmt.Errorf("%w: %s < %s", ErrStale, ae.GetVersion(), cur.version)
+	}
+	t := &table{
+		version:  ae.GetVersion(),
+		hosts:    map[string]*hostEntry{},
+		keys:     gatetoken.NewKeys(ae.GetGatePublicKeys()...),
+		revoked:  map[string]bool{},
+		panelURL: strings.TrimRight(ae.GetPanelUrl(), "/"),
+	}
+	for _, id := range ae.GetRevokedShareIds() {
+		t.revoked[id] = true
+	}
+	pools := map[string]*pool{}
+	for _, h := range ae.GetHosts() {
+		host := strings.ToLower(strings.TrimSuffix(h.GetHost(), "."))
+		if !validHost.MatchString(host) {
+			s.log.Warn("edge: invalid host skipped", "host", h.GetHost())
+			continue
+		}
+		var bs []*backend
+		for _, b := range h.GetBackends() {
+			u, err := url.Parse(b.GetUrl())
+			if err != nil || u.Scheme != "http" || u.Host == "" || u.Path != "" && u.Path != "/" || u.User != nil {
+				s.log.Warn("edge: invalid backend skipped", "host", host, "backend", b.GetUrl())
+				continue
+			}
+			w := int(b.GetWeight())
+			if w <= 0 {
+				w = 1
+			}
+			bs = append(bs, &backend{addr: u.Host, weight: w})
+		}
+		p := s.pools[host]
+		if p == nil || !p.same(bs, h.GetHealthPath()) {
+			p = newPool(bs, h.GetHealthPath())
+		}
+		pools[host] = p
+		e := &hostEntry{cfg: h, pool: p}
+		if h.GetToolbar() && !h.GetWake() {
+			e.toolbar = toolbarJSON(host, h)
+			e.toolbarPublic = toolbarPublicJSON(h)
+		}
+		t.hosts[host] = e
+	}
+	s.pools = pools
+	s.tab.Store(t)
+	return nil
+}
+
+// versionLess orders route versions (zero-padded "<seq>-<hash>", or plain integers).
+func versionLess(a, b string) bool {
+	ai, aerr := strconv.ParseUint(a, 10, 64)
+	bi, berr := strconv.ParseUint(b, 10, 64)
+	if aerr == nil && berr == nil {
+		return ai < bi
+	}
+	return a < b
+}
+
+type toolbarMeta struct {
+	Host      string        `json:"host"`
+	Env       toolbarEnv    `json:"env"`
+	Service   string        `json:"service"`
+	Branch    string        `json:"branch"`
+	Commit    toolbarCommit `json:"commit"`
+	PR        *toolbarPR    `json:"pr"`
+	Status    string        `json:"status"`
+	Protected bool          `json:"protected"`
+	Links     toolbarLinks  `json:"links"`
+	Logout    string        `json:"logout"`
+}
+
+type toolbarEnv struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+}
+type toolbarCommit struct {
+	SHA     string `json:"sha"`
+	Message string `json:"message"`
+}
+type toolbarPR struct {
+	Number int32  `json:"number"`
+	URL    string `json:"url"`
+}
+type toolbarLinks struct {
+	Open  string `json:"open"`
+	Logs  string `json:"logs"`
+	Share string `json:"share"`
+	PR    string `json:"pr"`
+}
+
+func toolbarJSON(host string, h *agentpb.EdgeHost) []byte {
+	d := h.GetDeployment()
+	m := toolbarMeta{
+		Host:      host,
+		Env:       toolbarEnv{Name: d.GetEnvName(), Kind: d.GetEnvKind()},
+		Service:   d.GetServiceName(),
+		Branch:    d.GetBranch(),
+		Commit:    toolbarCommit{SHA: d.GetCommitSha(), Message: d.GetCommitMessage()},
+		Status:    d.GetStatus(),
+		Protected: h.GetProtected(),
+		Links:     toolbarLinks{Open: safeLink(d.GetOpenUrl()), Logs: safeLink(d.GetLogsUrl()), PR: safeLink(d.GetPrUrl())},
+		Logout:    "/_berth/logout",
+	}
+	if h.GetProtected() {
+		m.Links.Share = safeLink(d.GetShareUrl())
+	}
+	if d.GetPrNumber() > 0 {
+		m.PR = &toolbarPR{Number: d.GetPrNumber(), URL: m.Links.PR}
+	}
+	b, _ := json.Marshal(m)
+	return b
+}
+
+// ToolbarJSON is the toolbar.json a visitor past the gate gets for h (the demo serves it on its
+// unprotected hosts too, to show the full toolbar).
+func ToolbarJSON(h *agentpb.EdgeHost) []byte {
+	return toolbarJSON(strings.ToLower(h.GetHost()), h)
+}
+
+// toolbarPublicJSON is what anyone may read on an unprotected toolbar host: no commit message,
+// branch, pull request (the repository name), panel links or ids.
+func toolbarPublicJSON(h *agentpb.EdgeHost) []byte {
+	d := h.GetDeployment()
+	b, _ := json.Marshal(map[string]any{
+		"env":       map[string]string{"kind": d.GetEnvKind()},
+		"status":    d.GetStatus(),
+		"protected": false,
+		"reduced":   true,
+	})
+	return b
+}
+
+// safeLink keeps only absolute http(s) URLs, so the toolbar never renders a javascript: link.
+func safeLink(s string) string {
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return ""
+	}
+	return u.String()
+}
+
+// Listen binds cfg.Addr. The address must be loopback: the edge trusts X-Forwarded-* from its
+// peer, which must be the node's own Traefik.
+func (s *Server) Listen() (net.Listener, error) {
+	ap, err := netip.ParseAddrPort(s.cfg.Addr)
+	if err != nil || !ap.Addr().IsLoopback() {
+		return nil, fmt.Errorf("edge: listen address must be a loopback ip:port, got %q", s.cfg.Addr)
+	}
+	ln, err := net.Listen("tcp", s.cfg.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("edge: %w", err)
+	}
+	return ln, nil
+}
+
+// Port is the listen port of cfg.Addr (0 when unparsable).
+func (s *Server) Port() int {
+	ap, err := netip.ParseAddrPort(s.cfg.Addr)
+	if err != nil {
+		return 0
+	}
+	return int(ap.Port())
+}
+
+// ListenAndServe serves on cfg.Addr until ctx ends.
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	ln, err := s.Listen()
+	if err != nil {
+		s.setStopped(err.Error())
+		return err
+	}
+	return s.Serve(ctx, ln)
+}
+
+// Running reports whether the edge serves, and why not (Hello and Heartbeat).
+func (s *Server) Running() (bool, string) {
+	if s.running.Load() {
+		return true, ""
+	}
+	if p := s.stopErr.Load(); p != nil {
+		return false, *p
+	}
+	return false, "edge proxy is not listening"
+}
+
+func (s *Server) setStopped(why string) {
+	s.running.Store(false)
+	s.stopErr.Store(&why)
+}
+
+// Serve serves on ln until ctx ends, and runs the active health checks.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	hs := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	go s.healthLoop(ctx)
+	go func() {
+		<-ctx.Done()
+		sc, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(sc)
+	}()
+	s.running.Store(true)
+	err := hs.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		s.setStopped("edge proxy stopped")
+		return nil
+	}
+	s.setStopped("edge proxy stopped: " + err.Error())
+	return err
+}

@@ -1,0 +1,112 @@
+package quota
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+func setup(t *testing.T, org core.Org, existing ...core.Service) (store.OrgStore, string) {
+	t.Helper()
+	ctx := context.Background()
+	ms := memstore.New()
+	org.ID = ids.New(ids.Org)
+	if err := ms.System().CreateOrg(ctx, &org, "usr_x", &core.OrgKey{}); err != nil {
+		t.Fatal(err)
+	}
+	os := ms.Org(org.ID)
+	p := &core.Project{ID: ids.New(ids.Project)}
+	if _, err := os.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range existing {
+		s.ID, s.ProjectID = ids.New(ids.Service), p.ID
+		if err := os.CreateService(ctx, &s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return os, p.ID
+}
+
+func svc(replicas, mem, cpu int) core.Service {
+	return core.Service{Replicas: replicas, Resources: core.Resources{MemoryMB: mem, CPUMilli: cpu}}
+}
+
+func TestCheckServices(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name     string
+		org      core.Org
+		defaults core.Org
+		existing []core.Service
+		add      []core.Service
+		want     string
+	}{
+		{"within", core.Org{MaxServices: 3}, core.Org{}, []core.Service{svc(1, 512, 1000)}, []core.Service{svc(1, 512, 1000)}, ""},
+		{"count", core.Org{MaxServices: 2}, core.Org{}, []core.Service{svc(1, 1, 1), svc(1, 1, 1)}, []core.Service{svc(1, 1, 1)}, "limit of 2 services"},
+		{"batch count", core.Org{MaxServices: 3}, core.Org{}, []core.Service{svc(1, 1, 1)}, []core.Service{svc(1, 1, 1), svc(1, 1, 1), svc(1, 1, 1)}, "limit of 3 services"},
+		{"memory is replicas x limit", core.Org{MaxMemoryMB: 2048}, core.Org{}, []core.Service{svc(2, 512, 1)}, []core.Service{svc(3, 512, 1)}, "2560 MB"},
+		{"cpu", core.Org{MaxCPUMilli: 2000}, core.Org{}, nil, []core.Service{svc(3, 1, 1000)}, "3000 millicores"},
+		{"panel default", core.Org{}, core.Org{MaxServices: 1}, []core.Service{svc(1, 1, 1)}, []core.Service{svc(1, 1, 1)}, "limit of 1 services"},
+		{"builtin default", core.Org{}, core.Org{}, nil, []core.Service{svc(1, 32769, 1)}, "32768 MB"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			os, _ := setup(t, c.org, c.existing...)
+			ptrs := make([]*core.Service, len(c.add))
+			for i := range c.add {
+				ptrs[i] = &c.add[i]
+			}
+			err := Checker{Defaults: c.defaults}.CheckServices(ctx, os, ptrs...)
+			if c.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			var qe *Error
+			if !errors.As(err, &qe) || !errors.Is(err, core.ErrQuotaExceeded) || !strings.Contains(qe.Msg, c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestUpdateDoesNotCountTwice(t *testing.T) {
+	ctx := context.Background()
+	os, _ := setup(t, core.Org{MaxServices: 1, MaxMemoryMB: 1000}, svc(1, 600, 1))
+	list, _ := os.Projects(ctx)
+	svcs, _ := os.Services(ctx, list[0].ID)
+	cur := svcs[0]
+	cur.Resources.MemoryMB = 900
+	if err := (Checker{}).CheckServices(ctx, os, &cur); err != nil {
+		t.Fatalf("update within limits: %v", err)
+	}
+	cur.Replicas = 2
+	if err := (Checker{}).CheckServices(ctx, os, &cur); !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("update over memory: %v", err)
+	}
+}
+
+func TestCheckDeploymentAndPreview(t *testing.T) {
+	ctx := context.Background()
+	os, pid := setup(t, core.Org{MaxMemoryMB: 100, MaxPreviews: 1}, svc(1, 512, 1))
+	if err := (Checker{}).CheckDeployment(ctx, os, &core.Service{Name: "web"}); err == nil || !strings.Contains(err.Error(), "cannot deploy web") {
+		t.Fatalf("deployment over quota: %v", err)
+	}
+	if err := (Checker{}).CheckPreview(ctx, os); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CreateEnvironment(ctx, &core.Environment{ID: ids.New(ids.Environment), ProjectID: pid, Kind: core.EnvPreview, Name: "pr-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Checker{}).CheckPreview(ctx, os); !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("second preview: %v", err)
+	}
+}

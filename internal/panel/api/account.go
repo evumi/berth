@@ -1,0 +1,322 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/mail"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+func validEmail(field, email string) (string, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	a, err := mail.ParseAddress(email)
+	if err != nil || a.Address != email || len(email) > 254 {
+		return "", invalid(field, "a valid email address is required")
+	}
+	return email, nil
+}
+
+func validPassword(pw string) error {
+	if utf8.RuneCountInString(pw) < 8 {
+		return invalid("password", "password must be at least 8 characters")
+	}
+	if len(pw) > auth.MaxPasswordLen {
+		return invalid("password", "password is too long")
+	}
+	return nil
+}
+
+func validName(field, name string, max int) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || utf8.RuneCountInString(name) > max || strings.ContainsFunc(name, isControl) {
+		return "", invalid(field, field+" is required, up to "+itoa(max)+" characters, without control characters")
+	}
+	return name, nil
+}
+
+func (s *server) getSetup(w http.ResponseWriter, r *http.Request) {
+	n, err := s.d.Store.System().CountUsers(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"needs_setup": n == 0})
+}
+
+type setupReq struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+	Name     string `json:"name"`
+	OrgName  string `json:"org_name"`
+}
+
+func (s *server) postSetup(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.d.Secrets == nil {
+		s.writeError(w, r, unavailable("secrets"))
+		return
+	}
+	var req setupReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	email, err := validEmail("email", req.Email)
+	if err == nil {
+		err = validPassword(req.Password)
+	}
+	var name, orgName string
+	if err == nil {
+		name, err = validName("name", req.Name, 100)
+	}
+	if err == nil {
+		orgName, err = validName("org_name", req.OrgName, 100)
+	}
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// Cheap check first so the slow hash does not run for every probe after setup.
+	if n, err := s.d.Store.System().CountUsers(ctx); err != nil || n > 0 {
+		s.writeError(w, r, firstErr(err, conflict("setup has already been completed")))
+		return
+	}
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	u := &core.User{ID: ids.New(ids.User), Email: email, Name: name, PasswordHash: hash, CreatedAt: s.now()}
+	var org *core.Org
+	err = s.d.Store.Tx(ctx, func(st store.Store) error {
+		// Re-check inside the transaction: two concurrent setups must not both succeed.
+		n, err := st.System().CountUsers(ctx)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return conflict("setup has already been completed")
+		}
+		if err := st.System().CreateUser(ctx, u); err != nil {
+			return err
+		}
+		org, err = s.createOrgFor(ctx, st, orgName, u.ID)
+		return err
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.startSession(w, r, u); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"user": u, "org": org})
+}
+
+func firstErr(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// createOrgFor creates an org with its data key and ownerID as owner. The slug comes from the
+// name; on a clash a short random suffix is added.
+func (s *server) createOrgFor(ctx context.Context, st store.Store, name, ownerID string) (*core.Org, error) {
+	base := slugify(name)
+	if base == "" {
+		base = "org"
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		slug := base
+		if attempt > 0 {
+			slug = trimSlug(base, 32-5) + "-" + ids.Random(4)
+		}
+		o := &core.Org{ID: ids.New(ids.Org), Slug: slug, Name: name, CreatedAt: s.now()}
+		key, err := s.d.Secrets.NewOrgKey(o.ID)
+		if err != nil {
+			return nil, err
+		}
+		err = st.System().CreateOrg(ctx, o, ownerID, key)
+		if errors.Is(err, core.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return o, nil
+	}
+	return nil, conflict("could not allocate an org slug; try another name")
+}
+
+func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *core.User) error {
+	tok, hash := auth.NewToken()
+	csrf, _ := auth.NewToken()
+	exp := s.now().Add(auth.SessionTTL)
+	if err := s.d.Store.System().CreateSession(r.Context(), hash, u.ID, exp); err != nil {
+		return err
+	}
+	auth.SetSessionCookies(w, tok, csrf, exp, s.d.Secure)
+	// Mark this browser as one that logged in to the account (login limiting, auth/device.go).
+	dexp := s.now().Add(auth.DeviceTTL)
+	auth.SetDeviceCookie(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, u.Email, dexp), dexp, s.d.Secure)
+	return nil
+}
+
+type loginReq struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+var errBadLogin = &Error{Status: http.StatusUnauthorized, Code: codeUnauthorized, Message: "invalid email or password"}
+
+func (s *server) login(w http.ResponseWriter, r *http.Request) {
+	var req loginReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// No real account has a longer email; refusing it here keeps huge keys out of the limiter.
+	if len(req.Email) > auth.MaxEmailLen {
+		s.writeError(w, r, errBadLogin)
+		return
+	}
+	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceToken(r), req.Email, s.now())
+	if ok, wait := s.limiter.AllowLogin(r, req.Email, known); !ok {
+		secs := int(wait.Round(time.Second) / time.Second)
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many login attempts; try again later"})
+		return
+	}
+	if len(req.Password) > auth.MaxPasswordLen {
+		s.writeError(w, r, errBadLogin)
+		return
+	}
+	u, err := s.d.Store.System().UserByEmail(r.Context(), strings.TrimSpace(req.Email))
+	if errors.Is(err, core.ErrNotFound) {
+		auth.DummyVerify(req.Password)
+		s.writeError(w, r, errBadLogin)
+		return
+	}
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	ok, err := auth.VerifyPassword(u.PasswordHash, req.Password)
+	if err != nil || !ok {
+		s.writeError(w, r, errBadLogin)
+		return
+	}
+	if err := s.startSession(w, r, u); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.limiter.LoginSucceeded(r, req.Email)
+	writeJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+func (s *server) logout(w http.ResponseWriter, r *http.Request) {
+	if h := auth.SessionHashFrom(r.Context()); h != nil {
+		if err := s.d.Store.System().DeleteSession(r.Context(), h); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	auth.ClearSessionCookies(w, s.d.Secure)
+	// Terminals opened with this session end now (they re-check the session).
+	s.termReg.recheck("", s.user(r).ID)
+	noContent(w)
+}
+
+type orgRole struct {
+	Org  core.Org  `json:"org"`
+	Role core.Role `json:"role"`
+}
+
+func (s *server) me(w http.ResponseWriter, r *http.Request) {
+	u := s.user(r)
+	orgs, ms, err := s.d.Store.System().OrgsForUser(r.Context(), u.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]orgRole, len(orgs))
+	for i := range orgs {
+		out[i] = orgRole{Org: orgs[i], Role: ms[i].Role}
+	}
+	// base_domain and public_ip let the UI preview generated hostnames (GeneratedHostname).
+	writeJSON(w, http.StatusOK, map[string]any{"user": u, "orgs": out, "platform_admin": s.isPlatformAdmin(r.Context(), u.ID),
+		"base_domain": strings.ToLower(s.d.BaseDomain), "public_ip": s.d.PublicIP})
+}
+
+type nameReq struct {
+	Name string `json:"name"`
+}
+
+func (s *server) createOrg(w http.ResponseWriter, r *http.Request) {
+	if s.d.Secrets == nil {
+		s.writeError(w, r, unavailable("secrets"))
+		return
+	}
+	var req nameReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	name, err := validName("name", req.Name, 100)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	o, err := s.createOrgFor(r.Context(), s.d.Store, name, s.user(r).ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, s.d.Store.Org(o.ID), "org.create", "org:"+o.ID, nil)
+	writeJSON(w, http.StatusCreated, o)
+}
+
+// firstOrgFinder is implemented by the sqlite SystemStore; see "Contract changes requested".
+type firstOrgFinder interface {
+	FirstOrgID(ctx context.Context) (string, error)
+}
+
+// isPlatformAdmin: owners of the first org (created by /setup) are platform admins.
+func (s *server) isPlatformAdmin(ctx context.Context, userID string) bool {
+	f, ok := s.d.Store.System().(firstOrgFinder)
+	if !ok {
+		return false
+	}
+	id, err := f.FirstOrgID(ctx)
+	if err != nil {
+		return false
+	}
+	m, err := s.d.Store.System().Membership(ctx, id, userID)
+	return err == nil && m.Role == core.RoleOwner
+}
+
+func (s *server) requireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isPlatformAdmin(r.Context(), s.user(r).ID) {
+			s.writeError(w, r, forbidden("platform admin only"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

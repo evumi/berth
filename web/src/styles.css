@@ -1,0 +1,679 @@
+@import 'tailwindcss';
+/* wterm's base and theme CSS; .wterm.berth-tty at the end maps it to our tokens. */
+@import '@wterm/dom/src/terminal.css';
+
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+/*
+ * Fonts: Onest (headings, body), Lato (descriptions), Geist Mono (code, IDs, logs). Latin subsets,
+ * self-hosted (the panel's CSP is font-src 'self'), SIL OFL 1.1: see fonts/OFL.txt. CJK text falls
+ * back to the system's PingFang SC / Microsoft YaHei / Noto Sans CJK SC.
+ */
+@font-face {
+  font-family: 'Onest Variable';
+  src: url('./fonts/onest-latin-wght.woff2') format('woff2-variations');
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Lato';
+  src: url('./fonts/lato-latin-400.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Lato';
+  src: url('./fonts/lato-latin-700.woff2') format('woff2');
+  font-weight: 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Geist Mono Variable';
+  src: url('./fonts/geist-mono-latin-wght.woff2') format('woff2-variations');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+/*
+ * Design tokens: the single source of truth for color, type, radius, shadow and motion. A warm
+ * neutral palette with a black/white primary. Components reach them only through the Tailwind
+ * utilities mapped in @theme below (bg-surface, text-description, border-border-light, ...).
+ */
+:root {
+  color-scheme: light;
+
+  /* Grounds and surfaces */
+  --bg: #fbfaf9;
+  --bg-medium: #f6f0ec;
+  --surface: #ffffff;
+  --surface-medium: #ffffff;
+  --surface-strong: #ffffff;
+  --surface-blur: #ffffffcc;
+  --overlay: #00000099;
+
+  /* Tinted fills (hover, chips, wells) */
+  --fill-weak: #60000008;
+  --fill: #60200010;
+  --fill-medium: #661f0019;
+  --fill-strong: #58200020;
+
+  /* Lines */
+  --border-light: #60200010;
+  --border: #49150031;
+  --divider: #d0c4c0;
+  --input-border: #49150031;
+  --input-border-hover: #26090071;
+  --focus: #1d1d1c;
+
+  /* Text */
+  --text-title: #161616;
+  --text-body: #1d1d1c;
+  --text-subtitle: #554f4c;
+  --text-description: #7a6f6b;
+  --text-helper: #9f928e;
+  --text-disabled: #c4b7b4;
+  --text-invert: #ffffff;
+
+  /* Actions */
+  --primary: #1d1d1c;
+  --primary-hover: #333130;
+  --primary-pressed: #3e3b3a;
+  --primary-disabled: #c4b7b4;
+  --on-primary: #ffffff;
+  --on-primary-disabled: #ffffff;
+  --secondary: #60200010;
+  --secondary-hover: #661f0019;
+  --secondary-pressed: #551a0027;
+  --secondary-disabled: #60000008;
+  --tertiary-hover: #60000008;
+  --tertiary-pressed: #60200010;
+  --accent: #f56138;
+
+  /* Status */
+  --success: #00b489;
+  --success-bg: #ebf9f6;
+  --success-border: #ccf0e7;
+  --success-fg: #13725c;
+  --warning: #ff8e1d;
+  --warning-bg: #fff6e5;
+  --warning-border: #ffe3b2;
+  --warning-fg: #c2670c;
+  --danger: #f54b45;
+  --danger-bg: #ffefeb;
+  --danger-border: #fdd0c6;
+  --danger-fg: #b9241c;
+  /* Quiet danger surfaces (a danger zone footer): the tint, not the alarm. */
+  --danger-wash: #fff6f3;
+  --danger-line: #fbdcd4;
+  --danger-hover: #f76e66;
+  --danger-pressed: #b9241c;
+  --info: #027fff;
+  --info-bg: #f0f7ff;
+  --info-border: #cce5ff;
+  --info-fg: #1d7bd8;
+
+  /* Log viewer and terminal: always dark, warm like the rest */
+  --term-bg: #161616;
+  --term-fg: #e5dcd9;
+  --term-muted: #877a76;
+  --term-err: #f76e66;
+  --term-border: #2b2a29;
+
+  /* Interactive terminal (wterm): follows the theme, unlike the always-dark log viewer. Warm
+     neutrals for the ground and text; ANSI 0-15 tuned for contrast on --surface. */
+  --tty-bg: #ffffff;
+  --tty-fg: #1d1d1c;
+  --tty-cursor: #1d1d1c;
+  --tty-selection: #58200020;
+  --tty-0: #1d1d1c;
+  --tty-1: #b9241c;
+  --tty-2: #13725c;
+  --tty-3: #a35a0a;
+  --tty-4: #1d6bc0;
+  --tty-5: #9a3b8f;
+  --tty-6: #0f7480;
+  --tty-7: #d0c4c0;
+  --tty-8: #7a6f6b;
+  --tty-9: #e0453c;
+  --tty-10: #1b8f72;
+  --tty-11: #c2670c;
+  --tty-12: #2f86e6;
+  --tty-13: #b24fa6;
+  --tty-14: #14909c;
+  --tty-15: #f6f0ec;
+
+  /* Charts (TanStack Charts reads --ts-chart-*): validated categorical order */
+  --chart-1: #2a78d6;
+  --chart-2: #eb6834;
+  --chart-3: #1baf7a;
+  --chart-4: #eda100;
+  --chart-grid: #60200010;
+
+  /* Type */
+  --font-heading: 'Onest Variable', 'Onest', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    'Helvetica Neue', 'PingFang SC', 'Microsoft YaHei', 'Source Han Sans SC', 'Noto Sans CJK SC', sans-serif,
+    'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji';
+  --font-description: 'Lato', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue',
+    'PingFang SC', 'Microsoft YaHei', 'Source Han Sans SC', 'Noto Sans CJK SC', sans-serif, 'Apple Color Emoji',
+    'Segoe UI Emoji', 'Noto Color Emoji';
+  --font-code: 'Geist Mono Variable', 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    'Liberation Mono', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace;
+
+  /* Shape */
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 20px;
+  --r-2xl: 24px;
+
+  --shadow-default: 0 1px 3px 0 rgb(0 0 0 / 0.04);
+  --shadow-card: 0 2px 8px 0 rgb(0 0 0 / 0.02);
+  --shadow-popover: 0 12px 24px -4px rgb(0 0 0 / 0.06), 0 0 1px 0 rgb(0 0 0 / 0.1);
+  --shadow-modal: 0 12px 32px -4px rgb(0 0 0 / 0.08), 0 0 1px 0 rgb(0 0 0 / 0.1);
+  --shadow-hero: 0 1px 2px rgb(60 34 20 / 0.06), 0 12px 32px -12px rgb(74 44 28 / 0.16),
+    0 32px 72px -32px rgb(74 44 28 / 0.26);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0, 0, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+
+  --sidebar-w: 224px;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: #1d1d1c;
+  --bg-medium: #161616;
+  --surface: #242321;
+  --surface-medium: #2b2a29;
+  --surface-strong: #333130;
+  --surface-blur: #242321cc;
+
+  --fill-weak: #ffdbb70f;
+  --fill: #ffdbc917;
+  --fill-medium: #ffdcc61f;
+  --fill-strong: #ffe4d326;
+
+  --border-light: #ffdcc61f;
+  --border: #ffe8dc38;
+  --divider: #3e3b3a;
+  --input-border: #ffe8dc38;
+  --input-border-hover: #ffeae168;
+  --focus: #faf7f7;
+
+  --text-title: #e5dcd9;
+  --text-body: #dcd2ce;
+  --text-subtitle: #d0c4c0;
+  --text-description: #ab9e9a;
+  --text-helper: #877a76;
+  --text-disabled: #615a57;
+
+  --primary: #faf7f7;
+  --primary-hover: #f6f0ec;
+  --primary-pressed: #ebe3e0;
+  --primary-disabled: #615a57;
+  --on-primary: #000000;
+  --on-primary-disabled: #ffffff4d;
+  --secondary: #ffdcc61f;
+  --secondary-hover: #ffe4d326;
+  --secondary-pressed: #ffe9d52e;
+  --secondary-disabled: #ffdbb70f;
+  --tertiary-hover: #ffdbc917;
+  --tertiary-pressed: #ffe4d326;
+
+  --success-bg: #052e24;
+  --success-border: #0f3e33;
+  --success-fg: #2cc29d;
+  --warning-bg: #432507;
+  --warning-border: #7c4712;
+  --warning-fg: #f0a043;
+  --danger-bg: #450f0a;
+  --danger-border: #7f251d;
+  --danger-fg: #f76e66;
+  --danger-wash: color-mix(in oklab, #450f0a 35%, var(--surface-medium));
+  --danger-line: color-mix(in oklab, #7f251d 55%, var(--border-light));
+  --danger-hover: #f76e66;
+  --danger-pressed: #b9241c;
+  --info-bg: #173654;
+  --info-border: #1e548a;
+  --info-fg: #9accff;
+
+  --term-bg: #121211;
+  --term-border: #2b2a29;
+
+  --tty-bg: #121211;
+  --tty-fg: #e5dcd9;
+  --tty-cursor: #faf7f7;
+  --tty-selection: #ffe4d333;
+  --tty-0: #2b2a29;
+  --tty-1: #f76e66;
+  --tty-2: #2cc29d;
+  --tty-3: #f0a043;
+  --tty-4: #6fb1ff;
+  --tty-5: #d48ccc;
+  --tty-6: #4cc3cf;
+  --tty-7: #dcd2ce;
+  --tty-8: #877a76;
+  --tty-9: #ff8c85;
+  --tty-10: #5ad8b8;
+  --tty-11: #ffbe6b;
+  --tty-12: #9accff;
+  --tty-13: #e6a8df;
+  --tty-14: #7fdbe3;
+  --tty-15: #faf7f7;
+
+  --chart-1: #3987e5;
+  --chart-2: #d95926;
+  --chart-3: #199e70;
+  --chart-4: #c98500;
+  --chart-grid: #ffdcc61f;
+
+  --shadow-default: 0 1px 3px 0 rgb(0 0 0 / 0.2);
+  --shadow-card: 0 2px 8px 0 rgb(0 0 0 / 0.16);
+  --shadow-popover: 0 12px 24px -4px rgb(0 0 0 / 0.4), 0 0 1px 0 rgb(255 255 255 / 0.12);
+  --shadow-modal: 0 12px 32px -4px rgb(0 0 0 / 0.5), 0 0 1px 0 rgb(255 255 255 / 0.12);
+}
+
+@theme inline {
+  --font-sans: var(--font-heading);
+  --font-desc: var(--font-description);
+  --font-mono: var(--font-code);
+
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --color-white: #ffffff;
+  --color-black: #000000;
+
+  --color-bg: var(--bg);
+  --color-bg-medium: var(--bg-medium);
+  --color-surface: var(--surface);
+  --color-surface-medium: var(--surface-medium);
+  --color-surface-strong: var(--surface-strong);
+  --color-surface-blur: var(--surface-blur);
+  --color-overlay: var(--overlay);
+  --color-fill-weak: var(--fill-weak);
+  --color-fill: var(--fill);
+  --color-fill-medium: var(--fill-medium);
+  --color-fill-strong: var(--fill-strong);
+  --color-border-light: var(--border-light);
+  --color-border: var(--border);
+  --color-divider: var(--divider);
+  --color-input: var(--input-border);
+  --color-input-hover: var(--input-border-hover);
+  --color-focus: var(--focus);
+  --color-title: var(--text-title);
+  --color-body: var(--text-body);
+  --color-subtitle: var(--text-subtitle);
+  --color-description: var(--text-description);
+  --color-helper: var(--text-helper);
+  --color-disabled: var(--text-disabled);
+  --color-invert: var(--text-invert);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-pressed: var(--primary-pressed);
+  --color-primary-disabled: var(--primary-disabled);
+  --color-on-primary: var(--on-primary);
+  --color-on-primary-disabled: var(--on-primary-disabled);
+  --color-secondary: var(--secondary);
+  --color-secondary-hover: var(--secondary-hover);
+  --color-secondary-pressed: var(--secondary-pressed);
+  --color-secondary-disabled: var(--secondary-disabled);
+  --color-tertiary-hover: var(--tertiary-hover);
+  --color-tertiary-pressed: var(--tertiary-pressed);
+  --color-accent: var(--accent);
+  --color-success: var(--success);
+  --color-success-bg: var(--success-bg);
+  --color-success-border: var(--success-border);
+  --color-success-fg: var(--success-fg);
+  --color-warning: var(--warning);
+  --color-warning-bg: var(--warning-bg);
+  --color-warning-border: var(--warning-border);
+  --color-warning-fg: var(--warning-fg);
+  --color-danger: var(--danger);
+  --color-danger-bg: var(--danger-bg);
+  --color-danger-border: var(--danger-border);
+  --color-danger-fg: var(--danger-fg);
+  --color-danger-wash: var(--danger-wash);
+  --color-danger-line: var(--danger-line);
+  --color-danger-hover: var(--danger-hover);
+  --color-danger-pressed: var(--danger-pressed);
+  --color-info: var(--info);
+  --color-info-bg: var(--info-bg);
+  --color-info-border: var(--info-border);
+  --color-info-fg: var(--info-fg);
+  --color-term-bg: var(--term-bg);
+  --color-term-fg: var(--term-fg);
+  --color-term-muted: var(--term-muted);
+  --color-term-err: var(--term-err);
+  --color-term-border: var(--term-border);
+
+  --radius-xs: var(--r-xs);
+  --radius-sm: var(--r-sm);
+  --radius-md: var(--r-md);
+  --radius-lg: var(--r-lg);
+  --radius-xl: var(--r-xl);
+  --radius-2xl: var(--r-2xl);
+
+  --shadow-xs: var(--shadow-default);
+  --shadow-sm: var(--shadow-default);
+  --shadow-card: var(--shadow-card);
+  --shadow-md: var(--shadow-popover);
+  --shadow-popover: var(--shadow-popover);
+  --shadow-lg: var(--shadow-modal);
+  --shadow-modal: var(--shadow-modal);
+  --shadow-hero: var(--shadow-hero);
+
+  /* Type scale: 12/16 · 13/20 · 14/20 · 15/22 · 16/24 · 18/26 · 20/28 · 24/32 · 36/44 */
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 0.875rem;
+  --text-base--line-height: 1.25rem;
+  --text-md: 0.9375rem;
+  --text-md--line-height: 1.375rem;
+  --text-lg: 1rem;
+  --text-lg--line-height: 1.5rem;
+  --text-xl: 1.125rem;
+  --text-xl--line-height: 1.625rem;
+  --text-2xl: 1.25rem;
+  --text-2xl--line-height: 1.75rem;
+  --text-3xl: 1.5rem;
+  --text-3xl--line-height: 2rem;
+  --text-4xl: 2.25rem;
+  --text-4xl--line-height: 2.75rem;
+
+  --ease-out: var(--ease-out);
+  --ease-in: var(--ease-in);
+  --ease-in-out: var(--ease-in-out);
+
+  --animate-dot: dot 1.4s ease-in-out infinite both;
+  --animate-skeleton: dot 2s ease-in-out infinite;
+  --animate-reveal: reveal 200ms var(--ease-out);
+  --animate-fade-in: fade-in 200ms var(--ease-out);
+  --animate-pop-in: pop 200ms var(--ease-out);
+  --animate-slide-in-left: drawer-in 200ms var(--ease-out);
+  --animate-progress-stripe: stripes 0.6s linear infinite;
+
+  @keyframes dot {
+    0%,
+    100% {
+      opacity: 0.25;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+  @keyframes reveal {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: scale(0.96) translateY(-4px);
+    }
+  }
+  @keyframes drawer-in {
+    from {
+      transform: translateX(-100%);
+    }
+  }
+  @keyframes stripes {
+    to {
+      background-position: 32px 0;
+    }
+  }
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  html:has(.app-topbar) {
+    scroll-padding-top: 72px;
+  }
+  body {
+    background: var(--bg);
+    color: var(--text-body);
+    font: 400 14px/20px var(--font-heading);
+    line-break: strict;
+  }
+  ::selection {
+    background: var(--fill-strong);
+  }
+  /* The focus ring: a gap in the ground color, then a 2px ring in the focus color. */
+  :focus-visible {
+    outline: none;
+    box-shadow:
+      0 0 0 2px var(--bg),
+      0 0 0 4px var(--focus);
+  }
+  * {
+    border-color: var(--border-light);
+  }
+  code,
+  kbd,
+  samp,
+  pre {
+    font-family: var(--font-code);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 1ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 1ms !important;
+    }
+  }
+}
+
+@layer components {
+  .skeleton {
+    border-radius: 9999px;
+    background: var(--fill);
+    animation: var(--animate-skeleton);
+  }
+  .progress-stripes {
+    background-image: linear-gradient(
+      135deg,
+      rgb(255 255 255 / 0.18) 25%,
+      transparent 25%,
+      transparent 50%,
+      rgb(255 255 255 / 0.18) 50%,
+      rgb(255 255 255 / 0.18) 75%,
+      transparent 75%
+    );
+    background-size: 32px 32px;
+    animation: var(--animate-progress-stripe);
+  }
+  /* Indeterminate progress: a short bar sliding across, used on an in-flight deployment. */
+  .indeterminate {
+    position: relative;
+    overflow: hidden;
+  }
+  .indeterminate::after {
+    content: '';
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 35%;
+    border-radius: 9999px;
+    background: linear-gradient(90deg, transparent, var(--primary), transparent);
+    animation: indeterminate 1.6s var(--ease-in-out) infinite;
+  }
+  @keyframes indeterminate {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(300%);
+    }
+  }
+
+  /* Status pill: a colored dot and a neutral label. */
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 9999px;
+    border: 1px solid var(--border-light);
+    background: var(--surface);
+    font: 400 12px/16px var(--font-description);
+    color: var(--text-body);
+    white-space: nowrap;
+    flex: none;
+  }
+  .status-pill::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    flex: none;
+    border-radius: 9999px;
+    background: var(--dot, var(--fill-medium));
+  }
+  .status-pill[data-tone='live'] {
+    --dot: var(--success);
+  }
+  .status-pill[data-tone='building'] {
+    --dot: var(--info);
+  }
+  .status-pill[data-tone='building']::before {
+    animation: var(--animate-dot);
+  }
+  .status-pill[data-tone='failed'] {
+    --dot: var(--danger);
+  }
+  .status-pill[data-tone='pending'] {
+    --dot: var(--warning);
+  }
+  .status-pill[data-tone='sleeping'] {
+    --dot: var(--text-description);
+  }
+  .status-pill[data-tone='idle'] {
+    --dot: var(--fill-strong);
+    color: var(--text-description);
+  }
+  .status-pill[data-size='lg'] {
+    height: 30px;
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 14px;
+    line-height: 20px;
+  }
+  .status-pill[data-size='lg']::before {
+    width: 7px;
+    height: 7px;
+  }
+
+  /* Pearl ground: the warm mesh behind the sign-in art panel and the error pages. */
+  .pearl {
+    position: relative;
+    isolation: isolate;
+    background-color: #f0eae7;
+    background-image: radial-gradient(ellipse 60% 55% at 50% 45%, #f8f4f3, transparent 75%);
+  }
+  .pearl-mesh {
+    position: absolute;
+    inset: 0;
+    background-color: #e7ddd6;
+    background-image:
+      radial-gradient(50% 62% at 100% 20%, rgb(248 241 232 / 0.95) 0%, rgb(248 241 232 / 0.589) 30%, rgb(248 241 232 / 0.285) 55%, rgb(248 241 232 / 0.095) 78%, rgb(248 241 232 / 0) 100%),
+      radial-gradient(55% 55% at 94% 100%, rgb(228 204 194 / 0.9) 0%, rgb(228 204 194 / 0.558) 30%, rgb(228 204 194 / 0.27) 55%, rgb(228 204 194 / 0.09) 78%, rgb(228 204 194 / 0) 100%),
+      radial-gradient(30% 34% at 100% 64%, rgb(210 199 205 / 0.6) 0%, rgb(210 199 205 / 0.372) 30%, rgb(210 199 205 / 0.18) 55%, rgb(210 199 205 / 0.06) 78%, rgb(210 199 205 / 0) 100%),
+      radial-gradient(46% 52% at 0% 34%, rgb(204 193 201 / 0.7) 0%, rgb(204 193 201 / 0.434) 30%, rgb(204 193 201 / 0.21) 55%, rgb(204 193 201 / 0.07) 78%, rgb(204 193 201 / 0) 100%),
+      radial-gradient(34% 30% at 0% 0%, rgb(246 241 236 / 0.9) 0%, rgb(246 241 236 / 0.558) 30%, rgb(246 241 236 / 0.27) 55%, rgb(246 241 236 / 0.09) 78%, rgb(246 241 236 / 0) 100%),
+      radial-gradient(50% 56% at 0% 100%, rgb(199 187 192 / 0.85) 0%, rgb(199 187 192 / 0.527) 30%, rgb(199 187 192 / 0.255) 55%, rgb(199 187 192 / 0.085) 78%, rgb(199 187 192 / 0) 100%),
+      radial-gradient(36% 36% at 14% 66%, rgb(234 213 194 / 0.85) 0%, rgb(234 213 194 / 0.527) 30%, rgb(234 213 194 / 0.255) 55%, rgb(234 213 194 / 0.085) 78%, rgb(234 213 194 / 0) 100%);
+  }
+  .pearl-luster {
+    position: absolute;
+    left: -20%;
+    top: 22%;
+    width: 80%;
+    height: 50%;
+    transform: rotate(-30deg);
+    background-image: radial-gradient(closest-side, rgb(250 246 240 / 0.45) 0%, rgb(250 246 240 / 0.279) 30%, rgb(250 246 240 / 0.135) 55%, rgb(250 246 240 / 0.045) 78%, rgb(250 246 240 / 0) 100%);
+  }
+  /* The art panel keeps its warm light ground in dark mode too, dimmed a little. */
+  [data-theme='dark'] .pearl {
+    background-color: #2a2725;
+    background-image: radial-gradient(ellipse 60% 55% at 50% 45%, #34302d, transparent 75%);
+  }
+  [data-theme='dark'] .pearl-mesh {
+    opacity: 0.16;
+  }
+  [data-theme='dark'] .pearl-luster {
+    opacity: 0.25;
+  }
+
+  .chart-host {
+    color: var(--text-description);
+    font-family: var(--font-description);
+    --ts-chart-1: var(--chart-1);
+    --ts-chart-2: var(--chart-2);
+    --ts-chart-3: var(--chart-3);
+    --ts-chart-4: var(--chart-4);
+    font-size: 11px;
+  }
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: var(--fill-strong) transparent;
+  }
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* wterm ships unlayered CSS, so these overrides stay outside the Tailwind layers to win. */
+.wterm.berth-tty {
+  --term-bg: var(--tty-bg);
+  --term-fg: var(--tty-fg);
+  --term-cursor: var(--tty-cursor);
+  --term-selection-bg: var(--tty-selection);
+  --term-font-family: var(--font-code);
+  --term-font-size: 13px;
+  --term-row-height: 17px;
+  --term-color-0: var(--tty-0);
+  --term-color-1: var(--tty-1);
+  --term-color-2: var(--tty-2);
+  --term-color-3: var(--tty-3);
+  --term-color-4: var(--tty-4);
+  --term-color-5: var(--tty-5);
+  --term-color-6: var(--tty-6);
+  --term-color-7: var(--tty-7);
+  --term-color-8: var(--tty-8);
+  --term-color-9: var(--tty-9);
+  --term-color-10: var(--tty-10);
+  --term-color-11: var(--tty-11);
+  --term-color-12: var(--tty-12);
+  --term-color-13: var(--tty-13);
+  --term-color-14: var(--tty-14);
+  --term-color-15: var(--tty-15);
+  /* Fills its panel; wterm's own .wterm sets position: relative, which Tailwind classes cannot beat. */
+  position: absolute;
+  inset: 0;
+  padding: 10px 12px;
+  border-radius: 0;
+  box-shadow: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--fill-strong) transparent;
+}

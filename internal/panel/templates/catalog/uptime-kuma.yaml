@@ -1,0 +1,19 @@
+id: uptime-kuma
+name: Uptime Kuma
+icon: uptime-kuma
+website: https://uptime.kuma.pet
+description:
+  en: Self-hosted uptime monitoring with status pages and alerts.
+  zh: 自托管的在线状态监控，支持状态页和告警通知。
+compose: |
+  services:
+    uptime-kuma:
+      image: louislam/uptime-kuma:2.5.7
+      ports: ["3001"]
+      volumes:
+        - kuma-data:/app/data
+      deploy:
+        resources:
+          limits: {cpus: "0.5", memory: 512M}
+  volumes:
+    kuma-data: {}

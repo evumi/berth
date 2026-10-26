@@ -1,0 +1,635 @@
+package api
+
+// P2 routes: compose import, templates, database services and links, backups, notifications.
+// The logic lives in internal/panel/{compose,templates,databases,backups,notify}; these
+// handlers only load ids through the org-scoped store, check roles and quotas, and map errors.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/backups"
+	"github.com/evumi/berth/internal/panel/compose"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/notify"
+	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/templates"
+)
+
+// P2Deps are the P2 collaborators. A nil field makes its routes answer 503.
+type P2Deps struct {
+	Databases *databases.Manager
+	Backups   *backups.Manager
+	Notify    *notify.Notifier
+}
+
+const composeBodyLimit = compose.MaxFileSize*2 + 4096
+
+// p2Routes registers the P2 routes that have no stub in routes() (called inside /orgs/{org}).
+func (s *server) p2Routes(r chi.Router) {
+	member := s.mw.RequireRole(core.RoleMember)
+	owner := s.mw.RequireRole(core.RoleOwner)
+	r.Get("/backup-target", s.getBackupTarget)
+	r.With(owner).Delete("/backup-target", s.deleteBackupTarget)
+	r.With(member).Put("/services/{service}/backup-schedule", s.putBackupSchedule)
+	r.Get("/services/{service}/links", s.listLinks)
+	r.With(member).Post("/services/{service}/links", s.addLink)
+	r.With(member).Delete("/services/{service}/links/{target}", s.deleteLink)
+}
+
+// p2Error maps the P2 packages' validation errors to API errors with their messages.
+func p2Error(err error) error {
+	var (
+		ce *compose.Error
+		te *templates.InputError
+		be *backups.InputError
+		ne *notify.InputError
+	)
+	switch {
+	case errors.As(err, &ce):
+		return invalid("", ce.Error())
+	case errors.As(err, &te):
+		return invalid(te.Field, te.Msg)
+	case errors.As(err, &be):
+		if be.Code != "" {
+			return &Error{Status: http.StatusUnprocessableEntity, Code: be.Code, Message: be.Msg, Field: be.Field}
+		}
+		return invalid(be.Field, be.Msg)
+	case errors.As(err, &ne):
+		return invalid(ne.Field, ne.Msg)
+	case errors.Is(err, databases.ErrNotDatabase):
+		return invalid("", "the service is not a database")
+	}
+	return quotaError(err)
+}
+
+// validateForImport runs the service API's validation on an imported service and returns a
+// user-safe error.
+func (s *server) validateForImport(svc *core.Service) error {
+	if svc.Slug == "" {
+		svc.Slug = slugify(svc.Name)
+	}
+	if err := s.normalize(svc); err != nil {
+		var e *Error
+		if errors.As(err, &e) {
+			return errors.New(e.Message)
+		}
+		return errors.New("invalid service")
+	}
+	return nil
+}
+
+func (s *server) importer() *compose.Importer {
+	return &compose.Importer{Secrets: s.d.Secrets, Validate: s.validateForImport, Now: s.d.Clock}
+}
+
+func dryRun(r *http.Request) bool {
+	v := r.URL.Query().Get("dry_run")
+	return v == "1" || v == "true"
+}
+
+// ---------- compose ----------
+
+type composeReq struct {
+	ComposeYAML string `json:"compose_yaml"`
+	RepoURL     string `json:"repo_url"`
+	Branch      string `json:"branch"`
+}
+
+type importResult struct {
+	Services []core.Service     `json:"services"`
+	Planned  []*compose.Planned `json:"planned,omitempty"`
+	Database *core.Service      `json:"database,omitempty"`
+	Warnings []compose.Warning  `json:"warnings"`
+}
+
+func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.d.Secrets == nil {
+		s.writeError(w, r, unavailable("secrets"))
+		return
+	}
+	os := s.org(r)
+	p, err := os.Project(ctx, chi.URLParam(r, "project"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req composeReq
+	if err := decode(w, r, &req, composeBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.RepoURL != "" && !validRepoURL(req.RepoURL) {
+		s.writeError(w, r, invalid("repo_url", "repo_url must be an https URL without credentials"))
+		return
+	}
+	if req.Branch != "" && !validBranch(req.Branch) {
+		s.writeError(w, r, invalid("branch", "invalid branch name"))
+		return
+	}
+	plan, err := compose.Parse(ctx, []byte(req.ComposeYAML), compose.Options{RepoURL: req.RepoURL, Branch: req.Branch})
+	if err != nil {
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	im := s.importer()
+	if err := im.Check(ctx, os, p.ID, plan); err != nil {
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	svcs := make([]*core.Service, len(plan.Services))
+	for i, ps := range plan.Services {
+		svcs[i] = &ps.Service
+	}
+	unlock := lockQuota(os.OrgID())
+	if err := quotaError(s.quotaChecker().CheckServices(ctx, os, svcs...)); err != nil {
+		unlock()
+		s.writeError(w, r, err)
+		return
+	}
+	if dryRun(r) {
+		unlock()
+		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: plan.Services, Warnings: plan.Warnings})
+		return
+	}
+	created, err := im.Apply(ctx, s.d.Store, os.OrgID(), p.ID, s.user(r).ID, plan)
+	unlock()
+	if err != nil {
+		if errors.Is(err, core.ErrConflict) {
+			err = conflict("a service with one of these names already exists in the project")
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	for _, c := range created {
+		s.audit(r, os, "service.create", "service:"+c.ID, map[string]any{"name": c.Name, "project_id": p.ID, "from": "compose"})
+	}
+	writeJSON(w, http.StatusCreated, importResult{Services: created, Warnings: plan.Warnings})
+}
+
+// ---------- templates ----------
+
+func (s *server) listTemplates(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, items(templates.All()))
+}
+
+func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	p, err := os.Project(ctx, chi.URLParam(r, "project"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	tpl, ok := templates.Get(chi.URLParam(r, "template"))
+	if !ok {
+		s.writeError(w, r, notFound("template"))
+		return
+	}
+	if s.d.Secrets == nil || s.d.P2.Databases == nil {
+		s.writeError(w, r, unavailable("templates"))
+		return
+	}
+	var req struct {
+		Variables map[string]string `json:"variables"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	in := &templates.Installer{
+		Store: s.d.Store, Importer: s.importer(), Databases: s.d.P2.Databases,
+		Quota: func(ctx2 context.Context, os store.OrgStore, svcs ...*core.Service) error {
+			return s.quotaChecker().CheckServices(ctx2, os, svcs...)
+		},
+		ValidateDatabase: s.validateForImport,
+	}
+	unlock := lockQuota(os.OrgID()) // Install checks the quota and then creates
+	res, err := in.Install(ctx, os.OrgID(), p.ID, s.user(r).ID, tpl, req.Variables, dryRun(r))
+	unlock()
+	if err != nil {
+		if errors.Is(err, core.ErrConflict) {
+			err = conflict("a service with one of the template's names already exists in the project")
+		}
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	if dryRun(r) {
+		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, Warnings: res.Warnings})
+		return
+	}
+	for _, c := range res.Services {
+		s.audit(r, os, "service.create", "service:"+c.ID, map[string]any{"name": c.Name, "project_id": p.ID, "template": tpl.ID})
+	}
+	if res.Database != nil {
+		s.audit(r, os, "service.create", "service:"+res.Database.ID, map[string]any{"name": res.Database.Name, "project_id": p.ID, "template": tpl.ID})
+	}
+	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, Warnings: res.Warnings})
+}
+
+// ---------- database services ----------
+
+type databaseReq struct {
+	core.Service
+	LinkTo     []string `json:"link_to"`
+	BackupHour *int     `json:"backup_hour"`
+}
+
+type databaseView struct {
+	core.Service
+	LinkTo     []string `json:"link_to"`
+	BackupHour int      `json:"backup_hour"`
+	URLKey     string   `json:"url_variable"`
+	// LinkKeys are every variable linked services receive (libSQL: URL and token).
+	LinkKeys []string `json:"link_variables"`
+}
+
+// createServiceP2 sends source.type=database to createDatabase and everything else to the
+// regular service handler.
+func (s *server) createServiceP2(w http.ResponseWriter, r *http.Request) {
+	if err := requireJSON(r); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, defaultBodyLimit))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var probe struct {
+		Source struct {
+			Type core.SourceType `json:"type"`
+		} `json:"source"`
+	}
+	_ = json.Unmarshal(body, &probe)
+	if probe.Source.Type != core.SourceDatabase {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		s.createService(w, r)
+		return
+	}
+	s.createDatabase(w, r, body)
+}
+
+func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []byte) {
+	ctx := r.Context()
+	if s.d.Secrets == nil || s.d.P2.Databases == nil {
+		s.writeError(w, r, unavailable("database services"))
+		return
+	}
+	os := s.org(r)
+	p, err := os.Project(ctx, chi.URLParam(r, "project"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req databaseReq
+	if err := json.Unmarshal(body, &req); err != nil {
+		s.writeError(w, r, invalid("", "malformed JSON body"))
+		return
+	}
+	svc := req.Service
+	svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = "", os.OrgID(), p.ID, s.now()
+	if svc.Name == "" {
+		svc.Name = svc.Source.DatabaseKind
+	}
+	svc.Slug = slugify(svc.Name)
+	if k, ok := databases.Lookup(svc.Source.DatabaseKind); ok && svc.Resources.MemoryMB == 0 {
+		svc.Resources.MemoryMB = k.MemoryMB
+	}
+	svc.Defaults()
+	if err := s.normalize(&svc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.BackupHour != nil && (*req.BackupHour < -1 || *req.BackupHour > 23) {
+		s.writeError(w, r, invalid("backup_hour", "backup_hour is the UTC hour 0-23, or -1 to disable daily backups"))
+		return
+	}
+	if len(req.LinkTo) > 50 {
+		s.writeError(w, r, invalid("link_to", "at most 50 linked services"))
+		return
+	}
+	unlock := lockQuota(os.OrgID())
+	if err := s.checkQuota(ctx, os, &svc, true); err != nil {
+		unlock()
+		s.writeError(w, r, err)
+		return
+	}
+	err = s.d.Store.Tx(ctx, func(tx store.Store) error {
+		if err := s.d.P2.Databases.Create(ctx, tx, os.OrgID(), &svc, databases.CreateOptions{LinkTo: req.LinkTo, UpdatedBy: s.user(r).ID}); err != nil {
+			return err
+		}
+		if req.BackupHour != nil {
+			return tx.Org(os.OrgID()).SetBackupSchedule(ctx, svc.ID, *req.BackupHour)
+		}
+		return nil
+	})
+	unlock()
+	if err != nil {
+		if errors.Is(err, core.ErrConflict) {
+			err = &Error{Status: http.StatusConflict, Code: codeConflict, Message: "a service with this name already exists in the project", Field: "name"}
+		}
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID, "database": svc.Source.DatabaseKind})
+	v, err := s.databaseView(r, os, &svc)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, v)
+}
+
+func (s *server) databaseView(r *http.Request, os store.OrgStore, svc *core.Service) (*databaseView, error) {
+	ctx := r.Context()
+	v := &databaseView{Service: *svc, LinkTo: []string{}, BackupHour: -1}
+	if k, ok := databases.Lookup(svc.Source.DatabaseKind); ok {
+		v.URLKey = k.URLKey
+		v.LinkKeys = databases.LinkKeys(k.Name)
+	}
+	links, err := os.ServiceLinks(ctx, svc.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range links {
+		v.LinkTo = append(v.LinkTo, l.ServiceID)
+	}
+	if sc, err := os.BackupScheduleOf(ctx, svc.ID); err == nil {
+		v.BackupHour = sc.Hour
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return nil, err
+	}
+	return v, nil
+}
+
+// createDomainP2 refuses domains for database services (they are never public).
+func (s *server) createDomainP2(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.org(r).Service(r.Context(), chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if databases.IsDatabase(svc) {
+		s.writeError(w, r, invalid("", "database services are never public and cannot have a domain"))
+		return
+	}
+	s.createDomain(w, r)
+}
+
+func (s *server) databaseService(r *http.Request) (*core.Service, error) {
+	svc, err := s.org(r).Service(r.Context(), chi.URLParam(r, "service"))
+	if err != nil {
+		return nil, err
+	}
+	if !databases.IsDatabase(svc) {
+		return nil, invalid("", "the service is not a database")
+	}
+	return svc, nil
+}
+
+func (s *server) listLinks(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	v, err := s.databaseView(r, s.org(r), svc)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *server) addLink(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.P2.Databases == nil {
+		s.writeError(w, r, unavailable("database services"))
+		return
+	}
+	var req struct {
+		ServiceID string `json:"service_id"`
+	}
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	os := s.org(r)
+	if err := s.d.P2.Databases.Link(ctx, os.OrgID(), svc.ID, req.ServiceID, s.user(r).ID); err != nil {
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	s.audit(r, os, "service.link", "service:"+svc.ID, map[string]any{"service_id": req.ServiceID})
+	v, err := s.databaseView(r, os, svc)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *server) deleteLink(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.P2.Databases == nil {
+		s.writeError(w, r, unavailable("database services"))
+		return
+	}
+	os := s.org(r)
+	target := chi.URLParam(r, "target")
+	if err := s.d.P2.Databases.Unlink(r.Context(), os.OrgID(), svc.ID, target); err != nil {
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	s.audit(r, os, "service.unlink", "service:"+svc.ID, map[string]any{"service_id": target})
+	noContent(w)
+}
+
+// ---------- backups ----------
+
+func (s *server) runBackup(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.P2.Backups == nil {
+		s.writeError(w, r, unavailable("backups"))
+		return
+	}
+	var req struct {
+		EnvironmentID string `json:"environment_id"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	os := s.org(r)
+	b, err := s.d.P2.Backups.Run(r.Context(), os.OrgID(), svc.ID, backups.RunOptions{EnvironmentID: req.EnvironmentID, Trigger: "manual", By: s.user(r).ID})
+	if err != nil {
+		if errors.Is(err, core.ErrConflict) {
+			err = conflict("a backup of this database is already running")
+		}
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	s.audit(r, os, "backup.run", "service:"+svc.ID, map[string]any{"backup_id": b.ID})
+	writeJSON(w, http.StatusCreated, b)
+}
+
+func (s *server) listBackups(w http.ResponseWriter, r *http.Request) {
+	os := s.org(r)
+	svc, err := os.Service(r.Context(), chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	limit, err := queryInt(r, "limit", 50, 1, 500)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	list, err := os.Backups(r.Context(), svc.ID, limit)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items(list))
+}
+
+func (s *server) putBackupSchedule(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req struct {
+		Hour *int `json:"hour"`
+	}
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.Hour == nil || *req.Hour < -1 || *req.Hour > 23 {
+		s.writeError(w, r, invalid("hour", "hour is the UTC hour 0-23 of the daily backup, or -1 to disable it"))
+		return
+	}
+	os := s.org(r)
+	if err := os.SetBackupSchedule(r.Context(), svc.ID, *req.Hour); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "backup.schedule", "service:"+svc.ID, map[string]any{"hour": *req.Hour})
+	writeJSON(w, http.StatusOK, map[string]any{"service_id": svc.ID, "hour": *req.Hour})
+}
+
+func (s *server) putBackupTarget(w http.ResponseWriter, r *http.Request) {
+	if s.d.P2.Backups == nil {
+		s.writeError(w, r, unavailable("backups"))
+		return
+	}
+	var req backups.TargetInput
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	os := s.org(r)
+	t, err := s.d.P2.Backups.PutTarget(r.Context(), os.OrgID(), s.user(r).ID, req)
+	if err != nil {
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	s.audit(r, os, "backup_target.set", "org:"+os.OrgID(), map[string]any{"endpoint": t.Endpoint, "bucket": t.Bucket})
+	writeJSON(w, http.StatusOK, backups.ViewOf(t))
+}
+
+func (s *server) getBackupTarget(w http.ResponseWriter, r *http.Request) {
+	t, err := s.org(r).BackupTarget(r.Context())
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			err = notFound("backup target")
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, backups.ViewOf(t))
+}
+
+func (s *server) deleteBackupTarget(w http.ResponseWriter, r *http.Request) {
+	os := s.org(r)
+	if err := os.DeleteBackupTarget(r.Context()); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			err = notFound("backup target")
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "backup_target.delete", "org:"+os.OrgID(), nil)
+	noContent(w)
+}
+
+// ---------- notifications ----------
+
+func (s *server) getNotifications(w http.ResponseWriter, r *http.Request) {
+	if s.d.P2.Notify == nil {
+		s.writeError(w, r, unavailable("notifications"))
+		return
+	}
+	st, err := s.d.P2.Notify.Get(r.Context(), s.org(r).OrgID())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *server) putNotifications(w http.ResponseWriter, r *http.Request) {
+	if s.d.P2.Notify == nil {
+		s.writeError(w, r, unavailable("notifications"))
+		return
+	}
+	var req struct {
+		Language string                `json:"language"`
+		Items    []notify.ChannelInput `json:"items"`
+	}
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.Items == nil {
+		req.Items = []notify.ChannelInput{}
+	}
+	os := s.org(r)
+	st, err := s.d.P2.Notify.Put(r.Context(), os.OrgID(), req.Language, req.Items)
+	if err != nil {
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	kinds := make([]string, len(st.Items))
+	for i, c := range st.Items {
+		kinds[i] = c.Kind
+	}
+	s.audit(r, os, "notifications.set", "org:"+os.OrgID(), map[string]any{"channels": kinds, "language": st.Language})
+	writeJSON(w, http.StatusOK, st)
+}

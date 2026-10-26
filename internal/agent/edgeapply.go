@@ -1,0 +1,99 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/edge"
+	"github.com/evumi/berth/internal/agent/traefik"
+	"github.com/evumi/berth/internal/agentpb"
+	"google.golang.org/protobuf/proto"
+)
+
+// EdgeApplier takes the edge proxy's host table (*edge.Server).
+type EdgeApplier interface {
+	Apply(*agentpb.ApplyEdge) error
+}
+
+// edgeRunner is the node's edge proxy as Hello and Heartbeat report it.
+type edgeRunner struct {
+	srv  *edge.Server // nil: not running (off, or the port could not be bound)
+	port int
+	why  string // why srv is nil
+}
+
+// status is EdgeStatus for Hello and Heartbeat; nil on nodes that are not ingress nodes.
+func (r *edgeRunner) status() *agentpb.EdgeStatus {
+	if r == nil {
+		return nil
+	}
+	if r.srv == nil {
+		return &agentpb.EdgeStatus{Port: int32(r.port), Error: r.why}
+	}
+	ok, why := r.srv.Running()
+	return &agentpb.EdgeStatus{Running: ok, Port: int32(r.port), Error: why}
+}
+
+// startEdge runs the edge proxy on ingress nodes and points the Traefik writer at it. The port
+// is bound before Traefik is told about it: an edge that cannot listen (port busy) leaves
+// EdgeURL empty, so nothing is routed to a dead or foreign listener, and Hello reports it so
+// the panel sends the node no hostname that needs the edge (protected ones fail closed).
+func startEdge(ctx context.Context, cfg Config, ingress bool, routes *traefik.Writer) *edgeRunner {
+	if !ingress {
+		return nil
+	}
+	if cfg.EdgeAddr == "" {
+		cfg.Logger.Warn("edge proxy is off (--edge off): protected hostnames answer 503 on this node and toolbars are not injected")
+		return &edgeRunner{why: "edge proxy is off (--edge off)"}
+	}
+	e := edge.New(edge.Config{Addr: cfg.EdgeAddr, Log: cfg.Logger.With("component", "edge")})
+	r := &edgeRunner{port: e.Port()}
+	// Never a database's external port, whether or not the edge got its port.
+	docker.ReserveHostPorts(r.port)
+	ln, err := e.Listen()
+	if err != nil {
+		cfg.Logger.Error("EDGE PROXY NOT RUNNING: protected hostnames answer 503 on this node until the agent restarts with a free --edge address",
+			"addr", cfg.EdgeAddr, "err", err)
+		r.why = err.Error()
+		return r
+	}
+	r.srv = e
+	routes.EdgeURL = e.URL()
+	go func() {
+		if err := e.Serve(ctx, ln); err != nil {
+			cfg.Logger.Error("edge proxy stopped; protected and toolbar hostnames answer 502", "err", err)
+		}
+	}()
+	return r
+}
+
+// applyEdge installs the edge table that travels with a route document before the document is
+// written, so Traefik never sends a hostname to an edge that does not know it yet. A stale
+// document is left to the Traefik writer (which reports it) and changes nothing here. Without
+// an edge the table is dropped and the document still applies: the Traefik writer points the
+// edge routers at a closed port, so those hostnames fail closed while every other route (other
+// tenants') goes on.
+func (d *dispatcher) applyEdge(req *agentpb.ApplyRoutes) error {
+	if d.routes == nil || d.routes.Stale(req.GetVersion()) {
+		return nil
+	}
+	if d.edge == nil {
+		if n := len(req.GetEdge().GetHosts()); n > 0 && d.log != nil {
+			d.log.Warn("routes use the edge proxy, which is not running on this node; those hostnames fail closed", "hosts", n)
+		}
+		return nil
+	}
+	// The table is ordered by the route version it travels with (a re-push after a stale answer
+	// carries a new ApplyRoutes version and the edge table of the old one).
+	ae := &agentpb.ApplyEdge{}
+	if req.GetEdge() != nil {
+		ae = proto.Clone(req.GetEdge()).(*agentpb.ApplyEdge)
+	}
+	ae.Version = req.GetVersion()
+	if err := d.edge.Apply(ae); err != nil && !errors.Is(err, edge.ErrStale) {
+		return fmt.Errorf("edge: %w", err)
+	}
+	return nil
+}

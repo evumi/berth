@@ -1,0 +1,134 @@
+openapi: 3.1.0
+info:
+  title: Berth Config
+  version: 1.0.0
+  description: |
+    Read a project's Config document from inside an app container.
+
+    Berth injects `BERTH_CONFIG_URL` (base URL, without `/v1`) and `BERTH_CONFIG_TOKEN`
+    (`bcfg_...`). Config is readable by organization members: do not put secrets in it.
+
+    Clients should fetch the whole document once, serve reads from memory, and keep one
+    long poll (`?wait=55` with `If-None-Match`) open to pick up changes.
+servers:
+  - url: "{baseUrl}"
+    variables:
+      baseUrl:
+        default: http://10.42.3.1:7300
+        description: Value of BERTH_CONFIG_URL (node-local agent or the panel public URL).
+security:
+  - configToken: []
+paths:
+  /v1/config:
+    get:
+      operationId: getConfig
+      summary: Whole document
+      description: |
+        Returns the whole document. A project with no document returns `{}` with version 0.
+
+        With `If-None-Match` matching the current ETag the response is 304. Adding `wait`
+        makes it a long poll: the server holds the request until the document changes
+        (200) or `wait` seconds pass (304). `wait` without `If-None-Match`, or with a stale
+        ETag, answers immediately with 200.
+      parameters:
+        - $ref: "#/components/parameters/IfNoneMatch"
+        - name: wait
+          in: query
+          required: false
+          description: Long-poll seconds. Only meaningful together with If-None-Match.
+          schema: { type: integer, minimum: 1, maximum: 60 }
+      responses:
+        "200":
+          description: The document.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+            Berth-Config-Version: { $ref: "#/components/headers/Version" }
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+              example: { newCheckout: true, limits: { rpm: 60 } }
+        "304":
+          description: Unchanged (or long poll timed out without a change).
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+            Berth-Config-Version: { $ref: "#/components/headers/Version" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Error" }
+  /v1/config/{key}:
+    get:
+      operationId: getConfigKey
+      summary: One top-level key
+      description: |
+        Returns the value of one top-level key, which can be any JSON value. The ETag and
+        version headers describe the whole document, so they match `GET /v1/config`.
+        `key` is percent-encoded; nested paths are not supported.
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The value.
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+            Berth-Config-Version: { $ref: "#/components/headers/Version" }
+          content:
+            application/json:
+              schema: {}
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Error" }
+components:
+  securitySchemes:
+    configToken:
+      type: http
+      scheme: bearer
+      description: BERTH_CONFIG_TOKEN (prefix bcfg_). Read-only.
+  parameters:
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: An ETag from a previous response, quotes included.
+      schema: { type: string, example: '"3f2a9c1e7b4d5a60"' }
+  headers:
+    ETag:
+      description: Strong ETag of the whole document, `"<digest>"`.
+      schema: { type: string }
+    Version:
+      description: Document version, increasing on every save; 0 when there is no document.
+      schema: { type: integer, minimum: 0 }
+  responses:
+    Error:
+      description: Error.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: Too many requests. Wait for Retry-After before trying again.
+      headers:
+        Retry-After:
+          description: Seconds (or an HTTP date) to wait.
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code]
+          properties:
+            code:
+              type: string
+              enum: [unauthorized, not_found, bad_request, unavailable, rate_limited]
+            message: { type: string }
+      example: { error: { code: not_found, message: key not found } }

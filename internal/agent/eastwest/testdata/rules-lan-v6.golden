@@ -1,0 +1,25 @@
+*filter
+:BERTH-ISOLATION - [0:0]
+:BERTH-ISOLATION-INPUT - [0:0]
+:BERTH-ISO-FWD - [0:0]
+:BERTH-ISO-IN - [0:0]
+:BERTH-EXTERNAL - [0:0]
+:BERTH-EXTERNAL-INPUT - [0:0]
+-A BERTH-ISOLATION -o bth-+ ! -i bth-+ -m conntrack --ctstate NEW -m conntrack ! --ctstate DNAT -j DROP
+-A BERTH-ISOLATION -i bth-+ -j BERTH-ISO-FWD
+-A BERTH-ISOLATION-INPUT -i bth-+ -j BERTH-ISO-IN
+-A BERTH-ISO-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A BERTH-ISO-FWD -m conntrack --ctorigdst fd7a:115c:a1e0::/48 -j DROP
+-A BERTH-ISO-FWD -p udp -m conntrack --ctorigdstport 53 -j RETURN
+-A BERTH-ISO-FWD -p tcp -m conntrack --ctorigdstport 53 -j RETURN
+-A BERTH-ISO-FWD -m conntrack --ctorigdst fd00:1::/64 -j DROP
+-A BERTH-ISO-FWD -m conntrack --ctorigdst fd00:1::10/128 -j DROP
+-A BERTH-ISO-FWD -m conntrack --ctorigdst fe80::/10 -j DROP
+-A BERTH-ISO-FWD -m conntrack --ctorigdst fd00:ec2::254/128 -j DROP
+-A BERTH-ISO-IN -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A BERTH-ISO-IN -p ipv6-icmp -j RETURN
+-A BERTH-ISO-IN -d fd7a:115c:a1e0::/48 -j DROP
+-A BERTH-ISO-IN -p udp --dport 53 -j RETURN
+-A BERTH-ISO-IN -p tcp -m multiport --dports 53,80,443 -j RETURN
+-A BERTH-ISO-IN -j DROP
+COMMIT

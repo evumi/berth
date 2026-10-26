@@ -1,0 +1,443 @@
+package api
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/previews"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+type createDeploymentReq struct {
+	EnvironmentID string `json:"environment_id"`
+	Ref           string `json:"ref"`
+}
+
+func deployableEnv(env *core.Environment) error {
+	switch env.Status {
+	case core.EnvDeleted:
+		return conflict("environment has been deleted")
+	case core.EnvPending:
+		return conflict("environment is waiting for a member to approve it")
+	}
+	return nil
+}
+
+// enqueue stores d as queued, supersedes older queued deployments of the same service and
+// environment (one active deployment per pair), records an event, and kicks the orchestrator.
+func (s *server) enqueue(r *http.Request, os store.OrgStore, d *core.Deployment) error {
+	ctx := r.Context()
+	if err := s.checkDeployQuota(ctx, os, d.ServiceID); err != nil {
+		return err
+	}
+	d.Status, d.CreatedAt = core.DeployQueued, s.now()
+	err := s.d.Store.Tx(ctx, func(st store.Store) error {
+		tos := st.Org(os.OrgID())
+		older, err := tos.Deployments(ctx, d.ServiceID, d.EnvironmentID, 20)
+		if err != nil {
+			return err
+		}
+		if err := tos.CreateDeployment(ctx, d); err != nil {
+			return err
+		}
+		for _, o := range older {
+			if o.Status != core.DeployQueued {
+				continue
+			}
+			err := tos.UpdateDeploymentStatus(ctx, o.ID, core.DeployQueued, core.DeployCancelled, "superseded by "+d.ID, s.now())
+			if err != nil && !errors.Is(err, core.ErrConflict) {
+				return err
+			}
+			if err == nil {
+				if err := tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: o.ID, At: s.now(), Status: core.DeployCancelled, Message: "Cancelled: a newer deployment was queued"}); err != nil {
+					return err
+				}
+			}
+		}
+		msg := "Deployment queued"
+		if d.RollbackOf != "" {
+			msg = "Rollback to " + d.RollbackOf + " queued"
+		}
+		return tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: s.now(), Status: core.DeployQueued, Message: msg})
+	})
+	if err != nil {
+		return err
+	}
+	s.kick()
+	return nil
+}
+
+func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req createDeploymentReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	env, err := s.envForService(ctx, os, svc, req.EnvironmentID)
+	if err == nil {
+		err = deployableEnv(env)
+	}
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Deploys == nil {
+		// Without an orchestrator a queued deployment would never move; say so instead.
+		s.writeError(w, r, unavailable("the deployment orchestrator"))
+		return
+	}
+	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID}
+	if req.Ref != "" {
+		if svc.Source.Type != core.SourceGit || !shaRe.MatchString(req.Ref) {
+			s.writeError(w, r, invalid("ref", "ref must be a commit SHA (7 to 40 lowercase hex characters) of a git service"))
+			return
+		}
+		d.CommitSHA = req.Ref
+	}
+	// Rule 7: a preview deployment names its commit now (the environment's approved head for
+	// the pull request's repository), never "whatever the environment points at" at build time.
+	if env.Kind == core.EnvPreview {
+		var err error
+		if s.d.Previews != nil {
+			_, err = s.d.Previews.PinDeployment(ctx, os, env, svc, d)
+		} else {
+			_, err = previews.PinDeployment(ctx, os, env, svc, d, nil)
+		}
+		if err != nil {
+			s.writeError(w, r, githubErr(err))
+			return
+		}
+	}
+	created, err := s.ensureGeneratedDomain(ctx, os, svc, env)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.enqueue(r, os, d); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if created {
+		s.routesChanged(ctx)
+	}
+	s.audit(r, os, "deployment.create", "deployment:"+d.ID, map[string]any{"service_id": svc.ID, "environment_id": env.ID})
+	writeJSON(w, http.StatusCreated, d)
+}
+
+func (s *server) rollbackDeployment(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	target, err := os.Deployment(ctx, chi.URLParam(r, "deployment"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if target.Image == "" {
+		s.writeError(w, r, invalid("", "this deployment has no image to roll back to"))
+		return
+	}
+	env, err := os.Environment(ctx, target.EnvironmentID)
+	if err == nil {
+		err = deployableEnv(env)
+	}
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Deploys == nil {
+		s.writeError(w, r, unavailable("the deployment orchestrator"))
+		return
+	}
+	d := &core.Deployment{ServiceID: target.ServiceID, EnvironmentID: target.EnvironmentID, Trigger: "rollback",
+		Image: target.Image, CommitSHA: target.CommitSHA, CommitMessage: target.CommitMessage, RollbackOf: target.ID,
+		CreatedBy: s.user(r).ID}
+	if err := s.enqueue(r, os, d); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "deployment.rollback", "deployment:"+d.ID, map[string]any{"rollback_of": target.ID})
+	writeJSON(w, http.StatusCreated, d)
+}
+
+// cancelDeployment is a CAS from any pre-switching active state to cancelled.
+func (s *server) cancelDeployment(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	id := chi.URLParam(r, "deployment")
+	if _, err := os.Deployment(ctx, id); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	done := false
+	for _, from := range []core.DeployStatus{core.DeployQueued, core.DeployBuilding, core.DeployStarting} {
+		err := os.UpdateDeploymentStatus(ctx, id, from, core.DeployCancelled, "cancelled by user", s.now())
+		if err == nil {
+			done = true
+			break
+		}
+		if !errors.Is(err, core.ErrConflict) {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	if !done {
+		s.writeError(w, r, conflict("the deployment can no longer be cancelled"))
+		return
+	}
+	if err := os.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: id, At: s.now(), Status: core.DeployCancelled, Message: "Cancelled by " + s.user(r).Email}); err != nil {
+		s.log.WarnContext(ctx, "deploy event", "err", err)
+	}
+	s.kick()
+	s.audit(r, os, "deployment.cancel", "deployment:"+id, nil)
+	d, err := os.Deployment(ctx, id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *server) listDeployments(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	envID := r.URL.Query().Get("environment")
+	if envID != "" {
+		if _, err := s.envForService(ctx, os, svc, envID); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	limit, err := queryInt(r, "limit", 20, 1, 100)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	f := store.DeploymentFilter{EnvironmentID: envID, Limit: limit}
+	if v := r.URL.Query().Get("status"); v != "" {
+		for _, st := range strings.Split(v, ",") {
+			ds := core.DeployStatus(strings.TrimSpace(st))
+			if !knownDeployStatus(ds) {
+				s.writeError(w, r, invalid("status", "status must be a comma-separated list of deployment statuses"))
+				return
+			}
+			f.Statuses = append(f.Statuses, ds)
+		}
+	}
+	if v := r.URL.Query().Get("before"); v != "" {
+		c, err := parseDeploymentCursor(v)
+		if err != nil {
+			s.writeError(w, r, invalid("before", "before must be the next cursor of the previous page"))
+			return
+		}
+		f.Before = c
+	}
+	ds, err := os.DeploymentPage(ctx, svc.ID, f)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := items(ds)
+	if len(ds) == limit {
+		out.Next = deploymentCursor(ds[len(ds)-1])
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func knownDeployStatus(s core.DeployStatus) bool {
+	switch s {
+	case core.DeployQueued, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching,
+		core.DeployLive, core.DeployFailed, core.DeployRolledBack, core.DeploySuperseded, core.DeployCancelled:
+		return true
+	}
+	return false
+}
+
+// Deployment cursors are opaque like audit cursors: "d1." + base64url("<unix nanos>.<id>").
+const deploymentCursorPrefix = "d1."
+
+func deploymentCursor(d core.Deployment) string {
+	return deploymentCursorPrefix + base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(d.CreatedAt.UnixNano(), 10)+"."+d.ID))
+}
+
+func parseDeploymentCursor(v string) (store.DeploymentCursor, error) {
+	enc, ok := strings.CutPrefix(v, deploymentCursorPrefix)
+	if !ok {
+		return store.DeploymentCursor{}, errors.New("malformed cursor")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil {
+		return store.DeploymentCursor{}, err
+	}
+	ns, id, ok := strings.Cut(string(raw), ".")
+	n, err := strconv.ParseInt(ns, 10, 64)
+	if !ok || err != nil || n <= 0 || !ids.Valid(ids.Deployment, id) {
+		return store.DeploymentCursor{}, errors.New("malformed cursor")
+	}
+	return store.DeploymentCursor{At: time.Unix(0, n).UTC(), ID: id}, nil
+}
+
+func (s *server) getDeployment(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	d, err := os.Deployment(ctx, chi.URLParam(r, "deployment"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	ev, err := os.DeployEvents(ctx, d.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	ins, err := os.Instances(ctx, d.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if ev == nil {
+		ev = []core.DeployEvent{}
+	}
+	if ins == nil {
+		ins = []core.Instance{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deployment": d, "events": ev, "instances": ins})
+}
+
+func (s *server) buildLog(w http.ResponseWriter, r *http.Request) {
+	log, err := s.org(r).BuildLog(r.Context(), chi.URLParam(r, "deployment"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(log)
+}
+
+// streamDeployment relays orchestrator updates as SSE until the deployment is terminal or the
+// client leaves. It subscribes before reading the stored status and build log so no transition
+// is missed; a chunk published while the stored log is read can therefore appear twice.
+//
+// Order on connect: `status` {status, error?}; for a non-terminal deployment with a stored build
+// log, one `build_log` {chunk} holding the log so far; then live `status`, `event` and
+// `build_log` events. A reconnecting client should discard its build log text when the stream
+// opens, since the replay starts from the beginning.
+func (s *server) streamDeployment(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	id := chi.URLParam(r, "deployment")
+	d, err := os.Deployment(ctx, id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Deploys == nil && !d.Status.Terminal() {
+		s.writeError(w, r, unavailable("deployment stream"))
+		return
+	}
+	var updates <-chan core.DeployUpdate
+	unsubscribe := func() {}
+	if s.d.Deploys != nil {
+		updates, unsubscribe = s.d.Deploys.Subscribe(os.OrgID(), id)
+	}
+	defer unsubscribe()
+	if d, err = os.Deployment(ctx, id); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var replay []byte
+	if !d.Status.Terminal() {
+		if replay, err = os.BuildLog(ctx, id); err != nil && !errors.Is(err, core.ErrNotFound) {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	es, err := startSSE(w)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if es.send("status", statusEvent(d.Status, d.Error)) != nil || d.Status.Terminal() {
+		return
+	}
+	if len(replay) > 0 && es.send("build_log", map[string]string{"chunk": string(replay)}) != nil {
+		return
+	}
+	s.pump(ctx, es, updates, func(u core.DeployUpdate) (bool, error) {
+		switch {
+		case u.Status != "":
+			msg := ""
+			if u.Status.Terminal() {
+				// The failure reason is on the row; it is human readable and secret-free.
+				if cur, err := os.Deployment(ctx, id); err == nil {
+					msg = cur.Error
+				}
+			}
+			return u.Status.Terminal(), es.send("status", statusEvent(u.Status, msg))
+		case u.Event != nil:
+			return false, es.send("event", u.Event)
+		case u.BuildLog != nil:
+			return false, es.send("build_log", map[string]string{"chunk": string(u.BuildLog)})
+		}
+		return false, nil
+	})
+}
+
+type statusData struct {
+	Status core.DeployStatus `json:"status"`
+	Error  string            `json:"error,omitempty"`
+}
+
+func statusEvent(st core.DeployStatus, errMsg string) statusData {
+	return statusData{Status: st, Error: errMsg}
+}
+
+// pump forwards channel values to fn with a heartbeat until ctx ends, the channel closes, fn
+// returns done, or a write fails.
+func pump[T any](ctx context.Context, es *eventStream, hb time.Duration, ch <-chan T, fn func(T) (bool, error)) {
+	t := time.NewTicker(hb)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if es.comment("ping") != nil {
+				return
+			}
+		case v, ok := <-ch:
+			if !ok {
+				return
+			}
+			done, err := fn(v)
+			if err != nil || done {
+				return
+			}
+		}
+	}
+}
+
+func (s *server) pump(ctx context.Context, es *eventStream, ch <-chan core.DeployUpdate, fn func(core.DeployUpdate) (bool, error)) {
+	pump(ctx, es, s.heartbeat, ch, fn)
+}

@@ -1,0 +1,112 @@
+package routing
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+)
+
+// edgeInput: a protected preview with a canary split, a sleeping protected preview, a
+// production custom domain with the toolbar only, and another production service that stays
+// a direct Traefik route.
+func edgeInput() Input {
+	web := core.Service{ID: "svc_web", Port: 3000, Public: true, Health: core.HealthCheck{Path: "/healthz"}}
+	api := core.Service{ID: "svc_api", Port: 8080, Public: true}
+	return Input{
+		Now: now,
+		Instances: []core.Instance{
+			inst("i1", "svc_web", "env_pr1", "d1", "10.0.0.1:32001", 90),
+			inst("i2", "svc_web", "env_pr1", "d2", "10.0.0.2:32002", 10),
+			inst("i3", "svc_web", "env_prod", "d3", "10.0.0.3:32003", 100),
+			inst("i4", "svc_api", "env_prod", "d4", "10.0.0.4:32004", 100),
+		},
+		Services: map[string]core.Service{web.ID: web, api.ID: api},
+		Domains: []core.Domain{
+			{ID: "dom_pr1", OrgID: "org1", ServiceID: "svc_web", EnvironmentID: "env_pr1", Hostname: "web-pr-1.acme.preview.example.com", Generated: true},
+			{ID: "dom_pr2", OrgID: "org1", ServiceID: "svc_web", EnvironmentID: "env_pr2", Hostname: "web-pr-2.acme.preview.example.com", Generated: true},
+			{ID: "dom_shop", OrgID: "org1", ServiceID: "svc_web", EnvironmentID: "env_prod", Hostname: "shop.example.org"},
+			{ID: "dom_api", OrgID: "org1", ServiceID: "svc_api", EnvironmentID: "env_prod", Hostname: "api.example.org"},
+		},
+		Sleeping: map[string]bool{"env_pr2": true},
+		Edge: &EdgeInput{
+			PanelURL:   "https://berth.example.com/",
+			PublicKeys: [][]byte{[]byte("0123456789abcdef0123456789abcdef")},
+			Revoked:    []string{"shr_b", "shr_a"},
+			Hosts: map[string]EdgeHost{
+				"dom_pr1":  {Protected: true, Toolbar: true, Deployment: &agentpb.EdgeDeployment{EnvName: "pr-1", EnvKind: "preview", Status: "live"}},
+				"dom_pr2":  {Protected: true, Toolbar: true, Deployment: &agentpb.EdgeDeployment{EnvName: "pr-2", EnvKind: "preview"}},
+				"dom_shop": {Toolbar: true, Deployment: &agentpb.EdgeDeployment{EnvName: "production", EnvKind: "production"}},
+			},
+		},
+	}
+}
+
+func TestRenderEdgeGolden(t *testing.T) {
+	r, err := Render(edgeInput(), Options{PanelHost: "panel.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "edge", r.YAML)
+	// encoding/json, not prototext/protojson: those randomize whitespace on purpose.
+	table, err := json.MarshalIndent(r.Edge, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "edge-table", append(table, '\n'))
+	if strings.Contains(string(r.YAML), "10.0.0.1:32001") {
+		t.Fatal("edge-only backends leaked into the Traefik document")
+	}
+	want := "berth-edge,svc-svc_api-env_prod"
+	if got := strings.Join(r.ExpectServices, ","); got != want {
+		t.Fatalf("expect services = %s, want %s", got, want)
+	}
+}
+
+func TestRenderEdgeVariants(t *testing.T) {
+	in := edgeInput()
+	local, err := Render(in, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := Render(in, Options{PanelBackend: "http://100.64.0.1:7000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.Hash == remote.Hash {
+		t.Fatal("variants with different wake backends hash the same")
+	}
+	wake := func(r *Rendered) string {
+		for _, h := range r.Edge.GetHosts() {
+			if h.GetWake() {
+				return h.GetBackends()[0].GetUrl()
+			}
+		}
+		return ""
+	}
+	if wake(local) != "http://127.0.0.1:7000" || wake(remote) != "http://100.64.0.1:7000" {
+		t.Fatalf("wake backends %q %q", wake(local), wake(remote))
+	}
+	// Changing only metadata changes the hash (so a new version reaches the edges).
+	in2 := edgeInput()
+	in2.Edge.Hosts["dom_pr1"] = EdgeHost{Protected: true, Toolbar: true, Deployment: &agentpb.EdgeDeployment{EnvName: "pr-1", Status: "building"}}
+	r2, err := Render(in2, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.Hash == local.Hash {
+		t.Fatal("edge metadata is not part of the hash")
+	}
+	// Without an edge input nothing changes compared to before.
+	in3 := edgeInput()
+	in3.Edge = nil
+	r3, err := Render(in3, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r3.Edge != nil || strings.Contains(string(r3.YAML), EdgeService) {
+		t.Fatal("edge rendered without an edge input")
+	}
+}

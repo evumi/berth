@@ -1,0 +1,5 @@
+Migrations run in file-name order and are recorded in schema_migrations by file name (without
+.sql). Never rename, renumber or edit a migration once it is on main: a database that applied it
+under the old name runs it again under the new one (0008_preview_protection.sql became
+0009_preview_protection.sql and panels failed with "duplicate column name"; db.go's
+migrationAliases repairs that one). Add a new file with the next free number instead.

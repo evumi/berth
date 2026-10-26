@@ -1,0 +1,183 @@
+import * as React from 'react'
+import { createFileRoute } from '@tanstack/react-router'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ExternalLink, Globe, Lock, Plus, ShieldAlert, Trash2 } from 'lucide-react'
+import { api } from '@/lib/api'
+import { q, qk } from '@/lib/queries'
+import type { Domain } from '@/lib/types'
+import { RE } from '@/lib/form'
+import { useT, errorText } from '@/i18n'
+import { can, toastError, useOrgRole } from '@/components/shell'
+import { useServiceEnv } from '@/components/service-ctx'
+import { CopyButton } from '@/components/common'
+import { ConfirmDialog } from '@/components/confirm'
+import { Badge, Chip } from '@/components/ui/badge'
+import { Button, Spinner } from '@/components/ui/button'
+import { Card, CardHeader } from '@/components/ui/card'
+import { Field, Input } from '@/components/ui/input'
+import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
+
+export const Route = createFileRoute('/o/$org/services/$service/domains')({
+  component: DomainsTab,
+})
+
+function DomainsTab() {
+  const t = useT()
+  const { org, svc, env } = useServiceEnv()
+  const role = useOrgRole(org)
+  const canWrite = can(role, 'member')
+  const qc = useQueryClient()
+  const key = qk.domains(org, svc.id, env.id)
+  const domains = useQuery(q.domains(org, svc.id, env.id))
+  const [host, setHost] = React.useState('')
+  const [deleting, setDeleting] = React.useState<Domain | null>(null)
+  const valid = RE.hostname.test(host.trim())
+
+  const add = useMutation({
+    mutationFn: () => api.addDomain(org, svc.id, { environment_id: env.id, hostname: host.trim().toLowerCase() }),
+    onSuccess: (d) => {
+      toast(t.domains.addOk)
+      qc.setQueryData(key, (old: { items: Domain[]; next: string } | undefined) => (old ? { ...old, items: [...old.items, d] } : old))
+      setHost('')
+      void qc.invalidateQueries({ queryKey: key })
+      // The service list's `url` comes from the domains.
+      void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
+    },
+  })
+  const del = useMutation({
+    mutationFn: (d: Domain) => api.deleteDomain(org, d.id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: key })
+      void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
+    },
+    onError: (e) => toastError(t, e),
+    onSettled: () => setDeleting(null),
+  })
+
+  const items = [...(domains.data?.items ?? [])].sort((a, b) => Number(b.generated) - Number(a.generated))
+
+  return (
+    <div className="flex flex-col gap-6">
+      <Card>
+        <CardHeader className="px-5 pt-5" icon={<Globe />} title={t.domains.title} description={t.domains.subtitle} />
+        {domains.isPending ? (
+          <div className="space-y-3 p-5">
+            <Skeleton className="h-5 w-72 max-w-full" />
+            <Skeleton className="h-5 w-56" />
+          </div>
+        ) : items.length === 0 ? (
+          <div className="px-5 pb-3">
+            <EmptyState icon={Globe} title={t.domains.emptyTitle} body={t.domains.emptyBody} className="py-8" />
+          </div>
+        ) : (
+          <ul className="flex flex-col gap-2 px-5 pb-5 pt-4">
+            {items.map((d) => (
+              <li key={d.id} className="flex flex-col gap-2 rounded-lg border border-border-light bg-fill-weak p-3 sm:flex-row sm:items-center sm:gap-4">
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <CertIcon d={d} />
+                  <div className="min-w-0">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <a
+                        href={`https://${d.hostname}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="truncate rounded-xs font-mono text-base font-medium text-title underline-offset-4 hover:underline"
+                      >
+                        {d.hostname}
+                      </a>
+                      <ExternalLink className="size-3 shrink-0 text-description" />
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <Badge tone={d.cert_status === 'failed' ? 'danger' : d.cert_status === 'issued' ? 'ok' : 'warn'}>
+                        {t.certStatus[d.cert_status]}
+                      </Badge>
+                      <Chip dashed={!d.generated} className="h-5">
+                        {d.generated ? t.domains.generated : t.domains.custom}
+                      </Chip>
+                    </div>
+                    {d.cert_error && <p className="mt-1.5 font-desc text-xs text-danger-fg [overflow-wrap:anywhere]">{d.cert_error}</p>}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1 self-end sm:self-auto">
+                  <CopyButton value={`https://${d.hostname}`} />
+                  {canWrite && !d.generated && (
+                    <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(d)} aria-label={t.common.delete}>
+                      <Trash2 />
+                    </Button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      {canWrite && (
+        <Card>
+          <CardHeader className="px-5 pt-5" icon={<Plus />} title={t.domains.add} description={t.domains.dnsHint} />
+          <form
+            className="flex flex-col gap-2 px-5 pb-5 pt-4 sm:flex-row sm:items-start"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (valid) add.mutate()
+            }}
+          >
+            <Field
+              className="flex-1"
+              error={host.trim() && !valid ? t.wizard.domainInvalid : add.error ? errorText(t, add.error) : undefined}
+            >
+              <Input
+                placeholder={t.wizard.customDomainPlaceholder}
+                value={host}
+                onChange={(e) => {
+                  add.reset()
+                  setHost(e.target.value)
+                }}
+                aria-label={t.domains.hostname}
+                aria-invalid={!!host.trim() && !valid}
+                className="font-mono"
+              />
+            </Field>
+            <Button type="submit" variant="primary" size="lg" disabled={!valid} loading={add.isPending}>
+              <Plus />
+              {t.domains.add}
+            </Button>
+          </form>
+        </Card>
+      )}
+      {!canWrite && <Callout>{t.common.readonlyHint}</Callout>}
+
+      <ConfirmDialog
+        open={!!deleting}
+        onOpenChange={(o) => !o && setDeleting(null)}
+        title={t.common.delete}
+        body={deleting ? t.domains.deleteConfirm(deleting.hostname) : ''}
+        danger
+        confirmLabel={t.common.delete}
+        loading={del.isPending}
+        onConfirm={() => deleting && del.mutate(deleting)}
+      />
+    </div>
+  )
+}
+
+function CertIcon({ d }: { d: Domain }) {
+  const cls = 'grid size-9 shrink-0 place-items-center rounded-[10px] border'
+  if (d.cert_status === 'issued')
+    return (
+      <span className={`${cls} border-success-border bg-success-bg text-success-fg`}>
+        <Lock className="size-3.5" />
+      </span>
+    )
+  if (d.cert_status === 'failed')
+    return (
+      <span className={`${cls} border-danger-border bg-danger-bg text-danger-fg`}>
+        <ShieldAlert className="size-3.5" />
+      </span>
+    )
+  return (
+    <span className={`${cls} border-warning-border bg-warning-bg text-warning-fg`}>
+      <Spinner className="size-3.5" />
+    </span>
+  )
+}

@@ -1,0 +1,667 @@
+package edge
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/evumi/berth/internal/gatetoken"
+)
+
+// Cookies. Over https every Berth cookie has the __Host- prefix (Secure, Path=/, no Domain), so
+// no other hostname can set or overwrite it, and only the prefixed names are read: a plain-named
+// cookie a sibling hostname set with Domain=<parent> is ignored. Plain http (local development
+// without Traefik's TLS) cannot use the prefix and reads the plain names.
+//
+//   - gate:   a member's gate token (TypeGate), bound to the bind cookie.
+//   - share:  a share token (TypeShare) the edge took from a share link.
+//   - bind:   a random browser secret. A gate token carries its hash (in the nonce) and is only
+//     accepted together with it, so a token that leaks (the callback URL, a log) is useless alone.
+//   - gate_state_<id>: one per login flow, so concurrent logins do not clobber each other.
+//   - gate_retry: a failed callback restarts the login once; a second failure shows a page.
+const (
+	CookieSecure = "__Host-berth_gate"
+	CookiePlain  = "berth_gate"
+
+	gateBase   = "berth_gate"
+	shareBase  = "berth_share"
+	bindBase   = "berth_bind"
+	stateBase  = "berth_gate_state_"
+	retryBase  = "berth_gate_retry"
+	hostPrefix = "__Host-"
+
+	// ShareParam carries a share token in a URL.
+	ShareParam = "_berth_share"
+	// UserHeader names the gated visitor (email) for projects that opt in.
+	UserHeader = "X-Berth-User"
+	prefixPath = "/_berth/"
+	stateTTL   = 10 * time.Minute
+	bindTTL    = 30 * 24 * time.Hour
+	retryTTL   = 2 * time.Minute
+	// maxStates bounds the per-flow state cookies of one browser; the oldest go first.
+	maxStates = 4
+)
+
+// The gate token nonce (the state the panel echoes) is fixed-width base64url, inside the
+// panel's ^[A-Za-z0-9_-]{16,64}$: flow id (8 hex of the unix time + 4 random), the flow's state
+// secret, and the hash of the bind cookie.
+const (
+	flowIDLen   = 12
+	stateSecLen = 16
+	bindHashLen = 22
+	nonceLen    = flowIDLen + stateSecLen + bindHashLen
+	bindLen     = 43 // 32 random bytes
+)
+
+type visitor struct {
+	claims *gatetoken.Claims
+}
+
+func cookieName(base string, secure bool) string {
+	if secure {
+		return hostPrefix + base
+	}
+	return base
+}
+
+// cookie returns the value of the scheme's cookie (see the comment on the names).
+func cookie(r *http.Request, base string, secure bool) string {
+	c, err := r.Cookie(cookieName(base, secure))
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+func setCookie(w http.ResponseWriter, base, value string, maxAge int, secure bool) {
+	http.SetCookie(w, &http.Cookie{Name: cookieName(base, secure), Value: value, Path: "/", MaxAge: maxAge, Secure: secure,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode})
+}
+
+func clearCookie(w http.ResponseWriter, base string, secure bool) {
+	setCookie(w, base, "", -1, secure)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	t := s.tab.Load()
+	host := hostOnly(r.Host)
+	e := t.hosts[host]
+	if e == nil {
+		page(w, http.StatusNotFound, "Not found", "未找到", "No application is served at this address.", "此地址没有对应的应用。", "")
+		return
+	}
+	secure := isHTTPS(r)
+	if strings.HasPrefix(r.URL.Path, prefixPath) {
+		s.serveBerth(w, r, t, e, host, secure)
+		return
+	}
+	var v *visitor
+	if e.cfg.GetProtected() {
+		var ok bool
+		if v, ok = s.gate(w, r, t, e, host, secure); !ok {
+			return
+		}
+	}
+	s.proxy(w, r, t, e, v)
+}
+
+// gate admits a visitor with a valid (bound) gate cookie, a share token or a share cookie;
+// otherwise it answers (a redirect to the panel login for browsers, 401 for everything else)
+// and returns false. A member's gate cookie wins over a share link opened in the same browser.
+func (s *Server) gate(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool) (*visitor, bool) {
+	now := s.cfg.Now()
+	rest, shareTok, hasShare := cutParam(r.URL.RawQuery, ShareParam)
+	stripShare := func() {
+		// Keep the token out of the address bar, history and Referer from here on.
+		u := *r.URL
+		u.RawQuery = rest
+		http.Redirect(w, r, relative(&u), http.StatusFound)
+	}
+	if c := s.member(r, t, e, host, secure, now); c != nil {
+		if hasShare && wantsHTML(r) {
+			stripShare()
+			return nil, false
+		}
+		return &visitor{claims: c}, true
+	}
+	if shareTok != "" {
+		if c, err := s.verify(t, e, host, shareTok, now); err == nil && c.Type == gatetoken.TypeShare {
+			if wantsHTML(r) {
+				setCookie(w, shareBase, shareTok, cookieTTL(c, now), secure)
+				stripShare()
+				return nil, false
+			}
+			return &visitor{claims: c}, true
+		}
+	}
+	if tok := cookie(r, shareBase, secure); tok != "" {
+		if c, err := s.verify(t, e, host, tok, now); err == nil && c.Type == gatetoken.TypeShare {
+			return &visitor{claims: c}, true
+		}
+	}
+	if wantsHTML(r) && t.panelURL != "" {
+		u := *r.URL
+		u.RawQuery = rest // an invalid or revoked share token never travels on to the panel
+		s.startLogin(w, r, t, host, relative(&u), secure, now)
+		return nil, false
+	}
+	w.Header().Set("WWW-Authenticate", `Berth realm="preview"`)
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, "authentication required: open this URL in a browser and sign in to Berth, or use a share link", http.StatusUnauthorized)
+	return nil, false
+}
+
+// member verifies the gate cookie: a gate token for this host bound to this browser. (A share
+// token in the gate cookie, as edges before per-type cookies stored it, is still accepted.)
+func (s *Server) member(r *http.Request, t *table, e *hostEntry, host string, secure bool, now time.Time) *gatetoken.Claims {
+	tok := cookie(r, gateBase, secure)
+	if tok == "" {
+		return nil
+	}
+	c, err := s.verify(t, e, host, tok, now)
+	if err != nil {
+		return nil
+	}
+	if c.Type == gatetoken.TypeShare {
+		return c
+	}
+	if !boundTo(c.Nonce, cookie(r, bindBase, secure)) {
+		return nil
+	}
+	return c
+}
+
+// boundTo reports whether a gate token nonce carries the hash of this bind cookie value.
+func boundTo(nonce, bind string) bool {
+	if len(nonce) != nonceLen || len(bind) != bindLen {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(nonce[flowIDLen+stateSecLen:]), []byte(bindHash(bind))) == 1
+}
+
+func bindHash(bind string) string {
+	h := sha256.Sum256([]byte("berth-bind\x00" + bind))
+	return base64.RawURLEncoding.EncodeToString(h[:16])
+}
+
+// startLogin sends a browser to the panel: a state cookie for this flow, the bind cookie (kept
+// when the browser has one), and the nonce the panel puts into the gate token.
+func (s *Server) startLogin(w http.ResponseWriter, r *http.Request, t *table, host, rd string, secure bool, now time.Time) {
+	bind := cookie(r, bindBase, secure)
+	if len(bind) != bindLen || !isB64(bind) {
+		bind = randomB64(32)
+	}
+	setCookie(w, bindBase, bind, int(bindTTL.Seconds()), secure)
+	// Bound the flows: the oldest states go when a browser keeps starting logins it never ends.
+	states := stateIDs(r, secure)
+	for i := 0; i+maxStates-1 < len(states); i++ {
+		clearCookie(w, stateBase+states[i], secure)
+	}
+	id := fmt.Sprintf("%08x", uint32(now.Unix())) + randomB64(3)
+	sec := randomB64(12)
+	setCookie(w, stateBase+id, sec, int(stateTTL.Seconds()), secure)
+	nonce := id + sec + bindHash(bind)
+	w.Header().Set("Cache-Control", "no-store")
+	q := url.Values{"host": {host}, "rd": {rd}, "state": {nonce}}
+	http.Redirect(w, r, t.panelURL+"/gate/authorize?"+q.Encode(), http.StatusFound)
+}
+
+// stateIDs lists the flow ids of the request's state cookies, oldest first (ids start with
+// the hex time).
+func stateIDs(r *http.Request, secure bool) []string {
+	prefix := cookieName(stateBase, secure)
+	var ids []string
+	for _, c := range r.Cookies() {
+		if id, ok := strings.CutPrefix(c.Name, prefix); ok && len(id) == flowIDLen {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// verify checks a token for this host: signature, expiry, the host's org and environment, the
+// hostname for gate tokens, and the revocation list for share tokens.
+func (s *Server) verify(t *table, e *hostEntry, host, tok string, now time.Time) (*gatetoken.Claims, error) {
+	c, err := gatetoken.Verify(tok, t.keys, now)
+	if err != nil {
+		return nil, err
+	}
+	if c.Org != e.cfg.GetOrgId() || c.Env != e.cfg.GetEnvId() {
+		return nil, errWrongScope
+	}
+	switch c.Type {
+	case gatetoken.TypeGate:
+		if !strings.EqualFold(c.Host, host) {
+			return nil, errWrongScope
+		}
+	case gatetoken.TypeShare:
+		if t.revoked[c.JTI] {
+			return nil, errRevoked
+		}
+	}
+	return c, nil
+}
+
+var (
+	errWrongScope = errors.New("token is for another host")
+	errRevoked    = errors.New("share link revoked")
+)
+
+func cookieTTL(c *gatetoken.Claims, now time.Time) int {
+	ttl := c.Exp - now.Unix()
+	if ttl < 1 {
+		ttl = 1
+	}
+	return int(ttl)
+}
+
+func randomB64(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func isB64(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// serveBerth answers /_berth/*: the login callback, logout, toolbar assets and metadata.
+func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	switch r.URL.Path {
+	case "/_berth/callback":
+		s.callback(w, r, t, e, host, secure)
+	case "/_berth/signin-failed":
+		page(w, http.StatusBadRequest, "Sign-in failed", "登录失败",
+			"This sign-in link is invalid or expired, or cookies are blocked for this site. Try again.",
+			"登录链接无效或已过期，或此网站的 Cookie 被阻止，请重试。", gatetoken.SafeRedirect(r.URL.Query().Get("rd")))
+	case "/_berth/logout":
+		s.logout(w, r, secure)
+	case "/_berth/toolbar.js", "/_berth/toolbar.css":
+		s.asset(w, r, strings.TrimPrefix(r.URL.Path, "/_berth/"))
+	case "/_berth/toolbar.json":
+		if e.toolbar == nil {
+			http.NotFound(w, r)
+			return
+		}
+		body := e.toolbarPublic
+		if e.cfg.GetProtected() {
+			if _, ok := s.gate(w, r, t, e, host, secure); !ok {
+				return
+			}
+			body = e.toolbar
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(body)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// logout: GET shows a confirmation (a link or image elsewhere must not sign anyone out), POST
+// from this origin clears the cookies and lands on GET ?done=1.
+func (s *Server) logout(w http.ResponseWriter, r *http.Request, secure bool) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		if r.URL.Query().Get("done") != "" {
+			page(w, http.StatusOK, "Signed out", "已退出预览登录",
+				"You signed out of this preview. Your Berth login is unchanged.", "已退出此预览的登录，Berth 账号的登录不受影响。", "/")
+			return
+		}
+		logoutConfirm(w)
+	case http.MethodPost:
+		if !sameOrigin(r, secure) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "cross-origin sign-out refused", http.StatusForbidden)
+			return
+		}
+		scopes := []bool{false}
+		if secure {
+			scopes = []bool{true, false} // plain leftovers from http go too
+		}
+		for _, sec := range scopes {
+			for _, b := range []string{gateBase, shareBase, bindBase} {
+				if _, err := r.Cookie(cookieName(b, sec)); err == nil {
+					clearCookie(w, b, sec)
+				}
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/_berth/logout?done=1", http.StatusSeeOther)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// sameOrigin: the browser says the request comes from this origin (Sec-Fetch-Site), or its
+// Origin header is this host. Requests with neither are refused.
+func sameOrigin(r *http.Request, secure bool) bool {
+	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" {
+		return sfs == "same-origin"
+	}
+	o := r.Header.Get("Origin")
+	if o == "" || o == "null" {
+		return false
+	}
+	u, err := url.Parse(o)
+	if err != nil {
+		return false
+	}
+	scheme := "http"
+	if secure {
+		scheme = "https"
+	}
+	return u.Scheme == scheme && strings.EqualFold(u.Host, r.Host)
+}
+
+// callback is where /gate/authorize sends the browser with a fresh gate token. The token's
+// nonce must name a login flow this browser started (its state cookie) and this browser's bind
+// cookie, so a token minted for someone else cannot be planted here (login CSRF). A refused
+// callback never renders a page: its URL holds the token. It restarts the login once (another
+// tab's flow, an expired state), then shows the failure on a URL without the token.
+func (s *Server) callback(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	q := r.URL.Query()
+	rd := gatetoken.SafeRedirect(q.Get("rd"))
+	now := s.cfg.Now()
+	tok := q.Get("t")
+	c, err := s.verify(t, e, host, tok, now)
+	if err == nil && c.Type != gatetoken.TypeGate {
+		err = errWrongScope
+	}
+	var id string
+	if err == nil {
+		if len(c.Nonce) != nonceLen {
+			err = errors.New("state mismatch")
+		} else {
+			id = c.Nonce[:flowIDLen]
+			st := cookie(r, stateBase+id, secure)
+			if subtle.ConstantTimeCompare([]byte(st), []byte(c.Nonce[flowIDLen:flowIDLen+stateSecLen])) != 1 ||
+				!boundTo(c.Nonce, cookie(r, bindBase, secure)) {
+				err = errors.New("state mismatch")
+			}
+		}
+	}
+	if err != nil {
+		s.log.Info("edge: gate callback refused", "host", host, "err", err)
+		if id != "" && cookie(r, stateBase+id, secure) != "" {
+			clearCookie(w, stateBase+id, secure)
+		}
+		if cookie(r, retryBase, secure) == "" {
+			setCookie(w, retryBase, "1", int(retryTTL.Seconds()), secure)
+			http.Redirect(w, r, rd, http.StatusFound)
+			return
+		}
+		clearCookie(w, retryBase, secure)
+		http.Redirect(w, r, "/_berth/signin-failed?"+url.Values{"rd": {rd}}.Encode(), http.StatusFound)
+		return
+	}
+	clearCookie(w, stateBase+id, secure)
+	if cookie(r, retryBase, secure) != "" {
+		clearCookie(w, retryBase, secure)
+	}
+	setCookie(w, gateBase, tok, cookieTTL(c, now), secure)
+	http.Redirect(w, r, rd, http.StatusFound)
+}
+
+func relative(u *url.URL) string {
+	p := u.EscapedPath()
+	if p == "" {
+		p = "/"
+	}
+	if u.RawQuery != "" {
+		p += "?" + u.RawQuery
+	}
+	return gatetoken.SafeRedirect(p)
+}
+
+// cutParam removes every name=value pair from a raw query by string surgery, keeping the other
+// pairs byte for byte and in order ('&' and ';' both separate pairs). It returns the first
+// value (unescaped).
+func cutParam(raw, name string) (rest, value string, found bool) {
+	if !strings.Contains(raw, name) && !strings.Contains(raw, "%") {
+		return raw, "", false
+	}
+	var b strings.Builder
+	first := true
+	for i := 0; ; {
+		j := strings.IndexAny(raw[i:], "&;")
+		end := len(raw)
+		if j >= 0 {
+			end = i + j
+		}
+		seg := raw[i:end]
+		k, v, _ := strings.Cut(seg, "=")
+		if ku, err := url.QueryUnescape(k); err == nil && ku == name {
+			if !found {
+				value, _ = url.QueryUnescape(v)
+				found = true
+			}
+		} else {
+			if !first {
+				b.WriteByte(raw[i-1]) // the separator before this pair
+			}
+			b.WriteString(seg)
+			first = false
+		}
+		if j < 0 {
+			break
+		}
+		i = end + 1
+	}
+	if !found {
+		return raw, "", false
+	}
+	return b.String(), value, true
+}
+
+// proxy forwards to the host's backends.
+func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, v *visitor) {
+	if len(e.pool.backends) == 0 {
+		page(w, http.StatusServiceUnavailable, "Unavailable", "暂不可用", "This application has no running instance.", "此应用当前没有运行中的实例。", "")
+		return
+	}
+	inject := e.toolbar != nil && wantsHTML(r) && (r.Method == http.MethodGet)
+	protected := e.cfg.GetProtected()
+	rp := &httputil.ReverseProxy{
+		Transport:     &poolTransport{base: s.tr, now: s.cfg.Now},
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			out := pr.Out
+			out.URL.Scheme, out.URL.Host = "http", "backend"
+			out.Host = pr.In.Host
+			stripBerthHeaders(out.Header)
+			forwarded(pr.In, out)
+			stripGateCookies(out)
+			// From the inbound query: ReverseProxy drops pairs with ';' from the outbound one,
+			// and the app gets its query unchanged except for the share token.
+			out.URL.RawQuery, _, _ = cutParam(pr.In.URL.RawQuery, ShareParam)
+			if v != nil && v.claims.Type == gatetoken.TypeGate && e.cfg.GetForwardUser() && v.claims.Email != "" {
+				out.Header.Set(UserHeader, v.claims.Email)
+			}
+			if inject {
+				// Compressed HTML would have to be decoded to inject; ask for identity instead
+				// (gzip is still decoded when a backend ignores this).
+				out.Header.Set("Accept-Encoding", "identity")
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			if protected {
+				privatize(resp.Header)
+			}
+			if e.toolbar != nil && r.Method == http.MethodGet && isHTML(resp.Header) {
+				addVary(resp.Header, "Accept") // injected or not depends on Accept
+			}
+			if inject {
+				s.injectToolbar(resp)
+			}
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			s.log.Debug("edge: backend error", "host", r.Host, "err", err)
+			page(w, http.StatusBadGateway, "Bad gateway", "网关错误", "The application did not answer.", "应用没有响应。", "")
+		},
+	}
+	ctx := context.WithValue(r.Context(), poolKey{}, e.pool)
+	rp.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// stripBerthHeaders drops client-sent headers that name Berth's: X-Berth-* in any case, and
+// spellings with '_' for '-' (CGI, WSGI and Rack servers map both to HTTP_X_BERTH_*).
+func stripBerthHeaders(h http.Header) {
+	for k := range h {
+		n := strings.ReplaceAll(strings.ToLower(k), "_", "-")
+		if strings.HasPrefix(n, "x-berth-") {
+			delete(h, k) // the map key itself: non-canonical keys (with '_') are not reached by Del
+		}
+	}
+}
+
+// privatize keeps responses behind the gate out of shared caches (a CDN in front of Traefik
+// would otherwise serve them to visitors without a cookie): public and s-maxage go, private is
+// added unless the response is no-store, and the response varies on Cookie.
+func privatize(h http.Header) {
+	var out []string
+	noStore, private := false, false
+	for _, line := range h.Values("Cache-Control") {
+		for _, d := range strings.Split(line, ",") {
+			d = strings.TrimSpace(d)
+			if d == "" {
+				continue
+			}
+			name, _, hasVal := strings.Cut(strings.ToLower(d), "=")
+			switch strings.TrimSpace(name) {
+			case "public", "s-maxage":
+				continue
+			case "private":
+				if hasVal {
+					continue // private="field" lets shared caches keep the rest
+				}
+				private = true
+			case "no-store":
+				noStore = true
+			}
+			out = append(out, d)
+		}
+	}
+	if !noStore && !private {
+		out = append([]string{"private"}, out...)
+	}
+	h.Set("Cache-Control", strings.Join(out, ", "))
+	addVary(h, "Cookie")
+}
+
+func addVary(h http.Header, field string) {
+	for _, line := range h.Values("Vary") {
+		for _, v := range strings.Split(line, ",") {
+			v = strings.TrimSpace(v)
+			if v == "*" || strings.EqualFold(v, field) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", field)
+}
+
+// forwarded restores the X-Forwarded-* headers Traefik set (ReverseProxy.Rewrite removes them
+// from the outbound request); the edge's peer is always the local Traefik.
+func forwarded(in, out *http.Request) {
+	peer, _, _ := net.SplitHostPort(in.RemoteAddr)
+	if v := in.Header.Values("X-Forwarded-For"); len(v) > 0 {
+		out.Header["X-Forwarded-For"] = v
+	} else if peer != "" {
+		out.Header.Set("X-Forwarded-For", peer)
+	}
+	if v := in.Header.Get("X-Forwarded-Proto"); v != "" {
+		out.Header.Set("X-Forwarded-Proto", v)
+	} else {
+		out.Header.Set("X-Forwarded-Proto", "http")
+	}
+	if v := in.Header.Get("X-Forwarded-Host"); v != "" {
+		out.Header.Set("X-Forwarded-Host", v)
+	} else {
+		out.Header.Set("X-Forwarded-Host", in.Host)
+	}
+}
+
+// isBerthCookie: the gate, share, bind, retry and state cookies, plain or __Host-.
+func isBerthCookie(name string) bool {
+	n := strings.TrimPrefix(name, hostPrefix)
+	switch n {
+	case gateBase, shareBase, bindBase, retryBase, "berth_gate_state":
+		return true
+	}
+	return strings.HasPrefix(n, stateBase)
+}
+
+// stripGateCookies removes Berth's cookies from the Cookie header: the app never sees the
+// visitor's token.
+func stripGateCookies(r *http.Request) {
+	vals := r.Header.Values("Cookie")
+	if len(vals) == 0 {
+		return
+	}
+	var keep []string
+	for _, line := range vals {
+		for _, part := range strings.Split(line, ";") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			name, _, _ := strings.Cut(p, "=")
+			if isBerthCookie(strings.TrimSpace(name)) {
+				continue
+			}
+			keep = append(keep, p)
+		}
+	}
+	r.Header.Del("Cookie")
+	if len(keep) > 0 {
+		r.Header.Set("Cookie", strings.Join(keep, "; "))
+	}
+}
+
+func hostOnly(h string) string {
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
+// isHTTPS: Traefik terminates TLS and says so in X-Forwarded-Proto.
+func isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+// wantsHTML: a browser navigation (GET/HEAD accepting text/html), as opposed to fetch/XHR and
+// API clients, which get 401 instead of a login redirect.
+func wantsHTML(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+}

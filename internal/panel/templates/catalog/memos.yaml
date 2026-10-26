@@ -1,0 +1,22 @@
+id: memos
+name: Memos
+icon: memos
+website: https://usememos.com
+description:
+  en: Lightweight note-taking service for quick thoughts, stored in SQLite on a volume.
+  zh: 轻量的随手记笔记服务，数据保存在卷中的 SQLite 里。
+compose: |
+  services:
+    memos:
+      image: neosmemo/memos:0.31.0
+      ports: ["5230"]
+      environment:
+        MEMOS_MODE: prod
+        MEMOS_PORT: "5230"
+      volumes:
+        - memos-data:/var/opt/memos
+      deploy:
+        resources:
+          limits: {cpus: "0.5", memory: 256M}
+  volumes:
+    memos-data: {}

@@ -1,0 +1,51 @@
+# VaultS3 (AGPL-3.0). The S3 API and the dashboard share port 9000, so one routed domain serves
+# both. VAULTS3_DOMAIN stays unset: it only adds virtual-hosted URLs (bucket.<domain>), which need
+# a wildcard domain; path-style works on any Berth domain. VaultS3 uses the env credentials
+# unless they were changed in the dashboard (only then are they saved), so setting a new
+# VAULTS3_SECRET_KEY and redeploying replaces a forgotten secret. Berth's backup agent refuses to dial its own node, so
+# VaultS3 works as the backup target only from databases on other servers.
+id: vaults3
+name: VaultS3
+icon: vaults3
+website: https://github.com/Kodiqa-Solutions/VaultS3
+description:
+  en: Lightweight S3-compatible object storage with a web dashboard at /dashboard/. Point S3 clients at the service URL with path-style addressing. On a server other than your databases' it can also hold Berth's database backups.
+  zh: 轻量的 S3 兼容对象存储，自带网页控制台（/dashboard/）。S3 客户端以服务地址为 endpoint，使用路径风格（path-style）访问。部署在数据库以外的服务器上时，也可以作为 Berth 数据库备份的存储。
+variables:
+  - key: VAULTS3_ACCESS_KEY
+    description:
+      en: Admin access key, the user name for the dashboard and S3 clients.
+      zh: 管理员 Access Key，即控制台和 S3 客户端的用户名。
+    default: vaults3-admin
+  - key: VAULTS3_SECRET_KEY
+    description:
+      en: Admin secret key, the dashboard password. Variables are write-only, so type a value you keep. If you let Berth generate it, set a new value later and redeploy to log in.
+      zh: 管理员 Secret Key，即控制台密码。变量只写不读，请填写你自己保存好的值；若留空自动生成，之后可以给它设一个新值再重新部署来登录。
+    generate: password
+  - key: VAULTS3_DEFAULT_BUCKETS
+    description:
+      en: Buckets to create on start, comma-separated (optional), e.g. uploads,backups.
+      zh: 启动时自动创建的存储桶，逗号分隔（可选），例如 uploads,backups。
+    default: ""
+compose: |
+  services:
+    vaults3:
+      image: eniz1806/vaults3:5.0.3
+      ports: ["9000"]
+      environment:
+        VAULTS3_ACCESS_KEY: ${VAULTS3_ACCESS_KEY}
+        VAULTS3_SECRET_KEY: ${VAULTS3_SECRET_KEY}
+        VAULTS3_DEFAULT_BUCKETS: ${VAULTS3_DEFAULT_BUCKETS}
+      volumes:
+        - vaults3-data:/data
+        - vaults3-meta:/metadata
+      healthcheck:
+        test: ["CMD", "wget", "-qO-", "http://localhost:9000/ready"]
+        start_period: 10s
+      stop_grace_period: 35s
+      deploy:
+        resources:
+          limits: {cpus: "0.5", memory: 512M}
+  volumes:
+    vaults3-data: {}
+    vaults3-meta: {}

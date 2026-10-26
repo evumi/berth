@@ -1,0 +1,471 @@
+package sqlite
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+type systemStore struct{ d *DB }
+
+var _ store.SystemStore = (*systemStore)(nil)
+
+const userCols = `id, email, name, password_hash, created_at`
+
+func scanUser(s scanner) (*core.User, error) {
+	var u core.User
+	var created int64
+	if err := s.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &created); err != nil {
+		return nil, err
+	}
+	u.CreatedAt = fromTS(created)
+	return &u, nil
+}
+
+func (s *systemStore) CreateUser(ctx context.Context, u *core.User) error {
+	if u.ID == "" {
+		u.ID = ids.New(ids.User)
+	}
+	if u.CreatedAt.IsZero() {
+		u.CreatedAt = now()
+	}
+	u.Email = strings.ToLower(strings.TrimSpace(u.Email))
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO users(`+userCols+`) VALUES (?,?,?,?,?)`,
+		u.ID, u.Email, u.Name, u.PasswordHash, ts(u.CreatedAt))
+	return mapErr(err, "user")
+}
+
+func (s *systemStore) UserByID(ctx context.Context, id string) (*core.User, error) {
+	u, err := scanUser(s.d.q.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE id = ?`, id))
+	return u, mapErr(err, "user")
+}
+
+func (s *systemStore) UserByEmail(ctx context.Context, email string) (*core.User, error) {
+	u, err := scanUser(s.d.q.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE email = ?`, strings.TrimSpace(email)))
+	return u, mapErr(err, "user")
+}
+
+func (s *systemStore) CountUsers(ctx context.Context) (int, error) {
+	var n int
+	err := s.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
+	return n, err
+}
+
+func (s *systemStore) CreateSession(ctx context.Context, tokenHash []byte, userID string, expires time.Time) error {
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES (?,?,?,?)`,
+		tokenHash, userID, ts(expires), ts(now()))
+	return mapErr(err, "session")
+}
+
+func (s *systemStore) SessionUser(ctx context.Context, tokenHash []byte, at time.Time) (*core.User, error) {
+	u, err := scanUser(s.d.q.QueryRowContext(ctx, `SELECT u.id, u.email, u.name, u.password_hash, u.created_at
+		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?`, tokenHash, ts(at)))
+	return u, mapErr(err, "session")
+}
+
+func (s *systemStore) DeleteSession(ctx context.Context, tokenHash []byte) error {
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	return mapErr(err, "session")
+}
+
+func (s *systemStore) CreateOrg(ctx context.Context, o *core.Org, ownerID string, key *core.OrgKey) error {
+	if o.ID == "" {
+		o.ID = ids.New(ids.Org)
+	}
+	if o.CreatedAt.IsZero() {
+		o.CreatedAt = now()
+	}
+	if key == nil || len(key.WrappedDEK) == 0 {
+		return fmt.Errorf("org key required: %w", core.ErrInvalid)
+	}
+	return s.d.atomic(ctx, func(t *DB) error {
+		if _, err := t.q.ExecContext(ctx, `INSERT INTO orgs(id, slug, name, created_at, max_services, max_memory_mb, max_cpu_milli, max_previews)
+			VALUES (?,?,?,?,?,?,?,?)`, o.ID, o.Slug, o.Name, ts(o.CreatedAt), o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews); err != nil {
+			return mapErr(err, "org")
+		}
+		if _, err := t.q.ExecContext(ctx, `INSERT INTO memberships(org_id, user_id, role, created_at) VALUES (?,?,?,?)`,
+			o.ID, ownerID, core.RoleOwner, ts(o.CreatedAt)); err != nil {
+			return mapErr(err, "membership")
+		}
+		key.OrgID = o.ID
+		if key.CreatedAt.IsZero() {
+			key.CreatedAt = o.CreatedAt
+		}
+		if _, err := t.q.ExecContext(ctx, `INSERT INTO org_keys(org_id, wrapped_dek, kek_version, created_at) VALUES (?,?,?,?)`,
+			o.ID, key.WrappedDEK, key.KEKVersion, ts(key.CreatedAt)); err != nil {
+			return mapErr(err, "org key")
+		}
+		return nil
+	})
+}
+
+const orgCols = `o.id, o.slug, o.name, o.created_at, o.max_services, o.max_memory_mb, o.max_cpu_milli, o.max_previews, o.terminal_for_members`
+
+func scanOrg(s scanner, extra ...any) (*core.Org, error) {
+	var o core.Org
+	var created int64
+	dest := append([]any{&o.ID, &o.Slug, &o.Name, &created, &o.MaxServices, &o.MaxMemoryMB, &o.MaxCPUMilli, &o.MaxPreviews, &o.TerminalForMembers}, extra...)
+	if err := s.Scan(dest...); err != nil {
+		return nil, err
+	}
+	o.CreatedAt = fromTS(created)
+	return &o, nil
+}
+
+func (s *systemStore) OrgsForUser(ctx context.Context, userID string) ([]core.Org, []core.Membership, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+orgCols+`, m.role, m.created_at FROM memberships m JOIN orgs o ON o.id = m.org_id
+		WHERE m.user_id = ? ORDER BY o.created_at, o.id`, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var orgs []core.Org
+	var ms []core.Membership
+	for rows.Next() {
+		var role string
+		var mcreated int64
+		o, err := scanOrg(rows, &role, &mcreated)
+		if err != nil {
+			return nil, nil, err
+		}
+		orgs = append(orgs, *o)
+		ms = append(ms, core.Membership{OrgID: o.ID, UserID: userID, Role: core.Role(role), CreatedAt: fromTS(mcreated)})
+	}
+	return orgs, ms, rows.Err()
+}
+
+func (s *systemStore) Membership(ctx context.Context, orgID, userID string) (*core.Membership, error) {
+	var m core.Membership
+	var role string
+	var created int64
+	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, user_id, role, created_at FROM memberships WHERE org_id = ? AND user_id = ?`,
+		orgID, userID).Scan(&m.OrgID, &m.UserID, &role, &created)
+	if err != nil {
+		return nil, mapErr(err, "membership")
+	}
+	m.Role, m.CreatedAt = core.Role(role), fromTS(created)
+	return &m, nil
+}
+
+func (s *systemStore) OrgKey(ctx context.Context, orgID string) (*core.OrgKey, error) {
+	var k core.OrgKey
+	var created int64
+	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, wrapped_dek, kek_version, created_at FROM org_keys WHERE org_id = ?`, orgID).
+		Scan(&k.OrgID, &k.WrappedDEK, &k.KEKVersion, &created)
+	if err != nil {
+		return nil, mapErr(err, "org key")
+	}
+	k.CreatedAt = fromTS(created)
+	return &k, nil
+}
+
+// FirstOrgID returns the oldest org: the one created by /setup, whose owners are platform
+// admins. Not part of store.SystemStore (yet); the API reaches it by type assertion.
+func (s *systemStore) FirstOrgID(ctx context.Context) (string, error) {
+	var id string
+	err := s.d.q.QueryRowContext(ctx, `SELECT id FROM orgs ORDER BY created_at, rowid LIMIT 1`).Scan(&id)
+	return id, mapErr(err, "org")
+}
+
+func (s *systemStore) CreateJoinToken(ctx context.Context, t *core.JoinToken) error {
+	if t.ID == "" {
+		t.ID = ids.New(ids.JoinToken)
+	}
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO join_tokens(id, token_hash, ingress, expires_at, used_at, created_by) VALUES (?,?,?,?,?,?)`,
+		t.ID, t.TokenHash, b2i(t.Ingress), ts(t.ExpiresAt), ts(t.UsedAt), t.CreatedBy)
+	return mapErr(err, "join token")
+}
+
+func (s *systemStore) UseJoinToken(ctx context.Context, tokenHash []byte, at time.Time) (*core.JoinToken, error) {
+	var t core.JoinToken
+	var ingress int
+	var exp, used int64
+	err := s.d.q.QueryRowContext(ctx, `UPDATE join_tokens SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ?
+		RETURNING id, token_hash, ingress, expires_at, used_at, created_by`, ts(at), tokenHash, ts(at)).
+		Scan(&t.ID, &t.TokenHash, &ingress, &exp, &used, &t.CreatedBy)
+	if err != nil {
+		return nil, mapErr(err, "join token")
+	}
+	t.Ingress, t.ExpiresAt, t.UsedAt = ingress == 1, fromTS(exp), fromTS(used)
+	return &t, nil
+}
+
+const nodeCols = `id, name, status, ingress, worker, backend_ip, public_ip, mesh_relayed, runsc, version, cpu_milli, memory_mb, cert_serial, last_seen, created_at, warnings,
+	external_allowlist, external_allowlist_error, external_ports, public_address, edge_proxy, edge_port`
+
+func scanNode(s scanner) (*core.Node, error) {
+	var n core.Node
+	var status string
+	var ingress, worker, relayed, runsc, extAllow, edge int
+	var seen, created int64
+	var warnings string
+	if err := s.Scan(&n.ID, &n.Name, &status, &ingress, &worker, &n.BackendIP, &n.PublicIP, &relayed, &runsc, &n.Version,
+		&n.CPUMilli, &n.MemoryMB, &n.CertSerial, &seen, &created, &warnings,
+		&extAllow, &n.ExternalAllowlistError, &n.ExternalPorts, &n.PublicAddress, &edge, &n.EdgePort); err != nil {
+		return nil, err
+	}
+	n.ExternalAllowlist = extAllow == 1
+	n.EdgeProxy = edge == 1
+	n.Warnings = []string{}
+	_ = json.Unmarshal([]byte(warnings), &n.Warnings)
+	n.Status = core.NodeStatus(status)
+	n.Ingress, n.Worker, n.MeshRelayed, n.Runsc = ingress == 1, worker == 1, relayed == 1, runsc == 1
+	n.LastSeen, n.CreatedAt = fromTS(seen), fromTS(created)
+	return &n, nil
+}
+
+func (s *systemStore) UpsertNode(ctx context.Context, n *core.Node) error {
+	if n.ID == "" {
+		n.ID = ids.New(ids.Node)
+	}
+	if n.CreatedAt.IsZero() {
+		n.CreatedAt = now()
+	}
+	warnings := n.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	wj, err := json.Marshal(warnings)
+	if err != nil {
+		return err
+	}
+	_, err = s.d.q.ExecContext(ctx, `INSERT INTO nodes(`+nodeCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET name=excluded.name, status=excluded.status, ingress=excluded.ingress, worker=excluded.worker,
+		backend_ip=excluded.backend_ip, public_ip=excluded.public_ip, mesh_relayed=excluded.mesh_relayed, runsc=excluded.runsc,
+		version=excluded.version, cpu_milli=excluded.cpu_milli, memory_mb=excluded.memory_mb, cert_serial=excluded.cert_serial,
+		last_seen=excluded.last_seen, warnings=excluded.warnings, external_allowlist=excluded.external_allowlist,
+		external_allowlist_error=excluded.external_allowlist_error, external_ports=excluded.external_ports,
+		edge_proxy=excluded.edge_proxy, edge_port=excluded.edge_port`,
+		n.ID, n.Name, n.Status, b2i(n.Ingress), b2i(n.Worker), n.BackendIP, n.PublicIP, b2i(n.MeshRelayed), b2i(n.Runsc), n.Version,
+		n.CPUMilli, n.MemoryMB, n.CertSerial, ts(n.LastSeen), ts(n.CreatedAt), string(wj),
+		b2i(n.ExternalAllowlist), n.ExternalAllowlistError, n.ExternalPorts, n.PublicAddress, b2i(n.EdgeProxy), n.EdgePort)
+	return mapErr(err, "node")
+}
+
+func (s *systemStore) SetNodePublicAddress(ctx context.Context, id, addr string) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET public_address = ? WHERE id = ?`, addr, id)
+	if err != nil {
+		return mapErr(err, "node")
+	}
+	if c, _ := res.RowsAffected(); c == 0 {
+		return fmt.Errorf("node %s: %w", id, core.ErrNotFound)
+	}
+	return nil
+}
+
+func (s *systemStore) UpdateNodeIfSerial(ctx context.Context, n *core.Node, serial string) error {
+	warnings := n.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	wj, err := json.Marshal(warnings)
+	if err != nil {
+		return err
+	}
+	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET name = ?, status = ?, ingress = ?, worker = ?, backend_ip = ?, public_ip = ?,
+		mesh_relayed = ?, runsc = ?, version = ?, cpu_milli = ?, memory_mb = ?, cert_serial = ?, last_seen = ?, warnings = ?,
+		external_allowlist = ?, external_allowlist_error = ?, external_ports = ?, edge_proxy = ?, edge_port = ?
+		WHERE id = ? AND cert_serial = ?`,
+		n.Name, n.Status, b2i(n.Ingress), b2i(n.Worker), n.BackendIP, n.PublicIP, b2i(n.MeshRelayed), b2i(n.Runsc), n.Version,
+		n.CPUMilli, n.MemoryMB, n.CertSerial, ts(n.LastSeen), string(wj),
+		b2i(n.ExternalAllowlist), n.ExternalAllowlistError, n.ExternalPorts, b2i(n.EdgeProxy), n.EdgePort, n.ID, serial)
+	if err != nil {
+		return mapErr(err, "node")
+	}
+	if c, _ := res.RowsAffected(); c == 1 {
+		return nil
+	}
+	if _, err := s.Node(ctx, n.ID); err != nil {
+		return err
+	}
+	return fmt.Errorf("node %s: certificate changed: %w", n.ID, core.ErrConflict)
+}
+
+func (s *systemStore) Node(ctx context.Context, id string) (*core.Node, error) {
+	n, err := scanNode(s.d.q.QueryRowContext(ctx, `SELECT `+nodeCols+` FROM nodes WHERE id = ?`, id))
+	return n, mapErr(err, "node")
+}
+
+func (s *systemStore) ListNodes(ctx context.Context) ([]core.Node, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+nodeCols+` FROM nodes ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Node
+	for rows.Next() {
+		n, err := scanNode(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *n)
+	}
+	return out, rows.Err()
+}
+
+func (s *systemStore) SetNodeStatus(ctx context.Context, id string, status core.NodeStatus, lastSeen time.Time) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET status = ?, last_seen = ? WHERE id = ?`, status, ts(lastSeen), id)
+	return affected(res, err, "node")
+}
+
+func (s *systemStore) UpsertCertificate(ctx context.Context, c *core.Certificate) error {
+	if c.ID == "" {
+		c.ID = ids.New(ids.Certificate)
+	}
+	if c.UpdatedAt.IsZero() {
+		c.UpdatedAt = now()
+	}
+	doms, _ := json.Marshal(c.Domains)
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO certificates(id, domains, cert_pem, key_cipher, key_nonce, not_after, renew_after, updated_at)
+		VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET domains=excluded.domains, cert_pem=excluded.cert_pem,
+		key_cipher=excluded.key_cipher, key_nonce=excluded.key_nonce, not_after=excluded.not_after, renew_after=excluded.renew_after,
+		updated_at=excluded.updated_at`,
+		c.ID, string(doms), c.CertPEM, c.KeyCipher, c.KeyNonce, ts(c.NotAfter), ts(c.RenewAfter), ts(c.UpdatedAt))
+	return mapErr(err, "certificate")
+}
+
+func (s *systemStore) Certificates(ctx context.Context) ([]core.Certificate, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT id, domains, cert_pem, key_cipher, key_nonce, not_after, renew_after, updated_at FROM certificates ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Certificate
+	for rows.Next() {
+		var c core.Certificate
+		var doms string
+		var na, ra, ua int64
+		if err := rows.Scan(&c.ID, &doms, &c.CertPEM, &c.KeyCipher, &c.KeyNonce, &na, &ra, &ua); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(doms), &c.Domains); err != nil {
+			return nil, fmt.Errorf("certificate %s domains: %w", c.ID, err)
+		}
+		c.NotAfter, c.RenewAfter, c.UpdatedAt = fromTS(na), fromTS(ra), fromTS(ua)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *systemStore) PutACMEToken(ctx context.Context, token, keyAuth string, expires time.Time) error {
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO acme_tokens(token, key_auth, expires_at) VALUES (?,?,?)
+		ON CONFLICT(token) DO UPDATE SET key_auth=excluded.key_auth, expires_at=excluded.expires_at`, token, keyAuth, ts(expires))
+	if err != nil {
+		return mapErr(err, "acme token")
+	}
+	_, err = s.d.q.ExecContext(ctx, `DELETE FROM acme_tokens WHERE expires_at <= ?`, ts(now()))
+	return err
+}
+
+func (s *systemStore) ACMEToken(ctx context.Context, token string, at time.Time) (string, error) {
+	var ka string
+	err := s.d.q.QueryRowContext(ctx, `SELECT key_auth FROM acme_tokens WHERE token = ? AND expires_at > ?`, token, ts(at)).Scan(&ka)
+	return ka, mapErr(err, "acme token")
+}
+
+func (s *systemStore) QueuedDeployments(ctx context.Context, limit int) ([][2]string, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, id FROM deployments WHERE status = 'queued' ORDER BY created_at, rowid LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][2]string
+	for rows.Next() {
+		var p [2]string
+		if err := rows.Scan(&p[0], &p[1]); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ActiveDeployments lists deployments the orchestrator was in the middle of, across orgs, so
+// it can recover them after a restart.
+func (s *systemStore) ActiveDeployments(ctx context.Context) ([][2]string, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, id FROM deployments WHERE status IN ('building','starting','healthy','switching') ORDER BY created_at, rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][2]string
+	for rows.Next() {
+		var p [2]string
+		if err := rows.Scan(&p[0], &p[1]); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// DeleteNode removes a node row. Instances keep their node_id for history. Database external
+// access placed on the node is unpinned (its next deployment reserves the port where it lands),
+// and the node's cleanup queue goes with it.
+func (s *systemStore) DeleteNode(ctx context.Context, id string) error {
+	return s.d.atomic(ctx, func(d *DB) error {
+		res, err := d.q.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return fmt.Errorf("node %s: %w", id, core.ErrNotFound)
+		}
+		if _, err := d.q.ExecContext(ctx, `UPDATE database_external_access SET node_id = '' WHERE node_id = ?`, id); err != nil {
+			return err
+		}
+		_, err = d.q.ExecContext(ctx, `DELETE FROM removals WHERE node_id = ?`, id)
+		return err
+	})
+}
+
+func (s *systemStore) AllLiveInstances(ctx context.Context) ([]core.Instance, error) {
+	return queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE state IN ('starting','healthy','draining') ORDER BY created_at, id`)
+}
+
+func (s *systemStore) AllDomains(ctx context.Context) ([]core.Domain, error) {
+	return queryDomains(ctx, s.d.q, `SELECT `+domainCols+` FROM domains ORDER BY hostname`)
+}
+
+func (s *systemStore) PutMetrics(ctx context.Context, points []store.MetricPoint) error {
+	if len(points) == 0 {
+		return nil
+	}
+	return s.d.atomic(ctx, func(t *DB) error {
+		for _, p := range points {
+			if _, err := t.q.ExecContext(ctx, `INSERT INTO metrics(org_id, instance_id, node_id, at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes)
+				VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(instance_id, at) DO UPDATE SET cpu_milli=excluded.cpu_milli, memory_mb=excluded.memory_mb,
+				net_rx_bytes=excluded.net_rx_bytes, net_tx_bytes=excluded.net_tx_bytes`,
+				p.OrgID, p.InstanceID, p.NodeID, ts(p.At), p.CPUMilli, p.MemoryMB, p.NetRxBytes, p.NetTxBytes); err != nil {
+				return mapErr(err, "metrics")
+			}
+		}
+		return nil
+	})
+}
+
+func (s *systemStore) PruneMetrics(ctx context.Context, before time.Time) error {
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM metrics WHERE at < ?`, ts(before))
+	return err
+}
+
+func (s *systemStore) InstallationByGitHubID(ctx context.Context, installationID int64) (*core.GitHubInstallation, error) {
+	var g core.GitHubInstallation
+	var created int64
+	err := s.d.q.QueryRowContext(ctx, `SELECT id, org_id, installation_id, account_login, created_at FROM github_installations WHERE installation_id = ?`,
+		installationID).Scan(&g.ID, &g.OrgID, &g.InstallationID, &g.AccountLogin, &created)
+	if err != nil {
+		return nil, mapErr(err, "installation")
+	}
+	g.CreatedAt = fromTS(created)
+	return &g, nil
+}

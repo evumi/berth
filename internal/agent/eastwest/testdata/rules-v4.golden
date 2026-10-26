@@ -1,0 +1,39 @@
+*filter
+:BERTH-ISOLATION - [0:0]
+:BERTH-ISOLATION-INPUT - [0:0]
+:BERTH-ISO-FWD - [0:0]
+:BERTH-ISO-IN - [0:0]
+:BERTH-EXTERNAL - [0:0]
+:BERTH-EXTERNAL-INPUT - [0:0]
+-A BERTH-ISOLATION -o bth-+ ! -i bth-+ -m conntrack --ctstate NEW -m conntrack ! --ctstate DNAT -j DROP
+-A BERTH-ISOLATION -o br-0123456789ab ! -i br-0123456789ab -m conntrack --ctstate NEW -m conntrack ! --ctstate DNAT -j DROP
+-A BERTH-ISOLATION -i bth-+ -j BERTH-ISO-FWD
+-A BERTH-ISOLATION -i br-0123456789ab -j BERTH-ISO-FWD
+-A BERTH-ISOLATION-INPUT -i bth-+ -j BERTH-ISO-IN
+-A BERTH-ISOLATION-INPUT -i br-0123456789ab -j BERTH-ISO-IN
+-A BERTH-ISO-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A BERTH-ISO-FWD -i br-0123456789ab -s 172.19.0.4/32 -p tcp -m conntrack --ctorigdst 100.64.0.2/32 --ctorigdstport 32100 -j RETURN
+-A BERTH-ISO-FWD -i bth-bbbbbbbbbbb -s 172.20.0.9/32 -p tcp -m conntrack --ctorigdst 100.64.0.2/32 --ctorigdstport 32005 -j RETURN
+-A BERTH-ISO-FWD -i bth-bbbbbbbbbbb -s 172.20.0.9/32 -p tcp -m conntrack --ctorigdst 100.64.0.3/32 --ctorigdstport 32001 -j RETURN
+-A BERTH-ISO-FWD -m conntrack --ctorigdst 100.64.0.0/10 -j DROP
+-A BERTH-ISO-FWD -p udp -m conntrack --ctorigdstport 53 -j RETURN
+-A BERTH-ISO-FWD -p tcp -m conntrack --ctorigdstport 53 -j RETURN
+-A BERTH-ISO-FWD -m conntrack --ctorigdst 10.0.0.5/32 -j DROP
+-A BERTH-ISO-FWD -m conntrack --ctorigdst 100.64.0.1/32 -j DROP
+-A BERTH-ISO-FWD -m conntrack --ctorigdst 172.18.0.1/32 -j DROP
+-A BERTH-ISO-FWD -m conntrack --ctorigdst 169.254.0.0/16 -j DROP
+-A BERTH-ISO-FWD -m conntrack --ctorigdst 168.63.129.16/32 -j DROP
+-A BERTH-ISO-IN -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A BERTH-ISO-IN -d 100.64.0.0/10 -j DROP
+-A BERTH-ISO-IN -p udp --dport 53 -j RETURN
+-A BERTH-ISO-IN -p tcp -m multiport --dports 53,80,443 -j RETURN
+-A BERTH-ISO-IN -j DROP
+-A BERTH-EXTERNAL -s 198.51.100.7/32 -o bth-ccccccccccc -p tcp -m conntrack --ctstate DNAT --ctorigdstport 20001 --ctreplsrcport 5432 -j RETURN
+-A BERTH-EXTERNAL -s 203.0.113.0/24 -o bth-ccccccccccc -p tcp -m conntrack --ctstate DNAT --ctorigdstport 20001 --ctreplsrcport 5432 -j RETURN
+-A BERTH-EXTERNAL -o bth-ccccccccccc -p tcp -m conntrack --ctstate DNAT --ctorigdstport 20001 --ctreplsrcport 5432 -j DROP
+-A BERTH-EXTERNAL -o br-0123456789ab -p tcp -m conntrack --ctstate DNAT --ctorigdstport 25000 --ctreplsrcport 27017 -j DROP
+-A BERTH-EXTERNAL-INPUT -s 198.51.100.7/32 ! -i lo -p tcp --dport 20001 -j RETURN
+-A BERTH-EXTERNAL-INPUT -s 203.0.113.0/24 ! -i lo -p tcp --dport 20001 -j RETURN
+-A BERTH-EXTERNAL-INPUT ! -i lo -p tcp --dport 20001 -j DROP
+-A BERTH-EXTERNAL-INPUT ! -i lo -p tcp --dport 25000 -j DROP
+COMMIT

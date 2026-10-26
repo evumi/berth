@@ -1,0 +1,262 @@
+package templates
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/compose"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// plainBox "encrypts" by copying; enough to check what is stored where.
+type plainBox struct{}
+
+func (plainBox) EncryptVariable(_ context.Context, v *core.Variable, value []byte) error {
+	v.Ciphertext, v.Nonce, v.Last4 = append([]byte(nil), value...), []byte("n"), "last"
+	return nil
+}
+
+func (plainBox) Resolve(ctx context.Context, os store.OrgStore, envID, serviceID string) (map[string]string, []string, error) {
+	vars, err := os.Variables(ctx, envID)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := map[string]string{}
+	for _, v := range vars {
+		if v.ServiceID == "" || v.ServiceID == serviceID {
+			out[v.Key] = string(v.Ciphertext)
+		}
+	}
+	return out, nil, nil
+}
+
+// SealOrgSecret "seals" by copying, tagged with the AAD parts so a mix-up shows.
+func (plainBox) SealOrgSecret(_ context.Context, orgID, purpose, id string, value []byte) ([]byte, []byte, error) {
+	return append([]byte(nil), value...), []byte(orgID + "|" + purpose + "|" + id), nil
+}
+
+func (plainBox) OpenOrgSecret(_ context.Context, orgID, purpose, id string, ct, nonce []byte) ([]byte, error) {
+	if string(nonce) != orgID+"|"+purpose+"|"+id {
+		return nil, errors.New("org secret: wrong org, purpose or id")
+	}
+	return append([]byte(nil), ct...), nil
+}
+
+
+var pinned = regexp.MustCompile(`^[a-z0-9./-]+(:[A-Za-z0-9_.-]+)$`)
+
+// validate is a stand-in for the API's normalizeService (the API tests run the real one).
+func validate(s *core.Service) error {
+	if s.Source.Type == core.SourceImage && (!pinned.MatchString(s.Source.Image) || strings.HasSuffix(s.Source.Image, ":latest")) {
+		return errors.New("image not pinned: " + s.Source.Image)
+	}
+	if s.Port <= 0 {
+		return errors.New("template services must expose a port")
+	}
+	return nil
+}
+
+func setup(t *testing.T) (*memstore.Store, string, *core.Project, *core.Environment, *Installer) {
+	t.Helper()
+	ms := memstore.New()
+	ctx := context.Background()
+	u := &core.User{Email: "a@example.com", Name: "a"}
+	if err := ms.System().CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	o := &core.Org{Slug: "a", Name: "a"}
+	if err := ms.System().CreateOrg(ctx, o, u.ID, &core.OrgKey{}); err != nil {
+		t.Fatal(err)
+	}
+	p := &core.Project{Slug: "p", Name: "p"}
+	env, err := ms.Org(o.ID).CreateProject(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := &Installer{Store: ms, Importer: &compose.Importer{Secrets: plainBox{}, Validate: validate},
+		Databases: &databases.Manager{Store: ms, Secrets: plainBox{}}}
+	return ms, o.ID, p, env, in
+}
+
+func TestCatalog(t *testing.T) {
+	all := All()
+	if len(all) != 9 {
+		t.Fatalf("catalog has %d templates", len(all))
+	}
+	for _, tpl := range all {
+		if tpl.Name == "" || tpl.Description.EN == "" || tpl.Description.ZH == "" || tpl.Icon == "" || len(tpl.Services) == 0 {
+			t.Errorf("%s: incomplete metadata", tpl.ID)
+		}
+		for _, v := range tpl.Variables {
+			if v.Description.EN == "" || v.Description.ZH == "" {
+				t.Errorf("%s: variable %s has no description", tpl.ID, v.Key)
+			}
+		}
+	}
+}
+
+// TestEveryTemplateImports dry-runs and then installs every template.
+func TestEveryTemplateImports(t *testing.T) {
+	ctx := context.Background()
+	for _, tpl := range All() {
+		t.Run(tpl.ID, func(t *testing.T) {
+			ms, org, p, env, in := setup(t)
+			given := map[string]string{}
+			for _, v := range tpl.Variables {
+				if v.Required {
+					given[v.Key] = "https://example.com"
+				}
+			}
+			dry, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, true)
+			if err != nil {
+				t.Fatalf("dry run: %v", err)
+			}
+			if len(dry.Planned) != len(tpl.Services) || len(dry.Services) != 0 {
+				t.Fatalf("dry run planned %d services", len(dry.Planned))
+			}
+			for _, w := range dry.Warnings {
+				t.Logf("warning: %+v", w)
+			}
+			if svcs, _ := ms.Org(org).Services(ctx, p.ID); len(svcs) != 0 {
+				t.Fatal("dry run created services")
+			}
+			res, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, false)
+			if err != nil {
+				t.Fatalf("install: %v", err)
+			}
+			if len(res.Services) != len(tpl.Services) {
+				t.Fatalf("created %d services", len(res.Services))
+			}
+			vars, _ := ms.Org(org).Variables(ctx, env.ID)
+			if tpl.Database != nil {
+				if res.Database == nil || res.Database.ID == "" || !res.Database.Stateful || res.Database.Public {
+					t.Fatalf("database = %+v", res.Database)
+				}
+				links, _ := ms.Org(org).ServiceLinks(ctx, res.Database.ID)
+				if len(links) != len(tpl.Database.LinkTo) {
+					t.Fatalf("links = %d", len(links))
+				}
+				k, _ := databases.Lookup(tpl.Database.Kind)
+				// The app's own connection settings use the same password as the database.
+				var dbPass, url string
+				for _, v := range vars {
+					if v.ServiceID == res.Database.ID && strings.HasSuffix(v.Key, "PASSWORD") && v.Key != "MYSQL_ROOT_PASSWORD" {
+						dbPass = string(v.Ciphertext)
+					}
+					if v.ServiceID == links[0].ServiceID && v.Key == k.URLKey {
+						url = string(v.Ciphertext)
+					}
+				}
+				if len(dbPass) != 32 || !strings.Contains(url, dbPass) || !strings.Contains(url, "@"+res.Database.Slug+":") {
+					t.Fatalf("db password %q, url %q", dbPass, url)
+				}
+				found := false
+				for _, v := range vars {
+					if v.ServiceID == links[0].ServiceID && v.Key != k.URLKey && strings.Contains(string(v.Ciphertext), dbPass) {
+						found = true
+					}
+				}
+				if !found {
+					t.Error("no app variable carries the database password")
+				}
+			}
+			for _, v := range tpl.Variables {
+				if v.Generate == "" {
+					continue
+				}
+				ok := false
+				for _, x := range vars {
+					if x.Key == v.Key || strings.Contains(x.Key, v.Key) || len(x.Ciphertext) >= 24 {
+						ok = true
+					}
+				}
+				if !ok {
+					t.Errorf("generated %s not stored", v.Key)
+				}
+			}
+			// A second install conflicts on names instead of duplicating.
+			if _, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, false); !errors.Is(err, core.ErrInvalid) {
+				t.Fatalf("second install: %v", err)
+			}
+		})
+	}
+}
+
+func TestResolve(t *testing.T) {
+	tpl, ok := Get("ghost")
+	if !ok {
+		t.Fatal("ghost missing")
+	}
+	if _, err := tpl.Resolve(nil); err == nil || !strings.Contains(err.Error(), "SITE_URL is required") {
+		t.Fatalf("required: %v", err)
+	}
+	if _, err := tpl.Resolve(map[string]string{"SITE_URL": "https://x", "NOPE": "1"}); err == nil {
+		t.Fatal("unknown variable accepted")
+	}
+	n8n, _ := Get("n8n")
+	a, err := n8n.Resolve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := n8n.Resolve(nil)
+	if len(a["N8N_ENCRYPTION_KEY"]) != 64 || a["N8N_ENCRYPTION_KEY"] == b["N8N_ENCRYPTION_KEY"] || a["GENERIC_TIMEZONE"] != "UTC" {
+		t.Fatalf("resolved = %v", a)
+	}
+	c, _ := n8n.Resolve(map[string]string{"N8N_ENCRYPTION_KEY": "mine"})
+	if c["N8N_ENCRYPTION_KEY"] != "mine" {
+		t.Fatal("given value must win over generation")
+	}
+	if g := generate("uuid"); !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(g) {
+		t.Fatalf("uuid %s", g)
+	}
+}
+
+// TestVaultS3 pins what makes the object store usable behind Berth: one routed port for the S3
+// API and the dashboard, both data directories on volumes (stateful, never two copies), the
+// readiness probe, enough stop grace for in-flight uploads, and admin credentials stored as
+// variables of the service.
+func TestVaultS3(t *testing.T) {
+	tpl, ok := Get("vaults3")
+	if !ok {
+		t.Fatal("vaults3 missing")
+	}
+	ctx := context.Background()
+	ms, org, p, env, in := setup(t)
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"VAULTS3_DEFAULT_BUCKETS": "uploads"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Services) != 1 || len(res.Warnings) != 0 {
+		t.Fatalf("services %d, warnings %+v", len(res.Services), res.Warnings)
+	}
+	s := res.Services[0]
+	if s.Port != 9000 || !s.Public || !s.Stateful || s.VolumeOverlap || s.Replicas != 1 {
+		t.Fatalf("service = port %d public %v stateful %v overlap %v replicas %d", s.Port, s.Public, s.Stateful, s.VolumeOverlap, s.Replicas)
+	}
+	mounts := map[string]string{}
+	for _, v := range s.Volumes {
+		mounts[v.MountPath] = v.Name
+	}
+	if len(mounts) != 2 || mounts["/data"] == "" || mounts["/metadata"] == "" {
+		t.Fatalf("volumes = %+v", s.Volumes)
+	}
+	if s.Health.Path != "/ready" || s.StopGrace != 35 || s.Resources.MemoryMB != 512 || s.Resources.CPUMilli != 500 {
+		t.Fatalf("health %q, stop grace %d, resources %+v", s.Health.Path, s.StopGrace, s.Resources)
+	}
+	vars, _ := ms.Org(org).Variables(ctx, env.ID)
+	got := map[string]string{}
+	for _, v := range vars {
+		if v.ServiceID == s.ID {
+			got[v.Key] = string(v.Ciphertext)
+		}
+	}
+	if got["VAULTS3_ACCESS_KEY"] != "vaults3-admin" || len(got["VAULTS3_SECRET_KEY"]) != 24 || got["VAULTS3_DEFAULT_BUCKETS"] != "uploads" {
+		t.Fatalf("variables = %v", got)
+	}
+}

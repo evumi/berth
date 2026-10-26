@@ -1,0 +1,124 @@
+package eastwest
+
+import (
+	"errors"
+	"flag"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+var update = flag.Bool("update", false, "rewrite golden files")
+
+func golden(t *testing.T, name string, got []byte) {
+	t.Helper()
+	p := filepath.Join("testdata", name+".golden")
+	if *update {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("%v (run with -update)", err)
+	}
+	if string(want) != string(got) {
+		t.Fatalf("%s mismatch\n--- got ---\n%s\n--- want ---\n%s", name, got, want)
+	}
+}
+
+func env(id string, svcs ...*agentpb.ProxiedService) *agentpb.EnvProxy {
+	return &agentpb.EnvProxy{
+		EnvId: id, Network: "berth-" + id,
+		Labels:   map[string]string{LabelOrg: "org_a", LabelProject: "prj_a", LabelEnv: id},
+		Services: svcs,
+	}
+}
+
+func svc(alias string, port int32, backends ...string) *agentpb.ProxiedService {
+	return &agentpb.ProxiedService{Alias: alias, Port: port, Backends: backends}
+}
+
+func TestPlanSlotsAndConfig(t *testing.T) {
+	req := &agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{
+		env("env_b", svc("db", 5432, "100.64.0.2:32001")),
+		env("env_a",
+			svc("web", 3000, "100.64.0.3:32010", "100.64.0.2:32011", "100.64.0.3:32010"),
+			svc("api", 3000, "100.64.0.4:32020"),
+			svc("db", 5432, "100.64.0.2:32001"),
+			svc("idle", 8080), // no backends: dropped
+		),
+	}}
+	ps, err := Plan(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, p := range ps {
+		names = append(names, p.Name+"="+strings.Join(p.Aliases(), ","))
+	}
+	// api and web share port 3000, so web goes to a second container.
+	want := "berth-envproxy-env_a=api,db berth-envproxy-env_a-1=web berth-envproxy-env_b=db"
+	if got := strings.Join(names, " "); got != want {
+		t.Fatalf("plan = %s, want %s", got, want)
+	}
+	if got := ps[1].Services[0].Backends; len(got) != 2 || got[0].String() != "100.64.0.2:32011" {
+		t.Fatalf("backends not deduplicated and sorted: %v", got)
+	}
+	if ps[0].Labels[LabelOrg] != "org_a" || ps[0].Labels[LabelEnv] != "env_a" {
+		t.Fatalf("labels = %v", ps[0].Labels)
+	}
+	golden(t, "haproxy-env_a", ps[0].Config())
+	golden(t, "haproxy-env_a-1", ps[1].Config())
+	if ps[0].Key(DefaultImage) == ps[1].Key(DefaultImage) {
+		t.Fatal("different alias sets must have different keys")
+	}
+}
+
+func TestPlanRejects(t *testing.T) {
+	cases := map[string]*agentpb.EnvProxy{
+		"env id":            {EnvId: "ENV-1", Network: "berth-ENV-1"},
+		"foreign network":   {EnvId: "env_a", Network: "berth-env_b", Services: []*agentpb.ProxiedService{svc("db", 1, "100.64.0.1:1")}},
+		"alias newline":     env("env_a", svc("db\nlisten x", 5432, "100.64.0.2:1")),
+		"alias upper":       env("env_a", svc("DB", 5432, "100.64.0.2:1")),
+		"port":              env("env_a", svc("db", 0, "100.64.0.2:1")),
+		"port high":         env("env_a", svc("db", 70000, "100.64.0.2:1")),
+		"backend host name": env("env_a", svc("db", 5432, "db.example.com:5432")),
+		"backend no port":   env("env_a", svc("db", 5432, "100.64.0.2")),
+		"backend any":       env("env_a", svc("db", 5432, "0.0.0.0:5432")),
+		"duplicate alias":   env("env_a", svc("db", 5432, "100.64.0.2:1"), svc("db", 5433, "100.64.0.2:2")),
+		"foreign label":     {EnvId: "env_a", Network: "berth-env_a", Labels: map[string]string{"berth.instance": "x"}},
+		"env label":         {EnvId: "env_a", Network: "berth-env_a", Labels: map[string]string{LabelEnv: "env_b"}},
+		"org label value":   {EnvId: "env_a", Network: "berth-env_a", Labels: map[string]string{LabelOrg: "a b"}},
+	}
+	for name, e := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Plan(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{e}})
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("err = %v, want ErrInvalid", err)
+			}
+		})
+	}
+	_, err := Plan(&agentpb.ApplyEnvProxies{Envs: []*agentpb.EnvProxy{env("env_a"), env("env_a")}})
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("duplicate env: %v", err)
+	}
+}
+
+func TestProxyBackends(t *testing.T) {
+	p := Proxy{Services: []Service{
+		{Alias: "a", Port: 1, Backends: []netip.AddrPort{netip.MustParseAddrPort("100.64.0.2:2"), netip.MustParseAddrPort("100.64.0.1:1")}},
+		{Alias: "b", Port: 2, Backends: []netip.AddrPort{netip.MustParseAddrPort("100.64.0.1:1")}},
+	}}
+	got := p.Backends()
+	if len(got) != 2 || got[0].String() != "100.64.0.1:1" || got[1].String() != "100.64.0.2:2" {
+		t.Fatalf("backends = %v", got)
+	}
+}

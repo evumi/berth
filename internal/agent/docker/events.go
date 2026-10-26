@@ -1,0 +1,163 @@
+package docker
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/events"
+	"github.com/moby/moby/client"
+
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// Events forwards lifecycle events of managed containers until ctx ends or the event stream
+// fails (the caller reconnects).
+func (r *Runtime) Events(ctx context.Context, emit func(*agentpb.ContainerEvent)) error {
+	res := r.cli.Events(ctx, client.EventsListOptions{
+		Filters: client.Filters{}.Add("type", string(events.ContainerEventType)).Add("label", LabelInstance),
+	})
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-res.Err:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("docker events: %w", err)
+		case m, ok := <-res.Messages:
+			if !ok {
+				return fmt.Errorf("docker events: stream closed")
+			}
+			if ev := toEvent(m); ev != nil {
+				emit(ev)
+			}
+		}
+	}
+}
+
+func toEvent(m events.Message) *agentpb.ContainerEvent {
+	action := string(m.Action)
+	switch {
+	case strings.HasPrefix(action, string(events.ActionHealthStatus)):
+		action = string(events.ActionHealthStatus)
+	case action == string(events.ActionDie), action == string(events.ActionOOM),
+		action == string(events.ActionStart), action == string(events.ActionStop):
+	default:
+		return nil
+	}
+	inst := m.Actor.Attributes[LabelInstance]
+	if inst == "" {
+		return nil
+	}
+	code, _ := strconv.Atoi(m.Actor.Attributes["exitCode"])
+	at := m.Time
+	if at == 0 {
+		at = time.Now().Unix()
+	}
+	return &agentpb.ContainerEvent{
+		InstanceId:  inst,
+		ContainerId: m.Actor.ID,
+		Action:      action,
+		ExitCode:    int32(code),
+		AtUnix:      at,
+	}
+}
+
+type cpuSample struct {
+	total uint64
+	at    time.Time
+}
+
+// Stats takes one sample of every running managed container. CPU is computed from the delta to
+// the previous call's sample (zero on the first), so no call waits the daemon's 1 s pre-sample.
+func (r *Runtime) Stats(ctx context.Context) ([]*agentpb.ContainerStats, error) {
+	list, err := r.cli.ContainerList(ctx, client.ContainerListOptions{Filters: managedFilter()})
+	if err != nil {
+		return nil, fmt.Errorf("list containers: %w", err)
+	}
+	out := make([]*agentpb.ContainerStats, len(list.Items))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, c := range list.Items {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			out[i] = r.oneStat(ctx, c.ID, c.Labels[LabelInstance])
+		}()
+	}
+	wg.Wait()
+
+	live := map[string]bool{}
+	res := out[:0]
+	for i, s := range out {
+		live[list.Items[i].ID] = true
+		if s != nil {
+			res = append(res, s)
+		}
+	}
+	r.statsMu.Lock()
+	for id := range r.prev {
+		if !live[id] {
+			delete(r.prev, id)
+		}
+	}
+	r.statsMu.Unlock()
+	return res, nil
+}
+
+func (r *Runtime) oneStat(ctx context.Context, id, instance string) *agentpb.ContainerStats {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := r.cli.ContainerStats(ctx, id, client.ContainerStatsOptions{})
+	if err != nil {
+		return nil
+	}
+	defer res.Body.Close()
+	var s container.StatsResponse
+	if err := json.NewDecoder(res.Body).Decode(&s); err != nil {
+		return nil
+	}
+	out := &agentpb.ContainerStats{InstanceId: instance}
+
+	at := s.Read
+	if at.IsZero() {
+		at = time.Now()
+	}
+	cur := cpuSample{total: s.CPUStats.CPUUsage.TotalUsage, at: at}
+	r.statsMu.Lock()
+	prev, ok := r.prev[id]
+	r.prev[id] = cur
+	r.statsMu.Unlock()
+	out.CpuMilli = cpuMilli(prev, cur, ok)
+
+	mem := s.MemoryStats.Usage
+	// match `docker stats`: page cache that can be reclaimed is not "used"
+	if v, ok := s.MemoryStats.Stats["inactive_file"]; ok && v < mem {
+		mem -= v
+	} else if v, ok := s.MemoryStats.Stats["total_inactive_file"]; ok && v < mem {
+		mem -= v
+	}
+	out.MemoryMb = int32(mem >> 20)
+	for _, n := range s.Networks {
+		out.NetRxBytes += int64(n.RxBytes)
+		out.NetTxBytes += int64(n.TxBytes)
+	}
+	return out
+}
+
+func cpuMilli(prev, cur cpuSample, havePrev bool) int32 {
+	if !havePrev || !cur.at.After(prev.at) || cur.total < prev.total {
+		return 0
+	}
+	wall := cur.at.Sub(prev.at).Nanoseconds()
+	return int32(float64(cur.total-prev.total) / float64(wall) * 1000)
+}

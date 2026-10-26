@@ -1,0 +1,434 @@
+// Package secrets owns every encryption key and is the only place variable values are
+// decrypted. Errors never contain plaintext or key material.
+//
+// Key hierarchy: a 32-byte KEK on disk (outside the DB) wraps one AES-256 DEK per org; DEKs
+// encrypt variable values. Certificate private keys are encrypted with the KEK directly.
+package secrets
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// KEKVersion is recorded on wrapped DEKs so a later KEK rotation can find old wraps.
+const KEKVersion = 1
+
+const keySize = 32
+
+// ErrDecrypt is returned when a ciphertext does not authenticate (wrong key, wrong AAD, or
+// tampering). It deliberately carries no detail.
+var ErrDecrypt = errors.New("secrets: decryption failed")
+
+// LoadOrCreateKEK reads the 32-byte key at path, creating it (0600, parent dir 0700) if it does
+// not exist. It refuses a key file readable or writable by group or others.
+func LoadOrCreateKEK(path string) ([]byte, error) {
+	st, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("master key dir: %w", err)
+		}
+		key := make([]byte, keySize)
+		if _, err := rand.Read(key); err != nil {
+			return nil, fmt.Errorf("master key: %w", err)
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("create master key: %w", err)
+		}
+		if _, err := f.Write(key); err != nil {
+			f.Close()
+			os.Remove(path)
+			return nil, fmt.Errorf("write master key: %w", err)
+		}
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("sync master key: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return nil, fmt.Errorf("close master key: %w", err)
+		}
+		return key, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("master key: %w", err)
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("master key %s is not a regular file", path)
+	}
+	if perm := st.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fmt.Errorf("master key %s has permissions %#o; it must not be accessible by group or others (chmod 600)", path, perm)
+	}
+	key, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read master key: %w", err)
+	}
+	if len(key) != keySize {
+		return nil, fmt.Errorf("master key %s has %d bytes, want %d", path, len(key), keySize)
+	}
+	return key, nil
+}
+
+// KeySource looks up an org's wrapped DEK. store.SystemStore satisfies it.
+type KeySource interface {
+	OrgKey(ctx context.Context, orgID string) (*core.OrgKey, error)
+}
+
+// Box holds the KEK and caches unwrapped DEKs. It is safe for concurrent use.
+type Box struct {
+	kek  cipher.AEAD
+	keys KeySource
+
+	mu   sync.Mutex
+	deks map[string]cipher.AEAD
+}
+
+// New builds a Box from a 32-byte KEK. keys may be nil if only cert-key or NewOrgKey
+// operations are needed.
+func New(kek []byte, keys KeySource) (*Box, error) {
+	if len(kek) != keySize {
+		return nil, fmt.Errorf("secrets: KEK must be %d bytes", keySize)
+	}
+	a, err := newAEAD(kek)
+	if err != nil {
+		return nil, err
+	}
+	return &Box{kek: a, keys: keys, deks: map[string]cipher.AEAD{}}, nil
+}
+
+// Open loads or creates the KEK at path and returns a Box.
+func Open(path string, keys KeySource) (*Box, error) {
+	kek, err := LoadOrCreateKEK(path)
+	if err != nil {
+		return nil, err
+	}
+	return New(kek, keys)
+}
+
+func newAEAD(key []byte) (cipher.AEAD, error) {
+	b, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("secrets: cipher: %w", err)
+	}
+	return cipher.NewGCM(b)
+}
+
+// seal returns nonce, ciphertext.
+func seal(a cipher.AEAD, plaintext, aad []byte) ([]byte, []byte, error) {
+	nonce := make([]byte, a.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, nil, fmt.Errorf("secrets: nonce: %w", err)
+	}
+	return nonce, a.Seal(nil, nonce, plaintext, aad), nil
+}
+
+func open(a cipher.AEAD, nonce, ct, aad []byte) ([]byte, error) {
+	if len(nonce) != a.NonceSize() {
+		return nil, ErrDecrypt
+	}
+	pt, err := a.Open(nil, nonce, ct, aad)
+	if err != nil {
+		return nil, ErrDecrypt
+	}
+	return pt, nil
+}
+
+func dekAAD(orgID string) []byte { return []byte("berth-dek|" + orgID) }
+
+// NewOrgKey generates a DEK for orgID and returns it wrapped by the KEK, ready for
+// SystemStore.CreateOrg. The org id is the AAD, so a wrapped key copied to another org fails.
+// The caller must therefore pick the org id before calling.
+func (b *Box) NewOrgKey(orgID string) (*core.OrgKey, error) {
+	if orgID == "" {
+		return nil, fmt.Errorf("secrets: org id required: %w", core.ErrInvalid)
+	}
+	dek := make([]byte, keySize)
+	if _, err := rand.Read(dek); err != nil {
+		return nil, fmt.Errorf("secrets: dek: %w", err)
+	}
+	nonce, ct, err := seal(b.kek, dek, dekAAD(orgID))
+	if err != nil {
+		return nil, err
+	}
+	// Stored as nonce || ciphertext.
+	return &core.OrgKey{OrgID: orgID, WrappedDEK: append(nonce, ct...), KEKVersion: KEKVersion, CreatedAt: time.Now().UTC()}, nil
+}
+
+func (b *Box) dek(ctx context.Context, orgID string) (cipher.AEAD, error) {
+	b.mu.Lock()
+	a, ok := b.deks[orgID]
+	b.mu.Unlock()
+	if ok {
+		return a, nil
+	}
+	if b.keys == nil {
+		return nil, errors.New("secrets: no key source configured")
+	}
+	k, err := b.keys.OrgKey(ctx, orgID)
+	if err != nil {
+		return nil, fmt.Errorf("secrets: org key: %w", err)
+	}
+	ns := b.kek.NonceSize()
+	if k.OrgID != orgID || len(k.WrappedDEK) <= ns {
+		return nil, ErrDecrypt
+	}
+	dek, err := open(b.kek, k.WrappedDEK[:ns], k.WrappedDEK[ns:], dekAAD(orgID))
+	if err != nil {
+		return nil, err
+	}
+	a, err = newAEAD(dek)
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	b.deks[orgID] = a
+	b.mu.Unlock()
+	return a, nil
+}
+
+// VariableAAD binds a ciphertext to its row: org|project|environment|service|key.
+func VariableAAD(v *core.Variable) []byte {
+	return []byte(strings.Join([]string{v.OrgID, v.ProjectID, v.EnvironmentID, v.ServiceID, v.Key}, "|"))
+}
+
+// EncryptVariable sets v.Ciphertext, v.Nonce and v.Last4 from value. v.OrgID, ProjectID,
+// EnvironmentID, ServiceID and Key must already be final: they form the AAD.
+func (b *Box) EncryptVariable(ctx context.Context, v *core.Variable, value []byte) error {
+	if v.OrgID == "" || v.ProjectID == "" || v.EnvironmentID == "" || v.Key == "" {
+		return fmt.Errorf("secrets: variable %s: org, project, environment and key required: %w", v.Key, core.ErrInvalid)
+	}
+	a, err := b.dek(ctx, v.OrgID)
+	if err != nil {
+		return err
+	}
+	nonce, ct, err := seal(a, value, VariableAAD(v))
+	if err != nil {
+		return err
+	}
+	v.Nonce, v.Ciphertext, v.Last4 = nonce, ct, Last4(string(value))
+	return nil
+}
+
+// DecryptVariable returns the plaintext. Keep its use inside this package's Resolve paths and
+// server-side copies; nothing else should need it.
+func (b *Box) DecryptVariable(ctx context.Context, v *core.Variable) ([]byte, error) {
+	a, err := b.dek(ctx, v.OrgID)
+	if err != nil {
+		return nil, err
+	}
+	pt, err := open(a, v.Nonce, v.Ciphertext, VariableAAD(v))
+	if err != nil {
+		return nil, fmt.Errorf("variable %s (%s): %w", v.Key, v.ID, err)
+	}
+	return pt, nil
+}
+
+// SealOrgSecret encrypts an org secret that is not a variable (notification targets, the
+// backup target's secret key) with the org DEK. The AAD is domain-separated from variables,
+// so a ciphertext can never be swapped with a variable row or another (purpose, id).
+func (b *Box) SealOrgSecret(ctx context.Context, orgID, purpose, id string, value []byte) (cipherText, nonce []byte, err error) {
+	if orgID == "" || purpose == "" || id == "" {
+		return nil, nil, fmt.Errorf("secrets: org secret needs org, purpose and id: %w", core.ErrInvalid)
+	}
+	a, err := b.dek(ctx, orgID)
+	if err != nil {
+		return nil, nil, err
+	}
+	nonce, cipherText, err = seal(a, value, orgSecretAAD(orgID, purpose, id))
+	return cipherText, nonce, err
+}
+
+// OpenOrgSecret decrypts what SealOrgSecret produced for the same (org, purpose, id).
+func (b *Box) OpenOrgSecret(ctx context.Context, orgID, purpose, id string, cipherText, nonce []byte) ([]byte, error) {
+	a, err := b.dek(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	pt, err := open(a, nonce, cipherText, orgSecretAAD(orgID, purpose, id))
+	if err != nil {
+		return nil, fmt.Errorf("org secret %s/%s: %w", purpose, id, err)
+	}
+	return pt, nil
+}
+
+func orgSecretAAD(orgID, purpose, id string) []byte {
+	return []byte("berth-org-secret-v1|" + orgID + "|" + purpose + "|" + id)
+}
+
+// Reencrypt moves a variable's value to dst (a row with a different env/service/key) without
+// the plaintext ever leaving this package. dst's identity fields must be final.
+func (b *Box) Reencrypt(ctx context.Context, src, dst *core.Variable) error {
+	pt, err := b.DecryptVariable(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer clear(pt)
+	return b.EncryptVariable(ctx, dst, pt)
+}
+
+// Last4 returns the visible tail of a value: the last 4 characters when it has 20 or more,
+// the last 2 when it has 12 to 19, nothing when shorter, so a hint never reveals a large share
+// of a short secret (clients show "••••" for an empty last4).
+func Last4(value string) string {
+	n := utf8.RuneCountInString(value)
+	var show int
+	switch {
+	case n >= 20:
+		show = 4
+	case n >= 12:
+		show = 2
+	default:
+		return ""
+	}
+	r := []rune(value)
+	return string(r[n-show:])
+}
+
+// Resolve decrypts the variables a service sees at run time: env-wide variables overlaid by the
+// service's own (service wins). redact lists every resolved non-empty value, sorted longest
+// first, for log redaction (the agent adds encodings). This is the only bulk decrypting call.
+func (b *Box) Resolve(ctx context.Context, os store.OrgStore, envID, serviceID string) (env map[string]string, redact []string, err error) {
+	return b.resolve(ctx, os, envID, serviceID, false)
+}
+
+// ResolveBuild is Resolve restricted to build_time variables, for BuildKit secret mounts.
+func (b *Box) ResolveBuild(ctx context.Context, os store.OrgStore, envID, serviceID string) (env map[string]string, redact []string, err error) {
+	return b.resolve(ctx, os, envID, serviceID, true)
+}
+
+func (b *Box) resolve(ctx context.Context, os store.OrgStore, envID, serviceID string, buildOnly bool) (map[string]string, []string, error) {
+	e, err := os.Environment(ctx, envID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if serviceID != "" {
+		svc, err := os.Service(ctx, serviceID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if svc.ProjectID != e.ProjectID {
+			return nil, nil, fmt.Errorf("service %s: %w", serviceID, core.ErrNotFound)
+		}
+	}
+	vars, err := os.Variables(ctx, envID)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Two passes so service-specific values override env-wide ones regardless of order.
+	env := map[string]string{}
+	for pass := 0; pass < 2; pass++ {
+		for i := range vars {
+			v := &vars[i]
+			if buildOnly && !v.BuildTime {
+				continue
+			}
+			if (pass == 0 && v.ServiceID != "") || (pass == 1 && (v.ServiceID == "" || v.ServiceID != serviceID)) {
+				continue
+			}
+			pt, err := b.DecryptVariable(ctx, v)
+			if err != nil {
+				return nil, nil, err
+			}
+			env[v.Key] = string(pt)
+			clear(pt)
+		}
+	}
+	seen := map[string]bool{}
+	redact := make([]string, 0, len(env))
+	for _, val := range env {
+		if val != "" && !seen[val] {
+			seen[val] = true
+			redact = append(redact, val)
+		}
+	}
+	sort.Slice(redact, func(i, j int) bool {
+		if len(redact[i]) != len(redact[j]) {
+			return len(redact[i]) > len(redact[j])
+		}
+		return redact[i] < redact[j]
+	})
+	return env, redact, nil
+}
+
+// RevealDatabaseCredentials is the one narrow exception to write-only variables (AGENTS.md
+// rule 3): it decrypts the credential variables of a database service (the keys the databases
+// package generates for its engine, databases.CredentialKeys) in envID, so a member can connect
+// to the database from outside. Only the service's own variables with those keys are read;
+// every other variable stays write-only. The values are current: a key the user replaced is
+// still the database credential. A service that is not a database is core.ErrInvalid; one
+// outside os's org is core.ErrNotFound. The caller audits the reveal.
+func (b *Box) RevealDatabaseCredentials(ctx context.Context, os store.OrgStore, envID, serviceID string) (map[string]string, error) {
+	svc, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return nil, err
+	}
+	if svc.Source.Type != core.SourceDatabase || !svc.CreatedAsDatabase() {
+		// CreatedAsDatabase: a service whose source was changed into a database (refused by the
+		// API, checked again here) never reveals the variables it had as an app.
+		return nil, fmt.Errorf("service %s is not a database: %w", serviceID, core.ErrInvalid)
+	}
+	e, err := os.Environment(ctx, envID)
+	if err != nil {
+		return nil, err
+	}
+	if e.ProjectID != svc.ProjectID {
+		return nil, fmt.Errorf("environment %s: %w", envID, core.ErrNotFound)
+	}
+	want := map[string]bool{}
+	for _, k := range databases.CredentialKeys(svc.Source.DatabaseKind) {
+		want[k] = true
+	}
+	vars, err := os.Variables(ctx, envID)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for i := range vars {
+		v := &vars[i]
+		if v.ServiceID != svc.ID || !want[v.Key] {
+			continue
+		}
+		pt, err := b.DecryptVariable(ctx, v)
+		if err != nil {
+			return nil, err
+		}
+		out[v.Key] = string(pt)
+		clear(pt)
+	}
+	return out, nil
+}
+
+func certAAD(certID string) []byte { return []byte("berth-cert|" + certID) }
+
+// SealCertKey encrypts a certificate private key with the KEK, bound to the certificate id.
+func (b *Box) SealCertKey(certID string, keyPEM []byte) (cipherText, nonce []byte, err error) {
+	if certID == "" {
+		return nil, nil, fmt.Errorf("secrets: certificate id required: %w", core.ErrInvalid)
+	}
+	nonce, cipherText, err = seal(b.kek, keyPEM, certAAD(certID))
+	return cipherText, nonce, err
+}
+
+// OpenCertKey decrypts a key sealed by SealCertKey.
+func (b *Box) OpenCertKey(certID string, cipherText, nonce []byte) ([]byte, error) {
+	pt, err := open(b.kek, nonce, cipherText, certAAD(certID))
+	if err != nil {
+		return nil, fmt.Errorf("certificate %s key: %w", certID, err)
+	}
+	return pt, nil
+}

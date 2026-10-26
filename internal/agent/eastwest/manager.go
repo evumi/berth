@@ -1,0 +1,562 @@
+package eastwest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+
+	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// Docker is what the manager needs from the container engine (dockerAPI in production).
+type Docker interface {
+	ImagePresent(ctx context.Context, image string) (bool, error)
+	PullImage(ctx context.Context, image string) error
+	// Networks lists bridge networks named berth-*.
+	Networks(ctx context.Context) ([]NetInfo, error)
+	// ListProxies lists containers labelled berth.system=envproxy, running or not.
+	ListProxies(ctx context.Context) ([]ProxyContainer, error)
+	// CreateProxy creates the container, copies cfg in and starts it; it returns the id.
+	CreateProxy(ctx context.Context, spec ProxySpec) (string, error)
+	// CopyConfig replaces the config file of a proxy container (running or not).
+	CopyConfig(ctx context.Context, id string, cfg []byte) error
+	// Reload makes a running HAProxy load its config again (SIGUSR2 to the master; existing
+	// connections stay on the old workers until they close).
+	Reload(ctx context.Context, id string) error
+	Start(ctx context.Context, id string) error
+	Rename(ctx context.Context, id, name string) error
+	Remove(ctx context.Context, id string) error
+}
+
+// NetInfo is one berth-* bridge network.
+type NetInfo struct {
+	Name   string
+	Bridge string // Linux interface
+	IPv6   bool
+	// Gateways of an environment network, where the agent serves project config (empty for
+	// other berth-* networks, e.g. buildkitd's).
+	Gateways []netip.Addr
+}
+
+// ProxyContainer is an existing proxy container.
+type ProxyContainer struct {
+	ID      string
+	Name    string
+	Labels  map[string]string
+	Running bool
+	IPs     map[string]netip.Addr // network name -> IPv4 address
+}
+
+// ProxySpec is a proxy container to create.
+type ProxySpec struct {
+	Name    string
+	Image   string
+	Network string
+	Aliases []string
+	Labels  map[string]string
+	Config  []byte
+}
+
+// Config wires a Manager.
+type Config struct {
+	Docker Docker
+	// Isolator programs iptables; nil disables isolation (IsolationOff says why).
+	Isolator     *Isolator
+	IsolationOff string
+	// StateFile keeps the last applied request so a restarted agent restores proxies and their
+	// allowlist before the panel pushes again.
+	StateFile string
+	Image     string // default DefaultImage
+	// HostAddrs lists this host's own addresses (default: every interface address).
+	HostAddrs  func() ([]netip.Addr, error)
+	MeshRanges []netip.Prefix // default DefaultMeshRanges
+	// BackendRanges are dropped for user containers (LAN backend addresses of off-mesh nodes).
+	BackendRanges []netip.Prefix
+	// Partial, when set, is why the rules are incomplete (e.g. the backend range is unknown):
+	// the node then reports isolation as not enforced, with this reason, even after an apply.
+	Partial string
+	// ExtraLabels go on every proxy container (tests: berth.test=1).
+	ExtraLabels map[string]string
+	// External lists containers with database external ports (DockerAPI); nil: none.
+	External ExternalSource
+	// ExternalStateFile keeps allowlists set by SetExternalAllowlist across restarts.
+	ExternalStateFile string
+	// ExternalOff is why external port allowlists are not enforced without an Isolator
+	// (default IsolationOff).
+	ExternalOff string
+	// ConfigPort is the agent's config listener port (internal/agent/configsrv): a container may
+	// open TCP connections to its own bridge's gateway on it and on nothing else of the host.
+	// 0: no exception.
+	ConfigPort int
+	Log        *slog.Logger
+}
+
+// Manager applies ApplyEnvProxies and keeps proxies and isolation rules in place. It is safe
+// for concurrent use; applies are serialized.
+type Manager struct {
+	cfg Config
+
+	mu      sync.Mutex
+	version string
+	req     *agentpb.ApplyEnvProxies
+	written map[string]string // container id -> config hash last copied in
+
+	isoMu  sync.Mutex
+	isoOK  bool
+	isoErr string
+	// database external access (external.go); extOK and friends under isoMu, the rest under mu
+	extOK       bool
+	extErr      string
+	extCount    int
+	extOverride map[string][]docker.ExternalSpec
+	extPending  map[string]pendingExternal
+}
+
+// New builds a Manager. Call Init before serving.
+func New(cfg Config) *Manager {
+	if cfg.Image == "" {
+		cfg.Image = DefaultImage
+	}
+	if cfg.HostAddrs == nil {
+		cfg.HostAddrs = interfaceAddrs
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	m := &Manager{cfg: cfg, written: map[string]string{}, req: &agentpb.ApplyEnvProxies{}}
+	if cfg.Isolator == nil {
+		m.isoErr = cfg.IsolationOff
+		if m.isoErr == "" {
+			m.isoErr = "isolation is not configured"
+		}
+		m.extErr = cfg.ExternalOff
+		if m.extErr == "" {
+			m.extErr = m.isoErr
+		}
+	}
+	m.loadExternalState()
+	return m
+}
+
+// ErrStale is returned (as a warning) for a version older than the applied one.
+var ErrStale = errors.New("stale env proxy version ignored")
+
+// Isolation reports whether the isolation rules are in place, and why not.
+func (m *Manager) Isolation() (bool, string) {
+	m.isoMu.Lock()
+	defer m.isoMu.Unlock()
+	return m.isoOK, m.isoErr
+}
+
+type stateFile struct {
+	Version string          `json:"version"`
+	Request json.RawMessage `json:"request"`
+}
+
+// Init restores the last applied set (if any) and programs the isolation rules. Errors are
+// logged, not returned: a node without proxies or isolation still runs user containers.
+func (m *Manager) Init(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cfg.StateFile != "" {
+		if b, err := os.ReadFile(m.cfg.StateFile); err == nil {
+			var st stateFile
+			req := &agentpb.ApplyEnvProxies{}
+			if json.Unmarshal(b, &st) == nil && protojson.Unmarshal(st.Request, req) == nil {
+				m.version, m.req = st.Version, req
+			} else {
+				m.cfg.Log.Warn("ignoring an unreadable env proxy state file", "file", m.cfg.StateFile)
+			}
+		}
+	}
+	if err := m.reconcileLocked(ctx); err != nil {
+		m.cfg.Log.Warn("env proxies at start", "err", err)
+	}
+}
+
+// Apply replaces the proxy set. A stale version returns the applied version and a warning.
+// ok=false (err) means at least one proxy could not be brought in line; the panel retries.
+func (m *Manager) Apply(ctx context.Context, req *agentpb.ApplyEnvProxies) (*agentpb.EnvProxiesResult, string, error) {
+	if req.GetVersion() == "" {
+		return nil, "", errors.New("env proxy version is required")
+	}
+	if _, err := Plan(req); err != nil {
+		return nil, "", err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.version != "" && versionLess(req.GetVersion(), m.version) {
+		ok, why := m.Isolation()
+		return &agentpb.EnvProxiesResult{Version: m.version, Isolation: ok, IsolationError: why},
+			fmt.Sprintf("%v: %s < applied %s", ErrStale, req.GetVersion(), m.version), nil
+	}
+	m.version, m.req = req.GetVersion(), req
+	if err := m.saveLocked(); err != nil {
+		return nil, "", err
+	}
+	err := m.reconcileLocked(ctx)
+	ok, why := m.Isolation()
+	res := &agentpb.EnvProxiesResult{Version: req.GetVersion(), Isolation: ok, IsolationError: why}
+	if err != nil {
+		return res, "", err
+	}
+	return res, "", nil
+}
+
+// Run re-reconciles every interval: a proxy removed by hand or a Docker restart (new container
+// addresses, flushed DOCKER-USER) is repaired without waiting for the panel.
+func (m *Manager) Run(ctx context.Context, every time.Duration) {
+	if every <= 0 {
+		every = 30 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		m.mu.Lock()
+		err := m.reconcileLocked(ctx)
+		m.mu.Unlock()
+		if err != nil && ctx.Err() == nil {
+			m.cfg.Log.Warn("env proxies", "err", err)
+		}
+	}
+}
+
+// Refresh reconciles now, e.g. right after a new berth-* network appeared (a buildkitd
+// network), so the isolation rules do not wait for the next tick.
+func (m *Manager) Refresh(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reconcileLocked(ctx)
+}
+
+func (m *Manager) saveLocked() error {
+	if m.cfg.StateFile == "" {
+		return nil
+	}
+	reqJSON, err := protojson.Marshal(m.req)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(stateFile{Version: m.version, Request: reqJSON})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(m.cfg.StateFile), 0o700); err != nil {
+		return err
+	}
+	tmp := m.cfg.StateFile + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.cfg.StateFile)
+}
+
+// replacedSuffix marks a proxy that is being replaced by a container with other aliases: the
+// old one keeps answering until the new one runs.
+const replacedSuffix = "-replaced"
+
+func (m *Manager) reconcileLocked(ctx context.Context) error {
+	plan, err := Plan(m.req)
+	if err != nil {
+		return err // validated on Apply; only a hand-edited state file gets here
+	}
+	nets, err := m.cfg.Docker.Networks(ctx)
+	if err != nil {
+		m.setIsolation(false, "list networks: "+err.Error())
+		return err
+	}
+	netByName := map[string]NetInfo{}
+	for _, n := range nets {
+		netByName[n.Name] = n
+	}
+	var errs []error
+	started, err := m.containersLocked(ctx, plan, netByName)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if err := m.isolateLocked(ctx, plan, nets); err != nil {
+		errs = append(errs, err)
+	} else if m.cfg.Isolator != nil {
+		// A proxy's address is known only once it runs, so its allowlist entry comes after
+		// its first health checks, which the rules dropped: reload it so its backends start
+		// fresh instead of waiting out the checks' rise time.
+		for _, id := range started {
+			if err := m.cfg.Docker.Reload(ctx, id); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// containersLocked brings the proxy containers in line with plan and returns the ids of the
+// containers it started.
+func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, nets map[string]NetInfo) ([]string, error) {
+	existing, err := m.cfg.Docker.ListProxies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var started []string
+	byName := map[string]ProxyContainer{}
+	for _, c := range existing {
+		byName[c.Name] = c
+	}
+	want := map[string]bool{}
+	var errs []error
+	pulled := false
+	for _, p := range plan {
+		want[p.Name] = true
+		cfg := p.Config()
+		hash := ConfigHash(cfg)
+		key := p.Key(m.cfg.Image)
+		c, have := byName[p.Name]
+		if have && c.Labels[LabelKey] == key {
+			if !c.Running {
+				if err := m.cfg.Docker.CopyConfig(ctx, c.ID, cfg); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", p.Name, err))
+					continue
+				}
+				if err := m.cfg.Docker.Start(ctx, c.ID); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", p.Name, err))
+					continue
+				}
+				started = append(started, c.ID)
+				m.written[c.ID] = hash
+				continue
+			}
+			if m.written[c.ID] != hash {
+				err := m.cfg.Docker.CopyConfig(ctx, c.ID, cfg)
+				if err == nil {
+					err = m.cfg.Docker.Reload(ctx, c.ID)
+				}
+				if err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", p.Name, err))
+					continue
+				}
+				m.written[c.ID] = hash
+			}
+			continue
+		}
+		if _, ok := nets[p.Network]; !ok {
+			errs = append(errs, fmt.Errorf("%s: network %s does not exist on this node", p.Name, p.Network))
+			continue
+		}
+		if !pulled {
+			if err := m.ensureImage(ctx); err != nil {
+				return started, errors.Join(append(errs, err)...)
+			}
+			pulled = true
+		}
+		if have {
+			// Aliases or image changed: start the new container before the old one goes.
+			if old, ok := byName[p.Name+replacedSuffix]; ok {
+				_ = m.cfg.Docker.Remove(ctx, old.ID)
+				delete(byName, old.Name)
+			}
+			if err := m.cfg.Docker.Rename(ctx, c.ID, p.Name+replacedSuffix); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", p.Name, err))
+				continue
+			}
+			byName[p.Name+replacedSuffix] = c
+		}
+		labels := map[string]string{}
+		for k, v := range m.cfg.ExtraLabels {
+			labels[k] = v
+		}
+		for k, v := range p.Labels {
+			labels[k] = v
+		}
+		labels[LabelSystem] = SystemProxy
+		labels[LabelSlot] = strconv.Itoa(p.Slot)
+		labels[LabelAliases] = strings.Join(p.Aliases(), ",")
+		labels[LabelKey] = key
+		id, err := m.cfg.Docker.CreateProxy(ctx, ProxySpec{
+			Name: p.Name, Image: m.cfg.Image, Network: p.Network, Aliases: p.Aliases(), Labels: labels, Config: cfg,
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", p.Name, err))
+			if have && m.cfg.Docker.Rename(ctx, c.ID, p.Name) == nil {
+				delete(byName, p.Name+replacedSuffix) // keep serving with the old aliases
+			}
+			continue
+		}
+		m.written[id] = hash
+		started = append(started, id)
+		m.cfg.Log.Info("env proxy started", "name", p.Name, "aliases", strings.Join(p.Aliases(), ","))
+	}
+	names := make([]string, 0, len(byName))
+	for n := range byName {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if want[n] {
+			continue
+		}
+		c := byName[n]
+		if err := m.cfg.Docker.Remove(ctx, c.ID); err != nil {
+			errs = append(errs, fmt.Errorf("remove %s: %w", n, err))
+			continue
+		}
+		delete(m.written, c.ID)
+		if !strings.HasSuffix(n, replacedSuffix) {
+			m.cfg.Log.Info("env proxy removed", "name", n)
+		}
+	}
+	return started, errors.Join(errs...)
+}
+
+func (m *Manager) ensureImage(ctx context.Context) error {
+	ok, err := m.cfg.Docker.ImagePresent(ctx, m.cfg.Image)
+	if err != nil {
+		return err
+	}
+	if ok {
+		return nil
+	}
+	if err := m.cfg.Docker.PullImage(ctx, m.cfg.Image); err != nil {
+		return fmt.Errorf("pull env proxy image: %w", err)
+	}
+	return nil
+}
+
+// isolateLocked rewrites the iptables chains from the current proxies (their addresses are
+// read back from Docker, so a restarted proxy with a new address keeps working).
+func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInfo) error {
+	if m.cfg.Isolator == nil {
+		n := 0
+		if rules, err := m.externalRulesLocked(ctx, netsByName(nets)); err == nil {
+			n = len(rules)
+		}
+		m.setExternal(false, m.extErr, n)
+		return nil
+	}
+	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort}
+	netByName := map[string]NetInfo{}
+	ipv6 := false
+	for _, n := range nets {
+		netByName[n.Name] = n
+		in.Bridges = append(in.Bridges, n.Bridge)
+		ipv6 = ipv6 || n.IPv6
+		for _, g := range n.Gateways {
+			in.ConfigGateways = append(in.ConfigGateways, BridgeAddr{Bridge: n.Bridge, Addr: g})
+		}
+	}
+	hosts, err := m.cfg.HostAddrs()
+	if err != nil {
+		m.setIsolation(false, "list host addresses: "+err.Error())
+		return err
+	}
+	in.HostAddrs = hosts
+	ext, err := m.externalRulesLocked(ctx, netByName)
+	if err != nil {
+		m.setExternal(false, err.Error(), m.extCountLocked())
+		return err
+	}
+	in.External = ext
+	cs, err := m.cfg.Docker.ListProxies(ctx)
+	if err != nil {
+		m.setIsolation(false, "list proxies: "+err.Error())
+		return err
+	}
+	byName := map[string]ProxyContainer{}
+	for _, c := range cs {
+		byName[c.Name] = c
+	}
+	for _, p := range plan {
+		c, ok := byName[p.Name]
+		n, nok := netByName[p.Network]
+		if !ok || !nok {
+			continue
+		}
+		ip := c.IPs[p.Network]
+		if !ip.IsValid() {
+			continue
+		}
+		in.Proxies = append(in.Proxies, ProxyRule{Bridge: n.Bridge, IP: ip, Backends: p.Backends()})
+	}
+	v6err, err := m.cfg.Isolator.Apply(ctx, in)
+	if err != nil {
+		m.setIsolation(false, err.Error())
+		m.setExternal(false, err.Error(), len(ext))
+		return fmt.Errorf("isolation rules: %w", err)
+	}
+	// Docker publishes external ports on :: too, so a failed IPv6 document leaves them open
+	// to IPv6 clients whenever the host has a reachable IPv6 address.
+	if v6err != nil && hasGlobalIPv6(hosts) {
+		m.setExternal(false, "IPv6 rules: "+v6err.Error(), len(ext))
+	} else {
+		m.setExternal(true, "", len(ext))
+	}
+	if v6err != nil && ipv6 {
+		m.setIsolation(false, "IPv6 rules: "+v6err.Error())
+		return fmt.Errorf("isolation rules (IPv6): %w", v6err)
+	}
+	if m.cfg.Partial != "" {
+		m.setIsolation(false, "partial: "+m.cfg.Partial)
+		return nil
+	}
+	m.setIsolation(true, "")
+	return nil
+}
+
+func netsByName(nets []NetInfo) map[string]NetInfo {
+	out := make(map[string]NetInfo, len(nets))
+	for _, n := range nets {
+		out[n.Name] = n
+	}
+	return out
+}
+
+func (m *Manager) setIsolation(ok bool, why string) {
+	m.isoMu.Lock()
+	changed := m.isoOK != ok || m.isoErr != why
+	m.isoOK, m.isoErr = ok, why
+	m.isoMu.Unlock()
+	if changed && !ok {
+		m.cfg.Log.Warn("container network isolation is NOT enforced", "reason", why)
+	}
+}
+
+// versionLess compares the panel's fixed-width versions; plain string order otherwise.
+func versionLess(a, b string) bool {
+	ai, aerr := strconv.ParseUint(a, 10, 64)
+	bi, berr := strconv.ParseUint(b, 10, 64)
+	if aerr == nil && berr == nil {
+		return ai < bi
+	}
+	return a < b
+}
+
+func interfaceAddrs() ([]netip.Addr, error) {
+	as, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, a := range as {
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			out = append(out, p.Addr())
+		}
+	}
+	return out, nil
+}

@@ -1,0 +1,721 @@
+package routing
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// ErrUnconfirmed means every node accepted the routes but at least one could not see them in
+// Traefik's API in time (the agent waits 15 s). The config file is written and Traefik usually
+// catches up; callers decide whether that blocks them.
+var ErrUnconfirmed = errors.New("Traefik has not confirmed the new routes yet")
+
+// Sender delivers one command to a node's agent and waits for its result.
+type Sender interface {
+	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
+}
+
+// IngressLister lists online ingress nodes (the scheduler).
+type IngressLister interface {
+	IngressNodes(ctx context.Context) ([]core.Node, error)
+}
+
+// CertKeys decrypts certificate private keys stored encrypted with the master key
+// (*secrets.Box satisfies it).
+type CertKeys interface {
+	OpenCertKey(certID string, cipherText, nonce []byte) ([]byte, error)
+}
+
+// Refresher renders the route table and pushes it to ingress agents. It implements
+// core.RouteRefresher. Rendering is serialized (r.mu); pushes run outside the lock with one
+// queue per node, so versions reach each agent in order and a slow node holds up no one else.
+type Refresher struct {
+	store   store.Store
+	sender  Sender
+	ingress IngressLister
+	keys    CertKeys
+	opts    Options
+	log     *slog.Logger
+	timeout time.Duration
+
+	mu       sync.Mutex // guards everything below; never held across an agent call
+	lastHash string
+	lastVer  string
+	seq      int64 // last version sequence handed out; persisted in opts.SeqFile
+	seqErr   bool  // warned once about an unwritable SeqFile
+	now      func() time.Time
+	// isControl tells the control node (the panel host) from other ingress nodes; nil: every
+	// node is the control node (single node).
+	isControl func(core.Node) bool
+	warned    map[string]bool // remote ingress nodes warned about a loopback-only panel
+	edge      EdgeSource      // preview protection and toolbar; nil: no edge routes
+	nodes     map[string]*nodeState
+}
+
+// NewRefresher wires a Refresher. timeout bounds one push to one node (default 60 s; the agent
+// waits for Traefik to load the config before it confirms).
+func NewRefresher(st store.Store, sender Sender, ingress IngressLister, keys CertKeys, opts Options, log *slog.Logger) *Refresher {
+	if log == nil {
+		log = slog.Default()
+	}
+	r := &Refresher{store: st, sender: sender, ingress: ingress, keys: keys, opts: opts, log: log, timeout: 60 * time.Second, now: time.Now,
+		warned: map[string]bool{}, nodes: map[string]*nodeState{}}
+	r.seq = r.loadSeq()
+	return r
+}
+
+// loadSeq reads the persisted sequence. Without one (first start, or an older panel that used
+// wall-clock versions) it starts at the current time in milliseconds, which is past those.
+func (r *Refresher) loadSeq() int64 {
+	if r.opts.SeqFile != "" {
+		if b, err := os.ReadFile(r.opts.SeqFile); err == nil {
+			if n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return time.Now().UnixMilli()
+}
+
+func (r *Refresher) saveSeq() {
+	if r.opts.SeqFile == "" {
+		return
+	}
+	tmp := r.opts.SeqFile + ".tmp"
+	err := os.WriteFile(tmp, []byte(strconv.FormatInt(r.seq, 10)+"\n"), 0o600)
+	if err == nil {
+		err = os.Rename(tmp, r.opts.SeqFile)
+	}
+	if err != nil && !r.seqErr {
+		r.seqErr = true
+		r.log.Warn("could not persist the route version sequence", "file", r.opts.SeqFile, "err", err)
+	}
+}
+
+// SetControl installs the control node test (multi-ingress). Call before the first push.
+func (r *Refresher) SetControl(f func(core.Node) bool) {
+	r.mu.Lock()
+	r.isControl = f
+	r.mu.Unlock()
+}
+
+var _ core.RouteRefresher = (*Refresher)(nil)
+
+// Build loads the route table from the store and renders the control node's document.
+func (r *Refresher) Build(ctx context.Context) (*Rendered, error) {
+	in, err := r.input(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return Render(in, r.opts)
+}
+
+// input loads the route table.
+func (r *Refresher) input(ctx context.Context) (Input, error) {
+	sys := r.store.System()
+	insts, err := sys.AllLiveInstances(ctx)
+	if err != nil {
+		return Input{}, fmt.Errorf("load instances: %w", err)
+	}
+	domains, err := sys.AllDomains(ctx)
+	if err != nil {
+		return Input{}, fmt.Errorf("load domains: %w", err)
+	}
+	certs, err := sys.Certificates(ctx)
+	if err != nil {
+		return Input{}, fmt.Errorf("load certificates: %w", err)
+	}
+	services := map[string]core.Service{}
+	missing := map[string]bool{}
+	for _, i := range insts {
+		if _, ok := services[i.ServiceID]; ok || missing[i.ServiceID] {
+			continue
+		}
+		sv, err := r.store.Org(i.OrgID).Service(ctx, i.ServiceID)
+		if errors.Is(err, core.ErrNotFound) {
+			missing[i.ServiceID] = true
+			continue
+		}
+		if err != nil {
+			return Input{}, fmt.Errorf("load service %s: %w", i.ServiceID, err)
+		}
+		services[sv.ID] = *sv
+	}
+	sleeping, err := r.sleepingEnvs(ctx, domains)
+	if err != nil {
+		return Input{}, err
+	}
+	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping}
+	if r.edge != nil {
+		if in.Edge, err = r.edge.EdgeInput(ctx, domains); err != nil {
+			return Input{}, fmt.Errorf("edge table: %w", err)
+		}
+	}
+	return in, nil
+}
+
+func (r *Refresher) control(n core.Node) bool { return r.isControl == nil || r.isControl(n) }
+
+// remoteOptions are the options of ingress nodes other than the control node: the panel over
+// the mesh, no passthrough routes (Headscale and its STUN port live on the control node).
+func (r *Refresher) remoteOptions(ctx context.Context) Options {
+	o := r.opts
+	o.Passthrough = nil
+	switch {
+	case o.RemotePanelBackend != "":
+		o.PanelBackend = o.RemotePanelBackend
+	case o.RemotePanelPort > 0:
+		nodes, err := r.store.System().ListNodes(ctx)
+		if err != nil {
+			break
+		}
+		for _, n := range nodes {
+			ip, err := netip.ParseAddr(n.BackendIP)
+			if err == nil && !ip.IsLoopback() && !ip.IsUnspecified() && r.control(n) {
+				o.PanelBackend = "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(o.RemotePanelPort))
+				break
+			}
+		}
+	}
+	return o
+}
+
+// sleepingEnvs finds the preview environments that are asleep or (re)starting, so their
+// hostnames without a routed instance point at the panel's wake page instead of a 404.
+func (r *Refresher) sleepingEnvs(ctx context.Context, domains []core.Domain) (map[string]bool, error) {
+	out := map[string]bool{}
+	seen := map[string]bool{}
+	for _, d := range domains {
+		if seen[d.EnvironmentID] {
+			continue
+		}
+		seen[d.EnvironmentID] = true
+		e, err := r.store.Org(d.OrgID).Environment(ctx, d.EnvironmentID)
+		if errors.Is(err, core.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load environment %s: %w", d.EnvironmentID, err)
+		}
+		if e.Kind == core.EnvPreview && (e.Status == core.EnvSleeping || e.Status == core.EnvActive) {
+			out[e.ID] = true
+		}
+	}
+	return out, nil
+}
+
+// RefreshRoutes pushes the current routes to every online ingress node and waits until each
+// confirms. It returns an error naming every node that failed.
+func (r *Refresher) RefreshRoutes(ctx context.Context) error {
+	nodes, err := r.ingress.IngressNodes(ctx)
+	if err != nil {
+		return err
+	}
+	r.forgetDeparted(ctx, nodes)
+	return r.push(ctx, nodes)
+}
+
+// RefreshNode pushes the current routes to one node (an ingress agent that just connected). A
+// reconnect starts the node's degraded accounting afresh: it must confirm again, with a new
+// grace period, before deployments stop waiting for it.
+func (r *Refresher) RefreshNode(ctx context.Context, nodeID string) error {
+	n, err := r.store.System().Node(ctx, nodeID)
+	if err != nil {
+		n = &core.Node{ID: nodeID}
+	}
+	r.resetDegraded(ctx, nodeID)
+	return r.push(ctx, []core.Node{*n})
+}
+
+// forgetDeparted resets the degraded state of nodes that are no longer ingress nodes online
+// (disconnected or removed), so a node that comes back is not excused from its first push.
+func (r *Refresher) forgetDeparted(ctx context.Context, nodes []core.Node) {
+	r.mu.Lock()
+	var gone []string
+	for id, ns := range r.nodes {
+		if ns.unconfirmed > 0 || !ns.degradedSince.IsZero() || ns.warned {
+			if !slices.ContainsFunc(nodes, func(n core.Node) bool { return n.ID == id }) {
+				gone = append(gone, id)
+			}
+		}
+	}
+	r.mu.Unlock()
+	for _, id := range gone {
+		r.resetDegraded(ctx, id)
+	}
+}
+
+func (r *Refresher) resetDegraded(ctx context.Context, id string) {
+	r.mu.Lock()
+	ns := r.nodes[id]
+	warned := false
+	if ns != nil {
+		warned = ns.warned
+		ns.unconfirmed, ns.degradedSince = 0, time.Time{}
+	}
+	r.mu.Unlock()
+	if warned {
+		r.setWarning(ctx, id, ns, false)
+	}
+}
+
+// snapshot renders the current route table and the message for each node under r.mu, so
+// versions are handed out in the order of the store reads they describe. seq is the sequence
+// of the version (newer snapshots have a sequence at least as large).
+type snapshot struct {
+	msgs map[string]*agentpb.ApplyRoutes
+	seq  int64
+}
+
+func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	in, err := r.input(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rend, err := Render(in, r.opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(nodes) == 0 {
+		return &snapshot{}, nil // rendered only to report a broken table; no version handed out
+	}
+	// Ingress nodes other than the control node get their own variant (panel over the mesh,
+	// no passthrough), and nodes without a running edge proxy theirs (Options.NoEdge). One
+	// version covers them all, so it changes when any does.
+	type variant struct{ remote, noEdge bool }
+	renders := map[variant]*Rendered{{}: rend}
+	of := map[string]variant{}
+	for _, n := range nodes {
+		v := variant{remote: !r.control(n), noEdge: !n.EdgeProxy}
+		of[n.ID] = v
+		if _, ok := renders[v]; ok {
+			continue
+		}
+		o := r.opts
+		if v.remote {
+			o = r.remoteOptions(ctx)
+		}
+		o.NoEdge = v.noEdge
+		if renders[v], err = Render(in, o); err != nil {
+			return nil, err
+		}
+		if v.remote && isLoopbackURL(o.PanelBackend) && !r.warned[n.ID] {
+			r.warned[n.ID] = true
+			r.log.Warn("ingress node is not the control node, but the panel is reachable on loopback only: its panel route and ACME HTTP-01 answers will fail; start berth-panel with --http <control node mesh IP>:7000",
+				"node", n.ID)
+		}
+	}
+	hash := rend.Hash
+	for _, v := range []variant{{true, false}, {false, true}, {true, true}} {
+		if x, ok := renders[v]; ok {
+			hash = combinedHash(hash, x.Hash)
+		}
+	}
+	ver := r.version(hash)
+	msgs := map[variant]*agentpb.ApplyRoutes{}
+	for v, x := range renders {
+		if msgs[v], err = r.message(x, ver); err != nil {
+			return nil, err
+		}
+	}
+	s := &snapshot{msgs: map[string]*agentpb.ApplyRoutes{}, seq: r.seq}
+	for _, n := range nodes {
+		s.msgs[n.ID] = msgs[of[n.ID]]
+	}
+	return s, nil
+}
+
+// push renders the routes under the lock and sends them outside it, to every node in
+// parallel, so one slow or unconfirming ingress never holds up pushes to the others (nor
+// other callers: each node has its own queue, see pushNode). A node that already runs a newer
+// version (a previous panel process, or the clock stepped back before the sequence was
+// persisted) ignores ours: that is not a confirmation, so the sequence is moved past the
+// agent's version and the routes are rendered and pushed again.
+func (r *Refresher) push(ctx context.Context, nodes []core.Node) error {
+	if len(nodes) == 0 {
+		// Still render: a broken route table is an error even without an ingress node.
+		if _, err := r.snapshot(ctx, nil); err != nil {
+			return err
+		}
+		r.log.Warn("no ingress node is online; routes will be pushed when one connects")
+		return nil
+	}
+	results := map[string]error{}
+	pending := nodes
+	for round := 0; ; round++ {
+		snap, err := r.snapshot(ctx, pending)
+		if err != nil {
+			return err
+		}
+		type res struct {
+			node string
+			err  error
+		}
+		out := make(chan res, len(pending))
+		for _, n := range pending {
+			go func(id string) { out <- res{id, r.pushNode(ctx, id, snap.msgs[id], snap.seq)} }(n.ID)
+		}
+		var stale []core.Node
+		var newest int64
+		byID := map[string]core.Node{}
+		for _, n := range pending {
+			byID[n.ID] = n
+		}
+		for range pending {
+			x := <-out
+			var se *staleError
+			if errors.As(x.err, &se) && round < 2 {
+				stale = append(stale, byID[x.node])
+				newest = max(newest, se.seq)
+				continue
+			}
+			results[x.node] = x.err
+		}
+		if len(stale) == 0 {
+			break
+		}
+		r.mu.Lock()
+		r.seq = max(r.seq, newest)
+		r.lastHash = "" // the next snapshot gets a fresh version past the agent's
+		r.mu.Unlock()
+		ids := make([]string, len(stale))
+		for i, n := range stale {
+			ids[i] = n.ID
+		}
+		r.log.Warn("ingress node(s) run a newer route version; re-pushing with a higher one", "nodes", ids)
+		pending = stale
+	}
+	r.dropDisconnected(ctx, results)
+	var failed, unconfirmed []string
+	var errs []error
+	for id, err := range results {
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrUnconfirmed):
+			if r.excused(id) {
+				continue
+			}
+			unconfirmed = append(unconfirmed, id)
+		default:
+			failed = append(failed, id)
+			errs = append(errs, err)
+		}
+	}
+	sort.Strings(failed)
+	sort.Strings(unconfirmed)
+	if len(failed) > 0 {
+		return fmt.Errorf("routes not applied by ingress node(s) %v: %w", failed, errors.Join(errs...))
+	}
+	if len(unconfirmed) > 0 {
+		return fmt.Errorf("ingress node(s) %v: %w", unconfirmed, ErrUnconfirmed)
+	}
+	return nil
+}
+
+// dropDisconnected removes failed pushes to nodes that are no longer connected ingress nodes:
+// a node that disconnects during a push drops out like one that was gone before it (it gets
+// the routes on reconnect, RefreshNode), instead of failing the caller.
+func (r *Refresher) dropDisconnected(ctx context.Context, results map[string]error) {
+	failed := false
+	for _, err := range results {
+		if err != nil && !errors.Is(err, ErrUnconfirmed) {
+			failed = true
+		}
+	}
+	if !failed || ctx.Err() != nil {
+		return
+	}
+	cur, err := r.ingress.IngressNodes(ctx)
+	if err != nil {
+		return
+	}
+	for id, err := range results {
+		if err == nil || errors.Is(err, ErrUnconfirmed) || slices.ContainsFunc(cur, func(n core.Node) bool { return n.ID == id }) {
+			continue
+		}
+		r.log.Info("ingress node disconnected during a route push; it gets the routes when it reconnects", "node", id, "err", err)
+		delete(results, id)
+		r.resetDegraded(ctx, id)
+	}
+}
+
+// nodeState is what the refresher knows about one ingress node.
+type nodeState struct {
+	sem chan struct{} // one push at a time per node, so versions reach it in order
+	// sentSeq/sentErr: the newest snapshot pushed to the node and its result. A push of an
+	// older snapshot that waited behind it is covered by it (it was rendered later, from a
+	// store that already had the older caller's changes) and is not sent.
+	sentSeq int64
+	sentErr error
+	// unconfirmed counts consecutive pushes the node accepted but did not confirm; at
+	// DegradedAfter the node is degraded since degradedSince.
+	unconfirmed   int
+	degradedSince time.Time
+	warned        bool // WarnRoutesUnconfirmed was added to the node's warnings
+}
+
+func (r *Refresher) nodeState(id string) *nodeState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ns := r.nodes[id]
+	if ns == nil {
+		ns = &nodeState{sem: make(chan struct{}, 1)}
+		r.nodes[id] = ns
+	}
+	return ns
+}
+
+// pushNode sends one snapshot to one node, after the pushes to that node queued before it.
+func (r *Refresher) pushNode(ctx context.Context, id string, msg *agentpb.ApplyRoutes, seq int64) error {
+	ns := r.nodeState(id)
+	select {
+	case ns.sem <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("%s: %w", id, ctx.Err())
+	}
+	defer func() { <-ns.sem }()
+	r.mu.Lock()
+	covered, prev := ns.sentSeq > seq, ns.sentErr
+	r.mu.Unlock()
+	if covered {
+		return prev
+	}
+	cctx, cancel := context.WithTimeout(ctx, r.timeout)
+	err := r.pushOne(cctx, id, msg)
+	timedOut := cctx.Err() != nil
+	cancel()
+	if ctx.Err() != nil && err != nil {
+		// Cut short by this caller's own context: says nothing about the node, so it is not
+		// recorded (and covers no older push queued behind it, whose caller still waits).
+		return err
+	}
+	if err != nil && timedOut {
+		// Connected but no answer within the push timeout (a hung agent or Traefik): like an
+		// unconfirmed push, it counts towards the degraded state instead of failing every
+		// caller forever.
+		err = fmt.Errorf("%s: no answer within %s: %w", id, r.timeout, ErrUnconfirmed)
+	}
+	r.record(ctx, id, ns, seq, err)
+	return err
+}
+
+// record keeps the node's last result and its degraded state.
+func (r *Refresher) record(ctx context.Context, id string, ns *nodeState, seq int64, err error) {
+	var se *staleError
+	r.mu.Lock()
+	if seq >= ns.sentSeq && !errors.As(err, &se) {
+		ns.sentSeq, ns.sentErr = seq, err
+	}
+	now := r.now()
+	degraded, recovered := false, false
+	switch {
+	case err == nil:
+		ns.unconfirmed = 0
+		recovered = !ns.degradedSince.IsZero() || ns.warned
+		ns.degradedSince = time.Time{}
+	case errors.Is(err, ErrUnconfirmed):
+		ns.unconfirmed++
+		if ns.unconfirmed >= r.degradedAfter() && ns.degradedSince.IsZero() {
+			ns.degradedSince = now
+			r.log.Warn("ingress node keeps not confirming routes: marked degraded; deployments stop waiting for it after the grace period, and pushes continue",
+				"node", id, "unconfirmed_pushes", ns.unconfirmed, "grace", r.degradedGrace())
+		}
+		degraded = !ns.degradedSince.IsZero()
+	}
+	r.mu.Unlock()
+	switch {
+	case degraded:
+		r.setWarning(ctx, id, ns, true)
+	case recovered:
+		r.log.Info("ingress node confirms routes again", "node", id)
+		r.setWarning(ctx, id, ns, false)
+	}
+}
+
+// WarnRoutesUnconfirmed is the node warning of a degraded ingress node.
+const WarnRoutesUnconfirmed = "This ingress node's Traefik keeps not confirming route updates (check the agent's --traefik-api and Traefik's logs). Deployments no longer wait for it after a grace period, so it may route to stopped instances until it catches up."
+
+// setWarning adds or removes WarnRoutesUnconfirmed on the node row, writing only that warning
+// (never the whole row, which would undo a concurrent status or Hello write). It is re-added on
+// every degraded push in case a Hello rewrote the warnings meanwhile.
+func (r *Refresher) setWarning(ctx context.Context, id string, ns *nodeState, on bool) {
+	if err := r.store.System().SetNodeWarning(context.WithoutCancel(ctx), id, WarnRoutesUnconfirmed, on); err != nil {
+		if !errors.Is(err, core.ErrNotFound) {
+			r.log.Warn("update ingress node warnings", "node", id, "err", err)
+		}
+		return
+	}
+	r.mu.Lock()
+	ns.warned = on
+	r.mu.Unlock()
+}
+
+// excused reports whether an unconfirmed node has been degraded for longer than the grace
+// period: it no longer counts as "must confirm" (pushes to it continue).
+func (r *Refresher) excused(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ns := r.nodes[id]
+	return ns != nil && !ns.degradedSince.IsZero() && r.now().Sub(ns.degradedSince) >= r.degradedGrace()
+}
+
+// Degraded lists the ingress nodes currently degraded (diagnostics, tests).
+func (r *Refresher) Degraded() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for id, ns := range r.nodes {
+		if !ns.degradedSince.IsZero() {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (r *Refresher) degradedAfter() int {
+	if r.opts.DegradedAfter > 0 {
+		return r.opts.DegradedAfter
+	}
+	return 3
+}
+
+func (r *Refresher) degradedGrace() time.Duration {
+	if r.opts.DegradedGrace > 0 {
+		return r.opts.DegradedGrace
+	}
+	return 2 * time.Minute
+}
+
+// staleError: the agent ignored the push because it applied a newer version.
+type staleError struct {
+	node, version string
+	seq           int64 // the agent version's sequence (0: not one of ours)
+}
+
+func (e *staleError) Error() string {
+	return fmt.Sprintf("%s: runs route version %s, newer than the one pushed", e.node, e.version)
+}
+
+// pushOne applies routes on one node. An unconfirmed apply is retried once (the agent rewrites
+// the same version and polls Traefik again) before it is reported as ErrUnconfirmed.
+func (r *Refresher) pushOne(ctx context.Context, nodeID string, msg *agentpb.ApplyRoutes) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		err = r.pushOnce(ctx, nodeID, msg)
+		if !errors.Is(err, ErrUnconfirmed) || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
+}
+
+func (r *Refresher) pushOnce(ctx context.Context, nodeID string, msg *agentpb.ApplyRoutes) error {
+	res, err := r.sender.Send(ctx, nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Routes{Routes: msg}})
+	if err != nil {
+		return fmt.Errorf("%s: %w", nodeID, err)
+	}
+	if !res.GetOk() {
+		return fmt.Errorf("%s: %s", nodeID, res.GetError())
+	}
+	rr := res.GetRoutes()
+	if rr == nil || rr.GetConfirmed() {
+		return nil
+	}
+	// The agent already runs a newer version: it ignored ours, so nothing is confirmed.
+	if v := rr.GetVersion(); v != "" && v != msg.GetVersion() {
+		return &staleError{node: nodeID, version: v, seq: versionSeq(v)}
+	}
+	if res.GetError() != "" {
+		r.log.Warn("routes not confirmed", "node", nodeID, "detail", res.GetError())
+	}
+	return fmt.Errorf("%s: %w", nodeID, ErrUnconfirmed)
+}
+
+// version is monotonic (agents ignore older ones) and stays the same while the content hash
+// does, so re-pushing unchanged routes is a no-op for agents. The sequence is a persisted
+// counter, not the clock, so a restart or a clock step never goes backwards.
+func (r *Refresher) version(hash string) string {
+	if hash != r.lastHash {
+		r.lastHash = hash
+		return r.bump()
+	}
+	return r.lastVer
+}
+
+// bump hands out the next sequence for the current content and persists it.
+func (r *Refresher) bump() string {
+	r.seq++
+	r.saveSeq()
+	r.lastVer = fmt.Sprintf("%016d-%s", r.seq, r.lastHash[:min(16, len(r.lastHash))])
+	return r.lastVer
+}
+
+// versionSeq is the sequence part of a version this package produced (0 otherwise).
+func versionSeq(v string) int64 {
+	head, _, _ := strings.Cut(v, "-")
+	n, err := strconv.ParseInt(head, 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func combinedHash(a, b string) string {
+	h := sha256.Sum256([]byte(a + "|" + b))
+	return hex.EncodeToString(h[:])
+}
+
+func isLoopbackURL(u string) bool {
+	pu, err := url.Parse(u)
+	if err != nil {
+		return false
+	}
+	h := pu.Hostname()
+	ip, err := netip.ParseAddr(h)
+	return h == "localhost" || (err == nil && ip.IsLoopback())
+}
+
+// message builds ApplyRoutes for one rendered document.
+func (r *Refresher) message(rend *Rendered, ver string) (*agentpb.ApplyRoutes, error) {
+	m := &agentpb.ApplyRoutes{
+		Version:        ver,
+		TraefikYaml:    rend.YAML,
+		ExpectServices: rend.ExpectServices,
+	}
+	if rend.Edge != nil {
+		e := proto.Clone(rend.Edge).(*agentpb.ApplyEdge)
+		e.Version = ver
+		m.Edge = e
+	}
+	for _, c := range rend.Certs {
+		key, err := r.keys.OpenCertKey(c.ID, c.KeyCipher, c.KeyNonce)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt key of certificate %s: %w", c.ID, err)
+		}
+		m.Certs = append(m.Certs, &agentpb.CertFile{Name: safe(c.ID), CertPem: c.CertPEM, KeyPem: key})
+	}
+	return m, nil
+}

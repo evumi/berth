@@ -1,0 +1,485 @@
+// Package api is the panel's REST API (/api/v1), implementing docs/API.md.
+//
+// Every tenant route sits under /orgs/{org}; middleware loads the caller's membership (404 for
+// non-members) and handlers reach data only through Store.Org(orgID), so an id from another
+// org is "not found". Variable values are write-only: no handler ever decrypts one, with one
+// narrow, audited exception: a database's own credentials (external.go, revealCredentials).
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Secrets is what the API needs from internal/panel/secrets (*secrets.Box satisfies it). The
+// API encrypts and re-encrypts; it never decrypts.
+type Secrets interface {
+	NewOrgKey(orgID string) (*core.OrgKey, error)
+	EncryptVariable(ctx context.Context, v *core.Variable, value []byte) error
+	Reencrypt(ctx context.Context, src, dst *core.Variable) error
+}
+
+// Deps are the API's collaborators. Only Store is required; a nil dependency degrades the
+// routes that need it (503) so the API can run and be tested alone. Pass nil interfaces, not
+// typed nil pointers.
+type Deps struct {
+	Store   store.Store
+	Secrets Secrets
+	Deploys core.DeployNotifier
+	Logs    core.LogSource
+	Nodes   core.NodeAdmin
+	Certs   core.CertRequester
+	Routes  core.RouteRefresher
+	Stopper core.ServiceStopper
+	// Teardown deletes services and projects with everything they run and store (the
+	// orchestrator, ARCHITECTURE §17). Nil: Stopper stops the instances and the rows are
+	// deleted (tests).
+	Teardown core.Teardown
+	// Terminals relays in-browser terminals to node agents. Nil: the terminal answers
+	// "unavailable".
+	Terminals core.TerminalOpener
+	// PanelOrigin (scheme://host[:port] of --panel-url) is accepted as a WebSocket Origin in
+	// addition to the request's own host.
+	PanelOrigin string
+	// BaseDomain is the platform domain for generated hostnames (ARCHITECTURE §6). Empty means
+	// sslip.io names on PublicIP.
+	BaseDomain string
+	// PublicIP is used for sslip.io hostnames when BaseDomain is empty (default 127.0.0.1).
+	PublicIP string
+	// Secure marks cookies Secure (set when the panel is served over TLS).
+	Secure bool
+	Clock  func() time.Time
+	Logger *slog.Logger
+	// DefaultQuotas apply where an org's quota field is zero; zero fields here fall back to
+	// the built-in defaults (quota.Builtin).
+	DefaultQuotas core.Org
+	// TrustedProxies are peers whose X-Forwarded-For names the client (login rate limiting),
+	// as returned by auth.ParseTrustedProxies (which always keeps loopback unless "none").
+	// Nil: loopback only (Traefik on the same host); empty and non-nil: no proxy is trusted.
+	TrustedProxies []netip.Prefix
+	// DeviceKey signs known-device cookies (auth.DeviceKey of the master key), which exempt a
+	// browser that logged in before from the per-email login cap. Nil: a random key per
+	// process, so the cookies stop counting after a restart.
+	DeviceKey []byte
+	// P1 GitHub App and previews (github.go). Nil: those routes answer 503.
+	GitHub        GitHubApp
+	GitHubWebhook http.Handler
+	Previews      Previews
+	// P2: compose, templates, databases, backups, notifications (p2.go).
+	P2 P2Deps
+	// RegistryAddr is the panel registry's host:port ("" or nil: no registry). User images
+	// there are refused (validate.go reservedImage).
+	RegistryAddr func() string
+	// PanelHost and ReservedHosts (Headscale, DERP) are hostnames the platform serves itself;
+	// no tenant domain may take them (domains.go).
+	PanelHost     string
+	ReservedHosts []string
+	// Shares signs preview share links (internal/panel/gate). Nil: creating one answers 503.
+	Shares ShareSigner
+	// Database external access (external.go). ExternalReservedPorts are host ports of this
+	// panel's own listeners (--http, --grpc) a database may not take, on top of
+	// dbexternal's fixed list and the registry port. ExternalAllowlists nil: allowlist changes
+	// redeploy the database.
+	ExternalReservedPorts []int
+	ExternalAllowlists    ExternalAllowlists
+	// Credentials reveals a database service's own credentials (*secrets.Box). Nil: the
+	// reveal route answers 503.
+	Credentials CredentialRevealer
+	// Config manages project config documents (config.go). Nil: those routes answer 503.
+	Config ConfigService
+}
+
+type server struct {
+	d         Deps
+	log       *slog.Logger
+	mw        *auth.Middleware
+	limiter   *auth.Limiter
+	heartbeat time.Duration
+	terms     terminalCounter
+	termReg   terminalRegistry
+	termCfg   atomic.Pointer[terminalConfig]
+	reveals   revealLimiter
+}
+
+// terminalConfig holds the terminal timings tests change while the server runs.
+type terminalConfig struct {
+	check       time.Duration // ping + access re-check interval (terminalPing)
+	rate, burst float64       // browser→agent input, bytes per second and burst
+}
+
+// New returns the API handler. Routes are rooted at /api/v1, so mount it at "/api/v1/" (or
+// serve it directly; unknown paths get a JSON 404).
+func New(d Deps) http.Handler {
+	return newServer(d).routes()
+}
+
+func newServer(d Deps) *server {
+	if d.Clock == nil {
+		d.Clock = time.Now
+	}
+	if d.Logger == nil {
+		d.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if d.PublicIP == "" {
+		d.PublicIP = "127.0.0.1"
+	}
+	s := &server{d: d, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
+	s.termCfg.Store(&terminalConfig{check: terminalPing, rate: terminalInputRate, burst: terminalInputBurst})
+	if d.TrustedProxies != nil {
+		s.limiter.SetTrustedProxies(d.TrustedProxies)
+	}
+	if len(s.d.DeviceKey) == 0 {
+		k, _ := auth.NewToken()
+		s.d.DeviceKey = auth.DeviceKey([]byte(k))
+	}
+	s.mw = &auth.Middleware{Store: d.Store, Now: d.Clock, OnError: s.writeError}
+	return s
+}
+
+func (s *server) now() time.Time { return s.d.Clock().UTC() }
+
+func (s *server) routes() http.Handler {
+	r := chi.NewRouter()
+	r.Use(s.recoverer, noStore)
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, notFound("route")) })
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		s.writeError(w, r, &Error{Status: http.StatusMethodNotAllowed, Code: codeInvalid, Message: "method not allowed"})
+	})
+	m := s.mw
+	member := m.RequireRole(core.RoleMember)
+	owner := m.RequireRole(core.RoleOwner)
+
+	r.Route("/api/v1", func(r chi.Router) {
+		r.Use(m.LoadUser)
+		r.Get("/setup", s.getSetup)
+		r.Post("/setup", s.postSetup)
+		r.Post("/auth/login", s.login)
+		r.Post("/github/webhook", s.githubWebhook) // public; HMAC-verified
+
+		r.Group(func(r chi.Router) {
+			r.Use(m.RequireUser, m.RequireCSRF)
+			r.Post("/auth/logout", s.logout)
+			r.Get("/me", s.me)
+			r.Post("/orgs", s.createOrg)
+			r.Get("/github/app", s.githubApp)
+			r.Get("/github/setup", s.githubSetup)
+			r.Get("/templates", s.listTemplates)
+
+			r.Route("/nodes", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.listNodes)
+				r.Post("/join-tokens", s.createJoinToken)
+				r.Patch("/{node}", s.patchNode)
+				r.Delete("/{node}", s.deleteNode)
+			})
+
+			r.Route("/orgs/{org}", func(r chi.Router) {
+				r.Use(m.RequireMember(func(r *http.Request) string { return chi.URLParam(r, "org") }))
+				r.Get("/", s.getOrg)
+				r.With(owner).Patch("/", s.patchOrg)
+				r.Get("/members", s.listMembers)
+				r.With(owner).Post("/members", s.addMember)
+				r.With(owner).Patch("/members/{user}", s.patchMember)
+				r.With(owner).Delete("/members/{user}", s.deleteMember)
+				r.With(owner).Get("/audit", s.auditLog)
+
+				r.Get("/projects", s.listProjects)
+				r.With(member).Post("/projects", s.createProject)
+				r.Get("/projects/{project}", s.getProjectP1)
+				r.With(member).Patch("/projects/{project}", s.patchProjectP1)
+				r.With(owner).Delete("/projects/{project}", s.deleteProject)
+				r.Get("/projects/{project}/environments", s.listEnvironmentsP1)
+				r.Get("/projects/{project}/services", s.listServices)
+				r.With(member).Post("/projects/{project}/services", s.createServiceP2)
+				r.With(member).Post("/projects/{project}/templates/{template}", s.installTemplate)
+				r.With(member).Post("/projects/{project}/compose", s.importCompose)
+
+				r.With(member).Post("/environments/{env}/approve", s.approvePreview)
+				r.With(member).Post("/environments/{env}/wake", s.wakePreview)
+				r.Get("/environments/{env}/share-links", s.listShareLinks)
+				r.With(member).Post("/environments/{env}/share-links", s.createShareLink)
+				r.With(member).Delete("/share-links/{share}", s.revokeShareLink)
+				r.Get("/environments/{env}/variables", s.listVariables)
+				r.With(member).Put("/environments/{env}/variables", s.putVariables)
+				r.With(member).Post("/environments/{env}/variables/copy", s.copyVariables)
+				r.With(member).Delete("/variables/{variable}", s.deleteVariable)
+
+				r.Get("/services/{service}", s.getService)
+				r.With(member).Patch("/services/{service}", s.patchService)
+				r.With(member).Delete("/services/{service}", s.deleteService)
+				r.Get("/services/{service}/check", s.checkService)
+				r.Get("/services/{service}/domains", s.listDomains)
+				r.With(member).Post("/services/{service}/domains", s.createDomainP2)
+				r.Get("/services/{service}/deployments", s.listDeployments)
+				r.With(member).Post("/services/{service}/deployments", s.createDeployment)
+				r.Get("/services/{service}/logs", s.serviceLogs)
+				r.Get("/services/{service}/metrics", s.serviceMetrics)
+				r.Get("/services/{service}/instances", s.serviceInstances)
+				r.Get("/instances/{instance}/terminal", s.terminal)
+				r.With(member).Post("/services/{service}/backups", s.runBackup)
+				r.Get("/services/{service}/backups", s.listBackups)
+				r.With(member).Delete("/domains/{domain}", s.deleteDomain)
+
+				r.Get("/deployments/{deployment}", s.getDeployment)
+				r.With(member).Post("/deployments/{deployment}/rollback", s.rollbackDeployment)
+				r.With(member).Post("/deployments/{deployment}/cancel", s.cancelDeployment)
+				r.Get("/deployments/{deployment}/build-log", s.buildLog)
+				r.Get("/deployments/{deployment}/stream", s.streamDeployment)
+
+				r.With(member).Post("/github/installations", s.connectInstallation)
+				r.Get("/github/repos", s.githubRepos)
+				r.With(owner).Put("/backup-target", s.putBackupTarget)
+				r.Get("/notifications", s.getNotifications)
+				r.With(owner).Put("/notifications", s.putNotifications)
+				s.p2Routes(r)
+				s.externalRoutes(r)
+				s.configRoutes(r)
+			})
+		})
+	})
+	return r
+}
+
+// notImplemented answers P1/P2 routes with 501, after loading any object ids in the path so
+// that ids from another org are still "not found".
+func (s *server) notImplemented(w http.ResponseWriter, r *http.Request) {
+	if m := auth.MembershipFrom(r.Context()); m != nil {
+		os := s.d.Store.Org(m.OrgID)
+		ctx := r.Context()
+		for _, p := range []struct {
+			name string
+			load func(string) error
+		}{
+			{"project", func(id string) error { _, err := os.Project(ctx, id); return err }},
+			{"service", func(id string) error { _, err := os.Service(ctx, id); return err }},
+			{"env", func(id string) error { _, err := os.Environment(ctx, id); return err }},
+		} {
+			if id := chi.URLParam(r, p.name); id != "" {
+				if err := p.load(id); err != nil {
+					s.writeError(w, r, err)
+					return
+				}
+			}
+		}
+	}
+	s.writeError(w, r, errNotImplemented)
+}
+
+func (s *server) recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				s.log.ErrorContext(r.Context(), "panic", "method", r.Method, "path", r.URL.Path, "panic", v)
+				s.writeError(w, r, errors.New("panic"))
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func noStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ---- helpers ----
+
+const (
+	defaultBodyLimit  = 1 << 20
+	variablesBodySize = 1 << 20
+)
+
+type list[T any] struct {
+	Items []T    `json:"items"`
+	Next  string `json:"next"`
+}
+
+func items[T any](v []T) list[T] {
+	if v == nil {
+		v = []T{}
+	}
+	return list[T]{Items: v}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func noContent(w http.ResponseWriter) { w.WriteHeader(http.StatusNoContent) }
+
+// requireJSON insists on a JSON content type. Cross-site HTML forms cannot send one without a
+// CORS preflight, which protects the CSRF-exempt login and setup routes.
+func requireJSON(r *http.Request) error {
+	mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mt != "application/json" {
+		return &Error{Status: http.StatusUnsupportedMediaType, Code: codeInvalid, Message: "Content-Type must be application/json"}
+	}
+	return nil
+}
+
+// decode reads a JSON body of at most limit bytes into v.
+func decode(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
+	if err := requireJSON(r); err != nil {
+		return err
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(v); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return err
+		}
+		if errors.Is(err, io.EOF) {
+			return invalid("", "request body required")
+		}
+		// The decoder's message can quote input; keep it generic.
+		return invalid("", "malformed JSON body")
+	}
+	if dec.More() {
+		return invalid("", "unexpected data after JSON body")
+	}
+	return nil
+}
+
+// decodeOptional is decode for endpoints whose every field is optional: an empty body (with
+// or without a Content-Type) is {}. A non-empty body must still be application/json.
+func decodeOptional(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			if err := requireJSON(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return decode(w, r, v, limit)
+}
+
+func (s *server) user(r *http.Request) *core.User { return auth.UserFrom(r.Context()) }
+
+// org returns the org-scoped store for the route's org. The membership middleware has already
+// checked that the caller belongs to it.
+func (s *server) org(r *http.Request) store.OrgStore {
+	return s.d.Store.Org(auth.MembershipFrom(r.Context()).OrgID)
+}
+
+func queryInt(r *http.Request, name string, def, min, max int) (int, error) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < min || n > max {
+		return 0, invalid(name, name+" must be an integer between "+strconv.Itoa(min)+" and "+strconv.Itoa(max))
+	}
+	return n, nil
+}
+
+func (s *server) kick() {
+	if s.d.Deploys != nil {
+		s.d.Deploys.Kick()
+	}
+}
+
+// routesChanged tells the router and certificate manager after domain/service changes. Errors
+// are logged, not returned: the store change already happened and the orchestrator retries.
+// routesChanged pushes the routes and returns a warning for the caller's response when the
+// push did not reach every ingress node (the change is saved; it applies with a later push).
+// The warning names no node: tenants do not see the platform's nodes.
+func (s *server) routesChanged(ctx context.Context) string {
+	var warn string
+	if s.d.Routes != nil {
+		if err := s.d.Routes.RefreshRoutes(ctx); err != nil {
+			s.log.WarnContext(ctx, "refresh routes", "err", err)
+			warn = routesWarning(err)
+		}
+	}
+	if s.d.Certs != nil {
+		s.d.Certs.DomainsChanged()
+	}
+	return warn
+}
+
+// certsChanged tells the certificate manager that hostnames went away (the orchestrator
+// already pushed the routes).
+func (s *server) certsChanged() {
+	if s.d.Certs != nil {
+		s.d.Certs.DomainsChanged()
+	}
+}
+
+// teardownAudit is the audit meta of a delete: what was stopped and removed, never a value.
+func teardownAudit(name string, rep *core.TeardownReport) map[string]any {
+	m := map[string]any{"name": name}
+	if rep == nil {
+		return m
+	}
+	m["services"] = rep.Services
+	m["containers_stopped"] = rep.ContainersStopped
+	m["containers_queued"] = rep.ContainersQueued
+	m["deployments_cancelled"] = rep.DeploymentsCancelled
+	m["volumes_removed"] = rep.VolumesRemoved
+	m["volumes_queued"] = rep.VolumesQueued
+	m["domains"] = rep.Domains
+	m["external_ports"] = rep.ExternalPorts
+	m["unlinked_variables"] = rep.UnlinkedVariables
+	if len(rep.Warnings) > 0 {
+		m["warnings"] = rep.Warnings
+	}
+	return m
+}
+
+// teardownView is the body of a delete: the report with empty lists as [] (documented as
+// arrays).
+func teardownView(rep *core.TeardownReport) *core.TeardownReport {
+	if rep == nil {
+		rep = &core.TeardownReport{}
+	}
+	for _, l := range []*[]string{&rep.Services, &rep.VolumesRemoved, &rep.Domains, &rep.UnlinkedVariables} {
+		if *l == nil {
+			*l = []string{}
+		}
+	}
+	if rep.ExternalPorts == nil {
+		rep.ExternalPorts = []int{}
+	}
+	return rep
+}
+
+func routesWarning(err error) string {
+	if errors.Is(err, routing.ErrUnconfirmed) {
+		return "Saved. The ingress has not confirmed the new routes yet; the change takes effect within a minute."
+	}
+	return "Saved, but the change could not be applied on every ingress node yet. It applies with the next route update; until then those nodes keep the previous settings."
+}

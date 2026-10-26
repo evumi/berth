@@ -1,0 +1,531 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/health"
+	"github.com/evumi/berth/internal/agent/mesh"
+	"github.com/evumi/berth/internal/agent/redact"
+	"github.com/evumi/berth/internal/agent/traefik"
+	"github.com/evumi/berth/internal/agentpb"
+	"google.golang.org/protobuf/proto"
+)
+
+// dispatcher executes panel commands. It outlives sessions: a command keeps running across a
+// reconnect and its result goes to whichever session is current when it finishes (and stays in
+// the cache for a retried request_id).
+type dispatcher struct {
+	log     *slog.Logger
+	rt      Runtime
+	builder Builder
+	backup  BackupRunner
+	health  *health.Checker
+	routes  *traefik.Writer
+	mesh    *mesh.Joiner
+	cache   *resultCache
+	cmdSem  chan struct{}
+	logSem  chan struct{}
+	send    func(ctx context.Context, m *agentpb.AgentMessage) bool
+
+	streamsMu sync.Mutex
+	streams   map[string]context.CancelFunc
+
+	// P1 multi-node; all optional (nil/empty in single-node tests).
+	meshNode *meshNode
+	nodeID   string
+	certsDir string        // Docker certs.d: the registry CA goes here
+	caPEM    func() []byte // panel CA from node.json
+	pusher   ImagePusher   // pushes built images to the panel registry
+
+	envProxies EnvProxies // east-west proxies; nil: ApplyEnvProxies is refused
+
+	exec *execManager // interactive terminals; nil: refused
+
+	edge EdgeApplier // ingress edge proxy; nil: no edge on this node
+
+	extPorts *externalPortGuard // refuses external ports the node uses; nil: not checked
+
+	config ConfigServer // node-local project config; nil: SetConfig is refused
+}
+
+func (d *dispatcher) result(ctx context.Context, res *agentpb.CommandResult) {
+	d.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Result{Result: res}})
+}
+
+// handle is called by the session reader for each PanelMessage; it never blocks on work.
+// agentCtx lives as long as the agent, sessCtx as long as the current stream.
+func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.PanelMessage) {
+	id := msg.GetRequestId()
+	// Terminal traffic bypasses the command cache and semaphore: sessions belong to the stream
+	// and answer with ExecOutput, never a CommandResult.
+	if isExec(msg) {
+		d.handleExec(sessCtx, id, msg)
+		return
+	}
+	if id == "" {
+		d.log.Warn("panel message without request_id ignored")
+		return
+	}
+	switch c := msg.GetCmd().(type) {
+	case *agentpb.PanelMessage_Ping:
+		d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Ok: true})
+		return
+	case *agentpb.PanelMessage_StopStream:
+		d.stopStream(c.StopStream.GetStreamId())
+		d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Ok: true})
+		return
+	case nil:
+		d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Error: "unknown command"})
+		return
+	}
+
+	entry, owner := d.cache.begin(id)
+	if !owner {
+		go func() {
+			if res, ok := entry.wait(agentCtx); ok {
+				d.result(agentCtx, res)
+			}
+		}()
+		return
+	}
+
+	_, isLogs := msg.GetCmd().(*agentpb.PanelMessage_Logs)
+	go func() {
+		sem := d.cmdSem
+		ctx := agentCtx
+		if isLogs {
+			// log streams belong to the stream that asked for them
+			sem, ctx = d.logSem, sessCtx
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			d.cache.finish(id, entry, &agentpb.CommandResult{RequestId: id, Error: "agent shutting down"}, false)
+			return
+		}
+		defer func() { <-sem }()
+
+		if isLogs {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			d.addStream(id, cancel)
+			defer cancel()
+		}
+		res := d.execute(ctx, id, msg)
+		res.RequestId = id
+		// A command cut short by shutdown/disconnect is not cached, so its retry runs again.
+		// StopStream on a log stream is a normal end.
+		keep := ctx.Err() == nil
+		if isLogs {
+			keep = keep || d.streamStopped(id)
+			d.removeStream(id)
+		}
+		d.cache.finish(id, entry, res, keep)
+		d.result(agentCtx, res)
+	}()
+}
+
+// externalChanged rewrites the external port rules right after a container is removed, so a
+// deleted database's allowlist entries and overrides go at once instead of at the next 30 s
+// pass (its port is closed with the container anyway).
+func (d *dispatcher) externalChanged() {
+	rf, okRF := d.envProxies.(interface{ Refresh(context.Context) error })
+	if !okRF {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := rf.Refresh(ctx); err != nil {
+			d.log.Warn("rewrite external port rules after a removal", "err", err)
+		}
+	}()
+}
+
+func isExec(msg *agentpb.PanelMessage) bool {
+	switch msg.GetCmd().(type) {
+	case *agentpb.PanelMessage_ExecStart, *agentpb.PanelMessage_ExecInput,
+		*agentpb.PanelMessage_ExecResize, *agentpb.PanelMessage_ExecClose:
+		return true
+	}
+	return false
+}
+
+func (d *dispatcher) handleExec(sessCtx context.Context, id string, msg *agentpb.PanelMessage) {
+	m := d.exec
+	if m == nil {
+		m = newExecManager(d.log, nil, execLimits{}, d.send)
+	}
+	switch c := msg.GetCmd().(type) {
+	case *agentpb.PanelMessage_ExecStart:
+		if id == "" {
+			d.log.Warn("exec start without request_id ignored")
+			return
+		}
+		m.start(sessCtx, id, c.ExecStart)
+	case *agentpb.PanelMessage_ExecInput:
+		m.input(c.ExecInput)
+	case *agentpb.PanelMessage_ExecResize:
+		m.resize(c.ExecResize)
+	case *agentpb.PanelMessage_ExecClose:
+		m.close(c.ExecClose.GetStreamId())
+	}
+}
+
+func (d *dispatcher) addStream(id string, cancel context.CancelFunc) {
+	d.streamsMu.Lock()
+	d.streams[id] = cancel
+	d.streamsMu.Unlock()
+}
+
+// removeStream unregisters a stream; it reports whether it was still registered.
+func (d *dispatcher) removeStream(id string) bool {
+	d.streamsMu.Lock()
+	defer d.streamsMu.Unlock()
+	_, ok := d.streams[id]
+	delete(d.streams, id)
+	return ok
+}
+
+// stopStream cancels a log stream. The entry is replaced by nil so streamStopped can tell an
+// explicit stop from a disconnect.
+func (d *dispatcher) stopStream(id string) {
+	d.streamsMu.Lock()
+	cancel, ok := d.streams[id]
+	if ok && cancel != nil {
+		d.streams[id] = nil
+	}
+	d.streamsMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
+}
+
+func (d *dispatcher) streamStopped(id string) bool {
+	d.streamsMu.Lock()
+	defer d.streamsMu.Unlock()
+	c, ok := d.streams[id]
+	return ok && c == nil
+}
+
+func fail(err error, red *redact.Redactor) *agentpb.CommandResult {
+	// errors never carry secret values: scrub anything a lower layer echoed back
+	return &agentpb.CommandResult{Error: red.String(err.Error())}
+}
+
+func ok() *agentpb.CommandResult { return &agentpb.CommandResult{Ok: true} }
+
+func authSecrets(a *agentpb.RegistryAuth) []string {
+	if a == nil {
+		return nil
+	}
+	return []string{a.GetPassword()}
+}
+
+func (d *dispatcher) execute(ctx context.Context, id string, msg *agentpb.PanelMessage) (res *agentpb.CommandResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			// the panic value may contain request data; log only its type
+			d.log.Error("command panicked", "request_id", id, "panic_type", fmt.Sprintf("%T", r))
+			res = &agentpb.CommandResult{Error: "internal agent error"}
+		}
+	}()
+	start := time.Now()
+	res = d.run(ctx, id, msg)
+	d.log.Debug("command done", "request_id", id, "ok", res.GetOk(), "took", time.Since(start))
+	return res
+}
+
+func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessage) *agentpb.CommandResult {
+	switch c := msg.GetCmd().(type) {
+	case *agentpb.PanelMessage_Run:
+		req := d.withConfigURL(ctx, c.Run)
+		vals := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
+		for _, v := range req.GetEnv() {
+			vals = append(vals, v)
+		}
+		red := redact.New(vals)
+		if err := d.trustRegistry(req.GetRegistryAuth()); err != nil {
+			return fail(fmt.Errorf("trust registry: %w", err), red)
+		}
+		if len(req.GetExternalPorts()) > 0 {
+			ext, okExt := d.envProxies.(ExternalPorts)
+			if !okExt {
+				return &agentpb.CommandResult{Error: "database external access is not available on this node"}
+			}
+			if err := d.extPorts.check(req.GetExternalPorts()); err != nil {
+				return fail(err, red)
+			}
+			done, err := ext.PrepareExternal(ctx, req.GetInstanceId(), req.GetNetwork(), req.GetExternalPorts())
+			if err != nil {
+				// The container still starts; the node reports the allowlist as not enforced.
+				d.log.Warn("external port allowlist not written before start", "instance", req.GetInstanceId(), "err", err)
+			}
+			defer done()
+		}
+		r, err := d.rt.RunContainer(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Run{Run: r}}
+
+	case *agentpb.PanelMessage_Stop:
+		if err := d.rt.StopContainer(ctx, c.Stop); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_Remove:
+		if c.Remove.GetContainerId() == "" && c.Remove.GetInstanceId() != "" {
+			ri, okRI := d.rt.(InstanceRemover)
+			if !okRI {
+				return &agentpb.CommandResult{Error: "removing by instance id is not available on this node"}
+			}
+			if err := ri.RemoveInstance(ctx, c.Remove.GetInstanceId()); err != nil {
+				return fail(err, nil)
+			}
+		} else if err := d.rt.RemoveContainer(ctx, c.Remove.GetContainerId()); err != nil {
+			return fail(err, nil)
+		}
+		d.externalChanged()
+		return ok()
+
+	case *agentpb.PanelMessage_RemoveVolumes:
+		dr, okDR := d.rt.(DataRemover)
+		if !okDR {
+			return &agentpb.CommandResult{Error: "removing volumes is not available on this node"}
+		}
+		removed, err := dr.RemoveVolumes(ctx, c.RemoveVolumes)
+		res := &agentpb.CommandResult{Ok: err == nil, Result: &agentpb.CommandResult_RemoveVolumes{
+			RemoveVolumes: &agentpb.RemoveVolumesResult{Removed: removed}}}
+		if err != nil {
+			res.Error = err.Error()
+		}
+		return res
+
+	case *agentpb.PanelMessage_RemoveNetwork:
+		dr, okDR := d.rt.(DataRemover)
+		if !okDR {
+			return &agentpb.CommandResult{Error: "removing networks is not available on this node"}
+		}
+		if err := dr.RemoveNetwork(ctx, c.RemoveNetwork); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_Pull:
+		if err := d.trustRegistry(c.Pull.GetAuth()); err != nil {
+			return fail(fmt.Errorf("trust registry: %w", err), redact.New(authSecrets(c.Pull.GetAuth())))
+		}
+		red := redact.New(authSecrets(c.Pull.GetAuth()))
+		var err error
+		if c.Pull.GetProgress() {
+			err = d.pullWithProgress(ctx, id, c.Pull, red)
+		} else {
+			err = d.rt.PullImage(ctx, c.Pull.GetImage(), c.Pull.GetAuth())
+		}
+		if err != nil {
+			return fail(err, red)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_Network:
+		if err := d.rt.EnsureNetwork(ctx, c.Network); err != nil {
+			return fail(err, nil)
+		}
+		if d.config != nil {
+			d.config.Network(ctx, c.Network.GetName()) // its apps read config from its gateway
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_Config:
+		if d.config == nil {
+			return &agentpb.CommandResult{Error: "project config is not served on this node"}
+		}
+		if err := d.config.Apply(ctx, c.Config); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_Health:
+		var h *agentpb.HealthResult
+		if c.Health.GetStreamOutput() && c.Health.GetContainerId() != "" {
+			h = d.checkHealthWithOutput(ctx, id, c.Health)
+		} else {
+			h = d.health.Check(ctx, c.Health)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Health{Health: h}}
+
+	case *agentpb.PanelMessage_Routes:
+		if err := d.applyEdge(c.Routes); err != nil {
+			return fail(err, nil)
+		}
+		r, warn, err := d.routes.Apply(ctx, c.Routes)
+		if err != nil {
+			return fail(err, nil)
+		}
+		return &agentpb.CommandResult{Ok: true, Error: warn, Result: &agentpb.CommandResult_Routes{Routes: r}}
+
+	case *agentpb.PanelMessage_EnvProxies:
+		if d.envProxies == nil {
+			return &agentpb.CommandResult{Error: "east-west proxies are not available on this node"}
+		}
+		r, warn, err := d.envProxies.Apply(ctx, c.EnvProxies)
+		if err != nil {
+			res := fail(err, nil)
+			if r != nil {
+				res.Result = &agentpb.CommandResult_EnvProxies{EnvProxies: r}
+			}
+			return res
+		}
+		return &agentpb.CommandResult{Ok: true, Error: warn, Result: &agentpb.CommandResult_EnvProxies{EnvProxies: r}}
+
+	case *agentpb.PanelMessage_ExternalAllowlist:
+		ext, okExt := d.envProxies.(ExternalPorts)
+		if !okExt {
+			return &agentpb.CommandResult{Error: "database external access is not available on this node"}
+		}
+		if err := ext.SetExternalAllowlist(ctx, c.ExternalAllowlist); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_Logs:
+		return d.streamLogs(ctx, id, c.Logs)
+
+	case *agentpb.PanelMessage_Build:
+		return d.build(ctx, id, c.Build)
+
+	case *agentpb.PanelMessage_Backup:
+		req := c.Backup
+		vals := []string{req.GetTarget().GetSecretKey()}
+		for _, v := range req.GetDbEnv() {
+			vals = append(vals, v)
+		}
+		red := redact.New(vals)
+		if d.backup == nil {
+			return &agentpb.CommandResult{Error: "backups are not available on this node"}
+		}
+		r, err := d.backup.Run(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Backup{Backup: r}}
+
+	case *agentpb.PanelMessage_Mesh:
+		if d.meshNode != nil {
+			r, err := d.meshNode.join(ctx, c.Mesh, meshHostname(d.nodeID))
+			if err != nil {
+				return fail(err, redact.New([]string{c.Mesh.GetAuthKey()}))
+			}
+			return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Mesh{Mesh: r}}
+		}
+		err := d.mesh.Join(ctx, &mesh.Request{
+			LoginServer: c.Mesh.GetLoginServer(), AuthKey: c.Mesh.GetAuthKey(), Tags: c.Mesh.GetTags(),
+		})
+		if err != nil {
+			return fail(err, redact.New([]string{c.Mesh.GetAuthKey()}))
+		}
+		return ok()
+	}
+	return &agentpb.CommandResult{Error: "unsupported command"}
+}
+
+func (d *dispatcher) streamLogs(ctx context.Context, id string, req *agentpb.StreamLogs) *agentpb.CommandResult {
+	err := d.rt.Logs(ctx, req, func(l docker.LogLine) {
+		d.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
+			StreamId:   id,
+			Kind:       agentpb.LogKind_LOG_KIND_CONTAINER,
+			InstanceId: l.InstanceID,
+			AtUnixNano: l.At.UnixNano(),
+			Stderr:     l.Stderr,
+			Data:       l.Data,
+		}}})
+	})
+	d.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
+		StreamId: id, Kind: agentpb.LogKind_LOG_KIND_CONTAINER, InstanceId: req.GetInstanceId(),
+		AtUnixNano: time.Now().UnixNano(), Eof: true,
+	}}})
+	if err != nil && ctx.Err() == nil {
+		return fail(err, redact.New(req.GetRedact()))
+	}
+	return ok()
+}
+
+func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *agentpb.CommandResult {
+	vals := append([]string(nil), req.GetRedact()...)
+	vals = append(vals, req.GetGitToken())
+	for _, v := range req.GetBuildSecrets() {
+		vals = append(vals, v)
+	}
+	vals = append(vals, authSecrets(req.GetPush())...)
+	red := redact.New(vals)
+	if d.builder == nil {
+		return &agentpb.CommandResult{Error: "builder not available on this node"}
+	}
+	// StopStream with this request id cancels the build (a cancelled or deleted deployment):
+	// the panel no longer waits for it, so BuildKit must not keep working for nothing.
+	sctx := ctx // log chunks still go out after a stop
+	ctx, cancel := context.WithCancel(ctx)
+	d.addStream(id, cancel)
+	defer func() {
+		cancel()
+		d.removeStream(id)
+	}()
+	// A push target: build into the local Docker store, then push through dockerd (which
+	// trusts the registry CA via certs.d); see dockerPusher.
+	push := req.GetPush()
+	if push.GetServer() != "" && d.pusher != nil {
+		if err := d.trustRegistry(push); err != nil {
+			return fail(fmt.Errorf("trust registry: %w", err), red)
+		}
+		local := proto.Clone(req).(*agentpb.Build)
+		local.Push = nil
+		req = local
+	} else {
+		push = nil
+	}
+	var mu sync.Mutex // the builder may log from several goroutines
+	lw := redact.NewLineWriter(red, func(line []byte) {
+		d.send(sctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
+			StreamId: id, Kind: agentpb.LogKind_LOG_KIND_BUILD,
+			AtUnixNano: time.Now().UnixNano(), Data: line,
+		}}})
+	})
+	res, err := d.builder.Build(ctx, req, func(chunk []byte) {
+		mu.Lock()
+		_, _ = lw.Write(chunk)
+		mu.Unlock()
+	})
+	mu.Lock()
+	lw.Flush()
+	mu.Unlock()
+	d.send(sctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Log{Log: &agentpb.LogChunk{
+		StreamId: id, Kind: agentpb.LogKind_LOG_KIND_BUILD, AtUnixNano: time.Now().UnixNano(), Eof: true,
+	}}})
+	if err != nil {
+		if d.streamStopped(id) {
+			return &agentpb.CommandResult{Error: "build cancelled by the panel"}
+		}
+		return fail(err, red)
+	}
+	if res == nil {
+		return fail(errors.New("builder returned no result"), nil)
+	}
+	if push != nil {
+		image := res.GetImage()
+		if image == "" {
+			image = req.GetImage()
+		}
+		if err := d.pusher.PushImage(ctx, image, push); err != nil {
+			return fail(err, red)
+		}
+	}
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Build{Build: res}}
+}

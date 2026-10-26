@@ -1,0 +1,12 @@
+{
+  "tagOwners": {
+    "tag:berth-ingress": [
+      "berth@"
+    ],
+    "tag:berth-worker": [
+      "berth@"
+    ]
+  },
+  "hosts": {},
+  "acls": []
+}

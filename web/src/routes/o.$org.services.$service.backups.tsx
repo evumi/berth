@@ -1,0 +1,213 @@
+import * as React from 'react'
+import { Link, createFileRoute } from '@tanstack/react-router'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ArchiveRestore, CalendarClock, ChevronDown, DatabaseBackup, HardDriveUpload } from 'lucide-react'
+import { api } from '@/lib/api'
+import { q, qk } from '@/lib/queries'
+import type { Backup, BackupStatus, DatabaseKind } from '@/lib/types'
+import { cn, fmtBytes } from '@/lib/utils'
+import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
+import type { Messages } from '@/i18n/zh'
+import { can, toastError, useOrgRole } from '@/components/shell'
+import { useServiceEnv } from '@/components/service-ctx'
+import { CopyButton, ErrorState, Mono } from '@/components/common'
+import { RestoreSteps } from '@/components/backups'
+import { envLabel } from '@/components/preview'
+import { StatusPill, type StatusTone } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardHeader } from '@/components/ui/card'
+import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
+import { NativeSelect } from '@/components/ui/input'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/menu'
+import { Callout, EmptyState, toast } from '@/components/ui/feedback'
+
+export const Route = createFileRoute('/o/$org/services/$service/backups')({
+  component: BackupsTab,
+})
+
+const col = columnHelper<Backup>()
+const tone: Record<BackupStatus, StatusTone> = {
+  running: 'building',
+  succeeded: 'live',
+  failed: 'failed',
+  expired: 'idle',
+}
+
+/** "03:00 UTC (11:00 here)" so a person in UTC+8 knows when it actually runs. */
+function hourLabel(t: Messages, h: number, lang: 'zh' | 'en') {
+  const d = new Date(Date.UTC(2000, 0, 1, h))
+  const local = d.toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
+  return t.backups.hourLabel(`${String(h).padStart(2, '0')}:00`, local)
+}
+
+function BackupsTab() {
+  const t = useT()
+  const lang = useLang()
+  const { org, svc, env } = useServiceEnv()
+  const qc = useQueryClient()
+  const canWrite = can(useOrgRole(org), 'member')
+  const isDb = svc.source.type === 'database'
+  const target = useQuery(q.backupTarget(org))
+  const backups = useQuery({ ...q.backups(org, svc.id), enabled: isDb })
+  const links = useQuery({ ...q.links(org, svc.id), enabled: isDb })
+  const [restoreOpen, setRestoreOpen] = React.useState(false)
+
+  const run = useMutation({
+    mutationFn: () => api.runBackup(org, svc.id, env.id),
+    onSuccess: (b) => {
+      qc.setQueryData(qk.backups(org, svc.id), (old: { items: Backup[]; next: string } | undefined) =>
+        old ? { ...old, items: [b, ...old.items] } : old,
+      )
+      void qc.invalidateQueries({ queryKey: qk.backups(org, svc.id) })
+      toast(t.backups.started)
+    },
+    onError: (e) => toastError(t, e),
+  })
+  const schedule = useMutation({
+    mutationFn: (hour: number) => api.putBackupSchedule(org, svc.id, hour),
+    onSuccess: (r) => {
+      qc.setQueryData(qk.links(org, svc.id), (old: typeof links.data) => (old ? { ...old, backup_hour: r.hour } : old))
+      toast(r.hour < 0 ? t.backups.scheduleOff : t.backups.scheduleSaved(hourLabel(t, r.hour, lang)))
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const columns = React.useMemo(
+    () => [
+      col.accessor('status', {
+        header: t.backups.columns.status,
+        cell: (c) => (
+          <StatusPill tone={tone[c.getValue()]}>{t.backups.status[c.getValue()]}</StatusPill>
+        ),
+      }),
+      col.accessor('at', {
+        header: t.backups.columns.time,
+        cell: (c) => (
+          <div className="whitespace-nowrap">
+            <div className="text-base text-title">{relTime(lang, c.getValue())}</div>
+            <div className="text-xs text-description">
+              {fmtDateTime(lang, c.getValue())} · {t.backups.trigger[c.row.original.trigger] ?? c.row.original.trigger}
+            </div>
+            {/* The file column is hidden below sm; keep the reason visible. */}
+            {c.row.original.error && (
+              <p className="mt-0.5 whitespace-normal text-xs text-danger-fg [overflow-wrap:anywhere] sm:hidden">{c.row.original.error}</p>
+            )}
+          </div>
+        ),
+      }),
+      col.accessor('size_bytes', {
+        header: t.backups.columns.size,
+        cell: (c) => <span className="whitespace-nowrap tabular-nums text-subtitle">{c.getValue() ? fmtBytes(c.getValue()) : '—'}</span>,
+      }),
+      col.accessor('object_key', {
+        header: t.backups.columns.object,
+        cell: (c) => {
+          const b = c.row.original
+          return (
+            <div className="min-w-0 max-w-[28rem]">
+              {b.object_key && (
+                <div className="flex min-w-0 items-center gap-1">
+                  <Mono className="min-w-0 truncate text-xs text-subtitle">{b.object_key}</Mono>
+                  <CopyButton value={b.object_key} className="shrink-0" />
+                </div>
+              )}
+              {b.error && <p className="mt-0.5 text-xs text-danger-fg [overflow-wrap:anywhere]">{b.error}</p>}
+            </div>
+          )
+        },
+      }),
+    ],
+    [t, lang],
+  )
+
+  if (!isDb) return <EmptyState icon={DatabaseBackup} title={t.db.notDatabase} />
+  if (backups.isError) return <ErrorState error={backups.error} onRetry={() => backups.refetch()} />
+
+  const hour = links.data?.backup_hour ?? -1
+  const noTarget = target.isSuccess && !target.data
+  const running = backups.data?.items.some((b) => b.status === 'running')
+
+  return (
+    <div className="flex flex-col gap-6">
+      {noTarget && (
+        <Callout
+          tone="warn"
+          title={t.backups.noTargetTitle}
+          action={
+            <Button size="sm" asChild>
+              <Link to="/o/$org/settings/backups" params={{ org }}>
+                {t.backups.setTarget}
+              </Link>
+            </Button>
+          }
+        >
+          {t.backups.noTargetBody}
+        </Callout>
+      )}
+
+      <Card>
+        <CardHeader
+          className="px-5 pt-5"
+          icon={<DatabaseBackup />}
+          title={t.backups.title}
+          description={t.backups.subtitle(envLabel(t, env))}
+          actions={
+            canWrite && (
+              <Button variant="primary" loading={run.isPending} disabled={noTarget || running} onClick={() => run.mutate()}>
+                {!run.isPending && <HardDriveUpload />}
+                {t.backups.runNow}
+              </Button>
+            )
+          }
+        />
+        <div className="mx-5 mt-4 flex flex-col gap-2 rounded-lg border border-border-light bg-fill-weak p-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <CalendarClock className="mt-0.5 size-4 shrink-0 text-description" />
+            <div className="min-w-0">
+              <div className="text-base font-medium text-title">{t.backups.schedule}</div>
+              <p className="font-desc text-xs text-description">{t.backups.scheduleHint}</p>
+            </div>
+          </div>
+          <NativeSelect
+            aria-label={t.backups.schedule}
+            value={String(hour)}
+            disabled={!canWrite || links.isPending || schedule.isPending}
+            onChange={(e) => schedule.mutate(Number(e.target.value))}
+            inputSize="md"
+            className="sm:w-72"
+          >
+            <option value="-1">{t.backups.scheduleNone}</option>
+            {Array.from({ length: 24 }, (_, h) => (
+              <option key={h} value={h}>
+                {t.backups.daily(hourLabel(t, h, lang))}
+              </option>
+            ))}
+          </NativeSelect>
+        </div>
+        {backups.isPending ? (
+          <TableSkeleton rows={3} cols={4} />
+        ) : backups.data.items.length === 0 ? (
+          <p className="px-5 py-12 text-center font-desc text-base text-description">{t.backups.empty}</p>
+        ) : (
+          <DataTable columns={columns} data={backups.data.items} getRowId={(b) => b.id} meta={{ size_bytes: { hideOnMobile: true }, object_key: { hideOnMobile: true } }} />
+        )}
+      </Card>
+
+      <Collapsible open={restoreOpen} onOpenChange={setRestoreOpen} className="rounded-lg border border-border-light bg-surface-medium shadow-xs">
+        <CollapsibleTrigger className="flex w-full items-center justify-between gap-3 rounded-lg px-5 py-4 text-left transition-colors hover:bg-fill-weak">
+          <span className="flex items-center gap-2.5">
+            <ArchiveRestore className="size-4 shrink-0 text-description" />
+            <span>
+              <span className="block text-md font-medium text-title">{t.backups.restoreTitle}</span>
+              <span className="block font-desc text-sm text-description">{t.backups.restoreSubtitle}</span>
+            </span>
+          </span>
+          <ChevronDown className={cn('size-4 text-description transition-transform duration-200', restoreOpen && 'rotate-180')} />
+        </CollapsibleTrigger>
+        <CollapsibleContent className="border-t border-border-light px-5 py-5">
+          <RestoreSteps kind={(svc.source.database_kind ?? 'postgres') as DatabaseKind} />
+        </CollapsibleContent>
+      </Collapsible>
+    </div>
+  )
+}

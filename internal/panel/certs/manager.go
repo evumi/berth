@@ -1,0 +1,447 @@
+package certs
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Keys seals certificate private keys with the master key (*secrets.Box satisfies it).
+type Keys interface {
+	SealCertKey(certID string, keyPEM []byte) (cipherText, nonce []byte, err error)
+	OpenCertKey(certID string, cipherText, nonce []byte) ([]byte, error)
+}
+
+// Config configures ACME. Zero values get the defaults noted.
+type Config struct {
+	// DataDir is the panel data dir; the ACME account goes in <DataDir>/acme.
+	DataDir string
+	// Email is the ACME account contact (optional).
+	Email string
+	// DirectoryURL: LetsEncrypt (default), LetsEncryptStaging, or PebbleLocal for development.
+	DirectoryURL string
+	// CACertsPEM are extra roots trusted for the ACME server's TLS (pebble's minica).
+	CACertsPEM []byte
+	// InsecureSkipVerify skips the ACME server's TLS check; refused unless DirectoryURL is on
+	// a loopback address (local pebble only).
+	InsecureSkipVerify bool
+	// BaseDomain is the platform base domain of generated hostnames ("" when sslip.io is used).
+	BaseDomain string
+	// ExtraHosts get certificates too (the panel hostname).
+	ExtraHosts []string
+	// CloudflareToken enables DNS-01, so generated names under BaseDomain share a wildcard
+	// certificate per parent name (e.g. *.<org>.preview.<base>) instead of one cert each.
+	CloudflareToken string
+	// MaxOrdersPerHour caps new orders across all names (default 20; LE allows 300/3h).
+	MaxOrdersPerHour int
+	// MaxOrdersPerOrgPerHour caps first issuances of one org's names (default half of
+	// MaxOrdersPerHour, at least 1), so one org adding many domains cannot use up the global
+	// cap. Renewals and the panel's own names do not count against it.
+	MaxOrdersPerOrgPerHour int
+	// Interval between renewal checks and retries (default 10 min).
+	Interval time.Duration
+	Now      func() time.Time
+	Log      *slog.Logger
+}
+
+func (c *Config) defaults() {
+	if c.DirectoryURL == "" {
+		c.DirectoryURL = LetsEncrypt
+	}
+	if c.MaxOrdersPerHour == 0 {
+		c.MaxOrdersPerHour = 20
+	}
+	if c.MaxOrdersPerOrgPerHour == 0 {
+		c.MaxOrdersPerOrgPerHour = max(1, c.MaxOrdersPerHour/2)
+	}
+	if c.Interval == 0 {
+		c.Interval = 10 * time.Minute
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Log == nil {
+		c.Log = slog.Default()
+	}
+	c.BaseDomain = strings.ToLower(strings.TrimSuffix(c.BaseDomain, "."))
+}
+
+// Manager keeps a certificate for every domain. It implements core.CertRequester.
+type Manager struct {
+	cfg    Config
+	st     store.Store
+	keys   Keys
+	routes core.RouteRefresher
+	issuer Issuer
+	http   *HTTPChallenges
+	log    *slog.Logger
+	kick   chan struct{}
+
+	syncMu    sync.Mutex
+	mu        sync.Mutex
+	orders    []time.Time
+	orgOrders map[string][]time.Time // first issuances per org in the last hour
+	backoff   map[string]backoffState
+}
+
+type backoffState struct {
+	fails int
+	next  time.Time
+}
+
+var _ core.CertRequester = (*Manager)(nil)
+
+// New returns a Manager that uses lego. routes is told to re-push after certificates change.
+func New(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher) (*Manager, error) {
+	cfg.defaults()
+	ch := NewHTTPChallenges(st)
+	iss, err := NewLegoIssuer(cfg, keys, ch)
+	if err != nil {
+		return nil, err
+	}
+	return newManager(cfg, st, keys, routes, iss, ch), nil
+}
+
+// NewWithIssuer is New with a custom Issuer (tests).
+func NewWithIssuer(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher, iss Issuer) *Manager {
+	cfg.defaults()
+	return newManager(cfg, st, keys, routes, iss, NewHTTPChallenges(st))
+}
+
+func newManager(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher, iss Issuer, ch *HTTPChallenges) *Manager {
+	ch.now = cfg.Now
+	return &Manager{
+		cfg: cfg, st: st, keys: keys, routes: routes, issuer: iss, http: ch, log: cfg.Log,
+		kick: make(chan struct{}, 1), backoff: map[string]backoffState{}, orgOrders: map[string][]time.Time{},
+	}
+}
+
+// Challenges is the HTTP-01 provider (for issuers built outside New).
+func (m *Manager) Challenges() *HTTPChallenges { return m.http }
+
+// ChallengeHandler answers ACME HTTP-01 requests; mount it at ChallengePath.
+func (m *Manager) ChallengeHandler() http.Handler { return m.http }
+
+// DomainsChanged implements core.CertRequester: it schedules a sync and returns at once.
+func (m *Manager) DomainsChanged() {
+	select {
+	case m.kick <- struct{}{}:
+	default:
+	}
+}
+
+// Run syncs at start, on every DomainsChanged and every Interval until ctx ends.
+func (m *Manager) Run(ctx context.Context) error {
+	t := time.NewTicker(m.cfg.Interval)
+	defer t.Stop()
+	for {
+		if err := m.Sync(ctx); err != nil && ctx.Err() == nil {
+			m.log.Warn("certificate sync", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+		case <-m.kick:
+		}
+	}
+}
+
+// plan is one certificate the domains need.
+type plan struct {
+	id      string
+	name    string // hostname or *.parent
+	dns01   bool
+	domains []core.Domain
+}
+
+var hostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+
+// CertID is the id of the certificate for a name (hostname or wildcard).
+func CertID(name string) string {
+	h := sha256.Sum256([]byte(name))
+	return "crt_" + hex.EncodeToString(h[:10])
+}
+
+func (m *Manager) plans(domains []core.Domain) []plan {
+	dns := m.issuer.DNS01() && m.cfg.BaseDomain != ""
+	byName := map[string]*plan{}
+	add := func(host string, generated bool, d *core.Domain) {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		if !hostRE.MatchString(host) {
+			return
+		}
+		name, wild := host, false
+		if dns && generated && strings.HasSuffix(host, "."+m.cfg.BaseDomain) {
+			name, wild = "*."+host[strings.IndexByte(host, '.')+1:], true
+		}
+		p := byName[name]
+		if p == nil {
+			p = &plan{id: CertID(name), name: name, dns01: wild}
+			byName[name] = p
+		}
+		if d != nil {
+			p.domains = append(p.domains, *d)
+		}
+	}
+	for i := range domains {
+		add(domains[i].Hostname, domains[i].Generated, &domains[i])
+	}
+	for _, h := range m.cfg.ExtraHosts {
+		add(h, false, nil)
+	}
+	out := make([]plan, 0, len(byName))
+	for _, p := range byName {
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
+// Sync obtains missing certificates, renews due ones, updates domain cert status and re-pushes
+// routes when anything changed.
+func (m *Manager) Sync(ctx context.Context) error {
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	domains, err := m.st.System().AllDomains(ctx)
+	if err != nil {
+		return fmt.Errorf("load domains: %w", err)
+	}
+	certs, err := m.st.System().Certificates(ctx)
+	if err != nil {
+		return fmt.Errorf("load certificates: %w", err)
+	}
+	byID := map[string]core.Certificate{}
+	for _, c := range certs {
+		byID[c.ID] = c
+	}
+	changed := false
+	now := m.cfg.Now()
+	var due []dueOrder
+	for _, p := range m.plans(domains) {
+		c, have := byID[p.id]
+		valid := have && len(c.CertPEM) > 0 && now.Before(c.NotAfter)
+		if valid && now.Before(c.RenewAfter) {
+			m.setStatus(ctx, p.domains, "issued", "")
+			continue
+		}
+		due = append(due, dueOrder{plan: p, valid: valid, renewal: have && len(c.CertPEM) > 0, notAfter: c.NotAfter})
+	}
+	for _, o := range orderQueue(due) {
+		p := o.plan
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		now := m.cfg.Now()
+		if !m.mayOrder(p.id, o.org(), o.renewal, now) {
+			if o.valid {
+				m.setStatus(ctx, p.domains, "issued", "")
+			}
+			continue
+		}
+		err := m.obtain(ctx, p)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			next := m.failed(p.id, now)
+			m.log.Warn("certificate order failed", "name", p.name, "retry_at", next, "err", err)
+			if !o.valid {
+				m.setStatus(ctx, p.domains, "failed", m.errText(err))
+			}
+			continue
+		}
+		m.succeeded(p.id)
+		m.setStatus(ctx, p.domains, "issued", "")
+		changed = true
+	}
+	if changed && m.routes != nil {
+		if err := m.routes.RefreshRoutes(ctx); err != nil {
+			m.log.Warn("push routes after certificate change", "err", err)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) obtain(ctx context.Context, p plan) error {
+	certPEM, keyPEM, err := m.issuer.Obtain(ctx, []string{p.name}, p.dns01)
+	if err != nil {
+		return err
+	}
+	leaf, err := leafOf(certPEM)
+	if err != nil {
+		return err
+	}
+	cipher, nonce, err := m.keys.SealCertKey(p.id, keyPEM)
+	if err != nil {
+		return fmt.Errorf("seal key: %w", err)
+	}
+	renew := leaf.NotBefore.Add(leaf.NotAfter.Sub(leaf.NotBefore) * 2 / 3)
+	if at, ok := m.issuer.RenewAt(ctx, leaf); ok && at.Before(leaf.NotAfter) {
+		renew = at
+	}
+	c := &core.Certificate{
+		ID: p.id, Domains: []string{p.name}, CertPEM: certPEM, KeyCipher: cipher, KeyNonce: nonce,
+		NotAfter: leaf.NotAfter, RenewAfter: renew, UpdatedAt: m.cfg.Now(),
+	}
+	if err := m.st.System().UpsertCertificate(ctx, c); err != nil {
+		return fmt.Errorf("store certificate: %w", err)
+	}
+	m.log.Info("certificate issued", "name", p.name, "not_after", leaf.NotAfter, "renew_after", renew)
+	return nil
+}
+
+func leafOf(certPEM []byte) (*x509.Certificate, error) {
+	blk, _ := pem.Decode(certPEM)
+	if blk == nil {
+		return nil, errors.New("CA returned no certificate")
+	}
+	return x509.ParseCertificate(blk.Bytes)
+}
+
+func (m *Manager) setStatus(ctx context.Context, ds []core.Domain, status, msg string) {
+	for _, d := range ds {
+		if d.CertStatus == status && d.CertError == msg {
+			continue
+		}
+		d.CertStatus, d.CertError = status, msg
+		if err := m.st.Org(d.OrgID).UpdateDomain(ctx, &d); err != nil && !errors.Is(err, core.ErrNotFound) {
+			m.log.Warn("update domain cert status", "domain", d.ID, "err", err)
+		}
+	}
+}
+
+// errText is the message shown on the domain. CA errors are not secret, but keep them short
+// and make sure the DNS token can never appear.
+func (m *Manager) errText(err error) string {
+	s := err.Error()
+	if t := m.cfg.CloudflareToken; t != "" {
+		s = strings.ReplaceAll(s, t, "***")
+	}
+	if len(s) > 500 {
+		s = s[:500] + "…"
+	}
+	return s
+}
+
+// dueOrder is a certificate that needs an order now.
+type dueOrder struct {
+	plan     plan
+	valid    bool // a current certificate exists (renewal before expiry)
+	renewal  bool // the name had a certificate before
+	notAfter time.Time
+}
+
+// org is the tenant that asked for the name ("" for the panel's own names).
+func (o dueOrder) org() string {
+	if len(o.plan.domains) == 0 {
+		return ""
+	}
+	return o.plan.domains[0].OrgID
+}
+
+// orderQueue puts the panel's names first, then renewals (soonest expiry first), then new
+// names one org at a time (round robin), so neither a flood of one org's new domains nor the
+// global cap can starve renewals or other orgs.
+func orderQueue(due []dueOrder) []dueOrder {
+	var platform, renew []dueOrder
+	byOrg := map[string][]dueOrder{}
+	var orgs []string
+	for _, o := range due {
+		switch {
+		case o.org() == "":
+			platform = append(platform, o)
+		case o.renewal:
+			renew = append(renew, o)
+		default:
+			if byOrg[o.org()] == nil {
+				orgs = append(orgs, o.org())
+			}
+			byOrg[o.org()] = append(byOrg[o.org()], o)
+		}
+	}
+	sort.SliceStable(renew, func(i, j int) bool { return renew[i].notAfter.Before(renew[j].notAfter) })
+	sort.Strings(orgs)
+	out := append(platform, renew...)
+	for more := true; more; {
+		more = false
+		for _, org := range orgs {
+			if q := byOrg[org]; len(q) > 0 {
+				out = append(out, q[0])
+				byOrg[org] = q[1:]
+				more = true
+			}
+		}
+	}
+	return out
+}
+
+// mayOrder applies the per-name backoff, the global hourly order cap and, for first issuances
+// of a tenant's names, the per-org hourly cap, and reserves an order.
+func (m *Manager) mayOrder(id, org string, renewal bool, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if b, ok := m.backoff[id]; ok && now.Before(b.next) {
+		return false
+	}
+	m.orders = lastHour(m.orders, now)
+	if len(m.orders) >= m.cfg.MaxOrdersPerHour {
+		m.log.Warn("certificate order cap reached; waiting", "max_per_hour", m.cfg.MaxOrdersPerHour)
+		return false
+	}
+	perOrg := org != "" && !renewal
+	if perOrg {
+		m.orgOrders[org] = lastHour(m.orgOrders[org], now)
+		if len(m.orgOrders[org]) >= m.cfg.MaxOrdersPerOrgPerHour {
+			return false
+		}
+		m.orgOrders[org] = append(m.orgOrders[org], now)
+	}
+	m.orders = append(m.orders, now)
+	return true
+}
+
+func lastHour(ts []time.Time, now time.Time) []time.Time {
+	kept := ts[:0]
+	for _, t := range ts {
+		if now.Sub(t) < time.Hour {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
+// failed records a failure: retry after 5 min, doubling up to 24 h.
+func (m *Manager) failed(id string, now time.Time) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b := m.backoff[id]
+	b.fails++
+	d := 5 * time.Minute << min(b.fails-1, 10)
+	if d > 24*time.Hour {
+		d = 24 * time.Hour
+	}
+	b.next = now.Add(d)
+	m.backoff[id] = b
+	return b.next
+}
+
+func (m *Manager) succeeded(id string) {
+	m.mu.Lock()
+	delete(m.backoff, id)
+	m.mu.Unlock()
+}

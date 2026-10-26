@@ -1,0 +1,267 @@
+#!/bin/sh
+# Berth node installer, served by the panel at /install.sh.
+#
+#   curl -fsSL <panel>/install.sh | sh -s -- --panel HOST:7001 --token TOKEN --ca-sha256 FP [--ingress]
+#
+# Only the values below are filled in by the panel (from its own configuration and the agent
+# binaries on its disk, validated server-side). Everything else comes from flags, which are
+# validated against strict character sets and always used quoted.
+#
+# Everything that acts lives in main, called on the last line, so a truncated download does
+# nothing.
+set -eu
+
+PANEL_URL='[[.PanelURL]]'
+TRAEFIK_IMAGE='[[.TraefikImage]]'
+REGISTRY_ADDR='[[.RegistryAddr]]'
+MESH='[[.Mesh]]'
+INSECURE='[[.Insecure]]'
+AGENT_SHA256_AMD64='[[.SHA256Amd64]]'
+AGENT_SHA256_ARM64='[[.SHA256Arm64]]'
+
+# BERTH_INSTALL_ROOT prefixes every path the script writes (tests only).
+ROOT=${BERTH_INSTALL_ROOT:-}
+BIN="$ROOT/usr/local/bin/berth-agent"
+UNIT="$ROOT/etc/systemd/system/berth-agent.service"
+TRAEFIK_API='http://127.0.0.1:8082'
+
+PANEL=''
+TOKEN=''
+CA_SHA256=''
+INGRESS=0
+DATA_DIR='/var/lib/berth/agent'
+BACKEND_IP=''
+PUBLIC_IP=''
+NODE_NAME=''
+CHECK_ONLY=0
+
+die() {
+	printf 'berth install: %s\n' "$*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<'USAGE'
+usage: install.sh --panel HOST:PORT --token TOKEN --ca-sha256 FINGERPRINT [options]
+
+  --panel HOST:PORT      panel gRPC address (from the join command)
+  --token TOKEN          one-time join token
+  --ca-sha256 FP         panel CA fingerprint (pinned during enrollment)
+  --ingress              this node is an ingress: also run Traefik on ports 80/443
+  --data-dir DIR         agent data directory (default /var/lib/berth/agent)
+  --backend-ip IP        address container ports publish on (default: mesh IP, else 127.0.0.1)
+  --public-ip IP         public IP of this node
+  --hostname NAME        node name shown in the panel (default: system hostname)
+  --check-args           validate the arguments, print them and exit
+USAGE
+}
+
+need_value() {
+	[ "$2" -ge 2 ] || die "$1 needs a value"
+}
+
+main() {
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--panel) need_value "$1" $#; PANEL=$2; shift 2 ;;
+	--panel=*) PANEL=${1#*=}; shift ;;
+	--token) need_value "$1" $#; TOKEN=$2; shift 2 ;;
+	--token=*) TOKEN=${1#*=}; shift ;;
+	--ca-sha256) need_value "$1" $#; CA_SHA256=$2; shift 2 ;;
+	--ca-sha256=*) CA_SHA256=${1#*=}; shift ;;
+	--ingress) INGRESS=1; shift ;;
+	--data-dir) need_value "$1" $#; DATA_DIR=$2; shift 2 ;;
+	--data-dir=*) DATA_DIR=${1#*=}; shift ;;
+	--backend-ip) need_value "$1" $#; BACKEND_IP=$2; shift 2 ;;
+	--backend-ip=*) BACKEND_IP=${1#*=}; shift ;;
+	--public-ip) need_value "$1" $#; PUBLIC_IP=$2; shift 2 ;;
+	--public-ip=*) PUBLIC_IP=${1#*=}; shift ;;
+	--hostname) need_value "$1" $#; NODE_NAME=$2; shift 2 ;;
+	--hostname=*) NODE_NAME=${1#*=}; shift ;;
+	--check-args) CHECK_ONLY=1; shift ;;
+	-h | --help) usage; exit 0 ;;
+	*) die "unknown argument: $1 (see --help)" ;;
+	esac
+done
+
+# ---------- validation: every value ends up in argv or the systemd unit ----------
+
+case "$PANEL" in
+'' | -* | *[!]A-Za-z0-9.:[-]*) die "--panel must be host:port (letters, digits, '.', ':', '-', '[', ']')" ;;
+esac
+case "$PANEL" in
+*:*) ;;
+*) die "--panel must include the port, e.g. panel.example.com:7001" ;;
+esac
+case "$TOKEN" in
+'' | *[!A-Za-z0-9_]*) die "--token is missing or malformed" ;;
+esac
+case "$CA_SHA256" in
+'' | *[!A-Fa-f0-9:]*) die "--ca-sha256 is missing or malformed" ;;
+esac
+case "$DATA_DIR" in
+/*) ;;
+*) die "--data-dir must be an absolute path" ;;
+esac
+case "$DATA_DIR" in
+*[!A-Za-z0-9._/-]* | *..*) die "--data-dir may only contain letters, digits, '.', '_', '-', '/'" ;;
+esac
+# The directory is created and chmod'ed 0700: never a system directory.
+case "$DATA_DIR" in
+/ | /bin| /boot | /dev | /etc | /home | /lib | /lib32 | /lib64 | /opt | /proc | /root | /run | /sbin | /srv | /sys | /tmp | /usr | /usr/bin | /usr/lib | /usr/local | /usr/local/bin | /usr/sbin | /var | /var/lib | /var/log | /var/run | /etc/* | /bin/* | /sbin/* | /boot/* | /dev/* | /proc/* | /sys/*)
+	die "--data-dir must not be a system directory: $DATA_DIR" ;;
+*/ | *//* | */./* | */.) die "--data-dir must be a normalized path (no trailing '/', '//' or '.')" ;;
+esac
+for ip in "$BACKEND_IP" "$PUBLIC_IP"; do
+	case "$ip" in
+	*[!0-9A-Fa-f.:]*) die "invalid IP address: $ip" ;;
+	esac
+done
+case "$NODE_NAME" in
+-* | *[!A-Za-z0-9.-]*) die "--hostname may only contain letters, digits, '.', '-'" ;;
+esac
+
+if [ "$INSECURE" = 1 ]; then
+	{
+		echo "berth install: ##############################################################"
+		echo "berth install: WARNING: the panel serves this installer over plain http ($PANEL_URL)."
+		echo "berth install: Anyone on the network path can replace the script or the agent binary."
+		echo "berth install: Only continue on a network you trust; use an https --panel-url otherwise."
+		echo "berth install: ##############################################################"
+	} >&2
+fi
+
+if [ "$CHECK_ONLY" = 1 ]; then
+	printf 'panel=%s\ntoken=%s\nca_sha256=%s\ningress=%s\ndata_dir=%s\nbackend_ip=%s\npublic_ip=%s\nhostname=%s\n' \
+		"$PANEL" "$TOKEN" "$CA_SHA256" "$INGRESS" "$DATA_DIR" "$BACKEND_IP" "$PUBLIC_IP" "$NODE_NAME"
+	exit 0
+fi
+
+# ---------- host checks ----------
+
+[ "$(id -u)" = 0 ] || die "run as root (curl ... | sudo sh -s -- ...)"
+command -v curl >/dev/null 2>&1 || die "curl is required"
+command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required (coreutils)"
+command -v systemctl >/dev/null 2>&1 || die "systemd is required"
+if ! command -v docker >/dev/null 2>&1; then
+	die "Docker is required. Install Docker Engine first: https://docs.docker.com/engine/install/ (e.g. curl -fsSL https://get.docker.com | sh)"
+fi
+docker info >/dev/null 2>&1 || die "Docker is installed but not running (systemctl start docker)"
+if [ ! -c /dev/net/tun ]; then
+	if [ "$MESH" = 1 ]; then
+		die "/dev/net/tun is missing: the node mesh needs TUN (on a VPS, enable TUN/TAP in the provider panel)"
+	fi
+	echo "berth install: warning: /dev/net/tun is missing; this node cannot join a mesh later" >&2
+fi
+if [ "$MESH" = 1 ] && ! command -v tailscale >/dev/null 2>&1; then
+	die "the panel runs a node mesh: install the Tailscale client first (https://tailscale.com/download/linux, e.g. curl -fsSL https://tailscale.com/install.sh | sh). The panel logs it in to its own Headscale; do not log in to tailscale.com."
+fi
+
+case "$(uname -m)" in
+x86_64 | amd64) ARCH=amd64; WANT=$AGENT_SHA256_AMD64 ;;
+aarch64 | arm64) ARCH=arm64; WANT=$AGENT_SHA256_ARM64 ;;
+*) die "unsupported architecture: $(uname -m)" ;;
+esac
+
+# ---------- agent binary ----------
+
+# The checksum is part of this script (computed by the panel from the binary on its disk),
+# not fetched next to the binary, so a swapped download cannot bring its own.
+case "$WANT" in
+'') die "the panel has no berth-agent binary for $ARCH (panel flag --agent-binaries)" ;;
+*[!a-f0-9]*) die "malformed agent checksum in the installer" ;;
+esac
+[ "${#WANT}" = 64 ] || die "malformed agent checksum in the installer"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT INT TERM
+echo "berth install: downloading berth-agent ($ARCH)"
+curl -fsSL "$PANEL_URL/downloads/berth-agent-linux-$ARCH" -o "$TMP/berth-agent" || die "download failed"
+GOT=$(sha256sum "$TMP/berth-agent" | cut -d ' ' -f 1)
+[ "$WANT" = "$GOT" ] || die "checksum mismatch for the downloaded agent"
+mkdir -p "$(dirname "$BIN")"
+cp "$TMP/berth-agent" "$BIN.new"
+chmod 0755 "$BIN.new"
+mv -f "$BIN.new" "$BIN"
+
+# ---------- enrollment ----------
+
+mkdir -p "$ROOT$DATA_DIR"
+chmod 0700 "$ROOT$DATA_DIR"
+if [ -f "$ROOT$DATA_DIR/node.json" ]; then
+	echo "berth install: already enrolled ($DATA_DIR/node.json); skipping enrollment"
+else
+	set -- enroll --panel "$PANEL" --ca-sha256 "$CA_SHA256" --data-dir "$ROOT$DATA_DIR"
+	if [ -n "$NODE_NAME" ]; then
+		set -- "$@" --hostname "$NODE_NAME"
+	fi
+	# The token goes through the environment, not argv.
+	BERTH_JOIN_TOKEN=$TOKEN "$BIN" "$@" || die "enrollment failed"
+fi
+if [ -n "$REGISTRY_ADDR" ]; then
+	"$BIN" trust-registry --data-dir "$ROOT$DATA_DIR" --server "$REGISTRY_ADDR" --certs-dir "$ROOT/etc/docker/certs.d" ||
+		die "could not trust the panel registry"
+fi
+
+# ---------- Traefik (ingress nodes) ----------
+
+if [ "$INGRESS" = 1 ]; then
+	DYN="$ROOT$DATA_DIR/traefik/dynamic"
+	mkdir -p "$DYN"
+	chmod 0700 "$DYN"
+	if docker container inspect berth-traefik >/dev/null 2>&1; then
+		docker rm -f berth-traefik >/dev/null
+	fi
+	echo "berth install: starting Traefik ($TRAEFIK_IMAGE) on ports 80/443"
+	docker run -d --name berth-traefik --restart unless-stopped --network host \
+		--label berth.system=traefik \
+		-v "$DYN:$DYN:ro" \
+		"$TRAEFIK_IMAGE" \
+		--entrypoints.web.address=:80 \
+		--entrypoints.websecure.address=:443 \
+		--api.insecure=true \
+		--entrypoints.traefik.address=127.0.0.1:8082 \
+		--metrics.prometheus=true \
+		--metrics.prometheus.addrouterslabels=true \
+		--entrypoints.metrics.address=127.0.0.1:8083 \
+		--metrics.prometheus.entrypoint=metrics \
+		--providers.file.directory="$DYN" \
+		--providers.file.watch=true \
+		--providers.providersThrottleDuration=200ms \
+		--log.level=INFO >/dev/null || die "could not start Traefik"
+fi
+
+# ---------- systemd unit ----------
+
+set -- run --panel "$PANEL" --data-dir "$ROOT$DATA_DIR"
+if [ "$INGRESS" = 1 ]; then
+	set -- "$@" --traefik-api "$TRAEFIK_API" --traefik-metrics http://127.0.0.1:8083/metrics --edge 127.0.0.1:8090
+fi
+if [ -n "$BACKEND_IP" ]; then
+	set -- "$@" --backend-ip "$BACKEND_IP"
+fi
+if [ -n "$PUBLIC_IP" ]; then
+	set -- "$@" --public-ip "$PUBLIC_IP"
+fi
+mkdir -p "$(dirname "$UNIT")"
+{
+	echo "[Unit]"
+	echo "Description=Berth node agent"
+	echo "After=network-online.target docker.service tailscaled.service"
+	echo "Wants=network-online.target docker.service"
+	echo ""
+	echo "[Service]"
+	echo "ExecStart=/usr/local/bin/berth-agent $*"
+	echo "Restart=always"
+	echo "RestartSec=5"
+	echo ""
+	echo "[Install]"
+	echo "WantedBy=multi-user.target"
+} >"$UNIT.new"
+mv -f "$UNIT.new" "$UNIT"
+systemctl daemon-reload
+systemctl enable berth-agent.service >/dev/null 2>&1 || die "systemctl enable failed"
+systemctl restart berth-agent.service || die "systemctl restart failed"
+echo "berth install: done. The node shows up in the panel within a few seconds (journalctl -u berth-agent)."
+}
+
+main "$@"

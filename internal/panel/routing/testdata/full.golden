@@ -1,0 +1,80 @@
+http:
+  routers:
+    berth-acme:
+      entryPoints:
+        - web
+      rule: PathPrefix(`/.well-known/acme-challenge/`)
+      priority: 1073741824
+      service: berth-panel
+    berth-http-redirect:
+      entryPoints:
+        - web
+      rule: PathPrefix(`/`)
+      priority: 1
+      middlewares:
+        - berth-redirect-https
+      service: noop@internal
+    berth-panel:
+      entryPoints:
+        - websecure
+      rule: Host(`panel.example.com`)
+      priority: 1073741824
+      service: berth-panel
+      tls: {}
+    dom-dom_a:
+      entryPoints:
+        - websecure
+      rule: Host(`api.example.org`)
+      service: svc-svc_api-env_p
+      tls: {}
+    dom-dom_b:
+      entryPoints:
+        - websecure
+      rule: Host(`web-production.acme.apps.example.com`)
+      service: svc-svc_web-env_p
+      tls: {}
+  middlewares:
+    berth-redirect-https:
+      redirectScheme:
+        scheme: https
+        permanent: true
+  services:
+    berth-panel:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:7000
+        passHostHeader: true
+    svc-svc_api-env_p:
+      weighted:
+        services:
+          - name: svc-svc_api-env_p-w90
+            weight: 90
+          - name: svc-svc_api-env_p-w10
+            weight: 10
+    svc-svc_api-env_p-w10:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:32010
+        passHostHeader: true
+    svc-svc_api-env_p-w90:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:32011
+          - url: http://127.0.0.1:32012
+        passHostHeader: true
+    svc-svc_web-env_p:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:32001
+          - url: http://127.0.0.1:32003
+        passHostHeader: true
+        healthCheck:
+          path: /healthz
+          interval: 10s
+          timeout: 3s
+tls:
+  certificates:
+    - certFile: ${BERTH_CERT_DIR}/crt_panel.crt
+      keyFile: ${BERTH_CERT_DIR}/crt_panel.key
+    - certFile: ${BERTH_CERT_DIR}/crt_web.crt
+      keyFile: ${BERTH_CERT_DIR}/crt_web.key

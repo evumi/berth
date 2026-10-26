@@ -1,0 +1,490 @@
+package sqlite
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// TestCrossTenant runs every OrgStore method from org B against org A's objects. A method that
+// takes an ID must return core.ErrNotFound; list methods must not return A's rows; writes must
+// leave A untouched. The test fails if an OrgStore method has no case, so a new method cannot
+// be added without a cross-tenant check.
+func TestCrossTenant(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	a := buildGraph(t, db, "alpha", 111)
+	b := buildGraph(t, db, "bravo", 222)
+	sb := db.Org(b.org.ID)
+
+	notFound := func(t *testing.T, err error) {
+		t.Helper()
+		if !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("want ErrNotFound, got %v", err)
+		}
+	}
+	// noA fails if any element of a slice carries org A's id (field OrgID) or one of A's ids.
+	noA := func(t *testing.T, list any) {
+		t.Helper()
+		v := reflect.ValueOf(list)
+		for i := 0; i < v.Len(); i++ {
+			el := v.Index(i)
+			if f := el.FieldByName("OrgID"); f.IsValid() && f.String() == a.org.ID {
+				t.Fatalf("returned a row of org A: %+v", el.Interface())
+			}
+			if f := el.FieldByName("ID"); f.IsValid() {
+				for _, id := range []string{a.user.ID, a.member.ID, a.project.ID, a.prod.ID, a.service.ID, a.deployment.ID, a.instance.ID} {
+					if f.String() == id {
+						t.Fatalf("returned A's object %s", id)
+					}
+				}
+			}
+		}
+	}
+
+	cases := map[string]func(t *testing.T){
+		"OrgID": func(t *testing.T) {
+			if sb.OrgID() != b.org.ID {
+				t.Fatal("wrong org id")
+			}
+		},
+		"Get": func(t *testing.T) {
+			o, err := sb.Get(ctx)
+			must(t, err)
+			if o.ID != b.org.ID {
+				t.Fatal("Get returned another org")
+			}
+		},
+		"UpdateQuotas": func(t *testing.T) {
+			// The org id comes from the store, never from the argument.
+			must(t, sb.UpdateQuotas(ctx, &core.Org{ID: a.org.ID, Name: "hijack", MaxServices: 1, TerminalForMembers: true}))
+			o, err := db.Org(a.org.ID).Get(ctx)
+			must(t, err)
+			if o.Name != "alpha" || o.MaxServices != 0 || o.TerminalForMembers {
+				t.Fatal("org A was modified")
+			}
+		},
+		"UpdateOrg": func(t *testing.T) {
+			name, on, n := "hijack", true, 1
+			must(t, sb.UpdateOrg(ctx, store.OrgUpdate{Name: &name, MaxServices: &n, TerminalForMembers: &on}))
+			o, err := db.Org(a.org.ID).Get(ctx)
+			must(t, err)
+			if o.Name != "alpha" || o.MaxServices != 0 || o.TerminalForMembers {
+				t.Fatal("org A was modified")
+			}
+			notFound(t, db.Org("org_doesnotexist").UpdateOrg(ctx, store.OrgUpdate{Name: &name}))
+		},
+		"Members": func(t *testing.T) {
+			ms, us, err := sb.Members(ctx)
+			must(t, err)
+			noA(t, ms)
+			noA(t, us)
+		},
+		"AddMember": func(t *testing.T) {
+			notFound(t, db.Org("org_doesnotexist").AddMember(ctx, a.member.ID, core.RoleViewer))
+		},
+		"SetMemberRole": func(t *testing.T) { notFound(t, sb.SetMemberRole(ctx, a.member.ID, core.RoleOwner)) },
+		"RemoveMember":  func(t *testing.T) { notFound(t, sb.RemoveMember(ctx, a.member.ID)) },
+		"CreateProject": func(t *testing.T) {
+			// A caller-supplied org id is ignored; the project lands in B.
+			p := &core.Project{OrgID: a.org.ID, Slug: "fresh", Name: "x"}
+			env, err := sb.CreateProject(ctx, p)
+			must(t, err)
+			if p.OrgID != b.org.ID || env.OrgID != b.org.ID {
+				t.Fatal("project created outside B")
+			}
+		},
+		"Project":  func(t *testing.T) { _, err := sb.Project(ctx, a.project.ID); notFound(t, err) },
+		"Projects": func(t *testing.T) { l, err := sb.Projects(ctx); must(t, err); noA(t, l) },
+		"UpdateProject": func(t *testing.T) {
+			notFound(t, sb.UpdateProject(ctx, &core.Project{ID: a.project.ID, Slug: "z", Name: "z"}))
+		},
+		"DeleteProject": func(t *testing.T) { notFound(t, sb.DeleteProject(ctx, a.project.ID)) },
+		"MarkProjectDeleting": func(t *testing.T) {
+			notFound(t, sb.MarkProjectDeleting(ctx, a.project.ID))
+			p, err := db.Org(a.org.ID).Project(ctx, a.project.ID)
+			must(t, err)
+			s, err := db.Org(a.org.ID).Service(ctx, a.service.ID)
+			must(t, err)
+			if p.Deleting || s.Deleting {
+				t.Fatal("org A's project was tombstoned")
+			}
+		},
+		"CreateEnvironment": func(t *testing.T) {
+			notFound(t, sb.CreateEnvironment(ctx, &core.Environment{ProjectID: a.project.ID, Kind: core.EnvPreview, Name: "pr-9"}))
+		},
+		"Environment":  func(t *testing.T) { _, err := sb.Environment(ctx, a.prod.ID); notFound(t, err) },
+		"Environments": func(t *testing.T) { l, err := sb.Environments(ctx, a.project.ID); must(t, err); noA(t, l) },
+		"EnvironmentForPR": func(t *testing.T) {
+			_, err := sb.EnvironmentForPR(ctx, a.project.ID, a.repoID, a.preview.PRNumber)
+			notFound(t, err)
+		},
+		"UpdateEnvironment": func(t *testing.T) {
+			e := *a.preview
+			e.Status = core.EnvDeleted
+			notFound(t, sb.UpdateEnvironment(ctx, &e))
+		},
+		"UpdateEnvironmentIf": func(t *testing.T) {
+			e := *a.preview
+			e.Status = core.EnvDeleted
+			notFound(t, sb.UpdateEnvironmentIf(ctx, &e, a.preview.Status, a.preview.HeadSHA))
+		},
+		"UpdateEnvironmentLastActive": func(t *testing.T) {
+			notFound(t, sb.UpdateEnvironmentLastActive(ctx, a.preview.ID, time.Now().Add(time.Hour)))
+			e, err := db.Org(a.org.ID).Environment(ctx, a.preview.ID)
+			must(t, err)
+			if e.LastActive.After(time.Now()) {
+				t.Fatal("A's last_active was moved")
+			}
+		},
+		"UpdateEnvironmentStatus": func(t *testing.T) {
+			notFound(t, sb.UpdateEnvironmentStatus(ctx, a.preview.ID, core.EnvActive, core.EnvDeleted, "", time.Time{}))
+		},
+		"CreateService": func(t *testing.T) {
+			s := &core.Service{ProjectID: a.project.ID, Slug: "evil", Name: "evil", Source: core.Source{Type: core.SourceImage, Image: "x"}}
+			s.Defaults()
+			notFound(t, sb.CreateService(ctx, s))
+		},
+		"Service":  func(t *testing.T) { _, err := sb.Service(ctx, a.service.ID); notFound(t, err) },
+		"Services": func(t *testing.T) { l, err := sb.Services(ctx, a.project.ID); must(t, err); noA(t, l) },
+		"UpdateService": func(t *testing.T) {
+			s := *a.service
+			s.Name = "hijack"
+			notFound(t, sb.UpdateService(ctx, &s))
+		},
+		"DeleteService": func(t *testing.T) { notFound(t, sb.DeleteService(ctx, a.service.ID)) },
+		"MarkServiceDeleting": func(t *testing.T) {
+			notFound(t, sb.MarkServiceDeleting(ctx, a.service.ID))
+			s, err := db.Org(a.org.ID).Service(ctx, a.service.ID)
+			must(t, err)
+			if s.Deleting {
+				t.Fatal("org A's service was tombstoned")
+			}
+		},
+		"CountServices": func(t *testing.T) {
+			n, err := sb.CountServices(ctx)
+			must(t, err)
+			bs, _ := sb.Services(ctx, b.project.ID)
+			if n != len(bs) {
+				t.Fatalf("CountServices = %d, want %d (B only)", n, len(bs))
+			}
+		},
+		"SetVariable": func(t *testing.T) {
+			notFound(t, sb.SetVariable(ctx, &core.Variable{EnvironmentID: a.prod.ID, Key: "X", Ciphertext: []byte("c"), Nonce: []byte("n")}))
+			notFound(t, sb.SetVariable(ctx, &core.Variable{EnvironmentID: b.prod.ID, ServiceID: a.service.ID, Key: "X", Ciphertext: []byte("c"), Nonce: []byte("n")}))
+			// A caller-supplied id (A's) is ignored: the row lands in B under a fresh id.
+			v := &core.Variable{ID: a.variable.ID, EnvironmentID: b.prod.ID, Key: "HIJACK", Ciphertext: []byte("c"), Nonce: []byte("n")}
+			must(t, sb.SetVariable(ctx, v))
+			if v.ID == a.variable.ID || v.OrgID != b.org.ID {
+				t.Fatal("variable reused A's id or org")
+			}
+		},
+		"Variables":      func(t *testing.T) { l, err := sb.Variables(ctx, a.prod.ID); must(t, err); noA(t, l) },
+		"DeleteVariable": func(t *testing.T) { notFound(t, sb.DeleteVariable(ctx, a.variable.ID)) },
+		"CreateDomain": func(t *testing.T) {
+			notFound(t, sb.CreateDomain(ctx, &core.Domain{ServiceID: a.service.ID, EnvironmentID: b.prod.ID, Hostname: "x1.example.com"}))
+			notFound(t, sb.CreateDomain(ctx, &core.Domain{ServiceID: b.service.ID, EnvironmentID: a.prod.ID, Hostname: "x2.example.com"}))
+		},
+		"Domains": func(t *testing.T) { l, err := sb.Domains(ctx, a.service.ID, ""); must(t, err); noA(t, l) },
+		"UpdateDomain": func(t *testing.T) {
+			notFound(t, sb.UpdateDomain(ctx, &core.Domain{ID: a.domain.ID, CertStatus: "failed"}))
+		},
+		"DeleteDomain": func(t *testing.T) { notFound(t, sb.DeleteDomain(ctx, a.domain.ID)) },
+		"CreateDeployment": func(t *testing.T) {
+			notFound(t, sb.CreateDeployment(ctx, &core.Deployment{ServiceID: a.service.ID, EnvironmentID: a.prod.ID}))
+			notFound(t, sb.CreateDeployment(ctx, &core.Deployment{ServiceID: b.service.ID, EnvironmentID: a.prod.ID}))
+			notFound(t, sb.CreateDeployment(ctx, &core.Deployment{ServiceID: b.service.ID, EnvironmentID: b.prod.ID, RollbackOf: a.deployment.ID}))
+		},
+		"Deployment":  func(t *testing.T) { _, err := sb.Deployment(ctx, a.deployment.ID); notFound(t, err) },
+		"Deployments": func(t *testing.T) { l, err := sb.Deployments(ctx, a.service.ID, "", 0); must(t, err); noA(t, l) },
+		"UpdateDeploymentStatus": func(t *testing.T) {
+			notFound(t, sb.UpdateDeploymentStatus(ctx, a.deployment.ID, core.DeployLive, core.DeploySuperseded, "", time.Now()))
+		},
+		"SetDeploymentImage": func(t *testing.T) { notFound(t, sb.SetDeploymentImage(ctx, a.deployment.ID, "evil", "", "")) },
+		"LiveDeployment": func(t *testing.T) {
+			_, err := sb.LiveDeployment(ctx, a.service.ID, a.prod.ID)
+			notFound(t, err)
+		},
+		"AddDeployEvent": func(t *testing.T) {
+			notFound(t, sb.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: a.deployment.ID, Message: "evil"}))
+		},
+		"DeployEvents":   func(t *testing.T) { l, err := sb.DeployEvents(ctx, a.deployment.ID); must(t, err); noAEvents(t, l, a) },
+		"AppendBuildLog": func(t *testing.T) { notFound(t, sb.AppendBuildLog(ctx, a.deployment.ID, []byte("evil"))) },
+		"BuildLog":       func(t *testing.T) { _, err := sb.BuildLog(ctx, a.deployment.ID); notFound(t, err) },
+		"DeploymentPage": func(t *testing.T) {
+			l, err := sb.DeploymentPage(ctx, a.service.ID, store.DeploymentFilter{})
+			must(t, err)
+			noA(t, l)
+			l, err = sb.DeploymentPage(ctx, a.service.ID, store.DeploymentFilter{EnvironmentID: a.prod.ID, Statuses: []core.DeployStatus{core.DeployLive},
+				Before: store.DeploymentCursor{At: time.Now().Add(time.Hour), ID: a.deployment.ID}})
+			must(t, err)
+			noA(t, l)
+		},
+		"PruneDeployLogs": func(t *testing.T) {
+			// A prunable deployment of A: org B's rule must not reach it.
+			sa := db.Org(a.org.ID)
+			old := &core.Deployment{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, Trigger: "manual", CreatedAt: time.Now().Add(-30 * 24 * time.Hour)}
+			must(t, sa.CreateDeployment(ctx, old))
+			must(t, sa.UpdateDeploymentStatus(ctx, old.ID, core.DeployQueued, core.DeployFailed, "boom", time.Now()))
+			must(t, sa.AppendBuildLog(ctx, old.ID, []byte("old log")))
+			must(t, sa.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: old.ID, Message: "old"}))
+			n, err := sb.PruneDeployLogs(ctx, a.service.ID, a.prod.ID, store.DeployLogRetention{Keep: 0, Since: time.Now()})
+			must(t, err)
+			if n != 0 {
+				t.Fatalf("pruned %d deployments of org A", n)
+			}
+			d, err := sa.Deployment(ctx, old.ID)
+			must(t, err)
+			log, _ := sa.BuildLog(ctx, old.ID)
+			ev, _ := sa.DeployEvents(ctx, old.ID)
+			if d.LogsPruned || string(log) != "old log" || len(ev) != 1 {
+				t.Fatalf("org A's logs were pruned: %+v %q %d", d, log, len(ev))
+			}
+		},
+		"CreateInstance": func(t *testing.T) {
+			notFound(t, sb.CreateInstance(ctx, &core.Instance{DeploymentID: a.deployment.ID}))
+		},
+		"UpdateInstance": func(t *testing.T) {
+			i := *a.instance
+			i.Weight = 0
+			notFound(t, sb.UpdateInstance(ctx, &i))
+		},
+		"UpdateInstanceAddr": func(t *testing.T) {
+			notFound(t, sb.UpdateInstanceAddr(ctx, a.instance.ID, "evil", "10.0.0.1:1"))
+			i, err := db.Org(a.org.ID).Instance(ctx, a.instance.ID)
+			must(t, err)
+			if i.BackendAddr == "10.0.0.1:1" || i.ContainerID == "evil" {
+				t.Fatal("A's instance address changed")
+			}
+		},
+		"UpdateInstanceRouting": func(t *testing.T) {
+			notFound(t, sb.UpdateInstanceRouting(ctx, a.instance.ID, "", core.InstanceStopped, 0))
+			notFound(t, sb.UpdateInstanceRouting(ctx, a.instance.ID, a.instance.State, core.InstanceStopped, 0))
+		},
+		"UpdateInstanceIfState": func(t *testing.T) {
+			i := *a.instance
+			i.Weight = 0
+			notFound(t, sb.UpdateInstanceIfState(ctx, &i, a.instance.State))
+		},
+		"Instance":  func(t *testing.T) { _, err := sb.Instance(ctx, a.instance.ID); notFound(t, err) },
+		"Instances": func(t *testing.T) { l, err := sb.Instances(ctx, a.deployment.ID); must(t, err); noA(t, l) },
+		"ServiceInstances": func(t *testing.T) {
+			l, err := sb.ServiceInstances(ctx, a.service.ID, a.prod.ID)
+			must(t, err)
+			noA(t, l)
+		},
+		"VolumeNode": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).SetVolumeNode(ctx, a.service.ID, a.prod.ID, "node-a"))
+			n, err := sb.VolumeNode(ctx, a.service.ID, a.prod.ID)
+			must(t, err)
+			if n != "" {
+				t.Fatalf("B reads A's volume node %q", n)
+			}
+		},
+		"SetVolumeNode": func(t *testing.T) {
+			notFound(t, sb.SetVolumeNode(ctx, a.service.ID, a.prod.ID, "node-b"))
+			notFound(t, sb.SetVolumeNode(ctx, b.service.ID, a.prod.ID, "node-b"))
+			must(t, sb.SetVolumeNode(ctx, a.service.ID, a.prod.ID, "")) // clears nothing of A's
+			if n, _ := db.Org(a.org.ID).VolumeNode(ctx, a.service.ID, a.prod.ID); n == "node-b" {
+				t.Fatal("B moved A's volume pin")
+			}
+		},
+		"Metrics": func(t *testing.T) {
+			l, err := sb.Metrics(ctx, []string{a.instance.ID}, time.Time{})
+			must(t, err)
+			noA(t, l)
+		},
+		"Audit": func(t *testing.T) {
+			e := &core.AuditEntry{OrgID: a.org.ID, Action: "evil"}
+			must(t, sb.Audit(ctx, e))
+			if e.OrgID != b.org.ID {
+				t.Fatal("audit entry written outside B")
+			}
+		},
+		"AuditLog": func(t *testing.T) { l, err := sb.AuditLog(ctx, 100, store.AuditCursor{}); must(t, err); noA(t, l) },
+		"AddInstallation": func(t *testing.T) {
+			// Installation ids are globally unique; claiming A's fails and leaves it with A.
+			err := sb.AddInstallation(ctx, &core.GitHubInstallation{InstallationID: a.install.InstallationID})
+			if !errors.Is(err, core.ErrConflict) {
+				t.Fatalf("want conflict, got %v", err)
+			}
+		},
+		"Installations": func(t *testing.T) { l, err := sb.Installations(ctx); must(t, err); noA(t, l) },
+		"ServicesByRepo": func(t *testing.T) {
+			l, err := sb.ServicesByRepo(ctx, a.repoID)
+			must(t, err)
+			noA(t, l)
+			noA(t, mustServices(t, sb, b.repoID))
+		},
+		"DeleteInstallation": func(t *testing.T) { notFound(t, sb.DeleteInstallation(ctx, a.install.InstallationID)) },
+		"PreviewCopyKeys": func(t *testing.T) {
+			_, err := sb.PreviewCopyKeys(ctx, a.project.ID)
+			notFound(t, err)
+		},
+		"SetPreviewCopyKeys": func(t *testing.T) {
+			notFound(t, sb.SetPreviewCopyKeys(ctx, a.project.ID, []string{"EVIL"}))
+		},
+		"PreviewLink": func(t *testing.T) { _, err := sb.PreviewLink(ctx, a.preview.ID); notFound(t, err) },
+		"PushHead":    func(t *testing.T) { _, err := sb.PushHead(ctx, a.repoID, "main"); notFound(t, err) },
+		"SetPushHead": func(t *testing.T) {
+			// B recording a push of A's repository id writes B's own row, never A's.
+			h := &store.PushHead{OrgID: a.org.ID, RepoID: a.repoID, Branch: "main", SHA: "evil", PushedAt: time.Unix(5000, 0)}
+			must(t, sb.SetPushHead(ctx, h))
+			if h.OrgID != b.org.ID {
+				t.Fatal("push head written outside B")
+			}
+		},
+		"SetPreviewLink": func(t *testing.T) {
+			notFound(t, sb.SetPreviewLink(ctx, &store.PreviewLink{OrgID: b.org.ID, EnvironmentID: a.preview.ID, CommentID: 1}))
+			// The org id comes from the store: a link written by B carries B's id.
+			l := &store.PreviewLink{OrgID: a.org.ID, EnvironmentID: b.preview.ID, CommentID: 5}
+			must(t, sb.SetPreviewLink(ctx, l))
+			if l.OrgID != b.org.ID {
+				t.Fatal("link written outside B")
+			}
+		},
+	}
+
+	dataCases, dataIntact := dataCrossTenant(t, db, a, b) // P2 methods (data_crosstenant_test.go)
+	for k, v := range dataCases {
+		cases[k] = v
+	}
+	for k, v := range configCrossTenant(t, db, a, b) { // project config (config_test.go)
+		cases[k] = v
+	}
+	for k, v := range shareCrossTenant(t, db, a, b) { // preview protection (sharelinks_test.go)
+		cases[k] = v
+	}
+
+	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
+	var missing []string
+	for i := 0; i < iface.NumMethod(); i++ {
+		if _, ok := cases[iface.Method(i).Name]; !ok {
+			missing = append(missing, iface.Method(i).Name)
+		}
+	}
+	if len(missing) > 0 {
+		t.Fatalf("OrgStore methods without a cross-tenant case: %v", missing)
+	}
+	names := make([]string, 0, len(cases))
+	for n := range cases {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		t.Run(n, cases[n])
+	}
+
+	t.Run("A intact", func(t *testing.T) { assertIntact(t, db, a) })
+	t.Run("A data intact", dataIntact)
+}
+
+func mustServices(t *testing.T, s store.OrgStore, repo int64) []core.Service {
+	l, err := s.ServicesByRepo(context.Background(), repo)
+	must(t, err)
+	if len(l) != 1 {
+		t.Fatalf("ServicesByRepo own = %d", len(l))
+	}
+	return l
+}
+
+func noAEvents(t *testing.T, l []core.DeployEvent, a *graph) {
+	t.Helper()
+	for _, e := range l {
+		if e.DeploymentID == a.deployment.ID {
+			t.Fatal("returned A's deploy event")
+		}
+	}
+}
+
+func assertIntact(t *testing.T, db *DB, a *graph) {
+	ctx := context.Background()
+	sa := db.Org(a.org.ID)
+	p, err := sa.Project(ctx, a.project.ID)
+	must(t, err)
+	if p.Name != a.project.Name {
+		t.Error("project changed")
+	}
+	envs, _ := sa.Environments(ctx, a.project.ID)
+	if len(envs) != 2 {
+		t.Errorf("A has %d envs", len(envs))
+	}
+	pr, err := sa.EnvironmentForPR(ctx, a.project.ID, a.repoID, 7)
+	must(t, err)
+	if pr.Status != core.EnvActive {
+		t.Error("preview env changed")
+	}
+	s, err := sa.Service(ctx, a.service.ID)
+	must(t, err)
+	if s.Name != a.service.Name {
+		t.Error("service changed")
+	}
+	vars, _ := sa.Variables(ctx, a.prod.ID)
+	if len(vars) != 2 {
+		t.Errorf("A has %d variables", len(vars))
+	}
+	for _, v := range vars {
+		if v.Key != "DATABASE_URL" {
+			t.Errorf("unexpected variable %s", v.Key)
+		}
+	}
+	doms, _ := sa.Domains(ctx, a.service.ID, "")
+	if len(doms) != 1 || doms[0].CertStatus != "pending" {
+		t.Errorf("domains changed: %+v", doms)
+	}
+	d, err := sa.Deployment(ctx, a.deployment.ID)
+	must(t, err)
+	if d.Status != core.DeployLive || d.Image != "img:alpha" {
+		t.Errorf("deployment changed: %+v", d)
+	}
+	ev, _ := sa.DeployEvents(ctx, a.deployment.ID)
+	if len(ev) != 1 {
+		t.Errorf("events = %d", len(ev))
+	}
+	log, _ := sa.BuildLog(ctx, a.deployment.ID)
+	if string(log) != "log alpha" {
+		t.Errorf("build log = %q", log)
+	}
+	ins, _ := sa.Instances(ctx, a.deployment.ID)
+	if len(ins) != 1 || ins[0].Weight != 1 {
+		t.Errorf("instances changed: %+v", ins)
+	}
+	ms, _, _ := sa.Members(ctx)
+	if len(ms) != 2 {
+		t.Errorf("members = %d", len(ms))
+	}
+	for _, m := range ms {
+		if m.UserID == a.member.ID && m.Role != core.RoleMember {
+			t.Error("member role changed")
+		}
+	}
+	inst, _ := sa.Installations(ctx)
+	if len(inst) != 1 {
+		t.Error("installations changed")
+	}
+	keys, err := sa.PreviewCopyKeys(ctx, a.project.ID)
+	must(t, err)
+	if len(keys) != 1 || keys[0] != "DATABASE_URL" {
+		t.Errorf("preview copy keys changed: %v", keys)
+	}
+	link, err := sa.PreviewLink(ctx, a.preview.ID)
+	must(t, err)
+	if link.CommentID != 99 || link.OrgID != a.org.ID {
+		t.Errorf("preview link changed: %+v", link)
+	}
+	if h, err := sa.PushHead(ctx, a.repoID, "main"); err != nil || h.SHA != "alpha" {
+		t.Errorf("push head changed: %+v %v", h, err)
+	}
+	log2, _ := sa.AuditLog(ctx, 10, store.AuditCursor{})
+	for _, e := range log2 {
+		if e.Action == "evil" {
+			t.Error("audit entry leaked into A")
+		}
+	}
+}

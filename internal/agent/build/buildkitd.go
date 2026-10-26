@@ -1,0 +1,598 @@
+package build
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
+	bkclient "github.com/moby/buildkit/client"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
+
+	"github.com/evumi/berth/internal/agent/docker"
+)
+
+// Mode selects how buildkitd runs.
+//
+//   - ModeRootless: moby/buildkit:<v>-rootless, no added capabilities. Needs unprivileged user
+//     namespaces on the host (fails where kernel.apparmor_restrict_unprivileged_userns=1, e.g.
+//     stock Ubuntu 24.04, unless an AppArmor profile allows rootlesskit).
+//   - ModeStandard: moby/buildkit:<v> with CAP_SYS_ADMIN and seccomp/AppArmor unconfined, but
+//     not --privileged (no host devices, no other capabilities). The container's private cgroup
+//     namespace is remounted read-write so runc can create per-step cgroups.
+//   - ModeAuto: rootless if it comes up, else standard. The choice is made once per Builder.
+type Mode string
+
+const (
+	ModeAuto     Mode = "auto"
+	ModeRootless Mode = "rootless"
+	ModeStandard Mode = "standard"
+)
+
+// Pinned buildkitd images (manifest list digests). Keep the tag in step with the
+// github.com/moby/buildkit client version in go.mod.
+const (
+	BuildkitVersion              = "v0.34.1"
+	DefaultBuildkitImage         = "moby/buildkit:" + BuildkitVersion + "@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c"
+	DefaultBuildkitRootlessImage = "moby/buildkit:" + BuildkitVersion + "-rootless@sha256:f68752a5a94acfcdad2d07867b7075601a421638e17fc5f28efc1c814d0c4f89"
+)
+
+// Labels on every buildkitd container, volume and network.
+const (
+	LabelBuildkit = "berth.buildkit"
+	LabelOrg      = "berth.org"
+	labelImage    = "berth.buildkit.image"
+	labelMode     = "berth.buildkit.mode"
+	// labelLimits records the resource limits the container was created with, so changed
+	// --buildkit-* flags recreate it (a container keeps the limits it was created with).
+	labelLimits = "berth.buildkit.limits"
+)
+
+type daemonSpec struct {
+	image     string
+	args      []string
+	addr      string // buildkitd socket inside the container
+	stateDir  string
+	capAdd    []string
+	secOpts   []string
+	unmask    bool // empty MaskedPaths/ReadonlyPaths, what `--security-opt systempaths=unconfined` does
+	remountCG bool
+}
+
+func (m *daemons) spec(mode Mode) daemonSpec {
+	if mode == ModeRootless {
+		return daemonSpec{
+			image:    m.cfg.BuildkitRootlessImage,
+			addr:     "unix:///run/user/1000/buildkit/buildkitd.sock",
+			args:     []string{"--addr", "unix:///run/user/1000/buildkit/buildkitd.sock"},
+			stateDir: "/home/user/.local/share/buildkit",
+			// Rootless buildkitd sets up its own user namespace and mounts; these profiles
+			// block the syscalls it needs. No capabilities are added.
+			secOpts: []string{"seccomp=unconfined", "apparmor=unconfined"},
+			unmask:  true,
+		}
+	}
+	return daemonSpec{
+		image:     m.cfg.BuildkitImage,
+		addr:      "unix:///run/buildkit/buildkitd.sock",
+		args:      []string{"--addr", "unix:///run/buildkit/buildkitd.sock"},
+		stateDir:  "/var/lib/buildkit",
+		capAdd:    []string{"SYS_ADMIN"},
+		secOpts:   []string{"seccomp=unconfined", "apparmor=unconfined"},
+		remountCG: true,
+	}
+}
+
+type daemon struct {
+	mu       sync.Mutex // held while ensuring or stopping the container
+	active   int        // builds in flight; guarded by daemons.mu
+	lastUsed time.Time  // guarded by daemons.mu
+}
+
+// daemons runs one buildkitd container per org.
+type daemons struct {
+	docker *client.Client
+	cfg    *Config
+	log    *slog.Logger
+
+	mu   sync.Mutex
+	orgs map[string]*daemon
+	mode Mode // resolved mode once auto has decided
+
+	stop     chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+}
+
+func newDaemons(docker *client.Client, cfg *Config, log *slog.Logger) *daemons {
+	return &daemons{docker: docker, cfg: cfg, log: log, orgs: map[string]*daemon{}, mode: cfg.Mode, stop: make(chan struct{})}
+}
+
+func (m *daemons) containerName(orgID string) string { return m.cfg.NamePrefix + orgID }
+
+func (m *daemons) volumeName(orgID string, mode Mode) string {
+	return m.containerName(orgID) + "-state-" + string(mode)
+}
+
+func (m *daemons) get(orgID string) *daemon {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, ok := m.orgs[orgID]
+	if !ok {
+		d = &daemon{}
+		m.orgs[orgID] = d
+	}
+	return d
+}
+
+// acquire makes sure the org's buildkitd runs and returns a connected client. release must be
+// called when the build is done; the reaper never stops a daemon with builds in flight.
+func (m *daemons) acquire(ctx context.Context, orgID string, out *lineWriter) (*bkclient.Client, func(), error) {
+	d := m.get(orgID)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	c, err := m.ensure(ctx, orgID, out)
+	if err != nil {
+		return nil, nil, err
+	}
+	m.mu.Lock()
+	d.active++
+	d.lastUsed = time.Now()
+	m.mu.Unlock()
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = c.Close()
+			m.mu.Lock()
+			d.active--
+			d.lastUsed = time.Now()
+			m.mu.Unlock()
+		})
+	}
+	return c, release, nil
+}
+
+var errDaemonExited = errors.New("buildkitd exited")
+
+func (m *daemons) ensure(ctx context.Context, orgID string, out *lineWriter) (*bkclient.Client, error) {
+	m.mu.Lock()
+	mode := m.mode
+	m.mu.Unlock()
+
+	if mode == ModeAuto {
+		// An existing daemon records the mode an earlier probe settled on; reuse it instead of
+		// probing (and recreating the container) again after an agent restart.
+		if info, err := m.docker.ContainerInspect(ctx, m.containerName(orgID), client.ContainerInspectOptions{}); err == nil && info.Container.Config != nil {
+			l := info.Container.Config.Labels
+			for _, known := range []Mode{ModeRootless, ModeStandard} {
+				if l[labelMode] == string(known) && l[labelImage] == m.spec(known).image {
+					m.setMode(known)
+					mode = known
+				}
+			}
+		}
+	}
+	if mode != ModeAuto {
+		return m.ensureMode(ctx, orgID, mode, out)
+	}
+	c, err := m.ensureMode(ctx, orgID, ModeRootless, out)
+	if err == nil {
+		m.setMode(ModeRootless)
+		return c, nil
+	}
+	if !errors.Is(err, errDaemonExited) {
+		return nil, err
+	}
+	m.log.Warn("rootless buildkitd does not start on this host, falling back to standard mode", "err", err)
+	out.Line("rootless buildkitd unavailable on this node, using standard buildkitd")
+	if err := m.removeContainer(ctx, m.containerName(orgID)); err != nil {
+		return nil, err
+	}
+	_, _ = m.docker.VolumeRemove(ctx, m.volumeName(orgID, ModeRootless), client.VolumeRemoveOptions{})
+	c, err = m.ensureMode(ctx, orgID, ModeStandard, out)
+	if err == nil {
+		m.setMode(ModeStandard)
+	}
+	return c, err
+}
+
+func (m *daemons) setMode(mode Mode) {
+	m.mu.Lock()
+	if m.mode == ModeAuto {
+		m.mode = mode
+	}
+	m.mu.Unlock()
+}
+
+func (m *daemons) ensureMode(ctx context.Context, orgID string, mode Mode, out *lineWriter) (*bkclient.Client, error) {
+	name := m.containerName(orgID)
+	sp := m.spec(mode)
+
+	info, err := m.docker.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+	switch {
+	case cerrdefs.IsNotFound(err):
+		out.Line("starting buildkitd for this org")
+		if err := m.create(ctx, orgID, mode, sp); err != nil {
+			return nil, err
+		}
+	case err != nil:
+		return nil, fmt.Errorf("build: inspect buildkitd: %w", err)
+	default:
+		ctr := info.Container
+		var labels map[string]string
+		if ctr.Config != nil {
+			labels = ctr.Config.Labels
+		}
+		stale := !daemonCurrent(labels, orgID, mode, sp.image, m.limitsKey())
+		if stale && m.busy(orgID) && labels[labelImage] == sp.image && labels[labelMode] == string(mode) &&
+			labels[LabelBuildkit] == "1" && labels[LabelOrg] == orgID {
+			// Only the limits changed and builds are running on it: recreate once it is idle.
+			m.log.Info("buildkitd limits changed; recreating it when its builds finish", "org", orgID)
+			stale = false
+		}
+		if stale {
+			// Different version, mode or limits: replace the container, keep the cache volume.
+			if err := m.removeContainer(ctx, name); err != nil {
+				return nil, err
+			}
+			out.Line("starting buildkitd for this org")
+			if err := m.create(ctx, orgID, mode, sp); err != nil {
+				return nil, err
+			}
+		} else if ctr.State == nil || !ctr.State.Running {
+			out.Line("starting buildkitd for this org")
+			if _, err := m.docker.ContainerStart(ctx, name, client.ContainerStartOptions{}); err != nil {
+				return nil, fmt.Errorf("build: start buildkitd: %w", err)
+			}
+		}
+	}
+
+	if sp.remountCG {
+		if err := m.execSimple(ctx, name, []string{"mount", "-o", "remount,rw", "/sys/fs/cgroup"}); err != nil {
+			return nil, fmt.Errorf("build: prepare buildkitd cgroups: %w", err)
+		}
+	}
+	return m.connect(ctx, name, sp.addr)
+}
+
+func (m *daemons) create(ctx context.Context, orgID string, mode Mode, sp daemonSpec) error {
+	name := m.containerName(orgID)
+	labels := m.labels(orgID)
+	labels[labelImage] = sp.image
+	labels[labelMode] = string(mode)
+	labels[labelLimits] = m.limitsKey()
+
+	volume := m.volumeName(orgID, mode)
+	if _, err := m.docker.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: m.labels(orgID)}); err != nil {
+		return fmt.Errorf("build: buildkitd volume: %w", err)
+	}
+	// A network of its own: the daemon shares no bridge with user containers or other orgs.
+	if err := m.ensureNetwork(ctx, orgID, name); err != nil {
+		return err
+	}
+
+	if err := m.pullIfMissing(ctx, sp.image); err != nil {
+		return err
+	}
+	hc := &container.HostConfig{
+		NetworkMode:  container.NetworkMode(name),
+		CgroupnsMode: container.CgroupnsModePrivate,
+		CapAdd:       sp.capAdd,
+		SecurityOpt:  sp.secOpts,
+		Mounts:       []mount.Mount{{Type: mount.TypeVolume, Source: volume, Target: sp.stateDir}},
+		LogConfig:    container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}},
+		Resources:    m.resources(),
+	}
+	if sp.unmask {
+		hc.MaskedPaths, hc.ReadonlyPaths = []string{}, []string{}
+	}
+	_, err := m.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Name: name,
+		Config: &container.Config{
+			Image:  sp.image,
+			Cmd:    sp.args,
+			Labels: labels,
+		},
+		HostConfig: hc,
+	})
+	if err != nil && !cerrdefs.IsConflict(err) {
+		return fmt.Errorf("build: create buildkitd: %w", err)
+	}
+	if _, err := m.docker.ContainerStart(ctx, name, client.ContainerStartOptions{}); err != nil {
+		return fmt.Errorf("build: start buildkitd: %w", err)
+	}
+	return nil
+}
+
+// ensureNetwork creates the daemon's bridge with a docker.BridgePrefix interface name, so the
+// east-west isolation wildcard rule covers it from the first packet instead of from the next
+// reconcile. An older network without that name is recreated (no container is attached: the
+// daemon is being created). Then the isolation rules are refreshed through NetworkHook.
+func (m *daemons) ensureNetwork(ctx context.Context, orgID, name string) error {
+	bridge := docker.BridgeName(name)
+	res, err := m.docker.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	switch {
+	case err == nil && res.Network.Options[bridgeNameOption] == bridge:
+		return m.networkReady(ctx)
+	case err == nil:
+		if _, err := m.docker.NetworkRemove(ctx, name, client.NetworkRemoveOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
+			return fmt.Errorf("build: replace buildkitd network: %w", err)
+		}
+	case !cerrdefs.IsNotFound(err):
+		return fmt.Errorf("build: buildkitd network: %w", err)
+	}
+	_, err = m.docker.NetworkCreate(ctx, name, client.NetworkCreateOptions{
+		Driver:  "bridge",
+		Labels:  m.labels(orgID),
+		Options: map[string]string{bridgeNameOption: bridge},
+	})
+	if err != nil && !cerrdefs.IsConflict(err) && !cerrdefs.IsAlreadyExists(err) {
+		return fmt.Errorf("build: buildkitd network: %w", err)
+	}
+	return m.networkReady(ctx)
+}
+
+const bridgeNameOption = "com.docker.network.bridge.name"
+
+func (m *daemons) networkReady(ctx context.Context) error {
+	m.mu.Lock()
+	hook := m.cfg.NetworkHook
+	m.mu.Unlock()
+	if hook == nil {
+		return nil
+	}
+	if err := hook(ctx); err != nil {
+		// The bth- wildcard already covers the bridge when the chains exist; the node reports
+		// missing isolation on its own.
+		m.log.Warn("refreshing isolation rules for buildkitd network", "err", err)
+	}
+	return nil
+}
+
+// resources are the daemon's limits; New fills in the defaults.
+func (m *daemons) resources() container.Resources {
+	r := container.Resources{}
+	if v := m.cfg.BuildkitMemoryBytes; v > 0 {
+		r.Memory, r.MemorySwap = v, v
+	}
+	if v := m.cfg.BuildkitNanoCPUs; v > 0 {
+		r.NanoCPUs = v
+	}
+	if v := m.cfg.BuildkitPidsLimit; v > 0 {
+		r.PidsLimit = &v
+	}
+	return r
+}
+
+// limitsKey is the labelLimits value for the configured limits.
+func (m *daemons) limitsKey() string {
+	r := m.resources()
+	pids := int64(0)
+	if r.PidsLimit != nil {
+		pids = *r.PidsLimit
+	}
+	return fmt.Sprintf("mem=%d,cpu=%d,pids=%d", r.Memory, r.NanoCPUs, pids)
+}
+
+// daemonCurrent reports whether an existing buildkitd container (by its labels) matches what
+// would be created now.
+func daemonCurrent(labels map[string]string, orgID string, mode Mode, image, limits string) bool {
+	return labels != nil && labels[labelImage] == image && labels[labelMode] == string(mode) &&
+		labels[LabelBuildkit] == "1" && labels[LabelOrg] == orgID && labels[labelLimits] == limits
+}
+
+// busy reports builds in flight on the org's daemon.
+func (m *daemons) busy(orgID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d := m.orgs[orgID]
+	return d != nil && d.active > 0
+}
+
+func (m *daemons) labels(orgID string) map[string]string {
+	l := map[string]string{LabelBuildkit: "1", LabelOrg: orgID}
+	for k, v := range m.cfg.Labels {
+		l[k] = v
+	}
+	return l
+}
+
+func (m *daemons) pullIfMissing(ctx context.Context, ref string) error {
+	if _, err := m.docker.ImageInspect(ctx, ref); err == nil {
+		return nil
+	}
+	rc, err := m.docker.ImagePull(ctx, ref, client.ImagePullOptions{})
+	if err != nil {
+		return fmt.Errorf("build: pull %s: %w", ref, err)
+	}
+	defer rc.Close()
+	if err := rc.Wait(ctx); err != nil {
+		return fmt.Errorf("build: pull %s: %w", ref, err)
+	}
+	return nil
+}
+
+func (m *daemons) removeContainer(ctx context.Context, name string) error {
+	_, err := m.docker.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("build: remove buildkitd: %w", err)
+	}
+	return nil
+}
+
+// execSimple runs argv in the container and fails on a non-zero exit.
+func (m *daemons) execSimple(ctx context.Context, name string, argv []string) error {
+	ex, err := m.docker.ExecCreate(ctx, name, client.ExecCreateOptions{Cmd: argv, AttachStdout: true, AttachStderr: true})
+	if err != nil {
+		return err
+	}
+	att, err := m.docker.ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
+	if err != nil {
+		return err
+	}
+	var stderr bytes.Buffer
+	_, _ = stdcopy.StdCopy(io.Discard, &limitedBuffer{b: &stderr, n: 4096}, att.Reader)
+	att.Close()
+	res, err := m.docker.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("%s: exit %d: %s", argv[0], res.ExitCode, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+// connect dials buildkitd through `buildctl dial-stdio` exec'd in the container, so the daemon
+// listens only on a unix socket inside its own container: no TCP port, no host socket, nothing
+// a user container can reach. This is what buildkit's docker-container:// helper does, minus
+// the dependency on the docker CLI.
+func (m *daemons) connect(ctx context.Context, name, addr string) (*bkclient.Client, error) {
+	dial := func(ctx context.Context, _ string) (net.Conn, error) {
+		return execDial(ctx, m.docker, name, []string{"buildctl", "--addr", addr, "dial-stdio"})
+	}
+	c, err := bkclient.New(ctx, "", bkclient.WithContextDialer(dial))
+	if err != nil {
+		return nil, fmt.Errorf("build: buildkit client: %w", err)
+	}
+	deadline := time.Now().Add(m.cfg.StartTimeout)
+	for {
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, err = c.ListWorkers(pctx)
+		cancel()
+		if err == nil {
+			return c, nil
+		}
+		if ctx.Err() != nil {
+			_ = c.Close()
+			return nil, ctx.Err()
+		}
+		if info, ierr := m.docker.ContainerInspect(ctx, name, client.ContainerInspectOptions{}); ierr == nil &&
+			info.Container.State != nil && !info.Container.State.Running {
+			_ = c.Close()
+			return nil, fmt.Errorf("%w (exit code %d)", errDaemonExited, info.Container.State.ExitCode)
+		}
+		if time.Now().After(deadline) {
+			_ = c.Close()
+			return nil, fmt.Errorf("build: buildkitd not ready after %s: %w", m.cfg.StartTimeout, err)
+		}
+		select {
+		case <-ctx.Done():
+			_ = c.Close()
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// ---- idle reaper ----
+
+func (m *daemons) startReaper() {
+	interval := m.cfg.IdleTimeout / 4
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+	if interval < time.Second {
+		interval = time.Second
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-m.stop:
+				return
+			case <-t.C:
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				m.reap(ctx)
+				cancel()
+			}
+		}
+	}()
+}
+
+// reap stops running buildkitd containers (of this Builder's name prefix) that have no build in
+// flight and were last used, or started, more than IdleTimeout ago. Volumes stay, so the cache
+// survives.
+func (m *daemons) reap(ctx context.Context) {
+	list, err := m.docker.ContainerList(ctx, client.ContainerListOptions{
+		Filters: client.Filters{}.Add("label", LabelBuildkit+"=1").Add("status", "running"),
+	})
+	if err != nil {
+		m.log.Warn("buildkitd reaper: list containers", "err", err)
+		return
+	}
+	for _, s := range list.Items {
+		orgID := s.Labels[LabelOrg]
+		if orgID == "" || !hasName(s.Names, m.containerName(orgID)) {
+			continue
+		}
+		d := m.get(orgID)
+		if !d.mu.TryLock() {
+			continue // being ensured right now
+		}
+		m.mu.Lock()
+		active, last := d.active, d.lastUsed
+		m.mu.Unlock()
+		if last.IsZero() {
+			// Started by an earlier agent process: count from its start time.
+			if info, err := m.docker.ContainerInspect(ctx, s.ID, client.ContainerInspectOptions{}); err == nil && info.Container.State != nil {
+				if t, err := time.Parse(time.RFC3339Nano, info.Container.State.StartedAt); err == nil {
+					last = t
+				}
+			}
+		}
+		if active == 0 && !last.IsZero() && time.Since(last) > m.cfg.IdleTimeout {
+			timeout := 10
+			if _, err := m.docker.ContainerStop(ctx, s.ID, client.ContainerStopOptions{Timeout: &timeout}); err != nil {
+				m.log.Warn("buildkitd reaper: stop", "org", orgID, "err", err)
+			} else {
+				m.log.Info("stopped idle buildkitd", "org", orgID)
+			}
+		}
+		d.mu.Unlock()
+	}
+}
+
+func hasName(names []string, want string) bool {
+	for _, n := range names {
+		if strings.TrimPrefix(n, "/") == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *daemons) close() {
+	m.stopOnce.Do(func() { close(m.stop) })
+	m.wg.Wait()
+}
+
+type limitedBuffer struct {
+	b *bytes.Buffer
+	n int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if room := l.n - l.b.Len(); room > 0 {
+		if len(p) > room {
+			l.b.Write(p[:room])
+		} else {
+			l.b.Write(p)
+		}
+	}
+	return len(p), nil
+}

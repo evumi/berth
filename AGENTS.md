@@ -1,0 +1,70 @@
+# AGENTS.md
+
+Berth is a lightweight self-hosted PaaS: a Go control plane (`berth-panel`), a Go node agent
+(`berth-agent`), Traefik as the ingress, Headscale for the node mesh, and a TanStack Start SPA
+embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anything, and
+`docs/API.md` before touching HTTP handlers or the web client.
+
+## Toolchain
+
+- Go: `go.mod` pins `toolchain go1.26.10`. Run Go with `GOTOOLCHAIN=auto` (the system Go is 1.22).
+- Protobuf: `make proto` (protoc + protoc-gen-go + protoc-gen-go-grpc are installed).
+- Web: `pnpm` in `web/`.
+- Tests: `make test` runs `go test ./...`. Tests that need Docker are tagged `//go:build docker`
+  and run with `make test-docker`.
+
+## Hard rules (security; a change that breaks one of these is rejected)
+
+1. **Never build shell strings.** No `sh -c`, no `exec.Command("bash", ...)` with user input.
+   Talk to Docker through the moby client API, to BuildKit through its Go client, to git through
+   go-git. If a binary must be run, pass an argv slice, put `--` before user-controlled
+   positionals, and pass secrets through env or files, never argv.
+2. **Every tenant query is org-scoped.** Panel code reaches tenant data only through
+   `store.Store.Org(orgID)`, which returns an `OrgStore` whose every query carries
+   `org_id = ?`. Every ID that arrives in a request (service, environment, domain, node,
+   variable, ...) is loaded through the org-scoped store, so an ID from another org is
+   "not found", never "forbidden". Unscoped access exists only for system tables (users,
+   sessions, nodes, certificates) in `store.System()`.
+3. **Variables are write-only.** Plain values are never returned by any API, log line, error,
+   or event. The API shows `last4` only. Values are decrypted only inside
+   `internal/panel/secrets` when a deployment is dispatched, and travel to the agent only over
+   the mTLS gRPC stream. One narrow exception: a **database service's own credential
+   variables** (the keys `databases.CredentialKeys` lists for its engine) can be revealed to
+   members and owners through `POST .../connection/reveal`, decrypted only by
+   `secrets.Box.RevealDatabaseCredentials`, rate limited per user, sent with
+   `Cache-Control: no-store`, and audited (`database.credentials_revealed`, never the values).
+   No other variable is ever returned; do not add a general "read variable" path.
+4. **Build secrets never become build args.** They go in as BuildKit secret mounts.
+5. **Agent logs are redacted** before they leave the agent: every value of every variable the
+   container was started with, plus its base64 and URL-encoded forms, becomes `***`.
+6. **No Docker socket, no host bind mounts, no privileged mode** for user containers. User
+   containers run with the gVisor runtime (`runsc`) when the node has it.
+7. **Fork PRs never deploy automatically** and preview environments never inherit production
+   variables unless a variable is explicitly copied.
+
+## Code conventions
+
+- Standard library first; `chi` for routing; `log/slog` for logs (JSON in prod).
+- Errors: wrap with `%w`; map to HTTP in one place (`internal/panel/api/errors.go`).
+- `context.Context` is the first argument of anything that does I/O.
+- Consumer-defined interfaces: a package that needs something from another package declares a
+  small interface in its own package. Shared contracts that many packages need live in
+  `internal/core` (types) and `internal/panel/store` (the Store interface).
+- Tests next to code, table-driven. Fakes over mocks. Every org-scoped store method has a
+  cross-tenant test (see `internal/panel/store/sqlite/crosstenant_test.go`).
+- Comments explain why, not what. Keep them short.
+
+## Ownership (for parallel work)
+
+| Path | Owner |
+|---|---|
+| `internal/core`, `internal/panel/store/store.go`, `proto/`, `docs/` | integrator only |
+| `internal/panel/store/sqlite`, `internal/panel/auth`, `internal/panel/secrets`, `internal/panel/api`, `internal/panel/audit` | panel-core |
+| `internal/agent/...` except `build` | agent-runtime |
+| `internal/agent/build`, `internal/gitsrc` | builder |
+| `internal/panel/agentsrv`, `internal/panel/deploy`, `internal/panel/routing`, `internal/panel/certs`, `internal/panel/scheduler` | orchestrator |
+| `web/`, `internal/panel/webui` | web |
+| `cmd/` | integrator (owners may add flags/wiring for their package in a clearly marked block) |
+
+If you need a change in a path you do not own, do not make it. Write it in your final report
+under "Contract changes requested".

@@ -1,0 +1,83 @@
+package config
+
+import (
+	"context"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// Platform variables injected into every service container (docs/API.md "Reading config from
+// an app"). Users cannot set BERTH_* variables, so these never collide.
+const (
+	EnvURL   = "BERTH_CONFIG_URL"
+	EnvToken = "BERTH_CONFIG_TOKEN"
+)
+
+// AgentsInner is the orchestrator's agent connection (deploy.Agents).
+type AgentsInner interface {
+	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
+	Subscribe(streamID string) (<-chan *agentpb.LogChunk, func())
+}
+
+// Agents wraps the orchestrator's agent connection. Every RunContainer gets the environment's
+// config URL and token, and the node gets the environment's config before the container starts.
+type Agents struct {
+	Inner   AgentsInner
+	Service *Service
+	Sync    *Syncer
+	// PublicURL is the panel's public URL (no path): BERTH_CONFIG_URL for nodes that do not
+	// serve config.
+	PublicURL string
+	// Wait bounds the pre-start push (default 10 s); a slow push never fails the deployment.
+	Wait time.Duration
+}
+
+func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	if run := cmd.GetRun(); run != nil && a.Service != nil {
+		if c := a.prepare(ctx, nodeID, run); c != nil {
+			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_Run{Run: c}}
+		}
+	}
+	return a.Inner.Send(ctx, nodeID, cmd)
+}
+
+// prepare returns the RunContainer with the config variables, or nil to send it unchanged
+// (labels missing, or no token: the app then has no config, but it still starts).
+func (a Agents) prepare(ctx context.Context, nodeID string, run *agentpb.RunContainer) *agentpb.RunContainer {
+	org, env := run.GetLabels()["berth.org"], run.GetLabels()["berth.env"]
+	if org == "" || env == "" {
+		return nil
+	}
+	tok, err := a.Service.Token(ctx, org, env)
+	if err != nil {
+		a.Service.log().Warn("config token for a new instance", "environment", env, "err", err)
+		return nil
+	}
+	if a.Sync != nil {
+		wait := a.Wait
+		if wait == 0 {
+			wait = 10 * time.Second
+		}
+		sctx, cancel := context.WithTimeout(ctx, wait)
+		if err := a.Sync.EnsureEnv(sctx, nodeID, org, env); err != nil && ctx.Err() == nil {
+			a.Service.log().Warn("config push before starting an instance", "node", nodeID, "environment", env, "err", err)
+		}
+		cancel()
+	}
+	c := proto.Clone(run).(*agentpb.RunContainer)
+	if c.Env == nil {
+		c.Env = map[string]string{}
+	}
+	c.Env[EnvURL] = a.PublicURL
+	c.Env[EnvToken] = tok
+	c.ConfigGateway = true
+	c.Redact = append(c.Redact, tok)
+	return c
+}
+
+func (a Agents) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func()) {
+	return a.Inner.Subscribe(streamID)
+}

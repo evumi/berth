@@ -1,0 +1,48 @@
+id: n8n
+name: n8n
+icon: n8n
+website: https://n8n.io
+description:
+  en: Workflow automation with hundreds of integrations, backed by PostgreSQL.
+  zh: 支持数百种集成的工作流自动化工具，使用 PostgreSQL 存储数据。
+database:
+  name: n8n-db
+  kind: postgres
+  link_to: [n8n]
+variables:
+  - key: N8N_ENCRYPTION_KEY
+    description:
+      en: Key that encrypts stored credentials. Keep it; changing it makes saved credentials unreadable.
+      zh: 用于加密已保存凭据的密钥。请妥善保留，修改后已保存的凭据将无法解密。
+    generate: secret
+  - key: GENERIC_TIMEZONE
+    description:
+      en: Time zone for schedule triggers, e.g. Asia/Shanghai.
+      zh: 定时触发器使用的时区，例如 Asia/Shanghai。
+    default: UTC
+compose: |
+  services:
+    n8n:
+      image: n8nio/n8n:2.45.3
+      ports: ["5678"]
+      environment:
+        DB_TYPE: postgresdb
+        DB_POSTGRESDB_HOST: ${DB_HOST}
+        DB_POSTGRESDB_PORT: ${DB_PORT}
+        DB_POSTGRESDB_DATABASE: ${DB_NAME}
+        DB_POSTGRESDB_USER: ${DB_USER}
+        DB_POSTGRESDB_PASSWORD: ${DB_PASSWORD}
+        N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+        GENERIC_TIMEZONE: ${GENERIC_TIMEZONE}
+        N8N_PORT: "5678"
+        N8N_DIAGNOSTICS_ENABLED: "false"
+      volumes:
+        - n8n-data:/home/node/.n8n
+      healthcheck:
+        test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+        start_period: 60s
+      deploy:
+        resources:
+          limits: {cpus: "1", memory: 1024M}
+  volumes:
+    n8n-data: {}

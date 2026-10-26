@@ -1,0 +1,188 @@
+package store
+
+import (
+	"context"
+	"time"
+)
+
+// P2 data and ecosystem: database links, backups, notification channels. These types live here
+// rather than in internal/core because only panel packages use them.
+
+// BackupTarget is an org's S3-compatible backup destination. The secret key is encrypted with
+// the org DEK and never leaves the panel except inside a RunBackup command over mTLS.
+type BackupTarget struct {
+	OrgID         string    `json:"-"`
+	Endpoint      string    `json:"endpoint"` // https URL (http only when the panel allows it)
+	Region        string    `json:"region"`
+	Bucket        string    `json:"bucket"`
+	Prefix        string    `json:"prefix"`
+	AccessKey     string    `json:"access_key"`
+	SecretCipher  []byte    `json:"-"`
+	SecretNonce   []byte    `json:"-"`
+	SecretLast4   string    `json:"secret_key_last4"`
+	RetentionDays int       `json:"retention_days"`
+	UpdatedBy     string    `json:"updated_by,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type BackupStatus string
+
+const (
+	BackupRunning   BackupStatus = "running"
+	BackupSucceeded BackupStatus = "succeeded"
+	BackupFailed    BackupStatus = "failed"
+	BackupExpired   BackupStatus = "expired" // object deleted by retention
+)
+
+// Backup is one dump of a database service.
+type Backup struct {
+	ID            string       `json:"id"`
+	OrgID         string       `json:"-"`
+	ServiceID     string       `json:"service_id"`
+	EnvironmentID string       `json:"environment_id"`
+	Status        BackupStatus `json:"status"`
+	Trigger       string       `json:"trigger"` // manual | scheduled
+	ObjectKey     string       `json:"object_key"`
+	SizeBytes     int64        `json:"size_bytes"`
+	Error         string       `json:"error,omitempty"` // human readable, no secrets
+	CreatedBy     string       `json:"created_by,omitempty"`
+	At            time.Time    `json:"at"`
+	FinishedAt    time.Time    `json:"finished_at,omitempty"`
+}
+
+// BackupSchedule is the daily backup hour (UTC) of one database service. Hour -1 disables it.
+type BackupSchedule struct {
+	OrgID     string `json:"-"`
+	ServiceID string `json:"service_id"`
+	Hour      int    `json:"hour"`
+}
+
+// ServiceLink says that ServiceID receives the connection URL of DatabaseID as a variable.
+type ServiceLink struct {
+	OrgID      string    `json:"-"`
+	DatabaseID string    `json:"database_id"`
+	ServiceID  string    `json:"service_id"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// ExternalAccess is the opt-in public host port of a database service's production instance
+// (ARCHITECTURE "Database external access"). Port is unique per node among enabled rows.
+type ExternalAccess struct {
+	OrgID         string
+	ServiceID     string
+	Enabled       bool
+	RequestedPort int      // 0 = auto (picked from 20000-29999)
+	Port          int      // the assigned host port; kept while disabled so re-enabling is stable
+	AllowCIDRs    []string // normalized prefixes; empty = every address
+	NodeID        string   // node the port is reserved on; "" until the database is placed
+	UpdatedBy     string
+	UpdatedAt     time.Time
+}
+
+// ExternalHold is the external port a database instance was started with (migration 0016).
+// While the instance is live (starting, healthy, draining) its container publishes the port, so
+// the port stays reserved on NodeID even after external access is turned off or given another
+// port; the API reports such a port as "closing".
+type ExternalHold struct {
+	InstanceID    string
+	ServiceID     string
+	NodeID        string
+	Port          int
+	ContainerPort int
+	CreatedAt     time.Time
+}
+
+// DatabaseKey is the signing key pair of one environment of a libSQL database service
+// (migration 0012). The server trusts PublicKey; the private key (an Ed25519 seed) is sealed
+// with the org DEK (secrets.Box.SealOrgSecret, purpose "database-key") and only the panel opens
+// it, to mint tokens. It is never a variable.
+type DatabaseKey struct {
+	OrgID         string
+	ServiceID     string
+	EnvironmentID string
+	PublicKey     string // base64url without padding, the form sqld reads from SQLD_AUTH_JWT_KEY
+	KeyCipher     []byte
+	KeyNonce      []byte
+	CreatedAt     time.Time
+}
+
+// NotificationChannel is one destination for org notifications. Target holds the non-secret
+// part (email recipient, Telegram chat id); the secret part (webhook URL, bot token, signing
+// secret) is encrypted with the org DEK and shown as last4 only.
+type NotificationChannel struct {
+	ID           string    `json:"id"`
+	OrgID        string    `json:"-"`
+	Kind         string    `json:"kind"` // webhook | slack | telegram | email
+	Target       string    `json:"target,omitempty"`
+	SecretCipher []byte    `json:"-"`
+	SecretNonce  []byte    `json:"-"`
+	SecretLast4  string    `json:"secret_last4,omitempty"`
+	Events       []string  `json:"events"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// DataStore is the P2 part of OrgStore. Every query is constrained to the org; ids of other
+// orgs are core.ErrNotFound.
+type DataStore interface {
+	BackupTarget(ctx context.Context) (*BackupTarget, error)
+	PutBackupTarget(ctx context.Context, t *BackupTarget) error
+	DeleteBackupTarget(ctx context.Context) error
+
+	// CreateBackup records a backup of a service of this org (the service must exist).
+	CreateBackup(ctx context.Context, b *Backup) error
+	// UpdateBackup sets status, object key, size, error and finish time.
+	UpdateBackup(ctx context.Context, b *Backup) error
+	Backup(ctx context.Context, id string) (*Backup, error)
+	// Backups lists a service's backups, newest first.
+	Backups(ctx context.Context, serviceID string, limit int) ([]Backup, error)
+
+	SetBackupSchedule(ctx context.Context, serviceID string, hour int) error
+	// BackupScheduleOf returns the service's schedule, ErrNotFound when none is set.
+	BackupScheduleOf(ctx context.Context, serviceID string) (*BackupSchedule, error)
+
+	// AddServiceLink links two services of the same project of this org (idempotent).
+	AddServiceLink(ctx context.Context, l *ServiceLink) error
+	// ServiceLinks lists the links of a database service.
+	ServiceLinks(ctx context.Context, databaseID string) ([]ServiceLink, error)
+	DeleteServiceLink(ctx context.Context, databaseID, serviceID string) error
+
+	// ExternalAccess returns a database service's external access, core.ErrNotFound when it
+	// was never set.
+	ExternalAccess(ctx context.Context, serviceID string) (*ExternalAccess, error)
+	// SetExternalAccess inserts or replaces it (the service must be one of this org's).
+	// core.ErrConflict when another enabled row, or a live instance of another service (an
+	// ExternalHold), holds the same (node, port).
+	SetExternalAccess(ctx context.Context, a *ExternalAccess) error
+	// HoldExternalPort records the external port an instance of this org is about to be started
+	// with (before RunContainer, so the port is reserved from the first moment it may be bound).
+	HoldExternalPort(ctx context.Context, h *ExternalHold) error
+	// ExternalHolds lists the holds of a service's live instances.
+	ExternalHolds(ctx context.Context, serviceID string) ([]ExternalHold, error)
+
+	// DatabaseKey returns the signing key of a database service in an environment,
+	// core.ErrNotFound when none is stored.
+	DatabaseKey(ctx context.Context, serviceID, envID string) (*DatabaseKey, error)
+	// PutDatabaseKey inserts or replaces it; the service and the environment must be this
+	// org's and of the same project.
+	PutDatabaseKey(ctx context.Context, k *DatabaseKey) error
+
+	NotificationChannels(ctx context.Context) ([]NotificationChannel, error)
+	// ReplaceNotificationChannels replaces the whole list in one transaction.
+	ReplaceNotificationChannels(ctx context.Context, chans []NotificationChannel) error
+	// NotifyLanguage is "zh" (default) or "en".
+	NotifyLanguage(ctx context.Context) (string, error)
+	SetNotifyLanguage(ctx context.Context, lang string) error
+}
+
+// DataSystemStore is the P2 part of SystemStore (background jobs that span orgs).
+type DataSystemStore interface {
+	// BackupSchedules returns every enabled schedule across orgs (the backup scheduler loads
+	// each service through Org(orgID) afterwards).
+	BackupSchedules(ctx context.Context) ([]BackupSchedule, error)
+	// ExternalPortsInUse lists the ports reserved on nodeID by other services (any org): enabled
+	// external access rows placed on nodeID and the holds of live instances there (a port that
+	// is closing). A database that is not placed yet reserves nothing, so nodeID "" returns
+	// nothing: its port is checked on the node it is placed on. Only port numbers leave this call.
+	ExternalPortsInUse(ctx context.Context, nodeID, exceptServiceID string) ([]int, error)
+}

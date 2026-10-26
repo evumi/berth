@@ -1,0 +1,204 @@
+// Package agent is the berth-agent runtime: it dials the panel over mTLS, keeps one
+// AgentService.Connect stream open, and executes panel commands against the local Docker
+// daemon, Traefik and the builder.
+package agent
+
+import (
+	"context"
+	"log/slog"
+	"path/filepath"
+	"time"
+
+	"google.golang.org/grpc"
+
+	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/mesh"
+	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+// Config is the agent configuration. Zero fields get defaults in Run.
+type Config struct {
+	PanelAddr         string // host:port of the panel's gRPC server (mTLS)
+	DataDir           string // node.json, traefik/
+	BackendIP         string // default 127.0.0.1
+	PublicIP          string
+	TraefikAPI        string // default http://127.0.0.1:18082
+	TraefikDynamicDir string // default <DataDir>/traefik/dynamic
+	// TraefikMetrics is Traefik's Prometheus endpoint, scraped on ingress nodes for per-router
+	// request counts (preview sleep). Default http://127.0.0.1:18083/metrics; "off" disables.
+	TraefikMetrics string
+	Version        string
+	Logger         *slog.Logger
+
+	// Tuning; defaults suit production.
+	HeartbeatInterval time.Duration // default 10s
+	MaxConcurrent     int           // concurrent commands, default 16
+	MaxStreams        int           // concurrent log streams, default 64
+	ReconnectMin      time.Duration // default 1s
+	ReconnectMax      time.Duration // default 60s
+	ResultTTL         time.Duration // idempotency cache, default 10m
+	MaxExecSessions   int           // concurrent terminal sessions, default 16
+
+	// P1 multi-node.
+	DockerCertsDir    string        // where the panel registry's CA is trusted; default /etc/docker/certs.d
+	MeshCheckInterval time.Duration // mesh IP / DERP-only check, default 60s
+
+	// AllowPrivateDials lets backup uploads reach private, CGNAT/mesh and ULA S3 endpoints
+	// (git clones get the same switch through build.Config.AllowPrivateGit).
+	AllowPrivateDials bool
+	// DialDeny is refused for host-side dials even with AllowPrivateDials (other tenants'
+	// containers: NewDialDenyList). nil: the agent builds one when it runs on the local Docker.
+	DialDeny *netguard.DenyList
+	// BackendCIDR is the LAN range of the nodes' backend addresses, dropped for user containers
+	// when the node is not on the mesh. Empty: the interface prefix of a private BackendIP; "off" disables.
+	BackendCIDR string
+
+	// EdgeAddr is the loopback address of the edge proxy for protected and toolbar hostnames
+	// (ingress nodes; internal/agent/edge). Default 127.0.0.1:18090; "off" disables it.
+	EdgeAddr string
+
+	// ConfigPort is the port of the node-local config listener on every environment bridge's
+	// gateway (ARCHITECTURE "Config"). Default 7300; negative disables it.
+	ConfigPort int
+}
+
+func (c *Config) defaults() {
+	if c.BackendIP == "" {
+		c.BackendIP = "127.0.0.1"
+	}
+	if c.TraefikAPI == "" {
+		c.TraefikAPI = "http://127.0.0.1:18082"
+	}
+	switch c.TraefikMetrics {
+	case "":
+		c.TraefikMetrics = "http://127.0.0.1:18083/metrics"
+	case "off":
+		c.TraefikMetrics = ""
+	}
+	if c.TraefikDynamicDir == "" {
+		c.TraefikDynamicDir = filepath.Join(c.DataDir, "traefik", "dynamic")
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+	if c.HeartbeatInterval <= 0 {
+		c.HeartbeatInterval = 10 * time.Second
+	}
+	if c.MaxConcurrent <= 0 {
+		c.MaxConcurrent = 16
+	}
+	if c.MaxStreams <= 0 {
+		c.MaxStreams = 64
+	}
+	if c.ReconnectMin <= 0 {
+		c.ReconnectMin = time.Second
+	}
+	if c.ReconnectMax <= 0 {
+		c.ReconnectMax = 60 * time.Second
+	}
+	if c.ResultTTL <= 0 {
+		c.ResultTTL = 10 * time.Minute
+	}
+	if c.DockerCertsDir == "" {
+		c.DockerCertsDir = "/etc/docker/certs.d"
+	}
+	switch c.EdgeAddr {
+	case "":
+		c.EdgeAddr = "127.0.0.1:18090"
+	case "off":
+		c.EdgeAddr = ""
+	}
+	if c.ConfigPort == 0 {
+		c.ConfigPort = 7300
+	}
+	if c.MeshCheckInterval <= 0 {
+		c.MeshCheckInterval = time.Minute
+	}
+}
+
+// Builder builds a git source into an image (implemented by internal/agent/build). log receives
+// raw build output; the agent redacts it (Build.redact, build secrets, git token) before sending.
+type Builder interface {
+	Build(ctx context.Context, req *agentpb.Build, log func(chunk []byte)) (*agentpb.BuildResult, error)
+}
+
+// Runtime is what the agent needs from the container runtime; *docker.Runtime implements it.
+type Runtime interface {
+	Capabilities(ctx context.Context) (docker.Capabilities, error)
+	ListManaged(ctx context.Context) ([]*agentpb.RunningContainer, error)
+	EnsureNetwork(ctx context.Context, req *agentpb.EnsureNetwork) error
+	RunContainer(ctx context.Context, req *agentpb.RunContainer) (*agentpb.RunContainerResult, error)
+	StopContainer(ctx context.Context, req *agentpb.StopContainer) error
+	RemoveContainer(ctx context.Context, containerID string) error
+	PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error
+	ContainerRunning(ctx context.Context, containerID string) (bool, string, error)
+	Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(docker.LogLine)) error
+	Events(ctx context.Context, emit func(*agentpb.ContainerEvent)) error
+	Stats(ctx context.Context) ([]*agentpb.ContainerStats, error)
+}
+
+// ConfigServer is the node-local project config service (*configsrv.Server).
+type ConfigServer interface {
+	Apply(ctx context.Context, req *agentpb.SetConfig) error
+	// Network makes sure the network's gateway is served and returns its config URL ("" when
+	// it is not).
+	Network(ctx context.Context, name string) string
+	Status() *agentpb.ConfigStatus
+}
+
+// InstanceRemover removes every container of an instance and refuses later starts of it
+// (*docker.Runtime). Optional: without it RemoveContainer{instance_id} is refused.
+type InstanceRemover interface {
+	RemoveInstance(ctx context.Context, instanceID string) error
+}
+
+// DataRemover removes what deleted services and environments leave besides containers
+// (*docker.Runtime). Optional: without it RemoveVolumes and RemoveNetwork are refused.
+type DataRemover interface {
+	RemoveVolumes(ctx context.Context, req *agentpb.RemoveVolumes) ([]string, error)
+	RemoveNetwork(ctx context.Context, req *agentpb.RemoveNetwork) error
+}
+
+// BackupRunner dumps a database container to S3 (implemented by internal/agent/backup).
+type BackupRunner interface {
+	Run(ctx context.Context, req *agentpb.RunBackup) (*agentpb.BackupResult, error)
+}
+
+// EnvProxies is what the agent needs from the east-west package (*eastwest.Manager).
+type EnvProxies interface {
+	// Apply returns ok=false (err) when a proxy could not be brought in line; a warning for a
+	// stale version.
+	Apply(ctx context.Context, req *agentpb.ApplyEnvProxies) (*agentpb.EnvProxiesResult, string, error)
+	// Isolation reports whether the isolation rules are in place, and why not.
+	Isolation() (bool, string)
+}
+
+// ExternalPorts is the database external access part of the east-west manager
+// (*eastwest.Manager); optional, an EnvProxies without it refuses external ports.
+type ExternalPorts interface {
+	// PrepareExternal writes the allowlist rules of a container about to be created; call
+	// done once RunContainer returned.
+	PrepareExternal(ctx context.Context, instanceID, network string, ports []*agentpb.ExternalPort) (done func(), err error)
+	SetExternalAllowlist(ctx context.Context, req *agentpb.SetExternalAllowlist) error
+	// ExternalAllowlist: enforced, why not, external ports on the node.
+	ExternalAllowlist() (bool, string, int)
+}
+
+// Deps are the collaborators Run uses. Nil fields get real implementations, except Builder:
+// without one, Build commands fail with "builder not available".
+type Deps struct {
+	Builder  Builder
+	Runtime  Runtime       // nil: connect to the local Docker daemon
+	MeshExec mesh.Executor // nil: run the real tailscale CLI
+	Backup   BackupRunner  // nil: dump through the local Docker daemon (internal/agent/backup)
+	Pusher   ImagePusher   // nil: the local Docker daemon (only when Runtime is nil too)
+	// EnvProxies runs east-west proxies and the isolation rules (internal/agent/eastwest).
+	// nil: the real one when Runtime is nil too, else ApplyEnvProxies is refused.
+	EnvProxies EnvProxies
+	// Config serves /v1/config to containers (internal/agent/configsrv). nil: the real one when
+	// Runtime is nil too, else SetConfig is refused and Hello reports no config.
+	Config ConfigServer
+	// DialOptions are appended to the panel dial options (tests).
+	DialOptions []grpc.DialOption
+}

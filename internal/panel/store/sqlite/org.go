@@ -1,0 +1,1125 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+type orgStore struct {
+	d   *DB
+	org string
+}
+
+var _ store.OrgStore = (*orgStore)(nil)
+
+func (s *orgStore) OrgID() string { return s.org }
+
+// tx runs fn atomically with an org store bound to the transaction.
+func (s *orgStore) tx(ctx context.Context, fn func(t *orgStore) error) error {
+	return s.d.atomic(ctx, func(d *DB) error { return fn(&orgStore{d: d, org: s.org}) })
+}
+
+func (s *orgStore) Get(ctx context.Context) (*core.Org, error) {
+	o, err := scanOrg(s.d.q.QueryRowContext(ctx, `SELECT `+orgCols+` FROM orgs o WHERE o.id = ?`, s.org))
+	return o, mapErr(err, "org")
+}
+
+func (s *orgStore) UpdateQuotas(ctx context.Context, o *core.Org) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE orgs SET name = ?, max_services = ?, max_memory_mb = ?, max_cpu_milli = ?, max_previews = ?, terminal_for_members = ? WHERE id = ?`,
+		o.Name, o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.TerminalForMembers, s.org)
+	return affected(res, err, "org")
+}
+
+// UpdateOrg sets only the named columns (fixed names, values as parameters).
+func (s *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
+	var sets []string
+	var args []any
+	add := func(col string, v any) {
+		sets = append(sets, col+" = ?")
+		args = append(args, v)
+	}
+	if u.Name != nil {
+		add("name", *u.Name)
+	}
+	if u.MaxServices != nil {
+		add("max_services", *u.MaxServices)
+	}
+	if u.MaxMemoryMB != nil {
+		add("max_memory_mb", *u.MaxMemoryMB)
+	}
+	if u.MaxCPUMilli != nil {
+		add("max_cpu_milli", *u.MaxCPUMilli)
+	}
+	if u.MaxPreviews != nil {
+		add("max_previews", *u.MaxPreviews)
+	}
+	if u.TerminalForMembers != nil {
+		add("terminal_for_members", *u.TerminalForMembers)
+	}
+	if len(sets) == 0 {
+		_, err := s.Get(ctx)
+		return err
+	}
+	res, err := s.d.q.ExecContext(ctx, `UPDATE orgs SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, s.org)...)
+	return affected(res, err, "org")
+}
+
+// ---- members ----
+
+func (s *orgStore) Members(ctx context.Context) ([]core.Membership, []core.User, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT m.org_id, m.user_id, m.role, m.created_at, u.id, u.email, u.name, u.password_hash, u.created_at
+		FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY m.created_at, u.email`, s.org)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var ms []core.Membership
+	var us []core.User
+	for rows.Next() {
+		var m core.Membership
+		var u core.User
+		var role string
+		var mc, uc int64
+		if err := rows.Scan(&m.OrgID, &m.UserID, &role, &mc, &u.ID, &u.Email, &u.Name, &u.PasswordHash, &uc); err != nil {
+			return nil, nil, err
+		}
+		m.Role, m.CreatedAt, u.CreatedAt = core.Role(role), fromTS(mc), fromTS(uc)
+		ms = append(ms, m)
+		us = append(us, u)
+	}
+	return ms, us, rows.Err()
+}
+
+func validRole(r core.Role) bool {
+	return r == core.RoleOwner || r == core.RoleMember || r == core.RoleViewer
+}
+
+func (s *orgStore) AddMember(ctx context.Context, userID string, role core.Role) error {
+	if !validRole(role) {
+		return fmt.Errorf("role: %w", core.ErrInvalid)
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		if _, err := t.Get(ctx); err != nil {
+			return err
+		}
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO memberships(org_id, user_id, role, created_at) VALUES (?,?,?,?)`,
+			t.org, userID, role, ts(now()))
+		return mapErr(err, "membership")
+	})
+}
+
+// ownerGuard fails with ErrConflict if userID is the org's last owner.
+func (s *orgStore) ownerGuard(ctx context.Context, userID string) error {
+	var role string
+	if err := s.d.q.QueryRowContext(ctx, `SELECT role FROM memberships WHERE org_id = ? AND user_id = ?`, s.org, userID).Scan(&role); err != nil {
+		return mapErr(err, "membership")
+	}
+	if core.Role(role) != core.RoleOwner {
+		return nil
+	}
+	var owners int
+	if err := s.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM memberships WHERE org_id = ? AND role = 'owner'`, s.org).Scan(&owners); err != nil {
+		return err
+	}
+	if owners <= 1 {
+		return fmt.Errorf("last owner: %w", core.ErrConflict)
+	}
+	return nil
+}
+
+func (s *orgStore) SetMemberRole(ctx context.Context, userID string, role core.Role) error {
+	if !validRole(role) {
+		return fmt.Errorf("role: %w", core.ErrInvalid)
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		if role != core.RoleOwner {
+			if err := t.ownerGuard(ctx, userID); err != nil {
+				return err
+			}
+		}
+		res, err := t.d.q.ExecContext(ctx, `UPDATE memberships SET role = ? WHERE org_id = ? AND user_id = ?`, role, t.org, userID)
+		return affected(res, err, "membership")
+	})
+}
+
+func (s *orgStore) RemoveMember(ctx context.Context, userID string) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		if err := t.ownerGuard(ctx, userID); err != nil {
+			return err
+		}
+		res, err := t.d.q.ExecContext(ctx, `DELETE FROM memberships WHERE org_id = ? AND user_id = ?`, t.org, userID)
+		return affected(res, err, "membership")
+	})
+}
+
+// ---- projects ----
+
+const projectCols = `id, org_id, slug, name, created_at, previews_enabled, preview_idle_hours,
+	protect_previews, protect_production, protect_forward_user, toolbar_previews, toolbar_production`
+
+// projectSelect adds the tombstone, which INSERT and UPDATE never write.
+const projectSelect = projectCols + `, deleting_at`
+
+func scanProject(s scanner) (*core.Project, error) {
+	var p core.Project
+	var created, deleting int64
+	var prev, pp, pprod, pfwd, tp, tprod int
+	if err := s.Scan(&p.ID, &p.OrgID, &p.Slug, &p.Name, &created, &prev, &p.PreviewIdleHours,
+		&pp, &pprod, &pfwd, &tp, &tprod, &deleting); err != nil {
+		return nil, err
+	}
+	p.Deleting = deleting != 0
+	p.CreatedAt, p.PreviewsEnabled = fromTS(created), prev == 1
+	p.Protection = core.Protection{Previews: pp == 1, Production: pprod == 1, ForwardUser: pfwd == 1}
+	p.Toolbar = core.ToolbarSettings{Previews: tp == 1, Production: tprod == 1}
+	return &p, nil
+}
+
+func (s *orgStore) CreateProject(ctx context.Context, p *core.Project) (*core.Environment, error) {
+	if p.ID == "" {
+		p.ID = ids.New(ids.Project)
+	}
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = now()
+	}
+	p.OrgID = s.org
+	env := &core.Environment{ProjectID: p.ID, Kind: core.EnvProduction, Name: string(core.EnvProduction), Status: core.EnvActive, CreatedAt: p.CreatedAt}
+	err := s.tx(ctx, func(t *orgStore) error {
+		if _, err := t.d.q.ExecContext(ctx, `INSERT INTO projects(`+projectCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			p.ID, s.org, p.Slug, p.Name, ts(p.CreatedAt), b2i(p.PreviewsEnabled), p.PreviewIdleHours,
+			b2i(p.Protection.Previews), b2i(p.Protection.Production), b2i(p.Protection.ForwardUser),
+			b2i(p.Toolbar.Previews), b2i(p.Toolbar.Production)); err != nil {
+			return mapErr(err, "project")
+		}
+		return t.CreateEnvironment(ctx, env)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return env, nil
+}
+
+func (s *orgStore) Project(ctx context.Context, id string) (*core.Project, error) {
+	p, err := scanProject(s.d.q.QueryRowContext(ctx, `SELECT `+projectSelect+` FROM projects WHERE org_id = ? AND id = ?`, s.org, id))
+	return p, mapErr(err, "project")
+}
+
+func (s *orgStore) Projects(ctx context.Context) ([]core.Project, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+projectSelect+` FROM projects WHERE org_id = ? ORDER BY created_at, id`, s.org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Project
+	for rows.Next() {
+		p, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *p)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) UpdateProject(ctx context.Context, p *core.Project) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE projects SET slug = ?, name = ?, previews_enabled = ?, preview_idle_hours = ?,
+		protect_previews = ?, protect_production = ?, protect_forward_user = ?, toolbar_previews = ?, toolbar_production = ?
+		WHERE org_id = ? AND id = ?`,
+		p.Slug, p.Name, b2i(p.PreviewsEnabled), p.PreviewIdleHours,
+		b2i(p.Protection.Previews), b2i(p.Protection.Production), b2i(p.Protection.ForwardUser),
+		b2i(p.Toolbar.Previews), b2i(p.Toolbar.Production), s.org, p.ID)
+	return affected(res, err, "project")
+}
+
+// DeleteProject removes the project and, by cascade, its environments, services, variables,
+// domains, deployments and instances.
+// Metrics have no foreign key (they outlive instance rows by design, pruned after 7 days); the
+// ones of the deleted instances go too.
+func (s *orgStore) DeleteProject(ctx context.Context, id string) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM metrics WHERE org_id = ? AND instance_id IN
+			(SELECT i.id FROM instances i JOIN deployments d ON d.id = i.deployment_id WHERE d.org_id = ? AND d.project_id = ?)`,
+			t.org, t.org, id); err != nil {
+			return err
+		}
+		res, err := t.d.q.ExecContext(ctx, `DELETE FROM projects WHERE org_id = ? AND id = ?`, t.org, id)
+		return affected(res, err, "project")
+	})
+}
+
+func (s *orgStore) MarkProjectDeleting(ctx context.Context, id string) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		at := ts(now())
+		res, err := t.d.q.ExecContext(ctx, `UPDATE projects SET deleting_at = ? WHERE org_id = ? AND id = ? AND deleting_at = 0`, at, t.org, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			if _, err := t.Project(ctx, id); err != nil {
+				return err
+			}
+		}
+		_, err = t.d.q.ExecContext(ctx, `UPDATE services SET deleting_at = ? WHERE org_id = ? AND project_id = ? AND deleting_at = 0`, at, t.org, id)
+		return err
+	})
+}
+
+// ---- environments ----
+
+const envCols = `id, org_id, project_id, kind, name, status, pr_number, branch, head_sha, from_fork, last_active, created_at, pr_repo_id`
+
+func scanEnv(s scanner) (*core.Environment, error) {
+	var e core.Environment
+	var kind, status string
+	var fork int
+	var la, created int64
+	if err := s.Scan(&e.ID, &e.OrgID, &e.ProjectID, &kind, &e.Name, &status, &e.PRNumber, &e.Branch, &e.HeadSHA, &fork, &la, &created, &e.PRRepoID); err != nil {
+		return nil, err
+	}
+	e.Kind, e.Status, e.FromFork, e.LastActive, e.CreatedAt = core.EnvKind(kind), core.EnvStatus(status), fork == 1, fromTS(la), fromTS(created)
+	return &e, nil
+}
+
+func (s *orgStore) CreateEnvironment(ctx context.Context, e *core.Environment) error {
+	if e.ID == "" {
+		e.ID = ids.New(ids.Environment)
+	}
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = now()
+	}
+	if e.Status == "" {
+		e.Status = core.EnvActive
+	}
+	e.OrgID = s.org
+	return s.tx(ctx, func(t *orgStore) error {
+		if p, err := t.Project(ctx, e.ProjectID); err != nil {
+			return err
+		} else if p.Deleting {
+			return fmt.Errorf("project %s is being deleted: %w", e.ProjectID, core.ErrNotFound)
+		}
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO environments(`+envCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			e.ID, s.org, e.ProjectID, e.Kind, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), ts(e.CreatedAt), e.PRRepoID)
+		return mapErr(err, "environment")
+	})
+}
+
+func (s *orgStore) Environment(ctx context.Context, id string) (*core.Environment, error) {
+	e, err := scanEnv(s.d.q.QueryRowContext(ctx, `SELECT `+envCols+` FROM environments WHERE org_id = ? AND id = ?`, s.org, id))
+	return e, mapErr(err, "environment")
+}
+
+func (s *orgStore) Environments(ctx context.Context, projectID string) ([]core.Environment, error) {
+	return s.queryEnvs(ctx, `SELECT `+envCols+` FROM environments WHERE org_id = ? AND project_id = ? ORDER BY kind = 'preview', created_at, id`, s.org, projectID)
+}
+
+func (s *orgStore) queryEnvs(ctx context.Context, q string, args ...any) ([]core.Environment, error) {
+	rows, err := s.d.q.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Environment
+	for rows.Next() {
+		e, err := scanEnv(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *e)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) EnvironmentForPR(ctx context.Context, projectID string, repoID int64, pr int) (*core.Environment, error) {
+	e, err := scanEnv(s.d.q.QueryRowContext(ctx, `SELECT `+envCols+` FROM environments WHERE org_id = ? AND project_id = ? AND kind = 'preview'
+		AND pr_repo_id = ? AND pr_number = ? ORDER BY created_at DESC LIMIT 1`, s.org, projectID, repoID, pr))
+	return e, mapErr(err, "environment")
+}
+
+// UpdateEnvironment updates the mutable fields; kind and project never change.
+func (s *orgStore) UpdateEnvironment(ctx context.Context, e *core.Environment) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE environments SET name = ?, status = ?, pr_number = ?, branch = ?, head_sha = ?, from_fork = ?, last_active = ?,
+		pr_repo_id = ? WHERE org_id = ? AND id = ?`, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), e.PRRepoID, s.org, e.ID)
+	return affected(res, err, "environment")
+}
+
+func (s *orgStore) UpdateEnvironmentLastActive(ctx context.Context, id string, at time.Time) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE environments SET last_active = MAX(last_active, ?) WHERE org_id = ? AND id = ?`, ts(at), s.org, id)
+	return affected(res, err, "environment")
+}
+
+func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from, to core.EnvStatus, ifHead string, lastActive time.Time) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		res, err := t.d.q.ExecContext(ctx, `UPDATE environments SET status = ?, last_active = CASE WHEN ? > 0 THEN ? ELSE last_active END
+			WHERE org_id = ? AND id = ? AND status = ? AND (? = '' OR head_sha = ?)`,
+			to, ts(lastActive), ts(lastActive), t.org, id, from, ifHead, ifHead)
+		if err != nil {
+			return mapErr(err, "environment")
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return nil
+		}
+		var status, head string
+		if err := t.d.q.QueryRowContext(ctx, `SELECT status, head_sha FROM environments WHERE org_id = ? AND id = ?`, t.org, id).Scan(&status, &head); err != nil {
+			return mapErr(err, "environment")
+		}
+		return fmt.Errorf("environment %s is %s (head %.7s), not %s: %w", id, status, head, from, core.ErrConflict)
+	})
+}
+
+// ---- services ----
+
+const serviceCols = `id, org_id, project_id, slug, name, source, port, public, replicas, strategy, canary_percent, health, resources,
+	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind`
+
+// serviceSelect adds the tombstone, which INSERT and UPDATE never write.
+const serviceSelect = serviceCols + `, deleting_at`
+
+func scanService(s scanner) (*core.Service, error) {
+	var v core.Service
+	var src, health, res, cmd, vols, strategy string
+	var public, stateful, overlap int
+	var created, deleting int64
+	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &public, &v.Replicas, &strategy, &v.Canary,
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &deleting); err != nil {
+		return nil, err
+	}
+	v.Deleting = deleting != 0
+	v.Public, v.Stateful, v.Strategy, v.CreatedAt = public == 1, stateful == 1, core.Strategy(strategy), fromTS(created)
+	v.VolumeOverlap = overlap == 1
+	for _, j := range []struct {
+		s   string
+		dst any
+	}{{src, &v.Source}, {health, &v.Health}, {res, &v.Resources}, {cmd, &v.Command}, {vols, &v.Volumes}} {
+		if err := json.Unmarshal([]byte(j.s), j.dst); err != nil {
+			return nil, fmt.Errorf("service %s: decode: %w", v.ID, err)
+		}
+	}
+	return &v, nil
+}
+
+func jsonCol(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err) // only plain structs and slices are passed
+	}
+	return string(b)
+}
+
+func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
+	if v.ID == "" {
+		v.ID = ids.New(ids.Service)
+	}
+	if v.CreatedAt.IsZero() {
+		v.CreatedAt = now()
+	}
+	v.OrgID = s.org
+	// The marker the credential reveal checks: what the service is created as, never updated.
+	v.CreatedDatabaseKind = ""
+	if v.Source.Type == core.SourceDatabase {
+		v.CreatedDatabaseKind = v.Source.DatabaseKind
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		if p, err := t.Project(ctx, v.ProjectID); err != nil {
+			return err
+		} else if p.Deleting {
+			return fmt.Errorf("project %s is being deleted: %w", v.ProjectID, core.ErrNotFound)
+		}
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
+			jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
+			ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Source.GitHubRepoID)
+		return mapErr(err, "service")
+	})
+}
+
+func (s *orgStore) Service(ctx context.Context, id string) (*core.Service, error) {
+	v, err := scanService(s.d.q.QueryRowContext(ctx, `SELECT `+serviceSelect+` FROM services WHERE org_id = ? AND id = ?`, s.org, id))
+	return v, mapErr(err, "service")
+}
+
+func (s *orgStore) queryServices(ctx context.Context, q string, args ...any) ([]core.Service, error) {
+	rows, err := s.d.q.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Service
+	for rows.Next() {
+		v, err := scanService(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Service, error) {
+	return s.queryServices(ctx, `SELECT `+serviceSelect+` FROM services WHERE org_id = ? AND project_id = ? ORDER BY created_at, id`, s.org, projectID)
+}
+
+// UpdateService updates everything except id, org, project and creation time.
+func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, port = ?, public = ?, replicas = ?,
+		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
+		volume_overlap = ? WHERE org_id = ? AND id = ?`,
+		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
+		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
+		b2i(v.VolumeOverlap), s.org, v.ID)
+	return affected(res, err, "service")
+}
+
+// DeleteService removes the service with its domains, deployments, instances (cascade) and its
+// service-specific variables.
+func (s *orgStore) DeleteService(ctx context.Context, id string) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM metrics WHERE org_id = ? AND instance_id IN
+			(SELECT id FROM instances WHERE org_id = ? AND service_id = ?)`, t.org, t.org, id); err != nil {
+			return err
+		}
+		res, err := t.d.q.ExecContext(ctx, `DELETE FROM services WHERE org_id = ? AND id = ?`, t.org, id)
+		if err := affected(res, err, "service"); err != nil {
+			return err
+		}
+		_, err = t.d.q.ExecContext(ctx, `DELETE FROM variables WHERE org_id = ? AND service_id = ?`, t.org, id)
+		return err
+	})
+}
+
+func (s *orgStore) MarkServiceDeleting(ctx context.Context, id string) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET deleting_at = ? WHERE org_id = ? AND id = ? AND deleting_at = 0`, ts(now()), s.org, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		_, err := s.Service(ctx, id) // already marked, or not this org's
+		return err
+	}
+	return nil
+}
+
+func (s *orgStore) CountServices(ctx context.Context) (int, error) {
+	var n int
+	err := s.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM services WHERE org_id = ?`, s.org).Scan(&n)
+	return n, err
+}
+
+// ---- variables ----
+
+const variableCols = `id, org_id, project_id, environment_id, service_id, key, ciphertext, nonce, last4, build_time, updated_by, updated_at`
+
+func scanVariable(s scanner) (*core.Variable, error) {
+	var v core.Variable
+	var bt int
+	var up int64
+	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.EnvironmentID, &v.ServiceID, &v.Key, &v.Ciphertext, &v.Nonce, &v.Last4, &bt, &v.UpdatedBy, &up); err != nil {
+		return nil, err
+	}
+	v.BuildTime, v.UpdatedAt = bt == 1, fromTS(up)
+	return &v, nil
+}
+
+// SetVariable upserts by (environment, service, key). The environment (and service, when set)
+// must belong to this org and the same project; v.ProjectID is taken from the environment and
+// must match if already set (it is part of the ciphertext's AAD). v.ID is ignored on input and
+// set to the row's id (the existing one on update).
+func (s *orgStore) SetVariable(ctx context.Context, v *core.Variable) error {
+	if v.Key == "" || len(v.Nonce) == 0 || v.Ciphertext == nil {
+		return fmt.Errorf("variable: key and ciphertext required: %w", core.ErrInvalid)
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		env, err := t.Environment(ctx, v.EnvironmentID)
+		if err != nil {
+			return err
+		}
+		if v.ProjectID != "" && v.ProjectID != env.ProjectID {
+			return fmt.Errorf("variable: project does not match environment: %w", core.ErrInvalid)
+		}
+		if v.ServiceID != "" {
+			svc, err := t.Service(ctx, v.ServiceID)
+			if err != nil {
+				return err
+			}
+			if svc.ProjectID != env.ProjectID {
+				return fmt.Errorf("variable: service %s: %w", v.ServiceID, core.ErrNotFound)
+			}
+		}
+		v.OrgID, v.ProjectID = t.org, env.ProjectID
+		// Identity is (environment, service, key); a caller-supplied id is never trusted.
+		v.ID = ids.New(ids.Variable)
+		if v.UpdatedAt.IsZero() {
+			v.UpdatedAt = now()
+		}
+		err = t.d.q.QueryRowContext(ctx, `INSERT INTO variables(`+variableCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(environment_id, service_id, key) DO UPDATE SET ciphertext=excluded.ciphertext, nonce=excluded.nonce,
+			last4=excluded.last4, build_time=excluded.build_time, updated_by=excluded.updated_by, updated_at=excluded.updated_at
+			RETURNING id`,
+			v.ID, t.org, v.ProjectID, v.EnvironmentID, v.ServiceID, v.Key, v.Ciphertext, v.Nonce, v.Last4, b2i(v.BuildTime), v.UpdatedBy, ts(v.UpdatedAt)).
+			Scan(&v.ID)
+		return mapErr(err, "variable")
+	})
+}
+
+func (s *orgStore) Variables(ctx context.Context, environmentID string) ([]core.Variable, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+variableCols+` FROM variables WHERE org_id = ? AND environment_id = ? ORDER BY key, service_id`, s.org, environmentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Variable
+	for rows.Next() {
+		v, err := scanVariable(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) DeleteVariable(ctx context.Context, id string) error {
+	res, err := s.d.q.ExecContext(ctx, `DELETE FROM variables WHERE org_id = ? AND id = ?`, s.org, id)
+	return affected(res, err, "variable")
+}
+
+// ---- domains ----
+
+const domainCols = `id, org_id, service_id, environment_id, hostname, generated, cert_status, cert_error, created_at`
+
+func scanDomain(s scanner) (*core.Domain, error) {
+	var d core.Domain
+	var gen int
+	var created int64
+	if err := s.Scan(&d.ID, &d.OrgID, &d.ServiceID, &d.EnvironmentID, &d.Hostname, &gen, &d.CertStatus, &d.CertError, &created); err != nil {
+		return nil, err
+	}
+	d.Generated, d.CreatedAt = gen == 1, fromTS(created)
+	return &d, nil
+}
+
+func queryDomains(ctx context.Context, q querier, query string, args ...any) ([]core.Domain, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Domain
+	for rows.Next() {
+		d, err := scanDomain(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *d)
+	}
+	return out, rows.Err()
+}
+
+// svcEnv loads a service and an environment of this org and checks they share a project.
+func (s *orgStore) svcEnv(ctx context.Context, serviceID, envID string) (*core.Service, *core.Environment, error) {
+	svc, err := s.Service(ctx, serviceID)
+	if err != nil {
+		return nil, nil, err
+	}
+	env, err := s.Environment(ctx, envID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if env.ProjectID != svc.ProjectID {
+		return nil, nil, fmt.Errorf("environment %s: %w", envID, core.ErrNotFound)
+	}
+	return svc, env, nil
+}
+
+func (s *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
+	if d.ID == "" {
+		d.ID = ids.New(ids.Domain)
+	}
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = now()
+	}
+	if d.CertStatus == "" {
+		d.CertStatus = "pending"
+	}
+	d.OrgID = s.org
+	d.Hostname = strings.ToLower(d.Hostname)
+	return s.tx(ctx, func(t *orgStore) error {
+		if _, _, err := t.svcEnv(ctx, d.ServiceID, d.EnvironmentID); err != nil {
+			return err
+		}
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO domains(`+domainCols+`) VALUES (?,?,?,?,?,?,?,?,?)`,
+			d.ID, t.org, d.ServiceID, d.EnvironmentID, d.Hostname, b2i(d.Generated), d.CertStatus, d.CertError, ts(d.CreatedAt))
+		return mapErr(err, "domain")
+	})
+}
+
+// Domains lists a service's domains; environmentID "" means all environments.
+func (s *orgStore) Domains(ctx context.Context, serviceID, environmentID string) ([]core.Domain, error) {
+	q := `SELECT ` + domainCols + ` FROM domains WHERE org_id = ? AND service_id = ?`
+	args := []any{s.org, serviceID}
+	if environmentID != "" {
+		q += ` AND environment_id = ?`
+		args = append(args, environmentID)
+	}
+	return queryDomains(ctx, s.d.q, q+` ORDER BY created_at, id`, args...)
+}
+
+// UpdateDomain updates certificate status fields only.
+func (s *orgStore) UpdateDomain(ctx context.Context, d *core.Domain) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE domains SET cert_status = ?, cert_error = ? WHERE org_id = ? AND id = ?`,
+		d.CertStatus, d.CertError, s.org, d.ID)
+	return affected(res, err, "domain")
+}
+
+func (s *orgStore) DeleteDomain(ctx context.Context, id string) error {
+	res, err := s.d.q.ExecContext(ctx, `DELETE FROM domains WHERE org_id = ? AND id = ?`, s.org, id)
+	return affected(res, err, "domain")
+}
+
+// ---- deployments ----
+
+const deploymentCols = `id, org_id, project_id, service_id, environment_id, status, trigger, commit_sha, commit_message, image, rollback_of,
+	error, created_by, created_at, started_at, finished_at, logs_pruned`
+
+func scanDeployment(s scanner) (*core.Deployment, error) {
+	var d core.Deployment
+	var status string
+	var c, st, fin, pruned int64
+	if err := s.Scan(&d.ID, &d.OrgID, &d.ProjectID, &d.ServiceID, &d.EnvironmentID, &status, &d.Trigger, &d.CommitSHA, &d.CommitMessage,
+		&d.Image, &d.RollbackOf, &d.Error, &d.CreatedBy, &c, &st, &fin, &pruned); err != nil {
+		return nil, err
+	}
+	d.Status, d.CreatedAt, d.StartedAt, d.FinishedAt = core.DeployStatus(status), fromTS(c), fromTS(st), fromTS(fin)
+	d.LogsPruned = pruned != 0
+	return &d, nil
+}
+
+func (s *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) error {
+	if d.ID == "" {
+		d.ID = ids.New(ids.Deployment)
+	}
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = now()
+	}
+	if d.Status == "" {
+		d.Status = core.DeployQueued
+	}
+	d.OrgID = s.org
+	return s.tx(ctx, func(t *orgStore) error {
+		svc, _, err := t.svcEnv(ctx, d.ServiceID, d.EnvironmentID)
+		if err != nil {
+			return err
+		}
+		if svc.Deleting {
+			return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)
+		}
+		if d.RollbackOf != "" {
+			if _, err := t.Deployment(ctx, d.RollbackOf); err != nil {
+				return err
+			}
+		}
+		d.ProjectID = svc.ProjectID
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO deployments(`+deploymentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			d.ID, t.org, d.ProjectID, d.ServiceID, d.EnvironmentID, d.Status, d.Trigger, d.CommitSHA, d.CommitMessage, d.Image, d.RollbackOf,
+			d.Error, d.CreatedBy, ts(d.CreatedAt), ts(d.StartedAt), ts(d.FinishedAt), b2i(d.LogsPruned))
+		return mapErr(err, "deployment")
+	})
+}
+
+func (s *orgStore) Deployment(ctx context.Context, id string) (*core.Deployment, error) {
+	d, err := scanDeployment(s.d.q.QueryRowContext(ctx, `SELECT `+deploymentCols+` FROM deployments WHERE org_id = ? AND id = ?`, s.org, id))
+	return d, mapErr(err, "deployment")
+}
+
+// Deployments lists newest first; environmentID "" means all; limit <= 0 means 50.
+func (s *orgStore) Deployments(ctx context.Context, serviceID, environmentID string, limit int) ([]core.Deployment, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	q := `SELECT ` + deploymentCols + ` FROM deployments WHERE org_id = ? AND service_id = ?`
+	args := []any{s.org, serviceID}
+	if environmentID != "" {
+		q += ` AND environment_id = ?`
+		args = append(args, environmentID)
+	}
+	args = append(args, limit)
+	rows, err := s.d.q.QueryContext(ctx, q+` ORDER BY created_at DESC, rowid DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Deployment
+	for rows.Next() {
+		d, err := scanDeployment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *d)
+	}
+	return out, rows.Err()
+}
+
+// UpdateDeploymentStatus is a CAS on status. It returns ErrNotFound for unknown ids and
+// ErrConflict when the current status is not `from`. started_at is set on the first move to
+// building/starting, finished_at on a terminal status; errMsg, when set, replaces the error.
+func (s *orgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, to core.DeployStatus, errMsg string, at time.Time) error {
+	if at.IsZero() {
+		at = now()
+	}
+	started := to == core.DeployBuilding || to == core.DeployStarting
+	return s.tx(ctx, func(t *orgStore) error {
+		res, err := t.d.q.ExecContext(ctx, `UPDATE deployments SET status = ?,
+			error = CASE WHEN ? <> '' THEN ? ELSE error END,
+			started_at = CASE WHEN ? AND started_at = 0 THEN ? ELSE started_at END,
+			finished_at = CASE WHEN ? THEN ? ELSE finished_at END
+			WHERE org_id = ? AND id = ? AND status = ?`,
+			to, errMsg, errMsg, b2i(started), ts(at), b2i(to.Terminal()), ts(at), t.org, id, from)
+		if err != nil {
+			return mapErr(err, "deployment")
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return nil
+		}
+		if _, err := t.Deployment(ctx, id); err != nil {
+			return err
+		}
+		return fmt.Errorf("deployment %s is not %s: %w", id, from, core.ErrConflict)
+	})
+}
+
+func (s *orgStore) SetDeploymentImage(ctx context.Context, id, image, commitSHA, commitMsg string) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE deployments SET image = ?, commit_sha = ?, commit_message = ? WHERE org_id = ? AND id = ?`,
+		image, commitSHA, commitMsg, s.org, id)
+	return affected(res, err, "deployment")
+}
+
+func (s *orgStore) LiveDeployment(ctx context.Context, serviceID, environmentID string) (*core.Deployment, error) {
+	d, err := scanDeployment(s.d.q.QueryRowContext(ctx, `SELECT `+deploymentCols+` FROM deployments
+		WHERE org_id = ? AND service_id = ? AND environment_id = ? AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+		s.org, serviceID, environmentID))
+	return d, mapErr(err, "live deployment")
+}
+
+func (s *orgStore) AddDeployEvent(ctx context.Context, e *core.DeployEvent) error {
+	if e.At.IsZero() {
+		e.At = now()
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		if d, err := t.Deployment(ctx, e.DeploymentID); err != nil || d.LogsPruned {
+			return err
+		}
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO deploy_events(org_id, deployment_id, at, status, message) VALUES (?,?,?,?,?)`,
+			t.org, e.DeploymentID, ts(e.At), e.Status, e.Message)
+		return mapErr(err, "deploy event")
+	})
+}
+
+func (s *orgStore) DeployEvents(ctx context.Context, deploymentID string) ([]core.DeployEvent, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT deployment_id, at, status, message FROM deploy_events WHERE org_id = ? AND deployment_id = ? ORDER BY seq`,
+		s.org, deploymentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.DeployEvent
+	for rows.Next() {
+		var e core.DeployEvent
+		var at int64
+		var status string
+		if err := rows.Scan(&e.DeploymentID, &at, &status, &e.Message); err != nil {
+			return nil, err
+		}
+		e.At, e.Status = fromTS(at), core.DeployStatus(status)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// AppendBuildLog appends and keeps only the last BuildLogCap bytes.
+func (s *orgStore) AppendBuildLog(ctx context.Context, deploymentID string, chunk []byte) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		if d, err := t.Deployment(ctx, deploymentID); err != nil || d.LogsPruned {
+			return err
+		}
+		var cur []byte
+		err := t.d.q.QueryRowContext(ctx, `SELECT log FROM build_logs WHERE org_id = ? AND deployment_id = ?`, t.org, deploymentID).Scan(&cur)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		buf := make([]byte, 0, len(cur)+len(chunk))
+		buf = append(append(buf, cur...), chunk...)
+		if len(buf) > BuildLogCap {
+			buf = buf[len(buf)-BuildLogCap:]
+		}
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO build_logs(deployment_id, org_id, log) VALUES (?,?,?)
+			ON CONFLICT(deployment_id) DO UPDATE SET log = excluded.log`, deploymentID, t.org, buf)
+		return mapErr(err, "build log")
+	})
+}
+
+// BuildLog returns ErrNotFound for unknown deployments and an empty log if none was written.
+func (s *orgStore) BuildLog(ctx context.Context, deploymentID string) ([]byte, error) {
+	if _, err := s.Deployment(ctx, deploymentID); err != nil {
+		return nil, err
+	}
+	var log []byte
+	err := s.d.q.QueryRowContext(ctx, `SELECT log FROM build_logs WHERE org_id = ? AND deployment_id = ?`, s.org, deploymentID).Scan(&log)
+	if err == sql.ErrNoRows {
+		return []byte{}, nil
+	}
+	return log, err
+}
+
+// ---- instances ----
+
+const instanceCols = `id, org_id, deployment_id, service_id, environment_id, node_id, container_id, backend_addr, state, weight, created_at`
+
+func queryInstances(ctx context.Context, q querier, query string, args ...any) ([]core.Instance, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Instance
+	for rows.Next() {
+		var i core.Instance
+		var state string
+		var created int64
+		if err := rows.Scan(&i.ID, &i.OrgID, &i.DeploymentID, &i.ServiceID, &i.EnvironmentID, &i.NodeID, &i.ContainerID, &i.BackendAddr,
+			&state, &i.Weight, &created); err != nil {
+			return nil, err
+		}
+		i.State, i.CreatedAt = core.InstanceState(state), fromTS(created)
+		out = append(out, i)
+	}
+	return out, rows.Err()
+}
+
+// CreateInstance takes service and environment from the deployment.
+func (s *orgStore) CreateInstance(ctx context.Context, i *core.Instance) error {
+	if i.ID == "" {
+		i.ID = ids.New(ids.Instance)
+	}
+	if i.CreatedAt.IsZero() {
+		i.CreatedAt = now()
+	}
+	if i.State == "" {
+		i.State = core.InstanceStarting
+	}
+	i.OrgID = s.org
+	return s.tx(ctx, func(t *orgStore) error {
+		d, err := t.Deployment(ctx, i.DeploymentID)
+		if err != nil {
+			return err
+		}
+		i.ServiceID, i.EnvironmentID = d.ServiceID, d.EnvironmentID
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO instances(`+instanceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			i.ID, t.org, i.DeploymentID, i.ServiceID, i.EnvironmentID, i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, ts(i.CreatedAt))
+		return mapErr(err, "instance")
+	})
+}
+
+func (s *orgStore) UpdateInstance(ctx context.Context, i *core.Instance) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE instances SET node_id = ?, container_id = ?, backend_addr = ?, state = ?, weight = ? WHERE org_id = ? AND id = ?`,
+		i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, s.org, i.ID)
+	return affected(res, err, "instance")
+}
+
+func (s *orgStore) UpdateInstanceAddr(ctx context.Context, id, containerID, backendAddr string) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE instances SET container_id = CASE WHEN ? = '' THEN container_id ELSE ? END, backend_addr = ?
+		WHERE org_id = ? AND id = ?`, containerID, containerID, backendAddr, s.org, id)
+	return affected(res, err, "instance")
+}
+
+func (s *orgStore) UpdateInstanceRouting(ctx context.Context, id string, from, to core.InstanceState, weight int) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		res, err := t.d.q.ExecContext(ctx, `UPDATE instances SET state = ?, weight = ? WHERE org_id = ? AND id = ? AND (? = '' OR state = ?)`,
+			to, weight, t.org, id, from, from)
+		if err != nil {
+			return mapErr(err, "instance")
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return nil
+		}
+		var one int
+		if err := t.d.q.QueryRowContext(ctx, `SELECT 1 FROM instances WHERE org_id = ? AND id = ?`, t.org, id).Scan(&one); err != nil {
+			return mapErr(err, "instance")
+		}
+		return fmt.Errorf("instance %s is not %s: %w", id, from, core.ErrConflict)
+	})
+}
+
+func (s *orgStore) UpdateInstanceIfState(ctx context.Context, i *core.Instance, from core.InstanceState) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		res, err := t.d.q.ExecContext(ctx, `UPDATE instances SET node_id = ?, container_id = ?, backend_addr = ?, state = ?, weight = ? WHERE org_id = ? AND id = ? AND state = ?`,
+			i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, t.org, i.ID, from)
+		if err != nil {
+			return mapErr(err, "instance")
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return nil
+		}
+		var one int
+		if err := t.d.q.QueryRowContext(ctx, `SELECT 1 FROM instances WHERE org_id = ? AND id = ?`, t.org, i.ID).Scan(&one); err != nil {
+			return mapErr(err, "instance")
+		}
+		return fmt.Errorf("instance %s is not %s: %w", i.ID, from, core.ErrConflict)
+	})
+}
+
+func (s *orgStore) Instance(ctx context.Context, id string) (*core.Instance, error) {
+	l, err := queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE org_id = ? AND id = ?`, s.org, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(l) == 0 {
+		return nil, mapErr(sql.ErrNoRows, "instance")
+	}
+	return &l[0], nil
+}
+
+func (s *orgStore) Instances(ctx context.Context, deploymentID string) ([]core.Instance, error) {
+	return queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE org_id = ? AND deployment_id = ? ORDER BY created_at, id`, s.org, deploymentID)
+}
+
+// ServiceInstances returns the service's instances in the environment that are not stopped or
+// failed.
+func (s *orgStore) ServiceInstances(ctx context.Context, serviceID, environmentID string) ([]core.Instance, error) {
+	return queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE org_id = ? AND service_id = ? AND environment_id = ?
+		AND state IN ('starting','healthy','draining') ORDER BY created_at, id`, s.org, serviceID, environmentID)
+}
+
+// ---- metrics ----
+
+func (s *orgStore) Metrics(ctx context.Context, instanceIDs []string, since time.Time) ([]store.MetricPoint, error) {
+	if len(instanceIDs) == 0 {
+		return nil, nil
+	}
+	args := []any{s.org, ts(since)}
+	for _, id := range instanceIDs {
+		args = append(args, id)
+	}
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, instance_id, node_id, at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes FROM metrics
+		WHERE org_id = ? AND at >= ? AND instance_id IN (`+placeholders(len(instanceIDs))+`) ORDER BY instance_id, at`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.MetricPoint
+	for rows.Next() {
+		var p store.MetricPoint
+		var at int64
+		if err := rows.Scan(&p.OrgID, &p.InstanceID, &p.NodeID, &at, &p.CPUMilli, &p.MemoryMB, &p.NetRxBytes, &p.NetTxBytes); err != nil {
+			return nil, err
+		}
+		p.At = fromTS(at)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ---- audit ----
+
+func (s *orgStore) Audit(ctx context.Context, e *core.AuditEntry) error {
+	if e.ID == "" {
+		e.ID = ids.New(ids.Audit)
+	}
+	if e.At.IsZero() {
+		e.At = now()
+	}
+	e.OrgID = s.org
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO audit_log(id, org_id, actor_id, action, target, meta, at) VALUES (?,?,?,?,?,?,?)`,
+		e.ID, s.org, e.ActorID, e.Action, e.Target, e.Meta, ts(e.At))
+	return mapErr(err, "audit entry")
+}
+
+// AuditLog lists newest first (at, then rowid), strictly after the cursor; limit <= 0 means
+// 50. Entries share a timestamp (one request audits several), so the cursor carries the last
+// entry's id and ties are broken by that entry's rowid; an id from another org (or none)
+// matches no ties.
+func (s *orgStore) AuditLog(ctx context.Context, limit int, before store.AuditCursor) ([]core.AuditEntry, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	q := `SELECT id, org_id, actor_id, action, target, meta, at FROM audit_log WHERE org_id = ?`
+	args := []any{s.org}
+	switch {
+	case before.At.IsZero():
+	case before.ID == "":
+		q += ` AND at < ?`
+		args = append(args, ts(before.At))
+	default:
+		q += ` AND (at < ? OR (at = ? AND rowid < COALESCE((SELECT rowid FROM audit_log WHERE org_id = ? AND id = ?), -1)))`
+		args = append(args, ts(before.At), ts(before.At), s.org, before.ID)
+	}
+	args = append(args, limit)
+	rows, err := s.d.q.QueryContext(ctx, q+` ORDER BY at DESC, rowid DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.AuditEntry
+	for rows.Next() {
+		var e core.AuditEntry
+		var at int64
+		if err := rows.Scan(&e.ID, &e.OrgID, &e.ActorID, &e.Action, &e.Target, &e.Meta, &at); err != nil {
+			return nil, err
+		}
+		e.At = fromTS(at)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ---- GitHub ----
+
+func (s *orgStore) AddInstallation(ctx context.Context, g *core.GitHubInstallation) error {
+	if g.ID == "" {
+		g.ID = ids.New(ids.GitHubInst)
+	}
+	if g.CreatedAt.IsZero() {
+		g.CreatedAt = now()
+	}
+	g.OrgID = s.org
+	return s.tx(ctx, func(t *orgStore) error {
+		if _, err := t.Get(ctx); err != nil {
+			return err
+		}
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO github_installations(id, org_id, installation_id, account_login, created_at) VALUES (?,?,?,?,?)`,
+			g.ID, t.org, g.InstallationID, g.AccountLogin, ts(g.CreatedAt))
+		return mapErr(err, "installation")
+	})
+}
+
+func (s *orgStore) Installations(ctx context.Context) ([]core.GitHubInstallation, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT id, org_id, installation_id, account_login, created_at FROM github_installations WHERE org_id = ? ORDER BY created_at, id`, s.org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.GitHubInstallation
+	for rows.Next() {
+		var g core.GitHubInstallation
+		var c int64
+		if err := rows.Scan(&g.ID, &g.OrgID, &g.InstallationID, &g.AccountLogin, &c); err != nil {
+			return nil, err
+		}
+		g.CreatedAt = fromTS(c)
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) ServicesByRepo(ctx context.Context, githubRepoID int64) ([]core.Service, error) {
+	return s.queryServices(ctx, `SELECT `+serviceSelect+` FROM services WHERE org_id = ? AND github_repo_id = ? ORDER BY created_at, id`, s.org, githubRepoID)
+}

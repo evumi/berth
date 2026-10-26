@@ -1,0 +1,439 @@
+package agentsrv
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base32"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// ErrNodeOffline is returned by Send when the node is not connected (and does not reconnect
+// within the grace period).
+var ErrNodeOffline = errors.New("node is not connected")
+
+var idEnc = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+// NewID returns prefix + 20 random base32 characters (lowercase, so it is usable in Docker
+// names and image tags).
+func NewID(prefix string) string {
+	b := make([]byte, 13)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return prefix + strings.ToLower(idEnc.EncodeToString(b)[:20])
+}
+
+// NewRequestID returns a fresh command request id.
+func NewRequestID() string { return NewID("req_") }
+
+// Hooks are callbacks into the orchestrator. Each may be nil. They are called from their own
+// goroutines and must not block for long.
+type Hooks struct {
+	// OnHello runs after a node connected and its row was updated. Reconciliation and route
+	// pushes go here.
+	OnHello func(ctx context.Context, node core.Node, hello *agentpb.Hello)
+	// OnEvent receives container lifecycle events.
+	OnEvent func(nodeID string, ev *agentpb.ContainerEvent)
+	// OnDisconnect runs when a node's stream ends.
+	OnDisconnect func(nodeID string)
+	// OnNodeRemoved runs after RemoveNode revoked a node.
+	OnNodeRemoved func(ctx context.Context, nodeID string)
+	// OnNodeChanged runs after a heartbeat changed the node's mesh IP (now its backend IP) or
+	// its DERP-only state (P1 mesh).
+	OnNodeChanged func(nodeID string)
+	// OnEdgeChanged runs after a heartbeat changed whether an ingress node's edge proxy runs
+	// (routes for that node are rendered differently).
+	OnEdgeChanged func(nodeID string)
+}
+
+type conn struct {
+	nodeID string
+	mu     sync.Mutex // grpc streams forbid concurrent Send
+	stream agentpb.AgentService_ConnectServer
+	done   chan struct{}
+	cancel context.CancelFunc
+}
+
+// sendTimeout bounds one Send on an agent stream. gRPC flow control blocks Send while the
+// agent does not read; past this the stream is torn down so commands queued behind it (for
+// every org on that node) fail fast and the agent reconnects.
+var sendTimeout = 20 * time.Second
+
+func (c *conn) send(m *agentpb.PanelMessage) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := time.AfterFunc(sendTimeout, c.cancel)
+	err := c.stream.Send(m)
+	if !t.Stop() && err == nil {
+		err = errors.New("agent stream send timed out")
+	}
+	return err
+}
+
+type subscriber struct {
+	ch chan *agentpb.LogChunk
+}
+
+// Registry tracks connected agents. It is safe for concurrent use.
+type Registry struct {
+	st    store.Store
+	log   *slog.Logger
+	grace time.Duration
+	now   func() time.Time
+
+	mu        sync.Mutex
+	conns     map[string]*conn
+	waiters   map[string][]chan struct{} // node -> closed on (re)connect
+	pending   map[string]chan *agentpb.CommandResult
+	streams   map[string]map[*subscriber]struct{}
+	heartbeat map[string]*agentpb.Heartbeat
+	hooks     Hooks
+	execs     execTable // terminal streams (exec.go)
+
+	metrics *metricsAgg
+}
+
+func newRegistry(st store.Store, log *slog.Logger, grace time.Duration) *Registry {
+	r := &Registry{
+		st: st, log: log, grace: grace, now: time.Now,
+		conns: map[string]*conn{}, waiters: map[string][]chan struct{}{},
+		pending: map[string]chan *agentpb.CommandResult{}, streams: map[string]map[*subscriber]struct{}{},
+		heartbeat: map[string]*agentpb.Heartbeat{},
+	}
+	r.metrics = newMetricsAgg(st, log)
+	return r
+}
+
+func (r *Registry) setHooks(h Hooks) {
+	r.mu.Lock()
+	r.hooks = h
+	r.mu.Unlock()
+}
+
+func (r *Registry) getHooks() Hooks {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hooks
+}
+
+// Connected reports whether the node has a live stream.
+func (r *Registry) Connected(nodeID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.conns[nodeID]
+	return ok
+}
+
+// ConnectedNodes lists node ids with a live stream.
+func (r *Registry) ConnectedNodes() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, 0, len(r.conns))
+	for id := range r.conns {
+		out = append(out, id)
+	}
+	return out
+}
+
+// MemoryUsedMB returns node memory in use from the latest heartbeat.
+func (r *Registry) MemoryUsedMB(nodeID string) (int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hb, ok := r.heartbeat[nodeID]
+	if !ok {
+		return 0, false
+	}
+	return int(hb.GetMemoryUsedMb()), true
+}
+
+// LastHeartbeat returns the latest heartbeat of a node.
+func (r *Registry) LastHeartbeat(nodeID string) (*agentpb.Heartbeat, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hb, ok := r.heartbeat[nodeID]
+	return hb, ok
+}
+
+// Subscribe receives LogChunks tagged with streamID (the request_id of a Build or StreamLogs
+// command). Subscribe before sending the command. Chunks are dropped, with a warning, if the
+// subscriber falls more than 4096 chunks behind: a slow browser must not stall the agent stream.
+func (r *Registry) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func()) {
+	s := &subscriber{ch: make(chan *agentpb.LogChunk, 4096)}
+	r.mu.Lock()
+	if r.streams[streamID] == nil {
+		r.streams[streamID] = map[*subscriber]struct{}{}
+	}
+	r.streams[streamID][s] = struct{}{}
+	r.mu.Unlock()
+	var once sync.Once
+	return s.ch, func() {
+		once.Do(func() {
+			r.mu.Lock()
+			delete(r.streams[streamID], s)
+			if len(r.streams[streamID]) == 0 {
+				delete(r.streams, streamID)
+			}
+			r.mu.Unlock()
+		})
+	}
+}
+
+// Send delivers cmd to the node and waits for the matching CommandResult. A request id is
+// assigned when cmd has none. The wait ends with ctx. If the stream drops while waiting, Send
+// waits up to the reconnect grace for the agent to come back and resends the same request id
+// (agents deduplicate by request id). A result with ok=false is returned as a result, not an
+// error.
+func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	if cmd.RequestId == "" {
+		cmd.RequestId = NewRequestID()
+	}
+	ch := make(chan *agentpb.CommandResult, 1)
+	r.mu.Lock()
+	r.pending[cmd.RequestId] = ch
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.pending, cmd.RequestId)
+		r.mu.Unlock()
+	}()
+
+	for {
+		c, err := r.waitConn(ctx, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.send(cmd); err != nil {
+			// The stream is broken; the receive side will notice and close done.
+			select {
+			case <-c.done:
+			case <-ctx.Done():
+				return nil, fmt.Errorf("send to node %s: %w", nodeID, ctx.Err())
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		select {
+		case res := <-ch:
+			return res, nil
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for node %s: %w", nodeID, ctx.Err())
+		case <-c.done:
+			r.log.Info("node disconnected while a command was in flight; waiting for it to reconnect",
+				"node", nodeID, "request_id", cmd.RequestId)
+		}
+	}
+}
+
+// waitConn returns the node's connection, waiting up to the grace period for one.
+func (r *Registry) waitConn(ctx context.Context, nodeID string) (*conn, error) {
+	r.mu.Lock()
+	if c, ok := r.conns[nodeID]; ok {
+		r.mu.Unlock()
+		return c, nil
+	}
+	if r.grace <= 0 {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("node %s: %w", nodeID, ErrNodeOffline)
+	}
+	w := make(chan struct{})
+	r.waiters[nodeID] = append(r.waiters[nodeID], w)
+	r.mu.Unlock()
+	t := time.NewTimer(r.grace)
+	defer t.Stop()
+	select {
+	case <-w:
+		return r.waitConnNow(nodeID)
+	case <-t.C:
+		return nil, fmt.Errorf("node %s: %w", nodeID, ErrNodeOffline)
+	case <-ctx.Done():
+		return nil, fmt.Errorf("node %s: %w", nodeID, ctx.Err())
+	}
+}
+
+func (r *Registry) waitConnNow(nodeID string) (*conn, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.conns[nodeID]; ok {
+		return c, nil
+	}
+	return nil, fmt.Errorf("node %s: %w", nodeID, ErrNodeOffline)
+}
+
+// Disconnect ends the node's stream, if any.
+func (r *Registry) Disconnect(nodeID string) {
+	r.mu.Lock()
+	c := r.conns[nodeID]
+	r.mu.Unlock()
+	if c != nil {
+		c.cancel()
+	}
+}
+
+func (r *Registry) register(c *conn) {
+	r.mu.Lock()
+	old := r.conns[c.nodeID]
+	r.conns[c.nodeID] = c
+	ws := r.waiters[c.nodeID]
+	delete(r.waiters, c.nodeID)
+	r.mu.Unlock()
+	if old != nil {
+		old.cancel()
+	}
+	for _, w := range ws {
+		close(w)
+	}
+}
+
+// unregister removes c if it is still the node's current connection and reports whether it was.
+func (r *Registry) unregister(c *conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.conns[c.nodeID] == c {
+		delete(r.conns, c.nodeID)
+		return true
+	}
+	return false
+}
+
+func (r *Registry) deliverResult(res *agentpb.CommandResult) {
+	r.mu.Lock()
+	ch := r.pending[res.GetRequestId()]
+	r.mu.Unlock()
+	if ch == nil {
+		return // late duplicate or the caller gave up
+	}
+	select {
+	case ch <- res:
+	default:
+	}
+}
+
+func (r *Registry) deliverLog(nodeID string, l *agentpb.LogChunk) {
+	r.mu.Lock()
+	subs := make([]*subscriber, 0, len(r.streams[l.GetStreamId()]))
+	for s := range r.streams[l.GetStreamId()] {
+		subs = append(subs, s)
+	}
+	r.mu.Unlock()
+	for _, s := range subs {
+		select {
+		case s.ch <- l:
+		default:
+			r.log.Warn("log subscriber is too slow; dropping a chunk", "node", nodeID, "stream", l.GetStreamId())
+		}
+	}
+}
+
+func (r *Registry) recordHeartbeat(ctx context.Context, nodeID string, hb *agentpb.Heartbeat) {
+	r.mu.Lock()
+	r.heartbeat[nodeID] = hb
+	r.mu.Unlock()
+	at := time.Unix(hb.GetAtUnix(), 0)
+	if hb.GetAtUnix() == 0 {
+		at = r.now()
+	}
+	r.metrics.add(nodeID, at, hb.GetContainers())
+}
+
+// ---------- metrics: heartbeats every 10 s become 1-minute points ----------
+
+type aggKey struct {
+	instance string
+	minute   int64
+	node     string // the reporting node: stats of one node never mix with another's
+}
+
+type agg struct {
+	node     string
+	cpu, mem int64
+	n        int64
+	rx, tx   int64
+}
+
+type metricsAgg struct {
+	st  store.Store
+	log *slog.Logger
+
+	mu   sync.Mutex
+	aggs map[aggKey]*agg
+}
+
+func newMetricsAgg(st store.Store, log *slog.Logger) *metricsAgg {
+	return &metricsAgg{st: st, log: log, aggs: map[aggKey]*agg{}}
+}
+
+func (m *metricsAgg) add(nodeID string, at time.Time, cs []*agentpb.ContainerStats) {
+	minute := at.Unix() / 60
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range cs {
+		if c.GetInstanceId() == "" {
+			continue
+		}
+		k := aggKey{c.GetInstanceId(), minute, nodeID}
+		a := m.aggs[k]
+		if a == nil {
+			a = &agg{node: nodeID}
+			m.aggs[k] = a
+		}
+		a.cpu += int64(c.GetCpuMilli())
+		a.mem += int64(c.GetMemoryMb())
+		a.n++
+		// Network counters are cumulative; keep the latest.
+		a.rx = max(a.rx, c.GetNetRxBytes())
+		a.tx = max(a.tx, c.GetNetTxBytes())
+	}
+}
+
+// flush writes every bucket older than the current minute. Instances that are not live any more
+// (or never were) are dropped: a metric point needs the org it belongs to.
+func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
+	cur := now.Unix() / 60
+	m.mu.Lock()
+	ready := map[aggKey]*agg{}
+	for k, a := range m.aggs {
+		if all || k.minute < cur {
+			ready[k] = a
+			delete(m.aggs, k)
+		}
+	}
+	m.mu.Unlock()
+	if len(ready) == 0 {
+		return nil
+	}
+	insts, err := m.st.System().AllLiveInstances(ctx)
+	if err != nil {
+		return fmt.Errorf("metrics: load instances: %w", err)
+	}
+	byID := map[string]core.Instance{}
+	for _, i := range insts {
+		byID[i.ID] = i
+	}
+	var pts []store.MetricPoint
+	for k, a := range ready {
+		i, ok := byID[k.instance]
+		// A node reports only its own containers; stats for an instance placed elsewhere are
+		// dropped, so one node cannot write another tenant's metrics.
+		if !ok || i.NodeID != a.node {
+			continue
+		}
+		o := i.OrgID
+		pts = append(pts, store.MetricPoint{
+			OrgID: o, InstanceID: k.instance, NodeID: a.node, At: time.Unix(k.minute*60, 0).UTC(),
+			CPUMilli: int(a.cpu / a.n), MemoryMB: int(a.mem / a.n), NetRxBytes: a.rx, NetTxBytes: a.tx,
+		})
+	}
+	if len(pts) == 0 {
+		return nil
+	}
+	return m.st.System().PutMetrics(ctx, pts)
+}

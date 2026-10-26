@@ -1,0 +1,642 @@
+// Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
+import type {
+  AuditEntry,
+  BerthNode,
+  CheckHint,
+  ConfigDocument,
+  ConfigToken,
+  ConfigVersion,
+  ConfigVersionDetail,
+  CopyVariablesResult,
+  CreateServiceInput,
+  Deployment,
+  DeploymentDetail,
+  DeployEvent,
+  DeployStatus,
+  GitHubApp,
+  GitHubInstallation,
+  GitHubRepo,
+  Domain,
+  Environment,
+  InstanceMetrics,
+  JoinTokenResult,
+  List,
+  LogLine,
+  Me,
+  Member,
+  Org,
+  Project,
+  ProjectProtection,
+  ProjectToolbar,
+  Role,
+  Service,
+  ShareLink,
+  ServiceWithStatus,
+  ServiceInstance,
+  Backup,
+  BackupTarget,
+  BackupTargetInput,
+  ChannelInput,
+  DatabaseKind,
+  DatabaseView,
+  DatabaseConnection,
+  DatabaseCredentials,
+  ExternalAccessInput,
+  ExternalAccessResult,
+  ImportResult,
+  NotificationSettings,
+  Template,
+  User,
+  Variable,
+  VariableInput,
+} from './types'
+
+/** Lists may arrive as null from older panels; the UI always gets arrays. */
+function normConnection(c: DatabaseConnection): DatabaseConnection {
+  return { ...c, external: { ...c.external, allow_cidrs: c.external.allow_cidrs ?? [], allowlist_enforced: c.external.allowlist_enforced ?? null } }
+}
+
+export const API_BASE = '/api/v1'
+const CSRF_COOKIE = 'berth_csrf'
+const CSRF_HEADER = 'X-Berth-CSRF'
+const MOCK = import.meta.env.VITE_MOCK === '1'
+
+export type ErrorCode =
+  | 'not_found'
+  | 'conflict'
+  | 'invalid'
+  | 'forbidden'
+  | 'unauthorized'
+  | 'quota_exceeded'
+  | 'rate_limited'
+  | 'too_large'
+  | 'unavailable'
+  | 'not_implemented'
+  | 'internal'
+  | 'github_error'
+  | 'network'
+
+const KNOWN_CODES = new Set<string>([
+  'not_found',
+  'conflict',
+  'invalid',
+  'forbidden',
+  'unauthorized',
+  'quota_exceeded',
+  'rate_limited',
+  'too_large',
+  'unavailable',
+  'not_implemented',
+  'internal',
+  'github_error',
+])
+
+/** Error envelope: {"error": {"code", "message", "field?"}}. */
+export class ApiError extends Error {
+  readonly status: number
+  readonly code: ErrorCode
+  readonly field?: string
+  constructor(status: number, code: ErrorCode, message: string, field?: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+    this.field = field
+  }
+}
+
+const STATUS_CODES: Record<number, ErrorCode> = {
+  401: 'unauthorized',
+  403: 'forbidden',
+  404: 'not_found',
+  409: 'conflict',
+  413: 'too_large',
+  422: 'invalid',
+  429: 'rate_limited',
+  502: 'github_error',
+  501: 'not_implemented',
+  503: 'unavailable',
+}
+
+// Go encodes an unset time.Time as year 1; treat it as absent so `x ?? fallback` works.
+const ZERO_TIME = '0001-01-01T00:00:00Z'
+function reviver(_k: string, v: unknown) {
+  return v === ZERO_TIME ? undefined : v
+}
+
+type FetchLike = (input: string, init: RequestInit) => Promise<Response>
+
+let mockFetch: Promise<FetchLike> | null = null
+function transport(): Promise<FetchLike> {
+  if (MOCK) {
+    mockFetch ??= import('../mock/server').then((m) => m.mockFetch)
+    return mockFetch
+  }
+  return Promise.resolve((input, init) => fetch(input, init))
+}
+
+export function readCookie(name: string): string | undefined {
+  if (typeof document === 'undefined') return undefined
+  for (const part of document.cookie.split(';')) {
+    const [k, ...v] = part.trim().split('=')
+    if (k === name) return decodeURIComponent(v.join('='))
+  }
+  return undefined
+}
+
+type Query = Record<string, string | number | boolean | undefined | null>
+
+function withQuery(path: string, q?: Query): string {
+  if (!q) return path
+  const p = new URLSearchParams()
+  for (const [k, v] of Object.entries(q)) {
+    if (v === undefined || v === null || v === '') continue
+    p.set(k, String(v))
+  }
+  const s = p.toString()
+  return s ? `${path}?${s}` : path
+}
+
+interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  body?: unknown
+  query?: Query
+  /** Expect text/plain instead of JSON. */
+  text?: boolean
+  signal?: AbortSignal
+}
+
+export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const method = opts.method ?? 'GET'
+  const headers: Record<string, string> = { Accept: opts.text ? 'text/plain' : 'application/json' }
+  if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
+  if (method !== 'GET') {
+    const csrf = readCookie(CSRF_COOKIE)
+    if (csrf) headers[CSRF_HEADER] = csrf
+  }
+  const doFetch = await transport()
+  let res: Response
+  try {
+    res = await doFetch(API_BASE + withQuery(path, opts.query), {
+      method,
+      headers,
+      credentials: 'same-origin',
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      signal: opts.signal,
+    })
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') throw e
+    throw new ApiError(0, 'network', 'network error')
+  }
+  if (!res.ok) throw await toApiError(res)
+  if (opts.text) return (await res.text()) as T
+  if (res.status === 204) return undefined as T
+  const raw = await res.text()
+  return (raw ? JSON.parse(raw, reviver) : undefined) as T
+}
+
+async function toApiError(res: Response): Promise<ApiError> {
+  const fallback = STATUS_CODES[res.status] ?? 'internal'
+  try {
+    const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string } }
+    if (body?.error) {
+      const code = body.error.code && KNOWN_CODES.has(body.error.code) ? (body.error.code as ErrorCode) : fallback
+      return new ApiError(
+        res.status,
+        code,
+        body.error.message ?? res.statusText,
+        body.error.field || undefined,
+      )
+    }
+  } catch {
+    // not JSON
+  }
+  return new ApiError(res.status, fallback, res.statusText)
+}
+
+/**
+ * Every list endpoint answers `{items, next}`. Anything without an `items` array is a contract
+ * break and fails loudly; a missing or null `next` just means "no more pages".
+ */
+export function asList<T>(v: unknown, path = ''): List<T> {
+  const o = v as Partial<List<T>> | null | undefined
+  if (!o || typeof o !== 'object' || !Array.isArray(o.items)) {
+    throw new ApiError(0, 'internal', `unexpected list response from ${path || 'server'}`)
+  }
+  return { items: o.items, next: typeof o.next === 'string' ? o.next : '' }
+}
+
+async function list<T>(path: string, query?: Query): Promise<List<T>> {
+  return asList<T>(await request<unknown>(path, { query }), path)
+}
+
+const o = (org: string) => `/orgs/${encodeURIComponent(org)}`
+const id = encodeURIComponent
+
+export const api = {
+  // Auth and account
+  setupStatus: () => request<{ needs_setup: boolean }>('/setup'),
+  setup: (body: { email: string; password: string; name: string; org_name: string }) =>
+    request<{ user: User; org?: Org }>('/setup', { method: 'POST', body }),
+  login: (body: { email: string; password: string }) =>
+    request<{ user: User }>('/auth/login', { method: 'POST', body }),
+  logout: () => request<void>('/auth/logout', { method: 'POST' }),
+  me: () => request<Me>('/me'),
+  createOrg: (name: string) => request<Org>('/orgs', { method: 'POST', body: { name } }),
+
+  // Org
+  org: (org: string) => request<Org>(o(org)),
+  updateOrg: (
+    org: string,
+    body: Partial<Pick<Org, 'name' | 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'terminal_for_members'>>,
+  ) => request<Org>(o(org), { method: 'PATCH', body }),
+  members: (org: string) => list<Member>(`${o(org)}/members`),
+  addMember: (org: string, body: { email: string; role: Role }) =>
+    request<Member>(`${o(org)}/members`, { method: 'POST', body }),
+  updateMember: (org: string, user: string, role: Role) =>
+    request<Member>(`${o(org)}/members/${id(user)}`, { method: 'PATCH', body: { role } }),
+  removeMember: (org: string, user: string) =>
+    request<void>(`${o(org)}/members/${id(user)}`, { method: 'DELETE' }),
+  audit: (org: string, before?: string) => list<AuditEntry>(`${o(org)}/audit`, { before }),
+
+  // Projects and environments
+  projects: (org: string) => list<Project>(`${o(org)}/projects`),
+  createProject: (org: string, name: string) =>
+    request<{ project: Project; production_environment: Environment }>(`${o(org)}/projects`, {
+      method: 'POST',
+      body: { name },
+    }),
+  project: (org: string, project: string) => request<Project>(`${o(org)}/projects/${id(project)}`),
+  updateProject: (
+    org: string,
+    project: string,
+    body: Partial<Pick<Project, 'name' | 'previews_enabled' | 'preview_idle_hours' | 'preview_copy_keys'>> & {
+      protection?: Partial<ProjectProtection>
+      toolbar?: Partial<ProjectToolbar>
+    },
+  ) => request<Project>(`${o(org)}/projects/${id(project)}`, { method: 'PATCH', body }),
+  shareLinks: (org: string, env: string) => list<ShareLink>(`${o(org)}/environments/${id(env)}/share-links`),
+  /** The URL (with its token) is returned only here, never again. */
+  createShareLink: (org: string, env: string, ttlHours: number) =>
+    request<{ share_link: ShareLink; url: string }>(`${o(org)}/environments/${id(env)}/share-links`, {
+      method: 'POST',
+      body: { ttl_hours: ttlHours },
+    }),
+  revokeShareLink: (org: string, link: string) => request<void>(`${o(org)}/share-links/${id(link)}`, { method: 'DELETE' }),
+  deleteProject: (org: string, project: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}`, { method: 'DELETE' }),
+  environments: (org: string, project: string) =>
+    list<Environment>(`${o(org)}/projects/${id(project)}/environments`),
+  /** `head_sha` pins the commit the member reviewed; a newer push answers 409. */
+  approveEnvironment: (org: string, env: string, headSha?: string) =>
+    request<Environment>(`${o(org)}/environments/${id(env)}/approve`, {
+      method: 'POST',
+      body: headSha ? { head_sha: headSha } : {},
+    }),
+  wakeEnvironment: (org: string, env: string) =>
+    request<Environment>(`${o(org)}/environments/${id(env)}/wake`, { method: 'POST' }),
+
+  // Services
+  services: (org: string, project: string) =>
+    list<ServiceWithStatus>(`${o(org)}/projects/${id(project)}/services`),
+  createService: (org: string, project: string, body: CreateServiceInput) =>
+    request<Service>(`${o(org)}/projects/${id(project)}/services`, { method: 'POST', body }),
+  service: (org: string, service: string) => request<Service>(`${o(org)}/services/${id(service)}`),
+  updateService: (org: string, service: string, body: Partial<CreateServiceInput>) =>
+    request<Service>(`${o(org)}/services/${id(service)}`, { method: 'PATCH', body }),
+  deleteService: (org: string, service: string) =>
+    request<void>(`${o(org)}/services/${id(service)}`, { method: 'DELETE' }),
+  /** Running instances (starting, healthy, draining) of the service in an environment, newest first. */
+  instances: (org: string, service: string, environment?: string) =>
+    list<ServiceInstance>(`${o(org)}/services/${id(service)}/instances`, { environment }),
+  serviceCheck: (org: string, service: string) =>
+    list<CheckHint>(`${o(org)}/services/${id(service)}/check`),
+
+  // Variables (write-only: values go in, never come out)
+  // Config (project configuration, per environment)
+  config: (org: string, project: string, env: string) =>
+    request<ConfigDocument>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config`),
+  putConfig: (org: string, project: string, env: string, body: { document: Record<string, unknown>; base_version: number }) =>
+    request<ConfigDocument>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config`, { method: 'PUT', body }),
+  configVersions: (org: string, project: string, env: string, before?: string, limit = 20) =>
+    list<ConfigVersion>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config/versions`, { before, limit }),
+  configVersion: (org: string, project: string, env: string, version: number) =>
+    request<ConfigVersionDetail>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config/versions/${version}`),
+  rollbackConfig: (org: string, project: string, env: string, body: { version: number; base_version: number }) =>
+    request<ConfigDocument>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config/rollback`, { method: 'POST', body }),
+  configTokens: (org: string, project: string) => list<ConfigToken>(`${o(org)}/projects/${id(project)}/config/tokens`),
+  rotateConfigToken: (org: string, project: string, environmentId?: string) =>
+    request<{ items: ConfigToken[] }>(`${o(org)}/projects/${id(project)}/config/rotate-token`, {
+      method: 'POST',
+      body: environmentId ? { environment_id: environmentId } : {},
+    }),
+
+  variables: (org: string, env: string) => list<Variable>(`${o(org)}/environments/${id(env)}/variables`),
+  putVariables: (org: string, env: string, items: VariableInput[]) =>
+    request<List<Variable>>(`${o(org)}/environments/${id(env)}/variables`, { method: 'PUT', body: { items } }),
+  deleteVariable: (org: string, variable: string) =>
+    request<void>(`${o(org)}/variables/${id(variable)}`, { method: 'DELETE' }),
+  copyVariables: (org: string, env: string, body: { from_environment: string; keys: string[] }) =>
+    request<CopyVariablesResult>(`${o(org)}/environments/${id(env)}/variables/copy`, { method: 'POST', body }),
+
+  // Domains
+  domains: (org: string, service: string, environment?: string) =>
+    list<Domain>(`${o(org)}/services/${id(service)}/domains`, { environment }),
+  addDomain: (org: string, service: string, body: { environment_id: string; hostname: string }) =>
+    request<Domain>(`${o(org)}/services/${id(service)}/domains`, { method: 'POST', body }),
+  deleteDomain: (org: string, domain: string) =>
+    request<void>(`${o(org)}/domains/${id(domain)}`, { method: 'DELETE' }),
+
+  // Deployments
+  deploy: (org: string, service: string, body: { environment_id: string; ref?: string }) =>
+    request<Deployment>(`${o(org)}/services/${id(service)}/deployments`, { method: 'POST', body }),
+  rollback: (org: string, deployment: string) =>
+    request<Deployment>(`${o(org)}/deployments/${id(deployment)}/rollback`, { method: 'POST' }),
+  cancelDeployment: (org: string, deployment: string) =>
+    request<Deployment>(`${o(org)}/deployments/${id(deployment)}/cancel`, { method: 'POST' }),
+  deployments: (org: string, service: string, environment?: string, limit?: number) =>
+    list<Deployment>(`${o(org)}/services/${id(service)}/deployments`, { environment, limit }),
+  /** One page of a service's deployments, newest first; `next` is the cursor for `before`. */
+  deploymentPage: (
+    org: string,
+    service: string,
+    f: { environment?: string; status?: readonly DeployStatus[]; before?: string; limit?: number },
+  ) =>
+    list<Deployment>(`${o(org)}/services/${id(service)}/deployments`, {
+      environment: f.environment,
+      status: f.status?.length ? f.status.join(',') : undefined,
+      before: f.before,
+      limit: f.limit,
+    }),
+  deployment: (org: string, deployment: string) =>
+    request<DeploymentDetail>(`${o(org)}/deployments/${id(deployment)}`),
+  buildLog: (org: string, deployment: string) =>
+    request<string>(`${o(org)}/deployments/${id(deployment)}/build-log`, { text: true }),
+
+  // Metrics
+  metrics: (org: string, service: string, environment?: string, since?: string) =>
+    list<InstanceMetrics>(`${o(org)}/services/${id(service)}/metrics`, { environment, since }),
+
+  // Nodes (platform admin)
+  nodes: () => list<BerthNode>('/nodes'),
+  createJoinToken: (ingress: boolean) =>
+    request<JoinTokenResult>('/nodes/join-tokens', { method: 'POST', body: { ingress } }),
+  deleteNode: (node: string) => request<void>(`/nodes/${id(node)}`, { method: 'DELETE' }),
+  setNodePublicAddress: (node: string, publicAddress: string) =>
+    request<BerthNode>(`/nodes/${id(node)}`, { method: 'PATCH', body: { public_address: publicAddress } }),
+
+  // GitHub App
+  githubApp: (org?: string) => request<GitHubApp>('/github/app', { query: { org } }),
+  connectGitHub: (org: string, body: { installation_id: number; state: string }) =>
+    request<GitHubInstallation>(`${o(org)}/github/installations`, { method: 'POST', body }),
+  githubRepos: (org: string) => list<GitHubRepo>(`${o(org)}/github/repos`),
+
+  // Templates and compose (dry_run: plan without writing)
+  templates: () => list<Template>('/templates'),
+  installTemplate: (org: string, project: string, template: string, variables: Record<string, string>, dryRun: boolean) =>
+    request<ImportResult>(`${o(org)}/projects/${id(project)}/templates/${id(template)}`, {
+      method: 'POST',
+      body: { variables },
+      query: { dry_run: dryRun ? 1 : undefined },
+    }),
+  importCompose: (org: string, project: string, body: { compose_yaml: string; repo_url?: string; branch?: string }, dryRun: boolean) =>
+    request<ImportResult>(`${o(org)}/projects/${id(project)}/compose`, {
+      method: 'POST',
+      body,
+      query: { dry_run: dryRun ? 1 : undefined },
+    }),
+
+  // Databases
+  createDatabase: (
+    org: string,
+    project: string,
+    body: { name: string; kind: DatabaseKind; version?: string; link_to?: string[]; backup_hour?: number; memory_mb?: number },
+  ) =>
+    request<DatabaseView>(`${o(org)}/projects/${id(project)}/services`, {
+      method: 'POST',
+      body: {
+        name: body.name,
+        source: { type: 'database', database_kind: body.kind, database_version: body.version || undefined },
+        ...(body.memory_mb ? { resources: { memory_mb: body.memory_mb } } : {}),
+        link_to: body.link_to,
+        backup_hour: body.backup_hour,
+      },
+    }),
+  links: (org: string, service: string) => request<DatabaseView>(`${o(org)}/services/${id(service)}/links`),
+  addLink: (org: string, service: string, target: string) =>
+    request<DatabaseView>(`${o(org)}/services/${id(service)}/links`, { method: 'POST', body: { service_id: target } }),
+  deleteLink: (org: string, service: string, target: string) =>
+    request<void>(`${o(org)}/services/${id(service)}/links/${id(target)}`, { method: 'DELETE' }),
+  connection: async (org: string, service: string, environment?: string) =>
+    normConnection(await request<DatabaseConnection>(`${o(org)}/services/${id(service)}/connection`, { query: { environment } })),
+  /** Decrypts the database's credentials (audited, rate limited). Never cache the result. */
+  revealCredentials: (org: string, service: string, environment?: string) =>
+    request<DatabaseCredentials>(`${o(org)}/services/${id(service)}/connection/reveal`, { method: 'POST', query: { environment } }),
+  putExternalAccess: async (org: string, service: string, body: ExternalAccessInput) => {
+    const r = await request<ExternalAccessResult>(`${o(org)}/services/${id(service)}/external-access`, { method: 'PUT', body })
+    return { ...r, connection: normConnection(r.connection), warnings: r.warnings ?? [] }
+  },
+
+  // Backups
+  backups: (org: string, service: string) => list<Backup>(`${o(org)}/services/${id(service)}/backups`, { limit: 50 }),
+  runBackup: (org: string, service: string, environment?: string) =>
+    request<Backup>(`${o(org)}/services/${id(service)}/backups`, { method: 'POST', body: environment ? { environment_id: environment } : {} }),
+  putBackupSchedule: (org: string, service: string, hour: number) =>
+    request<{ service_id: string; hour: number }>(`${o(org)}/services/${id(service)}/backup-schedule`, { method: 'PUT', body: { hour } }),
+  /** null when the org has none (404). */
+  backupTarget: async (org: string): Promise<BackupTarget | null> => {
+    try {
+      return await request<BackupTarget>(`${o(org)}/backup-target`)
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return null
+      throw e
+    }
+  },
+  putBackupTarget: (org: string, body: BackupTargetInput) =>
+    request<BackupTarget>(`${o(org)}/backup-target`, { method: 'PUT', body }),
+  deleteBackupTarget: (org: string) => request<void>(`${o(org)}/backup-target`, { method: 'DELETE' }),
+
+  // Notifications
+  notifications: (org: string) => request<NotificationSettings>(`${o(org)}/notifications`),
+  putNotifications: (org: string, body: { language?: string; items: ChannelInput[] }) =>
+    request<NotificationSettings>(`${o(org)}/notifications`, { method: 'PUT', body }),
+}
+
+// ---------- Server-sent events ----------
+
+export interface Stream {
+  close(): void
+}
+
+export interface StreamHandlers {
+  /** Event name → handler with parsed JSON data (or the raw string when it is not JSON). */
+  on: Record<string, (data: unknown) => void>
+  /** Fires on every (re)connect. */
+  onOpen?: () => void
+  /** The connection dropped; we reconnect by ourselves with a growing delay. */
+  onError?: () => void
+  /**
+   * The server refused the stream (401/403/404/422/501/503). Nothing reconnects after this:
+   * the caller shows the reason and opens a new stream when the user asks to retry.
+   */
+  onFail?: (err: ApiError) => void
+}
+
+type EventSourceCtor = new (url: string, init?: EventSourceInit) => EventSource
+let mockES: Promise<EventSourceCtor> | null = null
+
+function parse(data: string): unknown {
+  try {
+    return JSON.parse(data, reviver)
+  } catch {
+    return data
+  }
+}
+
+const FATAL_STATUS = new Set([401, 403, 404, 422, 501, 503])
+const RETRY_MIN_MS = 1_000
+const RETRY_MAX_MS = 30_000
+
+/**
+ * Asks the endpoint once with fetch why the EventSource failed (EventSource never exposes the
+ * HTTP status). Returns the error when retrying cannot help, else null.
+ */
+async function probeStream(url: string): Promise<ApiError | null> {
+  const ctrl = new AbortController()
+  try {
+    const doFetch = await transport()
+    const res = await doFetch(url, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      credentials: 'same-origin',
+      signal: ctrl.signal,
+    })
+    if (res.ok) return null
+    const err = await toApiError(res)
+    return FATAL_STATUS.has(res.status) ? err : null
+  } catch {
+    return null // network trouble: worth retrying
+  } finally {
+    ctrl.abort()
+  }
+}
+
+/**
+ * Opens an SSE endpoint under /api/v1. Cookies ride along (same origin).
+ *
+ * EventSource's built-in retry is replaced by our own: on an error the source is closed, the
+ * endpoint is probed once, and then either `onFail` (the server said no, e.g. 503 when log
+ * streaming is not configured) or a reconnect after 1 s, 2 s, 4 s … 30 s. The browser's loop
+ * would otherwise hit a failing endpoint every few seconds for as long as the page is open.
+ */
+export function openStream(path: string, query: Query | (() => Query) | undefined, h: StreamHandlers): Stream {
+  let es: EventSource | null = null
+  let closed = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let attempt = 0
+  // A function query is read again on every (re)connect, e.g. to resume logs where they stopped.
+  const urlNow = () => API_BASE + withQuery(path, typeof query === 'function' ? query() : query)
+  const ctorP: Promise<EventSourceCtor> = MOCK
+    ? (mockES ??= import('../mock/server').then((m) => m.MockEventSource as unknown as EventSourceCtor))
+    : Promise.resolve(EventSource)
+
+  const connect = (Ctor: EventSourceCtor) => {
+    if (closed) return
+    const url = urlNow()
+    const src = new Ctor(url, { withCredentials: true })
+    es = src
+    src.onopen = () => {
+      attempt = 0
+      h.onOpen?.()
+    }
+    src.onerror = () => {
+      src.close()
+      if (es === src) es = null
+      if (closed) return
+      h.onError?.()
+      void probeStream(url).then((err) => {
+        if (closed) return
+        if (err) {
+          closed = true
+          h.onFail?.(err)
+          return
+        }
+        const delay = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** attempt++)
+        timer = setTimeout(() => connect(Ctor), delay)
+      })
+    }
+    for (const [name, fn] of Object.entries(h.on)) {
+      src.addEventListener(name, (ev) => fn(parse((ev as MessageEvent<string>).data)))
+    }
+  }
+  void ctorP.then(connect)
+  return {
+    close() {
+      closed = true
+      clearTimeout(timer)
+      es?.close()
+    },
+  }
+}
+
+export interface DeploymentStreamHandlers {
+  onStatus?: (s: { status: DeployStatus; error?: string }) => void
+  onEvent?: (e: DeployEvent) => void
+  onBuildLog?: (chunk: string) => void
+  onOpen?: () => void
+  onError?: () => void
+  onFail?: (err: ApiError) => void
+}
+
+/**
+ * GET /deployments/{id}/stream (docs/API.md "Deployment stream"):
+ * - `status` `{status, error?}` first, then on every transition; we close on a terminal one.
+ * - `build_log` `{chunk}`: right after connecting, one chunk with the stored log so far (a
+ *   replay from the start), then live chunks. `onOpen` fires on every (re)connect before the
+ *   replay, so callers reset their log text there.
+ * - `event` a DeployEvent.
+ */
+export function streamDeployment(org: string, deployment: string, h: DeploymentStreamHandlers): Stream {
+  let s: Stream | null = null
+  s = openStream(`${o(org)}/deployments/${id(deployment)}/stream`, undefined, {
+    onOpen: h.onOpen,
+    onError: h.onError,
+    onFail: h.onFail,
+    on: {
+      status: (d) => {
+        const v = d as { status?: DeployStatus; error?: string } | null
+        if (!v || typeof v.status !== 'string') return
+        h.onStatus?.({ status: v.status, error: v.error })
+        if (TERMINAL.has(v.status)) s?.close()
+      },
+      event: (d) => {
+        const v = d as DeployEvent | null
+        if (v && typeof v.message === 'string') h.onEvent?.(v)
+      },
+      build_log: (d) => {
+        const v = d as { chunk?: unknown } | null
+        if (v && typeof v.chunk === 'string') h.onBuildLog?.(v.chunk)
+      },
+    },
+  })
+  return s
+}
+
+const TERMINAL = new Set<DeployStatus>(['live', 'failed', 'rolled_back', 'superseded', 'cancelled'])
+
+/**
+ * GET /services/{id}/logs. `since` is asked on every (re)connect: return the time of the last
+ * line already shown (RFC 3339, as the server sent it) so a reconnect does not replay the tail.
+ */
+export function streamLogs(
+  org: string,
+  service: string,
+  q: { environment: string; tail?: number; instance?: string; since?: () => string | undefined },
+  h: { onLine: (l: LogLine) => void; onOpen?: () => void; onError?: () => void; onFail?: (err: ApiError) => void },
+): Stream {
+  return openStream(
+    `${o(org)}/services/${id(service)}/logs`,
+    () => ({ environment: q.environment, tail: q.tail ?? 200, follow: 1, instance: q.instance, since: q.since?.() }),
+    { onOpen: h.onOpen, onError: h.onError, onFail: h.onFail, on: { log: (d) => h.onLine(d as LogLine) } },
+  )
+}

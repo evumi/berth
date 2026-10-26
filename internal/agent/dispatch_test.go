@@ -1,0 +1,304 @@
+package agent
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agent/health"
+	"github.com/evumi/berth/internal/agent/mesh"
+	"github.com/evumi/berth/internal/agent/traefik"
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+type sink struct {
+	mu    sync.Mutex
+	msgs  []*agentpb.AgentMessage
+	taken map[*agentpb.AgentMessage]bool
+}
+
+func newSink() *sink { return &sink{} }
+
+func (s *sink) send(_ context.Context, m *agentpb.AgentMessage) bool {
+	s.mu.Lock()
+	s.msgs = append(s.msgs, m)
+	s.mu.Unlock()
+	return true
+}
+
+// nextResult returns the next not yet returned result for id.
+func (s *sink) nextResult(t *testing.T, id string) *agentpb.CommandResult {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		if s.taken == nil {
+			s.taken = map[*agentpb.AgentMessage]bool{}
+		}
+		for _, m := range s.msgs {
+			if r := m.GetResult(); r != nil && r.GetRequestId() == id && !s.taken[m] {
+				s.taken[m] = true
+				s.mu.Unlock()
+				return r
+			}
+		}
+		s.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("no result for %s", id)
+	return nil
+}
+
+func (s *sink) logs(id string) (data string, eof bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var b strings.Builder
+	for _, m := range s.msgs {
+		if l := m.GetLog(); l != nil && l.GetStreamId() == id {
+			b.Write(l.GetData())
+			eof = eof || l.GetEof()
+		}
+	}
+	return b.String(), eof
+}
+
+func newTestDispatcher(t *testing.T, rt *fakeRuntime, s *sink) *dispatcher {
+	return &dispatcher{
+		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		rt:      rt,
+		builder: fakeBuilder{},
+		health:  &health.Checker{State: rt},
+		routes:  &traefik.Writer{Dir: t.TempDir(), APIURL: "http://127.0.0.1:1"},
+		mesh:    &mesh.Joiner{Exec: refuseExec{t}, TempDir: t.TempDir()},
+		cache:   newResultCache(time.Minute),
+		cmdSem:  make(chan struct{}, 2),
+		logSem:  make(chan struct{}, 2),
+		send:    s.send,
+		streams: map[string]context.CancelFunc{},
+	}
+}
+
+type refuseExec struct{ t *testing.T }
+
+func (r refuseExec) Run(context.Context, string, []string, []string) ([]byte, error) {
+	r.t.Error("tailscale must not run in this test")
+	return nil, nil
+}
+
+func runMsg(id, inst string) *agentpb.PanelMessage {
+	return &agentpb.PanelMessage{RequestId: id, Cmd: &agentpb.PanelMessage_Run{Run: &agentpb.RunContainer{
+		InstanceId: inst, Image: "x", Name: "berth-x-" + inst, Env: map[string]string{"DB_PASSWORD": "correct-horse"},
+	}}}
+}
+
+func TestIdempotentByRequestID(t *testing.T) {
+	rt := &fakeRuntime{runDelay: 100 * time.Millisecond}
+	s := newSink()
+	d := newTestDispatcher(t, rt, s)
+	ctx := context.Background()
+	// duplicate while running, then after finishing
+	d.handle(ctx, ctx, runMsg("r1", "i1"))
+	d.handle(ctx, ctx, runMsg("r1", "i1"))
+	r1 := s.nextResult(t, "r1")
+	r2 := s.nextResult(t, "r1")
+	d.handle(ctx, ctx, runMsg("r1", "i1"))
+	r3 := s.nextResult(t, "r1")
+	if rt.runs.Load() != 1 {
+		t.Fatalf("ran %d times", rt.runs.Load())
+	}
+	for _, r := range []*agentpb.CommandResult{r1, r2, r3} {
+		if !r.GetOk() || r.GetRun().GetContainerId() != "c-i1" {
+			t.Fatalf("result %+v", r)
+		}
+	}
+	d.handle(ctx, ctx, runMsg("r2", "i1"))
+	s.nextResult(t, "r2")
+	if rt.runs.Load() != 2 {
+		t.Fatal("new request id did not execute")
+	}
+}
+
+func TestCacheExpiry(t *testing.T) {
+	c := newResultCache(time.Minute)
+	now := time.Unix(1000, 0)
+	c.now = func() time.Time { return now }
+	e, owner := c.begin("a")
+	if !owner {
+		t.Fatal("expected owner")
+	}
+	c.finish("a", e, &agentpb.CommandResult{Ok: true}, true)
+	if _, owner := c.begin("a"); owner {
+		t.Fatal("cached result not reused")
+	}
+	now = now.Add(2 * time.Minute)
+	c.sweep()
+	if c.len() != 0 {
+		t.Fatal("not swept")
+	}
+	if _, owner := c.begin("a"); !owner {
+		t.Fatal("expired entry reused")
+	}
+	// not kept: retried
+	e, _ = c.begin("b")
+	c.finish("b", e, &agentpb.CommandResult{}, false)
+	if _, owner := c.begin("b"); !owner {
+		t.Fatal("aborted entry reused")
+	}
+}
+
+func TestBoundedConcurrency(t *testing.T) {
+	rt := &fakeRuntime{runDelay: 150 * time.Millisecond}
+	s := newSink()
+	d := newTestDispatcher(t, rt, s) // cmdSem = 2
+	ctx := context.Background()
+	start := time.Now()
+	for _, id := range []string{"a", "b", "c", "d"} {
+		d.handle(ctx, ctx, runMsg(id, id))
+	}
+	for _, id := range []string{"a", "b", "c", "d"} {
+		s.nextResult(t, id)
+	}
+	if el := time.Since(start); el < 280*time.Millisecond {
+		t.Fatalf("4 commands with 2 workers took %s", el)
+	}
+}
+
+func TestErrorsAreRedacted(t *testing.T) {
+	rt := &fakeRuntime{}
+	s := newSink()
+	d := newTestDispatcher(t, rt, s)
+	ctx := context.Background()
+	rt.runErr = errorString("create failed: env DB_PASSWORD=correct-horse invalid")
+	d.handle(ctx, ctx, runMsg("e1", "i1"))
+	r := s.nextResult(t, "e1")
+	if r.GetOk() || strings.Contains(r.GetError(), "correct-horse") || !strings.Contains(r.GetError(), "***") {
+		t.Fatalf("result %+v", r)
+	}
+	d.handle(ctx, ctx, &agentpb.PanelMessage{RequestId: "p1", Cmd: &agentpb.PanelMessage_Pull{Pull: &agentpb.PullImage{
+		Image: "x", Auth: &agentpb.RegistryAuth{Username: "u", Password: "hunter2pass"},
+	}}})
+	r = s.nextResult(t, "p1")
+	if strings.Contains(r.GetError(), "hunter2pass") {
+		t.Fatalf("password leaked: %q", r.GetError())
+	}
+}
+
+type errorString string
+
+func (e errorString) Error() string { return string(e) }
+
+func TestBuildLogsRedacted(t *testing.T) {
+	rt := &fakeRuntime{}
+	s := newSink()
+	d := newTestDispatcher(t, rt, s)
+	ctx := context.Background()
+	d.handle(ctx, ctx, &agentpb.PanelMessage{RequestId: "b1", Cmd: &agentpb.PanelMessage_Build{Build: &agentpb.Build{
+		Image: "berth/s:d", GitToken: "ghs_tokenvalue123", BuildSecrets: map[string]string{"NPM_TOKEN": "npm_abcdef"},
+	}}})
+	r := s.nextResult(t, "b1")
+	if !r.GetOk() || r.GetBuild().GetImage() != "berth/s:d" {
+		t.Fatalf("result %+v", r)
+	}
+	logs, eof := s.logs("b1")
+	if !eof || strings.Contains(logs, "ghs_") || strings.Contains(logs, "tokenvalue") || strings.Contains(logs, "npm_abcdef") {
+		t.Fatalf("logs %q eof=%v", logs, eof)
+	}
+	if logs != "cloning with token ***\nsecret is ***\ndone" {
+		t.Fatalf("logs %q", logs)
+	}
+}
+
+func TestStreamLogsAndStop(t *testing.T) {
+	rt := &fakeRuntime{logLines: []string{"one\n", "two\n"}, follow: true}
+	s := newSink()
+	d := newTestDispatcher(t, rt, s)
+	ctx := context.Background()
+	sess, cancelSess := context.WithCancel(ctx)
+	defer cancelSess()
+	d.handle(ctx, sess, &agentpb.PanelMessage{RequestId: "l1", Cmd: &agentpb.PanelMessage_Logs{Logs: &agentpb.StreamLogs{ContainerId: "c", InstanceId: "i", Follow: true}}})
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if got, _ := s.logs("l1"); got == "one\ntwo\n" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no log lines")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	d.handle(ctx, sess, &agentpb.PanelMessage{RequestId: "s1", Cmd: &agentpb.PanelMessage_StopStream{StopStream: &agentpb.StopStream{StreamId: "l1"}}})
+	if r := s.nextResult(t, "l1"); !r.GetOk() {
+		t.Fatalf("result %+v", r)
+	}
+	if _, eof := s.logs("l1"); !eof {
+		t.Fatal("no eof chunk")
+	}
+	// a stopped stream is a finished command: the same id is not re-streamed
+	if _, owner := d.cache.begin("l1"); owner {
+		t.Fatal("stopped stream not cached")
+	}
+
+	// a stream cut by a disconnect is not cached, so the panel can ask again
+	d.handle(ctx, sess, &agentpb.PanelMessage{RequestId: "l2", Cmd: &agentpb.PanelMessage_Logs{Logs: &agentpb.StreamLogs{ContainerId: "c", Follow: true}}})
+	time.Sleep(50 * time.Millisecond)
+	cancelSess()
+	s.nextResult(t, "l2")
+	if _, owner := d.cache.begin("l2"); !owner {
+		t.Fatal("disconnected stream was cached")
+	}
+}
+
+func TestPingAndUnknown(t *testing.T) {
+	s := newSink()
+	d := newTestDispatcher(t, &fakeRuntime{}, s)
+	ctx := context.Background()
+	d.handle(ctx, ctx, &agentpb.PanelMessage{RequestId: "p", Cmd: &agentpb.PanelMessage_Ping{Ping: &agentpb.Ping{}}})
+	if !s.nextResult(t, "p").GetOk() {
+		t.Fatal("ping failed")
+	}
+	d.handle(ctx, ctx, &agentpb.PanelMessage{RequestId: "u"})
+	if s.nextResult(t, "u").GetOk() {
+		t.Fatal("unknown command ok")
+	}
+	// invalid mesh request never reaches the executor
+	d.handle(ctx, ctx, &agentpb.PanelMessage{RequestId: "m", Cmd: &agentpb.PanelMessage_Mesh{Mesh: &agentpb.JoinMesh{LoginServer: "nope", AuthKey: "k"}}})
+	if s.nextResult(t, "m").GetOk() {
+		t.Fatal("bad mesh ok")
+	}
+}
+
+func TestBackoff(t *testing.T) {
+	for attempt := 0; attempt < 20; attempt++ {
+		d := backoff(attempt, time.Second, time.Minute)
+		if d < 500*time.Millisecond || d > time.Minute {
+			t.Fatalf("attempt %d: %s", attempt, d)
+		}
+	}
+}
+
+func TestNodeMetrics(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, s string) {
+		if err := writeFile(dir+"/"+name, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("meminfo", "MemTotal:       2048000 kB\nMemFree: 1 kB\nMemAvailable:   1024000 kB\n")
+	write("stat", "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 1 2 3\n")
+	m := &nodeMetrics{procRoot: dir, diskPath: dir}
+	s := m.sample()
+	if s.memTotalMB != 2000 || s.memUsedMB != 1000 || s.cpuUsedMilli != 0 || s.diskFreeMB <= 0 {
+		t.Fatalf("%+v", s)
+	}
+	write("stat", "cpu  200 0 200 1400 0 0 0 0 0 0\n")
+	s = m.sample()
+	// 200 busy of 800 total jiffies = 25% of all CPUs
+	want := int32(0.25 * float64(numCPU()) * 1000)
+	if s.cpuUsedMilli != want {
+		t.Fatalf("cpu %d want %d", s.cpuUsedMilli, want)
+	}
+}

@@ -1,0 +1,342 @@
+package eastwest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/encoding/prototext"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/deploy/memstore"
+)
+
+func svc(id, org, project, slug string, port int) core.Service {
+	return core.Service{ID: id, OrgID: org, ProjectID: project, Slug: slug, Port: port}
+}
+
+func inst(id, org, svcID, env, node, addr string, st core.InstanceState, w int) core.Instance {
+	return core.Instance{ID: id, OrgID: org, ServiceID: svcID, EnvironmentID: env, NodeID: node, BackendAddr: addr, State: st, Weight: w}
+}
+
+// render prints a computed set compactly: node: env{alias:port=backends ...}.
+func render(sets map[string][]*agentpb.EnvProxy, nodes ...string) string {
+	var b strings.Builder
+	for _, n := range nodes {
+		fmt.Fprintf(&b, "%s:", n)
+		for _, e := range sets[n] {
+			fmt.Fprintf(&b, " %s[%s/%s]{", e.GetEnvId(), e.GetLabels()["berth.org"], e.GetLabels()["berth.project"])
+			for i, s := range e.GetServices() {
+				if i > 0 {
+					b.WriteString(" ")
+				}
+				fmt.Fprintf(&b, "%s:%d=%s", s.GetAlias(), s.GetPort(), strings.Join(s.GetBackends(), ","))
+			}
+			b.WriteString("}")
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func TestCompute(t *testing.T) {
+	const h, s, d, st = core.InstanceHealthy, core.InstanceStarting, core.InstanceDraining, core.InstanceStopped
+	services := map[string]core.Service{
+		"svc_app":  svc("svc_app", "org1", "prj1", "app", 3000),
+		"svc_db":   svc("svc_db", "org1", "prj1", "db", 5432),
+		"svc_wrk":  svc("svc_wrk", "org1", "prj1", "worker", 0),
+		"svc_api":  svc("svc_api", "org1", "prj1", "api", 8080),
+		"svc_db2":  svc("svc_db2", "org2", "prj2", "db", 5432), // same slug, other org
+		"svc_web2": svc("svc_web2", "org2", "prj2", "web", 80),
+	}
+	insts := []core.Instance{
+		// org1 production: app replicas split over A and B, db only on B, a worker on C.
+		inst("i1", "org1", "svc_app", "env_prod", "nA", "100.64.0.1:32001", h, 100),
+		inst("i2", "org1", "svc_app", "env_prod", "nB", "100.64.0.2:32001", h, 100),
+		inst("i3", "org1", "svc_db", "env_prod", "nB", "100.64.0.2:32002", h, 100),
+		inst("i4", "org1", "svc_wrk", "env_prod", "nC", "", h, 100),
+		// api: new version healthy on C, the old one draining on A (weight 0): A proxies to C.
+		inst("i5", "org1", "svc_api", "env_prod", "nC", "100.64.0.3:32005", h, 100),
+		inst("i6", "org1", "svc_api", "env_prod", "nA", "100.64.0.1:32006", d, 0),
+		// a starting (unrouted) instance never becomes a backend
+		inst("i7", "org1", "svc_db", "env_prod", "nC", "100.64.0.3:32007", s, 0),
+		// org1 preview of the same project: db on C only; app on A.
+		inst("p1", "org1", "svc_db", "env_pr7", "nC", "100.64.0.3:32100", h, 100),
+		inst("p2", "org1", "svc_app", "env_pr7", "nA", "100.64.0.1:32101", h, 100),
+		// org2: db on B, web on A; a stopped instance of web on C does not make C present.
+		inst("o1", "org2", "svc_db2", "env_o2", "nB", "100.64.0.2:32200", h, 100),
+		inst("o2", "org2", "svc_web2", "env_o2", "nA", "100.64.0.1:32201", h, 100),
+		inst("o3", "org2", "svc_web2", "env_o2", "nC", "100.64.0.3:32202", st, 0),
+		// an instance whose service is another org's: ignored entirely
+		inst("x1", "org2", "svc_db", "env_o2", "nA", "100.64.0.1:39999", h, 100),
+		// loopback backend from a single-node setup: not reachable from another node
+		inst("l1", "org1", "svc_api", "env_pr7", "nB", "127.0.0.1:32300", h, 100),
+	}
+	got := render(Compute(Input{Instances: insts, Services: services, Nodes: []string{"nA", "nB", "nC", "nD"}}), "nA", "nB", "nC", "nD")
+	want := strings.Join([]string{
+		"nA: env_pr7[org1/prj1]{db:5432=100.64.0.3:32100} env_prod[org1/prj1]{api:8080=100.64.0.3:32005 db:5432=100.64.0.2:32002} env_o2[org2/prj2]{db:5432=100.64.0.2:32200}",
+		"nB: env_pr7[org1/prj1]{app:3000=100.64.0.1:32101 db:5432=100.64.0.3:32100} env_prod[org1/prj1]{api:8080=100.64.0.3:32005} env_o2[org2/prj2]{web:80=100.64.0.1:32201}",
+		"nC: env_pr7[org1/prj1]{app:3000=100.64.0.1:32101} env_prod[org1/prj1]{app:3000=100.64.0.1:32001,100.64.0.2:32001 db:5432=100.64.0.2:32002}",
+		"nD:",
+	}, "\n") + "\n"
+	if got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+// No set ever contains a backend of another org or another environment.
+func TestComputeNeverCrossesEnvironments(t *testing.T) {
+	services := map[string]core.Service{
+		"a": svc("a", "org1", "p1", "db", 5432),
+		"b": svc("b", "org2", "p2", "db", 5432),
+		"c": svc("c", "org1", "p1", "app", 80),
+		"d": svc("d", "org2", "p2", "app", 80),
+	}
+	var insts []core.Instance
+	for n := 0; n < 4; n++ {
+		node := fmt.Sprintf("n%d", n)
+		for _, e := range []struct{ org, svc, env string }{{"org1", "a", "e1"}, {"org2", "b", "e2"}, {"org1", "c", "e1"}, {"org2", "d", "e2"}, {"org1", "a", "e3"}} {
+			if (n+len(e.svc)+len(e.env))%2 == 0 {
+				continue
+			}
+			addr := fmt.Sprintf("100.64.%d.%d:3%d", n, len(insts), len(insts))
+			insts = append(insts, inst(fmt.Sprintf("i%d", len(insts)), e.org, e.svc, e.env, node, addr, core.InstanceHealthy, 100))
+		}
+	}
+	owner := map[string]core.Instance{}
+	for _, i := range insts {
+		owner[i.BackendAddr] = i
+	}
+	sets := Compute(Input{Instances: insts, Services: services, Nodes: []string{"n0", "n1", "n2", "n3"}})
+	for node, envs := range sets {
+		for _, e := range envs {
+			for _, s := range e.GetServices() {
+				for _, b := range s.GetBackends() {
+					o := owner[b]
+					if o.EnvironmentID != e.GetEnvId() || o.OrgID != e.GetLabels()["berth.org"] || services[o.ServiceID].Slug != s.GetAlias() {
+						t.Fatalf("node %s env %s alias %s lists %s of %s/%s", node, e.GetEnvId(), s.GetAlias(), b, o.OrgID, o.EnvironmentID)
+					}
+					if o.NodeID == node {
+						t.Fatalf("node %s proxies to itself", node)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestComputeProjectMismatch(t *testing.T) {
+	services := map[string]core.Service{
+		"a": svc("a", "org1", "p1", "db", 5432),
+		"b": svc("b", "org1", "p2", "app", 80),
+	}
+	insts := []core.Instance{
+		inst("1", "org1", "a", "e1", "n1", "100.64.0.1:1", core.InstanceHealthy, 100),
+		inst("2", "org1", "b", "e1", "n2", "100.64.0.2:2", core.InstanceHealthy, 100),
+	}
+	if got := render(Compute(Input{Instances: insts, Services: services, Nodes: []string{"n1", "n2"}}), "n1", "n2"); got != "n1:\nn2:\n" {
+		t.Fatalf("an environment spanning two projects must be skipped, got\n%s", got)
+	}
+}
+
+// ---------- manager ----------
+
+type fakeSender struct {
+	mu    sync.Mutex
+	msgs  map[string][]*agentpb.ApplyEnvProxies
+	fail  map[string]bool
+	other []string
+}
+
+func (f *fakeSender) Send(_ context.Context, node string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ep := cmd.GetEnvProxies(); ep != nil {
+		if f.fail[node] {
+			return nil, errors.New("offline")
+		}
+		f.msgs[node] = append(f.msgs[node], ep)
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_EnvProxies{EnvProxies: &agentpb.EnvProxiesResult{Version: ep.GetVersion()}}}, nil
+	}
+	f.other = append(f.other, fmt.Sprintf("%T", cmd.GetCmd()))
+	return &agentpb.CommandResult{Ok: true}, nil
+}
+
+func (f *fakeSender) Subscribe(string) (<-chan *agentpb.LogChunk, func()) { return nil, func() {} }
+
+func (f *fakeSender) count(node string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.msgs[node])
+}
+
+func (f *fakeSender) last(node string) *agentpb.ApplyEnvProxies {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.msgs[node]
+	if len(m) == 0 {
+		return nil
+	}
+	return m[len(m)-1]
+}
+
+type nodes []string
+
+func (n nodes) ConnectedNodes() []string { return n }
+
+func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+func TestManagerSyncVersions(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	o := st.Org("org1")
+	for _, s := range []core.Service{svc("svc_app", "org1", "prj1", "app", 3000), svc("svc_db", "org1", "prj1", "db", 5432)} {
+		s := s
+		if err := o.CreateService(ctx, &s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add := func(i core.Instance) {
+		if err := o.CreateInstance(ctx, &i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(inst("i1", "org1", "svc_app", "env_prod", "nA", "100.64.0.1:32001", core.InstanceHealthy, 100))
+	add(inst("i2", "org1", "svc_db", "env_prod", "nB", "100.64.0.2:32002", core.InstanceHealthy, 100))
+
+	fs := &fakeSender{msgs: map[string][]*agentpb.ApplyEnvProxies{}, fail: map[string]bool{}}
+	m := New(st, fs, nodes{"nA", "nB"}, Config{Log: quiet()})
+	clock := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return clock }
+
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a1 := fs.last("nA")
+	if a1 == nil || len(a1.GetEnvs()) != 1 || a1.GetEnvs()[0].GetServices()[0].GetAlias() != "db" {
+		t.Fatalf("nA got %v", prototext.Format(a1))
+	}
+	b1 := fs.last("nB")
+	if b1 == nil || b1.GetEnvs()[0].GetServices()[0].GetAlias() != "app" {
+		t.Fatalf("nB got %v", b1)
+	}
+	if a1.GetVersion() >= b1.GetVersion() && a1.GetVersion() == b1.GetVersion() {
+		t.Fatalf("versions must be distinct: %s %s", a1.GetVersion(), b1.GetVersion())
+	}
+
+	// Nothing changed: no push.
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fs.count("nA") != 1 || fs.count("nB") != 1 {
+		t.Fatal("unchanged sets must not be pushed again")
+	}
+
+	// A second db replica on C (a new node B does not see): only nA's set changes, the version
+	// grows even though the clock did not move.
+	add(inst("i3", "org1", "svc_db", "env_prod", "nC", "100.64.0.3:32003", core.InstanceHealthy, 100))
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fs.count("nA") != 2 || fs.count("nB") != 1 {
+		t.Fatalf("pushes: nA=%d nB=%d", fs.count("nA"), fs.count("nB"))
+	}
+	a2 := fs.last("nA")
+	if !(a2.GetVersion() > a1.GetVersion() && a2.GetVersion() > b1.GetVersion()) {
+		t.Fatalf("version not monotonic: %s after %s/%s", a2.GetVersion(), a1.GetVersion(), b1.GetVersion())
+	}
+	if got := a2.GetEnvs()[0].GetServices()[0].GetBackends(); len(got) != 2 {
+		t.Fatalf("backends = %v", got)
+	}
+
+	// A failed push is retried with the same version at the next sync.
+	fs.fail["nA"] = true
+	add(inst("i4", "org1", "svc_db", "env_prod", "nB", "100.64.0.2:32004", core.InstanceHealthy, 100))
+	if err := m.Sync(ctx); err == nil || !strings.Contains(err.Error(), "nA") {
+		t.Fatalf("err = %v", err)
+	}
+	fs.fail["nA"] = false
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := fs.count("nA"); n != 3 {
+		t.Fatalf("nA pushes = %d", n)
+	}
+
+	// A reconnected node gets its set again (same content, same version).
+	before := fs.last("nB").GetVersion()
+	m.NodeConnected("nB")
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fs.count("nB") != 2 || fs.last("nB").GetVersion() <= before {
+		t.Fatalf("nB after reconnect: %d pushes, version %s (before %s)", fs.count("nB"), fs.last("nB").GetVersion(), before)
+	}
+}
+
+func TestAgentsHook(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	o := st.Org("org1")
+	s1, s2 := svc("svc_app", "org1", "prj1", "app", 3000), svc("svc_db", "org1", "prj1", "db", 5432)
+	_ = o.CreateService(ctx, &s1)
+	_ = o.CreateService(ctx, &s2)
+	db := inst("i2", "org1", "svc_db", "env_prod", "nB", "100.64.0.2:32002", core.InstanceHealthy, 100)
+	_ = o.CreateInstance(ctx, &db)
+
+	fs := &fakeSender{msgs: map[string][]*agentpb.ApplyEnvProxies{}, fail: map[string]bool{}}
+	m := New(st, fs, nodes{"nA", "nB"}, Config{Log: quiet()})
+	hooked := Agents{Inner: fs, EW: m}
+
+	// The orchestrator records the starting instance, then sends RunContainer: nA must have its
+	// db proxy before the container starts.
+	app := inst("i1", "org1", "svc_app", "env_prod", "nA", "", core.InstanceStarting, 0)
+	_ = o.CreateInstance(ctx, &app)
+	if _, err := hooked.Send(ctx, "nA", &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Run{Run: &agentpb.RunContainer{}}}); err != nil {
+		t.Fatal(err)
+	}
+	if fs.last("nA") == nil || fs.last("nA").GetEnvs()[0].GetServices()[0].GetAlias() != "db" {
+		t.Fatal("RunContainer was sent before the node had its proxy")
+	}
+	if len(fs.other) != 1 {
+		t.Fatalf("inner sends: %v", fs.other)
+	}
+	// Stop triggers an asynchronous sync.
+	if _, err := hooked.Send(ctx, "nA", &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Stop{Stop: &agentpb.StopContainer{}}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-m.trigger:
+	default:
+		t.Fatal("stop did not trigger a sync")
+	}
+}
+
+func TestRunDebounces(t *testing.T) {
+	st := memstore.New()
+	fs := &fakeSender{msgs: map[string][]*agentpb.ApplyEnvProxies{}, fail: map[string]bool{}}
+	m := New(st, fs, nodes{"nA"}, Config{Log: quiet(), Debounce: 20 * time.Millisecond, Resync: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = m.Run(ctx); close(done) }()
+	for i := 0; i < 5; i++ {
+		m.Trigger()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for fs.count("nA") == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+	if n := fs.count("nA"); n != 1 {
+		t.Fatalf("pushes = %d, want 1 (empty set, then nothing changed)", n)
+	}
+}

@@ -1,0 +1,1672 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+var (
+	errCancelled      = errors.New("deployment cancelled")
+	errServiceStopped = errors.New("the service was deleted while this deployment was in progress")
+	// errEnvironmentStopped: a preview environment was closed or put to sleep mid-deployment.
+	errEnvironmentStopped = errors.New("the preview environment was stopped while this deployment was in progress")
+	// errEnvPending: rule 7, nothing is built or started in a preview waiting for approval.
+	errEnvPending = errors.New("the preview environment is waiting for a member to approve its newest commit, so nothing is built or started in it")
+	errEnvDeleted = errors.New("the preview environment has been closed, so nothing is built or started in it")
+	// errConfirmTimeout: ingress nodes did not confirm the routes within Config.ConfirmTimeout.
+	errConfirmTimeout = errors.New("not every connected ingress node confirmed the new routes in time")
+)
+
+// run is one deployment being processed.
+type run struct {
+	o   *Orchestrator
+	os  store.OrgStore
+	dep *core.Deployment
+	svc *core.Service
+	env *core.Environment
+
+	status        core.DeployStatus
+	red           *Redactor
+	image         string
+	only          []string // nodes the image exists on (locally built images)
+	vars          map[string]string
+	ext           *store.ExternalAccess // enabled database external access (external.go)
+	ownImage      bool                  // image is in the panel registry and was built by this service
+	userCancelled atomic.Bool
+	noCancel      atomic.Bool
+
+	mu       sync.Mutex
+	newInsts []*core.Instance
+	old      []core.Instance
+	// leftovers: other non-terminal instances of the service in this environment that are not
+	// routed (draining, kept, or starting rows a crash left). A recreate stops them too.
+	leftovers []core.Instance
+	volPin    string          // node recorded as holding the volumes (store.VolumeNode)
+	stopped   map[string]bool // old instance ids already stopped
+	prepared  map[string]bool // nodes with network (and image) ready
+	routed    bool
+	// unconfirmed: the last route push was written but not confirmed by Traefik.
+	unconfirmed bool
+	// wrote is the state this run last stored for each instance whose routing it changed;
+	// reverts are CAS from it, so they never undo a concurrent stop.
+	wrote map[string]core.InstanceState
+	// serving: new instances of finished rolling batches. A later failure keeps them routed
+	// (partial rollout) instead of tearing down instances that already took over traffic.
+	serving map[string]bool
+	// draining: drainAsync owns the journal entry and removes it when the drain is done.
+	draining bool
+	// deferred: old instances of earlier rolling batches that were not stopped because an
+	// ingress had not confirmed yet; the final drain takes them along.
+	deferred []*core.Instance
+}
+
+func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
+	os := o.store.Org(d.OrgID)
+	r := &run{o: o, os: os, dep: d, status: d.Status, red: NewRedactor(), stopped: map[string]bool{}, prepared: map[string]bool{},
+		wrote: map[string]core.InstanceState{}, serving: map[string]bool{}}
+	o.mu.Lock()
+	o.runs[d.ID] = r
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		delete(o.runs, d.ID)
+		o.mu.Unlock()
+	}()
+	defer func() {
+		r.mu.Lock()
+		draining := r.draining
+		r.mu.Unlock()
+		if draining {
+			return // a crash mid-drain must still find the old instances in the journal
+		}
+		if err := o.journal.remove(d.ID); err != nil {
+			o.log.Warn("deploy journal", "err", err)
+		}
+	}()
+	if err := o.journal.update(d.ID, func(e *journalEntry) {
+		e.OrgID, e.ServiceID, e.EnvID = d.OrgID, d.ServiceID, d.EnvironmentID
+	}); err != nil {
+		o.log.Warn("deploy journal", "err", err)
+	}
+
+	ctx, cancel := context.WithCancelCause(wctx)
+	defer cancel(nil)
+	go r.watch(ctx, cancel)
+
+	err := r.execute(ctx)
+	if err == nil {
+		return
+	}
+	cancel(nil)
+	// A step can fail as a side effect of a cancel the watcher has not seen yet.
+	if !r.userCancelled.Load() && !r.noCancel.Load() {
+		sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if d, gerr := os.Deployment(sctx, d.ID); gerr == nil && d.Status == core.DeployCancelled {
+			r.userCancelled.Store(true)
+		}
+		scancel()
+	}
+	switch {
+	case r.userCancelled.Load() || errors.Is(err, errCancelled):
+		r.cancelled()
+	case wctx.Err() != nil:
+		cause := context.Cause(wctx)
+		if errors.Is(cause, errServiceStopped) || errors.Is(cause, errEnvironmentStopped) {
+			r.fail(cause)
+		} else {
+			r.fail(errors.New("the panel shut down while this deployment was in progress"))
+		}
+	default:
+		r.fail(err)
+	}
+}
+
+// watch notices a cancellation done by the API (status CAS to cancelled) until switching starts.
+func (r *run) watch(ctx context.Context, cancel context.CancelCauseFunc) {
+	t := time.NewTicker(r.o.cfg.CancelPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-r.o.kicked():
+		}
+		if r.noCancel.Load() {
+			return
+		}
+		d, err := r.os.Deployment(ctx, r.dep.ID)
+		if err == nil && d.Status == core.DeployCancelled && !r.noCancel.Load() {
+			r.userCancelled.Store(true)
+			cancel(errCancelled)
+			return
+		}
+	}
+}
+
+func (r *run) now() time.Time { return r.o.cfg.Now() }
+
+func (r *run) event(ctx context.Context, st core.DeployStatus, msg string) {
+	r.o.event(ctx, r.os, r.dep.ID, st, r.red.String(msg))
+}
+
+// to moves the deployment to next with a CAS from the status this run last set.
+func (r *run) to(ctx context.Context, next core.DeployStatus, msg string) error {
+	if err := r.os.UpdateDeploymentStatus(ctx, r.dep.ID, r.status, next, "", r.now()); err != nil {
+		if d, gerr := r.os.Deployment(context.WithoutCancel(ctx), r.dep.ID); gerr == nil && d.Status == core.DeployCancelled {
+			r.userCancelled.Store(true)
+			return errCancelled
+		}
+		return fmt.Errorf("could not record status %s: %w", next, err)
+	}
+	r.status = next
+	r.logStatus(ctx, next, msg)
+	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: next})
+	r.event(ctx, next, msg)
+	if next == core.DeployLive {
+		r.finished(next, msg)
+	}
+	return nil
+}
+
+func (r *run) execute(ctx context.Context) error {
+	svc, err := r.os.Service(ctx, r.dep.ServiceID)
+	if err != nil {
+		return errors.New("the service no longer exists")
+	}
+	svc.Defaults()
+	r.svc = svc
+	env, err := r.os.Environment(ctx, r.dep.EnvironmentID)
+	if err != nil {
+		return errors.New("the environment no longer exists")
+	}
+	r.env = env
+	if err := r.checkEnv(ctx); err != nil {
+		return err
+	}
+	if r.ext, err = r.loadExternal(ctx); err != nil {
+		return err
+	}
+
+	if err := r.resolveImage(ctx); err != nil {
+		return err
+	}
+	r.ownImage = r.builtHere(ctx, r.image)
+	if err := r.checkEnv(ctx); err != nil {
+		return err
+	}
+	if p := r.o.hooks.Prepare; p != nil {
+		if err := p(ctx, r.os, svc, env); err != nil {
+			return fmt.Errorf("could not prepare the service's variables: %w", err)
+		}
+	}
+	vars, red, err := r.o.secrets.Resolve(ctx, r.os, env.ID, svc.ID)
+	if err != nil {
+		return fmt.Errorf("could not load the service's variables: %w", err)
+	}
+	r.red = r.red.Add(red...)
+	r.vars = vars
+
+	n := svc.Replicas
+	if err := r.to(ctx, core.DeployStarting, fmt.Sprintf("Starting %d instance(s) of %s (%s strategy).", n, r.image, svc.Strategy)); err != nil {
+		return err
+	}
+
+	all, err := r.os.ServiceInstances(ctx, svc.ID, env.ID)
+	if err != nil {
+		return fmt.Errorf("could not load running instances: %w", err)
+	}
+	for _, i := range all {
+		switch {
+		case i.DeploymentID == r.dep.ID:
+		case i.State == core.InstanceHealthy:
+			r.old = append(r.old, i)
+		default:
+			r.leftovers = append(r.leftovers, i)
+		}
+	}
+	snap := make([]oldRouting, len(r.old))
+	for i, x := range r.old {
+		snap[i] = oldRouting{ID: x.ID, Weight: x.Weight, State: x.State}
+	}
+	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.Old = snap })
+
+	switch svc.Strategy {
+	case core.StrategyRecreate:
+		return r.recreate(ctx)
+	case core.StrategyRolling:
+		return r.rolling(ctx)
+	case core.StrategyCanary:
+		if svc.Canary >= 100 {
+			return r.blueGreen(ctx, 0)
+		}
+		c := svc.Canary
+		if c <= 0 {
+			c = 10
+		}
+		return r.blueGreen(ctx, c)
+	default:
+		return r.blueGreen(ctx, 0)
+	}
+}
+
+// ---------- image ----------
+
+func imageTag(serviceID, deploymentID string) string {
+	return "berth/" + strings.ToLower(serviceID) + ":" + strings.ToLower(deploymentID)
+}
+
+func (r *run) local(image string) bool { return strings.HasPrefix(image, r.o.cfg.LocalImagePrefix) }
+
+func (r *run) resolveImage(ctx context.Context) error {
+	d := r.dep
+	switch {
+	case d.RollbackOf != "":
+		src, err := r.os.Deployment(ctx, d.RollbackOf)
+		if err != nil {
+			return errors.New("the deployment to roll back to no longer exists")
+		}
+		if src.Image == "" {
+			return fmt.Errorf("deployment %s has no image to roll back to", src.ID)
+		}
+		r.image = src.Image
+		if err := r.os.SetDeploymentImage(ctx, d.ID, src.Image, src.CommitSHA, src.CommitMessage); err != nil {
+			return fmt.Errorf("could not record the image: %w", err)
+		}
+		if r.local(src.Image) {
+			insts, _ := r.os.Instances(ctx, src.ID)
+			seen := map[string]bool{}
+			for _, i := range insts {
+				if i.NodeID != "" && !seen[i.NodeID] {
+					seen[i.NodeID] = true
+					r.only = append(r.only, i.NodeID)
+				}
+			}
+			sort.Strings(r.only)
+		}
+		r.event(ctx, "", fmt.Sprintf("Rolling back to the image of deployment %s%s.", src.ID, commitSuffix(src.CommitSHA)))
+		return nil
+	case d.Image != "":
+		r.image = d.Image
+		return nil
+	}
+	switch r.svc.Source.Type {
+	case core.SourceGit:
+		return r.build(ctx)
+	case core.SourceImage, core.SourceDatabase:
+		if r.svc.Source.Image == "" {
+			return errors.New("the service has no image configured")
+		}
+		if r.local(r.svc.Source.Image) {
+			// Locally built images of any service live under this prefix on the build nodes.
+			return fmt.Errorf("image names starting with %q are reserved for images Berth builds", r.o.cfg.LocalImagePrefix)
+		}
+		r.image = r.svc.Source.Image
+		if err := r.os.SetDeploymentImage(ctx, d.ID, r.image, d.CommitSHA, d.CommitMessage); err != nil {
+			return fmt.Errorf("could not record the image: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("services of type %q cannot be deployed yet", r.svc.Source.Type)
+	}
+}
+
+func commitSuffix(sha string) string {
+	if sha == "" {
+		return ""
+	}
+	if len(sha) > 7 {
+		sha = sha[:7]
+	}
+	return " (commit " + sha + ")"
+}
+
+func (r *run) build(ctx context.Context) error {
+	node, err := r.o.placer.BuildNode(ctx)
+	if err != nil {
+		return fmt.Errorf("no node is available to build on: %w", err)
+	}
+	if err := r.to(ctx, core.DeployBuilding, fmt.Sprintf("Building on node %s.", nodeName(node))); err != nil {
+		return err
+	}
+	repoURL, token := r.svc.Source.RepoURL, ""
+	if cs, ok := r.o.git.(GitCloneSource); ok {
+		repoURL, token, err = cs.GitClone(ctx, r.svc)
+	} else {
+		token, err = r.o.git.GitToken(ctx, r.svc)
+	}
+	if err != nil {
+		return fmt.Errorf("could not get access to the repository: %w", err)
+	}
+	secrets, bred, err := r.o.secrets.ResolveBuild(ctx, r.os, r.env.ID, r.svc.ID)
+	if err != nil {
+		return fmt.Errorf("could not load build variables: %w", err)
+	}
+	r.red = r.red.Add(append(bred, token)...)
+
+	// Rule 7: the commit is fixed when the deployment is queued (previews.PinDeployment). The
+	// environment's head is never read here: a fork push may have replaced it with a commit
+	// nobody approved. A preview deployment of the pull request's repository without a commit
+	// (a failover rebuild) builds the commit that is live in the environment, or nothing.
+	ref := r.dep.CommitSHA
+	if ref == "" && r.env.Kind == core.EnvPreview && r.previewOfThisRepo(ctx) {
+		if live, err := r.os.LiveDeployment(ctx, r.svc.ID, r.env.ID); err == nil && live.CommitSHA != "" {
+			ref = live.CommitSHA
+		} else {
+			return errors.New("this preview deployment names no commit to build; deploy the preview again from the pull request")
+		}
+	}
+	if ref == "" {
+		ref = r.svc.Source.Branch
+	}
+	tag := imageTag(r.svc.ID, r.dep.ID)
+	var push *agentpb.RegistryAuth // P1: push to the panel registry when there is one
+	if r.o.reg != nil {
+		if ref := r.o.reg.ImageRef(r.dep.OrgID, r.svc.ID, r.dep.ID); ref != "" {
+			tag, push = ref, r.o.reg.Auth()
+		}
+	}
+	reqID := newID("req_")
+	logs, unsub := r.o.agents.Subscribe(reqID)
+	defer unsub()
+	stop := make(chan struct{})
+	fwdDone := make(chan struct{})
+	go r.forwardBuildLogs(logs, stop, fwdDone)
+
+	bctx, cancel := context.WithTimeout(ctx, r.o.cfg.BuildTimeout)
+	defer cancel()
+	res, err := r.o.call(bctx, node.ID, &agentpb.PanelMessage{RequestId: reqID, Cmd: &agentpb.PanelMessage_Build{Build: &agentpb.Build{
+		OrgId: r.dep.OrgID, ProjectId: r.svc.ProjectID, ServiceId: r.svc.ID, DeploymentId: r.dep.ID,
+		RepoUrl: repoURL, Ref: ref, GitToken: token, Subdir: r.svc.Source.Subdir,
+		DockerfilePath: r.svc.Source.DockerfilePath, Image: tag, BuildSecrets: secrets,
+		Redact: r.red.Values(), Push: push,
+	}}})
+	// Give trailing log chunks a moment to arrive before closing the stream.
+	select {
+	case <-fwdDone:
+	case <-time.After(2 * time.Second):
+	}
+	close(stop)
+	<-fwdDone
+	if err != nil {
+		if bctx.Err() != nil {
+			// Cancelled, deleted or timed out: the agent keeps building until told otherwise.
+			r.o.stopBuild(node.ID, reqID)
+		}
+		if bctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			return fmt.Errorf("the build did not finish within %s", r.o.cfg.BuildTimeout)
+		}
+		return fmt.Errorf("build failed: %w", err)
+	}
+	br := res.GetBuild()
+	image := br.GetImage()
+	if image == "" {
+		image = tag
+	}
+	sha, msg := br.GetCommitSha(), br.GetCommitMessage()
+	if sha == "" {
+		sha, msg = r.dep.CommitSHA, r.dep.CommitMessage
+	}
+	if err := r.os.SetDeploymentImage(ctx, r.dep.ID, image, sha, msg); err != nil {
+		return fmt.Errorf("could not record the image: %w", err)
+	}
+	r.image = image
+	if push == nil {
+		r.only = []string{node.ID}
+	}
+	builder := br.GetBuilder()
+	if builder == "" {
+		builder = "build"
+	}
+	r.event(ctx, "", fmt.Sprintf("Build finished with %s%s.", builder, commitSuffix(sha)))
+	return nil
+}
+
+func (r *run) forwardBuildLogs(logs <-chan *agentpb.LogChunk, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	for {
+		select {
+		case <-stop:
+			return
+		case c, ok := <-logs:
+			if !ok {
+				return
+			}
+			if len(c.GetData()) > 0 {
+				data := r.red.Bytes(c.GetData())
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if err := r.os.AppendBuildLog(ctx, r.dep.ID, data); err != nil {
+					r.o.log.Warn("append build log", "deployment", r.dep.ID, "err", err)
+				}
+				cancel()
+				r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{BuildLog: data})
+			}
+			if c.GetEof() {
+				return
+			}
+		}
+	}
+}
+
+func nodeName(n core.Node) string {
+	if n.Name != "" && n.Name != n.ID {
+		return n.Name + " (" + n.ID + ")"
+	}
+	return n.ID
+}
+
+// ---------- instances ----------
+
+func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
+	only, err := r.placeOnly() // external access pins a database to its port's node
+	if err != nil {
+		return nil, err
+	}
+	extPin, pin := r.pinnedNode(), ""
+	if extPin == "" {
+		if pin, err = r.volumeNode(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if pin != "" {
+		if len(only) > 0 && !slices.Contains(only, pin) {
+			return nil, fmt.Errorf("the service's volumes are on node %s, but the image exists only on node(s) %s; volumes are node-local, so the service can only run on %s", pin, strings.Join(only, ", "), pin)
+		}
+		only = []string{pin}
+	} else if extPin == "" && len(r.svc.Volumes) > 0 && n > 1 {
+		// First placement of copies sharing volumes: one node for all of them.
+		if first, err := r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryMB, only); err == nil {
+			only = []string{first[0].ID}
+		}
+	}
+	// Spread never rejects for capacity (it falls back to the least loaded node), so a pinned
+	// node still running the version being replaced always takes the new one.
+	nodes, err := r.o.placer.Place(ctx, n, r.svc.Resources.MemoryMB, only)
+	if err != nil {
+		if extPin != "" {
+			return nil, fmt.Errorf("external access keeps this database on node %s (its port and data are there), which cannot run it now: %w", extPin, err)
+		}
+		if pin != "" {
+			return nil, fmt.Errorf("the service's volumes are on node %s, which cannot run it now (volumes are node-local, so the service only runs there): %w", pin, err)
+		}
+		if len(r.only) > 0 {
+			return nil, fmt.Errorf("the image exists only on node(s) %s, which cannot run it now: %w", strings.Join(r.only, ", "), err)
+		}
+		return nil, fmt.Errorf("no node can run this service: %w", err)
+	}
+	return nodes, nil
+}
+
+// volumeNode is the node holding this service's volumes in this environment, "" when it has no
+// volumes or none was created yet. Volumes are node-local Docker volumes, so every copy of the
+// service must run there; elsewhere it would start on new, empty volumes. The node is recorded
+// (store.VolumeNode) when a copy first gets a container; older data without a record falls
+// back to the serving instances, then to the newest instance of any deployment that got a
+// container and did not fail. A node that was removed (its volumes are gone with it) releases
+// the pin.
+func (r *run) volumeNode(ctx context.Context) (string, error) {
+	if len(r.svc.Volumes) == 0 {
+		return "", nil
+	}
+	pin, err := r.os.VolumeNode(ctx, r.svc.ID, r.env.ID)
+	if err != nil {
+		return "", fmt.Errorf("could not load the node of the service's volumes: %w", err)
+	}
+	stored := pin != ""
+	if !stored {
+		if pin, err = r.legacyVolumeNode(ctx); err != nil {
+			return "", err
+		}
+	}
+	if pin == "" {
+		return "", nil
+	}
+	n, err := r.o.store.System().Node(ctx, pin)
+	switch {
+	case errors.Is(err, core.ErrNotFound) || err == nil && !n.Worker && n.CertSerial == "":
+		r.event(ctx, "", fmt.Sprintf("Warning: the service's volumes were on node %s, which has been removed. The service starts with new, empty volumes on another node.", pin))
+		if err := r.os.SetVolumeNode(ctx, r.svc.ID, r.env.ID, ""); err != nil {
+			return "", fmt.Errorf("could not release the volume pin: %w", err)
+		}
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("could not load node %s: %w", pin, err)
+	}
+	if stored {
+		r.volPin = pin
+	} else {
+		r.pinVolumes(ctx, pin) // backfill: data from before the pin was recorded
+	}
+	return pin, nil
+}
+
+// legacyVolumeNode finds the volume node of a service deployed before the pin was recorded:
+// the serving instances' node, else the newest instance with a container that did not fail,
+// across every deployment (not a recent window: many failed deployments in a row must not
+// lose the pin).
+func (r *run) legacyVolumeNode(ctx context.Context) (string, error) {
+	if len(r.old) > 0 {
+		return r.old[0].NodeID, nil
+	}
+	f := store.DeploymentFilter{EnvironmentID: r.env.ID, Limit: 100}
+	for {
+		ds, err := r.os.DeploymentPage(ctx, r.svc.ID, f)
+		if err != nil {
+			return "", fmt.Errorf("could not load previous deployments: %w", err)
+		}
+		for _, d := range ds {
+			if d.ID == r.dep.ID {
+				continue
+			}
+			insts, err := r.os.Instances(ctx, d.ID)
+			if err != nil {
+				return "", fmt.Errorf("could not load previous instances: %w", err)
+			}
+			for i := len(insts) - 1; i >= 0; i-- {
+				if insts[i].ContainerID != "" && insts[i].NodeID != "" && insts[i].State != core.InstanceFailed {
+					return insts[i].NodeID, nil
+				}
+			}
+		}
+		if len(ds) < f.Limit {
+			return "", nil
+		}
+		last := ds[len(ds)-1]
+		f.Before = store.DeploymentCursor{At: last.CreatedAt, ID: last.ID}
+	}
+}
+
+// pinVolumes records the node a copy of a service with volumes got a container on.
+func (r *run) pinVolumes(ctx context.Context, node string) {
+	r.mu.Lock()
+	same := r.volPin == node
+	r.mu.Unlock()
+	if len(r.svc.Volumes) == 0 || same {
+		return
+	}
+	if err := r.os.SetVolumeNode(context.WithoutCancel(ctx), r.svc.ID, r.env.ID, node); err != nil {
+		r.o.log.Warn("record the node of a service's volumes", "service", r.svc.ID, "node", node, "err", err)
+		return
+	}
+	r.mu.Lock()
+	r.volPin = node
+	r.mu.Unlock()
+}
+
+// guardSingleCopy refuses to start a copy of a stateful service with volumes while any other
+// copy of it in this environment may still be running: a non-terminal instance of another
+// deployment, or a container of it queued for removal. Two copies never share its volumes.
+func (r *run) guardSingleCopy(ctx context.Context) error {
+	if !r.svc.Stateful || len(r.svc.Volumes) == 0 {
+		return nil
+	}
+	all, err := r.os.ServiceInstances(ctx, r.svc.ID, r.env.ID)
+	if err != nil {
+		return fmt.Errorf("could not load running instances: %w", err)
+	}
+	for _, i := range all {
+		if i.DeploymentID != r.dep.ID {
+			return fmt.Errorf("instance %s of deployment %s (%s) may still be running on node %s, so no new copy starts: a stateful service never runs two copies; deploy again once it is stopped", i.ID, i.DeploymentID, i.State, i.NodeID)
+		}
+	}
+	if p := r.o.pendingCleanup(r.svc.ID, r.env.ID); len(p) > 0 {
+		return fmt.Errorf("container %s of this service could not be stopped yet, so no new copy starts: a stateful service never runs two copies; deploy again once the node is reachable", p[0])
+	}
+	return nil
+}
+
+func (r *run) prepare(ctx context.Context, node core.Node) error {
+	r.mu.Lock()
+	done := r.prepared[node.ID]
+	r.mu.Unlock()
+	if done {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, r.o.cfg.RunTimeout)
+	defer cancel()
+	_, err := r.o.call(cctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Network{Network: &agentpb.EnsureNetwork{
+		Name: networkName(r.env.ID),
+		Labels: map[string]string{
+			"berth.org": r.dep.OrgID, "berth.project": r.svc.ProjectID, "berth.env": r.env.ID,
+		},
+	}}})
+	if err != nil {
+		return fmt.Errorf("could not create the environment network on node %s: %w", node.ID, err)
+	}
+	if !r.local(r.image) {
+		r.event(ctx, "", fmt.Sprintf("Pulling %s on node %s.", r.image, nodeName(node)))
+		r.logf(ctx, "Pulling %s on node %s…", r.image, nodeName(node))
+		start := time.Now()
+		pctx, pcancel := context.WithTimeout(ctx, r.o.cfg.PullTimeout)
+		defer pcancel()
+		if _, err := r.callLogged(pctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Pull{Pull: &agentpb.PullImage{Image: r.image, Auth: r.registryAuth(), Progress: true}}}, ""); err != nil {
+			r.logf(ctx, "Pull failed after %s: %s", since(start), err)
+			return fmt.Errorf("could not pull %s on node %s: %w", r.image, node.ID, err)
+		}
+		r.logf(ctx, "Pulled %s on node %s in %s.", r.image, nodeName(node), since(start))
+	} else {
+		r.logf(ctx, "Using image %s built by Berth; nothing to pull on node %s.", r.image, nodeName(node))
+	}
+	r.mu.Lock()
+	r.prepared[node.ID] = true
+	r.mu.Unlock()
+	return nil
+}
+
+// volumeName is the Docker volume behind a service volume in this run's environment. It is
+// built from server-side ids only (org, service, environment); the user's volume name is the
+// last part. So two orgs or services that both call a volume "data" never share it, and a
+// preview never mounts production's volume (rule 7).
+func (r *run) volumeName(name string) string {
+	return dockerVolumeName(r.dep.OrgID, r.svc.ID, r.env.ID, name)
+}
+
+// previewOfThisRepo reports whether the preview's pull request is on this service's
+// repository, so its head commit applies. Services of other repositories build their branch.
+func (r *run) previewOfThisRepo(ctx context.Context) bool {
+	repo := r.env.PRRepoID
+	if repo == 0 {
+		l, err := r.os.PreviewLink(ctx, r.env.ID)
+		if err != nil {
+			return true // no GitHub link (previews created another way): keep the P0 behaviour
+		}
+		repo = l.RepoID
+	}
+	return r.svc.Source.GitHubRepoID == repo
+}
+
+// checkEnv re-reads the environment's status: rule 7 refuses to build or start anything in a
+// preview waiting for approval (a fork pushed after this deployment was queued) or closed.
+//
+// It also re-reads the service: one being deleted (tombstoned) gets nothing built or started,
+// even if the delete's cancel has not reached this run yet.
+func (r *run) checkEnv(ctx context.Context) error {
+	if svc, err := r.os.Service(ctx, r.dep.ServiceID); errors.Is(err, core.ErrNotFound) || err == nil && svc.Deleting {
+		return errServiceDeleting
+	}
+	if r.env.Kind != core.EnvPreview {
+		return nil
+	}
+	env, err := r.os.Environment(ctx, r.env.ID)
+	if err != nil {
+		return errors.New("the environment no longer exists")
+	}
+	switch env.Status {
+	case core.EnvPending:
+		return errEnvPending
+	case core.EnvDeleted:
+		return errEnvDeleted
+	}
+	return nil
+}
+
+// registryAuth is the panel registry credential, only for an image this service built.
+func (r *run) registryAuth() *agentpb.RegistryAuth {
+	if r.ownImage {
+		return r.o.reg.Auth()
+	}
+	return nil
+}
+
+// builtHere reports whether image is <registry>/<this org>/<this service>:<deployment> for a
+// deployment of this service that recorded exactly this image (its build, or the source of a
+// rollback). The registry has one credential for every org, so it must never be handed out
+// for an image name a tenant typed: that would let one org pull another org's images.
+func (r *run) builtHere(ctx context.Context, image string) bool {
+	if r.o.reg == nil || !r.o.reg.Owns(image) {
+		return false
+	}
+	slash := strings.LastIndex(image, "/")
+	colon := strings.LastIndex(image, ":")
+	if colon < slash || colon < 0 {
+		return false
+	}
+	depID := image[colon+1:]
+	if image != r.o.reg.ImageRef(r.dep.OrgID, r.svc.ID, depID) {
+		return false
+	}
+	if depID == strings.ToLower(r.dep.ID) {
+		return true // built by this run
+	}
+	src, err := r.os.Deployment(ctx, depID)
+	return err == nil && src.ServiceID == r.svc.ID && src.Image == image
+}
+
+func networkName(envID string) string { return "berth-" + strings.ToLower(envID) }
+
+func (r *run) env_() map[string]string {
+	env := make(map[string]string, len(r.vars)+5)
+	for k, v := range r.vars {
+		env[k] = v
+	}
+	env["BERTH_SERVICE"] = r.svc.Slug
+	env["BERTH_ENVIRONMENT"] = r.env.Name
+	if r.svc.Port > 0 {
+		env["PORT"] = strconv.Itoa(r.svc.Port)
+	}
+	if r.env.Kind == core.EnvPreview {
+		if r.env.PRNumber > 0 {
+			env["PR_NUMBER"] = strconv.Itoa(r.env.PRNumber)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if ds, err := r.os.Domains(ctx, r.svc.ID, r.env.ID); err == nil && len(ds) > 0 {
+			sort.SliceStable(ds, func(i, j int) bool { return ds[i].Generated && !ds[j].Generated })
+			env["PREVIEW_URL"] = "https://" + ds[0].Hostname
+		}
+	}
+	return env
+}
+
+func (r *run) startOne(ctx context.Context, node core.Node, env map[string]string) (*core.Instance, error) {
+	inst := &core.Instance{
+		ID: newID("ins_"), OrgID: r.dep.OrgID, DeploymentID: r.dep.ID, ServiceID: r.svc.ID,
+		EnvironmentID: r.env.ID, NodeID: node.ID, State: core.InstanceStarting, CreatedAt: r.now(),
+	}
+	r.o.markInflight(inst.ID)
+	if err := r.os.CreateInstance(ctx, inst); err != nil {
+		r.o.clearInflight(inst.ID)
+		return nil, fmt.Errorf("could not record the instance: %w", err)
+	}
+	r.mu.Lock()
+	r.newInsts = append(r.newInsts, inst)
+	ids := make([]string, len(r.newInsts))
+	for i, x := range r.newInsts {
+		ids[i] = x.ID
+	}
+	r.mu.Unlock()
+	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.New = ids })
+
+	var vols []*agentpb.VolumeMount
+	for _, v := range r.svc.Volumes {
+		vols = append(vols, &agentpb.VolumeMount{Name: r.volumeName(v.Name), MountPath: v.MountPath})
+	}
+	extPorts, err := r.externalPorts(ctx, node)
+	if err == nil {
+		err = r.holdExternal(ctx, inst, node, extPorts)
+	}
+	if err != nil {
+		inst.State = core.InstanceFailed
+		_ = r.os.UpdateInstance(context.WithoutCancel(ctx), inst)
+		return inst, err
+	}
+	r.logf(ctx, "Creating instance %s on node %s…", shortInstance(inst.ID), nodeName(node))
+	cctx, cancel := context.WithTimeout(ctx, r.o.cfg.RunTimeout)
+	defer cancel()
+	res, err := r.o.call(cctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Run{Run: &agentpb.RunContainer{
+		InstanceId: inst.ID, Image: r.image, Name: "berth-" + strings.ToLower(r.svc.Slug) + "-" + inst.ID,
+		Network: networkName(r.env.ID), NetworkAliases: []string{r.svc.Slug}, Env: env,
+		Labels: map[string]string{
+			"berth.org": r.dep.OrgID, "berth.project": r.svc.ProjectID, "berth.env": r.env.ID,
+			"berth.service": r.svc.ID, "berth.deployment": r.dep.ID, "berth.instance": inst.ID,
+		},
+		ContainerPort: int32(r.svc.Port), CpuMilli: int32(r.svc.Resources.CPUMilli), MemoryMb: int32(r.svc.Resources.MemoryMB),
+		UseRunsc: node.Runsc, Command: r.svc.Command, Volumes: vols, Redact: r.red.Values(),
+		RegistryAuth: r.registryAuth(), ExternalPorts: extPorts,
+	}}})
+	if err != nil {
+		// The agent may still be creating the container (the panel stopped waiting: a cancel,
+		// a delete, a timeout) or may have left one behind (exited during start): remove every
+		// container of the instance; the agent refuses a start of it from now on.
+		_ = r.o.removeByInstance(node.ID, cleanupItem{kind: core.RemoveInstanceKind, owner: r.svc.ID + "|" + r.env.ID,
+			org: r.dep.OrgID, instance: inst.ID})
+		inst.State = core.InstanceFailed
+		_ = r.os.UpdateInstance(context.WithoutCancel(ctx), inst)
+		r.logf(ctx, "Instance %s could not start: %s", shortInstance(inst.ID), err)
+		return inst, fmt.Errorf("instance %s could not start on node %s: %w", inst.ID, node.ID, err)
+	}
+	run := res.GetRun()
+	r.logf(ctx, "Started container %s for instance %s.", shortContainer(run.GetContainerId()), shortInstance(inst.ID))
+	r.mu.Lock()
+	inst.ContainerID, inst.BackendAddr = run.GetContainerId(), run.GetBackendAddr()
+	r.mu.Unlock()
+	if err := r.os.UpdateInstanceAddr(ctx, inst.ID, run.GetContainerId(), run.GetBackendAddr()); err != nil {
+		return inst, fmt.Errorf("could not record the instance: %w", err)
+	}
+	r.pinVolumes(ctx, node.ID)
+	if r.svc.Port > 0 && run.GetBackendAddr() == "" {
+		return inst, fmt.Errorf("instance %s started but the agent reported no address for port %d", inst.ID, r.svc.Port)
+	}
+	if err := checkExternal(extPorts, run.GetExternalHostPorts(), node); err != nil {
+		return inst, err
+	}
+	r.event(ctx, "", fmt.Sprintf("Instance %s started on node %s.", inst.ID, nodeName(node)))
+	return inst, nil
+}
+
+func (r *run) health(ctx context.Context, inst *core.Instance) error {
+	h := r.svc.Health
+	r.mu.Lock()
+	addr, cid := inst.BackendAddr, inst.ContainerID // noteAddr may update the copy
+	r.mu.Unlock()
+	if r.svc.Port > 0 {
+		timeout := time.Duration(h.StartTimeoutSecs)*time.Second + 30*time.Second
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		probe, pwEnv := databases.HealthProbe(r.svc)
+		short := shortInstance(inst.ID)
+		r.logf(ctx, "Waiting for instance %s to pass its health check (%s on port %d); its output follows.", short, probeName(probe, h.Path), r.svc.Port)
+		start := time.Now()
+		res, err := r.callLogged(cctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: &agentpb.CheckHealth{
+			BackendAddr: addr, Path: h.Path, IntervalSeconds: int32(h.IntervalSeconds),
+			TimeoutSeconds: int32(h.TimeoutSeconds), HealthyThreshold: int32(h.HealthyThreshold),
+			StartTimeoutSeconds: int32(h.StartTimeoutSecs), ContainerId: cid,
+			Probe: probe, ProbePasswordEnv: pwEnv, StreamOutput: true, Redact: r.red.Values(),
+		}}}, "["+short+"] ")
+		switch hr := res.GetHealth(); {
+		case err != nil:
+			r.logf(ctx, "Instance %s: health check did not complete after %s: %s", short, since(start), err)
+		case hr != nil && !hr.GetHealthy():
+			r.logf(ctx, "Instance %s failed its health check after %s: %s", short, since(start), hr.GetDetail())
+		default:
+			r.logf(ctx, "Instance %s is healthy (%s).", short, since(start))
+		}
+		if err != nil {
+			if cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+				return fmt.Errorf("instance %s did not become healthy within %ds", inst.ID, h.StartTimeoutSecs)
+			}
+			return fmt.Errorf("instance %s failed its health check: %w", inst.ID, err)
+		}
+		if hr := res.GetHealth(); hr != nil && !hr.GetHealthy() {
+			detail := hr.GetDetail()
+			if detail == "" {
+				detail = "no details"
+			}
+			return fmt.Errorf("instance %s failed its health check: %s", inst.ID, detail)
+		}
+	}
+	if r.svc.Port <= 0 {
+		r.logf(ctx, "Instance %s has no port, so it is not health checked.", shortInstance(inst.ID))
+	}
+	if err := r.os.UpdateInstanceRouting(ctx, inst.ID, core.InstanceStarting, core.InstanceHealthy, 0); err != nil {
+		if errors.Is(err, core.ErrConflict) {
+			return fmt.Errorf("instance %s was stopped while it was starting", inst.ID)
+		}
+		return fmt.Errorf("could not record the instance: %w", err)
+	}
+	r.mu.Lock()
+	inst.State = core.InstanceHealthy
+	r.mu.Unlock()
+	return nil
+}
+
+// startBatch starts one instance per node and waits until all are healthy.
+func (r *run) startBatch(ctx context.Context, nodes []core.Node) ([]*core.Instance, error) {
+	if err := r.checkEnv(ctx); err != nil {
+		return nil, err
+	}
+	for _, n := range nodes {
+		if err := r.prepare(ctx, n); err != nil {
+			return nil, err
+		}
+	}
+	if err := r.guardSingleCopy(ctx); err != nil {
+		return nil, err
+	}
+	env := r.env_()
+	out := make([]*core.Instance, len(nodes))
+	errs := make([]error, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Add(1)
+		go func(i int, n core.Node) {
+			defer wg.Done()
+			inst, err := r.startOne(ctx, n, env)
+			if err == nil {
+				err = r.health(ctx, inst)
+			}
+			out[i], errs[i] = inst, err
+		}(i, n)
+	}
+	wg.Wait()
+	if err := firstErr(ctx, errs); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// firstErr prefers a real failure over the context errors it caused in sibling goroutines.
+func firstErr(ctx context.Context, errs []error) error {
+	var ctxErr error
+	for _, e := range errs {
+		if e == nil {
+			continue
+		}
+		if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
+			if ctxErr == nil {
+				ctxErr = e
+			}
+			continue
+		}
+		return e
+	}
+	return ctxErr
+}
+
+// ---------- routes ----------
+
+type weightChange struct {
+	inst   *core.Instance
+	weight int
+	state  core.InstanceState
+}
+
+// applyRoutes persists weight changes and pushes routes to every ingress node.
+func (r *run) applyRoutes(ctx context.Context, changes []weightChange) error {
+	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.RoutesTouched = true })
+	r.mu.Lock()
+	r.routed = true
+	r.mu.Unlock()
+	for _, c := range changes {
+		r.mu.Lock()
+		from := c.inst.State
+		r.mu.Unlock()
+		// State and weight only: the copy may predate an address change of a reconnect.
+		if err := r.os.UpdateInstanceRouting(ctx, c.inst.ID, from, c.state, c.weight); err != nil {
+			if errors.Is(err, core.ErrConflict) {
+				return fmt.Errorf("instance %s was stopped while this deployment was switching", c.inst.ID)
+			}
+			return fmt.Errorf("could not update routing weights: %w", err)
+		}
+		r.mu.Lock()
+		c.inst.Weight, c.inst.State = c.weight, c.state
+		r.wrote[c.inst.ID] = c.state
+		r.mu.Unlock()
+	}
+	err := r.o.refresh(ctx)
+	if errors.Is(err, routing.ErrUnconfirmed) {
+		// The config is written on every ingress node but Traefik has not shown it yet (after
+		// one retry). Carry on; old instances are drained only after one more confirmation
+		// attempt (see confirmBeforeDrain).
+		r.mu.Lock()
+		r.unconfirmed = true
+		r.mu.Unlock()
+		r.event(ctx, "", "Warning: "+humanize(err)+" Continuing; the previous version keeps running until every connected ingress node confirms the routes.")
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("routes could not be updated: %w", err)
+	}
+	return nil
+}
+
+// confirmBeforeDrain re-pushes unconfirmed routes until every connected ingress node confirms
+// them (a node that disconnects drops out of the push, and a degraded one after its grace
+// period) before old instances are stopped: an ingress still on the old routes would otherwise
+// send traffic to stopped containers. It gives up after Config.ConfirmTimeout with
+// errConfirmTimeout, and returns ctx's error when the wait is cut short; in both cases the old
+// instances must be left running.
+func (r *run) confirmBeforeDrain(ctx context.Context) error {
+	r.mu.Lock()
+	pending := r.unconfirmed
+	r.mu.Unlock()
+	if !pending {
+		return nil
+	}
+	tctx, cancel := context.WithTimeout(ctx, r.o.cfg.ConfirmTimeout)
+	defer cancel()
+	warned := false
+	for {
+		err := r.o.refresh(tctx)
+		if err == nil {
+			r.mu.Lock()
+			r.unconfirmed = false
+			r.mu.Unlock()
+			r.event(ctx, "", "Ingress nodes confirmed the new routes.")
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if tctx.Err() != nil {
+			return errConfirmTimeout
+		}
+		if !warned {
+			warned = true
+			r.event(ctx, "", "Warning: "+humanize(err)+" The previous version keeps running until every connected ingress node confirms.")
+		}
+		t := time.NewTimer(r.o.cfg.RouteRetry)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-tctx.Done():
+			t.Stop()
+			return errConfirmTimeout
+		case <-t.C:
+		}
+	}
+}
+
+// confirmedNow is the non-blocking check between rolling batches: after one more push, are
+// the routes confirmed? A rolling update never waits for an ingress inside its worker.
+func (r *run) confirmedNow(ctx context.Context) bool {
+	r.mu.Lock()
+	pending := r.unconfirmed
+	r.mu.Unlock()
+	if !pending {
+		return true
+	}
+	if err := r.o.refresh(ctx); err != nil {
+		return false
+	}
+	r.mu.Lock()
+	r.unconfirmed = false
+	r.mu.Unlock()
+	r.event(ctx, "", "Ingress nodes confirmed the new routes.")
+	return true
+}
+
+// journalServing records new instances that take over traffic, before the routes change (a
+// restart keeps the routed ones, see recoverOne).
+func (r *run) journalServing(insts []*core.Instance) {
+	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) {
+		for _, i := range insts {
+			e.Serving = append(e.Serving, i.ID)
+		}
+	})
+}
+
+// oldPtrs returns working copies of old instances; r.old stays the pre-deploy snapshot that
+// revertRoutes restores.
+func (r *run) oldPtrs(insts []core.Instance) []*core.Instance {
+	out := make([]*core.Instance, len(insts))
+	for i := range insts {
+		c := insts[i]
+		out[i] = &c
+	}
+	return out
+}
+
+// beginSwitch moves to switching; from here on a deployment can no longer be cancelled.
+func (r *run) beginSwitch(ctx context.Context) error {
+	if r.userCancelled.Load() {
+		return errCancelled
+	}
+	if err := r.to(ctx, core.DeploySwitching, "Switching traffic to the new version."); err != nil {
+		return err
+	}
+	r.noCancel.Store(true)
+	return nil
+}
+
+// ---------- strategies ----------
+
+// blueGreen starts every new instance, then moves traffic at once. With canary > 0 the old
+// instances keep (100-canary) of the traffic and stay running: promotion is a later deployment.
+func (r *run) blueGreen(ctx context.Context, canary int) error {
+	nodes, err := r.place(ctx, r.svc.Replicas)
+	if err != nil {
+		return err
+	}
+	insts, err := r.startBatch(ctx, nodes)
+	if err != nil {
+		return err
+	}
+	if err := r.to(ctx, core.DeployHealthy, fmt.Sprintf("All %d instance(s) passed their health checks.", len(insts))); err != nil {
+		return err
+	}
+	if err := r.beginSwitch(ctx); err != nil {
+		return err
+	}
+	var changes []weightChange
+	old := r.oldPtrs(r.old)
+	isCanary := canary > 0 && len(old) > 0
+	// A new canary replaces an earlier canary; only the stable version keeps 100-canary.
+	stable := r.stableDeployment()
+	var keep, drain []*core.Instance
+	for _, i := range old {
+		if isCanary && i.DeploymentID == stable {
+			keep = append(keep, i)
+		} else {
+			drain = append(drain, i)
+		}
+	}
+	newW := 100
+	if isCanary {
+		newW = canary
+	}
+	for _, i := range insts {
+		changes = append(changes, weightChange{i, newW, core.InstanceHealthy})
+	}
+	for _, i := range keep {
+		changes = append(changes, weightChange{i, 100 - canary, core.InstanceHealthy})
+	}
+	for _, i := range drain {
+		changes = append(changes, weightChange{i, 0, core.InstanceDraining})
+	}
+	if err := r.applyRoutes(ctx, changes); err != nil {
+		return err
+	}
+	msg := "Deployment is live."
+	if isCanary {
+		msg = fmt.Sprintf("Canary is live: %d%% of traffic goes to the new version and %d%% stays on the previous one, which keeps running.", canary, 100-canary)
+	}
+	if err := r.to(ctx, core.DeployLive, msg); err != nil {
+		return err
+	}
+	r.drainAsync(drain) // before supersede: a Hello sweep must see the drain as in flight
+	if isCanary {
+		r.supersede(ctx, stable)
+		return nil
+	}
+	r.supersede(ctx, "")
+	return nil
+}
+
+// stableDeployment is the deployment carrying most of the old traffic (the stable side of a
+// canary; earlier canaries of it carry less).
+func (r *run) stableDeployment() string {
+	w := map[string]int{}
+	first := map[string]time.Time{}
+	for _, i := range r.old {
+		w[i.DeploymentID] += i.Weight
+		if t, ok := first[i.DeploymentID]; !ok || i.CreatedAt.Before(t) {
+			first[i.DeploymentID] = i.CreatedAt
+		}
+	}
+	best := ""
+	for id := range w {
+		if best == "" || w[id] > w[best] || w[id] == w[best] && first[id].Before(first[best]) {
+			best = id
+		}
+	}
+	return best
+}
+
+// rolling replaces instances in batches of max(1, replicas/4): start batch → healthy → add to
+// routes → drain a matching share of the old instances.
+func (r *run) rolling(ctx context.Context) error {
+	total := r.svc.Replicas
+	batch := max(1, total/4)
+	nb := (total + batch - 1) / batch
+	nodes, err := r.place(ctx, total)
+	if err != nil {
+		return err
+	}
+	remaining := r.oldPtrs(r.old)
+	nOld := len(remaining)
+	for b := 0; b < nb; b++ {
+		chunk := nodes[b*batch : min((b+1)*batch, total)]
+		insts, err := r.startBatch(ctx, chunk)
+		if err != nil {
+			if b > 0 {
+				// Earlier batches keep serving (fail keeps r.serving routed); only this batch goes.
+				return fmt.Errorf("rolling update stopped at batch %d of %d: %w", b+1, nb, err)
+			}
+			return err
+		}
+		if b == 0 {
+			if err := r.to(ctx, core.DeployHealthy, fmt.Sprintf("The first batch of %d instance(s) passed its health checks.", len(insts))); err != nil {
+				return err
+			}
+			if err := r.beginSwitch(ctx); err != nil {
+				return err
+			}
+		}
+		keep := nOld * (nb - b - 1) / nb
+		drain := remaining[:len(remaining)-keep]
+		remaining = remaining[len(remaining)-keep:]
+		var changes []weightChange
+		for _, i := range insts {
+			changes = append(changes, weightChange{i, 100, core.InstanceHealthy})
+		}
+		for _, i := range drain {
+			changes = append(changes, weightChange{i, 0, core.InstanceDraining})
+		}
+		r.journalServing(insts)
+		if err := r.applyRoutes(ctx, changes); err != nil {
+			return fmt.Errorf("rolling update stopped at batch %d of %d: %w", b+1, nb, err)
+		}
+		r.mu.Lock()
+		for _, i := range insts {
+			r.serving[i.ID] = true
+		}
+		r.mu.Unlock()
+		r.event(ctx, "", fmt.Sprintf("Batch %d of %d is serving traffic.", b+1, nb))
+		if b == nb-1 {
+			if err := r.to(ctx, core.DeployLive, "Deployment is live."); err != nil {
+				return err
+			}
+			r.mu.Lock()
+			all := append(append([]*core.Instance(nil), r.deferred...), drain...)
+			r.mu.Unlock()
+			r.drainAsync(all)
+			r.supersede(ctx, "")
+			return nil
+		}
+		if len(drain) > 0 {
+			r.event(ctx, "", fmt.Sprintf("Draining %d previous instance(s) for %ds.", len(drain), r.svc.DrainSecs))
+			if err := r.o.cfg.Sleep(ctx, time.Duration(r.svc.DrainSecs)*time.Second); err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if r.confirmedNow(ctx) {
+				_ = r.stopOld(drain) // one that cannot be stopped stays draining for the sweep
+			} else {
+				// Out of the routes but still running: the final drain stops them once every
+				// ingress confirms. The worker moves on instead of waiting for an ingress.
+				r.mu.Lock()
+				r.deferred = append(r.deferred, drain...)
+				r.mu.Unlock()
+				r.event(ctx, "", fmt.Sprintf("Warning: not every connected ingress node has confirmed the routes yet, so the %d previous instance(s) of this batch keep running until they do. Continuing with the next batch.", len(drain)))
+			}
+		}
+	}
+	return nil
+}
+
+// recreate stops the old version first (stateful services, one copy of a volume at a time).
+// Everything that does not need the old version gone (placement, the environment network, the
+// image pull) happens before the stop, while the deployment can still be cancelled, so the
+// outage is only stop + start + health check, and a failed pull leaves the old version serving.
+func (r *run) recreate(ctx context.Context) error {
+	nodes, err := r.place(ctx, r.svc.Replicas)
+	if err != nil {
+		return err
+	}
+	if err := r.checkEnv(ctx); err != nil {
+		return err
+	}
+	for _, n := range nodes {
+		if err := r.prepare(ctx, n); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err // cancelled during the pull: the old version keeps serving
+	}
+	stoppedOld := false
+	r.mu.Lock()
+	leftovers := r.oldPtrs(r.leftovers)
+	r.mu.Unlock()
+	// Copies that are out of the routes but may run (draining, kept after an unconfirmed switch,
+	// or left by a crash) mount the same volumes, so they are stopped too; taken from the
+	// reconciler first so it does not race the stop.
+	takeLeftovers := func() {
+		if len(leftovers) == 0 {
+			return
+		}
+		for _, i := range leftovers {
+			r.o.unkeep(i.ID)
+		}
+		r.event(ctx, "", fmt.Sprintf("Stopping %d earlier instance(s) of the service that are out of the routes but may still be running.", len(leftovers)))
+	}
+	if len(r.old) > 0 {
+		// Past this point the old version is gone, so the deployment can no longer be
+		// cancelled (a cancel could not give the previous version back): switch first.
+		if r.userCancelled.Load() {
+			return errCancelled
+		}
+		if err := r.to(ctx, core.DeploySwitching, "Stopping the previous version first. With the recreate strategy the service is unavailable until the new version is healthy; this deployment can no longer be cancelled."); err != nil {
+			return err
+		}
+		r.noCancel.Store(true)
+		stoppedOld = true
+		old := r.oldPtrs(r.old)
+		var changes []weightChange
+		for _, i := range old {
+			changes = append(changes, weightChange{i, 0, core.InstanceDraining})
+		}
+		if err := r.applyRoutes(ctx, changes); err != nil {
+			return err
+		}
+		unpark := r.o.park() // waiting for an ingress must not hold a worker slot
+		err := r.confirmBeforeDrain(ctx)
+		unpark()
+		if errors.Is(err, errConfirmTimeout) {
+			// The new version cannot start next to the old one (one copy of a volume), and
+			// the service is down during a recreate anyway: go on, loudly.
+			r.event(ctx, "", fmt.Sprintf("Warning: not every connected ingress node confirmed the routes within %s. Stopping the previous version anyway (recreate strategy); an ingress that has not caught up returns errors for this service until it does.", r.o.cfg.ConfirmTimeout))
+		} else if err != nil {
+			return err
+		}
+		takeLeftovers()
+		if err := r.stopOld(append(old, leftovers...)); err != nil {
+			if err := r.stopFailed(ctx, err); err != nil {
+				return fmt.Errorf("the previous version could not be stopped, so the new version was not started (two copies never share the service's volumes): %w", err)
+			}
+		}
+	} else if len(leftovers) > 0 {
+		takeLeftovers()
+		if err := r.stopOld(leftovers); err != nil {
+			if err := r.stopFailed(ctx, err); err != nil {
+				return fmt.Errorf("an earlier instance could not be stopped, so the new version was not started (two copies never share the service's volumes): %w", err)
+			}
+		}
+	}
+	insts, err := r.startBatch(ctx, nodes)
+	if err != nil {
+		return err
+	}
+	if stoppedOld {
+		r.event(ctx, "", fmt.Sprintf("All %d instance(s) passed their health checks.", len(insts)))
+	} else {
+		if err := r.to(ctx, core.DeployHealthy, fmt.Sprintf("All %d instance(s) passed their health checks.", len(insts))); err != nil {
+			return err
+		}
+		if err := r.beginSwitch(ctx); err != nil {
+			return err
+		}
+	}
+	var changes []weightChange
+	for _, i := range insts {
+		changes = append(changes, weightChange{i, 100, core.InstanceHealthy})
+	}
+	if stoppedOld {
+		r.journalServing(insts) // nothing else is left to serve
+	}
+	if err := r.applyRoutes(ctx, changes); err != nil {
+		return err
+	}
+	if err := r.to(ctx, core.DeployLive, "Deployment is live."); err != nil {
+		return err
+	}
+	r.supersede(ctx, "")
+	return nil
+}
+
+// stopFailed decides what a recreate does when an old copy could not be stopped: with volumes
+// it must not start (returns err); without (a service marked stateful only so it runs one
+// copy, e.g. failing over from a node that is gone) it goes on with a warning, the old copy
+// staying queued for removal when its node comes back.
+func (r *run) stopFailed(ctx context.Context, err error) error {
+	if len(r.svc.Volumes) > 0 {
+		return err
+	}
+	r.event(ctx, "", "Warning: "+r.red.String(humanize(err))+" The service has no volumes, so the new version starts anyway; the old copy is stopped when its node can be reached.")
+	return nil
+}
+
+// stopOld stops and removes old instances now. An instance is marked stopped only once its
+// container is; one whose stop failed stays draining (out of the routes, queued for its node's
+// reconnect), and the error names it.
+func (r *run) stopOld(insts []*core.Instance) error {
+	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) {
+		for _, i := range insts {
+			e.Stopped = append(e.Stopped, i.ID)
+		}
+	})
+	var wg sync.WaitGroup
+	errs := make([]error, len(insts))
+	for n, i := range insts {
+		wg.Add(1)
+		go func(n int, i *core.Instance) {
+			defer wg.Done()
+			r.mu.Lock()
+			cp := *i
+			r.mu.Unlock()
+			if err := r.o.removeInstance(cp, r.svc.StopGrace, core.InstanceStopped); err != nil {
+				errs[n] = fmt.Errorf("instance %s: %w", i.ID, err)
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := r.os.UpdateInstanceRouting(ctx, i.ID, "", core.InstanceStopped, 0); err != nil {
+				r.o.log.Warn("mark instance stopped", "instance", i.ID, "err", err)
+			}
+			r.mu.Lock()
+			i.State, i.Weight = core.InstanceStopped, 0
+			r.stopped[i.ID] = true
+			r.mu.Unlock()
+		}(n, i)
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// drainAsync waits drain_seconds (cut short on shutdown) and then stops the old instances. It
+// runs after the deployment is live so the next deployment of the service is not held up.
+func (r *run) drainAsync(insts []*core.Instance) {
+	if len(insts) == 0 {
+		return
+	}
+	o := r.o
+	ids := make([]string, len(insts))
+	for i, x := range insts {
+		ids[i] = x.ID
+	}
+	o.markInflight(ids...)
+	r.mu.Lock()
+	r.draining = true // the journal entry stays until the drain is done (crash recovery)
+	r.mu.Unlock()
+	o.mu.Lock()
+	base := o.runCtx
+	o.mu.Unlock()
+	o.bg.Add(1)
+	go func() {
+		defer o.bg.Done()
+		ctx := context.WithoutCancel(base)
+		r.event(ctx, "", fmt.Sprintf("Draining %d previous instance(s) for %ds.", len(insts), r.svc.DrainSecs))
+		_ = o.cfg.Sleep(base, time.Duration(r.svc.DrainSecs)*time.Second)
+		err := r.confirmBeforeDrain(base)
+		if errors.Is(err, errConfirmTimeout) {
+			// Keep them (out of the routes) for the reconciler, which stops them once every
+			// ingress that must confirm has; the journal entry stays until then.
+			keep := make([]core.Instance, len(insts))
+			r.mu.Lock()
+			for n, i := range insts {
+				keep[n] = *i
+			}
+			r.mu.Unlock()
+			o.keep(r.dep.OrgID, r.dep.ID, keep, r.svc.StopGrace)
+			r.event(ctx, "", fmt.Sprintf("Warning: not every connected ingress node confirmed the new routes within %s. The deployment is live, but %d previous instance(s) keep running until they do; they are stopped automatically then. Check the ingress nodes' warnings.", o.cfg.ConfirmTimeout, len(insts)))
+			o.log.Warn("old instances kept running: ingress nodes did not confirm the routes", "deployment", r.dep.ID, "instances", ids)
+			return
+		}
+		defer o.clearInflight(ids...)
+		if err != nil {
+			// Shutdown before every ingress confirmed: the journal entry makes the next start
+			// finish the drain.
+			return
+		}
+		if err := r.stopOld(insts); err != nil {
+			r.event(ctx, "", "Warning: "+r.red.String(humanize(err))+" It stays out of the routes and is stopped when its node can be reached.")
+		} else {
+			r.event(ctx, "", fmt.Sprintf("Stopped %d previous instance(s).", len(insts)))
+		}
+		if err := o.journal.remove(r.dep.ID); err != nil {
+			o.log.Warn("deploy journal", "err", err)
+		}
+	}()
+}
+
+// supersede marks every other live deployment of the service in this environment superseded,
+// except keep (the stable side of a canary; "" for none).
+func (r *run) supersede(ctx context.Context, keep string) {
+	ds, err := r.os.Deployments(ctx, r.svc.ID, r.env.ID, 100)
+	if err != nil {
+		r.o.log.Warn("list deployments", "err", err)
+		return
+	}
+	for _, d := range ds {
+		if d.ID == r.dep.ID || d.ID == keep || d.Status != core.DeployLive {
+			continue
+		}
+		if err := r.os.UpdateDeploymentStatus(ctx, d.ID, core.DeployLive, core.DeploySuperseded, "", r.now()); err != nil {
+			continue
+		}
+		r.o.event(ctx, r.os, d.ID, core.DeploySuperseded, fmt.Sprintf("Superseded by deployment %s.", r.dep.ID))
+		r.o.hub.publish(d.OrgID, d.ID, core.DeployUpdate{Status: core.DeploySuperseded})
+	}
+}
+
+// ---------- failure and cancellation ----------
+
+// revertRoutes takes new instances out of the routes and gives old ones their weights back.
+// Every write is a CAS from the state this run last stored, so an instance a concurrent stop
+// (StopEnvironment, StopService) has taken down is never put back into the routes. New
+// instances of finished rolling batches (r.serving) stay routed.
+func (r *run) revertRoutes(ctx context.Context) {
+	r.mu.Lock()
+	routed := r.routed
+	news := append([]*core.Instance(nil), r.newInsts...)
+	stopped := maps.Clone(r.stopped)
+	wrote := maps.Clone(r.wrote)
+	serving := maps.Clone(r.serving)
+	r.mu.Unlock()
+	if !routed {
+		return
+	}
+	for _, i := range news {
+		r.mu.Lock()
+		id, st, w := i.ID, i.State, i.Weight
+		r.mu.Unlock()
+		if serving[id] || w == 0 {
+			continue
+		}
+		if err := r.os.UpdateInstanceRouting(ctx, id, st, st, 0); err == nil {
+			r.mu.Lock()
+			i.Weight = 0
+			r.mu.Unlock()
+		}
+	}
+	for _, x := range r.old {
+		from, touched := wrote[x.ID]
+		if stopped[x.ID] || !touched {
+			continue
+		}
+		if r.os.UpdateInstanceRouting(ctx, x.ID, from, x.State, x.Weight) == nil {
+			// Serving again (a recreate whose stop of it failed): not a container to remove.
+			r.o.dequeueCleanup(x.NodeID, x.ContainerID)
+		}
+	}
+	if err := r.o.refresh(ctx); err != nil {
+		r.o.log.Error("restore routes after a failed deployment", "deployment", r.dep.ID, "err", err)
+	}
+}
+
+// cleanupNew stops and removes this deployment's instances, except those still serving
+// (partial rolling update).
+func (r *run) cleanupNew(state core.InstanceState) {
+	r.mu.Lock()
+	news := append([]*core.Instance(nil), r.newInsts...)
+	serving := maps.Clone(r.serving)
+	r.mu.Unlock()
+	grace := 10
+	if r.svc != nil {
+		grace = r.svc.StopGrace
+	}
+	var wg sync.WaitGroup
+	for _, i := range news {
+		if serving[i.ID] {
+			r.o.clearInflight(i.ID)
+			continue
+		}
+		wg.Add(1)
+		go func(i *core.Instance) {
+			defer wg.Done()
+			defer r.o.clearInflight(i.ID)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			r.mu.Lock()
+			cp := *i
+			r.mu.Unlock()
+			if err := r.o.removeInstance(cp, grace, state); err != nil {
+				// May still run: out of the routes, draining, for the sweep (never "failed"
+				// while a container may hold the service's volumes).
+				_ = r.os.UpdateInstanceRouting(ctx, i.ID, "", core.InstanceDraining, 0)
+				r.mu.Lock()
+				i.State, i.Weight = core.InstanceDraining, 0
+				r.mu.Unlock()
+				return
+			}
+			_ = r.os.UpdateInstanceRouting(ctx, i.ID, "", state, 0)
+			r.mu.Lock()
+			i.State, i.Weight = state, 0
+			r.mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+}
+
+// failureNote tells what is serving after a failure that the old-version-untouched rule could
+// not hold for: a partial rolling update, or a recreate that had already stopped the old one.
+func (r *run) failureNote() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n := len(r.serving); n > 0 {
+		m := 0
+		for _, x := range r.old {
+			if !r.stopped[x.ID] {
+				m++
+			}
+		}
+		return fmt.Sprintf(" Partially rolled out: %d new, %d old serving.", n, m)
+	}
+	oldStopped := false
+	for _, x := range r.old {
+		oldStopped = oldStopped || r.stopped[x.ID]
+	}
+	if r.svc != nil && r.svc.Strategy == core.StrategyRecreate && oldStopped {
+		return " The previous version was already stopped (recreate strategy), so the service is unavailable until a deployment succeeds."
+	}
+	return ""
+}
+
+func (r *run) fail(cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), r.o.cfg.RouteTimeout+30*time.Second)
+	defer cancel()
+	msg := r.red.String(humanize(cause)) + r.failureNote()
+	r.revertRoutes(ctx)
+	r.cleanupNew(core.InstanceFailed)
+	if r.status.Terminal() {
+		return
+	}
+	if err := r.os.UpdateDeploymentStatus(ctx, r.dep.ID, r.status, core.DeployFailed, msg, r.now()); err != nil {
+		d, gerr := r.os.Deployment(ctx, r.dep.ID)
+		if gerr == nil && d.Status == core.DeployCancelled {
+			r.event(ctx, core.DeployCancelled, "Deployment cancelled. The previous version was not changed.")
+			r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: core.DeployCancelled})
+			return
+		}
+		r.o.log.Error("mark deployment failed", "deployment", r.dep.ID, "err", err)
+		return
+	}
+	r.status = core.DeployFailed
+	r.logStatus(ctx, core.DeployFailed, msg)
+	r.event(ctx, core.DeployFailed, msg)
+	r.finished(core.DeployFailed, msg)
+	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: core.DeployFailed})
+	r.o.log.Info("deployment failed", "deployment", r.dep.ID, "reason", msg)
+}
+
+func (r *run) cancelled() {
+	ctx, cancel := context.WithTimeout(context.Background(), r.o.cfg.RouteTimeout+30*time.Second)
+	defer cancel()
+	r.revertRoutes(ctx)
+	r.cleanupNew(core.InstanceStopped)
+	r.logStatus(ctx, core.DeployCancelled, "Deployment cancelled. The previous version was not changed.")
+	r.event(ctx, core.DeployCancelled, "Deployment cancelled. The previous version was not changed.")
+	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: core.DeployCancelled})
+}
+
+// humanize turns an error into a sentence for the timeline.
+func humanize(err error) string {
+	s := err.Error()
+	if s == "" {
+		return "The deployment failed."
+	}
+	s = strings.ToUpper(s[:1]) + s[1:]
+	if !strings.HasSuffix(s, ".") {
+		s += "."
+	}
+	return s
+}

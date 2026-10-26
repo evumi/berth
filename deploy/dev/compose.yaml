@@ -1,0 +1,26 @@
+# Local development dependencies. Ports are high on purpose: this host runs other services.
+# BERTH_DYNAMIC_DIR must be the agent's absolute Traefik dynamic dir; it is mounted at the same
+# path so the cert paths the agent writes resolve inside the container too.
+name: berth-dev
+services:
+  traefik:
+    image: traefik:v3.5
+    network_mode: host
+    command:
+      - --entrypoints.web.address=:18080
+      - --entrypoints.websecure.address=:18443
+      - --api.insecure=true
+      - --entrypoints.traefik.address=127.0.0.1:18082
+      - --providers.file.directory=${BERTH_DYNAMIC_DIR:?set BERTH_DYNAMIC_DIR}
+      - --providers.file.watch=true
+      - --log.level=INFO
+    volumes:
+      - ${BERTH_DYNAMIC_DIR}:${BERTH_DYNAMIC_DIR}:ro
+  pebble:
+    profiles: ["acme"]
+    image: ghcr.io/letsencrypt/pebble:latest
+    command: -config test/config/pebble-config.json -strict false
+    environment:
+      PEBBLE_VA_ALWAYS_VALID: "1"
+    ports:
+      - "127.0.0.1:14000:14000"

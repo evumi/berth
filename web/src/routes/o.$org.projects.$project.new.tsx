@@ -1,0 +1,776 @@
+import * as React from 'react'
+import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
+import { useForm, useStore } from '@tanstack/react-form'
+import { useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
+import { ArrowLeft, ArrowRight, Box, Check, ChevronDown, Database, FileCode2, Globe, LayoutTemplate, Link2, Rocket } from 'lucide-react'
+import { api, ApiError } from '@/lib/api'
+import { q, qk } from '@/lib/queries'
+import type { CreateServiceInput, Service, Strategy } from '@/lib/types'
+import { cn, fmtCpu, fmtMem, generatedHostname, guessName, serviceSlug } from '@/lib/utils'
+import { fieldError, RE } from '@/lib/form'
+import { cleanArgs } from '@/lib/command'
+import { useT, errorText } from '@/i18n'
+import { toastError, useMe } from '@/components/shell'
+import { pageDefaults } from '@/components/route-defaults'
+import { Mono, PageHeader } from '@/components/common'
+import { CommandEditor } from '@/components/command-editor'
+import { GitHubMark } from '@/components/source'
+import { RepoPicker, useGitHub } from '@/components/github'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, Panel } from '@/components/ui/card'
+import { Field, Input } from '@/components/ui/input'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger, Switch } from '@/components/ui/menu'
+import { Callout, toast } from '@/components/ui/feedback'
+
+export const Route = createFileRoute('/o/$org/projects/$project/new')({
+  loader: ({ context: { queryClient: qc }, params: { org, project } }) =>
+    Promise.all([qc.ensureQueryData(q.project(org, project)), qc.ensureQueryData(q.environments(org, project))]),
+  ...pageDefaults,
+  component: Wizard,
+})
+
+type SourceKind = 'git' | 'image' | 'template'
+
+const defaults = {
+  sourceType: 'git' as SourceKind,
+  // 'github': a repository of the org's GitHub App installations (push deploys);
+  // 'url': any public https repository (manual deploys).
+  gitMode: 'github' as 'github' | 'url',
+  githubRepoId: 0,
+  githubFullName: '',
+  githubCloneUrl: '',
+  repoUrl: '',
+  branch: 'main',
+  image: '',
+  name: '',
+  nameTouched: false,
+  domain: '',
+  port: '3000',
+  replicas: '1',
+  strategy: 'bluegreen' as Strategy,
+  canaryPercent: '10',
+  healthPath: '',
+  cpu: '1',
+  memoryMb: '512',
+  command: [] as string[],
+  stateful: false,
+  public: true,
+  subdir: '',
+  dockerfilePath: '',
+}
+type Values = typeof defaults
+
+// Ports of well-known images, so "just paste an image" works without opening advanced settings.
+const knownPorts: [RegExp, number][] = [
+  [/(^|\/)(nginx|httpd|caddy|traefik\/whoami)(:|$)/, 80],
+  [/(^|\/)postgres(:|$)/, 5432],
+  [/(^|\/)(mysql|mariadb)(:|$)/, 3306],
+  [/(^|\/)redis(:|$)/, 6379],
+  [/(^|\/)mongo(:|$)/, 27017],
+  [/(^|\/)(grafana\/grafana)(:|$)/, 3000],
+]
+const statefulImages = /(^|\/)(postgres|mysql|mariadb|redis|mongo)(:|$)/
+
+const STRATEGIES: Strategy[] = ['bluegreen', 'rolling', 'canary', 'recreate']
+
+function Wizard() {
+  const t = useT()
+  const me = useMe()
+  const { org, project } = Route.useParams()
+  const qc = useQueryClient()
+  const navigate = useNavigate()
+  const { data: envs } = useSuspenseQuery(q.environments(org, project))
+  const gh = useGitHub(org, true)
+  const ghRepos = gh.repos.data?.items ?? []
+  // The picker is the main path once the org has connected an installation.
+  const hasInstallations = gh.configured && ghRepos.length > 0
+  const prod = envs.items.find((e) => e.kind === 'production')
+  const orgSlug = me.orgs.find((m) => m.org.id === org)?.org.slug ?? org
+  const [step, setStep] = React.useState(0)
+  const [submitError, setSubmitError] = React.useState<unknown>(null)
+
+  const form = useForm({
+    defaultValues: defaults,
+    onSubmitMeta: { deploy: true },
+    onSubmit: async ({ value, meta }) => {
+      setSubmitError(null)
+      const deploy = meta.deploy
+      let svc: Service
+      try {
+        svc = await api.createService(org, project, toInput(value, value.gitMode === 'github' && hasInstallations))
+      } catch (e) {
+        setSubmitError(e)
+        if (e instanceof ApiError && (e.field === 'name' || e.field?.startsWith('source'))) setStep(0)
+        return
+      }
+      // The service exists from here on: later failures are reported on its page, since
+      // retrying this form would only hit "name already taken".
+      void qc.invalidateQueries({ queryKey: qk.services(org, project) })
+      const go = () => navigate({ to: '/o/$org/services/$service', params: { org, service: svc.id } })
+      try {
+        if (value.domain.trim() && prod) await api.addDomain(org, svc.id, { environment_id: prod.id, hostname: value.domain.trim().toLowerCase() })
+      } catch (e) {
+        toastError(t, e)
+        return go()
+      }
+      if (deploy && prod) {
+        try {
+          await api.deploy(org, svc.id, { environment_id: prod.id })
+        } catch (e) {
+          toast(t.wizard.createdOnly)
+          if (!(e instanceof ApiError && e.code === 'unavailable')) toastError(t, e)
+          else toast(t.service.deployUnavailableTitle, 'info')
+          return go()
+        }
+      }
+      toast(deploy ? t.wizard.created : t.wizard.createdOnly)
+      go()
+    },
+  })
+  const v = useStore(form.store, (s) => s.values)
+  const submitting = useStore(form.store, (s) => s.isSubmitting)
+  const useGitHubRepo = v.sourceType === 'git' && v.gitMode === 'github' && hasInstallations
+  const [repoTouched, setRepoTouched] = React.useState(false)
+
+  const step1Valid =
+    RE.serviceName.test(v.name) &&
+    (v.sourceType === 'git'
+      ? (useGitHubRepo ? v.githubRepoId > 0 : RE.repoUrl.test(v.repoUrl.trim())) && !!v.branch.trim()
+      : v.sourceType === 'image'
+        ? RE.image.test(v.image.trim())
+        : false)
+  const step2Valid = !v.domain.trim() || RE.hostname.test(v.domain.trim())
+  const port = Math.floor(Number(v.port) || 0)
+  const isPublic = v.public && port > 0
+  const generated =
+    v.name && isPublic && serviceSlug(v.name)
+      ? generatedHostname(serviceSlug(v.name), prod?.name ?? 'production', orgSlug, me.base_domain, me.public_ip)
+      : null
+  const noAddressText = isPublic ? t.wizard.generatedAddressPending : t.wizard.generatedAddressNone
+
+  function goNext() {
+    if (step === 0) {
+      // Touch fields so their errors show.
+      for (const f of ['name', v.sourceType === 'git' ? 'repoUrl' : 'image'] as const) form.setFieldMeta(f, (m) => ({ ...m, isTouched: true }))
+      if (useGitHubRepo) setRepoTouched(true)
+      if (!step1Valid) return
+    }
+    if (step === 1 && !step2Valid) {
+      form.setFieldMeta('domain', (m) => ({ ...m, isTouched: true }))
+      return
+    }
+    setStep((s) => Math.min(2, s + 1))
+  }
+
+  function onSourceChange(src: string, kind: 'git' | 'image') {
+    if (!v.nameTouched) form.setFieldValue('name', guessName(src))
+    if (kind === 'image') {
+      const port = knownPorts.find(([re]) => re.test(src))?.[1]
+      if (port) form.setFieldValue('port', String(port))
+      if (statefulImages.test(src)) {
+        form.setFieldValue('stateful', true)
+        form.setFieldValue('public', false)
+      }
+    }
+  }
+
+  return (
+    <div className="mx-auto flex w-full max-w-[720px] flex-col gap-6 py-2 sm:gap-8 sm:py-6">
+      <div className="flex flex-col gap-5 sm:gap-6">
+        <PageHeader title={t.wizard.title} description={t.wizard.stepOf(step + 1, 3)} />
+        <Stepper step={step} onJump={(i) => i < step && setStep(i)} />
+      </div>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (step < 2) goNext()
+          else void form.handleSubmit({ deploy: true })
+        }}
+        noValidate
+      >
+        <Card className="overflow-hidden shadow-card">
+          <div key={step} className="animate-reveal p-5 sm:p-8">
+            {step === 0 && (
+              <div className="flex flex-col gap-6">
+                <h2 className="text-xl font-medium text-title">{t.wizard.sourceTitle}</h2>
+                <form.Field name="sourceType">
+                  {(f) => (
+                    <div role="radiogroup" className="grid gap-2 sm:grid-cols-3">
+                      <SourceChoice
+                        active={f.state.value === 'git'}
+                        onClick={() => f.handleChange('git')}
+                        icon={<GitHubMark className="size-4" />}
+                        title={t.wizard.sourceGit}
+                        hint={t.wizard.sourceGitHint}
+                      />
+                      <SourceChoice
+                        active={f.state.value === 'image'}
+                        onClick={() => f.handleChange('image')}
+                        icon={<Box className="size-4" />}
+                        title={t.wizard.sourceImage}
+                        hint={t.wizard.sourceImageHint}
+                      />
+                      <SourceChoice
+                        active={false}
+                        onClick={() => navigate({ to: '/o/$org/projects/$project/database', params: { org, project } })}
+                        icon={<Database className="size-4" />}
+                        title={t.wizard.sourceDatabase}
+                        hint={t.wizard.sourceDatabaseHint}
+                      />
+                    </div>
+                  )}
+                </form.Field>
+                <div className="-mt-1 flex flex-wrap items-center gap-x-1 gap-y-1 font-desc text-sm text-description">
+                  <span className="mr-1">{t.wizard.orElse}</span>
+                  <Button variant="ghost" size="sm" asChild>
+                    <Link to="/o/$org/projects/$project/templates" params={{ org, project }}>
+                      <LayoutTemplate />
+                      {t.wizard.fromTemplate}
+                    </Link>
+                  </Button>
+                  <Button variant="ghost" size="sm" asChild>
+                    <Link to="/o/$org/projects/$project/compose" params={{ org, project }}>
+                      <FileCode2 />
+                      {t.wizard.fromCompose}
+                    </Link>
+                  </Button>
+                </div>
+
+                {v.sourceType === 'git' && useGitHubRepo && (
+                  <div className="flex flex-col gap-4">
+                    <Field
+                      label={t.wizard.githubRepo}
+                      error={repoTouched && !v.githubRepoId ? t.wizard.githubRepoRequired : undefined}
+                    >
+                      <RepoPicker
+                        repos={ghRepos}
+                        value={v.githubRepoId}
+                        invalid={repoTouched && !v.githubRepoId}
+                        onSelect={(r) => {
+                          form.setFieldValue('githubRepoId', r.id)
+                          form.setFieldValue('githubFullName', r.full_name)
+                          form.setFieldValue('githubCloneUrl', r.clone_url)
+                          form.setFieldValue('branch', r.default_branch || 'main')
+                          if (!v.nameTouched) form.setFieldValue('name', guessName(r.full_name))
+                        }}
+                      />
+                    </Field>
+                    <form.Field name="branch">
+                      {(f) => (
+                        <Field label={t.wizard.branch} htmlFor="branch" hint={t.wizard.pushDeploys}>
+                          <Input id="branch" value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} className="font-mono sm:max-w-60" />
+                        </Field>
+                      )}
+                    </form.Field>
+                    <button
+                      type="button"
+                      onClick={() => form.setFieldValue('gitMode', 'url')}
+                      className="inline-flex items-center gap-1.5 self-start rounded-xs text-base font-medium text-subtitle transition-colors hover:text-title"
+                    >
+                      <Link2 className="size-3.5" />
+                      {t.wizard.usePublicUrl}
+                    </button>
+                  </div>
+                )}
+                {v.sourceType === 'git' && !useGitHubRepo && (
+                  <div className="flex flex-col gap-4">
+                    <div className="grid gap-4 sm:grid-cols-[1fr_10rem]">
+                      <form.Field
+                        name="repoUrl"
+                        validators={{ onChange: ({ value }) => (!RE.repoUrl.test(value.trim()) ? t.wizard.repoUrlInvalid : undefined) }}
+                      >
+                        {(f) => (
+                          <Field label={hasInstallations ? t.wizard.publicRepoUrl : t.wizard.repoUrl} htmlFor="repo" error={fieldError(f)}>
+                            <Input
+                              id="repo"
+                              autoFocus
+                              inputMode="url"
+                              placeholder={t.wizard.repoUrlPlaceholder}
+                              value={f.state.value}
+                              onBlur={f.handleBlur}
+                              onChange={(e) => {
+                                f.handleChange(e.target.value)
+                                onSourceChange(e.target.value, 'git')
+                              }}
+                              aria-invalid={!!fieldError(f)}
+                              className="font-mono"
+                            />
+                          </Field>
+                        )}
+                      </form.Field>
+                      <form.Field name="branch">
+                        {(f) => (
+                          <Field label={t.wizard.branch} htmlFor="branch">
+                            <Input id="branch" value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} className="font-mono" />
+                          </Field>
+                        )}
+                      </form.Field>
+                    </div>
+                    {hasInstallations ? (
+                      <div className="flex flex-col gap-2">
+                        <p className="font-desc text-xs text-description">{t.wizard.publicUrlManual}</p>
+                        <button
+                          type="button"
+                          onClick={() => form.setFieldValue('gitMode', 'github')}
+                          className="inline-flex items-center gap-1.5 self-start rounded-xs text-base font-medium text-subtitle transition-colors hover:text-title"
+                        >
+                          <GitHubMark className="size-3.5" />
+                          {t.wizard.useGitHubRepos}
+                        </button>
+                      </div>
+                    ) : gh.configured && gh.repos.isSuccess ? (
+                      <Callout
+                        action={
+                          <Button size="sm" variant="ghost" asChild>
+                            <Link to="/o/$org/settings" params={{ org }}>
+                              {t.github.connect}
+                              <ArrowRight />
+                            </Link>
+                          </Button>
+                        }
+                      >
+                        {t.wizard.connectForPush}
+                      </Callout>
+                    ) : null}
+                  </div>
+                )}
+                {v.sourceType === 'image' && (
+                  <form.Field
+                    name="image"
+                    validators={{ onChange: ({ value }) => (!RE.image.test(value.trim()) ? t.wizard.imageInvalid : undefined) }}
+                  >
+                    {(f) => (
+                      <Field label={t.wizard.image} htmlFor="image" error={fieldError(f)}>
+                        <Input
+                          id="image"
+                          autoFocus
+                          placeholder={t.wizard.imagePlaceholder}
+                          value={f.state.value}
+                          onBlur={f.handleBlur}
+                          onChange={(e) => {
+                            f.handleChange(e.target.value)
+                            onSourceChange(e.target.value, 'image')
+                          }}
+                          aria-invalid={!!fieldError(f)}
+                          className="font-mono"
+                        />
+                      </Field>
+                    )}
+                  </form.Field>
+                )}
+
+                {v.sourceType !== 'template' && (
+                  <form.Field
+                    name="name"
+                    validators={{ onChange: ({ value }) => (!RE.serviceName.test(value) ? t.wizard.serviceNameInvalid : undefined) }}
+                  >
+                    {(f) => (
+                      <Field label={t.wizard.serviceName} htmlFor="name" hint={t.wizard.serviceNameHint} error={fieldError(f)}>
+                        <Input
+                          id="name"
+                          value={f.state.value}
+                          onBlur={f.handleBlur}
+                          onChange={(e) => {
+                            form.setFieldValue('nameTouched', true)
+                            f.handleChange(e.target.value.toLowerCase())
+                          }}
+                          aria-invalid={!!fieldError(f)}
+                          className="font-mono sm:max-w-72"
+                        />
+                      </Field>
+                    )}
+                  </form.Field>
+                )}
+              </div>
+            )}
+
+            {step === 1 && (
+              <div className="flex flex-col gap-6">
+                <div>
+                  <h2 className="text-xl font-medium text-title">{t.wizard.domainTitle}</h2>
+                  <p className="mt-1 font-desc text-base text-description">{t.wizard.domainSubtitle}</p>
+                </div>
+                <Panel className="p-4">
+                  <div className="text-xs font-medium text-description">{t.wizard.generatedAddress}</div>
+                  <div className="mt-2 flex min-w-0 items-start gap-2.5">
+                    <span className="grid size-7 shrink-0 place-items-center rounded-full bg-success-bg text-success-fg">
+                      <Globe className="size-3.5" />
+                    </span>
+                    {generated ? (
+                      <span className="min-w-0 pt-0.5">
+                        <Mono className="block break-all text-sm font-medium text-title">https://{generated}</Mono>
+                        <span className="mt-0.5 block font-desc text-xs text-description">{t.wizard.generatedAddressNote}</span>
+                      </span>
+                    ) : (
+                      <span className="pt-1 font-desc text-base text-subtitle">{noAddressText}</span>
+                    )}
+                  </div>
+                </Panel>
+                <form.Field
+                  name="domain"
+                  validators={{
+                    onChange: ({ value }) => (value.trim() && !RE.hostname.test(value.trim()) ? t.wizard.domainInvalid : undefined),
+                  }}
+                >
+                  {(f) => (
+                    <Field
+                      label={t.wizard.customDomain}
+                      optional={t.common.optional}
+                      htmlFor="domain"
+                      hint={t.wizard.customDomainHint}
+                      error={fieldError(f)}
+                    >
+                      <Input
+                        id="domain"
+                        autoFocus
+                        inputMode="url"
+                        placeholder={t.wizard.customDomainPlaceholder}
+                        value={f.state.value}
+                        onBlur={f.handleBlur}
+                        onChange={(e) => f.handleChange(e.target.value)}
+                        aria-invalid={!!fieldError(f)}
+                        className="font-mono"
+                      />
+                    </Field>
+                  )}
+                </form.Field>
+              </div>
+            )}
+
+            {step === 2 && (
+              <div className="flex flex-col gap-6">
+                <h2 className="text-xl font-medium text-title">{t.wizard.confirmTitle}</h2>
+                <dl className="grid grid-cols-1 gap-x-8 gap-y-3.5 rounded-lg border border-border-light bg-fill-weak p-4 sm:grid-cols-[max-content_minmax(0,1fr)] sm:p-5">
+                  <SummaryRow label={t.wizard.serviceName}>
+                    <Mono>{v.name}</Mono>
+                  </SummaryRow>
+                  <SummaryRow label={t.wizard.confirmSource}>
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      {v.sourceType === 'git' ? <GitHubMark className="size-3.5 shrink-0" /> : <Box className="size-3.5 shrink-0" />}
+                      <Mono className="truncate">
+                        {v.sourceType === 'git'
+                          ? `${useGitHubRepo ? v.githubFullName : v.repoUrl.replace(/^https:\/\//, '')} @ ${v.branch}`
+                          : v.image}
+                      </Mono>
+                      {useGitHubRepo && (
+                        <Badge tone="ok" className="shrink-0">
+                          {t.wizard.autoDeployBadge}
+                        </Badge>
+                      )}
+                    </span>
+                  </SummaryRow>
+                  <SummaryRow label={t.wizard.confirmDomain}>
+                    <span className="flex min-w-0 flex-col gap-0.5">
+                      {generated ? <Mono className="truncate">{generated}</Mono> : <span className="text-description">{noAddressText}</span>}
+                      {v.domain.trim() && <Mono className="truncate">{v.domain.trim().toLowerCase()}</Mono>}
+                    </span>
+                  </SummaryRow>
+                  <SummaryRow label={t.wizard.confirmStrategy}>
+                    {t.wizard.strategies[v.stateful ? 'recreate' : v.strategy].name}
+                    <span className="ml-1.5 text-description">· {t.wizard.strategies[v.stateful ? 'recreate' : v.strategy].hint}</span>
+                  </SummaryRow>
+                  <SummaryRow label={t.wizard.confirmResources}>
+                    {fmtCpu(Number(v.cpu) * 1000)} CPU · {fmtMem(Number(v.memoryMb))} · {t.project.replicas(Number(v.replicas) || 1)} ·{' '}
+                    {t.wizard.port} {Number(v.port) || '—'}
+                  </SummaryRow>
+                </dl>
+                <Advanced form={form} v={v} />
+                {submitError != null && <Callout tone="danger">{errorText(t, submitError)}</Callout>}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col-reverse gap-2 border-t border-border-light bg-fill-weak px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-8">
+            <div>
+              {step > 0 && (
+                <Button type="button" variant="outline" onClick={() => setStep((s) => s - 1)} className="w-full bg-surface-medium sm:w-auto">
+                  <ArrowLeft />
+                  {t.common.back}
+                </Button>
+              )}
+            </div>
+            <div className="flex flex-col-reverse gap-2 sm:flex-row">
+              {step === 1 && !v.domain.trim() && (
+                <Button type="button" variant="ghost" onClick={() => setStep(2)}>
+                  {t.common.skip}
+                </Button>
+              )}
+              {step === 2 && (
+                <Button type="button" variant="outline" className="bg-surface-medium" onClick={() => void form.handleSubmit({ deploy: false })} disabled={submitting}>
+                  {t.wizard.createOnly}
+                </Button>
+              )}
+              {step < 2 ? (
+                <Button type="submit" variant="primary" disabled={step === 0 && v.sourceType === 'template'}>
+                  {t.common.next}
+                  <ArrowRight />
+                </Button>
+              ) : (
+                <Button type="submit" variant="primary" loading={submitting}>
+                  {!submitting && <Rocket />}
+                  {submitting ? t.wizard.deploying : t.wizard.deploy}
+                </Button>
+              )}
+            </div>
+          </div>
+        </Card>
+      </form>
+    </div>
+  )
+}
+
+function toInput(v: Values, fromGitHub: boolean): CreateServiceInput {
+  const port = Math.max(0, Math.floor(Number(v.port) || 0))
+  return {
+    name: v.name,
+    source:
+      v.sourceType === 'git'
+        ? {
+            type: 'git',
+            // With github_repo_id the API takes the clone URL (and an empty branch's default)
+            // from GitHub, after checking an installation of this org can reach the repository.
+            ...(fromGitHub && v.githubRepoId
+              ? { github_repo_id: v.githubRepoId, repo_url: v.githubCloneUrl }
+              : { repo_url: v.repoUrl.trim() }),
+            branch: v.branch.trim() || 'main',
+            subdir: v.subdir.trim() || undefined,
+            dockerfile_path: v.dockerfilePath.trim() || undefined,
+          }
+        : { type: 'image', image: v.image.trim() },
+    port,
+    public: v.public && port > 0,
+    replicas: v.stateful ? 1 : Math.max(1, Math.floor(Number(v.replicas) || 1)),
+    strategy: v.stateful ? 'recreate' : v.strategy,
+    canary_percent: v.strategy === 'canary' ? Math.min(99, Math.max(1, Number(v.canaryPercent) || 10)) : undefined,
+    health: { path: v.healthPath.trim() || undefined },
+    resources: { cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Math.floor(Number(v.memoryMb) || 512) },
+    command: cleanArgs(v.command).length ? cleanArgs(v.command) : undefined,
+    stateful: v.stateful,
+  }
+}
+
+function Stepper({ step, onJump }: { step: number; onJump: (i: number) => void }) {
+  const t = useT()
+  return (
+    <ol className="flex items-center gap-3" aria-label={t.wizard.stepOf(step + 1, 3)}>
+      {t.wizard.steps.map((label, i) => {
+        const done = i < step
+        const active = i === step
+        return (
+          <li key={label} className="flex flex-1 items-center gap-3 last:flex-none">
+            <button
+              type="button"
+              onClick={() => onJump(i)}
+              disabled={!done}
+              aria-current={active ? 'step' : undefined}
+              className={cn(
+                'flex items-center gap-2 rounded-full pr-1 text-base font-medium transition-colors disabled:cursor-default',
+                active ? 'text-title' : done ? 'text-subtitle hover:text-title' : 'text-description',
+              )}
+            >
+              <span
+                className={cn(
+                  'grid size-6 shrink-0 place-items-center rounded-full text-xs font-medium transition-[background-color,color] duration-200',
+                  active && 'bg-primary text-on-primary',
+                  done && 'bg-success-bg text-success-fg',
+                  !active && !done && 'bg-fill text-subtitle',
+                )}
+              >
+                {done ? <Check className="size-3.5" strokeWidth={2.4} /> : i + 1}
+              </span>
+              <span className={cn('whitespace-nowrap', !active && 'hidden sm:inline')}>{label}</span>
+            </button>
+            {i < 2 && (
+              <span className="h-px min-w-4 flex-1 overflow-hidden rounded-full bg-border">
+                <span
+                  className="block h-full origin-left bg-success transition-transform duration-300 ease-out"
+                  style={{ transform: `scaleX(${done ? 1 : 0})` }}
+                />
+              </span>
+            )}
+          </li>
+        )
+      })}
+    </ol>
+  )
+}
+
+function SourceChoice({
+  active,
+  onClick,
+  icon,
+  title,
+  hint,
+  disabled,
+  badge,
+}: {
+  active: boolean
+  onClick: () => void
+  icon: React.ReactNode
+  title: string
+  hint: string
+  disabled?: boolean
+  badge?: string
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={active}
+      disabled={disabled}
+      onClick={onClick}
+      className={cn(
+        'relative flex flex-row items-start gap-3 rounded-lg border border-border-light bg-surface-medium p-3.5 text-left shadow-xs transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-60 sm:flex-col sm:gap-3',
+        active && 'border-primary bg-fill-weak hover:border-primary',
+      )}
+    >
+      <span
+        className={cn(
+          'grid size-8 shrink-0 place-items-center rounded-[10px] border border-border-light bg-surface text-subtitle',
+          active && 'border-primary bg-primary text-on-primary',
+        )}
+      >
+        {icon}
+      </span>
+      <span className="min-w-0">
+        <span className="flex items-center gap-1.5 text-base font-medium text-title">
+          {title}
+          {badge && <Badge tone="neutral" className="h-4 px-1.5 text-[10px]">{badge}</Badge>}
+        </span>
+        <span className="mt-0.5 block font-desc text-xs text-description">{hint}</span>
+      </span>
+    </button>
+  )
+}
+
+function SummaryRow({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="contents">
+      <dt className="font-desc text-sm text-description max-sm:-mb-2.5 sm:whitespace-nowrap">{label}</dt>
+      <dd className="min-w-0 font-desc text-base text-title [overflow-wrap:anywhere]">{children}</dd>
+    </div>
+  )
+}
+
+// The advanced block reads/writes the same TanStack form; typed loosely to avoid repeating its generics.
+function Advanced({ form, v }: { form: any; v: Values }) {
+  const t = useT()
+  const [open, setOpen] = React.useState(false)
+  const num = (name: keyof Values, label: string, hint?: string, props?: React.InputHTMLAttributes<HTMLInputElement>) => (
+    <form.Field name={name}>
+      {(f: any) => (
+        <Field label={label} hint={hint} htmlFor={`adv-${name}`}>
+          <Input id={`adv-${name}`} type="number" inputMode="numeric" value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} {...props} />
+        </Field>
+      )}
+    </form.Field>
+  )
+  const text = (name: keyof Values, label: string, hint?: string, placeholder?: string) => (
+    <form.Field name={name}>
+      {(f: any) => (
+        <Field label={label} hint={hint} htmlFor={`adv-${name}`}>
+          <Input id={`adv-${name}`} value={f.state.value} placeholder={placeholder} onChange={(e) => f.handleChange(e.target.value)} className="font-mono" />
+        </Field>
+      )}
+    </form.Field>
+  )
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="rounded-lg border border-border-light">
+      <CollapsibleTrigger className="flex w-full items-center justify-between gap-3 rounded-lg px-4 py-3 text-left transition-colors hover:bg-fill-weak">
+        <span>
+          <span className="block text-base font-medium text-title">{t.wizard.advanced}</span>
+          <span className="block font-desc text-xs text-description">{t.wizard.advancedHint}</span>
+        </span>
+        <span className="grid size-8 shrink-0 place-items-center rounded-full bg-secondary text-subtitle">
+          <ChevronDown className={cn('size-4 transition-transform duration-200', open && 'rotate-180')} />
+        </span>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="border-t border-border-light p-4">
+        <div className="flex flex-col gap-5">
+          <div className="grid gap-4 sm:grid-cols-2">
+            {num('port', t.wizard.port, t.wizard.portHint, { min: 0, max: 65535 })}
+            {num('replicas', t.wizard.replicasLabel, t.wizard.replicasHint, { min: 1, max: 20, disabled: v.stateful })}
+          </div>
+          <div>
+            <div className="mb-2 text-base font-medium text-title">{t.wizard.strategy}</div>
+            <form.Field name="strategy">
+              {(f: any) => (
+                <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
+                  {STRATEGIES.map((s) => {
+                    const active = (v.stateful ? 'recreate' : f.state.value) === s
+                    return (
+                      <button
+                        key={s}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        disabled={v.stateful && s !== 'recreate'}
+                        onClick={() => f.handleChange(s)}
+                        className={cn(
+                          'flex items-start gap-2.5 rounded-md border border-border-light px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',
+                          active && 'border-primary bg-fill-weak hover:border-primary',
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border',
+                            active && 'border-primary',
+                          )}
+                        >
+                          {active && <span className="size-2 rounded-full bg-primary" />}
+                        </span>
+                        <span>
+                          <span className="block text-base font-medium text-title">{t.wizard.strategies[s].name}</span>
+                          <span className="block font-desc text-xs text-description">{t.wizard.strategies[s].hint}</span>
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </form.Field>
+          </div>
+          {v.strategy === 'canary' && !v.stateful && num('canaryPercent', t.wizard.canaryPercent, undefined, { min: 1, max: 99 })}
+          {text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint, '/healthz')}
+          <div className="grid gap-4 sm:grid-cols-2">
+            {num('cpu', t.wizard.cpu, undefined, { min: 0.1, step: 0.1 })}
+            {num('memoryMb', t.wizard.memory, undefined, { min: 64, step: 64 })}
+          </div>
+          <form.Field name="command">
+            {(f: any) => (
+              <Field label={t.wizard.command} hint={t.wizard.commandHint}>
+                <CommandEditor id="adv-command" value={f.state.value} onChange={(x) => f.handleChange(x)} />
+              </Field>
+            )}
+          </form.Field>
+          {v.sourceType === 'git' && (
+            <div className="grid gap-4 sm:grid-cols-2">
+              {text('subdir', t.wizard.subdir, t.wizard.subdirHint, 'apps/web')}
+              {text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint, 'Dockerfile')}
+            </div>
+          )}
+          <ToggleRow form={form} name="public" label={t.wizard.public} hint={t.wizard.publicHint} />
+          <ToggleRow form={form} name="stateful" label={t.wizard.stateful} hint={t.wizard.statefulHint} />
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function ToggleRow({ form, name, label, hint }: { form: any; name: keyof Values; label: string; hint: string }) {
+  return (
+    <form.Field name={name}>
+      {(f: any) => (
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <div className="text-base font-medium text-title">{label}</div>
+            <p className="mt-0.5 font-desc text-xs text-description">{hint}</p>
+          </div>
+          <Switch checked={!!f.state.value} onCheckedChange={(c) => f.handleChange(c)} aria-label={label} />
+        </div>
+      )}
+    </form.Field>
+  )
+}

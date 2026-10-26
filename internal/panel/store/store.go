@@ -1,0 +1,364 @@
+// Package store defines the panel's persistence contract. The SQLite implementation lives in
+// store/sqlite. Tenant data is reachable only through Org(orgID); see AGENTS.md rule 2.
+package store
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+)
+
+// Store is the root. It is safe for concurrent use.
+type Store interface {
+	// Org returns a view whose every query is constrained to orgID. It does not check that the
+	// org exists; the first query returns core.ErrNotFound if it does not.
+	Org(orgID string) OrgStore
+	// System gives access to non-tenant tables.
+	System() SystemStore
+	// Tx runs fn in a transaction. The Store passed to fn must be used for all work inside.
+	Tx(ctx context.Context, fn func(Store) error) error
+	Close() error
+}
+
+// SystemStore covers platform-wide tables. Callers must never pass tenant input to it without
+// first resolving the org through an authenticated membership.
+type SystemStore interface {
+	CreateUser(ctx context.Context, u *core.User) error
+	UserByID(ctx context.Context, id string) (*core.User, error)
+	UserByEmail(ctx context.Context, email string) (*core.User, error)
+	CountUsers(ctx context.Context) (int, error)
+	// FirstOrgID is the org created by /setup; its owners are platform admins.
+	FirstOrgID(ctx context.Context) (string, error)
+
+	CreateSession(ctx context.Context, tokenHash []byte, userID string, expires time.Time) error
+	SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (*core.User, error)
+	DeleteSession(ctx context.Context, tokenHash []byte) error
+
+	// CreateOrg creates the org, its owner membership and its data key in one transaction.
+	CreateOrg(ctx context.Context, o *core.Org, ownerID string, key *core.OrgKey) error
+	OrgsForUser(ctx context.Context, userID string) ([]core.Org, []core.Membership, error)
+	Membership(ctx context.Context, orgID, userID string) (*core.Membership, error)
+	OrgKey(ctx context.Context, orgID string) (*core.OrgKey, error)
+
+	// Nodes and enrollment.
+	CreateJoinToken(ctx context.Context, t *core.JoinToken) error
+	UseJoinToken(ctx context.Context, tokenHash []byte, now time.Time) (*core.JoinToken, error)
+	UpsertNode(ctx context.Context, n *core.Node) error
+	// UpdateNodeIfSerial writes an existing node only while its stored cert serial is still
+	// serial (CAS): core.ErrNotFound once the node was removed, core.ErrConflict once its
+	// certificate was revoked or renewed meanwhile. Writes that follow an authenticated agent
+	// call use it, so a removal in between is never undone.
+	UpdateNodeIfSerial(ctx context.Context, n *core.Node, serial string) error
+	Node(ctx context.Context, id string) (*core.Node, error)
+	ListNodes(ctx context.Context) ([]core.Node, error)
+	SetNodeStatus(ctx context.Context, id string, status core.NodeStatus, lastSeen time.Time) error
+	// SetNodePublicAddress stores an admin's public address override ("" clears it).
+	// UpsertNode inserts it but never changes it on conflict, and UpdateNodeIfSerial never
+	// writes it, so an agent cannot overwrite the override.
+	SetNodePublicAddress(ctx context.Context, id, addr string) error
+	// SetNodeWarning adds (on) or removes one warning of the node and writes nothing else, so
+	// it never undoes a concurrent status, address or Hello write. Missing node: core.ErrNotFound.
+	SetNodeWarning(ctx context.Context, id, warning string, on bool) error
+	// DeleteNode also drops the node's cleanup queue (the node is gone with what it ran).
+	DeleteNode(ctx context.Context, id string) error
+
+	// Certificates are platform-owned: one cert can cover hostnames of several orgs only for the
+	// platform base domain; tenant custom domains always get their own cert.
+	UpsertCertificate(ctx context.Context, c *core.Certificate) error
+	Certificates(ctx context.Context) ([]core.Certificate, error)
+	PutACMEToken(ctx context.Context, token, keyAuth string, expires time.Time) error
+	ACMEToken(ctx context.Context, token string, now time.Time) (string, error)
+
+	// Work queue: deployments waiting for the orchestrator across all orgs. Returns (orgID,
+	// deploymentID) pairs; the orchestrator then loads them through Org(orgID).
+	QueuedDeployments(ctx context.Context, limit int) ([][2]string, error)
+	// ActiveDeployments are those in building|starting|healthy|switching (restart recovery).
+	ActiveDeployments(ctx context.Context) ([][2]string, error)
+	// AllLiveInstances backs the route table, which spans orgs by nature (one Traefik).
+	AllLiveInstances(ctx context.Context) ([]core.Instance, error)
+	AllDomains(ctx context.Context) ([]core.Domain, error)
+
+	// Per-container metrics, 1-minute points, pruned after 7 days.
+	PutMetrics(ctx context.Context, points []MetricPoint) error
+	PruneMetrics(ctx context.Context, before time.Time) error
+
+	// GitHub App installations by GitHub's installation id (webhooks arrive without an org).
+	InstallationByGitHubID(ctx context.Context, installationID int64) (*core.GitHubInstallation, error)
+
+	// P2 (data.go).
+	DataSystemStore
+	// Project config (config.go).
+	ConfigSystemStore
+	// P1 GitHub + previews.
+	// ClaimWebhookDelivery starts processing a GitHub delivery. It is not fresh (a replay) when
+	// the delivery id or the SHA-256 of the signed body was seen in the last 24 h and is done.
+	// While a matching claim is still processing (claimed after staleBefore) it returns
+	// ErrDeliveryInProgress, so the caller can ask GitHub to retry instead of dropping the
+	// delivery. A claim must be finished with FinishWebhookDelivery.
+	ClaimWebhookDelivery(ctx context.Context, deliveryID, bodySHA256 string, now, staleBefore time.Time) (fresh bool, err error)
+	// FinishWebhookDelivery marks a claimed delivery done, or forgets it when processing failed
+	// so a redelivery (same id and body) is processed again.
+	FinishWebhookDelivery(ctx context.Context, deliveryID string, ok bool, now time.Time) error
+	// PreviewEnvironments lists preview environments that are not deleted, across orgs (sleep
+	// sweeper); callers reload each through Org(e.OrgID) before changing it.
+	PreviewEnvironments(ctx context.Context) ([]core.Environment, error)
+	// RevokedShareLinks are the ids of share links revoked before their expiry that have not
+	// expired yet at now (the edge proxies' deny list).
+	RevokedShareLinks(ctx context.Context, now time.Time) ([]string, error)
+	// DeployLogScopes are the (org, service, environment) triples where r would prune
+	// something, across orgs (the retention sweep); callers prune each through
+	// Org(s.OrgID).PruneDeployLogs.
+	DeployLogScopes(ctx context.Context, r DeployLogRetention) ([]DeployScope, error)
+
+	// The durable cleanup queue (core.Removal): node-local leftovers of stops, deletes and
+	// teardowns, across orgs (the orchestrator runs it per node). PutRemoval inserts or
+	// replaces by ID; DeleteRemoval of a missing ID is nil; Removals lists one node's entries
+	// ("" every node's), oldest first. Each entry names its org; the agent command it becomes is
+	// scoped to that org's resources.
+	PutRemoval(ctx context.Context, r *core.Removal) error
+	DeleteRemoval(ctx context.Context, id string) error
+	Removals(ctx context.Context, nodeID string) ([]core.Removal, error)
+	// DeletingServices and DeletingProjects are the (org, id) pairs of tombstoned deletes that
+	// did not finish (a crash); the orchestrator finishes them at startup.
+	DeletingServices(ctx context.Context) ([][2]string, error)
+	DeletingProjects(ctx context.Context) ([][2]string, error)
+}
+
+// DeploymentCursor is a position in a deployment list: the last deployment of the previous
+// page. A zero cursor starts at the newest deployment.
+type DeploymentCursor struct {
+	At time.Time
+	ID string
+}
+
+// DeploymentFilter narrows DeploymentPage. Empty fields match everything; Limit <= 0 means 50.
+type DeploymentFilter struct {
+	EnvironmentID string
+	Statuses      []core.DeployStatus
+	Before        DeploymentCursor
+	Limit         int
+}
+
+// DeployLogRetention is the build log and deploy event retention rule, per (service,
+// environment): a deployment keeps its logs while it is among the Keep newest deployments and
+// was created at or after Since. Deployments that are not terminal, and live ones, always
+// keep theirs. Batch bounds the deployments pruned per transaction (<= 0 means 100).
+type DeployLogRetention struct {
+	Keep  int
+	Since time.Time
+	Batch int
+}
+
+// DeployScope is one service in one environment of an org.
+type DeployScope struct {
+	OrgID         string
+	ServiceID     string
+	EnvironmentID string
+}
+
+// ErrDeliveryInProgress: a webhook delivery with the same id or body is still being processed.
+// It wraps core.ErrConflict.
+var ErrDeliveryInProgress = fmt.Errorf("the webhook delivery is still being processed: %w", core.ErrConflict)
+
+// PreviewLink ties a preview environment to its pull request on GitHub (P1).
+type PreviewLink struct {
+	OrgID          string `json:"org_id"`
+	EnvironmentID  string `json:"environment_id"`
+	InstallationID int64  `json:"installation_id"`
+	RepoID         int64  `json:"repo_id"`        // base repository
+	RepoFullName   string `json:"repo_full_name"` // owner/name of the base repository
+	HeadRepoID     int64  `json:"head_repo_id"`
+	CommentID      int64  `json:"comment_id"` // the PR comment Berth keeps updated; 0 before the first
+}
+
+// AuditCursor is a position in the audit log: the last entry of the previous page. With ID
+// empty it means "strictly before At" (the pre-cursor `before=` time parameter).
+type AuditCursor struct {
+	At time.Time
+	ID string
+}
+
+type MetricPoint struct {
+	OrgID      string    `json:"org_id"`
+	InstanceID string    `json:"instance_id"`
+	NodeID     string    `json:"node_id"`
+	At         time.Time `json:"at"`
+	CPUMilli   int       `json:"cpu_milli"`
+	MemoryMB   int       `json:"memory_mb"`
+	NetRxBytes int64     `json:"net_rx_bytes"`
+	NetTxBytes int64     `json:"net_tx_bytes"`
+}
+
+// OrgUpdate names the org fields to change; nil fields keep their stored value.
+type OrgUpdate struct {
+	Name               *string
+	MaxServices        *int
+	MaxMemoryMB        *int
+	MaxCPUMilli        *int
+	MaxPreviews        *int
+	TerminalForMembers *bool
+}
+
+// OrgStore is every tenant query, already constrained to one org. IDs from other orgs yield
+// core.ErrNotFound.
+type OrgStore interface {
+	OrgID() string
+	Get(ctx context.Context) (*core.Org, error)
+	// UpdateQuotas writes the org's name, quotas and settings (terminal_for_members).
+	UpdateQuotas(ctx context.Context, o *core.Org) error
+	// UpdateOrg writes only the fields set in u, so concurrent updates of different fields
+	// do not undo each other (a read-modify-write of the whole row would).
+	UpdateOrg(ctx context.Context, u OrgUpdate) error
+
+	Members(ctx context.Context) ([]core.Membership, []core.User, error)
+	AddMember(ctx context.Context, userID string, role core.Role) error
+	SetMemberRole(ctx context.Context, userID string, role core.Role) error
+	RemoveMember(ctx context.Context, userID string) error
+
+	// CreateProject also creates its production environment.
+	CreateProject(ctx context.Context, p *core.Project) (*core.Environment, error)
+	Project(ctx context.Context, id string) (*core.Project, error)
+	Projects(ctx context.Context) ([]core.Project, error)
+	UpdateProject(ctx context.Context, p *core.Project) error
+	DeleteProject(ctx context.Context, id string) error
+	// MarkProjectDeleting tombstones the project and every service in it (idempotent): no
+	// service, environment or deployment is created in it any more.
+	MarkProjectDeleting(ctx context.Context, id string) error
+
+	CreateEnvironment(ctx context.Context, e *core.Environment) error
+	Environment(ctx context.Context, id string) (*core.Environment, error)
+	Environments(ctx context.Context, projectID string) ([]core.Environment, error)
+	// EnvironmentForPR finds the preview of pull request pr of GitHub repository repoID (0:
+	// previews not tied to a repository).
+	EnvironmentForPR(ctx context.Context, projectID string, repoID int64, pr int) (*core.Environment, error)
+	UpdateEnvironment(ctx context.Context, e *core.Environment) error
+	// UpdateEnvironmentIf writes e like UpdateEnvironment, but only while the stored status and
+	// head_sha are still status and head (CAS; core.ErrConflict otherwise), so a webhook that
+	// read the row never undoes a concurrent close or push.
+	UpdateEnvironmentIf(ctx context.Context, e *core.Environment, status core.EnvStatus, head string) error
+	// UpdateEnvironmentLastActive moves last_active forward to at (never back) and writes
+	// nothing else, so traffic accounting never undoes a concurrent status change.
+	UpdateEnvironmentLastActive(ctx context.Context, id string, at time.Time) error
+	// UpdateEnvironmentStatus moves the status from `from` to `to` (CAS; core.ErrConflict when
+	// the stored status differs). ifHead, when set, must also be the stored head_sha (an
+	// approval never releases a commit pushed after it was reviewed). A non-zero lastActive is
+	// written too; nothing else is.
+	UpdateEnvironmentStatus(ctx context.Context, id string, from, to core.EnvStatus, ifHead string, lastActive time.Time) error
+
+	CreateService(ctx context.Context, s *core.Service) error
+	Service(ctx context.Context, id string) (*core.Service, error)
+	Services(ctx context.Context, projectID string) ([]core.Service, error)
+	UpdateService(ctx context.Context, s *core.Service) error
+	DeleteService(ctx context.Context, id string) error
+	// MarkServiceDeleting tombstones the service (idempotent): CreateDeployment refuses it
+	// (core.ErrNotFound) from then on.
+	MarkServiceDeleting(ctx context.Context, id string) error
+	CountServices(ctx context.Context) (int, error)
+
+	// SetVariable inserts or replaces by (environment, service, key).
+	SetVariable(ctx context.Context, v *core.Variable) error
+	Variables(ctx context.Context, environmentID string) ([]core.Variable, error)
+	DeleteVariable(ctx context.Context, id string) error
+
+	CreateDomain(ctx context.Context, d *core.Domain) error
+	Domains(ctx context.Context, serviceID, environmentID string) ([]core.Domain, error)
+	UpdateDomain(ctx context.Context, d *core.Domain) error
+	DeleteDomain(ctx context.Context, id string) error
+
+	CreateDeployment(ctx context.Context, d *core.Deployment) error
+	Deployment(ctx context.Context, id string) (*core.Deployment, error)
+	Deployments(ctx context.Context, serviceID, environmentID string, limit int) ([]core.Deployment, error)
+	// UpdateDeploymentStatus moves status only if the current status is `from` (CAS).
+	UpdateDeploymentStatus(ctx context.Context, id string, from, to core.DeployStatus, errMsg string, at time.Time) error
+	SetDeploymentImage(ctx context.Context, id, image, commitSHA, commitMsg string) error
+	LiveDeployment(ctx context.Context, serviceID, environmentID string) (*core.Deployment, error)
+	AddDeployEvent(ctx context.Context, e *core.DeployEvent) error
+	DeployEvents(ctx context.Context, deploymentID string) ([]core.DeployEvent, error)
+	// AppendBuildLog and AddDeployEvent write nothing (and no error) once the deployment's logs
+	// were pruned, so a late drain message cannot leave a stub timeline behind.
+	AppendBuildLog(ctx context.Context, deploymentID string, chunk []byte) error // capped at 1 MB
+	BuildLog(ctx context.Context, deploymentID string) ([]byte, error)
+	// DeploymentPage lists a service's deployments newest first (created_at, then insertion
+	// order), strictly after f.Before in that order, filtered by f.
+	DeploymentPage(ctx context.Context, serviceID string, f DeploymentFilter) ([]core.Deployment, error)
+	// PruneDeployLogs deletes the build logs and deploy events of the service's deployments in
+	// one environment that r no longer keeps, and marks them LogsPruned. Deployment rows stay.
+	// It returns how many deployments it pruned.
+	PruneDeployLogs(ctx context.Context, serviceID, environmentID string, r DeployLogRetention) (int, error)
+
+	CreateInstance(ctx context.Context, i *core.Instance) error
+	// UpdateInstance writes the whole row. Code that holds a copy which may be stale (anything
+	// running next to a deployment or an agent reconnect) uses the field-level writes below.
+	UpdateInstance(ctx context.Context, i *core.Instance) error
+	// UpdateInstanceAddr writes only the container id and backend address (a started
+	// container, or a reconnected agent that republished a port). containerID "" keeps the
+	// stored one.
+	UpdateInstanceAddr(ctx context.Context, id, containerID, backendAddr string) error
+	// UpdateInstanceRouting writes only state and weight, while the stored state is still
+	// `from` (CAS; core.ErrConflict otherwise). from "" writes whatever the stored state is.
+	UpdateInstanceRouting(ctx context.Context, id string, from, to core.InstanceState, weight int) error
+	// UpdateInstanceIfState writes i only while the stored state is still `from` (CAS);
+	// core.ErrConflict otherwise. Reverts use it so they never undo a concurrent stop.
+	UpdateInstanceIfState(ctx context.Context, i *core.Instance, from core.InstanceState) error
+	// Instance loads one instance of the org, any state.
+	Instance(ctx context.Context, id string) (*core.Instance, error)
+	Instances(ctx context.Context, deploymentID string) ([]core.Instance, error)
+	ServiceInstances(ctx context.Context, serviceID, environmentID string) ([]core.Instance, error)
+	// VolumeNode is the node recorded as holding the service's volumes in the environment
+	// ("" when none is recorded). Volumes are node-local, so it pins every later copy.
+	VolumeNode(ctx context.Context, serviceID, environmentID string) (string, error)
+	// SetVolumeNode records (replaces) that node; "" forgets it.
+	SetVolumeNode(ctx context.Context, serviceID, environmentID, nodeID string) error
+
+	Metrics(ctx context.Context, instanceIDs []string, since time.Time) ([]MetricPoint, error)
+
+	Audit(ctx context.Context, e *core.AuditEntry) error
+	// AuditLog lists newest first (ties on At in reverse insertion order), strictly after the
+	// cursor in that order; a zero cursor starts at the newest entry.
+	AuditLog(ctx context.Context, limit int, before AuditCursor) ([]core.AuditEntry, error)
+
+	AddInstallation(ctx context.Context, inst *core.GitHubInstallation) error
+	Installations(ctx context.Context) ([]core.GitHubInstallation, error)
+	// ServicesByRepo finds services connected to a GitHub repo (webhook fan-out, P1).
+	ServicesByRepo(ctx context.Context, githubRepoID int64) ([]core.Service, error)
+
+	// P2: backups, database links, notifications (data.go).
+	DataStore
+	// Project config documents, versions and tokens (config.go).
+	ConfigStore
+	// P1 GitHub + previews.
+	DeleteInstallation(ctx context.Context, installationID int64) error
+	// PreviewCopyKeys are the production variable keys copied into each new preview
+	// environment of the project (rule 7: nothing else is copied).
+	PreviewCopyKeys(ctx context.Context, projectID string) ([]string, error)
+	SetPreviewCopyKeys(ctx context.Context, projectID string, keys []string) error
+	PreviewLink(ctx context.Context, environmentID string) (*PreviewLink, error)
+	// SetPreviewLink inserts or replaces the link of a preview environment of this org.
+	SetPreviewLink(ctx context.Context, l *PreviewLink) error
+	// PushHead is the latest processed push to a branch of a GitHub repository (core.ErrNotFound
+	// before the first).
+	PushHead(ctx context.Context, repoID int64, branch string) (*PushHead, error)
+	// SetPushHead records a processed push. It never moves the head back to an older push.
+	SetPushHead(ctx context.Context, h *PushHead) error
+
+	// Share links of protected environments (preview protection). CreateShareLink checks
+	// that the environment belongs to this org.
+	CreateShareLink(ctx context.Context, l *core.ShareLink) error
+	ShareLink(ctx context.Context, id string) (*core.ShareLink, error)
+	// ShareLinks lists an environment's links, newest first, without those that expired or were
+	// revoked before since.
+	ShareLinks(ctx context.Context, environmentID string, since time.Time) ([]core.ShareLink, error)
+	// RevokeShareLink sets revoked_at once; revoking a revoked link changes nothing.
+	RevokeShareLink(ctx context.Context, id string, at time.Time) error
+}
+
+// PushHead is the latest push webhook processed for a branch (P1).
+type PushHead struct {
+	OrgID    string    `json:"org_id"`
+	RepoID   int64     `json:"repo_id"`
+	Branch   string    `json:"branch"`
+	SHA      string    `json:"sha"`
+	PushedAt time.Time `json:"pushed_at"`
+}

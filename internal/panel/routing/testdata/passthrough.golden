@@ -1,0 +1,63 @@
+http:
+  routers:
+    berth-acme:
+      entryPoints:
+        - web
+      rule: PathPrefix(`/.well-known/acme-challenge/`)
+      priority: 1073741824
+      service: berth-panel
+    berth-http-redirect:
+      entryPoints:
+        - web
+      rule: PathPrefix(`/`)
+      priority: 1
+      middlewares:
+        - berth-redirect-https
+      service: noop@internal
+    berth-panel:
+      entryPoints:
+        - websecure
+      rule: Host(`panel.example.com`)
+      priority: 1073741824
+      service: berth-panel
+      tls: {}
+  middlewares:
+    berth-redirect-https:
+      redirectScheme:
+        scheme: https
+        permanent: true
+  services:
+    berth-panel:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:7000
+        passHostHeader: true
+tcp:
+  routers:
+    berth-derp:
+      entryPoints:
+        - websecure
+      rule: HostSNI(`derp.example.com`)
+      service: berth-derp
+      tls:
+        passthrough: true
+    berth-headscale:
+      entryPoints:
+        - websecure
+      rule: HostSNI(`mesh.example.com`)
+      service: berth-headscale
+      tls:
+        passthrough: true
+  services:
+    berth-derp:
+      loadBalancer:
+        servers:
+          - address: 127.0.0.1:8085
+    berth-headscale:
+      loadBalancer:
+        servers:
+          - address: 127.0.0.1:8085
+tls:
+  certificates:
+    - certFile: ${BERTH_CERT_DIR}/crt_panel.crt
+      keyFile: ${BERTH_CERT_DIR}/crt_panel.key

@@ -1,0 +1,399 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/scheduler"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+var errOffline = errors.New("node is not connected")
+
+type sent struct {
+	node string
+	msg  *agentpb.PanelMessage
+}
+
+// fakeAgents simulates agents: every command succeeds unless hook says otherwise.
+type fakeAgents struct {
+	t *testing.T
+
+	mu      sync.Mutex
+	log     []sent
+	port    int
+	subs    map[string][]chan *agentpb.LogChunk
+	running map[string]bool // container id -> running
+	offline map[string]bool
+	// hook may answer a command itself (handled=true).
+	hook func(node string, m *agentpb.PanelMessage) (res *agentpb.CommandResult, err error, handled bool)
+	// onRoutes observes the store at each ApplyRoutes.
+	onRoutes func()
+	// unconfirmed makes ApplyRoutes answer like an agent whose Traefik did not catch up.
+	unconfirmed bool
+}
+
+func newFakeAgents(t *testing.T) *fakeAgents {
+	return &fakeAgents{t: t, port: 32000, subs: map[string][]chan *agentpb.LogChunk{}, running: map[string]bool{}, offline: map[string]bool{}}
+}
+
+func (f *fakeAgents) setHook(h func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool)) {
+	f.mu.Lock()
+	f.hook = h
+	f.mu.Unlock()
+}
+
+func (f *fakeAgents) setOnRoutes(h func()) {
+	f.mu.Lock()
+	f.onRoutes = h
+	f.mu.Unlock()
+}
+
+func (f *fakeAgents) Subscribe(id string) (<-chan *agentpb.LogChunk, func()) {
+	ch := make(chan *agentpb.LogChunk, 100)
+	f.mu.Lock()
+	f.subs[id] = append(f.subs[id], ch)
+	f.mu.Unlock()
+	return ch, func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		list := f.subs[id]
+		for i, c := range list {
+			if c == ch {
+				f.subs[id] = append(list[:i], list[i+1:]...)
+			}
+		}
+	}
+}
+
+func (f *fakeAgents) emit(id string, c *agentpb.LogChunk) {
+	c.StreamId = id
+	f.mu.Lock()
+	subs := append([]chan *agentpb.LogChunk(nil), f.subs[id]...)
+	f.mu.Unlock()
+	for _, s := range subs {
+		s <- c
+	}
+}
+
+func okRes(m *agentpb.PanelMessage) *agentpb.CommandResult {
+	return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true}
+}
+
+func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	if m.RequestId == "" {
+		m.RequestId = newID("req_")
+	}
+	f.mu.Lock()
+	f.log = append(f.log, sent{node, m})
+	off := f.offline[node]
+	hook := f.hook
+	f.mu.Unlock()
+	if off {
+		return nil, fmt.Errorf("node %s: %w", node, errOffline)
+	}
+	if hook != nil {
+		if res, err, ok := hook(node, m); ok {
+			return res, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	res := okRes(m)
+	switch c := m.Cmd.(type) {
+	case *agentpb.PanelMessage_Run:
+		f.mu.Lock()
+		f.port++
+		port := f.port
+		id := "ctr-" + c.Run.InstanceId
+		f.running[id] = true
+		f.mu.Unlock()
+		var ext []int32
+		for _, p := range c.Run.GetExternalPorts() {
+			ext = append(ext, p.GetHostPort())
+		}
+		res.Result = &agentpb.CommandResult_Run{Run: &agentpb.RunContainerResult{ContainerId: id, BackendAddr: fmt.Sprintf("127.0.0.1:%d", port), ExternalHostPorts: ext}}
+	case *agentpb.PanelMessage_Health:
+		res.Result = &agentpb.CommandResult_Health{Health: &agentpb.HealthResult{Healthy: true}}
+	case *agentpb.PanelMessage_Stop:
+		f.mu.Lock()
+		f.running[c.Stop.ContainerId] = false
+		f.mu.Unlock()
+	case *agentpb.PanelMessage_Remove:
+		f.mu.Lock()
+		if id := c.Remove.GetInstanceId(); id != "" {
+			f.running["ctr-"+id] = false
+		}
+		if id := c.Remove.GetContainerId(); id != "" {
+			f.running[id] = false
+		}
+		f.mu.Unlock()
+	case *agentpb.PanelMessage_Build:
+		f.emit(m.RequestId, &agentpb.LogChunk{Kind: agentpb.LogKind_LOG_KIND_BUILD, Data: []byte("step 1/2\n")})
+		f.emit(m.RequestId, &agentpb.LogChunk{Kind: agentpb.LogKind_LOG_KIND_BUILD, Data: []byte("step 2/2\n"), Eof: true})
+		res.Result = &agentpb.CommandResult_Build{Build: &agentpb.BuildResult{Image: c.Build.Image, CommitSha: "0123456789abcdef", CommitMessage: "fix", Builder: "dockerfile"}}
+	case *agentpb.PanelMessage_Routes:
+		f.mu.Lock()
+		conf := !f.unconfirmed
+		onRoutes := f.onRoutes
+		f.mu.Unlock()
+		if onRoutes != nil {
+			onRoutes()
+		}
+		if !conf {
+			res.Error = "Traefik did not show the services within 15s"
+		}
+		res.Result = &agentpb.CommandResult_Routes{Routes: &agentpb.ApplyRoutesResult{Version: c.Routes.Version, Confirmed: conf}}
+	case *agentpb.PanelMessage_Logs:
+		go func() {
+			f.emit(m.RequestId, &agentpb.LogChunk{InstanceId: c.Logs.InstanceId, Data: []byte("hello\nwor")})
+			f.emit(m.RequestId, &agentpb.LogChunk{InstanceId: c.Logs.InstanceId, Data: []byte("ld\n"), Stderr: false})
+			f.emit(m.RequestId, &agentpb.LogChunk{InstanceId: c.Logs.InstanceId, Data: []byte("oops\n"), Stderr: true, Eof: true})
+		}()
+	}
+	return res, nil
+}
+
+// cmds returns sent commands of one kind, e.g. "run".
+func (f *fakeAgents) cmds(kind string) []sent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []sent
+	for _, s := range f.log {
+		if cmdKind(s.msg) == kind {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (f *fakeAgents) kinds() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, s := range f.log {
+		out = append(out, cmdKind(s.msg))
+	}
+	return out
+}
+
+func (f *fakeAgents) reset() {
+	f.mu.Lock()
+	f.log = nil
+	f.mu.Unlock()
+}
+
+func cmdKind(m *agentpb.PanelMessage) string {
+	switch m.Cmd.(type) {
+	case *agentpb.PanelMessage_Run:
+		return "run"
+	case *agentpb.PanelMessage_Stop:
+		return "stop"
+	case *agentpb.PanelMessage_Remove:
+		return "remove"
+	case *agentpb.PanelMessage_Pull:
+		return "pull"
+	case *agentpb.PanelMessage_Build:
+		return "build"
+	case *agentpb.PanelMessage_Health:
+		return "health"
+	case *agentpb.PanelMessage_Routes:
+		return "routes"
+	case *agentpb.PanelMessage_Logs:
+		return "logs"
+	case *agentpb.PanelMessage_StopStream:
+		return "stopstream"
+	case *agentpb.PanelMessage_Network:
+		return "network"
+	case *agentpb.PanelMessage_RemoveVolumes:
+		return "removevolumes"
+	case *agentpb.PanelMessage_RemoveNetwork:
+		return "removenetwork"
+	}
+	return "other"
+}
+
+type fakeSecrets struct{}
+
+const secretValue = "hunter2-very-secret"
+const buildSecret = "npm-build-secret-42"
+
+func (fakeSecrets) Resolve(ctx context.Context, os store.OrgStore, env, svc string) (map[string]string, []string, error) {
+	return map[string]string{"DB_PASSWORD": secretValue, "PORT": "1"}, []string{secretValue}, nil
+}
+func (fakeSecrets) ResolveBuild(ctx context.Context, os store.OrgStore, env, svc string) (map[string]string, []string, error) {
+	return map[string]string{"NPM_TOKEN": buildSecret}, []string{buildSecret}, nil
+}
+func (fakeSecrets) OpenCertKey(id string, c, n []byte) ([]byte, error)      { return c, nil }
+func (fakeSecrets) SealCertKey(id string, p []byte) ([]byte, []byte, error) { return p, nil, nil }
+
+type tenv struct {
+	t       *testing.T
+	st      store.Store
+	secrets SecretResolver
+	agents  *fakeAgents
+	o       *Orchestrator
+	cancel  context.CancelFunc
+	done    chan struct{}
+	reg     ImageRegistry // P1 multi-node tests set it, then restart
+	org     string
+	proj    string
+	env     string
+	dir     string
+	hooks   Hooks
+	tokens  GitTokenSource // nil: StaticGitToken("ghp_tokenvalue123")
+}
+
+type envOpt func(*Config)
+
+func newTestEnv(t *testing.T, nodes int, opts ...envOpt) *tenv {
+	t.Helper()
+	st := memstore.New()
+	ctx := context.Background()
+	for i := 1; i <= nodes; i++ {
+		_ = st.System().UpsertNode(ctx, &core.Node{ID: fmt.Sprintf("node%d", i), Status: core.NodeOnline, Worker: true, Ingress: i == 1, MemoryMB: 8000, Runsc: i == 1})
+	}
+	_ = st.System().CreateOrg(ctx, &core.Org{ID: "org1"}, "usr1", nil)
+	env, _ := st.Org("org1").CreateProject(ctx, &core.Project{ID: "prj1"})
+	e := &tenv{t: t, st: st, secrets: fakeSecrets{}, agents: newFakeAgents(t), org: "org1", proj: "prj1", env: env.ID, dir: t.TempDir()}
+	e.start(opts...)
+	return e
+}
+
+func (e *tenv) start(opts ...envOpt) {
+	sched := scheduler.New(e.st.System(), nil)
+	router := routing.NewRefresher(e.st, e.agents, sched, e.secrets, routing.Options{}, nil)
+	cfg := Config{
+		DataDir: e.dir, PollInterval: 20 * time.Millisecond, CancelPoll: 10 * time.Millisecond, RouteRetry: 10 * time.Millisecond,
+		Sleep: func(ctx context.Context, d time.Duration) error { return ctx.Err() },
+	}
+	for _, f := range opts {
+		f(&cfg)
+	}
+	var tokens GitTokenSource = StaticGitToken("ghp_tokenvalue123")
+	if e.tokens != nil {
+		tokens = e.tokens
+	}
+	o, err := New(cfg, Deps{Store: e.st, Agents: e.agents, Placer: sched, Router: router, Secrets: e.secrets, Hooks: e.hooks, GitTokens: tokens, Registry: e.reg})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.o, e.cancel, e.done = o, cancel, make(chan struct{})
+	go func() { _ = o.Run(ctx); close(e.done) }()
+	e.t.Cleanup(e.stop)
+}
+
+func (e *tenv) stop() {
+	if e.cancel != nil {
+		e.cancel()
+		<-e.done
+		e.cancel = nil
+	}
+}
+
+func (e *tenv) service(id string, mut func(*core.Service)) *core.Service {
+	s := &core.Service{ID: id, ProjectID: e.proj, Slug: strings.TrimPrefix(id, "svc_"), Port: 8080, Public: true,
+		Source: core.Source{Type: core.SourceImage, Image: "nginx:1.27"}}
+	if mut != nil {
+		mut(s)
+	}
+	if err := e.st.Org(e.org).CreateService(context.Background(), s); err != nil {
+		e.t.Fatal(err)
+	}
+	_ = e.st.Org(e.org).CreateDomain(context.Background(), &core.Domain{ID: "dom_" + id, ServiceID: id, EnvironmentID: e.env, Hostname: s.Slug + ".example.org"})
+	return s
+}
+
+var depSeq int
+
+func (e *tenv) queue(svcID string, mut func(*core.Deployment)) *core.Deployment {
+	depSeq++
+	d := &core.Deployment{ID: fmt.Sprintf("dep_%03d", depSeq), ProjectID: e.proj, ServiceID: svcID, EnvironmentID: e.env,
+		Status: core.DeployQueued, Trigger: "manual", CreatedAt: time.Now().Add(time.Duration(depSeq) * time.Millisecond)}
+	if mut != nil {
+		mut(d)
+	}
+	if err := e.st.Org(e.org).CreateDeployment(context.Background(), d); err != nil {
+		e.t.Fatal(err)
+	}
+	e.o.Kick()
+	return d
+}
+
+func (e *tenv) dep(id string) *core.Deployment {
+	d, err := e.st.Org(e.org).Deployment(context.Background(), id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return d
+}
+
+func (e *tenv) wait(id string, want core.DeployStatus) *core.Deployment {
+	e.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		d := e.dep(id)
+		if d.Status == want {
+			return d
+		}
+		if d.Status.Terminal() && d.Status != want {
+			e.t.Fatalf("deployment %s ended %s (%s), want %s; events:\n%s", id, d.Status, d.Error, want, e.events(id))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	e.t.Fatalf("deployment %s stuck in %s, want %s; events:\n%s", id, e.dep(id).Status, want, e.events(id))
+	return nil
+}
+
+// settle waits until no drain is running.
+func (e *tenv) settle() {
+	// A worker starts its drain after marking the deployment live; wait for workers first so
+	// bg.Add never races bg.Wait.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		e.o.mu.Lock()
+		n := len(e.o.active)
+		e.o.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	e.o.bg.Wait()
+}
+
+func (e *tenv) events(id string) string {
+	evs, _ := e.st.Org(e.org).DeployEvents(context.Background(), id)
+	var b strings.Builder
+	for _, ev := range evs {
+		fmt.Fprintf(&b, "  [%s] %s\n", ev.Status, ev.Message)
+	}
+	return b.String()
+}
+
+func (e *tenv) instances(depID string) []core.Instance {
+	is, _ := e.st.Org(e.org).Instances(context.Background(), depID)
+	return is
+}
+
+func (e *tenv) routed(svcID string) map[string]int {
+	is, _ := e.st.Org(e.org).ServiceInstances(context.Background(), svcID, e.env)
+	out := map[string]int{}
+	for _, i := range is {
+		if i.State == core.InstanceHealthy && i.Weight > 0 {
+			out[i.DeploymentID] += 1
+		}
+	}
+	return out
+}

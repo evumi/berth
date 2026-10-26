@@ -1,0 +1,557 @@
+// Package build turns a git source into an image on the node: it clones with internal/gitsrc,
+// builds with a per-org buildkitd (Dockerfile frontend, or the Railpack frontend when there is
+// no Dockerfile), and loads the result into the local Docker image store or pushes it.
+package build
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/docker/cli/cli/config/types"
+	bkclient "github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/exporter/containerimage/exptypes"
+	gateway "github.com/moby/buildkit/frontend/gateway/client"
+	"github.com/moby/buildkit/session"
+	"github.com/moby/buildkit/session/auth/authprovider"
+	"github.com/moby/buildkit/session/secrets/secretsprovider"
+	"github.com/moby/buildkit/util/progress/progressui"
+	"github.com/moby/moby/api/types/jsonstream"
+	"github.com/moby/moby/client"
+	"github.com/tonistiigi/fsutil"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/gitsrc"
+)
+
+// Config configures a Builder. The zero value is usable.
+type Config struct {
+	// Docker is the local daemon. Nil: from the environment (DOCKER_HOST etc.).
+	Docker *client.Client
+	// Logger for agent-side diagnostics (never build output). Nil: slog.Default().
+	Logger *slog.Logger
+
+	// Mode for buildkitd. Empty: ModeAuto.
+	Mode Mode
+	// Images; empty: the pinned defaults.
+	BuildkitImage         string
+	BuildkitRootlessImage string
+	RailpackFrontend      string
+	// NamePrefix of buildkitd containers, volumes and networks. Empty: "berth-buildkit-".
+	NamePrefix string
+	// Labels added to every buildkitd container, volume and network (tests use this).
+	Labels map[string]string
+	// buildkitd resource limits. 0: DefaultBuildkitLimits; negative: unlimited.
+	BuildkitMemoryBytes int64
+	BuildkitNanoCPUs    int64
+	BuildkitPidsLimit   int64
+
+	// NetworkHook runs after a buildkitd network is created or found, before the daemon starts:
+	// the agent refreshes the east-west isolation rules there. Errors are logged.
+	NetworkHook func(ctx context.Context) error
+
+	// IdleTimeout after which an unused buildkitd is stopped. Default 15m.
+	IdleTimeout time.Duration
+	// StartTimeout for buildkitd to answer after start. Default 60s.
+	StartTimeout time.Duration
+
+	// Git source limits; defaults from gitsrc.
+	CloneTimeout time.Duration
+	MaxRepoBytes int64
+	// AllowPrivateGit lets clones reach private, CGNAT/mesh and ULA addresses (gitsrc).
+	AllowPrivateGit bool
+	// DialDeny is refused for clones even with AllowPrivateGit (the agent's deny list of other
+	// tenants' containers).
+	DialDeny func() ([]netguard.Rule, error)
+	// AllowLocalGit permits file:// repo URLs. Tests only.
+	AllowLocalGit bool
+	// TempDir is the parent for checkouts and plan files. Empty: os.TempDir().
+	TempDir string
+
+	// NewRedactor builds the redactor for one build from the values to hide. Nil: NewRedactor.
+	// internal/agent/redact can be plugged in here.
+	NewRedactor func(values []string) Redactor
+}
+
+// DefaultBuildkitLimits are the per-daemon limits when Config leaves them 0: memory
+// min(4 GiB, half the host), min(2, half the host's) CPUs (at least one), 4096 pids. Without
+// them one build can fork-bomb or starve the node it shares with user containers.
+func DefaultBuildkitLimits() (memBytes, nanoCPUs, pids int64) {
+	memBytes = 4 << 30
+	if total := hostMemBytes(); total > 0 && total/2 < memBytes {
+		memBytes = total / 2
+	}
+	cpus := int64(runtime.NumCPU()) * 1e9 / 2
+	cpus = min(max(cpus, 1e9), 2e9)
+	return memBytes, cpus, 4096
+}
+
+// hostMemBytes reads MemTotal from /proc/meminfo; 0 when unknown.
+func hostMemBytes() int64 {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && f[0] == "MemTotal:" {
+			kb, err := strconv.ParseInt(f[1], 10, 64)
+			if err != nil {
+				return 0
+			}
+			return kb << 10
+		}
+	}
+	return 0
+}
+
+// SetNetworkHook sets Config.NetworkHook after New (the agent creates its isolation manager
+// after the builder).
+func (b *Builder) SetNetworkHook(fn func(ctx context.Context) error) {
+	b.daemons.mu.Lock()
+	b.cfg.NetworkHook = fn
+	b.daemons.mu.Unlock()
+}
+
+// Builder runs builds. It is safe for concurrent use.
+type Builder struct {
+	cfg     Config
+	docker  *client.Client
+	ownsCli bool
+	log     *slog.Logger
+	daemons *daemons
+}
+
+// New validates cfg, applies defaults and starts the idle reaper.
+func New(cfg Config) (*Builder, error) {
+	if cfg.Mode == "" {
+		cfg.Mode = ModeAuto
+	}
+	switch cfg.Mode {
+	case ModeAuto, ModeRootless, ModeStandard:
+	default:
+		return nil, fmt.Errorf("build: unknown buildkit mode %q", cfg.Mode)
+	}
+	if cfg.BuildkitImage == "" {
+		cfg.BuildkitImage = DefaultBuildkitImage
+	}
+	if cfg.BuildkitRootlessImage == "" {
+		cfg.BuildkitRootlessImage = DefaultBuildkitRootlessImage
+	}
+	if cfg.RailpackFrontend == "" {
+		cfg.RailpackFrontend = DefaultRailpackFrontend
+	}
+	if cfg.NamePrefix == "" {
+		cfg.NamePrefix = "berth-buildkit-"
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 15 * time.Minute
+	}
+	if cfg.StartTimeout <= 0 {
+		cfg.StartTimeout = 60 * time.Second
+	}
+	if cfg.NewRedactor == nil {
+		cfg.NewRedactor = NewRedactor
+	}
+	mem, cpus, pids := DefaultBuildkitLimits()
+	if cfg.BuildkitMemoryBytes == 0 {
+		cfg.BuildkitMemoryBytes = mem
+	}
+	if cfg.BuildkitNanoCPUs == 0 {
+		cfg.BuildkitNanoCPUs = cpus
+	}
+	if cfg.BuildkitPidsLimit == 0 {
+		cfg.BuildkitPidsLimit = pids
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	b := &Builder{cfg: cfg, docker: cfg.Docker, log: cfg.Logger}
+	if b.docker == nil {
+		c, err := client.New(client.FromEnv)
+		if err != nil {
+			return nil, fmt.Errorf("build: docker client: %w", err)
+		}
+		b.docker, b.ownsCli = c, true
+	}
+	b.daemons = newDaemons(b.docker, &b.cfg, b.log)
+	b.daemons.startReaper()
+	return b, nil
+}
+
+// Close stops the idle reaper. Running buildkitd containers are left to the next agent process.
+func (b *Builder) Close() error {
+	b.daemons.close()
+	if b.ownsCli {
+		return b.docker.Close()
+	}
+	return nil
+}
+
+// ReapIdle stops idle buildkitd containers now instead of waiting for the next tick.
+func (b *Builder) ReapIdle(ctx context.Context) { b.daemons.reap(ctx) }
+
+var idRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+// Build clones req.repo_url at req.ref, builds it in the org's buildkitd and produces req.image.
+// Build output goes to log, line-buffered and redacted. The returned error is redacted too.
+func (b *Builder) Build(ctx context.Context, req *agentpb.Build, log func(chunk []byte)) (*agentpb.BuildResult, error) {
+	var hide []string
+	if req != nil {
+		hide = append(hide, req.GetRedact()...)
+		hide = append(hide, req.GetGitToken())
+		for _, v := range req.GetBuildSecrets() {
+			hide = append(hide, v)
+		}
+		if p := req.GetPush(); p != nil {
+			hide = append(hide, p.GetPassword())
+		}
+	}
+	red := b.cfg.NewRedactor(hide)
+	out := newLineWriter(red, log)
+	defer out.Flush()
+
+	res, err := b.build(ctx, req, out)
+	if err != nil {
+		msg := string(red.Redact([]byte(gitsrc.Scrub(err.Error(), req.GetGitToken()))))
+		out.Line("error: " + msg)
+		return nil, &buildError{msg: msg, cause: err}
+	}
+	return res, nil
+}
+
+func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter) (*agentpb.BuildResult, error) {
+	if req == nil {
+		return nil, errors.New("build: nil request")
+	}
+	if !idRe.MatchString(req.GetOrgId()) {
+		return nil, errors.New("build: invalid org id")
+	}
+	if !idRe.MatchString(req.GetProjectId()) {
+		return nil, errors.New("build: invalid project id")
+	}
+	if req.GetImage() == "" || strings.ContainsAny(req.GetImage(), " \t\r\n,=") {
+		return nil, errors.New("build: invalid image name")
+	}
+	for k := range req.GetBuildSecrets() {
+		if !envKeyRe.MatchString(k) {
+			return nil, fmt.Errorf("build: invalid build secret name %q", k)
+		}
+	}
+	for k := range req.GetBuildEnv() {
+		if !envKeyRe.MatchString(k) {
+			return nil, fmt.Errorf("build: invalid build env name %q", k)
+		}
+		if _, dup := req.GetBuildSecrets()[k]; dup {
+			return nil, fmt.Errorf("build: %q is both a build secret and build env", k)
+		}
+	}
+
+	out.Line(fmt.Sprintf("==> cloning %s (ref %q)", req.GetRepoUrl(), req.GetRef()))
+	var dial *netguard.Policy
+	if b.cfg.DialDeny != nil {
+		dial = &netguard.Policy{AllowPrivate: b.cfg.AllowPrivateGit, Deny: b.cfg.DialDeny}
+	}
+	co, err := gitsrc.Clone(ctx, gitsrc.Options{
+		Dial:         dial,
+		URL:          req.GetRepoUrl(),
+		Ref:          req.GetRef(),
+		Token:        req.GetGitToken(),
+		Subdir:       req.GetSubdir(),
+		AllowLocal:   b.cfg.AllowLocalGit,
+		AllowPrivate: b.cfg.AllowPrivateGit,
+		MaxBytes:     b.cfg.MaxRepoBytes,
+		Timeout:      b.cfg.CloneTimeout,
+		TempDir:      b.cfg.TempDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer co.Close()
+	out.Line(fmt.Sprintf("==> commit %s %s", co.CommitSHA, co.CommitMessage))
+
+	sel, err := selectBuilder(co.Root, co.Dir, req.GetDockerfilePath())
+	if err != nil {
+		return nil, err
+	}
+	out.Line("==> builder: " + sel.Kind)
+
+	solve := bkclient.SolveOpt{
+		LocalMounts:         map[string]fsutil.FS{},
+		FrontendAttrs:       map[string]string{},
+		SharedKey:           req.GetOrgId() + "/" + req.GetServiceId(),
+		AllowedEntitlements: nil, // no network.host, no security.insecure
+	}
+	ctxFS, err := fsutil.NewFS(co.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("build: context: %w", err)
+	}
+	solve.LocalMounts["context"] = ctxFS
+
+	// Every secret reaches the build only through the session secrets provider.
+	secrets := map[string][]byte{}
+	for k, v := range req.GetBuildSecrets() {
+		secrets[k] = []byte(v)
+	}
+
+	switch sel.Kind {
+	case KindDockerfile:
+		dfFS, err := fsutil.NewFS(sel.DockerfileDir)
+		if err != nil {
+			return nil, fmt.Errorf("build: dockerfile dir: %w", err)
+		}
+		solve.LocalMounts["dockerfile"] = dfFS
+		solve.Frontend = "dockerfile.v0"
+		solve.FrontendAttrs["filename"] = sel.DockerfileName
+		for k, v := range req.GetBuildEnv() {
+			solve.FrontendAttrs["build-arg:"+k] = v
+		}
+	case KindRailpack:
+		planDir, err := os.MkdirTemp(b.cfg.TempDir, "berth-plan-")
+		if err != nil {
+			return nil, fmt.Errorf("build: plan dir: %w", err)
+		}
+		defer os.RemoveAll(planDir)
+		// Railpack reads its configuration (RAILPACK_*) and the app's build-time variables from
+		// one environment; it lists their names in the plan and the frontend mounts each from
+		// the session as a secret, so non-secret build env travels the same way.
+		env := map[string]string{}
+		for k, v := range req.GetBuildEnv() {
+			env[k] = v
+		}
+		for k, v := range req.GetBuildSecrets() {
+			env[k] = v
+		}
+		if err := planRailpack(ctx, co.Dir, planDir, env, out); err != nil {
+			return nil, err
+		}
+		for k, v := range env {
+			secrets[k] = []byte(v)
+		}
+		planFS, err := fsutil.NewFS(planDir)
+		if err != nil {
+			return nil, fmt.Errorf("build: plan dir: %w", err)
+		}
+		solve.LocalMounts["dockerfile"] = planFS
+		solve.Frontend = "gateway.v0"
+		solve.FrontendAttrs["source"] = b.cfg.RailpackFrontend
+		solve.FrontendAttrs["filename"] = railpackPlanFile
+		solve.FrontendAttrs["build-arg:cache-key"] = railpackCacheKey(req.GetOrgId(), req.GetProjectId())
+		solve.FrontendAttrs["build-arg:secrets-hash"] = secretsHash(env)
+	}
+
+	solve.Session = []session.Attachable{
+		secretsprovider.FromMap(secrets),
+		authprovider.NewDockerAuthProvider(authprovider.DockerAuthProviderConfig{
+			AuthConfigProvider: registryAuth(req.GetPush()),
+		}),
+	}
+
+	bk, release, err := b.daemons.acquire(ctx, req.GetOrgId(), out)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	push := req.GetPush()
+	loadErr := make(chan error, 1)
+	if push.GetServer() == "" {
+		pr, pw := io.Pipe()
+		solve.Exports = []bkclient.ExportEntry{{
+			Type:   bkclient.ExporterDocker,
+			Attrs:  map[string]string{"name": req.GetImage()},
+			Output: func(map[string]string) (io.WriteCloser, error) { return pw, nil },
+		}}
+		go func() { loadErr <- b.loadImage(ctx, pr) }()
+		defer pw.Close()
+		defer pr.Close()
+	} else {
+		solve.Exports = []bkclient.ExportEntry{{
+			Type:  bkclient.ExporterImage,
+			Attrs: map[string]string{"name": req.GetImage(), "push": "true"},
+		}}
+		loadErr <- nil
+	}
+
+	out.Line("==> building " + req.GetImage())
+	status := make(chan *bkclient.SolveStatus)
+	display, err := progressui.NewDisplay(out, progressui.PlainMode)
+	if err != nil {
+		return nil, err
+	}
+	eg, egCtx := errgroup.WithContext(ctx)
+	// The frontend runs nested in a gateway build so the image config can be stamped with the
+	// org (the Railpack frontend has no label option, and a Dockerfile LABEL must not be able
+	// to claim another org).
+	inner := gateway.SolveRequest{Frontend: solve.Frontend, FrontendOpt: solve.FrontendAttrs}
+	solve.Frontend, solve.FrontendAttrs = "", nil
+	stamp := map[string]string{LabelImageOrg: req.GetOrgId()}
+	eg.Go(func() error {
+		_, err := bk.Build(egCtx, solve, "berth", func(ctx context.Context, c gateway.Client) (*gateway.Result, error) {
+			res, err := c.Solve(ctx, inner)
+			if err != nil {
+				return nil, err
+			}
+			if err := labelImageConfig(res, stamp); err != nil {
+				return nil, err
+			}
+			return res, nil
+		}, status)
+		return err
+	})
+	eg.Go(func() error {
+		// The display drains status until Solve closes it; its warnings are already printed.
+		_, err := display.UpdateFrom(context.WithoutCancel(egCtx), status)
+		return err
+	})
+	if err := eg.Wait(); err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("build: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("build: %w", err)
+	}
+	if err := <-loadErr; err != nil {
+		return nil, fmt.Errorf("build: load image: %w", err)
+	}
+	out.Line("==> built " + req.GetImage())
+
+	return &agentpb.BuildResult{
+		Image:         req.GetImage(),
+		CommitSha:     co.CommitSHA,
+		CommitMessage: co.CommitMessage,
+		Builder:       sel.Kind,
+	}, nil
+}
+
+var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// loadImage streams a docker-format tarball into the daemon's image store.
+func (b *Builder) loadImage(ctx context.Context, r *io.PipeReader) error {
+	res, err := b.docker.ImageLoad(ctx, r, client.ImageLoadWithQuiet(true))
+	if err != nil {
+		_ = r.CloseWithError(err)
+		return err
+	}
+	defer res.Close()
+	// Drain whatever is left so the exporter never blocks on a dead reader.
+	defer io.Copy(io.Discard, r) //nolint:errcheck
+	dec := json.NewDecoder(res)
+	for {
+		var m jsonstream.Message
+		if err := dec.Decode(&m); err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if m.Error != nil {
+			return errors.New(m.Error.Message)
+		}
+	}
+}
+
+// registryAuth answers BuildKit's credential requests: the push registry gets the push
+// credentials; everything else (base image pulls) is anonymous.
+func registryAuth(push *agentpb.RegistryAuth) authprovider.AuthConfigProvider {
+	return func(_ context.Context, host string, _ []string, _ authprovider.ExpireCachedAuthCheck) (types.AuthConfig, error) {
+		if push == nil || push.GetServer() == "" || !sameRegistry(host, push.GetServer()) {
+			return types.AuthConfig{}, nil
+		}
+		return types.AuthConfig{
+			Username:      push.GetUsername(),
+			Password:      push.GetPassword(),
+			ServerAddress: push.GetServer(),
+		}, nil
+	}
+}
+
+func sameRegistry(host, server string) bool {
+	norm := func(s string) string {
+		s = strings.TrimPrefix(strings.TrimPrefix(s, "https://"), "http://")
+		s = strings.TrimSuffix(s, "/")
+		if i := strings.IndexByte(s, '/'); i >= 0 {
+			s = s[:i]
+		}
+		return strings.ToLower(s)
+	}
+	return norm(host) == norm(server)
+}
+
+// LabelImageOrg on every image the builder produces names the org it was built for; the agent
+// runs a local berth/ image only for a container of the same org (internal/agent/docker).
+const LabelImageOrg = "berth.org"
+
+// labelImageConfig sets labels in every image config of a frontend result, overriding labels
+// the build itself set. A result without an image config is refused: the image would be
+// unlabelled and unusable anyway.
+func labelImageConfig(res *gateway.Result, labels map[string]string) error {
+	found := false
+	for k, v := range res.Metadata {
+		if k != exptypes.ExporterImageConfigKey && !strings.HasPrefix(k, exptypes.ExporterImageConfigKey+"/") {
+			continue
+		}
+		var img map[string]json.RawMessage
+		if err := json.Unmarshal(v, &img); err != nil {
+			return fmt.Errorf("build: image config: %w", err)
+		}
+		var cfg map[string]json.RawMessage
+		if raw, ok := img["config"]; ok && string(raw) != "null" {
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				return fmt.Errorf("build: image config: %w", err)
+			}
+		}
+		if cfg == nil {
+			cfg = map[string]json.RawMessage{}
+		}
+		existing := map[string]string{}
+		if raw, ok := cfg["Labels"]; ok && string(raw) != "null" {
+			if err := json.Unmarshal(raw, &existing); err != nil {
+				return fmt.Errorf("build: image labels: %w", err)
+			}
+		}
+		for lk, lv := range labels {
+			existing[lk] = lv
+		}
+		var err error
+		if cfg["Labels"], err = json.Marshal(existing); err != nil {
+			return err
+		}
+		if img["config"], err = json.Marshal(cfg); err != nil {
+			return err
+		}
+		if res.Metadata[k], err = json.Marshal(img); err != nil {
+			return err
+		}
+		found = true
+	}
+	if !found {
+		return errors.New("build: the frontend returned no image config")
+	}
+	return nil
+}
+
+// buildError carries a redacted message. Unwrap is deliberately absent so callers cannot reach
+// the unredacted cause; Is still matches context errors.
+type buildError struct {
+	msg   string
+	cause error
+}
+
+func (e *buildError) Error() string { return e.msg }
+
+func (e *buildError) Is(target error) bool {
+	if target == context.Canceled || target == context.DeadlineExceeded {
+		return errors.Is(e.cause, target)
+	}
+	return false
+}

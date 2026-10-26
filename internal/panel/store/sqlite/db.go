@@ -1,0 +1,225 @@
+// Package sqlite implements store.Store on SQLite (modernc.org/sqlite, pure Go).
+//
+// Every OrgStore query carries `org_id = ?`. Methods that reference a parent object (a
+// deployment's service, a variable's environment, ...) load that parent through the same org
+// first, so an ID from another org is core.ErrNotFound and never ends up attached to a row of
+// this org.
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+//go:embed migrations/*.sql
+var migrationFS embed.FS
+
+// BuildLogCap is the maximum persisted build log per deployment; older bytes are dropped.
+const BuildLogCap = 1 << 20
+
+// querier is what *sql.DB and *sql.Tx have in common.
+type querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// DB is the SQLite store. It is safe for concurrent use.
+type DB struct {
+	db   *sql.DB
+	q    querier
+	inTx bool
+}
+
+var _ store.Store = (*DB)(nil)
+
+// Open opens (creating if needed) the database at path and applies pending migrations.
+func Open(path string) (*DB, error) {
+	v := url.Values{}
+	v.Add("_pragma", "busy_timeout(10000)")
+	v.Add("_pragma", "journal_mode(WAL)")
+	v.Add("_pragma", "foreign_keys(1)")
+	v.Add("_pragma", "synchronous(NORMAL)")
+	// IMMEDIATE avoids SQLITE_BUSY on read->write lock upgrades, which busy_timeout cannot fix.
+	v.Add("_txlock", "immediate")
+	db, err := sql.Open("sqlite", "file:"+path+"?"+v.Encode())
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(8)
+	d := &DB{db: db, q: db}
+	if err := d.migrate(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+func (d *DB) Close() error { return d.db.Close() }
+
+func (d *DB) Org(orgID string) store.OrgStore { return &orgStore{d: d, org: orgID} }
+
+func (d *DB) System() store.SystemStore { return &systemStore{d: d} }
+
+// Tx runs fn in one IMMEDIATE transaction. Nested calls reuse the outer transaction.
+func (d *DB) Tx(ctx context.Context, fn func(store.Store) error) error {
+	return d.atomic(ctx, func(t *DB) error { return fn(t) })
+}
+
+func (d *DB) atomic(ctx context.Context, fn func(*DB) error) error {
+	if d.inTx {
+		return fn(d)
+	}
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	t := &DB{db: d.db, q: tx, inTx: true}
+	if err := fn(t); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+// migrationAliases maps a migration's current name to the names it had on main before it was
+// renamed. A database that recorded an old name already ran it. Never rename a migration once it
+// is on main (see migrations/README); this table only repairs the renames that happened.
+var migrationAliases = map[string][]string{
+	// shipped as 0008 in def758a, renamed one commit later (cb5aff5)
+	"0009_preview_protection": {"0008_preview_protection"},
+}
+
+func (d *DB) migrate(ctx context.Context) error {
+	if _, err := d.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		return fmt.Errorf("migrations table: %w", err)
+	}
+	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+	if err != nil {
+		return err
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		version := strings.TrimSuffix(strings.TrimPrefix(name, "migrations/"), ".sql")
+		body, err := migrationFS.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		err = d.atomic(ctx, func(t *DB) error {
+			var n int
+			if err := t.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				return nil
+			}
+			for _, old := range migrationAliases[version] {
+				if err := t.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, old).Scan(&n); err != nil {
+					return err
+				}
+				if n > 0 { // applied under its old name: record the current one, do not run it again
+					_, err := t.q.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, version, time.Now().UnixNano())
+					return err
+				}
+			}
+			if _, err := t.q.ExecContext(ctx, string(body)); err != nil {
+				return err
+			}
+			_, err := t.q.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, version, time.Now().UnixNano())
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("migration %s: %w", version, err)
+		}
+	}
+	return nil
+}
+
+// ---- helpers ----
+
+func ts(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
+}
+
+func fromTS(n int64) time.Time {
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n).UTC()
+}
+
+func now() time.Time { return time.Now().UTC() }
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// mapErr turns driver errors into core sentinels. what names the object for the message.
+func mapErr(err error, what string) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%s: %w", what, core.ErrNotFound)
+	}
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		switch se.Code() {
+		case sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+			return fmt.Errorf("%s already exists: %w", what, core.ErrConflict)
+		case sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY:
+			return fmt.Errorf("%s: referenced object: %w", what, core.ErrNotFound)
+		case sqlite3.SQLITE_CONSTRAINT_CHECK, sqlite3.SQLITE_CONSTRAINT_NOTNULL:
+			return fmt.Errorf("%s: %w", what, core.ErrInvalid)
+		}
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
+// affected returns ErrNotFound when an UPDATE/DELETE touched no row.
+func affected(res sql.Result, err error, what string) error {
+	if err != nil {
+		return mapErr(err, what)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("%s: %w", what, core.ErrNotFound)
+	}
+	return nil
+}
+
+type scanner interface{ Scan(dest ...any) error }
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}

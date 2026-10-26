@@ -1,0 +1,703 @@
+// JSON shapes from internal/core/types.go and docs/API.md. Keep field names identical.
+
+export type Role = 'owner' | 'member' | 'viewer'
+
+export interface User {
+  id: string
+  email: string
+  name: string
+  created_at: string
+}
+
+export interface Org {
+  id: string
+  slug: string
+  name: string
+  created_at: string
+  max_services: number
+  max_memory_mb: number
+  max_cpu_milli: number
+  max_previews: number
+  /** Members (not only owners) may open a terminal into running containers. Viewers never can. */
+  terminal_for_members: boolean
+}
+
+export interface OrgMembership {
+  org: Org
+  role: Role
+}
+
+export interface Me {
+  user: User
+  orgs: OrgMembership[]
+  platform_admin: boolean
+  /** Platform base domain for generated hostnames; empty means `<…>.<public_ip>.sslip.io`. */
+  base_domain: string
+  public_ip: string
+}
+
+export interface Member {
+  user: User
+  role: Role
+}
+
+export interface Project {
+  id: string
+  org_id: string
+  slug: string
+  name: string
+  created_at: string
+  previews_enabled: boolean
+  preview_idle_hours: number
+  /** Production variable keys copied into each new preview (values never leave the server). */
+  preview_copy_keys?: string[]
+  /** Deployment protection: protected environments need a Berth login of an org member (or a share link). */
+  protection?: ProjectProtection
+  /** The floating preview toolbar injected into HTML pages. */
+  toolbar?: ProjectToolbar
+}
+
+export interface ProjectProtection {
+  previews: boolean
+  production: boolean
+  /** Pass the signed-in user's email to the app as X-Berth-User. */
+  forward_user: boolean
+}
+
+export interface ProjectToolbar {
+  previews: boolean
+  production: boolean
+}
+
+/** A link that opens a protected environment without a Berth account, until it expires. */
+export interface ShareLink {
+  id: string
+  org_id: string
+  environment_id: string
+  host: string
+  created_by: string
+  created_by_email: string
+  created_at: string
+  expires_at: string
+  revoked_at?: string | null
+}
+
+export type EnvKind = 'production' | 'preview'
+export type EnvStatus = 'active' | 'sleeping' | 'pending_approval' | 'deleted'
+
+export interface Environment {
+  id: string
+  org_id: string
+  project_id: string
+  kind: EnvKind
+  name: string
+  status: EnvStatus
+  pr_number?: number
+  branch?: string
+  head_sha?: string
+  from_fork?: boolean
+  last_active?: string
+  created_at: string
+  /** Previews: https:// + the first generated hostname (GET /projects/{p}/environments). */
+  url?: string
+}
+
+export type SourceType = 'git' | 'image' | 'compose' | 'database'
+export type Strategy = 'bluegreen' | 'rolling' | 'canary' | 'recreate'
+
+export interface Source {
+  type: SourceType
+  repo_url?: string
+  branch?: string
+  subdir?: string
+  dockerfile_path?: string
+  github_repo_id?: number
+  image?: string
+  database_kind?: string
+  database_version?: string
+  compose_file?: string
+  compose_service?: string
+}
+
+export interface HealthCheck {
+  path?: string
+  interval_seconds: number
+  timeout_seconds: number
+  healthy_threshold: number
+  start_timeout_seconds: number
+}
+
+export interface Resources {
+  cpu_milli: number
+  memory_mb: number
+}
+
+export interface Volume {
+  name: string
+  mount_path: string
+}
+
+export interface Service {
+  id: string
+  org_id: string
+  project_id: string
+  slug: string
+  name: string
+  source: Source
+  port: number
+  public: boolean
+  replicas: number
+  strategy: Strategy
+  canary_percent?: number
+  health: HealthCheck
+  resources: Resources
+  drain_seconds: number
+  stop_grace_seconds: number
+  command?: string[]
+  stateful: boolean
+  volumes?: Volume[]
+  /** Two copies may mount the volumes at once during a deploy (zero downtime). Never for databases. */
+  volume_overlap?: boolean
+  created_at: string
+}
+
+/** Per-environment summary on GET /projects/{p}/services (`environments[]`). */
+export interface ServiceEnvStatus {
+  environment_id: string
+  name: string
+  kind: EnvKind
+  /** Latest deployment's status; absent when the service was never deployed there. */
+  status?: DeployStatus
+  deployment_id?: string
+  live_deployment_id?: string
+  /** When the latest deployment finished (or was created, while it runs). */
+  updated_at?: string
+  /** https URL: first custom domain, else the generated hostname. */
+  url?: string
+  /** Healthy instances of the live deployment. */
+  instances: number
+}
+
+export interface ServiceWithStatus extends Service {
+  environments: ServiceEnvStatus[]
+}
+
+export type CreateServiceInput = Partial<
+  Pick<
+    Service,
+    | 'name'
+    | 'source'
+    | 'port'
+    | 'public'
+    | 'replicas'
+    | 'strategy'
+    | 'canary_percent'
+    | 'resources'
+    | 'command'
+    | 'volumes'
+    | 'stateful'
+    | 'volume_overlap'
+  >
+> & { name: string; source: Source; health?: Partial<HealthCheck> }
+
+export type DeployStatus =
+  | 'queued'
+  | 'building'
+  | 'starting'
+  | 'healthy'
+  | 'switching'
+  | 'live'
+  | 'failed'
+  | 'rolled_back'
+  | 'superseded'
+  | 'cancelled'
+
+export const TERMINAL_STATUSES: readonly DeployStatus[] = [
+  'live',
+  'failed',
+  'rolled_back',
+  'superseded',
+  'cancelled',
+]
+
+export const PIPELINE: readonly DeployStatus[] = [
+  'queued',
+  'building',
+  'starting',
+  'healthy',
+  'switching',
+  'live',
+]
+
+export function isTerminal(s: DeployStatus): boolean {
+  return TERMINAL_STATUSES.includes(s)
+}
+
+export interface Deployment {
+  id: string
+  org_id: string
+  project_id: string
+  service_id: string
+  environment_id: string
+  status: DeployStatus
+  trigger: 'manual' | 'push' | 'pr' | 'rollback' | 'config' | string
+  commit_sha?: string
+  commit_message?: string
+  image?: string
+  rollback_of?: string
+  error?: string
+  created_by?: string
+  created_at: string
+  started_at?: string
+  finished_at?: string
+  /** Log retention deleted the build log and timeline; the row (and rollback) stay. */
+  logs_pruned?: boolean
+}
+
+export interface DeployEvent {
+  deployment_id: string
+  at: string
+  status?: DeployStatus
+  message: string
+}
+
+export type InstanceState = 'starting' | 'healthy' | 'draining' | 'stopped' | 'failed'
+
+export interface Instance {
+  id: string
+  org_id: string
+  deployment_id: string
+  service_id: string
+  environment_id: string
+  node_id: string
+  container_id: string
+  backend_addr: string
+  state: InstanceState
+  weight: number
+  created_at: string
+}
+
+/** GET /services/{id}/instances: a running instance, for the terminal's instance picker. */
+export interface ServiceInstance {
+  id: string
+  deployment_id: string
+  node_id: string
+  node_name: string
+  node_online: boolean
+  state: 'starting' | 'healthy' | 'draining'
+  created_at: string
+}
+
+export interface DeploymentDetail {
+  deployment: Deployment
+  events: DeployEvent[]
+  instances: Instance[]
+}
+
+export interface Variable {
+  id: string
+  key: string
+  last4: string
+  service_id?: string
+  build_time: boolean
+  updated_at: string
+  updated_by?: string
+}
+
+export interface CopyVariablesResult {
+  items: Variable[]
+  next: string
+  copied: number
+  missing: string[]
+}
+
+export interface VariableInput {
+  key: string
+  value: string
+  service_id?: string
+  build_time?: boolean
+}
+
+export type CertStatus = 'pending' | 'issued' | 'failed'
+
+export interface Domain {
+  id: string
+  org_id: string
+  service_id: string
+  environment_id: string
+  hostname: string
+  generated: boolean
+  cert_status: CertStatus
+  cert_error?: string
+  created_at: string
+}
+
+export interface CheckHint {
+  level: 'warn' | 'info'
+  code: string
+  message: string
+}
+
+export interface LogLine {
+  instance_id: string
+  at: string
+  stderr: boolean
+  line: string
+}
+
+export interface MetricPoint {
+  at: string
+  cpu_milli: number
+  memory_mb: number
+  net_rx_bytes: number
+  net_tx_bytes: number
+}
+
+export interface InstanceMetrics {
+  instance_id: string
+  points: MetricPoint[]
+}
+
+export type NodeStatus = 'online' | 'offline' | 'pending'
+
+export interface BerthNode {
+  id: string
+  name: string
+  status: NodeStatus
+  ingress: boolean
+  worker: boolean
+  backend_ip: string
+  /** What the agent reported (its --public-ip, a public interface address or cloud metadata). */
+  public_ip?: string
+  /** Admin override shown to users instead of public_ip ("" = none). */
+  public_address?: string
+  mesh_relayed: boolean
+  runsc: boolean
+  version: string
+  cpu_milli: number
+  memory_mb: number
+  /** Sentences for the operator (relayed mesh, isolation not enforced, no gVisor); always an array. */
+  warnings?: string[]
+  last_seen: string
+  created_at: string
+}
+
+export interface JoinTokenResult {
+  token: string
+  command: string
+  expires_at: string
+}
+
+export interface AuditEntry {
+  id: string
+  org_id: string
+  actor_id: string
+  action: string
+  target: string
+  meta?: string
+  at: string
+}
+
+// ---------- P2: templates, compose, databases, backups, notifications ----------
+
+export interface LocalText {
+  en: string
+  zh: string
+}
+
+export interface TemplateVariable {
+  key: string
+  description: LocalText
+  /** Created server side when no value is given. */
+  generate?: 'password' | 'secret' | 'uuid'
+  default?: string
+  required: boolean
+}
+
+export interface Template {
+  id: string
+  name: string
+  description: LocalText
+  icon: string
+  website?: string
+  /** Compose service names. */
+  services: string[]
+  database?: { name: string; kind: DatabaseKind; link_to: string[] }
+  variables: TemplateVariable[]
+}
+
+export interface ImportWarning {
+  service?: string
+  key: string
+  message: string
+}
+
+export interface PlannedService {
+  service: Service
+  /** Keys stored for the service; values are never returned. */
+  variables: string[]
+  depends_on?: string[]
+  compose_name: string
+}
+
+/** POST .../templates/{t} and .../compose; with ?dry_run=1 `services` is empty and `planned` set. */
+export interface ImportResult {
+  services: Service[]
+  planned?: PlannedService[]
+  database?: Service
+  warnings: ImportWarning[]
+}
+
+export type DatabaseKind = 'postgres' | 'mysql' | 'redis' | 'mongodb' | 'libsql'
+
+/** A database service with its links (POST services with source.type=database, GET .../links). */
+export interface DatabaseView extends Service {
+  link_to: string[]
+  /** UTC hour of the daily backup, -1 = off. */
+  backup_hour: number
+  /** The variable linked services get, e.g. POSTGRES_URL. */
+  url_variable: string
+  /** Every variable linked services get (libSQL: LIBSQL_URL and LIBSQL_AUTH_TOKEN). */
+  link_variables?: string[]
+}
+
+/** GET .../services/{s}/connection: how to reach a database, inside the environment and from outside. */
+export interface DatabaseConnection {
+  environment_id: string
+  internal: {
+    /** The database's slug, resolved on the environment network. */
+    host: string
+    port: number
+    user: string
+    /** "" when the engine has no database name to choose. */
+    database: string
+    /** Variable of the database service that holds the password (values are write-only). */
+    password_variable: string
+    /** Connection URL with a literal `<password>` placeholder. */
+    url_template: string
+    /** Variable linked services receive, e.g. POSTGRES_URL. */
+    url_variable: string
+    /** Every variable linked services receive (libSQL: LIBSQL_URL and LIBSQL_AUTH_TOKEN). */
+    link_variables?: string[]
+  }
+  external: ExternalAccess
+}
+
+export interface ExternalAccess {
+  /** False outside production: external access applies to the production environment only. */
+  available: boolean
+  enabled: boolean
+  /** 0 = auto. */
+  requested_port: number
+  /** Assigned host port, 0 when disabled or not assigned yet. */
+  port: number
+  allow_cidrs: string[]
+  /** Enabled with an empty allowlist (or 0.0.0.0/0, ::/0). */
+  open_to_all: boolean
+  /** The admin-set address of the node, else the IP its agent reported (flag, interface or
+   * cloud metadata), else the panel's --public-ip; "" when unknown. */
+  host: string
+  /** Where `host` came from; "" when unknown. */
+  host_source: 'admin' | 'node' | 'panel' | ''
+  node_id: string
+  /** "" when not enabled. */
+  url_template: string
+  /** null = unknown (not placed / never reported). */
+  allowlist_enforced: boolean | null
+  /** Fixed message for allowlist_error_code (never the node's raw iptables output). */
+  allowlist_error: string
+  allowlist_error_code: AllowlistErrorCode | ''
+  /** closing: a running container still publishes a port the setting no longer has (turned off
+   * or moved); it is closed to every source and stays reserved until the container is replaced. */
+  state: 'disabled' | 'enabled' | 'closing'
+  closing_ports: number[]
+}
+
+export type AllowlistErrorCode = 'not_root' | 'docker_iptables_off' | 'ipv6_failed' | 'firewall_failed'
+
+/** POST .../services/{s}/connection/reveal (member+): the database's current credentials. Kept in
+ * component state only, never in the query cache. */
+export interface DatabaseCredentials {
+  environment_id: string
+  user: string
+  password: string
+  /** "" when the engine has none (MongoDB). */
+  database: string
+  internal_url: string
+  /** "" unless external access is on and the public host is known. */
+  external_url: string
+}
+
+export interface ExternalAccessInput {
+  enabled: boolean
+  port: number
+  allow_cidrs: string[]
+}
+
+export type ExternalAccessWarningCode =
+  | 'open_to_all'
+  | 'redeploy_queued'
+  | 'allowlist_not_enforced'
+  | 'not_deployed'
+  | 'redeploy_unavailable'
+  | 'allowlist_internal_range'
+  | 'closing'
+  | 'closing_not_applied'
+
+/** PUT .../services/{s}/external-access */
+export interface ExternalAccessResult {
+  connection: DatabaseConnection
+  redeploy: { queued: boolean; deployment_id?: string }
+  /** CIDR-only changes are pushed to the running node live. */
+  allowlist_applied: boolean
+  warnings: { code: ExternalAccessWarningCode | string; message: string }[]
+}
+
+export type BackupStatus = 'running' | 'succeeded' | 'failed' | 'expired'
+
+export interface Backup {
+  id: string
+  service_id: string
+  environment_id: string
+  status: BackupStatus
+  trigger: 'manual' | 'scheduled' | string
+  object_key: string
+  size_bytes: number
+  error?: string
+  created_by?: string
+  at: string
+  finished_at?: string
+}
+
+export interface BackupTarget {
+  endpoint: string
+  region: string
+  bucket: string
+  prefix: string
+  access_key: string
+  secret_key_last4: string
+  retention_days: number
+  updated_at: string
+}
+
+export interface BackupTargetInput {
+  endpoint: string
+  region?: string
+  bucket: string
+  prefix?: string
+  access_key: string
+  /** Write-only; omit to keep the stored one. */
+  secret_key?: string
+  retention_days?: number
+}
+
+export type ChannelKind = 'webhook' | 'slack' | 'telegram' | 'email'
+
+export const NOTIFY_EVENTS = [
+  'deployment.failed',
+  'deployment.live',
+  'container.crash_loop',
+  'certificate.expiring',
+  'certificate.failed',
+  'node.offline',
+  'backup.failed',
+] as const
+export type NotifyEvent = (typeof NOTIFY_EVENTS)[number]
+
+export interface NotificationChannel {
+  id: string
+  kind: ChannelKind
+  target?: string
+  secret_last4?: string
+  /** Empty = every event. */
+  events: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface NotificationSettings {
+  language: 'zh' | 'en'
+  items: NotificationChannel[]
+}
+
+export interface ChannelInput {
+  id?: string
+  kind: ChannelKind
+  target?: string
+  events: string[]
+  /** Secrets: omitted on an existing channel keeps the stored value. */
+  url?: string
+  signing_secret?: string
+  bot_token?: string
+}
+
+// GitHub App (docs/API.md "GitHub").
+export interface GitHubApp {
+  configured: boolean
+  install_url: string
+}
+
+export interface GitHubRepo {
+  id: number
+  full_name: string
+  clone_url: string
+  html_url: string
+  default_branch: string
+  private: boolean
+  installation_id: number
+}
+
+export interface GitHubInstallation {
+  id: string
+  org_id: string
+  installation_id: number
+  account_login: string
+  created_at: string
+}
+
+export interface List<T> {
+  items: T[]
+  next: string
+}
+
+// ---------- Config (docs/API.md "Config") ----------
+
+export type ConfigWarningCode = 'secret_pattern' | 'secret_key_name'
+export interface ConfigWarning {
+  path: string
+  code: ConfigWarningCode | string
+}
+
+export interface ConfigDocument {
+  environment_id: string
+  version: number
+  digest: string
+  document: Record<string, unknown>
+  size: number
+  updated_at?: string
+  updated_by?: string
+  updated_by_email?: string
+  warnings?: ConfigWarning[] | null
+}
+
+export type ConfigVersionAction = 'update' | 'rollback' | 'snapshot'
+export interface ConfigVersion {
+  version: number
+  digest: string
+  size: number
+  action: ConfigVersionAction | string
+  source_version: number
+  created_at: string
+  created_by?: string
+  created_by_email?: string
+}
+export interface ConfigVersionDetail extends ConfigVersion {
+  document: Record<string, unknown>
+}
+
+export interface ConfigToken {
+  environment_id: string
+  environment_name: string
+  created_at: string
+  previous_valid_until?: string
+}

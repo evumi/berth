@@ -1,0 +1,309 @@
+package build
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"testing"
+
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+func TestSelectBuilder(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	write := func(p, s string) {
+		t.Helper()
+		p = filepath.Join(root, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("Dockerfile", "FROM scratch")
+	write("apps/web/index.js", "")
+	write("apps/api/Dockerfile", "FROM scratch")
+	write("docker/Dockerfile.prod", "FROM scratch")
+	write("apps/api/docker/api.Dockerfile", "FROM scratch")
+	if err := os.MkdirAll(filepath.Join(root, "apps", "dir", "Dockerfile"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "Dockerfile"), []byte("FROM scratch"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "Dockerfile"), filepath.Join(root, "apps", "evil.Dockerfile")); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name, subdir, dfPath string
+		kind, dir, file      string
+		wantErr              bool
+	}{
+		{name: "root dockerfile", kind: KindDockerfile, dir: ".", file: "Dockerfile"},
+		{name: "no dockerfile → railpack", subdir: "apps/web", kind: KindRailpack},
+		{name: "subdir dockerfile", subdir: "apps/api", kind: KindDockerfile, dir: "apps/api", file: "Dockerfile"},
+		{name: "explicit path", dfPath: "docker/Dockerfile.prod", kind: KindDockerfile, dir: "docker", file: "Dockerfile.prod"},
+		{name: "explicit path relative to subdir", subdir: "apps/api", dfPath: "docker/api.Dockerfile", kind: KindDockerfile, dir: "apps/api/docker", file: "api.Dockerfile"},
+		{name: "explicit path climbs within repo", subdir: "apps/web", dfPath: "../../docker/Dockerfile.prod", kind: KindDockerfile, dir: "docker", file: "Dockerfile.prod"},
+		{name: "explicit path wins over subdir Dockerfile", subdir: "apps/api", dfPath: "../../Dockerfile", kind: KindDockerfile, dir: ".", file: "Dockerfile"},
+		{name: "traversal out of repo", dfPath: "../../etc/passwd", wantErr: true},
+		{name: "traversal from subdir", subdir: "apps/web", dfPath: "../../../x", wantErr: true},
+		{name: "absolute", dfPath: "/etc/passwd", wantErr: true},
+		{name: "symlink out of repo", subdir: "apps", dfPath: "evil.Dockerfile", wantErr: true},
+		{name: "missing explicit", dfPath: "nope/Dockerfile", wantErr: true},
+		{name: "directory named Dockerfile", subdir: "apps/dir", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctxDir := filepath.Join(root, filepath.FromSlash(tt.subdir))
+			sel, err := selectBuilder(root, ctxDir, tt.dfPath)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("accepted: %+v", sel)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sel.Kind != tt.kind {
+				t.Fatalf("kind = %s", sel.Kind)
+			}
+			if tt.kind == KindDockerfile {
+				if want := filepath.Join(root, filepath.FromSlash(tt.dir)); sel.DockerfileDir != want || sel.DockerfileName != tt.file {
+					t.Fatalf("got %s %s, want %s %s", sel.DockerfileDir, sel.DockerfileName, want, tt.file)
+				}
+			}
+		})
+	}
+}
+
+func TestSecretsHash(t *testing.T) {
+	a := secretsHash(map[string]string{"B": "2", "A": "1"})
+	b := secretsHash(map[string]string{"A": "1", "B": "2"})
+	if a != b {
+		t.Fatal("hash depends on map order")
+	}
+	sum := sha256.Sum256([]byte("A=1\nB=2\n"))
+	if a != hex.EncodeToString(sum[:]) {
+		t.Fatalf("unexpected hash %s", a)
+	}
+	if secretsHash(map[string]string{"A": "1", "B": "3"}) == a {
+		t.Fatal("value change did not change hash")
+	}
+	// "A=1\nB" vs "A" with value "1\nB": the separator makes these distinct inputs per key.
+	if secretsHash(map[string]string{"AB": "1"}) == secretsHash(map[string]string{"A": "B1"}) {
+		t.Fatal("key/value boundary is ambiguous")
+	}
+	empty := sha256.Sum256(nil)
+	if secretsHash(nil) != hex.EncodeToString(empty[:]) {
+		t.Fatal("empty hash")
+	}
+}
+
+func TestRailpackCacheKey(t *testing.T) {
+	if got := railpackCacheKey("org1", "prj1"); got != "org1-prj1" {
+		t.Fatal(got)
+	}
+}
+
+func TestRedactor(t *testing.T) {
+	secret := "s3cr3t/value+=?"
+	r := NewRedactor([]string{secret, "", "other"})
+	forms := []string{
+		secret,
+		base64.StdEncoding.EncodeToString([]byte(secret)),
+		base64.RawURLEncoding.EncodeToString([]byte(secret)),
+		url.QueryEscape(secret),
+		url.PathEscape(secret),
+	}
+	for _, f := range forms {
+		got := string(r.Redact([]byte("x " + f + " y other")))
+		if strings.Contains(got, f) || strings.Contains(got, "other") || got != "x *** y ***" {
+			t.Errorf("Redact(%q) = %q", f, got)
+		}
+	}
+	if string(NewRedactor(nil).Redact([]byte("keep"))) != "keep" {
+		t.Fatal("empty redactor changed input")
+	}
+}
+
+// Two secrets that overlap in the output: the old longest-first replace masked one and left
+// the rest of the other readable.
+func TestRedactorOverlappingSecrets(t *testing.T) {
+	r := NewRedactor([]string{"AAAA1111BBBB", "BBBB2222CCCC"})
+	got := string(r.Redact([]byte("x AAAA1111BBBB2222CCCC y")))
+	if got != "x *** y" {
+		t.Fatalf("got %q", got)
+	}
+	var out []string
+	w := newLineWriter(r, func(b []byte) { out = append(out, string(b)) })
+	_, _ = w.Write([]byte("a AAAA1111BB"))
+	_, _ = w.Write([]byte("BB2222CCCC b\n"))
+	w.Flush()
+	if strings.Join(out, "") != "a *** b\n" {
+		t.Fatalf("line writer: %q", out)
+	}
+}
+
+// A line longer than maxLine is cut without splitting a secret at the cut.
+func TestLineWriterLongLineKeepsSecretWhole(t *testing.T) {
+	secret := "0123456789abcdef"
+	var out []byte
+	w := newLineWriter(NewRedactor([]string{secret}), func(b []byte) { out = append(out, b...) })
+	line := strings.Repeat("x", maxLine-5) + secret + "tail"
+	for i := 0; i < len(line); i += 7 {
+		_, _ = w.Write([]byte(line[i:min(i+7, len(line))]))
+	}
+	w.Flush()
+	if strings.Contains(string(out), "0123") || strings.Contains(string(out), "cdef") {
+		t.Fatal("secret split across the maxLine cut leaked")
+	}
+}
+
+func TestLineWriterDoesNotSplitSecrets(t *testing.T) {
+	var got []string
+	w := newLineWriter(NewRedactor([]string{"TOPSECRET"}), func(b []byte) { got = append(got, string(b)) })
+	_, _ = w.Write([]byte("line one TOP"))
+	_, _ = w.Write([]byte("SECRET end\nnext "))
+	_, _ = w.Write([]byte("TOPSEC"))
+	_, _ = w.Write([]byte("RET\n"))
+	w.Line("tail")
+	_, _ = w.Write([]byte("partial TOPSECRET"))
+	w.Flush()
+	all := strings.Join(got, "")
+	if strings.Contains(all, "TOPSECRET") || strings.Contains(all, "TOP") && strings.Contains(all, "SECRET end") {
+		t.Fatalf("leak: %q", got)
+	}
+	if all != "line one *** end\nnext ***\ntail\npartial ***" {
+		t.Fatalf("got %q", all)
+	}
+}
+
+func TestSameRegistry(t *testing.T) {
+	if !sameRegistry("registry.example.com:5000", "https://registry.example.com:5000/") {
+		t.Fatal("same host not matched")
+	}
+	if sameRegistry("registry-1.docker.io", "registry.example.com") {
+		t.Fatal("different host matched")
+	}
+	auth := registryAuth(&agentpb.RegistryAuth{Server: "reg.example.com", Username: "u", Password: "p"})
+	if ac, _ := auth(context.Background(), "registry-1.docker.io", nil, nil); ac.Password != "" {
+		t.Fatal("push credentials sent to another registry")
+	}
+	if ac, _ := auth(context.Background(), "reg.example.com", nil, nil); ac.Password != "p" {
+		t.Fatal("push credentials missing")
+	}
+	if ac, _ := registryAuth(nil)(context.Background(), "reg.example.com", nil, nil); ac.Password != "" {
+		t.Fatal("credentials without push")
+	}
+}
+
+func TestRailpackVersionMatchesModule(t *testing.T) {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		t.Skip("no build info")
+	}
+	for _, d := range bi.Deps {
+		switch d.Path {
+		case "github.com/railwayapp/railpack":
+			if d.Version != RailpackVersion {
+				t.Fatalf("railpack module %s, frontend pinned to %s", d.Version, RailpackVersion)
+			}
+		case "github.com/moby/buildkit":
+			if d.Version != BuildkitVersion {
+				t.Fatalf("buildkit module %s, buildkitd image pinned to %s", d.Version, BuildkitVersion)
+			}
+		}
+	}
+	if !strings.Contains(DefaultRailpackFrontend, ":"+RailpackVersion+"@sha256:") {
+		t.Fatal("frontend image not pinned by tag and digest")
+	}
+}
+
+func TestBuildRejectsBadRequests(t *testing.T) {
+	b, err := New(Config{AllowLocalGit: true, NamePrefix: "berth-test-unit-"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	good := func() *agentpb.Build {
+		return &agentpb.Build{OrgId: "org1", ProjectId: "prj1", ServiceId: "svc1", Image: "berth/svc1:dep1", RepoUrl: "https://example.com/a.git"}
+	}
+	tests := map[string]func(*agentpb.Build){
+		"org id":      func(r *agentpb.Build) { r.OrgId = "../x" },
+		"empty org":   func(r *agentpb.Build) { r.OrgId = "" },
+		"project id":  func(r *agentpb.Build) { r.ProjectId = "a b" },
+		"image":       func(r *agentpb.Build) { r.Image = "" },
+		"image attrs": func(r *agentpb.Build) { r.Image = "x,push=true" },
+		"secret name": func(r *agentpb.Build) { r.BuildSecrets = map[string]string{"A=B": "v"} },
+		"env name":    func(r *agentpb.Build) { r.BuildEnv = map[string]string{"-x": "v"} },
+		"secret as env": func(r *agentpb.Build) {
+			r.BuildSecrets = map[string]string{"K": "v"}
+			r.BuildEnv = map[string]string{"K": "v"}
+		},
+		"http url": func(r *agentpb.Build) { r.RepoUrl = "http://example.com/a.git" },
+	}
+	for name, mut := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := good()
+			mut(r)
+			if _, err := b.Build(context.Background(), r, nil); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+	if _, err := b.Build(context.Background(), nil, nil); err == nil {
+		t.Fatal("nil request accepted")
+	}
+}
+
+func TestBuildErrorsAreRedacted(t *testing.T) {
+	b, err := New(Config{NamePrefix: "berth-test-unit-"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	var logged strings.Builder
+	tok := "ghs_SUPERSECRET"
+	_, err = b.Build(context.Background(), &agentpb.Build{
+		OrgId: "org1", ProjectId: "p", Image: "berth/s:d",
+		RepoUrl: "https://127.0.0.1:1/" + tok + ".git", GitToken: tok,
+	}, func(c []byte) { logged.Write(c) })
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), tok) || strings.Contains(logged.String(), tok) {
+		t.Fatalf("token leaked: err=%v log=%q", err, logged.String())
+	}
+	if errors.Unwrap(err) != nil {
+		t.Fatal("build error exposes its cause")
+	}
+}
+
+func TestBuildCanceled(t *testing.T) {
+	b, err := New(Config{AllowLocalGit: true, NamePrefix: "berth-test-unit-"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = b.Build(ctx, &agentpb.Build{OrgId: "o", ProjectId: "p", Image: "berth/s:d", RepoUrl: "file://" + t.TempDir()}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+}

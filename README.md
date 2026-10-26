@@ -1,0 +1,103 @@
+# Berth
+
+一个轻量的自托管 PaaS。把 GitHub 仓库、Docker 镜像或 docker-compose 部署到自己的服务器上：不停机发布、自动 HTTPS、PR 预览、多服务器、多组织隔离。
+
+- 控制面（`berth-panel`）是一个 Go 二进制：API、界面（内嵌的 TanStack Start SPA）、SQLite、部署编排、证书、节点 gRPC 服务。常驻内存约 30 MB。
+- 每台服务器跑一个 `berth-agent`，通过 mTLS 连回控制面，操作本机的 Docker 和 BuildKit。
+- 入口是 Traefik（file provider，由 agent 原子写入）；证书由控制面用 lego 统一签发。
+- 多服务器之间用自建 Headscale + Tailscale 客户端组内网；UDP 被挡时走 HTTPS 443 中继。
+
+设计和约定见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，接口见 [docs/API.md](docs/API.md)，硬性规则见 [AGENTS.md](AGENTS.md)。平台服务（Cron / Config / Queues / Alarms）的一期、二期设计见 [docs/PLATFORM-SERVICES.md](docs/PLATFORM-SERVICES.md)。
+
+## 能做什么
+
+- **部署来源**：GitHub 仓库（有 Dockerfile 就用，没有就用 Railpack 自动识别）、Docker 镜像、docker-compose 导入、9 个开源应用模板（Umami、n8n、Uptime Kuma、Gitea、Ghost、Vaultwarden、Metabase、Memos、VaultS3）。
+- **不停机**：所有类型都是"新版本健康检查通过后再切流量"，支持蓝绿（默认）、滚动、金丝雀；有状态服务用先停后起。失败自动回滚，可以一键回到任意历史版本。
+- **PR 预览**：连上 GitHub App 后，每个 PR 一个独立环境和地址，PR 里自动评论链接；fork 来的 PR 要成员批准才部署；闲置自动休眠，有人访问再唤醒。预览变量独立，默认不继承生产变量。
+- **数据库**：Postgres / MySQL / Redis / MongoDB / libSQL，部署项目时选择是否添加；凭据自动生成，连接地址注入到关联的服务；每天备份到 S3。
+- **多组织隔离**：每个查询都带组织 ID；变量按组织信封加密、只写不读、日志自动脱敏；每个项目环境一个独立网络；存储卷名只由服务端 ID 组成；构建缓存按组织隔离；节点上用 iptables 禁止用户容器访问内网和宿主机；有 gVisor 时用户容器默认跑在 gVisor 里。
+- **项目配置**：每个项目每个环境一份 JSON（功能开关、限额、地址等，不放机密），页面上看差异后保存、可回滚；应用通过注入的 `BERTH_CONFIG_URL` 和 `BERTH_CONFIG_TOKEN` 从本机 agent 读取，支持 ETag 和长轮询，控制面停了也能读；预览创建时复制生产的配置。
+- **运维**：实时日志、构建日志、CPU/内存/网络图表、通知（webhook / Slack / Telegram / 邮件）、配额、审计日志。
+
+## 本地开发（单机）
+
+需要 Docker。Go 用 `GOTOOLCHAIN=auto`（go.mod 固定了工具链版本），前端用 pnpm。
+
+```sh
+make web            # 构建前端并嵌入 panel
+make build          # bin/berth-panel, bin/berth-agent
+make dev-up         # 开发用 Traefik：:18080 / :18443，API 127.0.0.1:18082，metrics :18083
+
+./bin/berth-panel --data-dir .berth/panel --http 127.0.0.1:7000 --grpc 127.0.0.1:7001 --no-acme
+# 第一次启动没有节点时，会把加入令牌写到 .berth/panel/bootstrap-join.env
+set -a; . .berth/panel/bootstrap-join.env; set +a
+./bin/berth-agent enroll --panel 127.0.0.1:7001 --token "$BERTH_JOIN_TOKEN" --ca-sha256 "$BERTH_CA_SHA256" --data-dir .berth/agent
+./bin/berth-agent run --panel 127.0.0.1:7001 --data-dir .berth/agent --traefik-api http://127.0.0.1:18082 --traefik-metrics http://127.0.0.1:18083/metrics
+```
+
+打开 http://127.0.0.1:7000 完成初始化。没有域名时，应用地址是 `<服务>-<环境>-<组织>.127.0.0.1.sslip.io`，本地访问用
+`curl -k --resolve <host>:18443:127.0.0.1 https://<host>:18443/`。
+
+前端单独开发：`cd web && pnpm dev`（代理到 :7000），或 `pnpm dev:mock` 不需要后端。
+
+测试：
+
+```sh
+make test           # go test ./...
+make test-docker    # 需要 Docker 的集成测试（BuildKit、Railpack、Headscale、MinIO、east-west 等）
+cd web && pnpm typecheck && pnpm build && pnpm screenshots && pnpm e2e:real
+```
+
+## 服务器安装
+
+控制节点：
+
+```sh
+berth-panel --data-dir /var/lib/berth/panel \
+  --panel-url https://berth.example.com --base-domain apps.example.com \
+  --acme-email ops@example.com --http 127.0.0.1:7000 --grpc 0.0.0.0:7001
+```
+
+其他节点：在界面「节点 → 添加节点」拿到一行命令（令牌只显示一次），在新服务器上以 root 执行：
+
+```sh
+curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example.com:7001 --token <令牌> --ca-sha256 <指纹> [--ingress]
+```
+
+脚本会检查 Docker 和 `/dev/net/tun`，校验并安装 agent，注册节点，写 systemd 服务；入口节点还会启动 Traefik（80/443）。
+
+多服务器需要再配：
+
+| 功能 | 参数 |
+|---|---|
+| 节点内网 | `--headscale-url`、`BERTH_HEADSCALE_API_KEY`、`--headscale-login-server`、`--headscale-public-host`、`--derp-host`；控制节点放行 UDP 3478 |
+| 镜像仓库 | `--registry`、`--registry-addr` |
+| 多个入口节点 | `--http <控制节点内网 IP>:7000` |
+| 预览环境通配符证书 | `BERTH_CLOUDFLARE_TOKEN` |
+| GitHub App | `--github-app-id`、`--github-app-slug`、`--github-private-key`、`--github-webhook-secret-file` |
+| 邮件通知 | `--smtp-host`、`--smtp-user`、`--smtp-from`、`BERTH_SMTP_PASSWORD` |
+| 静态 git 克隆令牌（可选） | `BERTH_GIT_TOKEN` 或 `--git-token-file`，必须同时给 `--git-token-hosts`（逗号分隔，主机名精确匹配，含端口）和 `--git-token-orgs`（逗号分隔的组织 id）；只在仓库主机和组织都在名单里时才带上，否则匿名克隆。缺任一名单时令牌不生效。没走 GitHub App 的服务（包括 App 连接被移除的）也一样 |
+
+所有密钥都从文件或环境变量读，不从命令行参数读。
+
+## 目录
+
+```
+cmd/berth-panel, cmd/berth-agent   两个二进制
+internal/core                      共享类型和接口
+internal/panel/...                 控制面：api, store/sqlite, secrets, auth, deploy, routing, certs,
+                                   agentsrv, scheduler, mesh, registry, install, github, previews,
+                                   eastwest, compose, templates, databases, backups, notify, quota, webui
+internal/agent/...                 节点：docker, build, health, traefik, redact, mesh, eastwest, backup
+proto/agent/v1                     控制面 ↔ agent 协议
+web/                               前端（TanStack Start SPA 模式）
+docs/                              架构与 API
+```
+
+## 已知限制
+
+- 没有用真实 GitHub App 跑过端到端（测试用的是模拟的 GitHub API）。fork PR 按 commit 构建依赖 GitHub 的 `refs/pull/*`，需要在真实环境确认。
+- 多节点的组网、访问策略、跨节点代理和隔离规则在容器里验证过，还没在两台真实服务器上跑过完整部署。
+- gVisor：检测到 `runsc` 就用；没装时用普通 runc，节点页会显示警告。
+- 数据库备份只做了备份，恢复按 API 文档里的命令手动执行。
+- 旧版本（存储卷名改成按 ID 生成之前）创建的卷不会迁移。

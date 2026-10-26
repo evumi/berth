@@ -1,0 +1,423 @@
+import * as React from 'react'
+import { createFileRoute } from '@tanstack/react-router'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { BellRing, Mail, MessageSquare, Pencil, Plus, Send, Trash2, Webhook, type LucideIcon } from 'lucide-react'
+import { api, ApiError } from '@/lib/api'
+import { q, qk } from '@/lib/queries'
+import { NOTIFY_EVENTS, type ChannelInput, type ChannelKind, type NotificationChannel, type NotificationSettings } from '@/lib/types'
+import { StaleSettingsError, sameNotifySettings } from '@/lib/notify'
+import { secretInputProps } from '@/lib/form'
+import { cn } from '@/lib/utils'
+import { errorText, useT } from '@/i18n'
+import { can, toastError, useOrgRole } from '@/components/shell'
+import { CopyButton, ErrorState, Mono, Segmented } from '@/components/common'
+import { ConfirmDialog } from '@/components/confirm'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardFooter, CardHeader, Tile } from '@/components/ui/card'
+import { Dialog, DialogContent } from '@/components/ui/dialog'
+import { Field, Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/menu'
+import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
+
+export const Route = createFileRoute('/o/$org/settings/notifications')({
+  component: NotificationsPage,
+})
+
+const KINDS: ChannelKind[] = ['webhook', 'slack', 'telegram', 'email']
+const KIND_ICON: Record<ChannelKind, LucideIcon> = { webhook: Webhook, slack: MessageSquare, telegram: Send, email: Mail }
+
+/** The list as PUT expects it: existing channels by id, secrets omitted (kept server side). */
+function asInputs(items: NotificationChannel[]): ChannelInput[] {
+  return items.map((c) => ({ id: c.id, kind: c.kind, target: c.target || undefined, events: c.events }))
+}
+
+function NotificationsPage() {
+  const t = useT()
+  const { org } = Route.useParams()
+  const qc = useQueryClient()
+  const isOwner = can(useOrgRole(org), 'owner')
+  const settings = useQuery(q.notifications(org))
+  const [editing, setEditing] = React.useState<NotificationChannel | 'new' | null>(null)
+  const [removing, setRemoving] = React.useState<NotificationChannel | null>(null)
+  // PUT replaces the whole list. Reload it first: if someone else changed it since this page
+  // loaded, saving our copy would silently undo their change, so stop and show theirs instead.
+  const put = useMutation({
+    mutationFn: async ({ seen, build }: { seen: NotificationSettings; build: (cur: NotificationSettings) => { language?: string; items: ChannelInput[] } }) => {
+      const fresh = await qc.fetchQuery({ ...q.notifications(org), staleTime: 0 })
+      if (!sameNotifySettings(seen, fresh)) throw new StaleSettingsError()
+      return api.putNotifications(org, build(fresh))
+    },
+    // A new or edited channel carries its webhook URL / bot token.
+    gcTime: 0,
+    onSuccess: (s) => qc.setQueryData(qk.notifications(org), s),
+  })
+  const putError = (e: unknown) => (e instanceof StaleSettingsError ? toast(t.notify.changedElsewhere, 'info') : toastError(t, e))
+
+  if (settings.isPending) {
+    return (
+      <Card className="p-5">
+        <Skeleton className="h-4 w-40" />
+        <Skeleton className="mt-4 h-10 w-full" />
+      </Card>
+    )
+  }
+  if (settings.isError) {
+    if (settings.error instanceof ApiError && settings.error.code === 'unavailable')
+      return (
+        <Callout tone="warn" title={t.notify.unavailableTitle}>
+          {t.notify.unavailableBody}
+        </Callout>
+      )
+    return <ErrorState error={settings.error} onRetry={() => settings.refetch()} />
+  }
+  const data = settings.data
+  const items = data.items
+
+  return (
+    <div className="flex flex-col gap-6">
+      {!isOwner && <Callout>{t.notify.ownerOnly}</Callout>}
+      <Card>
+        <CardHeader
+          className="px-5 pt-5"
+          title={t.notify.title}
+          description={t.notify.subtitle}
+          actions={
+            isOwner &&
+            items.length > 0 && (
+              <Button variant="primary" size="sm" onClick={() => setEditing('new')}>
+                <Plus />
+                {t.notify.add}
+              </Button>
+            )
+          }
+        />
+        {items.length === 0 ? (
+          <div>
+            <EmptyState
+              icon={BellRing}
+              title={t.notify.emptyTitle}
+              body={t.notify.emptyBody}
+              className="py-10"
+              action={
+                isOwner && (
+                  <Button variant="primary" onClick={() => setEditing('new')}>
+                    <Plus />
+                    {t.notify.add}
+                  </Button>
+                )
+              }
+            />
+          </div>
+        ) : (
+          <ul className="mt-4 divide-y divide-border-light border-t border-border-light">
+            {items.map((c) => {
+              const Icon = KIND_ICON[c.kind]
+              return (
+                <li key={c.id} className="flex items-start gap-3 px-5 py-4">
+                  <Tile sm>
+                    <Icon />
+                  </Tile>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-h-8 flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="text-base font-medium text-title">{t.notify.kinds[c.kind]}</span>
+                      <span className="min-w-0 truncate font-desc text-sm text-description">
+                        <ChannelSummary c={c} />
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {c.events.length === 0 ? (
+                        <Badge tone="accent">{t.notify.allEvents}</Badge>
+                      ) : (
+                        c.events.map((e) => (
+                          <Badge key={e} tone="neutral">
+                            {t.notify.events[e] ?? e}
+                          </Badge>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                  {isOwner && (
+                    <div className="flex shrink-0 gap-1">
+                      <Button size="icon-sm" variant="ghost" aria-label={`${t.common.edit} ${t.notify.kinds[c.kind]}`} onClick={() => setEditing(c)}>
+                        <Pencil />
+                      </Button>
+                      <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.common.remove} ${t.notify.kinds[c.kind]}`} onClick={() => setRemoving(c)}>
+                        <Trash2 />
+                      </Button>
+                    </div>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </Card>
+      <Card>
+        <CardHeader className="px-5 pt-5" title={t.notify.language} description={t.notify.languageHint} />
+        <div className="px-5 pb-5 pt-3">
+          <Segmented
+            value={data.language}
+            onChange={(language) =>
+              put.mutate(
+                { seen: data, build: (cur) => ({ language, items: asInputs(cur.items) }) },
+                { onSuccess: () => toast(t.orgSettings.saveOk), onError: putError },
+              )
+            }
+            options={[
+              { value: 'zh', label: '中文' },
+              { value: 'en', label: 'English' },
+            ]}
+            className={cn(!isOwner && 'pointer-events-none opacity-60')}
+          />
+        </div>
+        <CardFooter className="min-h-14 justify-start rounded-b-lg bg-fill-weak px-5 py-3">
+          <span className="font-desc text-sm text-description">{t.orgSettings.terminalFooter}</span>
+        </CardFooter>
+      </Card>
+
+      <ChannelDialog
+        key={editing === 'new' ? 'new' : editing?.id ?? 'none'}
+        open={!!editing}
+        channel={editing === 'new' ? null : editing}
+        onOpenChange={(o) => !o && setEditing(null)}
+        onSave={(input) =>
+          new Promise<void>((resolve, reject) => {
+            const build = (cur: NotificationSettings) => ({
+              language: cur.language,
+              items: editing === 'new' ? [...asInputs(cur.items), input] : asInputs(cur.items).map((x) => (x.id === input.id ? input : x)),
+            })
+            put.mutate(
+              { seen: data, build },
+              {
+                onSuccess: () => {
+                  toast(t.notify.saved)
+                  setEditing(null)
+                  resolve()
+                },
+                onError: (e) => reject(e),
+              },
+            )
+          })
+        }
+      />
+      <ConfirmDialog
+        open={!!removing}
+        onOpenChange={(o) => !o && setRemoving(null)}
+        title={t.notify.removeTitle}
+        body={removing ? t.notify.removeBody(t.notify.kinds[removing.kind]) : ''}
+        danger
+        confirmLabel={t.common.remove}
+        loading={put.isPending}
+        onConfirm={() =>
+          removing &&
+          put.mutate(
+            { seen: data, build: (cur) => ({ language: cur.language, items: asInputs(cur.items.filter((c) => c.id !== removing.id)) }) },
+            { onSuccess: () => setRemoving(null), onError: (e) => (setRemoving(null), putError(e)) },
+          )
+        }
+      />
+    </div>
+  )
+}
+
+function ChannelSummary({ c }: { c: NotificationChannel }) {
+  const t = useT()
+  const secret = c.secret_last4 ? <Mono className="text-description">••••{c.secret_last4}</Mono> : null
+  if (c.kind === 'email') return <Mono>{c.target}</Mono>
+  if (c.kind === 'telegram')
+    return (
+      <>
+        <Mono>{c.target}</Mono> · {t.notify.fields.bot_token} {secret}
+      </>
+    )
+  return (
+    <>
+      {t.notify.fields.url} {secret}
+    </>
+  )
+}
+
+function randomSecret() {
+  const b = new Uint8Array(24)
+  crypto.getRandomValues(b)
+  return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
+}
+
+function ChannelDialog({
+  open,
+  channel,
+  onOpenChange,
+  onSave,
+}: {
+  open: boolean
+  channel: NotificationChannel | null
+  onOpenChange: (v: boolean) => void
+  onSave: (c: ChannelInput) => Promise<void>
+}) {
+  const t = useT()
+  const [kind, setKind] = React.useState<ChannelKind>(channel?.kind ?? 'webhook')
+  const [target, setTarget] = React.useState(channel?.target ?? '')
+  const [url, setUrl] = React.useState('')
+  const [signing, setSigning] = React.useState('')
+  const [token, setToken] = React.useState('')
+  const [events, setEvents] = React.useState<string[]>(channel?.events ?? [])
+  const [error, setError] = React.useState<unknown>(null)
+  const [saving, setSaving] = React.useState(false)
+  const editing = !!channel
+  const kept = (last4?: string) => (editing && last4 ? t.notify.keepSecret(last4) : undefined)
+
+  const missing =
+    (kind === 'webhook' && !editing && (!url.trim() || signing.length < 16)) ||
+    (kind === 'webhook' && signing && signing.length < 16) ||
+    (kind === 'slack' && !editing && !url.trim()) ||
+    (kind === 'telegram' && (!target.trim() || (!editing && !token.trim()))) ||
+    (kind === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target.trim()))
+
+  async function save() {
+    setError(null)
+    setSaving(true)
+    const input: ChannelInput = {
+      id: channel?.id,
+      kind,
+      events,
+      target: kind === 'telegram' || kind === 'email' ? target.trim() : undefined,
+      ...(url.trim() && (kind === 'webhook' || kind === 'slack') ? { url: url.trim() } : {}),
+      ...(signing && kind === 'webhook' ? { signing_secret: signing } : {}),
+      ...(token.trim() && kind === 'telegram' ? { bot_token: token.trim() } : {}),
+    }
+    try {
+      await onSave(input)
+    } catch (e) {
+      setError(e)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const all = events.length === 0
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        title={editing ? t.notify.editTitle : t.notify.addTitle}
+        description={t.notify.secretsHint}
+        className="sm:max-w-xl"
+        footer={
+          <>
+            <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
+            <Button variant="primary" loading={saving} disabled={!!missing} onClick={() => void save()}>
+              {t.common.save}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-5">
+          {!editing && (
+            <div role="radiogroup" aria-label={t.notify.addTitle} className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {KINDS.map((k) => {
+                const Icon = KIND_ICON[k]
+                const on = kind === k
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    role="radio"
+                    aria-checked={on}
+                    onClick={() => setKind(k)}
+                    className={cn(
+                      'flex items-center gap-2 rounded-lg border border-border-light bg-surface-medium p-2.5 text-left sm:flex-col sm:items-start sm:p-3 transition-colors hover:bg-fill-weak',
+                      on && 'border-primary bg-fill-weak shadow-[inset_0_0_0_1px_var(--primary)]',
+                    )}
+                  >
+                    <Tile sm className={cn('size-7 rounded-[9px]', on && 'bg-surface text-title')}>
+                      <Icon />
+                    </Tile>
+                    <span className="text-base font-medium text-title">{t.notify.kinds[k]}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+          {(kind === 'webhook' || kind === 'slack') && (
+            <Field label={kind === 'slack' ? t.notify.fields.slackUrl : t.notify.fields.url} htmlFor="n-url" hint={kept(channel?.secret_last4) ?? (kind === 'slack' ? t.notify.slackHint : t.notify.webhookHint)}>
+              <Input
+                id="n-url"
+                inputMode="url"
+                {...secretInputProps}
+                placeholder={kind === 'slack' ? 'https://hooks.slack.com/services/…' : 'https://example.com/hooks/berth'}
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                className="font-mono"
+              />
+            </Field>
+          )}
+          {kind === 'webhook' && (
+            <Field
+              label={t.notify.fields.signing_secret}
+              htmlFor="n-sign"
+              hint={signing && signing.length < 16 ? undefined : editing ? t.notify.keepSigning : t.notify.signingHint}
+              error={signing && signing.length < 16 ? t.notify.signingShort : undefined}
+            >
+              <div className="flex items-center gap-2">
+                <Input id="n-sign" {...secretInputProps} value={signing} onChange={(e) => setSigning(e.target.value)} className="font-mono" />
+                {signing ? <CopyButton value={signing} /> : null}
+                <Button type="button" size="lg" onClick={() => setSigning(randomSecret())}>
+                  {t.notify.generate}
+                </Button>
+              </div>
+            </Field>
+          )}
+          {kind === 'telegram' && (
+            <>
+              <Field label={t.notify.fields.bot_token} htmlFor="n-token" hint={kept(channel?.secret_last4) ?? t.notify.telegramTokenHint}>
+                <Input id="n-token" {...secretInputProps} value={token} onChange={(e) => setToken(e.target.value)} className="font-mono" placeholder="123456:ABC-DEF…" />
+              </Field>
+              <Field label={t.notify.fields.chat} htmlFor="n-chat" hint={t.notify.telegramChatHint}>
+                <Input id="n-chat" value={target} onChange={(e) => setTarget(e.target.value)} className="font-mono" placeholder="-1001234567890 / @channel" />
+              </Field>
+            </>
+          )}
+          {kind === 'email' && (
+            <Field label={t.notify.fields.email} htmlFor="n-email" hint={t.notify.emailHint}>
+              <Input id="n-email" type="email" value={target} onChange={(e) => setTarget(e.target.value)} placeholder="ops@example.com" />
+            </Field>
+          )}
+
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-base font-medium text-title">{t.notify.eventsLabel}</div>
+                <p className="font-desc text-xs text-description">{t.notify.eventsHint}</p>
+              </div>
+              <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-base text-subtitle">
+                <Switch checked={all} onCheckedChange={(v) => setEvents(v ? [] : ['deployment.failed'])} aria-label={t.notify.allEvents} />
+                {t.notify.allEvents}
+              </label>
+            </div>
+            {!all && (
+              <div className="grid gap-0.5 rounded-lg border border-border-light bg-fill-weak p-1.5 sm:grid-cols-2">
+                {NOTIFY_EVENTS.map((e) => (
+                  <label key={e} className="flex min-h-9 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-base text-body hover:bg-fill">
+                    <input
+                      type="checkbox"
+                      checked={events.includes(e)}
+                      onChange={(ev) => setEvents((cur) => (ev.target.checked ? [...cur, e] : cur.filter((x) => x !== e)))}
+                      className="size-4 shrink-0 accent-[var(--primary)]"
+                    />
+                    {t.notify.events[e]}
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+          {error != null &&
+            (error instanceof StaleSettingsError ? (
+              <Callout tone="warn">{t.notify.changedElsewhere}</Callout>
+            ) : (
+              <Callout tone="danger">{errorText(t, error)}</Callout>
+            ))}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}

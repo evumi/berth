@@ -1,0 +1,164 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// ErrCSRF is returned by RequireCSRF; it wraps core.ErrForbidden.
+var ErrCSRF = fmt.Errorf("missing or invalid CSRF token: %w", core.ErrForbidden)
+
+type ctxKey int
+
+const (
+	userKey ctxKey = iota
+	sessionKey
+	memberKey
+)
+
+// UserFrom returns the authenticated user or nil.
+func UserFrom(ctx context.Context) *core.User {
+	u, _ := ctx.Value(userKey).(*core.User)
+	return u
+}
+
+// SessionHashFrom returns the current session's token hash or nil.
+func SessionHashFrom(ctx context.Context) []byte {
+	h, _ := ctx.Value(sessionKey).([]byte)
+	return h
+}
+
+// MembershipFrom returns the caller's membership in the org of the current route, or nil.
+func MembershipFrom(ctx context.Context) *core.Membership {
+	m, _ := ctx.Value(memberKey).(*core.Membership)
+	return m
+}
+
+// WithUser and WithMembership are for tests and for code that authenticates by other means.
+func WithUser(ctx context.Context, u *core.User) context.Context {
+	return context.WithValue(ctx, userKey, u)
+}
+func WithMembership(ctx context.Context, m *core.Membership) context.Context {
+	return context.WithValue(ctx, memberKey, m)
+}
+
+// Require checks that the caller's membership in the current org has at least level.
+// No membership is ErrNotFound (the org is invisible), too low a role is ErrForbidden.
+func Require(ctx context.Context, level core.Role) error {
+	m := MembershipFrom(ctx)
+	if m == nil {
+		return fmt.Errorf("org: %w", core.ErrNotFound)
+	}
+	if !m.Role.Can(level) {
+		return fmt.Errorf("requires %s role: %w", level, core.ErrForbidden)
+	}
+	return nil
+}
+
+// Middleware builds the HTTP middleware. OnError writes an error response (the API's mapper).
+type Middleware struct {
+	Store   store.Store
+	Now     func() time.Time
+	OnError func(w http.ResponseWriter, r *http.Request, err error)
+}
+
+func (m *Middleware) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+
+func (m *Middleware) fail(w http.ResponseWriter, r *http.Request, err error) {
+	if m.OnError != nil {
+		m.OnError(w, r, err)
+		return
+	}
+	http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+}
+
+// LoadUser attaches the session's user to the context when the cookie is valid. It never
+// rejects; use RequireUser for that.
+func (m *Middleware) LoadUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := SessionToken(r)
+		if tok == "" || len(tok) > 128 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		h := HashToken(tok)
+		u, err := m.Store.System().SessionUser(r.Context(), h, m.now())
+		if err != nil {
+			if !errors.Is(err, core.ErrNotFound) {
+				m.fail(w, r, err)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx := context.WithValue(WithUser(r.Context(), u), sessionKey, h)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// RequireUser rejects unauthenticated requests with ErrUnauthorized.
+func (m *Middleware) RequireUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if UserFrom(r.Context()) == nil {
+			m.fail(w, r, fmt.Errorf("login required: %w", core.ErrUnauthorized))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireCSRF rejects unsafe requests that fail the double-submit check with ErrForbidden.
+func (m *Middleware) RequireCSRF(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !CheckCSRF(r) {
+			m.fail(w, r, ErrCSRF)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireMember loads the caller's membership in the org named by orgID(r). Non-members get
+// ErrNotFound so org ids cannot be probed. Must run after RequireUser.
+func (m *Middleware) RequireMember(orgID func(*http.Request) string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u := UserFrom(r.Context())
+			id := orgID(r)
+			if u == nil || id == "" {
+				m.fail(w, r, fmt.Errorf("org: %w", core.ErrNotFound))
+				return
+			}
+			mem, err := m.Store.System().Membership(r.Context(), id, u.ID)
+			if err != nil {
+				m.fail(w, r, err)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(WithMembership(r.Context(), mem)))
+		})
+	}
+}
+
+// RequireRole rejects callers whose membership is below level.
+func (m *Middleware) RequireRole(level core.Role) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := Require(r.Context(), level); err != nil {
+				m.fail(w, r, err)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}

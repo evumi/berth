@@ -1,0 +1,142 @@
+import { useSyncExternalStore } from 'react'
+import { zh, type Messages } from './zh'
+import { en } from './en'
+import { ApiError } from '@/lib/api'
+
+export type Lang = 'zh' | 'en'
+const KEY = 'berth_lang'
+const dicts: Record<Lang, Messages> = { zh, en }
+
+function initial(): Lang {
+  try {
+    const v = localStorage.getItem(KEY)
+    if (v === 'zh' || v === 'en') return v
+  } catch {
+    // storage blocked
+  }
+  return 'zh'
+}
+
+let lang: Lang = typeof window === 'undefined' ? 'zh' : initial()
+const subs = new Set<() => void>()
+
+function applyHtmlLang() {
+  if (typeof document !== 'undefined') document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
+}
+applyHtmlLang()
+
+export function setLang(l: Lang) {
+  lang = l
+  try {
+    localStorage.setItem(KEY, l)
+  } catch {
+    // ignore
+  }
+  applyHtmlLang()
+  subs.forEach((f) => f())
+}
+
+function subscribe(f: () => void) {
+  subs.add(f)
+  return () => subs.delete(f)
+}
+
+export function useLang(): Lang {
+  return useSyncExternalStore(subscribe, () => lang, () => 'zh' as Lang)
+}
+
+export function useT(): Messages {
+  return dicts[useLang()]
+}
+
+export function getT(): Messages {
+  return dicts[lang]
+}
+
+/** Turns any thrown value into a sentence that says what to do next. */
+/**
+ * 429 quota_exceeded messages carry the numbers (internal/panel/quota); say them in the UI
+ * language. Unknown shapes fall back to the generic sentence plus the server's text.
+ */
+export function quotaText(t: Messages, msg: string): string | undefined {
+  const q = t.quota.errors
+  let m = /limit of (\d+) services \(it has (\d+); this would add (\d+)\)/.exec(msg)
+  if (m) return q.services(+m[1]!, +m[2]!, +m[3]!)
+  m = /services would use (\d+) MB of memory .*the limit is (\d+) MB/.exec(msg)
+  if (m) return q.memory(+m[1]!, +m[2]!)
+  m = /services would use (\d+) millicores .*the limit is (\d+)/.exec(msg)
+  if (m) return q.cpu(+m[1]!, +m[2]!)
+  m = /cannot deploy (.+?): the org's services use (\d+) MB of memory; the limit is (\d+) MB/.exec(msg)
+  if (m) return q.deployMemory(m[1]!, +m[2]!, +m[3]!)
+  m = /cannot deploy (.+?): the org's services use (\d+) millicores; the limit is (\d+)/.exec(msg)
+  if (m) return q.deployCpu(m[1]!, +m[2]!, +m[3]!)
+  m = /cannot deploy (.+?): the org has (\d+) services; the limit is (\d+)/.exec(msg)
+  if (m) return q.deployServices(m[1]!, +m[2]!, +m[3]!)
+  m = /limit of (\d+) preview environments/.exec(msg)
+  if (m) return q.previews(+m[1]!)
+  return undefined
+}
+
+export function errorText(t: Messages, err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.code === 'quota_exceeded') {
+      const q = quotaText(t, err.message)
+      if (q) return `${q} ${t.quota.errors.fix}`
+    }
+    const base = (t.errors as Record<string, unknown>)[err.code]
+    const msg = typeof base === 'string' ? base : t.errors.generic
+    // Server messages are human readable and secret-free; show them for validation-type errors.
+    if ((err.code === 'invalid' || err.code === 'conflict' || err.code === 'quota_exceeded') && err.message) {
+      return `${msg} ${t.errors.detail(err.message)}`
+    }
+    return msg
+  }
+  if (err instanceof Error) return err.message
+  return t.errors.generic
+}
+
+const rtf = {
+  zh: new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' }),
+  en: new Intl.RelativeTimeFormat('en', { numeric: 'auto' }),
+}
+
+export function relTime(l: Lang, iso: string | undefined, now = Date.now()): string {
+  if (!iso) return '—'
+  const t = Date.parse(iso)
+  if (Number.isNaN(t) || t <= 0) return '—'
+  const s = Math.round((t - now) / 1000)
+  const abs = Math.abs(s)
+  const f = rtf[l]
+  if (abs < 45) return f.format(0, 'second')
+  if (abs < 3600) return f.format(Math.round(s / 60), 'minute')
+  if (abs < 86400) return f.format(Math.round(s / 3600), 'hour')
+  if (abs < 86400 * 30) return f.format(Math.round(s / 86400), 'day')
+  return fmtDate(l, iso)
+}
+
+export function fmtDate(l: Lang, iso: string | undefined): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '—'
+  return d.toLocaleDateString(l === 'zh' ? 'zh-CN' : 'en', { year: 'numeric', month: 'short', day: 'numeric' })
+}
+
+export function fmtDateTime(l: Lang, iso: string | undefined): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '—'
+  return d.toLocaleString(l === 'zh' ? 'zh-CN' : 'en', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+export function fmtDuration(t: Messages, ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return t.common.seconds(s)
+  const m = Math.floor(s / 60)
+  const r = s % 60
+  return r ? `${t.common.minutes(m)} ${t.common.seconds(r)}` : t.common.minutes(m)
+}

@@ -1,0 +1,1740 @@
+// Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
+// src/lib/api.ts, so production builds do not contain it.
+import * as F from './fixtures'
+import type { Deployment, DeployStatus, Domain, LogLine, Service, VariableInput } from '@/lib/types'
+import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
+
+const BASE = '/api/v1'
+const ME = 'usr_lin'
+
+// ?mock=fresh → first-run setup; ?mock=loggedout → login page. Persisted per tab.
+const mode = (() => {
+  if (typeof window === 'undefined') return 'in'
+  const p = new URLSearchParams(location.search).get('mock')
+  if (p) sessionStorage.setItem('berth_mock', p)
+  return sessionStorage.getItem('berth_mock') ?? 'in'
+})()
+// Extra switches, also persisted per tab:
+//   ?gh=connected (default) | none (app configured, nothing installed) | off (no GitHub App)
+//   ?logs=down → the log stream answers 503 like a panel without a log source
+//   ?enroll=off → join tokens answer 503 (single-node panel)
+function flag(name: string, fallback: string): string {
+  if (typeof window === 'undefined') return fallback
+  const p = new URLSearchParams(location.search).get(name)
+  if (p) sessionStorage.setItem(`berth_mock_${name}`, p)
+  return sessionStorage.getItem(`berth_mock_${name}`) ?? fallback
+}
+const ghMode = flag('gh', 'connected')
+const logsDown = flag('logs', 'up') === 'down'
+const enrollOff = flag('enroll', 'on') === 'off'
+// ?quota=full → deploys answer 429 like an org over its memory limit
+const quotaFull = flag('quota', 'ok') === 'full'
+const ghConnected = ghMode === 'connected'
+// ?admin=0 → the signed-in user is not a platform admin
+const platformAdmin = flag('admin', '1') !== '0'
+// ?role=member|viewer → the signed-in user has that role in org_harbor (default owner)
+const roleOverride = flag('role', 'owner')
+// ?term=limit → every terminal answers session_limit; ?term=noshell → no_shell
+const termMode = flag('term', 'ok')
+// ?termmembers=1 → org_harbor lets members use the terminal
+if (flag('termmembers', '0') === '1') F.orgs[0]!.terminal_for_members = true
+// ?faildeps=35 → web's live deployment sits behind that many newer failed ones
+if (Number(flag('faildeps', '0')) > 0) F.addFailedRun(Number(flag('faildeps', '0')))
+
+let needsSetup = mode === 'fresh'
+let loggedIn = mode !== 'fresh' && mode !== 'loggedout'
+if (loggedIn && typeof document !== 'undefined') document.cookie = 'berth_csrf=mock-csrf; path=/'
+
+function json(status: number, body: unknown) {
+  return new Response(body === undefined ? null : JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+const err = (status: number, code: string, message: string, field?: string) =>
+  json(status, { error: { code, message, field } })
+const list = <T,>(items: T[]) => json(200, { items, next: '' })
+
+type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
+const routes: [string, RegExp, Handler][] = []
+const on = (method: string, pattern: string, h: Handler) =>
+  routes.push([method, new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), h])
+
+let idSeq = 1000
+const rid = (p: string) => `${p}_${(idSeq++).toString(36)}${Math.random().toString(36).slice(2, 10)}`
+
+// ---------- auth ----------
+on('GET', '/setup', () => json(200, { needs_setup: needsSetup }))
+on('POST', '/setup', (_m, b) => {
+  if (!needsSetup) return err(409, 'conflict', 'already set up')
+  if (!b.password || b.password.length < 8) return err(422, 'invalid', 'password too short', 'password')
+  needsSetup = false
+  loggedIn = true
+  document.cookie = 'berth_csrf=mock-csrf; path=/'
+  sessionStorage.setItem('berth_mock', 'in')
+  F.users[0]!.name = b.name
+  F.users[0]!.email = b.email
+  F.orgs[0]!.name = b.org_name
+  return json(200, { user: F.users[0] })
+})
+on('POST', '/auth/login', (_m, b) => {
+  if (b.password !== 'berth1234' && b.password !== 'password') return err(401, 'unauthorized', 'bad credentials')
+  loggedIn = true
+  document.cookie = 'berth_csrf=mock-csrf; path=/'
+  sessionStorage.setItem('berth_mock', 'in')
+  return json(200, { user: F.users[0] })
+})
+on('POST', '/auth/logout', () => {
+  loggedIn = false
+  sessionStorage.setItem('berth_mock', 'loggedout')
+  return json(204, undefined)
+})
+on('GET', '/me', () =>
+  json(200, {
+    user: F.users[0],
+    orgs: F.memberships
+      .filter((m) => m.user_id === ME)
+      .map((m) => ({
+        org: F.orgs.find((o) => o.id === m.org_id),
+        role: m.org_id === 'org_harbor' && ['owner', 'member', 'viewer'].includes(roleOverride) ? roleOverride : m.role,
+      })),
+    platform_admin: platformAdmin,
+    base_domain: 'berth.example.com',
+    public_ip: '203.0.113.10',
+  }),
+)
+on('POST', '/orgs', (_m, b) => {
+  const org = { ...F.orgs[1]!, id: rid('org'), name: b.name, slug: b.name.toLowerCase(), created_at: new Date().toISOString() }
+  F.orgs.push(org)
+  F.memberships.push({ org_id: org.id, user_id: ME, role: 'owner', created_at: org.created_at })
+  return json(201, org)
+})
+
+// ---------- org ----------
+on('GET', '/orgs/:org', (m) => {
+  const o = F.orgs.find((x) => x.id === m[1])
+  return o ? json(200, o) : err(404, 'not_found', 'org not found')
+})
+on('PATCH', '/orgs/:org', (m, b) => {
+  const o = F.orgs.find((x) => x.id === m[1])
+  if (!o) return err(404, 'not_found', 'org not found')
+  Object.assign(o, b)
+  return json(200, o)
+})
+on('GET', '/orgs/:org/members', (m) => list(F.membersOf(m[1]!)))
+on('POST', '/orgs/:org/members', (m, b) => {
+  const u = F.users.find((x) => x.email === b.email)
+  if (!u) return err(404, 'not_found', `no user with email ${b.email}`, 'email')
+  if (F.memberships.some((x) => x.org_id === m[1] && x.user_id === u.id)) return err(409, 'conflict', 'already a member', 'email')
+  F.memberships.push({ org_id: m[1]!, user_id: u.id, role: b.role, created_at: new Date().toISOString() })
+  return json(201, { user: u, role: b.role })
+})
+on('PATCH', '/orgs/:org/members/:user', (m, b) => {
+  const ms = F.memberships.find((x) => x.org_id === m[1] && x.user_id === m[2])
+  if (!ms) return err(404, 'not_found', 'member not found')
+  const owners = F.memberships.filter((x) => x.org_id === m[1] && x.role === 'owner')
+  if (ms.role === 'owner' && b.role !== 'owner' && owners.length === 1) return err(409, 'conflict', 'last owner cannot be demoted')
+  ms.role = b.role
+  return json(200, { user: F.users.find((u) => u.id === m[2]), role: ms.role })
+})
+on('DELETE', '/orgs/:org/members/:user', (m) => {
+  const i = F.memberships.findIndex((x) => x.org_id === m[1] && x.user_id === m[2])
+  if (i < 0) return err(404, 'not_found', 'member not found')
+  F.memberships.splice(i, 1)
+  return json(204, undefined)
+})
+on('GET', '/orgs/:org/audit', (m, _b, url) => {
+  const before = url.searchParams.get('before')
+  let items = F.audit.filter((a) => a.org_id === m[1])
+  if (before) items = items.filter((a) => a.at < before)
+  const page = items.slice(0, 8)
+  return json(200, { items: page, next: items.length > 8 ? page[page.length - 1]!.at : '' })
+})
+
+// ---------- projects ----------
+// Like the API: protection and toolbar always present, server defaults filled in.
+const projectView = (p: (typeof F.projects)[number]) => ({
+  ...p,
+  preview_copy_keys: p.preview_copy_keys ?? [],
+  protection: { previews: true, production: false, forward_user: false, ...p.protection },
+  toolbar: { previews: true, production: false, ...p.toolbar },
+})
+on('GET', '/orgs/:org/projects', (m) => list(F.projects.filter((p) => p.org_id === m[1]).map(projectView)))
+on('POST', '/orgs/:org/projects', (m, b) => {
+  if (!b.name?.trim()) return err(422, 'invalid', 'name is required', 'name')
+  const p = {
+    id: rid('prj'),
+    org_id: m[1]!,
+    slug: b.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'project',
+    name: b.name,
+    created_at: new Date().toISOString(),
+    previews_enabled: false,
+    preview_idle_hours: 24,
+  }
+  F.projects.push(p)
+  const e = {
+    id: rid('env'),
+    org_id: m[1]!,
+    project_id: p.id,
+    kind: 'production' as const,
+    name: 'production',
+    status: 'active' as const,
+    created_at: p.created_at,
+  }
+  F.environments.push(e)
+  return json(201, { project: p, production_environment: e })
+})
+on('GET', '/orgs/:org/projects/:p', (m) => {
+  const p = F.projects.find((x) => x.org_id === m[1] && x.id === m[2])
+  return p ? json(200, projectView(p)) : err(404, 'not_found', 'project not found')
+})
+on('PATCH', '/orgs/:org/projects/:p', (m, b) => {
+  const p = F.projects.find((x) => x.org_id === m[1] && x.id === m[2])
+  if (!p) return err(404, 'not_found', 'project not found')
+  if (b.preview_copy_keys !== undefined) {
+    const keys = b.preview_copy_keys as string[]
+    if (keys.length > 200) return err(422, 'invalid', 'at most 200 keys', 'preview_copy_keys')
+    const bad = keys.find((k) => !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) || k.toUpperCase().startsWith('BERTH_'))
+    if (bad) return err(422, 'invalid', `invalid variable key "${bad}"`, 'preview_copy_keys')
+    b.preview_copy_keys = [...new Set(keys)].sort()
+  }
+  const { protection, toolbar, ...rest } = b
+  Object.assign(p, rest)
+  // Partial objects patch field by field.
+  const cur = projectView(p)
+  if (protection) p.protection = { ...cur.protection, ...protection }
+  if (toolbar) p.toolbar = { ...cur.toolbar, ...toolbar }
+  return json(200, projectView(p))
+})
+on('DELETE', '/orgs/:org/projects/:p', (m) => {
+  const i = F.projects.findIndex((x) => x.org_id === m[1] && x.id === m[2])
+  if (i < 0) return err(404, 'not_found', 'project not found')
+  F.projects.splice(i, 1)
+  const gone = F.services.filter((x) => x.project_id === m[2])
+  for (const g of gone) F.services.splice(F.services.indexOf(g), 1)
+  return json(200, teardownReport(gone))
+})
+function teardownReport(svcs: { id: string; org_id: string; volumes?: { name: string }[] }[]) {
+  return {
+    services: svcs.map((x) => x.id),
+    containers_stopped: svcs.length,
+    containers_queued: 0,
+    deployments_cancelled: 0,
+    volumes_removed: svcs.flatMap((x) => (x.volumes ?? []).map((v) => `berth-${x.org_id}-${x.id}-env-${v.name}`)),
+    volumes_queued: 0,
+    domains: [],
+    external_ports: [],
+    unlinked_variables: [],
+  }
+}
+// Like the real API, deleted previews are listed too (status "deleted"); the UI hides them.
+on('GET', '/orgs/:org/projects/:p/environments', (m) =>
+  list(F.environments.filter((e) => e.org_id === m[1] && e.project_id === m[2])),
+)
+on('POST', '/orgs/:org/environments/:env/approve', (m, b) => {
+  const e = F.environments.find((x) => x.id === m[2])
+  if (!e) return err(404, 'not_found', 'environment not found')
+  if (e.status !== 'pending_approval') return err(409, 'conflict', 'environment is not waiting for approval')
+  if (b?.head_sha && b.head_sha !== e.head_sha) return err(409, 'conflict', 'a newer commit is waiting for approval')
+  e.status = 'active'
+  e.last_active = new Date().toISOString()
+  e.url = `https://web-pr-${e.pr_number}.harbor.preview.berth.example.com`
+  for (const s of F.services.filter((x) => x.project_id === e.project_id)) createDeployment(s, e.id, 'pr')
+  return json(200, e)
+})
+// ---------- share links ----------
+on('GET', '/orgs/:org/environments/:env/share-links', (m) => {
+  const e = F.environments.find((x) => x.org_id === m[1] && x.id === m[2])
+  if (!e) return err(404, 'not_found', 'environment not found')
+  return list(F.shareLinks.filter((l) => l.environment_id === e.id).sort((a, b) => b.created_at.localeCompare(a.created_at)))
+})
+on('POST', '/orgs/:org/environments/:env/share-links', (m, b) => {
+  const e = F.environments.find((x) => x.org_id === m[1] && x.id === m[2])
+  if (!e) return err(404, 'not_found', 'environment not found')
+  const ttl = b?.ttl_hours ?? 24
+  if (!Number.isInteger(ttl) || ttl < 1 || ttl > 168) return err(422, 'invalid', 'ttl_hours must be between 1 and 168', 'ttl_hours')
+  const p = F.projects.find((x) => x.id === e.project_id)!
+  const pv = projectView(p)
+  if (!(e.kind === 'production' ? pv.protection.production : pv.protection.previews))
+    return err(409, 'conflict', 'the environment is not protected')
+  const host = e.url ? new URL(e.url).host : F.domains.find((d) => d.environment_id === e.id && d.generated)?.hostname
+  if (!host) return err(409, 'conflict', 'the environment has no hostname yet')
+  const me = F.users.find((u) => u.id === ME)!
+  const now = Date.now()
+  const l = {
+    id: rid('shl'),
+    org_id: m[1]!,
+    environment_id: e.id,
+    host,
+    created_by: me.id,
+    created_by_email: me.email,
+    created_at: new Date(now).toISOString(),
+    expires_at: new Date(now + ttl * 3_600_000).toISOString(),
+    revoked_at: null,
+  }
+  F.shareLinks.push(l)
+  return json(201, { share_link: l, url: `https://${host}/?_berth_share=mock.${l.id}.signature` })
+})
+on('DELETE', '/orgs/:org/share-links/:id', (m) => {
+  const l = F.shareLinks.find((x) => x.org_id === m[1] && x.id === m[2])
+  if (!l) return err(404, 'not_found', 'share link not found')
+  l.revoked_at ??= new Date().toISOString()
+  return json(204, undefined)
+})
+on('POST', '/orgs/:org/environments/:env/wake', (m) => {
+  const e = F.environments.find((x) => x.id === m[2])
+  if (!e) return err(404, 'not_found', 'environment not found')
+  if (e.status === 'active') return json(200, e)
+  if (e.status !== 'sleeping') return err(409, 'conflict', 'only a sleeping preview can be woken')
+  e.status = 'active'
+  e.last_active = new Date().toISOString()
+  return json(200, e)
+})
+
+// ---------- GitHub ----------
+on('GET', '/github/app', (_m, _b, url) => {
+  if (ghMode === 'off') return json(200, { configured: false, install_url: '' })
+  const org = url.searchParams.get('org')
+  // The real URL goes to github.com/apps/<app>/installations/new; GitHub then sends the browser
+  // to the panel's setup URL, which redirects back to settings. The mock skips the round trip.
+  return json(200, {
+    configured: true,
+    install_url: org ? `/o/${org}/settings?github=connected&gh=connected` : 'https://github.com/apps/berth-dev/installations/new',
+  })
+})
+on('GET', '/orgs/:org/github/repos', (m) => {
+  if (ghMode === 'off') return err(503, 'unavailable', 'the GitHub App is not configured')
+  return list(m[1] === 'org_harbor' && ghConnected ? F.githubRepos : [])
+})
+on('POST', '/orgs/:org/github/installations', (m, b) => {
+  if (ghMode === 'off') return err(503, 'unavailable', 'the GitHub App is not configured')
+  if (!b?.state) return err(422, 'invalid', 'state is required', 'state')
+  return json(201, { id: rid('ghi'), org_id: m[1], installation_id: b.installation_id, account_login: 'harbor', created_at: new Date().toISOString() })
+})
+
+// ---------- services ----------
+function latest(svc: string, env: string) {
+  return F.deployments
+    .filter((d) => d.service_id === svc && d.environment_id === env)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+}
+function summary(s: Service) {
+  return F.environments
+    .filter((x) => x.project_id === s.project_id && x.status !== 'deleted')
+    .map((e) => {
+      const ds = latest(s.id, e.id)
+      const last = ds[0]
+      const live = ds.find((d) => d.status === 'live')
+      const dom =
+        F.domains.find((d) => d.service_id === s.id && d.environment_id === e.id && !d.generated) ??
+        F.domains.find((d) => d.service_id === s.id && d.environment_id === e.id)
+      return {
+        environment_id: e.id,
+        name: e.name,
+        kind: e.kind,
+        status: last?.status,
+        deployment_id: last?.id,
+        live_deployment_id: live?.id,
+        updated_at: last ? (last.finished_at ?? last.created_at) : undefined,
+        url: dom ? `https://${dom.hostname}` : undefined,
+        instances: live ? s.replicas : 0,
+      }
+    })
+}
+on('GET', '/orgs/:org/projects/:p/services', (m) =>
+  list(F.services.filter((s) => s.org_id === m[1] && s.project_id === m[2]).map((s) => ({ ...s, environments: summary(s) }))),
+)
+on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
+  if (b.source?.type === 'database') {
+    const kind = b.source.database_kind as DbKind
+    if (!DB[kind]) return err(422, 'invalid', 'database_kind must be postgres, mysql, redis, mongodb or libsql', 'source.database_kind')
+    const name = b.name || kind
+    if (F.services.some((s) => s.project_id === m[2] && s.slug === name)) return err(409, 'conflict', 'a service with this name already exists in the project', 'name')
+    const db = dbService(m[1]!, m[2]!, name, kind)
+    F.services.push(db)
+    for (const k of DB[kind].creds) addVar(prodOf(db.project_id).id, k, db.id)
+    for (const t of b.link_to ?? []) linkDb(db, t)
+    F.backupHours[db.id] = b.backup_hour ?? 3
+    return json(201, dbView(db))
+  }
+  if (!b.name || !/^[a-z][a-z0-9-]*$/.test(b.name)) return err(422, 'invalid', 'name must be lowercase letters, digits, dashes', 'name')
+  if (F.services.some((s) => s.project_id === m[2] && s.slug === b.name)) return err(409, 'conflict', `service "${b.name}" already exists`, 'name')
+  if (b.source?.github_repo_id) {
+    const r = ghConnected ? F.githubRepos.find((x) => x.id === b.source.github_repo_id) : undefined
+    if (!r) return err(422, 'invalid', "this repository is not available to the org's GitHub App installations", 'source.github_repo_id')
+    b.source = { ...b.source, repo_url: r.clone_url, branch: b.source.branch || r.default_branch }
+  }
+  const s: Service = {
+    id: rid('svc'),
+    org_id: m[1]!,
+    project_id: m[2]!,
+    slug: b.name,
+    name: b.name,
+    source: b.source,
+    port: b.port ?? 3000,
+    public: b.public ?? true,
+    replicas: b.replicas || 1,
+    strategy: b.stateful ? 'recreate' : (b.strategy ?? 'bluegreen'),
+    canary_percent: b.canary_percent,
+    health: { path: '', interval_seconds: 2, timeout_seconds: 2, healthy_threshold: 2, start_timeout_seconds: 120, ...b.health },
+    resources: { cpu_milli: b.resources?.cpu_milli || 1000, memory_mb: b.resources?.memory_mb || 512 },
+    drain_seconds: 30,
+    stop_grace_seconds: 10,
+    command: b.command,
+    stateful: !!b.stateful,
+    volumes: b.volumes,
+    created_at: new Date().toISOString(),
+  }
+  F.services.push(s)
+  const prod = F.environments.find((e) => e.project_id === s.project_id && e.kind === 'production')
+  const org = F.orgs.find((o) => o.id === m[1])
+  if (prod && s.public && s.port)
+    F.domains.push({
+      id: rid('dom'),
+      org_id: s.org_id,
+      service_id: s.id,
+      environment_id: prod.id,
+      hostname: `${s.slug}-production.${org?.slug}.berth.example.com`,
+      generated: true,
+      cert_status: 'pending',
+      created_at: s.created_at,
+    })
+  return json(201, s)
+})
+on('GET', '/orgs/:org/services/:s', (m) => {
+  const s = F.services.find((x) => x.org_id === m[1] && x.id === m[2])
+  return s ? json(200, s) : err(404, 'not_found', 'service not found')
+})
+on('PATCH', '/orgs/:org/services/:s', (m, b) => {
+  const s = F.services.find((x) => x.org_id === m[1] && x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  // Like the API: a database's data directory is never mounted twice.
+  if (b.volume_overlap && s.source.type === 'database')
+    return err(422, 'invalid', 'volume_overlap is not allowed for database services', 'volume_overlap')
+  const wasOverlap = !!s.volume_overlap
+  Object.assign(s, b, { health: { ...s.health, ...b.health }, resources: { ...s.resources, ...b.resources } })
+  if (!s.volumes?.length) s.volume_overlap = false
+  if (s.volume_overlap) {
+    s.stateful = false
+    if (!wasOverlap && b.strategy === undefined && s.strategy === 'recreate') s.strategy = 'bluegreen'
+  } else if (wasOverlap && s.volumes?.length && b.stateful === undefined) {
+    s.stateful = true
+    if (b.replicas === undefined) s.replicas = 1
+  }
+  if (s.stateful) s.strategy = 'recreate'
+  return json(200, s)
+})
+on('DELETE', '/orgs/:org/services/:s', (m) => {
+  const i = F.services.findIndex((x) => x.org_id === m[1] && x.id === m[2])
+  if (i < 0) return err(404, 'not_found', 'service not found')
+  const gone = F.services.splice(i, 1)
+  // Like the real API: what the delete stopped and removed (ARCHITECTURE §17).
+  return json(200, teardownReport(gone))
+})
+on('GET', '/orgs/:org/services/:s/check', (m) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  const hints: { level: 'warn' | 'info'; code: string; message: string }[] = []
+  if (s.public && !s.port) hints.push({ level: 'warn', code: 'public_without_port', message: 'public without port' })
+  // Like the API: databases speak their own protocol, so no HTTP health path hint for them.
+  if (s.port && !s.health.path && s.source.type !== 'database') hints.push({ level: 'warn', code: 'no_health_path', message: 'no HTTP health check path' })
+  if (s.stateful) hints.push({ level: 'warn', code: 'stateful_recreate', message: 'stateful: recreate' })
+  else if (s.strategy === 'recreate') hints.push({ level: 'warn', code: 'recreate_downtime', message: 'recreate downtime' })
+  if (s.replicas === 1 && s.strategy === 'recreate' && !s.stateful)
+    hints.push({ level: 'info', code: 'single_replica_recreate', message: 'single replica recreate' })
+  else if (s.replicas === 1 && s.port) hints.push({ level: 'info', code: 'single_replica', message: 'single replica' })
+  if (s.volumes?.length && s.volume_overlap) hints.push({ level: 'info', code: 'volume_overlap', message: 'volume overlap' })
+  else if (s.volumes?.length && !s.stateful) hints.push({ level: 'warn', code: 'volumes_not_stateful', message: 'volumes not stateful' })
+  return list(hints)
+})
+
+// ---------- config ----------
+function cfgSort(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(cfgSort)
+  if (v && typeof v === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const k of Object.keys(v as object).sort()) out[k] = cfgSort((v as Record<string, unknown>)[k])
+    return out
+  }
+  return v
+}
+const cfgCanonical = (v: unknown) => JSON.stringify(cfgSort(v))
+function cfgDigest(s: string): string {
+  // Not SHA-256: the mock only needs a stable 32-hex string per content.
+  let out = ''
+  for (let seed = 0; seed < 4; seed++) {
+    let h = 0x811c9dc5 ^ seed
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193)
+    out += (h >>> 0).toString(16).padStart(8, '0')
+  }
+  return out
+}
+const cfgSecretRE = /^(sk_live_|rk_live_|AKIA[0-9A-Z]{16}|ghp_|gho_|ghs_|github_pat_|xox[bp]-|-----BEGIN)/
+function cfgWarnings(doc: unknown): { path: string; code: string }[] {
+  const out: { path: string; code: string }[] = []
+  const walk = (v: unknown, path: string, key: string) => {
+    if (out.length >= 20) return
+    if (typeof v === 'string') {
+      if (cfgSecretRE.test(v)) out.push({ path, code: 'secret_pattern' })
+      else if (/secret|token|password|passwd|key/i.test(key) && v.length >= 16 && !/\s/.test(v)) out.push({ path, code: 'secret_key_name' })
+    } else if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${path}[${i}]`, key))
+    else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, path ? `${path}.${k}` : k, k)
+  }
+  walk(doc, '', '')
+  return out
+}
+const cfgEmail = (id: string) => F.users.find((u) => u.id === id)?.email ?? ''
+function cfgEnv(m: RegExpMatchArray) {
+  const e = F.environments.find((x) => x.id === m[3] && x.project_id === m[2] && x.status !== 'deleted')
+  return e
+}
+function cfgView(env: string) {
+  const rows = F.configVersions[env] ?? []
+  const cur = rows.at(-1)
+  const doc = cur?.document ?? {}
+  const c = cfgCanonical(doc)
+  return {
+    environment_id: env,
+    version: cur?.version ?? 0,
+    digest: cfgDigest(c),
+    document: cfgSort(doc),
+    size: new TextEncoder().encode(c).length,
+    updated_at: cur?.created_at ?? '0001-01-01T00:00:00Z',
+    updated_by: cur?.created_by ?? '',
+    updated_by_email: cur ? cfgEmail(cur.created_by) : '',
+    warnings: cfgWarnings(doc),
+  }
+}
+const cfgItem = (r: F.ConfigRow) => {
+  const c = cfgCanonical(r.document)
+  return {
+    version: r.version,
+    digest: cfgDigest(c),
+    size: new TextEncoder().encode(c).length,
+    action: r.action,
+    source_version: r.source_version,
+    created_at: r.created_at,
+    created_by: r.created_by,
+    created_by_email: cfgEmail(r.created_by),
+  }
+}
+function cfgWrite(env: string, doc: unknown, base: unknown, action: F.ConfigRow['action'], source = 0): Response {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const rows = (F.configVersions[env] ??= [])
+  const cur = rows.at(-1)?.version ?? 0
+  if (typeof base !== 'number' || base !== cur) return err(409, 'conflict', `the config is at version ${cur}, not ${String(base)}`, 'base_version')
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return err(422, 'invalid', 'document must be a JSON object', 'document')
+  for (const k of Object.keys(doc)) if (!/^[A-Za-z0-9_.-]{1,256}$/.test(k)) return err(422, 'invalid', 'invalid key', `document.${k.slice(0, 64)}`)
+  const size = new TextEncoder().encode(cfgCanonical(doc)).length
+  if (size > 524_288) return err(422, 'invalid', `document is ${size} bytes; the limit is 524288`, 'document')
+  if (flag('cfgquota', 'ok') === 'full') return err(422, 'quota_exceeded', 'the org config total would exceed 5242880 bytes', 'document')
+  if (rows.length && cfgCanonical(rows.at(-1)!.document) === cfgCanonical(doc) && action === 'update') return json(200, cfgView(env))
+  rows.push({ version: cur + 1, document: doc as Record<string, unknown>, action, source_version: source, created_at: new Date().toISOString(), created_by: ME })
+  if (rows.length > 50) rows.splice(0, rows.length - 50)
+  return json(200, cfgView(env))
+}
+const CFG = '/orgs/:org/projects/:project/environments/:env/config'
+on('GET', CFG, (m) => (cfgEnv(m) ? json(200, cfgView(m[3]!)) : err(404, 'not_found', 'environment not found')))
+on('PUT', CFG, (m, b) => (cfgEnv(m) ? cfgWrite(m[3]!, b?.document, b?.base_version, 'update') : err(404, 'not_found', 'environment not found')))
+on('GET', CFG + '/versions', (m, _b, url) => {
+  if (!cfgEnv(m)) return err(404, 'not_found', 'environment not found')
+  const limit = Number(url.searchParams.get('limit') ?? 20)
+  const before = Number(url.searchParams.get('before') ?? 0)
+  const rows = [...(F.configVersions[m[3]!] ?? [])].reverse().filter((r) => !before || r.version < before)
+  const page = rows.slice(0, limit)
+  return json(200, { items: page.map(cfgItem), next: page.length === limit && rows.length > limit ? String(page.at(-1)!.version) : '' })
+})
+on('GET', CFG + '/versions/:n', (m) => {
+  if (!cfgEnv(m)) return err(404, 'not_found', 'environment not found')
+  const r = (F.configVersions[m[3]!] ?? []).find((x) => x.version === Number(m[4]))
+  return r ? json(200, { ...cfgItem(r), document: cfgSort(r.document) }) : err(404, 'not_found', 'version not found')
+})
+on('POST', CFG + '/rollback', (m, b) => {
+  if (!cfgEnv(m)) return err(404, 'not_found', 'environment not found')
+  const r = (F.configVersions[m[3]!] ?? []).find((x) => x.version === b?.version)
+  if (!r) return err(404, 'not_found', 'version not found')
+  return cfgWrite(m[3]!, r.document, b?.base_version, 'rollback', r.version)
+})
+function cfgTokens(project: string) {
+  return F.environments
+    .filter((e) => e.project_id === project && e.status !== 'deleted' && F.configTokens[e.id])
+    .map((e) => ({
+      environment_id: e.id,
+      environment_name: e.name,
+      created_at: F.configTokens[e.id]!.created_at,
+      previous_valid_until: F.configTokens[e.id]!.previous_valid_until ?? '0001-01-01T00:00:00Z',
+    }))
+}
+on('GET', '/orgs/:org/projects/:project/config/tokens', (m) => list(cfgTokens(m[2]!)))
+on('POST', '/orgs/:org/projects/:project/config/rotate-token', (m, b) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const envs = F.environments.filter((e) => e.project_id === m[2] && e.status !== 'deleted' && (!b?.environment_id || e.id === b.environment_id))
+  if (b?.environment_id && envs.length === 0) return err(404, 'not_found', 'environment not found')
+  const now = Date.now()
+  for (const e of envs) F.configTokens[e.id] = { created_at: new Date(now).toISOString(), previous_valid_until: F.configTokens[e.id] ? new Date(now + 10 * 60_000).toISOString() : undefined }
+  const ids = new Set(envs.map((e) => e.id))
+  return json(200, { items: cfgTokens(m[2]!).filter((x) => ids.has(x.environment_id)), next: '' })
+})
+
+// Tests: another member saves env_shop_pr42 behind the editor's back (409 on the next save).
+if (typeof window !== 'undefined')
+  (window as unknown as { __berthCfgBump: () => void }).__berthCfgBump = () => {
+    const rows = (F.configVersions.env_shop_pr42 ??= [])
+    rows.push({ version: (rows.at(-1)?.version ?? 0) + 1, document: { site: { name: 'Bumped' } }, action: 'update', source_version: 0, created_at: new Date().toISOString(), created_by: 'usr_chen' })
+  }
+
+// ---------- variables ----------
+on('GET', '/orgs/:org/environments/:env/variables', (m) =>
+  list(F.variables.filter((v) => v.environment_id === m[2]).map(({ environment_id: _e, ...v }) => v)),
+)
+on('PUT', '/orgs/:org/environments/:env/variables', (m, b: { items: VariableInput[] }) => {
+  for (const it of b.items) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(it.key) || it.key.toUpperCase().startsWith('BERTH_')) return err(422, 'invalid', `bad key ${it.key}`, 'key')
+    if (!it.value) return err(422, 'invalid', `value required for ${it.key}`, 'value')
+  }
+  for (const it of b.items) {
+    const ex = F.variables.find((v) => v.environment_id === m[2] && v.key === it.key && (v.service_id ?? '') === (it.service_id ?? ''))
+    const row = {
+      key: it.key,
+      last4: it.value.slice(-4),
+      service_id: it.service_id || undefined,
+      build_time: !!it.build_time,
+      updated_at: new Date().toISOString(),
+      updated_by: ME,
+    }
+    if (ex) Object.assign(ex, row)
+    else F.variables.push({ ...row, id: rid('var'), environment_id: m[2]! })
+  }
+  return json(200, { items: [] })
+})
+on('DELETE', '/orgs/:org/variables/:v', (m) => {
+  const i = F.variables.findIndex((x) => x.id === m[2])
+  if (i < 0) return err(404, 'not_found', 'variable not found')
+  F.variables.splice(i, 1)
+  return json(204, undefined)
+})
+on('POST', '/orgs/:org/environments/:env/variables/copy', (m, b) => {
+  const missing: string[] = []
+  let copied = 0
+  for (const k of b.keys as string[]) {
+    const src = F.variables.find((v) => v.environment_id === b.from_environment && v.key === k)
+    if (!src) {
+      missing.push(k)
+      continue
+    }
+    copied++
+    const ex = F.variables.find((v) => v.environment_id === m[2] && v.key === k && v.service_id === src.service_id)
+    if (ex) Object.assign(ex, { last4: src.last4, updated_at: new Date().toISOString() })
+    else F.variables.push({ ...src, id: rid('var'), environment_id: m[2]!, updated_at: new Date().toISOString() })
+  }
+  return json(200, { items: [], next: '', copied, missing })
+})
+
+// ---------- domains ----------
+on('GET', '/orgs/:org/services/:s/domains', (m, _b, url) => {
+  const env = url.searchParams.get('environment')
+  return list(F.domains.filter((d) => d.service_id === m[2] && (!env || d.environment_id === env)))
+})
+on('POST', '/orgs/:org/services/:s/domains', (m, b) => {
+  if (!/^([a-z0-9-]+\.)+[a-z]{2,}$/i.test(b.hostname ?? '')) return err(422, 'invalid', 'invalid hostname', 'hostname')
+  if (F.domains.some((d) => d.hostname === b.hostname)) return err(409, 'conflict', 'hostname already in use', 'hostname')
+  const d: Domain = {
+    id: rid('dom'),
+    org_id: m[1]!,
+    service_id: m[2]!,
+    environment_id: b.environment_id,
+    hostname: b.hostname.toLowerCase(),
+    generated: false,
+    cert_status: 'pending',
+    created_at: new Date().toISOString(),
+  }
+  F.domains.push(d)
+  return json(201, d)
+})
+on('DELETE', '/orgs/:org/domains/:d', (m) => {
+  const i = F.domains.findIndex((x) => x.id === m[2])
+  if (i < 0) return err(404, 'not_found', 'domain not found')
+  F.domains.splice(i, 1)
+  return json(204, undefined)
+})
+
+// ---------- deployments ----------
+on('POST', '/orgs/:org/services/:s/deployments', (m, b) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (quotaFull)
+    return err(429, 'quota_exceeded', `cannot deploy ${s.name}: the org's services use 34816 MB of memory; the limit is 32768 MB. Reduce replicas or memory limits`)
+  const d = createDeployment(s, b.environment_id, 'manual')
+  return json(201, d)
+})
+on('POST', '/orgs/:org/deployments/:d/rollback', (m) => {
+  const src = F.deployments.find((x) => x.id === m[2])
+  if (!src?.image) return err(409, 'conflict', 'deployment has no image to roll back to')
+  const s = F.services.find((x) => x.id === src.service_id)!
+  const d = createDeployment(s, src.environment_id, 'rollback', src)
+  return json(201, d)
+})
+on('POST', '/orgs/:org/deployments/:d/cancel', (m) => {
+  const d = F.deployments.find((x) => x.id === m[2])
+  if (!d) return err(404, 'not_found', 'deployment not found')
+  if (['switching', 'live', 'failed', 'superseded', 'cancelled', 'rolled_back'].includes(d.status))
+    return err(409, 'conflict', 'too late to cancel: traffic is already switching')
+  setStatus(d, 'cancelled', 'Cancelled by 林小舟')
+  return json(200, d)
+})
+on('GET', '/orgs/:org/services/:s/deployments', (m, _b, url) => {
+  const env = url.searchParams.get('environment')
+  const limit = Number(url.searchParams.get('limit') ?? 20)
+  const statuses = url.searchParams.get('status')?.split(',').filter(Boolean) ?? []
+  const all = F.deployments
+    .filter((d) => d.service_id === m[2] && (!env || d.environment_id === env) && (!statuses.length || statuses.includes(d.status)))
+    .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+  // The cursor is opaque to the client; the mock uses the last id of the previous page.
+  const before = url.searchParams.get('before')
+  const from = before ? all.findIndex((d) => d.id === before) + 1 : 0
+  const items = all.slice(from, from + limit)
+  return json(200, { items, next: items.length === limit && from + limit < all.length ? items[items.length - 1]!.id : '' })
+})
+on('GET', '/orgs/:org/deployments/:d', (m) => {
+  const d = F.deployments.find((x) => x.id === m[2])
+  if (!d) return err(404, 'not_found', 'deployment not found')
+  return json(200, { deployment: d, events: F.events.get(d.id) ?? [], instances: F.instances.filter((i) => i.deployment_id === d.id) })
+})
+on('GET', '/orgs/:org/deployments/:d/build-log', (m) => {
+  const d = F.deployments.find((x) => x.id === m[2])
+  if (!d) return err(404, 'not_found', 'deployment not found')
+  const s = F.services.find((x) => x.id === d.service_id)
+  let log = F.buildLogs.get(d.id)
+  if (log === undefined && !d.logs_pruned && s) log = F.sampleDeployLog(d, s)
+  return new Response(log ?? '', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+})
+
+// ---------- instances (terminal picker) ----------
+on('GET', '/orgs/:org/services/:s/instances', (m, _b, url) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  const env =
+    url.searchParams.get('environment') ||
+    F.environments.find((e) => e.project_id === s.project_id && e.kind === 'production')?.id
+  const live = ['starting', 'healthy', 'draining']
+  return list(
+    F.instances
+      .filter((i) => i.service_id === s.id && i.environment_id === env && live.includes(i.state))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((i) => {
+        const n = F.nodes.find((x) => x.id === i.node_id)
+        return {
+          id: i.id,
+          deployment_id: i.deployment_id,
+          node_id: i.node_id,
+          node_name: n?.name ?? '',
+          node_online: n?.status === 'online',
+          state: i.state,
+          created_at: i.created_at,
+        }
+      }),
+  )
+})
+
+// ---------- metrics ----------
+on('GET', '/orgs/:org/services/:s/metrics', (m, _b, url) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  const env = url.searchParams.get('environment')
+  const ins = F.instances.filter((i) => i.service_id === s.id && (!env || i.environment_id === env))
+  const since = Date.parse(url.searchParams.get('since') ?? '') || Date.now() - 3600_000
+  const span = Date.now() - since
+  const n = 60
+  const step = span / n
+  return list(
+    ins.map((i, k) => ({
+      instance_id: i.id,
+      points: Array.from({ length: n }, (_, j) => {
+        const t = since + j * step
+        const wave = Math.sin(j / 6 + k) * 0.5 + 0.5
+        const spike = j > 38 && j < 44 ? 1.8 : 1
+        return {
+          at: new Date(t).toISOString(),
+          cpu_milli: Math.round((120 + wave * 260 + Math.random() * 60) * spike * (s.resources.cpu_milli / 1000)),
+          memory_mb: Math.round(s.resources.memory_mb * (0.38 + 0.08 * Math.sin(j / 15 + k) + j * 0.002)),
+          net_rx_bytes: Math.round((40_000 + wave * 120_000 + Math.random() * 20_000) * spike),
+          net_tx_bytes: Math.round((90_000 + wave * 260_000 + Math.random() * 40_000) * spike),
+        }
+      }),
+    })),
+  )
+})
+
+// ---------- nodes ----------
+on('GET', '/nodes', () => list(F.nodes))
+on('POST', '/nodes/join-tokens', (_m, b) => {
+  if (enrollOff) return err(503, 'unavailable', 'node enrollment is not configured')
+  const token = 'bjt_' + Array.from({ length: 32 }, () => 'abcdefghjkmnpqrstuvwxyz23456789'[Math.floor(Math.random() * 31)]).join('')
+  return json(201, {
+    token,
+    command: `curl -fsSL https://panel.harbor.dev/install.sh | sudo BERTH_TOKEN=${token} BERTH_CA=sha256:9c4e…a71f sh -s --${b.ingress ? ' --ingress' : ''}`,
+    expires_at: new Date(Date.now() + 24 * 3600_000).toISOString(),
+  })
+})
+on('PATCH', '/nodes/:n', (m, b) => {
+  const n = F.nodes.find((x) => x.id === m[1])
+  if (!n) return err(404, 'not_found', 'node not found')
+  const v = String(b?.public_address ?? '').trim().toLowerCase().replace(/\.$/, '')
+  if (v && !/^[0-9a-f:.]+$/.test(v) && !/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(v)) {
+    return err(422, 'invalid', 'public_address must be an IP address or a DNS name', 'public_address')
+  }
+  n.public_address = v
+  return json(200, n)
+})
+on('DELETE', '/nodes/:n', (m) => {
+  const i = F.nodes.findIndex((x) => x.id === m[1])
+  if (i < 0) return err(404, 'not_found', 'node not found')
+  F.nodes.splice(i, 1)
+  return json(204, undefined)
+})
+
+// ---------- P2: templates, compose, databases, backups, notifications ----------
+const DB = {
+  postgres: { version: '17', image: 'postgres:17.11-alpine', port: 5432, url: 'POSTGRES_URL', mem: 512, mount: '/var/lib/postgresql/data', creds: ['POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB'] },
+  mysql: { version: '8.4', image: 'mysql:8.4.13', port: 3306, url: 'MYSQL_URL', mem: 1024, mount: '/var/lib/mysql', creds: ['MYSQL_ROOT_PASSWORD', 'MYSQL_USER', 'MYSQL_PASSWORD', 'MYSQL_DATABASE'] },
+  redis: { version: '7', image: 'redis:7.4.11-alpine', port: 6379, url: 'REDIS_URL', mem: 256, mount: '/data', creds: ['REDIS_PASSWORD'] },
+  mongodb: { version: '8', image: 'mongo:8.0.34', port: 27017, url: 'MONGODB_URL', mem: 1024, mount: '/data/db', creds: ['MONGO_INITDB_ROOT_USERNAME', 'MONGO_INITDB_ROOT_PASSWORD'] },
+  libsql: { version: '0.24', image: 'ghcr.io/tursodatabase/libsql-server:v0.24.33', port: 8080, url: 'LIBSQL_URL', mem: 256, mount: '/var/lib/sqld', creds: ['LIBSQL_AUTH_TOKEN', 'SQLD_AUTH_JWT_KEY', 'SQLD_NODE'] },
+} as const
+/** Every variable a linked service gets (internal/panel/databases.LinkKeys). */
+const linkKeys = (kind: DbKind): string[] => (kind === 'libsql' ? ['LIBSQL_URL', 'LIBSQL_AUTH_TOKEN'] : [DB[kind].url])
+type DbKind = keyof typeof DB
+
+function baseService(org: string, project: string, name: string, over: Partial<Service>): Service {
+  return {
+    id: rid('svc'),
+    org_id: org,
+    project_id: project,
+    slug: name,
+    name,
+    source: { type: 'image', image: 'nginx' },
+    port: 0,
+    public: false,
+    replicas: 1,
+    strategy: 'bluegreen',
+    health: { path: '', interval_seconds: 2, timeout_seconds: 2, healthy_threshold: 2, start_timeout_seconds: 120 },
+    resources: { cpu_milli: 1000, memory_mb: 512 },
+    drain_seconds: 30,
+    stop_grace_seconds: 10,
+    stateful: false,
+    created_at: new Date().toISOString(),
+    ...over,
+  }
+}
+
+function dbService(org: string, project: string, name: string, kind: DbKind): Service {
+  const k = DB[kind]
+  return baseService(org, project, name, {
+    source: { type: 'database', database_kind: kind, database_version: k.version, image: k.image },
+    port: k.port,
+    strategy: 'recreate',
+    stateful: true,
+    health: { path: kind === 'libsql' ? '/health' : '', interval_seconds: 2, timeout_seconds: 2, healthy_threshold: 2, start_timeout_seconds: 120 },
+    resources: { cpu_milli: 1000, memory_mb: k.mem },
+    volumes: [{ name: 'data', mount_path: k.mount }],
+  })
+}
+
+const prodOf = (project: string) => F.environments.find((e) => e.project_id === project && e.kind === 'production')!
+function addVar(env: string, key: string, service_id: string) {
+  F.variables.push({ id: rid('var'), key, last4: Math.random().toString(36).slice(2, 6), service_id, build_time: false, environment_id: env, updated_at: new Date().toISOString(), updated_by: ME })
+}
+function linkDb(db: Service, target: string) {
+  const list = (F.links[db.id] ??= [])
+  if (!list.includes(target)) list.push(target)
+  const env = prodOf(db.project_id)
+  for (const key of linkKeys(db.source.database_kind as DbKind))
+    if (!F.variables.some((v) => v.environment_id === env.id && v.service_id === target && v.key === key)) addVar(env.id, key, target)
+}
+function dbView(s: Service) {
+  return { ...s, link_to: F.links[s.id] ?? [], backup_hour: F.backupHours[s.id] ?? -1, url_variable: DB[s.source.database_kind as DbKind]?.url ?? '', link_variables: DB[s.source.database_kind as DbKind] ? linkKeys(s.source.database_kind as DbKind) : [] }
+}
+
+on('GET', '/templates', () => list(F.templates))
+on('POST', '/orgs/:org/projects/:p/templates/:t', (m, b, url) => {
+  const tpl = F.templates.find((x) => x.id === m[3])
+  if (!tpl) return err(404, 'not_found', 'template not found')
+  const vars: Record<string, string> = b?.variables ?? {}
+  for (const k of Object.keys(vars)) if (!tpl.variables.some((v) => v.key === k)) return err(422, 'invalid', `unknown variable ${k}`, `variables.${k}`)
+  const miss = tpl.variables.find((v) => v.required && !v.generate && !vars[v.key]?.trim())
+  if (miss) return err(422, 'invalid', `${miss.key} is required`, `variables.${miss.key}`)
+  const names = [...tpl.services, ...(tpl.database ? [tpl.database.name] : [])]
+  const clash = names.find((n) => F.services.some((s) => s.project_id === m[2] && s.slug === n))
+  if (clash) return err(409, 'conflict', `a service named ${clash} already exists in the project`)
+  const apps = tpl.services.map((n) =>
+    baseService(m[1]!, m[2]!, n, { source: { type: 'image', image: `${n}:latest` }, port: 3000, public: true, stateful: tpl.id !== 'uptime-kuma' ? false : true, volumes: [{ name: `${n}-data`, mount_path: '/data' }] }),
+  )
+  const db = tpl.database ? dbService(m[1]!, m[2]!, tpl.database.name, tpl.database.kind) : undefined
+  const warnings = tpl.id === 'ghost' ? [{ service: 'ghost', key: 'volumes', message: 'volume ghost-content is mounted read-write (read_only is not supported)' }] : []
+  if (url.searchParams.get('dry_run')) {
+    return json(200, {
+      services: [],
+      planned: apps.map((s) => ({ service: s, variables: tpl.variables.map((v) => v.key), compose_name: s.name })),
+      database: db,
+      warnings,
+    })
+  }
+  F.services.push(...apps)
+  if (db) {
+    F.services.push(db)
+    for (const k of DB[db.source.database_kind as DbKind].creds) addVar(prodOf(db.project_id).id, k, db.id)
+    for (const a of apps) linkDb(db, a.id)
+    F.backupHours[db.id] = 3
+  }
+  return json(201, { services: apps, database: db, warnings })
+})
+
+// A tiny compose reader, just enough for the mock: top-level services, image, ports, volumes,
+// environment keys and a few unsupported keys.
+function parseCompose(yaml: string) {
+  const lines = yaml.split(/\r?\n/)
+  const svcs: { name: string; image?: string; ports: string[]; volumes: string[]; env: string[]; keys: string[]; build: boolean; depends: string[] }[] = []
+  let inServices = false
+  let cur: (typeof svcs)[number] | null = null
+  let section = ''
+  for (const raw of lines) {
+    if (!raw.trim() || raw.trim().startsWith('#')) continue
+    const indent = raw.length - raw.trimStart().length
+    const line = raw.trim()
+    if (indent === 0) {
+      inServices = line.startsWith('services:')
+      cur = null
+      continue
+    }
+    if (!inServices) continue
+    if (indent === 2 && /^[\w.-]+:$/.test(line)) {
+      cur = { name: line.slice(0, -1), ports: [], volumes: [], env: [], keys: [], build: false, depends: [] }
+      svcs.push(cur)
+      continue
+    }
+    if (!cur) continue
+    if (indent === 4) {
+      const [k, ...rest] = line.split(':')
+      const v = rest.join(':').trim()
+      section = k!
+      cur.keys.push(k!)
+      if (k === 'image') cur.image = v.replace(/^["']|["']$/g, '')
+      if (k === 'build') cur.build = true
+      if (k === 'ports' && v.startsWith('[')) cur.ports.push(...v.slice(1, -1).split(',').map((x) => x.trim().replace(/^["']|["']$/g, '')))
+      if (k === 'depends_on' && v.startsWith('[')) cur.depends.push(...v.slice(1, -1).split(',').map((x) => x.trim()))
+      continue
+    }
+    if (indent >= 6) {
+      const item = line.replace(/^-\s*/, '').replace(/^["']|["']$/g, '')
+      if (section === 'ports') cur.ports.push(item)
+      if (section === 'volumes') cur.volumes.push(item)
+      if (section === 'environment') cur.env.push(item.split(/[:=]/)[0]!.trim())
+      if (section === 'depends_on') cur.depends.push(item)
+    }
+  }
+  return svcs
+}
+
+on('POST', '/orgs/:org/projects/:p/compose', (m, b, url) => {
+  const parsed = parseCompose(b?.compose_yaml ?? '')
+  if (!parsed.length) return err(422, 'invalid', 'the file has no services')
+  const problems: string[] = []
+  const warnings: { service?: string; key: string; message: string }[] = []
+  const planned = parsed.map((c) => {
+    const slug = c.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+    if (slug !== c.name) warnings.push({ service: c.name, key: 'name', message: `the service is reachable as "${slug}" on the environment network, not "${c.name}"; update references to it` })
+    if (!c.image && c.build && !b.repo_url) problems.push(`${c.name}: build-only services need repo_url`)
+    for (const v of c.volumes) if (/^[./~]/.test(v)) problems.push(`${c.name}: bind mount ${v.split(':')[0]} is not allowed; use a named volume`)
+    let port = 0
+    for (const p of c.ports) {
+      const parts = p.split(':')
+      const target = Number(parts[parts.length - 1])
+      if (parts.length > 1) warnings.push({ service: c.name, key: 'ports', message: `host port ${parts[0]} is ignored: Berth never publishes host ports; traffic reaches the container port ${target} through the ingress` })
+      if (!port) port = target
+    }
+    for (const k of c.keys) {
+      if (['privileged', 'cap_add', 'network_mode', 'devices'].includes(k)) warnings.push({ service: c.name, key: k, message: `${k} is ignored: ${k === 'privileged' ? 'privileged mode is never allowed' : 'not available to containers'}` })
+      if (k === 'restart') warnings.push({ service: c.name, key: 'restart', message: 'restart is not supported and was ignored' })
+      if (k === 'env_file') warnings.push({ service: c.name, key: 'env_file', message: "env files are not read; set those variables in the service's variables" })
+    }
+    if (c.depends.length) warnings.push({ service: c.name, key: 'depends_on', message: `condition service_started on ${c.depends[0]} only orders creation; Berth deploys services independently` })
+    const stateful = c.volumes.length > 0
+    return {
+      service: baseService(m[1]!, m[2]!, slug, {
+        source: c.image ? { type: 'image', image: c.image } : { type: 'git', repo_url: b.repo_url, branch: b.branch || 'main' },
+        port,
+        public: port > 0,
+        stateful,
+        strategy: stateful ? 'recreate' : 'bluegreen',
+        volumes: c.volumes.map((v) => ({ name: v.split(':')[0]!, mount_path: v.split(':')[1] ?? '/data' })),
+      }),
+      variables: c.env,
+      depends_on: c.depends.length ? c.depends : undefined,
+      compose_name: c.name,
+    }
+  })
+  if (problems.length) return err(422, 'invalid', problems.join('; '))
+  const clash = planned.find((p) => F.services.some((s) => s.project_id === m[2] && s.slug === p.service.slug))
+  if (clash) return err(409, 'conflict', 'a service with one of these names already exists in the project')
+  if (url.searchParams.get('dry_run')) return json(200, { services: [], planned, warnings })
+  for (const p of planned) {
+    F.services.push(p.service)
+    for (const k of p.variables) addVar(prodOf(m[2]!).id, k, p.service.id)
+  }
+  return json(201, { services: planned.map((p) => p.service), warnings })
+})
+
+on('GET', '/orgs/:org/services/:s/links', (m) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (s.source.type !== 'database') return err(422, 'invalid', 'the service is not a database')
+  return json(200, dbView(s))
+})
+on('POST', '/orgs/:org/services/:s/links', (m, b) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s || s.source.type !== 'database') return err(422, 'invalid', 'the service is not a database')
+  if (!F.services.some((x) => x.id === b?.service_id && x.project_id === s.project_id)) return err(422, 'invalid', 'service_id must be a service of the same project', 'service_id')
+  linkDb(s, b.service_id)
+  return json(200, dbView(s))
+})
+on('DELETE', '/orgs/:org/services/:s/links/:t', (m) => {
+  F.links[m[2]!] = (F.links[m[2]!] ?? []).filter((x) => x !== m[3])
+  return json(204, undefined)
+})
+// ?allowlist=off → the database's node reports that it cannot enforce IP allowlists
+const allowlistOff = flag('allowlist', 'on') === 'off'
+// ?extclosing=1 → the database's old container still holds a port that was turned off (closing)
+const extClosing = flag('extclosing', '0') === '1'
+// ?pubip=none → no node reported a public IP and the panel has none either
+const pubIPNone = flag('pubip', 'on') === 'none'
+/** Fake credentials for the reveal mock (never real). */
+function mockPassword(seed: string) {
+  const a = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+  let h = 7
+  for (const ch of seed) h = (h * 31 + ch.charCodeAt(0)) >>> 0
+  let out = ''
+  for (let i = 0; i < 32; i++) {
+    h = (h * 1103515245 + 12345) >>> 0
+    out += a[h % a.length]
+  }
+  return out
+}
+const DB_USERS: Record<DbKind, { user: string; database: string; password: string }> = {
+  postgres: { user: 'app', database: 'app', password: 'POSTGRES_PASSWORD' },
+  mysql: { user: 'app', database: 'app', password: 'MYSQL_PASSWORD' },
+  redis: { user: 'default', database: '', password: 'REDIS_PASSWORD' },
+  mongodb: { user: 'root', database: '', password: 'MONGO_INITDB_ROOT_PASSWORD' },
+  libsql: { user: '', database: '', password: 'LIBSQL_AUTH_TOKEN' },
+}
+function dbURL(kind: DbKind, user: string, hostPort: string, database: string) {
+  const u = `${user}:<password>@${hostPort}`
+  switch (kind) {
+    case 'postgres':
+      return `postgres://${u}/${database}?sslmode=disable`
+    case 'mysql':
+      return `mysql://${u}/${database}`
+    case 'redis':
+      return `redis://${u}/0`
+    case 'mongodb':
+      return `mongodb://${u}/?authSource=admin`
+    case 'libsql':
+      return `http://${hostPort}`
+  }
+}
+function connectionView(s: Service, envId: string) {
+  const kind = s.source.database_kind as DbKind
+  const env = F.environments.find((e) => e.id === envId)
+  const k = DB_USERS[kind]
+  const row = F.externalAccess[s.id] ?? { enabled: false, requested_port: 0, port: 0, allow_cidrs: [], node_id: '' }
+  const available = env?.kind === 'production'
+  const node = F.nodes.find((n) => n.id === row.node_id)
+  const [host, hostSource] = pubIPNone
+    ? ['', '']
+    : node?.public_address
+      ? [node.public_address, 'admin']
+      : node?.public_ip
+        ? [node.public_ip, 'node']
+        : ['198.51.100.20', 'panel']
+  const active = available && row.enabled
+  const closing = [...(row.closing_ports ?? []), ...(extClosing && s.id === 'svc_pg' && !row.closing_ports?.length ? [25433] : [])]
+  return {
+    environment_id: envId,
+    internal: {
+      host: s.slug,
+      port: s.port,
+      user: k.user,
+      database: k.database,
+      password_variable: k.password,
+      url_template: dbURL(kind, k.user, `${s.slug}:${s.port}`, k.database),
+      url_variable: DB[kind].url,
+      link_variables: linkKeys(kind),
+    },
+    external: {
+      available,
+      enabled: active,
+      requested_port: row.requested_port,
+      port: active ? row.port : 0,
+      allow_cidrs: row.allow_cidrs,
+      open_to_all: active && (row.allow_cidrs.length === 0 || row.allow_cidrs.some(isOpenCidr)),
+      host: active ? host : '',
+      host_source: active ? hostSource : '',
+      node_id: row.node_id,
+      url_template: active && row.port && host ? dbURL(kind, k.user, `${host.includes(':') ? `[${host}]` : host}:${row.port}`, k.database) : '',
+      allowlist_enforced: !row.node_id ? null : !allowlistOff,
+      // Tenants get a fixed reason; the node's raw iptables output is only on the Nodes page.
+      allowlist_error: row.node_id && allowlistOff ? "The node's agent does not run as root, so it cannot program the firewall." : '',
+      allowlist_error_code: row.node_id && allowlistOff ? ('not_root' as const) : ('' as const),
+      state: (available && closing.length ? 'closing' : active ? 'enabled' : 'disabled') as 'closing' | 'enabled' | 'disabled',
+      closing_ports: available ? closing : [],
+    },
+  }
+}
+on('GET', '/orgs/:org/services/:s/connection', (m, _b, url) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (s.source.type !== 'database') return err(422, 'invalid', 'the service is not a database')
+  const env = url.searchParams.get('environment') || prodOf(s.project_id).id
+  if (!F.environments.some((e) => e.id === env && e.project_id === s.project_id)) return err(404, 'not_found', 'environment not found')
+  return json(200, connectionView(s, env))
+})
+on('POST', '/orgs/:org/services/:s/connection/reveal', (m, _b, url) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'this needs the member role')
+  if (s.source.type !== 'database') return err(422, 'invalid', 'the service is not a database')
+  const env = url.searchParams.get('environment') || prodOf(s.project_id).id
+  if (!F.environments.some((e) => e.id === env && e.project_id === s.project_id)) return err(404, 'not_found', 'environment not found')
+  const view = connectionView(s, env)
+  // libSQL's credential is a JWT (header {"alg":"EdDSA","typ":"JWT"}); fake claims and signature.
+  const password = s.source.database_kind === 'libsql' ? `eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3OTM0MDAwMDB9.${mockPassword(s.id + env)}${mockPassword(env)}` : mockPassword(s.id + env)
+  const fill = (tpl: string) => tpl.split('<password>').join(password)
+  return json(200, {
+    environment_id: env,
+    user: view.internal.user,
+    password,
+    database: view.internal.database,
+    internal_url: fill(view.internal.url_template),
+    external_url: view.external.url_template ? fill(view.external.url_template) : '',
+  })
+})
+on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'this needs the member role')
+  if (s.source.type !== 'database') return err(422, 'invalid', 'the service is not a database')
+  const enabled = !!b?.enabled
+  const port = Number(b?.port ?? 0)
+  if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) return err(422, 'invalid', 'port must be 0 (auto) or 1024-65535', 'port')
+  if (port && reservedPort(port)) return err(422, 'invalid', `port ${port} is reserved by the platform`, 'port')
+  const raw: unknown[] = Array.isArray(b?.allow_cidrs) ? b.allow_cidrs : []
+  if (raw.length > 50) return err(422, 'invalid', 'at most 50 IP ranges', 'allow_cidrs')
+  const cidrs: string[] = []
+  for (const [i, c] of raw.entries()) {
+    const fam = typeof c === 'string' ? cidrFamily(c) : null
+    if (!fam) return err(422, 'invalid', `"${String(c)}" is not an IP address or CIDR range`, `allow_cidrs[${i}]`)
+    let v = (c as string).trim()
+    if (!v.includes('/')) v += fam === 4 ? '/32' : '/128'
+    if (!cidrs.includes(v)) cidrs.push(v)
+  }
+  const prev = F.externalAccess[s.id] ?? { enabled: false, requested_port: 0, port: 0, allow_cidrs: [], node_id: '' }
+  const node = F.instances.find((i) => i.service_id === s.id && i.state === 'healthy')?.node_id ?? (prev.node_id || 'node_tokyo1')
+  const used = new Set(Object.entries(F.externalAccess).filter(([id, r]) => id !== s.id && r.enabled && r.node_id === node).map(([, r]) => r.port))
+  if (enabled && port && used.has(port)) return err(409, 'conflict', `port ${port} is already used on this node`, 'port')
+  let assigned = enabled ? port || (prev.enabled && !prev.requested_port ? prev.port : 0) : 0
+  while (enabled && !assigned) {
+    const p = 20000 + Math.floor(Math.random() * 10000)
+    if (!used.has(p)) assigned = p
+  }
+  const portChanged = enabled !== prev.enabled || (enabled && assigned !== prev.port)
+  const prodId = prodOf(s.project_id).id
+  const deployed = F.deployments.some((d) => d.service_id === s.id && d.environment_id === prodId)
+  // The running container keeps publishing the old port (closed) until the redeploy replaces it.
+  const closingPorts = deployed && prev.enabled && prev.port && (!enabled || assigned !== prev.port) ? [prev.port] : []
+  F.externalAccess[s.id] = { enabled, requested_port: port, port: assigned, allow_cidrs: cidrs, node_id: node, closing_ports: closingPorts }
+  if (closingPorts.length) {
+    setTimeout(() => {
+      const r = F.externalAccess[s.id]
+      if (r) r.closing_ports = []
+    }, 8000)
+  }
+  const warnings: { code: string; message: string }[] = []
+  let redeploy: { queued: boolean; deployment_id?: string } = { queued: false }
+  if (portChanged && deployed) {
+    const d = createDeployment(s, prodId, 'config')
+    redeploy = { queued: true, deployment_id: d.id }
+    warnings.push({ code: 'redeploy_queued', message: 'the database is redeployed (recreate): it is down for a few seconds' })
+  } else if (portChanged && enabled) {
+    warnings.push({ code: 'not_deployed', message: 'the database has not been deployed yet; external access starts with its first deploy' })
+  }
+  const view = connectionView(s, prodId)
+  if (view.external.open_to_all) warnings.push({ code: 'open_to_all', message: 'no IP ranges: the port is open to the whole internet' })
+  if (enabled && view.external.allowlist_enforced === false) warnings.push({ code: 'allowlist_not_enforced', message: 'the node cannot enforce IP allowlists' })
+  if (enabled && cidrs.some((c) => c.startsWith('100.') && Number(c.split('.')[1]) >= 64 && Number(c.split('.')[1]) <= 127))
+    warnings.push({ code: 'allowlist_internal_range', message: "the allowlist includes Berth's internal network" })
+  if (closingPorts.length) warnings.push({ code: 'closing', message: 'the old port is closed and stays reserved until the database runs without it' })
+  return json(200, { connection: view, redeploy, allowlist_applied: !portChanged && enabled && deployed, warnings })
+})
+on('GET', '/orgs/:org/services/:s/backups', (m) => list(F.backups.filter((b) => b.service_id === m[2]).sort((a, b) => b.at.localeCompare(a.at))))
+on('POST', '/orgs/:org/services/:s/backups', (m, b) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s || s.source.type !== 'database') return err(422, 'invalid', 'the service is not a database')
+  if (!F.backupTarget) return err(422, 'invalid', 'the org has no backup target; set one in team settings')
+  if (F.backups.some((x) => x.service_id === s.id && x.status === 'running')) return err(409, 'conflict', 'a backup of this database is already running')
+  const at = new Date().toISOString()
+  const bk = {
+    id: rid('bak'),
+    service_id: s.id,
+    environment_id: b?.environment_id || prodOf(s.project_id).id,
+    status: 'running' as const,
+    trigger: 'manual',
+    object_key: `berth/${s.org_id}/${s.id}/${at.replace(/\.\d+Z$/, 'Z')}.sql.gz`,
+    size_bytes: 0,
+    at,
+  }
+  F.backups.push(bk)
+  setTimeout(() => Object.assign(bk, { status: 'succeeded', size_bytes: 48_400_128, finished_at: new Date().toISOString() }), 4000)
+  return json(201, bk)
+})
+on('PUT', '/orgs/:org/services/:s/backup-schedule', (m, b) => {
+  if (typeof b?.hour !== 'number' || b.hour < -1 || b.hour > 23) return err(422, 'invalid', 'hour is the UTC hour 0-23, or -1', 'hour')
+  F.backupHours[m[2]!] = b.hour
+  return json(200, { service_id: m[2], hour: b.hour })
+})
+on('GET', '/orgs/:org/backup-target', () => (F.backupTarget ? json(200, F.backupTarget) : err(404, 'not_found', 'backup target not found')))
+on('PUT', '/orgs/:org/backup-target', (_m, b) => {
+  if (!/^https:\/\/[^/\s]+\/?$/.test(b?.endpoint ?? '')) return err(422, 'invalid', 'endpoint must be an https URL such as https://s3.eu-central-1.amazonaws.com', 'endpoint')
+  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(b?.bucket ?? '')) return err(422, 'invalid', 'bucket must be a valid S3 bucket name', 'bucket')
+  if (!b.secret_key && !F.backupTarget) return err(422, 'invalid', 'secret_key is required', 'secret_key')
+  F.setBackupTarget({
+    endpoint: b.endpoint,
+    region: b.region ?? '',
+    bucket: b.bucket,
+    prefix: b.prefix ?? '',
+    access_key: b.access_key,
+    secret_key_last4: b.secret_key ? String(b.secret_key).slice(-4) : F.backupTarget!.secret_key_last4,
+    retention_days: b.retention_days || 14,
+    updated_at: new Date().toISOString(),
+  })
+  return json(200, F.backupTarget)
+})
+on('DELETE', '/orgs/:org/backup-target', () => {
+  F.setBackupTarget(null)
+  return json(204, undefined)
+})
+on('GET', '/orgs/:org/notifications', () => json(200, F.notifications))
+on('PUT', '/orgs/:org/notifications', (_m, b) => {
+  const items = (b?.items ?? []) as { id?: string; kind: string; target?: string; url?: string; signing_secret?: string; bot_token?: string; events: string[] }[]
+  if (items.length > 20) return err(422, 'invalid', 'at most 20 channels', 'items')
+  const out = []
+  for (const [i, it] of items.entries()) {
+    const old = F.notifications.items.find((x) => x.id === it.id)
+    if (it.kind === 'webhook' && !old && (!it.url || (it.signing_secret ?? '').length < 16))
+      return err(422, 'invalid', 'webhook channels need a url and a signing_secret of at least 16 characters', `items[${i}].signing_secret`)
+    if ((it.url ?? '').startsWith('http://')) return err(422, 'invalid', 'url must be https', `items[${i}].url`)
+    const secret = it.url ?? it.bot_token
+    out.push({
+      id: old?.id ?? rid('nch'),
+      kind: it.kind as 'webhook',
+      target: it.target,
+      secret_last4: secret ? secret.slice(-4) : old?.secret_last4,
+      events: it.events ?? [],
+      created_at: old?.created_at ?? new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+  }
+  F.notifications.items = out
+  if (b.language) F.notifications.language = b.language
+  return json(200, F.notifications)
+})
+
+
+// Probes for the SSE endpoints (src/lib/api.ts asks once with fetch after an EventSource error).
+// Counters the screenshot suite reads to prove nothing retries in a loop.
+// Test hooks: expire the session, drop the open log streams (the client reconnects by itself),
+// push a burst of log lines, or change the notification settings "from another tab".
+const openLogStreams = new Set<MockEventSource>()
+export const counters = {
+  logStreams: 0,
+  logProbes: 0,
+  requests: [] as { method: string; path: string; body: unknown }[],
+  /** Every GET path (with query) the app asked for. */
+  gets: [] as string[],
+  /** The URL of every log stream opened. */
+  logUrls: [] as string[],
+  /** Terminal sockets: every URL opened, every resize frame, and the bytes typed. */
+  terminal: { urls: [] as string[], resizes: [] as { cols: number; rows: number }[], typed: '' },
+  expireSession() {
+    loggedIn = false
+  },
+  dropLogStreams() {
+    for (const s of [...openLogStreams]) s.fail()
+  },
+  burstLogs(n: number) {
+    for (const s of openLogStreams) s.burst(n)
+  },
+  touchNotifications() {
+    F.notifications.items = F.notifications.items.map((c, i) => (i === 0 ? { ...c, events: ['backup.failed'], updated_at: new Date().toISOString() } : c))
+  },
+}
+if (typeof window !== 'undefined') (window as unknown as { __berthMock: typeof counters }).__berthMock = counters
+on('GET', '/orgs/:org/services/:s/logs', () => {
+  counters.logProbes++
+  return logsDown
+    ? err(503, 'unavailable', 'log streaming is not available')
+    : new Response('', { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+})
+on('GET', '/orgs/:org/deployments/:d/stream', () => new Response('', { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+
+export async function mockFetch(input: string, init: RequestInit): Promise<Response> {
+  const url = new URL(input, location.origin)
+  const path = url.pathname.slice(BASE.length)
+  const method = (init.method ?? 'GET').toUpperCase()
+  await new Promise((r) => setTimeout(r, 120 + Math.random() * 200))
+  const open = path === '/setup' || path === '/auth/login'
+  if (!open && !loggedIn) return err(401, 'unauthorized', 'not signed in')
+  if (method !== 'GET' && !open && !(init.headers as Record<string, string>)?.['X-Berth-CSRF'])
+    return err(403, 'forbidden', 'missing CSRF header')
+  for (const [m, re, h] of routes) {
+    if (m !== method) continue
+    const match = path.match(re)
+    if (match) {
+      const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
+      if (method !== 'GET') counters.requests.push({ method, path, body })
+      else counters.gets.push(path + url.search)
+      return h(match, body, url)
+    }
+  }
+  return err(404, 'not_found', `mock: no route for ${method} ${path}`)
+}
+
+// ---------- deployment simulator ----------
+
+type Listener = (type: string, data: unknown) => void
+const depListeners = new Map<string, Set<Listener>>()
+const emit = (dep: string, type: string, data: unknown) => depListeners.get(dep)?.forEach((l) => l(type, data))
+
+function setStatus(d: Deployment, st: DeployStatus, message: string, error?: string) {
+  d.status = st
+  if (error) d.error = error
+  if (['live', 'failed', 'cancelled'].includes(st)) d.finished_at = new Date().toISOString()
+  const ev = { deployment_id: d.id, at: new Date().toISOString(), status: st, message }
+  F.events.set(d.id, [...(F.events.get(d.id) ?? []), ev])
+  emit(d.id, 'event', ev)
+  emit(d.id, 'status', { status: st, error: d.error })
+  if (['live', 'failed', 'cancelled'].includes(st)) F.applyRetention(d.service_id, d.environment_id)
+}
+
+function createDeployment(s: Service, envId: string, trigger: string, from?: Deployment): Deployment {
+  for (const d of F.deployments)
+    if (d.service_id === s.id && d.environment_id === envId && d.status === 'queued') setStatus(d, 'cancelled', 'Replaced by a newer deployment')
+  const prev = latest(s.id, envId)[0]
+  const d: Deployment = {
+    id: F.newDepId(),
+    org_id: s.org_id,
+    project_id: s.project_id,
+    service_id: s.id,
+    environment_id: envId,
+    status: 'queued',
+    trigger,
+    commit_sha: from?.commit_sha ?? (s.source.type === 'git' ? Math.random().toString(16).slice(2, 14) : undefined),
+    commit_message: from?.commit_message ?? (s.source.type === 'git' ? prev?.commit_message ?? 'Initial deploy' : undefined),
+    image: from?.image ?? (s.source.type === 'image' ? s.source.image : `berth/${s.id}:pending`),
+    rollback_of: from?.id,
+    created_by: ME,
+    created_at: new Date().toISOString(),
+    started_at: new Date().toISOString(),
+  }
+  F.deployments.push(d)
+  F.events.set(d.id, [{ deployment_id: d.id, at: d.created_at, status: 'queued', message: 'Deployment queued' }])
+  void simulate(d, s, s.source.type === 'git' && !from)
+  return d
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+async function simulate(d: Deployment, s: Service, build: boolean, startAt: DeployStatus = 'queued') {
+  const alive = () => d.status !== 'cancelled'
+  if (startAt === 'queued') {
+    await wait(1200)
+    if (!alive()) return
+  }
+  // The deployment log, line by line as the panel stores and streams it.
+  const append = (lines: string[]) => {
+    const chunk = lines.map((l) => l + '\n').join('')
+    F.buildLogs.set(d.id, (F.buildLogs.get(d.id) ?? '') + chunk)
+    emit(d.id, 'build_log', { chunk })
+  }
+  if (build) {
+    if (startAt === 'queued') {
+      setStatus(d, 'building', 'Building image on node tokyo-1')
+      append(['==> Build', 'Building on node tokyo-1 (node_tokyo1).'])
+    }
+    const lines = ['==> Build', 'Building on node tokyo-1 (node_tokyo1).', ...F.sampleBuildLog(d.commit_sha ?? 'abcdef0')]
+    const skip = (F.buildLogs.get(d.id) ?? '').split('\n').filter(Boolean).length
+    for (const line of lines.slice(skip)) {
+      await wait(700 + Math.random() * 900)
+      if (!alive()) return
+      append([line])
+    }
+  }
+  if (!alive()) return
+  setStatus(d, 'starting', `Starting ${s.replicas} instance${s.replicas > 1 ? 's' : ''}`)
+  const run = F.runPhaseLog(d, s, 'running')
+  // Header and pull first, then each instance's start-up output as it comes.
+  const firstInstance = run.findIndex((l) => l.startsWith('Creating instance'))
+  append(run.slice(0, firstInstance))
+  for (const line of run.slice(firstInstance)) {
+    await wait(150 + Math.random() * 250)
+    if (!alive()) return
+    append([line])
+  }
+  await wait(600)
+  if (!alive()) return
+  setStatus(d, 'healthy', 'All instances passed health checks')
+  append([`All ${Math.max(1, s.replicas)} instance(s) passed their health checks.`])
+  await wait(1500)
+  if (!alive()) return
+  setStatus(d, 'switching', 'Switching traffic to the new version')
+  append(['Switching traffic to the new version.'])
+  await wait(1800)
+  for (const o of F.deployments)
+    if (o !== d && o.service_id === d.service_id && o.environment_id === d.environment_id && o.status === 'live') o.status = 'superseded'
+  F.instances.forEach((i) => {
+    if (i.service_id === d.service_id && i.environment_id === d.environment_id) i.deployment_id = d.id
+  })
+  append(['==> Live', 'Deployment is live.'])
+  setStatus(d, 'live', 'Live. Old instances drain in 30 s')
+}
+
+// The fixture's in-progress API deployment keeps building when the mock loads.
+if (typeof window !== 'undefined') {
+  const d = F.activeApiDep
+  F.buildLogs.set(d.id, ['==> Build', 'Building on node tokyo-1 (node_tokyo1).', ...F.sampleBuildLog(d.commit_sha!).slice(0, 9)].join('\n') + '\n')
+  void simulate(d, F.services.find((s) => s.id === d.service_id)!, true, 'building')
+}
+
+// ---------- logs ----------
+
+const logTemplates: [boolean, string][] = [
+  [false, 'GET /api/products?page=2 200 18ms'],
+  [false, 'GET /api/cart 200 7ms'],
+  [false, 'POST /api/orders 201 64ms'],
+  [false, 'cache hit ratio 0.94 (search:products)'],
+  [false, 'GET /healthz 200 1ms'],
+  [true, 'WARN slow query: SELECT * FROM orders WHERE user_id=$1 took 812ms'],
+  [false, 'GET /api/products/sku-4821 200 11ms'],
+  [true, 'ERROR payment webhook signature mismatch (request id 7f3c2a)'],
+  [false, 'POST /api/auth/refresh 200 9ms'],
+  [false, 'worker: processed 42 jobs in 1.2s'],
+]
+
+function logLine(instances: string[], t: number, i: number): LogLine {
+  const [stderr, line] = logTemplates[i % logTemplates.length]!
+  return { instance_id: instances[i % instances.length]!, at: new Date(t).toISOString(), stderr, line }
+}
+
+// Live lines per service, so a reconnect with `since` gets what it missed (and a little more).
+const recentLines = new Map<string, LogLine[]>()
+
+// ---------- EventSource ----------
+
+export class MockEventSource {
+  readonly url: string
+  readyState = 0
+  onopen: ((e: Event) => void) | null = null
+  onerror: ((e: Event) => void) | null = null
+  onmessage: ((e: MessageEvent) => void) | null = null
+  private listeners = new Map<string, Set<(e: MessageEvent) => void>>()
+  private cleanup: (() => void)[] = []
+
+  constructor(url: string) {
+    this.url = url
+    setTimeout(() => this.start(), 150)
+  }
+
+  addEventListener(type: string, fn: (e: MessageEvent) => void) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set())
+    this.listeners.get(type)!.add(fn)
+  }
+  removeEventListener(type: string, fn: (e: MessageEvent) => void) {
+    this.listeners.get(type)?.delete(fn)
+  }
+  close() {
+    this.readyState = 2
+    openLogStreams.delete(this)
+    this.cleanup.forEach((f) => f())
+    this.cleanup = []
+  }
+
+  /** The connection dropped (test hook). */
+  fail() {
+    this.close()
+    this.onerror?.(new Event('error'))
+  }
+
+  private burstFn: ((n: number) => void) | null = null
+  burst(n: number) {
+    this.burstFn?.(n)
+  }
+
+  private send(type: string, data: unknown) {
+    if (this.readyState === 2) return
+    const ev = new MessageEvent(type, { data: JSON.stringify(data) })
+    this.listeners.get(type)?.forEach((f) => f(ev))
+  }
+
+  private start() {
+    if (this.readyState === 2) return
+    if (/\/logs(\?|$)/.test(this.url)) {
+      counters.logStreams++
+      counters.logUrls.push(this.url)
+    }
+    if (logsDown && /\/logs(\?|$)/.test(this.url)) {
+      this.readyState = 2
+      this.onerror?.(new Event('error'))
+      return
+    }
+    if (!loggedIn) {
+      this.onerror?.(new Event('error'))
+      return
+    }
+    this.readyState = 1
+    this.onopen?.(new Event('open'))
+    const u = new URL(this.url, location.origin)
+    const path = u.pathname.slice(BASE.length)
+    let m = path.match(/^\/orgs\/[^/]+\/deployments\/([^/]+)\/stream$/)
+    if (m) return this.streamDeployment(m[1]!)
+    m = path.match(/^\/orgs\/[^/]+\/services\/([^/]+)\/logs$/)
+    if (m) return this.streamLogs(m[1]!, u)
+  }
+
+  private streamDeployment(id: string) {
+    const d = F.deployments.find((x) => x.id === id)
+    if (!d) return
+    this.send('status', { status: d.status, error: d.error })
+    if (['live', 'failed', 'rolled_back', 'superseded', 'cancelled'].includes(d.status)) return
+    const log = F.buildLogs.get(id)
+    if (log) this.send('build_log', { chunk: log })
+    const l: Listener = (type, data) => this.send(type, data)
+    if (!depListeners.has(id)) depListeners.set(id, new Set())
+    depListeners.get(id)!.add(l)
+    this.cleanup.push(() => depListeners.get(id)?.delete(l))
+  }
+
+  private streamLogs(svc: string, u: URL) {
+    const env = u.searchParams.get('environment')
+    const only = u.searchParams.get('instance')
+    let ins = F.instances.filter((i) => i.service_id === svc && (!env || i.environment_id === env)).map((i) => i.id)
+    if (only) ins = ins.filter((i) => i === only)
+    if (!ins.length) return
+    openLogStreams.add(this)
+    const rkey = `${svc}|${env ?? ''}|${only ?? ''}`
+    const tail = Math.min(Number(u.searchParams.get('tail') ?? 200), 60)
+    // Like the node agent: `since` has whole-second precision, so the rest of that second comes again.
+    const sinceParam = u.searchParams.get('since')
+    const since = sinceParam ? Math.floor(Date.parse(sinceParam) / 1000) * 1000 : -Infinity
+    const start = Date.now() - tail * 1500
+    if (sinceParam) {
+      for (const l of recentLines.get(rkey) ?? []) if (Date.parse(l.at) >= since) this.send('log', l)
+    } else {
+      for (let i = 0; i < tail; i++) this.send('log', logLine(ins, start + i * 1500, i))
+    }
+    let i = tail
+    const live = (l: LogLine) => {
+      const r = recentLines.get(rkey) ?? []
+      r.push(l)
+      if (r.length > 200) r.shift()
+      recentLines.set(rkey, r)
+      this.send('log', l)
+    }
+    const timer = setInterval(() => live(logLine(ins, Date.now(), i++)), 900)
+    this.burstFn = (n) => {
+      const now = Date.now()
+      for (let k = 0; k < n; k++) this.send('log', logLine(ins, now - n + k, i++))
+    }
+    this.cleanup.push(() => clearInterval(timer))
+  }
+}
+
+// ---------- WebSocket: a fake PTY for the terminal tab ----------
+//
+// Speaks the panel's framing (docs/API.md "Terminal"): binary frames are terminal bytes, text
+// frames JSON control. A tiny line discipline echoes input and runs a handful of commands.
+
+const te = new TextEncoder()
+const td = new TextDecoder()
+
+export class MockWebSocket {
+  static readonly CONNECTING = 0
+  static readonly OPEN = 1
+  static readonly CLOSING = 2
+  static readonly CLOSED = 3
+  readonly url: string
+  readyState = 0
+  binaryType: BinaryType = 'blob'
+  onopen: ((e: Event) => void) | null = null
+  onmessage: ((e: MessageEvent) => void) | null = null
+  onclose: ((e: CloseEvent) => void) | null = null
+  onerror: ((e: Event) => void) | null = null
+  private line = ''
+  private cols = 80
+  private rows = 24
+  private cwd = '/app'
+  private host = 'web'
+
+  constructor(url: string) {
+    this.url = url
+    counters.terminal.urls.push(url)
+    setTimeout(() => this.start(), 250)
+  }
+
+  send(data: string | ArrayBufferLike | ArrayBufferView) {
+    if (this.readyState !== 1) return
+    if (typeof data === 'string') {
+      try {
+        const c = JSON.parse(data)
+        if (c?.type === 'resize') {
+          this.cols = c.cols
+          this.rows = c.rows
+          counters.terminal.resizes.push({ cols: c.cols, rows: c.rows })
+        }
+      } catch {
+        // ignore
+      }
+      return
+    }
+    const bytes = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data)
+    this.input(td.decode(bytes))
+  }
+
+  close(code = 1000) {
+    if (this.readyState >= 2) return
+    this.readyState = 3
+    setTimeout(() => this.onclose?.(new CloseEvent('close', { code, wasClean: true })), 0)
+  }
+
+  private text(v: unknown) {
+    this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(v) }))
+  }
+  private out(s: string) {
+    if (this.readyState !== 1) return
+    this.onmessage?.(new MessageEvent('message', { data: te.encode(s).buffer }))
+  }
+  private prompt() {
+    this.out(`\x1b[1;32mroot@${this.host}\x1b[0m:\x1b[1;34m${this.cwd}\x1b[0m# `)
+  }
+
+  private fail(code: string, message: string) {
+    this.text({ type: 'error', code, message })
+    this.close(1008)
+  }
+
+  private start() {
+    if (this.readyState !== 0) return
+    if (!loggedIn) {
+      // A refused handshake: the socket closes without ever opening.
+      this.readyState = 3
+      this.onclose?.(new CloseEvent('close', { code: 1006 }))
+      return
+    }
+    this.readyState = 1
+    this.onopen?.(new Event('open'))
+    const u = new URL(this.url, location.origin)
+    this.cols = Number(u.searchParams.get('cols')) || 80
+    this.rows = Number(u.searchParams.get('rows')) || 24
+    const m = u.pathname.match(/\/orgs\/([^/]+)\/instances\/([^/]+)\/terminal$/)
+    const ins = F.instances.find((i) => i.id === m?.[2] && i.org_id === m?.[1])
+    if (!ins) return this.fail('not_found', 'instance not found')
+    const node = F.nodes.find((n) => n.id === ins.node_id)
+    if (!node || node.status !== 'online') return this.fail('node_offline', 'node is offline')
+    if (termMode === 'limit') return this.fail('session_limit', 'too many terminal sessions')
+    if (termMode === 'noshell') return this.fail('no_shell', 'no shell found in the image')
+    const shells: Record<string, string> = { bash: '/bin/bash', ash: '/bin/ash', sh: '/bin/sh' }
+    const shell = shells[u.searchParams.get('shell') ?? ''] ?? '/bin/sh'
+    this.host = (F.services.find((x) => x.id === ins.service_id)?.slug ?? 'app') + '-' + ins.id.slice(4, 9)
+    this.text({ type: 'ready', shell })
+    this.out(`\x1b[2mBerth mock terminal · ${ins.id} on ${node.name} · ${shell}\x1b[0m\r\n`)
+    this.prompt()
+  }
+
+  private input(s: string) {
+    counters.terminal.typed += s
+    for (const ch of s) {
+      if (this.readyState !== 1) return
+      if (ch === '\r' || ch === '\n') {
+        this.out('\r\n')
+        const cmd = this.line.trim()
+        this.line = ''
+        if (this.run(cmd)) return
+        this.prompt()
+      } else if (ch === '\x7f' || ch === '\b') {
+        if (this.line) {
+          this.line = this.line.slice(0, -1)
+          this.out('\b \b')
+        }
+      } else if (ch === '\x03') {
+        this.line = ''
+        this.out('^C\r\n')
+        this.prompt()
+      } else if (ch === '\x04' && !this.line) {
+        this.out('exit\r\n')
+        this.exit(0)
+        return
+      } else if (ch >= ' ') {
+        this.line += ch
+        this.out(ch)
+      }
+    }
+  }
+
+  private exit(code: number) {
+    this.text({ type: 'exit', code })
+    this.close(1000)
+  }
+
+  /** Runs one command line; true when the session ended. */
+  private run(cmd: string): boolean {
+    const [name = '', ...args] = cmd.split(/\s+/)
+    const w = (s: string) => this.out(s.replace(/\n/g, '\r\n') + '\r\n')
+    switch (name) {
+      case '':
+        return false
+      case 'exit': {
+        const n = Number(args[0] ?? 0)
+        this.exit(Number.isInteger(n) ? n : 2)
+        return true
+      }
+      case 'echo':
+        w(args.join(' '))
+        return false
+      case 'pwd':
+        w(this.cwd)
+        return false
+      case 'whoami':
+        w('root')
+        return false
+      case 'hostname':
+        w(this.host)
+        return false
+      case 'ls':
+        w('\x1b[1;34mnode_modules\x1b[0m  package.json  \x1b[1;34mpublic\x1b[0m  server.js  \x1b[1;34msrc\x1b[0m')
+        return false
+      case 'cd':
+        this.cwd = args[0]?.startsWith('/') ? args[0] : args[0] ? `${this.cwd.replace(/\/$/, '')}/${args[0]}` : '/root'
+        return false
+      case 'stty':
+        if (args[0] === 'size') w(`${this.rows} ${this.cols}`)
+        return false
+      case 'env':
+      case 'printenv':
+        w('PORT=3000\nNODE_ENV=production\nBERTH_SERVICE=web\nBERTH_ENVIRONMENT=production\nDATABASE_URL=***\nHOME=/root')
+        return false
+      case 'uname':
+        w('Linux')
+        return false
+      default:
+        w(`sh: ${name}: not found`)
+        return false
+    }
+  }
+}

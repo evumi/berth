@@ -1,0 +1,74 @@
+package eastwest
+
+import (
+	"net/netip"
+	"strings"
+	"testing"
+)
+
+// The config listener exception: TCP to the container's own bridge gateway on the config port,
+// before every drop of the INPUT chain, and nothing else is opened.
+func TestRenderConfigException(t *testing.T) {
+	in := ruleInput()
+	in.ConfigPort = 7300
+	in.ConfigGateways = []BridgeAddr{
+		{Bridge: "bth-bbbbbbbbbbb", Addr: netip.MustParseAddr("172.20.0.1")},
+		{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("172.21.0.1")},
+		{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("fd00:21::1")},
+		{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("fe80::1")}, // link-local: never
+	}
+	for _, fam := range []int{4, 6} {
+		doc, err := Render(in, fam)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(string(doc), "\n")
+		var accepts []string
+		firstDrop, lastAccept := -1, -1
+		for i, l := range lines {
+			if strings.HasPrefix(l, "-A "+chainIn+" ") && strings.Contains(l, "--dport 7300") {
+				accepts = append(accepts, l)
+				lastAccept = i
+			}
+			if firstDrop < 0 && strings.HasPrefix(l, "-A "+chainIn+" ") && strings.HasSuffix(l, "-j DROP") {
+				firstDrop = i
+			}
+		}
+		want := map[int][]string{
+			4: {
+				"-A BERTH-ISO-IN -i bth-aaaaaaaaaaa -d 172.21.0.1/32 -p tcp --dport 7300 -j RETURN",
+				"-A BERTH-ISO-IN -i bth-bbbbbbbbbbb -d 172.20.0.1/32 -p tcp --dport 7300 -j RETURN",
+			},
+			6: {"-A BERTH-ISO-IN -i bth-aaaaaaaaaaa -d fd00:21::1/128 -p tcp --dport 7300 -j RETURN"},
+		}[fam]
+		if strings.Join(accepts, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("family %d accepts:\n%s", fam, strings.Join(accepts, "\n"))
+		}
+		if lastAccept > firstDrop {
+			t.Fatalf("family %d: an accept comes after a drop", fam)
+		}
+		// the rest of the document is what it was without the exception
+		in2 := ruleInput()
+		base, _ := Render(in2, fam)
+		var rest []string
+		for _, l := range lines {
+			if !strings.Contains(l, "--dport 7300") {
+				rest = append(rest, l)
+			}
+		}
+		if strings.Join(rest, "\n") != string(base) {
+			t.Fatalf("family %d: the exception changed other rules", fam)
+		}
+	}
+	// a bad bridge name is refused, not rendered
+	in.ConfigGateways = append(in.ConfigGateways, BridgeAddr{Bridge: "x; rm", Addr: netip.MustParseAddr("172.22.0.1")})
+	if _, err := Render(in, 4); err == nil {
+		t.Fatal("bad bridge name rendered")
+	}
+	// no port: no exception
+	in.ConfigPort = 0
+	doc, _ := Render(in, 4)
+	if strings.Contains(string(doc), "7300") {
+		t.Fatal("rendered without a port")
+	}
+}
