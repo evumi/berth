@@ -24,7 +24,8 @@ import { cn } from '@/lib/utils'
 import { PANEL_STEPS, fmtVersion, isActive, parseNotes, restartPending, updateErrorKey, validWindowTime } from '@/lib/updates'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
-import { CopyButton, ErrorState, PageHeader } from '@/components/common'
+import { ErrorState, PageHeader } from '@/components/common'
+import { CodeBlock } from '@/components/code-block'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
@@ -494,16 +495,19 @@ function NodesCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
 function ManualCommand({ command }: { command: string }) {
   const t = useT()
   return (
-    <div className="overflow-hidden rounded-md border border-term-border bg-term-bg">
-      <div className="flex items-center justify-between border-b border-term-border py-1 pl-3 pr-1">
-        <span className="flex items-center gap-1.5 font-mono text-[11px] text-term-muted">
-          <Terminal className="size-3.5" />
+    <CodeBlock
+      code={command}
+      language="bash"
+      tone="terminal"
+      wrap
+      copyLabel={t.common.copy}
+      label={
+        <>
+          <Terminal />
           {t.updates.nodes.manualCommand}
-        </span>
-        <CopyButton value={command} label={t.common.copy} className="h-7 bg-white/10 text-term-fg hover:bg-white/20" />
-      </div>
-      <pre className="overflow-x-auto whitespace-pre-wrap break-all px-3 py-2 font-mono text-xs leading-5 text-term-fg scrollbar-thin">{command}</pre>
-    </div>
+        </>
+      }
+    />
   )
 }
 
