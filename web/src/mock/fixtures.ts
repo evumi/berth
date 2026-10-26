@@ -2,6 +2,8 @@
 import type {
   AuditEntry,
   BerthNode,
+  CronJob,
+  CronRun,
   Deployment,
   DeployEvent,
   Domain,
@@ -1067,6 +1069,153 @@ const kvSeed = (): Map<string, KvEntry> => {
   }
   for (let i = 1; i <= 6; i++) m.set(`cache:product:${1000 + i}`, { type: 'string', value: JSON.stringify({ id: 1000 + i, name: `商品 ${i}`, price: 99 * i }), expiresAt: later(600 + i * 60) })
   return m
+}
+
+// ---------- cron (prj_shop; cron is off there unless ?cron=on) ----------
+
+export type CronJobRow = Omit<CronJob, 'service_name' | 'next_run_at' | 'paused_reason' | 'last_run'>
+/** A run; `endsAt` (ms) moves a mock run from running to its outcome, `outcome` is that outcome. */
+export type CronRunRow = CronRun & { project_id: string; startsAt?: number; endsAt?: number; outcome?: Partial<CronRun> }
+
+const cronJob = (j: Omit<CronJobRow, 'project_id' | 'created_at' | 'updated_at' | 'enabled' | 'previews' | 'environment_id'> & Partial<CronJobRow>): CronJobRow => ({
+  project_id: 'prj_shop',
+  enabled: true,
+  previews: false,
+  environment_id: '',
+  created_at: ago(60 * 24 * 8),
+  updated_at: ago(60 * 24 * 2),
+  ...j,
+})
+
+export const cronJobs: CronJobRow[] = [
+  cronJob({
+    id: 'crj_cleanup',
+    service_id: 'svc_api',
+    name: 'cleanup',
+    schedule: '0 3 * * *',
+    target: { kind: 'command', command: ['node', 'scripts/cleanup.js', '--older-than', '30d'] },
+    timeout_seconds: 3600,
+    source: 'berth.json',
+    environment_id: 'env_shop_prod',
+  }),
+  cronJob({
+    id: 'crj_digest',
+    service_id: 'svc_api',
+    name: 'digest',
+    schedule: '*/15 * * * *',
+    target: { kind: 'http', method: 'POST', path: '/api/cron/digest' },
+    timeout_seconds: 30,
+    previews: true,
+    source: 'berth.json',
+    environment_id: 'env_shop_prod',
+  }),
+  cronJob({
+    id: 'crj_sitemap',
+    service_id: 'svc_web',
+    name: 'api-cron-sitemap',
+    schedule: '0 */6 * * *',
+    target: { kind: 'http', method: 'GET', path: '/api/cron/sitemap' },
+    timeout_seconds: 30,
+    source: 'vercel.json',
+    environment_id: 'env_shop_prod',
+  }),
+  cronJob({
+    id: 'crj_report',
+    service_id: 'svc_worker',
+    name: 'weekly-report',
+    schedule: '0 8 * * 1',
+    target: { kind: 'command', command: ['node', 'dist/report.js', '--weekly', '--to', 'ops@harbor.dev'] },
+    timeout_seconds: 1800,
+    source: 'ui',
+  }),
+  cronJob({
+    id: 'crj_smoke',
+    service_id: 'svc_web',
+    name: 'smoke-test',
+    schedule: '0 * * * *',
+    target: { kind: 'http', method: 'GET', path: '/healthz?deep=1' },
+    timeout_seconds: 10,
+    previews: true,
+    source: 'ui',
+  }),
+  cronJob({
+    id: 'crj_warm',
+    service_id: 'svc_web',
+    name: 'warm-cache',
+    schedule: '*/5 * * * *',
+    target: { kind: 'http', method: 'POST', path: '/internal/warm-cache' },
+    timeout_seconds: 60,
+    enabled: false,
+    source: 'ui',
+  }),
+]
+
+const minAgo = (m: number) => now - m * 60_000
+function cronRun(job: CronJobRow, env: string, i: number, startedMin: number, r: Partial<CronRun>): CronRunRow {
+  const start = minAgo(startedMin)
+  const dur = r.duration_ms ?? 0
+  return {
+    id: `crr_${job.id.slice(4)}_${env.slice(9)}_${i}`,
+    project_id: job.project_id,
+    job_id: job.id,
+    job_name: job.name,
+    service_id: job.service_id,
+    environment_id: env,
+    trigger: 'schedule',
+    status: 'succeeded',
+    scheduled_at: new Date(Math.floor(start / 60_000) * 60_000).toISOString(),
+    started_at: new Date(start).toISOString(),
+    finished_at: r.status === 'running' || r.status === 'queued' || r.status === 'skipped' ? undefined : new Date(start + dur).toISOString(),
+    node_id: 'node_tokyo1',
+    error: '',
+    ...r,
+  }
+}
+
+const J = (id: string) => cronJobs.find((j) => j.id === id)!
+export const cronRuns: CronRunRow[] = [
+  // cleanup: daily, one failure two days ago.
+  ...[0, 1, 2, 3, 4, 5].map((d) =>
+    cronRun(J('crj_cleanup'), 'env_shop_prod', d, 60 * 24 * d + 60 * 5, d === 2 ? { status: 'failed', exit_code: 1, duration_ms: 4_210, error: 'exited with code 1' } : { exit_code: 0, duration_ms: 38_000 + d * 1_700 }),
+  ),
+  // digest: one running now, then a skipped slot, a timeout, a cancel and successes.
+  cronRun(J('crj_digest'), 'env_shop_prod', 0, 0.4, { status: 'running', duration_ms: null }),
+  cronRun(J('crj_digest'), 'env_shop_prod', 1, 15, { status: 'skipped', started_at: undefined, error: 'the previous run was still running' }),
+  cronRun(J('crj_digest'), 'env_shop_prod', 2, 30, { http_status: 200, duration_ms: 812 }),
+  cronRun(J('crj_digest'), 'env_shop_prod', 3, 45, { status: 'timed_out', duration_ms: 30_000, error: 'no response within 30s' }),
+  cronRun(J('crj_digest'), 'env_shop_prod', 4, 60, { status: 'cancelled', duration_ms: 3_100, trigger: 'manual', triggered_by: 'usr_chen', error: 'cancelled by a member' }),
+  cronRun(J('crj_digest'), 'env_shop_prod', 5, 75, { http_status: 200, duration_ms: 640, trigger: 'catchup' }),
+  // sitemap (vercel.json): a 500, then fine.
+  cronRun(J('crj_sitemap'), 'env_shop_prod', 0, 60 * 2, { http_status: 200, duration_ms: 1_920 }),
+  cronRun(J('crj_sitemap'), 'env_shop_prod', 1, 60 * 8, { status: 'failed', http_status: 500, duration_ms: 230, error: 'HTTP 500' }),
+  // smoke-test: production and the preview.
+  cronRun(J('crj_smoke'), 'env_shop_prod', 0, 22, { http_status: 200, duration_ms: 95 }),
+  cronRun(J('crj_smoke'), 'env_shop_pr42', 0, 22, { http_status: 200, duration_ms: 120 }),
+  // warm-cache: disabled since a queued run was cancelled.
+  cronRun(J('crj_warm'), 'env_shop_prod', 0, 60 * 26, { status: 'cancelled', started_at: undefined, error: 'cancelled before it started', trigger: 'manual', triggered_by: 'usr_lin' }),
+]
+
+export function cronLogFor(r: CronRunRow): string {
+  const job = J(r.job_id) ?? cronJobs.find((j) => j.id === r.job_id)
+  if (r.status === 'skipped') return ''
+  if (job?.target.kind === 'http') {
+    const t = job.target
+    const lines = [`==> ${t.method} ${t.path} on instance ${'a1b2c3d4'}`]
+    if (r.http_status) lines.push(`<== HTTP ${r.http_status} in ${r.duration_ms ?? 0} ms`, r.http_status >= 400 ? '{"error":"sitemap generator crashed"}' : '{"ok":true,"sent":42}')
+    if (r.status === 'timed_out') lines.push('no response within 30s; the request was abandoned')
+    if (r.status === 'running') lines.push('waiting for the response…')
+    return lines.join('\n') + '\n'
+  }
+  const lines = [
+    `==> Running ${JSON.stringify(job?.target.kind === 'command' ? job.target.command : [])} on node tokyo-1`,
+    'Connecting to postgres://app:***@main-db:5432/shop',
+    'DATABASE_URL=***',
+    'Deleted 1,284 expired sessions',
+    'Deleted 312 abandoned carts older than 30 days',
+  ]
+  if (r.status === 'failed') lines.push('Error: connect ECONNREFUSED 10.0.3.7:5432', '    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1611:16)', '==> Exited with code 1')
+  else if (r.status === 'succeeded') lines.push(`==> Exited with code 0 after ${Math.round((r.duration_ms ?? 0) / 1000)}s`)
+  return lines.join('\n') + '\n'
 }
 
 export const kvData: Record<string, Map<string, KvEntry>> = {

@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Server, ShieldAlert } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
@@ -15,8 +15,19 @@ import { Card, CardBody, CardFooter, CardHeader, Panel } from '@/components/ui/c
 import { Field, Input } from '@/components/ui/input'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
+import { PlatformGitHubSection, type GitHubAppReturn } from '@/components/github'
+
+interface PlatformSearch {
+  /** Set by the panel's redirect after the GitHub App was created (docs/API.md "GitHub"). */
+  github_app?: 'created' | 'error'
+  reason?: string
+}
 
 export const Route = createFileRoute('/o/$org/settings/platform')({
+  validateSearch: (s: Record<string, unknown>): PlatformSearch => ({
+    ...(s.github_app === 'created' || s.github_app === 'error' ? { github_app: s.github_app } : {}),
+    ...(typeof s.reason === 'string' && s.reason ? { reason: s.reason.slice(0, 64) } : {}),
+  }),
   component: PlatformSettingsPage,
 })
 
@@ -54,7 +65,34 @@ function PlatformSettingsPage() {
         <EmptyState icon={ShieldAlert} title={t.panelDomain.adminOnlyTitle} body={t.panelDomain.adminOnlyBody} />
       </Card>
     )
-  return <PanelDomainSection />
+  return <PlatformSections />
+}
+
+function PlatformSections() {
+  const t = useT()
+  const { org } = Route.useParams()
+  const search = Route.useSearch()
+  const navigate = useNavigate({ from: Route.fullPath })
+  const qc = useQueryClient()
+  // Keep the outcome of the GitHub round trip on screen, then drop it from the URL.
+  const [returned] = React.useState<GitHubAppReturn | null>(() =>
+    search.github_app === 'created' ? { github_app: 'created' } : search.github_app === 'error' ? { github_app: 'error', reason: search.reason } : null,
+  )
+  React.useEffect(() => {
+    if (!returned) return
+    if (returned.github_app === 'created') {
+      toast(t.githubApp.createdTitle)
+      void qc.invalidateQueries({ queryKey: qk.githubApp })
+    } else toast(t.githubApp.errorTitle, 'danger')
+    navigate({ search: {}, replace: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  return (
+    <>
+      <PanelDomainSection />
+      <PlatformGitHubSection org={org} returned={returned} />
+    </>
+  )
 }
 
 function PanelDomainSection() {
@@ -292,9 +330,12 @@ function PanelDomainForm({ s }: { s: PanelDomainState }) {
             {(
               [
                 [t.panelDomain.setupUrl, s.github.setup_url],
+                [t.panelDomain.callbackUrl, s.github.callback_url ?? ''],
                 [t.panelDomain.webhookUrl, s.github.webhook_url],
               ] as const
-            ).map(([label, url]) => (
+            )
+              .filter(([, url]) => url)
+              .map(([label, url]) => (
               <div key={label} className="min-w-0">
                 <dt className="text-sm font-medium text-title">{label}</dt>
                 <dd className="flex min-w-0 items-center gap-1">

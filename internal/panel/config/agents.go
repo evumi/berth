@@ -45,6 +45,14 @@ func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessa
 			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_Run{Run: c}}
 		}
 	}
+	// One-off jobs (Cron, predeploy) see the same config as the service's instances.
+	if job := cmd.GetRunJob(); job.GetContainer() != nil && a.Service != nil {
+		if c := a.prepare(ctx, nodeID, job.GetContainer()); c != nil {
+			j := proto.Clone(job).(*agentpb.RunJob)
+			j.Container = c
+			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_RunJob{RunJob: j}}
+		}
+	}
 	return a.Inner.Send(ctx, nodeID, cmd)
 }
 

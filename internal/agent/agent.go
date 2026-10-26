@@ -225,6 +225,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		cache:   newResultCache(cfg.ResultTTL),
 		cmdSem:  make(chan struct{}, cfg.MaxConcurrent),
 		logSem:  make(chan struct{}, cfg.MaxStreams),
+		jobSem:  make(chan struct{}, 32),
+		httpSem: make(chan struct{}, 64),
 		send:    a.send,
 		streams: map[string]context.CancelFunc{},
 
@@ -428,6 +430,13 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 	if err != nil {
 		return nil, err
 	}
+	var jobs []*agentpb.RunningJob
+	if jr, okJR := a.rt.(JobRunner); okJR {
+		if jobs, err = jr.ListJobs(ctx); err != nil {
+			a.log.Warn("list job containers for hello", "err", err)
+			jobs = nil
+		}
+	}
 	_, tunErr := os.Stat("/dev/net/tun")
 	backend, _, relayed := a.mesh.snapshot()
 	iso, isoErr := a.isolation()
@@ -450,6 +459,7 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		CpuMilli:               int32(caps.NCPU * 1000),
 		MemoryMb:               int32(caps.MemTotalBytes >> 20),
 		Containers:             containers,
+		Jobs:                   jobs,
 		Edge:                   a.edge.status(),
 		Config:                 a.configStatus(),
 		Arch:                   runtime.GOARCH,

@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -36,7 +35,7 @@ func newApp(t *testing.T, gh *githubtest.Server, clk *clock) *github.App {
 	var slept []time.Duration
 	var mu sync.Mutex
 	return github.New(github.Config{
-		AppID: gh.AppID, Slug: "berth-test", PrivateKey: gh.Key, WebhookSecret: "s3cret", StateKey: []byte("0123456789abcdef0123456789abcdef"),
+		AppID: gh.AppID, Slug: "berth-test", PrivateKey: gh.Key, WebhookSecret: "s3cret",
 		APIURL: gh.URL, PanelURL: "https://panel.example.com", Now: clk.Now,
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			mu.Lock()
@@ -171,85 +170,6 @@ func mkOrg(t *testing.T, db *sqlite.DB, slug string) *core.Org {
 		t.Fatal(err)
 	}
 	return o
-}
-
-func TestInstallState(t *testing.T) {
-	gh := githubtest.New(t)
-	clk := &clock{t: time.Now()}
-	app := newApp(t, gh, clk)
-	st := app.NewState("org_a", "usr_a")
-	if github.StateOrg(st) != "org_a" {
-		t.Fatal("StateOrg")
-	}
-	if _, err := app.CheckState(st, "org_a", "usr_a"); err != nil {
-		t.Fatalf("valid state: %v", err)
-	}
-	for name, c := range map[string][3]string{
-		"other org":  {st, "org_b", "usr_a"},
-		"other user": {st, "org_a", "usr_b"},
-		"tampered":   {strings.Replace(st, st[:4], "AAAA", 1), "org_a", "usr_a"},
-		"garbage":    {"x.y", "org_a", "usr_a"},
-	} {
-		if _, err := app.CheckState(c[0], c[1], c[2]); !errors.Is(err, github.ErrState) {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-	clk.Add(github.StateTTL + time.Minute)
-	if _, err := app.CheckState(st, "org_a", "usr_a"); !errors.Is(err, github.ErrState) {
-		t.Fatal("expired state accepted")
-	}
-	if !strings.Contains(app.InstallURL(st), "/apps/berth-test/installations/new?state=") {
-		t.Fatal(app.InstallURL(st))
-	}
-}
-
-func TestConnect(t *testing.T) {
-	ctx := context.Background()
-	gh := githubtest.New(t)
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "b.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	a, b := mkOrg(t, db, "alpha"), mkOrg(t, db, "bravo")
-	clk := &clock{t: time.Now()}
-	app := newApp(t, gh, clk)
-	gh.AddInstallation(100, "alpha-gh", clk.Now().Add(-48*time.Hour)) // old: made before any state
-	stale := app.NewState(a.ID, "usr_1")
-	if _, err := app.Connect(ctx, db, a.ID, "usr_1", 100, stale); !errors.Is(err, github.ErrState) {
-		t.Fatalf("old installation claimed with a fresh state: %v", err)
-	}
-	state := app.NewState(a.ID, "usr_1")
-	gh.AddInstallation(200, "alpha-new", clk.Now().Add(30*time.Second))
-	if _, err := app.Connect(ctx, db, a.ID, "usr_2", 200, state); !errors.Is(err, github.ErrState) {
-		t.Fatal("state of another user accepted")
-	}
-	inst, err := app.Connect(ctx, db, a.ID, "usr_1", 200, state)
-	if err != nil || inst.AccountLogin != "alpha-new" || inst.OrgID != a.ID {
-		t.Fatalf("connect: %+v %v", inst, err)
-	}
-	if _, err := app.Connect(ctx, db, a.ID, "usr_1", 200, state); err != nil {
-		t.Fatalf("idempotent connect: %v", err)
-	}
-	if _, err := app.Connect(ctx, db, b.ID, "usr_9", 200, app.NewState(b.ID, "usr_9")); !errors.Is(err, github.ErrInstallationUnavailable) || errors.Is(err, core.ErrConflict) {
-		t.Fatalf("installation taken by a second org: %v", err)
-	}
-	if strings.Contains(github.ErrInstallationUnavailable.Error(), "org") {
-		t.Fatal("the error names another org")
-	}
-	// An old installation of another org answers exactly as an old unlinked one does: whether
-	// it belongs to someone is not revealed.
-	_, errUnlinked := app.Connect(ctx, db, b.ID, "usr_9", 100, app.NewState(b.ID, "usr_9"))
-	if err := db.Org(a.ID).AddInstallation(ctx, &core.GitHubInstallation{InstallationID: 100, AccountLogin: "alpha-gh"}); err != nil {
-		t.Fatal(err)
-	}
-	_, errLinked := app.Connect(ctx, db, b.ID, "usr_9", 100, app.NewState(b.ID, "usr_9"))
-	if !errors.Is(errLinked, github.ErrState) || errLinked.Error() != errUnlinked.Error() {
-		t.Fatalf("linked %v vs unlinked %v", errLinked, errUnlinked)
-	}
-	if _, err := app.Connect(ctx, db, a.ID, "usr_1", 999, app.NewState(a.ID, "usr_1")); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("unknown installation: %v", err)
-	}
 }
 
 func sign(secret string, body []byte) string {

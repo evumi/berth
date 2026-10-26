@@ -44,6 +44,13 @@ func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessa
 			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_Run{Run: c}}
 		}
 	}
+	if job := cmd.GetRunJob(); job.GetContainer() != nil && a.Manager != nil {
+		if c := a.Manager.prepareRun(ctx, job.GetContainer()); c != nil && c.Labels[LabelPlatform] == "" {
+			j := proto.Clone(job).(*agentpb.RunJob)
+			j.Container = c
+			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_RunJob{RunJob: j}}
+		}
+	}
 	return a.Inner.Send(ctx, nodeID, cmd)
 }
 
@@ -96,16 +103,6 @@ func (m *Manager) prepareRun(ctx context.Context, run *agentpb.RunContainer) *ag
 		c.Env[EnvKVPrefix] = Prefix(env.ID)
 		c.KvGateway = true
 		c.Redact = append(c.Redact, string(pw))
-	}
-	// Queues and alarms: the app verifies platform deliveries with the signing secret.
-	sig, err := m.signingSecretFor(ctx, os, env)
-	if err != nil {
-		m.log().Warn("signing secret for a new instance", "environment", envID, "err", err)
-	}
-	if sig != "" {
-		clone()
-		c.Env[EnvSigningSecret] = sig
-		c.Redact = append(c.Redact, sig)
 	}
 	return c
 }

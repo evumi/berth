@@ -91,29 +91,26 @@ func TestQueues(t *testing.T) {
 		t.Fatalf("project queues %d", len(all))
 	}
 
-	// Environment secrets: the first stored one wins.
-	s1, err := os.CreateEnvSecret(ctx, &store.EnvSecret{EnvironmentID: g.prod.ID, Purpose: store.SecretSigning, Cipher: []byte{1}, Nonce: []byte{2}})
-	must(t, err)
-	s2, err := os.CreateEnvSecret(ctx, &store.EnvSecret{EnvironmentID: g.prod.ID, Purpose: store.SecretSigning, Cipher: []byte{9}, Nonce: []byte{9}})
-	must(t, err)
-	if s1.Cipher[0] != 1 || s2.Cipher[0] != 1 || s2.ProjectID != g.project.ID {
-		t.Fatalf("secrets %+v %+v", s1, s2)
+	// The queue key is one of the environment's platform secrets (migration 0023 allows it).
+	for _, env := range []string{g.prod.ID, g.preview.ID} {
+		_, err = os.CreatePlatformSecret(ctx, &store.PlatformSecret{EnvironmentID: env, Name: store.SecretQueueKey, Cipher: []byte{3}, Nonce: []byte{4}})
+		must(t, err)
 	}
-	if _, err := os.CreateEnvSecret(ctx, &store.EnvSecret{EnvironmentID: g.prod.ID, Purpose: "other", Cipher: []byte{1}, Nonce: []byte{2}}); !errors.Is(err, core.ErrInvalid) {
-		t.Fatalf("unknown purpose: %v", err)
-	}
-	_, err = os.CreateEnvSecret(ctx, &store.EnvSecret{EnvironmentID: g.preview.ID, Purpose: store.SecretQueueKey, Cipher: []byte{3}, Nonce: []byte{4}})
+	_, err = os.CreatePlatformSecret(ctx, &store.PlatformSecret{EnvironmentID: g.prod.ID, Name: store.SecretSigning, Cipher: []byte{1}, Nonce: []byte{2}})
 	must(t, err)
 
-	// Closing the preview drops its queues and secrets; production keeps its own.
+	// Closing the preview drops its queues and queue key; production keeps its own.
 	must(t, os.DeleteEnvQueues(ctx, g.preview.ID))
 	if pl, _ := os.Queues(ctx, g.preview.ID); len(pl) != 0 {
 		t.Fatalf("preview queues left: %+v", pl)
 	}
-	if _, err := os.EnvSecret(ctx, g.preview.ID, store.SecretQueueKey); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("preview secret left: %v", err)
+	if _, err := os.PlatformSecret(ctx, g.preview.ID, store.SecretQueueKey); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("preview queue key left: %v", err)
 	}
-	if _, err := os.EnvSecret(ctx, g.prod.ID, store.SecretSigning); err != nil {
+	if _, err := os.PlatformSecret(ctx, g.prod.ID, store.SecretQueueKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.PlatformSecret(ctx, g.prod.ID, store.SecretSigning); err != nil {
 		t.Fatal(err)
 	}
 
@@ -134,7 +131,7 @@ func queueCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]func(*testin
 	ctx := context.Background()
 	sa, sb := db.Org(a.org.ID), db.Org(b.org.ID)
 	must(t, sa.CreateQueue(ctx, testQueue(a.prod.ID, "emails", a.service.ID), 20))
-	_, err := sa.CreateEnvSecret(ctx, &store.EnvSecret{EnvironmentID: a.prod.ID, Purpose: store.SecretSigning, Cipher: []byte{7}, Nonce: []byte{8}})
+	_, err := sa.CreatePlatformSecret(ctx, &store.PlatformSecret{EnvironmentID: a.prod.ID, Name: store.SecretQueueKey, Cipher: []byte{7}, Nonce: []byte{8}})
 	must(t, err)
 	notFound := func(t *testing.T, err error) {
 		t.Helper()
@@ -152,10 +149,10 @@ func queueCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]func(*testin
 		if l, _ := sa.Queues(ctx, a.preview.ID); len(l) != 0 {
 			t.Fatalf("queues copied into A's preview: %+v", l)
 		}
-		s, err := sa.EnvSecret(ctx, a.prod.ID, store.SecretSigning)
+		s, err := sa.PlatformSecret(ctx, a.prod.ID, store.SecretQueueKey)
 		must(t, err)
 		if s.Cipher[0] != 7 {
-			t.Fatalf("A's secret changed: %+v", s)
+			t.Fatalf("A's queue key changed: %+v", s)
 		}
 	}
 	return map[string]func(*testing.T){
@@ -190,15 +187,6 @@ func queueCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]func(*testin
 		},
 		"DeleteEnvQueues": func(t *testing.T) {
 			notFound(t, sb.DeleteEnvQueues(ctx, a.prod.ID))
-			aIntact(t)
-		},
-		"EnvSecret": func(t *testing.T) { _, err := sb.EnvSecret(ctx, a.prod.ID, store.SecretSigning); notFound(t, err) },
-		"CreateEnvSecret": func(t *testing.T) {
-			_, err := sb.CreateEnvSecret(ctx, &store.EnvSecret{EnvironmentID: a.prod.ID, Purpose: store.SecretQueueKey, Cipher: []byte{1}, Nonce: []byte{1}})
-			notFound(t, err)
-			if _, err := sa.EnvSecret(ctx, a.prod.ID, store.SecretQueueKey); !errors.Is(err, core.ErrNotFound) {
-				t.Fatal("B created a secret in A's environment")
-			}
 			aIntact(t)
 		},
 	}

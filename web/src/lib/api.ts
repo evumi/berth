@@ -3,6 +3,9 @@ import type {
   AuditEntry,
   BerthNode,
   CapabilityName,
+  CronJob,
+  CronJobInput,
+  CronRun,
   KvInput,
   KvItem,
   KvValue,
@@ -31,7 +34,10 @@ import type {
   DeployEvent,
   DeployStatus,
   GitHubApp,
-  GitHubInstallation,
+  GitHubAppStatus,
+  GitHubInstallationView,
+  GitHubManifestInput,
+  GitHubManifestStart,
   GitHubRepo,
   Domain,
   Environment,
@@ -373,6 +379,26 @@ export const api = {
     request<{ replayed: number }>(`${ap(org, project, env)}/dead/replay`, { method: 'POST', body }),
   purgeAlarms: (org: string, project: string, env: string, body: DlqSelection) =>
     request<{ purged: number }>(`${ap(org, project, env)}/dead/purge`, { method: 'POST', body }),
+  // Cron (docs/API.md "Cron").
+  cronJobs: (org: string, project: string, env?: string) =>
+    list<CronJob>(`${o(org)}/projects/${id(project)}/cron/jobs`, { environment: env }),
+  createCronJob: (org: string, project: string, body: CronJobInput) =>
+    request<CronJob>(`${o(org)}/projects/${id(project)}/cron/jobs`, { method: 'POST', body }),
+  updateCronJob: (org: string, project: string, job: string, body: Partial<Omit<CronJobInput, 'service_id'>>) =>
+    request<CronJob>(`${o(org)}/projects/${id(project)}/cron/jobs/${id(job)}`, { method: 'PATCH', body }),
+  deleteCronJob: (org: string, project: string, job: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/cron/jobs/${id(job)}`, { method: 'DELETE' }),
+  runCronJob: (org: string, project: string, job: string, env?: string) =>
+    request<CronRun>(`${o(org)}/projects/${id(project)}/cron/jobs/${id(job)}/run`, { method: 'POST', body: env ? { environment_id: env } : {} }),
+  cronRuns: (org: string, project: string, job: string, env?: string, limit = 20) =>
+    list<CronRun>(`${o(org)}/projects/${id(project)}/cron/jobs/${id(job)}/runs`, { environment: env, limit }),
+  cronRun: (org: string, project: string, run: string) => request<CronRun>(`${o(org)}/projects/${id(project)}/cron/runs/${id(run)}`),
+  cronRunLog: (org: string, project: string, run: string) =>
+    request<string>(`${o(org)}/projects/${id(project)}/cron/runs/${id(run)}/log`, { text: true }),
+  cancelCronRun: (org: string, project: string, run: string) =>
+    request<CronRun>(`${o(org)}/projects/${id(project)}/cron/runs/${id(run)}/cancel`, { method: 'POST' }),
+  cronSchedule: (org: string, project: string, expr: string, count = 5) =>
+    request<{ expr: string; next: string[] }>(`${o(org)}/projects/${id(project)}/cron/schedule`, { query: { expr, count } }),
   environments: (org: string, project: string) =>
     list<Environment>(`${o(org)}/projects/${id(project)}/environments`),
   /** `head_sha` pins the commit the member reviewed; a newer push answers 409. */
@@ -494,10 +520,20 @@ export const api = {
   },
 
   // GitHub App
-  githubApp: (org?: string) => request<GitHubApp>('/github/app', { query: { org } }),
-  connectGitHub: (org: string, body: { installation_id: number; state: string }) =>
-    request<GitHubInstallation>(`${o(org)}/github/installations`, { method: 'POST', body }),
+  githubApp: () => request<GitHubApp>('/github/app'),
+  /** The app's install page on GitHub, with a single-use state for this org and session. */
+  connectGitHub: (org: string, returnTo?: string) =>
+    request<{ url: string }>(`${o(org)}/github/connect`, { method: 'POST', body: returnTo ? { return_to: returnTo } : {} }),
   githubRepos: (org: string) => list<GitHubRepo>(`${o(org)}/github/repos`),
+  githubInstallations: (org: string) => list<GitHubInstallationView>(`${o(org)}/github/installations`),
+  unlinkInstallation: (org: string, id: number) =>
+    request<void>(`${o(org)}/github/installations/${id}`, { method: 'DELETE' }),
+  githubAppSettings: () => request<GitHubAppStatus>('/platform/github-app'),
+  startGitHubManifest: (body: GitHubManifestInput) =>
+    request<GitHubManifestStart>('/platform/github-app/manifest', { method: 'POST', body }),
+  updateGitHubAppURLs: (confirmManual: boolean) =>
+    request<GitHubAppStatus>('/platform/github-app/urls', { method: 'POST', body: { confirm_manual: confirmManual } }),
+  deleteGitHubApp: () => request<void>('/platform/github-app', { method: 'DELETE' }),
 
   // Templates and compose (dry_run: plan without writing)
   templates: () => list<Template>('/templates'),

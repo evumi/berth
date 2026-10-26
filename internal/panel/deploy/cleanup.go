@@ -46,6 +46,8 @@ func (c cleanupItem) key() string {
 	switch c.kindOrContainer() {
 	case core.RemoveInstanceKind:
 		return "i:" + c.instance
+	case core.RemoveJobKind:
+		return "j:" + c.instance
 	case core.RemoveVolumesKind:
 		return "v:" + c.org + ":" + c.svc + ":" + c.env
 	case core.RemoveNetworkKind:
@@ -62,7 +64,7 @@ func (c cleanupItem) removal(nodeID string) *core.Removal {
 		r.ServiceID, r.EnvironmentID, _ = strings.Cut(c.owner, "|")
 	}
 	switch k {
-	case core.RemoveInstanceKind:
+	case core.RemoveInstanceKind, core.RemoveJobKind:
 		r.ID = core.RemovalID(k, nodeID, c.instance)
 	case core.RemoveVolumesKind:
 		r.ID = core.RemovalID(k, nodeID, c.org, c.svc, c.env)
@@ -394,6 +396,8 @@ func (o *Orchestrator) flushCleanup(nodeID string) []string {
 				_ = o.store.Org(c.org).UpdateInstanceRouting(ctx, c.instance, core.InstanceDraining, c.to, 0)
 				cancel()
 			}
+		case core.RemoveJobKind:
+			_ = o.removeJob(nodeID, c)
 		case core.RemoveInstanceKind:
 			if o.removeByInstance(nodeID, c) == nil && c.to != "" {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -468,6 +472,8 @@ func (o *Orchestrator) PendingCleanup(nodeID string) []string {
 		switch c.kindOrContainer() {
 		case core.RemoveInstanceKind:
 			out = append(out, "instance:"+c.instance)
+		case core.RemoveJobKind:
+			out = append(out, "job:"+c.instance)
 		case core.RemoveVolumesKind:
 			out = append(out, "volumes:"+c.svc+"/"+c.env)
 		case core.RemoveNetworkKind:
@@ -500,4 +506,40 @@ func (o *Orchestrator) queueInstance(i core.Instance, to core.InstanceState) {
 		c.kind = core.RemoveInstanceKind
 	}
 	o.queueCleanup(i.NodeID, c)
+}
+
+// RemoveJob removes the RunJob container of a run (Cron, predeploy) from a node: the agent stops
+// it, removes it and refuses a later RunJob of that run. Queued (durably) when the node cannot be
+// reached or fails; an agent too old to know job_run_id never ran a job, so nothing is queued.
+func (o *Orchestrator) RemoveJob(nodeID, orgID, runID string) error {
+	if nodeID == "" || runID == "" {
+		return nil
+	}
+	return o.removeJob(nodeID, cleanupItem{kind: core.RemoveJobKind, org: orgID, instance: runID})
+}
+
+// QueueJobRemoval queues the removal of a run's container without trying now (restart
+// recovery: the node's Hello runs the queue).
+func (o *Orchestrator) QueueJobRemoval(nodeID, orgID, runID string) {
+	if nodeID == "" || runID == "" {
+		return
+	}
+	o.queueCleanup(nodeID, cleanupItem{kind: core.RemoveJobKind, org: orgID, instance: runID})
+}
+
+func (o *Orchestrator) removeJob(nodeID string, c cleanupItem) error {
+	c.kind = core.RemoveJobKind
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	res, err := o.agents.Send(ctx, nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Remove{Remove: &agentpb.RemoveContainer{JobRunId: c.instance}}})
+	switch {
+	case err == nil && res.GetOk(), err == nil && noInstanceRemoval(res):
+		o.dequeueItem(nodeID, c)
+		return nil
+	case err == nil:
+		err = errors.New(res.GetError())
+	}
+	o.log.Warn("could not remove a job container; will retry when the node reconnects", "node", nodeID, "run", c.instance, "err", err)
+	o.queueCleanup(nodeID, c)
+	return fmt.Errorf("could not remove the container of run %s on node %s: %w", c.instance, nodeID, err)
 }

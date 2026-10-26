@@ -1,5 +1,6 @@
 // Package github is the panel's GitHub App integration (P1): app (JWT) and installation-token
-// authentication, the install flow with a signed state, repository listing, webhooks, and
+// authentication, the app created from the UI (manifest flow), the install flow with
+// single-use states and user verification (OAuth), repository listing, webhooks, and
 // feedback to pull requests (one comment per preview, commit statuses).
 //
 // Tokens are never logged and never appear in errors: request paths carry no credentials and
@@ -22,24 +23,29 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Config configures the App. AppID, PrivateKey and WebhookSecret are all required for the
 // integration to be "configured"; without them every GitHub route answers 503 and webhooks are
-// rejected.
+// rejected. They are the initial credentials (flags); SetCredentials replaces them at runtime
+// (an app created from the UI, or removed), so the panel never needs a restart.
 type Config struct {
 	AppID         int64
 	Slug          string // the app's URL name, for https://github.com/apps/<slug>/installations/new
 	PrivateKey    *rsa.PrivateKey
 	WebhookSecret string
-	// StateKey signs install states (HMAC-SHA256). cmd/berth-panel derives it from the KEK.
-	StateKey []byte
+	// ClientID and ClientSecret enable user authorization (OAuth) during connect: the panel
+	// then checks that the GitHub user can access the installation they connect.
+	ClientID     string
+	ClientSecret string
 	// PanelURL is the public panel URL, used for links in statuses and comments.
 	PanelURL string
 	// PanelURLFunc, when set, is read instead of PanelURL (panelurl.Provider.Public), so links
@@ -56,6 +62,17 @@ type Config struct {
 	Sleep       func(ctx context.Context, d time.Duration) error
 	Now         func() time.Time
 	Log         *slog.Logger
+}
+
+// Credentials are the GitHub App's identity. Secret fields never leave the panel: no API
+// returns them and no log line or error contains them.
+type Credentials struct {
+	AppID         int64
+	Slug          string
+	PrivateKey    *rsa.PrivateKey
+	WebhookSecret string
+	ClientID      string
+	ClientSecret  string
 }
 
 // LoadPrivateKey reads a PEM RSA key (PKCS#1, as GitHub issues them, or PKCS#8).
@@ -87,15 +104,24 @@ func ParsePrivateKey(pemBytes []byte) (*rsa.PrivateKey, error) {
 	return rk, nil
 }
 
-// App talks to the GitHub API as the app and as its installations.
+// App talks to the GitHub API as the app and as its installations. Its credentials can be
+// replaced at runtime (SetCredentials); every call reads the current ones.
 type App struct {
-	cfg Config
-	log *slog.Logger
+	cfg    Config
+	log    *slog.Logger
+	creds  atomic.Pointer[Credentials]
+	states *stateStore
 
 	mu     sync.Mutex
 	tokens map[string]cachedToken
 	repos  map[int64]cachedRepos // installation id
+	insts  map[int64]cachedInst  // installation id
 	locks  map[string]*sync.Mutex
+}
+
+type cachedInst struct {
+	inst *Installation
+	at   time.Time
 }
 
 type cachedToken struct {
@@ -146,30 +172,91 @@ func New(cfg Config) *App {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &App{cfg: cfg, log: cfg.Log, tokens: map[string]cachedToken{}, repos: map[int64]cachedRepos{}, locks: map[string]*sync.Mutex{}}
+	a := &App{cfg: cfg, log: cfg.Log, states: newStateStore(cfg.Now),
+		tokens: map[string]cachedToken{}, repos: map[int64]cachedRepos{}, insts: map[int64]cachedInst{}, locks: map[string]*sync.Mutex{}}
+	a.creds.Store(&Credentials{AppID: cfg.AppID, Slug: cfg.Slug, PrivateKey: cfg.PrivateKey, WebhookSecret: cfg.WebhookSecret,
+		ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret})
+	return a
+}
+
+// current returns the credentials in use (never nil).
+func (a *App) current() *Credentials {
+	if c := a.creds.Load(); c != nil {
+		return c
+	}
+	return &Credentials{}
+}
+
+// SetCredentials replaces the app's credentials (nil: none) and drops every cached token,
+// repository list and installation: they belonged to the previous app.
+func (a *App) SetCredentials(c *Credentials) {
+	if c == nil {
+		c = &Credentials{}
+	}
+	cp := *c
+	a.creds.Store(&cp)
+	a.mu.Lock()
+	a.tokens = map[string]cachedToken{}
+	a.repos = map[int64]cachedRepos{}
+	a.insts = map[int64]cachedInst{}
+	a.mu.Unlock()
 }
 
 // Configured reports whether the app has credentials and a webhook secret.
 func (a *App) Configured() bool {
-	return a != nil && a.cfg.AppID != 0 && a.cfg.PrivateKey != nil && a.cfg.WebhookSecret != ""
+	if a == nil {
+		return false
+	}
+	c := a.current()
+	return c.AppID != 0 && c.PrivateKey != nil && c.WebhookSecret != ""
 }
+
+// OAuthReady reports whether connects verify the GitHub user through OAuth (the app has a
+// client id and secret: always for an app created from the UI).
+func (a *App) OAuthReady() bool {
+	if a == nil {
+		return false
+	}
+	c := a.current()
+	return c.ClientID != "" && c.ClientSecret != ""
+}
+
+// AppID of the current app (0 when none).
+func (a *App) AppID() int64 {
+	if a == nil {
+		return 0
+	}
+	return a.current().AppID
+}
+
+// Slug of the current app ("" when none).
+func (a *App) Slug() string {
+	if a == nil {
+		return ""
+	}
+	return a.current().Slug
+}
+
+// WebURL is GitHub's web address (https://github.com, or GitHub Enterprise).
+func (a *App) WebURL() string { return a.cfg.WebURL }
 
 // WebhookSecret is the shared secret webhooks are signed with.
 func (a *App) WebhookSecret() string {
 	if a == nil {
 		return ""
 	}
-	return a.cfg.WebhookSecret
+	return a.current().WebhookSecret
 }
 
 // InstallURL is where a user installs the app; GitHub sends state back to the setup URL.
 func (a *App) InstallURL(state string) string {
-	if a == nil || a.cfg.Slug == "" {
+	slug := a.Slug()
+	if slug == "" {
 		return ""
 	}
-	u := a.cfg.WebURL + "/apps/" + a.cfg.Slug + "/installations/new"
+	u := a.cfg.WebURL + "/apps/" + url.PathEscape(slug) + "/installations/new"
 	if state != "" {
-		u += "?state=" + state // base64url, no escaping needed
+		u += "?state=" + url.QueryEscape(state)
 	}
 	return u
 }
@@ -178,8 +265,11 @@ func (a *App) InstallURL(state string) string {
 
 // jwt returns an RS256 app token valid for 9 minutes (GitHub allows 10), backdated 60 s for
 // clock drift.
-func (a *App) jwt() (string, error) {
-	if a.cfg.PrivateKey == nil || a.cfg.AppID == 0 {
+func (a *App) jwt() (string, error) { return a.jwtFor(a.current()) }
+
+// jwtFor signs an app token for c (the current app, or one being set up).
+func (a *App) jwtFor(c *Credentials) (string, error) {
+	if c.PrivateKey == nil || c.AppID == 0 {
 		return "", ErrNotConfigured
 	}
 	now := a.cfg.Now()
@@ -188,11 +278,11 @@ func (a *App) jwt() (string, error) {
 	claims, _ := json.Marshal(map[string]any{
 		"iat": now.Add(-60 * time.Second).Unix(),
 		"exp": now.Add(9 * time.Minute).Unix(),
-		"iss": strconv.FormatInt(a.cfg.AppID, 10),
+		"iss": strconv.FormatInt(c.AppID, 10),
 	})
 	signing := head + "." + enc.EncodeToString(claims)
 	sum := sha256.Sum256([]byte(signing))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, a.cfg.PrivateKey, crypto.SHA256, sum[:])
+	sig, err := rsa.SignPKCS1v15(rand.Reader, c.PrivateKey, crypto.SHA256, sum[:])
 	if err != nil {
 		return "", fmt.Errorf("sign app token: %w", err)
 	}
@@ -200,9 +290,6 @@ func (a *App) jwt() (string, error) {
 }
 
 // ---------- HTTP ----------
-
-// ErrNotConfigured means the GitHub App has no credentials.
-var ErrNotConfigured = errors.New("the GitHub App is not configured")
 
 // APIError is a non-retryable GitHub answer. Message is GitHub's own text (no credentials).
 type APIError struct {
@@ -340,26 +427,16 @@ func trimMsg(s string) string {
 // Installation is the part of GitHub's installation object Berth uses.
 type Installation struct {
 	ID      int64 `json:"id"`
+	AppID   int64 `json:"app_id"`
 	Account struct {
 		Login string `json:"login"`
+		Type  string `json:"type"` // User | Organization
 	} `json:"account"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-	SuspendedAt *time.Time `json:"suspended_at"`
-}
-
-// Installation fetches an installation with the app JWT (proves it is an installation of this
-// app).
-func (a *App) Installation(ctx context.Context, id int64) (*Installation, error) {
-	tok, err := a.jwt()
-	if err != nil {
-		return nil, err
-	}
-	var inst Installation
-	if err := a.do(ctx, http.MethodGet, "/app/installations/"+strconv.FormatInt(id, 10), "Bearer "+tok, nil, &inst); err != nil {
-		return nil, err
-	}
-	return &inst, nil
+	RepositorySelection string     `json:"repository_selection"` // all | selected
+	HTMLURL             string     `json:"html_url"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	SuspendedAt         *time.Time `json:"suspended_at"`
 }
 
 // Permission sets. Clone tokens go to agents, so they carry contents:read only; feedback
@@ -441,6 +518,7 @@ func (a *App) Forget(installationID int64) {
 		}
 	}
 	delete(a.repos, installationID)
+	delete(a.insts, installationID)
 }
 
 // Repo is a repository an installation can access.

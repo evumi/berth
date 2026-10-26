@@ -100,6 +100,8 @@ type SystemStore interface {
 	ConfigSystemStore
 	// Project capabilities and Valkey (capabilities.go).
 	CapabilitySystemStore
+	// Cron (cron.go).
+	CronSystemStore
 	// P1 GitHub + previews.
 	// ClaimWebhookDelivery starts processing a GitHub delivery. It is not fresh (a replay) when
 	// the delivery id or the SHA-256 of the signed body was seen in the last 24 h and is done.
@@ -341,6 +343,8 @@ type OrgStore interface {
 	CapabilityStore
 	// Queue definitions and environment platform secrets (queues.go).
 	QueueStore
+	// Cron jobs, runs, cursors, deployment job configs, platform secrets (cron.go).
+	CronStore
 	// P1 GitHub + previews.
 	DeleteInstallation(ctx context.Context, installationID int64) error
 	// PreviewCopyKeys are the production variable keys copied into each new preview

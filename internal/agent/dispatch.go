@@ -56,6 +56,12 @@ type dispatcher struct {
 	updater *selfUpdater // UpdateAgent (self-update); nil: refused
 
 	valkey ValkeyRunner // ValkeyExec (project Valkey admin commands); nil: refused
+
+	// One-off jobs (RunJob) and HTTP deliveries (InvokeHTTP) get their own slots: a job may run
+	// for hours and must not hold a command slot. nil: they share cmdSem (tests).
+	jobSem  chan struct{}
+	httpSem chan struct{}
+	jobs    jobTable
 }
 
 // ValkeyRunner runs ValkeyExec (*valkey.Runner).
@@ -89,6 +95,10 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		d.stopStream(c.StopStream.GetStreamId())
 		d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Ok: true})
 		return
+	case *agentpb.PanelMessage_CancelJob:
+		d.jobs.cancel(c.CancelJob.GetRunId())
+		d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Ok: true})
+		return
 	case nil:
 		d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Error: "unknown command"})
 		return
@@ -111,6 +121,16 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		if isLogs {
 			// log streams belong to the stream that asked for them
 			sem, ctx = d.logSem, sessCtx
+		}
+		switch msg.GetCmd().(type) {
+		case *agentpb.PanelMessage_RunJob:
+			if d.jobSem != nil {
+				sem = d.jobSem
+			}
+		case *agentpb.PanelMessage_InvokeHttp:
+			if d.httpSem != nil {
+				sem = d.httpSem
+			}
 		}
 		select {
 		case sem <- struct{}{}:
@@ -291,6 +311,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		return ok()
 
 	case *agentpb.PanelMessage_Remove:
+		if c.Remove.GetContainerId() == "" && c.Remove.GetInstanceId() == "" && c.Remove.GetJobRunId() != "" {
+			return d.removeJob(ctx, c.Remove.GetJobRunId())
+		}
 		if c.Remove.GetContainerId() == "" && c.Remove.GetInstanceId() != "" {
 			ri, okRI := d.rt.(InstanceRemover)
 			if !okRI {
@@ -407,6 +430,12 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_Logs:
 		return d.streamLogs(ctx, id, c.Logs)
+
+	case *agentpb.PanelMessage_RunJob:
+		return d.runJob(ctx, id, c.RunJob)
+
+	case *agentpb.PanelMessage_InvokeHttp:
+		return d.invokeHTTP(ctx, c.InvokeHttp)
 
 	case *agentpb.PanelMessage_Build:
 		return d.build(ctx, id, c.Build)

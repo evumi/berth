@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/envsecrets"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/queues"
 )
@@ -396,7 +397,7 @@ func (m *Manager) SendMessage(ctx context.Context, orgID, projectID, envID, name
 	if err != nil {
 		return nil, err
 	}
-	key, err := m.envSecret(ctx, sc.os, sc.env.ID, store.SecretQueueKey)
+	key, err := envsecrets.Key(ctx, m.Box, sc.os, sc.env.ID, store.SecretQueueKey)
 	if err != nil {
 		return nil, err
 	}
@@ -480,7 +481,7 @@ func (m *Manager) Message(ctx context.Context, orgID, projectID, envID, name, id
 		return nil, engineErr(err)
 	}
 	v := info(in)
-	key, err := m.envSecret(ctx, sc.os, sc.env.ID, store.SecretQueueKey)
+	key, err := envsecrets.Key(ctx, m.Box, sc.os, sc.env.ID, store.SecretQueueKey)
 	if err != nil {
 		return nil, err
 	}

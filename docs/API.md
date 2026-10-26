@@ -427,7 +427,8 @@ State:
   "cert": {"status": "pending", "error": "", "not_after": "…", "retry_at": "…"},
   "active_cert": {…},                  // only while active is set and differs from domain
   "github": {"setup_url": "https://berth.example.com/api/v1/github/setup",
-             "webhook_url": "https://berth.example.com/api/v1/github/webhook"}, // only with a GitHub App
+             "webhook_url": "https://berth.example.com/api/v1/github/webhook",
+             "callback_url": "https://berth.example.com/api/v1/github/oauth/callback"}, // only with a GitHub App
   "grpc_address": "203.0.113.7:7001",  // agents keep dialing this; never changed by a switch
   "updated_at": "…", "switched_at": "…"
 }
@@ -444,32 +445,83 @@ After a switch, the panel URL in install commands (`POST /nodes/join-tokens`, `/
 gate redirects and the edge table, GitHub statuses, share links and toolbar links,
 `BERTH_CONFIG_URL` of containers started from then on, cookies' `Secure` flag and the
 terminal's Origin check follow at once; the previous origin stays accepted. The GitHub App's
-Setup URL and Webhook URL are configured on GitHub and must be changed there (`github` holds
-the new values). The admin's session is per host: on the new address they sign in again.
+webhook follows through `POST /platform/github-app/urls`; its Setup URL and Callback URL are
+configured on GitHub and must be changed there (`github` holds the new values). The admin's session is per host: on the new address they sign in again.
 Access through the panel's listener by IP:port keeps working unless `https_only` is on, and by
 loopback (`localhost`, `127.0.0.1`, `[::1]`) always. `berth-panel --reset-panel-domain` (panel
 stopped) removes the setting when a wrong value locks the admin out.
 
 ## GitHub (P1)
 
+The GitHub App is created from the UI by a platform admin (GitHub's App Manifest flow) and each
+org connects its GitHub accounts with "Connect GitHub" (install + user authorization). No flag
+and no restart are needed; flags (`--github-app-id` …) remain for headless installs and win when
+set (the UI then shows the app read only, `source: "flags"`).
+
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/github/app?org=` | `{configured, install_url}`. With `org` (caller needs the member role there) the URL carries a signed install `state` bound to that org and the caller, valid 1 h |
-| GET | `/github/setup?installation_id=&state=` | the GitHub App's **Setup URL** (browser redirect after install, session cookie required): connects the installation, then redirects to `/o/{org}/settings?github=connected` (or `?github=error&reason=<code>`) |
-| POST | `/orgs/{org}/github/installations` | member: `{installation_id, state}` → installation (201). Same checks as the setup URL; for clients that handle the redirect themselves |
-| GET | `/orgs/{org}/github/repos` | repos of the org's installations (cached 1 min): `[{id, full_name, clone_url, html_url, default_branch, private, installation_id}]` |
+| GET | `/github/app` | any signed-in user → `{configured, slug, html_url, source: "ui"\|"flags"\|"none", oauth, platform_admin, can_create}`. `can_create`: the caller is a platform admin and there is no app |
+| GET | `/platform/github-app` | platform admin → status (below). Never holds a secret |
+| POST | `/platform/github-app/manifest` | platform admin: `{owner: "user"\|"organization", organization?, name, public, org?}` → `{action_url, manifest, state, form_url}`. `name` 1–34 chars (`[A-Za-z0-9][A-Za-z0-9 ._-]*`), `organization` a GitHub login (422 with `field`). `org` is the Berth org whose platform settings the browser returns to (must be one the caller belongs to). 409 `conflict` when an app exists or flags configure it. The browser then opens `form_url` |
+| GET | `/github/manifest/form?state=` | browser page (the admin's own session only) that posts `manifest` to `action_url` (`https://github.com/settings/apps/new?state=…` or `/organizations/<org>/settings/apps/new?state=…`). Its own CSP: `form-action` the GitHub origin only, script by nonce |
+| GET | `/github/manifest/callback?code=&state=` | the manifest's **Redirect URL**: GitHub sends the browser back with a one-hour code. The panel consumes the state, re-checks that the caller is a platform admin, converts the code (`POST /app-manifests/{code}/conversions`), stores the app and swaps it in at once, then redirects to `/o/{org}/settings/platform?github_app=created` (or `?github_app=error&reason=<code>`). Audited `platform.github_app.create` |
+| POST | `/platform/github-app/urls` | platform admin: `{confirm_manual?}` → status. Points the app's webhook at the current panel URL through `PATCH /app/hook/config` (app JWT). GitHub has no API for the Setup and Callback URLs: with `confirm_manual: true` the panel records that the admin changed them on GitHub. Audited `platform.github_app.urls` |
+| DELETE | `/platform/github-app` | platform admin → 204. Forgets the stored app (it stays on GitHub; the status links to it) and turns GitHub off at once. Org connections stay recorded and come back only with the same app. 409 with flags. Audited `platform.github_app.delete` |
+| POST | `/orgs/{org}/github/connect` | member: `{return_to?}` → `{url}`: the app's install page with a single-use state bound to the caller, their session and the org. `return_to` is a path inside `/o/{org}/` (anything else becomes `/o/{org}/settings`) |
+| GET | `/github/setup?installation_id=&setup_action=&state=` | the app's **Setup URL** (browser). Consumes the install state, re-checks the member role, checks the installation with the app JWT, then redirects to GitHub's user authorization (`/login/oauth/authorize`, second state). `setup_action=request` (an organization member asked its owners) goes back with `?github=requested`. Without a valid state (an installation changed on GitHub): back to the org that holds it with `?github=updated`, else `/?github=error` |
+| GET | `/github/oauth/callback?code=&state=` | the app's **Callback URL**: exchanges the code for a user token, lists `GET /user/installations`, revokes the token (`DELETE /applications/{client_id}/token`) and connects the installation only if this GitHub user can access it. Redirects to `return_to?github=connected` or `?github=error&reason=<code>` |
+| GET | `/orgs/{org}/github/installations` | `[{installation_id, account_login, account_type: "User"\|"Organization", repository_selection: "all"\|"selected", status: "active"\|"suspended"\|"missing"\|"unknown", manage_url, connected_at}]` (GitHub's view cached 1 min; `missing`: uninstalled, or an installation of an app the panel no longer uses) |
+| DELETE | `/orgs/{org}/github/installations/{installation_id}` | owner → 204. Unlinks it from the org (it stays installed on GitHub) and disconnects the org's services of its repositories (`github_repo_id` cleared, `repo_url` kept; when the repositories cannot be listed, every connected service no remaining installation reaches). Another org's installation is 404. Audited `github.disconnect` |
+| GET | `/orgs/{org}/github/repos` | repos of the org's installations (cached 1 min): `[{id, full_name, clone_url, html_url, default_branch, private, installation_id}]`. Uninstalled or suspended installations are skipped |
 | POST | `/github/webhook` | public; HMAC-SHA256 `X-Hub-Signature-256` required (constant-time), empty secret rejects all (503). Replays answer 200 and do nothing: a delivery is recognised for 24 h by its `X-GitHub-Delivery` id **and** by the SHA-256 of the signed body (the id is not signed). A copy that arrives while the same delivery is still being processed answers 503 with `Retry-After: 60` (GitHub retries it). Valid events answer 202 and are processed after the response; a delivery whose processing failed is forgotten, so a redelivery from GitHub (same id and body) processes it again |
 
-- **Connecting an installation.** GitHub cannot tell the panel which GitHub user installed the
-  app without user OAuth, so the panel accepts an installation only when: the `state` verifies
-  for this org and the calling user; the installation exists for this app (checked with the app
-  JWT); it was created or updated after the state was issued (minus 2 min skew), so an old
-  installation id cannot be claimed with a fresh state; and it is not linked to another org.
-  Errors: bad or expired state `422 invalid` (`field: state`), unknown installation `404`, an
-  installation linked to another org `409 conflict` "cannot connect this installation" (checked
-  last and worded so it does not say who holds it), GitHub failures `502 github_error`, app not
-  configured `503`. Other conflicts (for example on approve or wake) are the generic `409
-  conflict`.
+Status (`GET /platform/github-app`):
+
+```
+{
+  "configured": true, "source": "ui",            // ui | flags | none
+  "app_id": 104233, "slug": "berth-acme", "name": "berth-acme",
+  "owner": "acme", "owner_type": "Organization", "public": false,
+  "html_url": "https://github.com/apps/berth-acme",
+  "settings_url": "https://github.com/organizations/acme/settings/apps/berth-acme",
+  "created_at": "…", "oauth": true,              // connects verify the GitHub user
+  "permissions": {"contents": "read", "metadata": "read", "pull_requests": "write", "statuses": "write"},
+  "events": ["pull_request", "push"],
+  "urls": {"homepage": "…", "webhook_url": "…/api/v1/github/webhook", "setup_url": "…/api/v1/github/setup",
+           "callback_url": "…/api/v1/github/oauth/callback", "redirect_url": "…/api/v1/github/manifest/callback"},
+  "registered": {…},                             // what GitHub has, as far as the panel knows (ui apps)
+  "needs_url_update": false,                     // registered differs from urls
+  "panel_url": "https://berth.example.com", "public_https": true,
+  "default_name": "berth-berth-example-com", "web_url": "https://github.com"
+}
+```
+
+`urls` are built from the public panel URL (panel domain, else `--panel-url`), else from the
+address the browser reached the panel at. `public_https` is false for http, IP or `localhost`
+addresses: the app can still be created, but GitHub cannot deliver webhooks until the panel has
+a public https address (then use `POST /platform/github-app/urls`).
+
+- **Permissions.** `contents: read` (clone tokens, branch heads), `metadata: read` (required),
+  `pull_requests: write` (the preview comment, through the issue comments API), `statuses:
+  write` (a commit status per deployment). Events: `push`, `pull_request`; GitHub sends
+  `installation` and `installation_repositories` to every app.
+- **Secrets.** The private key, webhook secret and OAuth client secret are sealed with the
+  master key in `system_settings` (`github_app`); no API returns them and they are never logged.
+  User OAuth tokens are never stored: each lives only for one `GET /user/installations` and is
+  revoked right after.
+- **States.** Every round trip (create, install, authorize) carries its own state: 256 random
+  bits kept in the panel's memory, bound to the user and the session cookie that started it,
+  for one kind of flow, accepted once, valid 30 min (authorize: 10 min). A state shown by another
+  user or session is refused without being used up. A panel restart forgets them (start again).
+  Redirect targets are panel paths only.
+- **Connecting an installation.** The installation must exist for this app (app JWT), the GitHub
+  user who authorizes must be able to access it (`/user/installations`), and it must not be
+  linked to another org (`github_installations.installation_id` is unique). An app given by
+  flags without `--github-client-id`/secret cannot verify the user; it falls back to accepting
+  only an installation created or updated after the state was issued (minus 2 min). Failures
+  come back as `?github=error&reason=`: `invalid`/`state` (state), `not_accessible` (this GitHub
+  user cannot see it), `conflict` (another org; worded so it does not say who), `not_found`,
+  `denied` (cancelled on GitHub), `github_error`, `forbidden`, `unavailable`.
 - **Services.** `POST /projects/{project}/services` accepts `source.github_repo_id` for git
   sources only when one of the org's installations can access that repository (verified against
   GitHub, else `422`, field `source.github_repo_id`). `repo_url` is then replaced by the
@@ -486,9 +538,11 @@ stopped) removes the setting when a wrong value locks the admin out.
   deployment of the service in production that did not fail or get cancelled is already that
   commit. `pull_request` `opened|reopened|synchronize|closed` manage previews (below).
   `installation` `deleted` removes the link and disconnects the services of its repositories;
-  `installation_repositories` `removed` disconnects the services of the removed repositories
-  (`github_repo_id` cleared, `repo_url` kept). The org always comes from the panel's own
-  installation table, never from the payload.
+  other `installation` actions (`suspend`, `unsuspend`, `new_permissions_accepted`) and
+  `installation_repositories` `added` drop the cached tokens, repositories and installation
+  details; `installation_repositories` `removed` also disconnects the services of the removed
+  repositories (`github_repo_id` cleared, `repo_url` kept). The org always comes from the
+  panel's own installation table, never from the payload.
 - **Feedback.** Every deployment of a connected service sets a commit status
   (`berth/<service>/<environment>`: pending → success | failure | error) and every preview keeps
   one pull request comment up to date (edited in place, recreated if deleted) with each
@@ -943,8 +997,9 @@ Every service container gets two platform variables (write-only, never shown by 
 Opt-in platform capabilities per project (ARCHITECTURE "Project capabilities and Valkey"), all
 off by default: `cron`, `kv`, `queues`, `alarms`. `kv`, `queues` and `alarms` share one
 platform-managed Valkey per project, created when the first of them is turned on and deleted
-(with its data) when the last is turned off. `kv`, `queues` and `alarms` are implemented;
-`cron` can be switched but does nothing yet (docs/PLATFORM-SERVICES.md, phases).
+(with its data) when the last is turned off. All four are implemented: `kv`, `cron` (see
+"Cron"), `queues` and `alarms` (see "Queues and alarms"). Turning `cron` off keeps the job
+definitions and stops scheduling them.
 
 | Method | Path | Body / notes |
 |---|---|---|
@@ -1004,6 +1059,96 @@ $BERTH_CONFIG_TOKEN`; errors as `/v1/config` plus 404 `capability_disabled` (kv 
 200 requests/s per environment limit as `/v1/config` (one bucket for both). Only on the agent: the
 panel has no `/v1/kv` fallback.
 
+## Cron
+
+Scheduled jobs of a project (docs/PLATFORM-SERVICES.md §2, ARCHITECTURE "Cron"). Need the
+project's `cron` capability: while it is off the jobs stay listed (definitions are kept) but
+nothing is scheduled, and every write below answers 404 `capability_disabled`. A job belongs to
+one service of the project and runs in production; it also runs in previews when it says
+`previews: true`. Schedules are 5-field cron expressions in **UTC** (`*/15 * * * *`, ranges,
+lists, steps, `JAN`-`DEC`, `SUN`-`SAT`) or `@hourly`, `@daily`, `@weekly`, `@monthly`,
+`@yearly`; the smallest interval is one minute.
+
+Targets:
+
+- `command`: a one-off container from the service's **current live image** in that
+  environment, with the service's variables, resources, runtime and network, no port and no
+  domain. `command` is an argv array (never a shell string). Timeout 1 s-24 h (default 1 h);
+  the exit code is recorded, 0 is success; the output is stored redacted like deployment logs.
+  A stateful service with volumes cannot run command jobs (two processes would write the same
+  volume): 422 `invalid` (field `target.kind`), use an HTTP target instead.
+- `http`: `POST` (or `GET`) of `path` on a healthy instance of the service, sent by the node
+  agent to the instance's backend address (the service needs a port; it needs no domain).
+  Timeout 1 s-15 min (default 30 s); 2xx is success, anything else (or no answer) is a failed
+  run; cron runs are not retried (like Cloudflare Cron Triggers). A `POST` carries a JSON body
+  in the shape of a Cloudflare Cron Trigger, `{"cron": "<schedule>", "scheduledTime": <unix
+  ms of the slot>, "name": "<job name>"}` with `Content-Type: application/json`, so the SDK's
+  `createHandler({ scheduled(controller, env) {...} })` gets `controller.cron` and
+  `controller.scheduledTime`; a `GET` has no body. Headers: `Berth-Signature:
+  t=<unix>,v1=<hex HMAC-SHA256(BERTH_SIGNING_SECRET, "<t>.<body>")>` (receivers reject a `t`
+  more than 5 minutes off), `Berth-Source: cron`, `Berth-Cron: <job name>`, `Berth-Message-Id:
+  <run id>`, `Berth-Attempt: 1`, `Berth-Scheduled-Time: <unix ms>`. Jobs from `vercel.json` keep
+  Vercel's semantics: `GET` without a body and `Authorization: Bearer <CRON_SECRET>`.
+
+Semantics: a run that is due while the previous run of the same job in the same environment is
+still queued or running is recorded as `skipped`. Slots missed while the panel was down run at
+most once (`trigger: catchup`) when it is back. At most 3 runs per project run at once; more
+wait as `queued`. A job runs only where the service has a live deployment (`paused_reason`
+says why one does not run).
+
+Jobs come from two places:
+
+- **`berth.json`** at the root of the build directory (the service's root directory, else the
+  repository root) of git services, read at every build and applied when the deployment goes
+  live (a rollback applies the jobs of the version it restores). Such jobs are read-only here
+  (`source: "berth.json"`, writes are 409 `read_only`). Without a `berth.json`, the `crons` of a
+  **`vercel.json`** are used (`source: "vercel.json"`, `GET` with `Authorization: Bearer
+  $CRON_SECRET`). An invalid file fails the build with its parse error.
+  ```json
+  {"crons": [{"name": "cleanup", "schedule": "0 3 * * *", "command": ["node", "scripts/cleanup.js"], "timeout": "1h"},
+             {"name": "digest", "schedule": "*/15 * * * *", "path": "/api/cron/digest", "previews": true}],
+   "predeploy": ["npm", "run", "migrate"]}
+  ```
+  `predeploy` (argv) runs as a one-off job with the **new** image before any new instance
+  starts; a non-zero exit or a timeout (30 min) fails the deployment, the old version keeps
+  serving, and the command's output is in the deployment log. Stateful services with volumes
+  cannot have one (the deployment fails).
+- **The UI / this API** (`source: "ui"`), for any service.
+
+Platform variables, while cron is on (write-only, redacted from logs, set on containers
+started after it was turned on): `BERTH_SIGNING_SECRET` (per project environment) and
+`CRON_SECRET` (per project environment; a `CRON_SECRET` variable you set yourself wins and is
+the one sent).
+
+A **job** is `{id, project_id, service_id, service_name, name, schedule, target, timeout_seconds,
+previews, enabled, source, environment_id, next_run_at, paused_reason, last_run, created_at,
+updated_at}`: `target` is `{kind: "command", command: [...]}` or `{kind: "http", method, path}`;
+`environment_id` is `""` for UI jobs (they apply to production and, with `previews`, to every
+preview) and the environment whose deployment declared it for file jobs; `next_run_at` is the
+next scheduled time in the listed environment (absent when it does not run there);
+`paused_reason` is `""` (scheduled) or `capability_disabled`, `disabled` (`enabled: false`),
+`no_deployment` (no live deployment of the service in that environment), `stateful_volumes`,
+`no_port` (HTTP target, service without a port); `last_run` is the newest run there or null.
+
+A **run** is `{id, job_id, job_name, service_id, environment_id, trigger, status, scheduled_at,
+started_at, finished_at, duration_ms, exit_code, http_status, error, node_id, triggered_by,
+logs_pruned}`: `trigger` `schedule`, `catchup` or `manual`; `status` `queued`, `running`,
+`succeeded`, `failed`, `timed_out`, `cancelled` or `skipped`; `exit_code` (command) and
+`http_status` (http) are null until known; `error` is a human readable reason (no secrets);
+`triggered_by` the user id of a manual run.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/cron/jobs?environment=` | viewer: `{items: [job], next: ""}`, the jobs that apply to the environment (default production): in production every UI job and production's file jobs; in a preview the UI jobs with `previews` and the preview's own file jobs with `previews`. Sorted by service name, then name |
+| POST | `/orgs/{org}/projects/{project}/cron/jobs` | member: `{service_id, name, schedule, target, timeout_seconds?, previews?, enabled?}` → 201 job. Names are unique per service among UI jobs (409 `conflict`); 1-63 of `A-Za-z0-9_.-`. 422 `invalid` with `field` for a bad schedule, argv or path. At most 20 jobs per project (UI jobs plus production's file jobs): 429 `quota_exceeded`. Audited `cron.job_create` |
+| PATCH | `/orgs/{org}/projects/{project}/cron/jobs/{job}` | member: any of `{name, schedule, target, timeout_seconds, previews, enabled}` → job. File jobs: 409 `read_only`. Audited `cron.job_update` (changed field names) |
+| DELETE | `/orgs/{org}/projects/{project}/cron/jobs/{job}` | member: 204, with its runs and logs (a running run is cancelled). File jobs: 409 `read_only`. Audited `cron.job_delete` |
+| POST | `/orgs/{org}/projects/{project}/cron/jobs/{job}/run` | member: `{environment_id?}` (default: production, or the file job's environment) → 202 run (`trigger: manual`, `queued`). 409 `conflict` while a run of the job is queued or running there; 409 `conflict` with the reason when the job cannot run there (`paused_reason` other than `disabled`). Audited `cron.run` |
+| GET | `/orgs/{org}/projects/{project}/cron/jobs/{job}/runs?environment=&limit=` | viewer: `{items: [run], next: ""}`, newest first, `limit` 1-50 (default 20). The newest 50 runs per job and environment are kept |
+| GET | `/orgs/{org}/projects/{project}/cron/runs/{run}` | viewer: run |
+| GET | `/orgs/{org}/projects/{project}/cron/runs/{run}/log` | viewer: text/plain, the run's output (last 256 KB, redacted), empty once pruned (`logs_pruned`: logs are kept for the newest 20 runs per job and environment within 7 days). Clients poll it while the run is `queued` or `running` |
+| POST | `/orgs/{org}/projects/{project}/cron/runs/{run}/cancel` | member: → run. A queued run is `cancelled` at once; a running one is stopped (SIGTERM, then SIGKILL after 10 s) and becomes `cancelled` shortly after. 409 when it already finished. Audited `cron.run_cancel` |
+| GET | `/orgs/{org}/projects/{project}/cron/schedule?expr=&count=` | viewer: `{expr, next: [time]}`: the next `count` (1-10, default 5) times of a schedule, or 422 `invalid` (field `expr`) with the parse error |
 
 ## Queues and alarms
 
@@ -1089,8 +1234,8 @@ them.
 ### Queues and alarms from an app
 
 When `queues` or `alarms` is on, every service container also gets `BERTH_SIGNING_SECRET`
-(write-only, redacted from logs): `bsk_` + 43 base64url characters, one per (project,
-environment). The app API is on the config listener: `$BERTH_CONFIG_URL` with
+(write-only, redacted from logs): 64 hex characters, one per (project, environment), the same
+secret Cron signs with. The app API is on the config listener: `$BERTH_CONFIG_URL` with
 `Authorization: Bearer $BERTH_CONFIG_TOKEN`, like `/v1/kv` (only on the agent; the panel has
 no fallback). `{q}` is the queue name; the environment is the one the request comes from, so a
 preview sends to and consumes its own queues and alarms, never production's. The request and

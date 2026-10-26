@@ -634,7 +634,72 @@ export interface ChannelInput {
 // GitHub App (docs/API.md "GitHub").
 export interface GitHubApp {
   configured: boolean
-  install_url: string
+  slug: string
+  html_url: string
+  /** ui: created from the UI; flags: given by startup flags; none: no app. */
+  source: 'ui' | 'flags' | 'none'
+  oauth: boolean
+  platform_admin: boolean
+  /** The caller may create the app now (platform admin, no app yet). */
+  can_create: boolean
+}
+
+export interface GitHubAppURLs {
+  homepage: string
+  webhook_url: string
+  setup_url: string
+  callback_url: string
+  redirect_url?: string
+}
+
+/** GET /platform/github-app. Never holds a secret. */
+export interface GitHubAppStatus {
+  configured: boolean
+  source: 'ui' | 'flags' | 'none'
+  app_id?: number
+  slug?: string
+  name?: string
+  owner?: string
+  owner_type?: 'User' | 'Organization' | string
+  public: boolean
+  html_url?: string
+  settings_url?: string
+  created_at?: string
+  oauth: boolean
+  permissions: Record<string, string>
+  events: string[]
+  urls: GitHubAppURLs
+  registered?: GitHubAppURLs
+  needs_url_update: boolean
+  panel_url: string
+  public_https: boolean
+  default_name: string
+  web_url: string
+}
+
+export interface GitHubManifestInput {
+  owner: 'user' | 'organization'
+  organization?: string
+  name: string
+  public: boolean
+  org?: string
+}
+
+export interface GitHubManifestStart {
+  action_url: string
+  manifest: unknown
+  state: string
+  form_url: string
+}
+
+export interface GitHubInstallationView {
+  installation_id: number
+  account_login: string
+  account_type: 'User' | 'Organization' | ''
+  repository_selection: 'all' | 'selected' | ''
+  status: 'active' | 'suspended' | 'missing' | 'unknown'
+  manage_url: string
+  connected_at: string
 }
 
 export interface GitHubRepo {
@@ -816,7 +881,7 @@ export interface PanelDomainState {
   /** The active domain's certificate while it differs from `domain`. */
   active_cert?: PanelCert
   /** Only with a GitHub App: the values to set on GitHub. */
-  github?: { setup_url: string; webhook_url: string }
+  github?: { setup_url: string; webhook_url: string; callback_url?: string }
   /** Agents keep dialing this; a switch never changes it. */
   grpc_address: string
   updated_at?: string
@@ -1040,4 +1105,65 @@ export interface AlarmsPage {
   stats: QueueStats | null
   items: PendingAlarm[]
   next: string
+}
+
+// ---------- Cron (docs/API.md "Cron") ----------
+
+export type CronTargetKind = 'command' | 'http'
+export type CronHttpMethod = 'POST' | 'GET'
+export type CronTarget = { kind: 'command'; command: string[] } | { kind: 'http'; method: CronHttpMethod; path: string }
+export type CronSource = 'ui' | 'berth.json' | 'vercel.json'
+export type CronPausedReason = '' | 'capability_disabled' | 'disabled' | 'no_deployment' | 'stateful_volumes' | 'no_port'
+export type CronRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'skipped'
+export type CronTrigger = 'schedule' | 'catchup' | 'manual'
+
+export interface CronRun {
+  id: string
+  job_id: string
+  job_name: string
+  service_id: string
+  environment_id: string
+  trigger: CronTrigger
+  status: CronRunStatus
+  scheduled_at?: string
+  started_at?: string
+  finished_at?: string
+  duration_ms?: number | null
+  exit_code?: number | null
+  http_status?: number | null
+  error?: string
+  node_id?: string
+  triggered_by?: string
+  logs_pruned?: boolean
+}
+
+export interface CronJob {
+  id: string
+  project_id: string
+  service_id: string
+  service_name: string
+  name: string
+  schedule: string
+  target: CronTarget
+  timeout_seconds: number
+  previews: boolean
+  enabled: boolean
+  source: CronSource
+  /** '' for UI jobs; the declaring environment for file jobs. */
+  environment_id: string
+  next_run_at?: string
+  paused_reason: CronPausedReason
+  last_run?: CronRun | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CronJobInput {
+  service_id: string
+  name: string
+  schedule: string
+  target: CronTarget
+  timeout_seconds?: number
+  previews?: boolean
+  enabled?: boolean
 }

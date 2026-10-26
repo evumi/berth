@@ -2,7 +2,6 @@ package capabilities
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
@@ -10,50 +9,16 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/envsecrets"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/queues"
 )
 
 // Queues and alarms (ARCHITECTURE "Queues and alarms"): what the agents need to serve
-// /v1/queues and /v1/alarms and to deliver (EnvQueues, pushed with the environment's config),
-// the platform secrets of an environment, and BERTH_SIGNING_SECRET for new containers.
-
-// EnvSigningSecret is the platform variable with the environment's signing secret.
-const EnvSigningSecret = "BERTH_SIGNING_SECRET"
-
-// secretPurpose is the SealOrgSecret purpose of an environment platform secret.
-func secretPurpose(p string) string { return "env-" + p }
-
-// envSecret returns the environment's secret of purpose, creating it on first use.
-func (m *Manager) envSecret(ctx context.Context, os store.OrgStore, envID, purpose string) ([]byte, error) {
-	s, err := os.EnvSecret(ctx, envID, purpose)
-	if errors.Is(err, core.ErrNotFound) {
-		var v []byte
-		switch purpose {
-		case store.SecretSigning:
-			b, gerr := queues.NewKey()
-			if gerr != nil {
-				return nil, gerr
-			}
-			v = []byte(hex.EncodeToString(b))
-		case store.SecretQueueKey:
-			if v, err = queues.NewKey(); err != nil {
-				return nil, err
-			}
-		default:
-			return nil, errors.New("capabilities: unknown environment secret " + purpose)
-		}
-		c, n, serr := m.Box.SealOrgSecret(ctx, os.OrgID(), secretPurpose(purpose), envID, v)
-		if serr != nil {
-			return nil, serr
-		}
-		s, err = os.CreateEnvSecret(ctx, &store.EnvSecret{EnvironmentID: envID, Purpose: purpose, Cipher: c, Nonce: n, CreatedAt: m.now()})
-	}
-	if err != nil {
-		return nil, err
-	}
-	return m.Box.OpenOrgSecret(ctx, os.OrgID(), secretPurpose(purpose), envID, s.Cipher, s.Nonce)
-}
+// /v1/queues and /v1/alarms and to deliver (EnvQueues, pushed with the environment's config).
+// The signing secret and the queue key are the environment's platform secrets (envsecrets),
+// shared with Cron; envsecrets.Inject (in cron.AgentsWrapper) gives new containers
+// BERTH_SIGNING_SECRET when queues or alarms is on.
 
 // capSet is the project's enabled capabilities.
 func capSet(ctx context.Context, os store.OrgStore, projectID string) (map[string]bool, error) {
@@ -103,11 +68,11 @@ func (m *Manager) EnvQueues(ctx context.Context, orgID, projectID, envID string)
 	if err != nil {
 		return nil, err
 	}
-	key, err := m.envSecret(ctx, os, env.ID, store.SecretQueueKey)
+	key, err := envsecrets.Key(ctx, m.Box, os, env.ID, store.SecretQueueKey)
 	if err != nil {
 		return nil, err
 	}
-	sig, err := m.envSecret(ctx, os, env.ID, store.SecretSigning)
+	sig, err := envsecrets.Get(ctx, m.Box, os, env.ID, store.SecretSigning)
 	if err != nil {
 		return nil, err
 	}
@@ -133,20 +98,6 @@ func (m *Manager) EnvQueues(ctx context.Context, orgID, projectID, envID string)
 			MaxAttempts: int32(q.MaxAttempts), TimeoutSeconds: int32(q.TimeoutSeconds), RetentionSeconds: int32(q.RetentionSeconds)})
 	}
 	return eq, nil
-}
-
-// signingSecretFor returns the environment's signing secret when queues or alarms is on for
-// its project ("" otherwise): new containers get it as BERTH_SIGNING_SECRET.
-func (m *Manager) signingSecretFor(ctx context.Context, os store.OrgStore, env *core.Environment) (string, error) {
-	if env.Status == core.EnvDeleted {
-		return "", nil
-	}
-	caps, err := capSet(ctx, os, env.ProjectID)
-	if err != nil || !caps[core.CapabilityQueues] && !caps[core.CapabilityAlarms] {
-		return "", err
-	}
-	b, err := m.envSecret(ctx, os, env.ID, store.SecretSigning)
-	return string(b), err
 }
 
 // def is the engine's view of a stored queue.

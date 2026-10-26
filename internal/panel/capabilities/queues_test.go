@@ -12,6 +12,8 @@ import (
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/envsecrets"
+	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/queues"
 )
 
@@ -102,14 +104,19 @@ func TestQueueDefinitionsAndAgentEntry(t *testing.T) {
 		t.Fatal("a preview shares production's secrets or queues")
 	}
 
-	// New containers get BERTH_SIGNING_SECRET (redacted).
+	// New containers get the same BERTH_SIGNING_SECRET (redacted), without CRON_SECRET.
 	run := &agentpb.RunContainer{Labels: map[string]string{"berth.org": "org1", "berth.env": f.prod.ID, "berth.service": "svc_w"}}
-	c := f.m.prepareRun(ctx, run)
-	if c == nil || c.GetEnv()[EnvSigningSecret] != eq.GetSigningSecret() || !containsStr(c.GetRedact(), eq.GetSigningSecret()) {
+	c := envsecrets.Inject(ctx, f.st, fakeBox{}, nil, run)
+	if c == nil || c.GetEnv()[store.SecretSigning] != eq.GetSigningSecret() || !containsStr(c.GetRedact(), eq.GetSigningSecret()) {
 		t.Fatalf("run %+v", c)
 	}
-	if _, ok := c.GetEnv()[EnvKVURL]; ok {
-		t.Fatal("kv variables without kv")
+	if _, ok := c.GetEnv()[store.SecretCron]; ok {
+		t.Fatal("CRON_SECRET without cron")
+	}
+	if c := f.m.prepareRun(ctx, run); c != nil {
+		if _, ok := c.GetEnv()[EnvKVURL]; ok {
+			t.Fatal("kv variables without kv")
+		}
 	}
 
 	// A new preview copies production's definitions (never messages); closing it drops them.
@@ -137,7 +144,7 @@ func TestQueueDefinitionsAndAgentEntry(t *testing.T) {
 	if eq, _ := f.m.EnvQueues(ctx, "org1", "prj1", f.prod.ID); eq != nil {
 		t.Fatalf("entry with queues off: %+v", eq)
 	}
-	if c := f.m.prepareRun(ctx, run); c == nil || c.GetEnv()[EnvSigningSecret] != "" {
+	if c := envsecrets.Inject(ctx, f.st, fakeBox{}, nil, run); c != nil {
 		t.Fatalf("signing secret with queues off: %+v", c)
 	}
 }

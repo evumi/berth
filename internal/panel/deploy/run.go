@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/routing"
@@ -49,6 +50,7 @@ type run struct {
 	ownImage      bool                  // image is in the panel registry and was built by this service
 	userCancelled atomic.Bool
 	noCancel      atomic.Bool
+	jobCfg        *berthjson.Config // what berth.json / vercel.json declared (jobs.go); nil: nothing
 
 	mu       sync.Mutex
 	newInsts []*core.Instance
@@ -226,6 +228,9 @@ func (r *run) execute(ctx context.Context) error {
 	if err := r.to(ctx, core.DeployStarting, fmt.Sprintf("Starting %d instance(s) of %s (%s strategy).", n, r.image, svc.Strategy)); err != nil {
 		return err
 	}
+	if err := r.predeploy(ctx); err != nil {
+		return err
+	}
 
 	all, err := r.os.ServiceInstances(ctx, svc.ID, env.ID)
 	if err != nil {
@@ -300,9 +305,13 @@ func (r *run) resolveImage(ctx context.Context) error {
 			sort.Strings(r.only)
 		}
 		r.event(ctx, "", fmt.Sprintf("Rolling back to the image of deployment %s%s.", src.ID, commitSuffix(src.CommitSHA)))
-		return nil
+		return r.inheritJobConfig(ctx, src.ID)
 	case d.Image != "":
 		r.image = d.Image
+		// a failover move reuses the live image: it keeps that version's jobs
+		if live, err := r.os.LiveDeployment(ctx, r.svc.ID, r.env.ID); err == nil && live.Image == d.Image {
+			return r.inheritJobConfig(ctx, live.ID)
+		}
 		return nil
 	}
 	switch r.svc.Source.Type {
@@ -428,6 +437,9 @@ func (r *run) build(ctx context.Context) error {
 	r.image = image
 	if push == nil {
 		r.only = []string{node.ID}
+	}
+	if err := r.recordJobConfig(ctx, br); err != nil {
+		return err
 	}
 	builder := br.GetBuilder()
 	if builder == "" {

@@ -10,12 +10,13 @@ import { cn, fmtCpu, fmtMem, generatedHostname, guessName, serviceSlug } from '@
 import { fieldError, RE } from '@/lib/form'
 import { cleanArgs } from '@/lib/command'
 import { useT, errorText } from '@/i18n'
-import { toastError, useMe } from '@/components/shell'
+import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { Mono, PageHeader } from '@/components/common'
 import { CommandEditor } from '@/components/command-editor'
 import { GitHubMark } from '@/components/source'
-import { RepoPicker, useGitHub } from '@/components/github'
+import { GitHubGate, GitHubReturnCallout, RepoPicker, RepoPickerFooter, useAnnounceGitHubReturn, useGitHub } from '@/components/github'
+import { githubReturnSearch, toReturn, type GitHubReturnSearch } from '@/lib/github-nav'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, Panel } from '@/components/ui/card'
@@ -24,6 +25,8 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger, Switch } from '@/c
 import { Callout, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/projects/$project/new')({
+  // GitHub sends the browser back here after "Connect GitHub" from the repository step.
+  validateSearch: (s: Record<string, unknown>): GitHubReturnSearch => githubReturnSearch(s),
   loader: ({ context: { queryClient: qc }, params: { org, project } }) =>
     Promise.all([qc.ensureQueryData(q.project(org, project)), qc.ensureQueryData(q.environments(org, project))]),
   ...pageDefaults,
@@ -81,10 +84,19 @@ function Wizard() {
   const qc = useQueryClient()
   const navigate = useNavigate()
   const { data: envs } = useSuspenseQuery(q.environments(org, project))
-  const gh = useGitHub(org, true)
+  const gh = useGitHub(org)
   const ghRepos = gh.repos.data?.items ?? []
+  const role = useOrgRole(org)
+  const search = Route.useSearch()
+  const [returned] = React.useState(() => toReturn(search))
+  useAnnounceGitHubReturn(org, returned)
+  React.useEffect(() => {
+    if (search.github) navigate({ to: '.', search: {}, replace: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  const returnTo = `/o/${org}/projects/${project}/new`
   // The picker is the main path once the org has connected an installation.
-  const hasInstallations = gh.configured && ghRepos.length > 0
+  const hasInstallations = gh.configured && (gh.installs.data?.items.length ?? 0) > 0
   const prod = envs.items.find((e) => e.kind === 'production')
   const orgSlug = me.orgs.find((m) => m.org.id === org)?.org.slug ?? org
   const [step, setStep] = React.useState(0)
@@ -238,6 +250,7 @@ function Wizard() {
                   </Button>
                 </div>
 
+                {v.sourceType === 'git' && <GitHubReturnCallout returned={returned} />}
                 {v.sourceType === 'git' && useGitHubRepo && (
                   <div className="flex flex-col gap-4">
                     <Field
@@ -245,6 +258,7 @@ function Wizard() {
                       error={repoTouched && !v.githubRepoId ? t.wizard.githubRepoRequired : undefined}
                     >
                       <RepoPicker
+                        footer={<RepoPickerFooter org={org} returnTo={returnTo} canConnect={can(role, 'member')} />}
                         repos={ghRepos}
                         value={v.githubRepoId}
                         invalid={repoTouched && !v.githubRepoId}
@@ -320,19 +334,10 @@ function Wizard() {
                           {t.wizard.useGitHubRepos}
                         </button>
                       </div>
-                    ) : gh.configured && gh.repos.isSuccess ? (
-                      <Callout
-                        action={
-                          <Button size="sm" variant="ghost" asChild>
-                            <Link to="/o/$org/settings" params={{ org }}>
-                              {t.github.connect}
-                              <ArrowRight />
-                            </Link>
-                          </Button>
-                        }
-                      >
-                        {t.wizard.connectForPush}
-                      </Callout>
+                    ) : gh.app.isSuccess ? (
+                      <div className="overflow-hidden rounded-lg border border-border-light bg-surface" data-testid="wizard-github-gate">
+                        <GitHubGate org={org} canConnect={can(role, 'member')} returnTo={returnTo} />
+                      </div>
                     ) : null}
                   </div>
                 )}

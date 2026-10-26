@@ -5,11 +5,11 @@ Cron 和 Config 做在 panel 和 agent 里，不起容器。
 KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，开了才起（见 5）。
 任何语言都能用：KV 用任意 Redis 客户端，其余走 HTTP，不需要运行时或 SDK。
 
-- 一期：能力开关、项目 Valkey、KV、Queues 和 Alarms 已实现，最后做 Cron（顺序见 8）。
+- 一期：能力开关、项目 Valkey、KV、Cron、Queues 和 Alarms 都已实现（顺序见 8）。
 - Queues 和 Alarms 的用法照 Cloudflare：SDK 的形状照 Workers 绑定和 Durable Object 的 alarm，HTTP 字段名照 CF Queues REST API。二期只剩 CF REST 路径的兼容层（见 9）。
 - 选型背景见 [berth-platform-primitives-evaluation.md](berth-platform-primitives-evaluation.md)，整体评估见 [lite-paas-evaluation.md](lite-paas-evaluation.md)。
 
-接口以 `docs/API.md` 为准，结构以 `docs/ARCHITECTURE.md` 为准（Queues 和 Alarms 见 §21）。
+接口以 `docs/API.md` 为准，结构以 `docs/ARCHITECTURE.md` 为准（Cron 见 §21，Queues 和 Alarms 见 §22）。
 
 ## 0. 已定的决策
 
@@ -40,7 +40,7 @@ KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，�
 | 变量 | 用途 |
 |---|---|
 | `BERTH_CONFIG_URL`、`BERTH_CONFIG_TOKEN` | 已有的 Config 变量。队列和闹钟的接口也在这个地址上，用同一个令牌 |
-| `BERTH_SIGNING_SECRET` | 验证平台发来的请求。按（项目，环境）一个，`bsk_` 开头 |
+| `BERTH_SIGNING_SECRET` | 验证平台发来的请求。按（项目，环境）一个，64 位十六进制，Cron、队列、闹钟共用 |
 
 都是只写不读的平台变量，令牌和签名密钥按规则 5 在日志里脱敏。
 
@@ -68,17 +68,18 @@ KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，�
 
 - 队列消息、死信、闹钟放在项目的 Valkey 里（见 5），每个环境在自己的前缀 `e:<环境 id>:q:` 下。不进 `berth.db`，panel 不抢写锁。
 - 消息体和闹钟数据加密后再写进 Valkey：每个环境一把随机的消息密钥（AES-256-GCM），密钥用组织 DEK 封存在 `berth.db`。AAD 带组织、项目、环境、队列、消息 id。Valkey 的备份里也只有密文。agent 只拿到本环境的消息密钥，拿不到组织 DEK。
-- 队列定义和闹钟目标在 `berth.db`（迁移 0022），按环境存。
-- Cron 的任务定义跟着部署走（`berth.json`），运行记录和投递记录放单独的 `jobs.db`（SQLite，WAL）。
+- 队列定义和闹钟目标在 `berth.db`（迁移 0023），按环境存。消息密钥是 Cron 建的 `env_platform_secrets` 里的 `QUEUE_MESSAGE_KEY`。
+- Cron 的任务定义跟着部署走（`berth.json`），运行记录和日志放在 `berth.db`（写入量远小于部署日志，不单独建库；见 ARCHITECTURE §21）。
 - 配额：项目 Valkey 的内存上限（默认 64 MB，写满报 507）。每个环境最多 20 个队列，每个环境每天最多 10 万条消息和闹钟（panel `--queue-messages-per-day`），单条 256 KB，最多保留 7 天。Cron 最短 1 分钟。
 - 每个队列保留最近 200 条投递记录（状态码、耗时、第几次），以及最近 2 小时每分钟的计数。
 
 ### 1.5 新的契约
 
-- proto：`EnvConfig.queues`（队列定义、本环境的 Valkey 用户、消息密钥、签名密钥，随 Config 一起推给 agent），`ConfigStatus.queues`，agent 的 `InvokeHTTP`（给 Cron 用）。都是新增字段，旧 agent 不认识时没有队列接口，也不投递。
-- 还要做：`RunJob`（一次性容器：不做健康检查，等退出，超时就杀，日志脱敏后流式回传），`jobs.db` 的 schema 和对应的 org 作用域接口，每个方法都要有跨租户测试。
-- 已有的：能力开关、项目 Valkey、环境 ACL 用户的表（迁移 0021），队列定义和环境密钥的表（迁移 0022），agent 的 `ValkeyExec` 和 `SetConfig` 里的 `kv`、`queues`（见 3、5、6）。
+- proto：`EnvConfig.queues`（队列定义、本环境的 Valkey 用户、消息密钥、签名密钥，随 Config 一起推给 agent），`ConfigStatus.queues`。都是新增字段，旧 agent 不认识时没有队列接口，也不投递。Cron 的 `InvokeHTTP`、`RunJob` 见 2。
+- 已有的：能力开关、项目 Valkey、环境 ACL 用户的表（迁移 0021），Cron 的表和环境平台密钥（迁移 0022），队列定义（迁移 0023），agent 的 `ValkeyExec` 和 `SetConfig` 里的 `kv`、`queues`（见 3、5、6）。
 ## 2. Cron
+
+已实现。接口见 `docs/API.md` "Cron"，结构见 `docs/ARCHITECTURE.md` §21。HTTP 目标的 POST 带 Cloudflare Cron Trigger 形状的 body（`{cron, scheduledTime, name}`），SDK 的 `scheduled(controller)` 直接用。
 
 ### 2.1 声明
 
@@ -127,7 +128,7 @@ KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，�
 
 ## 3. Queues 与 Alarms
 
-已实现。要先在项目设置里打开 `queues`（闹钟另开 `alarms`），数据放在项目的 Valkey 里（见 5）。接口见 `docs/API.md` "Queues and alarms"，结构见 `docs/ARCHITECTURE.md` §21。
+已实现。要先在项目设置里打开 `queues`（闹钟另开 `alarms`），数据放在项目的 Valkey 里（见 5）。接口见 `docs/API.md` "Queues and alarms"，结构见 `docs/ARCHITECTURE.md` §22。
 
 ### 3.1 归属与权限
 
@@ -336,14 +337,15 @@ DELETE $BERTH_CONFIG_URL/v1/kv/{key}
 |---|---|---|
 | 已做 | Config：版本化 JSON、长轮询、预览快照 | 已合入 |
 | 已做 | 能力开关、项目 Valkey（创建、隔离、ACL、备份、拆除）、KV（`BERTH_KV_URL`、`/v1/kv`、KV 浏览器） | 已合入 |
-| 本批 | Queues：按环境的队列定义、成批推送和拉取、死信、预览按环境隔离。Alarms：按环境的命名闹钟和闹钟目标。签名、投递记录、`InvokeHTTP`、SDK、页面 | 已实现 |
-| 下一批 | Cron：`berth.json` / `vercel.json` 解析，HTTP 目标（`InvokeHTTP`），`RunJob` 一次性容器（Cron 命令、部署前命令、手动执行）。`berth.json` 里的队列声明 | 待做 |
+| 已做 | Cron：`berth.json` / `vercel.json` 解析，HTTP 目标（`InvokeHTTP`、签名），`RunJob` 一次性容器（Cron 命令、部署前命令、手动执行），定时任务页面 | 已合入 |
+| 本批 | Queues：按环境的队列定义、成批推送和拉取、死信、预览按环境隔离。Alarms：按环境的命名闹钟和闹钟目标。签名密钥和 Cron 共用（`internal/panel/envsecrets`、`internal/signing`）、投递记录、SDK、页面 | 已实现 |
+| 下一批 | `berth.json` 里的队列声明 | 待做 |
 | 收尾 | OpenAPI、本地模拟器、Python SDK | 待做 |
 
 验收：
 
 - 每项都有跨租户测试，以及预览隔离测试。
-- dind 里真实跑一遍。KV 已跑：生产读写、预览碰生产的键被拒、危险命令被拒、`/v1/kv`、KV 浏览器、写满报错、关闭和删项目后容器、卷、用户都清掉。Queues 和 Alarms 已跑：推送带签名、失败重试进死信再重放、闹钟覆盖、删除、取消和触发、拉取、预览的同名队列互不可见、panel 停了照常投递。后续：Cron 两种目标。
+- dind 里真实跑一遍。KV 已跑：生产读写、预览碰生产的键被拒、危险命令被拒、`/v1/kv`、KV 浏览器、写满报错、关闭和删项目后容器、卷、用户都清掉。Cron 已跑：命令任务每分钟一次（变量在日志里脱敏）、HTTP 任务验签、立即运行、取消长任务、上一次没跑完就跳过、部署前命令失败旧版本继续服务。Queues 和 Alarms 已跑：推送带签名、失败重试进死信再重放、闹钟覆盖、删除、取消和触发、拉取、预览的同名队列互不可见、panel 停了照常投递。
 - 实测 panel 常驻内存仍在 40 MB 量级。KV 这批实测：panel 开 KV 前 38 MB，开了并跑完上面的流程后 42 MB；空闲的 Valkey 进程约 9 MB，写满 64 MB 时约 67 MB。Queues 和 Alarms 这批实测（dind，上面的全流程）：panel 41 MB 到 45 MB，agent 39 MB，Valkey 进程 10 MB。panel 不做投递，没有为队列常驻的循环。
 
 ## 9. 二期

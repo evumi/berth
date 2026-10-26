@@ -3,8 +3,6 @@ package main
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +28,7 @@ import (
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/certs"
 	projconfig "github.com/evumi/berth/internal/panel/config"
+	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/eastwest"
@@ -42,6 +41,7 @@ import (
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
+	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 	"github.com/evumi/berth/internal/panel/updates"
 	"github.com/evumi/berth/internal/panel/webui"
@@ -84,6 +84,8 @@ type githubFlags struct {
 	slug              string
 	keyFile           string
 	webhookSecretFile string
+	clientID          string
+	clientSecretFile  string
 	apiURL            string
 	webURL            string
 	previewIdleHours  int
@@ -99,8 +101,13 @@ func (g *githubFlags) register() {
 	flag.StringVar(&g.keyFile, "github-private-key", os.Getenv("BERTH_GITHUB_PRIVATE_KEY_FILE"), "path of the GitHub App private key PEM (env BERTH_GITHUB_PRIVATE_KEY_FILE)")
 	flag.StringVar(&g.webhookSecretFile, "github-webhook-secret-file", os.Getenv("BERTH_GITHUB_WEBHOOK_SECRET_FILE"),
 		"file holding the GitHub webhook secret (or env BERTH_GITHUB_WEBHOOK_SECRET); without one every webhook is rejected")
-	flag.StringVar(&g.apiURL, "github-api-url", "https://api.github.com", "GitHub API base URL (GitHub Enterprise: https://<host>/api/v3)")
-	flag.StringVar(&g.webURL, "github-url", "https://github.com", "GitHub web URL (install links)")
+	flag.StringVar(&g.clientID, "github-client-id", os.Getenv("BERTH_GITHUB_CLIENT_ID"),
+		"OAuth client id of the GitHub App given by flags (env BERTH_GITHUB_CLIENT_ID); with the client secret, connects verify the GitHub user")
+	flag.StringVar(&g.clientSecretFile, "github-client-secret-file", os.Getenv("BERTH_GITHUB_CLIENT_SECRET_FILE"),
+		"file holding the GitHub App's OAuth client secret (or env BERTH_GITHUB_CLIENT_SECRET)")
+	flag.StringVar(&g.apiURL, "github-api-url", "https://api.github.com", "GitHub API base URL (GitHub Enterprise: https://<host>/api/v3; tests: an emulator)")
+	flag.StringVar(&g.webURL, "github-url", "https://github.com", "GitHub web URL: app creation, install and authorization pages")
+	flag.StringVar(&g.webURL, "github-web-url", "https://github.com", "same as --github-url")
 	flag.IntVar(&g.previewIdleHours, "preview-idle-hours", 24, "default hours without traffic or deploys before a preview sleeps (projects override)")
 	flag.IntVar(&g.maxPreviews, "max-previews", 10, "default preview environments per org (org max_previews overrides): no new preview is created at the limit (sleeping and pending previews count), and the least recently used ones are put to sleep while more are awake")
 	// ---- static clone token (owner: orchestrator) ----
@@ -132,11 +139,12 @@ func envInt64(name string) int64 {
 	return n
 }
 
-// newGitHubApp builds the app from flags. Secrets come from files or env, never argv. The
-// install-state key is derived from the master key, so it survives restarts without a new file.
-func newGitHubApp(c config, kek []byte, panelURL func() string, log *slog.Logger) (*github.App, error) {
+// newGitHubApp builds the app from flags, or without credentials when no --github-app-id is
+// given: a platform admin then creates the app from the UI (github.Settings), which installs
+// its credentials at runtime. Secrets come from files or env, never argv.
+func newGitHubApp(c config, panelURL func() string, log *slog.Logger) (*github.App, error) {
 	cfg := github.Config{AppID: c.gh.appID, Slug: c.gh.slug, APIURL: c.gh.apiURL, WebURL: c.gh.webURL,
-		PanelURLFunc: panelURL, Log: log}
+		ClientID: c.gh.clientID, PanelURLFunc: panelURL, Log: log}
 	if c.gh.keyFile != "" {
 		k, err := github.LoadPrivateKey(c.gh.keyFile)
 		if err != nil {
@@ -152,16 +160,31 @@ func newGitHubApp(c config, kek []byte, panelURL func() string, log *slog.Logger
 		}
 		cfg.WebhookSecret = strings.TrimSpace(string(b))
 	}
-	m := hmac.New(sha256.New, kek)
-	m.Write([]byte("berth-github-install-state-v1"))
-	cfg.StateKey = m.Sum(nil)
+	cfg.ClientSecret = os.Getenv("BERTH_GITHUB_CLIENT_SECRET")
+	if c.gh.clientSecretFile != "" {
+		b, err := os.ReadFile(c.gh.clientSecretFile)
+		if err != nil {
+			return nil, fmt.Errorf("github client secret: %w", err)
+		}
+		cfg.ClientSecret = strings.TrimSpace(string(b))
+	}
 	app := github.New(cfg)
 	if app.Configured() {
-		log.Info("GitHub App configured", "app_id", c.gh.appID, "slug", c.gh.slug)
+		log.Info("GitHub App configured by flags", "app_id", c.gh.appID, "slug", c.gh.slug, "oauth", app.OAuthReady())
 	} else if c.gh.appID != 0 || c.gh.keyFile != "" {
 		log.Warn("GitHub App is missing its id, private key or webhook secret; GitHub features are off")
 	}
 	return app, nil
+}
+
+// githubSealer seals the UI-created app's secrets with the master key (AAD names the field).
+type githubSealer struct{ box *secrets.Box }
+
+func (s githubSealer) Seal(id string, p []byte) ([]byte, []byte, error) {
+	return s.box.SealCertKey(id, p)
+}
+func (s githubSealer) Open(id string, c, n []byte) ([]byte, error) {
+	return s.box.OpenCertKey(id, c, n)
 }
 
 // ---- end P1 GitHub App + previews ----
@@ -343,13 +366,20 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("master key: %w", err)
 	}
-	ghApp, err := newGitHubApp(c, kek, pu.Public, log.With("component", "github"))
+	ghApp, err := newGitHubApp(c, pu.Public, log.With("component", "github"))
 	deviceKey := auth.DeviceKey(kek) // known-device login cookies (panel-core)
 	clear(kek)
 	if err != nil {
 		return err
 	}
 	ghConfigured = ghApp.Configured
+	// Flags win when they name an app (deterministic infrastructure-as-code installs); else
+	// the app a platform admin created from the UI, if any, is loaded.
+	ghSettings := &github.Settings{App: ghApp, Store: db.System(), Sealer: githubSealer{box}, FromFlags: c.gh.appID != 0,
+		Log: log.With("component", "github")}
+	if err := ghSettings.Load(ctx); err != nil {
+		return err
+	}
 	feedback := github.NewFeedback(ghApp, db, log.With("component", "github"))
 	reg := srv.Registry()
 	mn, err := c.multi.setup(c, db, srv, box, log)
@@ -403,6 +433,23 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		hooks.Finished = capMgr.DeploymentFinished
 	}
 	// ---- end project capabilities ----
+	// ---- cron (ARCHITECTURE "Cron"): jobs follow live deployments; runs are cancelled before a
+	// service's rows go ----
+	cronMgr := &cron.Manager{Store: db, Box: box, Log: log.With("component", "cron")}
+	prevFinished := hooks.Finished
+	hooks.Finished = func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus, msg string) {
+		prevFinished(orgID, d, svc, env, st, msg)
+		cronMgr.DeploymentFinished(orgID, d, svc, env, st, msg)
+	}
+	if prev := hooks.ServiceDeleting; prev != nil {
+		hooks.ServiceDeleting = func(ctx context.Context, os store.OrgStore, svc *core.Service) ([]string, error) {
+			_, _ = cronMgr.ServiceDeleting(ctx, os, svc)
+			return prev(ctx, os, svc)
+		}
+	} else {
+		hooks.ServiceDeleting = cronMgr.ServiceDeleting
+	}
+	// ---- end cron ----
 	// ---- end east-west ----
 	gitTok, err := staticGitToken(c.gh, log)
 	if err != nil {
@@ -410,7 +457,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	gitTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
 	deps := deploy.Deps{
-		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: hooks,
+		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: cron.AgentsWrapper{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: cronMgr}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: hooks,
 		GitTokens: gitTokens,
 	}
 	if mn.registry != nil {
@@ -431,6 +478,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	orch.SetStatusHook(feedback)
 	capMgr.Teardown, capMgr.Deploys = orch, orch
+	cronMgr.Agents, cronMgr.Orch = orch.Agents(), orch
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
 	// ---- self-update (update.go) ----
 	updTok, err := c.update.token()
@@ -454,6 +502,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			ew.NodeConnected(n.ID)
 			cfgSync.NodeConnected(n.ID, h.GetConfig().GetRunning())
 			orch.OnHello(ctx, n, h)
+			cronMgr.OnHello(ctx, n.ID, h)
 		},
 		OnEvent: func(node string, ev *agentpb.ContainerEvent) {
 			orch.OnEvent(node, ev)
@@ -530,7 +579,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
-		GitHub: ghApp, GitHubWebhook: webhook, Previews: prev,
+		GitHub: ghApp, GitHubWebhook: webhook, Previews: prev, GitHubSettings: ghSettings,
 		P2:             data.apiDeps(),
 		TrustedProxies: trusted,
 		DeviceKey:      deviceKey,
@@ -552,6 +601,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelDomain:           pd,
 		Capabilities:          capMgr,
 		Queues:                capMgr,
+		Cron:                  cronMgr,
 	}))
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
@@ -588,6 +638,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go func() { errc <- runEastWest(ctx, ew) }()
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
+	go func() { _ = cronMgr.Run(ctx) }()
 	if certMgr != nil {
 		go func() { errc <- certMgr.Run(ctx) }()
 	}

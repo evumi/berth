@@ -10,16 +10,15 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-// Queue definitions and environment platform secrets (store.QueueStore), created on first use.
+// Queue definitions (store.QueueStore), created on first use.
 
 type queueTables struct {
-	queues  map[string]*store.Queue     // env|name
-	secrets map[string]*store.EnvSecret // env|purpose
+	queues map[string]*store.Queue // env|name
 }
 
 func (o *orgStore) qt() *queueTables {
 	if o.s.qs == nil {
-		o.s.qs = &queueTables{queues: map[string]*store.Queue{}, secrets: map[string]*store.EnvSecret{}}
+		o.s.qs = &queueTables{queues: map[string]*store.Queue{}}
 	}
 	return o.s.qs
 }
@@ -177,37 +176,6 @@ func (o *orgStore) DeleteEnvQueues(ctx context.Context, envID string) error {
 			delete(o.qt().queues, k)
 		}
 	}
-	for k, s := range o.qt().secrets {
-		if s.EnvironmentID == envID {
-			delete(o.qt().secrets, k)
-		}
-	}
+	delete(o.cron().secrets, envID+"|"+store.SecretQueueKey)
 	return nil
-}
-
-func (o *orgStore) EnvSecret(ctx context.Context, envID, purpose string) (*store.EnvSecret, error) {
-	defer o.lock()()
-	if s, ok := o.qt().secrets[envID+"|"+purpose]; ok && s.OrgID == o.org {
-		c := *s
-		return &c, nil
-	}
-	return nil, notFound("environment secret", purpose)
-}
-
-func (o *orgStore) CreateEnvSecret(ctx context.Context, s *store.EnvSecret) (*store.EnvSecret, error) {
-	defer o.lock()()
-	env, err := o.qEnv(s.EnvironmentID)
-	if err != nil {
-		return nil, err
-	}
-	k := env.ID + "|" + s.Purpose
-	if cur, ok := o.qt().secrets[k]; ok {
-		c := *cur
-		return &c, nil
-	}
-	c := *s
-	c.OrgID, c.ProjectID = o.org, env.ProjectID
-	o.qt().secrets[k] = &c
-	out := c
-	return &out, nil
 }

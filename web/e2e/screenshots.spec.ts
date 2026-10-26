@@ -299,13 +299,13 @@ for (const [vp, size] of Object.entries(viewports)) {
         if (!darkOnly) {
           // The panel's setup redirect lands here with the outcome.
           await page.goto(`${ORG}/settings?github=error&reason=invalid`)
-          await expect(card.getByText('安装链接已过期', { exact: false })).toBeVisible()
+          await expect(card.getByText('这次连接的链接已失效', { exact: false })).toBeVisible()
           await expect(page).toHaveURL(/\/settings$/)
           // One toast and the callout, not a toast per mount.
           await expect(page.getByText('GitHub 没有连接成功')).toHaveCount(2)
           await shot(page, n('16b-github-return-error'))
           await page.goto(`${ORG}/settings?gh=off`)
-          await expect(card.getByText('这台面板还没有配置 GitHub App')).toBeVisible()
+          await expect(card.getByText('先创建 GitHub App')).toBeVisible()
           await shot(page, n('16c-github-not-configured'))
         }
       })
@@ -339,7 +339,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         // GitHub App configured but nothing installed yet: the public URL path, with a nudge.
         await page.goto(`${ORG}/projects/prj_shop/new?gh=none`)
         await page.getByLabel('仓库地址').fill('https://github.com/harbor/shop-admin')
-        await expect(page.getByText('连接 GitHub 后可以直接选仓库', { exact: false })).toBeVisible()
+        await expect(page.getByTestId('wizard-github-gate').getByTestId('github-connect')).toBeVisible()
         await shot(page, n('04-wizard-1-source'))
         await page.getByRole('button', { name: '下一步' }).click()
         await page.getByLabel(/自己的域名/).fill('admin.harbor.dev')
@@ -1032,9 +1032,36 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(page.getByRole('button', { name: '开启队列' })).toBeVisible()
         await shot(page, n('55-queues-empty-state'))
         await page.goto(`${ORG}/projects/prj_internal/cron`)
-        await expect(page.getByTestId('coming-soon')).toBeVisible()
-        await shot(page, n('56-cron-coming-soon'))
+        await expect(page.getByTestId('cron-jobs')).toBeVisible()
+        await shot(page, n('56-cron-empty'))
       })
+
+      for (const lang of ['zh', 'en'] as const) {
+        test(`cron page (${lang})`, async ({ page }) => {
+          await prep(page, theme, lang)
+          const s = (x: string) => n(`${x}-${lang}`)
+          await page.goto(`${ORG}/projects/prj_shop/cron?cron=on`)
+          await expect(page.getByTestId('cron-jobs').getByText('cleanup', { exact: true })).toBeVisible()
+          await shot(page, s('58-cron'))
+          await page.getByTestId('cron-jobs').getByRole('row').filter({ hasText: 'cleanup' }).click()
+          await expect(page.getByTestId('cron-run-detail')).toContainText('DATABASE_URL=***')
+          await page.getByTestId('cron-run-item').nth(2).click()
+          await expect(page.getByTestId('cron-run-detail')).toContainText('ECONNREFUSED')
+          await shot(page, s('59-cron-runs'), false)
+          await page.keyboard.press('Escape')
+          await page.getByRole('button', { name: lang === 'zh' ? '新建任务' : 'New job' }).click()
+          await expect(page.getByTestId('cron-next-runs').getByRole('listitem')).toHaveCount(5)
+          await shot(page, s('60-cron-new'), false)
+          if (darkOnly) return
+          await page.keyboard.press('Escape')
+          await page.getByRole('tab', { name: /PR #42/ }).click()
+          await expect(page.getByTestId('cron-jobs').getByText('smoke-test', { exact: true })).toBeVisible()
+          await shot(page, s('61-cron-preview'))
+          await page.goto(`${ORG}/projects/prj_shop/cron?cron=off`)
+          await expect(page.getByTestId('cron-off-jobs')).toBeVisible()
+          await shot(page, s('62-cron-off'))
+        })
+      }
 
       test('KV page', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')

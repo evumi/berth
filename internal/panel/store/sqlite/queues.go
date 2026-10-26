@@ -205,45 +205,8 @@ func (s *orgStore) DeleteEnvQueues(ctx context.Context, environmentID string) er
 		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM queues WHERE org_id = ? AND environment_id = ?`, t.org, environmentID); err != nil {
 			return mapErr(err, "queues")
 		}
-		_, err := t.d.q.ExecContext(ctx, `DELETE FROM env_platform_secrets WHERE org_id = ? AND environment_id = ?`, t.org, environmentID)
-		return mapErr(err, "environment secrets")
+		_, err := t.d.q.ExecContext(ctx, `DELETE FROM env_platform_secrets WHERE org_id = ? AND environment_id = ? AND name = ?`,
+			t.org, environmentID, store.SecretQueueKey)
+		return mapErr(err, "queue key")
 	})
-}
-
-const envSecretCols = `org_id, project_id, environment_id, purpose, secret_cipher, secret_nonce, created_at`
-
-func (s *orgStore) EnvSecret(ctx context.Context, environmentID, purpose string) (*store.EnvSecret, error) {
-	var e store.EnvSecret
-	var created int64
-	err := s.d.q.QueryRowContext(ctx, `SELECT `+envSecretCols+` FROM env_platform_secrets WHERE org_id = ? AND environment_id = ? AND purpose = ?`,
-		s.org, environmentID, purpose).Scan(&e.OrgID, &e.ProjectID, &e.EnvironmentID, &e.Purpose, &e.Cipher, &e.Nonce, &created)
-	if err != nil {
-		return nil, mapErr(err, "environment secret")
-	}
-	e.CreatedAt = fromTS(created)
-	return &e, nil
-}
-
-func (s *orgStore) CreateEnvSecret(ctx context.Context, e *store.EnvSecret) (*store.EnvSecret, error) {
-	if len(e.Cipher) == 0 || e.Purpose == "" {
-		return nil, fmt.Errorf("environment secret: %w", core.ErrInvalid)
-	}
-	var out *store.EnvSecret
-	err := s.tx(ctx, func(t *orgStore) error {
-		env, err := t.Environment(ctx, e.EnvironmentID)
-		if err != nil {
-			return err
-		}
-		at := e.CreatedAt
-		if at.IsZero() {
-			at = now()
-		}
-		if _, err := t.d.q.ExecContext(ctx, `INSERT INTO env_platform_secrets(`+envSecretCols+`) VALUES (?,?,?,?,?,?,?)
-			ON CONFLICT(environment_id, purpose) DO NOTHING`, t.org, env.ProjectID, env.ID, e.Purpose, e.Cipher, e.Nonce, ts(at)); err != nil {
-			return mapErr(err, "environment secret")
-		}
-		out, err = t.EnvSecret(ctx, env.ID, e.Purpose)
-		return err
-	})
-	return out, err
 }

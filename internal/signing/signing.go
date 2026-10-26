@@ -32,7 +32,9 @@ func Sign(secret []byte, t int64, body []byte) string {
 }
 
 // HeaderValue is the Berth-Signature value for body at t.
-func HeaderValue(secret []byte, t time.Time, body []byte) string { return HeaderAt(secret, t.Unix(), body) }
+func HeaderValue(secret []byte, t time.Time, body []byte) string {
+	return HeaderAt(secret, t.Unix(), body)
+}
 
 // HeaderAt is the Berth-Signature value for body at unix time t.
 func HeaderAt(secret []byte, t int64, body []byte) string {

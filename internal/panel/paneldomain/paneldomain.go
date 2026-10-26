@@ -244,6 +244,8 @@ type CertView struct {
 type GitHubURLs struct {
 	SetupURL   string `json:"setup_url"`
 	WebhookURL string `json:"webhook_url"`
+	// CallbackURL is the OAuth callback URL (user authorization on connect).
+	CallbackURL string `json:"callback_url"`
 }
 
 // View is GET /platform/panel-domain.
@@ -295,7 +297,8 @@ func (s *Service) view(ctx context.Context, st Setting) (*View, error) {
 	}
 	if gh := s.c.GitHubConfigured; gh != nil && gh() {
 		if d := firstNonEmpty(st.Domain, st.Active); d != "" {
-			v.GitHub = &GitHubURLs{SetupURL: "https://" + d + "/api/v1/github/setup", WebhookURL: "https://" + d + "/api/v1/github/webhook"}
+			v.GitHub = &GitHubURLs{SetupURL: "https://" + d + "/api/v1/github/setup", WebhookURL: "https://" + d + "/api/v1/github/webhook",
+				CallbackURL: "https://" + d + "/api/v1/github/oauth/callback"}
 		}
 	}
 	return v, nil

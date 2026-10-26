@@ -85,6 +85,16 @@ message Hello {
   // Unset (older agents): the panel shows the node as "upgrade by hand" and never sends it.
   string arch = 20;
   bool self_update = 21;
+  // One-off job containers (label berth.job; Cron runs and pre-deploy commands) on this node,
+  // running or not. The panel removes every one whose run it is not waiting for (an agent or
+  // panel restart lost it). Unset (older agents): none.
+  repeated RunningJob jobs = 22;
+}
+
+message RunningJob {
+  string run_id = 1;
+  string container_id = 2;
+  string state = 3;        // docker state
 }
 
 message ConfigStatus {
@@ -157,6 +167,8 @@ message CommandResult {
     EnvProxiesResult env_proxies = 16;
     RemoveVolumesResult remove_volumes = 17;
     ValkeyResult valkey = 18;
+    InvokeHTTPResult invoke_http = 19;
+    RunJobResult run_job = 20;
   }
 }
 
@@ -176,6 +188,17 @@ message BuildResult {
   string commit_sha = 2;
   string commit_message = 3;
   string builder = 4;      // dockerfile | railpack
+  // berth.json and vercel.json of the build directory (subdir, else the repository root), raw,
+  // when present (at most 64 KB each; a larger file fails the build). The panel parses them
+  // (crons, predeploy). Older agents send neither.
+  bytes berth_json = 5;
+  bytes vercel_json = 6;
+  // found_berth_json / found_vercel_json: the file exists (an empty file is still "present").
+  bool found_berth_json = 7;
+  bool found_vercel_json = 8;
+  // files_checked: this agent looked for the files (so neither found means there are none).
+  // Older agents leave it false and the panel keeps the service's file jobs as they are.
+  bool files_checked = 9;
 }
 
 message HealthResult { bool healthy = 1; string detail = 2; }
@@ -202,10 +225,12 @@ enum LogKind {
   // Deployment log lines of a PullImage{progress} or CheckHealth{stream_output} command:
   // aggregated pull progress, or the container's start-up output (redacted, capped).
   LOG_KIND_DEPLOY = 3;
+  // Output of a RunJob container (redacted, capped), stream_id = the RunJob request id.
+  LOG_KIND_JOB = 4;
 }
 
 message LogChunk {
-  string stream_id = 1;    // request_id of Build, StreamLogs, PullImage{progress} or CheckHealth{stream_output}
+  string stream_id = 1;    // request_id of Build, StreamLogs, PullImage{progress}, CheckHealth{stream_output} or RunJob
   LogKind kind = 2;
   string instance_id = 3;
   int64 at_unix_nano = 4;
@@ -269,8 +294,66 @@ message PanelMessage {
     SetConfig config = 31;
     UpdateAgent update_agent = 32;
     ValkeyExec valkey = 33;
+    // Platform services (docs/PLATFORM-SERVICES.md): HTTP delivery to an instance (Cron's
+    // HTTP target, Queues), one-off job containers (Cron's command target, pre-deploy).
+    InvokeHTTP invoke_http = 34;
+    RunJob run_job = 35;
+    // Answered at once (like StopStream, never cached); the RunJob it names then ends with
+    // cancelled=true.
+    CancelJob cancel_job = 36;
   }
 }
+
+// InvokeHTTP sends one HTTP request to the backend address of a container this agent manages
+// (the published port of a running berth.instance container; anything else is refused, so the
+// panel cannot be used to reach other hosts) and answers InvokeHTTPResult. Redirects are not
+// followed. The agent redacts the header values it was given and the container's secrets from
+// error and body_snippet.
+message InvokeHTTP {
+  string backend_addr = 1;      // host:port, exactly as RunContainerResult.backend_addr
+  string method = 2;            // GET | POST (others refused)
+  string path = 3;              // absolute path with optional query, e.g. /api/cron?x=1
+  map<string, string> headers = 4;
+  bytes body = 5;               // at most 1 MiB
+  int32 timeout_ms = 6;         // 0: 30 s; at most 15 min
+}
+
+message InvokeHTTPResult {
+  int32 status = 1;             // 0: no response (error says why)
+  int64 duration_ms = 2;
+  string error = 3;             // connection error or timeout, redacted
+  bytes body_snippet = 4;       // the first 4 KB of the response body, redacted
+}
+
+// RunJob runs a one-off container to completion: a Cron command or a pre-deploy command, from
+// a service's image with the service's variables, resources, runtime and network. container
+// carries those exactly like a RunContainer (command = the argv, never a shell string) with no
+// instance id, port, aliases, volumes or external ports (refused). The agent names the
+// container berth-job-<run_id>, labels it berth.job=<run_id> (never berth.instance, so it is
+// not an instance: not routed, not reconciled as one), streams its stdout/stderr as
+// LogChunk{kind: JOB, stream_id: request_id} (redacted like StreamLogs plus container.redact,
+// capped), ending with eof before the result, kills it after timeout_seconds (SIGTERM, then
+// SIGKILL after stop_grace_seconds) and removes it once it exited. ok=false only when the
+// container could not run (bad request, image, start); an exit code is a result.
+message RunJob {
+  string job_id = 1;            // what it runs for (cron job id, "predeploy"), for labels only
+  string run_id = 2;            // lowercase [a-z0-9_]
+  RunContainer container = 3;
+  int32 timeout_seconds = 4;    // 1 .. 86400
+  int32 stop_grace_seconds = 5; // 0: 10 s
+}
+
+message RunJobResult {
+  string container_id = 1;
+  int32 exit_code = 2;          // the container's; -1 when it was killed (timeout, cancel)
+  bool timed_out = 3;
+  bool cancelled = 4;
+  bool oom_killed = 5;
+  int64 duration_ms = 6;
+  int64 lines_omitted = 7;      // output lines over the cap that were not sent
+}
+
+message CancelJob { string run_id = 1; }
 
 // UpdateAgent replaces the agent binary (ARCHITECTURE §19). The agent downloads url (the
 // panel's /downloads/berth-agent-linux-<arch>), refuses it unless its SHA-256 equals sha256
@@ -385,6 +468,10 @@ message StopContainer {
 message RemoveContainer {
   string container_id = 1;
   string instance_id = 2;
+  // job_run_id (no container_id, no instance_id): removes the RunJob container of that run
+  // (label berth.job=<run>), stopping it first, and refuses a later RunJob of the run. Older
+  // agents answer "container_id is required" and the panel keeps the removal queued.
+  string job_run_id = 3;
 }
 
 // RemoveVolumes removes the named volumes of a deleted service (environment_id empty) or of one

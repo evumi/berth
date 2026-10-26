@@ -3,6 +3,7 @@
 import * as F from './fixtures'
 import type { Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
+import { nextRuns, parseSchedule } from '@/lib/cron'
 
 const BASE = '/api/v1'
 const ME = 'usr_lin'
@@ -29,7 +30,6 @@ const logsDown = flag('logs', 'up') === 'down'
 const enrollOff = flag('enroll', 'on') === 'off'
 // ?quota=full → deploys answer 429 like an org over its memory limit
 const quotaFull = flag('quota', 'ok') === 'full'
-const ghConnected = ghMode === 'connected'
 // ?admin=0 → the signed-in user is not a platform admin
 const platformAdmin = flag('admin', '1') !== '0'
 // ?role=member|viewer → the signed-in user has that role in org_harbor (default owner)
@@ -292,25 +292,159 @@ on('POST', '/orgs/:org/environments/:env/wake', (m) => {
 })
 
 // ---------- GitHub ----------
-on('GET', '/github/app', (_m, _b, url) => {
-  if (ghMode === 'off') return json(200, { configured: false, install_url: '' })
-  const org = url.searchParams.get('org')
-  // The real URL goes to github.com/apps/<app>/installations/new; GitHub then sends the browser
-  // to the panel's setup URL, which redirects back to settings. The mock skips the round trip.
+// States (persisted per tab, see flag()):
+//   ?gh=connected (default): app created from the UI, org_harbor has two installations
+//   ?gh=none: app created, nothing connected   ?gh=off: no app yet
+//   ?ghapp=flags: the app comes from startup flags (read only)   ?ghurl=moved: panel URL changed
+//   ?ghinst=stale: one installation is suspended and one gone on GitHub
+// GitHub itself is simulated by simulateGitHub(): the page "goes to GitHub" and comes back the
+// way the panel's redirect would send it.
+const ghFromFlags = flag('ghapp', 'ui') === 'flags'
+const ghMoved = flag('ghurl', 'same') === 'moved'
+// What GitHub has registered (moves with the address updates below).
+const ghReg = { webhook_url: '', setup_url: '', callback_url: '' }
+const ghStale = flag('ghinst', 'ok') === 'stale'
+flag('ghsim', 'ok') // read by simulateGitHub from sessionStorage
+let ghConfigured = ghMode !== 'off'
+// The panel URL the mock reports is the page's own origin, as on a panel opened at its address.
+const PANEL = typeof location === 'undefined' ? 'https://berth.example.com' : location.origin
+const ghURLs = (base: string) => ({
+  homepage: base,
+  webhook_url: `${base}/api/v1/github/webhook`,
+  setup_url: `${base}/api/v1/github/setup`,
+  callback_url: `${base}/api/v1/github/oauth/callback`,
+})
+const ghPerms = { contents: 'read', metadata: 'read', pull_requests: 'write', statuses: 'write' }
+function ghStatus() {
+  const base = ghMoved ? 'https://panel.harbor.dev' : PANEL
+  const s: Record<string, unknown> = {
+    configured: ghConfigured,
+    source: ghFromFlags ? 'flags' : ghConfigured ? 'ui' : 'none',
+    public: false,
+    oauth: ghConfigured && !ghFromFlags,
+    permissions: ghPerms,
+    events: ['pull_request', 'push'],
+    urls: ghURLs(base),
+    needs_url_update: false,
+    panel_url: base,
+    public_https: true,
+    default_name: 'berth-berth-example-com',
+    web_url: 'https://github.com',
+  }
+  if (ghConfigured) {
+    Object.assign(s, { app_id: 104233, slug: 'berth-harbor', html_url: 'https://github.com/apps/berth-harbor' })
+    if (!ghFromFlags)
+      Object.assign(s, {
+        name: 'berth-harbor',
+        owner: 'harbor',
+        owner_type: 'Organization',
+        settings_url: 'https://github.com/organizations/harbor/settings/apps/berth-harbor',
+        created_at: '2026-10-20T09:12:00Z',
+        registered: { ...ghURLs(PANEL), ...Object.fromEntries(Object.entries(ghReg).filter(([, v]) => v)) },
+      })
+    const reg = s.registered as Record<string, string> | undefined
+    const urls = s.urls as Record<string, string>
+    if (reg) s.needs_url_update = reg.webhook_url !== urls.webhook_url || reg.setup_url !== urls.setup_url || reg.callback_url !== urls.callback_url
+  }
+  return s
+}
+type MockInst = { installation_id: number; account_login: string; account_type: string; repository_selection: string; status: string; manage_url: string; connected_at: string }
+const ghInstalls: MockInst[] =
+  ghMode === 'connected'
+    ? [
+        { installation_id: 51, account_login: 'harbor', account_type: 'Organization', repository_selection: 'selected', status: ghStale ? 'suspended' : 'active', manage_url: 'https://github.com/organizations/harbor/settings/installations/51', connected_at: '2026-10-20T09:20:00Z' },
+        { installation_id: 52, account_login: 'linxz', account_type: 'User', repository_selection: 'all', status: 'active', manage_url: 'https://github.com/settings/installations/52', connected_at: '2026-10-21T02:40:00Z' },
+        ...(ghStale ? [{ installation_id: 53, account_login: 'old-team', account_type: '', repository_selection: '', status: 'missing', manage_url: '', connected_at: '2026-09-01T08:00:00Z' }] : []),
+      ]
+    : []
+const ghUnavailable = () => err(503, 'unavailable', 'the GitHub App is not available')
+const ghAdmin = () => (platformAdmin ? null : err(403, 'forbidden', 'platform admin only'))
+on('GET', '/github/app', () =>
+  json(200, {
+    configured: ghConfigured,
+    slug: ghConfigured ? 'berth-harbor' : '',
+    html_url: ghConfigured ? 'https://github.com/apps/berth-harbor' : '',
+    source: ghFromFlags ? 'flags' : ghConfigured ? 'ui' : 'none',
+    oauth: ghConfigured,
+    platform_admin: platformAdmin,
+    can_create: platformAdmin && !ghConfigured && !ghFromFlags,
+  }),
+)
+on('GET', '/platform/github-app', () => ghAdmin() ?? json(200, ghStatus()))
+on('POST', '/platform/github-app/manifest', (_m, b) => {
+  const denied = ghAdmin()
+  if (denied) return denied
+  if (ghConfigured || ghFromFlags) return err(409, 'conflict', 'a GitHub App is already configured; disconnect it first')
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,33}$/.test(b?.name ?? '')) return err(422, 'invalid', '1–34 characters: letters, digits, spaces, ".", "_" or "-"', 'name')
+  if (b.owner === 'organization' && !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(b.organization ?? ''))
+    return err(422, 'invalid', 'a GitHub organization name', 'organization')
+  const action = b.owner === 'organization' ? `https://github.com/organizations/${b.organization}/settings/apps/new` : 'https://github.com/settings/apps/new'
   return json(200, {
-    configured: true,
-    install_url: org ? `/o/${org}/settings?github=connected&gh=connected` : 'https://github.com/apps/berth-dev/installations/new',
+    action_url: `${action}?state=mock`,
+    manifest: { name: b.name, url: PANEL, public: !!b.public },
+    state: 'mock',
+    form_url: `/api/v1/github/manifest/form?state=mock&org=${encodeURIComponent(b.org ?? 'org_harbor')}`,
   })
 })
+on('POST', '/platform/github-app/urls', (_m, b) => {
+  const denied = ghAdmin()
+  if (denied) return denied
+  if (!ghConfigured) return ghUnavailable()
+  const urls = ghStatus().urls as ReturnType<typeof ghURLs>
+  ghReg.webhook_url = urls.webhook_url
+  if (b?.confirm_manual) Object.assign(ghReg, { setup_url: urls.setup_url, callback_url: urls.callback_url })
+  return json(200, ghStatus())
+})
+on('DELETE', '/platform/github-app', () => {
+  const denied = ghAdmin()
+  if (denied) return denied
+  if (ghFromFlags) return err(409, 'conflict', 'the GitHub App is configured by startup flags; change it there')
+  sessionStorage.setItem('berth_mock_gh', 'off')
+  ghConfigured = false
+  return json(204, undefined)
+})
+on('GET', '/orgs/:org/github/installations', (m) => (ghConfigured ? list(m[1] === 'org_harbor' ? ghInstalls : []) : ghUnavailable()))
+on('DELETE', '/orgs/:org/github/installations/:id', (m) => {
+  if (!ghConfigured) return ghUnavailable()
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'owner role required')
+  const i = ghInstalls.findIndex((x) => m[1] === 'org_harbor' && x.installation_id === Number(m[2]))
+  if (i < 0) return err(404, 'not_found', 'installation not found')
+  ghInstalls.splice(i, 1)
+  if (ghInstalls.length === 0) sessionStorage.setItem('berth_mock_gh', 'none')
+  return json(204, undefined)
+})
 on('GET', '/orgs/:org/github/repos', (m) => {
-  if (ghMode === 'off') return err(503, 'unavailable', 'the GitHub App is not configured')
-  return list(m[1] === 'org_harbor' && ghConnected ? F.githubRepos : [])
+  if (!ghConfigured) return ghUnavailable()
+  const live = new Set(ghInstalls.filter((i) => i.status === 'active').map((i) => i.installation_id))
+  return list(m[1] === 'org_harbor' ? F.githubRepos.filter((r) => live.has(r.installation_id)) : [])
 })
-on('POST', '/orgs/:org/github/installations', (m, b) => {
-  if (ghMode === 'off') return err(503, 'unavailable', 'the GitHub App is not configured')
-  if (!b?.state) return err(422, 'invalid', 'state is required', 'state')
-  return json(201, { id: rid('ghi'), org_id: m[1], installation_id: b.installation_id, account_login: 'harbor', created_at: new Date().toISOString() })
+on('POST', '/orgs/:org/github/connect', (m, b) => {
+  if (!ghConfigured) return ghUnavailable()
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'member role required')
+  const ret = typeof b?.return_to === 'string' && b.return_to.startsWith(`/o/${m[1]}/`) ? b.return_to : `/o/${m[1]}/settings`
+  return json(200, { url: `https://github.com/apps/berth-harbor/installations/new?state=mock&return=${encodeURIComponent(ret)}` })
 })
+
+/**
+ * Plays GitHub for the mock: given where the page would go, returns where GitHub (and then the
+ * panel's redirect) would send the browser back, after updating the persisted mock state.
+ * ?ghsim=deny makes the next connect come back as "the GitHub user cannot access it".
+ */
+export function simulateGitHub(url: string): string | null {
+  const u = new URL(url, location.origin)
+  if (u.pathname === '/api/v1/github/manifest/form') {
+    sessionStorage.setItem('berth_mock_gh', 'none')
+    sessionStorage.setItem('berth_mock_ghapp', 'ui')
+    return `/o/${u.searchParams.get('org') ?? 'org_harbor'}/settings/platform?github_app=created`
+  }
+  if (u.pathname.endsWith('/installations/new')) {
+    const ret = u.searchParams.get('return') ?? '/o/org_harbor/settings'
+    if (sessionStorage.getItem('berth_mock_ghsim') === 'deny') return `${ret}?github=error&reason=not_accessible`
+    sessionStorage.setItem('berth_mock_gh', 'connected')
+    return `${ret}?github=connected`
+  }
+  return null
+}
 
 // ---------- services ----------
 function latest(svc: string, env: string) {
@@ -360,7 +494,7 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
   if (!b.name || !/^[a-z][a-z0-9-]*$/.test(b.name)) return err(422, 'invalid', 'name must be lowercase letters, digits, dashes', 'name')
   if (F.services.some((s) => s.project_id === m[2] && s.slug === b.name)) return err(409, 'conflict', `service "${b.name}" already exists`, 'name')
   if (b.source?.github_repo_id) {
-    const r = ghConnected ? F.githubRepos.find((x) => x.id === b.source.github_repo_id) : undefined
+    const r = ghInstalls.length > 0 ? F.githubRepos.find((x) => x.id === b.source.github_repo_id) : undefined
     if (!r) return err(422, 'invalid', "this repository is not available to the org's GitHub App installations", 'source.github_repo_id')
     b.source = { ...b.source, repo_url: r.clone_url, branch: b.source.branch || r.default_branch }
   }
@@ -999,6 +1133,261 @@ on('DELETE', ALARMS + '/:key', (m) => {
   if (i < 0) return err(404, 'not_found', 'no pending alarm with that key')
   a.pending.splice(i, 1)
   return json(204, undefined)
+})
+
+// ---------- cron ----------
+// ?cron=on → cron is on for prj_shop (its jobs are listed read-only while it is off).
+if (flag('cron', 'off') === 'on') F.capsOf('prj_shop').cron = true
+const CRON = '/orgs/:org/projects/:project/cron'
+const CRON_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
+const cronActive = (r: F.CronRunRow) => r.status === 'queued' || r.status === 'running'
+function cronSettle(r: F.CronRunRow) {
+  const t = Date.now()
+  if (r.status === 'queued' && r.startsAt && t >= r.startsAt) Object.assign(r, { status: 'running', started_at: new Date(r.startsAt).toISOString() })
+  if (r.status === 'running' && r.endsAt && t >= r.endsAt) {
+    const start = Date.parse(r.started_at ?? new Date(r.endsAt).toISOString())
+    Object.assign(r, { status: 'succeeded', finished_at: new Date(r.endsAt).toISOString(), duration_ms: r.endsAt - start, ...r.outcome })
+    r.endsAt = undefined
+  }
+  return r
+}
+function cronScope(m: RegExpMatchArray, envId?: string | null): { p: (typeof F.projects)[number]; env: (typeof F.environments)[number] } | Response {
+  const p = capProject(m)
+  if (!p) return err(404, 'not_found', 'project not found')
+  const env = envId
+    ? F.environments.find((e) => e.id === envId && e.project_id === p.id && e.status !== 'deleted')
+    : F.environments.find((e) => e.project_id === p.id && e.kind === 'production')
+  if (!env) return err(404, 'not_found', 'environment not found')
+  return { p, env }
+}
+const cronLive = (svc: string, env: string) => F.deployments.some((d) => d.service_id === svc && d.environment_id === env && d.status === 'live')
+function cronPaused(j: F.CronJobRow, env: string): string {
+  const s = F.services.find((x) => x.id === j.service_id)
+  if (!F.capsOf(j.project_id).cron) return 'capability_disabled'
+  if (!j.enabled) return 'disabled'
+  if (j.target.kind === 'command' && s?.stateful && s.volumes?.length) return 'stateful_volumes'
+  if (j.target.kind === 'http' && !s?.port) return 'no_port'
+  if (!cronLive(j.service_id, env)) return 'no_deployment'
+  return ''
+}
+const cronRunsOf = (job: string, env: string) =>
+  F.cronRuns
+    .filter((r) => r.job_id === job && r.environment_id === env)
+    .map(cronSettle)
+    .sort((a, b) => Date.parse(b.started_at ?? b.scheduled_at ?? '') - Date.parse(a.started_at ?? a.scheduled_at ?? ''))
+const cronRunView = ({ project_id: _p, startsAt: _s, endsAt: _e, outcome: _o, ...r }: F.CronRunRow) => r
+function cronView(j: F.CronJobRow, env: string) {
+  const paused = cronPaused(j, env)
+  let next: string | undefined
+  if (!paused) {
+    try {
+      next = nextRuns(parseSchedule(j.schedule), new Date(), 1)[0]?.toISOString()
+    } catch {
+      // stored schedules always parse
+    }
+  }
+  const last = cronRunsOf(j.id, env)[0]
+  return {
+    ...j,
+    service_name: F.services.find((s) => s.id === j.service_id)?.name ?? '',
+    paused_reason: paused,
+    next_run_at: next ?? '0001-01-01T00:00:00Z',
+    last_run: last ? cronRunView(last) : null,
+  }
+}
+function cronJobsIn(project: string, env: (typeof F.environments)[number]) {
+  const svcName = (id: string) => F.services.find((s) => s.id === id)?.name ?? ''
+  return F.cronJobs
+    .filter((j) => j.project_id === project)
+    .filter((j) =>
+      env.kind === 'production'
+        ? j.source === 'ui' || j.environment_id === env.id
+        : j.previews && (j.source === 'ui' || j.environment_id === env.id),
+    )
+    .sort((a, b) => svcName(a.service_id).localeCompare(svcName(b.service_id)) || a.name.localeCompare(b.name))
+}
+function cronValidate(b: any, existing?: F.CronJobRow): Response | Partial<F.CronJobRow> {
+  const out: Partial<F.CronJobRow> = {}
+  if (!existing || b.name !== undefined) {
+    if (typeof b.name !== 'string' || !CRON_NAME.test(b.name.trim())) return err(422, 'invalid', "name must be 1-63 letters, digits, '_', '.' or '-', starting with a letter or digit", 'name')
+    out.name = b.name.trim()
+  }
+  if (!existing || b.schedule !== undefined) {
+    try {
+      parseSchedule(String(b.schedule ?? ''))
+    } catch (e) {
+      return err(422, 'invalid', (e as Error).message, 'schedule')
+    }
+    out.schedule = String(b.schedule).trim().split(/\s+/).join(' ')
+  }
+  if (!existing || b.target !== undefined) {
+    const tg = b.target
+    if (tg?.kind === 'command') {
+      if (!Array.isArray(tg.command) || !tg.command.length || !String(tg.command[0]).trim()) return err(422, 'invalid', 'must not be empty', 'target.command')
+      out.target = { kind: 'command', command: tg.command.map(String) }
+    } else if (tg?.kind === 'http') {
+      if (typeof tg.path !== 'string' || !tg.path.startsWith('/') || /\s/.test(tg.path)) return err(422, 'invalid', 'must start with a single /', 'target.path')
+      const method = String(tg.method || 'POST').toUpperCase()
+      if (method !== 'POST' && method !== 'GET') return err(422, 'invalid', 'must be POST or GET', 'target.method')
+      out.target = { kind: 'http', method, path: tg.path }
+    } else return err(422, 'invalid', 'must be command or http', 'target.kind')
+  }
+  const kind = (out.target ?? existing?.target)!.kind
+  if (b.timeout_seconds !== undefined || !existing || out.target) {
+    const max = kind === 'command' ? 86_400 : 900
+    const v = b.timeout_seconds ?? (existing && !out.target ? existing.timeout_seconds : kind === 'command' ? 3600 : 30)
+    if (!Number.isInteger(v) || v < 1 || v > max) return err(422, 'invalid', kind === 'command' ? 'must be between 1 second and 24 hours' : 'must be between 1 second and 15 minutes for an HTTP job', 'timeout_seconds')
+    out.timeout_seconds = v
+  }
+  if (b.previews !== undefined) out.previews = !!b.previews
+  if (b.enabled !== undefined) out.enabled = !!b.enabled
+  const svc = F.services.find((s) => s.id === (existing?.service_id ?? b.service_id))
+  if (kind === 'command' && svc?.stateful && svc.volumes?.length)
+    return err(422, 'invalid', `service ${svc.name} is stateful with volumes, so it cannot run command jobs (two processes would write the same volume); use an HTTP target instead`, 'target.kind')
+  return out
+}
+on('GET', CRON + '/jobs', (m, _b, url) => {
+  const sc = cronScope(m, url.searchParams.get('environment'))
+  if (sc instanceof Response) return sc
+  return list(cronJobsIn(sc.p.id, sc.env).map((j) => cronView(j, sc.env.id)))
+})
+on('POST', CRON + '/jobs', (m, b) => {
+  const sc = cronScope(m)
+  if (sc instanceof Response) return sc
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  if (!F.capsOf(sc.p.id).cron) return err(404, 'capability_disabled', 'cron is not enabled for this project')
+  const svc = F.services.find((s) => s.id === b?.service_id && s.project_id === sc.p.id)
+  if (!svc) return err(404, 'not_found', 'service not found')
+  const v = cronValidate(b ?? {})
+  if (v instanceof Response) return v
+  if (F.cronJobs.some((j) => j.source === 'ui' && j.service_id === svc.id && j.name === v.name)) return err(409, 'conflict', `the service already has a job named ${v.name}`, 'name')
+  const count = F.cronJobs.filter((j) => j.project_id === sc.p.id && (j.source === 'ui' || j.environment_id === sc.env.id)).length
+  if (count >= 20) return err(429, 'quota_exceeded', 'a project has at most 20 cron jobs')
+  const now = new Date().toISOString()
+  const job: F.CronJobRow = {
+    id: rid('crj'),
+    project_id: sc.p.id,
+    service_id: svc.id,
+    source: 'ui',
+    environment_id: '',
+    previews: false,
+    enabled: true,
+    created_at: now,
+    updated_at: now,
+    ...(v as Pick<F.CronJobRow, 'name' | 'schedule' | 'target' | 'timeout_seconds'>),
+  }
+  F.cronJobs.push(job)
+  return json(201, cronView(job, sc.env.id))
+})
+const cronJobOf = (m: RegExpMatchArray) => F.cronJobs.find((j) => j.id === m[3] && j.project_id === m[2])
+on('PATCH', CRON + '/jobs/:job', (m, b) => {
+  const sc = cronScope(m)
+  if (sc instanceof Response) return sc
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  if (!F.capsOf(sc.p.id).cron) return err(404, 'capability_disabled', 'cron is not enabled for this project')
+  const j = cronJobOf(m)
+  if (!j) return err(404, 'not_found', 'job not found')
+  if (j.source !== 'ui') return err(409, 'read_only', `this job is defined in ${j.source}; change the file and redeploy`)
+  const v = cronValidate(b ?? {}, j)
+  if (v instanceof Response) return v
+  if (v.name && v.name !== j.name && F.cronJobs.some((x) => x.source === 'ui' && x.service_id === j.service_id && x.name === v.name))
+    return err(409, 'conflict', `the service already has a job named ${v.name}`, 'name')
+  Object.assign(j, v, { updated_at: new Date().toISOString() })
+  return json(200, cronView(j, sc.env.id))
+})
+on('DELETE', CRON + '/jobs/:job', (m) => {
+  const sc = cronScope(m)
+  if (sc instanceof Response) return sc
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  if (!F.capsOf(sc.p.id).cron) return err(404, 'capability_disabled', 'cron is not enabled for this project')
+  const j = cronJobOf(m)
+  if (!j) return err(404, 'not_found', 'job not found')
+  if (j.source !== 'ui') return err(409, 'read_only', `this job is defined in ${j.source}; change the file and redeploy`)
+  F.cronJobs.splice(F.cronJobs.indexOf(j), 1)
+  for (let i = F.cronRuns.length - 1; i >= 0; i--) if (F.cronRuns[i]!.job_id === j.id) F.cronRuns.splice(i, 1)
+  return json(204, undefined)
+})
+on('POST', CRON + '/jobs/:job/run', (m, b) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const j = cronJobOf(m)
+  if (!j) return err(404, 'not_found', 'job not found')
+  const sc = cronScope(m, b?.environment_id || (j.source === 'ui' ? null : j.environment_id))
+  if (sc instanceof Response) return sc
+  if (!F.capsOf(sc.p.id).cron) return err(404, 'capability_disabled', 'cron is not enabled for this project')
+  if (!cronJobsIn(sc.p.id, sc.env).includes(j)) return err(409, 'conflict', 'this job does not run in that environment')
+  if (cronRunsOf(j.id, sc.env.id).some(cronActive)) return err(409, 'conflict', 'a run of this job is already queued or running')
+  const paused = cronPaused(j, sc.env.id)
+  if (paused && paused !== 'disabled') return err(409, 'conflict', `the job cannot run here: ${paused.replace(/_/g, ' ')}`)
+  const t = Date.now()
+  const r: F.CronRunRow = {
+    id: rid('crr'),
+    project_id: sc.p.id,
+    job_id: j.id,
+    job_name: j.name,
+    service_id: j.service_id,
+    environment_id: sc.env.id,
+    trigger: 'manual',
+    status: 'queued',
+    scheduled_at: new Date(t).toISOString(),
+    triggered_by: ME,
+    node_id: 'node_tokyo1',
+    error: '',
+    startsAt: t + 1_200,
+    endsAt: t + 6_000,
+    outcome: j.target.kind === 'command' ? { exit_code: 0 } : { http_status: 200 },
+  }
+  F.cronRuns.push(r)
+  return json(202, cronRunView(r))
+})
+on('GET', CRON + '/jobs/:job/runs', (m, _b, url) => {
+  const j = cronJobOf(m)
+  if (!j) return err(404, 'not_found', 'job not found')
+  const sc = cronScope(m, url.searchParams.get('environment'))
+  if (sc instanceof Response) return sc
+  const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') ?? 20)))
+  return list(cronRunsOf(j.id, sc.env.id).slice(0, limit).map(cronRunView))
+})
+const cronRunOf = (m: RegExpMatchArray) => {
+  const r = F.cronRuns.find((x) => x.id === m[3] && x.project_id === m[2])
+  return r && cronSettle(r)
+}
+on('GET', CRON + '/runs/:run', (m) => {
+  const r = cronRunOf(m)
+  return r ? json(200, cronRunView(r)) : err(404, 'not_found', 'run not found')
+})
+on('GET', CRON + '/runs/:run/log', (m) => {
+  const r = cronRunOf(m)
+  if (!r) return err(404, 'not_found', 'run not found')
+  let text = F.cronLogFor(r)
+  // A manual run prints a line a second while it runs.
+  if (r.startsAt && r.status !== 'queued') {
+    const secs = Math.floor(((r.status === 'running' ? Date.now() : Date.parse(r.finished_at ?? '')) - r.startsAt) / 1000)
+    const head = `==> Started by a member on node tokyo-1\n`
+    text = head + Array.from({ length: Math.max(0, Math.min(secs, 8)) }, (_, i) => `step ${i + 1}: processed ${(i + 1) * 128} records\n`).join('') + (r.status === 'running' ? '' : r.status === 'cancelled' ? '==> Cancelled\n' : '==> Exited with code 0\n')
+  } else if (r.status === 'queued') text = ''
+  return new Response(text, { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
+})
+on('POST', CRON + '/runs/:run/cancel', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const r = cronRunOf(m)
+  if (!r) return err(404, 'not_found', 'run not found')
+  if (!cronActive(r)) return err(409, 'conflict', 'the run already finished')
+  if (r.status === 'queued') Object.assign(r, { status: 'cancelled', error: 'cancelled before it started', startsAt: undefined, endsAt: undefined })
+  else {
+    r.endsAt = Date.now() + 800
+    r.outcome = { status: 'cancelled', error: 'cancelled by a member', exit_code: null, http_status: null }
+  }
+  return json(200, cronRunView(r))
+})
+on('GET', CRON + '/schedule', (m, _b, url) => {
+  if (!capProject(m)) return err(404, 'not_found', 'project not found')
+  const expr = url.searchParams.get('expr') ?? ''
+  const count = Math.min(10, Math.max(1, Number(url.searchParams.get('count') ?? 5)))
+  try {
+    return json(200, { expr, next: nextRuns(parseSchedule(expr), new Date(), count).map((d) => d.toISOString()) })
+  } catch (e) {
+    return err(422, 'invalid', (e as Error).message, 'expr')
+  }
 })
 
 // Tests: another member saves env_shop_pr42 behind the editor's back (409 on the next save).

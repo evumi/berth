@@ -22,16 +22,20 @@ CREATE TABLE queues (
 );
 CREATE INDEX queues_org ON queues(org_id, project_id);
 
--- Secrets the platform generates per environment, sealed with the org DEK: the signing secret
--- (BERTH_SIGNING_SECRET) and the key that seals queue message payloads.
-CREATE TABLE env_platform_secrets (
+-- The platform secrets of an environment (0022) learn QUEUE_MESSAGE_KEY, the key that seals the
+-- environment's queue payloads. SQLite cannot change a CHECK in place: rebuild the table.
+CREATE TABLE env_platform_secrets_new (
     environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
-    project_id     TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name           TEXT NOT NULL CHECK (name IN ('BERTH_SIGNING_SECRET', 'CRON_SECRET', 'QUEUE_MESSAGE_KEY')),
     org_id         TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    purpose        TEXT NOT NULL CHECK (purpose IN ('signing', 'queue-key')),
+    project_id     TEXT NOT NULL,
     secret_cipher  BLOB NOT NULL,
     secret_nonce   BLOB NOT NULL,
     created_at     INTEGER NOT NULL,
-    PRIMARY KEY (environment_id, purpose)
+    PRIMARY KEY (environment_id, name)
 );
-CREATE INDEX env_platform_secrets_org ON env_platform_secrets(org_id, project_id);
+INSERT INTO env_platform_secrets_new SELECT environment_id, name, org_id, project_id, secret_cipher, secret_nonce, created_at
+    FROM env_platform_secrets;
+DROP TABLE env_platform_secrets;
+ALTER TABLE env_platform_secrets_new RENAME TO env_platform_secrets;
+CREATE INDEX env_platform_secrets_org ON env_platform_secrets(org_id, environment_id);

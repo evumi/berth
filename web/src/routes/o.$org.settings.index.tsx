@@ -15,7 +15,8 @@ import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
-import { GitHubCard, type GitHubReturn } from '@/components/github'
+import { GitHubCard, useAnnounceGitHubReturn, type GitHubReturn } from '@/components/github'
+import { githubReturnSearch, toReturn, type GitHubReturnSearch } from '@/lib/github-nav'
 import { QuotaUsage } from '@/components/quota'
 
 // Settings sections: a bordered card with a title, a description, the fields, and a footer bar
@@ -24,17 +25,11 @@ const SEC_HEAD = 'px-5 pt-5'
 const SEC_BODY = 'px-5 pb-5'
 const SEC_FOOT = 'min-h-14 justify-between rounded-b-lg bg-fill-weak px-5 py-3'
 
-export interface SettingsSearch {
-  /** Set by the panel's GitHub setup redirect (docs/API.md "GitHub"). */
-  github?: 'connected' | 'error'
-  reason?: string
-}
+/** Set by the panel's GitHub redirects (docs/API.md "GitHub"). */
+export type SettingsSearch = GitHubReturnSearch
 
 export const Route = createFileRoute('/o/$org/settings/')({
-  validateSearch: (s: Record<string, unknown>): SettingsSearch => ({
-    ...(s.github === 'connected' || s.github === 'error' ? { github: s.github } : {}),
-    ...(typeof s.reason === 'string' && s.reason ? { reason: s.reason.slice(0, 64) } : {}),
-  }),
+  validateSearch: (s: Record<string, unknown>): SettingsSearch => githubReturnSearch(s),
   loader: ({ context, params }) => context.queryClient.ensureQueryData(q.org(params.org)),
   ...pageDefaults,
   component: OrgSettingsPage,
@@ -57,8 +52,8 @@ function OrgSettingsPage() {
   const navigate = useNavigate({ from: Route.fullPath })
   const role = useOrgRole(org)
   const qc = useQueryClient()
-  // The setup redirect lands here once: keep its outcome on screen, then drop it from the URL so
-  // a reload does not repeat the toast.
+  // The GitHub redirect lands here once: keep its outcome on screen, then drop it from the URL
+  // so a reload does not repeat the toast.
   const [returned, setReturned] = React.useState<GitHubReturn | null>(null)
   React.useEffect(() => {
     if (!search.github) return
@@ -67,16 +62,13 @@ function OrgSettingsPage() {
       setReturned(handledReturn.r)
       return
     }
-    const r: GitHubReturn = search.github === 'connected' ? { github: 'connected' } : { github: 'error', reason: search.reason }
+    const r = toReturn(search)!
     handledReturn = { href: location.href, r }
     setReturned(r)
-    if (r.github === 'connected') {
-      toast(t.github.connectedToast)
-      void qc.invalidateQueries({ queryKey: qk.githubRepos(org) })
-    } else toast(t.github.errorTitle, 'danger')
     navigate({ search: {}, replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search.github])
+  useAnnounceGitHubReturn(org, returned)
   const isOwner = can(role, 'owner')
   // Quotas bound what an org may use, so only a platform admin may change them (docs/API.md).
   const canQuota = useMe().platform_admin
@@ -181,7 +173,7 @@ function OrgSettingsPage() {
         {canQuota && isOwner && <Card>{footer(t.orgSettings.quotasHint, 'rounded-lg border-t-0')}</Card>}
       </form>
       <TerminalCard org={org} enabled={data.terminal_for_members} canEdit={isOwner} />
-      <GitHubCard org={org} canConnect={can(role, 'member')} returned={returned} />
+      <GitHubCard org={org} canConnect={can(role, 'member')} canUnlink={isOwner} returned={returned} />
     </>
   )
 }
