@@ -108,3 +108,47 @@ func TestDispatcherConfig(t *testing.T) {
 		t.Fatalf("no gateway flag: %v", got.GetEnv())
 	}
 }
+
+// kvConfig is a config server that also runs the KV proxy.
+type kvConfig struct {
+	*fakeConfig
+	kv map[string]string
+}
+
+func (k *kvConfig) KVURL(network string) string { return k.kv[network] }
+
+func TestDispatcherKVURL(t *testing.T) {
+	s := newSink()
+	rt := &recRuntime{fakeRuntime: &fakeRuntime{}}
+	d := newTestDispatcher(t, rt.fakeRuntime, s)
+	d.rt = rt
+	ctx := context.Background()
+	const placeholder = "redis://env-x:p%40ss@kv.berth.invalid:6379/0"
+	run := func(id, network string, gateway bool) *agentpb.RunContainer {
+		req := &agentpb.RunContainer{InstanceId: id, Image: "nginx", Name: "berth-x-" + id, Network: network, KvGateway: gateway,
+			Env: map[string]string{"BERTH_KV_URL": placeholder, "BERTH_KV_PREFIX": "e:env_a:"}}
+		d.handle(ctx, ctx, &agentpb.PanelMessage{RequestId: id, Cmd: &agentpb.PanelMessage_Run{Run: req}})
+		if r := s.nextResult(t, id); !r.GetOk() {
+			t.Fatalf("run %s: %v", id, r)
+		}
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		return rt.runs[len(rt.runs)-1]
+	}
+	// a config server without the KV proxy: the placeholder stays
+	d.config = &fakeConfig{}
+	if got := run("k0", "berth-env_a", true); got.GetEnv()["BERTH_KV_URL"] != placeholder {
+		t.Fatalf("without the proxy: %v", got.GetEnv())
+	}
+	d.config = &kvConfig{fakeConfig: &fakeConfig{}, kv: map[string]string{"berth-env_a": "172.20.0.1:7301"}}
+	got := run("k1", "berth-env_a", true)
+	if got.GetEnv()["BERTH_KV_URL"] != "redis://env-x:p%40ss@172.20.0.1:7301/0" || got.GetEnv()["BERTH_KV_PREFIX"] != "e:env_a:" {
+		t.Fatalf("gateway url: %v", got.GetEnv())
+	}
+	if got := run("k2", "berth-env_b", true); got.GetEnv()["BERTH_KV_URL"] != placeholder {
+		t.Fatalf("network not served: %v", got.GetEnv())
+	}
+	if got := run("k3", "berth-env_a", false); got.GetEnv()["BERTH_KV_URL"] != placeholder {
+		t.Fatalf("no kv_gateway flag: %v", got.GetEnv())
+	}
+}

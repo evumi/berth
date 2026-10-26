@@ -1,9 +1,11 @@
-# 平台服务：Cron / Config / Queues / Alarms
+# 平台服务：Cron / Config / KV / Queues / Alarms
 
-Berth 自带的几项平台能力。它们做在 panel 和 agent 里，不在项目里起容器，不用时零开销。
-任何语言都通过 HTTP 使用，不需要运行时或 SDK。
+Berth 自带的几项平台能力。按项目开关，默认全关，不开不花一分钱。
+Cron 和 Config 做在 panel 和 agent 里，不起容器。
+KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，开了才起（见 5）。
+任何语言都能用：KV 用任意 Redis 客户端，其余走 HTTP，不需要运行时或 SDK。
 
-- 一期：Cron、Config、Queues、Alarms，加上 `berth.json` 和对 `vercel.json` crons 的兼容。
+- 一期：能力开关、项目 Valkey、KV（本批已实现），然后 Queues 和 Alarms，最后 Cron（顺序见 8）。
 - 二期：按 Cloudflare Queues 的语义补齐，提供 CF Queues REST API 兼容层。
 - 选型背景见 [berth-platform-primitives-evaluation.md](berth-platform-primitives-evaluation.md)，整体评估见 [lite-paas-evaluation.md](lite-paas-evaluation.md)。
 
@@ -14,15 +16,18 @@ Berth 自带的几项平台能力。它们做在 panel 和 agent 里，不在项
 | 问题 | 结论 |
 |---|---|
 | 做成项目内模板还是平台内置 | 平台内置。调度和投递要知道实例地址、健康状态、预览是否休眠，只有 panel/agent 知道 |
-| 容器怎么调平台 | HTTP，走公网 443 入口。唯一例外是 Config 的读：走节点本地的 agent（容器所在网桥的网关 IP），iptables 只为它开一个口子（见 4） |
+| 怎么开 | 按项目开关：`cron`、`kv`、`queues`、`alarms`，默认全关。在项目设置里开，成员以上可改，记审计，只读成员只能看（见 5） |
+| KV、Queues、Alarms 存在哪 | 每个项目一个平台托管的 Valkey，三者共用。第一个打开时创建，最后一个关掉时删除（连数据一起删，要输入项目名确认）。Cron 不需要 Valkey |
+| 隔离 | 每个项目一个 Valkey 实例，内存上限按项目配额（默认 64 MB，`noeviction`，写满报错不丢数据）。实例里每个环境（生产、每个预览）一个 ACL 用户，只能碰 `e:<环境 id>:` 开头的键和频道，危险命令全禁。panel 用自己的管理员用户。预览永远看不到生产的键 |
+| 容器怎么调平台 | HTTP，走公网 443 入口。两个例外走节点本地的 agent（容器所在网桥的网关 IP），iptables 各开一个口子：Config 的读（见 4），KV 的 Redis 连接（见 6） |
 | Cron 在预览里跑不跑 | 默认不跑，可按任务打开 |
 | 预览的 Config | 创建预览时复制生产快照，之后各改各的 |
 | 消费端返回 4xx 要不要重试 | 要。和 QStash 一样，避免一个 bug 直接丢消息 |
-| Queues 归属 | 组织级（平台级），不属于某个项目，通过绑定给服务使用 |
+| Queues 归属 | 项目级。队列属于项目，同一项目的服务通过绑定使用 |
 | Alarms | 挂在队列上，是"带 key、可覆盖、可取消的延时消息" |
 | 声明方式 | `berth.json` 配置即代码。兼容 `vercel.json` 的 `crons` |
 | Cloudflare 兼容 | 二期 |
-| 预览里的队列 | 待确认。建议用影子队列（见 3.4） |
+| 预览里的队列 | 每个环境天然一套：队列数据在本环境的键前缀下，预览的消息只在预览里投递（见 3.4） |
 
 ## 1. 共用内核
 
@@ -57,15 +62,17 @@ Berth 自带的几项平台能力。它们做在 panel 和 agent 里，不在项
 
 ### 1.4 存储
 
-- 单独的 `jobs.db`（SQLite，WAL），不和 `berth.db` 抢写锁。
-- 消息体和闹钟 body 用组织 DEK 加密（`secrets.Box`，AAD 带组织、队列、消息 id）。
-- 每组织配额：队列数、每天消息数、单条 256 KB、保留 7 天、Cron 最短 1 分钟、并发数。复用 `internal/panel/quota`。
+- 队列消息、死信、闹钟放在项目的 Valkey 里（见 5），每个环境在自己的前缀 `e:<环境 id>:q:` 下。不进 `berth.db`，panel 不抢写锁。
+- 消息体和闹钟 body 用组织 DEK 加密后再写进 Valkey（`secrets.Box`，AAD 带组织、环境、队列、消息 id）。Valkey 的备份里也只有密文。
+- Cron 的任务定义跟着部署走（`berth.json`），运行记录和投递记录放单独的 `jobs.db`（SQLite，WAL）。
+- 配额：项目 Valkey 的内存上限（默认 64 MB，写满报错）。另有每项目队列数、单条 256 KB、保留 7 天、Cron 最短 1 分钟、并发数。复用 `internal/panel/quota`。
 - 每次投递记录状态码、耗时、尝试次数，保留规则和部署日志一致。
 
 ### 1.5 新的契约
 
 - proto：agent 的 `Invoke`（HTTP 投递）和 `RunJob`（一次性容器：不做健康检查，等退出，超时就杀，日志脱敏后流式回传）。都是新增字段，旧 agent 不认识时 panel 报"节点版本过旧"。
 - store：`jobs.db` 的 schema 和对应的 org 作用域接口，每个方法都要有跨租户测试。
+- 已有的：能力开关、项目 Valkey、环境 ACL 用户的表（迁移 0021），agent 的 `ValkeyExec` 和 `SetConfig` 里的 `kv`（见 5、6）。
 
 ## 2. Cron
 
@@ -116,15 +123,18 @@ Berth 自带的几项平台能力。它们做在 panel 和 agent 里，不在项
 
 ## 3. Queues 与 Alarms
 
+下一批做。要先在项目设置里打开 `queues`（闹钟另开 `alarms`），数据放在项目的 Valkey 里（见 5）。
+
 ### 3.1 归属与权限
 
-- 队列是组织下的资源，侧边栏和「项目」并列。
-- 创建、删除、改绑定需要成员以上权限，记审计。跨项目绑定在审计里写明哪个项目在用哪个队列。
+- 队列属于项目，在项目页面下管理。不跨项目共享：要给别的项目用，就在那个项目里建。
+- 创建、删除、改绑定需要成员以上权限，记审计。
 - 没被绑定的服务碰不到队列。令牌只带被授权队列的权限：生产者可以发，消费者可以拉取和确认。
+- 闹钟挂在队列上，`alarms` 关着时闹钟接口返回 404 `capability_disabled`。
 
 ### 3.2 绑定
 
-在队列页面上配置，或在 `berth.json` 里声明（部署时自动申请，需要成员以上权限确认一次）：
+在项目的队列页面上配置，或在 `berth.json` 里声明（部署时自动申请，需要成员以上权限确认一次）：
 
 ```json
 {
@@ -161,20 +171,18 @@ DELETE /v1/queues/{q}/alarms/{key}
 - 拉取模式下，超过可见性超时还没确认的消息重新可见。
 - 闹钟：同一个 key 再设就覆盖，一个 key 同时只有一个。到点后作为一条消息交给该队列的消费者，重试和死信同上。
 
-### 3.4 预览环境（待确认）
+### 3.4 预览环境
 
-建议用影子队列：
+队列的定义属于项目，数据按环境分开：
 
-- 生产环境用组织里的正式队列。
-- 预览环境里，被绑定的服务拿到同名的影子队列：配置相同，数据独立，随预览删除。
-- 消费者是同一服务在该预览里的实例。
+- 每个环境的消息、死信、闹钟都在自己的前缀 `e:<环境 id>:q:` 下，和 KV 一样受该环境 ACL 用户的限制。
+- 预览里，被绑定的服务用同名队列，配置相同，数据独立，随预览关闭删除（关闭预览会删掉它前缀下的全部键）。
+- 消费者是同一服务在该预览里的实例。预览休眠时消息攒着（见 1.3）。
 - 业务代码不用改，平台按令牌所在环境路由。
-
-另一种选择是预览里不能用队列（调用返回错误）。
 
 ### 3.5 页面
 
-组织级「队列」：
+项目下的「队列」：
 
 - 列表：积压、处理中、每分钟吞吐、死信数。
 - 详情：生产者和消费者绑定、最近投递记录、死信列表、待触发的闹钟。
@@ -216,33 +224,94 @@ DELETE /v1/queues/{q}/alarms/{key}
 - 保存时扫描像密钥的值并警告，不拦截：`sk_live_`、`AKIA…`、`ghp_`、`-----BEGIN`、`xoxb-` 等，以及键名像 `*secret*` / `*token*` / `*password*` / `*key*` 的高熵长字符串。警告只给路径，不给值。
 - 审计 `config.update` / `config.rollback` 只记增删改的顶层键名，不记值。
 
-## 5. 开发体验
+## 5. 能力开关与项目 Valkey
+
+已实现。接口见 `docs/API.md` "Project capabilities and KV"，结构见 `docs/ARCHITECTURE.md` §20。
+
+### 5.1 开关
+
+- 四个能力按项目开关：`cron`、`kv`、`queues`、`alarms`，默认全关。
+- 在项目设置里改。成员以上可开可关，记审计 `project.capability`。只读成员只能看状态。
+- `cron` 不需要 Valkey。`kv`、`queues`、`alarms` 共用一个。
+- 打开其中第一个时创建 Valkey，异步就绪：状态 `provisioning`，然后 `ready` 或 `failed`。失败后再打开一次就是重试。
+- 关掉最后一个时删除 Valkey 和全部数据。接口要求带 `confirm: "<项目名>"`，否则 422 `confirm_required`。
+- 删除项目时它的 Valkey 一起拆掉。
+
+### 5.2 Valkey 实例
+
+- 每个项目一个，镜像 `valkey/valkey:9.0.6-alpine`（BSD 许可）。
+- 跑成项目里一个隐藏的平台服务：只在生产环境，单副本，有状态，数据卷钉在节点上。部署、健康检查（AUTH + PING）、备份（组织配了备份目标时每天一次）、拆除都复用数据库那一套。
+- 服务列表里看不到，不能改、不能删、不能直接部署。项目设置的能力区显示状态、所在节点、内存用量。
+- AOF 打开（`appendfsync everysec`），只有一个库。
+- 内存：`maxmemory` 按项目配额，默认 64 MB（panel `--kv-memory-mb`），`noeviction`，写满报 `OOM`，已有数据不丢。容器内存上限再留出余量给持久化时的 fork。
+
+### 5.3 隔离
+
+- 每个环境（生产、每个预览）一个 ACL 用户 `env-<环境 id>`，随机密码，用组织密钥加密保存。
+- 用户只能碰 `e:<环境 id>:` 开头的键和频道。预览永远看不到生产的键。
+- 禁掉的命令：`@admin`、`@dangerous` 全部，以及会列出别的环境键名或频道名的 `SCAN`、`RANDOMKEY`、`DBSIZE`、`PUBSUB`，还有 `FUNCTION`、`SCRIPT FLUSH|KILL`、`MEMORY STATS|DOCTOR` 等。
+- 实测 valkey 9.0.6：ACL 的键模式不过滤 `SCAN` 的结果，也没有按库授权，所以 `SCAN` 只能整体禁掉，只开一个库。
+- panel 用默认用户当管理员，密码只在容器自己的环境变量里，经 agent 的 `ValkeyExec` 执行管理命令。
+- 新预览在第一次部署时得到自己的用户。关闭预览时删掉用户（断开它的连接）和它前缀下的全部键。
+
+## 6. KV
+
+已实现。项目打开 `kv` 后可用。
+
+### 6.1 应用怎么连
+
+- 每个服务容器注入两个平台变量：
+  - `BERTH_KV_URL`：`redis://env-<环境 id>:<密码>@<本环境网桥的网关 IP>:7301/0`。只写不读，日志脱敏。
+  - `BERTH_KV_PREFIX`：`e:<环境 id>:`。所有键都要以它开头。
+- 任何 Redis 客户端直接用。这是主推的方式。
+- 连接走节点本地的 agent：agent 在每个环境网桥的网关上监听 KV 端口（`--kv-port`，默认 7301），按连接进来的网桥认出环境，转发到本项目的 Valkey，不管它在哪个节点。agent 不解析协议，认证和权限交给 Valkey 的 ACL。
+- iptables 只多开一个口子：容器只能连自己网桥网关的这个端口，和 Config 的 7300 一样。
+- 关掉 `kv`（`queues` 还开着）后不再注入变量，agent 断开该项目各环境已有的转发连接。
+
+### 6.2 HTTP 接口
+
+不想带 Redis 客户端时，用 Config 的令牌走同一个本地地址：
+
+```
+GET    $BERTH_CONFIG_URL/v1/kv/{key}
+PUT    $BERTH_CONFIG_URL/v1/kv/{key}?ttl=60      body 是原始值，最大 1 MiB
+DELETE $BERTH_CONFIG_URL/v1/kv/{key}
+```
+
+- `Authorization: Bearer $BERTH_CONFIG_TOKEN`，键自动加上环境前缀。
+- 只有 agent 上有，panel 没有这个兜底接口。
+
+### 6.3 页面和管理接口
+
+- 项目下每个环境一个 KV 浏览器：按前缀列键（类型、大小、TTL，不带值），看值、改值、删键。
+- 列表只读成员也能看。看值和改值要成员以上。
+- KV 不放机密：能访问项目的成员都能看到值。
+
+## 7. 开发体验
 
 - **OpenAPI**：`/v1` 的完整描述，可生成客户端。
-- **薄 SDK**：Node、Python、Go，各几十行。封装发消息、拉取、设闹钟、读配置（带缓存和长轮询）、验签名中间件。SDK 是可选的。
+- **薄 SDK**：Node、Python、Go，各几十行。封装发消息、拉取、设闹钟、读配置（带缓存和长轮询）、验签名中间件。SDK 是可选的。KV 直接用 Redis 客户端。
 - **本地模拟器**：`berth dev` 起一个本地 `BERTH_API_URL`，把消息、闹钟、Cron 投回本机服务。思路同 QStash 本地开发服务器。
 
-## 6. 一期范围与顺序
+## 8. 一期范围与顺序
 
-| 步骤 | 内容 | 工作量 |
+| 批次 | 内容 | 状态 |
 |---|---|---|
-| 1 | 共用内核：令牌、`jobs.db`、`Invoke` 投递、签名、配额、投递记录 | M |
-| 2 | Cron：`berth.json` / `vercel.json` 解析，HTTP 目标 | S |
-| 3 | `RunJob` 一次性容器：Cron 命令、部署前命令、手动执行 | M |
-| 4 | Queues：组织级资源、绑定、推送和拉取、死信、预览处理 | M |
-| 5 | Alarms：队列上的命名延时消息 | S |
-| 6 | Config：版本化 JSON、长轮询、预览快照 | S |
-| 7 | SDK、OpenAPI、本地模拟器、页面、文档 | M |
+| 已做 | Config：版本化 JSON、长轮询、预览快照 | 已合入 |
+| 本批 | 能力开关、项目 Valkey（创建、隔离、ACL、备份、拆除）、KV（`BERTH_KV_URL`、`/v1/kv`、KV 浏览器） | 已实现 |
+| 下一批 | Queues：项目级队列、绑定、推送和拉取、死信、预览按环境隔离。Alarms：队列上的命名延时消息。共用内核里的令牌、`Invoke` 投递、签名、投递记录也在这批 | 待做 |
+| 再下一批 | Cron：`berth.json` / `vercel.json` 解析，HTTP 目标，`RunJob` 一次性容器（Cron 命令、部署前命令、手动执行） | 待做 |
+| 收尾 | SDK、OpenAPI、本地模拟器、页面、文档 | 跟着各批做 |
 
 验收：
 
 - 每项都有跨租户测试，以及预览隔离测试。
-- dind 里真实跑一遍：Cron 两种目标；推送和拉取消费；重试进死信再重放；闹钟覆盖和取消；Config 长轮询。
-- 实测 panel 常驻内存仍在 40 MB 量级（现在约 38 MB）。
+- dind 里真实跑一遍。KV 已跑：生产读写、预览碰生产的键被拒、危险命令被拒、`/v1/kv`、KV 浏览器、写满报错、关闭和删项目后容器、卷、用户都清掉。后续：Cron 两种目标；推送和拉取消费；重试进死信再重放；闹钟覆盖和取消。
+- 实测 panel 常驻内存仍在 40 MB 量级。KV 这批实测：panel 开 KV 前 38 MB，开了并跑完上面的流程后 42 MB；空闲的 Valkey 进程约 9 MB，写满 64 MB 时约 67 MB。
 
-## 7. 二期
+## 9. 二期
 
-### 7.1 对齐 Cloudflare Queues 语义
+### 9.1 对齐 Cloudflare Queues 语义
 
 概念一一对应，迁移时只改调用方式，不改业务逻辑：
 
@@ -251,23 +320,22 @@ DELETE /v1/queues/{q}/alarms/{key}
 - 发送延迟、最大重试、死信队列、保留期、拉取的可见性超时。
 - 消息格式：json、text、bytes。CF 的 `v8` 格式只在 Worker 之间有意义，不支持。
 
-### 7.2 CF Queues REST API 兼容层
+### 9.2 CF Queues REST API 兼容层
 
 - 覆盖发消息、批量发、拉取、确认。路径和请求格式照 CF，实现前逐个对照 CF 文档核对。
 - 目标：在 Worker 之外用 CF Queues REST API 的代码，换地址和令牌即可。
 - 在 Worker 里用绑定（`env.QUEUE.send()`、`queue()` 处理函数）的代码不能直接迁，消费逻辑要改成 HTTP 接口或拉取。
 - DO 的 `setAlarm()` 依附 Durable Object，迁不了。Berth 的命名闹钟可以实现同类需求，但要改代码。
 
-### 7.3 以后如果做 Workers 运行时
+### 9.3 以后如果做 Workers 运行时
 
 - Worker 的 `env.QUEUE` 绑定和 `queue()` 处理函数直接接到这套队列上，Worker 代码可原样迁移。
 - Durable Objects 和它的 Alarm 跟着 Workers 一起做。在那之前不做 DO，替代写法见评估报告。
 
-## 8. 不在本文范围
+## 10. 不在本文范围
 
 评估报告里的其他建议，单独排期：
 
-- KV：Redis 引擎默认改 Valkey（许可证）。
 - Images：imgproxy 模板。
 - Workflows：Workflow SDK + Postgres World，Hatchet 模板。
 - 平台自身灾备：panel 的 `berth.db`、`master.key`、`ca/` 加密快照到 S3，以及恢复演练。

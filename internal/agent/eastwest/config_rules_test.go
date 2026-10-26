@@ -72,3 +72,33 @@ func TestRenderConfigException(t *testing.T) {
 		t.Fatal("rendered without a port")
 	}
 }
+
+// The KV proxy's port (configsrv/kv.go) is opened exactly like the config port: TCP to the
+// container's own bridge gateway, before the drops, and nowhere else.
+func TestRenderKVException(t *testing.T) {
+	in := ruleInput()
+	in.ConfigPort, in.KVPort = 7300, 7301
+	in.ConfigGateways = []BridgeAddr{{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("172.21.0.1")}}
+	doc, err := Render(in, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	firstDrop, lastAccept := -1, -1
+	for i, l := range strings.Split(string(doc), "\n") {
+		if strings.Contains(l, "--dport 730") {
+			got = append(got, l)
+			lastAccept = i
+		}
+		if firstDrop < 0 && strings.HasPrefix(l, "-A "+chainIn+" ") && strings.HasSuffix(l, "-j DROP") {
+			firstDrop = i
+		}
+	}
+	want := []string{
+		"-A BERTH-ISO-IN -i bth-aaaaaaaaaaa -d 172.21.0.1/32 -p tcp --dport 7300 -j RETURN",
+		"-A BERTH-ISO-IN -i bth-aaaaaaaaaaa -d 172.21.0.1/32 -p tcp --dport 7301 -j RETURN",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") || lastAccept > firstDrop {
+		t.Fatalf("rules:\n%s", strings.Join(got, "\n"))
+	}
+}

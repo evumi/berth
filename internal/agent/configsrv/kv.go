@@ -1,0 +1,335 @@
+package configsrv
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/evumi/berth/internal/agent/valkey"
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/configdoc"
+)
+
+// The project KV (ARCHITECTURE "Project capabilities and Valkey"): a TCP proxy on every
+// environment gateway's KV port to the project's Valkey (BERTH_KV_URL), and /v1/kv/{key} on the
+// config listener for apps that prefer HTTP. The bridge a connection arrives on names the
+// environment, the environment names its project's Valkey (a container never reaches another
+// project's), and Valkey's ACL (one user per environment, keys and channels under e:<env id>:)
+// keeps the environments of one project apart: a preview only ever gets its own password.
+
+const (
+	maxKVConnsPerEnv = 512
+	maxKVValue       = 1 << 20
+	maxKVKey         = 512
+	maxKVTTL         = 10 * 365 * 24 * 3600
+)
+
+type kvEntry struct {
+	backend, user, password, prefix string
+}
+
+func newKVEntry(k *agentpb.EnvKV) *kvEntry {
+	if k == nil {
+		return nil
+	}
+	return &kvEntry{backend: k.GetBackend(), user: k.GetUser(), password: k.GetPassword(), prefix: k.GetPrefix()}
+}
+
+func (a *kvEntry) same(b *kvEntry) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func validateKV(e *agentpb.EnvConfig) error {
+	k := e.GetKv()
+	if k == nil {
+		return nil
+	}
+	if k.GetPrefix() != "e:"+e.GetEnvId()+":" {
+		return fmt.Errorf("config: environment %s: kv prefix must be e:<env id>:", e.GetEnvId())
+	}
+	if b := k.GetBackend(); b != "" {
+		if ap, err := netip.ParseAddrPort(b); err != nil || !ap.Addr().IsValid() || ap.Port() == 0 || ap.Addr().IsUnspecified() {
+			return fmt.Errorf("config: environment %s: kv backend must be ip:port", e.GetEnvId())
+		}
+	}
+	u := k.GetUser()
+	if u == "" || len(u) > 128 || strings.ContainsAny(u, " \t\r\n") || k.GetPassword() == "" {
+		return fmt.Errorf("config: environment %s: kv user and password required", e.GetEnvId())
+	}
+	return nil
+}
+
+// KVURL is host:port of the KV proxy on a network ("" when nothing listens there).
+func (s *Server) KVURL(network string) string {
+	if s.cfg.KVPort <= 0 {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, g := range s.netGWs[network] {
+		if a, err := netip.ParseAddr(g); err == nil && a.Is4() && s.kvListeners[g] != nil {
+			return net.JoinHostPort(g, strconv.Itoa(s.cfg.KVPort))
+		}
+	}
+	for _, g := range s.netGWs[network] {
+		if s.kvListeners[g] != nil {
+			return net.JoinHostPort(g, strconv.Itoa(s.cfg.KVPort))
+		}
+	}
+	return ""
+}
+
+func (s *Server) listenKVLocked(network, gw string) {
+	if s.cfg.KVPort <= 0 || s.kvListeners[gw] != nil {
+		return
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(gw, strconv.Itoa(s.cfg.KVPort)))
+	if err != nil {
+		s.failed[network] = "kv proxy: " + err.Error()
+		s.cfg.Log.Warn("kv listener", "network", network, "addr", gw, "err", err)
+		return
+	}
+	s.kvListeners[gw] = ln
+	go s.acceptKV(ln, network)
+}
+
+func (s *Server) acceptKV(ln net.Listener, network string) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			s.cfg.Log.Warn("kv listener accept", "network", network, "err", err)
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		go s.proxyKV(c, network)
+	}
+}
+
+func (s *Server) dialKV(ctx context.Context, addr string) (net.Conn, error) {
+	if s.cfg.KVDial != nil {
+		return s.cfg.KVDial(ctx, addr)
+	}
+	d := net.Dialer{Timeout: 5 * time.Second}
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+// proxyKV forwards one client connection to its environment's Valkey. Nothing is parsed: the
+// client authenticates as its environment's ACL user, and Valkey enforces the key prefix.
+func (s *Server) proxyKV(c net.Conn, network string) {
+	s.mu.Lock()
+	id, ok := s.byNet[network]
+	var kv *kvEntry
+	if ok {
+		kv = s.envs[id].kv
+	}
+	if s.closed || kv == nil || kv.backend == "" || len(s.kvConns[id]) >= maxKVConnsPerEnv {
+		s.mu.Unlock()
+		_ = c.Close()
+		return
+	}
+	if s.kvConns[id] == nil {
+		s.kvConns[id] = map[net.Conn]struct{}{}
+	}
+	s.kvConns[id][c] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.kvConns[id], c)
+		if len(s.kvConns[id]) == 0 {
+			delete(s.kvConns, id)
+		}
+		s.mu.Unlock()
+		_ = c.Close()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	b, err := s.dialKV(ctx, kv.backend)
+	cancel()
+	if err != nil {
+		s.cfg.Log.Debug("kv proxy dial", "environment", id, "err", err)
+		return
+	}
+	defer b.Close()
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(b, c); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(c, b); done <- struct{}{} }()
+	<-done // either side ended: close both (the deferred closes end the other copy)
+}
+
+func (s *Server) closeKVConnsLocked(id string) {
+	for c := range s.kvConns[id] {
+		_ = c.Close()
+	}
+}
+
+// ---- /v1/kv ----
+
+func kvErr(w http.ResponseWriter, status int, code, msg string) {
+	var b struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	b.Error.Code, b.Error.Message = code, msg
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(b)
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	h := r.Header.Get("Authorization")
+	if len(h) < 7 || !strings.EqualFold(h[:7], "bearer ") {
+		return "", false
+	}
+	return strings.TrimSpace(h[7:]), true
+}
+
+// serveKV implements GET, PUT and DELETE /v1/kv/{key} (docs/API.md "KV from an app"). The key
+// is relative to the environment's prefix; the token is the environment's config token.
+func (s *Server) serveKV(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	key := strings.TrimPrefix(r.URL.Path, "/v1/kv/")
+	if key == "" || len(key) > maxKVKey {
+		kvErr(w, http.StatusNotFound, "not_found", "a key of 1 to 512 bytes is required: /v1/kv/{key}")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete:
+	default:
+		w.Header().Set("Allow", "GET, HEAD, PUT, DELETE")
+		kvErr(w, http.StatusMethodNotAllowed, "bad_request", "use GET, PUT or DELETE")
+		return
+	}
+	tok, ok := bearerToken(r)
+	if !ok || !configdoc.WellFormed(tok) {
+		kvErr(w, http.StatusUnauthorized, "unauthorized", "a Bearer token from BERTH_CONFIG_TOKEN is required")
+		return
+	}
+	s.mu.RLock()
+	id, e, err := s.authLocked(r, tok)
+	var kv *kvEntry
+	if err == nil {
+		kv = e.kv
+	}
+	s.mu.RUnlock()
+	switch {
+	case errors.Is(err, configdoc.ErrUnauthorized):
+		kvErr(w, http.StatusUnauthorized, "unauthorized", "the token is not valid for this environment")
+		return
+	case err != nil:
+		kvErr(w, http.StatusServiceUnavailable, "unavailable", "not available yet; retry shortly")
+		return
+	case kv == nil:
+		kvErr(w, http.StatusNotFound, "capability_disabled", "kv is not enabled for this project")
+		return
+	case kv.backend == "":
+		kvErr(w, http.StatusServiceUnavailable, "unavailable", "the project's Valkey is not running yet; retry shortly")
+		return
+	}
+	if !s.cfg.Limiter.Allow(id) {
+		w.Header().Set("Retry-After", "1")
+		kvErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests for this environment")
+		return
+	}
+	var cmd [][]byte
+	full := []byte(kv.prefix + key)
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		cmd = [][]byte{[]byte("GET"), full}
+	case http.MethodDelete:
+		cmd = [][]byte{[]byte("DEL"), full}
+	case http.MethodPut:
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxKVValue))
+		if err != nil {
+			kvErr(w, http.StatusRequestEntityTooLarge, "too_large", "values are at most 1 MiB")
+			return
+		}
+		cmd = [][]byte{[]byte("SET"), full, body}
+		if v := r.URL.Query().Get("ttl"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > maxKVTTL {
+				kvErr(w, http.StatusBadRequest, "bad_request", "ttl must be a number of seconds")
+				return
+			}
+			cmd = append(cmd, []byte("EX"), []byte(strconv.Itoa(n)))
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	conn, err := s.kvConn(ctx, kv)
+	if err != nil {
+		kvErr(w, http.StatusBadGateway, "unavailable", "the project's Valkey did not answer")
+		return
+	}
+	defer conn.Close()
+	rep, err := conn.Do(cmd...)
+	if err != nil {
+		kvErr(w, http.StatusBadGateway, "unavailable", "the project's Valkey did not answer")
+		return
+	}
+	if rep.GetError() != "" {
+		switch {
+		case strings.HasPrefix(rep.GetError(), "OOM"):
+			kvErr(w, http.StatusInsufficientStorage, "kv_full", "the project's KV memory limit is reached")
+		case strings.HasPrefix(rep.GetError(), "WRONGTYPE"):
+			kvErr(w, http.StatusConflict, "wrong_type", "the key holds a value that is not a string")
+		default:
+			kvErr(w, http.StatusBadGateway, "kv_error", "the project's Valkey refused the command")
+		}
+		return
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		if rep.GetIsNil() {
+			kvErr(w, http.StatusNotFound, "not_found", "no such key")
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(rep.GetStr())))
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(rep.GetStr())
+		}
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+type kvClient interface {
+	Do(args ...[]byte) (*agentpb.ValkeyReply, error)
+	Close() error
+}
+
+func (s *Server) kvConn(ctx context.Context, kv *kvEntry) (kvClient, error) {
+	var c *valkey.Conn
+	var err error
+	if s.cfg.KVDial != nil {
+		nc, derr := s.cfg.KVDial(ctx, kv.backend)
+		if derr != nil {
+			return nil, derr
+		}
+		c = valkey.NewConn(ctx, nc)
+	} else if c, err = valkey.Dial(ctx, kv.backend); err != nil {
+		return nil, err
+	}
+	if err := c.Auth(kv.user, kv.password); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return c, nil
+}

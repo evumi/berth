@@ -1,0 +1,133 @@
+package api
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Platform-managed services (core.Service.Platform: the project's Valkey behind kv, queues and
+// alarms) belong to the capabilities, not to the service API: the API sees the store through
+// userStore, where they, their deployments, instances and variables do not exist. Only
+// .../capabilities shows (and turns on and off) the Valkey; the orchestrator, the teardown and
+// the capabilities manager use the real store.
+
+type userStore struct{ store.Store }
+
+func (s userStore) Org(orgID string) store.OrgStore { return userOrg{s.Store.Org(orgID)} }
+
+func (s userStore) Tx(ctx context.Context, fn func(store.Store) error) error {
+	return s.Store.Tx(ctx, func(t store.Store) error { return fn(userStore{t}) })
+}
+
+type userOrg struct{ store.OrgStore }
+
+func hidden(id string) error { return fmt.Errorf("service %s: %w", id, core.ErrNotFound) }
+
+func (o userOrg) platform(ctx context.Context, serviceID string) bool {
+	svc, err := o.OrgStore.Service(ctx, serviceID)
+	return err == nil && svc.Platform != ""
+}
+
+func (o userOrg) Service(ctx context.Context, id string) (*core.Service, error) {
+	svc, err := o.OrgStore.Service(ctx, id)
+	if err == nil && svc.Platform != "" {
+		return nil, hidden(id)
+	}
+	return svc, err
+}
+
+func visible(svcs []core.Service) []core.Service {
+	out := svcs[:0]
+	for _, s := range svcs {
+		if s.Platform == "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (o userOrg) Services(ctx context.Context, projectID string) ([]core.Service, error) {
+	svcs, err := o.OrgStore.Services(ctx, projectID)
+	return visible(svcs), err
+}
+
+func (o userOrg) ServicesByRepo(ctx context.Context, repoID int64) ([]core.Service, error) {
+	svcs, err := o.OrgStore.ServicesByRepo(ctx, repoID)
+	return visible(svcs), err
+}
+
+func (o userOrg) CountServices(ctx context.Context) (int, error) {
+	n, err := o.OrgStore.CountServices(ctx)
+	if err != nil {
+		return n, err
+	}
+	ps, err := o.OrgStore.Projects(ctx)
+	if err != nil {
+		return n, err
+	}
+	for _, p := range ps {
+		all, err := o.OrgStore.Services(ctx, p.ID)
+		if err != nil {
+			return n, err
+		}
+		n -= len(all) - len(visible(all))
+	}
+	return n, nil
+}
+
+// Variables leaves out the variables of platform services (their credentials).
+func (o userOrg) Variables(ctx context.Context, envID string) ([]core.Variable, error) {
+	vs, err := o.OrgStore.Variables(ctx, envID)
+	if err != nil {
+		return nil, err
+	}
+	out := vs[:0]
+	known := map[string]bool{}
+	for _, v := range vs {
+		if v.ServiceID != "" {
+			p, ok := known[v.ServiceID]
+			if !ok {
+				p = o.platform(ctx, v.ServiceID)
+				known[v.ServiceID] = p
+			}
+			if p {
+				continue
+			}
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func (o userOrg) Deployment(ctx context.Context, id string) (*core.Deployment, error) {
+	d, err := o.OrgStore.Deployment(ctx, id)
+	if err == nil && o.platform(ctx, d.ServiceID) {
+		return nil, fmt.Errorf("deployment %s: %w", id, core.ErrNotFound)
+	}
+	return d, err
+}
+
+func (o userOrg) BuildLog(ctx context.Context, deploymentID string) ([]byte, error) {
+	if _, err := o.Deployment(ctx, deploymentID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.BuildLog(ctx, deploymentID)
+}
+
+func (o userOrg) DeployEvents(ctx context.Context, deploymentID string) ([]core.DeployEvent, error) {
+	if _, err := o.Deployment(ctx, deploymentID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.DeployEvents(ctx, deploymentID)
+}
+
+func (o userOrg) Instance(ctx context.Context, id string) (*core.Instance, error) {
+	i, err := o.OrgStore.Instance(ctx, id)
+	if err == nil && o.platform(ctx, i.ServiceID) {
+		return nil, fmt.Errorf("instance %s: %w", id, core.ErrNotFound)
+	}
+	return i, err
+}

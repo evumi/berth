@@ -937,3 +937,70 @@ Every service container gets two platform variables (write-only, never shown by 
   protocol is also described in `docs/openapi/config.yaml`; the SDKs are in `sdk/` (`docs/sdk-config.md`).
   Methods other than GET and HEAD are 405 `bad_request`; a `{key}` is percent-encoded and names
   a top-level key only (a path with more segments is 404).
+
+## Project capabilities and KV
+
+Opt-in platform capabilities per project (ARCHITECTURE "Project capabilities and Valkey"), all
+off by default: `cron`, `kv`, `queues`, `alarms`. `kv`, `queues` and `alarms` share one
+platform-managed Valkey per project, created when the first of them is turned on and deleted
+(with its data) when the last is turned off. This release implements `kv`; `cron`, `queues` and
+`alarms` can be switched (and `queues`/`alarms` start the Valkey) but do nothing else yet
+(docs/PLATFORM-SERVICES.md, phases).
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/capabilities` | viewer: `{cron, kv, queues, alarms, valkey}`, each capability `{enabled}`; `valkey` is `{status, error, memory_limit_mb, used_bytes, node_id, updated_at}` with `status` `none` (no Valkey; `updated_at` null, `memory_limit_mb` the default for a new one), `provisioning`, `ready`, `failed` (`error` says why) or `deleting`. `used_bytes` is Valkey's `used_memory` at the last check (every 30 s); `node_id` the node it runs on ("" when not running) |
+| PUT | `/orgs/{org}/projects/{project}/capabilities/{name}` | member: `{enabled: true}` or `{enabled: false, confirm}` → the same shape as GET. Turning on the first of kv/queues/alarms starts provisioning (`status` `provisioning`, then `ready` or `failed`, asynchronously); turning one on while the Valkey is `failed` retries it; while it is `deleting` is 409 `conflict`. Turning off the last of them needs `confirm` equal to the project's name, else 422 `confirm_required`; it then deletes the Valkey, its volume and every key (`status` `deleting`, then `none`). Unknown `{name}`: 404. Idempotent. Audited `project.capability` with `{name, enabled, valkey?}` (`valkey`: `provisioning` or `deleting` when this started it) |
+
+### KV browser
+
+Through the panel, as the admin user, always inside the environment's key prefix
+(`e:<environment id>:`, which the paths and the responses leave out). 404
+`capability_disabled` when kv is off for the project; 503 `unavailable` while the Valkey is not
+`ready` or not running. KV is **not** for secrets (like Config, apps and every member with access
+can read it).
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/environments/{env}/kv?prefix=&cursor=&limit=` | viewer: `{items: [{key, key_base64?, type, size, ttl_seconds}], next}`; no values. `type` is Valkey's (`string`, `hash`, `list`, `set`, `zset`, `stream`), `size` bytes (`MEMORY USAGE`, -1 unknown), `ttl_seconds` -1 for no expiry. `limit` 1–1000 (default 100; a page may hold fewer, even none, with `next` set: SCAN semantics), `cursor` the previous page's `next` (`""` at the end). A key that is not UTF-8 also has `key_base64` |
+| GET | `.../kv/{key}` | member: `{key, type, value, encoding, size, ttl_seconds}`; `encoding` `utf8` or `base64` (binary values). 404 `not_found`; 409 `conflict` when the key is not a string (the list shows its `type`; other types are read-only in the browser); 422 `too_large` above 1 MiB |
+| PUT | `.../kv/{key}` | member: `{value, encoding: "utf8"\|"base64", ttl_seconds}` (`ttl_seconds` 0 = no expiry, which also clears an earlier one; at most 10 years) → the stored value as GET. Values up to 1 MiB. 409 `conflict` when the key holds another type than string (never overwritten here). 507 `kv_full` when the project's memory limit is reached (Valkey runs with `noeviction`) |
+| DELETE | `.../kv/{key}` | member: 204; 404 `not_found` |
+
+`{key}` is one path segment: percent-encode it (`user%2F1` for `user/1`); 1–512 bytes.
+
+### KV from an app
+
+When kv is on for the project, every service container also gets (write-only, never shown by
+the API; `BERTH_KV_URL` holds the password and is redacted from logs, `BERTH_KV_PREFIX` is not):
+
+- `BERTH_KV_URL`: `redis://env-<environment id>:<password>@<gateway IP of the environment's
+  network on this node>:7301/0`. The agent's KV proxy on that address forwards the connection to
+  the project's Valkey, on whatever node it runs. Any Redis client works. The user and password
+  are the environment's own (production and every preview have different ones). An agent
+  without the proxy (older agents, `--kv-port off`) leaves the host `kv.berth.invalid:6379`,
+  which does not resolve.
+- `BERTH_KV_PREFIX`: `e:<environment id>:`. **Every key (and pub/sub channel) the app uses must
+  start with it**; anything else is `NOPERM`.
+
+Commands the environment user may not run (NOPERM): everything in Valkey's `@admin` and
+`@dangerous` categories (`FLUSHALL`, `FLUSHDB`, `KEYS`, `CONFIG`, `DEBUG`, `SHUTDOWN`, `ACL`,
+`MODULE`, `MONITOR`, `INFO`, `SORT`, `CLIENT LIST|KILL`, ...) and the commands that would show
+other environments' key or channel names: `SCAN`, `RANDOMKEY`, `DBSIZE`, `PUBSUB`, plus
+`FUNCTION`, `SCRIPT FLUSH|KILL`, `MEMORY STATS|DOCTOR`. `EVAL` works, with the same key
+restrictions inside the script. One database (`SELECT 0` only). Writes past the project's
+memory limit fail with `OOM` (nothing is evicted).
+
+The same keys over HTTP, on the config listener with the config token (no Redis client needed):
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `$BERTH_CONFIG_URL/v1/kv/{key}` | 200 `application/octet-stream`, the raw value; 404 `not_found` |
+| PUT | `$BERTH_CONFIG_URL/v1/kv/{key}?ttl=<seconds>` | body: the raw value (at most 1 MiB) → 204. 507 `kv_full` at the memory limit |
+| DELETE | `$BERTH_CONFIG_URL/v1/kv/{key}` | 204 |
+
+`{key}` is relative to the prefix (the agent adds it). `Authorization: Bearer
+$BERTH_CONFIG_TOKEN`; errors as `/v1/config` plus 404 `capability_disabled` (kv off), 503
+`unavailable` (Valkey not running yet), 409 `wrong_type`, 502 when Valkey does not answer. Same
+200 requests/s per environment limit as `/v1/config` (one bucket for both). Only on the agent: the
+panel has no `/v1/kv` fallback.

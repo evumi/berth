@@ -98,6 +98,8 @@ type SystemStore interface {
 	DataSystemStore
 	// Project config (config.go).
 	ConfigSystemStore
+	// Project capabilities and Valkey (capabilities.go).
+	CapabilitySystemStore
 	// P1 GitHub + previews.
 	// ClaimWebhookDelivery starts processing a GitHub delivery. It is not fresh (a replay) when
 	// the delivery id or the SHA-256 of the signed body was seen in the last 24 h and is done.
@@ -335,6 +337,8 @@ type OrgStore interface {
 	DataStore
 	// Project config documents, versions and tokens (config.go).
 	ConfigStore
+	// Project capabilities and the project's Valkey (capabilities.go).
+	CapabilityStore
 	// P1 GitHub + previews.
 	DeleteInstallation(ctx context.Context, installationID int64) error
 	// PreviewCopyKeys are the production variable keys copied into each new preview
