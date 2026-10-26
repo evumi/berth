@@ -95,8 +95,8 @@ curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example
 用发布包部署控制节点：
 
 ```sh
+sha256sum -c SHA256SUMS --ignore-missing   # 和 tar 包在同一目录
 tar -xzf berth_v0.0.1_linux_amd64.tar.gz && cd berth_v0.0.1_linux_amd64
-sha256sum -c ../SHA256SUMS --ignore-missing
 ./berth-panel --data-dir /var/lib/berth/panel --agent-binaries ./agent-binaries \
   --panel-url https://berth.example.com --base-domain apps.example.com --acme-email ops@example.com
 ```
