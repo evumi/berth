@@ -1,14 +1,30 @@
-import { createFileRoute } from '@tanstack/react-router'
-import { useSuspenseQuery } from '@tanstack/react-query'
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
+import { useQuery, useSuspenseQuery } from '@tanstack/react-query'
+import { AlarmClock, ListOrdered, Settings2 } from 'lucide-react'
 import { q } from '@/lib/queries'
+import type { ProjectCapabilities } from '@/lib/types'
 import { useT } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
-import { PageHeader } from '@/components/common'
-import { CapabilityGate, ComingSoon } from '@/components/capabilities'
+import { PageHeader, Segmented } from '@/components/common'
+import { EnvTabs } from '@/components/env-tabs'
+import { visibleEnvs } from '@/components/preview'
+import { CapabilityGate, useCapabilityToggle } from '@/components/capabilities'
+import { AlarmsOff, AlarmsView, QueueDetailView, QueueList, QueueUsage, type QueueCtx } from '@/components/queues'
+import { Button, Spinner } from '@/components/ui/button'
+import { Callout } from '@/components/ui/feedback'
+
+type View = 'queues' | 'alarms'
+type Search = { env?: string; view?: View; queue?: string }
 
 export const Route = createFileRoute('/o/$org/projects/$project/queues')({
-  loader: ({ context: { queryClient: qc }, params: { org, project } }) => qc.ensureQueryData(q.project(org, project)),
+  validateSearch: (s: Record<string, unknown>): Search => ({
+    ...(typeof s.env === 'string' ? { env: s.env } : {}),
+    ...(s.view === 'alarms' || s.view === 'queues' ? { view: s.view } : {}),
+    ...(typeof s.queue === 'string' ? { queue: s.queue } : {}),
+  }),
+  loader: ({ context: { queryClient: qc }, params: { org, project } }) =>
+    Promise.all([qc.ensureQueryData(q.project(org, project)), qc.ensureQueryData(q.environments(org, project))]),
   ...pageDefaults,
   component: QueuesPage,
 })
@@ -20,10 +36,124 @@ function QueuesPage() {
   const canWrite = can(useOrgRole(org), 'member')
   return (
     <>
-      <PageHeader title={t.capPage.queues.title} description={t.caps.desc.queues} />
+      <PageHeader title={t.capPage.queues.title} description={t.queues.description} />
       <CapabilityGate org={org} project={project} projectName={data.name} tab="queues" canWrite={canWrite}>
-        {() => <ComingSoon org={org} project={project} tab="queues" text={t.capPage.queues.soon} />}
+        {(caps) => <QueuesView org={org} project={project} projectName={data.name} caps={caps} canWrite={canWrite} />}
       </CapabilityGate>
     </>
+  )
+}
+
+function QueuesView({ org, project, projectName, caps, canWrite }: { org: string; project: string; projectName: string; caps: ProjectCapabilities; canWrite: boolean }) {
+  const t = useT()
+  const search = Route.useSearch()
+  const navigate = useNavigate({ from: Route.fullPath })
+  const { data: envs } = useSuspenseQuery(q.environments(org, project))
+  const shown = visibleEnvs(envs.items)
+  const prod = shown.find((e) => e.kind === 'production')
+  const env = shown.find((e) => e.id === search.env) ?? prod
+  const queuesOn = caps.queues.enabled
+  const alarmsOn = caps.alarms.enabled
+  const view: View = search.queue ? 'queues' : (search.view ?? (queuesOn || !alarmsOn ? 'queues' : 'alarms'))
+  // Previews have queues with the same names, so an open queue stays open across environments.
+  const go = (next: Search, replace = false) =>
+    navigate({
+      search: () => ({ ...(next.env && next.env !== prod?.id ? { env: next.env } : {}), ...(next.view ? { view: next.view } : {}), ...(next.queue ? { queue: next.queue } : {}) }),
+      replace,
+    })
+  const here = { env: env?.id, view: search.view }
+  const list = useQuery({ ...q.queues(org, project, env?.id ?? ''), enabled: !!env && queuesOn && view === 'queues' && !search.queue })
+  const detail = useQuery({ ...q.queue(org, project, env?.id ?? '', search.queue ?? ''), enabled: !!env && queuesOn && !!search.queue })
+  if (!env) return null
+  const ctx: QueueCtx = { org, project, env, canWrite }
+  const st = caps.valkey.status
+  const usageQueue = search.queue ? detail.data : undefined
+  return (
+    <>
+      <EnvTabs envs={shown} current={env.id} onSelect={(id) => go({ env: id, view: search.view, queue: search.queue }, true)} />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Segmented<View>
+          value={view}
+          onChange={(v) => go({ env: env.id, view: v })}
+          options={[
+            {
+              value: 'queues',
+              label: (
+                <>
+                  <ListOrdered />
+                  {t.queues.views.queues}
+                </>
+              ),
+            },
+            {
+              value: 'alarms',
+              label: (
+                <>
+                  <AlarmClock />
+                  {t.queues.views.alarms}
+                </>
+              ),
+            },
+          ]}
+        />
+      </div>
+      {!canWrite && <Callout>{t.queues.viewerHint}</Callout>}
+      {st === 'provisioning' || st === 'none' ? (
+        <Callout title={t.caps.valkeyStatus.provisioning} action={<Spinner />}>
+          {t.queues.provisioning}
+        </Callout>
+      ) : st === 'deleting' ? (
+        <Callout tone="warn">{t.queues.deleting}</Callout>
+      ) : st === 'failed' ? (
+        <Callout tone="danger" title={t.queues.failedTitle}>
+          {caps.valkey.error && <span className="block break-words font-mono text-sm">{caps.valkey.error}</span>}
+          <span className="mt-1 block">{t.caps.failedHint}</span>
+        </Callout>
+      ) : null}
+      {view === 'alarms' ? (
+        alarmsOn ? (
+          <AlarmsView key={env.id} ctx={ctx} />
+        ) : (
+          <AlarmsOff org={org} project={project} />
+        )
+      ) : !queuesOn ? (
+        <QueuesOff org={org} project={project} projectName={projectName} canWrite={canWrite} />
+      ) : (
+        <>
+          {search.queue ? (
+            <QueueDetailView key={`${env.id}/${search.queue}`} ctx={ctx} name={search.queue} onBack={() => go(here)} />
+          ) : (
+            <QueueList key={env.id} ctx={ctx} onOpen={(n) => go({ ...here, queue: n })} />
+          )}
+          <QueueUsage queue={search.queue ?? list.data?.items[0]?.name ?? 'emails'} mode={usageQueue?.mode} path={usageQueue?.path ?? list.data?.items.find((x) => x.mode === 'push')?.path} />
+        </>
+      )}
+    </>
+  )
+}
+
+/** Alarms on, queues off. */
+function QueuesOff({ org, project, projectName, canWrite }: { org: string; project: string; projectName: string; canWrite: boolean }) {
+  const t = useT()
+  const { toggle, pending } = useCapabilityToggle(org, project, projectName)
+  return (
+    <Callout
+      action={
+        canWrite ? (
+          <Button size="sm" variant="primary" loading={pending === 'queues'} onClick={() => toggle('queues', true)}>
+            {t.queues.enable}
+          </Button>
+        ) : (
+          <Button size="sm" variant="outline" asChild>
+            <Link to="/o/$org/projects/$project/settings/capabilities" params={{ org, project }}>
+              <Settings2 />
+              {t.queues.openSettings}
+            </Link>
+          </Button>
+        )
+      }
+    >
+      <span data-testid="queues-off">{t.queues.queuesOff}</span>
+    </Callout>
   )
 }

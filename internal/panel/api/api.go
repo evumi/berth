@@ -118,6 +118,8 @@ type Deps struct {
 	PanelDomain PanelDomain
 	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
 	Capabilities Capabilities
+	// Queues manages queues and alarms (queues.go; needs Capabilities). Nil: 503.
+	Queues Queues
 	// Cron is the project Cron manager (cron.go). Nil: 503.
 	Cron Cron
 }
@@ -305,6 +307,7 @@ func (s *server) routes() http.Handler {
 				s.externalRoutes(r)
 				s.configRoutes(r)
 				s.capabilityRoutes(r)
+				s.queueRoutes(r)
 				s.cronRoutes(r)
 			})
 		})

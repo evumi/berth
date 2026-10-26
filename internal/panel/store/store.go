@@ -341,6 +341,8 @@ type OrgStore interface {
 	ConfigStore
 	// Project capabilities and the project's Valkey (capabilities.go).
 	CapabilityStore
+	// Queue definitions and environment platform secrets (queues.go).
+	QueueStore
 	// Cron jobs, runs, cursors, deployment job configs, platform secrets (cron.go).
 	CronStore
 	// P1 GitHub + previews.

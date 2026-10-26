@@ -1028,13 +1028,13 @@ export interface CapState {
 
 const noValkey = (): CapState['valkey'] => ({ status: 'none', error: '', memory_limit_mb: 64, used_bytes: 0, node_id: '', updated_at: ago(60 * 24 * 25) })
 
-// prj_shop: KV on with a running instance; prj_blog: nothing; prj_internal: cron only.
+// prj_shop: KV, queues and alarms on with a running instance; prj_blog: nothing; prj_internal: cron only.
 export const capabilities: Record<string, CapState> = {
   prj_shop: {
     cron: false,
     kv: true,
-    queues: false,
-    alarms: false,
+    queues: true,
+    alarms: true,
     valkey: { status: 'ready', error: '', memory_limit_mb: 64, used_bytes: 3_712_448, node_id: 'node_tokyo1', updated_at: ago(60 * 24 * 3) },
   },
   prj_blog: { cron: false, kv: false, queues: false, alarms: false, valkey: noValkey() },
@@ -1224,4 +1224,263 @@ export const kvData: Record<string, Map<string, KvEntry>> = {
     ['greeting', { type: 'string', value: 'hello from PR #42' }],
     ['session:pr42a', { type: 'string', value: '{"user":"usr_test"}', expiresAt: now + 1800_000 }],
   ]),
+}
+
+// ---------- queues and alarms ----------
+// One state per (environment, queue) and one alarm state per environment. Production and PR #42
+// have data; other previews of prj_shop start from production's definitions (see queueEnv).
+
+export interface MockMessage {
+  id: string
+  attempts: number
+  published_at: string
+  state: 'ready' | 'in_flight' | 'delayed' | 'dead'
+  body: unknown
+  content_type: 'json' | 'text' | 'bytes'
+  last_status?: number
+  last_error?: string
+  reason?: string
+  dead_at?: string
+  key?: string
+  scheduled_time?: string
+}
+
+export type MockDead = MockMessage & { dead_at: string; size: number }
+
+export interface MockDelivery {
+  message_id: string
+  attempt: number
+  source: 'queue' | 'alarm'
+  result: 'ok' | 'failed' | 'retry' | 'dead' | 'ack' | 'expired'
+  status: number
+  duration_ms: number
+  error?: string
+  at: string
+  node_id: string
+}
+
+export interface MockQueueState {
+  name: string
+  mode: 'push' | 'pull'
+  consumer_service_id: string
+  path: string
+  max_batch_size: number
+  max_batch_timeout: number
+  concurrency: number
+  max_attempts: number
+  timeout_seconds: number
+  retention_seconds: number
+  created_at: string
+  updated_at: string
+  ready: number
+  in_flight: number
+  delayed: number
+  delivered_1h: number
+  failed_1h: number
+  series: { minute: string; published: number; delivered: number; failed: number }[]
+  deliveries: MockDelivery[]
+  /** Dead letters, newest first. */
+  dlq: MockDead[]
+  /** Messages sent from the panel, readable by id. */
+  messages: Map<string, MockMessage>
+}
+
+export interface MockAlarmState {
+  target: { consumer_service_id: string; path: string; timeout_seconds: number; updated_at: string } | null
+  pending: { key: string; id: string; scheduled_time: string; data: unknown }[]
+  dead: MockDead[]
+  deliveries: MockDelivery[]
+  delivered_1h: number
+  failed_1h: number
+}
+
+let qseq = 0x5a1f
+export const msgId = () => `msg_${(qseq++).toString(36)}${((qseq * 2654435761) >>> 0).toString(36)}`
+
+/** A deterministic 60-minute series that looks like real traffic. */
+function qseries(scale: number, failEvery: number, seed: number): MockQueueState['series'] {
+  const start = Math.floor(now / 60_000) * 60_000 - 59 * 60_000
+  return Array.from({ length: 60 }, (_, i) => {
+    const wave = Math.sin((i + seed) / 7) * 0.45 + Math.sin((i * 3 + seed) / 11) * 0.2 + 1
+    const published = Math.max(0, Math.round(scale * wave))
+    const failed = failEvery && (i + seed) % failEvery === 0 ? Math.max(1, Math.round(published * 0.3)) : 0
+    return { minute: new Date(start + i * 60_000).toISOString(), published, delivered: Math.max(0, published - failed), failed }
+  })
+}
+
+function qdeliveries(kind: 'push' | 'pull' | 'alarm', n: number, seed: number): MockDelivery[] {
+  const out: MockDelivery[] = []
+  for (let i = 0; i < n; i++) {
+    const r = (i * 7 + seed) % 13
+    const at = new Date(now - i * 37_000 - (seed % 5) * 1000).toISOString()
+    const node_id = i % 3 === 0 ? 'node_sg1' : 'node_tokyo1'
+    const base = { message_id: msgId(), at, node_id, source: kind === 'alarm' ? ('alarm' as const) : ('queue' as const) }
+    if (kind === 'pull') {
+      const result = r === 3 ? ('expired' as const) : ('ack' as const)
+      out.push({ ...base, attempt: r % 4 === 0 ? 2 : 1, result, status: 0, duration_ms: 400 + r * 310 })
+      continue
+    }
+    if (r === 4) out.push({ ...base, attempt: 2, result: 'failed', status: 500, duration_ms: 182, error: 'HTTP 500: smtp relay refused connection' })
+    else if (r === 9) out.push({ ...base, attempt: 3, result: 'failed', status: 0, duration_ms: 30_000, error: 'timeout' })
+    else if (r === 11) out.push({ ...base, attempt: 5, result: 'dead', status: 422, duration_ms: 64, error: 'HTTP 422: unknown template "welcome-v0"' })
+    else if (r === 6 && kind === 'push') out.push({ ...base, attempt: 1, result: 'retry', status: 200, duration_ms: 51 })
+    else out.push({ ...base, attempt: r === 2 ? 2 : 1, result: 'ok', status: r % 5 === 0 ? 204 : 200, duration_ms: 28 + ((r * 37) % 260) })
+  }
+  return out
+}
+
+function qdead(n: number, seed: number, alarm = false): MockDead[] {
+  const reasons: [number, string][] = [
+    [500, 'smtp relay refused connection'],
+    [0, 'timeout'],
+    [422, 'unknown template "welcome-v0"'],
+    [0, 'connection reset'],
+  ]
+  return Array.from({ length: n }, (_, i) => {
+    const [status, error] = reasons[(i + seed) % reasons.length]!
+    const body = alarm ? { order: 5400 + i, action: 'close-unpaid' } : { to: `user${1000 + i}@example.com`, template: i % 2 ? 'receipt' : 'welcome-v0', order: 5500 + i }
+    return {
+      id: msgId(),
+      attempts: alarm ? 7 : 5,
+      published_at: ago(60 * (i + 2) + seed),
+      state: 'dead' as const,
+      body,
+      content_type: 'json' as const,
+      last_status: status || undefined,
+      last_error: error,
+      reason: 'max_attempts',
+      dead_at: ago(15 * (i + 1) + seed),
+      size: JSON.stringify(body).length,
+      ...(alarm ? { key: `order:${5400 + i}:expire`, scheduled_time: ago(15 * (i + 1) + seed + 2) } : {}),
+    }
+  })
+}
+
+function qstate(p: Partial<MockQueueState> & Pick<MockQueueState, 'name' | 'mode'>): MockQueueState {
+  return {
+    consumer_service_id: '',
+    path: '',
+    max_batch_size: 10,
+    max_batch_timeout: 5,
+    concurrency: 10,
+    max_attempts: 5,
+    timeout_seconds: 30,
+    retention_seconds: 604800,
+    created_at: ago(60 * 24 * 12),
+    updated_at: ago(60 * 24 * 2),
+    ready: 0,
+    in_flight: 0,
+    delayed: 0,
+    delivered_1h: 0,
+    failed_1h: 0,
+    series: qseries(0, 0, 0),
+    deliveries: [],
+    dlq: [],
+    messages: new Map(),
+    ...p,
+  }
+}
+
+export const qstateNew = qstate
+
+const sums = (s: MockQueueState['series']) => ({ delivered_1h: s.reduce((a, p) => a + p.delivered, 0), failed_1h: s.reduce((a, p) => a + p.failed, 0) })
+
+function shopProdQueues(): MockQueueState[] {
+  const es = qseries(14, 9, 0)
+  const ts = qseries(3, 0, 5)
+  const ws = qseries(40, 0, 2)
+  return [
+    qstate({ name: 'emails', mode: 'push', consumer_service_id: 'svc_worker', path: '/jobs/emails', ready: 12, in_flight: 3, delayed: 4, series: es, ...sums(es), deliveries: qdeliveries('push', 64, 0), dlq: qdead(3, 0) }),
+    qstate({
+      name: 'thumbnails',
+      mode: 'push',
+      consumer_service_id: 'svc_api',
+      path: '/internal/thumbnails?size=640',
+      max_batch_size: 1,
+      max_batch_timeout: 0,
+      concurrency: 4,
+      max_attempts: 3,
+      timeout_seconds: 120,
+      retention_seconds: 86400,
+      series: ts,
+      ...sums(ts),
+      deliveries: qdeliveries('push', 12, 3).map((d) => ({ ...d, result: 'ok' as const, status: 200, error: undefined })),
+    }),
+    qstate({
+      name: 'webhooks-out',
+      mode: 'pull',
+      max_batch_size: 50,
+      concurrency: 20,
+      max_attempts: 8,
+      timeout_seconds: 60,
+      retention_seconds: 3 * 86400,
+      ready: 248,
+      in_flight: 10,
+      delayed: 2,
+      series: ws,
+      ...sums(ws),
+      deliveries: qdeliveries('pull', 30, 1),
+      dlq: qdead(1, 2),
+    }),
+  ]
+}
+
+function shopPr42Queues(): MockQueueState[] {
+  const es = qseries(2, 6, 4)
+  const at = ago(60 * 24 * 2)
+  return [
+    qstate({ name: 'emails', mode: 'push', consumer_service_id: 'svc_worker', path: '/jobs/emails', ready: 1, series: es, ...sums(es), deliveries: qdeliveries('push', 9, 2), dlq: qdead(1, 1), created_at: at }),
+    qstate({ name: 'thumbnails', mode: 'push', consumer_service_id: 'svc_api', path: '/internal/thumbnails?size=640', max_batch_size: 1, max_batch_timeout: 0, concurrency: 4, max_attempts: 3, timeout_seconds: 120, retention_seconds: 86400, created_at: at }),
+    qstate({ name: 'webhooks-out', mode: 'pull', max_batch_size: 50, concurrency: 20, max_attempts: 8, timeout_seconds: 60, retention_seconds: 3 * 86400, ready: 7, series: qseries(1, 0, 1), deliveries: qdeliveries('pull', 4, 5), created_at: at }),
+  ]
+}
+
+function pending(n: number, seed: number): MockAlarmState['pending'] {
+  return Array.from({ length: n }, (_, i) => ({
+    key: i % 3 === 1 ? `cart:usr_${8800 + i}:remind` : i % 3 === 2 ? `trial:org_${410 + i}:ends` : `order:${5521 + i}:expire`,
+    id: msgId(),
+    scheduled_time: new Date(now + (i + 1) * (17 + seed) * 60_000).toISOString(),
+    data: { order: 5521 + i, action: i % 3 === 1 ? 'remind' : 'close-unpaid' },
+  }))
+}
+
+export const queueData: Record<string, Map<string, MockQueueState>> = {
+  env_shop_prod: new Map(shopProdQueues().map((x) => [x.name, x])),
+  env_shop_pr42: new Map(shopPr42Queues().map((x) => [x.name, x])),
+}
+
+export const alarmData: Record<string, MockAlarmState> = {
+  env_shop_prod: {
+    target: { consumer_service_id: 'svc_worker', path: '/alarms', timeout_seconds: 30, updated_at: ago(60 * 24 * 4) },
+    pending: pending(7, 0),
+    dead: qdead(2, 1, true),
+    deliveries: qdeliveries('alarm', 24, 1),
+    delivered_1h: 38,
+    failed_1h: 2,
+  },
+  env_shop_pr42: { target: null, pending: pending(2, 9), dead: [], deliveries: [], delivered_1h: 0, failed_1h: 0 },
+}
+
+function previewOf(envId: string): string | undefined {
+  const e = environments.find((x) => x.id === envId)
+  return e && e.kind === 'preview' ? environments.find((x) => x.project_id === e.project_id && x.kind === 'production')?.id : undefined
+}
+
+/** An environment's queues: a preview with none yet starts from production's definitions. */
+export function queueEnv(envId: string): Map<string, MockQueueState> {
+  const have = queueData[envId]
+  if (have) return have
+  const prod = previewOf(envId)
+  const m = new Map<string, MockQueueState>()
+  for (const [k, v] of (prod && queueData[prod]) || []) m.set(k, qstate({ ...v, ready: 0, in_flight: 0, delayed: 0, delivered_1h: 0, failed_1h: 0, series: qseries(0, 0, 0), deliveries: [], dlq: [], messages: new Map() }))
+  return (queueData[envId] = m)
+}
+
+/** An environment's alarms: a preview starts with production's target and nothing pending. */
+export function alarmEnv(envId: string): MockAlarmState {
+  const have = alarmData[envId]
+  if (have) return have
+  const prod = previewOf(envId)
+  const target = prod ? alarmData[prod]?.target : null
+  return (alarmData[envId] = { target: target ? { ...target } : null, pending: [], dead: [], deliveries: [], delivered_1h: 0, failed_1h: 0 })
 }

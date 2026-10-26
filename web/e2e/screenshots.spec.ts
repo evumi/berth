@@ -996,6 +996,11 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(page.getByRole('switch', { name: 'KV 存储' })).toBeChecked()
         await shot(page, n('50-capabilities'))
         if (vp === 'mobile') return
+        // KV is the last Valkey capability once queues and alarms are off.
+        for (const name of ['延时消息', '队列']) {
+          await page.getByRole('switch', { name }).click()
+          await expect(page.getByRole('switch', { name })).not.toBeChecked()
+        }
         await page.getByRole('switch', { name: 'KV 存储' }).click()
         const dialog = page.getByRole('dialog', { name: '关闭后会删除 Valkey 实例和里面的数据' })
         await dialog.getByRole('textbox').fill('在线商城')
@@ -1069,6 +1074,66 @@ for (const [vp, size] of Object.entries(viewports)) {
         await shot(page, n('58-kv-edit'), false)
       })
 
+      test('queues', async ({ page }) => {
+        await prep(page, theme)
+        await page.goto(`${ORG}/projects/prj_shop/queues`)
+        await expect(page.getByTestId('queue-list').getByText('webhooks-out')).toBeVisible()
+        await shot(page, n('59-queues'))
+        await page.getByTestId('queue-list').getByText('emails', { exact: true }).click()
+        await expect(page.getByTestId('queue-deliveries').getByText('成功').first()).toBeVisible()
+        await expect(page.getByTestId('queue-chart').locator('svg').first()).toBeVisible()
+        await shot(page, n('60-queue-detail'))
+        await page.getByRole('tab', { name: /死信/ }).click()
+        await expect(page.getByTestId('queue-dlq').getByRole('row')).toHaveCount(4)
+        await page.getByTestId('queue-dlq').getByRole('checkbox', { name: /^选择 / }).first().check()
+        await shot(page, n('61-queue-dlq'))
+        if (darkOnly && vp === 'mobile') return
+        await page.getByTestId('queue-dlq').getByRole('button', { name: /^查看 / }).first().click()
+        await expect(page.getByTestId('message-body')).toContainText('template')
+        await shot(page, n('62-queue-message'), false)
+      })
+
+      test('queue dialogs', async ({ page }) => {
+        test.skip(darkOnly && vp === 'mobile')
+        await prep(page, theme)
+        await page.goto(`${ORG}/projects/prj_shop/queues`)
+        await page.getByRole('button', { name: '新建队列' }).click()
+        await page.getByRole('dialog').getByLabel('名称').fill('Bad Name')
+        await page.getByRole('dialog').getByRole('button', { name: '创建' }).click()
+        await expect(page.getByRole('dialog').getByText('只能用小写字母')).toBeVisible()
+        await shot(page, n('63-queue-create'), false)
+        await page.keyboard.press('Escape')
+        await page.goto(`${ORG}/projects/prj_shop/queues?queue=emails`)
+        await page.getByRole('button', { name: '发送测试消息' }).click()
+        await expect(page.getByRole('dialog').getByLabel('内容')).toBeVisible()
+        await shot(page, n('64-queue-send'), false)
+      })
+
+      test('alarms', async ({ page }) => {
+        await prep(page, theme)
+        await page.goto(`${ORG}/projects/prj_shop/queues?view=alarms`)
+        await expect(page.getByTestId('alarm-pending').getByText('order:5521:expire')).toBeVisible()
+        await shot(page, n('65-alarms'))
+        if (darkOnly) return
+        await page.getByRole('tab', { name: /失败/ }).click()
+        await expect(page.getByTestId('alarm-dead').getByText('order:5400:expire')).toBeVisible()
+        await shot(page, n('66-alarms-failed'))
+        await page.getByTestId('alarm-target').getByRole('button', { name: '修改' }).click()
+        await expect(page.getByRole('dialog').getByLabel('路径')).toHaveValue('/alarms')
+        await shot(page, n('67-alarm-target'), false)
+      })
+
+      test('queues while the Valkey is created, and as a viewer', async ({ page }) => {
+        test.skip(darkOnly)
+        await prep(page, theme)
+        await page.goto(`${ORG}/projects/prj_shop/queues?valkey=provisioning`)
+        await expect(page.getByTestId('queue-list').getByText('emails', { exact: true })).toBeVisible()
+        await shot(page, n('68-queues-provisioning'))
+        await page.goto(`${ORG}/projects/prj_shop/queues?valkey=ok&role=viewer&queue=emails`)
+        await expect(page.getByTestId('queue-deliveries').getByText('成功').first()).toBeVisible()
+        await shot(page, n('69-queue-viewer'))
+      })
+
       test('service settings: volume overlap', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
@@ -1110,6 +1175,25 @@ test.describe('english', () => {
     await page.goto(`${ORG}/services/svc_api`)
     await expect(page.getByText('Building').first()).toBeVisible()
     await shot(page, '15-deploy-live-en-desktop')
+  })
+  test('queues in English', async ({ page }) => {
+    await prep(page, 'light', 'en')
+    await page.goto(`${ORG}/projects/prj_shop/queues?queue=emails`)
+    await expect(page.getByTestId('queue-deliveries').getByText('OK').first()).toBeVisible()
+    await shot(page, '70-queue-detail-en-desktop')
+    await page.goto(`${ORG}/projects/prj_shop/queues?view=alarms`)
+    await expect(page.getByTestId('alarm-pending').getByText('order:5521:expire')).toBeVisible()
+    await shot(page, '71-alarms-en-desktop')
+  })
+  test('queues in English on a phone', async ({ page }) => {
+    await page.setViewportSize(viewports.mobile)
+    await prep(page, 'dark', 'en')
+    await page.goto(`${ORG}/projects/prj_shop/queues`)
+    await expect(page.getByTestId('queue-list').getByText('webhooks-out')).toBeVisible()
+    await shot(page, '72-queues-en-mobile-dark')
+    await page.getByTestId('queue-list').getByText('emails', { exact: true }).click()
+    await page.getByRole('button', { name: 'Send test message' }).click()
+    await shot(page, '73-queue-send-en-mobile-dark', false)
   })
   test('login', async ({ page }) => {
     await prep(page, 'light')

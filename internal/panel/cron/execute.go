@@ -2,9 +2,6 @@ package cron
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +12,9 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy"
+	"github.com/evumi/berth/internal/panel/envsecrets"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/signing"
 )
 
 // execute runs one queued run to its end. rctx ends on a cancel (the API, a deleted service or
@@ -234,7 +233,7 @@ func (m *Manager) runHTTP(ctx context.Context, os store.OrgStore, a *activeRun, 
 	if err := os.UpdateCronRun(ctx, r, store.RunRunning); err != nil {
 		return result{status: store.RunFailed, err: "could not record the run"}
 	}
-	secret, err := m.secret(ctx, os, r.EnvironmentID, store.SecretSigning)
+	secret, err := envsecrets.Get(ctx, m.Box, os, r.EnvironmentID, store.SecretSigning)
 	if err != nil {
 		return result{status: store.RunFailed, err: "could not load the signing secret"}
 	}
@@ -250,7 +249,7 @@ func (m *Manager) runHTTP(ctx context.Context, os store.OrgStore, a *activeRun, 
 		headers["Content-Type"] = "application/json"
 	}
 	t := m.now().Unix()
-	headers["Berth-Signature"] = Sign(secret, t, body)
+	headers[signing.Header] = signing.HeaderAt(secret, t, body)
 	redact := []string{string(secret)}
 	if j.VercelAuth {
 		cs, err := m.cronSecret(ctx, os, r.EnvironmentID, j.ServiceID)
@@ -315,15 +314,6 @@ func scheduled(r *store.CronRun) time.Time {
 		return r.ScheduledAt
 	}
 	return r.CreatedAt
-}
-
-// Sign is the Berth-Signature header value: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>.
-func Sign(secret []byte, t int64, body []byte) string {
-	mac := hmac.New(sha256.New, secret)
-	ts := strconv.FormatInt(t, 10)
-	mac.Write([]byte(ts + "."))
-	mac.Write(body)
-	return "t=" + ts + ",v1=" + hex.EncodeToString(mac.Sum(nil))
 }
 
 // target is a healthy instance of the service's live deployment in the environment with a

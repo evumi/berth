@@ -49,7 +49,8 @@ export function useCapabilityToggle(org: string, project: string, projectName: s
     },
     onSuccess: (c, v) => {
       qc.setQueryData(key, c)
-      setConfirming(undefined)
+      // Another switch's answer arriving late must not close a confirm opened meanwhile.
+      setConfirming((cur) => (cur === v.name ? undefined : cur))
       toast(v.enabled ? t.caps.turnedOn(t.caps.names[v.name]) : t.caps.turnedOff(t.caps.names[v.name]))
     },
     onError: (e, v, ctx) => {

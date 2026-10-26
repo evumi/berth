@@ -850,6 +850,291 @@ on('DELETE', KV + '/:key', (m) => {
   return json(204, undefined)
 })
 
+// ---------- queues and alarms ----------
+const QENV = '/orgs/:org/projects/:project/environments/:env'
+const QUEUES = QENV + '/queues'
+const ALARMS = QENV + '/alarms'
+const Q_NAME = /^[a-z0-9][a-z0-9_-]{0,62}$/
+const Q_RANGES = {
+  max_batch_size: [1, 100],
+  max_batch_timeout: [0, 60],
+  concurrency: [1, 100],
+  max_attempts: [1, 20],
+  timeout_seconds: [1, 900],
+  retention_seconds: [3600, 604800],
+} as const
+
+/** The environment, after the capability, role and Valkey checks a route asks for. */
+function qctx(m: RegExpMatchArray, cap: 'queues' | 'alarms', opts: { write?: boolean; data?: boolean } = {}): { envId: string; project: string } | Response {
+  const p = capProject(m)
+  const e = F.environments.find((x) => x.id === m[3] && x.project_id === m[2])
+  if (!p || !e) return err(404, 'not_found', 'environment not found')
+  const c = F.capsOf(p.id)
+  if (!c[cap]) return err(404, 'capability_disabled', `${cap} is not enabled for this project`)
+  if (opts.write && roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  if (opts.data && c.valkey.status !== 'ready') return err(503, 'unavailable', 'the Valkey instance is not ready')
+  return { envId: e.id, project: p.id }
+}
+const valkeyReady = (project: string) => F.capsOf(project).valkey.status === 'ready'
+const consumerName = (id: string) => F.services.find((s) => s.id === id)?.name ?? ''
+
+function queueView(q: F.MockQueueState, project: string) {
+  const ready = valkeyReady(project)
+  return {
+    name: q.name,
+    mode: q.mode,
+    consumer_service_id: q.consumer_service_id,
+    consumer_service_name: consumerName(q.consumer_service_id),
+    path: q.path,
+    max_batch_size: q.max_batch_size,
+    max_batch_timeout: q.max_batch_timeout,
+    concurrency: q.concurrency,
+    max_attempts: q.max_attempts,
+    timeout_seconds: q.timeout_seconds,
+    retention_seconds: q.retention_seconds,
+    created_at: q.created_at,
+    updated_at: q.updated_at,
+    stats: ready ? { ready: q.ready, in_flight: q.in_flight, delayed: q.delayed, dead: q.dlq.length, delivered_1h: q.delivered_1h, failed_1h: q.failed_1h } : null,
+  }
+}
+
+/** Checks the settable fields; the first bad one as a 422. */
+function checkQueueFields(b: Record<string, unknown>, project: string): Response | undefined {
+  if (b.mode !== undefined && b.mode !== 'push' && b.mode !== 'pull') return err(422, 'invalid', 'mode must be push or pull', 'mode')
+  for (const [k, [lo, hi]] of Object.entries(Q_RANGES)) {
+    const v = b[k]
+    if (v === undefined) continue
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < lo || v > hi) return err(422, 'invalid', `${k} must be ${lo}–${hi}`, k)
+  }
+  if (b.consumer_service_id !== undefined && b.consumer_service_id !== '') {
+    const s = F.services.find((x) => x.id === b.consumer_service_id && x.project_id === project)
+    if (!s || s.source.type === 'database') return err(422, 'invalid', 'consumer_service_id must be a service of the project (not a database)', 'consumer_service_id')
+  }
+  if (b.path !== undefined && b.path !== '' && (typeof b.path !== 'string' || !b.path.startsWith('/') || b.path.length > 512))
+    return err(422, 'invalid', 'path must start with / and be at most 512 bytes', 'path')
+  return undefined
+}
+
+function findQueue(m: RegExpMatchArray, opts: { write?: boolean; data?: boolean } = {}) {
+  const c = qctx(m, 'queues', opts)
+  if (c instanceof Response) return c
+  const q = F.queueEnv(c.envId).get(decodeURIComponent(m[4]!))
+  if (!q) return err(404, 'not_found', 'queue not found')
+  return { ...c, q }
+}
+
+function pageOf<T>(items: T[], url: URL) {
+  const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50)))
+  const from = Number(url.searchParams.get('cursor') || 0)
+  return { items: items.slice(from, from + limit), next: from + limit < items.length ? String(from + limit) : '' }
+}
+
+const msgView = ({ size: _s, ...x }: F.MockDead | F.MockMessage & { size?: number }) => x
+const deadView = (x: F.MockDead) => ({
+  id: x.id,
+  ...(x.key ? { key: x.key } : {}),
+  attempts: x.attempts,
+  reason: x.reason,
+  last_status: x.last_status,
+  last_error: x.last_error,
+  published_at: x.published_at,
+  dead_at: x.dead_at,
+  size: x.size,
+})
+
+/** {ids} or {all: true}; the ids picked from `list` (unknown ones ignored). */
+function pick(list: F.MockDead[], b: any): F.MockDead[] | Response {
+  if (b?.all === true) return [...list]
+  if (!Array.isArray(b?.ids) || b.ids.length === 0) return err(422, 'invalid', 'ids or all is required', 'ids')
+  const want = new Set(b.ids as string[])
+  return list.filter((x) => want.has(x.id))
+}
+
+on('GET', QUEUES, (m) => {
+  const c = qctx(m, 'queues')
+  if (c instanceof Response) return c
+  const items = [...F.queueEnv(c.envId).values()].sort((a, b) => a.name.localeCompare(b.name)).map((q) => queueView(q, c.project))
+  return json(200, { items, next: '' })
+})
+on('POST', QUEUES, (m, b) => {
+  const c = qctx(m, 'queues', { write: true })
+  if (c instanceof Response) return c
+  const qs = F.queueEnv(c.envId)
+  if (typeof b?.name !== 'string' || !Q_NAME.test(b.name)) return err(422, 'invalid', 'name must match ^[a-z0-9][a-z0-9_-]{0,62}$', 'name')
+  if (qs.has(b.name)) return err(409, 'conflict', `a queue named ${b.name} already exists in this environment`, 'name')
+  if (qs.size >= 20) return err(429, 'quota_exceeded', 'limit of 20 queues per environment')
+  const bad = checkQueueFields(b, c.project)
+  if (bad) return bad
+  const mode = b.mode ?? 'push'
+  if (mode === 'push' && !b.consumer_service_id) return err(422, 'invalid', 'a push queue needs consumer_service_id', 'consumer_service_id')
+  if (mode === 'push' && !b.path) return err(422, 'invalid', 'a push queue needs a path', 'path')
+  const at = new Date().toISOString()
+  const q = F.qstateNew({
+    name: b.name,
+    mode,
+    consumer_service_id: mode === 'push' ? b.consumer_service_id : '',
+    path: mode === 'push' ? b.path : '',
+    ...Object.fromEntries(Object.keys(Q_RANGES).filter((k) => b[k] !== undefined).map((k) => [k, b[k]])),
+    created_at: at,
+    updated_at: at,
+  })
+  qs.set(q.name, q)
+  return json(201, queueView(q, c.project))
+})
+on('GET', QUEUES + '/:name', (m) => {
+  const r = findQueue(m)
+  if (r instanceof Response) return r
+  return json(200, { ...queueView(r.q, r.project), series: valkeyReady(r.project) ? r.q.series : null })
+})
+on('PATCH', QUEUES + '/:name', (m, b) => {
+  const r = findQueue(m, { write: true })
+  if (r instanceof Response) return r
+  if (b?.name !== undefined && b.name !== r.q.name) return err(422, 'invalid', 'name cannot change', 'name')
+  const bad = checkQueueFields(b ?? {}, r.project)
+  if (bad) return bad
+  const next = { ...r.q, ...b }
+  if (next.mode === 'pull') Object.assign(next, { consumer_service_id: '', path: '' })
+  else if (!next.consumer_service_id) return err(422, 'invalid', 'a push queue needs consumer_service_id', 'consumer_service_id')
+  else if (!next.path) return err(422, 'invalid', 'a push queue needs a path', 'path')
+  Object.assign(r.q, next, { updated_at: new Date().toISOString() })
+  return json(200, queueView(r.q, r.project))
+})
+on('DELETE', QUEUES + '/:name', (m) => {
+  const r = findQueue(m, { write: true })
+  if (r instanceof Response) return r
+  F.queueEnv(r.envId).delete(r.q.name)
+  return json(204, undefined)
+})
+on('POST', QUEUES + '/:name/messages', (m, b) => {
+  const r = findQueue(m, { write: true, data: true })
+  if (r instanceof Response) return r
+  const ct = b?.content_type ?? 'json'
+  if (!['json', 'text', 'bytes'].includes(ct)) return err(422, 'invalid', 'content_type must be json, text or bytes', 'content_type')
+  if (b?.body === undefined) return err(422, 'invalid', 'body is required', 'body')
+  if (ct !== 'json' && typeof b.body !== 'string') return err(422, 'invalid', `a ${ct} body is a string`, 'body')
+  const delay = Number(b.delay_seconds ?? 0)
+  if (!Number.isInteger(delay) || delay < 0 || delay > 604800) return err(422, 'invalid', 'delay_seconds must be 0–604800', 'delay_seconds')
+  const id = F.msgId()
+  r.q.messages.set(id, { id, attempts: 0, published_at: new Date().toISOString(), state: delay ? 'delayed' : 'ready', body: b.body, content_type: ct })
+  if (delay) r.q.delayed++
+  else r.q.ready++
+  const last = r.q.series.at(-1)
+  if (last) last.published++
+  return json(201, { id, deduplicated: false })
+})
+on('GET', QUEUES + '/:name/messages/:id', (m) => {
+  const r = findQueue(m, { write: true, data: true })
+  if (r instanceof Response) return r
+  const id = decodeURIComponent(m[5]!)
+  const x = r.q.messages.get(id) ?? r.q.dlq.find((d) => d.id === id)
+  return x ? json(200, msgView(x)) : err(404, 'not_found', 'message not found')
+})
+on('GET', QUEUES + '/:name/deliveries', (m, _b, url) => {
+  const r = findQueue(m, { data: true })
+  if (r instanceof Response) return r
+  return json(200, { items: r.q.deliveries.slice(0, Math.min(200, Number(url.searchParams.get('limit') ?? 50))), next: '' })
+})
+on('GET', QUEUES + '/:name/dlq', (m, _b, url) => {
+  const r = findQueue(m, { data: true })
+  if (r instanceof Response) return r
+  return json(200, pageOf(r.q.dlq.map(deadView), url))
+})
+on('POST', QUEUES + '/:name/dlq/replay', (m, b) => {
+  const r = findQueue(m, { write: true, data: true })
+  if (r instanceof Response) return r
+  const got = pick(r.q.dlq, b)
+  if (got instanceof Response) return got
+  const ids = new Set(got.map((x) => x.id))
+  r.q.dlq = r.q.dlq.filter((x) => !ids.has(x.id))
+  r.q.ready += got.length
+  return json(200, { replayed: got.length })
+})
+on('POST', QUEUES + '/:name/dlq/purge', (m, b) => {
+  const r = findQueue(m, { write: true, data: true })
+  if (r instanceof Response) return r
+  const got = pick(r.q.dlq, b)
+  if (got instanceof Response) return got
+  const ids = new Set(got.map((x) => x.id))
+  r.q.dlq = r.q.dlq.filter((x) => !ids.has(x.id))
+  return json(200, { purged: got.length })
+})
+
+function alarmView(envId: string, project: string, url?: URL) {
+  const a = F.alarmEnv(envId)
+  const ready = valkeyReady(project)
+  const pending = [...a.pending].sort((x, y) => x.scheduled_time.localeCompare(y.scheduled_time)).map(({ data: _d, ...x }) => x)
+  const page = ready && url ? pageOf(pending, url) : { items: ready ? pending.slice(0, 50) : [], next: '' }
+  return {
+    target: a.target ? { ...a.target, consumer_service_name: consumerName(a.target.consumer_service_id) } : null,
+    stats: ready ? { ready: 0, in_flight: 0, delayed: a.pending.length, dead: a.dead.length, delivered_1h: a.delivered_1h, failed_1h: a.failed_1h } : null,
+    ...page,
+  }
+}
+on('GET', ALARMS, (m, _b, url) => {
+  const c = qctx(m, 'alarms')
+  if (c instanceof Response) return c
+  return json(200, alarmView(c.envId, c.project, url))
+})
+on('PUT', ALARMS + '/target', (m, b) => {
+  const c = qctx(m, 'alarms', { write: true })
+  if (c instanceof Response) return c
+  if (!b?.consumer_service_id) return err(422, 'invalid', 'consumer_service_id is required', 'consumer_service_id')
+  if (!b?.path) return err(422, 'invalid', 'path is required', 'path')
+  const bad = checkQueueFields({ consumer_service_id: b.consumer_service_id, path: b.path, timeout_seconds: b.timeout_seconds }, c.project)
+  if (bad) return bad
+  F.alarmEnv(c.envId).target = { consumer_service_id: b.consumer_service_id, path: b.path, timeout_seconds: b.timeout_seconds ?? 30, updated_at: new Date().toISOString() }
+  return json(200, alarmView(c.envId, c.project))
+})
+on('DELETE', ALARMS + '/target', (m) => {
+  const c = qctx(m, 'alarms', { write: true })
+  if (c instanceof Response) return c
+  F.alarmEnv(c.envId).target = null
+  return json(204, undefined)
+})
+on('GET', ALARMS + '/deliveries', (m, _b, url) => {
+  const c = qctx(m, 'alarms', { data: true })
+  if (c instanceof Response) return c
+  return json(200, { items: F.alarmEnv(c.envId).deliveries.slice(0, Math.min(200, Number(url.searchParams.get('limit') ?? 50))), next: '' })
+})
+on('GET', ALARMS + '/dead', (m, _b, url) => {
+  const c = qctx(m, 'alarms', { data: true })
+  if (c instanceof Response) return c
+  return json(200, pageOf(F.alarmEnv(c.envId).dead.map(deadView), url))
+})
+on('GET', ALARMS + '/messages/:id', (m) => {
+  const c = qctx(m, 'alarms', { write: true, data: true })
+  if (c instanceof Response) return c
+  const a = F.alarmEnv(c.envId)
+  const id = decodeURIComponent(m[4]!)
+  const d = a.dead.find((x) => x.id === id)
+  if (d) return json(200, msgView(d))
+  const p = a.pending.find((x) => x.id === id)
+  if (p) return json(200, { id: p.id, key: p.key, scheduled_time: p.scheduled_time, attempts: 0, state: 'delayed', body: p.data, content_type: 'json' })
+  return err(404, 'not_found', 'alarm not found')
+})
+for (const op of ['replay', 'purge'] as const)
+  on('POST', ALARMS + `/dead/${op}`, (m, b) => {
+    const c = qctx(m, 'alarms', { write: true, data: true })
+    if (c instanceof Response) return c
+    const a = F.alarmEnv(c.envId)
+    const got = pick(a.dead, b)
+    if (got instanceof Response) return got
+    const ids = new Set(got.map((x) => x.id))
+    a.dead = a.dead.filter((x) => !ids.has(x.id))
+    if (op === 'replay') a.delivered_1h += got.length
+    return json(200, op === 'replay' ? { replayed: got.length } : { purged: got.length })
+  })
+on('DELETE', ALARMS + '/:key', (m) => {
+  const c = qctx(m, 'alarms', { write: true, data: true })
+  if (c instanceof Response) return c
+  const a = F.alarmEnv(c.envId)
+  const key = decodeURIComponent(m[4]!)
+  const i = a.pending.findIndex((x) => x.key === key)
+  if (i < 0) return err(404, 'not_found', 'no pending alarm with that key')
+  a.pending.splice(i, 1)
+  return json(204, undefined)
+})
+
 // ---------- cron ----------
 // ?cron=on → cron is on for prj_shop (its jobs are listed read-only while it is off).
 if (flag('cron', 'off') === 'on') F.capsOf('prj_shop').cron = true

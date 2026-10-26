@@ -1,0 +1,113 @@
+[
+  {
+    "name": "json body",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "t=1761470000,v1=d72ca30aa8d3a150d9f12977d8036f94677b104c95a45965f8c0b1f9e5845115",
+    "now": 1761470000,
+    "valid": true
+  },
+  {
+    "name": "binary body",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "AAEC//4K",
+    "header": "t=1761470000,v1=3a29eb2d191041ec4a9c270c4aa0c6c32e82bc7eb1d671c640c38d79878032be",
+    "now": 1761470010,
+    "valid": true
+  },
+  {
+    "name": "empty body",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "",
+    "header": "t=1761470000,v1=6a7f502da406069d9a5345b315674b5d1eb9048761a0bbe44566f3eb9f270673",
+    "now": 1761470000,
+    "valid": true
+  },
+  {
+    "name": "4:59 late",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "t=1761470000,v1=d72ca30aa8d3a150d9f12977d8036f94677b104c95a45965f8c0b1f9e5845115",
+    "now": 1761470299,
+    "valid": true
+  },
+  {
+    "name": "5:01 late",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "t=1761470000,v1=d72ca30aa8d3a150d9f12977d8036f94677b104c95a45965f8c0b1f9e5845115",
+    "now": 1761470301,
+    "valid": false,
+    "error": "expired"
+  },
+  {
+    "name": "from the future",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "t=1761470000,v1=d72ca30aa8d3a150d9f12977d8036f94677b104c95a45965f8c0b1f9e5845115",
+    "now": 1761469699,
+    "valid": false,
+    "error": "expired"
+  },
+  {
+    "name": "rotated: second v1 matches",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "t=1761470000,v1=4d5a7782c1566c1754a19d36030530e75809510a7be5149fce5c9217a66f6e55,v1=d72ca30aa8d3a150d9f12977d8036f94677b104c95a45965f8c0b1f9e5845115",
+    "now": 1761470000,
+    "valid": true
+  },
+  {
+    "name": "body changed",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDMsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "t=1761470000,v1=d72ca30aa8d3a150d9f12977d8036f94677b104c95a45965f8c0b1f9e5845115",
+    "now": 1761470000,
+    "valid": false,
+    "error": "mismatch"
+  },
+  {
+    "name": "other secret",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVmx",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "t=1761470000,v1=d72ca30aa8d3a150d9f12977d8036f94677b104c95a45965f8c0b1f9e5845115",
+    "now": 1761470000,
+    "valid": false,
+    "error": "mismatch"
+  },
+  {
+    "name": "no t",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "v1=d72ca30aa8d3a150d9f12977d8036f94677b104c95a45965f8c0b1f9e5845115",
+    "now": 1761470000,
+    "valid": false,
+    "error": "malformed"
+  },
+  {
+    "name": "no v1",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "t=1761470000",
+    "now": 1761470000,
+    "valid": false,
+    "error": "malformed"
+  },
+  {
+    "name": "empty header",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": "",
+    "now": 1761470000,
+    "valid": false,
+    "error": "missing"
+  },
+  {
+    "name": "spaces and unknown keys",
+    "secret": "bsk_dGVzdC1zaWduaW5nLXNlY3JldC0wMTIzNDU2Nzg5YWJjZGVm",
+    "body_base64": "eyJvcmRlciI6NDIsIm5vdGUiOiJow6lsbG8ifQ==",
+    "header": " t=1761470000 , v0=abc , v1=d72ca30aa8d3a150d9f12977d8036f94677b104c95a45965f8c0b1f9e5845115",
+    "now": 1761470000,
+    "valid": true
+  }
+]

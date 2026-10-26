@@ -364,6 +364,9 @@ func TestCrossTenant(t *testing.T) {
 	for k, v := range capabilityCrossTenant(t, db, a, b) { // capabilities and Valkey (capabilities_test.go)
 		cases[k] = v
 	}
+	for k, v := range queueCrossTenant(t, db, a, b) { // queue definitions (queues_test.go)
+		cases[k] = v
+	}
 	for k, v := range cronCrossTenant(t, db, a, b) { // cron (cron_test.go)
 		cases[k] = v
 	}

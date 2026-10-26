@@ -78,7 +78,7 @@ func mapError(err error) *Error {
 	var pst *paneldomain.ErrState
 	switch {
 	case errors.As(err, &ce):
-		return &Error{Status: ce.Status, Code: ce.Code, Message: ce.Message}
+		return &Error{Status: ce.Status, Code: ce.Code, Message: ce.Message, Field: ce.Field}
 	case errors.As(err, &cre):
 		return &Error{Status: cre.Status, Code: cre.Code, Message: cre.Message, Field: cre.Field}
 	case errors.As(err, &pin):

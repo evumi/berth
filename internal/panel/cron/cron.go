@@ -13,6 +13,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/panel/deploy"
+	"github.com/evumi/berth/internal/panel/envsecrets"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -20,7 +21,7 @@ import (
 const (
 	MaxJobsPerProject       = 20
 	DefaultConcurrent       = 3
-	SecretPurpose           = "platform-secret"
+	SecretPurpose           = envsecrets.Purpose
 	DefaultRunsListed       = 20
 	cancelGrace             = 10 * time.Second
 	sendMargin              = 2 * time.Minute

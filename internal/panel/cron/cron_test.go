@@ -17,6 +17,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/envsecrets"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -397,7 +398,7 @@ func TestHTTPJobIsSigned(t *testing.T) {
 		t.Fatalf("body: %s", inv.GetBody())
 	}
 	// verify the signature the way a receiver does, with the container's BERTH_SIGNING_SECRET
-	secret, err := w.m.secret(ctx, w.os, w.prod, store.SecretSigning)
+	secret, err := envsecrets.Get(ctx, w.m.Box, w.os, w.prod, store.SecretSigning)
 	must(t, err)
 	ts, v1, _ := strings.Cut(strings.TrimPrefix(h["Berth-Signature"], "t="), ",v1=")
 	mac := hmac.New(sha256.New, secret)

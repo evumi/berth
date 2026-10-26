@@ -950,6 +950,163 @@ export interface KvInput {
   ttl_seconds: number
 }
 
+// ---------- Queues and alarms (docs/API.md "Queues and alarms") ----------
+
+export type QueueMode = 'push' | 'pull'
+
+/**
+ * Live numbers from the project's Valkey; null while it is not ready. For alarms, `delayed` is
+ * the pending alarms and `dead` the failed ones.
+ */
+export interface QueueStats {
+  ready: number
+  in_flight: number
+  delayed: number
+  dead: number
+  delivered_1h: number
+  failed_1h: number
+}
+
+export interface Queue {
+  name: string
+  mode: QueueMode
+  /** Empty for pull queues. */
+  consumer_service_id?: string
+  consumer_service_name?: string
+  path?: string
+  max_batch_size: number
+  /** Seconds a partial batch waits for more messages. */
+  max_batch_timeout: number
+  /** Batches in flight at once. */
+  concurrency: number
+  max_attempts: number
+  timeout_seconds: number
+  retention_seconds: number
+  created_at: string
+  updated_at: string
+  stats: QueueStats | null
+}
+
+export interface QueuePoint {
+  /** RFC 3339, oldest first. */
+  minute: string
+  published: number
+  delivered: number
+  failed: number
+}
+
+export interface QueueDetail extends Queue {
+  /** 60 one-minute buckets; may be empty or null while the Valkey is not ready. */
+  series?: QueuePoint[] | null
+}
+
+export interface QueueInput {
+  name?: string
+  mode?: QueueMode
+  consumer_service_id?: string
+  path?: string
+  max_batch_size?: number
+  max_batch_timeout?: number
+  concurrency?: number
+  max_attempts?: number
+  timeout_seconds?: number
+  retention_seconds?: number
+}
+
+/** `json`: any JSON value; `text`: a string; `bytes`: a base64 string. */
+export type ContentType = 'json' | 'text' | 'bytes'
+
+export interface SendMessageInput {
+  body: unknown
+  content_type?: ContentType
+  delay_seconds?: number
+}
+
+export interface SendMessageResult {
+  id: string
+  deduplicated: boolean
+}
+
+export type MessageState = 'ready' | 'in_flight' | 'delayed' | 'dead'
+
+/** A queue message (GET .../queues/{q}/messages/{id}) or an alarm (GET .../alarms/messages/{id}). */
+export interface QueueMessage {
+  id: string
+  attempts: number
+  published_at?: string
+  state?: MessageState | string
+  body: unknown
+  content_type?: ContentType | string
+  last_status?: number
+  last_error?: string
+  reason?: string
+  dead_at?: string
+  /** Alarms only. */
+  key?: string
+  scheduled_time?: string
+}
+
+export type DeliveryResult = 'ok' | 'failed' | 'retry' | 'dead' | 'ack' | 'expired'
+
+export interface QueueDelivery {
+  message_id: string
+  attempt: number
+  source: 'queue' | 'alarm' | string
+  result: DeliveryResult
+  /** HTTP status; 0 when there was none (see `error`). */
+  status: number
+  duration_ms: number
+  error?: string
+  at: string
+  node_id?: string
+}
+
+export interface DeadLetter {
+  id: string
+  /** Failed alarms only. */
+  key?: string
+  attempts: number
+  /** max_attempts or expired. */
+  reason?: string
+  last_status?: number
+  last_error?: string
+  published_at?: string
+  dead_at: string
+  size: number
+}
+
+/** Replay or purge: some entries, or all of them. */
+export type DlqSelection = { ids: string[] } | { all: true }
+
+export interface AlarmTarget {
+  consumer_service_id: string
+  consumer_service_name?: string
+  path: string
+  timeout_seconds: number
+  updated_at?: string
+}
+
+export interface AlarmTargetInput {
+  consumer_service_id: string
+  path: string
+  timeout_seconds?: number
+}
+
+export interface PendingAlarm {
+  key: string
+  /** RFC 3339. */
+  scheduled_time: string
+  id: string
+}
+
+/** GET .../alarms: the target, the numbers and a page of pending alarms. */
+export interface AlarmsPage {
+  target: AlarmTarget | null
+  stats: QueueStats | null
+  items: PendingAlarm[]
+  next: string
+}
+
 // ---------- Cron (docs/API.md "Cron") ----------
 
 export type CronTargetKind = 'command' | 'http'

@@ -143,7 +143,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		Run(ctx context.Context, every time.Duration)
 	}
 	if cfgSrv == nil && deps.Runtime == nil && cfg.ConfigPort > 0 {
-		s, closeFn, err := newConfigServer(ctx, cfg, envProxies)
+		s, closeFn, err := newConfigServer(ctx, cfg, envProxies, ident.NodeID)
 		if err != nil {
 			return err
 		}
@@ -288,6 +288,10 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if cfgLoop != nil {
 		wg.Add(1)
 		go func() { defer wg.Done(); cfgLoop.Run(ctx, 30*time.Second) }()
+		if q, ok := cfgLoop.(interface{ RunQueues(context.Context) }); ok {
+			wg.Add(1)
+			go func() { defer wg.Done(); q.RunQueues(ctx) }() // queue and alarm deliveries
+		}
 	}
 
 	attempt := 0

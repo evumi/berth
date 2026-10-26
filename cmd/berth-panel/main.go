@@ -45,6 +45,7 @@ import (
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 	"github.com/evumi/berth/internal/panel/updates"
 	"github.com/evumi/berth/internal/panel/webui"
+	"github.com/evumi/berth/internal/queues"
 )
 
 var version = "dev"
@@ -73,6 +74,7 @@ type config struct {
 	update         updateFlags // self-update (update.go)
 	pprofAddr      string      // loopback pprof endpoint (off by default)
 	kvMemoryMB     int         // maxmemory of new project Valkeys (capabilities)
+	queuePerDay    int         // queue messages and alarms per environment and day (capabilities)
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -214,6 +216,7 @@ func main() {
 	flag.StringVar(&c.pprofAddr, "pprof", "", "serve Go pprof profiles on this loopback address, e.g. 127.0.0.1:6060 (empty: off)")
 	// ---- project capabilities (owner: integrator) ----
 	flag.IntVar(&c.kvMemoryMB, "kv-memory-mb", capabilities.DefaultMemoryMB, "maxmemory (MB) of each new project's Valkey (kv, queues, alarms); writes past it fail (noeviction)")
+	flag.IntVar(&c.queuePerDay, "queue-messages-per-day", queues.DefaultMessagesPerDay, "queue messages and alarms each environment may send per UTC day (0: no limit)")
 	// ---- end project capabilities ----
 	c.gh.register()
 	c.p2.register()
@@ -416,7 +419,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cfgSvc := &projconfig.Service{Store: db, Box: box, Pusher: cfgSync, Log: log.With("component", "config")}
 	// ---- end project config ----
 	// ---- project capabilities and Valkey (ARCHITECTURE "Project capabilities and Valkey") ----
-	capMgr := &capabilities.Manager{Store: db, Box: box, Agents: reg, Push: cfgSync, MemoryMB: c.kvMemoryMB, Log: log.With("component", "capabilities")}
+	capMgr := &capabilities.Manager{Store: db, Box: box, Agents: reg, Push: cfgSync, MemoryMB: c.kvMemoryMB, MessagesPerDay: perDay(c.queuePerDay),
+		Log: log.With("component", "capabilities")}
+	cfgSync.Queues = capMgr // queues and alarms ride on the config push
 	cfgSync.KV = capMgr
 	hooks := data.deployHooks()
 	if prev := hooks.Finished; prev != nil {
@@ -560,7 +565,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		DefaultIdleHours: c.gh.previewIdleHours, DefaultMaxPreviews: c.gh.maxPreviews,
 		Log: log.With("component", "previews"),
 	}, previews.Deps{Store: db, Deploys: orch, Stopper: orch, Routes: orch, Certs: certReq, Secrets: box,
-		Notifier: feedback, Heartbeats: reg, Quota: previewQuota(c.gh.maxPreviews), Branches: gitTokens, Config: cfgSvc})
+		Notifier: feedback, Heartbeats: reg, Quota: previewQuota(c.gh.maxPreviews), Branches: gitTokens, Config: previewHooks{cfgSvc, capMgr}})
 	webhook := &github.Webhook{App: ghApp, Store: db, Handler: prev, Log: log.With("component", "github")}
 
 	mux := http.NewServeMux()
@@ -595,6 +600,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelURL:              pu,
 		PanelDomain:           pd,
 		Capabilities:          capMgr,
+		Queues:                capMgr,
 		Cron:                  cronMgr,
 	}))
 	mux.Handle(gate.AuthorizePath, previewGate)

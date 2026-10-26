@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/invoke"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/configdoc"
 )
@@ -54,6 +55,13 @@ type Config struct {
 	KVPort int
 	// KVDial connects the proxy and /v1/kv to a Valkey backend (tests). Default: TCP, 5 s.
 	KVDial func(ctx context.Context, addr string) (net.Conn, error)
+	// NodeID names this node in delivery records.
+	NodeID string
+	// Backends lists the running instances (backend addresses) of a service in an environment
+	// on this node: queue and alarm deliveries go to them. nil: no push deliveries.
+	Backends func(ctx context.Context, envID, serviceID string) ([]string, error)
+	// Invoke makes the delivery requests (tests); nil: invoke.New().
+	Invoke *invoke.Client
 }
 
 type tokenHash struct {
@@ -67,6 +75,7 @@ type entry struct {
 	tokens  []tokenHash
 	changed chan struct{}
 	kv      *kvEntry // nil: kv is not enabled for the project
+	q       *qEntry  // nil: neither queues nor alarms is enabled for the project
 }
 
 type listener struct {
@@ -89,6 +98,12 @@ type Server struct {
 
 	kvListeners map[string]net.Listener          // gateway address -> KV proxy listener
 	kvConns     map[string]map[net.Conn]struct{} // env id -> open proxied client connections
+
+	vpool      pool          // Valkey connections of /v1/queues, /v1/alarms and the dispatcher
+	wakeCh     chan struct{} // a message was sent on this node
+	disp       dispatcher
+	invokeOnce sync.Once
+	defInvoke  *invoke.Client
 }
 
 // New builds a server; call Reconcile to start listening.
@@ -103,7 +118,9 @@ func New(cfg Config) *Server {
 		cfg.Limiter = &configdoc.Limiter{}
 	}
 	s := &Server{cfg: cfg, envs: map[string]*entry{}, byNet: map[string]string{}, listeners: map[string]*listener{},
-		netGWs: map[string][]string{}, failed: map[string]string{}, kvListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{}}
+		netGWs: map[string][]string{}, failed: map[string]string{}, kvListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
+		wakeCh: make(chan struct{}, 1)}
+	s.vpool.dial = s.dialValkey
 	s.http = &http.Server{
 		Handler:           s.mux(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -121,6 +138,8 @@ func (s *Server) mux() http.Handler {
 	m.Handle("/v1/config", h)
 	m.Handle("/v1/config/", h)
 	m.Handle("/v1/kv/", http.HandlerFunc(s.serveKV))
+	m.Handle("/v1/queues/", http.HandlerFunc(s.serveQueues))
+	m.Handle("/v1/alarms/", http.HandlerFunc(s.serveAlarms))
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	return m
 }
@@ -138,7 +157,7 @@ func (s *Server) Status() *agentpb.ConfigStatus {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	st := &agentpb.ConfigStatus{Running: true, Port: int32(s.cfg.Port)}
+	st := &agentpb.ConfigStatus{Running: true, Port: int32(s.cfg.Port), Queues: s.cfg.Backends != nil}
 	if s.cfg.KVPort > 0 {
 		st.KvPort = int32(s.cfg.KVPort)
 	}
@@ -178,7 +197,10 @@ func validate(e *agentpb.EnvConfig) error {
 			return fmt.Errorf("config: environment %s: bad token hash", e.GetEnvId())
 		}
 	}
-	return validateKV(e)
+	if err := validateKV(e); err != nil {
+		return err
+	}
+	return validateQueues(e)
 }
 
 // Apply updates the cache (agentpb.SetConfig). The whole message is refused if any entry is
@@ -227,6 +249,7 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 			ne.tokens = append(ne.tokens, th)
 		}
 		ne.kv = newKVEntry(u.GetKv())
+		ne.q = newQEntry(u)
 		old := s.envs[u.GetEnvId()]
 		if old != nil && !old.kv.same(ne.kv) {
 			s.closeKVConnsLocked(u.GetEnvId()) // a new backend or user, or kv turned off
@@ -247,7 +270,15 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 			nets = append(nets, ne.network)
 		}
 	}
+	pooled := map[string]bool{}
+	for _, e := range s.envs {
+		if e.q != nil {
+			pooled[e.q.backend+"|"+e.q.user] = true
+		}
+	}
 	s.mu.Unlock()
+	s.vpool.drop(func(k string) bool { return pooled[k] })
+	s.wake() // new or changed queues are polled at once
 	// Environments whose network exists here but has no listener yet (an agent restart before
 	// the reconcile) get one now.
 	for _, n := range nets {

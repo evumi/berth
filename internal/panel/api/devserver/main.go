@@ -42,8 +42,8 @@ import (
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/backups"
 	"github.com/evumi/berth/internal/panel/capabilities"
-	"github.com/evumi/berth/internal/panel/cron"
 	projconfig "github.com/evumi/berth/internal/panel/config"
+	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/ids"
@@ -125,6 +125,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// No agents: switches, the Valkey record and queue definitions work; a Valkey stays
+	// "provisioning", so message routes answer 503.
+	capMgr := &capabilities.Manager{Store: db, Box: box, Log: log.With("component", "capabilities")}
 	mux := http.NewServeMux()
 	var ghDeps func(*api.Deps)
 	if *fakeGitHub || *githubURL != "" {
@@ -142,8 +145,8 @@ func run() error {
 		// no agents: terminals answer "node offline", except an echo shell on one fixture node
 		Terminals: terms,
 		PanelURL:  pu, PanelDomain: pd,
-		// No agents: switches and the Valkey record work; a Valkey stays "provisioning".
-		Capabilities: &capabilities.Manager{Store: db, Box: box, Log: log.With("component", "capabilities")},
+		Capabilities: capMgr,
+		Queues:       capMgr,
 		// No agents and no orchestrator: jobs are defined and listed, none runs (no deployment).
 		Cron: &cron.Manager{Store: db, Box: box, Log: log.With("component", "cron")},
 	}
