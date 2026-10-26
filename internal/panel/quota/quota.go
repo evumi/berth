@@ -3,8 +3,8 @@
 // the number of preview environments. Every path that adds or grows services (service
 // create/update, compose and template import, database create, deployment creation) calls it.
 //
-// Defaults (an org field of 0 falls back to Config.Defaults, then to these):
-// 50 services, 32 GiB memory, 32 CPUs (32000 millicores), 10 active previews.
+// An org field of 0 inherits Defaults, then the online worker capacity for resources.
+// Counts default to 50 services and 10 non-deleted previews.
 package quota
 
 import (
@@ -26,14 +26,19 @@ type Error struct{ Msg string }
 func (e *Error) Error() string { return e.Msg }
 func (e *Error) Unwrap() error { return core.ErrQuotaExceeded }
 
-// Checker evaluates quotas. The zero value uses Builtin.
+// Checker evaluates quotas. The zero value uses Builtin for standalone callers; the panel
+// supplies Capacity so resource defaults follow its eligible workers.
 type Checker struct {
 	// Defaults override Builtin for org fields that are zero; zero fields here fall back to
 	// Builtin.
 	Defaults core.Org
+	// Capacity returns the cluster's resource planning budget, including a legitimate zero
+	// when no worker is available. Explicit org and panel values always take precedence.
+	Capacity func(context.Context) (core.Org, error)
 }
 
-// Limits returns the effective limits for an org.
+// Limits resolves explicit limits and static defaults. Dynamic callers use Resolve or
+// LimitsFor with a capacity snapshot so display and enforcement share the same policy.
 func (c Checker) Limits(o *core.Org) core.Org {
 	pick := func(org, dep, def int) int {
 		if org > 0 {
@@ -53,11 +58,47 @@ func (c Checker) Limits(o *core.Org) core.Org {
 	}
 }
 
+// LimitsFor resolves limits using one capacity observation. Zero capacity never falls back
+// to Builtin: otherwise an offline cluster would appear to gain 32 CPUs and 32 GiB.
+func (c Checker) LimitsFor(o *core.Org, capacity core.Org) core.Org {
+	q := c.Limits(o)
+	if o.MaxMemoryMB <= 0 && c.Defaults.MaxMemoryMB <= 0 {
+		q.MaxMemoryMB = max(0, capacity.MaxMemoryMB)
+	}
+	if o.MaxCPUMilli <= 0 && c.Defaults.MaxCPUMilli <= 0 {
+		q.MaxCPUMilli = max(0, capacity.MaxCPUMilli)
+	}
+	return q
+}
+
+// Resolve obtains the same effective limits enforced by service and deployment checks.
+func (c Checker) Resolve(ctx context.Context, o *core.Org) (core.Org, error) {
+	if c.Capacity == nil || ((o.MaxMemoryMB > 0 || c.Defaults.MaxMemoryMB > 0) && (o.MaxCPUMilli > 0 || c.Defaults.MaxCPUMilli > 0)) {
+		return c.Limits(o), nil
+	}
+	capacity, err := c.Capacity(ctx)
+	if err != nil {
+		return core.Org{}, fmt.Errorf("resolve quota capacity: %w", err)
+	}
+	return c.LimitsFor(o, capacity), nil
+}
+
 // Usage is an org's configured footprint.
 type Usage struct {
-	Services int
-	MemoryMB int
-	CPUMilli int
+	Services int `json:"services"`
+	MemoryMB int `json:"memory_mb"`
+	CPUMilli int `json:"cpu_milli"`
+	Previews int `json:"previews"`
+}
+
+// ReadUsage is the configured org footprint shown by the API, using the enforcement rules.
+func ReadUsage(ctx context.Context, os store.OrgStore) (Usage, error) {
+	u, err := usage(ctx, os, nil)
+	if err != nil {
+		return Usage{}, err
+	}
+	u.Previews, err = previewCount(ctx, os)
+	return u, err
 }
 
 func footprint(s *core.Service) (mem, cpu int) {
@@ -81,7 +122,9 @@ func usage(ctx context.Context, os store.OrgStore, skip map[string]bool) (Usage,
 			return u, err
 		}
 		for i := range svcs {
-			if skip[svcs[i].ID] {
+			// Background preview checks use the raw store, whereas API callers use a
+			// filtered store. Platform services must not change the tenant quota in either.
+			if svcs[i].Platform != "" || skip[svcs[i].ID] {
 				continue
 			}
 			m, c := footprint(&svcs[i])
@@ -101,7 +144,10 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 	if err != nil {
 		return err
 	}
-	q := c.Limits(o)
+	q, err := c.Resolve(ctx, o)
+	if err != nil {
+		return err
+	}
 	skip := map[string]bool{}
 	for _, s := range svcs {
 		if s.ID != "" {
@@ -185,7 +231,10 @@ func (c Checker) CheckDeployment(ctx context.Context, os store.OrgStore, svc *co
 	if err != nil {
 		return err
 	}
-	q := c.Limits(o)
+	q, err := c.Resolve(ctx, o)
+	if err != nil {
+		return err
+	}
 	u, err := usage(ctx, os, nil)
 	if err != nil {
 		return err
@@ -209,15 +258,26 @@ func (c Checker) CheckPreview(ctx context.Context, os store.OrgStore) error {
 		return err
 	}
 	q := c.Limits(o)
-	projects, err := os.Projects(ctx)
+	n, err := previewCount(ctx, os)
 	if err != nil {
 		return err
+	}
+	if n+1 > q.MaxPreviews {
+		return &Error{fmt.Sprintf("the org has reached its limit of %d preview environments", q.MaxPreviews)}
+	}
+	return nil
+}
+
+func previewCount(ctx context.Context, os store.OrgStore) (int, error) {
+	projects, err := os.Projects(ctx)
+	if err != nil {
+		return 0, err
 	}
 	n := 0
 	for _, p := range projects {
 		envs, err := os.Environments(ctx, p.ID)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		for _, e := range envs {
 			if e.Kind == core.EnvPreview && e.Status != core.EnvDeleted {
@@ -225,8 +285,5 @@ func (c Checker) CheckPreview(ctx context.Context, os store.OrgStore) error {
 			}
 		}
 	}
-	if n+1 > q.MaxPreviews {
-		return &Error{fmt.Sprintf("the org has reached its limit of %d preview environments", q.MaxPreviews)}
-	}
-	return nil
+	return n, nil
 }

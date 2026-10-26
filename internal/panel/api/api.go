@@ -24,6 +24,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/capacity"
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
@@ -68,9 +69,11 @@ type Deps struct {
 	Secure bool
 	Clock  func() time.Time
 	Logger *slog.Logger
-	// DefaultQuotas apply where an org's quota field is zero; zero fields here fall back to
-	// the built-in defaults (quota.Builtin).
+	// DefaultQuotas apply where an org's quota field is zero. Unset resource defaults use
+	// online schedulable worker capacity; service and preview counts use quota.Builtin.
 	DefaultQuotas core.Org
+	// Capacity shares the scheduler's eligibility policy. Nil uses store-online workers.
+	Capacity Capacity
 	// TrustedProxies are peers whose X-Forwarded-For names the client (login rate limiting),
 	// as returned by auth.ParseTrustedProxies (which always keeps loopback unless "none").
 	// Nil: loopback only (Traefik on the same host); empty and non-nil: no proxy is trusted.
@@ -149,11 +152,15 @@ func New(d Deps) http.Handler {
 }
 
 func newServer(d Deps) *server {
-	if d.Store != nil {
-		d.Store = userStore{d.Store} // platform-managed services are not the API's (platform.go)
-	}
 	if d.Clock == nil {
 		d.Clock = time.Now
+	}
+	if d.Capacity == nil && d.Store != nil {
+		// Capacity includes platform services, before userStore hides them from tenant APIs.
+		d.Capacity = &capacity.Service{Store: d.Store, Clock: d.Clock}
+	}
+	if d.Store != nil {
+		d.Store = userStore{d.Store} // platform-managed services are not the API's (platform.go)
 	}
 	if d.Logger == nil {
 		d.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -219,6 +226,7 @@ func (s *server) routes() http.Handler {
 			r.Route("/nodes", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.listNodes)
+				r.Get("/resources", s.nodeResources)
 				r.Post("/join-tokens", s.createJoinToken)
 				r.Patch("/{node}", s.patchNode)
 				r.Delete("/{node}", s.deleteNode)
@@ -246,6 +254,7 @@ func (s *server) routes() http.Handler {
 			r.Route("/orgs/{org}", func(r chi.Router) {
 				r.Use(m.RequireMember(func(r *http.Request) string { return chi.URLParam(r, "org") }))
 				r.Get("/", s.getOrg)
+				r.Get("/quota", s.orgQuota)
 				r.With(owner).Patch("/", s.patchOrg)
 				r.Get("/members", s.listMembers)
 				r.With(owner).Post("/members", s.addMember)

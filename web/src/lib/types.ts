@@ -22,6 +22,58 @@ export interface Org {
   terminal_for_members: boolean
 }
 
+export type QuotaLimits = Pick<Org, 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews'>
+
+export interface ResourceAmounts {
+  cpu_milli: number
+  memory_mb: number
+}
+
+export interface NullableResources {
+  cpu_milli: number | null
+  memory_mb: number | null
+}
+
+export interface ClusterCapacity {
+  hardware: ResourceAmounts
+  reserved: ResourceAmounts
+  allocatable: ResourceAmounts
+  eligible_nodes: number
+  unknown_nodes: number
+  reserve_percent: number
+}
+
+export interface OrgQuota {
+  limits: QuotaLimits
+  defaults: QuotaLimits
+  usage: ResourceAmounts & { services: number; previews: number }
+  capacity: ClusterCapacity & { at: string }
+}
+
+export interface NodeResources {
+  id: string
+  name: string
+  status: NodeStatus
+  worker: boolean
+  ingress: boolean
+  schedulable: boolean
+  reason: '' | 'offline' | 'pending' | 'not_worker' | 'excluded' | 'unknown_capacity'
+  hardware: NullableResources
+  reserved: NullableResources
+  allocatable: NullableResources
+  allocated: NullableResources
+  available: NullableResources
+  last_seen: string | null
+  capacity_reported_at: string | null
+}
+
+export interface NodeResourceList {
+  at: string
+  summary: ClusterCapacity & { allocated: NullableResources; available: NullableResources }
+  items: NodeResources[]
+  next: string
+}
+
 export interface OrgMembership {
   org: Org
   role: Role
@@ -378,6 +430,7 @@ export interface BerthNode {
   memory_mb: number
   /** Sentences for the operator (relayed mesh, isolation not enforced, no gVisor); always an array. */
   warnings?: string[]
+  capacity_reported_at?: string
   last_seen: string
   created_at: string
 }

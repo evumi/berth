@@ -1,0 +1,93 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capacity"
+	quotapkg "github.com/evumi/berth/internal/panel/quota"
+)
+
+// Capacity reports the same eligible worker inventory used for resource defaults.
+type Capacity interface {
+	Inventory(context.Context) (capacity.Snapshot, error)
+	Snapshot(context.Context) (capacity.Snapshot, error)
+	Defaults(context.Context) (core.Org, error)
+}
+
+type quotaLimits struct {
+	MaxServices int `json:"max_services"`
+	MaxMemoryMB int `json:"max_memory_mb"`
+	MaxCPUMilli int `json:"max_cpu_milli"`
+	MaxPreviews int `json:"max_previews"`
+}
+
+func limitsView(o core.Org) quotaLimits {
+	return quotaLimits{o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews}
+}
+
+// Only hardware and the planning budget cross the tenant boundary. Other orgs' allocations
+// and node identities remain in the admin-only resource endpoint.
+type orgCapacity struct {
+	At             time.Time          `json:"at"`
+	Hardware       capacity.Resources `json:"hardware"`
+	Reserved       capacity.Resources `json:"reserved"`
+	Allocatable    capacity.Resources `json:"allocatable"`
+	EligibleNodes  int                `json:"eligible_nodes"`
+	UnknownNodes   int                `json:"unknown_nodes"`
+	ReservePercent int                `json:"reserve_percent"`
+}
+
+type quotaView struct {
+	Limits   quotaLimits    `json:"limits"`
+	Defaults quotaLimits    `json:"defaults"`
+	Usage    quotapkg.Usage `json:"usage"`
+	Capacity orgCapacity    `json:"capacity"`
+}
+
+func (s *server) orgQuota(w http.ResponseWriter, r *http.Request) {
+	os := s.org(r)
+	o, err := os.Get(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	snapshot, err := s.d.Capacity.Inventory(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	u, err := quotapkg.ReadUsage(r.Context(), os)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// Resolve both values from one inventory so they cannot describe different node states.
+	q := s.quotaChecker()
+	c := snapshot.Summary
+	defaults := core.Org{MaxMemoryMB: c.Allocatable.MemoryMB, MaxCPUMilli: c.Allocatable.CPUMilli}
+	writeJSON(w, http.StatusOK, quotaView{
+		Limits: limitsView(q.LimitsFor(o, defaults)), Defaults: limitsView(q.LimitsFor(&core.Org{}, defaults)), Usage: u,
+		Capacity: orgCapacity{At: snapshot.At, Hardware: c.Hardware, Reserved: c.Reserved, Allocatable: c.Allocatable,
+			EligibleNodes: c.EligibleNodes, UnknownNodes: c.UnknownNodes, ReservePercent: c.ReservePercent},
+	})
+}
+
+func (s *server) nodeResources(w http.ResponseWriter, r *http.Request) {
+	snapshot, err := s.d.Capacity.Snapshot(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if snapshot.Nodes == nil {
+		snapshot.Nodes = []capacity.Node{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		At      time.Time        `json:"at"`
+		Summary capacity.Summary `json:"summary"`
+		Items   []capacity.Node  `json:"items"`
+		Next    string           `json:"next"`
+	}{At: snapshot.At, Summary: snapshot.Summary, Items: snapshot.Nodes})
+}

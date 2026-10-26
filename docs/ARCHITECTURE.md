@@ -610,6 +610,24 @@ Packages: `internal/panel/mesh` (Headscale client, join flow, ACL policy),
 `meshnode.go`. Everything is optional; with no Headscale and no registry configured the panel
 behaves exactly as in P0 (nodes publish on their `--backend-ip`, LAN mode).
 
+**Resource capacity and team quotas**: `internal/panel/capacity` shares the scheduler's worker
+eligibility (online, connected, not excluded for removal or mesh readiness). The panel wires
+the same service into the API and preview quota checker. CPU/memory defaults are reported
+eligible worker capacity minus a per-node 10% planning reserve, rounded up; explicit platform
+and org limits take precedence and are never rewritten by node changes. The reserve is not
+a hard placement constraint. No eligible known capacity means zero inherited resource quota.
+The API returns the resolved limits and the org's configured footprint, so the web client
+does not duplicate quota defaults. Service/preview count defaults remain policy limits.
+
+Node resource details are platform-admin-only; org members see aggregate hardware and the
+planning budget without other tenants' allocations. Admin allocations sum current configured
+per-instance limits for starting/healthy/draining instances, including rollout overlap and
+previews, not real-time usage. Available means remaining estimated planning capacity. An
+offline, pending, non-worker, excluded, or unreported node contributes no available capacity;
+its last known hardware and report time stay visible. Unknown values are null. Hello updates
+`capacity_reported_at`; heartbeats update `last_seen` without making the hardware report appear
+fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
+
 - **Install**: `GET /install.sh` is a POSIX sh script. Only the panel's own configuration is
   baked in (panel URL, pinned Traefik image, registry address, whether a mesh is required,
   whether http is allowed, and the SHA-256 of each agent binary, computed when the script is

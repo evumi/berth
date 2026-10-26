@@ -48,6 +48,8 @@ import type {
   Me,
   Member,
   Org,
+  OrgQuota,
+  NodeResourceList,
   Project,
   ProjectProtection,
   ProjectToolbar,
@@ -281,6 +283,7 @@ export const api = {
 
   // Org
   org: (org: string) => request<Org>(o(org)),
+  quota: (org: string) => request<OrgQuota>(`${o(org)}/quota`),
   updateOrg: (
     org: string,
     body: Partial<Pick<Org, 'name' | 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'terminal_for_members'>>,
@@ -493,6 +496,7 @@ export const api = {
 
   // Nodes (platform admin)
   nodes: () => list<BerthNode>('/nodes'),
+  nodeResources: () => request<NodeResourceList>('/nodes/resources'),
   createJoinToken: (ingress: boolean) =>
     request<JoinTokenResult>('/nodes/join-tokens', { method: 'POST', body: { ingress } }),
   deleteNode: (node: string) => request<void>(`/nodes/${id(node)}`, { method: 'DELETE' }),

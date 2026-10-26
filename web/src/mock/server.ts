@@ -1,6 +1,7 @@
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
+import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
 import type { Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
 import { nextRuns, parseSchedule } from '@/lib/cron'
@@ -30,6 +31,8 @@ const logsDown = flag('logs', 'up') === 'down'
 const enrollOff = flag('enroll', 'on') === 'off'
 // ?quota=full → deploys answer 429 like an org over its memory limit
 const quotaFull = flag('quota', 'ok') === 'full'
+const capacityScenario = flag('capacity', 'default')
+seedCapacityScenario(capacityScenario)
 // ?admin=0 → the signed-in user is not a platform admin
 const platformAdmin = flag('admin', '1') !== '0'
 // ?role=member|viewer → the signed-in user has that role in org_harbor (default owner)
@@ -114,6 +117,10 @@ on('POST', '/orgs', (_m, b) => {
 on('GET', '/orgs/:org', (m) => {
   const o = F.orgs.find((x) => x.id === m[1])
   return o ? json(200, o) : err(404, 'not_found', 'org not found')
+})
+on('GET', '/orgs/:org/quota', (m) => {
+  const o = F.orgs.find((x) => x.id === m[1])
+  return o ? json(200, mockOrgQuota(o, capacityScenario)) : err(404, 'not_found', 'org not found')
 })
 on('PATCH', '/orgs/:org', (m, b) => {
   const o = F.orgs.find((x) => x.id === m[1])
@@ -1580,7 +1587,8 @@ on('GET', '/orgs/:org/services/:s/metrics', (m, _b, url) => {
 })
 
 // ---------- nodes ----------
-on('GET', '/nodes', () => list(F.nodes))
+on('GET', '/nodes', () => platformAdmin ? list(F.nodes) : err(403, 'forbidden', 'platform admin required'))
+on('GET', '/nodes/resources', () => platformAdmin ? json(200, mockNodeResources()) : err(403, 'forbidden', 'platform admin required'))
 on('POST', '/nodes/join-tokens', (_m, b) => {
   if (enrollOff) return err(503, 'unavailable', 'node enrollment is not configured')
   const token = 'bjt_' + Array.from({ length: 32 }, () => 'abcdefghjkmnpqrstuvwxyz23456789'[Math.floor(Math.random() * 31)]).join('')

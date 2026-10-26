@@ -362,8 +362,13 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	n.Runsc = hello.GetRunsc()
 	n.BackendIP = hello.GetBackendIp()
 	n.PublicIP = hello.GetPublicIp()
-	n.CPUMilli = int(hello.GetCpuMilli())
-	n.MemoryMB = int(hello.GetMemoryMb())
+	// Keep the last successful hardware report if Docker info is temporarily unavailable.
+	// Heartbeats update LastSeen, never this hardware timestamp.
+	if hello.GetCpuMilli() > 0 && hello.GetMemoryMb() > 0 {
+		n.CPUMilli = int(hello.GetCpuMilli())
+		n.MemoryMB = int(hello.GetMemoryMb())
+		n.CapacityReportedAt = now
+	}
 	n.MeshRelayed = hello.GetMeshRelayed()
 	n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts = hello.GetExternalAllowlist(), hello.GetExternalAllowlistError(), int(hello.GetExternalPorts())
 	n.EdgeProxy, n.EdgePort = hello.GetEdge().GetRunning(), int(hello.GetEdge().GetPort())

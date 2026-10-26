@@ -26,6 +26,7 @@ import (
 	"github.com/evumi/berth/internal/panel/api"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
+	"github.com/evumi/berth/internal/panel/capacity"
 	"github.com/evumi/berth/internal/panel/certs"
 	projconfig "github.com/evumi/berth/internal/panel/config"
 	"github.com/evumi/berth/internal/panel/cron"
@@ -390,6 +391,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	sched := scheduler.New(db.System(), reg)
 	// P1: nodes not in the mesh yet get no work (their ports would not be reachable).
 	sched.SetExclude(func(id string) bool { return srv.Excluded(id) || !mn.mesh.Ready(id) })
+	resources := &capacity.Service{Store: db, Scheduler: sched}
 	// ---- east-west + multi-ingress routing (owner: orchestrator; eastwest.go) ----
 	passthrough, err := c.edge.passthrough(c.multi.headscaleURL)
 	if err != nil {
@@ -557,6 +559,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	subscribePanelURL(ctx, pu, orch, certReq, log)
 
+	previewLimits := previewQuota(c.gh.maxPreviews)
+	previewLimits.Capacity = resources.Defaults
 	prev := previews.New(previews.Config{
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
 		ProductionHostname: func(svc, env, org string) string {
@@ -565,7 +569,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		DefaultIdleHours: c.gh.previewIdleHours, DefaultMaxPreviews: c.gh.maxPreviews,
 		Log: log.With("component", "previews"),
 	}, previews.Deps{Store: db, Deploys: orch, Stopper: orch, Routes: orch, Certs: certReq, Secrets: box,
-		Notifier: feedback, Heartbeats: reg, Quota: previewQuota(c.gh.maxPreviews), Branches: gitTokens, Config: previewHooks{cfgSvc, capMgr}})
+		Notifier: feedback, Heartbeats: reg, Quota: previewLimits, Branches: gitTokens, Config: previewHooks{cfgSvc, capMgr}})
 	webhook := &github.Webhook{App: ghApp, Store: db, Handler: prev, Log: log.With("component", "github")}
 
 	mux := http.NewServeMux()
@@ -575,6 +579,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	mux.Handle("/api/", api.New(api.Deps{
 		Store: db, Secrets: box,
+		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		Deploys: orch, Logs: orch, Nodes: srv, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),

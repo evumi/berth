@@ -9,7 +9,11 @@ import (
 )
 
 func (s *server) quotaChecker() quotapkg.Checker {
-	return quotapkg.Checker{Defaults: s.d.DefaultQuotas}
+	c := quotapkg.Checker{Defaults: s.d.DefaultQuotas}
+	if s.d.Capacity != nil {
+		c.Capacity = s.d.Capacity.Defaults
+	}
+	return c
 }
 
 // lockQuota serializes an org's quota check with the insert it guards (service create,

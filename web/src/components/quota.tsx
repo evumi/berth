@@ -1,46 +1,17 @@
-import { useQueries, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { q } from '@/lib/queries'
-import type { Org } from '@/lib/types'
-import { cn, fmtCpu, fmtMem } from '@/lib/utils'
+import type { Org, QuotaLimits } from '@/lib/types'
+import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
-import { Skeleton } from './ui/feedback'
-
-// Built-in limits of internal/panel/quota (an org field of 0 means "platform default"; a panel
-// may override these with its own defaults, which the API does not expose yet).
-export const BUILTIN_QUOTA = { max_services: 50, max_memory_mb: 32768, max_cpu_milli: 32000, max_previews: 10 }
-
-/**
- * The org's configured footprint, summed the same way the API checks it: every service counts
- * replicas × per-instance limits; previews count when awake (not sleeping, not deleted).
- */
-export function useQuotaUsage(org: string) {
-  const projects = useQuery(q.projects(org))
-  const ids = projects.data?.items.map((p) => p.id) ?? []
-  const services = useQueries({ queries: ids.map((p) => q.services(org, p)) })
-  const envs = useQueries({ queries: ids.map((p) => q.environments(org, p)) })
-  const ready = projects.isSuccess && services.every((s) => s.isSuccess) && envs.every((e) => e.isSuccess)
-  let count = 0
-  let mem = 0
-  let cpu = 0
-  for (const s of services) {
-    for (const svc of s.data?.items ?? []) {
-      const r = Math.max(1, svc.replicas)
-      count++
-      mem += r * svc.resources.memory_mb
-      cpu += r * svc.resources.cpu_milli
-    }
-  }
-  const previews = envs.reduce(
-    (n, e) => n + (e.data?.items.filter((x) => x.kind === 'preview' && (x.status === 'active' || x.status === 'pending_approval')).length ?? 0),
-    0,
-  )
-  return { ready, services: count, memory_mb: mem, cpu_milli: cpu, previews }
-}
+import { ErrorState } from './common'
+import { SettingsCapacity, resourceCPU, resourceMemory } from './resources'
+import { Callout, Skeleton } from './ui/feedback'
 
 function Meter({ label, used, limit, fmt, isDefault }: { label: string; used: number; limit: number; fmt: (n: number) => string; isDefault: boolean }) {
   const t = useT()
-  const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0
-  const tone = pct >= 90 ? 'bg-danger' : pct >= 75 ? 'bg-warning' : 'bg-primary'
+  const over = used > limit
+  const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : used > 0 ? 100 : 0
+  const tone = over || pct >= 90 ? 'bg-danger' : pct >= 75 ? 'bg-warning' : 'bg-primary'
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
@@ -52,44 +23,48 @@ function Meter({ label, used, limit, fmt, isDefault }: { label: string; used: nu
       </div>
       <div
         className="h-1.5 overflow-hidden rounded-full bg-fill"
-        role="meter"
+        role={limit > 0 ? 'meter' : undefined}
         aria-label={label}
-        aria-valuemin={0}
-        aria-valuemax={limit}
-        aria-valuenow={used}
+        aria-valuemin={limit > 0 ? 0 : undefined}
+        aria-valuemax={limit > 0 ? limit : undefined}
+        aria-valuenow={limit > 0 ? Math.min(used, limit) : undefined}
+        aria-valuetext={t.quota.of(fmt(used), fmt(limit))}
       >
         <div className={cn('h-full rounded-full transition-[width] duration-500', tone)} style={{ width: `${pct}%` }} />
       </div>
+      {over && <p className="font-desc text-xs text-danger-fg">{t.resources.overQuota} {t.resources.exceededBy(label, fmt(used - limit))}</p>}
     </div>
   )
 }
 
 export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
   const t = useT()
-  const u = useQuotaUsage(org)
-  const eff = (k: keyof typeof BUILTIN_QUOTA) => ({ limit: limits[k] > 0 ? limits[k] : BUILTIN_QUOTA[k], isDefault: !(limits[k] > 0) })
-  if (!u.ready) {
-    return (
-      <div className="grid gap-5 sm:grid-cols-2">
-        {[0, 1, 2, 3].map((i) => (
-          <div key={i} className="flex flex-col gap-2">
-            <Skeleton className="h-4 w-32" />
-            <Skeleton className="h-1.5 w-full" />
-          </div>
-        ))}
-      </div>
-    )
+  const query = useQuery(q.quota(org))
+  if (query.isError) return <ErrorState error={query.error} onRetry={() => query.refetch()} />
+  if (!query.data) {
+    return <div className="grid gap-5 sm:grid-cols-2">{[0, 1, 2, 3].map((i) => <div key={i} className="flex flex-col gap-2"><Skeleton className="h-4 w-32" /><Skeleton className="h-1.5 w-full" /></div>)}</div>
   }
+  const { usage: u, limits: effective, capacity } = query.data
+  const eff = (k: keyof QuotaLimits) => ({ limit: effective[k], isDefault: limits[k] === 0 })
   const n = (x: number) => String(x)
+  const overCapacity = [
+    { label: `${t.resources.teamQuota} · ${t.quota.memory}`, amount: effective.max_memory_mb - capacity.allocatable.memory_mb, fmt: resourceMemory },
+    { label: `${t.resources.teamQuota} · ${t.quota.cpu}`, amount: effective.max_cpu_milli - capacity.allocatable.cpu_milli, fmt: resourceCPU },
+    { label: `${t.resources.configured} · ${t.quota.memory}`, amount: u.memory_mb - capacity.allocatable.memory_mb, fmt: resourceMemory },
+    { label: `${t.resources.configured} · ${t.quota.cpu}`, amount: u.cpu_milli - capacity.allocatable.cpu_milli, fmt: resourceCPU },
+  ].filter((x) => x.amount > 0)
   return (
     <div className="flex flex-col gap-4">
+      <p className="font-desc text-sm text-description">{t.resources.quotaHint}</p>
       <div className="grid gap-x-8 gap-y-5 sm:grid-cols-2" data-testid="quota-usage">
         <Meter label={t.quota.services} used={u.services} fmt={n} {...eff('max_services')} />
         <Meter label={t.quota.previews} used={u.previews} fmt={n} {...eff('max_previews')} />
-        <Meter label={t.quota.memory} used={u.memory_mb} fmt={fmtMem} {...eff('max_memory_mb')} />
-        <Meter label={t.quota.cpu} used={u.cpu_milli} fmt={(x) => `${fmtCpu(x)} ${t.metrics.cores}`} {...eff('max_cpu_milli')} />
+        <Meter label={t.quota.memory} used={u.memory_mb} fmt={resourceMemory} {...eff('max_memory_mb')} />
+        <Meter label={t.quota.cpu} used={u.cpu_milli} fmt={resourceCPU} {...eff('max_cpu_milli')} />
       </div>
       <p className="font-desc text-xs text-description">{t.quota.footprintHint}</p>
+      {overCapacity.length > 0 && <Callout title={t.resources.overCapacity}><ul className="flex flex-col gap-1">{overCapacity.map((x) => <li key={x.label}>{t.resources.exceededBy(x.label, x.fmt(x.amount))}</li>)}</ul></Callout>}
+      <SettingsCapacity org={org} capacity={capacity} />
     </div>
   )
 }

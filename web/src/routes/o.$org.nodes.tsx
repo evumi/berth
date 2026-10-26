@@ -5,11 +5,11 @@ import { Activity, AlertTriangle, Globe, PenLine, Plus, Server, ShieldCheck, Shu
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { BerthNode, JoinTokenResult } from '@/lib/types'
-import { fmtCpu, fmtMem } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
 import { ErrorState, Mono, NodeStatusBadge, PageHeader } from '@/components/common'
 import { CodeBlock } from '@/components/code-block'
+import { NodeResourcePanel, resourceCPU, resourceMemory } from '@/components/resources'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -203,8 +203,8 @@ function NodesPage() {
                       <Mono>{n.public_address || n.public_ip}</Mono>
                     </>
                   )}{' '}
-                  · {fmtCpu(n.cpu_milli)} CPU · {fmtMem(n.memory_mb)} ·{' '}
-                  {n.last_seen ? t.nodes.lastSeen(relTime(lang, n.last_seen)) : t.nodes.neverSeen}
+                  · {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} ·{' '}
+                  {n.last_seen && !n.last_seen.startsWith('0001-') ? t.nodes.lastSeen(relTime(lang, n.last_seen)) : t.nodes.neverSeen}
                 </div>
               </div>
             </div>
@@ -218,8 +218,8 @@ function NodesPage() {
           return (
             <div className="flex flex-col items-start gap-1">
               <NodeStatusBadge status={n.status} />
-              <span className="whitespace-nowrap font-desc text-xs text-description" title={fmtDateTime(lang, n.last_seen)}>
-                {n.last_seen ? t.nodes.lastSeen(relTime(lang, n.last_seen)) : t.nodes.neverSeen}
+              <span className="whitespace-nowrap font-desc text-xs text-description" title={n.last_seen && !n.last_seen.startsWith('0001-') ? fmtDateTime(lang, n.last_seen) : undefined}>
+                {n.last_seen && !n.last_seen.startsWith('0001-') ? t.nodes.lastSeen(relTime(lang, n.last_seen)) : t.nodes.neverSeen}
               </span>
             </div>
           )
@@ -272,7 +272,7 @@ function NodesPage() {
         header: t.nodes.columns.resources,
         cell: (c) => (
           <div className="whitespace-nowrap font-desc text-xs text-subtitle tabular-nums">
-            {fmtCpu(c.row.original.cpu_milli)} CPU · {fmtMem(c.row.original.memory_mb)}
+            {c.row.original.cpu_milli > 0 ? resourceCPU(c.row.original.cpu_milli) : t.resources.unknown} · {c.row.original.memory_mb > 0 ? resourceMemory(c.row.original.memory_mb) : t.resources.unknown}
             <div className="mt-0.5 font-mono text-description">v{c.row.original.version}</div>
           </div>
         ),
@@ -332,6 +332,7 @@ function NodesPage() {
               <Sum icon={<Globe />} label={t.nodes.roles.ingress} value={`${ingress} ${t.nodes.summary.ingress}`} />
             </div>
           )}
+          <NodeResourcePanel />
           {items.length > 0 && <NodeWarnings nodes={items} />}
           {items.length === 1 && <Callout title={t.nodes.singleTitle}>{t.nodes.singleBody}</Callout>}
           <Card>

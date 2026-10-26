@@ -131,7 +131,7 @@ func (h *harness) connect(e *enrolled, hello *agentpb.Hello) (*fakeAgent, error)
 		return nil, err
 	}
 	if hello == nil {
-		hello = &agentpb.Hello{NodeId: e.id, Version: "test", BackendIp: "127.0.0.1", MemoryMb: 4096, Ingress: true}
+		hello = &agentpb.Hello{NodeId: e.id, Version: "test", BackendIp: "127.0.0.1", CpuMilli: 2000, MemoryMb: 4096, Ingress: true}
 	}
 	if err := st.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Hello{Hello: hello}}); err != nil {
 		cancel()

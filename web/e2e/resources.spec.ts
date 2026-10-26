@@ -1,0 +1,93 @@
+import { test, expect, type Page } from '@playwright/test'
+import { zh } from '../src/i18n/zh'
+import { en } from '../src/i18n/en'
+
+const ORG = '/o/org_harbor'
+async function prep(page: Page, lang: 'zh' | 'en', theme: 'light' | 'dark') {
+  await page.addInitScript(([l, th]) => { localStorage.setItem('berth_lang', l); localStorage.setItem('berth_theme', th) }, [lang, theme] as const)
+}
+async function noOverflow(page: Page) {
+  await page.evaluate(() => document.fonts.ready)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0)
+}
+
+for (const width of [1440, 360]) for (const lang of ['zh', 'en'] as const) for (const theme of ['light', 'dark'] as const) {
+  test(`capacity ${width}px ${lang} ${theme}: server defaults and node states`, async ({ page }, testInfo) => {
+    const t = lang === 'zh' ? zh : en
+    await page.setViewportSize({ width, height: 900 })
+    await prep(page, lang, theme)
+    await page.goto(`${ORG}/settings?capacity=single`)
+    const usage = page.getByTestId('quota-usage')
+    await expect(usage).toBeVisible()
+    await expect(usage.getByRole('meter', { name: t.quota.cpu, exact: true })).toHaveAttribute('aria-valuemax', '1800')
+    await expect(usage.getByRole('meter', { name: t.quota.memory, exact: true })).toHaveAttribute('aria-valuemax', '3133')
+    await expect(page.getByTestId('cluster-capacity')).toContainText('3.4 GiB')
+    await expect(page.getByTestId('cluster-capacity')).toContainText('2 CPU')
+    await expect(page.getByTestId('cluster-capacity')).toContainText('1.8 CPU')
+    await expect(page.getByLabel(t.orgSettings.maxMemory)).toHaveValue('0')
+    await noOverflow(page)
+    if (width === 360) await page.screenshot({ path: testInfo.outputPath('settings.png'), fullPage: true })
+
+    await page.goto(`${ORG}/nodes?capacity=mixed`)
+    await expect(page.getByTestId('cluster-capacity')).toContainText(t.resources.eligible(2))
+    await expect(page.getByTestId('cluster-capacity')).toContainText('5 CPU')
+    await expect(page.getByTestId('cluster-capacity')).toContainText(t.resources.unknownNodes(1))
+    const one = page.getByTestId('node-resources-node_tokyo1')
+    await one.locator('summary').focus()
+    await page.keyboard.press('Enter')
+    await expect(one).toHaveAttribute('open', '')
+    await expect(one).toContainText(t.resources.reported)
+    const offline = page.getByTestId('node-resources-node_offline')
+    await offline.locator('summary').click()
+    await expect(offline).toContainText('8 GiB')
+    await expect(offline.getByRole('row', { name: new RegExp(t.resources.available.replace(/[()]/g, '\\$&')) })).toContainText('0 CPU')
+    const pending = page.getByTestId('node-resources-node_pending')
+    await pending.locator('summary').click()
+    await expect(pending.getByRole('row', { name: new RegExp(t.resources.hardware) })).toContainText(t.resources.unknown)
+    await expect(page.getByTestId('node-resources-node_ingress')).toContainText(t.resources.reasons.not_worker)
+    await expect(page.getByTestId('node-resources-node_excluded')).toContainText(t.resources.reasons.excluded)
+    await noOverflow(page)
+    if (width === 360) await page.screenshot({ path: testInfo.outputPath('nodes.png'), fullPage: true })
+  })
+}
+
+test('custom backend defaults and explicit quotas stay separate from capacity', async ({ page }) => {
+  await prep(page, 'en', 'light')
+  await page.goto(`${ORG}/settings?capacity=custom`)
+  await expect(page.getByRole('meter', { name: 'CPU', exact: true })).toHaveAttribute('aria-valuemax', '2750')
+  await expect(page.getByRole('meter', { name: 'Memory', exact: true })).toHaveAttribute('aria-valuemax', '6144')
+  await expect(page.getByText(en.resources.overCapacity, { exact: true })).toBeVisible()
+  await page.getByLabel(en.orgSettings.maxCpu).fill('9000')
+  await page.getByRole('button', { name: en.common.save, exact: true }).click()
+  await expect(page.getByRole('meter', { name: 'CPU', exact: true })).toHaveAttribute('aria-valuemax', '9000')
+  await expect(page.getByTestId('cluster-capacity')).toContainText('1.8 CPU')
+  await expect(page.getByLabel(en.orgSettings.maxCpu)).toHaveValue('9000')
+  // A newly reporting worker appears on the regular query refresh, without a page reload.
+  await page.evaluate(async () => {
+    const fixtures = await import(/* @vite-ignore */ '/src/mock/fixtures.ts' as string)
+    fixtures.nodes.push({ ...fixtures.nodes[0], id: 'node_joined', name: 'new-worker', cpu_milli: 3000, memory_mb: 3379 })
+  })
+  await expect(page.getByTestId('cluster-capacity')).toContainText('5 CPU', { timeout: 20_000 })
+  await expect(page.getByRole('meter', { name: 'CPU', exact: true })).toHaveAttribute('aria-valuemax', '9000')
+  await expect(page.getByLabel(en.orgSettings.maxCpu)).toHaveValue('9000')
+})
+
+test('no workers is a real zero budget, not a fixed fallback', async ({ page }) => {
+  await prep(page, 'en', 'dark')
+  await page.goto(`${ORG}/settings?capacity=none`)
+  await expect(page.getByTestId('quota-usage')).toBeVisible()
+  await expect(page.getByTestId('quota-usage')).toContainText('of 0 CPU')
+  await expect(page.getByTestId('quota-usage')).toContainText('of 0 MiB')
+  await expect(page.getByTestId('cluster-capacity')).toContainText('0 schedulable workers')
+})
+
+test('a viewer sees team quotas and safe totals without requesting admin node details', async ({ page }) => {
+  await prep(page, 'en', 'light')
+  await page.goto(`${ORG}/settings?capacity=single&admin=0&role=viewer`)
+  await expect(page.getByTestId('quota-usage')).toBeVisible()
+  await expect(page.getByRole('link', { name: en.resources.viewNodes })).toHaveCount(0)
+  await expect(page.getByLabel(en.orgSettings.maxCpu)).toHaveCount(0)
+  await expect(page.getByText(en.resources.adminOnly)).toBeVisible()
+  const gets = await page.evaluate(() => (window as unknown as { __berthMock: { gets: string[] } }).__berthMock.gets)
+  expect(gets.some((url) => /^\/nodes(?:\/|$)/.test(url))).toBe(false)
+})

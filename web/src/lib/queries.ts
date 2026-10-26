@@ -8,6 +8,7 @@ export const qk = {
   setup: ['setup'] as const,
   me: ['me'] as const,
   org: (org: string) => ['org', org] as const,
+  quota: (org: string) => ['org', org, 'quota'] as const,
   members: (org: string) => ['org', org, 'members'] as const,
   audit: (org: string) => ['org', org, 'audit'] as const,
   projects: (org: string) => ['org', org, 'projects'] as const,
@@ -46,6 +47,7 @@ export const qk = {
   githubRepos: (org: string) => ['org', org, 'github', 'repos'] as const,
   githubInstallations: (org: string) => ['org', org, 'github', 'installations'] as const,
   nodes: ['nodes'] as const,
+  nodeResources: ['nodes', 'resources'] as const,
   updates: ['updates'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
@@ -72,6 +74,7 @@ export const q = {
       staleTime: 60_000,
     }),
   org: (org: string) => queryOptions({ queryKey: qk.org(org), queryFn: () => api.org(org) }),
+  quota: (org: string) => queryOptions({ queryKey: qk.quota(org), queryFn: () => api.quota(org), refetchInterval: 15_000 }),
   members: (org: string) => queryOptions({ queryKey: qk.members(org), queryFn: () => api.members(org) }),
   projects: (org: string) => queryOptions({ queryKey: qk.projects(org), queryFn: () => api.projects(org) }),
   project: (org: string, p: string) =>
@@ -145,6 +148,7 @@ export const q = {
   // The API caches repositories for a minute; no point asking more often.
   githubRepos: (org: string) =>
     queryOptions({ queryKey: qk.githubRepos(org), queryFn: () => api.githubRepos(org), staleTime: 60_000, retry: false }),
+  nodeResources: () => queryOptions({ queryKey: qk.nodeResources, queryFn: api.nodeResources, refetchInterval: 15_000 }),
   nodes: () => queryOptions({ queryKey: qk.nodes, queryFn: api.nodes, refetchInterval: 15_000 }),
   // Platform admins only. Polls fast while an upgrade runs and while the panel restarts itself
   // (requests fail until the new binary serves; the last good status stays in the cache).

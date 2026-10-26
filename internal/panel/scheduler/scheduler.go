@@ -64,6 +64,12 @@ func (s *Scheduler) online(n core.Node) bool {
 	return true
 }
 
+// Schedulable is the worker eligibility policy shared with capacity reporting. Hardware
+// observations do not affect eligibility: a newly connected worker can report them later.
+func (s *Scheduler) Schedulable(n core.Node) bool {
+	return n.Worker && s.online(n)
+}
+
 func (s *Scheduler) free(n core.Node) int {
 	if s.usage == nil {
 		return n.MemoryMB
@@ -87,7 +93,7 @@ func (s *Scheduler) Workers(ctx context.Context) ([]Candidate, error) {
 	}
 	var out []Candidate
 	for _, n := range nodes {
-		if n.Worker && s.online(n) {
+		if s.Schedulable(n) {
 			out = append(out, Candidate{Node: n, FreeMB: s.free(n)})
 		}
 	}

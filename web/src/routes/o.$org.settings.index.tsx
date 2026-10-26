@@ -86,6 +86,7 @@ function OrgSettingsPage() {
       }),
     onSuccess: (o) => {
       qc.setQueryData(qk.org(org), o)
+      void qc.invalidateQueries({ queryKey: qk.quota(org) })
       void qc.invalidateQueries({ queryKey: qk.me })
       form.reset(toValues(o))
       toast(t.orgSettings.saveOk)

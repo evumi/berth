@@ -486,7 +486,10 @@ type Node struct {
 	EdgePort   int       `json:"edge_port,omitempty"`
 	CertSerial string    `json:"-"`
 	LastSeen   time.Time `json:"last_seen"`
-	CreatedAt  time.Time `json:"created_at"`
+	// CapacityReportedAt records the last Hello with hardware capacity; heartbeats only
+	// advance LastSeen. Zero means the report time is unknown (including older rows).
+	CapacityReportedAt time.Time `json:"capacity_reported_at"`
+	CreatedAt          time.Time `json:"created_at"`
 }
 
 type JoinToken struct {

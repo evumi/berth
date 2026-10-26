@@ -64,6 +64,7 @@ applies).
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/orgs/{org}` | org |
+| GET | `/orgs/{org}/quota` | viewer: effective `limits`, platform `defaults`, this org's configured `usage`, and a tenant-safe cluster `capacity` summary (below). No other org's services or allocations are returned |
 | PATCH | `/orgs/{org}` | owner: `{name?, terminal_for_members?}`; quota fields (`max_services`, `max_memory_mb`, `max_cpu_milli`, `max_previews`) need a platform admin. Only the fields sent are written, so concurrent PATCHes of different fields do not undo each other. Audited as `org.update` with meta `{"changes": {"<field>": {"old": ..., "new": ...}}}` for each field whose value changed. Turning `terminal_for_members` off ends members' open terminals at once |
 | GET | `/orgs/{org}/members` | list of `{user, role}` |
 | POST | `/orgs/{org}/members` | owner: `{email, role}` → 201 `{user, role}`; the user must exist (404 `not_found` otherwise; invites later), 409 if already a member |
@@ -332,6 +333,7 @@ instance stopped), and hangs the process up. An expired session is noticed at th
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/nodes` | admin: list of nodes |
+| GET | `/nodes/resources` | admin: `{at, summary, items, next: ""}` with cluster planning totals and each node's resource detail (below) |
 | POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
 | PATCH | `/nodes/{node}` | admin: `{public_address}`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`. Returns the node. Audited as `node.public_address` in the platform org |
 | DELETE | `/nodes/{node}` | admin: stops the node's containers while it is still connected, marks every instance on it stopped (out of the routes; its external ports and its stateful services' single-copy guard are released), drops its cleanup queue and its external-access pins, revokes its certificate, removes it from Headscale and queues a redeploy of each service that ran there. Data volumes on the machine are left alone; services with volumes start on new, empty ones elsewhere (with a warning) |
@@ -340,7 +342,7 @@ Platform admin = owner role in the org created by `/setup`.
 
 A node is `{id, name, status, ingress, worker, backend_ip, public_ip?, public_address, mesh_relayed, runsc,
 version, cpu_milli, memory_mb, external_allowlist, external_allowlist_error?, external_ports,
-edge_proxy, edge_port?, warnings, last_seen, created_at}` (`public_ip`: what the agent detected: its `--public-ip`, a
+edge_proxy, edge_port?, warnings, last_seen, capacity_reported_at, created_at}` (`public_ip`: what the agent detected: its `--public-ip`, a
 public interface address or the cloud metadata external IP, refreshed by heartbeats;
 `public_address`: the admin's override, `""` when unset; `external_*`: whether the agent enforces database external
 port allowlists, why not, and how many external ports it publishes; `edge_proxy`: an ingress
@@ -352,6 +354,23 @@ database external access allowlists not enforced (only on a node that publishes 
 ports; the reason is appended), the edge proxy of an ingress node not running (protected
 hostnames answer 503 there; the reason is appended), mesh traffic relayed through DERP, and gVisor (`runsc`) missing. Clients show them as they are
 and must not parse them.
+
+`capacity_reported_at` is the time of the last Hello with reported hardware capacity;
+heartbeats advance only `last_seen`. Older rows have an unknown report time until the next
+Hello. `/nodes/resources` represents unknown timestamps and unknown CPU/memory as `null`.
+It preserves the last hardware report of offline or ineligible nodes while excluding them
+from available capacity. Removed nodes are absent.
+
+Resource detail contains `id`, `name`, `status`, `worker`, `ingress`, `schedulable`, `reason`,
+`hardware`, `reserved`, `allocatable`, `allocated`, `available`, `last_seen`, and
+`capacity_reported_at`. Resource pairs use `cpu_milli` (1000 = one CPU) and `memory_mb`
+(MiB). Summary fields include `hardware`, `reserved`, `allocatable`, `allocated`, `available`,
+`eligible_nodes`, `unknown_nodes`, and `reserve_percent`. Only online, connected, eligible
+workers with reported CPU and memory contribute; removal and mesh-readiness exclusions
+match the scheduler. See the quota rules below for the planning reserve and allocations.
+`reason` is empty for eligible nodes, otherwise `pending`, `offline`, `not_worker`,
+`excluded`, or `unknown_capacity`. Allocation and available values are null if a live
+instance's service cannot be resolved, rather than treating its resources as free.
 
 ## Updates (platform; self-update of the panel and the agents, ARCHITECTURE §19)
 
@@ -891,11 +910,36 @@ A failed backup sends a `backup.failed` notification. Restore is manual:
 orgs never share data. Volumes created before this naming (P0/P1 dev installs) are not migrated;
 they stay on the node unused.
 
-**Quotas** (org fields, 0 = panel default `DefaultQuotas`, else built-in: 50 services, 32768 MB,
-32000 millicores, 10 previews). Memory and CPU are the sum over all services of replicas × per
-instance limit. Checked on service create/update, database create, compose and template import
-(all new services at once) and before every deployment is queued (create, rollback); violations
-are 429 `quota_exceeded` with the numbers in `message`.
+**Quotas**: org fields of 0 inherit the effective platform default. A positive org limit wins,
+then a positive `DefaultQuotas` field. Otherwise service/preview defaults are 50/10 (the panel's
+`--max-previews` overrides the preview default), and CPU/memory defaults are the sum of online,
+eligible workers' reported capacities after reserving 10% of each resource on each node
+(rounded up to a millicore/MiB). This reserve is a planning budget, not a scheduler-enforced
+reservation or a measurement of the operating system's consumption. With no eligible workers
+with known capacity, the inherited CPU/memory limits are zero, not an arbitrary hardware
+fallback. A positive explicit org/platform quota is never rewritten when nodes change.
+
+`GET /orgs/{org}/quota` returns `limits` and `defaults` with the four `max_*` fields,
+`usage: {services, memory_mb, cpu_milli, previews}`, and `capacity`. The latter includes only
+`at`, `hardware`, `reserved`, `allocatable`, `eligible_nodes`, `unknown_nodes`, and `reserve_percent`;
+it exposes neither node identities nor other orgs' allocations. The UI uses this response,
+not its own fallback constants. Quota resource usage is the configured footprint: all services'
+`max(1, replicas)` × per-instance limits, regardless of running state; hidden platform-managed
+services are excluded consistently in API and background checks. Previews include all
+non-deleted previews, including sleeping and pending ones. These are not real-time metrics.
+
+The admin node resource view estimates allocations from starting/healthy/draining instances
+and their services' current configured per-instance limits, including all orgs and preview
+instances. During a rollout both old and new instances count. This differs deliberately from
+the org's configured footprint and is not a historical snapshot of Docker limits. Estimated
+available capacity is `max(allocatable - allocated, 0)` per eligible node; it is not measured
+free memory/CPU or a guarantee that a particular placement fits. No service names, IDs, or
+secrets are included. The existing metrics endpoints remain the source of real-time samples.
+
+Checks on service create/update, database create, compose/template import (all new services
+at once), and deployment queueing use the same backend resolver as the quota endpoint.
+Violations are 429 `quota_exceeded` with the numbers in `message`. Capacity lookup failures
+are errors, never a silent return to fixed 32 GiB/32 CPU limits.
 
 ## Notifications (P2)
 

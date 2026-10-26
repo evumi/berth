@@ -22,6 +22,7 @@ import (
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/cron"
+	quotapkg "github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
@@ -182,7 +183,9 @@ func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 	}
 	h := &harness{t: t, db: db, dbPath: path, deploys: &fakeDeploys{}, logs: &fakeLogs{}, stopper: &fakeStopper{}, routes: &fakeRoutes{}, rec: &recorder{}, box: box}
 	d := Deps{Store: db, Secrets: box, Deploys: h.deploys, Logs: h.logs, Stopper: h.stopper, Routes: h.routes, Certs: h.routes,
-		BaseDomain: "berth.test", Cron: &cron.Manager{Store: db, Box: box}}
+		// Most API tests exercise tenant behavior without enrolling nodes. Capacity tests
+		// clear these explicit panel defaults and seed their own worker inventory.
+		DefaultQuotas: quotapkg.Builtin, BaseDomain: "berth.test", Cron: &cron.Manager{Store: db, Box: box}}
 	capMgr := &capabilities.Manager{Store: db, Box: box}
 	d.Capabilities, d.Queues = capMgr, capMgr
 	for _, o := range opts {

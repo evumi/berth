@@ -426,7 +426,7 @@ function InstallationRow({
               .join(' · ')}
           </div>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
           {inst.manage_url && (
             <Button variant="ghost" size="sm" asChild>
               <a href={inst.manage_url} target="_blank" rel="noreferrer">
