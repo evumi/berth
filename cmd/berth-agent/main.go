@@ -21,6 +21,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent"
 	"github.com/evumi/berth/internal/agent/build"
+	"github.com/evumi/berth/internal/debugsrv"
 )
 
 var version = "dev"
@@ -99,6 +100,7 @@ func run(ctx context.Context, args []string) error {
 	fs.StringVar(&cfg.TraefikMetrics, "traefik-metrics", "", "Traefik Prometheus metrics URL for per-router request counts (default http://127.0.0.1:18083/metrics; off disables)")
 	fs.StringVar(&cfg.DockerCertsDir, "docker-certs-dir", "", "Docker certs.d directory where the panel registry CA is trusted (default /etc/docker/certs.d)")
 	jsonLogs := fs.Bool("json-logs", false, "log as JSON")
+	pprofAddr := fs.String("pprof", "", "serve Go pprof profiles on this loopback address, e.g. 127.0.0.1:6061 (empty: off)")
 	// ---- builder / agent-runtime flags (security fixes) ----
 	bkMemMB := fs.Int64("buildkit-memory-mb", 0, "buildkitd memory limit in MiB (0: min(4096, half the host); -1: unlimited)")
 	bkCPUs := fs.Float64("buildkit-cpus", 0, "buildkitd CPU limit (0: min(2, half the host's CPUs); -1: unlimited)")
@@ -127,6 +129,9 @@ func run(ctx context.Context, args []string) error {
 		cfg.ConfigPort = p
 	}
 	cfg.Logger = newLogger(*jsonLogs)
+	if err := debugsrv.Start(ctx, *pprofAddr, cfg.Logger); err != nil {
+		return err
+	}
 	cfg.AllowPrivateDials = *allowPrivate
 
 	// Host-side dials never reach other tenants' containers, even with --allow-private-dials.

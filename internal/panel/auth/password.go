@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -34,6 +35,29 @@ var errBadHash = errors.New("auth: malformed password hash")
 
 var b64 = base64.RawStdEncoding
 
+// Every argon2id computation allocates its whole memory cost (64 MiB by default) at once, and
+// the panel's steady heap is a few MiB. Unbounded, a burst of parallel logins multiplied that
+// (6 at once took the panel from 45 MiB to 415 MiB RSS), and because the panel allocates so
+// little otherwise, the garbage stayed resident until the next forced GC and scavenge, minutes
+// later. So hashes run one at a time, and each returns its memory to the OS right away.
+var (
+	hashSlot = make(chan struct{}, 1)
+	// Seams for tests.
+	idKey      = argon2.IDKey
+	freeMemory = debug.FreeOSMemory
+)
+
+// deriveKey runs argon2id under hashSlot. Concurrent callers queue; a hash takes tens of
+// milliseconds, and the login limiter bounds how many one client can queue.
+func deriveKey(password, salt []byte, p Params, keyLen uint32) []byte {
+	hashSlot <- struct{}{}
+	defer func() { <-hashSlot }()
+	key := idKey(password, salt, p.Time, p.Memory, p.Threads, keyLen)
+	// The work area is garbage now; a forced GC of the small heap costs a few ms.
+	freeMemory()
+	return key
+}
+
 // HashPassword returns a PHC-formatted argon2id hash.
 func HashPassword(password string) (string, error) {
 	p := DefaultParams
@@ -41,7 +65,7 @@ func HashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("auth: salt: %w", err)
 	}
-	key := argon2.IDKey([]byte(password), salt, p.Time, p.Memory, p.Threads, p.KeyLen)
+	key := deriveKey([]byte(password), salt, p, p.KeyLen)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, p.Memory, p.Time, p.Threads,
 		b64.EncodeToString(salt), b64.EncodeToString(key)), nil
 }
@@ -72,7 +96,7 @@ func VerifyPassword(encoded, password string) (bool, error) {
 	if err != nil || len(want) == 0 || len(want) > 128 {
 		return false, errBadHash
 	}
-	got := argon2.IDKey([]byte(password), salt, p.Time, p.Memory, p.Threads, uint32(len(want)))
+	got := deriveKey([]byte(password), salt, p, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1, nil
 }
 
@@ -84,6 +108,12 @@ var (
 // DummyVerify spends the same time as a real verification. Call it when the user does not
 // exist so login timing does not reveal which emails are registered.
 func DummyVerify(password string) {
-	dummyOnce.Do(func() { dummyHash, _ = HashPassword("berth-dummy-password") })
+	// The cost depends only on the parameters, so the dummy needs no real hash (computing one
+	// was a second 64 MiB argon2 run on the first unknown email).
+	dummyOnce.Do(func() {
+		p := DefaultParams
+		dummyHash = fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, p.Memory, p.Time, p.Threads,
+			b64.EncodeToString(make([]byte, p.SaltLen)), b64.EncodeToString(make([]byte, p.KeyLen)))
+	})
 	_, _ = VerifyPassword(dummyHash, password)
 }
