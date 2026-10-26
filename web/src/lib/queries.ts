@@ -1,6 +1,7 @@
 import { queryOptions } from '@tanstack/react-query'
 import { api, ApiError } from './api'
 import type { ServiceEnvStatus, ServiceWithStatus } from './types'
+import { pollInterval } from './updates'
 
 // One key prefix per resource so mutations can invalidate precisely.
 export const qk = {
@@ -33,6 +34,7 @@ export const qk = {
   githubApp: (org?: string) => ['github', 'app', org ?? ''] as const,
   githubRepos: (org: string) => ['org', org, 'github', 'repos'] as const,
   nodes: ['nodes'] as const,
+  updates: ['updates'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
   connection: (org: string, s: string, env: string) => ['org', org, 'service', s, 'connection', env] as const,
   backups: (org: string, s: string) => ['org', org, 'service', s, 'backups'] as const,
@@ -102,6 +104,17 @@ export const q = {
   githubRepos: (org: string) =>
     queryOptions({ queryKey: qk.githubRepos(org), queryFn: () => api.githubRepos(org), staleTime: 60_000, retry: false }),
   nodes: () => queryOptions({ queryKey: qk.nodes, queryFn: api.nodes, refetchInterval: 15_000 }),
+  // Platform admins only. Polls fast while an upgrade runs and while the panel restarts itself
+  // (requests fail until the new binary serves; the last good status stays in the cache).
+  updates: () =>
+    queryOptions({
+      queryKey: qk.updates,
+      queryFn: api.updates,
+      retry: false,
+      refetchOnWindowFocus: true,
+      refetchInterval: (query) => pollInterval(query.state.data, query.state.status === 'error' || !!query.state.error),
+      refetchIntervalInBackground: true,
+    }),
   links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
   connection: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.connection(org, s, env), queryFn: () => api.connection(org, s, env) }),

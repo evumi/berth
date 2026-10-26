@@ -18,6 +18,7 @@ import { Route as OOrgAuditRouteImport } from './routes/o.$org.audit'
 import { Route as OOrgMembersRouteImport } from './routes/o.$org.members'
 import { Route as OOrgNodesRouteImport } from './routes/o.$org.nodes'
 import { Route as OOrgSettingsRouteImport } from './routes/o.$org.settings'
+import { Route as OOrgUpdatesRouteImport } from './routes/o.$org.updates'
 import { Route as OOrgServicesServiceRouteImport } from './routes/o.$org.services.$service'
 import { Route as OOrgSettingsIndexRouteImport } from './routes/o.$org.settings.index'
 import { Route as OOrgSettingsBackupsRouteImport } from './routes/o.$org.settings.backups'
@@ -83,6 +84,11 @@ const OOrgNodesRoute = OOrgNodesRouteImport.update({
 const OOrgSettingsRoute = OOrgSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
+  getParentRoute: () => OOrgRoute,
+} as any)
+const OOrgUpdatesRoute = OOrgUpdatesRouteImport.update({
+  id: '/updates',
+  path: '/updates',
   getParentRoute: () => OOrgRoute,
 } as any)
 const OOrgServicesServiceRoute = OOrgServicesServiceRouteImport.update({
@@ -216,6 +222,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
   '/o/$org/settings': typeof OOrgSettingsRouteWithChildren
+  '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
@@ -246,6 +253,7 @@ export interface FileRoutesByTo {
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
+  '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org': typeof OOrgIndexRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
@@ -278,6 +286,7 @@ export interface FileRoutesById {
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
   '/o/$org/settings': typeof OOrgSettingsRouteWithChildren
+  '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
@@ -312,6 +321,7 @@ export interface FileRouteTypes {
     | '/o/$org/members'
     | '/o/$org/nodes'
     | '/o/$org/settings'
+    | '/o/$org/updates'
     | '/o/$org/'
     | '/o/$org/services/$service'
     | '/o/$org/settings/backups'
@@ -342,6 +352,7 @@ export interface FileRouteTypes {
     | '/o/$org/audit'
     | '/o/$org/members'
     | '/o/$org/nodes'
+    | '/o/$org/updates'
     | '/o/$org'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/notifications'
@@ -373,6 +384,7 @@ export interface FileRouteTypes {
     | '/o/$org/members'
     | '/o/$org/nodes'
     | '/o/$org/settings'
+    | '/o/$org/updates'
     | '/o/$org/'
     | '/o/$org/services/$service'
     | '/o/$org/settings/backups'
@@ -467,6 +479,13 @@ declare module '@tanstack/react-router' {
       path: '/settings'
       fullPath: '/o/$org/settings'
       preLoaderRoute: typeof OOrgSettingsRouteImport
+      parentRoute: typeof OOrgRoute
+    }
+    '/o/$org/updates': {
+      id: '/o/$org/updates'
+      path: '/updates'
+      fullPath: '/o/$org/updates'
+      preLoaderRoute: typeof OOrgUpdatesRouteImport
       parentRoute: typeof OOrgRoute
     }
     '/o/$org/services/$service': {
@@ -673,6 +692,7 @@ interface OOrgRouteChildren {
   OOrgMembersRoute: typeof OOrgMembersRoute
   OOrgNodesRoute: typeof OOrgNodesRoute
   OOrgSettingsRoute: typeof OOrgSettingsRouteWithChildren
+  OOrgUpdatesRoute: typeof OOrgUpdatesRoute
   OOrgIndexRoute: typeof OOrgIndexRoute
   OOrgServicesServiceRoute: typeof OOrgServicesServiceRouteWithChildren
   OOrgProjectsProjectComposeRoute: typeof OOrgProjectsProjectComposeRoute
@@ -688,6 +708,7 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgMembersRoute: OOrgMembersRoute,
   OOrgNodesRoute: OOrgNodesRoute,
   OOrgSettingsRoute: OOrgSettingsRouteWithChildren,
+  OOrgUpdatesRoute: OOrgUpdatesRoute,
   OOrgIndexRoute: OOrgIndexRoute,
   OOrgServicesServiceRoute: OOrgServicesServiceRouteWithChildren,
   OOrgProjectsProjectComposeRoute: OOrgProjectsProjectComposeRoute,
