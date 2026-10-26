@@ -41,6 +41,7 @@ import (
 	"github.com/evumi/berth/internal/panel/api"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/backups"
+	"github.com/evumi/berth/internal/panel/capabilities"
 	projconfig "github.com/evumi/berth/internal/panel/config"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/gate"
@@ -129,6 +130,8 @@ func run() error {
 		// no agents: terminals answer "node offline", except an echo shell on one fixture node
 		Terminals: terms,
 		PanelURL:  pu, PanelDomain: pd,
+		// No agents: switches and the Valkey record work; a Valkey stays "provisioning".
+		Capabilities: &capabilities.Manager{Store: db, Box: box, Log: log.With("component", "capabilities")},
 	})
 	var ui http.Handler = webui.Handler()
 	if *webDir != "" {
