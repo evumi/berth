@@ -1294,8 +1294,7 @@ export const zh = {
     githubBody: 'GitHub App 的 Setup URL 和 Webhook URL 是在 GitHub 上配置的，面板改不了。切换后到 App 设置里改成下面的地址：',
     setupUrl: 'Setup URL',
     webhookUrl: 'Webhook URL',
-    agentsTitle: '节点不需要改动',
-    agentsBody: (addr: string) => `节点继续通过 ${addr} 连接面板（gRPC），切换域名不会影响它。`,
+    agentsNote: ['节点通过', '连接面板，不受域名影响。'] as const,
   },
   terminal: {
     warning: '在线上容器里执行命令；终端里能看到环境变量的值',

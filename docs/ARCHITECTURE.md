@@ -33,6 +33,13 @@ the same change.
   "Multi-ingress routing" in §10; STUN on UDP
   3478, the only UDP port opened, control node only). The panel talks to it **only** through
   the REST API (`/api/v1`, API key from `BERTH_HEADSCALE_API_KEY`); see §10.
+- **Password hashing** (argon2id, 64 MiB, t=3) allocates its whole memory cost per hash, an
+  order of magnitude more than the panel's steady heap. Hashes (login, setup, the dummy
+  verification for unknown emails) run one at a time and each returns its memory to the OS
+  when it finishes (`debug.FreeOSMemory`), so a burst of logins costs latency, not resident
+  memory: the panel stays near its steady size (~40 MiB with tens of environments) plus at most
+  one 64 MiB work area. `--pprof 127.0.0.1:<port>` (panel and agent, off by default, loopback
+  only) serves Go profiles for memory investigations.
 - **tailscaled** (P1) on every node, installed by the operator; the agent drives it with the
   `tailscale` CLI (argv only). Containers are never registered as tailnet nodes.
 - **registry** (P1, optional): a pinned `registry:2` container on the control node run by the

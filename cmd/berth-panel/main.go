@@ -23,6 +23,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/debugsrv"
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/api"
 	"github.com/evumi/berth/internal/panel/auth"
@@ -69,6 +70,7 @@ type config struct {
 	deployLogKeep  int            // log retention (owner: orchestrator)
 	deployLogDays  int
 	update         updateFlags // self-update (update.go)
+	pprofAddr      string      // loopback pprof endpoint (off by default)
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -184,6 +186,7 @@ func main() {
 	flag.IntVar(&c.deployLogKeep, "deploy-log-keep", deploy.DefaultLogKeep, "build logs and deploy timelines kept per service and environment: the newest N deployments (the live and running ones always keep theirs); at least 1")
 	flag.IntVar(&c.deployLogDays, "deploy-log-days", int(deploy.DefaultLogMaxAge/(24*time.Hour)), "build logs and deploy timelines older than this many days are deleted (deployment rows stay); at least 1")
 	// ---- end deployment log retention ----
+	flag.StringVar(&c.pprofAddr, "pprof", "", "serve Go pprof profiles on this loopback address, e.g. 127.0.0.1:6060 (empty: off)")
 	c.gh.register()
 	c.p2.register()
 	c.multi.register()
@@ -264,6 +267,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		}
 	}()
 	c.multi.agentBinaries = agentBinDir(c) // /downloads/ and upgrades share it
+	if err := debugsrv.Start(ctx, c.pprofAddr, log); err != nil {
+		return err
+	}
 	db, err := sqlite.Open(filepath.Join(c.dataDir, "berth.db"))
 	if err != nil {
 		return fmt.Errorf("database: %w", err)

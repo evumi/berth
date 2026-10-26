@@ -57,6 +57,20 @@ export function Callout({
 }) {
   const t = calloutTone[tone]
   const Icon = t.icon
+  // Info is a quiet note: one paragraph, the title inline in bold ("单机模式 面板和…"), small type.
+  // The other tones ask for attention, so they keep the title on its own line.
+  if (tone === 'info') {
+    return (
+      <div className={cn('flex flex-wrap items-start gap-x-2 gap-y-2 rounded-md border px-3 py-2 sm:flex-nowrap', t.cls, className)}>
+        <Icon className={cn('mt-[3px] size-3.5 shrink-0', t.iconCls)} />
+        <div className="min-w-0 flex-1 font-desc text-sm text-subtitle [overflow-wrap:anywhere]">
+          {title && <span className="mr-1.5 font-medium text-title">{title}</span>}
+          {children}
+        </div>
+        {action && <div className="ml-5 shrink-0 self-center sm:ml-0">{action}</div>}
+      </div>
+    )
+  }
   return (
     <div
       className={cn('flex flex-wrap items-start gap-x-2 gap-y-2 rounded-md border px-3 py-2 sm:flex-nowrap', t.cls, className)}
