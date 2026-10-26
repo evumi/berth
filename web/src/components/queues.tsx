@@ -60,7 +60,8 @@ import { Card, CardBody, CardHeader } from './ui/card'
 import { DataTable, TableSkeleton, columnHelper } from './ui/data-table'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from './ui/feedback'
-import { Field, Input, NativeSelect, Textarea } from './ui/input'
+import { Field, Input, NativeSelect } from './ui/input'
+import { CodeEditor } from './code-editor'
 import { TabCount, tabCls, tabListCls } from './ui/tabs'
 
 export interface QueueCtx {
@@ -1164,14 +1165,14 @@ export function SendDialog({ ctx, name, onClose, onSent }: { ctx: QueueCtx; name
                 ]}
               />
             </div>
-            <Textarea
+            <CodeEditor
               id="q-send-body"
               value={text}
-              onChange={(e) => setText(e.target.value)}
-              rows={7}
-              spellCheck={false}
-              className="min-h-36 font-mono text-[13px] leading-5"
-              aria-invalid={!!err('body') || undefined}
+              onChange={setText}
+              language={ct === 'json' ? 'json' : 'plain'}
+              minLines={7}
+              maxLines={16}
+              invalid={!!err('body')}
             />
             {err('body') ? (
               <p className="font-desc text-xs text-danger-fg" role="alert">

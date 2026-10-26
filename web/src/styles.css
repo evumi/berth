@@ -142,6 +142,29 @@
   --tty-14: #14909c;
   --tty-15: #f6f0ec;
 
+  /* Code highlighting (editor and diffs; lib/highlight/theme.ts names these). Built from the
+     terminal palette and text tokens, so dark mode follows by itself. */
+  --hl-fg: var(--text-title);
+  --hl-bg: var(--surface);
+  --hl-key: var(--tty-4);
+  --hl-string: var(--tty-2);
+  --hl-escape: var(--tty-11);
+  --hl-number: var(--tty-3);
+  --hl-constant: var(--tty-5);
+  --hl-keyword: var(--tty-5);
+  --hl-variable: var(--tty-6);
+  --hl-function: var(--tty-4);
+  --hl-comment: var(--text-helper);
+  --hl-punct: var(--text-description);
+  --hl-value: var(--text-title);
+  --hl-masked: var(--text-helper);
+  --hl-added: var(--success);
+  --hl-removed: var(--danger);
+  --hl-modified: var(--info);
+  --hl-selection: color-mix(in oklab, var(--info) 24%, transparent);
+  --hl-active-line: var(--fill-weak);
+  --hl-error-line: color-mix(in oklab, var(--danger-bg) 70%, transparent);
+
   /* Charts (TanStack Charts reads --ts-chart-*): validated categorical order */
   --chart-1: #2a78d6;
   --chart-2: #eb6834;

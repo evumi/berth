@@ -43,6 +43,19 @@ export function setTheme(p: ThemePref) {
   subs.forEach((f) => f())
 }
 
+/** The scheme in effect, following the <html data-theme> that apply() and the boot script set. */
+export function useResolvedTheme(): 'light' | 'dark' {
+  return useSyncExternalStore(
+    (f) => {
+      const mo = new MutationObserver(f)
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+      return () => mo.disconnect()
+    },
+    () => (document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'),
+    () => 'light' as const,
+  )
+}
+
 export function useTheme(): ThemePref {
   return useSyncExternalStore(
     (f) => {

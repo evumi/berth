@@ -11,7 +11,8 @@ import { PageHeader } from '@/components/common'
 import { PlannedList, WarningList } from '@/components/import-plan'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader, Tile } from '@/components/ui/card'
-import { Field, Input, Textarea } from '@/components/ui/input'
+import { Field, Input } from '@/components/ui/input'
+import { CodeEditor } from '@/components/code-editor'
 import { Callout, toast } from '@/components/ui/feedback'
 import { RE } from '@/lib/form'
 
@@ -108,13 +109,15 @@ function ComposeImport() {
                 void onFile(e.dataTransfer.files[0])
               }}
             >
-              <Textarea
+              <CodeEditor
                 aria-label={t.compose.file}
-                spellCheck={false}
                 value={yaml}
-                onChange={(e) => edit(e.target.value)}
+                onChange={edit}
+                language="yaml"
                 placeholder={SAMPLE}
-                className="h-full min-h-80 resize-y bg-fill-weak font-mono text-sm leading-relaxed"
+                minLines={16}
+                maxLines={30}
+                testId="compose-editor"
               />
             </div>
             {fileError && <p className="font-desc text-xs text-danger-fg">{fileError}</p>}

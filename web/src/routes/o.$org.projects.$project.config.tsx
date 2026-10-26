@@ -10,9 +10,7 @@ import {
   CONFIG_SNIPPET,
   type ConfigProblem,
   type JsonObject,
-  foldDiff,
   keyDiff,
-  lineDiff,
   pretty,
   sameDocument,
   validateConfig,
@@ -22,7 +20,10 @@ import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
-import { CopyButton, ErrorState, PageHeader } from '@/components/common'
+import { CopyButton, ErrorState, PageHeader, Segmented } from '@/components/common'
+import { CodeEditor, type EditorMarker } from '@/components/code-editor'
+import { CodeDiff } from '@/components/code-diff'
+import { jsonErrorLine, lineAt } from '@/lib/code-edit'
 import { EnvTabs } from '@/components/env-tabs'
 import { envLabel, visibleEnvs } from '@/components/preview'
 import { ConfirmDialog } from '@/components/confirm'
@@ -62,9 +63,6 @@ function ConfigPage() {
     </>
   )
 }
-
-const editorCls =
-  'min-w-0 flex-1 resize-none bg-transparent py-3 pl-3 pr-4 font-mono text-[13px] leading-5 text-title outline-none [tab-size:2] placeholder:text-helper read-only:text-subtitle'
 
 function ConfigEditor({ org, project, env, canWrite }: { org: string; project: string; env: Environment; canWrite: boolean }) {
   const t = useT()
@@ -184,9 +182,20 @@ function ConfigEditor({ org, project, env, canWrite }: { org: string; project: s
             </span>
           )}
         </div>
-        <JsonEditor value={text} onChange={setText} readOnly={!canWrite} label={t.config.editorLabel(envName)} />
+        <CodeEditor
+          value={text}
+          onChange={setText}
+          language="json"
+          readOnly={!canWrite}
+          aria-label={t.config.editorLabel(envName)}
+          markers={v.ok ? undefined : problemMarkers(t, text, v.problem)}
+          showMarkerList={false}
+          minLines={12}
+          maxLines={28}
+          testId="config-editor"
+        />
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <EditorStatus t={t} problem={v.ok ? undefined : v.problem} size={v.ok ? v.size : undefined} />
+          <EditorStatus t={t} problem={v.ok ? undefined : v.problem} line={v.ok ? undefined : problemMarkers(t, text, v.problem)?.[0]?.line} size={v.ok ? v.size : undefined} />
           {canWrite && (
             <div className="flex flex-wrap gap-2 max-sm:[&>*]:flex-1">
               <Button
@@ -229,6 +238,7 @@ function ConfigEditor({ org, project, env, canWrite }: { org: string; project: s
         project={project}
         env={env}
         current={base.version}
+        currentDoc={stored}
         canWrite={canWrite}
         onRolledBack={(d) => applySaved(d, t.config.rolledBack(d.version))}
         onError={onWriteError}
@@ -237,52 +247,15 @@ function ConfigEditor({ org, project, env, canWrite }: { org: string; project: s
   )
 }
 
-/** Textarea with a line-number gutter that scrolls with it. */
-function JsonEditor({ value, onChange, readOnly, label }: { value: string; onChange: (v: string) => void; readOnly: boolean; label: string }) {
-  const gutter = React.useRef<HTMLDivElement>(null)
-  const lines = value.split('\n').length
-  const numbers = React.useMemo(() => Array.from({ length: lines }, (_, i) => i + 1).join('\n'), [lines])
-  const rows = Math.min(Math.max(lines + 1, 12), 28)
-  return (
-    <div className="flex min-w-0 overflow-hidden rounded-lg border border-border bg-surface shadow-xs focus-within:border-focus focus-within:shadow-[0_0_0_3px_var(--focus-ring,transparent)]">
-      <div
-        ref={gutter}
-        aria-hidden
-        className="select-none overflow-hidden whitespace-pre border-r border-border-light bg-fill-weak py-3 pl-3 pr-2 text-right font-mono text-[13px] leading-5 text-helper tabular-nums"
-        style={{ height: `${rows * 20 + 24}px` }}
-      >
-        {numbers}
-      </div>
-      <textarea
-        aria-label={label}
-        data-testid="config-editor"
-        value={value}
-        readOnly={readOnly}
-        spellCheck={false}
-        autoCapitalize="off"
-        autoComplete="off"
-        autoCorrect="off"
-        wrap="off"
-        rows={rows}
-        onChange={(e) => onChange(e.target.value)}
-        onScroll={(e) => {
-          if (gutter.current) gutter.current.scrollTop = e.currentTarget.scrollTop
-        }}
-        onKeyDown={(e) => {
-          if (e.key !== 'Tab' || readOnly || e.shiftKey) return
-          // Tab indents (two spaces) instead of leaving the editor; Esc then Tab still moves focus.
-          e.preventDefault()
-          const el = e.currentTarget
-          const { selectionStart: s, selectionEnd: end } = el
-          const next = value.slice(0, s) + '  ' + value.slice(end)
-          onChange(next)
-          requestAnimationFrame(() => el.setSelectionRange(s + 2, s + 2))
-        }}
-        className={cn(editorCls, 'overflow-auto scrollbar-thin')}
-        style={{ height: `${rows * 20 + 24}px` }}
-      />
-    </div>
-  )
+/** Where a problem sits in the text, for the editor's gutter marker. */
+function problemMarkers(t: Messages, text: string, p: ConfigProblem): EditorMarker[] | undefined {
+  let line: number | undefined
+  if (p.kind === 'parse') line = jsonErrorLine(text, p.message)
+  else if (p.kind === 'badKey') {
+    const at = text.indexOf(JSON.stringify(p.key))
+    line = at >= 0 ? lineAt(text, at) : undefined
+  } else if (p.kind === 'notObject') line = 1
+  return line ? [{ line, message: problemText(t, p) }] : undefined
 }
 
 function problemText(t: Messages, p: ConfigProblem): string {
@@ -298,12 +271,15 @@ function problemText(t: Messages, p: ConfigProblem): string {
   }
 }
 
-function EditorStatus({ t, problem, size }: { t: Messages; problem?: ConfigProblem; size?: number }) {
+function EditorStatus({ t, problem, line, size }: { t: Messages; problem?: ConfigProblem; line?: number; size?: number }) {
   if (problem)
     return (
-      <p role="status" className="flex min-w-0 items-start gap-1.5 font-desc text-sm text-danger-fg [overflow-wrap:anywhere]">
+      <p role="status" className="flex min-w-0 items-start gap-1.5 font-desc text-sm text-danger-fg [overflow-wrap:anywhere]" data-testid="config-problem">
         <CircleX className="mt-0.5 size-4 shrink-0" aria-hidden />
-        {problemText(t, problem)}
+        <span>
+          {line !== undefined && <span className="mr-1.5 font-medium tabular-nums">{t.editor.line(line)}</span>}
+          {problemText(t, problem)}
+        </span>
       </p>
     )
   const pct = Math.min(100, ((size ?? 0) / CONFIG_MAX_BYTES) * 100)
@@ -383,42 +359,6 @@ function KeyList({ label, keys, tone }: { label: string; keys: string[]; tone: '
   )
 }
 
-function DiffView({ before, after }: { before: JsonObject; after: JsonObject }) {
-  const t = useT()
-  const rows = React.useMemo(() => foldDiff(lineDiff(pretty(before), pretty(after))), [before, after])
-  return (
-    <div className="max-h-[50vh] overflow-auto rounded-lg border border-border-light bg-surface font-mono text-xs leading-5 scrollbar-thin" data-testid="config-diff">
-      <table className="w-full border-collapse">
-        <tbody>
-          {rows.map((r, i) =>
-            r.op === 'skip' ? (
-              <tr key={i} className="bg-fill-weak text-description">
-                <td colSpan={3} className="px-3 py-0.5 font-sans text-xs">
-                  {t.config.linesHidden(r.count)}
-                </td>
-              </tr>
-            ) : (
-              <tr
-                key={i}
-                className={cn(r.op === '+' && 'bg-success-bg', r.op === '-' && 'bg-danger-bg')}
-              >
-                <td className="w-8 select-none px-1.5 text-right align-top text-helper tabular-nums">{r.a ?? ''}</td>
-                <td className="w-8 select-none px-1.5 text-right align-top text-helper tabular-nums">{r.b ?? ''}</td>
-                <td className="whitespace-pre px-2 align-top text-title">
-                  <span className={cn('mr-1 select-none', r.op === '+' ? 'text-success-fg' : r.op === '-' ? 'text-danger-fg' : 'text-helper')}>
-                    {r.op}
-                  </span>
-                  {r.text}
-                </td>
-              </tr>
-            ),
-          )}
-        </tbody>
-      </table>
-    </div>
-  )
-}
-
 function ReviewDialog({
   open,
   onOpenChange,
@@ -464,7 +404,7 @@ function ReviewDialog({
           </div>
           <div className="flex flex-col gap-1.5">
             <div className="text-sm font-medium text-subtitle">{t.config.lineDiff}</div>
-            <DiffView before={before} after={after} />
+            <CodeDiff before={pretty(before)} after={pretty(after)} testId="config-diff" />
           </div>
         </div>
       </DialogContent>
@@ -483,6 +423,7 @@ function HistorySection({
   project,
   env,
   current,
+  currentDoc,
   canWrite,
   onRolledBack,
   onError,
@@ -491,6 +432,7 @@ function HistorySection({
   project: string
   env: Environment
   current: number
+  currentDoc: JsonObject
   canWrite: boolean
   onRolledBack: (d: ConfigDocument) => void
   onError: (e: unknown) => void
@@ -582,6 +524,7 @@ function HistorySection({
         env={env.id}
         version={viewing}
         current={current}
+        currentDoc={currentDoc}
         canWrite={canWrite}
         onClose={() => setViewing(null)}
         onRollback={(n) => setConfirm(n)}
@@ -605,6 +548,7 @@ function VersionDialog({
   env,
   version,
   current,
+  currentDoc,
   canWrite,
   onClose,
   onRollback,
@@ -614,6 +558,7 @@ function VersionDialog({
   env: string
   version: number | null
   current: number
+  currentDoc: JsonObject
   canWrite: boolean
   onClose: () => void
   onRollback: (n: number) => void
@@ -627,6 +572,9 @@ function VersionDialog({
     staleTime: Infinity,
   })
   const text = detail.data ? pretty(detail.data.document as JsonObject) : ''
+  const [view, setView] = React.useState<'doc' | 'compare'>('doc')
+  React.useEffect(() => setView('doc'), [version])
+  const comparable = version !== null && version !== current
   return (
     <Dialog open={version !== null} onOpenChange={(o) => !o && onClose()}>
       <DialogContent
@@ -650,9 +598,25 @@ function VersionDialog({
         ) : !detail.data ? (
           <Skeleton className="h-40 w-full" />
         ) : (
-          <pre className="max-h-[55vh] overflow-auto rounded-lg border border-border-light bg-fill-weak p-3 font-mono text-xs leading-5 text-title scrollbar-thin">
-            {text}
-          </pre>
+          <div className="flex flex-col gap-3">
+            {comparable && (
+              <Segmented<'doc' | 'compare'>
+                size="sm"
+                value={view}
+                onChange={setView}
+                aria-label={t.config.viewMode}
+                options={[
+                  { value: 'doc', label: t.config.viewDocument },
+                  { value: 'compare', label: t.config.viewCompare(current) },
+                ]}
+              />
+            )}
+            {view === 'compare' && comparable ? (
+              <CodeDiff before={text} after={pretty(currentDoc)} testId="config-version-diff" />
+            ) : (
+              <CodeEditor value={text} language="json" readOnly aria-label={t.config.versionTitle(version ?? 0)} minLines={6} maxLines={22} testId="config-version" />
+            )}
+          </div>
         )}
       </DialogContent>
     </Dialog>

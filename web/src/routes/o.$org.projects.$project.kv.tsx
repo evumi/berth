@@ -22,7 +22,9 @@ import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
-import { Field, IconInput, Input, Textarea } from '@/components/ui/input'
+import { Field, IconInput, Input } from '@/components/ui/input'
+import { CodeEditor } from '@/components/code-editor'
+import { looksLikeJson } from '@/lib/code-edit'
 
 export const Route = createFileRoute('/o/$org/projects/$project/kv')({
   validateSearch: (s: Record<string, unknown>): { env?: string } => (typeof s.env === 'string' ? { env: s.env } : {}),
@@ -384,15 +386,17 @@ function KvKeyDialog({ org, project, env, item, onClose }: { org: string; projec
                   />
                 )}
               </div>
-              <Textarea
+              <CodeEditor
                 id="kv-value"
                 value={value}
                 readOnly={!editable}
-                onChange={(e) => setValue(e.target.value)}
-                rows={8}
-                spellCheck={false}
-                className="min-h-40 font-mono text-[13px] leading-5 [overflow-wrap:anywhere]"
-                aria-invalid={!!errFor('value') || undefined}
+                onChange={setValue}
+                language={encoding === 'utf8' && looksLikeJson(value) ? 'json' : 'plain'}
+                autoClose={false}
+                minLines={8}
+                maxLines={18}
+                invalid={!!errFor('value')}
+                testId="kv-value"
               />
               {errFor('value') && (
                 <p className="font-desc text-xs text-danger-fg" role="alert">

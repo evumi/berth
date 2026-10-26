@@ -732,6 +732,20 @@ test('config: edit, review the diff, save, then roll back against the real API',
   await page.getByRole('button', { name: 'Review changes' }).click()
   dialog = page.getByRole('dialog')
   await expect(dialog.getByTestId('config-diff')).toContainText('"beta": true')
+  // Under the production CSP: the editor's WebAssembly highlighter ran, and the diff view's
+  // theme <style> (nonce'd, in its shadow root) applied. The CSP test at the end asserts that
+  // nothing on the way was blocked.
+  await expect(page.locator('[data-code-language="json"] span[style*="--hl-key"]').first()).toBeAttached()
+  await expect(dialog.getByTestId('config-diff').locator('span[style*="--hl-key"]').first()).toBeVisible()
+  expect(
+    await dialog
+      .getByTestId('config-diff')
+      .locator('diffs-container')
+      .evaluate((el) => {
+        const style = el.shadowRoot?.querySelector<HTMLStyleElement>('style[data-theme-css]')
+        return !!style && !!style.sheet && style.sheet.cssRules.length > 0
+      }),
+  ).toBe(true)
   await expect(dialog.getByText('payment_token', { exact: true })).toBeVisible()
   await shot('40-config-diff')
   put = save(/\/environments\/env_[a-z0-9]+\/config$/)
