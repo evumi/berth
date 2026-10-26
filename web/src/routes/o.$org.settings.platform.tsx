@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ExternalLink, ShieldAlert } from 'lucide-react'
+import { ExternalLink, Server, ShieldAlert } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { PanelCert, PanelDnsCheck, PanelDomainState } from '@/lib/types'
@@ -307,9 +307,12 @@ function PanelDomainForm({ s }: { s: PanelDomainState }) {
         </Callout>
       )}
       {s.grpc_address && (
-        <Callout title={t.panelDomain.agentsTitle}>
-          {t.panelDomain.agentsBody(s.grpc_address)}
-        </Callout>
+        <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 px-1 font-desc text-xs text-description">
+          <Server className="size-3.5 shrink-0" aria-hidden />
+          {t.panelDomain.agentsNote[0]}
+          <Mono className="text-xs text-title">{s.grpc_address}</Mono>
+          {t.panelDomain.agentsNote[1]}
+        </p>
       )}
 
       <ConfirmDialog

@@ -1166,8 +1166,7 @@ export const en: Messages = {
     githubBody: 'The GitHub App\'s Setup URL and Webhook URL are configured on GitHub; the panel cannot change them. After switching, set them to:',
     setupUrl: 'Setup URL',
     webhookUrl: 'Webhook URL',
-    agentsTitle: 'Nothing to change on nodes',
-    agentsBody: (addr: string) => `Nodes keep connecting to the panel at ${addr} (gRPC); switching the domain does not touch it.`,
+    agentsNote: ['Nodes connect to the panel at', 'and are not affected by the domain.'] as const,
   },
   terminal: {
     warning: 'Commands run in the live container; the terminal can see environment variable values',
