@@ -3,6 +3,8 @@
 //	berth-agent enroll --panel HOST:7001 --token TOKEN --ca-sha256 FP [--data-dir DIR]
 //	berth-agent run    --panel HOST:7001 [--data-dir DIR] [--backend-ip IP] [--traefik-api URL]
 //	berth-agent trust-registry --server HOST:PORT [--data-dir DIR] [--certs-dir DIR]
+//	berth-agent setup-runtime --name runsc --path /usr/local/bin/runsc [--daemon-json FILE] [--remove] [--dry-run]
+//	berth-agent setup-runtime --check --name runsc
 //
 // enroll also reads the token from BERTH_JOIN_TOKEN, so it stays out of argv.
 package main
@@ -21,6 +23,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent"
 	"github.com/evumi/berth/internal/agent/build"
+	"github.com/evumi/berth/internal/agent/dockerconf"
 	"github.com/evumi/berth/internal/debugsrv"
 	"github.com/evumi/berth/internal/selfupdate"
 )
@@ -48,6 +51,8 @@ func main() {
 		err = run(ctx, os.Args[2:])
 	case "trust-registry":
 		err = trustRegistry(os.Args[2:])
+	case "setup-runtime":
+		err = setupRuntime(ctx, os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
@@ -61,7 +66,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: berth-agent enroll|run|trust-registry|version [flags]")
+	fmt.Fprintln(os.Stderr, "usage: berth-agent enroll|run|trust-registry|setup-runtime|version [flags]")
 }
 
 func enroll(ctx context.Context, args []string) error {
@@ -212,3 +217,74 @@ func trustRegistry(args []string) error {
 	}
 	return agent.TrustRegistry(*certsDir, *server, []byte(id.CAPEM))
 }
+
+// ---- setup-runtime subcommand (owner: agent-runtime) ----
+
+// setupRuntime adds or removes a container runtime (e.g. gVisor's "runsc") in Docker's
+// daemon.json, or — with --check — reports whether the running Docker daemon already advertises
+// one. Install scripts are meant to call it so a runtime change never needs a hand-edited JSON
+// file; --check lets them confirm a restart picked it up.
+func setupRuntime(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("setup-runtime", flag.ExitOnError)
+	name := fs.String("name", "", "container runtime name (e.g. runsc)")
+	path := fs.String("path", "", "absolute path to the runtime binary (required unless --remove or --check)")
+	daemonJSON := fs.String("daemon-json", "/etc/docker/daemon.json", "path to Docker's daemon.json")
+	remove := fs.Bool("remove", false, "remove the runtime entry instead of adding/updating it")
+	dryRun := fs.Bool("dry-run", false, "print the resulting daemon.json to stdout; write nothing")
+	check := fs.Bool("check", false, "report whether Docker already reports this runtime, instead of editing daemon.json")
+	_ = fs.Parse(args)
+
+	if *name == "" {
+		return errors.New("setup-runtime needs --name")
+	}
+	if err := dockerconf.ValidateName(*name); err != nil {
+		return err
+	}
+
+	if *check {
+		have, err := dockerconf.CheckRuntime(ctx, *name)
+		if err != nil {
+			return err
+		}
+		if !have {
+			fmt.Println("absent")
+			os.Exit(3)
+		}
+		fmt.Println("present")
+		return nil
+	}
+
+	if !*remove {
+		if *path == "" {
+			return errors.New("setup-runtime needs --path (unless --remove or --check)")
+		}
+		if err := dockerconf.ValidatePath(*path); err != nil {
+			return err
+		}
+	}
+
+	res, err := dockerconf.Apply(*daemonJSON, *name, *path, *remove, *dryRun)
+	if err != nil {
+		if errors.Is(err, dockerconf.ErrInvalidJSON) {
+			fmt.Fprintln(os.Stderr, "berth-agent:", err)
+			os.Exit(2)
+		}
+		return err
+	}
+
+	if *dryRun {
+		fmt.Println(string(res.JSON))
+		return nil
+	}
+	switch {
+	case !res.Changed:
+		fmt.Println("unchanged")
+	case *remove:
+		fmt.Println("removed")
+	default:
+		fmt.Println("changed: docker must be restarted to load the runtime")
+	}
+	return nil
+}
+
+// ---- end setup-runtime ----

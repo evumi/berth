@@ -629,6 +629,15 @@ behaves exactly as in P0 (nodes publish on their `--backend-ip`, LAN mode).
   on `<data dir>/traefik/dynamic` mounted at the same path) and installs
   `berth-agent.service`. Join command:
   `curl -fsSL <panel>/install.sh | sh -s -- --panel <grpc> --token <t> --ca-sha256 <fp> [--ingress]`.
+- **Container runtimes**: `berth-agent setup-runtime --name runsc --path <bin> [--daemon-json
+  FILE] [--remove] [--dry-run]` merges or removes a runtime entry in Docker's daemon.json —
+  decode into `map[string]json.RawMessage`, touch only the named entry under `"runtimes"`,
+  write atomically (temp file, fsync, rename, fsync the directory) with a `.bak` of the
+  previous content, keep the file's mode and owner — so every other daemon.json key and every
+  other runtime round-trips untouched. `--check` instead reports whether a running daemon
+  already advertises the runtime (the moby client's `Info().Runtimes`), for a caller that just
+  restarted Docker to load one. Install scripts use this instead of hand-editing JSON to set up
+  gVisor; restarting Docker afterward restarts every container on that node.
 - **ACL policy** (rendered from the node list, pushed only when it changes, every 30 s and on
   node changes): one host alias per node with a verified tailnet IP; ingress nodes may reach
   workers' published port range (Docker's ephemeral range, `32768-60999`, configurable);
