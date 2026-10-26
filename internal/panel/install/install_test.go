@@ -149,8 +149,11 @@ func TestCheckArgs(t *testing.T) {
 	}
 	for _, sh := range shells() {
 		out, err := run(sh, "--panel", goodPanel, "--token="+goodToken, "--ca-sha256", goodFP, "--ingress", "--hostname", "node-1.lan", "--backend-ip", "10.0.0.2", "--check-args")
-		if err != nil || !strings.Contains(out, "panel="+goodPanel+"\n") || !strings.Contains(out, "ingress=1\n") || !strings.Contains(out, "hostname=node-1.lan\n") {
+		if err != nil || !strings.Contains(out, "panel="+goodPanel+"\n") || !strings.Contains(out, "ingress=1\n") || !strings.Contains(out, "hostname=node-1.lan\n") || !strings.Contains(out, "gvisor=1\n") {
 			t.Fatalf("%s: %v\n%s", sh, err, out)
+		}
+		if out, err := run(sh, "--panel", goodPanel, "--token", goodToken, "--ca-sha256", goodFP, "--no-gvisor", "--check-args"); err != nil || !strings.Contains(out, "gvisor=0\n") {
+			t.Fatalf("%s --no-gvisor: %v\n%s", sh, err, out)
 		}
 		if out, err := run(sh, "--panel", "[fd7a::1]:7001", "--token", goodToken, "--ca-sha256", goodFP, "--check-args"); err != nil {
 			t.Fatalf("%s: IPv6 panel rejected: %s", sh, out)
@@ -255,6 +258,8 @@ func TestInstallFlow(t *testing.T) {
 		"--entrypoints.traefik.address=127.0.0.1:8082",
 		"--metrics.prometheus.addrouterslabels=true",
 		"systemctl daemon-reload", "systemctl enable berth-agent.service", "systemctl restart berth-agent.service",
+		// gVisor is on by default; the stub agent says Docker already has runsc.
+		"agent setup-runtime --check --name runsc",
 	} {
 		if !strings.Contains(c, want) {
 			t.Fatalf("missing call %q in:\n%s", want, c)
@@ -272,6 +277,29 @@ func TestInstallFlow(t *testing.T) {
 	}
 	if fi, err := os.Stat(filepath.Join(root, "usr/local/bin/berth-agent")); err != nil || fi.Mode().Perm() != 0o755 {
 		t.Fatalf("agent binary: %v", err)
+	}
+
+	// --no-gvisor leaves Docker alone.
+	_ = os.Remove(logf)
+	_ = os.RemoveAll(filepath.Join(root, "var/lib/berth/agent"))
+	if out, err := run("--panel", goodPanel, "--token", goodToken, "--ca-sha256", goodFP, "--no-gvisor"); err != nil {
+		t.Fatalf("install --no-gvisor: %v\n%s", err, out)
+	}
+	if calls, _ := os.ReadFile(logf); strings.Contains(string(calls), "setup-runtime") {
+		t.Fatalf("--no-gvisor touched the runtime:\n%s", calls)
+	}
+
+	// --gvisor-only needs no join arguments: it downloads and checks the panel's agent and sets
+	// up gVisor with it. Docker already has runsc here, so nothing is restarted.
+	_ = os.Remove(logf)
+	out, err = run("--gvisor-only")
+	if err != nil || !strings.Contains(out, "gVisor is active") {
+		t.Fatalf("--gvisor-only: %v\n%s", err, out)
+	}
+	calls, _ = os.ReadFile(logf)
+	if !strings.Contains(string(calls), "agent setup-runtime --check --name runsc") ||
+		strings.Contains(string(calls), "systemctl restart") || strings.Contains(string(calls), "enroll") {
+		t.Fatalf("--gvisor-only calls:\n%s", calls)
 	}
 
 	// A swapped binary is refused even when the same origin serves a matching .sha256: the
