@@ -894,7 +894,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await page.getByRole('button', { name: '保存', exact: true }).click()
         await expect(page.getByText('切换之前，面板继续使用 https://panel.harbor.dev', { exact: false })).toBeVisible()
         await expect(page.getByTestId('panel-github-urls').getByText('https://berth.harbor.dev/api/v1/github/webhook')).toBeVisible()
-        await expect(page.getByText('节点继续通过 203.0.113.10:7001 连接面板', { exact: false })).toBeVisible()
+        await expect(page.getByText('203.0.113.10:7001', { exact: true })).toBeVisible()
         await noToasts(page)
         await shot(page, n('50j-panel-domain-moving'))
       })

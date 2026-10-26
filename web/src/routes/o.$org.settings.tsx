@@ -41,6 +41,8 @@ function SettingsLayout() {
                 key={tab.key}
                 to={tab.to}
                 params={{ org }}
+                // The router's own active state includes child routes; match ours (exact for General).
+                activeOptions={{ exact: 'exact' in tab }}
                 aria-current={active ? 'page' : undefined}
                 className={cn(
                   'flex h-9 shrink-0 items-center whitespace-nowrap rounded-full px-3 text-base font-medium text-subtitle transition-colors hover:bg-fill-weak hover:text-title max-lg:border max-lg:border-border-light',
