@@ -2,7 +2,8 @@ import * as React from 'react'
 import { TriangleAlert } from 'lucide-react'
 import type { DatabaseKind } from '@/lib/types'
 import { useT } from '@/i18n'
-import { CopyButton, Segmented } from './common'
+import { Segmented } from './common'
+import { CodeBlock } from './code-block'
 
 // docs/API.md "Backups": restore is manual, one command (or a few steps) per kind.
 const RESTORE: Record<DatabaseKind, { cmd?: string }> = {
@@ -35,13 +36,7 @@ export function RestoreSteps({ kind: fixed }: { kind?: DatabaseKind }) {
       )}
       <p className="font-desc text-base text-body">{t.backups.restoreSteps[kind]}</p>
       {r.cmd && (
-        <div className="overflow-hidden rounded-md border border-term-border bg-term-bg">
-          <div className="flex items-center justify-between border-b border-term-border py-1 pl-3 pr-1.5">
-            <span className="font-mono text-[11px] text-term-muted">$</span>
-            <CopyButton value={r.cmd} label={t.common.copy} className="h-6 bg-white/10 px-2.5 text-xs text-term-fg hover:bg-white/20 [&_svg]:size-3" />
-          </div>
-          <pre className="overflow-x-auto whitespace-pre px-3 py-3 font-mono text-xs leading-5 text-term-fg scrollbar-thin">{r.cmd}</pre>
-        </div>
+        <CodeBlock code={r.cmd} language="bash" tone="terminal" label="$" copyLabel={t.common.copy} testId="restore-command" />
       )}
       <p className="flex items-start gap-1.5 font-desc text-xs text-warning-fg">
         <TriangleAlert className="mt-px size-3.5 shrink-0" />

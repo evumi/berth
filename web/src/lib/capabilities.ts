@@ -69,6 +69,7 @@ export const KV_SNIPPETS = [
   {
     id: 'node-redis',
     label: 'node-redis',
+    lang: 'javascript',
     code: `import { createClient } from 'redis'
 
 const kv = createClient({ url: process.env.BERTH_KV_URL })
@@ -81,6 +82,7 @@ console.log(await kv.get(key('greeting')))`,
   {
     id: 'ioredis',
     label: 'ioredis',
+    lang: 'javascript',
     code: `import Redis from 'ioredis'
 
 // keyPrefix adds BERTH_KV_PREFIX to every command's keys.
@@ -92,6 +94,7 @@ console.log(await kv.get('greeting'))`,
   {
     id: 'go-redis',
     label: 'go-redis',
+    lang: 'go',
     code: `opt, err := redis.ParseURL(os.Getenv("BERTH_KV_URL"))
 if err != nil {
 	log.Fatal(err)
@@ -107,6 +110,7 @@ fmt.Println(v)`,
   {
     id: 'python',
     label: 'Python',
+    lang: 'python',
     code: `import os
 import redis
 

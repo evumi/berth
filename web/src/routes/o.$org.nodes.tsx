@@ -8,7 +8,8 @@ import type { BerthNode, JoinTokenResult } from '@/lib/types'
 import { fmtCpu, fmtMem } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
-import { CopyButton, ErrorState, Mono, NodeStatusBadge, PageHeader } from '@/components/common'
+import { ErrorState, Mono, NodeStatusBadge, PageHeader } from '@/components/common'
+import { CodeBlock } from '@/components/code-block'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -458,18 +459,20 @@ function AddNodeDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v
           )}
           {result ? (
             <div className="flex flex-col gap-3 animate-fade-in">
-              <div className="overflow-hidden rounded-md border border-term-border bg-term-bg">
-                <div className="flex items-center justify-between border-b border-term-border py-1.5 pl-3 pr-1.5">
-                  <span className="flex items-center gap-1.5 font-mono text-[11px] text-term-muted">
-                    <Terminal className="size-3.5" />
+              <CodeBlock
+                code={result.command}
+                language="bash"
+                tone="terminal"
+                wrap
+                copyLabel={t.common.copy}
+                testId="node-install-command"
+                label={
+                  <>
+                    <Terminal />
                     root@new-node:~#
-                  </span>
-                  <CopyButton value={result.command} label={t.common.copy} className="h-7 bg-white/10 text-term-fg hover:bg-white/20" />
-                </div>
-                <pre className="overflow-x-auto whitespace-pre-wrap break-all px-3 py-3 font-mono text-xs leading-5 text-term-fg scrollbar-thin">
-                  {result.command}
-                </pre>
-              </div>
+                  </>
+                }
+              />
               <Callout tone="warn" title={t.nodes.shownOnce}>
                 {t.nodes.expires(fmtDateTime(lang, result.expires_at))}
               </Callout>

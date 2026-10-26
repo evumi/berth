@@ -11,7 +11,7 @@ import { errorText, useT } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
-import { CopyButton, ErrorState, PageHeader, Segmented } from '@/components/common'
+import { ErrorState, PageHeader, Segmented } from '@/components/common'
 import { EnvTabs } from '@/components/env-tabs'
 import { visibleEnvs } from '@/components/preview'
 import { CapabilityGate } from '@/components/capabilities'
@@ -24,6 +24,7 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { Field, IconInput, Input } from '@/components/ui/input'
 import { CodeEditor } from '@/components/code-editor'
+import { CodeBlock } from '@/components/code-block'
 import { looksLikeJson } from '@/lib/code-edit'
 
 export const Route = createFileRoute('/o/$org/projects/$project/kv')({
@@ -431,17 +432,12 @@ function KvConnect() {
           <code className="rounded-xs bg-fill-weak px-1.5 py-0.5 font-mono text-xs text-title">BERTH_KV_URL</code>
           <code className="rounded-xs bg-fill-weak px-1.5 py-0.5 font-mono text-xs text-title">BERTH_KV_PREFIX</code>
         </div>
-        <div className="min-w-0 overflow-hidden rounded-lg border border-border-light bg-fill-weak">
-          <div className="flex items-center justify-between gap-2 border-b border-border-light py-1 pl-1 pr-1">
-            <div className="min-w-0 overflow-x-auto scrollbar-none">
-              <Segmented<KvSnippetId> size="sm" value={lang} onChange={setLang} options={KV_SNIPPETS.map((s) => ({ value: s.id, label: s.label }))} className="border-transparent bg-transparent" />
-            </div>
-            <CopyButton value={snippet.code} className="shrink-0" />
-          </div>
-          <pre className="overflow-x-auto p-3 font-mono text-xs leading-5 text-title scrollbar-thin" data-testid="kv-snippet">
-            {snippet.code}
-          </pre>
-        </div>
+        <CodeBlock
+          code={snippet.code}
+          language={snippet.lang}
+          testId="kv-snippet"
+          tabs={<Segmented<KvSnippetId> size="sm" value={lang} onChange={setLang} options={KV_SNIPPETS.map((s) => ({ value: s.id, label: s.label }))} className="border-transparent bg-transparent" />}
+        />
         <Callout>{t.kv.prefixNote}</Callout>
       </CardBody>
     </Card>

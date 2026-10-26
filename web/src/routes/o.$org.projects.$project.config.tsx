@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { Braces, CircleCheck, CircleX, Eye, FileDiff, History, RotateCcw, Undo2, WandSparkles } from 'lucide-react'
+import { Braces, CircleCheck, CircleX, Eye, FileDiff, History, RotateCcw, Undo2 } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { ConfigDocument, ConfigVersion, ConfigWarning, Environment } from '@/lib/types'
@@ -10,7 +10,6 @@ import {
   CONFIG_SNIPPET,
   type ConfigProblem,
   type JsonObject,
-  keyDiff,
   pretty,
   sameDocument,
   validateConfig,
@@ -22,7 +21,8 @@ import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { CopyButton, ErrorState, PageHeader, Segmented } from '@/components/common'
 import { CodeEditor, type EditorMarker } from '@/components/code-editor'
-import { CodeDiff } from '@/components/code-diff'
+import { CodeBlock } from '@/components/code-block'
+import { JsonDiffView } from '@/components/json-diff-view'
 import { jsonErrorLine, lineAt } from '@/lib/code-edit'
 import { EnvTabs } from '@/components/env-tabs'
 import { envLabel, visibleEnvs } from '@/components/preview'
@@ -32,6 +32,7 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
+import { Tooltip } from '@/components/ui/menu'
 
 export const Route = createFileRoute('/o/$org/projects/$project/config')({
   validateSearch: (s: Record<string, unknown>): { env?: string } => (typeof s.env === 'string' ? { env: s.env } : {}),
@@ -193,24 +194,26 @@ function ConfigEditor({ org, project, env, canWrite }: { org: string; project: s
           minLines={12}
           maxLines={28}
           testId="config-editor"
+          dot={!v.ok ? 'removed' : dirty ? 'changed' : 'neutral'}
+          title={envName}
+          filename="config.json"
+          headerActions={
+            canWrite && (
+              <>
+                <IconAction label={t.config.format} disabled={!v.ok} onClick={() => v.ok && setText(pretty(v.value))}>
+                  <Braces />
+                </IconAction>
+                <IconAction label={t.config.discard} disabled={!dirty} onClick={() => setText(pretty(stored))}>
+                  <Undo2 />
+                </IconAction>
+              </>
+            )
+          }
         />
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <EditorStatus t={t} problem={v.ok ? undefined : v.problem} line={v.ok ? undefined : problemMarkers(t, text, v.problem)?.[0]?.line} size={v.ok ? v.size : undefined} />
           {canWrite && (
             <div className="flex flex-wrap gap-2 max-sm:[&>*]:flex-1">
-              <Button
-                variant="outline"
-                disabled={!v.ok}
-                onClick={() => v.ok && setText(pretty(v.value))}
-                title={t.config.format}
-              >
-                <WandSparkles />
-                {t.config.format}
-              </Button>
-              <Button variant="outline" disabled={!dirty} onClick={() => setText(pretty(stored))}>
-                <Undo2 />
-                {t.config.discard}
-              </Button>
               <Button variant="primary" disabled={!v.ok || !dirty || conflict} onClick={() => setReviewing(true)}>
                 <FileDiff />
                 {dirty || !v.ok ? t.config.review : t.config.noChanges}
@@ -227,6 +230,7 @@ function ConfigEditor({ org, project, env, canWrite }: { org: string; project: s
           envName={envName}
           before={stored}
           after={v.value}
+          beforeLabel={base.version > 0 ? t.config.versionLabel(base.version) : t.config.emptyDocument}
           nextVersion={base.version + 1}
           saving={save.isPending}
           onSave={() => save.mutate(v.value)}
@@ -330,32 +334,10 @@ function EmptyIntro() {
       <div className="flex flex-col gap-2">
         <h3 className="text-base font-medium text-title">{t.config.howTitle}</h3>
         <p className="font-desc text-sm text-description">{t.config.howBody}</p>
-        <div className="min-w-0 overflow-hidden rounded-lg border border-border-light bg-fill-weak">
-          <div className="flex items-center justify-between border-b border-border-light py-1 pl-3 pr-1">
-            <span className="font-mono text-xs text-description">JavaScript</span>
-            <CopyButton value={CONFIG_SNIPPET} />
-          </div>
-          <pre className="overflow-x-auto p-3 font-mono text-xs leading-5 text-title scrollbar-thin">{CONFIG_SNIPPET}</pre>
-        </div>
+        <CodeBlock code={CONFIG_SNIPPET} language="javascript" label="JavaScript" testId="config-snippet" />
         <p className="font-desc text-sm text-description">{t.config.howEtag}</p>
       </div>
     </Card>
-  )
-}
-
-function KeyList({ label, keys, tone }: { label: string; keys: string[]; tone: 'ok' | 'danger' | 'warn' }) {
-  if (keys.length === 0) return null
-  return (
-    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-      <Badge tone={tone}>
-        {label} {keys.length}
-      </Badge>
-      {keys.map((k) => (
-        <code key={k} className="max-w-full truncate rounded-xs bg-fill-weak px-1.5 py-px font-mono text-xs text-title">
-          {k}
-        </code>
-      ))}
-    </div>
   )
 }
 
@@ -365,6 +347,7 @@ function ReviewDialog({
   envName,
   before,
   after,
+  beforeLabel,
   nextVersion,
   saving,
   onSave,
@@ -374,18 +357,18 @@ function ReviewDialog({
   envName: string
   before: JsonObject
   after: JsonObject
+  beforeLabel: string
   nextVersion: number
   saving: boolean
   onSave: () => void
 }) {
   const t = useT()
-  const kd = keyDiff(before, after)
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         title={t.config.reviewTitle}
         description={t.config.reviewBody(envName)}
-        className="sm:max-w-3xl"
+        className="sm:max-w-5xl"
         footer={
           <>
             <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
@@ -395,18 +378,7 @@ function ReviewDialog({
           </>
         }
       >
-        <div className="flex flex-col gap-3">
-          <div className="flex flex-col gap-1.5">
-            <div className="text-sm font-medium text-subtitle">{t.config.keysSummary}</div>
-            <KeyList label={t.config.keysAdded} keys={kd.added} tone="ok" />
-            <KeyList label={t.config.keysChanged} keys={kd.changed} tone="warn" />
-            <KeyList label={t.config.keysRemoved} keys={kd.removed} tone="danger" />
-          </div>
-          <div className="flex flex-col gap-1.5">
-            <div className="text-sm font-medium text-subtitle">{t.config.lineDiff}</div>
-            <CodeDiff before={pretty(before)} after={pretty(after)} testId="config-diff" />
-          </div>
-        </div>
+        <JsonDiffView before={before} after={after} beforeLabel={beforeLabel} afterLabel={t.config.yourEdits} testId="config-diff" />
       </DialogContent>
     </Dialog>
   )
@@ -580,7 +552,7 @@ function VersionDialog({
       <DialogContent
         title={version !== null ? t.config.versionTitle(version) : ''}
         description={detail.data ? `${actionText(t, detail.data)} · ${t.config.versionMeta(detail.data.created_by_email || t.config.someone, fmtDateTime(lang, detail.data.created_at))}` : undefined}
-        className="sm:max-w-3xl"
+        className={view === 'compare' && comparable ? 'sm:max-w-5xl' : 'sm:max-w-3xl'}
         footer={
           <>
             {detail.data && <CopyButton value={text} label={t.common.copy} />}
@@ -612,13 +584,40 @@ function VersionDialog({
               />
             )}
             {view === 'compare' && comparable ? (
-              <CodeDiff before={text} after={pretty(currentDoc)} testId="config-version-diff" />
+              <JsonDiffView
+                before={detail.data.document as JsonObject}
+                after={currentDoc}
+                beforeLabel={t.config.versionLabel(version ?? 0)}
+                afterLabel={t.config.currentVersion(current)}
+                testId="config-version-diff"
+              />
             ) : (
-              <CodeEditor value={text} language="json" readOnly aria-label={t.config.versionTitle(version ?? 0)} minLines={6} maxLines={22} testId="config-version" />
+              <CodeEditor
+                value={text}
+                language="json"
+                readOnly
+                aria-label={t.config.versionTitle(version ?? 0)}
+                minLines={6}
+                maxLines={22}
+                testId="config-version"
+                title={t.config.versionLabel(version ?? 0)}
+                filename="config.json"
+              />
             )}
           </div>
         )}
       </DialogContent>
     </Dialog>
+  )
+}
+
+/** An icon-only action in an editor header, with its name as tooltip and accessible label. */
+function IconAction({ label, disabled, onClick, children }: { label: string; disabled?: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <Tooltip content={label}>
+      <Button size="icon-sm" variant="ghost" aria-label={label} disabled={disabled} onClick={onClick}>
+        {children}
+      </Button>
+    </Tooltip>
   )
 }

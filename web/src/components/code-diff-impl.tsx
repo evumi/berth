@@ -17,38 +17,48 @@ export function prepare(): Promise<void> {
 }
 
 // Custom properties inherit into the diff's shadow root: fonts and colours from our tokens.
+// Removed lines red-tinted, added green-tinted, the changed words in a stronger tint; the
+// gutter carries a red (dashed) or green bar; a side with no line shows Pierre's hatching.
 const vars = {
   '--diffs-font-family': 'var(--font-code)',
   '--diffs-header-font-family': 'var(--font-description)',
-  '--diffs-font-size': '12px',
-  '--diffs-line-height': '20px',
+  '--diffs-font-size': '13px',
+  '--diffs-line-height': '22px',
   '--diffs-tab-size': '2',
+  '--diffs-font-features': '"liga" 0, "calt" 0',
   '--diffs-addition-color-override': 'var(--success)',
   '--diffs-deletion-color-override': 'var(--danger)',
-  '--diffs-bg-addition-override': 'var(--success-bg)',
-  '--diffs-bg-deletion-override': 'var(--danger-bg)',
-  '--diffs-bg-addition-number-override': 'var(--success-bg)',
-  '--diffs-bg-deletion-number-override': 'var(--danger-bg)',
-  '--diffs-bg-addition-emphasis-override': 'color-mix(in oklab, var(--success) 24%, var(--success-bg))',
-  '--diffs-bg-deletion-emphasis-override': 'color-mix(in oklab, var(--danger) 24%, var(--danger-bg))',
+  // Line tints are Pierre's own mix of the background with these colours (about 10%).
+  '--diffs-bg-addition-emphasis-override': 'color-mix(in oklab, var(--success) 28%, transparent)',
+  '--diffs-bg-deletion-emphasis-override': 'color-mix(in oklab, var(--danger) 24%, transparent)',
   '--diffs-fg-number-addition-override': 'var(--success-fg)',
   '--diffs-fg-number-deletion-override': 'var(--danger-fg)',
-  '--diffs-fg-number-override': 'var(--text-helper)',
-  '--diffs-bg-separator-override': 'var(--fill-weak)',
-  '--diffs-bg-buffer-override': 'var(--fill-weak)',
+  '--diffs-fg-number-override': 'var(--hl-gutter)',
+  '--diffs-bg-context-override': 'var(--hl-bg)',
+  '--diffs-bg-context-gutter-override': 'var(--hl-bg)',
+  '--diffs-bg-separator-override': 'var(--hl-panel)',
+  '--diffs-bg-buffer-override': 'var(--fill-medium)',
   '--diffs-bg-selection-override': 'var(--hl-selection)',
 } as React.CSSProperties
+
+// Pierre dashes the removed-line bar against the tinted line colour; dash it against nothing so
+// it reads as a dotted red bar beside the solid green one. (Goes in a nonce'd <style>.)
+const BARS_CSS = `[data-indicators=bars] [data-line-type=change-deletion][data-column-number]::before {
+  background-image: linear-gradient(0deg, transparent 50%, var(--diffs-deletion-base) 50%);
+}`
 
 export default function CodeDiffImpl({
   before,
   after,
   language,
   layout,
+  wrap,
 }: {
   before: string
   after: string
   language: 'json' | 'yaml' | 'bash' | 'text'
   layout: 'split' | 'unified'
+  wrap: boolean
 }) {
   const themeType = useResolvedTheme()
   const options = React.useMemo(
@@ -58,12 +68,14 @@ export default function CodeDiffImpl({
       preferredHighlighter: 'highlights' as const,
       diffStyle: layout,
       disableFileHeader: true,
-      overflow: 'scroll' as const,
-      lineDiffType: 'word' as const,
+      overflow: wrap ? ('wrap' as const) : ('scroll' as const),
+      diffIndicators: 'bars' as const,
+      lineDiffType: 'word-alt' as const,
       // 'simple': the line-info separators print fixed English ("2 unmodified lines").
       hunkSeparators: 'simple' as const,
+      unsafeCSS: BARS_CSS,
     }),
-    [themeType, layout],
+    [themeType, layout, wrap],
   )
   return (
     <MultiFileDiff
