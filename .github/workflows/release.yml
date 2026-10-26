@@ -1,7 +1,7 @@
 # Release on a version tag (v0.0.1, v0.1.0, v1.2.3-rc.1 …):
 #   1. test   go vet + go test -race, web typecheck + unit tests, JS SDK tests
 #   2. build  berth-panel / berth-agent for linux amd64 + arm64, web UI embedded, GitHub Release
-#   3. npm    @evumi/berth-config at the tag's version
+#   3. npm    @evumi/berth-config at the tag's version, on npmjs.org and on GitHub Packages
 #
 # Secrets: NPM_TOKEN (npm automation token with publish rights on the @evumi scope).
 # GITHUB_TOKEN is provided by Actions.
@@ -150,3 +150,40 @@ jobs:
           dist_tag=latest
           case "$version" in *-*) dist_tag=next ;; esac
           npm publish --access public --tag "$dist_tag"
+
+  # The same package on GitHub Packages (npm.pkg.github.com), next to the repository. It follows
+  # the repository's visibility, so it is private while evumi/berth is.
+  github-packages:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://npm.pkg.github.com
+          scope: "@evumi"
+      - name: Publish @evumi/berth-config to GitHub Packages
+        working-directory: sdk/js
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="${TAG#v}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          pnpm install --frozen-lockfile
+          pnpm run build
+          if npm view "@evumi/berth-config@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "@evumi/berth-config@${version} is already on GitHub Packages"; exit 0
+          fi
+          dist_tag=latest
+          case "$version" in *-*) dist_tag=next ;; esac
+          # Visibility on GitHub Packages follows the repository, not publishConfig.access.
+          npm publish --registry https://npm.pkg.github.com --tag "$dist_tag"
