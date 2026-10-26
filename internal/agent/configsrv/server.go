@@ -50,6 +50,10 @@ type Config struct {
 	Now      func() time.Time
 	// Limiter bounds requests per environment (default 200/s, burst 200).
 	Limiter *configdoc.Limiter
+	// KVPort is the port of the project KV proxy on every gateway (kv.go); <= 0 disables it.
+	KVPort int
+	// KVDial connects the proxy and /v1/kv to a Valkey backend (tests). Default: TCP, 5 s.
+	KVDial func(ctx context.Context, addr string) (net.Conn, error)
 }
 
 type tokenHash struct {
@@ -62,6 +66,7 @@ type entry struct {
 	snap    configdoc.Snapshot
 	tokens  []tokenHash
 	changed chan struct{}
+	kv      *kvEntry // nil: kv is not enabled for the project
 }
 
 type listener struct {
@@ -81,6 +86,9 @@ type Server struct {
 	netGWs    map[string][]string  // network -> gateway addresses listened on
 	failed    map[string]string    // network -> listen error
 	closed    bool
+
+	kvListeners map[string]net.Listener          // gateway address -> KV proxy listener
+	kvConns     map[string]map[net.Conn]struct{} // env id -> open proxied client connections
 }
 
 // New builds a server; call Reconcile to start listening.
@@ -95,7 +103,7 @@ func New(cfg Config) *Server {
 		cfg.Limiter = &configdoc.Limiter{}
 	}
 	s := &Server{cfg: cfg, envs: map[string]*entry{}, byNet: map[string]string{}, listeners: map[string]*listener{},
-		netGWs: map[string][]string{}, failed: map[string]string{}}
+		netGWs: map[string][]string{}, failed: map[string]string{}, kvListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{}}
 	s.http = &http.Server{
 		Handler:           s.mux(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -112,6 +120,7 @@ func (s *Server) mux() http.Handler {
 	m := http.NewServeMux()
 	m.Handle("/v1/config", h)
 	m.Handle("/v1/config/", h)
+	m.Handle("/v1/kv/", http.HandlerFunc(s.serveKV))
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	return m
 }
@@ -130,6 +139,9 @@ func (s *Server) Status() *agentpb.ConfigStatus {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st := &agentpb.ConfigStatus{Running: true, Port: int32(s.cfg.Port)}
+	if s.cfg.KVPort > 0 {
+		st.KvPort = int32(s.cfg.KVPort)
+	}
 	if len(s.failed) > 0 {
 		nets := make([]string, 0, len(s.failed))
 		for n := range s.failed {
@@ -166,7 +178,7 @@ func validate(e *agentpb.EnvConfig) error {
 			return fmt.Errorf("config: environment %s: bad token hash", e.GetEnvId())
 		}
 	}
-	return nil
+	return validateKV(e)
 }
 
 // Apply updates the cache (agentpb.SetConfig). The whole message is refused if any entry is
@@ -187,6 +199,7 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 	}
 	drop := func(id string) {
 		if e, ok := s.envs[id]; ok {
+			s.closeKVConnsLocked(id)
 			close(e.changed) // long polls re-check and find the environment gone
 			delete(s.byNet, e.network)
 			delete(s.envs, id)
@@ -213,7 +226,11 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 			}
 			ne.tokens = append(ne.tokens, th)
 		}
+		ne.kv = newKVEntry(u.GetKv())
 		old := s.envs[u.GetEnvId()]
+		if old != nil && !old.kv.same(ne.kv) {
+			s.closeKVConnsLocked(u.GetEnvId()) // a new backend or user, or kv turned off
+		}
 		switch {
 		case old == nil:
 			ne.changed = make(chan struct{})
@@ -242,32 +259,41 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 // Lookup implements configdoc.Source: the request's local address names the bridge, so the
 // environment; the token must be one of that environment's.
 func (s *Server) Lookup(r *http.Request, tok string) (string, configdoc.Snapshot, <-chan struct{}, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, e, err := s.authLocked(r, tok)
+	if err != nil {
+		return "", configdoc.Snapshot{}, nil, err
+	}
+	return id, e.snap, e.changed, nil
+}
+
+// authLocked finds the environment of the request's bridge and checks the token against it.
+func (s *Server) authLocked(r *http.Request, tok string) (string, *entry, error) {
 	la, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	ta, ok := la.(*net.TCPAddr)
 	if !ok {
-		return "", configdoc.Snapshot{}, nil, configdoc.ErrUnauthorized
+		return "", nil, configdoc.ErrUnauthorized
 	}
 	ip, _ := netip.AddrFromSlice(ta.IP)
 	key := ip.Unmap().String()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	l := s.listeners[key]
 	if l == nil {
-		return "", configdoc.Snapshot{}, nil, configdoc.ErrUnauthorized
+		return "", nil, configdoc.ErrUnauthorized
 	}
 	id, ok := s.byNet[l.network]
 	if !ok {
-		return "", configdoc.Snapshot{}, nil, configdoc.ErrUnavailable
+		return "", nil, configdoc.ErrUnavailable
 	}
 	e := s.envs[id]
 	sum := configdoc.HashToken(tok)
 	now := s.cfg.Now()
 	for _, t := range e.tokens {
 		if configdoc.HashEqual(t.sum, sum) && (t.expires.IsZero() || now.Before(t.expires)) {
-			return id, e.snap, e.changed, nil
+			return id, e, nil
 		}
 	}
-	return "", configdoc.Snapshot{}, nil, configdoc.ErrUnauthorized
+	return "", nil, configdoc.ErrUnauthorized
 }
 
 // Cached lists the cached environment ids (tests, debugging).
@@ -354,6 +380,10 @@ func (s *Server) Reconcile(ctx context.Context) error {
 				_ = l.ln.Close()
 				delete(s.listeners, g)
 			}
+			if l := s.kvListeners[g]; l != nil {
+				_ = l.Close()
+				delete(s.kvListeners, g)
+			}
 		}
 		delete(s.netGWs, name)
 		delete(s.failed, name)
@@ -405,6 +435,7 @@ func (s *Server) listen(nets []Net) bool {
 			s.listeners[key] = &listener{network: n.Name, ln: ln}
 			s.netGWs[n.Name] = append(s.netGWs[n.Name], key)
 			added = true
+			s.listenKVLocked(n.Name, key)
 			go func() {
 				if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 					s.cfg.Log.Warn("config listener stopped", "addr", key, "err", err)
@@ -442,6 +473,10 @@ func (s *Server) Run(ctx context.Context, every time.Duration) {
 func (s *Server) Close() {
 	s.mu.Lock()
 	s.closed = true
+	for g, l := range s.kvListeners {
+		_ = l.Close()
+		delete(s.kvListeners, g)
+	}
 	s.mu.Unlock()
 	_ = s.http.Close()
 }

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/moby/moby/client"
 	"google.golang.org/protobuf/proto"
@@ -20,7 +21,7 @@ func newConfigServer(ctx context.Context, cfg Config, envProxies EnvProxies) (*c
 	if err != nil {
 		return nil, nil, fmt.Errorf("docker client: %w", err)
 	}
-	ccfg := configsrv.Config{Port: cfg.ConfigPort, Docker: configsrv.DockerAPI{Client: cli}, Log: cfg.Logger.With("component", "config")}
+	ccfg := configsrv.Config{Port: cfg.ConfigPort, KVPort: cfg.KVPort, Docker: configsrv.DockerAPI{Client: cli}, Log: cfg.Logger.With("component", "config")}
 	if r, ok := envProxies.(interface{ Refresh(context.Context) error }); ok {
 		ccfg.OnListen = r.Refresh
 	}
@@ -57,3 +58,36 @@ func (d *dispatcher) withConfigURL(ctx context.Context, req *agentpb.RunContaine
 	c.Env["BERTH_CONFIG_URL"] = u
 	return c
 }
+
+// withKVURL points BERTH_KV_URL at this node's KV proxy on the container's network when the
+// panel asked for it (kv_gateway): the panel's placeholder host becomes <gateway>:<kv port>.
+// Without a proxy the placeholder stays and the app cannot connect (the panel shows the node's
+// KV proxy state).
+func (d *dispatcher) withKVURL(req *agentpb.RunContainer) *agentpb.RunContainer {
+	if !req.GetKvGateway() || d.config == nil {
+		return req
+	}
+	raw, ok := req.GetEnv()[EnvKVURL]
+	if !ok {
+		return req
+	}
+	kv, ok := d.config.(interface{ KVURL(network string) string })
+	if !ok {
+		return req
+	}
+	hp := kv.KVURL(req.GetNetwork())
+	if hp == "" {
+		return req
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "redis" {
+		return req
+	}
+	u.Host = hp
+	c := proto.Clone(req).(*agentpb.RunContainer)
+	c.Env[EnvKVURL] = u.String()
+	return c
+}
+
+// EnvKVURL is the variable withKVURL rewrites.
+const EnvKVURL = "BERTH_KV_URL"

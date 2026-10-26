@@ -7,7 +7,7 @@
 - 入口是 Traefik（file provider，由 agent 原子写入）；证书由控制面用 lego 统一签发。
 - 多服务器之间用自建 Headscale + Tailscale 客户端组内网；UDP 被挡时走 HTTPS 443 中继。
 
-设计和约定见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，接口见 [docs/API.md](docs/API.md)，硬性规则见 [AGENTS.md](AGENTS.md)。平台服务（Cron / Config / Queues / Alarms）的一期、二期设计见 [docs/PLATFORM-SERVICES.md](docs/PLATFORM-SERVICES.md)。
+设计和约定见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，接口见 [docs/API.md](docs/API.md)，硬性规则见 [AGENTS.md](AGENTS.md)。平台服务（Cron / Config / KV / Queues / Alarms，按项目开关）的一期、二期设计见 [docs/PLATFORM-SERVICES.md](docs/PLATFORM-SERVICES.md)。
 
 ## 能做什么
 

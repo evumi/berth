@@ -284,6 +284,9 @@ func (f *Feedback) commentBody(ctx context.Context, os store.OrgStore, env *core
 	b.WriteString("| Service | Status | Preview |\n|---|---|---|\n")
 	rows := 0
 	for _, s := range svcs {
+		if s.Platform != "" {
+			continue // platform-managed (the project's Valkey)
+		}
 		ds, err := os.Deployments(ctx, s.ID, env.ID, 1)
 		if err != nil {
 			return "", err

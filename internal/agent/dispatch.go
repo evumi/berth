@@ -54,6 +54,13 @@ type dispatcher struct {
 	config ConfigServer // node-local project config; nil: SetConfig is refused
 
 	updater *selfUpdater // UpdateAgent (self-update); nil: refused
+
+	valkey ValkeyRunner // ValkeyExec (project Valkey admin commands); nil: refused
+}
+
+// ValkeyRunner runs ValkeyExec (*valkey.Runner).
+type ValkeyRunner interface {
+	Exec(ctx context.Context, req *agentpb.ValkeyExec) (*agentpb.ValkeyResult, error)
 }
 
 func (d *dispatcher) result(ctx context.Context, res *agentpb.CommandResult) {
@@ -247,7 +254,7 @@ func (d *dispatcher) execute(ctx context.Context, id string, msg *agentpb.PanelM
 func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessage) *agentpb.CommandResult {
 	switch c := msg.GetCmd().(type) {
 	case *agentpb.PanelMessage_Run:
-		req := d.withConfigURL(ctx, c.Run)
+		req := d.withKVURL(d.withConfigURL(ctx, c.Run))
 		vals := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
 		for _, v := range req.GetEnv() {
 			vals = append(vals, v)
@@ -419,6 +426,16 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(err, red)
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Backup{Backup: r}}
+
+	case *agentpb.PanelMessage_Valkey:
+		if d.valkey == nil {
+			return &agentpb.CommandResult{Error: "the project Valkey is not available on this node"}
+		}
+		r, err := d.valkey.Exec(ctx, c.Valkey)
+		if err != nil {
+			return fail(err, nil)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Valkey{Valkey: r}}
 
 	case *agentpb.PanelMessage_UpdateAgent:
 		if d.updater == nil {

@@ -61,6 +61,10 @@ type Config struct {
 	// ConfigPort is the port of the node-local config listener on every environment bridge's
 	// gateway (ARCHITECTURE "Config"). Default 7300; negative disables it.
 	ConfigPort int
+	// KVPort is the port of the project KV proxy on the same gateways (ARCHITECTURE "Project
+	// capabilities and Valkey"). Default 7301; negative disables it. It needs the config
+	// listener (no KV proxy when ConfigPort is off).
+	KVPort int
 }
 
 func (c *Config) defaults() {
@@ -111,6 +115,12 @@ func (c *Config) defaults() {
 	}
 	if c.ConfigPort == 0 {
 		c.ConfigPort = 7300
+	}
+	if c.KVPort == 0 {
+		c.KVPort = 7301
+	}
+	if c.ConfigPort < 0 {
+		c.KVPort = -1
 	}
 	if c.MeshCheckInterval <= 0 {
 		c.MeshCheckInterval = time.Minute
@@ -199,6 +209,9 @@ type Deps struct {
 	// Config serves /v1/config to containers (internal/agent/configsrv). nil: the real one when
 	// Runtime is nil too, else SetConfig is refused and Hello reports no config.
 	Config ConfigServer
+	// Valkey runs ValkeyExec (internal/agent/valkey). nil: the real one when Runtime is nil
+	// too, else ValkeyExec is refused.
+	Valkey ValkeyRunner
 	// DialOptions are appended to the panel dial options (tests).
 	DialOptions []grpc.DialOption
 	// SelfUpdate lets tests replace the updater's executable, version check and client.

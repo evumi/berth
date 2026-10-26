@@ -344,7 +344,9 @@ reuse; there is no VACUUM.
   writes the document, and an `ApplyRoutes` that is stale for the Traefik writer changes
   neither.
   `SetConfig` (project config, §18) answers `ok` once the whole message is applied; an invalid
-  entry refuses the whole message.
+  entry refuses the whole message (its `kv` entries included, §20).
+  `ValkeyExec` (§20) answers `ValkeyResult` with one reply per command; `ok=false` when the
+  container is not a platform Valkey or does not answer.
   `UpdateAgent` (§19) answers `ok` once the new binary is in place, then the agent restarts;
   agents older than it answer "unknown command". The panel supports agents one version older:
   the protocol only grows additively.
@@ -403,7 +405,9 @@ reuse; there is no VACUUM.
 - System variables injected at run time: `BERTH_SERVICE`, `BERTH_ENVIRONMENT`, `PORT`, and for
   previews `PREVIEW_URL`, `PR_NUMBER`. System variables are not secrets and are not redacted.
   Platform variables `BERTH_CONFIG_URL` (not secret) and `BERTH_CONFIG_TOKEN` (secret, redacted)
-  are added by the config wrapper (§18); users cannot set `BERTH_*` keys.
+  are added by the config wrapper (§18), `BERTH_KV_URL` (secret, redacted) and
+  `BERTH_KV_PREFIX` (not secret) by the capabilities wrapper when kv is on (§20); users cannot
+  set `BERTH_*` keys.
 - The agent also redacts every non-system env value of a container; it records which env keys to
   redact in the agent-owned label `berth.redact-env` so this survives agent restarts. Values
   shorter than 4 characters are not redacted (too many false positives).
@@ -717,8 +721,8 @@ and `internal/agent/eastwest` (proxies, iptables).
   anything else (the internet) → allowed. To the host itself: established/related, DNS and
   TCP 80/443 on non-mesh addresses (the public ingress, reachable from the internet anyway; it
   lets a service call another's public hostname on an ingress node) → allowed, TCP to the
-  container's own bridge gateway on the config port (§18; `-i <bridge> -d <gateway>`, never
-  another bridge's gateway) → allowed, everything
+  container's own bridge gateway on the config port (§18) and the KV proxy port (§20; `-i
+  <bridge> -d <gateway>`, never another bridge's gateway) → allowed, everything
   else (dockerd, SSH, the agent, the bridge gateway) → drop. Separate environments were already
   separate bridges, which Docker isolates from each other.
   Without root (or without `DOCKER-USER`, or when `iptables-restore` fails) the agent logs a
@@ -1307,7 +1311,8 @@ API contract in API.md "Deleting a service or a project".
   with the rows), the volumes (below), environment networks of a deleted project, and the rows:
   deployments, build logs and events, instances and their metrics, variables, domains, external
   access and holds, `database_signing_keys`, backup schedules and backup records, links, volume
-  pins, share links (with the environment). East-west proxies follow the live instances (a route
+  pins, share links (with the environment), and a project's capabilities and platform-managed
+  Valkey (its hidden service goes with the others; §20). East-west proxies follow the live instances (a route
   refresh triggers their sync).
 - **Volumes: deleted with the service** (like Railway and Render, where a volume belongs to its
   service). The agent removes every volume named `berth-<org>-<service>-` (and `<env>-` for one
@@ -1553,3 +1558,123 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   the stream: bad digest, wrong version, bad URL, same version, swap and restart),
   `internal/panel/api/updates_test.go` (platform admin only, token never returned or stored in
   clear, validation, audit).
+
+## 20. Project capabilities and Valkey
+
+Opt-in platform capabilities per project, off by default: `cron`, `kv`, `queues`, `alarms`
+(design and phases in `docs/PLATFORM-SERVICES.md`). `kv`, `queues` and `alarms` share one
+platform-managed Valkey per project. Packages: `internal/panel/capabilities` (switches, the
+Valkey's lifecycle, environment users, the RunContainer wrapper, the KV browser),
+`internal/panel/api/capabilities.go` and `platform.go`, `internal/agent/valkey` (RESP client,
+`ValkeyExec`), `internal/agent/configsrv/kv.go` (KV proxy and `/v1/kv`) and the INPUT exception
+in `internal/agent/eastwest/iptables.go`. API contract in API.md "Project capabilities and KV".
+
+```
+ app container (env E, bridge bth-…E)        node agent (any node)                  Valkey node
+   redis://env-E:pw@<gw E>:7301/0 ──INPUT──▶ configsrv KV proxy on <gw E>:7301
+                                             local addr → network → env E
+                                             E's entry (SetConfig kv): backend ──TCP──▶ <backend ip>:<port>
+                                                                                        valkey: project P's hidden
+                                                                                        service, production env,
+                                                                                        volume; ACL user env-E:
+                                                                                        ~e:E:* &e:E:*
+ panel ── ValkeyExec (mTLS) ───────────────────────────────────────────────────────────▶ agent on the Valkey node:
+          ACL SETUSER/DELUSER/SAVE, INFO, SCAN/GET/SET/UNLINK      admin = default user, password from the
+                                                                    container's own REDIS_PASSWORD
+```
+
+- **Store** (migration 0021, org-scoped, every method in the cross-tenant test):
+  `project_capabilities` (one row per enabled capability), `project_valkeys` (the project's
+  Valkey: its service id, status `provisioning | ready | failed | deleting`, error, maxmemory,
+  the last `used_memory`), `valkey_users` (one per environment: user name and password sealed
+  with the org DEK, `SealOrgSecret` purpose `valkey-user`, id = environment). Users cascade with
+  the environment and the Valkey row; everything cascades with the project.
+  `services.platform` (`valkey`, else empty) marks the hidden service; set on insert, never
+  updated. `ProjectValkeys` is the one platform-wide query (the reconcile loop).
+- **The Valkey is a hidden database service** (`Platform: valkey`, `database_kind` redis, image
+  `valkey/valkey:9.0.6-alpine`, BSD-3-Clause), so the orchestrator treats it like a Redis
+  database: stateful single replica, recreate, one volume `data` pinned to its node, the Redis
+  readiness probe (AUTH + PING with `REDIS_PASSWORD`, which the database credentials hook
+  generates on the first deploy), the Redis backup path (`redis-cli --rdb`; the image has the
+  symlink) on the org's daily schedule when a backup target is configured, teardown. It is
+  deployed in production only (previews skip platform services) and never appears in the
+  service API: the API reads the store through a view (`api/platform.go`) in which platform
+  services, their deployments, instances and variables do not exist (404, not listed, not
+  counted in quotas). Its RunContainer gets the label `berth.platform=valkey` (from the
+  capabilities wrapper, which sits inside the config wrapper), which `ValkeyExec` requires.
+- **Start**: a constant script (`capabilities.startScript`; only the panel's maxmemory number is
+  filled in) writes `user default on #<sha256 of REDIS_PASSWORD> ~* &* +@all` at the top of
+  `/data/users.acl`, keeps the other users, and execs the image entrypoint with `valkey-server
+  --appendonly yes --appendfsync everysec --databases 1 --maxmemory <N>mb --maxmemory-policy
+  noeviction --aclfile /data/users.acl`. With an aclfile Valkey ignores `requirepass` (the
+  default user would be `nopass`), hence the line. The ACL file is on the volume (`ACL SAVE`
+  after every change), so users survive restarts. Container memory: maxmemory + max(64 MB,
+  maxmemory/2), room for the copy-on-write of an AOF rewrite or a backup fork. maxmemory is the
+  panel's `--kv-memory-mb` (default 64) when the Valkey is created.
+- **Environment users**: `env-<env id>`, a random 32-character password, rules `reset on
+  #<sha256> ~e:<env>:* resetchannels &e:<env>:* +@all -@admin -@dangerous -keys -scan -randomkey
+  -dbsize -pubsub -function -script|flush -script|kill -acl -config -debug -shutdown -module
+  -flushall -flushdb -swapdb -monitor -memory|doctor -memory|stats -memory|malloc-stats
+  -memory|purge -client|list -client|kill`. Checked against valkey 9.0.6: key patterns do not
+  filter `SCAN`, `RANDOMKEY` or `DBSIZE` (they would list other environments' key names), and
+  there is no per-database ACL, hence those denials and one database. Only the SHA-256 travels
+  to Valkey. A user is created on first use (an instance starting in the environment, the agent
+  push, the Valkey becoming ready) and applied at once when the Valkey runs; the reconcile
+  (every 30 s) re-applies when the set of users or the container changed (a new preview, a
+  recreate), and for an environment that is gone (a closed preview) runs `ACL DELUSER` (which
+  disconnects its clients) and a Lua `SCAN`/`UNLINK` of `e:<env>:*`, then deletes the row.
+- **Lifecycle**: turning on the first of kv/queues/alarms creates the service, the row
+  (`provisioning`) and a queued production deployment in one transaction and kicks the
+  orchestrator. `deploy.Hooks.Finished` (chained after notifications): live → apply all users,
+  `ready`, push every environment of the project to the agents; failed → `failed` with the
+  (redacted) reason. The reconcile also marks `failed` a provisioning Valkey with no deployment
+  left (cancelled), records `used_memory`, and finishes `deleting` rows (a crash mid-delete).
+  Turning one on while `failed` queues a new deployment. Turning off the last needs the project
+  name; the row goes to `deleting`, `Teardown.DeleteService` removes containers and the volume
+  (durable removals, §17), then the row and its users go and the agents are told. A project
+  delete tears the hidden service down with the others and the rows cascade. One lock per
+  project serializes switches, the hook and the reconcile.
+- **Apps** (kv on): the capabilities wrapper adds `BERTH_KV_URL`
+  (`redis://env-<env>:<pw>@kv.berth.invalid:6379/0`), `BERTH_KV_PREFIX` (`e:<env>:`, a system
+  variable, not redacted), `kv_gateway: true` and the password to `redact`. The agent rewrites
+  the host to `<gateway>:<--kv-port>` when its KV proxy listens on the container's network.
+  Turning kv off (queues still on) stops the injection and removes the kv entry from the agents,
+  which closes the environment's proxied connections; running containers keep the variable until
+  they are redeployed.
+- **Agent** (`configsrv`, `--kv-port`, default 7301, `off` disables; needs the config
+  listener): a TCP listener on every gateway next to the config listener, same lifecycle. A
+  connection is forwarded, unparsed, to the backend of the environment its bridge belongs to,
+  taken from the environment's config entry (`SetConfig` `EnvConfig.kv`: backend `ip:port` of
+  the Valkey's serving instance, user, password, prefix; validated, memory only). No entry, no
+  backend yet, or more than 512 open connections for the environment: closed at once. A changed
+  or removed entry closes the environment's proxied connections. `/v1/kv/{key}` on the config
+  listener reads and writes `prefix+key` as the environment's user (the config token, the same
+  rate limit). The config Syncer includes the kv entry in the entry's fingerprint, so a new
+  backend (a recreate on another node) reaches every agent at once on ready and otherwise within
+  the minute. The port is reserved against database external ports (agent and panel).
+- **Isolation**: the only new opening is `BERTH-ISO-IN: -i <bridge> -d <its gateway> -p tcp
+  --dport <kv port> -j RETURN`, exactly like the config port. The proxy is a host process, so
+  its dial to another node's backend address goes over the mesh like the east-west proxies';
+  user containers still reach no backend address. A container reaches only its own project's
+  Valkey (bridge → environment → project), and inside it only its environment's keys (ACL); a
+  preview is only ever given its own password.
+- **`ValkeyExec`** (panel → agent): the agent accepts only a running managed container with
+  `berth.platform=valkey`, dials its backend binding (a specific host IP, never an external
+  binding), authenticates as the default user with the container's own `REDIS_PASSWORD` (never
+  in the command), runs at most 1024 commands as one pipeline, bounds replies (3 MB in total)
+  and redacts the password from errors. Results are cached by request id like every command;
+  the KV browser caps values at 1 MiB.
+- **Proven by**: `internal/panel/store/sqlite/capabilities_test.go` (CRUD, CAS, cascades,
+  cross-tenant cases), `internal/panel/capabilities` (provisioning, one shared Valkey, users and
+  their rules, env injection, the label, kv off with queues on, previews created and closed, a
+  recreate on another node, confirm, teardown, failed and retry, interrupted provisioning, KV
+  browser prefixes), `internal/panel/api/capabilities_test.go` (shape, validation, the hidden
+  service in every route, variables, confirm, audit, viewer, CSRF), `internal/panel/config/kv_test.go`,
+  `internal/agent/valkey` (RESP framing and limits, target selection),
+  `internal/agent/configsrv/kv_test.go` (proxy per bridge, closed on kv off, entry validation,
+  `/v1/kv`), `internal/agent/eastwest` (`TestRenderKVException`),
+  `internal/agent/configserver_test.go` (`TestDispatcherKVURL`), and the `//go:build docker`
+  `internal/panel/capabilities/valkey_docker_test.go` (dind, real binaries and image:
+  provisioning, the production app writes and reads through the proxy, the preview's NOPERM on
+  production's keys and on dangerous commands, `/v1/kv`, the KV API, OOM at maxmemory, confirm,
+  disable and project delete removing the container, the volume and the users).
