@@ -17,6 +17,7 @@
 - **数据库**：Postgres / MySQL / Redis / MongoDB / libSQL，部署项目时选择是否添加；凭据自动生成，连接地址注入到关联的服务；每天备份到 S3。
 - **多组织隔离**：每个查询都带组织 ID；变量按组织信封加密、只写不读、日志自动脱敏；每个项目环境一个独立网络；存储卷名只由服务端 ID 组成；构建缓存按组织隔离；节点上用 iptables 禁止用户容器访问内网和宿主机；有 gVisor 时用户容器默认跑在 gVisor 里。
 - **项目配置**：每个项目每个环境一份 JSON（功能开关、限额、地址等，不放机密），页面上看差异后保存、可回滚；应用通过注入的 `BERTH_CONFIG_URL` 和 `BERTH_CONFIG_TOKEN` 从本机 agent 读取，支持 ETag 和长轮询，控制面停了也能读；预览创建时复制生产的配置。
+- **KV、队列和闹钟**：按项目开关，共用每个项目一个平台托管的 Valkey，预览和生产的数据互不可见。KV 用任意 Redis 客户端连 `BERTH_KV_URL`。队列用法照 Cloudflare Queues：发消息、推送（成批 POST 到服务，带签名，非 2xx 按退避重试，用完次数进死信，可在页面重放）或拉取；闹钟照 Durable Object 的 `setAlarm`，按 key 设置、覆盖、取消，到点 POST 给环境的闹钟目标。投递由各节点的 agent 直接做，控制面停了也照常投递。SDK：npm `@evumi/berth`、Go `sdk/go/berth`。
 - **运维**：实时日志、构建日志、CPU/内存/网络图表、通知（webhook / Slack / Telegram / 邮件）、配额、审计日志。
 
 ## 本地开发（单机）
@@ -125,7 +126,7 @@ curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example
 2. 构建 linux amd64 / arm64 的 `berth-panel`、`berth-agent`（内嵌前端，版本号取自标签），发 GitHub Release：
    - `berth_<版本>_linux_<架构>.tar.gz`：`berth-panel`、`berth-agent`、`agent-binaries/`（两种架构的 agent，供 `--agent-binaries` 给新节点下载）
    - 单独的二进制和 `SHA256SUMS`
-3. 发布 npm 包 `@evumi/berth-config`，版本同标签：npmjs.org 一份（公开），GitHub Packages 一份（跟随仓库可见性）。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。
+3. 发布 npm 包 `@evumi/berth-config` 和 `@evumi/berth`，版本同标签：npmjs.org 一份（公开），GitHub Packages 一份（跟随仓库可见性）。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。
 
 仓库需要配置的 Secret：
 

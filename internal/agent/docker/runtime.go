@@ -149,22 +149,52 @@ func (r *Runtime) ListManaged(ctx context.Context) ([]*agentpb.RunningContainer,
 	}
 	out := make([]*agentpb.RunningContainer, 0, len(res.Items))
 	for _, c := range res.Items {
-		rc := &agentpb.RunningContainer{
+		out = append(out, &agentpb.RunningContainer{
 			InstanceId:  c.Labels[LabelInstance],
 			ContainerId: c.ID,
 			State:       string(c.State),
+			BackendAddr: BackendAddrOf(c, r.backendIP),
+		})
+	}
+	return out, nil
+}
+
+// BackendAddrOf is the backend binding (backendIP:published port) of a listed container, ""
+// when it has none. External (database) ports are never the backend.
+func BackendAddrOf(c container.Summary, backendIP netip.Addr) string {
+	ext := externalHostPorts(c.Labels)
+	for _, p := range c.Ports {
+		if ext[strconv.Itoa(int(p.PublicPort))] {
+			continue
 		}
-		ext := externalHostPorts(c.Labels)
-		for _, p := range c.Ports {
-			if ext[strconv.Itoa(int(p.PublicPort))] {
-				continue
-			}
-			if p.PublicPort != 0 && p.Type == "tcp" && (p.IP == r.backendIP || !p.IP.IsValid()) {
-				rc.BackendAddr = netip.AddrPortFrom(r.backendIP, p.PublicPort).String()
-				break
-			}
+		if p.PublicPort != 0 && p.Type == "tcp" && (p.IP == backendIP || !p.IP.IsValid()) {
+			return netip.AddrPortFrom(backendIP, p.PublicPort).String()
 		}
-		out = append(out, rc)
+	}
+	return ""
+}
+
+// ServiceBackends lists the backend addresses of the running containers of a service in an
+// environment on this node (queue deliveries go to them).
+func (r *Runtime) ServiceBackends(ctx context.Context, envID, serviceID string) ([]string, error) {
+	return ServiceBackends(ctx, r.cli, r.backendIP, envID, serviceID)
+}
+
+// ServiceBackends is Runtime.ServiceBackends for any client.
+func ServiceBackends(ctx context.Context, cli *client.Client, backendIP netip.Addr, envID, serviceID string) ([]string, error) {
+	f := client.Filters{}.Add("label", LabelInstance).Add("label", "berth.env="+envID).Add("label", "berth.service="+serviceID).Add("status", "running")
+	res, err := cli.ContainerList(ctx, client.ContainerListOptions{Filters: f})
+	if err != nil {
+		return nil, fmt.Errorf("list containers: %w", err)
+	}
+	var out []string
+	for _, c := range res.Items {
+		if c.Labels[LabelManaged] != "1" {
+			continue
+		}
+		if a := BackendAddrOf(c, backendIP); a != "" {
+			out = append(out, a)
+		}
 	}
 	return out, nil
 }

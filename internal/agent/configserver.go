@@ -3,12 +3,14 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"net/url"
 
 	"github.com/moby/moby/client"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/evumi/berth/internal/agent/configsrv"
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -16,12 +18,20 @@ import (
 // listening on the environment networks that exist already (containers from before a restart).
 // A new listener refreshes the isolation rules, which let containers reach their own gateway on
 // the config port.
-func newConfigServer(ctx context.Context, cfg Config, envProxies EnvProxies) (*configsrv.Server, func(), error) {
+func newConfigServer(ctx context.Context, cfg Config, envProxies EnvProxies, nodeID string) (*configsrv.Server, func(), error) {
 	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, nil, fmt.Errorf("docker client: %w", err)
 	}
-	ccfg := configsrv.Config{Port: cfg.ConfigPort, KVPort: cfg.KVPort, Docker: configsrv.DockerAPI{Client: cli}, Log: cfg.Logger.With("component", "config")}
+	ccfg := configsrv.Config{Port: cfg.ConfigPort, KVPort: cfg.KVPort, Docker: configsrv.DockerAPI{Client: cli}, Log: cfg.Logger.With("component", "config"),
+		NodeID: nodeID}
+	// Queue and alarm deliveries go to the consumer's containers on this node, at their
+	// backend bindings.
+	if ip, err := netip.ParseAddr(cfg.BackendIP); err == nil {
+		ccfg.Backends = func(ctx context.Context, envID, serviceID string) ([]string, error) {
+			return docker.ServiceBackends(ctx, cli, ip, envID, serviceID)
+		}
+	}
 	if r, ok := envProxies.(interface{ Refresh(context.Context) error }); ok {
 		ccfg.OnListen = r.Refresh
 	}

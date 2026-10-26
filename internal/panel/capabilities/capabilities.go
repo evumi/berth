@@ -38,6 +38,7 @@ type Error struct {
 	Status  int
 	Code    string
 	Message string
+	Field   string // the request field, for 422 invalid
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -85,6 +86,9 @@ type Manager struct {
 	Teardown Teardown
 	Deploys  Kicker
 	Push     EnvPusher
+	// MessagesPerDay limits queue messages and alarms per environment and day (0: the
+	// default, negative: none).
+	MessagesPerDay int
 	// MemoryMB is maxmemory of new project Valkeys (default DefaultMemoryMB).
 	MemoryMB int
 	// Image overrides the Valkey image (tests).

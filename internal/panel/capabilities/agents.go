@@ -76,22 +76,37 @@ func (m *Manager) prepareRun(ctx context.Context, run *agentpb.RunContainer) *ag
 	if err != nil {
 		return nil
 	}
-	user, pw, err := m.kvAccess(ctx, os, env)
-	if err != nil || user == nil {
-		if err != nil {
-			m.log().Warn("kv for a new instance", "environment", envID, "err", err)
+	var c *agentpb.RunContainer
+	clone := func() {
+		if c == nil {
+			c = proto.Clone(run).(*agentpb.RunContainer)
+			if c.Env == nil {
+				c.Env = map[string]string{}
+			}
 		}
-		return nil
 	}
-	c := proto.Clone(run).(*agentpb.RunContainer)
-	if c.Env == nil {
-		c.Env = map[string]string{}
+	user, pw, err := m.kvAccess(ctx, os, env)
+	if err != nil {
+		m.log().Warn("kv for a new instance", "environment", envID, "err", err)
 	}
-	u := url.URL{Scheme: "redis", User: url.UserPassword(user.Username, string(pw)), Host: PlaceholderHost, Path: "/0"}
-	c.Env[EnvKVURL] = u.String()
-	c.Env[EnvKVPrefix] = Prefix(env.ID)
-	c.KvGateway = true
-	c.Redact = append(c.Redact, string(pw))
+	if user != nil {
+		clone()
+		u := url.URL{Scheme: "redis", User: url.UserPassword(user.Username, string(pw)), Host: PlaceholderHost, Path: "/0"}
+		c.Env[EnvKVURL] = u.String()
+		c.Env[EnvKVPrefix] = Prefix(env.ID)
+		c.KvGateway = true
+		c.Redact = append(c.Redact, string(pw))
+	}
+	// Queues and alarms: the app verifies platform deliveries with the signing secret.
+	sig, err := m.signingSecretFor(ctx, os, env)
+	if err != nil {
+		m.log().Warn("signing secret for a new instance", "environment", envID, "err", err)
+	}
+	if sig != "" {
+		clone()
+		c.Env[EnvSigningSecret] = sig
+		c.Redact = append(c.Redact, sig)
+	}
 	return c
 }
 

@@ -1678,3 +1678,101 @@ in `internal/agent/eastwest/iptables.go`. API contract in API.md "Project capabi
   provisioning, the production app writes and reads through the proxy, the preview's NOPERM on
   production's keys and on dangerous commands, `/v1/kv`, the KV API, OOM at maxmemory, confirm,
   disable and project delete removing the container, the volume and the users).
+
+## 21. Queues and alarms
+
+Per project, opt-in (`queues`, `alarms`; §20), used like Cloudflare Queues and Durable Object
+alarms. Packages: `internal/queues` (the engine: key layout, Lua scripts, sealed payloads,
+input validation, the retry schedule; shared by panel and agent, no I/O of its own),
+`internal/signing` (Berth-Signature, shared with Cron), `internal/agent/configsrv/queues.go`
+(`/v1/queues`, `/v1/alarms`) and `dispatch.go` (the push dispatcher), `internal/agent/invoke`
+(the HTTP requests to instances), `internal/panel/capabilities/queues.go` and `queuemgmt.go`
+(definitions, secrets, the agent entry, the management API), `internal/panel/api/queues.go`.
+Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
+
+```
+ producer container (env E)                   agent on any node hosting E
+   POST $BERTH_CONFIG_URL/v1/queues/q/messages ─▶ configsrv: bridge → E, token, E's entry
+                                                   (SetConfig EnvConfig.queues: user, key,
+                                                   secret, definitions) ── EVAL publish ──▶ Valkey
+                                                                         (as env-E, e:E:q:q:*)
+ consumer container (env E, node N)           agent on N: dispatcher
+   POST <path>  ◀── batch, Berth-Signature ──── claim (EVAL) when q's consumer runs on N;
+   2xx {acks, retries, retryAll} ──────────────▶ ack / retry / DLQ (EVAL)
+ panel: definitions (berth.db), secrets, management API ── ValkeyExec (admin) ──▶ Valkey
+```
+
+- **Where the dispatcher runs: on every agent, for the consumers on its own node.** An agent
+  already caches every environment that has instances on its node (§18) and reaches the
+  project's Valkey as that environment's ACL user (§20). For a push queue whose consumer service
+  has running containers on the node (Docker labels `berth.env`/`berth.service`, their backend
+  bindings), the agent claims batches and POSTs them to those containers directly: no hop
+  through the panel or the mesh, and it keeps going while the panel is down (the cache is in
+  memory; an agent restarted while the panel is down waits for the full sync, like config).
+  Several nodes running the same consumer share the queue through atomic claims; the queue's
+  `concurrency` (batches in flight) is a limit on its in-flight set, across nodes. A sleeping
+  preview has no running containers, so nothing is claimed and messages wait (it is not woken).
+  Every agent also ticks the queues it caches every 5 s, so delays, alarms and expired leases
+  move on wherever nothing consumes. The panel does no delivery and holds no loop for queues.
+- **State in Valkey** (`internal/queues` package comment): per queue `ready` (stream; entries
+  carry the message id and the queued time), `delayed` (zset by due time: delays, backoff,
+  alarms), `inflight` (zset by deadline: a pull's visibility, or a push delivery's timeout plus
+  30 s), `dlq` (zset), one hash per message (sealed payload, attempts, times, last status and
+  error), dedup keys (24 h), a delivery log (list, newest 200) and per-minute counters (2 h).
+  Every transition is one Lua script (`EVAL`, flagged `allow-oom` where it only moves or removes
+  messages, so a full Valkey can still drain), with times passed in by the caller. A stream
+  consumer group is not used: the in-flight zset gives per-message deadlines, which both pull
+  visibility and cross-node concurrency need; a claim moves entries out of the stream
+  (`XRANGE` + `XDEL`), and recovery is the same `ZRANGEBYSCORE` for a crashed agent and an
+  expired pull lease. Messages expire with the queue's retention (a message older than it is
+  dropped even mid-retry); the stream is trimmed with `XADD MINID`.
+- **Semantics**: at-least-once, no ordering. Attempts count at the claim; a non-2xx answer, a
+  timeout or a reset retries the batch with the backoff (10 s doubling, capped at 1 h, computed
+  in Lua and in Go alike); after `max_attempts` the message goes to the DLQ. A 2xx answer may
+  carry `{acks, retries, ackAll, retryAll}`: explicit entries first, then `retryAll`, else
+  implicit ack. A connection that cannot be opened (no listener yet, a stopping container) is
+  not an attempt: the batch is released and tried again 5 s later. Pull leases are
+  `<message id>.<attempt>`, so a late ack after the visibility timeout does nothing.
+  `dedup_id` is per queue for 24 h. A partial batch waits up to `max_batch_timeout`.
+- **Alarms** are the environment's internal queue `_alarms` (queue names cannot start with
+  `_`): an alarm is a delayed message with its key (`al:<key>` points at the pending message;
+  setting it again deletes the pending one), delivered one per request to the alarm target (the
+  `_alarms` row in `queues`: a service and a path), retried 6 times from 2 s, then kept in its
+  DLQ. Without a target due alarms wait.
+- **Store** (migration 0022, org-scoped, every method in the cross-tenant test): `queues` (per
+  environment; `consumer_service_id` set to NULL when the service is deleted; a preview gets a
+  copy of production's rows when it is created, through the preview config hooks, and loses them
+  when it is closed) and `env_platform_secrets` (per environment: the signing secret and the
+  message key, each sealed with the org DEK, `SealOrgSecret` purpose `env-<purpose>`). Quota: 20
+  queues per environment (the alarm target not counted); messages and alarms per environment and
+  UTC day (`--queue-messages-per-day`, default 100,000, counted in Valkey); the project's Valkey
+  `maxmemory` (`noeviction`: 507 `queue_full`).
+- **Encryption**: payloads are AES-256-GCM sealed with the environment's message key (a random
+  key sealed with the org DEK), AAD = org, project, environment, queue, message id, so a
+  ciphertext moved to another key does not open, and Valkey (and its backups) hold only
+  ciphertext. The agent gets the environment's key, not the org DEK, over the mTLS stream with
+  the rest of the entry (memory only).
+- **Signing**: `BERTH_SIGNING_SECRET` (`bsk_` + 32 random bytes, per environment) is added to new
+  containers by the capabilities RunContainer wrapper when queues or alarms is on, redacted from
+  logs; `Berth-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, t "." body)>`. The SDKs and
+  `internal/signing` are tested against the same vectors (`sdk/testdata/signature-vectors.json`).
+- **InvokeHTTP** (`PanelMessage.invoke_http` 34 → `CommandResult.invoke_http` 19): one request
+  from an agent to the backend binding of a running container it manages (any other address is
+  refused), redirects not followed, the first 4 KB of the answer redacted with the container's
+  secrets. Queues do not use it (the dispatcher is on the agent); it is the primitive for Cron
+  HTTP targets.
+- **Proto** (additive): `EnvConfig.queues` 10 (`EnvQueues`, `QueueDef`), `ConfigStatus.queues` 5.
+  An older agent ignores the entry (no `/v1/queues`, no deliveries); the panel keeps working.
+- **Proven by**: `internal/queues` (against a real Valkey with `BERTH_TEST_VALKEY`: publish /
+  claim / ack, the backoff schedule and the DLQ after max attempts, 4xx retried like 5xx, the
+  dedup window, delays, alarm overwrite / cancel / fire, the alarm backoff, visibility expiry
+  and redelivery (a crashed consumer or agent), leases, batch wait, concurrency and byte budget,
+  environment isolation by ACL, the daily quota and draining at OOM; input parsing and sealing
+  without), `internal/signing` (vectors), `internal/agent/configsrv/queues_test.go` (the app API,
+  shadow queues of a preview, tokens of other environments, the dispatcher: signed batches,
+  retries to the DLQ, partial retries, an unreachable consumer, alarms), `internal/agent`
+  (`TestInvokeHTTP`), `internal/panel/store/sqlite/queues_test.go` (+ cross-tenant cases),
+  `internal/panel/capabilities/queues_test.go` (definitions, the agent entry, secrets per
+  environment, the signing variable, preview copy and drop, the management side against a real
+  Valkey), `internal/panel/config/queues_test.go`, `internal/panel/api/queues_test.go`, and the
+  `//go:build docker` `internal/panel/capabilities/queues_docker_test.go` (dind, real binaries).

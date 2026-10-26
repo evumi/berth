@@ -1,0 +1,764 @@
+package capabilities
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/queues"
+)
+
+// The management side of queues and alarms (docs/API.md "Queue management"): definitions in
+// the store, messages through the Valkey's agent as the admin user, always inside the
+// environment's prefix.
+
+var (
+	errQueueNotFound = &Error{Status: http.StatusNotFound, Code: "not_found", Message: "no such queue in this environment"}
+	errMsgNotFound   = &Error{Status: http.StatusNotFound, Code: "not_found", Message: "no such message (delivered, purged or expired)"}
+	errAlarmNotFound = &Error{Status: http.StatusNotFound, Code: "not_found", Message: "no such pending alarm"}
+	errQueueFull     = &Error{Status: http.StatusInsufficientStorage, Code: "queue_full", Message: "the project's Valkey memory limit is reached"}
+	errQueueQuota    = &Error{Status: http.StatusTooManyRequests, Code: "quota_exceeded", Message: "the environment's daily message limit is reached"}
+)
+
+func disabled(name string) *Error {
+	return &Error{Status: http.StatusNotFound, Code: "capability_disabled", Message: name + " is not enabled for this project"}
+}
+
+func invalidField(field, msg string) *Error {
+	return &Error{Status: http.StatusUnprocessableEntity, Code: "invalid", Message: msg, Field: field}
+}
+
+// QueueView is a queue as the API shows it.
+type QueueView struct {
+	Name                string          `json:"name"`
+	Mode                string          `json:"mode"`
+	ConsumerServiceID   string          `json:"consumer_service_id"`
+	ConsumerServiceName string          `json:"consumer_service_name"`
+	Path                string          `json:"path"`
+	MaxBatchSize        int             `json:"max_batch_size"`
+	MaxBatchTimeout     int             `json:"max_batch_timeout"`
+	Concurrency         int             `json:"concurrency"`
+	MaxAttempts         int             `json:"max_attempts"`
+	TimeoutSeconds      int             `json:"timeout_seconds"`
+	RetentionSeconds    int             `json:"retention_seconds"`
+	CreatedAt           time.Time       `json:"created_at"`
+	UpdatedAt           time.Time       `json:"updated_at"`
+	Stats               *queues.Stats   `json:"stats"`
+	Series              []queues.Minute `json:"series,omitempty"`
+}
+
+// QueueInput creates or changes a queue; nil fields keep their value (or the default).
+type QueueInput struct {
+	Name              string  `json:"name"`
+	Mode              *string `json:"mode"`
+	ConsumerServiceID *string `json:"consumer_service_id"`
+	Path              *string `json:"path"`
+	MaxBatchSize      *int    `json:"max_batch_size"`
+	MaxBatchTimeout   *int    `json:"max_batch_timeout"`
+	Concurrency       *int    `json:"concurrency"`
+	MaxAttempts       *int    `json:"max_attempts"`
+	TimeoutSeconds    *int    `json:"timeout_seconds"`
+	RetentionSeconds  *int    `json:"retention_seconds"`
+}
+
+// scope is an environment of the project with the capability on.
+type scope struct {
+	os   store.OrgStore
+	env  *core.Environment
+	caps map[string]bool
+}
+
+func (m *Manager) scope(ctx context.Context, orgID, projectID, envID, capability string) (*scope, error) {
+	os := m.Store.Org(orgID)
+	env, err := os.Environment(ctx, envID)
+	if err != nil {
+		return nil, err
+	}
+	if env.ProjectID != projectID || env.Status == core.EnvDeleted {
+		return nil, fmt.Errorf("environment %s: %w", envID, core.ErrNotFound)
+	}
+	caps, err := capSet(ctx, os, projectID)
+	if err != nil {
+		return nil, err
+	}
+	if !caps[capability] {
+		return nil, disabled(capability)
+	}
+	return &scope{os: os, env: env, caps: caps}, nil
+}
+
+// valkey is the project's running Valkey (ErrNotReady otherwise).
+func (m *Manager) valkey(ctx context.Context, sc *scope) (adminExec, error) {
+	pv, err := sc.os.ProjectValkey(ctx, sc.env.ProjectID)
+	if errors.Is(err, core.ErrNotFound) {
+		return adminExec{}, ErrNotReady
+	}
+	if err != nil {
+		return adminExec{}, err
+	}
+	if pv.Status != store.ValkeyReady {
+		return adminExec{}, ErrNotReady
+	}
+	t, err := m.target(ctx, sc.os, pv)
+	if err != nil {
+		return adminExec{}, err
+	}
+	return adminExec{m, t}, nil
+}
+
+func engineErr(err error) error {
+	switch {
+	case errors.Is(err, queues.ErrFull):
+		return errQueueFull
+	case errors.Is(err, queues.ErrQuota):
+		return errQueueQuota
+	case errors.Is(err, queues.ErrNotFound):
+		return errMsgNotFound
+	}
+	return err
+}
+
+func (m *Manager) serviceNames(ctx context.Context, sc *scope) map[string]string {
+	out := map[string]string{}
+	svcs, err := sc.os.Services(ctx, sc.env.ProjectID)
+	if err != nil {
+		return out
+	}
+	for _, s := range svcs {
+		out[s.ID] = s.Name
+	}
+	return out
+}
+
+func view(q *store.Queue, names map[string]string) *QueueView {
+	return &QueueView{Name: q.Name, Mode: q.Mode, ConsumerServiceID: q.ConsumerServiceID, ConsumerServiceName: names[q.ConsumerServiceID],
+		Path: q.Path, MaxBatchSize: q.MaxBatchSize, MaxBatchTimeout: q.MaxBatchTimeout, Concurrency: q.Concurrency,
+		MaxAttempts: q.MaxAttempts, TimeoutSeconds: q.TimeoutSeconds, RetentionSeconds: q.RetentionSeconds,
+		CreatedAt: q.CreatedAt, UpdatedAt: q.UpdatedAt}
+}
+
+// Queues lists the environment's queues with their stats (null while the Valkey is not ready).
+func (m *Manager) Queues(ctx context.Context, orgID, projectID, envID string) ([]QueueView, error) {
+	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityQueues)
+	if err != nil {
+		return nil, err
+	}
+	defs, err := sc.os.Queues(ctx, sc.env.ID)
+	if err != nil {
+		return nil, err
+	}
+	names := m.serviceNames(ctx, sc)
+	ex, vkErr := m.valkey(ctx, sc)
+	out := []QueueView{}
+	now := m.now()
+	for i := range defs {
+		if isPlatformName(defs[i].Name) {
+			continue
+		}
+		v := view(&defs[i], names)
+		if vkErr == nil {
+			if st, _, err := queues.ReadStats(ctx, ex, def(&defs[i]), now); err == nil {
+				v.Stats = st
+			}
+		}
+		out = append(out, *v)
+	}
+	return out, nil
+}
+
+func (m *Manager) loadQueue(ctx context.Context, sc *scope, name string) (*store.Queue, error) {
+	if !queues.ValidName(name) {
+		return nil, errQueueNotFound
+	}
+	q, err := sc.os.Queue(ctx, sc.env.ID, name)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, errQueueNotFound
+	}
+	return q, err
+}
+
+// Queue returns one queue with its stats and the last hour per minute.
+func (m *Manager) Queue(ctx context.Context, orgID, projectID, envID, name string) (*QueueView, error) {
+	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityQueues)
+	if err != nil {
+		return nil, err
+	}
+	q, err := m.loadQueue(ctx, sc, name)
+	if err != nil {
+		return nil, err
+	}
+	v := view(q, m.serviceNames(ctx, sc))
+	if ex, err := m.valkey(ctx, sc); err == nil {
+		if st, series, err := queues.ReadStats(ctx, ex, def(q), m.now()); err == nil {
+			v.Stats, v.Series = st, series
+		}
+	}
+	return v, nil
+}
+
+// apply validates in onto q (a new queue has the defaults already).
+func applyInput(q *store.Queue, in QueueInput) error {
+	if in.Mode != nil {
+		q.Mode = *in.Mode
+	}
+	if in.ConsumerServiceID != nil {
+		q.ConsumerServiceID = *in.ConsumerServiceID
+	}
+	if in.Path != nil {
+		q.Path = *in.Path
+	}
+	set := func(dst *int, v *int, field string, lo, hi int) error {
+		if v == nil {
+			return nil
+		}
+		if *v < lo || *v > hi {
+			return invalidField(field, fmt.Sprintf("%s must be %d to %d", field, lo, hi))
+		}
+		*dst = *v
+		return nil
+	}
+	for _, f := range []struct {
+		dst    *int
+		v      *int
+		field  string
+		lo, hi int
+	}{
+		{&q.MaxBatchSize, in.MaxBatchSize, "max_batch_size", 1, queues.MaxBatchSize},
+		{&q.MaxBatchTimeout, in.MaxBatchTimeout, "max_batch_timeout", 0, int(queues.MaxBatchWait / time.Second)},
+		{&q.Concurrency, in.Concurrency, "concurrency", 1, queues.MaxConcurrency},
+		{&q.MaxAttempts, in.MaxAttempts, "max_attempts", 1, queues.MaxMaxAttempts},
+		{&q.TimeoutSeconds, in.TimeoutSeconds, "timeout_seconds", 1, int(queues.MaxTimeout / time.Second)},
+		{&q.RetentionSeconds, in.RetentionSeconds, "retention_seconds", int(queues.MinRetention / time.Second), int(queues.DefaultRetention / time.Second)},
+	} {
+		if err := set(f.dst, f.v, f.field, f.lo, f.hi); err != nil {
+			return err
+		}
+	}
+	switch q.Mode {
+	case queues.ModePush:
+		if q.ConsumerServiceID == "" {
+			return invalidField("consumer_service_id", "a push queue needs a consumer service")
+		}
+		if !validPath(q.Path) {
+			return invalidField("path", "path must start with / (at most 512 bytes, no spaces)")
+		}
+	case queues.ModePull:
+		q.ConsumerServiceID, q.Path = "", ""
+	default:
+		return invalidField("mode", "mode must be push or pull")
+	}
+	return nil
+}
+
+func validPath(p string) bool {
+	if !strings.HasPrefix(p, "/") || len(p) > 512 || strings.HasPrefix(p, "//") {
+		return false
+	}
+	for _, r := range p {
+		if r <= ' ' || r == 0x7f || r == '#' {
+			return false
+		}
+	}
+	return true
+}
+
+// consumerErr turns a missing consumer service into a field error.
+func consumerErr(err error) error {
+	if errors.Is(err, core.ErrNotFound) {
+		return invalidField("consumer_service_id", "no such service in this project")
+	}
+	return err
+}
+
+// CreateQueue stores a new queue definition.
+func (m *Manager) CreateQueue(ctx context.Context, orgID, projectID, envID string, in QueueInput, by string) (*QueueView, error) {
+	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityQueues)
+	if err != nil {
+		return nil, err
+	}
+	if !queues.ValidName(in.Name) {
+		return nil, invalidField("name", "name must be 1 to 63 lowercase letters, digits, - or _, starting with a letter or digit")
+	}
+	q := &store.Queue{EnvironmentID: sc.env.ID, Name: in.Name, Mode: queues.ModePush, MaxBatchSize: queues.DefaultBatchSize,
+		MaxBatchTimeout: int(queues.DefaultBatchWait / time.Second), Concurrency: queues.DefaultConcurrency,
+		MaxAttempts: queues.DefaultMaxAttempts, TimeoutSeconds: int(queues.DefaultTimeout / time.Second),
+		RetentionSeconds: int(queues.DefaultRetention / time.Second), CreatedBy: by, CreatedAt: m.now()}
+	if in.Mode == nil && in.ConsumerServiceID == nil {
+		q.Mode = queues.ModePull
+	}
+	if err := applyInput(q, in); err != nil {
+		return nil, err
+	}
+	err = sc.os.CreateQueue(ctx, q, queues.MaxQueuesPerEnv)
+	switch {
+	case errors.Is(err, core.ErrConflict):
+		return nil, &Error{Status: http.StatusConflict, Code: "conflict", Message: "a queue with this name exists", Field: "name"}
+	case errors.Is(err, core.ErrQuotaExceeded):
+		return nil, &Error{Status: http.StatusTooManyRequests, Code: "quota_exceeded", Message: fmt.Sprintf("at most %d queues per environment", queues.MaxQueuesPerEnv)}
+	case err != nil:
+		return nil, consumerErr(err)
+	}
+	m.envChanged(orgID, sc.env.ID)
+	return m.Queue(ctx, orgID, projectID, envID, q.Name)
+}
+
+// UpdateQueue changes a queue; it returns the changed field names (audit).
+func (m *Manager) UpdateQueue(ctx context.Context, orgID, projectID, envID, name string, in QueueInput) (*QueueView, []string, error) {
+	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityQueues)
+	if err != nil {
+		return nil, nil, err
+	}
+	cur, err := m.loadQueue(ctx, sc, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	next := *cur
+	if err := applyInput(&next, in); err != nil {
+		return nil, nil, err
+	}
+	var changed []string
+	for _, f := range []struct {
+		name string
+		a, b any
+	}{{"mode", cur.Mode, next.Mode}, {"consumer_service_id", cur.ConsumerServiceID, next.ConsumerServiceID}, {"path", cur.Path, next.Path},
+		{"max_batch_size", cur.MaxBatchSize, next.MaxBatchSize}, {"max_batch_timeout", cur.MaxBatchTimeout, next.MaxBatchTimeout},
+		{"concurrency", cur.Concurrency, next.Concurrency}, {"max_attempts", cur.MaxAttempts, next.MaxAttempts},
+		{"timeout_seconds", cur.TimeoutSeconds, next.TimeoutSeconds}, {"retention_seconds", cur.RetentionSeconds, next.RetentionSeconds}} {
+		if f.a != f.b {
+			changed = append(changed, f.name)
+		}
+	}
+	if len(changed) > 0 {
+		next.UpdatedAt = m.now()
+		if err := sc.os.UpdateQueue(ctx, &next); err != nil {
+			return nil, nil, consumerErr(err)
+		}
+		m.envChanged(orgID, sc.env.ID)
+	}
+	v, err := m.Queue(ctx, orgID, projectID, envID, name)
+	return v, changed, err
+}
+
+// DeleteQueue removes the definition and, when the Valkey runs, every message of the queue
+// (otherwise they expire with their retention).
+func (m *Manager) DeleteQueue(ctx context.Context, orgID, projectID, envID, name string) error {
+	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityQueues)
+	if err != nil {
+		return err
+	}
+	q, err := m.loadQueue(ctx, sc, name)
+	if err != nil {
+		return err
+	}
+	if err := sc.os.DeleteQueue(ctx, sc.env.ID, q.Name); err != nil {
+		return err
+	}
+	m.envChanged(orgID, sc.env.ID)
+	if ex, err := m.valkey(ctx, sc); err == nil {
+		if err := queues.DeleteData(ctx, ex, def(q)); err != nil {
+			m.log().Warn("delete queue data", "environment", sc.env.ID, "queue", q.Name, "err", err)
+		}
+	}
+	return nil
+}
+
+// SendResult is a sent message.
+type SendResult struct {
+	ID           string `json:"id"`
+	Deduplicated bool   `json:"deduplicated"`
+}
+
+// SendMessage stores a message as an app would (a member's test message).
+func (m *Manager) SendMessage(ctx context.Context, orgID, projectID, envID, name string, in queues.MessageInput) (*SendResult, error) {
+	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityQueues)
+	if err != nil {
+		return nil, err
+	}
+	q, err := m.loadQueue(ctx, sc, name)
+	if err != nil {
+		return nil, err
+	}
+	msg, ierr := queues.ParseMessage(in, nil, "")
+	if ierr != nil {
+		if ierr.TooLarge {
+			return nil, &Error{Status: http.StatusRequestEntityTooLarge, Code: "too_large", Message: ierr.Msg, Field: ierr.Field}
+		}
+		return nil, invalidField(ierr.Field, ierr.Msg)
+	}
+	ex, err := m.valkey(ctx, sc)
+	if err != nil {
+		return nil, err
+	}
+	key, err := m.envSecret(ctx, sc.os, sc.env.ID, store.SecretQueueKey)
+	if err != nil {
+		return nil, err
+	}
+	id := queues.NewID()
+	sealed, err := queues.Seal(key, m.aad(sc, q.Name, id), msg.Payload)
+	if err != nil {
+		return nil, err
+	}
+	got, dup, err := queues.Publish(ctx, ex, def(q), queues.New{ID: id, Sealed: sealed, Size: len(msg.Payload.Body), Delay: msg.Delay,
+		DedupID: msg.DedupID}, m.now(), m.queueMessagesPerDay())
+	if err != nil {
+		return nil, engineErr(err)
+	}
+	return &SendResult{ID: got, Deduplicated: dup}, nil
+}
+
+func (m *Manager) aad(sc *scope, queue, id string) queues.AAD {
+	return queues.AAD{Org: sc.os.OrgID(), Project: sc.env.ProjectID, Env: sc.env.ID, Queue: queue, ID: id}
+}
+
+// MessageView is one stored message (members: with its body).
+type MessageView struct {
+	ID          string          `json:"id"`
+	Key         string          `json:"key,omitempty"` // alarms
+	Attempts    int             `json:"attempts"`
+	PublishedAt time.Time       `json:"published_at"`
+	State       string          `json:"state"`
+	Body        json.RawMessage `json:"body"`
+	ContentType string          `json:"content_type"`
+	LastStatus  int             `json:"last_status"`
+	LastError   string          `json:"last_error"`
+	Reason      string          `json:"reason"`
+	DeadAt      *time.Time      `json:"dead_at"`
+	Size        int             `json:"size"`
+}
+
+func info(in *queues.Info) MessageView {
+	v := MessageView{ID: in.ID, Key: in.AlarmKey, Attempts: in.Attempts, PublishedAt: in.Published, State: in.State,
+		LastStatus: in.LastStatus, LastError: in.LastError, Reason: in.Reason, Size: in.Size}
+	if !in.DeadAt.IsZero() {
+		at := in.DeadAt
+		v.DeadAt = &at
+	}
+	return v
+}
+
+// queueOf loads the queue (or the alarm queue) of a scope for the data routes.
+func (m *Manager) queueOf(ctx context.Context, orgID, projectID, envID, name string) (*scope, *store.Queue, adminExec, error) {
+	capName := core.CapabilityQueues
+	if name == queues.AlarmQueue {
+		capName = core.CapabilityAlarms
+	}
+	sc, err := m.scope(ctx, orgID, projectID, envID, capName)
+	if err != nil {
+		return nil, nil, adminExec{}, err
+	}
+	var q *store.Queue
+	if name == queues.AlarmQueue {
+		q, err = m.alarmQueue(ctx, sc)
+	} else {
+		q, err = m.loadQueue(ctx, sc, name)
+	}
+	if err != nil {
+		return nil, nil, adminExec{}, err
+	}
+	ex, err := m.valkey(ctx, sc)
+	return sc, q, ex, err
+}
+
+// Message returns a stored message with its body.
+func (m *Manager) Message(ctx context.Context, orgID, projectID, envID, name, id string) (*MessageView, error) {
+	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	if err != nil {
+		return nil, err
+	}
+	if !queues.ValidID(id) {
+		return nil, errMsgNotFound
+	}
+	in, err := queues.GetMessage(ctx, ex, def(q), id)
+	if err != nil {
+		return nil, engineErr(err)
+	}
+	v := info(in)
+	key, err := m.envSecret(ctx, sc.os, sc.env.ID, store.SecretQueueKey)
+	if err != nil {
+		return nil, err
+	}
+	p, err := queues.Open(key, m.aad(sc, q.Name, id), in.Sealed)
+	if err != nil {
+		return nil, err
+	}
+	v.Body, v.ContentType = queues.Body(p), p.ContentType
+	return &v, nil
+}
+
+// Deliveries returns the newest delivery records.
+func (m *Manager) Deliveries(ctx context.Context, orgID, projectID, envID, name string, limit int) ([]queues.Delivery, error) {
+	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	if err != nil {
+		return nil, err
+	}
+	return queues.Deliveries(ctx, ex, def(q), limit)
+}
+
+// DeadView is a dead-lettered message (no body).
+type DeadView = MessageView
+
+// DeadLetters lists the DLQ newest first; cursor is the previous page's next.
+func (m *Manager) DeadLetters(ctx context.Context, orgID, projectID, envID, name, cursor string, limit int) ([]DeadView, string, error) {
+	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	if err != nil {
+		return nil, "", err
+	}
+	off, err := offset(cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	ins, next, err := queues.DeadLetters(ctx, ex, def(q), off, limit)
+	if err != nil {
+		return nil, "", err
+	}
+	out := make([]DeadView, 0, len(ins))
+	for i := range ins {
+		out = append(out, info(&ins[i]))
+	}
+	return out, nextCursor(next), nil
+}
+
+func offset(cursor string) (int, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(cursor)
+	if err != nil || n < 0 || n > 1_000_000 {
+		return 0, invalidField("cursor", "cursor must be the next value of the previous page")
+	}
+	return n, nil
+}
+
+func nextCursor(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
+func checkIDs(ids []string, all bool) error {
+	if all {
+		return nil
+	}
+	if len(ids) == 0 || len(ids) > 1000 {
+		return invalidField("ids", "give 1 to 1000 ids, or all: true")
+	}
+	for _, id := range ids {
+		if !queues.ValidID(id) {
+			return invalidField("ids", "not a message id: "+cut(id, 40))
+		}
+	}
+	return nil
+}
+
+func cut(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+// Replay puts dead-lettered messages back with their attempts reset.
+func (m *Manager) Replay(ctx context.Context, orgID, projectID, envID, name string, ids []string, all bool) (int, error) {
+	if err := checkIDs(ids, all); err != nil {
+		return 0, err
+	}
+	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for i := 0; i < 100; i++ { // all: 1000 per call
+		n, err := queues.Replay(ctx, ex, def(q), m.now(), all, ids...)
+		total += n
+		if err != nil {
+			return total, engineErr(err)
+		}
+		if !all || n == 0 {
+			break
+		}
+	}
+	return total, nil
+}
+
+// Purge deletes dead-lettered messages.
+func (m *Manager) Purge(ctx context.Context, orgID, projectID, envID, name string, ids []string, all bool) (int, error) {
+	if err := checkIDs(ids, all); err != nil {
+		return 0, err
+	}
+	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for i := 0; i < 100; i++ {
+		n, err := queues.Purge(ctx, ex, def(q), all, ids...)
+		total += n
+		if err != nil {
+			return total, engineErr(err)
+		}
+		if !all || n == 0 {
+			break
+		}
+	}
+	return total, nil
+}
+
+// ---- alarms ----
+
+// AlarmTarget is where an environment's alarms are delivered.
+type AlarmTarget struct {
+	ConsumerServiceID   string    `json:"consumer_service_id"`
+	ConsumerServiceName string    `json:"consumer_service_name"`
+	Path                string    `json:"path"`
+	TimeoutSeconds      int       `json:"timeout_seconds"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// AlarmItem is a pending alarm.
+type AlarmItem struct {
+	Key           string    `json:"key"`
+	ScheduledTime time.Time `json:"scheduled_time"`
+	ID            string    `json:"id"`
+}
+
+// AlarmsView is GET .../alarms.
+type AlarmsView struct {
+	Target *AlarmTarget    `json:"target"`
+	Stats  *queues.Stats   `json:"stats"`
+	Items  []AlarmItem     `json:"items"`
+	Next   string          `json:"next"`
+	Series []queues.Minute `json:"series,omitempty"`
+}
+
+// AlarmTargetInput sets the alarm target.
+type AlarmTargetInput struct {
+	ConsumerServiceID string `json:"consumer_service_id"`
+	Path              string `json:"path"`
+	TimeoutSeconds    *int   `json:"timeout_seconds"`
+}
+
+// alarmQueue is the environment's alarm queue definition; without a target it is a pull
+// queue that nobody pulls, so due alarms wait in it.
+func (m *Manager) alarmQueue(ctx context.Context, sc *scope) (*store.Queue, error) {
+	q, err := sc.os.Queue(ctx, sc.env.ID, queues.AlarmQueue)
+	if errors.Is(err, core.ErrNotFound) {
+		return &store.Queue{EnvironmentID: sc.env.ID, Name: queues.AlarmQueue, Mode: queues.ModePull,
+			TimeoutSeconds: int(queues.DefaultTimeout / time.Second)}, nil
+	}
+	return q, err
+}
+
+// Alarms lists the environment's pending alarms with the target and the stats.
+func (m *Manager) Alarms(ctx context.Context, orgID, projectID, envID, cursor string, limit int) (*AlarmsView, error) {
+	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityAlarms)
+	if err != nil {
+		return nil, err
+	}
+	off, err := offset(cursor)
+	if err != nil {
+		return nil, err
+	}
+	q, err := m.alarmQueue(ctx, sc)
+	if err != nil {
+		return nil, err
+	}
+	v := &AlarmsView{Items: []AlarmItem{}}
+	if q.Mode == queues.ModePush {
+		v.Target = &AlarmTarget{ConsumerServiceID: q.ConsumerServiceID, ConsumerServiceName: m.serviceNames(ctx, sc)[q.ConsumerServiceID],
+			Path: q.Path, TimeoutSeconds: q.TimeoutSeconds, UpdatedAt: q.UpdatedAt}
+	}
+	ex, err := m.valkey(ctx, sc)
+	if err != nil {
+		return v, nil // definitions only while the Valkey is not ready
+	}
+	d := def(q)
+	if st, series, err := queues.ReadStats(ctx, ex, d, m.now()); err == nil {
+		v.Stats, v.Series = st, series
+	}
+	items, next, err := queues.Alarms(ctx, ex, d, off, limit)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range items {
+		v.Items = append(v.Items, AlarmItem{Key: a.Key, ScheduledTime: a.At, ID: a.ID})
+	}
+	v.Next = nextCursor(next)
+	return v, nil
+}
+
+// SetAlarmTarget sets where the environment's alarms are delivered.
+func (m *Manager) SetAlarmTarget(ctx context.Context, orgID, projectID, envID string, in AlarmTargetInput, by string) (*AlarmsView, error) {
+	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityAlarms)
+	if err != nil {
+		return nil, err
+	}
+	q := &store.Queue{EnvironmentID: sc.env.ID, Name: queues.AlarmQueue, Mode: queues.ModePush, ConsumerServiceID: in.ConsumerServiceID,
+		Path: in.Path, MaxBatchSize: 1, Concurrency: queues.DefaultConcurrency, MaxAttempts: queues.AlarmAttempts,
+		TimeoutSeconds: int(queues.DefaultTimeout / time.Second), RetentionSeconds: int(queues.DefaultRetention / time.Second),
+		CreatedBy: by, CreatedAt: m.now(), UpdatedAt: m.now()}
+	if in.TimeoutSeconds != nil {
+		if *in.TimeoutSeconds < 1 || *in.TimeoutSeconds > int(queues.MaxTimeout/time.Second) {
+			return nil, invalidField("timeout_seconds", "timeout_seconds must be 1 to 900")
+		}
+		q.TimeoutSeconds = *in.TimeoutSeconds
+	}
+	if q.ConsumerServiceID == "" {
+		return nil, invalidField("consumer_service_id", "the alarm target needs a service")
+	}
+	if !validPath(q.Path) {
+		return nil, invalidField("path", "path must start with / (at most 512 bytes, no spaces)")
+	}
+	if _, err := sc.os.Queue(ctx, sc.env.ID, queues.AlarmQueue); err == nil {
+		err = sc.os.UpdateQueue(ctx, q)
+		if err != nil {
+			return nil, consumerErr(err)
+		}
+	} else if errors.Is(err, core.ErrNotFound) {
+		if err := sc.os.CreateQueue(ctx, q, 0); err != nil {
+			return nil, consumerErr(err)
+		}
+	} else {
+		return nil, err
+	}
+	m.envChanged(orgID, sc.env.ID)
+	return m.Alarms(ctx, orgID, projectID, envID, "", 50)
+}
+
+// DeleteAlarmTarget removes the target; due alarms wait until one is set again.
+func (m *Manager) DeleteAlarmTarget(ctx context.Context, orgID, projectID, envID string) error {
+	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityAlarms)
+	if err != nil {
+		return err
+	}
+	if err := sc.os.DeleteQueue(ctx, sc.env.ID, queues.AlarmQueue); err != nil && !errors.Is(err, core.ErrNotFound) {
+		return err
+	}
+	m.envChanged(orgID, sc.env.ID)
+	return nil
+}
+
+// CancelAlarm deletes a pending alarm.
+func (m *Manager) CancelAlarm(ctx context.Context, orgID, projectID, envID, key string) error {
+	if !queues.ValidAlarmKey(key) {
+		return errAlarmNotFound
+	}
+	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, queues.AlarmQueue)
+	if err != nil {
+		return err
+	}
+	if err := queues.CancelAlarm(ctx, ex, def(q), key); err != nil {
+		if errors.Is(err, queues.ErrNotFound) {
+			return errAlarmNotFound
+		}
+		return err
+	}
+	return nil
+}

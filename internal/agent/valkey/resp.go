@@ -60,6 +60,17 @@ func NewConn(ctx context.Context, c net.Conn) *Conn {
 // Close closes the connection.
 func (c *Conn) Close() error { return c.c.Close() }
 
+// Reset readies a pooled connection for its next use: ctx's deadline (else 30 s) and a fresh
+// reply budget.
+func (c *Conn) Reset(ctx context.Context) {
+	if dl, ok := ctx.Deadline(); ok {
+		_ = c.c.SetDeadline(dl)
+	} else {
+		_ = c.c.SetDeadline(time.Now().Add(30 * time.Second))
+	}
+	c.total = 0
+}
+
 // Encode appends one command as a RESP array of bulk strings.
 func Encode(b []byte, args ...[]byte) []byte {
 	b = append(b, '*')

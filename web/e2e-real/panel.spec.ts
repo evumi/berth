@@ -792,6 +792,83 @@ test('capabilities: switches and the KV page against the real API (skipped until
   }
 })
 
+test('queues and alarms: definitions against the real API while the Valkey is not ready (skipped until the panel has them)', async () => {
+  const csrf = (await page.context().cookies()).find((c) => c.name === 'berth_csrf')!.value
+  const headers = { 'X-Berth-CSRF': csrf }
+  const envs = await (await page.request.get(`/api/v1/orgs/${orgId}/projects/${projectId}/environments`)).json()
+  const prod = envs.items.find((e: { kind: string }) => e.kind === 'production')
+  const base = `/api/v1/orgs/${orgId}/projects/${projectId}/environments/${prod.id}`
+  const probe = await page.request.get(`${base}/queues`)
+  // Before the panel has queue routes this is a plain 404/405; with queues off it is capability_disabled.
+  const probeBody = await probe.json().catch(() => ({}))
+  test.skip((probe.status() === 404 && probeBody?.error?.code !== 'capability_disabled') || probe.status() === 405, 'this panel has no queue routes yet')
+
+  const caps = await (await page.request.get(`/api/v1/orgs/${orgId}/projects/${projectId}/capabilities`)).json()
+  for (const n of ['queues', 'alarms'] as const)
+    if (!caps[n].enabled) {
+      const r = await page.request.put(`/api/v1/orgs/${orgId}/projects/${projectId}/capabilities/${n}`, { headers, data: { enabled: true } })
+      expect(r.status(), await r.text()).toBe(200)
+    }
+  // The devserver runs no agents: the Valkey never becomes ready, so message routes answer 503.
+  const after = await (await page.request.get(`/api/v1/orgs/${orgId}/projects/${projectId}/capabilities`)).json()
+  const ready = after.valkey.status === 'ready'
+
+  await page.goto(`/o/${orgId}/projects/${projectId}/queues`)
+  const list = page.getByTestId('queue-list')
+  await expect(list).toBeVisible()
+  if (!ready) await expect(page.getByText(/Creating the Valkey instance|Valkey instance failed/).first()).toBeVisible()
+
+  // Create a pull queue (needs no consumer service).
+  await list.getByRole('button', { name: 'New queue' }).click()
+  const dialog = page.getByRole('dialog', { name: 'New queue' })
+  await dialog.getByLabel('Name').fill('e2e-jobs')
+  await dialog.getByRole('radio', { name: 'Pull' }).click()
+  await dialog.getByLabel('Max attempts').fill('3')
+  const created = page.waitForResponse((r) => r.url().endsWith(`${base}/queues`) && r.request().method() === 'POST')
+  await dialog.getByRole('button', { name: 'Create' }).click()
+  const c = await created
+  expect(c.status(), await c.text()).toBe(201)
+  const q = await c.json()
+  expect(q).toMatchObject({ name: 'e2e-jobs', mode: 'pull', max_attempts: 3, max_batch_size: 10, concurrency: 10, retention_seconds: 604800 })
+  await expect(page).toHaveURL(/queue=e2e-jobs/)
+  await expect(page.getByTestId('queue-detail').getByRole('heading', { name: 'e2e-jobs' })).toBeVisible()
+  if (!ready) await expect(page.getByTestId('queue-deliveries').getByText(/not ready yet/)).toBeVisible()
+
+  // Edit: only the changed field travels.
+  await page.getByTestId('queue-detail').getByRole('button', { name: 'Edit', exact: true }).click()
+  const edit = page.getByRole('dialog', { name: 'Edit queue e2e-jobs' })
+  await edit.getByLabel('Timeout (seconds)').fill('45')
+  const patched = page.waitForResponse((r) => r.url().endsWith('/queues/e2e-jobs') && r.request().method() === 'PATCH')
+  await edit.getByRole('button', { name: 'Save' }).click()
+  const p = await patched
+  expect(p.status(), await p.text()).toBe(200)
+  expect(p.request().postDataJSON()).toEqual({ timeout_seconds: 45 })
+  await expect(page.getByTestId('queue-settings')).toContainText('45')
+
+  // Alarms: the target is a definition too.
+  await page.getByRole('radio', { name: 'Alarms' }).click()
+  await expect(page.getByTestId('alarms-view').or(page.getByTestId('queue-unavailable'))).toBeVisible()
+
+  // Delete asks for the name.
+  await page.goto(`/o/${orgId}/projects/${projectId}/queues?queue=e2e-jobs`)
+  await page.getByRole('button', { name: 'Delete queue' }).click()
+  const del = page.getByRole('dialog', { name: 'Delete queue e2e-jobs?' })
+  await del.getByRole('textbox').fill('e2e-jobs')
+  const deleted = page.waitForResponse((r) => r.url().endsWith('/queues/e2e-jobs') && r.request().method() === 'DELETE')
+  await del.getByRole('button', { name: 'Delete queue' }).click()
+  expect((await deleted).status()).toBe(204)
+  await expect(page.getByTestId('queue-list')).toBeVisible()
+  await expect(page.getByTestId('queue-list').getByText('e2e-jobs')).toHaveCount(0)
+
+  // Put the capabilities back as they were.
+  const project = await (await page.request.get(`/api/v1/orgs/${orgId}/projects/${projectId}`)).json()
+  for (const n of ['alarms', 'queues'] as const)
+    if (!caps[n].enabled) {
+      const r = await page.request.put(`/api/v1/orgs/${orgId}/projects/${projectId}/capabilities/${n}`, { headers, data: { enabled: false, confirm: project.name } })
+      expect(r.status(), await r.text()).toBe(200)
+    }
+})
+
 test('deleting a service with a volume says the data goes, asks for its name, and removes it', async () => {
   const csrf = (await page.context().cookies()).find((c) => c.name === 'berth_csrf')!.value
   const created = await page.request.post(`/api/v1/orgs/${orgId}/projects/${projectId}/services`, {

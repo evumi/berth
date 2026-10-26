@@ -943,9 +943,8 @@ Every service container gets two platform variables (write-only, never shown by 
 Opt-in platform capabilities per project (ARCHITECTURE "Project capabilities and Valkey"), all
 off by default: `cron`, `kv`, `queues`, `alarms`. `kv`, `queues` and `alarms` share one
 platform-managed Valkey per project, created when the first of them is turned on and deleted
-(with its data) when the last is turned off. This release implements `kv`; `cron`, `queues` and
-`alarms` can be switched (and `queues`/`alarms` start the Valkey) but do nothing else yet
-(docs/PLATFORM-SERVICES.md, phases).
+(with its data) when the last is turned off. `kv`, `queues` and `alarms` are implemented;
+`cron` can be switched but does nothing yet (docs/PLATFORM-SERVICES.md, phases).
 
 | Method | Path | Body / notes |
 |---|---|---|
@@ -1004,3 +1003,149 @@ $BERTH_CONFIG_TOKEN`; errors as `/v1/config` plus 404 `capability_disabled` (kv 
 `unavailable` (Valkey not running yet), 409 `wrong_type`, 502 when Valkey does not answer. Same
 200 requests/s per environment limit as `/v1/config` (one bucket for both). Only on the agent: the
 panel has no `/v1/kv` fallback.
+
+
+## Queues and alarms
+
+Per project, per environment, used the way Cloudflare Queues and Durable Object alarms are
+used (ARCHITECTURE "Queues and alarms"). Turn on `queues` and/or `alarms` in the project's
+capabilities. **Definitions** (queues, the alarm target) live in the panel's database, one set
+per environment; **messages and alarms** live in the project's Valkey under the environment's
+prefix (`e:<environment id>:q:`), so a preview has its own queues with the same names (a preview
+starts with a copy of production's definitions, never its messages or alarms, and loses them
+when it is closed).
+
+Semantics: at-least-once, no ordering guarantee. A queue delivers **batches** to its consumer
+(push) or lets apps pull them; a message is retried until it is acknowledged: a non-2xx answer
+(4xx included), a timeout or a reset retries the whole batch, and a 2xx answer may retry single
+messages (below). After `max_attempts` attempts a message goes to the queue's dead-letter list
+(DLQ). Retries back off 10 s, 20 s, 40 s, ... capped at 1 h, unless the consumer asks for a
+delay. A consumer that cannot be reached at all (no running instance, a sleeping preview, a
+refused connection) uses up no attempts: the messages wait. Bodies are at most 256 KiB,
+encrypted at rest; messages are kept for the queue's retention (at most 7 days); a `dedup_id`
+suppresses duplicates for 24 h.
+
+Alarms are named, per environment (like a Durable Object's alarm, one per key): setting a key
+again moves it, deleting it cancels it. When it is due the platform POSTs it to the
+environment's **alarm target** (a service and a path). A failed alarm (non-2xx, timeout) is
+retried up to 6 times, 2 s, 4 s, ... 64 s apart, then kept in the failed alarms list.
+
+### Queue management
+
+Under `/orgs/{org}/projects/{project}/environments/{env}`. Queue routes answer 404
+`capability_disabled` while `queues` is off for the project, alarm routes while `alarms` is
+off. Routes that read or write messages or alarms answer 503 `unavailable` while the project's
+Valkey is not `ready`; definitions can be listed and changed regardless.
+
+Queue object: `{name, mode, consumer_service_id, consumer_service_name, path, max_batch_size,
+max_batch_timeout, concurrency, max_attempts, timeout_seconds, retention_seconds, created_at,
+updated_at, stats}`.
+
+- `name`: `^[a-z0-9][a-z0-9_-]{0,62}$`, unique per environment; it is what apps use.
+- `mode`: `push` (the platform POSTs batches to `consumer_service_id` at `path`) or `pull`
+  (apps fetch with `/v1/queues/{q}/messages/pull`; `consumer_service_id` and `path` are empty).
+- `consumer_service_id`: a service of the project (not a database); its instances in the same
+  environment receive the batches. `path`: starts with `/`, at most 512 bytes, may carry a query.
+- `max_batch_size` 1–100 (default 10) messages per batch; `max_batch_timeout` 0–60 seconds
+  (default 5): how long a partial batch waits for more messages.
+- `concurrency` 1–100 (default 10): batches in flight at once for the queue, across all nodes.
+- `max_attempts` 1–20 (default 5), `timeout_seconds` 1–900 (default 30) for one delivery,
+  `retention_seconds` 3600–604800 (default 604800).
+- `stats` (null when the Valkey is not ready): `{ready, in_flight, delayed, dead, delivered_1h,
+  failed_1h}`: messages waiting for delivery, delivered or pulled and not yet settled, waiting
+  for their delay or retry, in the DLQ; messages delivered and failed in the last 60 minutes.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `.../queues` | viewer: `{items: [queue], next: ""}`, sorted by name |
+| POST | `.../queues` | member: `{name, mode, consumer_service_id?, path?, max_batch_size?, max_batch_timeout?, concurrency?, max_attempts?, timeout_seconds?, retention_seconds?}` → 201 queue. 409 `conflict` (field `name`) for a taken name; 429 `quota_exceeded` past 20 queues in the environment; 422 `invalid` with `field`. Audited `queue.create` |
+| GET | `.../queues/{name}` | viewer: queue plus `series`: 60 items `{minute, published, delivered, failed}` (oldest first; `minute` RFC 3339) |
+| PATCH | `.../queues/{name}` | member: any of the settable fields except `name` → queue. Audited `queue.update` with the changed field names |
+| DELETE | `.../queues/{name}` | member: 204. Deletes the definition and every message and DLQ entry of the queue in this environment. Audited `queue.delete` |
+| POST | `.../queues/{name}/messages` | member: send a message as an app would: `{body, content_type?, delay_seconds?}` (below) → 201 `{id, deduplicated}`. Audited `queue.send` (`{queue, id}`, never the body) |
+| GET | `.../queues/{name}/messages/{id}` | member: `{id, attempts, published_at, state, body, content_type, last_status, last_error, reason, dead_at}`; `state` `ready`, `in_flight`, `delayed` or `dead`. 404 when the message is gone (delivered, purged or expired) |
+| GET | `.../queues/{name}/deliveries?limit=` | viewer: the newest delivery records, at most 200 kept per queue, one per message and attempt: items `{message_id, attempt, source, result, status, duration_ms, error, at, node_id}`; `result` is `ok` (acknowledged by a 2xx answer), `failed` (a non-2xx answer, a timeout, a reset: `error` says which), `retry` (the consumer asked for a retry), `dead` (that failure used the last attempt), `ack` (pull), `expired` (not answered or acknowledged in time); `status` the HTTP status (0 when there was none). `limit` 1–200 (default 50) |
+| GET | `.../queues/{name}/dlq?limit=&cursor=` | viewer: newest first, items `{id, attempts, reason, last_status, last_error, published_at, dead_at, size}`; no body (members read it with GET `messages/{id}`). `reason` `max_attempts` or `expired`. `limit` 1–200 (default 50); `next` is an opaque cursor |
+| POST | `.../queues/{name}/dlq/replay` | member: `{ids: [...]}` or `{all: true}` → `{replayed}`: the messages go back to the queue with their attempts reset. Audited `queue.dlq_replay` (`{queue, count}`) |
+| POST | `.../queues/{name}/dlq/purge` | member: `{ids: [...]}` or `{all: true}` → `{purged}`. Audited `queue.dlq_purge` |
+
+Alarms of the environment:
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `.../alarms?limit=&cursor=` | viewer: `{target, stats, items, next}`. `target` is `{consumer_service_id, consumer_service_name, path, timeout_seconds, updated_at}` or null (no target: due alarms wait). `stats` like a queue's (`delayed` = pending alarms, `dead` = failed alarms; null when the Valkey is not ready). `items`: pending alarms by due time `{key, scheduled_time, id}` (`scheduled_time` RFC 3339). `limit` 1–200 (default 50) |
+| PUT | `.../alarms/target` | member: `{consumer_service_id, path, timeout_seconds?}` → the GET shape. Audited `alarm.target` |
+| DELETE | `.../alarms/target` | member: 204; due alarms wait until a target is set again. Audited `alarm.target` |
+| DELETE | `.../alarms/{key}` | member: cancel → 204; 404 `not_found`. Audited `alarm.cancel` (`{key}`) |
+| GET | `.../alarms/deliveries?limit=` | viewer: like a queue's deliveries; `source` `alarm` |
+| GET | `.../alarms/dead?limit=&cursor=` | viewer: failed alarms like a queue's DLQ, plus `key` |
+| GET | `.../alarms/messages/{id}` | member: a failed or pending alarm with its `data` as `body` |
+| POST | `.../alarms/dead/replay` | member: `{ids}` or `{all: true}` → `{replayed}` (fired again at once, retries reset). Audited `alarm.dead_replay` |
+| POST | `.../alarms/dead/purge` | member: `{ids}` or `{all: true}` → `{purged}`. Audited `alarm.dead_purge` |
+
+Message bodies and alarm data are readable by members (like KV values): do not put secrets in
+them.
+
+### Queues and alarms from an app
+
+When `queues` or `alarms` is on, every service container also gets `BERTH_SIGNING_SECRET`
+(write-only, redacted from logs): `bsk_` + 43 base64url characters, one per (project,
+environment). The app API is on the config listener: `$BERTH_CONFIG_URL` with
+`Authorization: Bearer $BERTH_CONFIG_TOKEN`, like `/v1/kv` (only on the agent; the panel has
+no fallback). `{q}` is the queue name; the environment is the one the request comes from, so a
+preview sends to and consumes its own queues and alarms, never production's. The request and
+response fields follow Cloudflare's Queues REST API (`content_type`, `delay_seconds`,
+`batch_size`, `visibility_timeout_ms`, `lease_id`); the SDKs (`@evumi/berth`,
+`github.com/evumi/berth/sdk/go/berth`) wrap them the way Workers bindings look.
+
+| Method | Path | Body → answer |
+|---|---|---|
+| POST | `/v1/queues/{q}/messages` | `{body, content_type?, delay_seconds?, dedup_id?}` → 201 `{id, deduplicated}` |
+| POST | `/v1/queues/{q}/messages/batch` | `{messages: [{body, content_type?, delay_seconds?, dedup_id?}, ...at most 100], delay_seconds?}` (the outer delay applies to messages without their own) → 201 `{items: [{id, deduplicated}]}`. Validation is all or nothing |
+| POST | `/v1/queues/{q}/messages/pull` | `{batch_size?: 1–100 (10), visibility_timeout_ms?: 1000–43200000 (30000)}` → 200 `{messages: [{id, lease_id, body, content_type, attempts, timestamp_ms}]}` (maybe empty). Only `pull` queues (409 `conflict` otherwise). A message not acknowledged within the visibility timeout is delivered again with a new `lease_id` |
+| POST | `/v1/queues/{q}/messages/ack` | `{acks: [{lease_id}], retries: [{lease_id, delay_seconds?}]}` (at most 100 each; a bare string is taken as a `lease_id`) → 200 `{acked, retried, dead}`. A lease that expired (the message was handed out again) or is unknown is ignored. Retries without `delay_seconds` use the backoff; a message out of attempts goes to the DLQ |
+| PUT | `/v1/alarms/{key}` | `{scheduled_time, data?}`: `scheduled_time` a Unix time in milliseconds (or an RFC 3339 string), at most 365 days ahead (a past time fires at once); `data` any JSON value (at most 256 KiB) → 200 `{key, scheduled_time, replaced}`. One alarm per key: setting it again replaces the pending one |
+| GET | `/v1/alarms/{key}` | → 200 `{key, scheduled_time, data}`; 404 `not_found` when none is pending (it fired or was deleted) |
+| DELETE | `/v1/alarms/{key}` | → 204 (also when there was none) |
+
+- `content_type` `json` (default: `body` is any JSON value), `text` (`body` is a string) or
+  `bytes` (`body` is a base64 string). At most 256 KiB after decoding. Cloudflare's `v8` is not
+  supported (400).
+- `delay_seconds` 0–604800 (7 days). `dedup_id` 1–200 characters: the same `dedup_id` on the same
+  queue within 24 h returns the first message's id with `deduplicated: true` and stores nothing.
+- Alarm `{key}`: `^[A-Za-z0-9._:@-]{1,200}$`.
+- Errors as `/v1/kv`: 401 `unauthorized`, 404 `capability_disabled` (queues off for the queue
+  routes, alarms off for the alarm routes), 404 `not_found` (no such queue in this
+  environment), 400 `bad_request`, 413 `too_large`, 429 `rate_limited` (the 200/s bucket shared
+  with config and KV), 429 `quota_exceeded` (the environment's messages and alarms per day,
+  default 100,000), 503 `unavailable` (Valkey not running yet), 507 `queue_full` (the project's
+  Valkey memory limit is reached; nothing is evicted), 502 when Valkey does not answer.
+
+### Push delivery
+
+The agent on a node that runs an instance of the consumer (in the same environment) POSTs to
+that instance directly (no public domain needed). Every platform request carries
+`Berth-Signature: t=<unix seconds>,v1=<hex>` where `v1` is the lowercase hex HMAC-SHA256 with
+the key `BERTH_SIGNING_SECRET` (its bytes as they are) over `<t>.<raw body>`, and
+`Berth-Source` (`queue`, `alarm`, or `cron` for Cron HTTP targets). Verify on the raw body,
+compare in constant time, reject a `t` more than 5 minutes away. Redirects are not followed.
+
+A queue batch (`Berth-Source: queue`, `Berth-Queue: <name>`, `Content-Type: application/json`):
+
+```json
+{"queue": "emails", "messages": [
+  {"id": "msg_…", "timestamp": 1761470000000, "body": {"to": "a@example.com"}, "attempts": 1, "contentType": "json"}
+]}
+```
+
+`body` is the JSON value (`json`), the string (`text`) or base64 (`bytes`); `timestamp` the
+send time in Unix milliseconds; `attempts` starts at 1. The answer settles the batch:
+
+- 2xx with an empty body (or not JSON): every message is acknowledged.
+- 2xx with `{"acks": [id], "retries": [{"id", "delaySeconds"?}], "ackAll": true, "retryAll":
+  {"delaySeconds"?}}` (all optional): `retryAll` retries every message not in `acks`; otherwise
+  the `retries` are retried and every other message is acknowledged (implicit ack).
+- Anything else (non-2xx, a timeout, a reset): every message is retried with the backoff.
+
+An alarm (`Berth-Source: alarm`, `Berth-Alarm-Key: <key>`): `{"key", "scheduledTime" (Unix ms),
+"data", "retryCount", "isRetry"}`; 2xx acknowledges it.

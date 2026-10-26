@@ -1,7 +1,8 @@
 # Release on a version tag (v0.0.1, v0.1.0, v1.2.3-rc.1 …):
 #   1. test   go vet + go test -race, web typecheck + unit tests, JS SDK tests
 #   2. build  berth-panel / berth-agent for linux amd64 + arm64, web UI embedded, GitHub Release
-#   3. npm    @evumi/berth-config at the tag's version, on npmjs.org and on GitHub Packages
+#   3. npm    @evumi/berth-config and @evumi/berth at the tag's version, on npmjs.org and on
+#             GitHub Packages
 #
 # Secrets: NPM_TOKEN (npm automation token with publish rights on the @evumi scope).
 # MINISIGN_SECRET_KEY (optional; MINISIGN_PASSWORD if the key is encrypted): signs SHA256SUMS
@@ -31,6 +32,12 @@ env:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    services:
+      # The queue engine's scripts run against a real Valkey (BERTH_TEST_VALKEY).
+      valkey:
+        image: valkey/valkey:9.0.6-alpine
+        ports:
+          - 127.0.0.1:6379:6379
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -46,6 +53,7 @@ jobs:
           cache-dependency-path: |
             web/pnpm-lock.yaml
             sdk/js/pnpm-lock.yaml
+            sdk/js-berth/pnpm-lock.yaml
       - name: Web build (embedded into the panel)
         run: make web
       - name: Go vet
@@ -53,13 +61,22 @@ jobs:
       - name: Go tests
         env:
           CGO_ENABLED: "1" # the race detector needs cgo
+          BERTH_TEST_VALKEY: 127.0.0.1:6379
         run: go test -race ./...
+      - name: Go SDK tests
+        working-directory: sdk/go/berth
+        env:
+          CGO_ENABLED: "1"
+        run: go vet ./... && go test -race ./...
       - name: Web typecheck and unit tests
         working-directory: web
         run: pnpm typecheck && pnpm test
       - name: JS SDK tests
         working-directory: sdk/js
         run: pnpm install --frozen-lockfile && pnpm test
+      - name: JS SDK (@evumi/berth) tests
+        working-directory: sdk/js-berth
+        run: pnpm install --frozen-lockfile && pnpm typecheck && pnpm test
 
   build:
     needs: test
@@ -168,9 +185,26 @@ jobs:
           dist_tag=latest
           case "$version" in *-*) dist_tag=next ;; esac
           npm publish --access public --tag "$dist_tag"
+      - name: Publish @evumi/berth
+        working-directory: sdk/js-berth
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="${TAG#v}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          pnpm install --frozen-lockfile
+          pnpm run build
+          if npm view "@evumi/berth@${version}" version >/dev/null 2>&1; then
+            echo "@evumi/berth@${version} is already published"; exit 0
+          fi
+          dist_tag=latest
+          case "$version" in *-*) dist_tag=next ;; esac
+          npm publish --access public --tag "$dist_tag"
 
-  # The same package on GitHub Packages (npm.pkg.github.com), next to the repository. It follows
-  # the repository's visibility, so it is private while evumi/berth is.
+  # The same packages on GitHub Packages (npm.pkg.github.com), next to the repository. They follow
+  # the repository's visibility, so they are private while evumi/berth is.
   github-packages:
     needs: test
     runs-on: ubuntu-24.04
@@ -200,6 +234,24 @@ jobs:
           pnpm run build
           if npm view "@evumi/berth-config@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
             echo "@evumi/berth-config@${version} is already on GitHub Packages"; exit 0
+          fi
+          dist_tag=latest
+          case "$version" in *-*) dist_tag=next ;; esac
+          # Visibility on GitHub Packages follows the repository, not publishConfig.access.
+          npm publish --registry https://npm.pkg.github.com --tag "$dist_tag"
+      - name: Publish @evumi/berth to GitHub Packages
+        working-directory: sdk/js-berth
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="${TAG#v}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          pnpm install --frozen-lockfile
+          pnpm run build
+          if npm view "@evumi/berth@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "@evumi/berth@${version} is already on GitHub Packages"; exit 0
           fi
           dist_tag=latest
           case "$version" in *-*) dist_tag=next ;; esac

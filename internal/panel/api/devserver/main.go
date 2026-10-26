@@ -122,6 +122,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// No agents: switches, the Valkey record and queue definitions work; a Valkey stays
+	// "provisioning", so message routes answer 503.
+	capMgr := &capabilities.Manager{Store: db, Box: box, Log: log.With("component", "capabilities")}
 	apiH := api.New(api.Deps{
 		Config: cfgSvc,
 		Shares: previewGate,
@@ -130,8 +133,8 @@ func run() error {
 		// no agents: terminals answer "node offline", except an echo shell on one fixture node
 		Terminals: terms,
 		PanelURL:  pu, PanelDomain: pd,
-		// No agents: switches and the Valkey record work; a Valkey stays "provisioning".
-		Capabilities: &capabilities.Manager{Store: db, Box: box, Log: log.With("component", "capabilities")},
+		Capabilities: capMgr,
+		Queues:       capMgr,
 	})
 	var ui http.Handler = webui.Handler()
 	if *webDir != "" {

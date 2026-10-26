@@ -7,6 +7,18 @@ import type {
   KvItem,
   KvValue,
   ProjectCapabilities,
+  DeadLetter,
+  DlqSelection,
+  Queue,
+  AlarmsPage,
+  AlarmTargetInput,
+  PendingAlarm,
+  QueueDelivery,
+  QueueDetail,
+  QueueInput,
+  QueueMessage,
+  SendMessageInput,
+  SendMessageResult,
   CheckHint,
   ConfigDocument,
   ConfigToken,
@@ -246,6 +258,9 @@ async function list<T>(path: string, query?: Query): Promise<List<T>> {
 
 const o = (org: string) => `/orgs/${encodeURIComponent(org)}`
 const id = encodeURIComponent
+const envp = (org: string, project: string, env: string) => `${o(org)}/projects/${id(project)}/environments/${id(env)}`
+const qp = (org: string, project: string, env: string) => `${envp(org, project, env)}/queues`
+const ap = (org: string, project: string, env: string) => `${envp(org, project, env)}/alarms`
 
 export const api = {
   // Auth and account
@@ -316,6 +331,48 @@ export const api = {
     request<unknown>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'PUT', body }),
   kvDelete: (org: string, project: string, env: string, key: string) =>
     request<void>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'DELETE' }),
+  // Queues and alarms: definitions per environment; messages in the project's Valkey (503 while it is not ready).
+  queues: (org: string, project: string, env: string) => list<Queue>(qp(org, project, env)),
+  queue: (org: string, project: string, env: string, name: string) => request<QueueDetail>(`${qp(org, project, env)}/${id(name)}`),
+  createQueue: (org: string, project: string, env: string, body: QueueInput) =>
+    request<Queue>(qp(org, project, env), { method: 'POST', body }),
+  updateQueue: (org: string, project: string, env: string, name: string, body: QueueInput) =>
+    request<Queue>(`${qp(org, project, env)}/${id(name)}`, { method: 'PATCH', body }),
+  deleteQueue: (org: string, project: string, env: string, name: string) =>
+    request<void>(`${qp(org, project, env)}/${id(name)}`, { method: 'DELETE' }),
+  sendQueueMessage: (org: string, project: string, env: string, name: string, body: SendMessageInput) =>
+    request<SendMessageResult>(`${qp(org, project, env)}/${id(name)}/messages`, { method: 'POST', body }),
+  queueMessage: (org: string, project: string, env: string, name: string, message: string) =>
+    request<QueueMessage>(`${qp(org, project, env)}/${id(name)}/messages/${id(message)}`),
+  queueDeliveries: (org: string, project: string, env: string, name: string, limit = 50) =>
+    list<QueueDelivery>(`${qp(org, project, env)}/${id(name)}/deliveries`, { limit }),
+  queueDlq: (org: string, project: string, env: string, name: string, opts: { cursor?: string; limit?: number } = {}) =>
+    list<DeadLetter>(`${qp(org, project, env)}/${id(name)}/dlq`, opts),
+  replayDlq: (org: string, project: string, env: string, name: string, body: DlqSelection) =>
+    request<{ replayed: number }>(`${qp(org, project, env)}/${id(name)}/dlq/replay`, { method: 'POST', body }),
+  purgeDlq: (org: string, project: string, env: string, name: string, body: DlqSelection) =>
+    request<{ purged: number }>(`${qp(org, project, env)}/${id(name)}/dlq/purge`, { method: 'POST', body }),
+  // Alarms of an environment: the target, pending alarms, deliveries and failed ones.
+  alarms: async (org: string, project: string, env: string, opts: { cursor?: string; limit?: number } = {}): Promise<AlarmsPage> => {
+    const r = await request<AlarmsPage>(ap(org, project, env), { query: opts })
+    // stats is null and items may be null while the Valkey is not ready; the target is still there.
+    return { target: r?.target ?? null, stats: r?.stats ?? null, items: (r?.items ?? []) as PendingAlarm[], next: typeof r?.next === 'string' ? r.next : '' }
+  },
+  putAlarmTarget: (org: string, project: string, env: string, body: AlarmTargetInput) =>
+    request<AlarmsPage>(`${ap(org, project, env)}/target`, { method: 'PUT', body }),
+  deleteAlarmTarget: (org: string, project: string, env: string) => request<void>(`${ap(org, project, env)}/target`, { method: 'DELETE' }),
+  cancelAlarm: (org: string, project: string, env: string, key: string) =>
+    request<void>(`${ap(org, project, env)}/${id(key)}`, { method: 'DELETE' }),
+  alarmDeliveries: (org: string, project: string, env: string, limit = 50) =>
+    list<QueueDelivery>(`${ap(org, project, env)}/deliveries`, { limit }),
+  alarmDead: (org: string, project: string, env: string, opts: { cursor?: string; limit?: number } = {}) =>
+    list<DeadLetter>(`${ap(org, project, env)}/dead`, opts),
+  alarmMessage: (org: string, project: string, env: string, message: string) =>
+    request<QueueMessage>(`${ap(org, project, env)}/messages/${id(message)}`),
+  replayAlarms: (org: string, project: string, env: string, body: DlqSelection) =>
+    request<{ replayed: number }>(`${ap(org, project, env)}/dead/replay`, { method: 'POST', body }),
+  purgeAlarms: (org: string, project: string, env: string, body: DlqSelection) =>
+    request<{ purged: number }>(`${ap(org, project, env)}/dead/purge`, { method: 'POST', body }),
   environments: (org: string, project: string) =>
     list<Environment>(`${o(org)}/projects/${id(project)}/environments`),
   /** `head_sha` pins the commit the member reviewed; a newer push answers 409. */

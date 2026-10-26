@@ -339,6 +339,8 @@ type OrgStore interface {
 	ConfigStore
 	// Project capabilities and the project's Valkey (capabilities.go).
 	CapabilityStore
+	// Queue definitions and environment platform secrets (queues.go).
+	QueueStore
 	// P1 GitHub + previews.
 	DeleteInstallation(ctx context.Context, installationID int64) error
 	// PreviewCopyKeys are the production variable keys copied into each new preview

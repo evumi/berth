@@ -33,6 +33,10 @@ export const qk = {
   configTokens: (org: string, p: string) => ['org', org, 'project', p, 'config-tokens'] as const,
   capabilities: (org: string, p: string) => ['org', org, 'project', p, 'capabilities'] as const,
   kv: (org: string, p: string, env: string) => ['org', org, 'project', p, 'kv', env] as const,
+  // Everything about one environment's queues sits under this prefix (list, detail, DLQ, ...).
+  queues: (org: string, p: string, env: string) => ['org', org, 'project', p, 'queues', env] as const,
+  queue: (org: string, p: string, env: string, name: string) => ['org', org, 'project', p, 'queues', env, 'q', name] as const,
+  alarms: (org: string, p: string, env: string) => ['org', org, 'project', p, 'alarms', env] as const,
   githubApp: (org?: string) => ['github', 'app', org ?? ''] as const,
   githubRepos: (org: string) => ['org', org, 'github', 'repos'] as const,
   nodes: ['nodes'] as const,
@@ -108,6 +112,25 @@ export const q = {
       queryFn: () => api.capabilities(org, p),
       retry: false,
       refetchInterval: (query) => (valkeyBusy(query.state.data) ? 2_000 : false),
+    }),
+  // Stats move by themselves; follow them while the page is open.
+  queues: (org: string, p: string, env: string) =>
+    queryOptions({ queryKey: [...qk.queues(org, p, env), 'list'], queryFn: () => api.queues(org, p, env), retry: false, refetchInterval: 10_000 }),
+  queue: (org: string, p: string, env: string, name: string) =>
+    queryOptions({ queryKey: [...qk.queue(org, p, env, name), 'detail'], queryFn: () => api.queue(org, p, env, name), retry: false, refetchInterval: 10_000 }),
+  queueDeliveries: (org: string, p: string, env: string, name: string) =>
+    queryOptions({
+      queryKey: [...qk.queue(org, p, env, name), 'deliveries'],
+      queryFn: () => api.queueDeliveries(org, p, env, name, 50),
+      retry: false,
+      refetchInterval: 10_000,
+    }),
+  alarmDeliveries: (org: string, p: string, env: string) =>
+    queryOptions({
+      queryKey: [...qk.alarms(org, p, env), 'deliveries'],
+      queryFn: () => api.alarmDeliveries(org, p, env, 50),
+      retry: false,
+      refetchInterval: 10_000,
     }),
   githubApp: (org?: string) =>
     queryOptions({ queryKey: qk.githubApp(org), queryFn: () => api.githubApp(org), staleTime: 5 * 60_000 }),

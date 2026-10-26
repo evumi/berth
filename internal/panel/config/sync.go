@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
@@ -23,6 +25,12 @@ import (
 // is off for the project.
 type KVSource interface {
 	EnvKV(ctx context.Context, orgID, projectID, envID string) (*agentpb.EnvKV, error)
+}
+
+// QueuesSource is the queues part of an environment's entry (capabilities.Manager.EnvQueues):
+// nil when queues and alarms are off for the project.
+type QueuesSource interface {
+	EnvQueues(ctx context.Context, orgID, projectID, envID string) (*agentpb.EnvQueues, error)
 }
 
 // Sender delivers a command to a node's agent (agentsrv.Registry).
@@ -47,6 +55,8 @@ type Syncer struct {
 	BatchBytes  int
 	// KV adds the project KV entry (capabilities.Manager); nil: none.
 	KV KVSource
+	// Queues adds the queues entry (capabilities.Manager); nil: none.
+	Queues QueuesSource
 
 	mu        sync.Mutex
 	supported map[string]bool              // node -> its agent serves config (Hello)
@@ -263,6 +273,21 @@ func (s *Syncer) entry(ctx context.Context, orgID, envID string) (*agentpb.EnvCo
 			ec.Kv = kv
 			sum := sha256.Sum256([]byte(kv.GetPassword()))
 			fp = append(fp, "kv", kv.GetBackend(), kv.GetUser(), hex.EncodeToString(sum[:8]))
+		}
+	}
+	if s.Queues != nil {
+		q, err := s.Queues.EnvQueues(ctx, orgID, e.ProjectID, e.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		if q != nil {
+			ec.Queues = q
+			b, err := proto.MarshalOptions{Deterministic: true}.Marshal(q)
+			if err != nil {
+				return nil, "", err
+			}
+			sum := sha256.Sum256(b)
+			fp = append(fp, "queues", hex.EncodeToString(sum[:12]))
 		}
 	}
 	return ec, strings.Join(fp, "|"), nil

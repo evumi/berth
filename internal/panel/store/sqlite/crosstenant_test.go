@@ -364,6 +364,9 @@ func TestCrossTenant(t *testing.T) {
 	for k, v := range capabilityCrossTenant(t, db, a, b) { // capabilities and Valkey (capabilities_test.go)
 		cases[k] = v
 	}
+	for k, v := range queueCrossTenant(t, db, a, b) { // queues and environment secrets (queues_test.go)
+		cases[k] = v
+	}
 
 	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
 	var missing []string

@@ -272,15 +272,19 @@ test.describe('project tabs follow the URL', () => {
 
   test('capability tabs follow the capabilities, in order', async ({ page }) => {
     const names = async () => (await tabs(page).getByRole('link').allTextContents()).map((s) => s.trim())
-    // prj_shop: KV only.
+    // prj_shop: KV, queues and alarms.
     await page.goto(`${ORG}/projects/prj_shop`)
     await expect(tabs(page).getByRole('link', { name: zh.nav.kv })).toBeVisible()
-    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.kv, zh.nav.settings])
+    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.kv, zh.nav.queues, zh.nav.settings])
 
-    // Turning on alarms adds Queues (which hosts them); cron goes before KV.
-    await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
+    // Turning on alarms alone adds Queues (which hosts them).
+    await page.goto(`${ORG}/projects/prj_internal/settings/capabilities`)
+    await expect(tabs(page).getByRole('link', { name: zh.nav.queues })).toHaveCount(0)
     await page.getByRole('switch', { name: zh.caps.names.alarms }).click()
     await expect(tabs(page).getByRole('link', { name: zh.nav.queues })).toBeVisible()
+
+    // Cron goes before KV.
+    await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
     await page.getByRole('switch', { name: zh.caps.names.cron }).click()
     await expect(tabs(page).getByRole('link', { name: zh.nav.cron })).toBeVisible()
     expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.cron, zh.nav.kv, zh.nav.queues, zh.nav.settings])
@@ -308,6 +312,12 @@ test.describe('project tabs follow the URL', () => {
 
   test('turning off the last Valkey capability asks for the project name', async ({ page }) => {
     await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
+    // Queues and alarms go first without asking; KV is then the last one.
+    for (const n of ['alarms', 'queues'] as const) {
+      await page.getByRole('switch', { name: zh.caps.names[n] }).click()
+      await expect(page.getByRole('switch', { name: zh.caps.names[n] })).not.toBeChecked()
+    }
+    await expect(page.getByRole('dialog')).toHaveCount(0)
     await page.getByRole('switch', { name: zh.caps.names.kv }).click()
     const dialog = page.getByRole('dialog', { name: zh.caps.confirmTitle })
     await expect(dialog).toBeVisible()
@@ -326,7 +336,6 @@ test.describe('project tabs follow the URL', () => {
 
   test('with another Valkey capability on, turning one off needs no confirm', async ({ page }) => {
     await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
-    await page.getByRole('switch', { name: zh.caps.names.queues }).click()
     await expect(page.getByRole('switch', { name: zh.caps.names.queues })).toBeChecked()
     await page.getByRole('switch', { name: zh.caps.names.kv }).click()
     await expect(page.getByRole('dialog')).toHaveCount(0)

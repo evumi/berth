@@ -95,6 +95,9 @@ message ConfigStatus {
   // the same gateways that forwards to the project's Valkey. 0: not served (older agents,
   // --kv-port off); BERTH_KV_URL then keeps its placeholder host.
   int32 kv_port = 4;
+  // The agent serves /v1/queues on the config listener and delivers push queues (ARCHITECTURE
+  // "Queues and alarms"). false: older agents.
+  bool queues = 5;
 }
 
 message EdgeStatus {
@@ -609,8 +612,36 @@ message EnvConfig {
   // agent's KV proxy on this environment's gateway forwards to backend, and /v1/kv uses the
   // environment's ACL user. Memory only, like the rest of the cache.
   EnvKV kv = 9;
+  // The environment's queues (unset: queues is not enabled for the project). /v1/queues and
+  // the push dispatcher use the environment's ACL user on the same Valkey.
+  EnvQueues queues = 10;
 }
 
+message EnvQueues {
+  string backend = 1;        // host:port of the Valkey's backend binding ("": not running yet)
+  string user = 2;           // the environment's ACL user
+  string password = 3;
+  string prefix = 4;         // e:<env id>:
+  bytes message_key = 5;     // AES-256 key that seals this environment's message payloads
+  string signing_secret = 6; // BERTH_SIGNING_SECRET: Berth-Signature of push deliveries
+  repeated QueueDef queues = 7;
+  bool alarms = 8;           // the alarms capability is on
+  int64 messages_per_day = 9; // publish limit per environment and UTC day (0: none)
+  bool queues_enabled = 10;  // the queues capability is on (else only the alarm queue is served)
+}
+
+message QueueDef {
+  string name = 1;
+  string mode = 2;                // push | pull
+  string consumer_service_id = 3; // push: the service whose instances receive the messages
+  string path = 4;                // push: request path (and query)
+  int32 concurrency = 5;          // batches in flight across all nodes
+  int32 max_attempts = 6;
+  int32 timeout_seconds = 7;
+  int32 retention_seconds = 8;
+  int32 max_batch_size = 9;            // push: messages per batch (the alarm queue: 1)
+  int32 max_batch_timeout_seconds = 10; // push: how long a partial batch waits
+}
 message EnvKV {
   string backend = 1;   // host:port of the Valkey's backend binding ("": not running yet)
   string user = 2;      // the environment's ACL user

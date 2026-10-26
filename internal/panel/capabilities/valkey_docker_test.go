@@ -62,6 +62,9 @@ type rig struct {
 	panel    *exec.Cmd
 	api      *apiClient
 	agentLog *os.File
+	name     string // the dind container
+	http     string // the panel's HTTP address on this host
+	grpc     string // the panel's gRPC port on the bridge gateway
 }
 
 func repoRoot(t *testing.T) string {
@@ -99,7 +102,7 @@ func buildBins(t *testing.T) (panel, agent string) {
 func (r *rig) exec(timeout time.Duration, env []string, argv ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(r.ctx, timeout)
 	defer cancel()
-	ex, err := r.cli.ExecCreate(ctx, dindName, client.ExecCreateOptions{Cmd: argv, Env: env, AttachStdout: true, AttachStderr: true})
+	ex, err := r.cli.ExecCreate(ctx, r.name, client.ExecCreateOptions{Cmd: argv, Env: env, AttachStdout: true, AttachStderr: true})
 	if err != nil {
 		return "", err
 	}
@@ -148,18 +151,18 @@ func (r *rig) copyFile(src, dst string, mode int64) {
 	}
 	_, _ = tw.Write(b)
 	_ = tw.Close()
-	if _, err := r.cli.CopyToContainer(r.ctx, dindName, client.CopyToContainerOptions{DestinationPath: filepath.Dir(dst), Content: &buf}); err != nil {
+	if _, err := r.cli.CopyToContainer(r.ctx, r.name, client.CopyToContainerOptions{DestinationPath: filepath.Dir(dst), Content: &buf}); err != nil {
 		r.t.Fatal(err)
 	}
 }
 
-func startDind(t *testing.T, ctx context.Context, cli *client.Client) string {
-	_, _ = cli.ContainerRemove(ctx, dindName, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+func startDind(t *testing.T, ctx context.Context, cli *client.Client, name string) string {
+	_, _ = cli.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	if _, err := cli.ImageInspect(ctx, dindImage); err != nil {
 		t.Skipf("%s not present: %v", dindImage, err)
 	}
 	_, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Name:       dindName,
+		Name:       name,
 		Config:     &container.Config{Image: dindImage, Env: []string{"DOCKER_TLS_CERTDIR="}, Labels: map[string]string{"berth.test": "1"}},
 		HostConfig: &container.HostConfig{Privileged: true},
 	})
@@ -168,13 +171,13 @@ func startDind(t *testing.T, ctx context.Context, cli *client.Client) string {
 	}
 	t.Cleanup(func() {
 		if os.Getenv("BERTH_TEST_KEEP") == "" {
-			_, _ = cli.ContainerRemove(context.Background(), dindName, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+			_, _ = cli.ContainerRemove(context.Background(), name, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 		}
 	})
-	if _, err := cli.ContainerStart(ctx, dindName, client.ContainerStartOptions{}); err != nil {
+	if _, err := cli.ContainerStart(ctx, name, client.ContainerStartOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	ins, err := cli.ContainerInspect(ctx, dindName, client.ContainerInspectOptions{})
+	ins, err := cli.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +233,10 @@ func (a *apiClient) do(method, path string, body any, out any) {
 	}
 }
 
-func newRig(t *testing.T) *rig {
+func newRig(t *testing.T) *rig { return newRigOn(t, dindName, httpAddr, grpcPort) }
+
+// newRigOn is newRig with its own dind container and panel ports (tests that run alongside).
+func newRigOn(t *testing.T, name, httpAddr, grpcPort string) *rig {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	t.Cleanup(cancel)
 	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
@@ -242,8 +248,8 @@ func newRig(t *testing.T) *rig {
 	if err != nil || len(bridge.Network.IPAM.Config) == 0 {
 		t.Skipf("default bridge: %v", err)
 	}
-	r := &rig{t: t, ctx: ctx, cli: cli, gw: bridge.Network.IPAM.Config[0].Gateway.String(), dataDir: t.TempDir()}
-	r.dindIP = startDind(t, ctx, cli)
+	r := &rig{t: t, ctx: ctx, cli: cli, gw: bridge.Network.IPAM.Config[0].Gateway.String(), dataDir: t.TempDir(), name: name, http: httpAddr, grpc: grpcPort}
+	r.dindIP = startDind(t, ctx, cli, name)
 	r.copyFile(agentBin, "/usr/local/bin/berth-agent", 0o755)
 	for i := 0; ; i++ {
 		if _, err := r.exec(10*time.Second, nil, "docker", "info"); err == nil {
@@ -267,14 +273,14 @@ func newRig(t *testing.T) *rig {
 
 	r.startPanel(panelBin)
 	jar, _ := cookiejar.New(nil)
-	r.api = &apiClient{t: t, base: "http://" + httpAddr, hc: &http.Client{Jar: jar, Timeout: 60 * time.Second}}
+	r.api = &apiClient{t: t, base: "http://" + r.http, hc: &http.Client{Jar: jar, Timeout: 60 * time.Second}}
 	return r
 }
 
 func (r *rig) startPanel(bin string) {
 	log, _ := os.Create(filepath.Join(r.dataDir, "panel.log"))
-	r.panel = exec.Command(bin, "--data-dir", filepath.Join(r.dataDir, "panel"), "--http", httpAddr,
-		"--grpc", r.gw+":"+grpcPort, "--advertise-grpc", r.gw+":"+grpcPort, "--no-acme", "--panel-url", "http://"+httpAddr)
+	r.panel = exec.Command(bin, "--data-dir", filepath.Join(r.dataDir, "panel"), "--http", r.http,
+		"--grpc", r.gw+":"+r.grpc, "--advertise-grpc", r.gw+":"+r.grpc, "--no-acme", "--panel-url", "http://"+r.http)
 	r.panel.Stdout, r.panel.Stderr = log, log
 	if err := r.panel.Start(); err != nil {
 		r.t.Fatal(err)
@@ -294,7 +300,7 @@ func (r *rig) startPanel(bin string) {
 		}
 	})
 	for i := 0; ; i++ {
-		if res, err := http.Get("http://" + httpAddr + "/api/v1/setup"); err == nil {
+		if res, err := http.Get("http://" + r.http + "/api/v1/setup"); err == nil {
 			res.Body.Close()
 			return
 		}
@@ -322,12 +328,12 @@ func (r *rig) joinAgent() {
 	if m == nil {
 		r.t.Fatalf("join command %q", jt.Command)
 	}
-	panel := r.gw + ":" + grpcPort
+	panel := r.gw + ":" + r.grpc
 	if out, err := r.exec(time.Minute, []string{"BERTH_JOIN_TOKEN=" + jt.Token}, "berth-agent", "enroll", "--panel", panel,
 		"--ca-sha256", m[1], "--data-dir", agentData, "--hostname", "dind"); err != nil {
 		r.t.Fatalf("enroll: %v\n%s", err, out)
 	}
-	ex, err := r.cli.ExecCreate(r.ctx, dindName, client.ExecCreateOptions{AttachStdout: true, AttachStderr: true,
+	ex, err := r.cli.ExecCreate(r.ctx, r.name, client.ExecCreateOptions{AttachStdout: true, AttachStderr: true,
 		Cmd: []string{"berth-agent", "run", "--panel", panel, "--data-dir", agentData, "--backend-ip", r.dindIP,
 			"--traefik-metrics", "off", "--edge", "off"}})
 	if err != nil {
