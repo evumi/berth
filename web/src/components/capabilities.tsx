@@ -1,0 +1,368 @@
+import * as React from 'react'
+import { Link } from '@tanstack/react-router'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlarmClock, CalendarClock, Check, Database, KeyRound, ListOrdered, Settings2, type LucideIcon } from 'lucide-react'
+import { api, ApiError } from '@/lib/api'
+import { q, qk, valkeyBusy } from '@/lib/queries'
+import { VALKEY_CAPABILITIES, type CapabilityName, type ProjectCapabilities, type ValkeyStatus } from '@/lib/types'
+import { disablesValkey, tabEnabled, withCapability, type CapabilityTab } from '@/lib/capabilities'
+import { cn, fmtBytes, fmtMem } from '@/lib/utils'
+import { relTime, useLang, useT } from '@/i18n'
+import { toastError } from './shell'
+import { Dot, ErrorState } from './common'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
+import { Badge } from './ui/badge'
+import { Button } from './ui/button'
+import { Card, CardBody, CardHeader } from './ui/card'
+import { Dialog, DialogContent } from './ui/dialog'
+import { Callout, Skeleton, toast } from './ui/feedback'
+import { Input } from './ui/input'
+import { Switch } from './ui/menu'
+
+export const CAPABILITY_ICONS: Record<CapabilityName, LucideIcon> = {
+  cron: CalendarClock,
+  kv: KeyRound,
+  queues: ListOrdered,
+  alarms: AlarmClock,
+}
+const ORDER: CapabilityName[] = ['cron', 'kv', 'queues', 'alarms']
+
+/** The capability a tab's "turn on" button enables. */
+const TAB_CAPABILITY: Record<CapabilityTab, CapabilityName> = { cron: 'cron', kv: 'kv', queues: 'queues' }
+
+/**
+ * Flips one capability. Turning off the last Valkey-backed one first asks for the project name
+ * (the API answers 422 confirm_required without it); render `dialog` somewhere on the page.
+ */
+export function useCapabilityToggle(org: string, project: string, projectName: string) {
+  const t = useT()
+  const qc = useQueryClient()
+  const key = qk.capabilities(org, project)
+  const [confirming, setConfirming] = React.useState<CapabilityName>()
+  const m = useMutation({
+    mutationFn: (v: { name: CapabilityName; enabled: boolean; confirm?: string }) => api.setCapability(org, project, v.name, v.enabled, v.confirm),
+    onMutate: async (v) => {
+      await qc.cancelQueries({ queryKey: key })
+      const prev = qc.getQueryData<ProjectCapabilities>(key)
+      if (prev) qc.setQueryData<ProjectCapabilities>(key, withCapability(prev, v.name, v.enabled))
+      return { prev }
+    },
+    onSuccess: (c, v) => {
+      qc.setQueryData(key, c)
+      setConfirming(undefined)
+      toast(v.enabled ? t.caps.turnedOn(t.caps.names[v.name]) : t.caps.turnedOff(t.caps.names[v.name]))
+    },
+    onError: (e, v, ctx) => {
+      if (ctx?.prev) qc.setQueryData(key, ctx.prev)
+      // Someone else turned the others off meanwhile: ask, like for the last one.
+      if (e instanceof ApiError && e.code === 'confirm_required' && !v.enabled && v.confirm === undefined) {
+        setConfirming(v.name)
+        return
+      }
+      toastError(t, e)
+    },
+    onSettled: () => void qc.invalidateQueries({ queryKey: key }),
+  })
+  const toggle = (name: CapabilityName, enabled: boolean) => {
+    const c = qc.getQueryData<ProjectCapabilities>(key)
+    if (!enabled && c && disablesValkey(c, name)) {
+      setConfirming(name)
+      return
+    }
+    m.mutate({ name, enabled })
+  }
+  const dialog = (
+    <DisableValkeyDialog
+      open={!!confirming}
+      onOpenChange={(v) => !v && setConfirming(undefined)}
+      capability={confirming ? t.caps.names[confirming] : ''}
+      projectName={projectName}
+      loading={m.isPending}
+      onConfirm={(confirm) => confirming && m.mutate({ name: confirming, enabled: false, confirm })}
+    />
+  )
+  return { toggle, dialog, pending: m.isPending ? m.variables?.name : undefined }
+}
+
+function DisableValkeyDialog({
+  open,
+  onOpenChange,
+  capability,
+  projectName,
+  loading,
+  onConfirm,
+}: {
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  capability: string
+  projectName: string
+  loading: boolean
+  onConfirm: (confirm: string) => void
+}) {
+  const t = useT()
+  const [typed, setTyped] = React.useState('')
+  React.useEffect(() => {
+    if (open) setTyped('')
+  }, [open])
+  const ok = typed === projectName
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        title={t.caps.confirmTitle}
+        description={t.caps.confirmBody(capability)}
+        className="sm:max-w-md"
+        footer={
+          <>
+            <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
+            <Button variant="danger" disabled={!ok} loading={loading} onClick={() => onConfirm(typed)}>
+              {t.caps.confirmAction}
+            </Button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (ok) onConfirm(typed)
+          }}
+        >
+          <label htmlFor="cap-confirm" className="mb-1.5 block font-desc text-sm text-subtitle">
+            {t.common.typeToConfirm(projectName)}
+          </label>
+          <Input id="cap-confirm" autoComplete="off" spellCheck={false} value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={projectName} />
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+const valkeyTone: Record<ValkeyStatus, 'neutral' | 'progress' | 'ok' | 'danger' | 'warn'> = {
+  none: 'neutral',
+  provisioning: 'progress',
+  ready: 'ok',
+  failed: 'danger',
+  deleting: 'warn',
+}
+
+export function ValkeyBadge({ status }: { status: ValkeyStatus }) {
+  const t = useT()
+  const tone = valkeyTone[status]
+  return (
+    <Badge tone={tone === 'neutral' ? 'outline' : tone} data-testid="valkey-status">
+      {tone !== 'neutral' && <Dot tone={tone} pulse={status === 'provisioning' || status === 'deleting'} />}
+      {t.caps.valkeyStatus[status]}
+    </Badge>
+  )
+}
+
+/** The project's Valkey: status, memory, and what turning things on and off does to it. */
+function ValkeyPanel({ caps }: { caps: ProjectCapabilities }) {
+  const t = useT()
+  const lang = useLang()
+  const v = caps.valkey
+  const limit = Math.max(1, v.memory_limit_mb) * 1024 * 1024
+  const pct = Math.min(100, Math.round(((v.used_bytes || 0) / limit) * 1000) / 10)
+  return (
+    <section aria-labelledby="valkey-title" className="rounded-lg border border-border-light bg-fill-weak p-4 max-sm:p-3" data-testid="valkey-panel">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 id="valkey-title" className="flex items-center gap-2 text-base font-medium text-title">
+          <Database className="size-4 text-description" aria-hidden />
+          {t.caps.valkeyTitle}
+        </h4>
+        <span className="flex items-center gap-2">
+          {v.updated_at && v.status !== 'none' && (
+            <span className="font-desc text-xs text-helper max-sm:hidden">{t.caps.updated(relTime(lang, v.updated_at))}</span>
+          )}
+          <ValkeyBadge status={v.status} />
+        </span>
+      </div>
+      {v.status === 'ready' && (
+        <div className="mt-3">
+          <div className="flex items-baseline justify-between gap-3 font-desc text-sm">
+            <span className="text-subtitle">{t.caps.memory}</span>
+            <span className="tabular-nums text-description">{t.caps.memoryOf(fmtBytes(v.used_bytes || 0), fmtMem(v.memory_limit_mb))}</span>
+          </div>
+          <div
+            className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-fill"
+            role="progressbar"
+            aria-label={t.caps.memory}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pct}
+          >
+            <div className={cn('h-full rounded-full', pct >= 90 ? 'bg-danger' : pct >= 75 ? 'bg-warning' : 'bg-primary')} style={{ width: `${Math.max(pct, v.used_bytes ? 1 : 0)}%` }} />
+          </div>
+        </div>
+      )}
+      {v.status === 'failed' && (
+        <Callout tone="danger" title={t.caps.failedTitle} className="mt-3">
+          {v.error && <span className="block break-words font-mono text-xs">{v.error}</span>}
+          <span className="mt-1 block">{t.caps.failedHint}</span>
+        </Callout>
+      )}
+      {valkeyBusy(caps) && <p className="mt-2 font-desc text-sm text-description">{t.caps.valkeyBusy}</p>}
+      <p className="mt-3 font-desc text-sm text-description">{t.caps.valkeyNote}</p>
+    </section>
+  )
+}
+
+/** Project settings → Capabilities: one switch per capability, and the Valkey they share. */
+export function CapabilitiesSettings({ org, project, projectName, canWrite }: { org: string; project: string; projectName: string; canWrite: boolean }) {
+  const t = useT()
+  const caps = useQuery(q.capabilities(org, project))
+  const { toggle, dialog, pending } = useCapabilityToggle(org, project, projectName)
+  if (caps.isError) return <ErrorState error={caps.error} onRetry={() => caps.refetch()} />
+  const c = caps.data
+  const busy = valkeyBusy(c)
+  return (
+    <Card>
+      <CardHeader className={SEC_HEAD} title={t.caps.title} description={t.caps.hint} />
+      <CardBody className={cn(SEC_BODY, 'flex flex-col gap-4')}>
+        {!canWrite && <Callout>{t.caps.readonly}</Callout>}
+        <ul className="divide-y divide-border-light rounded-lg border border-border-light" data-testid="capabilities">
+          {ORDER.map((name) => {
+            const Icon = CAPABILITY_ICONS[name]
+            const on = !!c?.[name]?.enabled
+            const valkey = VALKEY_CAPABILITIES.includes(name)
+            return (
+              <li key={name} className="flex items-start gap-3 px-3.5 py-3.5 max-sm:px-3">
+                <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-[10px] border border-border-light bg-surface text-subtitle shadow-xs [&_svg]:size-4">
+                  <Icon strokeWidth={1.8} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <label htmlFor={`cap-${name}`} className="text-base font-medium text-title">
+                      {t.caps.names[name]}
+                    </label>
+                    {c ? (
+                      <Badge tone={on ? 'ok' : 'outline'} data-testid={`cap-status-${name}`}>
+                        {on ? t.caps.on : t.caps.off}
+                      </Badge>
+                    ) : (
+                      <Skeleton className="h-4 w-12" />
+                    )}
+                    {valkey && <span className="font-desc text-xs text-helper">{t.caps.usesValkey}</span>}
+                  </div>
+                  <p className="mt-0.5 text-pretty font-desc text-sm text-description">{t.caps.desc[name]}</p>
+                </div>
+                <Switch
+                  id={`cap-${name}`}
+                  aria-label={t.caps.names[name]}
+                  checked={on}
+                  disabled={!canWrite || !c || pending === name || (valkey && busy)}
+                  onCheckedChange={(v) => toggle(name, v)}
+                  className="mt-1.5 shrink-0"
+                />
+              </li>
+            )
+          })}
+        </ul>
+        {c ? <ValkeyPanel caps={c} /> : <Skeleton className="h-24 w-full rounded-lg" />}
+      </CardBody>
+      {dialog}
+    </Card>
+  )
+}
+
+/**
+ * A capability page while the capability is off: what it is, and a button that turns it on
+ * (members), after which the page shows the feature and its tab appears.
+ */
+export function CapabilityEmpty({ org, project, projectName, tab, canWrite }: { org: string; project: string; projectName: string; tab: CapabilityTab; canWrite: boolean }) {
+  const t = useT()
+  const copy = t.capPage[tab]
+  const Icon = CAPABILITY_ICONS[TAB_CAPABILITY[tab]]
+  const { toggle, pending } = useCapabilityToggle(org, project, projectName)
+  return (
+    <section
+      aria-labelledby="cap-empty-title"
+      data-testid="capability-empty"
+      className="relative overflow-hidden rounded-xl border border-border-light bg-surface-medium px-6 py-12 text-center shadow-xs max-sm:px-4 max-sm:py-10"
+    >
+      {/* A faint dot grid behind the icon, fading out. */}
+      <div
+        aria-hidden
+        className="pointer-events-none absolute inset-0 [background-image:radial-gradient(var(--border)_1px,transparent_1px)] [background-size:18px_18px] [mask-image:radial-gradient(ellipse_60%_55%_at_50%_30%,black,transparent)]"
+      />
+      <div className="relative mx-auto flex max-w-lg flex-col items-center">
+        <div className="relative grid size-20 place-items-center">
+          <span aria-hidden className="absolute inset-0 rounded-[22px] border border-border-light bg-surface shadow-card" />
+          <span aria-hidden className="absolute -inset-3 rounded-[28px] border border-dashed border-border-light" />
+          <Icon className="relative size-8 text-title" strokeWidth={1.6} />
+        </div>
+        <h2 id="cap-empty-title" className="mt-7 text-balance text-2xl font-medium tracking-[-0.01em] text-title">
+          {copy.pitch}
+        </h2>
+        <p className="mt-2 text-pretty font-desc text-base text-description">{copy.body}</p>
+        <ul className="mt-5 flex flex-col gap-2 text-left">
+          {copy.points.map((p) => (
+            <li key={p} className="flex items-start gap-2 font-desc text-base text-subtitle">
+              <Check className="mt-1 size-4 shrink-0 text-success-fg" aria-hidden />
+              {p}
+            </li>
+          ))}
+        </ul>
+        <div className="mt-7 flex flex-wrap items-center justify-center gap-2">
+          {canWrite && (
+            <Button variant="primary" loading={pending === TAB_CAPABILITY[tab]} onClick={() => toggle(TAB_CAPABILITY[tab], true)}>
+              {copy.enable}
+            </Button>
+          )}
+          <Button variant="outline" asChild>
+            <Link to="/o/$org/projects/$project/settings/capabilities" params={{ org, project }}>
+              <Settings2 />
+              {t.capPage.settingsLink}
+            </Link>
+          </Button>
+        </div>
+        {!canWrite && <p className="mt-3 font-desc text-sm text-description">{t.capPage.memberOnly}</p>}
+      </div>
+    </section>
+  )
+}
+
+/** Renders `children` when the tab's capability is on, else the "turn it on" page. */
+export function CapabilityGate({
+  org,
+  project,
+  projectName,
+  tab,
+  canWrite,
+  children,
+}: {
+  org: string
+  project: string
+  projectName: string
+  tab: CapabilityTab
+  canWrite: boolean
+  children: (caps: ProjectCapabilities) => React.ReactNode
+}) {
+  const caps = useQuery(q.capabilities(org, project))
+  if (caps.isError) return <ErrorState error={caps.error} onRetry={() => caps.refetch()} />
+  if (!caps.data) return <Skeleton className="h-80 w-full rounded-xl" />
+  if (!tabEnabled(caps.data, tab)) return <CapabilityEmpty org={org} project={project} projectName={projectName} tab={tab} canWrite={canWrite} />
+  return <>{children(caps.data)}</>
+}
+
+/** The page of a capability whose screen ships later: it is on, and this says what is coming. */
+export function ComingSoon({ org, project, tab, text }: { org: string; project: string; tab: CapabilityTab; text: string }) {
+  const t = useT()
+  const Icon = CAPABILITY_ICONS[TAB_CAPABILITY[tab]]
+  return (
+    <section data-testid="coming-soon" className="flex flex-col items-center rounded-xl border border-dashed border-border bg-surface-medium px-6 py-14 text-center max-sm:px-4">
+      <span className="grid size-12 place-items-center rounded-[14px] border border-border-light bg-surface text-title shadow-xs [&_svg]:size-5">
+        <Icon strokeWidth={1.8} />
+      </span>
+      <Badge tone="progress" className="mt-5">
+        {t.capPage.soonBadge}
+      </Badge>
+      <p className="mt-3 max-w-lg text-pretty font-desc text-base text-description">{text}</p>
+      <Button variant="outline" size="sm" className="mt-5" asChild>
+        <Link to="/o/$org/projects/$project/settings/capabilities" params={{ org, project }}>
+          <Settings2 />
+          {t.capPage.settingsLink}
+        </Link>
+      </Button>
+    </section>
+  )
+}

@@ -30,6 +30,7 @@ import {
 import { api } from '@/lib/api'
 import { q } from '@/lib/queries'
 import type { Me, Role } from '@/lib/types'
+import { capabilityTabs, type CapabilityTab } from '@/lib/capabilities'
 import { cn } from '@/lib/utils'
 import { commandKeyHint, isCommandShortcut, otherOverlayOpen } from '@/lib/keys'
 import { dismissVersion, dismissedVersion, fmtVersion } from '@/lib/updates'
@@ -737,35 +738,52 @@ function TabLinks({ org, items }: { org: string; items: TabItem[] }) {
   )
 }
 
-/** Which project tab the URL shows: Config (`/config`), Settings (`?settings=1`, the dialog), Previews (`#previews`), else Services. */
-export function projectTabFor(loc: { pathname: string; hash: string; search: Record<string, unknown> }, href: string) {
-  const at = loc.pathname === href || loc.pathname === href + '/'
-  if (loc.pathname === href + '/config' || loc.pathname === href + '/config/') return 'config'
-  if (!at) return undefined
-  if (loc.search.settings === '1' || loc.search.settings === 1) return 'settings'
+export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 'settings'
+
+/**
+ * Which project tab the URL shows: a sub-path (`/config`, `/cron`, `/kv`, `/queues`, `/settings/...`),
+ * Previews (`#previews` on the project page), else Services.
+ */
+export function projectTabFor(loc: { pathname: string; hash: string }, href: string): ProjectTab | undefined {
+  const path = loc.pathname.replace(/\/+$/, '')
+  if (path === href + '/settings' || path.startsWith(href + '/settings/')) return 'settings'
+  for (const sub of ['config', 'cron', 'kv', 'queues'] as const) if (path === `${href}/${sub}`) return sub
+  if (path !== href) return undefined
   if (loc.hash.replace(/^#/, '') === 'previews') return 'previews'
   return 'services'
 }
 
+const PROJECT_TAB_PATHS = {
+  config: '/o/$org/projects/$project/config',
+  cron: '/o/$org/projects/$project/cron',
+  kv: '/o/$org/projects/$project/kv',
+  queues: '/o/$org/projects/$project/queues',
+  settings: '/o/$org/projects/$project/settings',
+} as const
+
 function ProjectTabs({ org, project }: { org: string; project: string }) {
   const t = useT()
-  const loc = useRouterState({ select: (s) => ({ pathname: s.location.pathname, hash: s.location.hash, search: s.location.search as Record<string, unknown> }) })
+  const loc = useRouterState({ select: (s) => ({ pathname: s.location.pathname, hash: s.location.hash }) })
   const tab = projectTabFor(loc, `/o/${org}/projects/${project}`)
   const router = useRouter()
   const navigate = useNavigate()
-  const items = [
+  // A panel without the capabilities endpoint (or a failed fetch) just shows no capability tabs.
+  const caps = useQuery(q.capabilities(org, project))
+  const items: { key: ProjectTab; label: string; hash?: string }[] = [
     { key: 'services', label: t.nav.services },
     { key: 'previews', label: t.nav.previews, hash: 'previews' },
-    { key: 'config', label: t.nav.config, config: true },
-    { key: 'settings', label: t.nav.settings, search: { settings: '1' as const } },
+    { key: 'config', label: t.nav.config },
+    ...capabilityTabs(caps.data).map((k) => ({ key: k, label: t.nav[k] })),
+    { key: 'settings', label: t.nav.settings },
   ]
   return (
     <>
       {items.map((it) => {
-        const opts = it.config
-          ? ({ to: '/o/$org/projects/$project/config', params: { org, project }, search: {} } as const)
-          : ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: it.search ?? {} } as const)
-        // A plain anchor: the router's Link marks all three current, since they share one path.
+        const opts =
+          it.key === 'services' || it.key === 'previews'
+            ? ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: {} } as const)
+            : ({ to: PROJECT_TAB_PATHS[it.key], params: { org, project }, search: {} } as const)
+        // A plain anchor: the router's Link marks Services and Previews both current, since they share one path.
         return (
           <a
             key={it.key}
