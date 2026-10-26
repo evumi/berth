@@ -44,6 +44,9 @@ func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), 
 	}
 	if cfg.ConfigPort > 0 {
 		ecfg.ConfigPort = cfg.ConfigPort // containers may reach their own gateway's config listener
+		if cfg.KVPort > 0 {
+			ecfg.KVPort = cfg.KVPort // and its KV proxy
+		}
 	}
 	if os.Geteuid() == 0 {
 		ecfg.Isolator = &eastwest.Isolator{Exec: eastwest.HostExec{}}

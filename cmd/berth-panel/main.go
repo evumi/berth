@@ -25,6 +25,7 @@ import (
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/api"
 	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/certs"
 	projconfig "github.com/evumi/berth/internal/panel/config"
 	"github.com/evumi/berth/internal/panel/dbexternal"
@@ -69,6 +70,7 @@ type config struct {
 	deployLogDays  int
 	update         updateFlags // self-update (update.go)
 	pprofAddr      string      // loopback pprof endpoint (off by default)
+	kvMemoryMB     int         // maxmemory of new project Valkeys (capabilities)
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -208,6 +210,9 @@ func main() {
 	flag.IntVar(&c.deployLogDays, "deploy-log-days", int(deploy.DefaultLogMaxAge/(24*time.Hour)), "build logs and deploy timelines older than this many days are deleted (deployment rows stay); at least 1")
 	// ---- end deployment log retention ----
 	flag.StringVar(&c.pprofAddr, "pprof", "", "serve Go pprof profiles on this loopback address, e.g. 127.0.0.1:6060 (empty: off)")
+	// ---- project capabilities (owner: integrator) ----
+	flag.IntVar(&c.kvMemoryMB, "kv-memory-mb", capabilities.DefaultMemoryMB, "maxmemory (MB) of each new project's Valkey (kv, queues, alarms); writes past it fail (noeviction)")
+	// ---- end project capabilities ----
 	c.gh.register()
 	c.p2.register()
 	c.multi.register()
@@ -227,6 +232,10 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	if c.kvMemoryMB < 16 || c.kvMemoryMB > 1<<20 {
+		fmt.Fprintln(os.Stderr, "berth-panel: --kv-memory-mb must be at least 16")
+		os.Exit(2)
 	}
 	if err := checkRetentionFlags(c.deployLogKeep, c.deployLogDays); err != nil {
 		fmt.Fprintln(os.Stderr, "berth-panel:", err)
@@ -404,6 +413,19 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cfgSync := &projconfig.Syncer{Store: db, Sender: reg, Log: log.With("component", "config")}
 	cfgSvc := &projconfig.Service{Store: db, Box: box, Pusher: cfgSync, Log: log.With("component", "config")}
 	// ---- end project config ----
+	// ---- project capabilities and Valkey (ARCHITECTURE "Project capabilities and Valkey") ----
+	capMgr := &capabilities.Manager{Store: db, Box: box, Agents: reg, Push: cfgSync, MemoryMB: c.kvMemoryMB, Log: log.With("component", "capabilities")}
+	cfgSync.KV = capMgr
+	hooks := data.deployHooks()
+	if prev := hooks.Finished; prev != nil {
+		hooks.Finished = func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus, msg string) {
+			prev(orgID, d, svc, env, st, msg)
+			capMgr.DeploymentFinished(orgID, d, svc, env, st, msg)
+		}
+	} else {
+		hooks.Finished = capMgr.DeploymentFinished
+	}
+	// ---- end project capabilities ----
 	// ---- end east-west ----
 	gitTok, err := staticGitToken(c.gh, log)
 	if err != nil {
@@ -411,7 +433,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	gitTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
 	deps := deploy.Deps{
-		Store: db, Agents: projconfig.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: data.deployHooks(),
+		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: hooks,
 		GitTokens: gitTokens,
 	}
 	if mn.registry != nil {
@@ -431,6 +453,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return fmt.Errorf("orchestrator: %w", err)
 	}
 	orch.SetStatusHook(feedback)
+	capMgr.Teardown, capMgr.Deploys = orch, orch
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
 	// ---- self-update (update.go) ----
 	updTok, err := c.update.token()
@@ -550,6 +573,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Updates:               updMgr,
 		PanelURL:              pu,
 		PanelDomain:           pd,
+		Capabilities:          capMgr,
 	}))
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
@@ -585,6 +609,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go func() { errc <- orch.Run(ctx) }()
 	go func() { errc <- runEastWest(ctx, ew) }()
 	go func() { errc <- cfgSync.Run(ctx) }()
+	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
 	if certMgr != nil {
 		go func() { errc <- certMgr.Run(ctx) }()
 	}

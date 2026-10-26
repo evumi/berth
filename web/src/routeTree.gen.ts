@@ -27,8 +27,12 @@ import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settin
 import { Route as OOrgProjectsProjectIndexRouteImport } from './routes/o.$org.projects.$project.index'
 import { Route as OOrgProjectsProjectComposeRouteImport } from './routes/o.$org.projects.$project.compose'
 import { Route as OOrgProjectsProjectConfigRouteImport } from './routes/o.$org.projects.$project.config'
+import { Route as OOrgProjectsProjectCronRouteImport } from './routes/o.$org.projects.$project.cron'
 import { Route as OOrgProjectsProjectDatabaseRouteImport } from './routes/o.$org.projects.$project.database'
+import { Route as OOrgProjectsProjectKvRouteImport } from './routes/o.$org.projects.$project.kv'
 import { Route as OOrgProjectsProjectNewRouteImport } from './routes/o.$org.projects.$project.new'
+import { Route as OOrgProjectsProjectQueuesRouteImport } from './routes/o.$org.projects.$project.queues'
+import { Route as OOrgProjectsProjectSettingsRouteImport } from './routes/o.$org.projects.$project.settings'
 import { Route as OOrgProjectsProjectTemplatesRouteImport } from './routes/o.$org.projects.$project.templates'
 import { Route as OOrgServicesServiceIndexRouteImport } from './routes/o.$org.services.$service.index'
 import { Route as OOrgServicesServiceBackupsRouteImport } from './routes/o.$org.services.$service.backups'
@@ -39,6 +43,11 @@ import { Route as OOrgServicesServiceMetricsRouteImport } from './routes/o.$org.
 import { Route as OOrgServicesServiceSettingsRouteImport } from './routes/o.$org.services.$service.settings'
 import { Route as OOrgServicesServiceTerminalRouteImport } from './routes/o.$org.services.$service.terminal'
 import { Route as OOrgServicesServiceVariablesRouteImport } from './routes/o.$org.services.$service.variables'
+import { Route as OOrgProjectsProjectSettingsIndexRouteImport } from './routes/o.$org.projects.$project.settings.index'
+import { Route as OOrgProjectsProjectSettingsAdvancedRouteImport } from './routes/o.$org.projects.$project.settings.advanced'
+import { Route as OOrgProjectsProjectSettingsCapabilitiesRouteImport } from './routes/o.$org.projects.$project.settings.capabilities'
+import { Route as OOrgProjectsProjectSettingsConfigRouteImport } from './routes/o.$org.projects.$project.settings.config'
+import { Route as OOrgProjectsProjectSettingsPreviewsRouteImport } from './routes/o.$org.projects.$project.settings.previews'
 import { Route as OOrgServicesServiceDeploymentsIndexRouteImport } from './routes/o.$org.services.$service.deployments.index'
 import { Route as OOrgServicesServiceDeploymentsDeploymentRouteImport } from './routes/o.$org.services.$service.deployments.$deployment'
 
@@ -136,17 +145,39 @@ const OOrgProjectsProjectConfigRoute =
     path: '/projects/$project/config',
     getParentRoute: () => OOrgRoute,
   } as any)
+const OOrgProjectsProjectCronRoute = OOrgProjectsProjectCronRouteImport.update({
+  id: '/projects/$project/cron',
+  path: '/projects/$project/cron',
+  getParentRoute: () => OOrgRoute,
+} as any)
 const OOrgProjectsProjectDatabaseRoute =
   OOrgProjectsProjectDatabaseRouteImport.update({
     id: '/projects/$project/database',
     path: '/projects/$project/database',
     getParentRoute: () => OOrgRoute,
   } as any)
+const OOrgProjectsProjectKvRoute = OOrgProjectsProjectKvRouteImport.update({
+  id: '/projects/$project/kv',
+  path: '/projects/$project/kv',
+  getParentRoute: () => OOrgRoute,
+} as any)
 const OOrgProjectsProjectNewRoute = OOrgProjectsProjectNewRouteImport.update({
   id: '/projects/$project/new',
   path: '/projects/$project/new',
   getParentRoute: () => OOrgRoute,
 } as any)
+const OOrgProjectsProjectQueuesRoute =
+  OOrgProjectsProjectQueuesRouteImport.update({
+    id: '/projects/$project/queues',
+    path: '/projects/$project/queues',
+    getParentRoute: () => OOrgRoute,
+  } as any)
+const OOrgProjectsProjectSettingsRoute =
+  OOrgProjectsProjectSettingsRouteImport.update({
+    id: '/projects/$project/settings',
+    path: '/projects/$project/settings',
+    getParentRoute: () => OOrgRoute,
+  } as any)
 const OOrgProjectsProjectTemplatesRoute =
   OOrgProjectsProjectTemplatesRouteImport.update({
     id: '/projects/$project/templates',
@@ -206,6 +237,36 @@ const OOrgServicesServiceVariablesRoute =
     path: '/variables',
     getParentRoute: () => OOrgServicesServiceRoute,
   } as any)
+const OOrgProjectsProjectSettingsIndexRoute =
+  OOrgProjectsProjectSettingsIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
+const OOrgProjectsProjectSettingsAdvancedRoute =
+  OOrgProjectsProjectSettingsAdvancedRouteImport.update({
+    id: '/advanced',
+    path: '/advanced',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
+const OOrgProjectsProjectSettingsCapabilitiesRoute =
+  OOrgProjectsProjectSettingsCapabilitiesRouteImport.update({
+    id: '/capabilities',
+    path: '/capabilities',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
+const OOrgProjectsProjectSettingsConfigRoute =
+  OOrgProjectsProjectSettingsConfigRouteImport.update({
+    id: '/config',
+    path: '/config',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
+const OOrgProjectsProjectSettingsPreviewsRoute =
+  OOrgProjectsProjectSettingsPreviewsRouteImport.update({
+    id: '/previews',
+    path: '/previews',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
 const OOrgServicesServiceDeploymentsIndexRoute =
   OOrgServicesServiceDeploymentsIndexRouteImport.update({
     id: '/deployments/',
@@ -237,8 +298,12 @@ export interface FileRoutesByFullPath {
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
+  '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
   '/o/$org/projects/$project/database': typeof OOrgProjectsProjectDatabaseRoute
+  '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
+  '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
+  '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsRouteWithChildren
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
   '/o/$org/services/$service/backups': typeof OOrgServicesServiceBackupsRoute
   '/o/$org/services/$service/connection': typeof OOrgServicesServiceConnectionRoute
@@ -250,7 +315,12 @@ export interface FileRoutesByFullPath {
   '/o/$org/services/$service/variables': typeof OOrgServicesServiceVariablesRoute
   '/o/$org/projects/$project/': typeof OOrgProjectsProjectIndexRoute
   '/o/$org/services/$service/': typeof OOrgServicesServiceIndexRoute
+  '/o/$org/projects/$project/settings/advanced': typeof OOrgProjectsProjectSettingsAdvancedRoute
+  '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
+  '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
+  '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
+  '/o/$org/projects/$project/settings/': typeof OOrgProjectsProjectSettingsIndexRoute
   '/o/$org/services/$service/deployments/': typeof OOrgServicesServiceDeploymentsIndexRoute
 }
 export interface FileRoutesByTo {
@@ -268,8 +338,11 @@ export interface FileRoutesByTo {
   '/o/$org/settings': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
+  '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
   '/o/$org/projects/$project/database': typeof OOrgProjectsProjectDatabaseRoute
+  '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
+  '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
   '/o/$org/services/$service/backups': typeof OOrgServicesServiceBackupsRoute
   '/o/$org/services/$service/connection': typeof OOrgServicesServiceConnectionRoute
@@ -281,7 +354,12 @@ export interface FileRoutesByTo {
   '/o/$org/services/$service/variables': typeof OOrgServicesServiceVariablesRoute
   '/o/$org/projects/$project': typeof OOrgProjectsProjectIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceIndexRoute
+  '/o/$org/projects/$project/settings/advanced': typeof OOrgProjectsProjectSettingsAdvancedRoute
+  '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
+  '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
+  '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
+  '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsIndexRoute
   '/o/$org/services/$service/deployments': typeof OOrgServicesServiceDeploymentsIndexRoute
 }
 export interface FileRoutesById {
@@ -303,8 +381,12 @@ export interface FileRoutesById {
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
+  '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
   '/o/$org/projects/$project/database': typeof OOrgProjectsProjectDatabaseRoute
+  '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
+  '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
+  '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsRouteWithChildren
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
   '/o/$org/services/$service/backups': typeof OOrgServicesServiceBackupsRoute
   '/o/$org/services/$service/connection': typeof OOrgServicesServiceConnectionRoute
@@ -316,7 +398,12 @@ export interface FileRoutesById {
   '/o/$org/services/$service/variables': typeof OOrgServicesServiceVariablesRoute
   '/o/$org/projects/$project/': typeof OOrgProjectsProjectIndexRoute
   '/o/$org/services/$service/': typeof OOrgServicesServiceIndexRoute
+  '/o/$org/projects/$project/settings/advanced': typeof OOrgProjectsProjectSettingsAdvancedRoute
+  '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
+  '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
+  '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
+  '/o/$org/projects/$project/settings/': typeof OOrgProjectsProjectSettingsIndexRoute
   '/o/$org/services/$service/deployments/': typeof OOrgServicesServiceDeploymentsIndexRoute
 }
 export interface FileRouteTypes {
@@ -339,8 +426,12 @@ export interface FileRouteTypes {
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
+    | '/o/$org/projects/$project/cron'
     | '/o/$org/projects/$project/database'
+    | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
+    | '/o/$org/projects/$project/queues'
+    | '/o/$org/projects/$project/settings'
     | '/o/$org/projects/$project/templates'
     | '/o/$org/services/$service/backups'
     | '/o/$org/services/$service/connection'
@@ -352,7 +443,12 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service/variables'
     | '/o/$org/projects/$project/'
     | '/o/$org/services/$service/'
+    | '/o/$org/projects/$project/settings/advanced'
+    | '/o/$org/projects/$project/settings/capabilities'
+    | '/o/$org/projects/$project/settings/config'
+    | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/services/$service/deployments/$deployment'
+    | '/o/$org/projects/$project/settings/'
     | '/o/$org/services/$service/deployments/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -370,8 +466,11 @@ export interface FileRouteTypes {
     | '/o/$org/settings'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
+    | '/o/$org/projects/$project/cron'
     | '/o/$org/projects/$project/database'
+    | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
+    | '/o/$org/projects/$project/queues'
     | '/o/$org/projects/$project/templates'
     | '/o/$org/services/$service/backups'
     | '/o/$org/services/$service/connection'
@@ -383,7 +482,12 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service/variables'
     | '/o/$org/projects/$project'
     | '/o/$org/services/$service'
+    | '/o/$org/projects/$project/settings/advanced'
+    | '/o/$org/projects/$project/settings/capabilities'
+    | '/o/$org/projects/$project/settings/config'
+    | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/services/$service/deployments/$deployment'
+    | '/o/$org/projects/$project/settings'
     | '/o/$org/services/$service/deployments'
   id:
     | '__root__'
@@ -404,8 +508,12 @@ export interface FileRouteTypes {
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
+    | '/o/$org/projects/$project/cron'
     | '/o/$org/projects/$project/database'
+    | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
+    | '/o/$org/projects/$project/queues'
+    | '/o/$org/projects/$project/settings'
     | '/o/$org/projects/$project/templates'
     | '/o/$org/services/$service/backups'
     | '/o/$org/services/$service/connection'
@@ -417,7 +525,12 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service/variables'
     | '/o/$org/projects/$project/'
     | '/o/$org/services/$service/'
+    | '/o/$org/projects/$project/settings/advanced'
+    | '/o/$org/projects/$project/settings/capabilities'
+    | '/o/$org/projects/$project/settings/config'
+    | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/services/$service/deployments/$deployment'
+    | '/o/$org/projects/$project/settings/'
     | '/o/$org/services/$service/deployments/'
   fileRoutesById: FileRoutesById
 }
@@ -556,6 +669,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectConfigRouteImport
       parentRoute: typeof OOrgRoute
     }
+    '/o/$org/projects/$project/cron': {
+      id: '/o/$org/projects/$project/cron'
+      path: '/projects/$project/cron'
+      fullPath: '/o/$org/projects/$project/cron'
+      preLoaderRoute: typeof OOrgProjectsProjectCronRouteImport
+      parentRoute: typeof OOrgRoute
+    }
     '/o/$org/projects/$project/database': {
       id: '/o/$org/projects/$project/database'
       path: '/projects/$project/database'
@@ -563,11 +683,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectDatabaseRouteImport
       parentRoute: typeof OOrgRoute
     }
+    '/o/$org/projects/$project/kv': {
+      id: '/o/$org/projects/$project/kv'
+      path: '/projects/$project/kv'
+      fullPath: '/o/$org/projects/$project/kv'
+      preLoaderRoute: typeof OOrgProjectsProjectKvRouteImport
+      parentRoute: typeof OOrgRoute
+    }
     '/o/$org/projects/$project/new': {
       id: '/o/$org/projects/$project/new'
       path: '/projects/$project/new'
       fullPath: '/o/$org/projects/$project/new'
       preLoaderRoute: typeof OOrgProjectsProjectNewRouteImport
+      parentRoute: typeof OOrgRoute
+    }
+    '/o/$org/projects/$project/queues': {
+      id: '/o/$org/projects/$project/queues'
+      path: '/projects/$project/queues'
+      fullPath: '/o/$org/projects/$project/queues'
+      preLoaderRoute: typeof OOrgProjectsProjectQueuesRouteImport
+      parentRoute: typeof OOrgRoute
+    }
+    '/o/$org/projects/$project/settings': {
+      id: '/o/$org/projects/$project/settings'
+      path: '/projects/$project/settings'
+      fullPath: '/o/$org/projects/$project/settings'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsRouteImport
       parentRoute: typeof OOrgRoute
     }
     '/o/$org/projects/$project/templates': {
@@ -640,6 +781,41 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgServicesServiceVariablesRouteImport
       parentRoute: typeof OOrgServicesServiceRoute
     }
+    '/o/$org/projects/$project/settings/': {
+      id: '/o/$org/projects/$project/settings/'
+      path: '/'
+      fullPath: '/o/$org/projects/$project/settings/'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsIndexRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
+    '/o/$org/projects/$project/settings/advanced': {
+      id: '/o/$org/projects/$project/settings/advanced'
+      path: '/advanced'
+      fullPath: '/o/$org/projects/$project/settings/advanced'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsAdvancedRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
+    '/o/$org/projects/$project/settings/capabilities': {
+      id: '/o/$org/projects/$project/settings/capabilities'
+      path: '/capabilities'
+      fullPath: '/o/$org/projects/$project/settings/capabilities'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsCapabilitiesRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
+    '/o/$org/projects/$project/settings/config': {
+      id: '/o/$org/projects/$project/settings/config'
+      path: '/config'
+      fullPath: '/o/$org/projects/$project/settings/config'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsConfigRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
+    '/o/$org/projects/$project/settings/previews': {
+      id: '/o/$org/projects/$project/settings/previews'
+      path: '/previews'
+      fullPath: '/o/$org/projects/$project/settings/previews'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsPreviewsRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
     '/o/$org/services/$service/deployments/': {
       id: '/o/$org/services/$service/deployments/'
       path: '/deployments'
@@ -708,6 +884,33 @@ const OOrgServicesServiceRouteChildren: OOrgServicesServiceRouteChildren = {
 const OOrgServicesServiceRouteWithChildren =
   OOrgServicesServiceRoute._addFileChildren(OOrgServicesServiceRouteChildren)
 
+interface OOrgProjectsProjectSettingsRouteChildren {
+  OOrgProjectsProjectSettingsAdvancedRoute: typeof OOrgProjectsProjectSettingsAdvancedRoute
+  OOrgProjectsProjectSettingsCapabilitiesRoute: typeof OOrgProjectsProjectSettingsCapabilitiesRoute
+  OOrgProjectsProjectSettingsConfigRoute: typeof OOrgProjectsProjectSettingsConfigRoute
+  OOrgProjectsProjectSettingsPreviewsRoute: typeof OOrgProjectsProjectSettingsPreviewsRoute
+  OOrgProjectsProjectSettingsIndexRoute: typeof OOrgProjectsProjectSettingsIndexRoute
+}
+
+const OOrgProjectsProjectSettingsRouteChildren: OOrgProjectsProjectSettingsRouteChildren =
+  {
+    OOrgProjectsProjectSettingsAdvancedRoute:
+      OOrgProjectsProjectSettingsAdvancedRoute,
+    OOrgProjectsProjectSettingsCapabilitiesRoute:
+      OOrgProjectsProjectSettingsCapabilitiesRoute,
+    OOrgProjectsProjectSettingsConfigRoute:
+      OOrgProjectsProjectSettingsConfigRoute,
+    OOrgProjectsProjectSettingsPreviewsRoute:
+      OOrgProjectsProjectSettingsPreviewsRoute,
+    OOrgProjectsProjectSettingsIndexRoute:
+      OOrgProjectsProjectSettingsIndexRoute,
+  }
+
+const OOrgProjectsProjectSettingsRouteWithChildren =
+  OOrgProjectsProjectSettingsRoute._addFileChildren(
+    OOrgProjectsProjectSettingsRouteChildren,
+  )
+
 interface OOrgRouteChildren {
   OOrgAuditRoute: typeof OOrgAuditRoute
   OOrgMembersRoute: typeof OOrgMembersRoute
@@ -718,8 +921,12 @@ interface OOrgRouteChildren {
   OOrgServicesServiceRoute: typeof OOrgServicesServiceRouteWithChildren
   OOrgProjectsProjectComposeRoute: typeof OOrgProjectsProjectComposeRoute
   OOrgProjectsProjectConfigRoute: typeof OOrgProjectsProjectConfigRoute
+  OOrgProjectsProjectCronRoute: typeof OOrgProjectsProjectCronRoute
   OOrgProjectsProjectDatabaseRoute: typeof OOrgProjectsProjectDatabaseRoute
+  OOrgProjectsProjectKvRoute: typeof OOrgProjectsProjectKvRoute
   OOrgProjectsProjectNewRoute: typeof OOrgProjectsProjectNewRoute
+  OOrgProjectsProjectQueuesRoute: typeof OOrgProjectsProjectQueuesRoute
+  OOrgProjectsProjectSettingsRoute: typeof OOrgProjectsProjectSettingsRouteWithChildren
   OOrgProjectsProjectTemplatesRoute: typeof OOrgProjectsProjectTemplatesRoute
   OOrgProjectsProjectIndexRoute: typeof OOrgProjectsProjectIndexRoute
 }
@@ -734,8 +941,13 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgServicesServiceRoute: OOrgServicesServiceRouteWithChildren,
   OOrgProjectsProjectComposeRoute: OOrgProjectsProjectComposeRoute,
   OOrgProjectsProjectConfigRoute: OOrgProjectsProjectConfigRoute,
+  OOrgProjectsProjectCronRoute: OOrgProjectsProjectCronRoute,
   OOrgProjectsProjectDatabaseRoute: OOrgProjectsProjectDatabaseRoute,
+  OOrgProjectsProjectKvRoute: OOrgProjectsProjectKvRoute,
   OOrgProjectsProjectNewRoute: OOrgProjectsProjectNewRoute,
+  OOrgProjectsProjectQueuesRoute: OOrgProjectsProjectQueuesRoute,
+  OOrgProjectsProjectSettingsRoute:
+    OOrgProjectsProjectSettingsRouteWithChildren,
   OOrgProjectsProjectTemplatesRoute: OOrgProjectsProjectTemplatesRoute,
   OOrgProjectsProjectIndexRoute: OOrgProjectsProjectIndexRoute,
 }

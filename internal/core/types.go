@@ -248,6 +248,30 @@ type Service struct {
 	// orchestrator finishes at startup): no deployment is created or started for it any more.
 	// The store sets it (MarkServiceDeleting); UpdateService never writes it.
 	Deleting bool `json:"deleting,omitempty"`
+	// Platform marks a service the platform runs for the project (PlatformValkey: the Valkey
+	// behind the kv, queues and alarms capabilities). It is set on insert and never changed.
+	// Such a service is not listed, changed, deployed or deleted through the service API and
+	// never runs in previews; the capabilities manage it. Not part of the API.
+	Platform string `json:"-"`
+}
+
+// PlatformValkey is Service.Platform of a project's platform-managed Valkey.
+const PlatformValkey = "valkey"
+
+// Project capabilities (opt-in per project, ARCHITECTURE "Project capabilities and Valkey").
+const (
+	CapabilityCron   = "cron"
+	CapabilityKV     = "kv"
+	CapabilityQueues = "queues"
+	CapabilityAlarms = "alarms"
+)
+
+// Capabilities lists every capability in a stable order.
+var Capabilities = []string{CapabilityCron, CapabilityKV, CapabilityQueues, CapabilityAlarms}
+
+// ValkeyBacked reports whether the capability needs the project's Valkey.
+func ValkeyBacked(name string) bool {
+	return name == CapabilityKV || name == CapabilityQueues || name == CapabilityAlarms
 }
 
 // CreatedAsDatabase reports whether s was created as the database it is now.

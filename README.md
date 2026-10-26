@@ -7,7 +7,7 @@
 - 入口是 Traefik（file provider，由 agent 原子写入）；证书由控制面用 lego 统一签发。
 - 多服务器之间用自建 Headscale + Tailscale 客户端组内网；UDP 被挡时走 HTTPS 443 中继。
 
-设计和约定见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，接口见 [docs/API.md](docs/API.md)，硬性规则见 [AGENTS.md](AGENTS.md)。平台服务（Cron / Config / Queues / Alarms）的一期、二期设计见 [docs/PLATFORM-SERVICES.md](docs/PLATFORM-SERVICES.md)。
+设计和约定见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，接口见 [docs/API.md](docs/API.md)，硬性规则见 [AGENTS.md](AGENTS.md)。平台服务（Cron / Config / KV / Queues / Alarms，按项目开关）的一期、二期设计见 [docs/PLATFORM-SERVICES.md](docs/PLATFORM-SERVICES.md)。
 
 ## 能做什么
 
@@ -128,6 +128,8 @@ curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example
 3. 发布 npm 包 `@evumi/berth-config`，版本同标签：npmjs.org 一份（公开），GitHub Packages 一份（跟随仓库可见性）。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。
 
 仓库需要配置的 Secret：
+
+签名私钥（minisign）由维护者保存在 Bitwarden，仓库 Secret `MINISIGN_SECRET_KEY` 里是同一把；代码里只有公钥（`internal/panel/updates/verify.go`）。
 
 - `NPM_TOKEN`：有 `@evumi` 作用域发布权限的 npm automation token。
 - `MINISIGN_SECRET_KEY`：给 `SHA256SUMS` 签名（生成 `SHA256SUMS.minisig`），面板升级前用内置公钥（`internal/panel/updates.ReleasePublicKey`）验签。值是 minisign 私钥文件的完整内容；私钥加了密码时再配 `MINISIGN_PASSWORD`。没配时发布照常进行，但会打警告，这个版本面板不会自动升级，只能管理员手动确认「未签名的版本」后安装。签名工具 `tools/release-sign` 会拒绝公钥对不上的私钥。

@@ -351,6 +351,9 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 	n, domains := 0, false
 	for i := range svcs {
 		svc := &svcs[i]
+		if svc.Platform != "" {
+			continue // the project's Valkey runs in production only; previews have their own ACL users
+		}
 		ofPR := OfPR(svc, repoID)
 		d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "pr", CreatedBy: createdBy}
 		msg := "Deployment queued for pull request #" + strconv.Itoa(env.PRNumber)

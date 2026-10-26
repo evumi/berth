@@ -39,6 +39,8 @@ var systemEnv = map[string]bool{
 	"BERTH_SERVICE": true, "BERTH_ENVIRONMENT": true, "PORT": true, "PREVIEW_URL": true, "PR_NUMBER": true,
 	// an address, not a secret (the token, BERTH_CONFIG_TOKEN, is redacted)
 	"BERTH_CONFIG_URL": true,
+	// a key prefix, not a secret (BERTH_KV_URL, which holds the password, is redacted)
+	"BERTH_KV_PREFIX": true,
 }
 
 // droppedCaps are removed on top of Docker's default set: raw sockets (ARP/ICMP spoofing on the

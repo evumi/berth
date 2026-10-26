@@ -91,6 +91,10 @@ message ConfigStatus {
   bool running = 1;   // the agent serves /v1/config on each environment bridge's gateway
   int32 port = 2;     // --config-port
   string error = 3;   // why not (--config-port off, a listener failed)
+  // The project KV proxy (ARCHITECTURE "Project capabilities and Valkey"): a TCP listener on
+  // the same gateways that forwards to the project's Valkey. 0: not served (older agents,
+  // --kv-port off); BERTH_KV_URL then keeps its placeholder host.
+  int32 kv_port = 4;
 }
 
 message EdgeStatus {
@@ -149,6 +153,7 @@ message CommandResult {
     MeshResult mesh = 15;
     EnvProxiesResult env_proxies = 16;
     RemoveVolumesResult remove_volumes = 17;
+    ValkeyResult valkey = 18;
   }
 }
 
@@ -260,6 +265,7 @@ message PanelMessage {
     RemoveNetwork remove_network = 30;
     SetConfig config = 31;
     UpdateAgent update_agent = 32;
+    ValkeyExec valkey = 33;
   }
 }
 
@@ -334,6 +340,10 @@ message RunContainer {
   // that serves config on this network's gateway replaces it with http://<gateway>:<port>.
   // Older agents ignore it and the container reads the panel.
   bool config_gateway = 17;
+  // kv_gateway: env BERTH_KV_URL (redis://user:password@<placeholder>/0) names the project's
+  // Valkey; an agent that runs the KV proxy on this network's gateway replaces the placeholder
+  // host with <gateway>:<kv port>. Older agents leave it (the app cannot connect).
+  bool kv_gateway = 18;
 }
 
 message ExternalPort {
@@ -595,6 +605,43 @@ message EnvConfig {
   string digest = 6;                   // configdoc.Digest(document)
   bytes document = 7;                  // canonical JSON object
   repeated ConfigTokenHash tokens = 8; // accepted Bearer tokens
+  // The project's Valkey for this environment (unset: kv is not enabled for the project). The
+  // agent's KV proxy on this environment's gateway forwards to backend, and /v1/kv uses the
+  // environment's ACL user. Memory only, like the rest of the cache.
+  EnvKV kv = 9;
+}
+
+message EnvKV {
+  string backend = 1;   // host:port of the Valkey's backend binding ("": not running yet)
+  string user = 2;      // the environment's ACL user
+  string password = 3;
+  string prefix = 4;    // e:<env id>: (every key of the environment starts with it)
+}
+
+// ValkeyExec runs commands as the admin (default) user in a project's platform-managed Valkey
+// (ARCHITECTURE "Project capabilities and Valkey"). The agent only accepts a container it
+// manages that carries the label berth.platform=valkey, connects to its backend binding (a
+// specific host address, never an external one) and authenticates with the container's own
+// REDIS_PASSWORD, which never travels in the command. The commands are one pipeline; each
+// gets one reply, in order.
+message ValkeyExec {
+  string container_id = 1;
+  repeated ValkeyCommand commands = 2;
+}
+
+message ValkeyCommand { repeated bytes args = 1; }
+
+message ValkeyResult { repeated ValkeyReply replies = 1; }
+
+// ValkeyReply is one RESP reply: an error, nil, an integer, a string or an array.
+message ValkeyReply {
+  string error = 1;
+  bool is_nil = 2;
+  bool is_int = 3;
+  int64 int = 4;
+  bytes str = 5;
+  bool is_array = 6;
+  repeated ValkeyReply array = 7;
 }
 
 message ConfigTokenHash {

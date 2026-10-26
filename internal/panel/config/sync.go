@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,6 +18,12 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
 )
+
+// KVSource is the kv part of an environment's entry (capabilities.Manager.EnvKV): nil when kv
+// is off for the project.
+type KVSource interface {
+	EnvKV(ctx context.Context, orgID, projectID, envID string) (*agentpb.EnvKV, error)
+}
 
 // Sender delivers a command to a node's agent (agentsrv.Registry).
 type Sender interface {
@@ -38,6 +45,8 @@ type Syncer struct {
 	Resync      time.Duration
 	PushTimeout time.Duration
 	BatchBytes  int
+	// KV adds the project KV entry (capabilities.Manager); nil: none.
+	KV KVSource
 
 	mu        sync.Mutex
 	supported map[string]bool              // node -> its agent serves config (Hello)
@@ -244,6 +253,17 @@ func (s *Syncer) entry(ctx context.Context, orgID, envID string) (*agentpb.EnvCo
 		}
 	case !errors.Is(err, core.ErrNotFound):
 		return nil, "", err
+	}
+	if s.KV != nil {
+		kv, err := s.KV.EnvKV(ctx, orgID, e.ProjectID, e.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		if kv != nil {
+			ec.Kv = kv
+			sum := sha256.Sum256([]byte(kv.GetPassword()))
+			fp = append(fp, "kv", kv.GetBackend(), kv.GetUser(), hex.EncodeToString(sum[:8]))
+		}
 	}
 	return ec, strings.Join(fp, "|"), nil
 }

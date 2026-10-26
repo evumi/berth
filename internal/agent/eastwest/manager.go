@@ -102,7 +102,9 @@ type Config struct {
 	// open TCP connections to its own bridge's gateway on it and on nothing else of the host.
 	// 0: no exception.
 	ConfigPort int
-	Log        *slog.Logger
+	// KVPort is the project KV proxy's port on the same gateways (0: none).
+	KVPort int
+	Log    *slog.Logger
 }
 
 // Manager applies ApplyEnvProxies and keeps proxies and isolation rules in place. It is safe
@@ -450,7 +452,7 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 		m.setExternal(false, m.extErr, n)
 		return nil
 	}
-	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort}
+	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort, KVPort: m.cfg.KVPort}
 	netByName := map[string]NetInfo{}
 	ipv6 := false
 	for _, n := range nets {

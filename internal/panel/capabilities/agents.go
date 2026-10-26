@@ -1,0 +1,141 @@
+package capabilities
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"slices"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Platform variables of kv (docs/API.md "KV from an app"). Users cannot set BERTH_* keys.
+const (
+	EnvKVURL    = "BERTH_KV_URL"
+	EnvKVPrefix = "BERTH_KV_PREFIX"
+)
+
+// PlaceholderHost stands in BERTH_KV_URL for the KV proxy's address, which only the agent knows
+// (its gateway on the container's network); an agent without the proxy leaves it, and it does
+// not resolve.
+const PlaceholderHost = "kv.berth.invalid:6379"
+
+// AgentsInner is the orchestrator's agent connection (deploy.Agents).
+type AgentsInner interface {
+	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
+	Subscribe(streamID string) (<-chan *agentpb.LogChunk, func())
+}
+
+// Agents wraps the orchestrator's agent connection: the project's Valkey container gets the
+// label the agent's ValkeyExec requires, and every other container of a project with kv on gets
+// BERTH_KV_URL (its environment's ACL user) and BERTH_KV_PREFIX.
+type Agents struct {
+	Inner   AgentsInner
+	Manager *Manager
+}
+
+func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	if run := cmd.GetRun(); run != nil && a.Manager != nil {
+		if c := a.Manager.prepareRun(ctx, run); c != nil {
+			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_Run{Run: c}}
+		}
+	}
+	return a.Inner.Send(ctx, nodeID, cmd)
+}
+
+func (a Agents) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func()) {
+	return a.Inner.Subscribe(streamID)
+}
+
+// prepareRun returns the changed RunContainer, or nil to send it as it is. A failure to add kv
+// leaves the container without it (it still starts; the app sees no BERTH_KV_URL).
+func (m *Manager) prepareRun(ctx context.Context, run *agentpb.RunContainer) *agentpb.RunContainer {
+	l := run.GetLabels()
+	org, envID, svcID := l["berth.org"], l["berth.env"], l["berth.service"]
+	if org == "" || envID == "" || svcID == "" {
+		return nil
+	}
+	os := m.Store.Org(org)
+	svc, err := os.Service(ctx, svcID)
+	if err != nil {
+		return nil
+	}
+	if svc.Platform == core.PlatformValkey {
+		c := proto.Clone(run).(*agentpb.RunContainer)
+		c.Labels[LabelPlatform] = core.PlatformValkey
+		return c
+	}
+	if svc.Platform != "" {
+		return nil
+	}
+	env, err := os.Environment(ctx, envID)
+	if err != nil {
+		return nil
+	}
+	user, pw, err := m.kvAccess(ctx, os, env)
+	if err != nil || user == nil {
+		if err != nil {
+			m.log().Warn("kv for a new instance", "environment", envID, "err", err)
+		}
+		return nil
+	}
+	c := proto.Clone(run).(*agentpb.RunContainer)
+	if c.Env == nil {
+		c.Env = map[string]string{}
+	}
+	u := url.URL{Scheme: "redis", User: url.UserPassword(user.Username, string(pw)), Host: PlaceholderHost, Path: "/0"}
+	c.Env[EnvKVURL] = u.String()
+	c.Env[EnvKVPrefix] = Prefix(env.ID)
+	c.KvGateway = true
+	c.Redact = append(c.Redact, string(pw))
+	return c
+}
+
+// kvAccess is the environment's user and password when kv is on for its project and the
+// Valkey is not being deleted; nil user otherwise.
+func (m *Manager) kvAccess(ctx context.Context, os store.OrgStore, env *core.Environment) (*store.ValkeyUser, []byte, error) {
+	if env.Status == core.EnvDeleted {
+		return nil, nil, nil
+	}
+	caps, err := os.ProjectCapabilities(ctx, env.ProjectID)
+	if err != nil || !slices.Contains(caps, core.CapabilityKV) {
+		return nil, nil, err
+	}
+	pv, err := os.ProjectValkey(ctx, env.ProjectID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil, nil
+	}
+	if err != nil || pv.Status == store.ValkeyDeleting {
+		return nil, nil, err
+	}
+	return m.ensureUser(ctx, os, env, pv)
+}
+
+// EnvKV is the kv entry of an environment's agent cache (config.Syncer): the Valkey's backend
+// address and the environment's user. nil when kv is off for the project.
+func (m *Manager) EnvKV(ctx context.Context, orgID, projectID, envID string) (*agentpb.EnvKV, error) {
+	os := m.Store.Org(orgID)
+	env, err := os.Environment(ctx, envID)
+	if err != nil {
+		return nil, err
+	}
+	user, pw, err := m.kvAccess(ctx, os, env)
+	if err != nil || user == nil {
+		return nil, err
+	}
+	kv := &agentpb.EnvKV{User: user.Username, Password: string(pw), Prefix: Prefix(env.ID)}
+	pv, err := os.ProjectValkey(ctx, env.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	if pv.Status == store.ValkeyReady {
+		if t, err := m.target(ctx, os, pv); err == nil {
+			kv.Backend = t.backend
+		}
+	}
+	return kv, nil
+}

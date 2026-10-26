@@ -116,6 +116,8 @@ type Deps struct {
 	PanelURL *panelurl.Provider
 	// PanelDomain is the platform panel domain setting (paneldomain.go). Nil: 503.
 	PanelDomain PanelDomain
+	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
+	Capabilities Capabilities
 }
 
 type server struct {
@@ -143,6 +145,9 @@ func New(d Deps) http.Handler {
 }
 
 func newServer(d Deps) *server {
+	if d.Store != nil {
+		d.Store = userStore{d.Store} // platform-managed services are not the API's (platform.go)
+	}
 	if d.Clock == nil {
 		d.Clock = time.Now
 	}
@@ -297,6 +302,7 @@ func (s *server) routes() http.Handler {
 				s.p2Routes(r)
 				s.externalRoutes(r)
 				s.configRoutes(r)
+				s.capabilityRoutes(r)
 			})
 		})
 	})

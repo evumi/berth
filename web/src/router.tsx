@@ -10,10 +10,20 @@ export function getRouter() {
   // account may sign in next on this tab) and go to the login page.
   const onAuthError = (err: unknown) => {
     if (!(err instanceof ApiError) || err.status !== 401 || typeof window === 'undefined') return
-    if (location.pathname === '/login' || location.pathname === '/setup') return
+    if (location.pathname === '/login' || location.pathname === '/setup') {
+      // A query of the page we just left can still fail after the redirect; it must not leave
+      // that team's data (or its error) in the cache for whoever signs in next.
+      queryClient.removeQueries({ predicate: (q) => q.queryKey[0] === 'org' })
+      return
+    }
+    // Stop requests in flight first: one that settles after the clear would put the team's data
+    // (or a pending entry) back. Sweep again once the login page is shown, for anything the old
+    // page started on its way out.
+    void queryClient.cancelQueries()
     queryClient.clear()
     queryClient.setQueryData(['me'], null)
-    void router.navigate({ to: '/login', search: { next: location.pathname + location.search } })
+    const dropOrg = () => queryClient.removeQueries({ predicate: (q) => q.queryKey[0] === 'org' })
+    void router.navigate({ to: '/login', search: { next: location.pathname + location.search } }).then(dropOrg, dropOrg)
   }
   const queryClient: QueryClient = new QueryClient({
     queryCache: new QueryCache({ onError: onAuthError }),

@@ -709,6 +709,146 @@ on('POST', '/orgs/:org/projects/:project/config/rotate-token', (m, b) => {
   return json(200, { items: cfgTokens(m[2]!).filter((x) => ids.has(x.environment_id)), next: '' })
 })
 
+// ---------- capabilities (cron, KV, queues, alarms) and KV ----------
+// ?valkey=provisioning → prj_shop's instance stays "provisioning"; ?valkey=failed → it failed.
+const valkeyMode = flag('valkey', 'ok')
+const VALKEY_CAPS = ['kv', 'queues', 'alarms'] as const
+const CAP_NAMES = ['cron', 'kv', 'queues', 'alarms'] as const
+type CapName = (typeof CAP_NAMES)[number]
+if (valkeyMode === 'provisioning') Object.assign(F.capabilities.prj_shop!.valkey, { status: 'provisioning', used_bytes: 0 })
+if (valkeyMode === 'failed')
+  Object.assign(F.capabilities.prj_shop!.valkey, {
+    status: 'failed',
+    used_bytes: 0,
+    error: 'no node has 64 MB of free memory for the Valkey container',
+  })
+function capView(project: string) {
+  const c = F.capsOf(project)
+  // A change settles a few seconds after it was asked for (the mock's provisioner).
+  if (c.settleAt && Date.now() >= c.settleAt && valkeyMode === 'ok') {
+    c.settleAt = undefined
+    if (c.valkey.status === 'provisioning') Object.assign(c.valkey, { status: 'ready', used_bytes: 912_384, node_id: 'node_tokyo1', updated_at: new Date().toISOString() })
+    if (c.valkey.status === 'deleting') Object.assign(c.valkey, { status: 'none', used_bytes: 0, node_id: '', updated_at: new Date().toISOString() })
+  }
+  return {
+    cron: { enabled: c.cron },
+    kv: { enabled: c.kv },
+    queues: { enabled: c.queues },
+    alarms: { enabled: c.alarms },
+    valkey: { ...c.valkey },
+  }
+}
+const capProject = (m: RegExpMatchArray) => F.projects.find((x) => x.org_id === m[1] && x.id === m[2])
+on('GET', '/orgs/:org/projects/:project/capabilities', (m) =>
+  capProject(m) ? json(200, capView(m[2]!)) : err(404, 'not_found', 'project not found'),
+)
+on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
+  const p = capProject(m)
+  if (!p) return err(404, 'not_found', 'project not found')
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const name = m[3] as CapName
+  if (!CAP_NAMES.includes(name)) return err(404, 'not_found', 'unknown capability')
+  if (typeof b?.enabled !== 'boolean') return err(422, 'invalid', 'enabled is required', 'enabled')
+  const c = F.capsOf(p.id)
+  const usesValkey = (VALKEY_CAPS as readonly string[]).includes(name)
+  const anyValkey = () => VALKEY_CAPS.some((n) => c[n])
+  if (b.enabled === c[name]) return json(200, capView(p.id))
+  if (usesValkey && b.enabled && (c.valkey.status === 'provisioning' || c.valkey.status === 'deleting') && valkeyMode === 'ok' && !anyValkey())
+    return err(409, 'conflict', 'the Valkey instance is being deleted; try again in a moment')
+  if (usesValkey && !b.enabled && VALKEY_CAPS.every((n) => n === name || !c[n]) && b.confirm !== p.name)
+    return err(422, 'confirm_required', 'disabling the last Valkey capability deletes its data; confirm with the project name', 'confirm')
+  const before = anyValkey()
+  c[name] = b.enabled
+  if (usesValkey && !before && anyValkey()) {
+    Object.assign(c.valkey, { status: 'provisioning', error: '', used_bytes: 0, updated_at: new Date().toISOString() })
+    c.settleAt = Date.now() + 5_000
+  }
+  if (usesValkey && before && !anyValkey()) {
+    Object.assign(c.valkey, { status: 'deleting', updated_at: new Date().toISOString() })
+    c.settleAt = Date.now() + 4_000
+    for (const e of F.environments.filter((x) => x.project_id === p.id)) delete F.kvData[e.id]
+  }
+  return json(200, capView(p.id))
+})
+
+const KV = '/orgs/:org/projects/:project/environments/:env/kv'
+const b64ToUtf8 = (s: string) => new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(s), (ch) => ch.charCodeAt(0)))
+const b64Size = (s: string) => Math.floor((s.replace(/=+$/, '').length * 3) / 4)
+function kvStore(m: RegExpMatchArray): Map<string, F.KvEntry> | Response {
+  const p = capProject(m)
+  const e = F.environments.find((x) => x.id === m[3] && x.project_id === m[2])
+  if (!p || !e) return err(404, 'not_found', 'environment not found')
+  if (!F.capsOf(p.id).kv) return err(404, 'capability_disabled', 'kv is not enabled for this project')
+  if (F.capsOf(p.id).valkey.status !== 'ready') return err(503, 'unavailable', 'the Valkey instance is not ready')
+  const s = (F.kvData[e.id] ??= new Map())
+  // Expired keys disappear, like Valkey's.
+  for (const [k, v] of s) if (v.expiresAt && v.expiresAt <= Date.now()) s.delete(k)
+  return s
+}
+const kvTtl = (v: F.KvEntry) => (v.expiresAt ? Math.max(1, Math.round((v.expiresAt - Date.now()) / 1000)) : -1)
+const kvSize = (v: F.KvEntry) => v.size ?? (v.binary ? b64Size(v.value) : new TextEncoder().encode(v.value).length)
+on('GET', KV, (m, _b, url) => {
+  const s = kvStore(m)
+  if (s instanceof Response) return s
+  const prefix = url.searchParams.get('prefix') ?? ''
+  const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50)))
+  const from = Number(url.searchParams.get('cursor') || 0)
+  const keys = [...s.keys()].filter((k) => k.startsWith(prefix)).sort()
+  const page = keys.slice(from, from + limit)
+  return json(200, {
+    items: page.map((k) => ({ key: k, type: s.get(k)!.type, size: kvSize(s.get(k)!), ttl_seconds: kvTtl(s.get(k)!) })),
+    next: from + limit < keys.length ? String(from + limit) : '',
+  })
+})
+on('GET', KV + '/:key', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const s = kvStore(m)
+  if (s instanceof Response) return s
+  const key = decodeURIComponent(m[4]!)
+  const v = s.get(key)
+  if (!v) return err(404, 'not_found', 'key not found')
+  return json(200, { key, value: v.value, encoding: v.binary ? 'base64' : 'utf8', ttl_seconds: kvTtl(v) })
+})
+on('PUT', KV + '/:key', (m, b) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const s = kvStore(m)
+  if (s instanceof Response) return s
+  const key = decodeURIComponent(m[4]!)
+  if (!key || key.length > 512) return err(422, 'invalid', 'key must be 1–512 bytes', 'key')
+  if (typeof b?.value !== 'string') return err(422, 'invalid', 'value is required', 'value')
+  if (b.encoding !== 'utf8' && b.encoding !== 'base64') return err(422, 'invalid', 'encoding must be utf8 or base64', 'encoding')
+  const ttl = Number(b.ttl_seconds ?? 0)
+  if (!Number.isInteger(ttl) || ttl < 0) return err(422, 'invalid', 'ttl_seconds must be 0 or more', 'ttl_seconds')
+  const prev = s.get(key)
+  if (prev && prev.type !== 'string') return err(409, 'conflict', `key holds a ${prev.type}`)
+  let value = b.value as string
+  let binary = b.encoding === 'base64'
+  if (binary) {
+    try {
+      atob(value)
+    } catch {
+      return err(422, 'invalid', 'value is not valid base64', 'value')
+    }
+    // Text that came in as base64 is stored (and read back) as text.
+    try {
+      value = b64ToUtf8(value)
+      binary = false
+    } catch {
+      // stays binary
+    }
+  }
+  s.set(key, { type: 'string', value, binary, expiresAt: ttl > 0 ? Date.now() + ttl * 1000 : undefined })
+  const v = s.get(key)!
+  return json(200, { key, value: v.value, encoding: v.binary ? 'base64' : 'utf8', ttl_seconds: kvTtl(v) })
+})
+on('DELETE', KV + '/:key', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const s = kvStore(m)
+  if (s instanceof Response) return s
+  s.delete(decodeURIComponent(m[4]!))
+  return json(204, undefined)
+})
+
 // Tests: another member saves env_shop_pr42 behind the editor's back (409 on the next save).
 if (typeof window !== 'undefined')
   (window as unknown as { __berthCfgBump: () => void }).__berthCfgBump = () => {

@@ -210,6 +210,7 @@ test.describe('project tabs follow the URL', () => {
   const tabs = (page: Page) => page.getByRole('navigation', { name: zh.nav.services })
   // A modal dialog hides the rest of the page from the accessibility tree.
   const current = (page: Page) => page.getByRole('navigation', { name: zh.nav.services, includeHidden: true }).locator('[aria-current="page"]')
+  const sections = (page: Page) => page.getByRole('navigation', { name: zh.projectSettings.sections })
 
   test('Services, Previews and Settings each become current', async ({ page }) => {
     await page.goto(`${ORG}/projects/prj_shop`)
@@ -220,22 +221,41 @@ test.describe('project tabs follow the URL', () => {
     await expect(current(page)).toHaveText(zh.nav.previews)
     await expect(page.locator('#previews')).toBeInViewport()
 
+    // Settings is a page now, with its own sections; the tab stays current in every section.
     await tabs(page).getByRole('link', { name: zh.nav.settings }).click()
-    await expect(page.getByRole('dialog', { name: zh.project.settings })).toBeVisible()
-    await expect(page).toHaveURL(/settings=/)
+    await expect(page).toHaveURL(/\/projects\/prj_shop\/settings$/)
+    await expect(page.getByRole('heading', { name: zh.projectSettings.title, level: 1 })).toBeVisible()
     await expect(current(page)).toHaveText(zh.nav.settings)
-    await page.keyboard.press('Escape')
-    await expect(page.getByRole('dialog')).toHaveCount(0)
-    await expect(page).not.toHaveURL(/settings=/)
-    await expect(current(page)).not.toHaveText(zh.nav.settings)
+    await expect(sections(page).locator('[aria-current="page"]')).toHaveText(zh.projectSettings.nav.general)
+    for (const [key, path] of [
+      ['previews', '/settings/previews'],
+      ['config', '/settings/config'],
+      ['capabilities', '/settings/capabilities'],
+      ['advanced', '/settings/advanced'],
+    ] as const) {
+      await sections(page).getByRole('link', { name: zh.projectSettings.nav[key] }).click()
+      await expect(page).toHaveURL(new RegExp(`/projects/prj_shop${path}$`))
+      await expect(sections(page).locator('[aria-current="page"]')).toHaveText(zh.projectSettings.nav[key])
+      await expect(current(page)).toHaveText(zh.nav.settings)
+    }
 
     await tabs(page).getByRole('link', { name: zh.nav.services }).click()
     await expect(current(page)).toHaveText(zh.nav.services)
 
-    // A shared link to the settings opens them, and Back closes them again.
+    // The header's gear goes to the settings page too.
+    await page.getByRole('link', { name: zh.project.settings }).click()
+    await expect(page).toHaveURL(/\/projects\/prj_shop\/settings$/)
+  })
+
+  test('old ?settings=1 links land on the settings page, and Back skips them', async ({ page }) => {
+    await page.goto(`${ORG}`)
     await page.goto(`${ORG}/projects/prj_shop?settings=1`)
-    await expect(page.getByRole('dialog', { name: zh.project.settings })).toBeVisible()
+    await expect(page).toHaveURL(/\/projects\/prj_shop\/settings$/)
+    await expect(page.getByRole('heading', { name: zh.projectSettings.title, level: 1 })).toBeVisible()
     await expect(current(page)).toHaveText(zh.nav.settings)
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await page.goBack()
+    await expect(page).toHaveURL(new RegExp(`${ORG}$`))
   })
 
   test('Previews on a project without them explains how to turn them on', async ({ page }) => {
@@ -246,9 +266,177 @@ test.describe('project tabs follow the URL', () => {
     await expect(page.getByText(zh.project.previewsOffTitle)).toBeInViewport()
     await expect(page.getByText(zh.project.previewsOffBody)).toBeVisible()
     await page.getByRole('link', { name: zh.project.previewsOffAction }).click()
-    const dialog = page.getByRole('dialog', { name: zh.project.settings })
+    await expect(page).toHaveURL(/\/projects\/prj_blog\/settings\/previews$/)
+    await expect(page.getByRole('switch', { name: zh.project.previewsEnabled })).toBeVisible()
+  })
+
+  test('capability tabs follow the capabilities, in order', async ({ page }) => {
+    const names = async () => (await tabs(page).getByRole('link').allTextContents()).map((s) => s.trim())
+    // prj_shop: KV only.
+    await page.goto(`${ORG}/projects/prj_shop`)
+    await expect(tabs(page).getByRole('link', { name: zh.nav.kv })).toBeVisible()
+    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.kv, zh.nav.settings])
+
+    // Turning on alarms adds Queues (which hosts them); cron goes before KV.
+    await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
+    await page.getByRole('switch', { name: zh.caps.names.alarms }).click()
+    await expect(tabs(page).getByRole('link', { name: zh.nav.queues })).toBeVisible()
+    await page.getByRole('switch', { name: zh.caps.names.cron }).click()
+    await expect(tabs(page).getByRole('link', { name: zh.nav.cron })).toBeVisible()
+    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.cron, zh.nav.kv, zh.nav.queues, zh.nav.settings])
+
+    // Off again: the tab goes, the route stays and explains how to turn it on.
+    await page.getByRole('switch', { name: zh.caps.names.cron }).click()
+    await expect(tabs(page).getByRole('link', { name: zh.nav.cron })).toHaveCount(0)
+    await page.goto(`${ORG}/projects/prj_shop/cron`)
+    await expect(page.getByTestId('capability-empty')).toBeVisible()
+    await expect(current(page)).toHaveCount(0)
+  })
+
+  test('a capability page turns its capability on from the empty state', async ({ page }) => {
+    await page.goto(`${ORG}/projects/prj_blog/kv`)
+    await expect(page.getByRole('heading', { name: zh.capPage.kv.pitch })).toBeVisible()
+    await expect(tabs(page).getByRole('link', { name: zh.nav.kv })).toHaveCount(0)
+    await page.getByRole('button', { name: zh.capPage.kv.enable }).click()
+    await expect(tabs(page).getByRole('link', { name: zh.nav.kv })).toBeVisible()
+    await expect(current(page)).toHaveText(zh.nav.kv)
+    await expect(page.getByTestId('capability-empty')).toHaveCount(0)
+    // The new instance is being created; the page says so, then shows the (empty) keys.
+    await expect(page.getByText(zh.kv.provisioning)).toBeVisible()
+    await expect(page.getByText(zh.kv.empty)).toBeVisible({ timeout: 15_000 })
+  })
+
+  test('turning off the last Valkey capability asks for the project name', async ({ page }) => {
+    await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
+    await page.getByRole('switch', { name: zh.caps.names.kv }).click()
+    const dialog = page.getByRole('dialog', { name: zh.caps.confirmTitle })
     await expect(dialog).toBeVisible()
-    await expect(dialog.getByRole('switch', { name: zh.project.previewsEnabled })).toBeVisible()
+    const go = dialog.getByRole('button', { name: zh.caps.confirmAction })
+    await expect(go).toBeDisabled()
+    await dialog.getByRole('textbox').fill('在线')
+    await expect(go).toBeDisabled()
+    await dialog.getByRole('textbox').fill('在线商城')
+    await go.click()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByRole('switch', { name: zh.caps.names.kv })).not.toBeChecked()
+    await expect(page.getByTestId('valkey-status')).toHaveText(new RegExp(`${zh.caps.valkeyStatus.deleting}|${zh.caps.valkeyStatus.none}`))
+    await expect(page.getByTestId('valkey-status')).toHaveText(zh.caps.valkeyStatus.none, { timeout: 15_000 })
+    await expect(tabs(page).getByRole('link', { name: zh.nav.kv })).toHaveCount(0)
+  })
+
+  test('with another Valkey capability on, turning one off needs no confirm', async ({ page }) => {
+    await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
+    await page.getByRole('switch', { name: zh.caps.names.queues }).click()
+    await expect(page.getByRole('switch', { name: zh.caps.names.queues })).toBeChecked()
+    await page.getByRole('switch', { name: zh.caps.names.kv }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByRole('switch', { name: zh.caps.names.kv })).not.toBeChecked()
+    await expect(page.getByTestId('valkey-status')).toHaveText(zh.caps.valkeyStatus.ready)
+  })
+
+  test('viewers see capabilities and KV read-only', async ({ page }) => {
+    await page.goto(`${ORG}/projects/prj_shop/settings/capabilities?role=viewer`)
+    await expect(page.getByText(zh.caps.readonly)).toBeVisible()
+    for (const n of ['cron', 'kv', 'queues', 'alarms'] as const) await expect(page.getByRole('switch', { name: zh.caps.names[n] })).toBeDisabled()
+    await page.goto(`${ORG}/projects/prj_shop/kv`)
+    await expect(page.getByText(zh.kv.viewerHint)).toBeVisible()
+    await expect(page.getByText('greeting', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: zh.kv.add })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: `${zh.kv.edit} greeting` })).toHaveCount(0)
+    await page.goto(`${ORG}/projects/prj_blog/cron`)
+    await expect(page.getByTestId('capability-empty')).toBeVisible()
+    await expect(page.getByRole('button', { name: zh.capPage.cron.enable })).toHaveCount(0)
+    await expect(page.getByText(zh.capPage.memberOnly)).toBeVisible()
+  })
+})
+
+test.describe('KV page', () => {
+  test.use({ viewport: { width: 1440, height: 900 } })
+
+  test('browse by prefix, page through, add, edit and delete a key', async ({ page }) => {
+    await page.goto(`${ORG}/projects/prj_shop/kv`)
+    const keys = page.getByTestId('kv-keys')
+    await expect(keys.getByText('cache:product:1001')).toBeVisible()
+    // 78 keys, 50 a page.
+    await expect(keys.getByText(zh.kv.count(50, true))).toBeVisible()
+    await keys.getByRole('button', { name: zh.kv.loadMore }).click()
+    await expect(keys.getByText(zh.kv.count(78, false))).toBeVisible()
+
+    await page.getByRole('textbox', { name: zh.kv.search }).fill('rate:')
+    await expect(keys.getByRole('row')).toHaveCount(2) // header + one key
+    await expect(keys.getByText('rate:ip:203.0.113.7')).toBeVisible()
+    await page.getByRole('textbox', { name: zh.kv.search }).fill('nothing-here:')
+    await expect(keys.getByText(zh.kv.noMatch('nothing-here:'))).toBeVisible()
+    await page.getByRole('textbox', { name: zh.kv.search }).fill('')
+
+    // Add: base64 is checked before it is sent.
+    await page.getByRole('button', { name: zh.kv.add }).click()
+    let dialog = page.getByRole('dialog', { name: zh.kv.addTitle })
+    await dialog.getByLabel(zh.kv.key).fill('feature:dark-mode')
+    await dialog.getByLabel(zh.kv.value).fill('on')
+    await dialog.getByLabel(zh.kv.ttl).fill('3600')
+    await dialog.getByRole('button', { name: zh.common.save }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(keys.getByText('feature:dark-mode')).toBeVisible()
+
+    // Adding an existing key does not overwrite it.
+    await page.getByRole('button', { name: zh.kv.add }).click()
+    dialog = page.getByRole('dialog', { name: zh.kv.addTitle })
+    await dialog.getByLabel(zh.kv.key).fill('greeting')
+    await dialog.getByLabel(zh.kv.value).fill('x')
+    await dialog.getByRole('button', { name: zh.common.save }).click()
+    await expect(dialog.getByText(zh.kv.keyExists)).toBeVisible()
+    await page.keyboard.press('Escape')
+
+    // Edit: the value loads, switching to base64 converts it.
+    await keys.getByRole('button', { name: `${zh.kv.edit} greeting` }).click()
+    dialog = page.getByRole('dialog', { name: zh.kv.editTitle('greeting') })
+    await expect(dialog.getByLabel(zh.kv.value)).toHaveValue('你好，Berth')
+    await dialog.getByRole('radio', { name: zh.kv.base64 }).click()
+    await expect(dialog.getByLabel(zh.kv.value)).toHaveValue('5L2g5aW977yMQmVydGg=')
+    await dialog.getByLabel(zh.kv.value).fill('not base64!')
+    await dialog.getByRole('button', { name: zh.common.save }).click()
+    await expect(dialog.getByText(zh.kv.badBase64)).toBeVisible()
+    await dialog.getByLabel(zh.kv.value).fill('aGk=')
+    await dialog.getByRole('button', { name: zh.common.save }).click()
+    await expect(dialog).toHaveCount(0)
+    const put = await page.evaluate(() =>
+      (window as unknown as { __berthMock: { requests: { method: string; path: string; body: unknown }[] } }).__berthMock.requests.filter((r) => r.method === 'PUT' && r.path.endsWith('/kv/greeting')),
+    )
+    expect(put.at(-1)!.body).toEqual({ value: 'aGk=', encoding: 'base64', ttl_seconds: 0 })
+
+    // A hash can be looked at, not written.
+    await keys.getByText('cart:usr_8812').click()
+    dialog = page.getByRole('dialog', { name: zh.kv.viewTitle('cart:usr_8812') })
+    await expect(dialog.getByText(zh.kv.notString('hash'))).toBeVisible()
+    await expect(dialog.getByRole('button', { name: zh.common.save })).toHaveCount(0)
+    await page.keyboard.press('Escape')
+
+    await keys.getByRole('button', { name: `${zh.common.delete} feature:dark-mode` }).click()
+    await page.getByRole('dialog', { name: zh.kv.deleteTitle('feature:dark-mode') }).getByRole('button', { name: zh.common.delete }).click()
+    await expect(keys.getByText('feature:dark-mode')).toHaveCount(0)
+  })
+
+  test('each environment has its own keys, and the snippets switch', async ({ page }) => {
+    await page.goto(`${ORG}/projects/prj_shop/kv`)
+    await page.getByRole('tab', { name: /PR #42/ }).click()
+    await expect(page).toHaveURL(/env=env_shop_pr42/)
+    await expect(page.getByTestId('kv-keys').getByText('session:pr42a')).toBeVisible()
+    await expect(page.getByTestId('kv-keys').getByText('cache:product:1001')).toHaveCount(0)
+    const snippet = page.getByTestId('kv-snippet')
+    await expect(snippet).toContainText("createClient({ url: process.env.BERTH_KV_URL })")
+    await page.getByTestId('kv-connect').getByRole('radio', { name: 'ioredis' }).click()
+    await expect(snippet).toContainText('keyPrefix: process.env.BERTH_KV_PREFIX')
+    await page.getByTestId('kv-connect').getByRole('radio', { name: 'go-redis' }).click()
+    await expect(snippet).toContainText('redis.ParseURL(os.Getenv("BERTH_KV_URL"))')
+    await page.getByTestId('kv-connect').getByRole('radio', { name: 'Python' }).click()
+    await expect(snippet).toContainText('redis.from_url(os.environ["BERTH_KV_URL"]')
+  })
+
+  test('a Valkey still being created or failed is explained', async ({ page }) => {
+    await page.goto(`${ORG}/projects/prj_shop/kv?valkey=provisioning`)
+    await expect(page.getByText(zh.kv.provisioning)).toBeVisible()
+    await expect(page.getByTestId('kv-keys')).toHaveCount(0)
   })
 })
 

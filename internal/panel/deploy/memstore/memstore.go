@@ -57,6 +57,7 @@ type Store struct {
 	volumeNodes map[string]string                // org|service|env -> node (pins.go), created on first use
 	cfg         configTables                     // project config (config.go)
 	removals    map[string]core.Removal          // durable cleanup queue (teardown.go), created on first use
+	caps        capTables                        // project capabilities and Valkey (capabilities.go)
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.
@@ -694,6 +695,7 @@ func (o *orgStore) DeleteProject(ctx context.Context, id string) error {
 			delete(o.s.p1.links, eid)
 		}
 	}
+	o.s.caps.dropProject(id)
 	delete(o.s.projects, id)
 	return nil
 }
@@ -835,6 +837,7 @@ func (o *orgStore) UpdateService(ctx context.Context, sv *core.Service) error {
 	s2 := cp(sv)
 	s2.OrgID = o.org
 	s2.CreatedDatabaseKind = x.CreatedDatabaseKind // set on insert only, as in sqlite
+	s2.Platform = x.Platform
 	o.s.services[sv.ID] = s2
 	return nil
 }

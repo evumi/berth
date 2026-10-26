@@ -1,6 +1,6 @@
 import { queryOptions } from '@tanstack/react-query'
 import { api, ApiError } from './api'
-import type { ServiceEnvStatus, ServiceWithStatus } from './types'
+import type { ProjectCapabilities, ServiceEnvStatus, ServiceWithStatus } from './types'
 import { pollInterval } from './updates'
 
 // One key prefix per resource so mutations can invalidate precisely.
@@ -31,6 +31,8 @@ export const qk = {
   config: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env] as const,
   configVersions: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env, 'versions'] as const,
   configTokens: (org: string, p: string) => ['org', org, 'project', p, 'config-tokens'] as const,
+  capabilities: (org: string, p: string) => ['org', org, 'project', p, 'capabilities'] as const,
+  kv: (org: string, p: string, env: string) => ['org', org, 'project', p, 'kv', env] as const,
   githubApp: ['github', 'app'] as const,
   githubAppSettings: ['platform', 'github-app'] as const,
   githubRepos: (org: string) => ['org', org, 'github', 'repos'] as const,
@@ -101,6 +103,14 @@ export const q = {
     queryOptions({ queryKey: qk.config(org, p, env), queryFn: () => api.config(org, p, env) }),
   configTokens: (org: string, p: string) =>
     queryOptions({ queryKey: qk.configTokens(org, p), queryFn: () => api.configTokens(org, p) }),
+  // Follows the Valkey instance every 2 s while it is being created or deleted.
+  capabilities: (org: string, p: string) =>
+    queryOptions({
+      queryKey: qk.capabilities(org, p),
+      queryFn: () => api.capabilities(org, p),
+      retry: false,
+      refetchInterval: (query) => (valkeyBusy(query.state.data) ? 2_000 : false),
+    }),
   githubApp: () => queryOptions({ queryKey: qk.githubApp, queryFn: api.githubApp, staleTime: 60_000 }),
   githubAppSettings: () => queryOptions({ queryKey: qk.githubAppSettings, queryFn: api.githubAppSettings }),
   githubInstallations: (org: string) =>
@@ -163,4 +173,10 @@ export const q = {
 /** The service's summary for one environment, from GET /projects/{p}/services. */
 export function serviceStatusFor(svc: ServiceWithStatus, envId: string): ServiceEnvStatus | undefined {
   return svc.environments?.find((x) => x.environment_id === envId)
+}
+
+/** The Valkey instance is changing state (being created or deleted). */
+export function valkeyBusy(c: ProjectCapabilities | undefined): boolean {
+  const st = c?.valkey?.status
+  return st === 'provisioning' || st === 'deleting'
 }

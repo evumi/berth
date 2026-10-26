@@ -114,6 +114,7 @@ func run(ctx context.Context, args []string) error {
 	// ---- end edge ----
 	// ---- project config (owner: agent-runtime) ----
 	configPort := fs.String("config-port", "7300", "port of the project config listener on every environment bridge's gateway (BERTH_CONFIG_URL); off disables it (apps then read the panel's /v1/config)")
+	kvPort := fs.String("kv-port", "7301", "port of the project KV proxy (BERTH_KV_URL) on every environment bridge's gateway; off disables it (needs the config listener)")
 	// ---- end project config ----
 	_ = fs.Parse(args)
 	if cfg.PanelAddr == "" {
@@ -128,6 +129,16 @@ func run(ctx context.Context, args []string) error {
 			return fmt.Errorf("--config-port must be a port number or off, not %q", *configPort)
 		}
 		cfg.ConfigPort = p
+	}
+	switch *kvPort {
+	case "off":
+		cfg.KVPort = -1
+	default:
+		p, err := strconv.Atoi(*kvPort)
+		if err != nil || p < 1 || p > 65535 || p == cfg.ConfigPort {
+			return fmt.Errorf("--kv-port must be a port number other than --config-port, or off, not %q", *kvPort)
+		}
+		cfg.KVPort = p
 	}
 	cfg.Logger = newLogger(*jsonLogs)
 	if err := debugsrv.Start(ctx, *pprofAddr, cfg.Logger); err != nil {

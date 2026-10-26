@@ -72,6 +72,8 @@ type RuleInput struct {
 	// bridge's gateway address (the agent's project config listener). 0: none.
 	ConfigPort     int
 	ConfigGateways []BridgeAddr
+	// KVPort: the project KV proxy on the same gateways (configsrv/kv.go). 0: none.
+	KVPort int
 }
 
 // BridgeAddr is an address of the host on one bridge.
@@ -214,7 +216,13 @@ func Render(in RuleInput, family int) ([]byte, error) {
 	w("-A %s -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN", chainIn)
 	// Project config: a container reaches the agent's listener on its own bridge's gateway, and
 	// only there (another bridge's gateway is a host address like any other: dropped below).
-	if in.ConfigPort > 0 && in.ConfigPort < 65536 {
+	var gwPorts []int
+	for _, p := range []int{in.ConfigPort, in.KVPort} {
+		if p > 0 && p < 65536 && (len(gwPorts) == 0 || gwPorts[0] != p) {
+			gwPorts = append(gwPorts, p)
+		}
+	}
+	if len(gwPorts) > 0 {
 		gws := append([]BridgeAddr(nil), in.ConfigGateways...)
 		sort.Slice(gws, func(i, j int) bool {
 			if gws[i].Bridge != gws[j].Bridge {
@@ -230,7 +238,9 @@ func Render(in RuleInput, family int) ([]byte, error) {
 			if !ifaceRE.MatchString(g.Bridge) {
 				return nil, fmt.Errorf("bridge name %q", g.Bridge)
 			}
-			w("-A %s -i %s -d %s -p tcp --dport %d -j RETURN", chainIn, g.Bridge, hostPfx(a), in.ConfigPort)
+			for _, p := range gwPorts {
+				w("-A %s -i %s -d %s -p tcp --dport %d -j RETURN", chainIn, g.Bridge, hostPfx(a), p)
+			}
 		}
 	}
 	if !is4 {

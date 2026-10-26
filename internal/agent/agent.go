@@ -23,7 +23,9 @@ import (
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agent/traefik"
+	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/moby/moby/client"
 )
 
 // outQueue is the per-session send buffer in front of the single writer goroutine.
@@ -164,6 +166,9 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if cfg.ConfigPort > 0 {
 		docker.ReserveHostPorts(cfg.ConfigPort) // nor the config listener's
 	}
+	if cfg.KVPort > 0 {
+		docker.ReserveHostPorts(cfg.KVPort) // nor the KV proxy's
+	}
 	edgeRun := startEdge(ctx, cfg, ident.Ingress, routes)
 
 	a := &agent{
@@ -235,6 +240,14 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		envProxies: envProxies,
 		extPorts:   &externalPortGuard{},
 		config:     cfgSrv,
+	}
+	if deps.Runtime == nil {
+		if cli, err := client.New(client.FromEnv); err == nil {
+			defer cli.Close()
+			a.disp.valkey = &valkey.Runner{Docker: cli}
+		}
+	} else if deps.Valkey != nil {
+		a.disp.valkey = deps.Valkey
 	}
 	a.disp.updater = newSelfUpdater(cfg.Version, a.log, a.disp.caPEM, restart)
 	if deps.SelfUpdate != nil {

@@ -511,8 +511,11 @@ test('deployment protection: project settings and share links against the real A
   expect(proj.protection).toEqual({ previews: true, production: false, forward_user: false })
   expect(proj.toolbar).toEqual({ previews: true, production: false })
 
+  // Old ?settings=1 links land on the settings page.
   await page.goto(`/o/${orgId}/projects/${projectId}?settings=1`)
-  const dialog = page.getByRole('dialog')
+  await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/settings$`))
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Previews & protection' }).click()
+  const dialog = page.getByRole('main')
   const prodSwitch = dialog.getByRole('switch', { name: /Protect production/ })
   await expect(prodSwitch).toBeVisible()
   const patch = page.waitForResponse((r) => r.url().endsWith(`/projects/${projectId}`) && r.request().method() === 'PATCH')
@@ -522,7 +525,6 @@ test('deployment protection: project settings and share links against the real A
   expect(pr.request().postDataJSON()).toEqual({ protection: { production: true } })
   const after = await (await page.request.get(`/api/v1/orgs/${orgId}/projects/${projectId}`)).json()
   expect(after.protection.production).toBe(true)
-  await page.keyboard.press('Escape')
 
   // The toolbar's "copy share link" deep link opens the dialog for that environment.
   const envs = await (await page.request.get(`/api/v1/orgs/${orgId}/projects/${projectId}/environments`)).json()
@@ -554,9 +556,9 @@ test('deployment protection: project settings and share links against the real A
   expect(revoked.items.find((l: { id: string }) => l.id === created.share_link.id).revoked_at).toBeTruthy()
 
   // Production protection back off; the unprotected production environment refuses links.
-  await page.goto(`/o/${orgId}/projects/${projectId}?settings=1`)
+  await page.goto(`/o/${orgId}/projects/${projectId}/settings/previews`)
   const off = page.waitForResponse((r) => r.url().endsWith(`/projects/${projectId}`) && r.request().method() === 'PATCH')
-  await page.getByRole('dialog').getByRole('switch', { name: /Protect production/ }).click()
+  await page.getByRole('main').getByRole('switch', { name: /Protect production/ }).click()
   expect((await off).status()).toBe(200)
 })
 
@@ -752,8 +754,42 @@ test('config: edit, review the diff, save, then roll back against the real API',
   await expect(editor).not.toHaveValue(/payment_token/)
 
   // Project settings list config tokens without ever showing one (none exist without a deployment).
-  await page.goto(`/o/${orgId}/projects/${projectId}?settings=1`)
-  await expect(page.getByRole('dialog').getByTestId('config-tokens')).toBeVisible()
+  await page.goto(`/o/${orgId}/projects/${projectId}/settings/config`)
+  await expect(page.getByTestId('config-tokens')).toBeVisible()
+})
+
+test('capabilities: switches and the KV page against the real API (skipped until the panel has them)', async () => {
+  const caps = await page.request.get(`/api/v1/orgs/${orgId}/projects/${projectId}/capabilities`)
+  test.skip(caps.status() === 404 || caps.status() === 405, 'this panel has no capabilities endpoint yet')
+  expect(caps.status(), await caps.text()).toBe(200)
+  const body = await caps.json()
+  for (const n of ['cron', 'kv', 'queues', 'alarms']) expect(typeof body[n].enabled).toBe('boolean')
+  expect(typeof body.valkey.status).toBe('string')
+
+  await page.goto(`/o/${orgId}/projects/${projectId}/settings/capabilities`)
+  const tabs = page.getByRole('navigation', { name: 'Services' })
+  const cron = page.getByRole('switch', { name: 'Cron jobs' })
+  await expect(cron).toBeVisible()
+  // Cron needs no Valkey: flip it on and off, and its tab follows.
+  if (!body.cron.enabled) {
+    const on = page.waitForResponse((r) => r.url().endsWith('/capabilities/cron') && r.request().method() === 'PUT')
+    await cron.click()
+    expect((await on).status()).toBe(200)
+    await expect(tabs.getByRole('link', { name: 'Cron', exact: true })).toBeVisible()
+    await tabs.getByRole('link', { name: 'Cron', exact: true }).click()
+    await expect(page.getByTestId('coming-soon')).toBeVisible()
+    await page.goto(`/o/${orgId}/projects/${projectId}/settings/capabilities`)
+    const off = page.waitForResponse((r) => r.url().endsWith('/capabilities/cron') && r.request().method() === 'PUT')
+    await page.getByRole('switch', { name: 'Cron jobs' }).click()
+    expect((await off).status()).toBe(200)
+    await expect(tabs.getByRole('link', { name: 'Cron', exact: true })).toHaveCount(0)
+  }
+  // KV while off: the page explains it; the API says capability_disabled.
+  if (!body.kv.enabled) {
+    await page.goto(`/o/${orgId}/projects/${projectId}/kv`)
+    await expect(page.getByTestId('capability-empty')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Turn on KV' })).toBeVisible()
+  }
 })
 
 test('deleting a service with a volume says the data goes, asks for its name, and removes it', async () => {
