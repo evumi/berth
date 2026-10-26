@@ -1027,9 +1027,36 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(page.getByRole('button', { name: '开启队列' })).toBeVisible()
         await shot(page, n('55-queues-empty-state'))
         await page.goto(`${ORG}/projects/prj_internal/cron`)
-        await expect(page.getByTestId('coming-soon')).toBeVisible()
-        await shot(page, n('56-cron-coming-soon'))
+        await expect(page.getByTestId('cron-jobs')).toBeVisible()
+        await shot(page, n('56-cron-empty'))
       })
+
+      for (const lang of ['zh', 'en'] as const) {
+        test(`cron page (${lang})`, async ({ page }) => {
+          await prep(page, theme, lang)
+          const s = (x: string) => n(`${x}-${lang}`)
+          await page.goto(`${ORG}/projects/prj_shop/cron?cron=on`)
+          await expect(page.getByTestId('cron-jobs').getByText('cleanup', { exact: true })).toBeVisible()
+          await shot(page, s('58-cron'))
+          await page.getByTestId('cron-jobs').getByRole('row').filter({ hasText: 'cleanup' }).click()
+          await expect(page.getByTestId('cron-run-detail')).toContainText('DATABASE_URL=***')
+          await page.getByTestId('cron-run-item').nth(2).click()
+          await expect(page.getByTestId('cron-run-detail')).toContainText('ECONNREFUSED')
+          await shot(page, s('59-cron-runs'), false)
+          await page.keyboard.press('Escape')
+          await page.getByRole('button', { name: lang === 'zh' ? '新建任务' : 'New job' }).click()
+          await expect(page.getByTestId('cron-next-runs').getByRole('listitem')).toHaveCount(5)
+          await shot(page, s('60-cron-new'), false)
+          if (darkOnly) return
+          await page.keyboard.press('Escape')
+          await page.getByRole('tab', { name: /PR #42/ }).click()
+          await expect(page.getByTestId('cron-jobs').getByText('smoke-test', { exact: true })).toBeVisible()
+          await shot(page, s('61-cron-preview'))
+          await page.goto(`${ORG}/projects/prj_shop/cron?cron=off`)
+          await expect(page.getByTestId('cron-off-jobs')).toBeVisible()
+          await shot(page, s('62-cron-off'))
+        })
+      }
 
       test('KV page', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')

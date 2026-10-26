@@ -777,7 +777,7 @@ test('capabilities: switches and the KV page against the real API (skipped until
     expect((await on).status()).toBe(200)
     await expect(tabs.getByRole('link', { name: 'Cron', exact: true })).toBeVisible()
     await tabs.getByRole('link', { name: 'Cron', exact: true }).click()
-    await expect(page.getByTestId('coming-soon')).toBeVisible()
+    await expect(page.getByTestId('cron-files')).toBeVisible()
     await page.goto(`/o/${orgId}/projects/${projectId}/settings/capabilities`)
     const off = page.waitForResponse((r) => r.url().endsWith('/capabilities/cron') && r.request().method() === 'PUT')
     await page.getByRole('switch', { name: 'Cron jobs' }).click()
@@ -789,6 +789,67 @@ test('capabilities: switches and the KV page against the real API (skipped until
     await page.goto(`/o/${orgId}/projects/${projectId}/kv`)
     await expect(page.getByTestId('capability-empty')).toBeVisible()
     await expect(page.getByRole('button', { name: 'Turn on KV' })).toBeVisible()
+  }
+})
+
+test('cron: create, list, edit and delete a job against the real API (no agents: nothing runs)', async () => {
+  const base = `/api/v1/orgs/${orgId}/projects/${projectId}`
+  const probe = await page.request.get(`${base}/cron/jobs`)
+  // The job list answers even while cron is off; a 404 means a panel without the cron API.
+  test.skip(probe.status() === 404 || probe.status() === 405, 'this panel has no cron API yet')
+  const headers = { 'X-Berth-CSRF': (await page.context().cookies()).find((c) => c.name === 'berth_csrf')!.value }
+  const caps = await (await page.request.get(`${base}/capabilities`)).json()
+  const wasOn = !!caps.cron?.enabled
+  if (!wasOn) expect((await page.request.put(`${base}/capabilities/cron`, { headers, data: { enabled: true } })).status()).toBe(200)
+  try {
+    const sched = await page.request.get(`${base}/cron/schedule`, { params: { expr: '*/15 * * * *', count: 3 } })
+    expect(sched.status(), await sched.text()).toBe(200)
+    expect((await sched.json()).next).toHaveLength(3)
+    expect((await page.request.get(`${base}/cron/schedule`, { params: { expr: '61 * * * *' } })).status()).toBe(422)
+
+    const svcs = (await (await page.request.get(`${base}/services`)).json()).items as { id: string; name: string; stateful?: boolean; volumes?: unknown[]; port?: number }[]
+    const svc = svcs.find((s) => !(s.stateful && s.volumes?.length))
+    test.skip(!svc, 'no service without volumes to attach a job to')
+
+    await page.goto(`/o/${orgId}/projects/${projectId}/cron`)
+    await expect(page.getByTestId('cron-jobs')).toBeVisible()
+    await page.getByRole('button', { name: 'New job' }).click()
+    const d = page.getByRole('dialog')
+    await d.getByLabel('Service').selectOption(svc!.id)
+    await d.getByLabel('Name', { exact: true }).fill('e2e-cleanup')
+    await d.getByRole('button', { name: 'Hourly' }).click()
+    await expect(d.getByTestId('cron-next-runs').getByRole('listitem')).toHaveCount(5)
+    await d.getByRole('textbox', { name: 'Argument 1' }).fill('node')
+    await d.getByRole('button', { name: 'Add argument' }).click()
+    await d.getByRole('textbox', { name: 'Argument 2' }).fill('scripts/cleanup.js')
+    const created = page.waitForResponse((r) => r.url().endsWith('/cron/jobs') && r.request().method() === 'POST')
+    await d.getByRole('button', { name: 'Create' }).click()
+    const res = await created
+    expect(res.status(), await res.text()).toBe(201)
+    const job = await res.json()
+    expect(job.target).toEqual({ kind: 'command', command: ['node', 'scripts/cleanup.js'] })
+    expect(job.source).toBe('ui')
+    const row = page.getByTestId('cron-jobs').getByRole('row').filter({ hasText: 'e2e-cleanup' })
+    await expect(row).toBeVisible()
+    // Without agents the service has no live deployment, so the job does not run (any reason is fine).
+    await expect(row).toContainText(/Hourly at :00/)
+
+    const patched = await page.request.patch(`${base}/cron/jobs/${job.id}`, { headers, data: { schedule: '0 3 * * *' } })
+    expect(patched.status(), await patched.text()).toBe(200)
+    await page.reload()
+    await expect(row).toContainText('Daily at 03:00 UTC')
+    const runs = await page.request.get(`${base}/cron/jobs/${job.id}/runs`)
+    expect(runs.status()).toBe(200)
+    expect(Array.isArray((await runs.json()).items)).toBe(true)
+
+    await row.getByRole('button', { name: 'Actions e2e-cleanup' }).click()
+    await page.getByRole('menuitem', { name: 'Delete job' }).click()
+    const deleted = page.waitForResponse((r) => r.url().endsWith(`/cron/jobs/${job.id}`) && r.request().method() === 'DELETE')
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click()
+    expect((await deleted).status()).toBe(204)
+    await expect(row).toHaveCount(0)
+  } finally {
+    if (!wasOn) await page.request.put(`${base}/capabilities/cron`, { headers, data: { enabled: false } })
   }
 })
 

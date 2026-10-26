@@ -58,6 +58,7 @@ type Store struct {
 	cfg         configTables                     // project config (config.go)
 	removals    map[string]core.Removal          // durable cleanup queue (teardown.go), created on first use
 	caps        capTables                        // project capabilities and Valkey (capabilities.go)
+	cron        cronTables                       // cron (cron.go)
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.

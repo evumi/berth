@@ -21,6 +21,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
+	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
@@ -181,7 +182,7 @@ func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 	}
 	h := &harness{t: t, db: db, dbPath: path, deploys: &fakeDeploys{}, logs: &fakeLogs{}, stopper: &fakeStopper{}, routes: &fakeRoutes{}, rec: &recorder{}, box: box}
 	d := Deps{Store: db, Secrets: box, Deploys: h.deploys, Logs: h.logs, Stopper: h.stopper, Routes: h.routes, Certs: h.routes,
-		BaseDomain: "berth.test", Capabilities: &capabilities.Manager{Store: db, Box: box}}
+		BaseDomain: "berth.test", Capabilities: &capabilities.Manager{Store: db, Box: box}, Cron: &cron.Manager{Store: db, Box: box}}
 	for _, o := range opts {
 		o(&d)
 	}

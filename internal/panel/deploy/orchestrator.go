@@ -159,21 +159,22 @@ type Orchestrator struct {
 
 	kick chan struct{}
 
-	mu       sync.Mutex
-	runCtx   context.Context
-	active   map[string]*activeRun    // service|env -> the running deployment
-	held     map[string]int           // "svc|env", "svc|" or "|env": a stop is in progress, no run starts
-	bcast    chan struct{}            // closed and replaced on every Kick
-	inflight map[string]bool          // instance ids being created or drained
-	cleanup  map[string][]cleanupItem // node -> queued removals (cleanup.go), mirrored in the store
-	flushing map[string]bool          // nodes whose queue is being run
-	waiting  map[string]bool          // deployments told they wait for a node
-	offline  map[string]*time.Timer   // node -> pending failover (P1)
-	parked   int                      // active runs waiting for route confirmations (no worker slot)
-	kept     map[string]keptInst      // old instance id -> kept running until routes are confirmed
-	runs     map[string]*run          // deployment id -> run in progress (address updates)
-	wg       sync.WaitGroup           // deployment workers
-	bg       sync.WaitGroup           // drains
+	mu         sync.Mutex
+	runCtx     context.Context
+	active     map[string]*activeRun    // service|env -> the running deployment
+	held       map[string]int           // "svc|env", "svc|" or "|env": a stop is in progress, no run starts
+	bcast      chan struct{}            // closed and replaced on every Kick
+	inflight   map[string]bool          // instance ids being created or drained
+	cleanup    map[string][]cleanupItem // node -> queued removals (cleanup.go), mirrored in the store
+	flushing   map[string]bool          // nodes whose queue is being run
+	waiting    map[string]bool          // deployments told they wait for a node
+	offline    map[string]*time.Timer   // node -> pending failover (P1)
+	parked     int                      // active runs waiting for route confirmations (no worker slot)
+	kept       map[string]keptInst      // old instance id -> kept running until routes are confirmed
+	runs       map[string]*run          // deployment id -> run in progress (address updates)
+	predeploys sync.Map                 // run id -> true while a predeploy job runs (jobs.go)
+	wg         sync.WaitGroup           // deployment workers
+	bg         sync.WaitGroup           // drains
 }
 
 var (

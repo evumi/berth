@@ -3,6 +3,9 @@ import type {
   AuditEntry,
   BerthNode,
   CapabilityName,
+  CronJob,
+  CronJobInput,
+  CronRun,
   KvInput,
   KvItem,
   KvValue,
@@ -319,6 +322,26 @@ export const api = {
     request<unknown>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'PUT', body }),
   kvDelete: (org: string, project: string, env: string, key: string) =>
     request<void>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'DELETE' }),
+  // Cron (docs/API.md "Cron").
+  cronJobs: (org: string, project: string, env?: string) =>
+    list<CronJob>(`${o(org)}/projects/${id(project)}/cron/jobs`, { environment: env }),
+  createCronJob: (org: string, project: string, body: CronJobInput) =>
+    request<CronJob>(`${o(org)}/projects/${id(project)}/cron/jobs`, { method: 'POST', body }),
+  updateCronJob: (org: string, project: string, job: string, body: Partial<Omit<CronJobInput, 'service_id'>>) =>
+    request<CronJob>(`${o(org)}/projects/${id(project)}/cron/jobs/${id(job)}`, { method: 'PATCH', body }),
+  deleteCronJob: (org: string, project: string, job: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/cron/jobs/${id(job)}`, { method: 'DELETE' }),
+  runCronJob: (org: string, project: string, job: string, env?: string) =>
+    request<CronRun>(`${o(org)}/projects/${id(project)}/cron/jobs/${id(job)}/run`, { method: 'POST', body: env ? { environment_id: env } : {} }),
+  cronRuns: (org: string, project: string, job: string, env?: string, limit = 20) =>
+    list<CronRun>(`${o(org)}/projects/${id(project)}/cron/jobs/${id(job)}/runs`, { environment: env, limit }),
+  cronRun: (org: string, project: string, run: string) => request<CronRun>(`${o(org)}/projects/${id(project)}/cron/runs/${id(run)}`),
+  cronRunLog: (org: string, project: string, run: string) =>
+    request<string>(`${o(org)}/projects/${id(project)}/cron/runs/${id(run)}/log`, { text: true }),
+  cancelCronRun: (org: string, project: string, run: string) =>
+    request<CronRun>(`${o(org)}/projects/${id(project)}/cron/runs/${id(run)}/cancel`, { method: 'POST' }),
+  cronSchedule: (org: string, project: string, expr: string, count = 5) =>
+    request<{ expr: string; next: string[] }>(`${o(org)}/projects/${id(project)}/cron/schedule`, { query: { expr, count } }),
   environments: (org: string, project: string) =>
     list<Environment>(`${o(org)}/projects/${id(project)}/environments`),
   /** `head_sha` pins the commit the member reviewed; a newer push answers 409. */

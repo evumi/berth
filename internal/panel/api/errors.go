@@ -7,6 +7,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
+	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 )
 
@@ -72,11 +73,14 @@ func mapError(err error) *Error {
 	}
 	var mbe *http.MaxBytesError
 	var ce *capabilities.Error
+	var cre *cron.Error
 	var pin *paneldomain.InputError
 	var pst *paneldomain.ErrState
 	switch {
 	case errors.As(err, &ce):
 		return &Error{Status: ce.Status, Code: ce.Code, Message: ce.Message}
+	case errors.As(err, &cre):
+		return &Error{Status: cre.Status, Code: cre.Code, Message: cre.Message, Field: cre.Field}
 	case errors.As(err, &pin):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: pin.Message, Field: pin.Field}
 	case errors.As(err, &pst):

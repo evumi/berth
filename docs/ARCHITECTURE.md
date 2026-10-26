@@ -347,6 +347,11 @@ reuse; there is no VACUUM.
   entry refuses the whole message (its `kv` entries included, §20).
   `ValkeyExec` (§20) answers `ValkeyResult` with one reply per command; `ok=false` when the
   container is not a platform Valkey or does not answer.
+  `RunJob` (§21) answers `RunJobResult` (exit code, timed out, cancelled, OOM) after streaming
+  `LogChunk{kind: JOB}` with `eof`; `ok=false` only when the job could not run. `CancelJob` is
+  answered at once like `StopStream` and never cached. `InvokeHTTP` (§21) answers
+  `InvokeHTTPResult` for any HTTP status; `ok=false` only for a refused request (not a backend
+  address of a running instance on the node, method, path, size).
   `UpdateAgent` (§19) answers `ok` once the new binary is in place, then the agent restarts;
   agents older than it answer "unknown command". The panel supports agents one version older:
   the protocol only grows additively.
@@ -406,8 +411,9 @@ reuse; there is no VACUUM.
   previews `PREVIEW_URL`, `PR_NUMBER`. System variables are not secrets and are not redacted.
   Platform variables `BERTH_CONFIG_URL` (not secret) and `BERTH_CONFIG_TOKEN` (secret, redacted)
   are added by the config wrapper (§18), `BERTH_KV_URL` (secret, redacted) and
-  `BERTH_KV_PREFIX` (not secret) by the capabilities wrapper when kv is on (§20); users cannot
-  set `BERTH_*` keys.
+  `BERTH_KV_PREFIX` (not secret) by the capabilities wrapper when kv is on (§20),
+  `BERTH_SIGNING_SECRET` and `CRON_SECRET` (secret, redacted) by the cron wrapper when cron is
+  on (§21); users cannot set `BERTH_*` keys.
 - The agent also redacts every non-system env value of a container; it records which env keys to
   redact in the agent-owned label `berth.redact-env` so this survives agent restarts. Values
   shorter than 4 characters are not redacted (too many false positives).
@@ -1710,3 +1716,107 @@ in `internal/agent/eastwest/iptables.go`. API contract in API.md "Project capabi
   provisioning, the production app writes and reads through the proxy, the preview's NOPERM on
   production's keys and on dangerous commands, `/v1/kv`, the KV API, OOM at maxmemory, confirm,
   disable and project delete removing the container, the volume and the users).
+
+## 21. Cron
+
+Scheduled jobs per project (docs/PLATFORM-SERVICES.md §2), behind the `cron` capability (§20; it
+needs no Valkey). Packages: `internal/cronexpr` (5-field parser, `Next`/`Prev`, UTC),
+`internal/berthjson` (berth.json / vercel.json, shared by agent and panel),
+`internal/panel/cron` (definitions, scheduler, runs, platform secrets, the RunContainer/RunJob
+wrapper), `internal/panel/deploy/jobs.go` (predeploy, the job container template, job
+removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/agent/docker/job.go`
+(RunJob, CancelJob, job removal), `internal/agent/invoke.go` (InvokeHTTP),
+`internal/agent/build/berthjson.go` (reading the files after the clone). API contract in API.md
+"Cron".
+
+- **Store** (migration 0022, org-scoped, every method in the cross-tenant test): `cron_jobs`
+  (definition; `environment_id` NULL for UI jobs, the declaring environment for file jobs; unique
+  per (service, environment, name)), `cron_runs` (+ `cron_run_logs`, the last 256 KB of output),
+  `cron_cursors` (the last schedule slot handled per (job, environment)),
+  `deployment_job_configs` (the parsed berth.json/vercel.json of a deployment),
+  `env_platform_secrets` (`BERTH_SIGNING_SECRET`, `CRON_SECRET`, sealed with the org DEK,
+  purpose `platform-secret`, id `<env>/<name>`). Jobs cascade with their service, runs with
+  their job and environment. Retention per (job, environment): the newest 50 runs (unfinished
+  ones always), logs for the newest 20 finished within 7 days (`logs_pruned`), pruned on every
+  new run and hourly. It lives in `berth.db` (not a separate `jobs.db`): a run writes a handful
+  of rows, far below the write rate the deployment log already has. The cleanup queue (§17)
+  gains the kind `job` (its `instance_id` is the run id).
+- **Definitions follow deployments.** A build's agent reads `berth.json`, else `vercel.json`,
+  from the build directory (subdir, else repository root; regular files of at most 64 KB, no
+  symlinks), validates it (an invalid file fails the build) and returns the raw bytes in
+  `BuildResult` (`files_checked` tells a new agent without files from an older agent). The panel
+  parses them again and stores the config with the deployment; a rollback, or a failover that
+  reuses the live image, copies the config of the deployment it restores. When a deployment
+  goes **live** (`deploy.Hooks.Finished`), `SyncFileCronJobs` makes the file jobs of (service,
+  environment) equal to the declared crons (same name keeps the id, runs and cursor; a changed
+  schedule resets the cursor). A deployment that declared nothing (image sources, older agents)
+  leaves them. UI jobs are independent of deployments. File jobs are read-only in the API (409
+  `read_only`).
+- **Scheduler** (`cron.Manager.Run`, one goroutine): each new minute it evaluates every
+  (job, environment) pair of every project with jobs. Pairs: UI jobs apply to production and,
+  with `previews`, to each preview; file jobs to their environment (a preview's only with
+  `previews`). For a pair, the cursor (or the job's last change, at most the previous minute)
+  gives `next = Next(cursor)`; when `next <= slot` the slot is due: a pair that cannot run
+  (`paused_reason`: capability off, job disabled, no live deployment, sleeping or pending
+  preview, a stateful service with volumes for command jobs, no port for HTTP jobs) only moves
+  its cursor; otherwise a run is created (`queued`), or `skipped` when an earlier run of the
+  pair is still queued or running, and the cursor moves to the slot in the same transaction.
+  Slots missed while the panel was down yield one run (`trigger: catchup`, `scheduled_at` the
+  latest missed slot). Because paused pairs keep their cursor current, turning cron back on or
+  waking a preview never catches up. A schedule change or re-enabling a job forgets its cursors.
+- **Dispatch**: queued runs, oldest first, at most 3 running per project (`MaxConcurrent`), on
+  every new run, at a run's end and every 5 s. **Restart**: runs still `running` from an
+  earlier panel process are failed ("the panel restarted ...") and their containers queued for
+  removal; queued runs stay queued.
+- **Command runs** (`deploy.Orchestrator.JobContainer`): the container is built exactly like an
+  instance of the service's live deployment in that environment (image, `secrets.Resolve`
+  variables plus system variables, resources, `runsc` when the node has it, the environment
+  network, the registry credential only for an image this service built) with no instance id,
+  port, aliases, volumes or external ports, on the node of a healthy instance of that
+  deployment (it has the image, the network and the east-west proxies). The RunJob passes
+  through the same agent wrappers as RunContainer (config URL and token, KV URL, the cron
+  secrets, east-west sync before start). The agent names the container `berth-job-<run>`,
+  labels it `berth.job=<run>` (never `berth.instance`: it is not an instance, not routed, not
+  reconciled as one), restart policy no, streams its output as `LogChunk{kind: JOB}` redacted
+  like StreamLogs plus the request's values (rule 5), capped at the first 5000 lines / 1 MB
+  plus the last 200 lines, kills it after the timeout (SIGTERM, SIGKILL after 10 s) and removes
+  it. The panel redacts the lines again before storing them. A stateful service with volumes
+  never runs command jobs (the single-copy invariant of §3): the API refuses them (422) and the
+  scheduler pauses them.
+- **HTTP runs**: a healthy routed instance of the live deployment; the panel sends `InvokeHTTP`
+  to that instance's node with its backend address. The agent refuses any address that is not
+  the published backend binding of a running managed container on that node (re-read from
+  Docker on every call), so the command cannot reach other hosts; GET/POST only, no redirects,
+  no proxy, body of at most 1 MiB, timeout of at most 15 min, the first 4 KB of the answer
+  redacted (credential headers and the container's secrets). Signature `Berth-Signature:
+  t=<unix>,v1=<hex HMAC-SHA256(BERTH_SIGNING_SECRET, "<t>.<body>")>`; a POST carries the
+  Cloudflare Cron Trigger body `{cron, scheduledTime, name}`; vercel.json jobs GET with
+  `Authorization: Bearer <CRON_SECRET>` (the service's own `CRON_SECRET` variable when set). 2xx
+  is success; nothing is retried.
+- **Platform variables**: while cron is on, `cron.AgentsWrapper` adds `BERTH_SIGNING_SECRET` and
+  `CRON_SECRET` (unless the service sets its own) to every container of the project's user
+  services (RunContainer and RunJob), redacted. Created per environment on first use.
+- **Predeploy** (`berth.json` `predeploy`, argv): after the image is resolved and the
+  deployment is `starting`, before any new instance starts, the orchestrator places one node
+  (like an instance), prepares it (network, pull) and runs the command as a RunJob of the new
+  image (run id `pre_...`, timeout 30 min); its output goes into the deployment log prefixed
+  `[predeploy] `. A non-zero exit, a timeout or a refused job fails the deployment and the old
+  version keeps serving untouched. Stateful services with volumes cannot have one.
+- **Teardown and leftovers**: a cancel (API, a deleted service via `Hooks.ServiceDeleting`, a
+  closed or sleeping preview noticed by the run's 15 s watch) sends `CancelJob`; the RunJob
+  answers `cancelled`. When the panel stops waiting (timeout, node gone) it queues
+  `RemoveContainer{job_run_id}` in the durable cleanup queue. Every Hello lists the node's job
+  containers (`Hello.jobs`); the panel removes each whose run it is not running and that is not
+  an in-progress predeploy (an agent or panel restart lost it). A job container on a deleted
+  environment's network keeps the network until it is gone (the network removal retries).
+- **Proven by**: `internal/cronexpr`, `internal/berthjson`,
+  `internal/panel/store/sqlite/cron_test.go` (CRUD, sync, pruning, log cap, CAS, cascades,
+  cross-tenant cases), `internal/panel/cron/cron_test.go` (fires once per slot, skip while
+  running, one catch-up, no catch-up after a pause, redacted logs, exit codes, cancel,
+  concurrency, signed HTTP and the CF body, vercel.json auth, stateful refusal, validation and
+  quota, file jobs follow live deployments, Hello cleanup, restart recovery, secret
+  injection), `internal/panel/deploy/jobs_test.go` (predeploy failure keeps the old version,
+  redacted predeploy log, invalid berth.json fails the build, rollback restores the jobs, job
+  container template, queued job removal), `internal/panel/api/cron_test.go`, the agent's
+  `jobs_test.go`, `docker/job_test.go` and `build/berthjson_test.go`, the `//go:build docker`
+  `internal/agent/jobs_docker_test.go`, and the dind run of the whole flow.

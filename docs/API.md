@@ -997,9 +997,10 @@ Every service container gets two platform variables (write-only, never shown by 
 Opt-in platform capabilities per project (ARCHITECTURE "Project capabilities and Valkey"), all
 off by default: `cron`, `kv`, `queues`, `alarms`. `kv`, `queues` and `alarms` share one
 platform-managed Valkey per project, created when the first of them is turned on and deleted
-(with its data) when the last is turned off. This release implements `kv`; `cron`, `queues` and
-`alarms` can be switched (and `queues`/`alarms` start the Valkey) but do nothing else yet
-(docs/PLATFORM-SERVICES.md, phases).
+(with its data) when the last is turned off. `kv` and `cron` (see "Cron") are implemented;
+`queues` and `alarms` can be switched (and start the Valkey) but do nothing else yet
+(docs/PLATFORM-SERVICES.md, phases). Turning `cron` off keeps the job definitions and stops
+scheduling them.
 
 | Method | Path | Body / notes |
 |---|---|---|
@@ -1058,3 +1059,94 @@ $BERTH_CONFIG_TOKEN`; errors as `/v1/config` plus 404 `capability_disabled` (kv 
 `unavailable` (Valkey not running yet), 409 `wrong_type`, 502 when Valkey does not answer. Same
 200 requests/s per environment limit as `/v1/config` (one bucket for both). Only on the agent: the
 panel has no `/v1/kv` fallback.
+
+## Cron
+
+Scheduled jobs of a project (docs/PLATFORM-SERVICES.md §2, ARCHITECTURE "Cron"). Need the
+project's `cron` capability: while it is off the jobs stay listed (definitions are kept) but
+nothing is scheduled, and every write below answers 404 `capability_disabled`. A job belongs to
+one service of the project and runs in production; it also runs in previews when it says
+`previews: true`. Schedules are 5-field cron expressions in **UTC** (`*/15 * * * *`, ranges,
+lists, steps, `JAN`-`DEC`, `SUN`-`SAT`) or `@hourly`, `@daily`, `@weekly`, `@monthly`,
+`@yearly`; the smallest interval is one minute.
+
+Targets:
+
+- `command`: a one-off container from the service's **current live image** in that
+  environment, with the service's variables, resources, runtime and network, no port and no
+  domain. `command` is an argv array (never a shell string). Timeout 1 s-24 h (default 1 h);
+  the exit code is recorded, 0 is success; the output is stored redacted like deployment logs.
+  A stateful service with volumes cannot run command jobs (two processes would write the same
+  volume): 422 `invalid` (field `target.kind`), use an HTTP target instead.
+- `http`: `POST` (or `GET`) of `path` on a healthy instance of the service, sent by the node
+  agent to the instance's backend address (the service needs a port; it needs no domain).
+  Timeout 1 s-15 min (default 30 s); 2xx is success, anything else (or no answer) is a failed
+  run; cron runs are not retried (like Cloudflare Cron Triggers). A `POST` carries a JSON body
+  in the shape of a Cloudflare Cron Trigger, `{"cron": "<schedule>", "scheduledTime": <unix
+  ms of the slot>, "name": "<job name>"}` with `Content-Type: application/json`, so the SDK's
+  `createHandler({ scheduled(controller, env) {...} })` gets `controller.cron` and
+  `controller.scheduledTime`; a `GET` has no body. Headers: `Berth-Signature:
+  t=<unix>,v1=<hex HMAC-SHA256(BERTH_SIGNING_SECRET, "<t>.<body>")>` (receivers reject a `t`
+  more than 5 minutes off), `Berth-Source: cron`, `Berth-Cron: <job name>`, `Berth-Message-Id:
+  <run id>`, `Berth-Attempt: 1`, `Berth-Scheduled-Time: <unix ms>`. Jobs from `vercel.json` keep
+  Vercel's semantics: `GET` without a body and `Authorization: Bearer <CRON_SECRET>`.
+
+Semantics: a run that is due while the previous run of the same job in the same environment is
+still queued or running is recorded as `skipped`. Slots missed while the panel was down run at
+most once (`trigger: catchup`) when it is back. At most 3 runs per project run at once; more
+wait as `queued`. A job runs only where the service has a live deployment (`paused_reason`
+says why one does not run).
+
+Jobs come from two places:
+
+- **`berth.json`** at the root of the build directory (the service's root directory, else the
+  repository root) of git services, read at every build and applied when the deployment goes
+  live (a rollback applies the jobs of the version it restores). Such jobs are read-only here
+  (`source: "berth.json"`, writes are 409 `read_only`). Without a `berth.json`, the `crons` of a
+  **`vercel.json`** are used (`source: "vercel.json"`, `GET` with `Authorization: Bearer
+  $CRON_SECRET`). An invalid file fails the build with its parse error.
+  ```json
+  {"crons": [{"name": "cleanup", "schedule": "0 3 * * *", "command": ["node", "scripts/cleanup.js"], "timeout": "1h"},
+             {"name": "digest", "schedule": "*/15 * * * *", "path": "/api/cron/digest", "previews": true}],
+   "predeploy": ["npm", "run", "migrate"]}
+  ```
+  `predeploy` (argv) runs as a one-off job with the **new** image before any new instance
+  starts; a non-zero exit or a timeout (30 min) fails the deployment, the old version keeps
+  serving, and the command's output is in the deployment log. Stateful services with volumes
+  cannot have one (the deployment fails).
+- **The UI / this API** (`source: "ui"`), for any service.
+
+Platform variables, while cron is on (write-only, redacted from logs, set on containers
+started after it was turned on): `BERTH_SIGNING_SECRET` (per project environment) and
+`CRON_SECRET` (per project environment; a `CRON_SECRET` variable you set yourself wins and is
+the one sent).
+
+A **job** is `{id, project_id, service_id, service_name, name, schedule, target, timeout_seconds,
+previews, enabled, source, environment_id, next_run_at, paused_reason, last_run, created_at,
+updated_at}`: `target` is `{kind: "command", command: [...]}` or `{kind: "http", method, path}`;
+`environment_id` is `""` for UI jobs (they apply to production and, with `previews`, to every
+preview) and the environment whose deployment declared it for file jobs; `next_run_at` is the
+next scheduled time in the listed environment (absent when it does not run there);
+`paused_reason` is `""` (scheduled) or `capability_disabled`, `disabled` (`enabled: false`),
+`no_deployment` (no live deployment of the service in that environment), `stateful_volumes`,
+`no_port` (HTTP target, service without a port); `last_run` is the newest run there or null.
+
+A **run** is `{id, job_id, job_name, service_id, environment_id, trigger, status, scheduled_at,
+started_at, finished_at, duration_ms, exit_code, http_status, error, node_id, triggered_by,
+logs_pruned}`: `trigger` `schedule`, `catchup` or `manual`; `status` `queued`, `running`,
+`succeeded`, `failed`, `timed_out`, `cancelled` or `skipped`; `exit_code` (command) and
+`http_status` (http) are null until known; `error` is a human readable reason (no secrets);
+`triggered_by` the user id of a manual run.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/cron/jobs?environment=` | viewer: `{items: [job], next: ""}`, the jobs that apply to the environment (default production): in production every UI job and production's file jobs; in a preview the UI jobs with `previews` and the preview's own file jobs with `previews`. Sorted by service name, then name |
+| POST | `/orgs/{org}/projects/{project}/cron/jobs` | member: `{service_id, name, schedule, target, timeout_seconds?, previews?, enabled?}` → 201 job. Names are unique per service among UI jobs (409 `conflict`); 1-63 of `A-Za-z0-9_.-`. 422 `invalid` with `field` for a bad schedule, argv or path. At most 20 jobs per project (UI jobs plus production's file jobs): 429 `quota_exceeded`. Audited `cron.job_create` |
+| PATCH | `/orgs/{org}/projects/{project}/cron/jobs/{job}` | member: any of `{name, schedule, target, timeout_seconds, previews, enabled}` → job. File jobs: 409 `read_only`. Audited `cron.job_update` (changed field names) |
+| DELETE | `/orgs/{org}/projects/{project}/cron/jobs/{job}` | member: 204, with its runs and logs (a running run is cancelled). File jobs: 409 `read_only`. Audited `cron.job_delete` |
+| POST | `/orgs/{org}/projects/{project}/cron/jobs/{job}/run` | member: `{environment_id?}` (default: production, or the file job's environment) → 202 run (`trigger: manual`, `queued`). 409 `conflict` while a run of the job is queued or running there; 409 `conflict` with the reason when the job cannot run there (`paused_reason` other than `disabled`). Audited `cron.run` |
+| GET | `/orgs/{org}/projects/{project}/cron/jobs/{job}/runs?environment=&limit=` | viewer: `{items: [run], next: ""}`, newest first, `limit` 1-50 (default 20). The newest 50 runs per job and environment are kept |
+| GET | `/orgs/{org}/projects/{project}/cron/runs/{run}` | viewer: run |
+| GET | `/orgs/{org}/projects/{project}/cron/runs/{run}/log` | viewer: text/plain, the run's output (last 256 KB, redacted), empty once pruned (`logs_pruned`: logs are kept for the newest 20 runs per job and environment within 7 days). Clients poll it while the run is `queued` or `running` |
+| POST | `/orgs/{org}/projects/{project}/cron/runs/{run}/cancel` | member: → run. A queued run is `cancelled` at once; a running one is stopped (SIGTERM, then SIGKILL after 10 s) and becomes `cancelled` shortly after. 409 when it already finished. Audited `cron.run_cancel` |
+| GET | `/orgs/{org}/projects/{project}/cron/schedule?expr=&count=` | viewer: `{expr, next: [time]}`: the next `count` (1-10, default 5) times of a schedule, or 422 `invalid` (field `expr`) with the parse error |

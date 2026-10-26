@@ -949,3 +949,64 @@ export interface KvInput {
   /** 0: no expiry. */
   ttl_seconds: number
 }
+
+// ---------- Cron (docs/API.md "Cron") ----------
+
+export type CronTargetKind = 'command' | 'http'
+export type CronHttpMethod = 'POST' | 'GET'
+export type CronTarget = { kind: 'command'; command: string[] } | { kind: 'http'; method: CronHttpMethod; path: string }
+export type CronSource = 'ui' | 'berth.json' | 'vercel.json'
+export type CronPausedReason = '' | 'capability_disabled' | 'disabled' | 'no_deployment' | 'stateful_volumes' | 'no_port'
+export type CronRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'skipped'
+export type CronTrigger = 'schedule' | 'catchup' | 'manual'
+
+export interface CronRun {
+  id: string
+  job_id: string
+  job_name: string
+  service_id: string
+  environment_id: string
+  trigger: CronTrigger
+  status: CronRunStatus
+  scheduled_at?: string
+  started_at?: string
+  finished_at?: string
+  duration_ms?: number | null
+  exit_code?: number | null
+  http_status?: number | null
+  error?: string
+  node_id?: string
+  triggered_by?: string
+  logs_pruned?: boolean
+}
+
+export interface CronJob {
+  id: string
+  project_id: string
+  service_id: string
+  service_name: string
+  name: string
+  schedule: string
+  target: CronTarget
+  timeout_seconds: number
+  previews: boolean
+  enabled: boolean
+  source: CronSource
+  /** '' for UI jobs; the declaring environment for file jobs. */
+  environment_id: string
+  next_run_at?: string
+  paused_reason: CronPausedReason
+  last_run?: CronRun | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CronJobInput {
+  service_id: string
+  name: string
+  schedule: string
+  target: CronTarget
+  timeout_seconds?: number
+  previews?: boolean
+  enabled?: boolean
+}

@@ -141,6 +141,15 @@ func (m *meshRuntime) RemoveContainer(ctx context.Context, id string) error {
 func (m *meshRuntime) RemoveInstance(ctx context.Context, instanceID string) error {
 	return m.rt().RemoveInstance(ctx, instanceID)
 }
+func (m *meshRuntime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan struct{}, emit func(docker.LogLine)) (*agentpb.RunJobResult, error) {
+	return m.rt().RunJob(ctx, req, cancel, emit)
+}
+func (m *meshRuntime) RemoveJob(ctx context.Context, runID string) error {
+	return m.rt().RemoveJob(ctx, runID)
+}
+func (m *meshRuntime) ListJobs(ctx context.Context) ([]*agentpb.RunningJob, error) {
+	return m.rt().ListJobs(ctx)
+}
 func (m *meshRuntime) RemoveVolumes(ctx context.Context, req *agentpb.RemoveVolumes) ([]string, error) {
 	return m.rt().RemoveVolumes(ctx, req)
 }
@@ -154,6 +163,8 @@ var (
 	_ DataRemover     = (*meshRuntime)(nil)
 	_ InstanceRemover = (*docker.Runtime)(nil)
 	_ DataRemover     = (*docker.Runtime)(nil)
+	_ JobRunner       = (*meshRuntime)(nil)
+	_ JobRunner       = (*docker.Runtime)(nil)
 )
 
 func (m *meshRuntime) PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {

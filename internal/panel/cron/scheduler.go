@@ -1,0 +1,321 @@
+package cron
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/cronexpr"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Run recovers runs a previous panel left behind, then schedules and dispatches until ctx ends.
+func (m *Manager) Run(ctx context.Context) error {
+	m.init()
+	m.mu.Lock()
+	m.runCtx = ctx
+	m.mu.Unlock()
+	m.Recover(ctx)
+	m.Evaluate(ctx, m.now())
+	m.Dispatch(ctx)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	lastMinute := m.now().Truncate(time.Minute)
+	lastDispatch, lastPrune := m.now(), time.Time{}
+	for {
+		select {
+		case <-ctx.Done():
+			m.cancelAll()
+			m.wg.Wait()
+			return nil
+		case <-m.kickCh:
+			m.Dispatch(ctx)
+		case <-tick.C:
+			now := m.now()
+			if min := now.Truncate(time.Minute); min.After(lastMinute) {
+				lastMinute = min
+				m.Evaluate(ctx, now)
+				m.Dispatch(ctx)
+				lastDispatch = now
+			} else if now.Sub(lastDispatch) >= dispatchEvery {
+				m.Dispatch(ctx)
+				lastDispatch = now
+			}
+			if now.Sub(lastPrune) >= pruneEvery {
+				lastPrune = now
+				m.prune(ctx, now)
+			}
+		}
+	}
+}
+
+// Recover fails the runs a previous panel process was running (it cannot reattach to them) and
+// queues the removal of their containers; queued runs stay queued.
+func (m *Manager) Recover(ctx context.Context) {
+	m.init()
+	runs, err := m.Store.System().UnfinishedCronRuns(ctx)
+	if err != nil {
+		m.log().Warn("cron recovery", "err", err)
+		return
+	}
+	for _, r := range runs {
+		if r.Status != store.RunRunning || m.Active(r.ID) {
+			continue
+		}
+		r.Status, r.FinishedAt, r.Error = store.RunFailed, m.now(), "the panel restarted while this run was in progress"
+		if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning); err != nil {
+			m.log().Warn("cron recovery", "run", r.ID, "err", err)
+			continue
+		}
+		if r.NodeID != "" && m.Orch != nil {
+			m.Orch.QueueJobRemoval(r.NodeID, r.OrgID, r.ID)
+		}
+	}
+}
+
+func (m *Manager) prune(ctx context.Context, now time.Time) {
+	projects, err := m.Store.System().CronProjects(ctx)
+	if err != nil {
+		return
+	}
+	for _, p := range projects {
+		if _, err := m.Store.Org(p[0]).PruneCronRunLogs(ctx, p[1], now); err != nil {
+			m.log().Warn("cron log retention", "project", p[1], "err", err)
+		}
+	}
+}
+
+// projectState is what one evaluation of a project needs, loaded once.
+type projectState struct {
+	os       store.OrgStore
+	enabled  bool
+	envs     []core.Environment
+	services map[string]*core.Service
+	live     map[string]bool // service|env -> has a live deployment
+}
+
+func (m *Manager) loadProject(ctx context.Context, orgID, projectID string) (*projectState, []store.CronJob, error) {
+	os := m.Store.Org(orgID)
+	caps, err := os.ProjectCapabilities(ctx, projectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	jobs, err := os.CronJobs(ctx, projectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	envs, err := os.Environments(ctx, projectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	svcs, err := os.Services(ctx, projectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	st := &projectState{os: os, enabled: slices.Contains(caps, core.CapabilityCron), envs: envs,
+		services: map[string]*core.Service{}, live: map[string]bool{}}
+	for i := range svcs {
+		s := svcs[i]
+		s.Defaults()
+		st.services[s.ID] = &s
+	}
+	return st, jobs, nil
+}
+
+func (st *projectState) hasLive(ctx context.Context, svcID, envID string) bool {
+	k := svcID + "|" + envID
+	if v, ok := st.live[k]; ok {
+		return v
+	}
+	d, err := st.os.LiveDeployment(ctx, svcID, envID)
+	v := err == nil && d.Image != ""
+	st.live[k] = v
+	return v
+}
+
+// envsOf are the environments a job applies to: production and (with previews) every preview
+// for UI jobs; its own environment for file jobs (a preview's only with previews).
+func (st *projectState) envsOf(j *store.CronJob) []core.Environment {
+	var out []core.Environment
+	for _, e := range st.envs {
+		if e.Status == core.EnvDeleted {
+			continue
+		}
+		if j.EnvironmentID != "" && e.ID != j.EnvironmentID {
+			continue
+		}
+		if e.Kind == core.EnvPreview && !j.Previews {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// paused is why the job does not run in env now ("" when it does).
+func (st *projectState) paused(ctx context.Context, j *store.CronJob, env *core.Environment) string {
+	svc := st.services[j.ServiceID]
+	switch {
+	case !st.enabled:
+		return PausedCapability
+	case !j.Enabled:
+		return PausedDisabled
+	case svc == nil || svc.Deleting:
+		return PausedNoDeploy
+	case j.Kind == "command" && svc.Stateful && len(svc.Volumes) > 0:
+		return PausedStateful
+	case j.Kind == "http" && svc.Port <= 0:
+		return PausedNoPort
+	case env.Status == core.EnvSleeping || env.Status == core.EnvPending:
+		return PausedNoDeploy
+	case !st.hasLive(ctx, j.ServiceID, env.ID):
+		return PausedNoDeploy
+	}
+	return ""
+}
+
+// Evaluate fires every job slot due at now (the minute it is in), once.
+func (m *Manager) Evaluate(ctx context.Context, now time.Time) {
+	m.init()
+	projects, err := m.Store.System().CronProjects(ctx)
+	if err != nil {
+		m.log().Warn("cron schedule", "err", err)
+		return
+	}
+	for _, p := range projects {
+		if err := m.evaluateProject(ctx, p[0], p[1], now); err != nil && !errors.Is(err, core.ErrNotFound) {
+			m.log().Warn("cron schedule", "project", p[1], "err", err)
+		}
+	}
+}
+
+func (m *Manager) evaluateProject(ctx context.Context, orgID, projectID string, now time.Time) error {
+	st, jobs, err := m.loadProject(ctx, orgID, projectID)
+	if err != nil {
+		return err
+	}
+	slot := now.UTC().Truncate(time.Minute)
+	fired := false
+	for i := range jobs {
+		j := &jobs[i]
+		sched, err := cronexpr.Parse(j.Schedule)
+		if err != nil {
+			continue // stored definitions are validated; nothing to run
+		}
+		for _, env := range st.envsOf(j) {
+			ok, err := m.evaluatePair(ctx, st, j, &env, sched, slot)
+			if err != nil {
+				m.log().Warn("cron schedule", "job", j.ID, "environment", env.ID, "err", err)
+			}
+			fired = fired || ok
+		}
+	}
+	if fired {
+		m.Kick()
+	}
+	return nil
+}
+
+// evaluatePair handles one job in one environment. The cursor is the last slot handled; a job
+// without one starts from its last change (at most the previous minute), so a new job's first
+// slot is not missed and nothing old is caught up. Paused pairs move their cursor at each due
+// slot without running, so only panel downtime leads to a catch-up.
+func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.CronJob, env *core.Environment, sched cronexpr.Schedule, slot time.Time) (bool, error) {
+	cur, err := st.os.CronCursor(ctx, j.ID, env.ID)
+	if err != nil {
+		return false, err
+	}
+	if cur.IsZero() {
+		cur = j.UpdatedAt.UTC().Truncate(time.Minute)
+		if prev := slot.Add(-time.Minute); cur.Before(prev) {
+			cur = prev
+		}
+	}
+	next := sched.Next(cur)
+	if next.IsZero() || next.After(slot) {
+		return false, nil
+	}
+	latest := sched.Prev(slot, slot.Sub(cur))
+	if latest.IsZero() {
+		latest = next
+	}
+	trigger := store.TriggerSchedule
+	if !latest.Equal(slot) {
+		trigger = store.TriggerCatchup
+	}
+	if st.paused(ctx, j, env) != "" {
+		return false, st.os.SetCronCursor(ctx, j.ID, env.ID, slot)
+	}
+	run := &store.CronRun{JobID: j.ID, EnvironmentID: env.ID, Trigger: trigger, Status: store.RunQueued, ScheduledAt: latest, CreatedAt: m.now()}
+	if prev, err := st.os.UnfinishedCronRun(ctx, j.ID, env.ID); err == nil {
+		run.Status, run.FinishedAt = store.RunSkipped, m.now()
+		run.Error = "skipped: the previous run (" + prev.ID + ") was still " + prev.Status
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return false, err
+	}
+	if err := st.os.CreateCronRun(ctx, run, slot); err != nil {
+		return false, err
+	}
+	return run.Status == store.RunQueued, nil
+}
+
+// Dispatch starts queued runs, oldest first, at most MaxConcurrent per project.
+func (m *Manager) Dispatch(ctx context.Context) {
+	m.init()
+	if ctx.Err() != nil {
+		return
+	}
+	runs, err := m.Store.System().UnfinishedCronRuns(ctx)
+	if err != nil {
+		m.log().Warn("cron dispatch", "err", err)
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	busy := map[string]int{}
+	for _, a := range m.active {
+		busy[a.project]++
+	}
+	for _, r := range runs {
+		if r.Status != store.RunQueued {
+			continue
+		}
+		if _, ok := m.active[r.ID]; ok {
+			continue
+		}
+		if busy[r.ProjectID] >= m.maxConcurrent() {
+			continue
+		}
+		busy[r.ProjectID]++
+		m.startLocked(ctx, r)
+	}
+}
+
+func (m *Manager) startLocked(ctx context.Context, r store.CronRun) {
+	rctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	a := &activeRun{org: r.OrgID, project: r.ProjectID, service: r.ServiceID, env: r.EnvironmentID, job: r.JobID,
+		cancel: cancel, cancelReq: make(chan struct{}), done: make(chan struct{})}
+	m.active[r.ID] = a
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		defer close(a.done)
+		defer cancel()
+		m.execute(rctx, ctx, a, r)
+		m.mu.Lock()
+		delete(m.active, r.ID)
+		m.mu.Unlock()
+		m.Kick() // a slot is free
+	}()
+}
+
+// cancelAll stops every run of this panel (shutdown).
+func (m *Manager) cancelAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, a := range m.active {
+		a.cancel()
+	}
+}

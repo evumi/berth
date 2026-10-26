@@ -28,6 +28,7 @@ import (
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/certs"
 	projconfig "github.com/evumi/berth/internal/panel/config"
+	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/eastwest"
@@ -40,6 +41,7 @@ import (
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
+	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 	"github.com/evumi/berth/internal/panel/updates"
 	"github.com/evumi/berth/internal/panel/webui"
@@ -426,6 +428,23 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		hooks.Finished = capMgr.DeploymentFinished
 	}
 	// ---- end project capabilities ----
+	// ---- cron (ARCHITECTURE "Cron"): jobs follow live deployments; runs are cancelled before a
+	// service's rows go ----
+	cronMgr := &cron.Manager{Store: db, Box: box, Log: log.With("component", "cron")}
+	prevFinished := hooks.Finished
+	hooks.Finished = func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus, msg string) {
+		prevFinished(orgID, d, svc, env, st, msg)
+		cronMgr.DeploymentFinished(orgID, d, svc, env, st, msg)
+	}
+	if prev := hooks.ServiceDeleting; prev != nil {
+		hooks.ServiceDeleting = func(ctx context.Context, os store.OrgStore, svc *core.Service) ([]string, error) {
+			_, _ = cronMgr.ServiceDeleting(ctx, os, svc)
+			return prev(ctx, os, svc)
+		}
+	} else {
+		hooks.ServiceDeleting = cronMgr.ServiceDeleting
+	}
+	// ---- end cron ----
 	// ---- end east-west ----
 	gitTok, err := staticGitToken(c.gh, log)
 	if err != nil {
@@ -433,7 +452,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	gitTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
 	deps := deploy.Deps{
-		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: hooks,
+		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: cron.AgentsWrapper{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: cronMgr}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: hooks,
 		GitTokens: gitTokens,
 	}
 	if mn.registry != nil {
@@ -454,6 +473,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	orch.SetStatusHook(feedback)
 	capMgr.Teardown, capMgr.Deploys = orch, orch
+	cronMgr.Agents, cronMgr.Orch = orch.Agents(), orch
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
 	// ---- self-update (update.go) ----
 	updTok, err := c.update.token()
@@ -477,6 +497,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			ew.NodeConnected(n.ID)
 			cfgSync.NodeConnected(n.ID, h.GetConfig().GetRunning())
 			orch.OnHello(ctx, n, h)
+			cronMgr.OnHello(ctx, n.ID, h)
 		},
 		OnEvent: func(node string, ev *agentpb.ContainerEvent) {
 			orch.OnEvent(node, ev)
@@ -574,6 +595,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelURL:              pu,
 		PanelDomain:           pd,
 		Capabilities:          capMgr,
+		Cron:                  cronMgr,
 	}))
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
@@ -610,6 +632,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go func() { errc <- runEastWest(ctx, ew) }()
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
+	go func() { _ = cronMgr.Run(ctx) }()
 	if certMgr != nil {
 		go func() { errc <- certMgr.Run(ctx) }()
 	}

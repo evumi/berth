@@ -289,7 +289,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 	before, _ := LoadIdentity(dir)
 
-	rt := &fakeRuntime{runDelay: 50 * time.Millisecond, events: make(chan *agentpb.ContainerEvent, 1)}
+	rt := &fakeJobs{fakeRuntime: &fakeRuntime{runDelay: 50 * time.Millisecond, events: make(chan *agentpb.ContainerEvent, 1)}}
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
@@ -310,7 +310,8 @@ func TestEndToEnd(t *testing.T) {
 	}
 	if hello.GetNodeId() != "n1" || hello.GetVersion() != "test" || hello.GetDockerVersion() != "29.0.0-fake" ||
 		!hello.GetRunsc() || !hello.GetIngress() || hello.GetBackendIp() != "127.0.0.1" || hello.GetCpuMilli() != 4000 ||
-		hello.GetMemoryMb() != 8192 || len(hello.GetContainers()) != 1 {
+		hello.GetMemoryMb() != 8192 || len(hello.GetContainers()) != 1 ||
+		len(hello.GetJobs()) != 1 || hello.GetJobs()[0].GetRunId() != "run_a" {
 		t.Fatalf("hello %+v", hello)
 	}
 	s := <-p.sessions

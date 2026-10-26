@@ -149,6 +149,9 @@ const PHONE_PAGES = [
   '/projects/prj_shop/kv',
   '/projects/prj_blog/kv',
   '/projects/prj_internal/cron',
+  '/projects/prj_shop/cron?cron=on',
+  '/projects/prj_shop/cron?cron=on&env=env_shop_pr42',
+  '/projects/prj_shop/cron',
   '/projects/prj_blog/queues',
   '/projects/prj_shop?env=env_shop_pr42&share=1',
 ]

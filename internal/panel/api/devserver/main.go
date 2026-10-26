@@ -42,6 +42,7 @@ import (
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/backups"
 	"github.com/evumi/berth/internal/panel/capabilities"
+	"github.com/evumi/berth/internal/panel/cron"
 	projconfig "github.com/evumi/berth/internal/panel/config"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/gate"
@@ -143,6 +144,8 @@ func run() error {
 		PanelURL:  pu, PanelDomain: pd,
 		// No agents: switches and the Valkey record work; a Valkey stays "provisioning".
 		Capabilities: &capabilities.Manager{Store: db, Box: box, Log: log.With("component", "capabilities")},
+		// No agents and no orchestrator: jobs are defined and listed, none runs (no deployment).
+		Cron: &cron.Manager{Store: db, Box: box, Log: log.With("component", "cron")},
 	}
 	if ghDeps != nil {
 		ghDeps(&deps)
