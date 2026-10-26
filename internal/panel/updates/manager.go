@@ -92,7 +92,7 @@ type Config struct {
 	// <data dir>/agent-binaries); upgrades install the new agents there.
 	AgentBinDir string
 	// PanelURL is the panel's public URL; agents download from <PanelURL>/downloads/.
-	PanelURL  string
+	PanelURL  func() string
 	PublicKey string // minisign key (default ReleasePublicKey)
 	Arch      string // default runtime.GOARCH
 	Log       *slog.Logger
@@ -306,6 +306,9 @@ func New(cfg Config, d Deps) *Manager {
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if cfg.PanelURL == nil {
+		cfg.PanelURL = func() string { return "" }
 	}
 	if cfg.Executable == nil {
 		cfg.Executable = selfupdate.Executable
@@ -717,7 +720,7 @@ func maps(in map[string]string) map[string]string {
 
 // manualCommand is the one line an operator runs on a node whose agent cannot update itself.
 func (m *Manager) manualCommand(arch string) string {
-	base := strings.TrimRight(m.cfg.PanelURL, "/") + "/downloads/berth-agent-linux-"
+	base := strings.TrimRight(m.cfg.PanelURL(), "/") + "/downloads/berth-agent-linux-"
 	a := `$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')`
 	if arch == "amd64" || arch == "arm64" {
 		a = arch

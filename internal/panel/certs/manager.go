@@ -43,6 +43,13 @@ type Config struct {
 	BaseDomain string
 	// ExtraHosts get certificates too (the panel hostname).
 	ExtraHosts []string
+	// ExtraHostsFunc adds names evaluated at every sync (the panel domain set from the UI,
+	// panelurl.Provider.Hosts). A name that leaves it is no longer renewed.
+	ExtraHostsFunc func() []string
+	// OnHostStatus, when set, receives the outcome for every panel name (ExtraHosts and
+	// ExtraHostsFunc) after each sync: issued, pending or failed with the CA's error and the
+	// next retry. Tenant names report through their domain rows instead.
+	OnHostStatus func(host string, st HostStatus)
 	// CloudflareToken enables DNS-01, so generated names under BaseDomain share a wildcard
 	// certificate per parent name (e.g. *.<org>.preview.<base>) instead of one cert each.
 	CloudflareToken string
@@ -101,6 +108,18 @@ type Manager struct {
 type backoffState struct {
 	fails int
 	next  time.Time
+	err   string // last error text (errText), for OnHostStatus
+}
+
+// HostStatus is the certificate state of one panel name (Config.OnHostStatus).
+type HostStatus struct {
+	// Status: issued, pending (not ordered yet, or held by the hourly cap) or failed (no valid
+	// certificate; Error and RetryAt set). A failed renewal of a still valid certificate is
+	// issued with Error and RetryAt set.
+	Status   string
+	Error    string
+	NotAfter time.Time
+	RetryAt  time.Time
 }
 
 var _ core.CertRequester = (*Manager)(nil)
@@ -201,7 +220,7 @@ func (m *Manager) plans(domains []core.Domain) []plan {
 	for i := range domains {
 		add(domains[i].Hostname, domains[i].Generated, &domains[i])
 	}
-	for _, h := range m.cfg.ExtraHosts {
+	for _, h := range m.extraHosts() {
 		add(h, false, nil)
 	}
 	out := make([]plan, 0, len(byName))
@@ -210,6 +229,30 @@ func (m *Manager) plans(domains []core.Domain) []plan {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
 	return out
+}
+
+func (m *Manager) extraHosts() []string {
+	out := append([]string(nil), m.cfg.ExtraHosts...)
+	if m.cfg.ExtraHostsFunc != nil {
+		out = append(out, m.cfg.ExtraHostsFunc()...)
+	}
+	return out
+}
+
+// report tells OnHostStatus about a panel name (plans without tenant domains).
+func (m *Manager) report(p plan, st HostStatus) {
+	if m.cfg.OnHostStatus == nil || len(p.domains) > 0 || p.dns01 {
+		return
+	}
+	m.cfg.OnHostStatus(p.name, st)
+}
+
+// retryState is the backoff of a name: its next attempt and last error.
+func (m *Manager) retryState(id string) (time.Time, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b := m.backoff[id]
+	return b.next, b.err
 }
 
 // Sync obtains missing certificates, renews due ones, updates domain cert status and re-pushes
@@ -237,6 +280,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 		valid := have && len(c.CertPEM) > 0 && now.Before(c.NotAfter)
 		if valid && now.Before(c.RenewAfter) {
 			m.setStatus(ctx, p.domains, "issued", "")
+			m.report(p, HostStatus{Status: "issued", NotAfter: c.NotAfter})
 			continue
 		}
 		due = append(due, dueOrder{plan: p, valid: valid, renewal: have && len(c.CertPEM) > 0, notAfter: c.NotAfter})
@@ -248,25 +292,44 @@ func (m *Manager) Sync(ctx context.Context) error {
 		}
 		now := m.cfg.Now()
 		if !m.mayOrder(p.id, o.org(), o.renewal, now) {
-			if o.valid {
+			next, lastErr := m.retryState(p.id)
+			switch {
+			case o.valid:
 				m.setStatus(ctx, p.domains, "issued", "")
+				m.report(p, HostStatus{Status: "issued", NotAfter: o.notAfter, Error: lastErr, RetryAt: next})
+			case lastErr != "":
+				m.report(p, HostStatus{Status: "failed", Error: lastErr, RetryAt: next})
+			default:
+				m.report(p, HostStatus{Status: "pending"})
 			}
 			continue
 		}
+		m.report(p, HostStatus{Status: "pending"})
 		err := m.obtain(ctx, p)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			next := m.failed(p.id, now)
+			msg := m.errText(err)
+			next := m.failed(p.id, now, msg)
 			m.log.Warn("certificate order failed", "name", p.name, "retry_at", next, "err", err)
 			if !o.valid {
-				m.setStatus(ctx, p.domains, "failed", m.errText(err))
+				m.setStatus(ctx, p.domains, "failed", msg)
+				m.report(p, HostStatus{Status: "failed", Error: msg, RetryAt: next})
+			} else {
+				m.report(p, HostStatus{Status: "issued", NotAfter: o.notAfter, Error: msg, RetryAt: next})
 			}
 			continue
 		}
 		m.succeeded(p.id)
 		m.setStatus(ctx, p.domains, "issued", "")
+		if cs, err := m.st.System().Certificates(ctx); err == nil {
+			for _, c := range cs {
+				if c.ID == p.id {
+					m.report(p, HostStatus{Status: "issued", NotAfter: c.NotAfter})
+				}
+			}
+		}
 		changed = true
 	}
 	if changed && m.routes != nil {
@@ -426,11 +489,12 @@ func lastHour(ts []time.Time, now time.Time) []time.Time {
 }
 
 // failed records a failure: retry after 5 min, doubling up to 24 h.
-func (m *Manager) failed(id string, now time.Time) time.Time {
+func (m *Manager) failed(id string, now time.Time, msg string) time.Time {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	b := m.backoff[id]
 	b.fails++
+	b.err = msg
 	d := 5 * time.Minute << min(b.fails-1, 10)
 	if d > 24*time.Hour {
 		d = 24 * time.Hour

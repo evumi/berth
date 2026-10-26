@@ -35,6 +35,7 @@ export const qk = {
   githubRepos: (org: string) => ['org', org, 'github', 'repos'] as const,
   nodes: ['nodes'] as const,
   updates: ['updates'] as const,
+  panelDomain: ['platform', 'panel-domain'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
   connection: (org: string, s: string, env: string) => ['org', org, 'service', s, 'connection', env] as const,
   backups: (org: string, s: string) => ['org', org, 'service', s, 'backups'] as const,
@@ -114,6 +115,19 @@ export const q = {
       refetchOnWindowFocus: true,
       refetchInterval: (query) => pollInterval(query.state.data, query.state.status === 'error' || !!query.state.error),
       refetchIntervalInBackground: true,
+    }),
+  // The certificate is ordered in the background: follow it while pending, and slowly while a
+  // failed order waits for its retry.
+  panelDomain: () =>
+    queryOptions({
+      queryKey: qk.panelDomain,
+      queryFn: api.panelDomain,
+      retry: false,
+      refetchInterval: (query) => {
+        const d = query.state.data
+        if (!d?.domain) return false
+        return d.cert.status === 'pending' ? 5_000 : d.cert.status === 'failed' ? 30_000 : false
+      },
     }),
   links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
   connection: (org: string, s: string, env: string) =>

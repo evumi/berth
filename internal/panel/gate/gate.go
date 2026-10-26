@@ -42,6 +42,9 @@ type Config struct {
 	Keys  *KeyRing
 	// PanelURL is the public panel URL (links in the toolbar, login redirects). Empty: relative.
 	PanelURL string
+	// PanelURLFunc, when set, is read instead of PanelURL every time (panelurl.Provider.URL), so
+	// a switch to the panel domain reaches the authorize redirects and the edge table at once.
+	PanelURLFunc func() string
 	// TenantScheme and TenantPort build the URL of a tenant hostname (callback, share links):
 	// https and the default port unless set (development: Traefik's websecure on :18443).
 	TenantScheme string
@@ -74,6 +77,14 @@ func New(c Config) *Gate {
 		c.Log = slog.Default()
 	}
 	return &Gate{c: c}
+}
+
+// panelURL is the panel URL now, without a trailing slash.
+func (g *Gate) panelURL() string {
+	if g.c.PanelURLFunc != nil {
+		return strings.TrimRight(g.c.PanelURLFunc(), "/")
+	}
+	return g.c.PanelURL
 }
 
 // PublicKeys are sent to edges.
@@ -124,7 +135,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	user := g.sessionUser(r)
 	if user == nil {
 		next := AuthorizePath + "?" + url.Values{"host": {host}, "rd": {rd}, "state": {state}}.Encode()
-		http.Redirect(w, r, g.c.PanelURL+"/login?"+url.Values{"next": {next}}.Encode(), http.StatusFound)
+		http.Redirect(w, r, g.panelURL()+"/login?"+url.Values{"next": {next}}.Encode(), http.StatusFound)
 		return
 	}
 	env, err := g.resolve(ctx, host, user.ID)

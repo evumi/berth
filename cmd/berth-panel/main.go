@@ -33,6 +33,8 @@ import (
 	"github.com/evumi/berth/internal/panel/eastwest"
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/paneldomain"
+	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/previews"
 	"github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/routing"
@@ -63,6 +65,7 @@ type config struct {
 	multi          multiNodeFlags // P1 multi-node (mesh, registry, installer)
 	edge           edgeFlags      // east-west + multi-ingress routing (eastwest.go)
 	gate           gateFlags      // preview protection and toolbar (gate.go)
+	panelDomain    domainFlags    // panel domain set from the UI (paneldomain.go)
 	deployLogKeep  int            // log retention (owner: orchestrator)
 	deployLogDays  int
 	update         updateFlags // self-update (update.go)
@@ -125,9 +128,9 @@ func envInt64(name string) int64 {
 
 // newGitHubApp builds the app from flags. Secrets come from files or env, never argv. The
 // install-state key is derived from the master key, so it survives restarts without a new file.
-func newGitHubApp(c config, kek []byte, panelURL string, log *slog.Logger) (*github.App, error) {
+func newGitHubApp(c config, kek []byte, panelURL func() string, log *slog.Logger) (*github.App, error) {
 	cfg := github.Config{AppID: c.gh.appID, Slug: c.gh.slug, APIURL: c.gh.apiURL, WebURL: c.gh.webURL,
-		PanelURL: panelURL, Log: log}
+		PanelURLFunc: panelURL, Log: log}
 	if c.gh.keyFile != "" {
 		k, err := github.LoadPrivateKey(c.gh.keyFile)
 		if err != nil {
@@ -168,7 +171,7 @@ func main() {
 	flag.StringVar(&c.httpAddr, "http", "127.0.0.1:7000", "HTTP listen address (API + UI); Traefik fronts it")
 	flag.StringVar(&c.grpcAddr, "grpc", "0.0.0.0:7001", "agent gRPC listen address")
 	flag.StringVar(&c.advertiseGRPC, "advertise-grpc", "", "host:port agents dial (default: the gRPC listen address, 127.0.0.1 if unspecified)")
-	flag.StringVar(&c.panelURL, "panel-url", "", "public URL of the panel, e.g. https://berth.example.com (empty: local only)")
+	flag.StringVar(&c.panelURL, "panel-url", "", "public URL of the panel, e.g. https://berth.example.com (empty: local only); a panel domain bound in Settings overrides it, this stays the fallback")
 	flag.StringVar(&c.baseDomain, "base-domain", "", "base domain for generated hostnames (empty: sslip.io on --public-ip)")
 	flag.StringVar(&c.publicIP, "public-ip", "127.0.0.1", "public IP of the ingress, used for sslip.io names")
 	flag.StringVar(&c.acmeEmail, "acme-email", "", "ACME account email")
@@ -187,10 +190,18 @@ func main() {
 	c.edge.register()
 	c.gate.register()
 	c.update.register()
+	c.panelDomain.register()
 	showVersion := flag.Bool("version", false, "print the version")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
+		return
+	}
+	if c.panelDomain.reset {
+		if err := resetPanelDomain(c.dataDir); err != nil {
+			fmt.Fprintln(os.Stderr, "berth-panel:", err)
+			os.Exit(1)
+		}
 		return
 	}
 	if err := checkRetentionFlags(c.deployLogKeep, c.deployLogDays); err != nil {
@@ -283,11 +294,26 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if u, err := url.Parse(c.panelURL); err == nil && c.panelURL != "" {
 		panelHost = u.Hostname()
 	}
+	// The effective panel URL: --panel-url until a platform admin switches to a panel domain
+	// (paneldomain.go). Everything that builds panel links at runtime reads it from pu.
+	pu := panelurl.New(panelurl.State{Bootstrap: c.panelURL, Local: "http://" + c.httpAddr})
+	var ghConfigured func() bool
+	meshHosts, _ := c.edge.passthrough(c.multi.headscaleURL) // validated again below
+	pd := paneldomain.New(paneldomain.Config{
+		Store: db.System(), Provider: pu, Bootstrap: c.panelURL, Local: "http://" + c.httpAddr,
+		PublicIP: c.publicIP, GRPCAddress: advertise, ACME: !c.acmeOff, ReservedHosts: passthroughHosts(meshHosts),
+		GitHubConfigured: func() bool { return ghConfigured != nil && ghConfigured() },
+		Log:              log.With("component", "paneldomain"),
+	})
+	if err := pd.Load(ctx); err != nil {
+		return err
+	}
 
 	srv, err := agentsrv.NewServer(agentsrv.Config{
 		DataDir:       c.dataDir,
 		ServerNames:   uniq([]string{advHost, "127.0.0.1", "localhost", panelHost}),
 		PanelURL:      panelURL,
+		PanelURLFunc:  pu.URL,
 		AdvertiseAddr: advertise,
 		Logger:        log.With("component", "agentsrv"),
 	}, db)
@@ -299,18 +325,20 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("master key: %w", err)
 	}
-	ghApp, err := newGitHubApp(c, kek, c.panelURL, log.With("component", "github"))
+	ghApp, err := newGitHubApp(c, kek, pu.Public, log.With("component", "github"))
 	deviceKey := auth.DeviceKey(kek) // known-device login cookies (panel-core)
 	clear(kek)
 	if err != nil {
 		return err
 	}
+	ghConfigured = ghApp.Configured
 	feedback := github.NewFeedback(ghApp, db, log.With("component", "github"))
 	reg := srv.Registry()
 	mn, err := c.multi.setup(c, db, srv, box, log)
 	if err != nil {
 		return err
 	}
+	mn.install.SetPanelURLFunc(pu.URL)
 	sched := scheduler.New(db.System(), reg)
 	// P1: nodes not in the mesh yet get no work (their ports would not be reachable).
 	sched.SetExclude(func(id string) bool { return srv.Excluded(id) || !mn.mesh.Ready(id) })
@@ -322,6 +350,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	localPanel, remotePanel, remotePanelPort := panelBackends(c.httpAddr)
 	router := routing.NewRefresher(db, reg, sched, box, routing.Options{
 		PanelHost:          panelHost,
+		PanelHosts:         pu.Hosts,
 		PanelBackend:       localPanel,
 		RemotePanelBackend: remotePanel,
 		RemotePanelPort:    remotePanelPort,
@@ -331,7 +360,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	data := newP2(c.p2, db, box, reg, log) // P2 data & ecosystem (p2.go)
 	router.SetControl(isControlNode)
 	// Preview protection and toolbar (gate.go): edges get the gate's keys and host table.
-	previewGate, err := newGate(c.gate, c.dataDir, panelURL, c.gh.webURL, db, log.With("component", "gate"))
+	previewGate, err := newGate(c.gate, c.dataDir, pu.URL, c.gh.webURL, db, log.With("component", "gate"))
 	if err != nil {
 		return err
 	}
@@ -348,7 +377,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	gitTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
 	deps := deploy.Deps{
-		Store: db, Agents: projconfig.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/")}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: data.deployHooks(),
+		Store: db, Agents: projconfig.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: data.deployHooks(),
 		GitTokens: gitTokens,
 	}
 	if mn.registry != nil {
@@ -377,7 +406,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	updMgr := updates.New(updates.Config{
 		Version: version, DataDir: c.dataDir, DBPath: filepath.Join(c.dataDir, "berth.db"),
 		Repo: c.update.repo, NPMURL: c.update.npmURL, GitHubAPI: c.update.githubAPI, EnvToken: updTok,
-		AgentBinDir: c.multi.agentBinaries, PanelURL: panelURL, CheckInterval: c.update.checkInterval,
+		AgentBinDir: c.multi.agentBinaries, PanelURL: pu.URL, CheckInterval: c.update.checkInterval,
 		Log: log.With("component", "updates"),
 	}, updates.Deps{
 		Store: db, Sealer: tokenSealer{box}, DB: db, Nodes: db.System(), Agents: reg, Routes: router,
@@ -422,7 +451,14 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	var certReq core.CertRequester
 	var certMgr *certs.Manager
 	if !c.acmeOff {
+		caPEM, err := acmeCACerts(c.panelDomain.acmeCAFile)
+		if err != nil {
+			return err
+		}
 		certMgr, err = certs.New(certs.Config{
+			CACertsPEM:      caPEM,
+			ExtraHostsFunc:  pu.Hosts,
+			OnHostStatus:    pd.ReportCert,
 			DataDir:         c.dataDir,
 			Email:           c.acmeEmail,
 			DirectoryURL:    acmeDirectory(c.acmeDir),
@@ -436,6 +472,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		}
 		certReq = certMgr
 	}
+	subscribePanelURL(ctx, pu, orch, certReq, log)
 
 	prev := previews.New(previews.Config{
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
@@ -477,6 +514,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Credentials:           box,
 		Config:                cfgSvc,
 		Updates:               updMgr,
+		PanelURL:              pu,
+		PanelDomain:           pd,
 	}))
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
@@ -493,7 +532,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return fmt.Errorf("http listen: %w", err)
 	}
 	// Hostnames of sleeping or starting previews reach the panel; they get the wake page.
-	hs := &http.Server{Handler: prev.WakeHandler(mux), ReadHeaderTimeout: 10 * time.Second}
+	// "HTTPS only" (panel domain) redirects IP and plain-http access, loopback excepted.
+	hs := &http.Server{Handler: pu.Middleware(prev.WakeHandler(mux), panelRedirectExempt), ReadHeaderTimeout: 10 * time.Second}
 
 	errc := make(chan error, 8)
 	// P1 loops return nil when their feature is off; only real failures stop the panel.

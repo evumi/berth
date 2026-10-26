@@ -45,7 +45,7 @@ func newMgr(t *testing.T, current string, nodes ...core.Node) *mgrFixture {
 	f.m = New(Config{
 		Version: current, DataDir: f.data, DBPath: filepath.Join(f.data, "berth.db"),
 		NPMURL: f.gh.npm.URL, GitHubAPI: f.gh.api.URL, PublicKey: f.key.pub, Arch: "amd64",
-		AgentBinDir: filepath.Join(f.data, "agent-binaries"), PanelURL: "https://berth.example.com",
+		AgentBinDir: filepath.Join(f.data, "agent-binaries"), PanelURL: func() string { return "https://berth.example.com" },
 		ReconnectTimeout: 5 * time.Second,
 		Executable:       func() (string, error) { return f.exe, nil },
 		BinaryVersion: func(_ context.Context, bin string) (string, error) {

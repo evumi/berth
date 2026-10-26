@@ -788,3 +788,54 @@ export interface UpdateSettingsInput {
   window_end?: string
   prerelease?: boolean
 }
+
+// ---------- Panel domain (platform admins; docs/API.md "Panel domain") ----------
+
+/** 'none' while no domain is set ('' from older panels). */
+export type PanelCertStatus = 'pending' | 'issued' | 'failed' | 'disabled' | 'none' | ''
+
+export interface PanelCert {
+  status: PanelCertStatus
+  /** The CA's error (failed), or a failed renewal's while still issued. */
+  error?: string
+  not_after?: string
+  retry_at?: string
+}
+
+export interface PanelDomainState {
+  /** The configured domain, '' none. */
+  domain: string
+  /** The domain the panel was switched to, '' none. */
+  active: string
+  https_only: boolean
+  /** The effective panel URL now. */
+  panel_url: string
+  /** The panel URL without the setting (--panel-url or the --http address). */
+  bootstrap_url: string
+  cert: PanelCert
+  /** The active domain's certificate while it differs from `domain`. */
+  active_cert?: PanelCert
+  /** Only with a GitHub App: the values to set on GitHub. */
+  github?: { setup_url: string; webhook_url: string }
+  /** Agents keep dialing this; a switch never changes it. */
+  grpc_address: string
+  updated_at?: string
+  switched_at?: string
+}
+
+export interface PanelDomainInput {
+  domain: string
+  https_only?: boolean
+  skip_dns_check?: boolean
+}
+
+export type PanelDnsStatus = 'ok' | 'mismatch' | 'not_found' | 'error' | 'no_ingress'
+
+export interface PanelDnsCheck {
+  domain: string
+  status: PanelDnsStatus
+  resolved: string[]
+  /** `node` is the node name; '' for the panel's --public-ip. */
+  expected: { ip: string; node: string }[]
+  message: string
+}

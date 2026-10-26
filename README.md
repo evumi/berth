@@ -50,13 +50,23 @@ cd web && pnpm typecheck && pnpm build && pnpm screenshots && pnpm e2e:real
 
 ## 服务器安装
 
-控制节点：
+控制节点可以先用 IP 装起来，再在界面里绑定域名：
 
 ```sh
-berth-panel --data-dir /var/lib/berth/panel \
-  --panel-url https://berth.example.com --base-domain apps.example.com \
-  --acme-email ops@example.com --http 127.0.0.1:7000 --grpc 0.0.0.0:7001
+berth-panel --data-dir /var/lib/berth/panel --base-domain apps.example.com \
+  --acme-email ops@example.com --http 0.0.0.0:7000 --grpc 0.0.0.0:7001 --public-ip <服务器公网 IP>
 ```
+
+1. 打开 `http://<服务器 IP>:7000` 完成初始化（7000 端口只在装机时临时放开，绑好域名后建议防火墙关掉）。
+2. 把域名（如 `berth.example.com`）的 A/AAAA 记录指向入口节点的公网 IP。
+3. 「设置 → 平台 → 面板域名」填入域名：先检查 DNS（显示解析到的地址和期望的入口节点地址），保存后自动申请证书（Let's Encrypt HTTP-01，经入口节点的 Traefik；配了 `BERTH_CLOUDFLARE_TOKEN` 时预览通配符走 DNS-01）。
+4. 证书签发后点「切换到 https://berth.example.com」。之后安装脚本、加入节点命令、预览登录跳转、GitHub 链接都用新地址；会话按域名区分，需要在新地址重新登录。节点连接的 gRPC 地址不变。安装脚本只通过 https 提供，所以用 IP 装的控制面要绑好域名后才能加入其他节点（本机第一个节点用 `bootstrap-join.env`）。
+5. 可选打开「只允许通过域名访问」：用 IP 或 http 访问会跳转到域名（`localhost` / `127.0.0.1` 除外，供 SSH 隧道救急）。
+
+配了 GitHub App 的话，切换后要到 GitHub 上把 App 的 Setup URL 和 Webhook URL 改成界面里给出的新地址。
+域名填错把自己锁在外面时：停掉 panel，执行 `berth-panel --data-dir /var/lib/berth/panel --reset-panel-domain`，再启动，就回到 `--panel-url`（或 `--http` 地址）。
+
+也可以一开始就用 `--panel-url https://berth.example.com --http 127.0.0.1:7000` 启动（界面里绑定的域名优先，`--panel-url` 一直保留可用）。
 
 控制节点建议用 systemd 跑，自动升级依赖它在面板退出后重新拉起（`Restart=always`）。二进制所在目录要让服务用户可写，面板才能原地替换自己：
 

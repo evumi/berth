@@ -23,6 +23,7 @@ import { Route as OOrgServicesServiceRouteImport } from './routes/o.$org.service
 import { Route as OOrgSettingsIndexRouteImport } from './routes/o.$org.settings.index'
 import { Route as OOrgSettingsBackupsRouteImport } from './routes/o.$org.settings.backups'
 import { Route as OOrgSettingsNotificationsRouteImport } from './routes/o.$org.settings.notifications'
+import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settings.platform'
 import { Route as OOrgProjectsProjectIndexRouteImport } from './routes/o.$org.projects.$project.index'
 import { Route as OOrgProjectsProjectComposeRouteImport } from './routes/o.$org.projects.$project.compose'
 import { Route as OOrgProjectsProjectConfigRouteImport } from './routes/o.$org.projects.$project.config'
@@ -112,6 +113,11 @@ const OOrgSettingsNotificationsRoute =
     path: '/notifications',
     getParentRoute: () => OOrgSettingsRoute,
   } as any)
+const OOrgSettingsPlatformRoute = OOrgSettingsPlatformRouteImport.update({
+  id: '/platform',
+  path: '/platform',
+  getParentRoute: () => OOrgSettingsRoute,
+} as any)
 const OOrgProjectsProjectIndexRoute =
   OOrgProjectsProjectIndexRouteImport.update({
     id: '/projects/$project/',
@@ -227,6 +233,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
+  '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
@@ -257,6 +264,7 @@ export interface FileRoutesByTo {
   '/o/$org': typeof OOrgIndexRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
+  '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
@@ -291,6 +299,7 @@ export interface FileRoutesById {
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
+  '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
@@ -326,6 +335,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/notifications'
+    | '/o/$org/settings/platform'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
@@ -356,6 +366,7 @@ export interface FileRouteTypes {
     | '/o/$org'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/notifications'
+    | '/o/$org/settings/platform'
     | '/o/$org/settings'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
@@ -389,6 +400,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/notifications'
+    | '/o/$org/settings/platform'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
@@ -516,6 +528,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgSettingsNotificationsRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
+    '/o/$org/settings/platform': {
+      id: '/o/$org/settings/platform'
+      path: '/platform'
+      fullPath: '/o/$org/settings/platform'
+      preLoaderRoute: typeof OOrgSettingsPlatformRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
     '/o/$org/projects/$project/': {
       id: '/o/$org/projects/$project/'
       path: '/projects/$project'
@@ -641,12 +660,14 @@ declare module '@tanstack/react-router' {
 interface OOrgSettingsRouteChildren {
   OOrgSettingsBackupsRoute: typeof OOrgSettingsBackupsRoute
   OOrgSettingsNotificationsRoute: typeof OOrgSettingsNotificationsRoute
+  OOrgSettingsPlatformRoute: typeof OOrgSettingsPlatformRoute
   OOrgSettingsIndexRoute: typeof OOrgSettingsIndexRoute
 }
 
 const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
   OOrgSettingsBackupsRoute: OOrgSettingsBackupsRoute,
   OOrgSettingsNotificationsRoute: OOrgSettingsNotificationsRoute,
+  OOrgSettingsPlatformRoute: OOrgSettingsPlatformRoute,
   OOrgSettingsIndexRoute: OOrgSettingsIndexRoute,
 }
 

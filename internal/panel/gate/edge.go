@@ -22,7 +22,7 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 	if err != nil {
 		return nil, fmt.Errorf("revoked share links: %w", err)
 	}
-	out := &routing.EdgeInput{PanelURL: g.c.PanelURL, PublicKeys: g.PublicKeys(), Revoked: revoked, Hosts: map[string]routing.EdgeHost{}}
+	out := &routing.EdgeInput{PanelURL: g.panelURL(), PublicKeys: g.PublicKeys(), Revoked: revoked, Hosts: map[string]routing.EdgeHost{}}
 	type envKey struct{ org, id string }
 	envs := map[envKey]*core.Environment{}
 	projects := map[envKey]*core.Project{}
@@ -122,9 +122,9 @@ func (g *Gate) deployment(ctx context.Context, d core.Domain, env *core.Environm
 		// A newer deployment is under way or failed: the toolbar shows that state.
 		m.Status = string(deps[0].Status)
 	}
-	if g.c.PanelURL != "" {
+	if pu := g.panelURL(); pu != "" {
 		envQ := "?" + url.Values{"env": {env.ID}}.Encode()
-		base := g.c.PanelURL + "/o/" + url.PathEscape(d.OrgID)
+		base := pu + "/o/" + url.PathEscape(d.OrgID)
 		m.OpenUrl = base + "/services/" + url.PathEscape(svc.ID) + envQ
 		m.LogsUrl = base + "/services/" + url.PathEscape(svc.ID) + "/logs" + envQ
 		if protected {

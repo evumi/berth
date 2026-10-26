@@ -196,7 +196,7 @@ func (m *Manager) runRollout(ctx context.Context, target string, batches [][]cor
 // updateNode sends UpdateAgent, waits until the node is back on the target version and, for an
 // ingress node, until its Traefik confirms the routes again.
 func (m *Manager) updateNode(ctx context.Context, n core.Node, target, arch, sum string) error {
-	url := strings.TrimRight(m.cfg.PanelURL, "/") + "/downloads/" + AgentBinary(arch)
+	url := strings.TrimRight(m.cfg.PanelURL(), "/") + "/downloads/" + AgentBinary(arch)
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	res, err := m.d.Agents.Send(sctx, n.ID, &agentpb.PanelMessage{
 		RequestId: ids.New("req_"),

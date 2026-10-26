@@ -408,8 +408,9 @@ reuse; there is no VACUUM.
   certificate from the file store), services (`loadBalancer` with server URLs
   `http://<backend addr>:<host port>`, health check), weighted services for canary, and a
   high-priority router for `/.well-known/acme-challenge/` on `web` pointing to the panel.
-  The panel router (`--panel-url` host) also has an explicit top priority, and tenant domains
-  equal to the panel, Headscale or DERP host are never rendered (the API refuses them too).
+  The panel router (`--panel-url` host and the panel domain, see "Panel domain" below) also
+  has an explicit top priority, and tenant domains equal to a panel, Headscale or DERP host
+  are never rendered (the API refuses them too).
   Hostnames of environments whose project protects them or shows the toolbar there point at
   the ingress node's local edge proxy instead (`berth-edge`, §15); their backends are in the
   edge table, not in Traefik services.
@@ -441,6 +442,45 @@ reuse; there is no VACUUM.
   first issuances one org at a time (round robin). Caps: 20 orders per hour overall, and at most
   half of that per org for first issuances (renewals are exempt), so one org adding many
   domains cannot starve the others.
+- **Panel URL** (`internal/panel/panelurl`): one `Provider` holds the effective panel URL,
+  updated atomically, with `Subscribe` for changes. It is `https://<active panel domain>`
+  when a platform admin switched to one, else `--panel-url`, else `http://<--http>`.
+  Everything that builds panel links or checks the panel's own origin at runtime reads it:
+  the API (cookie `Secure` flag per request: only a request for a panel hostname without an
+  explicit port, i.e. through Traefik's 443, gets Secure cookies, so IP:port access over
+  http keeps working; WebSocket Origin check accepts the `--panel-url` origin, the active
+  and the pending domain, so a session on the old address survives a switch; tenant domains
+  equal to any panel hostname are refused), the gate (`/gate/authorize` login redirects,
+  toolbar links, the edge table's `panel_url`), `/install.sh` and join commands,
+  GitHub status links (`Public()`: never the listener URL), `BERTH_CONFIG_URL` of containers
+  started afterwards, routing (`PanelHosts`) and certificates (`ExtraHostsFunc`). A change
+  re-pushes routes and kicks a certificate sync. The agents' gRPC address
+  (`--advertise-grpc`) is not a panel URL and never changes with it.
+- **Panel domain** (`internal/panel/paneldomain`, `system_settings` key `panel_domain`,
+  `GET/PUT/DELETE /platform/panel-domain`, `POST .../switch`, `POST .../dns-check`): a
+  platform admin binds a hostname after installing by IP. The DNS check compares the A/AAAA
+  answers with the public addresses of online ingress nodes (`public_address`, resolved when
+  it is a name, and `public_ip`) and `--public-ip`; saving with a mismatch needs an explicit
+  `skip_dns_check` (proxied DNS). Names a tenant or the mesh uses are refused. Saving routes
+  the name (the `berth-panel` router becomes `Host(a) || Host(b) …` over the `--panel-url`
+  host, the active and the pending domain) and the certificate manager orders it with the
+  panel's own names (first in the queue, the same lego path: HTTP-01 through the ACME router,
+  pushed to every ingress node, renewed by the renewal loop). Its outcome reaches the setting
+  through `certs.Config.OnHostStatus` (pending, failed with the CA's message and the backoff:
+  5 min doubling to 24 h, so neither saves nor kicks retry inside it; issued with the
+  expiry). The panel URL changes only on `switch`, which needs an issued certificate (the
+  admin first opens `https://<domain>` to check; switching on its own would change where the
+  admin must sign in without asking). After a switch to a new domain the previous one is
+  dropped from routes and certificates (no renewal); while a newer domain waits for its
+  certificate, the active one stays. `DELETE` goes back to `--panel-url` or the listener.
+  "HTTPS only" (`https_only`, needs an active domain) redirects (308) requests that reach
+  the panel by IP, by the `--panel-url` host or by the domain with an explicit port to
+  `https://<domain>`; loopback names are never redirected (the recovery path over an SSH
+  tunnel), nor ACME challenges, `/api/v1/github/webhook`, `/v1/config` and the gate. HSTS
+  (`max-age=31536000`, no `includeSubDomains`) only on https requests for the domain while
+  it is on. `berth-panel --reset-panel-domain` (panel stopped) deletes the setting when a
+  wrong value locks the admin out. The GitHub App's Setup and Webhook URLs live on GitHub;
+  the UI shows the new values to paste there.
 - Hostnames without a custom domain: `<service>-<env>.<org>.<base domain>` if a base domain is
   configured, else `<service>-<env>-<org>.<ip>.sslip.io`.
 - Preview hostnames: `<service>-<env name>.<org slug>.preview.<base domain>` (env name
@@ -465,7 +505,8 @@ reuse; there is no VACUUM.
 
 ## 8. Data directories
 
-- Panel: `--data-dir` (default `./.berth/panel`): `berth.db`, `master.key`, `ca/`,
+- Panel: `--data-dir` (default `./.berth/panel`): `berth.db` (platform settings such as the
+  panel domain in its `system_settings` table), `master.key`, `ca/`,
   `agent-binaries/` (served at `/downloads/` unless `--agent-binaries` names another directory),
   `updates/` (`pending.json`, `last-result.json`, the staged release, `agents-prev/`; §19) and
   `backups/pre-<tag>-<ts>.db` (the newest 3 pre-upgrade database copies).
@@ -527,7 +568,7 @@ behaves exactly as in P0 (nodes publish on their `--backend-ip`, LAN mode).
   flag, validated against a strict character set and always quoted (`--data-dir` must be a
   normalized absolute path and not a system directory such as `/`, `/etc`, `/usr`, `/var`,
   `/home`, `/root`). The body is one `main` function called on the last line, so a truncated
-  download runs nothing. The panel URL must be https unless its host is loopback; with plain
+  download runs nothing. The panel URL (the effective one, read per request: a switched panel domain counts, §6) must be https unless its host is loopback; with plain
   http elsewhere the installer answers 503 unless the panel runs with `--insecure-http`, and
   then the script prints a warning. It checks root, Docker, `/dev/net/tun` (required with a
   mesh) and `tailscale` (with a mesh), downloads `GET /downloads/berth-agent-linux-<arch>`,
@@ -1437,7 +1478,7 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   never offered an update. GitHub is never asked while the panel is current.
 - **Token**: a fine-grained token with read-only Contents on the release repository, stored
   through `PUT /updates/token` sealed with the master key (`SealCertKey`, id
-  `system:update-github-token`, table `update_settings`, migration 0019), shown only as
+  `system:update-github-token`, table `update_settings`, migration 0020), shown only as
   `last4`; `BERTH_UPDATE_GITHUB_TOKEN` / `--update-github-token-file` for headless installs (the
   stored token wins). Asset downloads go to the API with `Accept: application/octet-stream`;
   GitHub redirects to a storage host, and the client drops `Authorization` on any redirect to

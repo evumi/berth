@@ -401,6 +401,54 @@ Status:
 `updating` is in the running rollout; `failed` failed in the last rollout (`error`); `manual` is
 an agent too old to update itself (`manual_command` is the one-line command to run on the node);
 `offline` lags and is not connected (updated when it reconnects with `auto_upgrade` on).
+## Panel domain (platform admins)
+
+A platform admin binds a domain to the panel after installing it by IP (ARCHITECTURE §6
+"Panel domain"). Every route is platform-admin only (others get 403 `forbidden`); 503
+`unavailable` when the panel runs without the setting (tests).
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/platform/panel-domain` | → state (below) |
+| PUT | `/platform/panel-domain` | `{domain, https_only?, skip_dns_check?}` → state. A new `domain` is validated (one lowercase hostname, at least two labels, no wildcard, IP, port, scheme or `localhost`: 422 `field: domain`), must not be a mesh hostname (422) or any service's domain (409 `conflict`), and must pass the DNS check below unless `skip_dns_check` is true (422 `field: domain`, the message says what it resolves to and what was expected). Saving routes the name to the panel at once and orders its certificate; the panel URL does **not** change until `switch`. Sending the current `domain` changes only `https_only`. `https_only: true` needs a switched domain (422 `field: https_only`). Audited as `platform.panel_domain.set` in the platform org |
+| DELETE | `/platform/panel-domain` | 204. Removes the setting: the panel URL goes back to `--panel-url` (or the `--http` address), the domain's router goes and its certificate is no longer renewed. Audited `platform.panel_domain.delete` |
+| POST | `/platform/panel-domain/switch` | no body → state. Makes `https://<domain>` the panel URL. 409 `conflict` when no domain is set, it is already active, or its certificate is not issued. Audited `platform.panel_domain.switch` |
+| POST | `/platform/panel-domain/dns-check` | `{domain}` → `{domain, status, resolved: [ip], expected: [{ip, node}], message}`. `status`: `ok` (an A/AAAA answer is an expected address), `mismatch`, `not_found` (no records), `error` (lookup failed), `no_ingress` (nothing to compare with). `expected` are the public addresses of online ingress nodes (`public_address` when it is an IP, else what it resolves to, and `public_ip`; `node` is the node name) plus `--public-ip` (`node: ""`). Invalid domain: 422 `field: domain` |
+
+State:
+
+```
+{
+  "domain": "berth.example.com",      // configured, "" none
+  "active": "",                        // the domain the panel was switched to, "" none
+  "https_only": false,                 // only while active is set
+  "panel_url": "http://203.0.113.7:7000",   // effective panel URL now
+  "bootstrap_url": "http://203.0.113.7:7000", // the URL without the setting (--panel-url or --http)
+  "cert": {"status": "pending", "error": "", "not_after": "…", "retry_at": "…"},
+  "active_cert": {…},                  // only while active is set and differs from domain
+  "github": {"setup_url": "https://berth.example.com/api/v1/github/setup",
+             "webhook_url": "https://berth.example.com/api/v1/github/webhook"}, // only with a GitHub App
+  "grpc_address": "203.0.113.7:7001",  // agents keep dialing this; never changed by a switch
+  "updated_at": "…", "switched_at": "…"
+}
+```
+
+`cert.status`: `none` (no domain set), `pending` (being ordered, or waiting for the hourly order cap), `issued`
+(`not_after` set; a failed renewal keeps `issued` and sets `error` and `retry_at`), `failed`
+(the CA's error, no secrets, and the next attempt: 5 min after the first failure, doubling up
+to 24 h), `disabled` (the panel runs with `--no-acme`; a domain can be saved but not switched
+to). Certificates of the panel domain are renewed like every other one and pushed to every
+ingress node.
+
+After a switch, the panel URL in install commands (`POST /nodes/join-tokens`, `/install.sh`),
+gate redirects and the edge table, GitHub statuses, share links and toolbar links,
+`BERTH_CONFIG_URL` of containers started from then on, cookies' `Secure` flag and the
+terminal's Origin check follow at once; the previous origin stays accepted. The GitHub App's
+Setup URL and Webhook URL are configured on GitHub and must be changed there (`github` holds
+the new values). The admin's session is per host: on the new address they sign in again.
+Access through the panel's listener by IP:port keeps working unless `https_only` is on, and by
+loopback (`localhost`, `127.0.0.1`, `[::1]`) always. `berth-panel --reset-panel-domain` (panel
+stopped) removes the setting when a wrong value locks the admin out.
 
 ## GitHub (P1)
 

@@ -22,7 +22,7 @@ func (g *gateFlags) register() {
 	flag.BoolVar(&g.rotate, "rotate-gate-key", false, "rotate the preview gate signing key at start (the previous key keeps verifying until the next rotation)")
 }
 
-func newGate(g gateFlags, dataDir, panelURL, githubURL string, st store.Store, log *slog.Logger) (*gate.Gate, error) {
+func newGate(g gateFlags, dataDir string, panelURL func() string, githubURL string, st store.Store, log *slog.Logger) (*gate.Gate, error) {
 	keys, err := gate.LoadKeyRing(filepath.Join(dataDir, "gate"))
 	if err != nil {
 		return nil, err
@@ -33,7 +33,7 @@ func newGate(g gateFlags, dataDir, panelURL, githubURL string, st store.Store, l
 		}
 		log.Info("rotated the preview gate signing key")
 	}
-	return gate.New(gate.Config{Store: st, Keys: keys, PanelURL: panelURL, TenantPort: g.tenantPort,
+	return gate.New(gate.Config{Store: st, Keys: keys, PanelURLFunc: panelURL, TenantPort: g.tenantPort,
 		GitHubWebURL: githubURL, Log: log}), nil
 }
 

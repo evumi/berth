@@ -22,16 +22,21 @@ async function prep(page: Page, theme: Theme, lang: 'zh' | 'en' = 'zh') {
 
 type MockReq = { method: string; path: string; body: any }
 /** Writes the mock server saw (the mock never touches the network, so waitForRequest cannot). */
-async function mockRequest(page: Page, method: string, path: RegExp): Promise<MockReq> {
+async function mockRequest(page: Page, method: string, path: RegExp, match: (r: MockReq) => boolean = () => true): Promise<MockReq> {
   let found: MockReq | undefined
   await expect
     .poll(async () => {
       const reqs = await page.evaluate(() => (window as unknown as { __berthMock: { requests: MockReq[] } }).__berthMock.requests)
-      found = reqs.find((r) => r.method === method && path.test(r.path))
+      found = reqs.find((r) => r.method === method && path.test(r.path) && match(r))
       return !!found
     })
     .toBe(true)
   return found!
+}
+
+/** Waits for toasts to go (4.2 s), so a capture shows the page under them. */
+async function noToasts(page: Page) {
+  await expect(page.locator('[aria-live="polite"] > div')).toHaveCount(0, { timeout: 8_000 })
 }
 
 async function shot(page: Page, name: string, fullPage = true) {
@@ -778,6 +783,131 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(sw).toBeChecked()
         await expect(page.getByText('成员现在可以使用终端')).toBeVisible()
         await shot(page, n('30-settings-terminal'))
+      })
+
+      test('platform settings: panel domain, check DNS, save, issue, switch', async ({ page }) => {
+        test.slow()
+        await prep(page, theme)
+        await page.goto(`${ORG}/settings`)
+        await page.getByRole('link', { name: '平台', exact: true }).click()
+        await expect(page.getByRole('heading', { name: '面板域名' })).toBeVisible()
+        await expect(page.getByTestId('panel-url')).toContainText('http://203.0.113.10:7000')
+        await expect(page.getByTestId('panel-cert')).toHaveCount(0)
+        await shot(page, n('50-panel-domain-empty'))
+
+        const input = page.getByLabel('域名', { exact: true })
+        const check = page.getByRole('button', { name: '检查 DNS' })
+        const dns = page.getByTestId('dns-result')
+        await input.fill('wrong.harbor.dev')
+        await check.click()
+        await expect(dns.getByText('解析到了别的地址')).toBeVisible()
+        await expect(dns.getByText('203.0.113.99')).toBeVisible()
+        await expect(dns.getByText('tokyo-1')).toBeVisible()
+        await expect(dns.getByRole('button', { name: '仍然保存' })).toBeVisible()
+        await shot(page, n('50b-panel-domain-dns-mismatch'))
+
+        await input.fill('panel.harbor.dev')
+        await check.click()
+        await expect(dns.getByText('解析正确')).toBeVisible()
+        await shot(page, n('50c-panel-domain-dns-ok'))
+
+        await page.getByRole('button', { name: '保存', exact: true }).click()
+        expect((await mockRequest(page, 'PUT', /^\/platform\/panel-domain$/)).body).toEqual({ domain: 'panel.harbor.dev' })
+        const cert = page.getByTestId('panel-cert')
+        await expect(cert.getByText('等待签发')).toBeVisible()
+        await expect(page.getByTestId('panel-github-urls').getByText('https://panel.harbor.dev/api/v1/github/webhook')).toBeVisible()
+        await shot(page, n('50d-panel-domain-pending'))
+
+        // The page polls every 5 s; the mock issues the certificate on that GET.
+        await expect(cert.getByText('已签发')).toBeVisible({ timeout: 15_000 })
+        await expect(page.getByRole('switch', { name: /只允许通过域名访问/ })).toBeDisabled()
+        await shot(page, n('50e-panel-domain-ready'))
+
+        await cert.getByRole('button', { name: '切换到 https://panel.harbor.dev' }).click()
+        const dialog = page.getByRole('dialog')
+        await expect(dialog.getByText('旧地址仍然可以访问。')).toBeVisible()
+        await shot(page, n('50f-panel-domain-switch-confirm'), false)
+        await dialog.getByRole('button', { name: '切换', exact: true }).click()
+        await expect(page.getByTestId('panel-url')).toContainText('https://panel.harbor.dev')
+        await expect(page.getByRole('link', { name: '打开 https://panel.harbor.dev' })).toHaveAttribute(
+          'href',
+          'https://panel.harbor.dev/o/org_harbor/settings/platform',
+        )
+        const sw = page.getByRole('switch', { name: /只允许通过域名访问/ })
+        await sw.click()
+        expect((await mockRequest(page, 'PUT', /^\/platform\/panel-domain$/, (r) => 'https_only' in r.body)).body).toEqual({
+          domain: 'panel.harbor.dev',
+          https_only: true,
+        })
+        await expect(sw).toBeChecked()
+        await expect(page.getByText('现在只能通过域名访问')).toBeVisible()
+        await noToasts(page)
+        await shot(page, n('50g-panel-domain-switched'))
+      })
+
+      test('platform settings: failed certificate, save anyway, remove', async ({ page }) => {
+        test.skip(darkOnly && vp === 'mobile')
+        test.slow()
+        await prep(page, theme)
+        await page.goto(`${ORG}/settings/platform`)
+        const input = page.getByLabel('域名', { exact: true })
+        // Saving a name that resolves elsewhere: the API refuses it, the page shows why and offers to save anyway.
+        await input.fill('wrong.harbor.dev')
+        await page.getByRole('button', { name: '保存', exact: true }).click()
+        const dns = page.getByTestId('dns-result')
+        await expect(dns.getByText('解析到了别的地址')).toBeVisible()
+        await dns.getByRole('button', { name: '仍然保存' }).click()
+        expect((await mockRequest(page, 'PUT', /^\/platform\/panel-domain$/, (r) => !!r.body.skip_dns_check)).body).toEqual({
+          domain: 'wrong.harbor.dev',
+          skip_dns_check: true,
+        })
+        await expect(page.getByTestId('panel-cert').getByText('等待签发')).toBeVisible()
+        await expect(dns).toHaveCount(0)
+        // A failed order (mock preset; names under "fail." fail the same way on the next poll).
+        await page.goto(`${ORG}/settings/platform?pd=failed`)
+        const cert = page.getByTestId('panel-cert')
+        await expect(cert.getByText('签发失败')).toBeVisible()
+        await expect(cert.getByText('证书申请失败')).toBeVisible()
+        await expect(cert.getByText(/urn:ietf:params:acme:error:unauthorized/)).toBeVisible()
+        await expect(cert.getByRole('button', { name: /切换到/ })).toHaveCount(0)
+        await shot(page, n('50h-panel-domain-failed'))
+
+        await page.getByRole('button', { name: '移除域名' }).click()
+        const dialog = page.getByRole('dialog')
+        await expect(dialog.getByText('面板地址会回到 http://203.0.113.10:7000', { exact: false })).toBeVisible()
+        await shot(page, n('50i-panel-domain-remove'), false)
+        await dialog.getByRole('button', { name: '移除域名' }).click()
+        await mockRequest(page, 'DELETE', /^\/platform\/panel-domain$/)
+        await expect(page.getByTestId('panel-cert')).toHaveCount(0)
+        await expect(input).toHaveValue('')
+      })
+
+      test('platform settings: a domain set while the panel stays on another one', async ({ page }) => {
+        test.skip(darkOnly)
+        await prep(page, theme)
+        await page.goto(`${ORG}/settings/platform?pd=switched`)
+        const input = page.getByLabel('域名', { exact: true })
+        await expect(input).toHaveValue('panel.harbor.dev')
+        await input.fill('berth.harbor.dev')
+        await page.getByRole('button', { name: '保存', exact: true }).click()
+        await expect(page.getByText('切换之前，面板继续使用 https://panel.harbor.dev', { exact: false })).toBeVisible()
+        await expect(page.getByTestId('panel-github-urls').getByText('https://berth.harbor.dev/api/v1/github/webhook')).toBeVisible()
+        await expect(page.getByText('节点继续通过 203.0.113.10:7001 连接面板', { exact: false })).toBeVisible()
+        await noToasts(page)
+        await shot(page, n('50j-panel-domain-moving'))
+      })
+
+      test('platform settings: hidden from other users', async ({ page }) => {
+        test.skip(darkOnly)
+        await prep(page, theme)
+        await page.goto(`${ORG}/settings?admin=0`)
+        await expect(page.getByRole('link', { name: '通知' })).toBeVisible()
+        await expect(page.getByRole('link', { name: '平台', exact: true })).toHaveCount(0)
+        await page.goto(`${ORG}/settings/platform`)
+        await expect(page.getByText('只有平台管理员能修改平台设置')).toBeVisible()
+        const gets = await page.evaluate(() => (window as unknown as { __berthMock: { gets: string[] } }).__berthMock.gets)
+        expect(gets.filter((g) => g.startsWith('/platform'))).toEqual([])
+        await shot(page, n('50k-platform-admin-only'))
       })
 
       test('service page menu on a phone', async ({ page }) => {
