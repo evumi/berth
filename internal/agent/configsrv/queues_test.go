@@ -227,6 +227,8 @@ type consumer struct {
 	got    []delivered
 	status atomic.Int32
 	answer atomic.Value // string
+	// answerFn, when set, computes the answer from the batch body instead of answer.
+	answerFn atomic.Value // func([]byte) string
 }
 
 type delivered struct {
@@ -247,7 +249,11 @@ func newConsumer(t *testing.T, secret string) *consumer {
 			alarmKey: r.Header.Get("Berth-Alarm-Key"), body: b, sigOK: ok})
 		c.mu.Unlock()
 		w.WriteHeader(int(c.status.Load()))
-		_, _ = io.WriteString(w, c.answer.Load().(string))
+		ans := c.answer.Load().(string)
+		if fn, _ := c.answerFn.Load().(func([]byte) string); fn != nil {
+			ans = fn(b)
+		}
+		_, _ = io.WriteString(w, ans)
 	}))
 	t.Cleanup(c.srv.Close)
 	return c
@@ -362,20 +368,35 @@ func TestDispatcher(t *testing.T) {
 
 	// A 2xx can retry single messages; the others are acknowledged.
 	cons.status.Store(200)
-	var ids []string
-	for i := 0; i < 2; i++ {
-		_, body := c.do("POST", "127.0.0.2", tok, "/v1/queues/emails/messages", `{"body":`+strconv.Itoa(i)+`}`)
-		var r struct{ ID string }
-		_ = json.Unmarshal([]byte(body), &r)
-		ids = append(ids, r.ID)
-	}
-	cons.answer.Store(`{"retries":[{"id":"` + ids[1] + `","delaySeconds":30}]}`)
+	// The answer and the count are set up before sending: the dispatcher may deliver both
+	// messages before this goroutine runs again (it did on a busy CI runner). The consumer
+	// retries the message whose body is 1, whichever batch it arrives in.
+	cons.answerFn.Store(func(b []byte) string {
+		var batch struct {
+			Messages []struct {
+				ID   string          `json:"id"`
+				Body json.RawMessage `json:"body"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(b, &batch)
+		for _, m := range batch.Messages {
+			if string(m.Body) == "1" {
+				return `{"retries":[{"id":"` + m.ID + `","delaySeconds":30}]}`
+			}
+		}
+		return ""
+	})
 	before := cons.count()
+	for i := 0; i < 2; i++ {
+		if code, body := c.do("POST", "127.0.0.2", tok, "/v1/queues/emails/messages", `{"body":`+strconv.Itoa(i)+`}`); code != 201 && code != 200 {
+			t.Fatalf("send %d: %d %s", i, code, body)
+		}
+	}
 	waitFor(t, "the pair", func() bool {
 		st, _, _ := queues.ReadStats(ctx, ex, def, now())
 		return cons.count() > before && st != nil && st.InFlight == 0 && st.Ready == 0
 	})
-	cons.answer.Store("")
+	cons.answerFn.Store(func([]byte) string { return "" })
 	st, _, _ := queues.ReadStats(ctx, ex, def, now())
 	if st.Delayed != 1 {
 		t.Fatalf("explicit retry not delayed: %+v", st)
