@@ -1,8 +1,13 @@
 {
   "name": "@evumi/berth-config",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "Client for Berth project Config: cached reads with background long-poll refresh.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/evumi/berth.git",
+    "directory": "sdk/js"
+  },
   "type": "module",
   "sideEffects": false,
   "engines": {
@@ -36,5 +41,8 @@
     "@types/node": "^26.6.5",
     "typescript": "6.0.3",
     "vitest": "^5.0.5"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

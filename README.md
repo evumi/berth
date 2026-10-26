@@ -80,6 +80,27 @@ curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example
 
 所有密钥都从文件或环境变量读，不从命令行参数读。
 
+## 发布
+
+推送 `v*` 标签（如 `v0.0.1`）触发 `.github/workflows/release.yml`：
+
+1. 跑测试：Go vet、`go test -race`、前端类型检查和单元测试、JS SDK 测试。
+2. 构建 linux amd64 / arm64 的 `berth-panel`、`berth-agent`（内嵌前端，版本号取自标签），发 GitHub Release：
+   - `berth_<版本>_linux_<架构>.tar.gz`：`berth-panel`、`berth-agent`、`agent-binaries/`（两种架构的 agent，供 `--agent-binaries` 给新节点下载）
+   - 单独的二进制和 `SHA256SUMS`
+3. 发布 npm 包 `@evumi/berth-config`，版本同标签。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。
+
+仓库需要配置的 Secret：`NPM_TOKEN`（有 `@evumi` 作用域发布权限的 npm automation token）。
+
+用发布包部署控制节点：
+
+```sh
+tar -xzf berth_v0.0.1_linux_amd64.tar.gz && cd berth_v0.0.1_linux_amd64
+sha256sum -c ../SHA256SUMS --ignore-missing
+./berth-panel --data-dir /var/lib/berth/panel --agent-binaries ./agent-binaries \
+  --panel-url https://berth.example.com --base-domain apps.example.com --acme-email ops@example.com
+```
+
 ## 目录
 
 ```

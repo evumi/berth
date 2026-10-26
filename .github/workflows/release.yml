@@ -1,0 +1,152 @@
+# Release on a version tag (v0.0.1, v0.1.0, v1.2.3-rc.1 …):
+#   1. test   go vet + go test -race, web typecheck + unit tests, JS SDK tests
+#   2. build  berth-panel / berth-agent for linux amd64 + arm64, web UI embedded, GitHub Release
+#   3. npm    @evumi/berth-config at the tag's version
+#
+# Secrets: NPM_TOKEN (npm automation token with publish rights on the @evumi scope).
+# GITHUB_TOKEN is provided by Actions.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOTOOLCHAIN: auto # go.mod pins the toolchain; setup-go only needs a bootstrap Go
+  CGO_ENABLED: "0"
+  PNPM_VERSION: "10"
+  NODE_VERSION: "24"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            sdk/js/pnpm-lock.yaml
+      - name: Web build (embedded into the panel)
+        run: make web
+      - name: Go vet
+        run: go vet ./...
+      - name: Go tests
+        env:
+          CGO_ENABLED: "1" # the race detector needs cgo
+        run: go test -race ./...
+      - name: Web typecheck and unit tests
+        working-directory: web
+        run: pnpm typecheck && pnpm test
+      - name: JS SDK tests
+        working-directory: sdk/js
+        run: pnpm install --frozen-lockfile && pnpm test
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Web build
+        run: make web
+      - name: Build binaries
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -eu
+          mkdir -p out
+          for arch in amd64 arm64; do
+            for cmd in berth-panel berth-agent; do
+              GOOS=linux GOARCH=$arch go build -trimpath \
+                -ldflags "-s -w -X main.version=${VERSION}" \
+                -o "out/${cmd}-linux-${arch}" "./cmd/${cmd}"
+            done
+          done
+      - name: Package
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -eu
+          mkdir -p dist
+          # One archive per control-node architecture. agent-binaries/ holds the agents for every
+          # architecture, served to new nodes by install.sh (panel flag --agent-binaries).
+          for arch in amd64 arm64; do
+            d="berth_${VERSION}_linux_${arch}"
+            mkdir -p "$d/agent-binaries"
+            cp "out/berth-panel-linux-${arch}" "$d/berth-panel"
+            cp "out/berth-agent-linux-${arch}" "$d/berth-agent"
+            cp out/berth-agent-linux-amd64 out/berth-agent-linux-arm64 "$d/agent-binaries/"
+            cp README.md "$d/"
+            tar -czf "dist/${d}.tar.gz" "$d"
+          done
+          # Single binaries for scripted installs.
+          cp out/berth-panel-linux-* out/berth-agent-linux-* dist/
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          flags=""
+          case "$TAG" in *-*) flags="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes $flags
+
+  npm:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+      - name: Publish @evumi/berth-config
+        working-directory: sdk/js
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="${TAG#v}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          pnpm install --frozen-lockfile
+          pnpm run build
+          if npm view "@evumi/berth-config@${version}" version >/dev/null 2>&1; then
+            echo "@evumi/berth-config@${version} is already published"; exit 0
+          fi
+          dist_tag=latest
+          case "$version" in *-*) dist_tag=next ;; esac
+          npm publish --access public --tag "$dist_tag"
