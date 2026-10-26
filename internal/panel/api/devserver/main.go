@@ -149,6 +149,9 @@ func run() error {
 		Queues:       capMgr,
 		// No agents and no orchestrator: jobs are defined and listed, none runs (no deployment).
 		Cron: &cron.Manager{Store: db, Box: box, Log: log.With("component", "cron")},
+		// No node reports capacity here, and zero capacity means a zero resource limit: give the
+		// dev panel explicit resource defaults so services can be created.
+		DefaultQuotas: core.Org{MaxMemoryMB: 16384, MaxCPUMilli: 16000},
 	}
 	if ghDeps != nil {
 		ghDeps(&deps)
