@@ -489,6 +489,23 @@ gv_install_binary() {
 	ln -sfn "$GV_DIR/containerd-shim-runsc-v1" /usr/local/bin/containerd-shim-runsc-v1
 }
 
+# gv_systemctl_restart_docker: restart Docker, first clearing systemd's start-rate limit. The
+# installer may restart Docker two or three times within a minute (apt postinst, loading the
+# runtime, taking it out again), and docker.service's StartLimitBurst would otherwise leave it
+# stopped with "start request repeated too quickly".
+gv_systemctl_restart_docker() {
+	systemctl reset-failed docker.service >/dev/null 2>&1 || true
+	systemctl restart docker.service
+}
+
+# gv_ensure_docker: Docker must be up before the installer goes on (it pulls Traefik next).
+gv_ensure_docker() {
+	docker info >/dev/null 2>&1 && return 0
+	systemctl reset-failed docker.service >/dev/null 2>&1 || true
+	systemctl start docker.service >/dev/null 2>&1 || true
+	gv_wait_docker
+}
+
 gv_wait_docker() {
 	gv_i=0
 	while [ "$gv_i" -lt 60 ]; do
@@ -512,7 +529,7 @@ gv_restart_docker() {
 		fi
 	fi
 	info "restarting Docker to load the runtime"
-	systemctl restart docker.service || return 1
+	gv_systemctl_restart_docker || return 1
 	gv_wait_docker
 }
 
@@ -576,7 +593,7 @@ gvisor_setup() {
 	# Registered but broken would make every deploy fail: take it out again.
 	warn "a test container failed under runsc; removing the runtime from Docker so containers use runc"
 	"$GV_AGENT" setup-runtime --remove --name runsc >/dev/null 2>&1 || true
-	systemctl restart docker.service >/dev/null 2>&1 || true
+	gv_systemctl_restart_docker >/dev/null 2>&1 || true
 	gv_wait_docker || true
 	return 0
 }
@@ -1160,6 +1177,7 @@ setup_gvisor() {
 	fi
 	GV_AGENT=$AGENT_BIN
 	gvisor_setup
+	gv_ensure_docker || die "Docker is not running (systemctl status docker); fix it and rerun the installer"
 	if [ -n "$GV_SOURCE" ]; then
 		GVISOR_SOURCE=$GV_SOURCE
 	fi

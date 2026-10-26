@@ -863,7 +863,7 @@ export const en: Messages = {
       heading: (n: number) => `${n} problem${n === 1 ? '' : 's'} to fix`,
       count: (n: number) => `${n} problem${n === 1 ? '' : 's'}`,
       relayed: { title: 'Relayed: slower', fix: 'This machine cannot reach the others directly, so traffic goes through a relay. Allow UDP 41641 in the firewall to connect directly.' },
-      noRunsc: { title: 'gVisor is not installed', fix: 'Services use Docker\'s default isolation, which is weaker. New nodes set this up automatically. For this existing node, rerun the node install command with --gvisor (the installer adds this flag for you). Restarting Docker restarts the containers on this node.' },
+      noRunsc: { title: 'gVisor is not installed', fix: 'Services use Docker\'s default isolation, which is weaker. New nodes set this up automatically. For this existing node, rerun the node install command on it with --gvisor-only: that adds gVisor without enrolling the node again. Restarting Docker restarts the containers on this node.' },
       noIsolation: { title: 'Container network isolation is off', fix: 'Containers on this machine can reach mesh and host addresses. Run berth-agent as root with working iptables, or upgrade the agent.' },
       other: { title: 'Needs attention', fix: 'Follow the note below; the node updates on its next heartbeat.' },
     },

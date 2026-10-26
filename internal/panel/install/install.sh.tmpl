@@ -114,6 +114,7 @@ gvisor_only() {
 	download_agent
 	GV_AGENT=$TMP/berth-agent
 	gvisor_setup
+	gv_ensure_docker || die "Docker is not running (systemctl status docker); fix it and rerun the installer"
 	if [ "$GV_NEW" = 1 ] && systemctl is-active --quiet berth-agent.service; then
 		systemctl restart berth-agent.service || die "systemctl restart berth-agent failed"
 		echo "berth install: restarted berth-agent; the node page shows gVisor within a minute"
@@ -254,6 +255,7 @@ fi
 if [ "$GVISOR" = 1 ]; then
 	GV_AGENT=$BIN
 	gvisor_setup
+	gv_ensure_docker || die "Docker is not running (systemctl status docker); fix it and rerun the installer"
 else
 	echo "berth install: skipping gVisor (--no-gvisor): user containers use Docker's default runtime (runc)"
 fi

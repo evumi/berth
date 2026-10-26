@@ -849,7 +849,7 @@ export const zh = {
       heading: (n: number) => `${n} 个问题需要处理`,
       count: (n: number) => `${n} 个问题`,
       relayed: { title: '走中继：速度较慢', fix: '这台机器和其他机器没法直连，流量经过中继转发。在防火墙上放行 UDP 41641 就能直连。' },
-      noRunsc: { title: '没装 gVisor', fix: '服务用 Docker 默认的方式隔离，安全性弱一些。新加的节点会自动装好 gVisor。这台是已有节点，重新运行一次装节点的命令并加上 --gvisor（接入向导会自动带上这个参数）即可。重启 Docker 会让这台机器上的容器重启一次。' },
+      noRunsc: { title: '没装 gVisor', fix: '服务用 Docker 默认的方式隔离，安全性弱一些。新加的节点会自动装好 gVisor。这台是已有节点：在这台机器上重新运行一次装节点的命令，并加上 --gvisor-only，只补装 gVisor，不会重新注册节点。重启 Docker 会让这台机器上的容器重启一次。' },
       noIsolation: { title: '容器网络隔离没有生效', fix: '这台机器上的容器能访问组网地址和主机地址。请用 root 运行 berth-agent 并确认 iptables 可用，或升级 agent。' },
       other: { title: '需要处理', fix: '按下面的说明处理后，节点下一次心跳时会自动更新。' },
     },
