@@ -44,6 +44,13 @@ func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessa
 			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_Run{Run: c}}
 		}
 	}
+	if job := cmd.GetRunJob(); job.GetContainer() != nil && a.Manager != nil {
+		if c := a.Manager.prepareRun(ctx, job.GetContainer()); c != nil && c.Labels[LabelPlatform] == "" {
+			j := proto.Clone(job).(*agentpb.RunJob)
+			j.Container = c
+			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_RunJob{RunJob: j}}
+		}
+	}
 	return a.Inner.Send(ctx, nodeID, cmd)
 }
 

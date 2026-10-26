@@ -281,6 +281,17 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	defer co.Close()
 	out.Line(fmt.Sprintf("==> commit %s %s", co.CommitSHA, co.CommitMessage))
 
+	pf, err := readPlatformFiles(co.Root, co.Dir)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case pf.haveBerth:
+		out.Line("==> berth.json found (crons, predeploy)")
+	case pf.haveVercel:
+		out.Line("==> vercel.json found (crons)")
+	}
+
 	sel, err := selectBuilder(co.Root, co.Dir, req.GetDockerfilePath())
 	if err != nil {
 		return nil, err
@@ -427,10 +438,15 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	out.Line("==> built " + req.GetImage())
 
 	return &agentpb.BuildResult{
-		Image:         req.GetImage(),
-		CommitSha:     co.CommitSHA,
-		CommitMessage: co.CommitMessage,
-		Builder:       sel.Kind,
+		Image:           req.GetImage(),
+		CommitSha:       co.CommitSHA,
+		CommitMessage:   co.CommitMessage,
+		Builder:         sel.Kind,
+		BerthJson:       pf.berth,
+		VercelJson:      pf.vercel,
+		FoundBerthJson:  pf.haveBerth,
+		FoundVercelJson: pf.haveVercel,
+		FilesChecked:    true,
 	}, nil
 }
 

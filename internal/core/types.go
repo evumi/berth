@@ -536,6 +536,7 @@ const (
 	RemoveInstanceKind  RemovalKind = "instance"  // every container of InstanceID (a start whose result is unknown)
 	RemoveVolumesKind   RemovalKind = "volumes"   // the volumes of ServiceID (in EnvironmentID, or all when "")
 	RemoveNetworkKind   RemovalKind = "network"   // the network of EnvironmentID
+	RemoveJobKind       RemovalKind = "job"       // the RunJob container of run InstanceID (Cron, predeploy)
 )
 
 // Removal is one entry of the durable cleanup queue: something a stop, a delete or a teardown

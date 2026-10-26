@@ -347,7 +347,7 @@ type Agents struct {
 
 func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
 	switch cmd.GetCmd().(type) {
-	case *agentpb.PanelMessage_Run:
+	case *agentpb.PanelMessage_Run, *agentpb.PanelMessage_RunJob:
 		wait := a.Wait
 		if wait == 0 {
 			wait = 20 * time.Second
