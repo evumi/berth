@@ -264,12 +264,12 @@ test('the same screens in Chinese', async () => {
   await page.getByRole('button', { name: '切换语言' }).first().click()
 })
 
-test('GitHub is not configured: settings and the wizard say so calmly', async () => {
+test('no GitHub App yet: the admin is offered to create one, nothing else breaks', async () => {
   await page.goto(`/o/${orgId}/settings`)
   const card = page.getByTestId('github-card')
-  await expect(card.getByText('This panel has no GitHub App yet')).toBeVisible()
-  await expect(card.getByText('Not configured')).toBeVisible()
-  await expect(card.getByRole('link', { name: 'Connect GitHub' })).toHaveCount(0)
+  await expect(card.getByText('Create the GitHub App first')).toBeVisible()
+  await expect(card.getByTestId('github-create-open')).toBeVisible()
+  await expect(card.getByTestId('github-connect')).toHaveCount(0)
   // Quota usage is computed from the services the org has (1 so far, platform defaults).
   await expect(page.getByTestId('quota-usage').getByText('1 of 50')).toBeVisible()
   await shot('17-settings-github-not-configured')

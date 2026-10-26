@@ -31,8 +31,10 @@ export const qk = {
   config: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env] as const,
   configVersions: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env, 'versions'] as const,
   configTokens: (org: string, p: string) => ['org', org, 'project', p, 'config-tokens'] as const,
-  githubApp: (org?: string) => ['github', 'app', org ?? ''] as const,
+  githubApp: ['github', 'app'] as const,
+  githubAppSettings: ['platform', 'github-app'] as const,
   githubRepos: (org: string) => ['org', org, 'github', 'repos'] as const,
+  githubInstallations: (org: string) => ['org', org, 'github', 'installations'] as const,
   nodes: ['nodes'] as const,
   updates: ['updates'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
@@ -99,8 +101,10 @@ export const q = {
     queryOptions({ queryKey: qk.config(org, p, env), queryFn: () => api.config(org, p, env) }),
   configTokens: (org: string, p: string) =>
     queryOptions({ queryKey: qk.configTokens(org, p), queryFn: () => api.configTokens(org, p) }),
-  githubApp: (org?: string) =>
-    queryOptions({ queryKey: qk.githubApp(org), queryFn: () => api.githubApp(org), staleTime: 5 * 60_000 }),
+  githubApp: () => queryOptions({ queryKey: qk.githubApp, queryFn: api.githubApp, staleTime: 60_000 }),
+  githubAppSettings: () => queryOptions({ queryKey: qk.githubAppSettings, queryFn: api.githubAppSettings }),
+  githubInstallations: (org: string) =>
+    queryOptions({ queryKey: qk.githubInstallations(org), queryFn: () => api.githubInstallations(org), staleTime: 60_000 }),
   // The API caches repositories for a minute; no point asking more often.
   githubRepos: (org: string) =>
     queryOptions({ queryKey: qk.githubRepos(org), queryFn: () => api.githubRepos(org), staleTime: 60_000, retry: false }),
