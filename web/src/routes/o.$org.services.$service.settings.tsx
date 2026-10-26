@@ -333,7 +333,7 @@ function SettingsCard({
   children: React.ReactNode
 }) {
   return (
-    <section className={cn('min-w-0 overflow-hidden rounded-lg border bg-surface-medium shadow-xs', danger ? 'border-danger-line' : 'border-border-light')}>
+    <section className="min-w-0 overflow-hidden rounded-lg bg-surface-medium shadow-xs">
       <div className="flex flex-col gap-5 p-5 sm:p-6">
         <div className="flex items-start gap-2.5">
           {icon && <span className={cn('mt-1 shrink-0 [&_svg]:size-[18px]', danger ? 'text-danger-fg' : 'text-description')}>{icon}</span>}
@@ -348,7 +348,7 @@ function SettingsCard({
         <div
           className={cn(
             'flex flex-col gap-3 border-t px-5 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6',
-            danger ? 'border-danger-line bg-danger-wash' : 'border-border-light bg-fill-weak',
+            'border-border-light bg-fill-weak',
           )}
         >
           {footer}

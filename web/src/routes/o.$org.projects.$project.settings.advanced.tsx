@@ -3,7 +3,6 @@ import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
@@ -36,7 +35,7 @@ function DangerZone() {
     onError: (e) => toastError(t, e),
   })
   return (
-    <Card className="border-danger-border">
+    <Card>
       <CardHeader className={SEC_HEAD} title={t.project.deleteProject} description={t.project.deleteProjectHint} />
       <CardBody className={SEC_BODY}>
         <ProjectDeleteImpact org={org} project={projectId} />
@@ -55,7 +54,7 @@ function DangerZone() {
           </form>
         )}
       </CardBody>
-      <CardFooter className={cn(SEC_FOOT, 'border-danger-border')}>
+      <CardFooter className={SEC_FOOT}>
         <span className="min-w-0 font-desc text-sm text-description">{isOwner ? t.deleteImpact.offline : t.projectSettings.deleteOwnerOnly}</span>
         {isOwner && (
           <Button variant="danger" size="sm" className="shrink-0" disabled={confirm !== project.name} loading={del.isPending} onClick={() => del.mutate()}>

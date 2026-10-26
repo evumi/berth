@@ -120,6 +120,15 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		// safe to log; they are still not sent to the client.
 		s.log.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 	}
+	if e.Status == http.StatusForbidden {
+		// A 403 is a refusal the user sees as "no permission"; record which one (no bodies, no
+		// secrets) so an unexpected one can be traced.
+		uid := ""
+		if u := auth.UserFrom(r.Context()); u != nil {
+			uid = u.ID
+		}
+		s.log.WarnContext(r.Context(), "request forbidden", "method", r.Method, "path", r.URL.Path, "user", uid, "reason", e.Message)
+	}
 	var b errorBody
 	b.Error.Code, b.Error.Message, b.Error.Field = e.Code, e.Message, e.Field
 	writeJSON(w, e.Status, b)
