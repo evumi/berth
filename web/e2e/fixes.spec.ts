@@ -168,8 +168,8 @@ test('logs: the paused buffer is capped and says how much it left out', async ({
   await mock(page, (m) => m.burstLogs(6000))
   const footer = page.getByText(/已暂停，有 \d+ 条新日志/)
   await expect(footer).toContainText('已暂停，有 5000 条新日志')
-  const omitted = Number((await footer.innerText()).match(/已省略 (\d+) 行/)?.[1])
-  expect(omitted).toBeGreaterThanOrEqual(1000)
+  // The buffer is full (5000) before the burst's last lines arrive; wait for the count to settle.
+  await expect.poll(async () => Number((await footer.innerText()).match(/已省略 (\d+) 行/)?.[1])).toBeGreaterThanOrEqual(1000)
   await page.getByRole('button', { name: '继续' }).first().click()
   await expect(page.getByText('5000 行')).toBeVisible()
   await expect(page.getByText(/已省略/)).toHaveCount(0)
