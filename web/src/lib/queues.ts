@@ -155,6 +155,8 @@ export type AlarmTopic = 'set' | 'receive'
 export interface Snippet {
   id: string
   label: string
+  /** For the highlighter (components/code-block.tsx). */
+  lang: 'javascript' | 'go' | 'bash' | 'python'
   code: string
 }
 
@@ -192,6 +194,7 @@ export function queueSnippets(queue: string, path?: string): Record<QueueTopic, 
       {
         id: 'sdk',
         label: '@evumi/berth',
+        lang: 'javascript',
         code: `import { queue } from '@evumi/berth'
 
 // Reads BERTH_CONFIG_URL and BERTH_CONFIG_TOKEN from the environment.
@@ -204,6 +207,7 @@ await ${v}.sendBatch([{ body: { to: 'a@example.com' } }, { body: { to: 'b@exampl
       {
         id: 'fetch',
         label: 'fetch',
+        lang: 'javascript',
         code: `const res = await fetch(\`\${process.env.BERTH_CONFIG_URL}/v1/queues/${q}/messages\`, {
   method: 'POST',
   headers: {
@@ -222,6 +226,7 @@ const { id } = await res.json()`,
       {
         id: 'go',
         label: 'Go',
+        lang: 'go',
         code: `import "github.com/evumi/berth/sdk/go/berth"
 
 // Reads BERTH_CONFIG_URL and BERTH_CONFIG_TOKEN from the environment.
@@ -233,6 +238,7 @@ err := berth.Queue("${q}").Send(ctx, map[string]any{
       {
         id: 'curl',
         label: 'curl',
+        lang: 'bash',
         code: `curl -X POST "$BERTH_CONFIG_URL/v1/queues/${q}/messages" \\
   -H "Authorization: Bearer $BERTH_CONFIG_TOKEN" \\
   -H 'Content-Type: application/json' \\
@@ -243,6 +249,7 @@ err := berth.Queue("${q}").Send(ctx, map[string]any{
       {
         id: 'node',
         label: 'Node',
+        lang: 'javascript',
         code: `import express from 'express'
 import { createHandler, toNodeHandler } from '@evumi/berth'
 
@@ -271,6 +278,7 @@ app.listen(3000)
       {
         id: 'go',
         label: 'Go',
+        lang: 'go',
         code: `import (
 	"context"
 	"net/http"
@@ -299,6 +307,7 @@ func main() {
       {
         id: 'python',
         label: 'Python',
+        lang: 'python',
         code: `${PY_VERIFY}
 
 @app.post("${p}")
@@ -320,6 +329,7 @@ def consume():
       {
         id: 'sdk',
         label: '@evumi/berth',
+        lang: 'javascript',
         code: `import { queue } from '@evumi/berth'
 
 const ${v} = queue('${q}')
@@ -347,6 +357,7 @@ for (;;) {
       {
         id: 'curl',
         label: 'curl',
+        lang: 'bash',
         code: `# Take up to 10 messages for 60 s
 curl -X POST "$BERTH_CONFIG_URL/v1/queues/${q}/messages/pull" \\
   -H "Authorization: Bearer $BERTH_CONFIG_TOKEN" \\
@@ -371,6 +382,7 @@ export function alarmSnippets(path?: string): Record<AlarmTopic, Snippet[]> {
       {
         id: 'sdk',
         label: '@evumi/berth',
+        lang: 'javascript',
         code: `import { alarm } from '@evumi/berth'
 
 // One alarm per key: setting it again moves it.
@@ -384,6 +396,7 @@ await alarm('order:5521').deleteAlarm() // paid in time: cancel it`,
       {
         id: 'go',
         label: 'Go',
+        lang: 'go',
         code: `import "github.com/evumi/berth/sdk/go/berth"
 
 a := berth.Alarm("order:5521")
@@ -394,6 +407,7 @@ err = a.Delete(ctx)`,
       {
         id: 'curl',
         label: 'curl',
+        lang: 'bash',
         code: `curl -X PUT "$BERTH_CONFIG_URL/v1/alarms/order:5521" \\
   -H "Authorization: Bearer $BERTH_CONFIG_TOKEN" \\
   -H 'Content-Type: application/json' \\
@@ -407,6 +421,7 @@ curl -X DELETE "$BERTH_CONFIG_URL/v1/alarms/order:5521" \\
       {
         id: 'node',
         label: 'Node',
+        lang: 'javascript',
         code: `import express from 'express'
 import { createHandler, toNodeHandler } from '@evumi/berth'
 
@@ -425,6 +440,7 @@ app.listen(3000)`,
       {
         id: 'go',
         label: 'Go',
+        lang: 'go',
         code: `http.Handle("POST ${p}", berth.Handler(berth.Handlers{
 	Alarm: func(ctx context.Context, a *berth.AlarmInfo) error {
 		// a.Key, a.Data, a.RetryCount, a.IsRetry; an error retries it
@@ -435,6 +451,7 @@ app.listen(3000)`,
       {
         id: 'python',
         label: 'Python',
+        lang: 'python',
         code: `${PY_VERIFY}
 
 @app.post("${p}")

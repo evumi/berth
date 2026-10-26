@@ -45,9 +45,49 @@ export interface CodeEditorProps {
   testId?: string
   /** Extra textarea attributes (password-manager opt-outs and the like). */
   inputProps?: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { [k: `data-${string}`]: string | undefined }
+  /** Optional header row: a coloured dot, a title, a file name, and actions on the right. */
+  title?: React.ReactNode
+  filename?: string
+  dot?: PanelDot
+  headerActions?: React.ReactNode
 }
 
-const LH = 20 // line height, px (leading-5)
+export type PanelDot = 'neutral' | 'added' | 'removed' | 'changed'
+
+const DOT: Record<PanelDot, string> = {
+  neutral: 'bg-fill-strong',
+  added: 'bg-success',
+  removed: 'bg-danger',
+  changed: 'bg-warning',
+}
+
+/** The header row the editor panel and code blocks share: "● Title  file.json ……… actions". */
+export function PanelHeader({
+  title,
+  filename,
+  dot,
+  actions,
+  className,
+}: {
+  title?: React.ReactNode
+  filename?: string
+  dot?: PanelDot
+  actions?: React.ReactNode
+  className?: string
+}) {
+  return (
+    <div className={cn('flex min-h-10 min-w-0 items-center gap-2 py-1.5 pl-3.5 pr-1.5', className)}>
+      <div className="flex min-w-0 flex-1 items-baseline gap-2">
+        {dot && <span aria-hidden className={cn('size-2 shrink-0 translate-y-[-1px] self-center rounded-full', DOT[dot])} />}
+        {title && <span className="shrink-0 text-sm font-semibold text-title">{title}</span>}
+        {filename && <span className="min-w-0 truncate font-mono text-xs text-description">{filename}</span>}
+      </div>
+      {actions && <div className="flex shrink-0 items-center gap-0.5">{actions}</div>}
+    </div>
+  )
+}
+
+const LH = 22 // line height, px (~1.7 at 13px)
 const PAD = 12 // top/bottom and left padding, px
 const OVERSCAN = 8
 const ENGINE: Partial<Record<CodeLanguage, EngineLang>> = { json: 'json', yaml: 'yaml', shell: 'bash' }
@@ -63,7 +103,35 @@ const ENV_COLOR: Record<string, string> = {
 }
 
 // Shared by the textarea and the highlighted layer: any difference misaligns the caret.
-const textCls = 'font-mono text-[13px] leading-5 [font-variant-ligatures:none] [tab-size:2] whitespace-pre'
+const textCls = 'font-mono text-[13px] leading-[22px] [font-variant-ligatures:none] [tab-size:2] whitespace-pre'
+const INDENT = 2 // columns per indent guide (tab-size 2)
+
+/** Leading whitespace in columns (a tab reaches the next multiple of 2), or -1 for a blank line. */
+function indentOf(line: string): number {
+  let col = 0
+  for (const ch of line) {
+    if (ch === ' ') col++
+    else if (ch === '\t') col += INDENT - (col % INDENT)
+    else return col
+  }
+  return -1
+}
+
+/** Indent guides for line i: a blank line takes the smaller indent of its neighbours (as editors do). */
+function guidesAt(lines: string[], i: number): number {
+  let ind = indentOf(lines[i] ?? '')
+  if (ind < 0) {
+    const near = (step: number) => {
+      for (let j = i + step, k = 0; j >= 0 && j < lines.length && k < 200; j += step, k++) {
+        const v = indentOf(lines[j]!)
+        if (v >= 0) return v
+      }
+      return 0
+    }
+    ind = Math.min(near(-1), near(1))
+  }
+  return Math.floor(ind / INDENT)
+}
 
 /** Line tokens for the visible range: the engine's incremental tokenizer, the .env tokenizer, or plain. */
 function useLineTokens(language: CodeLanguage, value: string, lines: string[]): (i: number) => Tok[] {
@@ -111,6 +179,10 @@ export const CodeEditor = React.forwardRef<HTMLTextAreaElement, CodeEditorProps>
     className,
     testId,
     inputProps,
+    title,
+    filename,
+    dot,
+    headerActions,
     ...aria
   },
   fwd,
@@ -245,8 +317,12 @@ export const CodeEditor = React.forwardRef<HTMLTextAreaElement, CodeEditorProps>
   for (let i = first; i < last; i++) {
     const y = PAD + i * LH
     const mk = byLine.get(i + 1)
+    const guides: React.ReactNode[] = []
+    for (let k = 0, g = guidesAt(lines, i); k < g; k++)
+      guides.push(<span key={`g${k}`} className="absolute inset-y-0 w-px bg-[var(--hl-guide)]" style={{ left: `calc(${PAD}px + ${k * INDENT}ch)` }} />)
     rows.push(
-      <div key={i} className="absolute left-0" style={{ top: y, paddingLeft: PAD }}>
+      <div key={i} className="absolute left-0" style={{ top: y, height: LH, paddingLeft: PAD }}>
+        {guides}
         {tokens(i).map((tk, j) => (
           <span key={j} style={{ color: tk.color ?? 'var(--hl-fg)', fontStyle: tk.italic ? 'italic' : undefined, fontWeight: tk.bold ? 600 : undefined }}>
             {tk.text}
@@ -258,9 +334,9 @@ export const CodeEditor = React.forwardRef<HTMLTextAreaElement, CodeEditorProps>
       <div
         key={i}
         className={cn(
-          'absolute inset-x-0 pr-2 text-right',
+          'absolute inset-x-0 pr-1 text-right',
           mk && (mk.tone === 'warning' ? 'text-warning-fg' : 'font-semibold text-danger-fg'),
-          !mk && focused && i === caretLine && 'text-subtitle',
+          !mk && focused && i === caretLine && 'text-[var(--hl-gutter-active)]',
         )}
         style={{ top: y }}
         title={mk?.message}
@@ -275,15 +351,19 @@ export const CodeEditor = React.forwardRef<HTMLTextAreaElement, CodeEditorProps>
   return (
     <div
       className={cn(
-        'flex min-w-0 flex-col overflow-hidden rounded-lg border bg-[var(--hl-bg)] transition-[border-color,box-shadow] duration-100',
-        hasError ? 'border-danger' : 'border-border',
-        'focus-within:border-focus focus-within:shadow-[0_0_0_3px_var(--focus-ring,transparent)]',
+        // Borderless panel. Focus is a hairline ring (the caret line shows where you are); an
+        // error is a quiet danger ring, kept while focused.
+        'flex min-w-0 flex-col overflow-hidden rounded-lg bg-[var(--hl-panel)] transition-shadow duration-100',
+        hasError
+          ? 'shadow-[inset_0_0_0_1px_var(--danger-border)]'
+          : 'focus-within:shadow-[inset_0_0_0_1px_var(--border-light)]',
         className,
       )}
       data-code-language={language}
     >
+      {(title || filename || headerActions) && <PanelHeader title={title} filename={filename} dot={dot} actions={headerActions} className="-mb-1.5" />}
       <div className="relative flex min-w-0" style={{ height }}>
-        <div aria-hidden className={cn('relative shrink-0 select-none overflow-hidden border-r border-border-light bg-fill-weak text-helper tabular-nums', textCls)} style={{ width: `calc(${digits}ch + 20px)` }}>
+        <div aria-hidden className={cn('relative shrink-0 select-none overflow-hidden text-[var(--hl-gutter)] tabular-nums', textCls)} style={{ width: `calc(${digits}ch + 20px)` }}>
           <div ref={gutter} className="absolute inset-0 will-change-transform">
             {nums}
           </div>
@@ -354,7 +434,7 @@ export const CodeEditor = React.forwardRef<HTMLTextAreaElement, CodeEditorProps>
         </p>
       )}
       {showMarkerList && listed.length > 0 && (
-        <ul id={listId} className="flex flex-col gap-0.5 border-t border-border-light bg-fill-weak px-2 py-1.5" data-testid={testId ? `${testId}-markers` : undefined}>
+        <ul id={listId} className="flex flex-col gap-0.5 border-t border-border-light px-2 py-1.5" data-testid={testId ? `${testId}-markers` : undefined}>
           {listed.slice(0, 5).map((m, i) => (
             <li key={i} className="min-w-0">
               <button

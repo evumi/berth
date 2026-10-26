@@ -6,5 +6,8 @@ export interface Tok {
   bold?: boolean
 }
 
-/** Languages the Highlights engine lexes for us. */
-export type EngineLang = 'json' | 'yaml' | 'bash'
+/**
+ * Languages the Highlights engine lexes for us. The WebAssembly module carries all its lexers;
+ * these are the ones the panel shows (each checked to tokenize in the browser).
+ */
+export type EngineLang = 'json' | 'yaml' | 'bash' | 'javascript' | 'go' | 'python'

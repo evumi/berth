@@ -97,6 +97,20 @@ test('config review: the diff view renders side by side, highlighted', async ({ 
   await expect(diff.locator('[data-line-type="change-addition"]').first()).toBeVisible()
   // Same engine and theme as the editor: token colours are the --hl-* variables.
   await expect(diff.locator('span[style*="--hl-key"]', { hasText: '"e2e_flag"' }).first()).toBeVisible()
+  // Counts by kind and the changed JSON paths beside the diff.
+  const dlg = page.getByRole('dialog')
+  await expect(dlg.getByTestId('config-diff-summary')).toHaveText(zh.editor.diffAdded(1))
+  await expect(dlg.getByTestId('config-diff-paths').getByRole('listitem')).toHaveCount(1)
+  await expect(dlg.getByTestId('config-diff-paths')).toContainText('/e2e_flag')
+  await expect(dlg.getByTestId('config-diff-paths')).toContainText('{"enabled":true}')
+  await expect(dlg.getByTestId('config-diff-counts')).toHaveText('-0+3')
+  // Stacked and wrapped on request.
+  await dlg.getByRole('radio', { name: zh.editor.stacked }).click()
+  await expect(diff).toHaveAttribute('data-layout', 'unified')
+  const wrap = dlg.getByRole('button', { name: zh.editor.wrap })
+  await wrap.click()
+  await expect(wrap).toHaveAttribute('aria-pressed', 'true')
+  await expect(diff.locator('[data-overflow="wrap"]').first()).toBeAttached()
   await page.keyboard.press('Escape')
 
   // A saved version compares against the current one in the same view.
@@ -207,6 +221,24 @@ test('kv editor: JSON values are highlighted, and the first Esc releases Tab ins
   await expect(dialog).toHaveCount(0)
 })
 
+test('code examples are highlighted in each language they are written in', async ({ page }) => {
+  const hl = (testId: string, token: string, text: string) => page.getByTestId(testId).locator(`span[style*="--hl-${token}"]`, { hasText: text }).first()
+  await page.goto(`${ORG}/projects/prj_shop/kv`)
+  await expect(hl('kv-snippet', 'keyword', 'import')).toBeVisible() // javascript
+  await page.getByTestId('kv-connect').getByRole('radio', { name: 'go-redis' }).click()
+  await expect(hl('kv-snippet', 'string', '"BERTH_KV_URL"')).toBeVisible() // go
+  await page.getByTestId('kv-connect').getByRole('radio', { name: 'Python' }).click()
+  await expect(hl('kv-snippet', 'keyword', 'import')).toBeVisible() // python
+  await expect(hl('kv-snippet', 'string', '"BERTH_KV_URL"')).toBeVisible()
+
+  await page.goto(`${ORG}/projects/prj_shop/queues`)
+  await page.getByTestId('queue-usage').getByRole('radio', { name: 'curl' }).first().click()
+  await expect(hl('queue-snippet', 'string', 'Content-Type')).toBeVisible() // bash
+
+  await page.goto(`${ORG}/projects/prj_shop/cron?cron=on`)
+  await expect(hl('cron-snippet', 'key', '"crons"')).toBeVisible() // json
+})
+
 test('compose import and command arguments use the code views', async ({ page }) => {
   await page.goto(`${ORG}/projects/prj_shop/compose`)
   const yaml = page.getByLabel('docker-compose.yml')
@@ -251,9 +283,10 @@ test.describe('phone', () => {
 test('dark mode: highlight colours follow the theme tokens', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('berth_theme', 'dark'))
   await page.goto(`${ORG}/projects/prj_shop/config`)
-  await page.getByTestId('config-editor').fill('{"k": 1}')
+  await page.getByTestId('config-editor').fill('{"k": "v"}')
   const key = page.locator('[data-code-language="json"] span[style*="--hl-key"]', { hasText: '"k"' })
   await expect(key).toBeVisible()
-  // --hl-key is --tty-4: #6fb1ff in dark mode.
-  await expect(key).toHaveCSS('color', 'rgb(111, 177, 255)')
+  const str = page.locator('[data-code-language="json"] span[style*="--hl-string"]', { hasText: '"v"' })
+  // --hl-string is --tty-4: #6fb1ff in dark mode.
+  await expect(str).toHaveCSS('color', 'rgb(111, 177, 255)')
 })

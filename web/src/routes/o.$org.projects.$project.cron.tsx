@@ -26,11 +26,12 @@ import { errorText, fmtDateTime, fmtDuration, relTime, useLang, useT, type Lang 
 import type { Messages } from '@/i18n/zh'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
-import { CopyButton, Dot, ErrorState, PageHeader, Segmented } from '@/components/common'
+import { Dot, ErrorState, PageHeader, Segmented } from '@/components/common'
 import { EnvTabs } from '@/components/env-tabs'
 import { visibleEnvs } from '@/components/preview'
 import { CapabilityEmpty } from '@/components/capabilities'
 import { CommandEditor } from '@/components/command-editor'
+import { CodeBlock } from '@/components/code-block'
 import { ConfirmDialog } from '@/components/confirm'
 import { TerminalLog } from '@/components/deploy'
 import { useUserName } from '@/components/deployment'
@@ -1059,9 +1060,12 @@ function FilesCard() {
         }
       />
       <CardBody className="flex flex-col gap-3">
-        <div className="min-w-0 overflow-hidden rounded-lg border border-border-light bg-fill-weak">
-          <div className="flex items-center justify-between gap-2 border-b border-border-light py-1 pl-1 pr-1">
-            <div className="min-w-0 overflow-x-auto scrollbar-none">
+        <CodeBlock
+          code={code}
+          language={which === 'signature' ? 'javascript' : 'json'}
+          testId="cron-snippet"
+          note={which === 'signature' && <p className="px-3.5 pb-1.5 font-desc text-sm text-description">{t.cron.signatureBody}</p>}
+          tabs={
               <Segmented<Snippet>
                 size="sm"
                 value={which}
@@ -1073,14 +1077,8 @@ function FilesCard() {
                 ]}
                 className="border-transparent bg-transparent"
               />
-            </div>
-            <CopyButton value={code} className="shrink-0" />
-          </div>
-          {which === 'signature' && <p className="px-3 pt-2.5 font-desc text-sm text-description">{t.cron.signatureBody}</p>}
-          <pre className="overflow-x-auto p-3 font-mono text-xs leading-5 text-title scrollbar-thin" data-testid="cron-snippet">
-            {code}
-          </pre>
-        </div>
+          }
+        />
         <ul className="flex flex-col gap-1 font-desc text-sm text-description">
           <li>{t.cron.predeployNote}</li>
           <li>{t.cron.vercelNote}</li>

@@ -62,6 +62,7 @@ import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from './ui/feedback'
 import { Field, Input, NativeSelect } from './ui/input'
 import { CodeEditor } from './code-editor'
+import { CodeBlock } from './code-block'
 import { TabCount, tabCls, tabListCls } from './ui/tabs'
 
 export interface QueueCtx {
@@ -1558,23 +1559,21 @@ function SnippetBox({ topics, value, onTopic, snippets }: { topics: { value: str
       <div className="min-w-0 overflow-x-auto scrollbar-none">
         <Segmented size="sm" value={value} onChange={onTopic} options={topics} />
       </div>
-      <div className="min-w-0 overflow-hidden rounded-lg border border-border-light bg-fill-weak">
-        <div className="flex items-center justify-between gap-2 border-b border-border-light p-1">
-          <div className="min-w-0 overflow-x-auto scrollbar-none">
-            <Segmented
-              size="sm"
-              value={snippet.id}
-              onChange={(v) => setLang((p) => ({ ...p, [value]: v }))}
-              options={snippets.map((s) => ({ value: s.id, label: s.label }))}
-              className="border-transparent bg-transparent"
-            />
-          </div>
-          <CopyButton value={snippet.code} className="shrink-0" />
-        </div>
-        <pre className="max-h-[28rem] overflow-auto p-3 font-mono text-xs leading-5 text-title scrollbar-thin" data-testid="queue-snippet">
-          {snippet.code}
-        </pre>
-      </div>
+      <CodeBlock
+        code={snippet.code}
+        language={snippet.lang}
+        testId="queue-snippet"
+        preClassName="max-h-[28rem] overflow-y-auto"
+        tabs={
+          <Segmented
+            size="sm"
+            value={snippet.id}
+            onChange={(v) => setLang((p) => ({ ...p, [value]: v }))}
+            options={snippets.map((s) => ({ value: s.id, label: s.label }))}
+            className="border-transparent bg-transparent"
+          />
+        }
+      />
     </>
   )
 }
