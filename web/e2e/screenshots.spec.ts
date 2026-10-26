@@ -128,12 +128,13 @@ for (const [vp, size] of Object.entries(viewports)) {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
         await page.goto(`${ORG}/projects/prj_shop`)
-        await page.getByRole('button', { name: '项目设置' }).click()
-        const dialog = page.getByRole('dialog')
+        await page.getByRole('link', { name: '项目设置' }).click()
+        await page.getByRole('navigation', { name: '设置分区' }).getByRole('link', { name: '预览与保护' }).click()
+        const dialog = page.getByRole('main')
         await expect(dialog.getByText('复制到预览环境的变量')).toBeVisible()
         await expect(dialog.getByRole('checkbox', { name: 'LOG_LEVEL' })).toBeChecked()
         await dialog.getByRole('checkbox', { name: 'DATABASE_URL' }).check()
-        await shot(page, n('19-project-preview-settings'), false)
+        await shot(page, n('19-project-preview-settings'))
         await dialog.getByRole('button', { name: '保存' }).click()
         expect((await mockRequest(page, 'PATCH', /\/projects\/prj_shop$/)).body.preview_copy_keys).toEqual([
           'DATABASE_URL',
@@ -145,8 +146,8 @@ for (const [vp, size] of Object.entries(viewports)) {
       test('project protection settings', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
-        await page.goto(`${ORG}/projects/prj_shop?settings=1`)
-        const dialog = page.getByRole('dialog')
+        await page.goto(`${ORG}/projects/prj_shop/settings/previews`)
+        const dialog = page.getByRole('main')
         await expect(dialog.getByRole('heading', { name: '部署保护' })).toBeVisible()
         // Server defaults: previews protected, production open, toolbar on previews only.
         await expect(dialog.getByRole('switch', { name: '保护预览环境' })).toBeChecked()
@@ -159,8 +160,9 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(dialog.getByRole('switch', { name: '保护生产环境' })).toBeChecked()
         await dialog.getByRole('heading', { name: '预览工具栏' }).scrollIntoViewIfNeeded()
         await shot(page, n('31-project-protection'), false)
-        // Production is protected now: its header offers share links.
-        await page.keyboard.press('Escape')
+        // Production is protected now: the share links list says so, and its header offers share links.
+        if (vp === 'desktop') await expect(page.getByTestId('share-link-envs').getByRole('listitem').filter({ hasText: '生产' }).getByText('受保护')).toBeVisible()
+        await page.getByRole('navigation', { name: '服务' }).getByRole('link', { name: '服务', exact: true }).click()
         await expect(page.getByRole('button', { name: '分享链接' })).toBeVisible()
       })
 
@@ -247,8 +249,8 @@ for (const [vp, size] of Object.entries(viewports)) {
       test('config tokens in project settings', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
-        await page.goto(`${ORG}/projects/prj_shop?settings=1`)
-        const dialog = page.getByRole('dialog')
+        await page.goto(`${ORG}/projects/prj_shop/settings/config`)
+        const dialog = page.getByRole('main')
         const section = dialog.getByTestId('config-tokens')
         await section.scrollIntoViewIfNeeded()
         await expect(section.getByText('pr-42')).toBeVisible()
@@ -959,14 +961,85 @@ for (const [vp, size] of Object.entries(viewports)) {
       test('project delete: what goes', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
-        await page.goto(`${ORG}/projects/prj_shop`)
-        await page.getByRole('button', { name: '项目设置' }).click()
-        const dialog = page.getByRole('dialog')
-        const impact = dialog.getByTestId('delete-impact')
+        await page.goto(`${ORG}/projects/prj_shop/settings/advanced`)
+        const impact = page.getByTestId('delete-impact')
         await expect(impact.getByText(/删除这些服务的数据卷：main-db/)).toBeVisible()
-        await expect(dialog.getByText('关闭后，现有的预览环境会立即删除（容器和数据卷）。')).toBeVisible()
-        await impact.scrollIntoViewIfNeeded()
-        await shot(page, n('19d-project-delete'), false)
+        const del = page.getByRole('button', { name: '删除项目' })
+        await expect(del).toBeDisabled()
+        await page.getByRole('textbox', { name: '输入 在线商城 以确认' }).fill('在线商城')
+        await expect(del).toBeEnabled()
+        await shot(page, n('19d-project-delete'))
+        if (darkOnly) return
+        await del.click()
+        await mockRequest(page, 'DELETE', /\/projects\/prj_shop$/)
+        await expect(page).toHaveURL(new RegExp(`${ORG}$`))
+      })
+
+      test('project settings: general', async ({ page }) => {
+        test.skip(darkOnly && vp === 'mobile')
+        await prep(page, theme)
+        await page.goto(`${ORG}/projects/prj_shop/settings`)
+        const name = page.getByRole('textbox', { name: '项目名称' })
+        await expect(name).toHaveValue('在线商城')
+        await shot(page, n('19e-project-settings-general'))
+        if (darkOnly) return
+        await name.fill('新商城')
+        await page.getByRole('button', { name: '保存' }).click()
+        expect((await mockRequest(page, 'PATCH', /\/projects\/prj_shop$/)).body).toEqual({ name: '新商城' })
+        if (vp === 'desktop') await expect(page.getByRole('banner').getByText('新商城')).toBeVisible()
+      })
+
+      test('capabilities settings', async ({ page }) => {
+        await prep(page, theme)
+        await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
+        await expect(page.getByTestId('valkey-status')).toHaveText('运行中')
+        await expect(page.getByRole('switch', { name: 'KV 存储' })).toBeChecked()
+        await shot(page, n('50-capabilities'))
+        if (vp === 'mobile') return
+        await page.getByRole('switch', { name: 'KV 存储' }).click()
+        const dialog = page.getByRole('dialog', { name: '关闭后会删除 Valkey 实例和里面的数据' })
+        await dialog.getByRole('textbox').fill('在线商城')
+        await shot(page, n('51-capabilities-confirm'), false)
+        if (darkOnly) return
+        await dialog.getByRole('button', { name: '关闭并删除数据' }).click()
+        expect((await mockRequest(page, 'PUT', /\/capabilities\/kv$/)).body).toEqual({ enabled: false, confirm: '在线商城' })
+      })
+
+      test('capabilities: Valkey being created, and failed', async ({ page }) => {
+        test.skip(darkOnly || vp === 'mobile')
+        await prep(page, theme)
+        await page.goto(`${ORG}/projects/prj_shop/settings/capabilities?valkey=provisioning`)
+        await expect(page.getByTestId('valkey-status')).toHaveText('正在创建')
+        await expect(page.getByRole('switch', { name: '队列' })).toBeDisabled()
+        await shot(page, n('52-capabilities-provisioning'))
+        await page.goto(`${ORG}/projects/prj_shop/settings/capabilities?valkey=failed`)
+        await expect(page.getByText('no node has 64 MB of free memory')).toBeVisible()
+        await shot(page, n('53-capabilities-failed'))
+      })
+
+      test('capability empty states and coming soon', async ({ page }) => {
+        test.skip(darkOnly && vp === 'mobile')
+        await prep(page, theme)
+        await page.goto(`${ORG}/projects/prj_blog/kv`)
+        await expect(page.getByRole('button', { name: '开启 KV' })).toBeVisible()
+        await shot(page, n('54-kv-empty-state'))
+        await page.goto(`${ORG}/projects/prj_blog/queues`)
+        await expect(page.getByRole('button', { name: '开启队列' })).toBeVisible()
+        await shot(page, n('55-queues-empty-state'))
+        await page.goto(`${ORG}/projects/prj_internal/cron`)
+        await expect(page.getByTestId('coming-soon')).toBeVisible()
+        await shot(page, n('56-cron-coming-soon'))
+      })
+
+      test('KV page', async ({ page }) => {
+        test.skip(darkOnly && vp === 'mobile')
+        await prep(page, theme)
+        await page.goto(`${ORG}/projects/prj_shop/kv`)
+        await expect(page.getByTestId('kv-keys').getByText('greeting', { exact: true })).toBeVisible()
+        await shot(page, n('57-kv'))
+        await page.getByTestId('kv-keys').getByRole('button', { name: '修改 config:feature-flags' }).click()
+        await expect(page.getByRole('dialog').getByLabel('值')).toHaveValue(/checkout_v2/)
+        await shot(page, n('58-kv-edit'), false)
       })
 
       test('service settings: volume overlap', async ({ page }) => {
