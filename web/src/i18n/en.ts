@@ -41,6 +41,7 @@ export const en: Messages = {
     copied: 'Copied',
     copyFailed: 'Could not copy. Select the text and copy it by hand.',
     retry: 'Try again',
+    assetLoadFailed: 'Page resources could not be loaded. Reload the page to try again.',
     loading: 'Loading…',
     optional: 'optional',
     edit: 'Edit',

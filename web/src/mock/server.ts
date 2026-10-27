@@ -1723,7 +1723,11 @@ if (updMode === 'running')
     available: false,
     upgrade: { state: 'agents', target: 'v0.5.0', started_at: F.ago(3), agents: { total: 4, done: 1, failed: 0, node: 'home-nas' } },
   })
-let upgradeStarted = 0
+// Reconstruct this mock upgrade across the real document reload after a panel restart.
+// Store only its clock; credentials and settings stay in memory.
+const mockUpgradeKey = `berth_mock_upgrade_${updMode}_${U.latest}`
+let upgradeStarted = Number(sessionStorage.getItem(mockUpgradeKey)) || 0
+if (upgradeStarted) U.upgrade = { state: 'downloading', target: U.latest, started_at: new Date(upgradeStarted).toISOString() }
 let updateTokenChanged = false
 const STEP_MS = 1500
 function updateState(): UpdateStatus | 'away' {
@@ -1831,6 +1835,7 @@ on('POST', '/updates/upgrade', (_m, b) => {
   if (!U.available || b?.version !== U.latest) return err(409, 'conflict', 'version is not the available update')
   if (!U.signed && !b?.allow_unsigned) return err(422, 'invalid', 'the release is not signed', 'allow_unsigned')
   upgradeStarted = Date.now()
+  sessionStorage.setItem(mockUpgradeKey, String(upgradeStarted))
   U.upgrade = { state: 'downloading', target: U.latest, started_at: new Date().toISOString() }
   return json(202, updateState())
 })

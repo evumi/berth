@@ -6,6 +6,21 @@ import { fileURLToPath, URL } from 'node:url'
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url))
 
+// Route module failures use Berth's single recovery guard. Replace only the router's internal
+// lazy component helper; all its public imports and other implementation modules stay intact.
+function routeLazyRecovery(): Plugin {
+  const target = here('./src/lib/lazy-route-component.tsx')
+  return {
+    name: 'berth:route-lazy-recovery',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (!/^\.\/lazyRouteComponent(?:\.js|\.tsx)?$/.test(source)) return null
+      if (!importer || !/\/node_modules\/@tanstack\/react-router\/(?:dist\/esm|src)\//.test(importer.replace(/\\/g, '/'))) return null
+      return target
+    },
+  }
+}
+
 // The diff view (@pierre/diffs) creates <style> elements for its theme inside a shadow root. The
 // panel's CSP admits <style> only with the response nonce, so two of its tiny helper modules are
 // swapped for copies that add it (src/lib/highlight/diffs-style.ts).
@@ -64,7 +79,7 @@ export default defineConfig({
   },
   optimizeDeps: {
     // Pre-bundling would bypass the resolver above in `vite dev`.
-    exclude: ['@pierre/diffs', '@pierre/highlights'],
+    exclude: ['@pierre/diffs', '@pierre/highlights', '@tanstack/react-router'],
     // ...so their CommonJS dependencies need converting explicitly.
     include: ['@pierre/diffs > lru_map'],
   },
@@ -80,6 +95,7 @@ export default defineConfig({
     assetsInlineLimit: (file) => (/\.(woff2?|ttf|otf)$/.test(file) ? false : undefined),
   },
   plugins: [
+    routeLazyRecovery(),
     diffsStyleNonce(),
     diffsWithoutShiki(),
     tanstackStart({

@@ -25,6 +25,7 @@ import { PANEL_STEPS, fmtVersion, isActive, parseNotes, restartPending, updateCh
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
 import { ErrorState, PageHeader } from '@/components/common'
+import { useUpdatedPanelReload } from '@/components/app-recovery'
 import { CodeBlock } from '@/components/code-block'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
@@ -75,6 +76,7 @@ function UpdatesPage() {
 
 function UpdatesBody({ s, away }: { s: UpdateStatus; away: boolean }) {
   const t = useT()
+  useUpdatedPanelReload(s.current)
   const active = isActive(s.upgrade.state)
   // The panel answers again on the new version: whatever the cached state says, it restarted.
   const restarting = (away && (active || restartPending(s))) || restartPending(s)

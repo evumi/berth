@@ -3,6 +3,7 @@ import { MutationCache, QueryCache, QueryClient } from '@tanstack/react-query'
 import { routeTree } from './routeTree.gen'
 import { ApiError } from './lib/api'
 import { applyCspNonce } from './lib/csp'
+import { installAssetRecovery } from './lib/app-recovery'
 
 export function getRouter() {
   applyCspNonce()
@@ -50,6 +51,7 @@ export function getRouter() {
     // Query owns caching; loaders only warm it.
     defaultPreloadStaleTime: 0,
   })
+  installAssetRecovery(() => router.state.isLoading)
   return router
 }
 

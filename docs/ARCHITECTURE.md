@@ -1700,6 +1700,12 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
 - **Automatic upgrades** (off by default): only signed releases, only inside the window
   (`HH:MM`–`HH:MM` UTC, default 03:00–05:00, may wrap midnight), never a version that already
   rolled back; audited with an empty actor.
+- **Browser recovery**: the update page reloads its document when polling observes a changed
+  running panel version, preserving the route, query and fragment. Missing lazy JS/CSS assets
+  during navigation also trigger one reload per entry bundle per tab; a persistent failure
+  offers manual document reload. Intent preloads and ordinary API errors do not reload the
+  page. The guard uses session storage; if it is unavailable, recovery stays manual. HTML
+  remains uncached while hashed assets are immutable.
 - **Proven by**: `internal/selfupdate` (semver incl. prereleases, swap/restore, checksum, size
   cap), `internal/panel/updates` (npm/GitHub fakes: publishing, 401/403/rate limit, 404 repo,
   token not sent to the storage host; signature good/bad/missing/swapped sums; tampered archive;

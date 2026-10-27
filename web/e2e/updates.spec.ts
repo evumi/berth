@@ -102,6 +102,7 @@ test.describe('updates flows', () => {
     const dialog = page.getByRole('dialog')
     await expect(dialog).toContainText('已部署的应用照常运行')
     await shot(page, 'upd-03-confirm-desktop', false)
+    const reloaded = page.waitForEvent('load', { timeout: 30_000 })
     await dialog.getByRole('button', { name: '开始升级' }).click()
     const req = await mockRequest(page, 'POST', /^\/updates\/upgrade$/)
     expect(req.body).toEqual({ version: 'v0.5.0', allow_unsigned: false })
@@ -111,6 +112,7 @@ test.describe('updates flows', () => {
     await shot(page, 'upd-04-progress-desktop')
     await expect(progress.getByText('正在重启…')).toBeVisible({ timeout: 20_000 })
     await shot(page, 'upd-05-restarting-desktop')
+    await reloaded
     await expect(progress.getByText(/节点 \d\/\d/)).toBeVisible({ timeout: 20_000 })
     await shot(page, 'upd-06-agents-desktop')
     await expect(progress.getByText('已升级到 v0.5.0')).toBeVisible({ timeout: 30_000 })

@@ -40,6 +40,7 @@ export const zh = {
     copied: '已复制',
     copyFailed: '复制失败，请手动选中复制',
     retry: '重试',
+    assetLoadFailed: '页面资源加载失败，请刷新页面重试。',
     loading: '正在加载…',
     optional: '可选',
     edit: '修改',
