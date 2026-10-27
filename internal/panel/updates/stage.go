@@ -71,7 +71,8 @@ type stageOptions struct {
 	PublicKey     string
 	AllowUnsigned bool
 	// Step reports progress ("downloading", "verifying").
-	Step func(string)
+	Step     func(string)
+	Progress func(DownloadProgress)
 	// Version runs `<panel> --version` (selfupdate.BinaryVersion).
 	Version func(ctx context.Context, bin string) (string, error)
 }
@@ -82,6 +83,9 @@ var ErrUnsigned = errors.New("the release is not signed")
 // stage downloads the archive and SHA256SUMS, checks the signature and every checksum, and
 // extracts the binaries to <data dir>/updates/<tag>/.
 func stage(ctx context.Context, dl downloader, o stageOptions) (*Staged, error) {
+	if o.Progress != nil {
+		ctx = context.WithValue(ctx, downloadProgressKey{}, o.Progress)
+	}
 	r := o.Release
 	if miss := missingAssets(r, o.Arch); len(miss) > 0 {
 		return nil, fmt.Errorf("%w: missing %s", ErrPublishing, strings.Join(miss, ", "))

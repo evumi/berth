@@ -1654,6 +1654,13 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   stored token wins). Asset downloads go to the API with `Accept: application/octet-stream`;
   GitHub redirects to a storage host, and the client drops `Authorization` on any redirect to
   another host or scheme.
+- **Download reliability**: asset transfers use a two-hour budget per asset instead of the
+  metadata client's total timeout. A 90-second no-data deadline detects stalled connections.
+  Up to four attempts reacquire the GitHub redirect and resume with `Range`; an ignored range
+  safely truncates/restarts the destination, and an invalid range is refused. Resume is scoped
+  to one running upgrade, not persisted across restarts. The update status exposes asset name,
+  bytes/total, average bytes/s and connection attempt, without credentials or signed URLs.
+  Size caps, minisign verification and SHA-256 verification remain mandatory.
 - **Signing**: the release workflow signs `SHA256SUMS` with minisign (`tools/release-sign`,
   secret `MINISIGN_SECRET_KEY`, prehashed Ed25519) into `SHA256SUMS.minisig`; the panel embeds
   the public key (`updates.ReleasePublicKey`, key id `A0CDA3D514D9BD8E`) and verifies it before

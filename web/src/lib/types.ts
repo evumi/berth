@@ -891,6 +891,7 @@ export interface UpgradeProgress {
   error?: string
   started_at?: string
   finished_at?: string
+  download?: { asset: string; received_bytes: number; total_bytes: number; bytes_per_second: number; attempt: number; updated_at: string }
   agents?: { total: number; done: number; failed: number; node?: string }
 }
 

@@ -253,3 +253,21 @@ test('GitHub App automatic fallback, explicit selection, and token priority', as
   await expect(page.getByText(/正在使用 evumi-backup/)).toHaveCount(0)
   await expect(page.locator('#upd-token')).toHaveValue('')
 })
+
+for (const mobile of [false, true]) {
+  for (const state of ['downloading', 'download_failed']) {
+    test(`download bytes and reconnect state ${state} ${mobile ? 'mobile' : 'desktop'}`, async ({ page }) => {
+      await prep(page, mobile ? 'dark' : 'light', 'zh')
+      await page.setViewportSize(mobile ? viewports.mobile : viewports.desktop)
+      await page.goto(`${ORG}/updates?mock=in&upd=${state}&admin=1`)
+      const progress = page.getByTestId('download-progress')
+      await expect(progress).toContainText('berth_v0.5.0_linux_amd64.tar.gz')
+      await expect(progress).toContainText('40.0%')
+      await expect(progress.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '40')
+      await expect(progress).toContainText('第 2 次连接')
+      await expect(progress).toContainText(state === 'downloading' ? '/s' : '下载已停止')
+      await noHorizontalScroll(page)
+      await shot(page, `upd-${state}-${mobile ? 'mobile' : 'desktop'}`)
+    })
+  }
+}

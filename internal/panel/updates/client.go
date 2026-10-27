@@ -75,7 +75,8 @@ type Client struct {
 	UserAgent string
 	// Credential is called for every API request, so short-lived App tokens are
 	// refreshed between assets. Explicit tokens are never retried as App tokens.
-	Credential func(context.Context, bool) (Credential, error)
+	Credential          func(context.Context, bool) (Credential, error)
+	downloadIdleTimeout time.Duration // zero uses the production default; overridden by tests
 }
 
 // maxMeta caps JSON metadata responses.
@@ -117,6 +118,10 @@ func (c *Client) api(ctx context.Context, token, path, accept string) (*http.Res
 }
 
 func (c *Client) apiAttempt(ctx context.Context, token, path, accept string, refresh bool) (*http.Response, error) {
+	return c.apiRequest(ctx, token, path, accept, refresh, nil)
+}
+
+func (c *Client) apiRequest(ctx context.Context, token, path, accept string, refresh bool, headers http.Header) (*http.Response, error) {
 	refreshable := false
 	if c.Credential != nil {
 		credential, err := c.Credential(ctx, refresh)
@@ -135,6 +140,9 @@ func (c *Client) apiAttempt(ctx context.Context, token, path, accept string, ref
 	req.Header.Set("Accept", accept)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	for key, values := range headers {
+		req.Header[key] = append([]string(nil), values...)
+	}
 	resp, err := c.do(req)
 	if err != nil {
 		return nil, safeRequestError("GitHub", err)
@@ -142,10 +150,14 @@ func (c *Client) apiAttempt(ctx context.Context, token, path, accept string, ref
 	switch resp.StatusCode {
 	case http.StatusOK:
 		return resp, nil
+	case http.StatusPartialContent:
+		if headers.Get("Range") != "" {
+			return resp, nil
+		}
 	case http.StatusUnauthorized:
 		resp.Body.Close()
 		if refreshable && !refresh {
-			return c.apiAttempt(ctx, "", path, accept, true)
+			return c.apiRequest(ctx, "", path, accept, true, headers)
 		}
 		return nil, &CheckError{Code: CodeTokenInvalid, Msg: "GitHub rejected the token (401): it is wrong, expired or revoked"}
 	case http.StatusForbidden, http.StatusTooManyRequests:
@@ -241,30 +253,6 @@ func (c *Client) Release(ctx context.Context, token, tag string) (*Release, erro
 		r.Assets[a.Name] = Asset{ID: a.ID, Name: a.Name, Size: a.Size}
 	}
 	return r, nil
-}
-
-// Download streams an asset into w (at most max bytes). The API answers with a redirect to a
-// storage host; the token goes only to the API host (see client redirect policy).
-func (c *Client) Download(ctx context.Context, token string, a Asset, w io.Writer, max int64) error {
-	resp, err := c.api(ctx, token, "/repos/"+c.Repo+"/releases/assets/"+strconv.FormatInt(a.ID, 10), "application/octet-stream")
-	if errors.Is(err, errNotFound) {
-		return fmt.Errorf("asset %s: %w", a.Name, ErrPublishing)
-	}
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	n, err := io.Copy(w, io.LimitReader(resp.Body, max+1))
-	if err != nil {
-		return fmt.Errorf("download %s: %w", a.Name, err)
-	}
-	if n > max {
-		return fmt.Errorf("download %s: larger than %d bytes", a.Name, max)
-	}
-	if a.Size > 0 && n != a.Size {
-		return fmt.Errorf("download %s: got %d bytes, want %d", a.Name, n, a.Size)
-	}
-	return nil
 }
 
 func (c *Client) do(req *http.Request) (*http.Response, error) {

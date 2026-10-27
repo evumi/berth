@@ -488,6 +488,15 @@ func TestUpgradeSwapsAndRestarts(t *testing.T) {
 	if u := waitState(t, f.m, StepRestart); u.Target != "v0.0.2" {
 		t.Fatalf("%+v", u)
 	}
+	progress := f.m.Status(ctx).Upgrade.Download
+	if progress == nil || progress.Asset != TarballName("v0.0.2", "amd64") || progress.ReceivedBytes != progress.TotalBytes || progress.ReceivedBytes == 0 {
+		t.Fatalf("download progress missing from status: %+v", progress)
+	}
+	// Publishing a new snapshot must not mutate a response already being encoded.
+	f.m.downloadProgress(DownloadProgress{Asset: "next", ReceivedBytes: 1})
+	if progress.Asset != TarballName("v0.0.2", "amd64") {
+		t.Fatal("published download snapshot mutated")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.audits) == 0 || f.audits[len(f.audits)-1] != "usr_admin:update.started" {

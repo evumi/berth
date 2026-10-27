@@ -1683,6 +1683,14 @@ on('DELETE', '/nodes/:n', (m) => {
 //      walks through the steps on a clock (and the panel is "away" while it restarts).
 const updMode = flag('upd', 'available')
 const U = structuredClone(F.updateStatus)
+if (updMode === 'downloading' || updMode === 'download_failed') {
+  U.upgrade = {
+    state: updMode === 'downloading' ? 'downloading' : 'failed', target: 'v0.5.0',
+    error: updMode === 'download_failed' ? 'Download connection stalled after four attempts' : '',
+    download: { asset: 'berth_v0.5.0_linux_amd64.tar.gz', received_bytes: 20 * 1024 * 1024, total_bytes: 50 * 1024 * 1024,
+      bytes_per_second: 128 * 1024, attempt: 2, updated_at: F.ago(0) },
+  }
+}
 if (updMode === 'uptodate') Object.assign(U, { latest: U.current, available: false, notes: '' })
 if (updMode === 'publishing') Object.assign(U, { available: false, publishing: true })
 if (updMode === 'unsigned') Object.assign(U, { signed: false })

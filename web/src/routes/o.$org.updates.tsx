@@ -20,7 +20,7 @@ import { api, ApiError } from '@/lib/api'
 import { secretInputProps } from '@/lib/form'
 import { q, qk } from '@/lib/queries'
 import type { NodeUpdateState, UpdateNode, UpdateStatus } from '@/lib/types'
-import { cn } from '@/lib/utils'
+import { cn, fmtBytes } from '@/lib/utils'
 import { PANEL_STEPS, fmtVersion, isActive, parseNotes, restartPending, updateCheckState, updateErrorKey, validWindowTime } from '@/lib/updates'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
@@ -338,6 +338,8 @@ function ProgressCard({ s, restarting }: { s: UpdateStatus; restarting: boolean 
   const done = u.state === 'done'
   const stepIdx = restarting ? PANEL_STEPS.indexOf('restarting') : PANEL_STEPS.indexOf(u.state as (typeof PANEL_STEPS)[number])
   const ag = u.agents
+  const download = u.download
+  const percent = download && download.total_bytes > 0 ? Math.min(100, Math.max(0, (download.received_bytes / download.total_bytes) * 100)) : null
   return (
     <Card data-testid="upgrade-progress" className={cn(failed && 'border-danger-border')}>
       <CardHeader
@@ -370,6 +372,25 @@ function ProgressCard({ s, restarting }: { s: UpdateStatus; restarting: boolean 
             )
           })}
         </ol>
+        {download && (u.state === 'downloading' || failed) && (
+          <div className="flex min-w-0 flex-col gap-2" data-testid="download-progress">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-sm">
+              <span className="min-w-0 break-all font-mono text-xs text-subtitle">{download.asset}</span>
+              <span className="tabular-nums text-description">
+                {fmtBytes(download.received_bytes)}{download.total_bytes > 0 && ` / ${fmtBytes(download.total_bytes)}`}
+                {percent !== null && ` · ${percent.toFixed(1)}%`}
+              </span>
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-fill" role="progressbar" aria-label={t.updates.downloadProgress} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined}>
+              <div className={cn('h-full rounded-full transition-[width] duration-300', failed ? 'bg-danger' : 'bg-primary')} style={{ width: `${percent ?? 0}%` }} />
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 text-xs text-description">
+              <span>{failed ? t.updates.downloadStopped : download.bytes_per_second > 0 ? `${fmtBytes(download.bytes_per_second)}/s` : t.updates.downloadConnecting}</span>
+              {download.attempt > 1 && <span>{t.updates.downloadRetry(download.attempt)}</span>}
+            </div>
+            {!failed && <p className="text-xs text-description">{t.updates.downloadHint}</p>}
+          </div>
+        )}
         {ag && ag.total > 0 && (
           <div className="flex flex-col gap-1.5">
             <div className="flex flex-wrap items-baseline justify-between gap-2 font-desc text-sm text-subtitle">

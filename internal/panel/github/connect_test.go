@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -354,9 +356,18 @@ func TestManifestFlowHotReload(t *testing.T) {
 	}
 	st := s.Status(base)
 	stJSON, _ := json.Marshal(st)
-	for _, secret := range []string{gh.WebhookSecret(), "client-secret", "PRIVATE KEY", "MII"} {
+	// A three-character PEM prefix can also occur in the random base64 ciphertext.
+	// Check a complete line from this test's actual private key instead.
+	keyLine := base64.StdEncoding.EncodeToString(x509.MarshalPKCS1PrivateKey(gh.Key))[:64]
+	for _, check := range []struct{ name, value string }{
+		{"webhook secret", gh.WebhookSecret()},
+		{"client secret", "client-secret"},
+		{"PEM header", "PRIVATE KEY"},
+		{"private key body", keyLine},
+	} {
+		secret := check.value
 		if bytes.Contains(raw, []byte(secret)) || bytes.Contains(stJSON, []byte(secret)) || strings.Contains(logs.String(), secret) {
-			t.Fatalf("%q leaked (db %v, status %v, logs %v)", secret, bytes.Contains(raw, []byte(secret)), bytes.Contains(stJSON, []byte(secret)), strings.Contains(logs.String(), secret))
+			t.Fatalf("%s leaked (db %v, status %v, logs %v)", check.name, bytes.Contains(raw, []byte(secret)), bytes.Contains(stJSON, []byte(secret)), strings.Contains(logs.String(), secret))
 		}
 	}
 	if st.Source != "ui" || st.Owner != "acme" || st.OwnerType != "Organization" || st.NeedsURLUpdate ||

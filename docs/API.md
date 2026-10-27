@@ -420,6 +420,7 @@ Status:
   upgrade: {                    // the current or last upgrade of this process (state "idle" when none)
     state: "idle" | "downloading" | "verifying" | "backing_up" | "installing" | "restarting" | "agents" | "done" | "failed",
     target, error, started_at, finished_at,
+    download: {asset, received_bytes, total_bytes, bytes_per_second, attempt, updated_at}, // optional; current asset
     agents: {total, done, failed, node?: "<node being updated>"}
   },
   last_result: {from, to, ok, rolled_back, error, at} | null,  // the last panel swap, kept across restarts
@@ -433,6 +434,12 @@ Status:
 `updating` is in the running rollout; `failed` failed in the last rollout (`error`); `manual` is
 an agent too old to update itself (`manual_command` is the one-line command to run on the node);
 `offline` lags and is not connected (updated when it reconnects with `auto_upgrade` on).
+`upgrade.download` reports actual bytes written for the current asset, its release metadata size,
+average transfer speed (bytes/s), and one-based connection attempt. It is retained on failure;
+it resets for each asset and may decrease if the server ignores Range and the transfer restarts.
+Transfers have a two-hour budget per asset, reconnect after 90 seconds without data, and make
+at most four attempts. Resume applies within the current upgrade attempt, not across panel
+restarts or a manually restarted upgrade. Signature and checksum verification still follow.
 `app_installation_id: 0` selects automatic discovery. A positive ID must belong to the
 platform org and grant Contents read access to the configured release repository; the server
 pins its repository ID. Only one eligible installation can be selected automatically; multiple

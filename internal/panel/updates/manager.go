@@ -198,12 +198,13 @@ type StatusSettings struct {
 
 // UpgradeStatus is the running or last upgrade or agent rollout of this process.
 type UpgradeStatus struct {
-	State      string       `json:"state"`
-	Target     string       `json:"target"`
-	Error      string       `json:"error"`
-	StartedAt  time.Time    `json:"started_at"`
-	FinishedAt time.Time    `json:"finished_at"`
-	Agents     AgentsStatus `json:"agents"`
+	State      string            `json:"state"`
+	Target     string            `json:"target"`
+	Error      string            `json:"error"`
+	StartedAt  time.Time         `json:"started_at"`
+	FinishedAt time.Time         `json:"finished_at"`
+	Agents     AgentsStatus      `json:"agents"`
+	Download   *DownloadProgress `json:"download,omitempty"`
 }
 
 // AgentsStatus counts the agent rollout.
@@ -926,10 +927,17 @@ func (m *Manager) fail(err error) {
 	m.cfg.Log.Error("update failed", "err", err)
 }
 
+func (m *Manager) downloadProgress(p DownloadProgress) {
+	m.mu.Lock()
+	// Replace the snapshot; Status can safely retain the previous immutable value.
+	m.up.Download = &p
+	m.mu.Unlock()
+}
+
 func (m *Manager) runUpgrade(ctx context.Context, rel *Release, tok, exe string, allowUnsigned bool) {
 	staged, err := stage(ctx, m.client, stageOptions{
 		Release: rel, Token: tok, Arch: m.cfg.Arch, DataDir: m.cfg.DataDir, PublicKey: m.cfg.PublicKey,
-		AllowUnsigned: allowUnsigned, Step: m.step, Version: m.cfg.BinaryVersion,
+		AllowUnsigned: allowUnsigned, Step: m.step, Progress: m.downloadProgress, Version: m.cfg.BinaryVersion,
 	})
 	if err != nil {
 		m.fail(err)
