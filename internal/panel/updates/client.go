@@ -24,13 +24,14 @@ const (
 
 // Check errors, as error_code in the status.
 const (
-	CodeTokenMissing   = "token_missing"
-	CodeTokenInvalid   = "token_invalid"
-	CodeNotFound       = "not_found"
-	CodeRateLimited    = "rate_limited"
-	CodeNetwork        = "network"
-	CodeAppUnavailable = "app_unavailable"
-	CodeAppAmbiguous   = "app_ambiguous"
+	CodeTokenMissing    = "token_missing"
+	CodeTokenInvalid    = "token_invalid"
+	CodeRepoUnavailable = "repo_unavailable"
+	CodeNotFound        = "not_found"
+	CodeRateLimited     = "rate_limited"
+	CodeNetwork         = "network"
+	CodeAppUnavailable  = "app_unavailable"
+	CodeAppAmbiguous    = "app_ambiguous"
 )
 
 // CheckError is a failed check with a code the UI translates. Messages never contain the token.
@@ -189,14 +190,14 @@ func resetHint(resp *http.Response) string {
 }
 
 // Release fetches the release of tag. A missing release is ErrPublishing when the repository
-// is visible to the token, and a not_found CheckError when it is not (GitHub answers 404 for
+// is visible to the token, and a repo_unavailable CheckError when it is not (GitHub answers 404 for
 // private repositories the token cannot read).
 func (c *Client) Release(ctx context.Context, token, tag string) (*Release, error) {
 	resp, err := c.api(ctx, token, "/repos/"+c.Repo+"/releases/tags/"+url.PathEscape(tag), "application/vnd.github+json")
 	if errors.Is(err, errNotFound) {
 		r2, err2 := c.api(ctx, token, "/repos/"+c.Repo, "application/vnd.github+json")
 		if errors.Is(err2, errNotFound) {
-			return nil, &CheckError{Code: CodeNotFound, Msg: "GitHub: repository " + c.Repo + " not found or not readable with this token"}
+			return nil, &CheckError{Code: CodeRepoUnavailable, Msg: "GitHub: repository " + c.Repo + " is not accessible to the configured credential (404); verify the repository name and grant Contents read access"}
 		}
 		if err2 != nil {
 			return nil, err2

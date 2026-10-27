@@ -187,11 +187,13 @@ Environment="BERTH_BUILDKIT_GHCR_MIRRORS=https://<trusted-ghcr-mirror>"
 
 推送 `v*` 标签（如 `v0.0.1`）触发 `.github/workflows/release.yml`：
 
-1. 跑测试：Go vet、`go test -race`、前端类型检查和单元测试、JS SDK 测试。
-2. 构建 linux amd64 / arm64 的 `berth-panel`、`berth-agent`（内嵌前端，版本号取自标签），发 GitHub Release：
+1. 前端和 JS SDK 分开校验、并行开始。前端类型检查、单元测试和构建只执行一次；两个 JS SDK 使用标签版本测试并打包一次，生成两处 registry 共用的 npm tarball。
+2. 前端产物就绪后，Go 校验（包括两个 Go SDK）与 linux amd64 / arm64 二进制构建并行执行，复用同一份内嵌前端。`go test -race -vet=all` 在同一次编译流程中执行 race 测试和完整 vet 检查，避免先做普通编译的 vet、再做 race 编译。GitHub Release 等待前端、SDK、Go 校验和二进制构建全部成功后才发布：
    - `berth_<版本>_linux_<架构>.tar.gz`：`berth-panel`、`berth-agent`、`agent-binaries/`（两种架构的 agent，供 `--agent-binaries` 给新节点下载）
    - 单独的二进制、控制节点安装脚本 `install.sh`（`scripts/install.sh`）和覆盖它们全部的 `SHA256SUMS`
-3. 发布 npm 包 `@evumi/berth-config` 和 `@evumi/berth`，版本同标签：npmjs.org 一份（公开），GitHub Packages 一份（跟随仓库可见性）。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。
+3. npm 包 `@evumi/berth-config` 和 `@evumi/berth` 只等待各自共享的 JS SDK 校验任务，不等待 Go 测试或二进制构建。npmjs.org（公开）和 GitHub Packages（跟随仓库可见性）并行发布同一份已测试 tarball，不重新安装依赖或构建 SDK。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。npm 可能先于 GitHub Release 出现，面板会继续显示「发布中」，直到完整 Release 可用。
+
+并行执行缩短等待时间，不会直接减少计费分钟；复用前端 / SDK 产物和合并 Go 校验编译才减少重复工作。race 测试仍实际执行（`-count=1`），不使用缓存测试结果替代验证。保留 setup-go 缓存，但 GitHub 的 tag 缓存互相隔离，不能假定下个版本能复用上个版本的缓存。中间产物保留 7 天，这段时间内可以只重跑失败的发布任务，复用已通过验证的产物；具体耗时以 Actions 记录为准。
 
 仓库需要配置的 Secret：
 

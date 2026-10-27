@@ -67,6 +67,8 @@ describe('formatting and validation', () => {
   it('error codes map to known keys or other', () => {
     expect(updateErrorKey('token_missing')).toBe('token_missing')
     expect(updateErrorKey('token_invalid')).toBe('token_invalid')
+    expect(updateErrorKey('repo_unavailable')).toBe('repo_unavailable')
+    expect(updateErrorKey('not_found')).toBe('not_found')
     expect(updateErrorKey('')).toBe('other')
     expect(updateErrorKey(undefined)).toBe('other')
     expect(updateErrorKey('something_new')).toBe('other')

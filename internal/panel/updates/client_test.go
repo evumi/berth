@@ -56,7 +56,7 @@ func TestReleaseErrors(t *testing.T) {
 	// A repository the token cannot see answers 404 for everything.
 	c.Repo = "evumi/other"
 	f.set(func(f *fakeGitHub) { f.limited = false })
-	if _, err := c.Release(ctx, goodToken, "v0.0.2"); !errors.As(err, &ce) || ce.Code != CodeNotFound {
+	if _, err := c.Release(ctx, goodToken, "v0.0.2"); !errors.As(err, &ce) || ce.Code != CodeRepoUnavailable || errors.Is(err, ErrPublishing) || strings.Contains(err.Error(), goodToken) {
 		t.Fatalf("invisible repo: %v", err)
 	}
 }

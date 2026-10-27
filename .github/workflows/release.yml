@@ -1,16 +1,10 @@
-# Release on a version tag (v0.0.1, v0.1.0, v1.2.3-rc.1 …):
-#   1. test   go vet + go test -race, web typecheck + unit tests, JS SDK tests
-#   2. build  berth-panel / berth-agent for linux amd64 + arm64, web UI embedded, GitHub Release
-#             (with scripts/install.sh, the control-node installer, as the asset install.sh)
-#   3. npm    @evumi/berth-config and @evumi/berth at the tag's version, on npmjs.org and on
-#             GitHub Packages
+# Release on a v* tag. Web and SDK validation start together; the Go checks and
+# binary build then share the verified web artifact and run concurrently.
+# Each npm registry receives the same tested tarballs as soon as SDK checks pass.
+# GitHub Release publication waits for the Go checks, web, SDKs and binary build.
 #
-# Secrets: NPM_TOKEN (npm automation token with publish rights on the @evumi scope).
-# MINISIGN_SECRET_KEY (optional; MINISIGN_PASSWORD if the key is encrypted): signs SHA256SUMS
-# into SHA256SUMS.minisig, which panels verify against the public key built into them before
-# they self-update (internal/panel/updates.ReleasePublicKey). Without it the release is
-# published unsigned with a warning: panels then install it only after an admin confirms.
-# GITHUB_TOKEN is provided by Actions.
+# Secrets: NPM_TOKEN, optional MINISIGN_SECRET_KEY / MINISIGN_PASSWORD.
+# Unsigned releases retain the explicit-admin-confirmation policy in the updater.
 name: Release
 
 on:
@@ -25,16 +19,80 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GOTOOLCHAIN: auto # go.mod pins the toolchain; setup-go only needs a bootstrap Go
+  GOTOOLCHAIN: auto
   CGO_ENABLED: "0"
   PNPM_VERSION: "10"
   NODE_VERSION: "24"
 
 jobs:
-  test:
+  web:
     runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install, check, test and build the web UI once
+        working-directory: web
+        run: pnpm install --frozen-lockfile && pnpm typecheck && pnpm test && pnpm build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-ui
+          path: web/dist/client/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  sdk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: |
+            sdk/js/pnpm-lock.yaml
+            sdk/js-berth/pnpm-lock.yaml
+      - name: Test and pack the versioned SDKs once
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="${TAG#v}"
+          mkdir -p "$RUNNER_TEMP/npm-packages"
+          for sdk in sdk/js sdk/js-berth; do
+            (
+              cd "$sdk"
+              pnpm install --frozen-lockfile
+              npm version "$version" --no-git-tag-version --allow-same-version
+              pnpm typecheck
+              # The test script builds dist before testing its ESM/CJS output.
+              pnpm test
+              npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-packages"
+            )
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/npm-packages/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  go-test:
+    needs: web
+    runs-on: ubuntu-24.04
+    env:
+      CGO_ENABLED: "1" # the race detector needs cgo
     services:
-      # The queue engine's scripts run against a real Valkey (BERTH_TEST_VALKEY).
       valkey:
         image: valkey/valkey:9.0.6-alpine
         ports:
@@ -48,61 +106,33 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - uses: pnpm/action-setup@v4
+      - uses: actions/download-artifact@v4
         with:
-          version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: |
-            web/pnpm-lock.yaml
-            sdk/js/pnpm-lock.yaml
-            sdk/js-berth/pnpm-lock.yaml
-      - name: Web build (embedded into the panel)
-        run: make web
-      - name: Go vet
-        run: go vet ./...
-      - name: Go tests
+          name: web-ui
+          path: internal/panel/webui/dist
+      - name: Go race tests and full vet checks
         env:
-          CGO_ENABLED: "1" # the race detector needs cgo
           BERTH_TEST_VALKEY: 127.0.0.1:6379
-        run: go test -race ./...
+        run: go test -race -vet=all -count=1 ./...
       - name: Go SDK tests
-        working-directory: sdk/go/berth
-        env:
-          CGO_ENABLED: "1"
-        run: go vet ./... && go test -race ./...
-      - name: Web typecheck and unit tests
-        working-directory: web
-        run: pnpm typecheck && pnpm test
-      - name: JS SDK tests
-        working-directory: sdk/js
-        run: pnpm install --frozen-lockfile && pnpm test
-      - name: JS SDK (@evumi/berth) tests
-        working-directory: sdk/js-berth
-        run: pnpm install --frozen-lockfile && pnpm typecheck && pnpm test
+        run: |
+          set -eu
+          for sdk in sdk/go sdk/go/berth; do
+            (cd "$sdk" && go test -race -vet=all -count=1 ./...)
+          done
 
   build:
-    needs: test
+    needs: web
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write # create the release
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - uses: pnpm/action-setup@v4
+      - uses: actions/download-artifact@v4
         with:
-          version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Web build
-        run: make web
+          name: web-ui
+          path: internal/panel/webui/dist
       - name: Build binaries
         env:
           VERSION: ${{ github.ref_name }}
@@ -153,6 +183,27 @@ jobs:
           # Refuses a key whose public half is not the one built into the panel.
           go run ./tools/release-sign -trusted-comment "berth ${TAG} SHA256SUMS" dist/SHA256SUMS
           cat dist/SHA256SUMS.minisig
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [web, sdk, go-test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
+      - name: Verify downloaded release files
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -164,103 +215,64 @@ jobs:
           gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes $flags
 
   npm:
-    needs: test
+    needs: sdk
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
           registry-url: https://registry.npmjs.org
-      - name: Publish @evumi/berth-config
-        working-directory: sdk/js
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: packages
+      - name: Publish tested SDK tarballs to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
           version="${TAG#v}"
-          npm version "$version" --no-git-tag-version --allow-same-version
-          pnpm install --frozen-lockfile
-          pnpm run build
-          if npm view "@evumi/berth-config@${version}" version >/dev/null 2>&1; then
-            echo "@evumi/berth-config@${version} is already published"; exit 0
-          fi
           dist_tag=latest
           case "$version" in *-*) dist_tag=next ;; esac
-          npm publish --access public --tag "$dist_tag"
-      - name: Publish @evumi/berth
-        working-directory: sdk/js-berth
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -eu
-          version="${TAG#v}"
-          npm version "$version" --no-git-tag-version --allow-same-version
-          pnpm install --frozen-lockfile
-          pnpm run build
-          if npm view "@evumi/berth@${version}" version >/dev/null 2>&1; then
-            echo "@evumi/berth@${version} is already published"; exit 0
-          fi
-          dist_tag=latest
-          case "$version" in *-*) dist_tag=next ;; esac
-          npm publish --access public --tag "$dist_tag"
+          for name in berth-config berth; do
+            if npm view "@evumi/${name}@${version}" version >/dev/null 2>&1; then
+              echo "@evumi/${name}@${version} is already published"
+              continue
+            fi
+            npm publish "packages/evumi-${name}-${version}.tgz" --ignore-scripts --access public --tag "$dist_tag"
+          done
 
-  # The same packages on GitHub Packages (npm.pkg.github.com), next to the repository. They follow
-  # the repository's visibility, so they are private while evumi/berth is.
+  # These packages follow repository visibility, unlike the public npm registry.
   github-packages:
-    needs: test
+    needs: sdk
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
           registry-url: https://npm.pkg.github.com
           scope: "@evumi"
-      - name: Publish @evumi/berth-config to GitHub Packages
-        working-directory: sdk/js
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: packages
+      - name: Publish tested SDK tarballs to GitHub Packages
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
           version="${TAG#v}"
-          npm version "$version" --no-git-tag-version --allow-same-version
-          pnpm install --frozen-lockfile
-          pnpm run build
-          if npm view "@evumi/berth-config@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
-            echo "@evumi/berth-config@${version} is already on GitHub Packages"; exit 0
-          fi
           dist_tag=latest
           case "$version" in *-*) dist_tag=next ;; esac
-          # Visibility on GitHub Packages follows the repository, not publishConfig.access.
-          npm publish --registry https://npm.pkg.github.com --tag "$dist_tag"
-      - name: Publish @evumi/berth to GitHub Packages
-        working-directory: sdk/js-berth
-        env:
-          NODE_AUTH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -eu
-          version="${TAG#v}"
-          npm version "$version" --no-git-tag-version --allow-same-version
-          pnpm install --frozen-lockfile
-          pnpm run build
-          if npm view "@evumi/berth@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
-            echo "@evumi/berth@${version} is already on GitHub Packages"; exit 0
-          fi
-          dist_tag=latest
-          case "$version" in *-*) dist_tag=next ;; esac
-          # Visibility on GitHub Packages follows the repository, not publishConfig.access.
-          npm publish --registry https://npm.pkg.github.com --tag "$dist_tag"
+          for name in berth-config berth; do
+            if npm view "@evumi/${name}@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+              echo "@evumi/${name}@${version} is already on GitHub Packages"
+              continue
+            fi
+            npm publish "packages/evumi-${name}-${version}.tgz" --ignore-scripts --registry https://npm.pkg.github.com --tag "$dist_tag"
+          done
