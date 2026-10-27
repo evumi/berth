@@ -4,6 +4,8 @@ import { defineConfig } from '@playwright/test'
 // its own dev server on 5174 so it never collides with a running `pnpm dev`.
 // PW_PORT moves it when several checkouts run the suite at once.
 const PORT = Number(process.env.PW_PORT) || 5174
+// A preview_start-managed server can be tested without Playwright starting another process.
+const BASE_URL = process.env.PW_BASE_URL
 
 export default defineConfig({
   testDir: 'e2e',
@@ -14,11 +16,11 @@ export default defineConfig({
   reporter: 'list',
   use: {
     channel: process.env.PW_CHANNEL,
-    baseURL: `http://127.0.0.1:${PORT}`,
+    baseURL: BASE_URL || `http://127.0.0.1:${PORT}`,
     locale: 'zh-CN',
     timezoneId: 'Asia/Shanghai',
   },
-  webServer: {
+  webServer: BASE_URL ? undefined : {
     command: `pnpm exec vite dev --port ${PORT} --strictPort --host 127.0.0.1`,
     env: { VITE_MOCK: '1' },
     url: `http://127.0.0.1:${PORT}`,

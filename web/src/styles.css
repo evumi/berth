@@ -710,3 +710,45 @@
   scrollbar-width: thin;
   scrollbar-color: var(--fill-strong) transparent;
 }
+
+
+/* The navigation owns its scroll; the page sheet uses all remaining width. */
+.app-shell { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: 100dvh; padding: 12px 12px 12px 0; }
+.app-sidebar { position: sticky; top: 12px; display: flex; flex-direction: column; height: calc(100dvh - 24px); min-width: 0; padding: 12px 14px; }
+.sidebar-brand { display: flex; align-items: center; gap: 10px; padding: 4px 12px 28px; }
+.sidebar-context { min-width: 0; }
+.sidebar-navigation { min-height: 0; flex: 1; overflow-y: auto; scrollbar-width: thin; }
+.sidebar-footer { flex-shrink: 0; padding-top: 20px; padding-bottom: 4px; }
+.app-sheet { display: flex; flex-direction: column; min-width: 0; border-radius: 24px; background: var(--surface); box-shadow: var(--shadow-card); }
+.app-header { flex-shrink: 0; min-width: 0; border-bottom: 1px solid var(--border-light); }
+.app-content { container-type: inline-size; }
+.sidebar-rail { grid-template-columns: 76px minmax(0, 1fr); }
+.sidebar-rail .app-sidebar { padding-inline: 12px; }
+.settings-submenu { display: grid; grid-template-rows: 0fr; opacity: 0; visibility: hidden; transition: grid-template-rows 180ms ease, opacity 180ms ease, visibility 180ms; }
+.settings-submenu[data-expanded="true"] { grid-template-rows: 1fr; opacity: 1; visibility: visible; }
+.settings-submenu-links { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 4px 20px; padding-left: 8px; border-left: 1px solid var(--border-light); }
+.settings-chevron { transition: transform 180ms ease; }
+.sidebar-rail .app-sidebar .settings-submenu-links { margin-left: 0; padding-left: 0; border-left: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .settings-submenu, .settings-chevron { transition: none; }
+}
+.sidebar-rail .app-sidebar .scope-label { display: none; }
+.sidebar-rail .app-sidebar .scope-link { justify-content: center; }
+.sidebar-rail .sidebar-brand { justify-content: center; padding-inline: 0; }
+.app-shell-worker { height: 100dvh; min-height: 0; overflow: hidden; }
+.app-shell-worker .app-sheet { min-height: 0; overflow: hidden; }
+@media (max-width: 639px) {
+  .app-shell { grid-template-columns: minmax(0, 1fr); padding: 0; }
+  .app-sidebar { display: none; }
+  .app-header { position: sticky; top: 0; z-index: 30; background: var(--surface); }
+  .app-sheet { border-radius: 0; box-shadow: none; }
+}
+
+/* Node details collapse by available content width, including with an expanded sidebar. */
+.nodes-table table { table-layout: fixed; }
+.nodes-table td { vertical-align: top; padding-top: 16px; padding-bottom: 16px; }
+.node-compact-facts { display: none; }
+@container (max-width: 1080px) {
+  .nodes-table .node-detail-cell { display: none; }
+  .nodes-table .node-compact-facts { display: flex; }
+}

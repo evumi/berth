@@ -35,31 +35,10 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTML
   },
 )
 
-type SelectProps = React.SelectHTMLAttributes<HTMLSelectElement> & { inputSize?: keyof typeof inputSize }
+export { NativeSelect } from './select'
 
-export const NativeSelect = React.forwardRef<HTMLSelectElement, SelectProps>(function NativeSelect(
-  { className, children, inputSize: s = 'lg', ...props },
-  ref,
-) {
-  return (
-    <div className={cn('relative min-w-0', className)}>
-      <select
-        ref={ref}
-        className={cn(fieldBase, 'cursor-pointer appearance-none truncate rounded-full pr-9 text-base', inputSize[s])}
-        {...props}
-      >
-        {children}
-      </select>
-      <svg
-        className="pointer-events-none absolute right-3.5 top-1/2 size-3.5 -translate-y-1/2 text-description"
-        viewBox="0 0 16 16"
-        fill="none"
-        aria-hidden
-      >
-        <path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    </div>
-  )
+export const Checkbox = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(function Checkbox({ className, ...props }, ref) {
+  return <input {...props} ref={ref} type="checkbox" className={cn("size-4 shrink-0 cursor-pointer appearance-none bg-[length:100%_100%] bg-center bg-no-repeat rounded border border-input bg-surface-medium checked:border-primary checked:bg-primary dark:checked:bg-[url('data:image/svg+xml,%3Csvg%20viewBox=%220%200%2016%2016%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3Cpath%20d=%22m3%208%203%203%207-7%22%20fill=%22none%22%20stroke=%22%231d1d1c%22%20stroke-width=%222%22/%3E%3C/svg%3E')] checked:bg-[url('data:image/svg+xml,%3Csvg%20viewBox=%220%200%2016%2016%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3Cpath%20d=%22m3%208%203%203%207-7%22%20fill=%22none%22%20stroke=%22white%22%20stroke-width=%222%22/%3E%3C/svg%3E')] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-50", className)} />
 })
 
 /** A search-style input with a leading icon inside the pill. */

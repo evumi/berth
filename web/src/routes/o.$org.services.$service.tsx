@@ -1,10 +1,11 @@
+import { Suspense } from 'react'
 import { Link, Outlet, createFileRoute, useNavigate, useRouterState } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { ArrowLeft, ArrowUpRight, Braces, Layers, Rocket } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
 import { useT } from '@/i18n'
-import { ScopeTabs, can, scopeTabCls, toastError, useOrgRole } from '@/components/shell'
+import { PageSkeleton, can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { parseStatusGroup } from '@/components/deployment'
 import { useServiceEnv } from '@/components/service-ctx'
@@ -42,22 +43,6 @@ export const Route = createFileRoute('/o/$org/services/$service')({
   component: ServiceLayout,
 })
 
-const ALL_TABS = [
-  { to: '/o/$org/services/$service', key: 'overview', exact: true },
-  { to: '/o/$org/services/$service/deployments', key: 'deployments' },
-  { to: '/o/$org/services/$service/logs', key: 'logs' },
-  { to: '/o/$org/projects/$project/functions', key: 'functions', worker: true },
-  // Viewers never get a terminal; members see the tab and why it may be off for them.
-  { to: '/o/$org/services/$service/terminal', key: 'terminal', member: true },
-  { to: '/o/$org/services/$service/connection', key: 'connection', db: true },
-  { to: '/o/$org/services/$service/data', key: 'data', db: true, member: true },
-  { to: '/o/$org/services/$service/variables', key: 'variables' },
-  { to: '/o/$org/services/$service/domains', key: 'domains', app: true },
-  { to: '/o/$org/services/$service/backups', key: 'backups', db: true },
-  { to: '/o/$org/services/$service/metrics', key: 'metrics' },
-  { to: '/o/$org/services/$service/settings', key: 'settings' },
-] as const
-
 function ServiceLayout() {
   const t = useT()
   const w = useWorkerText()
@@ -78,8 +63,6 @@ function ServiceLayout() {
   // A deployment's own page carries its actions (open, cancel, rollback, redeploy this version)
   // and its environment, so the service-level picker and buttons would only repeat them.
   const onDeploymentDetail = /\/deployments\/[^/]+\/?$/.test(path)
-  // Database services are never public: connection and backups instead of domains.
-  const isDb = svc.source.type === 'database'
   const isWorker = svc.source.type === 'worker'
 
   const deploy = useMutation({
@@ -209,31 +192,10 @@ function ServiceLayout() {
         </div>
       )}
 
-      <ScopeTabs label={svc.name}>
-        {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member'))).map((tab) => {
-          if (tab.key === 'functions') return (
-            <Link key={tab.key} to={tab.to} params={{ org, project: svc.project_id }} className={scopeTabCls(false)}>
-              <span>{w.title}</span>
-            </Link>
-          )
-          const href = tab.to.replace('$org', org).replace('$service', service)
-          const active = 'exact' in tab ? path === href || path === href + '/' : path.startsWith(href)
-          return (
-            <Link
-              key={tab.key}
-              to={tab.to}
-              params={{ org, service }}
-              search={envSearch}
-              aria-current={active ? 'page' : undefined}
-              className={scopeTabCls(active)}
-            >
-              <span>{t.service.tabs[tab.key]}</span>
-            </Link>
-          )
-        })}
-      </ScopeTabs>
+
       <div className="min-w-0">
-        <Outlet />
+        {/* A cold tab chunk must leave the service header mounted too. */}
+        <Suspense fallback={<PageSkeleton />}><Outlet /></Suspense>
       </div>
     </>
   )

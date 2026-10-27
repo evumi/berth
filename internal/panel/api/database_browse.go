@@ -3,10 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"github.com/evumi/berth/internal/agentpb"
-	"github.com/evumi/berth/internal/panel/audit"
 	"net/http"
+	"strconv"
+	"sync"
 	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/audit"
 )
 
 type DatabaseAgent interface {
@@ -22,7 +26,7 @@ func (s *server) browseDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	os := s.org(r)
-	env, err := s.envForService(ctx, os, svc, r.URL.Query().Get("environment"))
+	env, err := s.databaseEnvironment(ctx, r, svc)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -45,8 +49,7 @@ func (s *server) browseDatabase(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("", "invalid browsing parameters"))
 		return
 	}
-	if ok, _ := s.reveals.allow("data:"+s.user(r).ID, s.now()); !ok {
-		s.writeError(w, r, &Error{Status: 429, Code: codeRateLimited, Message: "too many data requests"})
+	if !s.allowDatabaseWorkbench(w, r, "data") {
 		return
 	}
 	if s.d.DatabaseAgent == nil {
@@ -90,4 +93,61 @@ func (s *server) browseDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, json.RawMessage(raw))
+}
+
+// Database workspace traffic has its own budgets, independent of secrets reveals.
+// Sliding windows are per user and operation, across all organizations/services.
+type databaseWorkbenchLimiter struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+func (l *databaseWorkbenchLimiter) allow(user, operation string, now time.Time) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.hits == nil {
+		l.hits = make(map[string][]time.Time)
+	}
+	limit := 60
+	if operation == "data" {
+		limit = 120
+	}
+	key := operation + ":" + user
+	cut := now.Add(-time.Minute)
+	hits := l.hits[key]
+	i := 0
+	for i < len(hits) && !hits[i].After(cut) {
+		i++
+	}
+	hits = hits[i:]
+	if len(hits) >= limit {
+		l.hits[key] = hits
+		return false, hits[0].Sub(cut)
+	}
+	l.hits[key] = append(hits, now)
+	if len(l.hits) > 10000 {
+		for k, h := range l.hits {
+			if len(h) == 0 || !h[len(h)-1].After(cut) {
+				delete(l.hits, k)
+			}
+		}
+	}
+	return true, 0
+}
+
+func (s *server) allowDatabaseWorkbench(w http.ResponseWriter, r *http.Request, operation string) bool {
+	if ok, wait := s.databaseWorkbench.allow(s.user(r).ID, operation, s.now()); !ok {
+		seconds := int((wait + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, seconds)))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many database requests; wait before retrying"})
+		return false
+	}
+	return true
+}
+
+func (s *server) databaseEnvironment(ctx context.Context, r *http.Request, svc *core.Service) (*core.Environment, error) {
+	if id := r.URL.Query().Get("environment"); id != "" {
+		return s.envForService(ctx, s.org(r), svc, id)
+	}
+	return productionEnv(ctx, s.org(r), svc.ProjectID)
 }

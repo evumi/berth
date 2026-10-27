@@ -13,26 +13,26 @@ import { Button } from '../ui/button'
 import { useWorkerText } from './text'
 import { WorkerComparison } from './comparison'
 
-export function WorkerActivity({ org, project, service, environment, environmentName, deployments, onRestore, canWrite }: {
+export function WorkerActivity({ org, project, service, environment, environmentName, deployments, onRestore, canWrite, height, collapsed, onCollapsedChange: setCollapsed }: {
+  height: number; collapsed: boolean; onCollapsedChange: (collapsed: boolean) => void
   org: string; project: string; service: string; environment: string; environmentName?: string; deployments: Deployment[]; onRestore: (version: WorkerVersion) => void; canWrite: boolean
 }) {
   const w = useWorkerText()
   const t = useT()
   const lang = useLang()
   const [tab, setTab] = React.useState<'logs' | 'deployments' | 'versions'>('logs')
-  const [collapsed, setCollapsed] = React.useState(false)
   const [comparison, setComparison] = React.useState<Deployment>()
   React.useEffect(() => { setComparison(undefined) }, [org, project, service, environment])
   const contentId = React.useId()
   const qc = useQueryClient()
   const loadVersion = useMutation({ mutationFn: (revision: string) => qc.fetchQuery({ queryKey: [...workerKeys.versions(org, project), revision], queryFn: () => workerApi.version(org, project, revision), staleTime: Infinity }), onSuccess: onRestore })
   const versions = useQuery({ queryKey: workerKeys.versions(org, project), queryFn: () => workerApi.versions(org, project), enabled: tab === 'versions' })
-  return <><section className={cn('flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden border-t border-border-light bg-surface', collapsed ? 'h-10' : 'h-44')} aria-label={w.deployments} data-testid="worker-console">
+  return <><section className="relative flex min-h-0 min-w-0 shrink-0 flex-col overflow-hidden bg-surface" style={{ height: collapsed ? 40 : height }} aria-label={w.deployments} data-testid="worker-console">
     <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border-light px-3">
       <div className="flex h-full min-w-0 flex-1 items-center gap-4 overflow-x-auto" role="tablist" aria-label={w.deployments}>
         {(['logs', 'deployments', 'versions'] as const).map((key) => <button key={key} type="button" role="tab" aria-selected={tab === key} onClick={() => { setTab(key); setCollapsed(false) }} className={cn('inline-flex h-full shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 border-transparent text-[11px] text-description', tab === key && 'border-primary text-title')}>{key === 'logs' ? <Terminal className="hidden size-3.5 sm:block" /> : <History className="hidden size-3.5 sm:block" />}{w[key]}</button>)}
       </div>
-      <Button variant="ghost" size="icon-sm" className="rounded-[6px]" aria-label={collapsed ? w.expandConsole : w.collapseConsole} aria-expanded={!collapsed} aria-controls={contentId} onClick={() => setCollapsed((value) => !value)}>{collapsed ? <ChevronUp /> : <ChevronDown />}</Button>
+      <Button variant="ghost" size="icon-sm" className="rounded-[6px]" aria-label={collapsed ? w.expandConsole : w.collapseConsole} aria-expanded={!collapsed} aria-controls={contentId} onClick={() => setCollapsed(!collapsed)}>{collapsed ? <ChevronUp /> : <ChevronDown />}</Button>
     </div>
     <div id={contentId} className={cn('min-h-0 flex-1 flex-col', collapsed ? 'hidden' : 'flex')}>
     {tab === 'logs' && <RuntimeLogs org={org} service={service} environment={environment} hasLive={deployments.some((d) => d.status === 'live')} />}

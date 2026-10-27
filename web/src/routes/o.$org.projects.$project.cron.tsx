@@ -28,6 +28,7 @@ import type { Messages } from '@/i18n/zh'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { Dot, ErrorState, PageHeader, Segmented } from '@/components/common'
+import { CapabilityViews } from '@/components/capability-views'
 import { EnvTabs } from '@/components/env-tabs'
 import { visibleEnvs } from '@/components/preview'
 import { CapabilityEmpty } from '@/components/capabilities'
@@ -184,16 +185,42 @@ function CronView({
   const prod = shown.find((e) => e.kind === 'production')
   const env = shown.find((e) => e.id === search.env) ?? prod
   const select = (id: string) => navigate({ search: id === prod?.id ? {} : { env: id }, replace: true })
+  const [view, setView] = React.useState<'jobs' | 'runs' | 'docs'>('jobs')
   return (
     <>
       {shown.length > 1 && <EnvTabs envs={shown} current={env?.id} onSelect={select} />}
       {!canWrite && <Callout>{t.cron.viewerHint}</Callout>}
       {env?.kind === 'preview' && <Callout>{t.cron.previewNote}</Callout>}
-      {env && <JobsCard key={env.id} org={org} project={project} env={env} canWrite={canWrite} />}
-      <FilesCard />
+      <CapabilityViews value={view} onChange={setView} label={t.capPage.cron.title} options={[
+        { value: 'jobs', label: t.capabilityViews.jobs },
+        { value: 'runs', label: t.cron.history },
+        { value: 'docs', label: t.capabilityViews.documentation },
+      ]}>
+        {view === 'jobs' && env && <JobsCard key={env.id} org={org} project={project} env={env} canWrite={canWrite} />}
+        {view === 'runs' && env && <CronHistory key={env.id} org={org} project={project} env={env} canWrite={canWrite} />}
+        {view === 'docs' && <FilesCard />}
+      </CapabilityViews>
       {creating && <JobDialog org={org} project={project} onClose={() => setCreating(false)} />}
     </>
   )
+}
+
+/** The history endpoint is job-scoped; pick a real job before loading its runs. */
+function CronHistory({ org, project, env, canWrite }: { org: string; project: string; env: Environment; canWrite: boolean }) {
+  const t = useT()
+  const jobs = useQuery({ queryKey: qk.cronJobs(org, project, env.id), queryFn: () => api.cronJobs(org, project, env.id), retry: false })
+  const [jobID, setJobID] = React.useState('')
+  const job = jobs.data?.items.find((item) => item.id === jobID) ?? jobs.data?.items[0]
+  if (jobs.isError) return <ErrorState error={jobs.error} onRetry={() => jobs.refetch()} />
+  if (jobs.isPending) return <TableSkeleton rows={4} />
+  return <div className="flex min-w-0 flex-col gap-4">
+    {job ? <>
+      <NativeSelect aria-label={t.cron.history} value={job.id} onChange={(event) => setJobID(event.target.value)} className="max-w-md">
+        {jobs.data?.items.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </NativeSelect>
+      <RunsDialog key={job.id} org={org} project={project} env={env} job={job} canWrite={canWrite} onClose={() => {}} inline />
+    </> : <Card><CardBody><p className="font-desc text-sm text-description">{t.cron.runs.empty}</p></CardBody></Card>}
+  </div>
 }
 
 function JobsCard({ org, project, env, canWrite }: { org: string; project: string; env: Environment; canWrite: boolean }) {
@@ -847,12 +874,20 @@ function SwitchLine({ id, label, hint, checked, onChange }: { id: string; label:
 
 // ---------- runs ----------
 
+function RunsContainer({ inline, onClose, title, description, footer, children, className }: {
+  inline: boolean; onClose: () => void; title: React.ReactNode; description: React.ReactNode; footer: React.ReactNode; children: React.ReactNode; className: string
+}) {
+  if (inline) return <Card><CardHeader title={title} description={description} /><CardBody className="min-w-0">{children}</CardBody><div className="flex flex-wrap justify-end gap-2 px-5 pb-5">{footer}</div></Card>
+  return <Dialog open onOpenChange={(open) => !open && onClose()}><DialogContent title={title} description={description} footer={footer} className={className}>{children}</DialogContent></Dialog>
+}
+
 function RunsDialog({
   org,
   project,
   env,
   job,
   initialRun,
+  inline = false,
   canWrite,
   onClose,
 }: {
@@ -861,6 +896,7 @@ function RunsDialog({
   env: Environment
   job: CronJob
   initialRun?: string
+  inline?: boolean
   canWrite: boolean
   onClose: () => void
 }) {
@@ -887,8 +923,7 @@ function RunsDialog({
   })
   const file = fileJob(job)
   return (
-    <Dialog open onOpenChange={(v) => !v && onClose()}>
-      <DialogContent
+    <RunsContainer inline={inline} onClose={onClose}
         title={t.cron.runs.title(job.name)}
         description={
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -933,7 +968,7 @@ function RunsDialog({
           ) : items.length === 0 ? (
             <p className="rounded-lg border border-dashed border-border px-4 py-8 text-center font-desc text-base text-description">{t.cron.runs.empty}</p>
           ) : (
-            <div className="grid min-w-0 gap-3 md:grid-cols-[minmax(0,15rem)_minmax(0,1fr)]">
+            <div className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,24rem),1fr))] gap-4">
               <ul className="flex max-h-[11rem] min-w-0 flex-col gap-1 overflow-y-auto scrollbar-thin md:max-h-[26rem]" aria-label={t.cron.history}>
                 {items.map((r) => {
                   const d = runDuration(r)
@@ -968,8 +1003,7 @@ function RunsDialog({
           )}
           <p className="font-desc text-xs text-helper">{t.cron.runs.kept}</p>
         </div>
-      </DialogContent>
-    </Dialog>
+    </RunsContainer>
   )
 }
 
@@ -989,12 +1023,12 @@ function RunDetail({ org, project, run, lang, userName }: { org: string; project
   const result = runResult(t, run)
   return (
     <div className="flex min-w-0 flex-col gap-2" data-testid="cron-run-detail">
-      <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-lg border border-border-light px-3 py-2.5 sm:grid-cols-4">
+      <dl className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-x-4 gap-y-3 rounded-lg bg-fill-weak px-4 py-3">
         <Fact label={t.cron.runs.scheduled}>{fmtDateTime(lang, run.scheduled_at)}</Fact>
         <Fact label={t.cron.runs.started}>{fmtDateTime(lang, run.started_at)}</Fact>
         <Fact label={t.cron.runs.duration}>{d !== undefined ? durText(t, d) : '—'}</Fact>
         <Fact label={t.cron.runs.result}>
-          <span className="flex items-center gap-1.5">
+          <span className="flex flex-wrap items-center gap-1.5">
             <RunBadge run={run} />
             {result && <span className="font-mono text-xs">{result}</span>}
           </span>
@@ -1007,7 +1041,7 @@ function RunDetail({ org, project, run, lang, userName }: { org: string; project
       )}
       {run.error && (
         <Callout tone={run.status === 'cancelled' || run.status === 'result_unknown' || run.status === 'recovering' ? 'warn' : 'danger'} className="text-sm">
-          <span className="break-words font-mono text-xs">{run.error}</span>
+          <span className="whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]">{run.error}</span>
         </Callout>
       )}
       {run.status === 'recovering' && <Callout>{t.cron.runs.recoveringNote}</Callout>}

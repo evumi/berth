@@ -217,10 +217,15 @@ test.describe('updates flows', () => {
         uptodate: '已是最新',
       }[mode]
       await expect(page.getByText(expectText).first()).toBeVisible()
-      // No banner unless an update is available.
+      // A rollback leaves the newer release available to retry; the other states do not.
       await page.goto(`${ORG}`)
       await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible()
-      await expect(page.getByTestId('update-banner')).toHaveCount(0)
+      if (mode === 'rolledback') {
+        await expect(page.getByTestId('update-banner')).toBeVisible()
+        await expect(page.getByTestId('update-banner')).toContainText('v0.5.0')
+      } else {
+        await expect(page.getByTestId('update-banner')).toHaveCount(0)
+      }
       await page.goto(`${ORG}/updates`)
       await expect(page.getByText(expectText).first()).toBeVisible()
       await shot(page, `upd-state-${mode}-desktop`)

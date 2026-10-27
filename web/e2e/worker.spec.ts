@@ -34,7 +34,7 @@ test('Worker service overview opens the fullscreen workspace while ordinary serv
   await openWorkspace.click()
   await expect(page).toHaveURL(new RegExp(`${URL}$`))
   await expect(editor(page)).toBeVisible()
-  await expect(page.getByTestId('worker-toolbar')).toHaveCSS('height', '48px')
+  await expect(page.getByTestId('worker-toolbar')).toHaveCSS('height', '56px')
   await expectViewportWorkspace(page)
 
   await page.goBack()
@@ -168,15 +168,21 @@ test('desktop fills the viewport with aligned panes and a console confined to th
   await expect(editor(page)).toBeVisible()
   const bounds = async (id: string) => (await page.getByTestId(id).boundingBox())!
   const toolbar = await bounds('worker-toolbar')
-  expect(toolbar.height).toBe(48)
-  expect(toolbar.x).toBe(0)
-  expect(toolbar.y).toBe(0)
-  expect(toolbar.width).toBe(1440)
+  const workspace = await bounds('worker-workbench')
+  const sidebar = (await page.locator('.app-sidebar').boundingBox())!
+  expect(toolbar.height).toBe(56)
+  expect(toolbar.x).toBe(sidebar.x + sidebar.width)
+  expect(toolbar.y).toBe(workspace.y)
+  expect(toolbar.width).toBe(workspace.width)
+  expect(toolbar.x + toolbar.width).toBe(1440 - 12)
+  const header = (await page.locator('.app-header').boundingBox())!
+  expect(workspace.y).toBe(header.y + header.height)
+  expect(workspace.y + workspace.height).toBe(900 - 12)
   const headings = await Promise.all(['worker-explorer-heading', 'worker-editor-heading', 'worker-debugger-heading'].map(bounds))
-  expect(headings.map(({ y }) => y)).toEqual([48, 48, 48])
+  expect(headings.map(({ y }) => y)).toEqual(Array(3).fill(toolbar.y + toolbar.height))
   expect(headings.map(({ height }) => height)).toEqual([40, 40, 40])
-  expect((await bounds('worker-explorer')).width).toBe(220)
-  expect((await bounds('worker-debugger-pane')).width).toBe(340)
+  expect((await bounds('worker-explorer')).width).toBe(232)
+  expect((await bounds('worker-debugger-pane')).width).toBe(360)
   for (const control of [page.getByRole('combobox', { name: 'Environment', exact: true }), page.getByRole('combobox', { name: 'Method', exact: true }), page.getByRole('textbox', { name: 'Request path', exact: true }), page.getByRole('button', { name: 'Save', exact: true })]) {
     expect((await control.boundingBox())!.height).toBe(32)
     await expect(control).toHaveCSS('border-radius', '6px')
@@ -186,13 +192,13 @@ test('desktop fills the viewport with aligned panes and a console confined to th
   const debugBefore = await bounds('worker-debugger-pane')
   expect(consoleBefore.x).toBe(contentBefore.x)
   expect(consoleBefore.width).toBe(contentBefore.width)
-  expect(consoleBefore.height).toBe(176)
-  expect(consoleBefore.y + consoleBefore.height).toBe(900)
-  expect(debugBefore.y + debugBefore.height).toBe(900)
+  expect(consoleBefore.height).toBe(220)
+  expect(consoleBefore.y + consoleBefore.height).toBe(workspace.y + workspace.height)
+  expect(debugBefore.y + debugBefore.height).toBe(workspace.y + workspace.height)
   await page.getByRole('tab', { name: 'Saved versions', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Load into editor', exact: true }).first()).toBeVisible()
   await page.getByRole('button', { name: 'Collapse console', exact: true }).click()
-  expect((await bounds('worker-editor-content')).height).toBe(contentBefore.height + 136)
+  expect((await bounds('worker-editor-content')).height).toBe(contentBefore.height + consoleBefore.height - (await bounds('worker-console')).height + 7)
   expect(await bounds('worker-debugger-pane')).toEqual(debugBefore)
   await page.getByRole('button', { name: 'Expand console', exact: true }).click()
   await expect(page.getByRole('tab', { name: 'Saved versions', exact: true })).toHaveAttribute('aria-selected', 'true')
@@ -200,6 +206,49 @@ test('desktop fills the viewport with aligned panes and a console confined to th
   await replaceCode(page, `export const GET = () => ({ ok: true })\n${'// Long source stays inside the editor\n'.repeat(160)}`)
   await expectViewportWorkspace(page)
   await page.screenshot({ path: 'test-results/worker-fullscreen-desktop.png', fullPage: true })
+})
+
+test('panel resizing saves once on finish and preserves the latest dimensions', async ({ page }) => {
+  await page.goto(`${URL}?worker=ready`)
+  const files = page.getByRole('separator', { name: 'Resize files panel', exact: true })
+  const debug = page.getByRole('separator', { name: 'Resize debugger panel', exact: true })
+  await expect(files).toBeVisible()
+  await page.evaluate(() => {
+    const setItem = Storage.prototype.setItem
+    ;(window as any).__panelWrites = []
+    Storage.prototype.setItem = function (key, value) {
+      if (key === 'berth.worker.panels.v1') (window as any).__panelWrites.push(JSON.parse(value))
+      return setItem.call(this, key, value)
+    }
+  })
+  const panelWrites = () => page.evaluate(() => (window as any).__panelWrites as { explorer: number; debug: number; activity: number }[])
+  for (const finish of ['pointerup', 'blur', 'Escape'] as const) {
+    const box = (await files.boundingBox())!
+    const previous = Number(await files.getAttribute('aria-valuenow'))
+    const count = (await panelWrites()).length
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width / 2 + 20, box.y + box.height / 2, { steps: 8 })
+    await expect(files).toHaveAttribute('aria-valuenow', String(previous + 20))
+    expect(await panelWrites()).toHaveLength(count)
+    if (finish === 'blur') await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    else if (finish === 'Escape') await page.keyboard.press('Escape')
+    await page.mouse.up()
+    expect(await panelWrites()).toHaveLength(count + 1)
+    expect((await panelWrites()).at(-1)?.explorer).toBe(previous + 20)
+  }
+  const savedExplorer = Number(await files.getAttribute('aria-valuenow'))
+  const previousDebug = Number(await debug.getAttribute('aria-valuenow'))
+  const count = (await panelWrites()).length
+  await debug.press('ArrowLeft')
+  expect(await panelWrites()).toHaveLength(count + 1)
+  expect((await panelWrites()).at(-1)).toMatchObject({ explorer: savedExplorer, debug: previousDebug + 10 })
+  await files.dispatchEvent('dblclick')
+  expect(await panelWrites()).toHaveLength(count + 2)
+  expect((await panelWrites()).at(-1)).toMatchObject({ explorer: 232, debug: previousDebug + 10 })
+  await page.reload()
+  await expect(files).toHaveAttribute('aria-valuenow', '232')
+  await expect(debug).toHaveAttribute('aria-valuenow', String(previousDebug + 10))
 })
 
 test('mobile pane changes preserve edits and debugger inputs without page scrolling', async ({ page }) => {

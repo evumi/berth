@@ -7,11 +7,12 @@ import { q, qk } from '@/lib/queries'
 import type { Environment, KvEncoding, KvItem, ProjectCapabilities } from '@/lib/types'
 import { KV_SNIPPETS, base64ToUtf8, expires, isBase64, parseTtl, utf8ToBase64, type KvSnippetId } from '@/lib/capabilities'
 import { fmtBytes } from '@/lib/utils'
-import { errorText, useT } from '@/i18n'
+import { errorText, useLang, useT } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { ErrorState, PageHeader, Segmented } from '@/components/common'
+import { CapabilityViews } from '@/components/capability-views'
 import { EnvTabs } from '@/components/env-tabs'
 import { visibleEnvs } from '@/components/preview'
 import { CapabilityGate } from '@/components/capabilities'
@@ -61,10 +62,16 @@ function KvView({ org, project, caps, canWrite }: { org: string; project: string
   const prod = shown.find((e) => e.kind === 'production')
   const env = shown.find((e) => e.id === search.env) ?? prod
   const select = (id: string) => navigate({ search: id === prod?.id ? {} : { env: id }, replace: true })
+  const [view, setView] = React.useState<'data' | 'connect'>('data')
   const st = caps.valkey.status
   return (
     <>
       <EnvTabs envs={shown} current={env?.id} onSelect={select} />
+      <CapabilityViews value={view} onChange={setView} label={t.capPage.kv.title} options={[
+        { value: 'data', label: t.capabilityViews.data },
+        { value: 'connect', label: t.capabilityViews.connect },
+      ]}>
+      {view === 'data' && <>
       {!canWrite && <Callout>{t.kv.viewerHint}</Callout>}
       {st === 'provisioning' || st === 'none' ? (
         <Callout title={t.caps.valkeyStatus.provisioning} action={<Spinner />}>
@@ -80,7 +87,9 @@ function KvView({ org, project, caps, canWrite }: { org: string; project: string
       ) : (
         env && <KvBrowser key={env.id} org={org} project={project} env={env} canWrite={canWrite} />
       )}
-      <KvConnect />
+      </>}
+      {view === 'connect' && <KvConnect />}
+      </CapabilityViews>
     </>
   )
 }
@@ -422,16 +431,17 @@ class KeyExists extends Error {}
 
 function KvConnect() {
   const t = useT()
+  const locale = useLang()
   const [lang, setLang] = React.useState<KvSnippetId>('node-redis')
   const snippet = KV_SNIPPETS.find((s) => s.id === lang) ?? KV_SNIPPETS[0]
   return (
     <Card data-testid="kv-connect">
       <CardHeader icon={<KeyRound />} title={t.kv.connectTitle} description={t.kv.connectBody} />
       <CardBody className="flex flex-col gap-3">
-        <div className="flex flex-wrap gap-1.5">
-          <code className="rounded-xs bg-fill-weak px-1.5 py-0.5 font-mono text-xs text-title">BERTH_KV_URL</code>
-          <code className="rounded-xs bg-fill-weak px-1.5 py-0.5 font-mono text-xs text-title">BERTH_KV_PREFIX</code>
-        </div>
+        <dl className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,20rem),1fr))] gap-4 rounded-lg bg-fill-weak p-4">
+          <div className="min-w-0"><dt className="whitespace-nowrap font-mono text-sm text-title">BERTH_KV_URL</dt><dd className="mt-2 font-desc text-sm leading-relaxed text-description">{locale === 'zh' ? 'Redis 连接地址，包含当前环境的认证信息。由平台在部署时注入。' : 'Redis connection URL with credentials for this environment, injected at deployment.'}</dd></div>
+          <div className="min-w-0"><dt className="whitespace-nowrap font-mono text-sm text-title">BERTH_KV_PREFIX</dt><dd className="mt-2 font-desc text-sm leading-relaxed text-description">{t.kv.prefixNote}</dd></div>
+        </dl>
         <CodeBlock
           code={snippet.code}
           language={snippet.lang}
@@ -439,6 +449,7 @@ function KvConnect() {
           tabs={<Segmented<KvSnippetId> size="sm" value={lang} onChange={setLang} options={KV_SNIPPETS.map((s) => ({ value: s.id, label: s.label }))} className="border-transparent bg-transparent" />}
         />
         <Callout>{t.kv.prefixNote}</Callout>
+        <p className="text-sm text-description">{t.kv.viewerHint} {t.kv.ttlHint}</p>
       </CardBody>
     </Card>
   )

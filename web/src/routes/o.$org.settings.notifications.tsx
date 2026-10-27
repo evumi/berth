@@ -16,7 +16,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardFooter, CardHeader, Tile } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Field, Input } from '@/components/ui/input'
+import { Checkbox, Field, Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 
@@ -398,7 +398,7 @@ function ChannelDialog({
               <div className="grid gap-0.5 rounded-lg border border-border-light bg-fill-weak p-1.5 sm:grid-cols-2">
                 {NOTIFY_EVENTS.map((e) => (
                   <label key={e} className="flex min-h-9 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-base text-body hover:bg-fill">
-                    <input
+                    <Checkbox
                       type="checkbox"
                       checked={events.includes(e)}
                       onChange={(ev) => setEvents((cur) => (ev.target.checked ? [...cur, e] : cur.filter((x) => x !== e)))}

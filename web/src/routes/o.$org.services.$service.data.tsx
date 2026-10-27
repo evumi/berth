@@ -9,12 +9,14 @@ import {Button} from '@/components/ui/button'
 import {Card,CardBody} from '@/components/ui/card'
 import {Callout} from '@/components/ui/feedback'
 import {DataTable} from '@/components/ui/data-table'
+import {DatabaseWorkbench} from '@/components/database-workbench'
 export const Route=createFileRoute('/o/$org/services/$service/data')({component:DataPage})
 function DataPage(){
  const {org,svc,env}=useServiceEnv(), t=useT()
- const allowed=can(useOrgRole(org),'member')
+ const role=useOrgRole(org),allowed=can(role,'member')
  if(!allowed)return <Callout>{t.databaseData.denied}</Callout>
  if(svc.source.type!=='database')return <Callout>{t.databaseData.notDatabase}</Callout>
+ if(['postgres','mysql','libsql'].includes(svc.source.database_kind??''))return <DatabaseWorkbench key={`${org}/${svc.id}/${env.id}/${role}`} org={org} service={svc} environment={env} owner={can(role,'owner')}/>
  return <Browser key={`${org}/${svc.id}/${env.id}`} org={org} service={svc.id} env={env.id}/>
 }
 type Position={collection?:string;schema?:string;offset?:number;cursor?:string}

@@ -94,7 +94,7 @@ function PlatformSections() {
   }, [])
   return (
     <>
-      <PlatformSectionNav org={org} current={section} className="flex min-w-0 gap-1.5 overflow-x-auto scrollbar-none lg:hidden" />
+      <PlatformSectionNav org={org} current={section} />
       {section === 'domain' && <PanelDomainSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
         <React.Suspense fallback={<Spinner />}>

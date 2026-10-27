@@ -1,3 +1,4 @@
+import { Checkbox } from '@/components/ui/input'
 import * as React from 'react'
 import { useBlocker } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
@@ -339,7 +340,7 @@ function ReviewDialog({
           {plan.changed.length > 0 && <p className="font-desc text-sm text-description">{t.variables.reviewKeepBuildTime}</p>}
           {plan.removed.length > 0 && (
             <label className="flex items-start gap-2 rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-sm text-danger-fg">
-              <input
+              <Checkbox
                 type="checkbox"
                 className="mt-0.5 size-4 accent-[var(--danger)]"
                 checked={confirmRemove}

@@ -61,10 +61,11 @@ import { Card, CardBody, CardHeader } from './ui/card'
 import { DataTable, TableSkeleton, columnHelper } from './ui/data-table'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from './ui/feedback'
-import { Field, Input, NativeSelect } from './ui/input'
+import { Checkbox, Field, Input, NativeSelect } from './ui/input'
 import { CodeEditor } from './code-editor'
 import { CodeBlock } from './code-block'
-import { TabCount, tabCls, tabListCls } from './ui/tabs'
+import { TabCount } from './ui/tabs'
+import { CapabilityViews } from './capability-views'
 
 export interface QueueCtx {
   org: string
@@ -562,15 +563,7 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
         <SeriesCard qu={qu} />
         <SettingsCard qu={qu} />
       </div>
-      <div role="tablist" className={tabListCls} aria-label={name}>
-        {(['deliveries', 'dlq'] as const).map((k) => (
-          <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)} className={tabCls(tab === k)}>
-            {k === 'dlq' ? <Skull /> : <Send />}
-            {t.queues.detail.tabs[k]}
-            {k === 'dlq' && s ? <TabCount>{s.dead.toLocaleString()}</TabCount> : null}
-          </button>
-        ))}
-      </div>
+      <CapabilityViews value={tab} onChange={setTab} label={name} options={(['deliveries', 'dlq'] as const).map((value) => ({ value, label: <>{value === 'dlq' ? <Skull /> : <Send />}{t.queues.detail.tabs[value]}{value === 'dlq' && s ? <TabCount>{s.dead.toLocaleString()}</TabCount> : null}</> }))}>
       {tab === 'deliveries' ? (
         <Deliveries query={q.queueDeliveries(org, project, env.id, name)} testId="queue-deliveries" />
       ) : (
@@ -586,6 +579,7 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
           copy={{ empty: t.queues.dlq.empty, emptyHint: t.queues.dlq.emptyHint, replayTitle: t.queues.dlq.replayTitle, replayBody: t.queues.dlq.replayBody, replay: t.queues.dlq.replay, replaySelected: t.queues.dlq.replaySelected }}
         />
       )}
+      </CapabilityViews>
       {qu && dialog === 'edit' && <QueueDialog ctx={ctx} queue={qu} onClose={() => setDialog(undefined)} />}
       {dialog === 'delete' && <DeleteQueueDialog ctx={ctx} name={name} onClose={() => setDialog(undefined)} onDeleted={onBack} />}
       {dialog === 'send' && <SendDialog ctx={ctx} name={name} onClose={() => setDialog(undefined)} onSent={invalidate} />}
@@ -735,9 +729,10 @@ function Deliveries({ query, testId }: { query: ReturnType<typeof q.queueDeliver
       dcol.accessor('error', {
         header: t.queues.deliveries.columns.error,
         cell: (c) => (
-          <span className="block truncate font-mono text-xs text-danger-fg" title={c.getValue()}>
-            {c.getValue()}
-          </span>
+          c.getValue() ? <details className="min-w-0 font-mono text-xs text-danger-fg">
+            <summary className="cursor-pointer truncate" title={c.getValue()}>{c.getValue()}</summary>
+            <p className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{c.getValue()}</p>
+          </details> : null
         ),
       }),
     ],
@@ -859,7 +854,7 @@ function DeadList({
             lcol.display({
               id: 'select',
               header: () => (
-                <input
+                <Checkbox
                   type="checkbox"
                   aria-label={t.queues.dlq.selectAll}
                   checked={allOn}
@@ -868,7 +863,7 @@ function DeadList({
                 />
               ),
               cell: (c) => (
-                <input
+                <Checkbox
                   type="checkbox"
                   aria-label={t.queues.dlq.select(c.row.original.key ?? c.row.original.id)}
                   checked={selected.has(c.row.original.id)}
@@ -1226,16 +1221,7 @@ export function AlarmsView({ ctx }: { ctx: QueueCtx }) {
           { label: A.stats.failedHour, hint: A.statsHint.failedHour, value: s?.failed_1h, danger: true },
         ]}
       />
-      <div role="tablist" className={tabListCls} aria-label={A.title}>
-        {(['pending', 'failed', 'deliveries'] as const).map((k) => (
-          <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)} className={tabCls(tab === k)}>
-            {k === 'failed' ? <Skull /> : k === 'pending' ? <AlarmClock /> : <Send />}
-            {A.tabs[k]}
-            {k === 'pending' && s ? <TabCount>{s.delayed.toLocaleString()}</TabCount> : null}
-            {k === 'failed' && s ? <TabCount>{s.dead.toLocaleString()}</TabCount> : null}
-          </button>
-        ))}
-      </div>
+      <CapabilityViews value={tab} onChange={setTab} label={A.title} options={(['pending', 'failed', 'deliveries'] as const).map((value) => ({ value, label: <>{value === 'failed' ? <Skull /> : value === 'pending' ? <AlarmClock /> : <Send />}{A.tabs[value]}{value === 'pending' && s ? <TabCount>{s.delayed.toLocaleString()}</TabCount> : null}{value === 'failed' && s ? <TabCount>{s.dead.toLocaleString()}</TabCount> : null}</> }))}>
       {tab === 'pending' && (
         <PendingAlarms
           ctx={ctx}
@@ -1261,7 +1247,7 @@ export function AlarmsView({ ctx }: { ctx: QueueCtx }) {
         />
       )}
       {tab === 'deliveries' && <Deliveries query={q.alarmDeliveries(org, project, env.id)} testId="alarm-deliveries" />}
-      <AlarmUsage path={first?.target?.path} />
+      </CapabilityViews>
     </section>
   )
 }
@@ -1456,7 +1442,7 @@ function PendingAlarms({
         header: A.columns.at,
         cell: (c) => (
           <span className="flex flex-col whitespace-nowrap">
-            <span className="text-sm tabular-nums text-title">{fmtDateTime(lang, c.getValue())}</span>
+            <span className="whitespace-nowrap text-sm tabular-nums text-title">{fmtDateTime(lang, c.getValue())}</span>
             <span className="font-desc text-xs text-description">{relTime(lang, c.getValue())}</span>
           </span>
         ),

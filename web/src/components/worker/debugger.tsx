@@ -53,7 +53,7 @@ export function WorkerDebugger({ org, project, environment, file, source, canInv
     <div className="flex min-h-0 flex-1 flex-col overflow-auto">
     <form onSubmit={(e) => { e.preventDefault(); void invoke() }} className="flex shrink-0 flex-col gap-3 border-b border-border-light p-3">
       <div className="grid grid-cols-[92px_minmax(0,1fr)] gap-2">
-        <label className="flex min-w-0 flex-col gap-1 text-[11px] text-description">{w.method}<NativeSelect aria-label={w.method} inputSize="sm" value={method} onChange={(e) => setMethod(e.target.value)} className="font-mono [&_select]:rounded-[6px] [&_select]:px-2 [&_select]:pr-6 [&_select]:text-xs [&>svg]:right-2">{['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map((m) => <option key={m}>{m}</option>)}</NativeSelect></label>
+        <label className="flex min-w-0 flex-col gap-1 text-[11px] text-description">{w.method}<NativeSelect aria-label={w.method} inputSize="sm" value={method} onChange={(e) => setMethod(e.target.value)} className="font-mono [&_[data-select-trigger]]:rounded-[6px] [&_[data-select-trigger]]:px-2 [&_[data-select-trigger]]:pr-6 [&_[data-select-trigger]]:text-xs [&>svg]:right-2">{['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map((m) => <option key={m}>{m}</option>)}</NativeSelect></label>
         <label className="flex min-w-0 flex-col gap-1 text-[11px] text-description">{w.path}<Input inputSize="sm" aria-label={w.path} className="rounded-[6px] px-2 font-mono text-xs" value={path} onChange={(e) => setPath(e.target.value)} /></label>
       </div>
       {methods.length > 0 && <p className="font-mono text-[10px] text-helper">{w.methodsHint}: {methods.join(' · ')}</p>}

@@ -229,3 +229,29 @@ func TestLibSQLMissingKeyFailsClosed(t *testing.T) {
 		t.Fatalf("fallback backup env %v %v", env, err)
 	}
 }
+
+func TestQueryTokenAccessAndExpiry(t *testing.T) {
+	f := setup(t)
+	db := f.newDB(t, "libsql")
+	ctx := context.Background()
+	for _, write := range []bool{false, true} {
+		token, err := f.m.QueryToken(ctx, f.os, db, f.prod.ID, write)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims, err := VerifyToken(vars(t, f.os, f.prod.ID, db.ID)["SQLD_AUTH_JWT_KEY"], token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "ro"
+		if write {
+			want = "rw"
+		}
+		if claims["a"] != want || claims["exp"].(float64)-claims["iat"].(float64) != 60 {
+			t.Fatal("query token scope or expiry lost")
+		}
+	}
+	if _, err := f.m.QueryToken(ctx, f.os, db, "foreign", false); err == nil {
+		t.Fatal("foreign environment minted a token")
+	}
+}

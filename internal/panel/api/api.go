@@ -130,16 +130,17 @@ type Deps struct {
 }
 
 type server struct {
-	d            Deps
-	storageStore store.Store
-	log          *slog.Logger
-	mw           *auth.Middleware
-	limiter      *auth.Limiter
-	heartbeat    time.Duration
-	terms        terminalCounter
-	termReg      terminalRegistry
-	termCfg      atomic.Pointer[terminalConfig]
-	reveals      revealLimiter
+	d                 Deps
+	storageStore      store.Store
+	log               *slog.Logger
+	mw                *auth.Middleware
+	limiter           *auth.Limiter
+	heartbeat         time.Duration
+	terms             terminalCounter
+	termReg           terminalRegistry
+	termCfg           atomic.Pointer[terminalConfig]
+	reveals           revealLimiter
+	databaseWorkbench databaseWorkbenchLimiter
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -320,6 +321,7 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/check", s.checkService)
 				r.Get("/services/{service}/domains", s.listDomains)
 				r.With(member).Post("/services/{service}/data", s.browseDatabase)
+				r.With(member).Post("/services/{service}/query", s.queryDatabase)
 				r.With(member).Post("/services/{service}/domains", s.createDomainP2)
 				r.Get("/services/{service}/deployments", s.listDeployments)
 				r.With(member).Post("/services/{service}/deployments", s.createDeployment)

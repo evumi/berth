@@ -217,6 +217,15 @@ test('kv editor: JSON values are highlighted, and the first Esc releases Tab ins
   await value.focus()
   await page.keyboard.press('Escape')
   await expect(dialog).toBeVisible()
+  await expect(value).toHaveAttribute('data-code-editor', 'released')
+  await page.keyboard.press('Tab')
+  await expect(value).not.toBeFocused()
+  await expect(dialog).toBeVisible()
+
+  // Refocusing captures Tab again; two consecutive Esc presses still close the dialog.
+  await value.focus()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
 })
@@ -224,6 +233,7 @@ test('kv editor: JSON values are highlighted, and the first Esc releases Tab ins
 test('code examples are highlighted in each language they are written in', async ({ page }) => {
   const hl = (testId: string, token: string, text: string) => page.getByTestId(testId).locator(`span[style*="--hl-${token}"]`, { hasText: text }).first()
   await page.goto(`${ORG}/projects/prj_shop/kv`)
+  await page.getByRole('tab', { name: '连接', exact: true }).click()
   await expect(hl('kv-snippet', 'keyword', 'import')).toBeVisible() // javascript
   await page.getByTestId('kv-connect').getByRole('radio', { name: 'go-redis' }).click()
   await expect(hl('kv-snippet', 'string', '"BERTH_KV_URL"')).toBeVisible() // go
@@ -231,11 +241,12 @@ test('code examples are highlighted in each language they are written in', async
   await expect(hl('kv-snippet', 'keyword', 'import')).toBeVisible() // python
   await expect(hl('kv-snippet', 'string', '"BERTH_KV_URL"')).toBeVisible()
 
-  await page.goto(`${ORG}/projects/prj_shop/queues`)
+  await page.goto(`${ORG}/projects/prj_shop/queues?view=docs`)
   await page.getByTestId('queue-usage').getByRole('radio', { name: 'curl' }).first().click()
   await expect(hl('queue-snippet', 'string', 'Content-Type')).toBeVisible() // bash
 
   await page.goto(`${ORG}/projects/prj_shop/cron?cron=on`)
+  await page.getByRole('tab', { name: '文档', exact: true }).click()
   await expect(hl('cron-snippet', 'key', '"crons"')).toBeVisible() // json
 })
 

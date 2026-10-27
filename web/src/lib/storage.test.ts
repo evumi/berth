@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 vi.mock('./api', () => ({ API_BASE: '/api/v1', request: vi.fn(async () => ({ items: null, prefixes: null })) }))
 import { request } from './api'
-import { canPreviewObject, httpUrl, objectUrl, parentPrefix, parseCors, storageApi, storageKey } from './storage'
+import { canPreviewObject, httpUrl, objectUrl, parentPrefix, prefixBreadcrumbs, parseCors, storageApi, storageKey } from './storage'
 
 const ctx = { org: 'org/tenant', project: 'project +中文', environment: 'preview/42' }
 describe('storage tenant and key handling', () => {
@@ -85,3 +85,9 @@ describe('CORS editor validation', () => {
     '[{"AllowedOrigins":["*"],"AllowedMethods":["GET"],"MaxAgeSeconds":86401}]',
   ])('rejects malformed policy %s', (policy) => expect(parseCors(policy)).toBeUndefined())
 })
+
+ it('breadcrumbs preserve leading and repeated separators and partial prefixes', () => {
+   expect(prefixBreadcrumbs('a//b/')).toEqual([{ label: 'a', prefix: 'a/' }, { label: 'b', prefix: 'a//b/' }])
+   expect(prefixBreadcrumbs('/a/b')).toEqual([{ label: 'a', prefix: '/a/' }, { label: 'b', prefix: '/a/b' }])
+   expect(prefixBreadcrumbs('')).toEqual([])
+ })

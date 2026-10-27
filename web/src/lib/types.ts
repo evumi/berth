@@ -1294,3 +1294,5 @@ export interface CertificateRecord {
 }
 
 export type DatabaseRows = { columns: string[]; rows: string[][]; more: boolean; cursor?: string; objects: boolean }
+export type DatabaseQueryInput = { sql: string; mode?: 'read' | 'write'; confirm_write?: boolean }
+export type DatabaseQueryResult = { columns: string[]; rows: (string | null)[][]; affected_rows: number; truncated: boolean; duration_ms: number; mode: 'read' | 'write' }

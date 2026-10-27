@@ -212,6 +212,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 			return nil, err
 		}
 		if err := c.send(cmd); err != nil {
+			if cmd.GetDatabaseQuery() != nil {
+				return nil, errors.New("database query delivery unknown")
+			}
 			// The stream is broken; the receive side will notice and close done.
 			select {
 			case <-c.done:
@@ -225,8 +228,16 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		case res := <-ch:
 			return res, nil
 		case <-ctx.Done():
+			if cmd.GetDatabaseQuery() != nil {
+				go func() {
+					_ = c.send(&agentpb.PanelMessage{RequestId: NewRequestID(), Cmd: &agentpb.PanelMessage_StopStream{StopStream: &agentpb.StopStream{StreamId: cmd.RequestId}}})
+				}()
+			}
 			return nil, fmt.Errorf("waiting for node %s: %w", nodeID, ctx.Err())
 		case <-c.done:
+			if cmd.GetDatabaseQuery() != nil {
+				return nil, errors.New("database query disconnected; outcome unknown")
+			}
 			r.log.Info("node disconnected while a command was in flight; waiting for it to reconnect",
 				"node", nodeID, "request_id", cmd.RequestId)
 		}

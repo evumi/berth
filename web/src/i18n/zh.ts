@@ -25,6 +25,7 @@ export const zh = {
     wrap: '自动换行',
     copyDiff: '复制差异',
   },
+  capabilityViews: { documentation: '文档', data: '数据', connect: '连接', jobs: '任务', lastUpgrade: '最近升级记录' },
   common: {
     save: '保存',
     saving: '正在保存…',
@@ -181,6 +182,8 @@ export const zh = {
     ],
   },
   nav: {
+    collapseSidebar: '收起侧边栏',
+    expandSidebar: '展开侧边栏',
     projects: '项目',
     nodes: '节点',
     updates: '更新',

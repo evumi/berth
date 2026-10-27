@@ -9,7 +9,7 @@ import { useStorageRefresh, useStorageReturnFocus, type StorageBucketProps } fro
 import { Button } from './ui/button'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, toast } from './ui/feedback'
-import { Field, Input } from './ui/input'
+import { Checkbox, Field, Input } from './ui/input'
 
 type Props = Pick<StorageBucketProps, 'ctx' | 'bucket'> & { prefix: string; onClose: () => void }
 type UploadEntry = { file: File; state: 'pending' | 'uploading' | 'done' | 'failed'; error?: string }
@@ -60,7 +60,7 @@ export function UploadObjects({ ctx, bucket, prefix, mode, onClose }: Props & { 
       <Field label={single ? t.storage.key : t.storage.uploadDestination} htmlFor="storage-key" hint={single ? t.storage.keyHint : t.storage.folderPathHint}><Input id="storage-key" value={single ? key : destination} disabled={upload.isPending || started} onChange={(event) => single ? setKey(event.target.value) : setDestination(event.target.value)} spellCheck={false} /></Field>
       {!!entries.length && <div className="max-h-52 overflow-auto rounded-lg border border-border-light text-xs" aria-live="polite"><div className="sticky top-0 bg-surface px-3 py-2 font-desc text-description">{t.storage.uploadProgress(done, entries.length)}</div>{entries.map((entry, index) => <div key={index} className="border-t border-border-light px-3 py-2"><div className="flex min-w-0 items-start gap-2"><span className="min-w-0 flex-1 break-all font-mono">{objectKeys[index] || entry.file.name}</span><span className="shrink-0 text-helper">{fmtBytes(entry.file.size)}</span><span className="shrink-0">{t.storage.uploadStates[entry.state]}</span></div>{entry.error && <p className="mt-1 break-words text-danger-fg">{entry.error}</p>}</div>)}</div>}
       {(selectionError || (entries.length > 0 && !valid)) && <Callout tone="danger">{selectionError || t.storage.uploadLimit}</Callout>}
-      <label className="flex items-center gap-2 font-desc text-sm text-title"><input type="checkbox" checked={overwrite} disabled={upload.isPending} onChange={(event) => setOverwrite(event.target.checked)} />{t.storage.overwrite}</label>
+      <label className="flex items-center gap-2 font-desc text-sm text-title"><Checkbox type="checkbox" checked={overwrite} disabled={upload.isPending} onChange={(event) => setOverwrite(event.target.checked)} />{t.storage.overwrite}</label>
       <p className="font-desc text-xs text-description">{t.storage.overwriteHint}</p>
     </form>
   </DialogContent></Dialog>

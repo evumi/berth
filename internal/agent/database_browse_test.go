@@ -33,3 +33,23 @@ func TestDatabaseBrowseDoesNotOutliveWaitingSession(t *testing.T) {
 		t.Fatal("disconnected browser started database work")
 	}
 }
+
+func (b *testBrowser) Query(context.Context, *agentpb.DatabaseQuery) (*agentpb.DatabaseQueryResult, error) {
+	b.calls.Add(1)
+	return &agentpb.DatabaseQueryResult{}, nil
+}
+func TestDatabaseQueryCancellationWhileQueued(t *testing.T) {
+	d := newTestDispatcher(t, &fakeRuntime{}, newSink())
+	b := &testBrowser{}
+	d.browse = b
+	d.cmdSem <- struct{}{}
+	d.cmdSem <- struct{}{}
+	d.handle(context.Background(), context.Background(), &agentpb.PanelMessage{RequestId: "query-cancel", Cmd: &agentpb.PanelMessage_DatabaseQuery{DatabaseQuery: &agentpb.DatabaseQuery{}}})
+	d.stopStream("query-cancel")
+	<-d.cmdSem
+	<-d.cmdSem
+	time.Sleep(50 * time.Millisecond)
+	if b.calls.Load() != 0 {
+		t.Fatal("cancelled query executed")
+	}
+}

@@ -1576,15 +1576,66 @@ See [PROJECT-HTTPS.md](PROJECT-HTTPS.md) for setup, provider permissions, wildca
 
 Writes require CSRF and generate value-free audit entries. At most 10 providers/project. Provider secrets use the organization DEK with project/provider-bound AAD. Domain lists additionally expose selected configured certificate metadata (issuer, validity, SANs), not private material or a live TLS handshake result. `pending → issuing → deploying → issued`, or `failed` with safe error and retry time. Clients poll every 3 s while in progress, 30 s otherwise.
 
-## Database data browser
+## Database workbench
+
+### Existing data browser
 
 `POST /orgs/{org}/services/{service}/data?environment={env}` (member, CSRF, no-store):
 `{collection?,schema?,offset?,cursor?}` → `{columns,rows,objects,more,cursor?}`.
+Environment defaults to production when omitted. Browsing is limited to 120 requests per user per minute, independently of SQL execution and secret reveals; 429 includes `Retry-After` seconds.
 Only a managed database and its own project environment are allowed; archived/archiving environments are rejected. The agent verifies all four org/service/environment/instance labels on the running container. The endpoint never accepts SQL, a host, port, credential or command from the caller.
 
 Postgres/MySQL use fixed reads and read-only sessions/transactions; MongoDB streams batches and replaces documents over 4 KiB with an explicit message; Redis scans keys and displays bounded value samples; libSQL uses a 1-minute read-only token, never its admin token. SQL/Mongo pages contain at most 50 rows, offsets at most 10,000. Results cap at 512 KiB; larger SQL/Redis results fail without returning partial content. One browser per container, 10 s including agent queue time, panel 15 s, and a container `timeout` watchdog kills CLI clients after 8 s (the image must contain it). Redis/libSQL reads use cancelable connections. Metadata pagination is best effort while data changes; this is a browser, not an export or interactive SQL console.
 
-Audit stores only actor/service/environment, not rows, keys, query text or credentials. UI reads are explicit, clear when hidden/unmounted, and never enter React Query or browser storage.
+Audit stores only actor/service/environment, not rows, keys, query text or credentials. The database workspace automatically loads the table list and first table on entry, and reloads read-only browsing when the table/environment changes or refresh is requested. SQL execution remains explicit. Data clears when hidden/unmounted and never enters React Query or browser storage.
+
+
+### SQL execution
+
+`POST /orgs/{org}/services/{service}/query?environment={env}` accepts
+`{sql, mode?: "read" | "write", confirm_write?: boolean}`. Environment defaults to production.
+Session and CSRF are required; viewers are forbidden. Members and owners can use `read`
+(default); `write` requires an owner and `confirm_write: true`, including in previews.
+The UI additionally confirms production writes. Only PostgreSQL, MySQL and libSQL are supported.
+Unknown fields (including host, credentials and commands) are rejected. The existing `/data`
+contract is unchanged.
+
+200 returns `{columns: string[], rows: (string | null)[][], affected_rows: number,
+truncated: boolean, duration_ms: number, mode: "read" | "write"}`. SQL NULL is JSON null;
+non-null values are display strings (PostgreSQL uses its native text representation, including
+arrays and bytea; MySQL binary columns use `0x`-prefixed hex while text columns remain text;
+libSQL blobs are base64). The top-level columns and rows arrays are never null.
+At most 200 rows and 512 KiB JSON; `truncated` indicates omitted rows, not a rollback.
+`affected_rows` is the number of changed rows; reads report zero.
+SQL is at most 32 KiB. Workbench limits are independent of secret reveals: 60 SQL
+requests and 120 browsing requests per user per minute, across organizations and services.
+A rejected request returns 429 `rate_limited` with `Retry-After` in seconds. One query/browser per
+container. Agent budget is 10 s including queue time, connections 8 s, panel 15 s.
+Postgres also has an 8 s statement timeout and 1 s lock timeout. Results are no-store and
+must remain ephemeral UI state, never browser storage/query caches. Cancellation closes the
+connection/request; it cannot undo a write already committed. No automatic retries.
+
+Only one SELECT, read-only WITH, INSERT, UPDATE or DELETE is supported. DML requires write
+mode; mutations inside WITH, DDL, transaction control, administrative/client commands,
+comments, dollar quoting and backslash escapes are rejected with 422 `invalid`, field `sql`.
+Read-mode function calls are limited to basic aggregates/string/numeric expressions
+(COUNT/SUM/AVG/MIN/MAX, COALESCE/NULLIF/CAST, LOWER/UPPER/LENGTH/CHAR_LENGTH,
+ABS/ROUND/TRIM/SUBSTRING/SUBSTR/REPLACE/CONCAT); quoted and qualified calls are refused.
+This intentionally conservative subset may reject otherwise valid SQL. PostgreSQL/MySQL
+use native protocol prepared single statements inside real read-only transactions; libSQL
+uses a one-minute `ro` token (`rw` only for confirmed owner writes). The SQL filter is an
+additional restriction, not the read-only enforcement. Existing database views, operators,
+triggers and extensions remain trusted database code; this is not a sandbox for malicious
+database administrators or externally side-effecting installed functions.
+
+Read SQL/limit failures are sanitized 422; unavailable/old agents are 503. Agent responses
+that explicitly reject before execution return 422 `invalid`, 409 `database_busy`, or
+503 `unavailable`; these requests did not execute. Other write failures after dispatch
+(including a result too large, cancellation, disconnect, or lost commit acknowledgment) return 503 `write_outcome_unknown` with `X-Should-Retry: false`: changes may have
+committed; inspect before retrying. This deliberately includes failures that may actually
+have rolled back. Successful writes return only after commit acknowledgment (libSQL executes
+one autocommit statement). Audit `database.query_requested` records actor, service,
+environment ID and mode before dispatch; no SQL, row values, credentials or engine errors.
 
 
 ### Platform preview HTTPS

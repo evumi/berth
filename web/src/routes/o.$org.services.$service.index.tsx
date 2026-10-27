@@ -104,11 +104,10 @@ function OverviewTab() {
   const recent = items.slice(0, 3)
 
   return (
-    <div className="flex flex-col gap-6">
-      <Overview org={org} dep={live ?? current} loading={deps.isPending || (!!liveId && !live && liveDetail.isPending)} />
-
-      <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_320px]">
+    <div className="@container/service min-w-0">
+      <div className="grid min-w-0 gap-6 @[72rem]/service:grid-cols-[minmax(0,1fr)_300px]">
         <div className="flex min-w-0 flex-col gap-6">
+          <Overview org={org} dep={live ?? current} loading={deps.isPending || (!!liveId && !live && liveDetail.isPending)} />
           {deps.isPending ? (
             <Card className="p-4">
               <Skeleton className="h-5 w-40" />
@@ -125,7 +124,7 @@ function OverviewTab() {
               skipBuild={svc.source.type !== 'git'}
             />
           ) : (
-            <Card>
+            <Card className="rounded-xl">
               <EmptyState icon={Rocket} title={t.deployments.emptyTitle} body={svc.source.type === 'worker' ? w.deployFromWorkspace : t.deployments.emptyBody} />
             </Card>
           )}
@@ -169,7 +168,7 @@ function OverviewTab() {
           )}
         </div>
 
-        <aside className="grid content-start gap-6 md:grid-cols-2 xl:grid-cols-1">
+        <aside className="grid min-w-0 content-start gap-6 @[40rem]/service:grid-cols-2 @[72rem]/service:grid-cols-1">
           <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} worker={svc.source.type === 'worker'} />
           <Instances org={org} liveId={liveId} />
         </aside>
@@ -240,14 +239,14 @@ function PreviewFrame({ host, status, db }: { host?: string; status: DeployStatu
 
 function OverviewItem({ label, children, className }: { label: React.ReactNode; children: React.ReactNode; className?: string }) {
   return (
-    <div className={cn('flex min-w-0 flex-col gap-1.5', className)}>
-      <dt className="font-desc text-sm text-description">{label}</dt>
-      <dd className="min-w-0 text-base text-title">{children}</dd>
+    <div className={cn('grid min-w-0 grid-cols-1 items-start gap-x-5 gap-y-2 @[26rem]/overview:grid-cols-[5.5rem_minmax(0,1fr)]', className)}>
+      <dt className="pt-0.5 font-desc text-sm leading-6 text-description">{label}</dt>
+      <dd className="min-w-0 text-sm leading-7 text-title [overflow-wrap:anywhere]">{children}</dd>
     </div>
   )
 }
 
-/** Vercel-style overview: what is serving right now, where, and from which commit. */
+/** What is serving right now, where, and from which commit. */
 function Overview({ org, dep, loading }: { org: string; dep?: Deployment; loading: boolean }) {
   const t = useT()
   const lang = useLang()
@@ -264,24 +263,24 @@ function Overview({ org, dep, loading }: { org: string; dep?: Deployment; loadin
   const status = dep?.status ?? 'none'
   const branch = svc.source.type === 'git' ? svc.source.branch : undefined
   return (
-    <Card className="p-4 sm:p-5">
-      <div className="grid gap-5 md:grid-cols-[minmax(0,5fr)_minmax(0,6fr)] md:gap-7">
+    <Card className="@container/overview rounded-xl p-5">
+      <div className="grid min-w-0 items-start gap-7 @[48rem]/overview:grid-cols-[minmax(0,4fr)_minmax(0,6fr)]">
         <PreviewFrame host={primary} status={status} db={db} />
-        <dl className="grid grid-cols-2 content-start gap-x-6 gap-y-5">
-          <OverviewItem label={t.deployments.current} className="col-span-2">
+        <dl className="grid min-w-0 content-start gap-5">
+          <OverviewItem label={t.deployments.current}>
             {loading ? (
               <Skeleton className="h-4 w-40" />
             ) : dep ? (
-              <span className="flex min-w-0 items-center gap-2">
-                <span className="truncate font-mono text-sm font-medium">{dep.id}</span>
-                {dep.status === 'live' && <Badge tone="ok">{t.deployments.live}</Badge>}
+              <span className="flex min-w-0 flex-wrap items-center gap-2">
+                <span title={dep.id} className="min-w-0 max-w-full truncate font-mono text-sm font-medium">{dep.id}</span>
+                {dep.status === 'live' && <Badge tone="ok" className="shrink-0">{t.deployments.live}</Badge>}
               </span>
             ) : (
               <span className="font-desc text-description">{t.status.none}</span>
             )}
           </OverviewItem>
           {!db && (
-            <OverviewItem label={t.domains.title} className="col-span-2">
+            <OverviewItem label={t.domains.title}>
               {hosts.length ? (
                 <ul className="flex flex-col gap-1">
                   {hosts.slice(0, 3).map((h) => (
@@ -290,6 +289,7 @@ function Overview({ org, dep, loading }: { org: string; dep?: Deployment; loadin
                         href={`https://${h}`}
                         target="_blank"
                         rel="noreferrer"
+                        title={h}
                         className="inline-flex max-w-full items-center gap-1 rounded-xs font-mono text-sm text-title underline decoration-border underline-offset-4 hover:decoration-current"
                       >
                         <span className="truncate">{h}</span>
@@ -320,14 +320,14 @@ function Overview({ org, dep, loading }: { org: string; dep?: Deployment; loadin
               <span className="text-description">—</span>
             )}
           </OverviewItem>
-          <OverviewItem label={t.deployments.source} className="col-span-2">
+          <OverviewItem label={t.deployments.source}>
             {dep ? (
               <div className="flex min-w-0 flex-col gap-1">
                 <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-mono text-sm">
                   {branch && (
-                    <span className="inline-flex items-center gap-1.5">
-                      <GitBranch className="size-3.5 text-description" />
-                      {branch}
+                    <span title={branch} className="inline-flex min-w-0 items-center gap-1.5">
+                      <GitBranch className="size-3.5 shrink-0 text-description" />
+                      <span className="truncate">{branch}</span>
                     </span>
                   )}
                   {dep.commit_sha ? (
@@ -338,7 +338,7 @@ function Overview({ org, dep, loading }: { org: string; dep?: Deployment; loadin
                   ) : dep.image ? (
                     <span className="inline-flex min-w-0 items-center gap-1.5">
                       <Package className="size-3.5 shrink-0 text-description" />
-                      <span className="truncate">{dep.image}</span>
+                      <span title={dep.image} className="truncate">{dep.image}</span>
                     </span>
                   ) : null}
                 </span>
@@ -399,14 +399,14 @@ function DeploymentCard({
   const duration = deployDuration(t, dep)
 
   return (
-    <Card className={cn('overflow-hidden', active && 'border-info-border')}>
+    <Card className="@container/deployment overflow-hidden rounded-xl">
       {active && <div className="indeterminate h-0.5 bg-info-bg" aria-hidden />}
-      <div className="flex flex-col gap-4 p-4">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+      <div className="flex min-w-0 flex-col gap-5 p-5">
+        <div className="flex flex-col gap-3 @[36rem]/deployment:flex-row @[36rem]/deployment:items-start @[36rem]/deployment:justify-between">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <DeployStatusBadge status={dep.status} />
-              {isCurrentLive && <Badge tone="ok">{t.deployments.live}</Badge>}
+              {isCurrentLive && <Badge tone="ok" className="shrink-0">{t.deployments.live}</Badge>}
               {active && (
                 <span className="inline-flex items-center gap-1.5 font-desc text-xs text-info-fg">
                   <Radio className="size-3.5" />
@@ -420,7 +420,7 @@ function DeploymentCard({
               ) : (
                 <Package className="size-4 shrink-0 text-description" />
               )}
-              <span className="truncate text-lg font-medium text-title">{dep.commit_message || dep.image || shortId(dep.id)}</span>
+              <span title={dep.commit_message || dep.image || dep.id} className="truncate text-lg font-medium text-title">{dep.commit_message || dep.image || shortId(dep.id)}</span>
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm text-description">
               {dep.commit_sha && <Mono className="text-xs font-medium text-title">{shortSha(dep.commit_sha)}</Mono>}
@@ -456,7 +456,7 @@ function DeploymentCard({
         )}
 
         <div>
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <Segmented
               size="sm"
               value={showLog ? view : ('none' as const)}
@@ -524,7 +524,7 @@ function Readiness({ org, service, database, worker }: { org: string; service: s
   const { data, isPending } = useQuery(q.check(org, service))
   const hints = data?.items ?? []
   return (
-    <Card>
+    <Card className="rounded-xl">
       <CardHeader icon={<ShieldCheck />} title={worker ? w.runtimeTitle : t.service.readiness} />
       <div className="flex flex-col gap-2.5 px-4 pb-4 pt-3">
         {isPending ? (
@@ -563,7 +563,7 @@ function Instances({ org, liveId }: { org: string; liveId?: string }) {
   const nodeName = (id: string) => nodes.data?.items.find((n) => n.id === id)?.name ?? shortId(id)
   const list: Instance[] = data?.instances ?? []
   return (
-    <Card>
+    <Card className="rounded-xl">
       <CardHeader icon={<Server />} title={t.deployments.instances} />
       <div className="px-2 pb-2 pt-1.5">
         {!liveId ? (
@@ -578,10 +578,10 @@ function Instances({ org, liveId }: { org: string; liveId?: string }) {
             {list.map((i) => (
               <li key={i.id} className="flex items-center gap-2.5 rounded-md px-2 py-2 text-sm text-title hover:bg-fill-weak">
                 <Dot tone={i.state === 'healthy' ? 'ok' : i.state === 'failed' ? 'danger' : i.state === 'starting' ? 'progress' : 'neutral'} />
-                <Mono className="truncate">{shortId(i.id)}</Mono>
+                <span title={i.id} className="min-w-0 truncate font-mono">{shortId(i.id)}</span>
                 <span className="ml-auto inline-flex items-center gap-1 truncate font-desc text-xs text-description">
-                  <Server className="size-3" />
-                  {nodeName(i.node_id)}
+                  <Server className="size-3 shrink-0" />
+                  <span className="truncate" title={nodeName(i.node_id)}>{nodeName(i.node_id)}</span>
                 </span>
               </li>
             ))}

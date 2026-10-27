@@ -47,6 +47,7 @@ test.describe('Cron page', () => {
     // The worker has no live deployment; warm-cache is disabled.
     await expect(row(page, 'weekly-report')).toContainText(c.paused.no_deployment)
     await expect(row(page, 'warm-cache')).toContainText(c.paused.disabled)
+    await page.getByRole('tab', { name: '文档', exact: true }).click()
     await expect(page.getByTestId('cron-files')).toContainText('"predeploy"')
   })
 
@@ -197,14 +198,14 @@ test.describe('Cron page', () => {
 
   test('environments: previews show only the jobs that run there', async ({ page }) => {
     await page.goto(`${PAGE}?cron=on`)
-    await page.getByRole('tab', { name: /PR #42/ }).click()
+    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
     await expect(page).toHaveURL(/env=env_shop_pr42/)
     await expect(page.getByText(c.previewNote)).toBeVisible()
     await expect(row(page, 'smoke-test')).toBeVisible()
     await expect(row(page, 'cleanup')).toHaveCount(0)
     await expect(row(page, 'smoke-test')).toContainText(c.runStatus.succeeded)
     // The sleeping preview has no live deployment of web.
-    await page.getByRole('tab', { name: /PR #38/ }).click()
+    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr38')
     await expect(row(page, 'smoke-test')).toContainText(c.paused.no_deployment)
   })
 

@@ -43,7 +43,7 @@ func TestDatabaseBrowseScopeAndNoStore(t *testing.T) {
 	member.noCSRF = true
 	member.must(403, "POST", path, map[string]any{}, nil)
 	member.noCSRF = false
-	r := member.must(200, "POST", path, map[string]any{}, nil)
+	r := member.must(200, "POST", strings.Split(path, "?")[0], map[string]any{}, nil)
 	if r.header.Get("Cache-Control") != "no-store" || a.request.OrgId != w.orgA || a.request.ContainerId != inst.ContainerID || a.request.EnvironmentId != w.prod {
 		t.Fatal("scope or cache policy lost")
 	}
@@ -70,5 +70,38 @@ func TestDatabaseBrowseScopeAndNoStore(t *testing.T) {
 	r = member.do("POST", path, map[string]any{})
 	if r.status < 400 || strings.Contains(string(r.body), "raw-private") {
 		t.Fatal("node error leaked")
+	}
+}
+
+func TestDatabaseWorkbenchLimits(t *testing.T) {
+	var srv server
+	l := &srv.databaseWorkbench
+	now := time.Now()
+	for range revealLimit {
+		if ok, _ := srv.reveals.allow("user", now); !ok {
+			t.Fatal("early reveal limit")
+		}
+	}
+	if ok, _ := srv.reveals.allow("user", now); ok {
+		t.Fatal("reveal limit missing")
+	}
+	for _, op := range []struct {
+		name  string
+		limit int
+	}{{"query", 60}, {"data", 120}} {
+		for range op.limit {
+			if ok, _ := l.allow("user", op.name, now); !ok {
+				t.Fatal("early limit", op.name)
+			}
+		}
+		if ok, wait := l.allow("user", op.name, now.Add(time.Millisecond)); ok || wait != time.Minute-time.Millisecond {
+			t.Fatalf("ok=%v wait=%v", ok, wait)
+		}
+		if ok, _ := l.allow("other", op.name, now); !ok {
+			t.Fatal("user limits coupled")
+		}
+		if ok, _ := l.allow("user", op.name, now.Add(time.Minute)); !ok {
+			t.Fatal("window did not expire")
+		}
 	}
 }

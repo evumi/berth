@@ -1,14 +1,32 @@
 import * as React from 'react'
-import { createPortal } from 'react-dom'
 import { Link, useNavigate, useParams, useRouter, useRouterState } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { Dialog as D } from 'radix-ui'
 import {
+  Archive,
+  Cable,
+  ChartNoAxesCombined,
+  Globe,
+  LayoutDashboard,
+  Rocket,
+  Terminal,
+  ArrowLeft,
+  Braces,
+  Clock,
+  Database,
+  GitPullRequest,
+  HardDrive,
+  ListOrdered,
+  PanelLeftClose,
+  PanelLeftOpen,
+  SlidersHorizontal,
   ArrowRight,
   ArrowUpCircle,
   Boxes,
   Check,
   ChevronsUpDown,
+  ChevronDown,
+  RefreshCw,
   CircleHelp,
   Command,
   FolderKanban,
@@ -52,6 +70,7 @@ import {
   MenuTrigger,
 } from './ui/menu'
 import { Skeleton, toast } from './ui/feedback'
+import { useWorkerText } from './worker/text'
 
 export function useMe(): Me {
   const { data } = useSuspenseQuery(q.me())
@@ -69,8 +88,8 @@ export function can(role: Role, level: Role) {
   return rank[role] >= rank[level]
 }
 
-/** The page's content column: centered, 1200 px at most. */
-export const containerCls = 'mx-auto w-full max-w-[1200px] px-4 sm:px-6'
+/** Pages use the available width; individual reading sections may constrain their measure. */
+export const containerCls = 'w-full min-w-0 px-4 sm:px-7 xl:px-9'
 
 function OrgAvatar({ name, className }: { name: string; className?: string }) {
   // Stable hue per org name so the switcher is recognisable at a glance; muted to sit with the
@@ -668,6 +687,8 @@ interface TabItem {
   label: string
   icon: LucideIcon
   exact?: boolean
+  nested?: boolean
+  heading?: boolean
   match?: string[]
   search?: Record<string, string>
   hash?: string
@@ -690,36 +711,45 @@ function useOrgTabs(org: string): TabItem[] {
     items.push({ to: '/o/$org/updates', label: t.nav.updates, icon: ArrowUpCircle, dot: updates.data?.available ? t.nav.updateAvailable : undefined })
   items.push({ to: '/o/$org/members', label: t.nav.members, icon: Users })
   if (role === 'owner') items.push({ to: '/o/$org/audit', label: t.nav.audit, icon: ScrollText })
-  items.push({ to: '/o/$org/settings', label: t.nav.settings, icon: Settings })
+  items.push({ to: '/o/$org/settings', label: t.nav.settings, icon: Settings, heading: true })
+  items.push(
+      { to: '/o/$org/settings', label: t.orgSettings.tabs.general, icon: SlidersHorizontal, exact: true, nested: true },
+      { to: '/o/$org/settings/notifications', label: t.orgSettings.tabs.notifications, icon: Monitor, nested: true },
+      { to: '/o/$org/settings/backups', label: t.orgSettings.tabs.backups, icon: Archive, nested: true },
+    )
+  if (me.platform_admin) items.push({ to: '/o/$org/settings/platform', label: t.orgSettings.tabs.platform, icon: Globe, nested: true })
   return items
 }
 
 export function scopeTabCls(active: boolean) {
   return cn(
-    'relative inline-flex h-full shrink-0 items-center whitespace-nowrap px-1 text-base font-medium text-description transition-colors duration-100 hover:text-title',
-    '[&>span]:rounded-full [&>span]:px-2.5 [&>span]:py-1.5 [&>span]:transition-colors hover:[&>span]:bg-fill-weak',
-    active && 'text-title after:absolute after:inset-x-1 after:-bottom-px after:h-0.5 after:rounded-full after:bg-primary',
+    'scope-link flex min-h-10 min-w-0 items-center gap-3 rounded-lg px-3 py-2 text-base text-description transition-colors hover:bg-fill-weak hover:text-title',
+    active && 'bg-fill font-medium text-title',
   )
 }
 
 function TabLinks({ org, items }: { org: string; items: TabItem[] }) {
   const path = useRouterState({ select: (s) => s.location.pathname })
-  return (
-    <>
-      {items.map((it) => {
+  const inSettings = path === `/o/${org}/settings` || path.startsWith(`/o/${org}/settings/`)
+  const renderLink = (it: TabItem) => {
         const href = it.to.replace('$org', org)
-        const active = it.exact ? path === href || path === href + '/' : path.startsWith(href)
+        const active = !it.heading && (it.exact ? path === href || path === href + '/' : path.startsWith(href))
         return (
           <Link
-            key={it.to + (it.hash ?? '') + JSON.stringify(it.search ?? {})}
+            key={it.to + it.label + (it.hash ?? '') + JSON.stringify(it.search ?? {})}
             to={it.to}
             params={{ org }}
             search={it.search}
             hash={it.hash}
-            aria-current={active ? 'page' : undefined}
+            activeOptions={{ exact: it.exact, includeSearch: false }}
+            activeProps={{ className: '', 'aria-current': active ? 'page' : false }}
+            aria-current={active ? 'page' : false}
             className={scopeTabCls(active)}
+            title={it.label}
+            aria-label={it.label}
           >
-            <span className="inline-flex items-center gap-1.5">
+            <it.icon className="size-4 shrink-0" strokeWidth={1.7} />
+            <span className="scope-label inline-flex min-w-0 items-center gap-1.5">
               {it.label}
               {!!it.warn && (
                 <span className="inline-flex items-center gap-1 text-xs tabular-nums text-description">
@@ -733,10 +763,39 @@ function TabLinks({ org, items }: { org: string; items: TabItem[] }) {
             </span>
           </Link>
         )
-      })}
-    </>
-  )
+  }
+  return <>{items.filter((it) => !it.nested).map((it) => it.heading ? (
+    <SettingsNavGroup key={org + it.to} label={it.label} active={inSettings}>
+      {items.filter((child) => child.nested).map(renderLink)}
+    </SettingsNavGroup>
+  ) : renderLink(it))}</>
 }
+
+function SettingsNavGroup({ label, active, children }: { label: string; active: boolean; children: React.ReactNode }) {
+  const [expanded, setExpanded] = React.useState(active)
+  const submenuID = React.useId()
+  React.useEffect(() => { if (active) setExpanded(true) }, [active])
+  return <div className="min-w-0">
+    <button type="button" className={cn(scopeTabCls(false), 'w-full text-left')} title={label} aria-label={label} aria-expanded={expanded} aria-controls={submenuID} onClick={() => setExpanded((value) => !value)}>
+      <Settings className="size-4 shrink-0" strokeWidth={1.7} />
+      <span className="scope-label flex-1">{label}</span>
+      <ChevronDown className={cn('scope-label settings-chevron size-3.5 shrink-0', expanded && 'rotate-180')} />
+    </button>
+    <div id={submenuID} className="settings-submenu" data-expanded={expanded} inert={!expanded}>
+      <div className="min-h-0 overflow-hidden"><div className="settings-submenu-links">{children}</div></div>
+    </div>
+  </div>
+}
+
+const PROJECT_SETTINGS_SECTIONS = [
+  { path: '', key: 'general', icon: SlidersHorizontal },
+  { path: '/https', key: 'https', icon: Globe },
+  { path: '/previews', key: 'previews', icon: GitPullRequest },
+  { path: '/config', key: 'config', icon: Braces },
+  { path: '/capabilities', key: 'capabilities', icon: Boxes },
+  { path: '/api-tokens', key: 'apiTokens', icon: Cable },
+  { path: '/advanced', key: 'advanced', icon: Settings },
+] as const
 
 export type ProjectTab = 'functions' | 'services' | 'previews' | 'config' | CapabilityTab | 'settings'
 
@@ -765,6 +824,7 @@ const PROJECT_TAB_PATHS = {
 
 function ProjectTabs({ org, project }: { org: string; project: string }) {
   const t = useT()
+  const w = useWorkerText()
   const loc = useRouterState({ select: (s) => ({ pathname: s.location.pathname, hash: s.location.hash }) })
   const tab = projectTabFor(loc, `/o/${org}/projects/${project}`)
   const router = useRouter()
@@ -775,12 +835,24 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
     { key: 'services', label: t.nav.services },
     { key: 'previews', label: t.nav.previews, hash: 'previews' },
     { key: 'config', label: t.nav.config },
+    { key: 'functions', label: w.title },
     ...capabilityTabs(caps.data).map((k) => ({ key: k, label: t.nav[k] })),
     { key: 'settings', label: t.nav.settings },
   ]
   return (
     <>
       {items.map((it) => {
+        if (it.key === 'settings') return <SettingsNavGroup key={`${org}/${project}/settings`} label={it.label} active={tab === 'settings'}>
+          {PROJECT_SETTINGS_SECTIONS.map((section) => {
+            const href = `/o/${org}/projects/${project}/settings${section.path}`
+            const currentPath = loc.pathname.replace(/\/+$/, '')
+            const active = currentPath === href || (!!section.path && currentPath.startsWith(href + '/'))
+            return <Link key={section.key} to={`/o/$org/projects/$project/settings${section.path}` as const} params={{ org, project }} activeOptions={{ exact: !section.path }} activeProps={{ className: '' }} aria-current={active ? 'page' : undefined} className={scopeTabCls(active)} title={t.projectSettings.nav[section.key]}>
+              <section.icon className="size-4 shrink-0" strokeWidth={1.7} /><span className="scope-label">{t.projectSettings.nav[section.key]}</span>
+            </Link>
+          })}
+        </SettingsNavGroup>
+        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, functions: Braces, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, settings: Settings }[it.key]
         const opts =
           it.key === 'services' || it.key === 'previews'
             ? ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: {} } as const)
@@ -797,8 +869,11 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
             }}
             aria-current={tab === it.key ? 'page' : undefined}
             className={scopeTabCls(tab === it.key)}
+            title={it.label}
+            aria-label={it.label}
           >
-            <span>{it.label}</span>
+            <Icon className="size-4 shrink-0" strokeWidth={1.7} />
+            <span className="scope-label truncate">{it.label}</span>
           </a>
         )
       })}
@@ -806,17 +881,67 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
   )
 }
 
-/** The service layout renders its own tabs into the bar (it knows the role and the source type). */
-const TabsTarget = React.createContext<HTMLElement | null>(null)
+const TAB_ICONS = { overview: LayoutDashboard, deployments: Rocket, logs: ScrollText, functions: Braces, terminal: Terminal, connection: Cable, data: Database, variables: SlidersHorizontal, domains: Globe, backups: Archive, metrics: ChartNoAxesCombined, settings: Settings }
 
-export function ScopeTabs({ label, children }: { label: string; children: React.ReactNode }) {
-  const el = React.useContext(TabsTarget)
-  if (!el) return null
-  return createPortal(
-    <nav aria-label={label} className="flex h-full min-w-0 items-stretch">
-      {children}
-    </nav>,
-    el,
+const ALL_TABS = [
+  { to: '/o/$org/services/$service', key: 'overview', exact: true },
+  { to: '/o/$org/services/$service/deployments', key: 'deployments' },
+  { to: '/o/$org/services/$service/logs', key: 'logs' },
+  { to: '/o/$org/projects/$project/functions', key: 'functions', worker: true },
+  // Viewers never get a terminal; members see the tab and why it may be off for them.
+  { to: '/o/$org/services/$service/terminal', key: 'terminal', member: true },
+  { to: '/o/$org/services/$service/connection', key: 'connection', db: true },
+  { to: '/o/$org/services/$service/data', key: 'data', db: true, member: true },
+  { to: '/o/$org/services/$service/variables', key: 'variables' },
+  { to: '/o/$org/services/$service/domains', key: 'domains', app: true },
+  { to: '/o/$org/services/$service/backups', key: 'backups', db: true },
+  { to: '/o/$org/services/$service/metrics', key: 'metrics' },
+  { to: '/o/$org/services/$service/settings', key: 'settings' },
+] as const
+
+// Navigation belongs to the shell: a portal owned by a suspended route is hidden too.
+function ServiceTabs({ org, service }: { org: string; service: string }) {
+  const t = useT()
+  const w = useWorkerText()
+  const role = useOrgRole(org)
+  const serviceQuery = useQuery(q.service(org, service))
+  const svc = serviceQuery.data
+  const path = useRouterState({ select: (s) => s.location.pathname })
+  const env = useRouterState({ select: (s) => (s.location.search as { env?: string }).env })
+  const envSearch = env ? { env } : {}
+  if (serviceQuery.isError) return <div role="alert" className="flex min-w-0 flex-col gap-2 px-2 py-3"><p className="scope-label break-words text-xs text-description">{errorText(t, serviceQuery.error)}</p><Button size="sm" variant="ghost" onClick={() => serviceQuery.refetch()} aria-label={t.common.retry}><RefreshCw className="size-4 shrink-0" /><span className="scope-label">{t.common.retry}</span></Button></div>
+  if (!svc) return <div aria-busy="true" className="space-y-3 px-3 py-2">{[0, 1, 2].map((item) => <Skeleton key={item} className="h-5 w-full" />)}</div>
+  const isDb = svc.source.type === 'database'
+  const isWorker = svc.source.type === 'worker'
+  return (
+    <nav aria-label={svc.name} className="flex min-w-0 flex-col gap-1">
+      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member'))).map((tab) => {
+        const Icon = TAB_ICONS[tab.key]
+        if (tab.key === 'functions') return (
+          <Link key={tab.key} to={tab.to} params={{ org, project: svc.project_id }} className={scopeTabCls(false)} title={w.title} aria-label={w.title}>
+            <Icon className="size-4 shrink-0" /><span className="scope-label truncate">{w.title}</span>
+          </Link>
+        )
+        const href = tab.to.replace('$org', org).replace('$service', service)
+        const active = 'exact' in tab ? path === href || path === href + '/' : path.startsWith(href)
+        return (
+          <Link
+            key={tab.key}
+            to={tab.to}
+            params={{ org, service }}
+            search={envSearch}
+            activeOptions={{ exact: 'exact' in tab, includeSearch: false }}
+            activeProps={{ className: '' }}
+            aria-current={active ? 'page' : undefined}
+            className={scopeTabCls(active)}
+            title={t.service.tabs[tab.key]}
+            aria-label={t.service.tabs[tab.key]}
+          >
+            <Icon className="size-4 shrink-0" strokeWidth={1.7} /><span className="scope-label truncate">{t.service.tabs[tab.key]}</span>
+          </Link>
+        )
+      })}
+    </nav>
   )
 }
 
@@ -870,8 +995,23 @@ export function AppShell({ org, children }: { org: string; children: React.React
   const { project, service } = useScope(org)
   const [cmd, setCmd] = React.useState(false)
   const [drawer, setDrawer] = React.useState(false)
-  const [tabsEl, setTabsEl] = React.useState<HTMLElement | null>(null)
+  const locationKey = useRouterState({ select: (s) => s.location.href })
+  React.useEffect(() => setDrawer(false), [locationKey])
   const orgTabs = useOrgTabs(org)
+  const [collapsed, setCollapsed] = React.useState(false)
+  const [workerExpanded, setWorkerExpanded] = React.useState(false)
+  const rail = functionsPage ? !workerExpanded : collapsed
+  React.useEffect(() => {
+    try { setCollapsed(localStorage.getItem('berth.sidebar.collapsed') === 'true') } catch {}
+  }, [])
+  React.useEffect(() => { if (!functionsPage) setWorkerExpanded(false) }, [functionsPage])
+  const toggleSidebar = () => {
+    if (functionsPage) { setWorkerExpanded((v) => !v); return }
+    setCollapsed((v) => {
+      try { localStorage.setItem('berth.sidebar.collapsed', String(!v)) } catch {}
+      return !v
+    })
+  }
   const logout = useLogout()
   const current = me.orgs.find((m) => m.org.id === org)
   const keyHint = useCommandKeyHint()
@@ -886,28 +1026,36 @@ export function AppShell({ org, children }: { org: string; children: React.React
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  // The function editor owns its navigation and scrolling. Keeping it outside the normal
-  // page column gives the code, file tree and debugger the full available viewport.
-  if (functionsPage) return (
-    <div className="flex h-dvh min-h-0 min-w-0 flex-col overflow-hidden bg-surface" data-worker-shell="">
-      <TabsTarget.Provider value={null}>
-        <main id="content" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {children}
-        </main>
-      </TabsTarget.Provider>
-      <CommandMenu org={org} open={cmd} onOpenChange={setCmd} />
-    </div>
-  )
-
   return (
-    <div className="flex min-h-dvh flex-col">
-      <header className="bg-bg">
-        <div className="flex h-16 items-center gap-1 px-3 sm:px-5">
-          <Link to="/o/$org" params={{ org }} className="mr-0.5 shrink-0 rounded-[7px]" aria-label="Berth">
+    <div className={cn('app-shell', rail && 'sidebar-rail', functionsPage && 'app-shell-worker')} data-worker-shell={functionsPage ? '' : undefined}>
+      <aside className="app-sidebar">
+        <Link to="/o/$org" params={{ org }} className="sidebar-brand" aria-label="Berth">
+          <Logo className="size-7 shrink-0" /><span className="scope-label text-lg font-semibold text-title">Berth</span>
+        </Link>
+        <div className="sidebar-context">
+          {project && <Link to={service ? '/o/$org/projects/$project' : '/o/$org'} params={{ org, project }} className="scope-link mb-3 flex items-center gap-3 px-3 py-2 text-sm text-description" title={service ? t.nav.allServices : t.nav.allProjects} aria-label={service ? t.nav.allServices : t.nav.allProjects}><ArrowLeft className="size-4 shrink-0" /><span className="scope-label truncate">{service ? t.nav.allServices : t.nav.allProjects}</span></Link>}
+          <div className="scope-label min-w-0 px-1 pb-4">
+            {project && service ? <ServiceCrumb org={org} project={project} service={service} /> : project ? <ProjectCrumb org={org} project={project} current /> : <OrgCrumb org={org} />}
+          </div>
+        </div>
+        <div className="sidebar-navigation">
+          {service ? <ServiceTabs org={org} service={service} /> : <nav aria-label={project ? t.nav.services : current?.org.name ?? 'Berth'} className="flex min-w-0 flex-col gap-1">{project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</nav>}
+        </div>
+        <div className="sidebar-footer">
+          <button type="button" onClick={toggleSidebar} aria-label={rail ? t.nav.expandSidebar : t.nav.collapseSidebar} title={rail ? t.nav.expandSidebar : t.nav.collapseSidebar} className="scope-link flex w-full items-center gap-3 rounded-lg px-3 py-2 text-description hover:bg-fill-weak">
+            {rail ? <PanelLeftOpen className="size-4 shrink-0" /> : <PanelLeftClose className="size-4 shrink-0" />}<span className="scope-label text-sm">{t.nav.collapseSidebar}</span>
+          </button>
+          <div className="flex min-w-0 items-center gap-3 px-2 pt-4"><UserMenu /><div className="scope-label min-w-0"><div className="truncate text-sm font-medium text-title">{me.user.name}</div><div className="truncate text-xs text-description">{me.user.email}</div></div></div>
+        </div>
+      </aside>
+      <div className="app-sheet">
+      <header className="app-header">
+
+        <div className="flex h-16 min-w-0 items-center gap-1 px-3 sm:px-6">
+          <Link to="/o/$org" params={{ org }} className="mr-0.5 shrink-0 rounded-[7px] sm:hidden" aria-label="Berth">
             <Logo className="size-6" />
           </Link>
           <div className="flex min-w-0 flex-1 items-center">
-            <Slash />
             <OrgCrumb org={org} />
             {/* Phones get the full path in the menu; on a service page between sm and md the
                 service switcher wins the room and the page header links back to the project. */}
@@ -929,7 +1077,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
               type="button"
               onClick={() => setCmd(true)}
               aria-label={t.nav.searchLabel}
-              className="hidden h-8 w-56 items-center gap-2 rounded-full border border-border-light bg-surface pl-3 pr-1.5 text-left text-sm text-helper shadow-xs transition-colors hover:border-border hover:text-description lg:flex"
+              className="hidden h-8 w-52 items-center gap-2 rounded-full bg-fill-weak pl-3 pr-1.5 text-left text-sm text-helper transition-colors hover:text-description lg:flex"
             >
               <Search className="size-4 shrink-0" />
               <span className="flex-1 truncate">{t.nav.search}</span>
@@ -968,6 +1116,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
                       <div className="truncate font-mono text-xs text-description">{me.user.email}</div>
                     </div>
                   </div>
+                  <div className="flex flex-col gap-1 pb-3">{service ? <ServiceTabs org={org} service={service} /> : project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</div>
                   <DrawerScope org={org} project={project} service={service} onNavigate={() => setDrawer(false)} />
                   <div className="mt-3 flex items-center gap-2 border-t border-border-light px-1 pt-3">
                     <span className="flex-1 text-base text-subtitle">{t.common.theme}</span>
@@ -984,49 +1133,29 @@ export function AppShell({ org, children }: { org: string; children: React.React
           </div>
         </div>
       </header>
-      <div className="sticky top-0 z-30 border-b border-border-light bg-[color-mix(in_oklab,var(--bg)_97%,transparent)]">
-        <div className="flex h-11 items-stretch overflow-x-auto px-2 scrollbar-none sm:px-4">
-          {service ? (
-            <span ref={setTabsEl} className="contents" />
-          ) : project ? (
-            <nav aria-label={t.nav.services} className="flex items-stretch">
-              <ProjectTabs org={org} project={project} />
-            </nav>
-          ) : (
-            <nav aria-label={current?.org.name ?? 'Berth'} className="flex items-stretch">
-              <TabLinks org={org} items={orgTabs} />
-            </nav>
-          )}
-        </div>
-      </div>
-      <TabsTarget.Provider value={tabsEl}>
-        <main id="content" className={cn(containerCls, 'flex min-w-0 flex-1 animate-reveal flex-col gap-6 pb-16 pt-8 max-sm:pt-6')}>
-          <UpdateBanner org={org} />
-          {children}
+        <main id="content" className={functionsPage ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden' : cn(containerCls, 'app-content flex flex-1 flex-col gap-7 pb-12 pt-7')}>
+          {!functionsPage && <UpdateBanner org={org} />}
+          {/* Leaf routes without pendingComponent must never suspend the shell. */}
+          <React.Suspense fallback={<PageSkeleton />}>{children}</React.Suspense>
         </main>
-      </TabsTarget.Provider>
+      </div>
       <CommandMenu org={org} open={cmd} onOpenChange={setCmd} />
     </div>
   )
 }
 
 export function FullPageSkeleton() {
-  return (
-    <div className="min-h-dvh">
-      <div className="flex h-16 items-center gap-3 px-5">
-        <Logo className="size-6 opacity-40" />
-        <Skeleton className="h-3.5 w-32" />
-      </div>
-      <div className="flex h-11 items-center gap-6 border-b border-border-light px-6">
-        {[0, 1, 2, 3].map((i) => (
-          <Skeleton key={i} className="h-3 w-14" />
-        ))}
-      </div>
-      <div className={cn(containerCls, 'pt-8')}>
-        <PageSkeleton />
-      </div>
+  return <div className="app-shell" aria-busy="true">
+    <aside className="app-sidebar" aria-hidden>
+      <div className="sidebar-brand"><Logo className="size-7 opacity-40" /><Skeleton className="h-4 w-20" /></div>
+      <div className="sidebar-context"><Skeleton className="h-8 w-full" /></div>
+      <div className="sidebar-navigation space-y-4 px-3">{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-5 w-full" />)}</div>
+    </aside>
+    <div className="app-sheet">
+      <div className="app-header flex h-16 items-center justify-between gap-3 px-5"><Skeleton className="h-4 w-32" /><Skeleton className="size-8 rounded-full" /></div>
+      <div className={cn(containerCls, 'app-content pt-8')}><PageSkeleton /></div>
     </div>
-  )
+  </div>
 }
 
 export function PageSkeleton() {

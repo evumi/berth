@@ -15,7 +15,7 @@ import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardBody, CardFooter } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
-import { Field, Input, NativeSelect } from './ui/input'
+import { Checkbox, Field, Input, NativeSelect } from './ui/input'
 import { Callout, Skeleton, toast } from './ui/feedback'
 import { SEC_BODY, SEC_FOOT } from './project-settings'
 
@@ -233,7 +233,7 @@ function CreateApiTokenDialog({ org, project, onClose }: { org: string; project:
               <legend className="mb-1.5 text-base font-medium text-title">{T.permissions}</legend>
               {API_TOKEN_PERMISSIONS.map((p) => (
                 <label key={p} className="flex items-center gap-2 text-base text-title">
-                  <input
+                  <Checkbox
                     type="checkbox"
                     className="size-4 shrink-0 accent-primary"
                     checked={perms.includes(p)}

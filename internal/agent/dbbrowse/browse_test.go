@@ -36,6 +36,10 @@ func TestDatabaseBrowseContainerScope(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "scope mismatch") {
 				t.Fatal(err)
 			}
+			res, err := (&Runner{Docker: cli}).Query(context.Background(), &agentpb.DatabaseQuery{ContainerId: "ctr", OrgId: "o", ServiceId: "s", EnvironmentId: "e", InstanceId: "i", Kind: "postgres", Sql: "SELECT 1"})
+			if err != nil || res.GetErrorCode() != "unavailable" {
+				t.Fatal("SQL container scope mismatch accepted", res, err)
+			}
 		})
 	}
 }

@@ -7,7 +7,7 @@ import { q, qk } from '@/lib/queries'
 import type { BerthNode, JoinTokenResult } from '@/lib/types'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
-import { ErrorState, Mono, NodeStatusBadge, PageHeader } from '@/components/common'
+import { ErrorState, NodeStatusBadge, PageHeader } from '@/components/common'
 import { CodeBlock } from '@/components/code-block'
 import { NodeResourcePanel, resourceCPU, resourceMemory } from '@/components/resources'
 import { ConfirmDialog } from '@/components/confirm'
@@ -32,7 +32,7 @@ function RoleBadges({ n }: { n: BerthNode }) {
     <>
       {n.ingress && (
         <Tooltip content={t.nodes.roleHints.ingress}>
-          <Badge tone="accent" tabIndex={0}>
+          <Badge tone="neutral" tabIndex={0}>
             <Globe />
             {t.nodes.roles.ingress}
           </Badge>
@@ -49,11 +49,26 @@ function RoleBadges({ n }: { n: BerthNode }) {
   )
 }
 
+function NodeAddresses({ n }: { n: BerthNode }) {
+  const t = useT()
+  return <dl className="grid min-w-0 grid-cols-[max-content_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs leading-5">
+    <dt className="whitespace-nowrap font-desc text-description">{t.nodes.backendIp}</dt>
+    <dd className="min-w-0 break-all font-mono text-title">{n.backend_ip || '—'}</dd>
+    {(n.public_address || n.public_ip) && <>
+      <dt className="whitespace-nowrap font-desc text-description">{t.nodes.publicIp}</dt>
+      <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+        <span className="min-w-0 break-all font-mono text-subtitle">{n.public_address || n.public_ip}</span>
+        {n.public_address && <Badge tone="outline" className="h-4 px-1 text-[10px]">{t.nodes.publicAddressSet}</Badge>}
+      </dd>
+    </>}
+  </dl>
+}
+
 function IsolationBadge({ n }: { n: BerthNode }) {
   const t = useT()
   return n.runsc ? (
     <Tooltip content={t.nodes.gvisorHint}>
-      <Badge tone="ok" tabIndex={0}>
+      <Badge tone="outline" tabIndex={0}>
         <ShieldCheck />
         {t.nodes.gvisor}
       </Badge>
@@ -189,22 +204,17 @@ function NodesPage() {
                     </Tooltip>
                   )}
                 </div>
-                {/* Below sm the other columns are hidden, so their facts move here. */}
-                <div className="mt-1.5 flex flex-wrap items-center gap-1 sm:hidden">
-                  <NodeStatusBadge status={n.status} />
-                  <RoleBadges n={n} />
-                  <IsolationBadge n={n} />
-                </div>
-                <div className="mt-1.5 font-desc text-xs text-description sm:hidden">
-                  <Mono>{n.backend_ip}</Mono>
-                  {(n.public_address || n.public_ip) && (
-                    <>
-                      {' · '}
-                      <Mono>{n.public_address || n.public_ip}</Mono>
-                    </>
-                  )}{' '}
-                  · {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} ·{' '}
-                  {n.last_seen && !n.last_seen.startsWith('0001-') ? t.nodes.lastSeen(relTime(lang, n.last_seen)) : t.nodes.neverSeen}
+                <div className="node-compact-facts mt-2 flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <NodeStatusBadge status={n.status} />
+                    <RoleBadges n={n} />
+                    <IsolationBadge n={n} />
+                  </div>
+                  <NodeAddresses n={n} />
+                  <p className="font-desc text-xs text-description">
+                    {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} · v{n.version}
+                  </p>
+                  <p className="font-desc text-xs text-description">{n.last_seen && !n.last_seen.startsWith('0001-') ? t.nodes.lastSeen(relTime(lang, n.last_seen)) : t.nodes.neverSeen}</p>
                 </div>
               </div>
             </div>
@@ -229,7 +239,7 @@ function NodesPage() {
         id: 'roles',
         header: t.nodes.columns.roles,
         cell: (c) => (
-          <div className="flex flex-wrap gap-1">
+          <div className="flex flex-col items-start gap-1.5">
             <RoleBadges n={c.row.original} />
           </div>
         ),
@@ -242,30 +252,7 @@ function NodesPage() {
       col.display({
         id: 'address',
         header: t.nodes.columns.address,
-        cell: (c) => {
-          const n = c.row.original
-          return (
-            <dl className="grid grid-cols-[auto_1fr] gap-x-2 text-xs leading-5">
-              <dt className="font-desc text-description">{t.nodes.backendIp}</dt>
-              <dd>
-                <Mono className="text-title">{n.backend_ip || '—'}</Mono>
-              </dd>
-              {(n.public_address || n.public_ip) && (
-                <>
-                  <dt className="font-desc text-description">{t.nodes.publicIp}</dt>
-                  <dd className="flex items-center gap-1">
-                    <Mono className="text-subtitle">{n.public_address || n.public_ip}</Mono>
-                    {n.public_address && (
-                      <Badge tone="outline" className="h-4 px-1 text-[10px]">
-                        {t.nodes.publicAddressSet}
-                      </Badge>
-                    )}
-                  </dd>
-                </>
-              )}
-            </dl>
-          )
-        },
+        cell: (c) => <NodeAddresses n={c.row.original} />,
       }),
       col.display({
         id: 'resources',
@@ -335,7 +322,7 @@ function NodesPage() {
           <NodeResourcePanel />
           {items.length > 0 && <NodeWarnings nodes={items} />}
           {items.length === 1 && <Callout title={t.nodes.singleTitle}>{t.nodes.singleBody}</Callout>}
-          <Card>
+          <Card className="min-w-0" data-testid="nodes-list">
             {nodes.isPending ? (
               <TableSkeleton rows={3} cols={5} />
             ) : items.length === 0 ? (
@@ -354,16 +341,18 @@ function NodesPage() {
               </div>
             ) : (
               <DataTable
+                className="nodes-table"
                 columns={columns}
                 data={items}
                 getRowId={(n) => n.id}
                 meta={{
-                  status: { hideOnMobile: true },
-                  roles: { hideOnMobile: true },
-                  isolation: { hideOnMobile: true },
-                  address: { hideOnMobile: true },
-                  resources: { hideOnMobile: true },
-                  actions: { className: 'w-0' },
+                  name: { className: 'node-name-cell' },
+                  status: { className: 'node-detail-cell w-32' },
+                  roles: { className: 'node-detail-cell w-24' },
+                  isolation: { className: 'node-detail-cell w-28' },
+                  address: { className: 'node-detail-cell w-56' },
+                  resources: { className: 'node-detail-cell w-36' },
+                  actions: { className: 'w-20 whitespace-nowrap' },
                 }}
               />
             )}

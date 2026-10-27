@@ -169,7 +169,7 @@ function ProjectPage() {
             }
           />
         ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,320px),1fr))] gap-5">
             {services.items.map((s) => (
               <ServiceCard key={s.id} org={org} service={s} env={env} />
             ))}
@@ -230,7 +230,7 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
   const status = st?.status ?? 'none'
   const internal = !service.public || !service.port
   return (
-    <div className="group relative flex min-w-0 flex-col rounded-lg border border-border-light bg-surface-medium shadow-xs transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak">
+    <div className="group relative flex min-w-0 flex-col rounded-xl bg-surface-medium shadow-card transition-shadow duration-100 hover:shadow-md">
       <div className="flex items-start gap-3 px-4 pt-4">
         <SourceIcon service={service} />
         <div className="min-w-0 flex-1">

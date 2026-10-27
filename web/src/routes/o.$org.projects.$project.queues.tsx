@@ -6,21 +6,22 @@ import type { ProjectCapabilities } from '@/lib/types'
 import { useT } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
-import { PageHeader, Segmented } from '@/components/common'
+import { PageHeader } from '@/components/common'
+import { CapabilityViews } from '@/components/capability-views'
 import { EnvTabs } from '@/components/env-tabs'
 import { visibleEnvs } from '@/components/preview'
 import { CapabilityGate, useCapabilityToggle } from '@/components/capabilities'
-import { AlarmsOff, AlarmsView, CloudflareUsage, QueueDetailView, QueueList, QueueUsage, type QueueCtx } from '@/components/queues'
+import { AlarmUsage, AlarmsOff, AlarmsView, CloudflareUsage, QueueDetailView, QueueList, QueueUsage, type QueueCtx } from '@/components/queues'
 import { Button, Spinner } from '@/components/ui/button'
 import { Callout } from '@/components/ui/feedback'
 
-type View = 'queues' | 'alarms'
+type View = 'queues' | 'alarms' | 'docs'
 type Search = { env?: string; view?: View; queue?: string }
 
 export const Route = createFileRoute('/o/$org/projects/$project/queues')({
   validateSearch: (s: Record<string, unknown>): Search => ({
     ...(typeof s.env === 'string' ? { env: s.env } : {}),
-    ...(s.view === 'alarms' || s.view === 'queues' ? { view: s.view } : {}),
+    ...(s.view === 'alarms' || s.view === 'queues' || s.view === 'docs' ? { view: s.view } : {}),
     ...(typeof s.queue === 'string' ? { queue: s.queue } : {}),
   }),
   loader: ({ context: { queryClient: qc }, params: { org, project } }) =>
@@ -62,7 +63,7 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
       replace,
     })
   const here = { env: env?.id, view: search.view }
-  const list = useQuery({ ...q.queues(org, project, env?.id ?? ''), enabled: !!env && queuesOn && view === 'queues' && !search.queue })
+  const list = useQuery({ ...q.queues(org, project, env?.id ?? ''), enabled: !!env && queuesOn && (view === 'queues' || view === 'docs') && !search.queue })
   const detail = useQuery({ ...q.queue(org, project, env?.id ?? '', search.queue ?? ''), enabled: !!env && queuesOn && !!search.queue })
   if (!env) return null
   const ctx: QueueCtx = { org, project, env, canWrite }
@@ -71,8 +72,8 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
   return (
     <>
       <EnvTabs envs={shown} current={env.id} onSelect={(id) => go({ env: id, view: search.view, queue: search.queue }, true)} />
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Segmented<View>
+      <CapabilityViews<View>
+          label={t.capPage.queues.title}
           value={view}
           onChange={(v) => go({ env: env.id, view: v })}
           options={[
@@ -94,9 +95,9 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
                 </>
               ),
             },
+            { value: 'docs', label: t.capabilityViews.documentation },
           ]}
-        />
-      </div>
+        >
       {!canWrite && <Callout>{t.queues.viewerHint}</Callout>}
       {st === 'provisioning' || st === 'none' ? (
         <Callout title={t.caps.valkeyStatus.provisioning} action={<Spinner />}>
@@ -110,7 +111,11 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
           <span className="mt-1 block">{t.caps.failedHint}</span>
         </Callout>
       ) : null}
-      {view === 'alarms' ? (
+      {view === 'docs' ? (<>
+        <QueueUsage queue={list.data?.items[0]?.name ?? 'emails'} />
+        <CloudflareUsage org={org} project={project} queue={list.data?.items[0]?.name ?? 'emails'} />
+        <AlarmUsage />
+      </>) : view === 'alarms' ? (
         alarmsOn ? (
           <AlarmsView key={env.id} ctx={ctx} />
         ) : (
@@ -125,10 +130,11 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
           ) : (
             <QueueList key={env.id} ctx={ctx} onOpen={(n) => go({ ...here, queue: n })} />
           )}
-          <QueueUsage queue={search.queue ?? list.data?.items[0]?.name ?? 'emails'} mode={usageQueue?.mode} path={usageQueue?.path ?? list.data?.items.find((x) => x.mode === 'push')?.path} />
-          <CloudflareUsage org={org} project={project} queue={search.queue ?? list.data?.items[0]?.name ?? 'emails'} />
+          {search.queue && <><QueueUsage queue={search.queue ?? list.data?.items[0]?.name ?? 'emails'} mode={usageQueue?.mode} path={usageQueue?.path ?? list.data?.items.find((x) => x.mode === 'push')?.path} />
+          <CloudflareUsage org={org} project={project} queue={search.queue ?? list.data?.items[0]?.name ?? 'emails'} /></>}
         </>
       )}
+      </CapabilityViews>
     </>
   )
 }

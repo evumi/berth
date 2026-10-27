@@ -26,6 +26,7 @@ export const en: Messages = {
     wrap: 'Wrap',
     copyDiff: 'Copy diff',
   },
+  capabilityViews: { documentation: 'Documentation', data: 'Data', connect: 'Connect', jobs: 'Jobs', lastUpgrade: 'Last upgrade' },
   common: {
     save: 'Save',
     saving: 'Saving…',
@@ -193,6 +194,8 @@ export const en: Messages = {
     ],
   },
   nav: {
+    collapseSidebar: 'Collapse sidebar',
+    expandSidebar: 'Expand sidebar',
     projects: 'Projects',
     nodes: 'Nodes',
     updates: 'Updates',

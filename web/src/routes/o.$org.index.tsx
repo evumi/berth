@@ -100,7 +100,7 @@ function ProjectsPage() {
           {shown.length === 0 ? (
             <EmptyState className="rounded-lg border border-dashed border-border" icon={Search} title={t.projects.noMatch} />
           ) : (
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))] gap-5">
               {shown.map((p) => (
                 <ProjectCard key={p.id} org={org} project={p} />
               ))}
@@ -138,7 +138,7 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
     <Link
       to="/o/$org/projects/$project"
       params={{ org, project: project.id }}
-      className="group relative flex min-h-[172px] flex-col rounded-lg border border-border-light bg-surface-medium p-4 shadow-xs transition-[border-color,box-shadow] duration-100 hover:border-border hover:shadow-card"
+      className="group relative flex min-h-[172px] flex-col min-w-0 rounded-xl bg-surface-medium p-5 shadow-card transition-shadow duration-100 hover:shadow-md"
     >
       <div className="flex items-start gap-3">
         {main ? (

@@ -27,8 +27,6 @@ export function StorageConnections({ ctx, bucket, view, canWrite }: StorageBucke
   const [service, setService] = React.useState('')
   const [permission, setPermission] = React.useState<StoragePermission>('read')
   const [removing, setRemoving] = React.useState('')
-  const [snippet, setSnippet] = React.useState<StorageSnippet>('javascript')
-  const examples = STORAGE_SNIPPETS.find((s) => s.id === snippet)!
   const bindings = view.bindings.filter((b) => b.bucket === bucket.id && b.status !== 'revoked')
   const apps = (services.data?.items ?? []).filter((s) => s.source.type !== 'database' && s.id !== view.service_id)
   const bind = useMutation({ mutationFn: () => storageApi.bind(ctx, { service_id: service, bucket: bucket.id, permission }), onSuccess: () => { setService(''); refresh(); toast(t.storage.redeploy) } })
@@ -50,12 +48,21 @@ export function StorageConnections({ ctx, bucket, view, canWrite }: StorageBucke
         <Button type="submit" variant="primary" className="self-start" disabled={!service} loading={bind.isPending}>{t.storage.bind}</Button>
       </form>}
     </CardBody></Card>
+    <ConfirmDialog open={!!removing} onOpenChange={(v) => !v && setRemoving('')} title={t.storage.unbindTitle} body={t.storage.unbindHint} confirmLabel={t.storage.unbind} loading={unbind.isPending} onConfirm={() => unbind.mutate()} />
+  </div>
+}
+
+export function StorageDocs() {
+  const t = useT()
+  const [snippet, setSnippet] = React.useState<StorageSnippet>('javascript')
+  const examples = STORAGE_SNIPPETS.find((item) => item.id === snippet)!
+  return <div className="flex min-w-0 flex-col gap-4" data-testid="storage-docs">
+    <Callout>{t.storage.injected}</Callout>
     <Card><CardHeader title={t.storage.snippets} description={t.storage.sdkHint} /><CardBody className="flex min-w-0 flex-col gap-3">
       <CodeBlock code={examples.code} language={examples.lang} testId="storage-snippet" tabs={<Segmented<StorageSnippet> size="sm" value={snippet} onChange={setSnippet} options={STORAGE_SNIPPETS.map((s) => ({ value: s.id, label: s.id === 'browser' ? 'Browser' : s.label }))} className="border-transparent bg-transparent" />} />
       {examples.install && <CodeBlock code={examples.install} language="bash" tone="terminal" wrap testId="storage-install" />}
       {snippet === 'browser' && <Callout>{t.storage.browserHint}</Callout>}
     </CardBody></Card>
-    <ConfirmDialog open={!!removing} onOpenChange={(v) => !v && setRemoving('')} title={t.storage.unbindTitle} body={t.storage.unbindHint} confirmLabel={t.storage.unbind} loading={unbind.isPending} onConfirm={() => unbind.mutate()} />
   </div>
 }
 

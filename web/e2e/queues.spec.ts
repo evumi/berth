@@ -47,17 +47,19 @@ test.describe('queues', () => {
     await expect(row(page, 'webhooks-out')).toContainText(Q.mode.pull)
     await expect(row(page, 'webhooks-out')).toContainText('248')
     await expect(list(page).getByText(Q.count(3))).toBeVisible()
-    // Snippets follow the first queue; the guarantees are spelled out.
-    await expect(page.getByTestId('queue-snippet')).toContainText("queue('emails')")
-    await expect(page.getByTestId('queue-semantics')).toContainText('2xx')
+    // Documentation snippets follow the first queue.
+    await page.getByRole('tab', { name: '文档', exact: true }).click()
+    await expect(page.getByTestId('queue-usage').getByTestId('queue-snippet')).toContainText("queue('emails')")
+    await expect(page.getByTestId('queue-usage').getByTestId('queue-semantics')).toContainText('2xx')
+    await page.getByRole('tab', { name: Q.views.queues, exact: true }).click()
 
     // PR #42: same names, other numbers.
-    await page.getByRole('tab', { name: /PR #42/ }).click()
+    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
     await expect(page).toHaveURL(/env=env_shop_pr42/)
     await expect(row(page, 'webhooks-out')).toContainText('7')
     await expect(row(page, 'webhooks-out')).not.toContainText('248')
     // PR #38 has never had queues of its own: production's definitions, no messages.
-    await page.getByRole('tab', { name: /PR #38/ }).click()
+    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr38')
     await expect(row(page, 'emails')).toBeVisible()
     await expect(row(page, 'emails').getByText('12', { exact: true })).toHaveCount(0)
   })
@@ -179,7 +181,7 @@ test.describe('queues', () => {
     await expect(page.getByTestId('queue-snippet')).toContainText('github.com/evumi/berth/sdk/go/berth')
 
     // The same queue in PR #42 stays open.
-    await page.getByRole('tab', { name: /PR #42/ }).click()
+    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
     await expect(page).toHaveURL(/env=env_shop_pr42.*queue=emails|queue=emails.*env=env_shop_pr42/)
     await expect(page.getByTestId('queue-stats')).toContainText('1')
     // A queue that does not exist says so.
@@ -248,7 +250,7 @@ test.describe('alarms', () => {
 
   test('target, pending alarms, cancel, and failed ones', async ({ page }) => {
     await page.goto(PAGE)
-    await page.getByRole('radio', { name: Q.views.alarms }).click()
+    await page.getByRole('tab', { name: Q.views.alarms }).click()
     await expect(page).toHaveURL(/view=alarms/)
     const target = page.getByTestId('alarm-target')
     await expect(target).toContainText('worker')
@@ -286,6 +288,7 @@ test.describe('alarms', () => {
 
     await page.getByRole('tab', { name: new RegExp(Q.alarms.tabs.deliveries) }).click()
     await expect(page.getByTestId('alarm-deliveries').getByText(Q.deliveries.results.ok).first()).toBeVisible()
+    await page.getByRole('tab', { name: '文档', exact: true }).click()
     await expect(page.getByTestId('alarm-usage').getByTestId('queue-snippet')).toContainText("alarm('order:5521').setAlarm")
   })
 
@@ -306,7 +309,7 @@ test.describe('alarms', () => {
     await page.getByRole('switch', { name: zh.caps.names.alarms }).click()
     await expect(page.getByRole('switch', { name: zh.caps.names.alarms })).not.toBeChecked()
     await nav.getByRole('link', { name: zh.nav.queues }).click()
-    await page.getByRole('radio', { name: Q.views.alarms }).click()
+    await page.getByRole('tab', { name: Q.views.alarms }).click()
     await expect(page.getByTestId('alarms-off')).toBeVisible()
     await expect(page.getByRole('link', { name: Q.openSettings })).toBeVisible()
 
@@ -318,7 +321,7 @@ test.describe('alarms', () => {
     await expect(page.getByRole('switch', { name: zh.caps.names.queues })).not.toBeChecked()
     await nav.getByRole('link', { name: zh.nav.queues }).click()
     await expect(page.getByTestId('alarms-view')).toBeVisible()
-    await page.getByRole('radio', { name: Q.views.queues }).click()
+    await page.getByRole('tab', { name: Q.views.queues }).click()
     await expect(page.getByTestId('queues-off')).toBeVisible()
     await page.getByRole('button', { name: Q.enable }).click()
     await expect(row(page, 'emails')).toBeVisible()

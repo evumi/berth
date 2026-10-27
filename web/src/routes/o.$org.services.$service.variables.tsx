@@ -20,7 +20,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Field, Input, NativeSelect } from '@/components/ui/input'
+import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch, Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 
@@ -628,7 +628,7 @@ function CopyDialog({
                 ) : (
                   srcKeys.map((k) => (
                     <label key={k} className="flex min-h-10 cursor-pointer items-center gap-3 px-3 py-2 hover:bg-fill">
-                      <input
+                      <Checkbox
                         type="checkbox"
                         className="size-4 accent-[var(--primary)]"
                         checked={keys.has(k)}

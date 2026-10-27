@@ -3,6 +3,8 @@ import type {
   ProjectHTTPS,
   CertificateRecord,
  DatabaseRows,
+ DatabaseQueryInput,
+ DatabaseQueryResult,
   AuditEntry,
   BerthNode,
   CapabilityName,
@@ -112,6 +114,8 @@ export type ErrorCode =
   | 'github_error'
   | 'confirm_required'
   | 'capability_disabled'
+  | 'write_outcome_unknown'
+  | 'database_busy'
   | 'network'
 
 const KNOWN_CODES = new Set<string>([
@@ -129,6 +133,8 @@ const KNOWN_CODES = new Set<string>([
   'github_error',
   'confirm_required',
   'capability_disabled',
+  'write_outcome_unknown',
+  'database_busy',
 ])
 
 /** Error envelope: {"error": {"code", "message", "field?"}}. */
@@ -136,12 +142,14 @@ export class ApiError extends Error {
   readonly status: number
   readonly code: ErrorCode
   readonly field?: string
-  constructor(status: number, code: ErrorCode, message: string, field?: string) {
+  readonly retryAfter?: number
+  constructor(status: number, code: ErrorCode, message: string, field?: string, retryAfter?: number) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
     this.field = field
+    this.retryAfter = retryAfter
   }
 }
 
@@ -240,6 +248,9 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
 
 async function toApiError(res: Response): Promise<ApiError> {
   const fallback = STATUS_CODES[res.status] ?? 'internal'
+  const header = res.headers.get('Retry-After')
+  const seconds = header === null ? NaN : /^\d+$/.test(header) ? Number(header) : Math.ceil((Date.parse(header) - Date.now()) / 1000)
+  const retryAfter = Number.isFinite(seconds) ? Math.max(0, seconds) : undefined
   try {
     const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string } }
     if (body?.error) {
@@ -249,12 +260,13 @@ async function toApiError(res: Response): Promise<ApiError> {
         code,
         body.error.message ?? res.statusText,
         body.error.field || undefined,
+        retryAfter,
       )
     }
   } catch {
     // not JSON
   }
-  return new ApiError(res.status, fallback, res.statusText)
+  return new ApiError(res.status, fallback, res.statusText, undefined, retryAfter)
 }
 
 /**
@@ -283,6 +295,7 @@ const httpsPath=(org:string,project:string)=>org&&project?`/orgs/${id(org)}/proj
 export const api = {
  setPlatformDNSProvider:(provider_id:string)=>request<ProjectHTTPS>('/platform/https/default-provider',{method:'PUT',body:{provider_id}}),
  browseDatabase: (org:string,service:string,environment:string,body:{collection?:string;schema?:string;offset?:number;cursor?:string},signal?:AbortSignal)=>request<DatabaseRows>(`${o(org)}/services/${id(service)}/data`,{method:'POST',query:{environment},body,signal}),
+ queryDatabase: (org:string,service:string,environment:string,body:DatabaseQueryInput,signal?:AbortSignal)=>request<DatabaseQueryResult>(`${o(org)}/services/${id(service)}/query`,{method:'POST',query:{environment},body,signal}),
   projectHTTPS: (org: string, project: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}`),
   certificateRecords: () => request<List<CertificateRecord>>('/platform/https/records'),
   saveDNSProvider: (org: string, project: string, body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string }) => request<ProjectHTTPS>(`${httpsPath(org,project)}/providers`, { method: 'PUT', body }),

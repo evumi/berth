@@ -85,6 +85,7 @@ test('viewers see the tokens read-only', async ({ page }) => {
 
 test('the Queues page shows the Cloudflare SDK / REST snippet with the project id', async ({ page }) => {
   await page.goto(`${ORG}/projects/prj_shop/queues`)
+  await page.getByRole('tab', { name: '文档', exact: true }).click()
   const card = page.getByTestId('queue-cf-usage')
   await expect(card).toContainText(zh.queues.cf.title)
   await expect(page.getByTestId('queue-cf-account')).toHaveText('prj_shop')

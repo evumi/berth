@@ -30,8 +30,9 @@ test('reconnecting recovers missed timeline events without duplicating old rows'
   await expect(page.getByText('Deployment queued', { exact: false })).toBeVisible()
   await page.evaluate(async () => {
     const f = await import(/* @vite-ignore */ '/src/mock/fixtures.ts' as string)
-    const m = await import(/* @vite-ignore */ '/src/mock/server.ts' as string)
-    m.counters.dropDeploymentStreams()
+    // Use the app's active instance even when Vite adds an HMR query to its module URL.
+    const counters = (window as unknown as { __berthMock: typeof import('../src/mock/server').counters }).__berthMock
+    counters.dropDeploymentStreams()
     const d = f.activeApiDep
     f.events.set(d.id, [...f.events.get(d.id), {
       deployment_id: d.id, at: new Date().toISOString(), message: 'Progress recorded while disconnected',
@@ -55,9 +56,11 @@ test('an empty timeline explains that no events have been recorded', async ({ pa
 
 test('a failed timeline request is visible and can be retried without reloading', async ({ page }) => {
   await page.goto(ORG)
+  await expect(page.getByRole('heading', { name: zh.nav.projects, exact: true })).toBeVisible()
   await page.evaluate(async () => {
-    const m = await import(/* @vite-ignore */ '/src/mock/server.ts' as string)
-    m.counters.deploymentDetailsDown = true
+    // Use the app's active instance even when Vite adds an HMR query to its module URL.
+    const counters = (window as unknown as { __berthMock: typeof import('../src/mock/server').counters }).__berthMock
+    counters.deploymentDetailsDown = true
     history.pushState({}, '', '/o/org_harbor/services/svc_worker')
     dispatchEvent(new PopStateEvent('popstate'))
   })
@@ -66,8 +69,9 @@ test('a failed timeline request is visible and can be retried without reloading'
   await expect(retry).toBeVisible({ timeout: 10_000 })
   await expect(page.getByText(zh.deployments.noEvents, { exact: true })).toHaveCount(0)
   await page.evaluate(async () => {
-    const m = await import(/* @vite-ignore */ '/src/mock/server.ts' as string)
-    m.counters.deploymentDetailsDown = false
+    // Use the app's active instance even when Vite adds an HMR query to its module URL.
+    const counters = (window as unknown as { __berthMock: typeof import('../src/mock/server').counters }).__berthMock
+    counters.deploymentDetailsDown = false
   })
   await retry.click()
   await expect(page.getByText('Deployment queued', { exact: false })).toBeVisible()

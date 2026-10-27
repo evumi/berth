@@ -25,6 +25,83 @@ async function expectNoHorizontalOverflow(page: Page) {
   expect(scroll, 'page scrolls sideways').toBeLessThanOrEqual(client)
 }
 
+test('team settings submenu expands and preserves the selected child', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(`${ORG}/settings`)
+  const sidebar = page.locator('aside.app-sidebar')
+  const toggle = sidebar.getByRole('button', { name: zh.nav.settings, exact: true })
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(sidebar.locator('.scope-link[aria-current="page"]')).toHaveText(zh.orgSettings.tabs.general)
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(sidebar.getByRole('link', { name: zh.orgSettings.tabs.notifications, exact: true })).toHaveCount(0)
+  await toggle.click()
+  await sidebar.getByRole('link', { name: zh.orgSettings.tabs.notifications, exact: true }).click()
+  await expect(page).toHaveURL(/settings\/notifications$/)
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(sidebar.locator('.scope-link[aria-current="page"]')).toHaveText(zh.orgSettings.tabs.notifications)
+  await expectNoHorizontalOverflow(page)
+})
+
+test.describe('cold route chunks keep the sidebar visible', () => {
+  test.use({ viewport: { width: 1440, height: 900 } })
+
+  for (const target of [
+    { start: `${ORG}/services/svc_web`, path: '/services/svc_web/logs', module: 'o.$org.services.$service.logs.tsx' },
+    { start: ORG, path: '/audit', module: 'o.$org.audit.tsx' },
+  ]) test(target.module, async ({ page }) => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let requested = false
+    // Hold the actual first component import, before hover/intent preload can warm it.
+    await page.route((url) => decodeURIComponent(url.pathname).endsWith(target.module) && url.search.includes('tsr-split'), async (route) => {
+      requested = true
+      await held
+      await route.continue()
+    })
+    try {
+      await page.goto(target.start)
+      const sidebar = page.locator('aside.app-sidebar')
+      const link = sidebar.locator(`a[href$="${target.path}"]`).first()
+      await expect(link).toBeVisible()
+      await page.evaluate(() => {
+        const aside = document.querySelector('aside.app-sidebar')!
+        const nav = aside.querySelector('nav')!
+        const state = { aside, nav, failed: false, frames: 0, running: true }
+        Object.assign(window, { __sidebarProbe: state })
+        const sample = () => {
+          if (!state.running) return
+          state.frames++
+          for (const el of [aside, nav]) {
+            if (!el.isConnected || el.getBoundingClientRect().width === 0 || el.getBoundingClientRect().height === 0 || getComputedStyle(el).visibility === 'hidden') state.failed = true
+          }
+          requestAnimationFrame(sample)
+        }
+        requestAnimationFrame(sample)
+      })
+      // DOM click avoids Playwright's hover starting an intent preload first.
+      await link.evaluate((el: HTMLAnchorElement) => el.click())
+      await expect.poll(() => requested).toBe(true)
+      // Outlast the router's normal pending threshold with the import still unresolved.
+      await page.waitForTimeout(1600)
+      release()
+      await expect(page).toHaveURL(new RegExp(`${target.path}$`))
+      await expect(page.locator('main .animate-skeleton')).toHaveCount(0)
+      const result = await page.evaluate(() => {
+        const state = (window as unknown as { __sidebarProbe: { aside: Element; nav: Element; failed: boolean; frames: number; running: boolean } }).__sidebarProbe
+        state.running = false
+        return { failed: state.failed, frames: state.frames, same: state.aside === document.querySelector('aside.app-sidebar') && state.nav === document.querySelector('aside.app-sidebar nav') }
+      })
+      expect(result.frames).toBeGreaterThan(1)
+      expect(result.failed).toBe(false)
+      expect(result.same).toBe(true)
+      await expect(sidebar.locator('nav [aria-current="page"]')).toHaveCount(1)
+    } finally {
+      release()
+    }
+  })
+})
+
 test.describe('phone: the way back from a service', () => {
   test.use({ viewport: phone })
 
@@ -67,12 +144,13 @@ test.describe('phone: the way back from a service', () => {
 test('between sm and md the header keeps the service switcher, and the back link stays', async ({ page }) => {
   await page.setViewportSize({ width: 700, height: 900 })
   await page.goto(`${ORG}/services/svc_web`)
-  await expect(page.getByRole('button', { name: `${zh.nav.switchService}: web` })).toBeVisible()
-  await expect(page.getByRole('button', { name: `${zh.nav.switchProject}: 在线商城` })).toBeHidden()
+  const header = page.getByRole('banner')
+  await expect(header.getByRole('button', { name: `${zh.nav.switchService}: web` })).toBeVisible()
+  await expect(header.getByRole('button', { name: `${zh.nav.switchProject}: 在线商城` })).toBeHidden()
   await expect(page.getByRole('link', { name: zh.nav.backTo('在线商城') })).toBeVisible()
   // From md up the project crumb is back and the extra link goes away.
   await page.setViewportSize({ width: 1024, height: 900 })
-  await expect(page.getByRole('button', { name: `${zh.nav.switchProject}: 在线商城` })).toBeVisible()
+  await expect(header.getByRole('button', { name: `${zh.nav.switchProject}: 在线商城` })).toBeVisible()
   await expect(page.getByRole('link', { name: zh.nav.backTo('在线商城') })).toBeHidden()
 })
 
@@ -195,6 +273,10 @@ test.describe('command menu', () => {
   })
 
   test('the shortcut hint says Ctrl K off Apple devices', async ({ page }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Linux x86_64' })
+      Object.defineProperty(navigator, 'userAgentData', { configurable: true, value: { platform: 'Linux' } })
+    })
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(`${ORG}`)
     const search = page.getByRole('banner').getByRole('button', { name: zh.nav.searchLabel }).first()
@@ -210,7 +292,7 @@ test.describe('project tabs follow the URL', () => {
   const tabs = (page: Page) => page.getByRole('navigation', { name: zh.nav.services })
   // A modal dialog hides the rest of the page from the accessibility tree.
   const current = (page: Page) => page.getByRole('navigation', { name: zh.nav.services, includeHidden: true }).locator('[aria-current="page"]')
-  const sections = (page: Page) => page.getByRole('navigation', { name: zh.projectSettings.sections })
+  const sections = (page: Page) => tabs(page).locator('.settings-submenu')
 
   test('Services, Previews and Settings each become current', async ({ page }) => {
     await page.goto(`${ORG}/projects/prj_shop`)
@@ -221,11 +303,12 @@ test.describe('project tabs follow the URL', () => {
     await expect(current(page)).toHaveText(zh.nav.previews)
     await expect(page.locator('#previews')).toBeInViewport()
 
-    // Settings is a page now, with its own sections; the tab stays current in every section.
-    await tabs(page).getByRole('link', { name: zh.nav.settings }).click()
+    // Settings expands in the sidebar; only the selected section is current.
+    await tabs(page).getByRole('button', { name: zh.nav.settings, exact: true }).click()
+    await sections(page).getByRole('link', { name: zh.projectSettings.nav.general, exact: true }).click()
     await expect(page).toHaveURL(/\/projects\/prj_shop\/settings$/)
     await expect(page.getByRole('heading', { name: zh.projectSettings.title, level: 1 })).toBeVisible()
-    await expect(current(page)).toHaveText(zh.nav.settings)
+    await expect(current(page)).toHaveText(zh.projectSettings.nav.general)
     await expect(sections(page).locator('[aria-current="page"]')).toHaveText(zh.projectSettings.nav.general)
     for (const [key, path] of [
       ['previews', '/settings/previews'],
@@ -236,7 +319,7 @@ test.describe('project tabs follow the URL', () => {
       await sections(page).getByRole('link', { name: zh.projectSettings.nav[key] }).click()
       await expect(page).toHaveURL(new RegExp(`/projects/prj_shop${path}$`))
       await expect(sections(page).locator('[aria-current="page"]')).toHaveText(zh.projectSettings.nav[key])
-      await expect(current(page)).toHaveText(zh.nav.settings)
+      await expect(current(page)).toHaveText(zh.projectSettings.nav[key])
     }
 
     await tabs(page).getByRole('link', { name: zh.nav.services }).click()
@@ -252,7 +335,7 @@ test.describe('project tabs follow the URL', () => {
     await page.goto(`${ORG}/projects/prj_shop?settings=1`)
     await expect(page).toHaveURL(/\/projects\/prj_shop\/settings$/)
     await expect(page.getByRole('heading', { name: zh.projectSettings.title, level: 1 })).toBeVisible()
-    await expect(current(page)).toHaveText(zh.nav.settings)
+    await expect(current(page)).toHaveText(zh.projectSettings.nav.general)
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await page.goBack()
     await expect(page).toHaveURL(new RegExp(`${ORG}$`))
@@ -271,11 +354,11 @@ test.describe('project tabs follow the URL', () => {
   })
 
   test('capability tabs follow the capabilities, in order', async ({ page }) => {
-    const names = async () => (await tabs(page).getByRole('link').allTextContents()).map((s) => s.trim())
+    const names = async () => (await tabs(page).locator(':scope > a.scope-link, :scope > div > button.scope-link').allTextContents()).map((s) => s.trim())
     // prj_shop: KV, queues and alarms.
     await page.goto(`${ORG}/projects/prj_shop`)
     await expect(tabs(page).getByRole('link', { name: zh.nav.kv })).toBeVisible()
-    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.kv, zh.nav.queues, zh.nav.settings])
+    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, '云函数', zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.settings])
 
     // Turning on alarms alone adds Queues (which hosts them).
     await page.goto(`${ORG}/projects/prj_internal/settings/capabilities`)
@@ -287,7 +370,7 @@ test.describe('project tabs follow the URL', () => {
     await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
     await page.getByRole('switch', { name: zh.caps.names.cron }).click()
     await expect(tabs(page).getByRole('link', { name: zh.nav.cron })).toBeVisible()
-    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.cron, zh.nav.kv, zh.nav.queues, zh.nav.settings])
+    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, '云函数', zh.nav.cron, zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.settings])
 
     // Off again: the tab goes, the route stays and explains how to turn it on.
     await page.getByRole('switch', { name: zh.caps.names.cron }).click()
@@ -428,10 +511,11 @@ test.describe('KV page', () => {
 
   test('each environment has its own keys, and the snippets switch', async ({ page }) => {
     await page.goto(`${ORG}/projects/prj_shop/kv`)
-    await page.getByRole('tab', { name: /PR #42/ }).click()
+    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
     await expect(page).toHaveURL(/env=env_shop_pr42/)
     await expect(page.getByTestId('kv-keys').getByText('session:pr42a')).toBeVisible()
     await expect(page.getByTestId('kv-keys').getByText('cache:product:1001')).toHaveCount(0)
+    await page.getByRole('tab', { name: '连接', exact: true }).click()
     const snippet = page.getByTestId('kv-snippet')
     await expect(snippet).toContainText("createClient({ url: process.env.BERTH_KV_URL })")
     await page.getByTestId('kv-connect').getByRole('radio', { name: 'ioredis' }).click()

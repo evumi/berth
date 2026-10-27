@@ -132,14 +132,20 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 	// requester must not start a database client later. Durable commands keep agentCtx.
 	browseCtx := sessCtx
 	var browseCancel context.CancelFunc
-	if msg.GetDatabaseBrowse() != nil {
+	if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil {
 		browseCtx, browseCancel = context.WithTimeout(sessCtx, 10*time.Second)
+		if msg.GetDatabaseQuery() != nil {
+			d.addStream(id, browseCancel)
+		}
 	}
 	go func() {
 		sem := d.cmdSem
 		ctx := agentCtx
 		if browseCancel != nil {
 			defer browseCancel()
+			if msg.GetDatabaseQuery() != nil {
+				defer d.removeStream(id)
+			}
 			ctx = browseCtx
 		}
 		if isLogs {
@@ -179,7 +185,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		// A command cut short by shutdown/disconnect is not cached, so its retry runs again.
 		// StopStream on a log stream is a normal end.
 		keep := ctx.Err() == nil
-		if msg.GetDatabaseBrowse() != nil {
+		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil {
 			keep = false
 		} // database rows must not remain in the result cache
 		if isLogs {
@@ -492,6 +498,18 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Backup{Backup: r}}
 
+	case *agentpb.PanelMessage_DatabaseQuery:
+		runner, ok := d.browse.(interface {
+			Query(context.Context, *agentpb.DatabaseQuery) (*agentpb.DatabaseQueryResult, error)
+		})
+		if !ok {
+			return &agentpb.CommandResult{Error: "database queries require an updated node agent"}
+		}
+		out, err := runner.Query(ctx, c.DatabaseQuery)
+		if err != nil {
+			return &agentpb.CommandResult{Error: "database query failed"}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DatabaseQuery{DatabaseQuery: out}}
 	case *agentpb.PanelMessage_DatabaseBrowse:
 		if d.browse == nil {
 			return &agentpb.CommandResult{Error: "database browsing requires an updated node agent"}

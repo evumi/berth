@@ -24,7 +24,7 @@ function tree(files: WorkerFile[]): Node {
 export function WorkerFiles({ files, saved, selected, search, onSelect }: { files: WorkerFile[]; saved: WorkerFile[]; selected: string; search: string; onSelect: (path: string) => void }) {
   const w = useWorkerText()
   const root = React.useMemo(() => tree(files.filter((file) => file.path.toLowerCase().includes(search.toLowerCase()))), [files, search])
-  return <div className="min-h-0 flex-1 overflow-auto py-1">{root.children.size ? <Nodes node={root} saved={saved} selected={selected} onSelect={onSelect} depth={0} searching={!!search} /> : <p className="px-3 py-5 text-xs text-helper">{w.noFiles}</p>}</div>
+  return <div className="min-h-20 flex-1 overflow-auto px-1.5 py-1">{root.children.size ? <Nodes node={root} saved={saved} selected={selected} onSelect={onSelect} depth={0} searching={!!search} /> : <p className="px-3 py-5 text-xs text-helper">{w.noFiles}</p>}</div>
 }
 function Nodes({ node, saved, selected, onSelect, depth, searching }: { node: Node; saved: WorkerFile[]; selected: string; onSelect: (path: string) => void; depth: number; searching: boolean }) {
   const w = useWorkerText()

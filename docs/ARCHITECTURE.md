@@ -2371,3 +2371,46 @@ JSON queries and atomic updates. Local Bun and remote libSQL adapters share quer
 local adapters default to WAL/FULL. Collections are query namespaces, not tenant ACLs. Existing
 project KV, Cron, Queues/Alarms and S3 integrations remain unchanged. Worker local SQLite files
 are application volume data and are not included in control-plane disaster archives.
+
+
+## Native database workbench execution
+
+The existing fixed `/data` browser is retained. `/services/{service}/query` is an explicitly
+approved extension for SQL execution (API.md, SQL execution), limited to PostgreSQL, MySQL
+and libSQL. The HTTP handler resolves service/environment/instance through the org store,
+requires session/CSRF and member role, and enables writes only for owners with explicit
+confirmation. It records a value-free request audit before sending the independent
+`DatabaseQuery` mTLS command. No request may supply a destination, credential, shell command
+or filesystem path. SQL travels in the protobuf and native database protocol/JSON body.
+
+The existing dbbrowse Runner validates all four container ownership labels and reads only
+that container's published backend binding and environment credentials. It shares the
+per-container concurrency gate with browsing. PostgreSQL uses pgx's low-level pgconn extended
+protocol with text results and an explicit READ ONLY transaction. This avoids linking the
+high-level Go type codecs into the agent; NULL stays null and other values retain PostgreSQL's
+text representation. MySQL uses native preparation (multiStatements disabled,
+local file loading disabled), READ ONLY transactions and the generated app account.
+PostgreSQL resolves pg_catalog before public. libSQL receives a freshly minted 1-minute ro
+or confirmed-write rw token, never a fallback admin token. Input validation permits a
+conservative single data-statement subset and a small read-function allowlist, refusing
+transaction/admin/file/client commands; it supplements database enforcement. This trusts
+existing database objects/extensions: read-only transactions are not an external-effects
+sandbox for hostile database administrators or their functions/operators/views.
+
+Query queue time consumes a 10-second session-bound budget. StopStream cancels queries even
+while queued; HTTP cancellation sends it, and disconnect cancels the agent session. Native
+connections have an 8-second deadline and 1 MiB inbound transfer budget; final responses cap
+at 512 KiB/200 rows. libSQL response reads cap at 512 KiB. Drivers can still allocate one
+protocol packet before rejecting it; these are managed database servers, not arbitrary
+untrusted network endpoints. PostgreSQL additionally enforces server statement/lock timeouts.
+MySQL/libSQL client disconnect cannot guarantee immediate server-side interruption of all
+operations; no execution success or rollback is inferred from cancellation.
+
+SQL commands and rows are never cached by the dispatcher, and the registry never replays
+DatabaseQuery after send failure or node disconnect. Writes commit before success is sent;
+missing/failed/oversized results after execution may have started are explicitly
+write_outcome_unknown, with retry disabled. Trusted agent rejections before execution
+(invalid request, busy container, unavailable instance) retain their distinct error codes.
+Browsing and SQL use separate per-user minute budgets (120 and 60), independent of secret
+reveals; throttled responses include Retry-After. Audits hold only request metadata; engine errors are replaced with
+fixed messages. No SQL history or row values are persisted by this feature.

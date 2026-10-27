@@ -171,6 +171,7 @@ message CommandResult {
     InvokeHTTPResult invoke_http = 19;
     RunJobResult run_job = 20;
     DatabaseBrowseResult database_browse = 21;
+    DatabaseQueryResult database_query = 23;
     JobStatus job_status = 22;
   }
 }
@@ -306,6 +307,7 @@ message PanelMessage {
     // cancelled=true.
     CancelJob cancel_job = 36;
     DatabaseBrowse database_browse = 37;
+    DatabaseQuery database_query = 40;
     // Fresh observation of a recoverable job; never replay a cached response.
     InspectJob inspect_job = 38;
     // Separate command so old agents reject before sending an HTTP request.
@@ -822,3 +824,17 @@ message DatabaseBrowse {
  string token = 11; // short-lived libSQL read credential, only over mTLS
 }
 message DatabaseBrowseResult { bytes json = 1; }
+
+// Ephemeral single-statement SQL; never replayed after disconnect.
+message DatabaseQuery {
+ string container_id = 1;
+ string instance_id = 2;
+ string org_id = 3;
+ string service_id = 4;
+ string environment_id = 5;
+ string kind = 6;
+ string sql = 7;
+ bool write = 8;
+ string token = 9;
+}
+message DatabaseQueryResult { bytes json = 1; string error_code = 2; }

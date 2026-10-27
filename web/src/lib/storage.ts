@@ -124,6 +124,14 @@ export const storageApi = {
 export function objectUrl(origin: string, key: string): string {
   return `${origin.replace(/\/$/, '')}/${key.split('/').map(enc).join('/')}`
 }
+/** Slice the original key: repeated and leading slashes are significant in S3. */
+export function prefixBreadcrumbs(prefix: string): { label: string; prefix: string }[] {
+  return Array.from(prefix.matchAll(/[^/]+\/?/g), (match) => ({
+    label: match[0].replace(/\/$/, ''),
+    prefix: prefix.slice(0, match.index + match[0].length),
+  }))
+}
+
 export function parentPrefix(prefix: string): string {
   const parts = prefix.replace(/\/$/, '').split('/')
   parts.pop()

@@ -1,3 +1,4 @@
+import { Checkbox } from '@/components/ui/input'
 import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { GitPullRequest, Link2, PanelBottom, Search, ShieldCheck } from 'lucide-react'
@@ -234,7 +235,7 @@ export function PreviewCopyKeys({
               return (
                 <li key={k}>
                   <label className={cn('flex min-h-10 cursor-pointer items-center gap-3 px-3.5 py-2 hover:bg-fill-weak', disabled && 'cursor-not-allowed opacity-60')}>
-                    <input type="checkbox" checked={on} disabled={disabled} onChange={(e) => toggle(k, e.target.checked)} className="size-4 shrink-0 accent-primary" />
+                    <Checkbox type="checkbox" checked={on} disabled={disabled} onChange={(e) => toggle(k, e.target.checked)} className="size-4 shrink-0 accent-primary" />
                     <span className="min-w-0 flex-1 truncate font-mono text-sm text-title">{k}</span>
                     {gone && <Badge tone="warn">{t.project.copyKeysMissing}</Badge>}
                   </label>

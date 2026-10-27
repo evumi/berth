@@ -77,16 +77,16 @@ for (const [vp, size] of Object.entries(viewports)) {
         await page.goto(`${ORG}/projects/prj_shop`)
         await expect(page.getByRole('link', { name: 'web', exact: true })).toBeVisible()
         // The closed PR #31 (status deleted) is never shown.
-        await expect(page.getByRole('tab', { name: /PR #31/ })).toHaveCount(0)
+        await expect(page.locator('select option').filter({ hasText: /PR #31/ })).toHaveCount(0)
         await expect(page.getByRole('heading', { name: /预览环境/ })).toBeVisible()
         await shot(page, n('03-project'))
-        await page.getByRole('tab', { name: /PR #45/ }).click()
+        await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr45')
         await expect(page.getByText('来自 fork 的 PR，批准后才会部署；批准前请先看代码')).toBeVisible()
         await expect(page.getByRole('button', { name: '批准部署' })).toBeVisible()
         await shot(page, n('03b-project-preview-approval'))
         if (!darkOnly) {
-          await page.getByRole('tab', { name: /PR #38/ }).click()
-          await expect(page.getByText('已休眠，有人访问时会自动唤醒')).toBeVisible()
+          await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr38')
+          await expect(page.getByText('已暂停，可手动唤醒')).toBeVisible()
           await shot(page, n('03c-project-preview-sleeping'))
         }
       })
@@ -112,7 +112,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await page.goto(`${ORG}/projects/prj_shop?env=env_shop_pr38`)
         await page.getByRole('button', { name: '唤醒' }).click()
         await expect(page.getByText('正在唤醒', { exact: false })).toBeVisible()
-        await expect(page.getByText('已休眠，有人访问时会自动唤醒')).toHaveCount(0)
+        await expect(page.getByText('已暂停，可手动唤醒')).toHaveCount(0)
       })
 
       test('service page on a preview', async ({ page }) => {
@@ -129,7 +129,8 @@ for (const [vp, size] of Object.entries(viewports)) {
         await prep(page, theme)
         await page.goto(`${ORG}/projects/prj_shop`)
         await page.getByRole('link', { name: '项目设置' }).click()
-        await page.getByRole('navigation', { name: '设置分区' }).getByRole('link', { name: '预览与保护' }).click()
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
+        await page.getByRole('link', { name: '预览与保护', exact: true }).click()
         const dialog = page.getByRole('main')
         await expect(dialog.getByText('复制到预览环境的变量')).toBeVisible()
         await expect(dialog.getByRole('checkbox', { name: 'LOG_LEVEL' })).toBeChecked()
@@ -162,14 +163,18 @@ for (const [vp, size] of Object.entries(viewports)) {
         await shot(page, n('31-project-protection'), false)
         // Production is protected now: the share links list says so, and its header offers share links.
         if (vp === 'desktop') await expect(page.getByTestId('share-link-envs').getByRole('listitem').filter({ hasText: '生产' }).getByText('受保护')).toBeVisible()
-        await page.getByRole('navigation', { name: '服务' }).getByRole('link', { name: '服务', exact: true }).click()
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
+        const navigation = vp === 'mobile' ? page.getByRole('dialog') : page.getByRole('navigation', { name: '服务' })
+        await navigation.getByRole('link', { name: '服务', exact: true }).click()
         await expect(page.getByRole('button', { name: '分享链接' })).toBeVisible()
       })
 
       test('config editor, diff and history', async ({ page }) => {
         await prep(page, theme)
         await page.goto(`${ORG}/projects/prj_shop`)
-        await page.getByRole('navigation').getByRole('link', { name: '配置', exact: true }).click()
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
+        const navigation = vp === 'mobile' ? page.getByRole('dialog') : page.getByRole('navigation')
+        await navigation.getByRole('link', { name: '配置', exact: true }).click()
         await expect(page.getByRole('heading', { name: '配置', exact: true })).toBeVisible()
         await expect(page.getByText('这些值看起来像机密')).toBeVisible()
         await expect(page.getByText('stripe_secret_key', { exact: true })).toBeVisible()
@@ -362,7 +367,9 @@ for (const [vp, size] of Object.entries(viewports)) {
       test('deployments list', async ({ page }) => {
         await prep(page, theme)
         await page.goto(`${ORG}/services/svc_web/deployments`)
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         await expect(page.getByRole('link', { name: '部署', exact: true })).toHaveAttribute('aria-current', 'page')
+        if (vp === 'mobile') await page.keyboard.press('Escape')
         await expect(page.getByText('每个服务每个环境保留最近 10 次')).toBeVisible()
         await expect(page.getByRole('link', { name: /查看详情: 首页推荐位改版/ })).toBeAttached()
         await shot(page, n('35-deployments-list'))
@@ -465,7 +472,7 @@ for (const [vp, size] of Object.entries(viewports)) {
       test('nodes add dialog', async ({ page }) => {
         await prep(page, theme)
         await page.goto(`${ORG}/nodes`)
-        await expect(page.getByText('tokyo-1')).toBeVisible()
+        await expect(page.getByTestId('nodes-list').getByText('tokyo-1', { exact: true })).toBeVisible()
         await shot(page, n('11-nodes'))
         await page.getByRole('button', { name: '添加节点' }).first().click()
         await page.getByRole('button', { name: '生成命令' }).click()
@@ -634,6 +641,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(ext.getByRole('button', { name: '显示 外部连接 URL' })).toHaveCount(0)
         await expect(page.getByText('已保存', { exact: true })).toHaveCount(0, { timeout: 15_000 })
         await shot(page, n('24f-database-libsql-external'))
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         await page.getByRole('link', { name: '备份', exact: true }).click()
         await page.getByRole('button', { name: /怎么恢复备份/ }).click()
         await expect(page.getByText('"$LIBSQL_URL/v2/pipeline"', { exact: false }).filter({ visible: true })).toBeVisible()
@@ -659,6 +667,7 @@ for (const [vp, size] of Object.entries(viewports)) {
           await expect(page.getByTestId('db-external-url').locator('[data-secret=hidden]')).toBeVisible()
           await shot(page, n('24d-database-credentials-revealed'))
         }
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         await page.getByRole('link', { name: '备份', exact: true }).click()
         await expect(page.getByText('pg_dump exited', { exact: false }).filter({ visible: true })).toBeVisible()
         await shot(page, n('25-database-backups'))
@@ -722,6 +731,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await prep(page, theme)
         await page.goto(`${ORG}/settings`)
         await expect(page.getByTestId('quota-usage').getByText('服务')).toBeVisible()
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         await page.getByRole('link', { name: '通知' }).click()
         await expect(page.getByText('ops@harbor.dev')).toBeVisible()
         await shot(page, n('26-notifications'))
@@ -742,6 +752,7 @@ for (const [vp, size] of Object.entries(viewports)) {
           await expect(page.getByText('@harbor_ops')).toBeVisible()
           await expect(page.getByText('ABCDEF-secret-token')).toHaveCount(0)
         }
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         await page.getByRole('link', { name: '备份存储' }).click()
         await expect(page.getByLabel('Bucket')).toHaveValue('harbor-backups')
         await expect(page.getByText('已保存（••••kL9q），留空保持不变。')).toBeVisible()
@@ -791,6 +802,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         test.slow()
         await prep(page, theme)
         await page.goto(`${ORG}/settings`)
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         await page.getByRole('link', { name: '平台', exact: true }).click()
         await expect(page.getByRole('heading', { name: '访问域名' })).toBeVisible()
         await expect(page.getByTestId('panel-url')).toContainText('http://203.0.113.10:7000')
@@ -903,6 +915,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         test.skip(darkOnly)
         await prep(page, theme)
         await page.goto(`${ORG}/settings?admin=0`)
+        if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         await expect(page.getByRole('link', { name: '通知' })).toBeVisible()
         await expect(page.getByRole('link', { name: '平台', exact: true })).toHaveCount(0)
         await page.goto(`${ORG}/settings/platform`)
@@ -1007,7 +1020,9 @@ for (const [vp, size] of Object.entries(viewports)) {
         await shot(page, n('51-capabilities-confirm'), false)
         if (darkOnly) return
         await dialog.getByRole('button', { name: '关闭并删除数据' }).click()
-        expect((await mockRequest(page, 'PUT', /\/capabilities\/kv$/)).body).toEqual({ enabled: false, confirm: '在线商城' })
+        expect((await mockRequest(page, 'PUT', /\/capabilities\/kv$/, (r) => r.body.confirm === '在线商城')).body).toEqual({ enabled: false, confirm: '在线商城' })
+        await expect(dialog).toHaveCount(0)
+        await expect(page.getByRole('switch', { name: 'KV 存储' })).not.toBeChecked()
       })
 
       test('capabilities: Valkey being created, and failed', async ({ page }) => {
@@ -1054,7 +1069,7 @@ for (const [vp, size] of Object.entries(viewports)) {
           await shot(page, s('60-cron-new'), false)
           if (darkOnly) return
           await page.keyboard.press('Escape')
-          await page.getByRole('tab', { name: /PR #42/ }).click()
+          await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
           await expect(page.getByTestId('cron-jobs').getByText('smoke-test', { exact: true })).toBeVisible()
           await shot(page, s('61-cron-preview'))
           await page.goto(`${ORG}/projects/prj_shop/cron?cron=off`)

@@ -14,7 +14,7 @@ import { SourceIcon } from '@/components/source'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, Tile } from '@/components/ui/card'
-import { Field, Input, NativeSelect } from '@/components/ui/input'
+import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 import { RE } from '@/lib/form'
 
@@ -161,7 +161,7 @@ function NewDatabase() {
                           on && 'border-primary bg-fill-weak',
                         )}
                       >
-                        <input
+                        <Checkbox
                           type="checkbox"
                           checked={on}
                           onChange={(e) => setLinks((l) => (e.target.checked ? [...l, s.id] : l.filter((x) => x !== s.id)))}

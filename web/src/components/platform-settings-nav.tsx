@@ -2,6 +2,7 @@ import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useT } from '@/i18n'
 import { cn } from '@/lib/utils'
+import { tabCls, tabListCls } from './ui/tabs'
 
 export const PLATFORM_SECTIONS = ['domain', 'preview', 'providers', 'certificates', 'github'] as const
 export type PlatformSection = (typeof PLATFORM_SECTIONS)[number]
@@ -33,7 +34,7 @@ export function PlatformSectionNav({ org, current, className }: { org: string; c
     return () => observer.disconnect()
   }, [current])
   return (
-    <nav ref={ref} aria-label={t.platformSections.title} className={className}>
+    <nav ref={ref} aria-label={t.platformSections.title} className={cn(tabListCls, className)}>
       {PLATFORM_SECTIONS.map((section) => (
         <Link
           key={section}
@@ -41,10 +42,7 @@ export function PlatformSectionNav({ org, current, className }: { org: string; c
           params={{ org }}
           search={{ section }}
           aria-current={current === section ? 'page' : undefined}
-          className={cn(
-            'flex h-9 shrink-0 items-center whitespace-nowrap rounded-full px-3 text-base font-medium text-subtitle transition-colors hover:bg-fill-weak hover:text-title max-lg:border max-lg:border-border-light',
-            current === section && 'bg-fill text-title hover:bg-fill max-lg:border-transparent',
-          )}
+          className={tabCls(current === section)}
         >
           {t.platformSections[section]}
         </Link>

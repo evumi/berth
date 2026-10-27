@@ -2487,7 +2487,7 @@ export async function mockFetch(input: string, init: RequestInit): Promise<Respo
     const match = path.match(re)
     if (match) {
       const body = init.body instanceof Blob ? { size: init.body.size, type: init.body.type, key: url.searchParams.get('key'), overwrite: url.searchParams.get('overwrite') === 'true' } : typeof init.body === 'string' ? JSON.parse(init.body) : undefined
-      if (method !== 'GET') counters.requests.push({ method, path, body })
+      if (method !== 'GET') counters.requests.push({ method, path, body: /^\/orgs\/[^/]+\/services\/[^/]+\/query$/.test(path) ? undefined : body })
       else counters.gets.push(path + url.search)
       return h(match, body, url)
     }
@@ -3041,6 +3041,34 @@ on('PUT','/platform/https/default-provider',(_m,b)=>{
  if(!platformAdmin)return err(403,'forbidden','Platform admin required')
  const state=platformHTTPSState();state.default_provider_id=b.provider_id
  return json(200,state)
+})
+// SQL fixtures only simulate bounded outcomes; the production agent validates SQL and permissions.
+on('POST', '/orgs/:org/services/:service/query', async (m, b, url) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'Member required')
+  const svc = F.services.find((s) => s.id === m[2] && s.org_id === m[1])
+  const env = F.environments.find((e) => e.id === url.searchParams.get('environment') && e.project_id === svc?.project_id && e.org_id === m[1])
+  if (!svc || svc.source.type !== 'database' || !env) return err(404, 'not_found', 'Database environment not found')
+  if (env.status === 'archived' || env.status === 'archiving') return err(422, 'invalid', 'Environment is archived')
+  if (!['postgres', 'mysql', 'libsql'].includes(svc.source.database_kind ?? '')) return err(422, 'invalid', 'SQL is unavailable for this engine')
+  const mode = b.mode ?? 'read'
+  if (mode !== 'read' && mode !== 'write') return err(422, 'invalid', 'Invalid query mode', 'mode')
+  if (mode === 'write' && roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required for writes')
+  if (mode === 'write' && b.confirm_write !== true) return err(422, 'confirm_required', 'Write confirmation required', 'confirm_write')
+  if (typeof b.sql !== 'string' || !b.sql.trim() || new TextEncoder().encode(b.sql).length > 32768) return err(422, 'invalid', 'SQL must contain 1–32768 bytes', 'sql')
+  const sql = b.sql.trim().replace(/;\s*$/, '')
+  if (sql.includes(';') || !/^(select|with|insert|update|delete)\b/i.test(sql)) return err(422, 'invalid', 'Only one supported statement is allowed', 'sql')
+  const mutation = /^(insert|update|delete)\b/i.test(sql) || (/^with\b/i.test(sql) && /\b(insert|update|delete)\b/i.test(sql))
+  if (mutation && mode !== 'write') return err(422, 'invalid', 'Writes require confirmed write mode', 'sql')
+  if (/\b(missing_table|syntax_error)\b/i.test(sql)) return err(422, 'invalid', 'Database query failed', 'sql')
+  if (/\b(pg_sleep|sleep)\s*\(/i.test(sql)) await new Promise((resolve) => setTimeout(resolve, 2500))
+  const truncated = /\bgenerate_series\s*\(/i.test(sql)
+  const response = json(200, {
+    columns: mutation ? [] : /\bfrom\b/i.test(sql) ? ['id', 'title', 'published_at'] : ['result'],
+    rows: mutation ? [] : truncated ? Array.from({ length: 200 }, (_, i) => [String(i + 1)]) : /\bfrom\b/i.test(sql) ? [['1', 'Example record', null], ['2', 'Welcome to Berth', '2026-10-27']] : [['1']],
+    affected_rows: mutation ? 1 : 0, truncated, duration_ms: 12, mode,
+  })
+  response.headers.set('Cache-Control', 'no-store')
+  return response
 })
 // Bounded database browsing fixtures; production uses the scoped node command.
 on('POST','/orgs/:org/services/:service/data',(m,b)=>{

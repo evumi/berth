@@ -182,6 +182,11 @@ func (m *Manager) libsqlBackupEnv(ctx context.Context, os store.OrgStore, db *co
 
 // BrowseToken never falls back to an administrator token.
 func (m *Manager) BrowseToken(ctx context.Context, os store.OrgStore, db *core.Service, envID string) (string, error) {
+	return m.QueryToken(ctx, os, db, envID, false)
+}
+
+// QueryToken is scoped to this database and expires after one minute.
+func (m *Manager) QueryToken(ctx context.Context, os store.OrgStore, db *core.Service, envID string, write bool) (string, error) {
 	if db.Source.DatabaseKind != "libsql" {
 		return "", ErrNotDatabase
 	}
@@ -196,5 +201,9 @@ func (m *Manager) BrowseToken(ctx context.Context, os store.OrgStore, db *core.S
 	if err != nil {
 		return "", err
 	}
-	return MintToken(priv, "ro", m.now(), time.Minute), nil
+	access := "ro"
+	if write {
+		access = "rw"
+	}
+	return MintToken(priv, access, m.now(), time.Minute), nil
 }

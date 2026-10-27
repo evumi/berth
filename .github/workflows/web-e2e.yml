@@ -1,0 +1,53 @@
+name: Web browser tests
+
+on:
+  pull_request:
+    paths:
+      - 'web/**'
+      - 'sdk/js-berth/**'
+      - '.github/workflows/web-e2e.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'sdk/js-berth/**'
+      - '.github/workflows/web-e2e.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  playwright:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10'
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            sdk/js-berth/pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm --dir sdk/js-berth install --frozen-lockfile && pnpm --dir web install --frozen-lockfile
+      - name: Install Chromium
+        working-directory: web
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Run browser suite against mock API
+        working-directory: web
+        run: pnpm screenshots
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failures
+          path: web/test-results/
+          retention-days: 7

@@ -34,7 +34,7 @@ test('storage is opt-in, attaches only with explicit credentials, and disable ke
   await page.getByRole('button', { name: S.createBucket }).click()
   await page.getByLabel(S.bucketName).fill('project-files')
   await page.getByRole('dialog').getByRole('button', { name: zh.common.create }).click()
-  await expect(page.getByLabel(S.bucket, { exact: true })).toHaveText(/project-files/)
+  await expect(page.getByRole('combobox', { name: S.bucket, exact: true })).toHaveText(/project-files/)
   await page.getByRole('button', { name: S.disable }).click()
   await expect(page.getByRole('dialog')).toContainText(S.retained)
   await page.getByRole('dialog').getByRole('button', { name: S.disable }).click()
@@ -45,13 +45,13 @@ test('storage is opt-in, attaches only with explicit credentials, and disable ke
   await expect(page.getByLabel(S.secretKey)).toHaveAttribute('required', '')
   await page.getByLabel(S.secretKey).fill('replacement-admin-secret')
   await page.getByRole('button', { name: S.retry }).click()
-  await expect(page.getByLabel(S.bucket, { exact: true })).toHaveText(/project-files/)
+  await expect(page.getByRole('combobox', { name: S.bucket, exact: true })).toHaveText(/project-files/)
   expect((await lastRequest(page, 'PUT', /\/storage$/)).body).toEqual({ enabled: true, access_key: 'replacement-admin-key', secret_key: 'replacement-admin-secret' })
   await expect(page.getByLabel(S.secretKey)).toHaveCount(0)
   await page.getByRole('button', { name: S.disable }).click()
   await page.getByRole('dialog').getByRole('button', { name: S.disable }).click()
   await page.getByRole('button', { name: S.retry }).click()
-  await expect(page.getByLabel(S.bucket, { exact: true })).toHaveText(/project-files/)
+  await expect(page.getByRole('combobox', { name: S.bucket, exact: true })).toHaveText(/project-files/)
   expect((await lastRequest(page, 'PUT', /\/storage$/)).body).toEqual({ enabled: true })
 })
 
@@ -67,7 +67,7 @@ test('files preserve keys, paginate by prefix, upload, preview and delete with c
   await expect(page.getByRole('dialog').getByRole('img')).toBeVisible()
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: S.upload, exact: true }).click()
-  await page.getByLabel(S.file, { exact: true }).setInputFiles({ name: 'a + #?.txt', mimeType: 'text/plain', buffer: Buffer.from('test') })
+  await page.getByRole('dialog').getByLabel(S.file, { exact: true }).setInputFiles({ name: 'a + #?.txt', mimeType: 'text/plain', buffer: Buffer.from('test') })
   await page.getByRole('dialog').getByRole('button', { name: S.upload }).click()
   await expect(page.getByText('a + #?.txt', { exact: true })).toBeVisible()
   const uploaded = await lastRequest(page, 'PUT', /\/objects\/content$/)
@@ -77,13 +77,13 @@ test('files preserve keys, paginate by prefix, upload, preview and delete with c
   await page.getByRole('dialog').getByRole('button', { name: zh.common.delete }).click()
   expect((await lastRequest(page, 'POST', /\/objects\/delete$/)).body).toEqual({ keys: ['a + #?.txt'] })
   await expect(page.getByText('a + #?.txt', { exact: true })).toHaveCount(0)
-  await page.getByRole('tab', { name: /PR #42/ }).click()
+  await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
   await expect(page.getByText(S.noBuckets)).toBeVisible()
 })
 
 test('CORS includes exposed headers, public access is explicit and API domains cannot be deleted', async ({ page }) => {
   await page.goto(PAGE)
-  await page.getByRole('radio', { name: S.tabs.settings, exact: true }).click()
+  await page.getByRole('tab', { name: S.tabs.settings, exact: true }).click()
   await expect(page.getByText(S.defaultDomain, { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: `${zh.common.delete} s3-shop.example.com` })).toHaveCount(0)
   await page.getByRole('button', { name: S.corsPreset }).click()
@@ -102,13 +102,14 @@ test('CORS includes exposed headers, public access is explicit and API domains c
 
 test('application binding uses scoped permissions and standard S3 examples', async ({ page }) => {
   await page.goto(PAGE)
-  await page.getByRole('radio', { name: S.tabs.connect }).click()
+  await page.getByRole('tab', { name: S.tabs.connect }).click()
   await page.getByRole('combobox', { name: S.service, exact: true }).selectOption('svc_api')
   await expect(page.getByLabel(S.permission)).toHaveValue('read')
   await page.getByLabel(S.permission).selectOption('write')
   await page.getByRole('button', { name: S.bind, exact: true }).click()
   expect((await lastRequest(page, 'POST', /\/bindings$/)).body).toMatchObject({ service_id: 'svc_api', permission: 'write', bucket: 'bucket_env_shop_prod' })
   await expect(page.getByTestId('storage-connections')).toContainText(S.redeploy)
+  await page.getByRole('tab', { name: '文档', exact: true }).click()
   await expect(page.getByTestId('storage-snippet')).toContainText('forcePathStyle: true')
   await expect(page.locator('[data-code-block="bash"]').filter({ has: page.getByTestId('storage-install') })).toHaveCount(1)
   await expect(page.getByTestId('storage-install').locator('span[style]')).not.toHaveCount(0)
@@ -121,7 +122,7 @@ test('application binding uses scoped permissions and standard S3 examples', asy
 
 test('sync selects another node, filters source prefix and retains target data on removal', async ({ page }) => {
   await page.goto(PAGE)
-  await page.getByRole('radio', { name: S.tabs.replicas }).click()
+  await page.getByRole('tab', { name: S.tabs.replicas }).click()
   await page.getByRole('button', { name: S.addReplica }).click()
   await expect(page.getByLabel(S.node, { exact: true }).locator('option[value="node_tokyo1"]')).toHaveCount(0)
   await page.getByLabel(S.target, { exact: true }).selectOption('s3')
@@ -154,7 +155,8 @@ test('viewers see metadata without file contents or mutation controls', async ({
   await expect(domains.getByRole('button', { name: S.addDomain })).toHaveCount(0)
   await expect(domains.getByRole('button', { name: zh.panelDomain.checkDns })).toHaveCount(0)
   await expect(domains.getByRole('button', { name: S.useEndpoint })).toHaveCount(0)
-  await page.getByRole('radio', { name: S.tabs.settings, exact: true }).click()
+  await page.keyboard.press('Escape')
+  await page.getByRole('tab', { name: S.tabs.settings, exact: true }).click()
   await expect(page.getByRole('switch', { name: S.public })).toBeDisabled()
   await expect(page.getByRole('button', { name: zh.common.save, exact: true })).toHaveCount(0)
 })
@@ -177,7 +179,7 @@ for (const scenario of [
     const toggle = page.getByRole('button', { name: copy.manageEndpointDomains, exact: true })
     await expect(toggle).toHaveAttribute('aria-expanded', 'false')
     await toggle.click()
-    await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    await expect(page.getByRole('dialog', { name: copy.endpointDomains, exact: true })).toBeVisible()
     const domains = page.getByTestId('storage-endpoint-domains')
     const defaultRow = domains.getByRole('listitem').filter({ has: page.getByText(defaultHost, { exact: true }) })
     await expect(defaultRow.getByText(copy.primaryEndpoint, { exact: true })).toBeVisible()
@@ -213,27 +215,31 @@ for (const scenario of [
     }
     await domains.screenshot({ path: testInfo.outputPath('endpoint-domains.png') })
 
-    await page.getByRole('radio', { name: copy.tabs.connect, exact: true }).click()
+    await page.keyboard.press('Escape')
+    await expect(toggle).toBeFocused()
+    await page.getByRole('tab', { name: copy.tabs.connect, exact: true }).click()
     await expect(page.getByTestId('storage-connections').getByText(`https://${hostname}`, { exact: true })).toBeVisible()
+    await page.getByRole('tab', { name: lang === 'zh' ? '文档' : 'Documentation', exact: true }).click()
     await page.getByRole('radio', { name: 'Bun', exact: true }).click()
     await expect(page.getByTestId('storage-snippet')).toContainText("import { S3Client } from 'bun'")
     await expect(page.getByTestId('storage-snippet')).toContainText('virtualHostedStyle: false')
     await expect(page.getByText(/(?:npm install|bun add) @aws-sdk/)).toHaveCount(0)
 
+    await toggle.click()
     await defaultRow.getByRole('button', { name: copy.useEndpoint, exact: true }).click()
     await expect(defaultRow.getByText(copy.primaryEndpoint, { exact: true })).toBeVisible()
     const remove = customRow.getByRole('button', { name: `${t.common.delete} ${hostname}`, exact: true })
     await remove.click()
-    await expect(page.getByRole('dialog')).toContainText(copy.endpointRemoveHint)
+    await expect(page.getByRole('dialog').last()).toContainText(copy.endpointRemoveHint)
     await page.keyboard.press('Escape')
     expect((await requests(page)).filter((r) => r.method === 'DELETE' && r.path.endsWith(`/domains/${domainID}`))).toHaveLength(0)
     await remove.click()
-    await page.getByRole('dialog').getByRole('button', { name: t.common.delete, exact: true }).click()
+    await page.getByRole('dialog').last().getByRole('button', { name: t.common.delete, exact: true }).click()
     await expect(customRow).toHaveCount(0)
     expect((await lastRequest(page, 'DELETE', /\/storage\/domains\/[^/]+$/)).path.endsWith(`/domains/${domainID}`)).toBe(true)
-    await page.getByRole('radio', { name: copy.tabs.files, exact: true }).click()
+    await page.keyboard.press('Escape')
+    await page.getByRole('tab', { name: copy.tabs.files, exact: true }).click()
     await expect(page.getByText('hello.txt', { exact: true })).toBeVisible()
-    await toggle.click()
     await expect(domains).toHaveCount(0)
     await fit(page)
   })
@@ -249,7 +255,7 @@ for (const lang of ['zh', 'en'] as const) for (const theme of ['light', 'dark'] 
     await fit(page)
     await page.screenshot({ path: testInfo.outputPath('files.png'), fullPage: true })
     for (const tab of ['connect', 'settings', 'replicas'] as const) {
-      await page.getByRole('radio', { name: copy.tabs[tab], exact: true }).click()
+      await page.getByRole('tab', { name: copy.tabs[tab], exact: true }).click()
       await fit(page)
       if (tab === 'settings') await page.screenshot({ path: testInfo.outputPath('settings.png'), fullPage: true })
     }
@@ -266,7 +272,14 @@ test('creates an empty folder and uploads a directory with its relative paths un
   const root = await mkdtemp(join(tmpdir(), 'berth-storage-folder-'))
   const directory = join(root, '素材')
   const violations: string[] = []
-  page.on('console', (message) => { if (message.type() === 'error' && message.text().includes('Content Security Policy')) violations.push(message.text()) })
+  page.on('console', (message) => {
+    if (message.type() !== 'error' || !message.text().includes('Content Security Policy')) return
+    // The dev server's HMR socket is outside connect-src 'self'; keep the policy strict
+    // and ignore only that Vite diagnostic, never an application's CSP violation.
+    if (new URL(message.location().url || 'about:blank').pathname === '/@vite/client'
+      && /^Connecting to 'wss?:\/\/(?:localhost|127\.0\.0\.1):\d+\/\?token=/.test(message.text())) return
+    violations.push(message.text())
+  })
   await page.route('**/o/org_harbor/projects/prj_shop/storage', async (route) => {
     const response = await route.fetch()
     await route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': "connect-src 'self'; img-src 'self' data:" } })
@@ -283,7 +296,7 @@ test('creates an empty folder and uploads a directory with its relative paths un
     expect((await lastRequest(page, 'PUT', /\/objects\/content$/)).body).toMatchObject({ key: '资料 + #/', size: 0 })
     await expect(page.getByText(S.empty, { exact: true })).toBeVisible()
     await page.getByRole('button', { name: S.uploadFolder, exact: true }).click()
-    await page.getByLabel(S.file, { exact: true }).setInputFiles(directory)
+    await page.getByRole('dialog').getByLabel(S.file, { exact: true }).setInputFiles(directory)
     await expect(page.getByRole('dialog')).toContainText('资料 + #/素材/子目录/notes.txt')
     await page.screenshot({ path: testInfo.outputPath('folder-upload-desktop.png'), animations: 'disabled' })
     await page.setViewportSize({ width: 390, height: 844 })
@@ -304,7 +317,7 @@ test('creates an empty folder and uploads a directory with its relative paths un
 test('batch retry skips successful objects and overwrite requires explicit choice', async ({ page }) => {
   await page.goto(`${PAGE}?upload=partial`)
   await page.getByRole('button', { name: S.upload, exact: true }).click()
-  await page.getByLabel(S.file, { exact: true }).setInputFiles([
+  await page.getByRole('dialog').getByLabel(S.file, { exact: true }).setInputFiles([
     { name: 'ok.txt', mimeType: 'text/plain', buffer: Buffer.from('ok') },
     { name: 'fail.txt', mimeType: 'text/plain', buffer: Buffer.from('fail') },
   ])
@@ -318,7 +331,7 @@ test('batch retry skips successful objects and overwrite requires explicit choic
   expect(uploads.filter((r) => r.body.key === 'fail.txt')).toHaveLength(2)
   await dialog.getByRole('button', { name: zh.common.cancel, exact: true }).click()
   await page.getByRole('button', { name: S.upload, exact: true }).click()
-  await page.getByLabel(S.file, { exact: true }).setInputFiles({ name: 'hello.txt', mimeType: 'text/plain', buffer: Buffer.from('replace') })
+  await page.getByRole('dialog').getByLabel(S.file, { exact: true }).setInputFiles({ name: 'hello.txt', mimeType: 'text/plain', buffer: Buffer.from('replace') })
   await dialog.getByRole('button', { name: S.upload, exact: true }).click()
   await expect(dialog.getByRole('button', { name: S.retryFailed, exact: true })).toBeEnabled()
   await dialog.getByLabel(S.overwrite, { exact: true }).check()
