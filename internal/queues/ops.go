@@ -549,3 +549,90 @@ func globEscape(s string) string {
 	}
 	return b.String()
 }
+
+// AckEach is Ack with one result per lease (the Cloudflare compatibility layer reports a
+// warning for each lease that settled nothing): one script call per lease in one pipeline.
+func AckEach(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, leases ...string) ([]bool, error) {
+	if len(leases) == 0 {
+		return nil, nil
+	}
+	cmds := make([][][]byte, 0, len(leases))
+	for _, l := range leases {
+		cmds = append(cmds, eval(scriptAck, []string{d.Base()}, ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node, l))
+	}
+	rs, err := each(ctx, ex, cmds)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]bool, len(rs))
+	for i, r := range rs {
+		out[i] = r.GetInt() > 0
+	}
+	return out, nil
+}
+
+// FailEach is Fail with one delay and one result per lease: settled reports whether the
+// lease was in flight (retried or, out of attempts, dead-lettered).
+func FailEach(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, delays []time.Duration, leases ...string) (settled []bool, dead int, err error) {
+	if len(leases) == 0 {
+		return nil, 0, nil
+	}
+	if len(delays) != len(leases) {
+		return nil, 0, errors.New("queues: one delay per lease")
+	}
+	cmds := make([][][]byte, 0, len(leases))
+	for i, l := range leases {
+		dl := "-1"
+		if delays[i] >= 0 {
+			dl = dms(delays[i])
+		}
+		cmds = append(cmds, eval(scriptFail, []string{d.Base()}, ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node, o.Error,
+			strconv.Itoa(d.maxAttempts()), dms(d.retention()), dl, dms(d.backoffBase()), l))
+	}
+	rs, err := each(ctx, ex, cmds)
+	if err != nil {
+		return nil, 0, err
+	}
+	settled = make([]bool, len(rs))
+	for i, r := range rs {
+		a := r.GetArray()
+		if len(a) != 2 {
+			return nil, 0, errors.New("queues: unexpected fail reply")
+		}
+		settled[i] = a[0].GetInt()+a[1].GetInt() > 0
+		dead += int(a[1].GetInt())
+	}
+	return settled, dead, nil
+}
+
+// each runs a pipeline and fails on the first error reply.
+func each(ctx context.Context, ex Execer, cmds [][][]byte) ([]*agentpb.ValkeyReply, error) {
+	rs, err := ex.Exec(ctx, cmds...)
+	if err != nil {
+		return nil, err
+	}
+	if len(rs) != len(cmds) {
+		return nil, errors.New("queues: unexpected number of replies")
+	}
+	for _, r := range rs {
+		if err := replyErr(r); err != nil {
+			return nil, err
+		}
+	}
+	return rs, nil
+}
+
+// Backlog is the number of messages not yet acknowledged: ready, in flight and delayed
+// (Cloudflare's message_backlog_count), dead letters excluded.
+func Backlog(ctx context.Context, ex Execer, d Def) (int64, error) {
+	b := d.Base()
+	rs, err := each(ctx, ex, [][][]byte{
+		{[]byte("XLEN"), []byte(b + "ready")},
+		{[]byte("ZCARD"), []byte(b + "inflight")},
+		{[]byte("ZCARD"), []byte(b + "delayed")},
+	})
+	if err != nil {
+		return 0, err
+	}
+	return rs[0].GetInt() + rs[1].GetInt() + rs[2].GetInt(), nil
+}

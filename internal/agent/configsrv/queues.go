@@ -220,15 +220,20 @@ func (q *qEntry) aad(queue, id string) queues.AAD {
 	return queues.AAD{Org: q.org, Project: q.project, Env: q.env, Queue: queue, ID: id}
 }
 
-// appAuth authenticates a /v1/queues or /v1/alarms request and returns the environment's
-// queues entry; it has answered when ok is false.
-func (s *Server) appAuth(w http.ResponseWriter, r *http.Request, capability string) (string, *qEntry, bool) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
+// authFail is why a queues or alarms request was refused.
+type authFail struct {
+	status     int
+	code, msg  string
+	retryAfter bool
+	noToken    bool
+}
+
+// queuesAuth authenticates a request with the environment's config token and returns the
+// environment's queues entry (the app API and the Cloudflare compatibility layer).
+func (s *Server) queuesAuth(r *http.Request, capability string) (string, *qEntry, *authFail) {
 	tok, ok := bearerToken(r)
 	if !ok || !configdoc.WellFormed(tok) {
-		kvErr(w, http.StatusUnauthorized, "unauthorized", "a Bearer token from BERTH_CONFIG_TOKEN is required")
-		return "", nil, false
+		return "", nil, &authFail{status: http.StatusUnauthorized, code: "unauthorized", msg: "a Bearer token from BERTH_CONFIG_TOKEN is required", noToken: !ok || tok == ""}
 	}
 	s.mu.RLock()
 	id, e, err := s.authLocked(r, tok)
@@ -239,21 +244,31 @@ func (s *Server) appAuth(w http.ResponseWriter, r *http.Request, capability stri
 	s.mu.RUnlock()
 	switch {
 	case errors.Is(err, configdoc.ErrUnauthorized):
-		kvErr(w, http.StatusUnauthorized, "unauthorized", "the token is not valid for this environment")
-		return "", nil, false
+		return "", nil, &authFail{status: http.StatusUnauthorized, code: "unauthorized", msg: "the token is not valid for this environment"}
 	case err != nil:
-		kvErr(w, http.StatusServiceUnavailable, "unavailable", "not available yet; retry shortly")
-		return "", nil, false
+		return "", nil, &authFail{status: http.StatusServiceUnavailable, code: "unavailable", msg: "not available yet; retry shortly"}
 	case q == nil || capability == "queues" && !q.queuesOn || capability == "alarms" && !q.alarms:
-		kvErr(w, http.StatusNotFound, "capability_disabled", capability+" is not enabled for this project")
-		return "", nil, false
+		return "", nil, &authFail{status: http.StatusNotFound, code: "capability_disabled", msg: capability + " is not enabled for this project"}
 	case q.backend == "":
-		kvErr(w, http.StatusServiceUnavailable, "unavailable", "the project's Valkey is not running yet; retry shortly")
-		return "", nil, false
+		return "", nil, &authFail{status: http.StatusServiceUnavailable, code: "unavailable", msg: "the project's Valkey is not running yet; retry shortly"}
 	}
 	if !s.cfg.Limiter.Allow(id) {
-		w.Header().Set("Retry-After", "1")
-		kvErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests for this environment")
+		return "", nil, &authFail{status: http.StatusTooManyRequests, code: "rate_limited", msg: "too many requests for this environment", retryAfter: true}
+	}
+	return id, q, nil
+}
+
+// appAuth authenticates a /v1/queues or /v1/alarms request and returns the environment's
+// queues entry; it has answered when ok is false.
+func (s *Server) appAuth(w http.ResponseWriter, r *http.Request, capability string) (string, *qEntry, bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	id, q, f := s.queuesAuth(r, capability)
+	if f != nil {
+		if f.retryAfter {
+			w.Header().Set("Retry-After", "1")
+		}
+		kvErr(w, f.status, f.code, f.msg)
 		return "", nil, false
 	}
 	return id, q, true

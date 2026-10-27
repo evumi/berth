@@ -18,6 +18,7 @@
 - **多组织隔离**：每个查询都带组织 ID；变量按组织信封加密、只写不读、日志自动脱敏；每个项目环境一个独立网络；存储卷名只由服务端 ID 组成；构建缓存按组织隔离；节点上用 iptables 禁止用户容器访问内网和宿主机；有 gVisor 时用户容器默认跑在 gVisor 里。
 - **项目配置**：每个项目每个环境一份 JSON（功能开关、限额、地址等，不放机密），页面上看差异后保存、可回滚；应用通过注入的 `BERTH_CONFIG_URL` 和 `BERTH_CONFIG_TOKEN` 从本机 agent 读取，支持 ETag 和长轮询，控制面停了也能读；预览创建时复制生产的配置。
 - **KV、队列和闹钟**：按项目开关，共用每个项目一个平台托管的 Valkey，预览和生产的数据互不可见。KV 用任意 Redis 客户端连 `BERTH_KV_URL`。队列用法照 Cloudflare Queues：发消息、推送（成批 POST 到服务，带签名，非 2xx 按退避重试，用完次数进死信，可在页面重放）或拉取；闹钟照 Durable Object 的 `setAlarm`，按 key 设置、覆盖、取消，到点 POST 给环境的闹钟目标。投递由各节点的 agent 直接做，控制面停了也照常投递。SDK：npm `@evumi/berth`、Go `sdk/go/berth`。
+- **Cloudflare Queues REST 兼容**：在 Worker 之外用 Cloudflare Queues REST API 的代码（curl、fetch、官方 `cloudflare` SDK 的 push / bulkPush / pull / ack）只换地址和令牌就能用：平台内的应用用 `$BERTH_CONFIG_URL/client/v4` 和 `BERTH_CONFIG_TOKEN`，平台外用面板地址加 `/client/v4` 和项目设置里创建的 API 令牌（限定一个环境和发送 / 消费权限，可设过期、只显示一次、可吊销）。
 - **定时任务（Cron）**：项目设置里打开后，按 UTC 的 cron 表达式定时跑服务的命令（用当前线上镜像起一次性容器，变量、资源、gVisor 同服务，日志脱敏）或调用服务的 HTTP 路径（带 `Berth-Signature` 签名）；可在仓库根目录的 `berth.json` 里声明（随部署生效、回滚也回滚），兼容 `vercel.json` 的 `crons`；上一次没跑完就跳过、面板停机后最多补跑一次、可立即运行和取消。`berth.json` 的 `predeploy` 在切流量前用新镜像跑一次（比如数据库迁移），失败则旧版本继续服务。
 - **运维**：实时日志、构建日志、CPU/内存/网络图表、通知（webhook / Slack / Telegram / 邮件）、配额、审计日志。
 

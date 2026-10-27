@@ -102,6 +102,8 @@ type SystemStore interface {
 	CapabilitySystemStore
 	// Cron (cron.go).
 	CronSystemStore
+	// Project API tokens (apitokens.go).
+	APITokenSystemStore
 	// P1 GitHub + previews.
 	// ClaimWebhookDelivery starts processing a GitHub delivery. It is not fresh (a replay) when
 	// the delivery id or the SHA-256 of the signed body was seen in the last 24 h and is done.
@@ -343,6 +345,8 @@ type OrgStore interface {
 	CapabilityStore
 	// Queue definitions and environment platform secrets (queues.go).
 	QueueStore
+	// Project API tokens (apitokens.go).
+	APITokenStore
 	// Cron jobs, runs, cursors, deployment job configs, platform secrets (cron.go).
 	CronStore
 	// P1 GitHub + previews.

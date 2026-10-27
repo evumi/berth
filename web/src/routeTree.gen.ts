@@ -45,6 +45,7 @@ import { Route as OOrgServicesServiceTerminalRouteImport } from './routes/o.$org
 import { Route as OOrgServicesServiceVariablesRouteImport } from './routes/o.$org.services.$service.variables'
 import { Route as OOrgProjectsProjectSettingsIndexRouteImport } from './routes/o.$org.projects.$project.settings.index'
 import { Route as OOrgProjectsProjectSettingsAdvancedRouteImport } from './routes/o.$org.projects.$project.settings.advanced'
+import { Route as OOrgProjectsProjectSettingsApiTokensRouteImport } from './routes/o.$org.projects.$project.settings.api-tokens'
 import { Route as OOrgProjectsProjectSettingsCapabilitiesRouteImport } from './routes/o.$org.projects.$project.settings.capabilities'
 import { Route as OOrgProjectsProjectSettingsConfigRouteImport } from './routes/o.$org.projects.$project.settings.config'
 import { Route as OOrgProjectsProjectSettingsPreviewsRouteImport } from './routes/o.$org.projects.$project.settings.previews'
@@ -249,6 +250,12 @@ const OOrgProjectsProjectSettingsAdvancedRoute =
     path: '/advanced',
     getParentRoute: () => OOrgProjectsProjectSettingsRoute,
   } as any)
+const OOrgProjectsProjectSettingsApiTokensRoute =
+  OOrgProjectsProjectSettingsApiTokensRouteImport.update({
+    id: '/api-tokens',
+    path: '/api-tokens',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
 const OOrgProjectsProjectSettingsCapabilitiesRoute =
   OOrgProjectsProjectSettingsCapabilitiesRouteImport.update({
     id: '/capabilities',
@@ -316,6 +323,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/projects/$project/': typeof OOrgProjectsProjectIndexRoute
   '/o/$org/services/$service/': typeof OOrgServicesServiceIndexRoute
   '/o/$org/projects/$project/settings/advanced': typeof OOrgProjectsProjectSettingsAdvancedRoute
+  '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
@@ -355,6 +363,7 @@ export interface FileRoutesByTo {
   '/o/$org/projects/$project': typeof OOrgProjectsProjectIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceIndexRoute
   '/o/$org/projects/$project/settings/advanced': typeof OOrgProjectsProjectSettingsAdvancedRoute
+  '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
@@ -399,6 +408,7 @@ export interface FileRoutesById {
   '/o/$org/projects/$project/': typeof OOrgProjectsProjectIndexRoute
   '/o/$org/services/$service/': typeof OOrgServicesServiceIndexRoute
   '/o/$org/projects/$project/settings/advanced': typeof OOrgProjectsProjectSettingsAdvancedRoute
+  '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
@@ -444,6 +454,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/'
     | '/o/$org/services/$service/'
     | '/o/$org/projects/$project/settings/advanced'
+    | '/o/$org/projects/$project/settings/api-tokens'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
     | '/o/$org/projects/$project/settings/previews'
@@ -483,6 +494,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project'
     | '/o/$org/services/$service'
     | '/o/$org/projects/$project/settings/advanced'
+    | '/o/$org/projects/$project/settings/api-tokens'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
     | '/o/$org/projects/$project/settings/previews'
@@ -526,6 +538,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/'
     | '/o/$org/services/$service/'
     | '/o/$org/projects/$project/settings/advanced'
+    | '/o/$org/projects/$project/settings/api-tokens'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
     | '/o/$org/projects/$project/settings/previews'
@@ -795,6 +808,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectSettingsAdvancedRouteImport
       parentRoute: typeof OOrgProjectsProjectSettingsRoute
     }
+    '/o/$org/projects/$project/settings/api-tokens': {
+      id: '/o/$org/projects/$project/settings/api-tokens'
+      path: '/api-tokens'
+      fullPath: '/o/$org/projects/$project/settings/api-tokens'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsApiTokensRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
     '/o/$org/projects/$project/settings/capabilities': {
       id: '/o/$org/projects/$project/settings/capabilities'
       path: '/capabilities'
@@ -886,6 +906,7 @@ const OOrgServicesServiceRouteWithChildren =
 
 interface OOrgProjectsProjectSettingsRouteChildren {
   OOrgProjectsProjectSettingsAdvancedRoute: typeof OOrgProjectsProjectSettingsAdvancedRoute
+  OOrgProjectsProjectSettingsApiTokensRoute: typeof OOrgProjectsProjectSettingsApiTokensRoute
   OOrgProjectsProjectSettingsCapabilitiesRoute: typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   OOrgProjectsProjectSettingsConfigRoute: typeof OOrgProjectsProjectSettingsConfigRoute
   OOrgProjectsProjectSettingsPreviewsRoute: typeof OOrgProjectsProjectSettingsPreviewsRoute
@@ -896,6 +917,8 @@ const OOrgProjectsProjectSettingsRouteChildren: OOrgProjectsProjectSettingsRoute
   {
     OOrgProjectsProjectSettingsAdvancedRoute:
       OOrgProjectsProjectSettingsAdvancedRoute,
+    OOrgProjectsProjectSettingsApiTokensRoute:
+      OOrgProjectsProjectSettingsApiTokensRoute,
     OOrgProjectsProjectSettingsCapabilitiesRoute:
       OOrgProjectsProjectSettingsCapabilitiesRoute,
     OOrgProjectsProjectSettingsConfigRoute:

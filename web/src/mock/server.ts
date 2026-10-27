@@ -717,6 +717,51 @@ on('POST', '/orgs/:org/projects/:project/config/rotate-token', (m, b) => {
   return json(200, { items: cfgTokens(m[2]!).filter((x) => ids.has(x.environment_id)), next: '' })
 })
 
+// ---------- project API tokens (Cloudflare Queues REST compatibility) ----------
+const apiTokenView = ({ project_id: _p, ...t }: (typeof F.apiTokens)[number]) => t
+on('GET', '/orgs/:org/projects/:project/api-tokens', (m) =>
+  list(F.apiTokens.filter((t) => t.project_id === m[2]).sort((a, b) => b.created_at.localeCompare(a.created_at)).map(apiTokenView)),
+)
+on('POST', '/orgs/:org/projects/:project/api-tokens', (m, b) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const name = typeof b?.name === 'string' ? b.name.trim() : ''
+  if (!name || name.length > 64) return err(422, 'invalid', 'name must be 1 to 64 characters', 'name')
+  const e = F.environments.find((x) => x.id === b?.environment_id && x.project_id === m[2] && x.status !== 'deleted')
+  if (!e) return err(422, 'invalid', 'no such environment in this project', 'environment_id')
+  const perms: string[] = Array.isArray(b?.permissions) ? b.permissions : []
+  if (perms.length === 0 || perms.some((p) => p !== 'queues:send' && p !== 'queues:consume'))
+    return err(422, 'invalid', 'permissions must be queues:send and/or queues:consume', 'permissions')
+  const days = b?.expires_in_days ?? null
+  if (days !== null && (!Number.isInteger(days) || days < 1 || days > 3650)) return err(422, 'invalid', 'expires_in_days must be 1 to 3650', 'expires_in_days')
+  if (F.apiTokens.filter((t) => t.project_id === m[2]).length >= 50) return err(429, 'quota_exceeded', 'at most 50 API tokens per project')
+  const me = F.users.find((u) => u.id === ME)!
+  const secret = `bat_${Array.from({ length: 40 }, () => 'abcdefghijklmnopqrstuvwxyz234567'[Math.floor(Math.random() * 32)]).join('')}`
+  const now = Date.now()
+  const tk = {
+    id: rid('tok'),
+    project_id: m[2]!,
+    name,
+    environment_id: e.id,
+    environment_name: e.name,
+    permissions: [...new Set(perms)] as ('queues:send' | 'queues:consume')[],
+    prefix: secret.slice(0, 12),
+    created_by: me.id,
+    created_by_email: me.email,
+    created_at: new Date(now).toISOString(),
+    expires_at: days === null ? null : new Date(now + days * 86_400_000).toISOString(),
+    last_used_at: null,
+  }
+  F.apiTokens.push(tk)
+  return json(201, { token: apiTokenView(tk), secret })
+})
+on('DELETE', '/orgs/:org/projects/:project/api-tokens/:id', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const i = F.apiTokens.findIndex((t) => t.project_id === m[2] && t.id === m[3])
+  if (i < 0) return err(404, 'not_found', 'API token not found')
+  F.apiTokens.splice(i, 1)
+  return json(204, undefined)
+})
+
 // ---------- capabilities (cron, KV, queues, alarms) and KV ----------
 // ?valkey=provisioning → prj_shop's instance stays "provisioning"; ?valkey=failed → it failed.
 const valkeyMode = flag('valkey', 'ok')

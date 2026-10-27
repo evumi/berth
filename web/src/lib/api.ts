@@ -56,6 +56,8 @@ import type {
   Role,
   Service,
   ShareLink,
+  ApiToken,
+  ApiTokenPermission,
   ServiceWithStatus,
   ServiceInstance,
   Backup,
@@ -441,6 +443,15 @@ export const api = {
     request<ConfigVersionDetail>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config/versions/${version}`),
   rollbackConfig: (org: string, project: string, env: string, body: { version: number; base_version: number }) =>
     request<ConfigDocument>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config/rollback`, { method: 'POST', body }),
+  apiTokens: (org: string, project: string) => list<ApiToken>(`${o(org)}/projects/${id(project)}/api-tokens`),
+  /** The secret is returned only here, never again. */
+  createApiToken: (
+    org: string,
+    project: string,
+    body: { name: string; environment_id: string; permissions: ApiTokenPermission[]; expires_in_days: number | null },
+  ) => request<{ token: ApiToken; secret: string }>(`${o(org)}/projects/${id(project)}/api-tokens`, { method: 'POST', body }),
+  revokeApiToken: (org: string, project: string, token: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/api-tokens/${id(token)}`, { method: 'DELETE' }),
   configTokens: (org: string, project: string) => list<ConfigToken>(`${o(org)}/projects/${id(project)}/config/tokens`),
   rotateConfigToken: (org: string, project: string, environmentId?: string) =>
     request<{ items: ConfigToken[] }>(`${o(org)}/projects/${id(project)}/config/rotate-token`, {

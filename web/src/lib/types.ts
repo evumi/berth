@@ -820,6 +820,25 @@ export interface ConfigToken {
   previous_valid_until?: string
 }
 
+/** Permissions of a project API token (docs/API.md "Cloudflare Queues compatibility"). */
+export type ApiTokenPermission = 'queues:send' | 'queues:consume'
+
+/** A scoped project API token for the Cloudflare Queues REST compatibility API; never its secret. */
+export interface ApiToken {
+  id: string
+  name: string
+  environment_id: string
+  environment_name: string
+  permissions: ApiTokenPermission[]
+  /** The first 12 characters of the secret, to tell tokens apart. */
+  prefix: string
+  created_by: string
+  created_by_email: string
+  created_at: string
+  expires_at: string | null
+  last_used_at: string | null
+}
+
 // ---------- Updates (platform admin; docs/API.md "Updates") ----------
 
 export type UpgradeState =

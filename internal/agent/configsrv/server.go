@@ -24,6 +24,7 @@ import (
 	"github.com/evumi/berth/internal/agent/invoke"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/configdoc"
+	"github.com/evumi/berth/internal/queues/cfcompat"
 )
 
 // Net is one environment bridge network on this node.
@@ -140,6 +141,7 @@ func (s *Server) mux() http.Handler {
 	m.Handle("/v1/kv/", http.HandlerFunc(s.serveKV))
 	m.Handle("/v1/queues/", http.HandlerFunc(s.serveQueues))
 	m.Handle("/v1/alarms/", http.HandlerFunc(s.serveAlarms))
+	m.Handle(cfcompat.Prefix+"/", s.cfHandler())
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	return m
 }

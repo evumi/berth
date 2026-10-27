@@ -318,6 +318,7 @@ func (s *server) routes() http.Handler {
 				s.capabilityRoutes(r)
 				s.queueRoutes(r)
 				s.cronRoutes(r)
+				s.apiTokenRoutes(r)
 			})
 		})
 	})

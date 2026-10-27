@@ -1952,6 +1952,28 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
   on the agent itself, so the dispatcher calls `internal/agent/invoke` directly (no redirects, no
   proxy, keep-alive pool, a refused connection told apart so it costs no attempt, 1 MiB of answer
   read for the settle protocol). Signing is shared: `internal/signing` (Cron's `Sign` moved there).
+- **Cloudflare Queues REST compatibility** (API.md "Cloudflare Queues compatibility",
+  "API tokens"): `internal/queues/cfcompat` serves Cloudflare's message endpoints
+  (`/client/v4/accounts/{account}/queues/{queue}/messages[/batch|/pull|/ack]`, the
+  `{success, errors, messages, result}` envelope, Cloudflare's error codes) on top of the
+  engine; a `Resolver` authenticates and finds the queue, the handler does the rest, so both
+  places share every line of protocol. On the agent (`configsrv/cfcompat.go`) the resolver is
+  `/v1/queues`'s: the config token, the bridge's environment, its Valkey user. On the panel
+  (`internal/panel/apitokens`, mounted at `/client/v4` beside `/api/`) it is a project API token:
+  `bat_` + 256 random bits, stored as SHA-256 in `api_tokens` (migration 0025, org-scoped, one
+  environment and `queues:send` / `queues:consume` per token, expiry, revocation, cross-tenant
+  tested), looked up unscoped by hash (`System().APITokenByHash`) and then only through
+  `Org(token.OrgID)`; the queue comes from `capabilities.Manager.CFQueue`, which uses the
+  management path (ValkeyExec as the admin user through the Valkey's agent, the environment's
+  key and prefix), so Valkey is never exposed and a token cannot leave its environment. Leases
+  are the engine's (`<id>.<attempt>`); acks and retries run one script per lease in one
+  pipeline (`AckEach`, `FailEach`) so the answer can carry Cloudflare's per-lease `warnings`.
+  Limits: 50 requests/s per token and 5 failed authentications/s per client address on the
+  panel, the shared 200/s bucket on the agent. Proven by `internal/queues/cfcompat` (routing,
+  envelope, codes, validation, and against a real Valkey push/pull/ack, retries, expiry, the
+  official `cloudflare` npm SDK in `sdk/cf-compat-test`), `configsrv/cfcompat_test.go`,
+  `internal/panel/apitokens`, `capabilities/cfcompat_test.go` (the panel path on a real
+  Valkey), `api/apitokens_test.go` and the store's cross-tenant cases.
 - **Proto** (additive): `EnvConfig.queues` 10 (`EnvQueues`, `QueueDef`), `ConfigStatus.queues` 5.
   An older agent ignores the entry (no `/v1/queues`, no deliveries); the panel keeps working.
 - **Proven by**: `internal/queues` (against a real Valkey with `BERTH_TEST_VALKEY`: publish /

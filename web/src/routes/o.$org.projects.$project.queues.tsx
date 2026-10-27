@@ -10,7 +10,7 @@ import { PageHeader, Segmented } from '@/components/common'
 import { EnvTabs } from '@/components/env-tabs'
 import { visibleEnvs } from '@/components/preview'
 import { CapabilityGate, useCapabilityToggle } from '@/components/capabilities'
-import { AlarmsOff, AlarmsView, QueueDetailView, QueueList, QueueUsage, type QueueCtx } from '@/components/queues'
+import { AlarmsOff, AlarmsView, CloudflareUsage, QueueDetailView, QueueList, QueueUsage, type QueueCtx } from '@/components/queues'
 import { Button, Spinner } from '@/components/ui/button'
 import { Callout } from '@/components/ui/feedback'
 
@@ -126,6 +126,7 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
             <QueueList key={env.id} ctx={ctx} onOpen={(n) => go({ ...here, queue: n })} />
           )}
           <QueueUsage queue={search.queue ?? list.data?.items[0]?.name ?? 'emails'} mode={usageQueue?.mode} path={usageQueue?.path ?? list.data?.items.find((x) => x.mode === 'push')?.path} />
+          <CloudflareUsage org={org} project={project} queue={search.queue ?? list.data?.items[0]?.name ?? 'emails'} />
         </>
       )}
     </>

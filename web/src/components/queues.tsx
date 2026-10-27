@@ -9,7 +9,7 @@ import { scaleLinear } from '@tanstack/charts/scales/linear'
 import { tooltip } from '@tanstack/charts/tooltip'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { Chart } from '@tanstack/charts/react'
-import { AlarmClock, ArrowLeft, Eye, ListOrdered, Pencil, Plus, RotateCcw, Send, Settings2, ShieldCheck, Skull, Target, Trash2, X } from 'lucide-react'
+import { AlarmClock, ArrowLeft, Cloud, Eye, KeyRound, ListOrdered, Pencil, Plus, RotateCcw, Send, Settings2, ShieldCheck, Skull, Target, Trash2, X } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
 import type {
@@ -48,6 +48,7 @@ import {
   type QueueNumberField,
   type Snippet,
 } from '@/lib/queues'
+import { cloudflareSnippets } from '@/lib/api-tokens'
 import { cn, fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, relTime, useLang, useT, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
@@ -1632,6 +1633,63 @@ export function QueueUsage({ queue, mode, path }: { queue: string; mode?: QueueM
         <SnippetBox topics={topics} value={cur} onTopic={setTopic} snippets={all[cur]} />
         {cur === 'consume' && <SignatureNote />}
         <Semantics points={t.queues.semantics.points} />
+      </CardBody>
+    </Card>
+  )
+}
+
+/** The Cloudflare Queues REST API on this panel (any client) and on the node (apps in Berth). */
+export function CloudflareUsage({ org, project, queue }: { org: string; project: string; queue: string }) {
+  const t = useT()
+  const C = t.queues.cf
+  const origin = typeof window === 'undefined' ? '' : window.location.origin
+  const snippets = React.useMemo(() => cloudflareSnippets(origin, project, queue), [origin, project, queue])
+  const [id, setId] = React.useState('sdk')
+  const snippet = snippets.find((s) => s.id === id) ?? snippets[0]!
+  const base = `${origin}/client/v4`
+  return (
+    <Card data-testid="queue-cf-usage">
+      <CardHeader icon={<Cloud />} title={C.title} description={C.body} />
+      <CardBody className="flex flex-col gap-3">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-lg border border-border-light bg-fill-weak p-3">
+            <div className="text-base font-medium text-title">{C.panel}</div>
+            <p className="mt-1 font-desc text-sm text-description [overflow-wrap:anywhere]">{C.panelBody(base)}</p>
+            <Button size="sm" variant="outline" className="mt-2" asChild>
+              <Link to="/o/$org/projects/$project/settings/api-tokens" params={{ org, project }}>
+                <KeyRound />
+                {C.tokens}
+              </Link>
+            </Button>
+          </div>
+          <div className="rounded-lg border border-border-light bg-fill-weak p-3">
+            <div className="text-base font-medium text-title">{C.local}</div>
+            <p className="mt-1 font-desc text-sm text-description [overflow-wrap:anywhere]">{C.localBody}</p>
+          </div>
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 font-desc text-sm text-description">
+          <span>{C.account}</span>
+          <code className="rounded-xs bg-fill-weak px-1.5 py-0.5 font-mono text-xs text-title" data-testid="queue-cf-account">
+            {project}
+          </code>
+          <CopyButton value={project} label={t.common.copy} />
+        </div>
+        <CodeBlock
+          code={snippet.code}
+          language={snippet.lang}
+          testId="queue-cf-snippet"
+          preClassName="max-h-[28rem] overflow-y-auto"
+          tabs={
+            <Segmented
+              size="sm"
+              value={snippet.id}
+              onChange={setId}
+              options={snippets.map((s) => ({ value: s.id, label: s.label }))}
+              className="border-transparent bg-transparent"
+            />
+          }
+        />
+        <p className="font-desc text-sm text-description">{C.encoding}</p>
       </CardBody>
     </Card>
   )
