@@ -240,7 +240,7 @@ jobs:
               echo "@evumi/${name}@${version} is already published"
               continue
             fi
-            npm publish "packages/evumi-${name}-${version}.tgz" --ignore-scripts --access public --tag "$dist_tag"
+            npm publish "./packages/evumi-${name}-${version}.tgz" --ignore-scripts --access public --tag "$dist_tag"
           done
 
   # These packages follow repository visibility, unlike the public npm registry.
@@ -274,5 +274,5 @@ jobs:
               echo "@evumi/${name}@${version} is already on GitHub Packages"
               continue
             fi
-            npm publish "packages/evumi-${name}-${version}.tgz" --ignore-scripts --registry https://npm.pkg.github.com --tag "$dist_tag"
+            npm publish "./packages/evumi-${name}-${version}.tgz" --ignore-scripts --registry https://npm.pkg.github.com --tag "$dist_tag"
           done

@@ -1,0 +1,127 @@
+# Recover a failed registry publication without moving a tag or rebuilding tested packages.
+name: Publish existing SDK artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose SDK packages should be published
+        required: true
+        type: string
+      source_run_id:
+        description: Release workflow run containing the successful SDK artifact
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: sdk-recovery-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify the source tag and successful SDK checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -eu
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID" > source-run.json
+          tag_sha=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+          jq -e --arg tag "$TAG" --arg sha "$tag_sha" \
+            '.event == "push" and .path == ".github/workflows/release.yml" and .head_branch == $tag and .head_sha == $sha' source-run.json
+          gh api --paginate "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "sdk" and .conclusion == "success") | .id' > sdk-jobs.txt
+          test -s sdk-jobs.txt
+
+  publish:
+    needs: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        registry: [https://registry.npmjs.org, https://npm.pkg.github.com]
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          registry-url: ${{ matrix.registry }}
+          scope: "@evumi"
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: packages
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run_id }}
+      - name: Verify package names and versions
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, tarfile
+          version = os.environ['TAG'][1:]
+          expected = {f'evumi-{name}-{version}.tgz': f'@evumi/{name}' for name in ('berth-config', 'berth')}
+          actual = {p.name for p in pathlib.Path('packages').iterdir()}
+          if actual != set(expected):
+              raise SystemExit('Unexpected SDK artifact files')
+          for filename, name in expected.items():
+              with tarfile.open(pathlib.Path('packages') / filename) as archive:
+                  package = json.load(archive.extractfile('package/package.json'))
+              if package.get('name') != name or package.get('version') != version:
+                  raise SystemExit(f'Package identity mismatch: {filename}')
+              print(f'Verified {name}@{version}')
+          PY
+      - name: Publish the tested packages
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REGISTRY: ${{ matrix.registry }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          if [ "$REGISTRY" = https://registry.npmjs.org ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+          else
+            export NODE_AUTH_TOKEN="$GITHUB_TOKEN"
+          fi
+          test -n "$NODE_AUTH_TOKEN"
+          version="${TAG#v}"
+          dist_tag=latest
+          case "$version" in *-*) dist_tag=next ;; esac
+          for name in berth-config berth; do
+            if npm view "@evumi/${name}@${version}" version --registry "$REGISTRY" >/dev/null 2>&1; then
+              echo "@evumi/${name}@${version} is already published to $REGISTRY"
+              continue
+            fi
+            current=$(npm view "@evumi/$name" "dist-tags.$dist_tag" --json --registry "$REGISTRY")
+            CURRENT_VERSION="$current" TARGET_VERSION="$version" python3 - <<'PY'
+          import json, os, re
+          def precedence(version):
+              match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?', version)
+              if not match:
+                  raise SystemExit('Cannot compare registry version')
+              prerelease = match[4]
+              identifiers = tuple((0, int(p)) if p.isdigit() else (1, p) for p in prerelease.split('.')) if prerelease else ()
+              return tuple(int(match[i]) for i in (1, 2, 3)), prerelease is None, identifiers
+          raw = os.environ['CURRENT_VERSION'].strip()
+          current = json.loads(raw) if raw else None
+          target = os.environ['TARGET_VERSION']
+          if current is not None and precedence(current) > precedence(target):
+              raise SystemExit(f'Refusing to move the registry tag backward: {current} -> {target}')
+          PY
+            npm publish "./packages/evumi-${name}-${version}.tgz" --ignore-scripts --registry "$REGISTRY" --access public --tag "$dist_tag"
+          done

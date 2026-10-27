@@ -195,6 +195,8 @@ Environment="BERTH_BUILDKIT_GHCR_MIRRORS=https://<trusted-ghcr-mirror>"
 
 并行执行缩短等待时间，不会直接减少计费分钟；复用前端 / SDK 产物和合并 Go 校验编译才减少重复工作。race 测试仍实际执行（`-count=1`），不使用缓存测试结果替代验证。保留 setup-go 缓存，但 GitHub 的 tag 缓存互相隔离，不能假定下个版本能复用上个版本的缓存。中间产物保留 7 天，这段时间内可以只重跑失败的发布任务，复用已通过验证的产物；具体耗时以 Actions 记录为准。
 
+如果发布脚本本身需要修复，旧 tag 的重跑仍会使用旧脚本。修复 main 后可在 Actions 手动执行「Publish existing SDK artifacts」，填写原标签和 Release run ID。它会确认原 run 对应该标签、SDK 校验成功且包名/版本匹配，再复用原 tarball 补发两处 registry；不会移动标签或重新构建。若 registry 的 latest / next 已是更新版本，会拒绝回退该标签。
+
 仓库需要配置的 Secret：
 
 签名私钥（minisign）由维护者保存在 Bitwarden，仓库 Secret `MINISIGN_SECRET_KEY` 里是同一把；代码里只有公钥（`internal/panel/updates/verify.go`）。
