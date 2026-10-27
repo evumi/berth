@@ -1688,6 +1688,14 @@ export const en: Messages = {
   "notDatabase": "This service is not a database."
 },
   platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App"},
+  certificateRecords: {
+    title: 'Certificate records', description: 'Review certificates and requests for access domains, previews, services and object storage. DNS providers and issuance permissions remain separate for the platform and each project.',
+    search: 'Search', searchHint: 'Domain, project, provider or issuer', scope: 'Ownership', allScopes: 'All ownership', platform: 'Platform', projects: 'Projects', unknownProject: 'Unassigned project', organization: 'Organization',
+    usage: 'Usage', allUsages: 'All usages', unbound: 'Unbound', usages: { platform: 'Access domain', preview: 'Preview', service: 'Service', storage: 'Object storage' },
+    status: 'Status', allStatuses: 'All statuses', issuer: 'Issuer', issuedAt: 'Issued', updatedAt: 'Last updated', domains: 'Associated domains', details: 'Record details',
+    refresh: 'Refresh', auto: 'Active requests refresh every 3 seconds; other records every 30 seconds. Failed renewals show their next retry.', count: (shown: number, total: number) => `Showing ${shown} of ${total} records`,
+    empty: 'No certificate records yet.', noMatches: 'No certificates match these filters.',
+  },
   projectHTTPS: {
   "platformTitle": "Platform Preview HTTPS",
   "platformDescription": "Berth manages DNS credentials and certificates for generated domains independently of project custom domains.",
@@ -1697,7 +1705,10 @@ export const en: Messages = {
   "noDefault": "Automatic DNS-01 disabled (keep existing issuance)",
 
   "title": "HTTPS certificates",
-  "description": "Manage DNS credentials and certificates for this project’s custom domains. Berth-generated preview domains are managed centrally in platform settings.",
+  "description": "Configure DNS providers and request certificates for this project’s custom domains. Berth-generated preview domains are managed in platform settings.",
+  "recordsNotice": "Certificate records are listed under Platform → Certificates. This project’s DNS providers and certificate requests are still managed here.",
+  "recordsLink": "View certificate records",
+  "recordsAdmin": "Unified records are available to platform administrators. Each domain page still shows its own certificate status and details.",
   "providers": "DNS Providers",
   "addProvider": "Add provider",
   "name": "Name",
@@ -1719,6 +1730,9 @@ export const en: Messages = {
   "auto": "Status updates automatically. Certificates renew before expiry; failed attempts retry with backoff.",
   "attempts": "Attempts",
   "retry": "Retry",
+  "retryFailed": "Retry a failed request",
+  "retryHint": "Only failed requests in this scope are listed. Retry after correcting DNS or provider settings.",
+  "retryQueued": "Certificate request queued again",
   "retryAt": "Next retry",
   "expires": "Expires",
   "renew": "Renewal planned",

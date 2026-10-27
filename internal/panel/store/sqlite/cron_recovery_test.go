@@ -80,8 +80,10 @@ func TestCronRecoveryMigrationPreservesExistingRunsAndLogs(t *testing.T) {
 	must(t, err)
 	sort.Strings(names)
 	for _, name := range names {
-		if name >= "migrations/0031_" {
-			break
+		// Keep unrelated tables current for buildGraph while leaving only the
+		// migration under test unapplied.
+		if name == "migrations/0031_cron_recovery.sql" {
+			continue
 		}
 		body, err := migrationFS.ReadFile(name)
 		must(t, err)

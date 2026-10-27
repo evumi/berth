@@ -10,6 +10,7 @@ import { toastError } from './shell'
 import { CopyButton, ErrorState, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
 import { StorageConnections, StorageReplicas, StorageSettings } from './storage-settings'
+import { StorageEndpointDomains } from './storage-domains'
 import { Badge } from './ui/badge'
 import { Button, Spinner } from './ui/button'
 import { Card, CardBody, CardHeader } from './ui/card'
@@ -46,6 +47,7 @@ export function StorageManager({ ctx, canWrite }: StorageProps) {
   const [tab, setTab] = React.useState<'files' | 'connect' | 'settings' | 'replicas'>('files')
   const [creating, setCreating] = React.useState(false)
   const [disabling, setDisabling] = React.useState(false)
+  const [showDomains, setShowDomains] = React.useState(false)
   const disable = useMutation({ mutationFn: () => storageApi.setup(ctx, { enabled: false }), onSuccess: () => { setDisabling(false); refresh() }, onError: (e) => toastError(t, e) })
   if (data.isError) return <ErrorState error={data.error} onRetry={() => data.refetch()} />
   if (!data.data) return <Skeleton className="h-80 w-full rounded-xl" />
@@ -58,9 +60,11 @@ export function StorageManager({ ctx, canWrite }: StorageProps) {
         actions={<div className="flex gap-2"><Button size="icon-sm" variant="ghost" aria-label={t.storage.refresh} onClick={() => refresh()}><RefreshCw /></Button>{canWrite && view.enabled && <Button size="sm" variant="outline" onClick={() => setDisabling(true)}>{t.storage.disable}</Button>}</div>} />
       <CardBody className="flex min-w-0 flex-col gap-3">
         {view.endpoint && <div className="flex min-w-0 items-center gap-2"><div className="min-w-0 flex-1"><p className="font-desc text-xs text-description">{t.storage.endpoint}</p><code className="block break-all text-sm text-title">{view.endpoint}</code></div><CopyButton value={view.endpoint} /></div>}
+        {view.enabled && view.service_id && <Button size="sm" variant="outline" className="self-start" aria-expanded={showDomains} aria-controls="storage-endpoint-domains" onClick={() => setShowDomains((v) => !v)}>{t.storage.manageEndpointDomains}</Button>}
         {!view.enabled || view.status === 'failed' ? <StorageSetupForm ctx={ctx} view={view} canWrite={canWrite} /> : view.status === 'provisioning' ? <Callout action={<Spinner />}>{t.storage.provisionHint}</Callout> : <p className="font-desc text-sm text-description">{t.storage.endpointHint}</p>}
       </CardBody>
     </Card>
+    {view.enabled && showDomains && <StorageEndpointDomains key={`${ctx.project}/${ctx.environment}`} ctx={ctx} canWrite={canWrite} />}
     {view.enabled && view.status === 'ready' && <>
       <div className="flex flex-wrap items-end gap-3">
         <Field label={t.storage.bucket} htmlFor="storage-bucket" className="min-w-0 flex-1 sm:max-w-sm"><NativeSelect id="storage-bucket" value={bucket?.id ?? ''} onChange={(e) => setBucketID(e.target.value)}><option value="" disabled>{t.storage.choose}</option>{view.buckets.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}</NativeSelect></Field>

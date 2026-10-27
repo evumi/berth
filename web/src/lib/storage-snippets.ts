@@ -21,7 +21,20 @@ console.log(await result.Body.transformToString())`
 
 export const STORAGE_SNIPPETS = [
   { id: 'javascript', label: 'JavaScript', lang: 'javascript', install: 'npm install @aws-sdk/client-s3', code: jsReadWrite },
-  { id: 'bun', label: 'Bun', lang: 'javascript', install: 'bun add @aws-sdk/client-s3', code: jsReadWrite.replaceAll('process.env.', 'Bun.env.') },
+  { id: 'bun', label: 'Bun', lang: 'javascript', install: '', code: `import { S3Client } from 'bun'
+
+const s3 = new S3Client({
+  endpoint: Bun.env.BERTH_S3_ENDPOINT,
+  region: Bun.env.BERTH_S3_REGION,
+  bucket: Bun.env.BERTH_S3_BUCKET,
+  accessKeyId: Bun.env.BERTH_S3_ACCESS_KEY_ID,
+  secretAccessKey: Bun.env.BERTH_S3_SECRET_ACCESS_KEY,
+  virtualHostedStyle: false,
+})
+
+const file = s3.file('hello.txt')
+await file.write('Hello from Berth', { type: 'text/plain' })
+console.log(await file.text())` },
   { id: 'python', label: 'Python', lang: 'python', install: 'pip install boto3', code: `import os
 import boto3
 from botocore.config import Config

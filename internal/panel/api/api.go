@@ -250,6 +250,7 @@ func (s *server) routes() http.Handler {
 			r.Route("/platform/https", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getProjectHTTPS)
+				r.Get("/records", s.getPlatformCertificateRecords)
 				r.Put("/providers", s.putDNSProvider)
 				r.Put("/default-provider", s.setPlatformDNSProvider)
 				r.Post("/providers/{provider}/test", s.testDNSProvider)

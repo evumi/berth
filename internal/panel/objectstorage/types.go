@@ -153,6 +153,7 @@ type View struct {
 	NodeID              string        `json:"node_id,omitempty"`
 	Ownership           string        `json:"ownership,omitempty"`
 	DefaultDomain       string        `json:"default_domain,omitempty"`
+	PrimaryDomain       string        `json:"primary_domain,omitempty"`
 	Candidates          []Candidate   `json:"candidates"`
 	Enabled             bool          `json:"enabled"`
 	Mode                string        `json:"mode,omitempty"`
@@ -225,6 +226,8 @@ type replicaRecord struct {
 }
 type document struct {
 	DefaultDomain       string          `json:"default_domain,omitempty"`
+	PrimaryDomain       string          `json:"primary_domain,omitempty"`
+	PrimaryExplicit     bool            `json:"primary_explicit,omitempty"`
 	Version             int             `json:"version"`
 	Enabled             bool            `json:"enabled"`
 	Mode                string          `json:"mode"`

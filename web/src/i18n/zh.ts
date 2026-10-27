@@ -1674,6 +1674,14 @@ export const zh = {
   "notDatabase": "此服务不是数据库。"
 },
   platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App"},
+  certificateRecords: {
+    title: '证书记录', description: '统一查看访问域名、Preview、服务和对象存储的证书及申请状态。DNS Provider 和申请权限仍按平台与项目隔离。',
+    search: '搜索', searchHint: '域名、项目、Provider 或签发者', scope: '归属', allScopes: '全部归属', platform: '平台', projects: '项目', unknownProject: '未关联项目', organization: '团队',
+    usage: '用途', allUsages: '全部用途', unbound: '未绑定', usages: { platform: '访问域名', preview: 'Preview', service: '服务', storage: '对象存储' },
+    status: '状态', allStatuses: '全部状态', issuer: '签发者', issuedAt: '签发时间', updatedAt: '最后更新', domains: '关联域名', details: '记录详情',
+    refresh: '刷新', auto: '申请中每 3 秒刷新，其他记录每 30 秒刷新；续期失败会显示重试时间。', count: (shown: number, total: number) => `显示 ${shown} / ${total} 条记录`,
+    empty: '暂无证书记录。', noMatches: '没有符合筛选条件的证书。',
+  },
   projectHTTPS: {
   "platformTitle": "平台 Preview HTTPS",
   "platformDescription": "由 Berth 平台管理自动生成域名的 DNS 凭据和证书，与业务项目的自定义域名配置独立。",
@@ -1683,7 +1691,10 @@ export const zh = {
   "noDefault": "未启用自动 DNS-01（保留现有签发方式）",
 
   "title": "HTTPS 证书",
-  "description": "管理本项目自定义域名的 DNS 凭据和证书。Berth 生成的 preview 域名由平台统一管理，无需在这里配置。",
+  "description": "配置本项目自定义域名的 DNS Provider 并申请证书。Berth 生成的 Preview 域名由平台管理，无需在这里配置。",
+  "recordsNotice": "证书记录统一在「平台 → 证书」查看。本项目的 DNS Provider 和证书申请仍在这里管理。",
+  "recordsLink": "查看证书记录",
+  "recordsAdmin": "统一记录仅对平台管理员开放；各域名页面仍可查看自己的证书状态与详情。",
   "providers": "DNS Provider",
   "addProvider": "添加 Provider",
   "name": "名称",
@@ -1705,6 +1716,9 @@ export const zh = {
   "auto": "状态自动更新；证书到期前自动续期，失败后按退避时间自动重试。",
   "attempts": "申请次数",
   "retry": "重试",
+  "retryFailed": "重试失败申请",
+  "retryHint": "仅列出当前范围内失败的申请。修正 DNS 或 Provider 后可立即重新排队。",
+  "retryQueued": "失败申请已重新加入队列",
   "retryAt": "下次重试",
   "expires": "到期时间",
   "renew": "计划续期",

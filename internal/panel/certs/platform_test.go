@@ -89,3 +89,29 @@ func TestPlatformPreviewCertificatesAreSeparate(t *testing.T) {
 		t.Fatal("tenant certificate selected for platform domain")
 	}
 }
+
+func TestPlatformAutoRequestsExcludeCustomStorageEndpoints(t *testing.T) {
+	ctx := context.Background()
+	m, _, st, _, _ := newTestManager(t, true, 0)
+	provider, err := m.SaveDNSProvider(ctx, "", "", "", "Platform", DNSCredentials{Kind: "cloudflare", Token: "fixture-platform-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.SetPlatformDNSProvider(ctx, provider); err != nil {
+		t.Fatal(err)
+	}
+	domains := []core.Domain{
+		{Hostname: "s3-shop-production.acme.apps.example.com", StorageEndpoint: true},
+		{Hostname: "s3.customer.apps.example.com", StorageEndpoint: true, StorageCustom: true},
+	}
+	if err = m.ensurePlatformRequests(ctx, domains); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := st.System().PlatformHTTPS(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Requests) != 1 || cfg.Requests[0].Name != "*.acme.apps.example.com" {
+		t.Fatalf("custom endpoint created a platform DNS order: %+v", cfg.Requests)
+	}
+}

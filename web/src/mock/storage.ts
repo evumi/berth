@@ -1,5 +1,5 @@
 import type { Domain } from '@/lib/types'
-import type { StorageObject, StorageView } from '@/lib/storage'
+import type { StorageDomain, StorageObject, StorageView } from '@/lib/storage'
 import * as F from './fixtures'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
@@ -13,6 +13,8 @@ type Hooks = {
 const views = new Map<string, StorageView>()
 const objects = new Map<string, StorageObject[]>()
 const domains = new Map<string, Domain[]>()
+const endpointDomains = new Map<string, StorageDomain[]>()
+const defaultEndpoint = 's3.harbor.preview.example.com'
 let seq = 0
 const now = () => new Date().toISOString()
 const rid = (prefix: string) => `${prefix}_storage_${++seq}`
@@ -26,7 +28,7 @@ export function storageMockView(project: string, environment = 'env_shop_prod', 
       enabled: active, status: active ? state === 'failed' ? 'failed' : state === 'provisioning' ? 'provisioning' : 'ready' : 'none',
       error: state === 'failed' ? 'The storage node is offline.' : '',
       ownership: 'managed', service_id: active ? 'svc_storage' : '', node_id: active ? 'node_tokyo1' : '',
-      endpoint: active ? 'https://s3-shop.example.com' : '', region: 'us-east-1', default_domain: active ? 's3-shop.example.com' : '',
+      endpoint: active ? `https://${defaultEndpoint}` : '', region: 'us-east-1', default_domain: active ? defaultEndpoint : '', primary_domain: active ? defaultEndpoint : '',
       replica_nodes: [{ id: 'node_tokyo2', name: 'tokyo-2' }, { id: 'node_home', name: 'home-nas' }],
       candidates: [{ service_id: 'svc_vaults3', name: 'vaults3-existing' }],
       buckets: active && environment === 'env_shop_prod' ? [{ id, name: 'uploads', environment_id: environment, public: false, cors: [], created_at: now() }] : [],
@@ -62,7 +64,7 @@ export function installStorageMock({ on, json, err, role, flag }: Hooks) {
   register('GET', '', (v) => json(200, v))
   register('PUT', '', (v, m, b) => {
     if (b.mode === 'attached' && (!b.service_id || !b.access_key || !b.secret_key)) return err(422, 'invalid', 'Administrator credentials are required')
-    for (const [key, item] of views) if (key.startsWith(`${m[2]}/`)) Object.assign(item, { enabled: !!b.enabled, status: b.enabled ? 'ready' : 'disabled', ownership: b.mode || item.ownership, service_id: b.service_id || item.service_id || 'svc_storage', node_id: 'node_tokyo1', endpoint: 'https://s3-shop.example.com', default_domain: 's3-shop.example.com', error: '' })
+    for (const [key, item] of views) if (key.startsWith(`${m[2]}/`)) Object.assign(item, { enabled: !!b.enabled, status: b.enabled ? 'ready' : 'disabled', ownership: b.mode || item.ownership, service_id: b.service_id || item.service_id || 'svc_storage', node_id: 'node_tokyo1', endpoint: `https://${defaultEndpoint}`, default_domain: defaultEndpoint, primary_domain: defaultEndpoint, error: '' })
     return json(200, v)
   })
   register('POST', '/buckets', (v, _m, b, url) => {
@@ -90,12 +92,42 @@ export function installStorageMock({ on, json, err, role, flag }: Hooks) {
     return json(201, binding)
   })
   register('DELETE', '/bindings/:binding', (v, m) => { v.bindings = v.bindings.filter((x) => x.id !== m[3]); return json(204) })
-  register('GET', '/domains', (v, m) => json(200, { items: [{ id: 'default-s3-domain', org_id: m[1], service_id: v.service_id, environment_id: 'env_shop_prod', hostname: 's3-shop.example.com', cert_status: 'issued', generated: false, storage_endpoint: true, created_at: now() }, ...v.buckets.flatMap((b) => domains.get(b.id) || [])], next: '' }))
+  const endpointKey = (m: RegExpMatchArray, url: URL) => `${m[1]}/${m[2]}/${url.searchParams.get('environment')}`
+  const defaultDomain = (v: StorageView, m: RegExpMatchArray): StorageDomain => ({ id: 'default-s3-domain', org_id: m[1]!, service_id: v.service_id!, environment_id: 'env_shop_prod', hostname: defaultEndpoint, cert_status: 'issued', generated: false, storage_endpoint: true, is_default: true, is_primary: v.primary_domain === defaultEndpoint, created_at: now() })
+  register('GET', '/domains', (v, m, _b, url) => json(200, { items: [defaultDomain(v, m), ...(endpointDomains.get(endpointKey(m, url)) || []).map((d) => ({ ...d, is_primary: v.primary_domain === d.hostname })), ...v.buckets.flatMap((b) => domains.get(b.id) || [])], next: '' }))
   register('POST', '/domains', (v, m, b, url) => {
+    if (b.kind === 'endpoint') {
+      if (!b.hostname || b.hostname.endsWith('.preview.example.com')) return err(422, 'invalid', 'Use your own hostname outside the platform domain')
+      if ([...endpointDomains.values()].flat().some((d) => d.hostname === b.hostname)) return err(409, 'conflict', 'Hostname already in use')
+      const domain: StorageDomain = { id: rid('domain'), hostname: b.hostname, org_id: m[1]!, service_id: v.service_id!, environment_id: url.searchParams.get('environment') || 'env_shop_prod', generated: false, storage_endpoint: true, storage_custom: true, is_default: false, is_primary: false, cert_status: 'pending', created_at: now() }
+      const key = endpointKey(m, url)
+      endpointDomains.set(key, [...(endpointDomains.get(key) || []), domain])
+      setTimeout(() => { domain.cert_status = 'issued' }, 1_000)
+      return json(201, domain)
+    }
     const domain: Domain = { id: rid('domain'), hostname: b.hostname, storage_bucket: v.buckets.find((x) => x.id === b.bucket)?.name, org_id: m[1]!, service_id: v.service_id!, environment_id: url.searchParams.get('environment') || 'env_shop_prod', generated: false, cert_status: 'issued', created_at: now() }
     domains.set(b.bucket, [...(domains.get(b.bucket) || []), domain]); return json(201, domain)
   })
-  register('DELETE', '/domains/:domain', (v, m) => { for (const b of v.buckets) domains.set(b.id, (domains.get(b.id) || []).filter((d) => d.id !== m[3])); return json(204) })
+  register('PUT', '/endpoint', (v, m, b, url) => {
+    const domain = [defaultDomain(v, m), ...(endpointDomains.get(endpointKey(m, url)) || [])].find((d) => d.id === b.domain_id)
+    if (!domain) return err(404, 'not_found', 'Domain not found')
+    if (domain.cert_status !== 'issued') return err(422, 'invalid', 'Wait for the certificate')
+    v.primary_domain = domain.hostname; v.endpoint = `https://${domain.hostname}`
+    return json(200, v)
+  })
+  register('POST', '/domains/:domain/dns-check', (v, m, _b, url) => {
+    const domain = [defaultDomain(v, m), ...(endpointDomains.get(endpointKey(m, url)) || [])].find((d) => d.id === m[3])
+    if (!domain) return err(404, 'not_found', 'Domain not found')
+    return json(200, { domain: domain.hostname, status: 'ok', resolved: ['203.0.113.10'], expected: [{ ip: '203.0.113.10', node: 'tokyo-1' }], message: 'DNS points to the ingress.' })
+  })
+  register('DELETE', '/domains/:domain', (v, m, _b, url) => {
+    const key = endpointKey(m, url)
+    const endpoint = (endpointDomains.get(key) || []).find((d) => d.id === m[3])
+    if (m[3] === 'default-s3-domain' || endpoint?.hostname === v.primary_domain) return err(422, 'invalid', 'Cannot remove the default or primary endpoint')
+    endpointDomains.set(key, (endpointDomains.get(key) || []).filter((d) => d.id !== m[3]))
+    for (const b of v.buckets) domains.set(b.id, (domains.get(b.id) || []).filter((d) => d.id !== m[3]))
+    return json(204)
+  })
   register('POST', '/replicas', (v, _m, b) => {
     if (b.mode === 'node' && (!b.node_id || b.node_id === v.node_id)) return err(422, 'invalid', 'Choose another online worker')
     const { access_key: _access, secret_key: _secret, ...settings } = b

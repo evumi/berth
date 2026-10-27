@@ -1,19 +1,22 @@
 import * as React from 'react'
+import { Link } from '@tanstack/react-router'
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { ShieldCheck } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import { useT } from '@/i18n'
-import { toastError } from '@/components/shell'
+import { errorText, useT } from '@/i18n'
+import { toastError, useMe } from '@/components/shell'
+import { CertificateRecords } from '@/components/certificate-records'
 import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { Field, Input, NativeSelect, Textarea } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
-import type { DNSProvider } from '@/lib/types'
+import type { DNSProvider, ProjectHTTPS } from '@/lib/types'
 
 export function HTTPSSettings({org,project,canWrite,section='all'}:{org:string;project:string;canWrite:boolean;section?:'all'|'preview'|'providers'|'certificates'}){
   const t=useT(), h=t.projectHTTPS, qc=useQueryClient()
+  const platformAdmin = useMe().platform_admin
   const platform = !org && !project
   const show = (part: 'preview'|'providers'|'certificates') => section === 'all' || section === part
   const {data}=useSuspenseQuery(q.projectHTTPS(org,project))
@@ -21,12 +24,11 @@ export function HTTPSSettings({org,project,canWrite,section='all'}:{org:string;p
   const [provider,setProvider]=React.useState(''),[names,setNames]=React.useState('')
   const refresh=()=>qc.invalidateQueries({queryKey:qk.projectHTTPS(org,project)})
   const test=useMutation({mutationFn:(id:string)=>api.testDNSProvider(org,project,id),onSuccess:()=>toast(h.testOK),onError:(e)=>toastError(t,e)})
-  const submit=useMutation({mutationFn:()=>api.requestCertificates(org,project,provider,names.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)),onSuccess:()=>{setNames('');void refresh();toast(h.requested)},onError:(e)=>toastError(t,e)})
-  const retry=useMutation({mutationFn:(id:string)=>api.retryProjectCertificate(org,project,id),onSuccess:()=>{void refresh()},onError:(e)=>toastError(t,e)})
+  const submit=useMutation({mutationFn:()=>api.requestCertificates(org,project,provider,names.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)),onSuccess:()=>{setNames('');void refresh();void qc.invalidateQueries({queryKey:qk.certificateRecords});toast(h.requested)},onError:(e)=>toastError(t,e)})
   const setDefault=useMutation({mutationFn:(id:string)=>api.setPlatformDNSProvider(id),onSuccess:()=>{void refresh()},onError:(e)=>toastError(t,e)})
-  const date=(s?:string)=>s&&!s.startsWith('0001')?new Date(s).toLocaleString():'—'
   return <>
-    <p className="text-base text-description">{(platform?h.platformDescription:h.description)}</p>
+    {!(platform&&section==='certificates')&&<p className="text-base text-description">{(platform?h.platformDescription:h.description)}</p>}
+    {platform&&show('certificates')&&<CertificateRecords/>}
     {platform&&show('preview')&&<Card><CardHeader className={SEC_HEAD} title={h.platformTitle}/><CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
       <p className="text-sm text-description">{h.platformHint}</p>
       <p className="break-all text-sm">{h.baseDomain}: {data.base_domain||'—'}</p>
@@ -49,19 +51,34 @@ export function HTTPSSettings({org,project,canWrite,section='all'}:{org:string;p
         <p className="text-sm text-description">{h.deadline}</p>
         <Button type="submit" variant="primary" className="self-start" disabled={!provider||!names.trim()} loading={submit.isPending}>{h.submit}</Button>
       </form>
+      <FailedCertificateRetry key={`${org}/${project}`} org={org} project={project} data={data}/>
     </CardBody></Card>}
-    {show('certificates')&&<Card><CardHeader className={SEC_HEAD} title={h.list}/><CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
-      <p className="text-sm text-description">{h.auto}</p>
-      {data.certificates.length===0&&<p className="text-description">{h.empty}</p>}
-      {data.certificates.map(c=><div key={c.id} className="flex flex-col gap-2 border-b border-border-light pb-4 last:border-b-0">
-        <div className="flex flex-wrap items-center justify-between gap-2"><span className="break-all font-medium">{c.name}</span><span role="status" className={c.status==='failed'?'text-danger-fg':'text-description'}>{t.certStatus[c.status]}</span></div>
-        <p className="text-sm text-description">{data.providers.find(p=>p.id===c.provider_id)?.name} · {h.attempts}: {c.attempts}</p>
-        {c.error&&<Callout>{c.error}</Callout>}
-        {c.not_after&&<p className="text-sm text-description">{h.expires}: {date(c.not_after)} · {h.renew}: {date(c.renew_after)}</p>}
-        {c.status==='failed'&&<><p className="text-sm text-description">{h.retryAt}: {date(c.retry_at)}</p>{c.not_after&&new Date(c.not_after)>new Date()&&<p className="text-sm">{h.valid}</p>}{canWrite&&<Button size="sm" className="self-start" loading={retry.isPending&&retry.variables===c.id} disabled={retry.isPending} onClick={()=>retry.mutate(c.id)}>{h.retry}</Button>}</>}
-      </div>)}
-    </CardBody></Card>}
+    {!platform&&show('certificates')&&<Callout><p>{h.recordsNotice}</p>{platformAdmin?<Link to="/o/$org/settings/platform" params={{org}} search={{section:'certificates'}} className="mt-2 inline-block rounded-xs text-link underline underline-offset-4">{h.recordsLink}</Link>:<p className="mt-1 text-xs text-description">{h.recordsAdmin}</p>}</Callout>}
   </>
+}
+function FailedCertificateRetry({org,project,data}:{org:string;project:string;data:ProjectHTTPS}){
+  const t=useT(),h=t.projectHTTPS,qc=useQueryClient()
+  const [selectedID,setSelectedID]=React.useState(''),[retriedID,setRetriedID]=React.useState('')
+  const failed=data.certificates.filter(c=>c.status==='failed')
+  const selected=failed.find(c=>c.id===selectedID)??failed[0]
+  const retried=data.certificates.find(c=>c.id===retriedID)
+  const retry=useMutation({
+    mutationFn:(id:string)=>api.retryProjectCertificate(org,project,id),
+    onSuccess:(updated,id)=>{qc.setQueryData(qk.projectHTTPS(org,project),updated);setRetriedID(id);setSelectedID('');void qc.invalidateQueries({queryKey:qk.projectHTTPS(org,project),exact:true});void qc.invalidateQueries({queryKey:qk.certificateRecords});toast(h.retryQueued)},
+  })
+  if(!failed.length&&!retried)return null
+  return <div className="mt-5 flex min-w-0 flex-col gap-3 border-t border-border-light pt-4" data-testid="certificate-retry">
+    {selected&&<form className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-end" onSubmit={e=>{e.preventDefault();if(!retry.isPending)retry.mutate(selected.id)}}>
+      <Field htmlFor="https-retry-request" label={h.retryFailed} className="min-w-0 flex-1">
+        <NativeSelect id="https-retry-request" aria-describedby="https-retry-hint" value={selected.id} disabled={retry.isPending} onChange={e=>{setSelectedID(e.target.value);retry.reset()}}>{failed.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</NativeSelect>
+      </Field>
+      <Button type="submit" className="self-start sm:self-end" loading={retry.isPending}>{h.retry}</Button>
+    </form>}
+    {selected&&<p id="https-retry-hint" className="text-xs text-description">{h.retryHint}</p>}
+    {selected?.error&&<p className="break-words text-xs text-danger-fg">{selected.error}</p>}
+    {retry.error&&<Callout tone="danger">{errorText(t,retry.error)}</Callout>}
+    {retried&&<p role="status" className="break-words text-sm text-description"><span className="font-mono">{retried.name}</span> · {t.certStatus[retried.status]}</p>}
+  </div>
 }
 function providerName(kind: DNSProvider['kind']) { return {cloudflare:'Cloudflare',alidns:'Aliyun DNS',tencentcloud:'Tencent Cloud DNSPod'}[kind] }
 function ProviderForm({org,project,provider,onClose,onSaved}:{org:string;project:string;provider:DNSProvider|null;onClose:()=>void;onSaved:()=>void}){

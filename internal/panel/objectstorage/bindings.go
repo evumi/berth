@@ -224,7 +224,10 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 		if err != nil {
 			return nil, err
 		}
-		host := d.DefaultDomain
+		host, err := m.endpointHost(ctx, os, d)
+		if err != nil {
+			return nil, err
+		}
 		if host == "" {
 			return nil, errors.New("storage endpoint is not configured")
 		}

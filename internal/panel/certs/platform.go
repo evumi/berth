@@ -97,7 +97,7 @@ func (m *Manager) ensurePlatformRequests(ctx context.Context, domains []core.Dom
 		seen[r.Name] = true
 	}
 	for _, d := range domains {
-		if (!d.Generated && !d.StorageEndpoint) || !withinDNSName(d.Hostname, m.cfg.BaseDomain) || d.Hostname == m.cfg.BaseDomain {
+		if !d.UsesPlatformCertificate() || !withinDNSName(d.Hostname, m.cfg.BaseDomain) || d.Hostname == m.cfg.BaseDomain {
 			continue
 		}
 		i := strings.IndexByte(d.Hostname, '.')

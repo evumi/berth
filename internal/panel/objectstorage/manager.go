@@ -128,12 +128,12 @@ func (m *Manager) hostname(ctx context.Context, os store.OrgStore, p *core.Proje
 		return strings.Trim(s, "-")
 	}
 	if m.BaseDomain != "" {
-		return trim("s3-"+p.Slug+"-"+e.Name) + "." + trim(o.Slug) + "." + strings.ToLower(m.BaseDomain)
+		return "s3." + trim(o.Slug) + "." + strings.ToLower(m.BaseDomain)
 	}
 	if m.PublicIP == "" {
 		return ""
 	}
-	return trim("s3-"+p.Slug+"-"+e.Name+"-"+o.Slug) + "." + m.PublicIP + ".sslip.io"
+	return trim("s3-"+o.Slug) + "." + m.PublicIP + ".sslip.io"
 }
 func (m *Manager) view(ctx context.Context, os store.OrgStore, p *core.Project, e *core.Environment, d *document) (*View, error) {
 	v := &View{Enabled: d.Enabled, Ownership: d.Mode, Mode: d.Mode, Status: d.Status, Error: d.Error, ServiceID: d.ServiceID, SourceEnvironmentID: d.SourceEnvironmentID, Region: Region, ForcePathStyle: true, Buckets: []Bucket{}, Bindings: []Binding{}, Replicas: []Replica{}, Candidates: []Candidate{}}
@@ -153,8 +153,13 @@ func (m *Manager) view(ctx context.Context, os store.OrgStore, p *core.Project, 
 			}
 		}
 	}
-	if v.DefaultDomain != "" {
-		v.Endpoint = "https://" + v.DefaultDomain
+	primary, err := m.endpointHost(ctx, os, d)
+	if err != nil {
+		return nil, err
+	}
+	v.PrimaryDomain = primary
+	if v.PrimaryDomain != "" {
+		v.Endpoint = "https://" + v.PrimaryDomain
 	}
 	v.ReplicaNodes = []ReplicaNode{}
 	nodes, err := m.Store.System().ListNodes(ctx)
@@ -367,6 +372,13 @@ func (m *Manager) ensureDomain(ctx context.Context, org string, os store.OrgStor
 	hostname, err := m.EnsureDomain(ctx, org, s, source)
 	if err != nil {
 		return err
+	}
+	// Keep existing clients on the previous address until the new certificate is deployed.
+	if d.PrimaryDomain == "" {
+		d.PrimaryDomain = d.DefaultDomain
+		if d.PrimaryDomain == "" {
+			d.PrimaryDomain = hostname
+		}
 	}
 	d.DefaultDomain = hostname
 	return m.save(ctx, os, p.ID, d)

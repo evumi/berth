@@ -231,7 +231,7 @@ func (m *Manager) plans(domains []core.Domain) []plan {
 		}
 	}
 	for i := range domains {
-		add(domains[i].Hostname, domains[i].Generated || domains[i].StorageEndpoint, &domains[i])
+		add(domains[i].Hostname, domains[i].UsesPlatformCertificate(), &domains[i])
 	}
 	for _, h := range m.extraHosts() {
 		add(h, false, nil)

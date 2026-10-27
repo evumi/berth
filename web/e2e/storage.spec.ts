@@ -143,10 +143,96 @@ test('viewers see metadata without file contents or mutation controls', async ({
   await expect(page.getByText(S.readonly)).toBeVisible()
   await expect(page.getByRole('button', { name: S.upload })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /下载 hello/ })).toHaveCount(0)
+  await page.getByRole('button', { name: S.manageEndpointDomains, exact: true }).click()
+  const domains = page.getByTestId('storage-endpoint-domains')
+  await expect(domains.getByText('s3.harbor.preview.example.com', { exact: true })).toBeVisible()
+  await expect(domains.getByRole('button', { name: S.addDomain })).toHaveCount(0)
+  await expect(domains.getByRole('button', { name: zh.panelDomain.checkDns })).toHaveCount(0)
+  await expect(domains.getByRole('button', { name: S.useEndpoint })).toHaveCount(0)
   await page.getByRole('radio', { name: S.tabs.settings, exact: true }).click()
   await expect(page.getByRole('switch', { name: S.public })).toBeDisabled()
   await expect(page.getByRole('button', { name: zh.common.save, exact: true })).toHaveCount(0)
 })
+
+for (const scenario of [
+  { lang: 'zh', theme: 'light', width: 1440 },
+  { lang: 'en', theme: 'dark', width: 1440 },
+  { lang: 'zh', theme: 'dark', width: 390 },
+  { lang: 'en', theme: 'light', width: 390 },
+] as const) {
+  test(`S3 endpoint domains ${scenario.lang} ${scenario.theme} ${scenario.width}: certificate polling, DNS, primary selection and safe removal`, async ({ page }, testInfo) => {
+    const { lang, theme, width } = scenario
+    const t = lang === 'zh' ? zh : en
+    const copy = t.storage
+    const hostname = 's3-files-production.custom-application.example.com'
+    const defaultHost = 's3.harbor.preview.example.com'
+    await page.setViewportSize({ width, height: 1000 })
+    await page.addInitScript(({ lang, theme }) => { localStorage.setItem('berth_lang', lang); localStorage.setItem('berth_theme', theme) }, { lang, theme })
+    await page.goto(PAGE)
+    const toggle = page.getByRole('button', { name: copy.manageEndpointDomains, exact: true })
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await toggle.click()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    const domains = page.getByTestId('storage-endpoint-domains')
+    const defaultRow = domains.getByRole('listitem').filter({ has: page.getByText(defaultHost, { exact: true }) })
+    await expect(defaultRow.getByText(copy.primaryEndpoint, { exact: true })).toBeVisible()
+    await expect(defaultRow.getByRole('button', { name: `${t.common.delete} ${defaultHost}`, exact: true })).toHaveCount(0)
+    await expect(domains.getByRole('link', { name: t.projectHTTPS.title, exact: true })).toHaveAttribute('href', '/o/org_harbor/projects/prj_shop/settings/https')
+
+    await domains.getByLabel(copy.domain, { exact: true }).fill('not a hostname')
+    await expect(domains.getByRole('button', { name: copy.addDomain, exact: true })).toBeDisabled()
+    await domains.getByLabel(copy.domain, { exact: true }).fill(hostname.toUpperCase())
+    await domains.getByRole('button', { name: copy.addDomain, exact: true }).click()
+    expect((await lastRequest(page, 'POST', /\/storage\/domains$/)).body).toEqual({ hostname, kind: 'endpoint' })
+    const customRow = domains.getByRole('listitem').filter({ has: page.getByText(hostname, { exact: true }) })
+    await expect(customRow.getByText(t.certStatus.pending, { exact: true })).toBeVisible()
+    const select = customRow.getByRole('button', { name: copy.useEndpoint, exact: true })
+    await expect(select).toBeDisabled()
+    await customRow.getByRole('button', { name: t.panelDomain.checkDns, exact: true }).click()
+    const dns = await lastRequest(page, 'POST', /\/storage\/domains\/[^/]+\/dns-check$/)
+    const domainID = dns.path.split('/').at(-2)!
+    await expect(customRow.getByText('DNS points to the ingress.', { exact: true })).toBeVisible()
+    await expect(customRow.getByText('203.0.113.10', { exact: true })).toHaveCount(2)
+    // The mock issues the certificate asynchronously. No reload or manual refetch is used.
+    await expect(select).toBeEnabled({ timeout: 10_000 })
+    await expect(customRow.getByText(t.certStatus.issued, { exact: true })).toBeVisible()
+    await select.click()
+    expect((await lastRequest(page, 'PUT', /\/storage\/endpoint$/)).body).toEqual({ domain_id: domainID })
+    await expect(customRow.getByText(copy.primaryEndpoint, { exact: true })).toBeVisible()
+    await expect(customRow.getByRole('button', { name: `${t.common.delete} ${hostname}`, exact: true })).toHaveCount(0)
+    await expect(defaultRow.getByRole('button', { name: `${t.common.delete} ${defaultHost}`, exact: true })).toHaveCount(0)
+    await fit(page)
+    for (const button of await domains.getByRole('button').all()) {
+      const box = await button.boundingBox()
+      if (box) expect(box.x >= 0 && box.x + box.width <= width).toBe(true)
+    }
+    await domains.screenshot({ path: testInfo.outputPath('endpoint-domains.png') })
+
+    await page.getByRole('radio', { name: copy.tabs.connect, exact: true }).click()
+    await expect(page.getByTestId('storage-connections').getByText(`https://${hostname}`, { exact: true })).toBeVisible()
+    await page.getByRole('radio', { name: 'Bun', exact: true }).click()
+    await expect(page.getByTestId('storage-snippet')).toContainText("import { S3Client } from 'bun'")
+    await expect(page.getByTestId('storage-snippet')).toContainText('virtualHostedStyle: false')
+    await expect(page.getByText(/(?:npm install|bun add) @aws-sdk/)).toHaveCount(0)
+
+    await defaultRow.getByRole('button', { name: copy.useEndpoint, exact: true }).click()
+    await expect(defaultRow.getByText(copy.primaryEndpoint, { exact: true })).toBeVisible()
+    const remove = customRow.getByRole('button', { name: `${t.common.delete} ${hostname}`, exact: true })
+    await remove.click()
+    await expect(page.getByRole('dialog')).toContainText(copy.endpointRemoveHint)
+    await page.keyboard.press('Escape')
+    expect((await requests(page)).filter((r) => r.method === 'DELETE' && r.path.endsWith(`/domains/${domainID}`))).toHaveLength(0)
+    await remove.click()
+    await page.getByRole('dialog').getByRole('button', { name: t.common.delete, exact: true }).click()
+    await expect(customRow).toHaveCount(0)
+    expect((await lastRequest(page, 'DELETE', /\/storage\/domains\/[^/]+$/)).path.endsWith(`/domains/${domainID}`)).toBe(true)
+    await page.getByRole('radio', { name: copy.tabs.files, exact: true }).click()
+    await expect(page.getByText('hello.txt', { exact: true })).toBeVisible()
+    await toggle.click()
+    await expect(domains).toHaveCount(0)
+    await fit(page)
+  })
+}
 
 for (const lang of ['zh', 'en'] as const) for (const theme of ['light', 'dark'] as const) {
   test(`phone ${lang} ${theme}: all storage views fit and controls remain keyboard accessible`, async ({ page }, testInfo) => {

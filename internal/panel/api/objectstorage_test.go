@@ -4,10 +4,12 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/objectstorage"
+	"github.com/evumi/berth/internal/panel/paneldomain"
 )
 
 func TestStorageAPIOptInAndScope(t *testing.T) {
@@ -127,4 +129,97 @@ func TestStorageDomainsAreBucketScoped(t *testing.T) {
 		t.Fatalf("default endpoint removed via generic API: %d", r.status)
 	}
 	w.owner.must(204, "DELETE", base+"/domains/"+d.ID, nil, nil)
+}
+
+func TestStorageCustomAPIEndpoints(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, func(d *Deps) {
+		st := d.Store
+		d.ObjectStorage = &objectstorage.Manager{Store: st, Box: d.Secrets.(objectstorage.Sealer), Image: "example.test/vaults3@sha256:abcd", Deploys: d.Deploys,
+			EnsureDomain: func(ctx context.Context, org string, svc *core.Service, env *core.Environment) (string, error) {
+				const host = "s3.acme-inc.berth.test"
+				ds, err := st.Org(org).Domains(ctx, svc.ID, env.ID)
+				if err != nil {
+					return "", err
+				}
+				for _, domain := range ds {
+					if domain.Hostname == host {
+						return host, nil
+					}
+				}
+				return host, st.Org(org).CreateDomain(ctx, &core.Domain{ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: host, StorageEndpoint: true})
+			}}
+		d.PanelDomain = paneldomain.New(paneldomain.Config{Store: st.System(), PublicIP: "203.0.113.7", Resolver: mapResolver{"files.example.org": {"203.0.113.7"}}})
+	})
+	w := setupWorld(t, h)
+	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/storage"
+	var view objectstorage.View
+	w.owner.must(200, "PUT", base, map[string]any{"enabled": true}, &view)
+	for _, body := range []map[string]string{
+		{"kind": "endpoint", "hostname": "tenant.berth.test"},
+		{"kind": "endpoint", "hostname": "files.example.org", "bucket": "unexpected"},
+		{"kind": "unknown", "hostname": "files.example.org"},
+	} {
+		w.owner.must(422, "POST", base+"/domains", body, nil)
+	}
+	var domain core.Domain
+	w.owner.must(201, "POST", base+"/domains", map[string]string{"kind": "endpoint", "hostname": "Files.Example.Org."}, &domain)
+	if !domain.StorageEndpoint || !domain.StorageCustom || domain.StorageBucket != "" || domain.EnvironmentID != w.prod || domain.Hostname != "files.example.org" {
+		t.Fatalf("custom endpoint became a bucket download route: %+v", domain)
+	}
+	w.owner.must(409, "POST", base+"/domains", map[string]string{"kind": "endpoint", "hostname": domain.Hostname}, nil)
+	w.owner.must(409, "PUT", base+"/endpoint", map[string]string{"domain_id": domain.ID}, nil)
+	var dns paneldomain.DNSResult
+	w.owner.must(200, "POST", base+"/domains/"+domain.ID+"/dns-check", nil, &dns)
+	if dns.Status != "ok" || dns.Domain != domain.Hostname {
+		t.Fatalf("wrong DNS result: %+v", dns)
+	}
+	w.owner.must(404, "POST", base+"/domains/"+w.domain+"/dns-check", nil, nil)
+	domain.CertStatus = "issued"
+	must(t, h.db.Org(w.orgA).UpdateDomain(ctx, &domain))
+	must(t, h.db.System().UpsertCertificate(ctx, &core.Certificate{ID: "crt_custom_s3", OrgID: w.orgA, ProjectID: w.project,
+		Domains: []string{domain.Hostname}, CertPEM: []byte("certificate"), KeyCipher: []byte{1}, KeyNonce: []byte{1},
+		NotAfter: time.Now().Add(time.Hour), RenewAfter: time.Now().Add(30 * time.Minute), DNSManaged: true}))
+	w.owner.must(200, "PUT", base+"/endpoint", map[string]string{"domain_id": domain.ID}, &view)
+	if view.PrimaryDomain != domain.Hostname || view.Endpoint != "https://"+domain.Hostname || view.DefaultDomain == domain.Hostname {
+		t.Fatalf("custom selection overwrote default: %+v", view)
+	}
+	var list struct {
+		Items []struct {
+			core.Domain
+			IsPrimary bool `json:"is_primary"`
+			IsDefault bool `json:"is_default"`
+		} `json:"items"`
+	}
+	w.owner.must(200, "GET", base+"/domains", nil, &list)
+	primary, defaults := 0, 0
+	for _, item := range list.Items {
+		if item.IsPrimary {
+			primary++
+			if item.ID != domain.ID || item.IsDefault {
+				t.Fatalf("wrong primary flags: %+v", item)
+			}
+		}
+		if item.IsDefault {
+			defaults++
+		}
+	}
+	if primary != 1 || defaults != 1 {
+		t.Fatalf("missing endpoint flags: %+v", list)
+	}
+	w.owner.must(422, "DELETE", base+"/domains/"+domain.ID, nil, nil)
+	var alias core.Domain
+	w.owner.must(201, "POST", base+"/domains", map[string]string{"kind": "endpoint", "hostname": "alias.example.org"}, &alias)
+	w.owner.must(204, "DELETE", base+"/domains/"+alias.ID, nil, nil)
+	var other core.Org
+	w.owner.must(201, "POST", "/orgs", map[string]string{"name": "Other"}, &other)
+	otherBase := "/orgs/" + other.ID + "/projects/" + w.project + "/storage"
+	w.owner.must(404, "POST", otherBase+"/domains/"+domain.ID+"/dns-check", nil, nil)
+	w.owner.must(404, "PUT", otherBase+"/endpoint", map[string]string{"domain_id": domain.ID}, nil)
+	viewerUser := h.createUser("storage-viewer@example.com", "storage-viewer-pass-123456")
+	w.owner.must(201, "POST", "/orgs/"+w.orgA+"/members", map[string]string{"email": viewerUser.Email, "role": "viewer"}, nil)
+	viewer := h.login(viewerUser.Email, "storage-viewer-pass-123456")
+	viewer.must(403, "POST", base+"/domains", map[string]string{"kind": "endpoint", "hostname": "viewer.example.org"}, nil)
+	viewer.must(403, "PUT", base+"/endpoint", map[string]string{"domain_id": domain.ID}, nil)
+	viewer.must(403, "POST", base+"/domains/"+domain.ID+"/dns-check", nil, nil)
 }

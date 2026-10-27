@@ -387,8 +387,9 @@ func (m *Manager) projectPlans(ctx context.Context, domains []core.Domain, certi
 					continue
 				}
 			}
+			platform := d.UsesPlatformCertificate()
 			for i, p := range out {
-				if (((d.Generated || d.StorageEndpoint) && p.orgID == "" && p.projectID == "") || (!(d.Generated || d.StorageEndpoint) && p.orgID == d.OrgID && p.projectID == svc.ProjectID)) && core.CertificateCovers(p.name, d.Hostname) {
+				if ((platform && p.orgID == "" && p.projectID == "") || (!platform && p.orgID == d.OrgID && p.projectID == svc.ProjectID)) && core.CertificateCovers(p.name, d.Hostname) {
 					if selected != nil && p.id != selected.ID {
 						continue
 					}

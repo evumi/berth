@@ -470,6 +470,7 @@ type Domain struct {
 	// StorageBucket maps a public download hostname to one bucket. Empty preserves S3 paths.
 	StorageBucket   string `json:"storage_bucket,omitempty"`
 	StorageEndpoint bool   `json:"storage_endpoint,omitempty"`
+	StorageCustom   bool   `json:"storage_custom,omitempty"` // user-assigned S3 endpoint
 }
 
 type NodeStatus string

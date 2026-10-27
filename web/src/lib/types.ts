@@ -377,6 +377,7 @@ export type CertStatus = 'pending' | 'issuing' | 'deploying' | 'issued' | 'faile
 
 export interface Domain {
   storage_endpoint?: boolean
+  storage_custom?: boolean
   storage_bucket?: string
   id: string
   org_id: string
@@ -1267,5 +1268,28 @@ export type ProjectCertificate = {
   attempts: number; retry_at: string; updated_at: string; not_after?: string; renew_after?: string;
 }
 export type ProjectHTTPS = { scope?: 'platform'|'project'; base_domain?: string; default_provider_id?: string; providers: DNSProvider[]; certificates: ProjectCertificate[] }
+
+/** Public certificate metadata. Only platform administrators can list all scopes. */
+export interface CertificateRecord {
+  id: string
+  names: string[]
+  scope: 'platform' | 'project'
+  org_id?: string
+  org_name?: string
+  project_id?: string
+  project_name?: string
+  usages: ('platform' | 'preview' | 'service' | 'storage')[]
+  status: CertStatus
+  issuer?: string
+  not_before?: string
+  not_after?: string
+  renew_after?: string
+  updated_at?: string
+  provider_name?: string
+  attempts?: number
+  error?: string
+  retry_at?: string
+  domains?: string[]
+}
 
 export type DatabaseRows = { columns: string[]; rows: string[][]; more: boolean; cursor?: string; objects: boolean }

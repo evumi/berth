@@ -36,7 +36,11 @@ export function StorageConnections({ ctx, bucket, view, canWrite }: StorageBucke
   return <div className="flex min-w-0 flex-col gap-4" data-testid="storage-connections">
     <Card><CardHeader title={t.storage.bind} description={t.storage.injected} /><CardBody className="flex flex-col gap-4">
       <Callout>{t.storage.redeploy}</Callout>
-      <dl className="grid min-w-0 gap-3 sm:grid-cols-2"><div><dt className="font-desc text-xs text-description">{t.storage.endpoint}</dt><dd className="flex min-w-0 items-center gap-2"><code className="min-w-0 flex-1 break-all text-sm text-title">{view.endpoint}</code><CopyButton value={view.endpoint} /></dd></div><div><dt className="font-desc text-xs text-description">{t.storage.region}</dt><dd className="font-mono text-sm text-title">{view.region}</dd></div><div><dt className="font-desc text-xs text-description">{t.storage.bucket}</dt><dd className="font-mono text-sm text-title">{bucket.name}</dd></div></dl>
+      <dl className="grid min-w-0 gap-3 sm:grid-cols-2">
+        <div className="min-w-0"><dt className="font-desc text-xs text-description">{t.storage.endpoint}</dt><dd className="flex min-h-8 min-w-0 items-start gap-2"><code className="min-w-0 flex-1 break-all py-2 text-sm leading-4 text-title">{view.endpoint}</code><CopyButton value={view.endpoint} /></dd></div>
+        <div className="min-w-0"><dt className="font-desc text-xs text-description">{t.storage.region}</dt><dd className="min-h-8 break-all py-2 font-mono text-sm leading-4 text-title">{view.region}</dd></div>
+        <div className="min-w-0"><dt className="font-desc text-xs text-description">{t.storage.bucket}</dt><dd className="min-h-8 break-all py-2 font-mono text-sm leading-4 text-title">{bucket.name}</dd></div>
+      </dl>
       {bindings.length ? <ul className="divide-y divide-border-light rounded-lg border border-border-light">{bindings.map((b) => <li key={b.id} className="flex flex-wrap items-center gap-3 p-3"><span className="min-w-0 flex-1 truncate font-medium text-title">{apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}</span><Badge tone="outline">{t.storage[b.permission]}</Badge>{canWrite && <Button size="icon-sm" variant="ghost" aria-label={`${t.storage.unbind} ${apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}`} onClick={() => setRemoving(b.id)}><Unplug /></Button>}</li>)}</ul> : <p className="font-desc text-sm text-description">{t.storage.noBindings}</p>}
       {services.isError && <ErrorState error={services.error} onRetry={() => services.refetch()} />}
       {canWrite && <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); if (service) bind.mutate() }}>
@@ -48,7 +52,7 @@ export function StorageConnections({ ctx, bucket, view, canWrite }: StorageBucke
     </CardBody></Card>
     <Card><CardHeader title={t.storage.snippets} description={t.storage.sdkHint} /><CardBody className="flex min-w-0 flex-col gap-3">
       <CodeBlock code={examples.code} language={examples.lang} testId="storage-snippet" tabs={<Segmented<StorageSnippet> size="sm" value={snippet} onChange={setSnippet} options={STORAGE_SNIPPETS.map((s) => ({ value: s.id, label: s.id === 'browser' ? 'Browser' : s.label }))} className="border-transparent bg-transparent" />} />
-      <CodeBlock code={examples.install} language="text" tone="terminal" wrap />
+      {examples.install && <CodeBlock code={examples.install} language="text" tone="terminal" wrap />}
       {snippet === 'browser' && <Callout>{t.storage.browserHint}</Callout>}
     </CardBody></Card>
     <ConfirmDialog open={!!removing} onOpenChange={(v) => !v && setRemoving('')} title={t.storage.unbindTitle} body={t.storage.unbindHint} confirmLabel={t.storage.unbind} loading={unbind.isPending} onConfirm={() => unbind.mutate()} />

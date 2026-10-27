@@ -1590,6 +1590,18 @@ The GET response includes `scope: "platform"`, `base_domain`, and `default_provi
 Project responses have `scope: "project"` and never list platform credentials or requests.
 All writes require CSRF and platform-scoped audit records. Other org owners receive 403.
 
+`GET /platform/https/records` is the platform-admin-only unified certificate inventory. It
+returns `{items, next: ""}` with one row per stored certificate/request, including pending
+domains without a certificate. Rows expose names, platform/project ownership, organization and project names,
+usage (`platform`, `preview`, `service`, `storage`), issuance status, issuer, validity/renewal
+times, safe failure/retry information and associated hostnames. A wildcard remains one row
+even when multiple domains use it. A failed renewal retains the still-valid certificate's
+expiry information. Responses use `Cache-Control: no-store` and never include PEM, private
+keys, encrypted payloads or DNS credentials. This read-only aggregation does not change
+provider ownership, certificate selection or project authorization; project APIs remain
+compatible. The UI keeps the complete record list under Platform → Certificates while
+domain pages retain their current TLS status and details.
+
 Platform settings are persisted separately from tenant projects and encrypted with the
 platform master key using provider-bound AAD. The automatic provider creates one wildcard
 request for each observed generated-domain parent, including new organizations. There is a
@@ -1617,7 +1629,7 @@ Viewer role can list metadata; mutations and signing URLs require member role an
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `` | Safe storage view: enabled, status/error, mode, service/source environment, node, default domain, endpoint, region, buckets, bindings, replicas and attach candidates. No credentials or ciphertext. |
+| GET | `` | Safe storage view: enabled, status/error, mode, service/source environment, node, default domain, effective primary domain/endpoint, region, buckets, bindings, replicas and attach candidates. No credentials or ciphertext. |
 | PUT | `` | `{enabled, mode?: "managed"\|"attached", service_id?, node_id?, access_key?, secret_key?}`. Attachment requires administrator credentials; encrypted at rest and never echoed. Repeated enable reuses the existing source. Disable revokes application keys, makes tracked public buckets private and pauses copying; source/replica data and volumes are retained. |
 | POST | `/buckets` | `{name, existing?: bool}`. Private by default. New buckets allow the panel origins for browser transfers. Adopting an existing backend bucket requires the source environment and preserves settings. |
 | PATCH | `/buckets/{bucket}` | `{public?, cors?}`. CORS rules use `AllowedOrigins`, `AllowedMethods`, `AllowedHeaders`, `ExposeHeaders`, `MaxAgeSeconds`. Public means anonymous GetObject, not bucket listing or writes. |
@@ -1629,22 +1641,29 @@ Viewer role can list metadata; mutations and signing URLs require member role an
 | POST | `/replicas` | `{mode: "node"\|"s3", source_bucket, node_id?, endpoint?, region?, bucket?, prefix?, access_key?, secret_key?, interval_seconds?}`. Node mode selects another online worker; S3 mode requires a public HTTPS endpoint and existing destination bucket. Prefix selects source keys without rewriting them. |
 | POST | `/replicas/{replica}/sync` | Queues an asynchronous scan; 204. |
 | DELETE | `/replicas/{replica}` | Stops synchronization and preserves destination objects and any managed replica service/volumes; 204. |
-| GET | `/domains` | `{items, next}` of the shared endpoint and selected environment's public bucket domains. `storage_endpoint: true` identifies the default address. |
-| POST | `/domains` | `{hostname, bucket}`; bucket must already be public. Custom hostnames cannot claim platform domains. TLS follows the existing domain certificate workflow. |
-| DELETE | `/domains/{domain}` | Removes a custom bucket domain; the default endpoint cannot be removed here. |
+| GET | `/domains` | `{items, next}` of S3 API endpoints and selected environment's public bucket domains. `storage_endpoint` identifies authenticated S3 routes, `storage_custom` identifies user-owned API domains, and `is_default` / `is_primary` distinguish the platform default from the effective address. Includes safe certificate metadata. |
+| POST | `/domains` | `{hostname, kind: "endpoint"}` adds a custom authenticated S3 API alias. The existing `{hostname, bucket}` creates a public download domain and requires a public bucket. Both reject platform-reserved hostnames and follow existing project TLS issuance/reuse. |
+| PUT | `/endpoint` | `{domain_id}` selects an API alias belonging to this project's source environment. Requires an issued, deployed, valid covering certificate; returns the updated storage view. Redeploy bound applications to update `BERTH_S3_ENDPOINT`. |
+| POST | `/domains/{domain}/dns-check` | Member-only DNS check after project/environment authorization. Returns `{domain, status, resolved, expected, message}`; rate-limited and CSRF protected. |
+| DELETE | `/domains/{domain}` | Removes a custom bucket domain or inactive custom API alias. The default and effective primary endpoint cannot be deleted. |
 
 Application variables are injected only at deployment dispatch:
 `BERTH_S3_ENDPOINT`, `BERTH_S3_REGION`, `BERTH_S3_BUCKET`, `BERTH_S3_ACCESS_KEY_ID`,
 `BERTH_S3_SECRET_ACCESS_KEY`, `BERTH_S3_FORCE_PATH_STYLE=true`. Use a normal S3 SDK with path
-style addressing. JavaScript, Python and Go examples are available in the storage connection
+style addressing. Node.js, native Bun S3, Python and Go examples are available in the storage connection
 page. These are server credentials; browser code receives short-lived signed URLs instead.
 Write bindings grant data operations, not IAM, bucket policy, CORS or other administration.
 
-The default hostname follows the preview naming convention with an `s3-` prefix:
-`s3-<project>-<source-environment>.<org>.<base-domain>`, or the existing `sslip.io` fallback.
+The preferred default hostname is `s3.<org>.<base-domain>`. If another source owns it, a
+deterministic project/environment-qualified hostname is allocated instead; endpoints are never
+shared between independent storage sources. Hosts without a base domain retain the `sslip.io`
+fallback. Background reconciliation creates a short alias for existing long default addresses,
+preserves the old route, and switches the effective endpoint only after the new certificate is
+issued and deployed. Explicit custom primary choices are preserved. `default_domain` and
+`primary_domain` may therefore differ while issuance is pending.
 A public bucket domain maps `https://assets.example.com/key` to that one bucket. It allows
 anonymous GET/HEAD/OPTIONS of objects only; listing, authenticated S3 operations and control
-subresources are refused. Use the default endpoint for signed SDK requests.
+subresources are refused. Use an authenticated S3 API endpoint for signed SDK requests.
 
 Replicas are asynchronous copies of current objects, including content metadata. They backfill
 existing keys and retry on later scans. Source deletions are deliberately not mirrored, and

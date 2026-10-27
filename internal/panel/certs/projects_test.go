@@ -108,3 +108,44 @@ func TestCertificateNameValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomStorageEndpointUsesProjectCertificateRequest(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	p := &core.Project{ID: "storage-project", Name: "Storage", Slug: "storage"}
+	env, err := st.Org("org").CreateProject(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &core.Service{ID: "storage-service", ProjectID: p.ID}
+	if err := st.Org("org").CreateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	d := core.Domain{ID: "custom-storage", OrgID: "org", ServiceID: svc.ID, EnvironmentID: env.ID,
+		Hostname: "s3.customer.example.net", StorageEndpoint: true, StorageCustom: true}
+	now := time.Now()
+	iss := &fakeIssuer{now: func() time.Time { return now }, validity: 90 * 24 * time.Hour, fail: map[string]error{}}
+	m := NewWithIssuer(Config{BaseDomain: "apps.example.com", Now: func() time.Time { return now }}, st, fakeKeys{}, &failingRoutes{}, iss)
+	provider, err := m.SaveDNSProvider(ctx, "org", p.ID, "", "Project DNS", DNSCredentials{Kind: "cloudflare", Token: "fixture-project-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.RequestCertificates(ctx, "org", p.ID, provider, []string{"*.customer.example.net"}); err != nil {
+		t.Fatal(err)
+	}
+	plans, remaining, err := m.projectPlans(ctx, []core.Domain{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plans) != 1 || len(plans[0].domains) != 1 || len(remaining) != 0 || plans[0].orgID != "org" || plans[0].projectID != p.ID {
+		t.Fatalf("custom endpoint did not join project order: plans=%+v remaining=%+v", plans, remaining)
+	}
+	d.StorageCustom = false
+	plans, remaining, err = m.projectPlans(ctx, []core.Domain{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plans) != 1 || len(plans[0].domains) != 0 || len(remaining) != 1 {
+		t.Fatalf("legacy endpoint joined project order: plans=%+v remaining=%+v", plans, remaining)
+	}
+}

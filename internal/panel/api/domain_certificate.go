@@ -59,7 +59,7 @@ func domainViews(ds []core.Domain, certs []core.Certificate, project string, now
 				}
 			}
 			info.Scope = "project"
-			if d.Generated || d.StorageEndpoint {
+			if d.UsesPlatformCertificate() {
 				info.Scope = "platform"
 			}
 			v.Certificate = info

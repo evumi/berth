@@ -5,10 +5,15 @@ import (
 	"time"
 )
 
+// UsesPlatformCertificate keeps legacy S3 endpoints in the platform's DNS scope.
+func (d Domain) UsesPlatformCertificate() bool {
+	return d.Generated || d.StorageEndpoint && !d.StorageCustom
+}
+
 // Generated hostnames belong to the platform, never to a tenant's DNS provider.
 func SelectDomainCertificate(cs []Certificate, domain Domain, project string, now time.Time) *Certificate {
 	org := domain.OrgID
-	if domain.Generated || domain.StorageEndpoint {
+	if domain.UsesPlatformCertificate() {
 		org, project = "", ""
 	}
 	return SelectCertificate(cs, org, project, domain.Hostname, now)

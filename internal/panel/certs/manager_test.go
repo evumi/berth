@@ -353,4 +353,19 @@ func TestStorageEndpointSharesGeneratedWildcard(t *testing.T) {
 	if !found {
 		t.Fatalf("storage endpoint did not reuse wildcard: %+v", plans)
 	}
+	customHost := "custom.acme.apps.example.com"
+	plans = m.plans([]core.Domain{{ID: "custom", Hostname: customHost, StorageEndpoint: true, StorageCustom: true}})
+	found = false
+	for _, p := range plans {
+		if len(p.domains) == 0 {
+			continue
+		}
+		if p.name != customHost || p.dns01 {
+			t.Fatalf("custom endpoint inherited platform DNS credentials: %+v", p)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatal("custom storage endpoint has no HTTP-01 fallback plan")
+	}
 }

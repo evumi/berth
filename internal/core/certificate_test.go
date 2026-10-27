@@ -38,4 +38,19 @@ func TestStorageEndpointUsesPlatformCertificateScope(t *testing.T) {
 	if got := SelectDomainCertificate(certs, domain, "project", now); got == nil || got.ID != "platform" {
 		t.Fatalf("S3 hostname selected a tenant certificate: %+v", got)
 	}
+	domain.StorageCustom = true
+	if got := SelectDomainCertificate(certs, domain, "project", now); got == nil || got.ID != "project" {
+		t.Fatalf("custom S3 hostname did not select its project certificate: %+v", got)
+	}
+	if got := SelectDomainCertificate(certs[1:], domain, "other-project", now); got != nil {
+		t.Fatalf("custom S3 hostname selected another project's certificate: %+v", got)
+	}
+	domain.OrgID = "other-org"
+	if got := SelectDomainCertificate(certs[1:], domain, "project", now); got != nil {
+		t.Fatalf("custom S3 hostname selected another organization's certificate: %+v", got)
+	}
+	domain.OrgID, domain.Generated = "org", true
+	if got := SelectDomainCertificate(certs, domain, "project", now); got == nil || got.ID != "platform" {
+		t.Fatalf("generated hostname escaped platform scope: %+v", got)
+	}
 }

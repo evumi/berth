@@ -1,6 +1,7 @@
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
   ProjectHTTPS,
+  CertificateRecord,
  DatabaseRows,
   AuditEntry,
   BerthNode,
@@ -280,6 +281,7 @@ export const api = {
  setPlatformDNSProvider:(provider_id:string)=>request<ProjectHTTPS>('/platform/https/default-provider',{method:'PUT',body:{provider_id}}),
  browseDatabase: (org:string,service:string,environment:string,body:{collection?:string;schema?:string;offset?:number;cursor?:string},signal?:AbortSignal)=>request<DatabaseRows>(`${o(org)}/services/${id(service)}/data`,{method:'POST',query:{environment},body,signal}),
   projectHTTPS: (org: string, project: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}`),
+  certificateRecords: () => request<List<CertificateRecord>>('/platform/https/records'),
   saveDNSProvider: (org: string, project: string, body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string }) => request<ProjectHTTPS>(`${httpsPath(org,project)}/providers`, { method: 'PUT', body }),
   testDNSProvider: (org: string, project: string, id: string) => request<{ok: boolean}>(`${httpsPath(org,project)}/providers/${id}/test`, { method: 'POST' }),
   requestCertificates: (org: string, project: string, provider_id: string, names: string[]) => request<ProjectHTTPS>(`${httpsPath(org,project)}/certificates`, { method: 'POST', body: { provider_id, names } }),

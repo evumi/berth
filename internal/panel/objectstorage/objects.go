@@ -248,7 +248,10 @@ func (m *Manager) Presign(ctx context.Context, org, project, env, id string, in 
 	if err = m.ensureDomain(ctx, org, os, p, e, d); err != nil {
 		return nil, err
 	}
-	endpoint := d.DefaultDomain
+	endpoint, err := m.endpointHost(ctx, os, d)
+	if err != nil {
+		return nil, err
+	}
 	if endpoint == "" {
 		return nil, unavailable()
 	}

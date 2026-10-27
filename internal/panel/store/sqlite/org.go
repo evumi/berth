@@ -592,13 +592,13 @@ func (s *orgStore) DeleteVariable(ctx context.Context, id string) error {
 
 // ---- domains ----
 
-const domainCols = `id, org_id, service_id, environment_id, hostname, generated, cert_status, cert_error, created_at, storage_bucket, storage_endpoint`
+const domainCols = `id, org_id, service_id, environment_id, hostname, generated, cert_status, cert_error, created_at, storage_bucket, storage_endpoint, storage_custom`
 
 func scanDomain(s scanner) (*core.Domain, error) {
 	var d core.Domain
 	var gen int
 	var created int64
-	if err := s.Scan(&d.ID, &d.OrgID, &d.ServiceID, &d.EnvironmentID, &d.Hostname, &gen, &d.CertStatus, &d.CertError, &created, &d.StorageBucket, &d.StorageEndpoint); err != nil {
+	if err := s.Scan(&d.ID, &d.OrgID, &d.ServiceID, &d.EnvironmentID, &d.Hostname, &gen, &d.CertStatus, &d.CertError, &created, &d.StorageBucket, &d.StorageEndpoint, &d.StorageCustom); err != nil {
 		return nil, err
 	}
 	d.Generated, d.CreatedAt = gen == 1, fromTS(created)
@@ -654,8 +654,8 @@ func (s *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
 		if _, _, err := t.svcEnv(ctx, d.ServiceID, d.EnvironmentID); err != nil {
 			return err
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO domains(`+domainCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			d.ID, t.org, d.ServiceID, d.EnvironmentID, d.Hostname, b2i(d.Generated), d.CertStatus, d.CertError, ts(d.CreatedAt), d.StorageBucket, b2i(d.StorageEndpoint))
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO domains(`+domainCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			d.ID, t.org, d.ServiceID, d.EnvironmentID, d.Hostname, b2i(d.Generated), d.CertStatus, d.CertError, ts(d.CreatedAt), d.StorageBucket, b2i(d.StorageEndpoint), b2i(d.StorageCustom))
 		return mapErr(err, "domain")
 	})
 }

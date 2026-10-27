@@ -15,6 +15,9 @@ type ObjectStorage interface {
 	Get(context.Context, string, string, string) (*objectstorage.View, error)
 	Enable(context.Context, string, string, string, objectstorage.EnableInput, string) (*objectstorage.View, error)
 	Disable(context.Context, string, string, string) (*objectstorage.View, error)
+	AddEndpoint(context.Context, string, string, string, string) (*core.Domain, error)
+	SetPrimaryEndpoint(context.Context, string, string, string, string) (*objectstorage.View, error)
+	DeleteEndpoint(context.Context, string, string, string, string) error
 	CreateBucket(context.Context, string, string, string, objectstorage.BucketInput, string) (*objectstorage.Bucket, error)
 	PatchBucketSettings(context.Context, string, string, string, string, *bool, *[]objectstorage.CORSRule, string) (*objectstorage.Bucket, error)
 	ResolveBucket(context.Context, string, string, string, string) (*objectstorage.Bucket, error)
@@ -47,6 +50,8 @@ func (s *server) storageRoutes(r chi.Router) {
 	r.Get(base+"/domains", s.listStorageDomains)
 	r.With(member).Post(base+"/domains", s.createStorageDomain)
 	r.With(member).Delete(base+"/domains/{domain}", s.deleteStorageDomain)
+	r.With(member).Post(base+"/domains/{domain}/dns-check", s.checkStorageDomainDNS)
+	r.With(member).Put(base+"/endpoint", s.setStorageEndpoint)
 }
 func (s *server) storageScope(w http.ResponseWriter, r *http.Request) (org, project, env string, ok bool) {
 	org = s.org(r).OrgID()
@@ -311,8 +316,26 @@ func (s *server) listStorageDomains(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ds, _, err := s.storageDomains(r, o, p, e)
-	s.storageResult(w, r, 200, items(ds), err)
+	ds, view, err := s.storageDomains(r, o, p, e)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	certificates, err := s.d.Store.System().Certificates(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	type storageDomainView struct {
+		domainView
+		IsPrimary bool `json:"is_primary"`
+		IsDefault bool `json:"is_default"`
+	}
+	out := []storageDomainView{}
+	for _, domain := range domainViews(ds, certificates, p, s.now()) {
+		out = append(out, storageDomainView{domain, domain.StorageEndpoint && domain.Hostname == view.PrimaryDomain, domain.StorageEndpoint && domain.Hostname == view.DefaultDomain})
+	}
+	s.storageResult(w, r, 200, items(out), nil)
 }
 func (s *server) createStorageDomain(w http.ResponseWriter, r *http.Request) {
 	o, p, e, ok := s.storageScope(w, r)
@@ -322,9 +345,32 @@ func (s *server) createStorageDomain(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Hostname string `json:"hostname"`
 		Bucket   string `json:"bucket"`
+		Kind     string `json:"kind"`
 	}
 	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(in.Hostname)), ".")
+	if !validHostname(host) || s.reservedHost(host) || s.platformHost(host) {
+		s.writeError(w, r, invalid("hostname", "Use your own fully qualified hostname outside the platform domain."))
+		return
+	}
+	if in.Kind == "endpoint" {
+		if in.Bucket != "" {
+			s.writeError(w, r, invalid("bucket", "An S3 API endpoint cannot target a public download bucket."))
+			return
+		}
+		domain, err := s.d.ObjectStorage.AddEndpoint(r.Context(), o, p, e, host)
+		if err == nil {
+			s.routesChanged(r.Context())
+			s.storageAudit(r, "endpoint.create", map[string]any{"hostname": host})
+		}
+		s.storageResult(w, r, 201, domain, err)
+		return
+	}
+	if in.Kind != "" && in.Kind != "bucket" {
+		s.writeError(w, r, invalid("kind", "Choose endpoint or bucket."))
 		return
 	}
 	b, err := s.d.ObjectStorage.ResolveBucket(r.Context(), o, p, e, in.Bucket)
@@ -334,11 +380,6 @@ func (s *server) createStorageDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	if !b.Public {
 		s.writeError(w, r, invalid("bucket", "Enable public reads before adding a public bucket domain."))
-		return
-	}
-	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(in.Hostname)), ".")
-	if !validHostname(host) || s.reservedHost(host) || s.platformHost(host) {
-		s.writeError(w, r, invalid("hostname", "Use your own fully qualified hostname outside the platform domain."))
 		return
 	}
 	v, err := s.d.ObjectStorage.Get(r.Context(), o, p, e)
@@ -370,7 +411,16 @@ func (s *server) deleteStorageDomain(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if d.StorageEndpoint {
-			s.writeError(w, r, invalid("domain", "The default storage endpoint cannot be removed."))
+			if !d.StorageCustom {
+				s.writeError(w, r, invalid("domain", "Managed storage endpoints cannot be removed."))
+				return
+			}
+			err = s.d.ObjectStorage.DeleteEndpoint(r.Context(), o, p, e, id)
+			if err == nil {
+				s.routesChanged(r.Context())
+				s.storageAudit(r, "endpoint.delete", map[string]any{"id": id})
+			}
+			s.storageResult(w, r, 204, nil, err)
 			return
 		}
 		err = s.storageStore.Org(o).DeleteDomain(r.Context(), id)
@@ -379,6 +429,58 @@ func (s *server) deleteStorageDomain(w http.ResponseWriter, r *http.Request) {
 			s.storageAudit(r, "domain.delete", map[string]any{"id": id})
 		}
 		s.storageResult(w, r, 204, nil, err)
+		return
+	}
+	s.writeError(w, r, core.ErrNotFound)
+}
+
+func (s *server) setStorageEndpoint(w http.ResponseWriter, r *http.Request) {
+	o, p, e, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		DomainID string `json:"domain_id"`
+	}
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if in.DomainID == "" {
+		s.writeError(w, r, invalid("domain_id", "Choose an S3 API endpoint."))
+		return
+	}
+	v, err := s.d.ObjectStorage.SetPrimaryEndpoint(r.Context(), o, p, e, in.DomainID)
+	if err == nil {
+		s.storageAudit(r, "endpoint.select", map[string]any{"id": in.DomainID})
+	}
+	s.storageResult(w, r, 200, v, err)
+}
+
+func (s *server) checkStorageDomainDNS(w http.ResponseWriter, r *http.Request) {
+	o, p, e, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	domains, _, err := s.storageDomains(r, o, p, e)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	for _, domain := range domains {
+		if domain.ID != chi.URLParam(r, "domain") {
+			continue
+		}
+		if s.d.PanelDomain == nil {
+			s.writeError(w, r, unavailable("domain DNS checks"))
+			return
+		}
+		if ok, _ := s.reveals.allow("storage-dns:"+s.user(r).ID, s.now()); !ok {
+			s.writeError(w, r, &Error{Status: 429, Code: codeRateLimited, Message: "too many DNS checks"})
+			return
+		}
+		result, err := s.d.PanelDomain.CheckDNS(r.Context(), domain.Hostname)
+		s.storageResult(w, r, 200, result, err)
 		return
 	}
 	s.writeError(w, r, core.ErrNotFound)

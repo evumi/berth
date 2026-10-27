@@ -412,7 +412,7 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
         header: t.variables.key,
         cell: (c) => (
           <div className="min-w-0">
-            <Mono className="text-sm font-medium text-title">{c.getValue()}</Mono>
+            <Mono className="text-sm font-medium text-title max-sm:break-all">{c.getValue()}</Mono>
             {replacing !== c.row.original.id && (
               <div className="mt-1 sm:hidden"><SavedVariable key={`${org}:${env.id}:${c.row.original.id}:${c.row.original.updated_at}:${canWrite}`} org={org} env={env.id} variable={c.row.original} allowed={canWrite} /></div>
             )}
@@ -464,7 +464,7 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
           if (!canWrite || replacing === v.id) return null
           return (
             <div className="flex justify-end gap-1">
-              <Button size="sm" variant="ghost" onClick={() => setReplacing(v.id)}>
+              <Button size="sm" variant="ghost" className="max-sm:px-2" onClick={() => setReplacing(v.id)}>
                 {t.variables.replace}
               </Button>
               <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(v)} aria-label={t.common.delete}>
@@ -480,10 +480,11 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
   return (
     <>
       <DataTable
+        className="max-sm:[&_table]:table-fixed"
         columns={columns}
         data={sorted}
         getRowId={(v) => v.id}
-        meta={{ last4: { hideOnMobile: true }, scope: { hideOnMobile: true }, updated_at: { hideOnMobile: true }, actions: { className: 'w-0' } }}
+        meta={{ last4: { hideOnMobile: true }, scope: { hideOnMobile: true }, updated_at: { hideOnMobile: true }, actions: { className: cn('w-0', canWrite && 'max-sm:w-36') } }}
       />
       <ConfirmDialog
         open={!!deleting}
@@ -517,7 +518,7 @@ function ReplaceRow({ org, env, v, onDone }: { org: string; env: Environment; v:
   })
   return (
     <form
-      className="flex min-w-[16rem] flex-col gap-2 py-2 sm:flex-row sm:items-center"
+      className="flex min-w-0 flex-col gap-2 py-2 sm:min-w-[16rem] sm:flex-row sm:items-center"
       onSubmit={(e) => {
         e.preventDefault()
         if (value) m.mutate()
@@ -527,12 +528,12 @@ function ReplaceRow({ org, env, v, onDone }: { org: string; env: Environment; v:
         <SecretInput autoFocus value={value} onChange={setValue} placeholder={t.variables.newValuePlaceholder} />
       </div>
       <Tooltip content={t.variables.buildTimeHint}>
-        <label className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs text-subtitle">
+        <label className="inline-flex items-center gap-1.5 text-xs text-subtitle sm:whitespace-nowrap">
           <Switch checked={buildTime} onCheckedChange={setBuildTime} />
           {t.variables.buildTime}
         </label>
       </Tooltip>
-      <div className="flex gap-1">
+      <div className="flex flex-wrap gap-1 sm:flex-nowrap">
         <Button size="sm" variant="primary" type="submit" disabled={!value || value.length > MAX_VALUE} loading={m.isPending}>
           {t.common.save}
         </Button>

@@ -1,7 +1,7 @@
 import {test,expect} from '@playwright/test'
 const url='/o/org_harbor/projects/prj_shop/settings/https?mock=in'
 for(const [lang,theme,width] of [['zh','light',1440],['en','dark',390]] as const){
- test(`project HTTPS ${lang} ${theme} ${width}: batch issuance updates without reload`,async({page})=>{
+ test(`project HTTPS ${lang} ${theme} ${width}: batch requests appear in unified records without reload`,async({page})=>{
   await page.setViewportSize({width,height:1000})
   await page.addInitScript(([lang,theme]: readonly [string,string])=>{localStorage.setItem('berth_lang',lang);localStorage.setItem('berth_theme',theme)},[lang,theme] as const)
   await page.goto(url)
@@ -14,14 +14,19 @@ for(const [lang,theme,width] of [['zh','light',1440],['en','dark',390]] as const
   await page.locator('#https-provider').selectOption({label:'Example DNS'})
   await page.locator('#https-names').fill('*.evumi.example.com\nevumi.example.com')
   await page.getByRole('button',{name:lang==='zh'?'批量申请':'Request certificates',exact:true}).click()
-  await expect(page.getByText('*.evumi.example.com',{exact:true})).toBeVisible()
-  await expect(page.getByRole('status').filter({hasText:lang==='zh'?'证书已签发':'Certificate issued'})).toHaveCount(2,{timeout:18000})
+  await expect(page.getByTestId('certificate-records')).toHaveCount(0)
+  await expect(page.getByText('*.evumi.example.com',{exact:true})).toHaveCount(0)
+  await page.getByRole('link',{name:lang==='zh'?'查看证书记录':'View certificate records',exact:true}).click()
+  for(const name of ['*.evumi.example.com','evumi.example.com']) {
+   const row=page.getByTestId('certificate-records').getByRole('listitem').filter({has:page.getByText(name,{exact:true})})
+   await expect(row.getByRole('status')).toHaveText(lang==='zh'?'证书已签发':'Certificate issued',{timeout:18000})
+  }
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true)
   await page.evaluate(()=>window.scrollTo(0,0))
   await page.screenshot({path:`screenshots/project-https-${lang}-${theme}.png`,fullPage:true})
  })
 }
-test('member can inspect certificate state but cannot configure credentials',async({page})=>{
+test('member sees the records notice but cannot configure credentials',async({page})=>{
  await page.addInitScript(()=>localStorage.setItem('berth_lang','en'))
  await page.goto(url+'&role=member')
  await expect(page.getByText('Only organization owners can manage DNS credentials and certificate requests.')).toBeVisible()
@@ -75,7 +80,8 @@ for(const [lang,theme,width] of [['zh','light',1440],['en','dark',390]] as const
   await expect(page.locator('#https-names')).toHaveAttribute('placeholder','*.org.preview.berth.example.com')
   await page.locator('#https-names').fill('*.harbor.preview.berth.example.com')
   await page.getByRole('button',{name:lang==='zh'?'批量申请':'Request certificates',exact:true}).click()
-  await expect(page.getByRole('status').filter({hasText:lang==='zh'?'证书已签发':'Certificate issued'})).toHaveCount(1,{timeout:18000})
+  const record=page.getByTestId('certificate-records').getByRole('listitem').filter({has:page.getByText('*.harbor.preview.berth.example.com',{exact:true})})
+  await expect(record.getByRole('status')).toHaveText(lang==='zh'?'证书已签发':'Certificate issued',{timeout:18000})
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true)
   await page.evaluate(()=>window.scrollTo(0,0))
   await expect(nav.getByRole('link',{name:lang==='zh'?'证书':'Certificates',exact:true})).toBeInViewport()

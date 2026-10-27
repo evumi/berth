@@ -38,6 +38,17 @@ describe('storage tenant and key handling', () => {
     expect(parentPrefix('a/b/')).toBe('a/')
     expect(parentPrefix('a/')).toBe('')
   })
+  it('keeps authenticated API domains separate from public bucket domains', async () => {
+    const endpoint = { id: 'api/custom', storage_endpoint: true, storage_custom: true, is_primary: true }
+    vi.mocked(request).mockResolvedValueOnce({ items: [endpoint, { id: 'download', storage_bucket: 'uploads' }], next: '' })
+    expect((await storageApi.endpointDomains(ctx)).items).toEqual([endpoint])
+    await storageApi.addEndpointDomain(ctx, 's3.example.com')
+    expect(request).toHaveBeenLastCalledWith(expect.any(String), { method: 'POST', query: { environment: ctx.environment }, body: { hostname: 's3.example.com', kind: 'endpoint' } })
+    await storageApi.setEndpointDomain(ctx, endpoint.id)
+    expect(request).toHaveBeenLastCalledWith('/orgs/org%2Ftenant/projects/project%20%2B%E4%B8%AD%E6%96%87/storage/endpoint', { method: 'PUT', query: { environment: ctx.environment }, body: { domain_id: endpoint.id } })
+    await storageApi.checkDomainDNS(ctx, endpoint.id)
+    expect(request).toHaveBeenLastCalledWith('/orgs/org%2Ftenant/projects/project%20%2B%E4%B8%AD%E6%96%87/storage/domains/api%2Fcustom/dns-check', { method: 'POST', query: { environment: ctx.environment } })
+  })
   it('does not embed active HTML or SVG in previews', () => {
     const object = { key: 'file.svg', size: 10, last_modified: '' }
     expect(canPreviewObject({ ...object, content_type: 'image/svg+xml' })).toBe(false)

@@ -6,6 +6,7 @@ import { pollInterval } from './updates'
 // One key prefix per resource so mutations can invalidate precisely.
 export const qk = {
  projectHTTPS: (org:string,p:string)=>org&&p?["org",org,"project",p,"https"] as const:["platform","https"] as const,
+ certificateRecords: ['platform', 'https', 'records'] as const,
   setup: ['setup'] as const,
   me: ['me'] as const,
   org: (org: string) => ['org', org] as const,
@@ -62,6 +63,7 @@ export const qk = {
 
 export const q = {
  projectHTTPS: (org:string,p:string)=>queryOptions({queryKey:qk.projectHTTPS(org,p),queryFn:()=>api.projectHTTPS(org,p),refetchInterval:(query)=>query.state.data?.certificates.some(c=>['pending','issuing','deploying'].includes(c.status))?3000:30000,refetchOnWindowFocus:'always'}),
+ certificateRecords: () => queryOptions({ queryKey: qk.certificateRecords, queryFn: api.certificateRecords, refetchInterval: (query) => query.state.data?.items.some(c => ['pending', 'issuing', 'deploying'].includes(c.status)) ? 3_000 : 30_000, refetchOnWindowFocus: 'always' }),
   setup: () => queryOptions({ queryKey: qk.setup, queryFn: api.setupStatus, staleTime: 60_000 }),
   me: () =>
     queryOptions({

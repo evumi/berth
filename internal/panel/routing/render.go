@@ -498,7 +498,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 							break
 						}
 					}
-					if domain.Generated || domain.StorageEndpoint {
+					if domain.UsesPlatformCertificate() {
 						org, project = "", ""
 					}
 					break

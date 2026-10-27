@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strings"
 
@@ -34,23 +36,37 @@ func ensureStorageDomain(ctx context.Context, st store.Store, org string, svc *c
 	if err != nil {
 		return "", err
 	}
-	for _, d := range ds {
-		if d.StorageEndpoint {
-			return d.Hostname, nil
-		}
+	short := "s3." + o.Slug + "." + strings.ToLower(baseDomain)
+	if baseDomain == "" {
+		short = "s3-" + o.Slug + "." + publicIP + ".sslip.io"
 	}
-	host := api.GeneratedHostname("s3-"+p.Slug, env.Name, o.Slug, baseDomain, publicIP)
-	for attempt := 0; attempt < 3; attempt++ {
-		h := host
-		if attempt > 0 {
-			first, rest, _ := strings.Cut(host, ".")
-			if len(first) > 58 {
-				first = first[:58]
+	legacy := api.GeneratedHostname("s3-"+p.Slug, env.Name, o.Slug, baseDomain, publicIP)
+	first, rest, _ := strings.Cut(legacy, ".")
+	if len(first) > 52 {
+		first = first[:52]
+	}
+	hash := sha256.Sum256([]byte(p.ID + "/" + env.ID))
+	fallback := strings.TrimRight(first, "-") + "-" + hex.EncodeToString(hash[:5]) + "." + rest
+	// The global unique hostname constraint chooses one source for the short org name.
+	// Every other project gets a deterministic fallback; no request can share its route.
+	for _, h := range []string{short, legacy, fallback} {
+		for _, d := range ds {
+			if d.StorageEndpoint && !d.StorageCustom && d.Hostname == h {
+				return h, nil
 			}
-			h = strings.TrimRight(first, "-") + "-" + ids.Random(4) + "." + rest
 		}
-		err = os.CreateDomain(ctx, &core.Domain{ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: h, StorageEndpoint: true})
+		err = os.CreateDomain(ctx, &core.Domain{ID: ids.New(ids.Domain), ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: h, StorageEndpoint: true})
 		if errors.Is(err, core.ErrConflict) {
+			// Another request for this same source may have inserted it concurrently.
+			current, readErr := os.Domains(ctx, svc.ID, env.ID)
+			if readErr != nil {
+				return "", readErr
+			}
+			for _, d := range current {
+				if d.StorageEndpoint && !d.StorageCustom && d.Hostname == h {
+					return h, nil
+				}
+			}
 			continue
 		}
 		if err != nil {

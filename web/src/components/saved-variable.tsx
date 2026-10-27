@@ -39,13 +39,13 @@ export function SavedVariable({ org, env, variable, allowed }: { org: string; en
     } catch (e) { if (!ctl.signal.aborted) toastError(t, e) }
     finally { if (pending.current === ctl) { pending.current = null; setLoading(false) } }
   }
-  return <div className="flex min-w-0 items-start gap-1" data-testid={`saved-variable-${variable.id}`}>
-    <span className="min-w-0 max-w-sm whitespace-pre-wrap break-all py-1 font-mono text-xs text-subtitle">{value === null ? `••••${variable.last4}` : value || '""'}</span>
+  return <div className="grid w-60 max-w-full min-w-0 grid-cols-[minmax(0,1fr)_2rem_2rem] items-start gap-1" data-testid={`saved-variable-${variable.id}`}>
+    <span className="max-h-40 min-w-0 overflow-y-auto whitespace-pre-wrap break-all py-2 font-mono text-xs leading-4 text-subtitle">{value === null ? `••••${variable.last4}` : value || '""'}</span>
     {allowed ? <>
       <Button size="icon-sm" variant="ghost" loading={loading} aria-label={value === null ? t.variables.revealSaved(variable.key) : t.variables.hideSaved(variable.key)} aria-pressed={value !== null} onClick={value === null ? reveal : hide}>
         {value === null ? <Eye /> : <EyeOff />}
       </Button>
       {value !== null && <Button size="icon-sm" variant="ghost" aria-label={t.variables.copySaved(variable.key)} onClick={() => { void navigator.clipboard.writeText(value).catch((e) => toastError(t, e)) }}><Copy /></Button>}
-    </> : <Lock className="m-1 size-3.5 shrink-0 text-description" />}
+    </> : <Lock className="m-auto mt-2 size-4 text-description" />}
   </div>
 }

@@ -2244,11 +2244,18 @@ and bucket records retired before the same environment ID may resume. Old bucket
 reserved with retained files, preventing resumed applications from inheriting old data. Disable preserves services
 and volumes, revokes keys, disables tracked public policies, and cancels synchronization.
 
-One `s3-<project>-<source-environment>` endpoint is generated per source. The dedicated endpoint
+One preferred `s3.<org>.<base-domain>` endpoint is allocated per source, with deterministic
+project/environment disambiguation on hostname conflicts. Existing long addresses remain aliases;
+the effective address changes only after the new default has a valid certificate deployed to the
+ingress. A user-selected primary API domain overrides automatic default selection. The dedicated endpoint
 can expose an attached private service without exposing its ordinary application domains; attaching a service
-preserves its existing generated hostname. `Domain.StorageEndpoint` participates in generated
-wildcard certificate grouping and bypasses preview login/toolbars so S3 signatures remain
-valid. Buckets separate environment data on the shared endpoint. Custom public bucket domains
+preserves its existing generated hostname. `Domain.StorageEndpoint` bypasses preview login/toolbars
+so S3 signatures remain valid. Platform-generated storage endpoints participate in platform
+wildcard certificate grouping; `StorageCustom` marks user-owned S3 API aliases that use the
+project's certificate/DNS scope instead. `UsesPlatformCertificate` is the common routing/issuance
+selection rule. Domain mutations are project/source-environment scoped; primary switching requires
+an issued, valid covering certificate and deleting the current/default address is prohibited.
+Buckets separate environment data on the shared endpoint. Custom public bucket domains
 carry `StorageBucket` and route to the panel's narrow anonymous streaming proxy, including on
 older ingress agents. It checks current capability/bucket visibility and environment state,
 permits object GET/HEAD/OPTIONS only, preserves encoded keys, and forwards to a verified live

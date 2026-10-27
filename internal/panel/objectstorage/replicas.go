@@ -125,8 +125,22 @@ func (m *Manager) AddReplica(ctx context.Context, org, project, env string, in R
 			return nil, err
 		}
 		host, _ := url.Parse(connection.Endpoint)
-		if strings.EqualFold(strings.TrimSuffix(host.Hostname(), "."), strings.TrimSuffix(d.DefaultDomain, ".")) && r.Bucket == b.Name {
-			return nil, invalid("endpoint", "A replica cannot target its own source bucket.")
+		if r.Bucket == b.Name {
+			ownHosts := []string{d.DefaultDomain, d.PrimaryDomain}
+			domains, err := os.Domains(ctx, d.ServiceID, d.SourceEnvironmentID)
+			if err != nil {
+				return nil, err
+			}
+			for _, domain := range domains {
+				if domain.StorageEndpoint {
+					ownHosts = append(ownHosts, domain.Hostname)
+				}
+			}
+			for _, own := range ownHosts {
+				if strings.EqualFold(strings.TrimSuffix(host.Hostname(), "."), strings.TrimSuffix(own, ".")) {
+					return nil, invalid("endpoint", "A replica cannot target its own source bucket.")
+				}
+			}
 		}
 		c, err := m.newClient(ctx, connection)
 		if err != nil {
@@ -296,6 +310,18 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 	}
 	d.Status = "ready"
 	d.Error = ""
+	// Upgrade an existing source's default address without removing any previous alias.
+	// Reads remain side-effect free; an offline source keeps its existing endpoint.
+	env, err := os.Environment(ctx, d.SourceEnvironmentID)
+	if err == nil {
+		err = m.ensureDomain(ctx, org, os, p, env, d)
+	}
+	if err != nil {
+		d.Error = "The storage endpoint could not be updated; the existing address is retained."
+		_ = m.save(ctx, os, project, d)
+		unlock()
+		return
+	}
 	for i := range d.Buckets {
 		b := &d.Buckets[i]
 		if !b.Public {

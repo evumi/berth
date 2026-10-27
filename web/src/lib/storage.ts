@@ -1,5 +1,5 @@
 import { request } from './api'
-import type { Domain, List } from './types'
+import type { Domain, List, PanelDnsCheck } from './types'
 
 export type StorageStatus = 'none' | 'provisioning' | 'ready' | 'failed' | 'disabled'
 export type StoragePermission = 'read' | 'write'
@@ -53,6 +53,7 @@ export interface StorageView {
   endpoint: string
   region: string
   default_domain?: string
+  primary_domain?: string
   replica_nodes?: { id: string; name: string }[]
   candidates: { service_id: string; name: string; image?: string }[]
   buckets: StorageBucket[]
@@ -89,6 +90,7 @@ export interface StorageReplicaInput {
   interval_seconds: number
 }
 export interface StorageContext { org: string; project: string; environment: string }
+export interface StorageDomain extends Domain { is_primary?: boolean; is_default?: boolean }
 const enc = encodeURIComponent
 const path = (c: StorageContext) => `/orgs/${enc(c.org)}/projects/${enc(c.project)}/storage`
 const bucketPath = (c: StorageContext, bucket: string) => `${path(c)}/buckets/${enc(bucket)}`
@@ -105,6 +107,10 @@ export const storageApi = {
   bind: (c: StorageContext, body: { service_id: string; bucket: string; permission: StoragePermission }) => request<StorageBinding>(`${path(c)}/bindings`, { method: 'POST', body, query: query(c) }),
   unbind: (c: StorageContext, binding: string) => request<void>(`${path(c)}/bindings/${enc(binding)}`, { method: 'DELETE', query: query(c) }),
   domains: (c: StorageContext, bucketName: string) => request<List<Domain>>(`${path(c)}/domains`, { query: query(c) }).then((v) => ({ ...v, items: (v.items ?? []).filter((d) => d.storage_endpoint || d.storage_bucket === bucketName) })),
+  endpointDomains: (c: StorageContext) => request<List<StorageDomain>>(`${path(c)}/domains`, { query: query(c) }).then((v) => ({ ...v, items: (v.items ?? []).filter((d) => d.storage_endpoint) })),
+  addEndpointDomain: (c: StorageContext, hostname: string) => request<StorageDomain>(`${path(c)}/domains`, { method: 'POST', body: { hostname, kind: 'endpoint' }, query: query(c) }),
+  setEndpointDomain: (c: StorageContext, domain: string) => request<StorageView>(`${path(c)}/endpoint`, { method: 'PUT', body: { domain_id: domain }, query: query(c) }),
+  checkDomainDNS: (c: StorageContext, domain: string) => request<PanelDnsCheck>(`${path(c)}/domains/${enc(domain)}/dns-check`, { method: 'POST', query: query(c) }),
   addDomain: (c: StorageContext, bucket: string, hostname: string) => request<Domain>(`${path(c)}/domains`, { method: 'POST', body: { hostname, bucket }, query: query(c) }),
   removeDomain: (c: StorageContext, domain: string) => request<void>(`${path(c)}/domains/${enc(domain)}`, { method: 'DELETE', query: query(c) }),
   addReplica: (c: StorageContext, body: StorageReplicaInput) => request<StorageReplica>(`${path(c)}/replicas`, { method: 'POST', body, query: query(c) }),

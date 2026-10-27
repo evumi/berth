@@ -2,6 +2,7 @@
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
 import { installStorageMock, storageMockView } from './storage'
+import { certificateRecords } from './certificates'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
 import type { Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
@@ -2916,6 +2917,20 @@ export class MockWebSocket {
 // Project HTTPS: keep public metadata only, just like the real list endpoint.
 const httpsProjects = new Map<string, import('@/lib/types').ProjectHTTPS>()
 const httpsStarted = new Map<string, number>()
+const httpsRetryErrors = new Set<string>()
+if (flag('https', 'default') === 'failed') {
+  for (const id of ['platform', 'prj_shop', 'prj_blog']) {
+    const provider = `dns-retry-${id}`
+    const updated_at = new Date().toISOString()
+    httpsProjects.set(id, {
+      providers: [{ id: provider, name: `${id} DNS`, kind: 'cloudflare', configured: true, updated_at }],
+      certificates: [
+        { id: `crt-retry-${id}`, provider_id: provider, name: id === 'platform' ? '*.retry.preview.berth.example.com' : `${id}.retry.example.com`, status: 'failed', error: 'DNS provider rejected the previous request.', attempts: 3, retry_at: new Date(Date.now() + 86400000).toISOString(), updated_at },
+        { id: `crt-issued-${id}`, provider_id: provider, name: `${id}.issued.example.com`, status: 'issued', error: '', attempts: 1, retry_at: '0001-01-01T00:00:00Z', updated_at },
+      ],
+    })
+  }
+}
 function projectHTTPS(id: string) {
   if (!httpsProjects.has(id)) httpsProjects.set(id, { providers: [], certificates: [] })
   const state = httpsProjects.get(id)!
@@ -2950,13 +2965,42 @@ on('POST','/orgs/:org/projects/:project/https/certificates',(m,b)=>{
   return json(200,state)
 })
 on('POST','/orgs/:org/projects/:project/https/certificates/:certificate/retry',(m)=>{
- const state=projectHTTPS(m[2]!);const c=state.certificates.find(c=>c.id===m[3]);if(c){c.status='pending';c.error='';httpsStarted.set(c.id,Date.now())};return json(200,state)
+ if(roleOverride!=='owner')return err(403,'forbidden','Owner required')
+ if(!F.projects.some(p=>p.org_id===m[1]&&p.id===m[2]))return err(404,'not_found','Project not found')
+ return retryHTTPS(m[2]!,m[3]!)
 })
+function retryHTTPS(scope:string,id:string){
+ const state=projectHTTPS(scope),c=state.certificates.find(c=>c.id===id)
+ if(!c)return err(404,'not_found','Certificate request not found')
+ if(c.status!=='failed')return err(409,'conflict','Only failed requests can be retried')
+ if(flag('httpsretry','ok')==='error-once'&&!httpsRetryErrors.has(id)){httpsRetryErrors.add(id);return err(503,'unavailable','Unable to queue the certificate request. Try again.')}
+ c.status='pending';c.error='';c.retry_at='0001-01-01T00:00:00Z';c.updated_at=new Date().toISOString();httpsStarted.set(c.id,Date.now())
+ return json(200,state)
+}
 
 function platformHTTPSState() {
  const state=projectHTTPS('platform');state.scope='platform';state.base_domain='preview.berth.example.com';return state
 }
 on('GET', '/platform/https', () => platformAdmin?json(200, platformHTTPSState()):err(403,'forbidden','Platform admin required'))
+on('GET', '/platform/https/records', () => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
+  const items: import('@/lib/types').CertificateRecord[] = certificateRecords.map(c => ({ ...c }))
+  for (const [id] of httpsProjects) {
+    const state = projectHTTPS(id)
+    const platform = id === 'platform'
+    const project = F.projects.find(p => p.id === id)
+    for (const c of state.certificates) items.push({
+      id: c.id, names: [c.name], scope: platform ? 'platform' : 'project',
+      ...(!platform && { org_id: project?.org_id ?? 'org_harbor', org_name: F.orgs.find(o => o.id === (project?.org_id ?? 'org_harbor'))?.name, project_id: id, project_name: project?.name ?? id }),
+      usages: platform ? ['preview'] : ['service'], status: c.status,
+      provider_name: state.providers.find(p => p.id === c.provider_id)?.name,
+      issuer: c.status === 'issued' ? "Let's Encrypt" : undefined,
+      attempts: c.attempts, error: c.error || undefined, retry_at: c.retry_at,
+      not_after: c.not_after, renew_after: c.renew_after, updated_at: c.updated_at,
+    })
+  }
+  return json(200, { items, next: '' })
+})
 on('PUT', '/platform/https/providers', (_m,b) => {
   if (!platformAdmin) return err(403,'forbidden','Owner required')
   const state=platformHTTPSState()
@@ -2974,7 +3018,8 @@ on('POST','/platform/https/certificates',(_m,b)=>{
   return json(200,state)
 })
 on('POST','/platform/https/certificates/:certificate/retry',(m)=>{
- const state=platformHTTPSState();const c=state.certificates.find(c=>c.id===m[1]);if(c){c.status='pending';c.error='';httpsStarted.set(c.id,Date.now())};return json(200,state)
+ if(!platformAdmin)return err(403,'forbidden','Platform admin required')
+ return retryHTTPS('platform',m[1]!)
 })
 
 on('PUT','/platform/https/default-provider',(_m,b)=>{
