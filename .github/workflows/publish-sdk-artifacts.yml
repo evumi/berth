@@ -25,6 +25,7 @@ jobs:
   validate:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Verify the source tag and successful SDK checks
         env:
@@ -47,6 +48,7 @@ jobs:
   publish:
     needs: validate
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
