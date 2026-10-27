@@ -47,12 +47,21 @@ func TestSetupRuntimeCLI(t *testing.T) {
 	if out, code := run("setup-runtime", "--name", "runsc", "--path", "/usr/local/bin/runsc", "--daemon-json", daemonJSON); code != 0 || !strings.Contains(out, "changed") {
 		t.Fatalf("first apply: code=%d out=%q", code, out)
 	}
-	if _, err := os.ReadFile(daemonJSON); err != nil {
-		t.Fatalf("daemon.json not created: %v", err)
+	if b, err := os.ReadFile(daemonJSON); err != nil || !strings.Contains(string(b), "--network=host") {
+		t.Fatalf("daemon.json missing runsc DNS compatibility: %q, %v", b, err)
 	}
 
 	if out, code := run("setup-runtime", "--name", "runsc", "--path", "/usr/local/bin/runsc", "--daemon-json", daemonJSON); code != 0 || !strings.Contains(out, "unchanged") {
 		t.Fatalf("second apply (same entry): code=%d out=%q", code, out)
+	}
+	if err := os.WriteFile(daemonJSON, []byte(`{"runtimes":{"runsc":{"path":"/usr/local/bin/runsc","runtimeArgs":["--debug","--network=sandbox"]}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := run("setup-runtime", "--name", "runsc", "--path", "/usr/local/bin/runsc", "--daemon-json", daemonJSON); code != 0 || !strings.Contains(out, "changed") {
+		t.Fatalf("migrate existing runsc: code=%d out=%q", code, out)
+	}
+	if b, err := os.ReadFile(daemonJSON); err != nil || !strings.Contains(string(b), "--network=host") || !strings.Contains(string(b), "--debug") || strings.Contains(string(b), "--network=sandbox") {
+		t.Fatalf("migration lost custom args or retained netstack: %q, %v", b, err)
 	}
 
 	if out, code := run("setup-runtime", "--name", "runsc", "--path", "/usr/local/bin/runsc2", "--daemon-json", daemonJSON); code != 0 || !strings.Contains(out, "changed") {

@@ -516,9 +516,29 @@ gv_wait_docker() {
 	return 1
 }
 
-# gv_restart_docker: Docker loads new runtimes only on a restart, which restarts running
-# containers unless live-restore is on. Asks when containers run; returns 1 when not restarted.
+# Load runtime changes by reload first, keeping running containers alive. Older Docker
+# versions or service units may need a restart; ask before restarting apps without live-restore.
+gv_runtime_loaded() {
+	if [ "${1:-present}" = absent ]; then
+		gv_loaded=$(docker info --format '{{if index .Runtimes "runsc"}}present{{else}}absent{{end}}' 2>/dev/null) || return 1
+		[ "$gv_loaded" = absent ]
+	else
+		"$GV_AGENT" setup-runtime --check --name runsc >/dev/null 2>&1
+	fi
+}
+
 gv_restart_docker() {
+	if systemctl reload docker.service >/dev/null 2>&1; then
+		gv_reload_attempt=0
+		while [ "$gv_reload_attempt" -lt 5 ]; do
+			if gv_runtime_loaded "${1:-present}"; then
+				info "Docker loaded the runtime configuration by reload; running containers were not restarted"
+				return 0
+			fi
+			gv_reload_attempt=$((gv_reload_attempt + 1))
+			sleep 1
+		done
+	fi
 	gv_running=$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')
 	gv_live=$(docker info --format '{{.LiveRestoreEnabled}}' 2>/dev/null || echo false)
 	if [ "$gv_running" != 0 ]; then
@@ -533,6 +553,47 @@ gv_restart_docker() {
 	gv_wait_docker
 }
 
+# A private bridge exercises Docker's real embedded DNS and service-to-service HTTP. The
+# subshell owns its cleanup trap so it cannot replace the enclosing installer's trap.
+gv_smoke() (
+	gv_image=busybox:1.37
+	# A registry outage is not evidence that a registered runtime is broken.
+	docker image inspect "$gv_image" >/dev/null 2>&1 || docker pull "$gv_image" >/dev/null 2>&1 || exit 2
+	gv_probe_dir=$(mktemp -d "$TMP/gvisor-probe.XXXXXXXX") || exit 2
+	gv_probe_name="berth-gvisor-$(basename "$gv_probe_dir")"
+	gv_network=''; gv_server=''; gv_client=''
+	trap '[ -z "$gv_client" ] || docker rm -f "$gv_client" >/dev/null 2>&1; [ -z "$gv_server" ] || docker rm -f "$gv_server" >/dev/null 2>&1; [ -z "$gv_network" ] || docker network rm "$gv_network" >/dev/null 2>&1; rmdir "$gv_probe_dir"' 0
+	trap 'exit 1' HUP INT TERM
+	gv_network=$(docker network create "$gv_probe_name") || exit 2
+	gv_server=$(docker create --runtime=runsc --network "$gv_network" --network-alias berth-dns-target --cap-drop ALL --security-opt no-new-privileges "$gv_image" httpd -f -p 8080 -h /etc) || exit 1
+	gv_client=$(docker create --runtime=runsc --network "$gv_network" --cap-drop ALL --security-opt no-new-privileges "$gv_image" sleep 60) || exit 1
+	docker start "$gv_server" "$gv_client" >/dev/null || exit 1
+	docker exec "$gv_client" nslookup -timeout=2 berth-dns-target 127.0.0.11 >/dev/null 2>&1 || exit 1
+	docker exec "$gv_client" wget -q -T 5 -O /dev/null http://berth-dns-target:8080/hostname >/dev/null 2>&1
+)
+
+gv_verify() {
+	gv_result=0
+	gv_smoke || gv_result=$?
+	case "$gv_result" in
+	0)
+		GV_READY=1
+		info "Docker runs containers with runsc; bridge DNS and service HTTP passed"
+		;;
+	2)
+		warn "could not prepare the gVisor network probe (image download or temporary directory); runtime left unchanged, rerun the installer to verify"
+		;;
+	*)
+		warn "gVisor bridge DNS/HTTP failed; disabling runsc for new containers"
+		if "$GV_AGENT" setup-runtime --remove --name runsc >/dev/null 2>&1 && gv_restart_docker absent; then
+			GV_NEW=1
+		else
+			warn "could not disable runsc in the running daemon; check Docker before deploying new containers"
+		fi
+		;;
+	esac
+}
+
 gvisor_setup() {
 	GV_SOURCE=''
 	GV_READY=0
@@ -541,7 +602,7 @@ gvisor_setup() {
 	if "$GV_AGENT" setup-runtime --check --name runsc >/dev/null 2>&1; then
 		gv_bin=$(command -v runsc 2>/dev/null || true)
 		info "Docker already has the runsc runtime${gv_bin:+ ($(gv_version "$gv_bin"))}"
-		GV_READY=1
+		gv_verify
 		return 0
 	fi
 	gv_bin=$(command -v runsc 2>/dev/null || true)
@@ -584,17 +645,8 @@ gvisor_setup() {
 		warn "Docker restarted but does not list the runsc runtime (docker info); containers use runc"
 		return 0
 	fi
-	if docker run --rm --runtime=runsc --network=none busybox:1.37 true >/dev/null 2>&1; then
-		GV_READY=1
-		GV_NEW=1
-		info "Docker runs containers with runsc (smoke test passed)"
-		return 0
-	fi
-	# Registered but broken would make every deploy fail: take it out again.
-	warn "a test container failed under runsc; removing the runtime from Docker so containers use runc"
-	"$GV_AGENT" setup-runtime --remove --name runsc >/dev/null 2>&1 || true
-	gv_systemctl_restart_docker >/dev/null 2>&1 || true
-	gv_wait_docker || true
+	GV_NEW=1
+	gv_verify
 	return 0
 }
 # ---- END gvisor ----

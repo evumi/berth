@@ -1,5 +1,7 @@
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
+  ProjectHTTPS,
+ DatabaseRows,
   AuditEntry,
   BerthNode,
   CapabilityName,
@@ -77,6 +79,7 @@ import type {
   PanelDomainState,
   Template,
   UpdateSettingsInput,
+  UpdateAppInstallations,
   UpdateStatus,
   User,
   Variable,
@@ -272,7 +275,16 @@ const envp = (org: string, project: string, env: string) => `${o(org)}/projects/
 const qp = (org: string, project: string, env: string) => `${envp(org, project, env)}/queues`
 const ap = (org: string, project: string, env: string) => `${envp(org, project, env)}/alarms`
 
+const httpsPath=(org:string,project:string)=>org&&project?`/orgs/${id(org)}/projects/${id(project)}/https`:'/platform/https'
 export const api = {
+ setPlatformDNSProvider:(provider_id:string)=>request<ProjectHTTPS>('/platform/https/default-provider',{method:'PUT',body:{provider_id}}),
+ browseDatabase: (org:string,service:string,environment:string,body:{collection?:string;schema?:string;offset?:number;cursor?:string},signal?:AbortSignal)=>request<DatabaseRows>(`${o(org)}/services/${id(service)}/data`,{method:'POST',query:{environment},body,signal}),
+  projectHTTPS: (org: string, project: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}`),
+  saveDNSProvider: (org: string, project: string, body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string }) => request<ProjectHTTPS>(`${httpsPath(org,project)}/providers`, { method: 'PUT', body }),
+  testDNSProvider: (org: string, project: string, id: string) => request<{ok: boolean}>(`${httpsPath(org,project)}/providers/${id}/test`, { method: 'POST' }),
+  requestCertificates: (org: string, project: string, provider_id: string, names: string[]) => request<ProjectHTTPS>(`${httpsPath(org,project)}/certificates`, { method: 'POST', body: { provider_id, names } }),
+  retryProjectCertificate: (org: string, project: string, id: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}/certificates/${id}/retry`, { method: 'POST' }),
+
   // Auth and account
   setupStatus: () => request<{ needs_setup: boolean }>('/setup'),
   setup: (body: { email: string; password: string; name: string; org_name: string }) =>
@@ -412,6 +424,8 @@ export const api = {
       method: 'POST',
       body: headSha ? { head_sha: headSha } : {},
     }),
+  resumeEnvironment: (org: string, env: string) =>
+    request<Environment>(`${o(org)}/environments/${id(env)}/resume`, { method: 'POST' }),
   wakeEnvironment: (org: string, env: string) =>
     request<Environment>(`${o(org)}/environments/${id(env)}/wake`, { method: 'POST' }),
 
@@ -431,7 +445,7 @@ export const api = {
   serviceCheck: (org: string, service: string) =>
     list<CheckHint>(`${o(org)}/services/${id(service)}/check`),
 
-  // Variables (write-only: values go in, never come out)
+  // Variables: lists are masked; reveals require an explicit POST.
   // Config (project configuration, per environment)
   config: (org: string, project: string, env: string) =>
     request<ConfigDocument>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/config`),
@@ -460,6 +474,8 @@ export const api = {
     }),
 
   variables: (org: string, env: string) => list<Variable>(`${o(org)}/environments/${id(env)}/variables`),
+  revealVariable: (org: string, env: string, variable: string, signal?: AbortSignal) =>
+    request<{ id: string; value: string }>(`${o(org)}/environments/${id(env)}/variables/${id(variable)}/reveal`, { method: 'POST', signal }),
   putVariables: (org: string, env: string, items: VariableInput[]) =>
     request<List<Variable>>(`${o(org)}/environments/${id(env)}/variables`, { method: 'PUT', body: { items } }),
   deleteVariable: (org: string, variable: string) =>
@@ -517,6 +533,7 @@ export const api = {
   // Updates (platform admin)
   updates: () => request<UpdateStatus>('/updates'),
   checkUpdates: () => request<UpdateStatus>('/updates/check', { method: 'POST' }),
+  updateAppInstallations: () => request<UpdateAppInstallations>('/updates/github-installations'),
   patchUpdateSettings: (body: UpdateSettingsInput) => request<UpdateStatus>('/updates/settings', { method: 'PATCH', body }),
   setUpdateToken: (token: string) => request<UpdateStatus>('/updates/token', { method: 'PUT', body: { token } }),
   clearUpdateToken: () => request<UpdateStatus>('/updates/token', { method: 'DELETE' }),

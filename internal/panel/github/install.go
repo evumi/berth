@@ -216,6 +216,7 @@ const instTTL = time.Minute
 func (a *App) cachedInstallation(ctx context.Context, id int64) (*Installation, error) {
 	now := a.cfg.Now()
 	a.mu.Lock()
+	epoch, revision := a.epoch, a.revisions[id]
 	if c, ok := a.insts[id]; ok && now.Sub(c.at) < instTTL {
 		a.mu.Unlock()
 		return c.inst, nil
@@ -226,6 +227,10 @@ func (a *App) cachedInstallation(ctx context.Context, id int64) (*Installation, 
 		return nil, err
 	}
 	a.mu.Lock()
+	if epoch != a.epoch || revision != a.revisions[id] {
+		a.mu.Unlock()
+		return nil, errAccessChanged
+	}
 	a.insts[id] = cachedInst{inst: inst, at: now}
 	a.mu.Unlock()
 	return inst, nil

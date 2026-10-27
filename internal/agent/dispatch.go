@@ -55,6 +55,7 @@ type dispatcher struct {
 
 	updater *selfUpdater // UpdateAgent (self-update); nil: refused
 
+	browse DatabaseBrowser
 	valkey ValkeyRunner // ValkeyExec (project Valkey admin commands); nil: refused
 
 	// One-off jobs (RunJob) and HTTP deliveries (InvokeHTTP) get their own slots: a job may run
@@ -62,6 +63,10 @@ type dispatcher struct {
 	jobSem  chan struct{}
 	httpSem chan struct{}
 	jobs    jobTable
+}
+
+type DatabaseBrowser interface {
+	Browse(context.Context, *agentpb.DatabaseBrowse) (*agentpb.DatabaseBrowseResult, error)
 }
 
 // ValkeyRunner runs ValkeyExec (*valkey.Runner).
@@ -96,8 +101,16 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Ok: true})
 		return
 	case *agentpb.PanelMessage_CancelJob:
-		d.jobs.cancel(c.CancelJob.GetRunId())
-		d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Ok: true})
+		if c.CancelJob.GetOrgId() == "" {
+			res := d.cancelJob(agentCtx, c.CancelJob)
+			res.RequestId = id
+			d.result(agentCtx, res)
+			return
+		}
+		go func() { res := d.cancelJob(agentCtx, c.CancelJob); res.RequestId = id; d.result(agentCtx, res) }()
+		return
+	case *agentpb.PanelMessage_InspectJob:
+		go func() { res := d.inspectJob(sessCtx, c.InspectJob); res.RequestId = id; d.result(sessCtx, res) }()
 		return
 	case nil:
 		d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Error: "unknown command"})
@@ -115,9 +128,20 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 	}
 
 	_, isLogs := msg.GetCmd().(*agentpb.PanelMessage_Logs)
+	// Browsing is ephemeral: queue time consumes its budget, and a disconnected
+	// requester must not start a database client later. Durable commands keep agentCtx.
+	browseCtx := sessCtx
+	var browseCancel context.CancelFunc
+	if msg.GetDatabaseBrowse() != nil {
+		browseCtx, browseCancel = context.WithTimeout(sessCtx, 10*time.Second)
+	}
 	go func() {
 		sem := d.cmdSem
 		ctx := agentCtx
+		if browseCancel != nil {
+			defer browseCancel()
+			ctx = browseCtx
+		}
 		if isLogs {
 			// log streams belong to the stream that asked for them
 			sem, ctx = d.logSem, sessCtx
@@ -139,6 +163,10 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			return
 		}
 		defer func() { <-sem }()
+		if ctx.Err() != nil {
+			d.cache.finish(id, entry, &agentpb.CommandResult{RequestId: id, Error: "command expired"}, false)
+			return
+		}
 
 		if isLogs {
 			var cancel context.CancelFunc
@@ -151,6 +179,9 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		// A command cut short by shutdown/disconnect is not cached, so its retry runs again.
 		// StopStream on a log stream is a normal end.
 		keep := ctx.Err() == nil
+		if msg.GetDatabaseBrowse() != nil {
+			keep = false
+		} // database rows must not remain in the result cache
 		if isLogs {
 			keep = keep || d.streamStopped(id)
 			d.removeStream(id)
@@ -312,7 +343,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_Remove:
 		if c.Remove.GetContainerId() == "" && c.Remove.GetInstanceId() == "" && c.Remove.GetJobRunId() != "" {
-			return d.removeJob(ctx, c.Remove.GetJobRunId())
+			return d.removeJob(ctx, c.Remove.GetJobRunId(), c.Remove.GetOrgId())
 		}
 		if c.Remove.GetContainerId() == "" && c.Remove.GetInstanceId() != "" {
 			ri, okRI := d.rt.(InstanceRemover)
@@ -456,6 +487,15 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Backup{Backup: r}}
 
+	case *agentpb.PanelMessage_DatabaseBrowse:
+		if d.browse == nil {
+			return &agentpb.CommandResult{Error: "database browsing requires an updated node agent"}
+		}
+		out, err := d.browse.Browse(ctx, c.DatabaseBrowse)
+		if err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DatabaseBrowse{DatabaseBrowse: out}}
 	case *agentpb.PanelMessage_Valkey:
 		if d.valkey == nil {
 			return &agentpb.CommandResult{Error: "the project Valkey is not available on this node"}

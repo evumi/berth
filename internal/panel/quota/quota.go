@@ -1,5 +1,6 @@
 // Package quota enforces per-org limits in one place: number of services, the configured
-// CPU and memory footprint (replicas x per-instance limits summed over every service), and
+// CPU and memory footprint (CPU reservations for inherited capacity; explicit CPU quotas
+// and memory use per-instance limits, multiplied by replicas), and
 // the number of preview environments. Every path that adds or grows services (service
 // create/update, compose and template import, database create, deployment creation) calls it.
 //
@@ -85,10 +86,11 @@ func (c Checker) Resolve(ctx context.Context, o *core.Org) (core.Org, error) {
 
 // Usage is an org's configured footprint.
 type Usage struct {
-	Services int `json:"services"`
-	MemoryMB int `json:"memory_mb"`
-	CPUMilli int `json:"cpu_milli"`
-	Previews int `json:"previews"`
+	Services        int `json:"services"`
+	MemoryMB        int `json:"memory_mb"`
+	CPUMilli        int `json:"cpu_milli"`
+	CPURequestMilli int `json:"cpu_request_milli"`
+	Previews        int `json:"previews"`
 }
 
 // ReadUsage is the configured org footprint shown by the API, using the enforcement rules.
@@ -101,12 +103,28 @@ func ReadUsage(ctx context.Context, os store.OrgStore) (Usage, error) {
 	return u, err
 }
 
-func footprint(s *core.Service) (mem, cpu int) {
+func footprint(s *core.Service) (mem, cpu, request int) {
 	r := s.Replicas
 	if r < 1 {
 		r = 1
 	}
-	return r * s.Resources.MemoryMB, r * s.Resources.CPUMilli
+	return r * s.Resources.MemoryMB, r * s.Resources.CPUMilli, r * s.Resources.CPURequest()
+}
+
+// CPUAccounting preserves explicit quota policy while allowing idle services to share
+// physical CPU. Standalone callers without capacity keep the legacy limits policy.
+func (c Checker) CPUAccounting(o *core.Org) string {
+	if c.Capacity != nil && o.MaxCPUMilli <= 0 && c.Defaults.MaxCPUMilli <= 0 {
+		return "requests"
+	}
+	return "limits"
+}
+
+func (c Checker) cpuUsage(o *core.Org, u Usage) (int, string) {
+	if c.CPUAccounting(o) == "requests" {
+		return u.CPURequestMilli, "reservation"
+	}
+	return u.CPUMilli, "limit"
 }
 
 // usage sums every service of the org except those whose id is in skip.
@@ -118,19 +136,25 @@ func usage(ctx context.Context, os store.OrgStore, skip map[string]bool) (Usage,
 	}
 	for _, p := range projects {
 		svcs, err := os.Services(ctx, p.ID)
+		if full, ok := os.(interface {
+			QuotaServices(context.Context, string) ([]core.Service, error)
+		}); ok {
+			svcs, err = full.QuotaServices(ctx, p.ID)
+		}
 		if err != nil {
 			return u, err
 		}
 		for i := range svcs {
 			// Background preview checks use the raw store, whereas API callers use a
-			// filtered store. Platform services must not change the tenant quota in either.
-			if svcs[i].Platform != "" || skip[svcs[i].ID] {
+			// filtered store. Shared Valkey is exempt; dedicated storage counts in both.
+			if svcs[i].Platform == core.PlatformValkey || skip[svcs[i].ID] {
 				continue
 			}
-			m, c := footprint(&svcs[i])
+			m, c, request := footprint(&svcs[i])
 			u.Services++
 			u.MemoryMB += m
 			u.CPUMilli += c
+			u.CPURequestMilli += request
 		}
 	}
 	return u, nil
@@ -160,10 +184,11 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 	}
 	existing := u.Services
 	for _, s := range svcs {
-		m, cp := footprint(s)
+		m, cp, request := footprint(s)
 		u.Services++
 		u.MemoryMB += m
 		u.CPUMilli += cp
+		u.CPURequestMilli += request
 	}
 	// Updates of existing services never fail on the count, only on resources.
 	added := 0
@@ -172,13 +197,14 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 			added++
 		}
 	}
+	cpu, accounting := c.cpuUsage(o, u)
 	switch {
 	case added > 0 && existing+len(svcs) > q.MaxServices:
 		return &Error{fmt.Sprintf("the org has reached its limit of %d services (it has %d; this would add %d)", q.MaxServices, existing+len(svcs)-added, added)}
 	case u.MemoryMB > q.MaxMemoryMB:
 		return &Error{fmt.Sprintf("the org's services would use %d MB of memory (replicas x memory limit); the limit is %d MB", u.MemoryMB, q.MaxMemoryMB)}
-	case u.CPUMilli > q.MaxCPUMilli:
-		return &Error{fmt.Sprintf("the org's services would use %d millicores (replicas x CPU limit); the limit is %d", u.CPUMilli, q.MaxCPUMilli)}
+	case cpu > q.MaxCPUMilli:
+		return &Error{fmt.Sprintf("the org's services would use %d millicores (replicas x CPU %s); the limit is %d", cpu, accounting, q.MaxCPUMilli)}
 	}
 	return nil
 }
@@ -239,11 +265,12 @@ func (c Checker) CheckDeployment(ctx context.Context, os store.OrgStore, svc *co
 	if err != nil {
 		return err
 	}
+	cpu, accounting := c.cpuUsage(o, u)
 	switch {
 	case u.MemoryMB > q.MaxMemoryMB:
 		return &Error{fmt.Sprintf("cannot deploy %s: the org's services use %d MB of memory; the limit is %d MB. Reduce replicas or memory limits", svc.Name, u.MemoryMB, q.MaxMemoryMB)}
-	case u.CPUMilli > q.MaxCPUMilli:
-		return &Error{fmt.Sprintf("cannot deploy %s: the org's services use %d millicores; the limit is %d. Reduce replicas or CPU limits", svc.Name, u.CPUMilli, q.MaxCPUMilli)}
+	case cpu > q.MaxCPUMilli:
+		return &Error{fmt.Sprintf("cannot deploy %s: the org's services use %d millicores; the limit is %d. Reduce replicas or CPU %ss", svc.Name, cpu, q.MaxCPUMilli, accounting)}
 	case u.Services > q.MaxServices:
 		return &Error{fmt.Sprintf("cannot deploy %s: the org has %d services; the limit is %d", svc.Name, u.Services, q.MaxServices)}
 	}
@@ -280,7 +307,7 @@ func previewCount(ctx context.Context, os store.OrgStore) (int, error) {
 			return 0, err
 		}
 		for _, e := range envs {
-			if e.Kind == core.EnvPreview && e.Status != core.EnvDeleted {
+			if e.Kind == core.EnvPreview && !e.Status.RemovesData() {
 				n++
 			}
 		}

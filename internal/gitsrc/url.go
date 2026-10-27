@@ -194,7 +194,7 @@ func (e *scrubbedError) Error() string { return e.msg }
 
 func (e *scrubbedError) Is(target error) bool {
 	switch target {
-	case ErrInvalidURL, ErrInvalidRef, ErrPathEscape, ErrTooLarge, netguard.ErrNotAllowed, errContextCanceled, errDeadline:
+	case ErrInvalidURL, ErrInvalidRef, ErrPathEscape, ErrTooLarge, ErrStalled, netguard.ErrNotAllowed, errContextCanceled, errDeadline:
 		return errors.Is(e.cause, target)
 	}
 	return false

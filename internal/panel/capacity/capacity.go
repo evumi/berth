@@ -12,8 +12,8 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-// ReservePercent is a planning allowance for the OS and platform processes, rounded up
-// separately for each node and resource. It is not a scheduler-enforced reservation.
+// ReservePercent is the OS/platform allowance, rounded up per resource. CPU placement
+// enforces the same budget; memory remains a quota planning budget.
 const ReservePercent = 10
 
 type Resources struct {
@@ -28,6 +28,7 @@ type KnownResources struct {
 }
 
 type Summary struct {
+	CPULimitMilli  *int           `json:"cpu_limit_milli"`
 	Hardware       Resources      `json:"hardware"`
 	Reserved       Resources      `json:"reserved"`
 	Allocatable    Resources      `json:"allocatable"`
@@ -39,6 +40,7 @@ type Summary struct {
 }
 
 type Node struct {
+	CPULimitMilli      *int            `json:"cpu_limit_milli"`
 	ID                 string          `json:"id"`
 	Name               string          `json:"name"`
 	Status             core.NodeStatus `json:"status"`
@@ -87,9 +89,8 @@ func (s Service) Inventory(ctx context.Context) (Snapshot, error) {
 	return s.inventory(ctx)
 }
 
-// Snapshot adds the current configured limit of each live instance to the hardware inventory.
-// Starting and draining instances count too: their containers may still consume resources.
-// Services can change before redeploy, so allocation is an estimate, not a container limit readback.
+// Snapshot sums live instance CPU reservations and memory limits. Starting and draining
+// instances count too. Legacy instances lack snapshots and use current service settings.
 func (s Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	snap, err := s.inventory(ctx)
 	if err != nil {
@@ -102,9 +103,11 @@ func (s Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	byID := make(map[string]*Node, len(snap.Nodes))
 	for i := range snap.Nodes {
 		snap.Nodes[i].Allocated = known(Resources{})
+		snap.Nodes[i].CPULimitMilli = new(int)
 		byID[snap.Nodes[i].ID] = &snap.Nodes[i]
 	}
 	snap.Summary.Allocated = known(Resources{})
+	snap.Summary.CPULimitMilli = new(int)
 	snap.Summary.Available = known(Resources{})
 	type serviceKey struct{ org, service string }
 	limits := map[serviceKey]*core.Resources{}
@@ -114,8 +117,12 @@ func (s Service) Snapshot(ctx context.Context) (Snapshot, error) {
 			continue // A removed node is no longer capacity, even if an old instance row remains.
 		}
 		key := serviceKey{inst.OrgID, inst.ServiceID}
-		r, seen := limits[key]
-		if !seen {
+		r := inst.Resources
+		cached, seen := limits[key]
+		if r == nil && seen {
+			r = cached
+		}
+		if r == nil && !seen {
 			svc, err := s.Store.Org(inst.OrgID).Service(ctx, inst.ServiceID)
 			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return Snapshot{}, fmt.Errorf("read resource allocation: %w", err)
@@ -130,9 +137,11 @@ func (s Service) Snapshot(ctx context.Context) (Snapshot, error) {
 			// A deletion racing this snapshot, or a platform-managed instance without a
 			// service row, makes its node's allocation unknown rather than artificially free.
 			n.Allocated = KnownResources{}
+			n.CPULimitMilli = nil
 			continue
 		}
-		addKnown(&n.Allocated.CPUMilli, max(0, r.CPUMilli))
+		addKnown(&n.Allocated.CPUMilli, r.CPURequest())
+		addKnown(&n.CPULimitMilli, max(0, r.CPUMilli))
 		addKnown(&n.Allocated.MemoryMB, max(0, r.MemoryMB))
 	}
 	for i := range snap.Nodes {
@@ -142,6 +151,7 @@ func (s Service) Snapshot(ctx context.Context) (Snapshot, error) {
 		}
 		n.Available = KnownResources{remaining(n.Allocatable.CPUMilli, n.Allocated.CPUMilli), remaining(n.Allocatable.MemoryMB, n.Allocated.MemoryMB)}
 		sumKnown(&snap.Summary.Allocated.CPUMilli, n.Allocated.CPUMilli)
+		sumKnown(&snap.Summary.CPULimitMilli, n.CPULimitMilli)
 		sumKnown(&snap.Summary.Allocated.MemoryMB, n.Allocated.MemoryMB)
 		sumKnown(&snap.Summary.Available.CPUMilli, n.Available.CPUMilli)
 		sumKnown(&snap.Summary.Available.MemoryMB, n.Available.MemoryMB)

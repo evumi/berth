@@ -53,7 +53,8 @@ func Open(path string) (*DB, error) {
 	v.Add("_pragma", "busy_timeout(10000)")
 	v.Add("_pragma", "journal_mode(WAL)")
 	v.Add("_pragma", "foreign_keys(1)")
-	v.Add("_pragma", "synchronous(NORMAL)")
+	// A committed task transition must survive an OS crash before we discard agent evidence.
+	v.Add("_pragma", "synchronous(FULL)")
 	// IMMEDIATE avoids SQLITE_BUSY on read->write lock upgrades, which busy_timeout cannot fix.
 	v.Add("_txlock", "immediate")
 	db, err := sql.Open("sqlite", "file:"+path+"?"+v.Encode())

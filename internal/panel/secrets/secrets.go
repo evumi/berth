@@ -98,8 +98,8 @@ type Box struct {
 	deks map[string]cipher.AEAD
 }
 
-// New builds a Box from a 32-byte KEK. keys may be nil if only cert-key or NewOrgKey
-// operations are needed.
+// New builds a Box from a 32-byte KEK. keys may be nil for cert-key, NewOrgKey,
+// or VerifyOrgKey operations.
 func New(kek []byte, keys KeySource) (*Box, error) {
 	if len(kek) != keySize {
 		return nil, fmt.Errorf("secrets: KEK must be %d bytes", keySize)
@@ -411,6 +411,44 @@ func (b *Box) RevealDatabaseCredentials(ctx context.Context, os store.OrgStore, 
 		clear(pt)
 	}
 	return out, nil
+}
+
+// RevealVariable decrypts one explicitly requested user variable. The caller enforces role,
+// CSRF, rate limits and auditing; scope and platform-service checks are repeated here.
+func (b *Box) RevealVariable(ctx context.Context, os store.OrgStore, envID, variableID string) (string, error) {
+	e, err := os.Environment(ctx, envID)
+	if err != nil {
+		return "", err
+	}
+	vars, err := os.Variables(ctx, envID)
+	if err != nil {
+		return "", err
+	}
+	for i := range vars {
+		v := &vars[i]
+		if v.ID != variableID {
+			continue
+		}
+		if v.OrgID != os.OrgID() || v.EnvironmentID != e.ID || v.ProjectID != e.ProjectID {
+			return "", core.ErrNotFound
+		}
+		if v.ServiceID != "" {
+			svc, err := os.Service(ctx, v.ServiceID)
+			if err != nil {
+				return "", err
+			}
+			if svc.Platform != "" || svc.ProjectID != e.ProjectID {
+				return "", core.ErrNotFound
+			}
+		}
+		pt, err := b.DecryptVariable(ctx, v)
+		if err != nil {
+			return "", err
+		}
+		defer clear(pt)
+		return string(pt), nil
+	}
+	return "", core.ErrNotFound
 }
 
 func certAAD(certID string) []byte { return []byte("berth-cert|" + certID) }

@@ -1,0 +1,115 @@
+import type { Domain } from '@/lib/types'
+import type { StorageObject, StorageView } from '@/lib/storage'
+import * as F from './fixtures'
+
+type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
+type Hooks = {
+  on: (method: string, pattern: string, handler: Handler) => void
+  json: (status: number, body?: unknown) => Response
+  err: (status: number, code: string, message: string, field?: string) => Response
+  role: () => string | undefined
+  flag: (name: string, fallback: string) => string
+}
+const views = new Map<string, StorageView>()
+const objects = new Map<string, StorageObject[]>()
+const domains = new Map<string, Domain[]>()
+let seq = 0
+const now = () => new Date().toISOString()
+const rid = (prefix: string) => `${prefix}_storage_${++seq}`
+
+export function storageMockView(project: string, environment = 'env_shop_prod', state = 'ready'): StorageView {
+  const key = `${project}/${environment}`
+  if (!views.has(key)) {
+    const id = `bucket_${environment}`
+    const active = project === 'prj_shop' && state !== 'off'
+    views.set(key, {
+      enabled: active, status: active ? state === 'failed' ? 'failed' : state === 'provisioning' ? 'provisioning' : 'ready' : 'none',
+      error: state === 'failed' ? 'The storage node is offline.' : '',
+      ownership: 'managed', service_id: active ? 'svc_storage' : '', node_id: active ? 'node_tokyo1' : '',
+      endpoint: active ? 'https://s3-shop.example.com' : '', region: 'us-east-1', default_domain: active ? 's3-shop.example.com' : '',
+      replica_nodes: [{ id: 'node_tokyo2', name: 'tokyo-2' }, { id: 'node_home', name: 'home-nas' }],
+      candidates: [{ service_id: 'svc_vaults3', name: 'vaults3-existing' }],
+      buckets: active && environment === 'env_shop_prod' ? [{ id, name: 'uploads', environment_id: environment, public: false, cors: [], created_at: now() }] : [],
+      bindings: [], replicas: [],
+    })
+    objects.set(id, [
+      { key: 'hello.txt', size: 16, last_modified: now(), content_type: 'text/plain', etag: 'sample-text' },
+      { key: 'photo.png', size: 28531, last_modified: now(), content_type: 'image/png', etag: 'sample-image' },
+      { key: 'images/中文 + #?.png', size: 1234, last_modified: now(), content_type: 'image/png' },
+      ...Array.from({ length: 105 }, (_, i) => ({ key: `reports/report-${String(i + 1).padStart(3, '0')}.txt`, size: i + 1, last_modified: now(), content_type: 'text/plain' })),
+    ])
+  }
+  return views.get(key)!
+}
+
+export function installStorageMock({ on, json, err, role, flag }: Hooks) {
+  const base = '/orgs/:org/projects/:project/storage'
+  function view(m: RegExpMatchArray, url: URL): StorageView | Response {
+    const project = F.projects.find((p) => p.id === m[2] && p.org_id === m[1])
+    const environment = url.searchParams.get('environment') || F.environments.find((e) => e.project_id === project?.id && e.kind === 'production')?.id
+    if (!project || !environment || !F.environments.some((e) => e.id === environment && e.project_id === project.id)) return err(404, 'not_found', 'Project or environment not found')
+    return storageMockView(project.id, environment, flag('storage', 'ready'))
+  }
+  const register = (method: string, suffix: string, handler: (v: StorageView, m: RegExpMatchArray, b: any, url: URL) => Response) => on(method, base + suffix, (m, b, url) => {
+    const v = view(m, url)
+    if (v instanceof Response) return v
+    if (method !== 'GET' && role() === 'viewer') return err(403, 'forbidden', 'Members only')
+    if (suffix && !v.enabled) return err(404, 'capability_disabled', 'Storage is disabled')
+    if (suffix && v.status !== 'ready') return err(503, 'unavailable', 'Storage is not ready')
+    if (suffix.includes('/buckets/:bucket') && !v.buckets.some((x) => x.id === decodeURIComponent(m[3]!))) return err(404, 'not_found', 'Bucket not found')
+    return handler(v, m, b, url)
+  })
+  register('GET', '', (v) => json(200, v))
+  register('PUT', '', (v, m, b) => {
+    if (b.mode === 'attached' && (!b.service_id || !b.access_key || !b.secret_key)) return err(422, 'invalid', 'Administrator credentials are required')
+    for (const [key, item] of views) if (key.startsWith(`${m[2]}/`)) Object.assign(item, { enabled: !!b.enabled, status: b.enabled ? 'ready' : 'disabled', ownership: b.mode || item.ownership, service_id: b.service_id || item.service_id || 'svc_storage', node_id: 'node_tokyo1', endpoint: 'https://s3-shop.example.com', default_domain: 's3-shop.example.com', error: '' })
+    return json(200, v)
+  })
+  register('POST', '/buckets', (v, _m, b, url) => {
+    if (v.buckets.some((x) => x.name === b.name)) return err(409, 'conflict', 'Bucket already registered')
+    const bucket = { id: rid('bucket'), name: b.name, environment_id: url.searchParams.get('environment') || 'env_shop_prod', public: false, cors: [], created_at: now() }
+    v.buckets.push(bucket); objects.set(bucket.id, [])
+    return json(201, bucket)
+  })
+  register('PATCH', '/buckets/:bucket', (v, m, b) => { const bucket = v.buckets.find((x) => x.id === m[3])!; Object.assign(bucket, b); return json(200, bucket) })
+  register('GET', '/buckets/:bucket/objects', (_v, m, _b, url) => {
+    const prefix = url.searchParams.get('prefix') || ''
+    const matching = (objects.get(m[3]!) || []).filter((o) => o.key.startsWith(prefix)).sort((a, b) => a.key.localeCompare(b.key))
+    const folders = [...new Set(matching.filter((o) => o.key.slice(prefix.length).includes('/')).map((o) => prefix + o.key.slice(prefix.length).split('/')[0] + '/'))]
+    const direct = matching.filter((o) => !o.key.slice(prefix.length).includes('/'))
+    const start = Number(url.searchParams.get('cursor') || 0)
+    const limit = Number(url.searchParams.get('limit') || 100)
+    return json(200, { items: direct.slice(start, start + limit), prefixes: start ? [] : folders, next: start + limit < direct.length ? String(start + limit) : '' })
+  })
+  register('POST', '/buckets/:bucket/presign', (_v, m, b) => json(200, { url: `https://storage.mock/${encodeURIComponent(m[3]!)}/${encodeURIComponent(b.key)}`, method: b.method, headers: b.content_type ? { 'Content-Type': b.content_type } : {}, expires_at: new Date(Date.now() + 300_000).toISOString() }))
+  register('POST', '/buckets/:bucket/objects/delete', (_v, m, b) => { objects.set(m[3]!, (objects.get(m[3]!) || []).filter((o) => !b.keys.includes(o.key))); return json(204) })
+  register('POST', '/bindings', (v, _m, b, url) => {
+    if (!v.buckets.some((x) => x.id === b.bucket)) return err(404, 'not_found', 'Bucket not found')
+    const binding = { id: rid('binding'), ...b, environment_id: url.searchParams.get('environment') || 'env_shop_prod' }
+    v.bindings = v.bindings.filter((x) => x.service_id !== b.service_id); v.bindings.push(binding)
+    return json(201, binding)
+  })
+  register('DELETE', '/bindings/:binding', (v, m) => { v.bindings = v.bindings.filter((x) => x.id !== m[3]); return json(204) })
+  register('GET', '/domains', (v, m) => json(200, { items: [{ id: 'default-s3-domain', org_id: m[1], service_id: v.service_id, environment_id: 'env_shop_prod', hostname: 's3-shop.example.com', cert_status: 'issued', generated: false, storage_endpoint: true, created_at: now() }, ...v.buckets.flatMap((b) => domains.get(b.id) || [])], next: '' }))
+  register('POST', '/domains', (v, m, b, url) => {
+    const domain: Domain = { id: rid('domain'), hostname: b.hostname, storage_bucket: v.buckets.find((x) => x.id === b.bucket)?.name, org_id: m[1]!, service_id: v.service_id!, environment_id: url.searchParams.get('environment') || 'env_shop_prod', generated: false, cert_status: 'issued', created_at: now() }
+    domains.set(b.bucket, [...(domains.get(b.bucket) || []), domain]); return json(201, domain)
+  })
+  register('DELETE', '/domains/:domain', (v, m) => { for (const b of v.buckets) domains.set(b.id, (domains.get(b.id) || []).filter((d) => d.id !== m[3])); return json(204) })
+  register('POST', '/replicas', (v, _m, b) => {
+    if (b.mode === 'node' && (!b.node_id || b.node_id === v.node_id)) return err(422, 'invalid', 'Choose another online worker')
+    const { access_key: _access, secret_key: _secret, ...settings } = b
+    const replica = { id: rid('replica'), ...settings, status: 'ready', objects_copied: 0, bytes_copied: 0 }
+    v.replicas.push(replica); return json(201, replica)
+  })
+  register('POST', '/replicas/:replica/sync', (v, m) => { const r = v.replicas.find((x) => x.id === m[3]); if (!r) return err(404, 'not_found', 'Sync target not found'); Object.assign(r, { status: 'ready', last_success_at: now(), objects_copied: 2, bytes_copied: 2048 }); return json(202) })
+  register('DELETE', '/replicas/:replica', (v, m) => { v.replicas = v.replicas.filter((x) => x.id !== m[3]); return json(204) })
+}
+
+/** Called only by the mock transport; no signed request leaves the browser. */
+export async function mockStorageUpload(url: string, file: File): Promise<void> {
+  const [, bucket, key] = new URL(url).pathname.split('/').map(decodeURIComponent)
+  if (!bucket || !key) throw new Error('Invalid mock upload')
+  const item = { key, size: file.size, content_type: file.type, last_modified: now() }
+  objects.set(bucket, [...(objects.get(bucket) || []).filter((o) => o.key !== key), item])
+}

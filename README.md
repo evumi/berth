@@ -13,14 +13,25 @@
 
 - **部署来源**：GitHub 仓库（有 Dockerfile 就用，没有就用 Railpack 自动识别）、Docker 镜像、docker-compose 导入、9 个开源应用模板（Umami、n8n、Uptime Kuma、Gitea、Ghost、Vaultwarden、Metabase、Memos、VaultS3）。
 - **不停机**：所有类型都是"新版本健康检查通过后再切流量"，支持蓝绿（默认）、滚动、金丝雀；有状态服务用先停后起。失败自动回滚，可以一键回到任意历史版本。
-- **PR 预览**：连上 GitHub App 后，每个 PR 一个独立环境和地址，PR 里自动评论链接；fork 来的 PR 要成员批准才部署；闲置自动休眠，有人访问再唤醒。预览变量独立，默认不继承生产变量。
+- **PR 预览**：连上 GitHub App 后，每个 PR 一个独立环境和地址，PR 里自动评论链接；fork 来的 PR 要成员批准才部署；默认 24 小时无成功访问后删除容器和数据，保留配置；点击恢复后重新创建空数据，访问链接不会自动分配资源。预览变量独立，默认不继承生产变量。
 - **数据库**：Postgres / MySQL / Redis / MongoDB / libSQL，部署项目时选择是否添加；凭据自动生成，连接地址注入到关联的服务；每天备份到 S3。
-- **多组织隔离**：每个查询都带组织 ID；变量按组织信封加密、只写不读、日志自动脱敏；每个项目环境一个独立网络；存储卷名只由服务端 ID 组成；构建缓存按组织隔离；节点上用 iptables 禁止用户容器访问内网和宿主机；有 gVisor 时用户容器默认跑在 gVisor 里。
+- **多组织隔离**：每个查询都带组织 ID；变量按组织信封加密、默认隐藏、成员可逐项查看，日志自动脱敏；每个项目环境一个独立网络；存储卷名只由服务端 ID 组成；构建缓存按组织隔离；节点上用 iptables 禁止用户容器访问内网和宿主机；有 gVisor 时用户容器默认跑在 gVisor 里。
 - **项目配置**：每个项目每个环境一份 JSON（功能开关、限额、地址等，不放机密），页面上看差异后保存、可回滚；应用通过注入的 `BERTH_CONFIG_URL` 和 `BERTH_CONFIG_TOKEN` 从本机 agent 读取，支持 ETag 和长轮询，控制面停了也能读；预览创建时复制生产的配置。
 - **KV、队列和闹钟**：按项目开关，共用每个项目一个平台托管的 Valkey，预览和生产的数据互不可见。KV 用任意 Redis 客户端连 `BERTH_KV_URL`。队列用法照 Cloudflare Queues：发消息、推送（成批 POST 到服务，带签名，非 2xx 按退避重试，用完次数进死信，可在页面重放）或拉取；闹钟照 Durable Object 的 `setAlarm`，按 key 设置、覆盖、取消，到点 POST 给环境的闹钟目标。投递由各节点的 agent 直接做，控制面停了也照常投递。SDK：npm `@evumi/berth`、Go `sdk/go/berth`。
 - **Cloudflare Queues REST 兼容**：在 Worker 之外用 Cloudflare Queues REST API 的代码（curl、fetch、官方 `cloudflare` SDK 的 push / bulkPush / pull / ack）只换地址和令牌就能用：平台内的应用用 `$BERTH_CONFIG_URL/client/v4` 和 `BERTH_CONFIG_TOKEN`，平台外用面板地址加 `/client/v4` 和项目设置里创建的 API 令牌（限定一个环境和发送 / 消费权限，可设过期、只显示一次、可吊销）。
 - **定时任务（Cron）**：项目设置里打开后，按 UTC 的 cron 表达式定时跑服务的命令（用当前线上镜像起一次性容器，变量、资源、gVisor 同服务，日志脱敏）或调用服务的 HTTP 路径（带 `Berth-Signature` 签名）；可在仓库根目录的 `berth.json` 里声明（随部署生效、回滚也回滚），兼容 `vercel.json` 的 `crons`；上一次没跑完就跳过、面板停机后最多补跑一次、可立即运行和取消。`berth.json` 的 `predeploy` 在切流量前用新镜像跑一次（比如数据库迁移），失败则旧版本继续服务。
+- **HTTPS 证书**：平台管理生成域名，项目管理自定义域名；两处均支持 Cloudflare、阿里云 DNS 和腾讯云 DNSPod，批量申请域名/通配符证书，自动续期和匹配复用；状态无需刷新即可更新。配置和权限见 [HTTPS 指南](docs/PROJECT-HTTPS.md)。
+- **数据库 Data 页**：成员可在线分页浏览数据，只执行固定读取操作，不开放任意 SQL 或公共 Studio 端口。
 - **运维**：实时日志、构建日志、CPU/内存/网络图表、通知（webhook / Slack / Telegram / 邮件）、配额、审计日志。
+- **任务恢复与控制面灾备**：Cron 命令在断线/重启后查询原容器接回结果，不盲目重跑；队列和闹钟成功返回前确认本机 AOF 落盘。控制面可用独立密钥加密备份到 S3，上传前完整恢复验证，支持 CLI 恢复到新目录；配置与边界见 [恢复指南](docs/RECOVERY.md)。
+
+### 平台变量只用于服务端
+
+Config、KV、Cron、Queues、Alarms 和对象存储的绑定变量只在服务容器和一次性任务启动时注入，不会自动传入构建。`BERTH_CONFIG_TOKEN`、含密码的 `BERTH_KV_URL`、`BERTH_SIGNING_SECRET`、平台生成的 `CRON_SECRET` 和 `BERTH_S3_*` 访问凭据都用于服务端，普通变量的「查看」接口也不会返回它们。
+
+浏览器需要 KV 数据时，由应用后端读取、校验访问权限，再返回所需字段；纯静态前端需要配套后端接口。KV 连接变量和密码不下发到浏览器。这个接入边界与 [Cloudflare Worker 内读取 KV](https://developers.cloudflare.com/kv/api/read-key-value-pairs/) 一致；[Vercel Redis](https://vercel.com/docs/redis) 通过集成向项目注入连接凭据。
+
+`@evumi/berth-config` 和 `@evumi/berth` 用在服务端代码，包括服务端组件、API 路由或 Worker。不要把平台变量复制到 `NEXT_PUBLIC_*`、`VITE_*`、打包器 `define`/环境变量映射、HTML、响应 JSON 或客户端 props。用户自行配置的构建变量仍可能被应用打包进前端；标记为 BuildKit secret 只控制传输方式，不能阻止应用代码把值写进产物。
 
 ## 本地开发（单机）
 
@@ -117,6 +128,61 @@ curl -fsSL https://berth.example.com/install.sh | sh -s -- --panel berth.example
 
 所有密钥都从文件或环境变量读，不从命令行参数读。
 
+### 国内服务器的下载配置
+
+每个运行 agent 的节点都要配置自己的下载来源。Docker Hub、GHCR 和 GitHub Release 使用不同通道；镜像站能否访问、是否允许某个镜像、下载速度都应从实际节点验证，403 或超时时可移除失效来源、调整顺序或回退官方源。
+
+**Docker Hub**：把 `registry-mirrors` 合并进现有 `/etc/docker/daemon.json`，保留 `runtimes.runsc`、`default-runtime`、`features`、日志等其他字段。下面只展示要合并的字段，示例站点在本次节点验证中可用，其他地域需单独测试：
+
+```json
+{
+  "registry-mirrors": [
+    "https://docker.1panel.live",
+    "https://docker.m.daocloud.io"
+  ]
+}
+```
+
+保存后执行 `sudo systemctl reload docker`，用 `docker info` 检查 Registry Mirrors。此列表只用于 Docker Hub；移除该字段并 reload 可恢复官方源，保留原来的其他配置。Berth 当前会把这里的管理员 HTTPS Docker Hub mirrors 传给独立 BuildKit，用于构建时的 Docker Hub 基础镜像；配置变化在 BuildKit 空闲重建后生效，缓存保留。
+
+**GHCR**：Docker 29.1.3 的 **containerd image store** 支持独立 registry 配置。先执行：
+
+```sh
+docker info -f '{{ .DriverStatus }}'
+```
+
+输出应包含 `io.containerd.snapshotter.v1`。旧的 overlay2 image store 不适用这个方法；切换存储后端会影响现有镜像/容器的可见性，应单独规划迁移。
+
+在 `/etc/docker/certs.d/ghcr.io/hosts.toml` 写入以下配置；目录不存在时创建，已有同名文件先备份再合并，保留目录内原有证书。这个路径适用于安装器使用的系统 Docker：
+
+```toml
+server = "https://ghcr.io"
+
+[host."https://ghcr.nju.edu.cn"]
+  capabilities = ["pull"]
+  skip_verify = false
+```
+
+原来的 `ghcr.io/owner/image:tag` 或 `@sha256:...` 引用保持不变。`pull` 只让镜像站提供已确定 digest 的 manifest 和 blobs，tag→digest 仍由官方 GHCR 解析；先尝试镜像，官方源保留为后备，切换仍受错误类型和请求时限影响。因此官方 tag 解析端点仍需可达；公共镜像配置不授予 `resolve` 或 `push`。本次节点对公开 libsql 镜像验证了 NJU 与官方 index digest 一致，512 KiB blob 样本约为 266 KiB/s，对照官方约 34 KiB/s；这只是当次结果，不保证持续速度，也不代表 NJU 的 Docker Hub 服务可用。
+
+这个文件在新拉取时重新读取，**无需重启 Docker**。备份或移走自己新增的 `hosts.toml` 后，新拉取恢复官方源；已创建的请求不会因修改文件自动切换，以新一次拉取验证。保持 HTTPS 和正常证书验证，不添加 `insecure-registries`、认证 header 或客户端私钥。Docker 29 按 host 绑定 GHCR 的 RegistryAuth 凭据，不把它们提供给不同 host 的镜像站；公共镜像仍能看到请求的仓库路径和 digest。配置对整个 `ghcr.io` 生效，不能自动排除私有仓库，因此需要访问私有 GHCR 镜像的节点应使用官方源或受信任的内部镜像服务。
+
+**BuildKit 的 GHCR 下载需要单独配置**：Berth 的独立 BuildKit 不读取宿主机的 `ghcr.io/hosts.toml`。在每个构建节点的 agent systemd drop-in 中设置：
+
+```ini
+# /etc/systemd/system/berth-agent.service.d/buildkit-ghcr-mirrors.conf
+[Service]
+Environment="BERTH_BUILDKIT_GHCR_MIRRORS=https://<trusted-ghcr-mirror>"
+```
+
+多个 HTTPS 来源用逗号分隔，按顺序尝试，官方 GHCR 保留为后备。执行 `systemctl daemon-reload`，等活跃部署完成后重启 `berth-agent`；下次构建会在组织的 BuildKit 空闲时更新配置，保留缓存卷。移除该环境变量、重新加载并重启 agent 后恢复官方 GHCR。配置只从 agent 进程读取，在项目构建变量里设置同名变量不会改变下载来源。该入口同时覆盖 Railpack frontend 和构建中的 `FROM ghcr.io/...`；不会改变镜像引用或固定 digest。
+
+**BuildKit mirrors 具有 pull 和 resolve 权限**，能够为未固定 digest 的标签提供解析结果；其权限比上面的 Docker `pull` 配置更大，因此不会自动导入 Docker 的 GHCR hosts 文件。仅配置明确受信任的镜像服务。配置对整个 GHCR 生效，镜像站能看到仓库路径和 digest，不能自动排除私有仓库；不会把 GHCR 或推送仓库凭据转交给不同 host 的镜像站。保持 TLS 证书校验，不支持 URL 内凭据、查询参数或 insecure 设置。BuildKit 上游 resolver 的重定向仍可能降级到 HTTP，这个入口不承诺全链路 HTTPS。Docker 的独立权限语义见 [Docker 29 resolver](https://github.com/moby/moby/blob/docker-v29.1.3/daemon/hosts.go) 和 [containerd registry hosts 文档](https://github.com/containerd/containerd/blob/v2.2.0/docs/hosts.md)。
+
+**mise 的 GitHub Release 下载**：在 `berth-agent.service` 的 systemd drop-in 中设置 `BERTH_GITHUB_RELEASE_MIRROR`，例如已验证可用的 HTTPS 前缀 `https://ghfast.top`。执行 `systemctl daemon-reload`，等活跃部署结束后再重启 agent；应用容器继续运行。该设置只影响固定的公开 mise 资产，下载仍校验 archive 和二进制的 SHA256，不代理 Git 克隆、私有 Berth Release 或容器镜像。移除 drop-in 后重新加载并重启 agent 可回退官方来源。完整配置示例和边界见 [架构文档：部署流程](docs/ARCHITECTURE.md#3-deploy-flow-zero-downtime-all-source-types)。
+
+**项目 Valkey**：仍使用 `valkey/valkey:9.0.6-alpine`，由被调度节点的 Docker daemon 拉取，遵循同一份 Docker Hub mirrors；不改写镜像引用。镜像站返回 403 或速度不佳时需调整节点来源。两台华为云节点的只读抽样中，1Panel/DaoCloud 均返回同一 Valkey index digest；512 KiB 样本约 39–288 KiB/s，官方 Docker Hub 当次连接超时。这不保证持续速度，也不是完整镜像拉取验收。实例初始化失败会在项目功能开关处显示失败并可重试；各阶段预算是拉取 15 分钟、网络 5 分钟、启动 5 分钟、健康检查 120 秒、ACL 初始化 60 秒，不能把其中一个阶段误认为整次创建的总超时。关闭最后一项功能会删除该项目 Valkey 及数据。
+
 ## 发布
 
 推送 `v*` 标签（如 `v0.0.1`）触发 `.github/workflows/release.yml`：
@@ -169,3 +235,6 @@ docs/                              架构与 API
 - gVisor：检测到 `runsc` 就用；没装时用普通 runc，节点页会显示警告。
 - 数据库备份只做了备份，恢复按 API 文档里的命令手动执行。
 - 旧版本（存储卷名改成按 ID 生成之前）创建的卷不会迁移。
+
+
+**DNS 配置归属**：Berth 自动生成的 preview 域名在「设置 → 平台 → 平台 Preview HTTPS」配置 Provider，由平台管理员统一签发和续期；实际层级如 `*.team1.preview.example.com`，不能用 `*.preview.example.com` 覆盖两层子域。业务项目自己的域名在「项目 → 设置 → HTTPS 证书」配置，两个作用域的凭据和申请独立，均支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod。配置步骤见 [HTTPS 指南](docs/PROJECT-HTTPS.md)。

@@ -23,12 +23,12 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 }
 
-// Sweep records preview traffic from the ingress heartbeats, then puts previews to sleep that
+// Sweep records preview traffic from the ingress heartbeats, then reclaims preview containers and data that
 // had neither traffic nor deployments for their project's preview_idle_hours, and keeps every
 // org within its max_previews.
 func (m *Manager) Sweep(ctx context.Context) {
 	m.recordTraffic(ctx)
-	m.sleepIdle(ctx)
+	m.reclaimIdle(ctx)
 }
 
 // recordTraffic turns the cumulative per-router request counters of every connected ingress
@@ -87,7 +87,7 @@ func (m *Manager) recordTraffic(ctx context.Context) {
 		if err != nil || env.Kind != core.EnvPreview {
 			continue
 		}
-		if now.Sub(env.LastActive) < 30*time.Second {
+		if env.Status != core.EnvActive || now.Sub(env.LastActive) < 30*time.Second {
 			continue
 		}
 		// Only last_active: a full-row write from this copy would undo a sleep, wake or
@@ -101,15 +101,13 @@ func (m *Manager) recordTraffic(ctx context.Context) {
 // domainOfRouter maps a Traefik router name ("dom-<domain id>@file") to the domain id.
 func domainOfRouter(router string) string {
 	name, _, _ := strings.Cut(router, "@")
-	for _, p := range []string{routing.DomainRouterPrefix, routing.WakeRouterPrefix} {
-		if id, ok := strings.CutPrefix(name, p); ok {
-			return id
-		}
+	if id, ok := strings.CutPrefix(name, routing.DomainRouterPrefix); ok {
+		return id
 	}
 	return ""
 }
 
-func (m *Manager) sleepIdle(ctx context.Context) {
+func (m *Manager) reclaimIdle(ctx context.Context) {
 	envs, err := m.d.Store.System().PreviewEnvironments(ctx)
 	if err != nil {
 		m.log.Warn("preview sweep: list environments", "err", err)
@@ -120,7 +118,13 @@ func (m *Manager) sleepIdle(ctx context.Context) {
 	orgs := map[string]bool{}
 	for _, e := range envs {
 		orgs[e.OrgID] = true
-		if e.Status != core.EnvActive {
+		if e.Status == core.EnvArchiving {
+			if err := m.archive(ctx, e.OrgID, e.ID, time.Time{}); err != nil {
+				m.log.Warn("retry preview cleanup", "environment", e.ID, "err", err)
+			}
+			continue
+		}
+		if e.Status != core.EnvActive && e.Status != core.EnvSleeping && e.Status != core.EnvPending {
 			continue
 		}
 		os := m.d.Store.Org(e.OrgID)
@@ -162,8 +166,8 @@ func (m *Manager) sleepIdle(ctx context.Context) {
 		if busy {
 			continue
 		}
-		if err := m.Sleep(ctx, e.OrgID, e.ID); err != nil {
-			m.log.Warn("put idle preview to sleep", "environment", e.ID, "err", err)
+		if err := m.archive(ctx, e.OrgID, e.ID, now.Add(-limit)); err != nil {
+			m.log.Warn("reclaim idle preview", "environment", e.ID, "err", err)
 		}
 	}
 	for org := range orgs {

@@ -41,7 +41,6 @@ import (
 )
 
 const (
-	dindName  = "berthtest-cron-dind"
 	dindImage = "docker:29-dind"
 	regImage  = "registry:2.8.3"
 	appImage  = "localhost:5000/cronapp:1"
@@ -51,6 +50,8 @@ const (
 	secretVal = "cron-dind-secret-value-42"
 )
 
+var dindName = fmt.Sprintf("berthtest-cron-dind-%d", time.Now().UnixNano())
+
 type rig struct {
 	t        *testing.T
 	ctx      context.Context
@@ -59,6 +60,7 @@ type rig struct {
 	dindIP   string
 	dataDir  string
 	panel    *exec.Cmd
+	panelBin string
 	api      *apiClient
 	agentLog *os.File
 }
@@ -78,6 +80,13 @@ func repoRoot(t *testing.T) string {
 }
 
 func goBuild(t *testing.T, out, pkg string) string {
+	if dir := os.Getenv("BERTH_TEST_BIN_DIR"); dir != "" {
+		bin := filepath.Join(dir, filepath.Base(out))
+		if _, err := os.Stat(bin); err != nil {
+			t.Fatalf("prebuilt %s: %v", bin, err)
+		}
+		return bin
+	}
 	cmd := exec.Command("go", "build", "-o", out, pkg)
 	cmd.Dir = repoRoot(t)
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
@@ -152,7 +161,6 @@ func (r *rig) copyFile(src, dst string, mode int64) {
 }
 
 func startDind(t *testing.T, ctx context.Context, cli *client.Client) string {
-	_, _ = cli.ContainerRemove(ctx, dindName, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	if _, err := cli.ImageInspect(ctx, dindImage); err != nil {
 		t.Skipf("%s not present: %v", dindImage, err)
 	}
@@ -290,18 +298,21 @@ func newRig(t *testing.T) *rig {
 }
 
 func (r *rig) startPanel(bin string) {
-	log, _ := os.Create(filepath.Join(r.dataDir, "panel.log"))
+	r.panelBin = bin
+	log, _ := os.OpenFile(filepath.Join(r.dataDir, "panel.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	r.panel = exec.Command(bin, "--data-dir", filepath.Join(r.dataDir, "panel"), "--http", httpAddr,
 		"--grpc", r.gw+":"+grpcPort, "--advertise-grpc", r.gw+":"+grpcPort, "--no-acme", "--panel-url", "http://"+httpAddr)
 	r.panel.Stdout, r.panel.Stderr = log, log
 	if err := r.panel.Start(); err != nil {
 		r.t.Fatal(err)
 	}
+	process := r.panel
 	r.t.Cleanup(func() {
-		if r.panel.ProcessState == nil {
-			_ = r.panel.Process.Signal(syscall.SIGTERM)
-			_ = r.panel.Wait()
+		if process.ProcessState == nil {
+			_ = process.Process.Signal(syscall.SIGTERM)
+			_ = process.Wait()
 		}
+		log.Close()
 		if r.t.Failed() {
 			b, _ := os.ReadFile(log.Name())
 			r.t.Logf("panel log tail:\n%s", tail(string(b), 80))
@@ -321,6 +332,15 @@ func (r *rig) startPanel(bin string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+func (r *rig) crashPanelAndRestart() {
+	r.t.Helper()
+	if err := r.panel.Process.Kill(); err != nil {
+		r.t.Fatal(err)
+	}
+	_ = r.panel.Wait()
+	r.startPanel(r.panelBin)
 }
 
 func tail(s string, n int) string {
@@ -465,6 +485,8 @@ func TestCronDind(t *testing.T) {
 	backend := live.Instances[0].BackendAddr
 	t.Logf("app live at %s", backend)
 	base := "/orgs/" + org + "/projects/" + pa + "/cron"
+	r.checkRecovery(base, svc.ID, backend, false)
+	r.checkRecovery(base, svc.ID, backend, true)
 
 	// 1. HTTP job, run now: the app verifies the signature with its BERTH_SIGNING_SECRET.
 	var hj cron.Job
@@ -595,4 +617,60 @@ func TestCronDind(t *testing.T) {
 		t.Fatalf("after delete: jobs %+v containers %q", jobs.Items, r.jobContainers())
 	}
 	t.Log("service delete: jobs and runs gone, no job container")
+}
+
+func (r *rig) checkRecovery(base, service, backend string, cancelAfter bool) {
+	r.t.Helper()
+	name := "restart-success"
+	seconds := "20"
+	if cancelAfter {
+		name = "restart-cancel"
+		seconds = "120"
+	}
+	var job cron.Job
+	r.api.do("POST", base+"/jobs", map[string]any{"service_id": service, "name": name, "schedule": "0 0 1 1 *", "timeout_seconds": 180,
+		"target": map[string]any{"kind": "command", "command": []string{"/app", "mark-and-sleep", "http://app:8080/effects?key=" + name, seconds}}}, &job)
+	r.api.do("POST", base+"/jobs/"+job.ID+"/run", nil, nil)
+	run := r.waitRun(base, job.ID, time.Minute, func(x cron.Run) bool { return x.Status == "running" })
+	count := func() int {
+		_, body := httpGet(r.t, "http://"+backend+"/effects")
+		var effects map[string]int
+		_ = json.Unmarshal([]byte(body), &effects)
+		return effects[name]
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for count() != 1 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if n := count(); n != 1 {
+		r.t.Fatalf("job did not produce exactly one initial effect: %d", n)
+	}
+	containerID := strings.TrimSpace(r.must(10*time.Second, "docker", "ps", "-aq", "--filter", "label=berth.job="+run.ID))
+	if containerID == "" {
+		r.t.Fatal("no original container")
+	}
+	r.crashPanelAndRestart()
+	if current := strings.TrimSpace(r.must(10*time.Second, "docker", "ps", "-aq", "--filter", "label=berth.job="+run.ID)); current != containerID {
+		r.t.Fatalf("container changed on panel restart: %s -> %s", containerID, current)
+	}
+	if cancelAfter {
+		r.api.do("POST", base+"/runs/"+run.ID+"/cancel", nil, nil)
+	}
+	want := "succeeded"
+	if cancelAfter {
+		want = "cancelled"
+	}
+	finished := r.waitRun(base, job.ID, 90*time.Second, func(x cron.Run) bool {
+		return x.ID == run.ID && x.Status != "queued" && x.Status != "running" && x.Status != "recovering"
+	})
+	if finished.Status != want {
+		r.t.Fatalf("recovered run=%+v want=%s", finished, want)
+	}
+	if n := count(); n != 1 {
+		r.t.Fatalf("external effect repeated: %d", n)
+	}
+	if runs := r.runs(base, job.ID); len(runs) != 1 {
+		r.t.Fatalf("replacement run created: %+v", runs)
+	}
+	r.t.Logf("panel crash recovered run %s on original container %s: %s; effect count=1", run.ID, containerID, finished.Status)
 }

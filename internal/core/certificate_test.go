@@ -1,0 +1,41 @@
+package core
+
+import (
+	"testing"
+	"time"
+)
+
+func TestCertificateSelectionScopeAndDepth(t *testing.T) {
+	now := time.Now()
+	cs := []Certificate{
+		{ID: "legacy", Domains: []string{"web.evumi.example.com"}, CertPEM: []byte("old"), NotAfter: now.Add(time.Hour)},
+		{ID: "managed", OrgID: "a", ProjectID: "p", Domains: []string{"*.evumi.example.com"}, CertPEM: []byte("new"), NotAfter: now.Add(time.Hour)},
+		{ID: "other", OrgID: "b", ProjectID: "q", Domains: []string{"web.evumi.example.com"}, CertPEM: []byte("other"), NotAfter: now.Add(2 * time.Hour)},
+	}
+	for _, tc := range []struct{ org, project, host, id string }{{"a", "p", "web.evumi.example.com", "managed"}, {"a", "p2", "web.evumi.example.com", "legacy"}, {"b", "q", "web.evumi.example.com", "other"}, {"a", "p", "evumi.example.com", ""}, {"a", "p", "deep.web.evumi.example.com", ""}} {
+		c := SelectCertificate(cs, tc.org, tc.project, tc.host, now)
+		got := ""
+		if c != nil {
+			got = c.ID
+		}
+		if got != tc.id {
+			t.Errorf("%+v: %s", tc, got)
+		}
+	}
+	cs[1].NotAfter = now.Add(-time.Second)
+	if c := SelectCertificate(cs, "a", "p", "web.evumi.example.com", now); c == nil || c.ID != "legacy" {
+		t.Fatal("lost valid fallback")
+	}
+}
+
+func TestStorageEndpointUsesPlatformCertificateScope(t *testing.T) {
+	now := time.Now()
+	domain := Domain{Hostname: "s3-shop-production.acme.example.com", OrgID: "org", StorageEndpoint: true}
+	certs := []Certificate{
+		{ID: "platform", Domains: []string{"*.acme.example.com"}, CertPEM: []byte("public"), NotAfter: now.Add(time.Hour), DNSManaged: true},
+		{ID: "project", OrgID: "org", ProjectID: "project", Domains: []string{domain.Hostname}, CertPEM: []byte("tenant"), NotAfter: now.Add(time.Hour), DNSManaged: true},
+	}
+	if got := SelectDomainCertificate(certs, domain, "project", now); got == nil || got.ID != "platform" {
+		t.Fatalf("S3 hostname selected a tenant certificate: %+v", got)
+	}
+}

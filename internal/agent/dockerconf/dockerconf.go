@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -52,13 +53,6 @@ func ValidatePath(path string) error {
 	return nil
 }
 
-// runtimeEntry is the shape berth writes for a runtime. Docker also accepts runtimeArgs, but
-// berth never sets them, so adding or updating a runtime always replaces its value with exactly
-// this shape; an existing runtime's extra fields are preserved only when berth leaves it alone.
-type runtimeEntry struct {
-	Path string `json:"path"`
-}
-
 // Result is the outcome of a merge: the resulting daemon.json content (two-space indented) and
 // whether it differs from the input.
 type Result struct {
@@ -76,11 +70,17 @@ func Merge(existing []byte, name, runtimePath string, remove bool) (Result, erro
 		if err := json.Unmarshal(existing, &root); err != nil {
 			return Result{}, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 		}
+		if root == nil {
+			return Result{}, fmt.Errorf("%w: root is not an object", ErrInvalidJSON)
+		}
 	}
 	runtimes := map[string]json.RawMessage{}
 	if raw, ok := root["runtimes"]; ok {
 		if err := json.Unmarshal(raw, &runtimes); err != nil {
 			return Result{}, fmt.Errorf("%w: \"runtimes\" is not an object: %v", ErrInvalidJSON, err)
+		}
+		if runtimes == nil {
+			return Result{}, fmt.Errorf("%w: \"runtimes\" is not an object", ErrInvalidJSON)
 		}
 	}
 
@@ -91,20 +91,48 @@ func Merge(existing []byte, name, runtimePath string, remove bool) (Result, erro
 			changed = true
 		}
 	} else {
-		same := false
+		entry := map[string]json.RawMessage{}
 		if cur, ok := runtimes[name]; ok {
-			var e runtimeEntry
-			if err := json.Unmarshal(cur, &e); err == nil && e.Path == runtimePath {
-				same = true
+			if err := json.Unmarshal(cur, &entry); err != nil || entry == nil {
+				return Result{}, fmt.Errorf("%w: runtime %q is not an object", ErrInvalidJSON, name)
 			}
 		}
-		if !same {
-			entry, err := json.Marshal(runtimeEntry{Path: runtimePath})
-			if err != nil {
-				return Result{}, err
+		// Docker's shim-v2 runtimeType/options and legacy path/runtimeArgs forms are
+		// mutually exclusive. Preserve a custom shim configuration for its operator
+		// rather than producing an invalid daemon config or silently replacing it.
+		var runtimeType string
+		if raw, ok := entry["runtimeType"]; ok {
+			if err := json.Unmarshal(raw, &runtimeType); err != nil {
+				return Result{}, fmt.Errorf("%w: runtime %q runtimeType: %v", ErrInvalidJSON, name, err)
 			}
-			runtimes[name] = entry
+		}
+		if runtimeType != "" || (len(entry["options"]) > 0 && !bytes.Equal(bytes.TrimSpace(entry["options"]), []byte("null"))) {
+			return Result{}, fmt.Errorf("runtime %q uses a custom shim configuration (runtimeType/options); refusing to add incompatible path/runtimeArgs", name)
+		}
+		var oldPath string
+		_ = json.Unmarshal(entry["path"], &oldPath)
+		if oldPath != runtimePath {
+			entry["path"], _ = json.Marshal(runtimePath)
 			changed = true
+		}
+		if name == "runsc" {
+			var args []string
+			if raw, ok := entry["runtimeArgs"]; ok {
+				if err := json.Unmarshal(raw, &args); err != nil {
+					return Result{}, fmt.Errorf("%w: runsc runtimeArgs: %v", ErrInvalidJSON, err)
+				}
+			}
+			next, _, err := runscNetworkArgs(args)
+			if err != nil {
+				return Result{}, fmt.Errorf("%w: runsc runtimeArgs: %v", ErrInvalidJSON, err)
+			}
+			if !slices.Equal(args, next) {
+				entry["runtimeArgs"], _ = json.Marshal(next)
+				changed = true
+			}
+		}
+		if changed {
+			runtimes[name], _ = json.Marshal(entry)
 		}
 	}
 
@@ -127,13 +155,41 @@ func Merge(existing []byte, name, runtimePath string, remove bool) (Result, erro
 	return Result{JSON: out, Changed: changed}, nil
 }
 
+// runscNetworkArgs selects hostinet so Docker's embedded DNS at 127.0.0.11 is reachable.
+// runsc still joins the OCI network namespace supplied by Docker: this does not select
+// Docker's host network. Network syscalls use the host kernel, unlike gVisor's netstack.
+// Only the network flag is replaced; keep the operator's other runtime options intact.
+// The second result is the existing effective mode, used to check the running daemon.
+func runscNetworkArgs(args []string) ([]string, string, error) {
+	next := make([]string, 0, len(args)+1)
+	mode := "sandbox"
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			return nil, "", errors.New("unexpected end of runtime options")
+		case arg == "--network" || arg == "-network":
+			if i+1 == len(args) || strings.HasPrefix(args[i+1], "-") {
+				return nil, "", fmt.Errorf("%s requires a value", arg)
+			}
+			i++
+			mode = args[i]
+		case strings.HasPrefix(arg, "--network=") || strings.HasPrefix(arg, "-network="):
+			_, mode, _ = strings.Cut(arg, "=")
+		default:
+			next = append(next, arg)
+		}
+	}
+	return append(next, "--network=host"), mode, nil
+}
+
 // Apply reads daemonJSONPath (if it exists), merges/removes the runtime, and — unless dryRun —
 // writes the result: a backup at "<path>.bak" holding the previous content (only when the file
 // existed), then the new content written atomically (temp file in the same directory, fsync,
 // rename, fsync the directory). The original file's mode and owner are kept; a new file is
 // created with mode 0644 and the missing parent directory, if any, with mode 0755.
 //
-// Apply writes nothing when the merge is a no-op (same entry, same path; or removing an entry
+// Apply writes nothing when the merge is a no-op (same path and compatible args; or removing an entry
 // that is not there) or when dryRun is set; Result.JSON always holds the content the write
 // would have produced.
 func Apply(daemonJSONPath, name, runtimePath string, remove, dryRun bool) (Result, error) {
@@ -225,9 +281,9 @@ func writeFileAtomic(path string, data []byte, mode fs.FileMode, uid, gid int, h
 	return nil
 }
 
-// CheckRuntime reports whether the local Docker daemon currently advertises the named
-// container runtime. A daemon.json change needs dockerd restarted to take effect, so install
-// scripts call this after restarting to confirm it actually loaded.
+// CheckRuntime reports whether Docker loaded the named runtime. For runsc it also checks
+// hostinet, required for Docker's embedded DNS on Berth bridges. Install scripts call this
+// after reloading Docker so an already registered but incompatible runsc is repaired too.
 func CheckRuntime(ctx context.Context, name string) (bool, error) {
 	cli, err := client.New(client.FromEnv)
 	if err != nil {
@@ -238,6 +294,10 @@ func CheckRuntime(ctx context.Context, name string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("docker info: %w", err)
 	}
-	_, ok := info.Info.Runtimes[name]
+	runtime, ok := info.Info.Runtimes[name]
+	if ok && name == "runsc" {
+		_, mode, err := runscNetworkArgs(runtime.Args)
+		return err == nil && mode == "host", nil
+	}
 	return ok, nil
 }

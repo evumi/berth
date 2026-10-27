@@ -1005,10 +1005,12 @@ function RunDetail({ org, project, run, lang, userName }: { org: string; project
         </p>
       )}
       {run.error && (
-        <Callout tone={run.status === 'cancelled' ? 'warn' : 'danger'} className="text-sm">
+        <Callout tone={run.status === 'cancelled' || run.status === 'result_unknown' || run.status === 'recovering' ? 'warn' : 'danger'} className="text-sm">
           <span className="break-words font-mono text-xs">{run.error}</span>
         </Callout>
       )}
+      {run.status === 'recovering' && <Callout>{t.cron.runs.recoveringNote}</Callout>}
+      {run.status === 'result_unknown' && <Callout tone="warn">{t.cron.runs.unknownNote}</Callout>}
       {run.status === 'skipped' ? (
         <Callout>{t.cron.runs.skippedNote}</Callout>
       ) : run.logs_pruned ? (

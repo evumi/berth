@@ -30,7 +30,7 @@ const (
 
 // Everything this test creates carries berth.test=1 and a per-run label, and cleanup removes only
 // objects with that run label. Never prune: other containers on this host belong to the user.
-func newTestRuntime(t *testing.T) (*Runtime, string) {
+func newTestRuntime(t *testing.T, images ...string) (*Runtime, string) {
 	t.Helper()
 	ctx := context.Background()
 	b := make([]byte, 4)
@@ -57,7 +57,10 @@ func newTestRuntime(t *testing.T) (*Runtime, string) {
 		}
 		r.Close()
 	})
-	for _, img := range []string{imgWhoami, imgBusybox} {
+	if len(images) == 0 {
+		images = []string{imgWhoami, imgBusybox}
+	}
+	for _, img := range images {
 		if _, _, found, _ := (cliImages{r}).inspectImage(ctx, img); found {
 			continue
 		}

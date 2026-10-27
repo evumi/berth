@@ -159,11 +159,12 @@ type ValkeyView struct {
 
 // View is GET .../capabilities.
 type View struct {
-	Cron   State      `json:"cron"`
-	KV     State      `json:"kv"`
-	Queues State      `json:"queues"`
-	Alarms State      `json:"alarms"`
-	Valkey ValkeyView `json:"valkey"`
+	Storage State      `json:"storage"`
+	Cron    State      `json:"cron"`
+	KV      State      `json:"kv"`
+	Queues  State      `json:"queues"`
+	Alarms  State      `json:"alarms"`
+	Valkey  ValkeyView `json:"valkey"`
 }
 
 // Get returns the project's capabilities and Valkey.
@@ -184,6 +185,8 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 			v.Queues.Enabled = true
 		case core.CapabilityAlarms:
 			v.Alarms.Enabled = true
+		case core.CapabilityStorage:
+			v.Storage.Enabled = true
 		}
 	}
 	v.Valkey = ValkeyView{Status: "none", MemoryLimitMB: m.memoryMB()}
@@ -214,7 +217,7 @@ type Change struct {
 // Set turns one capability on or off. Turning off the last of kv, queues and alarms deletes the
 // project's Valkey and its data, so confirm must equal the project's name (ErrConfirm).
 func (m *Manager) Set(ctx context.Context, orgID, projectID, name string, enabled bool, confirm, by string) (*View, *Change, error) {
-	if !slices.Contains(core.Capabilities, name) {
+	if name == core.CapabilityStorage || !slices.Contains(core.Capabilities, name) {
 		return nil, nil, errUnknown
 	}
 	unlock := m.lock(projectID)

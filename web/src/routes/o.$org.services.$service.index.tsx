@@ -488,7 +488,9 @@ function DeploymentCard({
               )}
             </div>
           )}
-          {showLog && !dep.logs_pruned && view === 'events' && <DeployTimeline className="mt-2" events={events} loading={detail.isPending} />}
+          {showLog && !dep.logs_pruned && view === 'events' && (
+            <DeployTimeline className="mt-2" events={events} loading={detail.isFetching} error={detail.error} onRetry={() => void detail.refetch()} />
+          )}
           <div className="mt-3 flex justify-end">
             <Link
               to="/o/$org/services/$service/deployments/$deployment"

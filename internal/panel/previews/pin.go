@@ -52,14 +52,17 @@ func OfPR(svc *core.Service, prRepo int64) bool {
 // live deployment in env or production, else nothing: the orchestrator then builds their
 // configured branch, which is never pull request code. It returns a note for the queue event.
 func PinDeployment(ctx context.Context, os store.OrgStore, env *core.Environment, svc *core.Service, d *core.Deployment, heads BranchHeads) (string, error) {
-	if env.Kind != core.EnvPreview || d.RollbackOf != "" || d.Image != "" || d.CommitSHA != "" || svc.Source.Type != core.SourceGit {
+	if env.Kind != core.EnvPreview {
 		return "", nil
 	}
 	switch env.Status {
 	case core.EnvPending:
 		return "", fmt.Errorf("%w: the environment is waiting for a member to approve its newest commit", ErrState)
-	case core.EnvDeleted:
+	case core.EnvDeleted, core.EnvArchiving, core.EnvArchived:
 		return "", fmt.Errorf("%w: the environment has been deleted", ErrState)
+	}
+	if d.RollbackOf != "" || d.Image != "" || d.CommitSHA != "" || svc.Source.Type != core.SourceGit {
+		return "", nil
 	}
 	if OfPR(svc, PRRepo(ctx, os, env)) {
 		if env.HeadSHA == "" {

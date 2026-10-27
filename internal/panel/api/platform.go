@@ -73,7 +73,11 @@ func (o userOrg) CountServices(ctx context.Context) (int, error) {
 		if err != nil {
 			return n, err
 		}
-		n -= len(all) - len(visible(all))
+		for _, svc := range all {
+			if svc.Platform == core.PlatformValkey {
+				n--
+			}
+		}
 	}
 	return n, nil
 }
@@ -130,4 +134,36 @@ func (o userOrg) Instance(ctx context.Context, id string) (*core.Instance, error
 		return nil, fmt.Errorf("instance %s: %w", id, core.ErrNotFound)
 	}
 	return i, err
+}
+
+// QuotaServices includes dedicated storage while keeping it hidden from service APIs.
+func (o userOrg) QuotaServices(ctx context.Context, projectID string) ([]core.Service, error) {
+	return o.OrgStore.Services(ctx, projectID)
+}
+
+// Storage domains are managed through the bucket-scoped API, which also protects the
+// generated endpoint from removal. In particular an attached service is otherwise visible.
+func (o userOrg) DeleteDomain(ctx context.Context, id string) error {
+	ps, err := o.OrgStore.Projects(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range ps {
+		svcs, err := o.OrgStore.Services(ctx, p.ID)
+		if err != nil {
+			return err
+		}
+		for _, svc := range svcs {
+			ds, err := o.OrgStore.Domains(ctx, svc.ID, "")
+			if err != nil {
+				return err
+			}
+			for _, d := range ds {
+				if d.ID == id && (d.StorageEndpoint || d.StorageBucket != "") {
+					return hidden(id)
+				}
+			}
+		}
+	}
+	return o.OrgStore.DeleteDomain(ctx, id)
 }

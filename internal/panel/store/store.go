@@ -25,6 +25,10 @@ type Store interface {
 // SystemStore covers platform-wide tables. Callers must never pass tenant input to it without
 // first resolving the org through an authenticated membership.
 type SystemStore interface {
+	PlatformHTTPS(context.Context) (*HTTPSConfig, error)
+	PutPlatformHTTPS(context.Context, *HTTPSConfig) error
+	// HTTPSProjects lists only scoped identities for the certificate reconciler.
+	HTTPSProjects(context.Context) ([][2]string, error)
 	CreateUser(ctx context.Context, u *core.User) error
 	UserByID(ctx context.Context, id string) (*core.User, error)
 	UserByEmail(ctx context.Context, email string) (*core.User, error)
@@ -100,6 +104,7 @@ type SystemStore interface {
 	ConfigSystemStore
 	// Project capabilities and Valkey (capabilities.go).
 	CapabilitySystemStore
+	ObjectStorageSystemStore
 	// Cron (cron.go).
 	CronSystemStore
 	// Project API tokens (apitokens.go).
@@ -217,6 +222,7 @@ type OrgUpdate struct {
 // OrgStore is every tenant query, already constrained to one org. IDs from other orgs yield
 // core.ErrNotFound.
 type OrgStore interface {
+	HTTPSStore
 	OrgID() string
 	Get(ctx context.Context) (*core.Org, error)
 	// UpdateQuotas writes the org's name, quotas and settings (terminal_for_members).
@@ -343,6 +349,7 @@ type OrgStore interface {
 	ConfigStore
 	// Project capabilities and the project's Valkey (capabilities.go).
 	CapabilityStore
+	ObjectStorageStore
 	// Queue definitions and environment platform secrets (queues.go).
 	QueueStore
 	// Project API tokens (apitokens.go).

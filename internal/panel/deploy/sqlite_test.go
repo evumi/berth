@@ -7,8 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
@@ -86,8 +89,43 @@ func TestSQLiteStore(t *testing.T) {
 	}
 	routes := e.agents.cmds("routes")
 	y := string(routes[len(routes)-1].msg.GetRoutes().TraefikYaml)
-	if !strings.Contains(y, "web.example.org") || strings.Count(y, "url: http://127.0.0.1:") != 3 { // 2 + panel
-		t.Fatalf("routes:\n%s", y)
+	var document struct {
+		HTTP struct {
+			Routers map[string]struct {
+				Rule    string
+				Service string
+			}
+			Services map[string]struct {
+				LoadBalancer struct {
+					Servers []struct{ URL string }
+				} `yaml:"loadBalancer"`
+			}
+		}
+	}
+	if err := yaml.Unmarshal([]byte(y), &document); err != nil {
+		t.Fatal(err)
+	}
+	serviceName := routing.ServiceName("svc_web", e.env)
+	var webRoute bool
+	for _, route := range document.HTTP.Routers {
+		if route.Rule == "Host(`web.example.org`)" && route.Service == serviceName {
+			webRoute = true
+		}
+	}
+	if !webRoute {
+		t.Fatalf("missing web route to %s:\n%s", serviceName, y)
+	}
+	backends := map[string]bool{}
+	for _, server := range document.HTTP.Services[serviceName].LoadBalancer.Servers {
+		backends[server.URL] = true
+	}
+	if len(backends) != 2 {
+		t.Fatalf("web backends = %v", backends)
+	}
+	for _, instance := range e.instances(d2.ID) {
+		if !backends["http://"+instance.BackendAddr] {
+			t.Fatalf("live instance missing from web backends: %+v / %v", instance, backends)
+		}
 	}
 	evs, _ := e.st.Org(e.org).DeployEvents(context.Background(), d2.ID)
 	if len(evs) < 5 {

@@ -29,6 +29,9 @@ type Agents struct {
 	Inner   AgentsInner
 	Service *Service
 	Sync    *Syncer
+	// InternalURL is an operator-configured HTTPS origin, validated by InternalURL.
+	// It takes precedence over the public fallback; an agent's bridge listener still wins.
+	InternalURL string
 	// PublicURL is the panel's public URL (no path): BERTH_CONFIG_URL for nodes that do not
 	// serve config.
 	PublicURL string
@@ -86,6 +89,9 @@ func (a Agents) prepare(ctx context.Context, nodeID string, run *agentpb.RunCont
 	c.Env[EnvURL] = a.PublicURL
 	if a.PublicURLFunc != nil {
 		c.Env[EnvURL] = strings.TrimRight(a.PublicURLFunc(), "/")
+	}
+	if a.InternalURL != "" {
+		c.Env[EnvURL] = strings.TrimRight(a.InternalURL, "/")
 	}
 	c.Env[EnvToken] = tok
 	c.ConfigGateway = true

@@ -110,3 +110,21 @@ func TestCheckDeploymentAndPreview(t *testing.T) {
 		t.Fatalf("second preview: %v", err)
 	}
 }
+
+func TestDedicatedStorageCountsAgainstQuota(t *testing.T) {
+	storage := svc(1, 512, 500)
+	storage.Platform = core.PlatformStorage
+	shared := svc(1, 64, 100)
+	shared.Platform = core.PlatformValkey
+	os, _ := setup(t, core.Org{MaxServices: 1}, storage, shared)
+	u, err := usage(context.Background(), os, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Services != 1 || u.MemoryMB != 512 || u.CPUMilli != 500 {
+		t.Fatalf("storage usage: %+v", u)
+	}
+	if err := (Checker{}).CheckServices(context.Background(), os, &core.Service{Replicas: 1}); !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("storage service count bypass: %v", err)
+	}
+}

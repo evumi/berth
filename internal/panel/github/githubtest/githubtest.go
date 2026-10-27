@@ -136,6 +136,16 @@ type installation struct {
 	repos     []Repo
 	suspended bool
 	selection string
+	contents  *string
+}
+
+// SetContentsPermission changes the installation's contents grant (empty: no grant).
+func (s *Server) SetContentsPermission(id int64, permission string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	in := s.installs[id]
+	in.contents = &permission
+	s.installs[id] = in
 }
 
 // New starts a fake with a fresh app key.
@@ -534,6 +544,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) installationJSON(id int64, in installation) map[string]any {
+	contents := "read"
+	if in.contents != nil {
+		contents = *in.contents
+	}
 	typ := in.typ
 	if typ == "" {
 		typ = "User"
@@ -547,7 +561,7 @@ func (s *Server) installationJSON(id int64, in installation) map[string]any {
 		html = "https://github.com/organizations/" + in.login + "/settings/installations/" + strconv.FormatInt(id, 10)
 	}
 	out := map[string]any{"id": id, "app_id": s.AppID, "account": map[string]string{"login": in.login, "type": typ},
-		"repository_selection": sel, "html_url": html,
+		"repository_selection": sel, "html_url": html, "permissions": map[string]string{"contents": contents},
 		"created_at": in.created.UTC().Format(time.RFC3339), "updated_at": in.updated.UTC().Format(time.RFC3339), "suspended_at": nil}
 	if in.suspended {
 		out["suspended_at"] = in.updated.UTC().Format(time.RFC3339)

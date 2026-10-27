@@ -47,6 +47,6 @@ func (m *Manager) CFQueue(ctx context.Context, orgID, projectID, envID, name str
 	if err != nil {
 		return nil, err
 	}
-	return &cfcompat.Queue{Def: def(q), Exec: ex, Key: key, PerDay: m.queueMessagesPerDay(), Node: "panel",
+	return &cfcompat.Queue{Def: sc.def(q), Exec: ex, Key: key, PerDay: m.queueMessagesPerDay(), Node: "panel",
 		AAD: func(id string) queues.AAD { return m.aad(sc, q.Name, id) }}, nil
 }

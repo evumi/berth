@@ -30,6 +30,12 @@ type Placer interface {
 	Place(ctx context.Context, replicas, memMB int, only []string) ([]core.Node, error)
 }
 
+// ReservingPlacer holds CPU across selection and instance creation. It is optional for
+// standalone embedders; the production scheduler always implements it.
+type ReservingPlacer interface {
+	ReservePlace(context.Context, int, core.Resources, []string, []string, bool) ([]core.Node, func(string, func() error) (bool, error), error)
+}
+
 // Router renders and pushes routes (routing.Refresher in production).
 type Router interface {
 	RefreshRoutes(ctx context.Context) error

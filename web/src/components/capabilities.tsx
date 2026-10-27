@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlarmClock, CalendarClock, Check, Database, KeyRound, ListOrdered, Settings2, type LucideIcon } from 'lucide-react'
+import { AlarmClock, CalendarClock, Check, Database, HardDrive, KeyRound, ListOrdered, Settings2, type LucideIcon } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk, valkeyBusy } from '@/lib/queries'
 import { VALKEY_CAPABILITIES, type CapabilityName, type ProjectCapabilities, type ValkeyStatus } from '@/lib/types'
@@ -20,15 +20,16 @@ import { Input } from './ui/input'
 import { Switch } from './ui/menu'
 
 export const CAPABILITY_ICONS: Record<CapabilityName, LucideIcon> = {
+  storage: HardDrive,
   cron: CalendarClock,
   kv: KeyRound,
   queues: ListOrdered,
   alarms: AlarmClock,
 }
-const ORDER: CapabilityName[] = ['cron', 'kv', 'queues', 'alarms']
+const ORDER: CapabilityName[] = ['cron', 'kv', 'queues', 'alarms', 'storage']
 
 /** The capability a tab's "turn on" button enables. */
-const TAB_CAPABILITY: Record<CapabilityTab, CapabilityName> = { cron: 'cron', kv: 'kv', queues: 'queues' }
+const TAB_CAPABILITY: Record<CapabilityTab, CapabilityName> = { cron: 'cron', kv: 'kv', queues: 'queues', storage: 'storage' }
 
 /**
  * Flips one capability. Turning off the last Valkey-backed one first asks for the project name
@@ -157,7 +158,7 @@ export function ValkeyBadge({ status }: { status: ValkeyStatus }) {
 }
 
 /** The project's Valkey: status, memory, and what turning things on and off does to it. */
-function ValkeyPanel({ caps }: { caps: ProjectCapabilities }) {
+function ValkeyPanel({ caps, onRetry, retrying }: { caps: ProjectCapabilities; onRetry?: () => void; retrying?: boolean }) {
   const t = useT()
   const lang = useLang()
   const v = caps.valkey
@@ -199,9 +200,11 @@ function ValkeyPanel({ caps }: { caps: ProjectCapabilities }) {
         <Callout tone="danger" title={t.caps.failedTitle} className="mt-3">
           {v.error && <span className="block break-words font-mono text-xs">{v.error}</span>}
           <span className="mt-1 block">{t.caps.failedHint}</span>
+          {onRetry && <Button className="mt-2" size="sm" loading={retrying} onClick={onRetry}>{t.common.retry}</Button>}
         </Callout>
       )}
       {valkeyBusy(caps) && <p className="mt-2 font-desc text-sm text-description">{t.caps.valkeyBusy}</p>}
+      {v.status === 'provisioning' && <p className="mt-2 font-desc text-xs text-description">{t.caps.provisioningLimits}</p>}
       <p className="mt-3 font-desc text-sm text-description">{t.caps.valkeyNote}</p>
     </section>
   )
@@ -246,19 +249,19 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite }: { 
                   </div>
                   <p className="mt-0.5 text-pretty font-desc text-sm text-description">{t.caps.desc[name]}</p>
                 </div>
-                <Switch
+                {name === 'storage' ? <Button variant="outline" size="sm" asChild><Link to="/o/$org/projects/$project/storage" params={{ org, project }}>{t.nav.settings}</Link></Button> : <Switch
                   id={`cap-${name}`}
                   aria-label={t.caps.names[name]}
                   checked={on}
                   disabled={!canWrite || !c || pending === name || (valkey && busy)}
                   onCheckedChange={(v) => toggle(name, v)}
                   className="mt-1.5 shrink-0"
-                />
+                />}
               </li>
             )
           })}
         </ul>
-        {c ? <ValkeyPanel caps={c} /> : <Skeleton className="h-24 w-full rounded-lg" />}
+        {c ? <ValkeyPanel caps={c} retrying={!!pending} onRetry={canWrite ? () => { const name = VALKEY_CAPABILITIES.find((n) => c[n]?.enabled); if (name) toggle(name, true) } : undefined} /> : <Skeleton className="h-24 w-full rounded-lg" />}
       </CardBody>
       {dialog}
     </Card>

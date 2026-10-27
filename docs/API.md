@@ -25,7 +25,9 @@ means "absent". IDs are opaque strings (prefix + 20 random base32 chars, e.g. `p
   `unauthorized` 401, `quota_exceeded` 429 (422 for the config 5 MB cap, see Config), `rate_limited` 429 (login; with `Retry-After`),
   `too_large` 413, `unavailable` 503 (a backing service is not configured, e.g. no deployment
   orchestrator, log source or node enrollment), `not_implemented` 501, `internal` 500 (generic
-  message), `storage_unreachable` 422 (backup target endpoint refused or not reachable; no
+  message), `durability_unknown` 503 (a queue/alarm mutation may have applied, but local AOF
+  persistence was not confirmed; carries `x-should-retry: false`, see Queues and alarms),
+  `storage_unreachable` 422 (backup target endpoint refused or not reachable; no
   network details, see Backups). `field` names the offending input with dots and indexes as in the request body
   (`name`, `source.image`, `health.path`, `items[2].value`, `hostname`); it is omitted when the
   error is not about one field. Requests with a body must be `Content-Type: application/json`
@@ -191,7 +193,7 @@ Readiness hint codes (`check`), each with an English `message`:
 | `short_stop_grace` | info | `stop_grace_seconds` < 2 |
 | `start_timeout_too_short` | warn | `start_timeout_seconds` < `interval_seconds` × `healthy_threshold`, so a deploy fails unless the app is ready almost at once |
 
-## Variables (write-only)
+## Variables (hidden by default)
 
 | Method | Path | Body / notes |
 |---|---|---|
@@ -199,11 +201,19 @@ Readiness hint codes (`check`), each with an English `message`:
 | PUT | `/orgs/{org}/environments/{env}/variables` | member: `{items: [{key, value, service_id?, build_time?}]}` upsert 1–500 by (service_id, key); value required. Returns the stored rows as a list (same shape as GET) |
 | DELETE | `/orgs/{org}/variables/{variable}` | member |
 | POST | `/orgs/{org}/environments/{env}/variables/copy` | member: `{from_environment, keys: [...]}` copy selected keys server side (e.g. production → preview, same project); values never leave the server; returns `{items: [copied rows], next: "", copied: n, missing: [keys not found]}` |
+| POST | `/orgs/{org}/environments/{env}/variables/{variable}/reveal` | member: `{id,value}` for this exact saved variable; session/CSRF, 20 requests/5 min/user, `no-store`, value-free audit. List/write responses still omit values. The UI keeps the value only in local state and hides it after 60 s, on hidden tab, scope change or unmount. |
 
 Keys: `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, not starting with `BERTH_` (any case). Values up to 64 KiB.
 `last4` is the last 4 characters of values of 20 characters or more, the last 2 for 12–19, and
 `""` for shorter values, so a hint never gives away a large share of a short secret (the web
 shows `••••` when it is empty). The backup target's `secret_key_last4` follows the same rule.
+
+Platform-generated Config/KV/Cron/Queues and object-storage binding credentials are runtime-only: the agent wrappers
+inject them into service containers and one-off jobs, not build requests. They are not user
+variables and cannot be read through the reveal endpoint; platform-service credential rows
+are also excluded from reveal. A user-supplied `CRON_SECRET` is a separate user variable and
+retains the explicit reveal/build-time rules above. BuildKit secret mounts do not prevent
+application code from copying an explicitly supplied build variable into its output.
 
 ## Domains
 
@@ -380,8 +390,9 @@ Platform admins only (403 for everyone else). Every write is audited in the plat
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/updates` | the update status (below) |
+| GET | `/updates/github-installations` | admin: `{configured, org_id, items: [{installation_id, repo_id, account}]}`; eligible GitHub App installations owned by the platform org and covering the configured release repository |
 | POST | `/updates/check` | checks now (npm, then the GitHub release when npm has a newer version) and returns the status. At most one check per 30 s: an earlier call answers the cached status |
-| PATCH | `/updates/settings` | `{auto_upgrade?, window_start?, window_end?, prerelease?}` (`window_*` are `HH:MM` in UTC; the window may wrap past midnight; equal start and end = all day) → status. 422 with `field` for a bad time. Audited `update.settings` |
+| PATCH | `/updates/settings` | `{auto_upgrade?, window_start?, window_end?, prerelease?, app_installation_id?}` (`window_*` are `HH:MM` in UTC; the window may wrap past midnight; equal start and end = all day) → status. 422 with `field` for a bad time. Audited `update.settings` |
 | PUT | `/updates/token` | `{token}`: the GitHub token used to read the release repository (fine-grained, read-only Contents on that repository). Sealed with the master key; never returned (the status shows `token_last4`). 422 `field: token` when empty or not a plausible token. Audited `update.token_set` (no value) |
 | DELETE | `/updates/token` | forgets the stored token (an env/file token still applies) → status. Audited `update.token_cleared` |
 | POST | `/updates/upgrade` | `{version, allow_unsigned?}` → 202 status. `version` must equal the status' `latest` while `available`; else 409 `conflict`. A release without `SHA256SUMS.minisig` needs `allow_unsigned: true` (else 422 `field: allow_unsigned`). 409 while an upgrade or agent rollout runs. Audited `update.started` |
@@ -403,7 +414,8 @@ Status:
   checked_at: "...", next_check_at: "...",
   error: "", error_code: "",    // last check: token_missing | token_invalid | not_found | rate_limited | network | ""
   settings: {repo, auto_upgrade, window_start: "03:00", window_end: "05:00", prerelease,
-             token_set, token_last4, token_source: "settings" | "env" | ""},
+             token_set, token_last4, token_source: "settings" | "env" | "app" | "",
+             app_installation_id, app_repo_id, app_selected_installation_id, app_account},
   restart: "systemd" | "exec",  // how the panel restarts itself after the binary swap
   upgrade: {                    // the current or last upgrade of this process (state "idle" when none)
     state: "idle" | "downloading" | "verifying" | "backing_up" | "installing" | "restarting" | "agents" | "done" | "failed",
@@ -421,6 +433,14 @@ Status:
 `updating` is in the running rollout; `failed` failed in the last rollout (`error`); `manual` is
 an agent too old to update itself (`manual_command` is the one-line command to run on the node);
 `offline` lags and is not connected (updated when it reconnects with `auto_upgrade` on).
+`app_installation_id: 0` selects automatic discovery. A positive ID must belong to the
+platform org and grant Contents read access to the configured release repository; the server
+pins its repository ID. Only one eligible installation can be selected automatically; multiple
+matches require an explicit choice. Explicit saved or environment/file credentials take
+precedence, including their errors: an invalid explicit token never silently falls back to an
+App. Installation tokens are ephemeral and never returned in status or `token_last4`.
+Failed checks keep an actionable error in the UI instead of showing a success notification.
+
 ## Panel domain (platform admins)
 
 A platform admin binds a domain to the panel after installing it by IP (ARCHITECTURE §6
@@ -609,21 +629,9 @@ a public https address (then use `POST /platform/github-app/urls`).
   (at most 200 valid keys; the list replaces the previous one; `GET`/`PATCH` of a project return
   it). Other preview variables are set like any environment's; `variables/copy` copies chosen
   keys later.
-- **Sleep and wake.** A preview with neither traffic nor deployments for `preview_idle_hours`
-  (default 24) goes `sleeping`: its containers stop, deployment rows stay, and its hostnames
-  route to the panel, which serves a small page ("正在唤醒预览环境…", HTTP 503, refreshes every
-  5 s) and wakes it by redeploying the images of its last live deployments (`trigger: wake`, no
-  rebuild). `POST /environments/{env}/wake` does the same (409 unless it is a sleeping preview;
-  an active one is returned unchanged). Traffic comes from Traefik's per-router request
-  counters (scraped by ingress agents).
-- **Limit.** An org has at most `max_previews` (default: the panel's `--max-previews`, 10
-  unless set) previews that are not deleted (`active`, `sleeping` and `pending_approval` all
-  count). A pull request that would create one
-  more (or reopen a deleted one) gets no preview and one plain-language PR comment saying why
-  (on `opened`/`reopened`); nothing else is put to sleep for it. A later push to the pull request
-  creates the preview once there is room (a push that raced the close of its pull request never
-  brings the closed preview back). When the limit is lowered below the number of awake
-  previews, waking or approving one puts the least recently active `active` ones to sleep.
+- **Idle reclamation and resume.** Default `preview_idle_hours=24`. After no successful 2xx/3xx traffic or new deployment for that period, the minute sweep moves a preview to `archiving`, cancels work, removes containers/volumes/networks, and clears its Valkey namespace. Offline-node cleanup is durable; resume stays disabled until removals are acknowledged. Then it becomes `archived`. Configuration, variable definitions, domains, PR identity and history remain. Deleted runtime data cannot be recovered.
+- `POST /environments/{env}/resume` (member) and the compatible `/wake` endpoint recreate an archived preview with fresh data; a fork returns to `pending_approval`. Legacy sleeping previews can also be explicitly woken. GET on its hostname returns a 503/no-store/noindex explanation and a panel link without allocating work or refreshing automatically.
+- **Limit.** Active/sleeping/pending previews count against preview quota. Archived previews release runtime quota; resume must pass the current quota. Idle eviction reclaims data rather than implicitly waking another environment.
 
 ## Preview protection and toolbar
 
@@ -906,6 +914,14 @@ A failed backup sends a `backup.failed` notification. Restore is manual:
 | mongodb | `gunzip backup.archive.gz`, `docker cp` it into the container, `mongorestore --archive=<file> --drop -u root --authenticationDatabase admin` |
 | libsql | into an empty database (a new libSQL service, or after dropping the tables), as one Hrana `sequence`: `gunzip -c backup.sql.gz \| jq -Rs '{requests: [{type: "sequence", sql: .}, {type: "close"}]}' \| curl -fsS -H "Authorization: Bearer $LIBSQL_AUTH_TOKEN" --data-binary @- "$LIBSQL_URL/v2/pipeline"` (the URL and token of that database, e.g. through external access or from a linked service) |
 
+**Control-plane recovery.** The operator CLI can create and restore encrypted archives of
+the panel database, master key, CA and other allowed recovery material, with optional
+scheduled S3 backups. This is separate from the tenant database dump APIs above; no HTTP
+endpoint returns the panel's recovery keys. Restore validates the archive and key material
+into a new data directory. Service volumes, project Valkey data, agent receipts and registry
+image blobs need separate backups. See [Recovery](RECOVERY.md) for the full procedure and
+coverage.
+
 **Volumes.** A service volume's `name` is a label. The Docker volume is
 `berth-<org id>-<service id>-<environment id>-<name>`, so services, environments (previews) and
 orgs never share data. Volumes created before this naming (P0/P1 dev installs) are not migrated;
@@ -915,24 +931,26 @@ they stay on the node unused.
 then a positive `DefaultQuotas` field. Otherwise service/preview defaults are 50/10 (the panel's
 `--max-previews` overrides the preview default), and CPU/memory defaults are the sum of online,
 eligible workers' reported capacities after reserving 10% of each resource on each node
-(rounded up to a millicore/MiB). This reserve is a planning budget, not a scheduler-enforced
-reservation or a measurement of the operating system's consumption. With no eligible workers
+(rounded up to a millicore/MiB). CPU placement enforces requests against this budget; memory
+remains a planning budget. Neither is a measurement of operating-system consumption. With no eligible workers
 with known capacity, the inherited CPU/memory limits are zero, not an arbitrary hardware
 fallback. A positive explicit org/platform quota is never rewritten when nodes change.
 
 `GET /orgs/{org}/quota` returns `limits` and `defaults` with the four `max_*` fields,
-`usage: {services, memory_mb, cpu_milli, previews}`, and `capacity`. The latter includes only
+`usage: {services, memory_mb, cpu_milli, cpu_request_milli, previews}`, `cpu_accounting`, and `capacity`. The latter includes only
 `at`, `hardware`, `reserved`, `allocatable`, `eligible_nodes`, `unknown_nodes`, and `reserve_percent`;
 it exposes neither node identities nor other orgs' allocations. The UI uses this response,
 not its own fallback constants. Quota resource usage is the configured footprint: all services'
-`max(1, replicas)` × per-instance limits, regardless of running state; hidden platform-managed
+`max(1, replicas)` × per-instance values, regardless of running state (CPU requests for inherited
+physical budgets, CPU limits for explicit quotas; memory limits); hidden platform-managed
 services are excluded consistently in API and background checks. Previews include all
 non-deleted previews, including sleeping and pending ones. These are not real-time metrics.
 
 The admin node resource view estimates allocations from starting/healthy/draining instances
-and their services' current configured per-instance limits, including all orgs and preview
-instances. During a rollout both old and new instances count. This differs deliberately from
-the org's configured footprint and is not a historical snapshot of Docker limits. Estimated
+and immutable instance resource snapshots (legacy rows use current service configuration),
+including all orgs and preview instances. CPU allocation counts requests; `cpu_limit_milli`
+separately reports the sum of limits. During a rollout both old and new instances count. This differs deliberately from
+the org's configured footprint; legacy fallback remains an estimate. Estimated
 available capacity is `max(allocatable - allocated, 0)` per eligible node; it is not measured
 free memory/CPU or a guarantee that a particular placement fits. No service names, IDs, or
 secrets are included. The existing metrics endpoints remain the source of real-time samples.
@@ -1059,6 +1077,11 @@ Through the panel, as the admin user, always inside the environment's key prefix
 `ready` or not running. KV is **not** for secrets (like Config, apps and every member with access
 can read it).
 
+KV writes through the panel browser, `/v1/kv` or a Redis client use Valkey's AOF
+`appendfsync everysec` policy; their success replies do not wait for an individual fsync.
+Queue and alarm mutations use the stronger local acknowledgment described below. Neither
+provides replication or guarantees recovery after losing the Valkey node or volume.
+
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/orgs/{org}/projects/{project}/environments/{env}/kv?prefix=&cursor=&limit=` | viewer: `{items: [{key, key_base64?, type, size, ttl_seconds}], next}`; no values. `type` is Valkey's (`string`, `hash`, `list`, `set`, `zset`, `stream`), `size` bytes (`MEMORY USAGE`, -1 unknown), `ttl_seconds` -1 for no expiry. `limit` 1–1000 (default 100; a page may hold fewer, even none, with `next` set: SCAN semantics), `cursor` the previous page's `next` (`""` at the end). A key that is not UTF-8 also has `key_base64` |
@@ -1069,6 +1092,12 @@ can read it).
 `{key}` is one path segment: percent-encode it (`user%2F1` for `user/1`); 1–512 bytes.
 
 ### KV from an app
+
+Use these variables only in application server code. A browser calls the application's own
+authenticated API, which reads KV and returns selected business data without connection
+variables or credentials. `BERTH_CONFIG_TOKEN` is shared with Config/Queues/Alarms; it is not
+a public or read-only KV token. Do not expose it, `BERTH_KV_URL`, or platform signing/Cron
+secrets through public-prefixed variables, bundler substitutions, HTML, props or JSON.
 
 When kv is on for the project, every service container also gets (write-only, never shown by
 the API; `BERTH_KV_URL` holds the password and is redacted from logs, `BERTH_KV_PREFIX` is not):
@@ -1124,8 +1153,9 @@ Targets:
   volume): 422 `invalid` (field `target.kind`), use an HTTP target instead.
 - `http`: `POST` (or `GET`) of `path` on a healthy instance of the service, sent by the node
   agent to the instance's backend address (the service needs a port; it needs no domain).
-  Timeout 1 s-15 min (default 30 s); 2xx is success, anything else (or no answer) is a failed
-  run; cron runs are not retried (like Cloudflare Cron Triggers). A `POST` carries a JSON body
+  Timeout 1 s-15 min (default 30 s); 2xx is success and a known non-2xx response fails. A lost
+  response or timeout without an HTTP status is `result_unknown`: the handler may have run.
+  Cron runs are not automatically retried. A `POST` carries a JSON body
   in the shape of a Cloudflare Cron Trigger, `{"cron": "<schedule>", "scheduledTime": <unix
   ms of the slot>, "name": "<job name>"}` with `Content-Type: application/json`, so the SDK's
   `createHandler({ scheduled(controller, env) {...} })` gets `controller.cron` and
@@ -1136,10 +1166,22 @@ Targets:
   Vercel's semantics: `GET` without a body and `Authorization: Bearer <CRON_SECRET>`.
 
 Semantics: a run that is due while the previous run of the same job in the same environment is
-still queued or running is recorded as `skipped`. Slots missed while the panel was down run at
-most once (`trigger: catchup`) when it is back. At most 3 runs per project run at once; more
+still queued, running or recovering is recorded as `skipped`. Slots missed while the panel was
+down run at most once (`trigger: catchup`) when it is back. At most 3 runs per project run at once; more
 wait as `queued`. A job runs only where the service has a live deployment (`paused_reason`
-says why one does not run).
+says why one does not run). Recovering runs count toward the project concurrency limit.
+
+After a panel restart or an unconfirmed command reply, a command run enters `recovering` and
+queries its original node until it can finish from the retained result. Being offline or a
+temporary query failure does not mean the command failed. An unknown result or an older node
+without recovery support ends as `result_unknown`; the run is never dispatched again or moved
+to a newer deployment. The node keeps the original timeout while the panel is down. If the
+agent process itself is stopped, an overdue container can only be stopped when that agent
+restarts. Output missed during disconnection or agent restart is not replayed.
+
+An HTTP run whose response was lost, including across panel restart, also ends as
+`result_unknown` and is never replayed. This is a terminal record of uncertainty, not proof
+that no effects occurred. Check the application's state before starting a separate manual run.
 
 Jobs come from two places:
 
@@ -1177,10 +1219,16 @@ next scheduled time in the listed environment (absent when it does not run there
 
 A **run** is `{id, job_id, job_name, service_id, environment_id, trigger, status, scheduled_at,
 started_at, finished_at, duration_ms, exit_code, http_status, error, node_id, triggered_by,
-logs_pruned}`: `trigger` `schedule`, `catchup` or `manual`; `status` `queued`, `running`,
-`succeeded`, `failed`, `timed_out`, `cancelled` or `skipped`; `exit_code` (command) and
-`http_status` (http) are null until known; `error` is a human readable reason (no secrets);
-`triggered_by` the user id of a manual run.
+logs_pruned, execution_kind, deployment_id, timeout_seconds, cancel_requested}`:
+`trigger` `schedule`, `catchup` or `manual`; `status` `queued`, `running`, `recovering`,
+`succeeded`, `failed`, `timed_out`, `cancelled`, `skipped` or `result_unknown`;
+`exit_code` (command) and `http_status` (http) are null until known; `error` is a human readable
+reason (no secrets);
+`triggered_by` the user id of a manual run. `execution_kind`, `node_id`, `deployment_id` and
+`timeout_seconds` record the execution selected before dispatch and cannot change once set
+(empty/zero until selected, or for old records). `cancel_requested` records a pending request
+to stop; it does not confirm that the node stopped the container. Only `queued`, `running` and
+`recovering` are unfinished.
 
 | Method | Path | Body / notes |
 |---|---|---|
@@ -1188,12 +1236,18 @@ logs_pruned}`: `trigger` `schedule`, `catchup` or `manual`; `status` `queued`, `
 | POST | `/orgs/{org}/projects/{project}/cron/jobs` | member: `{service_id, name, schedule, target, timeout_seconds?, previews?, enabled?}` → 201 job. Names are unique per service among UI jobs (409 `conflict`); 1-63 of `A-Za-z0-9_.-`. 422 `invalid` with `field` for a bad schedule, argv or path. At most 20 jobs per project (UI jobs plus production's file jobs): 429 `quota_exceeded`. Audited `cron.job_create` |
 | PATCH | `/orgs/{org}/projects/{project}/cron/jobs/{job}` | member: any of `{name, schedule, target, timeout_seconds, previews, enabled}` → job. File jobs: 409 `read_only`. Audited `cron.job_update` (changed field names) |
 | DELETE | `/orgs/{org}/projects/{project}/cron/jobs/{job}` | member: 204, with its runs and logs (a running run is cancelled). File jobs: 409 `read_only`. Audited `cron.job_delete` |
-| POST | `/orgs/{org}/projects/{project}/cron/jobs/{job}/run` | member: `{environment_id?}` (default: production, or the file job's environment) → 202 run (`trigger: manual`, `queued`). 409 `conflict` while a run of the job is queued or running there; 409 `conflict` with the reason when the job cannot run there (`paused_reason` other than `disabled`). Audited `cron.run` |
-| GET | `/orgs/{org}/projects/{project}/cron/jobs/{job}/runs?environment=&limit=` | viewer: `{items: [run], next: ""}`, newest first, `limit` 1-50 (default 20). The newest 50 runs per job and environment are kept |
+| POST | `/orgs/{org}/projects/{project}/cron/jobs/{job}/run` | member: `{environment_id?}` (default: production, or the file job's environment) → 202 run (`trigger: manual`, `queued`). 409 `conflict` while a run of the job is queued, running or recovering there; 409 `conflict` with the reason when the job cannot run there (`paused_reason` other than `disabled`). Audited `cron.run` |
+| GET | `/orgs/{org}/projects/{project}/cron/jobs/{job}/runs?environment=&limit=` | viewer: `{items: [run], next: ""}`, newest first, `limit` 1-50 (default 20). Keeps the newest 50 runs per job/environment plus all queued/running/recovering and terminal `result_unknown` records; older retained records can be fetched by run ID |
 | GET | `/orgs/{org}/projects/{project}/cron/runs/{run}` | viewer: run |
-| GET | `/orgs/{org}/projects/{project}/cron/runs/{run}/log` | viewer: text/plain, the run's output (last 256 KB, redacted), empty once pruned (`logs_pruned`: logs are kept for the newest 20 runs per job and environment within 7 days). Clients poll it while the run is `queued` or `running` |
-| POST | `/orgs/{org}/projects/{project}/cron/runs/{run}/cancel` | member: → run. A queued run is `cancelled` at once; a running one is stopped (SIGTERM, then SIGKILL after 10 s) and becomes `cancelled` shortly after. 409 when it already finished. Audited `cron.run_cancel` |
+| GET | `/orgs/{org}/projects/{project}/cron/runs/{run}/log` | viewer: text/plain, the run's output (last 256 KB, redacted), empty once pruned (`logs_pruned`: logs are kept for the newest 20 runs per job and environment within 7 days). Clients poll while `queued`, `running` or `recovering`; recovery does not backfill missed output |
+| POST | `/orgs/{org}/projects/{project}/cron/runs/{run}/cancel` | member: → run. A queued run becomes `cancelled` at once. A running/recovering command records `cancel_requested` and asks its original node to stop (SIGTERM, then SIGKILL after 10 s); an offline node leaves cancellation pending until reconciliation. A confirmed result may win the race. Cancelling an HTTP wait cannot undo an accepted request, so a lost response remains `result_unknown`. 409 when already finished. Audited `cron.run_cancel` |
 | GET | `/orgs/{org}/projects/{project}/cron/schedule?expr=&count=` | viewer: `{expr, next: [time]}`: the next `count` (1-10, default 5) times of a schedule, or 422 `invalid` (field `expr`) with the parse error |
+
+Unknown run metadata remains until its job/environment is deleted, even beyond the history
+page; its logs still follow the normal retention limit. Repeated unknown outcomes can grow
+database metadata. Preview archive/delete explicitly cleans retained job containers, including
+old unknown runs, using their original tenant and node. An unconfirmed removal keeps archive
+pending; successful cleanup leaves the recorded execution outcome `result_unknown`.
 
 ## Queues and alarms
 
@@ -1214,6 +1268,22 @@ delay. A consumer that cannot be reached at all (no running instance, a sleeping
 refused connection) uses up no attempts: the messages wait. Bodies are at most 256 KiB,
 encrypted at rest; messages are kept for the queue's retention (at most 7 days); a `dedup_id`
 suppresses duplicates for 24 h.
+
+Successful queue/alarm mutations wait for `WAITAOF 1 0 5000` on the same connection as the
+write: the local AOF must confirm fsync before success is returned. This includes publishing,
+claiming, acknowledging/retrying messages, and setting/deleting alarms. It confirms local
+disk persistence under the storage's fsync guarantees, with no required replicas; it does not
+make handler effects exactly once or protect against node/volume loss.
+
+If this acknowledgment is missing, insufficient, or cannot be obtained, the operation can
+already have applied: HTTP 503 `durability_unknown`, with `x-should-retry: false`. Clients
+must not automatically treat it as an unapplied operation. Retry a send only with the same
+`dedup_id` for that logical message (each message needs its own stable id in a batch); within
+the 24-hour window it returns the original message id without extending the original dedup
+expiry. A batch is validated before writes, but a failed execution may have partially applied.
+Consumers still need idempotent effects. For alarms, read the key to reconcile pending state;
+setting/deleting it cannot undo a delivery already accepted by the handler. The Cloudflare
+compatibility API uses code `15000` for this error and sends the same no-retry header.
 
 Alarms are named, per environment (like a Durable Object's alarm, one per key): setting a key
 again moves it, deleting it cancels it. When it is due the platform POSTs it to the
@@ -1252,7 +1322,7 @@ updated_at, stats}`.
 | GET | `.../queues/{name}` | viewer: queue plus `series`: 60 items `{minute, published, delivered, failed}` (oldest first; `minute` RFC 3339) |
 | PATCH | `.../queues/{name}` | member: any of the settable fields except `name` → queue. Audited `queue.update` with the changed field names |
 | DELETE | `.../queues/{name}` | member: 204. Deletes the definition and every message and DLQ entry of the queue in this environment. Audited `queue.delete` |
-| POST | `.../queues/{name}/messages` | member: send a message as an app would: `{body, content_type?, delay_seconds?}` (below) → 201 `{id, deduplicated}`. Audited `queue.send` (`{queue, id}`, never the body) |
+| POST | `.../queues/{name}/messages` | member: send a message as an app would: `{body, content_type?, delay_seconds?, dedup_id?}` (below) → 201 `{id, deduplicated}`. Audited `queue.send` (`{queue, id}`, never the body) |
 | GET | `.../queues/{name}/messages/{id}` | member: `{id, attempts, published_at, state, body, content_type, last_status, last_error, reason, dead_at}`; `state` `ready`, `in_flight`, `delayed` or `dead`. 404 when the message is gone (delivered, purged or expired) |
 | GET | `.../queues/{name}/deliveries?limit=` | viewer: the newest delivery records, at most 200 kept per queue, one per message and attempt: items `{message_id, attempt, source, result, status, duration_ms, error, at, node_id}`; `result` is `ok` (acknowledged by a 2xx answer), `failed` (a non-2xx answer, a timeout, a reset: `error` says which), `retry` (the consumer asked for a retry), `dead` (that failure used the last attempt), `ack` (pull), `expired` (not answered or acknowledged in time); `status` the HTTP status (0 when there was none). `limit` 1–200 (default 50) |
 | GET | `.../queues/{name}/dlq?limit=&cursor=` | viewer: newest first, items `{id, attempts, reason, last_status, last_error, published_at, dead_at, size}`; no body (members read it with GET `messages/{id}`). `reason` `max_attempts` or `expired`. `limit` 1–200 (default 50); `next` is an opaque cursor |
@@ -1304,14 +1374,16 @@ listener also serves Cloudflare's own REST paths and envelope at `$BERTH_CONFIG_
   `bytes` (`body` is a base64 string). At most 256 KiB after decoding. Cloudflare's `v8` is not
   supported (400).
 - `delay_seconds` 0–604800 (7 days). `dedup_id` 1–200 characters: the same `dedup_id` on the same
-  queue within 24 h returns the first message's id with `deduplicated: true` and stores nothing.
+  queue within 24 h returns the first message's id with `deduplicated: true`, creates no new
+  message, and keeps the original dedup expiry. Keep it stable when retrying an uncertain send.
 - Alarm `{key}`: `^[A-Za-z0-9._:@-]{1,200}$`.
 - Errors as `/v1/kv`: 401 `unauthorized`, 404 `capability_disabled` (queues off for the queue
   routes, alarms off for the alarm routes), 404 `not_found` (no such queue in this
   environment), 400 `bad_request`, 413 `too_large`, 429 `rate_limited` (the 200/s bucket shared
   with config and KV), 429 `quota_exceeded` (the environment's messages and alarms per day,
-  default 100,000), 503 `unavailable` (Valkey not running yet), 507 `queue_full` (the project's
-  Valkey memory limit is reached; nothing is evicted), 502 when Valkey does not answer.
+  default 100,000), 503 `unavailable` (Valkey not running yet), 503 `durability_unknown`
+  (`x-should-retry: false`; the mutation may have applied), 507 `queue_full` (the project's
+  Valkey memory limit is reached; nothing is evicted), 502 when a read cannot reach Valkey.
 
 ### Push delivery
 
@@ -1441,6 +1513,7 @@ Errors use Cloudflare's envelope, `{"success": false, "errors": [{"code", "messa
 | 429 | 10251 | the project's Valkey memory limit is reached |
 | 429 | 10253 | the environment's daily message limit is reached |
 | 501 | 7003 | `messages/peek` and `messages/purge` (not supported; use the queue's page) |
+| 503 | 15000 | `durability_unknown`: a mutation may have applied but local AOF persistence was not confirmed; `x-should-retry: false`, no automatic SDK retry |
 | 502 / 503 / 504 | 15000 | the project's Valkey is not running yet (503, `Retry-After: 5`), did not answer (502) or timed out (504) |
 
 Differences from Cloudflare:
@@ -1456,3 +1529,124 @@ Differences from Cloudflare:
 - Queue management (create, list, consumers, purge), `peek` and `purge` are not part of this
   layer: use the panel API or UI. API tokens are Berth's own (create them in the project
   settings), not Cloudflare tokens.
+
+## CPU reservation contract
+
+`Service.resources` adds `cpu_request_milli` (millicores). Omitted or `0` inherits
+`min(100, cpu_milli)`; positive values must not exceed the hard CPU limit. `cpu_milli`
+continues to set Docker's hard cap. CPU reservation controls placement and relative CPU weight,
+not measured utilization or a dedicated core. Memory retains its existing limit semantics.
+
+`GET /orgs/{org}/quota` returns `cpu_accounting: "requests" | "limits"` and both
+`usage.cpu_request_milli` and `usage.cpu_milli`. Only CPU quotas inherited from worker capacity
+use requests. Explicit organization/platform CPU quotas continue to cap the sum of limits.
+Configured services, including stopped ones, remain part of this organizational footprint;
+node allocation counts only starting/healthy/draining instances across all organizations.
+
+`/nodes/resources` adds nullable `cpu_limit_milli` to each node and its summary, alongside
+`allocated.cpu_milli` / `available.cpu_milli`, which use CPU reservations. New instances persist
+an immutable `resources` snapshot; legacy instances fall back to their service configuration.
+CPU placement keeps 10% of each worker's reported CPU for platform processes and atomically
+reserves the remainder before starting replicas. Rolling/bluegreen need space for overlap;
+recreate may reuse only the capacity of the instances it will actually stop.
+
+## Project HTTPS certificates
+
+See [PROJECT-HTTPS.md](PROJECT-HTTPS.md) for setup, provider permissions, wildcard depth and operational limits.
+
+| Method | Path under `/orgs/{org}/projects/{project}/https` | Contract |
+|---|---|---|
+| GET | `/` | Public provider metadata and certificate request status/attempts/retry/expiry/renewal, never credentials or private keys. |
+| PUT | `/providers` | Owner: `{id?,name,kind,token?,key_id?,key_secret?}`. `kind`: cloudflare/alidns/tencentcloud. Token for Cloudflare; paired key fields for AliDNS/DNSPod. Omit credentials when editing to preserve them; kind cannot change. |
+| POST | `/providers/{provider}/test` | Owner; bounded read-only token/zone-list check, no TXT creation. Does not prove DNS write permission. |
+| POST | `/certificates` | Owner: `{provider_id,names:[]}`, max 20 unique inputs, max 50 requests/project. Existing same-provider names skipped. Pending/failed requests may be rebound by resubmitting with another provider; in-progress/issued rebind is 409. |
+| POST | `/certificates/{certificate}/retry` | Owner; failed request only, clears its local backoff while retaining global order limits. |
+
+Writes require CSRF and generate value-free audit entries. At most 10 providers/project. Provider secrets use the organization DEK with project/provider-bound AAD. Domain lists additionally expose selected configured certificate metadata (issuer, validity, SANs), not private material or a live TLS handshake result. `pending → issuing → deploying → issued`, or `failed` with safe error and retry time. Clients poll every 3 s while in progress, 30 s otherwise.
+
+## Database data browser
+
+`POST /orgs/{org}/services/{service}/data?environment={env}` (member, CSRF, no-store):
+`{collection?,schema?,offset?,cursor?}` → `{columns,rows,objects,more,cursor?}`.
+Only a managed database and its own project environment are allowed; archived/archiving environments are rejected. The agent verifies all four org/service/environment/instance labels on the running container. The endpoint never accepts SQL, a host, port, credential or command from the caller.
+
+Postgres/MySQL use fixed reads and read-only sessions/transactions; MongoDB streams batches and replaces documents over 4 KiB with an explicit message; Redis scans keys and displays bounded value samples; libSQL uses a 1-minute read-only token, never its admin token. SQL/Mongo pages contain at most 50 rows, offsets at most 10,000. Results cap at 512 KiB; larger SQL/Redis results fail without returning partial content. One browser per container, 10 s including agent queue time, panel 15 s, and a container `timeout` watchdog kills CLI clients after 8 s (the image must contain it). Redis/libSQL reads use cancelable connections. Metadata pagination is best effort while data changes; this is a browser, not an export or interactive SQL console.
+
+Audit stores only actor/service/environment, not rows, keys, query text or credentials. UI reads are explicit, clear when hidden/unmounted, and never enter React Query or browser storage.
+
+
+### Platform preview HTTPS
+
+Platform-admin-only `/platform/https` exposes the same GET, PUT `/providers`, POST
+`/providers/{provider}/test`, POST `/certificates`, and POST
+`/certificates/{certificate}/retry` actions as project HTTPS. It additionally exposes
+PUT `/default-provider` with `{provider_id}` (empty disables automatic new requests).
+The GET response includes `scope: "platform"`, `base_domain`, and `default_provider_id`.
+Project responses have `scope: "project"` and never list platform credentials or requests.
+All writes require CSRF and platform-scoped audit records. Other org owners receive 403.
+
+Platform settings are persisted separately from tenant projects and encrypted with the
+platform master key using provider-bound AAD. The automatic provider creates one wildcard
+request for each observed generated-domain parent, including new organizations. There is a
+500-request platform limit. Only names under the configured preview base domain are accepted.
+Project requests reject the platform namespace and wildcard names covering reserved hosts.
+Generated-domain certificate selection ignores tenant certificates and switches from a valid
+legacy HTTP-01 leaf only after the managed platform certificate is valid. Domain certificate
+metadata includes `scope: "platform" | "project"`; no provider metadata or secrets are exposed
+through a tenant domain response. Disabling/changing the default leaves existing certificates
+and their renewal provider intact. The panel login hostname retains its panel-domain workflow.
+
+## Object storage
+
+Object storage is an opt-in project capability (`storage`). Reading the capability or its
+page does not create a service. Enabling it creates one managed VaultS3 source, or verifies
+and attaches a VaultS3 service already in the same project. `GET .../capabilities` includes
+`storage: {enabled}`. `PUT .../capabilities/storage` delegates to storage provisioning rather
+than setting a flag alone. The dedicated enable form also accepts attachment credentials.
+
+All paths below start at `/orgs/{org}/projects/{project}/storage`. Optional
+`?environment=<environment_id>` selects a bucket/binding environment; omitted means production.
+Bucket parameters are Berth bucket **IDs**, not bucket names. The public S3 endpoint is shared
+by project environments; buckets and application identities are scoped to one environment.
+Viewer role can list metadata; mutations and signing URLs require member role and CSRF.
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `` | Safe storage view: enabled, status/error, mode, service/source environment, node, default domain, endpoint, region, buckets, bindings, replicas and attach candidates. No credentials or ciphertext. |
+| PUT | `` | `{enabled, mode?: "managed"\|"attached", service_id?, node_id?, access_key?, secret_key?}`. Attachment requires administrator credentials; encrypted at rest and never echoed. Repeated enable reuses the existing source. Disable revokes application keys, makes tracked public buckets private and pauses copying; source/replica data and volumes are retained. |
+| POST | `/buckets` | `{name, existing?: bool}`. Private by default. New buckets allow the panel origins for browser transfers. Adopting an existing backend bucket requires the source environment and preserves settings. |
+| PATCH | `/buckets/{bucket}` | `{public?, cors?}`. CORS rules use `AllowedOrigins`, `AllowedMethods`, `AllowedHeaders`, `ExposeHeaders`, `MaxAgeSeconds`. Public means anonymous GetObject, not bucket listing or writes. |
+| GET | `/buckets/{bucket}/objects` | `?prefix=&cursor=&limit=100`; `{items, prefixes, next}`. |
+| POST | `/buckets/{bucket}/presign` | `{key, method: "GET"\|"PUT", content_type?, expires_seconds?}` → `{url, method, headers, expires_at}`. Default 900 seconds; maximum 3600. Browser sends returned headers and omits panel cookies. Already issued URLs remain usable until expiry. |
+| POST | `/buckets/{bucket}/objects/delete` | `{keys: [...]}` → 204. |
+| POST | `/bindings` | `{service_id, bucket, permission: "read"\|"write"}` → binding. Redeploy the application to receive its reserved runtime variables. One active binding per application/environment. |
+| DELETE | `/bindings/{binding}` | Revokes its independent key; 204. |
+| POST | `/replicas` | `{mode: "node"\|"s3", source_bucket, node_id?, endpoint?, region?, bucket?, prefix?, access_key?, secret_key?, interval_seconds?}`. Node mode selects another online worker; S3 mode requires a public HTTPS endpoint and existing destination bucket. Prefix selects source keys without rewriting them. |
+| POST | `/replicas/{replica}/sync` | Queues an asynchronous scan; 204. |
+| DELETE | `/replicas/{replica}` | Stops synchronization and preserves destination objects and any managed replica service/volumes; 204. |
+| GET | `/domains` | `{items, next}` of the shared endpoint and selected environment's public bucket domains. `storage_endpoint: true` identifies the default address. |
+| POST | `/domains` | `{hostname, bucket}`; bucket must already be public. Custom hostnames cannot claim platform domains. TLS follows the existing domain certificate workflow. |
+| DELETE | `/domains/{domain}` | Removes a custom bucket domain; the default endpoint cannot be removed here. |
+
+Application variables are injected only at deployment dispatch:
+`BERTH_S3_ENDPOINT`, `BERTH_S3_REGION`, `BERTH_S3_BUCKET`, `BERTH_S3_ACCESS_KEY_ID`,
+`BERTH_S3_SECRET_ACCESS_KEY`, `BERTH_S3_FORCE_PATH_STYLE=true`. Use a normal S3 SDK with path
+style addressing. JavaScript, Python and Go examples are available in the storage connection
+page. These are server credentials; browser code receives short-lived signed URLs instead.
+Write bindings grant data operations, not IAM, bucket policy, CORS or other administration.
+
+The default hostname follows the preview naming convention with an `s3-` prefix:
+`s3-<project>-<source-environment>.<org>.<base-domain>`, or the existing `sslip.io` fallback.
+A public bucket domain maps `https://assets.example.com/key` to that one bucket. It allows
+anonymous GET/HEAD/OPTIONS of objects only; listing, authenticated S3 operations and control
+subresources are refused. Use the default endpoint for signed SDK requests.
+
+Replicas are asynchronous copies of current objects, including content metadata. They backfill
+existing keys and retry on later scans. Source deletions are deliberately not mirrored, and
+history, IAM, automatic failover, bidirectional writes and CDN caching are not provided.
+`last_sync_at`, `last_success_at`, copied counts and safe errors expose progress. Disabling the
+capability does not delete retained files or stop their allocated compute resources. Preview
+archiving revokes its identities, makes its buckets private and retires its storage bindings
+and synchronization targets before resume is allowed. Retained bucket names are not reused;
+resume starts with new bucket bindings. Previously issued URLs still expire at their original
+deadline.

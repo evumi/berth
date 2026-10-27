@@ -11,13 +11,15 @@ import (
 
 // Run statuses and triggers.
 const (
-	RunQueued    = "queued"
-	RunRunning   = "running"
-	RunSucceeded = "succeeded"
-	RunFailed    = "failed"
-	RunTimedOut  = "timed_out"
-	RunCancelled = "cancelled"
-	RunSkipped   = "skipped"
+	RunQueued        = "queued"
+	RunRunning       = "running"
+	RunRecovering    = "recovering"
+	RunResultUnknown = "result_unknown"
+	RunSucceeded     = "succeeded"
+	RunFailed        = "failed"
+	RunTimedOut      = "timed_out"
+	RunCancelled     = "cancelled"
+	RunSkipped       = "skipped"
 
 	TriggerSchedule = "schedule"
 	TriggerCatchup  = "catchup"
@@ -56,29 +58,44 @@ type CronJob struct {
 
 // CronRun is one run of a job in an environment. ExitCode and HTTPStatus are nil until known.
 type CronRun struct {
-	ID            string
-	OrgID         string
-	ProjectID     string
-	JobID         string
-	ServiceID     string
-	EnvironmentID string
-	JobName       string
-	Trigger       string
-	Status        string
-	ScheduledAt   time.Time
-	StartedAt     time.Time
-	FinishedAt    time.Time
-	ExitCode      *int
-	HTTPStatus    *int
-	Error         string
-	NodeID        string
-	TriggeredBy   string
-	LogsPruned    bool
-	CreatedAt     time.Time
+	ID              string
+	OrgID           string
+	ProjectID       string
+	JobID           string
+	ServiceID       string
+	EnvironmentID   string
+	JobName         string
+	Trigger         string
+	Status          string
+	ScheduledAt     time.Time
+	StartedAt       time.Time
+	FinishedAt      time.Time
+	ExitCode        *int
+	HTTPStatus      *int
+	Error           string
+	NodeID          string
+	ExecutionKind   string // fixed before dispatch; recovery never consults a changed job definition
+	DeploymentID    string
+	TimeoutSeconds  int
+	CancelRequested bool
+	TriggeredBy     string
+	LogsPruned      bool
+	CreatedAt       time.Time
 }
 
 // Finished reports whether the run reached a final status.
-func (r *CronRun) Finished() bool { return r.Status != RunQueued && r.Status != RunRunning }
+func (r *CronRun) Finished() bool {
+	return r.Status != RunQueued && r.Status != RunRunning && r.Status != RunRecovering
+}
+
+// SameExecution permits filling an unset identity, but never moving an existing run to a
+// different node, deployment or target after a command may have reached an agent.
+func (r *CronRun) SameExecution(next *CronRun) bool {
+	return (r.NodeID == "" || r.NodeID == next.NodeID) &&
+		(r.ExecutionKind == "" || r.ExecutionKind == next.ExecutionKind) &&
+		(r.DeploymentID == "" || r.DeploymentID == next.DeploymentID) &&
+		(r.TimeoutSeconds == 0 || r.TimeoutSeconds == next.TimeoutSeconds)
+}
 
 // PlatformSecret is a sealed platform secret of an environment (secrets.Box.SealOrgSecret,
 // purpose platform-secret, id <environment>/<name>).
@@ -123,7 +140,10 @@ type CronStore interface {
 	CronRun(ctx context.Context, id string) (*CronRun, error)
 	// CronRuns lists the job's runs in the environment, newest first.
 	CronRuns(ctx context.Context, jobID, environmentID string, limit int) ([]CronRun, error)
-	// UnfinishedCronRun is the job's queued or running run in the environment
+	// CronRunsForCleanup lists every retained run in an environment, including unfinished
+	// and result_unknown records older than the history page. The environment is org-scoped.
+	CronRunsForCleanup(ctx context.Context, environmentID string) ([]CronRun, error)
+	// UnfinishedCronRun is the job's queued, running or recovering run in the environment
 	// (core.ErrNotFound when there is none).
 	UnfinishedCronRun(ctx context.Context, jobID, environmentID string) (*CronRun, error)
 	// UpdateCronRun writes the run's status and result fields while its stored status is one of
@@ -155,7 +175,7 @@ type CronSystemStore interface {
 	// CronProjects are the (org, project) pairs that have at least one job (the scheduler);
 	// callers reload everything through Org(org).
 	CronProjects(ctx context.Context) ([][2]string, error)
-	// UnfinishedCronRuns are the queued and running runs of every org, oldest first
+	// UnfinishedCronRuns are the queued, running and recovering runs of every org, oldest first
 	// (dispatch and restart recovery).
 	UnfinishedCronRuns(ctx context.Context) ([]CronRun, error)
 }

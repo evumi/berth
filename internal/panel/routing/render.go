@@ -141,11 +141,14 @@ type Input struct {
 // Rendered is one dynamic config document plus what goes along with it.
 type Rendered struct {
 	YAML []byte
-	// Hash covers the YAML and the referenced certificate contents.
+	// Hash covers the route document before its confirmation marker, certificate contents and
+	// edge table. The final YAML includes a service named after it, so even certificate renewal
+	// changes the file provider's document and can be confirmed through Traefik's API.
 	Hash string
 	// Certs are the certificates referenced from tls.certificates (file stem = cert id).
 	Certs []core.Certificate
-	// ExpectServices are the user services the agent must see in Traefik before confirming.
+	// ExpectServices includes the document's unique marker: stable user-service names alone
+	// cannot prove that Traefik applied a change to their backends or TLS certificates.
 	ExpectServices []string
 	// Edge is the edge proxy's host table (version set by the refresher); nil without Input.Edge.
 	Edge *agentpb.ApplyEdge
@@ -155,9 +158,10 @@ type Rendered struct {
 const CertDirPlaceholder = "${BERTH_CERT_DIR}"
 
 const (
-	panelService   = "berth-panel"
-	redirectMW     = "berth-redirect-https"
-	acmePathPrefix = "/.well-known/acme-challenge/"
+	panelService       = "berth-panel"
+	redirectMW         = "berth-redirect-https"
+	acmePathPrefix     = "/.well-known/acme-challenge/"
+	configMarkerPrefix = "berth-config-"
 )
 
 // Names of Traefik objects. IDs are platform-generated, but sanitize anyway so a strange ID can
@@ -325,12 +329,18 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	// Group routed instances per (service, env), then per weight.
 	type key struct{ svc, env string }
 	groups := map[key]map[int][]string{}
+	storageEndpoints := map[key]bool{}
+	for _, domain := range in.Domains {
+		if domain.StorageEndpoint {
+			storageEndpoints[key{domain.ServiceID, domain.EnvironmentID}] = true
+		}
+	}
 	for _, i := range in.Instances {
 		if i.Weight <= 0 || i.State != core.InstanceHealthy || i.BackendAddr == "" {
 			continue
 		}
 		sv, ok := in.Services[i.ServiceID]
-		if !ok || sv.Port == 0 || !sv.Public {
+		if !ok || sv.Port == 0 || (!sv.Public && !storageEndpoints[key{i.ServiceID, i.EnvironmentID}]) {
 			continue
 		}
 		k := key{i.ServiceID, i.EnvironmentID}
@@ -377,6 +387,16 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		}
 		if reserved[host] {
 			continue // the panel's and the mesh's names are never a tenant's (the API refuses them)
+		}
+		// TLS is selected before an HTTP router. A registered domain keeps its issued
+		// certificate while its service has no healthy backend (e.g. a first build failed).
+		// Without a router it still returns 404; do not substitute Traefik's default certificate.
+		hosts[host] = true
+		if dm.StorageBucket != "" {
+			// The panel's narrow anonymous object proxy enforces bucket-only reads even on
+			// older ingress agents. It preserves object paths and streams response bodies.
+			d.HTTP.Routers[DomainRouterPrefix+safe(dm.ID)] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{}}
+			continue
 		}
 		if _, ok := in.Edge.host(dm.ID); ok && opt.NoEdge {
 			// Protected, and this node cannot check the gate: never the app, never the panel.
@@ -426,7 +446,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			continue
 		}
 		sv, ok := in.Services[dm.ServiceID]
-		if !ok || !sv.Public {
+		if !ok || (!sv.Public && !dm.StorageEndpoint) {
 			continue
 		}
 		if _, ok := groups[key{dm.ServiceID, dm.EnvironmentID}]; !ok {
@@ -465,15 +485,32 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	}
 
 	var certs []core.Certificate
-	for _, c := range in.Certs {
-		if !c.NotAfter.IsZero() && !c.NotAfter.After(in.Now) {
-			continue
+	selected := map[string]bool{}
+	for host := range hosts {
+		org, project := "", ""
+		if !reserved[host] {
+			for _, domain := range in.Domains {
+				if strings.EqualFold(domain.Hostname, host) {
+					org = domain.OrgID
+					for _, svc := range in.Services {
+						if svc.ID == domain.ServiceID && svc.OrgID == org {
+							project = svc.ProjectID
+							break
+						}
+					}
+					if domain.Generated || domain.StorageEndpoint {
+						org, project = "", ""
+					}
+					break
+				}
+			}
 		}
-		if len(c.CertPEM) == 0 || !coversAny(c.Domains, hosts) {
-			continue
+		if c := core.SelectCertificate(in.Certs, org, project, host, in.Now); c != nil && !selected[c.ID] {
+			certs = append(certs, *c)
+			selected[c.ID] = true
 		}
-		certs = append(certs, c)
 	}
+
 	sort.Slice(certs, func(a, b int) bool { return certs[a].ID < certs[b].ID })
 	if len(certs) > 0 {
 		d.TLS = &tlsConf{}
@@ -483,17 +520,12 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		}
 	}
 
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(d); err != nil {
-		return nil, fmt.Errorf("encode traefik config: %w", err)
-	}
-	if err := enc.Close(); err != nil {
-		return nil, fmt.Errorf("encode traefik config: %w", err)
+	document, err := encodeDocument(d)
+	if err != nil {
+		return nil, err
 	}
 	h := sha256.New()
-	h.Write(buf.Bytes())
+	h.Write(document)
 	for _, c := range certs {
 		h.Write([]byte{0})
 		h.Write([]byte(c.ID))
@@ -508,13 +540,37 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		h.Write([]byte("\x00edge\x00"))
 		h.Write(b)
 	}
+	hash := hex.EncodeToString(h.Sum(nil))
+	marker := configMarkerPrefix + hash
+	// No router references this service, so it cannot expose an endpoint. The name changes
+	// with the complete desired state and prevents the previous document from confirming it.
+	d.HTTP.Services[marker] = service{LoadBalancer: &loadBalancer{Servers: []server{{URL: "http://127.0.0.1:1"}}}}
+	expect = append(expect, marker)
+	sort.Strings(expect)
+	document, err = encodeDocument(d)
+	if err != nil {
+		return nil, err
+	}
 	return &Rendered{
-		YAML:           buf.Bytes(),
-		Hash:           hex.EncodeToString(h.Sum(nil)),
+		YAML:           document,
+		Hash:           hash,
 		Certs:          certs,
 		ExpectServices: expect,
 		Edge:           ae,
 	}, nil
+}
+
+func encodeDocument(d doc) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(d); err != nil {
+		return nil, fmt.Errorf("encode traefik config: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return nil, fmt.Errorf("encode traefik config: %w", err)
+	}
+	return buf.Bytes(), nil
 }
 
 func lb(urls []string, hc *healthCheck) *loadBalancer {

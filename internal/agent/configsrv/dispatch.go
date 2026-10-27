@@ -185,7 +185,10 @@ func (s *Server) localBackends(ctx context.Context, envID, serviceID string) []s
 	addrs, err := s.cfg.Backends(bctx, envID, serviceID)
 	if err != nil {
 		s.cfg.Log.Debug("queue consumers", "environment", envID, "err", err)
-		addrs = c.addrs
+		// A removed container's published port can already belong to another environment.
+		// Never extend a stale address list when Docker cannot verify the current owners.
+		s.invalidateBackends(envID, serviceID)
+		return nil
 	}
 	sort.Strings(addrs)
 	s.disp.mu.Lock()
@@ -296,10 +299,10 @@ func (s *Server) deliver(ctx context.Context, j job, st *qstate, addrs []string,
 		}
 		msgs = append(msgs, batchMessage{ID: c.ID, Timestamp: c.Published.UnixMilli(), Body: queues.Body(p), Attempts: c.Attempt, ContentType: p.ContentType})
 	}
-	settleCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
 	if len(undecryptable) > 0 {
+		settleCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		_, _, _ = queues.Fail(settleCtx, ex, d.Def, s.cfg.Now(), queues.Outcome{Result: "failed", Error: "the payload does not decrypt", Node: s.cfg.NodeID}, -1, undecryptable...)
+		cancel()
 	}
 	if len(leases) == 0 {
 		return
@@ -334,6 +337,10 @@ func (s *Server) deliver(ctx context.Context, j job, st *qstate, addrs []string,
 		}
 	}
 	now := s.cfg.Now()
+	// Consumer work has its own deadline and may legitimately take minutes. Give settlement
+	// a fresh budget afterwards, otherwise any response after 15s can never acknowledge its lease.
+	settleCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	if res.Unreachable {
 		// No instance took the connection (starting, stopping): not an attempt.
 		if err := queues.Release(settleCtx, ex, d.Def, now, releaseDelay, "no instance accepted the connection", ids...); err != nil {

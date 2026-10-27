@@ -1,6 +1,6 @@
 // Package updates keeps the panel and its agents up to date (ARCHITECTURE §19): it learns about
 // new versions from npm (@evumi/berth-config moves with the panel), downloads them from the
-// GitHub release with the admin's token, verifies the minisign signature and every checksum,
+// GitHub release with an explicit token or the platform team's App, verifies the minisign signature and every checksum,
 // backs up the database, swaps the panel binary, restarts, and then rolls the agents.
 package updates
 
@@ -27,13 +27,15 @@ import (
 // Settings are the admin's update settings, one row in the database. The token is sealed
 // with the master key; only its last 4 characters are ever shown.
 type Settings struct {
-	AutoUpgrade bool
-	WindowStart string // HH:MM UTC
-	WindowEnd   string
-	Prerelease  bool
-	TokenCipher []byte
-	TokenNonce  []byte
-	TokenLast4  string
+	AutoUpgrade       bool
+	WindowStart       string // HH:MM UTC
+	WindowEnd         string
+	Prerelease        bool
+	TokenCipher       []byte
+	TokenNonce        []byte
+	TokenLast4        string
+	AppInstallationID int64
+	AppRepoID         int64
 }
 
 // Default window: 03:00–05:00 UTC.
@@ -112,6 +114,7 @@ type Config struct {
 
 // Deps are the Manager's collaborators.
 type Deps struct {
+	App    AppCredentials
 	Store  SettingsStore
 	Sealer Sealer
 	DB     DBBackuper
@@ -179,14 +182,18 @@ type Status struct {
 
 // StatusSettings never carries the token itself.
 type StatusSettings struct {
-	Repo        string `json:"repo"`
-	AutoUpgrade bool   `json:"auto_upgrade"`
-	WindowStart string `json:"window_start"`
-	WindowEnd   string `json:"window_end"`
-	Prerelease  bool   `json:"prerelease"`
-	TokenSet    bool   `json:"token_set"`
-	TokenLast4  string `json:"token_last4"`
-	TokenSource string `json:"token_source"`
+	Repo                      string `json:"repo"`
+	AutoUpgrade               bool   `json:"auto_upgrade"`
+	WindowStart               string `json:"window_start"`
+	WindowEnd                 string `json:"window_end"`
+	Prerelease                bool   `json:"prerelease"`
+	TokenSet                  bool   `json:"token_set"`
+	TokenLast4                string `json:"token_last4"`
+	TokenSource               string `json:"token_source"`
+	AppInstallationID         int64  `json:"app_installation_id"`
+	AppRepoID                 int64  `json:"app_repo_id"`
+	AppSelectedInstallationID int64  `json:"app_selected_installation_id"`
+	AppAccount                string `json:"app_account"`
 }
 
 // UpgradeStatus is the running or last upgrade or agent rollout of this process.
@@ -253,17 +260,19 @@ type Manager struct {
 	d      Deps
 	client *Client
 
-	mu        sync.Mutex
-	check     checkState
-	up        UpgradeStatus
-	busy      bool
-	caps      map[string]nodeCap
-	nodeState map[string]string // per-node rollout state (updating, failed)
-	nodeErr   map[string]string
-	started   time.Time
-	checking  chan struct{} // closed when the running check ends; nil when none runs
-	kick      chan struct{}
-	ctx       context.Context
+	mu                sync.Mutex
+	check             checkState
+	up                UpgradeStatus
+	busy              bool
+	caps              map[string]nodeCap
+	nodeState         map[string]string // per-node rollout state (updating, failed)
+	nodeErr           map[string]string
+	started           time.Time
+	checking          chan struct{} // closed when the running check ends; nil when none runs
+	kick              chan struct{}
+	ctx               context.Context
+	appUsed           AppInstallation
+	credentialVersion uint64
 }
 
 // New builds a Manager.
@@ -336,6 +345,7 @@ func New(cfg Config, d Deps) *Manager {
 		started:   cfg.Now(),
 		ctx:       context.Background(),
 	}
+	m.client.Credential = m.requestCredential
 	return m
 }
 
@@ -390,11 +400,25 @@ func (m *Manager) Run(ctx context.Context) error {
 
 // Check runs a check now (at most one per 30 s; earlier calls get the cached status).
 func (m *Manager) Check(ctx context.Context) Status {
-	m.mu.Lock()
-	recent := m.now().Sub(m.check.lastAttempt) < 30*time.Second
-	m.mu.Unlock()
-	if !recent {
-		m.runCheck(ctx)
+	for ctx.Err() == nil {
+		m.mu.Lock()
+		ch := m.checking
+		recent := !m.check.lastAttempt.IsZero() && m.now().Sub(m.check.checkedAt) < 30*time.Second
+		m.mu.Unlock()
+		if ch != nil {
+			// A token save can trigger a background check just before this request.
+			// Wait for its result instead of returning the old authentication error.
+			select {
+			case <-ch:
+			case <-ctx.Done():
+			}
+		} else if recent {
+			break
+		} else {
+			m.runCheck(ctx)
+		}
+		// Recheck both the running request and its completion time: settings may
+		// have invalidated it and started a replacement while we were waiting.
 	}
 	return m.Status(ctx)
 }
@@ -429,8 +453,18 @@ func (m *Manager) runCheck(ctx context.Context) {
 	res, cerr := m.fetch(cctx, st)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.check.lastAttempt.IsZero() {
+		// Settings changed during the request. Leave the fresh check scheduled and
+		// do not overwrite its state with a response using the old token/channel.
+		return
+	}
 	now := m.now()
 	m.check.checkedAt = now
+	if res.latest != "" {
+		m.check.latest = res.latest
+	}
+	m.check.available, m.check.publishing = res.available, res.publishing
+	m.check.signed, m.check.release = res.signed, res.release
 	if cerr != nil {
 		m.check.failures++
 		var ce *CheckError
@@ -445,8 +479,6 @@ func (m *Manager) runCheck(ctx context.Context) {
 	}
 	m.check.err = nil
 	m.check.failures = 0
-	m.check.latest, m.check.available, m.check.publishing = res.latest, res.available, res.publishing
-	m.check.signed, m.check.release = res.signed, res.release
 	m.check.nextCheck = now.Add(m.cfg.CheckInterval)
 	if res.publishing {
 		m.check.nextCheck = now.Add(min(15*time.Minute, m.cfg.CheckInterval))
@@ -465,7 +497,7 @@ type fetchResult struct {
 }
 
 // fetch asks npm for the newest version and, only when it is newer than the running one, GitHub
-// for its release: GitHub sees one request per check at most, and none while up to date.
+// for its release. No GitHub credentials are needed when the current version is up to date.
 func (m *Manager) fetch(ctx context.Context, st Settings) (fetchResult, error) {
 	latest, next, err := m.client.NPMVersions(ctx)
 	if err != nil {
@@ -494,7 +526,9 @@ func (m *Manager) fetch(ctx context.Context, st Settings) (fetchResult, error) {
 		return res, nil
 	}
 	if err != nil {
-		return fetchResult{}, err
+		// Version discovery is public. Keep the discovered version visible even
+		// when private release metadata cannot be read, without offering install.
+		return res, err
 	}
 	if len(missingAssets(rel, m.cfg.Arch)) > 0 {
 		res.publishing = true
@@ -520,12 +554,15 @@ func (m *Manager) settings(ctx context.Context) (Settings, error) {
 
 // token returns the token to use and where it came from ("settings", "env", "").
 func (m *Manager) token(st Settings) (string, string) {
-	if len(st.TokenCipher) > 0 && m.d.Sealer != nil {
-		b, err := m.d.Sealer.Open(st.TokenCipher, st.TokenNonce)
-		if err == nil {
-			return string(b), "settings"
+	if len(st.TokenCipher) > 0 {
+		if m.d.Sealer != nil {
+			b, err := m.d.Sealer.Open(st.TokenCipher, st.TokenNonce)
+			if err == nil && len(b) > 0 {
+				return string(b), "settings"
+			}
 		}
-		m.cfg.Log.Error("update: the stored GitHub token does not decrypt", "err", err)
+		m.cfg.Log.Error("update: the stored GitHub token does not decrypt")
+		return "", "settings" // never silently borrow another credential on failure
 	}
 	if m.cfg.EnvToken != "" {
 		return m.cfg.EnvToken, "env"
@@ -535,10 +572,11 @@ func (m *Manager) token(st Settings) (string, string) {
 
 // SettingsPatch is PATCH /updates/settings.
 type SettingsPatch struct {
-	AutoUpgrade *bool   `json:"auto_upgrade"`
-	WindowStart *string `json:"window_start"`
-	WindowEnd   *string `json:"window_end"`
-	Prerelease  *bool   `json:"prerelease"`
+	AutoUpgrade       *bool   `json:"auto_upgrade"`
+	WindowStart       *string `json:"window_start"`
+	WindowEnd         *string `json:"window_end"`
+	Prerelease        *bool   `json:"prerelease"`
+	AppInstallationID *int64  `json:"app_installation_id"`
 }
 
 var hhmmRE = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
@@ -556,6 +594,23 @@ func (m *Manager) UpdateSettings(ctx context.Context, p SettingsPatch, actor str
 	}
 	meta := map[string]any{}
 	prereleaseChanged := false
+	if p.AppInstallationID != nil {
+		if *p.AppInstallationID < 0 {
+			return Status{}, invalid("app_installation_id", "installation id must not be negative")
+		}
+		st.AppInstallationID, st.AppRepoID = *p.AppInstallationID, 0
+		if st.AppInstallationID > 0 {
+			if m.d.App == nil {
+				return Status{}, invalid("app_installation_id", "GitHub App is not configured")
+			}
+			selected, _, err := m.d.App.Resolve(ctx, m.cfg.Repo, st.AppInstallationID, 0, false)
+			if err != nil {
+				return Status{}, invalid("app_installation_id", err.Error())
+			}
+			st.AppRepoID = selected.RepoID
+		}
+		meta["app_installation_id"] = st.AppInstallationID
+	}
 	if p.AutoUpgrade != nil {
 		st.AutoUpgrade = *p.AutoUpgrade
 		meta["auto_upgrade"] = st.AutoUpgrade
@@ -577,7 +632,7 @@ func (m *Manager) UpdateSettings(ctx context.Context, p SettingsPatch, actor str
 		return Status{}, err
 	}
 	m.d.Audit(ctx, actor, "update.settings", "updates", meta)
-	if prereleaseChanged {
+	if prereleaseChanged || p.AppInstallationID != nil {
 		m.recheckSoon()
 	}
 	return m.Status(ctx), nil
@@ -622,14 +677,17 @@ func (m *Manager) ClearToken(ctx context.Context, actor string) (Status, error) 
 		return Status{}, err
 	}
 	m.d.Audit(ctx, actor, "update.token_cleared", "updates", nil)
+	m.recheckSoon()
 	return m.Status(ctx), nil
 }
 
 // recheckSoon makes the next loop pass check (a new token or channel deserves a fresh look).
 func (m *Manager) recheckSoon() {
 	m.mu.Lock()
+	m.credentialVersion++
 	m.check.nextCheck = m.now()
 	m.check.lastAttempt = time.Time{}
+	m.appUsed = AppInstallation{}
 	m.mu.Unlock()
 	select {
 	case m.kick <- struct{}{}:
@@ -652,6 +710,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 		Settings: StatusSettings{
 			Repo: m.cfg.Repo, AutoUpgrade: st.AutoUpgrade, WindowStart: st.WindowStart, WindowEnd: st.WindowEnd,
 			Prerelease: st.Prerelease, TokenSet: src != "", TokenSource: src,
+			AppInstallationID: st.AppInstallationID, AppRepoID: st.AppRepoID,
 		},
 		Restart:    "exec",
 		LastResult: LastResult(m.cfg.DataDir),
@@ -665,6 +724,10 @@ func (m *Manager) Status(ctx context.Context) Status {
 	}
 	m.mu.Lock()
 	c := m.check
+	if src == "" && m.appUsed.InstallationID != 0 {
+		s.Settings.TokenSource, s.Settings.TokenSet = "app", true
+		s.Settings.AppSelectedInstallationID, s.Settings.AppAccount = m.appUsed.InstallationID, m.appUsed.Account
+	}
 	s.Upgrade = m.up
 	nodeState := maps(m.nodeState)
 	nodeErr := maps(m.nodeErr)
@@ -831,13 +894,8 @@ func (m *Manager) StartUpgrade(ctx context.Context, version string, allowUnsigne
 	if err := selfupdate.CheckWritable(exe); err != nil {
 		return invalid("", fmt.Sprintf("cannot replace the panel binary %s: %v. Run the panel as the user that owns it (the systemd unit in the README) or upgrade by hand", exe, err))
 	}
-	st, err := m.settings(ctx)
-	if err != nil {
-		return err
-	}
-	tok, _ := m.token(st)
-	if tok == "" {
-		return invalid("token", "a GitHub token is needed to download the release")
+	if _, err := m.requestCredential(ctx, false); err != nil {
+		return invalid("token", err.Error())
 	}
 	m.mu.Lock()
 	if m.busy {
@@ -850,7 +908,7 @@ func (m *Manager) StartUpgrade(ctx context.Context, version string, allowUnsigne
 	m.mu.Unlock()
 	m.d.Audit(ctx, actor, "update.started", "panel", map[string]any{"from": m.cfg.Version, "to": version,
 		"signed": c.signed, "automatic": actor == ""})
-	go m.runUpgrade(runCtx, c.release, tok, exe, allowUnsigned)
+	go m.runUpgrade(runCtx, c.release, "", exe, allowUnsigned)
 	return nil
 }
 

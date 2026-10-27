@@ -21,6 +21,12 @@ type JobRunner interface {
 	ListJobs(ctx context.Context) ([]*agentpb.RunningJob, error)
 }
 
+type RecoverableJobRunner interface {
+	InspectJob(context.Context, string, string) (*agentpb.JobStatus, error)
+	CancelJob(context.Context, string, string) error
+	RemoveJobScoped(context.Context, string, string) error
+}
+
 // Job output limits: like the deployment log's start-up output, the first lines go out live and
 // a chatty job cannot flood the panel; the last lines are always sent at the end, since they
 // usually say how it ended.
@@ -36,29 +42,59 @@ const (
 type jobTable struct {
 	mu      sync.Mutex
 	running map[string]chan struct{} // run id -> closed by CancelJob
-	early   map[string]time.Time     // run ids cancelled before their RunJob arrived
+	orgs    map[string]string
+	early   map[string]time.Time // run ids cancelled before their RunJob arrived
 }
 
 // start registers a run; the returned channel is closed by cancel. ok=false: the run was
 // cancelled before it started.
-func (t *jobTable) start(runID string) (ch chan struct{}, ok bool, done func()) {
+func (t *jobTable) start(runID, orgID string) (ch chan struct{}, ok bool, done func()) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.running == nil {
 		t.running, t.early = map[string]chan struct{}{}, map[string]time.Time{}
 	}
+	if t.orgs == nil {
+		t.orgs = map[string]string{}
+	}
 	if at, hit := t.early[runID]; hit && time.Since(at) < earlyCancelTTL {
 		delete(t.early, runID)
 		return nil, false, func() {}
 	}
+	if ch, exists := t.running[runID]; exists {
+		return ch, true, func() {}
+	}
 	ch = make(chan struct{})
 	t.running[runID] = ch
+	t.orgs[runID] = orgID
 	return ch, true, func() {
 		t.mu.Lock()
 		if t.running[runID] == ch {
 			delete(t.running, runID)
+			delete(t.orgs, runID)
 		}
 		t.mu.Unlock()
+	}
+}
+
+func (t *jobTable) cancelOwned(runID, orgID string) {
+	if orgID == "" {
+		t.cancel(runID)
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, key := range []string{runID, orgID + "/" + runID} {
+		if t.orgs[key] != orgID {
+			continue
+		}
+		if ch, ok := t.running[key]; ok {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
 	}
 }
 
@@ -114,7 +150,11 @@ func (d *dispatcher) runJob(ctx context.Context, id string, req *agentpb.RunJob)
 			return fail(fmt.Errorf("trust registry: %w", err), red)
 		}
 	}
-	cancel, okStart, done := d.jobs.start(req.GetRunId())
+	jobKey := req.GetRunId()
+	if req.GetRecoverable() {
+		jobKey = c.GetLabels()[docker.LabelOrg] + "/" + jobKey
+	}
+	cancel, okStart, done := d.jobs.start(jobKey, c.GetLabels()[docker.LabelOrg])
 	defer done()
 	if !okStart {
 		d.jobEOF(ctx, id)
@@ -143,15 +183,57 @@ func (d *dispatcher) jobEOF(ctx context.Context, id string) {
 
 // removeJob is RemoveContainer{job_run_id}: the RunJob in progress (if any) is cancelled first,
 // so it reports cancelled, then its container goes and later RunJobs of it are refused.
-func (d *dispatcher) removeJob(ctx context.Context, runID string) *agentpb.CommandResult {
+func (d *dispatcher) removeJob(ctx context.Context, runID string, orgIDs ...string) *agentpb.CommandResult {
 	jr, okJR := d.rt.(JobRunner)
 	if !okJR {
 		return &agentpb.CommandResult{Error: "removing job containers is not available on this node"}
+	}
+	orgID := ""
+	if len(orgIDs) > 0 {
+		orgID = orgIDs[0]
+	}
+	if scoped, okScoped := d.rt.(RecoverableJobRunner); okScoped {
+		d.jobs.cancelOwned(runID, orgID)
+		if err := scoped.RemoveJobScoped(ctx, runID, orgID); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
 	}
 	d.jobs.cancel(runID)
 	if err := jr.RemoveJob(ctx, runID); err != nil {
 		return fail(err, nil)
 	}
+	return ok()
+}
+
+func (d *dispatcher) inspectJob(ctx context.Context, req *agentpb.InspectJob) *agentpb.CommandResult {
+	jr, okJR := d.rt.(RecoverableJobRunner)
+	if !okJR {
+		return &agentpb.CommandResult{Error: "recoverable jobs are not available on this node"}
+	}
+	status, err := jr.InspectJob(ctx, req.GetRunId(), req.GetOrgId())
+	if err != nil {
+		return fail(err, nil)
+	}
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_JobStatus{JobStatus: status}}
+}
+
+func (d *dispatcher) cancelJob(ctx context.Context, req *agentpb.CancelJob) *agentpb.CommandResult {
+	if req.GetOrgId() != "" {
+		jr, okJR := d.rt.(RecoverableJobRunner)
+		if !okJR {
+			return &agentpb.CommandResult{Error: "recoverable jobs are not available on this node"}
+		}
+		if err := jr.CancelJob(ctx, req.GetRunId(), req.GetOrgId()); err != nil {
+			return fail(err, nil)
+		}
+		d.jobs.cancel(req.GetOrgId() + "/" + req.GetRunId())
+		return ok()
+	}
+	if known, ok := d.rt.(interface{ IsRecoverableJob(string) bool }); ok && known.IsRecoverableJob(req.GetRunId()) {
+		return &agentpb.CommandResult{Error: "org_id is required for a recoverable job"}
+	}
+	d.jobs.cancel(req.GetRunId())
 	return ok()
 }
 

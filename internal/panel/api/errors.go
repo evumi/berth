@@ -8,6 +8,7 @@ import (
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/cron"
+	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 )
 
@@ -74,9 +75,12 @@ func mapError(err error) *Error {
 	var mbe *http.MaxBytesError
 	var ce *capabilities.Error
 	var cre *cron.Error
+	var ose *objectstorage.Error
 	var pin *paneldomain.InputError
 	var pst *paneldomain.ErrState
 	switch {
+	case errors.As(err, &ose):
+		return &Error{Status: ose.Status, Code: ose.Code, Message: ose.Message, Field: ose.Field}
 	case errors.As(err, &ce):
 		return &Error{Status: ce.Status, Code: ce.Code, Message: ce.Message, Field: ce.Field}
 	case errors.As(err, &cre):
@@ -115,6 +119,11 @@ type errorBody struct {
 
 func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	e := mapError(err)
+	if e.Code == "durability_unknown" {
+		// The write may already have happened. Clients such as Stainless otherwise
+		// retry 503 responses automatically and can duplicate the caller's effect.
+		w.Header().Set("x-should-retry", "false")
+	}
 	if e.Status >= 500 && e.Status != http.StatusNotImplemented && e.Status != http.StatusServiceUnavailable {
 		// Store and dependency errors never carry variable values (see secrets), so they are
 		// safe to log; they are still not sent to the client.

@@ -29,6 +29,10 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 	metas := map[[3]string]*agentpb.EdgeDeployment{}
 	skip := func(err error) bool { return errors.Is(err, core.ErrNotFound) }
 	for _, d := range domains {
+		// Storage authenticates with S3 signatures and bucket policies, never preview cookies.
+		if d.StorageEndpoint || d.StorageBucket != "" {
+			continue
+		}
 		os := g.c.Store.Org(d.OrgID)
 		ek := envKey{d.OrgID, d.EnvironmentID}
 		env, ok := envs[ek]

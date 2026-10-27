@@ -792,7 +792,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await prep(page, theme)
         await page.goto(`${ORG}/settings`)
         await page.getByRole('link', { name: '平台', exact: true }).click()
-        await expect(page.getByRole('heading', { name: '面板域名' })).toBeVisible()
+        await expect(page.getByRole('heading', { name: '访问域名' })).toBeVisible()
         await expect(page.getByTestId('panel-url')).toContainText('http://203.0.113.10:7000')
         await expect(page.getByTestId('panel-cert')).toHaveCount(0)
         await shot(page, n('50-panel-domain-empty'))

@@ -747,7 +747,7 @@ export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 's
 export function projectTabFor(loc: { pathname: string; hash: string }, href: string): ProjectTab | undefined {
   const path = loc.pathname.replace(/\/+$/, '')
   if (path === href + '/settings' || path.startsWith(href + '/settings/')) return 'settings'
-  for (const sub of ['config', 'cron', 'kv', 'queues'] as const) if (path === `${href}/${sub}`) return sub
+  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage'] as const) if (path === `${href}/${sub}`) return sub
   if (path !== href) return undefined
   if (loc.hash.replace(/^#/, '') === 'previews') return 'previews'
   return 'services'
@@ -758,6 +758,7 @@ const PROJECT_TAB_PATHS = {
   cron: '/o/$org/projects/$project/cron',
   kv: '/o/$org/projects/$project/kv',
   queues: '/o/$org/projects/$project/queues',
+  storage: '/o/$org/projects/$project/storage',
   settings: '/o/$org/projects/$project/settings',
 } as const
 

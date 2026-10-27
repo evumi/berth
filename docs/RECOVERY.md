@@ -1,0 +1,112 @@
+# 控制面灾备与任务恢复
+
+Berth 的控制面灾备使用独立恢复密钥，把 SQLite 快照和控制面身份文件加密为 `.bdr`，可定期上传到运营者指定的 S3。恢复通过本机管理员 CLI 进行，没有租户 HTTP 下载或恢复接口。
+
+这份归档可以恢复面板账号、组织、部署与任务记录、加密变量及节点信任关系。DNS 与对象存储的配置、元数据和加密凭据也在控制面归档中，但 VaultS3 的数据卷、元数据卷及实际对象需要单独备份。它不包含应用数据卷、项目 Valkey 的数据、托管数据库的数据、镜像仓库 blob、Headscale 数据库或 `/etc/berth` 的配置。数据库备份和这些外部数据需要分别保管；只有控制面归档不能重建一台完全丢失的工作节点。
+
+## 1. 准备独立密钥
+
+在面板进程可读的私有目录生成恢复密钥，不能放在 panel 的 `--data-dir` 内，也不能复用 `master.key`：
+
+```sh
+sudo install -d -o berth -g berth -m 0700 /etc/berth/recovery
+sudo -u berth berth-panel recovery-key \
+  --key-file /etc/berth/recovery/control-plane.key
+```
+
+命令以排他方式创建 32 字节随机密钥，权限为 0600，落盘后才报告成功，不输出密钥。已有文件不会被覆盖。另存一份到独立于面板主机的受控位置；丢失恢复密钥就无法解开归档。恢复密钥不进入归档，也不上传到 S3。
+
+## 2. 手动创建和验证
+
+输出文件的父目录必须存在，文件必须尚不存在，执行用户需要读面板数据和写输出目录的权限：
+
+```sh
+sudo install -d -o berth -g berth -m 0700 /var/lib/berth/recovery-exports
+sudo -u berth berth-panel backup \
+  --data-dir /var/lib/berth/panel \
+  --key-file /etc/berth/recovery/control-plane.key \
+  --output /var/lib/berth/recovery-exports/control-plane-20261027.bdr
+```
+
+备份可以在线执行：SQLite 使用 `VACUUM INTO` 创建一致快照，不执行数据库迁移。密钥、路由序号或部署恢复日志在快照期间变化时，备份失败，待操作结束后重试。输出为清单 JSON，含版本、时间、文件大小和 SHA256，不含文件内容。手动备份会校验源材料；完整解密演练用 `restore` 执行：
+
+```sh
+sudo -u berth berth-panel restore \
+  --input /var/lib/berth/recovery-exports/control-plane-20261027.bdr \
+  --key-file /etc/berth/recovery/control-plane.key \
+  --output /var/lib/berth/recovery-exports/panel-restore-check
+```
+
+`--output` 必须是新目录，父目录必须存在。恢复先验证完整加密流、清单、每个文件校验和、SQLite 完整性、CA 证书与私钥配对、主密钥能否解封组织密钥，以及存在的预览签名密钥和镜像仓库凭据，再把完整目录原子发布。任何校验失败都不会发布半成品；已有目录即使为空也不会覆盖。命令不会启动面板或执行迁移。
+
+归档和恢复后的文件均为 0600，目录为 0700。验证目录含真实私钥和所有组织的状态，应与正式数据目录同等保护，演练结束后由运营者清理。创建/验证需要临时磁盘空间：上传前会同时存在源快照、加密归档和验证后的恢复目录。进程被强杀后，系统临时目录中可能残留 0700 的 `berth-dr-*` / `berth-upload-*` 目录，需要在确认无备份运行后清理。
+
+## 3. 定期上传 S3
+
+使用独立的运营级 bucket 或专用前缀，凭据仅允许所需范围的 List、Put、Get、Delete。备份包含所有组织的控制面状态，不使用项目的数据库备份凭据。bucket 必须预先创建，建议放在独立于面板所在主机的存储中。
+
+在 `/etc/berth/panel.env` 中配置以下环境变量（文件维持 0600；此处的值是占位符）：
+
+```ini
+BERTH_DR_KEY_FILE=/etc/berth/recovery/control-plane.key
+BERTH_DR_S3_ENDPOINT=https://s3.example.com
+BERTH_DR_S3_BUCKET=berth-disaster-recovery
+BERTH_DR_S3_REGION=us-east-1
+BERTH_DR_S3_ACCESS_KEY_ID=replace-with-dedicated-access-key
+BERTH_DR_S3_SECRET_ACCESS_KEY=replace-with-dedicated-secret
+```
+
+临时凭据可另设 `BERTH_DR_S3_SESSION_TOKEN`。凭据不接受命令行明文参数。默认每 24 小时备份，保留 14 天；如需改变，把参数追加到现有 `BERTH_PANEL_EXTRA_ARGS`，保留其中原有配置：
+
+```text
+--dr-interval 12h --dr-retention 336h --dr-s3-prefix berth-control-plane
+```
+
+参数与环境变量对应关系：
+
+| 参数 | 环境变量 / 默认 |
+|---|---|
+| `--dr-key-file` | `BERTH_DR_KEY_FILE` |
+| `--dr-s3-endpoint` | `BERTH_DR_S3_ENDPOINT`，只接受 HTTPS origin |
+| `--dr-s3-bucket` | `BERTH_DR_S3_BUCKET` |
+| `--dr-s3-region` | `BERTH_DR_S3_REGION`，可省略 |
+| `--dr-s3-prefix` | 默认 `berth-control-plane`，没有对应环境变量 |
+| `--dr-interval` | 默认 `24h`，最少 `1h` |
+| `--dr-retention` | 默认 `336h`，不得短于 interval |
+| `--dr-allow-http` | 默认关闭，仅用于运营者控制的本地测试对象存储 |
+
+key、endpoint、bucket 都为空时定期灾备关闭；只填写部分配置或密钥无效会阻止面板启动。配置完成后重启面板生效，也可以先执行一次完整上传演练。手动 CLI 不会读取 systemd 的 `panel.env`，需通过受控的进程环境提供上述变量，并以能够读取源数据和恢复密钥的用户执行：
+
+```sh
+berth-panel backup --data-dir /var/lib/berth/panel --upload
+```
+
+每次上传先完整恢复验证本地归档，再上传并读回逐字节核对。成功后才清理本面板 CA 专属前缀下的过期 `.bdr`；其他 CA、子目录和其他类型对象不删除。失败不会触发清理旧备份。保留清理失败会记录警告，但已经验证的新备份仍算成功。
+
+定期任务串行执行，单次最长 1 小时，失败后 5 分钟重试。首次启用立即备份；重启后根据上次成功时间安排。`<data-dir>/dr-status.json` 保存 `last_attempt`、`last_success`、`object_key` 和安全的错误摘要；详情查看 panel 日志。状态文件只覆盖定期任务，手动 `backup --upload` 的结果直接输出到终端。没有自动恢复或灾备告警投递。
+
+## 4. 故障后的恢复步骤
+
+1. 停止并隔离旧 panel，确保旧机恢复供电后也不会同时启动。两个面板使用同一身份会产生冲突。
+2. 从 S3 下载选择的 `.bdr`，从独立保管处取得恢复密钥。在隔离环境用备份清单标注的同一 Berth 版本执行 `restore` 到新目录。版本字段供核对，CLI 不自动下载或强制匹配二进制版本。
+3. 补齐独立保存的 `/etc/berth` 参数、外部凭据、Headscale 状态、镜像仓库和需要的应用数据。服务端 TLS 证书会由保留的 CA 重新生成；节点继续使用原来的信任根。若地址改变，同步 DNS、面板和节点连接配置。
+4. 确认目录归属和权限，修改 panel 的数据目录参数及 systemd `ReadWritePaths` 指向恢复目录，再启动一个 panel。先核对管理员登录、组织/项目、变量可用于部署、原有节点重连，再恢复正常变更操作。
+5. 检查 Cron 的 `recovering` / `result_unknown` 记录。命令任务只查询原节点的原容器，不自动重跑。若恢复的是较旧快照，快照之后的执行可能没有记录，应结合外部系统核对业务结果，避免手动重复操作。
+6. 验证新的定期备份成功。恢复演练至少检查登录、加密变量、原节点身份及一项实际部署；不要在未隔离的演练环境中接入生产 agent。
+
+允许归档的内容是 `berth.db`、`master.key`、`ca/ca.crt`、`ca/ca.key`，以及存在时的 `gate/signing.key`、`gate/previous.pub`、`acme/**`、`registry/credentials.json`、`route-seq`、`deploy-journal.json`。日志、二进制、加入令牌文件、更新回滚标记等不打包。归档最多 4096 个文件、总计 32 GiB；格式为分帧 XChaCha20-Poly1305，强制认证结束帧，拒绝截断、篡改、重复路径、符号链接及清单外文件。Linux 与 macOS 支持恢复目录原子发布，其他系统会明确报错。
+
+## 5. Cron、Queues 与 KV 的持久性边界
+
+- **Cron 命令**：SQLite 在派发前保存执行目标；agent 将执行凭据写入本地 journal，并保留容器和结果直到 panel 确认。断线或重启后进入 `recovering`，接回原任务；明确找不到或旧 agent 不支持查询时进入 `result_unknown`，不会盲目重跑。恢复后不重放原始 Docker 日志，以免丢失旧脱敏上下文后泄露变量。agent 离线时无法执行超时终止，重启后按原始截止时间立即处理过期任务。永久的 run tombstone 防止旧 ID 再执行，目前需要随任务量监控 journal 的磁盘与启动开销。
+- **HTTP Cron**：没有可靠响应时是 `result_unknown`，HTTP 接收方可能已完成外部操作；不自动重试。应用应自行使用稳定业务标识实现幂等。
+- **Cron 记录与清理**：每个任务/环境保留最近 50 条记录，并额外保留所有 `queued`、`running`、`recovering` 和 `result_unknown` 元数据。`result_unknown` 是终态；其元数据保留到所属任务/环境删除，以免丢失原节点和执行 ID。反复出现未知结果会增加数据库占用，日志仍按最近 20 条/7 天限制清理。预览归档/删除会按原租户、节点和 run ID 主动清理包括旧迁移记录在内的残留任务，不依赖下一次 Hello；无法确认清理时保持归档中，清理成功也不改变未知执行结果。
+- **Queues / Alarms**：成功返回前在同一 Valkey 连接等待本机 AOF fsync。失败返回 `durability_unknown` 并带 `x-should-retry: false`，表示可能已经写入，客户端不能盲目重试；发送者应保留稳定 `dedup_id` 并先核对结果。仍然是至少一次投递，业务处理需幂等。
+- **直接 Redis KV**：保持 `appendfsync everysec`，没有逐请求落盘确认。KV、队列、闹钟仍共用项目内存配额，KV 写满可能影响任务写入。
+- **存储故障**：SQLite `synchronous=FULL`、agent journal 和任务 AOF 确认都只保证本地持久化，不提供磁盘或节点丢失时的副本。S3 灾备的可恢复时间点是最后一份成功备份；项目 Valkey 和应用数据需要单独备份。
+
+## 6. 已执行的恢复验证
+
+测试覆盖真实 SQLite 登录状态、变量解密和原节点证书信任；错误密钥、损坏/截断归档、符号链接、重复恢复与权限；真实 S3 上传读回、下载恢复和 CA 前缀内保留清理。S3 测试使用 VaultS3，保留测试仅模拟对象时间，读写删除都是真实请求；其他 S3 服务需在启用时跑一次上述上传演练。
+
+真实 Docker 测试还覆盖 Valkey 强杀后消息/ACK/重试/闹钟状态恢复、AOF 关闭和磁盘写满拒绝成功；Linux DinD 测试覆盖执行中的 panel 强杀重启后接回同一 Cron 容器，以及恢复后的取消，外部副作用计数保持一次。这些验证不等同于生产切换或整机灾难演练。

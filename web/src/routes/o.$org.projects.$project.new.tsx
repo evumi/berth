@@ -55,6 +55,7 @@ const defaults = {
   canaryPercent: '10',
   healthPath: '',
   cpu: '1',
+  cpuRequest: '0',
   memoryMb: '512',
   command: [] as string[],
   stateful: false,
@@ -550,7 +551,7 @@ function toInput(v: Values, fromGitHub: boolean): CreateServiceInput {
     strategy: v.stateful ? 'recreate' : v.strategy,
     canary_percent: v.strategy === 'canary' ? Math.min(99, Math.max(1, Number(v.canaryPercent) || 10)) : undefined,
     health: { path: v.healthPath.trim() || undefined },
-    resources: { cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Math.floor(Number(v.memoryMb) || 512) },
+    resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Math.floor(Number(v.memoryMb) || 512) },
     command: cleanArgs(v.command).length ? cleanArgs(v.command) : undefined,
     stateful: v.stateful,
   }
@@ -740,7 +741,8 @@ function Advanced({ form, v }: { form: any; v: Values }) {
           {v.strategy === 'canary' && !v.stateful && num('canaryPercent', t.wizard.canaryPercent, undefined, { min: 1, max: 99 })}
           {text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint, '/healthz')}
           <div className="grid gap-4 sm:grid-cols-2">
-            {num('cpu', t.wizard.cpu, undefined, { min: 0.1, step: 0.1 })}
+            {num('cpu', t.wizard.cpu, undefined, { min: 0.01, step: 0.01 })}
+            {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint, { min: 0, max: Math.round(Number(v.cpu) * 1000), step: 1 })}
             {num('memoryMb', t.wizard.memory, undefined, { min: 64, step: 64 })}
           </div>
           <form.Field name="command">

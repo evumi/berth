@@ -1,6 +1,7 @@
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
+import { installStorageMock, storageMockView } from './storage'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
 import type { Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
@@ -26,6 +27,7 @@ function flag(name: string, fallback: string): string {
   if (p) sessionStorage.setItem(`berth_mock_${name}`, p)
   return sessionStorage.getItem(`berth_mock_${name}`) ?? fallback
 }
+if(flag('preview','default')==='archived'){const e=F.environments.find(e=>e.id==='env_shop_pr38');if(e)e.status='archived'}
 const ghMode = flag('gh', 'connected')
 const logsDown = flag('logs', 'up') === 'down'
 const enrollOff = flag('enroll', 'on') === 'off'
@@ -288,15 +290,17 @@ on('DELETE', '/orgs/:org/share-links/:id', (m) => {
   l.revoked_at ??= new Date().toISOString()
   return json(204, undefined)
 })
-on('POST', '/orgs/:org/environments/:env/wake', (m) => {
+const resumePreview: Handler = (m) => {
   const e = F.environments.find((x) => x.id === m[2])
   if (!e) return err(404, 'not_found', 'environment not found')
   if (e.status === 'active') return json(200, e)
-  if (e.status !== 'sleeping') return err(409, 'conflict', 'only a sleeping preview can be woken')
+  if (!['sleeping','archived'].includes(e.status)) return err(409, 'conflict', 'only a sleeping preview can be woken')
   e.status = 'active'
   e.last_active = new Date().toISOString()
   return json(200, e)
-})
+}
+on('POST', '/orgs/:org/environments/:env/wake', resumePreview)
+on('POST', '/orgs/:org/environments/:env/resume', resumePreview)
 
 // ---------- GitHub ----------
 // States (persisted per tab, see flag()):
@@ -762,6 +766,8 @@ on('DELETE', '/orgs/:org/projects/:project/api-tokens/:id', (m) => {
   return json(204, undefined)
 })
 
+installStorageMock({ on, json, err, role: () => roleOverride, flag })
+
 // ---------- capabilities (cron, KV, queues, alarms) and KV ----------
 // ?valkey=provisioning → prj_shop's instance stays "provisioning"; ?valkey=failed → it failed.
 const valkeyMode = flag('valkey', 'ok')
@@ -784,6 +790,7 @@ function capView(project: string) {
     if (c.valkey.status === 'deleting') Object.assign(c.valkey, { status: 'none', used_bytes: 0, node_id: '', updated_at: new Date().toISOString() })
   }
   return {
+    storage: { enabled: storageMockView(project, 'env_shop_prod', flag('storage', 'ready')).enabled },
     cron: { enabled: c.cron },
     kv: { enabled: c.kv },
     queues: { enabled: c.queues },
@@ -1450,6 +1457,12 @@ if (typeof window !== 'undefined')
   }
 
 // ---------- variables ----------
+// Synthetic values for UI tests only; GET remains metadata-only.
+on('POST', '/orgs/:org/environments/:env/variables/:variable/reveal', (m) => {
+  const v = F.variables.find((v) => v.environment_id === m[2] && v.id === m[3])
+  if (!v) return err(404, 'not_found', 'variable not found')
+  return json(200, { id: v.id, value: `revealed-fixture-${v.key}` })
+})
 on('GET', '/orgs/:org/environments/:env/variables', (m) =>
   list(F.variables.filter((v) => v.environment_id === m[2]).map(({ environment_id: _e, ...v }) => v)),
 )
@@ -1562,6 +1575,7 @@ on('GET', '/orgs/:org/services/:s/deployments', (m, _b, url) => {
   return json(200, { items, next: items.length === limit && from + limit < all.length ? items[items.length - 1]!.id : '' })
 })
 on('GET', '/orgs/:org/deployments/:d', (m) => {
+  if (counters.deploymentDetailsDown) return err(503, 'unavailable', 'deployment details are temporarily unavailable')
   const d = F.deployments.find((x) => x.id === m[2])
   if (!d) return err(404, 'not_found', 'deployment not found')
   return json(200, { deployment: d, events: F.events.get(d.id) ?? [], instances: F.instances.filter((i) => i.deployment_id === d.id) })
@@ -1661,7 +1675,7 @@ on('DELETE', '/nodes/:n', (m) => {
 })
 
 // ---------- updates (platform admin) ----------
-// ?upd=available (default) | uptodate | publishing | unsigned | dev | unavailable | error |
+// ?upd=available (default) | uptodate | publishing | unsigned | dev | unavailable | error | token_missing |
 //      rolledback | running → the state GET /updates starts in. An upgrade started from the UI
 //      walks through the steps on a clock (and the panel is "away" while it restarts).
 const updMode = flag('upd', 'available')
@@ -1676,6 +1690,23 @@ if (updMode === 'error')
     error: 'GET https://api.github.com/repos/evumi/berth/releases/tags/v0.5.0: 401 Bad credentials',
     error_code: 'token_invalid',
   })
+if (updMode === 'token_missing') {
+  Object.assign(U, {
+    available: false,
+    signed: false,
+    error: 'a GitHub token is needed to read the releases of evumi/berth',
+    error_code: 'token_missing',
+  })
+  Object.assign(U.settings, { token_set: false, token_last4: '', token_source: '' })
+}
+const updateAppItems = ['app', 'app_ambiguous'].includes(updMode)
+  ? [{ installation_id: 100, repo_id: 11, account: 'evumi' }, ...(updMode === 'app_ambiguous' ? [{ installation_id: 101, repo_id: 11, account: 'evumi-backup' }] : [])]
+  : []
+if (updMode === 'app') Object.assign(U.settings, { token_set: true, token_source: 'app', token_last4: '', app_selected_installation_id: 100, app_account: 'evumi' })
+if (updMode === 'app_ambiguous') {
+  Object.assign(U.settings, { token_set: false, token_source: '', token_last4: '' })
+  Object.assign(U, { available: false, signed: false, error: 'multiple installations can read evumi/berth; select one', error_code: 'app_ambiguous' })
+}
 if (updMode === 'rolledback')
   U.last_result = {
     from: 'v0.4.2',
@@ -1692,6 +1723,7 @@ if (updMode === 'running')
     upgrade: { state: 'agents', target: 'v0.5.0', started_at: F.ago(3), agents: { total: 4, done: 1, failed: 0, node: 'home-nas' } },
   })
 let upgradeStarted = 0
+let updateTokenChanged = false
 const STEP_MS = 1500
 function updateState(): UpdateStatus | 'away' {
   if (!upgradeStarted) return U
@@ -1736,12 +1768,38 @@ const updReply = () => {
   return json(200, s)
 }
 on('GET', '/updates', () => updGuard() ?? updReply())
-on('POST', '/updates/check', () => updGuard() ?? (U.checked_at = new Date().toISOString(), updReply()))
+on('GET', '/updates/github-installations', () => updGuard() ?? json(200, { configured: true, org_id: 'org_harbor', items: updateAppItems }))
+on('POST', '/updates/check', () => {
+  const g = updGuard()
+  if (g) return g
+  U.checked_at = new Date().toISOString()
+  if (updateTokenChanged) {
+    updateTokenChanged = false
+    const newer = U.latest !== U.current && !U.dev
+    const app = updateAppItems.find((i) => i.installation_id === U.settings.app_installation_id) || (updateAppItems.length === 1 ? updateAppItems[0] : undefined)
+    if (U.settings.token_source !== 'settings' && U.settings.token_source !== 'env' && app) {
+      Object.assign(U.settings, { token_set: true, token_source: 'app', token_last4: '', app_selected_installation_id: app.installation_id, app_account: app.account })
+    }
+    if (newer && !U.settings.token_set) {
+      Object.assign(U, { available: false, signed: false, error: 'a GitHub token is needed to read the releases of evumi/berth', error_code: 'token_missing' })
+    } else {
+      Object.assign(U, { available: newer && !U.publishing, signed: newer && updMode !== 'unsigned', error: '', error_code: '' })
+    }
+  }
+  return updReply()
+})
 on('PATCH', '/updates/settings', (_m, b) => {
   const g = updGuard()
   if (g) return g
   for (const k of ['window_start', 'window_end'] as const) {
     if (b[k] !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(b[k])) return err(422, 'invalid', `${k} must be HH:MM`, k)
+  }
+  if (b.app_installation_id !== undefined) {
+    const id = Number(b.app_installation_id)
+    if (id && !updateAppItems.some((i) => i.installation_id === id)) return err(422, 'invalid', 'installation unavailable', 'app_installation_id')
+    U.settings.app_installation_id = id
+    U.settings.app_repo_id = id ? 11 : 0
+    updateTokenChanged = true
   }
   for (const k of ['auto_upgrade', 'window_start', 'window_end', 'prerelease'] as const) {
     if (b[k] !== undefined) (U.settings as unknown as Record<string, unknown>)[k] = b[k]
@@ -1754,13 +1812,14 @@ on('PUT', '/updates/token', (_m, b) => {
   const tok = String(b?.token ?? '').trim()
   if (tok.length < 20 || /\s/.test(tok)) return err(422, 'invalid', 'token is not a GitHub token', 'token')
   Object.assign(U.settings, { token_set: true, token_last4: tok.slice(-4), token_source: 'settings' })
-  if (U.error_code === 'token_missing' || U.error_code === 'token_invalid') Object.assign(U, { error: '', error_code: '' })
+  updateTokenChanged = true
   return updReply()
 })
 on('DELETE', '/updates/token', () => {
   const g = updGuard()
   if (g) return g
   Object.assign(U.settings, { token_set: false, token_last4: '', token_source: '' })
+  updateTokenChanged = true
   return updReply()
 })
 on('POST', '/updates/upgrade', (_m, b) => {
@@ -2361,7 +2420,9 @@ on('PUT', '/orgs/:org/notifications', (_m, b) => {
 // Test hooks: expire the session, drop the open log streams (the client reconnects by itself),
 // push a burst of log lines, or change the notification settings "from another tab".
 const openLogStreams = new Set<MockEventSource>()
+const openDeploymentStreams = new Set<MockEventSource>()
 export const counters = {
+  deploymentDetailsDown: false,
   logStreams: 0,
   logProbes: 0,
   requests: [] as { method: string; path: string; body: unknown }[],
@@ -2376,6 +2437,9 @@ export const counters = {
   },
   dropLogStreams() {
     for (const s of [...openLogStreams]) s.fail()
+  },
+  dropDeploymentStreams() {
+    for (const s of [...openDeploymentStreams]) s.fail()
   },
   burstLogs(n: number) {
     for (const s of openLogStreams) s.burst(n)
@@ -2570,6 +2634,7 @@ export class MockEventSource {
   close() {
     this.readyState = 2
     openLogStreams.delete(this)
+    openDeploymentStreams.delete(this)
     this.cleanup.forEach((f) => f())
     this.cleanup = []
   }
@@ -2619,6 +2684,7 @@ export class MockEventSource {
   private streamDeployment(id: string) {
     const d = F.deployments.find((x) => x.id === id)
     if (!d) return
+    openDeploymentStreams.add(this)
     this.send('status', { status: d.status, error: d.error })
     if (['live', 'failed', 'rolled_back', 'superseded', 'cancelled'].includes(d.status)) return
     const log = F.buildLogs.get(id)
@@ -2846,3 +2912,79 @@ export class MockWebSocket {
     }
   }
 }
+
+// Project HTTPS: keep public metadata only, just like the real list endpoint.
+const httpsProjects = new Map<string, import('@/lib/types').ProjectHTTPS>()
+const httpsStarted = new Map<string, number>()
+function projectHTTPS(id: string) {
+  if (!httpsProjects.has(id)) httpsProjects.set(id, { providers: [], certificates: [] })
+  const state = httpsProjects.get(id)!
+  for (const c of state.certificates) {
+    const started = httpsStarted.get(c.id)
+    if (started !== undefined) {
+      const age = Date.now() - started
+      c.status = age < 1000 ? 'pending' : age < 3500 ? 'issuing' : age < 6500 ? 'deploying' : 'issued'
+      if (c.status === 'issued') {
+        c.not_after = new Date(Date.now() + 90 * 86400000).toISOString()
+        c.renew_after = new Date(Date.now() + 60 * 86400000).toISOString()
+      }
+    }
+  }
+  return state
+}
+on('GET', '/orgs/:org/projects/:project/https', m => json(200, projectHTTPS(m[2]!)))
+on('PUT', '/orgs/:org/projects/:project/https/providers', (m,b) => {
+  if (roleOverride !== 'owner') return err(403,'forbidden','Owner required')
+  const state=projectHTTPS(m[2]!)
+  const old=state.providers.find(p=>p.id===b.id)
+  if(old)old.name=b.name
+  else state.providers.push({id:rid('dns'),kind:b.kind??'cloudflare',name:b.name,configured:true,updated_at:new Date().toISOString()})
+  return json(200,state)
+})
+on('POST','/orgs/:org/projects/:project/https/providers/:provider/test',()=>json(200,{ok:true}))
+on('POST','/orgs/:org/projects/:project/https/certificates',(m,b)=>{
+  if(roleOverride!=='owner')return err(403,'forbidden','Owner required')
+  const state=projectHTTPS(m[2]!)
+  for(const name of b.names as string[]){if(state.certificates.some(c=>c.name===name))continue
+    const id=rid('crtproj');state.certificates.push({id,provider_id:b.provider_id,name,status:'pending',error:'',attempts:1,retry_at:'0001-01-01T00:00:00Z',updated_at:new Date().toISOString()});httpsStarted.set(id,Date.now())}
+  return json(200,state)
+})
+on('POST','/orgs/:org/projects/:project/https/certificates/:certificate/retry',(m)=>{
+ const state=projectHTTPS(m[2]!);const c=state.certificates.find(c=>c.id===m[3]);if(c){c.status='pending';c.error='';httpsStarted.set(c.id,Date.now())};return json(200,state)
+})
+
+function platformHTTPSState() {
+ const state=projectHTTPS('platform');state.scope='platform';state.base_domain='preview.berth.example.com';return state
+}
+on('GET', '/platform/https', () => platformAdmin?json(200, platformHTTPSState()):err(403,'forbidden','Platform admin required'))
+on('PUT', '/platform/https/providers', (_m,b) => {
+  if (!platformAdmin) return err(403,'forbidden','Owner required')
+  const state=platformHTTPSState()
+  const old=state.providers.find(p=>p.id===b.id)
+  if(old)old.name=b.name
+  else state.providers.push({id:rid('dns'),kind:b.kind??'cloudflare',name:b.name,configured:true,updated_at:new Date().toISOString()})
+  return json(200,state)
+})
+on('POST','/platform/https/providers/:provider/test',()=>json(200,{ok:true}))
+on('POST','/platform/https/certificates',(_m,b)=>{
+  if(!platformAdmin)return err(403,'forbidden','Owner required')
+  const state=platformHTTPSState()
+  for(const name of b.names as string[]){if(state.certificates.some(c=>c.name===name))continue
+    const id=rid('crtproj');state.certificates.push({id,provider_id:b.provider_id,name,status:'pending',error:'',attempts:1,retry_at:'0001-01-01T00:00:00Z',updated_at:new Date().toISOString()});httpsStarted.set(id,Date.now())}
+  return json(200,state)
+})
+on('POST','/platform/https/certificates/:certificate/retry',(m)=>{
+ const state=platformHTTPSState();const c=state.certificates.find(c=>c.id===m[1]);if(c){c.status='pending';c.error='';httpsStarted.set(c.id,Date.now())};return json(200,state)
+})
+
+on('PUT','/platform/https/default-provider',(_m,b)=>{
+ if(!platformAdmin)return err(403,'forbidden','Platform admin required')
+ const state=platformHTTPSState();state.default_provider_id=b.provider_id
+ return json(200,state)
+})
+// Bounded database browsing fixtures; production uses the scoped node command.
+on('POST','/orgs/:org/services/:service/data',(m,b)=>{
+ if(roleOverride==='viewer')return err(403,'forbidden','Member required')
+ const svc=F.services.find(s=>s.id===m[2]);if(!svc||svc.source.type!=='database')return err(404,'not_found','Database not found')
+ return json(200,b.collection?{columns:['id','title'],rows:[['1','Example record']],more:false,objects:false}:{columns:['schema','name'],rows:[['public','posts']],more:false,objects:true})
+})

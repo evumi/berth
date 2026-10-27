@@ -2,8 +2,10 @@ package previews
 
 import (
 	"context"
+	"html"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -13,11 +15,12 @@ import (
 
 // Routing sends the hostnames of sleeping or starting previews to the panel (see
 // routing.Input.Sleeping). WakeHandler recognizes them by Host, shows a small page that
-// refreshes itself, and wakes a sleeping environment. Requests for any other host go to next.
+// refreshes while starting. Resource allocation requires an authenticated panel action.
+// Requests for any other host go to next.
 
 type hostEntry struct {
-	org, env string
-	status   core.EnvStatus
+	org, env, project string
+	status            core.EnvStatus
 }
 
 type hostCache struct {
@@ -56,7 +59,7 @@ func (m *Manager) previewHost(ctx context.Context, host string) (hostEntry, bool
 			if e == nil || e.Kind != core.EnvPreview || e.Status == core.EnvDeleted {
 				continue
 			}
-			hosts[strings.ToLower(d.Hostname)] = hostEntry{org: d.OrgID, env: e.ID, status: e.Status}
+			hosts[strings.ToLower(d.Hostname)] = hostEntry{org: d.OrgID, env: e.ID, project: e.ProjectID, status: e.Status}
 		}
 		c.hosts, c.at = hosts, time.Now()
 	}
@@ -76,29 +79,17 @@ func (m *Manager) WakeHandler(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if e.status == core.EnvSleeping {
-			m.wakeAsync(e)
+		panelURL := ""
+		if m.cfg.PanelURL != nil {
+			if u, err := url.Parse(m.cfg.PanelURL()); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil {
+				u.Path = "/o/" + url.PathEscape(e.org) + "/projects/" + url.PathEscape(e.project)
+				u.RawQuery = url.Values{"env": {e.env}}.Encode()
+				u.Fragment = ""
+				panelURL = u.String()
+			}
 		}
-		writeWakePage(w, e.status)
+		writeWakePage(w, e.status, panelURL)
 	})
-}
-
-// wakeAsync wakes an environment at most once per WakeCooldown, off the request path.
-func (m *Manager) wakeAsync(e hostEntry) {
-	m.mu.Lock()
-	if last, ok := m.wakes[e.env]; ok && m.now().Sub(last) < m.cfg.WakeCooldown {
-		m.mu.Unlock()
-		return
-	}
-	m.wakes[e.env] = m.now()
-	m.mu.Unlock()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		if _, err := m.Wake(ctx, e.org, e.env); err != nil {
-			m.log.Warn("wake preview from the wake page", "environment", e.env, "err", err)
-		}
-	}()
 }
 
 const wakeHTML = `<!doctype html>
@@ -106,7 +97,8 @@ const wakeHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="5">
+{{refresh}}
+<meta name="robots" content="noindex,nofollow">
 <title>{{title}}</title>
 <style>
 :root { color-scheme: light dark; --bg: #f7f7f8; --fg: #1d1d1f; --muted: #6e6e73; --accent: #3b82f6; }
@@ -115,6 +107,7 @@ body { margin: 0; min-height: 100vh; display: grid; place-items: center; backgro
   font: 16px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
 main { max-width: 32rem; padding: 2rem 1rem; text-align: center; }
 h1 { font-size: 1.4rem; margin: 1rem 0 .5rem; }
+a { display: inline-block; padding: .75rem 1rem; color: var(--accent); }
 p { color: var(--muted); margin: .25rem 0; }
 .spin { width: 2.5rem; height: 2.5rem; margin: 0 auto; border-radius: 50%; border: 3px solid color-mix(in srgb, var(--accent) 25%, transparent);
   border-top-color: var(--accent); animation: s 1s linear infinite; }
@@ -123,29 +116,41 @@ p { color: var(--muted); margin: .25rem 0; }
 </style>
 </head>
 <body><main>
-<div class="spin" aria-hidden="true"></div>
+{{spinner}}
 <h1>{{title}}</h1>
 <p>{{line1}}</p>
 <p>{{line2}}</p>
+{{action}}
 </main></body>
 </html>
 `
 
-func writeWakePage(w http.ResponseWriter, st core.EnvStatus) {
-	title, l1, l2 := "正在唤醒预览环境…", "这个预览环境因一段时间没有访问而进入休眠，正在重新启动。", "Waking up this preview. The page reloads by itself when it is ready."
+func writeWakePage(w http.ResponseWriter, st core.EnvStatus, panelURL string) {
+	title, l1, l2 := "预览环境已暂停", "请登录 Berth，点击唤醒以启动容器。", "This preview is paused. Sign in to Berth to wake it."
+	refresh, spinner := "", ""
 	switch st {
 	case core.EnvActive:
-		title, l1, l2 = "正在启动预览环境…", "新版本正在部署，完成后此页面会自动刷新。", "This preview is starting. The page reloads by itself when it is ready."
+		title, l1, l2 = "正在启动预览环境…", "新版本正在部署，完成后此页面会自动刷新。", "This preview is starting. This page refreshes automatically."
+		refresh, spinner = `<meta http-equiv="refresh" content="5">`, `<div class="spin" aria-hidden="true"></div>`
 	case core.EnvPending:
-		title, l1, l2 = "预览环境等待批准", "这个拉取请求来自 fork，需要项目成员在 Berth 中批准后才会部署。", "This preview is waiting for a project member to approve it in Berth."
+		title, l1, l2 = "预览环境等待批准", "这个拉取请求来自 fork，需要项目成员在 Berth 中批准后才会部署。", "A project member must approve this fork preview in Berth."
+	case core.EnvArchiving:
+		title, l1, l2 = "正在回收预览环境", "正在清理容器和数据；所有节点清理完成后可以恢复。", "Containers and data are being removed. Resume is available after cleanup finishes."
+	case core.EnvArchived:
+		title, l1, l2 = "预览环境已回收", "长期无访问，容器和数据已删除。登录 Berth 后可按保留的配置重新创建，旧数据无法恢复。", "Containers and data were deleted after inactivity. Sign in to recreate this preview with fresh data."
 	}
-	page := strings.NewReplacer("{{title}}", title, "{{line1}}", l1, "{{line2}}", l2).Replace(wakeHTML)
+	action := ""
+	if panelURL != "" {
+		action = `<a href="` + html.EscapeString(panelURL) + `" rel="nofollow">打开 Berth / Open Berth</a>`
+	}
+	page := strings.NewReplacer("{{title}}", title, "{{line1}}", l1, "{{line2}}", l2, "{{refresh}}", refresh, "{{spinner}}", spinner, "{{action}}", action).Replace(wakeHTML)
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Retry-After", "5")
+	h.Set("X-Robots-Tag", "noindex, nofollow")
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_, _ = w.Write([]byte(page))
 }

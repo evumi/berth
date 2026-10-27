@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/panelurl"
 )
 
@@ -50,5 +51,21 @@ func TestPanelURLFollowsSwitch(t *testing.T) {
 		if links == 0 {
 			t.Fatal("no toolbar link checked")
 		}
+	}
+}
+
+func TestStorageDomainsBypassPreviewProtectionAndToolbar(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	domains := []core.Domain{
+		{ID: "api_storage", OrgID: w.alpha.ID, ServiceID: w.svc.ID, EnvironmentID: w.pr1.ID, Hostname: "s3.example.com", StorageEndpoint: true},
+		{ID: "public_storage", OrgID: w.alpha.ID, ServiceID: w.svc.ID, EnvironmentID: w.pr1.ID, Hostname: "assets.example.com", StorageBucket: "uploads"},
+	}
+	in, err := w.gate.EdgeInput(ctx, domains)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.Hosts) != 0 {
+		t.Fatalf("S3 requests intercepted: %+v", in.Hosts)
 	}
 }

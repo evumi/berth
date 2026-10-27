@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 
 	"github.com/evumi/berth/internal/agent/backup"
+	"github.com/evumi/berth/internal/agent/dbbrowse"
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
@@ -100,7 +101,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if rt == nil {
 		d, err := newMeshRuntime(ctx, docker.Options{
 			BackendIP: cfg.BackendIP, Logger: cfg.Logger,
-			Pulls: docker.NewPullLedger(filepath.Join(cfg.DataDir, "image-pulls.json"), cfg.Logger),
+			Pulls:       docker.NewPullLedger(filepath.Join(cfg.DataDir, "image-pulls.json"), cfg.Logger),
+			JobStateDir: filepath.Join(cfg.DataDir, "jobs"),
 		})
 		if err != nil {
 			return err
@@ -247,6 +249,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		if cli, err := client.New(client.FromEnv); err == nil {
 			defer cli.Close()
 			a.disp.valkey = &valkey.Runner{Docker: cli}
+			a.disp.browse = &dbbrowse.Runner{Docker: cli}
 		}
 	} else if deps.Valkey != nil {
 		a.disp.valkey = deps.Valkey

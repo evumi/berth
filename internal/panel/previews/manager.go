@@ -1,7 +1,7 @@
 // Package previews runs pull request preview environments (P1): it creates and updates them
 // from GitHub events, deploys them, copies only the variables a project marked for previews
-// (rule 7), holds fork PRs for approval (rule 7), puts idle previews to sleep, and wakes them
-// on the first request through a small page served by the panel.
+// (rule 7), holds fork PRs for approval (rule 7), reclaims idle preview data, and
+// recreates previews only after an authenticated explicit resume.
 package previews
 
 import (
@@ -66,10 +66,10 @@ type Config struct {
 	DefaultIdleHours   int           // default 24
 	DefaultMaxPreviews int           // default 10 (org max_previews overrides)
 	SweepInterval      time.Duration // default 1 min
-	// WakeCooldown spaces wake attempts of one environment from the wake page (default 30 s).
-	WakeCooldown time.Duration
-	Now          func() time.Time
-	Log          *slog.Logger
+	// PanelURL supplies the trusted panel URL for the public preview status page.
+	PanelURL func() string
+	Now      func() time.Time
+	Log      *slog.Logger
 }
 
 // Deps are the manager's collaborators. Store is required; the rest may be nil in tests.
@@ -142,11 +142,11 @@ type Manager struct {
 	log *slog.Logger
 
 	mu       sync.Mutex
-	counters map[string]int64     // node|router -> last cumulative request count
-	wakes    map[string]time.Time // env id -> last wake from the wake page
+	counters map[string]int64 // node|router -> last cumulative request count
 	hosts    hostCache
 	// previewLocks: org id -> lock held from the preview limit check to the creation it allows
-	previewLocks map[string]*sync.Mutex
+	previewLocks   map[string]*sync.Mutex
+	lifecycleLocks map[string]*sync.Mutex
 }
 
 // New returns a Manager.
@@ -163,9 +163,6 @@ func New(cfg Config, d Deps) *Manager {
 	if cfg.SweepInterval <= 0 {
 		cfg.SweepInterval = time.Minute
 	}
-	if cfg.WakeCooldown <= 0 {
-		cfg.WakeCooldown = 30 * time.Second
-	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -173,7 +170,7 @@ func New(cfg Config, d Deps) *Manager {
 		cfg.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	cfg.BaseDomain = strings.ToLower(strings.TrimSuffix(cfg.BaseDomain, "."))
-	return &Manager{cfg: cfg, d: d, log: cfg.Log, counters: map[string]int64{}, wakes: map[string]time.Time{}}
+	return &Manager{cfg: cfg, d: d, log: cfg.Log, counters: map[string]int64{}}
 }
 
 // PinDeployment is PinDeployment with the manager's branch resolver (manual API deployments).
@@ -488,4 +485,22 @@ func (m *Manager) copyVariables(ctx context.Context, os store.OrgStore, env *cor
 		}
 		return nil
 	})
+}
+
+// lockLifecycle serializes destructive cleanup with resume/webhook changes in a project.
+// Release may be called early before quota eviction, then again by defer.
+func (m *Manager) lockLifecycle(project string) func() {
+	m.mu.Lock()
+	if m.lifecycleLocks == nil {
+		m.lifecycleLocks = map[string]*sync.Mutex{}
+	}
+	l := m.lifecycleLocks[project]
+	if l == nil {
+		l = &sync.Mutex{}
+		m.lifecycleLocks[project] = l
+	}
+	m.mu.Unlock()
+	l.Lock()
+	var once sync.Once
+	return func() { once.Do(l.Unlock) }
 }

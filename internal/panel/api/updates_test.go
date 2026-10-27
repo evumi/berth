@@ -45,7 +45,7 @@ func TestUpdatesRoutes(t *testing.T) {
 
 	// Platform admins only: a member of the platform org gets 403 on every route.
 	for _, r := range []struct{ method, path string }{
-		{"GET", "/updates"}, {"POST", "/updates/check"}, {"PATCH", "/updates/settings"}, {"PUT", "/updates/token"},
+		{"GET", "/updates"}, {"GET", "/updates/github-installations"}, {"POST", "/updates/check"}, {"PATCH", "/updates/settings"}, {"PUT", "/updates/token"},
 		{"DELETE", "/updates/token"}, {"POST", "/updates/upgrade"}, {"POST", "/updates/agents"},
 	} {
 		if got := member.do(r.method, r.path, map[string]any{}); got.status != 403 {
@@ -54,6 +54,11 @@ func TestUpdatesRoutes(t *testing.T) {
 	}
 
 	var st updates.Status
+	var choices updates.AppInstallations
+	c.must(200, "GET", "/updates/github-installations", nil, &choices)
+	if choices.Items == nil || choices.Configured {
+		t.Fatalf("choices: %+v", choices)
+	}
 	c.must(200, "GET", "/updates", nil, &st)
 	if st.Current != "v0.0.1" || st.Settings.TokenSet || st.Settings.Repo != "evumi/berth" || st.Nodes == nil {
 		t.Fatalf("%+v", st)

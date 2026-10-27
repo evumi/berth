@@ -340,3 +340,17 @@ func TestLegoIssuerConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStorageEndpointSharesGeneratedWildcard(t *testing.T) {
+	m, _, _, _, _ := newTestManager(t, true, 0)
+	plans := m.plans([]core.Domain{{ID: "s3", Hostname: "s3-shop-production.acme.apps.example.com", StorageEndpoint: true}})
+	found := false
+	for _, p := range plans {
+		if p.name == "*.acme.apps.example.com" && p.dns01 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("storage endpoint did not reuse wildcard: %+v", plans)
+	}
+}

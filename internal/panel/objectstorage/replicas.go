@@ -1,0 +1,617 @@
+package objectstorage
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+	"github.com/minio/minio-go/v7"
+)
+
+func (m *Manager) AddReplica(ctx context.Context, org, project, env string, in ReplicaInput, by string) (*Replica, error) {
+	if in.Mode != "node" && in.Mode != "s3" {
+		return nil, invalid("mode", "Choose a node or an external S3 destination.")
+	}
+	if in.IntervalSeconds == 0 {
+		in.IntervalSeconds = 300
+	}
+	if in.IntervalSeconds < 30 || in.IntervalSeconds > 86400 {
+		return nil, invalid("interval_seconds", "Use an interval between 30 and 86400 seconds.")
+	}
+	if strings.ContainsAny(in.Prefix, "\x00\r\n") {
+		return nil, invalid("prefix", "Invalid object prefix.")
+	}
+	unlock := m.lock(org, project)
+	defer unlock()
+	os, p, e, err := m.scope(ctx, org, project, env)
+	if err != nil {
+		return nil, err
+	}
+	d, err := load(ctx, os, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err = enabled(d); err != nil {
+		return nil, err
+	}
+	b, err := bucket(d, e.ID, in.SourceBucket)
+	if err != nil {
+		return nil, err
+	}
+	if in.Bucket == "" {
+		in.Bucket = b.Name
+	}
+	if !validBucket(in.Bucket) {
+		return nil, invalid("bucket", "Use a valid destination bucket name.")
+	}
+	r := replicaRecord{Replica: Replica{ID: ids.New("srep"), SourceBucket: b.ID, EnvironmentID: e.ID, Mode: in.Mode, NodeID: in.NodeID, Endpoint: in.Endpoint, Region: in.Region, Bucket: in.Bucket, Prefix: in.Prefix, IntervalSeconds: in.IntervalSeconds, Status: "pending", CreatedAt: m.now()}, Pending: true}
+	if r.Region == "" {
+		r.Region = Region
+	}
+	if in.Mode == "node" {
+		if in.NodeID == "" {
+			return nil, invalid("node_id", "Choose a worker node.")
+		}
+		n, err := m.Store.System().Node(ctx, in.NodeID)
+		if err != nil {
+			return nil, err
+		}
+		if !n.Worker || n.Status != core.NodeOnline {
+			return nil, invalid("node_id", "Choose an online worker node.")
+		}
+		sourceNode, err := os.VolumeNode(ctx, d.ServiceID, d.SourceEnvironmentID)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return nil, err
+		}
+		if sourceNode == "" {
+			instances, _ := os.ServiceInstances(ctx, d.ServiceID, d.SourceEnvironmentID)
+			for _, i := range instances {
+				if i.State == core.InstanceHealthy {
+					sourceNode = i.NodeID
+					break
+				}
+			}
+		}
+		if sourceNode == in.NodeID {
+			return nil, invalid("node_id", "Choose a different node from the primary storage.")
+		}
+		for _, old := range d.Replicas {
+			if old.NodeID == in.NodeID && old.SourceBucket == b.ID && !old.Retired {
+				return nil, invalid("node_id", "This bucket already has a replica on the selected node.")
+			}
+		}
+		for _, old := range d.Replicas {
+			if old.Mode == "node" && old.NodeID == in.NodeID {
+				if _, err := os.Service(ctx, old.ServiceID); err == nil {
+					r.ServiceID = old.ServiceID
+					r.Secret = old.Secret
+					r.Status = "pending"
+					break
+				}
+			}
+		}
+		if r.ServiceID != "" {
+			d.Replicas = append(d.Replicas, r)
+			if err = m.save(ctx, os, p.ID, d); err != nil {
+				return nil, err
+			}
+			return &r.Replica, nil
+		}
+		r.Secret, err = m.seal(ctx, org, project+"/replica/"+r.ID, credential{"berth-" + ids.Random(20), ids.Random(48)})
+		if err != nil {
+			return nil, err
+		}
+		s := m.serviceSpec(project, "S3 replica")
+		s.Public = false
+		r.ServiceID = s.ID
+		r.Status = "provisioning"
+		d.Replicas = append(d.Replicas, r)
+		if err = m.createManaged(ctx, org, project, d.SourceEnvironmentID, in.NodeID, by, s, d); err != nil {
+			return nil, err
+		}
+	} else {
+		if in.AccessKey == "" || in.SecretKey == "" {
+			return nil, invalid("secret_key", "Destination credentials are required.")
+		}
+		connection, err := externalConnection(in.Endpoint, r.Region, credential{in.AccessKey, in.SecretKey})
+		if err != nil {
+			return nil, err
+		}
+		host, _ := url.Parse(connection.Endpoint)
+		if strings.EqualFold(strings.TrimSuffix(host.Hostname(), "."), strings.TrimSuffix(d.DefaultDomain, ".")) && r.Bucket == b.Name {
+			return nil, invalid("endpoint", "A replica cannot target its own source bucket.")
+		}
+		c, err := m.newClient(ctx, connection)
+		if err != nil {
+			return nil, upstreamError(err)
+		}
+		if _, err = c.List(ctx, r.Bucket, "", "", 1, true); err != nil {
+			return nil, upstreamError(err)
+		}
+		r.Secret, err = m.seal(ctx, org, project+"/replica/"+r.ID, credential{in.AccessKey, in.SecretKey})
+		if err != nil {
+			return nil, err
+		}
+		d.Replicas = append(d.Replicas, r)
+		if err = m.save(ctx, os, p.ID, d); err != nil {
+			return nil, err
+		}
+	}
+	return &r.Replica, nil
+}
+func (m *Manager) SyncNow(ctx context.Context, org, project, env, id string) error {
+	unlock := m.lock(org, project)
+	defer unlock()
+	os, p, e, err := m.scope(ctx, org, project, env)
+	if err != nil {
+		return err
+	}
+	d, err := load(ctx, os, p.ID)
+	if err != nil {
+		return err
+	}
+	if err = enabled(d); err != nil {
+		return err
+	}
+	for i := range d.Replicas {
+		r := &d.Replicas[i]
+		if r.ID == id && r.EnvironmentID == e.ID && !r.Retired {
+			r.Pending = true
+			if r.Status != "syncing" {
+				r.Status = "pending"
+			}
+			return m.save(ctx, os, p.ID, d)
+		}
+	}
+	return core.ErrNotFound
+}
+func (m *Manager) RemoveReplica(ctx context.Context, org, project, env, id string, deleteManaged bool) error {
+	unlock := m.lock(org, project)
+	defer unlock()
+	os, p, e, err := m.scope(ctx, org, project, env)
+	if err != nil {
+		return err
+	}
+	d, err := load(ctx, os, p.ID)
+	if err != nil {
+		return err
+	}
+	for i, r := range d.Replicas {
+		if r.ID != id || r.EnvironmentID != e.ID || r.Retired {
+			continue
+		}
+		m.mu.Lock()
+		busy := m.syncing[org+"/"+project+"/"+id]
+		m.mu.Unlock()
+		if busy {
+			return &Error{409, "conflict", "Wait for the current synchronization to finish before removing this replica.", ""}
+		}
+		if deleteManaged && r.Mode == "node" {
+			for _, other := range d.Replicas {
+				if other.ID != r.ID && other.ServiceID == r.ServiceID {
+					return invalid("delete_managed", "This storage instance also holds other replicas. Remove synchronization without deleting its data.")
+				}
+			}
+			if m.Teardown == nil {
+				return unavailable()
+			}
+			if _, err = m.Teardown.DeleteService(ctx, org, r.ServiceID); err != nil {
+				return err
+			}
+		}
+		if r.Mode == "node" && !deleteManaged {
+			d.Replicas[i].Retired = true
+			d.Replicas[i].Status = "retained"
+			d.Replicas[i].Pending = false
+		} else {
+			d.Replicas = append(d.Replicas[:i], d.Replicas[i+1:]...)
+		}
+		return m.save(ctx, os, p.ID, d)
+	}
+	return core.ErrNotFound
+}
+
+// Run only reconciles existing records. A disabled or never-enabled project cannot create
+// a service as a side effect of a read, a restart or a scheduled pass.
+func (m *Manager) Run(ctx context.Context) {
+	interval := m.Interval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	m.reconcile(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.reconcile(ctx)
+		}
+	}
+}
+func (m *Manager) reconcile(ctx context.Context) {
+	rows, err := m.Store.System().ObjectStorages(ctx)
+	if err != nil {
+		return
+	}
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return
+		}
+		environments, err := m.Store.Org(row.OrgID).Environments(ctx, row.ProjectID)
+		if err == nil {
+			for _, e := range environments {
+				if e.Kind == core.EnvPreview && e.Status.RemovesData() {
+					_ = m.Reclaim(ctx, row.OrgID, e.ID)
+				}
+			}
+		}
+		m.reconcileProject(ctx, row.OrgID, row.ProjectID)
+	}
+}
+func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
+	unlock := m.lock(org, project)
+	os := m.Store.Org(org)
+	p, err := os.Project(ctx, project)
+	if err != nil || p.Deleting {
+		unlock()
+		return
+	}
+	d, err := load(ctx, os, project)
+	if err != nil || !d.Enabled {
+		unlock()
+		return
+	}
+	source, err := m.primary(ctx, os, d)
+	if err == nil {
+		err = source.Verify(ctx)
+	}
+	if err != nil {
+		deps, _ := os.Deployments(ctx, d.ServiceID, d.SourceEnvironmentID, 1)
+		starting := false
+		for _, dep := range deps {
+			switch dep.Status {
+			case core.DeployQueued, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
+				starting = true
+			}
+		}
+		if starting {
+			d.Status = "provisioning"
+			d.Error = ""
+		} else {
+			d.Status = "failed"
+			d.Error = "The primary storage is unavailable or its credentials need attention."
+		}
+		_ = m.save(ctx, os, project, d)
+		unlock()
+		return
+	}
+	d.Status = "ready"
+	d.Error = ""
+	for i := range d.Buckets {
+		b := &d.Buckets[i]
+		if !b.Public {
+			continue
+		}
+		e, err := os.Environment(ctx, b.EnvironmentID)
+		if errors.Is(err, core.ErrNotFound) || err == nil && e.Status.RemovesData() {
+			s := b.BucketSettings
+			s.Public = false
+			if source.Settings(ctx, b.Name, s) == nil {
+				b.Public = false
+			}
+		}
+	}
+	// A closed preview never keeps an active application identity or a scheduled replica.
+	for i := range d.Bindings {
+		b := &d.Bindings[i]
+		if b.Status != "active" {
+			continue
+		}
+		e, err := os.Environment(ctx, b.EnvironmentID)
+		_, serviceErr := os.Service(ctx, b.ServiceID)
+		if err != nil || e.Status.RemovesData() || errors.Is(serviceErr, core.ErrNotFound) {
+			cred, err := m.open(ctx, org, b.Secret)
+			if err == nil && source.Revoke(ctx, b.User, b.Policy, cred.AccessKey) == nil {
+				b.Status = "revoked"
+			}
+		}
+	}
+	var ready []replicaRecord
+	for i := range d.Replicas {
+		r := &d.Replicas[i]
+		if r.Retired {
+			continue
+		}
+		e, err := os.Environment(ctx, r.EnvironmentID)
+		if err != nil || e.Status.RemovesData() {
+			continue
+		}
+		if !r.Pending && r.LastSyncAt != nil && m.now().Sub(*r.LastSyncAt) < timeSeconds(r.IntervalSeconds) {
+			continue
+		}
+		key := org + "/" + project + "/" + r.ID
+		m.mu.Lock()
+		if m.syncing == nil {
+			m.syncing = map[string]bool{}
+		}
+		busy := m.syncing[key]
+		if !busy {
+			m.syncing[key] = true
+		}
+		m.mu.Unlock()
+		if busy {
+			continue
+		}
+		r.Status = "syncing"
+		r.Error = ""
+		r.Pending = false
+		ready = append(ready, *r)
+	}
+	if err = m.save(ctx, os, project, d); err != nil {
+		m.mu.Lock()
+		for _, r := range ready {
+			delete(m.syncing, org+"/"+project+"/"+r.ID)
+		}
+		m.mu.Unlock()
+		unlock()
+		return
+	}
+	snapshot := *d
+	unlock()
+	for _, r := range ready {
+		go m.syncReplica(ctx, org, project, &snapshot, r)
+	}
+}
+func (m *Manager) replicaClient(ctx context.Context, os store.OrgStore, d *document, r replicaRecord) (Client, error) {
+	if r.Mode == "node" {
+		return m.localClient(ctx, os, r.ServiceID, d.SourceEnvironmentID, r.Secret)
+	}
+	creds, err := m.open(ctx, os.OrgID(), r.Secret)
+	if err != nil {
+		return nil, err
+	}
+	connection, err := externalConnection(r.Endpoint, r.Region, creds)
+	if err != nil {
+		return nil, err
+	}
+	return m.newClient(ctx, connection)
+}
+func (m *Manager) syncReplica(ctx context.Context, org, project string, d *document, r replicaRecord) {
+	key := org + "/" + project + "/" + r.ID
+	initialUnlock := m.lock(org, project)
+	currentState, loadErr := load(ctx, m.Store.Org(org), project)
+	valid := false
+	if loadErr == nil {
+		for _, current := range currentState.Replicas {
+			if current.ID == r.ID && !current.Retired {
+				e, err := m.Store.Org(org).Environment(ctx, current.EnvironmentID)
+				valid = err == nil && !e.Status.RemovesData()
+				break
+			}
+		}
+	}
+	if loadErr != nil || !currentState.Enabled || !valid {
+		m.mu.Lock()
+		delete(m.syncing, key)
+		m.mu.Unlock()
+		initialUnlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	m.mu.Lock()
+	if m.cancels == nil {
+		m.cancels = map[string]context.CancelFunc{}
+	}
+	m.cancels[key] = cancel
+	m.mu.Unlock()
+	initialUnlock()
+	defer func() { cancel(); m.mu.Lock(); delete(m.syncing, key); delete(m.cancels, key); m.mu.Unlock() }()
+	os := m.Store.Org(org)
+	source, err := m.primary(ctx, os, d)
+	var target Client
+	var b *Bucket
+	if err == nil {
+		b, err = bucket(d, r.EnvironmentID, r.SourceBucket)
+	}
+	if err == nil {
+		target, err = m.replicaClient(ctx, os, d, r)
+	}
+	if err == nil && r.Mode == "node" {
+		err = target.CreateBucket(ctx, r.Bucket)
+	}
+	var objects, bytes int64
+	if err == nil {
+		objects, bytes, err = m.copyObjects(ctx, source, target, b.Name, r.Bucket, r.Prefix)
+	}
+	unlock := m.lock(org, project)
+	defer unlock()
+	current, e := load(context.WithoutCancel(ctx), os, project)
+	if e != nil {
+		return
+	}
+	for i := range current.Replicas {
+		v := &current.Replicas[i]
+		if v.ID != r.ID || v.Retired {
+			continue
+		}
+		now := m.now()
+		v.LastSyncAt = &now
+		v.ObjectsCopied += objects
+		v.BytesCopied += bytes
+		if !current.Enabled {
+			v.Status = "paused"
+			v.Error = ""
+		} else if err != nil {
+			v.Status = "failed"
+			v.Error = "Synchronization failed; copied objects are retained. Check the source, destination and credentials."
+		} else {
+			v.Status = "ready"
+			v.Error = ""
+			v.LastSuccessAt = &now
+		}
+		_ = m.save(context.WithoutCancel(ctx), os, project, current)
+		return
+	}
+}
+func (m *Manager) transferSlot(ctx context.Context) (func(), error) {
+	m.mu.Lock()
+	if m.transfers == nil {
+		m.transfers = make(chan struct{}, 3)
+	}
+	sem := m.transfers
+	m.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func (m *Manager) copyObjects(ctx context.Context, source, target Client, sourceBucket, targetBucket, prefix string) (int64, int64, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan Object)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var first error
+	var objects, bytes int64
+	fail := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if first == nil {
+			first = err
+			cancel()
+		}
+	}
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for o := range jobs {
+				release, err := m.transferSlot(ctx)
+				if err != nil {
+					fail(err)
+					return
+				}
+				n, err := copyObject(ctx, source, target, sourceBucket, targetBucket, o.Key)
+				release()
+				if err != nil {
+					fail(err)
+					return
+				}
+				if n >= 0 {
+					mu.Lock()
+					objects++
+					bytes += n
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	cursor := ""
+scan:
+	for {
+		page, err := source.List(ctx, sourceBucket, prefix, cursor, 1000, true)
+		if err != nil {
+			fail(err)
+			break
+		}
+		for _, o := range page.Items {
+			select {
+			case jobs <- o:
+			case <-ctx.Done():
+				break scan
+			}
+		}
+		if page.Next == "" {
+			break
+		}
+		if page.Next == cursor {
+			fail(errors.New("storage repeated a continuation cursor"))
+			break
+		}
+		cursor = page.Next
+	}
+	close(jobs)
+	wg.Wait()
+	return objects, bytes, first
+}
+func copyObject(ctx context.Context, source, target Client, sb, tb, key string) (int64, error) {
+	o, err := source.Stat(ctx, sb, key)
+	if err != nil {
+		if notFoundObject(err) {
+			return -1, nil
+		}
+		return 0, err
+	}
+	existing, err := target.Stat(ctx, tb, key)
+	if err == nil && existing.Size == o.Size && existing.Metadata["berth-source-etag"] == o.ETag && existing.Metadata["berth-source-modified"] == o.LastModified.UTC().Format(time.RFC3339Nano) {
+		return -1, nil
+	}
+	if err != nil && !notFoundObject(err) {
+		return 0, err
+	}
+	body, err := source.Read(ctx, sb, key)
+	if err != nil {
+		return 0, err
+	}
+	defer body.Close()
+	metadata := map[string]string{}
+	for k, v := range o.Metadata {
+		metadata[k] = v
+	}
+	metadata["berth-source-etag"] = o.ETag
+	metadata["berth-source-modified"] = o.LastModified.UTC().Format(time.RFC3339Nano)
+	metadata["berth-source-size"] = strconv.FormatInt(o.Size, 10)
+	o.Metadata = metadata
+	if err = target.Write(ctx, tb, o, body); err != nil {
+		return 0, err
+	}
+	return o.Size, nil
+}
+func notFoundObject(err error) bool {
+	if errors.Is(err, core.ErrNotFound) {
+		return true
+	}
+	r := minio.ToErrorResponse(err)
+	return r.Code == "NoSuchKey" || r.Code == "NoSuchObject" || r.StatusCode == 404
+}
+
+// DeploymentFinished is a wake hint; Run performs the authenticated readiness probe before
+// declaring a source ready. Deployment error messages never enter storage's public status.
+func (m *Manager) DeploymentFinished(org string, d core.Deployment, s core.Service, e core.Environment, status core.DeployStatus, msg string) {
+	if s.Platform != Platform {
+		return
+	}
+	ctx := context.Background()
+	unlock := m.lock(org, s.ProjectID)
+	defer unlock()
+	os := m.Store.Org(org)
+	doc, err := load(ctx, os, s.ProjectID)
+	if err != nil {
+		return
+	}
+	if s.ID == doc.ServiceID {
+		if status == core.DeployFailed {
+			doc.Status = "failed"
+			doc.Error = "Storage deployment failed. Check its deployment logs."
+		} else if status == core.DeployLive {
+			doc.Status = "provisioning"
+		}
+	}
+	for i := range doc.Replicas {
+		if doc.Replicas[i].ServiceID == s.ID {
+			doc.Replicas[i].Pending = true
+		}
+	}
+	_ = m.save(ctx, os, s.ProjectID, doc)
+}

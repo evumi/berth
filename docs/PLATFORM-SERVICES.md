@@ -72,6 +72,7 @@ KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，�
 - Cron 的任务定义跟着部署走（`berth.json`），运行记录和日志放在 `berth.db`（写入量远小于部署日志，不单独建库；见 ARCHITECTURE §21）。
 - 配额：项目 Valkey 的内存上限（默认 64 MB，写满报 507）。每个环境最多 20 个队列，每个环境每天最多 10 万条消息和闹钟（panel `--queue-messages-per-day`），单条 256 KB，最多保留 7 天。Cron 最短 1 分钟。
 - 每个队列保留最近 200 条投递记录（状态码、耗时、第几次），以及最近 2 小时每分钟的计数。
+- Queues / Alarms 修改状态后，在同一 Valkey 连接等待本机 AOF fsync（`WAITAOF 1 0 5000`）再确认成功。落盘确认失败返回 `durability_unknown` 和 `x-should-retry: false`：可能已经写入，不能盲目重试；发送消息应保持稳定的 `dedup_id`。直接 Redis KV 仍是 `appendfsync everysec`，没有逐次落盘保证。以上都不是跨节点复制，KV 与任务仍共用项目内存配额。
 
 ### 1.5 新的契约
 
@@ -113,6 +114,9 @@ KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，�
 - panel 停机期间错过的，最多补跑一次。
 - 页面上可以"立即运行一次"。
 - `berth.json` 在每次部署时读取并生效，任务跟着部署版本走。回滚也回滚任务定义。
+- command 运行派发前冻结原节点、部署和超时。连接中断或面板重启后进入 `recovering`，查询原 agent 保留的容器和执行记录；不会重新发起命令。恢复中仍占用活动任务名额，阻止重叠执行；取消意图也持久保存。明确找不到结果或旧 agent 不支持查询时记为 `result_unknown`，由使用者核对业务结果。
+- HTTP 目标若没有可靠响应也记为 `result_unknown`，不自动重试；已拿到的非 2xx 响应按失败记录。接收端应对外部副作用做幂等。
+- agent 重启后沿用原任务截止时间，但离线期间无法执行超时终止；重启后停止已经超时的容器。为了保留脱敏边界，重启后不补放原始容器日志。完成结果写入 SQLite 后才清理容器，永久 tombstone 防止同一 run ID 再次执行，需要监控其长期磁盘与启动开销。
 
 ### 2.3 一次性容器
 
@@ -243,7 +247,7 @@ POST <路径>   Berth-Source: queue   Berth-Queue: emails   Berth-Signature: t=.
 ### 4.2 读：走节点本地的 agent
 
 - 每个服务容器注入两个平台变量（只写，不在 API 里显示，令牌在日志里脱敏）：
-  - `BERTH_CONFIG_URL`：`http://<本环境网桥的网关 IP>:7300`（agent 的 `--config-port`）。节点不提供时退回 panel 的公网地址。
+  - `BERTH_CONFIG_URL`：`http://<本环境网桥的网关 IP>:7300`（agent 的 `--config-port`）。节点不提供时优先使用管理员配置的 `--internal-url` / `BERTH_INTERNAL_URL`，未配置才退回 panel 的公网地址。内网域名的路由、监听和可信 TLS 由管理员提供；不会根据请求来源 IP 自动放行。
   - `BERTH_CONFIG_TOKEN`：`bcfg_` + 32 字节随机数的 base64url。按（组织，项目，环境）一个。
 - agent 在每个环境网桥的网关 IP 上监听，文档放在内存里。panel 停了也能读。
 - 身份 = 请求从哪个网桥进来（连接的本地地址只对应一个环境网络），再加令牌校验。用别的环境的令牌一律 401。
@@ -282,7 +286,7 @@ POST <路径>   Berth-Source: queue   Berth-Queue: emails   Berth-Signature: t=.
 - 每个项目一个，镜像 `valkey/valkey:9.0.6-alpine`（BSD 许可）。
 - 跑成项目里一个隐藏的平台服务：只在生产环境，单副本，有状态，数据卷钉在节点上。部署、健康检查（AUTH + PING）、备份（组织配了备份目标时每天一次）、拆除都复用数据库那一套。
 - 服务列表里看不到，不能改、不能删、不能直接部署。项目设置的能力区显示状态、所在节点、内存用量。
-- AOF 打开（`appendfsync everysec`），只有一个库。
+- AOF 打开（`appendfsync everysec`），只有一个库。队列/闹钟操作另外等待本机 AOF fsync；AOF 关闭或持久化不健康时，现有 Valkey 状态会显示失败及原因。磁盘/节点丢失仍需要独立的数据备份。
 - 内存：`maxmemory` 按项目配额，默认 64 MB（panel `--kv-memory-mb`），`noeviction`，写满报 `OOM`，已有数据不丢。容器内存上限再留出余量给持久化时的 fork。
 
 ### 5.3 隔离
@@ -383,4 +387,9 @@ DELETE $BERTH_CONFIG_URL/v1/kv/{key}
 
 - Images：imgproxy 模板。
 - Workflows：Workflow SDK + Postgres World，Hatchet 模板。
-- 平台自身灾备：panel 的 `berth.db`、`master.key`、`ca/` 加密快照到 S3，以及恢复演练。
+
+## 11. 控制面灾备（已实现）
+
+panel 的 SQLite 快照、主密钥、CA 和必要的身份文件使用独立恢复密钥加密，支持运营者 CLI 手动备份/恢复、定期上传 S3、完整恢复验证和成功后的保留清理。SQLite 使用 `synchronous=FULL`，提升本地提交持久性，同时增加日志等写入的 fsync 成本。
+
+配置、恢复演练和数据边界见 [RECOVERY.md](RECOVERY.md)。控制面归档不包含项目 Valkey、应用数据卷、托管数据库的数据或外部 Headscale 状态，也不代替这些数据的备份。恢复必须先停止旧 panel，避免两个控制面使用同一身份同时运行。

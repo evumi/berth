@@ -33,10 +33,12 @@ import { Route as OOrgProjectsProjectKvRouteImport } from './routes/o.$org.proje
 import { Route as OOrgProjectsProjectNewRouteImport } from './routes/o.$org.projects.$project.new'
 import { Route as OOrgProjectsProjectQueuesRouteImport } from './routes/o.$org.projects.$project.queues'
 import { Route as OOrgProjectsProjectSettingsRouteImport } from './routes/o.$org.projects.$project.settings'
+import { Route as OOrgProjectsProjectStorageRouteImport } from './routes/o.$org.projects.$project.storage'
 import { Route as OOrgProjectsProjectTemplatesRouteImport } from './routes/o.$org.projects.$project.templates'
 import { Route as OOrgServicesServiceIndexRouteImport } from './routes/o.$org.services.$service.index'
 import { Route as OOrgServicesServiceBackupsRouteImport } from './routes/o.$org.services.$service.backups'
 import { Route as OOrgServicesServiceConnectionRouteImport } from './routes/o.$org.services.$service.connection'
+import { Route as OOrgServicesServiceDataRouteImport } from './routes/o.$org.services.$service.data'
 import { Route as OOrgServicesServiceDomainsRouteImport } from './routes/o.$org.services.$service.domains'
 import { Route as OOrgServicesServiceLogsRouteImport } from './routes/o.$org.services.$service.logs'
 import { Route as OOrgServicesServiceMetricsRouteImport } from './routes/o.$org.services.$service.metrics'
@@ -48,6 +50,7 @@ import { Route as OOrgProjectsProjectSettingsAdvancedRouteImport } from './route
 import { Route as OOrgProjectsProjectSettingsApiTokensRouteImport } from './routes/o.$org.projects.$project.settings.api-tokens'
 import { Route as OOrgProjectsProjectSettingsCapabilitiesRouteImport } from './routes/o.$org.projects.$project.settings.capabilities'
 import { Route as OOrgProjectsProjectSettingsConfigRouteImport } from './routes/o.$org.projects.$project.settings.config'
+import { Route as OOrgProjectsProjectSettingsHttpsRouteImport } from './routes/o.$org.projects.$project.settings.https'
 import { Route as OOrgProjectsProjectSettingsPreviewsRouteImport } from './routes/o.$org.projects.$project.settings.previews'
 import { Route as OOrgServicesServiceDeploymentsIndexRouteImport } from './routes/o.$org.services.$service.deployments.index'
 import { Route as OOrgServicesServiceDeploymentsDeploymentRouteImport } from './routes/o.$org.services.$service.deployments.$deployment'
@@ -179,6 +182,12 @@ const OOrgProjectsProjectSettingsRoute =
     path: '/projects/$project/settings',
     getParentRoute: () => OOrgRoute,
   } as any)
+const OOrgProjectsProjectStorageRoute =
+  OOrgProjectsProjectStorageRouteImport.update({
+    id: '/projects/$project/storage',
+    path: '/projects/$project/storage',
+    getParentRoute: () => OOrgRoute,
+  } as any)
 const OOrgProjectsProjectTemplatesRoute =
   OOrgProjectsProjectTemplatesRouteImport.update({
     id: '/projects/$project/templates',
@@ -203,6 +212,11 @@ const OOrgServicesServiceConnectionRoute =
     path: '/connection',
     getParentRoute: () => OOrgServicesServiceRoute,
   } as any)
+const OOrgServicesServiceDataRoute = OOrgServicesServiceDataRouteImport.update({
+  id: '/data',
+  path: '/data',
+  getParentRoute: () => OOrgServicesServiceRoute,
+} as any)
 const OOrgServicesServiceDomainsRoute =
   OOrgServicesServiceDomainsRouteImport.update({
     id: '/domains',
@@ -268,6 +282,12 @@ const OOrgProjectsProjectSettingsConfigRoute =
     path: '/config',
     getParentRoute: () => OOrgProjectsProjectSettingsRoute,
   } as any)
+const OOrgProjectsProjectSettingsHttpsRoute =
+  OOrgProjectsProjectSettingsHttpsRouteImport.update({
+    id: '/https',
+    path: '/https',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
 const OOrgProjectsProjectSettingsPreviewsRoute =
   OOrgProjectsProjectSettingsPreviewsRouteImport.update({
     id: '/previews',
@@ -311,9 +331,11 @@ export interface FileRoutesByFullPath {
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
   '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
   '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsRouteWithChildren
+  '/o/$org/projects/$project/storage': typeof OOrgProjectsProjectStorageRoute
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
   '/o/$org/services/$service/backups': typeof OOrgServicesServiceBackupsRoute
   '/o/$org/services/$service/connection': typeof OOrgServicesServiceConnectionRoute
+  '/o/$org/services/$service/data': typeof OOrgServicesServiceDataRoute
   '/o/$org/services/$service/domains': typeof OOrgServicesServiceDomainsRoute
   '/o/$org/services/$service/logs': typeof OOrgServicesServiceLogsRoute
   '/o/$org/services/$service/metrics': typeof OOrgServicesServiceMetricsRoute
@@ -326,6 +348,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
+  '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
   '/o/$org/projects/$project/settings/': typeof OOrgProjectsProjectSettingsIndexRoute
@@ -351,9 +374,11 @@ export interface FileRoutesByTo {
   '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
   '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
+  '/o/$org/projects/$project/storage': typeof OOrgProjectsProjectStorageRoute
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
   '/o/$org/services/$service/backups': typeof OOrgServicesServiceBackupsRoute
   '/o/$org/services/$service/connection': typeof OOrgServicesServiceConnectionRoute
+  '/o/$org/services/$service/data': typeof OOrgServicesServiceDataRoute
   '/o/$org/services/$service/domains': typeof OOrgServicesServiceDomainsRoute
   '/o/$org/services/$service/logs': typeof OOrgServicesServiceLogsRoute
   '/o/$org/services/$service/metrics': typeof OOrgServicesServiceMetricsRoute
@@ -366,6 +391,7 @@ export interface FileRoutesByTo {
   '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
+  '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
   '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsIndexRoute
@@ -396,9 +422,11 @@ export interface FileRoutesById {
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
   '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
   '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsRouteWithChildren
+  '/o/$org/projects/$project/storage': typeof OOrgProjectsProjectStorageRoute
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
   '/o/$org/services/$service/backups': typeof OOrgServicesServiceBackupsRoute
   '/o/$org/services/$service/connection': typeof OOrgServicesServiceConnectionRoute
+  '/o/$org/services/$service/data': typeof OOrgServicesServiceDataRoute
   '/o/$org/services/$service/domains': typeof OOrgServicesServiceDomainsRoute
   '/o/$org/services/$service/logs': typeof OOrgServicesServiceLogsRoute
   '/o/$org/services/$service/metrics': typeof OOrgServicesServiceMetricsRoute
@@ -411,6 +439,7 @@ export interface FileRoutesById {
   '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
+  '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
   '/o/$org/projects/$project/settings/': typeof OOrgProjectsProjectSettingsIndexRoute
@@ -442,9 +471,11 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/new'
     | '/o/$org/projects/$project/queues'
     | '/o/$org/projects/$project/settings'
+    | '/o/$org/projects/$project/storage'
     | '/o/$org/projects/$project/templates'
     | '/o/$org/services/$service/backups'
     | '/o/$org/services/$service/connection'
+    | '/o/$org/services/$service/data'
     | '/o/$org/services/$service/domains'
     | '/o/$org/services/$service/logs'
     | '/o/$org/services/$service/metrics'
@@ -457,6 +488,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/api-tokens'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
+    | '/o/$org/projects/$project/settings/https'
     | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/services/$service/deployments/$deployment'
     | '/o/$org/projects/$project/settings/'
@@ -482,9 +514,11 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
     | '/o/$org/projects/$project/queues'
+    | '/o/$org/projects/$project/storage'
     | '/o/$org/projects/$project/templates'
     | '/o/$org/services/$service/backups'
     | '/o/$org/services/$service/connection'
+    | '/o/$org/services/$service/data'
     | '/o/$org/services/$service/domains'
     | '/o/$org/services/$service/logs'
     | '/o/$org/services/$service/metrics'
@@ -497,6 +531,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/api-tokens'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
+    | '/o/$org/projects/$project/settings/https'
     | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/services/$service/deployments/$deployment'
     | '/o/$org/projects/$project/settings'
@@ -526,9 +561,11 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/new'
     | '/o/$org/projects/$project/queues'
     | '/o/$org/projects/$project/settings'
+    | '/o/$org/projects/$project/storage'
     | '/o/$org/projects/$project/templates'
     | '/o/$org/services/$service/backups'
     | '/o/$org/services/$service/connection'
+    | '/o/$org/services/$service/data'
     | '/o/$org/services/$service/domains'
     | '/o/$org/services/$service/logs'
     | '/o/$org/services/$service/metrics'
@@ -541,6 +578,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/api-tokens'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
+    | '/o/$org/projects/$project/settings/https'
     | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/services/$service/deployments/$deployment'
     | '/o/$org/projects/$project/settings/'
@@ -724,6 +762,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectSettingsRouteImport
       parentRoute: typeof OOrgRoute
     }
+    '/o/$org/projects/$project/storage': {
+      id: '/o/$org/projects/$project/storage'
+      path: '/projects/$project/storage'
+      fullPath: '/o/$org/projects/$project/storage'
+      preLoaderRoute: typeof OOrgProjectsProjectStorageRouteImport
+      parentRoute: typeof OOrgRoute
+    }
     '/o/$org/projects/$project/templates': {
       id: '/o/$org/projects/$project/templates'
       path: '/projects/$project/templates'
@@ -750,6 +795,13 @@ declare module '@tanstack/react-router' {
       path: '/connection'
       fullPath: '/o/$org/services/$service/connection'
       preLoaderRoute: typeof OOrgServicesServiceConnectionRouteImport
+      parentRoute: typeof OOrgServicesServiceRoute
+    }
+    '/o/$org/services/$service/data': {
+      id: '/o/$org/services/$service/data'
+      path: '/data'
+      fullPath: '/o/$org/services/$service/data'
+      preLoaderRoute: typeof OOrgServicesServiceDataRouteImport
       parentRoute: typeof OOrgServicesServiceRoute
     }
     '/o/$org/services/$service/domains': {
@@ -829,6 +881,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectSettingsConfigRouteImport
       parentRoute: typeof OOrgProjectsProjectSettingsRoute
     }
+    '/o/$org/projects/$project/settings/https': {
+      id: '/o/$org/projects/$project/settings/https'
+      path: '/https'
+      fullPath: '/o/$org/projects/$project/settings/https'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsHttpsRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
     '/o/$org/projects/$project/settings/previews': {
       id: '/o/$org/projects/$project/settings/previews'
       path: '/previews'
@@ -874,6 +933,7 @@ const OOrgSettingsRouteWithChildren = OOrgSettingsRoute._addFileChildren(
 interface OOrgServicesServiceRouteChildren {
   OOrgServicesServiceBackupsRoute: typeof OOrgServicesServiceBackupsRoute
   OOrgServicesServiceConnectionRoute: typeof OOrgServicesServiceConnectionRoute
+  OOrgServicesServiceDataRoute: typeof OOrgServicesServiceDataRoute
   OOrgServicesServiceDomainsRoute: typeof OOrgServicesServiceDomainsRoute
   OOrgServicesServiceLogsRoute: typeof OOrgServicesServiceLogsRoute
   OOrgServicesServiceMetricsRoute: typeof OOrgServicesServiceMetricsRoute
@@ -888,6 +948,7 @@ interface OOrgServicesServiceRouteChildren {
 const OOrgServicesServiceRouteChildren: OOrgServicesServiceRouteChildren = {
   OOrgServicesServiceBackupsRoute: OOrgServicesServiceBackupsRoute,
   OOrgServicesServiceConnectionRoute: OOrgServicesServiceConnectionRoute,
+  OOrgServicesServiceDataRoute: OOrgServicesServiceDataRoute,
   OOrgServicesServiceDomainsRoute: OOrgServicesServiceDomainsRoute,
   OOrgServicesServiceLogsRoute: OOrgServicesServiceLogsRoute,
   OOrgServicesServiceMetricsRoute: OOrgServicesServiceMetricsRoute,
@@ -909,6 +970,7 @@ interface OOrgProjectsProjectSettingsRouteChildren {
   OOrgProjectsProjectSettingsApiTokensRoute: typeof OOrgProjectsProjectSettingsApiTokensRoute
   OOrgProjectsProjectSettingsCapabilitiesRoute: typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   OOrgProjectsProjectSettingsConfigRoute: typeof OOrgProjectsProjectSettingsConfigRoute
+  OOrgProjectsProjectSettingsHttpsRoute: typeof OOrgProjectsProjectSettingsHttpsRoute
   OOrgProjectsProjectSettingsPreviewsRoute: typeof OOrgProjectsProjectSettingsPreviewsRoute
   OOrgProjectsProjectSettingsIndexRoute: typeof OOrgProjectsProjectSettingsIndexRoute
 }
@@ -923,6 +985,8 @@ const OOrgProjectsProjectSettingsRouteChildren: OOrgProjectsProjectSettingsRoute
       OOrgProjectsProjectSettingsCapabilitiesRoute,
     OOrgProjectsProjectSettingsConfigRoute:
       OOrgProjectsProjectSettingsConfigRoute,
+    OOrgProjectsProjectSettingsHttpsRoute:
+      OOrgProjectsProjectSettingsHttpsRoute,
     OOrgProjectsProjectSettingsPreviewsRoute:
       OOrgProjectsProjectSettingsPreviewsRoute,
     OOrgProjectsProjectSettingsIndexRoute:
@@ -950,6 +1014,7 @@ interface OOrgRouteChildren {
   OOrgProjectsProjectNewRoute: typeof OOrgProjectsProjectNewRoute
   OOrgProjectsProjectQueuesRoute: typeof OOrgProjectsProjectQueuesRoute
   OOrgProjectsProjectSettingsRoute: typeof OOrgProjectsProjectSettingsRouteWithChildren
+  OOrgProjectsProjectStorageRoute: typeof OOrgProjectsProjectStorageRoute
   OOrgProjectsProjectTemplatesRoute: typeof OOrgProjectsProjectTemplatesRoute
   OOrgProjectsProjectIndexRoute: typeof OOrgProjectsProjectIndexRoute
 }
@@ -971,6 +1036,7 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgProjectsProjectQueuesRoute: OOrgProjectsProjectQueuesRoute,
   OOrgProjectsProjectSettingsRoute:
     OOrgProjectsProjectSettingsRouteWithChildren,
+  OOrgProjectsProjectStorageRoute: OOrgProjectsProjectStorageRoute,
   OOrgProjectsProjectTemplatesRoute: OOrgProjectsProjectTemplatesRoute,
   OOrgProjectsProjectIndexRoute: OOrgProjectsProjectIndexRoute,
 }

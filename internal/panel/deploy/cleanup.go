@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -95,12 +96,14 @@ func itemOf(r core.Removal) cleanupItem {
 	return c
 }
 
-func (o *Orchestrator) persist(ctx context.Context, nodeID string, c cleanupItem) {
+func (o *Orchestrator) persist(ctx context.Context, nodeID string, c cleanupItem) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := o.store.System().PutRemoval(ctx, c.removal(nodeID)); err != nil {
 		o.log.Warn("persist a queued removal (kept in memory)", "node", nodeID, "kind", c.kindOrContainer(), "err", err)
+		return err
 	}
+	return nil
 }
 
 func (o *Orchestrator) unpersist(nodeID string, c cleanupItem) {
@@ -111,9 +114,9 @@ func (o *Orchestrator) unpersist(nodeID string, c cleanupItem) {
 	}
 }
 
-func (o *Orchestrator) queueCleanup(nodeID string, c cleanupItem) {
+func (o *Orchestrator) queueCleanup(nodeID string, c cleanupItem) error {
 	if nodeID == "" || c.kindOrContainer() == core.RemoveContainerKind && c.container == "" {
-		return
+		return nil
 	}
 	if c.at.IsZero() {
 		c.at = o.cfg.Now()
@@ -124,6 +127,7 @@ func (o *Orchestrator) queueCleanup(nodeID string, c cleanupItem) {
 		if x.key() == c.key() {
 			if c.owner != "" || c.kind != "" {
 				c.at = x.at
+				c.attempts = x.attempts
 				o.cleanup[nodeID][n] = c
 			} else {
 				c = x
@@ -136,7 +140,7 @@ func (o *Orchestrator) queueCleanup(nodeID string, c cleanupItem) {
 		o.cleanup[nodeID] = append(o.cleanup[nodeID], c)
 	}
 	o.mu.Unlock()
-	o.persist(context.Background(), nodeID, c)
+	return o.persist(context.Background(), nodeID, c)
 }
 
 // dequeueCleanup forgets a container that was just stopped.
@@ -305,7 +309,7 @@ func (o *Orchestrator) targetGone(ctx context.Context, c cleanupItem) (bool, err
 	if p, err := os.Project(ctx, env.ProjectID); err == nil && p.Deleting {
 		return true, nil
 	}
-	return env.Status == core.EnvDeleted, nil
+	return env.Status.RemovesData(), nil
 }
 
 // removeData sends a volumes or network removal. It returns the volumes removed and whether the
@@ -332,6 +336,12 @@ func (o *Orchestrator) removeData(nodeID string, c cleanupItem) ([]string, bool)
 		cmd = &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_RemoveNetwork{RemoveNetwork: &agentpb.RemoveNetwork{
 			OrgId: c.org, EnvironmentId: strings.ToLower(c.env)}}}
 	}
+	// Persist before sending. A timeout says nothing about whether the agent is still
+	// executing; retries must join that command through its stable cache key.
+	if err := o.persist(ctx, nodeID, c); err != nil {
+		return nil, false
+	}
+	cmd.RequestId = c.dataRequestID(nodeID)
 	res, err := o.agents.Send(ctx, nodeID, cmd)
 	removed := res.GetRemoveVolumes().GetRemoved()
 	if err == nil && res.GetOk() {
@@ -345,7 +355,9 @@ func (o *Orchestrator) removeData(nodeID string, c cleanupItem) ([]string, bool)
 		msg = err.Error()
 	}
 	o.log.Info("data removal not done yet; retrying later", "node", nodeID, "kind", c.kind, "service", c.svc, "environment", c.env, "reason", msg)
-	c.attempts++
+	if err == nil {
+		c.attempts++
+	} // explicit result: the remote attempt has ended
 	o.mu.Lock()
 	for n, x := range o.cleanup[nodeID] {
 		if x.key() == c.key() {
@@ -534,7 +546,7 @@ func (o *Orchestrator) removeJob(nodeID string, c cleanupItem) error {
 	c.kind = core.RemoveJobKind
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	res, err := o.agents.Send(ctx, nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Remove{Remove: &agentpb.RemoveContainer{JobRunId: c.instance}}})
+	res, err := o.agents.Send(ctx, nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Remove{Remove: &agentpb.RemoveContainer{JobRunId: c.instance, OrgId: c.org}}})
 	switch {
 	case err == nil && res.GetOk(), err == nil && noInstanceRemoval(res):
 		o.dequeueItem(nodeID, c)
@@ -545,4 +557,9 @@ func (o *Orchestrator) removeJob(nodeID string, c cleanupItem) error {
 	o.log.Warn("could not remove a job container; will retry when the node reconnects", "node", nodeID, "run", c.instance, "err", err)
 	o.queueCleanup(nodeID, c)
 	return fmt.Errorf("could not remove the container of run %s on node %s: %w", c.instance, nodeID, err)
+}
+
+func (c cleanupItem) dataRequestID(node string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", c.removal(node).ID, c.at.UnixMilli(), c.attempts)))
+	return fmt.Sprintf("cleanup-%x", sum[:16])
 }

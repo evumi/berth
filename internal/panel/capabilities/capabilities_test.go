@@ -34,10 +34,11 @@ func (fakeBox) OpenOrgSecret(_ context.Context, org, purpose, id string, c, _ []
 // fakeAgents answers ValkeyExec like a Valkey would for the commands the manager sends, and
 // records them per node.
 type fakeAgents struct {
-	mu    sync.Mutex
-	execs map[string][][]string // node -> commands
-	data  map[string]string
-	runs  []*agentpb.RunContainer
+	mu          sync.Mutex
+	execs       map[string][][]string // node -> commands
+	persistence string
+	data        map[string]string
+	runs        []*agentpb.RunContainer
 }
 
 func (f *fakeAgents) Send(_ context.Context, node string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
@@ -64,7 +65,14 @@ func (f *fakeAgents) Send(_ context.Context, node string, cmd *agentpb.PanelMess
 		rep := &agentpb.ValkeyReply{Str: []byte("OK")}
 		switch args[0] {
 		case "INFO":
-			rep = &agentpb.ValkeyReply{Str: []byte("# Memory\r\nused_memory:4242\r\nused_memory_human:4.1K\r\n")}
+			info := "# Memory\r\nused_memory:4242\r\nused_memory_human:4.1K\r\n"
+			if args[1] == "persistence" {
+				info = f.persistence
+				if info == "" {
+					info = "aof_enabled:1\r\naof_last_write_status:ok\r\n"
+				}
+			}
+			rep = &agentpb.ValkeyReply{Str: []byte(info)}
 		case "SET":
 			f.data[args[1]] = args[2]
 		case "GET":
@@ -267,6 +275,7 @@ func TestReadyAppliesEnvironmentUsers(t *testing.T) {
 	if pv.Status != store.ValkeyReady {
 		t.Fatalf("status %s", pv.Status)
 	}
+	previewUser, _ := f.st.Org("org1").ValkeyUser(ctx, f.prev.ID)
 	cmds := f.agents.commands("nodeA")
 	users := map[string][]string{}
 	for _, c := range cmds {
@@ -274,11 +283,11 @@ func TestReadyAppliesEnvironmentUsers(t *testing.T) {
 			users[c[2]] = c[3:]
 		}
 	}
-	if len(users) != 2 || users[UserName(f.prod.ID)] == nil || users[UserName(f.prev.ID)] == nil {
+	if len(users) != 2 || users[UserName(f.prod.ID)] == nil || users[previewUser.Username] == nil {
 		t.Fatalf("users %v", users)
 	}
-	prev := users[UserName(f.prev.ID)]
-	for _, want := range []string{"reset", "~e:env_pr1:*", "resetchannels", "&e:env_pr1:*", "-@dangerous", "-@admin", "-keys", "-scan", "-flushall", "-acl", "-config"} {
+	prev := users[previewUser.Username]
+	for _, want := range []string{"reset", "~" + UserPrefix(previewUser) + "*", "resetchannels", "&" + UserPrefix(previewUser) + "*", "-@dangerous", "-@admin", "-keys", "-scan", "-flushall", "-acl", "-config"} {
 		if !slices.Contains(prev, want) {
 			t.Fatalf("preview rules lack %q: %v", want, prev)
 		}
@@ -287,7 +296,7 @@ func TestReadyAppliesEnvironmentUsers(t *testing.T) {
 		if strings.HasPrefix(r, ">") {
 			t.Fatal("a clear-text password went to Valkey")
 		}
-		if strings.HasPrefix(r, "~") && r != "~e:env_pr1:*" {
+		if strings.HasPrefix(r, "~") && r != "~"+UserPrefix(previewUser)+"*" {
 			t.Fatalf("preview may reach other keys: %s", r)
 		}
 	}
@@ -297,7 +306,7 @@ func TestReadyAppliesEnvironmentUsers(t *testing.T) {
 
 	// The kv entry of the agents and the container env agree on the user and password.
 	kv, err := f.m.EnvKV(ctx, "org1", "prj1", f.prev.ID)
-	if err != nil || kv == nil || kv.GetBackend() != "100.64.0.9:31000" || kv.GetUser() != UserName(f.prev.ID) || kv.GetPrefix() != "e:env_pr1:" {
+	if err != nil || kv == nil || kv.GetBackend() != "100.64.0.9:31000" || kv.GetUser() != previewUser.Username || kv.GetPrefix() != UserPrefix(previewUser) {
 		t.Fatalf("EnvKV %+v %v", kv, err)
 	}
 	run := &agentpb.RunContainer{InstanceId: "ins_app", Env: map[string]string{"A": "1"},
@@ -316,7 +325,7 @@ func TestReadyAppliesEnvironmentUsers(t *testing.T) {
 	}
 	pw, _ := u.User.Password()
 	if u.User.Username() != kv.GetUser() || pw != kv.GetPassword() || u.Host != PlaceholderHost || u.Path != "/0" ||
-		got.GetEnv()[EnvKVPrefix] != "e:env_pr1:" || !got.GetKvGateway() || !slices.Contains(got.GetRedact(), pw) {
+		got.GetEnv()[EnvKVPrefix] != UserPrefix(previewUser) || !got.GetKvGateway() || !slices.Contains(got.GetRedact(), pw) {
 		t.Fatalf("run %+v", got)
 	}
 	if run.GetEnv()[EnvKVURL] != "" {
@@ -379,9 +388,11 @@ func TestPreviewLifecycle(t *testing.T) {
 	if _, err := os.ValkeyUser(ctx, pr2.ID); err != nil {
 		t.Fatal(err)
 	}
+	newUser, _ := os.ValkeyUser(ctx, pr2.ID)
+	oldUser, _ := os.ValkeyUser(ctx, f.prev.ID)
 	applied := false
 	for _, c := range f.agents.commands("nodeA")[n0:] {
-		applied = applied || (c[0] == "ACL" && c[1] == "SETUSER" && c[2] == UserName(pr2.ID))
+		applied = applied || (c[0] == "ACL" && c[1] == "SETUSER" && c[2] == newUser.Username)
 	}
 	if !applied {
 		t.Fatal("new preview user not applied")
@@ -401,8 +412,8 @@ func TestPreviewLifecycle(t *testing.T) {
 	f.m.Reconcile(ctx)
 	var del, unlink bool
 	for _, c := range f.agents.commands("nodeA")[n1:] {
-		del = del || (c[0] == "ACL" && c[1] == "DELUSER" && c[2] == UserName(f.prev.ID))
-		unlink = unlink || (c[0] == "EVAL" && c[len(c)-1] == "e:env_pr1:*")
+		del = del || (c[0] == "ACL" && c[1] == "DELUSER" && c[2] == oldUser.Username)
+		unlink = unlink || (c[0] == "EVAL" && c[len(c)-1] == UserPrefix(oldUser)+"*")
 	}
 	if !del || !unlink {
 		t.Fatalf("closed preview: deluser %v unlink %v", del, unlink)
@@ -539,11 +550,15 @@ func TestKVBrowser(t *testing.T) {
 	if err != nil || len(page.Items) != 1 || page.Items[0].Key != "user/1" {
 		t.Fatalf("list %+v %v", page, err)
 	}
+	prevUser, err := f.st.Org("org1").ValkeyUser(ctx, f.prev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Every key the browser touched is under its environment's prefix.
 	for _, c := range f.agents.commands("nodeA") {
 		switch c[0] {
 		case "SET", "GET", "TYPE", "STRLEN", "UNLINK":
-			if !strings.HasPrefix(c[1], "e:"+f.prod.ID+":") && !strings.HasPrefix(c[1], "e:"+f.prev.ID+":") {
+			if !strings.HasPrefix(c[1], "e:"+f.prod.ID+":") && !strings.HasPrefix(c[1], UserPrefix(prevUser)) {
 				t.Fatalf("outside a prefix: %v", c)
 			}
 		case "SCAN":

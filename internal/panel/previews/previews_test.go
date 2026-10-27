@@ -592,7 +592,7 @@ func (w *world) liveIn(f orgFix, svc *core.Service, env *core.Environment) *core
 	return d
 }
 
-func TestSleepAndWake(t *testing.T) {
+func TestIdleReclaimAndExplicitResume(t *testing.T) {
 	w := newWorld(t)
 	os := w.db.Org(w.a.org.ID)
 	w.send("pull_request", pr(w.a, "opened", 5, sha1, w.a.repo))
@@ -624,7 +624,7 @@ func TestSleepAndWake(t *testing.T) {
 	w.clk.Add(2 * time.Hour)
 	w.m.Sweep(w.ctx)
 	w.fb.Wait()
-	if e := w.previewEnv(w.a, 5); e.Status != core.EnvSleeping {
+	if e := w.previewEnv(w.a, 5); e.Status != core.EnvArchived {
 		t.Fatalf("idle preview not asleep: %+v", e)
 	}
 	if st := w.orch.stops(); len(st) != 1 {
@@ -633,7 +633,7 @@ func TestSleepAndWake(t *testing.T) {
 	if d, _ := os.Deployment(w.ctx, webLive.ID); d.Status != core.DeployLive {
 		t.Fatal("sleeping changed the deployment rows")
 	}
-	if cs := w.gh.Comments(); len(cs) != 1 || !strings.Contains(cs[0].Body, "asleep") {
+	if cs := w.gh.Comments(); len(cs) != 1 || !strings.Contains(cs[0].Body, "reclaimed") {
 		t.Fatalf("comment while asleep %+v", cs)
 	}
 
@@ -644,15 +644,14 @@ func TestSleepAndWake(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Host = ds[0].Hostname + ":443"
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "正在唤醒预览环境") || !strings.Contains(rec.Body.String(), `http-equiv="refresh"`) {
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "预览环境已回收") || strings.Contains(rec.Body.String(), `http-equiv="refresh"`) {
 		t.Fatalf("wake page %d %s", rec.Code, rec.Body.String())
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for w.previewEnv(w.a, 5).Status != core.EnvActive {
-		if time.Now().After(deadline) {
-			t.Fatal("not woken")
-		}
-		time.Sleep(10 * time.Millisecond)
+	if got := w.previewEnv(w.a, 5); got.Status != core.EnvArchived {
+		t.Fatal("GET allocated a preview")
+	}
+	if _, err := w.m.Wake(w.ctx, w.a.org.ID, env.ID); err != nil {
+		t.Fatal(err)
 	}
 	// Each service: the first (cancelled) deployment, the live one, and now the wake.
 	waitFor(t, func() bool {

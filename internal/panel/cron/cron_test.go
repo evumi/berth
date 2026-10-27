@@ -526,7 +526,7 @@ func TestOnHelloRemovesUnknownJobContainers(t *testing.T) {
 	must(t, err)
 	w.m.Dispatch(ctx)
 	<-w.agents.started
-	w.m.OnHello(ctx, "nod_1", &agentpb.Hello{Jobs: []*agentpb.RunningJob{{RunId: run.ID}, {RunId: "run_stale"}}})
+	w.m.OnHello(ctx, "nod_1", &agentpb.Hello{Jobs: []*agentpb.RunningJob{{RunId: run.ID}, {RunId: "run_stale", OrgId: w.org}}})
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		w.orch.mu.Lock()
@@ -548,7 +548,7 @@ func TestOnHelloRemovesUnknownJobContainers(t *testing.T) {
 	w.wait(t, j.ID, store.RunCancelled)
 }
 
-func TestRecoverFailsRunsOfAPreviousPanel(t *testing.T) {
+func TestRecoverLegacyRunReportsUnknownWithoutReplaying(t *testing.T) {
 	w := newWorld(t)
 	ctx := context.Background()
 	j := w.job(t, "x", "0 3 * * *", cmdTarget)
@@ -557,7 +557,7 @@ func TestRecoverFailsRunsOfAPreviousPanel(t *testing.T) {
 	w.m.Recover(ctx)
 	got, err := w.os.CronRun(ctx, r.ID)
 	must(t, err)
-	if got.Status != store.RunFailed || !strings.Contains(got.Error, "panel restarted") || len(w.orch.queued) != 1 || w.orch.queued[0] != "nod_1/"+r.ID {
+	if got.Status != store.RunResultUnknown || !strings.Contains(got.Error, "will not be sent again") || len(w.orch.queued) != 0 {
 		t.Fatalf("recover: %+v %v", got, w.orch.queued)
 	}
 }

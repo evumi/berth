@@ -16,6 +16,7 @@ import (
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/configdoc"
+	"github.com/evumi/berth/internal/queues"
 )
 
 // The project KV (ARCHITECTURE "Project capabilities and Valkey"): a TCP proxy on every
@@ -55,7 +56,7 @@ func validateKV(e *agentpb.EnvConfig) error {
 	if k == nil {
 		return nil
 	}
-	if k.GetPrefix() != "e:"+e.GetEnvId()+":" {
+	if !queues.ValidPrefix(e.GetEnvId(), k.GetPrefix()) {
 		return fmt.Errorf("config: environment %s: kv prefix must be e:<env id>:", e.GetEnvId())
 	}
 	if b := k.GetBackend(); b != "" {

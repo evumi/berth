@@ -51,8 +51,8 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 }
 
-// Recover fails the runs a previous panel process was running (it cannot reattach to them) and
-// queues the removal of their containers; queued runs stay queued.
+// Recover resumes observation of executions that an earlier panel stopped waiting for.
+// An uncertain outcome never authorizes another dispatch of the same run.
 func (m *Manager) Recover(ctx context.Context) {
 	m.init()
 	runs, err := m.Store.System().UnfinishedCronRuns(ctx)
@@ -61,17 +61,30 @@ func (m *Manager) Recover(ctx context.Context) {
 		return
 	}
 	for _, r := range runs {
-		if r.Status != store.RunRunning || m.Active(r.ID) {
+		if r.Status == store.RunQueued {
 			continue
 		}
-		r.Status, r.FinishedAt, r.Error = store.RunFailed, m.now(), "the panel restarted while this run was in progress"
-		if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning); err != nil {
+		m.mu.Lock()
+		if _, active := m.active[r.ID]; active {
+			m.mu.Unlock()
+			continue
+		}
+		if r.ExecutionKind != "command" || r.NodeID == "" {
+			m.mu.Unlock()
+			r.Status, r.FinishedAt, r.Error = store.RunResultUnknown, m.now(), "the panel lost the response; this run will not be sent again"
+			if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning, store.RunRecovering); err != nil && !errors.Is(err, core.ErrNotFound) {
+				m.log().Warn("cron recovery", "run", r.ID, "err", err)
+			}
+			continue
+		}
+		r.Status, r.Error = store.RunRecovering, "waiting for the original node to report the execution result"
+		if err := m.Store.Org(r.OrgID).UpdateCronRun(ctx, &r, store.RunRunning, store.RunRecovering); err != nil {
+			m.mu.Unlock()
 			m.log().Warn("cron recovery", "run", r.ID, "err", err)
 			continue
 		}
-		if r.NodeID != "" && m.Orch != nil {
-			m.Orch.QueueJobRemoval(r.NodeID, r.OrgID, r.ID)
-		}
+		m.startLocked(ctx, r)
+		m.mu.Unlock()
 	}
 }
 
@@ -140,7 +153,7 @@ func (st *projectState) hasLive(ctx context.Context, svcID, envID string) bool {
 func (st *projectState) envsOf(j *store.CronJob) []core.Environment {
 	var out []core.Environment
 	for _, e := range st.envs {
-		if e.Status == core.EnvDeleted {
+		if e.Status.RemovesData() {
 			continue
 		}
 		if j.EnvironmentID != "" && e.ID != j.EnvironmentID {
@@ -168,7 +181,7 @@ func (st *projectState) paused(ctx context.Context, j *store.CronJob, env *core.
 		return PausedStateful
 	case j.Kind == "http" && svc.Port <= 0:
 		return PausedNoPort
-	case env.Status == core.EnvSleeping || env.Status == core.EnvPending:
+	case env.Status != core.EnvActive:
 		return PausedNoDeploy
 	case !st.hasLive(ctx, j.ServiceID, env.ID):
 		return PausedNoDeploy
@@ -267,6 +280,7 @@ func (m *Manager) Dispatch(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	m.Recover(ctx)
 	runs, err := m.Store.System().UnfinishedCronRuns(ctx)
 	if err != nil {
 		m.log().Warn("cron dispatch", "err", err)
@@ -294,8 +308,8 @@ func (m *Manager) Dispatch(ctx context.Context) {
 }
 
 func (m *Manager) startLocked(ctx context.Context, r store.CronRun) {
-	rctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	a := &activeRun{org: r.OrgID, project: r.ProjectID, service: r.ServiceID, env: r.EnvironmentID, job: r.JobID,
+	rctx, cancel := context.WithCancel(ctx)
+	a := &activeRun{id: r.ID, kind: r.ExecutionKind, node: r.NodeID, org: r.OrgID, project: r.ProjectID, service: r.ServiceID, env: r.EnvironmentID, job: r.JobID,
 		cancel: cancel, cancelReq: make(chan struct{}), done: make(chan struct{})}
 	m.active[r.ID] = a
 	m.wg.Add(1)

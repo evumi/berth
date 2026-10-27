@@ -2,6 +2,7 @@ package routing
 
 import (
 	"encoding/json"
+	"gopkg.in/yaml.v3"
 	"strings"
 	"testing"
 
@@ -59,7 +60,7 @@ func TestRenderEdgeGolden(t *testing.T) {
 	if strings.Contains(string(r.YAML), "10.0.0.1:32001") {
 		t.Fatal("edge-only backends leaked into the Traefik document")
 	}
-	want := "berth-edge,svc-svc_api-env_prod"
+	want := configMarkerPrefix + r.Hash + ",berth-edge,svc-svc_api-env_prod"
 	if got := strings.Join(r.ExpectServices, ","); got != want {
 		t.Fatalf("expect services = %s, want %s", got, want)
 	}
@@ -108,5 +109,56 @@ func TestRenderEdgeVariants(t *testing.T) {
 	}
 	if r3.Edge != nil || strings.Contains(string(r3.YAML), EdgeService) {
 		t.Fatal("edge rendered without an edge input")
+	}
+}
+
+func TestPublicBucketDomainAlwaysUsesReadProxy(t *testing.T) {
+	in := edgeInput()
+	in.Domains = append(in.Domains, core.Domain{ID: "dom_bucket", OrgID: "org1", ServiceID: "svc_api", EnvironmentID: "env_prod", Hostname: "assets.example.com", StorageBucket: "uploads"})
+	for _, noEdge := range []bool{false, true} {
+		out, err := Render(in, Options{NoEdge: noEdge, PanelBackend: "http://100.64.0.1:7000"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed struct {
+			HTTP struct {
+				Routers map[string]struct {
+					Service string `yaml:"service"`
+				} `yaml:"routers"`
+			} `yaml:"http"`
+		}
+		if err := yaml.Unmarshal(out.YAML, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if got := parsed.HTTP.Routers[DomainRouterPrefix+"dom_bucket"].Service; got != panelService {
+			t.Fatalf("bucket bypasses safe proxy, noEdge=%v: %s", noEdge, got)
+		}
+	}
+}
+
+func TestStorageEndpointCanAttachPrivateServiceWithoutExposingAppDomains(t *testing.T) {
+	in := Input{Services: map[string]core.Service{"storage": {ID: "storage", Public: false, Port: 9000}}, Instances: []core.Instance{inst("i", "storage", "env", "dep", "127.0.0.1:32000", 100)}, Domains: []core.Domain{
+		{ID: "s3", ServiceID: "storage", EnvironmentID: "env", Hostname: "s3.example.com", StorageEndpoint: true},
+		{ID: "app", ServiceID: "storage", EnvironmentID: "env", Hostname: "private.example.com"},
+	}}
+	out, err := Render(in, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		HTTP struct {
+			Routers map[string]struct {
+				Service string `yaml:"service"`
+			} `yaml:"routers"`
+		} `yaml:"http"`
+	}
+	if err := yaml.Unmarshal(out.YAML, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := parsed.HTTP.Routers[DomainRouterPrefix+"s3"]; !ok {
+		t.Fatal("dedicated storage endpoint missing")
+	}
+	if _, ok := parsed.HTTP.Routers[DomainRouterPrefix+"app"]; ok {
+		t.Fatal("private application hostname became public")
 	}
 }

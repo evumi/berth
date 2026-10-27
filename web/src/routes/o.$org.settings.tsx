@@ -3,6 +3,7 @@ import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
 import { PageHeader } from '@/components/common'
 import { useMe } from '@/components/shell'
+import { currentPlatformSection, PlatformSectionNav } from '@/components/platform-settings-nav'
 
 export const Route = createFileRoute('/o/$org/settings')({
   component: SettingsLayout,
@@ -22,6 +23,7 @@ function SettingsLayout() {
   const { org } = Route.useParams()
   const admin = useMe().platform_admin
   const path = useRouterState({ select: (s) => s.location.pathname })
+  const section = useRouterState({ select: (s) => currentPlatformSection(s.location.search) })
   const isActive = (tab: (typeof TABS)[number]) => {
     const href = tab.to.replace('$org', org)
     return 'exact' in tab ? path === href || path === href + '/' : path.startsWith(href)
@@ -37,20 +39,24 @@ function SettingsLayout() {
           {TABS.filter((tab) => admin || !('admin' in tab)).map((tab) => {
             const active = isActive(tab)
             return (
-              <Link
-                key={tab.key}
-                to={tab.to}
-                params={{ org }}
-                // The router's own active state includes child routes; match ours (exact for General).
-                activeOptions={{ exact: 'exact' in tab }}
-                aria-current={active ? 'page' : undefined}
-                className={cn(
-                  'flex h-9 shrink-0 items-center whitespace-nowrap rounded-full px-3 text-base font-medium text-subtitle transition-colors hover:bg-fill-weak hover:text-title max-lg:border max-lg:border-border-light',
-                  active && 'bg-fill text-title hover:bg-fill max-lg:border-transparent',
+              <div key={tab.key} className="contents">
+                <Link
+                  to={tab.to}
+                  params={{ org }}
+                  // The router's own active state includes child routes; match ours (exact for General).
+                  activeOptions={{ exact: 'exact' in tab }}
+                  aria-current={active && tab.key !== 'platform' ? 'page' : undefined}
+                  className={cn(
+                    'flex h-9 shrink-0 items-center whitespace-nowrap rounded-full px-3 text-base font-medium text-subtitle transition-colors hover:bg-fill-weak hover:text-title max-lg:border max-lg:border-border-light',
+                    active && (tab.key === 'platform' ? 'text-title max-lg:bg-fill max-lg:border-transparent' : 'bg-fill text-title hover:bg-fill max-lg:border-transparent'),
+                  )}
+                >
+                  {t.orgSettings.tabs[tab.key]}
+                </Link>
+                {tab.key === 'platform' && active && (
+                  <PlatformSectionNav org={org} current={section} className="hidden lg:mt-1 lg:flex lg:flex-col lg:gap-0.5 lg:border-l lg:border-border-light lg:pl-3" />
                 )}
-              >
-                {t.orgSettings.tabs[tab.key]}
-              </Link>
+              </div>
             )
           })}
         </nav>

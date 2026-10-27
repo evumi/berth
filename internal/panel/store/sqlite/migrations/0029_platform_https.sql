@@ -1,0 +1,6 @@
+CREATE TABLE platform_https (
+ id INTEGER PRIMARY KEY CHECK (id = 1),
+ version INTEGER NOT NULL,
+ data TEXT NOT NULL
+);
+ALTER TABLE certificates ADD COLUMN dns_managed INTEGER NOT NULL DEFAULT 0;

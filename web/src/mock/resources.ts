@@ -1,5 +1,6 @@
 // Resource scenarios for local UI acceptance; this module never ships in production.
 import type { BerthNode, NodeResourceList, NodeResources, Org, OrgQuota, ResourceAmounts } from '@/lib/types'
+import { cpuRequest } from '@/lib/resources'
 import * as F from './fixtures'
 
 export function seedCapacityScenario(scenario: string) {
@@ -28,10 +29,11 @@ export function mockNodeResources(): NodeResourceList {
     const allocatable = { cpu_milli: known ? n.cpu_milli - reserved.cpu_milli! : null, memory_mb: known ? n.memory_mb - reserved.memory_mb! : null }
     const allocated = F.instances.filter((i) => i.node_id === n.id && ['starting', 'healthy', 'draining'].includes(i.state)).reduce((sum, i) => {
       const svc = F.services.find((s) => s.id === i.service_id)
-      if (svc) { sum.cpu_milli += svc.resources.cpu_milli; sum.memory_mb += svc.resources.memory_mb }
+      if (svc) { sum.cpu_milli += cpuRequest(svc.resources); sum.memory_mb += svc.resources.memory_mb }
       return sum
     }, zero())
-    return { id: n.id, name: n.name, status: n.status, ingress: n.ingress, worker: n.worker, schedulable,
+    const cpuLimit = F.instances.filter((i) => i.node_id === n.id && ['starting', 'healthy', 'draining'].includes(i.state)).reduce((total, i) => total + (F.services.find((s) => s.id === i.service_id)?.resources.cpu_milli || 0), 0)
+    return { cpu_limit_milli: cpuLimit, id: n.id, name: n.name, status: n.status, ingress: n.ingress, worker: n.worker, schedulable,
       reason: n.status !== 'online' ? n.status : !n.worker ? 'not_worker' : !known ? 'unknown_capacity' : n.id === 'node_excluded' ? 'excluded' : '',
       hardware, reserved, allocatable, allocated,
       available: schedulable ? { cpu_milli: Math.max(0, allocatable.cpu_milli! - allocated.cpu_milli), memory_mb: Math.max(0, allocatable.memory_mb! - allocated.memory_mb) } : known ? zero() : { cpu_milli: null, memory_mb: null },
@@ -39,11 +41,12 @@ export function mockNodeResources(): NodeResourceList {
       capacity_reported_at: n.capacity_reported_at ?? null,
     }
   })
-  const summary: NodeResourceList['summary'] = { hardware: zero(), reserved: zero(), allocatable: zero(), allocated: zero(), available: zero(), eligible_nodes: 0, unknown_nodes: 0, reserve_percent: 10 }
+  const summary: NodeResourceList['summary'] = { cpu_limit_milli: 0, hardware: zero(), reserved: zero(), allocatable: zero(), allocated: zero(), available: zero(), eligible_nodes: 0, unknown_nodes: 0, reserve_percent: 10 }
   for (const n of items) {
     if (n.hardware.cpu_milli == null || n.hardware.memory_mb == null) summary.unknown_nodes++
     if (!n.schedulable) continue
     summary.eligible_nodes++
+    summary.cpu_limit_milli! += n.cpu_limit_milli || 0
     for (const group of ['hardware', 'reserved', 'allocatable', 'allocated', 'available'] as const) {
       summary[group].cpu_milli! += n[group].cpu_milli ?? 0
       summary[group].memory_mb! += n[group].memory_mb ?? 0
@@ -54,12 +57,12 @@ export function mockNodeResources(): NodeResourceList {
 
 export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
   const snapshot = mockNodeResources()
-  const { allocated: _allocated, available: _available, ...capacity } = snapshot.summary
+  const { allocated: _allocated, available: _available, cpu_limit_milli: _limits, ...capacity } = snapshot.summary
   const defaults = { max_services: 50, max_previews: 10, max_cpu_milli: capacity.allocatable.cpu_milli, max_memory_mb: capacity.allocatable.memory_mb }
   if (scenario === 'custom') { defaults.max_memory_mb = 6144; defaults.max_cpu_milli = 2750 }
   const services = F.services.filter((s) => s.org_id === org.id)
-  const usage = services.reduce((u, s) => ({ ...u, services: u.services + 1, cpu_milli: u.cpu_milli + Math.max(1, s.replicas) * s.resources.cpu_milli, memory_mb: u.memory_mb + Math.max(1, s.replicas) * s.resources.memory_mb }), { services: 0, cpu_milli: 0, memory_mb: 0, previews: F.environments.filter((e) => e.org_id === org.id && e.kind === 'preview' && e.status !== 'deleted').length })
-  return { defaults, usage, capacity: { ...capacity, at: snapshot.at }, limits: {
+  const usage = services.reduce((u, s) => ({ ...u, services: u.services + 1, cpu_request_milli: u.cpu_request_milli + Math.max(1, s.replicas) * cpuRequest(s.resources), cpu_milli: u.cpu_milli + Math.max(1, s.replicas) * s.resources.cpu_milli, memory_mb: u.memory_mb + Math.max(1, s.replicas) * s.resources.memory_mb }), { services: 0, cpu_request_milli: 0, cpu_milli: 0, memory_mb: 0, previews: F.environments.filter((e) => e.org_id === org.id && e.kind === 'preview' && e.status !== 'deleted').length })
+  return { cpu_accounting: org.max_cpu_milli > 0 || scenario === 'custom' ? 'limits' : 'requests', defaults, usage, capacity: { ...capacity, at: snapshot.at }, limits: {
     max_services: org.max_services || defaults.max_services, max_previews: org.max_previews || defaults.max_previews,
     max_cpu_milli: org.max_cpu_milli || defaults.max_cpu_milli, max_memory_mb: org.max_memory_mb || defaults.max_memory_mb,
   } }

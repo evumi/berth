@@ -309,7 +309,9 @@ func TestCrashMidDeleteIsFinishedAtStartup(t *testing.T) {
 	e.start()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, err := e.st.Org(e.org).Service(ctx, "svc_c"); errors.Is(err, core.ErrNotFound) {
+		// Startup recovery deletes the service row before finishing its durable
+		// volume queue. Observe both stages before asserting the agent commands.
+		if _, err := e.st.Org(e.org).Service(ctx, "svc_c"); errors.Is(err, core.ErrNotFound) && len(e.o.PendingCleanup("node1")) == 0 && len(e.removals()) == 0 {
 			break
 		}
 		if time.Now().After(deadline) {

@@ -95,6 +95,7 @@ message RunningJob {
   string run_id = 1;
   string container_id = 2;
   string state = 3;        // docker state
+  string org_id = 4;       // owner of a recoverable job, for scoped reconciliation
 }
 
 message ConfigStatus {
@@ -169,6 +170,8 @@ message CommandResult {
     ValkeyResult valkey = 18;
     InvokeHTTPResult invoke_http = 19;
     RunJobResult run_job = 20;
+    DatabaseBrowseResult database_browse = 21;
+    JobStatus job_status = 22;
   }
 }
 
@@ -301,6 +304,9 @@ message PanelMessage {
     // Answered at once (like StopStream, never cached); the RunJob it names then ends with
     // cancelled=true.
     CancelJob cancel_job = 36;
+    DatabaseBrowse database_browse = 37;
+    // Fresh observation of a recoverable job; never replay a cached response.
+    InspectJob inspect_job = 38;
   }
 }
 
@@ -333,14 +339,19 @@ message InvokeHTTPResult {
 // not an instance: not routed, not reconciled as one), streams its stdout/stderr as
 // LogChunk{kind: JOB, stream_id: request_id} (redacted like StreamLogs plus container.redact,
 // capped), ending with eof before the result, kills it after timeout_seconds (SIGTERM, then
-// SIGKILL after stop_grace_seconds) and removes it once it exited. ok=false only when the
-// container could not run (bad request, image, start); an exit code is a result.
+// SIGKILL after stop_grace_seconds). Legacy jobs are removed on exit; recoverable jobs retain
+// the container and result until scoped RemoveContainer acknowledgement. InspectJob recovers
+// their status without executing the command again. ok=false is not evidence of no side
+// effects: callers reconcile recoverable runs before deciding the result; an exit code is a result.
 message RunJob {
   string job_id = 1;            // what it runs for (cron job id, "predeploy"), for labels only
   string run_id = 2;            // lowercase [a-z0-9_]
   RunContainer container = 3;
   int32 timeout_seconds = 4;    // 1 .. 86400
   int32 stop_grace_seconds = 5; // 0: 10 s
+  // Keep the container and a non-secret execution journal until RemoveContainer{job_run_id}.
+  // A lost panel connection must not stop or restart this run.
+  bool recoverable = 6;
 }
 
 message RunJobResult {
@@ -353,7 +364,20 @@ message RunJobResult {
   int64 lines_omitted = 7;      // output lines over the cap that were not sent
 }
 
-message CancelJob { string run_id = 1; }
+message CancelJob {
+  string run_id = 1;
+  string org_id = 2; // required for recoverable jobs
+}
+
+message InspectJob {
+  string run_id = 1;
+  string org_id = 2;
+}
+
+message JobStatus {
+  string state = 1; // unknown | running | completed; unknown never authorizes another start
+  RunJobResult result = 2; // present only for completed jobs
+}
 
 // UpdateAgent replaces the agent binary (ARCHITECTURE §19). The agent downloads url (the
 // panel's /downloads/berth-agent-linux-<arch>), refuses it unless its SHA-256 equals sha256
@@ -430,6 +454,9 @@ message RunContainer {
   // Valkey; an agent that runs the KV proxy on this network's gateway replaces the placeholder
   // host with <gateway>:<kv port>. Older agents leave it (the app cannot connect).
   bool kv_gateway = 18;
+  // Scheduling reservation / relative CPU weight; cpu_milli remains the hard cap.
+  // Older agents ignore this field and keep enforcing the hard cap.
+  int32 cpu_request_milli = 19;
 }
 
 message ExternalPort {
@@ -472,6 +499,7 @@ message RemoveContainer {
   // (label berth.job=<run>), stopping it first, and refuses a later RunJob of the run. Older
   // agents answer "container_id is required" and the panel keeps the removal queued.
   string job_run_id = 3;
+  string org_id = 4; // required when removing a recoverable job
 }
 
 // RemoveVolumes removes the named volumes of a deleted service (environment_id empty) or of one
@@ -766,3 +794,19 @@ message ConfigTokenHash {
   bytes sha256 = 1;                    // SHA-256 of the token string
   int64 expires_unix = 2;              // 0: no expiry (the current token); else a rotated one
 }
+
+// Fixed read-only browsing operations; no SQL, shell, address or file path from clients.
+message DatabaseBrowse {
+ string container_id = 1;
+ string instance_id = 2;
+ string org_id = 3;
+ string service_id = 4;
+ string environment_id = 5;
+ string kind = 6;
+ string collection = 7;
+ string schema = 8;
+ int32 offset = 9;
+ string cursor = 10;
+ string token = 11; // short-lived libSQL read credential, only over mTLS
+}
+message DatabaseBrowseResult { bytes json = 1; }

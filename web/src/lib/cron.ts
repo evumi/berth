@@ -225,9 +225,9 @@ export const SCHEDULE_PRESETS = [
 ] as const
 export type SchedulePresetId = (typeof SCHEDULE_PRESETS)[number]['id']
 
-export const runActive = (s: CronRunStatus | undefined) => s === 'queued' || s === 'running'
+export const runActive = (s: CronRunStatus | undefined) => s === 'queued' || s === 'running' || s === 'recovering'
 export const runTone = (s: CronRunStatus): 'ok' | 'danger' | 'warn' | 'progress' | 'neutral' | 'outline' =>
-  s === 'succeeded' ? 'ok' : s === 'failed' || s === 'timed_out' ? 'danger' : s === 'running' ? 'progress' : s === 'queued' ? 'neutral' : s === 'cancelled' ? 'warn' : 'outline'
+  s === 'succeeded' ? 'ok' : s === 'failed' || s === 'timed_out' ? 'danger' : s === 'running' || s === 'recovering' ? 'progress' : s === 'queued' ? 'neutral' : s === 'cancelled' || s === 'result_unknown' ? 'warn' : 'outline'
 
 /** A run's duration in ms: the API's, else measured from its times (running: until now). */
 export function runDuration(r: CronRun, now = Date.now()): number | undefined {

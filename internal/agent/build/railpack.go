@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,14 +17,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/railwayapp/railpack/core"
-	"github.com/railwayapp/railpack/core/app"
 	"github.com/railwayapp/railpack/core/logger"
 	"github.com/railwayapp/railpack/core/mise"
 
@@ -68,7 +65,7 @@ func railpackCacheKey(orgID, projectID string) string {
 	return orgID + "-" + projectID
 }
 
-// planRailpack generates the build plan in-process and writes it to planDir. env holds every
+// planRailpack generates the build plan in a cancellable worker and writes it to planDir. env holds every
 // variable the build may see (build_env and build_secrets); Railpack records their names (not
 // values) in the plan as secrets, and the frontend mounts them from the session.
 func planRailpack(ctx context.Context, appDir, planDir string, env map[string]string, out *lineWriter) error {
@@ -78,67 +75,58 @@ func planRailpack(ctx context.Context, appDir, planDir string, env map[string]st
 	if err := checkRailpackSource(appDir); err != nil {
 		return err
 	}
-	if err := ensureMise(ctx); err != nil {
+	if err := checkRailpackPlanningSafety(appDir, env); err != nil {
+		return err
+	}
+	if err := checkPlannerMiseCache(mise.InstallDir); err != nil {
+		return err
+	}
+	if err := runStage(ctx, out, "railpack: preparing mise "+pinnedMiseVersion, func() error {
+		return ensureMise(ctx, out)
+	}); err != nil {
 		return fmt.Errorf("railpack: %w", err)
 	}
-	a, err := app.NewApp(appDir)
-	if err != nil {
-		return fmt.Errorf("railpack: %s", summarize(err.Error()))
-	}
-	vars := make(map[string]string, len(env))
-	for k, v := range env {
-		vars[k] = v
-	}
-	environment := app.NewEnvironment(&vars)
-
-	type result struct {
-		res *core.BuildResult
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		res, err := core.GenerateBuildPlan(a, environment, &core.GenerateBuildPlanOptions{
-			RailpackVersion:          RailpackVersion,
-			ErrorMissingStartCommand: true,
-		})
-		done <- result{res, err}
-	}()
-	var r result
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case r = <-done:
-	}
-	if r.res != nil {
-		for i, m := range r.res.Logs {
-			if i == maxRailpackLogs {
-				out.Line(fmt.Sprintf("railpack: (%d more messages)", len(r.res.Logs)-i))
-				break
-			}
-			level := ""
-			if m.Level != logger.Info {
-				level = " " + string(m.Level)
-			}
-			out.Line(fmt.Sprintf("railpack%s: %s", level, summarize(m.Msg)))
+	return runStageEvery(ctx, out, "generating build plan (detecting the app and resolving tool versions)", 10*time.Second, func() error {
+		type result struct {
+			res *core.BuildResult
+			err error
 		}
-		if len(r.res.DetectedProviders) > 0 && r.res.DetectedProviders[0] != "" {
-			out.Line("railpack: detected " + strings.Join(r.res.DetectedProviders, ", "))
+		res, err := generatePlan(ctx, appDir, env)
+		r := result{res: res, err: err}
+		if r.res != nil {
+			for i, m := range r.res.Logs {
+				if i == maxRailpackLogs {
+					out.Line(fmt.Sprintf("railpack: (%d more messages)", len(r.res.Logs)-i))
+					break
+				}
+				level := ""
+				if m.Level != logger.Info {
+					level = " " + string(m.Level)
+				}
+				out.Line(fmt.Sprintf("railpack%s: %s", level, summarize(m.Msg)))
+			}
+			if len(r.res.DetectedProviders) > 0 && r.res.DetectedProviders[0] != "" {
+				out.Line("railpack: detected " + strings.Join(r.res.DetectedProviders, ", "))
+			}
 		}
-	}
-	if r.err != nil {
-		return fmt.Errorf("railpack: plan (transient, retry): %s", summarize(r.err.Error()))
-	}
-	if r.res == nil || !r.res.Success || r.res.Plan == nil {
-		return errors.New("railpack: could not plan the app (see build log)")
-	}
-	b, err := json.Marshal(r.res.Plan)
-	if err != nil {
-		return fmt.Errorf("railpack: marshal plan: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(planDir, railpackPlanFile), b, 0o600); err != nil {
-		return fmt.Errorf("railpack: write plan: %w", err)
-	}
-	return nil
+		if r.err != nil {
+			if ctx.Err() != nil || errors.Is(r.err, context.DeadlineExceeded) || errors.Is(r.err, context.Canceled) {
+				return r.err
+			}
+			return fmt.Errorf("railpack: plan (transient, retry): %s", summarize(r.err.Error()))
+		}
+		if r.res == nil || !r.res.Success || r.res.Plan == nil {
+			return errors.New("railpack: could not plan the app (see build log)")
+		}
+		b, err := json.Marshal(r.res.Plan)
+		if err != nil {
+			return fmt.Errorf("railpack: marshal plan: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(planDir, railpackPlanFile), b, 0o600); err != nil {
+			return fmt.Errorf("railpack: write plan: %w", err)
+		}
+		return nil
+	})
 }
 
 // Railpack and mise messages can quote the files they read (and mise output); only a bounded
@@ -385,11 +373,30 @@ var pinnedMise = map[string]miseArtifact{
 	},
 }
 
-var miseMu sync.Mutex
+var miseGate = make(chan struct{}, 1)
 
-func ensureMise(ctx context.Context) error {
-	miseMu.Lock()
-	defer miseMu.Unlock()
+func ensureMise(ctx context.Context, out *lineWriter) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	select {
+	case miseGate <- struct{}{}:
+	default:
+		started := time.Now()
+		out.Line("waiting for another build to finish preparing mise")
+		stop := waitNotice(ctx, out, "waiting for another build to finish preparing mise", 15*time.Second)
+		select {
+		case miseGate <- struct{}{}:
+			stop()
+			out.Line(fmt.Sprintf("mise: preparation lock acquired after %s", elapsed(time.Since(started))))
+		case <-ctx.Done():
+			stop()
+			return fmt.Errorf("waiting for mise installation: %w", context.Cause(ctx))
+		}
+	}
+	defer func() { <-miseGate }()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("waiting for mise installation: %w", context.Cause(ctx))
+	}
 
 	if v := strings.TrimSpace(mise.Version); v != pinnedMiseVersion {
 		return fmt.Errorf("mise version %q from railpack is not pinned here (want %q)", v, pinnedMiseVersion)
@@ -397,6 +404,13 @@ func ensureMise(ctx context.Context) error {
 	art, ok := pinnedMise[runtime.GOARCH]
 	if !ok || runtime.GOOS != "linux" {
 		return fmt.Errorf("no pinned mise build for %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	// Only the node operator's environment can choose a public release mirror.
+	mirror := os.Getenv(githubReleaseMirrorEnv)
+	asset, downloadURL, err := miseReleaseURL(runtime.GOARCH, mirror)
+	if err != nil {
+		out.Line("mise: " + err.Error())
+		return err
 	}
 	dir := mise.InstallDir
 	if err := ensurePrivateDir(filepath.Dir(dir)); err != nil {
@@ -417,42 +431,15 @@ func ensureMise(ctx context.Context) error {
 		if sum != art.binarySHA256 {
 			return fmt.Errorf("%s does not match the pinned mise checksum; remove it", bin)
 		}
+		out.Line("mise: using the verified cached binary")
 		return nil
 	}
 
-	asset := fmt.Sprintf("mise-v%s-linux-%s-musl.tar.gz", pinnedMiseVersion, map[string]string{"amd64": "x64", "arm64": "arm64"}[runtime.GOARCH])
-	url := fmt.Sprintf("https://github.com/jdx/mise/releases/download/v%s/%s", pinnedMiseVersion, asset)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
+	out.Line("mise: downloading and verifying " + asset)
+	if strings.TrimSpace(mirror) != "" {
+		out.Line("mise: using the public release mirror configured by " + githubReleaseMirrorEnv)
 	}
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("download mise: %w", err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("download mise: %s", res.Status)
-	}
-	tmpArchive, err := os.CreateTemp(dir, ".mise-archive-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmpArchive.Name())
-	defer tmpArchive.Close()
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmpArchive, h), io.LimitReader(res.Body, 512<<20)); err != nil {
-		return fmt.Errorf("download mise: %w", err)
-	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != art.archiveSHA256 {
-		return fmt.Errorf("download mise: checksum mismatch")
-	}
-	if _, err := tmpArchive.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	return extractMise(tmpArchive, dir, bin, art.binarySHA256)
+	return downloadMiseRelease(ctx, out, releaseHTTPClient(nil), downloadURL, dir, bin, art)
 }
 
 func extractMise(archive io.Reader, dir, bin, wantSHA string) error {

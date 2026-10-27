@@ -14,6 +14,7 @@ export const Route = createFileRoute('/o/$org/projects/$project/settings')({
 
 const SECTIONS = [
   { to: '/o/$org/projects/$project/settings', key: 'general', exact: true },
+  { to: '/o/$org/projects/$project/settings/https', key: 'https' },
   { to: '/o/$org/projects/$project/settings/previews', key: 'previews' },
   { to: '/o/$org/projects/$project/settings/config', key: 'config' },
   { to: '/o/$org/projects/$project/settings/capabilities', key: 'capabilities' },

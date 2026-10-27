@@ -1,0 +1,153 @@
+package scheduler
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// cpuHold bridges node selection and persisted starting instances. All organizations share
+// this ledger. Recreate credits cannot make old containers disappear from accounting: the
+// additional reservation is max(new request - still-live replaced requests, 0).
+type cpuHold struct {
+	pending map[string]int
+	credits map[string]bool
+	request int
+}
+
+func (s *Scheduler) SetReservationStore(st store.Store) { s.reservationStore = st }
+
+// ReservePlace reserves CPU before any pull/start. consume(node, persist) makes its starting
+// row durable and releases the hold under one ledger lock; consume("", nil) releases unused
+// holds on cancellation/failure. together places every replica on one CPU-capable node.
+// replace contains instances that a recreate will stop before starting new containers.
+func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources core.Resources, only, replace []string, together bool) ([]core.Node, func(string, func() error) (bool, error), error) {
+	s.reservationMu.Lock()
+	defer s.reservationMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if s.reservationStore == nil {
+		if together && replicas > 1 {
+			first, err := s.Place(ctx, 1, resources.MemoryMB, only)
+			if err != nil {
+				return nil, nil, err
+			}
+			only = []string{first[0].ID}
+		}
+		nodes, err := s.Place(ctx, replicas, resources.MemoryMB, only)
+		return nodes, func(string, func() error) (bool, error) { return false, nil }, err
+	}
+	ws, err := s.Workers(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	insts, err := s.reservationStore.System().AllLiveInstances(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read CPU reservations: %w", err)
+	}
+	type allocation struct {
+		node string
+		cpu  int
+	}
+	active := map[string]allocation{}
+	used := map[string]int{}
+	for _, inst := range insts {
+		r := inst.Resources
+		if r == nil {
+			svc, err := s.reservationStore.Org(inst.OrgID).Service(ctx, inst.ServiceID)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read legacy CPU reservation: %w", err)
+			}
+			r = &svc.Resources
+		}
+		active[inst.ID] = allocation{inst.NodeID, r.CPURequest()}
+		used[inst.NodeID] += r.CPURequest()
+	}
+	claimed := map[string]bool{}
+	for h := range s.holds {
+		credit := map[string]int{}
+		for id := range h.credits {
+			claimed[id] = true
+			a := active[id]
+			credit[a.node] += a.cpu
+		}
+		for id, count := range h.pending {
+			used[id] += max(0, count*h.request-credit[id])
+		}
+	}
+	h := &cpuHold{pending: map[string]int{}, credits: map[string]bool{}, request: resources.CPURequest()}
+	credits := map[string]int{}
+	for _, id := range replace {
+		if claimed[id] {
+			return nil, nil, fmt.Errorf("replacement CPU reservation already in use")
+		}
+		if !h.credits[id] {
+			a := active[id]
+			credits[a.node] += a.cpu
+			h.credits[id] = true
+		}
+	}
+	allowed := map[string]bool{}
+	for _, id := range only {
+		allowed[id] = true
+	}
+	var nodes []core.Node
+	count := 1
+	if together {
+		count = replicas
+	}
+	for len(nodes) < replicas {
+		best := -1
+		for i, c := range ws {
+			if len(only) > 0 && !allowed[c.Node.ID] || c.Node.CPUMilli <= 0 {
+				continue
+			}
+			budget := c.Node.CPUMilli - (c.Node.CPUMilli+9)/10
+			needed := max(0, (h.pending[c.Node.ID]+count)*h.request-credits[c.Node.ID])
+			if used[c.Node.ID]+needed > budget {
+				continue
+			}
+			if best < 0 || h.pending[c.Node.ID] < h.pending[ws[best].Node.ID] || h.pending[c.Node.ID] == h.pending[ws[best].Node.ID] && c.FreeMB > ws[best].FreeMB {
+				best = i
+			}
+		}
+		if best < 0 {
+			return nil, nil, fmt.Errorf("no worker has room for %d millicores of CPU reservation (10%% kept for the platform); reduce the reservation, use recreate, or add a worker: %w", h.request, ErrNoNode)
+		}
+		n := ws[best].Node
+		for range count {
+			nodes = append(nodes, n)
+		}
+		h.pending[n.ID] += count
+		ws[best].FreeMB -= resources.MemoryMB * count
+	}
+	if s.holds == nil {
+		s.holds = map[*cpuHold]bool{}
+	}
+	s.holds[h] = true
+	return nodes, func(node string, persist func() error) (bool, error) {
+		s.reservationMu.Lock()
+		defer s.reservationMu.Unlock()
+		if !s.holds[h] {
+			return false, nil
+		}
+		if node == "" {
+			delete(s.holds, h)
+			return true, nil
+		}
+		if h.pending[node] == 0 {
+			return false, nil
+		}
+		if persist == nil {
+			return true, fmt.Errorf("CPU reservation transfer requires durable instance persistence")
+		}
+		if err := persist(); err != nil {
+			return true, err
+		}
+		h.pending[node]--
+		return true, nil
+	}, nil
+}

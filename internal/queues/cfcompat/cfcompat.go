@@ -85,6 +85,8 @@ type Error struct {
 	Message string
 	// RetryAfter sets Retry-After (seconds) when > 0.
 	RetryAfter int
+	// NoRetry prevents compatible SDKs from retrying an ambiguous mutation.
+	NoRetry bool
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("%d %d %s", e.Status, e.Code, e.Message) }
@@ -191,6 +193,9 @@ func WriteError(w http.ResponseWriter, err error) {
 	if e.RetryAfter > 0 {
 		w.Header().Set("Retry-After", fmt.Sprint(e.RetryAfter))
 	}
+	if e.NoRetry {
+		w.Header().Set("X-Should-Retry", "false")
+	}
 	writeEnv(w, e.Status, envelope{Errors: []apiError{{Code: e.Code, Message: e.Message}}})
 }
 
@@ -267,6 +272,8 @@ func (h *Handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 // engineErr maps the engine's errors.
 func engineErr(err error) error {
 	switch {
+	case errors.Is(err, queues.ErrDurabilityUnknown):
+		return &Error{Status: http.StatusServiceUnavailable, Code: CodeInternal, Message: queues.ErrDurabilityUnknown.Error(), NoRetry: true}
 	case errors.Is(err, queues.ErrFull):
 		return Errf(http.StatusTooManyRequests, CodeStorageLimit, "Queue storage limit exceeded: the project's Valkey memory limit is reached")
 	case errors.Is(err, queues.ErrQuota):
@@ -366,16 +373,17 @@ func prefix(field string) string {
 
 func (h *Handler) publish(ctx context.Context, q *Queue, ms []queues.Message) error {
 	now := h.now()
+	messages := make([]queues.New, 0, len(ms))
 	for _, m := range ms {
 		id := queues.NewID()
 		sealed, err := queues.Seal(q.Key, q.AAD(id), m.Payload)
 		if err != nil {
 			return err
 		}
-		if _, _, err := queues.Publish(ctx, q.Exec, q.Def, queues.New{ID: id, Sealed: sealed, Size: len(m.Payload.Body), Delay: m.Delay,
-			DedupID: m.DedupID}, now, q.PerDay); err != nil {
-			return engineErr(err)
-		}
+		messages = append(messages, queues.New{ID: id, Sealed: sealed, Size: len(m.Payload.Body), Delay: m.Delay, DedupID: m.DedupID})
+	}
+	if _, err := queues.PublishBatch(ctx, q.Exec, q.Def, messages, now, q.PerDay); err != nil {
+		return engineErr(err)
 	}
 	if q.Sent != nil {
 		q.Sent()

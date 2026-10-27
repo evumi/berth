@@ -380,12 +380,16 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 		for n := range got {
 			nodes[n] = true
 			if len(svc.Volumes) > 0 || pin != "" {
-				o.queueCleanup(n, cleanupItem{kind: core.RemoveVolumesKind, org: orgID, svc: svc.ID, env: env.ID})
+				if err := o.queueCleanup(n, cleanupItem{kind: core.RemoveVolumesKind, org: orgID, svc: svc.ID, env: env.ID}); err != nil {
+					return fmt.Errorf("persist preview volume cleanup: %w", err)
+				}
 			}
 		}
 	}
 	for n := range nodes {
-		o.queueCleanup(n, cleanupItem{kind: core.RemoveNetworkKind, org: orgID, env: env.ID})
+		if err := o.queueCleanup(n, cleanupItem{kind: core.RemoveNetworkKind, org: orgID, env: env.ID}); err != nil {
+			return fmt.Errorf("persist preview network cleanup: %w", err)
+		}
 	}
 	if setDeleted != nil {
 		if err := setDeleted(ctx); err != nil {

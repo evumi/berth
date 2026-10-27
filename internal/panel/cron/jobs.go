@@ -47,30 +47,34 @@ type Job struct {
 
 // Run is the API view of a run.
 type Run struct {
-	ID            string    `json:"id"`
-	JobID         string    `json:"job_id"`
-	JobName       string    `json:"job_name"`
-	ServiceID     string    `json:"service_id"`
-	EnvironmentID string    `json:"environment_id"`
-	Trigger       string    `json:"trigger"`
-	Status        string    `json:"status"`
-	ScheduledAt   time.Time `json:"scheduled_at"`
-	StartedAt     time.Time `json:"started_at"`
-	FinishedAt    time.Time `json:"finished_at"`
-	DurationMS    int64     `json:"duration_ms"`
-	ExitCode      *int      `json:"exit_code"`
-	HTTPStatus    *int      `json:"http_status"`
-	Error         string    `json:"error"`
-	NodeID        string    `json:"node_id"`
-	TriggeredBy   string    `json:"triggered_by"`
-	LogsPruned    bool      `json:"logs_pruned"`
+	ID              string    `json:"id"`
+	JobID           string    `json:"job_id"`
+	JobName         string    `json:"job_name"`
+	ServiceID       string    `json:"service_id"`
+	EnvironmentID   string    `json:"environment_id"`
+	Trigger         string    `json:"trigger"`
+	Status          string    `json:"status"`
+	ScheduledAt     time.Time `json:"scheduled_at"`
+	StartedAt       time.Time `json:"started_at"`
+	FinishedAt      time.Time `json:"finished_at"`
+	DurationMS      int64     `json:"duration_ms"`
+	ExitCode        *int      `json:"exit_code"`
+	HTTPStatus      *int      `json:"http_status"`
+	Error           string    `json:"error"`
+	NodeID          string    `json:"node_id"`
+	ExecutionKind   string    `json:"execution_kind"`
+	DeploymentID    string    `json:"deployment_id"`
+	TimeoutSeconds  int       `json:"timeout_seconds"`
+	CancelRequested bool      `json:"cancel_requested"`
+	TriggeredBy     string    `json:"triggered_by"`
+	LogsPruned      bool      `json:"logs_pruned"`
 }
 
 func runView(r *store.CronRun) *Run {
 	v := &Run{ID: r.ID, JobID: r.JobID, JobName: r.JobName, ServiceID: r.ServiceID, EnvironmentID: r.EnvironmentID,
 		Trigger: r.Trigger, Status: r.Status, ScheduledAt: r.ScheduledAt, StartedAt: r.StartedAt, FinishedAt: r.FinishedAt,
 		ExitCode: r.ExitCode, HTTPStatus: r.HTTPStatus, Error: r.Error, NodeID: r.NodeID, TriggeredBy: r.TriggeredBy,
-		LogsPruned: r.LogsPruned}
+		LogsPruned: r.LogsPruned, ExecutionKind: r.ExecutionKind, DeploymentID: r.DeploymentID, TimeoutSeconds: r.TimeoutSeconds, CancelRequested: r.CancelRequested}
 	if !r.StartedAt.IsZero() && !r.FinishedAt.IsZero() {
 		v.DurationMS = r.FinishedAt.Sub(r.StartedAt).Milliseconds()
 	}
@@ -92,7 +96,7 @@ func environment(ctx context.Context, os store.OrgStore, projectID, envID string
 	}
 	for i := range envs {
 		e := &envs[i]
-		if e.Status == core.EnvDeleted {
+		if e.Status.RemovesData() {
 			continue
 		}
 		if envID == "" && e.Kind == core.EnvProduction || envID != "" && e.ID == envID {
@@ -499,16 +503,34 @@ func (m *Manager) CancelRun(ctx context.Context, orgID, projectID, runID string)
 	a := m.active[runID]
 	m.mu.Unlock()
 	if a == nil {
-		// running on no panel (a crash before Recover ran): finish it here
-		q := *r
-		q.Status, q.FinishedAt, q.Error = store.RunCancelled, m.now(), "cancelled"
-		if err := os.UpdateCronRun(ctx, &q, store.RunRunning, store.RunQueued); err != nil {
+		// Reattach observation first; a missing panel waiter is not proof of completion.
+		r, err = os.CronRun(ctx, runID)
+		if err != nil {
 			return nil, err
 		}
-		if q.NodeID != "" && m.Orch != nil {
-			m.Orch.QueueJobRemoval(q.NodeID, orgID, q.ID)
+		if r.Finished() {
+			return nil, conflict("the run already finished (" + r.Status + ")")
 		}
-		return runView(&q), nil
+		m.mu.Lock()
+		a = m.active[runID]
+		if a == nil {
+			runCtx := m.runCtx
+			if runCtx == nil {
+				runCtx = context.Background()
+			}
+			if r.ExecutionKind == "command" && r.NodeID != "" {
+				m.startLocked(runCtx, *r)
+				a = m.active[runID]
+			}
+		}
+		m.mu.Unlock()
+		if a == nil {
+			r.Status, r.FinishedAt, r.Error, r.CancelRequested = store.RunResultUnknown, m.now(), "the HTTP outcome is unknown; cancellation cannot undo an accepted request", true
+			if err := os.UpdateCronRun(ctx, r, store.RunRunning, store.RunRecovering); err != nil {
+				return nil, err
+			}
+			return runView(r), nil
+		}
 	}
 	m.requestCancel(a, "")
 	r, err = os.CronRun(ctx, runID)
@@ -587,14 +609,34 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, svc *c
 	return nil, nil
 }
 
-// OnHello removes job containers a node still has for runs nobody waits for (an agent or panel
-// restart lost them). Predeploy jobs in progress are the orchestrator's.
+// OnHello preserves unfinished executions even before Run has loaded its in-memory waiters.
+// Unknown or completed leftovers can be removed only in the organization reported by the node.
 func (m *Manager) OnHello(ctx context.Context, nodeID string, h *agentpb.Hello) {
+	unfinished, err := m.Store.System().UnfinishedCronRuns(ctx)
+	if err != nil {
+		m.log().Warn("cron hello recovery", "node", nodeID, "err", err)
+		return
+	}
+	keep := map[string]store.CronRun{}
+	for _, r := range unfinished {
+		keep[r.ID] = r
+	}
 	for _, j := range h.GetJobs() {
-		id := j.GetRunId()
-		if id == "" || m.Active(id) || m.Orch == nil || m.Orch.PredeployActive(id) {
+		id, org := j.GetRunId(), j.GetOrgId()
+		if id == "" || m.Orch == nil || m.Orch.PredeployActive(id) {
 			continue
 		}
-		go func() { _ = m.Orch.RemoveJob(nodeID, "", id) }()
+		if r, ok := keep[id]; ok {
+			// Never clean a run simply because its in-memory observer has not started.
+			// A wrong-node copy is not the original execution and may be removed.
+			if r.NodeID == nodeID && (org == "" || org == r.OrgID) {
+				continue
+			}
+		}
+		if org == "" {
+			continue
+		}
+		go func() { _ = m.Orch.RemoveJob(nodeID, org, id) }()
 	}
+	m.Kick()
 }

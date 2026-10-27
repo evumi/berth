@@ -15,7 +15,7 @@ import (
 // The engine tests run the scripts in a real Valkey: BERTH_TEST_VALKEY=host:port of a
 // throwaway server whose default user has no password (e.g. docker run -p
 // 127.0.0.1:28179:6379 valkey/valkey:9.0.6-alpine valkey-server --maxmemory 8mb
-// --maxmemory-policy noeviction). Skipped without it.
+// --maxmemory-policy noeviction --appendonly yes --appendfsync always). Skipped without it.
 
 type conn struct {
 	addr, user, pw string

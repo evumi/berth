@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,9 +69,17 @@ type Options struct {
 	// Timeout bounds the whole fetch + checkout when ctx has no earlier deadline.
 	// 0 = DefaultTimeout.
 	Timeout time.Duration
+	// StallTimeout cancels a fetch that receives no bytes or sideband progress. 0 = 2m.
+	StallTimeout time.Duration
 
 	// TempDir is the parent of the checkout directory. Empty = os.TempDir().
 	TempDir string
+
+	// Progress receives untrusted remote sideband output, including carriage-return updates.
+	// Callers must redact it before exposing it in logs. Nil disables progress.
+	Progress io.Writer
+	// Logf receives bounded, token-scrubbed phase and wait notices, serialized per clone.
+	Logf func(format string, args ...any)
 }
 
 // Checkout is a fetched repository on disk. Close removes it.
@@ -127,6 +136,14 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)).Round(time.Millisecond)
+	}
+	opts.Timeout = timeout
+	ctx, obs, cancelCause := observeClone(ctx, opts, u.Scheme == "https")
+	defer cancelCause(nil)
+	defer obs.close()
+	opts.Progress = &observedProgress{o: obs, next: opts.Progress}
 
 	if u.Scheme == "https" {
 		installHTTPS()
@@ -162,12 +179,25 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 		remoteURL = u.Path
 	}
 
-	repo, err := fetch(ctx, root, remoteURL, opts.Ref, auth)
+	authDescription := "anonymous"
+	if opts.Token != "" {
+		authDescription = "with token"
+	}
+	ref := opts.Ref
+	if ref == "" {
+		ref = "remote HEAD"
+	}
+	obs.setStage(fmt.Sprintf("fetching ref %q (depth 1, %s)", ref, authDescription), u.Scheme == "https")
+	repo, err := fetch(ctx, root, remoteURL, opts.Ref, auth, opts.Progress)
 	if err != nil {
 		if errors.Is(err, netguard.ErrNotAllowed) || strings.Contains(err.Error(), netguard.ErrNotAllowed.Error()) {
 			// the wrapped dial error names the resolved address
 			return nil, fmt.Errorf("gitsrc: repository host: %w", netguard.ErrNotAllowed)
 		}
+		return nil, wrapCtx(ctx, err)
+	}
+	obs.downloaded()
+	if err := ctx.Err(); err != nil {
 		return nil, wrapCtx(ctx, err)
 	}
 
@@ -179,6 +209,7 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("gitsrc: commit %s: %w", hash, err)
 	}
+	obs.setStage("checking tree", false)
 	if err := checkTree(ctx, repo, commit, maxBytes); err != nil {
 		return nil, wrapCtx(ctx, err)
 	}
@@ -187,11 +218,12 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("gitsrc: worktree: %w", err)
 	}
+	obs.setStage("checking out", false)
 	if err := wt.Checkout(&git.CheckoutOptions{Hash: hash, Force: true}); err != nil {
 		return nil, fmt.Errorf("gitsrc: checkout: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, wrapCtx(ctx, err)
 	}
 
 	dir, err := JoinWithin(root, subdir)
@@ -211,9 +243,9 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 	}, nil
 }
 
-func fetch(ctx context.Context, root, remoteURL, ref string, auth transport.AuthMethod) (*git.Repository, error) {
+func fetch(ctx context.Context, root, remoteURL, ref string, auth transport.AuthMethod, progress io.Writer) (*git.Repository, error) {
 	if IsCommitSHA(ref) {
-		return fetchCommit(ctx, root, remoteURL, ref, auth)
+		return fetchCommit(ctx, root, remoteURL, ref, auth, progress)
 	}
 	cloneOpts := func(name plumbing.ReferenceName) *git.CloneOptions {
 		return &git.CloneOptions{
@@ -224,6 +256,7 @@ func fetch(ctx context.Context, root, remoteURL, ref string, auth transport.Auth
 			Depth:         1,
 			NoCheckout:    true,
 			Tags:          git.NoTags,
+			Progress:      progress,
 		}
 	}
 	switch {
@@ -253,7 +286,7 @@ func isRefNotFound(err error) bool {
 
 const pinnedRef = "refs/heads/berth-checkout"
 
-func fetchCommit(ctx context.Context, root, remoteURL, sha string, auth transport.AuthMethod) (*git.Repository, error) {
+func fetchCommit(ctx context.Context, root, remoteURL, sha string, auth transport.AuthMethod, progress io.Writer) (*git.Repository, error) {
 	repo, err := git.PlainInit(root, false)
 	if err != nil {
 		return nil, fmt.Errorf("gitsrc: init: %w", err)
@@ -267,6 +300,7 @@ func fetchCommit(ctx context.Context, root, remoteURL, sha string, auth transpor
 		Depth:      1,
 		Auth:       auth,
 		Tags:       git.NoTags,
+		Progress:   progress,
 	})
 	if err == nil || errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return repo, nil
@@ -275,11 +309,13 @@ func fetchCommit(ctx context.Context, root, remoteURL, sha string, auth transpor
 		return nil, err
 	}
 	// The server does not serve arbitrary commits: fetch everything and look for it.
+	observation(ctx).log("server does not serve arbitrary commits, fetching all branches and tags")
 	err = repo.FetchContext(ctx, &git.FetchOptions{
 		RemoteName: "origin",
 		RefSpecs:   []config.RefSpec{"+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"},
 		Auth:       auth,
 		Tags:       git.NoTags,
+		Progress:   progress,
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return nil, err
@@ -320,6 +356,7 @@ func checkTree(ctx context.Context, repo *git.Repository, commit *object.Commit,
 		return fmt.Errorf("gitsrc: tree: %w", err)
 	}
 	var total int64
+	var files int
 	links := map[string]string{}
 	walker := object.NewTreeWalker(tree, true, nil)
 	defer walker.Close()
@@ -345,6 +382,7 @@ func checkTree(ctx context.Context, repo *git.Repository, commit *object.Commit,
 			return fmt.Errorf("gitsrc: blob %s: %w", name, err)
 		}
 		total += blob.Size
+		files++
 		if total > maxBytes {
 			return fmt.Errorf("%w: checkout is larger than %d bytes", ErrTooLarge, maxBytes)
 		}
@@ -366,6 +404,7 @@ func checkTree(ctx context.Context, repo *git.Repository, commit *object.Commit,
 	}
 	// Resolve every link against the whole tree: a target that is textually inside the repo
 	// can still escape through another link (`l -> .`, `x -> l/l/../../..`).
+	observation(ctx).log("checked tree (%d files, %.1f MiB)", files, float64(total)/(1<<20))
 	return checkSymlinks(ctx, links)
 }
 
@@ -378,8 +417,14 @@ func firstLine(msg string) string {
 }
 
 func wrapCtx(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
-		return fmt.Errorf("%w: %v", ctxErr, err)
+	if cause := context.Cause(ctx); cause != nil {
+		if o := observation(ctx); o != nil {
+			o.mu.Lock()
+			stage := o.stage
+			o.mu.Unlock()
+			return fmt.Errorf("gitsrc: %s failed after %s (clone timeout %s): %w", stage, time.Since(o.started).Round(time.Millisecond), o.timeout, cause)
+		}
+		return cause
 	}
 	return err
 }
@@ -422,33 +467,62 @@ type policyKey struct{}
 // redirects. A request without one gets the strict default.
 func dialControl(ctx context.Context, network, address string, c syscall.RawConn) error {
 	pol, _ := ctx.Value(policyKey{}).(netguard.Policy)
-	return pol.Control(ctx, network, address, c)
+	if err := pol.Control(ctx, network, address, c); err != nil {
+		return err
+	}
+	observation(ctx).log("connecting to %s", address)
+	return nil
 }
 
 type budgetTransport struct{ next http.RoundTripper }
 
 func (t *budgetTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	started := time.Now()
+	o := observation(req.Context())
+	o.requestStarted()
+	trace := &httptrace.ClientTrace{DNSStart: func(info httptrace.DNSStartInfo) { o.log("resolving %s", info.Host) }}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	res, err := t.next.RoundTrip(req)
 	if err != nil {
+		o.requestFinished()
 		return nil, err
 	}
+	endpoint := "git endpoint"
+	for _, name := range []string{"info/refs", "git-upload-pack"} {
+		if strings.HasSuffix(req.URL.Path, "/"+name) {
+			endpoint = name
+		}
+	}
+	o.log("remote answered %s: %d (%s)", endpoint, res.StatusCode, time.Since(started).Round(time.Millisecond))
+	if res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 404 {
+		o.log("credentials are invalid or do not grant access to this repository")
+	}
 	if b, ok := req.Context().Value(budgetKey{}).(*budget); ok {
-		res.Body = &limitedBody{rc: res.Body, b: b}
+		res.Body = &limitedBody{rc: res.Body, b: b, observation: o}
 	}
 	return res, nil
 }
 
 type limitedBody struct {
-	rc io.ReadCloser
-	b  *budget
+	rc          io.ReadCloser
+	b           *budget
+	observation *cloneObservation
+	finishOnce  sync.Once
 }
 
 func (l *limitedBody) Read(p []byte) (int, error) {
 	n, err := l.rc.Read(p)
+	l.observation.data(n, true)
+	if err != nil {
+		l.finishOnce.Do(func() { l.observation.requestFinished() })
+	}
 	if atomic.AddInt64(&l.b.left, -int64(n)) < 0 {
 		return n, fmt.Errorf("%w: fetched data exceeds limit", ErrTooLarge)
 	}
 	return n, err
 }
 
-func (l *limitedBody) Close() error { return l.rc.Close() }
+func (l *limitedBody) Close() error {
+	l.finishOnce.Do(func() { l.observation.requestFinished() })
+	return l.rc.Close()
+}

@@ -41,7 +41,7 @@ test.describe('github flows', () => {
     await card.getByLabel('App 名称').fill('berth-harbor')
     await card.getByTestId('github-create-submit').click()
     // GitHub created the app and sent the browser back to the platform settings.
-    await expect(page).toHaveURL(/\/settings\/platform$/)
+    await expect(page).toHaveURL(/\/settings\/platform\?section=github$/)
     await expect(page.getByTestId('github-app-card')).toContainText('GitHub App 已创建')
     await expect(page.getByTestId('github-app-details')).toBeVisible()
     // Teams can connect now.
@@ -59,7 +59,7 @@ test.describe('github flows', () => {
     await page.goto(`${ORG}/settings?mock=in&gh=off&admin=0&role=member`)
     const ask = page.getByTestId('github-ask-admin')
     await expect(ask).toBeVisible()
-    await expect(ask).toContainText('/o/org_harbor/settings/platform')
+    await expect(ask).toContainText('/o/org_harbor/settings/platform?section=github')
     await expect(page.getByTestId('github-create-app')).toHaveCount(0)
   })
 
@@ -96,13 +96,13 @@ test.describe('github flows', () => {
 
   test('platform: flags are read only; moved panel offers the address update', async ({ page }) => {
     await prep(page)
-    await page.goto(`${ORG}/settings/platform?mock=in&gh=connected&ghapp=flags`)
+    await page.goto(`${ORG}/settings/platform?mock=in&section=github&gh=connected&ghapp=flags`)
     await expect(page.getByTestId('github-app-card')).toContainText('由启动参数配置')
     await expect(page.getByTestId('github-app-disconnect')).toHaveCount(0)
 
     const p2 = await page.context().newPage()
     await prep(p2)
-    await p2.goto(`${ORG}/settings/platform?mock=in&gh=connected&ghapp=ui&ghurl=moved`)
+    await p2.goto(`${ORG}/settings/platform?mock=in&section=github&gh=connected&ghapp=ui&ghurl=moved`)
     const card = p2.getByTestId('github-app-card')
     await expect(card).toContainText('面板地址变了')
     await card.getByTestId('github-update-webhook').click()
@@ -123,9 +123,9 @@ const states: [string, string, string][] = [
   ['settings-connected', `${ORG}/settings`, 'gh=connected&ghinst=stale'],
   ['wizard-connect', NEW, 'gh=none'],
   ['wizard-picker', NEW, 'gh=connected'],
-  ['platform-create', `${ORG}/settings/platform`, 'gh=off&admin=1'],
-  ['platform-app', `${ORG}/settings/platform`, 'gh=connected&ghurl=moved'],
-  ['platform-flags', `${ORG}/settings/platform`, 'gh=connected&ghapp=flags'],
+  ['platform-create', `${ORG}/settings/platform`, 'section=github&gh=off&admin=1'],
+  ['platform-app', `${ORG}/settings/platform`, 'section=github&gh=connected&ghurl=moved'],
+  ['platform-flags', `${ORG}/settings/platform`, 'section=github&gh=connected&ghapp=flags'],
 ]
 const viewports = { desktop: { width: 1440, height: 900 }, mobile: { width: 390, height: 844 } } as const
 for (const [vp, size] of Object.entries(viewports)) {

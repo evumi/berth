@@ -271,9 +271,15 @@ func (f *Feedback) commentBody(ctx context.Context, os store.OrgStore, env *core
 		b.WriteString("**Berth preview removed**\n\n")
 		b.WriteString("The pull request was closed, so its preview environment was stopped and removed.\n")
 		return b.String(), nil
+	case core.EnvArchiving:
+		b.WriteString("**Berth preview cleanup in progress**\n\nContainers and data are being removed. Resume is available once cleanup finishes.\n")
+		return b.String(), nil
+	case core.EnvArchived:
+		b.WriteString("**Berth preview reclaimed**\n\nContainers and data were deleted after inactivity. A project member can recreate it in Berth; configuration is retained, old data is not recoverable.\n")
+		return b.String(), nil
 	case core.EnvSleeping:
 		b.WriteString("**Berth preview is asleep**\n\n")
-		b.WriteString("It had no visitors for a while, so its containers were stopped. Opening a preview link wakes it up again; this takes a moment.\n\n")
+		b.WriteString("Its containers were paused. A project member can wake it explicitly in the Berth panel.\n\n")
 	default:
 		b.WriteString("**Berth preview**\n\n")
 	}

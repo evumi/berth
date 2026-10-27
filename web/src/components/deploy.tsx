@@ -39,6 +39,9 @@ export function useDeploymentStream(org: string, dep: Deployment | undefined) {
         // The server replays the stored build log from the start on every connect.
         setLog('')
         setConn('open')
+        // SSE replays logs, but not events that happened before connecting or reconnecting.
+        // Keep an in-flight initial read instead of cancelling it for a duplicate request.
+        void qc.invalidateQueries({ queryKey: qk.deployment(org, id), exact: true }, { cancelRefetch: false })
       },
       onError: () => setConn('lost'),
       onFail: () => {

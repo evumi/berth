@@ -24,8 +24,8 @@ type createDeploymentReq struct {
 
 func deployableEnv(env *core.Environment) error {
 	switch env.Status {
-	case core.EnvDeleted:
-		return conflict("environment has been deleted")
+	case core.EnvDeleted, core.EnvArchiving, core.EnvArchived:
+		return conflict("environment must be resumed before deploying")
 	case core.EnvPending:
 		return conflict("environment is waiting for a member to approve it")
 	}

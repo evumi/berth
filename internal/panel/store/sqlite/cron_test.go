@@ -267,6 +267,10 @@ func cronCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]func(*testing
 				t.Fatalf("B listed A's runs: %+v", l)
 			}
 		},
+		"CronRunsForCleanup": func(t *testing.T) {
+			_, err := sb.CronRunsForCleanup(ctx, a.prod.ID)
+			notFound(t, err)
+		},
 		"UnfinishedCronRun": func(t *testing.T) { _, err := sb.UnfinishedCronRun(ctx, ja.ID, a.prod.ID); notFound(t, err) },
 		"UpdateCronRun": func(t *testing.T) {
 			x := *ra

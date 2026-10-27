@@ -139,11 +139,18 @@ const (
 type EnvStatus string
 
 const (
-	EnvActive   EnvStatus = "active"
-	EnvSleeping EnvStatus = "sleeping"
-	EnvPending  EnvStatus = "pending_approval" // fork PR waiting for a member
-	EnvDeleted  EnvStatus = "deleted"
+	EnvActive    EnvStatus = "active"
+	EnvSleeping  EnvStatus = "sleeping"
+	EnvArchiving EnvStatus = "archiving"        // idle cleanup is pending, including offline nodes
+	EnvArchived  EnvStatus = "archived"         // data removed; explicit resume recreates the preview
+	EnvPending   EnvStatus = "pending_approval" // fork PR waiting for a member
+	EnvDeleted   EnvStatus = "deleted"
 )
+
+// RemovesData marks environments whose containers and data must be reclaimed.
+func (s EnvStatus) RemovesData() bool {
+	return s == EnvDeleted || s == EnvArchiving || s == EnvArchived
+}
 
 type Environment struct {
 	ID        string    `json:"id"`
@@ -211,8 +218,22 @@ type HealthCheck struct {
 }
 
 type Resources struct {
-	CPUMilli int `json:"cpu_milli"` // 1000 = 1 CPU
-	MemoryMB int `json:"memory_mb"`
+	CPUMilli        int `json:"cpu_milli"`         // 1000 = 1 CPU
+	CPURequestMilli int `json:"cpu_request_milli"` // 0: automatic reservation, capped by CPU limit
+	MemoryMB        int `json:"memory_mb"`
+}
+
+// CPURequest is the placement reservation. Older services reserve up to 100m while
+// retaining their CPU hard limit; idle services can share a node without losing bursts.
+func (r Resources) CPURequest() int {
+	if r.CPURequestMilli > 0 {
+		return r.CPURequestMilli
+	}
+	limit := r.CPUMilli
+	if limit <= 0 {
+		limit = 1000
+	}
+	return min(100, limit)
 }
 
 type Service struct {
@@ -258,16 +279,20 @@ type Service struct {
 // PlatformValkey is Service.Platform of a project's platform-managed Valkey.
 const PlatformValkey = "valkey"
 
+// PlatformStorage marks a managed object store. Its resources count towards tenant quotas.
+const PlatformStorage = "storage"
+
 // Project capabilities (opt-in per project, ARCHITECTURE "Project capabilities and Valkey").
 const (
-	CapabilityCron   = "cron"
-	CapabilityKV     = "kv"
-	CapabilityQueues = "queues"
-	CapabilityAlarms = "alarms"
+	CapabilityCron    = "cron"
+	CapabilityKV      = "kv"
+	CapabilityQueues  = "queues"
+	CapabilityAlarms  = "alarms"
+	CapabilityStorage = "storage"
 )
 
 // Capabilities lists every capability in a stable order.
-var Capabilities = []string{CapabilityCron, CapabilityKV, CapabilityQueues, CapabilityAlarms}
+var Capabilities = []string{CapabilityCron, CapabilityKV, CapabilityQueues, CapabilityAlarms, CapabilityStorage}
 
 // ValkeyBacked reports whether the capability needs the project's Valkey.
 func ValkeyBacked(name string) bool {
@@ -405,7 +430,8 @@ type Instance struct {
 	ContainerID   string        `json:"container_id"`
 	BackendAddr   string        `json:"backend_addr"` // host:port the ingress dials
 	State         InstanceState `json:"state"`
-	Weight        int           `json:"weight"` // routing weight, 0 = not routed
+	Weight        int           `json:"weight"`              // routing weight, 0 = not routed
+	Resources     *Resources    `json:"resources,omitempty"` // immutable allocation at creation; nil for legacy instances
 	CreatedAt     time.Time     `json:"created_at"`
 }
 
@@ -438,9 +464,12 @@ type Domain struct {
 	EnvironmentID string    `json:"environment_id"`
 	Hostname      string    `json:"hostname"`
 	Generated     bool      `json:"generated"`   // platform-assigned name
-	CertStatus    string    `json:"cert_status"` // pending | issued | failed
+	CertStatus    string    `json:"cert_status"` // pending | issuing | deploying | issued | failed
 	CertError     string    `json:"cert_error,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
+	// StorageBucket maps a public download hostname to one bucket. Empty preserves S3 paths.
+	StorageBucket   string `json:"storage_bucket,omitempty"`
+	StorageEndpoint bool   `json:"storage_endpoint,omitempty"`
 }
 
 type NodeStatus string
@@ -502,6 +531,9 @@ type JoinToken struct {
 }
 
 type Certificate struct {
+	DNSManaged bool      `json:"-"`
+	OrgID      string    `json:"-"`
+	ProjectID  string    `json:"-"`
 	ID         string    `json:"id"`
 	Domains    []string  `json:"domains"`
 	CertPEM    []byte    `json:"-"`

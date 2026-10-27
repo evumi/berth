@@ -41,6 +41,10 @@ jobs:
           - 127.0.0.1:6379:6379
     steps:
       - uses: actions/checkout@v5
+      - name: Enable Valkey AOF for durability tests
+        env:
+          VALKEY_CONTAINER: ${{ job.services.valkey.id }}
+        run: docker exec "$VALKEY_CONTAINER" valkey-cli -e CONFIG SET appendonly yes appendfsync always
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod

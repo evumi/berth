@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -23,11 +24,13 @@ const (
 
 // Check errors, as error_code in the status.
 const (
-	CodeTokenMissing = "token_missing"
-	CodeTokenInvalid = "token_invalid"
-	CodeNotFound     = "not_found"
-	CodeRateLimited  = "rate_limited"
-	CodeNetwork      = "network"
+	CodeTokenMissing   = "token_missing"
+	CodeTokenInvalid   = "token_invalid"
+	CodeNotFound       = "not_found"
+	CodeRateLimited    = "rate_limited"
+	CodeNetwork        = "network"
+	CodeAppUnavailable = "app_unavailable"
+	CodeAppAmbiguous   = "app_ambiguous"
 )
 
 // CheckError is a failed check with a code the UI translates. Messages never contain the token.
@@ -69,6 +72,9 @@ type Client struct {
 	Repo      string
 	Package   string
 	UserAgent string
+	// Credential is called for every API request, so short-lived App tokens are
+	// refreshed between assets. Explicit tokens are never retried as App tokens.
+	Credential func(context.Context, bool) (Credential, error)
 }
 
 // maxMeta caps JSON metadata responses.
@@ -85,7 +91,7 @@ func (c *Client) NPMVersions(ctx context.Context) (latest, next string, err erro
 	req.Header.Set("Accept", "application/vnd.npm.install-v1+json")
 	resp, err := c.do(req)
 	if err != nil {
-		return "", "", &CheckError{Code: CodeNetwork, Msg: "npm registry: " + err.Error()}
+		return "", "", safeRequestError("npm registry", err)
 	}
 	defer resp.Body.Close()
 	switch {
@@ -94,7 +100,7 @@ func (c *Client) NPMVersions(ctx context.Context) (latest, next string, err erro
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return "", "", &CheckError{Code: CodeRateLimited, Msg: "npm registry: rate limited"}
 	case resp.StatusCode != http.StatusOK:
-		return "", "", &CheckError{Code: CodeNetwork, Msg: "npm registry: " + resp.Status}
+		return "", "", &CheckError{Code: CodeNetwork, Msg: fmt.Sprintf("npm registry: HTTP %d", resp.StatusCode)}
 	}
 	var doc struct {
 		DistTags map[string]string `json:"dist-tags"`
@@ -106,6 +112,18 @@ func (c *Client) NPMVersions(ctx context.Context) (latest, next string, err erro
 }
 
 func (c *Client) api(ctx context.Context, token, path, accept string) (*http.Response, error) {
+	return c.apiAttempt(ctx, token, path, accept, false)
+}
+
+func (c *Client) apiAttempt(ctx context.Context, token, path, accept string, refresh bool) (*http.Response, error) {
+	refreshable := false
+	if c.Credential != nil {
+		credential, err := c.Credential(ctx, refresh)
+		if err != nil {
+			return nil, err
+		}
+		token, refreshable = credential.Token, credential.Refreshable
+	}
 	if token == "" {
 		return nil, &CheckError{Code: CodeTokenMissing, Msg: "a GitHub token is needed to read the releases of " + c.Repo}
 	}
@@ -118,13 +136,16 @@ func (c *Client) api(ctx context.Context, token, path, accept string) (*http.Res
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	resp, err := c.do(req)
 	if err != nil {
-		return nil, &CheckError{Code: CodeNetwork, Msg: "GitHub: " + err.Error()}
+		return nil, safeRequestError("GitHub", err)
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
 		return resp, nil
 	case http.StatusUnauthorized:
 		resp.Body.Close()
+		if refreshable && !refresh {
+			return c.apiAttempt(ctx, "", path, accept, true)
+		}
 		return nil, &CheckError{Code: CodeTokenInvalid, Msg: "GitHub rejected the token (401): it is wrong, expired or revoked"}
 	case http.StatusForbidden, http.StatusTooManyRequests:
 		resp.Body.Close()
@@ -137,7 +158,24 @@ func (c *Client) api(ctx context.Context, token, path, accept string) (*http.Res
 		return nil, errNotFound
 	}
 	resp.Body.Close()
-	return nil, &CheckError{Code: CodeNetwork, Msg: "GitHub: " + resp.Status}
+	return nil, &CheckError{Code: CodeNetwork, Msg: fmt.Sprintf("GitHub: HTTP %d", resp.StatusCode)}
+}
+
+// url.Error includes the final redirect URL, which can contain a private asset's
+// signed query. Classify failures without returning transport-controlled strings.
+func safeRequestError(service string, err error) *CheckError {
+	message := "network request failed; check the panel's network and proxy settings"
+	var ne net.Error
+	var dns *net.DNSError
+	switch {
+	case errors.Is(err, context.Canceled):
+		message = "request cancelled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
+		message = "request timed out"
+	case errors.As(err, &dns):
+		message = "DNS lookup failed"
+	}
+	return &CheckError{Code: CodeNetwork, Msg: service + ": " + message}
 }
 
 var errNotFound = errors.New("not found")

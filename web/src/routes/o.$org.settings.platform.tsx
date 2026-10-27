@@ -1,4 +1,6 @@
 import * as React from 'react'
+import { HTTPSSettings } from '@/components/https-settings'
+import { currentPlatformSection, isPlatformSection, PlatformSectionNav, type PlatformSection } from '@/components/platform-settings-nav'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Server, ShieldAlert } from 'lucide-react'
@@ -18,6 +20,7 @@ import { Switch } from '@/components/ui/menu'
 import { PlatformGitHubSection, type GitHubAppReturn } from '@/components/github'
 
 interface PlatformSearch {
+  section?: PlatformSection
   /** Set by the panel's redirect after the GitHub App was created (docs/API.md "GitHub"). */
   github_app?: 'created' | 'error'
   reason?: string
@@ -25,6 +28,7 @@ interface PlatformSearch {
 
 export const Route = createFileRoute('/o/$org/settings/platform')({
   validateSearch: (s: Record<string, unknown>): PlatformSearch => ({
+    ...(isPlatformSection(s.section) ? { section: s.section } : {}),
     ...(s.github_app === 'created' || s.github_app === 'error' ? { github_app: s.github_app } : {}),
     ...(typeof s.reason === 'string' && s.reason ? { reason: s.reason.slice(0, 64) } : {}),
   }),
@@ -72,6 +76,7 @@ function PlatformSections() {
   const t = useT()
   const { org } = Route.useParams()
   const search = Route.useSearch()
+  const section = currentPlatformSection(search)
   const navigate = useNavigate({ from: Route.fullPath })
   const qc = useQueryClient()
   // Keep the outcome of the GitHub round trip on screen, then drop it from the URL.
@@ -84,13 +89,19 @@ function PlatformSections() {
       toast(t.githubApp.createdTitle)
       void qc.invalidateQueries({ queryKey: qk.githubApp })
     } else toast(t.githubApp.errorTitle, 'danger')
-    navigate({ search: {}, replace: true })
+    navigate({ search: { section: 'github' }, replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   return (
     <>
-      <PanelDomainSection />
-      <PlatformGitHubSection org={org} returned={returned} />
+      <PlatformSectionNav org={org} current={section} className="flex min-w-0 gap-1.5 overflow-x-auto scrollbar-none lg:hidden" />
+      {section === 'domain' && <PanelDomainSection />}
+      {(section === 'preview' || section === 'providers' || section === 'certificates') && (
+        <React.Suspense fallback={<Spinner />}>
+          <HTTPSSettings key={section} org="" project="" canWrite section={section} />
+        </React.Suspense>
+      )}
+      {section === 'github' && <PlatformGitHubSection org={org} returned={returned} />}
     </>
   )
 }

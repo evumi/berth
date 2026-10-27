@@ -224,14 +224,30 @@ func TestDockerfileBuildWithSecret(t *testing.T) {
 }
 
 func TestRailpackNodeBuild(t *testing.T) {
+	testRailpackNodeBuild(t, ModeAuto)
+}
+
+func TestRailpackNodeBuildStandard(t *testing.T) {
+	testRailpackNodeBuild(t, ModeStandard)
+}
+
+func testRailpackNodeBuild(t *testing.T, mode Mode) {
+	t.Helper()
 	e := newEnv(t)
-	b := e.builder(Config{})
+	b := e.builder(Config{Mode: mode})
 	url, _ := repo(t, map[string]string{
 		"package.json": `{"name":"berth-test-app","version":"1.0.0","private":true,
   "scripts":{"build":"node build.js","start":"node index.js"},"engines":{"node":"22"}}`,
 		// The build step sees build env and secrets as environment variables; it records the
 		// flavor and a hash of the secret so the test can check both arrived.
 		"build.js": `const fs = require("fs"), crypto = require("crypto");
+const status = fs.readFileSync("/proc/self/status", "utf8");
+for (const field of ["CapEff", "CapBnd"]) {
+  const match = status.match(new RegExp("^" + field + ":\\s*([0-9a-f]+)$", "mi"));
+  if (!match || (BigInt("0x" + match[1]) & ((1n << 12n) | (1n << 21n))) !== 0n) {
+    throw new Error("build steps must not inherit daemon SYS_ADMIN or NET_ADMIN");
+  }
+}
 const sha = crypto.createHash("sha256").update(process.env.API_KEY || "").digest("hex");
 fs.writeFileSync("build.txt", (process.env.BUILD_FLAVOR || "none") + " " + sha);
 `,
@@ -256,6 +272,9 @@ http.createServer((req, res) => res.end("hello from railpack " + fs.readFileSync
 	t.Logf("build log:\n%s", logs.String())
 	if res.Builder != KindRailpack {
 		t.Fatalf("builder %s", res.Builder)
+	}
+	if mode == ModeStandard {
+		assertStandardBuildkitIsolation(t, ctx, b, e.org("orga"))
 	}
 	if strings.Contains(logs.String(), secretValue) {
 		t.Fatal("secret in build log")

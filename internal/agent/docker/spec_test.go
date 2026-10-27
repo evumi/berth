@@ -32,6 +32,9 @@ func TestValidateRun(t *testing.T) {
 		ok   bool
 	}{
 		{"valid", func(*agentpb.RunContainer) {}, true},
+		{"CPU request below limit", func(r *agentpb.RunContainer) { r.CpuRequestMilli = 100 }, true},
+		{"CPU request exceeds limit", func(r *agentpb.RunContainer) { r.CpuRequestMilli = 501 }, false},
+		{"negative CPU request", func(r *agentpb.RunContainer) { r.CpuRequestMilli = -1 }, false},
 		{"no network", func(r *agentpb.RunContainer) { r.Network, r.NetworkAliases = "", nil }, true},
 		{"host path volume", func(r *agentpb.RunContainer) { r.Volumes[0].Name = "/var/run/docker.sock" }, false},
 		{"relative path volume", func(r *agentpb.RunContainer) { r.Volumes[0].Name = "./data" }, false},
@@ -65,6 +68,15 @@ func TestValidateRun(t *testing.T) {
 				t.Fatalf("not ErrInvalid: %v", err)
 			}
 		})
+	}
+}
+
+func TestCPUReservationPreservesBurstLimit(t *testing.T) {
+	r := validReq()
+	r.CpuRequestMilli = 100
+	h := createOptions(r, netip.MustParseAddr("127.0.0.1"), "runsc").HostConfig
+	if h.NanoCPUs != 500_000_000 || h.CPUShares != 102 {
+		t.Fatalf("CPU cap/weight: %+v", h.Resources)
 	}
 }
 

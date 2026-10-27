@@ -34,6 +34,7 @@ const (
 // qEntry is an environment's queues entry.
 type qEntry struct {
 	org, project, env string
+	namespace         string
 	backend           string
 	user, password    string
 	key               []byte
@@ -55,7 +56,7 @@ func newQEntry(e *agentpb.EnvConfig) *qEntry {
 	if q == nil {
 		return nil
 	}
-	out := &qEntry{org: e.GetOrgId(), project: e.GetProjectId(), env: e.GetEnvId(), backend: q.GetBackend(), user: q.GetUser(),
+	out := &qEntry{namespace: q.GetPrefix(), org: e.GetOrgId(), project: e.GetProjectId(), env: e.GetEnvId(), backend: q.GetBackend(), user: q.GetUser(),
 		password: q.GetPassword(), key: append([]byte(nil), q.GetMessageKey()...), secret: q.GetSigningSecret(),
 		queuesOn: q.GetQueuesEnabled(), alarms: q.GetAlarms(), perDay: int(q.GetMessagesPerDay()), defs: map[string]qdef{}}
 	var sum strings.Builder
@@ -69,6 +70,7 @@ func newQEntry(e *agentpb.EnvConfig) *qEntry {
 			def = queues.AlarmDef(out.env, def.Timeout)
 			def.Mode = d.GetMode()
 		}
+		def.Namespace = out.namespace
 		out.defs[d.GetName()] = qdef{Def: def, consumer: d.GetConsumerServiceId(), path: d.GetPath()}
 		fmt.Fprintf(&sum, "|%s/%s/%s/%s/%d/%d/%d/%d/%d", d.GetName(), d.GetMode(), d.GetConsumerServiceId(), d.GetPath(),
 			d.GetMaxBatchSize(), d.GetMaxBatchTimeoutSeconds(), d.GetConcurrency(), d.GetMaxAttempts(), d.GetTimeoutSeconds())
@@ -82,7 +84,7 @@ func validateQueues(e *agentpb.EnvConfig) error {
 	if q == nil {
 		return nil
 	}
-	if q.GetPrefix() != "e:"+e.GetEnvId()+":" {
+	if !queues.ValidPrefix(e.GetEnvId(), q.GetPrefix()) {
 		return fmt.Errorf("config: environment %s: queues prefix must be e:<env id>:", e.GetEnvId())
 	}
 	if b := q.GetBackend(); b != "" {
@@ -315,6 +317,9 @@ func inputErr(w http.ResponseWriter, e *queues.InputError) {
 
 func engineErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, queues.ErrDurabilityUnknown):
+		w.Header().Set("X-Should-Retry", "false")
+		kvErr(w, http.StatusServiceUnavailable, "durability_unknown", queues.ErrDurabilityUnknown.Error())
 	case errors.Is(err, queues.ErrFull):
 		kvErr(w, http.StatusInsufficientStorage, "queue_full", "the project's Valkey memory limit is reached")
 	case errors.Is(err, queues.ErrQuota):
@@ -411,19 +416,22 @@ type sent struct {
 // publish seals and stores messages, one script call each in one pipeline.
 func (s *Server) publish(ctx context.Context, ex envExec, q *qEntry, d qdef, ms []queues.Message) ([]sent, error) {
 	now := s.cfg.Now()
-	out := make([]sent, 0, len(ms))
+	messages := make([]queues.New, 0, len(ms))
 	for _, m := range ms {
 		id := queues.NewID()
 		sealed, err := queues.Seal(q.key, q.aad(d.Name, id), m.Payload)
 		if err != nil {
 			return nil, err
 		}
-		got, dup, err := queues.Publish(ctx, ex, d.Def, queues.New{ID: id, Sealed: sealed, Size: len(m.Payload.Body), Delay: m.Delay,
-			DedupID: m.DedupID}, now, q.perDay)
-		if err != nil {
-			return out, err
-		}
-		out = append(out, sent{ID: got, Deduplicated: dup})
+		messages = append(messages, queues.New{ID: id, Sealed: sealed, Size: len(m.Payload.Body), Delay: m.Delay, DedupID: m.DedupID})
+	}
+	published, err := queues.PublishBatch(ctx, ex, d.Def, messages, now, q.perDay)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]sent, 0, len(published))
+	for _, p := range published {
+		out = append(out, sent{ID: p.ID, Deduplicated: p.Deduplicated})
 	}
 	s.wake()
 	return out, nil
@@ -582,6 +590,7 @@ func (s *Server) serveAlarms(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	ex := envExec{s, q}
 	d := queues.AlarmDef(q.env, queues.DefaultTimeout)
+	d.Namespace = q.namespace
 	switch r.Method {
 	case http.MethodPut:
 		var in queues.AlarmInput

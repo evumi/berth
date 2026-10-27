@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // ErrNoNode means no online node can take the work.
@@ -39,7 +41,10 @@ type Scheduler struct {
 	nodes NodeLister
 	usage Usage
 	// exclude hides nodes being removed.
-	exclude func(nodeID string) bool
+	exclude          func(nodeID string) bool
+	reservationMu    sync.Mutex
+	reservationStore store.Store
+	holds            map[*cpuHold]bool
 }
 
 // New returns a scheduler. usage may be nil (all store-online nodes count as connected and

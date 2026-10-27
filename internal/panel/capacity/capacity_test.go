@@ -106,7 +106,7 @@ func TestAllocatedIsConfiguredLiveInstancesAcrossScopedServices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if *snap.Nodes[0].Allocated.MemoryMB != 1200 || *snap.Summary.Allocated.CPUMilli != 3000 || *snap.Summary.Available.MemoryMB != 0 {
+	if *snap.Nodes[0].Allocated.MemoryMB != 1200 || *snap.Summary.Allocated.CPUMilli != 600 || snap.Summary.CPULimitMilli == nil || *snap.Summary.CPULimitMilli != 3000 || *snap.Summary.Available.MemoryMB != 0 {
 		t.Fatalf("allocated: %+v", snap)
 	}
 	body, _ := json.Marshal(snap)
@@ -129,6 +129,41 @@ func TestAllocatedIsConfiguredLiveInstancesAcrossScopedServices(t *testing.T) {
 type failStore struct {
 	store.Store
 	system store.SystemStore
+}
+
+func TestSnapshotUsesDeployedCPUReservationAfterServiceChanges(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	putNode(t, st, core.Node{ID: "node", Status: core.NodeOnline, Worker: true, CPUMilli: 2000, MemoryMB: 2048})
+	os := st.Org("org")
+	p := &core.Project{ID: "project"}
+	if _, err := os.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	svc := &core.Service{ID: "service", ProjectID: p.ID, Resources: core.Resources{CPUMilli: 1000, CPURequestMilli: 200, MemoryMB: 128}}
+	if err := os.CreateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := svc.Resources
+	if err := os.CreateInstance(ctx, &core.Instance{ID: "deployed", ServiceID: svc.ID, NodeID: "node", State: core.InstanceHealthy, Resources: &snapshot}); err != nil {
+		t.Fatal(err)
+	}
+	svc.Resources = core.Resources{CPUMilli: 2000, CPURequestMilli: 600, MemoryMB: 256}
+	if err := os.UpdateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy instances have no snapshot and intentionally use the current service estimate.
+	if err := os.CreateInstance(ctx, &core.Instance{ID: "legacy", ServiceID: svc.ID, NodeID: "node", State: core.InstanceHealthy}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (Service{Store: st}).Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := snap.Nodes[0]
+	if n.Allocated.CPUMilli == nil || *n.Allocated.CPUMilli != 800 || n.CPULimitMilli == nil || *n.CPULimitMilli != 3000 || *n.Allocated.MemoryMB != 384 {
+		t.Fatalf("snapshot not preserved: %+v", n)
+	}
 }
 
 func (s failStore) System() store.SystemStore { return s.system }

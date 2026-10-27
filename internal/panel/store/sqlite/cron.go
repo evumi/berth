@@ -230,15 +230,15 @@ func (s *orgStore) DeploymentJobConfig(ctx context.Context, deploymentID string)
 }
 
 const cronRunCols = `id, org_id, project_id, job_id, service_id, environment_id, job_name, trigger, status, scheduled_at, started_at, finished_at,
-	exit_code, http_status, error, node_id, triggered_by, logs_pruned, created_at`
+	exit_code, http_status, error, node_id, triggered_by, logs_pruned, created_at, execution_kind, deployment_id, timeout_seconds, cancel_requested`
 
 func scanCronRun(s scanner) (*store.CronRun, error) {
 	var r store.CronRun
 	var sched, started, finished, created int64
 	var exit, status sql.NullInt64
-	var pruned int
+	var pruned, cancelRequested int
 	if err := s.Scan(&r.ID, &r.OrgID, &r.ProjectID, &r.JobID, &r.ServiceID, &r.EnvironmentID, &r.JobName, &r.Trigger, &r.Status,
-		&sched, &started, &finished, &exit, &status, &r.Error, &r.NodeID, &r.TriggeredBy, &pruned, &created); err != nil {
+		&sched, &started, &finished, &exit, &status, &r.Error, &r.NodeID, &r.TriggeredBy, &pruned, &created, &r.ExecutionKind, &r.DeploymentID, &r.TimeoutSeconds, &cancelRequested); err != nil {
 		return nil, err
 	}
 	if exit.Valid {
@@ -250,7 +250,7 @@ func scanCronRun(s scanner) (*store.CronRun, error) {
 		r.HTTPStatus = &v
 	}
 	r.ScheduledAt, r.StartedAt, r.FinishedAt, r.CreatedAt = fromTS(sched), fromTS(started), fromTS(finished), fromTS(created)
-	r.LogsPruned = pruned == 1
+	r.LogsPruned, r.CancelRequested = pruned == 1, cancelRequested == 1
 	return &r, nil
 }
 
@@ -301,9 +301,9 @@ func (s *orgStore) CreateCronRun(ctx context.Context, r *store.CronRun, cursor t
 			r.CreatedAt = now()
 		}
 		r.OrgID, r.ProjectID, r.ServiceID, r.JobName = t.org, j.ProjectID, j.ServiceID, j.Name
-		if _, err := t.d.q.ExecContext(ctx, `INSERT INTO cron_runs(`+cronRunCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		if _, err := t.d.q.ExecContext(ctx, `INSERT INTO cron_runs(`+cronRunCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			r.ID, t.org, r.ProjectID, r.JobID, r.ServiceID, r.EnvironmentID, r.JobName, r.Trigger, r.Status, ts(r.ScheduledAt), ts(r.StartedAt),
-			ts(r.FinishedAt), nullInt(r.ExitCode), nullInt(r.HTTPStatus), r.Error, r.NodeID, r.TriggeredBy, b2i(r.LogsPruned), ts(r.CreatedAt)); err != nil {
+			ts(r.FinishedAt), nullInt(r.ExitCode), nullInt(r.HTTPStatus), r.Error, r.NodeID, r.TriggeredBy, b2i(r.LogsPruned), ts(r.CreatedAt), r.ExecutionKind, r.DeploymentID, r.TimeoutSeconds, b2i(r.CancelRequested)); err != nil {
 			return mapErr(err, "cron run")
 		}
 		if !cursor.IsZero() {
@@ -316,9 +316,9 @@ func (s *orgStore) CreateCronRun(ctx context.Context, r *store.CronRun, cursor t
 }
 
 // pruneCronRuns keeps the newest CronRunsKept runs of the job in the environment (unfinished
-// ones always) and the logs of the newest CronRunLogsKept within CronRunLogMaxAge.
+// and result_unknown ones always) and the logs of the newest CronRunLogsKept within CronRunLogMaxAge.
 func (s *orgStore) pruneCronRuns(ctx context.Context, jobID, envID string, at time.Time) error {
-	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM cron_runs WHERE org_id = ? AND job_id = ? AND environment_id = ? AND status NOT IN ('queued', 'running')
+	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM cron_runs WHERE org_id = ? AND job_id = ? AND environment_id = ? AND status NOT IN ('queued', 'running', 'recovering', 'result_unknown')
 		AND id NOT IN (SELECT id FROM cron_runs WHERE org_id = ? AND job_id = ? AND environment_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?)`,
 		s.org, jobID, envID, s.org, jobID, envID, store.CronRunsKept); err != nil {
 		return mapErr(err, "cron runs")
@@ -332,7 +332,7 @@ func (s *orgStore) pruneCronRuns(ctx context.Context, jobID, envID string, at ti
 func (s *orgStore) pruneCronLogs(ctx context.Context, where string, args []any, at time.Time) (int, error) {
 	q := `SELECT id FROM (SELECT id, status, finished_at, created_at, ROW_NUMBER() OVER (PARTITION BY job_id, environment_id ORDER BY created_at DESC, rowid DESC) AS n
 		FROM cron_runs WHERE org_id = ? AND logs_pruned = 0 AND ` + where + `)
-		WHERE status NOT IN ('queued', 'running') AND (n > ? OR (finished_at > 0 AND finished_at < ?))`
+		WHERE status NOT IN ('queued', 'running', 'recovering') AND (n > ? OR (finished_at > 0 AND finished_at < ?))`
 	rows, err := s.d.q.QueryContext(ctx, q, append(append([]any{s.org}, args...), store.CronRunLogsKept, ts(at.Add(-store.CronRunLogMaxAge)))...)
 	if err != nil {
 		return 0, mapErr(err, "cron runs")
@@ -387,16 +387,23 @@ func (s *orgStore) CronRuns(ctx context.Context, jobID, environmentID string, li
 		ORDER BY created_at DESC, rowid DESC LIMIT ?`, s.org, jobID, environmentID, limit)
 }
 
+func (s *orgStore) CronRunsForCleanup(ctx context.Context, environmentID string) ([]store.CronRun, error) {
+	if _, err := s.Environment(ctx, environmentID); err != nil {
+		return nil, err
+	}
+	return s.queryCronRuns(ctx, `SELECT `+cronRunCols+` FROM cron_runs WHERE org_id = ? AND environment_id = ? ORDER BY created_at, id`, s.org, environmentID)
+}
+
 func (s *orgStore) UnfinishedCronRun(ctx context.Context, jobID, environmentID string) (*store.CronRun, error) {
 	r, err := scanCronRun(s.d.q.QueryRowContext(ctx, `SELECT `+cronRunCols+` FROM cron_runs WHERE org_id = ? AND job_id = ? AND environment_id = ?
-		AND status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1`, s.org, jobID, environmentID))
+		AND status IN ('queued', 'running', 'recovering') ORDER BY created_at DESC LIMIT 1`, s.org, jobID, environmentID))
 	return r, mapErr(err, "cron run")
 }
 
 func (s *orgStore) UpdateCronRun(ctx context.Context, r *store.CronRun, from ...string) error {
-	q := `UPDATE cron_runs SET status = ?, started_at = ?, finished_at = ?, exit_code = ?, http_status = ?, error = ?, node_id = ?
+	q := `UPDATE cron_runs SET status = ?, started_at = ?, finished_at = ?, exit_code = ?, http_status = ?, error = ?, node_id = ?, execution_kind = ?, deployment_id = ?, timeout_seconds = ?, cancel_requested = max(cancel_requested, ?)
 		WHERE org_id = ? AND id = ?`
-	args := []any{r.Status, ts(r.StartedAt), ts(r.FinishedAt), nullInt(r.ExitCode), nullInt(r.HTTPStatus), r.Error, r.NodeID, s.org, r.ID}
+	args := []any{r.Status, ts(r.StartedAt), ts(r.FinishedAt), nullInt(r.ExitCode), nullInt(r.HTTPStatus), r.Error, r.NodeID, r.ExecutionKind, r.DeploymentID, r.TimeoutSeconds, b2i(r.CancelRequested), s.org, r.ID}
 	if len(from) > 0 {
 		q += ` AND status IN (` + placeholders(len(from)) + `)`
 		for _, f := range from {
@@ -404,6 +411,14 @@ func (s *orgStore) UpdateCronRun(ctx context.Context, r *store.CronRun, from ...
 		}
 	}
 	return s.tx(ctx, func(t *orgStore) error {
+		current, err := t.CronRun(ctx, r.ID)
+		if err != nil {
+			return err
+		}
+		if !current.SameExecution(r) {
+			return fmt.Errorf("cron execution identity is immutable: %w", core.ErrConflict)
+		}
+		r.CancelRequested = r.CancelRequested || current.CancelRequested
 		res, err := t.d.q.ExecContext(ctx, q, args...)
 		if err != nil {
 			return mapErr(err, "cron run")
@@ -554,7 +569,7 @@ func (s *systemStore) CronProjects(ctx context.Context) ([][2]string, error) {
 }
 
 func (s *systemStore) UnfinishedCronRuns(ctx context.Context) ([]store.CronRun, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT `+cronRunCols+` FROM cron_runs WHERE status IN ('queued', 'running') ORDER BY created_at, rowid`)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+cronRunCols+` FROM cron_runs WHERE status IN ('queued', 'running', 'recovering') ORDER BY created_at, rowid`)
 	if err != nil {
 		return nil, mapErr(err, "cron runs")
 	}

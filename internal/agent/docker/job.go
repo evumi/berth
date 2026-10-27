@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
@@ -146,10 +145,10 @@ func (r *Runtime) ListJobs(ctx context.Context) ([]*agentpb.RunningJob, error) {
 	}
 	out := make([]*agentpb.RunningJob, 0, len(items))
 	for _, c := range items {
-		if c.Labels[LabelJob] == "" {
+		if c.Labels[LabelJob] == "" || c.Labels[LabelManaged] != "1" || c.Labels[LabelInstance] != "" {
 			continue
 		}
-		out = append(out, &agentpb.RunningJob{RunId: c.Labels[LabelJob], ContainerId: c.ID, State: string(c.State)})
+		out = append(out, &agentpb.RunningJob{RunId: c.Labels[LabelJob], ContainerId: c.ID, State: string(c.State), OrgId: c.Labels[LabelOrg]})
 	}
 	return out, nil
 }
@@ -158,23 +157,7 @@ func (r *Runtime) ListJobs(ctx context.Context) ([]*agentpb.RunningJob, error) {
 // does not wait for a RunJob in progress (that one sees its container go and ends); the caller
 // cancels it first.
 func (r *Runtime) RemoveJob(ctx context.Context, runID string) error {
-	if !runIDRE.MatchString(runID) {
-		return invalid("job_run_id must match [a-z0-9_]{1,64}")
-	}
-	r.markRemoved("job:" + runID)
-	items, err := r.jobContainers(ctx, runID)
-	if err != nil {
-		return err
-	}
-	for _, c := range items {
-		if c.Labels[LabelJob] != runID {
-			continue
-		}
-		if _, err := r.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil && !cerrdefs.IsNotFound(err) {
-			return fmt.Errorf("remove container: %w", err)
-		}
-	}
-	return nil
+	return r.RemoveJobScoped(ctx, runID, "")
 }
 
 // RunJob runs req to completion: create, start, stream its output (redacted with
@@ -185,9 +168,15 @@ func (r *Runtime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan
 	if err := validateJob(req); err != nil {
 		return nil, err
 	}
+	if req.GetRecoverable() {
+		return r.runRecoverableJob(ctx, req, cancel, emit)
+	}
 	runID := req.GetRunId()
 	unlock := r.locks.lock("job:" + runID)
-	defer unlock()
+	defer func() { unlock() }()
+	if _, exists := r.jobState.get(runID); exists {
+		return nil, errors.New("this run was accepted as recoverable; it cannot be restarted as a legacy job")
+	}
 	if r.wasRemoved("job:" + runID) {
 		return nil, errors.New("this job run was removed by the panel; it is not started again")
 	}
@@ -195,6 +184,9 @@ func (r *Runtime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan
 		return nil, err
 	} else if len(old) > 0 {
 		for _, c := range old {
+			if !jobOwned(c.Labels, runID, req.GetContainer().GetLabels()[LabelOrg]) || c.Labels[LabelJobRecoverable] == "1" {
+				return nil, errors.New("job not found")
+			}
 			_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), c.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 		}
 		return nil, ErrJobRestarted
@@ -234,6 +226,8 @@ func (r *Runtime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan
 	if _, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
 		return nil, fmt.Errorf("start container: %w", err)
 	}
+	unlock()
+	unlock = func() {}
 	vals := append([]string(nil), c.GetRedact()...)
 	vals = append(vals, envSecrets(envList(c.GetEnv()), strings.Join(redactEnvKeys(c.GetEnv()), ","))...)
 	red := redact.New(vals)

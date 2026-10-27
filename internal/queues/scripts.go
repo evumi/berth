@@ -96,7 +96,13 @@ const scriptPublish = `
 local b = KEYS[1]
 if ARGV[5] ~= "" then
   local ex = redis.call("GET", b .. "dd:" .. ARGV[5])
-  if ex then return {ex, 1} end
+  if ex then
+    -- A retry can use another connection. Rewriting the same value preserves
+    -- the original dedup expiry and advances this connection's AOF offset,
+    -- so its WAITAOF also covers the original publication.
+    redis.call("SET", b .. "dd:" .. ARGV[5], ex, "KEEPTTL")
+    return {ex, 1}
+  end
 end
 local lim = tonumber(ARGV[8])
 if lim > 0 then
@@ -399,5 +405,9 @@ repeat
     n = n + 1
   end
 until c == "0"
+-- Deleting an already absent queue must also cover a prior deletion whose
+-- acknowledgement was lost on another connection. Leave no extra key behind.
+redis.call("SET", ARGV[1] .. "_durability_delete", "1")
+redis.call("DEL", ARGV[1] .. "_durability_delete")
 return n
 `

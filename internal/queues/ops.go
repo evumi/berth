@@ -12,8 +12,10 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 )
 
-// Execer runs commands as one pipeline, one reply per command: the agent's connection as the
-// environment's user, or the panel's ValkeyExec as the admin user.
+// Execer runs commands in order on one connection, one reply per command: the
+// agent's connection as the environment's user, or ValkeyExec as the admin user.
+// Implementations must not reconnect or retry any command in the pipeline:
+// WAITAOF confirms only the writes made on that same connection.
 type Execer interface {
 	Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error)
 }
@@ -94,18 +96,45 @@ type New struct {
 
 // Publish stores a message; for a dedup id seen within 24 h it returns the first id and true.
 func Publish(ctx context.Context, ex Execer, d Def, m New, now time.Time, dailyLimit int) (string, bool, error) {
-	due := now.Add(m.Delay)
-	r, err := one(ctx, ex, eval(scriptPublish, []string{d.Base(), DayKey(d.Env, now)},
-		m.ID, ms(now), ms(due), string(m.Sealed), m.DedupID, dms(hashTTL(d.retention(), m.Delay)),
-		dms(d.retention()), strconv.Itoa(dailyLimit), strconv.Itoa(m.Size), dms(DedupWindow)))
+	out, err := PublishBatch(ctx, ex, d, []New{m}, now, dailyLimit)
 	if err != nil {
 		return "", false, err
 	}
-	a := r.GetArray()
-	if len(a) != 2 {
-		return "", false, errors.New("queues: unexpected publish reply")
+	return out[0].ID, out[0].Deduplicated, nil
+}
+
+// Published is the stable message identity returned after local persistence.
+type Published struct {
+	ID           string
+	Deduplicated bool
+}
+
+// PublishBatch writes every message on one connection and waits once for local
+// AOF persistence. Validation belongs to callers; a failure can leave a partial
+// batch, so clients must keep each message's dedup_id when retrying.
+func PublishBatch(ctx context.Context, ex Execer, d Def, messages []New, now time.Time, dailyLimit int) ([]Published, error) {
+	if len(messages) == 0 || len(messages) > MaxBatch {
+		return nil, errors.New("queues: 1 to 100 messages")
 	}
-	return string(a[0].GetStr()), a[1].GetInt() == 1, nil
+	cmds := make([][][]byte, 0, len(messages))
+	for _, m := range messages {
+		cmds = append(cmds, eval(scriptPublish, []string{d.Base(), d.DayKey(now)},
+			m.ID, ms(now), ms(now.Add(m.Delay)), string(m.Sealed), m.DedupID, dms(hashTTL(d.retention(), m.Delay)),
+			dms(d.retention()), strconv.Itoa(dailyLimit), strconv.Itoa(m.Size), dms(DedupWindow)))
+	}
+	replies, err := durableExec(ctx, ex, cmds...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Published, 0, len(replies))
+	for _, r := range replies {
+		a := r.GetArray()
+		if len(a) != 2 {
+			return nil, ErrDurabilityUnknown
+		}
+		out = append(out, Published{ID: string(a[0].GetStr()), Deduplicated: a[1].GetInt() == 1})
+	}
+	return out, nil
 }
 
 // Claimed is a message handed to a delivery or a pull.
@@ -126,7 +155,7 @@ func (c Claimed) Lease() string { return Lease(c.ID, c.Attempt) }
 // in flight times the batch size); wait > 0 holds back a partial batch whose oldest message
 // is younger than wait.
 func Claim(ctx context.Context, ex Execer, d Def, now time.Time, max int, visibility time.Duration, limit int, wait time.Duration, node string) ([]Claimed, error) {
-	r, err := one(ctx, ex, eval(scriptClaim, []string{d.Base()}, ms(now), strconv.Itoa(max), dms(visibility),
+	r, err := durableOne(ctx, ex, eval(scriptClaim, []string{d.Base()}, ms(now), strconv.Itoa(max), dms(visibility),
 		strconv.Itoa(limit), strconv.Itoa(ClaimBudget), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node, dms(wait)))
 	if err != nil {
 		return nil, err
@@ -151,7 +180,7 @@ func Claim(ctx context.Context, ex Execer, d Def, now time.Time, max int, visibi
 
 // Tick moves due delayed messages to ready and expired in-flight ones back (or to the DLQ).
 func Tick(ctx context.Context, ex Execer, d Def, now time.Time, node string) error {
-	_, err := one(ctx, ex, eval(scriptTick, []string{d.Base()}, ms(now), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node))
+	_, err := durableOne(ctx, ex, eval(scriptTick, []string{d.Base()}, ms(now), strconv.Itoa(d.maxAttempts()), dms(d.retention()), node))
 	return err
 }
 
@@ -171,7 +200,7 @@ func Ack(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, ids ..
 		return 0, nil
 	}
 	args := []string{ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node}
-	r, err := one(ctx, ex, eval(scriptAck, []string{d.Base()}, append(args, ids...)...))
+	r, err := durableOne(ctx, ex, eval(scriptAck, []string{d.Base()}, append(args, ids...)...))
 	if err != nil {
 		return 0, err
 	}
@@ -190,7 +219,7 @@ func Fail(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, delay
 	}
 	args := []string{ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node, o.Error,
 		strconv.Itoa(d.maxAttempts()), dms(d.retention()), dl, dms(d.backoffBase())}
-	r, err := one(ctx, ex, eval(scriptFail, []string{d.Base()}, append(args, ids...)...))
+	r, err := durableOne(ctx, ex, eval(scriptFail, []string{d.Base()}, append(args, ids...)...))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -207,13 +236,13 @@ func Release(ctx context.Context, ex Execer, d Def, now time.Time, delay time.Du
 	if len(ids) == 0 {
 		return nil
 	}
-	_, err := one(ctx, ex, eval(scriptRelease, []string{d.Base()}, append([]string{ms(now), dms(delay), reason}, ids...)...))
+	_, err := durableOne(ctx, ex, eval(scriptRelease, []string{d.Base()}, append([]string{ms(now), dms(delay), reason}, ids...)...))
 	return err
 }
 
 // SetAlarm replaces the key's pending alarm (d is the environment's alarm queue).
 func SetAlarm(ctx context.Context, ex Execer, d Def, key string, m New, due, now time.Time, dailyLimit int) (bool, error) {
-	r, err := one(ctx, ex, eval(scriptAlarmSet, []string{d.Base(), DayKey(d.Env, now)},
+	r, err := durableOne(ctx, ex, eval(scriptAlarmSet, []string{d.Base(), d.DayKey(now)},
 		key, m.ID, ms(now), ms(due), string(m.Sealed), dms(hashTTL(d.retention(), due.Sub(now))), strconv.Itoa(m.Size), strconv.Itoa(dailyLimit)))
 	if err != nil {
 		return false, err
@@ -249,7 +278,7 @@ func GetAlarm(ctx context.Context, ex Execer, d Def, key string) (*Alarm, error)
 
 // CancelAlarm removes the key's pending alarm (ErrNotFound when none).
 func CancelAlarm(ctx context.Context, ex Execer, d Def, key string) error {
-	r, err := one(ctx, ex, eval(scriptAlarmCancel, []string{d.Base()}, key))
+	r, err := durableOne(ctx, ex, eval(scriptAlarmCancel, []string{d.Base()}, key))
 	if err != nil {
 		return err
 	}
@@ -467,7 +496,7 @@ func DeadLetters(ctx context.Context, ex Execer, d Def, offset, limit int) ([]In
 
 // Replay puts dead-lettered messages back (all: up to 1000 per call).
 func Replay(ctx context.Context, ex Execer, d Def, now time.Time, all bool, ids ...string) (int, error) {
-	r, err := one(ctx, ex, eval(scriptReplay, []string{d.Base()}, append([]string{ms(now), dms(d.retention()), flag(all)}, ids...)...))
+	r, err := durableOne(ctx, ex, eval(scriptReplay, []string{d.Base()}, append([]string{ms(now), dms(d.retention()), flag(all)}, ids...)...))
 	if err != nil {
 		return 0, err
 	}
@@ -476,7 +505,7 @@ func Replay(ctx context.Context, ex Execer, d Def, now time.Time, all bool, ids 
 
 // Purge deletes dead-lettered messages (all: up to 1000 per call).
 func Purge(ctx context.Context, ex Execer, d Def, all bool, ids ...string) (int, error) {
-	r, err := one(ctx, ex, eval(scriptPurge, []string{d.Base()}, append([]string{flag(all)}, ids...)...))
+	r, err := durableOne(ctx, ex, eval(scriptPurge, []string{d.Base()}, append([]string{flag(all)}, ids...)...))
 	if err != nil {
 		return 0, err
 	}
@@ -528,13 +557,18 @@ func Alarms(ctx context.Context, ex Execer, d Def, offset, limit int) ([]Alarm, 
 
 // DeleteData removes every key of the queue (admin only: it scans).
 func DeleteData(ctx context.Context, ex Execer, d Def) error {
-	_, err := one(ctx, ex, eval(scriptDeleteQueue, nil, globEscape(d.Base())))
+	_, err := durableOne(ctx, ex, eval(scriptDeleteQueue, nil, globEscape(d.Base())))
 	return err
 }
 
 // DeleteEnvData removes every queue and alarm key of an environment (admin only).
 func DeleteEnvData(ctx context.Context, ex Execer, envID string) error {
-	_, err := one(ctx, ex, eval(scriptDeleteQueue, nil, globEscape(Prefix(envID)+"q:")))
+	return DeleteNamespaceData(ctx, ex, Prefix(envID))
+}
+
+// DeleteNamespaceData removes only the named environment generation's queues and alarms.
+func DeleteNamespaceData(ctx context.Context, ex Execer, prefix string) error {
+	_, err := durableOne(ctx, ex, eval(scriptDeleteQueue, nil, globEscape(prefix+"q:")))
 	return err
 }
 
@@ -560,7 +594,7 @@ func AckEach(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, le
 	for _, l := range leases {
 		cmds = append(cmds, eval(scriptAck, []string{d.Base()}, ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node, l))
 	}
-	rs, err := each(ctx, ex, cmds)
+	rs, err := durableExec(ctx, ex, cmds...)
 	if err != nil {
 		return nil, err
 	}
@@ -589,7 +623,7 @@ func FailEach(ctx context.Context, ex Execer, d Def, now time.Time, o Outcome, d
 		cmds = append(cmds, eval(scriptFail, []string{d.Base()}, ms(now), o.Result, strconv.Itoa(o.Status), dms(o.Duration), o.Node, o.Error,
 			strconv.Itoa(d.maxAttempts()), dms(d.retention()), dl, dms(d.backoffBase()), l))
 	}
-	rs, err := each(ctx, ex, cmds)
+	rs, err := durableExec(ctx, ex, cmds...)
 	if err != nil {
 		return nil, 0, err
 	}

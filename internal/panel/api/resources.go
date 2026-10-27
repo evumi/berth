@@ -41,10 +41,11 @@ type orgCapacity struct {
 }
 
 type quotaView struct {
-	Limits   quotaLimits    `json:"limits"`
-	Defaults quotaLimits    `json:"defaults"`
-	Usage    quotapkg.Usage `json:"usage"`
-	Capacity orgCapacity    `json:"capacity"`
+	CPUAccounting string         `json:"cpu_accounting"`
+	Limits        quotaLimits    `json:"limits"`
+	Defaults      quotaLimits    `json:"defaults"`
+	Usage         quotapkg.Usage `json:"usage"`
+	Capacity      orgCapacity    `json:"capacity"`
 }
 
 func (s *server) orgQuota(w http.ResponseWriter, r *http.Request) {
@@ -69,7 +70,8 @@ func (s *server) orgQuota(w http.ResponseWriter, r *http.Request) {
 	c := snapshot.Summary
 	defaults := core.Org{MaxMemoryMB: c.Allocatable.MemoryMB, MaxCPUMilli: c.Allocatable.CPUMilli}
 	writeJSON(w, http.StatusOK, quotaView{
-		Limits: limitsView(q.LimitsFor(o, defaults)), Defaults: limitsView(q.LimitsFor(&core.Org{}, defaults)), Usage: u,
+		CPUAccounting: q.CPUAccounting(o),
+		Limits:        limitsView(q.LimitsFor(o, defaults)), Defaults: limitsView(q.LimitsFor(&core.Org{}, defaults)), Usage: u,
 		Capacity: orgCapacity{At: snapshot.At, Hardware: c.Hardware, Reserved: c.Reserved, Allocatable: c.Allocatable,
 			EligibleNodes: c.EligibleNodes, UnknownNodes: c.UnknownNodes, ReservePercent: c.ReservePercent},
 	})

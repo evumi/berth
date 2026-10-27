@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
@@ -24,6 +25,10 @@ const Image = "valkey/valkey:9.0.6-alpine"
 
 // Port is Valkey's port in the container.
 const Port = 6379
+
+// ReadinessTimeout bounds initialization after the container becomes healthy. Each agent
+// command also has its own 30-second deadline. Failures remain visible until a retry succeeds.
+const ReadinessTimeout = time.Minute
 
 // LabelPlatform marks the Valkey container; the agent's ValkeyExec accepts no other.
 const LabelPlatform = "berth.platform"
@@ -111,6 +116,12 @@ func (m *Manager) provision(ctx context.Context, orgID string, p *core.Project, 
 
 // redeploy retries a failed Valkey.
 func (m *Manager) redeploy(ctx context.Context, orgID, projectID string, pv *store.ProjectValkey, by string) error {
+	os := m.Store.Org(orgID)
+	if _, err := m.target(ctx, os, pv); err == nil && !m.deploying(ctx, os, pv) {
+		// An ACL initialization failure does not need to replace a healthy stateful container.
+		m.makeReady(ctx, os, pv)
+		return nil
+	}
 	err := m.Store.Tx(ctx, func(st store.Store) error {
 		os := st.Org(orgID)
 		if _, err := m.queue(ctx, os, projectID, pv.ServiceID, by, "Deployment queued: retrying the project's KV store"); err != nil {
@@ -228,12 +239,20 @@ func UserName(envID string) string { return "env-" + envID }
 // Prefix is the key and channel prefix of an environment.
 func Prefix(envID string) string { return "e:" + envID + ":" }
 
+// UserPrefix preserves legacy namespaces. New preview users get a unique generation, so a
+// delayed cleanup or old cached ACL update can only touch that generation after resume.
+func UserPrefix(u *store.ValkeyUser) string {
+	if generation, ok := strings.CutPrefix(u.Username, UserName(u.EnvironmentID)+"-g-"); ok && generation != "" {
+		return "e-g:" + u.EnvironmentID + ":" + generation + ":"
+	}
+	return Prefix(u.EnvironmentID)
+}
+
 // userRules confine an environment's ACL user to its prefix and keep it away from everything
 // that is global to the instance: administration, other environments' key names (KEYS, SCAN,
 // RANDOMKEY and DBSIZE are not filtered by key patterns), channel lists, functions and the
 // script cache. Valkey checks commands inside scripts against the same rules.
-func userRules(envID, passwordSHA256 string) []string {
-	p := Prefix(envID)
+func userRules(p, passwordSHA256 string) []string {
 	return []string{"reset", "on", "#" + passwordSHA256, "~" + p + "*", "resetchannels", "&" + p + "*",
 		"+@all", "-@admin", "-@dangerous",
 		"-keys", "-scan", "-randomkey", "-dbsize", "-pubsub", "-function", "-script|flush", "-script|kill",
@@ -249,6 +268,26 @@ func passwordHash(pw []byte) string {
 // ensureUser returns the environment's ACL user and password, creating them on first use.
 // A new user is applied to a running Valkey right away (best effort; the reconcile retries).
 func (m *Manager) ensureUser(ctx context.Context, os store.OrgStore, env *core.Environment, pv *store.ProjectValkey) (*store.ValkeyUser, []byte, error) {
+	unlock := m.lock(env.ProjectID)
+	defer unlock()
+	current, err := os.Environment(ctx, env.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if current.ProjectID != pv.ProjectID || current.Status.RemovesData() {
+		return nil, nil, core.ErrNotFound
+	}
+	fresh, err := os.ProjectValkey(ctx, pv.ProjectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fresh.ServiceID != pv.ServiceID || fresh.Status == store.ValkeyDeleting {
+		return nil, nil, ErrNotReady
+	}
+	return m.ensureUserLocked(ctx, os, current, fresh)
+}
+
+func (m *Manager) ensureUserLocked(ctx context.Context, os store.OrgStore, env *core.Environment, pv *store.ProjectValkey) (*store.ValkeyUser, []byte, error) {
 	u, err := os.ValkeyUser(ctx, env.ID)
 	if errors.Is(err, core.ErrNotFound) {
 		pw := []byte(databases.Password(32))
@@ -256,7 +295,11 @@ func (m *Manager) ensureUser(ctx context.Context, os store.OrgStore, env *core.E
 		if serr != nil {
 			return nil, nil, serr
 		}
-		u, err = os.CreateValkeyUser(ctx, &store.ValkeyUser{EnvironmentID: env.ID, Username: UserName(env.ID), Cipher: c, Nonce: n, CreatedAt: m.now()})
+		username := UserName(env.ID)
+		if env.Kind == core.EnvPreview {
+			username += "-g-" + ids.Random(20)
+		}
+		u, err = os.CreateValkeyUser(ctx, &store.ValkeyUser{EnvironmentID: env.ID, Username: username, Cipher: c, Nonce: n, CreatedAt: m.now()})
 		if err == nil && pv.Status == store.ValkeyReady {
 			if t, terr := m.target(ctx, os, pv); terr == nil {
 				if _, aerr := m.applyUsers(ctx, os, pv, t); aerr != nil {
@@ -288,17 +331,24 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 		return "", err
 	}
 	live := map[string]bool{}
+	deferredCleanup := map[string]bool{}
 	for _, e := range envs {
-		if e.Status != core.EnvDeleted {
+		if e.Status == core.EnvArchiving || e.Status == core.EnvArchived {
+			deferredCleanup[e.ID] = true
+		}
+		if !e.Status.RemovesData() {
 			live[e.ID] = true
 		}
 	}
 	var cmds [][]string
-	var gone []string
+	var gone []store.ValkeyUser
 	fp := []string{t.containerID}
 	for _, u := range users {
 		if !live[u.EnvironmentID] {
-			gone = append(gone, u.EnvironmentID)
+			if deferredCleanup[u.EnvironmentID] {
+				continue
+			}
+			gone = append(gone, u)
 			continue
 		}
 		pw, err := m.Box.OpenOrgSecret(ctx, os.OrgID(), UserPurpose, u.EnvironmentID, u.Cipher, u.Nonce)
@@ -306,12 +356,12 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 			return "", err
 		}
 		h := passwordHash(pw)
-		cmds = append(cmds, append([]string{"ACL", "SETUSER", u.Username}, userRules(u.EnvironmentID, h)...))
+		cmds = append(cmds, append([]string{"ACL", "SETUSER", u.Username}, userRules(UserPrefix(&u), h)...))
 		fp = append(fp, u.Username+"="+h[:12])
 	}
-	for _, id := range gone {
+	for _, u := range gone {
 		// Deleting a user disconnects its clients; its keys go with it.
-		cmds = append(cmds, []string{"ACL", "DELUSER", UserName(id)}, []string{"EVAL", unlinkPrefixScript, "0", Prefix(id) + "*"})
+		cmds = append(cmds, []string{"ACL", "DELUSER", u.Username}, []string{"EVAL", unlinkPrefixScript, "0", UserPrefix(&u) + "*"})
 	}
 	cmds = append(cmds, []string{"ACL", "SAVE"})
 	replies, err := m.exec(ctx, t, cmds...)
@@ -323,8 +373,8 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 			return "", fmt.Errorf("valkey: %s: %s", cmds[i][0]+" "+cmds[i][1], r.GetError())
 		}
 	}
-	for _, id := range gone {
-		if err := os.DeleteValkeyUser(ctx, id); err != nil && !errors.Is(err, core.ErrNotFound) {
+	for _, u := range gone {
+		if err := os.DeleteValkeyUser(ctx, u.EnvironmentID); err != nil && !errors.Is(err, core.ErrNotFound) {
 			return "", err
 		}
 	}
@@ -359,6 +409,27 @@ func (m *Manager) usedMemory(ctx context.Context, t *target) (int64, error) {
 		}
 	}
 	return 0, errors.New("valkey: no used_memory in INFO")
+}
+
+// verifyPersistence surfaces AOF failures in the existing Valkey status. Cached
+// agents still enforce WAITAOF themselves, including while the panel is offline.
+func (m *Manager) verifyPersistence(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, t *target) bool {
+	replies, err := m.exec(ctx, t, []string{"INFO", "persistence"})
+	if err != nil || len(replies) != 1 || replies[0].GetError() != "" {
+		err = errors.New("Valkey AOF health could not be verified")
+	} else {
+		err = valkey.CheckPersistence(string(replies[0].GetStr()))
+	}
+	if err == nil {
+		return true
+	}
+	if pv.Status != store.ValkeyFailed || pv.Error != err.Error() {
+		if serr := os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID,
+			[]string{store.ValkeyProvisioning, store.ValkeyReady, store.ValkeyFailed}, store.ValkeyFailed, err.Error(), m.now()); serr == nil {
+			m.pushProject(ctx, os.OrgID(), pv.ProjectID)
+		}
+	}
+	return false
 }
 
 // DeploymentFinished follows the Valkey's deployments (deploy.Hooks.Finished): live makes it
@@ -396,16 +467,25 @@ func (m *Manager) DeploymentFinished(orgID string, d core.Deployment, svc core.S
 // makeReady applies the users of every live environment and marks the Valkey ready. Called
 // with the project's lock held.
 func (m *Manager) makeReady(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey) {
+	ctx, cancel := context.WithTimeout(ctx, ReadinessTimeout)
+	defer cancel()
 	t, err := m.target(ctx, os, pv)
 	if err != nil {
+		m.readinessFailed(ctx, os, pv, "The KV container is not reachable after deployment. Check the node connection and retry.")
+		return
+	}
+	if !m.verifyPersistence(ctx, os, pv, t) {
 		return
 	}
 	if err := m.ensureAllUsers(ctx, os, pv); err != nil {
 		m.log().Warn("valkey users", "project", pv.ProjectID, "err", err)
+		m.readinessFailed(ctx, os, pv, "Could not initialize KV environment credentials. Retry; existing data is retained.")
+		return
 	}
 	fp, err := m.applyUsers(ctx, os, pv, t)
 	if err != nil {
 		m.log().Warn("valkey users", "project", pv.ProjectID, "err", err)
+		m.readinessFailed(ctx, os, pv, "Could not apply KV access permissions (initialization limit: 60s; each node command: 30s). Check the node and retry; existing data is retained.")
 		return
 	}
 	m.setApplied(pv.ProjectID, fp)
@@ -415,6 +495,20 @@ func (m *Manager) makeReady(ctx context.Context, os store.OrgStore, pv *store.Pr
 		}
 	}
 	m.pushProject(ctx, os.OrgID(), pv.ProjectID) // a new backend address
+}
+
+func (m *Manager) readinessFailed(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, message string) {
+	// Persist the failure even when the initialization budget has expired. Never persist the
+	// raw agent error: a server response can include credentials or user data.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if pv.Status == store.ValkeyFailed && pv.Error == message {
+		return
+	}
+	if err := os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID,
+		[]string{store.ValkeyProvisioning, store.ValkeyReady, store.ValkeyFailed}, store.ValkeyFailed, message, m.now()); err != nil {
+		m.log().Warn("record valkey initialization failure", "project", pv.ProjectID, "err", err)
+	}
 }
 
 // ensureAllUsers gives every live environment of the project a user, so previews that exist
@@ -427,10 +521,10 @@ func (m *Manager) ensureAllUsers(ctx context.Context, os store.OrgStore, pv *sto
 	cur := *pv
 	cur.Status = store.ValkeyProvisioning // ensureUser must not apply one by one here
 	for i := range envs {
-		if envs[i].Status == core.EnvDeleted {
+		if envs[i].Status.RemovesData() {
 			continue
 		}
-		if _, _, err := m.ensureUser(ctx, os, &envs[i], &cur); err != nil {
+		if _, _, err := m.ensureUserLocked(ctx, os, &envs[i], &cur); err != nil {
 			return err
 		}
 	}
@@ -544,6 +638,8 @@ func (m *Manager) Reconcile(ctx context.Context) {
 }
 
 func (m *Manager) reconcileOne(ctx context.Context, v store.ProjectValkey) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
 	os := m.Store.Org(v.OrgID)
 	if v.Status == store.ValkeyDeleting {
 		m.teardown(ctx, v.OrgID, v.ProjectID, v.ServiceID)
@@ -557,16 +653,21 @@ func (m *Manager) reconcileOne(ctx context.Context, v store.ProjectValkey) {
 	}
 	t, err := m.target(ctx, os, pv)
 	if err != nil {
-		if pv.Status == store.ValkeyProvisioning && !m.deploying(ctx, os, pv) {
-			_ = os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID, []string{store.ValkeyProvisioning}, store.ValkeyFailed,
-				"the deployment of the KV store did not complete", m.now())
+		if (pv.Status == store.ValkeyProvisioning || pv.Status == store.ValkeyReady) && !m.deploying(ctx, os, pv) {
+			_ = os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID, []string{store.ValkeyProvisioning, store.ValkeyReady}, store.ValkeyFailed,
+				"the KV store has no healthy instance; check the deployment and retry", m.now())
 		}
+		return
+	}
+	if !m.verifyPersistence(ctx, os, pv, t) {
 		return
 	}
 	if pv.Status != store.ValkeyReady || m.needsApply(ctx, os, pv, t) {
 		m.makeReady(ctx, os, pv)
 	}
-	if used, err := m.usedMemory(ctx, t); err == nil && used != pv.UsedBytes {
+	if used, err := m.usedMemory(ctx, t); err != nil {
+		m.readinessFailed(ctx, os, pv, "The KV store is unreachable on its node. Existing data is retained; connectivity will be checked again automatically.")
+	} else if used != pv.UsedBytes {
 		_ = os.SetProjectValkeyUsage(ctx, pv.ProjectID, used, m.now())
 	}
 }
@@ -605,7 +706,7 @@ func (m *Manager) needsApply(ctx context.Context, os store.OrgStore, pv *store.P
 	}
 	live := map[string]bool{}
 	for _, e := range envs {
-		if e.Status != core.EnvDeleted {
+		if !e.Status.RemovesData() {
 			live[e.ID] = true
 			if !hasUser(users, e.ID) {
 				return true // a new environment

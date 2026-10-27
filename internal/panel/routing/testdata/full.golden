@@ -39,6 +39,11 @@ http:
         scheme: https
         permanent: true
   services:
+    berth-config-de8b8fd88f6916fdc0a9616984daf2f9aa4dfa8998d18d472df3b87bc9438090:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:1
+        passHostHeader: false
     berth-panel:
       loadBalancer:
         servers:

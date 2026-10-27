@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/scheduler"
 )
 
 // buildWith makes the fake builder return berth.json (the agent read it from the checkout).
@@ -115,6 +117,38 @@ func TestPredeployRefusedForStatefulVolumes(t *testing.T) {
 	f := e.wait(d.ID, core.DeployFailed)
 	if !strings.Contains(f.Error, "not supported for stateful services with volumes") {
 		t.Fatalf("error = %q", f.Error)
+	}
+}
+
+func TestPredeployNeverBorrowsRecreateReplacementCapacity(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.stop()
+	e.agents.reset()
+	ctx := context.Background()
+	shrinkNode(t, e, "node1", func(n *core.Node) { n.CPUMilli = 1000 })
+	sched := scheduler.New(e.st.System(), nil)
+	sched.SetReservationStore(e.st)
+	e.o.placer = sched
+	svc := e.service("svc_app", func(s *core.Service) {
+		s.Strategy = core.StrategyRecreate
+		s.Resources.CPURequestMilli = 500
+	})
+	old := core.Instance{ID: "old", NodeID: "node1", State: core.InstanceHealthy, Resources: &svc.Resources}
+	if err := e.st.Org(e.org).CreateInstance(ctx, &old); err != nil {
+		t.Fatal(err)
+	}
+	// execute currently loads old instances after predeploy. Keep the no-credit policy
+	// explicit even if a future reorder has already loaded that snapshot.
+	r := &run{o: e.o, os: e.st.Org(e.org), svc: svc, dep: &core.Deployment{ID: "next", OrgID: e.org}, env: &core.Environment{ID: e.env}, old: []core.Instance{old}, jobCfg: &berthjson.Config{Predeploy: []string{"true"}}}
+	defer r.releaseReservations()
+	if err := r.predeploy(ctx); !errors.Is(err, scheduler.ErrNoNode) {
+		t.Fatalf("predeploy must reserve in addition to the live old container: %v", err)
+	}
+	if len(e.agents.kinds()) != 0 {
+		t.Fatalf("predeploy started without capacity: %v", e.agents.kinds())
+	}
+	if _, err := r.place(ctx, 1); err != nil {
+		t.Fatalf("the actual recreate replacement should still fit: %v", err)
 	}
 }
 

@@ -40,6 +40,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -450,6 +451,7 @@ func ParseAlarm(in AlarmInput, now time.Time) (Payload, time.Time, *InputError) 
 
 // Def is a queue definition as the engine needs it.
 type Def struct {
+	Namespace   string // empty keeps the legacy environment prefix
 	Env         string
 	Name        string
 	Mode        string
@@ -464,7 +466,14 @@ type Def struct {
 }
 
 // Base is the queue's key prefix.
-func (d Def) Base() string { return Base(d.Env, d.Name) }
+func (d Def) Prefix() string {
+	if d.Namespace != "" {
+		return d.Namespace
+	}
+	return Prefix(d.Env)
+}
+func (d Def) Base() string              { return d.Prefix() + "q:" + d.Name + ":" }
+func (d Def) DayKey(t time.Time) string { return d.Prefix() + "qday:" + t.UTC().Format("20060102") }
 
 // IsAlarms reports whether d is the environment's alarm queue.
 func (d Def) IsAlarms() bool { return d.Name == AlarmQueue }
@@ -498,3 +507,24 @@ func AlarmDef(envID string, timeout time.Duration) Def {
 
 // String is for logs.
 func (d Def) String() string { return d.Env + "/" + d.Name }
+
+// ValidPrefix binds a generated namespace to one environment, without Redis glob syntax.
+func ValidPrefix(env, prefix string) bool {
+	if prefix == Prefix(env) {
+		return true
+	}
+	base := "e-g:" + env + ":"
+	if !strings.HasPrefix(prefix, base) || !strings.HasSuffix(prefix, ":") {
+		return false
+	}
+	generation := strings.TrimSuffix(strings.TrimPrefix(prefix, base), ":")
+	if len(generation) != 20 {
+		return false
+	}
+	for _, r := range generation {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}

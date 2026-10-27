@@ -116,8 +116,11 @@ func validateRun(req *agentpb.RunContainer) error {
 	if p := req.GetContainerPort(); p < 0 || p > 65535 {
 		return invalid("container port %d", p)
 	}
-	if req.GetCpuMilli() < 0 || req.GetMemoryMb() < 0 {
+	if req.GetCpuMilli() < 0 || req.GetMemoryMb() < 0 || req.GetCpuRequestMilli() < 0 {
 		return invalid("negative resources")
+	}
+	if req.GetCpuRequestMilli() > req.GetCpuMilli() && req.GetCpuMilli() > 0 {
+		return invalid("CPU reservation exceeds CPU limit")
 	}
 	for k := range req.GetEnv() {
 		if !envKeyRE.MatchString(k) {
@@ -211,6 +214,9 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	}
 	if c := req.GetCpuMilli(); c > 0 {
 		host.NanoCPUs = int64(c) * 1_000_000
+	}
+	if c := req.GetCpuRequestMilli(); c > 0 {
+		host.CPUShares = max(2, min(262144, int64(c)*1024/1000))
 	}
 	for _, v := range req.GetVolumes() {
 		host.Mounts = append(host.Mounts, mount.Mount{Type: mount.TypeVolume, Source: v.GetName(), Target: v.GetMountPath()})

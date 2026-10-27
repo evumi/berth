@@ -179,3 +179,22 @@ func (m *Manager) libsqlBackupEnv(ctx context.Context, os store.OrgStore, db *co
 		return nil, err
 	}
 }
+
+// BrowseToken never falls back to an administrator token.
+func (m *Manager) BrowseToken(ctx context.Context, os store.OrgStore, db *core.Service, envID string) (string, error) {
+	if db.Source.DatabaseKind != "libsql" {
+		return "", ErrNotDatabase
+	}
+	env, err := os.Environment(ctx, envID)
+	if err != nil {
+		return "", err
+	}
+	if env.ProjectID != db.ProjectID {
+		return "", core.ErrNotFound
+	}
+	priv, _, err := m.signingKey(ctx, os, db.ID, envID)
+	if err != nil {
+		return "", err
+	}
+	return MintToken(priv, "ro", m.now(), time.Minute), nil
+}

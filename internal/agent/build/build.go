@@ -56,6 +56,8 @@ type Config struct {
 	BuildkitMemoryBytes int64
 	BuildkitNanoCPUs    int64
 	BuildkitPidsLimit   int64
+	// BuildConcurrency caps builds across all orgs on this agent. 0 defaults to 1; max 64.
+	BuildConcurrency int
 
 	// NetworkHook runs after a buildkitd network is created or found, before the daemon starts:
 	// the agent refreshes the east-west isolation rules there. Errors are logged.
@@ -67,8 +69,9 @@ type Config struct {
 	StartTimeout time.Duration
 
 	// Git source limits; defaults from gitsrc.
-	CloneTimeout time.Duration
-	MaxRepoBytes int64
+	CloneTimeout      time.Duration
+	CloneStallTimeout time.Duration
+	MaxRepoBytes      int64
 	// AllowPrivateGit lets clones reach private, CGNAT/mesh and ULA addresses (gitsrc).
 	AllowPrivateGit bool
 	// DialDeny is refused for clones even with AllowPrivateGit (the agent's deny list of other
@@ -131,10 +134,17 @@ type Builder struct {
 	ownsCli bool
 	log     *slog.Logger
 	daemons *daemons
+	slots   chan struct{}
 }
 
 // New validates cfg, applies defaults and starts the idle reaper.
 func New(cfg Config) (*Builder, error) {
+	if cfg.BuildConcurrency == 0 {
+		cfg.BuildConcurrency = 1
+	}
+	if cfg.BuildConcurrency < 1 || cfg.BuildConcurrency > 64 {
+		return nil, errors.New("build: concurrency must be between 1 and 64")
+	}
 	if cfg.Mode == "" {
 		cfg.Mode = ModeAuto
 	}
@@ -177,7 +187,7 @@ func New(cfg Config) (*Builder, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	b := &Builder{cfg: cfg, docker: cfg.Docker, log: cfg.Logger}
+	b := &Builder{cfg: cfg, docker: cfg.Docker, log: cfg.Logger, slots: make(chan struct{}, cfg.BuildConcurrency)}
 	if b.docker == nil {
 		c, err := client.New(client.FromEnv)
 		if err != nil {
@@ -211,6 +221,9 @@ func (b *Builder) Build(ctx context.Context, req *agentpb.Build, log func(chunk 
 	if req != nil {
 		hide = append(hide, req.GetRedact()...)
 		hide = append(hide, req.GetGitToken())
+		if req.GetGitToken() != "" {
+			hide = append(hide, gitsrc.BasicAuthUser+":"+req.GetGitToken())
+		}
 		for _, v := range req.GetBuildSecrets() {
 			hide = append(hide, v)
 		}
@@ -258,22 +271,40 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		}
 	}
 
-	out.Line(fmt.Sprintf("==> cloning %s (ref %q)", req.GetRepoUrl(), req.GetRef()))
+	// Validate before logging: rejected URLs may contain credentials or query tokens.
+	if _, err := gitsrc.ValidateURL(req.GetRepoUrl(), b.cfg.AllowLocalGit); err != nil {
+		return nil, err
+	}
+	releaseSlot, err := b.acquireBuildSlot(ctx, out)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSlot()
 	var dial *netguard.Policy
 	if b.cfg.DialDeny != nil {
 		dial = &netguard.Policy{AllowPrivate: b.cfg.AllowPrivateGit, Deny: b.cfg.DialDeny}
 	}
-	co, err := gitsrc.Clone(ctx, gitsrc.Options{
-		Dial:         dial,
-		URL:          req.GetRepoUrl(),
-		Ref:          req.GetRef(),
-		Token:        req.GetGitToken(),
-		Subdir:       req.GetSubdir(),
-		AllowLocal:   b.cfg.AllowLocalGit,
-		AllowPrivate: b.cfg.AllowPrivateGit,
-		MaxBytes:     b.cfg.MaxRepoBytes,
-		Timeout:      b.cfg.CloneTimeout,
-		TempDir:      b.cfg.TempDir,
+	var co *gitsrc.Checkout
+	err = runStageEvery(ctx, out, fmt.Sprintf("cloning %s (ref %q)", req.GetRepoUrl(), req.GetRef()), 30*time.Second, func() error {
+		progress := newGitProgress(out)
+		defer progress.Flush()
+		var err error
+		co, err = gitsrc.Clone(ctx, gitsrc.Options{
+			Dial:         dial,
+			URL:          req.GetRepoUrl(),
+			Ref:          req.GetRef(),
+			Token:        req.GetGitToken(),
+			Subdir:       req.GetSubdir(),
+			AllowLocal:   b.cfg.AllowLocalGit,
+			AllowPrivate: b.cfg.AllowPrivateGit,
+			MaxBytes:     b.cfg.MaxRepoBytes,
+			Timeout:      b.cfg.CloneTimeout,
+			StallTimeout: b.cfg.CloneStallTimeout,
+			TempDir:      b.cfg.TempDir,
+			Progress:     progress,
+			Logf:         func(format string, args ...any) { out.Line("git: " + fmt.Sprintf(format, args...)) },
+		})
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -369,7 +400,13 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		}),
 	}
 
-	bk, release, err := b.daemons.acquire(ctx, req.GetOrgId(), out)
+	var bk *bkclient.Client
+	var release func()
+	err = runStage(ctx, out, "preparing BuildKit", func() error {
+		var err error
+		bk, release, err = b.daemons.acquire(ctx, req.GetOrgId(), out)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -395,45 +432,50 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		loadErr <- nil
 	}
 
-	out.Line("==> building " + req.GetImage())
-	status := make(chan *bkclient.SolveStatus)
-	display, err := progressui.NewDisplay(out, progressui.PlainMode)
+	err = runStage(ctx, out, "building and exporting "+req.GetImage(), func() error {
+		status := make(chan *bkclient.SolveStatus)
+		display, err := progressui.NewDisplay(out, progressui.PlainMode)
+		if err != nil {
+			return err
+		}
+		eg, egCtx := errgroup.WithContext(ctx)
+		// The frontend runs nested in a gateway build so the image config can be stamped with the
+		// org (the Railpack frontend has no label option, and a Dockerfile LABEL must not be able
+		// to claim another org).
+		inner := gateway.SolveRequest{Frontend: solve.Frontend, FrontendOpt: solve.FrontendAttrs}
+		solve.Frontend, solve.FrontendAttrs = "", nil
+		stamp := map[string]string{LabelImageOrg: req.GetOrgId()}
+		eg.Go(func() error {
+			_, err := bk.Build(egCtx, solve, "berth", func(ctx context.Context, c gateway.Client) (*gateway.Result, error) {
+				res, err := c.Solve(ctx, inner)
+				if err != nil {
+					return nil, err
+				}
+				if err := labelImageConfig(res, stamp); err != nil {
+					return nil, err
+				}
+				return res, nil
+			}, status)
+			return err
+		})
+		eg.Go(func() error {
+			// The display drains status until Solve closes it; its warnings are already printed.
+			_, err := display.UpdateFrom(context.WithoutCancel(egCtx), status)
+			return err
+		})
+		if err := eg.Wait(); err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("build: %w", ctx.Err())
+			}
+			return fmt.Errorf("build: %w", err)
+		}
+		if err := <-loadErr; err != nil {
+			return fmt.Errorf("build: load image: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	eg, egCtx := errgroup.WithContext(ctx)
-	// The frontend runs nested in a gateway build so the image config can be stamped with the
-	// org (the Railpack frontend has no label option, and a Dockerfile LABEL must not be able
-	// to claim another org).
-	inner := gateway.SolveRequest{Frontend: solve.Frontend, FrontendOpt: solve.FrontendAttrs}
-	solve.Frontend, solve.FrontendAttrs = "", nil
-	stamp := map[string]string{LabelImageOrg: req.GetOrgId()}
-	eg.Go(func() error {
-		_, err := bk.Build(egCtx, solve, "berth", func(ctx context.Context, c gateway.Client) (*gateway.Result, error) {
-			res, err := c.Solve(ctx, inner)
-			if err != nil {
-				return nil, err
-			}
-			if err := labelImageConfig(res, stamp); err != nil {
-				return nil, err
-			}
-			return res, nil
-		}, status)
-		return err
-	})
-	eg.Go(func() error {
-		// The display drains status until Solve closes it; its warnings are already printed.
-		_, err := display.UpdateFrom(context.WithoutCancel(egCtx), status)
-		return err
-	})
-	if err := eg.Wait(); err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("build: %w", ctx.Err())
-		}
-		return nil, fmt.Errorf("build: %w", err)
-	}
-	if err := <-loadErr; err != nil {
-		return nil, fmt.Errorf("build: load image: %w", err)
 	}
 	out.Line("==> built " + req.GetImage())
 

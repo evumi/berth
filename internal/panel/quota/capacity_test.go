@@ -70,7 +70,7 @@ func TestReadUsageIncludesSleepingPreviewsAndConfiguredReplicas(t *testing.T) {
 		}
 	}
 	u, err := ReadUsage(ctx, os)
-	if err != nil || u != (Usage{Services: 2, MemoryMB: 896, CPUMilli: 1600, Previews: 3}) {
+	if err != nil || u != (Usage{Services: 2, MemoryMB: 896, CPUMilli: 1600, CPURequestMilli: 400, Previews: 3}) {
 		t.Fatalf("usage=%+v,%v", u, err)
 	}
 }
@@ -81,7 +81,7 @@ func TestRawStoreQuotaExcludesPlatformServices(t *testing.T) {
 	platform.Platform = "valkey"
 	os, _ := setup(t, core.Org{MaxServices: 2, MaxMemoryMB: 512, MaxCPUMilli: 1000}, svc(1, 256, 500), platform)
 	u, err := ReadUsage(ctx, os)
-	if err != nil || u != (Usage{Services: 1, MemoryMB: 256, CPUMilli: 500}) {
+	if err != nil || u != (Usage{Services: 1, MemoryMB: 256, CPUMilli: 500, CPURequestMilli: 100}) {
 		t.Fatalf("raw store counted platform allocation in tenant quota: %+v, %v", u, err)
 	}
 	c := Checker{}

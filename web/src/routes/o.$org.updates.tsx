@@ -21,7 +21,7 @@ import { secretInputProps } from '@/lib/form'
 import { q, qk } from '@/lib/queries'
 import type { NodeUpdateState, UpdateNode, UpdateStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { PANEL_STEPS, fmtVersion, isActive, parseNotes, restartPending, updateErrorKey, validWindowTime } from '@/lib/updates'
+import { PANEL_STEPS, fmtVersion, isActive, parseNotes, restartPending, updateCheckState, updateErrorKey, validWindowTime } from '@/lib/updates'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
 import { ErrorState, PageHeader } from '@/components/common'
@@ -32,7 +32,7 @@ import { Button, Spinner } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader, Tile } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Switch, Tooltip } from '@/components/ui/menu'
-import { Field, Input } from '@/components/ui/input'
+import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/updates')({
@@ -106,19 +106,26 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
     mutationFn: api.checkUpdates,
     onSuccess: (r) => {
       qc.setQueryData(qk.updates, r)
-      toast(t.updates.checked)
+      if (updateCheckState(r) === 'error') toast(t.updates.errors[updateErrorKey(r.error_code)], 'danger')
+      else toast(t.updates.checked)
     },
     onError: (e) => toastError(t, e),
   })
   const errKey = updateErrorKey(s.error_code)
-  const latestBadge = s.dev ? null : s.available ? (
+  const checkState = updateCheckState(s)
+  const latestBadge = s.dev ? null : checkState === 'error' ? (
+    <Badge tone="warn">
+      <CircleAlert />
+      {t.updates.checkFailed}
+    </Badge>
+  ) : checkState === 'available' ? (
     <Badge tone="progress">{t.updates.available}</Badge>
-  ) : s.publishing ? (
+  ) : checkState === 'publishing' ? (
     <Badge tone="warn">
       <Loader2 />
       {t.updates.publishing}
     </Badge>
-  ) : s.latest ? (
+  ) : checkState === 'current' ? (
     <Badge tone="ok">
       <Check />
       {t.updates.upToDate}
@@ -172,9 +179,19 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
         </dl>
         {s.dev && <Callout>{t.updates.devBuildHint}</Callout>}
         {s.publishing && !s.dev && <Callout tone="warn" title={t.updates.publishing}>{t.updates.publishingHint(fmtVersion(s.latest))}</Callout>}
-        {s.error && (
-          <Callout tone="danger" title={t.updates.errors[errKey]}>
+        {checkState === 'error' && (
+          <Callout
+            tone="danger"
+            title={t.updates.errors[errKey]}
+          >
             <span className="font-mono text-xs">{s.error}</span>
+            {(['token_missing', 'token_invalid', 'app_unavailable', 'app_ambiguous'].includes(errKey)) && (
+              <div className="mt-2">
+                <Button size="sm" variant="outline" onClick={() => document.getElementById(errKey.startsWith('app_') ? 'upd-app' : 'upd-token')?.focus()}>
+                  {errKey.startsWith('app_') ? t.updates.token.configureApp : t.updates.token.configure}
+                </Button>
+              </div>
+            )}
           </Callout>
         )}
         {s.available && !s.signed && <Callout tone="warn" title={t.updates.unsigned}>{t.updates.unsignedHint}</Callout>}
@@ -629,14 +646,24 @@ function TokenCard({ s }: { s: UpdateStatus }) {
   const qc = useQueryClient()
   const [value, setValue] = React.useState('')
   const [clearing, setClearing] = React.useState(false)
+  const recheck = async () => {
+    try {
+      const result = await api.checkUpdates()
+      qc.setQueryData(qk.updates, result)
+      if (updateCheckState(result) === 'error') toast(t.updates.errors[updateErrorKey(result.error_code)], 'danger')
+    } catch (e) {
+      toastError(t, e)
+    }
+  }
   const set = useMutation({
     mutationFn: (token: string) => api.setUpdateToken(token),
     // Holds the token: never kept in the mutation cache.
     gcTime: 0,
-    onSuccess: (r) => {
+    onSuccess: async (r) => {
       qc.setQueryData(qk.updates, r)
       setValue('')
       toast(t.updates.token.saved)
+      await recheck()
     },
     onError: (e) => {
       if (!(e instanceof ApiError && e.field === 'token')) toastError(t, e)
@@ -644,16 +671,29 @@ function TokenCard({ s }: { s: UpdateStatus }) {
   })
   const clear = useMutation({
     mutationFn: api.clearUpdateToken,
-    onSuccess: (r) => {
+    onSuccess: async (r) => {
       qc.setQueryData(qk.updates, r)
       setClearing(false)
       toast(t.updates.token.cleared)
+      await recheck()
     },
     onError: (e) => toastError(t, e),
   })
   const st = s.settings
   const fieldErr = set.error instanceof ApiError && set.error.field === 'token' ? t.updates.token.invalid : undefined
   const savedHere = st.token_set && st.token_source === 'settings'
+  const installations = useQuery({ queryKey: ['update-app-installations'], queryFn: api.updateAppInstallations, staleTime: 30_000 })
+  const chooseApp = useMutation({
+    mutationFn: (id: number) => api.patchUpdateSettings({ app_installation_id: id }),
+    onSuccess: async (r) => {
+      qc.setQueryData(qk.updates, r)
+      await recheck()
+    },
+    onError: (e) => toastError(t, e),
+  })
+  const choices = installations.data
+  const selectedApp = st.app_installation_id || 0
+  const savedAppMissing = selectedApp > 0 && !choices?.items.some((i) => i.installation_id === selectedApp)
   return (
     <Card className="flex flex-col">
       <CardHeader
@@ -663,7 +703,7 @@ function TokenCard({ s }: { s: UpdateStatus }) {
           <span className="inline-flex flex-wrap items-center gap-2">
             {t.updates.token.title}
             {st.token_set ? (
-              <Badge tone="ok">{st.token_source === 'env' ? t.updates.token.sourceEnv : t.updates.token.sourceSettings}</Badge>
+              <Badge tone="ok">{st.token_source === 'app' ? t.updates.token.sourceApp : st.token_source === 'env' ? t.updates.token.sourceEnv : t.updates.token.sourceSettings}</Badge>
             ) : (
               <Badge tone="warn">{t.updates.token.none}</Badge>
             )}
@@ -671,6 +711,22 @@ function TokenCard({ s }: { s: UpdateStatus }) {
         }
         description={t.updates.token.description}
       />
+      <CardBody className="flex flex-col gap-3 px-5 pt-4">
+        {st.token_source === 'app' && <Callout tone="ok">{t.updates.token.usingApp(st.app_account || '', st.app_selected_installation_id || 0)}</Callout>}
+        <Field label={t.updates.token.appLabel} htmlFor="upd-app" hint={t.updates.token.appHint}>
+          <NativeSelect id="upd-app" value={selectedApp} disabled={chooseApp.isPending || installations.isPending} onChange={(e) => chooseApp.mutate(Number(e.target.value))}>
+            <option value={0}>{t.updates.token.appAuto}</option>
+            {savedAppMissing && <option value={selectedApp}>{t.updates.token.appMissing(selectedApp)}</option>}
+            {choices?.items.map((i) => <option key={i.installation_id} value={i.installation_id}>{i.account} · #{i.installation_id}</option>)}
+          </NativeSelect>
+        </Field>
+        {installations.error && <Callout tone="warn">{errorText(t, installations.error)}</Callout>}
+        {choices && choices.items.length === 0 && <p className="font-desc text-sm text-description">{t.updates.token.appEmpty(s.settings.repo)}</p>}
+        <div className="flex flex-wrap items-center gap-3">
+          {choices?.org_id && <a href={`/o/${choices.org_id}/settings`} className="text-sm text-subtitle underline underline-offset-4">{t.updates.token.appManage}</a>}
+          <Button size="sm" variant="ghost" loading={installations.isFetching} onClick={() => void installations.refetch()}>{t.updates.token.appRefresh}</Button>
+        </div>
+      </CardBody>
       <form
         className="flex flex-1 flex-col"
         onSubmit={(e) => {
@@ -683,7 +739,7 @@ function TokenCard({ s }: { s: UpdateStatus }) {
             label={t.updates.token.label}
             htmlFor="upd-token"
             error={fieldErr}
-            hint={savedHere && st.token_last4 ? t.updates.token.keep(st.token_last4) : st.token_source === 'env' ? t.updates.token.fromEnv : t.updates.token.none}
+            hint={savedHere && st.token_last4 ? t.updates.token.keep(st.token_last4) : st.token_source === 'env' ? t.updates.token.fromEnv : t.updates.token.optional}
           >
             <Input
               id="upd-token"

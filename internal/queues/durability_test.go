@@ -1,0 +1,206 @@
+package queues
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agent/valkey"
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+type execFunc func(context.Context, ...[][]byte) ([]*agentpb.ValkeyReply, error)
+
+func (f execFunc) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+	return f(ctx, cmds...)
+}
+
+func fsynced(local int64) *agentpb.ValkeyReply {
+	return &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{IsInt: true, Int: local}, {IsInt: true}}}
+}
+
+func TestDurableWriteFailuresAreUnknownAndNeverRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply *agentpb.ValkeyReply
+		err   error
+	}{
+		{"timeout count", fsynced(0), nil},
+		{"AOF disabled", &agentpb.ValkeyReply{Error: "ERR WAITAOF cannot be used when appendonly is disabled"}, nil},
+		{"unsupported", &agentpb.ValkeyReply{Error: "ERR unknown command WAITAOF"}, nil},
+		{"AOF error", &agentpb.ValkeyReply{Error: "MISCONF AOF write error: sensitive backend detail"}, nil},
+		{"invalid reply", &agentpb.ValkeyReply{Str: []byte("OK")}, nil},
+		{"connection lost", nil, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			ex := execFunc(func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+				calls++
+				return []*agentpb.ValkeyReply{{IsInt: true, Int: 1}, tc.reply}, tc.err
+			})
+			_, err := Ack(context.Background(), ex, Def{Env: "env", Name: "jobs"}, time.Now(), Outcome{}, "msg.1")
+			if !errors.Is(err, ErrDurabilityUnknown) || calls != 1 {
+				t.Fatalf("error=%v calls=%d", err, calls)
+			}
+			if strings.Contains(err.Error(), "sensitive") {
+				t.Fatal("backend detail escaped")
+			}
+		})
+	}
+}
+
+func TestPublishBatchSharesOnePersistenceBarrier(t *testing.T) {
+	calls := 0
+	ex := execFunc(func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+		calls++
+		if len(cmds) != 4 || string(cmds[3][0]) != "WAITAOF" {
+			t.Fatalf("commands=%v", cmds)
+		}
+		out := make([]*agentpb.ValkeyReply, 0, 4)
+		for i := 0; i < 3; i++ {
+			if string(cmds[i][0]) != "EVAL" {
+				t.Fatal("expected publish scripts")
+			}
+			out = append(out, &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{Str: []byte(fmt.Sprint(i))}, {IsInt: true}}})
+		}
+		return append(out, fsynced(1)), nil
+	})
+	out, err := PublishBatch(context.Background(), ex, Def{Env: "e", Name: "q"}, []New{{ID: "a"}, {ID: "b"}, {ID: "c"}}, time.Now(), 10)
+	if err != nil || len(out) != 3 || calls != 1 {
+		t.Fatalf("out=%v error=%v calls=%d", out, err, calls)
+	}
+}
+
+func TestWriteAndWAITAOFUseOneRESPConnection(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c := valkey.NewConn(ctx, client)
+	defer c.Close()
+	got := make(chan error, 1)
+	go func() {
+		r := bufio.NewReader(server)
+		read := func() ([]string, error) {
+			var n int
+			if _, err := fmt.Fscanf(r, "*%d\r\n", &n); err != nil {
+				return nil, err
+			}
+			out := make([]string, n)
+			for i := range n {
+				var size int
+				if _, err := fmt.Fscanf(r, "$%d\r\n", &size); err != nil {
+					return nil, err
+				}
+				b := make([]byte, size+2)
+				if _, err := io.ReadFull(r, b); err != nil {
+					return nil, err
+				}
+				out[i] = string(b[:size])
+			}
+			return out, nil
+		}
+		first, err := read()
+		if err == nil && first[0] != "EVAL" {
+			err = fmt.Errorf("first command: %v", first)
+		}
+		if err == nil {
+			var second []string
+			second, err = read()
+			if err == nil && strings.Join(second, " ") != "WAITAOF 1 0 5000" {
+				err = fmt.Errorf("second command: %v", second)
+			}
+		}
+		if err == nil {
+			_, err = io.WriteString(server, ":1\r\n*2\r\n:1\r\n:0\r\n")
+		}
+		got <- err
+	}()
+	ex := execFunc(func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) { return c.Pipeline(cmds) })
+	n, err := Ack(ctx, ex, Def{Env: "e", Name: "q"}, time.Now(), Outcome{}, "msg.1")
+	if err != nil || n != 1 {
+		t.Fatalf("ack=%d error=%v", n, err)
+	}
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPartialBatchReportsUncertainOutcome(t *testing.T) {
+	ex := execFunc(func(_ context.Context, _ ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+		return []*agentpb.ValkeyReply{{IsArray: true}, &agentpb.ValkeyReply{Error: "OOM command not allowed"}, fsynced(1)}, nil
+	})
+	_, err := PublishBatch(context.Background(), ex, Def{Env: "e", Name: "q"}, []New{{ID: "a"}, {ID: "b"}}, time.Now(), 10)
+	if !errors.Is(err, ErrDurabilityUnknown) {
+		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestDurableGenerationScopedWrites(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 27, 1, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))
+	for _, namespace := range []string{Prefix("env_preview"), "e-g:env_preview:abcdefghijklmnopqrst:"} {
+		t.Run(namespace, func(t *testing.T) {
+			d := Def{Env: "env_preview", Name: "jobs", Namespace: namespace}
+			alarm := AlarmDef(d.Env, time.Minute)
+			alarm.Namespace = namespace
+			for _, operation := range []struct {
+				name string
+				run  func(Execer) error
+			}{
+				{"publish", func(ex Execer) error {
+					_, _, err := Publish(ctx, ex, d, New{ID: "msg"}, now, 10)
+					return err
+				}},
+				{"batch", func(ex Execer) error {
+					_, err := PublishBatch(ctx, ex, d, []New{{ID: "first"}, {ID: "second"}}, now, 10)
+					return err
+				}},
+				{"alarm", func(ex Execer) error {
+					_, err := SetAlarm(ctx, ex, alarm, "scheduled", New{ID: "alarm"}, now.Add(time.Hour), now, 10)
+					return err
+				}},
+				{"delete generation", func(ex Execer) error { return DeleteNamespaceData(ctx, ex, namespace) }},
+			} {
+				t.Run(operation.name, func(t *testing.T) {
+					for _, acknowledged := range []int64{0, 1} {
+						calls := 0
+						ex := execFunc(func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+							calls++
+							if len(cmds) < 2 || string(cmds[len(cmds)-1][0]) != "WAITAOF" {
+								t.Fatal("write omitted its same-connection persistence barrier")
+							}
+							var replies []*agentpb.ValkeyReply
+							for _, cmd := range cmds[:len(cmds)-1] {
+								if string(cmd[2]) == "0" {
+									if string(cmd[3]) != namespace+"q:" {
+										t.Fatal("cleanup selected a different environment generation")
+									}
+									replies = append(replies, &agentpb.ValkeyReply{IsInt: true})
+									continue
+								}
+								// A generation's restricted ACL must permit both the message
+								// key and quota counter; a legacy day key makes sends fail.
+								if string(cmd[2]) != "2" || !strings.HasPrefix(string(cmd[3]), namespace+"q:") || string(cmd[4]) != namespace+"qday:20261026" {
+									t.Fatalf("message/quota keys escaped their generation: %q", cmd[2:5])
+								}
+								replies = append(replies, &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{Str: []byte("msg")}, {IsInt: true}}})
+							}
+							return append(replies, fsynced(acknowledged)), nil
+						})
+						err := operation.run(ex)
+						if calls != 1 || acknowledged == 0 && !errors.Is(err, ErrDurabilityUnknown) || acknowledged == 1 && err != nil {
+							t.Fatalf("fsynced=%d calls=%d error=%v", acknowledged, calls, err)
+						}
+					}
+				})
+			}
+		})
+	}
+}

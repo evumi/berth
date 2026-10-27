@@ -14,17 +14,20 @@ export function DialogContent({
   children,
   className,
   footer,
+  onCloseAutoFocus,
 }: {
   title: React.ReactNode
   description?: React.ReactNode
   children?: React.ReactNode
   footer?: React.ReactNode
   className?: string
+  onCloseAutoFocus?: (event: Event) => void
 }) {
   return (
     <D.Portal>
       <D.Overlay className="fixed inset-0 z-50 bg-overlay data-[state=open]:animate-fade-in" />
       <D.Content
+        onCloseAutoFocus={onCloseAutoFocus}
         // In a code editor that keeps Tab for indenting, the first Esc releases Tab (WCAG 2.1.2)
         // instead of closing the dialog and dropping what was typed; the next Esc closes it.
         onEscapeKeyDown={(e) => {

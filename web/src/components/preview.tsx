@@ -32,7 +32,7 @@ export function envLabel(t: Messages, e: Environment): string {
 }
 
 export function envTone(e: Environment): 'ok' | 'warn' | 'neutral' {
-  return e.status === 'pending_approval' ? 'warn' : e.status === 'sleeping' ? 'neutral' : 'ok'
+  return e.status === 'pending_approval' ? 'warn' : e.status !== 'active' ? 'neutral' : 'ok'
 }
 
 /** The pull request on GitHub, when a service of the project is connected to a GitHub repository. */
@@ -106,7 +106,7 @@ function usePreviewActions(org: string, project: string, env: Environment) {
     },
   })
   const wake = useMutation({
-    mutationFn: () => api.wakeEnvironment(org, env.id),
+    mutationFn: () => env.status === 'archived' ? api.resumeEnvironment(org, env.id) : api.wakeEnvironment(org, env.id),
     onSuccess: (u) => {
       patch(u)
       refresh()
@@ -210,20 +210,20 @@ export function PreviewBanner({
         </div>
       )}
 
-      {env.status === 'sleeping' && (
+      {['sleeping', 'archived', 'archiving'].includes(env.status) && (
         <div className="mx-4 mb-4 rounded-md border border-border-light bg-fill-weak px-3 py-2.5">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 gap-2">
               <Moon className="mt-0.5 size-4 shrink-0 text-description" />
               <div className="min-w-0 text-base">
-                <div className="font-medium text-title">{t.preview.sleepingTitle}</div>
-                <p className="mt-0.5 font-desc text-body">{t.preview.sleepingBody(idleHours || 24)}</p>
+                <div className="font-medium text-title">{env.status === 'archived' ? t.preview.archivedTitle : env.status === 'archiving' ? t.preview.archivingTitle : t.preview.sleepingTitle}</div>
+                <p className="mt-0.5 font-desc text-body">{env.status === 'archived' ? t.preview.archivedBody : env.status === 'archiving' ? t.preview.archivingBody : t.preview.sleepingBody(idleHours || 24)}</p>
               </div>
             </div>
-            {canWrite && (
+            {canWrite && env.status !== 'archiving' && (
               <Button size="sm" variant="primary" className="shrink-0 self-start sm:self-center" loading={wake.isPending} onClick={() => wake.mutate()}>
                 {!wake.isPending && <Sunrise />}
-                {t.project.wake}
+                {env.status === 'archived' ? t.preview.resume : t.project.wake}
               </Button>
             )}
           </div>

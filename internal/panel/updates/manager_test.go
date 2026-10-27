@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,7 +93,7 @@ func TestCheckFlow(t *testing.T) {
 	f.gh.set(func(g *fakeGitHub) { g.latest = "0.0.2" })
 	f.m.recheckSoon()
 	st = f.m.Check(ctx)
-	if st.ErrorCode != CodeTokenMissing || st.Available {
+	if st.Latest != "v0.0.2" || st.ErrorCode != CodeTokenMissing || st.Available {
 		t.Fatalf("no token: %+v", st)
 	}
 	// Token set, release not there yet: publishing.
@@ -123,6 +125,185 @@ func TestCheckFlow(t *testing.T) {
 	// Stored sealed.
 	if s, _ := f.store.UpdateSettings(ctx); bytes.Contains(s.TokenCipher, []byte(goodToken)) {
 		t.Fatal("token stored in clear")
+	}
+}
+
+func TestCheckFailureKeepsDiscoveredVersionWithoutOfferingInstall(t *testing.T) {
+	ctx := context.Background()
+	f := newMgr(t, "v0.0.3")
+	f.publish(t, "v0.0.4", true)
+	if _, err := f.m.SetToken(ctx, goodToken, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.m.Check(ctx); !st.Available || !st.Signed {
+		t.Fatalf("first release: %+v", st)
+	}
+	f.publish(t, "v0.0.5", true)
+	if _, err := f.m.ClearToken(ctx, "u"); err != nil {
+		t.Fatal(err)
+	}
+	// Clearing the token bypasses the 30 s cache and must not leave the old
+	// release installable or hide the version discovered through public npm.
+	st := f.m.Check(ctx)
+	if st.Latest != "v0.0.5" || st.Available || st.Signed || st.Publishing || st.Notes != "" || st.ErrorCode != CodeTokenMissing {
+		t.Fatalf("after token removal: %+v", st)
+	}
+	if err := f.m.StartUpgrade(ctx, "v0.0.5", false, "u"); err == nil {
+		t.Fatal("an unreadable release was offered for install")
+	}
+	if _, err := f.m.SetToken(ctx, goodToken, "u"); err != nil {
+		t.Fatal(err)
+	}
+	st = f.m.Check(ctx)
+	if !st.Available || !st.Signed || st.Latest != "v0.0.5" || st.Error != "" {
+		t.Fatalf("token restored: %+v", st)
+	}
+}
+
+type checkTransport func(*http.Request) (*http.Response, error)
+
+func (f checkTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCheckRefreshesTokenChangedDuringBackgroundCheck(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f := newMgr(t, "v0.0.3")
+	f.publish(t, "v0.0.5", true)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.m.client.HTTP = &http.Client{Transport: checkTransport(func(r *http.Request) (*http.Response, error) {
+		once.Do(func() {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		})
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	backgroundDone := make(chan struct{})
+	go func() {
+		defer close(backgroundDone)
+		f.m.runCheck(ctx)
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("background check did not start")
+	}
+	if _, err := f.m.SetToken(ctx, goodToken, "u"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	st := f.m.Check(ctx)
+	<-backgroundDone
+	if st.Latest != "v0.0.5" || !st.Available || st.Error != "" || f.gh.count("npm") != 2 {
+		t.Fatalf("token change did not refresh the in-flight check: %+v (npm calls=%d)", st, f.gh.count("npm"))
+	}
+}
+
+func TestCheckWaitsForBackgroundResult(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f := newMgr(t, "v0.0.3")
+	f.publish(t, "v0.0.5", true)
+	f.m.cfg.EnvToken = goodToken
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.m.client.HTTP = &http.Client{Transport: checkTransport(func(r *http.Request) (*http.Response, error) {
+		once.Do(func() {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		})
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	go f.m.runCheck(ctx)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("background check did not start")
+	}
+	result := make(chan Status, 1)
+	go func() { result <- f.m.Check(ctx) }()
+	select {
+	case st := <-result:
+		close(release)
+		t.Fatalf("manual check returned before the background result: %+v", st)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case st := <-result:
+		if st.Latest != "v0.0.5" || !st.Available || st.Error != "" || f.gh.count("npm") != 1 {
+			t.Fatalf("manual check did not reuse background result: %+v", st)
+		}
+	case <-ctx.Done():
+		t.Fatal("manual check did not finish")
+	}
+}
+
+func TestCheckWaitsForReplacementAlreadyStarted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f := newMgr(t, "v0.0.3")
+	old, replacement := make(chan struct{}), make(chan struct{})
+	f.m.mu.Lock()
+	f.m.checking = old
+	f.m.mu.Unlock()
+	done := make(chan Status, 1)
+	go func() { done <- f.m.Check(ctx) }()
+	select {
+	case <-done:
+		t.Fatal("returned before old check")
+	case <-time.After(20 * time.Millisecond):
+	}
+	f.m.mu.Lock()
+	f.m.checking = replacement
+	f.m.check.lastAttempt = f.m.now()
+	close(old)
+	f.m.mu.Unlock()
+	select {
+	case <-done:
+		t.Fatal("returned while replacement was in flight")
+	case <-time.After(20 * time.Millisecond):
+	}
+	f.m.mu.Lock()
+	f.m.check.latest, f.m.check.available, f.m.check.checkedAt = "v0.0.5", true, f.m.now()
+	f.m.checking = nil
+	close(replacement)
+	f.m.mu.Unlock()
+	select {
+	case s := <-done:
+		if !s.Available || s.Latest != "v0.0.5" {
+			t.Fatalf("stale result: %+v", s)
+		}
+	case <-ctx.Done():
+		t.Fatal("replacement did not wake manual check")
+	}
+}
+
+func TestSlowCheckUsesCompletionTimeForCache(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f := newMgr(t, "v0.0.3")
+	f.gh.set(func(g *fakeGitHub) { g.latest = "0.0.3" })
+	start := time.Now()
+	var elapsed atomic.Int64
+	f.m.cfg.Now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+	f.m.client.HTTP = &http.Client{Transport: checkTransport(func(r *http.Request) (*http.Response, error) {
+		elapsed.Add(int64(31 * time.Second))
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	s := f.m.Check(ctx)
+	if s.Latest != "v0.0.3" || s.Error != "" || f.gh.count("npm") != 1 {
+		t.Fatalf("slow check retried instead of completing: %+v", s)
+	}
+	f.m.Check(ctx)
+	if f.gh.count("npm") != 1 {
+		t.Fatal("slow result was not cached from completion")
 	}
 }
 

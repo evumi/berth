@@ -161,6 +161,20 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 		}
 		services[sv.ID] = *sv
 	}
+	// Certificates remain routable before the first deploy and while a preview is archived.
+	for _, d := range domains {
+		if _, ok := services[d.ServiceID]; ok || missing[d.ServiceID] {
+			continue
+		}
+		svc, err := r.store.Org(d.OrgID).Service(ctx, d.ServiceID)
+		if errors.Is(err, core.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return Input{}, err
+		}
+		services[svc.ID] = *svc
+	}
 	sleeping, err := r.sleepingEnvs(ctx, domains)
 	if err != nil {
 		return Input{}, err
@@ -217,7 +231,7 @@ func (r *Refresher) sleepingEnvs(ctx context.Context, domains []core.Domain) (ma
 		if err != nil {
 			return nil, fmt.Errorf("load environment %s: %w", d.EnvironmentID, err)
 		}
-		if e.Kind == core.EnvPreview && (e.Status == core.EnvSleeping || e.Status == core.EnvActive) {
+		if e.Kind == core.EnvPreview && (e.Status == core.EnvSleeping || e.Status == core.EnvActive || e.Status == core.EnvArchiving || e.Status == core.EnvArchived) {
 			out[e.ID] = true
 		}
 	}

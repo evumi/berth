@@ -3,6 +3,7 @@ package certs
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -165,9 +166,19 @@ func (m *Manager) DomainsChanged() {
 
 // Run syncs at start, on every DomainsChanged and every Interval until ctx ends.
 func (m *Manager) Run(ctx context.Context) error {
+	recoverPending := true
 	t := time.NewTicker(m.cfg.Interval)
 	defer t.Stop()
 	for {
+		if recoverPending {
+			if err := m.recoverProjectIssuance(ctx); err != nil {
+				if ctx.Err() == nil {
+					m.log.Warn("recover certificate requests", "err", err)
+				}
+			} else {
+				recoverPending = false
+			}
+		}
 		if err := m.Sync(ctx); err != nil && ctx.Err() == nil {
 			m.log.Warn("certificate sync", "err", err)
 		}
@@ -182,10 +193,12 @@ func (m *Manager) Run(ctx context.Context) error {
 
 // plan is one certificate the domains need.
 type plan struct {
-	id      string
-	name    string // hostname or *.parent
-	dns01   bool
-	domains []core.Domain
+	orgID, projectID string
+	request          *store.CertificateRequest
+	id               string
+	name             string // hostname or *.parent
+	dns01            bool
+	domains          []core.Domain
 }
 
 var hostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
@@ -218,7 +231,7 @@ func (m *Manager) plans(domains []core.Domain) []plan {
 		}
 	}
 	for i := range domains {
-		add(domains[i].Hostname, domains[i].Generated, &domains[i])
+		add(domains[i].Hostname, domains[i].Generated || domains[i].StorageEndpoint, &domains[i])
 	}
 	for _, h := range m.extraHosts() {
 		add(h, false, nil)
@@ -273,13 +286,32 @@ func (m *Manager) Sync(ctx context.Context) error {
 		byID[c.ID] = c
 	}
 	changed := false
+	var activate []core.Domain
 	now := m.cfg.Now()
 	var due []dueOrder
-	for _, p := range m.plans(domains) {
+	if err := m.ensurePlatformRequests(ctx, domains); err != nil {
+		m.log.Warn("enqueue platform certificates", "err", err)
+	}
+	managed, remaining, err := m.projectPlans(ctx, domains, certs)
+	if err != nil {
+		return err
+	}
+	plans := append(m.plans(remaining), managed...)
+	for _, p := range plans {
 		c, have := byID[p.id]
 		valid := have && len(c.CertPEM) > 0 && now.Before(c.NotAfter)
 		if valid && now.Before(c.RenewAfter) {
-			m.setStatus(ctx, p.domains, "issued", "")
+			if p.request != nil && p.request.Status != "issued" {
+				changed = true
+				if err := m.requestState(ctx, p.orgID, p.projectID, p.id, "deploying", "", time.Time{}, false); err != nil {
+					return err
+				}
+			}
+			for _, d := range p.domains {
+				if d.CertStatus != "issued" || d.CertError != "" {
+					activate = append(activate, d)
+				}
+			}
 			m.report(p, HostStatus{Status: "issued", NotAfter: c.NotAfter})
 			continue
 		}
@@ -291,6 +323,9 @@ func (m *Manager) Sync(ctx context.Context) error {
 			return ctx.Err()
 		}
 		now := m.cfg.Now()
+		if p.request != nil && now.Before(p.request.RetryAt) {
+			continue
+		}
 		if !m.mayOrder(p.id, o.org(), o.renewal, now) {
 			next, lastErr := m.retryState(p.id)
 			switch {
@@ -305,14 +340,39 @@ func (m *Manager) Sync(ctx context.Context) error {
 			continue
 		}
 		m.report(p, HostStatus{Status: "pending"})
-		err := m.obtain(ctx, p)
+		if !o.valid {
+			m.setStatus(ctx, p.domains, "issuing", "")
+		}
+		if p.request != nil {
+			if err := m.requestState(ctx, p.orgID, p.projectID, p.id, "issuing", "", now.Add(15*time.Minute), true, p.request.ProviderID); err != nil {
+				if errors.Is(err, core.ErrConflict) {
+					m.DomainsChanged()
+					continue
+				}
+				return err
+			}
+		}
+		orderCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		err := m.obtain(orderCtx, p)
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			msg := m.errText(err)
+			if p.request != nil {
+				msg = "DNS-01 issuance failed. Check DNS read/write permissions, authoritative DNS and ACME connectivity."
+				if errors.Is(err, context.DeadlineExceeded) {
+					msg = "Certificate issuance timed out after 10 minutes. Check DNS propagation and ACME connectivity."
+				}
+			}
 			next := m.failed(p.id, now, msg)
-			m.log.Warn("certificate order failed", "name", p.name, "retry_at", next, "err", err)
+			m.log.Warn("certificate order failed", "name", p.name, "retry_at", next, "err", msg)
+			if p.request != nil {
+				if err := m.requestState(ctx, p.orgID, p.projectID, p.id, "failed", msg, next, false); err != nil {
+					return err
+				}
+			}
 			if !o.valid {
 				m.setStatus(ctx, p.domains, "failed", msg)
 				m.report(p, HostStatus{Status: "failed", Error: msg, RetryAt: next})
@@ -322,7 +382,12 @@ func (m *Manager) Sync(ctx context.Context) error {
 			continue
 		}
 		m.succeeded(p.id)
-		m.setStatus(ctx, p.domains, "issued", "")
+		if p.request != nil {
+			if err := m.requestState(ctx, p.orgID, p.projectID, p.id, "deploying", "", time.Time{}, false); err != nil {
+				return err
+			}
+		}
+		activate = append(activate, p.domains...)
 		if cs, err := m.st.System().Certificates(ctx); err == nil {
 			for _, c := range cs {
 				if c.ID == p.id {
@@ -332,24 +397,68 @@ func (m *Manager) Sync(ctx context.Context) error {
 		}
 		changed = true
 	}
-	if changed && m.routes != nil {
-		if err := m.routes.RefreshRoutes(ctx); err != nil {
-			m.log.Warn("push routes after certificate change", "err", err)
+	if changed || len(activate) > 0 {
+		m.setStatus(ctx, activate, "deploying", "")
+		if m.routes != nil {
+			if err := m.routes.RefreshRoutes(ctx); err != nil {
+				m.setStatus(ctx, activate, "deploying", "Certificate issued; waiting for ingress confirmation. The next certificate sync retries automatically.")
+				m.log.Warn("push routes after certificate change", "err", err)
+				return err
+			}
+		}
+		// The signed certificate is now included in an acknowledged route refresh.
+		// Existing nodes marked degraded/offline still recover through normal node reconciliation.
+		for i := range activate {
+			activate[i].CertStatus = "deploying"
+		}
+		m.setStatus(ctx, activate, "issued", "")
+		if err := m.activateProjectCertificates(ctx); err != nil {
+			return err
 		}
 	}
+
 	return nil
 }
 
 func (m *Manager) obtain(ctx context.Context, p plan) error {
-	certPEM, keyPEM, err := m.issuer.Obtain(ctx, []string{p.name}, p.dns01)
+	var certPEM, keyPEM []byte
+	var err error
+	if p.request != nil {
+		token, e := m.providerCredentials(ctx, p.orgID, p.projectID, p.request.ProviderID)
+		if e != nil {
+			return e
+		}
+		iss, ok := m.issuer.(dnsIssuer)
+		if !ok {
+			return errors.New("DNS issuer unavailable")
+		}
+		certPEM, keyPEM, err = iss.ObtainDNS(ctx, []string{p.name}, token)
+	} else {
+		certPEM, keyPEM, err = m.issuer.Obtain(ctx, []string{p.name}, p.dns01)
+	}
 	if err != nil {
 		return err
 	}
+	return m.saveCertificate(ctx, p.id, p.orgID, p.projectID, []string{p.name}, certPEM, keyPEM, p.request != nil)
+}
+func (m *Manager) saveCertificate(ctx context.Context, id, org, project string, names []string, certPEM, keyPEM []byte, managed ...bool) error {
 	leaf, err := leafOf(certPEM)
 	if err != nil {
 		return err
 	}
-	cipher, nonce, err := m.keys.SealCertKey(p.id, keyPEM)
+	if _, err = tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		return errors.New("CA returned a mismatched private key")
+	}
+	for _, name := range names {
+		covered := false
+		for _, san := range leaf.DNSNames {
+			covered = covered || strings.EqualFold(name, san)
+		}
+		if !covered {
+			return errors.New("CA returned a certificate without the requested name")
+		}
+	}
+	cipher, nonce, err := m.keys.SealCertKey(id, keyPEM)
 	if err != nil {
 		return fmt.Errorf("seal key: %w", err)
 	}
@@ -357,15 +466,8 @@ func (m *Manager) obtain(ctx context.Context, p plan) error {
 	if at, ok := m.issuer.RenewAt(ctx, leaf); ok && at.Before(leaf.NotAfter) {
 		renew = at
 	}
-	c := &core.Certificate{
-		ID: p.id, Domains: []string{p.name}, CertPEM: certPEM, KeyCipher: cipher, KeyNonce: nonce,
-		NotAfter: leaf.NotAfter, RenewAfter: renew, UpdatedAt: m.cfg.Now(),
-	}
-	if err := m.st.System().UpsertCertificate(ctx, c); err != nil {
-		return fmt.Errorf("store certificate: %w", err)
-	}
-	m.log.Info("certificate issued", "name", p.name, "not_after", leaf.NotAfter, "renew_after", renew)
-	return nil
+	c := &core.Certificate{DNSManaged: len(managed) > 0 && managed[0], ID: id, OrgID: org, ProjectID: project, Domains: names, CertPEM: certPEM, KeyCipher: cipher, KeyNonce: nonce, NotAfter: leaf.NotAfter, RenewAfter: renew, UpdatedAt: m.cfg.Now()}
+	return m.st.System().UpsertCertificate(ctx, c)
 }
 
 func leafOf(certPEM []byte) (*x509.Certificate, error) {
@@ -411,6 +513,9 @@ type dueOrder struct {
 
 // org is the tenant that asked for the name ("" for the panel's own names).
 func (o dueOrder) org() string {
+	if o.plan.orgID != "" {
+		return o.plan.orgID
+	}
 	if len(o.plan.domains) == 0 {
 		return ""
 	}

@@ -71,9 +71,10 @@ type QueueInput struct {
 
 // scope is an environment of the project with the capability on.
 type scope struct {
-	os   store.OrgStore
-	env  *core.Environment
-	caps map[string]bool
+	namespace string
+	os        store.OrgStore
+	env       *core.Environment
+	caps      map[string]bool
 }
 
 func (m *Manager) scope(ctx context.Context, orgID, projectID, envID, capability string) (*scope, error) {
@@ -82,7 +83,7 @@ func (m *Manager) scope(ctx context.Context, orgID, projectID, envID, capability
 	if err != nil {
 		return nil, err
 	}
-	if env.ProjectID != projectID || env.Status == core.EnvDeleted {
+	if env.ProjectID != projectID || env.Status.RemovesData() {
 		return nil, fmt.Errorf("environment %s: %w", envID, core.ErrNotFound)
 	}
 	caps, err := capSet(ctx, os, projectID)
@@ -92,7 +93,13 @@ func (m *Manager) scope(ctx context.Context, orgID, projectID, envID, capability
 	if !caps[capability] {
 		return nil, disabled(capability)
 	}
-	return &scope{os: os, env: env, caps: caps}, nil
+	namespace := Prefix(env.ID)
+	if u, err := os.ValkeyUser(ctx, env.ID); err == nil {
+		namespace = UserPrefix(u)
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return nil, err
+	}
+	return &scope{os: os, env: env, caps: caps, namespace: namespace}, nil
 }
 
 // valkey is the project's running Valkey (ErrNotReady otherwise).
@@ -111,11 +118,18 @@ func (m *Manager) valkey(ctx context.Context, sc *scope) (adminExec, error) {
 	if err != nil {
 		return adminExec{}, err
 	}
+	u, _, err := m.ensureUser(ctx, sc.os, sc.env, pv)
+	if err != nil {
+		return adminExec{}, err
+	}
+	sc.namespace = UserPrefix(u)
 	return adminExec{m, t}, nil
 }
 
 func engineErr(err error) error {
 	switch {
+	case errors.Is(err, queues.ErrDurabilityUnknown):
+		return &Error{Status: http.StatusServiceUnavailable, Code: "durability_unknown", Message: queues.ErrDurabilityUnknown.Error()}
 	case errors.Is(err, queues.ErrFull):
 		return errQueueFull
 	case errors.Is(err, queues.ErrQuota):
@@ -165,7 +179,7 @@ func (m *Manager) Queues(ctx context.Context, orgID, projectID, envID string) ([
 		}
 		v := view(&defs[i], names)
 		if vkErr == nil {
-			if st, _, err := queues.ReadStats(ctx, ex, def(&defs[i]), now); err == nil {
+			if st, _, err := queues.ReadStats(ctx, ex, sc.def(&defs[i]), now); err == nil {
 				v.Stats = st
 			}
 		}
@@ -197,7 +211,7 @@ func (m *Manager) Queue(ctx context.Context, orgID, projectID, envID, name strin
 	}
 	v := view(q, m.serviceNames(ctx, sc))
 	if ex, err := m.valkey(ctx, sc); err == nil {
-		if st, series, err := queues.ReadStats(ctx, ex, def(q), m.now()); err == nil {
+		if st, series, err := queues.ReadStats(ctx, ex, sc.def(q), m.now()); err == nil {
 			v.Stats, v.Series = st, series
 		}
 	}
@@ -363,7 +377,7 @@ func (m *Manager) DeleteQueue(ctx context.Context, orgID, projectID, envID, name
 	}
 	m.envChanged(orgID, sc.env.ID)
 	if ex, err := m.valkey(ctx, sc); err == nil {
-		if err := queues.DeleteData(ctx, ex, def(q)); err != nil {
+		if err := queues.DeleteData(ctx, ex, sc.def(q)); err != nil {
 			m.log().Warn("delete queue data", "environment", sc.env.ID, "queue", q.Name, "err", err)
 		}
 	}
@@ -406,7 +420,7 @@ func (m *Manager) SendMessage(ctx context.Context, orgID, projectID, envID, name
 	if err != nil {
 		return nil, err
 	}
-	got, dup, err := queues.Publish(ctx, ex, def(q), queues.New{ID: id, Sealed: sealed, Size: len(msg.Payload.Body), Delay: msg.Delay,
+	got, dup, err := queues.Publish(ctx, ex, sc.def(q), queues.New{ID: id, Sealed: sealed, Size: len(msg.Payload.Body), Delay: msg.Delay,
 		DedupID: msg.DedupID}, m.now(), m.queueMessagesPerDay())
 	if err != nil {
 		return nil, engineErr(err)
@@ -476,7 +490,7 @@ func (m *Manager) Message(ctx context.Context, orgID, projectID, envID, name, id
 	if !queues.ValidID(id) {
 		return nil, errMsgNotFound
 	}
-	in, err := queues.GetMessage(ctx, ex, def(q), id)
+	in, err := queues.GetMessage(ctx, ex, sc.def(q), id)
 	if err != nil {
 		return nil, engineErr(err)
 	}
@@ -495,11 +509,11 @@ func (m *Manager) Message(ctx context.Context, orgID, projectID, envID, name, id
 
 // Deliveries returns the newest delivery records.
 func (m *Manager) Deliveries(ctx context.Context, orgID, projectID, envID, name string, limit int) ([]queues.Delivery, error) {
-	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
 	if err != nil {
 		return nil, err
 	}
-	return queues.Deliveries(ctx, ex, def(q), limit)
+	return queues.Deliveries(ctx, ex, sc.def(q), limit)
 }
 
 // DeadView is a dead-lettered message (no body).
@@ -507,7 +521,7 @@ type DeadView = MessageView
 
 // DeadLetters lists the DLQ newest first; cursor is the previous page's next.
 func (m *Manager) DeadLetters(ctx context.Context, orgID, projectID, envID, name, cursor string, limit int) ([]DeadView, string, error) {
-	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
 	if err != nil {
 		return nil, "", err
 	}
@@ -515,7 +529,7 @@ func (m *Manager) DeadLetters(ctx context.Context, orgID, projectID, envID, name
 	if err != nil {
 		return nil, "", err
 	}
-	ins, next, err := queues.DeadLetters(ctx, ex, def(q), off, limit)
+	ins, next, err := queues.DeadLetters(ctx, ex, sc.def(q), off, limit)
 	if err != nil {
 		return nil, "", err
 	}
@@ -571,13 +585,13 @@ func (m *Manager) Replay(ctx context.Context, orgID, projectID, envID, name stri
 	if err := checkIDs(ids, all); err != nil {
 		return 0, err
 	}
-	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
 	if err != nil {
 		return 0, err
 	}
 	total := 0
 	for i := 0; i < 100; i++ { // all: 1000 per call
-		n, err := queues.Replay(ctx, ex, def(q), m.now(), all, ids...)
+		n, err := queues.Replay(ctx, ex, sc.def(q), m.now(), all, ids...)
 		total += n
 		if err != nil {
 			return total, engineErr(err)
@@ -594,13 +608,13 @@ func (m *Manager) Purge(ctx context.Context, orgID, projectID, envID, name strin
 	if err := checkIDs(ids, all); err != nil {
 		return 0, err
 	}
-	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
 	if err != nil {
 		return 0, err
 	}
 	total := 0
 	for i := 0; i < 100; i++ {
-		n, err := queues.Purge(ctx, ex, def(q), all, ids...)
+		n, err := queues.Purge(ctx, ex, sc.def(q), all, ids...)
 		total += n
 		if err != nil {
 			return total, engineErr(err)
@@ -680,7 +694,7 @@ func (m *Manager) Alarms(ctx context.Context, orgID, projectID, envID, cursor st
 	if err != nil {
 		return v, nil // definitions only while the Valkey is not ready
 	}
-	d := def(q)
+	d := sc.def(q)
 	if st, series, err := queues.ReadStats(ctx, ex, d, m.now()); err == nil {
 		v.Stats, v.Series = st, series
 	}
@@ -751,11 +765,11 @@ func (m *Manager) CancelAlarm(ctx context.Context, orgID, projectID, envID, key 
 	if !queues.ValidAlarmKey(key) {
 		return errAlarmNotFound
 	}
-	_, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, queues.AlarmQueue)
+	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, queues.AlarmQueue)
 	if err != nil {
 		return err
 	}
-	if err := queues.CancelAlarm(ctx, ex, def(q), key); err != nil {
+	if err := queues.CancelAlarm(ctx, ex, sc.def(q), key); err != nil {
 		if errors.Is(err, queues.ErrNotFound) {
 			return errAlarmNotFound
 		}

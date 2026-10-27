@@ -9,6 +9,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/scheduler"
 )
 
 func statefulVol(s *core.Service) {
@@ -193,6 +194,42 @@ func TestVolumeOverlapBlueGreenOnOneNode(t *testing.T) {
 	}
 }
 
+func TestFirstSharedVolumePlacementUsesAggregateCPUCapacity(t *testing.T) {
+	e := newTestEnv(t, 2)
+	e.stop()
+	ctx := context.Background()
+	shrinkNode(t, e, "node1", func(n *core.Node) { n.CPUMilli = 1000 })
+	shrinkNode(t, e, "node2", func(n *core.Node) { n.CPUMilli, n.MemoryMB = 1000, 4000 })
+	if err := e.st.Org("other").CreateInstance(ctx, &core.Instance{ID: "busy", NodeID: "node1", State: core.InstanceHealthy, Resources: &core.Resources{CPURequestMilli: 400}}); err != nil {
+		t.Fatal(err)
+	}
+	sched := scheduler.New(e.st.System(), nil)
+	sched.SetReservationStore(e.st)
+	e.o.placer = sched
+	svc := e.service("svc_up", func(s *core.Service) {
+		s.Volumes = []core.Volume{{Name: "uploads", MountPath: "/uploads"}}
+		s.VolumeOverlap, s.Replicas = true, 2
+		s.Resources.CPURequestMilli = 400
+	})
+	r := &run{o: e.o, os: e.st.Org(e.org), svc: svc, dep: &core.Deployment{ID: "first", OrgID: e.org}, env: &core.Environment{ID: e.env}}
+	defer r.releaseReservations()
+	nodes, err := r.place(ctx, 2)
+	if err != nil || len(nodes) != 2 || nodes[0].ID != "node2" || nodes[1].ID != "node2" {
+		t.Fatalf("shared volumes must land together on the CPU-capable node: nodes=%v err=%v", nodes, err)
+	}
+	// Both starting rows consume their holds; no extra placement may overbook either node.
+	for i, node := range nodes {
+		if err := r.persistStarting(ctx, &core.Instance{ID: []string{"first", "second"}[i], DeploymentID: "first", NodeID: node.ID, State: core.InstanceStarting, Resources: &svc.Resources}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, release, err := sched.ReservePlace(ctx, 1, core.Resources{CPURequestMilli: 100}, []string{"node2"}, nil, false)
+	if err != nil {
+		t.Fatalf("starting rows and pending holds were double-counted: %v", err)
+	}
+	release("", nil)
+}
+
 // When the volume node cannot run the service, the deployment fails instead of starting on
 // empty volumes elsewhere, and the old version is untouched.
 func TestVolumeNodeOfflineDoesNotMove(t *testing.T) {
@@ -237,5 +274,27 @@ func TestVolumeNodeRemovedReleasesPin(t *testing.T) {
 	}
 	if !strings.Contains(e.events(d2.ID), "has been removed") {
 		t.Fatal(e.events(d2.ID))
+	}
+}
+
+// A managed object store must never silently replace lost data with an empty volume.
+func TestStorageRemovedVolumeNodeFailsClosed(t *testing.T) {
+	e := newTestEnv(t, 2)
+	e.service("svc_storage", func(s *core.Service) { statefulVol(s); s.Platform = core.PlatformStorage })
+	shrinkNode(t, e, "node1", func(n *core.Node) { n.MemoryMB = 100 })
+	first := e.queue("svc_storage", nil)
+	e.wait(first.ID, core.DeployLive)
+	e.settle()
+	node := e.instances(first.ID)[0].NodeID
+	if err := e.st.System().DeleteNode(context.Background(), node); err != nil {
+		t.Fatal(err)
+	}
+	second := e.queue("svc_storage", nil)
+	e.wait(second.ID, core.DeployFailed)
+	if pin, _ := e.st.Org(e.org).VolumeNode(context.Background(), "svc_storage", e.env); pin != node {
+		t.Fatalf("lost data pin: %q", pin)
+	}
+	if !strings.Contains(e.events(second.ID), "restore its data") {
+		t.Fatal(e.events(second.ID))
 	}
 }

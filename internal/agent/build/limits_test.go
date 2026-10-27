@@ -77,18 +77,18 @@ func TestBuildkitdRecreatedOnLimitChange(t *testing.T) {
 	if a.limitsKey() == b.limitsKey() {
 		t.Fatal("different limits, same key")
 	}
-	labels := map[string]string{labelImage: "img", labelMode: string(ModeStandard), LabelBuildkit: "1", LabelOrg: "orgA", labelLimits: a.limitsKey()}
-	if !daemonCurrent(labels, "orgA", ModeStandard, "img", a.limitsKey()) {
+	labels := map[string]string{labelImage: "img", labelMode: string(ModeStandard), LabelBuildkit: "1", LabelOrg: "orgA", labelLimits: a.limitsKey(), labelRuntime: a.spec(ModeStandard).runtimeKey()}
+	if !daemonCurrent(labels, "orgA", ModeStandard, "img", a.limitsKey(), a.spec(ModeStandard).runtimeKey()) {
 		t.Fatal("matching container not current")
 	}
-	if daemonCurrent(labels, "orgA", ModeStandard, "img", b.limitsKey()) {
+	if daemonCurrent(labels, "orgA", ModeStandard, "img", b.limitsKey(), b.spec(ModeStandard).runtimeKey()) {
 		t.Fatal("container with old limits kept")
 	}
 	delete(labels, labelLimits)
-	if daemonCurrent(labels, "orgA", ModeStandard, "img", a.limitsKey()) {
+	if daemonCurrent(labels, "orgA", ModeStandard, "img", a.limitsKey(), a.spec(ModeStandard).runtimeKey()) {
 		t.Fatal("container without a limits label kept")
 	}
-	if daemonCurrent(nil, "orgA", ModeStandard, "img", a.limitsKey()) {
+	if daemonCurrent(nil, "orgA", ModeStandard, "img", a.limitsKey(), a.spec(ModeStandard).runtimeKey()) {
 		t.Fatal("container without labels kept")
 	}
 }

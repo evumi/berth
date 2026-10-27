@@ -21,34 +21,43 @@ import (
 // environment) or at shutdown (panelCtx done): then the run is left as it is for Recover.
 func (m *Manager) execute(rctx, panelCtx context.Context, a *activeRun, r store.CronRun) {
 	os := m.Store.Org(r.OrgID)
-	j, err := os.CronJob(rctx, r.JobID)
-	if err != nil {
-		return // deleted with its runs
-	}
-	m.mu.Lock()
-	a.kind = j.Kind
-	m.mu.Unlock()
-	r.Status, r.StartedAt = store.RunRunning, m.now()
-	if err := os.UpdateCronRun(rctx, &r, store.RunQueued); err != nil {
-		return // cancelled while queued, or gone
-	}
-	go m.watch(rctx, a, os)
-
 	var res result
-	switch j.Kind {
-	case "command":
-		res = m.runCommand(rctx, os, a, j, &r)
-	case "http":
-		res = m.runHTTP(rctx, os, a, j, &r)
-	default:
-		res = result{status: store.RunFailed, err: "unknown job kind " + j.Kind}
+	if r.Status == store.RunRunning || r.Status == store.RunRecovering {
+		go m.watch(rctx, a, os)
+		res = m.reconcileCommand(rctx, a, &r)
+	} else {
+		j, err := os.CronJob(rctx, r.JobID)
+		if err != nil {
+			return
+		}
+		m.mu.Lock()
+		a.kind = j.Kind
+		m.mu.Unlock()
+		r.Status, r.StartedAt = store.RunRunning, m.now()
+		r.ExecutionKind, r.TimeoutSeconds = j.Kind, j.TimeoutSeconds
+		if err := os.UpdateCronRun(rctx, &r, store.RunQueued); err != nil {
+			return
+		}
+		go m.watch(rctx, a, os)
+		switch r.ExecutionKind {
+		case "command":
+			res = m.runCommand(rctx, os, a, j, &r)
+		case "http":
+			res = m.runHTTP(rctx, os, a, j, &r)
+		default:
+			res = result{status: store.RunFailed, err: "unknown job kind " + r.ExecutionKind}
+		}
 	}
+	if res.status == "" {
+		return
+	}
+
 	if panelCtx.Err() != nil && !res.final {
-		return // shutdown: Recover fails it and removes its container at the next start
+		return // shutdown: the next panel resumes observation of the original execution
 	}
 	select {
 	case <-a.cancelReq:
-		if res.status != store.RunSucceeded {
+		if res.status != store.RunSucceeded && res.status != store.RunResultUnknown {
 			res.status, res.err = store.RunCancelled, "cancelled"
 			if a.why != "" {
 				res.err = "cancelled: " + a.why
@@ -58,8 +67,18 @@ func (m *Manager) execute(rctx, panelCtx context.Context, a *activeRun, r store.
 	}
 	r.Status, r.FinishedAt, r.Error = res.status, m.now(), res.err
 	r.ExitCode, r.HTTPStatus = res.exit, res.http
-	if err := os.UpdateCronRun(context.WithoutCancel(rctx), &r, store.RunRunning); err != nil && !errors.Is(err, core.ErrNotFound) {
-		m.log().Warn("cron run result", "run", r.ID, "err", err)
+	if err := os.UpdateCronRun(context.WithoutCancel(rctx), &r, store.RunRunning, store.RunRecovering); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			// A removed job/environment no longer owns retained execution evidence.
+			m.removeDeletedExecution(&r)
+		} else {
+			m.log().Warn("cron run result", "run", r.ID, "err", err)
+		}
+		return
+	}
+	// Keep the agent's evidence until the final result has committed on the panel.
+	if r.ExecutionKind == "command" && r.NodeID != "" && r.Status != store.RunResultUnknown && m.Orch != nil {
+		m.Orch.QueueJobRemoval(r.NodeID, r.OrgID, r.ID)
 	}
 }
 
@@ -117,7 +136,7 @@ func (m *Manager) runCommand(ctx context.Context, os store.OrgStore, a *activeRu
 		return result{status: store.RunFailed, err: "could not prepare the job: " + safeErr(err)}
 	}
 	red := deploy.NewRedactor(tgt.Redact)
-	r.NodeID = tgt.Node.ID
+	r.NodeID, r.DeploymentID = tgt.Node.ID, tgt.Deployment.ID
 	m.mu.Lock()
 	a.node = tgt.Node.ID
 	m.mu.Unlock()
@@ -162,31 +181,31 @@ func (m *Manager) runCommand(ctx context.Context, os store.OrgStore, a *activeRu
 	timeout := time.Duration(j.TimeoutSeconds) * time.Second
 	sctx, scancel := context.WithTimeout(ctx, timeout+sendMargin)
 	defer scancel()
-	start := time.Now()
 	res, err := m.Agents.Send(sctx, tgt.Node.ID, &agentpb.PanelMessage{RequestId: reqID, Cmd: &agentpb.PanelMessage_RunJob{RunJob: &agentpb.RunJob{
-		JobId: j.ID, RunId: r.ID, Container: tgt.Container, TimeoutSeconds: int32(j.TimeoutSeconds),
+		JobId: j.ID, RunId: r.ID, Container: tgt.Container, TimeoutSeconds: int32(j.TimeoutSeconds), Recoverable: true,
 	}}})
 	close(stop)
 	<-fwd
 	if err != nil {
-		// The agent may still run it (the panel stopped waiting): make sure it goes.
-		node, org, run := tgt.Node.ID, r.OrgID, r.ID
-		go func() { _ = m.Orch.RemoveJob(node, org, run) }()
-		if sctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
-			return result{status: store.RunTimedOut, err: fmt.Sprintf("no answer from node %s within the timeout", tgt.Node.ID)}
+		if ctx.Err() != nil {
+			return result{}
 		}
-		return result{status: store.RunFailed, err: "could not run the job on node " + tgt.Node.ID + ": " + red.String(safeErr(err))}
+		m.logLine(ctx, os, r.ID, "==> Connection interrupted; recovering the original execution without restarting it")
+		return m.reconcileCommand(ctx, a, r)
 	}
-	if !res.GetOk() {
-		msg := red.String(res.GetError())
-		if strings.Contains(msg, "unsupported command") || strings.Contains(msg, "unknown command") {
-			msg = "node " + tgt.Node.ID + " runs an agent too old for cron jobs; update it"
-		}
-		m.logLine(ctx, os, r.ID, "==> Failed: "+msg)
-		return result{status: store.RunFailed, err: msg, final: true}
+	if !res.GetOk() || res.GetRunJob() == nil {
+		// Starting the container and retaining its result are separate operations. An
+		// error response can follow a successful start, so it is not proof of failure.
+		m.logLine(ctx, os, r.ID, "==> The node returned no confirmed result; checking the original execution")
+		return m.reconcileCommand(ctx, a, r)
 	}
-	jr := res.GetRunJob()
-	took := time.Since(start).Round(100 * time.Millisecond)
+	return m.commandResult(ctx, os, r, res.GetRunJob())
+}
+
+func (m *Manager) commandResult(ctx context.Context, os store.OrgStore, r *store.CronRun, jr *agentpb.RunJobResult) result {
+	if jr == nil {
+		return result{status: store.RunResultUnknown, err: "the node returned no execution result", final: true}
+	}
 	if n := jr.GetLinesOmitted(); n > 0 {
 		m.logLine(ctx, os, r.ID, fmt.Sprintf("==> %d output lines were over the limit and not kept", n))
 	}
@@ -194,20 +213,21 @@ func (m *Manager) runCommand(ctx context.Context, os store.OrgStore, a *activeRu
 	switch {
 	case jr.GetCancelled():
 		out.status, out.err = store.RunCancelled, "cancelled"
-		m.logLine(ctx, os, r.ID, fmt.Sprintf("==> Cancelled after %s", took))
 	case jr.GetTimedOut():
-		out.status, out.err = store.RunTimedOut, fmt.Sprintf("did not finish within %s and was stopped", timeout)
-		m.logLine(ctx, os, r.ID, "==> Timed out: "+out.err)
+		out.status, out.err = store.RunTimedOut, "the execution exceeded its timeout and was stopped"
 	case jr.GetExitCode() == 0:
 		out.status, out.exit = store.RunSucceeded, intp(0)
-		m.logLine(ctx, os, r.ID, fmt.Sprintf("==> Exited with code 0 after %s", took))
 	default:
 		out.status, out.exit = store.RunFailed, intp(int(jr.GetExitCode()))
 		out.err = fmt.Sprintf("exited with code %d", jr.GetExitCode())
 		if jr.GetOomKilled() {
 			out.err += " (out of memory)"
 		}
-		m.logLine(ctx, os, r.ID, fmt.Sprintf("==> Exited with code %d after %s", jr.GetExitCode(), took))
+	}
+	if out.exit != nil {
+		m.logLine(ctx, os, r.ID, fmt.Sprintf("==> Exited with code %d", *out.exit))
+	} else {
+		m.logLine(ctx, os, r.ID, "==> "+out.err)
 	}
 	return out
 }
@@ -226,7 +246,7 @@ func (m *Manager) runHTTP(ctx context.Context, os store.OrgStore, a *activeRun, 
 	if err != nil {
 		return result{status: store.RunFailed, err: err.Error()}
 	}
-	r.NodeID = inst.NodeID
+	r.NodeID, r.DeploymentID = inst.NodeID, inst.DeploymentID
 	m.mu.Lock()
 	a.node = inst.NodeID
 	m.mu.Unlock()
@@ -270,9 +290,9 @@ func (m *Manager) runHTTP(ctx context.Context, os store.OrgStore, a *activeRun, 
 	}}})
 	if err != nil {
 		if ctx.Err() != nil {
-			return result{status: store.RunCancelled, err: "cancelled"}
+			return result{status: store.RunResultUnknown, err: "the HTTP response was lost; cancellation does not prove that the handler stopped"}
 		}
-		return result{status: store.RunFailed, err: "could not reach node " + inst.NodeID + ": " + red.String(safeErr(err))}
+		return result{status: store.RunResultUnknown, err: "the HTTP response was lost; this run will not be sent again"}
 	}
 	if !res.GetOk() {
 		msg := red.String(res.GetError())
@@ -289,10 +309,7 @@ func (m *Manager) runHTTP(ctx context.Context, os store.OrgStore, a *activeRun, 
 		if msg == "" {
 			msg = "no response"
 		}
-		status := store.RunFailed
-		if strings.Contains(strings.ToLower(msg), "timeout") || strings.Contains(msg, "deadline") {
-			status = store.RunTimedOut
-		}
+		status := store.RunResultUnknown
 		m.logLine(ctx, os, r.ID, fmt.Sprintf("<== %s after %d ms", msg, hr.GetDurationMs()))
 		return result{status: status, err: msg, final: true}
 	}
@@ -359,6 +376,16 @@ func safeErr(err error) string {
 // RunJob then answers cancelled), an HTTP job by ending its wait.
 func (m *Manager) requestCancel(a *activeRun, why string) {
 	a.cancelOnce.Do(func() {
+		// Persist the intent before sending it; an acknowledgement may be lost too.
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		os := m.Store.Org(a.org)
+		if r, err := os.CronRun(ctx, a.id); err == nil && !r.Finished() {
+			r.CancelRequested = true
+			if err := os.UpdateCronRun(ctx, r, store.RunRunning, store.RunRecovering); err != nil {
+				m.log().Warn("record cron cancellation", "run", a.id, "err", err)
+			}
+		}
+		cancel()
 		a.why = why
 		close(a.cancelReq)
 		m.mu.Lock()
@@ -369,25 +396,9 @@ func (m *Manager) requestCancel(a *activeRun, why string) {
 			return
 		}
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			var runID string
-			m.mu.Lock()
-			for id, x := range m.active {
-				if x == a {
-					runID = id
-				}
-			}
-			m.mu.Unlock()
-			if _, err := m.Agents.Send(ctx, node, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_CancelJob{CancelJob: &agentpb.CancelJob{RunId: runID}}}); err != nil {
-				m.log().Warn("cancel a cron run", "run", runID, "node", node, "err", err)
-			}
-			// The agent stops it within its grace; past that the panel stops waiting.
-			select {
-			case <-a.done:
-			case <-time.After(cancelGrace + 30*time.Second):
-				a.cancel()
-			}
+			m.sendCancel(context.Background(), a)
+			// Observation keeps retrying a persisted cancellation after reconnection.
+			// Do not delete the execution merely because this acknowledgement was lost.
 		}()
 	})
 }

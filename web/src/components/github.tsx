@@ -176,7 +176,7 @@ export function ConnectGitHubEmpty({ org, canConnect, returnTo }: { org: string;
 /** Not a platform admin and no app: who to ask, and a link to give them. */
 export function AskAdminForGitHub({ org }: { org: string }) {
   const t = useT()
-  const link = typeof window === 'undefined' ? '' : `${window.location.origin}/o/${org}/settings/platform`
+  const link = typeof window === 'undefined' ? '' : `${window.location.origin}/o/${org}/settings/platform?section=github`
   return (
     <div className="flex gap-3 p-5" data-testid="github-ask-admin">
       <IconTile>

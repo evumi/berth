@@ -44,14 +44,15 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
   if (!query.data) {
     return <div className="grid gap-5 sm:grid-cols-2">{[0, 1, 2, 3].map((i) => <div key={i} className="flex flex-col gap-2"><Skeleton className="h-4 w-32" /><Skeleton className="h-1.5 w-full" /></div>)}</div>
   }
-  const { usage: u, limits: effective, capacity } = query.data
+  const { usage: u, limits: effective, capacity, cpu_accounting } = query.data
+  const cpuUsed = cpu_accounting === 'requests' ? u.cpu_request_milli : u.cpu_milli
   const eff = (k: keyof QuotaLimits) => ({ limit: effective[k], isDefault: limits[k] === 0 })
   const n = (x: number) => String(x)
   const overCapacity = [
     { label: `${t.resources.teamQuota} · ${t.quota.memory}`, amount: effective.max_memory_mb - capacity.allocatable.memory_mb, fmt: resourceMemory },
     { label: `${t.resources.teamQuota} · ${t.quota.cpu}`, amount: effective.max_cpu_milli - capacity.allocatable.cpu_milli, fmt: resourceCPU },
     { label: `${t.resources.configured} · ${t.quota.memory}`, amount: u.memory_mb - capacity.allocatable.memory_mb, fmt: resourceMemory },
-    { label: `${t.resources.configured} · ${t.quota.cpu}`, amount: u.cpu_milli - capacity.allocatable.cpu_milli, fmt: resourceCPU },
+    { label: `${t.resources.configured} · ${t.quota.cpu}`, amount: u.cpu_request_milli - capacity.allocatable.cpu_milli, fmt: resourceCPU },
   ].filter((x) => x.amount > 0)
   return (
     <div className="flex flex-col gap-4">
@@ -60,9 +61,10 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
         <Meter label={t.quota.services} used={u.services} fmt={n} {...eff('max_services')} />
         <Meter label={t.quota.previews} used={u.previews} fmt={n} {...eff('max_previews')} />
         <Meter label={t.quota.memory} used={u.memory_mb} fmt={resourceMemory} {...eff('max_memory_mb')} />
-        <Meter label={t.quota.cpu} used={u.cpu_milli} fmt={resourceCPU} {...eff('max_cpu_milli')} />
+        <Meter label={cpu_accounting === 'requests' ? t.quota.cpuRequests : t.quota.cpuLimits} used={cpuUsed} fmt={resourceCPU} {...eff('max_cpu_milli')} />
       </div>
-      <p className="font-desc text-xs text-description">{t.quota.footprintHint}</p>
+      <p className="font-desc text-xs text-description">{cpu_accounting === 'requests' ? t.quota.requestsHint : t.quota.footprintHint}</p>
+      <p className="font-desc text-xs text-description">{t.quota.cpuTotals(resourceCPU(u.cpu_request_milli), resourceCPU(u.cpu_milli))}</p>
       {overCapacity.length > 0 && <Callout title={t.resources.overCapacity}><ul className="flex flex-col gap-1">{overCapacity.map((x) => <li key={x.label}>{t.resources.exceededBy(x.label, x.fmt(x.amount))}</li>)}</ul></Callout>}
       <SettingsCapacity org={org} capacity={capacity} />
     </div>

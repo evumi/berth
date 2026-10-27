@@ -13,7 +13,7 @@ import (
 )
 
 // routerMetrics scrapes Traefik's Prometheus endpoint for the cumulative request count per
-// router (traefik_router_requests_total summed over code/method/protocol), so the panel can
+// router (successful 2xx/3xx traefik_router_requests_total samples), so the panel can
 // tell idle preview environments (P1 sleep/wake). Traefik needs
 // --metrics.prometheus=true --metrics.prometheus.addrouterslabels=true and an entrypoint for
 // the metrics (deploy/dev/traefik.sh).
@@ -78,6 +78,10 @@ func parseRouterRequests(r io.Reader) map[string]int64 {
 		}
 		end := strings.LastIndexByte(line, '}')
 		if end < 0 {
+			continue
+		}
+		code, err := strconv.Atoi(labelValue(line[len(routerMetricName)+1:end], "code"))
+		if err != nil || code < 200 || code >= 400 {
 			continue
 		}
 		router := labelValue(line[len(routerMetricName)+1:end], "router")

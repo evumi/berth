@@ -158,6 +158,38 @@ test.describe('updates flows', () => {
       .toBe(true)
   })
 
+  for (const lang of ['zh', 'en'] as const) {
+    test(`failed check and token recovery ${lang}`, async ({ page }) => {
+      const mobile = lang === 'zh'
+      await page.setViewportSize(mobile ? viewports.mobile : viewports.desktop)
+      await prep(page, mobile ? 'dark' : 'light', lang)
+      await page.goto(`${ORG}/updates?mock=in&upd=token_missing&admin=1`)
+      await expect(page.getByText('v0.5.0', { exact: true }).first()).toBeVisible()
+      await expect(page.getByText(lang === 'zh' ? '检查未完成' : 'Check incomplete', { exact: true })).toBeVisible()
+      await expect(page.getByText(lang === 'zh' ? '已是最新' : 'Up to date', { exact: true })).toHaveCount(0)
+      await page.getByRole('button', { name: lang === 'zh' ? '立即检查' : 'Check now' }).click()
+      await expect(page.locator('[aria-live="polite"]')).toContainText(lang === 'zh' ? '已发现新版本' : 'A new version was found')
+      await expect(page.locator('[aria-live="polite"]')).not.toContainText(lang === 'zh' ? '已检查' : 'Checked')
+      await noHorizontalScroll(page)
+      await shot(page, `upd-token-missing-${lang}`)
+      await page.getByRole('button', { name: lang === 'zh' ? '配置令牌' : 'Configure token' }).click()
+      const input = page.locator('#upd-token')
+      await expect(input).toBeFocused()
+      await input.fill('test_update_token_1234567890NEW1')
+      await page.getByRole('button', { name: lang === 'zh' ? '保存令牌' : 'Save token', exact: true }).click()
+      await expect(page.getByRole('button', { name: lang === 'zh' ? '升级到 v0.5.0' : 'Upgrade to v0.5.0' })).toBeVisible()
+      await expect(input).toHaveValue('')
+      await expect(page.getByRole('alert')).toHaveCount(0)
+      await expect.poll(async () => page.evaluate(() =>
+        (window as unknown as { __berthMock: { requests: MockReq[] } }).__berthMock.requests.filter(
+          (r) => r.method === 'POST' && r.path === '/updates/check',
+        ).length,
+      )).toBe(2)
+      await noHorizontalScroll(page)
+      await shot(page, `upd-token-restored-${lang}`)
+    })
+  }
+
   test('node upgrade and manual command', async ({ page }) => {
     await prep(page, 'light', 'zh')
     await page.goto(`${ORG}/updates?mock=in&upd=available&admin=1`)
@@ -192,4 +224,30 @@ test.describe('updates flows', () => {
       await shot(page, `upd-state-${mode}-desktop`)
     })
   }
+})
+
+
+test('GitHub App automatic fallback, explicit selection, and token priority', async ({ page }) => {
+  await prep(page, 'dark', 'zh')
+  await page.setViewportSize(viewports.mobile)
+  await page.goto(`${ORG}/updates?mock=in&upd=app&admin=1`)
+  await expect(page.getByText('正在使用 evumi · 安装 #100，短期只读令牌会自动刷新。')).toBeVisible()
+  await expect(page.locator('#upd-token')).toHaveValue('')
+  await expect(page.locator('#upd-token')).not.toHaveAttribute('placeholder', /••••/)
+  await noHorizontalScroll(page)
+  await shot(page, 'upd-app-auto-mobile-dark-zh')
+  await page.goto(`${ORG}/updates?mock=in&upd=app_ambiguous&admin=1`)
+  await expect(page.getByText('检查未完成', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '选择 App 安装', exact: true }).click()
+  await expect(page.locator('#upd-app')).toBeFocused()
+  await page.locator('#upd-app').selectOption('101')
+  const selection = await mockRequest(page, 'PATCH', /^\/updates\/settings$/)
+  expect(selection.body).toEqual({ app_installation_id: 101 })
+  await expect(page.getByText('正在使用 evumi-backup · 安装 #101，短期只读令牌会自动刷新。')).toBeVisible()
+  await expect(page.getByRole('button', { name: '升级到 v0.5.0' })).toBeVisible()
+  await page.locator('#upd-token').fill('test_update_token_1234567890APP1')
+  await page.getByRole('button', { name: '保存令牌', exact: true }).click()
+  await expect(page.getByText('在这里保存', { exact: true })).toBeVisible()
+  await expect(page.getByText(/正在使用 evumi-backup/)).toHaveCount(0)
+  await expect(page.locator('#upd-token')).toHaveValue('')
 })

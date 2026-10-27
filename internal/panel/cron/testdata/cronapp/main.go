@@ -32,6 +32,20 @@ func main() {
 		n, _ := strconv.Atoi(os.Args[2])
 		fmt.Println("sleeping", n)
 		time.Sleep(time.Duration(n) * time.Second)
+	case "mark-and-sleep":
+		client := &http.Client{Timeout: 10 * time.Second}
+		res, err := client.Post(os.Args[2], "text/plain", strings.NewReader("once"))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(3)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			os.Exit(4)
+		}
+		fmt.Println("effect recorded")
+		n, _ := strconv.Atoi(os.Args[3])
+		time.Sleep(time.Duration(n) * time.Second)
 	case "exit":
 		n, _ := strconv.Atoi(os.Args[2])
 		fmt.Println("exiting with", n)
@@ -42,6 +56,7 @@ func main() {
 func serve() {
 	var mu sync.Mutex
 	calls := map[string]int{}
+	effects := map[string]int{}
 	var last map[string]any
 	secret := os.Getenv("BERTH_SIGNING_SECRET")
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
@@ -71,6 +86,14 @@ func serve() {
 		mu.Lock()
 		defer mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"verified": calls["verified"], "rejected": calls["rejected"], "last": last})
+	})
+	http.HandleFunc("/effects", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPost {
+			effects[r.URL.Query().Get("key")]++
+		}
+		_ = json.NewEncoder(w).Encode(effects)
 	})
 	_ = http.ListenAndServe(":"+os.Getenv("PORT"), nil)
 }

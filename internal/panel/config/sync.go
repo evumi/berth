@@ -236,7 +236,7 @@ func (s *Syncer) hosting(ctx context.Context) (map[string]map[string]string, err
 func (s *Syncer) entry(ctx context.Context, orgID, envID string) (*agentpb.EnvConfig, string, error) {
 	os := s.Store.Org(orgID)
 	e, err := os.Environment(ctx, envID)
-	if errors.Is(err, core.ErrNotFound) || (err == nil && e.Status == core.EnvDeleted) {
+	if errors.Is(err, core.ErrNotFound) || (err == nil && e.Status.RemovesData()) {
 		return nil, "", nil
 	}
 	if err != nil {

@@ -159,7 +159,7 @@ func TestJobsDocker(t *testing.T) {
 		rid := "run_left" + run
 		_, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: docker.JobContainerName(rid),
 			Config: &container.Config{Image: "busybox:latest", Cmd: []string{"sleep", "60"},
-				Labels: map[string]string{docker.LabelJob: rid, docker.LabelTest: "1", "berth.test.run": run}}})
+				Labels: map[string]string{docker.LabelJob: rid, docker.LabelManaged: "1", docker.LabelOrg: "org_t", docker.LabelTest: "1", "berth.test.run": run}}})
 		if err != nil {
 			t.Fatal(err)
 		}

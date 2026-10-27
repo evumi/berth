@@ -14,6 +14,9 @@ import (
 // and drops both when the preview closes.
 type previewHooks struct {
 	config, queues previews.ConfigHooks
+	storage, cron  interface {
+		Reclaim(context.Context, string, string) error
+	}
 }
 
 func (h previewHooks) SnapshotPreview(ctx context.Context, orgID string, preview *core.Environment) error {
@@ -21,7 +24,30 @@ func (h previewHooks) SnapshotPreview(ctx context.Context, orgID string, preview
 }
 
 func (h previewHooks) Drop(ctx context.Context, orgID, envID string) error {
-	return errors.Join(h.config.Drop(ctx, orgID, envID), h.queues.Drop(ctx, orgID, envID))
+	var storageErr, cronErr error
+	if h.storage != nil {
+		storageErr = h.storage.Reclaim(ctx, orgID, envID)
+	}
+	if h.cron != nil {
+		cronErr = h.cron.Reclaim(ctx, orgID, envID)
+	}
+	return errors.Join(h.config.Drop(ctx, orgID, envID), h.queues.Drop(ctx, orgID, envID), storageErr, cronErr)
+}
+
+func (h previewHooks) Reclaim(ctx context.Context, orgID, envID string) error {
+	var queueErr, storageErr, cronErr error
+	if cleaner, ok := h.queues.(interface {
+		Reclaim(context.Context, string, string) error
+	}); ok {
+		queueErr = cleaner.Reclaim(ctx, orgID, envID)
+	}
+	if h.storage != nil {
+		storageErr = h.storage.Reclaim(ctx, orgID, envID)
+	}
+	if h.cron != nil {
+		cronErr = h.cron.Reclaim(ctx, orgID, envID)
+	}
+	return errors.Join(queueErr, storageErr, cronErr)
 }
 
 // perDay maps --queue-messages-per-day to capabilities.Manager.MessagesPerDay (0: no limit).

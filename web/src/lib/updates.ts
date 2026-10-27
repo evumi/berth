@@ -45,10 +45,18 @@ export function validWindowTime(s: string): boolean {
   return HHMM.test(s.trim())
 }
 
-const ERROR_CODES: readonly UpdateErrorCode[] = ['token_missing', 'token_invalid', 'not_found', 'rate_limited', 'network']
+const ERROR_CODES: readonly UpdateErrorCode[] = ['token_missing', 'token_invalid', 'app_unavailable', 'app_ambiguous', 'not_found', 'rate_limited', 'network']
 /** Known error codes map to friendly text; anything else falls back to the server's message. */
 export function updateErrorKey(code: string | undefined): Exclude<UpdateErrorCode, ''> | 'other' {
   return code && (ERROR_CODES as readonly string[]).includes(code) ? (code as Exclude<UpdateErrorCode, ''>) : 'other'
+}
+
+/** A discovered npm version does not mean its private release was successfully checked. */
+export function updateCheckState(s: UpdateStatus): 'error' | 'available' | 'publishing' | 'current' | 'unknown' {
+  if (s.error || s.error_code) return 'error'
+  if (s.available) return 'available'
+  if (s.publishing) return 'publishing'
+  return s.latest ? 'current' : 'unknown'
 }
 
 export type NoteBlock =

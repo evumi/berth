@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { createFileRoute, useBlocker } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Copy, Eye, EyeOff, Info, KeyRound, Lock, Plus, Trash2, X } from 'lucide-react'
+import { Copy, Eye, EyeOff, Info, KeyRound, Plus, Trash2, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { Environment, Variable, VariableInput } from '@/lib/types'
@@ -11,6 +11,7 @@ import { useLang, useT, errorText, relTime } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { Mono, Segmented } from '@/components/common'
+import { SavedVariable } from '@/components/saved-variable'
 import { RawVariables } from '@/components/variables-raw'
 import { ConfirmDialog } from '@/components/confirm'
 import { envLabel as envLabelOf } from '@/components/preview'
@@ -292,7 +293,7 @@ function SecretInput({
 }) {
   const t = useT()
   const [show, setShow] = React.useState(false)
-  // Only ever reveals what is being typed into this draft: saved values are write-only.
+  // This toggle only controls the current draft; saved values use an audited reveal.
   return (
     <div className="relative min-w-0">
       <Input
@@ -413,7 +414,7 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
           <div className="min-w-0">
             <Mono className="text-sm font-medium text-title">{c.getValue()}</Mono>
             {replacing !== c.row.original.id && (
-              <Mono className="mt-0.5 block text-xs text-description sm:hidden">••••{c.row.original.last4}</Mono>
+              <div className="mt-1 sm:hidden"><SavedVariable key={`${org}:${env.id}:${c.row.original.id}:${c.row.original.updated_at}:${canWrite}`} org={org} env={env.id} variable={c.row.original} allowed={canWrite} /></div>
             )}
             {replacing === c.row.original.id && (
               <div className="sm:hidden">
@@ -430,10 +431,7 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
           if (replacing === v.id)
             return <ReplaceRow org={org} env={env} v={v} onDone={() => setReplacing(null)} />
           return (
-            <Chip mono title={t.variables.subtitle}>
-              <Lock className="text-description" />
-              ••••{c.getValue()}
-            </Chip>
+            <SavedVariable key={`${org}:${env.id}:${v.id}:${v.updated_at}:${canWrite}`} org={org} env={env.id} variable={v} allowed={canWrite} />
           )
         },
       }),

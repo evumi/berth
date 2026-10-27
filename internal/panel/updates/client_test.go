@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -81,5 +84,37 @@ func TestDownloadDoesNotLeakToken(t *testing.T) {
 	buf.Reset()
 	if err := c.Download(ctx, goodToken, r.Assets[TarballName("v0.0.2", "amd64")], &buf, 10); err == nil {
 		t.Fatal("want size error")
+	}
+}
+
+func TestDownloadFailureDoesNotExposeSignedRedirectURL(t *testing.T) {
+	const signedQuery = "private-signed-asset-query-123456"
+	unreachable := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	destination := unreachable.URL + "/private/release.tar.gz?sig=" + signedQuery
+	unreachable.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination, http.StatusFound)
+	}))
+	defer api.Close()
+	c := &Client{HTTP: NewHTTPClient(time.Second), GitHubAPI: api.URL, Repo: "evumi/berth"}
+	var out bytes.Buffer
+	err := c.Download(context.Background(), goodToken, Asset{ID: 1, Name: "release.tar.gz"}, &out, 1<<20)
+	var ce *CheckError
+	if !errors.As(err, &ce) || ce.Code != CodeNetwork {
+		t.Fatalf("failure classification: %v", err)
+	}
+	if strings.Contains(err.Error(), signedQuery) || strings.Contains(err.Error(), destination) || strings.Contains(err.Error(), goodToken) || strings.Contains(err.Error(), "http://") {
+		t.Fatalf("signed URL leaked: %v", err)
+	}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&url.Error{URL: destination, Err: context.DeadlineExceeded}, "timed out"},
+		{&url.Error{URL: destination, Err: context.Canceled}, "cancelled"},
+	} {
+		if got := safeRequestError("GitHub", tc.err); !strings.Contains(got.Msg, tc.want) || strings.Contains(got.Msg, signedQuery) {
+			t.Fatalf("unsafe classification: %v", got)
+		}
 	}
 }

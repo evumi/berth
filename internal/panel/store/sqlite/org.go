@@ -592,13 +592,13 @@ func (s *orgStore) DeleteVariable(ctx context.Context, id string) error {
 
 // ---- domains ----
 
-const domainCols = `id, org_id, service_id, environment_id, hostname, generated, cert_status, cert_error, created_at`
+const domainCols = `id, org_id, service_id, environment_id, hostname, generated, cert_status, cert_error, created_at, storage_bucket, storage_endpoint`
 
 func scanDomain(s scanner) (*core.Domain, error) {
 	var d core.Domain
 	var gen int
 	var created int64
-	if err := s.Scan(&d.ID, &d.OrgID, &d.ServiceID, &d.EnvironmentID, &d.Hostname, &gen, &d.CertStatus, &d.CertError, &created); err != nil {
+	if err := s.Scan(&d.ID, &d.OrgID, &d.ServiceID, &d.EnvironmentID, &d.Hostname, &gen, &d.CertStatus, &d.CertError, &created, &d.StorageBucket, &d.StorageEndpoint); err != nil {
 		return nil, err
 	}
 	d.Generated, d.CreatedAt = gen == 1, fromTS(created)
@@ -654,8 +654,8 @@ func (s *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
 		if _, _, err := t.svcEnv(ctx, d.ServiceID, d.EnvironmentID); err != nil {
 			return err
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO domains(`+domainCols+`) VALUES (?,?,?,?,?,?,?,?,?)`,
-			d.ID, t.org, d.ServiceID, d.EnvironmentID, d.Hostname, b2i(d.Generated), d.CertStatus, d.CertError, ts(d.CreatedAt))
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO domains(`+domainCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			d.ID, t.org, d.ServiceID, d.EnvironmentID, d.Hostname, b2i(d.Generated), d.CertStatus, d.CertError, ts(d.CreatedAt), d.StorageBucket, b2i(d.StorageEndpoint))
 		return mapErr(err, "domain")
 	})
 }
@@ -882,7 +882,7 @@ func (s *orgStore) BuildLog(ctx context.Context, deploymentID string) ([]byte, e
 
 // ---- instances ----
 
-const instanceCols = `id, org_id, deployment_id, service_id, environment_id, node_id, container_id, backend_addr, state, weight, created_at`
+const instanceCols = `id, org_id, deployment_id, service_id, environment_id, node_id, container_id, backend_addr, state, weight, created_at, resources`
 
 func queryInstances(ctx context.Context, q querier, query string, args ...any) ([]core.Instance, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
@@ -895,9 +895,15 @@ func queryInstances(ctx context.Context, q querier, query string, args ...any) (
 		var i core.Instance
 		var state string
 		var created int64
+		var resources sql.NullString
 		if err := rows.Scan(&i.ID, &i.OrgID, &i.DeploymentID, &i.ServiceID, &i.EnvironmentID, &i.NodeID, &i.ContainerID, &i.BackendAddr,
-			&state, &i.Weight, &created); err != nil {
+			&state, &i.Weight, &created, &resources); err != nil {
 			return nil, err
+		}
+		if resources.Valid {
+			if err := json.Unmarshal([]byte(resources.String), &i.Resources); err != nil {
+				return nil, fmt.Errorf("read instance resources: %w", err)
+			}
 		}
 		i.State, i.CreatedAt = core.InstanceState(state), fromTS(created)
 		out = append(out, i)
@@ -923,8 +929,16 @@ func (s *orgStore) CreateInstance(ctx context.Context, i *core.Instance) error {
 			return err
 		}
 		i.ServiceID, i.EnvironmentID = d.ServiceID, d.EnvironmentID
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO instances(`+instanceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			i.ID, t.org, i.DeploymentID, i.ServiceID, i.EnvironmentID, i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, ts(i.CreatedAt))
+		var resources any
+		if i.Resources != nil {
+			b, err := json.Marshal(i.Resources)
+			if err != nil {
+				return err
+			}
+			resources = string(b)
+		}
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO instances(`+instanceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			i.ID, t.org, i.DeploymentID, i.ServiceID, i.EnvironmentID, i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, ts(i.CreatedAt), resources)
 		return mapErr(err, "instance")
 	})
 }

@@ -19,7 +19,7 @@ for (const width of [1440, 360]) for (const lang of ['zh', 'en'] as const) for (
     await page.goto(`${ORG}/settings?capacity=single`)
     const usage = page.getByTestId('quota-usage')
     await expect(usage).toBeVisible()
-    await expect(usage.getByRole('meter', { name: t.quota.cpu, exact: true })).toHaveAttribute('aria-valuemax', '1800')
+    await expect(usage.getByRole('meter', { name: t.quota.cpuRequests, exact: true })).toHaveAttribute('aria-valuemax', '1800')
     await expect(usage.getByRole('meter', { name: t.quota.memory, exact: true })).toHaveAttribute('aria-valuemax', '3133')
     await expect(page.getByTestId('cluster-capacity')).toContainText('3.4 GiB')
     await expect(page.getByTestId('cluster-capacity')).toContainText('2 CPU')
@@ -54,12 +54,12 @@ for (const width of [1440, 360]) for (const lang of ['zh', 'en'] as const) for (
 test('custom backend defaults and explicit quotas stay separate from capacity', async ({ page }) => {
   await prep(page, 'en', 'light')
   await page.goto(`${ORG}/settings?capacity=custom`)
-  await expect(page.getByRole('meter', { name: 'CPU', exact: true })).toHaveAttribute('aria-valuemax', '2750')
+  await expect(page.getByRole('meter', { name: 'CPU limits', exact: true })).toHaveAttribute('aria-valuemax', '2750')
   await expect(page.getByRole('meter', { name: 'Memory', exact: true })).toHaveAttribute('aria-valuemax', '6144')
   await expect(page.getByText(en.resources.overCapacity, { exact: true })).toBeVisible()
   await page.getByLabel(en.orgSettings.maxCpu).fill('9000')
   await page.getByRole('button', { name: en.common.save, exact: true }).click()
-  await expect(page.getByRole('meter', { name: 'CPU', exact: true })).toHaveAttribute('aria-valuemax', '9000')
+  await expect(page.getByRole('meter', { name: 'CPU limits', exact: true })).toHaveAttribute('aria-valuemax', '9000')
   await expect(page.getByTestId('cluster-capacity')).toContainText('1.8 CPU')
   await expect(page.getByLabel(en.orgSettings.maxCpu)).toHaveValue('9000')
   // A newly reporting worker appears on the regular query refresh, without a page reload.
@@ -68,7 +68,7 @@ test('custom backend defaults and explicit quotas stay separate from capacity', 
     fixtures.nodes.push({ ...fixtures.nodes[0], id: 'node_joined', name: 'new-worker', cpu_milli: 3000, memory_mb: 3379 })
   })
   await expect(page.getByTestId('cluster-capacity')).toContainText('5 CPU', { timeout: 20_000 })
-  await expect(page.getByRole('meter', { name: 'CPU', exact: true })).toHaveAttribute('aria-valuemax', '9000')
+  await expect(page.getByRole('meter', { name: 'CPU limits', exact: true })).toHaveAttribute('aria-valuemax', '9000')
   await expect(page.getByLabel(en.orgSettings.maxCpu)).toHaveValue('9000')
 })
 
@@ -90,4 +90,43 @@ test('a viewer sees team quotas and safe totals without requesting admin node de
   await expect(page.getByText(en.resources.adminOnly)).toBeVisible()
   const gets = await page.evaluate(() => (window as unknown as { __berthMock: { gets: string[] } }).__berthMock.gets)
   expect(gets.some((url) => /^\/nodes(?:\/|$)/.test(url))).toBe(false)
+})
+
+
+test('CPU reservations are editable independently from hard limits', async ({ page }, testInfo) => {
+  await prep(page, 'zh', 'dark')
+  await page.setViewportSize({ width: 360, height: 900 })
+  await page.goto(`${ORG}/services/svc_worker/settings`)
+  await expect(page.getByLabel(zh.wizard.cpuRequest, { exact: true })).toHaveValue('0')
+  const limit = page.getByLabel(zh.wizard.cpu, { exact: true })
+  const request = page.getByLabel(zh.wizard.cpuRequest, { exact: true })
+  await limit.fill('1')
+  await request.fill('1001')
+  expect(await request.evaluate((e: HTMLInputElement) => e.validity.rangeOverflow)).toBe(true)
+  await request.fill('250')
+  await page.getByRole('button', { name: zh.common.save, exact: true }).click()
+  await expect.poll(async () => page.evaluate(() => {
+    const rs = (window as unknown as { __berthMock: { requests: { method: string; path: string; body: any }[] } }).__berthMock.requests
+    return rs.filter((r) => r.method === 'PATCH' && r.path.endsWith('/services/svc_worker')).at(-1)?.body.resources
+  })).toMatchObject({ cpu_milli: 1000, cpu_request_milli: 250 })
+  await expect(request).toHaveValue('250')
+  await noOverflow(page)
+  await page.screenshot({ path: testInfo.outputPath('cpu-reservation-settings.png'), fullPage: true })
+})
+
+
+test('new service sends a separate CPU reservation', async ({ page }) => {
+  await prep(page, 'zh', 'light')
+  await page.goto(`${ORG}/projects/prj_shop/new?gh=none`)
+  await page.getByLabel('仓库地址').fill('https://github.com/harbor/cpu-request-test')
+  await page.getByRole('button', { name: '下一步' }).click()
+  await page.getByRole('button', { name: '下一步' }).click()
+  await page.getByRole('button', { name: /高级设置/ }).click()
+  await page.getByLabel(zh.wizard.cpu, { exact: true }).fill('0.5')
+  await page.getByLabel(zh.wizard.cpuRequest, { exact: true }).fill('50')
+  await page.getByRole('button', { name: '只创建，先不部署' }).click()
+  await expect.poll(async () => page.evaluate(() => {
+    const rs = (window as unknown as { __berthMock: { requests: { method: string; path: string; body: any }[] } }).__berthMock.requests
+    return rs.filter((r) => r.method === 'POST' && r.path.endsWith('/projects/prj_shop/services')).at(-1)?.body.resources
+  })).toMatchObject({ cpu_milli: 500, cpu_request_milli: 50 })
 })

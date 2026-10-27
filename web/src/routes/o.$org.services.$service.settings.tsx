@@ -38,6 +38,7 @@ function toValues(s: Service) {
     canaryPercent: String(s.canary_percent ?? 10),
     healthPath: s.health.path ?? '',
     cpu: String(s.resources.cpu_milli / 1000),
+    cpuRequest: String(s.resources.cpu_request_milli || 0),
     memoryMb: String(s.resources.memory_mb),
     command: [...(s.command ?? [])],
     public: s.public,
@@ -94,7 +95,7 @@ function SettingsTab() {
         ...(statefulChanged || overlapChanged || strategy !== svc.strategy ? { strategy } : {}),
         canary_percent: v.strategy === 'canary' ? Number(v.canaryPercent) || 10 : undefined,
         health: { path: v.healthPath.trim() },
-        resources: { cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512 },
+        resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512 },
         // Only a changed argv goes out, so an untouched command is never rewritten.
         command: commandPatch(svc.command, v.command),
         ...(overlapChanged ? { volume_overlap: v.volumeOverlap } : {}),
@@ -138,11 +139,11 @@ function SettingsTab() {
       )}
     </form.Field>
   )
-  const num = (name: 'port' | 'replicas' | 'canaryPercent' | 'cpu' | 'memoryMb', label: string, hint?: string, disabled?: boolean) => (
+  const num = (name: 'port' | 'replicas' | 'canaryPercent' | 'cpu' | 'cpuRequest' | 'memoryMb', label: string, hint?: string, disabled?: boolean) => (
     <form.Field name={name}>
       {(f) => (
         <Field label={label} hint={hint} htmlFor={`s-${name}`}>
-          <Input id={`s-${name}`} type="number" disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
+          <Input id={`s-${name}`} type="number" min={name === 'cpuRequest' ? 0 : name === 'cpu' ? 0.01 : undefined} max={name === 'cpuRequest' ? Math.round(Number(v.cpu) * 1000) : name === 'cpu' ? 64 : undefined} step={name === 'cpu' ? 0.01 : 1} disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
         </Field>
       )}
     </form.Field>
@@ -209,6 +210,7 @@ function SettingsTab() {
             {num('port', t.wizard.port, t.wizard.portHint)}
             {num('replicas', t.wizard.replicasLabel, t.wizard.replicasHint, stateful)}
             {num('cpu', t.wizard.cpu)}
+            {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
             {num('memoryMb', t.wizard.memory)}
           </div>
           {text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint)}

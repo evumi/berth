@@ -267,7 +267,7 @@ func (o *orgStore) CreateCronRun(ctx context.Context, r *store.CronRun, cursor t
 	// keep the newest CronRunsKept finished ones
 	runs := o.runsOf(r.JobID, r.EnvironmentID)
 	for i, x := range runs {
-		if i >= store.CronRunsKept && x.Finished() {
+		if i >= store.CronRunsKept && x.Finished() && x.Status != store.RunResultUnknown {
 			delete(t.runs, x.ID)
 			delete(t.logs, x.ID)
 		}
@@ -325,6 +325,26 @@ func (o *orgStore) CronRuns(ctx context.Context, jobID, environmentID string, li
 	return out, nil
 }
 
+func (o *orgStore) CronRunsForCleanup(ctx context.Context, environmentID string) ([]store.CronRun, error) {
+	defer o.lock()()
+	if _, err := o.cfgEnv(environmentID); err != nil {
+		return nil, err
+	}
+	out := []store.CronRun{}
+	for _, r := range o.cron().runs {
+		if r.OrgID == o.org && r.EnvironmentID == environmentID {
+			out = append(out, cpRun(r))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 func (o *orgStore) UnfinishedCronRun(ctx context.Context, jobID, environmentID string) (*store.CronRun, error) {
 	defer o.lock()()
 	for _, r := range o.runsOf(jobID, environmentID) {
@@ -345,6 +365,12 @@ func (o *orgStore) UpdateCronRun(ctx context.Context, r *store.CronRun, from ...
 	if len(from) > 0 && !slices.Contains(from, cur.Status) {
 		return fmt.Errorf("cron run is %s: %w", cur.Status, core.ErrConflict)
 	}
+	if !cur.SameExecution(r) {
+		return fmt.Errorf("cron execution identity is immutable: %w", core.ErrConflict)
+	}
+	cur.ExecutionKind, cur.DeploymentID, cur.TimeoutSeconds = r.ExecutionKind, r.DeploymentID, r.TimeoutSeconds
+	cur.CancelRequested = cur.CancelRequested || r.CancelRequested
+	r.CancelRequested = cur.CancelRequested
 	cur.Status, cur.StartedAt, cur.FinishedAt, cur.ExitCode, cur.HTTPStatus, cur.Error, cur.NodeID =
 		r.Status, r.StartedAt, r.FinishedAt, r.ExitCode, r.HTTPStatus, r.Error, r.NodeID
 	return nil

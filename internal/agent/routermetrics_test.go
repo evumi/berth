@@ -22,7 +22,7 @@ traefik_router_requests_total{code="200",router="bad@file"} NaN
 
 func TestParseRouterRequests(t *testing.T) {
 	got := parseRouterRequests(strings.NewReader(traefikMetrics))
-	want := map[string]int64{"dom-dom_abc@file": 15, "wake-dom_xyz@file": 15, `odd"name@file`: 2}
+	want := map[string]int64{"dom-dom_abc@file": 12, "wake-dom_xyz@file": 15, `odd"name@file`: 2}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -32,7 +32,7 @@ func TestRouterMetricsSample(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(traefikMetrics)) }))
 	defer srv.Close()
 	m := &routerMetrics{url: srv.URL}
-	if got := m.sample(context.Background()); got["dom-dom_abc@file"] != 15 {
+	if got := m.sample(context.Background()); got["dom-dom_abc@file"] != 12 {
 		t.Fatalf("sample = %v", got)
 	}
 	var off *routerMetrics

@@ -42,14 +42,15 @@ type Secrets interface {
 // routes that need it (503) so the API can run and be tested alone. Pass nil interfaces, not
 // typed nil pointers.
 type Deps struct {
-	Store   store.Store
-	Secrets Secrets
-	Deploys core.DeployNotifier
-	Logs    core.LogSource
-	Nodes   core.NodeAdmin
-	Certs   core.CertRequester
-	Routes  core.RouteRefresher
-	Stopper core.ServiceStopper
+	DatabaseAgent DatabaseAgent
+	Store         store.Store
+	Secrets       Secrets
+	Deploys       core.DeployNotifier
+	Logs          core.LogSource
+	Nodes         core.NodeAdmin
+	Certs         core.CertRequester
+	Routes        core.RouteRefresher
+	Stopper       core.ServiceStopper
 	// Teardown deletes services and projects with everything they run and store (the
 	// orchestrator, ARCHITECTURE §17). Nil: Stopper stops the instances and the rows are
 	// deleted (tests).
@@ -120,7 +121,8 @@ type Deps struct {
 	// PanelDomain is the platform panel domain setting (paneldomain.go). Nil: 503.
 	PanelDomain PanelDomain
 	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
-	Capabilities Capabilities
+	Capabilities  Capabilities
+	ObjectStorage ObjectStorage
 	// Queues manages queues and alarms (queues.go; needs Capabilities). Nil: 503.
 	Queues Queues
 	// Cron is the project Cron manager (cron.go). Nil: 503.
@@ -128,15 +130,16 @@ type Deps struct {
 }
 
 type server struct {
-	d         Deps
-	log       *slog.Logger
-	mw        *auth.Middleware
-	limiter   *auth.Limiter
-	heartbeat time.Duration
-	terms     terminalCounter
-	termReg   terminalRegistry
-	termCfg   atomic.Pointer[terminalConfig]
-	reveals   revealLimiter
+	d            Deps
+	storageStore store.Store
+	log          *slog.Logger
+	mw           *auth.Middleware
+	limiter      *auth.Limiter
+	heartbeat    time.Duration
+	terms        terminalCounter
+	termReg      terminalRegistry
+	termCfg      atomic.Pointer[terminalConfig]
+	reveals      revealLimiter
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -152,6 +155,7 @@ func New(d Deps) http.Handler {
 }
 
 func newServer(d Deps) *server {
+	rawStore := d.Store
 	if d.Clock == nil {
 		d.Clock = time.Now
 	}
@@ -168,7 +172,7 @@ func newServer(d Deps) *server {
 	if d.PublicIP == "" {
 		d.PublicIP = "127.0.0.1"
 	}
-	s := &server{d: d, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
+	s := &server{d: d, storageStore: rawStore, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
 	s.termCfg.Store(&terminalConfig{check: terminalPing, rate: terminalInputRate, burst: terminalInputBurst})
 	if d.TrustedProxies != nil {
 		s.limiter.SetTrustedProxies(d.TrustedProxies)
@@ -234,12 +238,23 @@ func (s *server) routes() http.Handler {
 			r.Route("/updates", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getUpdates)
+				r.Get("/github-installations", s.getUpdateInstallations)
 				r.Post("/check", s.checkUpdates)
 				r.Patch("/settings", s.patchUpdateSettings)
 				r.Put("/token", s.putUpdateToken)
 				r.Delete("/token", s.deleteUpdateToken)
 				r.Post("/upgrade", s.postUpgrade)
 				r.Post("/agents", s.postUpdateAgents)
+			})
+
+			r.Route("/platform/https", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getProjectHTTPS)
+				r.Put("/providers", s.putDNSProvider)
+				r.Put("/default-provider", s.setPlatformDNSProvider)
+				r.Post("/providers/{provider}/test", s.testDNSProvider)
+				r.Post("/certificates", s.requestCertificates)
+				r.Post("/certificates/{certificate}/retry", s.retryProjectCertificate)
 			})
 
 			r.Route("/platform/panel-domain", func(r chi.Router) {
@@ -265,6 +280,12 @@ func (s *server) routes() http.Handler {
 				r.Get("/projects", s.listProjects)
 				r.With(member).Post("/projects", s.createProject)
 				r.Get("/projects/{project}", s.getProjectP1)
+				r.Get("/projects/{project}/https", s.getProjectHTTPS)
+				r.With(owner).Put("/projects/{project}/https/providers", s.putDNSProvider)
+				r.With(owner).Post("/projects/{project}/https/providers/{provider}/test", s.testDNSProvider)
+				r.With(owner).Post("/projects/{project}/https/certificates", s.requestCertificates)
+				r.With(owner).Post("/projects/{project}/https/certificates/{certificate}/retry", s.retryProjectCertificate)
+
 				r.With(member).Patch("/projects/{project}", s.patchProjectP1)
 				r.With(owner).Delete("/projects/{project}", s.deleteProject)
 				r.Get("/projects/{project}/environments", s.listEnvironmentsP1)
@@ -275,12 +296,14 @@ func (s *server) routes() http.Handler {
 
 				r.With(member).Post("/environments/{env}/approve", s.approvePreview)
 				r.With(member).Post("/environments/{env}/wake", s.wakePreview)
+				r.With(member).Post("/environments/{env}/resume", s.wakePreview)
 				r.Get("/environments/{env}/share-links", s.listShareLinks)
 				r.With(member).Post("/environments/{env}/share-links", s.createShareLink)
 				r.With(member).Delete("/share-links/{share}", s.revokeShareLink)
 				r.Get("/environments/{env}/variables", s.listVariables)
 				r.With(member).Put("/environments/{env}/variables", s.putVariables)
 				r.With(member).Post("/environments/{env}/variables/copy", s.copyVariables)
+				r.With(member).Post("/environments/{env}/variables/{variable}/reveal", s.revealVariable)
 				r.With(member).Delete("/variables/{variable}", s.deleteVariable)
 
 				r.Get("/services/{service}", s.getService)
@@ -288,6 +311,7 @@ func (s *server) routes() http.Handler {
 				r.With(member).Delete("/services/{service}", s.deleteService)
 				r.Get("/services/{service}/check", s.checkService)
 				r.Get("/services/{service}/domains", s.listDomains)
+				r.With(member).Post("/services/{service}/data", s.browseDatabase)
 				r.With(member).Post("/services/{service}/domains", s.createDomainP2)
 				r.Get("/services/{service}/deployments", s.listDeployments)
 				r.With(member).Post("/services/{service}/deployments", s.createDeployment)
@@ -317,6 +341,7 @@ func (s *server) routes() http.Handler {
 				s.configRoutes(r)
 				s.capabilityRoutes(r)
 				s.queueRoutes(r)
+				s.storageRoutes(r)
 				s.cronRoutes(r)
 				s.apiTokenRoutes(r)
 			})

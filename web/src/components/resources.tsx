@@ -93,6 +93,7 @@ function NodeResourceDetail({ node: n }: { node: NodeResources }) {
           { label: t.resources.allocated, value: n.allocated },
           { label: t.resources.available, value: n.available },
         ]} />
+        <p className="font-desc text-xs text-description">{t.resources.cpuLimitTotal(n.cpu_limit_milli == null ? t.resources.unknown : resourceCPU(n.cpu_limit_milli))}</p>
         {over && <Callout>{t.resources.overAllocated}</Callout>}
         <dl className="grid gap-2 font-desc text-xs text-description sm:grid-cols-2">
           <div><dt>{t.resources.reported}</dt><dd className="mt-0.5 text-subtitle">{date(n.capacity_reported_at)}</dd></div>
@@ -119,6 +120,7 @@ export function NodeResourcePanel() {
               { label: t.resources.available, value: resources.data.summary.available },
             ]} />
             <p className="font-desc text-xs text-description">{t.resources.allocationHint}</p>
+            <p className="font-desc text-xs text-description">{t.resources.cpuLimitTotal(resources.data.summary.cpu_limit_milli == null ? t.resources.unknown : resourceCPU(resources.data.summary.cpu_limit_milli))}</p>
             <p className="font-desc text-xs text-description">{t.resources.noRealtime}</p>
             {resources.data.items.length === 0 ? <p className="text-sm text-subtitle">{t.resources.noNodes}</p> : (
               <div className="divide-y divide-border-light border-y border-border-light">{resources.data.items.map((n) => <NodeResourceDetail key={n.id} node={n} />)}</div>

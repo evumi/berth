@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { FAST_POLL, SLOW_POLL, fmtVersion, isActive, parseNotes, pollInterval, restartPending, updateErrorKey, validWindowTime } from './updates'
+import { FAST_POLL, SLOW_POLL, fmtVersion, isActive, parseNotes, pollInterval, restartPending, updateCheckState, updateErrorKey, validWindowTime } from './updates'
 import type { UpdateStatus } from './types'
 
 const base = (over: Partial<UpdateStatus> = {}): UpdateStatus => ({
@@ -41,6 +41,16 @@ describe('upgrade state', () => {
 })
 
 describe('formatting and validation', () => {
+  it('does not call a discovered version current when the private release check failed', () => {
+    const discovered = base({ current: 'v0.0.3', latest: 'v0.0.5', available: false })
+    expect(updateCheckState({ ...discovered, error_code: 'token_missing' })).toBe('error')
+    expect(updateCheckState({ ...discovered, error: 'network unavailable' })).toBe('error')
+    expect(updateCheckState({ ...discovered, available: true, error_code: 'token_invalid' })).toBe('error')
+    expect(updateCheckState({ ...discovered, available: true })).toBe('available')
+    expect(updateCheckState({ ...discovered, publishing: true })).toBe('publishing')
+    expect(updateCheckState(base({ latest: 'v0.0.1', available: false }))).toBe('current')
+    expect(updateCheckState(base({ latest: '', available: false }))).toBe('unknown')
+  })
   it('versions get one leading v', () => {
     expect(fmtVersion('v0.0.2')).toBe('v0.0.2')
     expect(fmtVersion('0.4.2')).toBe('v0.4.2')

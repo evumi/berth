@@ -258,6 +258,7 @@ func normalizeService(s *core.Service) error {
 		{"health.healthy_threshold", h.HealthyThreshold, 1, 20},
 		{"health.start_timeout_seconds", h.StartTimeoutSecs, 1, 3600},
 		{"resources.cpu_milli", s.Resources.CPUMilli, 10, 64000},
+		{"resources.cpu_request_milli", s.Resources.CPURequestMilli, 0, s.Resources.CPUMilli},
 		{"resources.memory_mb", s.Resources.MemoryMB, 16, 262144},
 		{"drain_seconds", s.DrainSecs, 0, 3600},
 		{"stop_grace_seconds", s.StopGrace, 0, 600},

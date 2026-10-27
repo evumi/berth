@@ -102,22 +102,23 @@ type Manager struct {
 	Now           func() time.Time
 	Log           *slog.Logger
 
-	mu     sync.Mutex
-	active map[string]*activeRun // run id -> run in progress on this panel
-	kickCh chan struct{}
-	wg     sync.WaitGroup
-	runCtx context.Context
+	mu               sync.Mutex
+	active           map[string]*activeRun // run id -> run in progress on this panel
+	kickCh           chan struct{}
+	wg               sync.WaitGroup
+	runCtx           context.Context
+	recoveryInterval time.Duration // tests may shorten polling; production uses dispatchEvery
 }
 
 type activeRun struct {
-	org, project, service, env, job string
-	kind                            string
-	node                            string
-	cancel                          context.CancelFunc
-	cancelReq                       chan struct{} // closed by Cancel
-	cancelOnce                      sync.Once
-	why                             string // set before cancelReq closes
-	done                            chan struct{}
+	id, org, project, service, env, job string
+	kind                                string
+	node                                string
+	cancel                              context.CancelFunc
+	cancelReq                           chan struct{} // closed by Cancel
+	cancelOnce                          sync.Once
+	why                                 string // set before cancelReq closes
+	done                                chan struct{}
 }
 
 func (m *Manager) now() time.Time {

@@ -28,7 +28,7 @@ import type { Deployment, DeployEvent, DeployStatus, Environment, List, Service 
 import { cn, shortId, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError } from '@/components/shell'
-import { CopyButton, Dot, statusTone } from '@/components/common'
+import { CopyButton, Dot, ErrorState, statusTone } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { envLabel } from '@/components/preview'
 import { TerminalLog, deployDuration } from '@/components/deploy'
@@ -104,7 +104,6 @@ export function useRollback(org: string, dep: Deployment) {
       qc.setQueryData(qk.deployments(org, dep.service_id, dep.environment_id), (old: List<Deployment> | undefined) =>
         old ? { ...old, items: [nd, ...old.items] } : old,
       )
-      qc.setQueryData(qk.deployment(org, nd.id), { deployment: nd, events: [], instances: [] })
       void qc.invalidateQueries({ queryKey: qk.service(org, dep.service_id) })
     },
     onError: (e) => toastError(t, e),
@@ -121,9 +120,8 @@ export function useRedeploy(org: string, dep: Deployment, svc: Service, env?: En
   const ref = svc.source.type === 'git' && env?.kind === 'production' && dep.commit_sha && /^[0-9a-f]{7,40}$/.test(dep.commit_sha) ? dep.commit_sha : undefined
   const m = useMutation({
     mutationFn: () => api.deploy(org, dep.service_id, { environment_id: dep.environment_id, ...(ref ? { ref } : {}) }),
-    onSuccess: (nd) => {
+    onSuccess: () => {
       toast(t.deployments.redeployOk)
-      qc.setQueryData(qk.deployment(org, nd.id), { deployment: nd, events: [], instances: [] })
       void qc.invalidateQueries({ queryKey: qk.service(org, dep.service_id) })
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
     },
@@ -213,12 +211,15 @@ const stepIcon: Partial<Record<DeployStatus, LucideIcon>> = {
 }
 
 /** The deployment's timeline (过程): one row per event. */
-export function DeployTimeline({ events, loading, className }: { events: DeployEvent[]; loading?: boolean; className?: string }) {
+export function DeployTimeline({ events, loading, error, onRetry, className }: {
+  events: DeployEvent[]; loading?: boolean; error?: unknown; onRetry?: () => void; className?: string
+}) {
   const t = useT()
   const lang = useLang()
+  if (error && events.length === 0) return <ErrorState error={error} onRetry={onRetry} className={className} />
   return (
-    <ol className={cn('animate-fade-in', className)}>
-      {events.length === 0 && <li className="py-3 font-desc text-base text-description">{loading ? t.common.loading : '—'}</li>}
+    <ol aria-label={t.deployments.timeline} className={cn('animate-fade-in', className)}>
+      {events.length === 0 && <li className="py-3 font-desc text-base text-description">{loading ? t.common.loading : t.deployments.noEvents}</li>}
       {events.map((e, i) => {
         const tone = e.status === 'failed' || e.status === 'cancelled' ? 'bad' : e.status === 'live' ? 'ok' : e.status === 'rolled_back' ? 'warn' : ''
         const Icon = tone === 'bad' ? X : tone === 'ok' ? Check : tone === 'warn' ? Undo2 : e.status ? (stepIcon[e.status] ?? Dot3) : Dot3

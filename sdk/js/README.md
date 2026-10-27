@@ -4,6 +4,8 @@
 
 > **不要放机密。** Config 对组织成员可读。密码、密钥放到服务变量里。
 
+此 SDK 用于服务端（包括服务端组件、API 路由和 edge Worker）。`BERTH_CONFIG_TOKEN` 是服务端凭据，同时用于环境的 KV 和队列等接口，不能下发到浏览器。前端需要配置或 KV 数据时，由应用后端校验权限并仅返回所需字段。不要把 Token 复制到 `NEXT_PUBLIC_*`、`VITE_*`、打包器环境变量映射或客户端 props；不要在客户端组件里使用此 SDK。
+
 ## 用法
 
 Berth 会给容器注入 `BERTH_CONFIG_URL` 和 `BERTH_CONFIG_TOKEN`，直接用默认导出：

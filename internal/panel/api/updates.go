@@ -14,6 +14,7 @@ import (
 type Updates interface {
 	Status(ctx context.Context) updates.Status
 	Check(ctx context.Context) updates.Status
+	AppInstallations(ctx context.Context) (updates.AppInstallations, error)
 	UpdateSettings(ctx context.Context, p updates.SettingsPatch, actor string) (updates.Status, error)
 	SetToken(ctx context.Context, token, actor string) (updates.Status, error)
 	ClearToken(ctx context.Context, actor string) (updates.Status, error)
@@ -32,6 +33,10 @@ func (s *server) updatesOr503(w http.ResponseWriter, r *http.Request) bool {
 // updateError turns the manager's refusals into API errors (messages are safe to show and
 // never contain the token).
 func updateError(err error) error {
+	var ce *updates.CheckError
+	if errors.As(err, &ce) {
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: ce.Msg}
+	}
 	var ue *updates.Error
 	if errors.As(err, &ue) {
 		switch {
@@ -49,6 +54,18 @@ func (s *server) getUpdates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.d.Updates.Status(r.Context()))
+}
+
+func (s *server) getUpdateInstallations(w http.ResponseWriter, r *http.Request) {
+	if !s.updatesOr503(w, r) {
+		return
+	}
+	choices, err := s.d.Updates.AppInstallations(r.Context())
+	if err != nil {
+		s.writeError(w, r, updateError(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, choices)
 }
 
 func (s *server) checkUpdates(w http.ResponseWriter, r *http.Request) {

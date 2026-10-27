@@ -89,7 +89,7 @@ func env(ctx context.Context, os store.OrgStore, envID string) (*core.Environmen
 	if err != nil {
 		return nil, err
 	}
-	if e.Status == core.EnvDeleted {
+	if e.Status.RemovesData() {
 		return nil, fmt.Errorf("environment %s is deleted: %w", envID, core.ErrNotFound)
 	}
 	return e, nil

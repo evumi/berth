@@ -69,9 +69,10 @@ type BackendSwitcher interface {
 type meshRuntime struct {
 	opts docker.Options
 
-	mu  sync.RWMutex
-	cur *docker.Runtime
-	old []*docker.Runtime // kept open: in-flight calls may still use them
+	mu   sync.RWMutex
+	cur  *docker.Runtime
+	jobs *docker.Runtime   // jobs have no backend port; keep their journal and watchdog stable
+	old  []*docker.Runtime // kept open: in-flight calls may still use them
 }
 
 func newMeshRuntime(ctx context.Context, opts docker.Options) (*meshRuntime, error) {
@@ -79,7 +80,7 @@ func newMeshRuntime(ctx context.Context, opts docker.Options) (*meshRuntime, err
 	if err != nil {
 		return nil, err
 	}
-	return &meshRuntime{opts: opts, cur: d}, nil
+	return &meshRuntime{opts: opts, cur: d, jobs: d}, nil
 }
 
 func (m *meshRuntime) rt() *docker.Runtime {
@@ -100,6 +101,7 @@ func (m *meshRuntime) Exec(ctx context.Context, req *agentpb.ExecStart) (*ExecHa
 func (m *meshRuntime) SetBackendIP(ctx context.Context, ip string) error {
 	opts := m.opts
 	opts.BackendIP = ip
+	opts.JobStateDir = ""
 	d, err := docker.New(ctx, opts)
 	if err != nil {
 		return err
@@ -142,13 +144,23 @@ func (m *meshRuntime) RemoveInstance(ctx context.Context, instanceID string) err
 	return m.rt().RemoveInstance(ctx, instanceID)
 }
 func (m *meshRuntime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan struct{}, emit func(docker.LogLine)) (*agentpb.RunJobResult, error) {
-	return m.rt().RunJob(ctx, req, cancel, emit)
+	return m.jobs.RunJob(ctx, req, cancel, emit)
 }
 func (m *meshRuntime) RemoveJob(ctx context.Context, runID string) error {
-	return m.rt().RemoveJob(ctx, runID)
+	return m.jobs.RemoveJob(ctx, runID)
 }
 func (m *meshRuntime) ListJobs(ctx context.Context) ([]*agentpb.RunningJob, error) {
-	return m.rt().ListJobs(ctx)
+	return m.jobs.ListJobs(ctx)
+}
+func (m *meshRuntime) InspectJob(ctx context.Context, runID, orgID string) (*agentpb.JobStatus, error) {
+	return m.jobs.InspectJob(ctx, runID, orgID)
+}
+func (m *meshRuntime) IsRecoverableJob(runID string) bool { return m.jobs.IsRecoverableJob(runID) }
+func (m *meshRuntime) CancelJob(ctx context.Context, runID, orgID string) error {
+	return m.jobs.CancelJob(ctx, runID, orgID)
+}
+func (m *meshRuntime) RemoveJobScoped(ctx context.Context, runID, orgID string) error {
+	return m.jobs.RemoveJobScoped(ctx, runID, orgID)
 }
 func (m *meshRuntime) RemoveVolumes(ctx context.Context, req *agentpb.RemoveVolumes) ([]string, error) {
 	return m.rt().RemoveVolumes(ctx, req)

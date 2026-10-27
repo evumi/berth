@@ -50,7 +50,10 @@ func (m *Manager) EnvQueues(ctx context.Context, orgID, projectID, envID string)
 	if err != nil {
 		return nil, err
 	}
-	if env.Status == core.EnvDeleted {
+	if env.ProjectID != projectID {
+		return nil, core.ErrNotFound
+	}
+	if env.Status.RemovesData() {
 		return nil, nil
 	}
 	caps, err := capSet(ctx, os, env.ProjectID)
@@ -76,7 +79,7 @@ func (m *Manager) EnvQueues(ctx context.Context, orgID, projectID, envID string)
 	if err != nil {
 		return nil, err
 	}
-	eq := &agentpb.EnvQueues{User: user.Username, Password: string(pw), Prefix: Prefix(env.ID), MessageKey: key,
+	eq := &agentpb.EnvQueues{User: user.Username, Password: string(pw), Prefix: UserPrefix(user), MessageKey: key,
 		SigningSecret: string(sig), Alarms: caps[core.CapabilityAlarms], QueuesEnabled: caps[core.CapabilityQueues],
 		MessagesPerDay: int64(m.queueMessagesPerDay())}
 	if pv.Status == store.ValkeyReady {
@@ -149,8 +152,14 @@ func (m *Manager) Drop(ctx context.Context, orgID, envID string) error {
 	}
 	if pv, err := os.ProjectValkey(ctx, env.ProjectID); err == nil && pv.Status == store.ValkeyReady {
 		if t, err := m.target(ctx, os, pv); err == nil {
-			if err := queues.DeleteEnvData(ctx, adminExec{m, t}, envID); err != nil {
-				m.log().Warn("delete a closed preview's queue data", "environment", envID, "err", err)
+			u, uerr := os.ValkeyUser(ctx, envID)
+			if uerr != nil && !errors.Is(uerr, core.ErrNotFound) {
+				return uerr
+			}
+			if u != nil {
+				if err := queues.DeleteNamespaceData(ctx, adminExec{m, t}, UserPrefix(u)); err != nil {
+					m.log().Warn("delete a closed preview's queue data", "environment", envID, "err", err)
+				}
 			}
 		}
 	}
@@ -168,3 +177,5 @@ func hasCap(caps []string, name string) bool { return slices.Contains(caps, name
 
 // isPlatformName reports names the API never shows as queues.
 func isPlatformName(name string) bool { return strings.HasPrefix(name, "_") }
+
+func (sc *scope) def(q *store.Queue) queues.Def { d := def(q); d.Namespace = sc.namespace; return d }

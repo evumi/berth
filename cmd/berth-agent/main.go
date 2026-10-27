@@ -45,6 +45,10 @@ func main() {
 
 	var err error
 	switch os.Args[1] {
+	// ---- isolated Railpack worker (owner: builder; internal, stdin-only protocol) ----
+	case build.PlanWorkerCommand:
+		err = build.RunPlanWorker(os.Stdin, os.Stdout)
+	// ---- end builder worker ----
 	case "enroll":
 		err = enroll(ctx, os.Args[2:])
 	case "run":
@@ -111,6 +115,13 @@ func run(ctx context.Context, args []string) error {
 	bkMemMB := fs.Int64("buildkit-memory-mb", 0, "buildkitd memory limit in MiB (0: min(4096, half the host); -1: unlimited)")
 	bkCPUs := fs.Float64("buildkit-cpus", 0, "buildkitd CPU limit (0: min(2, half the host's CPUs); -1: unlimited)")
 	bkPids := fs.Int64("buildkit-pids", 0, "buildkitd pids limit (0: 4096; -1: unlimited)")
+	// ---- builder concurrency (owner: builder) ----
+	buildConcurrencyDefault := "1"
+	if value := os.Getenv("BERTH_BUILD_CONCURRENCY"); value != "" {
+		buildConcurrencyDefault = value
+	}
+	buildConcurrency := fs.String("build-concurrency", buildConcurrencyDefault, "maximum concurrent builds across all orgs on this node (1..64; env BERTH_BUILD_CONCURRENCY; default 1)")
+	// ---- end builder concurrency ----
 	allowPrivate := fs.Bool("allow-private-dials", false, "let git clones and backup uploads reach private, CGNAT/mesh and ULA addresses (self-hosted forges or S3)")
 	fs.StringVar(&cfg.BackendCIDR, "backend-cidr", "", "LAN range of the nodes' backend addresses that user containers may not reach (default: the interface prefix of a private --backend-ip off the mesh)")
 	// ---- end ----
@@ -122,6 +133,10 @@ func run(ctx context.Context, args []string) error {
 	kvPort := fs.String("kv-port", "7301", "port of the project KV proxy (BERTH_KV_URL) on every environment bridge's gateway; off disables it (needs the config listener)")
 	// ---- end project config ----
 	_ = fs.Parse(args)
+	concurrency, err := strconv.Atoi(*buildConcurrency)
+	if err != nil || concurrency < 1 || concurrency > 64 {
+		return errors.New("--build-concurrency / BERTH_BUILD_CONCURRENCY must be an integer between 1 and 64")
+	}
 	if cfg.PanelAddr == "" {
 		return errors.New("run needs --panel")
 	}
@@ -157,7 +172,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	cfg.DialDeny = deny
-	bcfg := build.Config{Logger: cfg.Logger, AllowPrivateGit: *allowPrivate, BuildkitPidsLimit: *bkPids, DialDeny: deny.Rules}
+	bcfg := build.Config{Logger: cfg.Logger, AllowPrivateGit: *allowPrivate, BuildkitPidsLimit: *bkPids, DialDeny: deny.Rules, BuildConcurrency: concurrency}
 	if *bkMemMB != 0 {
 		bcfg.BuildkitMemoryBytes = *bkMemMB << 20
 		if *bkMemMB < 0 {
@@ -222,8 +237,8 @@ func trustRegistry(args []string) error {
 
 // setupRuntime adds or removes a container runtime (e.g. gVisor's "runsc") in Docker's
 // daemon.json, or — with --check — reports whether the running Docker daemon already advertises
-// one. Install scripts are meant to call it so a runtime change never needs a hand-edited JSON
-// file; --check lets them confirm a restart picked it up.
+// one with Berth's required options. runsc uses hostinet inside Docker's container network
+// namespace for embedded DNS compatibility; --check confirms Docker loaded that setting.
 func setupRuntime(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("setup-runtime", flag.ExitOnError)
 	name := fs.String("name", "", "container runtime name (e.g. runsc)")
@@ -231,7 +246,7 @@ func setupRuntime(ctx context.Context, args []string) error {
 	daemonJSON := fs.String("daemon-json", "/etc/docker/daemon.json", "path to Docker's daemon.json")
 	remove := fs.Bool("remove", false, "remove the runtime entry instead of adding/updating it")
 	dryRun := fs.Bool("dry-run", false, "print the resulting daemon.json to stdout; write nothing")
-	check := fs.Bool("check", false, "report whether Docker already reports this runtime, instead of editing daemon.json")
+	check := fs.Bool("check", false, "check Docker's loaded runtime (including runsc DNS compatibility), without editing daemon.json")
 	_ = fs.Parse(args)
 
 	if *name == "" {
@@ -247,7 +262,7 @@ func setupRuntime(ctx context.Context, args []string) error {
 			return err
 		}
 		if !have {
-			fmt.Println("absent")
+			fmt.Println("absent or incompatible")
 			os.Exit(3)
 		}
 		fmt.Println("present")
@@ -282,7 +297,7 @@ func setupRuntime(ctx context.Context, args []string) error {
 	case *remove:
 		fmt.Println("removed")
 	default:
-		fmt.Println("changed: docker must be restarted to load the runtime")
+		fmt.Println("changed: reload Docker to load the runtime")
 	}
 	return nil
 }

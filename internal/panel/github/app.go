@@ -112,12 +112,16 @@ type App struct {
 	creds  atomic.Pointer[Credentials]
 	states *stateStore
 
-	mu     sync.Mutex
-	tokens map[string]cachedToken
-	repos  map[int64]cachedRepos // installation id
-	insts  map[int64]cachedInst  // installation id
-	locks  map[string]*sync.Mutex
+	mu        sync.Mutex
+	tokens    map[string]cachedToken
+	repos     map[int64]cachedRepos // installation id
+	insts     map[int64]cachedInst  // installation id
+	locks     map[string]*sync.Mutex
+	epoch     uint64
+	revisions map[int64]uint64
 }
+
+var errAccessChanged = errors.New("GitHub App access changed during the request; retry")
 
 type cachedInst struct {
 	inst *Installation
@@ -173,7 +177,7 @@ func New(cfg Config) *App {
 		cfg.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	a := &App{cfg: cfg, log: cfg.Log, states: newStateStore(cfg.Now),
-		tokens: map[string]cachedToken{}, repos: map[int64]cachedRepos{}, insts: map[int64]cachedInst{}, locks: map[string]*sync.Mutex{}}
+		tokens: map[string]cachedToken{}, repos: map[int64]cachedRepos{}, insts: map[int64]cachedInst{}, locks: map[string]*sync.Mutex{}, revisions: map[int64]uint64{}}
 	a.creds.Store(&Credentials{AppID: cfg.AppID, Slug: cfg.Slug, PrivateKey: cfg.PrivateKey, WebhookSecret: cfg.WebhookSecret,
 		ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret})
 	return a
@@ -194,8 +198,9 @@ func (a *App) SetCredentials(c *Credentials) {
 		c = &Credentials{}
 	}
 	cp := *c
-	a.creds.Store(&cp)
 	a.mu.Lock()
+	a.creds.Store(&cp)
+	a.epoch++
 	a.tokens = map[string]cachedToken{}
 	a.repos = map[int64]cachedRepos{}
 	a.insts = map[int64]cachedInst{}
@@ -432,11 +437,12 @@ type Installation struct {
 		Login string `json:"login"`
 		Type  string `json:"type"` // User | Organization
 	} `json:"account"`
-	RepositorySelection string     `json:"repository_selection"` // all | selected
-	HTMLURL             string     `json:"html_url"`
-	CreatedAt           time.Time  `json:"created_at"`
-	UpdatedAt           time.Time  `json:"updated_at"`
-	SuspendedAt         *time.Time `json:"suspended_at"`
+	RepositorySelection string            `json:"repository_selection"` // all | selected
+	HTMLURL             string            `json:"html_url"`
+	CreatedAt           time.Time         `json:"created_at"`
+	UpdatedAt           time.Time         `json:"updated_at"`
+	SuspendedAt         *time.Time        `json:"suspended_at"`
+	Permissions         map[string]string `json:"permissions"`
 }
 
 // Permission sets. Clone tokens go to agents, so they carry contents:read only; feedback
@@ -472,13 +478,14 @@ func (a *App) InstallationToken(ctx context.Context, installationID int64, repoI
 
 	now := a.cfg.Now()
 	a.mu.Lock()
+	epoch, revision, credentials := a.epoch, a.revisions[installationID], a.current()
 	if c, ok := a.tokens[key]; ok && now.Before(c.expires.Add(-5*time.Minute)) {
 		a.mu.Unlock()
 		return c.token, nil
 	}
 	a.mu.Unlock()
 
-	jwt, err := a.jwt()
+	jwt, err := a.jwtFor(credentials)
 	if err != nil {
 		return "", err
 	}
@@ -501,6 +508,10 @@ func (a *App) InstallationToken(ctx context.Context, installationID int64, repoI
 		res.ExpiresAt = now.Add(time.Hour)
 	}
 	a.mu.Lock()
+	if epoch != a.epoch || revision != a.revisions[installationID] {
+		a.mu.Unlock()
+		return "", errAccessChanged
+	}
 	a.tokens[key] = cachedToken{token: res.Token, expires: res.ExpiresAt}
 	a.mu.Unlock()
 	return res.Token, nil
@@ -511,6 +522,10 @@ func (a *App) InstallationToken(ctx context.Context, installationID int64, repoI
 func (a *App) Forget(installationID int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.revisions == nil {
+		a.revisions = map[int64]uint64{}
+	}
+	a.revisions[installationID]++
 	prefix := strconv.FormatInt(installationID, 10) + "|"
 	for k := range a.tokens {
 		if strings.HasPrefix(k, prefix) {
@@ -538,6 +553,7 @@ const reposTTL = time.Minute
 func (a *App) InstallationRepos(ctx context.Context, installationID int64) ([]Repo, error) {
 	now := a.cfg.Now()
 	a.mu.Lock()
+	epoch, revision := a.epoch, a.revisions[installationID]
 	if c, ok := a.repos[installationID]; ok && now.Sub(c.at) < reposTTL {
 		a.mu.Unlock()
 		return c.repos, nil
@@ -565,6 +581,10 @@ func (a *App) InstallationRepos(ctx context.Context, installationID int64) ([]Re
 		}
 	}
 	a.mu.Lock()
+	if epoch != a.epoch || revision != a.revisions[installationID] {
+		a.mu.Unlock()
+		return nil, errAccessChanged
+	}
 	a.repos[installationID] = cachedRepos{repos: out, at: now}
 	a.mu.Unlock()
 	return out, nil

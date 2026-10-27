@@ -168,6 +168,8 @@ func (m *Manager) PullRequest(ctx context.Context, orgID string, ev github.PullR
 }
 
 func (m *Manager) upsertPreview(ctx context.Context, os store.OrgStore, p *core.Project, ev github.PullRequestEvent) error {
+	unlock := m.lockLifecycle(p.ID)
+	defer unlock()
 	fork := ev.FromFork()
 	status := core.EnvActive
 	if fork {
@@ -224,7 +226,7 @@ func (m *Manager) storePreview(ctx context.Context, os store.OrgStore, p *core.P
 			m.log.Info("ignoring a pull request event whose preview was closed meanwhile", "org", os.OrgID(), "repo", ev.RepoID, "pr", ev.Number)
 			return nil, true, nil
 		}
-		if ev.Action == "synchronize" && env.HeadSHA == ev.HeadSHA && env.Status != core.EnvDeleted {
+		if ev.Action == "synchronize" && env.HeadSHA == ev.HeadSHA && !env.Status.RemovesData() {
 			// The head is stored before the deployments are queued, so a redelivery of an
 			// event whose processing failed half way finds it already set: it is a duplicate
 			// only when the commit was queued (or it waits for approval).
@@ -239,8 +241,13 @@ func (m *Manager) storePreview(ctx context.Context, os store.OrgStore, p *core.P
 		// Every new fork commit needs a new approval; instances of the approved commit keep
 		// running meanwhile.
 		next.Status = status
+		// A push during cleanup updates the recoverable head, but cannot start containers
+		// while old-node data removals are outstanding. Forks will require approval on resume.
+		if readStatus == core.EnvArchiving {
+			next.Status = core.EnvArchiving
+		}
 		err = func() error {
-			if readStatus != core.EnvDeleted {
+			if !readStatus.RemovesData() || readStatus == core.EnvArchiving {
 				return os.UpdateEnvironmentIf(ctx, &next, readStatus, readHead)
 			}
 			unlock := m.lockPreviews(os.OrgID())
@@ -255,7 +262,7 @@ func (m *Manager) storePreview(ctx context.Context, os store.OrgStore, p *core.P
 		}()
 		switch {
 		case err == nil:
-			return &next, false, nil
+			return &next, next.Status == core.EnvArchiving, nil
 		case errors.Is(err, errNoRoom):
 			return nil, true, nil
 		case errors.Is(err, core.ErrConflict) && attempt < 3:
@@ -319,7 +326,8 @@ func (m *Manager) lockPreviews(orgID string) (unlock func()) {
 	}
 	m.mu.Unlock()
 	l.Lock()
-	return l.Unlock
+	var once sync.Once
+	return func() { once.Do(l.Unlock) }
 }
 
 // headQueued reports whether a redelivered pull request event for sha has nothing left to do:
@@ -401,7 +409,7 @@ func (m *Manager) checkPreviewLimit(ctx context.Context, os store.OrgStore) erro
 			return err
 		}
 		for _, e := range envs {
-			if e.Kind == core.EnvPreview && e.Status != core.EnvDeleted {
+			if e.Kind == core.EnvPreview && !e.Status.RemovesData() {
 				n++
 			}
 		}
@@ -446,6 +454,8 @@ func (m *Manager) closePreview(ctx context.Context, os store.OrgStore, p *core.P
 // links. The row (with its variables and deployment history) stays; a reopened pull request
 // reuses it and starts on new, empty volumes.
 func (m *Manager) teardown(ctx context.Context, os store.OrgStore, env *core.Environment) error {
+	unlock := m.lockLifecycle(env.ProjectID)
+	defer unlock()
 	setDeleted := func(ctx context.Context) error {
 		return m.setStatus(ctx, os, env, core.EnvDeleted, func(core.EnvStatus) bool { return true })
 	}
@@ -559,10 +569,17 @@ func (m *Manager) Approve(ctx context.Context, orgID, envID, userID, headSHA str
 	if err != nil {
 		return nil, err
 	}
+	readHead := env.HeadSHA
+	unlockLifecycle := m.lockLifecycle(env.ProjectID)
+	defer unlockLifecycle()
+	env, err = m.previewEnv(ctx, os, envID)
+	if err != nil {
+		return nil, err
+	}
 	if env.Status != core.EnvPending {
 		return nil, fmt.Errorf("%w: the environment is not waiting for approval", ErrState)
 	}
-	if headSHA != "" && headSHA != env.HeadSHA {
+	if readHead != env.HeadSHA || headSHA != "" && headSHA != env.HeadSHA {
 		return nil, fmt.Errorf("%w: the pull request has a newer commit (%s) than the one approved", ErrState, shortSHA(env.HeadSHA))
 	}
 	// CAS on status and head: a fork push since the member looked moves the head (and keeps
@@ -586,6 +603,7 @@ func (m *Manager) Approve(ctx context.Context, orgID, envID, userID, headSHA str
 		return nil, err
 	}
 	m.notify(orgID, env.ID)
+	unlockLifecycle()
 	if err := m.enforceMaxPreviews(ctx, os, env.ID); err != nil {
 		m.log.Warn("enforce max previews", "org", orgID, "err", err)
 	}
@@ -600,15 +618,42 @@ func (m *Manager) Wake(ctx context.Context, orgID, envID string) (*core.Environm
 	if err != nil {
 		return nil, err
 	}
+	unlockLifecycle := m.lockLifecycle(env.ProjectID)
+	defer unlockLifecycle()
+	env, err = m.previewEnv(ctx, os, envID)
+	if err != nil {
+		return nil, err
+	}
 	switch env.Status {
 	case core.EnvActive:
-		return env, nil
-	case core.EnvSleeping:
+		if err := m.copyVariables(ctx, os, env); err != nil {
+			return nil, err
+		}
+		_, err := m.deployPreview(ctx, os, env, PRRepo(ctx, os, env), false, "wake")
+		return env, err
+	case core.EnvSleeping, core.EnvArchived:
 	default:
-		return nil, fmt.Errorf("%w: only a sleeping preview can be woken", ErrState)
+		return nil, fmt.Errorf("%w: only a sleeping or reclaimed preview can be resumed", ErrState)
+	}
+	wasArchived := env.Status == core.EnvArchived
+	unlock := m.lockPreviews(orgID)
+	defer unlock()
+	if wasArchived {
+		if m.d.Quota != nil {
+			err = m.d.Quota.CheckPreview(ctx, os)
+		} else {
+			err = m.checkPreviewLimit(ctx, os)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	now := m.now()
-	if err := os.UpdateEnvironmentStatus(ctx, env.ID, core.EnvSleeping, core.EnvActive, "", now); err != nil {
+	next := core.EnvActive
+	if wasArchived && env.FromFork {
+		next = core.EnvPending
+	}
+	if err := os.UpdateEnvironmentStatus(ctx, env.ID, env.Status, next, env.HeadSHA, now); err != nil {
 		if !errors.Is(err, core.ErrConflict) {
 			return nil, err
 		}
@@ -617,9 +662,19 @@ func (m *Manager) Wake(ctx context.Context, orgID, envID string) (*core.Environm
 		if gerr == nil && cur.Status == core.EnvActive {
 			return cur, nil
 		}
-		return nil, fmt.Errorf("%w: only a sleeping preview can be woken", ErrState)
+		return nil, fmt.Errorf("%w: only a sleeping or reclaimed preview can be resumed", ErrState)
 	}
-	env.Status, env.LastActive = core.EnvActive, now
+	env.Status, env.LastActive = next, now
+	if next == core.EnvPending {
+		m.routesChanged(ctx)
+		m.notify(orgID, env.ID)
+		return env, nil
+	}
+	if wasArchived {
+		if err := m.copyVariables(ctx, os, env); err != nil {
+			return nil, err
+		}
+	}
 	var repoID int64
 	if l, err := os.PreviewLink(ctx, env.ID); err == nil {
 		repoID = l.RepoID
@@ -629,6 +684,8 @@ func (m *Manager) Wake(ctx context.Context, orgID, envID string) (*core.Environm
 	}
 	m.routesChanged(ctx)
 	m.notify(orgID, env.ID)
+	unlock()
+	unlockLifecycle()
 	if err := m.enforceMaxPreviews(ctx, os, env.ID); err != nil {
 		m.log.Warn("enforce max previews", "org", orgID, "err", err)
 	}
@@ -640,6 +697,12 @@ func (m *Manager) Wake(ctx context.Context, orgID, envID string) (*core.Environm
 func (m *Manager) Sleep(ctx context.Context, orgID, envID string) error {
 	os := m.d.Store.Org(orgID)
 	env, err := m.previewEnv(ctx, os, envID)
+	if err != nil {
+		return err
+	}
+	unlockLifecycle := m.lockLifecycle(env.ProjectID)
+	defer unlockLifecycle()
+	env, err = m.previewEnv(ctx, os, envID)
 	if err != nil {
 		return err
 	}

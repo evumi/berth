@@ -100,7 +100,12 @@ func (s *server) listDomains(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items(ds))
+	certs, err := s.d.Store.System().Certificates(ctx)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items(domainViews(ds, certs, svc.ProjectID, s.now())))
 }
 
 // envForService loads an environment of the org that belongs to the service's project.

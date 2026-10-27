@@ -34,6 +34,8 @@ type Options struct {
 	// Pulls records which org obtained which registry image (imagegate.go). Share one across
 	// the Runtimes of an agent; nil means a fresh in-memory ledger.
 	Pulls *PullLedger
+	// JobStateDir stores non-secret receipts for recoverable one-off jobs. Empty disables them.
+	JobStateDir string
 }
 
 // Runtime is safe for concurrent use.
@@ -58,6 +60,9 @@ type Runtime struct {
 
 	removedMu sync.Mutex
 	removed   map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
+	jobState  *jobJournal
+	jobStop   context.CancelFunc
+	jobDone   chan struct{}
 }
 
 // New connects to the Docker daemon from the environment (DOCKER_HOST or the default socket)
@@ -87,14 +92,32 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	if pulls == nil {
 		pulls = NewPullLedger("", log)
 	}
-	return &Runtime{
+	r := &Runtime{
 		cli: cli, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls,
 		redact: map[string][]string{}, prev: map[string]cpuSample{},
-	}, nil
+	}
+	if opts.JobStateDir != "" {
+		j, err := openJobJournal(opts.JobStateDir)
+		if err != nil {
+			cli.Close()
+			return nil, fmt.Errorf("job receipts: %w", err)
+		}
+		r.jobState = j
+		jctx, stop := context.WithCancel(ctx)
+		r.jobStop, r.jobDone = stop, make(chan struct{})
+		go r.watchRecoverableJobs(jctx)
+	}
+	return r, nil
 }
 
 // Close releases the client.
-func (r *Runtime) Close() error { return r.cli.Close() }
+func (r *Runtime) Close() error {
+	if r.jobStop != nil {
+		r.jobStop()
+		<-r.jobDone
+	}
+	return r.cli.Close()
+}
 
 // Client exposes the underlying client (the builder runs buildkitd containers with it).
 func (r *Runtime) Client() *client.Client { return r.cli }

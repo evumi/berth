@@ -74,13 +74,15 @@ type run struct {
 	draining bool
 	// deferred: old instances of earlier rolling batches that were not stopped because an
 	// ingress had not confirmed yet; the final drain takes them along.
-	deferred []*core.Instance
+	deferred     []*core.Instance
+	reservations []func(string, func() error) (bool, error)
 }
 
 func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
 	os := o.store.Org(d.OrgID)
 	r := &run{o: o, os: os, dep: d, status: d.Status, red: NewRedactor(), stopped: map[string]bool{}, prepared: map[string]bool{},
 		wrote: map[string]core.InstanceState{}, serving: map[string]bool{}}
+	defer r.releaseReservations()
 	o.mu.Lock()
 	o.runs[d.ID] = r
 	o.mu.Unlock()
@@ -485,6 +487,10 @@ func nodeName(n core.Node) string {
 // ---------- instances ----------
 
 func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
+	return r.placeWithReplacement(ctx, n, r.svc.Strategy == core.StrategyRecreate)
+}
+
+func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool) ([]core.Node, error) {
 	only, err := r.placeOnly() // external access pins a database to its port's node
 	if err != nil {
 		return nil, err
@@ -500,15 +506,36 @@ func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 			return nil, fmt.Errorf("the service's volumes are on node %s, but the image exists only on node(s) %s; volumes are node-local, so the service can only run on %s", pin, strings.Join(only, ", "), pin)
 		}
 		only = []string{pin}
-	} else if extPin == "" && len(r.svc.Volumes) > 0 && n > 1 {
-		// First placement of copies sharing volumes: one node for all of them.
-		if first, err := r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryMB, only); err == nil {
-			only = []string{first[0].ID}
-		}
 	}
-	// Spread never rejects for capacity (it falls back to the least loaded node), so a pinned
-	// node still running the version being replaced always takes the new one.
-	nodes, err := r.o.placer.Place(ctx, n, r.svc.Resources.MemoryMB, only)
+	// First copies sharing a volume must fit together; selecting by memory alone can pin
+	// them to a CPU-full node while another node can accommodate the complete group.
+	together := pin == "" && extPin == "" && len(r.svc.Volumes) > 0 && n > 1
+	var nodes []core.Node
+	if p, ok := r.o.placer.(ReservingPlacer); ok {
+		var replace []string
+		if replacement {
+			for _, inst := range r.old {
+				replace = append(replace, inst.ID)
+			}
+			for _, inst := range r.leftovers {
+				replace = append(replace, inst.ID)
+			}
+		}
+		var consume func(string, func() error) (bool, error)
+		nodes, consume, err = p.ReservePlace(ctx, n, r.svc.Resources, only, replace, together)
+		if err == nil {
+			r.mu.Lock()
+			r.reservations = append(r.reservations, consume)
+			r.mu.Unlock()
+		}
+	} else {
+		if together {
+			if first, err := r.o.placer.Place(ctx, 1, r.svc.Resources.MemoryMB, only); err == nil {
+				only = []string{first[0].ID}
+			}
+		}
+		nodes, err = r.o.placer.Place(ctx, n, r.svc.Resources.MemoryMB, only)
+	}
 	if err != nil {
 		if extPin != "" {
 			return nil, fmt.Errorf("external access keeps this database on node %s (its port and data are there), which cannot run it now: %w", extPin, err)
@@ -522,6 +549,27 @@ func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
 		return nil, fmt.Errorf("no node can run this service: %w", err)
 	}
 	return nodes, nil
+}
+
+func (r *run) releaseReservations() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, release := range r.reservations {
+		_, _ = release("", nil)
+	}
+	r.reservations = nil
+}
+
+func (r *run) persistStarting(ctx context.Context, inst *core.Instance) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	persist := func() error { return r.os.CreateInstance(ctx, inst) }
+	for _, release := range r.reservations {
+		if consumed, err := release(inst.NodeID, persist); consumed || err != nil {
+			return err
+		}
+	}
+	return persist() // non-reserving embedders preserve the original storage path
 }
 
 // volumeNode is the node holding this service's volumes in this environment, "" when it has no
@@ -551,6 +599,9 @@ func (r *run) volumeNode(ctx context.Context) (string, error) {
 	n, err := r.o.store.System().Node(ctx, pin)
 	switch {
 	case errors.Is(err, core.ErrNotFound) || err == nil && !n.Worker && n.CertSerial == "":
+		if r.svc.Platform == core.PlatformStorage {
+			return "", fmt.Errorf("object storage volume node %s is unavailable; restore its data before moving the service", pin)
+		}
 		r.event(ctx, "", fmt.Sprintf("Warning: the service's volumes were on node %s, which has been removed. The service starts with new, empty volumes on another node.", pin))
 		if err := r.os.SetVolumeNode(ctx, r.svc.ID, r.env.ID, ""); err != nil {
 			return "", fmt.Errorf("could not release the volume pin: %w", err)
@@ -721,7 +772,7 @@ func (r *run) checkEnv(ctx context.Context) error {
 	switch env.Status {
 	case core.EnvPending:
 		return errEnvPending
-	case core.EnvDeleted:
+	case core.EnvDeleted, core.EnvArchiving, core.EnvArchived:
 		return errEnvDeleted
 	}
 	return nil
@@ -790,8 +841,10 @@ func (r *run) startOne(ctx context.Context, node core.Node, env map[string]strin
 		ID: newID("ins_"), OrgID: r.dep.OrgID, DeploymentID: r.dep.ID, ServiceID: r.svc.ID,
 		EnvironmentID: r.env.ID, NodeID: node.ID, State: core.InstanceStarting, CreatedAt: r.now(),
 	}
+	resources := r.svc.Resources
+	inst.Resources = &resources
 	r.o.markInflight(inst.ID)
-	if err := r.os.CreateInstance(ctx, inst); err != nil {
+	if err := r.persistStarting(ctx, inst); err != nil {
 		r.o.clearInflight(inst.ID)
 		return nil, fmt.Errorf("could not record the instance: %w", err)
 	}
@@ -828,7 +881,8 @@ func (r *run) startOne(ctx context.Context, node core.Node, env map[string]strin
 			"berth.service": r.svc.ID, "berth.deployment": r.dep.ID, "berth.instance": inst.ID,
 		},
 		ContainerPort: int32(r.svc.Port), CpuMilli: int32(r.svc.Resources.CPUMilli), MemoryMb: int32(r.svc.Resources.MemoryMB),
-		UseRunsc: node.Runsc, Command: r.svc.Command, Volumes: vols, Redact: r.red.Values(),
+		CpuRequestMilli: int32(r.svc.Resources.CPURequest()),
+		UseRunsc:        node.Runsc, Command: r.svc.Command, Volumes: vols, Redact: r.red.Values(),
 		RegistryAuth: r.registryAuth(), ExternalPorts: extPorts,
 	}}})
 	if err != nil {
@@ -1207,14 +1261,13 @@ func (r *run) rolling(ctx context.Context) error {
 	total := r.svc.Replicas
 	batch := max(1, total/4)
 	nb := (total + batch - 1) / batch
-	nodes, err := r.place(ctx, total)
-	if err != nil {
-		return err
-	}
 	remaining := r.oldPtrs(r.old)
 	nOld := len(remaining)
 	for b := 0; b < nb; b++ {
-		chunk := nodes[b*batch : min((b+1)*batch, total)]
+		chunk, err := r.place(ctx, min(batch, total-b*batch))
+		if err != nil {
+			return err
+		}
 		insts, err := r.startBatch(ctx, chunk)
 		if err != nil {
 			if b > 0 {

@@ -1,9 +1,13 @@
 package dockerconf
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -67,7 +71,7 @@ func TestApplyCreatesNewFile(t *testing.T) {
 		t.Fatal("want Changed=true for a new file")
 	}
 
-	want := "{\n  \"runtimes\": {\n    \"runsc\": {\n      \"path\": \"/usr/local/bin/runsc\"\n    }\n  }\n}"
+	want := "{\n  \"runtimes\": {\n    \"runsc\": {\n      \"path\": \"/usr/local/bin/runsc\",\n      \"runtimeArgs\": [\n        \"--network=host\"\n      ]\n    }\n  }\n}"
 	got := readFile(t, path)
 	if got != want {
 		t.Fatalf("file content:\ngot:  %q\nwant: %q", got, want)
@@ -143,7 +147,7 @@ func TestApplySameEntryUnchanged(t *testing.T) {
 	path := filepath.Join(dir, "daemon.json")
 	initial := `{
   "runtimes": {
-    "runsc": {"path": "/usr/local/bin/runsc"}
+    "runsc": {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--network=host"]}
   }
 }`
 	writeFile(t, path, initial, 0o644)
@@ -160,6 +164,136 @@ func TestApplySameEntryUnchanged(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
 		t.Fatalf("no .bak should be written when unchanged: err=%v", err)
+	}
+}
+
+func TestMergeRunscMigratesNetworkPreservingOptions(t *testing.T) {
+	for _, args := range []string{
+		`["--debug", "--platform=systrap"]`,
+		`["--debug", "--network=sandbox", "--platform=systrap"]`,
+		`["--debug", "-network", "sandbox", "--platform=systrap"]`,
+		`["--network=host", "--debug", "--network", "none", "--platform=systrap"]`,
+	} {
+		t.Run(args, func(t *testing.T) {
+			initial := `{"default-runtime":"runc","registry-mirrors":["https://mirror.example"],"runtimes":{"runsc":{"path":"/old/runsc","runtimeArgs":` + args + `,"futureField":{"keep":true}},"other":{"path":"/other","runtimeArgs":["--network=sandbox"]}}}`
+			res, err := Merge([]byte(initial), "runsc", "/new/runsc", false)
+			if err != nil || !res.Changed {
+				t.Fatalf("merge: changed=%v, err=%v", res.Changed, err)
+			}
+			var got, want map[string]any
+			_ = json.Unmarshal(res.JSON, &got)
+			_ = json.Unmarshal([]byte(`{"default-runtime":"runc","registry-mirrors":["https://mirror.example"],"runtimes":{"runsc":{"path":"/new/runsc","runtimeArgs":["--debug","--platform=systrap","--network=host"],"futureField":{"keep":true}},"other":{"path":"/other","runtimeArgs":["--network=sandbox"]}}}`), &want)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("merge changed unrelated configuration: %s", res.JSON)
+			}
+			again, err := Merge(res.JSON, "runsc", "/new/runsc", false)
+			if err != nil || again.Changed {
+				t.Fatalf("second merge must be a no-op: %+v %v", again, err)
+			}
+		})
+	}
+}
+
+func TestApplyRepairsExistingRunscAtSamePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.json")
+	initial := `{"runtimes":{"runsc":{"path":"/usr/local/bin/runsc"}}}`
+	writeFile(t, path, initial, 0o644)
+	res, err := Apply(path, "runsc", "/usr/local/bin/runsc", false, false)
+	if err != nil || !res.Changed || !strings.Contains(string(res.JSON), "--network=host") {
+		t.Fatalf("existing registration was not repaired: %+v %v", res, err)
+	}
+	if got := readFile(t, path+".bak"); got != initial {
+		t.Fatalf("backup = %q, want %q", got, initial)
+	}
+}
+
+func TestMergeOtherRuntimePreservesOptionsWithoutRunscDefaults(t *testing.T) {
+	res, err := Merge([]byte(`{"runtimes":{"other":{"path":"/old","runtimeArgs":["--network=sandbox"],"future":true}}}`), "other", "/new", false)
+	if err != nil || !res.Changed || strings.Contains(string(res.JSON), "--network=host") || !strings.Contains(string(res.JSON), "--network=sandbox") || !strings.Contains(string(res.JSON), `"future": true`) {
+		t.Fatalf("non-runsc runtime options changed: %+v %v", res, err)
+	}
+}
+
+func TestApplyRefusesCustomShimWithoutWriting(t *testing.T) {
+	for _, initial := range []string{
+		`{"runtimes":{"runsc":{"runtimeType":"io.containerd.runsc.v1","options":{"TypeUrl":"io.containerd.runsc.v1.options","ConfigPath":"/etc/runsc.toml"}}}}`,
+		`{"runtimes":{"runsc":{"runtimeType":"io.containerd.runsc.v1"}}}`,
+		`{"runtimes":{"runsc":{"options":{"ConfigPath":"/etc/runsc.toml"}}}}`,
+	} {
+		t.Run(initial, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.json")
+			writeFile(t, path, initial, 0o640)
+			writeFile(t, path+".bak", "previous backup", 0o640)
+			if _, err := Apply(path, "runsc", "/usr/local/bin/runsc", false, false); err == nil || !strings.Contains(err.Error(), "custom shim configuration") {
+				t.Fatalf("custom shim must require explicit migration: %v", err)
+			}
+			if got := readFile(t, path); got != initial {
+				t.Fatalf("custom shim was modified: %s", got)
+			}
+			if got := readFile(t, path+".bak"); got != "previous backup" {
+				t.Fatalf("backup was modified: %s", got)
+			}
+		})
+	}
+}
+
+func TestApplyMalformedRuntimeUntouched(t *testing.T) {
+	for _, initial := range []string{
+		`null`, `{"runtimes":null}`, `{"runtimes":{"runsc":null}}`,
+		`{"runtimes":{"runsc":[]}}`,
+		`{"runtimes":{"runsc":{"path":"/runsc","runtimeArgs":[1]}}}`,
+		`{"runtimes":{"runsc":{"path":"/runsc","runtimeArgs":["--network","--debug"]}}}`,
+		`{"runtimes":{"runsc":{"path":"/runsc","runtimeArgs":["--","--network=host"]}}}`,
+	} {
+		t.Run(initial, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.json")
+			writeFile(t, path, initial, 0o644)
+			if _, err := Apply(path, "runsc", "/runsc", false, false); !errors.Is(err, ErrInvalidJSON) {
+				t.Fatalf("invalid runtime was accepted: %v", err)
+			}
+			if got := readFile(t, path); got != initial {
+				t.Fatalf("malformed file changed to %q", got)
+			}
+			if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+				t.Fatalf("malformed config must not create backup: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckRuntimeRequiresLoadedRunscNetworkCompatibility(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		info string
+		want bool
+	}{
+		{"runsc", `{"Runtimes":{}}`, false},
+		{"runsc", `{"Runtimes":{"runsc":{"path":"/runsc"}}}`, false},
+		{"runsc", `{"Runtimes":{"runsc":{"runtimeArgs":["--network=sandbox"]}}}`, false},
+		{"runsc", `{"Runtimes":{"runsc":{"runtimeArgs":["--network=host","--debug"]}}}`, true},
+		{"runsc", `{"Runtimes":{"runsc":{"runtimeArgs":["-network","host"]}}}`, true},
+		{"runsc", `{"Runtimes":{"runsc":{"runtimeArgs":["--network=host","--network=sandbox"]}}}`, false},
+		{"other", `{"Runtimes":{"other":{"path":"/other"}}}`, true},
+	} {
+		t.Run(tt.info, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/info") {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(tt.info))
+					return
+				}
+				w.Header().Set("API-Version", "1.56")
+				_, _ = w.Write([]byte("OK"))
+			}))
+			defer srv.Close()
+			t.Setenv("DOCKER_HOST", srv.URL)
+			t.Setenv("DOCKER_TLS_VERIFY", "")
+			t.Setenv("DOCKER_CERT_PATH", "")
+			got, err := CheckRuntime(t.Context(), tt.name)
+			if err != nil || got != tt.want {
+				t.Fatalf("check = %v, %v, want %v", got, err, tt.want)
+			}
+		})
 	}
 }
 

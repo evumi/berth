@@ -44,13 +44,15 @@ export interface ClusterCapacity {
 }
 
 export interface OrgQuota {
+  cpu_accounting: 'requests' | 'limits'
   limits: QuotaLimits
   defaults: QuotaLimits
-  usage: ResourceAmounts & { services: number; previews: number }
+  usage: ResourceAmounts & { services: number; previews: number; cpu_request_milli: number }
   capacity: ClusterCapacity & { at: string }
 }
 
 export interface NodeResources {
+  cpu_limit_milli: number | null
   id: string
   name: string
   status: NodeStatus
@@ -69,7 +71,7 @@ export interface NodeResources {
 
 export interface NodeResourceList {
   at: string
-  summary: ClusterCapacity & { allocated: NullableResources; available: NullableResources }
+  summary: ClusterCapacity & { allocated: NullableResources; available: NullableResources; cpu_limit_milli: number | null }
   items: NodeResources[]
   next: string
 }
@@ -135,7 +137,7 @@ export interface ShareLink {
 }
 
 export type EnvKind = 'production' | 'preview'
-export type EnvStatus = 'active' | 'sleeping' | 'pending_approval' | 'deleted'
+export type EnvStatus = 'active' | 'sleeping' | 'pending_approval' | 'archiving' | 'archived' | 'deleted'
 
 export interface Environment {
   id: string
@@ -181,6 +183,7 @@ export interface HealthCheck {
 
 export interface Resources {
   cpu_milli: number
+  cpu_request_milli?: number
   memory_mb: number
 }
 
@@ -370,15 +373,18 @@ export interface VariableInput {
   build_time?: boolean
 }
 
-export type CertStatus = 'pending' | 'issued' | 'failed'
+export type CertStatus = 'pending' | 'issuing' | 'deploying' | 'issued' | 'failed'
 
 export interface Domain {
+  storage_endpoint?: boolean
+  storage_bucket?: string
   id: string
   org_id: string
   service_id: string
   environment_id: string
   hostname: string
   generated: boolean
+  certificate?: { scope?: 'platform'|'project'; id: string; issuer: string; names: string[]; not_before: string; not_after: string; updated_at: string; wildcard: boolean }
   cert_status: CertStatus
   cert_error?: string
   created_at: string
@@ -852,7 +858,7 @@ export type UpgradeState =
   | 'done'
   | 'failed'
 
-export type UpdateErrorCode = 'token_missing' | 'token_invalid' | 'not_found' | 'rate_limited' | 'network' | ''
+export type UpdateErrorCode = 'token_missing' | 'token_invalid' | 'app_unavailable' | 'app_ambiguous' | 'not_found' | 'rate_limited' | 'network' | ''
 
 export type NodeUpdateState = 'current' | 'pending' | 'updating' | 'failed' | 'manual' | 'offline'
 
@@ -865,7 +871,17 @@ export interface UpdateSettings {
   prerelease: boolean
   token_set: boolean
   token_last4?: string
-  token_source: 'settings' | 'env' | ''
+  token_source: 'settings' | 'env' | 'app' | ''
+  app_installation_id?: number
+  app_repo_id?: number
+  app_selected_installation_id?: number
+  app_account?: string
+}
+
+export interface UpdateAppInstallations {
+  configured: boolean
+  org_id: string
+  items: { installation_id: number; repo_id: number; account: string }[]
 }
 
 export interface UpgradeProgress {
@@ -920,6 +936,7 @@ export interface UpdateStatus {
 }
 
 export interface UpdateSettingsInput {
+  app_installation_id?: number
   auto_upgrade?: boolean
   window_start?: string
   window_end?: string
@@ -979,7 +996,7 @@ export interface PanelDnsCheck {
 
 // ---------- Project capabilities (cron, KV, queues, alarms) ----------
 
-export type CapabilityName = 'cron' | 'kv' | 'queues' | 'alarms'
+export type CapabilityName = 'cron' | 'kv' | 'queues' | 'alarms' | 'storage'
 /** Capabilities that live in the project's one Valkey instance. */
 export const VALKEY_CAPABILITIES: readonly CapabilityName[] = ['kv', 'queues', 'alarms']
 
@@ -995,7 +1012,7 @@ export interface ProjectValkey {
   updated_at?: string
 }
 
-export type ProjectCapabilities = Record<CapabilityName, { enabled: boolean }> & { valkey: ProjectValkey }
+export type ProjectCapabilities = Record<Exclude<CapabilityName, 'storage'>, { enabled: boolean }> & { storage?: { enabled: boolean }; valkey: ProjectValkey }
 
 export type KvEncoding = 'utf8' | 'base64'
 
@@ -1186,7 +1203,7 @@ export type CronHttpMethod = 'POST' | 'GET'
 export type CronTarget = { kind: 'command'; command: string[] } | { kind: 'http'; method: CronHttpMethod; path: string }
 export type CronSource = 'ui' | 'berth.json' | 'vercel.json'
 export type CronPausedReason = '' | 'capability_disabled' | 'disabled' | 'no_deployment' | 'stateful_volumes' | 'no_port'
-export type CronRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'skipped'
+export type CronRunStatus = 'queued' | 'running' | 'recovering' | 'result_unknown' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'skipped'
 export type CronTrigger = 'schedule' | 'catchup' | 'manual'
 
 export interface CronRun {
@@ -1207,6 +1224,10 @@ export interface CronRun {
   node_id?: string
   triggered_by?: string
   logs_pruned?: boolean
+  execution_kind?: CronTargetKind
+  deployment_id?: string
+  timeout_seconds?: number
+  cancel_requested?: boolean
 }
 
 export interface CronJob {
@@ -1239,3 +1260,12 @@ export interface CronJobInput {
   previews?: boolean
   enabled?: boolean
 }
+
+export type DNSProvider = { id: string; name: string; kind: 'cloudflare' | 'alidns' | 'tencentcloud'; configured: boolean; updated_at: string }
+export type ProjectCertificate = {
+  id: string; provider_id: string; name: string; status: CertStatus; error: string;
+  attempts: number; retry_at: string; updated_at: string; not_after?: string; renew_after?: string;
+}
+export type ProjectHTTPS = { scope?: 'platform'|'project'; base_domain?: string; default_provider_id?: string; providers: DNSProvider[]; certificates: ProjectCertificate[] }
+
+export type DatabaseRows = { columns: string[]; rows: string[][]; more: boolean; cursor?: string; objects: boolean }

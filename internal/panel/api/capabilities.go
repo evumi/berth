@@ -11,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/capabilities"
+	"github.com/evumi/berth/internal/panel/objectstorage"
 )
 
 // Capabilities is the project capabilities manager (*capabilities.Manager). Nil: those routes
@@ -100,6 +101,30 @@ func (s *server) putCapability(w http.ResponseWriter, r *http.Request) {
 	}
 	os := s.org(r)
 	projectID := chi.URLParam(r, "project")
+	if chi.URLParam(r, "name") == core.CapabilityStorage {
+		if s.d.ObjectStorage == nil {
+			s.writeError(w, r, unavailable("object storage"))
+			return
+		}
+		var err error
+		if *req.Enabled {
+			_, err = s.d.ObjectStorage.Enable(r.Context(), os.OrgID(), projectID, "", objectstorage.EnableInput{}, s.user(r).ID)
+		} else {
+			_, err = s.d.ObjectStorage.Disable(r.Context(), os.OrgID(), projectID, "")
+		}
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		v, err := s.d.Capabilities.Get(r.Context(), os.OrgID(), projectID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.audit(r, os, "project.capability", "project:"+projectID, map[string]any{"name": core.CapabilityStorage, "enabled": *req.Enabled})
+		writeJSON(w, http.StatusOK, v)
+		return
+	}
 	v, ch, err := s.d.Capabilities.Set(r.Context(), os.OrgID(), projectID, chi.URLParam(r, "name"), *req.Enabled, req.Confirm, s.user(r).ID)
 	if err != nil {
 		s.writeError(w, r, err)

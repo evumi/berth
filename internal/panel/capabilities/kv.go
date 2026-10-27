@@ -61,7 +61,7 @@ func (m *Manager) kvTarget(ctx context.Context, orgID, projectID, envID string) 
 	if err != nil {
 		return nil, "", err
 	}
-	if env.ProjectID != projectID || env.Status == core.EnvDeleted {
+	if env.ProjectID != projectID || env.Status.RemovesData() {
 		return nil, "", fmt.Errorf("environment %s: %w", envID, core.ErrNotFound)
 	}
 	caps, err := os.ProjectCapabilities(ctx, projectID)
@@ -89,7 +89,11 @@ func (m *Manager) kvTarget(ctx context.Context, orgID, projectID, envID string) 
 	if err != nil {
 		return nil, "", err
 	}
-	return t, Prefix(env.ID), nil
+	user, err := os.ValkeyUser(ctx, env.ID)
+	if err != nil {
+		return nil, "", ErrNotReady
+	}
+	return t, UserPrefix(user), nil
 }
 
 func checkKey(key string) error {

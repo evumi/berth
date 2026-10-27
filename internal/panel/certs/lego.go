@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,8 +26,9 @@ import (
 
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/certificate"
+	"github.com/go-acme/lego/v4/challenge"
+	"github.com/go-acme/lego/v4/challenge/dns01"
 	"github.com/go-acme/lego/v4/lego"
-	"github.com/go-acme/lego/v4/providers/dns/cloudflare"
 	"github.com/go-acme/lego/v4/registration"
 )
 
@@ -190,12 +192,10 @@ func (l *LegoIssuer) httpClient() (*http.Client, error) {
 }
 
 // clients creates the account and both lego clients on first use.
-func (l *LegoIssuer) clients() (*lego.Client, *lego.Client, error) {
+func (l *LegoIssuer) clients(ctx context.Context, creds DNSCredentials) (*lego.Client, *lego.Client, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.hcli != nil {
-		return l.hcli, l.dnscli, nil
-	}
+
 	u, err := l.loadUser()
 	if err != nil {
 		return nil, nil, err
@@ -204,12 +204,14 @@ func (l *LegoIssuer) clients() (*lego.Client, *lego.Client, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	hc.Transport = contextTransport{ctx: ctx, base: hc.Transport}
 	newClient := func() (*lego.Client, error) {
 		c := lego.NewConfig(u)
 		c.CADirURL = l.cfg.DirectoryURL
 		c.HTTPClient = hc
 		c.UserAgent = "berth"
 		c.Certificate.KeyType = certcrypto.EC256
+		c.Certificate.Timeout = 5 * time.Minute
 		return lego.NewClient(c)
 	}
 	hcli, err := newClient()
@@ -230,18 +232,16 @@ func (l *LegoIssuer) clients() (*lego.Client, *lego.Client, error) {
 		}
 	}
 	var dnscli *lego.Client
-	if l.cfg.CloudflareToken != "" {
+	if creds.Kind != "" {
 		dnscli, err = newClient()
 		if err != nil {
 			return nil, nil, err
 		}
-		cf := cloudflare.NewDefaultConfig()
-		cf.AuthToken = l.cfg.CloudflareToken
-		p, err := cloudflare.NewDNSProviderConfig(cf)
+		p, dnsTransport, err := newDNSProvider(ctx, creds)
 		if err != nil {
-			return nil, nil, fmt.Errorf("cloudflare DNS provider: %w", err)
+			return nil, nil, errors.New("invalid DNS provider configuration")
 		}
-		if err := dnscli.Challenge.SetDNS01Provider(p); err != nil {
+		if err := dnscli.Challenge.SetDNS01Provider(&boundedDNS{ctx: ctx, p: p, transport: dnsTransport}, dns01.WrapPreCheck(cancellablePreCheck(ctx))); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -260,71 +260,146 @@ func (l *LegoIssuer) forget(dropRegistration bool) {
 	l.hcli, l.dnscli = nil, nil
 }
 
-func (l *LegoIssuer) Obtain(ctx context.Context, names []string, dns01 bool) ([]byte, []byte, error) {
-	hcli, dnscli, err := l.clients()
-	if err != nil {
-		l.forget(false)
-		return nil, nil, err
-	}
-	cli := hcli
-	if dns01 {
-		if dnscli == nil {
-			return nil, nil, errors.New("DNS-01 is not configured")
-		}
-		cli = dnscli
-	}
-	type out struct {
-		res *certificate.Resource
-		err error
-	}
-	ch := make(chan out, 1)
-	go func() {
-		// lego has no context support; an abandoned order finishes in the background.
-		res, err := cli.Certificate.Obtain(certificate.ObtainRequest{Domains: names, Bundle: true})
-		ch <- out{res, err}
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
-	case o := <-ch:
-		if o.err != nil {
-			if strings.Contains(o.err.Error(), "accountDoesNotExist") {
-				l.forget(true)
-			}
-			return nil, nil, o.err
-		}
-		return o.res.Certificate, o.res.PrivateKey, nil
-	}
+// Each order owns its HTTP transport context, including account registration. Cancelling
+// cannot leave an ACME order submitting more requests behind a completed panel attempt.
+type contextTransport struct {
+	ctx  context.Context
+	base http.RoundTripper
 }
 
+func (t contextTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := t.ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	stop := context.AfterFunc(t.ctx, cancel)
+	resp, err := t.base.RoundTrip(r.Clone(ctx))
+	if err != nil {
+		stop()
+		cancel()
+		return nil, err
+	}
+	resp.Body = &cancelBody{ReadCloser: resp.Body, done: func() { stop(); cancel() }}
+	return resp, nil
+}
+
+type cancelBody struct {
+	io.ReadCloser
+	done func()
+}
+
+func (b *cancelBody) Close() error { err := b.ReadCloser.Close(); b.done(); return err }
+
+type dnsTransport struct {
+	mu  sync.Mutex
+	ctx context.Context
+}
+
+func (t *dnsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.mu.Lock()
+	ctx := t.ctx
+	t.mu.Unlock()
+	return (contextTransport{ctx: ctx, base: http.DefaultTransport}).RoundTrip(r)
+}
+
+type boundedDNS struct {
+	transport *dnsTransport
+	ctx       context.Context
+	p         challenge.ProviderTimeout
+}
+
+func (p *boundedDNS) Present(domain, token, key string) error {
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	return p.p.Present(domain, token, key)
+}
+func (p *boundedDNS) CleanUp(domain, token, key string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if p.transport != nil {
+		p.transport.mu.Lock()
+		p.transport.ctx = ctx
+		p.transport.mu.Unlock()
+	}
+	return p.p.CleanUp(domain, token, key)
+}
+func (p *boundedDNS) Timeout() (time.Duration, time.Duration) { return p.p.Timeout() }
+func (l *LegoIssuer) Obtain(ctx context.Context, names []string, dns bool) ([]byte, []byte, error) {
+	creds := DNSCredentials{}
+	if dns {
+		creds = DNSCredentials{Kind: "cloudflare", Token: l.cfg.CloudflareToken}
+		if !creds.valid() {
+			return nil, nil, errors.New("DNS-01 is not configured")
+		}
+	}
+	return l.obtainWithProvider(ctx, names, creds)
+}
+func (l *LegoIssuer) ObtainDNS(ctx context.Context, names []string, creds DNSCredentials) ([]byte, []byte, error) {
+	if !creds.valid() {
+		return nil, nil, errors.New("DNS-01 is not configured")
+	}
+	return l.obtainWithProvider(ctx, names, creds)
+}
+func (l *LegoIssuer) obtainWithProvider(ctx context.Context, names []string, creds DNSCredentials) ([]byte, []byte, error) {
+	h, d, err := l.clients(ctx, creds)
+	if err != nil {
+		return nil, nil, err
+	}
+	cli := h
+	if creds.Kind != "" {
+		cli = d
+	}
+	// Stay with the operation until lego finishes its bounded DNS cleanup; no abandoned order
+	// may race the next attempt. Its network I/O is cancelled through contextTransport.
+	res, err := cli.Certificate.Obtain(certificate.ObtainRequest{Domains: names, Bundle: true})
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "accountDoesNotExist") {
+			l.forget(true)
+		}
+		return nil, nil, err
+	}
+	return res.Certificate, res.PrivateKey, nil
+}
 func (l *LegoIssuer) RenewAt(ctx context.Context, cert *x509.Certificate) (time.Time, bool) {
-	hcli, _, err := l.clients()
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	h, _, err := l.clients(ctx, DNSCredentials{})
 	if err != nil {
 		return time.Time{}, false
 	}
-	type out struct {
-		at time.Time
-		ok bool
-	}
-	ch := make(chan out, 1)
-	go func() {
-		ri, err := hcli.Certificate.GetRenewalInfo(certificate.RenewalInfoRequest{Cert: cert})
-		if err != nil || ri == nil {
-			ch <- out{}
-			return
-		}
-		// A long willingness to sleep makes ShouldRenewAt always pick a time in the window.
-		at := ri.ShouldRenewAt(time.Now(), 10*365*24*time.Hour)
-		if at == nil {
-			ch <- out{}
-			return
-		}
-		ch <- out{*at, true}
-	}()
-	select {
-	case <-ctx.Done():
+	ri, err := h.Certificate.GetRenewalInfo(certificate.RenewalInfoRequest{Cert: cert})
+	if err != nil || ri == nil {
 		return time.Time{}, false
-	case o := <-ch:
-		return o.at, o.ok
+	}
+	at := ri.ShouldRenewAt(time.Now(), 10*365*24*time.Hour)
+	if at == nil {
+		return time.Time{}, false
+	}
+	return *at, true
+}
+
+// DNS lookups themselves have lego's socket deadlines; cancellation releases the order
+// immediately and never lets an unfinished read-only propagation check submit a challenge.
+func cancellablePreCheck(ctx context.Context) dns01.WrapPreCheckFunc {
+	return func(domain, fqdn, value string, check dns01.PreCheckFunc) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		type result struct {
+			ok  bool
+			err error
+		}
+		done := make(chan result, 1)
+		go func() { ok, err := check(fqdn, value); done <- result{ok, err} }()
+		select {
+		case <-ctx.Done():
+			return true, ctx.Err()
+		case r := <-done:
+			return r.ok, r.err
+		}
 	}
 }

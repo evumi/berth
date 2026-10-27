@@ -25,15 +25,16 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
    variable, ...) is loaded through the org-scoped store, so an ID from another org is
    "not found", never "forbidden". Unscoped access exists only for system tables (users,
    sessions, nodes, certificates) in `store.System()`.
-3. **Variables are write-only.** Plain values are never returned by any API, log line, error,
-   or event. The API shows `last4` only. Values are decrypted only inside
-   `internal/panel/secrets` when a deployment is dispatched, and travel to the agent only over
-   the mTLS gRPC stream. One narrow exception: a **database service's own credential
-   variables** (the keys `databases.CredentialKeys` lists for its engine) can be revealed to
-   members and owners through `POST .../connection/reveal`, decrypted only by
-   `secrets.Box.RevealDatabaseCredentials`, rate limited per user, sent with
-   `Cache-Control: no-store`, and audited (`database.credentials_revealed`, never the values).
-   No other variable is ever returned; do not add a general "read variable" path.
+3. **Variables are hidden by default.** List/write APIs return metadata and `last4` only.
+   Members and owners may explicitly reveal one saved variable through the scoped POST
+   reveal endpoint; database connection credentials retain their dedicated reveal endpoint.
+   Both require session/CSRF checks, per-user rate limits, `Cache-Control: no-store`, and an
+   audit record without values. Decryption stays inside `internal/panel/secrets`; platform
+   service credentials and other organizations' variables are never revealed. Revealed
+   values live only in temporary component state, never browser storage or query caches.
+   Logs, errors and events must never contain values. Deployment secrets travel to agents
+   only over the mTLS gRPC stream. This explicit reveal contract supersedes write-only
+   variables at the owner's request; bulk reads still never return plaintext.
 4. **Build secrets never become build args.** They go in as BuildKit secret mounts.
 5. **Agent logs are redacted** before they leave the agent: every value of every variable the
    container was started with, plus its base64 and URL-encoded forms, becomes `***`.

@@ -59,7 +59,7 @@ function DomainsTab() {
   return (
     <div className="flex flex-col gap-6">
       <Card>
-        <CardHeader className="px-5 pt-5" icon={<Globe />} title={t.domains.title} description={t.domains.subtitle} />
+        <CardHeader className="px-5 pt-5" icon={<Globe />} title={t.domains.title} description={`${t.domains.subtitle} · ${t.domains.autoRefresh}`} />
         {domains.isPending ? (
           <div className="space-y-3 p-5">
             <Skeleton className="h-5 w-72 max-w-full" />
@@ -95,6 +95,16 @@ function DomainsTab() {
                         {d.generated ? t.domains.generated : t.domains.custom}
                       </Chip>
                     </div>
+                    {d.certificate && <details className="mt-2 font-desc text-xs text-description">
+                      <summary className="cursor-pointer rounded-xs text-subtitle focus-visible:outline-2">{t.domains.certificateDetails}</summary>
+                      <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+                        <dt>{t.domains.issuer}</dt><dd className="break-words">{d.certificate.issuer}</dd>
+                        <dt>{t.domains.coveredNames}</dt><dd className="break-all font-mono">{d.certificate.names.join(', ')}</dd>
+                        <dt>{t.domains.issuedAt}</dt><dd>{new Date(d.certificate.not_before).toLocaleString()}</dd>
+                        <dt>{t.domains.expires}</dt><dd>{new Date(d.certificate.not_after).toLocaleString()}</dd>
+                      </dl>
+                      <p className="mt-1">{d.certificate.scope==='platform'?t.projectHTTPS.platformTitle:t.projectHTTPS.title} · {d.certificate.wildcard ? t.domains.wildcardCert : t.domains.singleCert}</p>
+                    </details>}
                     {d.cert_error && <p className="mt-1.5 font-desc text-xs text-danger-fg [overflow-wrap:anywhere]">{d.cert_error}</p>}
                   </div>
                 </div>

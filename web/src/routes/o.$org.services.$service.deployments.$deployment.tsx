@@ -307,7 +307,7 @@ function Detail({ back }: { back: React.ReactNode }) {
                   </p>
                 )
               ) : (
-                <DeployTimeline events={events} loading={detail.isFetching} />
+                <DeployTimeline events={events} loading={detail.isFetching} error={detail.error} onRetry={() => void detail.refetch()} />
               )}
             </div>
           </>

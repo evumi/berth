@@ -71,16 +71,16 @@ func (m *Manager) prepareRun(ctx context.Context, run *agentpb.RunContainer) *ag
 	if err != nil {
 		return nil
 	}
+	env, err := os.Environment(ctx, envID)
+	if err != nil || env.ProjectID != svc.ProjectID || l["berth.project"] != "" && l["berth.project"] != env.ProjectID {
+		return nil
+	}
 	if svc.Platform == core.PlatformValkey {
 		c := proto.Clone(run).(*agentpb.RunContainer)
 		c.Labels[LabelPlatform] = core.PlatformValkey
 		return c
 	}
 	if svc.Platform != "" {
-		return nil
-	}
-	env, err := os.Environment(ctx, envID)
-	if err != nil {
 		return nil
 	}
 	var c *agentpb.RunContainer
@@ -100,7 +100,7 @@ func (m *Manager) prepareRun(ctx context.Context, run *agentpb.RunContainer) *ag
 		clone()
 		u := url.URL{Scheme: "redis", User: url.UserPassword(user.Username, string(pw)), Host: PlaceholderHost, Path: "/0"}
 		c.Env[EnvKVURL] = u.String()
-		c.Env[EnvKVPrefix] = Prefix(env.ID)
+		c.Env[EnvKVPrefix] = UserPrefix(user)
 		c.KvGateway = true
 		c.Redact = append(c.Redact, string(pw))
 	}
@@ -110,7 +110,7 @@ func (m *Manager) prepareRun(ctx context.Context, run *agentpb.RunContainer) *ag
 // kvAccess is the environment's user and password when kv is on for its project and the
 // Valkey is not being deleted; nil user otherwise.
 func (m *Manager) kvAccess(ctx context.Context, os store.OrgStore, env *core.Environment) (*store.ValkeyUser, []byte, error) {
-	if env.Status == core.EnvDeleted {
+	if env.Status.RemovesData() {
 		return nil, nil, nil
 	}
 	caps, err := os.ProjectCapabilities(ctx, env.ProjectID)
@@ -135,11 +135,14 @@ func (m *Manager) EnvKV(ctx context.Context, orgID, projectID, envID string) (*a
 	if err != nil {
 		return nil, err
 	}
+	if env.ProjectID != projectID {
+		return nil, core.ErrNotFound
+	}
 	user, pw, err := m.kvAccess(ctx, os, env)
 	if err != nil || user == nil {
 		return nil, err
 	}
-	kv := &agentpb.EnvKV{User: user.Username, Password: string(pw), Prefix: Prefix(env.ID)}
+	kv := &agentpb.EnvKV{User: user.Username, Password: string(pw), Prefix: UserPrefix(user)}
 	pv, err := os.ProjectValkey(ctx, env.ProjectID)
 	if err != nil {
 		return nil, err

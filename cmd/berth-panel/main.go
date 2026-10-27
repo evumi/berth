@@ -36,6 +36,7 @@ import (
 	"github.com/evumi/berth/internal/panel/eastwest"
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/previews"
@@ -43,6 +44,7 @@ import (
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
+	"github.com/evumi/berth/internal/panel/storageproxy"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 	"github.com/evumi/berth/internal/panel/updates"
@@ -59,6 +61,7 @@ type config struct {
 	grpcAddr       string
 	advertiseGRPC  string
 	panelURL       string
+	internalURL    string // operator-only Config fallback (internal_url.go)
 	baseDomain     string
 	publicIP       string
 	acmeEmail      string
@@ -74,10 +77,11 @@ type config struct {
 	panelDomain    domainFlags    // panel domain set from the UI (paneldomain.go)
 	deployLogKeep  int            // log retention (owner: orchestrator)
 	deployLogDays  int
-	update         updateFlags // self-update (update.go)
-	pprofAddr      string      // loopback pprof endpoint (off by default)
-	kvMemoryMB     int         // maxmemory of new project Valkeys (capabilities)
-	queuePerDay    int         // queue messages and alarms per environment and day (capabilities)
+	update         updateFlags   // self-update (update.go)
+	pprofAddr      string        // loopback pprof endpoint (off by default)
+	kvMemoryMB     int           // maxmemory of new project Valkeys (capabilities)
+	queuePerDay    int           // queue messages and alarms per environment and day (capabilities)
+	disaster       disasterFlags // encrypted control-plane recovery archives
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -193,6 +197,13 @@ func (s githubSealer) Open(id string, c, n []byte) ([]byte, error) {
 // ---- end P1 GitHub App + previews ----
 
 func main() {
+	if handled, err := recoveryCommand(os.Args[1:], os.Stdout); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "berth-panel:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// A soft memory limit makes the GC return memory after bursts (builds, Railpack planning)
 	// instead of holding the high-water mark. GOMEMLIMIT overrides it.
 	if os.Getenv("GOMEMLIMIT") == "" {
@@ -204,6 +215,9 @@ func main() {
 	flag.StringVar(&c.grpcAddr, "grpc", "0.0.0.0:7001", "agent gRPC listen address")
 	flag.StringVar(&c.advertiseGRPC, "advertise-grpc", "", "host:port agents dial (default: the gRPC listen address, 127.0.0.1 if unspecified)")
 	flag.StringVar(&c.panelURL, "panel-url", "", "public URL of the panel, e.g. https://berth.example.com (empty: local only); a panel domain bound in Settings overrides it, this stays the fallback")
+	// ---- trusted internal API origin (owner: config) ----
+	flag.StringVar(&c.internalURL, "internal-url", os.Getenv("BERTH_INTERNAL_URL"), "HTTPS panel origin reachable privately by apps and external API clients; requires private DNS, a trusted TLS certificate and an existing listener (env BERTH_INTERNAL_URL)")
+	// ---- end trusted internal API origin ----
 	flag.StringVar(&c.baseDomain, "base-domain", "", "base domain for generated hostnames (empty: sslip.io on --public-ip)")
 	flag.StringVar(&c.publicIP, "public-ip", "127.0.0.1", "public IP of the ingress, used for sslip.io names")
 	flag.StringVar(&c.acmeEmail, "acme-email", "", "ACME account email")
@@ -228,6 +242,7 @@ func main() {
 	c.gate.register()
 	c.update.register()
 	c.panelDomain.register()
+	c.disaster.register(flag.CommandLine)
 	showVersion := flag.Bool("version", false, "print the version")
 	flag.Parse()
 	if *showVersion {
@@ -293,8 +308,19 @@ func checkRetentionFlags(keep, days int) error {
 }
 
 func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) (runErr error) {
+	// ---- trusted internal API origin (owner: config) ----
+	internalURL, err := projconfig.InternalURL(c.internalURL)
+	if err != nil {
+		return fmt.Errorf("--internal-url: %w", err)
+	}
+	c.internalURL = internalURL
+	// ---- end trusted internal API origin ----
 	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
 		return err
+	}
+	dr, err := c.disaster.config(c.dataDir, log.With("component", "disaster-recovery"))
+	if err != nil {
+		return fmt.Errorf("control-plane backup configuration: %w", err)
 	}
 	// The updater and the trial watchdog end the panel through this context's cause.
 	ctx, cancelRun := context.WithCancelCause(ctx)
@@ -391,6 +417,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	mn.install.SetPanelURLFunc(pu.URL)
 	sched := scheduler.New(db.System(), reg)
+	sched.SetReservationStore(db)
 	// P1: nodes not in the mesh yet get no work (their ports would not be reachable).
 	sched.SetExclude(func(id string) bool { return srv.Excluded(id) || !mn.mesh.Ready(id) })
 	resources := &capacity.Service{Store: db, Scheduler: sched}
@@ -425,6 +452,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- project capabilities and Valkey (ARCHITECTURE "Project capabilities and Valkey") ----
 	capMgr := &capabilities.Manager{Store: db, Box: box, Agents: reg, Push: cfgSync, MemoryMB: c.kvMemoryMB, MessagesPerDay: perDay(c.queuePerDay),
 		Log: log.With("component", "capabilities")}
+	storageMgr := &objectstorage.Manager{Store: db, Box: box, BaseDomain: c.baseDomain, PublicIP: c.publicIP, Image: defaultStorageImage, CORSOrigins: pu.Origins}
+	storageMgr.Quota = func(ctx context.Context, org string, svc *core.Service) error {
+		return (quota.Checker{Capacity: resources.Defaults}).CheckServices(ctx, db.Org(org), svc)
+	}
 	cfgSync.Queues = capMgr // queues and alarms ride on the config push
 	cfgSync.KV = capMgr
 	hooks := data.deployHooks()
@@ -435,6 +466,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		}
 	} else {
 		hooks.Finished = capMgr.DeploymentFinished
+	}
+	storageFinished := hooks.Finished
+	hooks.Finished = func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus, msg string) {
+		storageFinished(orgID, d, svc, env, st, msg)
+		storageMgr.DeploymentFinished(orgID, d, svc, env, st, msg)
 	}
 	// ---- end project capabilities ----
 	// ---- cron (ARCHITECTURE "Cron"): jobs follow live deployments; runs are cancelled before a
@@ -453,6 +489,18 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	} else {
 		hooks.ServiceDeleting = cronMgr.ServiceDeleting
 	}
+	storageDeleting := hooks.ServiceDeleting
+	hooks.ServiceDeleting = func(ctx context.Context, os store.OrgStore, svc *core.Service) ([]string, error) {
+		warnings, err := storageMgr.ServiceDeleting(ctx, os, svc)
+		if err != nil {
+			return warnings, err
+		}
+		if storageDeleting != nil {
+			more, err := storageDeleting(ctx, os, svc)
+			return append(warnings, more...), err
+		}
+		return warnings, nil
+	}
 	// ---- end cron ----
 	// ---- end east-west ----
 	gitTok, err := staticGitToken(c.gh, log)
@@ -461,7 +509,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	gitTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
 	deps := deploy.Deps{
-		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: cron.AgentsWrapper{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: cronMgr}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: hooks,
+		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: cron.AgentsWrapper{Inner: objectstorage.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: storageMgr}, Manager: cronMgr}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, InternalURL: c.internalURL, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: hooks,
 		GitTokens: gitTokens,
 	}
 	if mn.registry != nil {
@@ -482,6 +530,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	orch.SetStatusHook(feedback)
 	capMgr.Teardown, capMgr.Deploys = orch, orch
+	storageMgr.Teardown, storageMgr.Deploys = orch, orch
 	cronMgr.Agents, cronMgr.Orch = orch.Agents(), orch
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
 	// ---- self-update (update.go) ----
@@ -496,6 +545,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Log: log.With("component", "updates"),
 	}, updates.Deps{
 		Store: db, Sealer: tokenSealer{box}, DB: db, Nodes: db.System(), Agents: reg, Routes: router,
+		App:   github.NewUpdateCredentials(ghApp, db, c.update.githubAPI),
 		Guard: guard, Audit: platformAudit(db, log), Restart: func() { cancelRun(errRestart) },
 	})
 	// ---- end self-update ----
@@ -560,10 +610,14 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		certReq = certMgr
 	}
 	subscribePanelURL(ctx, pu, orch, certReq, log)
+	storageMgr.EnsureDomain = func(ctx context.Context, org string, svc *core.Service, env *core.Environment) (string, error) {
+		return ensureStorageDomain(ctx, db, org, svc, env, c.baseDomain, c.publicIP, orch, certReq)
+	}
 
 	previewLimits := previewQuota(c.gh.maxPreviews)
 	previewLimits.Capacity = resources.Defaults
 	prev := previews.New(previews.Config{
+		PanelURL:   pu.URL,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
 		ProductionHostname: func(svc, env, org string) string {
 			return api.GeneratedHostname(svc, env, org, c.baseDomain, c.publicIP)
@@ -571,7 +625,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		DefaultIdleHours: c.gh.previewIdleHours, DefaultMaxPreviews: c.gh.maxPreviews,
 		Log: log.With("component", "previews"),
 	}, previews.Deps{Store: db, Deploys: orch, Stopper: orch, Routes: orch, Certs: certReq, Secrets: box,
-		Notifier: feedback, Heartbeats: reg, Quota: previewLimits, Branches: gitTokens, Config: previewHooks{cfgSvc, capMgr}})
+		Notifier: feedback, Heartbeats: reg, Quota: previewLimits, Branches: gitTokens, Config: previewHooks{config: cfgSvc, queues: capMgr, storage: storageMgr, cron: cronMgr}})
 	webhook := &github.Webhook{App: ghApp, Store: db, Handler: prev, Log: log.With("component", "github")}
 
 	mux := http.NewServeMux()
@@ -580,7 +634,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return fmt.Errorf("--trusted-proxy: %w", err)
 	}
 	mux.Handle("/api/", api.New(api.Deps{
-		Store: db, Secrets: box,
+		Store: db, Secrets: box, DatabaseAgent: srv.Registry(),
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		Deploys: orch, Logs: orch, Nodes: srv, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
@@ -607,6 +661,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelURL:              pu,
 		PanelDomain:           pd,
 		Capabilities:          capMgr,
+		ObjectStorage:         storageMgr,
 		Queues:                capMgr,
 		Cron:                  cronMgr,
 	}))
@@ -629,7 +684,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	// Hostnames of sleeping or starting previews reach the panel; they get the wake page.
 	// "HTTPS only" (panel domain) redirects IP and plain-http access, loopback excepted.
-	hs := &http.Server{Handler: pu.Middleware(prev.WakeHandler(mux), panelRedirectExempt), ReadHeaderTimeout: 10 * time.Second}
+	// The internal origin exempts only authenticated machine API paths from public redirects.
+	hs := &http.Server{Handler: storageproxy.New(storageproxy.Config{Store: db, Next: internalURLHandler(c.internalURL, pu, prev.WakeHandler(mux)), BucketPublic: storageMgr.PublicBucket}), ReadHeaderTimeout: 10 * time.Second}
 
 	errc := make(chan error, 8)
 	// P1 loops return nil when their feature is off; only real failures stop the panel.
@@ -648,6 +704,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go func() { errc <- runEastWest(ctx, ew) }()
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
+	go storageMgr.Run(ctx)
 	go func() { _ = cronMgr.Run(ctx) }()
 	if certMgr != nil {
 		go func() { errc <- certMgr.Run(ctx) }()
@@ -662,6 +719,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go pruneMetrics(ctx, db, log)
 	go func() { _ = prev.Run(ctx) }()
 	data.run(ctx)
+	if dr != nil {
+		go func() { _ = dr.Run(ctx) }()
+	}
 	if err := bootstrapJoin(ctx, c, db, srv, log); err != nil {
 		log.Warn("bootstrap join token", "err", err)
 	}

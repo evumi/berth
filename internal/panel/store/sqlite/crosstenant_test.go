@@ -49,6 +49,8 @@ func TestCrossTenant(t *testing.T) {
 	}
 
 	cases := map[string]func(t *testing.T){
+		"ProjectHTTPS":    func(t *testing.T) { _, err := sb.ProjectHTTPS(ctx, a.project.ID); notFound(t, err) },
+		"PutProjectHTTPS": func(t *testing.T) { notFound(t, sb.PutProjectHTTPS(ctx, &store.HTTPSConfig{ProjectID: a.project.ID})) },
 		"OrgID": func(t *testing.T) {
 			if sb.OrgID() != b.org.ID {
 				t.Fatal("wrong org id")
@@ -373,6 +375,12 @@ func TestCrossTenant(t *testing.T) {
 	for k, v := range apiTokenCrossTenant(t, db, a, b) { // project API tokens (apitokens_test.go)
 		cases[k] = v
 	}
+
+	cases["ObjectStorage"] = func(t *testing.T) { _, err := sb.ObjectStorage(ctx, a.project.ID); notFound(t, err) }
+	cases["PutObjectStorage"] = func(t *testing.T) {
+		notFound(t, sb.PutObjectStorage(ctx, &store.ProjectObjectStorage{ProjectID: a.project.ID, Data: []byte(`{"version":1}`)}))
+	}
+	cases["DeleteObjectStorage"] = func(t *testing.T) { notFound(t, sb.DeleteObjectStorage(ctx, a.project.ID)) }
 
 	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
 	var missing []string

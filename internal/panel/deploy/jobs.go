@@ -84,7 +84,8 @@ func (r *run) jobContainer(node core.Node, env map[string]string, argv []string)
 			"berth.service": r.svc.ID, "berth.deployment": r.dep.ID,
 		},
 		CpuMilli: int32(r.svc.Resources.CPUMilli), MemoryMb: int32(r.svc.Resources.MemoryMB),
-		UseRunsc: node.Runsc, Command: argv, Redact: r.red.Values(), RegistryAuth: r.registryAuth(),
+		CpuRequestMilli: int32(r.svc.Resources.CPURequest()),
+		UseRunsc:        node.Runsc, Command: argv, Redact: r.red.Values(), RegistryAuth: r.registryAuth(),
 	}
 }
 
@@ -97,10 +98,12 @@ func (r *run) predeploy(ctx context.Context) error {
 	if r.svc.Stateful && len(r.svc.Volumes) > 0 {
 		return errors.New("predeploy commands are not supported for stateful services with volumes (they would run next to the copy that owns the volumes)")
 	}
-	nodes, err := r.place(ctx, 1)
+	// Predeploy overlaps the old containers even when the eventual rollout uses recreate.
+	nodes, err := r.placeWithReplacement(ctx, 1, false)
 	if err != nil {
 		return err
 	}
+	defer r.releaseReservations()
 	node := nodes[0]
 	if err := r.prepare(ctx, node); err != nil {
 		return err

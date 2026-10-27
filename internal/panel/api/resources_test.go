@@ -31,16 +31,16 @@ func TestQuotaResourcesFollowWorkerInventoryAndEnforcement(t *testing.T) {
 	if q.Defaults.MaxCPUMilli != 3600 || q.Defaults.MaxMemoryMB != 3150 || q.Limits != q.Defaults {
 		t.Fatalf("single worker quota %+v", q)
 	}
-	if q.Usage.Services != 2 || q.Usage.CPUMilli != 2000 || q.Capacity.Hardware.MemoryMB != 3500 || q.Capacity.EligibleNodes != 1 {
+	if q.CPUAccounting != "requests" || q.Usage.CPURequestMilli != 200 || q.Usage.Services != 2 || q.Usage.CPUMilli != 2000 || q.Capacity.Hardware.MemoryMB != 3500 || q.Capacity.EligibleNodes != 1 {
 		t.Fatalf("single worker usage/capacity %+v", q)
 	}
 	// The API's shown default is the boundary used by service writes, not a client constant.
 	service := func(name string, cpu int) map[string]any {
 		return map[string]any{"name": name, "source": map[string]any{"type": "image", "image": "nginx:1.27"},
-			"resources": map[string]any{"cpu_milli": cpu, "memory_mb": 256}}
+			"resources": map[string]any{"cpu_milli": cpu, "cpu_request_milli": cpu, "memory_mb": 256}}
 	}
-	w.owner.must(429, "POST", path+"/projects/"+w.project+"/services", service("too-large", 1601), nil)
-	w.owner.must(201, "POST", path+"/projects/"+w.project+"/services", service("fits-exactly", 1600), nil)
+	w.owner.must(429, "POST", path+"/projects/"+w.project+"/services", service("too-large", 3401), nil)
+	w.owner.must(201, "POST", path+"/projects/"+w.project+"/services", service("fits-exactly", 3400), nil)
 
 	n2 := &core.Node{ID: "capacity-worker-two", Name: "worker-two", Status: core.NodeOnline, Worker: true,
 		CPUMilli: 2000, MemoryMB: 3300, LastSeen: h.s.now(), CapacityReportedAt: h.s.now()}
@@ -55,7 +55,7 @@ func TestQuotaResourcesFollowWorkerInventoryAndEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 	q = read()
-	if q.Limits.MaxCPUMilli != 1800 || q.Limits.MaxMemoryMB != 2970 || q.Usage.CPUMilli != 3600 {
+	if q.Limits.MaxCPUMilli != 1800 || q.Limits.MaxMemoryMB != 2970 || q.Usage.CPUMilli != 5400 || q.Usage.CPURequestMilli != 3600 {
 		t.Fatalf("offline capacity must shrink, configured usage must not %+v", q)
 	}
 	w.owner.must(429, "POST", path+"/services/"+w.svc+"/deployments", map[string]string{"environment_id": w.prod}, nil)
@@ -90,7 +90,7 @@ func TestQuotaCustomDefaultsAndSleepingPreviews(t *testing.T) {
 	path := "/orgs/" + w.orgA
 	w.owner.must(200, "GET", path+"/quota", nil, &q)
 	want := quotaLimits{MaxServices: 8, MaxMemoryMB: 900, MaxCPUMilli: 2500, MaxPreviews: 3}
-	if q.Limits != want || q.Defaults != want || q.Usage.Previews != 1 {
+	if q.CPUAccounting != "limits" || q.Limits != want || q.Defaults != want || q.Usage.Previews != 1 {
 		t.Fatalf("custom defaults or sleeping preview inconsistent %+v", q)
 	}
 	w.owner.must(429, "POST", path+"/projects/"+w.project+"/services", map[string]any{
@@ -185,7 +185,7 @@ func TestResourceAllocationDoesNotExposeAnotherTeamsService(t *testing.T) {
 		Items []capacity.Node `json:"items"`
 	}
 	adminResponse := w.owner.must(200, "GET", "/nodes/resources", nil, &result)
-	if len(result.Items) != 1 || result.Items[0].Allocated.CPUMilli == nil || *result.Items[0].Allocated.CPUMilli != 777 || result.Items[0].Allocated.MemoryMB == nil || *result.Items[0].Allocated.MemoryMB != 333 {
+	if len(result.Items) != 1 || result.Items[0].Allocated.CPUMilli == nil || *result.Items[0].Allocated.CPUMilli != 100 || result.Items[0].CPULimitMilli == nil || *result.Items[0].CPULimitMilli != 777 || result.Items[0].Allocated.MemoryMB == nil || *result.Items[0].Allocated.MemoryMB != 333 {
 		t.Fatalf("platform allocation missing other org's resource limits %+v", result.Items)
 	}
 	for _, response := range []resp{memberResponse, adminResponse} {

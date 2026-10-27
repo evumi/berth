@@ -81,6 +81,83 @@ func jobMsg(id, run string) *agentpb.PanelMessage {
 	}}}
 }
 
+type fakeRecoverableJobs struct {
+	*fakeJobs
+	queries int
+	org     string
+}
+
+func (f *fakeRecoverableJobs) InspectJob(_ context.Context, run, org string) (*agentpb.JobStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queries++
+	f.org = org
+	if f.queries == 1 {
+		return &agentpb.JobStatus{State: "running"}, nil
+	}
+	return &agentpb.JobStatus{State: "completed", Result: &agentpb.RunJobResult{ExitCode: 7}}, nil
+}
+func (f *fakeRecoverableJobs) CancelJob(_ context.Context, run, org string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.org = org
+	return nil
+}
+func (f *fakeRecoverableJobs) RemoveJobScoped(_ context.Context, run, org string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.org = org
+	f.removed = append(f.removed, run)
+	return nil
+}
+
+func TestInspectJobBypassesResultCache(t *testing.T) {
+	f := &fakeRecoverableJobs{fakeJobs: &fakeJobs{fakeRuntime: &fakeRuntime{}}}
+	s := newSink()
+	d := jobDispatcher(t, f.fakeJobs, s)
+	d.rt = f
+	msg := &agentpb.PanelMessage{RequestId: "same-inspect", Cmd: &agentpb.PanelMessage_InspectJob{InspectJob: &agentpb.InspectJob{RunId: "run_a", OrgId: "org_a"}}}
+	d.handle(t.Context(), t.Context(), msg)
+	if first := s.nextResult(t, "same-inspect"); first.GetJobStatus().GetState() != "running" {
+		t.Fatalf("first=%v", first)
+	}
+	d.handle(t.Context(), t.Context(), msg)
+	if second := s.nextResult(t, "same-inspect"); second.GetJobStatus().GetState() != "completed" || second.GetJobStatus().GetResult().GetExitCode() != 7 {
+		t.Fatalf("stale status=%v", second)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.queries != 2 || f.org != "org_a" {
+		t.Fatalf("queries=%d org=%q", f.queries, f.org)
+	}
+}
+
+func TestJobMutationsCarryOrg(t *testing.T) {
+	f := &fakeRecoverableJobs{fakeJobs: &fakeJobs{fakeRuntime: &fakeRuntime{}}}
+	s := newSink()
+	d := jobDispatcher(t, f.fakeJobs, s)
+	d.rt = f
+	d.handle(t.Context(), t.Context(), &agentpb.PanelMessage{RequestId: "cancel-scoped", Cmd: &agentpb.PanelMessage_CancelJob{CancelJob: &agentpb.CancelJob{RunId: "run_a", OrgId: "org_a"}}})
+	if res := s.nextResult(t, "cancel-scoped"); !res.GetOk() {
+		t.Fatal(res)
+	}
+	f.mu.Lock()
+	got := f.org
+	f.mu.Unlock()
+	if got != "org_a" {
+		t.Fatalf("cancel org=%q", got)
+	}
+	d.handle(t.Context(), t.Context(), &agentpb.PanelMessage{RequestId: "remove-scoped", Cmd: &agentpb.PanelMessage_Remove{Remove: &agentpb.RemoveContainer{JobRunId: "run_a", OrgId: "org_b"}}})
+	if res := s.nextResult(t, "remove-scoped"); !res.GetOk() {
+		t.Fatal(res)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.org != "org_b" || len(f.removed) != 1 {
+		t.Fatalf("remove org=%q removed=%v", f.org, f.removed)
+	}
+}
+
 func TestRunJobStreamsRedactedOutput(t *testing.T) {
 	rt := &fakeJobs{fakeRuntime: &fakeRuntime{}, lines: []string{"pw=correct-horse", "x=extra-secret-1 port 8080"}, exit: 3}
 	s := newSink()

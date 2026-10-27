@@ -1,0 +1,65 @@
+import { describe, expect, it, vi } from 'vitest'
+vi.mock('./api', () => ({ request: vi.fn(async () => ({ items: null, prefixes: null })) }))
+import { request } from './api'
+import { canPreviewObject, httpUrl, objectUrl, parentPrefix, parseCors, storageApi, storageKey } from './storage'
+
+const ctx = { org: 'org/tenant', project: 'project +中文', environment: 'preview/42' }
+describe('storage tenant and key handling', () => {
+  it('encodes identifiers and keeps environment explicit on every operation', async () => {
+    await storageApi.objects(ctx, 'bucket/id', '中文 /a?b#c', 'opaque+/=')
+    expect(request).toHaveBeenLastCalledWith('/orgs/org%2Ftenant/projects/project%20%2B%E4%B8%AD%E6%96%87/storage/buckets/bucket%2Fid/objects', {
+      query: { environment: 'preview/42', prefix: '中文 /a?b#c', cursor: 'opaque+/=', limit: 100 },
+    })
+    const key = 'folder/中文 + #?%/a//b'
+    await storageApi.presign(ctx, 'bucket/id', { key, method: 'GET' })
+    expect(request).toHaveBeenLastCalledWith(expect.any(String), { method: 'POST', query: { environment: ctx.environment }, body: { key, method: 'GET' } })
+    await storageApi.deleteObjects(ctx, 'bucket/id', [key])
+    expect(request).toHaveBeenLastCalledWith(expect.any(String), { method: 'POST', query: { environment: ctx.environment }, body: { keys: [key] } })
+  })
+  it('normalizes empty list responses without changing a continuation token', async () => {
+    vi.mocked(request).mockResolvedValueOnce({ items: null, prefixes: null, next: 'a+/=' })
+    expect(await storageApi.objects(ctx, 'b', '')).toEqual({ items: [], prefixes: [], next: 'a+/=' })
+  })
+  it('caches independent environments and tenants separately', () => {
+    expect(storageKey(ctx)).not.toEqual(storageKey({ ...ctx, environment: 'production' }))
+    expect(storageKey(ctx)).not.toEqual(storageKey({ ...ctx, org: 'other' }))
+  })
+  it('shows only this bucket download domains and the shared authenticated endpoint', async () => {
+    const endpoint = { id: 'api', hostname: 's3.example.com', storage_endpoint: true, generated: false }
+    const own = { id: 'own', hostname: 'files.example.com', storage_bucket: 'uploads' }
+    vi.mocked(request).mockResolvedValueOnce({ items: [endpoint, own, { id: 'other', storage_bucket: 'private-docs' }], next: '' })
+    expect((await storageApi.domains(ctx, 'uploads')).items).toEqual([endpoint, own])
+    expect(request).toHaveBeenLastCalledWith('/orgs/org%2Ftenant/projects/project%20%2B%E4%B8%AD%E6%96%87/storage/domains', { query: { environment: ctx.environment } })
+    await storageApi.addDomain(ctx, 'bucket/id', 'files.example.com')
+    expect(request).toHaveBeenLastCalledWith(expect.any(String), { method: 'POST', query: { environment: ctx.environment }, body: { hostname: 'files.example.com', bucket: 'bucket/id' } })
+  })
+  it('object download URLs preserve key separators while escaping URL metacharacters', () => {
+    expect(objectUrl('https://files.example.com/', 'a//中文 + #?%')).toBe('https://files.example.com/a//%E4%B8%AD%E6%96%87%20%2B%20%23%3F%25')
+    expect(parentPrefix('a/b/')).toBe('a/')
+    expect(parentPrefix('a/')).toBe('')
+  })
+  it('does not embed active HTML or SVG in previews', () => {
+    const object = { key: 'file.svg', size: 10, last_modified: '' }
+    expect(canPreviewObject({ ...object, content_type: 'image/svg+xml' })).toBe(false)
+    expect(canPreviewObject({ ...object, key: 'image.PNG' })).toBe(true)
+    expect(canPreviewObject({ ...object, key: 'file.html', content_type: 'text/html' })).toBe(false)
+  })
+  it.each(['javascript:alert(1)', 'data:text/html,hello', 'https://user:example-secret@example.com/a'])('rejects unsafe signed URL %s', (url) => {
+    expect(() => httpUrl(url)).toThrow()
+  })
+})
+
+describe('CORS editor validation', () => {
+  it('preserves explicit headers including ETag and clears through an empty array', () => {
+    const policy = [{ AllowedOrigins: ['https://app.example.com', 'http://localhost:3000'], AllowedMethods: ['PUT', 'GET'], AllowedHeaders: ['Content-Type'], ExposeHeaders: ['ETag'], MaxAgeSeconds: 3600 }]
+    expect(parseCors(JSON.stringify(policy))).toEqual(policy)
+    expect(parseCors('[]')).toEqual([])
+  })
+  it.each([
+    '{}', 'null', '[null]', '[{"AllowedOrigins":["https://app.example.com/path"],"AllowedMethods":["PUT"]}]',
+    '[{"AllowedOrigins":["*"],"AllowedMethods":["TRACE"]}]',
+    '[{"AllowedOrigins":["*"],"AllowedMethods":["GET"],"ExposeHeaders":"ETag"}]',
+    '[{"AllowedOrigins":["*"],"AllowedMethods":["GET"],"MaxAgeSeconds":-1}]',
+    '[{"AllowedOrigins":["*"],"AllowedMethods":["GET"],"MaxAgeSeconds":86401}]',
+  ])('rejects malformed policy %s', (policy) => expect(parseCors(policy)).toBeUndefined())
+})

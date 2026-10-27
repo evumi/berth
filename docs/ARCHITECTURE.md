@@ -23,15 +23,15 @@ the same change.
   agent gRPC server. One process.
 - **berth-agent** (`cmd/berth-agent`): one per node. Dials the panel, runs commands against the
   local Docker daemon and buildkitd, health-checks containers, writes Traefik dynamic config
-  files (ingress nodes), streams logs and metrics. Holds no tenant state on disk except Docker's
-  own container state.
+  files (ingress nodes), streams logs and metrics. Recoverable Cron commands also retain
+  non-secret execution receipts in the agent data directory (§21), alongside Docker's state.
 - **Traefik v3** per ingress node, `network_mode: host`, file provider watching
   `<agent data dir>/traefik/dynamic/`. The agent writes files atomically (temp file + rename).
 - **headscale** (P1, optional): its own process on the control node (pinned binary + systemd;
   tests use the pinned `headscale/headscale` image), `policy.mode: database`, embedded DERP
   (TLS on the Headscale port, reached through Traefik's SNI passthrough on 443, see
   "Multi-ingress routing" in §10; STUN on UDP
-  3478, the only UDP port opened, control node only). The panel talks to it **only** through
+  3478 on the control node for endpoint discovery; UDP 41641 on every node for direct encrypted peer traffic). The panel talks to it **only** through
   the REST API (`/api/v1`, API key from `BERTH_HEADSCALE_API_KEY`); see §10.
 - **Password hashing** (argon2id, 64 MiB, t=3) allocates its whole memory cost per hash, an
   order of magnitude more than the panel's steady heap. Hashes (login, setup, the dummy
@@ -47,10 +47,15 @@ the same change.
   htpasswd + TLS from the panel CA; see §10.
 - **buildkitd** per node, run by the agent as a container on demand, one per org
   (`berth-buildkit-<orgid>`), so build caches never cross orgs.
-  Rootless when the host allows unprivileged user namespaces, else the standard image with only
-  `CAP_SYS_ADMIN` (+ unconfined seccomp/AppArmor, private cgroup ns), never `--privileged`, no
+  Rootless when the host allows unprivileged user namespaces, else the standard image with
+  `CAP_SYS_ADMIN` and `CAP_NET_ADMIN` (+ unconfined seccomp/AppArmor, private cgroup ns), never `--privileged`, no
   host mounts, no published ports, its own bridge network and state volume per org. The agent
   reaches it through the Docker exec API (`buildctl dial-stdio`). Images pinned by digest.
+  `NET_ADMIN` is needed by nested runc's cgroup-device BPF query on kernels such as Linux 6.8,
+  even with `SYS_ADMIN`. It applies only to the standard build daemon in its own network
+  namespace; rootless daemons and application containers do not gain this capability.
+  Runtime-spec changes replace idle daemons while retaining their cache volumes; active
+  builds finish before the replacement is applied on a later acquisition.
   Railpack plans are generated in-process; its `mise` helper at `/tmp/railpack/mise` is
   installed from a pinned, checksum-verified release.
 
@@ -111,6 +116,34 @@ previous live deployment once the new one is live.
    pushes it to the panel registry (P1). Image tag: `berth/<serviceid>:<deploymentid>` locally,
    `<registry host:port>/<orgid>/<serviceid>:<deploymentid>` with the registry (instances of a
    pushed image may run on any worker; local images stay on the build node).
+   Clone/fetch sideband progress is streamed through the secret redactor, with carriage-return
+   progress converted to lines and percentage updates limited to approximately one per second.
+   Clone, mise preparation, Railpack planning, BuildKit preparation and build/export each emit
+   their stage and elapsed time. After 15 seconds without output, the stage emits a waiting
+   heartbeat (not an estimated completion percentage). Failures name the stage and elapsed
+   time; stage heartbeats stop on cancellation/completion. mise downloads report bytes and
+   cached binaries are checksum-verified before use.
+   For nodes with slow GitHub Release access, the agent's optional
+   `BERTH_GITHUB_RELEASE_MIRROR` sets an HTTPS URL prefix for the pinned public mise archive
+   (for example, `https://<mirror>/https://github.com/jdx/mise/releases/download/...`). It is
+   read from the agent process, never tenant build variables. Empty means the official URL.
+   Private clones, GitHub App tokens and panel update credentials are not sent to the mirror.
+   The archive and extracted binary still require their pinned SHA256 values. Redirects must
+   remain HTTPS without userinfo; errors omit signed download URLs. A mirror failure is
+   reported instead of silently retrying a different source. This setting is a download URL
+   prefix, not `HTTPS_PROXY` (which expects an HTTP/SOCKS forward-proxy endpoint).
+
+   Configure each node through a systemd drop-in (choose a trusted, available mirror URL):
+
+   ```ini
+   # /etc/systemd/system/berth-agent.service.d/github-release-mirror.conf
+   [Service]
+   Environment="BERTH_GITHUB_RELEASE_MIRROR=https://<mirror>"
+   ```
+
+   Run `systemctl daemon-reload` and restart `berth-agent` after active deployments finish.
+   Existing application containers stay running. Removing the drop-in and restarting the
+   agent restores the official source; Docker registry mirrors are configured independently.
    Image sources skip this step and `PullImage` instead.
 3. **starting**: the scheduler places `replicas` instances. For each, the panel sends
    `RunContainer` with the image, env (decrypted variables + system variables), the env
@@ -264,8 +297,9 @@ holds them (`run.volumeNode`). That node is stored per (service, environment)
 deployments that fail before getting one loses it. Data from before the table falls back to
 the node of the serving instances, else of the newest non-failed instance that got a container
 in that environment, across all deployments (and is then recorded); the first placement of
-several copies puts them all on one node. Placement never rejects that node for capacity (the
-scheduler falls back to it), so the copy being replaced never blocks its successor. When that
+several copies puts them all on one node. CPU placement checks reservations on the pinned node; recreate credits only the old instances
+it will stop, while overlapping strategies need additional CPU headroom. Memory placement
+keeps the existing heartbeat estimate and least-loaded fallback. When that
 node cannot run the service (offline, excluded) the deployment fails instead of starting on
 empty volumes elsewhere, so failover does not move services with volumes. A node that was
 removed releases the pin (the stored row is cleared), with a warning event (the service starts
@@ -326,7 +360,9 @@ reuse; there is no VACUUM.
   Then periodic `Heartbeat` (metrics, mesh state, isolation, external allowlist) every 10 s.
   The panel turns Hello/Heartbeat state into `Node.warnings`.
 - Panel → agent: `Command` with a unique `request_id`. Agent → panel: `CommandResult` with the
-  same id. Commands are idempotent by `request_id`; the agent caches results for 10 minutes.
+  same id. The agent caches command results for 10 minutes; this cache alone does not survive
+  restart or guarantee exactly-once side effects. Recoverable jobs additionally retain a
+  receipt keyed by run id (§21); `InspectJob` and `CancelJob` bypass the result cache.
 - Streaming outputs (build logs, container logs, container events) are agent → panel messages
   tagged with the `request_id` or `stream_id` that started them.
 - Terminal sessions (§13) are the exception to request/result: `ExecStart` (its `request_id` is
@@ -348,8 +384,12 @@ reuse; there is no VACUUM.
   `ValkeyExec` (§20) answers `ValkeyResult` with one reply per command; `ok=false` when the
   container is not a platform Valkey or does not answer.
   `RunJob` (§21) answers `RunJobResult` (exit code, timed out, cancelled, OOM) after streaming
-  `LogChunk{kind: JOB}` with `eof`; `ok=false` only when the job could not run. `CancelJob` is
-  answered at once like `StopStream` and never cached. `InvokeHTTP` (§21) answers
+  `LogChunk{kind: JOB}` with `eof`. For `recoverable=true`, an error or missing result can
+  follow a successful start: the panel must query `InspectJob{run_id, org_id}`, never infer
+  that the job did not execute. Its fresh `JobStatus` is `unknown`, `running` or `completed`
+  (with a `RunJobResult`). `CancelJob{run_id, org_id}` persists a recoverable cancellation
+  before signalling Docker; `RemoveContainer{job_run_id, org_id}` validates the same ownership.
+  Both run and org must match the receipt and container. `InvokeHTTP` (§21) answers
   `InvokeHTTPResult` for any HTTP status; `ok=false` only for a refused request (not a backend
   address of a running instance on the node, method, path, size).
   `UpdateAgent` (§19) answers `ok` once the new binary is in place, then the agent restarts;
@@ -392,7 +432,7 @@ reuse; there is no VACUUM.
   below 12 (shown as `••••abcd`, or `••••` when empty).
 - `secrets.Resolve(ctx, orgStore, envID, serviceID) map[string]string` is the only bulk
   decrypting call. It is used by the orchestrator right before `RunContainer`/`Build`.
-- The one exception to write-only variables: `secrets.Box.RevealDatabaseCredentials(ctx,
+- Database-specific credential reveal: `secrets.Box.RevealDatabaseCredentials(ctx,
   orgStore, envID, serviceID)` decrypts the credential variables of a **database** service
   (only that service's own rows, only the keys `databases.CredentialKeys` lists for its engine:
   `POSTGRES_USER/PASSWORD/DB`, `MYSQL_ROOT_PASSWORD/USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`,
@@ -533,10 +573,28 @@ reuse; there is no VACUUM.
   `traefik/dynamic/` (0700, files 0600), `traefik/routes-state.json` (last applied version),
   `envproxies-state.json` (last applied `ApplyEnvProxies`, restored at start; 0600),
   `external-allowlist.json` (allowlists set by `SetExternalAllowlist` since a database
-  container was created, by container id; 0600; §14).
+  container was created, by container id; 0600; §14), `jobs/` (0700, per-run receipts and
+  permanent removal tombstones, files 0600; §21).
 - Panel `gate/` (0700): `signing.key` (Ed25519 seed of the preview gate key, 0600) and
   `previous.pub` (the key before the last rotation). The agent keeps the edge table in memory
   only.
+
+The panel opens every SQLite connection in WAL mode with `synchronous=FULL`. A successful
+commit synchronizes the local WAL before the panel discards an agent's execution evidence.
+This adds fsync latency to writes, including logs; it is a local persistence contract under
+the filesystem/storage's fsync guarantees, without replication or protection from losing the
+disk or node.
+
+**Control-plane recovery** (`internal/panel/disaster`, operator CLI): an encrypted `.bdr`
+archive combines a consistent SQLite snapshot with an allowlist of recovery material, including
+`master.key`, the CA, and existing gate/ACME/registry metadata. An independent recovery key stays
+outside the data directory and archive. Restore verifies the manifest and file hashes, database
+integrity, CA key pair, optional gate/registry key material, and that the restored master key can unwrap every organization key,
+then publishes a new data directory without overwriting a live one. Scheduled S3 backups are
+optional. These archives exclude agent receipts, service volumes, project Valkey data and
+registry image blobs; those need their own backups. See [Recovery](RECOVERY.md) for commands,
+coverage, retention and restore drills. Pre-upgrade SQLite copies alone are not these recovery
+archives.
 
 ## 9. Phases
 
@@ -614,15 +672,15 @@ behaves exactly as in P0 (nodes publish on their `--backend-ip`, LAN mode).
 eligibility (online, connected, not excluded for removal or mesh readiness). The panel wires
 the same service into the API and preview quota checker. CPU/memory defaults are reported
 eligible worker capacity minus a per-node 10% planning reserve, rounded up; explicit platform
-and org limits take precedence and are never rewritten by node changes. The reserve is not
-a hard placement constraint. No eligible known capacity means zero inherited resource quota.
+and org limits take precedence and are never rewritten by node changes. CPU requests enforce this reserve during placement; memory remains a planning budget. No eligible known capacity means zero inherited resource quota.
 The API returns the resolved limits and the org's configured footprint, so the web client
 does not duplicate quota defaults. Service/preview count defaults remain policy limits.
 
 Node resource details are platform-admin-only; org members see aggregate hardware and the
-planning budget without other tenants' allocations. Admin allocations sum current configured
-per-instance limits for starting/healthy/draining instances, including rollout overlap and
-previews, not real-time usage. Available means remaining estimated planning capacity. An
+planning budget without other tenants' allocations. Admin allocations sum CPU reservations
+and memory limits for starting/healthy/draining instances, including rollout overlap and
+previews, not real-time usage. New instances use immutable deployment-time resource snapshots;
+legacy instances fall back to their current service configuration. Available means remaining estimated planning capacity. An
 offline, pending, non-worker, excluded, or unreported node contributes no available capacity;
 its last known hardware and report time stay visible. Unknown values are null. Hello updates
 `capacity_reported_at`; heartbeats update `last_seen` without making the hardware report appear
@@ -651,9 +709,10 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
   node): runsc from gVisor's signed apt repository, else the release tarball checked against
   its `.sha512`; a `runsc do` probe first (a kernel that cannot run it leaves Docker alone);
   `berth-agent setup-runtime` merges the runtime into `/etc/docker/daemon.json` (backup kept);
-  Docker restarts only when no container runs, live-restore is on, or the operator confirms
-  (`--yes`); a `docker run --runtime=runsc` smoke test, and on failure the runtime is removed
-  again. gVisor problems only warn: containers then use runc. The shell code is
+  Docker reloads first; if a restart is needed, it requires no running containers, live-restore,
+  or operator confirmation (`--yes`). Two runsc containers on a temporary custom bridge must
+  resolve the service alias through Docker DNS and exchange HTTP, including on installer
+  reruns. A runtime failing this probe is removed; image-download failures remain unverified. gVisor problems only warn: containers then use runc. The shell code is
   `internal/panel/install/gvisor.sh`, shared verbatim with the control-node installer.
 - **Control-node install** (`scripts/install.sh`, attached to every release and listed in the
   signed `SHA256SUMS`): one POSIX sh script installs the panel, the local agent (first ingress +
@@ -675,10 +734,15 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
   decode into `map[string]json.RawMessage`, touch only the named entry under `"runtimes"`,
   write atomically (temp file, fsync, rename, fsync the directory) with a `.bak` of the
   previous content, keep the file's mode and owner — so every other daemon.json key and every
-  other runtime round-trips untouched. `--check` instead reports whether a running daemon
-  already advertises the runtime (the moby client's `Info().Runtimes`), for a caller that just
-  restarted Docker to load one. Install scripts use this instead of hand-editing JSON to set up
-  gVisor; restarting Docker afterward restarts every container on that node.
+  other runtime round-trips untouched. For runsc, merge `--network=host` into runtimeArgs,
+  preserving other options. This selects gVisor hostinet **inside Docker's OCI network
+  namespace**, not Docker host networking: each environment retains its bridge, firewall and
+  published-port restrictions. Network syscalls use the host kernel instead of gVisor's
+  netstack; process and filesystem isolation still use gVisor. This tradeoff makes Docker's
+  embedded DNS (127.0.0.11) reachable. `--check` verifies both registration and the effective
+  network argument loaded in `Info().Runtimes`; an old registration without it is repaired.
+  The tagged Docker regression checks DNS, same-environment HTTP, distinct namespaces and
+  blocked cross-environment DNS/IP access.
 - **ACL policy** (rendered from the node list, pushed only when it changes, every 30 s and on
   node changes): one host alias per node with a verified tailnet IP; ingress nodes may reach
   workers' published port range (Docker's ephemeral range, `32768-60999`, configurable);
@@ -1571,7 +1635,7 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   binaries. `latest` is the stable channel; `next` is considered only with the "prerelease"
   setting. Only when that version is newer (semver, prereleases before their release) than the
   running one does the panel ask GitHub (`GET /repos/{repo}/releases/tags/v<version>`, repo
-  from `--update-repo`, default `evumi/berth`) with the admin's token. A missing release, a
+  from `--update-repo`, default `evumi/berth`) with explicit credentials or an eligible platform-org GitHub App installation token. A missing release, a
   draft, or a missing `berth_<tag>_linux_<arch>.tar.gz` / `SHA256SUMS` means "publishing"
   (npm publishes before the binaries finish building): checked again in 15 min. Errors back
   off 15 min, 30 min, ... up to the interval; a development build (`version` not semver) is
@@ -1699,6 +1763,10 @@ in `internal/agent/eastwest/iptables.go`. API contract in API.md "Project capabi
   after every change), so users survive restarts. Container memory: maxmemory + max(64 MB,
   maxmemory/2), room for the copy-on-write of an AOF rewrite or a backup fork. maxmemory is the
   panel's `--kv-memory-mb` (default 64) when the Valkey is created.
+  Direct KV writes (Redis clients, `/v1/kv`, and the panel KV browser) keep this `everysec`
+  policy: their success reply is not an individual fsync acknowledgment. Queue and alarm
+  mutations additionally wait for local AOF persistence (§22). Neither policy provides
+  replication or survival of a lost Valkey node/volume.
 - **Environment users**: `env-<env id>`, a random 32-character password, rules `reset on
   #<sha256> ~e:<env>:* resetchannels &e:<env>:* +@all -@admin -@dangerous -keys -scan -randomkey
   -dbsize -pubsub -function -script|flush -script|kill -acl -config -debug -shutdown -module
@@ -1717,6 +1785,8 @@ in `internal/agent/eastwest/iptables.go`. API contract in API.md "Project capabi
   `ready`, push every environment of the project to the agents; failed → `failed` with the
   (redacted) reason. The reconcile also marks `failed` a provisioning Valkey with no deployment
   left (cancelled), records `used_memory`, and finishes `deleting` rows (a crash mid-delete).
+  It checks `INFO persistence`; disabled AOF or failed AOF writes mark the Valkey `failed`
+  with a safe reason. This health snapshot does not replace each queue write's AOF wait.
   Turning one on while `failed` queues a new deployment. Turning off the last needs the project
   name; the row goes to `deleting`, `Teardown.DeleteService` removes containers and the volume
   (durable removals, §17), then the row and its users go and the agents are told. A project
@@ -1786,11 +1856,17 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   `deployment_job_configs` (the parsed berth.json/vercel.json of a deployment),
   `env_platform_secrets` (`BERTH_SIGNING_SECRET`, `CRON_SECRET`, sealed with the org DEK,
   purpose `platform-secret`, id `<env>/<name>`). Jobs cascade with their service, runs with
-  their job and environment. Retention per (job, environment): the newest 50 runs (unfinished
-  ones always), logs for the newest 20 finished within 7 days (`logs_pruned`), pruned on every
-  new run and hourly. It lives in `berth.db` (not a separate `jobs.db`): a run writes a handful
+  their job and environment. Retention per (job, environment): the newest 50 runs, plus all
+  queued/running/recovering and `result_unknown` records. Unknown outcomes remain terminal;
+  their metadata survives beyond the history page until the owning job/environment is deleted,
+  preserving the original cleanup identity. Repeated unknown outcomes therefore grow metadata
+  storage. Logs still follow the newest-20/7-day limit (`logs_pruned`), pruned on every new run
+  and hourly. It lives in `berth.db` (not a separate `jobs.db`): a run writes a handful
   of rows, far below the write rate the deployment log already has. The cleanup queue (§17)
-  gains the kind `job` (its `instance_id` is the run id).
+  gains the kind `job` (its `instance_id` is the run id). Migration 0031 adds `recovering` and
+  `result_unknown`, plus `execution_kind`, `deployment_id`, `timeout_seconds` and
+  `cancel_requested`. Before dispatch, the run fixes its kind, node, deployment and timeout;
+  org-scoped compare-and-swap updates cannot move that identity or clear a requested cancel.
 - **Definitions follow deployments.** A build's agent reads `berth.json`, else `vercel.json`,
   from the build directory (subdir, else repository root; regular files of at most 64 KB, no
   symlinks), validates it (an invalid file fails the build) and returns the raw bytes in
@@ -1810,14 +1886,20 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   (`paused_reason`: capability off, job disabled, no live deployment, sleeping or pending
   preview, a stateful service with volumes for command jobs, no port for HTTP jobs) only moves
   its cursor; otherwise a run is created (`queued`), or `skipped` when an earlier run of the
-  pair is still queued or running, and the cursor moves to the slot in the same transaction.
+  pair is still queued, running or recovering, and the cursor moves to the slot in the same
+  transaction.
   Slots missed while the panel was down yield one run (`trigger: catchup`, `scheduled_at` the
   latest missed slot). Because paused pairs keep their cursor current, turning cron back on or
   waking a preview never catches up. A schedule change or re-enabling a job forgets its cursors.
-- **Dispatch**: queued runs, oldest first, at most 3 running per project (`MaxConcurrent`), on
-  every new run, at a run's end and every 5 s. **Restart**: runs still `running` from an
-  earlier panel process are failed ("the panel restarted ...") and their containers queued for
-  removal; queued runs stay queued.
+- **Dispatch and recovery**: queued runs, oldest first, at most 3 active per project
+  (`MaxConcurrent`, running and recovering both count), on every new run, at a run's end and
+  every 5 s. Queued runs survive a panel restart. A dispatched command becomes `recovering`
+  after restart or an unconfirmed reply; the panel polls `InspectJob` on its recorded node
+  and finishes from the retained result. Offline nodes and transient query failures stay
+  `recovering`. An explicit unknown result, unsupported recovery protocol, or missing original
+  execution identity ends as `result_unknown`: effects may have occurred. Recovery never
+  sends another `RunJob`, changes the target to a newer deployment, or grants a new deadline.
+  Cron has no automatic execution retries; a new manual run is a separate execution.
 - **Command runs** (`deploy.Orchestrator.JobContainer`): the container is built exactly like an
   instance of the service's live deployment in that environment (image, `secrets.Resolve`
   variables plus system variables, resources, `runsc` when the node has it, the environment
@@ -1829,9 +1911,18 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   labels it `berth.job=<run>` (never `berth.instance`: it is not an instance, not routed, not
   reconciled as one), restart policy no, streams its output as `LogChunk{kind: JOB}` redacted
   like StreamLogs plus the request's values (rule 5), capped at the first 5000 lines / 1 MB
-  plus the last 200 lines, kills it after the timeout (SIGTERM, SIGKILL after 10 s) and removes
-  it. The panel redacts the lines again before storing them. A stateful service with volumes
-  never runs command jobs (the single-copy invariant of §3): the API refuses them (422) and the
+  plus the last 200 lines, and stops it after the timeout (SIGTERM, SIGKILL after 10 s).
+  Cron sets `RunJob.recoverable=true`: the agent persists acceptance before container creation,
+  its container id before start, and its result before acknowledging completion. Receipts
+  contain the org/run, container id, original deadline and cancellation/result state, with no
+  command, environment, credentials or logs. Files and directory entries are fsynced; a
+  repeated run id never starts another execution, even after agent restart. The container and
+  result remain until panel cleanup. The agent's watchdog enforces the original deadline while
+  the panel is offline; if the agent itself is stopped, an overdue container is stopped only
+  after the agent restarts. Logs from a disconnected or previous agent process are not replayed:
+  extra redaction values are intentionally memory-only. The panel redacts received lines again
+  before storing them. A stateful service with volumes never runs command jobs (the single-copy
+  invariant of §3): the API refuses them (422) and the
   scheduler pauses them.
 - **HTTP runs**: a healthy routed instance of the live deployment; the panel sends `InvokeHTTP`
   to that instance's node with its backend address. The agent refuses any address that is not
@@ -1842,7 +1933,9 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   t=<unix>,v1=<hex HMAC-SHA256(BERTH_SIGNING_SECRET, "<t>.<body>")>`; a POST carries the
   Cloudflare Cron Trigger body `{cron, scheduledTime, name}`; vercel.json jobs GET with
   `Authorization: Bearer <CRON_SECRET>` (the service's own `CRON_SECRET` variable when set). 2xx
-  is success; nothing is retried.
+  is success; a known non-2xx response fails. A lost response, timeout without an HTTP status,
+  or panel restart after dispatch ends as `result_unknown`; cancellation cannot undo an
+  accepted handler request. HTTP runs are never automatically replayed.
 - **Platform variables**: while cron is on, `cron.AgentsWrapper` adds `BERTH_SIGNING_SECRET` and
   `CRON_SECRET` (unless the service sets its own) to every container of the project's user
   services (RunContainer and RunJob), redacted. Created per environment on first use.
@@ -1853,12 +1946,24 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   `[predeploy] `. A non-zero exit, a timeout or a refused job fails the deployment and the old
   version keeps serving untouched. Stateful services with volumes cannot have one.
 - **Teardown and leftovers**: a cancel (API, a deleted service via `Hooks.ServiceDeleting`, a
-  closed or sleeping preview noticed by the run's 15 s watch) sends `CancelJob`; the RunJob
-  answers `cancelled`. When the panel stops waiting (timeout, node gone) it queues
-  `RemoveContainer{job_run_id}` in the durable cleanup queue. Every Hello lists the node's job
-  containers (`Hello.jobs`); the panel removes each whose run it is not running and that is not
-  an in-progress predeploy (an agent or panel restart lost it). A job container on a deleted
-  environment's network keeps the network until it is gone (the network removal retries).
+  closed or sleeping preview noticed by the run's 15 s watch) persists `cancel_requested` and
+  sends `CancelJob{run_id, org_id}` to the original node. Recovery repeats a pending cancel;
+  an offline node is not proof that the container stopped. After a confirmed terminal result
+  commits, the panel queues `RemoveContainer{job_run_id, org_id}`; a lost reply alone does not
+  authorize immediate cleanup. Every Hello includes each job's org. The panel preserves
+  unfinished executions on their recorded node even before its in-memory observers start,
+  and cleans orphaned or finished leftovers outside active predeploys. Deleting the owning
+  job/environment also permits cleanup. Preview data reclamation explicitly enumerates every
+  retained run in the org/environment, including old migrated runs without `execution_kind`
+  and terminal unknown outcomes beyond the history page. It cancels queued work and removes
+  original org/node/run containers without waiting for another Hello; an unconfirmed removal
+  keeps the preview `archiving` for retry. Active, sleeping and pending previews cannot invoke
+  this cleanup. Removing evidence does not change an unknown outcome into success or failure.
+  The agent persists a removal tombstone before removing
+  the container, and retains it permanently to reject delayed deliveries; these files grow
+  with the total run count and currently have no compaction or retention policy. Do not prune
+  them as if they were logs. A job container on a deleted environment's network keeps the
+  network until it is gone (the network removal retries).
 - **Proven by**: `internal/cronexpr`, `internal/berthjson`,
   `internal/panel/store/sqlite/cron_test.go` (CRUD, sync, pruning, log cap, CAS, cascades,
   cross-tenant cases), `internal/panel/cron/cron_test.go` (fires once per slot, skip while
@@ -1869,7 +1974,10 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   redacted predeploy log, invalid berth.json fails the build, rollback restores the jobs, job
   container template, queued job removal), `internal/panel/api/cron_test.go`, the agent's
   `jobs_test.go`, `docker/job_test.go` and `build/berthjson_test.go`, the `//go:build docker`
-  `internal/agent/jobs_docker_test.go`, and the dind run of the whole flow.
+  `internal/agent/jobs_docker_test.go`, and the dind run of the whole flow. Recovery coverage:
+  `cron/recovery_test.go`, `store/sqlite/cron_recovery_test.go`,
+  `agent/docker/job_recovery_test.go` and `cron/cron_docker_test.go` (panel restart with the
+  same container and one side effect).
 ## 22. Queues and alarms
 
 Per project, opt-in (`queues`, `alarms`; §20), used like Cloudflare Queues and Durable Object
@@ -1917,6 +2025,17 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
   (`XRANGE` + `XDEL`), and recovery is the same `ZRANGEBYSCORE` for a crashed agent and an
   expired pull lease. Messages expire with the queue's retention (a message older than it is
   dropped even mid-retry); the stream is trimmed with `XADD MINID`.
+- **Local durability** (`internal/queues/durability.go`): mutation scripts (publish/batch,
+  claim, settle, retry, alarm changes and maintenance) are followed by `WAITAOF 1 0 5000`
+  outside Lua/MULTI, on the same RESP connection. The connection must not reconnect or retry
+  the pipeline; success requires an acknowledgment that the local AOF was fsynced. A batch
+  waits once after its scripts; input validation precedes all writes, but the scripts are not
+  one transaction, so a failed batch can have partially applied. A missing/insufficient
+  acknowledgment, transport failure or disabled
+  AOF returns `durability_unknown` and is not transparently retried. This confirms one local
+  disk under its fsync guarantees, with zero required replicas; it does not protect against
+  node/volume loss or make consumer side effects exactly once. Cached agents enforce the same
+  wait while the panel is offline. Direct KV remains on the `everysec` policy (§20).
 - **Semantics**: at-least-once, no ordering. Attempts count at the claim; a non-2xx answer, a
   timeout or a reset retries the batch with the backoff (10 s doubling, capped at 1 h, computed
   in Lua and in Go alike); after `max_attempts` the message goes to the DLQ. A 2xx answer may
@@ -1924,7 +2043,12 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
   implicit ack. A connection that cannot be opened (no listener yet, a stopping container) is
   not an attempt: the batch is released and tried again 5 s later. Pull leases are
   `<message id>.<attempt>`, so a late ack after the visibility timeout does nothing.
-  `dedup_id` is per queue for 24 h. A partial batch waits up to `max_batch_timeout`.
+  `dedup_id` is per queue for 24 h. A retry uses the same id for each logical message, returns
+  the original message id, and preserves the original dedup expiry; rewriting that marker
+  makes the retry connection's AOF wait cover the original publication too. Unknown durability
+  is HTTP 503 with `x-should-retry: false` (including Cloudflare compatibility), so clients must
+  explicitly reconcile or retry sends with stable dedup ids. Consumers still need idempotent
+  effects. A partial batch waits up to `max_batch_timeout`.
 - **Alarms** are the environment's internal queue `_alarms` (queue names cannot start with
   `_`): an alarm is a delayed message with its key (`al:<key>` points at the pending message;
   setting it again deletes the pending one), delivered one per request to the alarm target (the
@@ -1988,5 +2112,157 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
   cron), `internal/panel/store/sqlite/queues_test.go` (+ cross-tenant cases),
   `internal/panel/capabilities/queues_test.go` (definitions, the agent entry, secrets per
   environment, the signing variable, preview copy and drop, the management side against a real
-  Valkey), `internal/panel/config/queues_test.go`, `internal/panel/api/queues_test.go`, and the
+  Valkey), `internal/panel/config/queues_test.go`, `internal/panel/api/queues_test.go`,
+  `internal/queues/durability_test.go` (same-connection ordering and uncertain failures),
+  `internal/queues/durability_docker_test.go` (local AOF restart, disabled AOF and dedup expiry), and the
   `//go:build docker` `internal/panel/capabilities/queues_docker_test.go` (dind, real binaries).
+
+## 23. Network observability, credentials and resource reservations
+
+The implementation audit and explicit remaining findings are in
+[NETWORK-AUDIT.md](NETWORK-AUDIT.md); build log examples and defaults are in
+[BUILD-OBSERVABILITY.md](BUILD-OBSERVABILITY.md).
+
+Private Release checks/downloads use explicit saved/env/file tokens first. An explicit token
+error (including decryption failure) is terminal for that check. Otherwise only GitHub App
+installations in `FirstOrgID` qualify: the sole exact release-repository match is automatic;
+multiple matches require a platform administrator's selection. Each request revalidates the
+org binding, installation state and Contents permission before obtaining a token scoped to
+one repository ID and `contents:read`. Expiring tokens refresh early; one 401 invalidates the
+cached token and retries once. Cross-host asset redirects strip Authorization. Credential
+changes do not bypass checksum/minisign verification or the existing unsigned-release gate.
+The npm version query remains anonymous; authentication is only used for GitHub assets/API.
+
+Build stages report progress through the existing redacting lineWriter. Git response bytes and
+sideband activity drive a per-clone 2-minute stall detector and 20-second heartbeat. mise
+has a cancellable preparation gate, 60-second body stall timeout, 5-second byte/rate updates
+and its existing 5-minute total deadline; both archive and executable hashes remain pinned.
+Railpack planning runs as the same agent executable's internal worker, with bounded stdin and
+stdout. Cancellation kills its process group and waits for exit; secrets never enter argv.
+Planning reports every 10 seconds and is limited to 5 minutes. BuildKit image pulls show
+network bytes/rate separately from extraction and layer status. The 2-minute stall detector
+starts only after actual download bytes are observed; otherwise progress remains unknown
+and only the 10-minute total limit applies. Connection retains its 60-second deadline.
+
+One full build runs per node by default (`--build-concurrency` / `BERTH_BUILD_CONCURRENCY`,
+1–64). Waiting for a build slot or tool/organization gate is cancellable and reports every
+15 seconds. Each BuildKit daemon keeps the existing CPU/memory/PID caps. Docker's administrator
+configured HTTPS Docker Hub mirrors are copied into BuildKit config through the Docker API,
+without host mounts or registry secrets. A changed config replaces only idle daemons and keeps
+cache volumes. Berth does not choose or silently add third-party mirrors.
+
+The node administrator may separately set `BERTH_BUILDKIT_GHCR_MIRRORS` on the agent process
+to a comma-separated list of trusted HTTPS GHCR mirrors. Tenant build variables cannot change
+this configuration. It covers the Railpack frontend and GHCR base images, preserves image
+references/digest pins, and retains official GHCR fallback. BuildKit mirrors can both pull and
+resolve tags (not push), so Docker's narrower pull-only `ghcr.io/hosts.toml` is deliberately
+not imported. Mirror requests expose repository paths; GHCR/push credentials are not copied
+to another host. URL validation and config hashing follow the Docker Hub path, including
+explicit HTTPS for localhost and replacement only when idle. Upstream resolver redirects
+retain their existing behavior; this is not an end-to-end HTTPS redirect guarantee.
+
+Signed certificates are distributed for configured valid hostnames even when no backend is
+live. Such a hostname may return HTTP 404 but must not fall back to a self-signed certificate.
+Each rendered document includes an unused service marker whose hash covers configuration,
+certificate PEMs and the edge table. Confirmation requires that marker, so an old service with
+the same name cannot acknowledge a new backend or renewed certificate.
+
+`--internal-url` / `BERTH_INTERNAL_URL` is an operator-owned private origin. Config injection
+uses the actual environment bridge gateway first, this explicit origin second, and dynamic
+public URL last. No request-source IP, X-Forwarded-For value, or RFC1918 classification grants
+trust. Only exact trusted-origin machine API paths are exempt from public-domain redirects;
+Config/API token authentication and tenant/SSRF firewall protections remain mandatory. The
+operator supplies routing, listening, DNS and TLS; this option does not open management ports
+or grant tenant containers arbitrary mesh access. KV and dispatch keep their node gateway and
+project-owned backend paths.
+
+CPU requests (`cpu_request_milli`, default min(100m, hard limit)) are distinct from runtime
+limits. Inherited physical CPU quotas count requests; explicit org/platform CPU quotas keep
+counting limits. Memory quotas are unchanged. The scheduler uses a single cross-org ledger
+of live instance snapshots plus pending reservations, retains 10% platform CPU, and persists
+starting allocations before releasing pending holds. Recreate credits are restricted to old
+instances that must stop before successors start; rolling reserves its next batch. New
+instances store immutable resources; legacy rows use the current service configuration until
+redeployed. Docker applies requests as CPU shares and still enforces the original hard cap.
+Protocol field `RunContainer.cpu_request_milli = 19` is additive; old agents retain the cap
+but do not apply the new CPU weight. Existing containers acquire weights on redeploy.
+
+## Project certificates, explicit reveal and preview data reclamation
+
+Project HTTPS configuration is stored as a versioned JSON document (CAS) per org/project, with encrypted provider payloads. Cloudflare uses a token; AliDNS and Tencent DNSPod use paired cloud API keys. Orders share the existing global/organization queue and priority policy. A new project request only takes over a domain after a valid project certificate exists; failed wildcard requests cannot suppress an existing leaf renewal. Route refresh acknowledgement gates `issued`. Restarted in-flight orders retain their lease and expose a recoverable interruption.
+
+AliDNS/DNSPod adapters use SDK WithContext calls, remember the created TXT record ID and clean only that record. On an unknown create result, cleanup filters exact name/type/value. DNS discovery is read-only and may finish after cancellation; it cannot initiate a subsequent write. Cloudflare retains lego's provider; cleanup errors may leave a stale challenge TXT. ACME has a 10-minute request budget plus resolver/cleanup bounds, not an unconditional wall-clock deadline. Traefik has one shared default TLS certificate store: project scope controls management and configuration selection, not independent TLS termination per project; overlapping SANs may be selected by Traefik differently from the configured metadata.
+
+`RevealVariable` is a separate scoped, audited member action. Bulk variable APIs still return only hints, and platform service secrets cannot be revealed through it.
+
+Idle previews move through `archiving` to `archived` after all durable removals finish. Requests do not wake environments; authenticated resume creates fresh runtime data. New preview Valkey users have generation-specific `e-g:<environment>:<generation>:` namespaces, distinct from legacy `e:<environment>:` namespaces. KV, queues, daily counters and alarms use that namespace end-to-end. Old cleanup cannot match a resumed generation. Unknown removal RPC outcomes retain the same agent request ID; a confirmed failure advances the attempt ID. This depends on the agent command cache during that process lifetime; cross-restart daemon work is not a general transactional deletion fence.
+
+
+### Platform versus project DNS ownership
+
+`platform_https` is a singleton CAS record in SystemStore, separate from the org-scoped
+`project_https` table. Both use the same issuance lifecycle but distinct credentials: platform
+DNS uses master-key encryption with `dns-provider/platform/<id>` AAD; project DNS uses org DEK
+and project/provider AAD. Only platform-admin APIs enter the empty-org/empty-project system
+scope; request bodies cannot select it. No platform settings are attached to a tenant project.
+
+The platform default DNS provider queues one wildcard per actual generated-hostname parent.
+New organizations therefore get the appropriate wildcard depth automatically. Project DNS
+requests cannot claim the reserved preview namespace or panel hostname. Generated routes
+ignore tenant certificates. A valid managed DNS certificate is preferred over its older leaf;
+the leaf remains a working fallback until the wildcard exists. Default-provider changes affect
+new requests; existing requests retain their explicit provider and renewal state. All scopes
+share the bounded/fair ACME queue and the existing Traefik TLS store boundary described above.
+
+## Project object storage
+
+`internal/panel/objectstorage` owns the opt-in `storage` capability. With no configuration,
+reads and background reconciliation create nothing. Enable provisions a stateful, one-instance
+VaultS3 source in production, or authenticates an attached service in the same project.
+The standard S3 protocol and object files remain in VaultS3; Berth manages provisioning,
+bucket configuration, identities, domains and transfers. The source image is pinned to the
+independently built CORS-fixed fork; the focused upstream fix is
+<https://github.com/Kodiqa-Solutions/VaultS3/pull/64>.
+
+`project_object_storage` is org-scoped and cascades with project deletion. Its versioned JSON
+stores non-secret configuration and org-bound encrypted credentials. Public DTOs are separate
+from the stored document. A per-project lock serializes control changes; the normal org quota
+lock covers quota check plus managed service insertion. Managed sources and replica services
+have `PlatformStorage`: hidden from generic service CRUD and preview cloning, but included in
+tenant CPU/memory/service quotas and node resource accounting. Each has its own data/metadata
+volumes and durable node pin. A removed storage node fails deployment rather than releasing
+its pin and silently starting empty volumes elsewhere.
+
+A runtime agent wrapper injects managed administrator variables only into the actual source
+or replica in its source environment, and bucket-scoped application credentials only into
+an explicitly bound application/environment. Values enter normal redaction and mTLS dispatch;
+they are not ordinary readable project variables. IAM grants enumerate data actions on exact
+bucket/object ARNs and use VaultS3's policy-only key mode. Application deletion and closed
+previews revoke bindings; the periodic reconciler retries cleanup. Preview Reclaim is also
+part of the archive barrier: identities are revoked, public policies closed, targets stopped
+and bucket records retired before the same environment ID may resume. Old bucket names stay
+reserved with retained files, preventing resumed applications from inheriting old data. Disable preserves services
+and volumes, revokes keys, disables tracked public policies, and cancels synchronization.
+
+One `s3-<project>-<source-environment>` endpoint is generated per source. The dedicated endpoint
+can expose an attached private service without exposing its ordinary application domains; attaching a service
+preserves its existing generated hostname. `Domain.StorageEndpoint` participates in generated
+wildcard certificate grouping and bypasses preview login/toolbars so S3 signatures remain
+valid. Buckets separate environment data on the shared endpoint. Custom public bucket domains
+carry `StorageBucket` and route to the panel's narrow anonymous streaming proxy, including on
+older ingress agents. It checks current capability/bucket visibility and environment state,
+permits object GET/HEAD/OPTIONS only, preserves encoded keys, and forwards to a verified live
+service backend without credentials. These custom-domain downloads currently traverse the
+panel; they provide a public origin for a CDN, not edge caching.
+
+Node replicas are separately pinned VaultS3 stores, with independent credentials/volumes;
+external targets are standard S3 endpoints. Scheduled full scans backfill and copy current
+objects with bounded parallelism and streamed bodies. Destination metadata records source
+ETag/modification time to skip unchanged objects. Source content metadata is retained. Target
+objects are not deleted when source keys disappear. Removing a node target stops sync but
+keeps its internal credentials for retained service restarts. Success/error timestamps and
+counts describe actual asynchronous progress; copies are neither synchronous HA nor a version
+archive. External HTTPS targets validate every resolved address and dial an approved IP with
+proxy environment variables disabled. Internal clients only dial a healthy source/replica
+backend whose address matches its online node; this exception does not relax generic backup
+endpoint SSRF checks.

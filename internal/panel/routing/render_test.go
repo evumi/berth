@@ -122,16 +122,17 @@ func TestRenderGolden(t *testing.T) {
 	if strings.Join(ids, ",") != "crt_panel,crt_web" {
 		t.Fatalf("certs = %v", ids)
 	}
-	want := "svc-svc_api-env_p,svc-svc_api-env_p-w10,svc-svc_api-env_p-w90,svc-svc_web-env_p"
+	want := configMarkerPrefix + r.Hash + ",svc-svc_api-env_p,svc-svc_api-env_p-w10,svc-svc_api-env_p-w90,svc-svc_web-env_p"
 	if strings.Join(r.ExpectServices, ",") != want {
 		t.Fatalf("expect = %v", r.ExpectServices)
 	}
-	// A renewed cert with the same id changes the hash even though the YAML is the same.
+	// A renewed cert with the same id must change the document as well as its hash, so
+	// Traefik reloads it and the old service names cannot acknowledge the renewal.
 	in2 := tests[1].in
 	in2.Certs = []core.Certificate{unrelated, {ID: cert.ID, Domains: cert.Domains, CertPEM: []byte("RENEWED"), NotAfter: cert.NotAfter}, panel}
 	r2, _ := Render(in2, tests[1].opt)
-	if string(r2.YAML) != string(r.YAML) || r2.Hash == r.Hash {
-		t.Fatal("cert renewal must change the hash only")
+	if string(r2.YAML) == string(r.YAML) || r2.Hash == r.Hash {
+		t.Fatal("cert renewal must change the hash and confirmation marker")
 	}
 }
 

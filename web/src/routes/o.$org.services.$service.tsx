@@ -15,7 +15,7 @@ import { Button } from '@/components/ui/button'
 import { NativeSelect } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 
-const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'variables', 'domains', 'backups', 'metrics', 'terminal', 'settings'] as const
+const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'terminal', 'settings'] as const
 export type ServiceTab = (typeof SERVICE_TABS)[number]
 
 export interface ServiceSearch {
@@ -48,6 +48,7 @@ const ALL_TABS = [
   // Viewers never get a terminal; members see the tab and why it may be off for them.
   { to: '/o/$org/services/$service/terminal', key: 'terminal', member: true },
   { to: '/o/$org/services/$service/connection', key: 'connection', db: true },
+  { to: '/o/$org/services/$service/data', key: 'data', db: true, member: true },
   { to: '/o/$org/services/$service/variables', key: 'variables' },
   { to: '/o/$org/services/$service/domains', key: 'domains', app: true },
   { to: '/o/$org/services/$service/backups', key: 'backups', db: true },
@@ -83,7 +84,7 @@ function ServiceLayout() {
       toast(t.deployments.deployOk)
       void qc.invalidateQueries({ queryKey: qk.deployments(org, svc.id, env.id) })
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
-      qc.setQueryData(qk.deployment(org, d.id), { deployment: d, events: [], instances: [] })
+      // POST returns only a summary; the detail query must load its persisted events.
       // On the deployments pages, follow the new deployment; elsewhere the overview shows it.
       if (path.includes('/deployments'))
         navigate({ to: '/o/$org/services/$service/deployments/$deployment', params: { org, service, deployment: d.id }, search: envSearch })
