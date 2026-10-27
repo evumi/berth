@@ -59,6 +59,13 @@ the same change.
   Railpack plans are generated in-process; its `mise` helper at `/tmp/railpack/mise` is
   installed from a pinned, checksum-verified release.
 
+The SPA shares one lazy Highlights engine and one CSS-variable theme for code inputs,
+read-only snippets, diffs and language-service signatures. Its WebAssembly is served from the
+panel's own assets; no CDN or separate highlighter process is used. Rendering uses escaped text
+tokens and falls back to plain text when a language is unsupported or the engine fails to load.
+Syntax colouring does not replace each editor's parsing, validation or secret-masking rules.
+Terminals retain their terminal emulator; live log streams retain their log renderer.
+
 ## 2. Tenancy model
 
 ```
@@ -2268,6 +2275,18 @@ permits object GET/HEAD/OPTIONS only, preserves encoded keys, and forwards to a 
 service backend without credentials. These custom-domain downloads currently traverse the
 panel; they provide a public origin for a CDN, not edge caching.
 
+The dashboard transfers object bodies through member-only, same-origin content endpoints.
+The panel resolves org/project/environment/bucket scope and streams to the verified internal
+storage client; no browser-supplied upstream URL is accepted. This keeps connect-src and img-src
+restricted to the panel origin without requiring CORS changes for file management. Uploads are
+limited to 256 MiB, ten minutes and the shared three-transfer budget, using bounded SDK buffers.
+The per-project lock covers the duplicate preflight and write; external S3 writers are outside
+that lock. Download readers hold a transfer slot until closed. Only known raster-image MIME types
+can be previewed inline; tenant HTML/SVG and other types are attachments with nosniff, no-store
+and sandbox CSP. CORS and presigned URLs remain available for application direct transfers.
+Folders are trailing-slash zero-byte objects; the browser preserves directory-relative paths
+and retries only failed files when explicitly requested. Recursive copying retains folder markers.
+
 Node replicas are separately pinned VaultS3 stores, with independent credentials/volumes;
 external targets are standard S3 endpoints. Scheduled full scans backfill and copy current
 objects with bounded parallelism and streamed bodies. Destination metadata records source
@@ -2279,3 +2298,61 @@ archive. External HTTPS targets validate every resolved address and dial an appr
 proxy environment variables disabled. Internal clients only dial a healthy source/replica
 backend whose address matches its online node; this exception does not relax generic backup
 endpoint SSRF checks.
+
+## 26. Project Workers
+
+A `worker` service uses an editor source snapshot rather than Git. `worker_projects` points to
+one immutable `worker_versions` document; saves compare the expected revision and hash sorted
+files, dependency declarations and database mode. Deployments pin this SHA256 in `commit_sha`.
+Automatic restarts retain the live revision; they never publish the current draft. Every query
+is org-scoped. Project/service deletion cascades source versions.
+
+Published-source comparison reads immutable revisions from each deployment's `commit_sha`.
+Its default baseline is the previous successful deployment in the same service and environment,
+using the existing paginated deployment history filtered to `live` and `superseded`. Failed,
+cancelled and unpublished revisions are not automatic baselines. The read-only view renders
+per-file changes and dependency/database declarations through the shared `@pierre/diffs` and
+Highlights integration. Missing snapshots are errors, never empty files or the current draft.
+This source comparison does not compare environment values, data, lockfiles or runtime images.
+
+The CodeMirror workbench runs the official TypeScript Language Service in a lazy, same-origin
+browser module Worker. Its virtual filesystem contains only the current project's draft files,
+bundled TypeScript/Bun declarations and declarations generated from the platform SDK sources.
+The compiler is excluded from the main UI bundle. Completion, diagnostics, hover and definition
+requests carry a source revision; stale responses are discarded and project disposal terminates
+the Worker. Analysis never executes source or fetches third-party declarations. Optional platform
+environment-name hints contain no values. No server-side language process or API is required.
+Same-project definitions open in the source editor. Bundled platform SDK declarations can be
+requested on demand and shown in a read-only viewer; they never enter the draft or deployment
+snapshot. The workbench's CodeMirror decorations, hover signatures and readonly declaration
+viewer reuse the same Highlights engine as the rest of the SPA. CodeMirror's language parser
+still supplies editing behaviours such as folding and indentation.
+
+Build messages carry bounded Worker files, dependencies, revision, database mode and bun.lock.
+The shared `workerbundle` validator is applied by panel and agent. The agent writes a private
+build context and supplies fixed Bun/SDK/runtime files; no tenant code executes on the panel or
+agent host. Bun install disables lifecycle scripts, returns a bounded lockfile from BuildKit,
+and subsequent builds use frozen install. The lock is pinned once; concurrent conflicting
+locks fail the deployment. Source-only edits inherit the prior lock. Worker builds receive no
+Git credentials or build-time application secrets. Old agents fail closed when they cannot
+return a Worker revision and dependency lock.
+
+One project/environment has one Bun process, native file routes, request-local state and
+process-local runtime state. Same-project `@/` imports are normal module calls. The root
+interceptor and lifecycle contract, method selection and system endpoints are documented in
+[WORKERS.md](WORKERS.md). The system health/event endpoints bypass HTTP interception. Native
+Bun executes TS directly; there is no tenant install or binary compilation during requests.
+
+Worker deployment reuses ordinary quota, registry, gVisor-when-available, networking, variables,
+logs, domain, preview and deployment machinery. Fixed port 3000, one replica, `/data` named
+volume and recreate strategy prevent simultaneous local SQLite writers in overlapping
+versions. A missing volume node fails closed. Preview and production volumes are independent;
+image promotion reuses the selected live preview image without copying data or variables.
+The debug API forwards bounded HTTP only to a selected live managed instance through the
+existing agent InvokeHTTP SSRF guard, never a client-provided backend address.
+
+The optional document SDK translates a bounded Mongo-like subset into parameterized SQLite
+JSON queries and atomic updates. Local Bun and remote libSQL adapters share query semantics;
+local adapters default to WAL/FULL. Collections are query namespaces, not tenant ACLs. Existing
+project KV, Cron, Queues/Alarms and S3 integrations remain unchanged. Worker local SQLite files
+are application volume data and are not included in control-plane disaster archives.

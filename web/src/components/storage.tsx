@@ -1,14 +1,14 @@
 import * as React from 'react'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowUp, Download, Eye, Folder, HardDrive, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-react'
+import { ArrowUp, Download, Eye, Folder, FolderPlus, HardDrive, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-react'
 import { qk } from '@/lib/queries'
-import { ApiError } from '@/lib/api'
-import { canPreviewObject, httpUrl, parentPrefix, storageApi, storageKey, type StorageBucket, type StorageContext, type StorageObject, type StorageSetup, type StorageView } from '@/lib/storage'
+import { canPreviewObject, parentPrefix, storageApi, storageKey, type StorageBucket, type StorageContext, type StorageObject, type StorageSetup, type StorageView } from '@/lib/storage'
 import { fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
 import { toastError } from './shell'
 import { CopyButton, ErrorState, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
+import { CreateStorageFolder, UploadObjects } from './storage-upload'
 import { StorageConnections, StorageReplicas, StorageSettings } from './storage-settings'
 import { StorageEndpointDomains } from './storage-domains'
 import { Badge } from './ui/badge'
@@ -144,7 +144,8 @@ function StorageFiles({ ctx, bucket, canWrite }: StorageBucketProps) {
   const refresh = useStorageRefresh(ctx)
   const [prefix, setPrefix] = React.useState('')
   const [input, setInput] = React.useState('')
-  const [uploading, setUploading] = React.useState(false)
+  const [uploading, setUploading] = React.useState<'files' | 'folder'>()
+  const [creatingFolder, setCreatingFolder] = React.useState(false)
   const [selected, setSelected] = React.useState<string[]>([])
   const [deleting, setDeleting] = React.useState<string[]>([])
   const [download, setDownload] = React.useState<{ object: StorageObject; url: string; preview: boolean }>()
@@ -153,20 +154,20 @@ function StorageFiles({ ctx, bucket, canWrite }: StorageBucketProps) {
   const items = objects.data?.pages.flatMap((p) => p.items) ?? []
   const prefixes = [...new Set(objects.data?.pages.flatMap((p) => p.prefixes) ?? [])]
   const remove = useMutation({ mutationFn: () => storageApi.deleteObjects(ctx, bucket.id, deleting), onSuccess: () => { setDeleting([]); setSelected([]); refresh(); toast(t.storage.deleted) }, onError: (e) => toastError(t, e) })
-  const presign = useMutation({ mutationFn: async ({ object, preview }: { object: StorageObject; preview: boolean }) => { const result = await storageApi.presign(ctx, bucket.id, { key: object.key, method: 'GET', expires_seconds: 300 }); return { object, url: httpUrl(result.url), preview } }, onSuccess: setDownload, onError: (e) => toastError(t, e) })
+  const openObject = (object: StorageObject, preview: boolean) => setDownload({ object, url: storageApi.contentUrl(ctx, bucket.id, object.key, preview), preview })
   const columns = [
     ...(canWrite ? [objectCol.display({ id: 'selected', header: () => <span className="sr-only">{t.storage.selected(selected.length)}</span>, cell: (c) => <input type="checkbox" aria-label={t.storage.selectObject(c.row.original.key)} checked={selected.includes(c.row.original.key)} onChange={(e) => setSelected((s) => e.target.checked ? [...s, c.row.original.key] : s.filter((k) => k !== c.row.original.key))} /> })] : []),
     objectCol.accessor('key', { header: t.storage.key, cell: (c) => <span className="block max-w-[min(55vw,36rem)] truncate font-mono text-sm text-title" title={c.getValue()}>{c.getValue()}</span> }),
     objectCol.accessor('size', { header: t.storage.size, cell: (c) => <span className="whitespace-nowrap text-sm tabular-nums text-description">{fmtBytes(c.getValue())}</span> }),
     objectCol.accessor('last_modified', { header: t.storage.modified, cell: (c) => <span className="whitespace-nowrap text-sm text-description">{fmtDateTime(lang, c.getValue())}</span> }),
     ...(canWrite ? [objectCol.display({ id: 'actions', header: () => <span className="sr-only">{t.common.edit}</span>, cell: (c) => <div className="flex justify-end gap-0.5">
-      {canPreviewObject(c.row.original) && <Button size="icon-sm" variant="ghost" aria-label={`${t.storage.preview} ${c.row.original.key}`} onClick={() => presign.mutate({ object: c.row.original, preview: true })} disabled={presign.isPending}><Eye /></Button>}
-      <Button size="icon-sm" variant="ghost" aria-label={`${t.storage.download} ${c.row.original.key}`} onClick={() => presign.mutate({ object: c.row.original, preview: false })} disabled={presign.isPending}><Download /></Button>
+      {canPreviewObject(c.row.original) && <Button size="icon-sm" variant="ghost" aria-label={`${t.storage.preview} ${c.row.original.key}`} onClick={() => openObject(c.row.original, true)}><Eye /></Button>}
+      <Button size="icon-sm" variant="ghost" aria-label={`${t.storage.download} ${c.row.original.key}`} onClick={() => openObject(c.row.original, false)}><Download /></Button>
       <Button size="icon-sm" variant="ghost" aria-label={`${t.common.delete} ${c.row.original.key}`} onClick={() => setDeleting([c.row.original.key])}><Trash2 /></Button>
     </div> })] : []),
   ]
   return <section className="flex min-w-0 flex-col gap-3" data-testid="storage-files">
-    <div className="flex gap-2"><IconInput icon={<Search />} value={input} onChange={(e) => setInput(e.target.value)} placeholder={t.storage.prefix} aria-label={t.storage.prefix} wrapperClassName="flex-1" />{canWrite && <Button variant="primary" onClick={() => setUploading(true)}><Upload /><span className="max-sm:sr-only">{t.storage.upload}</span></Button>}</div>
+    <div className="flex flex-wrap gap-2"><IconInput icon={<Search />} value={input} onChange={(e) => setInput(e.target.value)} placeholder={t.storage.prefix} aria-label={t.storage.prefix} wrapperClassName="min-w-48 flex-1" />{canWrite && <><Button variant="outline" onClick={() => setCreatingFolder(true)}><FolderPlus />{t.storage.createFolder}</Button><Button variant="outline" onClick={() => setUploading('folder')}><Folder />{t.storage.uploadFolder}</Button><Button variant="primary" onClick={() => setUploading('files')}><Upload />{t.storage.upload}</Button></>}</div>
     {prefix && <Button size="sm" variant="ghost" className="self-start" onClick={() => setInput(parentPrefix(prefix))}><ArrowUp />{t.storage.up}</Button>}
     {selected.length > 0 && <div className="flex items-center justify-between gap-2"><span className="font-desc text-sm text-description">{t.storage.selected(selected.length)}</span><Button size="sm" variant="danger" onClick={() => setDeleting(selected)}>{t.storage.deleteSelected}</Button></div>}
     {objects.isError ? <ErrorState error={objects.error} onRetry={() => objects.refetch()} /> : <Card>
@@ -176,43 +177,12 @@ function StorageFiles({ ctx, bucket, canWrite }: StorageBucketProps) {
         <div className="flex min-h-12 items-center justify-between gap-2 border-t border-border-light px-4 py-2"><span className="font-desc text-sm text-description">{t.storage.count(items.length)}</span>{objects.hasNextPage && <Button size="sm" loading={objects.isFetchingNextPage} onClick={() => objects.fetchNextPage()}>{t.storage.more}</Button>}</div>
       </>}
     </Card>}
-    {uploading && <UploadObject ctx={ctx} bucket={bucket} prefix={prefix} onClose={() => setUploading(false)} />}
-    {download && <Dialog open onOpenChange={(v) => !v && setDownload(undefined)}><DialogContent title={download.preview ? t.storage.preview : t.storage.downloadReady} description={download.object.key} footer={<Button variant="primary" asChild><a href={download.url} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" download={download.object.key.split('/').pop()}>{t.storage.download}</a></Button>}>
+    {uploading && <UploadObjects ctx={ctx} bucket={bucket} prefix={prefix} mode={uploading} onClose={() => setUploading(undefined)} />}
+    {creatingFolder && <CreateStorageFolder ctx={ctx} bucket={bucket} prefix={prefix} onCreated={(key) => { setInput(key); setCreatingFolder(false) }} onClose={() => setCreatingFolder(false)} />}
+    {download && <Dialog open onOpenChange={(v) => !v && setDownload(undefined)}><DialogContent title={download.preview ? t.storage.preview : t.storage.downloadReady} description={download.object.key} footer={<Button variant="primary" asChild><a href={storageApi.contentUrl(ctx, bucket.id, download.object.key)} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" download={download.object.key.split('/').pop()}>{t.storage.download}</a></Button>}>
       {download.preview && <img src={download.url} alt={download.object.key} referrerPolicy="no-referrer" className="max-h-[60vh] w-full rounded-lg object-contain" />}
       <p className="font-desc text-sm text-description">{t.storage.downloadHint}</p>
     </DialogContent></Dialog>}
     <ConfirmDialog open={deleting.length > 0} onOpenChange={(v) => !v && setDeleting([])} title={deleting.length === 1 ? t.storage.deleteTitle(deleting[0]!) : t.storage.deleteMany(deleting.length)} body={t.storage.deleteHint} confirmLabel={t.common.delete} danger loading={remove.isPending} onConfirm={() => remove.mutate()} />
   </section>
-}
-
-function UploadObject({ ctx, bucket, prefix, onClose }: { ctx: StorageContext; bucket: StorageBucket; prefix: string; onClose: () => void }) {
-  const t = useT()
-  const restoreFocus = useStorageReturnFocus()
-  const refresh = useStorageRefresh(ctx)
-  const [file, setFile] = React.useState<File>()
-  const [key, setKey] = React.useState(prefix)
-  const [overwrite, setOverwrite] = React.useState(false)
-  const m = useMutation({ mutationFn: async () => {
-    if (!file) return
-    if (!overwrite) {
-      const existing = await storageApi.objects(ctx, bucket.id, key)
-      if (existing.items.some((o) => o.key === key)) throw new ApiError(409, 'conflict', t.storage.overwrite)
-    }
-    const signed = await storageApi.presign(ctx, bucket.id, { key, method: 'PUT', content_type: file.type || 'application/octet-stream', expires_seconds: 900 })
-    if (import.meta.env.VITE_MOCK === '1') {
-      await (await import('@/mock/storage')).mockStorageUpload(signed.url, file)
-      return
-    }
-    const response = await fetch(httpUrl(signed.url), { method: signed.method, headers: signed.headers, body: file, credentials: 'omit', referrerPolicy: 'no-referrer' }).catch(() => { throw new Error(t.storage.uploadError) })
-    if (!response.ok) throw new Error(`${t.storage.uploadError} (HTTP ${response.status})`)
-  }, onSuccess: () => { refresh(); toast(t.storage.uploaded); onClose() } })
-  return <Dialog open onOpenChange={(v) => !v && !m.isPending && onClose()}><DialogContent onCloseAutoFocus={restoreFocus} title={t.storage.upload} footer={<><Button disabled={m.isPending} onClick={onClose}>{t.common.cancel}</Button><Button type="submit" form="storage-upload" variant="primary" disabled={!file || !key} loading={m.isPending}>{t.storage.upload}</Button></>}>
-    <form id="storage-upload" className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); if (file && key) m.mutate() }}>
-      <Field label={t.storage.file} htmlFor="storage-file"><Input id="storage-file" type="file" disabled={m.isPending} onChange={(e) => { const f = e.target.files?.[0]; setFile(f); if (f) setKey(prefix + f.name) }} /></Field>
-      <Field label={t.storage.key} htmlFor="storage-key" hint={t.storage.keyHint}><Input id="storage-key" value={key} disabled={m.isPending} onChange={(e) => setKey(e.target.value)} spellCheck={false} /></Field>
-      <label className="flex items-center gap-2 font-desc text-sm text-title"><input type="checkbox" checked={overwrite} disabled={m.isPending} onChange={(e) => setOverwrite(e.target.checked)} />{t.storage.overwrite}</label>
-      <p className="font-desc text-xs text-description">{t.storage.overwriteHint}</p>
-      {m.error && <Callout tone="danger">{errorText(t, m.error)}</Callout>}
-    </form>
-  </DialogContent></Dialog>
 }

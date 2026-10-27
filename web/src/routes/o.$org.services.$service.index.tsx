@@ -1,3 +1,4 @@
+import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { Link, createFileRoute, redirect } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
@@ -83,6 +84,7 @@ export const Route = createFileRoute('/o/$org/services/$service/')({
 
 function OverviewTab() {
   const t = useT()
+  const w = useWorkerText()
   const { org, svc, env, envs } = useServiceEnv()
   const role = useOrgRole(org)
   const deps = useQuery(q.deployments(org, svc.id, env.id))
@@ -124,7 +126,7 @@ function OverviewTab() {
             />
           ) : (
             <Card>
-              <EmptyState icon={Rocket} title={t.deployments.emptyTitle} body={t.deployments.emptyBody} />
+              <EmptyState icon={Rocket} title={t.deployments.emptyTitle} body={svc.source.type === 'worker' ? w.deployFromWorkspace : t.deployments.emptyBody} />
             </Card>
           )}
 
@@ -168,7 +170,7 @@ function OverviewTab() {
         </div>
 
         <aside className="grid content-start gap-6 md:grid-cols-2 xl:grid-cols-1">
-          <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} />
+          <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} worker={svc.source.type === 'worker'} />
           <Instances org={org} liveId={liveId} />
         </aside>
       </div>
@@ -516,13 +518,14 @@ function DeploymentCard({
   )
 }
 
-function Readiness({ org, service, database }: { org: string; service: string; database: boolean }) {
+function Readiness({ org, service, database, worker }: { org: string; service: string; database: boolean; worker: boolean }) {
   const t = useT()
+  const w = useWorkerText()
   const { data, isPending } = useQuery(q.check(org, service))
   const hints = data?.items ?? []
   return (
     <Card>
-      <CardHeader icon={<ShieldCheck />} title={t.service.readiness} />
+      <CardHeader icon={<ShieldCheck />} title={worker ? w.runtimeTitle : t.service.readiness} />
       <div className="flex flex-col gap-2.5 px-4 pb-4 pt-3">
         {isPending ? (
           <>
@@ -542,7 +545,7 @@ function Readiness({ org, service, database }: { org: string; service: string; d
               ) : (
                 <Info className="mt-0.5 size-4 shrink-0 text-description" />
               )}
-              <span className={h.level === 'warn' ? 'text-body' : 'text-description'}>{(database && t.hints[`${h.code}_db`]) || t.hints[h.code] || h.message}</span>
+              <span className={h.level === 'warn' ? 'text-body' : 'text-description'}>{(worker && ['stateful_recreate', 'single_replica_recreate', 'recreate_downtime'].includes(h.code) && w.runtimeHint) || (database && t.hints[`${h.code}_db`]) || t.hints[h.code] || h.message}</span>
             </div>
           ))
         )}

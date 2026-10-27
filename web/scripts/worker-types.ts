@@ -1,0 +1,60 @@
+import { readFileSync, readdirSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+import type { Plugin } from 'vite'
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+const require = createRequire(import.meta.url)
+
+// Compile declarations from the same sources shipped to Workers. Never execute SDK or tenant code.
+export function workerTypeFiles(): Record<string, string> {
+  const files: Record<string, string> = {}
+  function collect(directory: string, target: string, declarationsOnly = true) {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const source = join(directory, entry.name)
+      if (entry.isDirectory()) collect(source, `${target}/${entry.name}`, declarationsOnly)
+      else if (entry.name.endsWith('.d.ts') || (!declarationsOnly && entry.name === 'package.json')) files[`${target}/${entry.name}`] = readFileSync(source, 'utf8')
+    }
+  }
+  const tsDir = dirname(require.resolve('typescript'))
+  for (const name of readdirSync(tsDir)) if (/^lib\..*\.d\.ts$/.test(name)) files[`/typescript/${name}`] = readFileSync(join(tsDir, name), 'utf8')
+  const bunPackage = require.resolve('@types/bun/package.json')
+  const bunTypes = require.resolve('bun-types/package.json', { paths: [dirname(bunPackage)] })
+  const nodePackage = require.resolve('@types/node/package.json')
+  collect(dirname(bunPackage), '/node_modules/@types/bun', false)
+  collect(dirname(bunTypes), '/node_modules/bun-types', false)
+  collect(dirname(nodePackage), '/node_modules/@types/node', false)
+  const undici = require.resolve('undici-types/package.json', { paths: [dirname(nodePackage)] })
+  collect(dirname(undici), '/node_modules/undici-types', false)
+  // Names only: these optional bindings never contain an organization's actual values.
+  const bindings = ['BERTH_CONFIG_URL', 'BERTH_CONFIG_TOKEN', 'BERTH_KV_URL', 'BERTH_KV_PREFIX', 'BERTH_SIGNING_SECRET', 'BERTH_SQLITE_PATH', 'BERTH_WORKER_DATABASE', 'LIBSQL_URL', 'LIBSQL_AUTH_TOKEN', 'BERTH_S3_ENDPOINT', 'BERTH_S3_REGION', 'BERTH_S3_BUCKET', 'BERTH_S3_ACCESS_KEY_ID', 'BERTH_S3_SECRET_ACCESS_KEY', 'BERTH_S3_FORCE_PATH_STYLE', 'BERTH_SERVICE', 'BERTH_ENVIRONMENT', 'PORT', 'PREVIEW_URL', 'PR_NUMBER']
+  files['/platform-env.d.ts'] = `declare namespace Bun { interface Env { ${bindings.map((key) => `/** Optional platform binding. */ ${key}?: string;`).join('\n')} } }`
+
+  for (const [folder, name] of [['js-berth', '@evumi/berth'], ['js', '@evumi/berth-config']] as const) {
+    const sdkRoot = resolve(root, '../sdk', folder)
+    const config = ts.readConfigFile(join(sdkRoot, 'tsconfig.json'), ts.sys.readFile)
+    if (config.error) throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, '\n'))
+    const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, sdkRoot)
+    if (parsed.errors.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(parsed.errors, { getCurrentDirectory: () => root, getCanonicalFileName: (name) => name, getNewLine: () => '\n' }))
+    const output = join(sdkRoot, '.editor-declarations')
+    const program = ts.createProgram(parsed.fileNames, { ...parsed.options, declaration: true, emitDeclarationOnly: true, noEmit: false, outDir: output, typeRoots: [join(root, 'node_modules/@types')] })
+    const errors = ts.getPreEmitDiagnostics(program).filter((diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error)
+    if (errors.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(errors, { getCurrentDirectory: () => root, getCanonicalFileName: (name) => name, getNewLine: () => '\n' }))
+    const emitted = program.emit(undefined, (path, text) => { files[`/node_modules/${name}/${relative(output, path).replaceAll('\\', '/')}`] = text })
+    if (emitted.emitSkipped || emitted.diagnostics.some((diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error)) throw new Error(`Could not generate ${name} editor declarations`)
+    const pkg = JSON.parse(readFileSync(join(sdkRoot, 'package.json'), 'utf8'))
+    // Flatten published dist paths because these are declarations, not executable packages.
+    files[`/node_modules/${name}/package.json`] = JSON.stringify({ name, type: 'module', types: './index.d.ts', exports: Object.fromEntries(Object.keys(pkg.exports).map((key) => [key, { types: `${key === '.' ? './index' : key}.d.ts` }])) })
+  }
+  return files
+}
+
+export function workerTypesPlugin(): Plugin {
+  return {
+    name: 'berth:worker-language-types',
+    resolveId(source) { if (source === 'virtual:worker-language-types') return '\0berth:worker-language-types' },
+    load(id) { if (id === '\0berth:worker-language-types') return `export default ${JSON.stringify(workerTypeFiles())}` },
+  }
+}

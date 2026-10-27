@@ -22,6 +22,7 @@ import {
   validSchedule,
 } from '@/lib/cron'
 import { cn } from '@/lib/utils'
+import { shellQuote } from '@/lib/command'
 import { errorText, fmtDateTime, fmtDuration, relTime, useLang, useT, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { can, toastError, useOrgRole } from '@/components/shell'
@@ -31,7 +32,7 @@ import { EnvTabs } from '@/components/env-tabs'
 import { visibleEnvs } from '@/components/preview'
 import { CapabilityEmpty } from '@/components/capabilities'
 import { CommandEditor } from '@/components/command-editor'
-import { CodeBlock } from '@/components/code-block'
+import { CodeBlock, InlineCode } from '@/components/code-block'
 import { ConfirmDialog } from '@/components/confirm'
 import { TerminalLog } from '@/components/deploy'
 import { useUserName } from '@/components/deployment'
@@ -259,7 +260,7 @@ function TargetView({ job, compact }: { job: CronJob; compact?: boolean }) {
     <span className="flex min-w-0 flex-wrap items-center gap-1" title={JSON.stringify(tg.command)}>
       {args.map((a, i) => (
         <Chip key={i} mono className="max-w-[12rem] truncate">
-          <span className="truncate">{a || '""'}</span>
+          <InlineCode code={shellQuote(a)} language="bash" className="truncate" />
         </Chip>
       ))}
       {tg.command.length > max && <span className="font-mono text-xs text-description">…</span>}

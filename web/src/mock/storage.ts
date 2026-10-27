@@ -76,12 +76,20 @@ export function installStorageMock({ on, json, err, role, flag }: Hooks) {
   register('PATCH', '/buckets/:bucket', (v, m, b) => { const bucket = v.buckets.find((x) => x.id === m[3])!; Object.assign(bucket, b); return json(200, bucket) })
   register('GET', '/buckets/:bucket/objects', (_v, m, _b, url) => {
     const prefix = url.searchParams.get('prefix') || ''
-    const matching = (objects.get(m[3]!) || []).filter((o) => o.key.startsWith(prefix)).sort((a, b) => a.key.localeCompare(b.key))
+    const matching = (objects.get(m[3]!) || []).filter((o) => o.key.startsWith(prefix) && !(o.key === prefix && o.key.endsWith('/') && o.size === 0)).sort((a, b) => a.key.localeCompare(b.key))
     const folders = [...new Set(matching.filter((o) => o.key.slice(prefix.length).includes('/')).map((o) => prefix + o.key.slice(prefix.length).split('/')[0] + '/'))]
     const direct = matching.filter((o) => !o.key.slice(prefix.length).includes('/'))
     const start = Number(url.searchParams.get('cursor') || 0)
     const limit = Number(url.searchParams.get('limit') || 100)
     return json(200, { items: direct.slice(start, start + limit), prefixes: start ? [] : folders, next: start + limit < direct.length ? String(start + limit) : '' })
+  })
+  register('PUT', '/buckets/:bucket/objects/content', (_v, m, b) => {
+    const list = objects.get(m[3]!) || []
+    if (!b?.key) return err(422, 'invalid', 'Object key is required')
+    if (!b.overwrite && list.some((object) => object.key === b.key)) return err(409, 'conflict', 'Object already exists')
+    if (flag('upload', 'ok') === 'partial' && b.key.includes('fail')) return err(503, 'unavailable', 'Storage unavailable')
+    objects.set(m[3]!, [...list.filter((object) => object.key !== b.key), { key: b.key, size: b.size, content_type: b.type, last_modified: now() }])
+    return json(204)
   })
   register('POST', '/buckets/:bucket/presign', (_v, m, b) => json(200, { url: `https://storage.mock/${encodeURIComponent(m[3]!)}/${encodeURIComponent(b.key)}`, method: b.method, headers: b.content_type ? { 'Content-Type': b.content_type } : {}, expires_at: new Date(Date.now() + 300_000).toISOString() }))
   register('POST', '/buckets/:bucket/objects/delete', (_v, m, b) => { objects.set(m[3]!, (objects.get(m[3]!) || []).filter((o) => !b.keys.includes(o.key))); return json(204) })
@@ -136,12 +144,4 @@ export function installStorageMock({ on, json, err, role, flag }: Hooks) {
   })
   register('POST', '/replicas/:replica/sync', (v, m) => { const r = v.replicas.find((x) => x.id === m[3]); if (!r) return err(404, 'not_found', 'Sync target not found'); Object.assign(r, { status: 'ready', last_success_at: now(), objects_copied: 2, bytes_copied: 2048 }); return json(202) })
   register('DELETE', '/replicas/:replica', (v, m) => { v.replicas = v.replicas.filter((x) => x.id !== m[3]); return json(204) })
-}
-
-/** Called only by the mock transport; no signed request leaves the browser. */
-export async function mockStorageUpload(url: string, file: File): Promise<void> {
-  const [, bucket, key] = new URL(url).pathname.split('/').map(decodeURIComponent)
-  if (!bucket || !key) throw new Error('Invalid mock upload')
-  const item = { key, size: file.size, content_type: file.type, last_modified: now() }
-  objects.set(bucket, [...(objects.get(bucket) || []).filter((o) => o.key !== key), item])
 }

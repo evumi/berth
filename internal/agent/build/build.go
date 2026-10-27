@@ -33,6 +33,7 @@ import (
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/gitsrc"
+	"github.com/evumi/berth/internal/workerbundle"
 )
 
 // Config configures a Builder. The zero value is usable.
@@ -271,8 +272,8 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		}
 	}
 
-	// Validate before logging: rejected URLs may contain credentials or query tokens.
-	if _, err := gitsrc.ValidateURL(req.GetRepoUrl(), b.cfg.AllowLocalGit); err != nil {
+	worker, err := validateBuildSource(req, b.cfg.AllowLocalGit)
+	if err != nil {
 		return nil, err
 	}
 	releaseSlot, err := b.acquireBuildSlot(ctx, out)
@@ -280,36 +281,11 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		return nil, err
 	}
 	defer releaseSlot()
-	var dial *netguard.Policy
-	if b.cfg.DialDeny != nil {
-		dial = &netguard.Policy{AllowPrivate: b.cfg.AllowPrivateGit, Deny: b.cfg.DialDeny}
-	}
-	var co *gitsrc.Checkout
-	err = runStageEvery(ctx, out, fmt.Sprintf("cloning %s (ref %q)", req.GetRepoUrl(), req.GetRef()), 30*time.Second, func() error {
-		progress := newGitProgress(out)
-		defer progress.Flush()
-		var err error
-		co, err = gitsrc.Clone(ctx, gitsrc.Options{
-			Dial:         dial,
-			URL:          req.GetRepoUrl(),
-			Ref:          req.GetRef(),
-			Token:        req.GetGitToken(),
-			Subdir:       req.GetSubdir(),
-			AllowLocal:   b.cfg.AllowLocalGit,
-			AllowPrivate: b.cfg.AllowPrivateGit,
-			MaxBytes:     b.cfg.MaxRepoBytes,
-			Timeout:      b.cfg.CloneTimeout,
-			StallTimeout: b.cfg.CloneStallTimeout,
-			TempDir:      b.cfg.TempDir,
-			Progress:     progress,
-			Logf:         func(format string, args ...any) { out.Line("git: " + fmt.Sprintf(format, args...)) },
-		})
-		return err
-	})
+	co, cleanup, err := b.prepareSource(ctx, req, worker, out)
 	if err != nil {
 		return nil, err
 	}
-	defer co.Close()
+	defer cleanup()
 	out.Line(fmt.Sprintf("==> commit %s %s", co.CommitSHA, co.CommitMessage))
 
 	pf, err := readPlatformFiles(co.Root, co.Dir)
@@ -326,6 +302,9 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	sel, err := selectBuilder(co.Root, co.Dir, req.GetDockerfilePath())
 	if err != nil {
 		return nil, err
+	}
+	if worker {
+		sel.Kind = KindWorker
 	}
 	out.Line("==> builder: " + sel.Kind)
 
@@ -348,7 +327,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	}
 
 	switch sel.Kind {
-	case KindDockerfile:
+	case KindDockerfile, KindWorker:
 		dfFS, err := fsutil.NewFS(sel.DockerfileDir)
 		if err != nil {
 			return nil, fmt.Errorf("build: dockerfile dir: %w", err)
@@ -432,6 +411,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		loadErr <- nil
 	}
 
+	var workerLock string
 	err = runStage(ctx, out, "building and exporting "+req.GetImage(), func() error {
 		status := make(chan *bkclient.SolveStatus)
 		display, err := progressui.NewDisplay(out, progressui.PlainMode)
@@ -453,6 +433,20 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 				}
 				if err := labelImageConfig(res, stamp); err != nil {
 					return nil, err
+				}
+				if worker {
+					ref, err := res.SingleRef()
+					if err != nil {
+						return nil, fmt.Errorf("worker: build result: %w", err)
+					}
+					lock, err := ref.ReadFile(ctx, gateway.ReadRequest{Filename: "/app/bun.lock", Range: &gateway.FileRange{Length: workerbundle.MaxLockBytes + 1}})
+					if err != nil {
+						return nil, fmt.Errorf("worker: read generated lockfile: %w", err)
+					}
+					if len(lock) > workerbundle.MaxLockBytes {
+						return nil, errors.New("worker: generated lockfile exceeds 1 MiB")
+					}
+					workerLock = string(lock)
 				}
 				return res, nil
 			}, status)
@@ -489,6 +483,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		FoundBerthJson:  pf.haveBerth,
 		FoundVercelJson: pf.haveVercel,
 		FilesChecked:    true,
+		WorkerLockfile:  workerLock,
 	}, nil
 }
 

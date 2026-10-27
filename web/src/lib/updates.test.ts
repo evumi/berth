@@ -105,6 +105,12 @@ describe('release notes', () => {
   it('keeps HTML as literal text (React escapes it)', () => {
     expect(parseNotes('<script>alert(1)</script>')).toEqual([{ kind: 'para', text: '<script>alert(1)</script>' }])
   })
+  it('preserves explicit fenced languages without interpreting code as markup', () => {
+    expect(parseNotes('```ts\nconst x = "<script>"\n```\n```sql\nSELECT 1;\n```')).toEqual([
+      { kind: 'code', text: 'const x = "<script>"', language: 'ts' },
+      { kind: 'code', text: 'SELECT 1;', language: 'sql' },
+    ])
+  })
   it('empty notes have no blocks', () => {
     expect(parseNotes('')).toEqual([])
     expect(parseNotes('\n\n')).toEqual([])

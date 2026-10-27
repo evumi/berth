@@ -3,6 +3,7 @@ import { tanstackStart } from '@tanstack/react-start/plugin/vite'
 import viteReact from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { fileURLToPath, URL } from 'node:url'
+import { workerTypesPlugin } from './scripts/worker-types'
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url))
 
@@ -66,6 +67,7 @@ function diffsWithoutShiki(): Plugin {
 // The panel serves the built SPA itself, so the build only needs the static shell + assets
 // (dist/client). Nothing from dist/server is used at runtime.
 export default defineConfig({
+  worker: { format: 'es', plugins: () => [workerTypesPlugin()] },
   resolve: {
     alias: [
       { find: '@', replacement: here('./src') },
@@ -96,6 +98,7 @@ export default defineConfig({
   },
   plugins: [
     routeLazyRecovery(),
+    workerTypesPlugin(),
     diffsStyleNonce(),
     diffsWithoutShiki(),
     tanstackStart({

@@ -48,7 +48,7 @@ func (d *dispatcher) invokeHTTP(ctx context.Context, req *agentpb.InvokeHTTP) *a
 	}
 	cid := ""
 	for _, c := range containers {
-		if c.GetBackendAddr() != "" && c.GetBackendAddr() == req.GetBackendAddr() && c.GetState() == "running" {
+		if invokeTargetMatches(c, req) {
 			cid = c.GetContainerId()
 			break
 		}
@@ -59,14 +59,39 @@ func (d *dispatcher) invokeHTTP(ctx context.Context, req *agentpb.InvokeHTTP) *a
 	if cs, okCS := d.rt.(health.ContainerSecrets); okCS {
 		if v, err := cs.ContainerSecrets(ctx, cid); err == nil {
 			red = redact.New(append(vals, v...))
+		} else if req.GetExpectedContainerId() != "" {
+			return &agentpb.CommandResult{Error: "cannot load worker response redaction context"}
 		}
 	}
-	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_InvokeHttp{InvokeHttp: doInvoke(ctx, req, red)}}
+	var verify func(context.Context) error
+	if req.GetExpectedContainerId() != "" {
+		verify = func(ctx context.Context) error {
+			current, err := d.rt.ListManaged(ctx)
+			if err != nil {
+				return errNotInstance
+			}
+			for _, c := range current {
+				if invokeTargetMatches(c, req) {
+					return nil
+				}
+			}
+			return errNotInstance
+		}
+	}
+	result := doInvoke(ctx, req, red, verify)
+	result.ContainerId = cid
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_InvokeHttp{InvokeHttp: result}}
+}
+
+func invokeTargetMatches(c *agentpb.RunningContainer, req *agentpb.InvokeHTTP) bool {
+	return c.GetBackendAddr() != "" && c.GetBackendAddr() == req.GetBackendAddr() && c.GetState() == "running" && (req.GetExpectedContainerId() == "" || c.GetContainerId() == req.GetExpectedContainerId())
 }
 
 func validateInvoke(req *agentpb.InvokeHTTP) error {
-	if req.GetMethod() != http.MethodGet && req.GetMethod() != http.MethodPost {
-		return fmt.Errorf("method %q is not allowed (GET or POST)", req.GetMethod())
+	switch req.GetMethod() {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions:
+	default:
+		return errors.New("method must be GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS")
 	}
 	p := req.GetPath()
 	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") || len(p) > 8192 {
@@ -97,18 +122,35 @@ func validateInvoke(req *agentpb.InvokeHTTP) error {
 	return nil
 }
 
-func doInvoke(ctx context.Context, req *agentpb.InvokeHTTP, red *redact.Redactor) *agentpb.InvokeHTTPResult {
+func doInvoke(ctx context.Context, req *agentpb.InvokeHTTP, red *redact.Redactor, verify func(context.Context) error) *agentpb.InvokeHTTPResult {
 	timeout := time.Duration(req.GetTimeoutMs()) * time.Millisecond
 	if timeout <= 0 {
 		timeout = invokeDefaultTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		// Re-check after TCP establishment and before net/http writes any request bytes:
+		// a released host port may have been assigned to another tenant since the first lookup.
+		if verify != nil {
+			if err := verify(ctx); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+		}
+		return conn, nil
+	}
 	cl := &http.Client{
 		Transport: &http.Transport{
-			Proxy:             nil, // never through HTTP(S)_PROXY: the target is a local backend
-			DialContext:       (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-			DisableKeepAlives: true,
+			Proxy:                  nil, // never through HTTP(S)_PROXY: the target is a local backend
+			DialContext:            dial,
+			DisableKeepAlives:      true,
+			MaxResponseHeaderBytes: 64 << 10,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -146,6 +188,24 @@ func doInvoke(ctx context.Context, req *agentpb.InvokeHTTP, red *redact.Redactor
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, invokeDrain))
 	res.DurationMs = time.Since(start).Milliseconds()
 	res.Status = int32(resp.StatusCode)
+	res.Headers = map[string]string{}
+	headerBytes := 0
+	for name, values := range resp.Header {
+		if len(res.Headers) >= 64 || headerBytes >= 16<<10 {
+			break
+		}
+		if secretHeader(name) || strings.EqualFold(name, "Set-Cookie") {
+			res.Headers[name] = "***"
+			headerBytes += len(name) + 3
+			continue
+		}
+		value := red.String(strings.Join(values, ", "))
+		if len(value) > invokeSnippet {
+			value = value[:invokeSnippet]
+		}
+		res.Headers[name] = value
+		headerBytes += len(name) + len(value)
+	}
 	snip = red.Redact(snip)
 	if len(snip) > invokeSnippet {
 		snip = snip[:invokeSnippet]

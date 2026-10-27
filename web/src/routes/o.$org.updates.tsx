@@ -27,6 +27,7 @@ import { toastError, useMe } from '@/components/shell'
 import { ErrorState, PageHeader } from '@/components/common'
 import { useUpdatedPanelReload } from '@/components/app-recovery'
 import { CodeBlock } from '@/components/code-block'
+import { fencedLanguage } from '@/lib/highlight/types'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
@@ -255,9 +256,7 @@ function ReleaseNotes({ text }: { text: string }) {
             <span className="min-w-0">{b.text}</span>
           </div>
         ) : b.kind === 'code' ? (
-          <pre key={i} className="my-2 overflow-x-auto rounded-md bg-surface px-3 py-2 font-mono text-xs text-body scrollbar-thin">
-            {b.text}
-          </pre>
+          <CodeBlock key={i} code={b.text} language={fencedLanguage(b.language)} copy={false} className="my-2" preClassName="text-xs" />
         ) : (
           <p key={i} className="my-1.5 whitespace-pre-line font-desc text-sm text-body [overflow-wrap:anywhere]">
             {b.text}

@@ -5,6 +5,7 @@ import { MultiFileDiff } from '@pierre/diffs/react'
 import { preloadHighlighter, registerCustomTheme } from '@pierre/diffs'
 import { BERTH_THEME_NAME, berthTheme } from '@/lib/highlight/theme'
 import { useResolvedTheme } from '@/lib/theme'
+import type { EngineLang } from '@/lib/highlight/types'
 
 registerCustomTheme(BERTH_THEME_NAME, () => Promise.resolve(berthTheme), 'zed')
 
@@ -13,7 +14,7 @@ registerCustomTheme(BERTH_THEME_NAME, () => Promise.resolve(berthTheme), 'zed')
  * that mounts while the shared highlighter is still loading stays empty.
  */
 export function prepare(): Promise<void> {
-  return preloadHighlighter({ themes: [BERTH_THEME_NAME], langs: ['json', 'yaml', 'bash', 'text'], preferredHighlighter: 'highlights' })
+  return preloadHighlighter({ themes: [BERTH_THEME_NAME], langs: ['json', 'yaml', 'bash', 'typescript', 'javascript', 'text'], preferredHighlighter: 'highlights' })
 }
 
 // Custom properties inherit into the diff's shadow root: fonts and colours from our tokens.
@@ -56,7 +57,7 @@ export default function CodeDiffImpl({
 }: {
   before: string
   after: string
-  language: 'json' | 'yaml' | 'bash' | 'text'
+  language: EngineLang | 'text'
   layout: 'split' | 'unified'
   wrap: boolean
 }) {

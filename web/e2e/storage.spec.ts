@@ -1,4 +1,7 @@
 import { test, expect, type Page } from '@playwright/test'
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { zh } from '../src/i18n/zh'
 import { en } from '../src/i18n/en'
 
@@ -53,7 +56,7 @@ test('storage is opt-in, attaches only with explicit credentials, and disable ke
 })
 
 test('files preserve keys, paginate by prefix, upload, preview and delete with confirmation', async ({ page }) => {
-  await page.route('https://storage.mock/**', (route) => route.fulfill({ contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/1sAAAAASUVORK5CYII=', 'base64') }))
+  await page.route('**/objects/content?**', (route) => route.fulfill({ contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/1sAAAAASUVORK5CYII=', 'base64') }))
   await page.goto(PAGE)
   await page.getByRole('button', { name: 'reports/', exact: true }).click()
   await expect(page.getByText('reports/report-100.txt', { exact: true })).toBeVisible()
@@ -67,9 +70,9 @@ test('files preserve keys, paginate by prefix, upload, preview and delete with c
   await page.getByLabel(S.file, { exact: true }).setInputFiles({ name: 'a + #?.txt', mimeType: 'text/plain', buffer: Buffer.from('test') })
   await page.getByRole('dialog').getByRole('button', { name: S.upload }).click()
   await expect(page.getByText('a + #?.txt', { exact: true })).toBeVisible()
-  const signed = await lastRequest(page, 'POST', /\/presign$/)
-  expect(signed.body.key).toBe('a + #?.txt')
-  expect(signed.body.method).toBe('PUT')
+  const uploaded = await lastRequest(page, 'PUT', /\/objects\/content$/)
+  expect(uploaded.body).toEqual({ key: 'a + #?.txt', size: 4, type: 'text/plain', overwrite: false })
+  expect((await requests(page)).filter((r) => r.path.endsWith('/presign'))).toHaveLength(0)
   await page.getByRole('button', { name: `${zh.common.delete} a + #?.txt`, exact: true }).click()
   await page.getByRole('dialog').getByRole('button', { name: zh.common.delete }).click()
   expect((await lastRequest(page, 'POST', /\/objects\/delete$/)).body).toEqual({ keys: ['a + #?.txt'] })
@@ -107,6 +110,8 @@ test('application binding uses scoped permissions and standard S3 examples', asy
   expect((await lastRequest(page, 'POST', /\/bindings$/)).body).toMatchObject({ service_id: 'svc_api', permission: 'write', bucket: 'bucket_env_shop_prod' })
   await expect(page.getByTestId('storage-connections')).toContainText(S.redeploy)
   await expect(page.getByTestId('storage-snippet')).toContainText('forcePathStyle: true')
+  await expect(page.locator('[data-code-block="bash"]').filter({ has: page.getByTestId('storage-install') })).toHaveCount(1)
+  await expect(page.getByTestId('storage-install').locator('span[style]')).not.toHaveCount(0)
   for (const name of ['Bun', 'Python', 'Go', 'Browser']) {
     await page.getByRole('radio', { name, exact: true }).click()
     await expect(page.getByTestId('storage-snippet')).toContainText('BERTH_S3_ENDPOINT')
@@ -255,3 +260,70 @@ for (const lang of ['zh', 'en'] as const) for (const theme of ['light', 'dark'] 
     await expect(page.getByRole('button', { name: copy.addReplica })).toBeFocused()
   })
 }
+
+
+test('creates an empty folder and uploads a directory with its relative paths under strict CSP', async ({ page }, testInfo) => {
+  const root = await mkdtemp(join(tmpdir(), 'berth-storage-folder-'))
+  const directory = join(root, '素材')
+  const violations: string[] = []
+  page.on('console', (message) => { if (message.type() === 'error' && message.text().includes('Content Security Policy')) violations.push(message.text()) })
+  await page.route('**/o/org_harbor/projects/prj_shop/storage', async (route) => {
+    const response = await route.fetch()
+    await route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': "connect-src 'self'; img-src 'self' data:" } })
+  })
+  try {
+    await mkdir(join(directory, '子目录'), { recursive: true })
+    await writeFile(join(directory, '中文 + #?.svg'), '<svg />')
+    await writeFile(join(directory, '子目录', 'notes.txt'), 'nested')
+    await page.goto(PAGE)
+    await page.getByRole('button', { name: S.createFolder, exact: true }).click()
+    await page.getByLabel(S.folderName).fill('资料 + #')
+    await page.getByRole('dialog').getByRole('button', { name: zh.common.create, exact: true }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    expect((await lastRequest(page, 'PUT', /\/objects\/content$/)).body).toMatchObject({ key: '资料 + #/', size: 0 })
+    await expect(page.getByText(S.empty, { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: S.uploadFolder, exact: true }).click()
+    await page.getByLabel(S.file, { exact: true }).setInputFiles(directory)
+    await expect(page.getByRole('dialog')).toContainText('资料 + #/素材/子目录/notes.txt')
+    await page.screenshot({ path: testInfo.outputPath('folder-upload-desktop.png'), animations: 'disabled' })
+    await page.setViewportSize({ width: 390, height: 844 })
+    await fit(page)
+    await page.screenshot({ path: testInfo.outputPath('folder-upload-mobile.png'), animations: 'disabled' })
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await page.getByRole('dialog').getByRole('button', { name: S.upload, exact: true }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    const uploads = (await requests(page)).filter((r) => r.method === 'PUT' && r.path.endsWith('/objects/content'))
+    expect(uploads.map((r) => r.body.key).sort()).toEqual(['资料 + #/', '资料 + #/素材/中文 + #?.svg', '资料 + #/素材/子目录/notes.txt'].sort())
+    await page.getByRole('button', { name: '资料 + #/素材/', exact: true }).click()
+    await expect(page.getByText('资料 + #/素材/中文 + #?.svg', { exact: true })).toBeVisible()
+    await fit(page)
+    expect(violations).toEqual([])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('batch retry skips successful objects and overwrite requires explicit choice', async ({ page }) => {
+  await page.goto(`${PAGE}?upload=partial`)
+  await page.getByRole('button', { name: S.upload, exact: true }).click()
+  await page.getByLabel(S.file, { exact: true }).setInputFiles([
+    { name: 'ok.txt', mimeType: 'text/plain', buffer: Buffer.from('ok') },
+    { name: 'fail.txt', mimeType: 'text/plain', buffer: Buffer.from('fail') },
+  ])
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: S.upload, exact: true }).click()
+  await expect(dialog).toContainText(S.uploadProgress(1, 2))
+  await dialog.getByRole('button', { name: S.retryFailed, exact: true }).click()
+  await expect(dialog.getByRole('button', { name: S.retryFailed, exact: true })).toBeEnabled()
+  let uploads = (await requests(page)).filter((r) => r.method === 'PUT' && r.path.endsWith('/objects/content'))
+  expect(uploads.filter((r) => r.body.key === 'ok.txt')).toHaveLength(1)
+  expect(uploads.filter((r) => r.body.key === 'fail.txt')).toHaveLength(2)
+  await dialog.getByRole('button', { name: zh.common.cancel, exact: true }).click()
+  await page.getByRole('button', { name: S.upload, exact: true }).click()
+  await page.getByLabel(S.file, { exact: true }).setInputFiles({ name: 'hello.txt', mimeType: 'text/plain', buffer: Buffer.from('replace') })
+  await dialog.getByRole('button', { name: S.upload, exact: true }).click()
+  await expect(dialog.getByRole('button', { name: S.retryFailed, exact: true })).toBeEnabled()
+  await dialog.getByLabel(S.overwrite, { exact: true }).check()
+  await dialog.getByRole('button', { name: S.retryFailed, exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  uploads = (await requests(page)).filter((r) => r.method === 'PUT' && r.path.endsWith('/objects/content') && r.body.key === 'hello.txt')
+  expect(uploads.map((r) => r.body.overwrite)).toEqual([false, true])
+})

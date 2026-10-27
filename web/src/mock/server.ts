@@ -1,3 +1,4 @@
+import { installWorkerMock } from './worker'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
@@ -768,6 +769,7 @@ on('DELETE', '/orgs/:org/projects/:project/api-tokens/:id', (m) => {
 })
 
 installStorageMock({ on, json, err, role: () => roleOverride, flag })
+installWorkerMock({ on, json, err, role: () => roleOverride, flag })
 
 // ---------- capabilities (cron, KV, queues, alarms) and KV ----------
 // ?valkey=provisioning → prj_shop's instance stays "provisioning"; ?valkey=failed → it failed.
@@ -2476,7 +2478,7 @@ export async function mockFetch(input: string, init: RequestInit): Promise<Respo
     if (m !== method) continue
     const match = path.match(re)
     if (match) {
-      const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
+      const body = init.body instanceof Blob ? { size: init.body.size, type: init.body.type, key: url.searchParams.get('key'), overwrite: url.searchParams.get('overwrite') === 'true' } : typeof init.body === 'string' ? JSON.parse(init.body) : undefined
       if (method !== 'GET') counters.requests.push({ method, path, body })
       else counters.gets.push(path + url.search)
       return h(match, body, url)

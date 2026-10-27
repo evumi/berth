@@ -200,6 +200,8 @@ function withQuery(path: string, q?: Query): string {
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
+  /** Binary upload; retains the same session, CSRF and error handling as JSON requests. */
+  rawBody?: Blob
   query?: Query
   /** Expect text/plain instead of JSON. */
   text?: boolean
@@ -210,6 +212,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   const method = opts.method ?? 'GET'
   const headers: Record<string, string> = { Accept: opts.text ? 'text/plain' : 'application/json' }
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
+  if (opts.rawBody !== undefined) headers['Content-Type'] = opts.rawBody.type || 'application/octet-stream'
   if (method !== 'GET') {
     const csrf = readCookie(CSRF_COOKIE)
     if (csrf) headers[CSRF_HEADER] = csrf
@@ -221,7 +224,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
       method,
       headers,
       credentials: 'same-origin',
-      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      body: opts.rawBody ?? (opts.body === undefined ? undefined : JSON.stringify(opts.body)),
       signal: opts.signal,
     })
   } catch (e) {

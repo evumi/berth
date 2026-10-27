@@ -366,6 +366,11 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 			if err != nil {
 				return n, err
 			}
+			// Workers are published explicitly. A Git preview may only restore a
+			// Worker already published in this environment, never publish its draft.
+			if src == nil && svc.Source.Type == core.SourceWorker {
+				continue
+			}
 			if src != nil {
 				d.Trigger, d.RollbackOf, d.CommitSHA, d.CommitMessage = "wake", src.ID, src.CommitSHA, src.CommitMessage
 				msg = "Starting the preview again from the image of deployment " + src.ID

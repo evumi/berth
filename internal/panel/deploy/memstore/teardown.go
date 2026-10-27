@@ -39,6 +39,16 @@ func (o *orgStore) MarkProjectDeleting(ctx context.Context, id string) error {
 // cascadeServiceLocked drops everything that references the service (ON DELETE CASCADE in
 // sqlite), plus its service-specific variables and its instances' metrics.
 func (s *Store) cascadeServiceLocked(id string) {
+	for project, d := range s.workerDrafts {
+		if d.ServiceID == id {
+			delete(s.workerDrafts, project)
+		}
+	}
+	for key, d := range s.workerVersions {
+		if d.ServiceID == id {
+			delete(s.workerVersions, key)
+		}
+	}
 	inst := map[string]bool{}
 	for did, d := range s.deployments {
 		if d.ServiceID != id {

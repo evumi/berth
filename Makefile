@@ -10,6 +10,7 @@ proto:
 	  proto/agent/v1/agent.proto
 
 web:
+	cd sdk/js-berth && pnpm install --frozen-lockfile
 	cd web && pnpm install --frozen-lockfile && pnpm build
 	rm -rf internal/panel/webui/dist && mkdir -p internal/panel/webui/dist && cp -r web/dist/client/. internal/panel/webui/dist/ && touch internal/panel/webui/dist/.keep
 

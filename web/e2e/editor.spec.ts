@@ -247,6 +247,57 @@ test('compose import and command arguments use the code views', async ({ page })
 
   await page.goto(`${ORG}/services/svc_worker/settings`)
   await expect(page.getByTestId('argv-preview')).toContainText(`$ sh -c 'npm run migrate && npm start'`)
+  await expect(page.getByTestId('argv-preview').locator('span[style*="--hl-string"]')).toContainText('npm run migrate')
+})
+
+test('dotenv shares Highlights for exports, masked values and multiline strings', async ({ page }) => {
+  await page.goto(`${ORG}/services/svc_web/variables`)
+  await page.getByRole('radio', { name: zh.variables.modeRaw }).click()
+  const editor = page.getByTestId('variables-raw')
+  const doc = await editor.inputValue() + '# comment\nexport DISPLAY="first\nsecond"\n'
+  await editor.fill(doc)
+  const layer = page.locator('[data-code-language="dotenv"]')
+  await expect(layer.locator('span[style*="--hl-comment"]', { hasText: '# comment' })).toBeVisible()
+  await expect(layer.locator('span[style*="--hl-keyword"]', { hasText: 'export' })).toBeVisible()
+  await expect(layer.locator('span[style*="--hl-string"]', { hasText: 'second' })).toBeVisible()
+  await expect(editor).toHaveValue(doc)
+  await expect(layer).toContainText(`SESSION_SECRET=${MASK}Zk3P`)
+  await expect(page.getByTestId('variables-raw-markers')).toHaveCount(0)
+})
+
+test('release notes use explicit fenced languages and keep code inert', async ({ page }) => {
+  await page.goto(`${ORG}/updates?admin=1`)
+  const notes = page.getByTestId('release-notes')
+  await expect(notes.locator('[data-code-block="typescript"] span[style*="--hl-keyword"]', { hasText: 'const' })).toBeVisible()
+  await expect(notes.locator('[data-code-block="sql"] span[style*="--hl-keyword"]', { hasText: 'SELECT' })).toBeVisible()
+  await expect(notes.locator('[data-code-block="typescript"] code')).toHaveText('const example: string = "<script>literal</script>"')
+  const unknown = notes.locator('[data-code-block="text"]')
+  await expect(unknown).toHaveText('literal <b>code</b>')
+  await expect(unknown.locator('span[style]')).toHaveCount(0)
+  await expect(notes.locator('script, b')).toHaveCount(0)
+})
+
+test('the shared Wasm engine preserves text for every panel language', async ({ page }) => {
+  await page.goto(`${ORG}/projects/prj_shop/config`)
+  const results = await page.evaluate(async () => {
+    const path = '/src/lib/highlight/index.ts'
+    const engine = await (await import(/* @vite-ignore */ path)).loadEngine()
+    const samples = {
+      json: '{"enabled":true}', yaml: 'enabled: true', bash: 'export NAME="first\nsecond"\nMASK=••••ab12 # comment',
+      javascript: 'const enabled = true', typescript: 'const enabled: boolean = true', go: 'package main\nvar enabled = true',
+      python: 'enabled = True', sql: 'SELECT name FROM services;', toml: '[app]\nenabled = true',
+      html: '<div class="hello">Hello</div>', xml: '<message key="hello">Hello</message>', css: '.hello { color: red; }',
+      dockerfile: 'FROM node:22\nRUN npm install',
+    }
+    return Object.entries(samples).map(([lang, code]) => {
+      const tokens = engine.tokenize(lang, code)
+      return { lang, original: code, rendered: tokens.map((line: { text: string }[]) => line.map((t) => t.text).join('')).join('\n'), styled: tokens.flat().some((t: { color?: string }) => t.color?.includes('--hl-')) }
+    })
+  })
+  for (const result of results) {
+    expect(result.rendered, result.lang).toBe(result.original)
+    expect(result.styled, result.lang).toBe(true)
+  }
 })
 
 test.describe('phone', () => {

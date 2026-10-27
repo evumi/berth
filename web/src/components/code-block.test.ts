@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { CodeBlock, CodeLines } from './code-block'
+import { CodeBlock, CodeLines, InlineCode } from './code-block'
+import { fencedLanguage } from '@/lib/highlight/types'
 
 const code = `const a = "<b>"\nawait f(a)`
 
@@ -30,5 +31,17 @@ describe('CodeBlock', () => {
       }),
     )
     expect(html).toBe('<span style="color:var(--hl-key)">a</span>\n<span style="font-style:italic">b</span>')
+  })
+
+  it('renders inline JSON as inert text and falls back safely for unknown fenced languages', () => {
+    const html = renderToStaticMarkup(React.createElement(InlineCode, { code: '"<script>alert(1)</script>"', language: 'json' }))
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
+    expect(html).not.toContain('<script>')
+    expect(fencedLanguage('TS')).toBe('typescript')
+    expect(fencedLanguage('sql')).toBe('sql')
+    expect(fencedLanguage('dotenv')).toBe('bash')
+    expect(fencedLanguage()).toBe('text')
+    expect(fencedLanguage('unknown')).toBe('text')
+    expect(fencedLanguage('constructor')).toBe('text')
   })
 })

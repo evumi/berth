@@ -371,6 +371,10 @@ func (c *s3Client) List(ctx context.Context, b, prefix, cursor string, limit int
 		if x.Err != nil {
 			return nil, x.Err
 		}
+		// S3's empty-object directory marker is not a child of itself.
+		if !recursive && x.Key == prefix && strings.HasSuffix(x.Key, "/") && x.Size == 0 {
+			continue
+		}
 		if count == limit {
 			out.Next = base64.RawURLEncoding.EncodeToString([]byte(after))
 			return out, nil

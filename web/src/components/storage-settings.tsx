@@ -52,7 +52,7 @@ export function StorageConnections({ ctx, bucket, view, canWrite }: StorageBucke
     </CardBody></Card>
     <Card><CardHeader title={t.storage.snippets} description={t.storage.sdkHint} /><CardBody className="flex min-w-0 flex-col gap-3">
       <CodeBlock code={examples.code} language={examples.lang} testId="storage-snippet" tabs={<Segmented<StorageSnippet> size="sm" value={snippet} onChange={setSnippet} options={STORAGE_SNIPPETS.map((s) => ({ value: s.id, label: s.id === 'browser' ? 'Browser' : s.label }))} className="border-transparent bg-transparent" />} />
-      {examples.install && <CodeBlock code={examples.install} language="text" tone="terminal" wrap />}
+      {examples.install && <CodeBlock code={examples.install} language="bash" tone="terminal" wrap testId="storage-install" />}
       {snippet === 'browser' && <Callout>{t.storage.browserHint}</Callout>}
     </CardBody></Card>
     <ConfirmDialog open={!!removing} onOpenChange={(v) => !v && setRemoving('')} title={t.storage.unbindTitle} body={t.storage.unbindHint} confirmLabel={t.storage.unbind} loading={unbind.isPending} onConfirm={() => unbind.mutate()} />

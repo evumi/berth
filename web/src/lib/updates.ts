@@ -63,7 +63,7 @@ export type NoteBlock =
   | { kind: 'heading'; text: string }
   | { kind: 'item'; text: string }
   | { kind: 'para'; text: string }
-  | { kind: 'code'; text: string }
+  | { kind: 'code'; text: string; language?: string }
 
 /**
  * A tiny, safe reading of release notes: headings, bullet items, fenced code and paragraphs
@@ -85,7 +85,8 @@ export function parseNotes(src: string): NoteBlock[] {
       flush()
       const code: string[] = []
       for (i++; i < lines.length && !lines[i]!.trim().startsWith('```'); i++) code.push(lines[i]!)
-      out.push({ kind: 'code', text: code.join('\n') })
+      const language = line.slice(3).trim().split(/\s/)[0]
+      out.push({ kind: 'code', text: code.join('\n'), ...(language ? { language } : {}) })
       continue
     }
     if (!line) {

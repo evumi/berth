@@ -49,8 +49,15 @@ func TestCrossTenant(t *testing.T) {
 	}
 
 	cases := map[string]func(t *testing.T){
-		"ProjectHTTPS":    func(t *testing.T) { _, err := sb.ProjectHTTPS(ctx, a.project.ID); notFound(t, err) },
-		"PutProjectHTTPS": func(t *testing.T) { notFound(t, sb.PutProjectHTTPS(ctx, &store.HTTPSConfig{ProjectID: a.project.ID})) },
+		"WorkerDocument": func(t *testing.T) { _, err := sb.WorkerDocument(ctx, a.project.ID); notFound(t, err) },
+		"WorkerRevision": func(t *testing.T) { _, err := sb.WorkerRevision(ctx, a.project.ID, "r1"); notFound(t, err) },
+		"WorkerVersions": func(t *testing.T) { _, err := sb.WorkerVersions(ctx, a.project.ID, 10); notFound(t, err) },
+		"PutWorkerDocument": func(t *testing.T) {
+			notFound(t, sb.PutWorkerDocument(ctx, &store.WorkerDocument{ProjectID: a.project.ID, ServiceID: a.service.ID, Revision: "r1"}, ""))
+		},
+		"SetWorkerLockfile": func(t *testing.T) { notFound(t, sb.SetWorkerLockfile(ctx, a.project.ID, "r1", "lock")) },
+		"ProjectHTTPS":      func(t *testing.T) { _, err := sb.ProjectHTTPS(ctx, a.project.ID); notFound(t, err) },
+		"PutProjectHTTPS":   func(t *testing.T) { notFound(t, sb.PutProjectHTTPS(ctx, &store.HTTPSConfig{ProjectID: a.project.ID})) },
 		"OrgID": func(t *testing.T) {
 			if sb.OrgID() != b.org.ID {
 				t.Fatal("wrong org id")

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-vi.mock('./api', () => ({ request: vi.fn(async () => ({ items: null, prefixes: null })) }))
+vi.mock('./api', () => ({ API_BASE: '/api/v1', request: vi.fn(async () => ({ items: null, prefixes: null })) }))
 import { request } from './api'
 import { canPreviewObject, httpUrl, objectUrl, parentPrefix, parseCors, storageApi, storageKey } from './storage'
 
@@ -15,6 +15,17 @@ describe('storage tenant and key handling', () => {
     expect(request).toHaveBeenLastCalledWith(expect.any(String), { method: 'POST', query: { environment: ctx.environment }, body: { key, method: 'GET' } })
     await storageApi.deleteObjects(ctx, 'bucket/id', [key])
     expect(request).toHaveBeenLastCalledWith(expect.any(String), { method: 'POST', query: { environment: ctx.environment }, body: { keys: [key] } })
+  })
+  it('uploads raw bytes and creates only same-origin authenticated content URLs', async () => {
+    const key = '目录/中文 + #?%.svg'
+    const file = new Blob(['<svg />'], { type: 'image/svg+xml' })
+    await storageApi.upload(ctx, 'bucket/id', key, file)
+    expect(request).toHaveBeenLastCalledWith(expect.stringContaining('/objects/content'), { method: 'PUT', rawBody: file, query: { environment: ctx.environment, key, overwrite: false } })
+    const url = new URL(storageApi.contentUrl(ctx, 'bucket/id', key, true), 'https://panel.example.test')
+    expect(url.origin).toBe('https://panel.example.test')
+    expect(url.searchParams.get('key')).toBe(key)
+    expect(url.searchParams.get('environment')).toBe(ctx.environment)
+    expect(url.searchParams.get('preview')).toBe('true')
   })
   it('normalizes empty list responses without changing a continuation token', async () => {
     vi.mocked(request).mockResolvedValueOnce({ items: null, prefixes: null, next: 'a+/=' })

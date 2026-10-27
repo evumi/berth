@@ -1,6 +1,6 @@
 # @evumi/berth
 
-Berth 项目 Queues（队列）和 Alarms（定时器）的客户端，用法照 Cloudflare Queues 和 Durable Object alarms。也负责处理平台推给应用的请求（队列批次、定时器、Cron HTTP 目标），并校验签名。零运行时依赖，支持 Node ≥ 18、Bun、Deno 和 edge 运行时。
+Berth 项目 Queues（队列）和 Alarms（定时器）的客户端，用法照 Cloudflare Queues 和 Durable Object alarms。也负责处理平台推给应用的请求（队列批次、定时器、Cron HTTP 目标），并校验签名。主入口零运行时依赖，支持 Node ≥ 18、Bun、Deno 和 edge 运行时。文档数据库是独立子路径，驱动按需安装。
 
 项目开了 `queues` 或 `alarms` 能力后，Berth 会给容器注入 `BERTH_CONFIG_URL`、`BERTH_CONFIG_TOKEN` 和 `BERTH_SIGNING_SECRET`。环境是请求来源的那个环境：预览环境只会用到自己的队列和定时器。
 
@@ -134,10 +134,73 @@ await trialEnd.deleteAlarm();             // 没有也不报错
 
 请求失败抛 `BerthError`，带 `status`、`code`、`message`（429 时还有 `retryAfterMs`）。`code` 取服务器返回的值：`unauthorized`、`capability_disabled`、`not_found`、`bad_request`、`conflict`、`too_large`、`rate_limited`、`quota_exceeded`、`unavailable`、`queue_full`。客户端自己的 `code`：`timeout`、`network`、`invalid_response`、`missing_env`。错误信息里不含令牌。
 
+
+## 文档数据库（SQLite / libSQL）
+
+`@evumi/berth/documents` 提供一个刻意收小的 Mongo 风格接口，不用定义业务表或 schema。底层是一张 JSON 文档表；不是 MongoDB 协议、Mongoose 或完整 MongoDB 兼容层。
+
+Bun 本地持久化（Worker 默认路径是 `/data/worker.sqlite`）：
+
+```ts
+import { openBunDocumentStore } from '@evumi/berth/documents/bun';
+
+const db = await openBunDocumentStore(Bun.env.BERTH_SQLITE_PATH ?? '/data/worker.sqlite');
+const notes = db.collection<{ title: string; views: number; author?: { name: string } }>('notes');
+const { insertedId } = await notes.insertOne({ title: 'hello', views: 0 });
+await notes.updateOne({ _id: insertedId }, { $inc: { views: 1 } });
+const page = await notes.find({ views: { $gte: 1 } }).sort({ views: -1 }).limit(20).skip(0).toArray();
+await notes.createIndex({ views: -1 });
+await db.close(); // 通常在应用关闭时调用
+```
+
+远程 libSQL 复用 Berth 已有的绑定变量：
+
+```sh
+pnpm add @libsql/client
+```
+
+```ts
+import { openLibSQLDocumentStore } from '@evumi/berth/documents/libsql';
+const db = await openLibSQLDocumentStore({
+  url: Bun.env.LIBSQL_URL!,
+  authToken: Bun.env.LIBSQL_AUTH_TOKEN,
+});
+```
+
+也能注入已有的官方 libSQL 客户端或自定义 adapter：
+
+```ts
+import { createClient } from '@libsql/client';
+import { createDocumentStore } from '@evumi/berth/documents';
+const client = createClient({ url: 'file:./app.sqlite' });
+const db = createDocumentStore(client);
+await db.ready(); // 幂等初始化；各 CRUD 也会等待初始化
+// 低层工厂不接管 client 的生命周期或改变它的 PRAGMA。
+```
+
+Bun 和本地 `file:` 便利工厂使用 WAL、`synchronous=FULL`、`busy_timeout=5000`。远程工厂服从服务器的持久化设置；它不承诺复制、节点或磁盘丢失后的数据安全。`busy_timeout` 是 SQLite 锁等待，不会重放已发送的写操作。所有工厂均无透明重试；数据库错误可能表示写入已执行但响应丢失，不能据此直接重发 `$inc`。
+
+API 和边界：
+
+- `insertOne(document)` 返回 `{ insertedId }`；可传 1–256 字符的字符串 `_id`，否则生成 UUID。`findOne(filter?)` 返回文档或 `null`；`find(filter?)` 返回不可变 cursor。`updateOne(filter, update)` 返回 `{ matchedCount }`，不声称内容一定改变；`deleteOne(filter)` 返回 `{ deletedCount }`；`countDocuments(filter?)` 返回匹配总数。
+- 查询支持标量等值、`$eq/$ne/$gt/$gte/$lt/$lte/$in/$exists`、`$and/$or`。点路径仅遍历对象，例如 `author.name`；每段为 ASCII 字母或下划线开头，后接字母、数字、下划线。没有数组元素匹配、正则、任意 JS、聚合、join、upsert、unique index 或跨调用事务。
+- `null` 只匹配显式 JSON null；missing 独立，`$exists:false` 只匹配 missing。`$ne` 包括 missing。布尔与数值严格区分；范围查询只比较同类的 number 或 string。`$in:[]` 不匹配任何文档。JSON 数值是 JS number；高精度业务值用字符串保存。
+- 排序使用 SQLite JSON 提取值的排序：missing/null 同组，然后 number/boolean（false=0、true=1），然后 text、array/object 的 JSON 文本。字符串使用 SQLite BINARY 顺序；这个跨类型排序不是 MongoDB BSON 顺序。末尾追加 `_id ASC` 保证稳定结果；未指定排序时按 `_id ASC`。`findOne/updateOne/deleteOne` 选匹配中的最小 `_id`。
+- 默认读取 100 条，最大 1000；`limit(0)` 是空结果。skip 最大 1,000,000，较大 offset 和无索引过滤会扫描；计数不受读取条数上限影响。过滤最多 64 条件、10 层逻辑嵌套、每个 `$in` 最多 100 项。
+- `$set` 支持 JSON 值，`$unset` 的值为 `true` 或 `1`，`$inc` 支持有限数。missing 的自增从 0 开始；已有 null、布尔、字符串、对象、数组会让整次更新失败。父路径如果存在但不是对象，也失败；不允许重叠更新路径或修改 `_id`。每次更新是一条原子 SQL，最多 32 个字段，不会先读取到 JS 再写回。
+- 单文档最多 1 MiB（UTF-8 JSON），最多 32 层；仅接受普通 JSON。undefined、NaN/Infinity、Date、BigInt、循环、getter、稀疏数组和自定义原型均拒绝。数组可以存储但没有数组查询语义。
+- `createIndex({ field: 1|-1 })` 创建最多 4 字段的普通表达式索引，返回名称。物理索引以 collection 为首列，覆盖同库全部 collection；相同规格共享索引，新增索引会影响所有 collection 的写入成本。查询中的 collection 和值始终绑定参数；字段路径经过校验，表达式与索引完全一致。
+- collection 是命名空间，不是权限隔离。每个项目/环境应使用自己的数据库文件或凭据；持有同一数据库客户端的业务代码可以访问该库所有 collection。内部 `_berth_documents` 表不应手动改写。
+
+错误为 `DocumentError`，`code` 是 `invalid_input`、`database_error` 或 `invalid_data`。数据库错误不包含 SQL 参数或文档内容。`database_error` 不说明远端是否已提交；需要业务幂等设计才能安全重试。
+
+真实数据库测试和三条执行路径的复现基准见 [bench/README.md](bench/README.md)。
+
 ## 开发
 
 ```sh
 pnpm install
 pnpm typecheck
 pnpm test   # 先构建，再跑 vitest（含 sdk/testdata 的共享签名向量）
+pnpm test:bun # Bun持久化烟测 + 4个Bun写进程、2个读进程共享SQLite的并发检查
 ```

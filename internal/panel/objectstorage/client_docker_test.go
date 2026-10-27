@@ -3,9 +3,11 @@
 package objectstorage
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"os"
@@ -71,6 +73,66 @@ func TestVaultS3DockerContract(t *testing.T) {
 		return c.(*s3Client)
 	}
 	source, target := start(), start()
+	t.Run("panel streamed request bodies and directory markers", func(t *testing.T) {
+		must(t, source.CreateBucket(ctx, "panel-transfer"))
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer r.Body.Close()
+			err := source.Write(r.Context(), "panel-transfer", Object{Key: r.URL.Query().Get("key"), Size: r.ContentLength, ContentType: r.Header.Get("Content-Type")}, r.Body)
+			if err != nil {
+				http.Error(w, "upload failed", 502)
+				return
+			}
+			w.WriteHeader(204)
+		}))
+		defer server.Close()
+		for _, tc := range []struct {
+			key, kind string
+			data      []byte
+		}{
+			{"folder/中文 + #?%.svg", "image/svg+xml", []byte("<svg>bytes</svg>\x00\xff")},
+			{"empty/", "application/x-directory", nil},
+			{"large.bin", "application/octet-stream", bytes.Repeat([]byte{0, 1, 2, 255}, (17<<20)/4)},
+		} {
+			req, err := http.NewRequestWithContext(ctx, "PUT", server.URL+"?key="+url.QueryEscape(tc.key), bytes.NewReader(tc.data))
+			must(t, err)
+			req.Header.Set("Content-Type", tc.kind)
+			resp, err := http.DefaultClient.Do(req)
+			must(t, err)
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != 204 {
+				t.Fatalf("stream upload %q: %d", tc.key, resp.StatusCode)
+			}
+			body, err := source.Read(ctx, "panel-transfer", tc.key)
+			must(t, err)
+			got, err := io.ReadAll(body)
+			body.Close()
+			must(t, err)
+			if !bytes.Equal(got, tc.data) {
+				t.Fatalf("corrupt streamed body %q", tc.key)
+			}
+		}
+		page, err := source.List(ctx, "panel-transfer", "empty/", "", 100, false)
+		must(t, err)
+		if len(page.Items)+len(page.Prefixes) != 0 {
+			t.Fatalf("folder lists itself: %+v", page)
+		}
+		page, err = source.List(ctx, "panel-transfer", "", "", 100, false)
+		must(t, err)
+		if len(page.Prefixes) != 2 {
+			t.Fatalf("missing folders: %+v", page)
+		}
+		page, err = source.List(ctx, "panel-transfer", "empty/", "", 100, true)
+		must(t, err)
+		if len(page.Items) != 1 {
+			t.Fatalf("replication lost folder marker: %+v", page)
+		}
+		// A body shorter than its declared size must never be acknowledged as a completed write.
+		err = source.Write(ctx, "panel-transfer", Object{Key: "truncated", Size: 10}, io.LimitReader(strings.NewReader("short"), 5))
+		if err == nil {
+			t.Fatal("truncated body accepted")
+		}
+	})
 	must(t, source.CreateBucket(ctx, "uploads"))
 	must(t, source.CreateBucket(ctx, "other-environment"))
 	must(t, target.CreateBucket(ctx, "replica"))

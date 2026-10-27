@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 
@@ -22,6 +23,8 @@ type ObjectStorage interface {
 	PatchBucketSettings(context.Context, string, string, string, string, *bool, *[]objectstorage.CORSRule, string) (*objectstorage.Bucket, error)
 	ResolveBucket(context.Context, string, string, string, string) (*objectstorage.Bucket, error)
 	ListObjects(context.Context, string, string, string, string, string, string, int) (*objectstorage.ObjectPage, error)
+	Upload(context.Context, string, string, string, string, objectstorage.Object, io.Reader, bool) error
+	OpenObject(context.Context, string, string, string, string, string) (objectstorage.Object, io.ReadCloser, error)
 	Presign(context.Context, string, string, string, string, objectstorage.PresignInput) (*objectstorage.Presigned, error)
 	DeleteObjects(context.Context, string, string, string, string, []string) error
 	Bind(context.Context, string, string, string, objectstorage.BindingInput, string) (*objectstorage.Binding, error)
@@ -39,6 +42,8 @@ func (s *server) storageRoutes(r chi.Router) {
 	r.With(member).Post(base+"/buckets", s.createStorageBucket)
 	r.With(member).Patch(base+"/buckets/{bucket}", s.patchStorageBucket)
 	r.Get(base+"/buckets/{bucket}/objects", s.listStorageObjects)
+	r.With(member).Put(base+"/buckets/{bucket}/objects/content", s.uploadStorageObject)
+	r.With(member).Get(base+"/buckets/{bucket}/objects/content", s.downloadStorageObject)
 	// A signed URL grants data access outside the panel session; viewers cannot mint one.
 	r.With(member).Post(base+"/buckets/{bucket}/presign", s.presignStorageObject)
 	r.With(member).Post(base+"/buckets/{bucket}/objects/delete", s.deleteStorageObjects)

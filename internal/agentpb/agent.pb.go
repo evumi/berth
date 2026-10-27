@@ -1591,9 +1591,10 @@ type BuildResult struct {
 	FoundVercelJson bool `protobuf:"varint,8,opt,name=found_vercel_json,json=foundVercelJson,proto3" json:"found_vercel_json,omitempty"`
 	// files_checked: this agent looked for the files (so neither found means there are none).
 	// Older agents leave it false and the panel keeps the service's file jobs as they are.
-	FilesChecked  bool `protobuf:"varint,9,opt,name=files_checked,json=filesChecked,proto3" json:"files_checked,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	FilesChecked   bool   `protobuf:"varint,9,opt,name=files_checked,json=filesChecked,proto3" json:"files_checked,omitempty"`
+	WorkerLockfile string `protobuf:"bytes,10,opt,name=worker_lockfile,json=workerLockfile,proto3" json:"worker_lockfile,omitempty"` // generated bun.lock; persisted with the immutable worker revision
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *BuildResult) Reset() {
@@ -1687,6 +1688,13 @@ func (x *BuildResult) GetFilesChecked() bool {
 		return x.FilesChecked
 	}
 	return false
+}
+
+func (x *BuildResult) GetWorkerLockfile() string {
+	if x != nil {
+		return x.WorkerLockfile
+	}
+	return ""
 }
 
 type HealthResult struct {
@@ -2260,6 +2268,7 @@ type PanelMessage struct {
 	//	*PanelMessage_CancelJob
 	//	*PanelMessage_DatabaseBrowse
 	//	*PanelMessage_InspectJob
+	//	*PanelMessage_InvokeWorkerHttp
 	Cmd           isPanelMessage_Cmd `protobuf_oneof:"cmd"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2570,6 +2579,15 @@ func (x *PanelMessage) GetInspectJob() *InspectJob {
 	return nil
 }
 
+func (x *PanelMessage) GetInvokeWorkerHttp() *InvokeHTTP {
+	if x != nil {
+		if x, ok := x.Cmd.(*PanelMessage_InvokeWorkerHttp); ok {
+			return x.InvokeWorkerHttp
+		}
+	}
+	return nil
+}
+
 type isPanelMessage_Cmd interface {
 	isPanelMessage_Cmd()
 }
@@ -2697,6 +2715,11 @@ type PanelMessage_InspectJob struct {
 	InspectJob *InspectJob `protobuf:"bytes,38,opt,name=inspect_job,json=inspectJob,proto3,oneof"`
 }
 
+type PanelMessage_InvokeWorkerHttp struct {
+	// Separate command so old agents reject before sending an HTTP request.
+	InvokeWorkerHttp *InvokeHTTP `protobuf:"bytes,39,opt,name=invoke_worker_http,json=invokeWorkerHttp,proto3,oneof"`
+}
+
 func (*PanelMessage_Run) isPanelMessage_Cmd() {}
 
 func (*PanelMessage_Stop) isPanelMessage_Cmd() {}
@@ -2755,21 +2778,24 @@ func (*PanelMessage_DatabaseBrowse) isPanelMessage_Cmd() {}
 
 func (*PanelMessage_InspectJob) isPanelMessage_Cmd() {}
 
+func (*PanelMessage_InvokeWorkerHttp) isPanelMessage_Cmd() {}
+
 // InvokeHTTP sends one HTTP request to the backend address of a container this agent manages
 // (the published port of a running berth.instance container; anything else is refused, so the
 // panel cannot be used to reach other hosts) and answers InvokeHTTPResult. Redirects are not
 // followed. The agent redacts the header values it was given and the container's secrets from
 // error and body_snippet.
 type InvokeHTTP struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	BackendAddr   string                 `protobuf:"bytes,1,opt,name=backend_addr,json=backendAddr,proto3" json:"backend_addr,omitempty"` // host:port, exactly as RunContainerResult.backend_addr
-	Method        string                 `protobuf:"bytes,2,opt,name=method,proto3" json:"method,omitempty"`                              // GET | POST (others refused)
-	Path          string                 `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`                                  // absolute path with optional query, e.g. /api/cron?x=1
-	Headers       map[string]string      `protobuf:"bytes,4,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Body          []byte                 `protobuf:"bytes,5,opt,name=body,proto3" json:"body,omitempty"`                             // at most 1 MiB
-	TimeoutMs     int32                  `protobuf:"varint,6,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"` // 0: 30 s; at most 15 min
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	BackendAddr         string                 `protobuf:"bytes,1,opt,name=backend_addr,json=backendAddr,proto3" json:"backend_addr,omitempty"` // host:port, exactly as RunContainerResult.backend_addr
+	Method              string                 `protobuf:"bytes,2,opt,name=method,proto3" json:"method,omitempty"`                              // GET | POST | PUT | PATCH | DELETE | HEAD | OPTIONS
+	Path                string                 `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`                                  // absolute path with optional query, e.g. /api/cron?x=1
+	Headers             map[string]string      `protobuf:"bytes,4,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Body                []byte                 `protobuf:"bytes,5,opt,name=body,proto3" json:"body,omitempty"`                                                            // at most 1 MiB
+	TimeoutMs           int32                  `protobuf:"varint,6,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`                                // 0: 30 s; at most 15 min
+	ExpectedContainerId string                 `protobuf:"bytes,7,opt,name=expected_container_id,json=expectedContainerId,proto3" json:"expected_container_id,omitempty"` // required for invoke_worker_http; binds the selected instance
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *InvokeHTTP) Reset() {
@@ -2844,8 +2870,17 @@ func (x *InvokeHTTP) GetTimeoutMs() int32 {
 	return 0
 }
 
+func (x *InvokeHTTP) GetExpectedContainerId() string {
+	if x != nil {
+		return x.ExpectedContainerId
+	}
+	return ""
+}
+
 type InvokeHTTPResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Headers       map[string]string      `protobuf:"bytes,5,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // sanitized response headers for the Worker request tester
+	ContainerId   string                 `protobuf:"bytes,6,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
 	Status        int32                  `protobuf:"varint,1,opt,name=status,proto3" json:"status,omitempty"` // 0: no response (error says why)
 	DurationMs    int64                  `protobuf:"varint,2,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
 	Error         string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`                                // connection error or timeout, redacted
@@ -2882,6 +2917,20 @@ func (x *InvokeHTTPResult) ProtoReflect() protoreflect.Message {
 // Deprecated: Use InvokeHTTPResult.ProtoReflect.Descriptor instead.
 func (*InvokeHTTPResult) Descriptor() ([]byte, []int) {
 	return file_agent_v1_agent_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *InvokeHTTPResult) GetHeaders() map[string]string {
+	if x != nil {
+		return x.Headers
+	}
+	return nil
+}
+
+func (x *InvokeHTTPResult) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
 }
 
 func (x *InvokeHTTPResult) GetStatus() int32 {
@@ -4421,8 +4470,14 @@ type Build struct {
 	BuildEnv       map[string]string      `protobuf:"bytes,12,rep,name=build_env,json=buildEnv,proto3" json:"build_env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`             // non-secret: Dockerfile build args; for Railpack delivered as session secrets
 	Push           *RegistryAuth          `protobuf:"bytes,13,opt,name=push,proto3" json:"push,omitempty"`                                                                                                               // P1: push target; empty = load into local docker
 	Redact         []string               `protobuf:"bytes,14,rep,name=redact,proto3" json:"redact,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Worker builds use an immutable editor snapshot instead of a Git repository.
+	WorkerFiles        map[string]string `protobuf:"bytes,15,rep,name=worker_files,json=workerFiles,proto3" json:"worker_files,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	WorkerDependencies map[string]string `protobuf:"bytes,16,rep,name=worker_dependencies,json=workerDependencies,proto3" json:"worker_dependencies,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	WorkerRevision     string            `protobuf:"bytes,17,opt,name=worker_revision,json=workerRevision,proto3" json:"worker_revision,omitempty"`
+	WorkerDatabase     string            `protobuf:"bytes,18,opt,name=worker_database,json=workerDatabase,proto3" json:"worker_database,omitempty"` // sqlite | libsql
+	WorkerLockfile     string            `protobuf:"bytes,19,opt,name=worker_lockfile,json=workerLockfile,proto3" json:"worker_lockfile,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *Build) Reset() {
@@ -4551,6 +4606,41 @@ func (x *Build) GetRedact() []string {
 		return x.Redact
 	}
 	return nil
+}
+
+func (x *Build) GetWorkerFiles() map[string]string {
+	if x != nil {
+		return x.WorkerFiles
+	}
+	return nil
+}
+
+func (x *Build) GetWorkerDependencies() map[string]string {
+	if x != nil {
+		return x.WorkerDependencies
+	}
+	return nil
+}
+
+func (x *Build) GetWorkerRevision() string {
+	if x != nil {
+		return x.WorkerRevision
+	}
+	return ""
+}
+
+func (x *Build) GetWorkerDatabase() string {
+	if x != nil {
+		return x.WorkerDatabase
+	}
+	return ""
+}
+
+func (x *Build) GetWorkerLockfile() string {
+	if x != nil {
+		return x.WorkerLockfile
+	}
+	return ""
 }
 
 type CheckHealth struct {
@@ -6853,7 +6943,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x12RunContainerResult\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12!\n" +
 	"\fbackend_addr\x18\x02 \x01(\tR\vbackendAddr\x12.\n" +
-	"\x13external_host_ports\x18\x03 \x03(\x05R\x11externalHostPorts\"\xbe\x02\n" +
+	"\x13external_host_ports\x18\x03 \x03(\x05R\x11externalHostPorts\"\xe7\x02\n" +
 	"\vBuildResult\x12\x14\n" +
 	"\x05image\x18\x01 \x01(\tR\x05image\x12\x1d\n" +
 	"\n" +
@@ -6866,7 +6956,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"vercelJson\x12(\n" +
 	"\x10found_berth_json\x18\a \x01(\bR\x0efoundBerthJson\x12*\n" +
 	"\x11found_vercel_json\x18\b \x01(\bR\x0ffoundVercelJson\x12#\n" +
-	"\rfiles_checked\x18\t \x01(\bR\ffilesChecked\"@\n" +
+	"\rfiles_checked\x18\t \x01(\bR\ffilesChecked\x12'\n" +
+	"\x0fworker_lockfile\x18\n" +
+	" \x01(\tR\x0eworkerLockfile\"@\n" +
 	"\fHealthResult\x12\x18\n" +
 	"\ahealthy\x18\x01 \x01(\bR\ahealthy\x12\x16\n" +
 	"\x06detail\x18\x02 \x01(\tR\x06detail\"K\n" +
@@ -6912,7 +7004,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05error\x18\x05 \x01(\tR\x05error\x12\x1d\n" +
 	"\n" +
 	"error_code\x18\x06 \x01(\tR\terrorCode\x12\x14\n" +
-	"\x05shell\x18\a \x01(\tR\x05shell\"\xe4\r\n" +
+	"\x05shell\x18\a \x01(\tR\x05shell\"\xb0\x0e\n" +
 	"\fPanelMessage\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x120\n" +
@@ -6954,8 +7046,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"cancel_job\x18$ \x01(\v2\x19.berth.agent.v1.CancelJobH\x00R\tcancelJob\x12I\n" +
 	"\x0fdatabase_browse\x18% \x01(\v2\x1e.berth.agent.v1.DatabaseBrowseH\x00R\x0edatabaseBrowse\x12=\n" +
 	"\vinspect_job\x18& \x01(\v2\x1a.berth.agent.v1.InspectJobH\x00R\n" +
-	"inspectJobB\x05\n" +
-	"\x03cmd\"\x8d\x02\n" +
+	"inspectJob\x12J\n" +
+	"\x12invoke_worker_http\x18' \x01(\v2\x1a.berth.agent.v1.InvokeHTTPH\x00R\x10invokeWorkerHttpB\x05\n" +
+	"\x03cmd\"\xc1\x02\n" +
 	"\n" +
 	"InvokeHTTP\x12!\n" +
 	"\fbackend_addr\x18\x01 \x01(\tR\vbackendAddr\x12\x16\n" +
@@ -6964,16 +7057,22 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\aheaders\x18\x04 \x03(\v2'.berth.agent.v1.InvokeHTTP.HeadersEntryR\aheaders\x12\x12\n" +
 	"\x04body\x18\x05 \x01(\fR\x04body\x12\x1d\n" +
 	"\n" +
-	"timeout_ms\x18\x06 \x01(\x05R\ttimeoutMs\x1a:\n" +
+	"timeout_ms\x18\x06 \x01(\x05R\ttimeoutMs\x122\n" +
+	"\x15expected_container_id\x18\a \x01(\tR\x13expectedContainerId\x1a:\n" +
 	"\fHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x84\x01\n" +
-	"\x10InvokeHTTPResult\x12\x16\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xac\x02\n" +
+	"\x10InvokeHTTPResult\x12G\n" +
+	"\aheaders\x18\x05 \x03(\v2-.berth.agent.v1.InvokeHTTPResult.HeadersEntryR\aheaders\x12!\n" +
+	"\fcontainer_id\x18\x06 \x01(\tR\vcontainerId\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\x05R\x06status\x12\x1f\n" +
 	"\vduration_ms\x18\x02 \x01(\x03R\n" +
 	"durationMs\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12!\n" +
-	"\fbody_snippet\x18\x04 \x01(\fR\vbodySnippet\"\xeb\x01\n" +
+	"\fbody_snippet\x18\x04 \x01(\fR\vbodySnippet\x1a:\n" +
+	"\fHeadersEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xeb\x01\n" +
 	"\x06RunJob\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x15\n" +
 	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12:\n" +
@@ -7098,7 +7197,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\tPullImage\x12\x14\n" +
 	"\x05image\x18\x01 \x01(\tR\x05image\x120\n" +
 	"\x04auth\x18\x02 \x01(\v2\x1c.berth.agent.v1.RegistryAuthR\x04auth\x12\x1a\n" +
-	"\bprogress\x18\x03 \x01(\bR\bprogress\"\xfa\x04\n" +
+	"\bprogress\x18\x03 \x01(\bR\bprogress\"\xa7\b\n" +
 	"\x05Build\x12\x15\n" +
 	"\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n" +
 	"\n" +
@@ -7116,11 +7215,22 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\rbuild_secrets\x18\v \x03(\v2'.berth.agent.v1.Build.BuildSecretsEntryR\fbuildSecrets\x12@\n" +
 	"\tbuild_env\x18\f \x03(\v2#.berth.agent.v1.Build.BuildEnvEntryR\bbuildEnv\x120\n" +
 	"\x04push\x18\r \x01(\v2\x1c.berth.agent.v1.RegistryAuthR\x04push\x12\x16\n" +
-	"\x06redact\x18\x0e \x03(\tR\x06redact\x1a?\n" +
+	"\x06redact\x18\x0e \x03(\tR\x06redact\x12I\n" +
+	"\fworker_files\x18\x0f \x03(\v2&.berth.agent.v1.Build.WorkerFilesEntryR\vworkerFiles\x12^\n" +
+	"\x13worker_dependencies\x18\x10 \x03(\v2-.berth.agent.v1.Build.WorkerDependenciesEntryR\x12workerDependencies\x12'\n" +
+	"\x0fworker_revision\x18\x11 \x01(\tR\x0eworkerRevision\x12'\n" +
+	"\x0fworker_database\x18\x12 \x01(\tR\x0eworkerDatabase\x12'\n" +
+	"\x0fworker_lockfile\x18\x13 \x01(\tR\x0eworkerLockfile\x1a?\n" +
 	"\x11BuildSecretsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +
 	"\rBuildEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a>\n" +
+	"\x10WorkerFilesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aE\n" +
+	"\x17WorkerDependenciesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9d\x03\n" +
 	"\vCheckHealth\x12!\n" +
@@ -7351,7 +7461,7 @@ func file_agent_v1_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 86)
+var file_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 89)
 var file_agent_v1_agent_proto_goTypes = []any{
 	(LogKind)(0),                 // 0: berth.agent.v1.LogKind
 	(*EnrollRequest)(nil),        // 1: berth.agent.v1.EnrollRequest
@@ -7433,13 +7543,16 @@ var file_agent_v1_agent_proto_goTypes = []any{
 	(*DatabaseBrowseResult)(nil), // 77: berth.agent.v1.DatabaseBrowseResult
 	nil,                          // 78: berth.agent.v1.Heartbeat.RouterRequestsEntry
 	nil,                          // 79: berth.agent.v1.InvokeHTTP.HeadersEntry
-	nil,                          // 80: berth.agent.v1.EnsureNetwork.LabelsEntry
-	nil,                          // 81: berth.agent.v1.RunContainer.EnvEntry
-	nil,                          // 82: berth.agent.v1.RunContainer.LabelsEntry
-	nil,                          // 83: berth.agent.v1.Build.BuildSecretsEntry
-	nil,                          // 84: berth.agent.v1.Build.BuildEnvEntry
-	nil,                          // 85: berth.agent.v1.RunBackup.DbEnvEntry
-	nil,                          // 86: berth.agent.v1.EnvProxy.LabelsEntry
+	nil,                          // 80: berth.agent.v1.InvokeHTTPResult.HeadersEntry
+	nil,                          // 81: berth.agent.v1.EnsureNetwork.LabelsEntry
+	nil,                          // 82: berth.agent.v1.RunContainer.EnvEntry
+	nil,                          // 83: berth.agent.v1.RunContainer.LabelsEntry
+	nil,                          // 84: berth.agent.v1.Build.BuildSecretsEntry
+	nil,                          // 85: berth.agent.v1.Build.BuildEnvEntry
+	nil,                          // 86: berth.agent.v1.Build.WorkerFilesEntry
+	nil,                          // 87: berth.agent.v1.Build.WorkerDependenciesEntry
+	nil,                          // 88: berth.agent.v1.RunBackup.DbEnvEntry
+	nil,                          // 89: berth.agent.v1.EnvProxy.LabelsEntry
 }
 var file_agent_v1_agent_proto_depIdxs = []int32{
 	6,  // 0: berth.agent.v1.AgentMessage.hello:type_name -> berth.agent.v1.Hello
@@ -7498,49 +7611,53 @@ var file_agent_v1_agent_proto_depIdxs = []int32{
 	30, // 53: berth.agent.v1.PanelMessage.cancel_job:type_name -> berth.agent.v1.CancelJob
 	76, // 54: berth.agent.v1.PanelMessage.database_browse:type_name -> berth.agent.v1.DatabaseBrowse
 	31, // 55: berth.agent.v1.PanelMessage.inspect_job:type_name -> berth.agent.v1.InspectJob
-	79, // 56: berth.agent.v1.InvokeHTTP.headers:type_name -> berth.agent.v1.InvokeHTTP.HeadersEntry
-	40, // 57: berth.agent.v1.RunJob.container:type_name -> berth.agent.v1.RunContainer
-	29, // 58: berth.agent.v1.JobStatus.result:type_name -> berth.agent.v1.RunJobResult
-	80, // 59: berth.agent.v1.EnsureNetwork.labels:type_name -> berth.agent.v1.EnsureNetwork.LabelsEntry
-	81, // 60: berth.agent.v1.RunContainer.env:type_name -> berth.agent.v1.RunContainer.EnvEntry
-	82, // 61: berth.agent.v1.RunContainer.labels:type_name -> berth.agent.v1.RunContainer.LabelsEntry
-	43, // 62: berth.agent.v1.RunContainer.volumes:type_name -> berth.agent.v1.VolumeMount
-	44, // 63: berth.agent.v1.RunContainer.registry_auth:type_name -> berth.agent.v1.RegistryAuth
-	41, // 64: berth.agent.v1.RunContainer.external_ports:type_name -> berth.agent.v1.ExternalPort
-	41, // 65: berth.agent.v1.SetExternalAllowlist.external_ports:type_name -> berth.agent.v1.ExternalPort
-	44, // 66: berth.agent.v1.PullImage.auth:type_name -> berth.agent.v1.RegistryAuth
-	83, // 67: berth.agent.v1.Build.build_secrets:type_name -> berth.agent.v1.Build.BuildSecretsEntry
-	84, // 68: berth.agent.v1.Build.build_env:type_name -> berth.agent.v1.Build.BuildEnvEntry
-	44, // 69: berth.agent.v1.Build.push:type_name -> berth.agent.v1.RegistryAuth
-	57, // 70: berth.agent.v1.ApplyRoutes.certs:type_name -> berth.agent.v1.CertFile
-	53, // 71: berth.agent.v1.ApplyRoutes.edge:type_name -> berth.agent.v1.ApplyEdge
-	54, // 72: berth.agent.v1.ApplyEdge.hosts:type_name -> berth.agent.v1.EdgeHost
-	55, // 73: berth.agent.v1.EdgeHost.backends:type_name -> berth.agent.v1.EdgeBackend
-	56, // 74: berth.agent.v1.EdgeHost.deployment:type_name -> berth.agent.v1.EdgeDeployment
-	85, // 75: berth.agent.v1.RunBackup.db_env:type_name -> berth.agent.v1.RunBackup.DbEnvEntry
-	62, // 76: berth.agent.v1.RunBackup.target:type_name -> berth.agent.v1.S3Target
-	64, // 77: berth.agent.v1.ApplyEnvProxies.envs:type_name -> berth.agent.v1.EnvProxy
-	86, // 78: berth.agent.v1.EnvProxy.labels:type_name -> berth.agent.v1.EnvProxy.LabelsEntry
-	65, // 79: berth.agent.v1.EnvProxy.services:type_name -> berth.agent.v1.ProxiedService
-	67, // 80: berth.agent.v1.SetConfig.upsert:type_name -> berth.agent.v1.EnvConfig
-	75, // 81: berth.agent.v1.EnvConfig.tokens:type_name -> berth.agent.v1.ConfigTokenHash
-	70, // 82: berth.agent.v1.EnvConfig.kv:type_name -> berth.agent.v1.EnvKV
-	68, // 83: berth.agent.v1.EnvConfig.queues:type_name -> berth.agent.v1.EnvQueues
-	69, // 84: berth.agent.v1.EnvQueues.queues:type_name -> berth.agent.v1.QueueDef
-	72, // 85: berth.agent.v1.ValkeyExec.commands:type_name -> berth.agent.v1.ValkeyCommand
-	74, // 86: berth.agent.v1.ValkeyResult.replies:type_name -> berth.agent.v1.ValkeyReply
-	74, // 87: berth.agent.v1.ValkeyReply.array:type_name -> berth.agent.v1.ValkeyReply
-	1,  // 88: berth.agent.v1.EnrollService.Enroll:input_type -> berth.agent.v1.EnrollRequest
-	5,  // 89: berth.agent.v1.AgentService.Connect:input_type -> berth.agent.v1.AgentMessage
-	3,  // 90: berth.agent.v1.AgentService.Renew:input_type -> berth.agent.v1.RenewRequest
-	2,  // 91: berth.agent.v1.EnrollService.Enroll:output_type -> berth.agent.v1.EnrollResponse
-	25, // 92: berth.agent.v1.AgentService.Connect:output_type -> berth.agent.v1.PanelMessage
-	4,  // 93: berth.agent.v1.AgentService.Renew:output_type -> berth.agent.v1.RenewResponse
-	91, // [91:94] is the sub-list for method output_type
-	88, // [88:91] is the sub-list for method input_type
-	88, // [88:88] is the sub-list for extension type_name
-	88, // [88:88] is the sub-list for extension extendee
-	0,  // [0:88] is the sub-list for field type_name
+	26, // 56: berth.agent.v1.PanelMessage.invoke_worker_http:type_name -> berth.agent.v1.InvokeHTTP
+	79, // 57: berth.agent.v1.InvokeHTTP.headers:type_name -> berth.agent.v1.InvokeHTTP.HeadersEntry
+	80, // 58: berth.agent.v1.InvokeHTTPResult.headers:type_name -> berth.agent.v1.InvokeHTTPResult.HeadersEntry
+	40, // 59: berth.agent.v1.RunJob.container:type_name -> berth.agent.v1.RunContainer
+	29, // 60: berth.agent.v1.JobStatus.result:type_name -> berth.agent.v1.RunJobResult
+	81, // 61: berth.agent.v1.EnsureNetwork.labels:type_name -> berth.agent.v1.EnsureNetwork.LabelsEntry
+	82, // 62: berth.agent.v1.RunContainer.env:type_name -> berth.agent.v1.RunContainer.EnvEntry
+	83, // 63: berth.agent.v1.RunContainer.labels:type_name -> berth.agent.v1.RunContainer.LabelsEntry
+	43, // 64: berth.agent.v1.RunContainer.volumes:type_name -> berth.agent.v1.VolumeMount
+	44, // 65: berth.agent.v1.RunContainer.registry_auth:type_name -> berth.agent.v1.RegistryAuth
+	41, // 66: berth.agent.v1.RunContainer.external_ports:type_name -> berth.agent.v1.ExternalPort
+	41, // 67: berth.agent.v1.SetExternalAllowlist.external_ports:type_name -> berth.agent.v1.ExternalPort
+	44, // 68: berth.agent.v1.PullImage.auth:type_name -> berth.agent.v1.RegistryAuth
+	84, // 69: berth.agent.v1.Build.build_secrets:type_name -> berth.agent.v1.Build.BuildSecretsEntry
+	85, // 70: berth.agent.v1.Build.build_env:type_name -> berth.agent.v1.Build.BuildEnvEntry
+	44, // 71: berth.agent.v1.Build.push:type_name -> berth.agent.v1.RegistryAuth
+	86, // 72: berth.agent.v1.Build.worker_files:type_name -> berth.agent.v1.Build.WorkerFilesEntry
+	87, // 73: berth.agent.v1.Build.worker_dependencies:type_name -> berth.agent.v1.Build.WorkerDependenciesEntry
+	57, // 74: berth.agent.v1.ApplyRoutes.certs:type_name -> berth.agent.v1.CertFile
+	53, // 75: berth.agent.v1.ApplyRoutes.edge:type_name -> berth.agent.v1.ApplyEdge
+	54, // 76: berth.agent.v1.ApplyEdge.hosts:type_name -> berth.agent.v1.EdgeHost
+	55, // 77: berth.agent.v1.EdgeHost.backends:type_name -> berth.agent.v1.EdgeBackend
+	56, // 78: berth.agent.v1.EdgeHost.deployment:type_name -> berth.agent.v1.EdgeDeployment
+	88, // 79: berth.agent.v1.RunBackup.db_env:type_name -> berth.agent.v1.RunBackup.DbEnvEntry
+	62, // 80: berth.agent.v1.RunBackup.target:type_name -> berth.agent.v1.S3Target
+	64, // 81: berth.agent.v1.ApplyEnvProxies.envs:type_name -> berth.agent.v1.EnvProxy
+	89, // 82: berth.agent.v1.EnvProxy.labels:type_name -> berth.agent.v1.EnvProxy.LabelsEntry
+	65, // 83: berth.agent.v1.EnvProxy.services:type_name -> berth.agent.v1.ProxiedService
+	67, // 84: berth.agent.v1.SetConfig.upsert:type_name -> berth.agent.v1.EnvConfig
+	75, // 85: berth.agent.v1.EnvConfig.tokens:type_name -> berth.agent.v1.ConfigTokenHash
+	70, // 86: berth.agent.v1.EnvConfig.kv:type_name -> berth.agent.v1.EnvKV
+	68, // 87: berth.agent.v1.EnvConfig.queues:type_name -> berth.agent.v1.EnvQueues
+	69, // 88: berth.agent.v1.EnvQueues.queues:type_name -> berth.agent.v1.QueueDef
+	72, // 89: berth.agent.v1.ValkeyExec.commands:type_name -> berth.agent.v1.ValkeyCommand
+	74, // 90: berth.agent.v1.ValkeyResult.replies:type_name -> berth.agent.v1.ValkeyReply
+	74, // 91: berth.agent.v1.ValkeyReply.array:type_name -> berth.agent.v1.ValkeyReply
+	1,  // 92: berth.agent.v1.EnrollService.Enroll:input_type -> berth.agent.v1.EnrollRequest
+	5,  // 93: berth.agent.v1.AgentService.Connect:input_type -> berth.agent.v1.AgentMessage
+	3,  // 94: berth.agent.v1.AgentService.Renew:input_type -> berth.agent.v1.RenewRequest
+	2,  // 95: berth.agent.v1.EnrollService.Enroll:output_type -> berth.agent.v1.EnrollResponse
+	25, // 96: berth.agent.v1.AgentService.Connect:output_type -> berth.agent.v1.PanelMessage
+	4,  // 97: berth.agent.v1.AgentService.Renew:output_type -> berth.agent.v1.RenewResponse
+	95, // [95:98] is the sub-list for method output_type
+	92, // [92:95] is the sub-list for method input_type
+	92, // [92:92] is the sub-list for extension type_name
+	92, // [92:92] is the sub-list for extension extendee
+	0,  // [0:92] is the sub-list for field type_name
 }
 
 func init() { file_agent_v1_agent_proto_init() }
@@ -7601,6 +7718,7 @@ func file_agent_v1_agent_proto_init() {
 		(*PanelMessage_CancelJob)(nil),
 		(*PanelMessage_DatabaseBrowse)(nil),
 		(*PanelMessage_InspectJob)(nil),
+		(*PanelMessage_InvokeWorkerHttp)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -7608,7 +7726,7 @@ func file_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_v1_agent_proto_rawDesc), len(file_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   86,
+			NumMessages:   89,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

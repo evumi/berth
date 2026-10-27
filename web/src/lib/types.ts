@@ -156,7 +156,7 @@ export interface Environment {
   url?: string
 }
 
-export type SourceType = 'git' | 'image' | 'compose' | 'database'
+export type SourceType = 'git' | 'image' | 'compose' | 'database' | 'worker'
 export type Strategy = 'bluegreen' | 'rolling' | 'canary' | 'recreate'
 
 export interface Source {

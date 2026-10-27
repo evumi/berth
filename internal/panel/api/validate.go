@@ -223,6 +223,11 @@ func normalizeService(s *core.Service) error {
 		}
 	case core.SourceCompose:
 		return invalid("source.type", "compose services are created through POST /projects/{project}/compose")
+	case core.SourceWorker:
+		if s.Replicas != 1 || s.VolumeOverlap || !s.Stateful || s.Strategy != core.StrategyRecreate || s.Port != 3000 || len(s.Command) != 0 || len(s.Volumes) != 1 || s.Volumes[0].Name != "data" || s.Volumes[0].MountPath != "/data" {
+			return invalid("source", "Workers use one Bun process, port 3000, and a private data volume with recreate deployments")
+		}
+		s.Source = core.Source{Type: core.SourceWorker}
 	default:
 		return invalid("source.type", "source.type must be git or image")
 	}

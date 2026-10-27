@@ -720,6 +720,23 @@ func (s *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 		if svc.Deleting {
 			return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)
 		}
+		if svc.Source.Type == core.SourceWorker {
+			// Automatic restarts must preserve the deployed version, never publish a draft.
+			if d.CommitSHA == "" {
+				live, err := t.LiveDeployment(ctx, svc.ID, d.EnvironmentID)
+				if err != nil {
+					return fmt.Errorf("Worker deployment requires a source revision: %w", core.ErrInvalid)
+				}
+				d.CommitSHA = live.CommitSHA
+			}
+			doc, err := t.WorkerRevision(ctx, svc.ProjectID, d.CommitSHA)
+			if err != nil {
+				return err
+			}
+			if doc.ServiceID != svc.ID {
+				return core.ErrNotFound
+			}
+		}
 		if d.RollbackOf != "" {
 			if _, err := t.Deployment(ctx, d.RollbackOf); err != nil {
 				return err

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { MASK, parseEnv, tokenizeEnv } from './dotenv'
+import { MASK, parseEnv } from './dotenv'
 import { envDocument, maskedCopy, planEnv } from './env-doc'
 
 describe('parseEnv', () => {
@@ -56,37 +56,6 @@ describe('parseEnv', () => {
       { line: 1, code: 'trailing', key: 'A' },
       { line: 2, code: 'tooLong', key: 'B' },
     ])
-  })
-})
-
-describe('tokenizeEnv', () => {
-  it('colours keys, values, quotes, escapes, comments and masked placeholders', () => {
-    const lines = tokenizeEnv(`# c\nexport K="a\\nb"\nM=${MASK}ab12 # x\nV=plain\nP="x\ny"`)
-    const kinds = (i: number) => lines[i]!.map((t) => [t.text, t.kind ?? ''])
-    expect(kinds(0)).toEqual([['# c', 'comment']])
-    expect(kinds(1)).toEqual([
-      ['export ', 'keyword'],
-      ['K', 'key'],
-      ['=', 'punct'],
-      ['"', 'string'],
-      ['a', 'string'],
-      ['\\n', 'escape'],
-      ['b"', 'string'],
-    ])
-    expect(kinds(2)).toEqual([
-      ['M', 'key'],
-      ['=', 'punct'],
-      [`${MASK}ab12`, 'masked'],
-      [' ', ''],
-      ['# x', 'comment'],
-    ])
-    expect(kinds(3)).toEqual([
-      ['V', 'key'],
-      ['=', 'punct'],
-      ['plain', 'value'],
-    ])
-    // The second line of a multi-line quoted value is still a string.
-    expect(kinds(5)).toEqual([['y"', 'string']])
   })
 })
 

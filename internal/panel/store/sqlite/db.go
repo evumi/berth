@@ -106,6 +106,8 @@ func (d *DB) atomic(ctx context.Context, fn func(*DB) error) error {
 var migrationAliases = map[string][]string{
 	// shipped as 0008 in def758a, renamed one commit later (cb5aff5)
 	"0009_preview_protection": {"0008_preview_protection"},
+	// Local Worker previews used 0032 before storage_custom occupied that number on main.
+	"0033_workers": {"0032_workers"},
 }
 
 func (d *DB) migrate(ctx context.Context) error {

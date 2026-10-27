@@ -242,6 +242,11 @@ type OrgStore interface {
 	Projects(ctx context.Context) ([]core.Project, error)
 	UpdateProject(ctx context.Context, p *core.Project) error
 	DeleteProject(ctx context.Context, id string) error
+	WorkerDocument(ctx context.Context, projectID string) (*WorkerDocument, error)
+	PutWorkerDocument(ctx context.Context, doc *WorkerDocument, expectedRevision string) error
+	WorkerRevision(ctx context.Context, projectID, revision string) (*WorkerDocument, error)
+	WorkerVersions(ctx context.Context, projectID string, limit int) ([]WorkerDocument, error)
+	SetWorkerLockfile(ctx context.Context, projectID, revision, lockfile string) error
 	// MarkProjectDeleting tombstones the project and every service in it (idempotent): no
 	// service, environment or deployment is created in it any more.
 	MarkProjectDeleting(ctx context.Context, id string) error

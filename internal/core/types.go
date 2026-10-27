@@ -179,6 +179,7 @@ const (
 	SourceImage    SourceType = "image"
 	SourceCompose  SourceType = "compose"  // P2: one service of a compose file
 	SourceDatabase SourceType = "database" // P2
+	SourceWorker   SourceType = "worker"   // immutable project function snapshot
 )
 
 type Strategy string

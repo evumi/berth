@@ -5,6 +5,7 @@ import { foldDiff, lineDiff, type DiffLine } from '@/lib/config'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
 import { loadEngine } from '@/lib/highlight'
+import type { EngineLang } from '@/lib/highlight/types'
 
 // Before/after view of a text document: side by side or stacked (unified); always stacked on phones.
 // The rendering comes from @pierre/diffs in a lazy chunk; until it arrives (or if it fails) a
@@ -45,7 +46,7 @@ export function CodeDiff({
 }: {
   before: string
   after: string
-  language?: 'json' | 'yaml' | 'bash' | 'text'
+  language?: EngineLang | 'text'
   /** 'stacked' is the unified view; phones always get it. */
   layout?: 'split' | 'stacked'
   wrap?: boolean

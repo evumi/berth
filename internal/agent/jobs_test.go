@@ -297,7 +297,7 @@ func TestInvokeHTTPGuardAndRedaction(t *testing.T) {
 	for i, bad := range []*agentpb.InvokeHTTP{
 		{BackendAddr: "169.254.169.254:80", Method: "GET", Path: "/"}, // not an instance
 		{BackendAddr: "127.0.0.1:1", Method: "GET", Path: "/"},        // an exited instance
-		{BackendAddr: addr, Method: "DELETE", Path: "/"},
+		{BackendAddr: addr, Method: "CONNECT", Path: "/"},
 		{BackendAddr: addr, Method: "GET", Path: "//evil.example/"},
 		{BackendAddr: addr, Method: "GET", Path: "/a b"},
 		{BackendAddr: addr, Method: "GET", Path: "http://x/"},

@@ -144,6 +144,10 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 	// repository of the org's GitHub App installations (checked against GitHub), so a service
 	// cannot subscribe to someone else's repository.
 	svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = "", os.OrgID(), p.ID, s.now()
+	if svc.Source.Type == core.SourceWorker {
+		s.writeError(w, r, invalid("source.type", "create a Worker through the project's worker endpoint"))
+		return
+	}
 	if err := s.checkGitHubRepo(ctx, os, &svc); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -218,6 +222,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		next.Source = *probe.Source
 	}
 	next.ID, next.OrgID, next.ProjectID, next.CreatedAt, next.Slug = cur.ID, cur.OrgID, cur.ProjectID, cur.CreatedAt, cur.Slug
+	if (cur.Source.Type == core.SourceWorker) != (next.Source.Type == core.SourceWorker) {
+		s.writeError(w, r, invalid("source.type", "Worker service type cannot be changed"))
+		return
+	}
 	// A database is a database for life: its credential variables can be revealed (AGENTS.md
 	// rule 3), so an app must never become one (its own secrets would become revealable), and a
 	// database never becomes an app or another engine (its data volume belongs to its engine).
@@ -359,7 +367,7 @@ func Hints(svc *core.Service) []Hint {
 	}
 	if svc.Replicas == 1 && svc.Strategy == core.StrategyRecreate && !svc.Stateful {
 		add("info", "single_replica_recreate", "One replica with recreate means the service is unavailable during each deploy and while its node restarts.")
-	} else if svc.Replicas == 1 && svc.Port > 0 {
+	} else if svc.Replicas == 1 && svc.Port > 0 && !svc.Stateful {
 		add("info", "single_replica", "One replica: deploys are zero-downtime, but a crash or node failure makes the service unavailable until it restarts.")
 	}
 	if len(svc.Volumes) > 0 && svc.VolumeOverlap {

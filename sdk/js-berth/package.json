@@ -1,7 +1,7 @@
 {
   "name": "@evumi/berth",
   "version": "0.0.1",
-  "description": "Client for Berth project Queues and Alarms, and the verifier for signed push deliveries.",
+  "description": "Berth worker types, document queries on SQLite/libSQL, Queues, Alarms, and signed delivery verification.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -26,6 +26,46 @@
         "types": "./dist/cjs/index.d.ts",
         "default": "./dist/cjs/index.js"
       }
+    },
+    "./documents": {
+      "import": {
+        "types": "./dist/esm/documents.d.ts",
+        "default": "./dist/esm/documents.js"
+      },
+      "require": {
+        "types": "./dist/cjs/documents.d.ts",
+        "default": "./dist/cjs/documents.js"
+      }
+    },
+    "./documents/bun": {
+      "import": {
+        "types": "./dist/esm/documents/bun.d.ts",
+        "default": "./dist/esm/documents/bun.js"
+      },
+      "require": {
+        "types": "./dist/cjs/documents/bun.d.ts",
+        "default": "./dist/cjs/documents/bun.js"
+      }
+    },
+    "./documents/libsql": {
+      "import": {
+        "types": "./dist/esm/documents/libsql.d.ts",
+        "default": "./dist/esm/documents/libsql.js"
+      },
+      "require": {
+        "types": "./dist/cjs/documents/libsql.d.ts",
+        "default": "./dist/cjs/documents/libsql.js"
+      }
+    },
+    "./worker": {
+      "import": {
+        "types": "./dist/esm/worker.d.ts",
+        "default": "./dist/esm/worker.js"
+      },
+      "require": {
+        "types": "./dist/cjs/worker.d.ts",
+        "default": "./dist/cjs/worker.js"
+      }
     }
   },
   "files": [
@@ -35,14 +75,25 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/cjs-package.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "pnpm run build && vitest run"
+    "test": "pnpm run build && vitest run",
+    "bench:documents": "bun bench/documents.ts",
+    "test:bun": "bun test/documents.bun.ts && bun test/documents.concurrency.bun.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
     "typescript": "6.0.3",
-    "vitest": "^5.0.5"
+    "vitest": "^5.0.5",
+    "@libsql/client": "^0.17.0"
   },
   "publishConfig": {
     "access": "public"
+  },
+  "peerDependencies": {
+    "@libsql/client": "^0.17.0"
+  },
+  "peerDependenciesMeta": {
+    "@libsql/client": {
+      "optional": true
+    }
   }
 }

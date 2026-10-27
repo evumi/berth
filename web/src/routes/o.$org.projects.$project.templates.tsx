@@ -1,3 +1,4 @@
+import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -67,6 +68,7 @@ function TemplateIcon({ tpl, className }: { tpl: Pick<Template, 'id' | 'icon' | 
 }
 
 function TemplatesPage() {
+  const w = useWorkerText()
   const t = useT()
   const lang = useLang()
   const { org, project } = Route.useParams()
@@ -103,6 +105,7 @@ function TemplatesPage() {
           </>
         }
       />
+      {(!needle || 'worker typescript functions 云函数'.includes(needle)) && <Link to="/o/$org/projects/$project/functions" params={{ org, project }} className="flex items-center gap-4 rounded-lg border border-border-light bg-surface-medium p-4 hover:bg-fill-weak"><FileCode2 className="size-5 shrink-0 text-description" /><span className="min-w-0 flex-1"><span className="block font-medium text-title">{w.template}</span><span className="block text-sm text-description">{w.templateHint}</span></span><ArrowRight className="size-4 text-helper" /></Link>}
       {list.isPending ? (
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {[0, 1, 2, 3, 4, 5].map((i) => (

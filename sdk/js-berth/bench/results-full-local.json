@@ -1,0 +1,1470 @@
+{
+  "started": "2026-10-27T08:41:53.088Z",
+  "finished": "2026-10-27T08:42:08.259Z",
+  "runtime": {
+    "bun": "1.3.14",
+    "libsqlClient": "0.17.4",
+    "nodeCompatibility": "v24.3.0",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M4 Max",
+    "logicalCPUs": 16
+  },
+  "configuration": {
+    "sizes": [
+      1000,
+      10000,
+      100000
+    ],
+    "samples": 120,
+    "concurrency": 8,
+    "durabilityRequested": "WAL + synchronous FULL",
+    "remoteImage": null,
+    "seedTransactionSize": 500,
+    "remoteIncluded": false
+  },
+  "backends": [
+    {
+      "name": "bun-sqlite",
+      "path": "Bun -> bun:sqlite local file (synchronous same event loop)",
+      "metadata": {
+        "sqliteVersion": {
+          "version": "3.54.0"
+        },
+        "journalMode": {
+          "journal_mode": "wal"
+        },
+        "synchronous": {
+          "synchronous": 2
+        },
+        "pageSize": {
+          "page_size": 4096
+        },
+        "busyTimeout": {
+          "timeout": 100
+        }
+      }
+    },
+    {
+      "name": "libsql-file",
+      "path": "Bun -> @libsql/client native local file (same event loop)",
+      "metadata": {
+        "configuration": {
+          "PRAGMA journal_mode=WAL": "accepted",
+          "PRAGMA synchronous=FULL": "accepted",
+          "PRAGMA busy_timeout=100": "accepted"
+        },
+        "sqliteVersion": {
+          "version": "3.45.1"
+        },
+        "journalMode": {
+          "journal_mode": "wal"
+        },
+        "synchronous": {
+          "synchronous": 2
+        },
+        "pageSize": {
+          "page_size": 4096
+        },
+        "busyTimeout": {
+          "timeout": 100
+        }
+      }
+    }
+  ],
+  "results": [
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 8,
+          "parent": 0,
+          "notused": 62,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.0047080000000008,
+      "opsPerSecond": 119437.68736787196,
+      "p50Ms": 0.006833000000000311,
+      "p95Ms": 0.013624999999997556
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.223666999999999,
+      "opsPerSecond": 98065.8953783996,
+      "p50Ms": 0.008541999999998495,
+      "p95Ms": 0.016083000000001846
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 18.966791,
+      "opsPerSecond": 3163.423902335403,
+      "p50Ms": 0.30870799999999576,
+      "p95Ms": 0.3483750000000043
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 18.173541999999998,
+      "opsPerSecond": 6603.005622129138,
+      "p50Ms": 0.07058299999999917,
+      "p95Ms": 0.12729199999999707
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 10.823041000000003,
+      "opsPerSecond": 11087.456843229178,
+      "p50Ms": 0.052540999999990845,
+      "p95Ms": 0.08950000000000102
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 24.88000000000001,
+      "opsPerSecond": 4823.151125401927,
+      "p50Ms": 0.0659170000000131,
+      "p95Ms": 1.2180000000000035
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 28.250291000000004,
+      "opsPerSecond": 8495.48771019739,
+      "p50Ms": 0.42445800000001555,
+      "p95Ms": 2.15379200000001
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 1001,
+      "expectedCount": 1001
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 8,
+          "parent": 0,
+          "notused": 62,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.5458750000000236,
+      "opsPerSecond": 77625.94000161602,
+      "p50Ms": 0.011124999999992724,
+      "p95Ms": 0.021041999999994232
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.466791999999998,
+      "opsPerSecond": 81811.19068006927,
+      "p50Ms": 0.011249999999989768,
+      "p95Ms": 0.01754199999999173
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 18.649416000000002,
+      "opsPerSecond": 3217.258921137262,
+      "p50Ms": 0.3025419999999883,
+      "p95Ms": 0.35995900000000347
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 18.946709,
+      "opsPerSecond": 6333.553758597338,
+      "p50Ms": 0.07541599999998994,
+      "p95Ms": 0.1923749999999984
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 13.301917000000003,
+      "opsPerSecond": 9021.25610917584,
+      "p50Ms": 0.0589170000000081,
+      "p95Ms": 0.09741699999997877
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 23.791584,
+      "opsPerSecond": 5043.8003623466175,
+      "p50Ms": 0.08041700000001129,
+      "p95Ms": 1.2100829999999974
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 79.45287499999998,
+      "opsPerSecond": 3020.6584720817223,
+      "p50Ms": 2.312250000000006,
+      "p95Ms": 5.408375000000035
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 1001,
+      "expectedCount": 1001
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 8,
+          "parent": 0,
+          "notused": 62,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.264874999999961,
+      "opsPerSecond": 94871.034687225,
+      "p50Ms": 0.00837500000000091,
+      "p95Ms": 0.02512500000000273
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 4.372042000000022,
+      "opsPerSecond": 27447.128824471354,
+      "p50Ms": 0.027666000000010627,
+      "p95Ms": 0.07479200000000219
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 196.34029199999998,
+      "opsPerSecond": 305.59188533752416,
+      "p50Ms": 3.1873750000000314,
+      "p95Ms": 3.958500000000015
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 15.492124999999987,
+      "opsPerSecond": 7745.870886014675,
+      "p50Ms": 0.06220800000005511,
+      "p95Ms": 0.2541669999999385
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 11.909792000000039,
+      "opsPerSecond": 10075.742716581415,
+      "p50Ms": 0.049167000000011285,
+      "p95Ms": 0.07179200000007313
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 38.52562499999999,
+      "opsPerSecond": 3114.8099479242715,
+      "p50Ms": 0.09441700000002129,
+      "p95Ms": 1.7177920000000313
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 201.665666,
+      "opsPerSecond": 1190.0885498278126,
+      "p50Ms": 0.4749170000000049,
+      "p95Ms": 6.77962500000001
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 10001,
+      "expectedCount": 10001
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 8,
+          "parent": 0,
+          "notused": 62,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 2.5785419999999704,
+      "opsPerSecond": 46537.92724725887,
+      "p50Ms": 0.015667000000007647,
+      "p95Ms": 0.052416999999991276
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.5384159999999838,
+      "opsPerSecond": 78002.30886834332,
+      "p50Ms": 0.012040999999953783,
+      "p95Ms": 0.018708000000060565
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 204.81887499999993,
+      "opsPerSecond": 292.94175158417414,
+      "p50Ms": 3.2039590000000544,
+      "p95Ms": 5.211791999999946
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 6.10941600000001,
+      "opsPerSecond": 19641.81191786577,
+      "p50Ms": 0.04587500000002365,
+      "p95Ms": 0.07549999999991996
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 5.879957999999988,
+      "opsPerSecond": 20408.309038942156,
+      "p50Ms": 0.04600000000004911,
+      "p95Ms": 0.06750000000010914
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 8.577374999999847,
+      "opsPerSecond": 13990.294233375846,
+      "p50Ms": 0.052209000000175365,
+      "p95Ms": 0.16291599999999562
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 14.688791999999921,
+      "opsPerSecond": 16338.988257169227,
+      "p50Ms": 0.35954100000003564,
+      "p95Ms": 1.042417000000114
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 10001,
+      "expectedCount": 10001
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 8,
+          "parent": 0,
+          "notused": 62,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.4267499999998563,
+      "opsPerSecond": 84107.23672683518,
+      "p50Ms": 0.010125000000016371,
+      "p95Ms": 0.01954200000000128
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.3591670000000704,
+      "opsPerSecond": 88289.37135759903,
+      "p50Ms": 0.01062499999989086,
+      "p95Ms": 0.013667000000168628
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 2278.154458,
+      "opsPerSecond": 26.337107999548994,
+      "p50Ms": 37.76150000000007,
+      "p95Ms": 40.041124999999965
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 6.342290999999932,
+      "opsPerSecond": 18920.607710999273,
+      "p50Ms": 0.042542000000139524,
+      "p95Ms": 0.08354099999996834
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 4.786542000000281,
+      "opsPerSecond": 25070.290827907276,
+      "p50Ms": 0.038417000000208645,
+      "p95Ms": 0.0501670000003287
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 5.792707999999948,
+      "opsPerSecond": 20715.69980741323,
+      "p50Ms": 0.044166000000132044,
+      "p95Ms": 0.06587500000023283
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 8.729957999999897,
+      "opsPerSecond": 27491.54119641845,
+      "p50Ms": 0.282249999999749,
+      "p95Ms": 0.32837500000005093
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 100001,
+      "expectedCount": 100001
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 8,
+          "parent": 0,
+          "notused": 62,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.4810420000003433,
+      "opsPerSecond": 81024.03578019542,
+      "p50Ms": 0.011250000000472937,
+      "p95Ms": 0.017166999999972177
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.5816670000003796,
+      "opsPerSecond": 75869.32015397122,
+      "p50Ms": 0.012584000000060769,
+      "p95Ms": 0.016458000000056927
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 2259.662375,
+      "opsPerSecond": 26.55263930745406,
+      "p50Ms": 37.38749999999982,
+      "p95Ms": 39.93262499999946
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 6.597749999999905,
+      "opsPerSecond": 18188.01864271937,
+      "p50Ms": 0.04783300000053714,
+      "p95Ms": 0.0824159999992844
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 5.614584000000832,
+      "opsPerSecond": 21372.910263695798,
+      "p50Ms": 0.0439169999999649,
+      "p95Ms": 0.05841599999985192
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 8.628708999999617,
+      "opsPerSecond": 13907.063038051849,
+      "p50Ms": 0.04708400000072288,
+      "p95Ms": 0.06787499999973079
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 10.936499999999796,
+      "opsPerSecond": 21944.863530380328,
+      "p50Ms": 0.3563750000002983,
+      "p95Ms": 0.46941700000024866
+    },
+    {
+      "backend": "bun-sqlite",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 100001,
+      "expectedCount": 100001
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 10,
+          "parent": 0,
+          "notused": 0,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.7821249999997235,
+      "opsPerSecond": 67335.3440415339,
+      "p50Ms": 0.013167000000066764,
+      "p95Ms": 0.022792000000663393
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.788249999999607,
+      "opsPerSecond": 67104.71130995463,
+      "p50Ms": 0.014249999999265128,
+      "p95Ms": 0.020791999999346444
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 23.66045799999938,
+      "opsPerSecond": 2535.8765244528054,
+      "p50Ms": 0.3852500000002692,
+      "p95Ms": 0.45766699999967386
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 40.63879100000031,
+      "opsPerSecond": 2952.843749707,
+      "p50Ms": 0.09054200000082346,
+      "p95Ms": 1.8902079999998023
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 23.628708000000188,
+      "opsPerSecond": 5078.567986027803,
+      "p50Ms": 0.08370900000045367,
+      "p95Ms": 1.1156250000003638
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 30.92791600000055,
+      "opsPerSecond": 3879.989844773177,
+      "p50Ms": 0.09287500000027649,
+      "p95Ms": 1.174750000000131
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 84.2520829999994,
+      "opsPerSecond": 2848.5942596814098,
+      "p50Ms": 1.0690420000000813,
+      "p95Ms": 8.94683299999997
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "rawSQL",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 1001,
+      "expectedCount": 1001
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 10,
+          "parent": 0,
+          "notused": 0,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.6125419999998485,
+      "opsPerSecond": 74416.66635660421,
+      "p50Ms": 0.012875000000349246,
+      "p95Ms": 0.018874999999752617
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 2.0732910000006086,
+      "opsPerSecond": 57878.99527850397,
+      "p50Ms": 0.01587500000005093,
+      "p95Ms": 0.023791999999957625
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 22.829125000000204,
+      "opsPerSecond": 2628.2216247884867,
+      "p50Ms": 0.37829099999999016,
+      "p95Ms": 0.40858400000070105
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 25.81275000000005,
+      "opsPerSecond": 4648.865386291649,
+      "p50Ms": 0.0803329999998823,
+      "p95Ms": 1.2750409999998737
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 28.722249999999804,
+      "opsPerSecond": 4177.94566929822,
+      "p50Ms": 0.09862500000053842,
+      "p95Ms": 1.8399579999995694
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 214.5213329999997,
+      "opsPerSecond": 559.3849260670041,
+      "p50Ms": 0.09324999999989814,
+      "p95Ms": 1.064542000000074
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 57.68666699999994,
+      "opsPerSecond": 4160.406771290847,
+      "p50Ms": 0.8910000000005311,
+      "p95Ms": 4.986292000000503
+    },
+    {
+      "backend": "libsql-file",
+      "size": 1000,
+      "mode": "documentSDK",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 1001,
+      "expectedCount": 1001
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 10,
+          "parent": 0,
+          "notused": 0,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.5235419999999067,
+      "opsPerSecond": 78763.82797455361,
+      "p50Ms": 0.012166000000433996,
+      "p95Ms": 0.018207999999503954
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.6430840000002718,
+      "opsPerSecond": 73033.39330185197,
+      "p50Ms": 0.013125000000400178,
+      "p95Ms": 0.0185830000000351
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 250.53608299999996,
+      "opsPerSecond": 239.48646151700237,
+      "p50Ms": 4.195707999999286,
+      "p95Ms": 4.389874999999847
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 20.671374999999898,
+      "opsPerSecond": 5805.129073416771,
+      "p50Ms": 0.08716700000059063,
+      "p95Ms": 0.23408300000028248
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 27.849459000000024,
+      "opsPerSecond": 4308.880829606058,
+      "p50Ms": 0.09866599999986647,
+      "p95Ms": 0.3742499999998472
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 8.132290999999896,
+      "opsPerSecond": 14755.9894253663,
+      "p50Ms": 0.0634169999993901,
+      "p95Ms": 0.09266699999989214
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 16.76891700000033,
+      "opsPerSecond": 14312.194401105051,
+      "p50Ms": 0.5483339999991586,
+      "p95Ms": 0.6472920000005615
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "rawSQL",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 10001,
+      "expectedCount": 10001
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 10,
+          "parent": 0,
+          "notused": 0,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.6947909999998956,
+      "opsPerSecond": 70805.19072853666,
+      "p50Ms": 0.013417000000117696,
+      "p95Ms": 0.018000000000029104
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 2.0827079999999114,
+      "opsPerSecond": 57617.29440709168,
+      "p50Ms": 0.01587500000005093,
+      "p95Ms": 0.021041999999397376
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 255.81312500000058,
+      "opsPerSecond": 234.54621415535212,
+      "p50Ms": 4.2572500000005675,
+      "p95Ms": 4.5136249999995925
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 8.233500000000276,
+      "opsPerSecond": 14574.603752959976,
+      "p50Ms": 0.06008300000030431,
+      "p95Ms": 0.10304200000064156
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 8.984625000000051,
+      "opsPerSecond": 13356.150089736557,
+      "p50Ms": 0.07108400000015536,
+      "p95Ms": 0.10787499999969441
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 8.591292000000067,
+      "opsPerSecond": 13967.631410968115,
+      "p50Ms": 0.06641700000000128,
+      "p95Ms": 0.10104200000023411
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 20.26312499999949,
+      "opsPerSecond": 11844.175071713076,
+      "p50Ms": 0.666374999999789,
+      "p95Ms": 0.8568329999998241
+    },
+    {
+      "backend": "libsql-file",
+      "size": 10000,
+      "mode": "documentSDK",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 10001,
+      "expectedCount": 10001
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 10,
+          "parent": 0,
+          "notused": 0,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.9922090000000026,
+      "opsPerSecond": 60234.64405591976,
+      "p50Ms": 0.014917000000423286,
+      "p95Ms": 0.02504199999930279
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 2.1111669999991136,
+      "opsPerSecond": 56840.60048307423,
+      "p50Ms": 0.01558400000067195,
+      "p95Ms": 0.02504199999930279
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 2515.6625000000004,
+      "opsPerSecond": 23.85057614047989,
+      "p50Ms": 41.84983399999874,
+      "p95Ms": 43.078041999999186
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 8.148584000000483,
+      "opsPerSecond": 14726.4849942018,
+      "p50Ms": 0.06345800000053714,
+      "p95Ms": 0.10058399999979883
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 8.667207999998936,
+      "opsPerSecond": 13845.289048101156,
+      "p50Ms": 0.06716699999924458,
+      "p95Ms": 0.09875000000101863
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 7.603041000000303,
+      "opsPerSecond": 15783.158344140878,
+      "p50Ms": 0.05854200000067067,
+      "p95Ms": 0.08358399999997346
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 17.207875000000058,
+      "opsPerSecond": 13947.102707335982,
+      "p50Ms": 0.5555829999993875,
+      "p95Ms": 0.7199579999996786
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "rawSQL",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 100001,
+      "expectedCount": 100001
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "queryPlan",
+      "index": "_berth_docs_idx_d51f5d878585a0afec9862e367e45353",
+      "details": [
+        {
+          "id": 10,
+          "parent": 0,
+          "notused": 0,
+          "detail": "SEARCH _berth_documents USING INDEX _berth_docs_idx_d51f5d878585a0afec9862e367e45353 (collection=? AND <expr>=?)"
+        }
+      ]
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "readById",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 1.8630000000011933,
+      "opsPerSecond": 64412.23832524054,
+      "p50Ms": 0.01487499999893771,
+      "p95Ms": 0.018958000000566244
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "indexedEquality",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 2.1800830000011047,
+      "opsPerSecond": 55043.77585621244,
+      "p50Ms": 0.01658300000053714,
+      "p95Ms": 0.02345900000000256
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "unindexedEquality",
+      "count": 60,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 2578.9583329999987,
+      "opsPerSecond": 23.265207208758742,
+      "p50Ms": 42.914958999999726,
+      "p95Ms": 44.029875000000175
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "insert",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 7.996791999999914,
+      "opsPerSecond": 15006.017412982766,
+      "p50Ms": 0.057666999999128166,
+      "p95Ms": 0.09625000000050932
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "updateIncrement",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 8.952124999999796,
+      "opsPerSecond": 13404.63856346987,
+      "p50Ms": 0.06920899999931862,
+      "p95Ms": 0.1178330000002461
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "delete",
+      "count": 120,
+      "concurrency": 1,
+      "errors": 0,
+      "elapsedMs": 7.604541999999128,
+      "opsPerSecond": 15780.043032179157,
+      "p50Ms": 0.05949999999938882,
+      "p95Ms": 0.08525000000008731
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "concurrentIncrement",
+      "count": 240,
+      "concurrency": 8,
+      "errors": 0,
+      "elapsedMs": 16.00262499999917,
+      "opsPerSecond": 14997.539466182106,
+      "p50Ms": 0.5188749999997526,
+      "p95Ms": 0.6722919999992882
+    },
+    {
+      "backend": "libsql-file",
+      "size": 100000,
+      "mode": "documentSDK",
+      "operation": "correctness",
+      "counter": 240,
+      "expectedCounter": 240,
+      "remainingCount": 100001,
+      "expectedCount": 100001
+    }
+  ],
+  "errors": []
+}

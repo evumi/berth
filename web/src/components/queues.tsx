@@ -1073,12 +1073,8 @@ function MessageDialog({ id, fetch, queryKey, onClose }: { id: string; fetch: (i
                 </span>
                 <CopyButton value={shown.text} />
               </div>
-              <pre
-                className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-border-light bg-fill-weak p-3 font-mono text-xs leading-5 text-title scrollbar-thin [overflow-wrap:anywhere]"
-                data-testid="message-body"
-              >
-                {shown.text}
-              </pre>
+              <CodeBlock code={shown.text} language={shown.kind === 'json' ? 'json' : 'text'} copy={false} wrap
+                className="border border-border-light" preClassName="max-h-72 overflow-auto text-xs leading-5 [overflow-wrap:anywhere]" testId="message-body" />
             </div>
             <Callout>{M.secretNote}</Callout>
           </div>

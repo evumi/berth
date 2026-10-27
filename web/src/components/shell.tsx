@@ -738,7 +738,7 @@ function TabLinks({ org, items }: { org: string; items: TabItem[] }) {
   )
 }
 
-export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 'settings'
+export type ProjectTab = 'functions' | 'services' | 'previews' | 'config' | CapabilityTab | 'settings'
 
 /**
  * Which project tab the URL shows: a sub-path (`/config`, `/cron`, `/kv`, `/queues`, `/settings/...`),
@@ -747,13 +747,14 @@ export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 's
 export function projectTabFor(loc: { pathname: string; hash: string }, href: string): ProjectTab | undefined {
   const path = loc.pathname.replace(/\/+$/, '')
   if (path === href + '/settings' || path.startsWith(href + '/settings/')) return 'settings'
-  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage'] as const) if (path === `${href}/${sub}`) return sub
+  for (const sub of ['functions', 'config', 'cron', 'kv', 'queues', 'storage'] as const) if (path === `${href}/${sub}`) return sub
   if (path !== href) return undefined
   if (loc.hash.replace(/^#/, '') === 'previews') return 'previews'
   return 'services'
 }
 
 const PROJECT_TAB_PATHS = {
+  functions: '/o/$org/projects/$project/functions',
   config: '/o/$org/projects/$project/config',
   cron: '/o/$org/projects/$project/cron',
   kv: '/o/$org/projects/$project/kv',
@@ -863,6 +864,7 @@ function UpdateBanner({ org }: { org: string }) {
 }
 
 export function AppShell({ org, children }: { org: string; children: React.ReactNode }) {
+  const functionsPage = useRouterState({ select: (state) => /^\/o\/[^/]+\/projects\/[^/]+\/functions\/?$/.test(state.location.pathname) })
   const t = useT()
   const me = useMe()
   const { project, service } = useScope(org)
@@ -883,6 +885,19 @@ export function AppShell({ org, children }: { org: string; children: React.React
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
+
+  // The function editor owns its navigation and scrolling. Keeping it outside the normal
+  // page column gives the code, file tree and debugger the full available viewport.
+  if (functionsPage) return (
+    <div className="flex h-dvh min-h-0 min-w-0 flex-col overflow-hidden bg-surface" data-worker-shell="">
+      <TabsTarget.Provider value={null}>
+        <main id="content" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {children}
+        </main>
+      </TabsTarget.Provider>
+      <CommandMenu org={org} open={cmd} onOpenChange={setCmd} />
+    </div>
+  )
 
   return (
     <div className="flex min-h-dvh flex-col">

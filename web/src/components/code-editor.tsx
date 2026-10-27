@@ -3,7 +3,6 @@ import { CircleX, TriangleAlert } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
 import * as edits from '@/lib/code-edit'
-import { tokenizeEnv } from '@/lib/dotenv'
 import { useEngine, type EngineLang, type Tok } from '@/lib/highlight'
 
 // A small code editor: a transparent <textarea> (the real input: caret, selection, IME, undo,
@@ -90,17 +89,9 @@ export function PanelHeader({
 const LH = 22 // line height, px (~1.7 at 13px)
 const PAD = 12 // top/bottom and left padding, px
 const OVERSCAN = 8
-const ENGINE: Partial<Record<CodeLanguage, EngineLang>> = { json: 'json', yaml: 'yaml', shell: 'bash' }
-const ENV_COLOR: Record<string, string> = {
-  comment: 'var(--hl-comment)',
-  keyword: 'var(--hl-keyword)',
-  key: 'var(--hl-key)',
-  punct: 'var(--hl-punct)',
-  string: 'var(--hl-string)',
-  escape: 'var(--hl-escape)',
-  value: 'var(--hl-value)',
-  masked: 'var(--hl-masked)',
-}
+// Highlights' Bash lexer covers .env assignments, exports, comments and multiline quotes.
+// Parsing, validation and masked-value handling stay in lib/dotenv and lib/env-doc.
+const ENGINE: Partial<Record<CodeLanguage, EngineLang>> = { json: 'json', yaml: 'yaml', shell: 'bash', dotenv: 'bash' }
 
 // Shared by the textarea and the highlighted layer: any difference misaligns the caret.
 const textCls = 'font-mono text-[13px] leading-[22px] [font-variant-ligatures:none] [tab-size:2] whitespace-pre'
@@ -133,7 +124,7 @@ function guidesAt(lines: string[], i: number): number {
   return Math.floor(ind / INDENT)
 }
 
-/** Line tokens for the visible range: the engine's incremental tokenizer, the .env tokenizer, or plain. */
+/** Line tokens for the visible range: the engine's incremental tokenizer, or plain text. */
 function useLineTokens(language: CodeLanguage, value: string, lines: string[]): (i: number) => Tok[] {
   const lang = ENGINE[language]
   const engine = useEngine(!!lang)
@@ -146,8 +137,6 @@ function useLineTokens(language: CodeLanguage, value: string, lines: string[]): 
     },
     [],
   )
-  const env = React.useMemo(() => (language === 'dotenv' ? tokenizeEnv(value) : null), [language, value])
-  if (env) return (i) => (env[i] ?? []).map((t) => ({ text: t.text, color: t.kind ? ENV_COLOR[t.kind] : undefined, italic: t.kind === 'comment' || t.kind === 'masked' || undefined }))
   if (engine && lang) {
     if (!live.current || live.current.lang !== lang) {
       live.current?.doc.dispose()

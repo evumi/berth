@@ -225,6 +225,15 @@ func (r *run) execute(ctx context.Context) error {
 	}
 	r.red = r.red.Add(red...)
 	r.vars = vars
+	if svc.Source.Type == core.SourceWorker {
+		doc, err := r.os.WorkerRevision(ctx, svc.ProjectID, r.dep.CommitSHA)
+		if err != nil {
+			return fmt.Errorf("Worker revision missing: %w", err)
+		}
+		if doc.Database == "libsql" && (vars["LIBSQL_URL"] == "" || vars["LIBSQL_AUTH_TOKEN"] == "") {
+			return errors.New("bind a libSQL database or configure LIBSQL_URL and LIBSQL_AUTH_TOKEN in this environment")
+		}
+	}
 
 	n := svc.Replicas
 	if err := r.to(ctx, core.DeployStarting, fmt.Sprintf("Starting %d instance(s) of %s (%s strategy).", n, r.image, svc.Strategy)); err != nil {
@@ -288,6 +297,9 @@ func (r *run) resolveImage(ctx context.Context) error {
 		if err != nil {
 			return errors.New("the deployment to roll back to no longer exists")
 		}
+		if src.ServiceID != r.svc.ID {
+			return errors.New("source deployment belongs to another service")
+		}
 		if src.Image == "" {
 			return fmt.Errorf("deployment %s has no image to roll back to", src.ID)
 		}
@@ -317,7 +329,7 @@ func (r *run) resolveImage(ctx context.Context) error {
 		return nil
 	}
 	switch r.svc.Source.Type {
-	case core.SourceGit:
+	case core.SourceGit, core.SourceWorker:
 		return r.build(ctx)
 	case core.SourceImage, core.SourceDatabase:
 		if r.svc.Source.Image == "" {
@@ -349,6 +361,24 @@ func commitSuffix(sha string) string {
 
 func (r *run) build(ctx context.Context) error {
 	node, err := r.o.placer.BuildNode(ctx)
+	// Without a registry the image must be built on the node holding this Worker's data.
+	// A removed volume node is an error: silently creating an empty database loses data.
+	if r.svc.Source.Type == core.SourceWorker && r.o.reg == nil {
+		pin, pinErr := r.volumeNode(ctx)
+		if pinErr != nil {
+			return pinErr
+		}
+		if pin != "" {
+			n, e := r.o.store.System().Node(ctx, pin)
+			if e != nil {
+				return e
+			}
+			if n.Status != core.NodeOnline || !n.Worker {
+				return errors.New("Worker data node is offline; restore connectivity before publishing")
+			}
+			node, err = *n, nil
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("no node is available to build on: %w", err)
 	}
@@ -356,19 +386,29 @@ func (r *run) build(ctx context.Context) error {
 		return err
 	}
 	repoURL, token := r.svc.Source.RepoURL, ""
-	if cs, ok := r.o.git.(GitCloneSource); ok {
-		repoURL, token, err = cs.GitClone(ctx, r.svc)
+	var buildSecrets map[string]string
+	var worker *store.WorkerDocument
+	if r.svc.Source.Type == core.SourceWorker {
+		worker, err = r.os.WorkerRevision(ctx, r.svc.ProjectID, r.dep.CommitSHA)
+		if err != nil {
+			return fmt.Errorf("worker revision is missing: %w", err)
+		}
 	} else {
-		token, err = r.o.git.GitToken(ctx, r.svc)
+		if cs, ok := r.o.git.(GitCloneSource); ok {
+			repoURL, token, err = cs.GitClone(ctx, r.svc)
+		} else {
+			token, err = r.o.git.GitToken(ctx, r.svc)
+		}
+		if err != nil {
+			return fmt.Errorf("could not get access to the repository: %w", err)
+		}
+		var bred []string
+		buildSecrets, bred, err = r.o.secrets.ResolveBuild(ctx, r.os, r.env.ID, r.svc.ID)
+		if err != nil {
+			return fmt.Errorf("could not load build variables: %w", err)
+		}
+		r.red = r.red.Add(append(bred, token)...)
 	}
-	if err != nil {
-		return fmt.Errorf("could not get access to the repository: %w", err)
-	}
-	secrets, bred, err := r.o.secrets.ResolveBuild(ctx, r.os, r.env.ID, r.svc.ID)
-	if err != nil {
-		return fmt.Errorf("could not load build variables: %w", err)
-	}
-	r.red = r.red.Add(append(bred, token)...)
 
 	// Rule 7: the commit is fixed when the deployment is queued (previews.PinDeployment). The
 	// environment's head is never read here: a fork push may have replaced it with a commit
@@ -401,12 +441,25 @@ func (r *run) build(ctx context.Context) error {
 
 	bctx, cancel := context.WithTimeout(ctx, r.o.cfg.BuildTimeout)
 	defer cancel()
-	res, err := r.o.call(bctx, node.ID, &agentpb.PanelMessage{RequestId: reqID, Cmd: &agentpb.PanelMessage_Build{Build: &agentpb.Build{
+	buildReq := &agentpb.Build{
 		OrgId: r.dep.OrgID, ProjectId: r.svc.ProjectID, ServiceId: r.svc.ID, DeploymentId: r.dep.ID,
 		RepoUrl: repoURL, Ref: ref, GitToken: token, Subdir: r.svc.Source.Subdir,
-		DockerfilePath: r.svc.Source.DockerfilePath, Image: tag, BuildSecrets: secrets,
+		DockerfilePath: r.svc.Source.DockerfilePath, Image: tag, BuildSecrets: buildSecrets,
 		Redact: r.red.Values(), Push: push,
-	}}})
+	}
+	if worker != nil {
+		buildReq.Ref = ""
+		buildReq.WorkerFiles = map[string]string{}
+		for _, f := range worker.Files {
+			buildReq.WorkerFiles[f.Path] = f.Content
+		}
+		buildReq.WorkerDependencies = worker.Dependencies
+		buildReq.WorkerRevision = worker.Revision
+		buildReq.WorkerDatabase = worker.Database
+		buildReq.WorkerLockfile = worker.Lockfile
+	}
+	res, err := r.o.call(bctx, node.ID, &agentpb.PanelMessage{RequestId: reqID, Cmd: &agentpb.PanelMessage_Build{Build: buildReq}})
+
 	// Give trailing log chunks a moment to arrive before closing the stream.
 	select {
 	case <-fwdDone:
@@ -425,6 +478,14 @@ func (r *run) build(ctx context.Context) error {
 		return fmt.Errorf("build failed: %w", err)
 	}
 	br := res.GetBuild()
+	if worker != nil {
+		if br.GetWorkerLockfile() == "" || br.GetCommitSha() != worker.Revision {
+			return errors.New("node agent did not return a locked Worker build; update the agent")
+		}
+		if err := r.os.SetWorkerLockfile(ctx, r.svc.ProjectID, worker.Revision, br.GetWorkerLockfile()); err != nil {
+			return fmt.Errorf("could not pin Worker dependencies: %w", err)
+		}
+	}
 	image := br.GetImage()
 	if image == "" {
 		image = tag
@@ -599,8 +660,8 @@ func (r *run) volumeNode(ctx context.Context) (string, error) {
 	n, err := r.o.store.System().Node(ctx, pin)
 	switch {
 	case errors.Is(err, core.ErrNotFound) || err == nil && !n.Worker && n.CertSerial == "":
-		if r.svc.Platform == core.PlatformStorage {
-			return "", fmt.Errorf("object storage volume node %s is unavailable; restore its data before moving the service", pin)
+		if r.svc.Platform == core.PlatformStorage || r.svc.Source.Type == core.SourceWorker {
+			return "", fmt.Errorf("data volume node %s is unavailable; restore its data before moving the service", pin)
 		}
 		r.event(ctx, "", fmt.Sprintf("Warning: the service's volumes were on node %s, which has been removed. The service starts with new, empty volumes on another node.", pin))
 		if err := r.os.SetVolumeNode(ctx, r.svc.ID, r.env.ID, ""); err != nil {
@@ -816,6 +877,10 @@ func (r *run) env_() map[string]string {
 	env := make(map[string]string, len(r.vars)+5)
 	for k, v := range r.vars {
 		env[k] = v
+	}
+	if r.svc.Source.Type == core.SourceWorker {
+		env["BERTH_SQLITE_PATH"] = "/data/worker.sqlite"
+		env["BERTH_WORKER_REVISION"] = r.dep.CommitSHA
 	}
 	env["BERTH_SERVICE"] = r.svc.Slug
 	env["BERTH_ENVIRONMENT"] = r.env.Name
@@ -1341,7 +1406,8 @@ func (r *run) rolling(ctx context.Context) error {
 // recreate stops the old version first (stateful services, one copy of a volume at a time).
 // Everything that does not need the old version gone (placement, the environment network, the
 // image pull) happens before the stop, while the deployment can still be cancelled, so the
-// outage is only stop + start + health check, and a failed pull leaves the old version serving.
+// a failed pull leaves the old version serving. The outage still includes withdrawing and
+// confirming routes, stopping, creating/starting, health checks, and publishing the new routes.
 func (r *run) recreate(ctx context.Context) error {
 	nodes, err := r.place(ctx, r.svc.Replicas)
 	if err != nil {

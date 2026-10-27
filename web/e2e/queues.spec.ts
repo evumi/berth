@@ -195,6 +195,7 @@ test.describe('queues', () => {
     await dlq.getByRole('button', { name: /^查看 / }).first().click()
     const msg = page.getByTestId('queue-message')
     await expect(msg.getByTestId('message-body')).toContainText('"template"')
+    await expect(msg.getByTestId('message-body').locator('span[style*="--hl-key"]', { hasText: '"template"' })).toBeVisible()
     await expect(msg.getByText(Q.message.secretNote)).toBeVisible()
     await page.keyboard.press('Escape')
 

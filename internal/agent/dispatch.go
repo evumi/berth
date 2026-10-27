@@ -151,7 +151,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			if d.jobSem != nil {
 				sem = d.jobSem
 			}
-		case *agentpb.PanelMessage_InvokeHttp:
+		case *agentpb.PanelMessage_InvokeHttp, *agentpb.PanelMessage_InvokeWorkerHttp:
 			if d.httpSem != nil {
 				sem = d.httpSem
 			}
@@ -467,6 +467,11 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_InvokeHttp:
 		return d.invokeHTTP(ctx, c.InvokeHttp)
+	case *agentpb.PanelMessage_InvokeWorkerHttp:
+		if c.InvokeWorkerHttp.GetExpectedContainerId() == "" {
+			return &agentpb.CommandResult{Error: "worker invocation requires a container identity"}
+		}
+		return d.invokeHTTP(ctx, c.InvokeWorkerHttp)
 
 	case *agentpb.PanelMessage_Build:
 		return d.build(ctx, id, c.Build)

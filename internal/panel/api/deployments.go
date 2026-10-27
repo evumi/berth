@@ -103,6 +103,14 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID}
+	if svc.Source.Type == core.SourceWorker {
+		doc, err := os.WorkerDocument(ctx, svc.ProjectID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		d.CommitSHA = doc.Revision
+	}
 	if req.Ref != "" {
 		if svc.Source.Type != core.SourceGit || !shaRe.MatchString(req.Ref) {
 			s.writeError(w, r, invalid("ref", "ref must be a commit SHA (7 to 40 lowercase hex characters) of a git service"))
@@ -112,7 +120,7 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	// Rule 7: a preview deployment names its commit now (the environment's approved head for
 	// the pull request's repository), never "whatever the environment points at" at build time.
-	if env.Kind == core.EnvPreview {
+	if env.Kind == core.EnvPreview && svc.Source.Type != core.SourceWorker {
 		var err error
 		if s.d.Previews != nil {
 			_, err = s.d.Previews.PinDeployment(ctx, os, env, svc, d)

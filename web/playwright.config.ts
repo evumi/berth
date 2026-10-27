@@ -13,6 +13,7 @@ export default defineConfig({
   retries: 1,
   reporter: 'list',
   use: {
+    channel: process.env.PW_CHANNEL,
     baseURL: `http://127.0.0.1:${PORT}`,
     locale: 'zh-CN',
     timezoneId: 'Asia/Shanghai',

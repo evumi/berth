@@ -1,6 +1,6 @@
 import { Link, Outlet, createFileRoute, useNavigate, useRouterState } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { ArrowLeft, ArrowUpRight, Layers, Rocket } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, Braces, Layers, Rocket } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
 import { useT } from '@/i18n'
@@ -14,6 +14,7 @@ import { SourceIcon, SourceLine } from '@/components/source'
 import { Button } from '@/components/ui/button'
 import { NativeSelect } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
+import { useWorkerText } from '@/components/worker/text'
 
 const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'terminal', 'settings'] as const
 export type ServiceTab = (typeof SERVICE_TABS)[number]
@@ -45,6 +46,7 @@ const ALL_TABS = [
   { to: '/o/$org/services/$service', key: 'overview', exact: true },
   { to: '/o/$org/services/$service/deployments', key: 'deployments' },
   { to: '/o/$org/services/$service/logs', key: 'logs' },
+  { to: '/o/$org/projects/$project/functions', key: 'functions', worker: true },
   // Viewers never get a terminal; members see the tab and why it may be off for them.
   { to: '/o/$org/services/$service/terminal', key: 'terminal', member: true },
   { to: '/o/$org/services/$service/connection', key: 'connection', db: true },
@@ -58,6 +60,7 @@ const ALL_TABS = [
 
 function ServiceLayout() {
   const t = useT()
+  const w = useWorkerText()
   const { org, service } = Route.useParams()
   const search = Route.useSearch()
   const envSearch = search.env ? { env: search.env } : {}
@@ -77,6 +80,7 @@ function ServiceLayout() {
   const onDeploymentDetail = /\/deployments\/[^/]+\/?$/.test(path)
   // Database services are never public: connection and backups instead of domains.
   const isDb = svc.source.type === 'database'
+  const isWorker = svc.source.type === 'worker'
 
   const deploy = useMutation({
     mutationFn: () => api.deploy(org, svc.id, { environment_id: env.id }),
@@ -163,7 +167,14 @@ function ServiceLayout() {
                 </a>
               </Button>
             )}
-            {can(role, 'member') && (
+            {isWorker ? (
+              <Button asChild variant="primary">
+                <Link to="/o/$org/projects/$project/functions" params={{ org, project: svc.project_id }}>
+                  <Braces />
+                  {w.openWorkspace}
+                </Link>
+              </Button>
+            ) : can(role, 'member') && (
               <Button variant="primary" loading={deploy.isPending} onClick={() => deploy.mutate()} disabled={env.status === 'pending_approval'}>
                 {!deploy.isPending && <Rocket />}
                 {st?.status ? t.service.redeploy : t.service.deploy}
@@ -199,7 +210,12 @@ function ServiceLayout() {
       )}
 
       <ScopeTabs label={svc.name}>
-        {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('member' in tab) || can(role, 'member'))).map((tab) => {
+        {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member'))).map((tab) => {
+          if (tab.key === 'functions') return (
+            <Link key={tab.key} to={tab.to} params={{ org, project: svc.project_id }} className={scopeTabCls(false)}>
+              <span>{w.title}</span>
+            </Link>
+          )
           const href = tab.to.replace('$org', org).replace('$service', service)
           const active = 'exact' in tab ? path === href || path === href + '/' : path.startsWith(href)
           return (

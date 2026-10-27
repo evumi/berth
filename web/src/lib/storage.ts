@@ -1,4 +1,4 @@
-import { request } from './api'
+import { API_BASE, request } from './api'
 import type { Domain, List, PanelDnsCheck } from './types'
 
 export type StorageStatus = 'none' | 'provisioning' | 'ready' | 'failed' | 'disabled'
@@ -103,6 +103,8 @@ export const storageApi = {
   updateBucket: (c: StorageContext, bucket: string, body: { public?: boolean; cors?: StorageCorsRule[] }) => request<StorageBucket>(bucketPath(c, bucket), { method: 'PATCH', body, query: query(c) }),
   objects: (c: StorageContext, bucket: string, prefix: string, cursor?: string) => request<StorageObjects>(`${bucketPath(c, bucket)}/objects`, { query: { ...query(c), prefix, cursor, limit: 100 } }).then((v) => ({ ...v, items: v.items ?? [], prefixes: v.prefixes ?? [] })),
   presign: (c: StorageContext, bucket: string, body: { key: string; method: 'GET' | 'PUT'; content_type?: string; expires_seconds?: number }) => request<StoragePresign>(`${bucketPath(c, bucket)}/presign`, { method: 'POST', body, query: query(c) }),
+  upload: (c: StorageContext, bucket: string, key: string, file: Blob, overwrite = false) => request<void>(`${bucketPath(c, bucket)}/objects/content`, { method: 'PUT', rawBody: file, query: { ...query(c), key, overwrite } }),
+  contentUrl: (c: StorageContext, bucket: string, key: string, preview = false) => `${API_BASE}${bucketPath(c, bucket)}/objects/content?${new URLSearchParams({ environment: c.environment, key, preview: String(preview) })}`,
   deleteObjects: (c: StorageContext, bucket: string, keys: string[]) => request<void>(`${bucketPath(c, bucket)}/objects/delete`, { method: 'POST', body: { keys }, query: query(c) }),
   bind: (c: StorageContext, body: { service_id: string; bucket: string; permission: StoragePermission }) => request<StorageBinding>(`${path(c)}/bindings`, { method: 'POST', body, query: query(c) }),
   unbind: (c: StorageContext, binding: string) => request<void>(`${path(c)}/bindings/${enc(binding)}`, { method: 'DELETE', query: query(c) }),

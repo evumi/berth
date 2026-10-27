@@ -1625,7 +1625,8 @@ All paths below start at `/orgs/{org}/projects/{project}/storage`. Optional
 `?environment=<environment_id>` selects a bucket/binding environment; omitted means production.
 Bucket parameters are Berth bucket **IDs**, not bucket names. The public S3 endpoint is shared
 by project environments; buckets and application identities are scoped to one environment.
-Viewer role can list metadata; mutations and signing URLs require member role and CSRF.
+Viewer role can list metadata; file contents, mutations and signing URLs require member role.
+Mutating requests require CSRF protection; content GETs require the current authenticated session.
 
 | Method | Path | Body / result |
 |---|---|---|
@@ -1634,6 +1635,8 @@ Viewer role can list metadata; mutations and signing URLs require member role an
 | POST | `/buckets` | `{name, existing?: bool}`. Private by default. New buckets allow the panel origins for browser transfers. Adopting an existing backend bucket requires the source environment and preserves settings. |
 | PATCH | `/buckets/{bucket}` | `{public?, cors?}`. CORS rules use `AllowedOrigins`, `AllowedMethods`, `AllowedHeaders`, `ExposeHeaders`, `MaxAgeSeconds`. Public means anonymous GetObject, not bucket listing or writes. |
 | GET | `/buckets/{bucket}/objects` | `?prefix=&cursor=&limit=100`; `{items, prefixes, next}`. |
+| PUT | `/buckets/{bucket}/objects/content` | Raw file body, `?key=<encoded-key>&overwrite=false`. Requires known Content-Length, at most 256 MiB. Content-Type defaults to application/octet-stream. Returns 204; duplicate preflight returns 409 unless overwrite=true. |
+| GET | `/buckets/{bucket}/objects/content` | `?key=<encoded-key>&preview=false`. Authenticated same-origin streamed download. `preview=true` permits inline PNG/JPEG/GIF/WebP/AVIF only; all other MIME types remain attachments. |
 | POST | `/buckets/{bucket}/presign` | `{key, method: "GET"\|"PUT", content_type?, expires_seconds?}` → `{url, method, headers, expires_at}`. Default 900 seconds; maximum 3600. Browser sends returned headers and omits panel cookies. Already issued URLs remain usable until expiry. |
 | POST | `/buckets/{bucket}/objects/delete` | `{keys: [...]}` → 204. |
 | POST | `/bindings` | `{service_id, bucket, permission: "read"\|"write"}` → binding. Redeploy the application to receive its reserved runtime variables. One active binding per application/environment. |
@@ -1646,6 +1649,21 @@ Viewer role can list metadata; mutations and signing URLs require member role an
 | PUT | `/endpoint` | `{domain_id}` selects an API alias belonging to this project's source environment. Requires an issued, deployed, valid covering certificate; returns the updated storage view. Redeploy bound applications to update `BERTH_S3_ENDPOINT`. |
 | POST | `/domains/{domain}/dns-check` | Member-only DNS check after project/environment authorization. Returns `{domain, status, resolved, expected, message}`; rate-limited and CSRF protected. |
 | DELETE | `/domains/{domain}` | Removes a custom bucket domain or inactive custom API alias. The default and effective primary endpoint cannot be deleted. |
+
+The dashboard file manager uses the same-origin content endpoints, so its uploads, previews and
+downloads do not need bucket CORS or a relaxed panel CSP. CORS settings apply to applications
+that upload directly to S3. The existing presign API remains available for those integrations.
+Content responses use no-store, nosniff and a sandbox CSP; HTML and SVG are always downloaded
+as application/octet-stream attachments and never rendered as panel-origin documents.
+
+Creating a folder uploads an empty object with a trailing slash. Listing a folder omits its
+own marker; recursive replica scans retain markers. Directory upload preserves the selected
+folder name and relative paths, with up to 1,000 files per selection and sequential transfers.
+Browsers omit empty subdirectories; create those with New folder. Partial failures remain
+visible and manual retry skips successful files. There is no automatic retry of uncertain writes.
+The duplicate check serializes panel writes but is not an atomic condition against independent
+S3 clients. Transfers have a ten-minute limit and share the panel's three-slot replica budget.
+Use an application S3 SDK for larger objects or multipart/resumable workflows.
 
 Application variables are injected only at deployment dispatch:
 `BERTH_S3_ENDPOINT`, `BERTH_S3_REGION`, `BERTH_S3_BUCKET`, `BERTH_S3_ACCESS_KEY_ID`,
@@ -1674,3 +1692,45 @@ archiving revokes its identities, makes its buckets private and retires its stor
 and synchronization targets before resume is allowed. Retained bucket names are not reused;
 resume starts with new bucket bindings. Previously issued URLs still expire at their original
 deadline.
+
+## Project Workers
+
+Paths start at `/orgs/{org}/projects/{project}/worker`. Viewer can read; member + CSRF is
+required to create, save, deploy and invoke. No operation executes tenant JavaScript on the
+panel. `database` is `sqlite` (default local persistent volume) or `libsql` (existing linked
+`LIBSQL_URL` / `LIBSQL_AUTH_TOKEN`, or explicit environment variables).
+
+| Method | Suffix | Request / result |
+| --- | --- | --- |
+| GET | `` | WorkerDocument; 404 if not initialized. |
+| POST | `` | `{database?}` creates one fixed Worker service, manual `preview` environment and starter files; returns 201 WorkerDocument. Existing Worker returns 409. |
+| PUT | `` | `{revision,files:[{path,content}],dependencies:{package:version},database}` compares the current revision, validates and saves an immutable source version. Stale revision → 409. Database mode cannot change. Returns WorkerDocument. |
+| GET | `/versions` | `{items:[...]}` newest 30 revision metadata; file contents and lock omitted. |
+| GET | `/versions/{revision}` | Full immutable WorkerDocument source for inspection or loading into the editor; lock omitted. |
+| POST | `/deploy` | `{environment_id,revision?,source_deployment_id?}` queues selected immutable source (current draft if revision omitted). `source_deployment_id` promotes the selected ready/live preview image to production; it must belong to this service and revision. Returns 201 Deployment. |
+| POST | `/invoke` | `{environment_id,method,path,headers?,body?}` invokes a live instance in the selected environment; relative absolute path only, no arbitrary URL or `/__berth` endpoint. Returns `{status,duration_ms,body,error,headers,truncated}`. |
+
+WorkerDocument contains `org_id`, `project_id`, `service_id`, `revision` (64 hex SHA256),
+`files`, `dependencies`, `database`, `created_at`, and `service` with ordinary environment
+summaries. Dependency lock is server-managed and never accepted in a save. Source limits:
+128 files, 256 KiB/file, 1 MiB total, 64 registry dependencies. Allowed modules and route rules:
+[WORKERS.md](WORKERS.md). Validation returns 422; two files mapping to the same path are refused.
+
+For published-source comparisons, a Worker's deployment `commit_sha` is its immutable source
+revision. Fetch both sides with `/versions/{revision}`; this lookup is not restricted to the
+latest 30 summary entries. The workbench finds earlier successful deployments with the existing
+service deployment pagination, scoped to the selected environment and `live,superseded` statuses.
+Comparisons include source files and dependency/database declarations; they exclude lockfiles,
+environment values and built-in runtime/image contents.
+
+Invocations accept GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS, body at most 1 MiB, 30-second timeout,
+first 4 KiB of response, no redirect following; `truncated` is conservatively true at the snippet
+limit. Headers/body/errors are redacted by the agent; response is `Cache-Control: no-store`.
+This API requires an active agent and live instance (503 otherwise). Secrets never appear in
+source API responses unless a user explicitly put them into source; use encrypted variables.
+
+Generic deployment endpoints also pin a Worker's current draft. Generic service PATCH cannot
+change a Worker into another source type, replace its command/volume, enable volume overlap,
+change port or scale beyond one replica. Environment variables, resource budgets, domains and
+logs use existing APIs. Publishing is recreate and may briefly interrupt service. Production
+promotion keeps the same image but uses production variables and its independent named volume.

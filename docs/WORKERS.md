@@ -1,0 +1,151 @@
+# 轻函数 Worker
+
+在新项目中选择 **Worker / 轻函数**，进入「函数」工作台：左边管理源码和 npm 依赖，中间编辑 TypeScript，右边发送 HTTP 请求，底部查看日志和部署记录。不需要 Git 仓库。一个项目环境运行一个 Bun 进程和容器，多个函数共享该进程；项目和环境之间沿用 Berth 的容器、网络、变量和存储隔离。同项目的函数不是相互隔离的安全主体。
+
+工作台使用独立的全屏布局，文件树、编辑器和调试区分别滚动。日志面板位于编辑器下方，可以收起；顶部可以切换环境、保存或发布，也可以返回项目。窄屏通过「文件 / 代码 / HTTP 调试」切换面板。
+
+已有项目从服务列表进入 Worker，再点击「云函数」（位于「日志」后、「终端」前）或「打开工作台」。项目总览不重复显示云函数导航。
+
+服务页的「日志」和「终端」同样适用于 Worker。选择与工作台相同的环境后，日志显示该环境运行实例的 stdout/stderr，终端进入该实例的容器；未部署的环境没有可连接实例。工作台下方的简易日志与服务日志复用同一日志接口。终端沿用现有权限：所有者可用，成员需要团队开启终端权限，只读成员不可用。终端内修改容器文件不会更新编辑器草稿或保存版本；发布仍以工作台保存的源码为准。
+
+## 编辑器类型提示
+
+编辑器使用 TypeScript 官方 Language Service，在浏览器的独立 Web Worker 中分析当前项目，包括尚未保存的文件。服务器不运行额外的语言服务进程；分析不会执行函数源码，也不会从 CDN 或 npm 自动获取类型。
+
+- 输入成员名或 `.` 显示补全，`Ctrl+Space` 主动触发；补全面板显示参数和返回类型。
+- 语法和类型错误显示下划线，悬停查看原因；悬停符号查看类型及文档。类型签名使用与平台代码展示相同的 Highlights 引擎和主题配色，保留多行结构。
+- `F12` 或 `Cmd/Ctrl+点击` 跳转到本项目内的定义，支持 `@/` 导入和未保存的跨文件修改。悬停本项目的导入路径也会显示「打开文件」按钮，可直接点击；普通单击仍用于定位编辑光标。
+- `Cmd/Ctrl+S` 保存草稿。类型检查只是编辑辅助，不替代运行测试，也不阻止保存或发布。
+
+内置类型包括标准 Web API、与运行时版本对应的 Bun 类型，以及从本仓库 SDK 源码生成的 `@evumi/berth` 类型，覆盖函数上下文、生命周期、Queues/Alarms 和文档数据库。`Bun.env` 会提示平台变量名称，但值始终是可缺省的字符串；提示不表示该项目已经启用相应能力，也不会读取变量值。显式添加 `@evumi/berth-config` 依赖后可获得配置 SDK 提示。
+
+平台 SDK 的导入路径和符号可以打开只读类型声明，查看方法、参数和返回值；关闭后回到原源码，未保存内容保持不变。声明不是 SDK 运行源码，不加入项目文件或发布版本。Bun 和标准库仍通过悬停查看类型。
+
+目前不加载其他 npm 依赖的类型，因此第三方包即使能正常安装运行，编辑器也可能报告找不到模块，也不会提供虚假的文件跳转。退出项目会终止分析 Worker；语言服务加载或分析失败时可重试，基础编辑和保存仍可使用。
+
+## 文件与请求
+
+| 文件 | HTTP 路径 |
+| --- | --- |
+| `functions/index.ts` | `/` |
+| `functions/hello.ts` | `/hello` |
+| `functions/users/index.ts` | `/users` |
+| `functions/users/[id].ts` | `/users/:id` |
+| `lib/*.ts`、`lib/*.js`、`lib/*.json` | 共享代码，没有路由 |
+| `__interceptor__.ts` | 请求拦截器和生命周期 |
+| `events.ts` 或 `events.js` | 已有 SDK 的 Cron / Queue / Alarm 事件处理器 |
+
+每个路由文件至少导出一个 `GET`、`POST`、`PUT`、`PATCH`、`DELETE`、`HEAD` 或 `OPTIONS`。选择最具体路径后，不支持的方法返回 405 和 `Allow`；不会继续匹配较宽泛的动态路径。HEAD 未定义时使用 GET 的状态和响应头并丢弃响应体；OPTIONS 未定义时默认返回 204 和 `Allow`。CORS 由应用的拦截器设置。
+
+```ts
+// functions/users/[id].ts
+import type { FunctionContext } from '@evumi/berth/worker'
+import { db } from '@/lib/db'
+
+export async function GET(ctx: FunctionContext) {
+  const user = await db.collection('users').findOne({ _id: ctx.params.id })
+  return user ?? Response.json({ error: 'Not found' }, { status: 404 })
+}
+
+export async function PATCH(ctx: FunctionContext) {
+  const { name } = await ctx.request.json()
+  if (typeof name !== 'string') return new Response('Invalid name', { status: 400 })
+  return db.collection('users').updateOne({ _id: ctx.params.id }, { $set: { name } })
+}
+```
+
+`ctx.request` 是标准 Request，`ctx.params` 是路由参数，`ctx.query` 是 URLSearchParams。返回对象会变成 JSON，字符串变成文本，undefined 变成 204；Response 和流可以直接返回。请求体上限 10 MiB。
+
+`@/` 固定指向本项目根目录，例如 `import { GET } from '@/functions/hello'`。这是普通模块调用，不会再次经过 HTTP 或拦截器；可直接传递当前 ctx，也可把共享业务逻辑移入 `lib/`。没有跨项目源码导入接口。容器只包含该版本的源码与依赖；访问其他公开 HTTP 服务仍是普通应用网络请求。
+
+## 请求前后与生命周期
+
+```ts
+// __interceptor__.ts
+import type { FunctionContext, Next, WorkerRuntime } from '@evumi/berth/worker'
+
+export function onStart(runtime: WorkerRuntime) {
+  runtime.state.set('requestCount', 0)
+}
+
+export default async function (ctx: FunctionContext, next: Next) {
+  const started = performance.now()
+  ctx.state.set('requestId', crypto.randomUUID())
+  ctx.runtime.state.set('requestCount', Number(ctx.runtime.state.get('requestCount')) + 1)
+  // 可直接返回 Response，拒绝或提前完成请求。
+  const result = await next(ctx)
+  const response = new Response(result.body, result)
+  response.headers.set('X-Request-Id', String(ctx.state.get('requestId')))
+  response.headers.set('Server-Timing', `app;dur=${performance.now() - started}`)
+  return response
+}
+
+export function onError(error: unknown, ctx: FunctionContext) {
+  // 不把异常栈或变量值返回给访问者。
+  return Response.json({ error: 'Request failed', requestId: ctx.state.get('requestId') }, { status: 500 })
+}
+
+export async function onStop(runtime: WorkerRuntime) {
+  // 关闭本进程连接；不能用这个钩子保证关键业务数据落盘。
+}
+```
+
+- `next(ctx)` 最多调用一次，防止同一请求重复产生副作用。
+- `ctx.state` 每次请求新建，不在并发请求之间共享。
+- `ctx.runtime.state` 是该进程共享的 Map；重启、发布、崩溃后清空。不要把它当持久数据库，也不要用它承诺跨进程锁或计数。
+- 所有用户 HTTP 请求（含 404、405、默认 OPTIONS）经过拦截器。平台健康检查和签名事件走独立入口，不经过 HTTP 拦截器。
+- 模块顶层在启动 import 时执行，早于 onStart。onStart 成功后才开始监听；失败则启动失败。SIGTERM/SIGINT 开始后，包括旧 keep-alive 连接在内的新请求返回 503，已开始的请求继续排空，再调用 onStop。排空和 onStop 共用 8 秒上限；SIGKILL/断电不会执行 onStop。
+- 异常会写入容器日志并经现有 agent 脱敏；默认 HTTP 500 不返回堆栈。onError 自己失败时也返回通用 500。
+
+## 依赖和版本
+
+Bun 直接运行 TS，无需先编译 JavaScript 或生成可执行二进制。部署时由平台生成固定 Dockerfile、package.json、tsconfig 和路由清单，使用固定版本和 digest 的 Bun 镜像。依赖在隔离的 BuildKit 中通过 `bun install --ignore-scripts` 安装；应用请求期间使用 `--no-install`，不会临时下载包。依赖安装脚本未开启，因此依赖必须支持这种安装方式。
+
+编辑器支持最多 128 个文件、单文件 256 KiB、总源码 1 MiB、64 个 npm 依赖。包名和版本只接受 npm registry 形式，不支持 git/file/URL 依赖。平台 SDK 内置在构建上下文；其他包在依赖面板添加。`@evumi/berth` 不能被用户依赖覆盖。
+
+保存只更新草稿并创建内容哈希版本，不改变运行中的代码。发布固定整个项目版本；首次成功构建的 bun.lock 写入该版本，此后 frozen install。仅修改源码且依赖声明未变时沿用已固定的 lock。两个编辑器同时保存时，旧 revision 收到 409，不会覆盖新内容。平台运行时和内置 SDK 随 Berth 版本升级，升级后重新构建可能包含新的平台代码；晋升已测试镜像可保持完全相同的代码和依赖。
+
+在工作台底部的「发布历史」中，已上线版本可打开「对比源码」。默认以同环境前一次成功发布为基线，也可选择更早的已发布版本，或显式从空白查看全部源码。对比按部署记录的 `commit_sha` 读取两个固定快照，不使用当前草稿，也不混入另一环境的发布；打开或关闭对比不会修改编辑内容。
+
+文件增删和修改使用现有 `@pierre/diffs` 展示，TypeScript、JavaScript 和 JSON 复用 Highlights 引擎与主题，支持并排和统一视图。依赖声明、数据库模式单独展示为配置差异。快照读取失败会显示错误，不会替换成空文件。这是源码和依赖声明的比较，不包含运行时变量、数据库数据、构建锁文件、平台运行时或内置 SDK 的镜像差异。
+
+先发布 preview 并调试，再晋升到 production，可复用正在运行、相同源码版本的预览镜像。环境变量在目标环境启动时注入，数据不复制。默认一个副本、recreate 更新，有短暂停机；不承诺 Cloudflare isolate 级别的冷启动或每请求独立隔离。生产和预览各有独立命名卷。没有镜像仓库时镜像只能在构建节点使用；已有卷的 Worker 在卷节点构建。跨节点晋升需要镜像仓库，卷节点离线时不会偷偷创建空数据库。
+
+## SQLite / libSQL 文档数据库
+
+默认模板提供 `@/lib/db`，在当前环境的持久卷 `/data/worker.sqlite` 上调用 `openBunDocumentStore`。它使用 WAL + synchronous=FULL。也可直接 import `Database` from `bun:sqlite` 自己写 SQL；直接使用时要自行设置需要的持久性和 busy timeout。
+
+创建时选择 libSQL，可链接项目里已有的 libSQL 数据库，或在当前环境设置 `LIBSQL_URL`、`LIBSQL_AUTH_TOKEN`。模板安装 `@libsql/client` 并调用 `openLibSQLDocumentStore`。本地 `bun:sqlite` 无法连接远端 libSQL。数据库模式创建后固定，避免把切换驱动误当作迁移数据；更换数据库需显式迁移。远端 preview/production 应绑定不同数据库或凭据；手动填写同一 URL/token 就是在主动共享数据。
+
+```ts
+import { db } from '@/lib/db'
+
+const users = db.collection('users')
+await users.insertOne({ name: 'Ada', age: 28, profile: { city: 'Shanghai' } })
+await users.createIndex({ age: 1 })
+const rows = await users.find({ age: { $gte: 18 }, 'profile.city': 'Shanghai' })
+  .sort({ age: -1 }).limit(20).toArray()
+await users.updateOne({ _id: rows[0]._id }, { $inc: { visits: 1 }, $set: { active: true } })
+```
+
+这是 MongoDB 风格的有限查询 API，转换成带参数的 SQLite JSON SQL；没有 MongoDB 服务，也不要求用户预定义表结构。支持 insertOne、find/findOne、countDocuments、updateOne、deleteOne、createIndex；比较/组合运算和边界见 [SDK 文档](../sdk/js-berth/README.md)。不支持完整 MongoDB wire protocol、聚合流水线或任意对象/数组比较。集合是查询命名空间，项目/环境安全边界是数据库文件或远端凭据。索引仍然影响性能；免 schema 不等于免索引。
+
+无确认的写入不会自动重试。SQL 和文档接口共用数据库时不要修改 SDK 的 `_berth_documents` 内部表约束。默认读取 100 条、上限 1000，文档最大 1 MiB；更新的 `$inc` 使用单条 SQL，类型错误时整个更新失败。完整基准、原始结果和复现步骤见 [benchmark](../sdk/js-berth/bench/README.md)。
+
+## 现有项目能力与运维
+
+KV、Queues/Alarms、Cron、S3 保持现有项目能力和 SDK。变量仍通过 `Bun.env` 读取。`events.ts` 可导出 SDK 的 queue/alarm/scheduled handlers，平台签名入口为 `/__berth/events`；将队列/闹钟的消费者路径或 Cron HTTP 路径指向它，并沿用现有签名验证。普通 HTTP Cron 也可直接调用任意函数路径。平台保留整个 `/__berth` 命名空间，源码路由不能占用它。
+
+调试器只访问所选环境的正在运行的托管实例，不访问任意 URL、不跟随重定向。调试请求体最多 1 MiB、响应显示前 4 KiB，响应/错误继续脱敏；流式响应应直接访问真实 URL 验证。访问测试器需要项目成员权限，源码只读沿用 viewer 权限。
+
+本地 SQLite 跟随项目环境的命名卷，发布/重建容器保留数据；删除服务/项目或按已有策略归档 preview 会删除对应卷。控制面灾备不包含应用命名卷中的 SQLite 文件；需另行备份数据，不支持自动跨节点复制或丢盘恢复。平台日志不记录源码和依赖秘密，但源码本身对项目查看者可见，密钥应放变量而非源码。
+
+Worker 的手动 preview 独立于 Git PR 预览。混合项目的新 Git PR 环境不会隐式发布 Worker 草稿；已部署的 Worker 环境唤醒时复用其原版本。
+
+## 并发与容量
+
+单个项目环境的一个 Bun 进程可以同时处理多个 HTTP 请求。每次请求有独立的 `ctx.state`；模块变量和 `ctx.runtime.state` 由该进程的全部函数共享。异步等待可以交错执行，但同步 SQLite 查询、长循环和 JSON 解析仍占用同一个 JS 线程。跨 `await` 的应用级“先读后改”不是原子操作；计数使用 SDK 的 `$inc` 或 SQL 原子更新。
+
+默认限制为每容器 128 MiB、0.25 CPU，CPU/内存可在服务设置中调整。当前所有 Worker 模式都限制一个环境一个副本，包含远端 libSQL 模式。多个项目可以分布到多个节点；这不等于一个项目已经支持跨节点多副本。本地 SQLite 固定在卷所在节点，生产和预览使用不同卷。同环境并发发布会串行替换：确认旧实例停止后才启动新实例；旧实例停止失败时发布失败，不会让两个版本同时写同一卷。
+
+容量应以目标节点和隔离运行时的 HTTP 压测为准。SDK 微基准不包含 gVisor、容器 CPU 配额、请求调度、磁盘提交和入口网络。仓库提供 `TestWorkerConcurrentDensity`，分别测 JSON HTTP、SQLite WAL/FULL 写入、多个独立项目的内存/CPU，以及停止和替换期间的成功写入持久性。用同一个固定 fixture 在实际节点上测量；节点本机 loopback 成绩不代表 Traefik/TLS/mesh 的端到端成绩。完整方法和结果见 [Worker benchmark](WORKER-BENCHMARK.md)。

@@ -26,44 +26,46 @@ type acmeToken struct {
 type Store struct {
 	mu sync.Mutex
 
-	users         map[string]*core.User
-	sessions      map[string]sessionRow
-	orgs          map[string]*core.Org
-	members       map[string]map[string]core.Membership // org -> user -> m
-	orgKeys       map[string]*core.OrgKey
-	joinTokens    map[string]*core.JoinToken // by hex hash
-	nodes         map[string]*core.Node
-	certs         map[string]*core.Certificate
-	settings      map[string][]byte
-	acme          map[string]acmeToken
-	metrics       []store.MetricPoint
-	installs      map[string]*core.GitHubInstallation
-	projects      map[string]*core.Project
-	envs          map[string]*core.Environment
-	services      map[string]*core.Service
-	variables     map[string]*core.Variable
-	domains       map[string]*core.Domain
-	deployments   map[string]*core.Deployment
-	events        map[string][]core.DeployEvent
-	buildLogs     map[string][]byte
-	instances     map[string]*core.Instance
-	audit         []core.AuditEntry
-	data          *dataTables                      // P2 tables (data.go), created on first use
-	external      map[string]*store.ExternalAccess // service id -> row (external.go)
-	holds         map[string]*store.ExternalHold   // instance id -> external port hold (external.go)
-	dbKeys        map[string]*store.DatabaseKey    // service|env -> row (dbkeys.go), created on first use
-	p1            p1Tables                         // GitHub + previews (previews.go)
-	shares        map[string]*core.ShareLink       // preview protection (sharelinks.go), created on first use
-	volumeNodes   map[string]string                // org|service|env -> node (pins.go), created on first use
-	cfg           configTables                     // project config (config.go)
-	removals      map[string]core.Removal          // durable cleanup queue (teardown.go), created on first use
-	caps          capTables                        // project capabilities and Valkey (capabilities.go)
-	qs            *queueTables                     // queue definitions and environment secrets (queues.go)
-	cron          cronTables                       // cron (cron.go)
-	https         map[string]*store.HTTPSConfig
-	platformHTTPS *store.HTTPSConfig
-	apiTokens     map[string]*store.APIToken // project API tokens (apitokens.go), created on first use
-	objectStorage map[string]*store.ProjectObjectStorage
+	users          map[string]*core.User
+	sessions       map[string]sessionRow
+	orgs           map[string]*core.Org
+	members        map[string]map[string]core.Membership // org -> user -> m
+	orgKeys        map[string]*core.OrgKey
+	joinTokens     map[string]*core.JoinToken // by hex hash
+	nodes          map[string]*core.Node
+	certs          map[string]*core.Certificate
+	settings       map[string][]byte
+	acme           map[string]acmeToken
+	metrics        []store.MetricPoint
+	installs       map[string]*core.GitHubInstallation
+	projects       map[string]*core.Project
+	envs           map[string]*core.Environment
+	services       map[string]*core.Service
+	variables      map[string]*core.Variable
+	domains        map[string]*core.Domain
+	deployments    map[string]*core.Deployment
+	events         map[string][]core.DeployEvent
+	buildLogs      map[string][]byte
+	instances      map[string]*core.Instance
+	audit          []core.AuditEntry
+	data           *dataTables                      // P2 tables (data.go), created on first use
+	external       map[string]*store.ExternalAccess // service id -> row (external.go)
+	holds          map[string]*store.ExternalHold   // instance id -> external port hold (external.go)
+	dbKeys         map[string]*store.DatabaseKey    // service|env -> row (dbkeys.go), created on first use
+	p1             p1Tables                         // GitHub + previews (previews.go)
+	shares         map[string]*core.ShareLink       // preview protection (sharelinks.go), created on first use
+	volumeNodes    map[string]string                // org|service|env -> node (pins.go), created on first use
+	cfg            configTables                     // project config (config.go)
+	removals       map[string]core.Removal          // durable cleanup queue (teardown.go), created on first use
+	caps           capTables                        // project capabilities and Valkey (capabilities.go)
+	qs             *queueTables                     // queue definitions and environment secrets (queues.go)
+	cron           cronTables                       // cron (cron.go)
+	https          map[string]*store.HTTPSConfig
+	platformHTTPS  *store.HTTPSConfig
+	apiTokens      map[string]*store.APIToken // project API tokens (apitokens.go), created on first use
+	objectStorage  map[string]*store.ProjectObjectStorage
+	workerDrafts   map[string]*store.WorkerDocument
+	workerVersions map[string]*store.WorkerDocument
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.
@@ -957,6 +959,23 @@ func (o *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 		return notFound("service", d.ServiceID) // as sqlite (foreign key)
 	} else if sv.Deleting {
 		return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)
+	}
+	if svc := o.s.services[d.ServiceID]; svc.Source.Type == core.SourceWorker {
+		if d.CommitSHA == "" {
+			for _, live := range o.s.deployments {
+				if live.OrgID == o.org && live.ServiceID == svc.ID && live.EnvironmentID == d.EnvironmentID && live.Status == core.DeployLive {
+					d.CommitSHA = live.CommitSHA
+					break
+				}
+			}
+			if d.CommitSHA == "" {
+				return core.ErrInvalid
+			}
+		}
+		doc := o.s.workerVersions[svc.ProjectID+"/"+d.CommitSHA]
+		if doc == nil || doc.OrgID != o.org || doc.ServiceID != svc.ID {
+			return core.ErrNotFound
+		}
 	}
 	d2 := cp(d)
 	d2.OrgID = o.org

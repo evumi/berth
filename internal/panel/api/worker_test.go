@@ -1,0 +1,177 @@
+package api
+
+import (
+	"context"
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+	"strings"
+	"testing"
+)
+
+func TestWorkerEditorSnapshotsPublishAndIsolation(t *testing.T) {
+	h := newHarness(t)
+	world := setupWorld(t, h)
+	c := world.owner
+	var project struct {
+		Project core.Project     `json:"project"`
+		Env     core.Environment `json:"production_environment"`
+	}
+	c.must(201, "POST", "/orgs/"+world.orgA+"/projects", map[string]string{"name": "Functions"}, &project)
+	root := "/orgs/" + world.orgA + "/projects/" + project.Project.ID + "/worker"
+	var doc workerView
+	c.must(201, "POST", root, map[string]string{}, &doc)
+	if doc.Database != "sqlite" || len(doc.Revision) != 64 || doc.Service.Source.Type != core.SourceWorker || doc.Service.Replicas != 1 || !doc.Service.Stateful {
+		t.Fatalf("bad Worker %+v", doc)
+	}
+	old := doc.Revision
+	var preview string
+	for _, e := range doc.Service.Environments {
+		if e.Name == "preview" {
+			preview = e.EnvironmentID
+		}
+	}
+	if preview == "" {
+		t.Fatal("missing manual preview")
+	}
+	c.must(409, "POST", root, map[string]string{}, nil)
+	req := workerWrite{Revision: old, Files: doc.Files, Dependencies: doc.Dependencies, Database: doc.Database}
+	req.Files = append(req.Files, store.WorkerFile{Path: "functions/users/[id].ts", Content: "export function GET(ctx) { return ctx.params }"})
+	c.must(200, "PUT", root, req, &doc)
+	if doc.Revision == old {
+		t.Fatal("revision unchanged")
+	}
+	c.must(409, "PUT", root, req, nil)
+	req.Revision = doc.Revision
+	req.Files = append(req.Files, store.WorkerFile{Path: "../escape.ts", Content: "bad"})
+	c.must(422, "PUT", root, req, nil)
+	var dep core.Deployment
+	c.must(201, "POST", root+"/deploy", map[string]string{"environment_id": preview, "revision": old}, &dep)
+	if dep.CommitSHA != old {
+		t.Fatal("queued deployment not pinned")
+	}
+	var generic core.Deployment
+	c.must(201, "POST", "/orgs/"+world.orgA+"/services/"+doc.Service.ID+"/deployments", map[string]string{"environment_id": preview}, &generic)
+	if generic.CommitSHA != doc.Revision {
+		t.Fatal("generic deployment missing revision")
+	}
+	c.must(422, "PATCH", "/orgs/"+world.orgA+"/services/"+doc.Service.ID, map[string]any{"replicas": 2}, nil)
+	c.must(422, "PATCH", "/orgs/"+world.orgA+"/services/"+doc.Service.ID, map[string]any{"source": map[string]string{"type": "image", "image": "nginx:alpine"}}, nil)
+	// Neither an arbitrary URL nor the platform event endpoint is a debug target.
+	for _, path := range []string{"https://elsewhere.test/", "//elsewhere.test/", "/__berth/events"} {
+		c.must(422, "POST", root+"/invoke", map[string]string{"environment_id": preview, "method": "GET", "path": path}, nil)
+	}
+	h.createUser("worker-other@example.com", "worker other long password")
+	outsider := h.login("worker-other@example.com", "worker other long password")
+	outsider.must(404, "GET", root, nil, nil)
+}
+func TestWorkerCanonicalSnapshotAndRejectCollision(t *testing.T) {
+	a := starterWorker("sqlite")
+	b := starterWorker("sqlite")
+	b.Files[0], b.Files[1] = b.Files[1], b.Files[0]
+	da, e := workerSnapshot(a)
+	if e != nil {
+		t.Fatal(e)
+	}
+	db, e := workerSnapshot(b)
+	if e != nil || da.Revision != db.Revision {
+		t.Fatal("hash depends on order", e)
+	}
+	a.Files = append(a.Files, store.WorkerFile{Path: "functions/index.js", Content: "export function GET(){}"})
+	if _, e = workerSnapshot(a); e == nil || !strings.Contains(e.Error(), "collision") {
+		t.Fatalf("collision %v", e)
+	}
+}
+
+func TestWorkerPromotionUsesExactImageAndRecreationReusesPreview(t *testing.T) {
+	h := newHarness(t)
+	world := setupWorld(t, h)
+	c := world.owner
+	ctx := context.Background()
+	var p struct {
+		Project core.Project     `json:"project"`
+		Env     core.Environment `json:"production_environment"`
+	}
+	c.must(201, "POST", "/orgs/"+world.orgA+"/projects", map[string]string{"name": "Promote"}, &p)
+	root := "/orgs/" + world.orgA + "/projects/" + p.Project.ID + "/worker"
+	var doc workerView
+	c.must(201, "POST", root, map[string]string{}, &doc)
+	var preview string
+	for _, e := range doc.Service.Environments {
+		if e.Name == "preview" {
+			preview = e.EnvironmentID
+		}
+	}
+	os := h.db.Org(world.orgA)
+	source := &core.Deployment{ServiceID: doc.Service.ID, EnvironmentID: preview, Status: core.DeployLive, CommitSHA: doc.Revision, Image: "registry.test/worker:tested"}
+	must(t, os.CreateDeployment(ctx, source))
+	var promoted core.Deployment
+	c.must(201, "POST", root+"/deploy", map[string]string{"environment_id": p.Env.ID, "source_deployment_id": source.ID, "revision": doc.Revision}, &promoted)
+	if promoted.Image != source.Image || promoted.RollbackOf != source.ID || promoted.CommitSHA != source.CommitSHA {
+		t.Fatal("promotion rebuilt or changed source")
+	}
+	c.must(409, "POST", root+"/deploy", map[string]string{"environment_id": preview, "source_deployment_id": source.ID}, nil)
+	req := workerWrite{Revision: doc.Revision, Database: doc.Database, Files: append(doc.Files, store.WorkerFile{Path: "functions/new.ts", Content: "export function GET(){ return 1 }"}), Dependencies: doc.Dependencies}
+	c.must(200, "PUT", root, req, &doc)
+	c.must(409, "POST", root+"/deploy", map[string]string{"environment_id": p.Env.ID, "source_deployment_id": source.ID}, nil)
+	// Deleting just the Worker leaves the project environments; initialization must work again.
+	must(t, os.DeleteService(ctx, doc.Service.ID))
+	c.must(201, "POST", root, map[string]string{}, &doc)
+	found := 0
+	for _, e := range doc.Service.Environments {
+		if e.Kind == core.EnvPreview {
+			found++
+			if e.EnvironmentID != preview {
+				t.Fatal("duplicated manual preview")
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatal("wrong previews", found)
+	}
+}
+
+type workerInvoker struct {
+	request        *agentpb.InvokeHTTP
+	wrongContainer bool
+}
+
+func (a *workerInvoker) Send(_ context.Context, _ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	a.request = m.GetInvokeWorkerHttp()
+	if a.request == nil {
+		return &agentpb.CommandResult{}, nil
+	}
+	cid := a.request.ExpectedContainerId
+	if a.wrongContainer {
+		cid = "old-agent-or-wrong-container"
+	}
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_InvokeHttp{InvokeHttp: &agentpb.InvokeHTTPResult{Status: 200, ContainerId: cid, BodySnippet: []byte("ok")}}}, nil
+}
+func TestWorkerTesterBindsContainerAndEnvironment(t *testing.T) {
+	h := newHarness(t)
+	world := setupWorld(t, h)
+	c := world.owner
+	ctx := context.Background()
+	var p struct {
+		Project core.Project     `json:"project"`
+		Env     core.Environment `json:"production_environment"`
+	}
+	c.must(201, "POST", "/orgs/"+world.orgA+"/projects", map[string]string{"name": "Invoke"}, &p)
+	root := "/orgs/" + world.orgA + "/projects/" + p.Project.ID + "/worker"
+	var doc workerView
+	c.must(201, "POST", root, map[string]string{}, &doc)
+	os := h.db.Org(world.orgA)
+	dep := &core.Deployment{ServiceID: doc.Service.ID, EnvironmentID: p.Env.ID, Status: core.DeployLive, CommitSHA: doc.Revision, Image: "tested"}
+	must(t, os.CreateDeployment(ctx, dep))
+	in := &core.Instance{DeploymentID: dep.ID, NodeID: "node-worker", ContainerID: "container-worker", State: core.InstanceHealthy, BackendAddr: "127.0.0.1:12345"}
+	must(t, os.CreateInstance(ctx, in))
+	agent := &workerInvoker{}
+	h.s.d.DatabaseAgent = agent
+	r := c.must(200, "POST", root+"/invoke", map[string]string{"environment_id": p.Env.ID, "method": "PATCH", "path": "/users/1", "body": "{}"}, nil)
+	if r.header.Get("Cache-Control") != "no-store" || agent.request.ExpectedContainerId != in.ContainerID || agent.request.BackendAddr != in.BackendAddr {
+		t.Fatal("lost target identity")
+	}
+	c.must(404, "POST", root+"/invoke", map[string]string{"environment_id": world.prod, "method": "GET", "path": "/"}, nil)
+	agent.wrongContainer = true
+	c.must(503, "POST", root+"/invoke", map[string]string{"environment_id": p.Env.ID, "method": "GET", "path": "/"}, nil)
+}

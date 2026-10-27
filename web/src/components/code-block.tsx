@@ -64,6 +64,12 @@ export function CodeLines({ code, lines }: { code: string; lines: Tok[][] | null
   )
 }
 
+/** Inline code uses the same tokenizer and inert text nodes as full code blocks. */
+export function InlineCode({ code, language, className }: { code: string; language: CodeBlockLanguage; className?: string }) {
+  const lines = useHighlighted(code, language)
+  return <code className={className} data-code-inline={language}><CodeLines code={code} lines={lines} /></code>
+}
+
 export function CodeBlock({
   code,
   language = 'text',

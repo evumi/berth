@@ -1,3 +1,5 @@
+import { workerApi, workerKeys } from '@/lib/worker'
+import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueries, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
@@ -12,9 +14,9 @@ import { Dot, PageHeader, statusTone } from '@/components/common'
 import { SourceIcon, sourceLabel } from '@/components/source'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Field, IconInput, Input } from '@/components/ui/input'
+import { Field, IconInput, Input, NativeSelect } from '@/components/ui/input'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/menu'
-import { EmptyState, Skeleton } from '@/components/ui/feedback'
+import { EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { Tile } from '@/components/ui/card'
 
 export const Route = createFileRoute('/o/$org/')({
@@ -191,14 +193,26 @@ function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: b
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [name, setName] = React.useState('')
+  const w = useWorkerText()
+  const [template, setTemplate] = React.useState<'empty' | 'worker'>('empty')
+  const [database, setDatabase] = React.useState<'sqlite' | 'libsql'>('sqlite')
   const m = useMutation({
-    mutationFn: () => api.createProject(org, name.trim()),
+    mutationFn: async () => {
+      const res = await api.createProject(org, name.trim())
+      if (template === 'worker') {
+        try {
+          const doc = await workerApi.create(org, res.project.id, database)
+          qc.setQueryData(workerKeys.document(org, res.project.id), doc)
+        } catch { toast(w.enableError) }
+      }
+      return res
+    },
     onSuccess: (res) => {
       void qc.invalidateQueries({ queryKey: qk.projects(org) })
       qc.setQueryData(qk.project(org, res.project.id), res.project)
       onOpenChange(false)
       setName('')
-      navigate({ to: '/o/$org/projects/$project', params: { org, project: res.project.id } })
+      navigate({ to: template === 'worker' ? '/o/$org/projects/$project/functions' : '/o/$org/projects/$project', params: { org, project: res.project.id } })
     },
   })
   return (
@@ -217,14 +231,23 @@ function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: b
       >
         <form
           id="new-project"
+          className="flex flex-col gap-5"
           onSubmit={(e) => {
             e.preventDefault()
             if (name.trim()) m.mutate()
           }}
         >
+          <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={w.template}>
+            {(['empty', 'worker'] as const).map((kind) => <label key={kind} className="flex cursor-pointer items-start gap-2 rounded-md border border-border-light p-3 has-checked:border-primary has-checked:bg-fill-weak">
+              <input type="radio" name="project-template" value={kind} disabled={m.isPending} checked={template === kind} onChange={() => setTemplate(kind)} className="mt-1 accent-primary" />
+              <span><span className="block text-sm font-medium text-title">{kind === 'worker' ? w.template : w.standard}</span><span className="mt-1 block text-xs leading-relaxed text-helper">{kind === 'worker' ? w.templateHint : w.standardHint}</span></span>
+            </label>)}
+          </div>
+          {template === 'worker' && <Field label={w.database} htmlFor="worker-new-database" hint={database === 'libsql' ? w.dbHint : w.databaseFixed}><NativeSelect id="worker-new-database" value={database} disabled={m.isPending} onChange={(e) => setDatabase(e.target.value as 'sqlite' | 'libsql')}><option value="sqlite">SQLite</option><option value="libsql">libSQL</option></NativeSelect></Field>}
           <Field label={t.projects.name} htmlFor="project-name" error={m.error ? errorText(t, m.error) : undefined}>
             <Input
               id="project-name"
+              disabled={m.isPending}
               autoFocus
               placeholder={t.projects.namePlaceholder}
               value={name}

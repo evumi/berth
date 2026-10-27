@@ -1,3 +1,4 @@
+import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
@@ -49,7 +50,7 @@ function toValues(s: Service) {
 
 /** Services with volumes (not databases) choose between stateful and sharing their volumes. */
 function overlapApplies(s: Service) {
-  return s.source.type !== 'database' && (s.volumes?.length ?? 0) > 0
+  return s.source.type !== 'database' && s.source.type !== 'worker' && (s.volumes?.length ?? 0) > 0
 }
 
 /**
@@ -64,6 +65,7 @@ function effectiveStateful(s: Service, v: { stateful: boolean; volumeOverlap: bo
 
 function SettingsTab() {
   const t = useT()
+  const w = useWorkerText()
   const { org, svc, envs } = useServiceEnv()
   const role = useOrgRole(org)
   const canWrite = can(role, 'member')
@@ -116,9 +118,10 @@ function SettingsTab() {
   const dirty = useStore(form.store, (s) => s.isDirty)
   const stateful = effectiveStateful(svc, v)
   const isDb = svc.source.type === 'database'
+  const isWorker = svc.source.type === 'worker'
   // Databases are always stateful (the API enforces it), so they get no switch for it.
   const toggles: ('public' | 'stateful' | 'volumeOverlap')[] = ['public']
-  if (!isDb) toggles.push(overlapApplies(svc) ? 'volumeOverlap' : 'stateful')
+  if (!isDb && !isWorker) toggles.push(overlapApplies(svc) ? 'volumeOverlap' : 'stateful')
 
   const del = useMutation({
     mutationFn: () => api.deleteService(org, svc.id),
@@ -134,7 +137,7 @@ function SettingsTab() {
     <form.Field name={name} validators={validate ? { onChange: ({ value }) => validate(value) } : undefined}>
       {(f) => (
         <Field label={label} hint={hint} htmlFor={`s-${name}`} error={fieldError(f)}>
-          <Input id={`s-${name}`} disabled={!canWrite} value={f.state.value} onBlur={f.handleBlur} onChange={(e) => f.handleChange(e.target.value)} aria-invalid={!!fieldError(f)} className="font-mono" />
+          <Input id={`s-${name}`} disabled={!canWrite || (isWorker && name === 'healthPath')} value={f.state.value} onBlur={f.handleBlur} onChange={(e) => f.handleChange(e.target.value)} aria-invalid={!!fieldError(f)} className="font-mono" />
         </Field>
       )}
     </form.Field>
@@ -174,7 +177,7 @@ function SettingsTab() {
             <form.Field name="command">
               {(f) => (
                 <Field label={t.wizard.command} hint={t.wizard.commandHint}>
-                  <CommandEditor id="s-command" disabled={!canWrite} value={f.state.value} onChange={(x) => f.handleChange(x)} />
+                  <CommandEditor id="s-command" disabled={!canWrite || isWorker} value={f.state.value} onChange={(x) => f.handleChange(x)} />
                 </Field>
               )}
             </form.Field>
@@ -207,8 +210,8 @@ function SettingsTab() {
       >
         <div className="flex flex-col gap-6">
           <div className="grid gap-5 sm:grid-cols-2">
-            {num('port', t.wizard.port, t.wizard.portHint)}
-            {num('replicas', t.wizard.replicasLabel, t.wizard.replicasHint, stateful)}
+            {num('port', t.wizard.port, t.wizard.portHint, isWorker)}
+            {num('replicas', t.wizard.replicasLabel, isWorker ? w.runtimeHint : t.wizard.replicasHint, stateful || isWorker)}
             {num('cpu', t.wizard.cpu)}
             {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
             {num('memoryMb', t.wizard.memory)}
@@ -227,7 +230,7 @@ function SettingsTab() {
                         type="button"
                         role="radio"
                         aria-checked={active}
-                        disabled={!canWrite || (stateful && s !== 'recreate')}
+                        disabled={!canWrite || isWorker || (stateful && s !== 'recreate')}
                         onClick={() => f.handleChange(s)}
                         className={cn(
                           'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',

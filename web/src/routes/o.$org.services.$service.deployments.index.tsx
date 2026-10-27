@@ -17,6 +17,7 @@ import { Card } from '@/components/ui/card'
 import { TableSkeleton } from '@/components/ui/data-table'
 import { EmptyState } from '@/components/ui/feedback'
 import { NativeSelect } from '@/components/ui/input'
+import { useWorkerText } from '@/components/worker/text'
 
 // The filters live in the URL: ?env (the layout's environment, which the header picker sets;
 // absent = all environments) and ?status. Links, Back and the detail page's back link keep them.
@@ -34,6 +35,7 @@ const ACTIVE: readonly DeployStatus[] = STATUS_GROUPS.active
 
 function DeploymentsList() {
   const t = useT()
+  const w = useWorkerText()
   const { org, svc, envs } = useServiceEnv()
   // Deployments of closed previews stay listed; label them from the full environment list.
   const allEnvs = useQuery(q.environments(org, svc.project_id)).data?.items ?? envs
@@ -169,7 +171,7 @@ function DeploymentsList() {
               }
             />
           ) : (
-            <EmptyState icon={Rocket} title={t.deployments.emptyTitle} body={t.deployments.emptyBody} />
+            <EmptyState icon={Rocket} title={t.deployments.emptyTitle} body={svc.source.type === 'worker' ? w.deployFromWorkspace : t.deployments.emptyBody} />
           )
         ) : (
           <ul className="divide-y divide-border-light">

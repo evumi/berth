@@ -1,4 +1,4 @@
-import { Box, Database, GitBranch } from 'lucide-react'
+import { Box, Braces, Database, GitBranch } from 'lucide-react'
 import type { Service, Source } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -12,6 +12,7 @@ export function GitHubMark({ className }: { className?: string }) {
 
 export function sourceLabel(s: Source): string {
   if (s.type === 'git') return (s.repo_url ?? '').replace(/^https:\/\/(www\.)?(github\.com\/)?/, '').replace(/\.git$/, '')
+  if (s.type === 'worker') return 'Worker'
   if (s.type === 'image') return s.image ?? ''
   if (s.type === 'database') return `${s.database_kind ?? 'db'} ${s.database_version ?? ''}`.trim()
   return s.compose_service ?? 'compose'
@@ -19,7 +20,7 @@ export function sourceLabel(s: Source): string {
 
 export function SourceIcon({ service, className }: { service: Pick<Service, 'source' | 'stateful'>; className?: string }) {
   const Icon =
-    service.source.type === 'database' || service.stateful ? Database : service.source.type === 'git' ? GitHubMark : Box
+    service.source.type === 'worker' ? Braces : service.source.type === 'database' || service.stateful ? Database : service.source.type === 'git' ? GitHubMark : Box
   return (
     <span className={cn('grid size-9 shrink-0 place-items-center rounded-[10px] border border-border-light bg-surface shadow-xs', className)}>
       <Icon className="size-4 text-subtitle" />

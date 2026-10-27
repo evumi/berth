@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
 import { CopyButton, Segmented } from './common'
 import { CodeDiff, useWideDiff } from './code-diff'
+import { InlineCode } from './code-block'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './ui/menu'
 
 // "Differences" for two JSON documents: counts by kind, the line diff (split or stacked, wrap
@@ -139,10 +140,10 @@ function ChangedPaths({ changes, testId }: { changes: PathChange[]; testId?: str
                 >
                   {c.kind === 'changed' ? (
                     <>
-                      {compactValue(c.before, 28)} <span className="text-helper">→</span> {compactValue(c.after, 28)}
+                      <InlineCode code={compactValue(c.before, 28)} language="json" /> <span className="text-helper">→</span> <InlineCode code={compactValue(c.after, 28)} language="json" />
                     </>
                   ) : (
-                    compactValue(c.kind === 'added' ? c.after : c.before)
+                    <InlineCode code={compactValue(c.kind === 'added' ? c.after : c.before)} language="json" />
                   )}
                 </div>
               </div>

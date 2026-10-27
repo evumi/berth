@@ -32,6 +32,23 @@ func TestMigrationRenamedOnMainIsNotReapplied(t *testing.T) {
 	db2.Close()
 }
 
+func TestWorkerPreviewMigrationIsNotReapplied(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "berth.db")
+	db, err := Open(path)
+	must(t, err)
+	_, err = db.db.Exec(`UPDATE schema_migrations SET version = '0032_workers' WHERE version = '0033_workers'`)
+	must(t, err)
+	must(t, db.Close())
+	db, err = Open(path)
+	must(t, err)
+	defer db.Close()
+	var count int
+	must(t, db.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = '0033_workers'`).Scan(&count))
+	if count != 1 {
+		t.Fatal("Worker preview migration was not retained")
+	}
+}
+
 // Cursor pagination over deployments that share created_at must return each row exactly once.
 func TestDeploymentPageTiedTimestamps(t *testing.T) {
 	ctx := context.Background()

@@ -242,3 +242,5 @@ docs/                              架构与 API
 
 
 **DNS 配置归属**：Berth 自动生成的 preview 域名在「设置 → 平台 → 平台 Preview HTTPS」配置 Provider，由平台管理员统一签发和续期；实际层级如 `*.team1.preview.example.com`，不能用 `*.preview.example.com` 覆盖两层子域。业务项目自己的域名在「项目 → 设置 → HTTPS 证书」配置，两个作用域的凭据和申请独立，均支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod。配置步骤见 [HTTPS 指南](docs/PROJECT-HTTPS.md)。
+
+**轻函数 Worker**：新建项目选择 Worker，即可在浏览器中编辑 TS 函数、管理 npm 依赖、按文件路由调试、发布 preview 并晋升同一镜像到 production。每个项目环境一个 Bun 容器，支持 `@/` 导入、`__interceptor__` 请求入口与生命周期、SQLite/libSQL 文档查询 SDK；沿用现有 KV、Cron、Queues/Alarms 和 S3。用法与限制见 [轻函数指南](docs/WORKERS.md)，实测数据见 [文档数据库 benchmark](sdk/js-berth/bench/README.md)。
