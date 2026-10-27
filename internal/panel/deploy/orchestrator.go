@@ -166,7 +166,8 @@ type Orchestrator struct {
 	bcast      chan struct{}            // closed and replaced on every Kick
 	inflight   map[string]bool          // instance ids being created or drained
 	cleanup    map[string][]cleanupItem // node -> queued removals (cleanup.go), mirrored in the store
-	flushing   map[string]bool          // nodes whose queue is being run
+	flushLocks map[string]*sync.Mutex    // one queue run per node at a time; later callers wait
+	loaded     chan struct{}             // closed once Run has loaded the persisted cleanup queue
 	waiting    map[string]bool          // deployments told they wait for a node
 	offline    map[string]*time.Timer   // node -> pending failover (P1)
 	parked     int                      // active runs waiting for route confirmations (no worker slot)
@@ -203,7 +204,7 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
 		offline: map[string]*time.Timer{},
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
-		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushing: map[string]bool{}, waiting: map[string]bool{},
+		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{},
 		kept: map[string]keptInst{}, runs: map[string]*run{},
 		runCtx: context.Background(),
 	}, nil
@@ -234,11 +235,16 @@ func (o *Orchestrator) RefreshRoutes(ctx context.Context) error {
 
 // Run recovers from a previous run, then processes the queue until ctx ends. On return all
 // workers have stopped.
+// Loaded is closed once Run has read the persisted cleanup queue. Anything queued before that
+// could be overwritten by the stale rows Run is reading (only tests start Run concurrently).
+func (o *Orchestrator) Loaded() <-chan struct{} { return o.loaded }
+
 func (o *Orchestrator) Run(ctx context.Context) error {
 	o.mu.Lock()
 	o.runCtx = ctx
 	o.mu.Unlock()
 	o.loadCleanup(ctx)
+	close(o.loaded)
 	o.recover(ctx)
 	o.recoverTeardowns(ctx)
 	kept := o.keptIDs()

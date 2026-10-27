@@ -1,3 +1,4 @@
+// Runs after panel.spec.ts (files run in name order on one devserver): that spec covers first-run setup.
 import { test, expect, type Page } from '@playwright/test'
 
 // Project API tokens for the Cloudflare Queues REST compatibility API against the real panel

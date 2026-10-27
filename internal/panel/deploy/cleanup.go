@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -364,19 +365,21 @@ func (o *Orchestrator) removeData(nodeID string, c cleanupItem) ([]string, bool)
 // still mounted is refused by Docker and stays queued). Failures stay queued. It returns the
 // volumes removed.
 func (o *Orchestrator) flushCleanup(nodeID string) []string {
+	// One run per node at a time. A caller that arrives during a run waits for it and then runs
+	// itself: returning at once would let it believe the queue was handled (teardown reports the
+	// volumes it removed; a test or a reconnect expects the queue drained).
 	o.mu.Lock()
-	if o.flushing[nodeID] {
-		o.mu.Unlock()
-		return nil
+	l := o.flushLocks[nodeID]
+	if l == nil {
+		l = &sync.Mutex{}
+		o.flushLocks[nodeID] = l
 	}
-	o.flushing[nodeID] = true
+	o.mu.Unlock()
+	l.Lock()
+	defer l.Unlock()
+	o.mu.Lock()
 	items := append([]cleanupItem(nil), o.cleanup[nodeID]...)
 	o.mu.Unlock()
-	defer func() {
-		o.mu.Lock()
-		delete(o.flushing, nodeID)
-		o.mu.Unlock()
-	}()
 	rank := func(c cleanupItem) int {
 		switch c.kindOrContainer() {
 		case core.RemoveVolumesKind:

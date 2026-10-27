@@ -515,7 +515,9 @@ func TestClosedPreviewFinishedAtStartup(t *testing.T) {
 // A data removal whose service lives is never sent, and lapses after a while.
 func TestDataRemovalWaitsForItsTarget(t *testing.T) {
 	now := time.Now()
-	e := newTestEnv(t, 1, func(c *Config) { c.Now = func() time.Time { return now } })
+	// No background cleanup loop: a concurrent flush makes this test's flush a no-op ("already
+	// flushing") and the item looks still queued.
+	e := newTestEnv(t, 1, func(c *Config) { c.Now = func() time.Time { return now }; c.CleanupRetry = -1 })
 	e.service("svc_alive", withVolumes)
 	e.o.queueCleanup("node1", cleanupItem{kind: core.RemoveVolumesKind, org: e.org, svc: "svc_alive"})
 	e.o.flushCleanup("node1")

@@ -292,6 +292,8 @@ func (e *tenv) start(opts ...envOpt) {
 	e.o, e.cancel, e.done = o, cancel, make(chan struct{})
 	go func() { _ = o.Run(ctx); close(e.done) }()
 	e.t.Cleanup(e.stop)
+	<-o.Loaded() // tests queue cleanup right away; Run's load of the persisted queue comes first
+
 }
 
 func (e *tenv) stop() {
