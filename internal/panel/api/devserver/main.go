@@ -39,6 +39,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/api"
+	"github.com/evumi/berth/internal/panel/apitokens"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/backups"
 	"github.com/evumi/berth/internal/panel/capabilities"
@@ -51,6 +52,7 @@ import (
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 	"github.com/evumi/berth/internal/panel/webui"
+	"github.com/evumi/berth/internal/queues/cfcompat"
 )
 
 type seeds []string
@@ -168,6 +170,9 @@ func run() error {
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler())
 	mux.Handle("/v1/config/", cfgSvc.PublicHandler())
+	// The Cloudflare-compatible queue API with project API tokens; without agents a queue
+	// answers 503 (the project's Valkey never becomes ready here).
+	mux.Handle(cfcompat.Prefix+"/", apitokens.Handler(&apitokens.Resolver{Store: db, Queues: capMgr, Log: log.With("component", "cfqueues")}))
 	if *devFixtures {
 		mux.HandleFunc("POST /__dev/fixtures", fixtures(db, terms))
 		mux.HandleFunc("POST /__dev/panel-domain-cert", devPanelDomainCert(db, pd))

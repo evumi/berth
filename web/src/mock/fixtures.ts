@@ -1,5 +1,6 @@
 // Realistic in-memory data for VITE_MOCK=1. Shapes follow src/lib/types.ts exactly.
 import type {
+  ApiToken,
   AuditEntry,
   BerthNode,
   CronJob,
@@ -585,6 +586,38 @@ function v(key: string, env: string, last4: string, service_id: string | undefin
     updated_by: 'usr_lin',
   }
 }
+
+/** Project API tokens (Cloudflare Queues REST compatibility); revoked ones are dropped. */
+export const apiTokens: (ApiToken & { project_id: string })[] = [
+  {
+    id: 'tok_billing',
+    project_id: 'prj_shop',
+    name: 'billing-worker',
+    environment_id: 'env_shop_prod',
+    environment_name: 'production',
+    permissions: ['queues:consume'],
+    prefix: 'bat_k3f9q2mz',
+    created_by: 'usr_chen',
+    created_by_email: 'chen@harbor.dev',
+    created_at: ago(60 * 24 * 12),
+    expires_at: new Date(now + 78 * 86_400_000).toISOString(),
+    last_used_at: ago(4),
+  },
+  {
+    id: 'tok_old',
+    project_id: 'prj_shop',
+    name: 'import-script',
+    environment_id: 'env_shop_prod',
+    environment_name: 'production',
+    permissions: ['queues:send'],
+    prefix: 'bat_p7w2a9xd',
+    created_by: 'usr_lin',
+    created_by_email: 'lin@harbor.dev',
+    created_at: ago(60 * 24 * 40),
+    expires_at: ago(60 * 24 * 10),
+    last_used_at: null,
+  },
+]
 
 export const shareLinks: ShareLink[] = [
   shl('shl_1', 'env_shop_pr42', 'web-pr-42.harbor.preview.berth.example.com', 'usr_chen', 'chen@harbor.dev', 60 * 3, 60 * 21),

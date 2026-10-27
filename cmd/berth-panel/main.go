@@ -24,6 +24,7 @@ import (
 	"github.com/evumi/berth/internal/debugsrv"
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/api"
+	"github.com/evumi/berth/internal/panel/apitokens"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/capacity"
@@ -47,6 +48,7 @@ import (
 	"github.com/evumi/berth/internal/panel/updates"
 	"github.com/evumi/berth/internal/panel/webui"
 	"github.com/evumi/berth/internal/queues"
+	"github.com/evumi/berth/internal/queues/cfcompat"
 )
 
 var version = "dev"
@@ -611,6 +613,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
 	mux.Handle("/v1/config/", cfgSvc.PublicHandler())
+	// ---- Cloudflare-compatible queue API (project API tokens; docs/API.md) ----
+	mux.Handle(cfcompat.Prefix+"/", apitokens.Handler(&apitokens.Resolver{Store: db, Queues: capMgr, Log: log.With("component", "cfqueues")}))
+	// ---- end Cloudflare-compatible queue API ----
 	if certMgr != nil {
 		mux.Handle(certs.ChallengePath, certMgr.ChallengeHandler())
 	}

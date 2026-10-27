@@ -9,8 +9,9 @@ means "absent". IDs are opaque strings (prefix + 20 random base32 chars, e.g. `p
   SHA-256 is stored. State-changing requests also need header `X-Berth-CSRF` equal to cookie
   `berth_csrf` (double submit). `berth_csrf` is deliberately **not** HttpOnly (same Secure and
   SameSite flags, same lifetime) so the SPA can read it from `document.cookie`; it is not a
-  credential on its own. Login and setup set both cookies; logout clears both. API tokens for
-  CLI are out of scope until later.
+  credential on its own. Login and setup set both cookies; logout clears both. Project API
+  tokens ("API tokens", under Queues) authenticate only the Cloudflare-compatible queue API at
+  `/client/v4`, never `/api/v1`; API tokens for the panel API (a CLI) are out of scope until later.
 - **Known-device cookie**: a successful login or setup also sets `berth_device` (HttpOnly,
   `SameSite=Strict`, `Path=/api/v1/auth`, 90 days), a value signed with a key derived from the
   panel master key and bound to the user id and email. It is not a credential (it never logs
@@ -1285,7 +1286,9 @@ no fallback). `{q}` is the queue name; the environment is the one the request co
 preview sends to and consumes its own queues and alarms, never production's. The request and
 response fields follow Cloudflare's Queues REST API (`content_type`, `delay_seconds`,
 `batch_size`, `visibility_timeout_ms`, `lease_id`); the SDKs (`@evumi/berth`,
-`github.com/evumi/berth/sdk/go/berth`) wrap them the way Workers bindings look.
+`github.com/evumi/berth/sdk/go/berth`) wrap them the way Workers bindings look. The same
+listener also serves Cloudflare's own REST paths and envelope at `$BERTH_CONFIG_URL/client/v4`
+("Cloudflare Queues compatibility", below), for code that already uses a Cloudflare client.
 
 | Method | Path | Body → answer |
 |---|---|---|
@@ -1338,3 +1341,118 @@ send time in Unix milliseconds; `attempts` starts at 1. The answer settles the b
 
 An alarm (`Berth-Source: alarm`, `Berth-Alarm-Key: <key>`): `{"key", "scheduledTime" (Unix ms),
 "data", "retryCount", "isRetry"}`; 2xx acknowledges it.
+
+### API tokens
+
+Project API tokens let code outside Berth (or outside the panel's session) reach one
+environment's queues through the Cloudflare-compatible API below. A token belongs to a project,
+is scoped to **one environment** and to a set of **permissions**, may expire, is shown **once**,
+is stored as its SHA-256 only, and can be revoked. The secret is `bat_` followed by 43 base64url
+characters (256 random bits); the API shows its first 12 characters as `prefix`.
+
+Permissions: `queues:send` (push and bulk push) and `queues:consume` (pull and ack; Cloudflare's
+pull consumers need read and write for the same reason: acknowledging mutates the queue).
+
+Under `/orgs/{org}/projects/{project}`:
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `.../api-tokens` | viewer: `{items: [token], next: ""}`, newest first. Revoked tokens are not listed; expired ones are (with `expires_at` in the past) |
+| POST | `.../api-tokens` | member: `{name, environment_id, permissions, expires_in_days?}` → 201 `{token, secret}` with `Cache-Control: no-store`. `name` 1–64 characters on one line; `environment_id` an environment of this project (422 `invalid` otherwise); `permissions` a non-empty subset of `queues:send`, `queues:consume`; `expires_in_days` 1–3650, or null / absent for no expiry. 429 `quota_exceeded` past 50 tokens per project that are not revoked. Audited `api_token.create` (`{api_token, name, environment_id, permissions, expires_at}`, never the secret) |
+| DELETE | `.../api-tokens/{token}` | member: revoke → 204 (also when it was revoked already). Takes effect on the next request. Audited `api_token.revoke` |
+
+Token object: `{id, name, environment_id, environment_name, permissions, prefix, created_by,
+created_by_email, created_at, expires_at (null: never), last_used_at (null: never; updated at
+most once a minute)}`. Deleting the environment or the project deletes its tokens.
+
+### Cloudflare Queues compatibility
+
+The message endpoints of Cloudflare's Queues REST API, so code that talks to Cloudflare Queues
+over HTTP from outside a Worker (curl, `fetch`, the official `cloudflare` SDKs) works against
+Berth by changing **only the base URL and the token**. Verified against the Cloudflare API
+reference ([Push Message](https://developers.cloudflare.com/api/resources/queues/subresources/messages/methods/push/),
+[Push Message Batch](https://developers.cloudflare.com/api/resources/queues/subresources/messages/methods/bulk_push/),
+[Pull Queue Messages](https://developers.cloudflare.com/api/resources/queues/subresources/messages/methods/pull/),
+[Acknowledge + Retry Queue Messages](https://developers.cloudflare.com/api/resources/queues/subresources/messages/methods/ack/)),
+the [pull consumers guide](https://developers.cloudflare.com/queues/configuration/pull-consumers/),
+the [error codes](https://developers.cloudflare.com/queues/reference/error-codes/) and
+[limits](https://developers.cloudflare.com/queues/platform/limits/), and the official npm SDK
+`cloudflare` 7.3.0 (`client.queues.messages.push / bulkPush / pull / ack`), which
+`sdk/cf-compat-test` runs against the handler (`TestOfficialCloudflareSDK`).
+
+Two places serve it, with the same handler (`internal/queues/cfcompat`):
+
+| | Base URL | Token | Environment |
+|---|---|---|---|
+| Apps inside Berth | `$BERTH_CONFIG_URL/client/v4` (the agent, next to `/v1/queues`) | `Bearer $BERTH_CONFIG_TOKEN` (both permissions) | the one the request comes from, as for `/v1/queues` |
+| Anything else | `<panel URL>/client/v4` | `Bearer <API token>` | the token's |
+
+With the SDK: `new Cloudflare({ apiToken, baseURL: '<panel URL>/client/v4' })`.
+
+- `{account_id}`: any value is accepted. Put the **project id** there (the Queues page shows
+  it): a Berth project id (`prj_` + 20 characters) that is not the token's project answers 404
+  (`7003`), like an account the token cannot reach.
+- `{queue_id}`: the queue **name** (Berth queues have no separate id). `_alarms` is not a queue.
+- The panel runs the operations through the project Valkey's agent as the admin user (the
+  management path), always inside the environment's prefix; Valkey is never exposed.
+
+| Cloudflare | Berth |
+|---|---|
+| `POST .../messages` `{body, content_type?, delay_seconds?}` | push. Answer `{"success": true, "errors": [], "messages": [], "result": {}}` |
+| `POST .../messages/batch` `{messages: [{body, content_type?, delay_seconds?}], delay_seconds?}` | bulk push; the outer `delay_seconds` applies to messages without their own; validation is all or nothing. `result: {}` |
+| `POST .../messages/pull` `{batch_size?, visibility_timeout_ms?}` | lease up to `batch_size` (default **5**, 1–100) messages for `visibility_timeout_ms` (default 30 000, 1 000–43 200 000). `result: {messages: [{id, lease_id, body, attempts, timestamp_ms, metadata}], message_backlog_count}` |
+| `POST .../messages/ack` `{acks: [{lease_id}], retries: [{lease_id, delay_seconds?}]}` | settle leases. `result: {ackCount, retryCount, warnings}` |
+| `body` with `content_type` `json` (default) | any JSON value |
+| `content_type` `text` | a string, kept as UTF-8 |
+| `content_type` `bytes` | a base64 string (standard alphabet), stored as bytes |
+| `content_type` `v8` | 400 `10203` "v8 serialization is only available between Workers" |
+| pulled `body` | `text`: the string; `json` and `bytes`: base64 of the JSON text / the bytes (as Cloudflare's pull consumers receive them; decode, then `JSON.parse` for json) |
+| pulled `metadata` | `{"CF-Content-Type": "json" \| "text" \| "bytes", "CF-sourceMessageSource": "api"}` |
+| `id` | the Berth message id (`msg_…`) |
+| `lease_id` | the Berth lease `<message id>.<attempt>` (opaque to clients) |
+| `attempts` | deliveries so far, starting at 1 |
+| `timestamp_ms` | when the message was sent, Unix ms |
+| `message_backlog_count` | ready + in flight + delayed (dead letters excluded) |
+| `retries[].delay_seconds` | delay before the message is visible again; absent: the queue's backoff (10 s doubling). A message out of attempts goes to the DLQ and still counts in `retryCount` |
+| `warnings` | `{lease_id: reason}` for each lease that settled nothing (expired and handed out again, already settled, unknown, malformed) |
+| Pull from a queue with a Worker consumer | pull from a `push` queue: 409 `10207` "queue … has a push consumer …; switch it to pull". Pushing to a push queue works (it is delivered by POST as usual) |
+
+Errors use Cloudflare's envelope, `{"success": false, "errors": [{"code", "message"}],
+"messages": [], "result": null}` (the SDKs raise `BadRequestError`, `NotFoundError`, ... with
+`errors[0].code`):
+
+| HTTP | Code | When |
+|---|---|---|
+| 400 | 10107 | the queue id is not a queue name |
+| 400 | 10203 | `content_type` not `json` / `text` / `bytes` (`v8` included), `delay_seconds` out of range |
+| 400 | 10206 | a batch of 0 or more than 100 messages; more than 100 acks or retries |
+| 400 | 10207 | the body does not match the schema (a missing `body`, a text body that is not a string, bad base64, `batch_size` or `visibility_timeout_ms` out of range) |
+| 400 | 10208 | the body is not JSON |
+| 401 | 10000 | no `Authorization: Bearer` header |
+| 403 | 10000 | the token is unknown, expired, revoked, or (node-local) not this environment's |
+| 403 | 10106 | the token lacks the permission (`queues:send` / `queues:consume`) |
+| 404 | 7003 | another project's id as `account_id`; an unknown path |
+| 404 | 10104 | no such queue in the environment, or `queues` is off for the project |
+| 405 | 7001 | not POST |
+| 409 | 10207 | pull from a push queue |
+| 413 | 10204 | a message body above 256 KiB |
+| 413 | 10205 | a request body above 1 MiB (push) or 4 MiB (batch) |
+| 429 | 10250 | rate limited (`Retry-After`): panel 50 requests/s per token (burst 100), failed authentications 5/s per client address; node-local the 200/s bucket shared with config and KV |
+| 429 | 10251 | the project's Valkey memory limit is reached |
+| 429 | 10253 | the environment's daily message limit is reached |
+| 501 | 7003 | `messages/peek` and `messages/purge` (not supported; use the queue's page) |
+| 502 / 503 / 504 | 15000 | the project's Valkey is not running yet (503, `Retry-After: 5`), did not answer (502) or timed out (504) |
+
+Differences from Cloudflare:
+
+- Limits are Berth's: a message body up to **256 KiB** (Cloudflare: 128 KB), `delay_seconds` up
+  to **7 days** on send and retry (Cloudflare: 24 h), a batch request up to 4 MiB (Cloudflare:
+  256 KB), messages per environment and day (default 100,000).
+- An ack after the visibility timeout settles nothing once the message was handed out again (or
+  put back by the 5-second tick); it is reported in `warnings`. Cloudflare accepts late acks.
+- Push and batch answer `result: {}`; Cloudflare's optional best-effort `metadata.metrics` is not
+  returned. `message_backlog_count` is returned by pull.
+- `dedup_id` (Berth's 24 h deduplication) is accepted on push and batch messages as an extension.
+- Queue management (create, list, consumers, purge), `peek` and `purge` are not part of this
+  layer: use the panel API or UI. API tokens are Berth's own (create them in the project
+  settings), not Cloudflare tokens.

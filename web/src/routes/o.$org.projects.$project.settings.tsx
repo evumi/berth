@@ -17,6 +17,7 @@ const SECTIONS = [
   { to: '/o/$org/projects/$project/settings/previews', key: 'previews' },
   { to: '/o/$org/projects/$project/settings/config', key: 'config' },
   { to: '/o/$org/projects/$project/settings/capabilities', key: 'capabilities' },
+  { to: '/o/$org/projects/$project/settings/api-tokens', key: 'apiTokens' },
   { to: '/o/$org/projects/$project/settings/advanced', key: 'advanced' },
 ] as const
 

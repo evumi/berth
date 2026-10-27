@@ -6,7 +6,7 @@ KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，�
 任何语言都能用：KV 用任意 Redis 客户端，其余走 HTTP，不需要运行时或 SDK。
 
 - 一期：能力开关、项目 Valkey、KV、Cron、Queues 和 Alarms 都已实现（顺序见 8）。
-- Queues 和 Alarms 的用法照 Cloudflare：SDK 的形状照 Workers 绑定和 Durable Object 的 alarm，HTTP 字段名照 CF Queues REST API。二期只剩 CF REST 路径的兼容层（见 9）。
+- Queues 和 Alarms 的用法照 Cloudflare：SDK 的形状照 Workers 绑定和 Durable Object 的 alarm，HTTP 字段名照 CF Queues REST API。CF REST 路径的兼容层（二期）已做，见 9.2。
 - 选型背景见 [berth-platform-primitives-evaluation.md](berth-platform-primitives-evaluation.md)，整体评估见 [lite-paas-evaluation.md](lite-paas-evaluation.md)。
 
 接口以 `docs/API.md` 为准，结构以 `docs/ARCHITECTURE.md` 为准（Cron 见 §21，Queues 和 Alarms 见 §22）。
@@ -28,7 +28,7 @@ KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，�
 | 推送的形状 | 照 CF Queues：成批推送。每批最多 `max_batch_size` 条，凑不满最多等 `max_batch_timeout` 秒。消费者可以逐条确认或重试 |
 | Alarms | 照 Durable Object 的 alarm：按环境、按 key，一个 key 同时只有一个，再设就覆盖，可删除。到点 POST 给环境的闹钟目标（一个服务加路径）。失败重试 6 次，从 2 秒开始翻倍 |
 | 声明方式 | Cron 用 `berth.json` 配置即代码，兼容 `vercel.json` 的 `crons`。队列和闹钟目标本批在页面和管理 API 上定义，`berth.json` 声明跟 Cron 一批做 |
-| Cloudflare 兼容 | 用法和字段名一期就照 CF。CF REST 路径的兼容层二期做 |
+| Cloudflare 兼容 | 用法和字段名一期就照 CF。CF REST 路径的兼容层二期已做（9.2） |
 | 预览里的队列 | 每个环境天然一套：队列数据在本环境的键前缀下，预览的消息只在预览里投递（见 3.4） |
 
 ## 1. 共用内核
@@ -185,6 +185,8 @@ GET    /v1/alarms/{key}
 DELETE /v1/alarms/{key}
 ```
 
+已经在用 Cloudflare 客户端（REST、官方 SDK）的代码不用改写：把地址换成 `$BERTH_CONFIG_URL/client/v4`（平台外换成面板地址加 `/client/v4`，令牌用项目的 API 令牌），见 9.2。
+
 推送的请求体和应答：
 
 ```
@@ -339,6 +341,7 @@ DELETE $BERTH_CONFIG_URL/v1/kv/{key}
 | 已做 | 能力开关、项目 Valkey（创建、隔离、ACL、备份、拆除）、KV（`BERTH_KV_URL`、`/v1/kv`、KV 浏览器） | 已合入 |
 | 已做 | Cron：`berth.json` / `vercel.json` 解析，HTTP 目标（`InvokeHTTP`、签名），`RunJob` 一次性容器（Cron 命令、部署前命令、手动执行），定时任务页面 | 已合入 |
 | 本批 | Queues：按环境的队列定义、成批推送和拉取、死信、预览按环境隔离。Alarms：按环境的命名闹钟和闹钟目标。签名密钥和 Cron 共用（`internal/panel/envsecrets`、`internal/signing`）、投递记录、SDK、页面 | 已实现 |
+| 二期 | CF Queues REST API 兼容层（节点本地和面板两处，项目 API 令牌，见 9.2） | 已实现 |
 | 下一批 | `berth.json` 里的队列声明 | 待做 |
 | 收尾 | OpenAPI、本地模拟器、Python SDK | 待做 |
 
@@ -356,8 +359,16 @@ DELETE $BERTH_CONFIG_URL/v1/kv/{key}
 
 ### 9.2 CF Queues REST API 兼容层
 
-- 字段名已经照 CF。剩下的是路径（`/accounts/{id}/queues/{queue_id}/messages...`）、外层的 `{"success", "errors", "result"}` 包装和令牌的形式。实现前逐个对照 CF 文档核对。
-- 目标：在 Worker 之外用 CF Queues REST API 的代码，换地址和令牌即可。
+已实现。接口、逐字段对照表、错误码和与 CF 的差异见 `docs/API.md` "Cloudflare Queues compatibility"，令牌见 "API tokens"，结构见 `docs/ARCHITECTURE.md` §22。
+
+- 在 Worker 之外用 CF Queues REST API 的代码（curl、fetch、官方 `cloudflare` SDK），换地址和令牌即可：`POST /client/v4/accounts/{account_id}/queues/{queue_id}/messages`、`/messages/batch`、`/messages/pull`、`/messages/ack`，外层 `{"success", "errors", "messages", "result"}`，错误码照 CF（如 10104、10203、10000）。
+- 两处提供，同一套处理代码（`internal/queues/cfcompat`）：
+  - 平台内的应用：`$BERTH_CONFIG_URL/client/v4`，令牌 `BERTH_CONFIG_TOKEN`，环境按请求来的网桥认，和 `/v1/queues` 一样。
+  - 平台外：`<面板地址>/client/v4`，令牌是项目的 **API 令牌**：在项目设置「API 令牌」里由成员创建，限定一个环境和权限（`queues:send` 发、`queues:consume` 拉取和确认），可设过期，只显示一次，只存哈希，可吊销，创建和吊销记审计，按令牌限流。面板经项目 Valkey 所在节点的 agent 以管理员身份执行，Valkey 不对外。
+- `account_id` 填项目 id（队列页上有）；填别的项目的 id 返回 404。`queue_id` 填队列名。
+- 拉取到的 json、bytes 消息体是 base64，text 原样，和 CF 拉取消费者收到的一样。`v8` 返回 400。
+- 限额用 Berth 的：单条 256 KiB（CF 128 KB），延迟最长 7 天（CF 24 小时）。可见性超时后的 ack 在消息已重新可见后不生效，放在 `warnings` 里（CF 仍接受）。
+- 官方 SDK `cloudflare` 7.3.0 的 push / bulkPush / pull / ack 在 `sdk/cf-compat-test` 里对真实 Valkey 跑过。
 - 在 Worker 里用绑定的代码改成 `@evumi/berth` 的 `queue()` 和 `createHandler()`，业务逻辑不用改。
 - DO 的 `setAlarm()` 依附 Durable Object，改成 `alarm(key)`，处理函数从 DO 挪到 `createHandler({ alarm })`。
 

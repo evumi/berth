@@ -370,6 +370,9 @@ func TestCrossTenant(t *testing.T) {
 	for k, v := range cronCrossTenant(t, db, a, b) { // cron (cron_test.go)
 		cases[k] = v
 	}
+	for k, v := range apiTokenCrossTenant(t, db, a, b) { // project API tokens (apitokens_test.go)
+		cases[k] = v
+	}
 
 	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
 	var missing []string

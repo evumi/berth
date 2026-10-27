@@ -60,6 +60,7 @@ type Store struct {
 	caps        capTables                        // project capabilities and Valkey (capabilities.go)
 	qs          *queueTables                     // queue definitions and environment secrets (queues.go)
 	cron        cronTables                       // cron (cron.go)
+	apiTokens   map[string]*store.APIToken       // project API tokens (apitokens.go), created on first use
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.
