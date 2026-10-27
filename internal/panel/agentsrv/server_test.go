@@ -499,16 +499,25 @@ func TestHeartbeatsAndMetrics(t *testing.T) {
 	waitFor(t, "connected", func() bool { return reg.Connected(e.id) })
 	base := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
 	for i, cpu := range []int32{100, 300} {
-		_ = a.stream.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: &agentpb.Heartbeat{
+		if err := a.stream.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: &agentpb.Heartbeat{
 			AtUnix: base.Add(time.Duration(i*10) * time.Second).Unix(), MemoryUsedMb: 1000,
 			Containers: []*agentpb.ContainerStats{
 				{InstanceId: "ins_1", CpuMilli: cpu, MemoryMb: 64, NetRxBytes: int64(10 * (i + 1))},
 				{InstanceId: "ins_unknown", CpuMilli: 1},
 				{InstanceId: "ins_other", CpuMilli: 999, MemoryMb: 999},
 			},
-		}}})
+		}}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	waitFor(t, "heartbeat", func() bool { used, ok := reg.MemoryUsedMB(e.id); return ok && used == 1000 })
+	// Heartbeat state is published before metrics; wait until both samples are aggregated.
+	waitFor(t, "both heartbeat metric samples", func() bool {
+		reg.metrics.mu.Lock()
+		defer reg.metrics.mu.Unlock()
+		a := reg.metrics.aggs[aggKey{instance: "ins_1", minute: base.Unix() / 60, node: e.id}]
+		return a != nil && a.n == 2
+	})
 	if err := reg.metrics.flush(ctx, base.Add(2*time.Minute), false); err != nil {
 		t.Fatal(err)
 	}
