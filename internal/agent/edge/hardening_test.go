@@ -189,6 +189,8 @@ func TestInjectionStreams(t *testing.T) {
 func TestInjectionMemoryBounded(t *testing.T) {
 	page := "<html><body>" + strings.Repeat("a", 4<<20) // shared: the app allocates nothing per request
 	release := make(chan struct{})
+	releaseAll := sync.OnceFunc(func() { close(release) })
+	defer releaseAll()
 	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = io.WriteString(w, page)
@@ -201,6 +203,7 @@ func TestInjectionMemoryBounded(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	const n = 20
+	ready := make(chan struct{}, n)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	ok := 0
@@ -217,7 +220,7 @@ func TestInjectionMemoryBounded(t *testing.T) {
 				return
 			}
 			defer resp.Body.Close()
-			tw := &tailWriter{}
+			tw := &tailWriter{ready: ready, readyAt: len(page) - len(closeBody) + 1}
 			_, _ = io.Copy(tw, resp.Body)
 			if tw.n == len(page)+len(want) && strings.HasSuffix(string(tw.tail), want) {
 				mu.Lock()
@@ -226,11 +229,21 @@ func TestInjectionMemoryBounded(t *testing.T) {
 			}
 		}()
 	}
-	time.Sleep(1500 * time.Millisecond)
+	// Wait for the prefixes (apart from closing-tag lookbehind) to stream through. A
+	// fixed sleep also counted transient application buffers on busy CI runners.
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	for range n {
+		select {
+		case <-ready:
+		case <-deadline.C:
+			t.Fatal("page prefixes did not stream before the deadline")
+		}
+	}
 	runtime.GC()
 	var during runtime.MemStats
 	runtime.ReadMemStats(&during)
-	close(release)
+	releaseAll()
 	wg.Wait()
 	grew := int64(during.HeapInuse) - int64(before.HeapInuse)
 	t.Logf("heap grew by %d KiB for %d concurrent injected navigations", grew>>10, n)
@@ -244,12 +257,18 @@ func TestInjectionMemoryBounded(t *testing.T) {
 
 // tailWriter counts bytes and keeps the last 256.
 type tailWriter struct {
-	n    int
-	tail []byte
+	ready   chan<- struct{}
+	readyAt int
+	n       int
+	tail    []byte
 }
 
 func (w *tailWriter) Write(p []byte) (int, error) {
 	w.n += len(p)
+	if w.ready != nil && w.n >= w.readyAt {
+		w.ready <- struct{}{}
+		w.ready = nil
+	}
 	w.tail = append(w.tail, p...)
 	if len(w.tail) > 256 {
 		w.tail = append([]byte(nil), w.tail[len(w.tail)-256:]...)

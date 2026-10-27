@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,6 +56,7 @@ func loopbackDNS(t *testing.T) string {
 // with the key sealed by the real secrets.Box, domain status, and ARI.
 func TestPebbleHTTP01(t *testing.T) {
 	t.Setenv("PEBBLE_VA_NOSLEEP", "1")
+	t.Setenv("PEBBLE_WFE_NONCEREJECT", "0")
 	box, err := secrets.New(bytes.Repeat([]byte{7}, 32), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -79,8 +81,8 @@ func TestPebbleHTTP01(t *testing.T) {
 	mem := db.NewMemoryStore()
 	authority := ca.New(logger, mem, "", "ecdsa", 0, 1, map[string]ca.Profile{"default": {Description: "default"}})
 	validator := va.New(logger, httpPort, 0, false, loopbackDNS(t), mem)
-	front := wfe.New(logger, mem, validator, authority, nil, false, false, 3, 5)
-	acme := httptest.NewTLSServer(front.Handler())
+	front := wfe.New(logger, mem, validator, authority, nil, false, false, 0, 0)
+	acme := httptest.NewTLSServer(pebbleFinalizationBarrier(front.Handler(), mem))
 	t.Cleanup(acme.Close)
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: acme.Certificate().Raw})
 
@@ -151,4 +153,51 @@ func TestPebbleHTTP01(t *testing.T) {
 	if u, _ := iss2.loadUser(); u.Registration == nil || u.Registration.URI != iss.user.Registration.URI {
 		t.Fatal("account was not reused")
 	}
+}
+
+// Pebble 2.10.1's Order takes an RLock and calls orderForDisplay, which takes
+// another RLock. If CompleteOrder queues a writer between them, the test CA
+// deadlocks. Keep the real ACME exchange but hold its finalize response until
+// asynchronous issuance finishes, before the client can poll that order.
+func pebbleFinalizationBarrier(next http.Handler, mem *db.MemoryStore) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/finalize-order/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		out := httptest.NewRecorder()
+		next.ServeHTTP(out, r)
+		if out.Code >= 200 && out.Code < 300 {
+			order := mem.GetOrderByID(strings.TrimPrefix(r.URL.Path, "/finalize-order/"))
+			if order == nil {
+				http.Error(w, "test CA lost the finalized order", http.StatusInternalServerError)
+				return
+			}
+			deadline := time.NewTimer(30 * time.Second)
+			defer deadline.Stop()
+			tick := time.NewTicker(time.Millisecond)
+			defer tick.Stop()
+			for {
+				order.RLock()
+				issued := order.CertificateObject != nil
+				order.RUnlock()
+				if issued {
+					break
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-deadline.C:
+					http.Error(w, "test CA did not finish issuance", http.StatusGatewayTimeout)
+					return
+				case <-tick.C:
+				}
+			}
+		}
+		for name, values := range out.Header() {
+			w.Header()[name] = values
+		}
+		w.WriteHeader(out.Code)
+		_, _ = w.Write(out.Body.Bytes())
+	})
 }

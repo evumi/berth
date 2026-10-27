@@ -1669,6 +1669,14 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   warns) is installed only when the admin confirms "unsigned" (`allow_unsigned`), never
   automatically. Rotating the key needs a release signed with the old key that ships the new
   public key.
+- **Release checks**: main and manual runs validate without publishing, and warm compilation
+  caches that later tags can read (GitHub isolates caches belonging to different tags).
+  Go race/vet checks partition all root-module packages into API, store and remaining-package
+  jobs; new packages enter the remaining group. Go SDK checks run once. Compilation caches
+  are separated by shard/build mode and saved even after test failures; test results are
+  always rerun with `-count=1`. API/store fixtures clone immutable bytes from a real, fully
+  migrated empty database, then open independent files with the production WAL/FULL settings.
+  Migration-specific tests still start from their own empty or old-version databases.
 - **Panel upgrade** (`POST /updates/upgrade`, or automatically in the window): refused up front
   when the binary's directory is not writable by the panel's user. Steps:
   `downloading` (SHA256SUMS, the signature, the archive for the panel's GOARCH into

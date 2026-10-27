@@ -772,7 +772,7 @@ export const en: Messages = {
     downloadProgress: 'Release download progress',
     downloadConnecting: 'Connecting to the download source…',
     downloadStopped: 'Download stopped',
-    downloadRetry: (attempt: number) => `Connection ${attempt}, resuming download`,
+    downloadRetry: (attempt: number) => `Connection attempt ${attempt}`,
     downloadHint: 'Interrupted downloads reconnect and resume automatically. The signature and checksums are verified after downloading.',
     restarting: 'Restarting…',
     restartingHint: 'The control plane is restarting and cannot be reached for a moment. This page refreshes once the new version is up.',

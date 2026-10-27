@@ -2,17 +2,26 @@ package sqlite
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/testutil/dbtemplate"
 )
+
+var fixtureSchema dbtemplate.Template
 
 func openTest(t *testing.T) *DB {
 	t.Helper()
-	db, err := Open(filepath.Join(t.TempDir(), "berth.db"))
+	path := fixtureSchema.Clone(t, func(path string) error {
+		db, err := Open(path)
+		if err != nil {
+			return err
+		}
+		return db.Close()
+	})
+	db, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}

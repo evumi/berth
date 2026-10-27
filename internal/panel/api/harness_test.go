@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +24,7 @@ import (
 	quotapkg "github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
+	"github.com/evumi/berth/internal/testutil/dbtemplate"
 )
 
 func init() {
@@ -167,10 +167,17 @@ type harness struct {
 
 type harnessOpt func(*Deps)
 
+var harnessSchema dbtemplate.Template
+
 func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 	t.Helper()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "berth.db")
+	path := harnessSchema.Clone(t, func(path string) error {
+		db, err := sqlite.Open(path)
+		if err != nil {
+			return err
+		}
+		return db.Close()
+	})
 	db, err := sqlite.Open(path)
 	if err != nil {
 		t.Fatal(err)

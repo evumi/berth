@@ -1,0 +1,31 @@
+name: Set up Go with a reusable compilation cache
+description: Separate race/build caches and restore the latest compatible cache from main.
+inputs:
+  flavor:
+    description: Compilation mode and test shard
+    required: true
+outputs:
+  key:
+    description: Key to save after the job, including failed test runs
+    value: ${{ steps.cache.outputs.cache-primary-key }}
+  hit:
+    description: Whether this exact revision was restored
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v6
+      id: go
+      with:
+        go-version-file: go.mod
+        cache: false
+    - uses: actions/cache/restore@v4
+      id: cache
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+        key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ inputs.flavor }}-${{ hashFiles('**/go.sum') }}-${{ github.sha }}
+        restore-keys: |
+          go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ inputs.flavor }}-${{ hashFiles('**/go.sum') }}-
+          go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ inputs.flavor }}-

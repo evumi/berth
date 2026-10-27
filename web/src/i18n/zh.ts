@@ -758,7 +758,7 @@ export const zh = {
     downloadProgress: '发布包下载进度',
     downloadConnecting: '正在连接下载源…',
     downloadStopped: '下载已停止',
-    downloadRetry: (attempt: number) => `第 ${attempt} 次连接，正在续传`,
+    downloadRetry: (attempt: number) => `第 ${attempt} 次连接`,
     downloadHint: '下载中断后会自动重连续传；下载完成后仍需验证签名和校验和。',
     restarting: '正在重启…',
     restartingHint: '控制面正在重启，界面暂时连不上。新版本起来后这里会自动刷新。',
