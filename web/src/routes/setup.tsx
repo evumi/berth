@@ -6,7 +6,7 @@ import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { fieldError, RE } from '@/lib/form'
 import { useT, errorText } from '@/i18n'
-import { AuthLayout, FullPageSkeleton, Steps } from '@/components/shell'
+import { AuthLayout, AuthSkeleton, Steps } from '@/components/shell'
 import { Button } from '@/components/ui/button'
 import { Field, Input } from '@/components/ui/input'
 import { Callout } from '@/components/ui/feedback'
@@ -16,7 +16,7 @@ export const Route = createFileRoute('/setup')({
     const s = await context.queryClient.fetchQuery(q.setup())
     if (!s.needs_setup) throw redirect({ to: '/login' })
   },
-  pendingComponent: FullPageSkeleton,
+  pendingComponent: AuthSkeleton,
   component: SetupPage,
 })
 

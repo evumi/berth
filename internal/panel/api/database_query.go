@@ -133,22 +133,48 @@ func (s *server) queryDatabase(w http.ResponseWriter, r *http.Request) {
 	}
 	result := res.GetDatabaseQuery()
 	if result.ErrorCode != "" {
-		// These agent codes are emitted only before user SQL execution starts.
 		switch result.ErrorCode {
 		case "invalid":
+			// Emitted before user SQL execution starts.
 			s.writeError(w, r, invalid("sql", "SQL request was rejected before execution"))
 			return
 		case "busy":
+			// Emitted before user SQL execution starts.
 			s.writeError(w, r, &Error{Status: http.StatusConflict, Code: "database_busy", Message: "Another database operation is running. This request was not executed."})
 			return
 		case "unavailable":
+			// Emitted before user SQL execution starts.
 			s.writeError(w, r, unavailable("database instance; this request was not executed"))
 			return
+		case "syntax_error":
+			// Engine rejection; a single statement rolled back without committing.
+			s.writeError(w, r, invalid("sql", "SQL syntax error."))
+			return
+		case "query_error":
+			// Missing table/column/function; a single statement did not commit.
+			s.writeError(w, r, invalid("sql", "The query references a missing table, column or function."))
+			return
+		case "permission_denied":
+			// Engine rejection; a single statement did not commit.
+			s.writeError(w, r, &Error{Status: http.StatusForbidden, Code: "database_permission", Message: "The database user does not have permission for this statement."})
+			return
+		case "timeout":
+			// Read-only: the agent asks for timeout only when write is false.
+			if !write {
+				s.writeError(w, r, &Error{Status: http.StatusGatewayTimeout, Code: "query_timeout", Message: "The query timed out. Narrow it or add a limit."})
+				return
+			}
+		case "result_too_large":
+			// A read can retry safely; a write may already have committed (RETURNING).
+			if !write {
+				s.writeError(w, r, invalid("sql", "The result exceeds the 200 row / 512 KiB limit. Narrow the query or add a limit."))
+				return
+			}
 		}
 		if write {
 			unknown()
 		} else {
-			s.writeError(w, r, invalid("sql", "Query failed or exceeded its limits. Check SQL syntax, permissions and result size."))
+			s.writeError(w, r, invalid("sql", "Query failed. Check SQL syntax and permissions."))
 		}
 		return
 	}

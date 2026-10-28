@@ -237,6 +237,18 @@ test.describe('command menu', () => {
     await expect(page.locator(`[id="${id}"]`)).toHaveAttribute('role', 'option')
   })
 
+  test('each page is listed once', async ({ page }) => {
+    await page.goto(`${ORG}`)
+    await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible()
+    await page.keyboard.press('Control+k')
+    const input = cmdInput(page)
+    const options = page.locator('#cmd-list').getByRole('option')
+    const ids = await options.evaluateAll((elements) => elements.map((element) => element.id))
+    expect(new Set(ids).size).toBe(ids.length)
+    await input.fill(zh.nav.settings)
+    await expect(page.getByRole('option', { name: zh.nav.settings, exact: true })).toHaveCount(1)
+  })
+
   test('Ctrl+K does nothing while another dialog or menu is open', async ({ page }) => {
     await page.goto(`${ORG}/members`)
     await page.getByRole('button', { name: /添加成员/ }).click()

@@ -47,8 +47,8 @@ test.describe('queues', () => {
     await expect(row(page, 'webhooks-out')).toContainText(Q.mode.pull)
     await expect(row(page, 'webhooks-out')).toContainText('248')
     await expect(list(page).getByText(Q.count(3))).toBeVisible()
-    // Documentation snippets follow the first queue.
-    await page.getByRole('tab', { name: '文档', exact: true }).click()
+    // Usage snippets follow the first queue.
+    await page.getByRole('tab', { name: zh.capabilityViews.usage, exact: true }).click()
     await expect(page.getByTestId('queue-usage').getByTestId('queue-snippet')).toContainText("queue('emails')")
     await expect(page.getByTestId('queue-usage').getByTestId('queue-semantics')).toContainText('2xx')
     await page.getByRole('tab', { name: Q.views.queues, exact: true }).click()
@@ -288,7 +288,7 @@ test.describe('alarms', () => {
 
     await page.getByRole('tab', { name: new RegExp(Q.alarms.tabs.deliveries) }).click()
     await expect(page.getByTestId('alarm-deliveries').getByText(Q.deliveries.results.ok).first()).toBeVisible()
-    await page.getByRole('tab', { name: '文档', exact: true }).click()
+    await page.getByRole('tab', { name: zh.capabilityViews.usage, exact: true }).click()
     await expect(page.getByTestId('alarm-usage').getByTestId('queue-snippet')).toContainText("alarm('order:5521').setAlarm")
   })
 

@@ -6,7 +6,7 @@ export function Section({ className, ...props }: React.HTMLAttributes<HTMLElemen
   return (
     <section
       className={cn(
-        'flex min-w-0 flex-col gap-4 rounded-xl bg-surface-medium px-3 py-4 shadow-xs sm:rounded-2xl sm:p-5',
+        'flex min-w-0 flex-col gap-4 rounded-xl bg-surface-medium px-3 py-4 shadow-tile sm:rounded-2xl sm:p-5',
         className,
       )}
       {...props}
@@ -17,7 +17,7 @@ export function Section({ className, ...props }: React.HTMLAttributes<HTMLElemen
 export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn('min-w-0 rounded-lg bg-surface-medium shadow-xs', className)}
+      className={cn('min-w-0 rounded-lg bg-surface-medium shadow-tile', className)}
       {...props}
     />
   )

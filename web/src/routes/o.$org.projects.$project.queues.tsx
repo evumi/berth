@@ -95,7 +95,7 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
                 </>
               ),
             },
-            { value: 'docs', label: t.capabilityViews.documentation },
+            { value: 'docs', label: t.capabilityViews.usage },
           ]}
         >
       {!canWrite && <Callout>{t.queues.viewerHint}</Callout>}

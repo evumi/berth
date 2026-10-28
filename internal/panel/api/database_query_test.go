@@ -118,10 +118,10 @@ func TestDatabaseQueryErrorContract(t *testing.T) {
 		for _, tc := range []struct {
 			agent, code string
 			status      int
-		}{{"busy", "database_busy", 409}, {"invalid", "invalid", 422}, {"unavailable", "unavailable", 503}, {"query_failed", "invalid", 422}, {"write_failed", "invalid", 422}, {"result_too_large", "invalid", 422}, {"future_private_code", "invalid", 422}} {
+		}{{"busy", "database_busy", 409}, {"invalid", "invalid", 422}, {"unavailable", "unavailable", 503}, {"timeout", "query_timeout", 504}, {"syntax_error", "invalid", 422}, {"query_error", "invalid", 422}, {"permission_denied", "database_permission", 403}, {"query_failed", "invalid", 422}, {"write_failed", "invalid", 422}, {"result_too_large", "invalid", 422}, {"future_private_code", "invalid", 422}} {
 			a.code = tc.agent
 			status, code := tc.status, tc.code
-			unknown := mode == "write" && tc.agent != "busy" && tc.agent != "invalid" && tc.agent != "unavailable"
+			unknown := mode == "write" && tc.agent != "busy" && tc.agent != "invalid" && tc.agent != "unavailable" && tc.agent != "syntax_error" && tc.agent != "query_error" && tc.agent != "permission_denied"
 			if unknown {
 				status, code = 503, "write_outcome_unknown"
 			}

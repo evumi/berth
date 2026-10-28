@@ -36,6 +36,57 @@ type QueryResult struct {
 	jsonBytes int // Upper bound including final metadata; never serialized.
 }
 
+// Words a read query may place before "(": pure functions, plus reserved
+// keywords that open groups or subqueries and cannot be unquoted function names.
+// Read-only transactions/tokens still enforce the read boundary; this list keeps
+// side-effecting, administrative and file/network functions out of the subset.
+var readCallAllowed = map[string]bool{
+	// Aggregates.
+	"COUNT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true, "STRING_AGG": true, "ARRAY_AGG": true,
+	"JSON_AGG": true, "JSONB_AGG": true, "JSON_OBJECT_AGG": true, "JSONB_OBJECT_AGG": true,
+	"BOOL_AND": true, "BOOL_OR": true, "EVERY": true, "GROUP_CONCAT": true, "JSON_GROUP_ARRAY": true, "JSON_GROUP_OBJECT": true,
+	// Strings and conversion.
+	"COALESCE": true, "NULLIF": true, "CAST": true, "CONVERT": true, "IFNULL": true, "IF": true, "IIF": true,
+	"LOWER": true, "UPPER": true, "LENGTH": true,
+	"CHAR_LENGTH": true, "ABS": true, "ROUND": true, "TRIM": true, "SUBSTRING": true, "SUBSTR": true, "REPLACE": true,
+	"CONCAT": true, "CONCAT_WS": true, "LEFT": true, "RIGHT": true, "LPAD": true, "RPAD": true, "REPEAT": true,
+	"REVERSE": true, "SPLIT_PART": true, "STRPOS": true, "OVERLAY": true, "TRANSLATE": true, "INITCAP": true,
+	"FORMAT": true, "CHR": true, "ASCII": true, "MD5": true, "SHA1": true, "SHA2": true, "ENCODE": true, "DECODE": true,
+	"REGEXP_REPLACE": true, "REGEXP_SUBSTR": true, "REGEXP_INSTR": true, "LOCATE": true, "INSTR": true,
+	"SUBSTRING_INDEX": true, "PRINTF": true, "CHAR": true, "UNICODE": true, "HEX": true, "QUOTE": true, "TYPEOF": true,
+	// Numeric.
+	"CEIL": true, "CEILING": true, "FLOOR": true, "POWER": true, "POW": true, "SQRT": true, "EXP": true,
+	"LN": true, "LOG": true, "LOG2": true, "LOG10": true, "MOD": true, "SIGN": true, "TRUNC": true, "TRUNCATE": true,
+	"DEGREES": true, "RADIANS": true, "PI": true, "GREATEST": true, "LEAST": true, "RAND": true, "RANDOM": true,
+	// Date/time.
+	"NOW": true, "DATE_TRUNC": true, "DATE_PART": true, "EXTRACT": true, "DATE_FORMAT": true, "STR_TO_DATE": true,
+	"TO_CHAR": true, "TO_DATE": true, "TO_TIMESTAMP": true, "AGE": true, "MAKE_DATE": true, "MAKE_TIMESTAMP": true,
+	"MAKE_TIME": true, "DATE_ADD": true, "DATE_SUB": true, "DATEDIFF": true, "TIMESTAMPDIFF": true,
+	"TIMESTAMPADD": true, "UNIX_TIMESTAMP": true, "FROM_UNIXTIME": true, "CURDATE": true, "CURTIME": true,
+	"UTC_TIMESTAMP": true, "CONVERT_TZ": true, "DATE": true, "TIME": true, "DATETIME": true, "JULIANDAY": true,
+	"STRFTIME": true, "INTERVAL": true,
+	// JSON.
+	"JSON_BUILD_OBJECT": true, "JSONB_BUILD_OBJECT": true, "JSON_BUILD_ARRAY": true, "JSONB_BUILD_ARRAY": true,
+	"JSON_ARRAY_ELEMENTS": true, "JSONB_ARRAY_ELEMENTS": true, "JSON_ARRAY_ELEMENTS_TEXT": true,
+	"JSONB_ARRAY_ELEMENTS_TEXT": true, "JSON_EACH": true, "JSONB_EACH": true, "JSON_EACH_TEXT": true,
+	"JSONB_EACH_TEXT": true, "JSON_TYPEOF": true, "JSONB_TYPEOF": true, "JSON_ARRAY_LENGTH": true,
+	"JSONB_ARRAY_LENGTH": true, "JSON_EXTRACT_PATH": true, "JSONB_EXTRACT_PATH": true,
+	"JSON_EXTRACT_PATH_TEXT": true, "JSONB_EXTRACT_PATH_TEXT": true, "JSONB_SET": true, "JSONB_INSERT": true,
+	"JSONB_PRETTY": true, "ROW_TO_JSON": true, "TO_JSON": true, "TO_JSONB": true, "ARRAY_TO_JSON": true,
+	"JSON_OBJECT": true, "JSON_ARRAY": true, "JSON_EXTRACT": true, "JSON_UNQUOTE": true, "JSON_CONTAINS": true,
+	"JSON_LENGTH": true, "JSON_KEYS": true, "JSON_TYPE": true,
+	// Window functions.
+	"ROW_NUMBER": true, "RANK": true, "DENSE_RANK": true, "PERCENT_RANK": true, "CUME_DIST": true, "NTILE": true,
+	"LAG": true, "LEAD": true, "FIRST_VALUE": true, "LAST_VALUE": true, "NTH_VALUE": true,
+	// Constructors and keywords that cannot be unquoted function names.
+	"ARRAY": true, "ROW": true, "UNNEST": true, "GROUPING": true, "WITHIN": true, "POSITION": true,
+	"IN": true, "EXISTS": true, "AS": true, "OVER": true, "FILTER": true, "SELECT": true,
+	"AND": true, "OR": true, "NOT": true, "ON": true, "WHERE": true, "FROM": true, "JOIN": true, "LATERAL": true,
+	"USING": true, "VALUES": true, "WHEN": true, "THEN": true, "ELSE": true, "CASE": true,
+	"HAVING": true, "UNION": true, "INTERSECT": true, "EXCEPT": true, "ALL": true, "ANY": true, "SOME": true,
+	"DISTINCT": true,
+}
+
 // ValidateQuery intentionally supports a conservative SQL subset. Protocol-level
 // preparation and read-only transactions independently enforce statement isolation.
 func ValidateQuery(text string, write bool) error {
@@ -88,8 +139,7 @@ func ValidateQuery(text string, write bool) error {
 			}
 			word := strings.ToUpper(text[i:j])
 			if !write && strings.HasPrefix(strings.TrimSpace(text[j:]), "(") {
-				allowed := map[string]bool{"COUNT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true, "COALESCE": true, "NULLIF": true, "CAST": true, "LOWER": true, "UPPER": true, "LENGTH": true, "CHAR_LENGTH": true, "ABS": true, "ROUND": true, "TRIM": true, "SUBSTRING": true, "SUBSTR": true, "REPLACE": true, "CONCAT": true, "IN": true, "EXISTS": true, "AS": true, "OVER": true, "FILTER": true, "SELECT": true}
-				if !allowed[word] || (i > 0 && strings.HasSuffix(strings.TrimSpace(text[:i]), ".")) {
+				if !readCallAllowed[word] || (i > 0 && strings.HasSuffix(strings.TrimSpace(text[:i]), ".")) {
 					return errors.New("function is outside the read-only SQL subset")
 				}
 			}
@@ -130,6 +180,38 @@ func ValidateQuery(text string, write bool) error {
 		}
 	}
 	return nil
+}
+
+// queryErrorCode classifies engine rejections that cannot have committed a
+// single statement. It returns only a stable class, never engine text.
+func queryErrorCode(err error) string {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		switch pg.Code {
+		case "42601":
+			return "syntax_error"
+		case "42501", "28P01":
+			return "permission_denied"
+		case "42P01", "42703", "42883", "42P02", "42P10", "42804", "3D000":
+			return "query_error"
+		case "57014":
+			return "timeout"
+		}
+	}
+	var my *mysql.MySQLError
+	if errors.As(err, &my) {
+		switch my.Number {
+		case 1064:
+			return "syntax_error"
+		case 1044, 1045, 1142, 1143, 1227:
+			return "permission_denied"
+		case 1146, 1054, 1305, 1109, 1051, 1046:
+			return "query_error"
+		case 3024, 1205:
+			return "timeout"
+		}
+	}
+	return ""
 }
 
 func (r *Runner) Query(ctx context.Context, q *agentpb.DatabaseQuery) (*agentpb.DatabaseQueryResult, error) {
@@ -192,6 +274,13 @@ func (r *Runner) Query(ctx context.Context, q *agentpb.DatabaseQuery) (*agentpb.
 		return fail("invalid")
 	}
 	if err != nil {
+		var timeoutErr net.Error
+		if !q.GetWrite() && (errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded || (errors.As(err, &timeoutErr) && timeoutErr.Timeout())) {
+			return fail("timeout")
+		}
+		if code := queryErrorCode(err); code != "" {
+			return fail(code)
+		}
 		if q.GetWrite() {
 			return fail("write_failed")
 		}
@@ -280,6 +369,12 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 	cfg.Database = env["POSTGRES_DB"]
 	cfg.TLSConfig = nil
 	cfg.Fallbacks = nil
+	// PGTARGETSESSIONATTRS in the agent's environment would reject read-only sessions.
+	cfg.ValidateConnect = nil
+	cfg.AfterConnect = nil
+	// Do not let PGKRBSRVNAME/PGKRB5... from the agent environment enable Kerberos.
+	cfg.KerberosSrvName = ""
+	cfg.KerberosSpn = ""
 	cfg.ConnectTimeout = 3 * time.Second
 	cfg.DialFunc = queryDial
 	cfg.RuntimeParams = map[string]string{"search_path": "pg_catalog,public", "statement_timeout": "8000", "lock_timeout": "1000", "default_transaction_read_only": "on"}
@@ -379,7 +474,9 @@ func queryMySQL(ctx context.Context, addr string, env map[string]string, q *agen
 	}
 	defer stmt.Close()
 	// MySQL DML has no RETURNING. Exec preserves affected row counts.
-	head := strings.ToUpper(strings.Fields(q.GetSql())[0])
+	// Match the validator's first word: "UPDATE`t`SET" must still use Exec.
+	head := strings.TrimLeft(q.GetSql(), " \t\r\n(")
+	head = strings.ToUpper(head[:len(head)-len(strings.TrimLeftFunc(head, unicode.IsLetter))])
 	if head == "INSERT" || head == "UPDATE" || head == "DELETE" {
 		res, e := stmt.ExecContext(ctx)
 		if e != nil {

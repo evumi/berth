@@ -13,7 +13,7 @@ type Position = { collection?: string; schema?: string; offset?: number; cursor?
 const copy = {
   en: {
     retryIn: (seconds: number) => `Try again in ${seconds}s.`, help: 'Help', database: 'Database', tablePage: (count: number) => `${count} tables on this page`,
-    subset: 'Read mode accepts only a restricted SELECT / WITH subset. Allowed functions: COUNT, SUM, AVG, MIN, MAX, COALESCE, NULLIF, CAST, LOWER, UPPER, LENGTH, CHAR_LENGTH, ABS, ROUND, TRIM, SUBSTRING, SUBSTR, REPLACE, CONCAT. Other functions (including schema-qualified or quoted calls), comments, dollar quoting, SELECT INTO and data-changing CTEs are rejected.',
+    subset: 'Read mode accepts a restricted SELECT / WITH subset. Common pure aggregate, string, numeric, date/time, JSON and window functions are allowed (for example COUNT, now(), date_trunc(), jsonb_build_object(), row_number()). Schema-qualified or quoted calls, comments, dollar quoting, SELECT INTO and data-changing CTEs are rejected.',
     refresh: 'Refresh', loading: 'Loading…', tables: 'Tables', data: 'Data', sql: 'SQL', choose: 'Choose a table to browse.',
     run: 'Run SQL', cancel: 'Cancel', read: 'Read only', write: 'Enable writes', editor: 'SQL editor',
     hint: 'One statement · SELECT / WITH · confirmed INSERT / UPDATE / DELETE · no DDL or transaction commands · 32 KiB SQL · 200 rows / 512 KiB maximum',
@@ -27,7 +27,7 @@ const copy = {
   },
   zh: {
     retryIn: (seconds: number) => `${seconds} 秒后可重试。`, help: '帮助', database: '数据库', tablePage: (count: number) => `本页 ${count} 张表`,
-    subset: '只读模式仅支持受限的 SELECT / WITH 子集。允许的函数：COUNT、SUM、AVG、MIN、MAX、COALESCE、NULLIF、CAST、LOWER、UPPER、LENGTH、CHAR_LENGTH、ABS、ROUND、TRIM、SUBSTRING、SUBSTR、REPLACE、CONCAT。其他函数（含带 schema 或引号的调用）、注释、美元引用、SELECT INTO 和包含写入的 CTE 均会被拒绝。',
+    subset: '只读模式仅支持受限的 SELECT / WITH 子集。允许常见的纯聚合、字符串、数值、日期时间、JSON 和窗口函数（例如 COUNT、now()、date_trunc()、jsonb_build_object()、row_number()）。带 schema 或引号的调用、注释、美元引用、SELECT INTO 和包含写入的 CTE 均会被拒绝。',
     refresh: '刷新', loading: '正在加载…', tables: '数据表', data: '数据', sql: 'SQL', choose: '选择数据表浏览。',
     run: '执行 SQL', cancel: '取消', read: '只读模式', write: '开启写模式', editor: 'SQL 编辑器',
     hint: '单条语句 · SELECT / WITH · 确认后 INSERT / UPDATE / DELETE · 不支持 DDL 或事务控制 · SQL 上限 32 KiB · 最多 200 行 / 512 KiB',
@@ -50,9 +50,15 @@ function ResultTable({ columns, rows }: { columns: string[]; rows: (string | nul
   </div>
 }
 
+// The panel answers every post-dispatch write failure with write_outcome_unknown, so only
+// these JSON rejections prove nothing ran. Proxy 5xx pages (no envelope) stay uncertain.
+const PRE_EXECUTION = new Set(['invalid', 'database_busy', 'database_permission', 'rate_limited', 'forbidden', 'unauthorized', 'not_found', 'unavailable'])
+export const rejectedBeforeExecution = (e: unknown) => e instanceof ApiError && e.envelope && PRE_EXECUTION.has(e.code)
+
 export function DatabaseWorkbench({ org, service, environment, owner }: { org: string; service: Service; environment: Environment; owner: boolean }) {
   const h = useT().databaseData, w = copy[useLang()]
   const [tablesOpen, setTablesOpen] = React.useState(false)
+  const [tableFocus, setTableFocus] = React.useState(0)
   const [tab, setTab] = React.useState<'data' | 'sql'>('data')
   const [objects, setObjects] = React.useState<DatabaseRows | null>(null)
   const [data, setData] = React.useState<DatabaseRows | null>(null)
@@ -195,7 +201,7 @@ export function DatabaseWorkbench({ org, service, environment, owner }: { org: s
     } catch (e) {
       if (!control.signal.aborted) {
         showError(e)
-        if (mode === 'write' && (!(e instanceof ApiError) || e.code === 'network' || e.code === 'write_outcome_unknown')) setWriteUnknown(true)
+        if (mode === 'write' && !rejectedBeforeExecution(e)) setWriteUnknown(true)
       }
     } finally { if (pending.current === control) { pending.current = null; pendingWrite.current = false; setBusy(null) } }
   }
@@ -212,6 +218,8 @@ export function DatabaseWorkbench({ org, service, environment, owner }: { org: s
   }
   const names = objects?.columns.indexOf('name') ?? -1
   const schemas = objects?.columns.indexOf('schema') ?? -1
+  const tableCount = objects?.rows.length ?? 0
+  const focusIndex = Math.min(tableFocus, Math.max(0, tableCount - 1))
 
   const toolButton = 'inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded px-2 text-xs text-description hover:bg-fill-weak hover:text-title disabled:opacity-40'
   const status = 'flex h-8 shrink-0 items-center gap-3 border-t border-border-light bg-surface-medium px-3 text-xs text-helper'
@@ -221,7 +229,21 @@ export function DatabaseWorkbench({ org, service, environment, owner }: { org: s
           {!objects && busy === 'list' && <p className="px-3 py-2 text-xs text-helper">{w.loading}</p>}
           {objects?.rows.map((row, index) => {
             const name = row[names], schema = schemas >= 0 ? row[schemas] : undefined
-            return <button key={index} disabled={!!busy || retrySeconds > 0 || !name} aria-current={position.collection === name && position.schema === schema ? 'true' : undefined} className="flex h-8 w-full items-center gap-2 px-3 text-left text-xs hover:bg-fill-weak aria-current:bg-fill-weak aria-current:text-title disabled:opacity-50" onClick={() => { setTablesOpen(false); setTab('data'); setHistory([]); void load({ collection: name, schema }) }} title={schema ? `${schema}.${name}` : name}><Table2 className="size-3.5 shrink-0 text-helper" /><span className="min-w-0 flex-1 truncate">{name}</span>{schema && <span className="shrink-0 text-[10px] text-helper">{schema}</span>}</button>
+            const moveFocus = (event: React.KeyboardEvent<HTMLButtonElement>, delta: number) => {
+              event.preventDefault()
+              const list = event.currentTarget.parentElement
+              const buttons = list ? Array.from(list.querySelectorAll<HTMLButtonElement>('[data-table-index]')) : []
+              if (!buttons.length) return
+              const next = Math.max(0, Math.min(buttons.length - 1, index + delta))
+              setTableFocus(next)
+              buttons[next]?.focus()
+            }
+            return <button key={index} data-table-index={index} tabIndex={index === focusIndex ? 0 : -1} disabled={!!busy || retrySeconds > 0 || !name} aria-current={position.collection === name && position.schema === schema ? 'true' : undefined} className="flex h-8 w-full items-center gap-2 px-3 text-left text-xs hover:bg-fill-weak aria-current:bg-fill-weak aria-current:text-title disabled:opacity-50" onKeyDown={(event) => {
+              if (event.key === 'ArrowDown') moveFocus(event, 1)
+              else if (event.key === 'ArrowUp') moveFocus(event, -1)
+              else if (event.key === 'Home') moveFocus(event, -tableCount)
+              else if (event.key === 'End') moveFocus(event, tableCount)
+            }} onClick={() => { setTableFocus(index); setTablesOpen(false); setTab('data'); setHistory([]); void load({ collection: name, schema }) }} title={schema ? `${schema}.${name}` : name}><Table2 className="size-3.5 shrink-0 text-helper" /><span className="min-w-0 flex-1 truncate">{name}</span>{schema && <span className="shrink-0 text-[10px] text-helper">{schema}</span>}</button>
           })}
           {objects?.rows.length === 0 && <p className="px-3 py-2 text-xs text-helper">{h.empty}</p>}
         </div>

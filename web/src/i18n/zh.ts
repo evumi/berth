@@ -25,7 +25,7 @@ export const zh = {
     wrap: '自动换行',
     copyDiff: '复制差异',
   },
-  capabilityViews: { documentation: '文档', data: '数据', connect: '连接', jobs: '任务', lastUpgrade: '最近升级记录' },
+  capabilityViews: { documentation: '文档', usage: '用法', data: '数据', connect: '连接', jobs: '任务', lastUpgrade: '最近升级记录' },
   common: {
     save: '保存',
     saving: '正在保存…',
@@ -1678,7 +1678,7 @@ export const zh = {
   "previous": "上一页",
   "empty": "没有数据。",
   "denied": "仅组织成员和所有者可以查看数据库内容。",
-  "cleared": "切换页面或标签后数据会隐藏，点击读取即可重新加载。",
+  "cleared": "数据已清空，刷新即可重新加载。",
   "rows": "行",
   "notDatabase": "此服务不是数据库。"
 },

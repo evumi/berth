@@ -36,7 +36,12 @@ const row = (page: Page, name: string) => rows(page).filter({ hasText: name })
 test('create a token: the secret is shown once, then listed by prefix and revoked', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   await page.goto(SETTINGS)
-  await expect(page.getByRole('link', { name: zh.projectSettings.nav.apiTokens })).toHaveAttribute('aria-current', 'page')
+  // Deep links open the settings disclosure from the active URL; wait for it before
+  // looking for a child link (slow CI runners otherwise race the 180 ms expansion).
+  await expect(page.locator('aside.app-sidebar').getByRole('button', { name: zh.nav.settings, exact: true }))
+    .toHaveAttribute('aria-expanded', 'true', { timeout: 15_000 })
+  await expect(page.getByRole('link', { name: zh.projectSettings.nav.apiTokens }))
+    .toHaveAttribute('aria-current', 'page', { timeout: 15_000 })
   await expect(row(page, 'billing-worker')).toContainText(T.permShort['queues:consume'])
   await expect(row(page, 'billing-worker')).toContainText('bat_k3f9q2mz')
   await expect(row(page, 'import-script')).toContainText(T.state.expired)
@@ -85,7 +90,7 @@ test('viewers see the tokens read-only', async ({ page }) => {
 
 test('the Queues page shows the Cloudflare SDK / REST snippet with the project id', async ({ page }) => {
   await page.goto(`${ORG}/projects/prj_shop/queues`)
-  await page.getByRole('tab', { name: '文档', exact: true }).click()
+  await page.getByRole('tab', { name: zh.capabilityViews.usage, exact: true }).click()
   const card = page.getByTestId('queue-cf-usage')
   await expect(card).toContainText(zh.queues.cf.title)
   await expect(page.getByTestId('queue-cf-account')).toHaveText('prj_shop')

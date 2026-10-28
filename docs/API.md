@@ -1618,19 +1618,24 @@ connection/request; it cannot undo a write already committed. No automatic retri
 Only one SELECT, read-only WITH, INSERT, UPDATE or DELETE is supported. DML requires write
 mode; mutations inside WITH, DDL, transaction control, administrative/client commands,
 comments, dollar quoting and backslash escapes are rejected with 422 `invalid`, field `sql`.
-Read-mode function calls are limited to basic aggregates/string/numeric expressions
-(COUNT/SUM/AVG/MIN/MAX, COALESCE/NULLIF/CAST, LOWER/UPPER/LENGTH/CHAR_LENGTH,
-ABS/ROUND/TRIM/SUBSTRING/SUBSTR/REPLACE/CONCAT); quoted and qualified calls are refused.
-This intentionally conservative subset may reject otherwise valid SQL. PostgreSQL/MySQL
+Read-mode function calls are limited to common pure aggregate, string, numeric, date/time,
+JSON and window functions (for example COUNT/SUM/AVG/MIN/MAX, COALESCE/NULLIF/CAST,
+LOWER/UPPER/LENGTH, now(), date_trunc(), jsonb_build_object(), row_number()), plus reserved
+keywords that can precede a group or subquery (AND/OR/NOT, CASE/WHEN, FROM/JOIN/ON,
+ARRAY/ROW, …); quoted and schema-qualified calls are refused. This intentionally conservative
+subset may reject otherwise valid SQL. PostgreSQL/MySQL
 use native protocol prepared single statements inside real read-only transactions; libSQL
 uses a one-minute `ro` token (`rw` only for confirmed owner writes). The SQL filter is an
 additional restriction, not the read-only enforcement. Existing database views, operators,
 triggers and extensions remain trusted database code; this is not a sandbox for malicious
 database administrators or externally side-effecting installed functions.
 
-Read SQL/limit failures are sanitized 422; unavailable/old agents are 503. Agent responses
-that explicitly reject before execution return 422 `invalid`, 409 `database_busy`, or
-503 `unavailable`; these requests did not execute. Other write failures after dispatch
+Read SQL failures are sanitized 422; a read result over 200 rows/512 KiB is 422 and a
+read timeout is 504 `query_timeout`. Unavailable/old agents are 503. Engine rejections that
+cannot have committed a single statement (syntax error, missing table/column/function,
+insufficient database privilege) return 422 `invalid` or 403 `database_permission`. Agent
+responses that explicitly reject before execution return 422 `invalid`, 409 `database_busy`,
+or 503 `unavailable`; these requests did not execute. Other write failures after dispatch
 (including a result too large, cancellation, disconnect, or lost commit acknowledgment) return 503 `write_outcome_unknown` with `X-Should-Retry: false`: changes may have
 committed; inspect before retrying. This deliberately includes failures that may actually
 have rolled back. Successful writes return only after commit acknowledgment (libSQL executes

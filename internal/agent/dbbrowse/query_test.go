@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 )
 
@@ -26,6 +29,15 @@ func TestQueryValidation(t *testing.T) {
 		write, ok bool
 	}{
 		{"WITH x AS (SELECT 1) SELECT * INTO stolen FROM x", true, false},
+		{"SELECT * FROM t WHERE a = 1 AND (b = 2 OR c = 3)", false, true},
+		{"SELECT * FROM (SELECT id FROM t) s JOIN u ON (u.id = s.id) WHERE NOT (s.id IN (1, 2))", false, true},
+		{"SELECT CASE WHEN (a > 1) THEN (a) ELSE (0) END FROM t UNION ALL (SELECT 1)", false, true},
+		{"SELECT * FROM t WHERE a = 1 AND evil(b)", false, false},
+		{"SELECT * FROM t WHERE x.and(1)", false, false},
+		{"SELECT now(), date_trunc('day', now()), jsonb_build_object('a', 1), row_number() OVER () FROM t", false, true},
+		{"SELECT extract(year FROM now()), array(SELECT 1), position('a' IN 'cat') FROM t", false, true},
+		{"SELECT ifnull(NULL, 1), date_format(now(), '%Y'), group_concat(x) FROM t", false, true},
+		{"SELECT evil(2)", false, false},
 		{"SELECT 1 INTO stolen", true, false},
 		{"WITH x AS (SELECT 1) SELECT * FROM x", true, true},
 		{"WITH x AS (DELETE FROM users RETURNING *) SELECT * FROM x", false, false}, {"SELECT 1", false, true}, {"SELECT 'a;b'", false, true}, {"SELECT count(*) FROM things;", false, true}, {"WITH x AS (SELECT 1) SELECT * FROM x", false, true},
@@ -39,6 +51,27 @@ func TestQueryValidation(t *testing.T) {
 		})
 	}
 }
+func TestQueryErrorCode(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&pgconn.PgError{Code: "42601"}, "syntax_error"},
+		{&pgconn.PgError{Code: "42501"}, "permission_denied"},
+		{&pgconn.PgError{Code: "42P01"}, "query_error"},
+		{&pgconn.PgError{Code: "57014"}, "timeout"},
+		{&mysql.MySQLError{Number: 1064}, "syntax_error"},
+		{&mysql.MySQLError{Number: 1142}, "permission_denied"},
+		{&mysql.MySQLError{Number: 1146}, "query_error"},
+		{&mysql.MySQLError{Number: 3024}, "timeout"},
+		{errors.New("network"), ""},
+	} {
+		if got := queryErrorCode(tc.err); got != tc.want {
+			t.Fatalf("%v: got %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}
+
 func TestQueryRowBoundsAndNull(t *testing.T) {
 	out := &QueryResult{Columns: []string{"value"}, Rows: [][]*string{}, Mode: "read"}
 	if err := appendQueryRow(out, []any{nil}); err != nil || out.Rows[0][0] != nil {

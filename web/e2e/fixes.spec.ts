@@ -211,7 +211,9 @@ test('a 401 drops every cached query; signing in starts from an empty cache', as
   expect(await orgKeys()).toBeGreaterThan(0)
   await mock(page, (m) => m.expireSession())
   // Any navigation that loads data now gets the 401 (here: up to the team's overview).
-  await page.getByRole('banner').getByRole('link', { name: /港湾科技/ }).click()
+  // Click in the DOM: the 401 may start redirecting while Playwright is still checking
+  // actionability, which detaches this header link and times the click out.
+  await page.getByRole('banner').getByRole('link', { name: /港湾科技/ }).evaluate((link: HTMLAnchorElement) => link.click())
   await expect(page).toHaveURL(/\/login/)
   await expect.poll(orgKeys).toBe(0)
 

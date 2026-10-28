@@ -6,7 +6,7 @@ import { api, ApiError } from '@/lib/api'
 import { q } from '@/lib/queries'
 import { loginNext } from '@/lib/protection'
 import { useT, errorText } from '@/i18n'
-import { AuthLayout, FullPageSkeleton } from '@/components/shell'
+import { AuthLayout, AuthSkeleton } from '@/components/shell'
 import { Button } from '@/components/ui/button'
 import { Field, Input } from '@/components/ui/input'
 import { Callout } from '@/components/ui/feedback'
@@ -31,7 +31,7 @@ export const Route = createFileRoute('/login')({
       throw redirect({ to: '/' })
     }
   },
-  pendingComponent: FullPageSkeleton,
+  pendingComponent: AuthSkeleton,
   component: LoginPage,
 })
 

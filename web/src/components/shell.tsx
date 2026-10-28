@@ -88,8 +88,8 @@ export function can(role: Role, level: Role) {
   return rank[role] >= rank[level]
 }
 
-/** Pages use the available width; individual reading sections may constrain their measure. */
-export const containerCls = 'w-full min-w-0 px-4 sm:px-7 xl:px-9'
+/** Pages use the available width up to 1600 px; reading sections may constrain further. */
+export const containerCls = 'mx-auto w-full max-w-[1600px] min-w-0 px-4 sm:px-7 xl:px-9'
 
 function OrgAvatar({ name, className }: { name: string; className?: string }) {
   // Stable hue per org name so the switcher is recognisable at a glance; muted to sit with the
@@ -491,7 +491,8 @@ function CommandMenu({ org, open, onOpenChange }: { org: string; open: boolean; 
   const { data: projects } = useQuery({ ...q.projects(org), enabled: open })
   const [query, setQuery] = React.useState('')
   const [active, setActive] = React.useState(0)
-  const pages = useOrgTabs(org)
+  // Settings children live in the sidebar disclosure; list only their parent page here.
+  const pages = useOrgTabs(org).filter((page) => !page.nested)
   const go = (to: string, params: Record<string, string>) => () => navigate({ to, params })
   const all: Cmd[] = [
     ...pages.map((p) => ({ id: 'p' + p.to, group: t.nav.commandPages, label: p.label, icon: p.icon, run: go(p.to, { org }) })),
@@ -1155,6 +1156,22 @@ export function FullPageSkeleton() {
       <div className="app-header flex h-16 items-center justify-between gap-3 px-5"><Skeleton className="h-4 w-32" /><Skeleton className="size-8 rounded-full" /></div>
       <div className={cn(containerCls, 'app-content pt-8')}><PageSkeleton /></div>
     </div>
+  </div>
+}
+
+/** The centered card used by sign-in and first-run setup while the route loads. */
+export function AuthSkeleton() {
+  return <div className="flex min-h-dvh flex-col bg-bg" aria-busy="true">
+    <div className="flex h-16 items-center px-4 sm:px-6"><Skeleton className="h-6 w-28" /></div>
+    <main className="flex flex-1 flex-col items-center px-4 pb-10 pt-6 sm:justify-center sm:pb-16 sm:pt-0">
+      <div className="w-full max-w-[420px] rounded-2xl border border-border-light bg-surface px-5 py-7 shadow-hero sm:px-9 sm:py-9">
+        <Skeleton className="h-7 w-44" />
+        <Skeleton className="mt-3 h-4 w-60 max-w-full" />
+        <Skeleton className="mt-7 h-10 w-full" />
+        <Skeleton className="mt-3 h-10 w-full" />
+        <Skeleton className="mt-6 h-10 w-full" />
+      </div>
+    </main>
   </div>
 }
 

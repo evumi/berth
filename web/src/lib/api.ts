@@ -116,6 +116,8 @@ export type ErrorCode =
   | 'capability_disabled'
   | 'write_outcome_unknown'
   | 'database_busy'
+  | 'database_permission'
+  | 'query_timeout'
   | 'network'
 
 const KNOWN_CODES = new Set<string>([
@@ -135,6 +137,8 @@ const KNOWN_CODES = new Set<string>([
   'capability_disabled',
   'write_outcome_unknown',
   'database_busy',
+  'database_permission',
+  'query_timeout',
 ])
 
 /** Error envelope: {"error": {"code", "message", "field?"}}. */
@@ -143,13 +147,16 @@ export class ApiError extends Error {
   readonly code: ErrorCode
   readonly field?: string
   readonly retryAfter?: number
-  constructor(status: number, code: ErrorCode, message: string, field?: string, retryAfter?: number) {
+  /** False when the response had no JSON error envelope (e.g. a proxy's 502 page). */
+  readonly envelope: boolean
+  constructor(status: number, code: ErrorCode, message: string, field?: string, retryAfter?: number, envelope = true) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
     this.field = field
     this.retryAfter = retryAfter
+    this.envelope = envelope
   }
 }
 
@@ -266,7 +273,7 @@ async function toApiError(res: Response): Promise<ApiError> {
   } catch {
     // not JSON
   }
-  return new ApiError(res.status, fallback, res.statusText, undefined, retryAfter)
+  return new ApiError(res.status, fallback, res.statusText, undefined, retryAfter, false)
 }
 
 /**

@@ -26,7 +26,7 @@ export const en: Messages = {
     wrap: 'Wrap',
     copyDiff: 'Copy diff',
   },
-  capabilityViews: { documentation: 'Documentation', data: 'Data', connect: 'Connect', jobs: 'Jobs', lastUpgrade: 'Last upgrade' },
+  capabilityViews: { documentation: 'Documentation', usage: 'Usage', data: 'Data', connect: 'Connect', jobs: 'Jobs', lastUpgrade: 'Last upgrade' },
   common: {
     save: 'Save',
     saving: 'Saving…',
@@ -1692,7 +1692,7 @@ export const en: Messages = {
   "previous": "Previous page",
   "empty": "No data.",
   "denied": "Only organization members and owners can browse database content.",
-  "cleared": "Data is hidden when leaving this tab. Read it again to reload.",
+  "cleared": "Data was cleared. Refresh to load it again.",
   "rows": "rows",
   "notDatabase": "This service is not a database."
 },

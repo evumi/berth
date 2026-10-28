@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { readdirSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 
 const URL = '/o/org_harbor/projects/prj_shop/functions?worker=ready'
 const editor = (page: Page) => page.getByTestId('worker-code-editor')
@@ -216,7 +216,8 @@ for (const scheme of ['light', 'dark'] as const) {
 }
 
 test('the production compiler Worker starts without eval and reports local analysis timings', async ({ page }) => {
-  const worker = readdirSync('dist/client/assets').find((name) => /^language\.worker-.*\.js$/.test(name))
+  const assets = 'dist/client/assets'
+  const worker = existsSync(assets) ? readdirSync(assets).find((name) => /^language\.worker-.*\.js$/.test(name)) : undefined
   test.skip(!worker, 'Build the web app first to measure the production compiler Worker')
   const csp = "default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'none'"
   await page.route('**/__language-csp-test', (route) => route.fulfill({ contentType: 'text/html', headers: { 'content-security-policy': csp }, body: '<!doctype html><title>Compiler Worker test</title>' }))
