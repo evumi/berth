@@ -230,9 +230,12 @@ func (m *daemons) setMode(mode Mode) {
 func (m *daemons) ensureMode(ctx context.Context, orgID string, mode Mode, out *lineWriter) (*bkclient.Client, error) {
 	name := m.containerName(orgID)
 	sp := m.spec(mode)
-	mirrorConfig, mirrorHash, err := m.registryMirrors(ctx)
+	mirrorConfig, mirrorHash, skippedMirrors, err := m.registryMirrors(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if skippedMirrors > 0 {
+		out.Line(fmt.Sprintf("buildkitd: ignoring %d plain-HTTP Docker registry mirror(s); Docker Hub is reached over HTTPS", skippedMirrors))
 	}
 	if len(mirrorConfig) > 0 {
 		sp.args = append(sp.args, "--config", buildkitMirrorConfigPath)

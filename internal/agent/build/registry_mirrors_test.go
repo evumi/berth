@@ -255,12 +255,12 @@ func TestBuildkitGHCRMirrorsReadOnlyAgentEnvironmentEvenWithoutDockerMirrors(t *
 	}
 	defer cli.Close()
 	m := newDaemons(cli, &Config{}, slog.Default())
-	config, _, err := m.registryMirrors(context.Background())
+	config, _, _, err := m.registryMirrors(context.Background())
 	if err != nil || !strings.Contains(string(config), "ghcr.example") || strings.Contains(string(config), "docker.io") {
 		t.Fatalf("GHCR configuration depends on Docker Hub mirrors: %s, %v", config, err)
 	}
 	t.Setenv(buildkitGHCRMirrorsEnv, "")
-	config, _, err = m.registryMirrors(context.Background())
+	config, _, _, err = m.registryMirrors(context.Background())
 	if err != nil || len(config) != 0 {
 		t.Fatal("unset node setting must restore official registries", err)
 	}
@@ -312,5 +312,31 @@ func TestBuildkitGHCRConfigChangeRecreatesOnlyIdleDaemon(t *testing.T) {
 				t.Fatalf("active=%d removed=%v recreated=%v", active, removed, recreated)
 			}
 		})
+	}
+}
+
+// Blacksmith runners (and LAN pull-through caches) give Docker an http:// mirror.
+func TestBuildkitSkipsPlainHTTPDockerMirrors(t *testing.T) {
+	t.Setenv(buildkitGHCRMirrorsEnv, "")
+	info := `{"RegistryConfig":{"Mirrors":["http://192.168.127.1:5000/","https://mirror.example/"]}}`
+	cli, err := client.New(client.WithHost("http://docker.test"), client.WithAPIVersion("1.56"), client.WithHTTPClient(&http.Client{Transport: buildRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(info)), Request: r}, nil
+	})}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	m := newDaemons(cli, &Config{}, slog.Default())
+	config, _, skipped, err := m.registryMirrors(context.Background())
+	if err != nil || skipped != 1 || strings.Contains(string(config), "192.168.127.1") || !strings.Contains(string(config), "mirror.example") {
+		t.Fatalf("skipped=%d err=%v config=%s", skipped, err, config)
+	}
+	info = `{"RegistryConfig":{"Mirrors":["http://192.168.127.1:5000/"]}}`
+	config, hash, skipped, err := m.registryMirrors(context.Background())
+	if err != nil || skipped != 1 || len(config) != 0 || hash != "" {
+		t.Fatalf("only an HTTP mirror must leave official registries: skipped=%d err=%v config=%s", skipped, err, config)
+	}
+	if kept, n := withoutPlainHTTP([]string{"https://user:secret@mirror.example"}); n != 0 || len(kept) != 1 {
+		t.Fatal("non-HTTP entries must still reach validation")
 	}
 }

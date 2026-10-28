@@ -68,7 +68,7 @@ Docker/containerd 可能在元数据读取或续传时不发送公开的层字�
 
 相关实现：`internal/agent/build/registry_mirrors.go`、`buildkitd.go`。
 
-Docker daemon 的 registry mirrors 原先不会自动传给 BuildKit，因而可能出现 Docker 能拉 BuildKit、solve 却直连 Docker Hub 超时。现在读取管理员 `Docker Info.RegistryConfig.Mirrors`，只接受无凭据、查询、片段及 dot path 的 HTTPS URI；保留顺序和路径，转换为 BuildKit 所需 `host[:port][/path]`，只为 `registry."docker.io"` 设置 mirrors 映射，不传 registry auth，也不增加第三方镜像源。
+Docker daemon 的 registry mirrors 原先不会自动传给 BuildKit，因而可能出现 Docker 能拉 BuildKit、solve 却直连 Docker Hub 超时。现在读取管理员 `Docker Info.RegistryConfig.Mirrors`，只接受无凭据、查询、片段及 dot path 的 HTTPS URI；`http://` mirror（局域网缓存、Blacksmith 等 CI runner）直接跳过并在构建日志里记一行，BuildKit 仍走 HTTPS 访问 Docker Hub，不降级也不拒绝构建，其他不合规条目仍报错；保留顺序和路径，转换为 BuildKit 所需 `host[:port][/path]`，只为 `registry."docker.io"` 设置 mirrors 映射，不传 registry auth，也不增加第三方镜像源。
 
 生成配置为 docker.io 和每个 mirror authority 显式设置 `http=false`，禁用 BuildKit 对 localhost 的隐式 HTTP 默认；保持标准 TLS 证书验证，不开启 insecure。**所用 BuildKit/containerd resolver 的 redirect 处理仍允许 HTTPS→HTTP 跳转，当前实现不提供 mise 下载器那样的全链路 HTTPS 保证。** 必须把镜像源作为管理员信任配置；如果运维要求所有跳转保持 HTTPS，需额外约束镜像入口或修改 resolver。租户构建变量不能选择镜像源。
 

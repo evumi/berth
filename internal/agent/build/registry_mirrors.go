@@ -24,17 +24,33 @@ const buildkitGHCRMirrorsEnv = "BERTH_BUILDKIT_GHCR_MIRRORS"
 // Only node administrator settings are inherited. BuildKit mirrors also resolve tags,
 // so Docker's pull-only GHCR hosts.toml must not be imported as equivalent configuration.
 // No credentials or tenant build variables enter this registry configuration.
-func (m *daemons) registryMirrors(ctx context.Context) ([]byte, string, error) {
+// skipped counts Docker's plain-HTTP mirrors, which BuildKit never inherits.
+func (m *daemons) registryMirrors(ctx context.Context) (config []byte, hash string, skipped int, err error) {
 	ghcr := configuredGHCRMirrors(os.Getenv(buildkitGHCRMirrorsEnv))
 	info, err := m.docker.Info(ctx, client.InfoOptions{})
 	if err != nil {
-		return nil, "", errors.New("build: cannot read Docker registry mirror configuration")
+		return nil, "", 0, errors.New("build: cannot read Docker registry mirror configuration")
 	}
 	var dockerHub []string
 	if info.Info.RegistryConfig != nil {
-		dockerHub = info.Info.RegistryConfig.Mirrors
+		dockerHub, skipped = withoutPlainHTTP(info.Info.RegistryConfig.Mirrors)
 	}
-	return buildkitMirrorConfig(dockerHub, ghcr)
+	config, hash, err = buildkitMirrorConfig(dockerHub, ghcr)
+	return config, hash, skipped, err
+}
+
+// withoutPlainHTTP drops Docker's http:// mirrors (LAN pull-through caches, CI runners):
+// BuildKit then reaches Docker Hub over HTTPS instead of downgrading tag resolution or
+// refusing to build. Other malformed entries still fail validation.
+func withoutPlainHTTP(mirrors []string) ([]string, int) {
+	kept := make([]string, 0, len(mirrors))
+	for _, value := range mirrors {
+		if u, err := url.Parse(value); err == nil && u.Scheme == "http" {
+			continue
+		}
+		kept = append(kept, value)
+	}
+	return kept, len(mirrors) - len(kept)
 }
 
 func configuredGHCRMirrors(value string) []string {
