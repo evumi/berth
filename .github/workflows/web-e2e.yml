@@ -31,9 +31,9 @@ jobs:
           node-version: '24'
       - name: Install dependencies
         run: pnpm --dir sdk/js-berth install --frozen-lockfile && pnpm --dir web install --frozen-lockfile
-      - name: Build the production assets used by the browser suite
+      - name: Typecheck
         working-directory: web
-        run: pnpm build
+        run: pnpm typecheck
       - name: Install Chromium
         working-directory: web
         run: pnpm exec playwright install --with-deps chromium

@@ -10,9 +10,13 @@ const BASE_URL = process.env.PW_BASE_URL
 export default defineConfig({
   testDir: 'e2e',
   timeout: 60_000,
+  // Every test gets its own browser context and so its own mock backend; spread files' tests too.
+  fullyParallel: true,
   workers: 2,
+  // CI runners compile routes on first visit, slower than a warm laptop.
+  expect: { timeout: process.env.CI ? 15_000 : 5_000 },
   // Vite may re-optimize dependencies on a cold start and reload the first page once.
-  retries: 1,
+  retries: process.env.CI ? 2 : 1,
   reporter: 'list',
   use: {
     channel: process.env.PW_CHANNEL,

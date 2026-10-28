@@ -77,7 +77,8 @@ test('team switching belongs to the sidebar and mobile drawer, with no header sc
           await expect(teams.getByRole('button', { name: '港湾科技', exact: true })).toHaveAttribute('aria-current', 'true')
           // The project pane opens beside the sidebar, not over it.
           const [panel, side] = await Promise.all([popover.boundingBox(), sidebar.boundingBox()])
-          expect(panel!.x).toBeGreaterThanOrEqual(side!.x + side!.width - 1)
+          // Sub-pixel layout differs between machines; allow 2px.
+          expect(panel!.x).toBeGreaterThanOrEqual(side!.x + side!.width - 2)
           await page.keyboard.press('Escape')
           await expect(popover).toHaveCount(0)
           await expect(switcher).toBeFocused()

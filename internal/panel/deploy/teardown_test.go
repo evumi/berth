@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -517,17 +518,19 @@ func TestClosedPreviewFinishedAtStartup(t *testing.T) {
 
 // A data removal whose service lives is never sent, and lapses after a while.
 func TestDataRemovalWaitsForItsTarget(t *testing.T) {
-	now := time.Now()
+	// Atomic: the orchestrator's other loops (log retention) read the clock too.
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
 	// No background cleanup loop: a concurrent flush makes this test's flush a no-op ("already
 	// flushing") and the item looks still queued.
-	e := newTestEnv(t, 1, func(c *Config) { c.Now = func() time.Time { return now }; c.CleanupRetry = -1 })
+	e := newTestEnv(t, 1, func(c *Config) { c.Now = func() time.Time { return time.Unix(0, now.Load()) }; c.CleanupRetry = -1 })
 	e.service("svc_alive", withVolumes)
 	e.o.queueCleanup("node1", cleanupItem{kind: core.RemoveVolumesKind, org: e.org, svc: "svc_alive"})
 	e.o.flushCleanup("node1")
 	if len(e.agents.cmds("removevolumes")) != 0 || len(e.o.PendingCleanup("node1")) != 1 {
 		t.Fatal("volumes of a live service removed")
 	}
-	now = now.Add(abandonedAfter + time.Minute)
+	now.Add(int64(abandonedAfter + time.Minute))
 	e.o.flushCleanup("node1")
 	if len(e.agents.cmds("removevolumes")) != 0 || len(e.o.PendingCleanup("node1")) != 0 || len(e.removals()) != 0 {
 		t.Fatal("an abandoned removal was not dropped (or was sent)")
