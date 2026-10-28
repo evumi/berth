@@ -58,11 +58,15 @@ func TestPreviewEnvironmentStopAndHook(t *testing.T) {
 		v := rc.GetVolumes()[0].GetName()
 		if rc.GetEnv()["BERTH_ENVIRONMENT"] == "pr-1" {
 			prevVol = v
-			if rc.GetEnv()["PR_NUMBER"] != "1" || rc.GetEnv()["PREVIEW_URL"] != "https://web-pr-1.acme.preview.example.org" {
+			if rc.GetEnv()["PR_NUMBER"] != "1" || rc.GetEnv()["PREVIEW_URL"] != "https://web-pr-1.acme.preview.example.org" || rc.GetEnv()["BERTH_PUBLIC_URL"] != "https://web-pr-1.acme.preview.example.org" {
 				t.Fatalf("preview system variables: %v", rc.GetEnv())
 			}
 		} else {
 			prodVol = v
+			// Each environment gets its own address, never the other's.
+			if u := rc.GetEnv()["BERTH_PUBLIC_URL"]; u != "https://web.example.org" {
+				t.Fatalf("production BERTH_PUBLIC_URL %q", u)
+			}
 		}
 	}
 	if prodVol != dockerVolumeName(e.org, "svc_web", e.env, "data") || prevVol == prodVol || prevVol != dockerVolumeName(e.org, "svc_web", "env_pr1", "data") {

@@ -1,4 +1,5 @@
-import { workerApi, workerKeys } from '@/lib/worker'
+import { WorkerSourcePicker } from '@/components/worker/source'
+import { workerApi, workerKeys, type WorkerGitSource } from '@/lib/worker'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
@@ -198,13 +199,14 @@ function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: b
   const [name, setName] = React.useState('')
   const w = useWorkerText()
   const [template, setTemplate] = React.useState<'empty' | 'worker'>('empty')
+  const [source, setSource] = React.useState<WorkerGitSource>()
   const [database, setDatabase] = React.useState<'sqlite' | 'libsql'>('sqlite')
   const m = useMutation({
     mutationFn: async () => {
       const res = await api.createProject(org, name.trim())
       if (template === 'worker') {
         try {
-          const doc = await workerApi.create(org, res.project.id, database)
+          const doc = await workerApi.create(org, res.project.id, database, source)
           qc.setQueryData(workerKeys.document(org, res.project.id), doc)
         } catch { toast(w.enableError) }
       }
@@ -226,7 +228,7 @@ function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: b
         footer={
           <>
             <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
-            <Button variant="primary" type="submit" form="new-project" loading={m.isPending} disabled={!name.trim()}>
+            <Button variant="primary" type="submit" form="new-project" loading={m.isPending} disabled={!name.trim() || template === 'worker' && !!source && !source.repo_url.trim()}>
               {t.common.create}
             </Button>
           </>
@@ -237,7 +239,7 @@ function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: b
           className="flex flex-col gap-5"
           onSubmit={(e) => {
             e.preventDefault()
-            if (name.trim()) m.mutate()
+            if (name.trim() && !(template === 'worker' && source && !source.repo_url.trim())) m.mutate()
           }}
         >
           <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={w.template}>
@@ -246,6 +248,7 @@ function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: b
               <span><span className="block text-sm font-medium text-title">{kind === 'worker' ? w.template : w.standard}</span><span className="mt-1 block text-xs leading-relaxed text-helper">{kind === 'worker' ? w.templateHint : w.standardHint}</span></span>
             </label>)}
           </div>
+          {template === 'worker' && <WorkerSourcePicker org={org} source={source} onChange={setSource} disabled={m.isPending} returnTo={`/o/${org}`} />}
           {template === 'worker' && <Field label={w.database} htmlFor="worker-new-database" hint={database === 'libsql' ? w.dbHint : w.databaseFixed}><NativeSelect id="worker-new-database" value={database} disabled={m.isPending} onChange={(e) => setDatabase(e.target.value as 'sqlite' | 'libsql')}><option value="sqlite">SQLite</option><option value="libsql">libSQL</option></NativeSelect></Field>}
           <Field label={t.projects.name} htmlFor="project-name" error={m.error ? errorText(t, m.error) : undefined}>
             <Input

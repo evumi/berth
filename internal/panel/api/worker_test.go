@@ -175,3 +175,75 @@ func TestWorkerTesterBindsContainerAndEnvironment(t *testing.T) {
 	agent.wrongContainer = true
 	c.must(503, "POST", root+"/invoke", map[string]string{"environment_id": p.Env.ID, "method": "GET", "path": "/"}, nil)
 }
+
+func TestGitWorkerCreationStorageDeployAndPromotion(t *testing.T) {
+	for _, database := range []string{"sqlite", "libsql"} {
+		t.Run(database, func(t *testing.T) {
+			h := newHarness(t)
+			world := setupWorld(t, h)
+			c := world.owner
+			ctx := context.Background()
+			var p struct {
+				Project core.Project     `json:"project"`
+				Env     core.Environment `json:"production_environment"`
+			}
+			c.must(201, "POST", "/orgs/"+world.orgA+"/projects", map[string]string{"name": "Git Worker"}, &p)
+			root := "/orgs/" + world.orgA + "/projects/" + p.Project.ID + "/worker"
+			var doc workerView
+			c.must(201, "POST", root, map[string]any{"database": database, "source": map[string]string{"repo_url": "https://github.com/example/app.git", "branch": "main"}}, &doc)
+			if doc.Mode != store.WorkerModeGit || !doc.Service.Source.WorkerApp() || len(doc.Files) != 0 || doc.Service.Stateful != (database == "sqlite") {
+				t.Fatalf("unexpected Git Worker: %+v", doc)
+			}
+			if (len(doc.Service.Volumes) == 1) != (database == "sqlite") {
+				t.Fatal("incorrect storage")
+			}
+			c.must(409, "PUT", root, workerWrite{Revision: doc.Revision, Database: database}, nil)
+			serviceURL := "/orgs/" + world.orgA + "/services/" + doc.Service.ID
+			for _, patch := range []any{
+				map[string]any{"source": map[string]string{"repo_url": ""}},
+				map[string]any{"source": map[string]string{"repo_url": "https://github.com/example/other.git"}},
+				map[string]any{"stateful": database != "sqlite", "volumes": func() []core.Volume {
+					if database == "sqlite" {
+						return []core.Volume{}
+					}
+					return []core.Volume{{Name: "data", MountPath: "/data"}}
+				}()},
+			} {
+				c.must(422, "PATCH", serviceURL, patch, nil)
+			}
+			c.must(200, "PATCH", serviceURL, map[string]any{"source": map[string]string{"branch": "release"}}, nil)
+			var preview string
+			for _, e := range doc.Service.Environments {
+				if e.Kind == core.EnvPreview {
+					preview = e.EnvironmentID
+				}
+			}
+			var dep core.Deployment
+			c.must(201, "POST", root+"/deploy", map[string]string{"environment_id": preview}, &dep)
+			if dep.CommitSHA != "" {
+				t.Fatal("branch-head build pinned settings hash")
+			}
+			sha := strings.Repeat("a", 40)
+			c.must(201, "POST", root+"/deploy", map[string]string{"environment_id": preview, "ref": sha}, &dep)
+			if dep.CommitSHA != sha {
+				t.Fatal("commit not retained")
+			}
+			c.must(422, "POST", root+"/deploy", map[string]string{"environment_id": preview, "revision": doc.Revision}, nil)
+			os := h.db.Org(world.orgA)
+			if err := os.CreateDeployment(ctx, &core.Deployment{ServiceID: doc.Service.ID, EnvironmentID: p.Env.ID, Trigger: "restart"}); err == nil {
+				t.Fatal("automatic first deployment must not build branch head")
+			}
+			live := &core.Deployment{ServiceID: doc.Service.ID, EnvironmentID: preview, CommitSHA: sha, Image: "registry.test/worker:verified", Status: core.DeployLive, Trigger: "manual"}
+			must(t, os.CreateDeployment(ctx, live))
+			restarted := &core.Deployment{ServiceID: doc.Service.ID, EnvironmentID: preview, Trigger: "restart"}
+			must(t, os.CreateDeployment(ctx, restarted))
+			if restarted.CommitSHA != sha {
+				t.Fatal("restart lost live commit")
+			}
+			c.must(201, "POST", root+"/deploy", map[string]string{"environment_id": p.Env.ID, "source_deployment_id": live.ID}, &dep)
+			if dep.CommitSHA != sha || dep.Image != live.Image || dep.RollbackOf != live.ID {
+				t.Fatal("promotion lost tested image or commit")
+			}
+		})
+	}
+}

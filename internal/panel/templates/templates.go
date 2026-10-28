@@ -10,6 +10,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"regexp"
 	"sort"
@@ -53,14 +54,19 @@ type Database struct {
 
 // Template is one catalog entry.
 type Template struct {
-	ID          string     `yaml:"id" json:"id"`
-	Name        string     `yaml:"name" json:"name"`
-	Description Text       `yaml:"description" json:"description"`
-	Icon        string     `yaml:"icon" json:"icon"`
-	Website     string     `yaml:"website" json:"website,omitempty"`
-	Database    *Database  `yaml:"database,omitempty" json:"database,omitempty"`
-	Variables   []Variable `yaml:"variables" json:"variables"`
-	Compose     string     `yaml:"compose" json:"-"`
+	ID             string     `yaml:"id" json:"id"`
+	Kind           string     `yaml:"kind,omitempty" json:"kind"`
+	Repo           string     `yaml:"repo,omitempty" json:"repo,omitempty"`
+	Branch         string     `yaml:"branch,omitempty" json:"branch,omitempty"`
+	Subdir         string     `yaml:"subdir,omitempty" json:"subdir,omitempty"`
+	WorkerDatabase string     `yaml:"worker_database,omitempty" json:"worker_database,omitempty"`
+	Name           string     `yaml:"name" json:"name"`
+	Description    Text       `yaml:"description" json:"description"`
+	Icon           string     `yaml:"icon" json:"icon"`
+	Website        string     `yaml:"website" json:"website,omitempty"`
+	Database       *Database  `yaml:"database,omitempty" json:"database,omitempty"`
+	Variables      []Variable `yaml:"variables" json:"variables"`
+	Compose        string     `yaml:"compose" json:"-"`
 	// Services are the compose service names (filled at load).
 	Services []string `yaml:"-" json:"services"`
 }
@@ -112,10 +118,17 @@ func load(fsys fs.FS) ([]Template, error) {
 		if err := dec.Decode(&t); err != nil {
 			return nil, fmt.Errorf("template %s: %w", n, err)
 		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			return nil, fmt.Errorf("template %s: expected exactly one YAML document", n)
+		}
 		if !idRe.MatchString(t.ID) || seen[t.ID] {
 			return nil, fmt.Errorf("template %s: bad or duplicate id %q", n, t.ID)
 		}
 		seen[t.ID] = true
+		if err := validateKind(&t); err != nil {
+			return nil, fmt.Errorf("template %s: %w", t.ID, err)
+		}
 		for _, m := range imageTag.FindAllStringSubmatch(t.Compose, -1) {
 			ref := m[1]
 			if !strings.Contains(ref[strings.LastIndex(ref, "/")+1:], ":") || strings.HasSuffix(ref, ":latest") {
@@ -211,17 +224,24 @@ type Installer struct {
 	Importer  *compose.Importer
 	Databases *databases.Manager
 	// Quota checks every new service (apps and database) before anything is written.
-	Quota func(ctx context.Context, os store.OrgStore, svcs ...*core.Service) error
+	Quota        func(ctx context.Context, os store.OrgStore, svcs ...*core.Service) error
+	PreviewQuota func(context.Context, store.OrgStore) error
+	// VariableEnvironment scopes user inputs to preview (default) or production.
+	VariableEnvironment string
+	// Queue runs after commit, database first. Errors become warnings.
+	Queue func(context.Context, store.OrgStore, *core.Service, *core.Environment) (*core.Deployment, error)
 	// ValidateDatabase normalizes the database service like the API does (may be nil).
 	ValidateDatabase func(*core.Service) error
 }
 
 // Result is what an install creates (or would create, in a dry run).
 type Result struct {
-	Services []core.Service     `json:"services"`
-	Planned  []*compose.Planned `json:"planned,omitempty"`
-	Database *core.Service      `json:"database,omitempty"`
-	Warnings []compose.Warning  `json:"warnings"`
+	Services   []core.Service     `json:"services"`
+	Preview    *core.Environment  `json:"preview,omitempty"`
+	Deployment *core.Deployment   `json:"deployment,omitempty"`
+	Planned    []*compose.Planned `json:"planned,omitempty"`
+	Database   *core.Service      `json:"database,omitempty"`
+	Warnings   []compose.Warning  `json:"warnings"`
 }
 
 // Plan resolves variables, generates database credentials and parses the compose file. It
@@ -285,6 +305,9 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 // Install creates the template's services in the project. With dryRun it only returns the
 // plan. Everything is created in one transaction.
 func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t *Template, given map[string]string, dryRun bool) (*Result, error) {
+	if t.Kind == "git" {
+		return in.installGit(ctx, orgID, projectID, by, t, given, dryRun)
+	}
 	os := in.Store.Org(orgID)
 	plan, db, creds, err := in.plan(ctx, os, t, projectID, given)
 	if err != nil {

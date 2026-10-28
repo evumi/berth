@@ -179,7 +179,7 @@ const (
 	SourceImage    SourceType = "image"
 	SourceCompose  SourceType = "compose"  // P2: one service of a compose file
 	SourceDatabase SourceType = "database" // P2
-	SourceWorker   SourceType = "worker"   // immutable project function snapshot
+	SourceWorker   SourceType = "worker"   // project functions: an editor snapshot, or a Git app (RepoURL set)
 )
 
 type Strategy string
@@ -209,6 +209,10 @@ type Source struct {
 	ComposeFile    string `json:"compose_file,omitempty"`
 	ComposeService string `json:"compose_service,omitempty"`
 }
+
+// WorkerApp reports a full-stack Worker: built from its Git repository (RepoURL, Branch, Subdir,
+// GitHubRepoID as for git) and berth.json's "worker" section instead of an editor snapshot.
+func (s Source) WorkerApp() bool { return s.Type == SourceWorker && s.RepoURL != "" }
 
 type HealthCheck struct {
 	Path             string `json:"path,omitempty"` // empty: TCP connect

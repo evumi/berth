@@ -557,6 +557,9 @@ message Build {
   string worker_revision = 17;
   string worker_database = 18; // sqlite | libsql
   string worker_lockfile = 19;
+  // A full-stack Worker: repo_url/ref/git_token/subdir are cloned as for git, berth.json's
+  // "worker" section drives the build, and worker_database is set; worker_files etc. are empty.
+  bool worker_app = 20;
 }
 
 message CheckHealth {

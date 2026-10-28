@@ -9,6 +9,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/gitsrc"
 	"github.com/evumi/berth/internal/workerbundle"
 )
@@ -20,7 +21,19 @@ func workerSource(req *agentpb.Build) workerbundle.Source {
 }
 
 func validateBuildSource(req *agentpb.Build, allowLocal bool) (bool, error) {
-	worker := len(req.GetWorkerFiles()) > 0 || len(req.GetWorkerDependencies()) > 0 || req.GetWorkerRevision() != "" || req.GetWorkerDatabase() != "" || req.GetWorkerLockfile() != ""
+	inline := len(req.GetWorkerFiles()) > 0 || len(req.GetWorkerDependencies()) > 0 || req.GetWorkerRevision() != "" || req.GetWorkerLockfile() != ""
+	if req.GetWorkerApp() {
+		// A Git Worker is a git build whose Dockerfile Berth generates from berth.json.
+		if inline || req.GetDockerfilePath() != "" {
+			return false, errors.New("worker: a Git Worker cannot carry editor files or a Dockerfile path")
+		}
+		if d := req.GetWorkerDatabase(); d != "sqlite" && d != "libsql" {
+			return false, errors.New("worker: database must be sqlite or libsql")
+		}
+		_, err := gitsrc.ValidateURL(req.GetRepoUrl(), allowLocal)
+		return false, err
+	}
+	worker := inline || req.GetWorkerDatabase() != ""
 	if worker {
 		if req.GetRepoUrl() != "" || req.GetRef() != "" || req.GetGitToken() != "" || req.GetSubdir() != "" || req.GetDockerfilePath() != "" {
 			return false, errors.New("worker: cannot combine inline source with git or Dockerfile configuration")
@@ -31,6 +44,30 @@ func validateBuildSource(req *agentpb.Build, allowLocal bool) (bool, error) {
 	// Validate before logging: rejected URLs may contain credentials or query tokens.
 	_, err := gitsrc.ValidateURL(req.GetRepoUrl(), allowLocal)
 	return false, err
+}
+
+// appSelection overlays the runner onto a Git Worker's checkout and selects the generated
+// Dockerfile. berth.json's "worker" section is required: it names the entry module.
+func appSelection(req *agentpb.Build, dir string, pf *platformFiles) (selection, error) {
+	if !pf.haveBerth {
+		return selection{}, errors.New("worker: add a berth.json with a \"worker\" section to the repository")
+	}
+	cfg, err := berthjson.ParseBerth(pf.berth)
+	if err != nil {
+		return selection{}, fmt.Errorf("%s: %w", berthjson.FileName, err)
+	}
+	if cfg.Worker == nil {
+		return selection{}, errors.New("worker: berth.json has no \"worker\" section")
+	}
+	keys := make([]string, 0, len(req.GetBuildSecrets()))
+	for k := range req.GetBuildSecrets() {
+		keys = append(keys, k)
+	}
+	dfDir, err := workerbundle.WriteApp(dir, workerbundle.App{Config: *cfg.Worker, Database: req.GetWorkerDatabase(), SecretKeys: keys})
+	if err != nil {
+		return selection{}, err
+	}
+	return selection{Kind: KindWorker, DockerfileDir: dfDir, DockerfileName: "Dockerfile"}, nil
 }
 
 func (b *Builder) prepareSource(ctx context.Context, req *agentpb.Build, worker bool, out *lineWriter) (*gitsrc.Checkout, func(), error) {

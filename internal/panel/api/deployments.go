@@ -103,7 +103,7 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID}
-	if svc.Source.Type == core.SourceWorker {
+	if svc.Source.Type == core.SourceWorker && !svc.Source.WorkerApp() {
 		doc, err := os.WorkerDocument(ctx, svc.ProjectID)
 		if err != nil {
 			s.writeError(w, r, err)
@@ -112,8 +112,8 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		d.CommitSHA = doc.Revision
 	}
 	if req.Ref != "" {
-		if svc.Source.Type != core.SourceGit || !shaRe.MatchString(req.Ref) {
-			s.writeError(w, r, invalid("ref", "ref must be a commit SHA (7 to 40 lowercase hex characters) of a git service"))
+		if svc.Source.Type != core.SourceGit && !svc.Source.WorkerApp() || !shaRe.MatchString(req.Ref) {
+			s.writeError(w, r, invalid("ref", "ref must be a commit SHA (7 to 40 lowercase hex characters) of a git service or Git Worker"))
 			return
 		}
 		d.CommitSHA = req.Ref

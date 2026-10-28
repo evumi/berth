@@ -475,6 +475,11 @@ export interface TemplateVariable {
 }
 
 export interface Template {
+  kind?: 'compose' | 'git'
+  repo?: string
+  branch?: string
+  subdir?: string
+  worker_database?: 'sqlite' | 'libsql'
   id: string
   name: string
   description: LocalText
@@ -502,6 +507,8 @@ export interface PlannedService {
 
 /** POST .../templates/{t} and .../compose; with ?dry_run=1 `services` is empty and `planned` set. */
 export interface ImportResult {
+  preview?: Environment
+  deployment?: Deployment
   services: Service[]
   planned?: PlannedService[]
   database?: Service

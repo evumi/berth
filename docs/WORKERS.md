@@ -8,6 +8,33 @@
 
 服务页的「日志」和「终端」同样适用于 Worker。选择与工作台相同的环境后，日志显示该环境运行实例的 stdout/stderr，终端进入该实例的容器；未部署的环境没有可连接实例。工作台下方的简易日志与服务日志复用同一日志接口。终端沿用现有权限：所有者可用，成员需要团队开启终端权限，只读成员不可用。终端内修改容器文件不会更新编辑器草稿或保存版本；发布仍以工作台保存的源码为准。
 
+## Git 全栈 Worker
+
+创建 Worker 时选择 Git 仓库，可以连接团队授权的 GitHub 仓库或填写公开 HTTPS 仓库地址。源码由仓库管理，工作台显示仓库、分支、子目录和已部署 commit，不提供编辑器保存；HTTP 调试、日志、终端、部署历史和预览晋升仍可使用。已有 Worker 不能切换源码模式或替换仓库，分支和子目录可以在服务设置中调整。
+
+仓库的构建目录必须提交 `package.json`、`bun.lock`（或 `bun.lockb`）和 `berth.json`：
+
+```json
+{
+  "worker": {
+    "framework": "tanstack-start",
+    "build": ["bun", "run", "build"],
+    "entry": "dist/server/server.js",
+    "assets": "dist/client"
+  }
+}
+```
+
+`tanstack-start` 默认使用以上构建命令、入口和静态目录；自定义框架使用 `framework: "custom"` 并指定 `entry`。`build` 是 argv 数组，不经过 shell。可选 `events` 和 `interceptor` 指向仓库内的事件与生命周期模块；路径必须是相对路径，不能包含 `..` 或使用平台保留的 `.berth` 目录。Git 模式的 HTTP 路由由框架入口负责，不扫描编辑器的 `functions/` 目录。
+
+构建在 BuildKit 中使用固定版本 Bun 执行 `bun install --frozen-lockfile` 和构建命令。项目的安装/构建脚本可以执行，构建变量通过 secret mount 注入，不作为 build args。不要在构建脚本中把机密值写进产物。平台加入独立的 `.berth` runner 和 SDK，仓库不能预先包含这个目录。框架入口由 runner 加载，不应自行监听端口。
+
+运行时先处理平台健康检查和签名事件，再对 GET/HEAD 提供静态文件，其余请求交给框架 fetch。静态文件和框架请求经过同一个拦截器；整个 `/__berth` 命名空间保留给平台。静态文件名包含十六进制指纹时使用 immutable 缓存，其余文件要求重新验证。静态目录本身不能是符号链接，目录中的符号链接不提供服务。
+
+Git Worker 默认资源为 500m CPU / 512 MiB，固定端口 3000、单副本、recreate 发布。SQLite 模式保留独立环境的 `/data` 卷；libSQL 模式无本地卷，可使用 predeploy 命令，但启动前仍需在目标环境绑定或配置 libSQL。托管 libSQL 绑定会等待同环境的数据库健康后再执行迁移和启动；外部连接由应用自行验证。数据库存储模式创建后不能修改。
+
+发布时留空 commit 会构建配置分支的最新提交，也可以指定 commit SHA。自动重启必须沿用已上线 commit；尚无上线版本时不会自动构建分支。预览晋升复用已验证的镜像和 commit，使用生产环境自己的变量和数据。Git Worker 暂不支持推送自动部署或 GitHub PR 自动预览。
+
 ## 编辑器类型提示
 
 编辑器使用 TypeScript 官方 Language Service，在浏览器的独立 Web Worker 中分析当前项目，包括尚未保存的文件。服务器不运行额外的语言服务进程；分析不会执行函数源码，也不会从 CDN 或 npm 自动获取类型。
@@ -31,9 +58,12 @@
 | `functions/hello.ts` | `/hello` |
 | `functions/users/index.ts` | `/users` |
 | `functions/users/[id].ts` | `/users/:id` |
+| `functions/api/auth/[...path].ts` | `/api/auth/*`，`ctx.params.path` 是剩余路径 |
 | `lib/*.ts`、`lib/*.js`、`lib/*.json` | 共享代码，没有路由 |
 | `__interceptor__.ts` | 请求拦截器和生命周期 |
 | `events.ts` 或 `events.js` | 已有 SDK 的 Cron / Queue / Alarm 事件处理器 |
+
+`[...name]` 是 catch-all，只能作为文件名（最后一段），匹配前缀下的一段或多段：`/api/auth/sign-in/email` 得到 `path = "sign-in/email"`，`/api/auth/` 得到空字符串，`/api/auth` 本身不匹配，需要另写 `functions/api/auth/index.ts`。值是解码一次后的路径，`%2F` 会变成 `/`；不合法的编码原样传入。同一前缀下精确路由和 `[id]` 优先于 catch-all，同一目录只能有一个 catch-all。better-auth 这类挂在 `/api/auth/*` 下的库可以直接写成 `export const GET = (ctx) => auth.handler(ctx.request)`。
 
 每个路由文件至少导出一个 `GET`、`POST`、`PUT`、`PATCH`、`DELETE`、`HEAD` 或 `OPTIONS`。选择最具体路径后，不支持的方法返回 405 和 `Allow`；不会继续匹配较宽泛的动态路径。HEAD 未定义时使用 GET 的状态和响应头并丢弃响应体；OPTIONS 未定义时默认返回 204 和 `Allow`。CORS 由应用的拦截器设置。
 
@@ -134,7 +164,7 @@ await users.updateOne({ _id: rows[0]._id }, { $inc: { visits: 1 }, $set: { activ
 
 ## 现有项目能力与运维
 
-KV、Queues/Alarms、Cron、S3 保持现有项目能力和 SDK。变量仍通过 `Bun.env` 读取。`events.ts` 可导出 SDK 的 queue/alarm/scheduled handlers，平台签名入口为 `/__berth/events`；将队列/闹钟的消费者路径或 Cron HTTP 路径指向它，并沿用现有签名验证。普通 HTTP Cron 也可直接调用任意函数路径。平台保留整个 `/__berth` 命名空间，源码路由不能占用它。
+KV、Queues/Alarms、Cron、S3 保持现有项目能力和 SDK。变量仍通过 `Bun.env` 读取。`BERTH_PUBLIC_URL` 是当前环境的公开地址（有自定义域名时取第一个，否则取平台生成的域名，带 `https://`），用于 better-auth 的 `baseURL`、支付回跳等；没有域名时不注入。值在容器创建时确定，之后新增域名要重新发布才生效。`events.ts` 可导出 SDK 的 queue/alarm/scheduled handlers，平台签名入口为 `/__berth/events`；将队列/闹钟的消费者路径或 Cron HTTP 路径指向它，并沿用现有签名验证。普通 HTTP Cron 也可直接调用任意函数路径。平台保留整个 `/__berth` 命名空间，源码路由不能占用它。
 
 调试器只访问所选环境的正在运行的托管实例，不访问任意 URL、不跟随重定向。调试请求体最多 1 MiB、响应显示前 4 KiB，响应/错误继续脱敏；流式响应应直接访问真实 URL 验证。访问测试器需要项目成员权限，源码只读沿用 viewer 权限。
 

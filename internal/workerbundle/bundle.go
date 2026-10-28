@@ -42,6 +42,8 @@ type Source struct {
 type Route struct {
 	Path string `json:"path"`
 	File string `json:"file"`
+	// Rest names the catch-all parameter of a functions/.../[...name] route, whose Path ends in /*.
+	Rest string `json:"rest,omitempty"`
 }
 
 var segmentRE = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -104,12 +106,25 @@ func Validate(s Source) ([]Route, error) {
 		}
 		parts[len(parts)-1] = strings.TrimSuffix(parts[len(parts)-1], ext)
 		var routeParts []string
+		rest := ""
 		parameters := map[string]bool{}
 		for i, part := range parts {
 			if i == 0 && !isRootModule {
 				continue
 			}
-			if parts[0] == "functions" && strings.HasPrefix(part, "[") && strings.HasSuffix(part, "]") {
+			if parts[0] == "functions" && strings.HasPrefix(part, "[...") && strings.HasSuffix(part, "]") {
+				// A catch-all takes the remaining path, so it can only be the file name itself.
+				param := part[4 : len(part)-1]
+				if i != len(parts)-1 {
+					return nil, errors.New("worker: a [...name] catch-all must be the last path segment")
+				}
+				if !paramRE.MatchString(param) || parameters[param] {
+					return nil, errors.New("worker: invalid or duplicate route parameter")
+				}
+				parameters[param] = true
+				rest = param
+				routeParts = append(routeParts, "*")
+			} else if parts[0] == "functions" && strings.HasPrefix(part, "[") && strings.HasSuffix(part, "]") {
 				param := part[1 : len(part)-1]
 				if !paramRE.MatchString(param) || parameters[param] {
 					return nil, errors.New("worker: invalid or duplicate route parameter")
@@ -146,7 +161,7 @@ func Validate(s Source) ([]Route, error) {
 			return nil, fmt.Errorf("worker: route collision between %s and %s", previous, name)
 		}
 		paths[key] = name
-		routes = append(routes, Route{Path: routePath, File: name})
+		routes = append(routes, Route{Path: routePath, File: name, Rest: rest})
 	}
 	if _, ts := s.Files["events.ts"]; ts {
 		if _, js := s.Files["events.js"]; js {
@@ -251,9 +266,13 @@ func Write(parent string, s Source) (string, error) {
 	} else {
 		manifest.WriteString("const lifecycle = {};\n")
 	}
-	manifest.WriteString("export { events, lifecycle };\nexport const entries = [\n")
+	manifest.WriteString("export { events, lifecycle };\nexport const app = null;\nexport const assets: string | null = null;\nexport const entries = [\n")
 	for i, r := range routes {
-		fmt.Fprintf(&manifest, "  { path: %s, file: %s, handlers: m%d },\n", quoted(r.Path), quoted(r.File), i)
+		if r.Rest != "" {
+			fmt.Fprintf(&manifest, "  { path: %s, file: %s, rest: %s, handlers: m%d },\n", quoted(r.Path), quoted(r.File), quoted(r.Rest), i)
+		} else {
+			fmt.Fprintf(&manifest, "  { path: %s, file: %s, handlers: m%d },\n", quoted(r.Path), quoted(r.File), i)
+		}
 	}
 	manifest.WriteString("] as const;\n")
 	if err := write(".berth/manifest.ts", manifest.String()); err != nil {

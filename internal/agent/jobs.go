@@ -240,7 +240,7 @@ func (d *dispatcher) cancelJob(ctx context.Context, req *agentpb.CancelJob) *age
 // systemEnvKey mirrors the runtime's system variables (not secrets, never redacted).
 func systemEnvKey(k string) bool {
 	switch k {
-	case "BERTH_SERVICE", "BERTH_ENVIRONMENT", "PORT", "PREVIEW_URL", "PR_NUMBER", "BERTH_CONFIG_URL", "BERTH_KV_PREFIX":
+	case "BERTH_SERVICE", "BERTH_ENVIRONMENT", "PORT", "PREVIEW_URL", "BERTH_PUBLIC_URL", "PR_NUMBER", "BERTH_CONFIG_URL", "BERTH_KV_PREFIX":
 		return true
 	}
 	return false

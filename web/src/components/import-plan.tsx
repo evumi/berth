@@ -65,13 +65,13 @@ export function WarningList({ warnings }: { warnings: ImportWarning[] }) {
 
 function sourceText(s: Service) {
   if (s.source.type === 'database') return `${s.source.database_kind} ${s.source.database_version ?? ''}`.trim()
-  if (s.source.type === 'git') return `${(s.source.repo_url ?? '').replace(/^https:\/\//, '')}${s.source.subdir ? `/${s.source.subdir}` : ''}`
+  if ((s.source.type === 'git' || s.source.type === 'worker' && !!s.source.repo_url)) return `${(s.source.repo_url ?? '').replace(/^https:\/\//, '')}${s.source.subdir ? `/${s.source.subdir}` : ''}`
   return s.source.image ?? ''
 }
 
 export function PlannedServiceRow({ p, t }: { p: { service: Service; variables?: string[]; depends_on?: string[]; compose_name?: string }; t: Messages }) {
   const s = p.service
-  const Icon = s.source.type === 'database' ? Database : s.source.type === 'git' ? GitBranch : Box
+  const Icon = s.source.type === 'database' ? Database : (s.source.type === 'git' || s.source.type === 'worker' && !!s.source.repo_url) ? GitBranch : Box
   return (
     <li className="flex flex-col gap-2 px-4 py-3.5">
       <div className="flex min-w-0 items-start gap-3">

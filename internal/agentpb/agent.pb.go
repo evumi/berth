@@ -4508,8 +4508,11 @@ type Build struct {
 	WorkerRevision     string            `protobuf:"bytes,17,opt,name=worker_revision,json=workerRevision,proto3" json:"worker_revision,omitempty"`
 	WorkerDatabase     string            `protobuf:"bytes,18,opt,name=worker_database,json=workerDatabase,proto3" json:"worker_database,omitempty"` // sqlite | libsql
 	WorkerLockfile     string            `protobuf:"bytes,19,opt,name=worker_lockfile,json=workerLockfile,proto3" json:"worker_lockfile,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// A full-stack Worker: repo_url/ref/git_token/subdir are cloned as for git, berth.json's
+	// "worker" section drives the build, and worker_database is set; worker_files etc. are empty.
+	WorkerApp     bool `protobuf:"varint,20,opt,name=worker_app,json=workerApp,proto3" json:"worker_app,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Build) Reset() {
@@ -4673,6 +4676,13 @@ func (x *Build) GetWorkerLockfile() string {
 		return x.WorkerLockfile
 	}
 	return ""
+}
+
+func (x *Build) GetWorkerApp() bool {
+	if x != nil {
+		return x.WorkerApp
+	}
+	return false
 }
 
 type CheckHealth struct {
@@ -7392,7 +7402,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\tPullImage\x12\x14\n" +
 	"\x05image\x18\x01 \x01(\tR\x05image\x120\n" +
 	"\x04auth\x18\x02 \x01(\v2\x1c.berth.agent.v1.RegistryAuthR\x04auth\x12\x1a\n" +
-	"\bprogress\x18\x03 \x01(\bR\bprogress\"\xa7\b\n" +
+	"\bprogress\x18\x03 \x01(\bR\bprogress\"\xc6\b\n" +
 	"\x05Build\x12\x15\n" +
 	"\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n" +
 	"\n" +
@@ -7415,7 +7425,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x13worker_dependencies\x18\x10 \x03(\v2-.berth.agent.v1.Build.WorkerDependenciesEntryR\x12workerDependencies\x12'\n" +
 	"\x0fworker_revision\x18\x11 \x01(\tR\x0eworkerRevision\x12'\n" +
 	"\x0fworker_database\x18\x12 \x01(\tR\x0eworkerDatabase\x12'\n" +
-	"\x0fworker_lockfile\x18\x13 \x01(\tR\x0eworkerLockfile\x1a?\n" +
+	"\x0fworker_lockfile\x18\x13 \x01(\tR\x0eworkerLockfile\x12\x1d\n" +
+	"\n" +
+	"worker_app\x18\x14 \x01(\bR\tworkerApp\x1a?\n" +
 	"\x11BuildSecretsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +

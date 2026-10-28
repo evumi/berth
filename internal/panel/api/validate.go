@@ -224,10 +224,26 @@ func normalizeService(s *core.Service) error {
 	case core.SourceCompose:
 		return invalid("source.type", "compose services are created through POST /projects/{project}/compose")
 	case core.SourceWorker:
-		if s.Replicas != 1 || s.VolumeOverlap || !s.Stateful || s.Strategy != core.StrategyRecreate || s.Port != 3000 || len(s.Command) != 0 || len(s.Volumes) != 1 || s.Volumes[0].Name != "data" || s.Volumes[0].MountPath != "/data" {
+		dataVolume := len(s.Volumes) == 1 && s.Volumes[0].Name == "data" && s.Volumes[0].MountPath == "/data" && s.Stateful
+		// A Git app on remote libSQL keeps no local data, so it may also run without a volume.
+		appStateless := src.WorkerApp() && len(s.Volumes) == 0 && !s.Stateful
+		if s.Replicas != 1 || s.VolumeOverlap || s.Strategy != core.StrategyRecreate || s.Port != 3000 || len(s.Command) != 0 || !(dataVolume || appStateless) {
 			return invalid("source", "Workers use one Bun process, port 3000, and a private data volume with recreate deployments")
 		}
-		s.Source = core.Source{Type: core.SourceWorker}
+		if !src.WorkerApp() {
+			s.Source = core.Source{Type: core.SourceWorker}
+			break
+		}
+		if !validRepoURL(src.RepoURL) {
+			return invalid("source.repo_url", "repo_url must be an https URL without credentials")
+		}
+		if src.Branch != "" && !validBranch(src.Branch) {
+			return invalid("source.branch", "invalid branch name")
+		}
+		if !validRelPath(src.Subdir) {
+			return invalid("source.subdir", "subdir must be a relative path inside the repository")
+		}
+		s.Source = core.Source{Type: core.SourceWorker, RepoURL: src.RepoURL, Branch: src.Branch, Subdir: src.Subdir, GitHubRepoID: src.GitHubRepoID}
 	default:
 		return invalid("source.type", "source.type must be git or image")
 	}

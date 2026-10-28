@@ -269,3 +269,38 @@ test('mobile pane changes preserve edits and debugger inputs without page scroll
   await expect(page.getByRole('textbox', { name: 'Query Value 1', exact: true })).toHaveValue('mobile')
   await expectViewportWorkspace(page)
 })
+
+test('Git Worker exposes source details and publishes without an editor revision', async ({ page }) => {
+  await page.goto(`${URL}?worker=git`)
+  await expect(page.getByTestId('worker-git-source')).toContainText('https://github.com/acme/fullstack.git')
+  await expect(page.getByTestId('worker-git-source')).toContainText('apps/web')
+  await expect(editor(page)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('tab', { name: 'Saved versions' })).toHaveCount(0)
+  await page.getByRole('textbox', { name: 'Commit to deploy (optional)' }).fill('c'.repeat(40))
+  await page.getByRole('button', { name: 'Publish preview', exact: true }).click()
+  await expect.poll(async () => (await writes(page)).filter((r) => r.path.endsWith('/worker/deploy')).length).toBe(1)
+  const deploy = (await writes(page)).find((r) => r.path.endsWith('/worker/deploy'))!
+  expect(deploy.body).toEqual({ environment_id: 'env_functions_prj_shop', ref: 'c'.repeat(40) })
+  await page.getByRole('button', { name: 'Promote preview', exact: true }).click()
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click()
+  await expect.poll(async () => (await writes(page)).filter((r) => r.path.endsWith('/worker/deploy')).length).toBe(2)
+  const promotion = (await writes(page)).filter((r) => r.path.endsWith('/worker/deploy'))[1]!
+  expect(promotion.body).toMatchObject({ environment_id: 'env_shop_prod', source_deployment_id: expect.any(String) })
+  expect(promotion.body).not.toHaveProperty('revision')
+  expect(promotion.body).not.toHaveProperty('ref')
+  await page.getByRole('tab', { name: 'Deployments', exact: true }).click()
+  await expect(page.getByRole('button', { name: /Compare source/ })).toHaveCount(0)
+})
+
+test('creates a Git Worker from a public repository', async ({ page }) => {
+  await page.goto(URL)
+  await page.getByRole('combobox', { name: 'Source', exact: true }).selectOption('git')
+  await page.getByRole('button', { name: /public.*URL/i }).click()
+  await page.getByRole('textbox', { name: 'Repository URL', exact: true }).fill('https://github.com/acme/fullstack.git')
+  await page.getByRole('textbox', { name: 'Branch', exact: true }).fill('release')
+  await page.getByRole('button', { name: 'Create Worker', exact: true }).click()
+  await expect(page.getByTestId('worker-git-source')).toContainText('release')
+  const create = (await writes(page)).find((r) => r.method === 'POST' && r.path.endsWith('/worker'))!
+  expect(create.body).toMatchObject({ database: 'sqlite', source: { repo_url: 'https://github.com/acme/fullstack.git', branch: 'release' } })
+})

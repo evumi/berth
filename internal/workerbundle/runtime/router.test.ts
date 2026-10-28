@@ -73,4 +73,56 @@ describe('Worker HTTP contract', () => {
     const res = await createFallback(lifecycle, runtime)(req('GET', 'http://worker.test/missing'));
     expect(res.status).toBe(404); expect(res.headers.get('x-intercepted')).toBe('yes');
   });
+
+  test('reserved namespace cannot enter catch-all, parameter routes or fallback', async () => {
+    let calls = 0;
+    const lifecycle = { default: () => { calls++; return new Response('intercepted'); } };
+    const runtime = { state: new Map(), startedAt: new Date() };
+    const routes = createRoutes([
+      { path: '/*', file: 'rest', rest: 'path', handlers: { GET: () => { calls++; return 'tenant'; } } },
+      { path: '/:name', file: 'param', handlers: { GET: () => { calls++; return 'tenant'; } } },
+    ], lifecycle, runtime);
+    routes['/__berth/health'] = async () => new Response('OK');
+    const server = Bun.serve({ port: 0, routes, fetch: createFallback(lifecycle, runtime) });
+    try {
+      for (const path of ['/__berth', '/__berth/events', '/__berth/unknown', '/%5f%5fberth/events', '/__berth%2fevents', '/%255f%255fberth/events', '//__berth/events', '/public%2f..%2f__berth/events']) {
+        const res = await fetch(server.url.origin + path);
+        expect(res.status).toBe(404);
+      }
+      expect(await (await fetch(new URL('/__berth/health', server.url))).text()).toBe('OK');
+      expect(calls).toBe(0);
+      expect(await (await fetch(new URL('/__berth-public', server.url))).text()).toBe('intercepted');
+      expect(calls).toBe(1);
+    } finally { await server.stop(true); }
+  });
+
+  test('catch-all receives the decoded remainder and loses to more specific routes in Bun', async () => {
+    const echo = (name: string) => ({ params }: FunctionContext) => ({ name, params });
+    const routes = createRoutes([
+      { path: '/api/auth/*', file: 'functions/api/auth/[...path].ts', rest: 'path', handlers: { GET: echo('rest'), POST: echo('rest') } },
+      { path: '/api/auth/session', file: 'functions/api/auth/session.ts', handlers: { GET: echo('exact') } },
+      { path: '/t/:id/*', file: 'functions/t/[id]/[...rest].ts', rest: 'rest', handlers: { GET: echo('nested') } },
+      { path: '/t/:id/x', file: 'functions/t/[id]/x.ts', handlers: { GET: echo('param') } },
+    ]);
+    const server = Bun.serve({ port: 0, routes, fetch: () => new Response('fallback', { status: 404 }) });
+    try {
+      const get = async (path: string, method = 'GET') => {
+        const res = await fetch(new URL(path, server.url), { method });
+        return res.status === 404 ? 404 : res.json();
+      };
+      expect(await get('/api/auth/sign-in/email')).toEqual({ name: 'rest', params: { path: 'sign-in/email' } });
+      expect(await get('/api/auth/sign-in/email', 'POST')).toEqual({ name: 'rest', params: { path: 'sign-in/email' } });
+      expect(await get('/api/auth/session')).toEqual({ name: 'exact', params: {} });
+      expect(await get('/api/auth/a%20b%2Fc')).toEqual({ name: 'rest', params: { path: 'a b/c' } });
+      expect(await get('/api/auth/%E0%A4%A')).toEqual({ name: 'rest', params: { path: '%E0%A4%A' } });
+      expect(await get('/t/7/deep/er')).toEqual({ name: 'nested', params: { id: '7', rest: 'deep/er' } });
+      expect(await get('/t/7/x')).toEqual({ name: 'param', params: { id: '7' } });
+      // Like Next.js [...slug]: one or more segments; the bare prefix needs its own index route.
+      expect(await get('/api/auth')).toBe(404);
+      expect(await get('/api/auth/')).toEqual({ name: 'rest', params: { path: '' } });
+      expect(await get('/api/other')).toBe(404);
+    } finally {
+      server.stop(true);
+    }
+  });
 });

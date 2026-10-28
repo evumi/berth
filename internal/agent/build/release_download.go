@@ -173,6 +173,10 @@ func downloadMiseReleaseWithStall(ctx context.Context, out *lineWriter, client *
 		return requestError(err)
 	}
 	stopWatch() // checksum/extraction are local work, not a stalled remote download
+	// A canceled transport can finish with EOF instead of a read error.
+	if cause := context.Cause(ctx); cause != nil {
+		return requestError(cause)
+	}
 	progress.report()
 	if got := hex.EncodeToString(h.Sum(nil)); got != art.archiveSHA256 {
 		return fmt.Errorf("download mise: checksum mismatch; check %s or unset it to use GitHub directly", githubReleaseMirrorEnv)

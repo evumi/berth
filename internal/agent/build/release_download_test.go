@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -61,6 +62,56 @@ func TestMiseDownloadStallCancelsResponseAndCleansUp(t *testing.T) {
 	files, _ := os.ReadDir(dir)
 	if len(files) != 0 {
 		t.Fatal("partial download not removed", files)
+	}
+}
+
+// Model a transport that reports EOF when cancellation closes the response.
+type canceledReleaseBody struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	closed bool
+}
+
+func (b *canceledReleaseBody) Read([]byte) (int, error) {
+	if b.cancel != nil {
+		b.cancel()
+	}
+	<-b.ctx.Done()
+	return 0, io.EOF
+}
+
+func (b *canceledReleaseBody) Close() error { b.closed = true; return nil }
+
+func TestMiseDownloadCanceledEOF(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stalled=%t", stalled), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var body *canceledReleaseBody
+			client := releaseHTTPClient(buildRoundTripper(func(r *http.Request) (*http.Response, error) {
+				body = &canceledReleaseBody{ctx: r.Context()}
+				if !stalled {
+					body.cancel = cancel
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: body, ContentLength: -1, Header: make(http.Header)}, nil
+			}))
+			dir := t.TempDir()
+			err := downloadMiseReleaseWithStall(ctx, newLineWriter(NewRedactor(nil), nil), client, "https://release.test/asset", dir, filepath.Join(dir, "mise"), miseArtifact{}, 10*time.Millisecond)
+			want := context.Canceled
+			if stalled {
+				want = errMiseStalled
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("got %v, want %v", err, want)
+			}
+			if body == nil || !body.closed {
+				t.Fatal("download response left open")
+			}
+			files, err := os.ReadDir(dir)
+			if err != nil || len(files) != 0 {
+				t.Fatal("partial download not removed", files, err)
+			}
+		})
 	}
 }
 

@@ -299,7 +299,12 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		out.Line("==> vercel.json found (crons)")
 	}
 
-	sel, err := selectBuilder(co.Root, co.Dir, req.GetDockerfilePath())
+	var sel selection
+	if req.GetWorkerApp() {
+		sel, err = appSelection(req, co.Dir, pf)
+	} else {
+		sel, err = selectBuilder(co.Root, co.Dir, req.GetDockerfilePath())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -335,6 +340,11 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		solve.LocalMounts["dockerfile"] = dfFS
 		solve.Frontend = "dockerfile.v0"
 		solve.FrontendAttrs["filename"] = sel.DockerfileName
+		if req.GetWorkerApp() && len(req.GetBuildSecrets()) > 0 {
+			// Secret mount contents are absent from BuildKit cache keys. Rebuild instead
+			// of retaining stale compiled configuration; never persist secret hashes.
+			solve.FrontendAttrs["no-cache"] = ""
+		}
 		for k, v := range req.GetBuildEnv() {
 			solve.FrontendAttrs["build-arg:"+k] = v
 		}

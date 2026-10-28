@@ -8,7 +8,8 @@ export interface WorkerSource {
   dependencies: Record<string, string>
   database: 'sqlite' | 'libsql'
 }
-export interface WorkerDocument extends WorkerSource { service: ServiceWithStatus; revision: string }
+export interface WorkerGitSource { repo_url: string; branch?: string; subdir?: string; github_repo_id?: number }
+export interface WorkerDocument extends WorkerSource { mode?: 'inline' | 'git'; service: ServiceWithStatus; revision: string }
 export interface WorkerVersion extends WorkerSource { revision: string; created_at: string }
 export type WorkerVersionSummary = Omit<WorkerVersion, 'files'>
 export interface WorkerInvocation {
@@ -28,10 +29,10 @@ export const workerKeys = {
 }
 export const workerApi = {
   get: (org: string, project: string) => request<WorkerDocument>(root(org, project)),
-  create: (org: string, project: string, database: WorkerSource['database'] = 'sqlite') => request<WorkerDocument>(root(org, project), { method: 'POST', body: { database } }),
+  create: (org: string, project: string, database: WorkerSource['database'] = 'sqlite', source?: WorkerGitSource) => request<WorkerDocument>(root(org, project), { method: 'POST', body: { database, ...(source ? { source } : {}) } }),
   save: (org: string, project: string, body: WorkerSource & { revision: string }) =>
     request<WorkerDocument>(root(org, project), { method: 'PUT', body }),
-  deploy: (org: string, project: string, body: { environment_id: string; revision: string; source_deployment_id?: string }) =>
+  deploy: (org: string, project: string, body: { environment_id: string; revision?: string; ref?: string; source_deployment_id?: string }) =>
     request<Deployment>(`${root(org, project)}/deploy`, { method: 'POST', body }),
   invoke: (org: string, project: string, body: WorkerInvocation) =>
     request<WorkerResponse>(`${root(org, project)}/invoke`, { method: 'POST', body }),
@@ -53,10 +54,14 @@ export function validWorkerPath(path: string): boolean {
   if (!extension || (extension === 'json' && !path.startsWith('lib/'))) return false
   const parts = path.replace(/\.(ts|js|json)$/, '').split('/').slice(1)
   const params = new Set<string>()
-  for (const part of parts) {
-    if (path.startsWith('functions/') && /^\[[A-Za-z_][A-Za-z0-9_]*\]$/.test(part)) {
-      if (params.has(part)) return false
-      params.add(part)
+  for (const [i, part] of parts.entries()) {
+    const param = path.startsWith('functions/') ? part.match(/^\[(\.\.\.)?([A-Za-z_][A-Za-z0-9_]*)\]$/) : null
+    if (param) {
+      // A [...name] catch-all takes the rest of the path, so only the file name can be one.
+      if (param[1] && i !== parts.length - 1) return false
+      const name = param[2] ?? ''
+      if (params.has(name)) return false
+      params.add(name)
     } else if (!/^[A-Za-z0-9_-]+$/.test(part)) return false
   }
   return !path.startsWith('functions/__berth/') && !/^functions\/__berth\.[jt]s$/.test(path)
@@ -91,7 +96,7 @@ export function GET(ctx: FunctionContext) {
 `
 
 export function functionPath(file: string): string {
-  return '/' + file.replace(/^functions\//, '').replace(/\.[jt]s$/, '').replace(/(^|\/)index$/, '').replace(/\/$/, '').replace(/\[([^\]]+)\]/g, ':$1')
+  return '/' + file.replace(/^functions\//, '').replace(/\.[jt]s$/, '').replace(/(^|\/)index$/, '').replace(/\/$/, '').replace(/\[\.\.\.[^\]]+\]$/, '*').replace(/\[([^\]]+)\]/g, ':$1')
 }
 
 export const interceptorTemplate = `import type { FunctionContext, Next } from '@evumi/berth/worker'

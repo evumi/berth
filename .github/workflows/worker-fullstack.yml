@@ -1,0 +1,46 @@
+name: Worker fullstack checks
+
+on:
+  pull_request:
+    paths:
+      - 'internal/**'
+      - 'cmd/**'
+      - 'proto/**'
+      - 'sdk/js-berth/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/worker-fullstack.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-fullstack-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.14'
+      - name: Test platform and Worker runtime
+        run: |
+          go test ./internal/berthjson ./internal/workerbundle ./internal/agent/build ./internal/panel/api ./internal/panel/store/sqlite ./internal/panel/deploy/... ./internal/panel/resources ./internal/panel/templates ./internal/panel/workers
+          bun test internal/workerbundle/runtime
+      - name: Build and serve actual TanStack Start fixture
+        run: BERTH_TEST_BUN="$(command -v bun)" go test ./internal/agent/build -run TestGitAppTanStackBun -count=1 -v
+      - name: Verify Docker is available
+        run: docker info
+      - name: Verify BuildKit image, assets and secret isolation
+        run: go test -tags docker ./internal/agent/build -run '^TestGitAppTanStackBuildKit$' -count=1 -v

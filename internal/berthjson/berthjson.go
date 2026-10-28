@@ -1,7 +1,7 @@
-// Package berthjson parses a repository's berth.json (crons, predeploy) and, when there is
+// Package berthjson parses a repository's berth.json (crons, predeploy, worker and resources) and, when there is
 // none, the crons of a vercel.json (docs/PLATFORM-SERVICES.md §2). It is shared by the agent
 // (fails a build early with the parse error) and the panel (stores the result with the
-// deployment), so it only depends on cronexpr.
+// deployment), using shared cron and queue limits.
 package berthjson
 
 import (
@@ -71,9 +71,98 @@ type Cron struct {
 // Config is what a deployment declares. It is stored with the deployment and applied when the
 // deployment goes live.
 type Config struct {
-	Source    string   `json:"source"` // berth.json | vercel.json | "" (no file)
-	Crons     []Cron   `json:"crons"`
-	Predeploy []string `json:"predeploy,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Queues       []Queue  `json:"queues,omitempty"`
+	Buckets      []Bucket `json:"buckets,omitempty"`
+	Source       string   `json:"source"` // berth.json | vercel.json | "" (no file)
+	Crons        []Cron   `json:"crons"`
+	Predeploy    []string `json:"predeploy,omitempty"`
+	// Worker configures a Git-sourced (full-stack) Worker's build; other services ignore it.
+	Worker *WorkerApp `json:"worker,omitempty"`
+}
+
+// Worker app frameworks. A preset only supplies defaults; every field can be set explicitly.
+const (
+	FrameworkTanStackStart = "tanstack-start"
+	FrameworkCustom        = "custom"
+)
+
+// WorkerApp is berth.json's "worker" section. Paths are relative to the build directory.
+type WorkerApp struct {
+	Framework string `json:"framework"`
+	// Build is an argv run after `bun install --frozen-lockfile`; default bun run build.
+	Build []string `json:"build,omitempty"`
+	// Entry's default export is { fetch } or a fetch function (request, env, ctx).
+	Entry string `json:"entry"`
+	// Assets is a directory of static files served before Entry; optional.
+	Assets string `json:"assets,omitempty"`
+	// Events exports queue / alarm / scheduled handlers for /__berth/events; optional.
+	Events string `json:"events,omitempty"`
+	// Interceptor exports default / onStart / onStop / onError, as __interceptor__.ts; optional.
+	Interceptor string `json:"interceptor,omitempty"`
+}
+
+var appPathRE = regexp.MustCompile(`^[A-Za-z0-9_@][A-Za-z0-9_.@-]*(/[A-Za-z0-9_@][A-Za-z0-9_.@-]*)*$`)
+
+// ValidAppPath reports whether p is a clean relative path inside the build directory that does
+// not reach the platform's .berth overlay.
+func ValidAppPath(p string) bool {
+	if len(p) > 256 || !appPathRE.MatchString(p) || p == ".berth" || strings.HasPrefix(p, ".berth/") {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func parseWorkerApp(raw json.RawMessage) (*WorkerApp, error) {
+	var w WorkerApp
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&w); err != nil {
+		return nil, ferr("worker", "%s", jsonErr(err))
+	}
+	switch w.Framework {
+	case FrameworkTanStackStart:
+		if w.Entry == "" {
+			w.Entry = "dist/server/server.js"
+		}
+		if w.Assets == "" {
+			w.Assets = "dist/client"
+		}
+	case FrameworkCustom:
+		if w.Entry == "" {
+			return nil, ferr("worker.entry", "is required for a custom framework")
+		}
+	case "":
+		return nil, ferr("worker.framework", "is required (%s or %s)", FrameworkTanStackStart, FrameworkCustom)
+	default:
+		return nil, ferr("worker.framework", "must be %s or %s", FrameworkTanStackStart, FrameworkCustom)
+	}
+	if w.Build == nil {
+		w.Build = []string{"bun", "run", "build"}
+	}
+	if err := validArgv(w.Build, "worker.build"); err != nil {
+		return nil, err
+	}
+	for _, f := range []struct {
+		name, path string
+		module     bool
+	}{{"entry", w.Entry, true}, {"assets", w.Assets, false}, {"events", w.Events, true}, {"interceptor", w.Interceptor, true}} {
+		if f.path == "" {
+			continue
+		}
+		if !ValidAppPath(f.path) {
+			return nil, ferr("worker."+f.name, "must be a relative path inside the repository, outside .berth")
+		}
+		if f.module && !strings.HasSuffix(f.path, ".js") && !strings.HasSuffix(f.path, ".mjs") && !strings.HasSuffix(f.path, ".ts") {
+			return nil, ferr("worker."+f.name, "must be a .js, .mjs or .ts module")
+		}
+	}
+	return &w, nil
 }
 
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$`)
@@ -143,6 +232,9 @@ func ParseBerth(b []byte) (*Config, error) {
 		return nil, errors.New("not a JSON object")
 	}
 	c := &Config{Source: SourceBerth, Crons: []Cron{}}
+	if err := parseResources(top, c); err != nil {
+		return nil, err
+	}
 	if raw, ok := top["crons"]; ok && !isNull(raw) {
 		var items []json.RawMessage
 		if err := json.Unmarshal(raw, &items); err != nil {
@@ -199,6 +291,13 @@ func ParseBerth(b []byte) (*Config, error) {
 			return nil, err
 		}
 		c.Predeploy = argv
+	}
+	if raw, ok := top["worker"]; ok && !isNull(raw) {
+		w, err := parseWorkerApp(raw)
+		if err != nil {
+			return nil, err
+		}
+		c.Worker = w
 	}
 	return c, nil
 }

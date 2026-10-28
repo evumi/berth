@@ -41,6 +41,7 @@ import (
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/previews"
 	"github.com/evumi/berth/internal/panel/quota"
+	declresources "github.com/evumi/berth/internal/panel/resources"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
@@ -523,7 +524,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		}
 		return nil
 	}}
-	orch, err := deploy.New(deploy.Config{DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace,
+	resourceMgr := &declresources.Manager{Store: db, Capabilities: capMgr, Storage: storageMgr}
+	orch, err := deploy.New(deploy.Config{ReconcileResources: resourceMgr.Reconcile, DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace,
 		ExternalPolicy: extPolicy, LogKeep: c.deployLogKeep, LogMaxAge: time.Duration(c.deployLogDays) * 24 * time.Hour}, deps)
 	if err != nil {
 		return fmt.Errorf("orchestrator: %w", err)

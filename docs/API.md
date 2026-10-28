@@ -627,7 +627,10 @@ a public https address (then use `POST /platform/github-app/urls`).
 - Hostnames: `<service>-<env name>.<org slug>.preview.<base domain>` (covered by the wildcard
   `*.<org slug>.preview.<base domain>` with DNS-01), else
   `<service>-<env name>-<org slug>.<public ip>.sslip.io`. System variables `PREVIEW_URL`
-  (`https://` + the service's generated hostname) and `PR_NUMBER`.
+  (`https://` + the service's generated hostname) and `PR_NUMBER`. Every environment, preview
+  or not, also gets `BERTH_PUBLIC_URL`: `https://` + the first custom domain, otherwise the
+  generated one (the address the service page shows); it is unset when the service has no
+  domain and is fixed when the container is created.
 - **Fork pull requests** (head repository differs from the base) start as `pending_approval`:
   nothing is deployed and no variable is copied. `POST /environments/{env}/approve` (member,
   optional body `{head_sha}`: when set it must equal the commit waiting for approval, else 409;
@@ -716,6 +719,18 @@ they were). A browser already signed in as a member keeps that login.
 |---|---|---|
 | GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid, default?, required}]}]}` |
 | POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}}` → 201 `{services, database?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, warnings}` without writing |
+
+Git catalog entries add `kind: "git"`, `repo`, `branch`, `subdir` and `worker_database`;
+legacy entries use `kind: "compose"`. Git installation creates a Worker and manual preview
+atomically with encrypted variables and an optional managed libSQL database linked to `worker`.
+The request also accepts `variable_environment: "preview" | "production"` (Git default:
+preview). Supplied variable values go only to that environment; generated secrets are
+independent in other environments. Git results additionally include `preview` and, when
+queued, `deployment`. Queueing happens after installation commits; a queue failure is a
+warning with the installed services retained. Dry runs do not create resources or deploy.
+No repository is copied into the caller's GitHub account. The catalog currently has no blog
+or image-generation entry until those template repositories are published.
+
 | POST | `/orgs/{org}/projects/{project}/compose` | member: `{compose_yaml, repo_url?, branch?}` → 201 `{services, warnings}`; `?dry_run=1` → 200 `{services: [], planned: [{service, variables: [keys], depends_on, compose_name}], warnings}`. All or nothing: any rejected service is 422 with every problem in `message` |
 | POST | `/orgs/{org}/projects/{project}/services` (`source.type = database`) | member: `{name, source: {type: database, database_kind, database_version?}, resources?, link_to?: [service ids], backup_hour?}` → 201 service + `{link_to, backup_hour, url_variable, link_variables}` |
 | GET | `/orgs/{org}/services/{service}/links` | database services: `{...service, link_to, backup_hour, url_variable, link_variables}` |
@@ -1766,12 +1781,24 @@ panel. `database` is `sqlite` (default local persistent volume) or `libsql` (exi
 | Method | Suffix | Request / result |
 | --- | --- | --- |
 | GET | `` | WorkerDocument; 404 if not initialized. |
-| POST | `` | `{database?}` creates one fixed Worker service, manual `preview` environment and starter files; returns 201 WorkerDocument. Existing Worker returns 409. |
+| POST | `` | `{database?,source?:{repo_url?,branch?,subdir?,github_repo_id?}}` creates one fixed Worker service and manual `preview` environment. Omit `source` for editor starter files; supply it for a Git Worker (repo URL or authorized GitHub repository ID required). Returns 201 WorkerDocument; existing Worker returns 409. |
 | PUT | `` | `{revision,files:[{path,content}],dependencies:{package:version},database}` compares the current revision, validates and saves an immutable source version. Stale revision → 409. Database mode cannot change. Returns WorkerDocument. |
 | GET | `/versions` | `{items:[...]}` newest 30 revision metadata; file contents and lock omitted. |
 | GET | `/versions/{revision}` | Full immutable WorkerDocument source for inspection or loading into the editor; lock omitted. |
 | POST | `/deploy` | `{environment_id,revision?,source_deployment_id?}` queues selected immutable source (current draft if revision omitted). `source_deployment_id` promotes the selected ready/live preview image to production; it must belong to this service and revision. Returns 201 Deployment. |
 | POST | `/invoke` | `{environment_id,method,path,headers?,body?}` invokes a live instance in the selected environment; relative absolute path only, no arbitrary URL or `/__berth` endpoint. Returns `{status,duration_ms,body,error,headers,truncated}`. |
+
+Git Workers return `mode: "git"`, empty `files`/`dependencies`, and repository fields on
+`service.source`. Their document `revision` identifies fixed settings, **not a Git commit**.
+`PUT /worker` is 409 for Git source. `/deploy` accepts `ref` (a full 40 lowercase hex commit SHA) instead of
+`revision`; omit it to build the configured branch head. A Git preview promotion uses
+`source_deployment_id` and preserves the image's commit; an optional `ref` must match it.
+Git deployments' `commit_sha` is the resolved Git commit, so editor `/versions` endpoints
+must not be used to compare Git source. Automatic restarts require a live commit.
+Git mode and repository are immutable; branch/subdir remain editable. Git SQLite keeps
+`data:/data`; Git libSQL is stateless without volumes. PATCH cannot change that storage shape.
+Git creation defaults to 500m CPU / 512 MiB. GitHub ID-only requests resolve the clone URL
+and default branch using the same org installation authorization as ordinary Git services.
 
 WorkerDocument contains `org_id`, `project_id`, `service_id`, `revision` (64 hex SHA256),
 `files`, `dependencies`, `database`, `created_at`, and `service` with ordinary environment

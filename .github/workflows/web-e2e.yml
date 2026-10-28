@@ -24,7 +24,11 @@ concurrency:
 jobs:
   playwright:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v4
@@ -47,10 +51,10 @@ jobs:
         run: pnpm exec playwright install --with-deps chromium
       - name: Run browser suite against mock API
         working-directory: web
-        run: pnpm screenshots
+        run: pnpm screenshots --shard=${{ matrix.shard }}/3
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: browser-failures
+          name: browser-failures-${{ matrix.shard }}
           path: web/test-results/
           retention-days: 7

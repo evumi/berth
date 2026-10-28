@@ -1,0 +1,256 @@
+package templates
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/compose"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/store/sqlite"
+)
+
+func gitFixture() *Template {
+	return &Template{ID: "fixture", Kind: "git", Repo: "https://example.com/fixture.git", Branch: "main", WorkerDatabase: "libsql", Database: &Database{Name: "app-db", Kind: "libsql", LinkTo: []string{"worker"}}, Variables: []Variable{{Key: "SECRET", Generate: "secret"}, {Key: "INPUT", Required: true}}}
+}
+func gitSetup(t *testing.T) (store.Store, string, *core.Project, *core.Environment, *Installer) {
+	t.Helper()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ctx := context.Background()
+	u := &core.User{Email: "template@example.com", Name: "Template"}
+	if err = db.System().CreateUser(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	org := &core.Org{Name: "Templates", Slug: "templates"}
+	if err = db.System().CreateOrg(ctx, org, u.ID, &core.OrgKey{WrappedDEK: []byte("test-key"), KEKVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	p := &core.Project{Name: "App", Slug: "app"}
+	prod, err := db.Org(org.ID).CreateProject(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := &Installer{Store: db, Importer: &compose.Importer{Secrets: plainBox{}, Validate: validate}, Databases: &databases.Manager{Store: db, Secrets: plainBox{}}}
+	return db, org.ID, p, prod, in
+}
+func TestGitCatalogValidation(t *testing.T) {
+	good := "id: fixture\nkind: git\nrepo: https://example.com/repo.git\nbranch: main\nworker_database: sqlite\n"
+	cases := []struct{ name, body string }{
+		{"multiple documents", good + "---\nid: hidden\n"},
+		{"unknown kind", strings.Replace(good, "kind: git", "kind: other", 1)},
+		{"credentials", strings.Replace(good, "https://example.com", "https://user:secret@example.com", 1)},
+		{"branch traversal", strings.Replace(good, "branch: main", "branch: ../head", 1)},
+		{"branch lock", strings.Replace(good, "branch: main", "branch: a.lock/b", 1)},
+		{"absolute subdir", good + "subdir: /app\n"},
+		{"traversal subdir", good + "subdir: ../app\n"},
+		{"mixed compose", good + "compose: services\n"},
+		{"unknown field", good + "reop: typo\n"},
+		{"unknown database", strings.Replace(good, "sqlite", "postgres", 1)},
+		{"wrong linked database", good + "database: {name: db, kind: postgres, link_to: [worker]}\n"},
+		{"duplicate variables", good + "variables: [{key: TOKEN}, {key: TOKEN}]\n"},
+		{"reserved variables", good + "variables: [{key: BERTH_TOKEN}]\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := load(fstest.MapFS{"catalog/test.yaml": &fstest.MapFile{Data: []byte(tc.body)}}); err == nil {
+				t.Fatal("invalid catalog accepted")
+			}
+		})
+	}
+	all, err := load(fstest.MapFS{"catalog/test.yaml": &fstest.MapFile{Data: []byte(good)}})
+	if err != nil || len(all) != 1 || len(all[0].Services) != 1 {
+		t.Fatalf("valid Git fixture: %+v %v", all, err)
+	}
+}
+func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
+	ctx := context.Background()
+	st, org, p, prod, in := gitSetup(t)
+	var queued []string
+	in.Queue = func(ctx context.Context, os store.OrgStore, s *core.Service, e *core.Environment) (*core.Deployment, error) {
+		// Queue must observe the committed document and variables through the outer store.
+		if _, err := st.Org(org).WorkerDocument(ctx, p.ID); err != nil {
+			t.Fatalf("queued before commit: %v", err)
+		}
+		vars, err := st.Org(org).Variables(ctx, e.ID)
+		if err != nil || len(vars) == 0 {
+			t.Fatal("preview credentials absent")
+		}
+		queued = append(queued, s.Slug)
+		return &core.Deployment{ID: "dep-" + s.Slug, ServiceID: s.ID, EnvironmentID: e.ID}, nil
+	}
+	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "preview only"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(queued, ",") != "app-db,worker" || res.Deployment == nil || res.Preview == nil || res.Preview.Kind != core.EnvPreview {
+		t.Fatalf("queue/result: %v %+v", queued, res)
+	}
+	doc, err := st.Org(org).WorkerDocument(ctx, p.ID)
+	if err != nil || doc.Mode != store.WorkerModeGit || doc.ServiceID != res.Services[0].ID {
+		t.Fatalf("document: %+v %v", doc, err)
+	}
+	svc := res.Services[0]
+	if svc.Source.RepoURL != "https://example.com/fixture.git" || svc.Stateful || len(svc.Volumes) != 0 {
+		t.Fatalf("service: %+v", svc)
+	}
+	vals := func(env string) map[string]string {
+		t.Helper()
+		v, err := st.Org(org).Variables(ctx, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, x := range v {
+			if x.ServiceID == svc.ID {
+				out[x.Key] = string(x.Ciphertext)
+			}
+		}
+		return out
+	}
+	a, b := vals(prod.ID), vals(res.Preview.ID)
+	if a["INPUT"] != "" || b["INPUT"] != "preview only" || len(a["SECRET"]) != 64 || a["SECRET"] == b["SECRET"] {
+		t.Fatalf("input or secret isolation failed")
+	}
+	if a["LIBSQL_AUTH_TOKEN"] == "" || b["LIBSQL_AUTH_TOKEN"] == "" || a["LIBSQL_AUTH_TOKEN"] == b["LIBSQL_AUTH_TOKEN"] {
+		t.Fatal("database credential isolation failed")
+	}
+	if _, err = in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("duplicate Worker: %v", err)
+	}
+}
+
+type failingBox struct{ plainBox }
+
+func (failingBox) EncryptVariable(context.Context, *core.Variable, []byte) error {
+	return errors.New("encryption unavailable")
+}
+func TestGitInstallAtomicity(t *testing.T) {
+	ctx := context.Background()
+	st, org, p, _, in := gitSetup(t)
+	in.Importer.Secrets = failingBox{}
+	if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false); err == nil {
+		t.Fatal("expected encryption failure")
+	}
+	services, _ := st.Org(org).Services(ctx, p.ID)
+	envs, _ := st.Org(org).Environments(ctx, p.ID)
+	if len(services) != 0 || len(envs) != 1 {
+		t.Fatalf("partial install: services %d envs %d", len(services), len(envs))
+	}
+	if _, err := st.Org(org).WorkerDocument(ctx, p.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("document survived rollback: %v", err)
+	}
+}
+func TestGitInstallQuotaAndDryRun(t *testing.T) {
+	for _, kind := range []string{"services", "preview", "dry"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := context.Background()
+			st, org, p, _, in := gitSetup(t)
+			called := false
+			if kind == "services" {
+				in.Quota = func(_ context.Context, _ store.OrgStore, s ...*core.Service) error {
+					called = true
+					if len(s) != 2 {
+						t.Fatal("missing database quota")
+					}
+					return errors.New("quota")
+				}
+			}
+			if kind == "preview" {
+				in.PreviewQuota = func(context.Context, store.OrgStore) error { called = true; return errors.New("quota") }
+			}
+			res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, kind == "dry")
+			if kind == "dry" {
+				if err != nil || len(res.Planned) != 1 {
+					t.Fatalf("dry run: %+v %v", res, err)
+				}
+			} else if err == nil || !called {
+				t.Fatal("quota bypass")
+			}
+			services, _ := st.Org(org).Services(ctx, p.ID)
+			envs, _ := st.Org(org).Environments(ctx, p.ID)
+			if len(services) != 0 || len(envs) != 1 {
+				t.Fatal("preflight wrote state")
+			}
+		})
+	}
+}
+func TestGitQueueFailureLeavesReviewableInstall(t *testing.T) {
+	ctx := context.Background()
+	_, org, p, _, in := gitSetup(t)
+	calls := 0
+	in.Queue = func(context.Context, store.OrgStore, *core.Service, *core.Environment) (*core.Deployment, error) {
+		calls++
+		return nil, errors.New("secret internal error")
+	}
+	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false)
+	if err != nil || calls != 1 || res.Deployment != nil || len(res.Services) != 1 || len(res.Warnings) != 1 || strings.Contains(res.Warnings[0].Message, "secret") {
+		t.Fatalf("queue failure: %+v %v", res, err)
+	}
+}
+
+func TestGitDatabaseFailureRollsBackWorkerAndVariables(t *testing.T) {
+	ctx := context.Background()
+	st, org, p, prod, in := gitSetup(t)
+	in.Databases.Secrets = failingBox{}
+	if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false); err == nil {
+		t.Fatal("expected database provisioning failure")
+	}
+	services, _ := st.Org(org).Services(ctx, p.ID)
+	envs, _ := st.Org(org).Environments(ctx, p.ID)
+	vars, _ := st.Org(org).Variables(ctx, prod.ID)
+	if len(services) != 0 || len(envs) != 1 || len(vars) != 0 {
+		t.Fatalf("partial install: %d services %d envs %d vars", len(services), len(envs), len(vars))
+	}
+	if _, err := st.Org(org).WorkerDocument(ctx, p.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("document survived rollback: %v", err)
+	}
+}
+
+func TestGitExplicitProductionInputsAndPreviewReuse(t *testing.T) {
+	ctx := context.Background()
+	st, org, p, prod, in := gitSetup(t)
+	preview := &core.Environment{ProjectID: p.ID, Name: "preview", Kind: core.EnvPreview, Status: core.EnvActive}
+	if err := st.Org(org).CreateEnvironment(ctx, preview); err != nil {
+		t.Fatal(err)
+	}
+	in.PreviewQuota = func(context.Context, store.OrgStore) error {
+		t.Fatal("reused preview must not consume quota")
+		return nil
+	}
+	in.VariableEnvironment = "production"
+	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "production only", "SECRET": "explicit production secret"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Preview.ID != preview.ID {
+		t.Fatal("preview not reused")
+	}
+	for _, e := range []*core.Environment{prod, preview} {
+		vars, err := st.Org(org).Variables(ctx, e.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := map[string]string{}
+		for _, v := range vars {
+			if v.ServiceID == res.Services[0].ID {
+				values[v.Key] = string(v.Ciphertext)
+			}
+		}
+		if e.ID == prod.ID {
+			if values["INPUT"] != "production only" || values["SECRET"] != "explicit production secret" {
+				t.Fatal("production input not stored")
+			}
+		} else if values["INPUT"] != "" || len(values["SECRET"]) != 64 {
+			t.Fatal("production values leaked to preview")
+		}
+	}
+}

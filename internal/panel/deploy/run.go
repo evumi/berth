@@ -41,16 +41,17 @@ type run struct {
 	svc *core.Service
 	env *core.Environment
 
-	status        core.DeployStatus
-	red           *Redactor
-	image         string
-	only          []string // nodes the image exists on (locally built images)
-	vars          map[string]string
-	ext           *store.ExternalAccess // enabled database external access (external.go)
-	ownImage      bool                  // image is in the panel registry and was built by this service
-	userCancelled atomic.Bool
-	noCancel      atomic.Bool
-	jobCfg        *berthjson.Config // what berth.json / vercel.json declared (jobs.go); nil: nothing
+	status              core.DeployStatus
+	red                 *Redactor
+	image               string
+	only                []string // nodes the image exists on (locally built images)
+	vars                map[string]string
+	ext                 *store.ExternalAccess // enabled database external access (external.go)
+	ownImage            bool                  // image is in the panel registry and was built by this service
+	userCancelled       atomic.Bool
+	noCancel            atomic.Bool
+	freshResourceConfig bool
+	jobCfg              *berthjson.Config // what berth.json / vercel.json declared (jobs.go); nil: nothing
 
 	mu       sync.Mutex
 	newInsts []*core.Instance
@@ -214,6 +215,17 @@ func (r *run) execute(ctx context.Context) error {
 	if err := r.checkEnv(ctx); err != nil {
 		return err
 	}
+	if (r.freshResourceConfig || r.dep.Trigger == "promote" && r.dep.RollbackOf != "") && r.jobCfg.HasResources() {
+		if r.o.cfg.ReconcileResources == nil {
+			return errors.New("resource declarations: resource manager is unavailable")
+		}
+		unpark := r.o.park() // platform provisioning needs a deployment worker slot
+		err := r.o.cfg.ReconcileResources(ctx, r.dep, svc, env, r.jobCfg, func(msg string) { r.event(ctx, "", msg); r.logf(ctx, "%s", msg) })
+		unpark()
+		if err != nil {
+			return err
+		}
+	}
 	if p := r.o.hooks.Prepare; p != nil {
 		if err := p(ctx, r.os, svc, env); err != nil {
 			return fmt.Errorf("could not prepare the service's variables: %w", err)
@@ -226,12 +238,26 @@ func (r *run) execute(ctx context.Context) error {
 	r.red = r.red.Add(red...)
 	r.vars = vars
 	if svc.Source.Type == core.SourceWorker {
-		doc, err := r.os.WorkerRevision(ctx, svc.ProjectID, r.dep.CommitSHA)
+		var doc *store.WorkerDocument
+		if svc.Source.WorkerApp() {
+			doc, err = r.os.WorkerDocument(ctx, svc.ProjectID)
+		} else {
+			doc, err = r.os.WorkerRevision(ctx, svc.ProjectID, r.dep.CommitSHA)
+		}
 		if err != nil {
 			return fmt.Errorf("Worker revision missing: %w", err)
 		}
 		if doc.Database == "libsql" && (vars["LIBSQL_URL"] == "" || vars["LIBSQL_AUTH_TOKEN"] == "") {
 			return errors.New("bind a libSQL database or configure LIBSQL_URL and LIBSQL_AUTH_TOKEN in this environment")
+		}
+	}
+
+	if svc.Source.WorkerApp() {
+		unpark := r.o.park() // the database must be able to deploy even with one worker slot
+		err := waitWorkerDatabases(ctx, r.os, svc, env.ID, r.o.cfg.RunTimeout, r.o.cfg.CancelPoll)
+		unpark()
+		if err != nil {
+			return err
 		}
 	}
 
@@ -363,7 +389,7 @@ func (r *run) build(ctx context.Context) error {
 	node, err := r.o.placer.BuildNode(ctx)
 	// Without a registry the image must be built on the node holding this Worker's data.
 	// A removed volume node is an error: silently creating an empty database loses data.
-	if r.svc.Source.Type == core.SourceWorker && r.o.reg == nil {
+	if r.svc.Source.Type == core.SourceWorker && len(r.svc.Volumes) > 0 && r.o.reg == nil {
 		pin, pinErr := r.volumeNode(ctx)
 		if pinErr != nil {
 			return pinErr
@@ -387,8 +413,13 @@ func (r *run) build(ctx context.Context) error {
 	}
 	repoURL, token := r.svc.Source.RepoURL, ""
 	var buildSecrets map[string]string
-	var worker *store.WorkerDocument
-	if r.svc.Source.Type == core.SourceWorker {
+	var worker, app *store.WorkerDocument
+	if r.svc.Source.WorkerApp() {
+		if app, err = r.os.WorkerDocument(ctx, r.svc.ProjectID); err != nil {
+			return fmt.Errorf("Worker settings are missing: %w", err)
+		}
+	}
+	if r.svc.Source.Type == core.SourceWorker && app == nil {
 		worker, err = r.os.WorkerRevision(ctx, r.svc.ProjectID, r.dep.CommitSHA)
 		if err != nil {
 			return fmt.Errorf("worker revision is missing: %w", err)
@@ -458,6 +489,11 @@ func (r *run) build(ctx context.Context) error {
 		buildReq.WorkerDatabase = worker.Database
 		buildReq.WorkerLockfile = worker.Lockfile
 	}
+	if app != nil {
+		buildReq.WorkerApp = true
+		buildReq.WorkerDatabase = app.Database
+		buildReq.DockerfilePath = ""
+	}
 	res, err := r.o.call(bctx, node.ID, &agentpb.PanelMessage{RequestId: reqID, Cmd: &agentpb.PanelMessage_Build{Build: buildReq}})
 
 	// Give trailing log chunks a moment to arrive before closing the stream.
@@ -478,6 +514,12 @@ func (r *run) build(ctx context.Context) error {
 		return fmt.Errorf("build failed: %w", err)
 	}
 	br := res.GetBuild()
+	if app != nil {
+		sha := br.GetCommitSha()
+		if len(sha) != 40 || strings.Trim(sha, "0123456789abcdef") != "" || br.GetBuilder() != "worker" || !br.GetFilesChecked() || !br.GetFoundBerthJson() {
+			return errors.New("node agent did not return a verified Git Worker build; update the agent")
+		}
+	}
 	if worker != nil {
 		if br.GetWorkerLockfile() == "" || br.GetCommitSha() != worker.Revision {
 			return errors.New("node agent did not return a locked Worker build; update the agent")
@@ -504,6 +546,7 @@ func (r *run) build(ctx context.Context) error {
 	if err := r.recordJobConfig(ctx, br); err != nil {
 		return err
 	}
+	r.freshResourceConfig = br.GetFilesChecked()
 	builder := br.GetBuilder()
 	if builder == "" {
 		builder = "build"
@@ -879,7 +922,9 @@ func (r *run) env_() map[string]string {
 		env[k] = v
 	}
 	if r.svc.Source.Type == core.SourceWorker {
-		env["BERTH_SQLITE_PATH"] = "/data/worker.sqlite"
+		if len(r.svc.Volumes) > 0 {
+			env["BERTH_SQLITE_PATH"] = "/data/worker.sqlite"
+		}
 		env["BERTH_WORKER_REVISION"] = r.dep.CommitSHA
 	}
 	env["BERTH_SERVICE"] = r.svc.Slug
@@ -887,18 +932,43 @@ func (r *run) env_() map[string]string {
 	if r.svc.Port > 0 {
 		env["PORT"] = strconv.Itoa(r.svc.Port)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ds, err := r.os.Domains(ctx, r.svc.ID, r.env.ID)
+	if err != nil {
+		ds = nil
+	}
+	// Unset, not empty, without a domain: apps fall back to their own configuration.
+	if u := publicURL(ds); u != "" {
+		env["BERTH_PUBLIC_URL"] = u
+	}
 	if r.env.Kind == core.EnvPreview {
 		if r.env.PRNumber > 0 {
 			env["PR_NUMBER"] = strconv.Itoa(r.env.PRNumber)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if ds, err := r.os.Domains(ctx, r.svc.ID, r.env.ID); err == nil && len(ds) > 0 {
+		if len(ds) > 0 {
+			ds = append([]core.Domain(nil), ds...)
 			sort.SliceStable(ds, func(i, j int) bool { return ds[i].Generated && !ds[j].Generated })
 			env["PREVIEW_URL"] = "https://" + ds[0].Hostname
 		}
 	}
 	return env
+}
+
+// publicURL is the address the dashboard shows for the service in this environment: the first
+// custom domain the user added, otherwise the generated one. It is fixed when the container is
+// created; a domain added later reaches the app with the next deployment.
+func publicURL(ds []core.Domain) string {
+	url := ""
+	for _, d := range ds {
+		if !d.Generated {
+			return "https://" + d.Hostname
+		}
+		if url == "" {
+			url = "https://" + d.Hostname
+		}
+	}
+	return url
 }
 
 func (r *run) startOne(ctx context.Context, node core.Node, env map[string]string) (*core.Instance, error) {

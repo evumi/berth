@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { functionMethods, functionPath, invocationHeaders, invocationPath, previousWorkerDeployment, sourceFingerprint, sourceOf, validDependency, validWorkerPath, workerPublishedDeployments, workerSourceChanges, type WorkerSource } from './worker'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { workerApi, functionMethods, functionPath, invocationHeaders, invocationPath, previousWorkerDeployment, sourceFingerprint, sourceOf, validDependency, validWorkerPath, workerPublishedDeployments, workerSourceChanges, type WorkerSource } from './worker'
 import type { Deployment } from './types'
 
 describe('Worker source contracts', () => {
@@ -28,13 +28,15 @@ describe('Worker source contracts', () => {
     expect(workerSourceChanges(null, after)).toHaveLength(after.files.length + 1)
   })
   it('accepts routed, shared, and lifecycle modules without opening arbitrary root files', () => {
-    for (const path of ['functions/index.ts', 'functions/users/[id].ts', 'lib/utils.js', 'lib/data.json', '__interceptor__.ts', 'events.ts']) expect(validWorkerPath(path), path).toBe(true)
-    for (const path of ['../functions/index.ts', '/functions/index.ts', 'functions//index.ts', 'functions/.env.ts', 'functions/a.json', 'package.json', 'lib/[id].ts', 'functions/[id]/[id].ts', 'functions/__berth/events.ts']) expect(validWorkerPath(path), path).toBe(false)
+    for (const path of ['functions/index.ts', 'functions/users/[id].ts', 'lib/utils.js', 'lib/data.json', '__interceptor__.ts', 'events.ts', 'functions/api/auth/[...path].ts', 'functions/[...all].ts', 'functions/t/[id]/[...rest].ts']) expect(validWorkerPath(path), path).toBe(true)
+    for (const path of ['../functions/index.ts', '/functions/index.ts', 'functions//index.ts', 'functions/.env.ts', 'functions/a.json', 'package.json', 'lib/[id].ts', 'functions/[id]/[id].ts', 'functions/__berth/events.ts', 'functions/[...all]/index.ts', 'functions/a/[...].ts', 'functions/[id]/[...id].ts', 'lib/[...x].ts', 'functions/__berth/[...x].ts']) expect(validWorkerPath(path), path).toBe(false)
   })
   it('maps index and dynamic paths exactly to runtime routes', () => {
     expect(functionPath('functions/index.ts')).toBe('/')
     expect(functionPath('functions/users/index.ts')).toBe('/users')
     expect(functionPath('functions/users/[id].ts')).toBe('/users/:id')
+    expect(functionPath('functions/api/auth/[...path].ts')).toBe('/api/auth/*')
+    expect(functionPath('functions/t/[id]/[...rest].ts')).toBe('/t/:id/*')
     expect(functionMethods('export async function POST(ctx) {}\nexport const GET = () => {}')).toEqual(['POST', 'GET'])
   })
   it('keeps changes isolated and ignores order when checking for unsaved edits', () => {
@@ -65,4 +67,23 @@ describe('Worker request builder', () => {
     expect(Object.getPrototypeOf(headers)).toBeNull()
     expect(headers.__proto__).toBe('safe')
   })
+})
+
+
+afterEach(() => vi.unstubAllGlobals())
+
+it('sends Git source creation and deployment refs without editor revisions', async () => {
+  vi.stubGlobal('document', { cookie: 'berth_csrf=test-token' })
+  const fetch = vi.fn(async () => new Response('{}', { status: 200 }))
+  vi.stubGlobal('fetch', fetch)
+  const source = { repo_url: 'https://github.com/acme/fullstack.git', branch: 'release', subdir: 'app', github_repo_id: 123 }
+  await workerApi.create('org', 'project', 'libsql', source)
+  await workerApi.deploy('org', 'project', { environment_id: 'preview', ref: 'a'.repeat(40) })
+  await workerApi.deploy('org', 'project', { environment_id: 'production', source_deployment_id: 'preview-deployment' })
+  const bodies = fetch.mock.calls.map((call) => JSON.parse((call as unknown as [string, RequestInit])[1].body as string))
+  expect(bodies).toEqual([
+    { database: 'libsql', source },
+    { environment_id: 'preview', ref: 'a'.repeat(40) },
+    { environment_id: 'production', source_deployment_id: 'preview-deployment' },
+  ])
 })

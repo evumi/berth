@@ -346,7 +346,7 @@ DELETE $BERTH_CONFIG_URL/v1/kv/{key}
 | 已做 | Cron：`berth.json` / `vercel.json` 解析，HTTP 目标（`InvokeHTTP`、签名），`RunJob` 一次性容器（Cron 命令、部署前命令、手动执行），定时任务页面 | 已合入 |
 | 本批 | Queues：按环境的队列定义、成批推送和拉取、死信、预览按环境隔离。Alarms：按环境的命名闹钟和闹钟目标。签名密钥和 Cron 共用（`internal/panel/envsecrets`、`internal/signing`）、投递记录、SDK、页面 | 已实现 |
 | 二期 | CF Queues REST API 兼容层（节点本地和面板两处，项目 API 令牌，见 9.2） | 已实现 |
-| 下一批 | `berth.json` 里的队列声明 | 待做 |
+| 本批 | `berth.json` 能力、队列和对象存储绑定声明 | 已实现 |
 | 收尾 | OpenAPI、本地模拟器、Python SDK | 待做 |
 
 验收：
@@ -354,6 +354,24 @@ DELETE $BERTH_CONFIG_URL/v1/kv/{key}
 - 每项都有跨租户测试，以及预览隔离测试。
 - dind 里真实跑一遍。KV 已跑：生产读写、预览碰生产的键被拒、危险命令被拒、`/v1/kv`、KV 浏览器、写满报错、关闭和删项目后容器、卷、用户都清掉。Cron 已跑：命令任务每分钟一次（变量在日志里脱敏）、HTTP 任务验签、立即运行、取消长任务、上一次没跑完就跳过、部署前命令失败旧版本继续服务。Queues 和 Alarms 已跑：推送带签名、失败重试进死信再重放、闹钟覆盖、删除、取消和触发、拉取、预览的同名队列互不可见、panel 停了照常投递。
 - 实测 panel 常驻内存仍在 40 MB 量级。KV 这批实测：panel 开 KV 前 38 MB，开了并跑完上面的流程后 42 MB；空闲的 Valkey 进程约 9 MB，写满 64 MB 时约 67 MB。Queues 和 Alarms 这批实测（dind，上面的全流程）：panel 41 MB 到 45 MB，agent 39 MB，Valkey 进程 10 MB。panel 不做投递，没有为队列常驻的循环。
+
+### 8.1 仓库资源声明
+
+新构建的 `berth.json` 可以声明应用需要的资源，例如：
+
+```json
+{
+  "capabilities": ["kv", "queues", "storage"],
+  "queues": [{"name": "images", "mode": "push", "consumer_service_id": "self", "path": "/__berth/events", "timeout_seconds": 120}],
+  "buckets": [{"name": "images", "permission": "write"}]
+}
+```
+
+能力名称支持 `kv`、`queues`、`alarms`、`storage`、`cron`。声明队列隐含启用 queues，声明桶隐含启用 storage。队列字段和限制沿用队列 API；push 消费者只能省略或填 `self`，指向当前部署服务，pull 不能设置消费者或路径。桶目前每个服务最多绑定一个，权限为 `read` 或 `write`（默认 write）；不支持声明 public。物理桶名在逻辑名称后附加环境摘要，生产和预览不会共用桶。
+
+新构建读取配置后，以及预览镜像晋升到生产时，都会在变量准备和 predeploy 之前应用声明。手动预览与生产分别创建资源；晋升使用已验证镜像保存的配置，仅补齐目标环境资源。普通回滚和镜像复用不重新应用声明。只创建缺失资源，不删除或改写已有定义；同名队列配置不同会记录警告，存储绑定不匹配会失败并要求检查绑定。
+
+部署最多等待五分钟让 Valkey、环境凭据和对象存储就绪，等待时释放调度并发槽，使平台服务可以部署。超时、取消或明确失败会让应用部署失败，不能在缺少所需绑定时假报成功。失败前已经创建的资源保留，修复后重新部署可继续。
 
 ## 9. 二期
 

@@ -1,0 +1,186 @@
+package workerbundle
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/evumi/berth/internal/berthjson"
+	"github.com/moby/patternmatcher"
+	"github.com/moby/patternmatcher/ignorefile"
+)
+
+func appRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, content := range map[string]string{"package.json": `{"name":"blog"}`, "bun.lock": "{}", "src/berth/events.ts": "export const queue = () => {}"} {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func tanstack() berthjson.WorkerApp {
+	return berthjson.WorkerApp{Framework: berthjson.FrameworkTanStackStart, Build: []string{"bun", "run", "build"}, Entry: "dist/server/server.js", Assets: "dist/client", Events: "src/berth/events.ts"}
+}
+
+func TestWriteApp(t *testing.T) {
+	dir := appRepo(t)
+	dfDir, err := WriteApp(dir, App{Config: tanstack(), Database: "libsql", SecretKeys: []string{"VITE_PUBLIC_KEY", "SENTRY_AUTH_TOKEN"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dfDir != filepath.Join(dir, AppDir) {
+		t.Fatalf("dockerfile dir %s", dfDir)
+	}
+	read := func(name string) string {
+		b, err := os.ReadFile(filepath.Join(dir, AppDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	df := read("Dockerfile")
+	for _, want := range []string{
+		"FROM " + BunImage + "\n",
+		`RUN --mount=type=secret,id=SENTRY_AUTH_TOKEN,env=SENTRY_AUTH_TOKEN --mount=type=secret,id=VITE_PUBLIC_KEY,env=VITE_PUBLIC_KEY ["bun", "install", "--frozen-lockfile"]`,
+		// sorted, as secret mounts, never build args
+		`RUN --mount=type=secret,id=SENTRY_AUTH_TOKEN,env=SENTRY_AUTH_TOKEN --mount=type=secret,id=VITE_PUBLIC_KEY,env=VITE_PUBLIC_KEY ["bun", "run", "build"]`,
+		`RUN ["test", "-f", "dist/server/server.js"]`,
+		`RUN ["test", "-f", "src/berth/events.ts"]`,
+		`RUN ["test", "-d", "dist/client"]`,
+		"COPY --chown=bun:bun . .\nUSER bun\n",
+		"ENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=libsql\n",
+		`CMD ["bun", "run", "--no-install", ".berth/runner.ts"]`,
+	} {
+		if !strings.Contains(df, want) {
+			t.Errorf("Dockerfile lacks %q:\n%s", want, df)
+		}
+	}
+	if strings.Contains(df, "ARG") || strings.Contains(df, "BERTH_SQLITE_PATH") {
+		t.Errorf("Dockerfile:\n%s", df)
+	}
+	m := read("manifest.ts")
+	for _, want := range []string{`import * as server from "../dist/server/server.js";`, `import * as events from "../src/berth/events.ts";`, "const lifecycle = {};", "fetch: (request: Request) => fetchServer(request)", `export const assets: string | null = "/app/dist/client";`} {
+		if !strings.Contains(m, want) {
+			t.Errorf("manifest lacks %q:\n%s", want, m)
+		}
+	}
+	runner := read("runner.ts")
+	if strings.Contains(runner, "'@evumi/berth") || !strings.Contains(runner, "from './sdk/src/index.ts'") {
+		t.Errorf("runner must use the platform SDK copy:\n%s", runner)
+	}
+	if strings.Contains(read("app.ts"), "'@evumi/berth") {
+		t.Error("app.ts imports the app's SDK")
+	}
+	if _, err := os.Stat(filepath.Join(dir, AppDir, "sdk/src/index.ts")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, AppDir, "router.test.ts")); !os.IsNotExist(err) {
+		t.Error("tests copied into the image")
+	}
+	if !strings.Contains(read("Dockerfile.dockerignore"), "!.berth/**\n.git\n") {
+		t.Error("dockerignore")
+	}
+
+	// sqlite keeps the volume path; deterministic output for identical input
+	other := appRepo(t)
+	if _, err := WriteApp(other, App{Config: tanstack(), Database: "sqlite"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(other, AppDir, "Dockerfile"))
+	if !strings.Contains(string(b), "BERTH_SQLITE_PATH=/data/worker.sqlite") || strings.Contains(string(b), "--mount") {
+		t.Errorf("sqlite Dockerfile:\n%s", b)
+	}
+}
+
+func TestWriteAppRefuses(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mutate func(dir string, a *App)
+	}{
+		"overlay exists":  {func(dir string, a *App) { _ = os.Mkdir(filepath.Join(dir, AppDir), 0o700) }},
+		"ignore symlink":  {func(dir string, a *App) { _ = os.Symlink("package.json", filepath.Join(dir, ".dockerignore")) }},
+		"overlay symlink": {func(dir string, a *App) { _ = os.Symlink("/tmp", filepath.Join(dir, AppDir)) }},
+		"no lockfile":     {func(dir string, a *App) { _ = os.Remove(filepath.Join(dir, "bun.lock")) }},
+		"no package":      {func(dir string, a *App) { _ = os.Remove(filepath.Join(dir, "package.json")) }},
+		"no entry":        {func(dir string, a *App) { a.Config.Entry = "" }},
+		"escaping entry":  {func(dir string, a *App) { a.Config.Entry = "../x.js" }},
+		"database":        {func(dir string, a *App) { a.Database = "postgres" }},
+		"secret key":      {func(dir string, a *App) { a.SecretKeys = []string{"A,env=B"} }},
+		"empty build":     {func(dir string, a *App) { a.Config.Build = nil }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := appRepo(t)
+			a := App{Config: tanstack(), Database: "libsql"}
+			tc.mutate(dir, &a)
+			if _, err := WriteApp(dir, a); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+}
+
+func TestAppContextBoundary(t *testing.T) {
+	dir := appRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, ".dockerignore"), []byte("private/\n**\n!src/**\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteApp(dir, App{Config: tanstack(), Database: "libsql"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, AppDir, "Dockerfile.dockerignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(b), "private/\n**\n!src/**\n") {
+		t.Fatal("repository exclusions lost")
+	}
+	for _, p := range []string{AppDir, AppDir + "/sdk", AppDir + "/runner.ts"} {
+		st, err := os.Stat(filepath.Join(dir, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm()&0077 != 0 {
+			t.Fatalf("overlay readable outside owner: %s %v", p, st.Mode())
+		}
+	}
+}
+
+func TestAppIgnorePatterns(t *testing.T) {
+	dir := appRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, ".dockerignore"), []byte("private/\n.berth/\n!**\nprivate/\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteApp(dir, App{Config: tanstack(), Database: "libsql"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, AppDir, "Dockerfile.dockerignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patterns, err := ignorefile.ReadAll(strings.NewReader(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	matcher, err := patternmatcher.New(patterns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p, excluded := range map[string]bool{
+		".berth/runner.ts": false, ".berth/sdk/src/index.ts": false,
+		"private/token": true, ".git/config": true, "sub/.git/config": true,
+		"node_modules/a/index.js": true, "sub/node_modules/a/index.js": true,
+		".env": true, "sub/.env.production": true, "src/index.ts": false,
+	} {
+		got, err := matcher.MatchesOrParentMatches(p)
+		if err != nil || got != excluded {
+			t.Errorf("%s excluded=%v want=%v err=%v", p, got, excluded, err)
+		}
+	}
+}

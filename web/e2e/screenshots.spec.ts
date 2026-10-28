@@ -1,5 +1,8 @@
 import { test, expect, type Page } from '@playwright/test'
 
+// Each case owns its page/mock state and writes a distinct screenshot path.
+test.describe.configure({ mode: 'parallel' })
+
 const OUT = 'screenshots'
 const ORG = '/o/org_harbor'
 

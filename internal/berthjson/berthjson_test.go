@@ -1,13 +1,14 @@
 package berthjson
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 )
 
 func TestParseBerthExample(t *testing.T) {
-	c, err := Parse([]byte(`{"crons":[{"name":"cleanup","schedule":"0 3 * * *","command":["node","scripts/cleanup.js"],"timeout":"1h"},{"name":"digest","schedule":"*/15  * * * *","path":"/api/cron/digest"}],"predeploy":["npm","run","migrate"],"queues":{"produce":["emails"]}}`),
+	c, err := Parse([]byte(`{"crons":[{"name":"cleanup","schedule":"0 3 * * *","command":["node","scripts/cleanup.js"],"timeout":"1h"},{"name":"digest","schedule":"*/15  * * * *","path":"/api/cron/digest"}],"predeploy":["npm","run","migrate"],"future_extension":{"produce":["emails"]}}`),
 		[]byte(`{not json`), true, true) // vercel.json is ignored next to a berth.json
 	if err != nil {
 		t.Fatal(err)
@@ -130,5 +131,42 @@ func TestValidateAPI(t *testing.T) {
 	}
 	if e, ok := err.(*FieldError); !ok || e.Field != "kind" {
 		t.Fatalf("%T %v", err, fe)
+	}
+}
+
+func TestParseWorkerApp(t *testing.T) {
+	c, err := ParseBerth([]byte(`{"worker": {"framework": "tanstack-start", "events": "src/berth/events.ts"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := WorkerApp{Framework: FrameworkTanStackStart, Build: []string{"bun", "run", "build"}, Entry: "dist/server/server.js", Assets: "dist/client", Events: "src/berth/events.ts"}
+	if c.Worker == nil || !reflect.DeepEqual(*c.Worker, want) {
+		t.Fatalf("worker %+v", c.Worker)
+	}
+	c, err = ParseBerth([]byte(`{"worker": {"framework": "custom", "entry": "server/index.mjs", "build": ["bun", "x", "vite", "build"]}}`))
+	if err != nil || c.Worker.Assets != "" || c.Worker.Build[2] != "vite" {
+		t.Fatalf("custom: %+v %v", c.Worker, err)
+	}
+	if c, err := ParseBerth([]byte(`{}`)); err != nil || c.Worker != nil {
+		t.Fatalf("no section: %+v %v", c, err)
+	}
+	for name, body := range map[string]string{
+		"no framework":      `{"worker": {"entry": "a.js"}}`,
+		"unknown framework": `{"worker": {"framework": "next"}}`,
+		"custom no entry":   `{"worker": {"framework": "custom"}}`,
+		"unknown field":     `{"worker": {"framework": "tanstack-start", "port": 1}}`,
+		"absolute entry":    `{"worker": {"framework": "custom", "entry": "/etc/a.js"}}`,
+		"escaping entry":    `{"worker": {"framework": "custom", "entry": "../a.js"}}`,
+		"dot segment":       `{"worker": {"framework": "custom", "entry": "a/./b.js"}}`,
+		"overlay entry":     `{"worker": {"framework": "custom", "entry": ".berth/runner.ts"}}`,
+		"overlay assets":    `{"worker": {"framework": "tanstack-start", "assets": ".berth"}}`,
+		"not a module":      `{"worker": {"framework": "custom", "entry": "a.json"}}`,
+		"empty build":       `{"worker": {"framework": "tanstack-start", "build": []}}`,
+		"shell build":       `{"worker": {"framework": "tanstack-start", "build": "bun run build"}}`,
+		"backslash":         `{"worker": {"framework": "custom", "entry": "a\\b.js"}}`,
+	} {
+		if _, err := ParseBerth([]byte(body)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

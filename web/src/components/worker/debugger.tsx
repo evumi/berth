@@ -11,7 +11,7 @@ import { CodeEditor } from '../code-editor'
 import { CodeBlock } from '../code-block'
 import { workerResponseCode } from './response-code'
 
-export function WorkerDebugger({ org, project, environment, file, source, canInvoke, deploymentStatus }: { org: string; project: string; environment: string; file: string; source: string; canInvoke: boolean; deploymentStatus: DeployStatus | 'none' }) {
+export function WorkerDebugger({ git = false, org, project, environment, file, source, canInvoke, deploymentStatus }: { git?: boolean; org: string; project: string; environment: string; file: string; source: string; canInvoke: boolean; deploymentStatus: DeployStatus | 'none' }) {
   const w = useWorkerText()
   const t = useT()
   const [method, setMethod] = React.useState('GET')
@@ -70,7 +70,7 @@ export function WorkerDebugger({ org, project, environment, file, source, canInv
         <Button type="button" variant="ghost" size="sm" className="self-start rounded-[6px] px-2 text-xs" onClick={() => setRows((all) => [...all, { id: nextRow.current++, key: '', value: '' }])}><Plus />{w.addRow}</Button>
       </div>}
       <Button variant="primary" size="sm" type="submit" loading={running} disabled={!environment || !canInvoke} className="w-full rounded-[6px] text-xs"><Send />{w.send}</Button>
-      <p className="text-[11px] leading-relaxed text-helper">{w.deployedOnly}</p>
+      <p className="text-[11px] leading-relaxed text-helper">{git ? w.gitDeployedOnly : w.deployedOnly}</p>
     </form>
     <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border-light px-3 text-xs font-medium text-subtitle">
       <span className="mr-auto">{w.response}</span>

@@ -960,7 +960,25 @@ func (o *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 	} else if sv.Deleting {
 		return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)
 	}
-	if svc := o.s.services[d.ServiceID]; svc.Source.Type == core.SourceWorker {
+	if svc := o.s.services[d.ServiceID]; svc.Source.WorkerApp() {
+		if d.CommitSHA == "" && d.Trigger != "manual" {
+			// Same outcomes as the sqlite store: no live deployment is not found, a live one
+			// without a commit is a conflict.
+			found := false
+			for _, live := range o.s.deployments {
+				if live.OrgID == o.org && live.ServiceID == svc.ID && live.EnvironmentID == d.EnvironmentID && live.Status == core.DeployLive {
+					d.CommitSHA, found = live.CommitSHA, true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("Git Worker has no live deployment to restart: %w", core.ErrNotFound)
+			}
+			if d.CommitSHA == "" {
+				return fmt.Errorf("Git Worker has no live commit to restart: %w", core.ErrConflict)
+			}
+		}
+	} else if svc.Source.Type == core.SourceWorker {
 		if d.CommitSHA == "" {
 			for _, live := range o.s.deployments {
 				if live.OrgID == o.org && live.ServiceID == svc.ID && live.EnvironmentID == d.EnvironmentID && live.Status == core.DeployLive {

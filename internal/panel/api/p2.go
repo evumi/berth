@@ -104,10 +104,12 @@ type composeReq struct {
 }
 
 type importResult struct {
-	Services []core.Service     `json:"services"`
-	Planned  []*compose.Planned `json:"planned,omitempty"`
-	Database *core.Service      `json:"database,omitempty"`
-	Warnings []compose.Warning  `json:"warnings"`
+	Services   []core.Service     `json:"services"`
+	Preview    *core.Environment  `json:"preview,omitempty"`
+	Deployment *core.Deployment   `json:"deployment,omitempty"`
+	Planned    []*compose.Planned `json:"planned,omitempty"`
+	Database   *core.Service      `json:"database,omitempty"`
+	Warnings   []compose.Warning  `json:"warnings"`
 }
 
 func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +201,8 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Variables map[string]string `json:"variables"`
+		Variables           map[string]string `json:"variables"`
+		VariableEnvironment string            `json:"variable_environment"`
 	}
 	if r.ContentLength != 0 {
 		if err := decode(w, r, &req, defaultBodyLimit); err != nil {
@@ -212,7 +215,29 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		Quota: func(ctx2 context.Context, os store.OrgStore, svcs ...*core.Service) error {
 			return s.quotaChecker().CheckServices(ctx2, os, svcs...)
 		},
-		ValidateDatabase: s.validateForImport,
+		ValidateDatabase:    s.validateForImport,
+		VariableEnvironment: req.VariableEnvironment,
+		PreviewQuota:        func(ctx context.Context, os store.OrgStore) error { return s.quotaChecker().CheckPreview(ctx, os) },
+		Queue: func(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (*core.Deployment, error) {
+			if s.d.Deploys == nil {
+				return nil, unavailable("deployments")
+			}
+			if err := s.d.P2.Databases.PrepareDeploy(ctx, os, svc, env); err != nil {
+				return nil, err
+			}
+			created, err := s.ensureGeneratedDomain(ctx, os, svc, env)
+			if err != nil {
+				return nil, err
+			}
+			if created {
+				s.routesChanged(ctx)
+			}
+			d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID}
+			if err := s.enqueue(r, os, d); err != nil {
+				return nil, err
+			}
+			return d, nil
+		},
 	}
 	unlock := lockQuota(os.OrgID()) // Install checks the quota and then creates
 	res, err := in.Install(ctx, os.OrgID(), p.ID, s.user(r).ID, tpl, req.Variables, dryRun(r))
@@ -225,7 +250,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if dryRun(r) {
-		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, Warnings: res.Warnings})
+		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, Warnings: res.Warnings, Preview: res.Preview, Deployment: res.Deployment})
 		return
 	}
 	for _, c := range res.Services {
@@ -234,7 +259,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 	if res.Database != nil {
 		s.audit(r, os, "service.create", "service:"+res.Database.ID, map[string]any{"name": res.Database.Name, "project_id": p.ID, "template": tpl.ID})
 	}
-	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, Warnings: res.Warnings})
+	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, Warnings: res.Warnings, Preview: res.Preview, Deployment: res.Deployment})
 }
 
 // ---------- database services ----------

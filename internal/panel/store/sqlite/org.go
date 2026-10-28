@@ -720,7 +720,20 @@ func (s *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 		if svc.Deleting {
 			return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)
 		}
-		if svc.Source.Type == core.SourceWorker {
+		if svc.Source.WorkerApp() {
+			// A Git app builds commits: a manual deployment without one builds the branch head;
+			// anything automatic keeps the live commit rather than publishing unreviewed pushes.
+			if d.CommitSHA == "" && d.Trigger != "manual" {
+				live, err := t.LiveDeployment(ctx, svc.ID, d.EnvironmentID)
+				if err != nil {
+					return err
+				}
+				if live.CommitSHA == "" {
+					return fmt.Errorf("Git Worker has no live commit to restart: %w", core.ErrConflict)
+				}
+				d.CommitSHA = live.CommitSHA
+			}
+		} else if svc.Source.Type == core.SourceWorker {
 			// Automatic restarts must preserve the deployed version, never publish a draft.
 			if d.CommitSHA == "" {
 				live, err := t.LiveDeployment(ctx, svc.ID, d.EnvironmentID)

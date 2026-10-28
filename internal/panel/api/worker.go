@@ -15,7 +15,9 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/gitsrc"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/workers"
 	"github.com/evumi/berth/internal/workerbundle"
 	"github.com/go-chi/chi/v5"
 )
@@ -68,20 +70,6 @@ func starterWorker(database string) workerWrite {
 	req.Files = append(req.Files, store.WorkerFile{Path: "lib/db.ts", Content: dbSource})
 	return req
 }
-func workerService(svc *core.Service, database string) {
-	svc.Source = core.Source{Type: core.SourceWorker}
-	svc.Port = 3000
-	svc.Public = true
-	svc.Replicas = 1
-	svc.Command = nil
-	svc.VolumeOverlap = false
-	svc.Strategy = core.StrategyRecreate
-	svc.Stateful = true
-	// A stable named volume is reserved even for remote mode, so versions cannot accidentally
-	// inherit another environment's data and later changes never remove an existing volume.
-	svc.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
-	svc.Health.Path = "/__berth/health"
-}
 func (s *server) workerView(ctx context.Context, os store.OrgStore, d *store.WorkerDocument) (workerView, error) {
 	svc, err := os.Service(ctx, d.ServiceID)
 	if err != nil {
@@ -128,12 +116,22 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Database string `json:"database"`
+		// Source builds the Worker from a Git repository (berth.json "worker" section) instead
+		// of editor files. Only repo_url, branch, subdir and github_repo_id are read.
+		Source *core.Source `json:"source"`
 	}
 	if err = decode(w, r, &req, 4096); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	d, err := workerSnapshot(starterWorker(req.Database))
+	var d *store.WorkerDocument
+	if req.Source != nil {
+		if d, err = workers.GitDocument(req.Database); err != nil {
+			err = invalid("database", "database must be sqlite or libsql")
+		}
+	} else {
+		d, err = workerSnapshot(starterWorker(req.Database))
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -149,8 +147,33 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	svc := core.Service{ProjectID: p.ID, Name: "Worker", Slug: "worker", Resources: core.Resources{CPUMilli: 250, MemoryMB: 128}}
-	workerService(&svc, d.Database)
+	var src *core.Source
+	if req.Source != nil {
+		// Server-side rendering needs more than a functions process.
+		svc.Resources = core.Resources{CPUMilli: 500, MemoryMB: 512}
+		src = &core.Source{Type: core.SourceWorker, RepoURL: req.Source.RepoURL, Branch: req.Source.Branch, Subdir: req.Source.Subdir, GitHubRepoID: req.Source.GitHubRepoID}
+		probe := core.Service{Source: *src}
+		probe.Source.Type = core.SourceGit
+		if src.GitHubRepoID != 0 {
+			if err = s.checkGitHubRepo(ctx, os, &probe); err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			src.RepoURL, src.Branch = probe.Source.RepoURL, probe.Source.Branch
+		}
+		if src.RepoURL == "" {
+			s.writeError(w, r, invalid("source.repo_url", "repo_url or github_repo_id is required"))
+			return
+		}
+	}
+	workers.ConfigureService(&svc, d.Database, src)
 	svc.Defaults()
+	if src != nil {
+		if err = normalizeService(&svc); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
 	if err = s.checkQuota(ctx, os, &svc, true); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -210,6 +233,10 @@ func (s *server) putWorker(w http.ResponseWriter, r *http.Request) {
 	cur, err := os.WorkerDocument(ctx, chi.URLParam(r, "project"))
 	if err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if cur.Mode == store.WorkerModeGit {
+		s.writeError(w, r, conflict("this Worker is built from its Git repository; push changes to the repository"))
 		return
 	}
 	var req workerWrite
@@ -275,9 +302,21 @@ func (s *server) deployWorker(w http.ResponseWriter, r *http.Request) {
 		EnvironmentID      string `json:"environment_id"`
 		Revision           string `json:"revision"`
 		SourceDeploymentID string `json:"source_deployment_id"`
+		// Ref is a commit SHA of a Git app; empty builds the branch head.
+		Ref string `json:"ref"`
 	}
 	if err = decode(w, r, &req, 4096); err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	gitApp := doc.Mode == store.WorkerModeGit
+	if gitApp && req.Revision != "" || !gitApp && req.Ref != "" {
+		s.writeError(w, r, invalid("revision", "editor Workers deploy a revision; Git Workers deploy a commit (ref)"))
+		return
+	}
+	// The agent checks out only full commit ids, and builds record the full SHA for promotion.
+	if req.Ref != "" && !gitsrc.IsCommitSHA(req.Ref) {
+		s.writeError(w, r, invalid("ref", "ref must be a full commit SHA (40 lowercase hex characters)"))
 		return
 	}
 	if req.Revision != "" {
@@ -305,6 +344,9 @@ func (s *server) deployWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, CommitSHA: doc.Revision, Trigger: "manual", CreatedBy: s.user(r).ID}
+	if gitApp {
+		d.CommitSHA = req.Ref
+	}
 	if req.SourceDeploymentID != "" {
 		src, e := os.Deployment(ctx, req.SourceDeploymentID)
 		if e != nil {
@@ -321,11 +363,16 @@ func (s *server) deployWorker(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		live, e := os.LiveDeployment(ctx, svc.ID, src.EnvironmentID)
-		if sourceEnv.Kind != core.EnvPreview || env.Kind != core.EnvProduction || e != nil || live.ID != src.ID || src.Image == "" || src.CommitSHA != doc.Revision || src.Status != core.DeployLive {
+		// A Git app promotes whichever commit the preview runs; the image carries it.
+		sameSource := src.CommitSHA == doc.Revision || gitApp && (req.Ref == "" || src.CommitSHA == req.Ref)
+		if sourceEnv.Kind != core.EnvPreview || env.Kind != core.EnvProduction || e != nil || live.ID != src.ID || src.Image == "" || !sameSource || src.Status != core.DeployLive {
 			s.writeError(w, r, conflict("promote a ready live preview of the selected revision to production"))
 			return
 		}
 		d.Image, d.RollbackOf, d.Trigger = src.Image, src.ID, "promote"
+		if gitApp {
+			d.CommitSHA, d.CommitMessage = src.CommitSHA, src.CommitMessage
+		}
 	}
 	created, err := s.ensureGeneratedDomain(ctx, os, svc, env)
 	if err != nil {
@@ -339,7 +386,7 @@ func (s *server) deployWorker(w http.ResponseWriter, r *http.Request) {
 	if created {
 		s.routesChanged(ctx)
 	}
-	s.audit(r, os, "worker.deploy", "deployment:"+d.ID, map[string]any{"revision": doc.Revision, "environment_id": env.ID})
+	s.audit(r, os, "worker.deploy", "deployment:"+d.ID, map[string]any{"revision": d.CommitSHA, "environment_id": env.ID})
 	writeJSON(w, http.StatusCreated, d)
 }
 func (s *server) invokeWorker(w http.ResponseWriter, r *http.Request) {

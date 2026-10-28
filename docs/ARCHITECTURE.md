@@ -454,8 +454,10 @@ reuse; there is no VACUUM.
   `ErrInvalid`; the API (`POST .../connection/reveal`, member+) rate limits it per user,
   answers `no-store` and audits `database.credentials_revealed` without values. The web keeps
   revealed values in component state only (never the query cache), masked by default.
-- System variables injected at run time: `BERTH_SERVICE`, `BERTH_ENVIRONMENT`, `PORT`, and for
-  previews `PREVIEW_URL`, `PR_NUMBER`. System variables are not secrets and are not redacted.
+- System variables injected at run time: `BERTH_SERVICE`, `BERTH_ENVIRONMENT`, `PORT`,
+  `BERTH_PUBLIC_URL` (first custom domain, else generated; unset without a domain), and for
+  previews `PREVIEW_URL`, `PR_NUMBER`. System variables are not secrets and are not redacted
+  (`systemEnv` in `agent/docker/spec.go`, `systemEnvKey` in `agent/jobs.go`).
   Platform variables `BERTH_CONFIG_URL` (not secret) and `BERTH_CONFIG_TOKEN` (secret, redacted)
   are added by the config wrapper (§18), `BERTH_KV_URL` (secret, redacted) and
   `BERTH_KV_PREFIX` (not secret) by the capabilities wrapper when kv is on (§20),
@@ -2321,6 +2323,31 @@ one immutable `worker_versions` document; saves compare the expected revision an
 files, dependency declarations and database mode. Deployments pin this SHA256 in `commit_sha`.
 Automatic restarts retain the live revision; they never publish the current draft. Every query
 is org-scoped. Project/service deletion cascades source versions.
+
+A Worker with `source.repo_url` is a Git full-stack app. Its immutable WorkerDocument has
+`mode: git` and fixed database settings; its deployment SHA is a Git commit, never the
+settings document hash. Manual deploys may resolve branch head; automatic restarts pin the
+live commit and fail if none exists. The service source mode, repository and storage shape
+cannot change through PATCH. GitHub repository selection uses org-scoped installation access.
+
+Git app builds carry `worker_app` and database mode alongside ordinary Git fields. The agent
+requires a validated `berth.json.worker`, a committed Bun lockfile and package manifest,
+then creates a reserved `.berth` overlay in the checkout. The app retains its own dependencies;
+the runner uses its bundled SDK. Build/install executes only inside BuildKit, with build
+secrets mounted through the secret provider. Inline revision/lock pinning remains separate.
+Git SQLite retains the data volume and node pinning; Git libSQL has no volume and may run
+predeploy. Managed libSQL links gate predeploy on a healthy live instance in the same
+environment; waiting parks the deployment slot and honors cancellation/timeouts. The Git workbench displays repository and commit metadata instead of an editor.
+
+New-build resource declarations and verified preview promotions reconcile before variable
+resolution. The hook uses existing capability/storage managers with the deployment actor and
+org scope; ensure attempts have value-free berth.json/deployment audit metadata. It creates
+missing definitions/bindings, never edits/deletes existing ones. Provisioning readiness has a
+bounded wait with the deployment slot parked. Queues and physical bucket names are isolated by
+environment; ordinary rollback and image reuse do not replay declarations. Git template installs
+create the Worker, preview, encrypted variables and optional database in one transaction, then
+queue deployments outside it. User variable input targets one explicit environment; generated
+secrets and managed database credentials are independently generated in other environments.
 
 Published-source comparison reads immutable revisions from each deployment's `commit_sha`.
 Its default baseline is the previous successful deployment in the same service and environment,

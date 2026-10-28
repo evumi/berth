@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/scheduler"
@@ -19,6 +20,9 @@ import (
 
 // Config tunes the orchestrator. Zero values get the defaults noted.
 type Config struct {
+	// ReconcileResources runs for freshly built or promoted declarations, before variables or predeploy.
+	ReconcileResources func(context.Context, *core.Deployment, *core.Service, *core.Environment, *berthjson.Config, func(string)) error
+
 	// DataDir holds the deploy journal (restart recovery). Empty keeps it in memory only.
 	DataDir string
 	// PollInterval is how often the queue is polled without a Kick (default 2 s).
@@ -166,8 +170,8 @@ type Orchestrator struct {
 	bcast      chan struct{}            // closed and replaced on every Kick
 	inflight   map[string]bool          // instance ids being created or drained
 	cleanup    map[string][]cleanupItem // node -> queued removals (cleanup.go), mirrored in the store
-	flushLocks map[string]*sync.Mutex    // one queue run per node at a time; later callers wait
-	loaded     chan struct{}             // closed once Run has loaded the persisted cleanup queue
+	flushLocks map[string]*sync.Mutex   // one queue run per node at a time; later callers wait
+	loaded     chan struct{}            // closed once Run has loaded the persisted cleanup queue
 	waiting    map[string]bool          // deployments told they wait for a node
 	offline    map[string]*time.Timer   // node -> pending failover (P1)
 	parked     int                      // active runs waiting for route confirmations (no worker slot)
@@ -466,9 +470,8 @@ func (o *Orchestrator) stopRunsN(ctx context.Context, hold string, cause error) 
 
 // ---------- waiting for route confirmations ----------
 
-// park takes a run that waits for ingress confirmations out of the Concurrency count, so a
-// stuck ingress never keeps other deployments from starting. Call the returned func when the
-// wait is over.
+// park removes a waiting run from the Concurrency count, allowing ingress recovery and
+// dependency provisioning to proceed. Call the returned function when the wait is over.
 func (o *Orchestrator) park() (unpark func()) {
 	o.mu.Lock()
 	o.parked++

@@ -1,6 +1,6 @@
 import * as F from './fixtures'
 import type { Deployment, Service } from '@/lib/types'
-import { functionTemplate, sourceOf, validWorkerPath, type WorkerDocument, type WorkerVersion } from '@/lib/worker'
+import { functionTemplate, sourceOf, validWorkerPath, type WorkerGitSource, type WorkerDocument, type WorkerVersion } from '@/lib/worker'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
 type Hooks = {
@@ -18,19 +18,20 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
   let sequence = 1
   const revision = () => (++sequence).toString(16).padStart(64, '0')
   const now = () => new Date().toISOString()
-  function create(org: string, project: string): WorkerDocument {
+  function create(org: string, project: string, source?: WorkerGitSource): WorkerDocument {
     const existing = documents.get(project)
     if (existing) return existing
-    const service: Service = { ...F.services[0]!, id: `svc_functions_${project}`, org_id: org, project_id: project, name: 'functions', slug: 'functions', source: { type: 'worker' }, port: 3000, replicas: 1, stateful: true, strategy: 'recreate', volumes: [{ name: 'data', mount_path: '/data' }], created_at: now() }
+    const service: Service = { ...F.services[0]!, id: `svc_functions_${project}`, org_id: org, project_id: project, name: 'functions', slug: 'functions', source: { type: 'worker', ...source }, port: 3000, replicas: 1, stateful: true, strategy: 'recreate', volumes: [{ name: 'data', mount_path: '/data' }], created_at: now() }
     F.services.push(service)
     if (!F.environments.some((e) => e.project_id === project && e.kind === 'preview' && e.name === 'preview' && e.status === 'active')) F.environments.push({ id: `env_functions_${project}`, org_id: org, project_id: project, kind: 'preview', name: 'preview', status: 'active', created_at: now() })
-    const doc: WorkerDocument = { service: { ...service, environments: [] }, revision: revision(), files: [{ path: 'functions/hello.ts', content: functionTemplate }, { path: 'lib/greeting.ts', content: 'export const greeting = "Hello from Berth"\n' }], dependencies: {}, database: 'sqlite' }
+    const doc: WorkerDocument = { mode: source ? 'git' : 'inline', service: { ...service, environments: [] }, revision: revision(), files: [{ path: 'functions/hello.ts', content: functionTemplate }, { path: 'lib/greeting.ts', content: 'export const greeting = "Hello from Berth"\n' }], dependencies: {}, database: 'sqlite' }
+    if (source) { doc.files = []; doc.revision = '' }
     documents.set(project, doc)
-    versions.set(project, [{ ...sourceOf(doc), revision: doc.revision, created_at: now() }])
+    versions.set(project, source ? [] : [{ ...sourceOf(doc), revision: doc.revision, created_at: now() }])
     return doc
   }
   if (flag('worker', 'off') !== 'off') {
-    const doc = create('org_harbor', 'prj_shop')
+    const doc = create('org_harbor', 'prj_shop', flag('worker', 'off') === 'git' ? { repo_url: 'https://github.com/acme/fullstack.git', branch: 'main', subdir: 'apps/web' } : undefined)
     const preview = F.environments.find((e) => e.project_id === 'prj_shop' && e.kind === 'preview' && e.name === 'preview' && e.status === 'active')!
     const scenario = flag('worker', 'off')
     if (scenario.startsWith('compare')) {
@@ -43,7 +44,7 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
       const production = F.environments.find((environment) => environment.project_id === 'prj_shop' && environment.kind === 'production')!
       F.deployments.unshift(deployment('dep_worker_target', published.revision, 'live', '2026-10-27T10:00:00Z'), deployment('dep_worker_failed', latest.revision, 'failed', '2026-10-27T09:45:00Z'), deployment('dep_worker_previous', scenario === 'compare-same' ? published.revision : old.revision, 'superseded', '2026-10-27T09:30:00Z'), deployment('dep_worker_other_environment', latest.revision, 'live', '2026-10-27T10:30:00Z', production.id))
       if (scenario === 'compare-many') for (let index = 0; index < 105; index++) F.deployments.push(deployment(`dep_worker_older_${index}`, old.revision, 'superseded', new Date(Date.parse('2026-10-27T09:00:00Z') - index * 60_000).toISOString()))
-    } else F.deployments.unshift({ id: 'dep_functions_preview', org_id: 'org_harbor', project_id: 'prj_shop', service_id: doc.service.id, environment_id: preview.id, status: 'live', trigger: 'manual', commit_sha: doc.revision, image: 'berth/functions:mock', created_at: now() })
+    } else F.deployments.unshift({ id: 'dep_functions_preview', org_id: 'org_harbor', project_id: 'prj_shop', service_id: doc.service.id, environment_id: preview.id, status: 'live', trigger: 'manual', commit_sha: doc.mode === 'git' ? 'a'.repeat(40) : doc.revision, image: 'berth/functions:mock', created_at: now() })
   }
   const base = '/orgs/:org/projects/:project/worker'
   const register = (method: string, suffix: string, handler: (m: RegExpMatchArray, b: any, doc?: WorkerDocument) => Response) => on(method, base + suffix, (m, b) => {
@@ -53,13 +54,15 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
     if (!doc && !(method === 'POST' && !suffix)) return err(404, 'not_found', 'Worker not found')
     return handler(m, b, doc)
   })
-  register('POST', '', (m, b) => {
-    const doc = create(m[1]!, m[2]!)
+  register('POST', '', (m, b, existing) => {
+    if (existing) return err(409, 'conflict', 'Worker already exists')
+    const doc = create(m[1]!, m[2]!, b.source)
     if (b.database === 'libsql') doc.database = 'libsql'
     return flag('workercreate', 'ok') === 'fail' ? err(503, 'unavailable', 'Worker creation is unavailable') : json(201, doc)
   })
   register('GET', '', (_m, _b, doc) => json(200, doc))
   register('PUT', '', (m, b, doc) => {
+    if (doc!.mode === 'git') return err(403, 'forbidden', 'Git Worker source is read only')
     if ((flag('worker', 'off') === 'conflict' && !conflicts.has(m[2]!)) || b.revision !== doc!.revision) { conflicts.add(m[2]!); doc!.revision = revision(); return err(409, 'conflict', 'Worker changed') }
     if (!Array.isArray(b.files) || !b.files.length || b.files.some((f: { path: string }) => !validWorkerPath(f.path))) return err(422, 'invalid', 'Invalid files')
     const saved = { ...doc!, ...sourceOf(b), revision: revision() }
@@ -70,13 +73,13 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
   register('GET', '/versions', (m) => json(200, { items: versions.get(m[2]!) ?? [] }))
   register('GET', '/versions/:revision', (m) => { const version = versions.get(m[2]!)?.find((item) => item.revision === m[3]); return version ? json(200, version) : err(404, 'not_found', 'Version not found') })
   register('POST', '/deploy', (m, b, doc) => {
-    if (b.revision !== doc!.revision) return err(409, 'conflict', 'Save the current revision first')
+    if (doc!.mode !== 'git' && b.revision !== doc!.revision) return err(409, 'conflict', 'Save the current revision first')
     const env = F.environments.find((e) => e.id === b.environment_id && e.project_id === m[2])
     if (!env) return err(404, 'not_found', 'Environment not found')
     const source = b.source_deployment_id ? F.deployments.find((d) => d.id === b.source_deployment_id && d.service_id === doc!.service.id) : undefined
     if (b.source_deployment_id && !source) return err(404, 'not_found', 'Deployment not found')
     for (const old of F.deployments) if (old.service_id === doc!.service.id && old.environment_id === env.id && old.status === 'live') old.status = 'superseded'
-    const deployment: Deployment = { id: `dep_functions_${++sequence}`, org_id: m[1]!, project_id: m[2]!, service_id: doc!.service.id, environment_id: env.id, status: 'live', trigger: 'manual', commit_sha: doc!.revision, image: source?.image ?? `berth/functions:${doc!.revision}`, created_at: now() }
+    const deployment: Deployment = { id: `dep_functions_${++sequence}`, org_id: m[1]!, project_id: m[2]!, service_id: doc!.service.id, environment_id: env.id, status: 'live', trigger: 'manual', commit_sha: doc!.mode === 'git' ? source?.commit_sha ?? b.ref ?? 'b'.repeat(40) : doc!.revision, image: source?.image ?? `berth/functions:${doc!.revision}`, created_at: now() }
     F.deployments.unshift(deployment)
     return json(202, deployment)
   })

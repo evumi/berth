@@ -1,14 +1,43 @@
+import { posix } from 'node:path';
 import type { FunctionContext, FunctionHandler, WorkerLifecycle, WorkerRuntime } from '@evumi/berth/worker';
 
 export const METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'] as const;
 type Method = typeof METHODS[number];
 export type WorkerRequest = Request & { params: Record<string, string> };
-export interface RouteEntry { path: string; file: string; handlers: Record<string, unknown> }
+export interface RouteEntry { path: string; file: string; rest?: string; handlers: Record<string, unknown> }
 
-function dispatch(terminal: FunctionHandler, lifecycle: WorkerLifecycle, runtime: WorkerRuntime, file: string) {
+// Bun's `/prefix/*` does not name the wildcard, so the catch-all value is the pathname after the
+// prefix's segments, percent-decoded once (an undecodable remainder is passed through as sent).
+function restParam(pattern: string, pathname: string): string {
+  const depth = pattern.split('/').length - 1;
+  const remainder = pathname.split('/').slice(depth).join('/');
+  try { return decodeURIComponent(remainder); } catch { return remainder; }
+}
+
+// Apply the reservation before tenant interception, including encoded paths that a framework
+// may decode or normalize again. Exact system endpoints are installed separately by runner.
+export function isReservedPath(pathname: string): boolean {
+  for (;;) {
+    const normalized = posix.normalize(pathname.replaceAll('\\', '/'));
+    if (normalized === '/__berth' || normalized.startsWith('/__berth/')) return true;
+    try {
+      const decoded = decodeURIComponent(pathname);
+      if (decoded === pathname) return false;
+      pathname = decoded;
+    } catch { return false; }
+  }
+}
+
+export function dispatch(terminal: FunctionHandler, lifecycle: WorkerLifecycle, runtime: WorkerRuntime, file: string, rest?: { name: string; pattern: string }) {
   return async (request: WorkerRequest): Promise<Response> => {
-    const params = request.params ?? {};
-    if (!('params' in request)) Object.defineProperty(request, 'params', { value: params });
+    if (isReservedPath(new URL(request.url).pathname)) {
+      return new Response(request.method === 'HEAD' ? null : '{"error":"Not Found"}', {
+        status: 404, headers: { 'content-type': 'application/json' },
+      });
+    }
+    const params = rest ? { ...(request.params ?? {}) } : request.params ?? {};
+    if (rest) params[rest.name] = restParam(rest.pattern, new URL(request.url).pathname);
+    if (!('params' in request) || rest) Object.defineProperty(request, 'params', { value: params, configurable: true });
     const context: FunctionContext = { request, params, query: new URL(request.url).searchParams, state: new Map(), runtime };
     const head = (result: Response): Response => {
       if (request.method !== 'HEAD') return result;
@@ -74,7 +103,7 @@ export function createRoutes(entries: readonly RouteEntry[], lifecycle: WorkerLi
         return new Response(null, { status: method === 'OPTIONS' ? 204 : 405, headers: { Allow: allowed } });
       }
       return handler(context);
-    }, lifecycle, runtime, entry.file);
+    }, lifecycle, runtime, entry.file, entry.rest ? { name: entry.rest, pattern: entry.path } : undefined);
   }
   return routes;
 }

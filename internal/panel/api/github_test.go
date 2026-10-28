@@ -272,6 +272,18 @@ func TestGitHubAppFromUIAndConnect(t *testing.T) {
 		t.Fatalf("service %+v", svc.Source)
 	}
 
+	// Git Workers can select an authorized repository by ID alone, just like Git services.
+	var worker workerView
+	var workerProject struct {
+		Project core.Project `json:"project"`
+	}
+	c.must(201, "POST", "/orgs/"+w.orgA+"/projects", map[string]string{"name": "GitHub Worker"}, &workerProject)
+	member.must(201, "POST", "/orgs/"+w.orgA+"/projects/"+workerProject.Project.ID+"/worker", map[string]any{
+		"source": map[string]any{"github_repo_id": 11}}, &worker)
+	if worker.Mode != "git" || worker.Service.Source.RepoURL != "https://github.com/acme/web.git" || worker.Service.Source.Branch != "trunk" || worker.Service.Source.GitHubRepoID != 11 {
+		t.Fatalf("worker repository %+v", worker.Service.Source)
+	}
+
 	// A second org of the same owner cannot take the installation.
 	var orgB core.Org
 	c.must(201, "POST", "/orgs", map[string]string{"name": "Bravo"}, &orgB)

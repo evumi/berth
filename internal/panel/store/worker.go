@@ -2,6 +2,11 @@ package store
 
 import "time"
 
+const (
+	WorkerModeInline = "inline"
+	WorkerModeGit    = "git"
+)
+
 type WorkerFile struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
@@ -17,6 +22,9 @@ type WorkerDocument struct {
 	Files        []WorkerFile      `json:"files"`
 	Dependencies map[string]string `json:"dependencies"`
 	Database     string            `json:"database"`
-	CreatedAt    time.Time         `json:"created_at"`
-	Lockfile     string            `json:"-"`
+	// Mode is WorkerModeInline (editor files) or WorkerModeGit (built from the service's repository;
+	// Files and Dependencies are empty and the editor is read-only).
+	Mode      string    `json:"mode,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	Lockfile  string    `json:"-"`
 }

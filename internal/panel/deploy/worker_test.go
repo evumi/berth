@@ -79,3 +79,54 @@ func TestWorkerFailsClosedWithoutAgentSupport(t *testing.T) {
 		t.Fatalf("old agent accepted %+v", failed)
 	}
 }
+
+func TestGitWorkerBuildContract(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unsupported", true: "supported"}[supported], func(t *testing.T) {
+			e := newTestEnv(t, 1)
+			e.service("svc_git_worker", func(s *core.Service) {
+				s.Source = core.Source{Type: core.SourceWorker, RepoURL: "https://github.com/example/app.git", Branch: "main"}
+				s.Port = 3000
+				s.Replicas = 1
+				s.Strategy = core.StrategyRecreate
+				s.Stateful = true
+				s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
+			})
+			doc := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_git_worker", Revision: strings.Repeat("b", 64), Database: "sqlite", Mode: store.WorkerModeGit}
+			if err := e.st.Org(e.org).PutWorkerDocument(context.Background(), doc, ""); err != nil {
+				t.Fatal(err)
+			}
+			sha := strings.Repeat("a", 40)
+			e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+				b := m.GetBuild()
+				if b == nil {
+					return nil, nil, false
+				}
+				if !b.WorkerApp || b.RepoUrl == "" || b.WorkerDatabase != "sqlite" || b.WorkerRevision != "" || len(b.WorkerFiles) != 0 {
+					t.Errorf("incorrect Git Worker envelope %+v", b)
+				}
+				e.agents.emit(m.RequestId, &agentpb.LogChunk{Eof: true})
+				result := &agentpb.BuildResult{Image: b.Image, CommitSha: sha}
+				if supported {
+					result.Builder = "worker"
+					result.FilesChecked = true
+					result.FoundBerthJson = true
+					result.BerthJson = []byte(`{"worker":{"framework":"custom","entry":"server.ts"}}`)
+				}
+				return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Build{Build: result}}, nil, true
+			})
+			d := e.queue("svc_git_worker", func(d *core.Deployment) { d.Trigger = "manual" })
+			if supported {
+				e.wait(d.ID, core.DeployLive)
+				if e.dep(d.ID).CommitSHA != sha {
+					t.Fatal("resolved commit lost")
+				}
+			} else {
+				failed := e.wait(d.ID, core.DeployFailed)
+				if !strings.Contains(failed.Error, "update the agent") || len(e.agents.cmds("run")) != 0 {
+					t.Fatalf("unsupported agent accepted: %+v", failed)
+				}
+			}
+		})
+	}
+}

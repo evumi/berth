@@ -24,6 +24,7 @@ import {
 import { secretInputProps } from '@/lib/form'
 import { api, ApiError } from '@/lib/api'
 import { qk } from '@/lib/queries'
+import { workerKeys } from '@/lib/worker'
 import type { ImportResult, Template } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { errorText, useLang, useT } from '@/i18n'
@@ -136,6 +137,7 @@ function TemplatesPage() {
             >
               <div className="flex items-start justify-between gap-3">
                 <TemplateIcon tpl={tpl} />
+                {tpl.kind === 'git' && <Badge tone="outline"><GitBranch />{w.git}</Badge>}
                 {tpl.database && (
                   <Badge tone="outline">
                     <Database />
@@ -146,7 +148,7 @@ function TemplatesPage() {
               <div className="mt-3 text-md font-medium text-title">{tpl.name}</div>
               <p className="mt-1 line-clamp-2 font-desc text-base text-description">{tpl.description[lang] || tpl.description.en}</p>
               <div className="mt-auto flex items-center justify-between gap-2 pt-4 font-desc text-sm text-description">
-                <span>{t.templates.serviceCount(tpl.services.length + (tpl.database ? 1 : 0))}</span>
+                <span>{t.templates.serviceCount(tpl.kind === 'git' ? 1 : tpl.services.length + (tpl.database ? 1 : 0))}</span>
                 <span className="inline-flex items-center gap-1 font-sans font-medium text-title opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
                   {t.templates.use}
                   <ArrowRight className="size-3.5" />
@@ -162,6 +164,8 @@ function TemplatesPage() {
 }
 
 function InstallDialog({ org, project, tpl, onClose }: { org: string; project: string; tpl: Template; onClose: () => void }) {
+  const w = useWorkerText()
+  const [result, setResult] = React.useState<ImportResult | null>(null)
   const t = useT()
   const lang = useLang()
   const qc = useQueryClient()
@@ -180,6 +184,9 @@ function InstallDialog({ org, project, tpl, onClose }: { org: string; project: s
     onSuccess: (r) => {
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
       toast(t.templates.installed(tpl.name, r.services.length + (r.database ? 1 : 0)))
+      void qc.invalidateQueries({ queryKey: qk.environments(org, project) })
+      if (tpl.kind === 'git') void qc.invalidateQueries({ queryKey: workerKeys.document(org, project) })
+      if (r.deployment) { setResult(r); return }
       onClose()
       navigate({ to: '/o/$org/projects/$project', params: { org, project } })
     },
@@ -199,7 +206,7 @@ function InstallDialog({ org, project, tpl, onClose }: { org: string; project: s
         }
         className="sm:max-w-2xl"
         footer={
-          plan ? (
+          result ? <Button onClick={onClose}>{t.common.close}</Button> : plan ? (
             <>
               <Button onClick={() => setPlan(null)}>{t.common.back}</Button>
               <Button variant="primary" loading={install.isPending} onClick={() => install.mutate()}>
@@ -218,7 +225,11 @@ function InstallDialog({ org, project, tpl, onClose }: { org: string; project: s
           )
         }
       >
-        {plan ? (
+        {result?.deployment ? <div className="flex flex-col gap-4">
+          <Callout>{t.templates.installed(tpl.name, result.services.length)}</Callout>
+          <Button asChild variant="primary"><Link to="/o/$org/services/$service/deployments/$deployment" params={{ org, service: result.deployment.service_id, deployment: result.deployment.id }}>{w.openDeployment}</Link></Button>
+          <Button asChild><Link to="/o/$org/projects/$project/functions" params={{ org, project }}>{w.openWorkspace}</Link></Button>
+        </div> : plan ? (
           <div className="flex flex-col gap-5">
             <PlannedList planned={plan.planned ?? []} database={plan.database} />
             <WarningList warnings={plan.warnings} />
@@ -229,6 +240,7 @@ function InstallDialog({ org, project, tpl, onClose }: { org: string; project: s
           <div className="flex flex-col gap-5">
             <div className="flex flex-col gap-1">
               <p className="font-desc text-base text-body">{tpl.description[lang] || tpl.description.en}</p>
+              {tpl.kind === 'git' && <p className="break-all font-mono text-xs text-description">{tpl.repo} · {tpl.branch || 'main'}{tpl.subdir ? ` / ${tpl.subdir}` : ''}</p>}
               {tpl.website && (
                 <a href={tpl.website} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 self-start rounded-xs font-mono text-xs text-description hover:text-title">
                   <ExternalLink className="size-3" />

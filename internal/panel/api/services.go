@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -224,6 +225,16 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	next.ID, next.OrgID, next.ProjectID, next.CreatedAt, next.Slug = cur.ID, cur.OrgID, cur.ProjectID, cur.CreatedAt, cur.Slug
 	if (cur.Source.Type == core.SourceWorker) != (next.Source.Type == core.SourceWorker) {
 		s.writeError(w, r, invalid("source.type", "Worker service type cannot be changed"))
+		return
+	}
+	// The mode and its storage are fixed: an editor snapshot never becomes a Git app or back, and
+	// a Git app keeps its repository (branch and subdir may change).
+	if cur.Source.Type == core.SourceWorker && (cur.Source.WorkerApp() != next.Source.WorkerApp() || next.Source.WorkerApp() && next.Source.RepoURL != cur.Source.RepoURL) {
+		s.writeError(w, r, invalid("source", "a Worker's source mode and repository cannot be changed"))
+		return
+	}
+	if cur.Source.Type == core.SourceWorker && (next.Stateful != cur.Stateful || !slices.Equal(next.Volumes, cur.Volumes)) {
+		s.writeError(w, r, invalid("volumes", "a Worker's database storage cannot be changed"))
 		return
 	}
 	// A database is a database for life: its credential variables can be revealed (AGENTS.md

@@ -1,7 +1,8 @@
 import { createHandler, type Handlers } from '@evumi/berth';
 import type { WorkerLifecycle, WorkerRuntime } from '@evumi/berth/worker';
-import { entries, events, lifecycle as rawLifecycle } from './manifest';
+import { app, assets, entries, events, lifecycle as rawLifecycle } from './manifest';
 import { createRoutes, createFallback, type WorkerRequest } from './router';
+import { createAppFallback } from './app';
 
 const lifecycle = rawLifecycle as WorkerLifecycle;
 let stopping = false;
@@ -28,12 +29,15 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invali
 const accepting = (handler: (request: WorkerRequest) => Response | Promise<Response>) => async (request: WorkerRequest) =>
   stopping ? Response.json({ error: 'Service Unavailable' }, { status: 503, headers: { Connection: 'close' } }) : handler(request);
 for (const path of Object.keys(routes)) routes[path] = accepting(routes[path]);
+// Validate the app and scan assets before onStart acquires application resources.
+const appFallback = app ? createAppFallback(app, assets, lifecycle, runtime) : null;
 await lifecycle.onStart?.(runtime);
 const server = Bun.serve({
   hostname: '0.0.0.0', port, routes,
   development: false,
   maxRequestBodySize: 10 * 1024 * 1024,
-  fetch: accepting(createFallback(lifecycle, runtime)),
+  // A Git Worker's static files and framework entry take every request no route matched.
+  fetch: accepting(appFallback ?? createFallback(lifecycle, runtime)),
   error: () => Response.json({ error: 'Internal Server Error' }, { status: 500 }),
 });
 console.log(`Berth Worker listening on ${port}`);
@@ -41,7 +45,7 @@ console.log(`Berth Worker listening on ${port}`);
 const shutdown = async () => {
   if (stopping) return;
   stopping = true;
-  const drain = (async () => { await server.stop(); await lifecycle.onStop?.(runtime); })();
+  const drain = (async () => { await server.stop(); await appFallback?.drain(); await lifecycle.onStop?.(runtime); })();
   try { await Promise.race([drain, Bun.sleep(8000)]); }
   catch (error) { console.error('Worker shutdown failed', error); }
   await server.stop(true);

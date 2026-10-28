@@ -34,6 +34,13 @@ func TestValidateWorkerSource(t *testing.T) {
 		"SDK override":     func(s *Source) { s.Dependencies = map[string]string{"@evumi/berth": "latest"} },
 		"database":         func(s *Source) { s.Database = "postgres" },
 		"events ambiguity": func(s *Source) { s.Files["events.ts"] = ""; s.Files["events.js"] = "" },
+		"rest not last":    func(s *Source) { s.Files["functions/[...all]/index.ts"] = "" },
+		"rest dir":         func(s *Source) { s.Files["functions/[...all]/x.ts"] = "" },
+		"empty rest":       func(s *Source) { s.Files["functions/a/[...].ts"] = "" },
+		"rest collision":   func(s *Source) { s.Files["functions/a/[...x].ts"] = ""; s.Files["functions/a/[...y].ts"] = "" },
+		"rest duplicate":   func(s *Source) { s.Files["functions/[id]/[...id].ts"] = "" },
+		"reserved rest":    func(s *Source) { s.Files["functions/__berth/[...x].ts"] = "" },
+		"lib rest":         func(s *Source) { s.Files["lib/[...x].ts"] = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := validSource()
@@ -96,5 +103,42 @@ func TestWorkerContextIsPrivateDeterministicAndDoesNotExecuteSource(t *testing.T
 	dockerfile, _ = os.ReadFile(filepath.Join(second, "Dockerfile"))
 	if !strings.Contains(string(dockerfile), "--frozen-lockfile") {
 		t.Fatal("lock not frozen")
+	}
+}
+
+func TestCatchAllRoutes(t *testing.T) {
+	s := validSource()
+	s.Files["functions/api/auth/[...path].ts"] = ""
+	s.Files["functions/api/auth/session.ts"] = ""
+	s.Files["functions/t/[id]/[...rest].ts"] = ""
+	s.Files["functions/[...all].ts"] = ""
+	routes, err := Validate(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, r := range routes {
+		got[r.Path] = r.Rest
+	}
+	want := map[string]string{"/": "", "/*": "all", "/api/auth/*": "path", "/api/auth/session": "", "/t/:id/*": "rest"}
+	if len(got) != len(want) {
+		t.Fatalf("routes %+v", routes)
+	}
+	for p, rest := range want {
+		if r, ok := got[p]; !ok || r != rest {
+			t.Errorf("%s: rest %q, want %q (routes %+v)", p, r, rest, routes)
+		}
+	}
+	dir, err := Write(t.TempDir(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	manifest, err := os.ReadFile(filepath.Join(dir, ".berth/manifest.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(manifest), `{ path: "/api/auth/*", file: "functions/api/auth/[...path].ts", rest: "path", handlers:`) {
+		t.Fatalf("manifest:\n%s", manifest)
 	}
 }

@@ -544,7 +544,7 @@ func (s *server) checkGitHubRepo(ctx context.Context, os store.OrgStore, svc *co
 	if id == 0 {
 		return nil
 	}
-	if svc.Source.Type != core.SourceGit {
+	if svc.Source.Type != core.SourceGit && !svc.Source.WorkerApp() {
 		return invalid("source.github_repo_id", "github_repo_id applies to git sources only")
 	}
 	if !s.githubReady() {
