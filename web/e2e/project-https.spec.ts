@@ -77,7 +77,8 @@ for(const [lang,theme,width] of [['zh','light',1440],['en','dark',390]] as const
   await expect(page.locator('#https-default-provider')).toHaveText(/Platform DNS only/)
   await nav.getByRole('link',{name:lang==='zh'?'证书':'Certificates',exact:true}).click()
   await expect(page.locator('#https-default-provider')).toHaveCount(0)
-  await selectOption(page.locator('#https-provider'), { label: 'Platform DNS only' })
+  // The only provider is chosen for the request without opening the popup.
+  await expect(page.getByRole('combobox',{name:'DNS Provider'})).toHaveText(/Platform DNS only/)
   await expect(page.locator('#https-names')).toHaveAttribute('placeholder','*.org.preview.berth.example.com')
   await page.locator('#https-names').fill('*.harbor.preview.berth.example.com')
   await page.getByRole('button',{name:lang==='zh'?'批量申请':'Request certificates',exact:true}).click()

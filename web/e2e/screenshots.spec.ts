@@ -123,7 +123,8 @@ for (const [vp, size] of Object.entries(viewports)) {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
         await page.goto(`${ORG}/services/svc_web?env=env_shop_pr45`)
-        await expect(page.getByText('来自 fork 的 PR，批准后才会部署；批准前请先看代码')).toBeVisible()
+        // The preview banner and the empty deployment state both carry the warning.
+        await expect(page.getByText('来自 fork 的 PR，批准后才会部署；批准前请先看代码').first()).toBeVisible()
         await expect(page.getByRole('button', { name: /部署/ }).filter({ hasText: /^部署$|^重新部署$/ })).toBeDisabled()
         await shot(page, n('18-service-preview-pending'))
       })
@@ -1011,7 +1012,8 @@ for (const [vp, size] of Object.entries(viewports)) {
         await name.fill('新商城')
         await page.getByRole('button', { name: '保存' }).click()
         expect((await mockRequest(page, 'PATCH', /\/projects\/prj_shop$/)).body).toEqual({ name: '新商城' })
-        if (vp === 'desktop') await expect(page.getByRole('banner').getByText('新商城')).toBeVisible()
+        // The project name lives in the sidebar scope switcher.
+        if (vp === 'desktop') await expect(page.getByRole('complementary').getByText('新商城')).toBeVisible()
       })
 
       test('capabilities settings', async ({ page }) => {

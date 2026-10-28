@@ -177,13 +177,19 @@ test('desktop fills the viewport with aligned panes and a console confined to th
   const workspace = await bounds('worker-workbench')
   const sidebar = (await page.locator('.app-sidebar').boundingBox())!
   expect(toolbar.height).toBe(56)
-  expect(toolbar.x).toBe(sidebar.x + sidebar.width)
+  // The sheet sits beside the sidebar and under the header; the panes fill it inside its 1px border.
+  const header = (await page.locator('.app-header').boundingBox())!
+  const sheet = (await page.locator('.app-sheet > main').boundingBox())!
+  expect(sheet.x).toBe(sidebar.x + sidebar.width)
+  expect(sheet.x + sheet.width).toBe(1440 - 12)
+  expect(sheet.y).toBe(header.y + header.height + 12)
+  expect(sheet.y + sheet.height).toBe(900 - 12)
+  expect(toolbar.x).toBe(sheet.x + 1)
   expect(toolbar.y).toBe(workspace.y)
   expect(toolbar.width).toBe(workspace.width)
-  expect(toolbar.x + toolbar.width).toBe(1440 - 12)
-  const header = (await page.locator('.app-header').boundingBox())!
-  expect(workspace.y).toBe(header.y + header.height)
-  expect(workspace.y + workspace.height).toBe(900 - 12)
+  expect(toolbar.x + toolbar.width).toBe(sheet.x + sheet.width - 1)
+  expect(workspace.y).toBe(sheet.y + 1)
+  expect(workspace.y + workspace.height).toBe(sheet.y + sheet.height - 1)
   const headings = await Promise.all(['worker-explorer-heading', 'worker-editor-heading', 'worker-debugger-heading'].map(bounds))
   expect(headings.map(({ y }) => y)).toEqual(Array(3).fill(toolbar.y + toolbar.height))
   expect(headings.map(({ height }) => height)).toEqual([40, 40, 40])

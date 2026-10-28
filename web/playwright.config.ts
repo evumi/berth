@@ -19,6 +19,8 @@ export default defineConfig({
     baseURL: BASE_URL || `http://127.0.0.1:${PORT}`,
     locale: 'zh-CN',
     timezoneId: 'Asia/Shanghai',
+    // CI uploads test-results/; a trace shows which action a timed-out test was stuck on.
+    trace: 'retain-on-failure',
   },
   webServer: BASE_URL ? undefined : {
     command: `pnpm exec vite dev --port ${PORT} --strictPort --host 127.0.0.1`,

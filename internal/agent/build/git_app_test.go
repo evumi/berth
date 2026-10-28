@@ -46,11 +46,20 @@ func tanstackFixture(t *testing.T) map[string]string {
 }
 
 // Opt-in because this executes the trusted fixture and downloads its pinned dependencies.
-// BERTH_TEST_BUN=/path/to/bun go test ./internal/agent/build -run TestGitAppTanStackBun -v
+// BERTH_TEST_BUN=1 (bun on PATH, as in CI) or BERTH_TEST_BUN=/path/to/bun
+// go test ./internal/agent/build -run TestGitAppTanStackBun -v
 func TestGitAppTanStackBun(t *testing.T) {
 	bun := os.Getenv("BERTH_TEST_BUN")
 	if bun == "" {
 		t.Skip("set BERTH_TEST_BUN to Bun 1.3.14 for the real framework build")
+	}
+	// The flag form matches internal/workerbundle's Bun test, which shares the variable.
+	if bun == "1" {
+		p, err := exec.LookPath("bun")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bun = p
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
