@@ -169,8 +169,6 @@
 
   --shadow-default: 0 1px 3px 0 rgb(0 0 0 / 0.04);
   --shadow-card: 0 2px 8px 0 rgb(0 0 0 / 0.02);
-  --shadow-tile: 0 0 0 1px rgb(96 32 0 / 0.07), 0 1px 2px rgb(0 0 0 / 0.04), 0 4px 12px -4px rgb(0 0 0 / 0.06);
-  --shadow-tile-hover: 0 0 0 1px rgb(96 32 0 / 0.1), 0 2px 4px rgb(0 0 0 / 0.05), 0 12px 24px -8px rgb(0 0 0 / 0.1);
   --shadow-popover: 0 12px 24px -4px rgb(0 0 0 / 0.06), 0 0 1px 0 rgb(0 0 0 / 0.1);
   --shadow-modal: 0 12px 32px -4px rgb(0 0 0 / 0.08), 0 0 1px 0 rgb(0 0 0 / 0.1);
   --shadow-hero: 0 1px 2px rgb(60 34 20 / 0.06), 0 12px 32px -12px rgb(74 44 28 / 0.16),
@@ -308,8 +306,6 @@
 
   --shadow-default: 0 1px 3px 0 rgb(0 0 0 / 0.2);
   --shadow-card: 0 2px 8px 0 rgb(0 0 0 / 0.16);
-  --shadow-tile: 0 0 0 1px rgb(255 220 198 / 0.08), 0 2px 8px rgb(0 0 0 / 0.24);
-  --shadow-tile-hover: 0 0 0 1px rgb(255 220 198 / 0.14), 0 8px 20px -6px rgb(0 0 0 / 0.4);
   --shadow-popover: 0 12px 24px -4px rgb(0 0 0 / 0.4), 0 0 1px 0 rgb(255 255 255 / 0.12);
   --shadow-modal: 0 12px 32px -4px rgb(0 0 0 / 0.5), 0 0 1px 0 rgb(255 255 255 / 0.12);
 }
@@ -398,8 +394,6 @@
   --shadow-xs: var(--shadow-default);
   --shadow-sm: var(--shadow-default);
   --shadow-card: var(--shadow-card);
-  --shadow-tile: var(--shadow-tile);
-  --shadow-tile-hover: var(--shadow-tile-hover);
   --shadow-md: var(--shadow-popover);
   --shadow-popover: var(--shadow-popover);
   --shadow-lg: var(--shadow-modal);

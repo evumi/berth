@@ -141,7 +141,7 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
     <Link
       to="/o/$org/projects/$project"
       params={{ org, project: project.id }}
-      className="group relative flex min-h-[172px] flex-col min-w-0 rounded-xl bg-surface-medium p-5 shadow-tile transition-shadow duration-150 hover:shadow-tile-hover"
+      className="group relative flex min-h-[172px] flex-col min-w-0 rounded-xl bg-surface-medium p-5 shadow-xs transition-shadow duration-150 hover:shadow-card"
     >
       <div className="flex items-start gap-3">
         {main ? (

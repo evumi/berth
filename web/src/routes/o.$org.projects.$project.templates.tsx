@@ -105,11 +105,11 @@ function TemplatesPage() {
           </>
         }
       />
-      {(!needle || 'worker typescript functions 云函数'.includes(needle)) && <Link to="/o/$org/projects/$project/functions" params={{ org, project }} className="flex items-center gap-4 rounded-lg border border-border-light bg-surface-medium p-4 hover:bg-fill-weak"><FileCode2 className="size-5 shrink-0 text-description" /><span className="min-w-0 flex-1"><span className="block font-medium text-title">{w.template}</span><span className="block text-sm text-description">{w.templateHint}</span></span><ArrowRight className="size-4 text-helper" /></Link>}
+      {(!needle || 'worker typescript functions 云函数'.includes(needle)) && <Link to="/o/$org/projects/$project/functions" params={{ org, project }} className="flex items-center gap-4 rounded-lg bg-surface-medium p-4 shadow-xs hover:bg-fill-weak"><FileCode2 className="size-5 shrink-0 text-description" /><span className="min-w-0 flex-1"><span className="block font-medium text-title">{w.template}</span><span className="block text-sm text-description">{w.templateHint}</span></span><ArrowRight className="size-4 text-helper" /></Link>}
       {list.isPending ? (
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {[0, 1, 2, 3, 4, 5].map((i) => (
-            <div key={i} className="rounded-lg border border-border-light bg-surface-medium p-4">
+            <div key={i} className="rounded-lg bg-surface-medium p-4">
               <Skeleton className="size-10 rounded-md" />
               <Skeleton className="mt-3 h-4 w-28" />
               <Skeleton className="mt-2 h-3 w-full" />
@@ -132,7 +132,7 @@ function TemplatesPage() {
               type="button"
               disabled={!canWrite}
               onClick={() => setChosen(tpl)}
-              className="group flex flex-col rounded-lg border border-border-light bg-surface-medium p-4 text-left shadow-xs transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-default disabled:hover:border-border-light disabled:hover:bg-surface-medium"
+              className="group flex flex-col rounded-lg bg-surface-medium p-4 text-left shadow-xs transition-colors duration-100 hover:bg-fill-weak disabled:cursor-default disabled:hover:bg-surface-medium"
             >
               <div className="flex items-start justify-between gap-3">
                 <TemplateIcon tpl={tpl} />

@@ -193,7 +193,7 @@ function BackupsTab() {
         )}
       </Card>
 
-      <Collapsible open={restoreOpen} onOpenChange={setRestoreOpen} className="rounded-lg border border-border-light bg-surface-medium shadow-xs">
+      <Collapsible open={restoreOpen} onOpenChange={setRestoreOpen} className="rounded-lg bg-surface-medium shadow-xs">
         <CollapsibleTrigger className="flex w-full items-center justify-between gap-3 rounded-lg px-5 py-4 text-left transition-colors hover:bg-fill-weak">
           <span className="flex items-center gap-2.5">
             <ArchiveRestore className="size-4 shrink-0 text-description" />

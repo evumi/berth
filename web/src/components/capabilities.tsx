@@ -281,7 +281,7 @@ export function CapabilityEmpty({ org, project, projectName, tab, canWrite }: { 
     <section
       aria-labelledby="cap-empty-title"
       data-testid="capability-empty"
-      className="relative overflow-hidden rounded-xl border border-border-light bg-surface-medium px-6 py-12 text-center shadow-xs max-sm:px-4 max-sm:py-10"
+      className="relative overflow-hidden rounded-xl bg-surface-medium px-6 py-12 text-center shadow-xs max-sm:px-4 max-sm:py-10"
     >
       {/* A faint dot grid behind the icon, fading out. */}
       <div

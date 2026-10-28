@@ -203,7 +203,7 @@ function Wizard() {
         }}
         noValidate
       >
-        <Card className="overflow-hidden shadow-card">
+        <Card className="overflow-hidden">
           <div key={step} className="animate-reveal p-5 sm:p-8">
             {step === 0 && (
               <div className="flex flex-col gap-6">

@@ -233,7 +233,7 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
   const status = st?.status ?? 'none'
   const internal = !service.public || !service.port
   return (
-    <div className="group relative flex min-w-0 flex-col rounded-xl bg-surface-medium shadow-tile transition-shadow duration-150 hover:shadow-tile-hover">
+    <div className="group relative flex min-w-0 flex-col rounded-xl bg-surface-medium shadow-xs transition-shadow duration-150 hover:shadow-card">
       <div className="flex items-start gap-3 px-4 pt-4">
         <SourceIcon service={service} />
         <div className="min-w-0 flex-1">
