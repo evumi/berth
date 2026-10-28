@@ -1,3 +1,4 @@
+import { selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 
 // Self-update page and banner (platform admins), against the mock backend.
@@ -247,7 +248,7 @@ test('GitHub App automatic fallback, explicit selection, and token priority', as
   await expect(page.getByText('检查未完成', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: '选择 App 安装', exact: true }).click()
   await expect(page.locator('#upd-app')).toBeFocused()
-  await page.locator('#upd-app').selectOption('101')
+  await selectOption(page.locator('#upd-app'), '101')
   const selection = await mockRequest(page, 'PATCH', /^\/updates\/settings$/)
   expect(selection.body).toEqual({ app_installation_id: 101 })
   await expect(page.getByText('正在使用 evumi-backup · 安装 #101，短期只读令牌会自动刷新。')).toBeVisible()

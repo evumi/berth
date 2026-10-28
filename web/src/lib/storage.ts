@@ -19,6 +19,7 @@ export interface StorageBucket {
   created_at: string
 }
 export interface StorageBinding {
+  locked?: boolean
   status?: string
   id: string
   service_id: string
@@ -43,6 +44,7 @@ export interface StorageReplica {
   bytes_copied: number
 }
 export interface StorageView {
+  owner_service_id?: string
   enabled: boolean
   status: StorageStatus
   error?: string

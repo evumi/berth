@@ -426,7 +426,7 @@ function InstallationRow({
               .join(' · ')}
           </div>
         </div>
-        <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5">
+        <div className="flex max-w-full shrink-0 flex-wrap items-center gap-2 max-sm:w-full max-sm:pl-12">
           {inst.manage_url && (
             <Button variant="ghost" size="sm" asChild>
               <a href={inst.manage_url} target="_blank" rel="noreferrer">
@@ -563,12 +563,12 @@ export function RepoPicker({
     <div className={cn('overflow-hidden rounded-lg border border-input bg-surface-medium', invalid && 'border-danger')}>
       <div className="relative border-b border-border-light">
         <Search className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-helper" />
-        <input
+        <Input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder={t.github.searchRepos}
           aria-label={t.github.searchRepos}
-          className="h-10 w-full bg-transparent pl-10 pr-3 text-base text-title outline-none placeholder:text-helper focus-visible:shadow-[inset_0_-2px_0_var(--focus)]"
+          className="rounded-none border-0 bg-transparent pl-10 pr-3 focus-visible:shadow-[inset_0_-2px_0_var(--focus)]"
         />
       </div>
       <div role="radiogroup" aria-label={t.github.pickRepo} className="max-h-64 overflow-y-auto scrollbar-thin">

@@ -1,3 +1,4 @@
+import { expectSelectValue, selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 import { zh } from '../src/i18n/zh'
 
@@ -35,45 +36,45 @@ test.describe('deployments: filters live in the URL', () => {
     await page.goto(`${ORG}/services/svc_web?env=env_shop_pr42`)
     await page.getByRole('link', { name: zh.deployments.viewAll }).click()
     await expect(page).toHaveURL(/deployments\?env=env_shop_pr42/)
-    await expect(envFilter(page)).toHaveValue('env_shop_pr42')
+    await expectSelectValue(envFilter(page), 'env_shop_pr42')
   })
 
   test('a deep link sets both filters; the filters write the URL', async ({ page }) => {
     await page.goto(`${ORG}/services/svc_web/deployments?env=env_shop_prod&status=failed`)
-    await expect(envFilter(page)).toHaveValue('env_shop_prod')
-    await expect(statusFilter(page)).toHaveValue('failed')
+    await expectSelectValue(envFilter(page), 'env_shop_prod')
+    await expectSelectValue(statusFilter(page), 'failed')
     await expect(page.getByRole('link', { name: /查看详情: chore: 升级 Next.js/ }).first()).toBeAttached()
-    await envFilter(page).selectOption('all')
+    await selectOption(envFilter(page), 'all')
     await expect(page).toHaveURL(/deployments\?status=failed$/)
-    await statusFilter(page).selectOption('all')
+    await selectOption(statusFilter(page), 'all')
     await expect(page).toHaveURL(/deployments$/)
   })
 
   test('filters survive opening a deployment and coming back (link and Back)', async ({ page }) => {
     await page.goto(`${ORG}/services/svc_web/deployments`)
-    await statusFilter(page).selectOption('failed')
+    await selectOption(statusFilter(page), 'failed')
     await expect(page).toHaveURL(/status=failed/)
     await page.getByRole('link', { name: /查看详情: chore: 升级 Next.js/ }).first().click()
     await expect(page).toHaveURL(/deployments\/dep_/)
     await page.getByRole('link', { name: zh.deployments.allDeployments }).click()
     await expect(page).toHaveURL(/deployments\?status=failed$/)
-    await expect(envFilter(page)).toHaveValue('all')
-    await expect(statusFilter(page)).toHaveValue('failed')
+    await expectSelectValue(envFilter(page), 'all')
+    await expectSelectValue(statusFilter(page), 'failed')
     await page.getByRole('link', { name: /查看详情: chore: 升级 Next.js/ }).first().click()
     await expect(page).toHaveURL(/deployments\/dep_/)
     await page.goBack()
-    await expect(statusFilter(page)).toHaveValue('failed')
+    await expectSelectValue(statusFilter(page), 'failed')
   })
 
   test("the header's environment picker drives the filter and keeps the status", async ({ page }) => {
     await page.goto(`${ORG}/services/svc_web/deployments?status=live`)
-    await page.getByRole('combobox', { name: zh.service.environment, exact: true }).selectOption('env_shop_pr42')
+    await selectOption(page.getByRole('combobox', { name: zh.service.environment, exact: true }), 'env_shop_pr42')
     await expect(page).toHaveURL(/env=env_shop_pr42/)
     await expect(page).toHaveURL(/status=live/)
-    await expect(envFilter(page)).toHaveValue('env_shop_pr42')
+    await expectSelectValue(envFilter(page), 'env_shop_pr42')
     // Production by id: no ?env on this tab means every environment.
-    await page.getByRole('combobox', { name: zh.service.environment, exact: true }).selectOption('env_shop_prod')
-    await expect(envFilter(page)).toHaveValue('env_shop_prod')
+    await selectOption(page.getByRole('combobox', { name: zh.service.environment, exact: true }), 'env_shop_prod')
+    await expectSelectValue(envFilter(page), 'env_shop_prod')
   })
 })
 
@@ -127,7 +128,7 @@ test('connection: a revealed password leaves the DOM on hide and on environment 
   expect(await page.content()).not.toContain(pw)
   await field.getByRole('button', { name: new RegExp(zh.dbConn.show) }).click()
   await expect(field.locator('[data-secret="shown"]')).toBeVisible()
-  await page.getByRole('combobox', { name: zh.service.environment, exact: true }).selectOption('env_shop_pr42')
+  await selectOption(page.getByRole('combobox', { name: zh.service.environment, exact: true }), 'env_shop_pr42')
   await expect(page).toHaveURL(/env=env_shop_pr42/)
   expect(await page.content()).not.toContain(pw)
 })

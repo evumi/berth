@@ -21,6 +21,10 @@ describe('capabilityTabs', () => {
     expect(capabilityTabs(caps(on))).toEqual(want)
   })
   it('no data, no tabs', () => expect(capabilityTabs(undefined)).toEqual([]))
+  it('d2 adds its tab last and is optional for older backends', () => {
+    expect(capabilityTabs({ ...caps({ kv: true }), d2: { enabled: true } })).toEqual(['kv', 'd2'])
+    expect(capabilityTabs(caps({ kv: true }))).toEqual(['kv'])
+  })
   it('storage adds its own tab and never participates in Valkey deletion', () => {
     const c = { ...caps({ kv: true }), storage: { enabled: true } }
     expect(capabilityTabs(c)).toEqual(['kv', 'storage'])

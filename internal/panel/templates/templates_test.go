@@ -79,13 +79,13 @@ func setup(t *testing.T) (*memstore.Store, string, *core.Project, *core.Environm
 		t.Fatal(err)
 	}
 	in := &Installer{Store: ms, Importer: &compose.Importer{Secrets: plainBox{}, Validate: validate},
-		Databases: &databases.Manager{Store: ms, Secrets: plainBox{}}}
+		Databases: &databases.Manager{Store: ms, Secrets: plainBox{}}, D2: &fakeD2{}}
 	return ms, o.ID, p, env, in
 }
 
 func TestCatalog(t *testing.T) {
 	all := All()
-	if len(all) != 9 {
+	if len(all) != 11 {
 		t.Fatalf("catalog has %d templates", len(all))
 	}
 	for _, tpl := range all {
@@ -133,7 +133,12 @@ func TestEveryTemplateImports(t *testing.T) {
 				t.Fatalf("created %d services", len(res.Services))
 			}
 			vars, _ := ms.Org(org).Variables(ctx, env.ID)
-			if tpl.Database != nil {
+			if tpl.Kind == "git" && tpl.Database != nil {
+				if res.Database != nil || !res.D2 {
+					t.Fatalf("D2 template reported database %+v", res.Database)
+				}
+			}
+			if tpl.Database != nil && tpl.Kind != "git" {
 				if res.Database == nil || res.Database.ID == "" || !res.Database.Stateful || res.Database.Public {
 					t.Fatalf("database = %+v", res.Database)
 				}
@@ -180,7 +185,11 @@ func TestEveryTemplateImports(t *testing.T) {
 				}
 			}
 			// A second install conflicts on names instead of duplicating.
-			if _, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, false); !errors.Is(err, core.ErrInvalid) {
+			want := core.ErrInvalid
+			if tpl.Kind == "git" {
+				want = core.ErrConflict
+			}
+			if _, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, false); !errors.Is(err, want) {
 				t.Fatalf("second install: %v", err)
 			}
 		})

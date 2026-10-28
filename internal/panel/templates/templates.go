@@ -232,15 +232,19 @@ type Installer struct {
 	Queue func(context.Context, store.OrgStore, *core.Service, *core.Environment) (*core.Deployment, error)
 	// ValidateDatabase normalizes the database service like the API does (may be nil).
 	ValidateDatabase func(*core.Service) error
+	// D2 provides libSQL to Git templates that declare a database (may be nil otherwise).
+	D2 D2
 }
 
-// Result is what an install creates (or would create, in a dry run).
+// Result is what an install creates (or would create, in a dry run). A Git template with D2
+// reports D2 instead of a Database service.
 type Result struct {
 	Services   []core.Service     `json:"services"`
 	Preview    *core.Environment  `json:"preview,omitempty"`
 	Deployment *core.Deployment   `json:"deployment,omitempty"`
 	Planned    []*compose.Planned `json:"planned,omitempty"`
 	Database   *core.Service      `json:"database,omitempty"`
+	D2         bool               `json:"d2,omitempty"`
 	Warnings   []compose.Warning  `json:"warnings"`
 }
 

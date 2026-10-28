@@ -13,11 +13,20 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/compose"
-	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/workers"
 )
+
+// ErrUnavailable means the panel lacks a capability the template needs.
+var ErrUnavailable = errors.New("unavailable")
+
+// D2 is the project's libSQL capability. Attach enables it when needed and binds serviceID,
+// so the service receives LIBSQL_URL and LIBSQL_AUTH_TOKEN in every environment. It returns
+// the hidden database service so the deployment queue can prepare it before the Worker.
+type D2 interface {
+	Attach(ctx context.Context, st store.Store, orgID, projectID, serviceID, by string) (databaseServiceID string, err error)
+}
 
 var branchPattern = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,200}$`)
 var variablePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
@@ -60,12 +69,12 @@ func validateKind(t *Template) error {
 			return &InputError{"compose", "Git templates cannot specify compose"}
 		}
 		if t.Database != nil && (t.WorkerDatabase != "libsql" || t.Database.Kind != "libsql" || !idRe.MatchString(t.Database.Name) || t.Database.Name == "worker" || len(t.Database.LinkTo) != 1 || t.Database.LinkTo[0] != "worker") {
-			return &InputError{"database", "Git templates support a named libsql database linked to worker"}
+			return &InputError{"database", "a Git template with a database uses D2: worker_database libsql, database kind libsql, link_to [worker]"}
 		}
 		seen := map[string]bool{}
 		for _, v := range t.Variables {
 			if !variablePattern.MatchString(v.Key) || strings.HasPrefix(strings.ToUpper(v.Key), "BERTH_") || seen[v.Key] || (t.Database != nil && (v.Key == "LIBSQL_URL" || v.Key == "LIBSQL_AUTH_TOKEN")) {
-				return &InputError{"variables", "invalid, duplicate or reserved variable key"}
+				return &InputError{"variables", "invalid, duplicate or reserved variable key (BERTH_*, and LIBSQL_* when the template uses D2)"}
 			}
 			seen[v.Key] = true
 			if v.Generate != "" && v.Generate != "password" && v.Generate != "secret" && v.Generate != "uuid" {
@@ -83,6 +92,10 @@ func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string
 	t := *original
 	if err := validateKind(&t); err != nil {
 		return nil, err
+	}
+	needsD2 := t.Database != nil
+	if needsD2 && in.D2 == nil {
+		return nil, fmt.Errorf("template %s needs D2 (libSQL), which this panel does not provide: %w", t.ID, ErrUnavailable)
 	}
 	scope := in.VariableEnvironment
 	if scope == "" {
@@ -147,40 +160,17 @@ func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string
 		}
 		preview = &core.Environment{ProjectID: projectID, Kind: core.EnvPreview, Name: name, Status: core.EnvActive, LastActive: time.Now().UTC()}
 	}
-	all := []*core.Service{&svc}
-	var db *core.Service
-	if t.Database != nil {
-		db = &core.Service{ProjectID: projectID, Name: t.Database.Name, Slug: t.Database.Name, Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "libsql"}}
-		db.Defaults()
-		if err = databases.Normalize(db); err != nil {
-			return nil, err
-		}
-		if in.ValidateDatabase != nil {
-			if err = in.ValidateDatabase(db); err != nil {
-				return nil, err
-			}
-		}
-		existing, e := os.Services(ctx, projectID)
-		if e != nil {
-			return nil, e
-		}
-		for _, s := range existing {
-			if s.Slug == db.Slug {
-				return nil, core.ErrConflict
-			}
-		}
-		all = append(all, db)
-	}
 	if in.Quota != nil {
-		if err = in.Quota(ctx, os, all...); err != nil {
+		if err = in.Quota(ctx, os, &svc); err != nil {
 			return nil, err
 		}
 	}
-	res := &Result{Services: []core.Service{}, Warnings: []compose.Warning{}, Database: db, Preview: preview}
+	res := &Result{Services: []core.Service{}, Warnings: []compose.Warning{}, Preview: preview, D2: needsD2}
 	if dry {
 		res.Planned = []*compose.Planned{planned}
 		return res, nil
 	}
+	var d2ServiceID string
 	err = in.Store.Tx(ctx, func(st store.Store) error {
 		tx := st.Org(orgID)
 		if err := tx.CreateService(ctx, &svc); err != nil {
@@ -221,8 +211,12 @@ func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string
 				}
 			}
 		}
-		if db != nil {
-			return in.Databases.Create(ctx, st, orgID, db, databases.CreateOptions{LinkTo: []string{svc.ID}, UpdatedBy: by})
+		if needsD2 {
+			id, err := in.D2.Attach(ctx, st, orgID, projectID, svc.ID, by)
+			if err != nil {
+				return err
+			}
+			d2ServiceID = id
 		}
 		return nil
 	})
@@ -234,8 +228,14 @@ func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string
 		res.Warnings = append(res.Warnings, compose.Warning{Key: "deployment", Message: "Installed successfully; preview deployment must be started manually"})
 		return res, nil
 	}
-	if db != nil {
-		if _, err = in.Queue(ctx, os, db, preview); err != nil {
+	// The database is queued first so the Worker never starts before its libSQL is ready.
+	if d2ServiceID != "" {
+		db, qErr := os.Service(ctx, d2ServiceID)
+		// A database created by Attach was already queued for every environment, this preview included.
+		if qErr == nil && db.OwnerServiceID != svc.ID {
+			_, qErr = in.Queue(ctx, os, db, preview)
+		}
+		if qErr != nil {
 			res.Warnings = append(res.Warnings, compose.Warning{Key: "deployment", Message: "Installed successfully; database preview could not be queued, so app deployment was not queued"})
 			return res, nil
 		}

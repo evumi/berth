@@ -33,9 +33,9 @@ export function SourceLine({ source, className }: { source: Source; className?: 
     <span className={cn('inline-flex min-w-0 items-center gap-2 text-xs text-description', className)}>
       <span className="truncate font-mono">{sourceLabel(source)}</span>
       {source.type === 'git' && source.branch && (
-        <span className="inline-flex shrink-0 items-center gap-1 text-description">
-          <GitBranch className="size-3" />
-          <span className="font-mono">{source.branch}</span>
+        <span className="inline-flex min-w-0 max-w-[50%] items-center gap-1 text-description" title={source.branch}>
+          <GitBranch aria-hidden className="size-3 shrink-0" />
+          <span className="truncate font-mono">{source.branch}</span>
         </span>
       )}
     </span>

@@ -9,6 +9,7 @@ import type {
   BerthNode,
   CapabilityName,
   CronJob,
+  D2View,
   CronJobInput,
   CronRun,
   KvInput,
@@ -371,6 +372,18 @@ export const api = {
       method: 'PUT',
       body: enabled || confirm === undefined ? { enabled } : { enabled, confirm },
     }),
+  d2: (org: string, project: string, env: string) =>
+    request<D2View>(`${o(org)}/projects/${id(project)}/d2`, { query: { environment: env } }),
+  setD2: (org: string, project: string, enabled: boolean) =>
+    request<D2View>(`${o(org)}/projects/${id(project)}/d2`, { method: 'PUT', body: { enabled } }),
+  bindD2Service: (org: string, project: string, serviceId: string) =>
+    request<D2View>(`${o(org)}/projects/${id(project)}/d2/bindings`, { method: 'POST', body: { service_id: serviceId } }),
+  unbindD2Service: (org: string, project: string, serviceId: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/d2/bindings/${id(serviceId)}`, { method: 'DELETE' }),
+  browseD2: (org: string, project: string, env: string, body: { collection?: string; schema?: string; offset?: number; cursor?: string }, signal?: AbortSignal) =>
+    request<DatabaseRows>(`${o(org)}/projects/${id(project)}/d2/data`, { method: 'POST', query: { environment: env }, body, signal }),
+  queryD2: (org: string, project: string, env: string, body: DatabaseQueryInput, signal?: AbortSignal) =>
+    request<DatabaseQueryResult>(`${o(org)}/projects/${id(project)}/d2/query`, { method: 'POST', query: { environment: env }, body, signal }),
   kvKeys: (org: string, project: string, env: string, opts: { prefix?: string; cursor?: string; limit?: number }) =>
     list<KvItem>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv`, opts),
   kvGet: (org: string, project: string, env: string, key: string) =>

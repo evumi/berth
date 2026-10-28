@@ -294,17 +294,17 @@ function SettingsTab() {
           danger
           icon={<Trash2 />}
           title={t.settings.deleteService}
-          description={t.settings.deleteServiceHint}
+          description={svc.owner_service_id ? t.settings.deleteOwnedHint : t.settings.deleteServiceHint}
           footer={
             <>
               <span className="hidden sm:block" />
-              <Button type="button" variant="danger" disabled={confirm !== svc.name} loading={del.isPending} onClick={() => del.mutate()}>
+              <Button type="button" variant="danger" disabled={!!svc.owner_service_id || confirm !== svc.name} loading={del.isPending} onClick={() => del.mutate()}>
                 {t.settings.deleteService}
               </Button>
             </>
           }
         >
-          <div className="flex flex-col gap-3">
+          {!svc.owner_service_id && <div className="flex flex-col gap-3">
             <ServiceDeleteImpact org={org} svc={svc} envs={envs} />
             <p className="font-desc text-xs text-description">{t.deleteImpact.offline}</p>
             <Input
@@ -314,7 +314,7 @@ function SettingsTab() {
               onChange={(e) => setConfirm(e.target.value)}
               className="sm:max-w-80"
             />
-          </div>
+          </div>}
         </SettingsCard>
       )}
     </form>

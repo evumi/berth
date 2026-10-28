@@ -56,8 +56,8 @@ func Validate(s Source) ([]Route, error) {
 	if len(s.Files) == 0 || len(s.Files) > MaxFiles {
 		return nil, errors.New("worker: must contain between 1 and 128 files")
 	}
-	if s.Database != "" && s.Database != "sqlite" && s.Database != "libsql" {
-		return nil, errors.New("worker: database must be sqlite or libsql")
+	if s.Database != "" && s.Database != "none" && s.Database != "sqlite" && s.Database != "libsql" {
+		return nil, errors.New("worker: database must be none, sqlite or libsql")
 	}
 	if len(s.Revision) > 128 || strings.ContainsAny(s.Revision, "\r\n\x00") {
 		return nil, errors.New("worker: invalid revision")
@@ -286,7 +286,11 @@ func Write(parent string, s Source) (string, error) {
 	if database == "" {
 		database = "sqlite"
 	}
-	dockerfile := "FROM " + BunImage + "\nWORKDIR /app\nCOPY --chown=bun:bun . .\nRUN [\"mkdir\", \"-p\", \"/data\"]\nRUN [\"chown\", \"bun:bun\", \"/app\", \"/data\"]\nUSER bun\n" + install + "\nENV NODE_ENV=production PORT=3000 BERTH_SQLITE_PATH=/data/worker.sqlite BERTH_WORKER_DATABASE=" + database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \".berth/runner.ts\"]\n"
+	sqliteEnv := ""
+	if database == "sqlite" {
+		sqliteEnv = " BERTH_SQLITE_PATH=/data/worker.sqlite"
+	}
+	dockerfile := "FROM " + BunImage + "\nWORKDIR /app\nCOPY --chown=bun:bun . .\nRUN [\"mkdir\", \"-p\", \"/data\"]\nRUN [\"chown\", \"bun:bun\", \"/app\", \"/data\"]\nUSER bun\n" + install + "\nENV NODE_ENV=production PORT=3000" + sqliteEnv + " BERTH_WORKER_DATABASE=" + database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \".berth/runner.ts\"]\n"
 	if err := write("Dockerfile", dockerfile); err != nil {
 		return "", err
 	}

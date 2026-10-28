@@ -68,15 +68,17 @@ type Manager struct {
 }
 
 type EnableInput struct {
-	Mode      string `json:"mode"`
-	ServiceID string `json:"service_id,omitempty"`
-	NodeID    string `json:"node_id,omitempty"`
-	AccessKey string `json:"access_key,omitempty"`
-	SecretKey string `json:"secret_key,omitempty"`
+	OwnerServiceID string `json:"-"`
+	Mode           string `json:"mode"`
+	ServiceID      string `json:"service_id,omitempty"`
+	NodeID         string `json:"node_id,omitempty"`
+	AccessKey      string `json:"access_key,omitempty"`
+	SecretKey      string `json:"secret_key,omitempty"`
 }
 type BucketInput struct {
-	Name     string `json:"name"`
-	Existing bool   `json:"existing,omitempty"`
+	OwnerServiceID string `json:"-"`
+	Name           string `json:"name"`
+	Existing       bool   `json:"existing,omitempty"`
 }
 type CORSRule struct {
 	AllowedOrigins []string `json:"AllowedOrigins"`
@@ -90,10 +92,11 @@ type BucketSettings struct {
 	CORS   []CORSRule `json:"cors"`
 }
 type Bucket struct {
-	Retired       bool   `json:"retired,omitempty"`
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	EnvironmentID string `json:"environment_id"`
+	OwnerServiceID string `json:"owner_service_id,omitempty"`
+	Retired        bool   `json:"retired,omitempty"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	EnvironmentID  string `json:"environment_id"`
 	BucketSettings
 	CreatedAt time.Time `json:"created_at"`
 }
@@ -103,6 +106,7 @@ type BindingInput struct {
 	Permission string `json:"permission"`
 }
 type Binding struct {
+	Locked        bool      `json:"locked,omitempty"`
 	ID            string    `json:"id"`
 	ServiceID     string    `json:"service_id"`
 	EnvironmentID string    `json:"environment_id"`
@@ -149,6 +153,7 @@ type Candidate struct {
 	Image     string `json:"image"`
 }
 type View struct {
+	OwnerServiceID      string        `json:"owner_service_id,omitempty"`
 	ReplicaNodes        []ReplicaNode `json:"replica_nodes"`
 	NodeID              string        `json:"node_id,omitempty"`
 	Ownership           string        `json:"ownership,omitempty"`
@@ -225,6 +230,7 @@ type replicaRecord struct {
 	Retired bool   `json:"retired,omitempty"`
 }
 type document struct {
+	OwnerServiceID      string          `json:"owner_service_id,omitempty"`
 	DefaultDomain       string          `json:"default_domain,omitempty"`
 	PrimaryDomain       string          `json:"primary_domain,omitempty"`
 	PrimaryExplicit     bool            `json:"primary_explicit,omitempty"`
@@ -251,6 +257,7 @@ type Client interface {
 	Verify(context.Context) error
 	Buckets(context.Context) ([]string, error)
 	CreateBucket(context.Context, string) error
+	DeleteBucket(context.Context, string) error
 	Settings(context.Context, string, BucketSettings) error
 	ReadSettings(context.Context, string) (BucketSettings, error)
 	List(context.Context, string, string, string, int, bool) (*ObjectPage, error)

@@ -247,3 +247,56 @@ func TestGitWorkerCreationStorageDeployAndPromotion(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerWithoutDatabase(t *testing.T) {
+	h := newHarness(t)
+	world := setupWorld(t, h)
+	var project struct {
+		Project core.Project `json:"project"`
+	}
+	world.owner.must(201, "POST", "/orgs/"+world.orgA+"/projects", map[string]string{"name": "No database"}, &project)
+	root := "/orgs/" + world.orgA + "/projects/" + project.Project.ID + "/worker"
+	var doc workerView
+	world.owner.must(201, "POST", root, map[string]string{"database": "none"}, &doc)
+	if doc.Database != "none" || doc.Service.Stateful || len(doc.Service.Volumes) != 0 {
+		t.Fatalf("unexpected database configuration: %+v", doc.Service)
+	}
+	for _, f := range doc.Files {
+		if f.Path == "lib/db.ts" || strings.Contains(f.Content, "worker.sqlite") {
+			t.Fatalf("database initialized: %s", f.Path)
+		}
+	}
+	world.owner.must(200, "PUT", root, workerWrite{Revision: doc.Revision, Files: doc.Files, Dependencies: doc.Dependencies, Database: "none"}, &doc)
+	if doc.Database != "none" {
+		t.Fatal("save changed database mode")
+	}
+}
+
+func TestWorkerCreatesVisibleOwnedD2(t *testing.T) {
+	h := newHarness(t)
+	world := setupWorld(t, h)
+	var project struct {
+		Project core.Project `json:"project"`
+	}
+	world.owner.must(201, "POST", "/orgs/"+world.orgA+"/projects", map[string]string{"name": "D2 owned"}, &project)
+	root := "/orgs/" + world.orgA + "/projects/" + project.Project.ID
+	var doc workerView
+	world.owner.must(201, "POST", root+"/worker", map[string]any{"d2": true}, &doc)
+	var services struct {
+		Items []core.Service `json:"items"`
+	}
+	world.owner.must(200, "GET", root+"/services", nil, &services)
+	var db core.Service
+	for _, s := range services.Items {
+		if s.OwnerServiceID == doc.Service.ID {
+			db = s
+		}
+	}
+	if db.ID == "" || db.Source.DatabaseKind != "libsql" {
+		t.Fatalf("owned D2 not visible: %+v", services.Items)
+	}
+	world.owner.must(409, "DELETE", root+"/d2/bindings/"+doc.Service.ID, nil, nil)
+	// It goes with the Worker, never on its own.
+	world.owner.must(409, "PUT", root+"/d2", map[string]bool{"enabled": false}, nil)
+	world.owner.must(409, "DELETE", "/orgs/"+world.orgA+"/services/"+db.ID, nil, nil)
+}

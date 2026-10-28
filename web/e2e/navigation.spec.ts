@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test'
 import { zh } from '../src/i18n/zh'
 import { en } from '../src/i18n/en'
+import { selectOption } from './select'
 
 // Navigation, keyboard and small-screen layout checks against the mock backend (no screenshots).
 
@@ -41,6 +42,98 @@ test('team settings submenu expands and preserves the selected child', async ({ 
   await expect(toggle).toHaveAttribute('aria-expanded', 'true')
   await expect(sidebar.locator('.scope-link[aria-current="page"]')).toHaveText(zh.orgSettings.tabs.notifications)
   await expectNoHorizontalOverflow(page)
+})
+
+test('team switching belongs to the sidebar and mobile drawer, with no header scopes', async ({ page }) => {
+  for (const width of [1440, 900, 390]) {
+    await page.setViewportSize({ width, height: 900 })
+    for (const path of [ORG, `${ORG}/settings`, `${ORG}/projects/prj_shop`, `${ORG}/services/svc_web`]) {
+      await page.goto(path)
+      const header = page.getByRole('banner')
+      for (const name of [zh.nav.scope, zh.nav.switchOrg, zh.nav.switchProject, zh.nav.switchService]) {
+        await expect(header.getByRole('button', { name: new RegExp(name), includeHidden: true })).toHaveCount(0)
+      }
+      await expect(header.getByRole('link', { name: /港湾科技|在线商城|web/, includeHidden: true })).toHaveCount(0)
+      if (width < 640) {
+        await page.getByRole('button', { name: zh.nav.menu }).click()
+        const teams = page.getByRole('dialog').getByRole('region', { name: zh.nav.switchOrg })
+        await expect(teams.getByRole('link', { name: '港湾科技', exact: true })).toHaveAttribute('aria-current', 'page')
+        await teams.getByRole('link', { name: 'Side Projects', exact: true }).click()
+        await expect(page).toHaveURL(/\/o\/org_side$/)
+        await expect(page.getByRole('dialog')).toHaveCount(0)
+      } else {
+        const sidebar = page.locator('aside.app-sidebar')
+        const switcher = sidebar.getByRole('button', { name: zh.nav.scope, exact: true })
+        await expect(switcher).toHaveCount(1)
+        await expect(switcher).toBeVisible()
+        await expect(sidebar.getByRole('link', { name: zh.nav.allProjects, exact: true })).toHaveCount(0)
+        for (const compact of [false, true]) {
+          if (compact) await sidebar.getByRole('button', { name: zh.nav.collapseSidebar, exact: true }).click()
+          await expect(switcher).toBeVisible()
+          await switcher.click()
+          const popover = page.getByRole('dialog', { name: zh.nav.scope, exact: true })
+          await expect(popover.getByRole('link', { name: zh.nav.allProjects, exact: true })).toBeVisible()
+          const teams = popover.getByRole('list', { name: zh.nav.switchOrg })
+          await expect(teams.getByRole('button', { name: '港湾科技', exact: true })).toHaveAttribute('aria-current', 'true')
+          // The project pane opens beside the sidebar, not over it.
+          const [panel, side] = await Promise.all([popover.boundingBox(), sidebar.boundingBox()])
+          expect(panel!.x).toBeGreaterThanOrEqual(side!.x + side!.width - 1)
+          await page.keyboard.press('Escape')
+          await expect(popover).toHaveCount(0)
+          await expect(switcher).toBeFocused()
+        }
+        await sidebar.getByRole('button', { name: zh.nav.expandSidebar, exact: true }).click()
+      }
+    }
+  }
+})
+
+test('scope team selection loads only that team without navigating and recovers from a failed fetch', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(`${ORG}/services/svc_web/logs`)
+  await expect(page.locator('aside.app-sidebar').getByRole('button', { name: zh.nav.scope, exact: true })).toBeVisible()
+  await page.evaluate(async () => {
+    const { api } = await import(/* @vite-ignore */ '/src/lib/api.ts' as string)
+    const { projects } = await import(/* @vite-ignore */ '/src/mock/fixtures.ts' as string)
+    projects.push({ ...projects[0], id: 'prj_side_scope', org_id: 'org_side', name: 'Side scope project' })
+    const original = api.projects
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const state = { release, fail: true, calls: [] as string[] }
+    Object.assign(window, { scopeProbe: state })
+    api.projects = async (org: string) => {
+      state.calls.push(org)
+      if (org === 'org_side') {
+        await held
+        if (state.fail) throw new Error('Scope projects unavailable')
+      }
+      return original(org)
+    }
+  })
+  const trigger = page.locator('aside.app-sidebar').getByRole('button', { name: zh.nav.scope, exact: true })
+  await trigger.click()
+  const popover = page.getByRole('dialog', { name: zh.nav.scope, exact: true })
+  const team = popover.getByRole('list', { name: zh.nav.switchOrg }).getByRole('button', { name: 'Side Projects', exact: true })
+  await team.click()
+  await expect(page).toHaveURL(new RegExp(`${ORG}/services/svc_web/logs$`))
+  await expect(team).toHaveAttribute('aria-current', 'true')
+  await expect(popover.getByText(zh.common.loading, { exact: true })).toBeVisible()
+  await expect(popover.getByRole('link', { name: '在线商城', exact: true })).toHaveCount(0)
+  await expect(popover.getByRole('link', { name: 'web', exact: true })).toHaveCount(0)
+  await expect(popover.getByRole('link', { name: zh.nav.allProjects, exact: true })).toHaveAttribute('href', '/o/org_side')
+  await page.evaluate(() => (window as any).scopeProbe.release())
+  await expect(popover.getByRole('button', { name: zh.common.retry, exact: true })).toBeVisible({ timeout: 15000 })
+  await page.evaluate(() => { (window as any).scopeProbe.fail = false })
+  await popover.getByRole('button', { name: zh.common.retry, exact: true }).click()
+  const project = popover.getByRole('link', { name: 'Side scope project', exact: true })
+  await expect(project).toHaveAttribute('href', '/o/org_side/projects/prj_side_scope')
+  await expect(project).not.toHaveAttribute('aria-current', 'page')
+  expect(await page.evaluate(() => (window as any).scopeProbe.calls)).toContain('org_side')
+  await project.click()
+  await expect(page).toHaveURL(/\/o\/org_side\/projects\/prj_side_scope$/)
+  await expect(trigger).toContainText('Side scope project')
+  await trigger.click()
+  await expect(popover.getByRole('link', { name: 'Side scope project', exact: true })).toHaveAttribute('aria-current', 'page')
 })
 
 test.describe('cold route chunks keep the sidebar visible', () => {
@@ -141,17 +234,31 @@ test.describe('phone: the way back from a service', () => {
   })
 })
 
-test('between sm and md the header keeps the service switcher, and the back link stays', async ({ page }) => {
-  await page.setViewportSize({ width: 700, height: 900 })
-  await page.goto(`${ORG}/services/svc_web`)
-  const header = page.getByRole('banner')
-  await expect(header.getByRole('button', { name: `${zh.nav.switchService}: web` })).toBeVisible()
-  await expect(header.getByRole('button', { name: `${zh.nav.switchProject}: 在线商城` })).toBeHidden()
-  await expect(page.getByRole('link', { name: zh.nav.backTo('在线商城') })).toBeVisible()
-  // From md up the project crumb is back and the extra link goes away.
-  await page.setViewportSize({ width: 1024, height: 900 })
-  await expect(header.getByRole('button', { name: `${zh.nav.switchProject}: 在线商城` })).toBeVisible()
-  await expect(page.getByRole('link', { name: zh.nav.backTo('在线商城') })).toBeHidden()
+test('one sidebar selector switches services and projects without header breadcrumbs', async ({ page }) => {
+  for (const width of [700, 1024, 1440]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(`${ORG}/services/svc_web`)
+    const sidebar = page.locator('aside.app-sidebar')
+    const switcher = sidebar.getByRole('button', { name: zh.nav.scope, exact: true })
+    await expect(switcher).toHaveCount(1)
+    await expect(switcher).toContainText('港湾科技')
+    await expect(switcher).toContainText('在线商城')
+    await expect(page.getByRole('banner').getByRole('button', { name: zh.nav.scope, exact: true })).toHaveCount(0)
+    await switcher.click()
+    const popover = page.getByRole('dialog', { name: zh.nav.scope, exact: true })
+    // Like Vercel's switcher it scopes team and project only; services stay in the page nav.
+    await expect(popover.getByRole('link', { name: 'web', exact: true })).toHaveCount(0)
+    await expect(popover.getByRole('link', { name: '在线商城', exact: true })).toHaveAttribute('aria-current', 'page')
+    await popover.getByRole('link', { name: '在线商城', exact: true }).click()
+    await expect(page).toHaveURL(/\/projects\/prj_shop$/)
+    await switcher.click()
+    await expect(popover.getByRole('link', { name: 'api', exact: true })).toHaveCount(0)
+    await popover.getByRole('link', { name: '技术博客', exact: true }).click()
+    await expect(page).toHaveURL(/\/projects\/prj_blog$/)
+    await switcher.click()
+    await popover.getByRole('link', { name: zh.nav.allProjects, exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(`${ORG}$`))
+  }
 })
 
 test.describe('phone: forms stay inside the screen', () => {
@@ -159,23 +266,23 @@ test.describe('phone: forms stay inside the screen', () => {
 
   // English labels are the longer ones: the scope select and the build switch overflowed there.
   for (const [lang, m] of [['zh', zh], ['en', en]] as const)
-  test(`a draft variable row fits its card (${lang})`, async ({ page }) => {
+  test(`a draft variable row fits its editing region (${lang})`, async ({ page }) => {
     await page.addInitScript((l) => localStorage.setItem('berth_lang', l), lang)
     await page.goto(`${ORG}/services/svc_web/variables`)
     await page.getByRole('button', { name: m.variables.add }).first().click()
     const key = page.getByPlaceholder('DATABASE_URL')
     await expect(key).toBeVisible()
     await key.fill('A_VERY_LONG_VARIABLE_NAME_THAT_WOULD_PUSH_THE_ROW_WIDER_THAN_THE_CARD')
-    const row = key.locator('xpath=ancestor::div[contains(@class,"grid")][1]')
-    const card = await row.evaluate((el) => {
-      let c = el.parentElement
-      while (c && !c.className.includes('rounded-lg')) c = c.parentElement
-      const r = el.getBoundingClientRect()
-      const cr = c!.getBoundingClientRect()
-      return { right: r.right, cardRight: cr.right, left: r.left, cardLeft: cr.left }
-    })
-    expect(card.right).toBeLessThanOrEqual(card.cardRight + 0.5)
-    expect(card.left).toBeGreaterThanOrEqual(card.cardLeft - 0.5)
+    const main = page.getByRole('main')
+    const row = main.locator('div').filter({ has: key }).filter({ has: page.getByRole('button', { name: m.common.remove, exact: true }) }).last()
+    // The editing region contains the draft and its Save action, regardless of surface styling.
+    const region = main.locator('div').filter({ has: key }).filter({ has: page.getByRole('button', { name: m.common.save, exact: true }) }).last()
+    const rowBounds = await row.boundingBox()
+    const regionBounds = await region.boundingBox()
+    expect(rowBounds).not.toBeNull()
+    expect(regionBounds).not.toBeNull()
+    expect(rowBounds!.x + rowBounds!.width).toBeLessThanOrEqual(regionBounds!.x + regionBounds!.width + 0.5)
+    expect(rowBounds!.x).toBeGreaterThanOrEqual(regionBounds!.x - 0.5)
     await expect(page.getByRole('main').getByRole('combobox', { name: m.variables.scope }).first()).toBeInViewport({ ratio: 1 })
     await expect(page.getByRole('main').getByRole('button', { name: m.common.remove }).first()).toBeInViewport({ ratio: 1 })
     await expectNoHorizontalOverflow(page)
@@ -370,7 +477,7 @@ test.describe('project tabs follow the URL', () => {
     // prj_shop: KV, queues and alarms.
     await page.goto(`${ORG}/projects/prj_shop`)
     await expect(tabs(page).getByRole('link', { name: zh.nav.kv })).toBeVisible()
-    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, '云函数', zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.settings])
+    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.settings])
 
     // Turning on alarms alone adds Queues (which hosts them).
     await page.goto(`${ORG}/projects/prj_internal/settings/capabilities`)
@@ -382,7 +489,7 @@ test.describe('project tabs follow the URL', () => {
     await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
     await page.getByRole('switch', { name: zh.caps.names.cron }).click()
     await expect(tabs(page).getByRole('link', { name: zh.nav.cron })).toBeVisible()
-    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, '云函数', zh.nav.cron, zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.settings])
+    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.cron, zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.settings])
 
     // Off again: the tab goes, the route stays and explains how to turn it on.
     await page.getByRole('switch', { name: zh.caps.names.cron }).click()
@@ -462,9 +569,11 @@ test.describe('KV page', () => {
     const keys = page.getByTestId('kv-keys')
     await expect(keys.getByText('cache:product:1001')).toBeVisible()
     // 78 keys, 50 a page.
-    await expect(keys.getByText(zh.kv.count(50, true))).toBeVisible()
-    await keys.getByRole('button', { name: zh.kv.loadMore }).click()
-    await expect(keys.getByText(zh.kv.count(78, false))).toBeVisible()
+    await expect(keys.getByRole('row')).toHaveCount(51)
+    await keys.getByRole('button', { name: zh.common.pagination.next }).click()
+    await expect(keys.getByText(zh.common.pagination.page(2), { exact: true })).toBeVisible()
+    await expect(keys.getByRole('row')).toHaveCount(29)
+    await expect(keys.getByText('cache:product:1001')).toHaveCount(0)
 
     await page.getByRole('textbox', { name: zh.kv.search }).fill('rate:')
     await expect(keys.getByRole('row')).toHaveCount(2) // header + one key
@@ -523,7 +632,7 @@ test.describe('KV page', () => {
 
   test('each environment has its own keys, and the snippets switch', async ({ page }) => {
     await page.goto(`${ORG}/projects/prj_shop/kv`)
-    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
+    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
     await expect(page).toHaveURL(/env=env_shop_pr42/)
     await expect(page.getByTestId('kv-keys').getByText('session:pr42a')).toBeVisible()
     await expect(page.getByTestId('kv-keys').getByText('cache:product:1001')).toHaveCount(0)
@@ -608,9 +717,9 @@ test.describe('deployments tab', () => {
     await expect(rows).toHaveCount(27)
     await expect(page.getByRole('button', { name: '加载更多' })).toHaveCount(0)
 
-    await page.getByLabel('按状态筛选').selectOption('failed')
+    await selectOption(page.getByRole('combobox', { name: '按状态筛选', exact: true }), 'failed')
     await expect(rows).toHaveCount(14)
-    await page.getByLabel('按环境筛选').selectOption({ label: 'PR #42' })
+    await selectOption(page.getByRole('combobox', { name: '按环境筛选', exact: true }), { label: 'PR #42' })
     await expect(page.getByText('没有符合条件的部署')).toBeVisible()
     await page.getByRole('button', { name: '清除筛选' }).click()
     // The unfiltered list comes back from the cache, both pages.

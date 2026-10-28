@@ -1,3 +1,4 @@
+import { expectSelectValue, selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 import { zh } from '../src/i18n/zh'
 
@@ -48,18 +49,18 @@ test.describe('queues', () => {
     await expect(row(page, 'webhooks-out')).toContainText('248')
     await expect(list(page).getByText(Q.count(3))).toBeVisible()
     // Usage snippets follow the first queue.
-    await page.getByRole('tab', { name: zh.capabilityViews.usage, exact: true }).click()
+    await page.getByRole('tab', { name: zh.capabilityViews.documentation, exact: true }).click()
     await expect(page.getByTestId('queue-usage').getByTestId('queue-snippet')).toContainText("queue('emails')")
     await expect(page.getByTestId('queue-usage').getByTestId('queue-semantics')).toContainText('2xx')
     await page.getByRole('tab', { name: Q.views.queues, exact: true }).click()
 
     // PR #42: same names, other numbers.
-    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
+    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
     await expect(page).toHaveURL(/env=env_shop_pr42/)
     await expect(row(page, 'webhooks-out')).toContainText('7')
     await expect(row(page, 'webhooks-out')).not.toContainText('248')
     // PR #38 has never had queues of its own: production's definitions, no messages.
-    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr38')
+    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr38')
     await expect(row(page, 'emails')).toBeVisible()
     await expect(row(page, 'emails').getByText('12', { exact: true })).toHaveCount(0)
   })
@@ -73,9 +74,11 @@ test.describe('queues', () => {
     await expect(dialog.getByLabel(Q.form.timeout)).toHaveValue('30')
     await expect(dialog.getByLabel(Q.form.maxBatchSize)).toHaveValue('10')
     await expect(dialog.getByLabel(Q.form.maxBatchTimeout)).toHaveValue('5')
-    await expect(dialog.getByLabel(Q.form.retention)).toHaveValue('604800')
+    await expectSelectValue(dialog.getByLabel(Q.form.retention), '604800')
     // Databases cannot consume.
-    await expect(dialog.getByLabel(Q.form.consumer).locator('option')).toHaveText([Q.form.consumerPick, 'web', 'api', 'worker'])
+    await dialog.getByLabel(Q.form.consumer).click()
+    await expect(page.getByRole('listbox').getByRole('option')).toHaveText([Q.form.consumerPick, 'web', 'api', 'worker'])
+    await page.keyboard.press('Escape')
 
     await dialog.getByLabel(Q.form.name).fill('Bad Name')
     await dialog.getByRole('button', { name: zh.common.create }).click()
@@ -83,7 +86,7 @@ test.describe('queues', () => {
     await dialog.getByLabel(Q.form.name).fill('emails')
     await dialog.getByRole('button', { name: zh.common.create }).click()
     await expect(dialog.getByText(Q.form.errors.consumerRequired)).toBeVisible()
-    await dialog.getByLabel(Q.form.consumer).selectOption({ label: 'worker' })
+    await selectOption(dialog.getByLabel(Q.form.consumer), { label: 'worker' })
     await dialog.getByLabel(Q.form.path).fill('jobs')
     await dialog.getByRole('button', { name: zh.common.create }).click()
     await expect(dialog.getByText(Q.form.errors.pathFormat)).toBeVisible()
@@ -97,7 +100,7 @@ test.describe('queues', () => {
     await expect(dialog.getByText(Q.form.errors.nameTaken)).toBeVisible()
 
     await dialog.getByLabel(Q.form.name).fill('invoices')
-    await dialog.getByLabel(Q.form.retention).selectOption({ label: zh.common.days(3) })
+    await selectOption(dialog.getByLabel(Q.form.retention), { label: zh.common.days(3) })
     await dialog.getByRole('button', { name: zh.common.create }).click()
     await expect(dialog).toHaveCount(0)
     expect((await lastRequest(page, 'POST', /\/queues$/)).body).toEqual({
@@ -181,7 +184,7 @@ test.describe('queues', () => {
     await expect(page.getByTestId('queue-snippet')).toContainText('github.com/evumi/berth/sdk/go/berth')
 
     // The same queue in PR #42 stays open.
-    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
+    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
     await expect(page).toHaveURL(/env=env_shop_pr42.*queue=emails|queue=emails.*env=env_shop_pr42/)
     await expect(page.getByTestId('queue-stats')).toContainText('1')
     // A queue that does not exist says so.
@@ -191,7 +194,7 @@ test.describe('queues', () => {
 
   test('dead letters: read a body, replay one, purge the rest', async ({ page }) => {
     await page.goto(`${PAGE}?queue=emails`)
-    await page.getByRole('tab', { name: new RegExp(Q.detail.tabs.dlq) }).click()
+    await page.getByRole('radio', { name: new RegExp(Q.detail.tabs.dlq) }).click()
     const dlq = page.getByTestId('queue-dlq')
     await expect(dlq.getByRole('row')).toHaveCount(4) // header + 3
     await dlq.getByRole('button', { name: /^查看 / }).first().click()
@@ -212,7 +215,7 @@ test.describe('queues', () => {
     await page.getByRole('dialog', { name: Q.dlq.purgeTitle('all') }).getByRole('button', { name: Q.dlq.purge }).click()
     expect((await lastRequest(page, 'POST', /\/dlq\/purge$/)).body).toEqual({ all: true })
     await expect(dlq.getByText(Q.dlq.empty)).toBeVisible()
-    await expect(page.getByRole('tab', { name: new RegExp(Q.detail.tabs.dlq) })).toContainText('0')
+    await expect(page.getByRole('radio', { name: new RegExp(Q.detail.tabs.dlq) })).toContainText('0')
   })
 
   test('send a test message', async ({ page }) => {
@@ -267,7 +270,7 @@ test.describe('alarms', () => {
     // Change the target.
     await target.getByRole('button', { name: Q.alarms.editTarget }).click()
     const dialog = page.getByRole('dialog', { name: Q.alarms.targetDialog })
-    await dialog.getByLabel(Q.form.consumer).selectOption({ label: 'api' })
+    await selectOption(dialog.getByLabel(Q.form.consumer), { label: 'api' })
     await dialog.getByLabel(Q.form.path).fill('/internal/alarms')
     await dialog.getByRole('button', { name: zh.common.save }).click()
     await expect(dialog).toHaveCount(0)
@@ -275,7 +278,7 @@ test.describe('alarms', () => {
     await expect(target).toContainText('/internal/alarms')
 
     // Failed alarms: read the data, fire them again.
-    await page.getByRole('tab', { name: new RegExp(Q.alarms.tabs.failed) }).click()
+    await page.getByRole('radio', { name: new RegExp(Q.alarms.tabs.failed) }).click()
     const dead = page.getByTestId('alarm-dead')
     await expect(dead.getByText('order:5400:expire')).toBeVisible()
     await dead.getByRole('button', { name: `查看 order:5400:expire` }).click()
@@ -286,9 +289,9 @@ test.describe('alarms', () => {
     expect((await lastRequest(page, 'POST', /\/alarms\/dead\/replay$/)).body).toEqual({ all: true })
     await expect(dead.getByText(Q.alarms.failedEmpty)).toBeVisible()
 
-    await page.getByRole('tab', { name: new RegExp(Q.alarms.tabs.deliveries) }).click()
+    await page.getByRole('radio', { name: new RegExp(Q.alarms.tabs.deliveries) }).click()
     await expect(page.getByTestId('alarm-deliveries').getByText(Q.deliveries.results.ok).first()).toBeVisible()
-    await page.getByRole('tab', { name: zh.capabilityViews.usage, exact: true }).click()
+    await page.getByRole('tab', { name: zh.capabilityViews.documentation, exact: true }).click()
     await expect(page.getByTestId('alarm-usage').getByTestId('queue-snippet')).toContainText("alarm('order:5521').setAlarm")
   })
 
@@ -341,7 +344,7 @@ test.describe('read-only and not ready', () => {
     await expect(page.getByTestId('queue-stats')).toContainText('12')
     await expect(page.getByRole('button', { name: Q.send.action })).toHaveCount(0)
     await expect(page.getByRole('button', { name: Q.edit })).toHaveCount(0)
-    await page.getByRole('tab', { name: new RegExp(Q.detail.tabs.dlq) }).click()
+    await page.getByRole('radio', { name: new RegExp(Q.detail.tabs.dlq) }).click()
     const dlq = page.getByTestId('queue-dlq')
     await expect(dlq.getByRole('row')).toHaveCount(4)
     await expect(dlq.getByRole('checkbox')).toHaveCount(0)
@@ -362,7 +365,7 @@ test.describe('read-only and not ready', () => {
     await expect(row(page, 'emails').getByText('—').first()).toBeVisible()
     await row(page, 'emails').click()
     await expect(page.getByTestId('queue-deliveries').getByText(Q.unavailable)).toBeVisible()
-    await page.getByRole('tab', { name: new RegExp(Q.detail.tabs.dlq) }).click()
+    await page.getByRole('radio', { name: new RegExp(Q.detail.tabs.dlq) }).click()
     await expect(page.getByTestId('queue-dlq').getByText(Q.unavailable)).toBeVisible()
     await page.goto(`${PAGE}?view=alarms`)
     await expect(page.getByTestId('alarm-target')).toContainText('/alarms')
@@ -380,7 +383,7 @@ test.describe('phone', () => {
     await row(page, 'emails').click()
     await expect(page.getByTestId('queue-deliveries').getByText(Q.deliveries.results.ok).first()).toBeVisible()
     await expectNoHorizontalOverflow(page)
-    await page.getByRole('tab', { name: new RegExp(Q.detail.tabs.dlq) }).click()
+    await page.getByRole('radio', { name: new RegExp(Q.detail.tabs.dlq) }).click()
     await expect(page.getByTestId('queue-dlq').getByRole('row')).toHaveCount(4)
     await expectNoHorizontalOverflow(page)
     await page.goto(`${PAGE}?view=alarms`)

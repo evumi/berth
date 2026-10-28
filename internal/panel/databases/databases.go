@@ -503,42 +503,47 @@ func (m *Manager) ensureCredentials(ctx context.Context, os store.OrgStore, db *
 // Link links serviceID to the database and sets the URL variable in every active environment.
 func (m *Manager) Link(ctx context.Context, orgID, databaseID, serviceID, by string) error {
 	return m.Store.Tx(ctx, func(st store.Store) error {
-		os := st.Org(orgID)
-		db, err := os.Service(ctx, databaseID)
-		if err != nil {
-			return err
-		}
-		if !IsDatabase(db) {
-			return ErrNotDatabase
-		}
-		t, err := os.Service(ctx, serviceID)
-		if err != nil {
-			return err
-		}
-		if t.ProjectID != db.ProjectID {
-			return fmt.Errorf("service %s: %w", serviceID, core.ErrNotFound)
-		}
-		if IsDatabase(t) {
-			return fmt.Errorf("%s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
-		}
-		if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now()}); err != nil {
-			return err
-		}
-		envs, err := activeEnvs(ctx, os, db.ProjectID)
-		if err != nil {
-			return err
-		}
-		for _, e := range envs {
-			c, err := m.ensureCredentials(ctx, os, db, &e)
-			if err != nil {
-				return err
-			}
-			if err := m.setVars(ctx, os, &e, t.ID, LinkVariables(db.Source.DatabaseKind, db.Slug, c), by); err != nil {
-				return err
-			}
-		}
-		return nil
+		return m.LinkIn(ctx, st, orgID, databaseID, serviceID, by)
 	})
+}
+
+// LinkIn is Link on st, which may already be a transaction the caller commits with its own writes.
+func (m *Manager) LinkIn(ctx context.Context, st store.Store, orgID, databaseID, serviceID, by string) error {
+	os := st.Org(orgID)
+	db, err := os.Service(ctx, databaseID)
+	if err != nil {
+		return err
+	}
+	if !IsDatabase(db) {
+		return ErrNotDatabase
+	}
+	t, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return err
+	}
+	if t.ProjectID != db.ProjectID {
+		return fmt.Errorf("service %s: %w", serviceID, core.ErrNotFound)
+	}
+	if IsDatabase(t) {
+		return fmt.Errorf("%s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
+	}
+	if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now()}); err != nil {
+		return err
+	}
+	envs, err := activeEnvs(ctx, os, db.ProjectID)
+	if err != nil {
+		return err
+	}
+	for _, e := range envs {
+		c, err := m.ensureCredentials(ctx, os, db, &e)
+		if err != nil {
+			return err
+		}
+		if err := m.setVars(ctx, os, &e, t.ID, LinkVariables(db.Source.DatabaseKind, db.Slug, c), by); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Unlink removes the link. The URL variable is left in place (the user may rely on it) and
@@ -551,6 +556,9 @@ func (m *Manager) Unlink(ctx context.Context, orgID, databaseID, serviceID strin
 	}
 	if !IsDatabase(db) {
 		return ErrNotDatabase
+	}
+	if db.OwnerServiceID == serviceID {
+		return core.ErrConflict
 	}
 	return os.DeleteServiceLink(ctx, databaseID, serviceID)
 }

@@ -635,3 +635,28 @@ func TestConcurrentWrites(t *testing.T) {
 		t.Fatalf("lost writes: %d", len(l))
 	}
 }
+
+func TestServiceOwnershipScopedAndImmutable(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	a := buildGraph(t, db, "owner-a", 42)
+	b := buildGraph(t, db, "owner-b", 43)
+	os := db.Org(a.org.ID)
+	child := &core.Service{ProjectID: a.project.ID, Slug: "owned-d2", Name: "D2", OwnerServiceID: b.service.ID, Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "libsql"}}
+	child.Defaults()
+	isErr(t, os.CreateService(ctx, child), core.ErrNotFound)
+	child.OwnerServiceID = a.service.ID
+	must(t, os.CreateService(ctx, child))
+	got, err := os.Service(ctx, child.ID)
+	must(t, err)
+	if got.OwnerServiceID != a.service.ID {
+		t.Fatal("owner not persisted")
+	}
+	got.OwnerServiceID = b.service.ID
+	must(t, os.UpdateService(ctx, got))
+	got, err = os.Service(ctx, child.ID)
+	must(t, err)
+	if got.OwnerServiceID != a.service.ID {
+		t.Fatal("owner changed")
+	}
+}

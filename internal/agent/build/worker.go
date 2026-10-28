@@ -27,8 +27,8 @@ func validateBuildSource(req *agentpb.Build, allowLocal bool) (bool, error) {
 		if inline || req.GetDockerfilePath() != "" {
 			return false, errors.New("worker: a Git Worker cannot carry editor files or a Dockerfile path")
 		}
-		if d := req.GetWorkerDatabase(); d != "sqlite" && d != "libsql" {
-			return false, errors.New("worker: database must be sqlite or libsql")
+		if d := req.GetWorkerDatabase(); d != "none" && d != "sqlite" && d != "libsql" {
+			return false, errors.New("worker: database must be none, sqlite or libsql")
 		}
 		_, err := gitsrc.ValidateURL(req.GetRepoUrl(), allowLocal)
 		return false, err

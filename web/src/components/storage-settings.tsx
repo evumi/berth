@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { ExternalLink, Plus, RefreshCw, Trash2, Unplug } from 'lucide-react'
+import { ExternalLink, Globe, LockKeyhole, Plus, RefreshCw, Trash2, Unplug } from 'lucide-react'
 import { q } from '@/lib/queries'
 import { httpUrl, parseCors, storageApi, storageKey, type StoragePermission, type StorageReplicaInput } from '@/lib/storage'
 import { STORAGE_SNIPPETS, type StorageSnippet } from '@/lib/storage-snippets'
@@ -18,7 +18,6 @@ import { Card, CardBody, CardHeader } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, Skeleton, toast } from './ui/feedback'
 import { Field, Input, NativeSelect } from './ui/input'
-import { Switch } from './ui/menu'
 
 export function StorageConnections({ ctx, bucket, view, canWrite }: StorageBucketProps) {
   const t = useT()
@@ -39,7 +38,7 @@ export function StorageConnections({ ctx, bucket, view, canWrite }: StorageBucke
         <div className="min-w-0"><dt className="font-desc text-xs text-description">{t.storage.region}</dt><dd className="min-h-8 break-all py-2 font-mono text-sm leading-4 text-title">{view.region}</dd></div>
         <div className="min-w-0"><dt className="font-desc text-xs text-description">{t.storage.bucket}</dt><dd className="min-h-8 break-all py-2 font-mono text-sm leading-4 text-title">{bucket.name}</dd></div>
       </dl>
-      {bindings.length ? <ul className="divide-y divide-border-light rounded-lg border border-border-light">{bindings.map((b) => <li key={b.id} className="flex flex-wrap items-center gap-3 p-3"><span className="min-w-0 flex-1 truncate font-medium text-title">{apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}</span><Badge tone="outline">{t.storage[b.permission]}</Badge>{canWrite && <Button size="icon-sm" variant="ghost" aria-label={`${t.storage.unbind} ${apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}`} onClick={() => setRemoving(b.id)}><Unplug /></Button>}</li>)}</ul> : <p className="font-desc text-sm text-description">{t.storage.noBindings}</p>}
+      {bindings.length ? <ul className="divide-y divide-border-light rounded-lg border border-border-light">{bindings.map((b) => <li key={b.id} className="flex flex-wrap items-center gap-3 p-3"><span className="min-w-0 flex-1 truncate font-medium text-title">{apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}</span><Badge tone="outline">{t.storage[b.permission]}</Badge>{canWrite && (b.locked ? <span title={t.storage.unbindLocked}><Button size="icon-sm" variant="ghost" disabled aria-label={t.storage.unbindLocked}><Unplug /></Button></span> : <Button size="icon-sm" variant="ghost" aria-label={`${t.storage.unbind} ${apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}`} onClick={() => setRemoving(b.id)}><Unplug /></Button>)}</li>)}</ul> : <p className="font-desc text-sm text-description">{t.storage.noBindings}</p>}
       {services.isError && <ErrorState error={services.error} onRetry={() => services.refetch()} />}
       {canWrite && <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); if (service) bind.mutate() }}>
         <div className="grid gap-3 sm:grid-cols-2"><Field label={t.storage.service} htmlFor="storage-app"><NativeSelect id="storage-app" required value={service} onChange={(e) => setService(e.target.value)}><option value="">{t.storage.choose}</option>{apps.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</NativeSelect></Field><Field label={t.storage.permission} htmlFor="storage-permission"><NativeSelect id="storage-permission" value={permission} onChange={(e) => setPermission(e.target.value as StoragePermission)}><option value="read">{t.storage.read}</option><option value="write">{t.storage.write}</option></NativeSelect></Field></div>
@@ -80,7 +79,19 @@ export function StorageSettings({ ctx, bucket, canWrite }: StorageBucketProps) {
   const domain = useMutation({ mutationFn: () => storageApi.addDomain(ctx, bucket.id, hostname.trim()), onSuccess: () => { setHostname(''); refresh(); toast(t.storage.saved) } })
   const remove = useMutation({ mutationFn: () => storageApi.removeDomain(ctx, removeID), onSuccess: () => { setRemoveID(''); refresh() }, onError: (e) => toastError(t, e) })
   return <div className="flex min-w-0 flex-col gap-4" data-testid="storage-settings">
-    <Card><CardHeader title={t.storage.public} /><CardBody><div className="flex items-start gap-4"><p id="public-hint" className="flex-1 font-desc text-sm text-description">{t.storage.publicHint}</p><Switch aria-label={t.storage.public} aria-describedby="public-hint" checked={bucket.public} disabled={!canWrite || access.isPending} onCheckedChange={(v) => v ? setPublishing(true) : access.mutate(false)} /></div></CardBody></Card>
+    <Card><CardHeader title={t.storage.access} /><CardBody>
+      <fieldset aria-label={t.storage.access} disabled={!canWrite || access.isPending} className="grid gap-2 sm:grid-cols-2">
+        {([[false, t.storage.private, t.storage.privateHint, LockKeyhole], [true, t.storage.public, t.storage.publicHint, Globe]] as const).map(([value, label, hint, Icon]) =>
+          <label key={label} className="flex cursor-pointer items-start gap-3 rounded-lg border border-border-light p-3 transition-colors duration-100 hover:bg-fill-weak has-[:checked]:border-border has-[:checked]:bg-fill-weak has-[:disabled]:cursor-default has-[:focus-visible]:shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--focus)]">
+            <input type="radio" name={`access-${bucket.id}`} checked={bucket.public === value} aria-labelledby={`access-${bucket.id}-${value}-label`} aria-describedby={`access-${bucket.id}-${value}`}
+              onChange={() => value ? setPublishing(true) : access.mutate(false)} className="mt-0.5 size-4 shrink-0 accent-title focus-visible:shadow-none" />
+            <span className="flex min-w-0 flex-col gap-0.5">
+              <span id={`access-${bucket.id}-${value}-label`} className="flex items-center gap-1.5 text-base font-medium text-title"><Icon aria-hidden className="size-3.5 text-description" />{label}</span>
+              <span id={`access-${bucket.id}-${value}`} className="font-desc text-sm text-description">{hint}</span>
+            </span>
+          </label>)}
+      </fieldset>
+    </CardBody></Card>
     <Card><CardHeader title={t.storage.cors} description={t.storage.corsHint} /><CardBody className="flex min-w-0 flex-col gap-3">
       <CodeEditor value={cors} onChange={setCors} language="json" aria-label={t.storage.cors} readOnly={!canWrite} />
       {!corsRules && <p role="alert" className="font-desc text-sm text-danger-fg">{t.storage.corsInvalid}</p>}

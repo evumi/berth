@@ -136,7 +136,7 @@ func (m *Manager) hostname(ctx context.Context, os store.OrgStore, p *core.Proje
 	return trim("s3-"+o.Slug) + "." + m.PublicIP + ".sslip.io"
 }
 func (m *Manager) view(ctx context.Context, os store.OrgStore, p *core.Project, e *core.Environment, d *document) (*View, error) {
-	v := &View{Enabled: d.Enabled, Ownership: d.Mode, Mode: d.Mode, Status: d.Status, Error: d.Error, ServiceID: d.ServiceID, SourceEnvironmentID: d.SourceEnvironmentID, Region: Region, ForcePathStyle: true, Buckets: []Bucket{}, Bindings: []Binding{}, Replicas: []Replica{}, Candidates: []Candidate{}}
+	v := &View{OwnerServiceID: d.OwnerServiceID, Enabled: d.Enabled, Ownership: d.Mode, Mode: d.Mode, Status: d.Status, Error: d.Error, ServiceID: d.ServiceID, SourceEnvironmentID: d.SourceEnvironmentID, Region: Region, ForcePathStyle: true, Buckets: []Bucket{}, Bindings: []Binding{}, Replicas: []Replica{}, Candidates: []Candidate{}}
 	v.DefaultDomain = d.DefaultDomain
 	if v.DefaultDomain == "" {
 		if source, err := os.Environment(ctx, d.SourceEnvironmentID); err == nil {
@@ -219,11 +219,17 @@ func (m *Manager) Enable(ctx context.Context, org, project, env string, in Enabl
 	if err != nil {
 		return nil, err
 	}
+	if err := validateOwner(ctx, os, project, in.OwnerServiceID); err != nil {
+		return nil, err
+	}
 	d, err := load(ctx, os, p.ID)
 	if err != nil {
 		return nil, err
 	}
 	if d.ServiceID != "" {
+		if err := validateOwner(ctx, os, project, d.OwnerServiceID); err != nil {
+			return nil, err
+		}
 		if in.Mode != "" && in.Mode != d.Mode {
 			return nil, invalid("mode", "Re-enable this project's existing storage using its original ownership mode.")
 		}
@@ -340,7 +346,7 @@ func (m *Manager) Enable(ctx context.Context, org, project, env string, in Enabl
 		if err != nil {
 			return nil, err
 		}
-		d = &document{Version: 1, Enabled: true, Mode: in.Mode, SourceEnvironmentID: prod.ID, Status: "provisioning"}
+		d = &document{OwnerServiceID: in.OwnerServiceID, Version: 1, Enabled: true, Mode: in.Mode, SourceEnvironmentID: prod.ID, Status: "provisioning"}
 		d.Admin, err = m.seal(ctx, org, project+"/admin", credential{"berth-" + ids.Random(20), ids.Random(48)})
 		if err != nil {
 			return nil, err
@@ -445,6 +451,9 @@ func (m *Manager) Disable(ctx context.Context, org, project, env string) (*View,
 	d, err := load(ctx, os, p.ID)
 	if err != nil {
 		return nil, err
+	}
+	if d.OwnerServiceID != "" {
+		return nil, core.ErrConflict
 	}
 	if d.ServiceID == "" {
 		return m.view(ctx, os, p, e, d)

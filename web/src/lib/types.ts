@@ -193,6 +193,7 @@ export interface Volume {
 }
 
 export interface Service {
+  owner_service_id?: string
   id: string
   org_id: string
   project_id: string
@@ -513,6 +514,8 @@ export interface ImportResult {
   planned?: PlannedService[]
   database?: Service
   warnings: ImportWarning[]
+  /** Git templates: the D2 database was created and bound to the worker. */
+  d2?: boolean
 }
 
 export type DatabaseKind = 'postgres' | 'mysql' | 'redis' | 'mongodb' | 'libsql'
@@ -1005,7 +1008,7 @@ export interface PanelDnsCheck {
 
 // ---------- Project capabilities (cron, KV, queues, alarms) ----------
 
-export type CapabilityName = 'cron' | 'kv' | 'queues' | 'alarms' | 'storage'
+export type CapabilityName = 'cron' | 'kv' | 'queues' | 'alarms' | 'storage' | 'd2'
 /** Capabilities that live in the project's one Valkey instance. */
 export const VALKEY_CAPABILITIES: readonly CapabilityName[] = ['kv', 'queues', 'alarms']
 
@@ -1021,7 +1024,18 @@ export interface ProjectValkey {
   updated_at?: string
 }
 
-export type ProjectCapabilities = Record<Exclude<CapabilityName, 'storage'>, { enabled: boolean }> & { storage?: { enabled: boolean }; valkey: ProjectValkey }
+export type ProjectCapabilities = Record<Exclude<CapabilityName, 'storage' | 'd2'>, { enabled: boolean }> & { storage?: { enabled: boolean }; d2?: { enabled: boolean }; valkey: ProjectValkey }
+
+export type D2Status = 'ready' | 'provisioning' | 'failed' | 'disabled' | 'deleting'
+
+export interface D2View {
+  enabled: boolean
+  status: D2Status
+  environment: string
+  bindings: { service_id: string; service_name: string; locked?: boolean }[]
+  env_keys: string[]
+  owner_service_id?: string
+}
 
 export type KvEncoding = 'utf8' | 'base64'
 

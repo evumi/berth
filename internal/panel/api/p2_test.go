@@ -11,6 +11,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/backups"
+	"github.com/evumi/berth/internal/panel/d2"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/store"
@@ -38,6 +39,7 @@ func p2Harness(t *testing.T) (*harness, *world, *p2Agents) {
 	h := newHarness(t)
 	dbs := &databases.Manager{Store: h.db, Secrets: h.box}
 	ag := &p2Agents{}
+	h.s.d.D2 = &d2.Manager{Store: h.db, Databases: dbs}
 	h.s.d.P2 = P2Deps{
 		Databases: dbs,
 		Backups:   backups.New(backups.Config{LookupIP: publicDNS, S3: func(*store.BackupTarget, string) (backups.ObjectStore, error) { return noObjects{}, nil }}, h.db, h.box, dbs, ag, nil),
@@ -250,6 +252,12 @@ func TestEveryTemplateThroughAPI(t *testing.T) {
 		}
 		var res importResult
 		c.must(200, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/"+tpl.ID+"?dry_run=1", map[string]any{"variables": vars}, &res)
+		if tpl.Kind == "git" {
+			if res.Database != nil || res.D2 != (tpl.Database != nil) {
+				t.Fatalf("%s: d2 %v, database %+v", tpl.ID, res.D2, res.Database)
+			}
+			continue
+		}
 		if len(res.Planned) != len(tpl.Services) || (tpl.Database != nil) != (res.Database != nil) {
 			t.Fatalf("%s: %+v", tpl.ID, res)
 		}

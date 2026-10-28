@@ -43,7 +43,7 @@ func (m *Manager) PublicBucket(ctx context.Context, org, project, name string) (
 
 // ServiceDeleting revokes managed application identities before an application disappears.
 // Run retries missed cleanup, for example when the source was offline during deletion.
-func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, svc *core.Service) ([]string, error) {
+func (m *Manager) revokeServiceBindings(ctx context.Context, os store.OrgStore, svc *core.Service) ([]string, error) {
 	if svc.Platform == Platform {
 		return nil, nil
 	}

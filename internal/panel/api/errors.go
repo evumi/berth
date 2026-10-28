@@ -10,6 +10,7 @@ import (
 	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
+	"github.com/evumi/berth/internal/panel/templates"
 )
 
 // Error is an API error with a message that is safe to show. Handlers return it for
@@ -89,6 +90,8 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: pin.Message, Field: pin.Field}
 	case errors.As(err, &pst):
 		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: pst.Message}
+	case errors.Is(err, templates.ErrUnavailable):
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: "the template needs a capability this panel does not provide"}
 	case errors.Is(err, auth.ErrCSRF):
 		return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "missing or invalid CSRF token"}
 	case errors.As(err, &mbe):

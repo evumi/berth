@@ -31,6 +31,7 @@ import (
 	"github.com/evumi/berth/internal/panel/certs"
 	projconfig "github.com/evumi/berth/internal/panel/config"
 	"github.com/evumi/berth/internal/panel/cron"
+	"github.com/evumi/berth/internal/panel/d2"
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/eastwest"
@@ -490,18 +491,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	} else {
 		hooks.ServiceDeleting = cronMgr.ServiceDeleting
 	}
-	storageDeleting := hooks.ServiceDeleting
-	hooks.ServiceDeleting = func(ctx context.Context, os store.OrgStore, svc *core.Service) ([]string, error) {
-		warnings, err := storageMgr.ServiceDeleting(ctx, os, svc)
-		if err != nil {
-			return warnings, err
-		}
-		if storageDeleting != nil {
-			more, err := storageDeleting(ctx, os, svc)
-			return append(warnings, more...), err
-		}
-		return warnings, nil
-	}
+	hooks.ServiceResourcesDeleting = storageMgr.ServiceDeleting
 	// ---- end cron ----
 	// ---- end east-west ----
 	gitTok, err := staticGitToken(c.gh, log)
@@ -533,6 +523,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	orch.SetStatusHook(feedback)
 	capMgr.Teardown, capMgr.Deploys = orch, orch
 	storageMgr.Teardown, storageMgr.Deploys = orch, orch
+	// D2: the project's hidden libSQL database (internal/panel/d2).
+	d2Mgr := &d2.Manager{Store: db, Databases: data.dbs, Teardown: orch, Deploys: orch,
+		Quota: func(ctx context.Context, os store.OrgStore, svc *core.Service) error {
+			return quota.Checker{Capacity: resources.Defaults}.CheckServices(ctx, os, svc)
+		}}
+	capMgr.D2 = d2Mgr
 	cronMgr.Agents, cronMgr.Orch = orch.Agents(), orch
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
 	// ---- self-update (update.go) ----
@@ -664,6 +660,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelDomain:           pd,
 		Capabilities:          capMgr,
 		ObjectStorage:         storageMgr,
+		D2:                    d2Mgr,
 		Queues:                capMgr,
 		Cron:                  cronMgr,
 	}))

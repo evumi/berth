@@ -89,7 +89,8 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      '/api': { target: 'http://127.0.0.1:7000', changeOrigin: false, ws: true },
+      // BERTH_API_URL: macOS takes :7000 for AirPlay, so a local panel may listen elsewhere.
+      '/api': { target: process.env.BERTH_API_URL ?? 'http://127.0.0.1:7000', changeOrigin: false, ws: true },
     },
   },
   build: {

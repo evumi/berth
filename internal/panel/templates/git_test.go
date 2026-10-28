@@ -11,6 +11,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/compose"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
@@ -18,6 +19,27 @@ import (
 func gitFixture() *Template {
 	return &Template{ID: "fixture", Kind: "git", Repo: "https://example.com/fixture.git", Branch: "main", WorkerDatabase: "libsql", Database: &Database{Name: "app-db", Kind: "libsql", LinkTo: []string{"worker"}}, Variables: []Variable{{Key: "SECRET", Generate: "secret"}, {Key: "INPUT", Required: true}}}
 }
+
+// fakeD2 creates the hidden database service the real capability would, inside the caller's
+// transaction, and records which services it was asked to bind.
+type fakeD2 struct {
+	attached []string
+	err      error
+}
+
+func (f *fakeD2) Attach(ctx context.Context, st store.Store, orgID, projectID, serviceID, by string) (string, error) {
+	f.attached = append(f.attached, serviceID)
+	if f.err != nil {
+		return "", f.err
+	}
+	db := &core.Service{ID: ids.New(ids.Service), ProjectID: projectID, Name: "D2", Slug: "d2", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "libsql"}}
+	db.Defaults()
+	if err := st.Org(orgID).CreateService(ctx, db); err != nil {
+		return "", err
+	}
+	return db.ID, nil
+}
+
 func gitSetup(t *testing.T) (store.Store, string, *core.Project, *core.Environment, *Installer) {
 	t.Helper()
 	db, err := sqlite.Open(filepath.Join(t.TempDir(), "panel.db"))
@@ -39,7 +61,7 @@ func gitSetup(t *testing.T) (store.Store, string, *core.Project, *core.Environme
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := &Installer{Store: db, Importer: &compose.Importer{Secrets: plainBox{}, Validate: validate}, Databases: &databases.Manager{Store: db, Secrets: plainBox{}}}
+	in := &Installer{Store: db, Importer: &compose.Importer{Secrets: plainBox{}, Validate: validate}, Databases: &databases.Manager{Store: db, Secrets: plainBox{}}, D2: &fakeD2{}}
 	return db, org.ID, p, prod, in
 }
 func TestGitCatalogValidation(t *testing.T) {
@@ -56,6 +78,8 @@ func TestGitCatalogValidation(t *testing.T) {
 		{"unknown field", good + "reop: typo\n"},
 		{"unknown database", strings.Replace(good, "sqlite", "postgres", 1)},
 		{"wrong linked database", good + "database: {name: db, kind: postgres, link_to: [worker]}\n"},
+		{"D2 needs libsql worker", good + "database: {name: d2, kind: libsql, link_to: [worker]}\n"},
+		{"D2 reserves LIBSQL variables", strings.Replace(good, "sqlite", "libsql", 1) + "database: {name: d2, kind: libsql, link_to: [worker]}\nvariables: [{key: LIBSQL_URL}]\n"},
 		{"duplicate variables", good + "variables: [{key: TOKEN}, {key: TOKEN}]\n"},
 		{"reserved variables", good + "variables: [{key: BERTH_TOKEN}]\n"},
 	}
@@ -74,6 +98,7 @@ func TestGitCatalogValidation(t *testing.T) {
 func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 	ctx := context.Background()
 	st, org, p, prod, in := gitSetup(t)
+	d2 := in.D2.(*fakeD2)
 	var queued []string
 	in.Queue = func(ctx context.Context, os store.OrgStore, s *core.Service, e *core.Environment) (*core.Deployment, error) {
 		// Queue must observe the committed document and variables through the outer store.
@@ -91,12 +116,22 @@ func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(queued, ",") != "app-db,worker" || res.Deployment == nil || res.Preview == nil || res.Preview.Kind != core.EnvPreview {
+	if strings.Join(queued, ",") != "d2,worker" || res.Deployment == nil || res.Preview == nil || res.Preview.Kind != core.EnvPreview {
 		t.Fatalf("queue/result: %v %+v", queued, res)
+	}
+	if res.Database != nil || !res.D2 {
+		t.Fatalf("D2 result: database %+v d2 %v", res.Database, res.D2)
 	}
 	doc, err := st.Org(org).WorkerDocument(ctx, p.ID)
 	if err != nil || doc.Mode != store.WorkerModeGit || doc.ServiceID != res.Services[0].ID {
 		t.Fatalf("document: %+v %v", doc, err)
+	}
+	if len(d2.attached) != 1 || d2.attached[0] != res.Services[0].ID {
+		t.Fatalf("D2 attached to %v, want the worker once", d2.attached)
+	}
+	services, _ := st.Org(org).Services(ctx, p.ID)
+	if len(services) != 2 {
+		t.Fatalf("services %d, want the worker and the D2 service only", len(services))
 	}
 	svc := res.Services[0]
 	if svc.Source.RepoURL != "https://example.com/fixture.git" || svc.Stateful || len(svc.Volumes) != 0 {
@@ -120,11 +155,40 @@ func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 	if a["INPUT"] != "" || b["INPUT"] != "preview only" || len(a["SECRET"]) != 64 || a["SECRET"] == b["SECRET"] {
 		t.Fatalf("input or secret isolation failed")
 	}
-	if a["LIBSQL_AUTH_TOKEN"] == "" || b["LIBSQL_AUTH_TOKEN"] == "" || a["LIBSQL_AUTH_TOKEN"] == b["LIBSQL_AUTH_TOKEN"] {
-		t.Fatal("database credential isolation failed")
-	}
 	if _, err = in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("duplicate Worker: %v", err)
+	}
+	if len(d2.attached) != 1 {
+		t.Fatalf("duplicate install reached D2: %v", d2.attached)
+	}
+}
+
+func TestGitD2MissingCapability(t *testing.T) {
+	ctx := context.Background()
+	st, org, p, _, in := gitSetup(t)
+	in.D2 = nil
+	for _, dry := range []bool{true, false} {
+		if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, dry); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("dry=%v: %v", dry, err)
+		}
+	}
+	services, _ := st.Org(org).Services(ctx, p.ID)
+	if _, err := st.Org(org).WorkerDocument(ctx, p.ID); len(services) != 0 || !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("missing D2 wrote state: %d services, %v", len(services), err)
+	}
+}
+
+func TestGitWithoutDatabaseNeedsNoD2(t *testing.T) {
+	ctx := context.Background()
+	_, org, p, _, in := gitSetup(t)
+	in.D2 = nil
+	tpl := gitFixture()
+	tpl.Database = nil
+	tpl.WorkerDatabase = "sqlite"
+	tpl.Variables = nil
+	res, err := in.Install(ctx, org, p.ID, "", tpl, nil, false)
+	if err != nil || res.D2 || res.Database != nil || len(res.Services) != 1 {
+		t.Fatalf("sqlite Worker without D2: %+v %v", res, err)
 	}
 }
 
@@ -148,6 +212,9 @@ func TestGitInstallAtomicity(t *testing.T) {
 	if _, err := st.Org(org).WorkerDocument(ctx, p.ID); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("document survived rollback: %v", err)
 	}
+	if len(in.D2.(*fakeD2).attached) != 0 {
+		t.Fatal("D2 attached before variables were written")
+	}
 }
 func TestGitInstallQuotaAndDryRun(t *testing.T) {
 	for _, kind := range []string{"services", "preview", "dry"} {
@@ -158,8 +225,8 @@ func TestGitInstallQuotaAndDryRun(t *testing.T) {
 			if kind == "services" {
 				in.Quota = func(_ context.Context, _ store.OrgStore, s ...*core.Service) error {
 					called = true
-					if len(s) != 2 {
-						t.Fatal("missing database quota")
+					if len(s) != 1 {
+						t.Fatalf("quota saw %d services, want the Worker only", len(s))
 					}
 					return errors.New("quota")
 				}
@@ -169,8 +236,11 @@ func TestGitInstallQuotaAndDryRun(t *testing.T) {
 			}
 			res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, kind == "dry")
 			if kind == "dry" {
-				if err != nil || len(res.Planned) != 1 {
+				if err != nil || len(res.Planned) != 1 || !res.D2 || res.Database != nil {
 					t.Fatalf("dry run: %+v %v", res, err)
+				}
+				if len(in.D2.(*fakeD2).attached) != 0 {
+					t.Fatal("dry run attached D2")
 				}
 			} else if err == nil || !called {
 				t.Fatal("quota bypass")
@@ -197,12 +267,12 @@ func TestGitQueueFailureLeavesReviewableInstall(t *testing.T) {
 	}
 }
 
-func TestGitDatabaseFailureRollsBackWorkerAndVariables(t *testing.T) {
+func TestGitD2FailureRollsBackWorkerAndVariables(t *testing.T) {
 	ctx := context.Background()
 	st, org, p, prod, in := gitSetup(t)
-	in.Databases.Secrets = failingBox{}
+	in.D2.(*fakeD2).err = errors.New("d2 unavailable")
 	if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false); err == nil {
-		t.Fatal("expected database provisioning failure")
+		t.Fatal("expected D2 attach failure")
 	}
 	services, _ := st.Org(org).Services(ctx, p.ID)
 	envs, _ := st.Org(org).Environments(ctx, p.ID)

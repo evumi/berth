@@ -13,7 +13,7 @@ import { PageHeader } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, Panel } from '@/components/ui/card'
+import { Card } from '@/components/ui/card'
 import { DataTable, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
@@ -156,10 +156,10 @@ function MembersPage() {
       </Card>
       <div className="grid gap-2 sm:grid-cols-3 sm:gap-3">
         {ROLES.map((r) => (
-          <Panel key={r} className="px-3.5 py-3">
+          <div key={r} className="py-3">
             <div className="text-sm font-medium text-title">{t.roles[r]}</div>
             <div className="mt-0.5 font-desc text-xs text-description">{t.roleHints[r]}</div>
-          </Panel>
+          </div>
         ))}
       </div>
       <AddMemberDialog org={org} open={adding} onOpenChange={setAdding} />

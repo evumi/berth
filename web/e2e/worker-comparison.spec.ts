@@ -1,3 +1,4 @@
+import { selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 
 const WORKSPACE_URL = '/o/org_harbor/projects/prj_shop/functions'
@@ -40,7 +41,7 @@ test('published snapshots drive TS/JS/JSON and dependency diffs while drafts and
   await expect(diff).toContainText('zod')
   await expect(diff).not.toContainText('nanoid')
   await expect(dialog).toContainText('dependency lock, bundled SDK/runtime and image contents are not included')
-  await dialog.getByRole('combobox', { name: 'Diff layout', exact: true }).selectOption('stacked')
+  await selectOption(dialog.getByRole('combobox', { name: 'Diff layout', exact: true }), 'stacked')
   await expect(diff).toHaveAttribute('data-layout', 'unified')
   await dialog.getByRole('button', { name: /functions\/hello\.ts/ }).click()
   await page.screenshot({ path: 'test-results/worker-published-diff.png' })
@@ -80,7 +81,7 @@ test('missing immutable snapshots block comparison and never become a draft or e
   await expect(dialog.getByRole('alert')).toContainText('An immutable source snapshot is unavailable')
   await expect(dialog.getByTestId('worker-published-diff')).toHaveCount(0)
   await expect(dialog).not.toContainText('saved draft should not appear')
-  await dialog.getByRole('combobox', { name: 'Baseline', exact: true }).selectOption('empty')
+  await selectOption(dialog.getByRole('combobox', { name: 'Baseline', exact: true }), 'empty')
   await expect(dialog.getByTestId('worker-published-diff')).toContainText('published after')
   await expect(dialog.getByRole('alert')).toHaveCount(0)
 })
@@ -91,11 +92,13 @@ test('republishing the same revision reports no source changes and switching env
   await expect(dialog.getByTestId('worker-no-source-changes')).toBeVisible()
   await expect(dialog.getByTestId('worker-published-diff')).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
-  await page.getByRole('combobox', { name: 'Environment', exact: true }).selectOption({ label: 'production' })
+  await selectOption(page.getByRole('combobox', { name: 'Environment', exact: true }), { label: 'production' })
   const production = await openComparison(page, 'dep_worker_other_environment')
   await expect(production).toContainText('No earlier published deployment was found in this environment')
   await expect(production.getByTestId('worker-no-source-changes')).toHaveCount(0)
-  await expect(production.getByRole('combobox', { name: 'Baseline', exact: true }).locator('option')).toHaveCount(2)
+  await production.getByRole('combobox', { name: 'Baseline', exact: true }).click()
+  await expect(page.getByRole('listbox').getByRole('option')).toHaveCount(2)
+  await page.keyboard.press('Escape')
 })
 
 test('loads a predecessor across a published-history page boundary and resets it when the target changes', async ({ page }) => {
@@ -103,13 +106,11 @@ test('loads a predecessor across a published-history page boundary and resets it
   const dialog = await openComparison(page)
   await expect(dialog.getByTestId('worker-published-diff')).toBeVisible()
   const target = dialog.getByRole('combobox', { name: 'Published version', exact: true })
-  await expect(target.locator('option[value="dep_worker_older_97"]')).toHaveCount(1)
-  await target.selectOption('dep_worker_older_97')
-  await expect(target.locator('option[value="dep_worker_older_100"]')).toHaveCount(1)
+  await selectOption(target, 'dep_worker_older_97')
   await expect(dialog.getByTestId('worker-no-source-changes')).toBeVisible()
-  await target.selectOption('dep_worker_older_100')
+  await selectOption(target, 'dep_worker_older_100')
   await expect(dialog.getByTestId('worker-no-source-changes')).toBeVisible()
-  await target.selectOption('dep_worker_target')
+  await selectOption(target, 'dep_worker_target')
   await expect(dialog.getByTestId('worker-published-diff')).toContainText('published after')
   const history = await page.evaluate(() => ((window as any).__berthMock.gets as string[]).filter((path) => path.includes('/deployments?') && path.includes('status=live%2Csuperseded')))
   expect(history.some((path) => new URL(path, 'https://mock.invalid').searchParams.has('before'))).toBe(true)

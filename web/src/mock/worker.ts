@@ -1,4 +1,5 @@
 import * as F from './fixtures'
+import { enableD2 } from './d2'
 import type { Deployment, Service } from '@/lib/types'
 import { functionTemplate, sourceOf, validWorkerPath, type WorkerGitSource, type WorkerDocument, type WorkerVersion } from '@/lib/worker'
 
@@ -18,13 +19,13 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
   let sequence = 1
   const revision = () => (++sequence).toString(16).padStart(64, '0')
   const now = () => new Date().toISOString()
-  function create(org: string, project: string, source?: WorkerGitSource): WorkerDocument {
+  function create(org: string, project: string, source?: WorkerGitSource, database: WorkerDocument['database'] = 'sqlite'): WorkerDocument {
     const existing = documents.get(project)
     if (existing) return existing
-    const service: Service = { ...F.services[0]!, id: `svc_functions_${project}`, org_id: org, project_id: project, name: 'functions', slug: 'functions', source: { type: 'worker', ...source }, port: 3000, replicas: 1, stateful: true, strategy: 'recreate', volumes: [{ name: 'data', mount_path: '/data' }], created_at: now() }
+    const service: Service = { ...F.services[0]!, id: `svc_functions_${project}`, org_id: org, project_id: project, name: 'functions', slug: 'functions', source: { type: 'worker', ...source }, port: 3000, replicas: 1, stateful: database !== 'none' && (!source || database === 'sqlite'), strategy: 'recreate', volumes: database === 'none' || source && database === 'libsql' ? [] : [{ name: 'data', mount_path: '/data' }], created_at: now() }
     F.services.push(service)
     if (!F.environments.some((e) => e.project_id === project && e.kind === 'preview' && e.name === 'preview' && e.status === 'active')) F.environments.push({ id: `env_functions_${project}`, org_id: org, project_id: project, kind: 'preview', name: 'preview', status: 'active', created_at: now() })
-    const doc: WorkerDocument = { mode: source ? 'git' : 'inline', service: { ...service, environments: [] }, revision: revision(), files: [{ path: 'functions/hello.ts', content: functionTemplate }, { path: 'lib/greeting.ts', content: 'export const greeting = "Hello from Berth"\n' }], dependencies: {}, database: 'sqlite' }
+    const doc: WorkerDocument = { mode: source ? 'git' : 'inline', service: { ...service, environments: [] }, revision: revision(), files: [{ path: 'functions/hello.ts', content: functionTemplate }, { path: 'lib/greeting.ts', content: 'export const greeting = "Hello from Berth"\n' }], dependencies: {}, database }
     if (source) { doc.files = []; doc.revision = '' }
     documents.set(project, doc)
     versions.set(project, source ? [] : [{ ...sourceOf(doc), revision: doc.revision, created_at: now() }])
@@ -56,8 +57,8 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
   })
   register('POST', '', (m, b, existing) => {
     if (existing) return err(409, 'conflict', 'Worker already exists')
-    const doc = create(m[1]!, m[2]!, b.source)
-    if (b.database === 'libsql') doc.database = 'libsql'
+    const doc = create(m[1]!, m[2]!, b.source, b.d2 ? 'libsql' : b.database ?? 'none')
+    if (b.d2) enableD2(m[2]!, doc.service.id)
     return flag('workercreate', 'ok') === 'fail' ? err(503, 'unavailable', 'Worker creation is unavailable') : json(201, doc)
   })
   register('GET', '', (_m, _b, doc) => json(200, doc))
@@ -87,4 +88,5 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
     if (!F.deployments.some((d) => d.service_id === doc!.service.id && d.environment_id === b.environment_id && d.status === 'live')) return err(409, 'not_ready', 'Publish the Worker first')
     return json(200, { status: 200, duration_ms: 12, truncated: false, body: JSON.stringify({ message: 'Hello from Berth', method: b.method, path: b.path, body: b.body }) })
   })
+  return { create }
 }

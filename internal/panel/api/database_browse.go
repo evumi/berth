@@ -11,6 +11,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/audit"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 type DatabaseAgent interface {
@@ -25,12 +26,17 @@ func (s *server) browseDatabase(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	os := s.org(r)
 	env, err := s.databaseEnvironment(ctx, r, svc)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
+	s.runDatabaseBrowse(ctx, w, r, s.org(r), svc, env)
+}
+
+// runDatabaseBrowse browses the running instance of svc in env. os must be the store that owns svc.
+func (s *server) runDatabaseBrowse(ctx context.Context, w http.ResponseWriter, r *http.Request, os store.OrgStore, svc *core.Service, env *core.Environment) {
+	var err error
 	if env.Status.RemovesData() {
 		s.writeError(w, r, invalid("environment", "environment has no running data"))
 		return

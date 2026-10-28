@@ -1,15 +1,13 @@
 import * as React from 'react'
 import { cn } from '@/lib/utils'
 
-// Inputs follow the portal: a pill with a warm border that darkens on hover and turns to the
-// focus color on focus. The global :focus-visible ring is replaced by the border here.
 const fieldBase =
-  'w-full min-w-0 border border-input bg-surface-medium text-title transition-[border-color] duration-100 ease-in-out placeholder:text-helper hover:border-input-hover focus-visible:border-focus focus-visible:shadow-none disabled:cursor-not-allowed disabled:bg-fill-weak disabled:text-description disabled:hover:border-input aria-invalid:border-danger aria-invalid:hover:border-danger read-only:bg-fill-weak'
+  'w-full min-w-0 border border-input bg-surface-medium text-title transition-[border-color] duration-100 ease-out placeholder:text-helper enabled:hover:border-input-hover focus-visible:border-focus focus-visible:outline-none focus-visible:shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--focus)] disabled:cursor-default disabled:border-border-light disabled:bg-fill-weak disabled:text-disabled disabled:placeholder:text-disabled aria-invalid:border-danger aria-invalid:hover:border-danger aria-invalid:focus-visible:border-danger read-only:border-border-light read-only:bg-fill-weak'
 
 const inputSize = {
   sm: 'h-8 px-3',
-  md: 'h-9 px-3.5',
-  lg: 'h-10 px-3.5',
+  md: 'h-9 px-3',
+  lg: 'h-10 px-3',
 }
 
 type InputProps = React.InputHTMLAttributes<HTMLInputElement> & { inputSize?: keyof typeof inputSize }
@@ -19,7 +17,7 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(function Inp
   ref,
 ) {
   return (
-    <input ref={ref} className={cn(fieldBase, 'rounded-full text-base', inputSize[s], className)} {...props} />
+    <input ref={ref} className={cn(fieldBase, 'rounded-sm text-base', inputSize[s], className)} {...props} />
   )
 })
 
@@ -28,7 +26,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTML
     return (
       <textarea
         ref={ref}
-        className={cn(fieldBase, 'min-h-20 rounded-lg px-3.5 py-2.5 text-base read-only:bg-surface-medium', className)}
+        className={cn(fieldBase, 'min-h-20 rounded-sm px-3.5 py-2.5 text-base read-only:bg-surface-medium', className)}
         {...props}
       />
     )
@@ -37,11 +35,18 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTML
 
 export { NativeSelect } from './select'
 
+const choiceBase = 'relative grid size-4 shrink-0 cursor-pointer appearance-none place-content-center border border-input bg-surface text-on-primary transition-colors duration-100 ease-out enabled:hover:border-input-hover enabled:hover:bg-fill-weak checked:border-primary checked:bg-primary checked:enabled:hover:bg-primary-hover checked:enabled:active:bg-primary-pressed focus-visible:outline-none focus-visible:shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--focus)] disabled:cursor-default disabled:border-border-light disabled:bg-fill-weak disabled:checked:bg-primary-disabled aria-invalid:border-danger'
+
 export const Checkbox = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(function Checkbox({ className, ...props }, ref) {
-  return <input {...props} ref={ref} type="checkbox" className={cn("size-4 shrink-0 cursor-pointer appearance-none bg-[length:100%_100%] bg-center bg-no-repeat rounded border border-input bg-surface-medium checked:border-primary checked:bg-primary dark:checked:bg-[url('data:image/svg+xml,%3Csvg%20viewBox=%220%200%2016%2016%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3Cpath%20d=%22m3%208%203%203%207-7%22%20fill=%22none%22%20stroke=%22%231d1d1c%22%20stroke-width=%222%22/%3E%3C/svg%3E')] checked:bg-[url('data:image/svg+xml,%3Csvg%20viewBox=%220%200%2016%2016%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3Cpath%20d=%22m3%208%203%203%207-7%22%20fill=%22none%22%20stroke=%22white%22%20stroke-width=%222%22/%3E%3C/svg%3E')] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-50", className)} />
+  return <input {...props} ref={ref} type="checkbox" className={cn(choiceBase,
+    "rounded after:hidden after:size-3 after:bg-on-primary checked:after:block after:mask-[url('data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2024%2024%22%20fill=%22none%22%20stroke=%22currentColor%22%20stroke-width=%222%22%20stroke-linecap=%22round%22%20stroke-linejoin=%22round%22%3E%3Cpath%20d=%22m20%206-11%2011-5-5%22/%3E%3C/svg%3E')] indeterminate:border-primary indeterminate:bg-primary indeterminate:after:block indeterminate:after:h-0.5 indeterminate:after:w-2.5 indeterminate:after:mask-none disabled:indeterminate:bg-primary-disabled", className)} />
 })
 
-/** A search-style input with a leading icon inside the pill. */
+export const Radio = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(function Radio({ className, ...props }, ref) {
+  return <input {...props} ref={ref} type="radio" className={cn(choiceBase, 'rounded-full after:hidden after:size-1.5 after:rounded-full after:bg-on-primary checked:after:block', className)} />
+})
+
+/** A text input with a decorative leading icon. */
 export const IconInput = React.forwardRef<
   HTMLInputElement,
   InputProps & { icon: React.ReactNode; wrapperClassName?: string }

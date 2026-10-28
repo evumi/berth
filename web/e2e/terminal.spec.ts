@@ -1,3 +1,4 @@
+import { selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 
 // The terminal tab against the mock's fake PTY (src/mock/server.ts MockWebSocket).
@@ -67,7 +68,7 @@ test('connect, type, see the echo, resize, exit code', async ({ page }) => {
 
 test('a bash pick goes to the server', async ({ page }) => {
   await page.goto(`${ORG}/services/svc_web/terminal`)
-  await page.getByRole('combobox', { name: 'Shell' }).selectOption('bash')
+  await selectOption(page.getByRole('combobox', { name: 'Shell' }), 'bash')
   await page.getByRole('button', { name: '连接' }).click()
   await expect(page.getByTestId('terminal-status')).toContainText('/bin/bash')
   expect(new URL((await term(page)).urls[0]!).searchParams.get('shell')).toBe('bash')

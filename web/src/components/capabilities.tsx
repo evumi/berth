@@ -25,11 +25,12 @@ export const CAPABILITY_ICONS: Record<CapabilityName, LucideIcon> = {
   kv: KeyRound,
   queues: ListOrdered,
   alarms: AlarmClock,
+  d2: Database,
 }
-const ORDER: CapabilityName[] = ['cron', 'kv', 'queues', 'alarms', 'storage']
+const ORDER: CapabilityName[] = ['cron', 'kv', 'queues', 'alarms', 'storage', 'd2']
 
 /** The capability a tab's "turn on" button enables. */
-const TAB_CAPABILITY: Record<CapabilityTab, CapabilityName> = { cron: 'cron', kv: 'kv', queues: 'queues', storage: 'storage' }
+const TAB_CAPABILITY: Record<CapabilityTab, CapabilityName> = { cron: 'cron', kv: 'kv', queues: 'queues', storage: 'storage', d2: 'd2' }
 
 /**
  * Flips one capability. Turning off the last Valkey-backed one first asks for the project name
@@ -41,7 +42,14 @@ export function useCapabilityToggle(org: string, project: string, projectName: s
   const key = qk.capabilities(org, project)
   const [confirming, setConfirming] = React.useState<CapabilityName>()
   const m = useMutation({
-    mutationFn: (v: { name: CapabilityName; enabled: boolean; confirm?: string }) => api.setCapability(org, project, v.name, v.enabled, v.confirm),
+    mutationFn: async (v: { name: CapabilityName; enabled: boolean; confirm?: string }) => {
+      if (v.name !== 'd2') return api.setCapability(org, project, v.name, v.enabled, v.confirm)
+      await api.setD2(org, project, v.enabled)
+      void qc.invalidateQueries({ queryKey: ['d2', org, project] })
+      // D2 is a visible service of the project.
+      void qc.invalidateQueries({ queryKey: qk.services(org, project) })
+      return undefined
+    },
     onMutate: async (v) => {
       await qc.cancelQueries({ queryKey: key })
       const prev = qc.getQueryData<ProjectCapabilities>(key)
@@ -49,7 +57,7 @@ export function useCapabilityToggle(org: string, project: string, projectName: s
       return { prev }
     },
     onSuccess: (c, v) => {
-      qc.setQueryData(key, c)
+      if (c) qc.setQueryData(key, c)
       // Another switch's answer arriving late must not close a confirm opened meanwhile.
       setConfirming((cur) => (cur === v.name ? undefined : cur))
       toast(v.enabled ? t.caps.turnedOn(t.caps.names[v.name]) : t.caps.turnedOff(t.caps.names[v.name]))
@@ -165,7 +173,7 @@ function ValkeyPanel({ caps, onRetry, retrying }: { caps: ProjectCapabilities; o
   const limit = Math.max(1, v.memory_limit_mb) * 1024 * 1024
   const pct = Math.min(100, Math.round(((v.used_bytes || 0) / limit) * 1000) / 10)
   return (
-    <section aria-labelledby="valkey-title" className="rounded-lg border border-border-light bg-fill-weak p-4 max-sm:p-3" data-testid="valkey-panel">
+    <section aria-labelledby="valkey-title" className="border-t border-border-light pt-4" data-testid="valkey-panel">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 id="valkey-title" className="flex items-center gap-2 text-base font-medium text-title">
           <Database className="size-4 text-description" aria-hidden />
@@ -223,7 +231,7 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite }: { 
       <CardHeader className={SEC_HEAD} title={t.caps.title} description={t.caps.hint} />
       <CardBody className={cn(SEC_BODY, 'flex flex-col gap-4')}>
         {!canWrite && <Callout>{t.caps.readonly}</Callout>}
-        <ul className="divide-y divide-border-light rounded-lg border border-border-light" data-testid="capabilities">
+        <ul className="divide-y divide-border-light" data-testid="capabilities">
           {ORDER.map((name) => {
             const Icon = CAPABILITY_ICONS[name]
             const on = !!c?.[name]?.enabled
@@ -249,7 +257,7 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite }: { 
                   </div>
                   <p className="mt-0.5 text-pretty font-desc text-sm text-description">{t.caps.desc[name]}</p>
                 </div>
-                {name === 'storage' ? <Button variant="outline" size="sm" asChild><Link to="/o/$org/projects/$project/storage" params={{ org, project }}>{t.nav.settings}</Link></Button> : <Switch
+                {name === 'storage' || name === 'd2' ? <Button variant="outline" size="sm" asChild><Link id={`cap-${name}`} to={name === 'storage' ? '/o/$org/projects/$project/storage' : '/o/$org/projects/$project/d2'} params={{ org, project }}>{t.nav.settings}</Link></Button> : <Switch
                   id={`cap-${name}`}
                   aria-label={t.caps.names[name]}
                   checked={on}

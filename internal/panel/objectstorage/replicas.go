@@ -357,6 +357,15 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 		if r.Retired {
 			continue
 		}
+		owner := d.OwnerServiceID
+		for _, b := range d.Buckets {
+			if b.ID == r.SourceBucket && b.OwnerServiceID != "" {
+				owner = b.OwnerServiceID
+			}
+		}
+		if err := validateOwner(ctx, os, project, owner); err != nil {
+			continue
+		}
 		e, err := os.Environment(ctx, r.EnvironmentID)
 		if err != nil || e.Status.RemovesData() {
 			continue

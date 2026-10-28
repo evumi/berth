@@ -87,3 +87,12 @@ it('sends Git source creation and deployment refs without editor revisions', asy
     { environment_id: 'production', source_deployment_id: 'preview-deployment' },
   ])
 })
+
+it('creates a blank Worker without an implicit database', async () => {
+  vi.stubGlobal('document', { cookie: 'berth_csrf=test-token' })
+  const fetch = vi.fn(async () => new Response('{}', { status: 200 }))
+  vi.stubGlobal('fetch', fetch)
+  await workerApi.create('org', 'project')
+  const init = (fetch.mock.calls[0] as unknown as [string, RequestInit])[1]
+  expect(JSON.parse(init.body as string)).toEqual({ database: 'none' })
+})

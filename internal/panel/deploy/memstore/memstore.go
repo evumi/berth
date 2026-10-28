@@ -847,6 +847,7 @@ func (o *orgStore) UpdateService(ctx context.Context, sv *core.Service) error {
 	s2.OrgID = o.org
 	s2.CreatedDatabaseKind = x.CreatedDatabaseKind // set on insert only, as in sqlite
 	s2.Platform = x.Platform
+	s2.OwnerServiceID = x.OwnerServiceID
 	o.s.services[sv.ID] = s2
 	return nil
 }

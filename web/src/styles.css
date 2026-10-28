@@ -719,8 +719,14 @@
 .sidebar-context { min-width: 0; }
 .sidebar-navigation { min-height: 0; flex: 1; overflow-y: auto; scrollbar-width: thin; }
 .sidebar-footer { flex-shrink: 0; padding-top: 20px; padding-bottom: 4px; }
-.app-sheet { display: flex; flex-direction: column; min-width: 0; border-radius: 24px; background: var(--surface); box-shadow: var(--shadow-card); }
-.app-header { flex-shrink: 0; min-width: 0; border-bottom: 1px solid var(--border-light); }
+.app-sheet { display: flex; flex-direction: column; min-width: 0; gap: 12px; }
+.app-sheet > main, .app-sheet > .app-content { flex: 1; border: 1px solid var(--border-light); border-radius: 24px; background: var(--surface); box-shadow: var(--shadow-default); }
+.resource-card { position: relative; display: flex; min-width: 0; flex-direction: column; border: 1px solid var(--border-light); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-default); transition: border-color 100ms var(--ease-out), background-color 100ms var(--ease-out); }
+.resource-card:hover { border-color: var(--border); background: color-mix(in srgb, var(--fill-weak), var(--surface)); }
+.resource-card-link::after { content: ''; position: absolute; inset: 0; border-radius: var(--r-lg); }
+.resource-card-link:focus-visible { box-shadow: none; }
+.resource-card-link:focus-visible::after { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus); }
+.app-header { flex-shrink: 0; min-width: 0; background: var(--bg); }
 .app-content { container-type: inline-size; }
 .sidebar-rail { grid-template-columns: 76px minmax(0, 1fr); }
 .sidebar-rail .app-sidebar { padding-inline: 12px; }
@@ -740,8 +746,10 @@
 @media (max-width: 639px) {
   .app-shell { grid-template-columns: minmax(0, 1fr); padding: 0; }
   .app-sidebar { display: none; }
-  .app-header { position: sticky; top: 0; z-index: 30; background: var(--surface); }
-  .app-sheet { border-radius: 0; box-shadow: none; }
+  .app-header { position: sticky; top: 0; z-index: 30; background: var(--bg); }
+  .app-sheet { gap: 8px; }
+  .app-sheet > main, .app-sheet > .app-content { border-radius: 20px; }
+  .app-shell-worker .app-sheet > main { border-radius: 20px 20px 0 0; }
 }
 
 /* Node details collapse by available content width, including with an expanded sidebar. */

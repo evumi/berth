@@ -8,7 +8,7 @@ import type { AuditEntry } from '@/lib/types'
 import { shortId } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { ErrorState, Mono, PageHeader } from '@/components/common'
-import { Button } from '@/components/ui/button'
+import { Pagination, useCursorPagination } from '@/components/ui/pagination'
 import { Card } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { EmptyState } from '@/components/ui/feedback'
@@ -32,7 +32,8 @@ function AuditPage() {
     getNextPageParam: (last) => last.next || undefined,
     retry: false,
   })
-  const items = React.useMemo(() => log.data?.pages.flatMap((p) => p.items) ?? [], [log.data])
+  const pagination = useCursorPagination(log, org)
+  const { items } = pagination
   const columns = React.useMemo(
     () => [
       col.accessor('at', {
@@ -79,31 +80,22 @@ function AuditPage() {
       <PageHeader title={t.audit.title} description={t.audit.subtitle} />
       {forbidden ? (
         <EmptyState icon={ScrollText} title={t.audit.ownerOnly} />
-      ) : log.isError ? (
-        <ErrorState error={log.error} onRetry={() => log.refetch()} />
       ) : (
         <Card>
+          {log.isError && <ErrorState error={log.error} onRetry={() => log.isFetchNextPageError ? log.fetchNextPage() : log.refetch()} />}
           {log.isPending ? (
             <TableSkeleton rows={6} />
           ) : items.length === 0 ? (
-            <EmptyState icon={ScrollText} title={t.audit.emptyTitle} body={t.audit.emptyBody} />
+            !log.isError && <EmptyState icon={ScrollText} title={t.audit.emptyTitle} body={t.audit.emptyBody} />
           ) : (
-            <>
-              <DataTable
-                columns={columns}
-                data={items}
-                getRowId={(a) => a.id}
-                meta={{ at: { className: 'w-0' }, target: { hideOnMobile: true } }}
-              />
-              {log.hasNextPage && (
-                <div className="flex justify-center border-t border-border-light p-3">
-                  <Button size="sm" loading={log.isFetchingNextPage} onClick={() => log.fetchNextPage()}>
-                    {t.audit.loadMore}
-                  </Button>
-                </div>
-              )}
-            </>
+            <DataTable
+              columns={columns}
+              data={items}
+              getRowId={(a) => a.id}
+              meta={{ at: { className: 'w-0' }, target: { hideOnMobile: true } }}
+            />
           )}
+          {log.data && <Pagination {...pagination} loading={log.isFetching} onPrevious={pagination.previous} onNext={pagination.next} />}
         </Card>
       )}
     </>

@@ -24,16 +24,24 @@ export function ConfirmDialog({
   onConfirm: () => void
 }) {
   const t = useT()
+  const cancel = React.useRef<HTMLButtonElement>(null)
+  const confirm = React.useRef<HTMLButtonElement>(null)
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(value) => { if (!loading) onOpenChange(value) }}>
       <DialogContent
         title={title}
         description={body}
         className="sm:max-w-md"
+        dismissible={!loading}
+        onOpenAutoFocus={(event) => {
+          event.preventDefault()
+          const target = danger ? cancel : confirm
+          target.current?.focus()
+        }}
         footer={
           <>
-            <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
-            <Button variant={danger ? 'danger' : 'primary'} loading={loading} onClick={onConfirm} autoFocus>
+            <Button ref={cancel} disabled={loading} onClick={() => { if (!loading) onOpenChange(false) }}>{t.common.cancel}</Button>
+            <Button ref={confirm} variant={danger ? 'danger' : 'primary'} loading={loading} onClick={() => { if (!loading) onConfirm() }}>
               {confirmLabel ?? t.common.confirm}
             </Button>
           </>

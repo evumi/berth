@@ -64,7 +64,7 @@ func (f *fakeStorage) Get(_ context.Context, o, p, e string) (*objectstorage.Vie
 func (f *fakeStorage) CreateBucket(_ context.Context, o, p, e string, in objectstorage.BucketInput, by string) (*objectstorage.Bucket, error) {
 	f.creates++
 	f.actors = append(f.actors, by)
-	b := objectstorage.Bucket{ID: in.Name, Name: in.Name, EnvironmentID: e}
+	b := objectstorage.Bucket{OwnerServiceID: in.OwnerServiceID, ID: in.Name, Name: in.Name, EnvironmentID: e}
 	f.views[e].Buckets = append(f.views[e].Buckets, b)
 	if f.race {
 		return nil, core.ErrConflict
@@ -232,6 +232,7 @@ func TestActorAuditAndStorageRaces(t *testing.T) {
 
 func (f *fakeStorage) Enable(_ context.Context, o, p, e string, in objectstorage.EnableInput, by string) (*objectstorage.View, error) {
 	f.actors = append(f.actors, by)
+	f.views[e].OwnerServiceID = in.OwnerServiceID
 	f.views[e].Enabled = true
 	f.views[e].Status = "ready"
 	return f.views[e], nil
@@ -253,5 +254,17 @@ func TestRetryFailedEnabledInfrastructure(t *testing.T) {
 	}
 	if len(caps.actors) != 1 || len(storage.actors) != 1 {
 		t.Fatal("failed infrastructure was not retried")
+	}
+}
+
+func TestResourceCreationRecordsStorageOwner(t *testing.T) {
+	m, s, _, env, _, storage := fixture(t)
+	storage.views[env.ID].Enabled = false
+	err := m.Reconcile(context.Background(), deployment("org", s, env), s, env, config(t, `{"buckets":[{"name":"uploads"}]}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storage.views[env.ID].OwnerServiceID != s.ID || storage.views[env.ID].Buckets[0].OwnerServiceID != s.ID {
+		t.Fatal("resource creation omitted ownership")
 	}
 }

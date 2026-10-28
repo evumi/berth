@@ -1,6 +1,3 @@
-import { WorkerSourcePicker } from '@/components/worker/source'
-import { workerApi, workerKeys, type WorkerGitSource } from '@/lib/worker'
-import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueries, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
@@ -12,13 +9,12 @@ import { useLang, useT, errorText, relTime } from '@/i18n'
 import { can, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { Dot, PageHeader, statusTone } from '@/components/common'
-import { SourceIcon, sourceLabel } from '@/components/source'
+import { SourceIcon, SourceLine } from '@/components/source'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Field, IconInput, Input, NativeSelect } from '@/components/ui/input'
+import { Field, IconInput, Input } from '@/components/ui/input'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/menu'
-import { EmptyState, Skeleton, toast } from '@/components/ui/feedback'
-import { Tile } from '@/components/ui/card'
+import { EmptyState, Skeleton } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/')({
   loader: ({ context, params }) => context.queryClient.ensureQueryData(q.projects(params.org)),
@@ -103,7 +99,7 @@ function ProjectsPage() {
           ) : (
             // Columns follow the content width (sidebar excluded), capped at four; a lone card keeps its column width.
             <div className="@container">
-              <div className="grid grid-cols-1 gap-5 @md:grid-cols-2 @3xl:grid-cols-3 @5xl:grid-cols-4">
+              <div className="grid grid-cols-1 items-start gap-3 @md:grid-cols-2 @3xl:grid-cols-3 @5xl:grid-cols-4">
                 {shown.map((p) => (
                   <ProjectCard key={p.id} org={org} project={p} />
                 ))}
@@ -138,57 +134,54 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
   const main = mainService(items)
   const domain = st.find((x) => x?.url)?.url
   const loading = services.isPending || envs.isPending
+  const failed = services.isError || envs.isError
+  const unavailable = failed && (!services.data || !envs.data)
   return (
-    <Link
-      to="/o/$org/projects/$project"
-      params={{ org, project: project.id }}
-      className="group relative flex min-h-[172px] flex-col min-w-0 rounded-xl bg-surface-medium p-5 shadow-xs transition-shadow duration-150 hover:shadow-card"
-    >
-      <div className="flex items-start gap-3">
-        {main ? (
-          <SourceIcon service={main} className="size-10 rounded-[12px] bg-surface" />
-        ) : (
-          <Tile sm className="size-10 rounded-[12px] text-base font-medium text-title">
-            {project.name.slice(0, 1).toUpperCase()}
-          </Tile>
-        )}
+    <article className="resource-card" data-testid="project-card" aria-busy={loading || undefined}>
+      <div className="flex items-start gap-3 px-4 pt-4">
+        {main ? <SourceIcon service={main} /> : <FolderKanban aria-hidden className="mt-1 size-4 shrink-0 text-description" />}
         <div className="min-w-0 flex-1">
-          <h3 className="truncate text-md font-medium text-title">{project.name}</h3>
-          {loading ? (
-            <Skeleton className="mt-1.5 h-3 w-32" />
-          ) : domain ? (
-            <p className="truncate font-mono text-xs text-description">{domain.replace(/^https?:\/\//, '')}</p>
+          <h2 className="text-lg font-medium text-title">
+            <Link to="/o/$org/projects/$project" params={{ org, project: project.id }} className="resource-card-link block truncate" title={project.name}>
+              {project.name}
+            </Link>
+          </h2>
+          {loading ? <Skeleton className="mt-1 h-4 w-32" /> : unavailable ? (
+            <p className="font-desc text-sm text-description">{t.projects.statusUnavailable}</p>
           ) : (
-            <p className="truncate font-desc text-xs text-description">{t.projects.services(items.length)}</p>
+            <p className="truncate font-desc text-sm text-description" title={domain}>
+              {domain ? domain.replace(/^https?:\/\//, '') : t.projects.services(items.length)}
+            </p>
           )}
         </div>
       </div>
-      {loading ? (
-        <Skeleton className="mt-5 h-5 w-40" />
-      ) : main ? (
-        <div className="mt-5 inline-flex min-w-0 max-w-full items-center gap-1.5 self-start rounded-full border border-border-light bg-fill-weak px-2.5 py-1 font-mono text-xs text-subtitle">
-          <span className="truncate">{sourceLabel(main.source)}</span>
-          {main.source.type === 'git' && main.source.branch && <span className="shrink-0 text-description">· {main.source.branch}</span>}
-        </div>
-      ) : (
-        <p className="mt-5 font-desc text-sm text-description">{t.project.emptyTitle}</p>
-      )}
-      <div className="mt-auto flex min-w-0 items-center gap-2 pt-5 font-desc text-sm text-description">
-        {items.length > 0 && <Dot tone={statusTone(worst)} pulse={statusTone(worst) === 'progress'} className="size-2" />}
-        <span className="min-w-0 truncate">
-          {items.length === 0 ? t.projects.createdAt(relTime(lang, project.created_at)) : last ? t.projects.deployedAt(relTime(lang, last)) : t.projects.noDeploys}
-        </span>
-        <span className="ml-auto flex shrink-0 items-center gap-3">
-          {project.previews_enabled && (
-            <span className="inline-flex items-center gap-1">
-              <GitPullRequest className="size-3.5" />
-              <span className="tabular-nums">{previews}</span>
-              <span className="sr-only">{t.projects.previews(previews)}</span>
+      <div className="flex min-h-16 min-w-0 flex-col justify-center gap-2 px-4 py-3">
+        {loading ? <Skeleton className="h-5 w-40 max-w-full" /> : unavailable ? (
+          <p className="font-desc text-sm text-description">{t.projects.statusRetry}</p>
+        ) : main ? <SourceLine source={main.source} /> : <p className="font-desc text-sm text-description">{t.project.emptyTitle}</p>}
+        {failed && (
+          <div className="flex flex-wrap items-center gap-2">
+            {!unavailable && <span className="font-desc text-xs text-description">{t.projects.statusStale}</span>}
+            <Button variant="ghost" size="sm" className="relative z-10 self-start" loading={services.isFetching || envs.isFetching} onClick={() => { void services.refetch(); void envs.refetch() }}>
+              {t.common.retry}
+            </Button>
+          </div>
+        )}
+      </div>
+      <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-border-light px-4 py-3 font-desc text-xs text-description">
+        {loading ? <Skeleton className="h-4 w-32" /> : unavailable ? <span>{t.projects.statusUnavailable}</span> : (
+          <>
+            {items.length > 0 && <span className="inline-flex items-center gap-2 text-body"><Dot tone={statusTone(worst)} pulse={statusTone(worst) === 'progress'} />{t.status[worst]}</span>}
+            <span className="min-w-0 truncate" title={last ?? project.created_at}>
+              {items.length === 0 ? t.projects.createdAt(relTime(lang, project.created_at)) : last ? relTime(lang, last) : t.projects.noDeploys}
             </span>
-          )}
-        </span>
+            {project.previews_enabled && <span className="ml-auto inline-flex items-center gap-1" title={t.projects.previews(previews)}>
+              <GitPullRequest aria-hidden className="size-3.5" /><span aria-hidden className="tabular-nums">{previews}</span><span className="sr-only">{t.projects.previews(previews)}</span>
+            </span>}
+          </>
+        )}
       </div>
-    </Link>
+    </article>
   )
 }
 
@@ -197,27 +190,15 @@ function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: b
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [name, setName] = React.useState('')
-  const w = useWorkerText()
-  const [template, setTemplate] = React.useState<'empty' | 'worker'>('empty')
-  const [source, setSource] = React.useState<WorkerGitSource>()
-  const [database, setDatabase] = React.useState<'sqlite' | 'libsql'>('sqlite')
+  // A project starts empty; a cloud function is a service, added from the project's 新建服务.
   const m = useMutation({
-    mutationFn: async () => {
-      const res = await api.createProject(org, name.trim())
-      if (template === 'worker') {
-        try {
-          const doc = await workerApi.create(org, res.project.id, database, source)
-          qc.setQueryData(workerKeys.document(org, res.project.id), doc)
-        } catch { toast(w.enableError) }
-      }
-      return res
-    },
+    mutationFn: () => api.createProject(org, name.trim()),
     onSuccess: (res) => {
       void qc.invalidateQueries({ queryKey: qk.projects(org) })
       qc.setQueryData(qk.project(org, res.project.id), res.project)
       onOpenChange(false)
       setName('')
-      navigate({ to: template === 'worker' ? '/o/$org/projects/$project/functions' : '/o/$org/projects/$project', params: { org, project: res.project.id } })
+      navigate({ to: '/o/$org/projects/$project', params: { org, project: res.project.id } })
     },
   })
   return (
@@ -228,7 +209,7 @@ function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: b
         footer={
           <>
             <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
-            <Button variant="primary" type="submit" form="new-project" loading={m.isPending} disabled={!name.trim() || template === 'worker' && !!source && !source.repo_url.trim()}>
+            <Button variant="primary" type="submit" form="new-project" loading={m.isPending} disabled={!name.trim()}>
               {t.common.create}
             </Button>
           </>
@@ -239,17 +220,9 @@ function CreateProjectDialog({ org, open, onOpenChange }: { org: string; open: b
           className="flex flex-col gap-5"
           onSubmit={(e) => {
             e.preventDefault()
-            if (name.trim() && !(template === 'worker' && source && !source.repo_url.trim())) m.mutate()
+            if (name.trim()) m.mutate()
           }}
         >
-          <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={w.template}>
-            {(['empty', 'worker'] as const).map((kind) => <label key={kind} className="flex cursor-pointer items-start gap-2 rounded-md border border-border-light p-3 has-checked:border-primary has-checked:bg-fill-weak">
-              <input type="radio" name="project-template" value={kind} disabled={m.isPending} checked={template === kind} onChange={() => setTemplate(kind)} className="mt-1 accent-primary" />
-              <span><span className="block text-sm font-medium text-title">{kind === 'worker' ? w.template : w.standard}</span><span className="mt-1 block text-xs leading-relaxed text-helper">{kind === 'worker' ? w.templateHint : w.standardHint}</span></span>
-            </label>)}
-          </div>
-          {template === 'worker' && <WorkerSourcePicker org={org} source={source} onChange={setSource} disabled={m.isPending} returnTo={`/o/${org}`} />}
-          {template === 'worker' && <Field label={w.database} htmlFor="worker-new-database" hint={database === 'libsql' ? w.dbHint : w.databaseFixed}><NativeSelect id="worker-new-database" value={database} disabled={m.isPending} onChange={(e) => setDatabase(e.target.value as 'sqlite' | 'libsql')}><option value="sqlite">SQLite</option><option value="libsql">libSQL</option></NativeSelect></Field>}
           <Field label={t.projects.name} htmlFor="project-name" error={m.error ? errorText(t, m.error) : undefined}>
             <Input
               id="project-name"

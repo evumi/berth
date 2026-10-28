@@ -1,0 +1,56 @@
+id: imagegen
+kind: git
+name: Image Studio
+icon: imagegen
+website: https://github.com/evumi/berth-template-imagegen
+repo: https://github.com/evumi/berth-template-imagegen
+branch: main
+worker_database: libsql
+description:
+  en: An AI image studio with daily free images, credits and one-time Stripe packs. Data lives in D2.
+  zh: AI 生图应用，带额度和支付，数据存在 D2
+database:
+  name: d2
+  kind: libsql
+  link_to: [worker]
+variables:
+  - key: BETTER_AUTH_SECRET
+    description:
+      en: Session signing secret, at least 32 characters. Generated when left empty.
+      zh: 会话签名密钥，至少 32 个字符。留空则自动生成。
+    generate: secret
+  - key: AGNES_API_KEY
+    description:
+      en: Agnes API key used to generate images. Credentials never reach the browser.
+      zh: 用于生成图片的 Agnes API 密钥。凭据不会进入浏览器。
+    required: true
+  - key: AGNES_IMAGE_HOSTS
+    description:
+      en: Exact HTTPS hostnames of your Agnes result images, comma-separated. Downloads are refused until this is set.
+      zh: Agnes 生成结果图片的 HTTPS 主机名（精确匹配），多个用逗号分隔。未设置前无法下载结果。
+    required: true
+  - key: FREE_DAILY_QUOTA
+    description:
+      en: Free images per UTC day for each user.
+      zh: 每位用户每个 UTC 日可免费生成的图片数。
+    default: "5"
+  - key: STRIPE_SECRET_KEY
+    description:
+      en: Stripe secret key. Purchases stay disabled until both Stripe values are set.
+      zh: Stripe 密钥。两个 Stripe 变量都填写后才会开放购买。
+    default: ""
+  - key: STRIPE_WEBHOOK_SECRET
+    description:
+      en: Signing secret of the /api/stripe/webhook endpoint.
+      zh: /api/stripe/webhook 端点的签名密钥。
+    default: ""
+  - key: GITHUB_CLIENT_ID
+    description:
+      en: Optional GitHub OAuth client ID. Set together with the secret to show the GitHub button.
+      zh: 可选的 GitHub OAuth Client ID，与 Secret 一起填写后显示 GitHub 登录按钮。
+    default: ""
+  - key: GITHUB_CLIENT_SECRET
+    description:
+      en: Optional GitHub OAuth client secret. Callback URL is /api/auth/callback/github.
+      zh: 可选的 GitHub OAuth Client Secret。回调地址为 /api/auth/callback/github。
+    default: ""

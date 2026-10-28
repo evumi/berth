@@ -5,7 +5,6 @@ import { ChevronDown, Database, ExternalLink, FileCode2, GitPullRequest, Layers,
 import { q, serviceStatusFor } from '@/lib/queries'
 import type { Environment, ServiceWithStatus } from '@/lib/types'
 import { envProtected } from '@/lib/protection'
-import { cn } from '@/lib/utils'
 import { useLang, useT, relTime } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
@@ -171,7 +170,7 @@ function ProjectPage() {
         ) : (
           // Same column rule as the projects list: by content width, at most four.
           <div className="@container">
-            <div className="grid grid-cols-1 gap-5 @md:grid-cols-2 @3xl:grid-cols-3 @5xl:grid-cols-4">
+            <div className="grid grid-cols-1 items-stretch gap-3 @md:grid-cols-2 @3xl:grid-cols-3 @5xl:grid-cols-4">
               {services.items.map((s) => (
                 <ServiceCard key={s.id} org={org} service={s} env={env} />
               ))}
@@ -233,7 +232,7 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
   const status = st?.status ?? 'none'
   const internal = !service.public || !service.port
   return (
-    <div className="group relative flex min-w-0 flex-col rounded-xl bg-surface-medium shadow-xs transition-shadow duration-150 hover:shadow-card">
+    <article className="resource-card" data-testid="service-card">
       <div className="flex items-start gap-3 px-4 pt-4">
         <SourceIcon service={service} />
         <div className="min-w-0 flex-1">
@@ -242,7 +241,8 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
               to="/o/$org/services/$service"
               params={{ org, service: service.id }}
               search={env && env.kind !== 'production' ? { env: env.id } : {}}
-              className="block min-w-0 truncate rounded-xs text-md font-medium text-title after:absolute after:inset-0 after:rounded-lg focus-visible:shadow-none focus-visible:after:shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--focus)]"
+              className="resource-card-link block min-w-0 truncate text-lg font-medium text-title"
+              title={service.name}
             >
               {service.name}
             </Link>
@@ -251,7 +251,7 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
           <SourceLine source={service.source} className="mt-0.5 flex" />
         </div>
       </div>
-      <div className={cn('flex min-w-0 items-center px-4', st?.url || internal ? 'min-h-12 py-3' : 'h-4')}>
+      <div className="flex min-h-12 min-w-0 items-center px-4 py-3">
         {st?.url ? (
           <a
             href={st.url}
@@ -269,8 +269,8 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
       <div className="mt-auto flex items-center gap-3 border-t border-border-light px-4 py-2.5 font-desc text-sm text-description">
         <span>{t.project.replicas(service.replicas)}</span>
         {st?.url && internal && <Badge tone="outline">{t.project.internal}</Badge>}
-        {st?.updated_at && <span className="ml-auto tabular-nums">{relTime(lang, st.updated_at)}</span>}
+        {st?.updated_at && <span className="ml-auto tabular-nums" title={st.updated_at}>{relTime(lang, st.updated_at)}</span>}
       </div>
-    </div>
+    </article>
   )
 }

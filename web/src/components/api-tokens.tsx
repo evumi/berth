@@ -44,7 +44,7 @@ export function ApiTokenSettings({ org, project, canWrite }: { org: string; proj
   return (
     <Card data-testid="api-tokens">
       <CardBody className={`${SEC_BODY} flex flex-col gap-3 pt-5 max-sm:pt-4`}>
-        <div className="flex items-start justify-between gap-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="flex items-center gap-1.5 text-base font-medium text-title">
               <KeyRound className="size-4 text-description" aria-hidden />
@@ -68,12 +68,12 @@ export function ApiTokenSettings({ org, project, canWrite }: { org: string; proj
         ) : items.length === 0 ? (
           <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description">{T.empty}</p>
         ) : (
-          <ul aria-label={T.listTitle} className="divide-y divide-border-light overflow-hidden rounded-lg border border-border-light">
+          <ul aria-label={T.listTitle} className="divide-y divide-border-light">
             {items.map((x) => {
               const st = apiTokenState(x)
               return (
                 <li key={x.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3.5 py-2.5" data-testid="api-token-row">
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 max-sm:basis-full">
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <span className="truncate text-base font-medium text-title">{x.name}</span>
                       <Badge tone="outline">{x.environment_name}</Badge>

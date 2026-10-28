@@ -1,13 +1,14 @@
 import * as React from 'react'
 import { cn } from '@/lib/utils'
 
-/** The page card (radius 24): the white sheet each page sits on. */
+/** Content groups sit directly inside the shell's page surface. */
 export function Section({ className, ...props }: React.HTMLAttributes<HTMLElement>) {
   return (
     <section
       className={cn(
-        'flex min-w-0 flex-col gap-4 rounded-xl bg-surface-medium px-3 py-4 shadow-xs sm:rounded-2xl sm:p-5',
+        'flex min-w-0 flex-col gap-4',
         className,
+        'rounded-none border-0 bg-transparent px-0 py-4 shadow-none md:rounded-none md:px-0',
       )}
       {...props}
     />
@@ -17,7 +18,7 @@ export function Section({ className, ...props }: React.HTMLAttributes<HTMLElemen
 export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn('min-w-0 rounded-lg bg-surface-medium shadow-xs', className)}
+      className={cn('min-w-0', className, 'rounded-none border-0 bg-transparent shadow-none')}
       {...props}
     />
   )

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -49,6 +50,7 @@ type fakeClient struct {
 	grants    map[string]string
 	revoked   []string
 	verifyErr error
+	deleteErr error
 	writes    int
 }
 
@@ -72,6 +74,19 @@ func (f *fakeClient) CreateBucket(_ context.Context, b string) error {
 	if f.objects[b] == nil {
 		f.objects[b] = map[string]fakeObject{}
 	}
+	return nil
+}
+func (f *fakeClient) DeleteBucket(_ context.Context, b string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	if len(f.objects[b]) > 0 {
+		return fmt.Errorf("bucket %s is not empty", b)
+	}
+	delete(f.objects, b)
+	delete(f.settings, b)
 	return nil
 }
 func (f *fakeClient) Settings(_ context.Context, b string, s BucketSettings) error {
@@ -622,10 +637,9 @@ func TestProjectDeleteDoesNotRequireLiveSource(t *testing.T) {
 	must(t, err)
 }
 
-func TestArchiveResumeCannotRestorePreviousStorageGeneration(t *testing.T) {
-	f := setup(t)
+func previewStorageFixture(t *testing.T, f *fixture) (*Bucket, *Bucket, *Binding) {
+	t.Helper()
 	ctx := context.Background()
-	f.live(t)
 	os := f.st.Org("org1")
 	app := &core.Service{ID: "app", ProjectID: "project", Source: core.Source{Type: core.SourceImage, Image: "whoami"}}
 	must(t, os.CreateService(ctx, app))
@@ -633,16 +647,51 @@ func TestArchiveResumeCannotRestorePreviousStorageGeneration(t *testing.T) {
 	must(t, err)
 	_, err = f.m.SetBucketSettings(ctx, "org1", "project", f.preview.ID, b.ID, BucketSettings{Public: true}, "user")
 	must(t, err)
-	_, err = f.m.Bind(ctx, "org1", "project", f.preview.ID, BindingInput{ServiceID: app.ID, Bucket: b.ID, Permission: "write"}, "user")
+	must(t, f.c.Write(ctx, b.Name, Object{Key: "preview.txt"}, strings.NewReader("preview")))
+	binding, err := f.m.Bind(ctx, "org1", "project", f.preview.ID, BindingInput{ServiceID: app.ID, Bucket: b.ID, Permission: "write"}, "user")
 	must(t, err)
+	prodBucket, err := f.m.CreateBucket(ctx, "org1", "project", f.prod.ID, BucketInput{Name: "prod-assets"}, "user")
+	must(t, err)
+	must(t, f.c.Write(ctx, prodBucket.Name, Object{Key: "prod.txt"}, strings.NewReader("prod")))
+	return b, prodBucket, binding
+}
+
+func TestArchiveDestroysPreviewStorage(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	f.live(t)
+	os := f.st.Org("org1")
+	b, prodBucket, _ := previewStorageFixture(t, f)
+	run, err := f.m.PrepareRun(ctx, &agentpb.RunContainer{Labels: map[string]string{"berth.org": "org1", "berth.project": "project", "berth.service": "app", "berth.env": f.preview.ID}})
+	must(t, err)
+	if run == nil || run.Env["BERTH_S3_BUCKET"] != b.Name {
+		t.Fatal("preview binding was not injected before archive")
+	}
 	must(t, os.UpdateEnvironmentStatus(ctx, f.preview.ID, core.EnvActive, core.EnvArchiving, "", time.Time{}))
 	if _, err = f.m.Get(ctx, "org1", "project", f.preview.ID); !errors.Is(err, core.ErrNotFound) {
 		t.Fatal("archiving environment still accessible")
 	}
 	must(t, f.m.Reclaim(ctx, "org1", f.preview.ID))
+
+	buckets, err := f.c.Buckets(ctx)
+	must(t, err)
+	if slices.Contains(buckets, b.Name) {
+		t.Fatal("preview bucket survived archive")
+	}
+	if !slices.Contains(buckets, prodBucket.Name) || f.c.objects[prodBucket.Name]["prod.txt"].body != "prod" {
+		t.Fatal("production bucket or object was touched")
+	}
 	if len(f.c.revoked) != 1 || f.c.settings[b.Name].Public {
 		t.Fatal("archive left credentials or anonymous access")
 	}
+	run, err = f.m.PrepareRun(ctx, &agentpb.RunContainer{Labels: map[string]string{"berth.org": "org1", "berth.project": "project", "berth.service": "app", "berth.env": f.preview.ID}})
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		t.Fatal(err)
+	}
+	if run != nil && run.Env["BERTH_S3_BUCKET"] != "" {
+		t.Fatal("archived binding still injects variables")
+	}
+
 	must(t, os.UpdateEnvironmentStatus(ctx, f.preview.ID, core.EnvArchiving, core.EnvArchived, "", time.Time{}))
 	must(t, os.UpdateEnvironmentStatus(ctx, f.preview.ID, core.EnvArchived, core.EnvActive, "", time.Now()))
 	v, err := f.m.Get(ctx, "org1", "project", f.preview.ID)
@@ -651,23 +700,46 @@ func TestArchiveResumeCannotRestorePreviousStorageGeneration(t *testing.T) {
 		t.Fatal("previous generation resurfaced")
 	}
 	if _, err = f.m.ResolveBucket(ctx, "org1", "project", f.preview.ID, b.ID); !errors.Is(err, core.ErrNotFound) {
-		t.Fatal("retired bucket could be resolved")
+		t.Fatal("destroyed bucket could be resolved")
 	}
-	if _, err = f.m.CreateBucket(ctx, "org1", "project", f.preview.ID, BucketInput{Name: b.Name}, "user"); err == nil {
-		t.Fatal("old bucket name reused")
+	if _, err = f.m.CreateBucket(ctx, "org1", "project", f.preview.ID, BucketInput{Name: b.Name}, "user"); err != nil {
+		t.Fatalf("resumed preview could not recreate its bucket: %v", err)
 	}
-	ok, err := f.m.PublicBucket(ctx, "org1", "project", b.Name)
+}
+
+func TestArchiveBackendErrorKeepsRecordsAndRetries(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	f.live(t)
+	os := f.st.Org("org1")
+	b, _, _ := previewStorageFixture(t, f)
+	must(t, os.UpdateEnvironmentStatus(ctx, f.preview.ID, core.EnvActive, core.EnvArchiving, "", time.Time{}))
+	f.c.deleteErr = errors.New("backend unavailable")
+	if err := f.m.Reclaim(ctx, "org1", f.preview.ID); err == nil {
+		t.Fatal("backend failure reported as success")
+	}
+	d, err := load(ctx, os, "project")
 	must(t, err)
-	if ok {
-		t.Fatal("old public URL revived")
-	}
-	if _, err = f.c.Stat(ctx, b.Name, "missing"); !errors.Is(err, core.ErrNotFound) {
-		t.Fatal(err)
+	if !slices.ContainsFunc(d.Buckets, func(x Bucket) bool { return x.ID == b.ID }) {
+		t.Fatal("bucket record dropped while backend still holds it")
 	}
 	buckets, err := f.c.Buckets(ctx)
 	must(t, err)
 	if !slices.Contains(buckets, b.Name) {
-		t.Fatal("archive destroyed retained bucket")
+		t.Fatal("bucket removed despite backend failure")
+	}
+	f.c.deleteErr = nil
+	must(t, f.m.Reclaim(ctx, "org1", f.preview.ID))
+	must(t, f.m.Reclaim(ctx, "org1", f.preview.ID))
+	d, err = load(ctx, os, "project")
+	must(t, err)
+	if slices.ContainsFunc(d.Buckets, func(x Bucket) bool { return x.EnvironmentID == f.preview.ID }) {
+		t.Fatal("preview bucket record survived a completed reclaim")
+	}
+	buckets, err = f.c.Buckets(ctx)
+	must(t, err)
+	if slices.Contains(buckets, b.Name) {
+		t.Fatal("preview bucket survived a retried reclaim")
 	}
 }
 

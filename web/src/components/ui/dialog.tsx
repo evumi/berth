@@ -3,35 +3,87 @@ import { Dialog as D } from 'radix-ui'
 import { X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
-export const Dialog = D.Root
+const ReturnFocus = React.createContext<React.RefObject<HTMLElement | null> | null>(null)
+
+export function Dialog({ open, defaultOpen, onOpenChange, ...props }: React.ComponentProps<typeof D.Root>) {
+  const [internalOpen, setInternalOpen] = React.useState(defaultOpen ?? false)
+  const visible = open ?? internalOpen
+  const wasOpen = React.useRef(false)
+  const opener = React.useRef<HTMLElement | null>(null)
+  // Capture before portal mounting and field autofocus, including controlled openings.
+  if (visible && !wasOpen.current && typeof document !== 'undefined') opener.current = returnTarget()
+  wasOpen.current = visible
+  return <ReturnFocus.Provider value={opener}><D.Root {...props} open={visible} onOpenChange={(value) => {
+    if (open === undefined) setInternalOpen(value)
+    onOpenChange?.(value)
+  }} /></ReturnFocus.Provider>
+}
 export const DialogTrigger = D.Trigger
 export const DialogClose = D.Close
 
+// A menu item disappears when it opens a dialog; return to its persistent trigger instead.
+function returnTarget(): HTMLElement | null {
+  const active = document.activeElement
+  if (!(active instanceof HTMLElement) || active === document.body) return null
+  const menu = active.closest('[role="menu"]')
+  const trigger = menu?.getAttribute('aria-labelledby')
+  return trigger ? document.getElementById(trigger) : active
+}
+
+type DialogContentProps = {
+  title: React.ReactNode
+  description?: React.ReactNode
+  children?: React.ReactNode
+  footer?: React.ReactNode
+  className?: string
+  dismissible?: boolean
+  onOpenAutoFocus?: (event: Event) => void
+  onCloseAutoFocus?: (event: Event) => void
+}
+
+// Mount the surface inside the portal so each opening captures focus before child autofocus.
+export function DialogContent(props: DialogContentProps) {
+  return <D.Portal><DialogSurface {...props} /></D.Portal>
+}
+
 // A bottom sheet on phones, a centered 480 px card from sm up.
-export function DialogContent({
+function DialogSurface({
   title,
   description,
   children,
   className,
   footer,
   onCloseAutoFocus,
-}: {
-  title: React.ReactNode
-  description?: React.ReactNode
-  children?: React.ReactNode
-  footer?: React.ReactNode
-  className?: string
-  onCloseAutoFocus?: (event: Event) => void
-}) {
+  onOpenAutoFocus,
+  dismissible = true,
+}: DialogContentProps) {
+  const returnFocus = React.useContext(ReturnFocus)
+  const [opener] = React.useState(() => returnFocus?.current ?? returnTarget())
+  const content = React.useRef<HTMLDivElement>(null)
   return (
-    <D.Portal>
+    <>
       <D.Overlay className="fixed inset-0 z-50 bg-overlay data-[state=open]:animate-fade-in" />
       <D.Content
-        onCloseAutoFocus={onCloseAutoFocus}
+        ref={content}
+        onOpenAutoFocus={onOpenAutoFocus}
+        onCloseAutoFocus={(event) => {
+          if (onCloseAutoFocus) {
+            onCloseAutoFocus(event)
+            return
+          }
+          event.preventDefault()
+          if (!opener?.isConnected || opener.closest('[inert]') || !opener.getClientRects().length) return
+          // A replacement dialog/menu owns focus; a parent overlay may still receive it.
+          const other = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [role="menu"][data-state="open"]'))
+            .some((element) => element !== content.current && !element.contains(opener))
+          if (!other) opener.focus({ preventScroll: true })
+        }}
+        onPointerDownOutside={(event) => { if (!dismissible) event.preventDefault() }}
+        onInteractOutside={(event) => { if (!dismissible) event.preventDefault() }}
         // In a code editor that keeps Tab for indenting, the first Esc releases Tab (WCAG 2.1.2)
         // instead of closing the dialog and dropping what was typed; the next Esc closes it.
         onEscapeKeyDown={(e) => {
-          if (e.target instanceof HTMLElement && e.target.dataset.codeEditor === 'capture') {
+          if (!dismissible || (e.target instanceof HTMLElement && e.target.dataset.codeEditor === 'capture')) {
             // Radix listens during capture; let the editor receive Esc and release Tab.
             e.preventDefault()
           } else {
@@ -53,7 +105,7 @@ export function DialogContent({
               <D.Description className="sr-only">{typeof title === 'string' ? title : ''}</D.Description>
             )}
           </div>
-          <D.Close className="grid size-8 shrink-0 place-items-center rounded-full text-subtitle transition-colors hover:bg-tertiary-hover hover:text-title">
+          <D.Close disabled={!dismissible} className="grid size-8 shrink-0 place-items-center rounded-full text-subtitle transition-colors hover:bg-tertiary-hover hover:text-title">
             <X className="size-4" />
             <span className="sr-only">Close</span>
           </D.Close>
@@ -67,6 +119,6 @@ export function DialogContent({
           <div className="flex flex-col-reverse gap-2 px-4 pb-4 pt-1 sm:flex-row sm:justify-end">{footer}</div>
         )}
       </D.Content>
-    </D.Portal>
+    </>
   )
 }

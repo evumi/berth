@@ -10,15 +10,32 @@ export const MenuRadioGroup = M.RadioGroup
 export function MenuContent({
   className,
   align = 'start',
+  onCloseAutoFocus,
   ...props
 }: React.ComponentProps<typeof M.Content>) {
+  const content = React.useRef<HTMLDivElement>(null)
+  const trigger = React.useRef<HTMLElement | null>(null)
   return (
     <M.Portal>
       <M.Content
+        ref={(element) => {
+          content.current = element
+          const id = element?.getAttribute('aria-labelledby')
+          if (id) trigger.current = document.getElementById(id)
+        }}
+        onCloseAutoFocus={(event) => {
+          onCloseAutoFocus?.(event)
+          if (event.defaultPrevented) return
+          // Menu dismissal must not take focus back out of the dialog its item just opened.
+          const replacement = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [role="menu"][data-state="open"]'))
+            .some((element) => element !== content.current && !element.contains(trigger.current))
+          if (replacement) event.preventDefault()
+        }}
         align={align}
         sideOffset={6}
+        collisionPadding={8}
         className={cn(
-          'z-50 min-w-52 overflow-hidden rounded-lg bg-surface-medium p-1 shadow-popover ring-[0.5px] ring-border-light data-[state=open]:animate-pop-in',
+          'z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-52 overflow-x-hidden overflow-y-auto rounded-lg bg-surface-medium p-1 shadow-popover ring-[0.5px] ring-border-light data-[state=open]:animate-pop-in',
           className,
         )}
         {...props}
@@ -28,7 +45,7 @@ export function MenuContent({
 }
 
 const itemCls =
-  'relative flex min-h-9 cursor-default select-none items-center gap-2 rounded-md px-2 py-2 text-base text-body outline-none data-[disabled]:text-disabled data-[highlighted]:bg-fill-weak [&_svg]:size-4 [&_svg]:shrink-0 [&_svg]:text-subtitle'
+  'relative flex min-h-9 cursor-default select-none items-center gap-2 rounded-md px-2 py-2 text-base text-body outline-none focus-visible:shadow-none data-[disabled]:text-disabled data-[highlighted]:bg-fill-weak [&_svg]:size-4 [&_svg]:shrink-0 [&_svg]:text-subtitle'
 
 export function MenuItem({ className, ...props }: React.ComponentProps<typeof M.Item>) {
   return <M.Item className={cn(itemCls, className)} {...props} />

@@ -25,6 +25,7 @@ import { CodeBlock } from '@/components/code-block'
 import { JsonDiffView } from '@/components/json-diff-view'
 import { jsonErrorLine, lineAt } from '@/lib/code-edit'
 import { EnvTabs } from '@/components/env-tabs'
+import { CapabilityViews } from '@/components/capability-views'
 import { envLabel, visibleEnvs } from '@/components/preview'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
@@ -58,8 +59,6 @@ function ConfigPage() {
     <>
       <PageHeader title={t.config.title} description={t.config.description} />
       <EnvTabs envs={shown} current={env?.id} onSelect={select} />
-      <Callout>{t.config.notSecrets}</Callout>
-      {!canWrite && <Callout>{t.config.readonly}</Callout>}
       {env && <ConfigEditor key={env.id} org={org} project={projectId} env={env} canWrite={canWrite} />}
     </>
   )
@@ -76,6 +75,7 @@ function ConfigEditor({ org, project, env, canWrite }: { org: string; project: s
   const [conflict, setConflict] = React.useState(false)
   const [warnings, setWarnings] = React.useState<ConfigWarning[] | null>(null)
   const [serverError, setServerError] = React.useState('')
+  const [view, setView] = React.useState<'edit' | 'history' | 'docs'>('edit')
 
   // The editor starts from the stored document and follows it while there are no local edits.
   React.useEffect(() => {
@@ -148,8 +148,26 @@ function ConfigEditor({ org, project, env, canWrite }: { org: string; project: s
   const envName = envLabel(t, env)
 
   return (
-    <>
-      {base.version === 0 && <EmptyIntro />}
+    <CapabilityViews value={view} onChange={setView} label={t.config.title} options={[
+      { value: 'edit', label: <>{t.config.editTab}{dirty && <span aria-hidden className="size-1.5 rounded-full bg-warning" />}</> },
+      { value: 'history', label: t.config.history },
+      { value: 'docs', label: t.capabilityViews.documentation },
+    ]}>
+      {view === 'docs' && <ConfigUsage />}
+      {view === 'history' && <HistorySection
+        org={org}
+        project={project}
+        env={env}
+        current={base.version}
+        currentDoc={stored}
+        canWrite={canWrite}
+        onRolledBack={(d) => { applySaved(d, t.config.rolledBack(d.version)); setView('edit') }}
+        onError={onWriteError}
+      />}
+      {view === 'edit' && <>
+      <Callout>{t.config.notSecrets}</Callout>
+      {!canWrite && <Callout>{t.config.readonly}</Callout>}
+      {base.version === 0 && <EmptyIntro onUsage={() => setView('docs')} />}
       {warnings && warnings.length > 0 && <WarningList warnings={warnings} />}
       {conflict && (
         <Callout
@@ -237,17 +255,8 @@ function ConfigEditor({ org, project, env, canWrite }: { org: string; project: s
         />
       )}
 
-      <HistorySection
-        org={org}
-        project={project}
-        env={env}
-        current={base.version}
-        currentDoc={stored}
-        canWrite={canWrite}
-        onRolledBack={(d) => applySaved(d, t.config.rolledBack(d.version))}
-        onError={onWriteError}
-      />
-    </>
+      </>}
+    </CapabilityViews>
   )
 }
 
@@ -318,7 +327,7 @@ function WarningList({ warnings }: { warnings: ConfigWarning[] }) {
   )
 }
 
-function EmptyIntro() {
+function EmptyIntro({ onUsage }: { onUsage: () => void }) {
   const t = useT()
   return (
     <Card className="flex flex-col gap-3 p-4 sm:p-5" data-testid="config-empty">
@@ -331,13 +340,20 @@ function EmptyIntro() {
           <p className="mt-0.5 font-desc text-base text-description">{t.config.emptyBody}</p>
         </div>
       </div>
-      <div className="flex flex-col gap-2">
-        <h3 className="text-base font-medium text-title">{t.config.howTitle}</h3>
-        <p className="font-desc text-sm text-description">{t.config.howBody}</p>
-        <CodeBlock code={CONFIG_SNIPPET} language="javascript" label="JavaScript" testId="config-snippet" />
-        <p className="font-desc text-sm text-description">{t.config.howEtag}</p>
-      </div>
+      <Button size="sm" className="self-start" onClick={onUsage}>{t.config.howTitle}</Button>
     </Card>
+  )
+}
+
+function ConfigUsage() {
+  const t = useT()
+  return (
+    <section aria-labelledby="cfg-usage" className="flex flex-col gap-2">
+      <h2 id="cfg-usage" className="text-lg font-medium text-title">{t.config.howTitle}</h2>
+      <p className="font-desc text-sm text-description">{t.config.howBody}</p>
+      <CodeBlock code={CONFIG_SNIPPET} language="javascript" label="JavaScript" testId="config-snippet" />
+      <p className="font-desc text-sm text-description">{t.config.howEtag}</p>
+    </section>
   )
 }
 

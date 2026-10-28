@@ -14,8 +14,8 @@ func GitDocument(database string) (*store.WorkerDocument, error) {
 	if database == "" {
 		database = "sqlite"
 	}
-	if database != "sqlite" && database != "libsql" {
-		return nil, fmt.Errorf("database must be sqlite or libsql: %w", core.ErrInvalid)
+	if database != "none" && database != "sqlite" && database != "libsql" {
+		return nil, fmt.Errorf("database must be none, sqlite or libsql: %w", core.ErrInvalid)
 	}
 	sum := sha256.Sum256([]byte("git\x00" + database))
 	return &store.WorkerDocument{Revision: hex.EncodeToString(sum[:]), Files: []store.WorkerFile{}, Dependencies: map[string]string{}, Database: database, Mode: store.WorkerModeGit}, nil
@@ -38,7 +38,7 @@ func ConfigureService(svc *core.Service, database string, src *core.Source) {
 	// A stable named volume is reserved even for remote mode, so versions cannot accidentally
 	// inherit another environment's data and later changes never remove an existing volume.
 	svc.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
-	if src != nil && database == "libsql" {
+	if database == "none" || src != nil && database == "libsql" {
 		svc.Stateful, svc.Volumes = false, nil
 	}
 	svc.Health.Path = "/__berth/health"

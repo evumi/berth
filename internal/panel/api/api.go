@@ -123,6 +123,8 @@ type Deps struct {
 	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
 	Capabilities  Capabilities
 	ObjectStorage ObjectStorage
+	// D2 is the project's D2 database service (d2.go). Nil: 503.
+	D2 D2
 	// Queues manages queues and alarms (queues.go; needs Capabilities). Nil: 503.
 	Queues Queues
 	// Cron is the project Cron manager (cron.go). Nil: 503.
@@ -352,6 +354,7 @@ func (s *server) routes() http.Handler {
 				s.capabilityRoutes(r)
 				s.queueRoutes(r)
 				s.storageRoutes(r)
+				s.d2Routes(r)
 				s.cronRoutes(r)
 				s.apiTokenRoutes(r)
 			})

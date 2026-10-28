@@ -1,3 +1,4 @@
+import { selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 import { zh } from '../src/i18n/zh'
 
@@ -55,7 +56,7 @@ test.describe('Cron page', () => {
     await page.goto(`${PAGE}?cron=on`)
     await page.getByRole('button', { name: c.add }).click()
     const d = dialog(page)
-    await d.getByLabel(c.dialog.service).selectOption('svc_api')
+    await selectOption(d.getByLabel(c.dialog.service), 'svc_api')
     await d.getByLabel(c.dialog.name, { exact: true }).fill('reindex')
     await d.getByRole('button', { name: c.dialog.presets.hourly }).click()
     await expect(d.getByTestId('cron-next-runs').getByRole('listitem')).toHaveCount(5)
@@ -80,7 +81,7 @@ test.describe('Cron page', () => {
     await expect(row(page, 'reindex')).toContainText('每小时第 00 分')
 
     await page.getByRole('button', { name: c.add }).click()
-    await d.getByLabel(c.dialog.service).selectOption('svc_web')
+    await selectOption(d.getByLabel(c.dialog.service), 'svc_web')
     await d.getByLabel(c.dialog.name, { exact: true }).fill('ping')
     await d.getByRole('textbox', { name: c.dialog.schedule }).fill('*/10 * * * *')
     await d.getByRole('radio', { name: c.dialog.kindHttp }).click()
@@ -97,7 +98,7 @@ test.describe('Cron page', () => {
     await page.goto(`${PAGE}?cron=on`)
     await page.getByRole('button', { name: c.add }).click()
     const d = dialog(page)
-    await d.getByLabel(c.dialog.service).selectOption('svc_api')
+    await selectOption(d.getByLabel(c.dialog.service), 'svc_api')
     await d.getByLabel(c.dialog.name, { exact: true }).fill('bad name!')
     await d.getByRole('textbox', { name: c.dialog.schedule }).fill('61 * * * *')
     await expect(d.getByText('minute: 61 is outside 0-59')).toBeVisible()
@@ -107,7 +108,7 @@ test.describe('Cron page', () => {
 
     // main-db is stateful with volumes: the dialog switches to HTTP and warns; forcing a command
     // gets the API's 422 on target.kind.
-    await d.getByLabel(c.dialog.service).selectOption('svc_pg')
+    await selectOption(d.getByLabel(c.dialog.service), 'svc_pg')
     await expect(d.getByRole('radio', { name: c.dialog.kindHttp })).toHaveAttribute('aria-checked', 'true')
     await d.getByRole('radio', { name: c.dialog.kindCommand }).click()
     await expect(d.getByText(c.dialog.statefulHint)).toBeVisible()
@@ -198,14 +199,14 @@ test.describe('Cron page', () => {
 
   test('environments: previews show only the jobs that run there', async ({ page }) => {
     await page.goto(`${PAGE}?cron=on`)
-    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
+    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
     await expect(page).toHaveURL(/env=env_shop_pr42/)
     await expect(page.getByText(c.previewNote)).toBeVisible()
     await expect(row(page, 'smoke-test')).toBeVisible()
     await expect(row(page, 'cleanup')).toHaveCount(0)
     await expect(row(page, 'smoke-test')).toContainText(c.runStatus.succeeded)
     // The sleeping preview has no live deployment of web.
-    await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr38')
+    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr38')
     await expect(row(page, 'smoke-test')).toContainText(c.paused.no_deployment)
   })
 

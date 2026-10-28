@@ -86,6 +86,7 @@ type Manager struct {
 	Teardown Teardown
 	Deploys  Kicker
 	Push     EnvPusher
+	D2       D2Enabler
 	// MessagesPerDay limits queue messages and alarms per environment and day (0: the
 	// default, negative: none).
 	MessagesPerDay int
@@ -165,6 +166,13 @@ type View struct {
 	Queues  State      `json:"queues"`
 	Alarms  State      `json:"alarms"`
 	Valkey  ValkeyView `json:"valkey"`
+	// D2 is the project's hidden libSQL database. It is not settable through PUT (Set refuses it).
+	D2 State `json:"d2"`
+}
+
+// D2Enabler reports whether a project has its D2 database (internal/panel/d2).
+type D2Enabler interface {
+	Enabled(ctx context.Context, orgID, projectID string) (bool, error)
 }
 
 // Get returns the project's capabilities and Valkey.
@@ -187,6 +195,11 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 			v.Alarms.Enabled = true
 		case core.CapabilityStorage:
 			v.Storage.Enabled = true
+		}
+	}
+	if m.D2 != nil {
+		if v.D2.Enabled, err = m.D2.Enabled(ctx, orgID, projectID); err != nil {
+			return nil, err
 		}
 	}
 	v.Valkey = ValkeyView{Status: "none", MemoryLimitMB: m.memoryMB()}

@@ -109,6 +109,7 @@ type importResult struct {
 	Deployment *core.Deployment   `json:"deployment,omitempty"`
 	Planned    []*compose.Planned `json:"planned,omitempty"`
 	Database   *core.Service      `json:"database,omitempty"`
+	D2         bool               `json:"d2,omitempty"`
 	Warnings   []compose.Warning  `json:"warnings"`
 }
 
@@ -211,7 +212,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	in := &templates.Installer{
-		Store: s.d.Store, Importer: s.importer(), Databases: s.d.P2.Databases,
+		Store: s.d.Store, Importer: s.importer(), Databases: s.d.P2.Databases, D2: s.d.D2,
 		Quota: func(ctx2 context.Context, os store.OrgStore, svcs ...*core.Service) error {
 			return s.quotaChecker().CheckServices(ctx2, os, svcs...)
 		},
@@ -250,7 +251,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if dryRun(r) {
-		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, Warnings: res.Warnings, Preview: res.Preview, Deployment: res.Deployment})
+		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Deployment: res.Deployment})
 		return
 	}
 	for _, c := range res.Services {
@@ -259,7 +260,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 	if res.Database != nil {
 		s.audit(r, os, "service.create", "service:"+res.Database.ID, map[string]any{"name": res.Database.Name, "project_id": p.ID, "template": tpl.ID})
 	}
-	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, Warnings: res.Warnings, Preview: res.Preview, Deployment: res.Deployment})
+	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Deployment: res.Deployment})
 }
 
 // ---------- database services ----------
@@ -323,6 +324,7 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		return
 	}
 	svc := req.Service
+	svc.OwnerServiceID = ""
 	svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = "", os.OrgID(), p.ID, s.now()
 	if svc.Name == "" {
 		svc.Name = svc.Source.DatabaseKind

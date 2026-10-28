@@ -44,8 +44,8 @@ func WriteApp(dir string, a App) (string, error) {
 			return "", errors.New("worker: invalid path in berth.json's worker section")
 		}
 	}
-	if a.Database != "sqlite" && a.Database != "libsql" {
-		return "", errors.New("worker: database must be sqlite or libsql")
+	if a.Database != "none" && a.Database != "sqlite" && a.Database != "libsql" {
+		return "", errors.New("worker: database must be none, sqlite or libsql")
 	}
 	if _, err := os.Lstat(filepath.Join(dir, AppDir)); err == nil {
 		return "", fmt.Errorf("worker: the repository must not contain %s/; Berth adds its runner there", AppDir)

@@ -163,7 +163,7 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
       />
       <CardBody className={cn('grid min-w-0 gap-8 p-5', (s.available || s.publishing) && !s.dev && '@[56rem]/updates:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]')}>
         <div className="flex min-w-0 flex-col gap-4">
-          <dl className={cn('grid min-w-0 gap-5 @[28rem]/updates:grid-cols-2', (s.available || s.publishing) && !s.dev && '@[56rem]/updates:grid-cols-1')}>
+          <dl className="flex min-w-0 flex-col divide-y divide-border-light" data-testid="update-versions">
             <VersionTile label={t.updates.current} value={fmtVersion(s.current)} badge={s.dev ? <Badge tone="warn">{t.updates.devBuild}</Badge> : null} />
             <VersionTile
               label={t.updates.latest}
@@ -230,9 +230,9 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
 
 function VersionTile({ label, value, badge }: { label: string; value: string; badge?: React.ReactNode }) {
   return (
-    <div className="min-w-0 rounded-lg bg-fill-weak p-5">
-      <dt className="font-desc text-sm text-description">{label}</dt>
-      <dd className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+    <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4 gap-y-2 py-4 first:pt-0 last:pb-0">
+      <dt className="font-desc text-base text-description">{label}</dt>
+      <dd className="flex min-w-0 flex-wrap items-center gap-2">
         <span title={value} className="min-w-0 truncate font-mono text-2xl font-medium text-title">{value}</span>
         {badge}
       </dd>
@@ -564,7 +564,7 @@ function ManualCommand({ command }: { command: string }) {
 
 function SettingRow({ icon: Icon, title, hint, control }: { icon?: LucideIcon; title: string; hint: string; control: React.ReactNode }) {
   return (
-    <label className="flex cursor-pointer items-start justify-between gap-4 rounded-lg bg-fill-weak p-3.5 transition-colors hover:bg-fill">
+    <label className="flex cursor-pointer items-start justify-between gap-4 border-t border-border-light py-4">
       <span className="min-w-0">
         <span className="flex items-center gap-1.5 text-base font-medium text-title">
           {Icon && <Icon className="size-4 text-description" />}
@@ -620,7 +620,7 @@ function SettingsCard({ s }: { s: UpdateStatus }) {
           }
         />
         <form
-          className="flex flex-col gap-2 rounded-lg bg-fill-weak p-3.5"
+          className="flex flex-col gap-3 border-t border-border-light py-4"
           onSubmit={(e) => {
             e.preventDefault()
             if (startOk && endOk && dirty) save.mutate({ window_start: start.trim(), window_end: end.trim() })

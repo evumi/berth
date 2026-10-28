@@ -348,8 +348,8 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 	n, domains := 0, false
 	for i := range svcs {
 		svc := &svcs[i]
-		if svc.Platform != "" {
-			continue // the project's Valkey runs in production only; previews have their own ACL users
+		if svc.Platform != "" && svc.Platform != core.PlatformD2 {
+			continue // Valkey and object storage run in production only; D2 gets a database per preview
 		}
 		ofPR := OfPR(svc, repoID)
 		d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "pr", CreatedBy: createdBy}

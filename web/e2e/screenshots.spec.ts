@@ -1,3 +1,4 @@
+import { selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 
 // Each case owns its page/mock state and writes a distinct screenshot path.
@@ -83,12 +84,12 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(page.locator('select option').filter({ hasText: /PR #31/ })).toHaveCount(0)
         await expect(page.getByRole('heading', { name: /预览环境/ })).toBeVisible()
         await shot(page, n('03-project'))
-        await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr45')
+        await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr45')
         await expect(page.getByText('来自 fork 的 PR，批准后才会部署；批准前请先看代码')).toBeVisible()
         await expect(page.getByRole('button', { name: '批准部署' })).toBeVisible()
         await shot(page, n('03b-project-preview-approval'))
         if (!darkOnly) {
-          await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr38')
+          await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr38')
           await expect(page.getByText('已暂停，可手动唤醒')).toBeVisible()
           await shot(page, n('03c-project-preview-sleeping'))
         }
@@ -181,8 +182,10 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(page.getByRole('heading', { name: '配置', exact: true })).toBeVisible()
         await expect(page.getByText('这些值看起来像机密')).toBeVisible()
         await expect(page.getByText('stripe_secret_key', { exact: true })).toBeVisible()
-        await expect(page.getByTestId('config-history').getByRole('listitem')).toHaveCount(4)
         await shot(page, n('40-config-editor'))
+        await page.getByRole('tab', { name: '历史版本' }).click()
+        await expect(page.getByTestId('config-history').getByRole('listitem')).toHaveCount(4)
+        await page.getByRole('tab', { name: '编辑' }).click()
         // Edit, then review the diff.
         const editor = page.getByTestId('config-editor')
         const doc = JSON.parse(await editor.inputValue())
@@ -201,6 +204,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         const put = await mockRequest(page, 'PUT', /\/environments\/env_shop_prod\/config$/)
         expect(put.body.base_version).toBe(4)
         expect(put.body.document.maintenance).toEqual({ enabled: false })
+        await page.getByRole('tab', { name: '历史版本' }).click()
         await expect(page.getByTestId('config-history').getByRole('listitem')).toHaveCount(5)
         // Roll back to version 2.
         await page.getByTestId('config-history').getByRole('listitem').filter({ hasText: '版本 2' }).getByRole('button', { name: '回滚' }).click()
@@ -209,6 +213,9 @@ for (const [vp, size] of Object.entries(viewports)) {
         await page.getByRole('dialog').getByRole('button', { name: '回滚' }).click()
         const rb = await mockRequest(page, 'POST', /\/config\/rollback$/)
         expect(rb.body).toEqual({ version: 2, base_version: 5 })
+        // Rollback lands back in the editor; the new version shows up in history.
+        await expect(page.getByRole('tab', { name: '编辑' })).toHaveAttribute('aria-selected', 'true')
+        await page.getByRole('tab', { name: '历史版本' }).click()
         await expect(page.getByText('回滚到版本 2', { exact: true })).toBeVisible()
       })
 
@@ -216,7 +223,9 @@ for (const [vp, size] of Object.entries(viewports)) {
         await prep(page, theme)
         await page.goto(`${ORG}/projects/prj_shop/config?env=env_shop_pr38`)
         await expect(page.getByTestId('config-empty')).toBeVisible()
+        await page.getByRole('tab', { name: '历史版本' }).click()
         await expect(page.getByText('还没有保存过版本。')).toBeVisible()
+        await page.getByRole('tab', { name: '编辑' }).click()
         await page.getByTestId('config-editor').fill('{"bad key": 1}')
         await expect(page.getByText(/键「bad key」不合规/)).toBeVisible()
         await expect(page.getByRole('button', { name: '检查改动' })).toBeDisabled()
@@ -283,7 +292,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(dialog.getByText('已撤销', { exact: true })).toBeVisible()
         await shot(page, n('32-share-links'), false)
         if (darkOnly) return
-        await dialog.getByLabel('有效期').selectOption('72')
+        await selectOption(dialog.getByLabel('有效期'), '72')
         await dialog.getByRole('button', { name: '创建链接' }).click()
         expect((await mockRequest(page, 'POST', /\/environments\/env_shop_pr42\/share-links$/)).body).toEqual({ ttl_hours: 72 })
         await expect(dialog.getByText('链接已创建，只会显示这一次')).toBeVisible()
@@ -677,7 +686,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         if (darkOnly) return
         await page.getByRole('button', { name: '立即备份' }).click()
         await expect(page.getByText('进行中')).toBeVisible()
-        await page.getByLabel('每日自动备份').selectOption('5')
+        await selectOption(page.getByLabel('每日自动备份'), '5')
         expect((await mockRequest(page, 'PUT', /\/backup-schedule$/)).body).toEqual({ hour: 5 })
       })
 
@@ -1072,7 +1081,7 @@ for (const [vp, size] of Object.entries(viewports)) {
           await shot(page, s('60-cron-new'), false)
           if (darkOnly) return
           await page.keyboard.press('Escape')
-          await page.getByRole('combobox', { name: /环境|Environment/, exact: true }).selectOption('env_shop_pr42')
+          await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
           await expect(page.getByTestId('cron-jobs').getByText('smoke-test', { exact: true })).toBeVisible()
           await shot(page, s('61-cron-preview'))
           await page.goto(`${ORG}/projects/prj_shop/cron?cron=off`)
@@ -1101,7 +1110,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(page.getByTestId('queue-deliveries').getByText('成功').first()).toBeVisible()
         await expect(page.getByTestId('queue-chart').locator('svg').first()).toBeVisible()
         await shot(page, n('60-queue-detail'))
-        await page.getByRole('tab', { name: /死信/ }).click()
+        await page.getByRole('radio', { name: /死信/ }).click()
         await expect(page.getByTestId('queue-dlq').getByRole('row')).toHaveCount(4)
         await page.getByTestId('queue-dlq').getByRole('checkbox', { name: /^选择 / }).first().check()
         await shot(page, n('61-queue-dlq'))
@@ -1133,7 +1142,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(page.getByTestId('alarm-pending').getByText('order:5521:expire')).toBeVisible()
         await shot(page, n('65-alarms'))
         if (darkOnly) return
-        await page.getByRole('tab', { name: /失败/ }).click()
+        await page.getByRole('radio', { name: /失败/ }).click()
         await expect(page.getByTestId('alarm-dead').getByText('order:5400:expire')).toBeVisible()
         await shot(page, n('66-alarms-failed'))
         await page.getByTestId('alarm-target').getByRole('button', { name: '修改' }).click()

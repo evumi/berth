@@ -2269,9 +2269,10 @@ an explicitly bound application/environment. Values enter normal redaction and m
 they are not ordinary readable project variables. IAM grants enumerate data actions on exact
 bucket/object ARNs and use VaultS3's policy-only key mode. Application deletion and closed
 previews revoke bindings; the periodic reconciler retries cleanup. Preview Reclaim is also
-part of the archive barrier: identities are revoked, public policies closed, targets stopped
-and bucket records retired before the same environment ID may resume. Old bucket names stay
-reserved with retained files, preventing resumed applications from inheriting old data. Disable preserves services
+part of the archive barrier: identities are revoked, public policies closed, and replica
+copies stopped. It then empties and deletes the environment's buckets, and forgets their
+records and bindings. Backend failures keep the record so archival stays pending and retries.
+A resumed preview with the same environment ID starts with no buckets. Disable preserves services
 and volumes, revokes keys, disables tracked public policies, and cancels synchronization.
 
 One preferred `s3.<org>.<base-domain>` endpoint is allocated per source, with deterministic
@@ -2316,6 +2317,28 @@ proxy environment variables disabled. Internal clients only dial a healthy sourc
 backend whose address matches its online node; this exception does not relax generic backup
 endpoint SSRF checks.
 
+## D2 project databases
+
+`internal/panel/d2` owns the opt-in `d2` capability. Enabling it creates one visible libSQL
+database service (`Platform: core.PlatformD2`) through `databases.Manager.Create`, so
+credentials, link variables, backups and the workbench reuse the database code. A per-project
+lock serializes enable, disable and binding changes. Enable holds the org quota lock across the quota
+check and the insert. Template installs call `Attach` inside their own transaction, so the
+template's Worker and its D2 binding commit together or not at all. Blank Worker creation
+with `d2: true` uses the same transaction. A newly created database records its immutable
+`services.owner_service_id`; the owner's binding cannot be removed. Service deletion
+recursively tears down owned services before deleting the owner row, retaining tombstones
+on failure for retry. Existing resources do not acquire ownership merely by being bound.
+
+Unlike the Valkey and object storage, D2 runs in every environment. The preview manager
+deploys it like a regular database. A preview gets fresh credentials and an empty volume on
+its first deployment, and preview teardown and archive remove that volume with the rest of
+the environment. Enabling D2 deploys it to production and every running preview; sleeping
+and archived previews get theirs when they wake. Bound services receive `LIBSQL_URL` and
+`LIBSQL_AUTH_TOKEN` per environment through `PrepareDeploy`; the values never appear in the
+D2 view. Disable unbinds every service, then deletes the service through the normal
+teardown, which removes every environment's volume.
+
 ## 26. Project Workers
 
 A `worker` service uses an editor source snapshot rather than Git. `worker_projects` points to
@@ -2335,6 +2358,8 @@ requires a validated `berth.json.worker`, a committed Bun lockfile and package m
 then creates a reserved `.berth` overlay in the checkout. The app retains its own dependencies;
 the runner uses its bundled SDK. Build/install executes only inside BuildKit, with build
 secrets mounted through the secret provider. Inline revision/lock pinning remains separate.
+The cloud-function creation UI uses `none` when D2 is unchecked: no database starter,
+SQLite environment variable, or persistent volume is added. Existing SQLite Workers remain supported.
 Git SQLite retains the data volume and node pinning; Git libSQL has no volume and may run
 predeploy. Managed libSQL links gate predeploy on a healthy live instance in the same
 environment; waiting parks the deployment slot and honors cancellation/timeouts. The Git workbench displays repository and commit metadata instead of an editor.
@@ -2441,3 +2466,11 @@ write_outcome_unknown, with retry disabled. Trusted agent rejections before exec
 Browsing and SQL use separate per-user minute budgets (120 and 60), independent of secret
 reveals; throttled responses include Retry-After. Audits hold only request metadata; engine errors are replaced with
 fixed messages. No SQL history or row values are persisted by this feature.
+
+Service-created object storage records the owning service in its persisted storage document;
+new buckets on an existing source record their own owner. Default owned bindings cannot be
+removed. Service deletion runs the blocking storage cleanup hook before removing the owner:
+a managed source created for that service and its node replicas are deleted, while a
+pre-existing source retains its unrelated buckets. Failures retain the tombstone and ownership
+record for retry. Preview removal purges only that environment's buckets and node replica data.
+Externally configured S3 replica destinations remain user-owned and are not purged.

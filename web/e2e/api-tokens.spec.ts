@@ -1,3 +1,4 @@
+import { selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 import { zh } from '../src/i18n/zh'
 
@@ -57,7 +58,7 @@ test('create a token: the secret is shown once, then listed by prefix and revoke
   await expect(dlg.getByRole('alert')).toHaveText(T.permissionsError)
   await dlg.getByLabel(T.perm['queues:send']).check()
   await dlg.getByLabel(T.perm['queues:consume']).check()
-  await dlg.getByLabel(T.expiry).selectOption('30')
+  await selectOption(dlg.getByLabel(T.expiry), '30')
   await dlg.getByRole('button', { name: T.create }).click()
 
   const req = await lastRequest(page, 'POST', /\/projects\/prj_shop\/api-tokens$/)
@@ -90,7 +91,7 @@ test('viewers see the tokens read-only', async ({ page }) => {
 
 test('the Queues page shows the Cloudflare SDK / REST snippet with the project id', async ({ page }) => {
   await page.goto(`${ORG}/projects/prj_shop/queues`)
-  await page.getByRole('tab', { name: zh.capabilityViews.usage, exact: true }).click()
+  await page.getByRole('tab', { name: zh.capabilityViews.documentation, exact: true }).click()
   const card = page.getByTestId('queue-cf-usage')
   await expect(card).toContainText(zh.queues.cf.title)
   await expect(page.getByTestId('queue-cf-account')).toHaveText('prj_shop')

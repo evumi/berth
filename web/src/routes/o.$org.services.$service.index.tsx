@@ -7,11 +7,9 @@ import {
   ArrowUpRight,
   Ban,
   CircleCheck,
-  Database,
   GitBranch,
   GitCommitHorizontal,
   Info,
-  Lock,
   Package,
   Radio,
   Rocket,
@@ -29,7 +27,6 @@ import { can, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { DeployStatusBadge, Dot, Mono, Segmented, statusTone } from '@/components/common'
 import { SourceLine } from '@/components/source'
-import type { DeployStatus } from '@/lib/types'
 import { ConfirmDialog } from '@/components/confirm'
 import { DeployProgress, deployDuration, useDeploymentDetail, useDeploymentStream } from '@/components/deploy'
 import {
@@ -125,7 +122,11 @@ function OverviewTab() {
             />
           ) : (
             <Card className="rounded-xl">
-              <EmptyState icon={Rocket} title={t.deployments.emptyTitle} body={svc.source.type === 'worker' ? w.deployFromWorkspace : t.deployments.emptyBody} />
+              <EmptyState
+                icon={env.status === 'pending_approval' ? ShieldCheck : Rocket}
+                title={t.deployments.emptyTitle}
+                body={env.status === 'pending_approval' ? t.preview.forkWarnTitle : svc.source.type === 'worker' ? w.deployFromWorkspace : t.deployments.emptyBody}
+              />
             </Card>
           )}
 
@@ -177,66 +178,6 @@ function OverviewTab() {
   )
 }
 
-/** The page the service serves, drawn (not captured): browser chrome, an abstract layout, the status. */
-function PreviewFrame({ host, status, db }: { host?: string; status: DeployStatus | 'none'; db: boolean }) {
-  const t = useT()
-  const dim = status !== 'live'
-  return (
-    <div className="overflow-hidden rounded-lg border border-border-light bg-surface shadow-xs">
-      <div className="flex h-8 items-center gap-2 border-b border-border-light bg-fill-weak px-3">
-        <span className="flex gap-1.5" aria-hidden>
-          <span className="size-2.5 rounded-full bg-fill-strong" />
-          <span className="size-2.5 rounded-full bg-fill-strong" />
-          <span className="size-2.5 rounded-full bg-fill-strong" />
-        </span>
-        <span className="mx-auto flex h-5 min-w-0 max-w-[75%] items-center gap-1.5 rounded-full bg-surface px-2.5 font-mono text-[11px] text-description ring-1 ring-border-light">
-          {db ? <Database className="size-3 shrink-0" /> : <Lock className="size-3 shrink-0" />}
-          <span className="truncate">{host || t.service.noAddress}</span>
-        </span>
-      </div>
-      <div className="pearl relative aspect-[16/10] overflow-hidden" aria-hidden>
-        <div className="pearl-mesh" />
-        <div className="pearl-luster" />
-        <div className={cn('absolute inset-0 flex flex-col gap-[7%] p-[7%] transition-opacity', dim && 'opacity-45 grayscale')}>
-          {db ? (
-            <div className="m-auto grid w-1/2 gap-[10%]">
-              {[0, 1, 2].map((i) => (
-                <div key={i} className="h-[18%] min-h-5 rounded-[50%] border-2 border-white/80 bg-white/45 shadow-sm" />
-              ))}
-            </div>
-          ) : (
-            <>
-              <div className="flex items-center justify-between">
-                <span className="h-2.5 w-[18%] rounded-full bg-[#1d1d1c]/70" />
-                <span className="flex gap-2">
-                  <span className="h-2 w-8 rounded-full bg-white/80" />
-                  <span className="h-2 w-8 rounded-full bg-white/80" />
-                  <span className="h-2 w-10 rounded-full bg-[#1d1d1c]/70" />
-                </span>
-              </div>
-              <div className="flex flex-col gap-2">
-                <span className="h-3.5 w-[62%] rounded-full bg-[#1d1d1c]/75" />
-                <span className="h-3.5 w-[44%] rounded-full bg-[#1d1d1c]/75" />
-                <span className="mt-1 h-2 w-[52%] rounded-full bg-white/85" />
-              </div>
-              <div className="mt-auto grid grid-cols-3 gap-[4%]">
-                {[0, 1, 2].map((i) => (
-                  <span key={i} className="aspect-[4/3] rounded-md border border-white/70 bg-white/55 shadow-sm" />
-                ))}
-              </div>
-            </>
-          )}
-        </div>
-        {dim && (
-          <div className="absolute inset-0 grid place-items-center">
-            <DeployStatusBadge status={status} size="lg" className="shadow-popover" />
-          </div>
-        )}
-      </div>
-    </div>
-  )
-}
-
 function OverviewItem({ label, children, className }: { label: React.ReactNode; children: React.ReactNode; className?: string }) {
   return (
     <div className={cn('grid min-w-0 grid-cols-1 items-start gap-x-5 gap-y-2 @[26rem]/overview:grid-cols-[5.5rem_minmax(0,1fr)]', className)}>
@@ -253,20 +194,14 @@ function Overview({ org, dep, loading }: { org: string; dep?: Deployment; loadin
   const userName = useUserName(org)
   const { svc, env } = useServiceEnv()
   const db = svc.source.type === 'database'
-  const list = useQuery(q.services(org, svc.project_id))
-  const summary = list.data?.items.find((x) => x.id === svc.id)
-  const st = summary ? serviceStatusFor(summary, env.id) : undefined
   const domains = useQuery({ ...q.domains(org, svc.id, env.id), enabled: !db })
   const hosts = (domains.data?.items ?? []).map((d) => d.hostname)
-  const primary = st?.url ? st.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : hosts[0]
   // What the page serves now: the live deployment's status, else the latest one's.
   const status = dep?.status ?? 'none'
   const branch = svc.source.type === 'git' ? svc.source.branch : undefined
   return (
     <Card className="@container/overview rounded-xl p-5">
-      <div className="grid min-w-0 items-start gap-7 @[48rem]/overview:grid-cols-[minmax(0,4fr)_minmax(0,6fr)]">
-        <PreviewFrame host={primary} status={status} db={db} />
-        <dl className="grid min-w-0 content-start gap-5">
+        <dl className="grid min-w-0 content-start gap-4">
           <OverviewItem label={t.deployments.current}>
             {loading ? (
               <Skeleton className="h-4 w-40" />
@@ -349,7 +284,6 @@ function Overview({ org, dep, loading }: { org: string; dep?: Deployment; loadin
             )}
           </OverviewItem>
         </dl>
-      </div>
     </Card>
   )
 }

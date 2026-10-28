@@ -10,7 +10,6 @@ import {
   LayoutDashboard,
   Rocket,
   Terminal,
-  ArrowLeft,
   Braces,
   Clock,
   Database,
@@ -20,11 +19,9 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   SlidersHorizontal,
-  ArrowRight,
   ArrowUpCircle,
   Boxes,
   Check,
-  ChevronsUpDown,
   ChevronDown,
   RefreshCw,
   CircleHelp,
@@ -54,7 +51,7 @@ import { commandKeyHint, isCommandShortcut, otherOverlayOpen } from '@/lib/keys'
 import { dismissVersion, dismissedVersion, fmtVersion } from '@/lib/updates'
 import { setTheme, useTheme, type ThemePref } from '@/lib/theme'
 import { setLang, useLang, useT, errorText } from '@/i18n'
-import { Lockup, Logo } from './common'
+import { Lockup, Logo, PageTitleSlotProvider } from './common'
 import { Button } from './ui/button'
 import { Kbd } from './ui/badge'
 import { Dialog, DialogContent } from './ui/dialog'
@@ -71,6 +68,7 @@ import {
 } from './ui/menu'
 import { Skeleton, toast } from './ui/feedback'
 import { useWorkerText } from './worker/text'
+import { ScopeSwitcher, TeamMark } from './scope-switcher'
 
 export function useMe(): Me {
   const { data } = useSuspenseQuery(q.me())
@@ -89,23 +87,7 @@ export function can(role: Role, level: Role) {
 }
 
 /** Pages use the available width up to 1600 px; reading sections may constrain further. */
-export const containerCls = 'mx-auto w-full max-w-[1600px] min-w-0 px-4 sm:px-7 xl:px-9'
-
-function OrgAvatar({ name, className }: { name: string; className?: string }) {
-  // Stable hue per org name so the switcher is recognisable at a glance; muted to sit with the
-  // warm neutrals.
-  let h = 0
-  for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360
-  return (
-    <span
-      className={cn('grid size-5 shrink-0 place-items-center rounded-full text-[10px] font-semibold text-white', className)}
-      style={{ background: `linear-gradient(135deg, oklch(0.66 0.1 ${h}), oklch(0.5 0.11 ${(h + 40) % 360}))` }}
-      aria-hidden
-    >
-      {name.slice(0, 1).toUpperCase()}
-    </span>
-  )
-}
+export const containerCls = 'mx-auto w-full max-w-[1600px] min-w-0 px-4 sm:px-6'
 
 function NewOrgDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const t = useT()
@@ -151,166 +133,15 @@ function NewOrgDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v:
   )
 }
 
-// ---------- Header: "Berth / team ▾ / project ▾ / service ▾" ----------
+// ---------- Sidebar scope switchers ----------
 
-function Slash() {
-  return (
-    <svg viewBox="0 0 16 24" className="h-6 w-4 shrink-0 text-divider" aria-hidden>
-      <path d="M11 3 5 21" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-    </svg>
-  )
-}
-
-/** One breadcrumb switcher: the name links to the scope, the chevron opens a list of siblings. */
-function CrumbSwitcher({
-  link,
-  label,
-  menuLabel,
-  children,
-  current,
-}: {
-  link: React.ReactElement
-  label: string
-  menuLabel: string
-  children: React.ReactNode
-  current?: boolean
-}) {
-  return (
-    <span className={cn('flex min-w-0 items-center', current ? 'shrink' : 'shrink-[2]')}>
-      <span className="min-w-0 truncate rounded-full px-1.5 py-1 text-base font-medium text-title transition-colors hover:bg-fill-weak [&>a]:min-w-0">
-        {link}
-      </span>
-      <Menu>
-        <MenuTrigger asChild>
-          <button
-            type="button"
-            aria-label={`${menuLabel}: ${label}`}
-            className="grid h-7 w-5 shrink-0 place-items-center rounded-full text-helper transition-colors hover:bg-fill-weak hover:text-title data-[state=open]:bg-fill-weak"
-          >
-            <ChevronsUpDown className="size-3.5" />
-          </button>
-        </MenuTrigger>
-        <MenuContent className="w-64">{children}</MenuContent>
-      </Menu>
-    </span>
-  )
-}
-
-function OrgCrumb({ org }: { org: string }) {
-  const t = useT()
+function SidebarScopeSwitcher({ org, project, service, compact }: { org: string; project?: string; service?: string; compact: boolean }) {
   const me = useMe()
-  const navigate = useNavigate()
-  const current = me.orgs.find((m) => m.org.id === org)
   const [creating, setCreating] = React.useState(false)
-  const name = current?.org.name ?? 'Berth'
-  return (
-    <>
-      <CrumbSwitcher
-        label={name}
-        menuLabel={t.nav.switchOrg}
-        link={
-          <Link to="/o/$org" params={{ org }} className="flex min-w-0 items-center gap-2">
-            <OrgAvatar name={name} />
-            <span className="truncate">{name}</span>
-            {current && (
-              <span className="hidden shrink-0 rounded-full border border-border-light px-1.5 text-[11px] font-medium leading-4 text-description md:inline">
-                {t.roles[current.role]}
-              </span>
-            )}
-          </Link>
-        }
-      >
-        <MenuLabel>{t.nav.switchOrg}</MenuLabel>
-        <MenuRadioGroup value={org} onValueChange={(v) => navigate({ to: '/o/$org', params: { org: v } })}>
-          {me.orgs.map((m) => (
-            <MenuRadioItem key={m.org.id} value={m.org.id}>
-              <OrgAvatar name={m.org.name} />
-              <span className="min-w-0 flex-1 truncate">{m.org.name}</span>
-              <span className="text-xs text-description">{t.roles[m.role]}</span>
-            </MenuRadioItem>
-          ))}
-        </MenuRadioGroup>
-        <MenuSeparator />
-        <MenuItem onSelect={() => setCreating(true)}>
-          <Plus />
-          {t.nav.newOrg}
-        </MenuItem>
-      </CrumbSwitcher>
-      <NewOrgDialog open={creating} onOpenChange={setCreating} />
-    </>
-  )
-}
-
-function ProjectCrumb({ org, project, current }: { org: string; project: string; current: boolean }) {
-  const t = useT()
-  const navigate = useNavigate()
-  const { data: p } = useQuery(q.project(org, project))
-  const { data: list } = useQuery(q.projects(org))
-  const name = p?.name ?? '…'
-  return (
-    <CrumbSwitcher
-      current={current}
-      label={name}
-      menuLabel={t.nav.switchProject}
-      link={
-        <Link to="/o/$org/projects/$project" params={{ org, project }} className="flex min-w-0 items-center gap-2">
-          <FolderKanban className="size-4 shrink-0 text-description" strokeWidth={1.8} />
-          <span className="truncate">{name}</span>
-        </Link>
-      }
-    >
-      <MenuLabel>{t.nav.switchProject}</MenuLabel>
-      {(list?.items ?? []).map((x) => (
-        <MenuItem key={x.id} onSelect={() => navigate({ to: '/o/$org/projects/$project', params: { org, project: x.id } })}>
-          <FolderKanban />
-          <span className="min-w-0 flex-1 truncate">{x.name}</span>
-          {x.id === project && <Check className="!text-title" />}
-        </MenuItem>
-      ))}
-      <MenuSeparator />
-      <MenuItem onSelect={() => navigate({ to: '/o/$org', params: { org } })}>
-        <ArrowRight />
-        {t.nav.allProjects}
-      </MenuItem>
-    </CrumbSwitcher>
-  )
-}
-
-function ServiceCrumb({ org, project, service }: { org: string; project: string; service: string }) {
-  const t = useT()
-  const navigate = useNavigate()
-  const { data: svc } = useQuery(q.service(org, service))
-  const { data: list } = useQuery(q.services(org, project))
-  const name = svc?.name ?? '…'
-  return (
-    <CrumbSwitcher
-      current
-      label={name}
-      menuLabel={t.nav.switchService}
-      link={
-        <Link to="/o/$org/services/$service" params={{ org, service }} className="block truncate font-mono text-sm">
-          {name}
-        </Link>
-      }
-    >
-      <MenuLabel>{t.nav.switchService}</MenuLabel>
-      {(list?.items ?? []).map((x) => (
-        <MenuItem
-          key={x.id}
-          className="font-mono text-sm"
-          onSelect={() => navigate({ to: '/o/$org/services/$service', params: { org, service: x.id } })}
-        >
-          <span className="min-w-0 flex-1 truncate">{x.name}</span>
-          {x.id === service && <Check className="!text-title" />}
-        </MenuItem>
-      ))}
-      <MenuSeparator />
-      <MenuItem onSelect={() => navigate({ to: '/o/$org/projects/$project', params: { org, project } })}>
-        <ArrowRight />
-        {t.nav.allServices}
-      </MenuItem>
-    </CrumbSwitcher>
-  )
+  return <>
+    <ScopeSwitcher org={org} project={project} service={service} compact={compact} orgs={me.orgs} onCreateOrg={() => setCreating(true)} />
+    <NewOrgDialog open={creating} onOpenChange={setCreating} />
+  </>
 }
 
 /** The scope the current URL is in: team, project, or service (whose project comes from the cache). */
@@ -636,7 +467,7 @@ function DrawerScope({
             aria-current={m.org.id === org ? 'page' : undefined}
             className={drawerRowCls}
           >
-            <OrgAvatar name={m.org.name} />
+            <TeamMark name={m.org.name} className="size-5 rounded-[5px] text-[10px]" />
             <span className="min-w-0 flex-1 truncate">{m.org.name}</span>
             {m.org.id === org && <Check className="size-4 text-title" />}
           </Link>
@@ -798,7 +629,7 @@ const PROJECT_SETTINGS_SECTIONS = [
   { path: '/advanced', key: 'advanced', icon: Settings },
 ] as const
 
-export type ProjectTab = 'functions' | 'services' | 'previews' | 'config' | CapabilityTab | 'settings'
+export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 'settings'
 
 /**
  * Which project tab the URL shows: a sub-path (`/config`, `/cron`, `/kv`, `/queues`, `/settings/...`),
@@ -807,25 +638,24 @@ export type ProjectTab = 'functions' | 'services' | 'previews' | 'config' | Capa
 export function projectTabFor(loc: { pathname: string; hash: string }, href: string): ProjectTab | undefined {
   const path = loc.pathname.replace(/\/+$/, '')
   if (path === href + '/settings' || path.startsWith(href + '/settings/')) return 'settings'
-  for (const sub of ['functions', 'config', 'cron', 'kv', 'queues', 'storage'] as const) if (path === `${href}/${sub}`) return sub
+  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage', 'd2'] as const) if (path === `${href}/${sub}`) return sub
   if (path !== href) return undefined
   if (loc.hash.replace(/^#/, '') === 'previews') return 'previews'
   return 'services'
 }
 
 const PROJECT_TAB_PATHS = {
-  functions: '/o/$org/projects/$project/functions',
   config: '/o/$org/projects/$project/config',
   cron: '/o/$org/projects/$project/cron',
   kv: '/o/$org/projects/$project/kv',
   queues: '/o/$org/projects/$project/queues',
   storage: '/o/$org/projects/$project/storage',
+  d2: '/o/$org/projects/$project/d2',
   settings: '/o/$org/projects/$project/settings',
 } as const
 
 function ProjectTabs({ org, project }: { org: string; project: string }) {
   const t = useT()
-  const w = useWorkerText()
   const loc = useRouterState({ select: (s) => ({ pathname: s.location.pathname, hash: s.location.hash }) })
   const tab = projectTabFor(loc, `/o/${org}/projects/${project}`)
   const router = useRouter()
@@ -836,7 +666,6 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
     { key: 'services', label: t.nav.services },
     { key: 'previews', label: t.nav.previews, hash: 'previews' },
     { key: 'config', label: t.nav.config },
-    { key: 'functions', label: w.title },
     ...capabilityTabs(caps.data).map((k) => ({ key: k, label: t.nav[k] })),
     { key: 'settings', label: t.nav.settings },
   ]
@@ -853,7 +682,7 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
             </Link>
           })}
         </SettingsNavGroup>
-        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, functions: Braces, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, settings: Settings }[it.key]
+        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, settings: Settings }[it.key]
         const opts =
           it.key === 'services' || it.key === 'previews'
             ? ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: {} } as const)
@@ -918,11 +747,14 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
     <nav aria-label={svc.name} className="flex min-w-0 flex-col gap-1">
       {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member'))).map((tab) => {
         const Icon = TAB_ICONS[tab.key]
-        if (tab.key === 'functions') return (
-          <Link key={tab.key} to={tab.to} params={{ org, project: svc.project_id }} className={scopeTabCls(false)} title={w.title} aria-label={w.title}>
-            <Icon className="size-4 shrink-0" /><span className="scope-label truncate">{w.title}</span>
-          </Link>
-        )
+        if (tab.key === 'functions') {
+          const active = path.replace(/\/+$/, '') === `/o/${org}/projects/${svc.project_id}/functions`
+          return (
+            <Link key={tab.key} to={tab.to} params={{ org, project: svc.project_id }} activeProps={{ className: '' }} aria-current={active ? 'page' : undefined} className={scopeTabCls(active)} title={w.title} aria-label={w.title}>
+              <Icon className="size-4 shrink-0" /><span className="scope-label truncate">{w.title}</span>
+            </Link>
+          )
+        }
         const href = tab.to.replace('$org', org).replace('$service', service)
         const active = 'exact' in tab ? path === href || path === href + '/' : path.startsWith(href)
         return (
@@ -994,6 +826,13 @@ export function AppShell({ org, children }: { org: string; children: React.React
   const t = useT()
   const me = useMe()
   const { project, service } = useScope(org)
+  // The functions page has no service in its URL; its sidebar is the worker service's nav.
+  const workerService = useQuery({
+    ...q.services(org, project ?? ''),
+    enabled: functionsPage && !!project,
+    select: (list) => list.items.find((s) => s.source.type === 'worker')?.id,
+  })
+  const navService = service ?? (functionsPage ? workerService.data : undefined)
   const [cmd, setCmd] = React.useState(false)
   const [drawer, setDrawer] = React.useState(false)
   const locationKey = useRouterState({ select: (s) => s.location.href })
@@ -1033,14 +872,9 @@ export function AppShell({ org, children }: { org: string; children: React.React
         <Link to="/o/$org" params={{ org }} className="sidebar-brand" aria-label="Berth">
           <Logo className="size-7 shrink-0" /><span className="scope-label text-lg font-semibold text-title">Berth</span>
         </Link>
-        <div className="sidebar-context">
-          {project && <Link to={service ? '/o/$org/projects/$project' : '/o/$org'} params={{ org, project }} className="scope-link mb-3 flex items-center gap-3 px-3 py-2 text-sm text-description" title={service ? t.nav.allServices : t.nav.allProjects} aria-label={service ? t.nav.allServices : t.nav.allProjects}><ArrowLeft className="size-4 shrink-0" /><span className="scope-label truncate">{service ? t.nav.allServices : t.nav.allProjects}</span></Link>}
-          <div className="scope-label min-w-0 px-1 pb-4">
-            {project && service ? <ServiceCrumb org={org} project={project} service={service} /> : project ? <ProjectCrumb org={org} project={project} current /> : <OrgCrumb org={org} />}
-          </div>
-        </div>
+        <div className="sidebar-context mb-4"><SidebarScopeSwitcher org={org} project={project} service={service} compact={rail} /></div>
         <div className="sidebar-navigation">
-          {service ? <ServiceTabs org={org} service={service} /> : <nav aria-label={project ? t.nav.services : current?.org.name ?? 'Berth'} className="flex min-w-0 flex-col gap-1">{project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</nav>}
+          {navService ? <ServiceTabs org={org} service={navService} /> : <nav aria-label={project ? t.nav.services : current?.org.name ?? 'Berth'} className="flex min-w-0 flex-col gap-1">{project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</nav>}
         </div>
         <div className="sidebar-footer">
           <button type="button" onClick={toggleSidebar} aria-label={rail ? t.nav.expandSidebar : t.nav.collapseSidebar} title={rail ? t.nav.expandSidebar : t.nav.collapseSidebar} className="scope-link flex w-full items-center gap-3 rounded-lg px-3 py-2 text-description hover:bg-fill-weak">
@@ -1056,23 +890,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
           <Link to="/o/$org" params={{ org }} className="mr-0.5 shrink-0 rounded-[7px] sm:hidden" aria-label="Berth">
             <Logo className="size-6" />
           </Link>
-          <div className="flex min-w-0 flex-1 items-center">
-            <OrgCrumb org={org} />
-            {/* Phones get the full path in the menu; on a service page between sm and md the
-                service switcher wins the room and the page header links back to the project. */}
-            {project && (
-              <span className={cn('flex min-w-0 items-center', service ? 'max-md:hidden' : 'max-sm:hidden')}>
-                <Slash />
-                <ProjectCrumb org={org} project={project} current={!service} />
-              </span>
-            )}
-            {project && service && (
-              <span className="flex min-w-0 items-center max-sm:hidden">
-                <Slash />
-                <ServiceCrumb org={org} project={project} service={service} />
-              </span>
-            )}
-          </div>
+          <div className="flex-1" />
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
@@ -1117,7 +935,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
                       <div className="truncate font-mono text-xs text-description">{me.user.email}</div>
                     </div>
                   </div>
-                  <div className="flex flex-col gap-1 pb-3">{service ? <ServiceTabs org={org} service={service} /> : project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</div>
+                  <div className="flex flex-col gap-1 pb-3">{navService ? <ServiceTabs org={org} service={navService} /> : project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</div>
                   <DrawerScope org={org} project={project} service={service} onNavigate={() => setDrawer(false)} />
                   <div className="mt-3 flex items-center gap-2 border-t border-border-light px-1 pt-3">
                     <span className="flex-1 text-base text-subtitle">{t.common.theme}</span>
@@ -1134,10 +952,10 @@ export function AppShell({ org, children }: { org: string; children: React.React
           </div>
         </div>
       </header>
-        <main id="content" className={functionsPage ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden' : cn(containerCls, 'app-content flex flex-1 flex-col gap-7 pb-12 pt-7')}>
+        <main id="content" className={functionsPage ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden' : cn(containerCls, 'app-content flex flex-1 flex-col gap-6 pb-12 pt-6')}>
           {!functionsPage && <UpdateBanner org={org} />}
           {/* Leaf routes without pendingComponent must never suspend the shell. */}
-          <React.Suspense fallback={<PageSkeleton />}>{children}</React.Suspense>
+          <PageTitleSlotProvider><React.Suspense fallback={<PageSkeleton />}>{children}</React.Suspense></PageTitleSlotProvider>
         </main>
       </div>
       <CommandMenu org={org} open={cmd} onOpenChange={setCmd} />

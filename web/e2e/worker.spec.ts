@@ -145,17 +145,23 @@ test('mobile dark mode switches panes without overflow; viewers cannot mutate or
   await page.screenshot({ path: 'test-results/worker-mobile-dark.png', fullPage: true })
 })
 
-test('new project Worker template opens a functioning editor', async ({ page }) => {
+test('a new project starts empty; its cloud function is added as a service', async ({ page }) => {
   await page.goto('/o/org_harbor')
   await page.getByRole('button', { name: 'Add New…', exact: true }).click()
   await page.getByRole('menuitem', { name: 'New project', exact: true }).click()
-  await page.getByRole('radio', { name: /Worker TypeScript/ }).check()
+  await expect(page.getByRole('dialog').getByRole('radio')).toHaveCount(0)
   await page.getByRole('textbox', { name: 'Project name', exact: true }).fill('Functions QA')
   await page.getByRole('button', { name: 'Create', exact: true }).click()
+  await expect(page).toHaveURL(/\/projects\/[^/]+$/)
+  expect((await writes(page)).filter((r) => r.path.endsWith('/worker'))).toHaveLength(0)
+  // The mock lives in the page: stay in the app rather than reloading.
+  await page.locator('a[href$="/new"]').first().click()
+  await page.getByRole('radio', { name: /New cloud function/ }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Create', exact: true }).click()
   await expect(page).toHaveURL(/\/functions$/)
   await expect(editor(page)).toContainText('FunctionContext')
   expect((await writes(page)).filter((r) => r.path.endsWith('/worker') && r.method === 'POST')).toHaveLength(1)
-  await expect(page.getByRole('combobox', { name: 'Environment', exact: true })).not.toHaveValue('')
+  await expect(page.getByRole('combobox', { name: 'Environment', exact: true })).not.toHaveAttribute('data-value', '')
   await expect(page.getByRole('heading', { name: 'Functions', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Back to project', exact: true })).toBeVisible()
   await expectViewportWorkspace(page)
@@ -293,14 +299,14 @@ test('Git Worker exposes source details and publishes without an editor revision
   await expect(page.getByRole('button', { name: /Compare source/ })).toHaveCount(0)
 })
 
-test('creates a Git Worker from a public repository', async ({ page }) => {
-  await page.goto(URL)
-  await page.getByRole('combobox', { name: 'Source', exact: true }).selectOption('git')
-  await page.getByRole('button', { name: /public.*URL/i }).click()
-  await page.getByRole('textbox', { name: 'Repository URL', exact: true }).fill('https://github.com/acme/fullstack.git')
-  await page.getByRole('textbox', { name: 'Branch', exact: true }).fill('release')
-  await page.getByRole('button', { name: 'Create Worker', exact: true }).click()
-  await expect(page.getByTestId('worker-git-source')).toContainText('release')
-  const create = (await writes(page)).find((r) => r.method === 'POST' && r.path.endsWith('/worker'))!
-  expect(create.body).toMatchObject({ database: 'sqlite', source: { repo_url: 'https://github.com/acme/fullstack.git', branch: 'release' } })
+test('a git template installs a Git Worker', async ({ page }) => {
+  await page.goto('/o/org_harbor/projects/prj_shop/new')
+  await page.getByRole('radio', { name: /New cloud function/ }).click()
+  await page.getByRole('dialog').getByRole('radio', { name: /^Blog/ }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Next', exact: true }).click()
+  await page.getByRole('dialog').locator('#tv-ADMIN_EMAILS').fill('admin@example.com')
+  await page.getByRole('dialog').getByRole('button', { name: 'Install', exact: true }).click()
+  await expect(page.getByTestId('worker-git-source')).toContainText('berth-template-blog')
+  const install = (await writes(page)).find((r) => r.method === 'POST' && r.path.includes('/templates/'))!
+  expect(install.body).toMatchObject({ variables: { ADMIN_EMAILS: 'admin@example.com' } })
 })

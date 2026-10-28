@@ -6,7 +6,7 @@ export interface WorkerFile { path: string; content: string }
 export interface WorkerSource {
   files: WorkerFile[]
   dependencies: Record<string, string>
-  database: 'sqlite' | 'libsql'
+  database: 'none' | 'sqlite' | 'libsql'
 }
 export interface WorkerGitSource { repo_url: string; branch?: string; subdir?: string; github_repo_id?: number }
 export interface WorkerDocument extends WorkerSource { mode?: 'inline' | 'git'; service: ServiceWithStatus; revision: string }
@@ -29,7 +29,7 @@ export const workerKeys = {
 }
 export const workerApi = {
   get: (org: string, project: string) => request<WorkerDocument>(root(org, project)),
-  create: (org: string, project: string, database: WorkerSource['database'] = 'sqlite', source?: WorkerGitSource) => request<WorkerDocument>(root(org, project), { method: 'POST', body: { database, ...(source ? { source } : {}) } }),
+  create: (org: string, project: string, database: WorkerSource['database'] = 'none', source?: WorkerGitSource, d2 = false) => request<WorkerDocument>(root(org, project), { method: 'POST', body: { database, ...(source ? { source } : {}), ...(d2 ? { d2: true } : {}) } }),
   save: (org: string, project: string, body: WorkerSource & { revision: string }) =>
     request<WorkerDocument>(root(org, project), { method: 'PUT', body }),
   deploy: (org: string, project: string, body: { environment_id: string; revision?: string; ref?: string; source_deployment_id?: string }) =>

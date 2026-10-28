@@ -21,6 +21,8 @@ import (
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/cron"
+	"github.com/evumi/berth/internal/panel/d2"
+	"github.com/evumi/berth/internal/panel/databases"
 	quotapkg "github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
@@ -195,6 +197,7 @@ func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 		DefaultQuotas: quotapkg.Builtin, BaseDomain: "berth.test", Cron: &cron.Manager{Store: db, Box: box}}
 	capMgr := &capabilities.Manager{Store: db, Box: box}
 	d.Capabilities, d.Queues = capMgr, capMgr
+	d.D2 = &d2.Manager{Store: db, Databases: &databases.Manager{Store: db, Secrets: box}}
 	for _, o := range opts {
 		o(&d)
 	}

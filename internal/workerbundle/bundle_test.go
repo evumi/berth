@@ -142,3 +142,19 @@ func TestCatchAllRoutes(t *testing.T) {
 		t.Fatalf("manifest:\n%s", manifest)
 	}
 }
+
+func TestWorkerWithoutDatabaseBuild(t *testing.T) {
+	s := validSource()
+	s.Database = "none"
+	dir, err := Write(t.TempDir(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "BERTH_SQLITE_PATH") || !strings.Contains(string(b), "BERTH_WORKER_DATABASE=none") {
+		t.Fatalf("unexpected database environment: %s", b)
+	}
+}

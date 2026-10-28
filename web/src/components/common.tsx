@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { createPortal } from 'react-dom'
 import { Check, Copy, RefreshCw, TriangleAlert } from 'lucide-react'
 import { StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
@@ -189,6 +190,22 @@ export function CopyButton({
 }
 
 /** The page head inside a page's section: title, a description line, actions on the right. */
+const TitleSlot = React.createContext<{ node: HTMLElement | null; set: (node: HTMLElement | null) => void } | null>(null)
+
+/** Lets page context (the environment) sit beside the page title wherever it is rendered. */
+export function PageTitleSlotProvider({ children }: { children: React.ReactNode }) {
+  const [node, set] = React.useState<HTMLElement | null>(null)
+  const value = React.useMemo(() => ({ node, set }), [node])
+  return <TitleSlot.Provider value={value}>{children}</TitleSlot.Provider>
+}
+
+/** Render `children` beside the page title; inline when the page has no header slot. */
+export function BesideTitle({ children }: { children: React.ReactNode }) {
+  const slot = React.useContext(TitleSlot)
+  if (!slot) return <>{children}</>
+  return slot.node ? createPortal(children, slot.node) : null
+}
+
 export function PageHeader({
   title,
   description,
@@ -202,11 +219,15 @@ export function PageHeader({
   eyebrow?: React.ReactNode
   className?: string
 }) {
+  const slot = React.useContext(TitleSlot)
   return (
     <div className={cn('flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4', className)}>
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         {eyebrow && <div className="text-sm text-description">{eyebrow}</div>}
-        <h1 className="truncate text-3xl font-medium tracking-[-0.01em] text-title max-sm:text-2xl">{title}</h1>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+          <h1 className="min-w-0 truncate text-3xl font-medium tracking-[-0.01em] text-title max-sm:text-2xl">{title}</h1>
+          {slot && <div ref={slot.set} className="flex min-w-0 items-center empty:hidden" />}
+        </div>
         {description && <p className="max-w-2xl text-pretty font-desc text-base text-description">{description}</p>}
       </div>
       {actions && <div className="flex shrink-0 flex-wrap items-center gap-2 max-sm:[&>*]:flex-1 sm:pt-0.5">{actions}</div>}

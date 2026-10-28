@@ -40,6 +40,20 @@ function hourLabel(t: Messages, h: number, lang: 'zh' | 'en') {
   return t.backups.hourLabel(`${String(h).padStart(2, '0')}:00`, local)
 }
 
+function BackupFile({ backup }: { backup: Backup }) {
+  return (
+    <div className="min-w-0 max-w-[28rem]">
+      {backup.object_key && (
+        <div className="flex min-w-0 items-start gap-1">
+          <Mono className="min-w-0 break-all text-xs text-subtitle sm:truncate">{backup.object_key}</Mono>
+          <CopyButton value={backup.object_key} className="shrink-0" />
+        </div>
+      )}
+      {backup.error && <p className="mt-0.5 text-xs text-danger-fg [overflow-wrap:anywhere]">{backup.error}</p>}
+    </div>
+  )
+}
+
 function BackupsTab() {
   const t = useT()
   const lang = useLang()
@@ -88,10 +102,10 @@ function BackupsTab() {
             <div className="text-xs text-description">
               {fmtDateTime(lang, c.getValue())} · {t.backups.trigger[c.row.original.trigger] ?? c.row.original.trigger}
             </div>
-            {/* The file column is hidden below sm; keep the reason visible. */}
-            {c.row.original.error && (
-              <p className="mt-0.5 whitespace-normal text-xs text-danger-fg [overflow-wrap:anywhere] sm:hidden">{c.row.original.error}</p>
-            )}
+            <div className="mt-2 whitespace-normal sm:hidden">
+              <span className="text-xs tabular-nums text-description">{t.backups.columns.size}: {c.row.original.size_bytes ? fmtBytes(c.row.original.size_bytes) : '—'}</span>
+              <BackupFile backup={c.row.original} />
+            </div>
           </div>
         ),
       }),
@@ -101,20 +115,7 @@ function BackupsTab() {
       }),
       col.accessor('object_key', {
         header: t.backups.columns.object,
-        cell: (c) => {
-          const b = c.row.original
-          return (
-            <div className="min-w-0 max-w-[28rem]">
-              {b.object_key && (
-                <div className="flex min-w-0 items-center gap-1">
-                  <Mono className="min-w-0 truncate text-xs text-subtitle">{b.object_key}</Mono>
-                  <CopyButton value={b.object_key} className="shrink-0" />
-                </div>
-              )}
-              {b.error && <p className="mt-0.5 text-xs text-danger-fg [overflow-wrap:anywhere]">{b.error}</p>}
-            </div>
-          )
-        },
+        cell: (c) => <BackupFile backup={c.row.original} />,
       }),
     ],
     [t, lang],
@@ -189,7 +190,7 @@ function BackupsTab() {
         ) : backups.data.items.length === 0 ? (
           <p className="px-5 py-12 text-center font-desc text-base text-description">{t.backups.empty}</p>
         ) : (
-          <DataTable columns={columns} data={backups.data.items} getRowId={(b) => b.id} meta={{ size_bytes: { hideOnMobile: true }, object_key: { hideOnMobile: true } }} />
+          <DataTable className="max-sm:[&_table]:table-fixed" columns={columns} data={backups.data.items} getRowId={(b) => b.id} meta={{ status: { className: 'max-sm:w-28' }, size_bytes: { hideOnMobile: true }, object_key: { hideOnMobile: true } }} />
         )}
       </Card>
 

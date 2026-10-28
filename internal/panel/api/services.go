@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -154,6 +155,7 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	svc.Slug = slugify(svc.Name)
+	svc.OwnerServiceID = ""
 	svc.Defaults()
 	if err := s.normalize(&svc); err != nil {
 		s.writeError(w, r, err)
@@ -326,6 +328,11 @@ func (s *server) deleteService(w http.ResponseWriter, r *http.Request) {
 	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
 	if err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	// A resource created with its service goes when that service is deleted, never on its own.
+	if svc.OwnerServiceID != "" {
+		s.writeError(w, r, fmt.Errorf("%s was created with another service and is deleted with it: %w", svc.Name, core.ErrConflict))
 		return
 	}
 	if s.d.Teardown != nil {

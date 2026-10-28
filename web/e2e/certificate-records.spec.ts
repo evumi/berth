@@ -1,3 +1,4 @@
+import { selectOption } from './select'
 import { test, expect } from '@playwright/test'
 import { zh } from '../src/i18n/zh'
 import { en } from '../src/i18n/en'
@@ -27,23 +28,23 @@ for (const [lang, theme, width] of [['zh', 'light', 1440], ['en', 'dark', 1440],
     await expect(wildcard).toContainText(t.projectHTTPS.renew)
     await expect(wildcard).toContainText("Let's Encrypt")
 
-    await records.getByLabel(h.scope, { exact: true }).selectOption('project')
+    await selectOption(records.getByLabel(h.scope, { exact: true }), 'project')
     await expect(records.getByRole('listitem')).toHaveCount(4)
     await expect(records.getByTestId('certificate-record-record-panel')).toHaveCount(0)
-    await records.getByLabel(h.status, { exact: true }).selectOption('failed')
+    await selectOption(records.getByLabel(h.status, { exact: true }), 'failed')
     await expect(records.getByRole('listitem')).toHaveCount(1)
     const renewal = records.getByTestId('certificate-record-record-shop-renewal')
     await expect(renewal).toContainText(t.projectHTTPS.valid)
     await expect(renewal).toContainText(t.projectHTTPS.retryAt)
     await expect(renewal).toContainText('DNS provider rejected the renewal request.')
-    await records.getByLabel(h.status, { exact: true }).selectOption('')
+    await selectOption(records.getByLabel(h.status, { exact: true }), '')
     await records.getByLabel(h.search, { exact: true }).fill('Project DNS')
     await expect(records.getByRole('listitem')).toHaveCount(2)
     await records.getByLabel(h.search, { exact: true }).fill('no-certificate.invalid')
     await expect(records.getByText(h.noMatches, { exact: true })).toBeVisible()
     await records.getByLabel(h.search, { exact: true }).fill('')
-    await records.getByLabel(h.scope, { exact: true }).selectOption('')
-    await records.getByLabel(h.usage, { exact: true }).selectOption('storage')
+    await selectOption(records.getByLabel(h.scope, { exact: true }), '')
+    await selectOption(records.getByLabel(h.usage, { exact: true }), 'storage')
     await expect(records.getByRole('listitem')).toHaveCount(2)
     await expect(records.getByTestId('certificate-record-group')).toHaveCount(2)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
@@ -61,7 +62,8 @@ test('project owners retain scoped providers and requests without fetching globa
   await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
   await page.goto(project + '&admin=0')
   await expect(page.getByRole('button', { name: en.projectHTTPS.addProvider, exact: true })).toBeVisible()
-  await expect(page.locator('#https-names')).toBeVisible()
+  // Without a provider the request form is replaced by a pointer to add one first.
+  await expect(page.getByText(en.projectHTTPS.needProvider, { exact: true })).toBeVisible()
   await expect(page.getByText(en.projectHTTPS.recordsNotice, { exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: en.projectHTTPS.recordsLink, exact: true })).toHaveCount(0)
   await expect(page.getByTestId('certificate-records')).toHaveCount(0)

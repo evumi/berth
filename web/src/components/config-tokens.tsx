@@ -39,7 +39,7 @@ export function ConfigTokenSettings({ org, project, canWrite }: { org: string; p
   const stillValid = (x: ConfigToken) => !!x.previous_valid_until && Date.parse(x.previous_valid_until) > Date.now()
   return (
     <section className="flex flex-col gap-2" aria-labelledby="p-config-token" data-testid="config-tokens">
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h3 id="p-config-token" className="flex items-center gap-1.5 text-base font-medium text-title">
             <KeyRound className="size-4 text-description" aria-hidden />
@@ -61,7 +61,7 @@ export function ConfigTokenSettings({ org, project, canWrite }: { org: string; p
       ) : items.length === 0 ? (
         <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description">{t.config.tokenEmpty}</p>
       ) : (
-        <ul className="divide-y divide-border-light rounded-lg border border-border-light">
+        <ul className="divide-y divide-border-light">
           {items.map((x) => (
             <li key={x.environment_id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
               <div className="min-w-0">

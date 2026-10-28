@@ -1,3 +1,4 @@
+import { expectSelectValue, selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 import { zh } from '../src/i18n/zh'
 
@@ -100,24 +101,24 @@ test('variables: drafts stay with their environment; switching asks to discard',
   await page.getByPlaceholder(zh.variables.valuePlaceholder).fill('prod-only-value')
 
   const picker = page.getByLabel(zh.service.environment)
-  await picker.selectOption({ label: 'PR #42' })
+  await selectOption(picker, { label: 'PR #42' })
   const dialog = page.getByRole('dialog')
   await expect(dialog.getByText(zh.variables.discardTitle)).toBeVisible()
   // Keep editing: still production, draft still there.
   await dialog.getByRole('button', { name: zh.common.cancel }).click()
   await expect(page).not.toHaveURL(/env=/)
-  await expect(picker).toHaveValue('env_shop_prod')
+  await expectSelectValue(picker, 'env_shop_prod')
   await expect(page.getByPlaceholder('DATABASE_URL')).toHaveValue('PROD_ONLY_KEY')
 
   // Switch for real: the draft is dropped and nothing was written anywhere.
-  await picker.selectOption({ label: 'PR #42' })
+  await selectOption(picker, { label: 'PR #42' })
   await dialog.getByRole('button', { name: zh.variables.discardConfirm }).click()
   await expect(page).toHaveURL(/env=env_shop_pr42/)
   await expect(page.getByPlaceholder('DATABASE_URL')).toHaveCount(0)
   expect(await writes(page, 'PUT', /\/variables$/)).toEqual([])
 
   // Without drafts the picker switches straight away; a draft saved here goes to this env.
-  await picker.selectOption({ label: '生产' })
+  await selectOption(picker, { label: '生产' })
   await expect(page).not.toHaveURL(/env=/)
   await page.getByRole('button', { name: '添加变量' }).first().click()
   await page.getByPlaceholder('DATABASE_URL').fill('PROD_KEY')
@@ -179,12 +180,14 @@ test('logs: the instance filter does not survive an environment switch', async (
   await page.goto(`${ORG}/services/svc_web/logs`)
   await expect(page.getByText('已连接')).toBeVisible()
   const filter = page.getByLabel('所有实例')
-  const option = await filter.locator('option').nth(1).getAttribute('value')
-  await filter.selectOption(option!)
+  await filter.click()
+  const choice = page.getByRole('listbox').getByRole('option').nth(1)
+  const option = await choice.getAttribute('data-value')
+  await choice.click()
   await expect.poll(async () => (await mock(page, (m) => m.logUrls)).at(-1)).toContain(`instance=${option}`)
-  await page.getByLabel(zh.service.environment).selectOption({ label: 'PR #42' })
+  await selectOption(page.getByLabel(zh.service.environment), { label: 'PR #42' })
   await expect(page).toHaveURL(/env=env_shop_pr42/)
-  await expect(filter).toHaveValue('')
+  await expectSelectValue(filter, '')
   await expect.poll(async () => (await mock(page, (m) => m.logUrls)).at(-1)).toContain('environment=env_shop_pr42')
   expect((await mock(page, (m) => m.logUrls)).at(-1)).not.toContain('instance=')
 })
@@ -211,9 +214,8 @@ test('a 401 drops every cached query; signing in starts from an empty cache', as
   expect(await orgKeys()).toBeGreaterThan(0)
   await mock(page, (m) => m.expireSession())
   // Any navigation that loads data now gets the 401 (here: up to the team's overview).
-  // Click in the DOM: the 401 may start redirecting while Playwright is still checking
-  // actionability, which detaches this header link and times the click out.
-  await page.getByRole('banner').getByRole('link', { name: /港湾科技/ }).evaluate((link: HTMLAnchorElement) => link.click())
+  // Use the persistent sidebar home link; scope switches no longer live in the header.
+  await page.locator('aside.app-sidebar').getByRole('link', { name: 'Berth', exact: true }).evaluate((link: HTMLAnchorElement) => link.click())
   await expect(page).toHaveURL(/\/login/)
   await expect.poll(orgKeys).toBe(0)
 

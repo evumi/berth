@@ -416,6 +416,7 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
             {replacing !== c.row.original.id && (
               <div className="mt-1 sm:hidden"><SavedVariable key={`${org}:${env.id}:${c.row.original.id}:${c.row.original.updated_at}:${canWrite}`} org={org} env={env.id} variable={c.row.original} allowed={canWrite} /></div>
             )}
+            <div className="mt-2 sm:hidden"><VariableScope variable={c.row.original} /></div>
             {replacing === c.row.original.id && (
               <div className="sm:hidden">
                 <ReplaceRow org={org} env={env} v={c.row.original} onDone={() => setReplacing(null)} />
@@ -438,19 +439,7 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
       col.display({
         id: 'scope',
         header: t.variables.scope,
-        cell: (c) => {
-          const v = c.row.original
-          return (
-            <div className="flex flex-wrap gap-1">
-              {v.service_id ? (
-                <Chip dashed>{t.variables.scopeService}</Chip>
-              ) : (
-                <Chip className="border-transparent bg-fill-strong text-title">{t.variables.shared}</Chip>
-              )}
-              {v.build_time && <Badge tone="progress">{t.variables.buildTime}</Badge>}
-            </div>
-          )
-        },
+        cell: (c) => <VariableScope variable={c.row.original} />,
       }),
       col.accessor('updated_at', {
         header: '',
@@ -497,6 +486,20 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
         onConfirm={() => deleting && del.mutate(deleting)}
       />
     </>
+  )
+}
+
+function VariableScope({ variable }: { variable: Variable }) {
+  const t = useT()
+  return (
+    <div className="flex flex-wrap gap-1">
+      {variable.service_id ? (
+        <Chip dashed>{t.variables.scopeService}</Chip>
+      ) : (
+        <Chip className="border-transparent bg-fill-strong text-title">{t.variables.shared}</Chip>
+      )}
+      {variable.build_time && <Badge tone="progress">{t.variables.buildTime}</Badge>}
+    </div>
   )
 }
 

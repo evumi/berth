@@ -11,6 +11,8 @@ import (
 // Hooks let P2 packages take part in deployments without the orchestrator knowing them.
 // Every field is optional.
 type Hooks struct {
+	// ServiceResourcesDeleting must succeed before the service row can be removed.
+	ServiceResourcesDeleting func(context.Context, store.OrgStore, *core.Service) ([]string, error)
 	// Prepare runs before a deployment resolves its variables (databases.Manager provisions
 	// credentials and link URLs for environments that do not have them yet). An error fails
 	// the deployment.

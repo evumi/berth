@@ -1,4 +1,4 @@
-import { Checkbox } from '@/components/ui/input'
+import { Checkbox, Input } from '@/components/ui/input'
 import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { GitPullRequest, Link2, PanelBottom, Search, ShieldCheck } from 'lucide-react'
@@ -22,7 +22,7 @@ import { Switch } from './ui/menu'
 // fields, and an optional footer bar with a hint on the left and the action on the right.
 export const SEC_HEAD = 'px-5 pt-5 max-sm:px-4 max-sm:pt-4'
 export const SEC_BODY = 'px-5 pb-5 max-sm:px-4 max-sm:pb-4'
-export const SEC_FOOT = 'min-h-14 justify-between rounded-b-lg bg-fill-weak px-5 py-3 max-sm:px-4'
+export const SEC_FOOT = 'min-h-14 justify-between border-0 bg-transparent px-5 py-3 max-sm:px-4'
 
 /** Optimistic project PATCH: the cache flips at once and rolls back on error. */
 export function useProjectPatch(org: string, project: string) {
@@ -101,7 +101,7 @@ export function ProtectionCards({ org, project, canWrite }: { org: string; proje
   const pr = protectionOf(project)
   const tb = toolbarOf(project)
   const set = (b: ProtectionPatch) => patch.mutate(b)
-  const rows = 'divide-y divide-border-light rounded-lg border border-border-light [&>*]:px-3.5 [&>*]:py-3'
+  const rows = 'divide-y divide-border-light [&>*]:px-3.5 [&>*]:py-3'
   return (
     <>
       <Card>
@@ -138,7 +138,7 @@ export function ShareLinksCard({ org, project, envs, canWrite }: { org: string; 
         {envs.length === 0 ? (
           <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description">{t.projectSettings.shareEmpty}</p>
         ) : (
-          <ul className="divide-y divide-border-light rounded-lg border border-border-light" data-testid="share-link-envs">
+          <ul className="divide-y divide-border-light" data-testid="share-link-envs">
             {envs.map((e) => {
               const prot = envProtected(project, e)
               return (
@@ -219,12 +219,12 @@ export function PreviewCopyKeys({
           {all.length > 6 && (
             <div className="relative border-b border-border-light">
               <Search className="pointer-events-none absolute left-3.5 top-1/2 size-3.5 -translate-y-1/2 text-helper" />
-              <input
+              <Input
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
                 placeholder={t.project.copyKeysFilter}
                 aria-label={t.project.copyKeysFilter}
-                className="h-10 w-full bg-transparent pl-9 pr-3 font-mono text-sm text-title outline-none placeholder:font-sans placeholder:text-helper focus-visible:shadow-[inset_0_0_0_2px_var(--focus)]"
+                className="rounded-none border-0 bg-transparent pl-9 pr-3 font-mono text-sm placeholder:font-sans focus-visible:shadow-[inset_0_0_0_2px_var(--focus)]"
               />
             </div>
           )}

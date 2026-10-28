@@ -3,6 +3,7 @@ import { installWorkerMock } from './worker'
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
 import { installStorageMock, storageMockView } from './storage'
+import { d2Enabled, enableD2, installD2Mock } from './d2'
 import { certificateRecords } from './certificates'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
 import type { Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
@@ -769,7 +770,8 @@ on('DELETE', '/orgs/:org/projects/:project/api-tokens/:id', (m) => {
 })
 
 installStorageMock({ on, json, err, role: () => roleOverride, flag })
-installWorkerMock({ on, json, err, role: () => roleOverride, flag })
+installD2Mock({ on, json, err, role: () => roleOverride, flag })
+const worker = installWorkerMock({ on, json, err, role: () => roleOverride, flag })
 
 // ---------- capabilities (cron, KV, queues, alarms) and KV ----------
 // ?valkey=provisioning → prj_shop's instance stays "provisioning"; ?valkey=failed → it failed.
@@ -794,6 +796,7 @@ function capView(project: string) {
   }
   return {
     storage: { enabled: storageMockView(project, 'env_shop_prod', flag('storage', 'ready')).enabled },
+    d2: { enabled: d2Enabled(project) },
     cron: { enabled: c.cron },
     kv: { enabled: c.kv },
     queues: { enabled: c.queues },
@@ -2046,6 +2049,13 @@ on('POST', '/orgs/:org/projects/:p/templates/:t', (m, b, url) => {
   for (const k of Object.keys(vars)) if (!tpl.variables.some((v) => v.key === k)) return err(422, 'invalid', `unknown variable ${k}`, `variables.${k}`)
   const miss = tpl.variables.find((v) => v.required && !v.generate && !vars[v.key]?.trim())
   if (miss) return err(422, 'invalid', `${miss.key} is required`, `variables.${miss.key}`)
+  if (tpl.kind === 'git') {
+    if (F.services.some((s) => s.project_id === m[2] && s.source.type === 'worker')) return err(409, 'conflict', 'this project already has a worker')
+    if (url.searchParams.get('dry_run')) return json(200, { services: [], planned: [], warnings: [] })
+    const doc = worker.create(m[1]!, m[2]!, { repo_url: tpl.repo ?? '', branch: tpl.branch, subdir: tpl.subdir }, tpl.database ? 'libsql' : 'none')
+    if (tpl.database) enableD2(m[2]!, doc.service.id)
+    return json(201, { services: [doc.service], warnings: [], d2: !!tpl.database })
+  }
   const names = [...tpl.services, ...(tpl.database ? [tpl.database.name] : [])]
   const clash = names.find((n) => F.services.some((s) => s.project_id === m[2] && s.slug === n))
   if (clash) return err(409, 'conflict', `a service named ${clash} already exists in the project`)

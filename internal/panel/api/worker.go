@@ -62,6 +62,9 @@ func starterWorker(database string) workerWrite {
 		{Path: "lib/greeting.ts", Content: "export const greeting = (name: string) => `Hello, ${name}!`;\n"},
 		{Path: "__interceptor__.ts", Content: "import type { FunctionContext, Next, WorkerRuntime } from '@evumi/berth/worker';\n\nexport function onStart(runtime: WorkerRuntime) {\n  runtime.state.set('requests', 0);\n}\n\nexport default async function (ctx: FunctionContext, next: Next) {\n  ctx.runtime.state.set('requests', Number(ctx.runtime.state.get('requests') ?? 0) + 1);\n  const response = await next(ctx);\n  const headers = new Headers(response.headers);\n  headers.set('X-Request-Id', crypto.randomUUID());\n  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });\n}\n"},
 	}}
+	if database == "none" {
+		return req
+	}
 	dbSource := "import { openBunDocumentStore } from '@evumi/berth/documents/bun';\n\nexport const db = await openBunDocumentStore(Bun.env.BERTH_SQLITE_PATH ?? '/data/worker.sqlite');\n"
 	if database == "libsql" {
 		req.Dependencies["@libsql/client"] = "0.17.4"
@@ -116,6 +119,7 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Database string `json:"database"`
+		D2       bool   `json:"d2"`
 		// Source builds the Worker from a Git repository (berth.json "worker" section) instead
 		// of editor files. Only repo_url, branch, subdir and github_repo_id are read.
 		Source *core.Source `json:"source"`
@@ -124,10 +128,17 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if req.D2 {
+		if s.d.D2 == nil {
+			s.writeError(w, r, core.ErrInvalid)
+			return
+		}
+		req.Database = "libsql"
+	}
 	var d *store.WorkerDocument
 	if req.Source != nil {
 		if d, err = workers.GitDocument(req.Database); err != nil {
-			err = invalid("database", "database must be sqlite or libsql")
+			err = invalid("database", "database must be none, sqlite or libsql")
 		}
 	} else {
 		d, err = workerSnapshot(starterWorker(req.Database))
@@ -210,10 +221,16 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 		if err := tx.PutWorkerDocument(ctx, d, ""); err != nil {
 			return err
 		}
-		if reusePreview {
-			return nil
+		if !reusePreview {
+			if err := tx.CreateEnvironment(ctx, &core.Environment{ProjectID: p.ID, Kind: core.EnvPreview, Name: previewName, Status: core.EnvActive, LastActive: s.now()}); err != nil {
+				return err
+			}
 		}
-		return tx.CreateEnvironment(ctx, &core.Environment{ProjectID: p.ID, Kind: core.EnvPreview, Name: previewName, Status: core.EnvActive, LastActive: s.now()})
+		if req.D2 {
+			_, err := s.d.D2.Attach(ctx, st, os.OrgID(), p.ID, svc.ID, s.user(r).ID)
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		s.writeError(w, r, err)

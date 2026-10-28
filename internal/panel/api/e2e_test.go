@@ -79,7 +79,7 @@ func setupWorld(t *testing.T, h *harness) *world {
 	w.svc = svc.ID
 	var svc2 core.Service
 	c.must(201, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/services", map[string]any{
-		"name": "worker", "source": map[string]any{"type": "git", "repo_url": "https://github.com/acme/worker.git", "branch": "main"},
+		"name": "jobs", "source": map[string]any{"type": "git", "repo_url": "https://github.com/acme/jobs.git", "branch": "main"},
 	}, &svc2)
 	w.svc2 = svc2.ID
 

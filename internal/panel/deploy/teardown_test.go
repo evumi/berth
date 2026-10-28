@@ -10,6 +10,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 func withVolumes(s *core.Service) {
@@ -553,5 +554,75 @@ func TestVolumeInUseStaysQueued(t *testing.T) {
 	e.o.flushCleanup("node1")
 	if len(e.removals()) != 0 {
 		t.Fatalf("queue %+v", e.removals())
+	}
+}
+
+func TestDeleteServiceCascadesOwnedResources(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ctx := context.Background()
+	e.service("owner", nil)
+	e.service("d2", func(s *core.Service) { s.OwnerServiceID = "owner"; s.Platform = core.PlatformD2; withVolumes(s) })
+	e.service("unrelated", nil)
+	if _, err := e.o.DeleteService(ctx, e.org, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"owner", "d2"} {
+		if _, err := e.st.Org(e.org).Service(ctx, id); !errors.Is(err, core.ErrNotFound) {
+			t.Fatalf("%s remains: %v", id, err)
+		}
+	}
+	if _, err := e.st.Org(e.org).Service(ctx, "unrelated"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestD2PreviewCleanupPreservesProduction(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ctx := context.Background()
+	pr := e.openPreview("d2-preview")
+	e.service("d2", func(s *core.Service) { s.Platform = core.PlatformD2; withVolumes(s) })
+	prod := e.queueIn("d2", e.env)
+	e.wait(prod.ID, core.DeployLive)
+	preview := e.queueIn("d2", pr)
+	e.wait(preview.ID, core.DeployLive)
+	e.settle()
+	if err := e.o.TeardownEnvironment(ctx, e.org, pr, func(ctx context.Context) error {
+		return e.st.Org(e.org).UpdateEnvironmentStatus(ctx, pr, core.EnvActive, core.EnvDeleted, "", time.Time{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	vols := e.agents.cmds("removevolumes")
+	if len(vols) != 1 || vols[0].msg.GetRemoveVolumes().GetEnvironmentId() != pr {
+		t.Fatalf("wrong environment volumes removed: %+v", vols)
+	}
+	if len(e.runningContainers()) != 1 {
+		t.Fatalf("production should remain: %v", e.runningContainers())
+	}
+	if _, err := e.st.Org(e.org).Service(ctx, "d2"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOwnedCleanupFailureRetainsServiceForRetry(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ctx := context.Background()
+	e.service("owner", nil)
+	fail := true
+	e.o.hooks.ServiceResourcesDeleting = func(context.Context, store.OrgStore, *core.Service) ([]string, error) {
+		if fail {
+			return nil, errors.New("storage unavailable")
+		}
+		return nil, nil
+	}
+	if _, err := e.o.DeleteService(ctx, e.org, "owner"); err == nil {
+		t.Fatal("cleanup failure ignored")
+	}
+	s, err := e.st.Org(e.org).Service(ctx, "owner")
+	if err != nil || !s.Deleting {
+		t.Fatalf("tombstone lost: %+v %v", s, err)
+	}
+	fail = false
+	if _, err := e.o.DeleteService(ctx, e.org, "owner"); err != nil {
+		t.Fatal(err)
 	}
 }

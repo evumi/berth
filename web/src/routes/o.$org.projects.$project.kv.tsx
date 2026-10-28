@@ -21,6 +21,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
 import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
+import { Pagination, useCursorPagination } from '@/components/ui/pagination'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { Field, IconInput, Input } from '@/components/ui/input'
@@ -85,7 +86,7 @@ function KvView({ org, project, caps, canWrite }: { org: string; project: string
           <span className="mt-1 block">{t.caps.failedHint}</span>
         </Callout>
       ) : (
-        env && <KvBrowser key={env.id} org={org} project={project} env={env} canWrite={canWrite} />
+        env && <KvBrowser key={JSON.stringify([org, project, env.id])} org={org} project={project} env={env} canWrite={canWrite} />
       )}
       </>}
       {view === 'connect' && <KvConnect />}
@@ -116,17 +117,24 @@ function KvBrowser({ org, project, env, canWrite }: { org: string; project: stri
   const [deleting, setDeleting] = React.useState<KvItem>()
   const keys = useInfiniteQuery({
     queryKey: [...qk.kv(org, project, env.id), prefix],
-    queryFn: ({ pageParam }) => api.kvKeys(org, project, env.id, { prefix, cursor: pageParam || undefined, limit: PAGE }),
-    initialPageParam: '',
-    getNextPageParam: (last) => last.next || undefined,
+    queryFn: async ({ pageParam }) => {
+      const batch = pageParam.buffered.length
+        ? { items: pageParam.buffered, next: pageParam.cursor }
+        : await api.kvKeys(org, project, env.id, { prefix, cursor: pageParam.cursor || undefined, limit: PAGE })
+      // SCAN's COUNT is a hint: preserve oversized batches without rendering over 50 rows.
+      const buffered = batch.items.slice(PAGE)
+      return { items: batch.items.slice(0, PAGE), next: buffered.length ? 'buffered' : batch.next, cursor: batch.next, buffered }
+    },
+    initialPageParam: { cursor: '', buffered: [] as KvItem[] },
+    getNextPageParam: (last) => last.next ? { cursor: last.cursor, buffered: last.buffered } : undefined,
     retry: false,
-    placeholderData: (prev) => prev,
   })
   // Switched off elsewhere meanwhile: let the page fall back to its "turn on" view.
   React.useEffect(() => {
     if (keys.error instanceof ApiError && keys.error.code === 'capability_disabled') void qc.invalidateQueries({ queryKey: qk.capabilities(org, project) })
   }, [keys.error, qc, org, project])
-  const items = React.useMemo(() => keys.data?.pages.flatMap((p) => p.items) ?? [], [keys.data])
+  const pagination = useCursorPagination(keys, JSON.stringify([org, project, env.id, prefix]))
+  const { items } = pagination
   const del = useMutation({
     mutationFn: (key: string) => api.kvDelete(org, project, env.id, key),
     onSuccess: () => {
@@ -202,45 +210,37 @@ function KvBrowser({ org, project, env, canWrite }: { org: string; project: stri
           </Button>
         )}
       </div>
-      {keys.isError && !(keys.error instanceof ApiError && keys.error.code === 'capability_disabled') ? (
-        <ErrorState error={keys.error} onRetry={() => keys.refetch()} />
-      ) : (
-        <Card data-testid="kv-keys">
-          {keys.isPending ? (
-            <TableSkeleton rows={6} />
-          ) : items.length === 0 ? (
-            prefix ? (
-              <p className="px-4 py-10 text-center font-desc text-base text-description">{t.kv.noMatch(prefix)}</p>
-            ) : (
-              <EmptyState icon={KeyRound} title={t.kv.empty} body={t.kv.emptyHint} />
-            )
+      <Card data-testid="kv-keys">
+        {keys.isError && !(keys.error instanceof ApiError && keys.error.code === 'capability_disabled') && (
+          <ErrorState error={keys.error} onRetry={() => keys.isFetchNextPageError ? keys.fetchNextPage() : keys.refetch()} />
+        )}
+        {keys.isPending ? (
+          <TableSkeleton rows={6} />
+        ) : items.length === 0 ? (
+          !keys.isError && (pagination.hasPrevious || pagination.hasNext ? (
+            <p className="px-4 py-10 text-center font-desc text-base text-description">{t.common.pagination.emptyPage}</p>
+          ) : prefix ? (
+            <p className="px-4 py-10 text-center font-desc text-base text-description">{t.kv.noMatch(prefix)}</p>
           ) : (
-            <>
-              <DataTable
-                columns={columns}
-                data={items}
-                getRowId={(k) => k.key}
-                onRowClick={canWrite ? (k) => setEditing(k) : undefined}
-                meta={{
-                  key: { className: 'w-full max-w-0' },
-                  type: { hideOnMobile: true },
-                  size: { hideOnMobile: true, className: 'text-right' },
-                  ttl_seconds: { className: 'w-0' },
-                  actions: { className: 'w-0' },
-                }}
-              />
-              <div className="flex min-h-12 items-center justify-between gap-3 border-t border-border-light px-4 py-2">
-                <span className="font-desc text-sm tabular-nums text-description">{t.kv.count(items.length, !!keys.hasNextPage)}</span>
-                {keys.hasNextPage && (
-                  <Button size="sm" loading={keys.isFetchingNextPage} onClick={() => keys.fetchNextPage()}>
-                    {t.kv.loadMore}
-                  </Button>
-                )}
-              </div>
-            </>
-          )}
-        </Card>
-      )}
+            <EmptyState icon={KeyRound} title={t.kv.empty} body={t.kv.emptyHint} />
+          ))
+        ) : (
+          <DataTable
+            columns={columns}
+            data={items}
+            getRowId={(k) => k.key}
+            onRowClick={canWrite ? (k) => setEditing(k) : undefined}
+            meta={{
+              key: { className: 'w-full max-w-0' },
+              type: { hideOnMobile: true },
+              size: { hideOnMobile: true, className: 'text-right' },
+              ttl_seconds: { className: 'w-0' },
+              actions: { className: 'w-0' },
+            }}
+          />
+        )}
+        {keys.data && <Pagination {...pagination} loading={keys.isFetching || del.isPending || input !== prefix} onPrevious={pagination.previous} onNext={pagination.next} />}
+      </Card>
       {editing && (
         <KvKeyDialog
           org={org}

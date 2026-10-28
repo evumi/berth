@@ -27,15 +27,21 @@ func (m *Manager) Bind(ctx context.Context, org, project, env string, in Binding
 	if err = enabled(d); err != nil {
 		return nil, err
 	}
+	if err := validateOwner(ctx, os, project, d.OwnerServiceID); err != nil {
+		return nil, err
+	}
 	b, err := bucket(d, e.ID, in.Bucket)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateOwner(ctx, os, project, b.OwnerServiceID); err != nil {
 		return nil, err
 	}
 	svc, err := os.Service(ctx, in.ServiceID)
 	if err != nil {
 		return nil, err
 	}
-	if svc.ProjectID != project || svc.Platform != "" || svc.ID == d.ServiceID {
+	if svc.Deleting || svc.ProjectID != project || svc.Platform != "" || svc.ID == d.ServiceID {
 		return nil, core.ErrNotFound
 	}
 	for _, x := range d.Bindings {
@@ -51,7 +57,7 @@ func (m *Manager) Bind(ctx context.Context, org, project, env string, in Binding
 		return nil, err
 	}
 	id := ids.New("sbind")
-	r := bindingRecord{Binding: Binding{ID: id, ServiceID: svc.ID, EnvironmentID: e.ID, Bucket: b.ID, Permission: in.Permission, Status: "active", CreatedAt: m.now()}, User: id, Policy: id}
+	r := bindingRecord{Binding: Binding{Locked: b.OwnerServiceID == svc.ID || d.OwnerServiceID == svc.ID, ID: id, ServiceID: svc.ID, EnvironmentID: e.ID, Bucket: b.ID, Permission: in.Permission, Status: "active", CreatedAt: m.now()}, User: id, Policy: id}
 	cred, err := c.Grant(ctx, r.User, r.Policy, b.Name, r.Permission)
 	if err != nil {
 		return nil, upstreamError(err)
@@ -86,6 +92,9 @@ func (m *Manager) Unbind(ctx context.Context, org, project, env, id string) erro
 		r := &d.Bindings[i]
 		if r.ID != id || r.EnvironmentID != e.ID {
 			continue
+		}
+		if r.Locked {
+			return core.ErrConflict
 		}
 		if r.Status == "revoked" {
 			return nil

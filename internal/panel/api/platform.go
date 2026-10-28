@@ -28,12 +28,12 @@ func hidden(id string) error { return fmt.Errorf("service %s: %w", id, core.ErrN
 
 func (o userOrg) platform(ctx context.Context, serviceID string) bool {
 	svc, err := o.OrgStore.Service(ctx, serviceID)
-	return err == nil && svc.Platform != ""
+	return err == nil && svc.Platform != "" && svc.Platform != core.PlatformD2
 }
 
 func (o userOrg) Service(ctx context.Context, id string) (*core.Service, error) {
 	svc, err := o.OrgStore.Service(ctx, id)
-	if err == nil && svc.Platform != "" {
+	if err == nil && svc.Platform != "" && svc.Platform != core.PlatformD2 {
 		return nil, hidden(id)
 	}
 	return svc, err
@@ -42,7 +42,7 @@ func (o userOrg) Service(ctx context.Context, id string) (*core.Service, error) 
 func visible(svcs []core.Service) []core.Service {
 	out := svcs[:0]
 	for _, s := range svcs {
-		if s.Platform == "" {
+		if s.Platform == "" || s.Platform == core.PlatformD2 {
 			out = append(out, s)
 		}
 	}

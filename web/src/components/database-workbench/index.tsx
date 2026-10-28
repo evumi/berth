@@ -2,7 +2,7 @@ import * as React from 'react'
 import { Tabs } from 'radix-ui'
 import { Play, Square, Table2, RefreshCw } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
-import type { DatabaseRows, DatabaseQueryResult, Environment, Service } from '@/lib/types'
+import type { DatabaseRows, DatabaseQueryInput, DatabaseQueryResult, Environment, Service } from '@/lib/types'
 import { useLang, useT } from '@/i18n'
 import { Button } from '@/components/ui/button'
 import { Checkbox, Input } from '@/components/ui/input'
@@ -55,7 +55,12 @@ function ResultTable({ columns, rows }: { columns: string[]; rows: (string | nul
 const PRE_EXECUTION = new Set(['invalid', 'database_busy', 'database_permission', 'rate_limited', 'forbidden', 'unauthorized', 'not_found', 'unavailable'])
 export const rejectedBeforeExecution = (e: unknown) => e instanceof ApiError && e.envelope && PRE_EXECUTION.has(e.code)
 
-export function DatabaseWorkbench({ org, service, environment, owner }: { org: string; service: Service; environment: Environment; owner: boolean }) {
+export type DatabaseSource = {
+  browse: (body: { collection?: string; schema?: string; offset?: number; cursor?: string }, signal?: AbortSignal) => Promise<DatabaseRows>
+  query: (body: DatabaseQueryInput, signal?: AbortSignal) => Promise<DatabaseQueryResult>
+}
+
+export function DatabaseWorkbench({ org, service, environment, owner, source }: { org: string; service: Pick<Service, 'id' | 'name'> & { source: { database_kind?: string } }; environment: Environment; owner: boolean; source?: DatabaseSource }) {
   const h = useT().databaseData, w = copy[useLang()]
   const [tablesOpen, setTablesOpen] = React.useState(false)
   const [tableFocus, setTableFocus] = React.useState(0)
@@ -136,7 +141,7 @@ export function DatabaseWorkbench({ org, service, environment, owner }: { org: s
     const control = begin(list ? 'list' : 'data')
     if (list) setObjects(null); else { setData(null); setPosition(p) }
     try {
-      const response = await api.browseDatabase(org, service.id, environment.id, p, control.signal)
+      const response = source ? await source.browse(p, control.signal) : await api.browseDatabase(org, service.id, environment.id, p, control.signal)
       if (!control.signal.aborted && pending.current === control) {
         if (list) {
           setObjects(response); setListOffset(p.offset ?? 0)
@@ -193,7 +198,8 @@ export function DatabaseWorkbench({ org, service, environment, owner }: { org: s
     const control = begin('sql')
     pendingWrite.current = mode === 'write'
     try {
-      const response = await api.queryDatabase(org, service.id, environment.id, { sql, mode, ...(mode === 'write' ? { confirm_write: true } : {}) }, control.signal)
+      const body: DatabaseQueryInput = { sql, mode, ...(mode === 'write' ? { confirm_write: true } : {}) }
+      const response = source ? await source.query(body, control.signal) : await api.queryDatabase(org, service.id, environment.id, body, control.signal)
       if (!control.signal.aborted) {
         setResult(response)
         if (mode === 'write') setData(null)

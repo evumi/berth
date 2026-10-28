@@ -64,11 +64,20 @@ func (m *Manager) CreateBucket(ctx context.Context, org, project, env string, in
 	if err != nil {
 		return nil, err
 	}
+	if err := validateOwner(ctx, os, project, in.OwnerServiceID); err != nil {
+		return nil, err
+	}
+	if in.Existing && in.OwnerServiceID != "" {
+		return nil, invalid("existing", "Existing buckets cannot become service-owned.")
+	}
 	d, err := load(ctx, os, p.ID)
 	if err != nil {
 		return nil, err
 	}
 	if err = enabled(d); err != nil {
+		return nil, err
+	}
+	if err := validateOwner(ctx, os, project, d.OwnerServiceID); err != nil {
 		return nil, err
 	}
 	if !validBucket(in.Name) {
@@ -119,7 +128,7 @@ func (m *Manager) CreateBucket(ctx context.Context, org, project, env string, in
 			return nil, upstreamError(err)
 		}
 	}
-	b := Bucket{ID: ids.New("bkt"), Name: in.Name, EnvironmentID: e.ID, CreatedAt: m.now(), BucketSettings: settings}
+	b := Bucket{OwnerServiceID: in.OwnerServiceID, ID: ids.New("bkt"), Name: in.Name, EnvironmentID: e.ID, CreatedAt: m.now(), BucketSettings: settings}
 	d.Buckets = append(d.Buckets, b)
 	if !in.Existing && m.CORSOrigins != nil {
 		origins := m.CORSOrigins()

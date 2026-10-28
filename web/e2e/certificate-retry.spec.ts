@@ -25,8 +25,10 @@ for (const [scope, lang, width] of [['project', 'zh', 1440], ['project', 'en', 3
     const control = page.getByTestId('certificate-retry')
     const select = control.getByRole('combobox', { name: t.projectHTTPS.retryFailed, exact: true })
     const retry = control.getByRole('button', { name: t.projectHTTPS.retry, exact: true })
-    await expect(select).toHaveValue(id)
-    await expect(select.locator('option')).toHaveCount(1)
+    await expect(select).toHaveAttribute('data-value', id)
+    await select.click()
+    await expect(page.getByRole('listbox').getByRole('option')).toHaveCount(1)
+    await page.keyboard.press('Escape')
     await expect(control).toContainText('DNS provider rejected the previous request.')
     if (width > 1000) {
       const a = await select.boundingBox(), b = await retry.boundingBox()
@@ -40,7 +42,7 @@ for (const [scope, lang, width] of [['project', 'zh', 1440], ['project', 'en', 3
     await retry.click()
     if (errorOnce) {
       await expect(control).toContainText(t.errors.unavailable)
-      await expect(select).toHaveValue(id)
+      await expect(select).toHaveAttribute('data-value', id)
       await retry.click()
     }
     await expect(select).toHaveCount(0)

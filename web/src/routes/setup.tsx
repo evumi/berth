@@ -53,7 +53,7 @@ function SetupPage() {
         }}
         noValidate
       >
-        <form.Field name="name" validators={{ onChange: ({ value }) => (!value.trim() ? t.errors.invalid : undefined) }}>
+        <form.Field name="name" validators={{ onChange: ({ value }) => (!value.trim() ? t.auth.nameRequired : undefined) }}>
           {(f) => (
             <Field label={t.auth.name} htmlFor="name" error={fieldError(f)}>
               <Input
@@ -68,7 +68,7 @@ function SetupPage() {
             </Field>
           )}
         </form.Field>
-        <form.Field name="email" validators={{ onChange: ({ value }) => (!RE.email.test(value) ? t.errors.invalid : undefined) }}>
+        <form.Field name="email" validators={{ onChange: ({ value }) => (!RE.email.test(value) ? t.auth.emailInvalid : undefined) }}>
           {(f) => (
             <Field label={t.auth.email} htmlFor="email" error={fieldError(f)}>
               <Input
@@ -101,7 +101,7 @@ function SetupPage() {
             </Field>
           )}
         </form.Field>
-        <form.Field name="org_name" validators={{ onChange: ({ value }) => (!value.trim() ? t.errors.invalid : undefined) }}>
+        <form.Field name="org_name" validators={{ onChange: ({ value }) => (!value.trim() ? t.auth.orgRequired : undefined) }}>
           {(f) => (
             <Field label={t.auth.orgName} htmlFor="org" hint={t.auth.orgNameHint} error={fieldError(f)}>
               <Input

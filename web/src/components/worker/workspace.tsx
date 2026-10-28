@@ -1,12 +1,12 @@
 import * as React from 'react'
 import { Link, useBlocker } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, Braces, Database, FileCode2, MoreHorizontal, Package, Pencil, Plus, Rocket, Save, Search, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Braces, FileCode2, MoreHorizontal, Package, Pencil, Plus, Rocket, Save, Search, Trash2, X } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { cn } from '@/lib/utils'
 import { errorText, useT } from '@/i18n'
-import { functionTemplate, interceptorTemplate, sourceFingerprint, sourceOf, validDependency, validWorkerPath, workerApi, workerKeys, type WorkerGitSource, type WorkerDocument, type WorkerSource, type WorkerVersion } from '@/lib/worker'
+import { functionTemplate, interceptorTemplate, sourceFingerprint, sourceOf, validDependency, validWorkerPath, workerApi, workerKeys, type WorkerDocument, type WorkerSource, type WorkerVersion } from '@/lib/worker'
 import { can, useOrgRole } from '../shell'
 import { Button } from '../ui/button'
 import { Dialog, DialogContent } from '../ui/dialog'
@@ -15,7 +15,6 @@ import { Menu, MenuContent, MenuItem, MenuTrigger } from '../ui/menu'
 import { Skeleton, toast } from '../ui/feedback'
 import { PanelSeparator, useWorkerPanels } from './panels'
 import { MIN_EXPANDED_HEIGHT, panelDefaults } from './panel-sizes'
-import { WorkerSourcePicker } from './source'
 import { WorkerFiles } from './files'
 import { WorkerEditor } from './editor'
 import { WorkerDebugger } from './debugger'
@@ -27,21 +26,13 @@ import type { LanguageDeclaration, LanguageDefinition } from '@/lib/worker-langu
 export function WorkerWorkspace({ org, project }: { org: string; project: string }) {
   const w = useWorkerText()
   const t = useT()
-  const qc = useQueryClient()
   const writable = can(useOrgRole(org), 'member')
   const projectInfo = useQuery(q.project(org, project))
   const projectName = projectInfo.data?.name ?? project
-  const [source, setSource] = React.useState<WorkerGitSource>()
-  const [database, setDatabase] = React.useState<WorkerSource['database']>('sqlite')
   const document = useQuery({ queryKey: workerKeys.document(org, project), queryFn: () => workerApi.get(org, project), retry: false })
-  const create = useMutation({ mutationFn: () => workerApi.create(org, project, database, source), onSuccess: (doc) => {
-    qc.setQueryData(workerKeys.document(org, project), doc)
-    void qc.invalidateQueries({ queryKey: qk.services(org, project) })
-    void qc.invalidateQueries({ queryKey: qk.environments(org, project) })
-  } })
   if (document.isPending) return <div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface" aria-label={w.creating}><header className="flex h-12 shrink-0 items-center gap-2 border-b border-border-light px-3"><WorkerHeading org={org} project={project} name={projectName} /></header><div className="grid min-h-0 flex-1 grid-cols-[220px_1fr] gap-px bg-border-light"><Skeleton className="h-full rounded-none" /><Skeleton className="h-full rounded-none" /></div></div>
   if (document.isError) {
-    if (document.error instanceof ApiError && document.error.status === 404) return <div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface"><header className="flex h-12 shrink-0 items-center gap-2 border-b border-border-light px-3"><WorkerHeading org={org} project={project} name={projectName} /></header><section className="flex min-h-0 flex-1 flex-col items-start justify-center gap-4 overflow-auto p-6 sm:p-10"><Braces className="size-8 text-helper" /><h1 className="text-2xl font-medium text-title">{w.emptyTitle}</h1><p className="max-w-lg text-description">{w.emptyBody}</p>{create.error && <p role="alert" className="text-danger-fg">{errorText(t, create.error)}</p>}<div className="w-full max-w-lg"><WorkerSourcePicker org={org} source={source} onChange={setSource} disabled={!writable || create.isPending} returnTo={`/o/${org}/projects/${project}/functions`} /></div><label className="flex flex-col gap-2 text-xs text-description">{w.database}<NativeSelect inputSize="sm" className="[&_[data-select-trigger]]:rounded-[6px] [&_[data-select-trigger]]:text-xs" aria-label={w.database} value={database} disabled={create.isPending} onChange={(e) => setDatabase(e.target.value as WorkerSource['database'])}><option value="sqlite">SQLite</option><option value="libsql">libSQL</option></NativeSelect></label>{database === 'libsql' && <p className="max-w-lg text-xs text-helper">{w.dbHint}</p>}<Button size="sm" className="rounded-[6px] text-xs" variant="primary" disabled={!writable || !!source && !source.repo_url.trim()} loading={create.isPending} onClick={() => create.mutate()}><Plus />{w.create}</Button></section></div>
+    if (document.error instanceof ApiError && document.error.status === 404) return <div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface"><header className="flex h-12 shrink-0 items-center gap-2 border-b border-border-light px-3"><WorkerHeading org={org} project={project} name={projectName} /></header><section className="flex min-h-0 flex-1 flex-col items-start justify-center gap-4 overflow-auto p-6 sm:p-10"><Braces className="size-8 text-helper" /><h1 className="text-2xl font-medium text-title">{w.emptyTitle}</h1>{writable && <Button asChild size="sm" variant="primary"><Link to="/o/$org/projects/$project/new" params={{ org, project }}>{t.newFunction.title}</Link></Button>}</section></div>
     return <div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface"><header className="flex h-12 shrink-0 items-center gap-2 border-b border-border-light px-3"><WorkerHeading org={org} project={project} name={projectName} /></header><div role="alert" className="flex min-h-0 flex-1 items-center justify-center gap-3 overflow-auto p-6 text-danger-fg">{errorText(t, document.error)}<Button size="sm" className="rounded-[6px] text-xs" onClick={() => document.refetch()}>{w.retry}</Button></div></div>
   }
   return <Workbench key={document.data.service.id} org={org} project={project} projectName={projectName} document={document.data} writable={writable} />
@@ -161,14 +152,13 @@ function Workbench({ org, project, projectName, document, writable }: { org: str
           <div className="flex h-10 items-center gap-2 px-3 text-xs font-medium text-subtitle"><Package className="size-3.5" />{w.dependencies}<span className="font-mono text-[10px] text-helper">{Object.keys(draft.dependencies).length}</span><Button className="ml-auto rounded-[6px]" size="icon-sm" variant="ghost" disabled={!editable} aria-label={w.addDependency} onClick={() => { setPackageName(''); setPackageVersion(''); setPackageOpen(true) }}><Plus /></Button></div>
           <div className="max-h-40 overflow-auto pb-2">{!Object.keys(draft.dependencies).length && <p className="px-3 pb-1 text-[11px] text-helper">{w.noDependencies}</p>}{Object.entries(draft.dependencies).map(([name, version]) => <div key={name} className="flex h-8 items-center gap-1 px-3 text-[11px]"><span className="min-w-0 flex-1 truncate font-mono text-subtitle" title={`${name}@${version}`}>{name} <span className="text-helper">{version}</span></span><Button size="icon-sm" variant="ghost" className="rounded-[6px]" disabled={!editable} aria-label={`${w.removeDependency} ${name}`} onClick={() => setDraft((d) => { const dependencies = { ...d.dependencies }; delete dependencies[name]; return { ...d, dependencies } })}><X /></Button></div>)}</div>
         </div>
-        <div className="flex h-10 shrink-0 items-center gap-2 border-t border-border-light px-3 text-[11px] text-helper" title={`${w.databaseFixed}${draft.database === 'libsql' ? ` ${w.dbHint}` : ''}`}><Database className="size-3.5" /><span>{w.database}</span><span className="ml-auto font-mono text-subtitle">{draft.database === 'sqlite' ? 'SQLite' : 'libSQL'}</span>{draft.database === 'libsql' && <Link className="text-info-fg hover:underline" to="/o/$org/services/$service/variables" params={{ org, service: document.service.id }} search={{ env: environment?.id }}>{w.configureDatabase}</Link>}</div>
       </aside>}
       {!isGit && !sizes.narrow && <PanelSeparator label={w.resizeExplorer} value={sizes.explorer} min={168} max={sizes.explorerMax} defaultValue={panelDefaults.explorer} onChange={(value) => panels.update('explorer', value)} onCommit={panels.commit} />}
       <section className={cn('min-h-0 min-w-0 overflow-auto', !sizes.narrow || pane === 'code' ? 'block' : 'hidden')} aria-label={w.code} data-testid="worker-editor-pane">
         <div className="flex h-full min-w-0 flex-col overflow-hidden" style={{ minHeight: activityCollapsed ? 264 : MIN_EXPANDED_HEIGHT }}>
         {isGit ? <div className="min-h-0 flex-1 overflow-auto p-5" data-testid="worker-git-source">
           <h2 className="text-sm font-medium text-title">{w.git}</h2><p className="mt-2 text-xs text-helper">{w.gitHint}</p>
-          <dl className="my-5 grid gap-3 text-xs">{[[t.wizard.repoUrl, document.service.source.repo_url], [t.wizard.branch, document.service.source.branch || 'main'], [t.wizard.subdir, document.service.source.subdir || '.'], [w.commit, allDeployments.find((d) => d.environment_id === environment?.id)?.commit_sha || w.noCommit], [w.database, document.database]].map(([label, value]) => <div key={label}><dt className="text-helper">{label}</dt><dd className="mt-1 break-all font-mono text-subtitle">{value}</dd></div>)}</dl>
+          <dl className="my-5 grid gap-3 text-xs">{[[t.wizard.repoUrl, document.service.source.repo_url], [t.wizard.branch, document.service.source.branch || 'main'], [t.wizard.subdir, document.service.source.subdir || '.'], [w.commit, allDeployments.find((d) => d.environment_id === environment?.id)?.commit_sha || w.noCommit]].map(([label, value]) => <div key={label}><dt className="text-helper">{label}</dt><dd className="mt-1 break-all font-mono text-subtitle">{value}</dd></div>)}</dl>
           {writable && <Field label={w.gitRef} hint={w.gitRefHint}><Input aria-label={w.gitRef} value={ref} onChange={(event) => setRef(event.target.value)} className="font-mono" /></Field>}
         </div> : <>
         <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border-light px-3 text-xs" data-testid="worker-editor-heading"><FileCode2 className="size-3.5 shrink-0 text-helper" /><span className="min-w-0 flex-1 truncate font-mono text-subtitle">{file || w.noSelection}</span>{selected && <><Button size="icon-sm" variant="ghost" className="rounded-[6px]" disabled={!editable} aria-label={w.rename} onClick={() => openFile('rename')}><Pencil /></Button><Button size="icon-sm" variant="ghost" className="rounded-[6px]" disabled={!editable || draft.files.length === 1} aria-label={w.deleteFile} onClick={() => setConfirm('delete')}><Trash2 /></Button></>}</div>

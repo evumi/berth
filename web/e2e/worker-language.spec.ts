@@ -1,3 +1,4 @@
+import { selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
 import { existsSync, readdirSync } from 'node:fs'
 
@@ -97,7 +98,7 @@ test('Highlights follows main-editor edits and undo, and formats debugger body/r
   await page.getByRole('tab', { name: 'Body', exact: true }).click()
   const body = page.getByTestId('worker-request-body')
   await expect(body).toBeDisabled()
-  await page.getByRole('combobox', { name: 'Method', exact: true }).selectOption('POST')
+  await selectOption(page.getByRole('combobox', { name: 'Method', exact: true }), 'POST')
   await body.fill('{"message":"hello","count":2}')
   await expect(page.locator('[data-code-language="json"] span[style*="var(--hl-string)"]').first()).toBeVisible()
   const raw = 'not JSON: preserve this\n'

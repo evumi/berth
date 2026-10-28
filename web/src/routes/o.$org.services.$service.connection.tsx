@@ -186,11 +186,18 @@ function ConnectionTab() {
                         <Link to="/o/$org/services/$service" params={{ org, service: id }} className="min-w-0 flex-1 truncate rounded-xs text-base font-medium text-title hover:underline hover:underline-offset-4">
                           {nameOf(id)}
                         </Link>
-                        {canWrite && (
+                        {canWrite && (id === svc.owner_service_id ? (
+                          // The service this database was created with keeps its link.
+                          <span title={t.db.unlinkLocked}>
+                            <Button size="icon-sm" variant="danger-ghost" disabled aria-label={t.db.unlinkLocked}>
+                              <Unlink />
+                            </Button>
+                          </span>
+                        ) : (
                           <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.db.unlink} ${nameOf(id)}`} onClick={() => setUnlinking(id)}>
                             <Unlink />
                           </Button>
-                        )}
+                        ))}
                       </li>
                     )
                   })}
@@ -527,7 +534,7 @@ function ExternalCard({
         description={t.dbConn.externalSubtitle}
         actions={
           <label className="flex items-center gap-2 text-base font-medium text-title">
-            <span className="sr-only sm:not-sr-only">{t.dbConn.enable}</span>
+            <span>{t.dbConn.enable}</span>
             <Switch
               checked={enabled}
               disabled={!editable}

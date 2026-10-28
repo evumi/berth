@@ -197,7 +197,7 @@ func (m *Manager) Reconcile(ctx context.Context, dep *core.Deployment, svc *core
 			if err := record("capability", "storage"); err != nil {
 				return err
 			}
-			v, e = m.Storage.Enable(ctx, org, svc.ProjectID, env.ID, objectstorage.EnableInput{Mode: mode}, by)
+			v, e = m.Storage.Enable(ctx, org, svc.ProjectID, env.ID, objectstorage.EnableInput{Mode: mode, OwnerServiceID: svc.ID}, by)
 			if e != nil {
 				return problem("enable storage; check the project's storage settings and platform deployment")
 			}
@@ -229,7 +229,7 @@ func (m *Manager) Reconcile(ctx context.Context, dep *core.Deployment, svc *core
 				if err := record("bucket", name); err != nil {
 					return err
 				}
-				bucket, e = m.Storage.CreateBucket(ctx, org, svc.ProjectID, env.ID, objectstorage.BucketInput{Name: name}, by)
+				bucket, e = m.Storage.CreateBucket(ctx, org, svc.ProjectID, env.ID, objectstorage.BucketInput{Name: name, OwnerServiceID: svc.ID}, by)
 				if e != nil || bucket == nil {
 					bucket = nil
 					latest, readErr := m.Storage.Get(ctx, org, svc.ProjectID, env.ID)

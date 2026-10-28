@@ -1,0 +1,51 @@
+id: blog
+kind: git
+name: Blog
+icon: blog
+website: https://github.com/evumi/berth-template-blog
+repo: https://github.com/evumi/berth-template-blog
+branch: main
+worker_database: libsql
+description:
+  en: A private blog with a writing studio, email sign-in, draft and published posts, and S3 image uploads. Data lives in D2.
+  zh: 带后台和邮件登录的博客，数据存在 D2
+database:
+  name: d2
+  kind: libsql
+  link_to: [worker]
+variables:
+  - key: BETTER_AUTH_SECRET
+    description:
+      en: Session signing secret, at least 32 characters. Generated when left empty.
+      zh: 会话签名密钥，至少 32 个字符。留空则自动生成。
+    generate: secret
+  - key: ADMIN_EMAILS
+    description:
+      en: Comma-separated emails allowed into the writing studio. Checked on every admin request.
+      zh: 允许进入写作后台的邮箱，多个用逗号分隔。每次后台请求都会检查。
+    required: true
+  - key: RESEND_API_KEY
+    description:
+      en: Resend API key for sign-in codes. Required outside development mode; without it sign-in fails closed.
+      zh: 用于发送登录验证码的 Resend API 密钥。非开发模式必填，缺失时登录会被拒绝。
+    required: true
+  - key: EMAIL_FROM
+    description:
+      en: Sender address on a verified Resend domain, e.g. Blog <login@example.com>.
+      zh: 已在 Resend 验证的发件地址，例如 Blog <login@example.com>。
+    required: true
+  - key: SITE_NAME
+    description:
+      en: Site name shown in the header and feed.
+      zh: 显示在页眉和订阅源中的站点名称。
+    default: "Fieldnotes"
+  - key: SITE_DESCRIPTION
+    description:
+      en: Short site description used in metadata and the feed.
+      zh: 用于页面元信息和订阅源的站点简介。
+    default: "Notes on making things, paying attention, and the web."
+  - key: S3_PUBLIC_URL_BASE
+    description:
+      en: Public HTTPS origin of the media bucket, without a trailing slash. Set it after attaching a public download domain.
+      zh: 媒体存储桶的公开 HTTPS 地址（不带结尾斜杠）。绑定公开下载域名后再填写。
+    default: ""

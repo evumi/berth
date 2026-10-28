@@ -53,7 +53,7 @@ import { cn, fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, relTime, useLang, useT, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { toastError } from './shell'
-import { CopyButton, ErrorState, Segmented } from './common'
+import { CopyButton, Dot, ErrorState, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -65,7 +65,6 @@ import { Checkbox, Field, Input, NativeSelect } from './ui/input'
 import { CodeEditor } from './code-editor'
 import { CodeBlock } from './code-block'
 import { TabCount } from './ui/tabs'
-import { CapabilityViews } from './capability-views'
 
 export interface QueueCtx {
   org: string
@@ -563,7 +562,7 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
         <SeriesCard qu={qu} />
         <SettingsCard qu={qu} />
       </div>
-      <CapabilityViews value={tab} onChange={setTab} label={name} options={(['deliveries', 'dlq'] as const).map((value) => ({ value, label: <>{value === 'dlq' ? <Skull /> : <Send />}{t.queues.detail.tabs[value]}{value === 'dlq' && s ? <TabCount>{s.dead.toLocaleString()}</TabCount> : null}</> }))}>
+      <Segmented aria-label={name} value={tab} onChange={setTab} className="self-start" options={(['deliveries', 'dlq'] as const).map((value) => ({ value, label: <>{t.queues.detail.tabs[value]}{value === 'dlq' && s ? <TabCount>{s.dead.toLocaleString()}</TabCount> : null}</> }))} />
       {tab === 'deliveries' ? (
         <Deliveries query={q.queueDeliveries(org, project, env.id, name)} testId="queue-deliveries" />
       ) : (
@@ -579,7 +578,6 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
           copy={{ empty: t.queues.dlq.empty, emptyHint: t.queues.dlq.emptyHint, replayTitle: t.queues.dlq.replayTitle, replayBody: t.queues.dlq.replayBody, replay: t.queues.dlq.replay, replaySelected: t.queues.dlq.replaySelected }}
         />
       )}
-      </CapabilityViews>
       {qu && dialog === 'edit' && <QueueDialog ctx={ctx} queue={qu} onClose={() => setDialog(undefined)} />}
       {dialog === 'delete' && <DeleteQueueDialog ctx={ctx} name={name} onClose={() => setDialog(undefined)} onDeleted={onBack} />}
       {dialog === 'send' && <SendDialog ctx={ctx} name={name} onClose={() => setDialog(undefined)} onSent={invalidate} />}
@@ -1210,18 +1208,14 @@ export function AlarmsView({ ctx }: { ctx: QueueCtx }) {
   if (page.isError) return <DataError error={page.error} onRetry={() => page.refetch()} />
   return (
     <section className="flex min-w-0 flex-col gap-3" aria-label={A.title} data-testid="alarms-view">
-      <TargetCard ctx={ctx} target={first?.target} loading={page.isPending} onChanged={invalidate} />
-      <StatTiles
-        testId="alarm-stats"
-        loading={page.isPending}
-        items={[
-          { label: A.stats.pending, hint: A.statsHint.pending, value: s?.delayed },
-          { label: A.stats.failed, hint: A.statsHint.failed, value: s?.dead, danger: true },
-          { label: A.stats.delivered, hint: A.statsHint.delivered, value: s?.delivered_1h },
-          { label: A.stats.failedHour, hint: A.statsHint.failedHour, value: s?.failed_1h, danger: true },
-        ]}
-      />
-      <CapabilityViews value={tab} onChange={setTab} label={A.title} options={(['pending', 'failed', 'deliveries'] as const).map((value) => ({ value, label: <>{value === 'failed' ? <Skull /> : value === 'pending' ? <AlarmClock /> : <Send />}{A.tabs[value]}{value === 'pending' && s ? <TabCount>{s.delayed.toLocaleString()}</TabCount> : null}{value === 'failed' && s ? <TabCount>{s.dead.toLocaleString()}</TabCount> : null}</> }))}>
+      {/* Pending and failed counts live on the tabs below; the panel holds where alarms go and how that went. */}
+      <TargetCard ctx={ctx} target={first?.target} loading={page.isPending} onChanged={invalidate}
+        health={s && <p data-testid="alarm-stats" className="flex shrink-0 items-center gap-3 whitespace-nowrap text-sm tabular-nums text-description">
+          <span>{A.lastHour}</span>
+          <span className="inline-flex items-center gap-1.5 text-subtitle"><Dot tone="ok" />{A.delivered(num(s.delivered_1h))}</span>
+          <span className={cn('inline-flex items-center gap-1.5', s.failed_1h > 0 ? 'font-medium text-danger-fg' : 'text-subtitle')}><Dot tone={s.failed_1h > 0 ? 'danger' : 'neutral'} />{A.failedCount(num(s.failed_1h))}</span>
+        </p>} />
+      <Segmented aria-label={A.title} value={tab} onChange={setTab} className="self-start" options={(['pending', 'failed', 'deliveries'] as const).map((value) => ({ value, label: <>{A.tabs[value]}{value === 'pending' && s ? <TabCount>{s.delayed.toLocaleString()}</TabCount> : null}{value === 'failed' && s ? <TabCount>{s.dead.toLocaleString()}</TabCount> : null}</> }))} />
       {tab === 'pending' && (
         <PendingAlarms
           ctx={ctx}
@@ -1247,12 +1241,11 @@ export function AlarmsView({ ctx }: { ctx: QueueCtx }) {
         />
       )}
       {tab === 'deliveries' && <Deliveries query={q.alarmDeliveries(org, project, env.id)} testId="alarm-deliveries" />}
-      </CapabilityViews>
     </section>
   )
 }
 
-function TargetCard({ ctx, target, loading, onChanged }: { ctx: QueueCtx; target?: AlarmTarget | null; loading: boolean; onChanged: () => void }) {
+function TargetCard({ ctx, target, loading, health, onChanged }: { ctx: QueueCtx; target?: AlarmTarget | null; loading: boolean; health?: React.ReactNode; onChanged: () => void }) {
   const t = useT()
   const A = t.queues.alarms
   const [editing, setEditing] = React.useState(false)
@@ -1270,48 +1263,30 @@ function TargetCard({ ctx, target, loading, onChanged }: { ctx: QueueCtx; target
     },
   })
   return (
-    <Card data-testid="alarm-target">
-      <CardHeader
-        icon={<Target />}
-        title={A.targetTitle}
-        description={A.targetHint}
-        actions={
-          ctx.canWrite &&
-          !loading &&
-          (target ? (
-            <>
-              <Button size="sm" onClick={() => setEditing(true)}>
-                <Pencil />
-                {A.editTarget}
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setRemoving(true)}>
-                {A.removeTarget}
-              </Button>
-            </>
-          ) : (
-            <Button size="sm" variant="primary" onClick={() => setEditing(true)}>
-              <Plus />
-              {A.setTarget}
-            </Button>
-          ))
-        }
-      />
-      <CardBody>
-        {loading ? (
-          <Skeleton className="h-5 w-64" />
-        ) : target ? (
-          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm">
-            <span className="min-w-0 truncate">
-              <span className="font-medium text-title">{target.consumer_service_name || target.consumer_service_id}</span> <span className="font-mono text-subtitle">{target.path}</span>
+    <section aria-label={A.targetTitle} data-testid="alarm-target" className="@container flex min-w-0 flex-col gap-3 rounded-xl border border-border-light bg-fill-weak p-3 sm:px-4">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
+        <div className="flex min-w-0 flex-1 basis-full items-center gap-2.5 @3xl:basis-auto" title={A.targetHint}>
+          <Target aria-hidden className="size-4 shrink-0 text-description" />
+          <span className="shrink-0 text-sm text-description">{A.targetTitle}</span>
+          {loading ? <Skeleton className="h-5 w-48" />
+            : target ? <span className="flex min-w-0 items-center gap-2 text-sm">
+              <span className="truncate font-medium text-title">{target.consumer_service_name || target.consumer_service_id}</span>
+              <code className="truncate rounded-xs bg-surface px-1.5 py-px font-mono text-xs text-subtitle">POST {target.path}</code>
+              <span className="hidden shrink-0 text-description @md:inline">{A.timeoutShort(target.timeout_seconds)}</span>
             </span>
-            <span className="tabular-nums text-description">
-              {A.timeout}: {target.timeout_seconds}
-            </span>
+            : <span className="text-sm text-warning-fg">{A.setTarget}</span>}
+        </div>
+        {health}
+        {ctx.canWrite && !loading && (target ? (
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            <Button size="sm" variant="ghost" onClick={() => setEditing(true)}><Pencil />{A.editTarget}</Button>
+            <Button size="sm" variant="ghost" onClick={() => setRemoving(true)}>{A.removeTarget}</Button>
           </div>
         ) : (
-          <Callout tone="warn">{A.noTarget}</Callout>
-        )}
-      </CardBody>
+          <Button size="sm" variant="primary" onClick={() => setEditing(true)}><Plus />{A.setTarget}</Button>
+        ))}
+      </div>
+      {!loading && !target && <p className="font-desc text-sm text-description">{A.noTarget}</p>}
       {editing && <TargetDialog ctx={ctx} target={target ?? undefined} onClose={() => setEditing(false)} onSaved={onChanged} />}
       <ConfirmDialog
         open={removing}
@@ -1323,7 +1298,7 @@ function TargetCard({ ctx, target, loading, onChanged }: { ctx: QueueCtx; target
         loading={remove.isPending}
         onConfirm={() => remove.mutate()}
       />
-    </Card>
+    </section>
   )
 }
 

@@ -114,6 +114,7 @@ test('config review: the diff view renders side by side, highlighted', async ({ 
   await page.keyboard.press('Escape')
 
   // A saved version compares against the current one in the same view.
+  await page.getByRole('tab', { name: zh.config.history, exact: true }).click()
   await page.getByTestId('config-history').getByRole('listitem').filter({ hasText: zh.config.versionLabel(2) }).getByRole('button', { name: zh.config.view }).click()
   const dialog = page.getByRole('dialog')
   await expect(dialog.getByTestId('config-version')).toBeVisible()

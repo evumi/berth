@@ -233,6 +233,9 @@ func (c *s3Client) CreateBucket(ctx context.Context, b string) error {
 	}
 	return c.s3.MakeBucket(ctx, b, minio.MakeBucketOptions{Region: c.conn.Region})
 }
+func (c *s3Client) DeleteBucket(ctx context.Context, b string) error {
+	return c.s3.RemoveBucket(ctx, b)
+}
 func (c *s3Client) Settings(ctx context.Context, b string, s BucketSettings) error {
 	if err := c.login(ctx); err != nil {
 		return err

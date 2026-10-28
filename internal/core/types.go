@@ -242,24 +242,26 @@ func (r Resources) CPURequest() int {
 }
 
 type Service struct {
-	ID        string      `json:"id"`
-	OrgID     string      `json:"org_id"`
-	ProjectID string      `json:"project_id"`
-	Slug      string      `json:"slug"`
-	Name      string      `json:"name"`
-	Source    Source      `json:"source"`
-	Port      int         `json:"port"` // container port; 0 = not exposed (worker / internal)
-	Public    bool        `json:"public"`
-	Replicas  int         `json:"replicas"`
-	Strategy  Strategy    `json:"strategy"`
-	Canary    int         `json:"canary_percent,omitempty"`
-	Health    HealthCheck `json:"health"`
-	Resources Resources   `json:"resources"`
-	DrainSecs int         `json:"drain_seconds"`
-	StopGrace int         `json:"stop_grace_seconds"`
-	Command   []string    `json:"command,omitempty"`
-	Stateful  bool        `json:"stateful"` // forces recreate, never two copies
-	Volumes   []Volume    `json:"volumes,omitempty"`
+	// OwnerServiceID is set at creation for resources deleted with their owning service.
+	OwnerServiceID string      `json:"owner_service_id,omitempty"`
+	ID             string      `json:"id"`
+	OrgID          string      `json:"org_id"`
+	ProjectID      string      `json:"project_id"`
+	Slug           string      `json:"slug"`
+	Name           string      `json:"name"`
+	Source         Source      `json:"source"`
+	Port           int         `json:"port"` // container port; 0 = not exposed (worker / internal)
+	Public         bool        `json:"public"`
+	Replicas       int         `json:"replicas"`
+	Strategy       Strategy    `json:"strategy"`
+	Canary         int         `json:"canary_percent,omitempty"`
+	Health         HealthCheck `json:"health"`
+	Resources      Resources   `json:"resources"`
+	DrainSecs      int         `json:"drain_seconds"`
+	StopGrace      int         `json:"stop_grace_seconds"`
+	Command        []string    `json:"command,omitempty"`
+	Stateful       bool        `json:"stateful"` // forces recreate, never two copies
+	Volumes        []Volume    `json:"volumes,omitempty"`
 	// VolumeOverlap: the app tolerates two copies mounting its volumes at the same time (uploads,
 	// caches), so it deploys without downtime instead of as a stateful recreate. Every copy still
 	// runs on the node that holds the volumes. Never allowed for database services.
@@ -276,13 +278,18 @@ type Service struct {
 	Deleting bool `json:"deleting,omitempty"`
 	// Platform marks a service the platform runs for the project (PlatformValkey: the Valkey
 	// behind the kv, queues and alarms capabilities). It is set on insert and never changed.
-	// Such a service is not listed, changed, deployed or deleted through the service API and
-	// never runs in previews; the capabilities manage it. Not part of the API.
+	// Other than D2, these services are hidden from service CRUD. D2 is visible and runs
+	// in previews like a normal database service. Not part of the API.
 	Platform string `json:"-"`
 }
 
 // PlatformValkey is Service.Platform of a project's platform-managed Valkey.
 const PlatformValkey = "valkey"
+
+// PlatformD2 marks a project's D2 libSQL database. Unlike the other platform services it runs
+// in every environment, previews included, so a preview gets its own empty database that is
+// torn down with the preview.
+const PlatformD2 = "d2"
 
 // PlatformStorage marks a managed object store. Its resources count towards tenant quotas.
 const PlatformStorage = "storage"

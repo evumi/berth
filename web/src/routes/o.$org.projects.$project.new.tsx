@@ -1,8 +1,8 @@
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
-import { useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { ArrowLeft, ArrowRight, Box, Check, ChevronDown, Database, FileCode2, Globe, LayoutTemplate, Link2, Rocket } from 'lucide-react'
+import { useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
+import { ArrowLeft, ArrowRight, Box, Braces, Check, ChevronDown, Database, FileCode2, Globe, LayoutTemplate, Link2, Rocket } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { CreateServiceInput, Service, Strategy } from '@/lib/types'
@@ -16,6 +16,7 @@ import { Mono, PageHeader } from '@/components/common'
 import { CommandEditor } from '@/components/command-editor'
 import { GitHubMark } from '@/components/source'
 import { GitHubGate, GitHubReturnCallout, RepoPicker, RepoPickerFooter, useAnnounceGitHubReturn, useGitHub } from '@/components/github'
+import { NewFunctionDialog } from '@/components/worker/new-function'
 import { githubReturnSearch, toReturn, type GitHubReturnSearch } from '@/lib/github-nav'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -102,6 +103,9 @@ function Wizard() {
   const orgSlug = me.orgs.find((m) => m.org.id === org)?.org.slug ?? org
   const [step, setStep] = React.useState(0)
   const [submitError, setSubmitError] = React.useState<unknown>(null)
+  const [functionOpen, setFunctionOpen] = React.useState(false)
+  const services = useQuery(q.services(org, project))
+  const existingWorker = services.data?.items.find((service) => service.source.type === 'worker')
 
   const form = useForm({
     defaultValues: defaults,
@@ -210,7 +214,7 @@ function Wizard() {
                 <h2 className="text-xl font-medium text-title">{t.wizard.sourceTitle}</h2>
                 <form.Field name="sourceType">
                   {(f) => (
-                    <div role="radiogroup" className="grid gap-2 sm:grid-cols-3">
+                    <div role="radiogroup" className="grid gap-2 sm:grid-cols-4">
                       <SourceChoice
                         active={f.state.value === 'git'}
                         onClick={() => f.handleChange('git')}
@@ -232,11 +236,27 @@ function Wizard() {
                         title={t.wizard.sourceDatabase}
                         hint={t.wizard.sourceDatabaseHint}
                       />
+                      <SourceChoice
+                        active={false}
+                        disabled={!!existingWorker}
+                        onClick={() => setFunctionOpen(true)}
+                        icon={<Braces className="size-4" />}
+                        title={t.wizard.sourceFunction}
+                        hint={existingWorker ? t.wizard.workerExists : t.wizard.sourceFunctionHint}
+                      />
                     </div>
                   )}
                 </form.Field>
                 <div className="-mt-1 flex flex-wrap items-center gap-x-1 gap-y-1 font-desc text-sm text-description">
                   <span className="mr-1">{t.wizard.orElse}</span>
+                  {existingWorker && (
+                    <Button variant="ghost" size="sm" asChild>
+                      <Link to="/o/$org/projects/$project/functions" params={{ org, project }}>
+                        <Braces />
+                        {t.wizard.openWorker}
+                      </Link>
+                    </Button>
+                  )}
                   <Button variant="ghost" size="sm" asChild>
                     <Link to="/o/$org/projects/$project/templates" params={{ org, project }}>
                       <LayoutTemplate />
@@ -523,6 +543,7 @@ function Wizard() {
           </div>
         </Card>
       </form>
+      <NewFunctionDialog org={org} project={project} open={functionOpen} onOpenChange={setFunctionOpen} />
     </div>
   )
 }

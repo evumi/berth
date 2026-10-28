@@ -1766,22 +1766,45 @@ existing keys and retry on later scans. Source deletions are deliberately not mi
 history, IAM, automatic failover, bidirectional writes and CDN caching are not provided.
 `last_sync_at`, `last_success_at`, copied counts and safe errors expose progress. Disabling the
 capability does not delete retained files or stop their allocated compute resources. Preview
-archiving revokes its identities, makes its buckets private and retires its storage bindings
-and synchronization targets before resume is allowed. Retained bucket names are not reused;
-resume starts with new bucket bindings. Previously issued URLs still expire at their original
-deadline.
+archiving revokes its identities, makes its buckets private, empties and deletes its buckets,
+and removes its bindings, domains and replica copies before resume is allowed. A resumed
+preview starts with no buckets and no bindings. Previously issued URLs still expire at their
+original deadline.
+
+## D2 (project libSQL)
+
+D2 is an opt-in project capability (`d2`): one libSQL database per environment, visible in the
+service list. `GET .../capabilities` includes `d2: {enabled}`. Installing a git template that
+declares a database turns D2 on and binds it to the new Worker in the same transaction. Creating a Worker with `d2: true` does the same. Newly created D2 services record
+`owner_service_id`; deleting that owner tears down D2 in all environments. Existing databases
+are bound without transferring ownership. Regular database pages remain available.
+
+All paths below start at `/orgs/{org}/projects/{project}/d2`. Optional
+`?environment=<environment_id>` selects the environment; omitted means production. Viewers can
+read the view; everything else requires member role. Writes in `/query` follow the database
+workbench rules (owner role and `confirm_write`).
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `` | `{enabled, status, environment, environments, bindings, env_keys}`. `status` is the selected environment's: `disabled`, `provisioning`, `ready`, `failed` or `deleting`. `environments` lists `{environment_id, name, kind, status}`; `bindings` lists `{service_id, service_name, locked}`; `env_keys` names the injected variables (`LIBSQL_URL`, `LIBSQL_AUTH_TOKEN`). Never contains credentials. |
+| PUT | `` | `{enabled}` → view. Enabling is idempotent: it creates the database and deploys it to production and every running preview. Disabling unbinds every service and deletes every environment's database. |
+| POST | `/bindings` | `{service_id}` → view. Binding twice is a no-op. Database services and platform services are rejected. The service receives the variables in every environment on its next deployment. |
+| DELETE | `/bindings/{service}` | 409 for the owning service’s fixed binding; otherwise 204. Removes the variables D2 injected unless another linked database supplies the same key. |
+| POST | `/data` | Database workbench browse body and result, against the selected environment's D2. |
+| POST | `/query` | Database workbench query body and result (`Cache-Control: no-store`), against the selected environment's D2. |
 
 ## Project Workers
 
 Paths start at `/orgs/{org}/projects/{project}/worker`. Viewer can read; member + CSRF is
 required to create, save, deploy and invoke. No operation executes tenant JavaScript on the
-panel. `database` is `sqlite` (default local persistent volume) or `libsql` (existing linked
+panel. `database` is `none` (no database initialization or persistent volume),
+`sqlite` (legacy API default, local persistent volume), or `libsql` (existing linked
 `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN`, or explicit environment variables).
 
 | Method | Suffix | Request / result |
 | --- | --- | --- |
 | GET | `` | WorkerDocument; 404 if not initialized. |
-| POST | `` | `{database?,source?:{repo_url?,branch?,subdir?,github_repo_id?}}` creates one fixed Worker service and manual `preview` environment. Omit `source` for editor starter files; supply it for a Git Worker (repo URL or authorized GitHub repository ID required). Returns 201 WorkerDocument; existing Worker returns 409. |
+| POST | `` | `{database?,d2?:boolean,source?:{repo_url?,branch?,subdir?,github_repo_id?}}` creates one fixed Worker service and manual `preview` environment. Omit `source` for editor starter files; supply it for a Git Worker (repo URL or authorized GitHub repository ID required). Returns 201 WorkerDocument; existing Worker returns 409. |
 | PUT | `` | `{revision,files:[{path,content}],dependencies:{package:version},database}` compares the current revision, validates and saves an immutable source version. Stale revision → 409. Database mode cannot change. Returns WorkerDocument. |
 | GET | `/versions` | `{items:[...]}` newest 30 revision metadata; file contents and lock omitted. |
 | GET | `/versions/{revision}` | Full immutable WorkerDocument source for inspection or loading into the editor; lock omitted. |

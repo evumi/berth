@@ -49,6 +49,39 @@ func (o *Orchestrator) DeleteService(ctx context.Context, orgID, serviceID strin
 		return nil, fmt.Errorf("mark the service deleted: %w", err)
 	}
 	rep := &core.TeardownReport{Services: []string{svc.ID}}
+	if f := o.hooks.ServiceResourcesDeleting; f != nil {
+		removed, err := f(ctx, os, svc)
+		rep.UnlinkedVariables = append(rep.UnlinkedVariables, removed...)
+		if err != nil {
+			return rep, err
+		}
+	}
+	children, err := os.Services(ctx, svc.ProjectID)
+	if err != nil {
+		return rep, err
+	}
+	for _, child := range children {
+		if child.OwnerServiceID != svc.ID {
+			continue
+		}
+		childRep, err := o.DeleteService(ctx, orgID, child.ID)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return rep, err
+		}
+		if childRep != nil {
+			rep.Services = append(rep.Services, childRep.Services...)
+			rep.ContainersStopped += childRep.ContainersStopped
+			rep.ContainersQueued += childRep.ContainersQueued
+			rep.DeploymentsCancelled += childRep.DeploymentsCancelled
+			rep.VolumesRemoved = append(rep.VolumesRemoved, childRep.VolumesRemoved...)
+			rep.VolumesQueued += childRep.VolumesQueued
+			rep.Domains = append(rep.Domains, childRep.Domains...)
+			rep.ExternalPorts = append(rep.ExternalPorts, childRep.ExternalPorts...)
+			rep.UnlinkedVariables = append(rep.UnlinkedVariables, childRep.UnlinkedVariables...)
+			rep.Warnings = append(rep.Warnings, childRep.Warnings...)
+		}
+	}
+
 	release, n := o.stopRunsN(ctx, svc.ID+"|", errServiceStopped)
 	defer release()
 	rep.DeploymentsCancelled += n
