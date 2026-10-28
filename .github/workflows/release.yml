@@ -1,4 +1,5 @@
-# Validate main to warm caches shared with release tags. Publish only on v* tags.
+# Validate main and release tags on Blacksmith runners. Publish only on v* tags.
+# No dependency or build caches: on Blacksmith they are billed storage.
 # Web and SDK validation start together; the Go checks and
 # binary build then share the verified web artifact and run concurrently.
 # Each npm registry receives the same tested tarballs as soon as SDK checks pass.
@@ -30,7 +31,7 @@ env:
 
 jobs:
   web:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v4
@@ -39,8 +40,6 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
       - name: Install, check, test and build the web UI once
         working-directory: web
         # Worker editor declarations are compiled from SDK sources, including optional adapters.
@@ -51,10 +50,10 @@ jobs:
           path: web/dist/client/
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   sdk:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -66,10 +65,6 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-          cache-dependency-path: |
-            sdk/js/pnpm-lock.yaml
-            sdk/js-berth/pnpm-lock.yaml
       - name: Test and pack the versioned SDKs once
         env:
           TAG: ${{ env.RELEASE_TAG }}
@@ -95,7 +90,7 @@ jobs:
           name: npm-packages
           path: ${{ runner.temp }}/npm-packages/*.tgz
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   go-test:
     needs: web
@@ -103,7 +98,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [api, store, rest]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     env:
       CGO_ENABLED: "1" # the race detector needs cgo
     services:
@@ -120,10 +115,10 @@ jobs:
         env:
           VALKEY_CONTAINER: ${{ job.services.valkey.id }}
         run: docker exec "$VALKEY_CONTAINER" valkey-cli -e CONFIG SET appendonly yes appendfsync always
-      - uses: ./.github/actions/setup-go-cache
-        id: go-cache
+      - uses: actions/setup-go@v6
         with:
-          flavor: race-${{ matrix.shard }}
+          go-version-file: go.mod
+          cache: false
       - uses: actions/download-artifact@v4
         with:
           name: web-ui
@@ -146,15 +141,6 @@ jobs:
           for sdk in sdk/go sdk/go/berth; do
             (cd "$sdk" && go test -race -vet=all -count=1 ./...)
           done
-
-      - name: Save Go compilation cache even when tests fail
-        if: always() && !cancelled() && steps.go-cache.outputs.key != '' && steps.go-cache.outputs.hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ steps.go-cache.outputs.key }}
       - name: Keep package results
         if: always()
         uses: actions/upload-artifact@v4
@@ -163,17 +149,17 @@ jobs:
           path: |
             packages.txt
             go-tests.log
-          retention-days: 7
+          retention-days: 1
 
   build:
     needs: web
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup-go-cache
-        id: go-cache
+      - uses: actions/setup-go@v6
         with:
-          flavor: build
+          go-version-file: go.mod
+          cache: false
       - uses: actions/download-artifact@v4
         with:
           name: web-ui
@@ -234,21 +220,12 @@ jobs:
           name: release-files
           path: dist/
           if-no-files-found: error
-          retention-days: 7
-
-      - name: Save Go compilation cache even when tests fail
-        if: always() && !cancelled() && steps.go-cache.outputs.key != '' && steps.go-cache.outputs.hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ steps.go-cache.outputs.key }}
+          retention-days: 1
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [web, sdk, go-test, build]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
     steps:
@@ -273,7 +250,7 @@ jobs:
   npm:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: sdk
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/setup-node@v5
         with:
@@ -304,7 +281,7 @@ jobs:
   github-packages:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: sdk
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
       packages: write

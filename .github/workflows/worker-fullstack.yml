@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   worker:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: auto
@@ -30,7 +30,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.3.14'

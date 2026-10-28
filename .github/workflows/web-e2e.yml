@@ -1,13 +1,9 @@
 name: Web browser tests
 
+# Pull requests only: main is validated by release.yml, and the browser suite is the slowest check.
+# One job instead of shards saves repeated installs; no caches, since Blacksmith bills cache storage.
 on:
   pull_request:
-    paths:
-      - 'web/**'
-      - 'sdk/js-berth/**'
-      - '.github/workflows/web-e2e.yml'
-  push:
-    branches: [main]
     paths:
       - 'web/**'
       - 'sdk/js-berth/**'
@@ -23,12 +19,8 @@ concurrency:
 
 jobs:
   playwright:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v4
@@ -37,10 +29,6 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: '24'
-          cache: pnpm
-          cache-dependency-path: |
-            web/pnpm-lock.yaml
-            sdk/js-berth/pnpm-lock.yaml
       - name: Install dependencies
         run: pnpm --dir sdk/js-berth install --frozen-lockfile && pnpm --dir web install --frozen-lockfile
       - name: Build the production assets used by the browser suite
@@ -51,10 +39,12 @@ jobs:
         run: pnpm exec playwright install --with-deps chromium
       - name: Run browser suite against mock API
         working-directory: web
-        run: pnpm screenshots --shard=${{ matrix.shard }}/3
+        env:
+          E2E_THEMES: light
+        run: pnpm screenshots --workers=4
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: browser-failures-${{ matrix.shard }}
+          name: browser-failures
           path: web/test-results/
           retention-days: 7

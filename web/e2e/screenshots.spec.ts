@@ -52,8 +52,11 @@ async function shot(page: Page, name: string, fullPage = true) {
   await page.screenshot({ path: `${OUT}/${name}.png`, fullPage, animations: 'disabled' })
 }
 
+// CI runs E2E_THEMES=light; dark captures are for local review.
+const themes = (['light', 'dark'] as const).filter((t) => (process.env.E2E_THEMES ?? 'light,dark').split(',').includes(t))
+
 for (const [vp, size] of Object.entries(viewports)) {
-  for (const theme of ['light', 'dark'] as const) {
+  for (const theme of themes) {
     // Dark mode is checked on the screens with the most surface variety.
     const darkOnly = theme === 'dark'
     test.describe(`${vp} ${theme}`, () => {
