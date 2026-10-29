@@ -173,7 +173,28 @@ message CommandResult {
     DatabaseBrowseResult database_browse = 21;
     DatabaseQueryResult database_query = 23;
     JobStatus job_status = 22;
+    NodeCleanupResult node_cleanup = 24;
   }
+}
+
+// NodeCleanupResult reports what NodeCleanup reclaimed. Byte counts are Docker's and BuildKit's
+// own size figures (shared layers counted where Docker counts them). A step that failed is in
+// warnings; the others still ran.
+message NodeCleanupResult {
+  int32 containers_removed = 1;
+  int32 images_removed = 2;
+  int64 image_bytes = 3;
+  int64 build_cache_bytes = 4;
+  int32 temp_dirs_removed = 5;
+  int64 temp_bytes = 6;
+  repeated OrphanVolume orphan_volumes = 7;
+  repeated string warnings = 8;
+}
+
+message OrphanVolume {
+  string name = 1;
+  int64 size_bytes = 2; // -1 when Docker does not know it
+  string created_at = 3; // RFC 3339 as Docker reports it
 }
 
 // RemoveVolumesResult names the volumes RemoveVolumes removed (already gone ones are not listed).
@@ -312,7 +333,35 @@ message PanelMessage {
     InspectJob inspect_job = 38;
     // Separate command so old agents reject before sending an HTTP request.
     InvokeHTTP invoke_worker_http = 39;
+    NodeCleanup node_cleanup = 41;
+    RemoveOrphanVolume remove_orphan_volume = 42;
   }
+}
+
+// NodeCleanup reclaims disk on the node (the platform's scheduled cleanup). Never removed: an
+// image any container uses, an image in keep_images, Berth's own pinned images, job and
+// buildkitd containers, and volumes (orphans are only reported). Stopped berth.managed
+// containers are removed only when their image is not in keep_images, so a sleeping preview
+// keeps its container.
+message NodeCleanup {
+  // Image refs the panel still needs (live, in-flight and the last successful deployments of
+  // every service and environment, for rollback). Matched against tags and repo digests.
+  repeated string keep_images = 1;
+  bool prune_images = 2;
+  bool prune_build_cache = 3;
+  int64 build_cache_keep_bytes = 4; // per org daemon; 0 prunes all unused cache
+  bool prune_stopped_containers = 5;
+  int64 temp_dir_max_age_seconds = 6; // build temp dirs older than this; 0 skips the step
+  bool report_orphan_volumes = 7;
+  // berth-<org>-<service>-<environment>- of every service and environment that exists. A
+  // service volume matching none of them, and used by no container, is an orphan.
+  repeated string known_volume_prefixes = 8;
+}
+
+// RemoveOrphanVolume removes one service volume an admin confirmed: refused unless the name has
+// the service volume form berth-<org>-<service>-<environment>-<name> and no container uses it.
+message RemoveOrphanVolume {
+  string name = 1;
 }
 
 // InvokeHTTP sends one HTTP request to the backend address of a container this agent manages

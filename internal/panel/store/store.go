@@ -129,6 +129,14 @@ type SystemStore interface {
 	// something, across orgs (the retention sweep); callers prune each through
 	// Org(s.OrgID).PruneDeployLogs.
 	DeployLogScopes(ctx context.Context, r DeployLogRetention) ([]DeployScope, error)
+	// RetainedImages are the distinct images node cleanup must keep, across orgs: those of
+	// deployments that are not terminal, live, or still have a starting, healthy or draining
+	// instance, and of the keep newest superseded deployments (earlier lives: rollback targets) of
+	// every service and environment.
+	RetainedImages(ctx context.Context, keep int) ([]string, error)
+	// VolumeScopes are every (org, service, environment) whose volumes may exist: services not
+	// being deleted, with each environment of their project that keeps its data.
+	VolumeScopes(ctx context.Context) ([]DeployScope, error)
 
 	// The durable cleanup queue (core.Removal): node-local leftovers of stops, deletes and
 	// teardowns, across orgs (the orchestrator runs it per node). PutRemoval inserts or
