@@ -84,7 +84,7 @@ func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Servi
 				return fmt.Errorf("managed libSQL database %s has no deployment queued in this environment", db.Slug)
 			}
 			switch deployments[0].Status {
-			case core.DeployQueued, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching, core.DeployLive:
+			case core.DeployQueued, core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching, core.DeployLive:
 			default:
 				return fmt.Errorf("managed libSQL database %s is not ready; deploy it successfully in this environment", db.Slug)
 			}

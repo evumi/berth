@@ -24,6 +24,7 @@ import { Route as OOrgSettingsIndexRouteImport } from './routes/o.$org.settings.
 import { Route as OOrgSettingsBackupsRouteImport } from './routes/o.$org.settings.backups'
 import { Route as OOrgSettingsNotificationsRouteImport } from './routes/o.$org.settings.notifications'
 import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settings.platform'
+import { Route as OOrgSettingsRegistryCredentialsRouteImport } from './routes/o.$org.settings.registry-credentials'
 import { Route as OOrgProjectsProjectIndexRouteImport } from './routes/o.$org.projects.$project.index'
 import { Route as OOrgProjectsProjectComposeRouteImport } from './routes/o.$org.projects.$project.compose'
 import { Route as OOrgProjectsProjectConfigRouteImport } from './routes/o.$org.projects.$project.config'
@@ -133,6 +134,12 @@ const OOrgSettingsPlatformRoute = OOrgSettingsPlatformRouteImport.update({
   path: '/platform',
   getParentRoute: () => OOrgSettingsRoute,
 } as any)
+const OOrgSettingsRegistryCredentialsRoute =
+  OOrgSettingsRegistryCredentialsRouteImport.update({
+    id: '/registry-credentials',
+    path: '/registry-credentials',
+    getParentRoute: () => OOrgSettingsRoute,
+  } as any)
 const OOrgProjectsProjectIndexRoute =
   OOrgProjectsProjectIndexRouteImport.update({
     id: '/projects/$project/',
@@ -335,6 +342,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
+  '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
@@ -381,6 +389,7 @@ export interface FileRoutesByTo {
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
+  '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
   '/o/$org/settings': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
@@ -430,6 +439,7 @@ export interface FileRoutesById {
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
+  '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
@@ -481,6 +491,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/backups'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
+    | '/o/$org/settings/registry-credentials'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
@@ -527,6 +538,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/backups'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
+    | '/o/$org/settings/registry-credentials'
     | '/o/$org/settings'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
@@ -575,6 +587,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/backups'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
+    | '/o/$org/settings/registry-credentials'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
@@ -722,6 +735,13 @@ declare module '@tanstack/react-router' {
       path: '/platform'
       fullPath: '/o/$org/settings/platform'
       preLoaderRoute: typeof OOrgSettingsPlatformRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
+    '/o/$org/settings/registry-credentials': {
+      id: '/o/$org/settings/registry-credentials'
+      path: '/registry-credentials'
+      fullPath: '/o/$org/settings/registry-credentials'
+      preLoaderRoute: typeof OOrgSettingsRegistryCredentialsRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
     '/o/$org/projects/$project/': {
@@ -955,6 +975,7 @@ interface OOrgSettingsRouteChildren {
   OOrgSettingsBackupsRoute: typeof OOrgSettingsBackupsRoute
   OOrgSettingsNotificationsRoute: typeof OOrgSettingsNotificationsRoute
   OOrgSettingsPlatformRoute: typeof OOrgSettingsPlatformRoute
+  OOrgSettingsRegistryCredentialsRoute: typeof OOrgSettingsRegistryCredentialsRoute
   OOrgSettingsIndexRoute: typeof OOrgSettingsIndexRoute
 }
 
@@ -962,6 +983,7 @@ const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
   OOrgSettingsBackupsRoute: OOrgSettingsBackupsRoute,
   OOrgSettingsNotificationsRoute: OOrgSettingsNotificationsRoute,
   OOrgSettingsPlatformRoute: OOrgSettingsPlatformRoute,
+  OOrgSettingsRegistryCredentialsRoute: OOrgSettingsRegistryCredentialsRoute,
   OOrgSettingsIndexRoute: OOrgSettingsIndexRoute,
 }
 

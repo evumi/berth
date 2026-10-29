@@ -1,0 +1,30 @@
+# Install as .github/workflows/berth-build.yml on the caller's default branch.
+# Replace BERTH_RELEASE_COMMIT with the published 40-character Berth commit.
+# This placeholder is deliberate: no published commit contains this new workflow yet.
+name: Berth build
+run-name: berth ${{ inputs.berth_build_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      berth_build_id:
+        description: Berth build identifier
+        required: true
+        type: string
+      config:
+        description: Berth JSON build configuration
+        required: true
+        type: string
+permissions: {}
+jobs:
+  berth:
+    uses: evumi/berth/.github/workflows/build.yml@BERTH_RELEASE_COMMIT
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    with:
+      berth_build_id: ${{ inputs.berth_build_id }}
+      config: ${{ inputs.config }}
+    # Optional production secret: explicitly opt in; never use secrets: inherit.
+    # secrets:
+    #   NPM_TOKEN: ${{ !fromJSON(inputs.config).preview && secrets.NPM_TOKEN || '' }}

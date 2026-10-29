@@ -53,11 +53,11 @@ const SettingKey = "github_app"
 //	metadata: read       mandatory for every app; repository lists
 //	pull_requests: write the preview comment on each pull request (issue comments API)
 //	statuses: write      a commit status per deployment
-var Permissions = map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write", "statuses": "write"}
+var Permissions = map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write", "statuses": "write", "actions": "write", "deployments": "write"}
 
 // Events the app subscribes to. installation and installation_repositories are delivered to
 // every GitHub App without subscribing.
-var Events = []string{"push", "pull_request"}
+var Events = []string{"push", "pull_request", "workflow_run"}
 
 // URLs are the panel endpoints GitHub must know.
 type URLs struct {

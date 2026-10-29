@@ -65,10 +65,13 @@ function ServiceLayout() {
   const onDeploymentDetail = /\/deployments\/[^/]+\/?$/.test(path)
   const isWorker = svc.source.type === 'worker'
 
+  const production = useQuery({ queryKey: qk.production(org, svc.id), queryFn: () => api.production(org, svc.id), enabled: svc.source.type === 'git' && env.kind === 'production', refetchInterval: 30_000 })
+  const pendingSHA = env.kind === 'production' ? production.data?.pending_sha : undefined
   const deploy = useMutation({
-    mutationFn: () => api.deploy(org, svc.id, { environment_id: env.id }),
+    mutationFn: () => api.deploy(org, svc.id, { environment_id: env.id, mode: 'rebuild', ...(pendingSHA ? { ref: pendingSHA } : {}) }),
     onSuccess: (d) => {
       toast(t.deployments.deployOk)
+      void qc.invalidateQueries({ queryKey: qk.production(org, svc.id) })
       void qc.invalidateQueries({ queryKey: qk.deployments(org, svc.id, env.id) })
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
       // POST returns only a summary; the detail query must load its persisted events.
@@ -160,7 +163,7 @@ function ServiceLayout() {
             ) : can(role, 'member') && (
               <Button variant="primary" loading={deploy.isPending} onClick={() => deploy.mutate()} disabled={env.status === 'pending_approval'}>
                 {!deploy.isPending && <Rocket />}
-                {st?.status ? t.service.redeploy : t.service.deploy}
+                {pendingSHA ? `${t.remoteBuild.pending} ${pendingSHA.slice(0, 7)}` : svc.source.type === 'git' && st?.status ? t.remoteBuild.rebuild : t.service.deploy}
               </Button>
             )}
           </div>

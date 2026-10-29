@@ -2,16 +2,21 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -27,84 +32,134 @@ type Feedback struct {
 	Timeout time.Duration
 
 	mu      sync.Mutex
-	running map[string]bool
-	pending map[string]func(context.Context)
+	running bool
 	wg      sync.WaitGroup
 }
 
-// NewFeedback returns a Feedback. A nil or unconfigured app makes every call a no-op.
 func NewFeedback(app *App, st store.Store, log *slog.Logger) *Feedback {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Feedback{app: app, store: st, log: log, running: map[string]bool{}, pending: map[string]func(context.Context){}}
+	return &Feedback{app: app, store: st, log: log}
 }
 
-// submit runs fn for key in the background; while one runs, later submissions for the same key
-// collapse into one run after it.
-func (f *Feedback) submit(key string, fn func(context.Context)) {
-	if !f.app.Configured() {
+// Run recovers persisted work on startup and retries it until shutdown.
+func (f *Feedback) Run(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		f.drain(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (f *Feedback) enqueue(org string, t *store.GitHubTask) {
+	if err := f.store.Org(org).EnqueueGitHubTask(context.Background(), t); err != nil {
+		f.log.Warn("persist github feedback", "err", err)
 		return
 	}
 	f.mu.Lock()
-	if f.running[key] {
-		f.pending[key] = fn
+	f.wg.Add(1)
+	f.mu.Unlock()
+	go func() { defer f.wg.Done(); f.drain(context.Background()) }()
+}
+
+func (f *Feedback) drain(ctx context.Context) {
+	f.mu.Lock()
+	if f.running {
 		f.mu.Unlock()
 		return
 	}
-	f.running[key] = true
-	f.wg.Add(1)
+	f.running = true
 	f.mu.Unlock()
-	go func() {
-		defer f.wg.Done()
-		for fn != nil {
+	defer func() { f.mu.Lock(); f.running = false; f.mu.Unlock() }()
+	if !f.app.Configured() {
+		return
+	}
+	for ctx.Err() == nil {
+		rows, err := f.store.System().DueGitHubTasks(ctx, time.Now(), 100)
+		if err != nil || len(rows) == 0 {
+			return
+		}
+		for _, row := range rows {
 			timeout := f.Timeout
-			if timeout == 0 {
+			if timeout <= 0 {
 				timeout = 3 * time.Minute
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			fn(ctx)
-			cancel()
-			f.mu.Lock()
-			fn = f.pending[key]
-			delete(f.pending, key)
-			if fn == nil {
-				delete(f.running, key)
+			os := f.store.Org(row[0])
+			at := time.Now()
+			task, err := os.ClaimGitHubTask(ctx, row[1], ids.New("ghc"), at, at.Add(timeout+time.Minute))
+			if err != nil {
+				continue
 			}
-			f.mu.Unlock()
+			call, cancel := context.WithTimeout(ctx, timeout)
+			err = f.reportTask(call, task)
+			cancel()
+			if errors.Is(err, core.ErrNotFound) {
+				err = nil
+			}
+			retry := time.Time{}
+			if err != nil {
+				delay := time.Second * time.Duration(1<<min(task.Attempts, 10))
+				retry = time.Now().Add(delay)
+				f.log.Warn("github feedback retry", "kind", task.Kind, "err", err)
+			}
+			if err := os.FinishGitHubTask(context.Background(), task.Key, task.Claim, task.Version, retry); err != nil {
+				f.log.Warn("ack github feedback", "err", err)
+			}
 		}
-	}()
+	}
+}
+func (f *Feedback) reportTask(ctx context.Context, t *store.GitHubTask) error {
+	switch t.Kind {
+	case "deployment":
+		return f.reportDeployment(ctx, t.OrgID, t.TargetID)
+	case "preview":
+		return f.reportPreview(ctx, t.OrgID, t.TargetID)
+	case "refused":
+		var p refusedPayload
+		if err := json.Unmarshal([]byte(t.Payload), &p); err != nil {
+			return err
+		}
+		_, err := f.app.UpsertComment(ctx, p.InstallationID, p.RepoID, p.Repo, p.Number, 0, commentMarker+"\n**Berth preview not created**\n\n"+p.Message+"\n")
+		return err
+	}
+	return core.ErrInvalid
 }
 
-// Wait blocks until queued reports are sent (tests, shutdown).
+// Wait waits for immediate workers; scheduled retries remain durable for Run.
 func (f *Feedback) Wait() { f.wg.Wait() }
-
-// DeploymentStatus implements deploy.StatusHook.
 func (f *Feedback) DeploymentStatus(orgID, deploymentID string, _ core.DeployStatus) {
-	f.submit("dep|"+orgID+"|"+deploymentID, func(ctx context.Context) { f.reportDeployment(ctx, orgID, deploymentID) })
+	f.enqueue(orgID, &store.GitHubTask{Key: "dep|" + deploymentID, Kind: "deployment", TargetID: deploymentID})
 }
-
-// PreviewChanged refreshes the pull request comment of a preview environment.
 func (f *Feedback) PreviewChanged(orgID, envID string) {
-	f.submit("env|"+orgID+"|"+envID, func(ctx context.Context) { f.reportPreview(ctx, orgID, envID) })
+	f.enqueue(orgID, &store.GitHubTask{Key: "env|" + envID, Kind: "preview", TargetID: envID})
 }
 
-// PreviewRefused posts one comment on a pull request whose preview was not created (the org's
-// preview limit). msg is plain text written by Berth.
+type refusedPayload struct {
+	InstallationID, RepoID int64
+	Repo                   string
+	Number                 int
+	Message                string
+}
+
 func (f *Feedback) PreviewRefused(orgID string, installationID, repoID int64, repo string, number int, msg string) {
-	key := fmt.Sprintf("refused|%s|%d|%d", orgID, repoID, number)
-	f.submit(key, func(ctx context.Context) {
-		body := commentMarker + "\n**Berth preview not created**\n\n" + msg + "\n"
-		if _, err := f.app.UpsertComment(ctx, installationID, repoID, repo, number, 0, body); err != nil {
-			f.log.Warn("preview refused comment", "repo", repo, "pr", number, "err", err)
-		}
-	})
+	body, _ := json.Marshal(refusedPayload{installationID, repoID, repo, number, msg})
+	f.enqueue(orgID, &store.GitHubTask{Key: fmt.Sprintf("refused|%d|%d", repoID, number), Kind: "refused", Payload: string(body)})
 }
 
 func statusFor(st core.DeployStatus) (state, desc string, ok bool) {
 	switch st {
 	case core.DeployQueued:
 		return "pending", "Waiting to deploy", true
+	case core.DeployDispatching, core.DeployWaitingRunner:
+		return "pending", "Waiting for GitHub Actions", true
+	case core.DeployArtifactReady:
+		return "pending", "Image ready; waiting to deploy", true
 	case core.DeployBuilding:
 		return "pending", "Building", true
 	case core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
@@ -121,26 +176,41 @@ func statusFor(st core.DeployStatus) (state, desc string, ok bool) {
 	return "", "", false // superseded: the live status already said success
 }
 
-func (f *Feedback) reportDeployment(ctx context.Context, orgID, depID string) {
+func (f *Feedback) reportDeployment(ctx context.Context, orgID, depID string) error {
 	os := f.store.Org(orgID)
 	d, err := os.Deployment(ctx, depID)
 	if err != nil {
-		return
+		if errors.Is(err, core.ErrNotFound) {
+			return nil
+		}
+		return err
 	}
 	env, err := os.Environment(ctx, d.EnvironmentID)
 	if err != nil {
-		return
+		if errors.Is(err, core.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if env.Kind == core.EnvPreview && env.Status == core.EnvDeleted {
+		return f.deactivatePreview(ctx, os, env)
 	}
 	if env.Kind == core.EnvPreview {
 		f.PreviewChanged(orgID, env.ID)
 	}
 	svc, err := os.Service(ctx, d.ServiceID)
-	if err != nil || svc.Source.GitHubRepoID == 0 || !shaRe.MatchString(d.CommitSHA) {
-		return
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if svc.Source.GitHubRepoID == 0 || !shaRe.MatchString(d.CommitSHA) {
+		return nil
 	}
 	state, desc, ok := statusFor(d.Status)
-	if !ok {
-		return
+	if !ok && d.Status != core.DeploySuperseded {
+		return nil
 	}
 	instID, repoID, repo := int64(0), svc.Source.GitHubRepoID, ""
 	if env.Kind == core.EnvPreview {
@@ -152,7 +222,7 @@ func (f *Feedback) reportDeployment(ctx context.Context, orgID, depID string) {
 		r, err := f.app.FindRepo(ctx, os, repoID)
 		if err != nil {
 			f.log.Warn("commit status: repository not reachable", "service", svc.ID, "err", err)
-			return
+			return err
 		}
 		instID, repo = r.InstallationID, r.FullName
 	}
@@ -163,9 +233,12 @@ func (f *Feedback) reportDeployment(ctx context.Context, orgID, depID string) {
 		}
 	}
 	st := CommitStatus{State: state, Description: desc, Context: "berth/" + svc.Slug + "/" + env.Name, TargetURL: target}
-	if err := f.app.SetStatus(ctx, instID, repoID, repo, d.CommitSHA, st); err != nil {
-		f.log.Warn("commit status", "deployment", depID, "err", err)
+	if ok {
+		if err := f.app.SetStatus(ctx, instID, repoID, repo, d.CommitSHA, st); err != nil {
+			return err
+		}
 	}
+	return f.reportGitHubDeployment(ctx, os, d, env, instID, repoID, repo)
 }
 
 func (f *Feedback) serviceURL(orgID, serviceID string) string {
@@ -189,28 +262,31 @@ func (f *Feedback) url(ctx context.Context, os store.OrgStore, serviceID, envID 
 	return "https://" + ds[0].Hostname
 }
 
-func (f *Feedback) reportPreview(ctx context.Context, orgID, envID string) {
+func (f *Feedback) reportPreview(ctx context.Context, orgID, envID string) error {
 	os := f.store.Org(orgID)
 	env, err := os.Environment(ctx, envID)
 	if err != nil || env.Kind != core.EnvPreview || env.PRNumber <= 0 {
-		return
+		return err
 	}
 	link, err := os.PreviewLink(ctx, envID)
 	if err != nil {
-		return
+		return err
 	}
 	body, err := f.commentBody(ctx, os, env)
 	if err != nil {
 		f.log.Warn("preview comment", "environment", envID, "err", err)
-		return
+		return err
 	}
 	id, err := f.app.UpsertComment(ctx, link.InstallationID, link.RepoID, link.RepoFullName, env.PRNumber, link.CommentID, body)
 	if err != nil {
 		f.log.Warn("preview comment", "environment", envID, "err", err)
-		return
+		return err
 	}
 	if id == link.CommentID {
-		return
+		if env.Status == core.EnvDeleted {
+			return f.deactivatePreview(ctx, os, env)
+		}
+		return nil
 	}
 	err = f.store.Tx(ctx, func(st store.Store) error {
 		tos := st.Org(orgID)
@@ -224,6 +300,15 @@ func (f *Feedback) reportPreview(ctx context.Context, orgID, envID string) {
 	if err != nil && !errors.Is(err, core.ErrNotFound) {
 		f.log.Warn("store preview comment id", "environment", envID, "err", err)
 	}
+	// Deliver and persist the comment before optional Deployments API feedback. Its
+	// failure remains retryable without hiding the closed-preview comment.
+	if err != nil {
+		return err
+	}
+	if env.Status == core.EnvDeleted {
+		return f.deactivatePreview(ctx, os, env)
+	}
+	return nil
 }
 
 // commentMarker identifies Berth's comment for humans reading the raw markdown.
@@ -235,12 +320,20 @@ func plainStatus(st core.DeployStatus) string {
 		return "Not deployed yet"
 	case core.DeployQueued:
 		return "Waiting to deploy"
+	case core.DeployDispatching:
+		return "Dispatching build"
+	case core.DeployWaitingRunner:
+		return "Waiting for runner"
+	case core.DeployArtifactReady:
+		return "Image ready"
 	case core.DeployBuilding:
 		return "Building"
 	case core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
 		return "Starting"
-	case core.DeployLive, core.DeploySuperseded:
+	case core.DeployLive:
 		return "Ready"
+	case core.DeploySuperseded:
+		return "Superseded"
 	case core.DeployFailed, core.DeployRolledBack:
 		return "Failed (see the deployment in Berth)"
 	case core.DeployCancelled:
@@ -287,7 +380,7 @@ func (f *Feedback) commentBody(ctx context.Context, os store.OrgStore, env *core
 	if err != nil {
 		return "", err
 	}
-	b.WriteString("| Service | Status | Preview |\n|---|---|---|\n")
+	b.WriteString("| Service | Build | Status | Preview | Deployment |\n|---|---|---|---|---|\n")
 	rows := 0
 	for _, s := range svcs {
 		if s.Platform != "" {
@@ -307,15 +400,37 @@ func (f *Feedback) commentBody(ctx context.Context, os store.OrgStore, env *core
 				u = x
 			}
 		}
+		build, detail := "Berth", "-"
 		status := plainStatus(st)
+		if len(ds) > 0 {
+			d := ds[0]
+			if d.BuildExecutor == core.BuildExecutorActions {
+				build = "Actions"
+				if st == core.DeployBuilding {
+					status = "Building on GitHub Actions"
+				}
+				rb, err := os.RemoteBuildForDeployment(ctx, d.ID)
+				if err != nil && !errors.Is(err, core.ErrNotFound) {
+					return "", err
+				}
+				if err == nil {
+					if u := f.safeRunURL(rb); u != "" {
+						build = "[Actions](" + u + ")"
+					}
+				}
+			}
+			if target := f.deploymentURL(os.OrgID(), s.ID, d.ID); target != "" {
+				detail = "[Deployment](" + target + ")"
+			}
+		}
 		if env.Status == core.EnvSleeping && len(ds) > 0 {
 			status = "Asleep"
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s |\n", mdCell(s.Name), status, u)
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", mdCell(s.Name), build, status, mdCell(u), detail)
 		rows++
 	}
 	if rows == 0 {
-		b.WriteString("| - | No services in this project | - |\n")
+		b.WriteString("| - | - | No services in this project | - | - |\n")
 	}
 	if short != "" {
 		fmt.Fprintf(&b, "\nCommit `%s`.", short)
@@ -326,4 +441,69 @@ func (f *Feedback) commentBody(ctx context.Context, os store.OrgStore, env *core
 
 func mdCell(s string) string {
 	return strings.NewReplacer("|", "\\|", "\n", " ", "\r", " ", "<", "&lt;", ">", "&gt;").Replace(s)
+}
+
+// Derive the URL from verified repository/run identity instead of trusting an arbitrary
+// stored RunURL that could contain Markdown or point outside the configured GitHub host.
+func (f *Feedback) safeRunURL(b *core.RemoteBuild) string {
+	if b.RunID <= 0 || !ValidRepoName(b.Repo) {
+		return ""
+	}
+	web, err := url.Parse(f.app.WebURL())
+	if err != nil || web.Scheme != "https" || web.Host == "" || web.User != nil || web.RawQuery != "" || web.Fragment != "" {
+		return ""
+	}
+	return strings.TrimRight(web.String(), "/") + "/" + b.Repo + "/actions/runs/" + strconv.FormatInt(b.RunID, 10)
+}
+
+// Closing a preview must also retire previously successful deployments, even when the
+// corresponding local deployment status stayed live during environment cleanup.
+func (f *Feedback) deactivatePreview(ctx context.Context, os store.OrgStore, env *core.Environment) error {
+	services, err := os.Services(ctx, env.ProjectID)
+	if err != nil {
+		return err
+	}
+	for _, svc := range services {
+		// This store API has no offset; request all retained history rather than its default 50.
+		deployments, err := os.Deployments(ctx, svc.ID, env.ID, int(^uint(0)>>1))
+		if err != nil {
+			return err
+		}
+		for _, d := range deployments {
+			mapping, err := os.GitHubDeployment(ctx, d.ID)
+			if errors.Is(err, core.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if mapping.GitHubID < 0 {
+				d.Status = core.DeploySuperseded
+				if err := f.reportGitHubDeployment(ctx, os, &d, env, mapping.InstallationID, mapping.RepoID, mapping.Repo); err != nil {
+					return err
+				}
+				continue
+			}
+			if !ValidRepoName(mapping.Repo) {
+				return errors.New("github: invalid deployment repository")
+			}
+			tok, err := f.app.InstallationToken(ctx, mapping.InstallationID, []int64{mapping.RepoID}, map[string]string{"deployments": "write"})
+			if err != nil {
+				return err
+			}
+			body := map[string]any{"state": "inactive", "auto_inactive": false, "environment_url": ""}
+			if err := f.app.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/deployments/%d/statuses", mapping.Repo, mapping.GitHubID), "token "+tok, body, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (f *Feedback) deploymentURL(orgID, serviceID, deploymentID string) string {
+	base := f.serviceURL(orgID, serviceID)
+	if base == "" {
+		return ""
+	}
+	return base + "/deployments/" + url.PathEscape(deploymentID)
 }

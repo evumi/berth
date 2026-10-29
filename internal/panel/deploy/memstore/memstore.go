@@ -24,7 +24,9 @@ type acmeToken struct {
 
 // Store is safe for concurrent use.
 type Store struct {
-	mu sync.Mutex
+	githubTasks       map[string]*store.GitHubTask
+	githubDeployments map[string]*store.GitHubDeployment
+	mu                sync.Mutex
 
 	users          map[string]*core.User
 	sessions       map[string]sessionRow
@@ -66,6 +68,9 @@ type Store struct {
 	objectStorage  map[string]*store.ProjectObjectStorage
 	workerDrafts   map[string]*store.WorkerDocument
 	workerVersions map[string]*store.WorkerDocument
+	remoteBuilds   map[string]*core.RemoteBuild // GitHub Actions builds (remotebuilds.go), created on first use
+	buildTokens    map[string]time.Time         // OIDC jti -> expiry
+	regCreds       map[string]*regCred          // registry credentials
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.
@@ -461,7 +466,7 @@ func (y *system) ActiveDeployments(ctx context.Context) ([][2]string, error) {
 	var out [][2]string
 	for _, d := range s.deployments {
 		switch d.Status {
-		case core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
+		case core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
 			out = append(out, [2]string{d.OrgID, d.ID})
 		}
 	}
@@ -996,6 +1001,7 @@ func (o *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 			return core.ErrNotFound
 		}
 	}
+	d.BuildExecutor = o.s.services[d.ServiceID].ExecutorFor(d)
 	d2 := cp(d)
 	d2.OrgID = o.org
 	if d2.CreatedAt.IsZero() {

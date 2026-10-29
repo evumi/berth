@@ -112,7 +112,7 @@ func (m *Manager) cancelActive(ctx context.Context, os store.OrgStore, env *core
 			return err
 		}
 		for _, d := range ds {
-			for _, from := range []core.DeployStatus{core.DeployQueued, core.DeployBuilding, core.DeployStarting} {
+			for _, from := range []core.DeployStatus{core.DeployQueued, core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStarting} {
 				if d.Status != from {
 					continue
 				}

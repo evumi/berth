@@ -326,5 +326,5 @@ func normalizeService(s *core.Service) error {
 	if len(s.Volumes) == 0 {
 		s.VolumeOverlap = false // nothing to share
 	}
-	return nil
+	return normalizeBuild(s)
 }

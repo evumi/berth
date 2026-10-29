@@ -135,6 +135,7 @@ func (c *Config) defaults() {
 
 // Deps are the orchestrator's collaborators.
 type Deps struct {
+	Remote    RemoteBuilder
 	Store     store.Store
 	Agents    Agents
 	Placer    Placer
@@ -157,6 +158,7 @@ type Orchestrator struct {
 	git     GitTokenSource
 	hooks   Hooks
 	reg     ImageRegistry
+	remote  RemoteBuilder
 	log     *slog.Logger
 	hub     *hub
 	journal *journal
@@ -205,7 +207,7 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 	}
 	return &Orchestrator{
 		cfg: cfg, store: d.Store, agents: d.Agents, placer: d.Placer, router: d.Router,
-		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
+		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, remote: d.Remote, hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
 		offline: map[string]*time.Timer{},
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
 		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{},
@@ -318,7 +320,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 		for _, old := range g[:len(g)-1] {
 			o.cancelQueued(ctx, old, newest.ID)
 		}
-		if noWorker {
+		if noWorker && newest.BuildExecutor != core.BuildExecutorActions {
 			o.noteWaiting(ctx, newest)
 			continue
 		}
@@ -624,4 +626,51 @@ func (o *Orchestrator) noteAddr(instanceID, addr string) {
 		}
 		r.mu.Unlock()
 	}
+}
+
+// parkRemote releases a build wait's worker slot, then admits the artifact back under the
+// same concurrency limit. release balances the accounting when waiting is cancelled.
+func (o *Orchestrator) parkRemote() (resume func(context.Context) error, release func()) {
+	o.mu.Lock()
+	o.parked++
+	parked := true
+	o.mu.Unlock()
+	o.Kick()
+	release = func() {
+		o.mu.Lock()
+		if parked {
+			o.parked--
+			parked = false
+		}
+		o.mu.Unlock()
+	}
+	resume = func(ctx context.Context) error {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			o.mu.Lock()
+			if !parked {
+				o.mu.Unlock()
+				return nil
+			}
+			if len(o.active)-o.parked < o.cfg.Concurrency {
+				o.parked--
+				parked = false
+				o.mu.Unlock()
+				return nil
+			}
+			wake := o.bcast
+			o.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-wake:
+			case <-ticker.C:
+			}
+		}
+	}
+	return resume, release
 }

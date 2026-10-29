@@ -42,10 +42,10 @@ type User struct {
 }
 
 type Org struct {
+	CreatedAt time.Time `json:"created_at"`
 	ID        string    `json:"id"`
 	Slug      string    `json:"slug"`
 	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
 	// Quotas; zero means the platform default.
 	MaxServices int `json:"max_services"`
 	MaxMemoryMB int `json:"max_memory_mb"`
@@ -268,8 +268,13 @@ type Service struct {
 	VolumeOverlap bool `json:"volume_overlap"`
 	// DuckDB marks one of the service's volumes as an embedded DuckDB database
 	// (internal/panel/duckdb). The service is its only writer.
-	DuckDB    *DuckDB   `json:"duckdb,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	DuckDB *DuckDB `json:"duckdb,omitempty"`
+	// Build chooses where a Git service's image is built (build.go).
+	Build Build `json:"build"`
+	// ProductionDeploy is what a push to the service's branch does in production: "auto"
+	// (deploy it) or "manual" (record the commit; a member deploys it). Previews are automatic.
+	ProductionDeploy string    `json:"production_deploy"`
+	CreatedAt        time.Time `json:"created_at"`
 	// CreatedDatabaseKind is the database kind the service was created as ("" for anything
 	// else). The store sets it on insert and never changes it; the credential reveal (AGENTS.md
 	// rule 3) requires it to equal Source.DatabaseKind, so a service whose source was turned
@@ -351,6 +356,9 @@ type DuckDBR2 struct {
 
 // Defaults fills zero fields with platform defaults.
 func (s *Service) Defaults() {
+	if s.ProductionDeploy == "" {
+		s.ProductionDeploy = ProductionDeployAuto
+	}
 	if s.Replicas == 0 {
 		s.Replicas = 1
 	}
@@ -408,7 +416,22 @@ const (
 	DeployRolledBack DeployStatus = "rolled_back"
 	DeploySuperseded DeployStatus = "superseded"
 	DeployCancelled  DeployStatus = "cancelled"
+	// A remote build (Service.Build executor github_actions): dispatching the workflow, waiting
+	// for a runner to pick it up, building (DeployBuilding) and the image reported and verified.
+	DeployDispatching   DeployStatus = "dispatching"
+	DeployWaitingRunner DeployStatus = "waiting_runner"
+	DeployArtifactReady DeployStatus = "artifact_ready"
 )
+
+// PreStart reports whether the deployment is queued or producing its image: nothing of it runs
+// yet, so a cancel needs no cleanup on nodes.
+func (s DeployStatus) PreStart() bool {
+	switch s {
+	case DeployQueued, DeployDispatching, DeployWaitingRunner, DeployBuilding, DeployArtifactReady:
+		return true
+	}
+	return false
+}
 
 // Terminal reports whether no further transition happens.
 func (s DeployStatus) Terminal() bool {
@@ -431,11 +454,14 @@ type Deployment struct {
 	CommitMessage string       `json:"commit_message,omitempty"`
 	Image         string       `json:"image,omitempty"`
 	RollbackOf    string       `json:"rollback_of,omitempty"` // deployment id whose image is reused
-	Error         string       `json:"error,omitempty"`       // human readable, no secrets
-	CreatedBy     string       `json:"created_by,omitempty"`
-	CreatedAt     time.Time    `json:"created_at"`
-	StartedAt     time.Time    `json:"started_at,omitempty"`
-	FinishedAt    time.Time    `json:"finished_at,omitempty"`
+	// BuildExecutor is the Service.Build executor the deployment was queued with ("" = berth,
+	// or no build). Fixed at creation, so a settings change never moves a build in flight.
+	BuildExecutor string    `json:"build_executor,omitempty"`
+	Error         string    `json:"error,omitempty"` // human readable, no secrets
+	CreatedBy     string    `json:"created_by,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	StartedAt     time.Time `json:"started_at,omitempty"`
+	FinishedAt    time.Time `json:"finished_at,omitempty"`
 	// LogsPruned: the build log and timeline were deleted by log retention; the row stays.
 	LogsPruned bool `json:"logs_pruned"`
 }

@@ -2559,3 +2559,40 @@ by confirming its exact name. The panel rechecks the current scopes before sendi
 the agent validates its service-volume form and checks all container mounts again under the
 volume lock, then asks Docker to remove it without force. Docker provides the final in-use
 check. Settings changes, explicit runs, and manual volume deletion are audited without secrets.
+## GitHub Actions build executor
+
+[Actions build setup](ACTIONS_BUILDS.md) describes the operator configuration and current limits.
+The remote executor is opt-in for GitHub-connected Git services. It dispatches trusted workflow
+code on the default branch with a separately pinned source SHA. Two dispatch strings,
+`berth_build_id` and JSON `config`, carry build parameters; panel variables and credential values
+never enter them. Every preview disables cache and production secret mapping. The reusable
+workflow separates the selected build runner from a fresh GitHub-hosted publish job. The latter
+owns package-write/OIDC permission, does not run source code, and reports the image digest.
+
+`remotebuild.Manager` exposes `Ensure`, `Poll`, `Cancel`, `Consume`, `Run`, `Handler` and
+`WorkflowRun`. It inserts an org-scoped intent before dispatch, then records a correlated Actions
+run. Recovery searches the exact build run-name/event/path/repository instead of redispatching
+an ambiguous intent. The periodic reconciler also observes remote failure, deadline and local
+deployment cancellation. Safe transient dispatch rejections are currently reconciled until the
+deadline rather than retried; external-trigger builds are not implemented.
+
+The orchestrator releases its execution slot while retaining service/environment serialization
+for a remote build. Accepted callbacks produce `artifact_ready`; after durable image handoff,
+`Consume` marks the remote record consumed and normal image deployment resumes. Images are
+always pinned by digest. Private pull credentials are org-scoped and sealed, and only travel to
+the agent. Updated agents must inspect `org.opencontainers.image.revision` and return matching
+`verified_revision` for the requested `expected_revision`; missing proof fails closed. Current
+orchestration requests `linux/amd64` because node architecture metadata is not yet available.
+
+The public callback uses GitHub OIDC, not session authentication. After the system build-to-org
+lookup, all tenant reads are scoped. JWT binding, current preview/deployment checks, replay-token
+insertion and artifact acceptance are validated transactionally. A newer deployment, changed PR
+head, pending approval or removed environment prevents handoff. The runner claim describes the
+publish job and must be `github-hosted`; build-runner fork authorization is enforced at dispatch
+and by the trusted reusable workflow. Tokens are retained through verifier clock skew. Exact
+accepted duplicates are idempotent; failed/cancelled/timed-out/superseded records never revive.
+
+Store updates currently use status CAS, with a fresh transactional row read and bounded local
+build locks. One manager is shared by the process. A revision/attempt CAS is needed before
+supporting independent concurrent panel writers. The migration sequence on this branch uses
+0035 for DuckDB, 0036 for remote builds and 0037 for the feedback outbox.

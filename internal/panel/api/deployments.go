@@ -18,6 +18,7 @@ import (
 )
 
 type createDeploymentReq struct {
+	Mode          string `json:"mode"`
 	EnvironmentID string `json:"environment_id"`
 	Ref           string `json:"ref"`
 }
@@ -103,7 +104,29 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID}
-	if svc.Source.Type == core.SourceWorker && !svc.Source.WorkerApp() {
+	switch req.Mode {
+	case "", "rebuild":
+	case "redeploy":
+		if req.Ref != "" {
+			s.writeError(w, r, invalid("ref", "redeploy uses the live image; omit ref"))
+			return
+		}
+		live, err := os.LiveDeployment(ctx, svc.ID, env.ID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if live.Image == "" {
+			s.writeError(w, r, conflict("the live deployment has no image to reuse"))
+			return
+		}
+		d.Image, d.CommitSHA, d.CommitMessage = live.Image, live.CommitSHA, live.CommitMessage
+	default:
+		s.writeError(w, r, invalid("mode", "mode must be rebuild or redeploy"))
+		return
+	}
+
+	if req.Mode != "redeploy" && svc.Source.Type == core.SourceWorker && !svc.Source.WorkerApp() {
 		doc, err := os.WorkerDocument(ctx, svc.ProjectID)
 		if err != nil {
 			s.writeError(w, r, err)
@@ -193,7 +216,7 @@ func (s *server) cancelDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	done := false
-	for _, from := range []core.DeployStatus{core.DeployQueued, core.DeployBuilding, core.DeployStarting} {
+	for _, from := range []core.DeployStatus{core.DeployQueued, core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStarting} {
 		err := os.UpdateDeploymentStatus(ctx, id, from, core.DeployCancelled, "cancelled by user", s.now())
 		if err == nil {
 			done = true
@@ -274,7 +297,7 @@ func (s *server) listDeployments(w http.ResponseWriter, r *http.Request) {
 
 func knownDeployStatus(s core.DeployStatus) bool {
 	switch s {
-	case core.DeployQueued, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching,
+	case core.DeployQueued, core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching,
 		core.DeployLive, core.DeployFailed, core.DeployRolledBack, core.DeploySuperseded, core.DeployCancelled:
 		return true
 	}
@@ -329,7 +352,13 @@ func (s *server) getDeployment(w http.ResponseWriter, r *http.Request) {
 	if ins == nil {
 		ins = []core.Instance{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deployment": d, "events": ev, "instances": ins})
+	var build *core.RemoteBuild
+	build, err = os.RemoteBuildForDeployment(ctx, d.ID)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deployment": d, "events": ev, "instances": ins, "build": build})
 }
 
 func (s *server) buildLog(w http.ResponseWriter, r *http.Request) {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/traefik"
@@ -184,6 +185,79 @@ func TestErrorsAreRedacted(t *testing.T) {
 	r = s.nextResult(t, "p1")
 	if strings.Contains(r.GetError(), "hunter2pass") {
 		t.Fatalf("password leaked: %q", r.GetError())
+	}
+}
+
+type revisionRuntime struct {
+	*fakeRuntime
+	verified bool
+	image    string
+	expected string
+	err      error
+}
+
+func (r *revisionRuntime) VerifyImageRevision(_ context.Context, image, expected string) error {
+	r.verified, r.image, r.expected = true, image, expected
+	return r.err
+}
+
+func TestPullRevisionProof(t *testing.T) {
+	const revision = "0123456789012345678901234567890123456789"
+	image := "ghcr.io/example/app@sha256:" + strings.Repeat("a", 64)
+	for _, tt := range []struct {
+		name        string
+		expected    string
+		unsupported bool
+		pullFailure bool
+		verifyError error
+		progress    bool
+		wantOK      bool
+		wantVerify  bool
+	}{
+		{name: "legacy runtime without expectation", unsupported: true, wantOK: true},
+		{name: "unsupported verification", expected: revision, unsupported: true},
+		{name: "verified", expected: revision, wantOK: true, wantVerify: true},
+		{name: "verified with progress", expected: revision, progress: true, wantOK: true, wantVerify: true},
+		{name: "verification failure redacted", expected: revision, verifyError: errorString("inspect failed hunter2pass"), wantVerify: true},
+		{name: "pull failure skips verification", expected: revision, pullFailure: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			base := &fakeRuntime{pullEvents: []docker.PullEvent{}}
+			if tt.pullFailure {
+				base.pullEvents = nil
+			}
+			s := newSink()
+			d := newTestDispatcher(t, base, s)
+			rt := &revisionRuntime{fakeRuntime: base, err: tt.verifyError}
+			if !tt.unsupported {
+				d.rt = rt
+			}
+			msg := &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Pull{Pull: &agentpb.PullImage{
+				Image: image, ExpectedRevision: tt.expected, Progress: tt.progress,
+				Auth: &agentpb.RegistryAuth{Password: "hunter2pass"},
+			}}}
+			result := d.run(t.Context(), "pull", msg)
+			if result.GetOk() != tt.wantOK || rt.verified != tt.wantVerify {
+				t.Fatalf("result=%v verified=%v", result, rt.verified)
+			}
+			if tt.wantVerify && (rt.image != image || rt.expected != revision) {
+				t.Fatalf("verified wrong input: %q %q", rt.image, rt.expected)
+			}
+			if tt.wantOK && tt.expected != "" {
+				if result.GetPull().GetVerifiedRevision() != revision {
+					t.Fatalf("missing revision proof: %v", result)
+				}
+			} else if result.GetPull() != nil {
+				t.Fatalf("unexpected proof: %v", result)
+			}
+			logs, eof := s.logs("pull")
+			if strings.Contains(result.GetError()+logs, "hunter2pass") {
+				t.Fatal("registry credential leaked")
+			}
+			if tt.progress && !eof {
+				t.Fatal("missing progress EOF")
+			}
+		})
 	}
 }
 

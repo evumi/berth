@@ -36,6 +36,7 @@ import (
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/eastwest"
 	"github.com/evumi/berth/internal/panel/gate"
+	"github.com/evumi/berth/internal/panel/ghoidc"
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/objectstorage"
@@ -43,6 +44,7 @@ import (
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/previews"
 	"github.com/evumi/berth/internal/panel/quota"
+	"github.com/evumi/berth/internal/panel/remotebuild"
 	declresources "github.com/evumi/berth/internal/panel/resources"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
@@ -60,32 +62,33 @@ import (
 var version = "dev"
 
 type config struct {
-	dataDir        string
-	httpAddr       string
-	grpcAddr       string
-	advertiseGRPC  string
-	panelURL       string
-	internalURL    string // operator-only Config fallback (internal_url.go)
-	baseDomain     string
-	publicIP       string
-	acmeEmail      string
-	acmeDir        string
-	acmeOff        bool
-	jsonLogs       bool
-	trustedProxies string
-	gh             githubFlags
-	p2             p2Flags        // P2 data & ecosystem (p2.go)
-	multi          multiNodeFlags // P1 multi-node (mesh, registry, installer)
-	edge           edgeFlags      // east-west + multi-ingress routing (eastwest.go)
-	gate           gateFlags      // preview protection and toolbar (gate.go)
-	panelDomain    domainFlags    // panel domain set from the UI (paneldomain.go)
-	deployLogKeep  int            // log retention (owner: orchestrator)
-	deployLogDays  int
-	update         updateFlags   // self-update (update.go)
-	pprofAddr      string        // loopback pprof endpoint (off by default)
-	kvMemoryMB     int           // maxmemory of new project Valkeys (capabilities)
-	queuePerDay    int           // queue messages and alarms per environment and day (capabilities)
-	disaster       disasterFlags // encrypted control-plane recovery archives
+	dataDir             string
+	httpAddr            string
+	grpcAddr            string
+	advertiseGRPC       string
+	actionsWorkflowRefs string
+	panelURL            string
+	internalURL         string // operator-only Config fallback (internal_url.go)
+	baseDomain          string
+	publicIP            string
+	acmeEmail           string
+	acmeDir             string
+	acmeOff             bool
+	jsonLogs            bool
+	trustedProxies      string
+	gh                  githubFlags
+	p2                  p2Flags        // P2 data & ecosystem (p2.go)
+	multi               multiNodeFlags // P1 multi-node (mesh, registry, installer)
+	edge                edgeFlags      // east-west + multi-ingress routing (eastwest.go)
+	gate                gateFlags      // preview protection and toolbar (gate.go)
+	panelDomain         domainFlags    // panel domain set from the UI (paneldomain.go)
+	deployLogKeep       int            // log retention (owner: orchestrator)
+	deployLogDays       int
+	update              updateFlags   // self-update (update.go)
+	pprofAddr           string        // loopback pprof endpoint (off by default)
+	kvMemoryMB          int           // maxmemory of new project Valkeys (capabilities)
+	queuePerDay         int           // queue messages and alarms per environment and day (capabilities)
+	disaster            disasterFlags // encrypted control-plane recovery archives
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -218,6 +221,7 @@ func main() {
 	flag.StringVar(&c.httpAddr, "http", "127.0.0.1:7000", "HTTP listen address (API + UI); Traefik fronts it")
 	flag.StringVar(&c.grpcAddr, "grpc", "0.0.0.0:7001", "agent gRPC listen address")
 	flag.StringVar(&c.advertiseGRPC, "advertise-grpc", "", "host:port agents dial (default: the gRPC listen address, 127.0.0.1 if unspecified)")
+	flag.StringVar(&c.actionsWorkflowRefs, "actions-workflow-refs", "", "comma-separated trusted reusable workflow OIDC refs (owner/repo/.github/workflows/build.yml@refs/tags/version); empty disables remote builds")
 	flag.StringVar(&c.panelURL, "panel-url", "", "public URL of the panel, e.g. https://berth.example.com (empty: local only); a panel domain bound in Settings overrides it, this stays the fallback")
 	// ---- trusted internal API origin (owner: config) ----
 	flag.StringVar(&c.internalURL, "internal-url", os.Getenv("BERTH_INTERNAL_URL"), "HTTPS panel origin reachable privately by apps and external API clients; requires private DNS, a trusted TLS certificate and an existing listener (env BERTH_INTERNAL_URL)")
@@ -508,6 +512,33 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if mn.registry != nil {
 		deps.Registry = mn.registry
 	}
+	var remoteBuilds *remotebuild.Manager
+	var wakeRemote func()
+	if c.actionsWorkflowRefs != "" {
+		verifier, err := ghoidc.New(ghoidc.Config{Issuer: "https://token.actions.githubusercontent.com", JWKSURL: "https://token.actions.githubusercontent.com/.well-known/jwks"})
+		if err != nil {
+			return err
+		}
+		publicURL := pu.Public()
+		parsed, err := url.Parse(publicURL)
+		if err != nil {
+			return err
+		}
+		refs := strings.Split(c.actionsWorkflowRefs, ",")
+		for i := range refs {
+			refs[i] = strings.TrimSpace(refs[i])
+		}
+		remoteBuilds, err = remotebuild.New(remotebuild.Config{Store: db, GitHub: ghApp, Branches: gitTokens, Verifier: verifier, PanelURL: publicURL, Audience: "berth:" + parsed.Host, AllowedReusableRefs: refs, Wake: func() {
+			if wakeRemote != nil {
+				wakeRemote()
+			}
+		}})
+		if err != nil {
+			return fmt.Errorf("remote builds: %w", err)
+		}
+		deps.Remote = remoteBuilds
+	}
+
 	// ---- database external access: the panel's own ports are never a database's ----
 	ownPorts := listenPorts(c.httpAddr, c.grpcAddr)
 	extPolicy := dbexternal.Policy{Extra: ownPorts, More: func() []int {
@@ -522,6 +553,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("orchestrator: %w", err)
 	}
+	wakeRemote = orch.Kick
 	orch.SetStatusHook(feedback)
 	capMgr.Teardown, capMgr.Deploys = orch, orch
 	storageMgr.Teardown, storageMgr.Deploys = orch, orch
@@ -632,11 +664,17 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}, previews.Deps{Store: db, Deploys: orch, Stopper: orch, Routes: orch, Certs: certReq, Secrets: box,
 		Notifier: feedback, Heartbeats: reg, Quota: previewLimits, Branches: gitTokens, Config: previewHooks{config: cfgSvc, queues: capMgr, storage: storageMgr, cron: cronMgr}})
 	webhook := &github.Webhook{App: ghApp, Store: db, Handler: prev, Log: log.With("component", "github")}
+	if remoteBuilds != nil {
+		webhook.WorkflowRuns = remoteBuilds
+	}
 
 	mux := http.NewServeMux()
 	trusted, err := auth.ParseTrustedProxies(c.trustedProxies)
 	if err != nil {
 		return fmt.Errorf("--trusted-proxy: %w", err)
+	}
+	if remoteBuilds != nil {
+		mux.Handle("/api/v1/builds/callback", remoteBuilds.Handler())
 	}
 	mux.Handle("/api/", api.New(api.Deps{
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(),
@@ -646,9 +684,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
 		GitHub: ghApp, GitHubWebhook: webhook, Previews: prev, GitHubSettings: ghSettings,
-		P2:             data.apiDeps(),
-		TrustedProxies: trusted,
-		DeviceKey:      deviceKey,
+		ActionsWorkflowRefs: actionsRefs(c.actionsWorkflowRefs),
+		P2:                  data.apiDeps(),
+		TrustedProxies:      trusted,
+		DeviceKey:           deviceKey,
 		// nil-safe: a nil *registry.Registry has no address.
 		RegistryAddr: mn.registry.Addr,
 		PanelHost:    panelHost,
@@ -710,6 +749,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}()
 	go func() { errc <- srv.Serve(ctx, grpcLis) }()
 	go func() { errc <- orch.Run(ctx) }()
+	if remoteBuilds != nil {
+		go remoteBuilds.Run(ctx)
+	}
+	go feedback.Run(ctx)
 	go func() { errc <- runEastWest(ctx, ew) }()
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
@@ -871,4 +914,14 @@ func listenPorts(addrs ...string) []int {
 		}
 	}
 	return out
+}
+
+func actionsRefs(raw string) []string {
+	var refs []string
+	for _, ref := range strings.Split(raw, ",") {
+		if ref = strings.TrimSpace(ref); ref != "" {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
 }

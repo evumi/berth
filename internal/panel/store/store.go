@@ -85,7 +85,8 @@ type SystemStore interface {
 	// Work queue: deployments waiting for the orchestrator across all orgs. Returns (orgID,
 	// deploymentID) pairs; the orchestrator then loads them through Org(orgID).
 	QueuedDeployments(ctx context.Context, limit int) ([][2]string, error)
-	// ActiveDeployments are those in building|starting|healthy|switching (restart recovery).
+	// ActiveDeployments are those in dispatching|waiting_runner|building|artifact_ready|starting|
+	// healthy|switching (restart recovery).
 	ActiveDeployments(ctx context.Context) ([][2]string, error)
 	// AllLiveInstances backs the route table, which spans orgs by nature (one Traefik).
 	AllLiveInstances(ctx context.Context) ([]core.Instance, error)
@@ -109,6 +110,9 @@ type SystemStore interface {
 	CronSystemStore
 	// Project API tokens (apitokens.go).
 	APITokenSystemStore
+	// GitHub Actions builds (remotebuilds.go).
+	GitHubOutboxSystemStore
+	RemoteBuildSystemStore
 	// P1 GitHub + previews.
 	// ClaimWebhookDelivery starts processing a GitHub delivery. It is not fresh (a replay) when
 	// the delivery id or the SHA-256 of the signed body was seen in the last 24 h and is done.
@@ -367,6 +371,9 @@ type OrgStore interface {
 	QueueStore
 	// Project API tokens (apitokens.go).
 	APITokenStore
+	// GitHub Actions builds and registry credentials (remotebuilds.go).
+	GitHubOutboxStore
+	RemoteBuildStore
 	// Cron jobs, runs, cursors, deployment job configs, platform secrets (cron.go).
 	CronStore
 	// P1 GitHub + previews.

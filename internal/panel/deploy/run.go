@@ -44,6 +44,7 @@ type run struct {
 
 	status              core.DeployStatus
 	red                 *Redactor
+	pullAuth            *agentpb.RegistryAuth
 	image               string
 	only                []string // nodes the image exists on (locally built images)
 	vars                map[string]string
@@ -135,6 +136,9 @@ func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
 		cause := context.Cause(wctx)
 		if errors.Is(cause, errServiceStopped) || errors.Is(cause, errEnvironmentStopped) {
 			r.fail(cause)
+		} else if r.dep.BuildExecutor == core.BuildExecutorActions && r.status.PreStart() {
+			// Persisted remote intent survives a graceful shutdown as well as a crash.
+			return
 		} else {
 			r.fail(errors.New("the panel shut down while this deployment was in progress"))
 		}
@@ -214,6 +218,9 @@ func (r *run) execute(ctx context.Context) error {
 		return err
 	}
 	r.ownImage = r.builtHere(ctx, r.image)
+	if err := r.loadRemoteRegistry(ctx); err != nil {
+		return err
+	}
 	if err := r.checkEnv(ctx); err != nil {
 		return err
 	}
@@ -340,6 +347,7 @@ func (r *run) resolveImage(ctx context.Context) error {
 			return fmt.Errorf("deployment %s has no image to roll back to", src.ID)
 		}
 		r.image = src.Image
+		d.CommitSHA = src.CommitSHA
 		if err := r.os.SetDeploymentImage(ctx, d.ID, src.Image, src.CommitSHA, src.CommitMessage); err != nil {
 			return fmt.Errorf("could not record the image: %w", err)
 		}
@@ -357,6 +365,18 @@ func (r *run) resolveImage(ctx context.Context) error {
 		r.event(ctx, "", fmt.Sprintf("Rolling back to the image of deployment %s%s.", src.ID, commitSuffix(src.CommitSHA)))
 		return r.inheritJobConfig(ctx, src.ID)
 	case d.Image != "":
+		if d.BuildExecutor == core.BuildExecutorActions {
+			if r.o.remote == nil {
+				return errors.New("GitHub Actions executor unavailable during recovery")
+			}
+			b, err := r.os.RemoteBuildForDeployment(ctx, d.ID)
+			if err != nil {
+				return err
+			}
+			if _, err = r.o.remote.Consume(ctx, r.os, b.ID); err != nil {
+				return err
+			}
+		}
 		r.image = d.Image
 		// a failover move reuses the live image: it keeps that version's jobs
 		if live, err := r.os.LiveDeployment(ctx, r.svc.ID, r.env.ID); err == nil && live.Image == d.Image {
@@ -366,6 +386,9 @@ func (r *run) resolveImage(ctx context.Context) error {
 	}
 	switch r.svc.Source.Type {
 	case core.SourceGit, core.SourceWorker:
+		if d.BuildExecutor == core.BuildExecutorActions {
+			return r.remoteBuild(ctx)
+		}
 		return r.build(ctx)
 	case core.SourceImage, core.SourceDatabase:
 		if r.svc.Source.Image == "" {
@@ -848,9 +871,17 @@ func (r *run) prepare(ctx context.Context, node core.Node) error {
 		start := time.Now()
 		pctx, pcancel := context.WithTimeout(ctx, r.o.cfg.PullTimeout)
 		defer pcancel()
-		if _, err := r.callLogged(pctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Pull{Pull: &agentpb.PullImage{Image: r.image, Auth: r.registryAuth(), Progress: true}}}, ""); err != nil {
+		expected := ""
+		if strings.Contains(r.image, "@sha256:") && r.dep.CommitSHA != "" {
+			expected = r.dep.CommitSHA
+		}
+		result, err := r.callLogged(pctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Pull{Pull: &agentpb.PullImage{Image: r.image, Auth: r.registryAuth(), Progress: true, ExpectedRevision: expected}}}, "")
+		if err != nil {
 			r.logf(ctx, "Pull failed after %s: %s", since(start), err)
 			return fmt.Errorf("could not pull %s on node %s: %w", r.image, node.ID, err)
+		}
+		if expected != "" && result.GetPull().GetVerifiedRevision() != expected {
+			return errors.New("agent did not verify the image revision; upgrade the agent before deploying remote artifacts")
 		}
 		r.logf(ctx, "Pulled %s on node %s in %s.", r.image, nodeName(node), since(start))
 	} else {
@@ -911,6 +942,9 @@ func (r *run) checkEnv(ctx context.Context) error {
 
 // registryAuth is the panel registry credential, only for an image this service built.
 func (r *run) registryAuth() *agentpb.RegistryAuth {
+	if r.pullAuth != nil {
+		return r.pullAuth
+	}
 	if r.ownImage {
 		return r.o.reg.Auth()
 	}

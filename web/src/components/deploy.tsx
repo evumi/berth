@@ -88,24 +88,26 @@ export function DeployProgress({
 }) {
   const t = useT()
   const status = deployment.status
+  const pipeline = deployment.status === 'dispatching' || deployment.status === 'waiting_runner' || deployment.status === 'artifact_ready' || events.some(e => e.status === 'dispatching' || e.status === 'waiting_runner' || e.status === 'artifact_ready')
+    ? ['queued', 'dispatching', 'waiting_runner', 'building', 'artifact_ready', 'starting', 'healthy', 'switching', 'live'] as readonly DeployStatus[] : PIPELINE
   const failed = status === 'failed' || status === 'cancelled'
   // Where did it stop? The last pipeline step reached before failing.
   const reached = React.useMemo(() => {
-    let idx = PIPELINE.indexOf(status)
+    let idx = pipeline.indexOf(status)
     if (idx >= 0) return idx
-    if (status === 'superseded' || status === 'rolled_back') return PIPELINE.length - 1
+    if (status === 'superseded' || status === 'rolled_back') return pipeline.length - 1
     for (const e of [...events].reverse()) {
-      const i = e.status ? PIPELINE.indexOf(e.status) : -1
+      const i = e.status ? pipeline.indexOf(e.status) : -1
       if (i >= 0) return i
     }
     return 0
-  }, [status, events])
+  }, [status, events, pipeline])
   const at = (s: DeployStatus) => events.find((e) => e.status === s)?.at
-  const steps = PIPELINE.filter((s) => !(skipBuild && s === 'building'))
+  const steps = pipeline.filter((s) => !(skipBuild && s === 'building'))
   // One thin segment per step, label and timing underneath (left aligned), like a progress bar
   // split into phases. The colour carries the state; only the current step animates.
   // Phones: six labels do not fit, so the bar stands alone with one summary line under it.
-  const curIdx = steps.findIndex((s) => PIPELINE.indexOf(s) >= reached)
+  const curIdx = steps.findIndex((s) => pipeline.indexOf(s) >= reached)
   const cur = steps[curIdx === -1 ? steps.length - 1 : curIdx] ?? ('queued' as DeployStatus)
   const finished = status === 'live' || status === 'superseded' || status === 'rolled_back'
   const curStart = at(cur)
@@ -113,12 +115,12 @@ export function DeployProgress({
     <div className="flex flex-col gap-2">
       <ol className="grid gap-x-1.5" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
         {steps.map((s) => {
-          const idx = PIPELINE.indexOf(s)
+          const idx = pipeline.indexOf(s)
           const done = idx < reached || (idx === reached && (status === 'live' || status === 'superseded' || status === 'rolled_back'))
           const current = idx === reached && !done
           const bad = current && failed
           const start = at(s)
-          const nextAt = PIPELINE.slice(idx + 1)
+          const nextAt = pipeline.slice(idx + 1)
             .map((n) => at(n))
             .find(Boolean)
           const took = start && nextAt ? Date.parse(nextAt) - Date.parse(start) : undefined

@@ -1,0 +1,296 @@
+name: Berth build artifact
+on:
+  workflow_call:
+    inputs:
+      berth_build_id:
+        required: true
+        type: string
+      config:
+        description: JSON build configuration supplied by Berth
+        required: true
+        type: string
+    secrets:
+      NPM_TOKEN:
+        description: Optional explicitly mapped production build secret
+        required: false
+permissions: {}
+jobs:
+  build:
+    runs-on: ${{ fromJSON(inputs.config).runs_on }}
+    timeout-minutes: ${{ fromJSON(inputs.config).timeout_minutes }}
+    permissions:
+      contents: read
+    steps:
+      - name: Validate trusted build configuration
+        env:
+          CONFIG: ${{ inputs.config }}
+          BUILD_ID: ${{ inputs.berth_build_id }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, urllib.parse
+          c = json.loads(os.environ['CONFIG'])
+          assert re.fullmatch(r'[A-Za-z0-9_-]{1,128}', os.environ['BUILD_ID']), 'invalid build ID'
+          assert re.fullmatch(r'[a-f0-9]{40}', c['sha']), 'invalid source SHA'
+          assert isinstance(c['preview'], bool), 'preview must be explicit'
+          assert type(c['timeout_minutes']) is int and 5 <= c['timeout_minutes'] <= 360, 'invalid timeout'
+          assert c['cache'] in ('write', 'read', 'none'), 'invalid cache policy'
+          assert not c['preview'] or c['cache'] == 'none', 'previews cannot use caches'
+          assert c['builder'] in ('auto', 'dockerfile', 'railpack'), 'invalid builder'
+          assert c['railpack_version'] == 'v0.43.0', 'unsupported Railpack version'
+          assert c['platform'] in ('linux/amd64', 'linux/arm64'), 'unsupported platform'
+          assert re.fullmatch(r'ghcr\.io/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+', c['image']), 'invalid GHCR repository'
+          for field in ('context', 'dockerfile'):
+              value = c[field]
+              assert isinstance(value, str) and '\x00' not in value and '\n' not in value and ',' not in value, 'invalid path'
+              assert not value.startswith('/') and '..' not in value.split('/'), 'path escapes source'
+          u = urllib.parse.urlsplit(c['berth_url'])
+          assert u.scheme == 'https' and u.hostname and not u.username and not u.password and not u.query and not u.fragment, 'invalid panel URL'
+          assert isinstance(c['audience'], str) and c['audience'], 'missing audience'
+          PY
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ fromJSON(inputs.config).sha }}
+          path: source
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          # Drop the action's default host-network and security.insecure entitlements.
+          buildkitd-flags: --oci-worker-gc
+      - uses: crazy-max/ghaction-github-runtime@3cb05d89e1f492524af3d41a1c98c83bc3025124 # v3
+        if: ${{ !fromJSON(inputs.config).preview && fromJSON(inputs.config).cache != 'none' }}
+      - name: Build source without publish or OIDC credentials
+        env:
+          CONFIG: ${{ inputs.config }}
+          # Caller must explicitly map this secret. Preview dispatches never receive it.
+          BUILD_NPM_TOKEN: ${{ !fromJSON(inputs.config).preview && secrets.NPM_TOKEN || '' }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, io, json, os, pathlib, platform, re, subprocess, tarfile, tempfile, urllib.request
+          c = json.loads(os.environ['CONFIG'])
+          root = (pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'source').resolve(strict=True)
+          tmp = pathlib.Path(tempfile.mkdtemp(prefix='berth-build-', dir=os.environ['RUNNER_TEMP']))
+          # Child processes never inherit Actions runtime, checkout, OIDC or GitHub credentials.
+          child = {k:v for k,v in os.environ.items() if k in ('PATH','HOME','DOCKER_HOST','DOCKER_CONTEXT','DOCKER_CONFIG','BUILDX_BUILDER','XDG_RUNTIME_DIR','SSL_CERT_FILE','SSL_CERT_DIR')}
+          def run(args, **kw):
+              return subprocess.run(args, env=child, check=True, **kw)
+          actual = run(['git','-C',str(root),'rev-parse','HEAD'], capture_output=True, text=True).stdout.strip()
+          assert actual == c['sha'], 'checkout SHA mismatch'
+          # Reject escaping links before host-side Railpack reads project metadata.
+          for directory, dirs, files in os.walk(root, followlinks=False):
+              for name in dirs + files:
+                  p = pathlib.Path(directory) / name
+                  if p.is_symlink():
+                      assert p.resolve().is_relative_to(root), 'source symlink escapes checkout'
+          context = (root / (c['context'] or '.')).resolve(strict=True)
+          assert context.is_dir() and context.is_relative_to(root), 'context escapes checkout'
+          dockerfile = (context / (c['dockerfile'] or 'Dockerfile')).resolve()
+          assert dockerfile.is_relative_to(root), 'Dockerfile escapes checkout'
+          builder = c['builder']
+          if builder == 'auto':
+              builder = 'dockerfile' if dockerfile.is_file() else 'railpack'
+          secret_args = []
+          # This directory is never mounted into the metadata planner.
+          secret_dir = pathlib.Path(tempfile.mkdtemp(prefix='berth-secret-', dir=os.environ['RUNNER_TEMP']))
+          token = os.environ.get('BUILD_NPM_TOKEN', '')
+          if token and not c['preview']:
+              secret = secret_dir / 'npm-token'
+              secret.write_text(token)
+              secret.chmod(0o600)
+              secret_args = ['--secret', 'id=NPM_TOKEN,src=' + str(secret)]
+          args = ['docker','buildx','build','--platform',c['platform'],'--label','org.opencontainers.image.revision='+c['sha'], '--provenance=false','--output','type=oci,dest='+os.environ['RUNNER_TEMP']+'/berth-image.tar']
+          try:
+              if builder == 'railpack':
+                  # CLI release asset digests verified against GitHub release metadata.
+                  arch = platform.machine()
+                  pins = {'x86_64':('x86_64','248a8f60f36854aabed6124113631078a802de3461660855fc4de9c26065c1fb'), 'aarch64':('arm64','732ece14eb4f4676a43ebba19431f954edf7b130acb76159ef0f2ff86ac42ac9')}
+                  assert arch in pins, 'unsupported runner architecture'
+                  release_arch, digest = pins[arch]
+                  url = 'https://github.com/railwayapp/railpack/releases/download/v0.43.0/railpack-v0.43.0-'+release_arch+'-unknown-linux-musl.tar.gz'
+                  with urllib.request.urlopen(url, timeout=60) as response:
+                      data = response.read(100*1024*1024+1)
+                  assert len(data) <= 100*1024*1024 and hashlib.sha256(data).hexdigest() == digest, 'Railpack checksum mismatch'
+                  with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
+                      member = next(m for m in archive.getmembers() if pathlib.PurePosixPath(m.name).name == 'railpack' and m.isfile())
+                      binary = tmp / 'railpack'
+                      binary.write_bytes(archive.extractfile(member).read())
+                      binary.chmod(0o700)
+                  plan = tmp / 'railpack-plan.json'
+                  # Planning inspects untrusted metadata in a container: no host files,
+                  # Docker socket or runner credentials are mounted into this process.
+                  run(['docker','run','--rm','--network','bridge','--cap-drop','ALL','--security-opt','no-new-privileges','--mount','type=bind,src='+str(root)+',dst=/source,readonly','--mount','type=bind,src='+str(tmp)+',dst=/plan','--workdir','/source/'+str(context.relative_to(root)), 'alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f','/plan/railpack','prepare','--plan-out','/plan/railpack-plan.json'] + (['--env','NPM_TOKEN=berth-secret-mount'] if secret_args else []) + ['.'])
+                  assert plan.is_file() and not plan.is_symlink() and plan.stat().st_size <= 10*1024*1024, 'Railpack did not produce a bounded regular plan'
+                  args += ['--build-arg','BUILDKIT_SYNTAX=ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc','-f',str(plan)]
+              else:
+                  assert dockerfile.is_file(), 'Dockerfile missing'
+                  args += ['-f',str(dockerfile)]
+              # Only the trusted buildx client receives cache credentials; they are
+              # never build args, secrets or planner/container environment variables.
+              if c['cache'] != 'none' and not c['preview']:
+                  scope = 'berth-' + hashlib.sha256(c['image'].encode()).hexdigest()
+                  for name in ('ACTIONS_RUNTIME_TOKEN','ACTIONS_RESULTS_URL','ACTIONS_CACHE_URL'):
+                      if name in os.environ:
+                          child[name] = os.environ[name]
+                  args += ['--cache-from','type=gha,version=2,scope='+scope]
+                  if c['cache'] == 'write':
+                      args += ['--cache-to','type=gha,version=2,mode=max,scope='+scope]
+              run(args + secret_args + [str(context)])
+          finally:
+              if token and not c['preview']:
+                  (secret_dir / 'npm-token').unlink(missing_ok=True)
+              secret_dir.rmdir()
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: berth-${{ inputs.berth_build_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/berth-image.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  publish:
+    needs: build
+    if: ${{ always() && !cancelled() }}
+    # A fresh hosted runner is essential; never reuse a source build's self-hosted machine.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: none
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: ${{ needs.build.result == 'success' }}
+        with:
+          name: berth-${{ inputs.berth_build_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/berth-artifact
+      - name: Publish OCI data without executing source
+        id: publish
+        if: ${{ needs.build.result == 'success' }}
+        env:
+          CONFIG: ${{ inputs.config }}
+          BUILD_ID: ${{ inputs.berth_build_id }}
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, io, json, os, pathlib, re, subprocess, tarfile, tempfile, urllib.request
+          c = json.loads(os.environ['CONFIG'])
+          assert re.fullmatch(r'ghcr\.io/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+', c['image']), 'invalid image'
+          assert re.fullmatch(r'[A-Za-z0-9_-]{1,128}',os.environ['BUILD_ID']), 'invalid build ID'
+          root = pathlib.Path(tempfile.mkdtemp(prefix='berth-publish-',dir=os.environ['RUNNER_TEMP']))
+          layout = root / 'layout'
+          layout.mkdir()
+          # OCI entries are data. Reject links, special files and traversal before writing.
+          seen, total = set(), 0
+          with tarfile.open(pathlib.Path(os.environ['RUNNER_TEMP'])/'berth-artifact'/'berth-image.tar','r:*') as archive:
+              for member in archive:
+                  name = member.name.removeprefix('./')
+                  if member.isdir() and name.rstrip('/') in ('.','blobs','blobs/sha256'):
+                      continue
+                  assert member.isfile() and (name in ('oci-layout','index.json') or re.fullmatch(r'blobs/sha256/[a-f0-9]{64}',name)), 'invalid OCI archive entry'
+                  assert name not in seen and len(seen)<100000, 'duplicate or excessive OCI entries'
+                  seen.add(name)
+                  total += member.size
+                  assert total<=20*1024**3, 'OCI archive exceeds size limit'
+                  target=layout/name
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  with archive.extractfile(member) as source, target.open('xb') as out:
+                      while chunk:=source.read(1024*1024):
+                          out.write(chunk)
+          # Require every descriptor to resolve locally. Foreign URLs must never
+          # cause this privileged job to fetch attacker-selected blob locations.
+          verified = set()
+          def descriptor(desc):
+              assert not desc.get('urls'), 'remote OCI descriptor URLs are forbidden'
+              digest = desc.get('digest', '')
+              assert re.fullmatch(r'sha256:[a-f0-9]{64}', digest), 'invalid OCI descriptor digest'
+              blob = layout / 'blobs' / 'sha256' / digest[7:]
+              assert blob.is_file() and blob.stat().st_size == desc.get('size'), 'missing OCI blob'
+              if digest in verified:
+                  return
+              verified.add(digest)
+              h = hashlib.sha256()
+              with blob.open('rb') as source:
+                  while chunk := source.read(1024*1024):
+                      h.update(chunk)
+              assert h.hexdigest() == digest[7:], 'OCI blob checksum mismatch'
+              if desc.get('mediaType') in ('application/vnd.oci.image.manifest.v1+json','application/vnd.oci.image.index.v1+json','application/vnd.docker.distribution.manifest.v2+json','application/vnd.docker.distribution.manifest.list.v2+json'):
+                  assert blob.stat().st_size <= 10*1024*1024, 'OCI manifest too large'
+                  manifest(json.loads(blob.read_text()))
+          def manifest(doc):
+              for desc in doc.get('manifests', []) + doc.get('layers', []):
+                  descriptor(desc)
+              if 'config' in doc:
+                  descriptor(doc['config'])
+          assert (layout/'index.json').stat().st_size <= 10*1024*1024, 'OCI index too large'
+          manifest(json.loads((layout/'index.json').read_text()))
+          # Install a checksum-pinned crane binary separately from the untrusted archive.
+          url='https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_x86_64.tar.gz'
+          with urllib.request.urlopen(url,timeout=60) as response:
+              data=response.read(100*1024*1024+1)
+          assert hashlib.sha256(data).hexdigest()=='c1d593d01551f2c9a3df5ca0a0be4385a839bd9b86d4a76e18d7b17d16559127', 'crane checksum mismatch'
+          crane=root/'crane'
+          with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as archive:
+              member=archive.getmember('crane')
+              assert member.isfile(), 'invalid crane binary'
+              crane.write_bytes(archive.extractfile(member).read())
+          crane.chmod(0o700)
+          child={k:v for k,v in os.environ.items() if k in ('PATH','HOME','SSL_CERT_FILE','SSL_CERT_DIR')}
+          child['DOCKER_CONFIG']=str(root/'auth')
+          def run(args,**kw):
+              return subprocess.run([str(crane)]+args,env=child,check=True,**kw)
+          run(['auth','login','ghcr.io','--username',os.environ['GH_ACTOR'],'--password-stdin'],input=os.environ['GH_TOKEN'],text=True,capture_output=True)
+          tag=c['image']+':berth-'+os.environ['BUILD_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
+          try:
+              run(['push',str(layout),tag])
+              digest=run(['digest',tag],capture_output=True,text=True).stdout.strip()
+              assert re.fullmatch(r'sha256:[a-f0-9]{64}',digest), 'invalid published digest'
+              # The revision check reads registry metadata; no image is ever run.
+              metadata=json.loads(run(['config',c['image']+'@'+digest],capture_output=True,text=True).stdout)
+              assert metadata.get('config',{}).get('Labels',{}).get('org.opencontainers.image.revision')==c['sha'], 'image revision mismatch'
+              with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+                  out.write('digest='+digest+'\n')
+          finally:
+              run(['auth','logout','ghcr.io'],capture_output=True)
+          PY
+      - name: Report result with fresh OIDC token
+        if: ${{ always() && !cancelled() }}
+        env:
+          CONFIG: ${{ inputs.config }}
+          BUILD_ID: ${{ inputs.berth_build_id }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, urllib.parse, urllib.request
+          c=json.loads(os.environ['CONFIG'])
+          base=urllib.parse.urlsplit(c['berth_url'])
+          assert base.scheme=='https' and base.hostname and not base.username and not base.password and not base.query and not base.fragment, 'invalid panel URL'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          http=urllib.request.build_opener(NoRedirect)
+          oidc=urllib.parse.urlsplit(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'])
+          assert oidc.scheme=='https', 'OIDC endpoint must use HTTPS'
+          query=urllib.parse.parse_qsl(oidc.query)+[('audience',c['audience'])]
+          url=urllib.parse.urlunsplit(oidc._replace(query=urllib.parse.urlencode(query)))
+          request=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          with http.open(request,timeout=30) as response:
+              token=json.loads(response.read(65537))['value']
+          succeeded=os.environ['PUBLISH_OUTCOME']=='success' and bool(re.fullmatch(r'sha256:[a-f0-9]{64}',os.environ['DIGEST']))
+          body={'build_id':os.environ['BUILD_ID'],'run_id':int(os.environ['GITHUB_RUN_ID']),'run_attempt':int(os.environ['GITHUB_RUN_ATTEMPT']),'status':'succeeded' if succeeded else 'failed','image':c['image'],'digest':os.environ['DIGEST'] if succeeded else '', 'built_sha':c['sha']}
+          if not succeeded:
+              body['error']='Build or publish failed; inspect the GitHub Actions run.'
+          request=urllib.request.Request(c['berth_url'].rstrip('/')+'/api/v1/builds/callback',data=json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+          with http.open(request,timeout=30) as response:
+              assert 200<=response.status<300, 'callback rejected'
+          if not succeeded:
+              raise SystemExit('Build or publish failed')
+          PY

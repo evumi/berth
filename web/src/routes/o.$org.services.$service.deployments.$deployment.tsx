@@ -1,3 +1,4 @@
+import { RemoteBuildInfo } from '@/components/remote-build'
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
@@ -42,7 +43,7 @@ function DeploymentPage() {
   const { deployment: id } = Route.useParams()
   const { org, svc, env } = useServiceEnv()
   const from = Route.useSearch()
-  const detail = useQuery(q.deployment(org, id))
+  const detail = useQuery({ ...q.deployment(org, id), refetchInterval: query => query.state.data?.build && !['consumed', 'failed', 'cancelled', 'timed_out', 'superseded'].includes(query.state.data.build.status) ? 5_000 : false })
   // Back to the list as it was: every environment or this one (by id: the list reads no ?env as
   // all), and its status filter.
   const back = (
@@ -105,7 +106,7 @@ function Detail({ back }: { back: React.ReactNode }) {
   const role = useOrgRole(org)
   const canWrite = can(role, 'member')
   const userName = useUserName(org)
-  const detail = useQuery(q.deployment(org, id))
+  const detail = useQuery({ ...q.deployment(org, id), refetchInterval: query => query.state.data?.build && !['consumed', 'failed', 'cancelled', 'timed_out', 'superseded'].includes(query.state.data.build.status) ? 5_000 : false })
   const dep = detail.data!.deployment
   const events = detail.data?.events ?? []
   const envs = useQuery(q.environments(org, svc.project_id)).data?.items ?? []
@@ -144,6 +145,7 @@ function Detail({ back }: { back: React.ReactNode }) {
   return (
     <div className="flex flex-col gap-4">
       {back}
+      {detail.data?.build && <RemoteBuildInfo build={detail.data.build} />}
       <Card className={cn('overflow-hidden', active && 'border-info-border')}>
         {active && <div className="indeterminate h-0.5 bg-info-bg" aria-hidden />}
         <div className="flex flex-col gap-5 p-4 sm:p-5">
