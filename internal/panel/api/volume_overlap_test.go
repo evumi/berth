@@ -107,7 +107,7 @@ func TestVolumeOverlapRejectedForDatabases(t *testing.T) {
 	}
 	var got core.Service
 	c.must(200, "GET", "/orgs/"+w.orgA+"/services/"+db.ID, nil, &got)
-	if got.VolumeOverlap || !got.Stateful || got.Strategy != core.StrategyRecreate {
+	if got.VolumeOverlap || !got.Stateful || got.Strategy != core.StrategyRolling || got.Replicas != 1 {
 		t.Fatalf("database changed: %+v", got)
 	}
 }

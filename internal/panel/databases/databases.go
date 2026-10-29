@@ -131,7 +131,7 @@ func ServiceVariables(kind string, c Credentials) map[string]string {
 	case "redis":
 		return map[string]string{"REDIS_PASSWORD": c.Password}
 	case "mongodb":
-		return map[string]string{"MONGO_INITDB_ROOT_USERNAME": c.User, "MONGO_INITDB_ROOT_PASSWORD": c.Password}
+		return map[string]string{"MONGO_INITDB_ROOT_USERNAME": c.User, "MONGO_INITDB_ROOT_PASSWORD": c.Password, MongoReplicaKey: Password(64)}
 	case "libsql":
 		return libsqlServiceVariables(c)
 	}
@@ -265,13 +265,6 @@ func DumpEnv(kind string, c Credentials) map[string]string {
 	return nil
 }
 
-// redisCommand starts Redis with the password from REDIS_PASSWORD. The official image has no
-// env setting for it, and putting the password in the command would expose it through the
-// service API (commands are not secret), so a constant script expands it at run time. The
-// script text never contains user input. It re-enters the image entrypoint so Redis still
-// drops root and owns its data directory.
-var redisCommand = []string{"sh", "-c", `exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD"`}
-
 // IsDatabase reports whether svc is a database service.
 func IsDatabase(svc *core.Service) bool { return svc.Source.Type == core.SourceDatabase }
 
@@ -289,18 +282,24 @@ func Normalize(svc *core.Service) error {
 	svc.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name, DatabaseVersion: k.Version, Image: k.Image}
 	svc.Public = false
 	svc.Port = k.Port
-	svc.Replicas = 1
 	svc.Stateful = true
-	svc.Strategy = core.StrategyRecreate
 	svc.Canary = 0
+	if Clustered(k.Name) {
+		// Replicas counts members; the cluster strategy replaces them one at a time.
+		if svc.Replicas > MaxMembers {
+			return fmt.Errorf("a %s database runs at most %d members (one primary and %d replicas)", k.Name, MaxMembers, MaxMembers-1)
+		}
+		svc.Replicas = max(svc.Replicas, 1)
+		svc.Strategy = core.StrategyRolling
+	} else {
+		svc.Replicas = 1
+		svc.Strategy = core.StrategyRecreate
+	}
 	svc.Health.Path = k.HealthPath // "" = TCP
 	if svc.Health.StartTimeoutSecs < k.StartTimeout {
 		svc.Health.StartTimeoutSecs = k.StartTimeout
 	}
-	svc.Command = nil
-	if k.Name == "redis" {
-		svc.Command = append([]string(nil), redisCommand...)
-	}
+	svc.Command = MemberCommand(k.Name)
 	svc.Volumes = []core.Volume{{Name: "data", MountPath: k.Mount}}
 	return nil
 }
@@ -486,6 +485,12 @@ func (m *Manager) ensureCredentials(ctx context.Context, os store.OrgStore, db *
 	}
 	if kind == "libsql" {
 		if err := m.repairLibSQL(ctx, os, db, env, vars); err != nil {
+			return Credentials{}, err
+		}
+	}
+	if kind == "mongodb" && !hasVar(vars, db.ID, MongoReplicaKey) {
+		// A MongoDB created before replica sets.
+		if err := m.setVars(ctx, os, env, db.ID, map[string]string{MongoReplicaKey: Password(64)}, ""); err != nil {
 			return Credentials{}, err
 		}
 	}

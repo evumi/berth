@@ -263,7 +263,7 @@ func normalizeService(s *core.Service) error {
 	if s.Replicas < 1 || s.Replicas > 20 {
 		return invalid("replicas", "replicas must be between 1 and 20")
 	}
-	if s.Stateful && s.Replicas != 1 {
+	if s.Stateful && s.Replicas != 1 && !databases.IsCluster(s) {
 		return invalid("replicas", "stateful services run exactly one replica (a service with volumes is stateful unless volume_overlap is on)")
 	}
 	switch s.Strategy {

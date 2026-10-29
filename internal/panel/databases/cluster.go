@@ -1,0 +1,328 @@
+package databases
+
+import (
+	"strconv"
+
+	"github.com/evumi/berth/internal/core"
+)
+
+// Clustered databases (Postgres, MySQL, Redis, MongoDB) run as members: a primary and up to
+// MaxMembers-1 replicas, each with its own volume on its own node. Clients never dial a member
+// directly; they dial the database slug, which is served by:
+//
+//   - Postgres: PgBouncer (transaction pooling), paused during a switchover so queries wait
+//     instead of failing;
+//   - MySQL: ProxySQL, which holds queries while its writer hostgroup has no server;
+//   - Redis: HAProxy that sends clients to the member reporting role:master;
+//   - MongoDB: no proxy; the slug is a seed and the driver follows the replica set.
+//
+// Members are reached by their member alias (MemberAlias) on the environment network, through
+// the east-west proxy when they run on another node.
+//
+// The containers start through constant scripts: the script text never contains user input;
+// the member, role and primary come in as BERTH_* variables, the credentials as the database's
+// own variables (expanded at run time, so no password is in a command the service API shows).
+// Member scripts re-enter the image entrypoint so the server still drops root and owns its data.
+
+// MongoReplicaKey is the variable holding the key MongoDB members authenticate each other with
+// (a keyfile: 64 base64-alphabet characters). Not a connection credential, so never revealed.
+const MongoReplicaKey = "MONGO_REPLICA_KEY"
+
+// MaxMembers bounds a cluster: one primary and four replicas.
+const MaxMembers = 5
+
+// ProxyMember is Instance.Member of a database's proxy instances (they run no member).
+const ProxyMember = -1
+
+// Environment variables a member container is started with (never secrets).
+const (
+	EnvMember      = "BERTH_MEMBER"       // ordinal
+	EnvRole        = "BERTH_ROLE"         // primary | replica
+	EnvPrimaryHost = "BERTH_PRIMARY_HOST" // member alias of the primary (replicas)
+	EnvMemberHost  = "BERTH_MEMBER_HOST"  // own member alias
+	EnvReseed      = "BERTH_RESEED"       // "1": discard the data and copy it from the primary
+)
+
+// Clustered reports whether kind runs as members with replication.
+func Clustered(kind string) bool {
+	switch kind {
+	case "postgres", "mysql", "redis", "mongodb":
+		return true
+	}
+	return false
+}
+
+// IsCluster reports whether svc is a clustered database.
+func IsCluster(svc *core.Service) bool { return IsDatabase(svc) && Clustered(svc.Source.DatabaseKind) }
+
+// UsesProxy reports whether clients of kind reach the primary through proxy instances.
+func UsesProxy(kind string) bool { return Clustered(kind) && kind != "mongodb" }
+
+// MemberAlias is the network alias of member ordinal. Slugs never contain "--", so it cannot
+// collide with another service's slug.
+func MemberAlias(slug string, ordinal int) string { return slug + "--m" + strconv.Itoa(ordinal) }
+
+// MemberVolume is the volume name of member ordinal for the service volume name. Member 0 keeps
+// the name a single-copy database had, so existing data is its data.
+func MemberVolume(name string, ordinal int) string {
+	if ordinal <= 0 {
+		return name
+	}
+	return name + "-m" + strconv.Itoa(ordinal)
+}
+
+// MemberEnv is what a member container gets on top of the service variables.
+func MemberEnv(slug string, ordinal int, role core.DBRole, primary int, reseed bool) map[string]string {
+	r := "replica"
+	if role == core.DBPrimary {
+		r = "primary"
+	}
+	env := map[string]string{
+		EnvMember:     strconv.Itoa(ordinal),
+		EnvRole:       r,
+		EnvMemberHost: MemberAlias(slug, ordinal),
+	}
+	if role != core.DBPrimary {
+		env[EnvPrimaryHost] = MemberAlias(slug, primary)
+	}
+	if reseed {
+		env[EnvReseed] = "1"
+	}
+	return env
+}
+
+// MaxOrdinal bounds member ordinals (new members take the lowest free one). Proxies list every
+// ordinal below it up front, so adding or removing a member never restarts a proxy (which
+// would drop its clients' connections); aliases without a member just do not resolve.
+const MaxOrdinal = 2 * MaxMembers
+
+// ProxyEnv is what a proxy container gets on top of the service variables. The primary only
+// seeds PgBouncer's first configuration: later switchovers rewrite it in the container.
+func ProxyEnv(slug string, primary int) map[string]string {
+	return map[string]string{
+		"BERTH_SLUG":        slug,
+		EnvPrimaryHost:      MemberAlias(slug, primary),
+		"BERTH_MAX_ORDINAL": strconv.Itoa(MaxOrdinal),
+	}
+}
+
+// postgresMemberScript prepares the data directory and starts Postgres:
+//   - a replica with no data copies the primary (pg_basebackup) and starts as a standby;
+//   - BERTH_RESEED discards a replica's data first (it diverged from the primary);
+//   - every member accepts replication connections with the database password;
+//   - primary_conninfo always names the current primary, so a restarted replica follows it.
+//
+// wal_log_hints keeps pg_rewind possible after an unclean switchover.
+const postgresMemberScript = `set -eu
+export PGPASSWORD="$POSTGRES_PASSWORD"
+hba='host replication all all scram-sha-256'
+mkdir -p /docker-entrypoint-initdb.d
+printf '%s\n' "grep -qxF '$hba' \"\$PGDATA/pg_hba.conf\" || echo '$hba' >> \"\$PGDATA/pg_hba.conf\"" > /docker-entrypoint-initdb.d/00-berth-replication.sh
+if [ "$BERTH_ROLE" = replica ]; then
+	if [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf "$PGDATA"; fi
+	if [ ! -s "$PGDATA/PG_VERSION" ]; then
+		rm -rf "$PGDATA"; mkdir -p "$PGDATA"
+		until pg_basebackup -h "$BERTH_PRIMARY_HOST" -p 5432 -U "$POSTGRES_USER" -D "$PGDATA" -X stream -c fast -w; do
+			echo "berth: waiting for the primary $BERTH_PRIMARY_HOST to copy its data"; rm -rf "$PGDATA"; mkdir -p "$PGDATA"; sleep 3
+		done
+	fi
+	touch "$PGDATA/standby.signal"
+	chown -R postgres:postgres "$PGDATA"; chmod 700 "$PGDATA"
+fi
+if [ -s "$PGDATA/pg_hba.conf" ]; then grep -qxF "$hba" "$PGDATA/pg_hba.conf" || echo "$hba" >> "$PGDATA/pg_hba.conf"; fi
+exec docker-entrypoint.sh postgres -c wal_log_hints=on -c hot_standby=on -c max_wal_senders=16 -c wal_keep_size=1024 \
+	-c "primary_conninfo=host=${BERTH_PRIMARY_HOST:-localhost} port=5432 user=$POSTGRES_USER application_name=m$BERTH_MEMBER" \
+	-c recovery_target_timeline=latest`
+
+// mysqlMemberScript starts MySQL with GTIDs (replicas join with CLONE and auto-positioning,
+// driven by the agent) and a server id per member. BERTH_RESEED empties the data directory: the
+// image initialises a fresh server, which the panel then clones from the primary.
+const mysqlMemberScript = `set -eu
+if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /var/lib/mysql/* /var/lib/mysql/.[!.]* 2>/dev/null || true; fi
+exec docker-entrypoint.sh mysqld --server-id=$((BERTH_MEMBER + 1)) --gtid-mode=ON --enforce-gtid-consistency=ON \
+	--report-host="$BERTH_MEMBER_HOST"`
+
+// redisMemberScript starts Redis; a replica follows the primary from its first start.
+const redisMemberScript = `set -eu
+if [ "$BERTH_ROLE" = replica ]; then
+	if [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
+	exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD" --masterauth "$REDIS_PASSWORD" \
+		--replicaof "$BERTH_PRIMARY_HOST" 6379
+fi
+exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD" --masterauth "$REDIS_PASSWORD"`
+
+// mongoMemberScript starts mongod as a member of replica set rs0. Members authenticate to each
+// other with the key in MONGO_REPLICA_KEY (written to a file only mongod can read). The agent
+// initiates the set and adds members.
+const mongoMemberScript = `set -eu
+if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/db/*; fi
+umask 077
+printf '%s' "$MONGO_REPLICA_KEY" > /etc/berth-mongo.key
+chown mongodb:mongodb /etc/berth-mongo.key 2>/dev/null || chown 999:999 /etc/berth-mongo.key
+exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /etc/berth-mongo.key --bind_ip_all`
+
+// MemberCommand is the command of a member container of kind.
+func MemberCommand(kind string) []string {
+	switch kind {
+	case "postgres":
+		return []string{"sh", "-c", postgresMemberScript}
+	case "mysql":
+		return []string{"sh", "-c", mysqlMemberScript}
+	case "redis":
+		return []string{"sh", "-c", redisMemberScript}
+	case "mongodb":
+		return []string{"sh", "-c", mongoMemberScript}
+	}
+	return nil
+}
+
+// Proxy images, pinned by multi-arch index digest.
+const (
+	PgBouncerImage = "edoburu/pgbouncer:v1.26.1-p0@sha256:488422e38cff912895d0d65d8963fcd306e6ac589a724398b6eb8e294e94d624"
+	ProxySQLImage  = "proxysql/proxysql:3.0.11@sha256:a504b3624312497f493a37426329af8efa044373906b8f9733c111b510285844"
+	// The east-west proxy's HAProxy (internal/agent/eastwest.DefaultImage).
+	HAProxyImage = "haproxy:3.4.7-alpine@sha256:2caaf8b1a1ef67f3f1ea9b721f2821675d3ba4500fb518e23884fecb93e8dbaa"
+)
+
+// PgBouncerPrimaryFile holds the [databases] line naming the primary. The script writes it only
+// when missing, so a proxy restarted after a switchover keeps the primary the agent set
+// (DatabaseControl rewrites it, then RELOAD).
+const PgBouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
+
+// pgbouncerScript runs PgBouncer in transaction pooling, so PAUSE waits for running
+// transactions and holds new ones while the primary changes. Protocol-level prepared
+// statements are tracked (max_prepared_statements). PgBouncer computes the SCRAM exchange from
+// the userlist entry; the password is in no config the database user can read.
+const pgbouncerScript = `set -eu
+esc() { printf '%s' "$1" | sed 's/"/""/g'; }
+umask 077
+printf '"%s" "%s"\n' "$(esc "$POSTGRES_USER")" "$(esc "$POSTGRES_PASSWORD")" > /etc/pgbouncer/userlist.txt
+[ -f ` + PgBouncerPrimaryFile + ` ] || printf '* = host=%s port=5432\n' "$BERTH_PRIMARY_HOST" > ` + PgBouncerPrimaryFile + `
+cat > /etc/pgbouncer/pgbouncer.ini <<EOF
+[databases]
+%include ` + PgBouncerPrimaryFile + `
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 5432
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+admin_users = $POSTGRES_USER
+pool_mode = transaction
+max_client_conn = 4000
+default_pool_size = 40
+max_prepared_statements = 512
+server_reset_query = DISCARD ALL
+ignore_startup_parameters = extra_float_digits,options
+server_connect_timeout = 3
+server_login_retry = 1
+query_wait_timeout = 120
+unix_socket_dir =
+EOF
+exec pgbouncer /etc/pgbouncer/pgbouncer.ini`
+
+// proxysqlScript lists every possible member in ProxySQL. Its monitor reads super_read_only on
+// each and keeps exactly the writable one in the writer hostgroup: while a switchover makes the
+// old primary read-only and the new one writable, the hostgroup is empty for a moment and
+// queries wait (connect_timeout_server_max) instead of failing. The admin interface listens on
+// loopback with a random password nobody needs.
+const proxysqlScript = `set -eu
+esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+umask 077
+admin=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+servers=""
+i=0
+while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
+	servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=20, max_connections=1000 },"
+	i=$((i + 1))
+done
+cat > /etc/proxysql.cnf <<EOF
+datadir="/var/lib/proxysql"
+admin_variables={ admin_credentials="berth:$admin" mysql_ifaces="127.0.0.1:6032" }
+mysql_variables={
+	threads=2
+	max_connections=4000
+	interfaces="0.0.0.0:3306"
+	server_version="8.4.0"
+	monitor_username="root"
+	monitor_password="$(esc "$MYSQL_ROOT_PASSWORD")"
+	monitor_read_only_interval=500
+	monitor_read_only_timeout=500
+	monitor_read_only_max_timeout_count=2
+	monitor_connect_interval=2000
+	connect_timeout_server_max=60000
+	shun_on_failures=1000
+}
+mysql_servers=( ${servers%,} )
+mysql_replication_hostgroups=( { writer_hostgroup=10, reader_hostgroup=20, check_type="super_read_only" } )
+mysql_users=(
+	{ username="$(esc "$MYSQL_USER")", password="$(esc "$MYSQL_PASSWORD")", default_hostgroup=10, transaction_persistent=1 },
+	{ username="root", password="$(esc "$MYSQL_ROOT_PASSWORD")", default_hostgroup=10, transaction_persistent=1 }
+)
+EOF
+exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
+
+// haproxyRedisScript sends clients to the member reporting role:master. Members are resolved
+// through Docker's DNS at run time (one that does not exist yet is simply down); a member that
+// stops being the primary has its client connections closed so clients reconnect to the new
+// one. HAProxy expands "${REDIS_PASSWORD}" itself (quoted heredoc), so the password is not
+// written to the file.
+const haproxyRedisScript = `set -eu
+cfg=/tmp/haproxy.cfg
+cat > $cfg <<'EOF'
+global
+	maxconn 20000
+resolvers docker
+	nameserver dns 127.0.0.11:53
+	hold valid 2s
+defaults
+	mode tcp
+	timeout connect 2s
+	timeout client 1h
+	timeout server 1h
+	timeout check 1s
+	default-server init-addr none resolvers docker inter 1s fall 1 rise 1 on-marked-down shutdown-sessions
+frontend redis
+	bind :6379
+	default_backend primary
+backend primary
+	option tcp-check
+	tcp-check connect
+	tcp-check send "AUTH ${REDIS_PASSWORD}\r\n"
+	tcp-check expect string +OK
+	tcp-check send "INFO replication\r\n"
+	tcp-check expect string role:master
+	tcp-check send "QUIT\r\n"
+	tcp-check expect string +OK
+EOF
+i=0
+while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
+	printf '\tserver m%s %s--m%s:6379 check\n' "$i" "$BERTH_SLUG" "$i" >> $cfg
+	i=$((i + 1))
+done
+exec haproxy -W -db -f $cfg`
+
+// ProxyImage is the image of kind's proxy instances ("" when clients dial members directly).
+func ProxyImage(kind string) string {
+	switch kind {
+	case "postgres":
+		return PgBouncerImage
+	case "mysql":
+		return ProxySQLImage
+	case "redis":
+		return HAProxyImage
+	}
+	return ""
+}
+
+// ProxyCommand is the command of kind's proxy instances.
+func ProxyCommand(kind string) []string {
+	switch kind {
+	case "postgres":
+		return []string{"sh", "-c", pgbouncerScript}
+	case "mysql":
+		return []string{"sh", "-c", proxysqlScript}
+	case "redis":
+		return []string{"sh", "-c", haproxyRedisScript}
+	}
+	return nil
+}

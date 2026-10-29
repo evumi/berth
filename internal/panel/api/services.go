@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/store"
@@ -433,7 +434,11 @@ func Hints(svc *core.Service) []Hint {
 	if svc.Port > 0 && svc.Health.Path == "" && svc.Source.Type != core.SourceDatabase {
 		add("warn", "no_health_path", "No HTTP health check path is set; readiness is only a TCP connect, so traffic may switch before the app can serve requests.")
 	}
-	if svc.Stateful {
+	if databases.IsCluster(svc) {
+		if svc.Replicas == 1 {
+			add("info", "database_single_member", "One member: reads stay available during a deploy, but writes pause while the database restarts. Add a replica to switch over without a pause.")
+		}
+	} else if svc.Stateful {
 		add("warn", "stateful_recreate", "Stateful services are deployed with the recreate strategy: the service is briefly unavailable on every deploy, from stopping the old instance until the new one passes its health check.")
 	} else if svc.Strategy == core.StrategyRecreate {
 		add("warn", "recreate_downtime", "The recreate strategy stops the old instance before starting the new one, so every deploy has downtime. Use bluegreen for zero downtime.")
