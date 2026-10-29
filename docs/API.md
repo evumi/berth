@@ -201,11 +201,12 @@ Service list `environments[]` entries:
   `<service-id>.pro.env-<dns_code>.berth.internal`; preview uses
   `<service-id>.env-<dns_code>.berth.internal` (service ID underscores become hyphens).
   The old `<service-id>.<environment-id>.berth.internal` remains a DNS alias.
-  Available only within the same
-  project and deployment environment. It is an identity, not a readiness assertion.
+  Available only within the same project and deployment environment. It is an identity, not a readiness assertion.
   Restarts, new deployments and service renames retain it; service deletion/recreation does not.
-  Database connection views and newly generated link URLs use this name. Older saved URL
-  variables retain their values. Existing database containers must acquire the alias through
+  Database connection views and newly generated link URLs use this name once all enrolled
+  agents advertise short-DNS support and all active endpoint instances were created with
+  the current DNS code. Until then they retain the legacy name, including mixed-version
+  and mixed-container rolling upgrades. Older saved URL variables retain their values. Existing database containers must acquire the alias through
   a deployment before clients switch to it; all agents must support short environment DNS namespaces.
   Containers receive `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID` and `BERTH_SERVICE_HOST`
   in addition to the existing service/environment display names.

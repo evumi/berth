@@ -27,6 +27,7 @@ import (
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -397,7 +398,10 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		host := ""
 		for _, environment := range environments {
 			if environment.Kind == core.EnvProduction {
-				host = environment.ServiceHostname(db.ID)
+				host, err = serviceaddress.Hostname(ctx, os, in.Store.System(), db.ID, &environment)
+				if err != nil {
+					return nil, nil, nil, err
+				}
 				break
 			}
 		}

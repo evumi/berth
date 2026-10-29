@@ -68,7 +68,7 @@ func TestRevealDatabaseCredentials(t *testing.T) {
 	}
 
 	// External URL once access is on and the node's host is known; IPv6 is bracketed.
-	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "nod_r1", Name: "r1", Status: core.NodeOnline, Worker: true, PublicIP: "2001:db8:42::7"}))
+	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "nod_r1", Name: "r1", ShortEnvironmentDNS: true, Status: core.NodeOnline, Worker: true, PublicIP: "2001:db8:42::7"}))
 	os := h.db.Org(w.orgA)
 	dep := &core.Deployment{ServiceID: pg.ID, EnvironmentID: w.prod, Trigger: "manual", Status: core.DeployLive}
 	must(t, os.CreateDeployment(ctx, dep))

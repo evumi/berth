@@ -158,7 +158,9 @@ func (d *DB) migrate(ctx context.Context) error {
 			return fmt.Errorf("migration %s: %w", version, err)
 		}
 	}
-	return nil
+	// A temporarily downgraded panel may have inserted environments using the column
+	// default. Recover those identities too, without changing any assigned code.
+	return d.atomic(ctx, func(t *DB) error { return t.backfillEnvironmentDNS(ctx) })
 }
 
 // ---- helpers ----

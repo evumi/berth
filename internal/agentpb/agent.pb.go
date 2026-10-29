@@ -490,6 +490,7 @@ type Hello struct {
 	// the panel sends it none.
 	PanelEndpoints          []string `protobuf:"bytes,23,rep,name=panel_endpoints,json=panelEndpoints,proto3" json:"panel_endpoints,omitempty"`
 	PanelEndpointsSupported bool     `protobuf:"varint,24,opt,name=panel_endpoints_supported,json=panelEndpointsSupported,proto3" json:"panel_endpoints_supported,omitempty"`
+	ShortEnvironmentDns     bool     `protobuf:"varint,25,opt,name=short_environment_dns,json=shortEnvironmentDns,proto3" json:"short_environment_dns,omitempty"` // recognizes EnvProxy DNS namespaces; false on older agents
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -688,6 +689,13 @@ func (x *Hello) GetPanelEndpoints() []string {
 func (x *Hello) GetPanelEndpointsSupported() bool {
 	if x != nil {
 		return x.PanelEndpointsSupported
+	}
+	return false
+}
+
+func (x *Hello) GetShortEnvironmentDns() bool {
+	if x != nil {
+		return x.ShortEnvironmentDns
 	}
 	return false
 }
@@ -8069,7 +8077,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05event\x18\x05 \x01(\v2\x1e.berth.agent.v1.ContainerEventH\x00R\x05event\x12=\n" +
 	"\vexec_output\x18\x06 \x01(\v2\x1a.berth.agent.v1.ExecOutputH\x00R\n" +
 	"execOutputB\x05\n" +
-	"\x03msg\"\x85\a\n" +
+	"\x03msg\"\xb9\a\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -8099,7 +8107,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"selfUpdate\x12.\n" +
 	"\x04jobs\x18\x16 \x03(\v2\x1a.berth.agent.v1.RunningJobR\x04jobs\x12'\n" +
 	"\x0fpanel_endpoints\x18\x17 \x03(\tR\x0epanelEndpoints\x12:\n" +
-	"\x19panel_endpoints_supported\x18\x18 \x01(\bR\x17panelEndpointsSupported\"s\n" +
+	"\x19panel_endpoints_supported\x18\x18 \x01(\bR\x17panelEndpointsSupported\x122\n" +
+	"\x15short_environment_dns\x18\x19 \x01(\bR\x13shortEnvironmentDns\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +

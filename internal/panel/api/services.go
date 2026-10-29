@@ -17,6 +17,7 @@ import (
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -85,7 +86,11 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Service, e *core.Environment) (envStatus, error) {
-	st := envStatus{EnvironmentID: e.ID, InternalHostname: e.ServiceHostname(svc.ID), Name: e.Name, Kind: e.Kind}
+	host, err := serviceaddress.Hostname(ctx, os, s.d.Store.System(), svc.ID, e)
+	if err != nil {
+		return envStatus{}, err
+	}
+	st := envStatus{EnvironmentID: e.ID, InternalHostname: host, Name: e.Name, Kind: e.Kind}
 	ds, err := os.Deployments(ctx, svc.ID, e.ID, 1)
 	if err != nil {
 		return st, err

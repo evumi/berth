@@ -94,6 +94,7 @@ message Hello {
   // the panel sends it none.
   repeated string panel_endpoints = 23;
   bool panel_endpoints_supported = 24;
+  bool short_environment_dns = 25; // recognizes EnvProxy DNS namespaces; false on older agents
 }
 
 message RunningJob {

@@ -771,6 +771,7 @@ func (r *run) releaseReservations() {
 func (r *run) persistStarting(ctx context.Context, inst *core.Instance) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	inst.DNSCode = r.env.DNSCode
 	persist := func() error { return r.os.CreateInstance(ctx, inst) }
 	for _, release := range r.reservations {
 		if consumed, err := release(inst.NodeID, persist); consumed || err != nil {

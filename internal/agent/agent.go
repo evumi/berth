@@ -495,6 +495,7 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		SelfUpdate:              a.disp.updater != nil,
 		PanelEndpoints:          panelAddrs,
 		PanelEndpointsSupported: true,
+		ShortEnvironmentDns:     true,
 	}, nil
 }
 

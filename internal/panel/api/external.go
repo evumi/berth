@@ -23,6 +23,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -280,10 +281,14 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 	if port == 0 {
 		port = k.Port
 	}
+	host, err := serviceaddress.Hostname(ctx, os, s.d.Store.System(), svc.ID, env)
+	if err != nil {
+		return nil, err
+	}
 	c := databases.ConnectionOf(kind)
 	v := &connectionView{EnvironmentID: env.ID, Internal: internalConn{
-		Host: env.ServiceHostname(svc.ID), Port: port, User: c.User, Database: c.Database, PasswordVariable: c.PasswordVariable,
-		URLTemplate: databases.URLTemplate(kind, env.ServiceHostname(svc.ID), port), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind),
+		Host: host, Port: port, User: c.User, Database: c.Database, PasswordVariable: c.PasswordVariable,
+		URLTemplate: databases.URLTemplate(kind, host, port), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind),
 	}}
 	a, err := s.externalAccessOf(ctx, os, svc.ID)
 	if err != nil {

@@ -7,3 +7,7 @@ WHEN OLD.dns_code <> '' AND NEW.dns_code <> OLD.dns_code
 BEGIN
   SELECT RAISE(ABORT, 'environment DNS code is immutable');
 END;
+
+-- Old instances/agents must continue using legacy endpoints during rolling upgrades.
+ALTER TABLE instances ADD COLUMN dns_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN short_environment_dns INTEGER NOT NULL DEFAULT 0 CHECK (short_environment_dns IN (0, 1));

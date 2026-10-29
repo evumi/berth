@@ -97,7 +97,8 @@ Variables belong to (project, environment) and optionally a single service.
   `<service-id>.env-<dns-code>.berth.internal` in previews (service ID underscores become
   hyphens), across nodes through the environment's east-west proxy (§11). Environment DNS
   codes are immutable, globally unique six-character random base32 strings. Migration 0044
-  backfills existing environments transactionally; allocation retries collisions under a unique
+  backfills existing environments transactionally; reopening also repairs empty codes left by
+  an older panel during a temporary downgrade. Allocation retries collisions under a unique
   index. Environment IDs, networks, volumes, credentials and resource scopes do not change.
   Service slugs and the old `<service-id>.<environment-id>.berth.internal` remain aliases.
   Docker DNS resolves the registered aliases directly; it does not query the panel database.
@@ -105,17 +106,21 @@ Variables belong to (project, environment) and optionally a single service.
   deleting and recreating the service creates a new identity. It grants no access across
   projects or environments. Nothing else is attached to the network.
 - `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID`, and `BERTH_SERVICE_HOST` are runtime identity
-  variables set by the orchestrator. One proxied service exposes its slug, short DNS name and legacy DNS name on the same
-  proxy and port, rather than consuming two proxy slots. Local DNS keeps the existing Docker
+  variables set by the orchestrator. One proxied service exposes its slug, short DNS name and
+  legacy DNS name on the same proxy and port, rather than consuming extra proxy slots. Local DNS keeps the existing Docker
   endpoint behavior; adding a name does not implement health-gated or weighted local routing.
-  Upgrade all agents before the panel starts generating short database connection URLs.
+  Panel-first rolling updates retain legacy displayed and injected endpoints until every
+  enrolled agent advertises short-DNS support in Hello and every active instance of the
+  target service records the current DNS code. Existing instance rows default to an empty
+  marker; the orchestrator records the code only when creating a new container. An upgraded
+  agent alone does not make an old local container's aliases ready. Offline older agents
+  conservatively gate short endpoints too; no version-string guessing is used.
   EnvProxy carries the immutable DNS code and environment kind separately from its network ID;
   agents validate them and derive both hostnames. The panel loads the environment through its
   org-scoped store and checks that the service and environment belong to the same project.
-  Existing containers acquire the added local DNS alias on their next deployment. Do not
-  switch a running application's saved connection URL until its database has that alias;
-  existing saved URL variables are not bulk-rewritten by this change. Upgrade DNS aliases on
-  database endpoints before switching clients; a panel upgrade alone does not mutate running
+  Existing containers acquire the added local DNS alias on their next deployment. Existing saved
+  URL variables are not bulk-rewritten by this change. Explicit relinking selects the short
+  endpoint only after this readiness check; a panel upgrade alone does not mutate running
   containers' Docker endpoint aliases. Application networks stay isolated by deployment
   environment and project. The separate, authorized shared-preview D2/KV gateways are unchanged.
 - Docker volume per (org, service, environment, volume label):

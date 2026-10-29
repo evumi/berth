@@ -370,6 +370,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	n.Status = core.NodeOnline
 	n.LastSeen = now
 	n.Version = hello.GetVersion()
+	n.ShortEnvironmentDNS = hello.GetShortEnvironmentDns()
 	n.Runsc = hello.GetRunsc()
 	n.BackendIP = hello.GetBackendIp()
 	n.PublicIP = hello.GetPublicIp()

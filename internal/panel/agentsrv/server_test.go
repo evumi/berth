@@ -536,3 +536,28 @@ func TestHeartbeatsAndMetrics(t *testing.T) {
 		return n.Status == core.NodeOffline
 	})
 }
+
+func TestHelloShortDNSCapabilityIsNotInferredFromVersion(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := context.Background()
+	token, _, _, err := h.srv.CreateJoinToken(ctx, true, "usr_admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, supported := range []bool{true, false} {
+		a, err := h.connect(e, &agentpb.Hello{NodeId: e.id, Version: "v99.0.0", ShortEnvironmentDns: supported})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "DNS capability", func() bool {
+			n, err := h.st.System().Node(ctx, e.id)
+			return err == nil && n.Status == core.NodeOnline && n.ShortEnvironmentDNS == supported
+		})
+		a.cancel()
+		waitFor(t, "agent disconnect", func() bool { return !h.srv.Registry().Connected(e.id) })
+	}
+}

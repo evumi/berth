@@ -51,7 +51,7 @@ func TestEnvironmentDNSMigrationPreservesReferences(t *testing.T) {
 	db := openTest(t)
 	a := buildGraph(t, db, "alpha", 111)
 	// Recreate the old schema without changing IDs, secret ciphertext or dependent rows.
-	_, err := db.db.Exec(`DROP TRIGGER environments_dns_code_immutable; DROP INDEX environments_dns_code; ALTER TABLE environments DROP COLUMN dns_code; DELETE FROM schema_migrations WHERE version = '0044_environment_dns'`)
+	_, err := db.db.Exec(`DROP TRIGGER environments_dns_code_immutable; DROP INDEX environments_dns_code; ALTER TABLE environments DROP COLUMN dns_code; ALTER TABLE instances DROP COLUMN dns_code; ALTER TABLE nodes DROP COLUMN short_environment_dns; DELETE FROM schema_migrations WHERE version = '0044_environment_dns'`)
 	must(t, err)
 	must(t, db.migrate(ctx))
 	os := db.Org(a.org.ID)
@@ -81,5 +81,26 @@ func TestEnvironmentDNSMigrationPreservesReferences(t *testing.T) {
 	}
 	if violations != 0 {
 		t.Fatal("migration broke foreign keys")
+	}
+}
+
+func TestEnvironmentDNSBackfillsRowsCreatedByOlderPanel(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	a := buildGraph(t, db, "alpha", 111)
+	// An old binary omits dns_code even though migration 0044 is already recorded.
+	_, err := db.db.Exec(`INSERT INTO environments(id, org_id, project_id, kind, name, status, created_at)
+ VALUES ('env_from_older_panel', ?, ?, 'preview', 'old-panel-preview', 'active', 1)`, a.org.ID, a.project.ID)
+	must(t, err)
+	must(t, db.migrate(ctx))
+	got, err := db.Org(a.org.ID).Environment(ctx, "env_from_older_panel")
+	must(t, err)
+	if !core.ValidEnvironmentDNSCode(got.DNSCode) {
+		t.Fatal("old writer's environment has no DNS identity")
+	}
+	original, err := db.Org(a.org.ID).Environment(ctx, a.prod.ID)
+	must(t, err)
+	if original.DNSCode != a.prod.DNSCode {
+		t.Fatal("re-upgrade changed an existing code")
 	}
 }

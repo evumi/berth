@@ -493,6 +493,8 @@ const (
 
 // Instance is one running container of a deployment.
 type Instance struct {
+	// DNSCode records the aliases requested when this container was created; empty on legacy instances.
+	DNSCode       string        `json:"-"`
 	ID            string        `json:"id"`
 	OrgID         string        `json:"org_id"`
 	DeploymentID  string        `json:"deployment_id"`
@@ -581,12 +583,14 @@ const (
 )
 
 type Node struct {
-	ID        string     `json:"id"`
-	Name      string     `json:"name"`
-	Status    NodeStatus `json:"status"`
-	Ingress   bool       `json:"ingress"`
-	Worker    bool       `json:"worker"`
-	BackendIP string     `json:"backend_ip"` // 127.0.0.1 single-node, mesh IP in P1
+	// ShortEnvironmentDNS is advertised by Hello, never inferred from a version string.
+	ShortEnvironmentDNS bool       `json:"-"`
+	ID                  string     `json:"id"`
+	Name                string     `json:"name"`
+	Status              NodeStatus `json:"status"`
+	Ingress             bool       `json:"ingress"`
+	Worker              bool       `json:"worker"`
+	BackendIP           string     `json:"backend_ip"` // 127.0.0.1 single-node, mesh IP in P1
 	// PublicIP is what the agent reports: its --public-ip, else a public default-route
 	// interface address, else the cloud metadata address.
 	PublicIP string `json:"public_ip,omitempty"`
