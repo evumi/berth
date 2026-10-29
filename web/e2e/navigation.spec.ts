@@ -359,7 +359,7 @@ test.describe('command menu', () => {
 
   test('Ctrl+K does nothing while another dialog or menu is open', async ({ page }) => {
     await page.goto(`${ORG}/members`)
-    await page.getByRole('button', { name: /添加成员/ }).click()
+    await page.getByRole('button', { name: zh.common.remove, exact: true }).first().click()
     await expect(page.getByRole('dialog')).toBeVisible()
     await page.keyboard.press('Control+k')
     await expect(cmdInput(page)).toHaveCount(0)

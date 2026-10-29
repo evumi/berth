@@ -47,7 +47,7 @@ test('Worker service overview opens the fullscreen workspace while ordinary serv
   await expect(page.getByRole('heading', { name: 'web', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Open workspace', exact: true })).toHaveCount(0)
   await expect(page.getByRole('navigation', { name: 'web', exact: true }).getByRole('link', { name: 'Functions', exact: true })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Redeploy', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Rebuild', exact: true })).toBeVisible()
 
   await page.goto(`${serviceURL}&role=viewer`)
   await page.getByRole('link', { name: 'Open workspace', exact: true }).click()
