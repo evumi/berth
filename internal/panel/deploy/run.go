@@ -428,9 +428,9 @@ func commitSuffix(sha string) string {
 
 func (r *run) build(ctx context.Context) error {
 	node, err := r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil})
-	// Without a registry the image must be built on the node holding this Worker's data.
-	// A removed volume node is an error: silently creating an empty database loses data.
-	if r.svc.Source.Type == core.SourceWorker && len(r.svc.Volumes) > 0 && r.o.reg == nil {
+	// Without a registry the image stays on the build node, so a service with volumes must be
+	// built on the node holding them (even when cordoned): placement is pinned there.
+	if len(r.svc.Volumes) > 0 && r.o.reg == nil {
 		pin, pinErr := r.volumeNode(ctx)
 		if pinErr != nil {
 			return pinErr
@@ -441,7 +441,7 @@ func (r *run) build(ctx context.Context) error {
 				return e
 			}
 			if n.Status != core.NodeOnline || !n.Worker {
-				return errors.New("Worker data node is offline; restore connectivity before publishing")
+				return fmt.Errorf("the service's volumes are on node %s, which is offline or not a worker; restore it before deploying", nodeName(*n))
 			}
 			node, err = *n, nil
 		}

@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/scheduler"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 func statefulVol(s *core.Service) {
@@ -296,5 +298,37 @@ func TestStorageRemovedVolumeNodeFailsClosed(t *testing.T) {
 	}
 	if !strings.Contains(e.events(second.ID), "restore its data") {
 		t.Fatal(e.events(second.ID))
+	}
+}
+
+// Without a registry a built service with volumes is built on its volume node, also when that
+// node is cordoned (drain keeps such services in place), and runs there.
+func TestBuiltVolumeServiceBuildsOnCordonedVolumeNode(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d nodes", n), func(t *testing.T) {
+			e := newTestEnv(t, n)
+			e.service("svc_app", func(s *core.Service) {
+				gitService(0)(s)
+				s.Volumes = []core.Volume{{Name: "uploads", MountPath: "/uploads"}}
+			})
+			d1 := e.queue("svc_app", nil)
+			e.wait(d1.ID, core.DeployLive)
+			e.settle()
+			home := e.instances(d1.ID)[0].NodeID
+			if err := e.st.System().SetNodeScheduling(context.Background(), home, store.NodeScheduling{Worker: true, Cordoned: true}); err != nil {
+				t.Fatal(err)
+			}
+			e.agents.reset()
+			d2 := e.queue("svc_app", nil)
+			e.wait(d2.ID, core.DeployLive)
+			for _, b := range e.agents.cmds("build") {
+				if b.node != home {
+					t.Fatalf("built on %s, volumes on %s", b.node, home)
+				}
+			}
+			if got := e.instances(d2.ID)[0].NodeID; got != home {
+				t.Fatalf("instance on %s, volumes on %s", got, home)
+			}
+		})
 	}
 }

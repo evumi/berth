@@ -3,11 +3,15 @@ package agent
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/evumi/berth/internal/agentpb"
 )
@@ -214,5 +218,23 @@ func TestDispatchSetPanelEndpoints(t *testing.T) {
 	}
 	if string(before) != string(after) {
 		t.Fatalf("file changed on invalid push:\n%s\n%s", before, after)
+	}
+}
+
+// Addresses dropped from the list lose their connection; the one in use stays until replaced.
+func TestPanelConnsRetain(t *testing.T) {
+	p := &panelConns{conns: map[string]*grpc.ClientConn{}, dial: func(string) []grpc.DialOption {
+		return []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	}}
+	defer p.closeAll()
+	for _, a := range []string{"old:7001", "gone:7001", "cur:7001"} {
+		if _, err := p.use(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.retain([]string{"old:7001", "new:7001"})
+	got := slices.Sorted(maps.Keys(p.conns))
+	if !slices.Equal(got, []string{"cur:7001", "old:7001"}) {
+		t.Fatalf("conns = %v", got)
 	}
 }

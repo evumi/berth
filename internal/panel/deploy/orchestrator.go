@@ -307,10 +307,11 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 	}
 	sort.Strings(keys)
 	// With no worker online (e.g. agents still reconnecting after a panel restart) deployments
-	// stay queued instead of failing; OnHello kicks the queue when a node connects.
+	// stay queued instead of failing; OnHello kicks the queue when a node connects. A cordoned
+	// worker counts: deployments pinned to it run in place, the rest fail with a clear error.
 	noWorker := false
 	if len(keys) > 0 {
-		_, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true})
+		_, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true, AllowCordoned: true})
 		noWorker = errors.Is(err, scheduler.ErrNoNode)
 	}
 	for _, k := range keys {

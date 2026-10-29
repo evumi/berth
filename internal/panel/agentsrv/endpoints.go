@@ -76,11 +76,13 @@ func (s *Server) SetAgentEndpoints(ctx context.Context, addrs []string) ([]strin
 	}
 	s.epMu.Lock()
 	defer s.epMu.Unlock()
-	b, _ := json.Marshal(addrs)
-	if err := s.st.System().PutSystemSetting(ctx, endpointsKey, b); err != nil {
+	// Reissue first: NewServer reissues from the stored list, so a list the certificate cannot
+	// be issued for must never be stored (the panel would not start).
+	if err := s.reissueCert(addrs); err != nil {
 		return nil, err
 	}
-	if err := s.reissueCert(addrs); err != nil {
+	b, _ := json.Marshal(addrs)
+	if err := s.st.System().PutSystemSetting(ctx, endpointsKey, b); err != nil {
 		return nil, err
 	}
 	for _, c := range s.reg.endpointConns() {

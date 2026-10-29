@@ -193,6 +193,14 @@ func TestBuildNodeChoice(t *testing.T) {
 			opts: BuildOpts{NeedWorker: true},
 			want: "w",
 		},
+		{
+			name: "AllowCordoned counts a cordoned worker",
+			nodes: []core.Node{
+				{ID: "w", Worker: true, Cordoned: true, MemoryMB: 4000, Status: online},
+			},
+			opts: BuildOpts{NeedWorker: true, AllowCordoned: true},
+			want: "w",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -268,6 +276,14 @@ func TestArchNodes(t *testing.T) {
 				{ID: "b", Worker: true, Arch: "arm64", Status: online},
 			},
 			want: []string{},
+		},
+		{
+			name: "no schedulable worker is not an arch restriction",
+			arch: "amd64",
+			nodes: nodes{
+				{ID: "b", Worker: true, Arch: "arm64", Cordoned: true, Status: online},
+			},
+			want: nil,
 		},
 	}
 	for _, tt := range tests {

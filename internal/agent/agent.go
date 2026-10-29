@@ -315,6 +315,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		addrs, v := endpoints.dialList()
 		if v != ver {
 			ver, idx = v, 0
+			conns.retain(addrs)
 		}
 		addr := addrs[idx]
 		a.log.Info("dialing panel", "panel", addr)

@@ -137,7 +137,8 @@ func (s *Scheduler) ArchNodes(ctx context.Context, arch string) ([]string, error
 			uniform = false
 		}
 	}
-	if uniform && len(out) > 0 {
+	// No schedulable worker at all is not an arch problem: placement reports it on its own.
+	if uniform {
 		return nil, nil
 	}
 	sort.Strings(out)
@@ -196,6 +197,9 @@ func (s *Scheduler) IngressNodes(ctx context.Context) ([]core.Node, error) {
 type BuildOpts struct {
 	// NeedWorker: the image stays on the build node (no registry), so it must run workloads.
 	NeedWorker bool
+	// AllowCordoned also counts cordoned nodes: for asking whether any node is up at all, since
+	// work pinned to a cordoned node (volumes, a reserved port) still runs there.
+	AllowCordoned bool
 }
 
 // BuildNode picks a builder first, then the online node with the most free memory.
@@ -206,7 +210,7 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 	}
 	var cands []Candidate
 	for _, n := range nodes {
-		if !s.online(n) || n.Cordoned || !(n.Worker || n.Builder) {
+		if !s.online(n) || n.Cordoned && !opts.AllowCordoned || !(n.Worker || n.Builder) {
 			continue
 		}
 		if opts.NeedWorker && !n.Worker {

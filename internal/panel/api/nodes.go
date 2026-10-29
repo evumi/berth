@@ -152,20 +152,13 @@ type NodeDrainer interface {
 func (s *server) drainNode(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := chi.URLParam(r, "node")
-	n, err := s.d.Store.System().Node(ctx, id)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
 	if s.d.Drainer == nil {
 		s.writeError(w, r, unavailable("node drain"))
 		return
 	}
-	if !n.Cordoned {
-		if err := s.d.Store.System().SetNodeScheduling(ctx, id, store.NodeScheduling{Worker: n.Worker, Builder: n.Builder, Cordoned: true}); err != nil {
-			s.writeError(w, r, err)
-			return
-		}
+	if err := s.cordonNode(ctx, id); err != nil {
+		s.writeError(w, r, err)
+		return
 	}
 	rep, err := s.d.Drainer.DrainNode(ctx, id)
 	if err != nil {
@@ -174,6 +167,17 @@ func (s *server) drainNode(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditNode(r, "node.drain", id, map[string]any{"moved": len(rep.Moved), "blocked": len(rep.Blocked)})
 	writeJSON(w, http.StatusOK, rep)
+}
+
+// cordonNode sets the node's cordoned flag, keeping its roles.
+func (s *server) cordonNode(ctx context.Context, id string) error {
+	s.nodeSched.Lock()
+	defer s.nodeSched.Unlock()
+	n, err := s.d.Store.System().Node(ctx, id)
+	if err != nil || n.Cordoned {
+		return err
+	}
+	return s.d.Store.System().SetNodeScheduling(ctx, id, store.NodeScheduling{Worker: n.Worker, Builder: n.Builder, Cordoned: true})
 }
 
 // PanelEndpoints is the agent endpoint list (*agentsrv.Server): addresses agents try before

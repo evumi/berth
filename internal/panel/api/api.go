@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -153,6 +154,8 @@ type server struct {
 	termCfg           atomic.Pointer[terminalConfig]
 	reveals           revealLimiter
 	databaseWorkbench databaseWorkbenchLimiter
+	// nodeSched serializes read-modify-writes of a node's worker/builder/cordoned flags.
+	nodeSched sync.Mutex
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.

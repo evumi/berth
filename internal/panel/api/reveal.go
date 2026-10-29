@@ -220,8 +220,10 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		s.auditNode(r, "node.public_address", id, map[string]any{"public_address": addr})
 	}
 	if req.Worker != nil || req.Builder != nil || req.Cordoned != nil {
+		s.nodeSched.Lock()
 		cur, err := s.d.Store.System().Node(ctx, id)
 		if err != nil {
+			s.nodeSched.Unlock()
 			s.writeError(w, r, err)
 			return
 		}
@@ -235,7 +237,9 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		if req.Cordoned != nil {
 			sc.Cordoned = *req.Cordoned
 		}
-		if err := s.d.Store.System().SetNodeScheduling(ctx, id, sc); err != nil {
+		err = s.d.Store.System().SetNodeScheduling(ctx, id, sc)
+		s.nodeSched.Unlock()
+		if err != nil {
 			s.writeError(w, r, err)
 			return
 		}

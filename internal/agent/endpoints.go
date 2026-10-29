@@ -207,6 +207,19 @@ func (p *panelConns) current() grpc.ClientConnInterface {
 	return p.cur
 }
 
+// retain closes the connections to addresses no longer in addrs, so a dropped address stops
+// reconnecting in the background. The current connection stays until the next use replaces it.
+func (p *panelConns) retain(addrs []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for addr, c := range p.conns {
+		if c != p.cur && !slices.Contains(addrs, addr) {
+			c.Close()
+			delete(p.conns, addr)
+		}
+	}
+}
+
 func (p *panelConns) closeAll() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
