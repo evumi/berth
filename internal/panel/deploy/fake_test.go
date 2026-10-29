@@ -11,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
@@ -136,6 +137,8 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 		switch c.DatabaseControl.GetOp() {
 		case "promote", "fence":
 			r.Role = "primary"
+		case "proxy_config":
+			r = &agentpb.DatabaseControlResult{Position: databases.ProxyConfigVersion(c.DatabaseControl.GetKind())}
 		case "status":
 			f.mu.Lock()
 			if f.primaries[c.DatabaseControl.GetContainerId()] {

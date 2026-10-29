@@ -2,7 +2,10 @@ package databases
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strconv"
+	"strings"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
@@ -341,9 +344,18 @@ exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 // stops being the primary has its client connections closed so clients reconnect to the new
 // one. HAProxy expands "${REDIS_PASSWORD}" itself (quoted heredoc), so the password is not
 // written to the file.
-const haproxyRedisScript = `set -eu
+//
+// The demoted primary answers FAILOVER's paused writes with READONLY and keeps answering every
+// later write on its connections that way until it is marked down, so detection must be fast.
+// An expect that does not match waits for more data until "timeout check"; min-recv makes the
+// first 40 bytes of the INFO reply conclusive (HAProxy clears its input before each send, and
+// the role line ends by byte 33), and the pipelined QUIT closes the check connection cleanly.
+// Checks run every 200ms; fall 2 keeps one slow answer from dropping a healthy primary's
+// sessions. The first line carries a version (proxyConfigLine) that the panel reads back.
+const haproxyRedisTemplate = `set -eu
 cfg=/tmp/haproxy.cfg
 cat > $cfg <<'EOF'
+# @CONFIG@
 global
 	maxconn 20000
 resolvers docker
@@ -355,7 +367,7 @@ defaults
 	timeout client 1h
 	timeout server 1h
 	timeout check 1s
-	default-server init-addr none resolvers docker inter 1s fall 1 rise 1 on-marked-down shutdown-sessions
+	default-server init-addr none resolvers docker inter 200ms fall 2 rise 1 on-marked-down shutdown-sessions
 frontend redis
 	bind :6379
 	default_backend primary
@@ -364,10 +376,8 @@ backend primary
 	tcp-check connect
 	tcp-check send "AUTH ${REDIS_PASSWORD}\r\n"
 	tcp-check expect string +OK
-	tcp-check send "INFO replication\r\n"
-	tcp-check expect string role:master
-	tcp-check send "QUIT\r\n"
-	tcp-check expect string +OK
+	tcp-check send "INFO replication\r\nQUIT\r\n"
+	tcp-check expect min-recv 40 string role:master
 EOF
 i=0
 while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
@@ -375,6 +385,28 @@ while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
 	i=$((i + 1))
 done
 exec haproxy -W -db -f $cfg`
+
+// Running proxies are reused across deployments, so the configuration's first line names a hash
+// of the script that wrote it; the panel reads it back (control op proxy_config) and replaces a
+// proxy whose script changed since. Hashing the template means no edit can forget a bump.
+var (
+	redisProxyConfig   = proxyConfigLine("redis", haproxyRedisTemplate)
+	haproxyRedisScript = strings.Replace(haproxyRedisTemplate, "# @CONFIG@", redisProxyConfig, 1)
+)
+
+func proxyConfigLine(kind, template string) string {
+	sum := sha256.Sum256([]byte(template))
+	return "# berth-" + kind + "-proxy " + hex.EncodeToString(sum[:6])
+}
+
+// ProxyConfigVersion is what a current proxy of kind reports to proxy_config, or "" when kind's
+// proxies cannot report one (PgBouncer and ProxySQL: their scripts carry no version line yet).
+func ProxyConfigVersion(kind string) string {
+	if kind == "redis" {
+		return redisProxyConfig
+	}
+	return ""
+}
 
 // ProxyImage is the image of kind's proxy instances ("" when clients dial members directly).
 func ProxyImage(kind string) string {
