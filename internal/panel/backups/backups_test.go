@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -289,5 +290,54 @@ func TestCrossTenant(t *testing.T) {
 	_ = e.ms.Org(other).PutBackupTarget(ctx, &cp)
 	if _, _, err := e.m.target(ctx, other); err == nil {
 		t.Fatal("A's secret decrypted for org B")
+	}
+}
+
+// A replicated database is dumped on a replica (never on a proxy), or on the primary when no
+// replica runs.
+func TestRunOnReplica(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		replica  core.InstanceState
+		wantNode string
+	}{
+		{"replica", core.InstanceHealthy, "nod_m1"},
+		{"no ready replica", core.InstanceDraining, "nod_m0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t)
+			e.target(t)
+			os := e.ms.Org(e.org)
+			d := &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: e.db.ID, EnvironmentID: e.prod.ID, Status: core.DeployLive}
+			_ = os.CreateDeployment(ctx, d)
+			for _, in := range []struct {
+				member int
+				state  core.InstanceState
+			}{{databases.ProxyMember, core.InstanceHealthy}, {0, core.InstanceHealthy}, {1, tc.replica}} {
+				node := "nod_proxy"
+				if in.member >= 0 {
+					node = "nod_m" + strconv.Itoa(in.member)
+					role := core.DBReplica
+					if in.member == 0 {
+						role = core.DBPrimary
+					}
+					if err := os.PutDBMember(ctx, &core.DBMember{OrgID: e.org, ServiceID: e.db.ID, EnvironmentID: e.prod.ID, Ordinal: in.member, NodeID: node, Role: role}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.CreateInstance(ctx, &core.Instance{ID: ids.New(ids.Instance), DeploymentID: d.ID, ServiceID: e.db.ID, EnvironmentID: e.prod.ID,
+					NodeID: node, ContainerID: "ctr_" + node, Member: in.member, State: in.state}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := e.m.Run(ctx, e.org, e.db.ID, RunOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			e.m.Wait()
+			if len(e.agents.node) != 1 || e.agents.node[0] != tc.wantNode || e.agents.cmds[0].GetContainerId() != "ctr_"+tc.wantNode {
+				t.Fatalf("dumped on %v", e.agents.node)
+			}
+		})
 	}
 }

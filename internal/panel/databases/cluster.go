@@ -1,9 +1,11 @@
 package databases
 
 import (
+	"context"
 	"strconv"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // Clustered databases (Postgres, MySQL, Redis, MongoDB) run as members: a primary and up to
@@ -57,6 +59,44 @@ func IsCluster(svc *core.Service) bool { return IsDatabase(svc) && Clustered(svc
 
 // UsesProxy reports whether clients of kind reach the primary through proxy instances.
 func UsesProxy(kind string) bool { return Clustered(kind) && kind != "mongodb" }
+
+// MemberInstance is the running member container of a clustered database a client command
+// runs in (proxies have neither a database client nor data): the primary's, or with
+// core.DBReplica a replica's, falling back to the primary when no replica runs. A database
+// not yet deployed as a cluster runs as member 0. nil when no member runs.
+func MemberInstance(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, want core.DBRole) (*core.Instance, error) {
+	ms, err := os.DBMembers(ctx, svc.ID, envID)
+	if err != nil {
+		return nil, err
+	}
+	// No members yet: the database still runs as the single copy it was before clustering.
+	role := map[int]core.DBRole{0: core.DBPrimary}
+	for _, m := range ms {
+		role[m.Ordinal] = m.Role
+	}
+	insts, err := os.ServiceInstances(ctx, svc.ID, envID)
+	if err != nil {
+		return nil, err
+	}
+	var primary *core.Instance
+	for i := range insts {
+		in := &insts[i]
+		if in.Member == ProxyMember || in.State != core.InstanceHealthy || in.ContainerID == "" || in.NodeID == "" {
+			continue
+		}
+		switch role[in.Member] {
+		case core.DBPrimary:
+			if primary == nil {
+				primary = in
+			}
+		case core.DBReplica:
+			if want == core.DBReplica {
+				return in, nil
+			}
+		}
+	}
+	return primary, nil
+}
 
 // MemberAlias is the network alias of member ordinal. Slugs never contain "--", so it cannot
 // collide with another service's slug.
@@ -115,7 +155,8 @@ func ProxyEnv(slug string, primary int) map[string]string {
 //     repoints a running replica with ALTER SYSTEM; the password comes from PGPASSWORD;
 //   - a primary drops standby.signal: the panel's member roles are the source of truth.
 //
-// wal_log_hints keeps pg_rewind possible after an unclean switchover.
+// wal_log_hints keeps pg_rewind possible after an unclean switchover; hot_standby_feedback
+// keeps a backup's long pg_dump on a replica from being cancelled by the primary's vacuum.
 const postgresMemberScript = `set -eu
 export PGPASSWORD="$POSTGRES_PASSWORD"
 hba='host replication all all scram-sha-256'
@@ -139,7 +180,7 @@ elif [ -s "$PGDATA/PG_VERSION" ]; then
 fi
 if [ -s "$PGDATA/pg_hba.conf" ]; then grep -qxF "$hba" "$PGDATA/pg_hba.conf" || echo "$hba" >> "$PGDATA/pg_hba.conf"; fi
 exec docker-entrypoint.sh postgres -c wal_log_hints=on -c hot_standby=on -c max_wal_senders=16 -c wal_keep_size=1024 \
-	-c recovery_target_timeline=latest`
+	-c recovery_target_timeline=latest -c hot_standby_feedback=on`
 
 // mysqlMemberScript starts MySQL with GTIDs (replicas join with CLONE and auto-positioning,
 // driven by the agent) and a server id per member. BERTH_RESEED empties the data directory: the

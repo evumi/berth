@@ -379,6 +379,7 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/logs", s.serviceLogs)
 				r.Get("/services/{service}/metrics", s.serviceMetrics)
 				r.Get("/services/{service}/instances", s.serviceInstances)
+				r.Get("/services/{service}/members", s.databaseMembers)
 				r.Get("/instances/{instance}/terminal", s.terminal)
 				r.With(member).Post("/services/{service}/backups", s.runBackup)
 				r.Get("/services/{service}/backups", s.listBackups)

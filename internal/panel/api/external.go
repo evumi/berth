@@ -179,6 +179,15 @@ func productionEnv(ctx context.Context, os store.OrgStore, projectID string) (*c
 	return nil, notFound("production environment")
 }
 
+// databaseInstance is the container the workbench runs its client in: the primary of a
+// clustered database (reads and writes both go there), else the running instance.
+func databaseInstance(ctx context.Context, os store.OrgStore, svc *core.Service, envID string) (*core.Instance, error) {
+	if databases.IsCluster(svc) {
+		return databases.MemberInstance(ctx, os, svc, envID, core.DBPrimary)
+	}
+	return runningInstance(ctx, os, svc.ID, envID)
+}
+
 // runningInstance is the newest instance of the service in env that has a container.
 func runningInstance(ctx context.Context, os store.OrgStore, serviceID, envID string) (*core.Instance, error) {
 	insts, err := os.ServiceInstances(ctx, serviceID, envID)

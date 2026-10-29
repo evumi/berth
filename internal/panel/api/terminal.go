@@ -18,6 +18,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -680,6 +681,10 @@ type instanceView struct {
 	NodeOnline   bool               `json:"node_online"`
 	State        core.InstanceState `json:"state"`
 	CreatedAt    time.Time          `json:"created_at"`
+	// Member and Role label the instances of a replicated database: a member's ordinal and
+	// replication role, or role "proxy" (no member).
+	Member *int   `json:"member,omitempty"`
+	Role   string `json:"role,omitempty"`
 }
 
 // serviceInstances lists the running instances (starting, healthy, draining) of a service in an
@@ -697,11 +702,24 @@ func (s *server) serviceInstances(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	roles, err := memberRoles(ctx, os, svc, env.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	nodes := map[string]*core.Node{}
 	out := make([]instanceView, 0, len(ins))
 	for i := len(ins) - 1; i >= 0; i-- {
 		in := ins[i]
 		v := instanceView{ID: in.ID, DeploymentID: in.DeploymentID, NodeID: in.NodeID, State: in.State, CreatedAt: in.CreatedAt.UTC()}
+		if roles != nil {
+			if in.Member == databases.ProxyMember {
+				v.Role = "proxy"
+			} else {
+				m := in.Member
+				v.Member, v.Role = &m, string(roles[m])
+			}
+		}
 		if in.NodeID != "" {
 			n, ok := nodes[in.NodeID]
 			if !ok {

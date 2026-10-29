@@ -140,7 +140,8 @@ func Plan(kind string, dbEnv map[string]string) (*plan, error) {
 		// YAML double-quoted scalar; passwords are generated alphanumerics but escape anyway.
 		pw := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(dbEnv["BERTH_DB_PASSWORD"])
 		p.file = []byte("password: \"" + pw + "\"\n")
-		p.argv = []string{"mongodump", "--archive", "--quiet", "--authenticationDatabase=admin", "--username=" + user, "--config=" + p.path}
+		// A replica set member is dumped where it runs (the panel picks a secondary).
+		p.argv = []string{"mongodump", "--archive", "--quiet", "--readPreference=secondaryPreferred", "--authenticationDatabase=admin", "--username=" + user, "--config=" + p.path}
 	case "libsql":
 		p.token = dbEnv["BERTH_DB_TOKEN"]
 		if p.token == "" || strings.ContainsAny(p.token, " \r\n") {
