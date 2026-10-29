@@ -1321,3 +1321,45 @@ export interface CertificateRecord {
 export type DatabaseRows = { columns: string[]; rows: string[][]; more: boolean; cursor?: string; objects: boolean }
 export type DatabaseQueryInput = { sql: string; mode?: 'read' | 'write'; confirm_write?: boolean }
 export type DatabaseQueryResult = { columns: string[]; rows: (string | null)[][]; affected_rows: number; truncated: boolean; duration_ms: number; mode: 'read' | 'write' }
+
+export interface NodeCleanupSettings {
+  enabled: boolean
+  /** 0 is Sunday; an empty list runs daily. */
+  weekdays: number[]
+  hour: number
+  minute: number
+  keep_deployments: number
+  build_cache: boolean
+  build_cache_keep_gb: number
+  stopped_containers: boolean
+  temp_dirs: boolean
+}
+
+export interface OrphanVolume {
+  name: string
+  size_bytes: number
+  created_at: string
+}
+
+export interface NodeCleanupResult {
+  node_id: string
+  status: 'ok' | 'failed' | 'agent_too_old' | 'offline'
+  started_at: string
+  finished_at: string
+  containers_removed: number
+  images_removed: number
+  image_bytes: number
+  build_cache_bytes: number
+  temp_dirs_removed: number
+  temp_bytes: number
+  orphan_volumes: OrphanVolume[]
+  warnings: string[]
+  error?: string
+}
+
+export interface NodeCleanupState {
+  settings: NodeCleanupSettings
+  running: boolean
+  timezone: string
+  results: NodeCleanupResult[]
+}

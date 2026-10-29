@@ -52,6 +52,7 @@ export const qk = {
   nodes: ['nodes'] as const,
   nodeResources: ['nodes', 'resources'] as const,
   updates: ['updates'] as const,
+  nodeCleanup: ['platform', 'node-cleanup'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
   connection: (org: string, s: string, env: string) => ['org', org, 'service', s, 'connection', env] as const,
@@ -173,6 +174,11 @@ export const q = {
     }),
   // The certificate is ordered in the background: follow it while pending, and slowly while a
   // failed order waits for its retry.
+  nodeCleanup: () => queryOptions({
+    queryKey: qk.nodeCleanup,
+    queryFn: api.nodeCleanup,
+    refetchInterval: (query) => query.state.data?.running && !query.state.error ? 2_000 : false,
+  }),
   panelDomain: () =>
     queryOptions({
       queryKey: qk.panelDomain,

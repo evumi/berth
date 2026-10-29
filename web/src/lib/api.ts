@@ -1,5 +1,7 @@
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
+  NodeCleanupSettings,
+  NodeCleanupState,
   ProjectHTTPS,
   CertificateRecord,
  DatabaseRows,
@@ -580,6 +582,10 @@ export const api = {
   updateAgents: (nodeIds?: string[]) =>
     request<UpdateStatus>('/updates/agents', { method: 'POST', body: nodeIds?.length ? { node_ids: nodeIds } : {} }),
   // Panel domain (platform admin)
+  nodeCleanup: () => request<NodeCleanupState>('/platform/node-cleanup'),
+  putNodeCleanup: (body: NodeCleanupSettings) => request<NodeCleanupState>('/platform/node-cleanup', { method: 'PUT', body }),
+  runNodeCleanup: () => request<void>('/platform/node-cleanup/run', { method: 'POST' }),
+  deleteNodeVolume: (node: string, name: string, confirm: string) => request<void>(`/nodes/${id(node)}/volumes/${id(name)}`, { method: 'DELETE', body: { confirm } }),
   panelDomain: () => request<PanelDomainState>('/platform/panel-domain'),
   putPanelDomain: (body: PanelDomainInput) => request<PanelDomainState>('/platform/panel-domain', { method: 'PUT', body }),
   deletePanelDomain: () => request<void>('/platform/panel-domain', { method: 'DELETE' }),

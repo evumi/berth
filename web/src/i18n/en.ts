@@ -1533,6 +1533,21 @@ export const en: Messages = {
     ownerOnly: 'Only owners can change team settings.',
     saveOk: 'Saved',
   },
+  nodeCleanup: {
+    title: 'Node cleanup', subtitle: 'Reclaim disk space on your nodes. Active deployments and their data stay protected.',
+    enabled: 'Scheduled cleanup', daily: 'Daily', weekdays: 'Days of the week', days: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+    schedule: 'Schedule', time: 'Time', timezone: (zone: string) => `Panel timezone: ${zone}`,
+    keep: 'Deployments to keep per service', keepHint: 'Keep 1–20 deployments. The default is 3.',
+    cache: 'Clean build cache', cacheKeep: 'Build cache capacity to keep (GB)', cacheHint: 'Unused build cache above this capacity can be removed. Builds may take longer afterward.',
+    stopped: 'Remove stopped containers', temp: 'Remove temporary build directories',
+    saved: 'Cleanup settings saved', run: 'Run now', running: 'Cleanup is running…', runHint: 'Run now uses your saved settings, even when scheduled cleanup is off.',
+    results: 'Latest results', noResults: 'No cleanup results yet. Run cleanup to inspect your nodes.',
+    status: { ok: 'Completed', failed: 'Failed', agent_too_old: 'Update agent to enable cleanup', offline: 'Node offline' },
+    started: 'Started', finished: 'Finished', containers: 'Containers removed', images: 'Images removed', imageBytes: 'Image space reclaimed', cacheBytes: 'Build cache reclaimed', tempDirs: 'Temporary directories removed', tempBytes: 'Temporary space reclaimed',
+    unknownSize: 'Unknown size',
+    orphans: 'Orphan volumes', orphanHint: 'These volumes are never deleted automatically. Check their contents before deleting them.',
+    created: 'Created', deleteTitle: (name: string) => `Delete volume ${name}?`, deleteBody: 'All data in this volume will be permanently lost. This cannot be undone.', deleted: 'Volume deleted',
+  },
   panelDomain: {
     adminOnlyTitle: 'Only platform admins can change platform settings',
     adminOnlyBody: 'This is where the address of the whole panel is managed. Ask a platform admin if it needs to change.',
@@ -1732,7 +1747,7 @@ export const en: Messages = {
   "rows": "rows",
   "notDatabase": "This service is not a database."
 },
-  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App"},
+  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "maintenance": "Maintenance"},
   certificateRecords: {
     title: 'Certificate records', description: 'Review certificates and requests for access domains, previews, services and object storage. DNS providers and issuance permissions remain separate for the platform and each project.',
     search: 'Search', searchHint: 'Domain, project, provider or issuer', scope: 'Ownership', allScopes: 'All ownership', platform: 'Platform', projects: 'Projects', unknownProject: 'Unassigned project', organization: 'Organization',
