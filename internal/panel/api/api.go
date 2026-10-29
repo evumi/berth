@@ -121,6 +121,7 @@ type Deps struct {
 	PanelURL *panelurl.Provider
 	// PanelDomain is the platform panel domain setting (paneldomain.go). Nil: 503.
 	PanelDomain PanelDomain
+	NodeCleanup NodeCleanup
 	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
 	Capabilities  Capabilities
 	ObjectStorage ObjectStorage
@@ -262,6 +263,14 @@ func (s *server) routes() http.Handler {
 				r.Post("/providers/{provider}/test", s.testDNSProvider)
 				r.Post("/certificates", s.requestCertificates)
 				r.Post("/certificates/{certificate}/retry", s.retryProjectCertificate)
+			})
+
+			r.Route("/platform/node-cleanup", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getNodeCleanup)
+				r.Put("/", s.putNodeCleanup)
+				r.Post("/run", s.runNodeCleanup)
+				r.Delete("/nodes/{node}/volumes/{name}", s.deleteNodeCleanupVolume)
 			})
 
 			r.Route("/platform/panel-domain", func(r chi.Router) {

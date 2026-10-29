@@ -1,3 +1,4 @@
+import { installNodeCleanupMock } from './node-cleanup'
 import { installWorkerMock } from './worker'
 import { blogAppFiles } from './worker-app'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
@@ -68,6 +69,8 @@ type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<
 const routes: [string, RegExp, Handler][] = []
 const on = (method: string, pattern: string, h: Handler) =>
   routes.push([method, new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), h])
+
+installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 
 let idSeq = 1000
 const rid = (p: string) => `${p}_${(idSeq++).toString(36)}${Math.random().toString(36).slice(2, 10)}`

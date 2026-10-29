@@ -1,0 +1,126 @@
+package docker
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/client"
+)
+
+func TestKeptRef(t *testing.T) {
+	keep := imageKeys([]string{"berth/svc_a:dep_1", "nginx:1.27", "ghcr.io/acme/api:2@sha256:" + hex64, "redis"})
+	for _, tc := range []struct {
+		ref  string
+		kept bool
+	}{
+		{"berth/svc_a:dep_1", true},
+		{"docker.io/berth/svc_a:dep_1", true},
+		{"berth/svc_a:dep_2", false},
+		{"docker.io/library/nginx:1.27", true},
+		{"nginx", false},
+		{"ghcr.io/acme/api@sha256:" + hex64, true}, // RepoDigests form
+		{"redis:latest", true},
+		{"<none>:<none>", false},
+		{"", false},
+	} {
+		if got := keptRef(keep, tc.ref); got != tc.kept {
+			t.Errorf("%q: kept %v, want %v", tc.ref, got, tc.kept)
+		}
+	}
+}
+
+const hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func TestRemovableStopped(t *testing.T) {
+	keep := imageKeys([]string{"berth/svc_a:dep_live"})
+	inst := map[string]string{LabelManaged: "1", LabelInstance: "ins_1"}
+	for _, tc := range []struct {
+		name string
+		c    container.Summary
+		want bool
+	}{
+		{"old deployment", container.Summary{Labels: inst, State: container.StateExited, Image: "berth/svc_a:dep_old"}, true},
+		{"dead", container.Summary{Labels: inst, State: container.StateDead, Image: "berth/svc_a:dep_old"}, true},
+		{"sleeping preview of a kept image", container.Summary{Labels: inst, State: container.StateExited, Image: "berth/svc_a:dep_live"}, false},
+		{"running", container.Summary{Labels: inst, State: container.StateRunning, Image: "berth/svc_a:dep_old"}, false},
+		{"created, about to start", container.Summary{Labels: inst, State: container.StateCreated, Image: "berth/svc_a:dep_old"}, false},
+		{"job", container.Summary{Labels: map[string]string{LabelManaged: "1", LabelJob: "run_1"}, State: container.StateExited, Image: "x:1"}, false},
+		{"buildkitd", container.Summary{Labels: map[string]string{LabelManaged: "1", LabelInstance: "i", "berth.buildkit": "1"}, State: container.StateExited, Image: "x:1"}, false},
+		{"not berth", container.Summary{Labels: map[string]string{LabelInstance: "i"}, State: container.StateExited, Image: "x:1"}, false},
+	} {
+		if got := removableStopped(tc.c, keep); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestServiceVolumeForm(t *testing.T) {
+	for name, want := range map[string]bool{
+		"berth-org_a1-svc_b2-env_c3-data":      true,
+		"berth-org_a1-svc_b2-env_c3-":          false,
+		"berth-buildkit-org_a1-state-rootless": false,
+		"berth-registry-data":                  false,
+		"berth-org_a1-svc_b2-data":             false,
+		"other-org_a1-svc_b2-env_c3-data":      false,
+	} {
+		if got := serviceVolumeRE.MatchString(name); got != want {
+			t.Errorf("%s: %v, want %v", name, got, want)
+		}
+	}
+}
+
+// Verify the actual Docker requests, including that neither recursive removal nor a
+// catch-all prune can bypass the keep list and recent-image guard.
+func TestPruneImagesHonorsProtection(t *testing.T) {
+	old := time.Now().Add(-48 * time.Hour).Unix()
+	var removed []string
+	transport := jobRoundTrip(func(req *http.Request) (*http.Response, error) {
+		var body any
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/system/df"):
+			body = map[string]any{"LayersSize": 100}
+		case strings.HasSuffix(req.URL.Path, "/containers/json"):
+			body = []container.Summary{{ImageID: "used"}}
+		case strings.HasSuffix(req.URL.Path, "/images/json"):
+			body = []image.Summary{
+				{ID: "used", Created: old},
+				{ID: "kept", Created: old, RepoTags: []string{"nginx:1.27"}},
+				{ID: "digest", Created: old, RepoDigests: []string{"ghcr.io/acme/api@sha256:" + hex64}},
+				{ID: "recent", Created: time.Now().Unix()},
+				{ID: "unused", Created: old},
+			}
+		case req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/images/"):
+			if req.URL.Query().Get("noprune") != "1" {
+				t.Error("image removal may prune protected parent images")
+			}
+			removed = append(removed, req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:])
+			body = []any{}
+		default:
+			return nil, fmt.Errorf("unexpected Docker request %s %s", req.Method, req.URL.Path)
+		}
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+	})
+	cli, err := client.New(client.WithHost("http://docker.invalid"), client.WithHTTPClient(&http.Client{Transport: transport}), client.WithAPIVersion("1.52"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	r := &Runtime{cli: cli}
+	n, _, err := r.pruneImages(context.Background(), imageKeys([]string{"nginx:1.27", "ghcr.io/acme/api:2@sha256:" + hex64}))
+	if err != nil || n != 1 || !slices.Equal(removed, []string{"unused"}) {
+		t.Fatalf("removed %v count %d err %v", removed, n, err)
+	}
+}

@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { NodeCleanupSettings } from '@/components/node-cleanup-settings'
 import { HTTPSSettings } from '@/components/https-settings'
 import { currentPlatformSection, isPlatformSection, PlatformSectionNav, type PlatformSection } from '@/components/platform-settings-nav'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
@@ -95,6 +96,7 @@ function PlatformSections() {
   return (
     <>
       <PlatformSectionNav org={org} current={section} />
+      {section === 'maintenance' && <NodeCleanupSettings />}
       {section === 'domain' && <PanelDomainSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
         <React.Suspense fallback={<Spinner />}>

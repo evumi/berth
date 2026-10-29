@@ -20,6 +20,7 @@ import (
 	"github.com/moby/moby/api/types/registry"
 	"github.com/moby/moby/client"
 
+	"github.com/evumi/berth/internal/agent/build"
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agentpb"
@@ -168,15 +169,24 @@ func (m *meshRuntime) RemoveVolumes(ctx context.Context, req *agentpb.RemoveVolu
 func (m *meshRuntime) RemoveNetwork(ctx context.Context, req *agentpb.RemoveNetwork) error {
 	return m.rt().RemoveNetwork(ctx, req)
 }
+func (m *meshRuntime) Cleanup(ctx context.Context, req *agentpb.NodeCleanup, protected []string) *agentpb.NodeCleanupResult {
+	return m.rt().Cleanup(ctx, req, protected)
+}
+func (m *meshRuntime) RemoveOrphanVolume(ctx context.Context, name string) error {
+	return m.rt().RemoveOrphanVolume(ctx, name)
+}
 
 // The teardown commands must reach Docker through the runtime the agent really uses.
 var (
 	_ InstanceRemover = (*meshRuntime)(nil)
 	_ DataRemover     = (*meshRuntime)(nil)
+	_ NodeCleaner     = (*meshRuntime)(nil)
 	_ InstanceRemover = (*docker.Runtime)(nil)
 	_ DataRemover     = (*docker.Runtime)(nil)
+	_ NodeCleaner     = (*docker.Runtime)(nil)
 	_ JobRunner       = (*meshRuntime)(nil)
 	_ JobRunner       = (*docker.Runtime)(nil)
+	_ CacheCleaner    = (*build.Builder)(nil)
 )
 
 func (m *meshRuntime) PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
