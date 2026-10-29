@@ -380,9 +380,6 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 	if !IsDatabase(svc) {
 		return ErrNotDatabase
 	}
-	if svc.ID == "" {
-		svc.ID = ids.New(ids.Service)
-	}
 	if svc.CreatedAt.IsZero() {
 		svc.CreatedAt = m.now()
 	}

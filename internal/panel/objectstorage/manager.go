@@ -352,7 +352,11 @@ func (m *Manager) Enable(ctx context.Context, org, project, env string, in Enabl
 		if err != nil {
 			return nil, err
 		}
-		s := m.serviceSpec(project, "S3 object storage")
+		organization, err := os.Get(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s := m.serviceSpec(project, "S3 object storage", organization.Slug)
 		d.ServiceID = s.ID
 		if err = m.createManaged(ctx, org, project, prod.ID, in.NodeID, by, s, d); err != nil {
 			return nil, err
@@ -390,8 +394,8 @@ func (m *Manager) ensureDomain(ctx context.Context, org string, os store.OrgStor
 	d.DefaultDomain = hostname
 	return m.save(ctx, os, p.ID, d)
 }
-func (m *Manager) serviceSpec(project, name string) *core.Service {
-	s := &core.Service{ID: ids.New(ids.Service), ProjectID: project, Name: name, Slug: "berth-s3-" + ids.Random(8), Source: core.Source{Type: core.SourceImage, Image: m.Image}, Port: 9000, Public: true, Replicas: 1, Stateful: true, Strategy: core.StrategyRecreate, Platform: Platform, Resources: core.Resources{CPUMilli: 500, MemoryMB: 512}, Volumes: []core.Volume{{Name: "data", MountPath: "/data"}, {Name: "metadata", MountPath: "/metadata"}}, Health: core.HealthCheck{Path: "/ready", StartTimeoutSecs: 120}, StopGrace: 35, CreatedAt: m.now()}
+func (m *Manager) serviceSpec(project, name, orgSlug string) *core.Service {
+	s := &core.Service{ID: ids.NewService(orgSlug), ProjectID: project, Name: name, Slug: "berth-s3-" + ids.Random(8), Source: core.Source{Type: core.SourceImage, Image: m.Image}, Port: 9000, Public: true, Replicas: 1, Stateful: true, Strategy: core.StrategyRecreate, Platform: Platform, Resources: core.Resources{CPUMilli: 500, MemoryMB: 512}, Volumes: []core.Volume{{Name: "data", MountPath: "/data"}, {Name: "metadata", MountPath: "/metadata"}}, Health: core.HealthCheck{Path: "/ready", StartTimeoutSecs: 120}, StopGrace: 35, CreatedAt: m.now()}
 	s.Defaults()
 	return s
 }

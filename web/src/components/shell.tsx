@@ -94,13 +94,15 @@ function NewOrgDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v:
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [name, setName] = React.useState('')
+  const [slug, setSlug] = React.useState('')
   const m = useMutation({
-    mutationFn: () => api.createOrg(name.trim()),
+    mutationFn: () => api.createOrg(name.trim(), slug.trim()),
     onSuccess: async (org) => {
       // ensureQueryData in route guards returns stale data, so load the new session now.
       await qc.fetchQuery({ ...q.me(), staleTime: 0 })
       onOpenChange(false)
       setName('')
+      setSlug('')
       navigate({ to: '/o/$org', params: { org: org.id } })
     },
   })
@@ -126,6 +128,9 @@ function NewOrgDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v:
         >
           <Field label={t.nav.newOrgName} htmlFor="org-name" error={m.error ? errorText(t, m.error) : undefined}>
             <Input id="org-name" autoFocus value={name} onChange={(e) => setName(e.target.value)} />
+          </Field>
+          <Field label={t.nav.newOrgSlug} htmlFor="org-slug" hint={t.nav.newOrgSlugHint} className="mt-4">
+            <Input id="org-slug" value={slug} minLength={5} maxLength={8} pattern="[a-z0-9]{5,8}" autoCapitalize="none" spellCheck={false} onChange={(e) => setSlug(e.target.value.toLowerCase())} />
           </Field>
         </form>
       </DialogContent>

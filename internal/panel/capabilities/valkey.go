@@ -67,7 +67,7 @@ func (m *Manager) serviceSpec(projectID string, maxmemory int) *core.Service {
 		img = m.Image
 	}
 	svc := &core.Service{
-		ID: ids.New(ids.Service), ProjectID: projectID, Slug: "berth-valkey-" + ids.Random(6), Name: "Valkey (project KV)",
+		ProjectID: projectID, Slug: "berth-valkey-" + ids.Random(6), Name: "Valkey (project KV)",
 		Source:   core.Source{Type: core.SourceDatabase, DatabaseKind: "redis", DatabaseVersion: "valkey-9.0", Image: img},
 		Port:     Port,
 		Replicas: 1, Stateful: true, Strategy: core.StrategyRecreate,

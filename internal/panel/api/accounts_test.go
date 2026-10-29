@@ -124,7 +124,16 @@ func TestRegistrationPolicyAndAdminCSRF(t *testing.T) {
 	if !p.AllowRegistration {
 		t.Fatal("policy not saved")
 	}
-	anon.must(201, "POST", "/auth/register", body, nil)
+	body["org_slug"] = "admin"
+	anon.must(422, "POST", "/auth/register", body, nil)
+	body["org_slug"] = "signup99"
+	var registered struct {
+		Org core.Org `json:"org"`
+	}
+	anon.must(201, "POST", "/auth/register", body, &registered)
+	if registered.Org.Slug != "signup99" {
+		t.Fatalf("registration namespace %q", registered.Org.Slug)
+	}
 	var me struct {
 		Admin bool `json:"platform_admin"`
 	}

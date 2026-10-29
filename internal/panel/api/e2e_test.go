@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -45,8 +46,8 @@ func setupWorld(t *testing.T, h *harness) *world {
 		User core.User `json:"user"`
 		Org  core.Org  `json:"org"`
 	}
-	c.must(201, "POST", "/setup", map[string]string{"email": "Owner@Example.com", "password": "correct horse battery", "name": "Owner", "org_name": "Acme Inc"}, &setup)
-	if setup.Org.Slug != "acme-inc" || setup.User.Email != "owner@example.com" || strings.Contains(string(c.do("GET", "/me", nil).body), "argon2") {
+	c.must(201, "POST", "/setup", map[string]string{"email": "Owner@Example.com", "password": "correct horse battery", "name": "Owner", "org_name": "Acme Inc", "org_slug": "acmeinc"}, &setup)
+	if setup.Org.Slug != "acmeinc" || setup.User.Email != "owner@example.com" || strings.Contains(string(c.do("GET", "/me", nil).body), "argon2") {
 		t.Fatalf("setup %+v", setup)
 	}
 	w.orgA = setup.Org.ID
@@ -411,7 +412,7 @@ func TestDeployments(t *testing.T) {
 	c.must(200, "GET", o+"/services/"+w.svc+"/domains?environment="+w.prod, nil, &doms)
 	var gen, custom bool
 	for _, d := range doms.Items {
-		gen = gen || (d.Generated && d.Hostname == "web-frontend-production.acme-inc.berth.test")
+		gen = gen || (d.Generated && d.Hostname == "web-frontend-production.acmeinc.berth.test")
 		custom = custom || d.Hostname == "shop.example.com"
 	}
 	if !gen || !custom || len(doms.Items) != 2 {
@@ -423,10 +424,10 @@ func TestDeployments(t *testing.T) {
 		t.Fatalf("worker domains %+v", doms.Items)
 	}
 	// Platform-domain names are reserved; the generated name for this pair is allowed (dup -> 409).
-	if r := c.do("POST", o+"/services/"+w.svc+"/domains", map[string]string{"environment_id": w.prod, "hostname": "evil.acme-inc.berth.test"}); r.status != 422 {
+	if r := c.do("POST", o+"/services/"+w.svc+"/domains", map[string]string{"environment_id": w.prod, "hostname": "evil.acmeinc.berth.test"}); r.status != 422 {
 		t.Fatalf("platform domain: %d", r.status)
 	}
-	if r := c.do("POST", o+"/services/"+w.svc+"/domains", map[string]string{"environment_id": w.prod, "hostname": "web-frontend-production.acme-inc.berth.test"}); r.status != 409 {
+	if r := c.do("POST", o+"/services/"+w.svc+"/domains", map[string]string{"environment_id": w.prod, "hostname": "web-frontend-production.acmeinc.berth.test"}); r.status != 409 {
 		t.Fatalf("generated dup: %d %s", r.status, r.body)
 	}
 	for _, hn := range []string{"localhost", "1.2.3.4", "*.example.com", "a..b.com", "-a.example.com"} {
@@ -630,7 +631,7 @@ func TestNodesAndStubs(t *testing.T) {
 	// A second org's owner is not a platform admin either.
 	var org2 core.Org
 	member.must(201, "POST", "/orgs", map[string]string{"name": "Acme Inc"}, &org2)
-	if org2.Slug == "acme-inc" || !strings.HasPrefix(org2.Slug, "acme-inc-") {
+	if len(org2.Slug) != 6 || !ids.OrgSlug(org2.Slug) {
 		t.Fatalf("slug clash not resolved: %q", org2.Slug)
 	}
 	if r := member.do("GET", "/nodes", nil); r.status != 403 {

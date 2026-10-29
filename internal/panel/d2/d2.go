@@ -162,7 +162,6 @@ func (m *Manager) live(ctx context.Context, os store.OrgStore, projectID string)
 
 func (m *Manager) spec(projectID string) (*core.Service, error) {
 	s := &core.Service{
-		ID:        ids.New(ids.Service),
 		ProjectID: projectID,
 		Name:      "D2",
 		Slug:      "berth-d2-" + ids.Random(8),

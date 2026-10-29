@@ -308,7 +308,7 @@ const ap = (org: string, project: string, env: string) => `${envp(org, project, 
 const httpsPath=(org:string,project:string)=>org&&project?`/orgs/${id(org)}/projects/${id(project)}/https`:'/platform/https'
 export const api = {
   registration: () => request<AccountPolicy>('/auth/registration'),
-  register: (body: {email: string; password: string; name: string; org_name: string}) => request<{user: User; org: Org}>('/auth/register', {method: 'POST', body}),
+  register: (body: {email: string; password: string; name: string; org_name: string; org_slug?: string}) => request<{user: User; org: Org}>('/auth/register', {method: 'POST', body}),
   accountPolicy: () => request<AccountPolicy>('/platform/accounts'),
   saveAccountPolicy: (body: AccountPolicy) => request<AccountPolicy>('/platform/accounts', {method: 'PATCH', body}),
   platformUsers: (search: string, offset: number) => request<{items: User[]; has_more: boolean}>('/platform/accounts/users', {query: {search, offset, limit: 25}}),
@@ -335,13 +335,13 @@ export const api = {
 
   // Auth and account
   setupStatus: () => request<{ needs_setup: boolean }>('/setup'),
-  setup: (body: { email: string; password: string; name: string; org_name: string }) =>
+  setup: (body: { email: string; password: string; name: string; org_name: string; org_slug?: string }) =>
     request<{ user: User; org?: Org }>('/setup', { method: 'POST', body }),
   login: (body: { email: string; password: string }) =>
     request<{ user: User }>('/auth/login', { method: 'POST', body }),
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
   me: () => request<Me>('/me'),
-  createOrg: (name: string) => request<Org>('/orgs', { method: 'POST', body: { name } }),
+  createOrg: (name: string, slug?: string) => request<Org>('/orgs', { method: 'POST', body: { name, slug } }),
 
   // Org
   org: (org: string) => request<Org>(o(org)),

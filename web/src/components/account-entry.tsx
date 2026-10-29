@@ -30,15 +30,17 @@ export function RegisterPage() {
   const a = useAccountText(), t = useT(), qc = useQueryClient(), navigate = useNavigate()
   const state = useQuery({queryKey:['registration'],queryFn:api.registration,staleTime:0})
   const [email,setEmail] = React.useState(''), [name,setName] = React.useState(''), [org,setOrg] = React.useState('')
+  const [slug,setSlug] = React.useState('')
   const [password,setPassword] = React.useState(''), [confirm,setConfirm] = React.useState('')
   const register = useMutation({gcTime:0,mutationFn: async () => {
-    await api.register({email,name,org_name:org,password}); setPassword('');setConfirm('');qc.clear();await qc.fetchQuery(q.me());await navigate({to:'/'})
+    await api.register({email,name,org_name:org,org_slug:slug,password}); setPassword('');setConfirm('');qc.clear();await qc.fetchQuery(q.me());await navigate({to:'/'})
   }})
   return <AuthLayout><h1 className="text-3xl font-medium text-title">{a.register}</h1><p className="mt-2 font-desc text-description">{a.registerHint}</p>
     {state.isPending ? <Skeleton className="mt-6 h-40 w-full" /> : state.isError ? <Callout tone="danger" className="mt-6">{errorText(t,state.error)}<Button onClick={() => state.refetch()}>{t.common.retry}</Button></Callout> : !state.data.allow_registration ? <Callout className="mt-6">{a.registrationClosed}</Callout> : <form className="mt-6 space-y-4" onSubmit={(e) => {e.preventDefault();if(password===confirm) register.mutate()}}>
       <Field label={t.auth.email} htmlFor="register-email"><Input id="register-email" type="email" autoComplete="username" required maxLength={254} value={email} disabled={register.isPending} onChange={(e) => setEmail(e.target.value)} /></Field>
       <Field label={a.name} htmlFor="register-name"><Input id="register-name" autoComplete="name" required maxLength={100} value={name} disabled={register.isPending} onChange={(e) => setName(e.target.value)} /></Field>
       <Field label={a.orgName} htmlFor="register-org"><Input id="register-org" required maxLength={100} value={org} disabled={register.isPending} onChange={(e) => setOrg(e.target.value)} /></Field>
+      <Field label={t.nav.newOrgSlug} htmlFor="register-org-slug" hint={t.nav.newOrgSlugHint}><Input id="register-org-slug" minLength={5} maxLength={8} pattern="[a-z0-9]{5,8}" autoCapitalize="none" spellCheck={false} value={slug} disabled={register.isPending} onChange={(e) => setSlug(e.target.value.toLowerCase())} /></Field>
       <PasswordFields {...{password,confirm,setPassword,setConfirm}} disabled={register.isPending} />
       {register.error && <Callout tone="danger">{errorText(t,register.error)}</Callout>}
       <Button type="submit" variant="primary" className="w-full" loading={register.isPending} disabled={!password || password !== confirm}>{a.register}</Button>

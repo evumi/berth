@@ -85,7 +85,7 @@ func (im *Importer) Apply(ctx context.Context, st store.Store, orgID, projectID,
 		out = out[:0]
 		for _, p := range plan.Services {
 			svc := p.Service
-			svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = ids.New(ids.Service), orgID, projectID, im.now()
+			svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = "", orgID, projectID, im.now()
 			if err := os.CreateService(ctx, &svc); err != nil {
 				return fmt.Errorf("service %s: %w", svc.Name, err)
 			}

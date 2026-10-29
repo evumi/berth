@@ -134,7 +134,7 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 		if err := st.System().CreateUser(r.Context(), u); err != nil {
 			return err
 		}
-		org, err = s.createOrgFor(r.Context(), st, orgName, u.ID)
+		org, err = s.createOrgFor(r.Context(), st, orgName, u.ID, req.OrgSlug)
 		return err
 	})
 	if err != nil {

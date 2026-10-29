@@ -371,8 +371,12 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	var db *core.Service
 	var creds *databases.Credentials
 	if t.Database != nil {
+		org, err := os.Get(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		k, _ := databases.Lookup(t.Database.Kind)
-		db = &core.Service{ID: ids.New(ids.Service), Name: t.Database.Name, Slug: compose.Slugify(t.Database.Name), ProjectID: projectID,
+		db = &core.Service{ID: ids.NewService(org.Slug), Name: t.Database.Name, Slug: compose.Slugify(t.Database.Name), ProjectID: projectID,
 			Source: core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name}}
 		db.Resources.MemoryMB = k.MemoryMB
 		db.Defaults()

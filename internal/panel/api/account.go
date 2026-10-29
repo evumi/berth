@@ -57,6 +57,7 @@ type setupReq struct {
 	Password string `json:"password"`
 	Name     string `json:"name"`
 	OrgName  string `json:"org_name"`
+	OrgSlug  string `json:"org_slug"`
 }
 
 func (s *server) postSetup(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +110,7 @@ func (s *server) postSetup(w http.ResponseWriter, r *http.Request) {
 		if err := st.System().CreateUser(ctx, u); err != nil {
 			return err
 		}
-		org, err = s.createOrgFor(ctx, st, orgName, u.ID)
+		org, err = s.createOrgFor(ctx, st, orgName, u.ID, req.OrgSlug)
 		return err
 	})
 	if err != nil {
@@ -132,17 +133,19 @@ func firstErr(errs ...error) error {
 	return nil
 }
 
-// createOrgFor creates an org with its data key and ownerID as owner. The slug comes from the
-// name; on a clash a short random suffix is added.
-func (s *server) createOrgFor(ctx context.Context, st store.Store, name, ownerID string) (*core.Org, error) {
-	base := slugify(name)
-	if base == "" {
-		base = "org"
+// Organization namespaces are chosen once; display-name changes never rename them.
+func (s *server) createOrgFor(ctx context.Context, st store.Store, name, ownerID, requested string) (*core.Org, error) {
+	manual := strings.ToLower(strings.TrimSpace(requested))
+	if manual != "" && !ids.OrgSlug(manual) {
+		return nil, invalid("slug", "slug must be 5–8 lowercase letters or digits and cannot be a reserved name")
 	}
 	for attempt := 0; attempt < 5; attempt++ {
-		slug := base
-		if attempt > 0 {
-			slug = trimSlug(base, 32-5) + "-" + ids.Random(4)
+		slug := manual
+		if slug == "" {
+			slug = ids.Random(6)
+			if !ids.OrgSlug(slug) {
+				continue
+			}
 		}
 		o := &core.Org{ID: ids.New(ids.Org), Slug: slug, Name: name, CreatedAt: s.now()}
 		key, err := s.d.Secrets.NewOrgKey(o.ID)
@@ -151,6 +154,9 @@ func (s *server) createOrgFor(ctx context.Context, st store.Store, name, ownerID
 		}
 		err = st.System().CreateOrg(ctx, o, ownerID, key)
 		if errors.Is(err, core.ErrConflict) {
+			if manual != "" {
+				return nil, conflict("organization slug is already in use")
+			}
 			continue
 		}
 		if err != nil {
@@ -158,7 +164,7 @@ func (s *server) createOrgFor(ctx context.Context, st store.Store, name, ownerID
 		}
 		return o, nil
 	}
-	return nil, conflict("could not allocate an org slug; try another name")
+	return nil, conflict("could not allocate an org slug; try again")
 }
 
 func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *core.User) error {
@@ -283,7 +289,10 @@ func (s *server) createOrg(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailable("secrets"))
 		return
 	}
-	var req nameReq
+	var req struct {
+		Name string `json:"name"`
+		Slug string `json:"slug"`
+	}
 	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -293,7 +302,7 @@ func (s *server) createOrg(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	o, err := s.createOrgFor(r.Context(), s.d.Store, name, s.user(r).ID)
+	o, err := s.createOrgFor(r.Context(), s.d.Store, name, s.user(r).ID, req.Slug)
 	if err != nil {
 		s.writeError(w, r, err)
 		return

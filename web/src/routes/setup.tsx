@@ -37,7 +37,7 @@ function SetupPage() {
     },
   })
   const form = useForm({
-    defaultValues: { name: '', email: '', password: '', org_name: '' },
+    defaultValues: { name: '', email: '', password: '', org_name: '', org_slug: '' },
     onSubmit: ({ value }) => setup.mutate(value),
   })
 
@@ -112,6 +112,13 @@ function SetupPage() {
                 onChange={(e) => f.handleChange(e.target.value)}
                 aria-invalid={!!fieldError(f)}
               />
+            </Field>
+          )}
+        </form.Field>
+        <form.Field name="org_slug">
+          {(f) => (
+            <Field label={t.nav.newOrgSlug} htmlFor="org-slug" hint={t.nav.newOrgSlugHint}>
+              <Input id="org-slug" minLength={5} maxLength={8} pattern="[a-z0-9]{5,8}" autoCapitalize="none" spellCheck={false} value={f.state.value} onBlur={f.handleBlur} onChange={(e) => f.handleChange(e.target.value.toLowerCase())} />
             </Field>
           )}
         </form.Field>

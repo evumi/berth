@@ -117,6 +117,14 @@ create/renew/revoke/accept and password-reset issue/completion are audited witho
 
 ## Org
 
+`POST /orgs` accepts `{name, slug?}`. Setup and registration accept the equivalent optional
+`org_slug` field. Blank generates six random lowercase base32 characters. Manual values
+are trimmed and lowercased, then must contain 5–8 ASCII letters/digits and be globally
+unique. Reserved names such as `admin`, `super`, `system` and `support` return 422;
+an occupied manual slug returns 409. Slugs cannot be patched after creation.
+New service IDs use `svc_<org-slug>_<6 random base32 characters>`. Existing IDs and
+organizations with legacy slug spellings remain supported without renaming resources.
+
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/orgs/{org}` | org |

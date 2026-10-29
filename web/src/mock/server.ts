@@ -121,7 +121,14 @@ on('GET', '/me', () =>
   }),
 )
 on('POST', '/orgs', (_m, b) => {
-  const org = { ...F.orgs[1]!, id: rid('org'), name: b.name, slug: b.name.toLowerCase(), created_at: new Date().toISOString() }
+  const reserved = new Set(['admin', 'admins', 'super', 'system', 'support', 'public', 'private', 'default', 'owner', 'owners', 'staff', 'billing', 'status', 'static', 'assets', 'berth', 'login', 'logout', 'signup', 'account', 'accounts', 'settings', 'security', 'internal', 'official'])
+  let slug = (b.slug ?? '').trim().toLowerCase()
+  if (slug && (!/^[a-z0-9]{5,8}$/.test(slug) || reserved.has(slug))) return err(422, 'invalid', 'Invalid or reserved organization slug')
+  if (slug && F.orgs.some(o => o.slug === slug)) return err(409, 'conflict', 'Organization slug is already in use')
+  if (!slug) {
+    do { slug = Array.from(crypto.getRandomValues(new Uint8Array(6)), n => 'abcdefghijklmnopqrstuvwxyz234567'[n % 32]).join('') } while (reserved.has(slug) || F.orgs.some(o => o.slug === slug))
+  }
+  const org = { ...F.orgs[1]!, id: rid('org'), name: b.name, slug, created_at: new Date().toISOString() }
   F.orgs.push(org)
   F.memberships.push({ org_id: org.id, user_id: ME, role: 'owner', created_at: org.created_at })
   return json(201, org)
@@ -139,6 +146,7 @@ on('GET', '/orgs/:org/quota', (m) => {
 on('PATCH', '/orgs/:org', (m, b) => {
   const o = F.orgs.find((x) => x.id === m[1])
   if (!o) return err(404, 'not_found', 'org not found')
+  if ('slug' in b) return err(422, 'invalid', 'Organization slug cannot be changed after creation')
   Object.assign(o, b)
   return json(200, o)
 })

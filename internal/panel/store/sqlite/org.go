@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -448,9 +449,7 @@ func jsonCol(v any) string {
 }
 
 func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
-	if v.ID == "" {
-		v.ID = ids.New(ids.Service)
-	}
+	generated := v.ID == ""
 	if v.CreatedAt.IsZero() {
 		v.CreatedAt = now()
 	}
@@ -461,6 +460,10 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 		v.CreatedDatabaseKind = v.Source.DatabaseKind
 	}
 	return s.tx(ctx, func(t *orgStore) error {
+		org, err := t.Get(ctx)
+		if err != nil {
+			return err
+		}
 		if p, err := t.Project(ctx, v.ProjectID); err != nil {
 			return err
 		} else if p.Deleting {
@@ -475,11 +478,20 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 				return core.ErrInvalid
 			}
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
-			jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-			ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Source.GitHubRepoID)
-		return mapErr(err, "service")
+		for attempt := 0; attempt < 8; attempt++ {
+			if generated {
+				v.ID = ids.NewService(org.Slug)
+			}
+			_, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
+				jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
+				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Source.GitHubRepoID)
+			mapped := mapErr(err, "service")
+			if !generated || !errors.Is(mapped, core.ErrConflict) {
+				return mapped
+			}
+		}
+		return core.ErrConflict
 	})
 }
 

@@ -67,7 +67,7 @@ func TestServiceListSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := w.owner.must(200, "GET", "/orgs/"+w.orgA+"/projects/"+w.project+"/services", nil, nil)
-	if !strings.Contains(string(r.body), `"url":"https://web-frontend-production.acme-inc.berth.test"`) {
+	if !strings.Contains(string(r.body), `"url":"https://web-frontend-production.acmeinc.berth.test"`) {
 		t.Fatalf("generated url missing: %s", r.body)
 	}
 }

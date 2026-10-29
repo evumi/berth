@@ -77,6 +77,13 @@ Variables belong to (project, environment) and optionally a single service.
 ```
 
 - An Org is the isolation boundary. Every tenant row carries `org_id`.
+- New organization slugs are permanent, globally unique namespaces: generated as six
+  lowercase base32 characters, or supplied as 5–8 lowercase ASCII letters/digits.
+  Administrative and platform names (including `admin`, `super`, `system` and `support`)
+  are reserved. Display-name changes never change the slug. New services use
+  `svc_<org-slug>_<6 random base32 characters>`, with database uniqueness enforcement.
+  Existing service IDs remain valid and unchanged. Legacy organizations whose slugs do
+  not meet the new rules retain the old 20-character service-ID suffix format.
 - A Project has exactly one `production` environment, created with the project, and zero or more
   `preview` environments (P1), one per (GitHub base repository id, PR number): a project with
   services from two repositories has a PR #5 of each. Unique index

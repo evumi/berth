@@ -287,6 +287,8 @@ export const zh = {
     switchOrg: '切换团队',
     newOrg: '新建团队',
     newOrgName: '团队名称',
+    newOrgSlug: '组织 slug（可选）',
+    newOrgSlugHint: '留空自动生成 6 位，也可输入 5–8 位小写字母或数字。全局唯一，创建后不可修改；admin、super 等保留名称不可用。',
     menu: '菜单',
     account: '账号',
     groupWorkspace: '工作区',

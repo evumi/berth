@@ -299,6 +299,8 @@ export const en: Messages = {
     switchOrg: 'Switch team',
     newOrg: 'New team',
     newOrgName: 'Team name',
+    newOrgSlug: 'Organization slug (optional)',
+    newOrgSlugHint: 'Leave blank to generate 6 characters, or enter 5–8 lowercase letters or digits. Unique and permanent; reserved names such as admin and super are unavailable.',
     menu: 'Menu',
     account: 'Account',
     groupWorkspace: 'Workspace',

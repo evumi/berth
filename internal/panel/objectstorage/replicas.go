@@ -108,7 +108,11 @@ func (m *Manager) AddReplica(ctx context.Context, org, project, env string, in R
 		if err != nil {
 			return nil, err
 		}
-		s := m.serviceSpec(project, "S3 replica")
+		organization, err := os.Get(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s := m.serviceSpec(project, "S3 replica", organization.Slug)
 		s.Public = false
 		r.ServiceID = s.ID
 		r.Status = "provisioning"

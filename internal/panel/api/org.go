@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -39,11 +40,12 @@ func (s *server) getOrg(w http.ResponseWriter, r *http.Request) {
 }
 
 type patchOrgReq struct {
-	Name        *string `json:"name"`
-	MaxServices *int    `json:"max_services"`
-	MaxMemoryMB *int    `json:"max_memory_mb"`
-	MaxCPUMilli *int    `json:"max_cpu_milli"`
-	MaxPreviews *int    `json:"max_previews"`
+	Slug        json.RawMessage `json:"slug"` // explicitly reject immutable namespace writes
+	Name        *string         `json:"name"`
+	MaxServices *int            `json:"max_services"`
+	MaxMemoryMB *int            `json:"max_memory_mb"`
+	MaxCPUMilli *int            `json:"max_cpu_milli"`
+	MaxPreviews *int            `json:"max_previews"`
 	// TerminalForMembers lets members open terminals (owner).
 	TerminalForMembers *bool `json:"terminal_for_members"`
 }
@@ -61,6 +63,10 @@ func (s *server) patchOrg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var u store.OrgUpdate
+	if req.Slug != nil {
+		s.writeError(w, r, invalid("slug", "organization slug cannot be changed after creation"))
+		return
+	}
 	if req.Name != nil {
 		name, err := validName("name", *req.Name, 100)
 		if err != nil {

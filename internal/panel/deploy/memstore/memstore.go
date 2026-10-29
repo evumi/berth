@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -865,6 +866,13 @@ func (o *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 
 func (o *orgStore) CreateService(ctx context.Context, sv *core.Service) error {
 	defer o.lock()()
+	if sv.ID == "" {
+		slug := ""
+		if org := o.s.orgs[o.org]; org != nil {
+			slug = org.Slug
+		}
+		sv.ID = ids.NewService(slug)
+	}
 	if p, ok := o.s.projects[sv.ProjectID]; ok && p.Deleting {
 		return fmt.Errorf("project %s is being deleted: %w", sv.ProjectID, core.ErrNotFound)
 	}
