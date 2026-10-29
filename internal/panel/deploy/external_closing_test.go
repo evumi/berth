@@ -22,7 +22,7 @@ func TestDisableThenFailedRedeployKeepsPortReserved(t *testing.T) {
 	e.setExternal(&store.ExternalAccess{ServiceID: "svc_pg", Enabled: true, Port: 25432, RequestedPort: 25432})
 	d := e.queue("svc_pg", nil)
 	e.wait(d.ID, core.DeployLive)
-	old := e.agents.cmds("run")[0]
+	old := externalRun(e) // the database proxy publishes the port
 	if len(old.msg.GetRun().GetExternalPorts()) != 1 {
 		t.Fatal("setup: no external port")
 	}

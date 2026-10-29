@@ -1,0 +1,236 @@
+package deploy
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
+)
+
+func redisCluster(e *tenv, id string, replicas int) *core.Service {
+	return e.service(id, func(s *core.Service) {
+		s.Port, s.Public, s.Stateful = 6379, false, true
+		s.Replicas, s.Strategy = replicas, core.StrategyRolling
+		s.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: "redis", Image: "redis:8-alpine"}
+		s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
+		s.Command = databases.MemberCommand("redis")
+	})
+}
+
+// fakeClock makes the deploy's waits advance a clock instead of sleeping.
+func fakeClock() envOpt {
+	var mu sync.Mutex
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	return func(c *Config) {
+		c.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+		c.Sleep = func(ctx context.Context, d time.Duration) error {
+			mu.Lock()
+			clock = clock.Add(d)
+			mu.Unlock()
+			return ctx.Err()
+		}
+	}
+}
+
+// handoverHook models FAILOVER: the target's container becomes the primary and the sender's
+// stops being one.
+func handoverHook(e *tenv, svcID string) func(string, *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+	return func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		q := m.GetDatabaseControl()
+		if q == nil || q.GetOp() != "handover" {
+			return nil, nil, false
+		}
+		live := e.live(svcID)
+		slug := strings.TrimPrefix(svcID, "svc_")
+		for _, mem := range e.members(svcID) {
+			if databases.MemberAlias(slug, mem.Ordinal) != q.GetTarget() {
+				continue
+			}
+			e.agents.mu.Lock()
+			delete(e.agents.primaries, q.GetContainerId())
+			for _, i := range live[mem.Ordinal] {
+				e.agents.primaries[i.ContainerID] = true
+			}
+			e.agents.mu.Unlock()
+		}
+		return nil, nil, false
+	}
+}
+
+func TestRedisClusterBootstrap(t *testing.T) {
+	e := newTestEnv(t, 3)
+	redisCluster(e, "svc_x", 3)
+	d := e.queue("svc_x", nil)
+	e.wait(d.ID, core.DeployLive)
+
+	ms := e.members("svc_x")
+	if len(ms) != 3 || e.primaryOf("svc_x") != 0 {
+		t.Fatalf("members %+v", ms)
+	}
+	nodes := map[string]bool{}
+	for _, m := range ms {
+		nodes[m.NodeID] = true
+	}
+	if len(nodes) != 3 {
+		t.Fatalf("members share nodes: %+v", ms)
+	}
+	if live := e.live("svc_x"); len(live[databases.ProxyMember]) != 3 {
+		t.Fatalf("proxies %+v", live[databases.ProxyMember])
+	}
+	for _, s := range e.agents.cmds("run") {
+		r := s.msg.GetRun()
+		env := r.GetEnv()
+		if r.GetImage() == databases.HAProxyImage {
+			if !slices.Equal(r.GetNetworkAliases(), []string{"x"}) {
+				t.Errorf("proxy aliases %v", r.GetNetworkAliases())
+			}
+			continue
+		}
+		m := env[databases.EnvMember]
+		if !slices.Equal(r.GetNetworkAliases(), []string{"x--m" + m}) {
+			t.Errorf("member %s aliases %v", m, r.GetNetworkAliases())
+		}
+		if m != "0" && (env[databases.EnvRole] != "replica" || env[databases.EnvPrimaryHost] != "x--m0") {
+			t.Errorf("member %s env %v", m, env)
+		}
+	}
+	if c := e.controls(); len(c) != 0 {
+		t.Fatalf("a new cluster needs no failover: %v", c)
+	}
+}
+
+func TestRedisClusterRollingHandover(t *testing.T) {
+	e := newTestEnv(t, 3)
+	redisCluster(e, "svc_x", 3)
+	d1 := e.queue("svc_x", nil)
+	e.wait(d1.ID, core.DeployLive)
+	e.agents.reset()
+	e.agents.setHook(handoverHook(e, "svc_x"))
+
+	d2 := e.queue("svc_x", nil)
+	e.wait(d2.ID, core.DeployLive)
+	if p := e.primaryOf("svc_x"); p != 1 {
+		t.Fatalf("primary %d, want the first replica of the new version", p)
+	}
+	want := []string{"handover>x--m1", "follow>x--m1"}
+	if got := e.controls(); !slices.Equal(got, want) {
+		t.Fatalf("controls\n got %v\nwant %v", got, want)
+	}
+	var order []string
+	for _, s := range e.agents.cmds("run") {
+		if r := s.msg.GetRun(); r.GetImage() != databases.HAProxyImage {
+			order = append(order, r.GetEnv()[databases.EnvMember]+":"+r.GetEnv()[databases.EnvRole]+":"+r.GetEnv()[databases.EnvPrimaryHost])
+		}
+	}
+	if !slices.Equal(order, []string{"1:replica:x--m0", "2:replica:x--m0", "0:replica:x--m1"}) {
+		t.Fatalf("member starts %v", order)
+	}
+	live := e.live("svc_x")
+	for m := range 3 {
+		if len(live[m]) != 1 || live[m][0].DeploymentID != d2.ID {
+			t.Fatalf("member %d instances %+v", m, live[m])
+		}
+	}
+	for _, p := range live[databases.ProxyMember] {
+		if p.DeploymentID != d1.ID {
+			t.Fatalf("proxy %+v", p)
+		}
+	}
+	if len(live[databases.ProxyMember]) != 3 || len(live) != 4 {
+		t.Fatalf("live %+v", live)
+	}
+	if got := e.dep(d1.ID).Status; got != core.DeploySuperseded {
+		t.Fatalf("previous deployment %s", got)
+	}
+}
+
+// FAILOVER that never takes effect: the old primary keeps serving and stays the primary.
+func TestRedisClusterHandoverTimeout(t *testing.T) {
+	e := newTestEnv(t, 2, fakeClock())
+	redisCluster(e, "svc_x", 2)
+	d1 := e.queue("svc_x", nil)
+	e.wait(d1.ID, core.DeployLive)
+	e.agents.reset()
+
+	d2 := e.queue("svc_x", nil)
+	got := e.wait(d2.ID, core.DeployFailed)
+	if !strings.Contains(got.Error, "did not become the primary within") {
+		t.Fatalf("error %q", got.Error)
+	}
+	if p := e.primaryOf("svc_x"); p != 0 {
+		t.Fatalf("primary %d", p)
+	}
+	if want := []string{"handover>x--m1"}; !slices.Equal(e.controls(), want) {
+		t.Fatalf("controls %v", e.controls())
+	}
+	if live := e.live("svc_x"); len(live[0]) != 1 || len(live[1]) != 1 || len(live[databases.ProxyMember]) != 2 {
+		t.Fatalf("live %+v", live)
+	}
+}
+
+// One member has no replica to hand over to: it restarts in place, with no failover.
+func TestRedisClusterSingleMemberRestart(t *testing.T) {
+	e := newTestEnv(t, 1)
+	redisCluster(e, "svc_x", 1)
+	d1 := e.queue("svc_x", nil)
+	e.wait(d1.ID, core.DeployLive)
+	old := e.live("svc_x")[0][0].ContainerID
+	e.agents.reset()
+
+	d2 := e.queue("svc_x", nil)
+	e.wait(d2.ID, core.DeployLive)
+	if c := e.controls(); len(c) != 0 {
+		t.Fatalf("controls %v", c)
+	}
+	if !slices.ContainsFunc(e.agents.cmds("stop"), func(s sent) bool { return s.msg.GetStop().GetContainerId() == old }) {
+		t.Fatal("the member was not stopped")
+	}
+	var members int
+	for _, s := range e.agents.cmds("run") {
+		r := s.msg.GetRun()
+		if r.GetImage() != databases.HAProxyImage && r.GetEnv()[databases.EnvMember] == "0" && r.GetEnv()[databases.EnvRole] == "primary" {
+			members++
+		}
+	}
+	if members != 1 {
+		t.Fatalf("member 0 started %d times", members)
+	}
+	if live := e.live("svc_x"); len(live[0]) != 1 || live[0][0].DeploymentID != d2.ID {
+		t.Fatalf("live %+v", live)
+	}
+}
+
+func TestRedisClusterScaleDown(t *testing.T) {
+	e := newTestEnv(t, 3)
+	redisCluster(e, "svc_x", 3)
+	d1 := e.queue("svc_x", nil)
+	e.wait(d1.ID, core.DeployLive)
+	if err := e.st.Org(e.org).UpdateService(context.Background(), func() *core.Service {
+		s, _ := e.st.Org(e.org).Service(context.Background(), "svc_x")
+		s.Replicas = 1
+		return s
+	}()); err != nil {
+		t.Fatal(err)
+	}
+	e.agents.reset()
+
+	d2 := e.queue("svc_x", nil)
+	e.wait(d2.ID, core.DeployLive)
+	ms := e.members("svc_x")
+	if len(ms) != 1 || ms[0].Ordinal != 0 || ms[0].Role != core.DBPrimary {
+		t.Fatalf("members %+v", ms)
+	}
+	if c := e.controls(); len(c) != 0 {
+		t.Fatalf("controls %v", c)
+	}
+	live := e.live("svc_x")
+	if len(live[0]) != 1 || len(live[1]) != 0 || len(live[2]) != 0 || len(live[databases.ProxyMember]) != 3 {
+		t.Fatalf("live %+v", live)
+	}
+}

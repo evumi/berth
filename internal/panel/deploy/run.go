@@ -305,6 +305,9 @@ func (r *run) execute(ctx context.Context) error {
 	}
 	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.Old = snap })
 
+	if databases.IsCluster(svc) {
+		return r.clusterDeploy(ctx)
+	}
 	switch svc.Strategy {
 	case core.StrategyRecreate:
 		return r.recreate(ctx)
@@ -1035,12 +1038,39 @@ func publicURL(ds []core.Domain) string {
 	return url
 }
 
+// instanceSpec is what an instance's container runs: the service itself (appSpec), or a member
+// or proxy of a clustered database (cluster.go).
+type instanceSpec struct {
+	image     string
+	command   []string
+	aliases   []string
+	member    int
+	volumes   []*agentpb.VolumeMount
+	auth      *agentpb.RegistryAuth
+	resources core.Resources
+	external  bool // publishes the database's external ports
+	pin       bool // records the node as the holder of the service's volumes
+}
+
+func (r *run) appSpec() instanceSpec {
+	var vols []*agentpb.VolumeMount
+	for _, v := range r.svc.Volumes {
+		vols = append(vols, &agentpb.VolumeMount{Name: r.volumeName(v.Name), MountPath: v.MountPath})
+	}
+	return instanceSpec{image: r.image, command: r.svc.Command, aliases: []string{r.svc.Slug}, volumes: vols,
+		auth: r.registryAuth(), resources: r.svc.Resources, external: true, pin: true}
+}
+
 func (r *run) startOne(ctx context.Context, node core.Node, env map[string]string) (*core.Instance, error) {
+	return r.startInstance(ctx, node, env, r.appSpec())
+}
+
+func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]string, spec instanceSpec) (*core.Instance, error) {
 	inst := &core.Instance{
 		ID: newID("ins_"), OrgID: r.dep.OrgID, DeploymentID: r.dep.ID, ServiceID: r.svc.ID,
-		EnvironmentID: r.env.ID, NodeID: node.ID, State: core.InstanceStarting, CreatedAt: r.now(),
+		EnvironmentID: r.env.ID, NodeID: node.ID, State: core.InstanceStarting, Member: spec.member, CreatedAt: r.now(),
 	}
-	resources := r.svc.Resources
+	resources := spec.resources
 	inst.Resources = &resources
 	r.o.markInflight(inst.ID)
 	if err := r.persistStarting(ctx, inst); err != nil {
@@ -1056,11 +1086,11 @@ func (r *run) startOne(ctx context.Context, node core.Node, env map[string]strin
 	r.mu.Unlock()
 	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.New = ids })
 
-	var vols []*agentpb.VolumeMount
-	for _, v := range r.svc.Volumes {
-		vols = append(vols, &agentpb.VolumeMount{Name: r.volumeName(v.Name), MountPath: v.MountPath})
+	var extPorts []*agentpb.ExternalPort
+	var err error
+	if spec.external {
+		extPorts, err = r.externalPorts(ctx, node)
 	}
-	extPorts, err := r.externalPorts(ctx, node)
 	if err == nil {
 		err = r.holdExternal(ctx, inst, node, extPorts)
 	}
@@ -1073,16 +1103,16 @@ func (r *run) startOne(ctx context.Context, node core.Node, env map[string]strin
 	cctx, cancel := context.WithTimeout(ctx, r.o.cfg.RunTimeout)
 	defer cancel()
 	res, err := r.o.call(cctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Run{Run: &agentpb.RunContainer{
-		InstanceId: inst.ID, Image: r.image, Name: "berth-" + strings.ToLower(r.svc.Slug) + "-" + inst.ID,
-		Network: networkName(r.env.ID), NetworkAliases: []string{r.svc.Slug}, Env: env,
+		InstanceId: inst.ID, Image: spec.image, Name: "berth-" + strings.ToLower(r.svc.Slug) + "-" + inst.ID,
+		Network: networkName(r.env.ID), NetworkAliases: spec.aliases, Env: env,
 		Labels: map[string]string{
 			"berth.org": r.dep.OrgID, "berth.project": r.svc.ProjectID, "berth.env": r.env.ID,
 			"berth.service": r.svc.ID, "berth.deployment": r.dep.ID, "berth.instance": inst.ID,
 		},
-		ContainerPort: int32(r.svc.Port), CpuMilli: int32(r.svc.Resources.CPUMilli), MemoryMb: int32(r.svc.Resources.MemoryMB),
-		CpuRequestMilli: int32(r.svc.Resources.CPURequest()),
-		UseRunsc:        node.Runsc, Command: r.svc.Command, Volumes: vols, Redact: r.red.Values(),
-		RegistryAuth: r.registryAuth(), ExternalPorts: extPorts,
+		ContainerPort: int32(r.svc.Port), CpuMilli: int32(spec.resources.CPUMilli), MemoryMb: int32(spec.resources.MemoryMB),
+		CpuRequestMilli: int32(spec.resources.CPURequest()),
+		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
+		RegistryAuth: spec.auth, ExternalPorts: extPorts,
 	}}})
 	if err != nil {
 		// The agent may still be creating the container (the panel stopped waiting: a cancel,
@@ -1103,7 +1133,9 @@ func (r *run) startOne(ctx context.Context, node core.Node, env map[string]strin
 	if err := r.os.UpdateInstanceAddr(ctx, inst.ID, run.GetContainerId(), run.GetBackendAddr()); err != nil {
 		return inst, fmt.Errorf("could not record the instance: %w", err)
 	}
-	r.pinVolumes(ctx, node.ID)
+	if spec.pin {
+		r.pinVolumes(ctx, node.ID)
+	}
 	if r.svc.Port > 0 && run.GetBackendAddr() == "" {
 		return inst, fmt.Errorf("instance %s started but the agent reported no address for port %d", inst.ID, r.svc.Port)
 	}
@@ -1115,7 +1147,16 @@ func (r *run) startOne(ctx context.Context, node core.Node, env map[string]strin
 }
 
 func (r *run) health(ctx context.Context, inst *core.Instance) error {
+	return r.healthWithin(ctx, inst, 0)
+}
+
+// healthWithin is health with startTimeout instead of the service's start timeout (0: the
+// service's), for a database member that copies its data before it listens.
+func (r *run) healthWithin(ctx context.Context, inst *core.Instance, startTimeout time.Duration) error {
 	h := r.svc.Health
+	if startTimeout > 0 {
+		h.StartTimeoutSecs = int(startTimeout / time.Second)
+	}
 	r.mu.Lock()
 	addr, cid := inst.BackendAddr, inst.ContainerID // noteAddr may update the copy
 	r.mu.Unlock()

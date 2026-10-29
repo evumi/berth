@@ -497,7 +497,34 @@ type Instance struct {
 	State         InstanceState `json:"state"`
 	Weight        int           `json:"weight"`              // routing weight, 0 = not routed
 	Resources     *Resources    `json:"resources,omitempty"` // immutable allocation at creation; nil for legacy instances
-	CreatedAt     time.Time     `json:"created_at"`
+	// Member is the database cluster member the instance runs (its volume and node); 0 for
+	// every other service.
+	Member    int       `json:"member,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// DBRole is a database cluster member's replication role.
+type DBRole string
+
+const (
+	DBPrimary DBRole = "primary"
+	DBReplica DBRole = "replica"
+	// DBSyncing is a new member copying the primary's data; it serves nothing yet.
+	DBSyncing DBRole = "syncing"
+)
+
+// DBMember is one stable slot of a clustered database in an environment: its own volume on one
+// node, kept across deployments (containers come and go, the member and its data stay). Exactly
+// one member of a cluster is the primary.
+type DBMember struct {
+	PromotionPending bool      `json:"promotion_pending,omitempty"`
+	OrgID            string    `json:"org_id"`
+	ServiceID        string    `json:"service_id"`
+	EnvironmentID    string    `json:"environment_id"`
+	Ordinal          int       `json:"ordinal"`
+	NodeID           string    `json:"node_id"`
+	Role             DBRole    `json:"role"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 type Variable struct {

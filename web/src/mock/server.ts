@@ -1,3 +1,4 @@
+import { isClusteredDatabase } from '@/lib/database-cluster'
 import { installNodeCleanupMock } from './node-cleanup'
 import { installAccountsMock } from './accounts'
 import { installWorkerMock } from './worker'
@@ -585,7 +586,8 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
     if (!s.volumes?.some((v) => v.mount_path === d.mount_path)) s.volumes = [...(s.volumes ?? []), { name: 'duckdb', mount_path: d.mount_path }]
     Object.assign(s, { stateful: true, replicas: 1, strategy: 'recreate', volume_overlap: false })
   }
-  if (s.stateful) s.strategy = 'recreate'
+  if (isClusteredDatabase(s)) s.strategy = 'rolling'
+  else if (s.stateful) s.strategy = 'recreate'
   return json(200, s)
 })
 on('DELETE', '/orgs/:org/services/:s', (m) => {
@@ -602,6 +604,10 @@ on('GET', '/orgs/:org/services/:s/check', (m) => {
   if (s.public && !s.port) hints.push({ level: 'warn', code: 'public_without_port', message: 'public without port' })
   // Like the API: databases speak their own protocol, so no HTTP health path hint for them.
   if (s.port && !s.health.path && s.source.type !== 'database') hints.push({ level: 'warn', code: 'no_health_path', message: 'no HTTP health check path' })
+  if (isClusteredDatabase(s)) {
+    if (s.replicas === 1) hints.push({ level: 'info', code: 'database_single_member', message: 'Add a replica for rolling updates.' })
+    return list(hints)
+  }
   if (s.stateful) hints.push({ level: 'warn', code: 'stateful_recreate', message: 'stateful: recreate' })
   else if (s.strategy === 'recreate') hints.push({ level: 'warn', code: 'recreate_downtime', message: 'recreate downtime' })
   if (s.replicas === 1 && s.strategy === 'recreate' && !s.stateful)
@@ -1611,6 +1617,23 @@ on('GET', '/orgs/:org/deployments/:d/build-log', (m) => {
   return new Response(log ?? '', { status: 200, headers: { 'Content-Type': 'text/plain' } })
 })
 
+on('GET', '/orgs/:org/services/:s/members', (m, _b, url) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (!isClusteredDatabase(s)) return err(422, 'invalid', 'not a clustered database')
+  const env = url.searchParams.get('environment') || F.environments.find((e) => e.project_id === s.project_id && e.kind === 'production')?.id
+  const instances = F.instances.filter((i) => i.service_id === s.id && i.environment_id === env && i.state === 'healthy')
+  return json(200, {
+    items: instances.map((i, ordinal) => {
+      const node = F.nodes.find((n) => n.id === i.node_id)
+      const role = ordinal === 0 ? 'primary' : 'replica'
+      return { ordinal, role, node_id: i.node_id, node_name: node?.name ?? '', node_online: node?.status === 'online', instance_id: i.id,
+        live: node?.status === 'online' ? { role, ready: true, lag: 0 } : null }
+    }),
+    lag_unit: s.source.database_kind === 'postgres' ? 'bytes' : s.source.database_kind === 'redis' ? '' : 'seconds',
+  })
+})
+
 // ---------- instances (terminal picker) ----------
 on('GET', '/orgs/:org/services/:s/instances', (m, _b, url) => {
   const s = F.services.find((x) => x.id === m[2])
@@ -1633,6 +1656,7 @@ on('GET', '/orgs/:org/services/:s/instances', (m, _b, url) => {
           node_online: n?.status === 'online',
           state: i.state,
           created_at: i.created_at,
+          ...(isClusteredDatabase(s) ? { member: 0, role: 'primary' } : {}),
         }
       }),
   )

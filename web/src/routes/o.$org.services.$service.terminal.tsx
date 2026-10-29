@@ -164,6 +164,7 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
           {instances.map((i) => (
             <option key={i.id} value={i.id}>
               {shortId(i.id)} · {i.node_name || shortId(i.node_id)}
+              {i.role ? ` · ${t.cluster[i.role]}${i.member !== undefined ? ` #${i.member}` : ''}` : ''}
               {i.node_online ? '' : ` (${t.terminal.nodeOffline})`}
             </option>
           ))}

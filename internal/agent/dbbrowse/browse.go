@@ -49,25 +49,9 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 	if q.GetOffset() < 0 || q.GetOffset() > 10000 || len(q.GetCollection()) > 200 || len(q.GetSchema()) > 100 || strings.ContainsAny(q.GetCollection()+q.GetSchema(), "\x00\r\n") {
 		return nil, errors.New("invalid browsing parameters")
 	}
-	ins, err := r.Docker.ContainerInspect(ctx, q.GetContainerId(), client.ContainerInspectOptions{})
+	c, env, err := Scoped(ctx, r.Docker, q.GetContainerId(), Scope{Instance: q.GetInstanceId(), Org: q.GetOrgId(), Service: q.GetServiceId(), Env: q.GetEnvironmentId()})
 	if err != nil {
-		return nil, errors.New("database container unavailable")
-	}
-	c := ins.Container
-	if c.Config == nil || c.State == nil || !c.State.Running {
-		return nil, errors.New("database is not running")
-	}
-	for key, want := range map[string]string{"berth.instance": q.GetInstanceId(), "berth.org": q.GetOrgId(), "berth.service": q.GetServiceId(), "berth.env": q.GetEnvironmentId()} {
-		if want == "" || c.Config.Labels[key] != want {
-			return nil, errors.New("database container scope mismatch")
-		}
-	}
-	env := map[string]string{}
-	for _, v := range c.Config.Env {
-		k, x, ok := strings.Cut(v, "=")
-		if ok {
-			env[k] = x
-		}
+		return nil, err
 	}
 	var out *Result
 	switch q.GetKind() {
@@ -113,6 +97,35 @@ func (r *Runner) Browse(ctx context.Context, q *agentpb.DatabaseBrowse) (*agentp
 	}
 	return &agentpb.DatabaseBrowseResult{Json: raw}, nil
 }
+
+// Scope is the instance a panel command names; the container must carry all of it as labels.
+type Scope struct{ Instance, Org, Service, Env string }
+
+// Scoped inspects the running container id, checks it belongs to scope and returns it with
+// its environment.
+func Scoped(ctx context.Context, docker *client.Client, id string, scope Scope) (container.InspectResponse, map[string]string, error) {
+	ins, err := docker.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		return container.InspectResponse{}, nil, errors.New("database container unavailable")
+	}
+	c := ins.Container
+	if c.Config == nil || c.State == nil || !c.State.Running {
+		return c, nil, errors.New("database is not running")
+	}
+	for key, want := range map[string]string{"berth.instance": scope.Instance, "berth.org": scope.Org, "berth.service": scope.Service, "berth.env": scope.Env} {
+		if want == "" || c.Config.Labels[key] != want {
+			return c, nil, errors.New("database container scope mismatch")
+		}
+	}
+	env := map[string]string{}
+	for _, v := range c.Config.Env {
+		if k, x, ok := strings.Cut(v, "="); ok {
+			env[k] = x
+		}
+	}
+	return c, env, nil
+}
+
 func quoted(s, quote string) string { return quote + strings.ReplaceAll(s, quote, quote+quote) + quote }
 func plan(q *agentpb.DatabaseBrowse, env map[string]string) ([]string, []string, error) {
 	off := strconv.Itoa(int(q.GetOffset()))

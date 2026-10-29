@@ -95,3 +95,73 @@ func (s *orgStore) SetVolumeNode(ctx context.Context, serviceID, environmentID, 
 	}
 	return nil
 }
+
+// ---- database cluster members ----
+
+func (s *orgStore) DBMembers(ctx context.Context, serviceID, environmentID string) ([]core.DBMember, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT ordinal, node_id, role, created_at, promotion_pending FROM db_members
+		WHERE org_id = ? AND service_id = ? AND environment_id = ? ORDER BY ordinal`, s.org, serviceID, environmentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.DBMember
+	for rows.Next() {
+		m := core.DBMember{OrgID: s.org, ServiceID: serviceID, EnvironmentID: environmentID}
+		var role string
+		var created int64
+		if err := rows.Scan(&m.Ordinal, &m.NodeID, &role, &created, &m.PromotionPending); err != nil {
+			return nil, err
+		}
+		m.Role, m.CreatedAt = core.DBRole(role), fromTS(created)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// PutDBMember upserts the member. The service and environment are checked to be the org's
+// (rule 2): an id of another org is core.ErrNotFound.
+func (s *orgStore) PutDBMember(ctx context.Context, m *core.DBMember) error {
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = now()
+	}
+	m.OrgID = s.org
+	res, err := s.d.q.ExecContext(ctx, `INSERT INTO db_members (org_id, service_id, environment_id, ordinal, node_id, role, created_at, promotion_pending)
+		SELECT ?, s.id, e.id, ?, ?, ?, ?, ? FROM services s JOIN environments e ON e.org_id = s.org_id
+		WHERE s.org_id = ? AND s.id = ? AND e.id = ?
+		ON CONFLICT (service_id, environment_id, ordinal) DO UPDATE SET node_id = excluded.node_id, role = excluded.role, promotion_pending = excluded.promotion_pending`,
+		s.org, m.Ordinal, m.NodeID, m.Role, ts(m.CreatedAt), m.PromotionPending, s.org, m.ServiceID, m.EnvironmentID)
+	if err != nil {
+		return mapErr(err, "database member")
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("service %s in environment %s: %w", m.ServiceID, m.EnvironmentID, core.ErrNotFound)
+	}
+	return nil
+}
+
+func (s *orgStore) SetDBPrimary(ctx context.Context, serviceID, environmentID string, ordinal int) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		var one int
+		err := t.d.q.QueryRowContext(ctx, `SELECT 1 FROM db_members WHERE org_id = ? AND service_id = ? AND environment_id = ? AND ordinal = ?`,
+			t.org, serviceID, environmentID, ordinal).Scan(&one)
+		if err != nil {
+			return mapErr(err, "database member")
+		}
+		// Demote first: the partial unique index allows one primary at any moment.
+		if _, err := t.d.q.ExecContext(ctx, `UPDATE db_members SET role = 'replica'
+			WHERE org_id = ? AND service_id = ? AND environment_id = ? AND role = 'primary' AND ordinal <> ?`,
+			t.org, serviceID, environmentID, ordinal); err != nil {
+			return err
+		}
+		_, err = t.d.q.ExecContext(ctx, `UPDATE db_members SET role = 'primary', promotion_pending = 0 WHERE org_id = ? AND service_id = ? AND environment_id = ? AND ordinal = ?`,
+			t.org, serviceID, environmentID, ordinal)
+		return err
+	})
+}
+
+func (s *orgStore) DeleteDBMember(ctx context.Context, serviceID, environmentID string, ordinal int) error {
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM db_members WHERE org_id = ? AND service_id = ? AND environment_id = ? AND ordinal = ?`,
+		s.org, serviceID, environmentID, ordinal)
+	return err
+}

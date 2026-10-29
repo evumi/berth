@@ -55,7 +55,7 @@ func TestDatabaseService(t *testing.T) {
 	var db databaseView
 	c.must(201, "POST", base, map[string]any{"name": "main-db", "public": true, "port": 80, "replicas": 3,
 		"source": map[string]any{"type": "database", "database_kind": "postgres", "image": "evil/image:1"}, "link_to": []string{w.svc}}, &db)
-	if db.Public || db.Port != 5432 || !db.Stateful || db.Replicas != 1 || db.Source.Image != "postgres:17.11-alpine" ||
+	if db.Public || db.Port != 5432 || !db.Stateful || db.Replicas != 3 || db.Strategy != core.StrategyRolling || db.Source.Image != "postgres:17.11-alpine" ||
 		db.URLKey != "POSTGRES_URL" || len(db.LinkTo) != 1 || db.LinkTo[0] != w.svc || db.BackupHour != 3 || db.Resources.MemoryMB != 512 {
 		t.Fatalf("database %+v", db)
 	}

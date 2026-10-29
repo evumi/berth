@@ -10,6 +10,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 )
 
 // Input is the live route table as the computation sees it.
@@ -30,6 +31,21 @@ func routable(i core.Instance) bool {
 	return i.State == core.InstanceHealthy && i.Weight > 0 && i.BackendAddr != ""
 }
 
+// aliases are the names an instance is dialled by in its environment: the service slug, except
+// for a clustered database, whose members are dialled by their member alias and whose proxies
+// carry the slug. While no proxy of it is live (a single-copy database being migrated to
+// members), its members carry the slug too, as MongoDB members always do.
+func aliases(sv *core.Service, i core.Instance, proxied bool) []string {
+	if !databases.IsCluster(sv) || i.Member == databases.ProxyMember {
+		return []string{sv.Slug}
+	}
+	a := []string{databases.MemberAlias(sv.Slug, i.Member)}
+	if !proxied {
+		a = append(a, sv.Slug)
+	}
+	return a
+}
+
 // Compute returns, for every node in in.Nodes, the environments that have live instances on it
 // and the services of each such environment that have routed instances on other nodes but
 // none on this one. Grouping is by (org, environment) of the instance, and a service is used
@@ -44,11 +60,18 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		project  string
 		bad      bool
 		present  map[string]bool                      // node -> has any live instance
-		local    map[string]map[string]bool           // node -> service -> routed here
-		backends map[string]map[string]netip.AddrPort // service -> instance -> addr
-		nodeOf   map[string]map[netip.AddrPort]string // service -> addr -> node
+		local    map[string]map[string]bool           // node -> alias -> routed here
+		backends map[string]map[string]netip.AddrPort // alias -> instance -> addr
+		nodeOf   map[string]map[netip.AddrPort]string // alias -> addr -> node
+		port     map[string]int                       // alias -> port
 	}
 	envs := map[envKey]*envData{}
+	proxied := map[string]bool{} // service|env -> a database proxy is live
+	for _, i := range in.Instances {
+		if i.Member == databases.ProxyMember && i.State != core.InstanceStopped && i.State != core.InstanceFailed {
+			proxied[i.ServiceID+"|"+i.EnvironmentID] = true
+		}
+	}
 	for _, i := range in.Instances {
 		sv, ok := in.Services[i.ServiceID]
 		if !ok || sv.OrgID != i.OrgID || i.EnvironmentID == "" || i.NodeID == "" {
@@ -58,7 +81,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		e := envs[k]
 		if e == nil {
 			e = &envData{project: sv.ProjectID, present: map[string]bool{}, local: map[string]map[string]bool{},
-				backends: map[string]map[string]netip.AddrPort{}, nodeOf: map[string]map[netip.AddrPort]string{}}
+				backends: map[string]map[string]netip.AddrPort{}, nodeOf: map[string]map[netip.AddrPort]string{}, port: map[string]int{}}
 			envs[k] = e
 		}
 		if sv.ProjectID != e.project {
@@ -79,13 +102,16 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		if e.local[i.NodeID] == nil {
 			e.local[i.NodeID] = map[string]bool{}
 		}
-		e.local[i.NodeID][sv.ID] = true
-		if e.backends[sv.ID] == nil {
-			e.backends[sv.ID] = map[string]netip.AddrPort{}
-			e.nodeOf[sv.ID] = map[netip.AddrPort]string{}
+		for _, a := range aliases(&sv, i, proxied[i.ServiceID+"|"+i.EnvironmentID]) {
+			e.local[i.NodeID][a] = true
+			if e.backends[a] == nil {
+				e.backends[a] = map[string]netip.AddrPort{}
+				e.nodeOf[a] = map[netip.AddrPort]string{}
+			}
+			e.backends[a][i.ID] = ap
+			e.nodeOf[a][ap] = i.NodeID
+			e.port[a] = sv.Port
 		}
-		e.backends[sv.ID][i.ID] = ap
-		e.nodeOf[sv.ID][ap] = i.NodeID
 	}
 
 	out := map[string][]*agentpb.EnvProxy{}
@@ -108,19 +134,16 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 			if e.bad || !e.present[node] {
 				continue
 			}
-			var svcIDs []string
-			for id := range e.backends {
-				svcIDs = append(svcIDs, id)
+			var names []string
+			for a := range e.backends {
+				names = append(names, a)
 			}
-			sort.Strings(svcIDs)
+			sort.Strings(names) // slugs are unique per project, so every alias is listed once
 			var ps []*agentpb.ProxiedService
-			aliases := map[string]bool{}
-			for _, id := range svcIDs {
-				sv := in.Services[id]
-				if e.local[node][id] || aliases[sv.Slug] {
-					continue // slugs are unique per project; the agent refuses duplicates
+			for _, id := range names {
+				if e.local[node][id] {
+					continue
 				}
-				aliases[sv.Slug] = true
 				seen := map[netip.AddrPort]bool{}
 				var bs []string
 				addrs := make([]netip.AddrPort, 0, len(e.backends[id]))
@@ -142,7 +165,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 				for _, ap := range addrs {
 					bs = append(bs, ap.String())
 				}
-				ps = append(ps, &agentpb.ProxiedService{Alias: sv.Slug, Port: int32(sv.Port), Backends: bs})
+				ps = append(ps, &agentpb.ProxiedService{Alias: id, Port: int32(e.port[id]), Backends: bs})
 			}
 			if len(ps) == 0 {
 				continue

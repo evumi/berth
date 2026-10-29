@@ -33,7 +33,9 @@ type fakeAgents struct {
 	port    int
 	subs    map[string][]chan *agentpb.LogChunk
 	running map[string]bool // container id -> running
-	offline map[string]bool
+	// primaries: containers started as or promoted to a database primary.
+	primaries map[string]bool
+	offline   map[string]bool
 	// hook may answer a command itself (handled=true).
 	hook func(node string, m *agentpb.PanelMessage) (res *agentpb.CommandResult, err error, handled bool)
 	// onRoutes observes the store at each ApplyRoutes.
@@ -43,7 +45,7 @@ type fakeAgents struct {
 }
 
 func newFakeAgents(t *testing.T) *fakeAgents {
-	return &fakeAgents{t: t, port: 32000, subs: map[string][]chan *agentpb.LogChunk{}, running: map[string]bool{}, offline: map[string]bool{}}
+	return &fakeAgents{t: t, port: 32000, subs: map[string][]chan *agentpb.LogChunk{}, running: map[string]bool{}, offline: map[string]bool{}, primaries: map[string]bool{}}
 }
 
 func (f *fakeAgents) setHook(h func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool)) {
@@ -95,6 +97,9 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 	}
 	f.mu.Lock()
 	f.log = append(f.log, sent{node, m})
+	if r := m.GetRun(); r != nil && r.GetEnv()["BERTH_ROLE"] == "primary" {
+		f.primaries["ctr-"+r.GetInstanceId()] = true
+	}
 	off := f.offline[node]
 	hook := f.hook
 	f.mu.Unlock()
@@ -125,6 +130,30 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 		res.Result = &agentpb.CommandResult_Run{Run: &agentpb.RunContainerResult{ContainerId: id, BackendAddr: fmt.Sprintf("127.0.0.1:%d", port), ExternalHostPorts: ext}}
 	case *agentpb.PanelMessage_Health:
 		res.Result = &agentpb.CommandResult_Health{Health: &agentpb.HealthResult{Healthy: true}}
+	case *agentpb.PanelMessage_DatabaseControl:
+		// Replicas stream, promotions take; a member's role follows from the last promote.
+		r := &agentpb.DatabaseControlResult{Role: "replica", Ready: true, Position: "0/3000060"}
+		switch c.DatabaseControl.GetOp() {
+		case "promote", "fence":
+			r.Role = "primary"
+		case "status":
+			f.mu.Lock()
+			if f.primaries[c.DatabaseControl.GetContainerId()] {
+				r.Role = "primary"
+			}
+			f.mu.Unlock()
+		}
+		if c.DatabaseControl.GetOp() == "promote" {
+			f.mu.Lock()
+			if c.DatabaseControl.GetKind() == "mongodb" {
+				for id := range f.primaries {
+					f.primaries[id] = false
+				}
+			}
+			f.primaries[c.DatabaseControl.GetContainerId()] = true
+			f.mu.Unlock()
+		}
+		res.Result = &agentpb.CommandResult_DatabaseControl{DatabaseControl: r}
 	case *agentpb.PanelMessage_Stop:
 		f.mu.Lock()
 		f.running[c.Stop.ContainerId] = false
@@ -219,6 +248,8 @@ func cmdKind(m *agentpb.PanelMessage) string {
 		return "removevolumes"
 	case *agentpb.PanelMessage_RemoveNetwork:
 		return "removenetwork"
+	case *agentpb.PanelMessage_DatabaseControl:
+		return "dbcontrol"
 	}
 	return "other"
 }

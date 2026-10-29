@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -64,18 +65,19 @@ func TestNormalize(t *testing.T) {
 		if err := Normalize(&s); err != nil {
 			t.Fatal(err)
 		}
-		if s.Public || s.Port != k.Port || s.Replicas != 1 || !s.Stateful || s.Strategy != core.StrategyRecreate ||
+		wantReplicas, wantStrategy := 1, core.StrategyRecreate
+		if Clustered(k.Name) {
+			wantReplicas, wantStrategy = 3, core.StrategyRolling
+		}
+		if s.Public || s.Port != k.Port || s.Replicas != wantReplicas || !s.Stateful || s.Strategy != wantStrategy ||
 			s.Health.Path != k.HealthPath || s.Source.Image != k.Image || len(s.Volumes) != 1 || s.Volumes[0].MountPath != k.Mount {
 			t.Errorf("%s: %+v", k.Name, s)
 		}
 		if strings.HasSuffix(k.Image, ":latest") || !strings.Contains(k.Image, ":") {
 			t.Errorf("%s image not pinned", k.Name)
 		}
-		if k.Name == "redis" && (len(s.Command) != 3 || strings.Contains(strings.Join(s.Command, " "), "evil")) {
-			t.Errorf("redis command %v", s.Command)
-		}
-		if k.Name != "redis" && s.Command != nil {
-			t.Errorf("%s: command kept", k.Name)
+		if !reflect.DeepEqual(s.Command, MemberCommand(k.Name)) {
+			t.Errorf("%s: command %v", k.Name, s.Command)
 		}
 	}
 	bad := []core.Source{{Type: core.SourceDatabase, DatabaseKind: "oracle"}, {Type: core.SourceDatabase, DatabaseKind: "postgres", DatabaseVersion: "9.6"}}
@@ -266,6 +268,16 @@ func TestDefaultBackupHourMidnight(t *testing.T) {
 		db := f.newDB(t, "postgres")
 		if sc, err := f.os.BackupScheduleOf(ctx, db.ID); err != nil || sc.Hour != tc.want {
 			t.Fatalf("default %v: schedule %+v %v", tc.def, sc, err)
+		}
+	}
+}
+
+func TestMongoVotingMemberCount(t *testing.T) {
+	for _, n := range []int{1, 2, 3, 4, 5} {
+		s := core.Service{Replicas: n, Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "mongodb"}}
+		err := Normalize(&s)
+		if (err != nil) != (n == 2) {
+			t.Fatalf("members %d: %v", n, err)
 		}
 	}
 }

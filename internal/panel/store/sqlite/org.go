@@ -944,7 +944,7 @@ func (s *orgStore) BuildLog(ctx context.Context, deploymentID string) ([]byte, e
 
 // ---- instances ----
 
-const instanceCols = `id, org_id, deployment_id, service_id, environment_id, node_id, container_id, backend_addr, state, weight, created_at, resources`
+const instanceCols = `id, org_id, deployment_id, service_id, environment_id, node_id, container_id, backend_addr, state, weight, created_at, resources, member`
 
 func queryInstances(ctx context.Context, q querier, query string, args ...any) ([]core.Instance, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
@@ -959,7 +959,7 @@ func queryInstances(ctx context.Context, q querier, query string, args ...any) (
 		var created int64
 		var resources sql.NullString
 		if err := rows.Scan(&i.ID, &i.OrgID, &i.DeploymentID, &i.ServiceID, &i.EnvironmentID, &i.NodeID, &i.ContainerID, &i.BackendAddr,
-			&state, &i.Weight, &created, &resources); err != nil {
+			&state, &i.Weight, &created, &resources, &i.Member); err != nil {
 			return nil, err
 		}
 		if resources.Valid {
@@ -999,8 +999,8 @@ func (s *orgStore) CreateInstance(ctx context.Context, i *core.Instance) error {
 			}
 			resources = string(b)
 		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO instances(`+instanceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			i.ID, t.org, i.DeploymentID, i.ServiceID, i.EnvironmentID, i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, ts(i.CreatedAt), resources)
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO instances(`+instanceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			i.ID, t.org, i.DeploymentID, i.ServiceID, i.EnvironmentID, i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, ts(i.CreatedAt), resources, i.Member)
 		return mapErr(err, "instance")
 	})
 }

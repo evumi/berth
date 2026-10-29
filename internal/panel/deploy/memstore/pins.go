@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 )
@@ -62,5 +63,81 @@ func (o *orgStore) SetVolumeNode(ctx context.Context, serviceID, envID, nodeID s
 		o.s.volumeNodes = map[string]string{}
 	}
 	o.s.volumeNodes[o.org+"|"+serviceID+"|"+envID] = nodeID
+	return nil
+}
+
+func (o *orgStore) DBMembers(ctx context.Context, serviceID, envID string) ([]core.DBMember, error) {
+	defer o.lock()()
+	svc, ok := o.s.services[serviceID]
+	if !ok || svc.OrgID != o.org {
+		return nil, nil
+	}
+	return slices.Clone(o.s.dbMembers[serviceID+"|"+envID]), nil
+}
+
+func (o *orgStore) PutDBMember(ctx context.Context, m *core.DBMember) error {
+	defer o.lock()()
+	svc, ok := o.s.services[m.ServiceID]
+	env, ok2 := o.s.envs[m.EnvironmentID]
+	if !ok || !ok2 || svc.OrgID != o.org || env.OrgID != o.org {
+		return notFound("service", m.ServiceID)
+	}
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = time.Now().UTC()
+	}
+	m.OrgID = o.org
+	k := m.ServiceID + "|" + m.EnvironmentID
+	ms := o.s.dbMembers[k]
+	if m.Role == core.DBPrimary {
+		for _, x := range ms {
+			if x.Role == core.DBPrimary && x.Ordinal != m.Ordinal {
+				return fmt.Errorf("database member %d is already the primary: %w", x.Ordinal, core.ErrConflict)
+			}
+		}
+	}
+	if o.s.dbMembers == nil {
+		o.s.dbMembers = map[string][]core.DBMember{}
+	}
+	i := slices.IndexFunc(ms, func(x core.DBMember) bool { return x.Ordinal == m.Ordinal })
+	if i >= 0 {
+		ms[i].NodeID, ms[i].Role, ms[i].PromotionPending = m.NodeID, m.Role, m.PromotionPending
+	} else {
+		ms = append(ms, *m)
+		slices.SortFunc(ms, func(a, b core.DBMember) int { return a.Ordinal - b.Ordinal })
+	}
+	o.s.dbMembers[k] = ms
+	return nil
+}
+
+func (o *orgStore) SetDBPrimary(ctx context.Context, serviceID, envID string, ordinal int) error {
+	defer o.lock()()
+	svc, ok := o.s.services[serviceID]
+	if !ok || svc.OrgID != o.org {
+		return notFound("service", serviceID)
+	}
+	ms := o.s.dbMembers[serviceID+"|"+envID]
+	if !slices.ContainsFunc(ms, func(x core.DBMember) bool { return x.Ordinal == ordinal }) {
+		return notFound("database member", fmt.Sprint(ordinal))
+	}
+	for i := range ms {
+		switch {
+		case ms[i].Ordinal == ordinal:
+			ms[i].Role = core.DBPrimary
+			ms[i].PromotionPending = false
+		case ms[i].Role == core.DBPrimary:
+			ms[i].Role = core.DBReplica
+		}
+	}
+	return nil
+}
+
+func (o *orgStore) DeleteDBMember(ctx context.Context, serviceID, envID string, ordinal int) error {
+	defer o.lock()()
+	svc, ok := o.s.services[serviceID]
+	if !ok || svc.OrgID != o.org {
+		return nil
+	}
+	k := serviceID + "|" + envID
+	o.s.dbMembers[k] = slices.DeleteFunc(o.s.dbMembers[k], func(x core.DBMember) bool { return x.Ordinal == ordinal })
 	return nil
 }

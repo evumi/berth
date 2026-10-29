@@ -409,6 +409,27 @@ export interface ServiceInstance {
   node_online: boolean
   state: 'starting' | 'healthy' | 'draining'
   created_at: string
+  /** Clustered databases: the member ordinal. Absent for proxies. */
+  member?: number
+  role?: 'primary' | 'replica' | 'syncing' | 'proxy'
+}
+
+export type DatabaseMemberRole = 'primary' | 'replica' | 'syncing'
+
+/** GET /services/{id}/members: one clustered database member and its live state. */
+export interface DatabaseMember {
+  ordinal: number
+  role: DatabaseMemberRole
+  node_id: string
+  node_name: string
+  node_online: boolean
+  instance_id?: string
+  live: null | { role: string; ready: boolean; lag: number }
+}
+
+export interface DatabaseMembers {
+  items: DatabaseMember[]
+  lag_unit: 'bytes' | 'seconds' | ''
 }
 
 export interface DeploymentDetail {

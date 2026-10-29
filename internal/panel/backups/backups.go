@@ -264,7 +264,7 @@ func (m *Manager) Run(ctx context.Context, orgID, serviceID string, opt RunOptio
 	if err != nil {
 		return nil, err
 	}
-	inst, err := liveInstance(ctx, os, svc.ID, env.ID)
+	inst, err := liveInstance(ctx, os, svc, env.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -333,8 +333,17 @@ func (m *Manager) environment(ctx context.Context, os store.OrgStore, svc *core.
 	return nil, fmt.Errorf("production environment: %w", core.ErrNotFound)
 }
 
-func liveInstance(ctx context.Context, os store.OrgStore, serviceID, envID string) (*core.Instance, error) {
-	insts, err := os.ServiceInstances(ctx, serviceID, envID)
+// liveInstance is the container the dump runs in: a replica of a clustered database, so the
+// dump's reads stay off the primary.
+func liveInstance(ctx context.Context, os store.OrgStore, svc *core.Service, envID string) (*core.Instance, error) {
+	if databases.IsCluster(svc) {
+		inst, err := databases.MemberInstance(ctx, os, svc, envID, core.DBReplica)
+		if err == nil && inst == nil {
+			err = &InputError{Field: "", Msg: "the database is not running in this environment; deploy it first"}
+		}
+		return inst, err
+	}
+	insts, err := os.ServiceInstances(ctx, svc.ID, envID)
 	if err != nil {
 		return nil, err
 	}

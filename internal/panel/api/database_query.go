@@ -99,7 +99,7 @@ func (s *server) runDatabaseQuery(ctx context.Context, w http.ResponseWriter, r 
 		s.writeError(w, r, unavailable("database execution"))
 		return
 	}
-	inst, err := runningInstance(ctx, os, svc.ID, env.ID)
+	inst, err := s.databaseInstance(ctx, os, svc, env.ID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return

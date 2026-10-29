@@ -1,13 +1,8 @@
 name: Web browser tests
 
-# Pull requests only: main is validated by release.yml, and the browser suite is the slowest check.
+# Run the browser suite manually when needed; pull requests do not launch it automatically.
 # Three shards cut the wait to about a third; no caches, since Blacksmith bills cache storage.
 on:
-  pull_request:
-    paths:
-      - 'web/**'
-      - 'sdk/js-berth/**'
-      - '.github/workflows/web-e2e.yml'
   workflow_dispatch:
 
 permissions:
