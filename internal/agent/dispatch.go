@@ -57,8 +57,9 @@ type dispatcher struct {
 
 	updater *selfUpdater // UpdateAgent (self-update); nil: refused
 
-	browse DatabaseBrowser
-	valkey ValkeyRunner // ValkeyExec (project Valkey admin commands); nil: refused
+	browse  DatabaseBrowser
+	control DatabaseController // DatabaseControl (clustered database replication); nil: refused
+	valkey  ValkeyRunner       // ValkeyExec (project Valkey admin commands); nil: refused
 
 	// One-off jobs (RunJob) and HTTP deliveries (InvokeHTTP) get their own slots: a job may run
 	// for hours and must not hold a command slot. nil: they share cmdSem (tests).
@@ -69,6 +70,11 @@ type dispatcher struct {
 
 type DatabaseBrowser interface {
 	Browse(context.Context, *agentpb.DatabaseBrowse) (*agentpb.DatabaseBrowseResult, error)
+}
+
+// DatabaseController runs DatabaseControl (*dbcontrol.Runner).
+type DatabaseController interface {
+	Control(context.Context, *agentpb.DatabaseControl) (*agentpb.DatabaseControlResult, error)
 }
 
 // ValkeyRunner runs ValkeyExec (*valkey.Runner).
@@ -166,6 +172,10 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		case *agentpb.PanelMessage_NodeCleanup:
 			// Minutes of pruning must not hold a command slot deploys need; cleanupMu
 			// serializes cleanups instead.
+			sem = nil
+		case *agentpb.PanelMessage_DatabaseControl:
+			// A switchover runs while the deploy holding command slots waits for it, and a
+			// MySQL clone takes as long as the copy; the runner serializes per container.
 			sem = nil
 		}
 		if sem != nil {
@@ -545,6 +555,15 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return &agentpb.CommandResult{Error: "database query failed"}
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DatabaseQuery{DatabaseQuery: out}}
+	case *agentpb.PanelMessage_DatabaseControl:
+		if d.control == nil {
+			return &agentpb.CommandResult{Error: "database clusters require an updated node agent"}
+		}
+		out, err := d.control.Control(ctx, c.DatabaseControl)
+		if err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: out}}
 	case *agentpb.PanelMessage_DatabaseBrowse:
 		if d.browse == nil {
 			return &agentpb.CommandResult{Error: "database browsing requires an updated node agent"}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/backup"
 	"github.com/evumi/berth/internal/agent/dbbrowse"
+	"github.com/evumi/berth/internal/agent/dbcontrol"
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
@@ -250,6 +251,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			defer cli.Close()
 			a.disp.valkey = &valkey.Runner{Docker: cli}
 			a.disp.browse = &dbbrowse.Runner{Docker: cli}
+			a.disp.control = &dbcontrol.Runner{Docker: cli}
 		}
 	} else if deps.Valkey != nil {
 		a.disp.valkey = deps.Valkey

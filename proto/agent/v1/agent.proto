@@ -175,6 +175,7 @@ message CommandResult {
     JobStatus job_status = 22;
     NodeCleanupResult node_cleanup = 24;
     PullImageResult pull = 25;
+    DatabaseControlResult database_control = 26;
   }
 }
 
@@ -336,6 +337,7 @@ message PanelMessage {
     InvokeHTTP invoke_worker_http = 39;
     NodeCleanup node_cleanup = 41;
     RemoveOrphanVolume remove_orphan_volume = 42;
+    DatabaseControl database_control = 43;
   }
 }
 
@@ -900,3 +902,27 @@ message DatabaseQuery {
  string token = 9;
 }
 message DatabaseQueryResult { bytes json = 1; string error_code = 2; }
+
+// One fixed replication operation on a member (or proxy) of a clustered database; the agent
+// runs it as fixed client argv in the container. No SQL, shell or credential comes from the
+// panel: hosts are member aliases (validated), credentials are the container's own variables.
+message DatabaseControl {
+  string container_id = 1;
+  string instance_id = 2;
+  string org_id = 3;
+  string service_id = 4;
+  string environment_id = 5;
+  string kind = 6;
+  // status | fence | promote | handover | follow | clone | rs_sync |
+  // proxy_pause | proxy_primary | proxy_resume
+  string op = 7;
+  string target = 8;            // member alias: the primary (follow, clone, proxy_primary), the new primary (handover)
+  repeated string members = 9;  // rs_sync: the member aliases of the replica set
+  string position = 10;         // promote (mysql): the GTID set fence returned
+}
+message DatabaseControlResult {
+  string role = 1;      // primary | replica | uninitialized (status)
+  bool ready = 2;       // primary: writable; replica: replicating
+  int64 lag = 3;        // replica: bytes (postgres, redis) or seconds (mysql, mongodb) behind
+  string position = 4;  // fence: the GTID set (mysql) or WAL/replication offset
+}

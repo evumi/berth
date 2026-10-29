@@ -110,7 +110,10 @@ func ProxyEnv(slug string, primary int) map[string]string {
 //   - a replica with no data copies the primary (pg_basebackup) and starts as a standby;
 //   - BERTH_RESEED discards a replica's data first (it diverged from the primary);
 //   - every member accepts replication connections with the database password;
-//   - primary_conninfo always names the current primary, so a restarted replica follows it.
+//   - a replica's primary_conninfo names the primary it was started for. It lives in
+//     postgresql.auto.conf, not on the command line (which would override it), so the agent
+//     repoints a running replica with ALTER SYSTEM; the password comes from PGPASSWORD;
+//   - a primary drops standby.signal: the panel's member roles are the source of truth.
 //
 // wal_log_hints keeps pg_rewind possible after an unclean switchover.
 const postgresMemberScript = `set -eu
@@ -127,29 +130,53 @@ if [ "$BERTH_ROLE" = replica ]; then
 		done
 	fi
 	touch "$PGDATA/standby.signal"
+	conf="$PGDATA/postgresql.auto.conf"
+	touch "$conf"; sed -i '/^primary_conninfo/d' "$conf"
+	printf "primary_conninfo = 'host=%s port=5432 user=%s application_name=m%s'\n" "$BERTH_PRIMARY_HOST" "$POSTGRES_USER" "$BERTH_MEMBER" >> "$conf"
 	chown -R postgres:postgres "$PGDATA"; chmod 700 "$PGDATA"
+elif [ -s "$PGDATA/PG_VERSION" ]; then
+	rm -f "$PGDATA/standby.signal"
 fi
 if [ -s "$PGDATA/pg_hba.conf" ]; then grep -qxF "$hba" "$PGDATA/pg_hba.conf" || echo "$hba" >> "$PGDATA/pg_hba.conf"; fi
 exec docker-entrypoint.sh postgres -c wal_log_hints=on -c hot_standby=on -c max_wal_senders=16 -c wal_keep_size=1024 \
-	-c "primary_conninfo=host=${BERTH_PRIMARY_HOST:-localhost} port=5432 user=$POSTGRES_USER application_name=m$BERTH_MEMBER" \
 	-c recovery_target_timeline=latest`
 
 // mysqlMemberScript starts MySQL with GTIDs (replicas join with CLONE and auto-positioning,
 // driven by the agent) and a server id per member. BERTH_RESEED empties the data directory: the
 // image initialises a fresh server, which the panel then clones from the primary.
+//
+// CLONE ends with a server restart, which mysqld only does under a supervisor
+// (MYSQLD_PARENT_PID; exit code 16 asks for the restart), so the script is that supervisor and
+// forwards docker stop's SIGTERM for a clean shutdown.
+//
+// A replica starts read_only (not super_read_only, which would stop the image initialising a
+// fresh data directory as root), so ProxySQL never takes it for the writer; the agent persists
+// read_only and super_read_only when it fences or promotes a member, and persisted values win
+// over the command line.
 const mysqlMemberScript = `set -eu
 if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /var/lib/mysql/* /var/lib/mysql/.[!.]* 2>/dev/null || true; fi
-exec docker-entrypoint.sh mysqld --server-id=$((BERTH_MEMBER + 1)) --gtid-mode=ON --enforce-gtid-consistency=ON \
-	--report-host="$BERTH_MEMBER_HOST"`
+ro=OFF
+if [ "$BERTH_ROLE" = replica ]; then ro=ON; fi
+pid=
+trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null; wait "$pid"; fi; exit 0' TERM INT
+while :; do
+	MYSQLD_PARENT_PID=$$ docker-entrypoint.sh mysqld --server-id=$((BERTH_MEMBER + 1)) --gtid-mode=ON --enforce-gtid-consistency=ON \
+		--report-host="$BERTH_MEMBER_HOST" --plugin-load-add=mysql_clone.so --read-only="$ro" &
+	pid=$!
+	rc=0; wait "$pid" || rc=$?
+	[ "$rc" -eq 16 ] || exit "$rc"
+done`
 
-// redisMemberScript starts Redis; a replica follows the primary from its first start.
+// redisMemberScript starts Redis; a replica follows the primary from its first start. Members
+// announce their alias, which FAILOVER TO names the new primary by.
 const redisMemberScript = `set -eu
 if [ "$BERTH_ROLE" = replica ]; then
 	if [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
 	exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD" --masterauth "$REDIS_PASSWORD" \
-		--replicaof "$BERTH_PRIMARY_HOST" 6379
+		--replica-announce-ip "$BERTH_MEMBER_HOST" --replicaof "$BERTH_PRIMARY_HOST" 6379
 fi
-exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD" --masterauth "$REDIS_PASSWORD"`
+exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD" --masterauth "$REDIS_PASSWORD" \
+	--replica-announce-ip "$BERTH_MEMBER_HOST"`
 
 // mongoMemberScript starts mongod as a member of replica set rs0. Members authenticate to each
 // other with the key in MONGO_REPLICA_KEY (written to a file only mongod can read). The agent
@@ -220,15 +247,14 @@ unix_socket_dir =
 EOF
 exec pgbouncer /etc/pgbouncer/pgbouncer.ini`
 
-// proxysqlScript lists every possible member in ProxySQL. Its monitor reads super_read_only on
-// each and keeps exactly the writable one in the writer hostgroup: while a switchover makes the
-// old primary read-only and the new one writable, the hostgroup is empty for a moment and
-// queries wait (connect_timeout_server_max) instead of failing. The admin interface listens on
-// loopback with a random password nobody needs.
+// proxysqlScript lists every possible member in ProxySQL. Its monitor reads read_only on each
+// and keeps exactly the writable one in the writer hostgroup: while a switchover drains and
+// fences the old primary and makes the new one writable, the hostgroup is empty for a moment
+// and queries wait (connect_timeout_server_max) instead of failing. The admin interface (the
+// agent drains a member through it) listens on loopback only, with the root password.
 const proxysqlScript = `set -eu
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 umask 077
-admin=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 servers=""
 i=0
 while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
@@ -237,7 +263,7 @@ while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
 done
 cat > /etc/proxysql.cnf <<EOF
 datadir="/var/lib/proxysql"
-admin_variables={ admin_credentials="berth:$admin" mysql_ifaces="127.0.0.1:6032" }
+admin_variables={ admin_credentials="berth:$(esc "$MYSQL_ROOT_PASSWORD")" mysql_ifaces="127.0.0.1:6032" }
 mysql_variables={
 	threads=2
 	max_connections=4000
@@ -253,7 +279,7 @@ mysql_variables={
 	shun_on_failures=1000
 }
 mysql_servers=( ${servers%,} )
-mysql_replication_hostgroups=( { writer_hostgroup=10, reader_hostgroup=20, check_type="super_read_only" } )
+mysql_replication_hostgroups=( { writer_hostgroup=10, reader_hostgroup=20, check_type="read_only" } )
 mysql_users=(
 	{ username="$(esc "$MYSQL_USER")", password="$(esc "$MYSQL_PASSWORD")", default_hostgroup=10, transaction_persistent=1 },
 	{ username="root", password="$(esc "$MYSQL_ROOT_PASSWORD")", default_hostgroup=10, transaction_persistent=1 }
