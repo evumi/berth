@@ -3,7 +3,7 @@ import { storageZh } from './storage'
 export const zh = {
   storage: storageZh,
   cluster: {
-    title: '数据库成员', membersHint: '1–5 个成员，包含主节点。滚动更新建议至少两个成员。',
+    title: '数据库成员', membersHint: '1–5 个成员，包含主节点。滚动更新至少需要两个；MongoDB 至少需要三个，不能设置为两个。',
     primary: '主节点', replica: '副本', syncing: '同步中', proxy: '代理',
     ready: '就绪', unavailable: '状态不可用', empty: '部署后创建成员。',
     lag: '复制延迟', seconds: '秒', bytes: '字节', error: '无法加载成员。',

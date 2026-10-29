@@ -4,7 +4,7 @@ import type { Messages } from './zh'
 export const en: Messages = {
   storage: storageEn,
   cluster: {
-    title: 'Database members', membersHint: '1–5 members including the primary. Use at least two for rolling updates.',
+    title: 'Database members', membersHint: '1–5 members including the primary. Rolling updates need at least two; MongoDB needs at least three and does not allow two.',
     primary: 'Primary', replica: 'Replica', syncing: 'Syncing', proxy: 'Proxy',
     ready: 'Ready', unavailable: 'Status unavailable', empty: 'Deploy to create members.',
     lag: 'Replication lag', seconds: 's', bytes: 'bytes', error: 'Could not load members.',

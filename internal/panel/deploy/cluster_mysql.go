@@ -60,6 +60,11 @@ func (mysqlEngine) hold(ctx context.Context, c *cluster) error {
 // release resumes every member on every proxy, the fenced old primary included (it serves
 // reads). It carries on past a failing proxy so the others are not left paused.
 func (mysqlEngine) release(ctx context.Context, c *cluster) error {
+	for _, m := range c.members {
+		if m.PromotionPending {
+			return errors.New("promotion outcome is unknown; proxies remain paused")
+		}
+	}
 	var errs []error
 	aliases := c.aliases()
 	for _, p := range c.proxyList() {
@@ -82,26 +87,15 @@ func (e mysqlEngine) switchover(ctx context.Context, c *cluster, to int) (err er
 			err = errors.Join(err, fmt.Errorf("the proxies could not resume: %w", rerr))
 		}
 	}()
+	if err := c.beginPromotion(ctx, to); err != nil {
+		return err
+	}
 	fence, err := c.control(ctx, c.inst[from], "fence", "", "")
 	if err != nil {
 		return err
 	}
-	// abort makes the old primary writable again; the target is not promoted.
-	abort := func(cause error) error {
-		c.r.event(ctx, "", fmt.Sprintf("Switchover aborted (%s); member %d takes writes again.", c.r.red.String(cause.Error()), from))
-		if _, aerr := c.control(ctx, c.inst[from], "promote", "", ""); aerr != nil {
-			return errors.Join(cause, fmt.Errorf("member %d could not be made writable again: %w", from, aerr))
-		}
-		return cause
-	}
-	res, err := c.control(ctx, c.inst[to], "promote", "", fence.GetPosition())
-	if err != nil {
-		return abort(err)
-	}
-	if res.GetRole() != "primary" {
-		return abort(fmt.Errorf("member %d is still %s after the promotion", to, res.GetRole()))
-	}
-	if err := c.setPrimary(ctx, to); err != nil {
+	_, perr := c.control(ctx, c.inst[to], "promote", "", fence.GetPosition())
+	if err := c.finishPromotion(ctx, to, perr); err != nil {
 		return err
 	}
 	// The old primary is not repointed here: it is replaced as a replica afterwards.

@@ -115,9 +115,16 @@ func TestDBMembers(t *testing.T) {
 	if len(ms) != 3 || ms[0].Ordinal != 0 || ms[1].NodeID != "n2" || ms[2].Role != core.DBSyncing || ms[0].CreatedAt.IsZero() {
 		t.Fatalf("members %+v", ms)
 	}
+	ms[1].PromotionPending = true
+	must(t, os.PutDBMember(ctx, &ms[1]))
+	ms, err = os.DBMembers(ctx, g.service.ID, g.prod.ID)
+	must(t, err)
+	if !ms[1].PromotionPending {
+		t.Fatal("promotion marker not persisted")
+	}
 	must(t, os.SetDBPrimary(ctx, g.service.ID, g.prod.ID, 1))
 	ms, _ = os.DBMembers(ctx, g.service.ID, g.prod.ID)
-	if ms[0].Role != core.DBReplica || ms[1].Role != core.DBPrimary || ms[2].Role != core.DBSyncing {
+	if ms[1].PromotionPending || ms[0].Role != core.DBReplica || ms[1].Role != core.DBPrimary || ms[2].Role != core.DBSyncing {
 		t.Fatalf("after switchover %+v", ms)
 	}
 	if err := os.SetDBPrimary(ctx, g.service.ID, g.prod.ID, 7); !errors.Is(err, core.ErrNotFound) {

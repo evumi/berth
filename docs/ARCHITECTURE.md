@@ -1500,7 +1500,7 @@ the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker
 ## 16b. Replicated databases (zero-downtime deploys)
 
 Postgres, MySQL, Redis and MongoDB (`databases.Clustered`) run as **members**: one primary and up
-to four replicas (`service.replicas` = members, 1-5; strategy forced to `rolling`). Packages:
+to four replicas (`service.replicas` = members, 1-5; MongoDB accepts 1 or 3-5 voting members; strategy forced to `rolling`). Packages:
 `internal/panel/databases/cluster.go` (member and proxy scripts, names),
 `internal/panel/deploy/cluster*.go` (the flow and one engine per kind),
 `internal/agent/dbcontrol` (the control operations), store table `db_members`.
@@ -1529,22 +1529,34 @@ to four replicas (`service.replicas` = members, 1-5; strategy forced to `rolling
   never the primary; their volumes stay on their nodes) → replace every replica with the new
   version, one at a time, each waiting until it streams from the primary again (a replica that
   does not catch up is copied from the primary again) → add members (lowest free ordinal, a
-  free node, a full copy of the primary before it counts) → start this version's proxies next
-  to the old ones, then retire the old ones → switch the primary over to an up-to-date replica
+  free node, a full copy of the primary before it counts) → reuse existing proxies (including
+  proxies on nodes whose members were removed) → switch the primary over to an up-to-date replica
   of the new version → recreate the old primary as a replica. Every instance started is marked
   serving at once, so a failure or cancel keeps what was replaced and the next deployment
   continues from there; from the switchover on, cancel does not interrupt.
 - **Switchover** per engine:
   - Postgres: PgBouncer pauses on every proxy (running transactions finish, new ones wait), the
-    old primary checkpoints and stops cleanly (which ships all its WAL), the target is promoted
+    old primary rejects new TCP and socket clients, terminates existing clients, checkpoints
+    and stops cleanly (which ships all its WAL), the target is promoted
     once it replayed up to the old primary's last position (30 s, else the old primary is
     started again and nothing changes), the proxies are pointed at it and resume.
   - MySQL: ProxySQL takes the old primary offline (soft), it is fenced (`super_read_only`
     persisted) and reports its GTID set, the target applies that set and is promoted, the other
-    replicas follow it. A failed promotion makes the old primary writable again.
+    replicas follow it. Existing data directories start read-only even when persisted flags
+    say otherwise; only an explicit control operation opens the confirmed primary for writes.
   - Redis: `FAILOVER TO` on the old primary (writes pause, the target catches up and takes
     over; Redis rolls it back itself after 15 s), then the other replicas follow it.
   - MongoDB: `replSetStepUp` on the target; drivers retry writes across the election.
+- **Uncertain promotion**: Postgres and MySQL persist a pending promotion before fencing.
+  A lost reply is resolved by querying the target's live role. If it cannot be confirmed ready
+  and primary, the deployment fails with the old primary fenced and proxies paused. The marker
+  survives panel restarts; subsequent deployments refuse to restart the old primary until the
+  target is confirmed. An unresolved marker can require operator recovery. Postgres keeps its
+  fence across container restarts; only an explicit control operation removes it.
+- **MongoDB elections**: deployments reconcile the actual primary before replacing members;
+  workbench requests discover the live primary instead of trusting stored roles. Two voting
+  members are rejected for new configurations; an existing pair must first expand to at least
+  three before rolling replacement, or shrink to a single member.
 - **One member**: the primary restarts in place. PgBouncer and ProxySQL hold queries meanwhile;
   Redis and MongoDB clients see a short interruption. `GET /services/{id}/check` hints to add a
   replica.
@@ -1554,8 +1566,10 @@ to four replicas (`service.replicas` = members, 1-5; strategy forced to `rolling
   external-port node (by a member for MongoDB); terminals and the instance list label each
   instance with its member and role; `GET /services/{id}/members` reports each member's live
   replication state.
-- **Limits**: the external-port proxy is replaced in place because its host port has one
-  owner; external connections can disconnect during that replacement. Redis connections also
+- **Limits**: ordinary deployments and settings updates reuse proxies with unchanged port
+  bindings. Changing or removing a published port requires proxy replacement and can disconnect
+  sessions; its host port has one owner. Proxies retained after scale-down continue using node
+  resources to preserve existing sessions. Redis connections also
   reconnect when HAProxy detects a primary change. MongoDB external drivers must be able to
   resolve and reach the replica-set member addresses advertised by the server. MongoDB members
   use the generated `MONGO_REPLICA_KEY` variable for internal authentication.

@@ -100,7 +100,7 @@ func (o *orgStore) PutDBMember(ctx context.Context, m *core.DBMember) error {
 	}
 	i := slices.IndexFunc(ms, func(x core.DBMember) bool { return x.Ordinal == m.Ordinal })
 	if i >= 0 {
-		ms[i].NodeID, ms[i].Role = m.NodeID, m.Role
+		ms[i].NodeID, ms[i].Role, ms[i].PromotionPending = m.NodeID, m.Role, m.PromotionPending
 	} else {
 		ms = append(ms, *m)
 		slices.SortFunc(ms, func(a, b core.DBMember) int { return a.Ordinal - b.Ordinal })
@@ -123,6 +123,7 @@ func (o *orgStore) SetDBPrimary(ctx context.Context, serviceID, envID string, or
 		switch {
 		case ms[i].Ordinal == ordinal:
 			ms[i].Role = core.DBPrimary
+			ms[i].PromotionPending = false
 		case ms[i].Role == core.DBPrimary:
 			ms[i].Role = core.DBReplica
 		}

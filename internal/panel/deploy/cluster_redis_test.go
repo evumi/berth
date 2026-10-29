@@ -138,7 +138,7 @@ func TestRedisClusterRollingHandover(t *testing.T) {
 		}
 	}
 	for _, p := range live[databases.ProxyMember] {
-		if p.DeploymentID != d2.ID {
+		if p.DeploymentID != d1.ID {
 			t.Fatalf("proxy %+v", p)
 		}
 	}
@@ -230,8 +230,7 @@ func TestRedisClusterScaleDown(t *testing.T) {
 		t.Fatalf("controls %v", c)
 	}
 	live := e.live("svc_x")
-	if len(live[0]) != 1 || len(live[1]) != 0 || len(live[2]) != 0 || len(live[databases.ProxyMember]) != 1 ||
-		live[databases.ProxyMember][0].NodeID != ms[0].NodeID {
+	if len(live[0]) != 1 || len(live[1]) != 0 || len(live[2]) != 0 || len(live[databases.ProxyMember]) != 3 {
 		t.Fatalf("live %+v", live)
 	}
 }

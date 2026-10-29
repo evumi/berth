@@ -286,6 +286,9 @@ func Normalize(svc *core.Service) error {
 	svc.Canary = 0
 	if Clustered(k.Name) {
 		// Replicas counts members; the cluster strategy replaces them one at a time.
+		if k.Name == "mongodb" && svc.Replicas == 2 {
+			return fmt.Errorf("MongoDB requires one member or at least three voting members for rolling updates")
+		}
 		if svc.Replicas > MaxMembers {
 			return fmt.Errorf("a %s database runs at most %d members (one primary and %d replicas)", k.Name, MaxMembers, MaxMembers-1)
 		}

@@ -99,7 +99,7 @@ func (s *orgStore) SetVolumeNode(ctx context.Context, serviceID, environmentID, 
 // ---- database cluster members ----
 
 func (s *orgStore) DBMembers(ctx context.Context, serviceID, environmentID string) ([]core.DBMember, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT ordinal, node_id, role, created_at FROM db_members
+	rows, err := s.d.q.QueryContext(ctx, `SELECT ordinal, node_id, role, created_at, promotion_pending FROM db_members
 		WHERE org_id = ? AND service_id = ? AND environment_id = ? ORDER BY ordinal`, s.org, serviceID, environmentID)
 	if err != nil {
 		return nil, err
@@ -110,7 +110,7 @@ func (s *orgStore) DBMembers(ctx context.Context, serviceID, environmentID strin
 		m := core.DBMember{OrgID: s.org, ServiceID: serviceID, EnvironmentID: environmentID}
 		var role string
 		var created int64
-		if err := rows.Scan(&m.Ordinal, &m.NodeID, &role, &created); err != nil {
+		if err := rows.Scan(&m.Ordinal, &m.NodeID, &role, &created, &m.PromotionPending); err != nil {
 			return nil, err
 		}
 		m.Role, m.CreatedAt = core.DBRole(role), fromTS(created)
@@ -126,11 +126,11 @@ func (s *orgStore) PutDBMember(ctx context.Context, m *core.DBMember) error {
 		m.CreatedAt = now()
 	}
 	m.OrgID = s.org
-	res, err := s.d.q.ExecContext(ctx, `INSERT INTO db_members (org_id, service_id, environment_id, ordinal, node_id, role, created_at)
-		SELECT ?, s.id, e.id, ?, ?, ?, ? FROM services s JOIN environments e ON e.org_id = s.org_id
+	res, err := s.d.q.ExecContext(ctx, `INSERT INTO db_members (org_id, service_id, environment_id, ordinal, node_id, role, created_at, promotion_pending)
+		SELECT ?, s.id, e.id, ?, ?, ?, ?, ? FROM services s JOIN environments e ON e.org_id = s.org_id
 		WHERE s.org_id = ? AND s.id = ? AND e.id = ?
-		ON CONFLICT (service_id, environment_id, ordinal) DO UPDATE SET node_id = excluded.node_id, role = excluded.role`,
-		s.org, m.Ordinal, m.NodeID, m.Role, ts(m.CreatedAt), s.org, m.ServiceID, m.EnvironmentID)
+		ON CONFLICT (service_id, environment_id, ordinal) DO UPDATE SET node_id = excluded.node_id, role = excluded.role, promotion_pending = excluded.promotion_pending`,
+		s.org, m.Ordinal, m.NodeID, m.Role, ts(m.CreatedAt), m.PromotionPending, s.org, m.ServiceID, m.EnvironmentID)
 	if err != nil {
 		return mapErr(err, "database member")
 	}
@@ -154,7 +154,7 @@ func (s *orgStore) SetDBPrimary(ctx context.Context, serviceID, environmentID st
 			t.org, serviceID, environmentID, ordinal); err != nil {
 			return err
 		}
-		_, err = t.d.q.ExecContext(ctx, `UPDATE db_members SET role = 'primary' WHERE org_id = ? AND service_id = ? AND environment_id = ? AND ordinal = ?`,
+		_, err = t.d.q.ExecContext(ctx, `UPDATE db_members SET role = 'primary', promotion_pending = 0 WHERE org_id = ? AND service_id = ? AND environment_id = ? AND ordinal = ?`,
 			t.org, serviceID, environmentID, ordinal)
 		return err
 	})

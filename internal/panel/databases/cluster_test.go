@@ -4,6 +4,7 @@ import (
 	"context"
 	"os/exec"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/evumi/berth/internal/core"
@@ -132,5 +133,18 @@ func TestMemberInstance(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.got)
 			}
 		})
+	}
+}
+
+func TestMemberStartupSafety(t *testing.T) {
+	if !strings.Contains(mysqlMemberScript, "ro=ON") || !strings.Contains(mysqlMemberScript, "if [ -d /var/lib/mysql/mysql ]; then super=ON; fi") || !strings.Contains(mysqlMemberScript, "--persisted-globals-load=OFF") {
+		t.Fatal("MySQL restart can inherit writable donor settings")
+	}
+	if strings.Contains(redisMemberScript, "--requirepass") || strings.Contains(redisMemberScript, "--masterauth") || !strings.Contains(redisMemberScript, "umask 077") || !strings.Contains(redisMemberScript, `redis-server "$cfg"`) {
+		t.Fatal("Redis credentials must stay in a private config file")
+	}
+	primary := strings.Split(postgresMemberScript, `elif [ -s "$PGDATA/PG_VERSION" ]; then`)[1]
+	if strings.Contains(primary, "berth-fence") {
+		t.Fatal("primary restart clears persistent fence")
 	}
 }

@@ -149,6 +149,9 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 		return err
 	}
 	want := r.svc.Replicas
+	if err := c.recoverPrimary(ctx); err != nil {
+		return err
+	}
 	switch {
 	case len(legacy) > 0:
 		if err := c.migrate(ctx, legacy); err != nil {
@@ -161,6 +164,14 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 	}
 	if c.primary() < 0 {
 		return errors.New("the database has no primary member; restore one before deploying")
+	}
+	if c.kind == "mongodb" && len(c.members) == 2 && want >= 3 {
+		if err := c.scaleUp(ctx, want); err != nil {
+			return err
+		}
+	}
+	if c.kind == "mongodb" && (want == 2 || (len(c.members) == 2 && want != 1)) {
+		return errors.New("MongoDB rolling updates require one member or at least three voting members")
 	}
 	if err := c.scaleDown(ctx, want); err != nil {
 		return err
@@ -504,7 +515,7 @@ func (c *cluster) startMember(ctx context.Context, m int, reseed bool) error {
 	for _, v := range r.svc.Volumes {
 		vols = append(vols, &agentpb.VolumeMount{Name: databases.MemberVolume(r.volumeName(v.Name), m), MountPath: v.MountPath})
 	}
-	spec := instanceSpec{image: r.image, command: r.svc.Command, aliases: aliases, member: m, volumes: vols,
+	spec := instanceSpec{image: r.image, command: databases.MemberCommand(c.kind), aliases: aliases, member: m, volumes: vols,
 		auth: r.registryAuth(), resources: r.svc.Resources, pin: m == 0,
 		external: !databases.UsesProxy(c.kind) && mem.NodeID == c.extNode()}
 	r.logf(ctx, "Starting database member %d (%s) on node %s.", m, roleName(mem.Role), nodeName(node))
@@ -582,13 +593,24 @@ func (c *cluster) control(ctx context.Context, inst *core.Instance, op, target, 
 	return c.controlMembers(ctx, inst, op, target, position, c.aliases())
 }
 
+func databaseControlTimeout(op string) time.Duration {
+	switch op {
+	case "clone":
+		return 2*time.Hour + time.Minute
+	case "rs_sync":
+		return 6 * time.Minute
+	default:
+		return controlTimeout
+	}
+}
+
 // controlMembers is control with the member list the operation acts on (MongoDB's rs_sync
 // drops a leaving member from it).
 func (c *cluster) controlMembers(ctx context.Context, inst *core.Instance, op, target, position string, members []string) (*agentpb.DatabaseControlResult, error) {
 	if inst == nil {
 		return nil, fmt.Errorf("%s: the container is not running", op)
 	}
-	cctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	cctx, cancel := context.WithTimeout(ctx, databaseControlTimeout(op))
 	defer cancel()
 	res, err := c.r.o.call(cctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_DatabaseControl{DatabaseControl: &agentpb.DatabaseControl{
 		ContainerId: inst.ContainerID, InstanceId: inst.ID, OrgId: inst.OrgID, ServiceId: inst.ServiceID, EnvironmentId: inst.EnvironmentID,
@@ -705,6 +727,14 @@ func (c *cluster) replaceReplicas(ctx context.Context) error {
 // from the primary) is copied again from the primary.
 func (c *cluster) replace(ctx context.Context, m int) error {
 	cctx := context.WithoutCancel(ctx) // a member stopped must be started again
+	if c.kind == "mongodb" {
+		if err := c.recoverPrimary(cctx); err != nil {
+			return err
+		}
+		if m == c.primary() {
+			return errors.New("MongoDB elected this member primary; retry deployment before replacing it")
+		}
+	}
 	if err := c.stopMember(cctx, m); err != nil {
 		return err
 	}
@@ -786,15 +816,39 @@ func (c *cluster) proxyNodes() []string {
 	return slices.Sorted(maps.Keys(set))
 }
 
-// ensureProxies starts this version's proxy on every proxy node next to the old one, then
-// stops the old one (the proxy publishing the external ports is replaced in place: the host
-// port has one owner).
+// ensureProxies keeps existing client sessions unless the published port bindings change.
 func (c *cluster) ensureProxies(ctx context.Context) error {
 	if !databases.UsesProxy(c.kind) {
 		return nil
 	}
 	r := c.r
+	holds, err := r.os.ExternalHolds(ctx, r.svc.ID)
+	if err != nil {
+		return err
+	}
 	for _, id := range c.proxyNodes() {
+		old := c.proxies[id]
+		bindingMatches := true
+		wantsPort := r.ext != nil && id == c.extNode()
+		foundPort := false
+		for _, h := range holds {
+			if old == nil || h.InstanceID != old.ID {
+				continue
+			}
+			foundPort = true
+			if !wantsPort || h.Port != r.ext.Port || h.ContainerPort != r.svc.Port {
+				bindingMatches = false
+			}
+		}
+		if wantsPort && !foundPort {
+			bindingMatches = false
+		}
+		if old != nil && bindingMatches {
+			if err := c.serve(ctx, old); err != nil {
+				return err
+			}
+			continue
+		}
 		var replace []string
 		if old := c.proxies[id]; old != nil {
 			replace = []string{old.ID}
@@ -806,7 +860,7 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		if err := c.pullProxy(ctx, node); err != nil {
 			return err
 		}
-		old := c.proxies[id]
+		old = c.proxies[id]
 		external := id == c.extNode()
 		cctx := ctx
 		if old != nil && external {
@@ -858,18 +912,12 @@ func (c *cluster) retire(ctx context.Context, old *core.Instance) error {
 	return nil
 }
 
-// dropStaleProxies stops proxies on nodes that no longer run a member.
+// dropStaleProxies retains entry points after removing members.
 func (c *cluster) dropStaleProxies(ctx context.Context) error {
-	keep := map[string]bool{}
-	for _, n := range c.proxyNodes() {
-		keep[n] = true
-	}
-	for id, p := range c.proxies {
-		if !keep[id] {
-			delete(c.proxies, id)
-			if err := c.retire(ctx, p); err != nil {
-				return err
-			}
+	// A removed member's proxy may still own client sessions. Keep it as an entry point.
+	for _, p := range c.proxies {
+		if err := c.serve(ctx, p); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -935,8 +983,14 @@ func (c *cluster) switchTarget(ctx context.Context) (int, error) {
 // is promoted once it has replayed that, and PgBouncer resumes against it.
 type pgEngine struct{}
 
-func (pgEngine) joined(context.Context, *cluster, int, bool) error { return nil }
-func (pgEngine) leaving(context.Context, *cluster, int) error      { return nil }
+func (pgEngine) joined(ctx context.Context, c *cluster, m int, _ bool) error {
+	if m == c.primary() {
+		_, err := c.control(ctx, c.inst[m], "unfence", "", "")
+		return err
+	}
+	return nil
+}
+func (pgEngine) leaving(context.Context, *cluster, int) error { return nil }
 
 func (pgEngine) hold(ctx context.Context, c *cluster) error {
 	for _, p := range c.proxyList() {
@@ -952,6 +1006,11 @@ func (pgEngine) hold(ctx context.Context, c *cluster) error {
 // so the others are not left paused.
 func (pgEngine) release(ctx context.Context, c *cluster) error {
 	var errs []error
+	for _, m := range c.members {
+		if m.PromotionPending {
+			return errors.New("promotion outcome is unknown; proxies remain paused")
+		}
+	}
 	target := c.alias(c.primary())
 	for _, p := range c.proxyList() {
 		if _, err := c.control(ctx, p, "proxy_primary", target, ""); err != nil {
@@ -974,6 +1033,9 @@ func (e pgEngine) switchover(ctx context.Context, c *cluster, to int) (err error
 			err = errors.Join(err, fmt.Errorf("the proxies could not resume: %w", rerr))
 		}
 	}()
+	if err := c.beginPromotion(ctx, to); err != nil {
+		return err
+	}
 	fence, err := c.control(ctx, c.inst[from], "fence", "", "")
 	if err != nil {
 		return err
@@ -983,6 +1045,10 @@ func (e pgEngine) switchover(ctx context.Context, c *cluster, to int) (err error
 	}
 	// abort brings the old primary back: the target is not promoted.
 	abort := func(cause error) error {
+		c.members[to].PromotionPending = false
+		if err := c.r.os.PutDBMember(ctx, c.members[to]); err != nil {
+			return errors.Join(cause, err)
+		}
 		c.r.event(ctx, "", fmt.Sprintf("Switchover aborted (%s); starting member %d as the primary again.", c.r.red.String(cause.Error()), from))
 		if err := c.startMember(ctx, from, false); err != nil {
 			return errors.Join(cause, err)
@@ -992,14 +1058,8 @@ func (e pgEngine) switchover(ctx context.Context, c *cluster, to int) (err error
 	if err := e.catchUp(ctx, c, to, fence.GetPosition()); err != nil {
 		return abort(err)
 	}
-	res, err := c.control(ctx, c.inst[to], "promote", "", "")
-	if err != nil {
-		return abort(err)
-	}
-	if res.GetRole() != "primary" {
-		return abort(fmt.Errorf("member %d is still %s after the promotion", to, res.GetRole()))
-	}
-	return c.setPrimary(ctx, to)
+	_, err = c.control(ctx, c.inst[to], "promote", "", "")
+	return c.finishPromotion(ctx, to, err)
 }
 
 // catchUp waits until member to has replayed the old primary's WAL up to its fence position.

@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/dbexternal"
@@ -181,7 +182,39 @@ func productionEnv(ctx context.Context, os store.OrgStore, projectID string) (*c
 
 // databaseInstance is the container the workbench runs its client in: the primary of a
 // clustered database (reads and writes both go there), else the running instance.
-func databaseInstance(ctx context.Context, os store.OrgStore, svc *core.Service, envID string) (*core.Instance, error) {
+func (s *server) databaseInstance(ctx context.Context, os store.OrgStore, svc *core.Service, envID string) (*core.Instance, error) {
+	if svc.Source.DatabaseKind == "mongodb" {
+		insts, err := os.ServiceInstances(ctx, svc.ID, envID)
+		if err != nil {
+			return nil, err
+		}
+		if s.d.DatabaseAgent == nil {
+			return nil, unavailable("database election state")
+		}
+		var primary *core.Instance
+		for i := range insts {
+			in := &insts[i]
+			if in.Member == databases.ProxyMember || in.State != core.InstanceHealthy || in.ContainerID == "" {
+				continue
+			}
+			cctx, cancel := context.WithTimeout(ctx, memberStatusTimeout)
+			res, err := s.d.DatabaseAgent.Send(cctx, in.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_DatabaseControl{DatabaseControl: &agentpb.DatabaseControl{
+				ContainerId: in.ContainerID, InstanceId: in.ID, OrgId: os.OrgID(), ServiceId: svc.ID, EnvironmentId: envID, Kind: "mongodb", Op: "status",
+			}}})
+			cancel()
+			if err != nil || !res.GetOk() {
+				return nil, unavailable("database election state")
+			}
+			st := res.GetDatabaseControl()
+			if st.GetRole() == "primary" && st.GetReady() {
+				if primary != nil {
+					return nil, unavailable("database election state")
+				}
+				primary = in
+			}
+		}
+		return primary, nil
+	}
 	if databases.IsCluster(svc) {
 		return databases.MemberInstance(ctx, os, svc, envID, core.DBPrimary)
 	}
@@ -411,7 +444,7 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	inst, err := databaseInstance(ctx, os, svc, env.ID)
+	inst, err := s.databaseInstance(ctx, os, svc, env.ID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return

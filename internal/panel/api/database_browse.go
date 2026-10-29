@@ -62,7 +62,7 @@ func (s *server) runDatabaseBrowse(ctx context.Context, w http.ResponseWriter, r
 		s.writeError(w, r, unavailable("database browsing"))
 		return
 	}
-	inst, err := databaseInstance(ctx, os, svc, env.ID)
+	inst, err := s.databaseInstance(ctx, os, svc, env.ID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return

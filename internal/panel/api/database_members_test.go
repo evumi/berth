@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 // memberAgent answers DatabaseControl status (primary for primaryCtr) and browsing.
 type memberAgent struct {
+	mu         sync.Mutex
 	primaryCtr string
 	browsed    string
 	status     []string
@@ -19,7 +21,9 @@ type memberAgent struct {
 
 func (a *memberAgent) Send(ctx context.Context, node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
 	if q := m.GetDatabaseControl(); q != nil {
+		a.mu.Lock()
 		a.status = append(a.status, q.GetOp()+"@"+q.GetContainerId())
+		a.mu.Unlock()
 		role := "replica"
 		if q.GetContainerId() == a.primaryCtr {
 			role = "primary"
@@ -100,4 +104,26 @@ func TestDatabaseMembers(t *testing.T) {
 	b.must(201, "POST", "/orgs", map[string]string{"name": "Bravo"}, &orgB)
 	b.must(404, "GET", "/orgs/"+orgB.ID+"/services/"+db.ID+"/members", nil, nil)
 	b.must(404, "GET", base+"/services/"+db.ID+"/members", nil, nil)
+}
+
+func TestMongoWorkbenchFindsElectedPrimary(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	ctx := context.Background()
+	os := h.db.Org(w.orgA)
+	var db databaseView
+	base := "/orgs/" + w.orgA
+	w.owner.must(201, "POST", base+"/projects/"+w.project+"/services", map[string]any{"name": "mongo", "source": map[string]any{"type": "database", "database_kind": "mongodb"}}, &db)
+	dep := &core.Deployment{ServiceID: db.ID, EnvironmentID: w.prod, Trigger: "manual", Status: core.DeployLive}
+	must(t, os.CreateDeployment(ctx, dep))
+	for o, role := range []core.DBRole{core.DBPrimary, core.DBReplica} {
+		must(t, os.PutDBMember(ctx, &core.DBMember{ServiceID: db.ID, EnvironmentID: w.prod, Ordinal: o, NodeID: "node-a", Role: role}))
+		in := &core.Instance{DeploymentID: dep.ID, NodeID: "node-a", Member: o, ContainerID: []string{"old", "elected"}[o], State: core.InstanceHealthy}
+		must(t, os.CreateInstance(ctx, in))
+	}
+	a := &memberAgent{primaryCtr: "elected"}
+	h.s.d.DatabaseAgent = a
+	w.owner.must(200, "POST", base+"/services/"+db.ID+"/data", map[string]any{}, nil)
+	if a.browsed != "elected" {
+		t.Fatalf("browsed %q", a.browsed)
+	}
 }

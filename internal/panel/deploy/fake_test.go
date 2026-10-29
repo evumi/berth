@@ -145,6 +145,11 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 		}
 		if c.DatabaseControl.GetOp() == "promote" {
 			f.mu.Lock()
+			if c.DatabaseControl.GetKind() == "mongodb" {
+				for id := range f.primaries {
+					f.primaries[id] = false
+				}
+			}
 			f.primaries[c.DatabaseControl.GetContainerId()] = true
 			f.mu.Unlock()
 		}

@@ -173,6 +173,7 @@ if [ "$BERTH_ROLE" = replica ]; then
 			echo "berth: waiting for the primary $BERTH_PRIMARY_HOST to copy its data"; rm -rf "$PGDATA"; mkdir -p "$PGDATA"; sleep 3
 		done
 	fi
+	sed -i '/ # berth-fence$/d' "$PGDATA/pg_hba.conf"
 	touch "$PGDATA/standby.signal"
 	conf="$PGDATA/postgresql.auto.conf"
 	touch "$conf"; sed -i '/^primary_conninfo/d' "$conf"
@@ -193,19 +194,19 @@ exec docker-entrypoint.sh postgres -c wal_log_hints=on -c hot_standby=on -c max_
 // (MYSQLD_PARENT_PID; exit code 16 asks for the restart), so the script is that supervisor and
 // forwards docker stop's SIGTERM for a clean shutdown.
 //
-// A replica starts read_only (not super_read_only, which would stop the image initialising a
-// fresh data directory as root), so ProxySQL never takes it for the writer; the agent persists
-// read_only and super_read_only when it fences or promotes a member, and persisted values win
-// over the command line.
+// Every existing data directory starts fenced, regardless of persisted role flags copied by
+// CLONE. Only an explicit panel control operation makes the confirmed primary writable.
+// Fresh directories cannot use super_read_only until image initialization has finished.
 const mysqlMemberScript = `set -eu
 if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /var/lib/mysql/* /var/lib/mysql/.[!.]* 2>/dev/null || true; fi
-ro=OFF
-if [ "$BERTH_ROLE" = replica ]; then ro=ON; fi
+ro=ON
 pid=
 trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null; wait "$pid"; fi; exit 0' TERM INT
 while :; do
+	super=OFF
+	if [ -d /var/lib/mysql/mysql ]; then super=ON; fi
 	MYSQLD_PARENT_PID=$$ docker-entrypoint.sh mysqld --server-id=$((BERTH_MEMBER + 1)) --gtid-mode=ON --enforce-gtid-consistency=ON \
-		--report-host="$BERTH_MEMBER_HOST" --plugin-load-add=mysql_clone.so --read-only="$ro" &
+		--report-host="$BERTH_MEMBER_HOST" --plugin-load-add=mysql_clone.so --persisted-globals-load=OFF --read-only="$ro" --super-read-only="$super" &
 	pid=$!
 	rc=0; wait "$pid" || rc=$?
 	[ "$rc" -eq 16 ] || exit "$rc"
@@ -214,13 +215,14 @@ done`
 // redisMemberScript starts Redis; a replica follows the primary from its first start. Members
 // announce their alias, which FAILOVER TO names the new primary by.
 const redisMemberScript = `set -eu
-if [ "$BERTH_ROLE" = replica ]; then
-	if [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
-	exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD" --masterauth "$REDIS_PASSWORD" \
-		--replica-announce-ip "$BERTH_MEMBER_HOST" --replicaof "$BERTH_PRIMARY_HOST" 6379
-fi
-exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD" --masterauth "$REDIS_PASSWORD" \
-	--replica-announce-ip "$BERTH_MEMBER_HOST"`
+umask 077
+cfg=/data/berth-redis.conf
+esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
+printf 'appendonly yes\nrequirepass "%s"\nmasterauth "%s"\nreplica-announce-ip %s\n' "$(esc "$REDIS_PASSWORD")" "$(esc "$REDIS_PASSWORD")" "$BERTH_MEMBER_HOST" > "$cfg"
+if [ "$BERTH_ROLE" = replica ]; then printf 'replicaof %s 6379\n' "$BERTH_PRIMARY_HOST" >> "$cfg"; fi
+chown redis:redis "$cfg"
+exec docker-entrypoint.sh redis-server "$cfg"`
 
 // mongoMemberScript starts mongod as a member of replica set rs0. Members authenticate to each
 // other with the key in MONGO_REPLICA_KEY (written to a file only mongod can read). The agent

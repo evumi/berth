@@ -3,6 +3,11 @@
 JSON in and out. Times are RFC 3339 UTC; an unset time is sent as `0001-01-01T00:00:00Z` and
 means "absent". IDs are opaque strings (prefix + 20 random base32 chars, e.g. `prj_…`, `svc_…`).
 
+Replicated PostgreSQL, MySQL and Redis databases accept 1–5 total members. MongoDB accepts
+one or 3–5 voting members; two returns 422 because rolling replacement would lose majority.
+MongoDB workbench requests resolve the live primary and return unavailable if election state
+cannot be established.
+
 ## Conventions
 
 - **Auth**: cookie `berth_session` (HttpOnly, Secure when TLS, SameSite=Lax), opaque token whose

@@ -517,13 +517,14 @@ const (
 // node, kept across deployments (containers come and go, the member and its data stay). Exactly
 // one member of a cluster is the primary.
 type DBMember struct {
-	OrgID         string    `json:"org_id"`
-	ServiceID     string    `json:"service_id"`
-	EnvironmentID string    `json:"environment_id"`
-	Ordinal       int       `json:"ordinal"`
-	NodeID        string    `json:"node_id"`
-	Role          DBRole    `json:"role"`
-	CreatedAt     time.Time `json:"created_at"`
+	PromotionPending bool      `json:"promotion_pending,omitempty"`
+	OrgID            string    `json:"org_id"`
+	ServiceID        string    `json:"service_id"`
+	EnvironmentID    string    `json:"environment_id"`
+	Ordinal          int       `json:"ordinal"`
+	NodeID           string    `json:"node_id"`
+	Role             DBRole    `json:"role"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 type Variable struct {

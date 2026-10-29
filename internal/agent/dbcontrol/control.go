@@ -191,11 +191,48 @@ const pgStatusSQL = `SELECT pg_is_in_recovery()::int,
 func planPostgres(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 	switch q.GetOp() {
 	case "status":
-		return &op{steps: []step{psql(env, pgStatusSQL, 10*time.Second)}, parse: parsePgStatus}, nil
+		s := psql(env, pgStatusSQL, 10*time.Second)
+		s.argv[3] = "/var/run/postgresql"
+		return &op{steps: []step{s}, parse: parsePgStatus}, nil
+	case "unfence":
+		clear := step{argv: []string{"sed", "-i", "/ # berth-fence$/d", env["PGDATA"] + "/pg_hba.conf"}, timeout: 5 * time.Second}
+		// Official images default PGDATA when it is omitted from the control environment.
+		if env["PGDATA"] == "" {
+			clear.argv[3] = "/var/lib/postgresql/data/pg_hba.conf"
+		}
+		reload := psql(env, "SELECT pg_reload_conf();\n", 10*time.Second)
+		reload.argv[3] = "/var/run/postgresql"
+		signal := step{argv: []string{"sh", "-c", `set -eu
+kill -HUP "$(head -n 1 "${PGDATA:-/var/lib/postgresql/data}/postmaster.pid")"
+sleep 1`}, timeout: 5 * time.Second}
+		return &op{steps: []step{clear, signal, reload}}, nil
 	case "fence":
-		// The deploy stops the old primary right after (a clean shutdown sends the standbys
-		// everything); the checkpoint makes that shutdown quick.
-		return &op{steps: []step{psql(env, "CHECKPOINT;\n"+pgStatusSQL, 60*time.Second)}, parse: lastLine(parsePgStatus)}, nil
+		// Reject new TCP clients and terminate existing ones before reading the final LSN.
+		// Replication connections remain allowed; the local socket is for this control session.
+		fence := psql(env, `\! sed -i '1i host all all all reject # berth-fence\nlocal all all reject # berth-fence' "$PGDATA/pg_hba.conf"
+\if :SHELL_ERROR
+SELECT 1/0;
+\endif
+DO $fence$
+DECLARE loaded timestamptz := pg_conf_load_time(); attempts int := 0;
+BEGIN
+  PERFORM pg_reload_conf();
+  WHILE pg_conf_load_time() <= loaded LOOP
+    PERFORM pg_sleep(0.05);
+    attempts := attempts + 1;
+    IF attempts >= 100 THEN RAISE EXCEPTION 'configuration reload timed out'; END IF;
+  END LOOP;
+  IF EXISTS (SELECT 1 FROM pg_hba_file_rules WHERE error IS NOT NULL) THEN
+    RAISE EXCEPTION 'invalid client authentication rules';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND NOT pg_terminate_backend(pid, 5000)) THEN
+    RAISE EXCEPTION 'client termination failed';
+  END IF;
+END $fence$;
+CHECKPOINT;
+`+pgStatusSQL, 60*time.Second)
+		fence.argv[3] = "/var/run/postgresql"
+		return &op{steps: []step{fence}, parse: lastLine(parsePgStatus)}, nil
 	case "promote":
 		sql := "SELECT CASE WHEN pg_is_in_recovery() THEN pg_promote(true, 60) ELSE true END;\n" + pgStatusSQL
 		return &op{steps: []step{psql(env, sql, 75*time.Second)}, parse: lastLine(parsePgStatus)}, nil

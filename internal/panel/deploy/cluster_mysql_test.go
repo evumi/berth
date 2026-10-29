@@ -113,7 +113,7 @@ func TestClusterMySQLSwitchoverAbortsWithoutPromotion(t *testing.T) {
 	})
 	d2 := e.queue("svc_x", nil)
 	got := e.wait(d2.ID, core.DeployFailed)
-	if !strings.Contains(got.Error, "after the promotion") {
+	if !strings.Contains(got.Error, "promotion is unresolved") {
 		t.Fatalf("error %q", got.Error)
 	}
 	if p := e.primaryOf("svc_x"); p != 0 {
@@ -122,9 +122,7 @@ func TestClusterMySQLSwitchoverAbortsWithoutPromotion(t *testing.T) {
 	want := []string{
 		"follow>x--m0",
 		"proxy_pause>x--m0", "proxy_pause>x--m0",
-		"fence", "promote", "promote",
-		"proxy_resume>x--m0", "proxy_resume>x--m1",
-		"proxy_resume>x--m0", "proxy_resume>x--m1",
+		"fence", "promote",
 	}
 	if c := e.controls(); !slices.Equal(c, want) {
 		t.Fatalf("controls\n got %v\nwant %v", c, want)
@@ -185,8 +183,7 @@ func TestClusterMySQLScaleDown(t *testing.T) {
 		t.Fatalf("members %+v", ms)
 	}
 	live := e.live("svc_x")
-	if len(live[0]) != 1 || len(live[1]) != 0 || len(live[2]) != 0 || len(live[databases.ProxyMember]) != 1 ||
-		live[databases.ProxyMember][0].NodeID != ms[0].NodeID {
+	if len(live[0]) != 1 || len(live[1]) != 0 || len(live[2]) != 0 || len(live[databases.ProxyMember]) != 3 {
 		t.Fatalf("live %+v", live)
 	}
 	want := []string{"proxy_pause>x--m0", "proxy_pause>x--m0", "proxy_pause>x--m0", "promote",

@@ -116,7 +116,7 @@ func TestClusterBootstrap(t *testing.T) {
 			t.Errorf("member %s env %v", m, env)
 		}
 	}
-	if c := e.controls(); len(c) != 0 {
+	if c := e.controls(); !slices.Equal(c, []string{"unfence"}) {
 		t.Fatalf("a new cluster needs no switchover: %v", c)
 	}
 }
@@ -150,7 +150,7 @@ func TestClusterRollingSwitchover(t *testing.T) {
 	}
 	live := e.live("svc_pg")
 	for m, is := range live {
-		if len(is) != 1 && m != databases.ProxyMember || is[0].DeploymentID != d2.ID {
+		if m != databases.ProxyMember && (len(is) != 1 || is[0].DeploymentID != d2.ID) {
 			t.Fatalf("member %d instances %+v", m, is)
 		}
 	}
@@ -168,6 +168,10 @@ func TestClusterMigratesSingleCopy(t *testing.T) {
 	svc := pgCluster(e, "svc_pg", 1)
 	ctx := context.Background()
 	os := e.st.Org(e.org)
+	svc.Command = nil
+	if err := os.UpdateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
 	legacyDep := &core.Deployment{ID: "dep_legacy", ProjectID: e.proj, ServiceID: svc.ID, EnvironmentID: e.env, Status: core.DeployLive}
 	if err := os.CreateDeployment(ctx, legacyDep); err != nil {
 		t.Fatal(err)
@@ -191,7 +195,7 @@ func TestClusterMigratesSingleCopy(t *testing.T) {
 	}
 	runs := e.agents.cmds("run")
 	if len(runs) != 2 || runs[0].node != "node2" || runs[0].msg.GetRun().GetVolumes()[0].GetName() != dockerVolumeName(e.org, svc.ID, e.env, "data") ||
-		runs[1].msg.GetRun().GetImage() != databases.PgBouncerImage {
+		runs[1].msg.GetRun().GetImage() != databases.PgBouncerImage || !slices.Equal(runs[0].msg.GetRun().GetCommand(), databases.MemberCommand("postgres")) {
 		t.Fatalf("runs %v", runs)
 	}
 	if !strings.Contains(e.events(d.ID), "needs one restart") {
@@ -208,7 +212,7 @@ func TestClusterSingleMemberRestartsUnderPause(t *testing.T) {
 	e.agents.reset()
 	d2 := e.queue("svc_pg", nil)
 	e.wait(d2.ID, core.DeployLive)
-	if got, want := e.controls(), []string{"proxy_pause", "proxy_primary>pg--m0", "proxy_resume"}; !slices.Equal(got, want) {
+	if got, want := e.controls(), []string{"proxy_pause", "unfence", "proxy_primary>pg--m0", "proxy_resume"}; !slices.Equal(got, want) {
 		t.Fatalf("controls %v", got)
 	}
 	// The pause comes before the member's stop, the resume after its start.
@@ -247,8 +251,7 @@ func TestClusterScaleDown(t *testing.T) {
 		t.Fatalf("members %+v", ms)
 	}
 	live := e.live("svc_pg")
-	if len(live[0]) != 1 || len(live[1]) != 0 || len(live[2]) != 0 || len(live[databases.ProxyMember]) != 1 ||
-		live[databases.ProxyMember][0].NodeID != ms[0].NodeID {
+	if len(live[0]) != 1 || len(live[1]) != 0 || len(live[2]) != 0 || len(live[databases.ProxyMember]) != 3 {
 		t.Fatalf("live %+v", live)
 	}
 }
@@ -298,7 +301,7 @@ func TestClusterSwitchoverAbortsWithoutCatchUp(t *testing.T) {
 	if p := e.primaryOf("svc_pg"); p != 0 {
 		t.Fatalf("primary %d", p)
 	}
-	want := []string{"proxy_pause", "proxy_pause", "fence", "proxy_primary>pg--m0", "proxy_resume", "proxy_primary>pg--m0", "proxy_resume"}
+	want := []string{"proxy_pause", "proxy_pause", "fence", "unfence", "proxy_primary>pg--m0", "proxy_resume", "proxy_primary>pg--m0", "proxy_resume"}
 	if c := e.controls(); !slices.Equal(c, want) {
 		t.Fatalf("controls\n got %v\nwant %v", c, want)
 	}

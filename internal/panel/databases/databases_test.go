@@ -271,3 +271,13 @@ func TestDefaultBackupHourMidnight(t *testing.T) {
 		}
 	}
 }
+
+func TestMongoVotingMemberCount(t *testing.T) {
+	for _, n := range []int{1, 2, 3, 4, 5} {
+		s := core.Service{Replicas: n, Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "mongodb"}}
+		err := Normalize(&s)
+		if (err != nil) != (n == 2) {
+			t.Fatalf("members %d: %v", n, err)
+		}
+	}
+}

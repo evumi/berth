@@ -16,7 +16,7 @@ var env = map[string]string{
 
 func TestPlansKeepSecretsOutOfArgv(t *testing.T) {
 	ops := map[string][]string{
-		"postgres": {"status", "fence", "promote", "follow", "proxy_pause", "proxy_resume", "proxy_primary"},
+		"postgres": {"status", "unfence", "fence", "promote", "follow", "proxy_pause", "proxy_resume", "proxy_primary"},
 		"mysql":    {"status", "fence", "promote", "follow", "clone", "proxy_pause", "proxy_resume"},
 		"redis":    {"status", "fence", "handover", "promote", "follow"},
 		"mongodb":  {"status", "rs_sync", "promote"},
@@ -108,5 +108,29 @@ func TestParse(t *testing.T) {
 	}
 	if _, err := parsePgStatus([]byte("ERROR")); err == nil {
 		t.Error("garbage parsed")
+	}
+}
+
+func TestPostgresFenceClosesClientPaths(t *testing.T) {
+	p, err := planPostgres(&agentpb.DatabaseControl{Op: "fence"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 1 || !strings.Contains(p.steps[0].stdin, "host all all all reject") || !strings.Contains(p.steps[0].stdin, "local all all reject") {
+		t.Fatal("TCP clients not blocked")
+	}
+	s := p.steps[0]
+	if s.argv[3] != "/var/run/postgresql" || !strings.Contains(s.stdin, "pg_terminate_backend(pid, 5000)") || strings.Index(s.stdin, "pg_terminate_backend") > strings.Index(s.stdin, "CHECKPOINT") {
+		t.Fatal("fence position sampled before clients finish")
+	}
+}
+
+func TestPostgresUnfenceReloadsBeforeConnecting(t *testing.T) {
+	p, err := planPostgres(&agentpb.DatabaseControl{Op: "unfence"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 3 || p.steps[0].argv[0] != "sed" || !strings.Contains(strings.Join(p.steps[1].argv, " "), "kill -HUP") || p.steps[2].argv[0] != "psql" {
+		t.Fatal("must reload the socket fence before connecting")
 	}
 }
