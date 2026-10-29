@@ -52,7 +52,7 @@ func (p *UpdateCredentials) configured() bool {
 }
 
 func (p *UpdateCredentials) List(ctx context.Context, repo string) (updates.AppInstallations, error) {
-	out := updates.AppInstallations{Configured: p.configured(), Items: []updates.AppInstallation{}}
+	out := updates.AppInstallations{Configured: p.configured(), Items: []updates.AppInstallation{}, Connections: []updates.AppConnection{}}
 	orgID, installs, err := p.bound(ctx)
 	out.OrgID = orgID
 	if err != nil {
@@ -61,13 +61,15 @@ func (p *UpdateCredentials) List(ctx context.Context, repo string) (updates.AppI
 	if !out.Configured || !ValidRepoName(repo) {
 		return out, nil
 	}
+	// A permission recheck must see grants changed on GitHub before a webhook arrives.
 	for _, in := range installs {
-		item, _, err := p.candidate(ctx, repo, in, 0, false)
+		candidate, err := p.candidate(ctx, repo, in, 0, true)
 		if err != nil {
 			return out, err
 		}
-		if item.InstallationID != 0 {
-			out.Items = append(out.Items, item)
+		out.Connections = append(out.Connections, updates.AppConnection{InstallationID: in.InstallationID, Account: candidate.installation.Account, Status: candidate.status})
+		if candidate.status == "ready" {
+			out.Items = append(out.Items, candidate.installation)
 		}
 	}
 	sort.Slice(out.Items, func(i, j int) bool { return out.Items[i].InstallationID < out.Items[j].InstallationID })
@@ -89,18 +91,18 @@ func (p *UpdateCredentials) Resolve(ctx context.Context, repo string, installati
 		if installationID != 0 && in.InstallationID != installationID {
 			continue
 		}
-		item, tok, err := p.candidate(ctx, repo, in, repoID, refresh)
+		candidate, err := p.candidate(ctx, repo, in, repoID, refresh)
 		// Uncertain eligibility cannot silently select a different installation.
 		if err != nil {
 			return updates.AppInstallation{}, "", err
 		}
-		if item.InstallationID == 0 {
+		if candidate.status != "ready" {
 			continue
 		}
 		if chosen.InstallationID != 0 {
 			return updates.AppInstallation{}, "", &updates.CheckError{Code: updates.CodeAppAmbiguous, Msg: "multiple installations in the platform team can read " + repo + "; select one in Update credentials"}
 		}
-		chosen, token = item, tok
+		chosen, token = candidate.installation, candidate.token
 	}
 	if chosen.InstallationID == 0 {
 		return chosen, "", appUnavailable(repo)
@@ -121,33 +123,50 @@ func (p *UpdateCredentials) Resolve(ctx context.Context, repo string, installati
 	return updates.AppInstallation{}, "", appUnavailable(repo)
 }
 
-func (p *UpdateCredentials) candidate(ctx context.Context, repo string, in core.GitHubInstallation, repoID int64, refresh bool) (updates.AppInstallation, string, error) {
+type updateCandidate struct {
+	installation updates.AppInstallation
+	status       string
+	token        string
+}
+
+func (p *UpdateCredentials) candidate(ctx context.Context, repo string, in core.GitHubInstallation, repoID int64, refresh bool) (updateCandidate, error) {
+	result := updateCandidate{installation: updates.AppInstallation{InstallationID: in.InstallationID, Account: in.AccountLogin}, status: "missing"}
 	if refresh {
 		p.app.Forget(in.InstallationID)
 	}
 	// Fetch fresh so suspension and permission changes apply even to cached tokens.
 	inst, err := p.app.Installation(ctx, in.InstallationID)
 	if err != nil {
-		return updates.AppInstallation{}, "", candidateError(err)
+		return result, candidateError(err)
 	}
-	if inst.SuspendedAt != nil || (inst.Permissions["contents"] != "read" && inst.Permissions["contents"] != "write") {
-		return updates.AppInstallation{}, "", nil
+	result.installation.Account = inst.Account.Login
+	if inst.SuspendedAt != nil {
+		result.status = "suspended"
+		return result, nil
+	}
+	if inst.Permissions["contents"] != "read" && inst.Permissions["contents"] != "write" {
+		result.status = "contents_missing"
+		return result, nil
 	}
 	repos, err := p.app.InstallationRepos(ctx, in.InstallationID)
 	if err != nil {
-		return updates.AppInstallation{}, "", candidateError(err)
+		return result, candidateError(err)
 	}
+	result.status = "repository_missing"
 	for _, r := range repos {
 		if !strings.EqualFold(r.FullName, repo) || r.ID <= 0 || (repoID != 0 && repoID != r.ID) {
 			continue
 		}
 		tok, err := p.app.InstallationToken(ctx, in.InstallationID, []int64{r.ID}, PermClone)
 		if err != nil {
-			return updates.AppInstallation{}, "", candidateError(err)
+			result.status = "missing"
+			return result, candidateError(err)
 		}
-		return updates.AppInstallation{InstallationID: in.InstallationID, RepoID: r.ID, Account: inst.Account.Login}, tok, nil
+		result.installation.RepoID = r.ID
+		result.status, result.token = "ready", tok
+		return result, nil
 	}
-	return updates.AppInstallation{}, "", nil
+	return result, nil
 }
 
 func candidateError(err error) error {

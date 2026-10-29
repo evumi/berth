@@ -96,6 +96,8 @@ export function useAnnounceGitHubReturn(org: string, returned: GitHubReturn | nu
       toast(returned.github === 'connected' ? t.github.connectedToast : t.github.updatedToast)
       void qc.invalidateQueries({ queryKey: qk.githubRepos(org) })
       void qc.invalidateQueries({ queryKey: qk.githubInstallations(org) })
+      void qc.invalidateQueries({ queryKey: ['update-app-installations'] })
+      void qc.invalidateQueries({ queryKey: qk.updates })
     } else if (returned.github === 'error') toast(t.github.errorTitle, 'danger')
   }, [returned, org, qc, t])
 }
@@ -162,14 +164,7 @@ export function ConnectGitHubEmpty({ org, canConnect, returnTo }: { org: string;
         <p className="mt-1 font-desc text-base text-subtitle">{t.github.connectHint}</p>
       </div>
       <ConnectGitHubButton org={org} returnTo={returnTo} size="lg" disabled={!canConnect} />
-      <ol className="grid w-full max-w-2xl gap-2 text-left sm:grid-cols-3">
-        {t.github.steps.map((s, i) => (
-          <li key={s} className="flex gap-2.5 rounded-lg border border-border-light bg-fill-weak p-3">
-            <span className="grid size-6 shrink-0 place-items-center rounded-full bg-fill text-xs font-medium text-subtitle">{i + 1}</span>
-            <span className="font-desc text-sm text-subtitle">{s}</span>
-          </li>
-        ))}
-      </ol>
+      <p className="max-w-xl font-desc text-sm text-description">{t.github.alreadyInstalled}</p>
     </div>
   )
 }
@@ -177,7 +172,7 @@ export function ConnectGitHubEmpty({ org, canConnect, returnTo }: { org: string;
 /** Not a platform admin and no app: who to ask, and a link to give them. */
 export function AskAdminForGitHub({ org }: { org: string }) {
   const t = useT()
-  const link = typeof window === 'undefined' ? '' : `${window.location.origin}/o/${org}/settings/platform?section=github`
+  const link = typeof window === 'undefined' ? '' : `${window.location.origin}/o/${org}/settings/git?section=app`
   return (
     <div className="flex gap-3 p-5" data-testid="github-ask-admin">
       <IconTile>
@@ -397,6 +392,8 @@ function InstallationRow({
       toast(t.github.unlinked)
       void qc.invalidateQueries({ queryKey: qk.githubInstallations(org) })
       void qc.invalidateQueries({ queryKey: qk.githubRepos(org) })
+      void qc.invalidateQueries({ queryKey: ['update-app-installations'] })
+      void qc.invalidateQueries({ queryKey: qk.updates })
     },
     onError: (e) => {
       setConfirm(false)
@@ -486,11 +483,13 @@ export function GitHubCard({
   canConnect,
   canUnlink,
   returned,
+  returnTo,
 }: {
   org: string
   canConnect: boolean
   canUnlink: boolean
   returned?: GitHubReturn | null
+  returnTo?: string
 }) {
   const t = useT()
   const { configured, installs, repos } = useGitHub(org)
@@ -509,10 +508,10 @@ export function GitHubCard({
           </span>
         }
         description={t.github.connectionsSubtitle}
-        actions={configured && list.length > 0 ? <ConnectGitHubButton org={org} variant="secondary" label={t.github.addMore} disabled={!canConnect} /> : null}
+        actions={configured && list.length > 0 ? <ConnectGitHubButton org={org} returnTo={returnTo} variant="secondary" label={t.github.addMore} disabled={!canConnect} /> : null}
       />
       <GitHubReturnCallout returned={returned} className="mx-5 mt-4" />
-      <GitHubGate org={org} canConnect={canConnect}>
+      <GitHubGate org={org} canConnect={canConnect} returnTo={returnTo}>
         <ul className="mt-4 divide-y divide-border-light border-t border-border-light">
           {list.map((i) => (
             <InstallationRow key={i.installation_id} org={org} inst={i} repos={byInst.get(i.installation_id) ?? []} canUnlink={canUnlink} />

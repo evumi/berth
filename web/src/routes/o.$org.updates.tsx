@@ -24,6 +24,7 @@ import { cn, fmtBytes } from '@/lib/utils'
 import { PANEL_STEPS, fmtVersion, isActive, parseNotes, restartPending, updateCheckState, updateErrorKey, validWindowTime } from '@/lib/updates'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
+import { GitUpdateAccessDetails, updateAppAccessQuery } from '@/components/git-update-access'
 import { ErrorState, PageHeader } from '@/components/common'
 import { useUpdatedPanelReload } from '@/components/app-recovery'
 import { CodeBlock } from '@/components/code-block'
@@ -109,6 +110,7 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
     mutationFn: api.checkUpdates,
     onSuccess: (r) => {
       qc.setQueryData(qk.updates, r)
+      void qc.invalidateQueries({ queryKey: ['update-app-installations'] })
       if (updateCheckState(r) === 'error') toast(t.updates.errors[updateErrorKey(r.error_code)], 'danger')
       else toast(t.updates.checked)
     },
@@ -188,10 +190,10 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
               tone="danger"
               title={t.updates.errors[errKey]}
             >
-              <span className="font-mono text-xs [overflow-wrap:anywhere]">{s.error}</span>
+              {!errKey.startsWith('app_') && <span className="font-mono text-xs [overflow-wrap:anywhere]">{s.error}</span>}
               {(['token_missing', 'token_invalid', 'app_unavailable', 'app_ambiguous'].includes(errKey)) && (
                 <div className="mt-2">
-                  <Button size="sm" variant="outline" onClick={() => document.getElementById(errKey.startsWith('app_') ? 'upd-app' : 'upd-token')?.focus()}>
+                  <Button size="sm" variant="outline" onClick={() => document.getElementById(errKey.startsWith('app_') ? 'upd-app-access' : 'upd-token')?.focus()}>
                     {errKey.startsWith('app_') ? t.updates.token.configureApp : t.updates.token.configure}
                   </Button>
                 </div>
@@ -714,7 +716,7 @@ function TokenCard({ s }: { s: UpdateStatus }) {
   const st = s.settings
   const fieldErr = set.error instanceof ApiError && set.error.field === 'token' ? t.updates.token.invalid : undefined
   const savedHere = st.token_set && st.token_source === 'settings'
-  const installations = useQuery({ queryKey: ['update-app-installations'], queryFn: api.updateAppInstallations, staleTime: 30_000 })
+  const installations = useQuery(updateAppAccessQuery())
   const chooseApp = useMutation({
     mutationFn: (id: number) => api.patchUpdateSettings({ app_installation_id: id }),
     onSuccess: async (r) => {
@@ -743,19 +745,19 @@ function TokenCard({ s }: { s: UpdateStatus }) {
         }
         description={t.updates.token.description}
       />
-      <CardBody className="flex flex-col gap-3 px-5 pt-4">
+      <CardBody id="upd-app-access" tabIndex={-1} className="flex flex-col gap-3 rounded-md px-5 pt-4 focus-visible:outline-2 focus-visible:outline-focus">
         {st.token_source === 'app' && <Callout tone="ok">{t.updates.token.usingApp(st.app_account || '', st.app_selected_installation_id || 0)}</Callout>}
         <Field label={t.updates.token.appLabel} htmlFor="upd-app" hint={t.updates.token.appHint}>
-          <NativeSelect id="upd-app" value={selectedApp} disabled={chooseApp.isPending} aria-busy={installations.isPending} onChange={(e) => { if (!installations.isPending) chooseApp.mutate(Number(e.target.value)) }}>
+          <NativeSelect id="upd-app" value={selectedApp} disabled={chooseApp.isPending || installations.isPending || !!installations.error} aria-busy={installations.isPending} onChange={(e) => { if (!installations.isPending) chooseApp.mutate(Number(e.target.value)) }}>
             <option value={0}>{t.updates.token.appAuto}</option>
             {savedAppMissing && <option value={selectedApp}>{t.updates.token.appMissing(selectedApp)}</option>}
             {choices?.items.map((i) => <option key={i.installation_id} value={i.installation_id}>{i.account} · #{i.installation_id}</option>)}
           </NativeSelect>
         </Field>
         {installations.error && <Callout tone="warn">{errorText(t, installations.error)}</Callout>}
-        {choices && choices.items.length === 0 && <p className="font-desc text-sm text-description">{t.updates.token.appEmpty(s.settings.repo)}</p>}
+        {choices && <GitUpdateAccessDetails access={choices} repo={s.settings.repo} />}
         <div className="flex flex-wrap items-center gap-3">
-          {choices?.org_id && <a href={`/o/${choices.org_id}/settings`} className="text-sm text-subtitle underline underline-offset-4">{t.updates.token.appManage}</a>}
+          {choices?.org_id && <a href={`/o/${choices.org_id}/settings/git`} className="text-sm text-subtitle underline underline-offset-4">{t.updates.token.appManage}</a>}
           <Button size="sm" variant="ghost" loading={installations.isFetching} onClick={() => void installations.refetch()}>{t.updates.token.appRefresh}</Button>
         </div>
       </CardBody>

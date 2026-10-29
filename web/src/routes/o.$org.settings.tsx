@@ -8,9 +8,9 @@ export const Route = createFileRoute('/o/$org/settings')({
 
 function SettingsLayout() {
   const t = useT()
-  const system = useLocation({select: (location) => location.pathname.endsWith('/settings/system')})
+  const path = useLocation({select: (location) => location.pathname})
   return <>
-    <PageHeader title={system ? t.orgSettings.tabs.system : t.orgSettings.title} />
+    <PageHeader title={path.endsWith('/settings/system') ? t.orgSettings.tabs.system : path.endsWith('/settings/git') ? t.github.settingsTitle : t.orgSettings.title} />
     <div className="flex min-w-0 flex-col gap-6"><Outlet /></div>
   </>
 }

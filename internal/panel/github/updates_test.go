@@ -147,3 +147,60 @@ func TestUpdateCredentialsAmbiguousAndAPIHost(t *testing.T) {
 		t.Fatalf("uncertain candidate silently skipped: %v", err)
 	}
 }
+
+func TestUpdateAccessExplainsConnectedButUnauthorized(t *testing.T) {
+	ctx := context.Background()
+	gh := githubtest.New(t)
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "b.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	platform, tenant := mkOrg(t, db, "platform"), mkOrg(t, db, "tenant")
+	for _, binding := range []struct {
+		org     string
+		id      int64
+		account string
+	}{
+		{platform.ID, 100, "personal"}, {tenant.ID, 200, "other-tenant"},
+	} {
+		gh.AddInstallation(binding.id, binding.account, time.Now(), githubtest.Repo{ID: 11, FullName: binding.account + "/app"})
+		if err := db.Org(binding.org).AddInstallation(ctx, &core.GitHubInstallation{InstallationID: binding.id, AccountLogin: binding.account}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := github.NewUpdateCredentials(newApp(t, gh, &clock{t: time.Now()}), db, gh.URL)
+	assertStatus := func(status string, eligible bool) {
+		t.Helper()
+		result, err := p.List(ctx, "evumi/berth")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Connections) != 1 || result.Connections[0].InstallationID != 100 || result.Connections[0].Account != "personal" || result.Connections[0].Status != status {
+			t.Fatalf("diagnostics: %+v, want %s (platform only)", result, status)
+		}
+		if (len(result.Items) == 1) != eligible {
+			t.Fatalf("eligible items: %+v", result.Items)
+		}
+		encoded, err := json.Marshal(result)
+		if err != nil || strings.Contains(string(encoded), "ghs_") || strings.Contains(string(encoded), "other-tenant") {
+			t.Fatalf("unsafe response: %s, %v", encoded, err)
+		}
+	}
+	assertStatus("repository_missing", false)
+	// A grant must be visible immediately on recheck, even before an installation webhook.
+	gh.AddInstallation(100, "personal", time.Now(), githubtest.Repo{ID: 22, FullName: "evumi/berth"})
+	assertStatus("ready", true)
+	gh.SetContentsPermission(100, "")
+	assertStatus("contents_missing", false)
+	gh.SetContentsPermission(100, "read")
+	gh.SetSuspended(100, true)
+	assertStatus("suspended", false)
+	gh.RemoveInstallation(100)
+	assertStatus("missing", false)
+	for _, request := range gh.TokenRequests() {
+		if request.InstallationID != 100 {
+			t.Fatal("tenant installation consulted")
+		}
+	}
+}

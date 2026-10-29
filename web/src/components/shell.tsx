@@ -547,6 +547,7 @@ function useOrgTabs(org: string): TabItem[] {
   items.push(
       { to: '/o/$org/settings', label: t.orgSettings.tabs.general, icon: SlidersHorizontal, exact: true, nested: true },
 
+      { to: '/o/$org/settings/git', label: t.github.settingsTitle, icon: GitPullRequest, nested: true },
       { to: '/o/$org/settings/notifications', label: t.orgSettings.tabs.notifications, icon: Monitor, nested: true },
       { to: '/o/$org/settings/backups', label: t.orgSettings.tabs.backups, icon: Archive, nested: true },
     )

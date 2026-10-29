@@ -441,7 +441,7 @@ on('GET', '/orgs/:org/github/repos', (m) => {
 on('POST', '/orgs/:org/github/connect', (m, b) => {
   if (!ghConfigured) return ghUnavailable()
   if (roleOverride === 'viewer') return err(403, 'forbidden', 'member role required')
-  const ret = typeof b?.return_to === 'string' && b.return_to.startsWith(`/o/${m[1]}/`) ? b.return_to : `/o/${m[1]}/settings`
+  const ret = typeof b?.return_to === 'string' && b.return_to.startsWith(`/o/${m[1]}/`) ? b.return_to : `/o/${m[1]}/settings/git`
   return json(200, { url: `https://github.com/apps/berth-harbor/installations/new?state=mock&return=${encodeURIComponent(ret)}` })
 })
 
@@ -455,10 +455,10 @@ export function simulateGitHub(url: string): string | null {
   if (u.pathname === '/api/v1/github/manifest/form') {
     sessionStorage.setItem('berth_mock_gh', 'none')
     sessionStorage.setItem('berth_mock_ghapp', 'ui')
-    return `/o/${u.searchParams.get('org') ?? 'org_harbor'}/settings/platform?github_app=created`
+    return `/o/${u.searchParams.get('org') ?? 'org_harbor'}/settings/git?github_app=created`
   }
   if (u.pathname.endsWith('/installations/new')) {
-    const ret = u.searchParams.get('return') ?? '/o/org_harbor/settings'
+    const ret = u.searchParams.get('return') ?? '/o/org_harbor/settings/git'
     if (sessionStorage.getItem('berth_mock_ghsim') === 'deny') return `${ret}?github=error&reason=not_accessible`
     sessionStorage.setItem('berth_mock_gh', 'connected')
     return `${ret}?github=connected`
@@ -1731,6 +1731,7 @@ if (updMode === 'token_missing') {
 const updateAppItems = ['app', 'app_ambiguous'].includes(updMode)
   ? [{ installation_id: 100, repo_id: 11, account: 'evumi' }, ...(updMode === 'app_ambiguous' ? [{ installation_id: 101, repo_id: 11, account: 'evumi-backup' }] : [])]
   : []
+if (updMode === 'app_unavailable') Object.assign(U, { available: false, signed: false, error: 'connect an active installation with Contents: read access', error_code: 'app_unavailable' })
 if (updMode === 'app') Object.assign(U.settings, { token_set: true, token_source: 'app', token_last4: '', app_selected_installation_id: 100, app_account: 'evumi' })
 if (updMode === 'app_ambiguous') {
   Object.assign(U.settings, { token_set: false, token_source: '', token_last4: '' })
@@ -1801,7 +1802,13 @@ const updReply = () => {
   return json(200, s)
 }
 on('GET', '/updates', () => updGuard() ?? updReply())
-on('GET', '/updates/github-installations', () => updGuard() ?? json(200, { configured: true, org_id: 'org_harbor', items: updateAppItems }))
+on('GET', '/updates/github-installations', () => updGuard() ?? json(200, {
+  configured: ghConfigured, org_id: 'org_harbor', items: ghConfigured ? updateAppItems : [],
+  connections: ghConfigured ? (updateAppItems.length ? updateAppItems.map((i) => ({ ...i, status: 'ready' })) : ghInstalls.map((i) => ({
+    installation_id: i.installation_id, account: i.account_login,
+    status: i.status === 'active' ? 'repository_missing' : i.status === 'suspended' ? 'suspended' : 'missing',
+  }))) : [],
+}))
 on('POST', '/updates/check', () => {
   const g = updGuard()
   if (g) return g

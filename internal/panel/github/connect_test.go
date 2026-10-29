@@ -114,7 +114,7 @@ func TestConnectVerifiesTheGitHubUser(t *testing.T) {
 		return app.CompleteOAuth(ctx, db, stateOf(t, r.AuthorizeURL), gh.OAuthCode(login, callback), user, s, callback, allow)
 	}
 	res, err = connect(a.ID, "usr_1", sess, 100, "octocat")
-	if err != nil || res.Installation == nil || res.Installation.InstallationID != 100 || res.Installation.OrgID != a.ID || res.ReturnTo != "/o/"+a.ID+"/settings" {
+	if err != nil || res.Installation == nil || res.Installation.InstallationID != 100 || res.Installation.OrgID != a.ID || res.ReturnTo != "/o/"+a.ID+"/settings/git" {
 		t.Fatalf("connect: %+v %v", res, err)
 	}
 	if gh.LiveUserTokens() != 0 || len(gh.Revoked()) == 0 {
@@ -152,10 +152,10 @@ func TestConnectVerifiesTheGitHubUser(t *testing.T) {
 	}
 	// Return paths are panel paths of the same org only.
 	for in, want := range map[string]string{
-		"https://evil.example.com":       "/o/" + a.ID + "/settings",
-		"//evil.example.com/o/x":         "/o/" + a.ID + "/settings",
-		"/o/" + b.ID + "/settings":       "/o/" + a.ID + "/settings",
-		"/o/" + a.ID + "/../../x":        "/o/" + a.ID + "/settings",
+		"https://evil.example.com":       "/o/" + a.ID + "/settings/git",
+		"//evil.example.com/o/x":         "/o/" + a.ID + "/settings/git",
+		"/o/" + b.ID + "/settings":       "/o/" + a.ID + "/settings/git",
+		"/o/" + a.ID + "/../../x":        "/o/" + a.ID + "/settings/git",
 		"/o/" + a.ID + "/projects/p/new": "/o/" + a.ID + "/projects/p/new",
 	} {
 		if got := github.SafeReturn(in, a.ID); got != want {

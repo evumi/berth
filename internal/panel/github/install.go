@@ -44,10 +44,10 @@ var ErrNotConfigured = errors.New("the GitHub App is not configured")
 var returnRe = regexp.MustCompile(`^/o/[A-Za-z0-9_-]{1,64}(/[A-Za-z0-9_.-]{1,128}){0,6}/?$`)
 
 // SafeReturn returns p when it is a panel path inside org orgID ("/o/<org>/..."), else the
-// org's settings page. It never returns an absolute URL, so a state cannot redirect off the
+// org's Git settings page. It never returns an absolute URL, so a state cannot redirect off the
 // panel.
 func SafeReturn(p, orgID string) string {
-	def := "/o/" + orgID + "/settings"
+	def := "/o/" + orgID + "/settings/git"
 	if p == "" || !returnRe.MatchString(p) || strings.Contains(p, "..") || !strings.HasPrefix(p, "/o/"+orgID+"/") && p != "/o/"+orgID {
 		return def
 	}

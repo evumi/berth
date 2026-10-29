@@ -963,10 +963,13 @@ export interface UpdateSettings {
   app_account?: string
 }
 
+export type UpdateAppAccess = 'ready' | 'repository_missing' | 'contents_missing' | 'suspended' | 'missing'
+
 export interface UpdateAppInstallations {
   configured: boolean
   org_id: string
   items: { installation_id: number; repo_id: number; account: string }[]
+  connections?: { installation_id: number; account: string; status: UpdateAppAccess }[]
 }
 
 export interface UpgradeProgress {

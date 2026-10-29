@@ -266,14 +266,15 @@ test('the same screens in Chinese', async () => {
 })
 
 test('no GitHub App yet: the admin is offered to create one, nothing else breaks', async () => {
-  await page.goto(`/o/${orgId}/settings`)
-  const card = page.getByTestId('github-card')
-  await expect(card.getByText('Create the GitHub App first')).toBeVisible()
-  await expect(card.getByTestId('github-create-open')).toBeVisible()
-  await expect(card.getByTestId('github-connect')).toHaveCount(0)
-  // Quota usage is computed from the services the org has (1 so far, platform defaults).
-  await expect(page.getByTestId('quota-usage').getByText('1 of 50')).toBeVisible()
+  await page.goto(`/o/${orgId}/settings/git`)
+  const card = page.getByTestId('github-app-card')
+  await expect(card.getByTestId('github-create-app')).toBeVisible()
+  await expect(card.getByTestId('github-create-submit')).toBeVisible()
+  await expect(page.getByTestId('github-connect')).toHaveCount(0)
   await shot('17-settings-github-not-configured')
+  await page.goto(`/o/${orgId}/settings`)
+  // Quota usage remains in general team settings.
+  await expect(page.getByTestId('quota-usage').getByText('1 of 50')).toBeVisible()
   await page.goto(`/o/${orgId}/projects/${projectId}/new`)
   await expect(page.getByLabel('Repository URL')).toBeVisible()
   await expect(page.getByRole('radiogroup', { name: 'Repositories' })).toHaveCount(0)

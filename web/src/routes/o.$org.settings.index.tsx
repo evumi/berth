@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
-import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
@@ -16,8 +16,7 @@ import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
-import { GitHubCard, useAnnounceGitHubReturn, type GitHubReturn } from '@/components/github'
-import { githubReturnSearch, toReturn, type GitHubReturnSearch } from '@/lib/github-nav'
+import { githubReturnSearch, type GitHubReturnSearch } from '@/lib/github-nav'
 import { QuotaUsage } from '@/components/quota'
 
 // Settings sections: a bordered card with a title, a description, the fields, and a footer bar
@@ -31,6 +30,9 @@ export type SettingsSearch = GitHubReturnSearch
 
 export const Route = createFileRoute('/o/$org/settings/')({
   validateSearch: (s: Record<string, unknown>): SettingsSearch => githubReturnSearch(s),
+  beforeLoad: ({ search, params }) => {
+    if (search.github) throw redirect({ to: '/o/$org/settings/git', params, search, replace: true })
+  },
   loader: ({ context, params }) => context.queryClient.ensureQueryData(q.org(params.org)),
   ...pageDefaults,
   pendingComponent: SettingsSkeleton,
@@ -45,32 +47,11 @@ const toValues = (o: Org) => ({
   max_previews: String(o.max_previews),
 })
 
-let handledReturn: { href: string; r: GitHubReturn } | null = null
-
 function OrgSettingsPage() {
   const t = useT()
   const { org } = Route.useParams()
-  const search = Route.useSearch()
-  const navigate = useNavigate({ from: Route.fullPath })
   const role = useOrgRole(org)
   const qc = useQueryClient()
-  // The GitHub redirect lands here once: keep its outcome on screen, then drop it from the URL
-  // so a reload does not repeat the toast.
-  const [returned, setReturned] = React.useState<GitHubReturn | null>(null)
-  React.useEffect(() => {
-    if (!search.github) return
-    // The page can mount twice while the redirect settles; announce the outcome once.
-    if (handledReturn?.href === location.href) {
-      setReturned(handledReturn.r)
-      return
-    }
-    const r = toReturn(search)!
-    handledReturn = { href: location.href, r }
-    setReturned(r)
-    navigate({ search: {}, replace: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search.github])
-  useAnnounceGitHubReturn(org, returned)
   const isOwner = can(role, 'owner')
   // Quotas bound what an org may use, so only a platform admin may change them (docs/API.md).
   const canQuota = useMe().platform_admin
@@ -176,7 +157,6 @@ function OrgSettingsPage() {
         {canQuota && isOwner && <Card>{footer(t.orgSettings.quotasHint, 'rounded-lg border-t-0')}</Card>}
       </form>
       <TerminalCard org={org} enabled={data.terminal_for_members} canEdit={isOwner} />
-      <GitHubCard org={org} canConnect={can(role, 'member')} canUnlink={isOwner} returned={returned} />
     </>
   )
 }

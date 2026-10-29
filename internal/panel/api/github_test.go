@@ -201,7 +201,7 @@ func TestGitHubAppFromUIAndConnect(t *testing.T) {
 		t.Fatalf("no session: %d %s", st, loc)
 	}
 	st, loc := c.browse("/github/manifest/callback?code=" + code + "&state=" + start.State)
-	if st != 303 || loc != "/o/"+w.orgA+"/settings/platform?github_app=created" {
+	if st != 303 || loc != "/o/"+w.orgA+"/settings/git?github_app=created" {
 		t.Fatalf("created: %d %s", st, loc)
 	}
 	if st, loc := c.browse("/github/manifest/callback?code=" + code + "&state=" + start.State); st != 303 || !strings.Contains(loc, "github_app=error") {
@@ -291,7 +291,7 @@ func TestGitHubAppFromUIAndConnect(t *testing.T) {
 	st, loc = c.browse("/github/setup?installation_id=100&setup_action=install&state=" + query(t, conn.URL, "state"))
 	gh.GrantUser("octocat", 100)
 	st, loc = c.browse("/github/oauth/callback?code=" + gh.OAuthCode("octocat", cb) + "&state=" + query(t, loc, "state"))
-	if st != 303 || loc != "/o/"+orgB.ID+"/settings?github=error&reason=conflict" {
+	if st != 303 || loc != "/o/"+orgB.ID+"/settings/git?github=error&reason=conflict" {
 		t.Fatalf("cross-org: %d %s", st, loc)
 	}
 	var none list[github.InstallationView]

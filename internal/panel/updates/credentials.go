@@ -9,10 +9,19 @@ type AppInstallation struct {
 	Account        string `json:"account"`
 }
 
+// AppConnection explains why a platform-team connection can or cannot read releases.
+// It contains no tokens and never describes another tenant's installations.
+type AppConnection struct {
+	InstallationID int64  `json:"installation_id"`
+	Account        string `json:"account"`
+	Status         string `json:"status"` // ready, repository_missing, contents_missing, suspended, missing
+}
+
 type AppInstallations struct {
-	Configured bool              `json:"configured"`
-	OrgID      string            `json:"org_id"`
-	Items      []AppInstallation `json:"items"`
+	Configured  bool              `json:"configured"`
+	OrgID       string            `json:"org_id"`
+	Items       []AppInstallation `json:"items"`
+	Connections []AppConnection   `json:"connections"`
 }
 
 // AppCredentials is restricted to installations bound to the platform organization.

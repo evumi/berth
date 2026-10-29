@@ -262,7 +262,7 @@ func (s *server) setupWithoutState(w http.ResponseWriter, r *http.Request) {
 	if id > 0 && s.d.GitHub != nil {
 		if inst, err := s.d.Store.System().InstallationByGitHubID(r.Context(), id); err == nil {
 			if m, err := s.d.Store.System().Membership(r.Context(), inst.OrgID, s.user(r).ID); err == nil && m.Role.Can(core.RoleViewer) {
-				http.Redirect(w, r, withQuery("/o/"+url.PathEscape(inst.OrgID)+"/settings", "github", "updated"), http.StatusSeeOther)
+				http.Redirect(w, r, withQuery("/o/"+url.PathEscape(inst.OrgID)+"/settings/git", "github", "updated"), http.StatusSeeOther)
 				return
 			}
 		}
@@ -482,7 +482,7 @@ func (s *server) githubManifestCallback(w http.ResponseWriter, r *http.Request) 
 	org, err := s.d.GitHubSettings.CompleteManifest(r.Context(), s.githubBase(r), q.Get("code"), q.Get("state"), s.user(r).ID, auth.SessionHashFrom(r.Context()), isAdmin)
 	dest := "/"
 	if org != "" {
-		dest = "/o/" + url.PathEscape(org) + "/settings/platform"
+		dest = "/o/" + url.PathEscape(org) + "/settings/git"
 	}
 	if err != nil {
 		s.log.WarnContext(r.Context(), "create the GitHub App", "err", err)

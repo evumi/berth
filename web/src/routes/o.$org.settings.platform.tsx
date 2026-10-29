@@ -2,7 +2,7 @@ import * as React from 'react'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { HTTPSSettings } from '@/components/https-settings'
 import { currentPlatformSection, isPlatformSection, PlatformSectionNav, type PlatformSection } from '@/components/platform-settings-nav'
-import { createFileRoute, redirect, useNavigate } from '@tanstack/react-router'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Server, ShieldAlert } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
@@ -18,10 +18,9 @@ import { Card, CardBody, CardFooter, CardHeader, Panel } from '@/components/ui/c
 import { Field, Input } from '@/components/ui/input'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
-import { PlatformGitHubSection, type GitHubAppReturn } from '@/components/github'
 
 interface PlatformSearch {
-  section?: PlatformSection | 'maintenance'
+  section?: PlatformSection | 'maintenance' | 'github'
   /** Set by the panel's redirect after the GitHub App was created (docs/API.md "GitHub"). */
   github_app?: 'created' | 'error'
   reason?: string
@@ -29,11 +28,14 @@ interface PlatformSearch {
 
 export const Route = createFileRoute('/o/$org/settings/platform')({
   validateSearch: (s: Record<string, unknown>): PlatformSearch => ({
-    ...((isPlatformSection(s.section) || s.section === 'maintenance') ? { section: s.section } : {}),
+    ...((isPlatformSection(s.section) || s.section === 'maintenance' || s.section === 'github') ? { section: s.section } : {}),
     ...(s.github_app === 'created' || s.github_app === 'error' ? { github_app: s.github_app } : {}),
     ...(typeof s.reason === 'string' && s.reason ? { reason: s.reason.slice(0, 64) } : {}),
   }),
   beforeLoad: ({ search, params }) => {
+    if (search.section === 'github' || search.github_app) {
+      throw redirect({ to: '/o/$org/settings/git', params, search: { ...(search.github_app === 'created' ? {} : { section: 'app' as const }), github_app: search.github_app, reason: search.reason }, replace: true })
+    }
     if (search.section === 'maintenance') {
       throw redirect({ to: '/o/$org/settings/system', params, search: { section: 'maintenance' }, replace: true })
     }
@@ -79,25 +81,9 @@ function PlatformSettingsPage() {
 }
 
 function PlatformSections() {
-  const t = useT()
   const { org } = Route.useParams()
   const search = Route.useSearch()
   const section = currentPlatformSection(search)
-  const navigate = useNavigate({ from: Route.fullPath })
-  const qc = useQueryClient()
-  // Keep the outcome of the GitHub round trip on screen, then drop it from the URL.
-  const [returned] = React.useState<GitHubAppReturn | null>(() =>
-    search.github_app === 'created' ? { github_app: 'created' } : search.github_app === 'error' ? { github_app: 'error', reason: search.reason } : null,
-  )
-  React.useEffect(() => {
-    if (!returned) return
-    if (returned.github_app === 'created') {
-      toast(t.githubApp.createdTitle)
-      void qc.invalidateQueries({ queryKey: qk.githubApp })
-    } else toast(t.githubApp.errorTitle, 'danger')
-    navigate({ search: { section: 'github' }, replace: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
   return (
     <>
       <PlatformSectionNav org={org} current={section} />
@@ -107,7 +93,6 @@ function PlatformSections() {
           <HTTPSSettings key={section} org="" project="" canWrite section={section} />
         </React.Suspense>
       )}
-      {section === 'github' && <PlatformGitHubSection org={org} returned={returned} />}
     </>
   )
 }

@@ -2620,8 +2620,12 @@ Resend HTTPS endpoint, with timeout and redirects disabled. Errors discard provi
 Enabled Resend configuration also serves org email notifications; existing SMTP flags remain
 a compatibility fallback for notifications. Disabling UI mail does not alter legacy flags.
 
-The sidebar separates infrastructure under Platform (domain, HTTPS/DNS, certificates and
-GitHub App) from System settings (registration, users, email and node maintenance). Both use persistent tabs
+The sidebar separates infrastructure under Platform (domain, HTTPS/DNS and certificates)
+from Git settings (platform App setup, installation and repository authorization, team binding,
+and platform release access) and System settings (registration, users, email and node maintenance).
+Git settings lives at `/o/$org/settings/git`; legacy GitHub settings URLs redirect there,
+preserving callback outcomes. Creating an App never implies installation or repository access.
+Platform and System settings use persistent tabs
 and settings-shaped loading skeletons. The SPA uses `/invite` and `/reset-password` fragment links and removes their fragments after
 reading. Tokens and generated links stay in local component state; no query cache or browser
 storage persists them. Email links use the trusted configured public panel URL. Failed email

@@ -107,12 +107,12 @@ func TestGitHubConflictMessages(t *testing.T) {
 		return loc
 	}
 	gh.AddInstallation(100, "acme", time.Now().Add(time.Second), githubtest.Repo{ID: 11, FullName: "acme/web"})
-	if loc := connect(w.orgA, 100); loc != "/o/"+w.orgA+"/settings?github=connected" {
+	if loc := connect(w.orgA, 100); loc != "/o/"+w.orgA+"/settings/git?github=connected" {
 		t.Fatalf("connect: %s", loc)
 	}
 	var orgB core.Org
 	c.must(201, "POST", "/orgs", map[string]string{"name": "Bravo"}, &orgB)
-	if loc := connect(orgB.ID, 100); loc != "/o/"+orgB.ID+"/settings?github=error&reason=conflict" {
+	if loc := connect(orgB.ID, 100); loc != "/o/"+orgB.ID+"/settings/git?github=error&reason=conflict" {
 		t.Fatalf("installation of another org: %s", loc)
 	}
 	if e := mapError(githubErr(github.ErrInstallationUnavailable)); e.Message != "cannot connect this installation" {

@@ -3,7 +3,7 @@ import { useT } from '@/i18n'
 import { cn } from '@/lib/utils'
 import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const PLATFORM_SECTIONS = ['domain', 'preview', 'providers', 'certificates', 'github'] as const
+export const PLATFORM_SECTIONS = ['domain', 'preview', 'providers', 'certificates'] as const
 export type PlatformSection = (typeof PLATFORM_SECTIONS)[number]
 
 export function isPlatformSection(value: unknown): value is PlatformSection {
@@ -11,7 +11,6 @@ export function isPlatformSection(value: unknown): value is PlatformSection {
 }
 
 export function currentPlatformSection(search: { section?: unknown; github_app?: unknown }): PlatformSection {
-  if (search.github_app === 'created' || search.github_app === 'error') return 'github'
   return isPlatformSection(search.section) ? search.section : 'domain'
 }
 

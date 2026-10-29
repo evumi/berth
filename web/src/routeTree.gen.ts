@@ -25,6 +25,7 @@ import { Route as OOrgUpdatesRouteImport } from './routes/o.$org.updates'
 import { Route as OOrgServicesServiceRouteImport } from './routes/o.$org.services.$service'
 import { Route as OOrgSettingsIndexRouteImport } from './routes/o.$org.settings.index'
 import { Route as OOrgSettingsBackupsRouteImport } from './routes/o.$org.settings.backups'
+import { Route as OOrgSettingsGitRouteImport } from './routes/o.$org.settings.git'
 import { Route as OOrgSettingsNotificationsRouteImport } from './routes/o.$org.settings.notifications'
 import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settings.platform'
 import { Route as OOrgSettingsRegistryCredentialsRouteImport } from './routes/o.$org.settings.registry-credentials'
@@ -140,6 +141,11 @@ const OOrgSettingsIndexRoute = OOrgSettingsIndexRouteImport.update({
 const OOrgSettingsBackupsRoute = OOrgSettingsBackupsRouteImport.update({
   id: '/backups',
   path: '/backups',
+  getParentRoute: () => OOrgSettingsRoute,
+} as any)
+const OOrgSettingsGitRoute = OOrgSettingsGitRouteImport.update({
+  id: '/git',
+  path: '/git',
   getParentRoute: () => OOrgSettingsRoute,
 } as any)
 const OOrgSettingsNotificationsRoute =
@@ -367,6 +373,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
+  '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
@@ -418,6 +425,7 @@ export interface FileRoutesByTo {
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org': typeof OOrgIndexRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
+  '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
@@ -472,6 +480,7 @@ export interface FileRoutesById {
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
+  '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
@@ -528,6 +537,7 @@ export interface FileRouteTypes {
     | '/o/$org/'
     | '/o/$org/services/$service'
     | '/o/$org/settings/backups'
+    | '/o/$org/settings/git'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
@@ -579,6 +589,7 @@ export interface FileRouteTypes {
     | '/o/$org/updates'
     | '/o/$org'
     | '/o/$org/settings/backups'
+    | '/o/$org/settings/git'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
@@ -632,6 +643,7 @@ export interface FileRouteTypes {
     | '/o/$org/'
     | '/o/$org/services/$service'
     | '/o/$org/settings/backups'
+    | '/o/$org/settings/git'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
@@ -793,6 +805,13 @@ declare module '@tanstack/react-router' {
       path: '/backups'
       fullPath: '/o/$org/settings/backups'
       preLoaderRoute: typeof OOrgSettingsBackupsRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
+    '/o/$org/settings/git': {
+      id: '/o/$org/settings/git'
+      path: '/git'
+      fullPath: '/o/$org/settings/git'
+      preLoaderRoute: typeof OOrgSettingsGitRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
     '/o/$org/settings/notifications': {
@@ -1052,6 +1071,7 @@ declare module '@tanstack/react-router' {
 
 interface OOrgSettingsRouteChildren {
   OOrgSettingsBackupsRoute: typeof OOrgSettingsBackupsRoute
+  OOrgSettingsGitRoute: typeof OOrgSettingsGitRoute
   OOrgSettingsNotificationsRoute: typeof OOrgSettingsNotificationsRoute
   OOrgSettingsPlatformRoute: typeof OOrgSettingsPlatformRoute
   OOrgSettingsRegistryCredentialsRoute: typeof OOrgSettingsRegistryCredentialsRoute
@@ -1061,6 +1081,7 @@ interface OOrgSettingsRouteChildren {
 
 const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
   OOrgSettingsBackupsRoute: OOrgSettingsBackupsRoute,
+  OOrgSettingsGitRoute: OOrgSettingsGitRoute,
   OOrgSettingsNotificationsRoute: OOrgSettingsNotificationsRoute,
   OOrgSettingsPlatformRoute: OOrgSettingsPlatformRoute,
   OOrgSettingsRegistryCredentialsRoute: OOrgSettingsRegistryCredentialsRoute,
