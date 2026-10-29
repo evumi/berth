@@ -1866,3 +1866,58 @@ change a Worker into another source type, replace its command/volume, enable vol
 change port or scale beyond one replica. Environment variables, resource budgets, domains and
 logs use existing APIs. Publishing is recreate and may briefly interrupt service. Production
 promotion keeps the same image but uses production variables and its independent named volume.
+
+## Node cleanup (platform admins)
+
+All paths below are relative to `/api/v1`. They require a platform administrator and the usual
+authentication/CSRF checks for writes. Maintenance never automatically deletes volumes.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/platform/node-cleanup` | Settings, timezone, running flag, and latest per-node results |
+| PUT | `/platform/node-cleanup` | Replace and validate cleanup settings |
+| POST | `/platform/node-cleanup/run` | Start a background run; 202 accepted, 409 if already running |
+| DELETE | `/platform/node-cleanup/nodes/{node}/volumes/{name}` | Delete one last-reported orphan; body `{"confirm":"<exact volume name>"}` |
+
+The GET response (also returned after saving settings) has `settings`, `running`, `timezone`,
+and `results`. Settings are:
+
+```json
+{
+  "enabled": false,
+  "weekdays": [],
+  "hour": 3,
+  "minute": 0,
+  "keep_deployments": 3,
+  "build_cache": true,
+  "build_cache_keep_gb": 0,
+  "stopped_containers": true,
+  "temp_dirs": true
+}
+```
+
+`weekdays` is empty for daily execution, otherwise a set of weekday numbers (0 Sunday through
+6 Saturday). Time uses the panel timezone reported by `timezone`. `hour` accepts 0–23,
+`minute` 0–59, and `keep_deployments` 1–20. Invalid settings return 422. Cache capacity applies
+per organization BuildKit daemon; zero removes all unused cache. Image pruning and orphan
+volume reporting are always part of a run. The settings enable switch controls the scheduler;
+an administrator can still run cleanup manually while scheduling is disabled.
+
+Each result includes `node_id`, `status` (`ok`, `failed`, `agent_too_old`, or `offline`),
+`started_at`, `finished_at`, `containers_removed`, `images_removed`, `image_bytes`,
+`build_cache_bytes`, `temp_dirs_removed`, `temp_bytes`, `warnings`, and `orphan_volumes`.
+Failures may include `error`. Warnings describe partial failures even when the command completed.
+An orphan entry includes `name`, `size_bytes` (-1 if unknown), and `created_at`.
+
+The image keep policy retains container-referenced and platform images, live and in-progress
+deployments, serving instances, and the last configured number of successful superseded
+deployments per service/environment. Recent images have an additional one-hour grace period.
+Temporary build directories use a 24-hour age threshold. Failed node operations do not stop
+maintenance on other nodes.
+
+Manual volume deletion requires an exact confirmation and membership in that node's last orphan
+report. The panel rejects currently valid service/environment prefixes and the agent refuses
+mounted volumes and non-service volumes. A stale report is therefore not sufficient authority
+to delete a now-used volume. Successful deletion removes the candidate from the stored report.
+Settings changes, run-now requests, and manual deletions create `platform.node_cleanup.*` audit
+records. There is no bulk volume-prune endpoint.

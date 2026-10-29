@@ -37,6 +37,7 @@ import (
 	"github.com/evumi/berth/internal/panel/eastwest"
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/panelurl"
@@ -548,6 +549,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Guard: guard, Audit: platformAudit(db, log), Restart: func() { cancelRun(errRestart) },
 	})
 	// ---- end self-update ----
+
+	// ---- node cleanup ----
+	cleanupMgr := nodecleanup.New(ctx, nodecleanup.Config{Store: db.System(), Agents: reg, Log: log.With("component", "nodecleanup")})
+	defer cleanupMgr.Close()
+	// ---- end node cleanup ----
 	srv.SetHooks(agentsrv.Hooks{
 		OnHello: func(ctx context.Context, n core.Node, h *agentpb.Hello) {
 			updMgr.OnHello(n, h)
@@ -659,6 +665,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Updates:               updMgr,
 		PanelURL:              pu,
 		PanelDomain:           pd,
+		NodeCleanup:           cleanupMgr,
 		Capabilities:          capMgr,
 		ObjectStorage:         storageMgr,
 		D2:                    d2Mgr,
@@ -718,6 +725,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}()
 	go watchHealth(ctx, guard, httpLis.Addr(), cancelRun, log)
 	go func() { _ = updMgr.Run(ctx) }()
+	go cleanupMgr.Run(ctx)
 	go pruneMetrics(ctx, db, log)
 	go func() { _ = prev.Run(ctx) }()
 	data.run(ctx)

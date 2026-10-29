@@ -2474,3 +2474,49 @@ a managed source created for that service and its node replicas are deleted, whi
 pre-existing source retains its unrelated buckets. Failures retain the tombstone and ownership
 record for retry. Preview removal purges only that environment's buckets and node replica data.
 Externally configured S3 replica destinations remain user-owned and are not purged.
+
+## Node cleanup
+
+`internal/panel/nodecleanup` owns platform-wide node maintenance. Settings live in
+`node_cleanup.settings` in the system settings table; schedules are disabled by default.
+The platform maintenance page supports daily or selected-weekday runs at a fixed time in the
+panel's local timezone (default 03:00), plus an explicit run-now operation. A persisted
+`node_cleanup.last_slot` prevents a minute from being dispatched twice. Manual and scheduled
+runs share one running guard; agent cleanup also has its own guard and does not occupy an
+ordinary deployment command slot. Each node has a ten-minute command timeout. The last result
+is persisted separately under `node_cleanup.last.<node ID>`, including warnings and orphan
+volume candidates. Disconnected nodes and agents without the new command are reported explicitly.
+
+Before dispatch, the panel computes the image keep list and valid service/environment volume
+prefixes through `SystemStore.RetainedImages` and `VolumeScopes`. If either lookup fails, it
+must not dispatch a cleanup with incomplete protection data. Images of nonterminal and live
+deployments, any deployment with a starting/healthy/draining instance, and the newest N
+superseded deployments per organization/service/environment are protected. N defaults to 3
+and accepts 1–20. The SQLite and memory implementations preserve the same policy.
+
+The agent uses Moby and BuildKit clients; no host shell commands are involved. It removes
+only exited/dead managed deployment instances whose images are no longer protected, retaining
+job containers, BuildKit daemons, and stopped previews using a retained image. Image deletion
+retains every image used by any running or stopped container, pinned platform images, the
+panel keep list, and images created within the last hour. Deletes are non-forcing and do not
+recursively prune parents; no blanket dangling prune bypasses these guards. Docker conflicts
+are skipped. The one-hour grace period reduces the window in which a deployment created after
+the panel snapshot could lose its new image; it does not make cleanup and deployment one
+transaction. Image byte totals are measured from Docker disk usage before and after cleanup.
+
+BuildKit cache pruning visits each organization's idle daemon under its preparation lock,
+skips active builds, and applies the configured per-daemon keep capacity (zero means all unused
+cache). A stopped idle daemon is started temporarily and stopped again afterward. Temporary
+directory cleanup is limited to `berth-src-`, `berth-plan-`, and `berth-app-` directories older
+than 24 hours; the agent enforces a minimum six-hour threshold. Independent step failures are
+returned as warnings so the other cleanup steps can finish.
+
+Volumes are never deleted by scheduled or run-now cleanup. Only Berth service volumes whose
+names match `berth-<org>-<service>-<environment>-<name>`, have no container mounts, and have no
+currently valid service/environment prefix appear as orphan candidates. Deleting services
+and archived/archiving/deleted environments do not contribute valid prefixes. BuildKit and
+other platform volumes are excluded. A platform admin may delete a reported candidate only
+by confirming its exact name. The panel rechecks the current scopes before sending the command;
+the agent validates its service-volume form and checks all container mounts again under the
+volume lock, then asks Docker to remove it without force. Docker provides the final in-use
+check. Settings changes, explicit runs, and manual volume deletion are audited without secrets.

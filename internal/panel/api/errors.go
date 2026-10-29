@@ -8,6 +8,7 @@ import (
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/cron"
+	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/templates"
@@ -79,7 +80,12 @@ func mapError(err error) *Error {
 	var ose *objectstorage.Error
 	var pin *paneldomain.InputError
 	var pst *paneldomain.ErrState
+	var nci *nodecleanup.InputError
 	switch {
+	case errors.As(err, &nci):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: nci.Message, Field: nci.Field}
+	case errors.Is(err, nodecleanup.ErrUnavailable):
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: "node cleanup is unavailable"}
 	case errors.As(err, &ose):
 		return &Error{Status: ose.Status, Code: ose.Code, Message: ose.Message, Field: ose.Field}
 	case errors.As(err, &ce):

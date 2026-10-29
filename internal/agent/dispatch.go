@@ -36,6 +36,8 @@ type dispatcher struct {
 	streamsMu sync.Mutex
 	streams   map[string]context.CancelFunc
 
+	cleanupMu sync.Mutex // one NodeCleanup at a time
+
 	// P1 multi-node; all optional (nil/empty in single-node tests).
 	meshNode *meshNode
 	nodeID   string
@@ -161,14 +163,20 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			if d.httpSem != nil {
 				sem = d.httpSem
 			}
+		case *agentpb.PanelMessage_NodeCleanup:
+			// Minutes of pruning must not hold a command slot deploys need; cleanupMu
+			// serializes cleanups instead.
+			sem = nil
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			d.cache.finish(id, entry, &agentpb.CommandResult{RequestId: id, Error: "agent shutting down"}, false)
-			return
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				d.cache.finish(id, entry, &agentpb.CommandResult{RequestId: id, Error: "agent shutting down"}, false)
+				return
+			}
+			defer func() { <-sem }()
 		}
-		defer func() { <-sem }()
 		if ctx.Err() != nil {
 			d.cache.finish(id, entry, &agentpb.CommandResult{RequestId: id, Error: "command expired"}, false)
 			return
@@ -363,6 +371,19 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(err, nil)
 		}
 		d.externalChanged()
+		return ok()
+
+	case *agentpb.PanelMessage_NodeCleanup:
+		return d.nodeCleanup(ctx, c.NodeCleanup)
+
+	case *agentpb.PanelMessage_RemoveOrphanVolume:
+		nc, okNC := d.rt.(NodeCleaner)
+		if !okNC {
+			return &agentpb.CommandResult{Error: "removing volumes is not available on this node"}
+		}
+		if err := nc.RemoveOrphanVolume(ctx, c.RemoveOrphanVolume.GetName()); err != nil {
+			return fail(err, nil)
+		}
 		return ok()
 
 	case *agentpb.PanelMessage_RemoveVolumes:

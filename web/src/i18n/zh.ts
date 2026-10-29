@@ -1519,6 +1519,21 @@ export const zh = {
     ownerOnly: '只有所有者能修改团队设置。',
     saveOk: '已保存',
   },
+  nodeCleanup: {
+    title: '节点清理', subtitle: '回收节点磁盘空间，保护运行中的部署及其数据。',
+    enabled: '定时清理', daily: '每天', weekdays: '每周指定日期', days: ['周日', '周一', '周二', '周三', '周四', '周五', '周六'],
+    schedule: '执行频率', time: '执行时间', timezone: (zone: string) => `面板时区：${zone}`,
+    keep: '每个服务保留的部署数', keepHint: '保留 1–20 个部署，默认 3 个。',
+    cache: '清理构建缓存', cacheKeep: '保留的构建缓存容量（GB）', cacheHint: '超过此容量的闲置缓存可以清理，之后的构建可能需要更长时间。',
+    stopped: '删除已停止的容器', temp: '删除临时构建目录',
+    saved: '已保存清理设置', run: '立即清理', running: '正在清理…', runHint: '立即清理使用已保存的设置，即使定时清理已关闭也可以执行。',
+    results: '最近清理结果', noResults: '还没有清理结果，执行清理后可查看节点状态。',
+    status: { ok: '已完成', failed: '失败', agent_too_old: '请更新 Agent 以启用清理', offline: '节点离线' },
+    started: '开始时间', finished: '完成时间', containers: '已删除容器', images: '已删除镜像', imageBytes: '已回收镜像空间', cacheBytes: '已回收构建缓存', tempDirs: '已删除临时目录', tempBytes: '已回收临时空间',
+    unknownSize: '大小未知',
+    orphans: '孤立数据卷', orphanHint: '这些数据卷不会自动删除，请确认内容后再手动删除。',
+    created: '创建时间', deleteTitle: (name: string) => `删除数据卷 ${name}？`, deleteBody: '此数据卷中的所有数据将永久丢失，无法撤销。', deleted: '已删除数据卷',
+  },
   panelDomain: {
     adminOnlyTitle: '只有平台管理员能修改平台设置',
     adminOnlyBody: '这里管理整个面板的访问地址。需要修改的话，请找平台管理员。',
@@ -1718,7 +1733,7 @@ export const zh = {
   "rows": "行",
   "notDatabase": "此服务不是数据库。"
 },
-  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App"},
+  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App", "maintenance": "维护"},
   certificateRecords: {
     title: '证书记录', description: '统一查看访问域名、Preview、服务和对象存储的证书及申请状态。DNS Provider 和申请权限仍按平台与项目隔离。',
     search: '搜索', searchHint: '域名、项目、Provider 或签发者', scope: '归属', allScopes: '全部归属', platform: '平台', projects: '项目', unknownProject: '未关联项目', organization: '团队',
