@@ -325,6 +325,29 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatal("B moved A's volume pin")
 			}
 		},
+		"DBMembers": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).PutDBMember(ctx, &core.DBMember{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, NodeID: "node-a", Role: core.DBPrimary}))
+			l, err := sb.DBMembers(ctx, a.service.ID, a.prod.ID)
+			must(t, err)
+			if len(l) != 0 {
+				t.Fatalf("B reads A's database members: %+v", l)
+			}
+		},
+		"PutDBMember": func(t *testing.T) {
+			notFound(t, sb.PutDBMember(ctx, &core.DBMember{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, Ordinal: 1, NodeID: "node-b", Role: core.DBReplica}))
+			notFound(t, sb.PutDBMember(ctx, &core.DBMember{ServiceID: b.service.ID, EnvironmentID: a.prod.ID, Ordinal: 1, NodeID: "node-b", Role: core.DBReplica}))
+		},
+		"SetDBPrimary": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).PutDBMember(ctx, &core.DBMember{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, NodeID: "node-a", Role: core.DBPrimary}))
+			notFound(t, sb.SetDBPrimary(ctx, a.service.ID, a.prod.ID, 0))
+		},
+		"DeleteDBMember": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).PutDBMember(ctx, &core.DBMember{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, NodeID: "node-a", Role: core.DBPrimary}))
+			must(t, sb.DeleteDBMember(ctx, a.service.ID, a.prod.ID, 0))
+			if l, _ := db.Org(a.org.ID).DBMembers(ctx, a.service.ID, a.prod.ID); len(l) != 1 {
+				t.Fatal("B deleted A's database member")
+			}
+		},
 		"Metrics": func(t *testing.T) {
 			l, err := sb.Metrics(ctx, []string{a.instance.ID}, time.Time{})
 			must(t, err)

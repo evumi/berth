@@ -3,6 +3,7 @@ package memstore
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -97,6 +98,11 @@ func (s *Store) cascadeServiceLocked(id string) {
 	for k := range s.volumeNodes {
 		if svcOfPin(k) == id {
 			delete(s.volumeNodes, k)
+		}
+	}
+	for k := range s.dbMembers {
+		if strings.HasPrefix(k, id+"|") {
+			delete(s.dbMembers, k)
 		}
 	}
 	if s.data != nil {

@@ -356,6 +356,14 @@ type OrgStore interface {
 	VolumeNode(ctx context.Context, serviceID, environmentID string) (string, error)
 	// SetVolumeNode records (replaces) that node; "" forgets it.
 	SetVolumeNode(ctx context.Context, serviceID, environmentID, nodeID string) error
+	// DBMembers lists a clustered database's members in the environment by ordinal.
+	DBMembers(ctx context.Context, serviceID, environmentID string) ([]core.DBMember, error)
+	// PutDBMember creates or replaces member m.Ordinal (node and role).
+	PutDBMember(ctx context.Context, m *core.DBMember) error
+	// SetDBPrimary makes member ordinal the primary and every other member a replica, in one
+	// write; core.ErrNotFound when the member does not exist.
+	SetDBPrimary(ctx context.Context, serviceID, environmentID string, ordinal int) error
+	DeleteDBMember(ctx context.Context, serviceID, environmentID string, ordinal int) error
 
 	Metrics(ctx context.Context, instanceIDs []string, since time.Time) ([]MetricPoint, error)
 

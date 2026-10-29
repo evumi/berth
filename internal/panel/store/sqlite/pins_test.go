@@ -95,3 +95,40 @@ func TestMigrationVolumesImplyStateful(t *testing.T) {
 		}
 	}
 }
+
+func TestDBMembers(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "alpha", 1)
+	os := db.Org(g.org.ID)
+	put := func(ord int, node string, role core.DBRole) error {
+		return os.PutDBMember(ctx, &core.DBMember{ServiceID: g.service.ID, EnvironmentID: g.prod.ID, Ordinal: ord, NodeID: node, Role: role})
+	}
+	must(t, put(0, "n1", core.DBPrimary))
+	must(t, put(2, "n3", core.DBSyncing))
+	must(t, put(1, "n2", core.DBReplica))
+	if err := put(1, "n2", core.DBPrimary); err == nil {
+		t.Fatal("second primary accepted")
+	}
+	ms, err := os.DBMembers(ctx, g.service.ID, g.prod.ID)
+	must(t, err)
+	if len(ms) != 3 || ms[0].Ordinal != 0 || ms[1].NodeID != "n2" || ms[2].Role != core.DBSyncing || ms[0].CreatedAt.IsZero() {
+		t.Fatalf("members %+v", ms)
+	}
+	must(t, os.SetDBPrimary(ctx, g.service.ID, g.prod.ID, 1))
+	ms, _ = os.DBMembers(ctx, g.service.ID, g.prod.ID)
+	if ms[0].Role != core.DBReplica || ms[1].Role != core.DBPrimary || ms[2].Role != core.DBSyncing {
+		t.Fatalf("after switchover %+v", ms)
+	}
+	if err := os.SetDBPrimary(ctx, g.service.ID, g.prod.ID, 7); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("missing member: %v", err)
+	}
+	if ms, _ := os.DBMembers(ctx, g.service.ID, g.preview.ID); len(ms) != 0 {
+		t.Fatalf("preview shares production's members: %+v", ms)
+	}
+	must(t, os.DeleteDBMember(ctx, g.service.ID, g.prod.ID, 2))
+	must(t, os.DeleteService(ctx, g.service.ID))
+	if ms, _ := os.DBMembers(ctx, g.service.ID, g.prod.ID); len(ms) != 0 {
+		t.Fatalf("members outlive their service: %+v", ms)
+	}
+}
