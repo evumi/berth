@@ -379,6 +379,10 @@ type metricsAgg struct {
 	isControl func(core.Node) bool
 	panelMB   func() int
 
+	ctlMu     sync.Mutex // guards the cached control node
+	controlID string
+	controlAt time.Time
+
 	mu    sync.Mutex
 	aggs  map[aggKey]*agg
 	nodes map[nodeKey]*nodeAgg
@@ -431,7 +435,7 @@ func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 		}
 	}
 	m.mu.Unlock()
-	nodeErr := m.flushNodes(ctx, readyNodes)
+	nodeErr := m.flushNodes(ctx, now, readyNodes)
 	if len(ready) == 0 {
 		return nodeErr
 	}

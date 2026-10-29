@@ -100,7 +100,8 @@ type SystemStore interface {
 	// PruneMetrics also prunes node metrics.
 	PruneMetrics(ctx context.Context, before time.Time) error
 	// Per-node memory by owner, 1-minute points, pruned with PruneMetrics. A point for the same
-	// node and minute replaces the stored one. DeleteNode drops the node's points.
+	// node and minute replaces the stored one; one for a node that no longer exists is dropped.
+	// DeleteNode drops the node's points.
 	PutNodeMetrics(ctx context.Context, points []NodeMetricPoint) error
 	// NodeMetrics returns the node's points at or after since, oldest first.
 	NodeMetrics(ctx context.Context, nodeID string, since time.Time) ([]NodeMetricPoint, error)

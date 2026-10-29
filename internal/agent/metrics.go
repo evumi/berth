@@ -14,6 +14,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/procstat"
 )
 
 // nodeMetrics samples host CPU, memory and disk from procfs. CPU is the delta since the previous
@@ -117,19 +118,7 @@ func (m *nodeMetrics) readMem() (total, avail uint64, ok bool) {
 
 // selfRSS returns this process's resident set (VmRSS) in KiB.
 func (m *nodeMetrics) selfRSS() (uint64, bool) {
-	b, err := os.ReadFile(filepath.Join(m.procRoot, "self", "status"))
-	if err != nil {
-		return 0, false
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		v, found := strings.CutPrefix(line, "VmRSS:")
-		if !found {
-			continue
-		}
-		n, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
-		return n, err == nil
-	}
-	return 0, false
+	return procstat.VmRSS(filepath.Join(m.procRoot, "self", "status"))
 }
 
 // SystemMemoryReader reports the memory of Berth's own containers (*docker.Runtime). Optional:

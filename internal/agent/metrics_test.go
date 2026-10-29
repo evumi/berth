@@ -42,7 +42,7 @@ func TestMemoryBreakdown(t *testing.T) {
 // The heartbeat goes out without a breakdown when the runtime cannot report system containers.
 func TestMemoryBreakdownOptional(t *testing.T) {
 	a := &agent{rt: &fakeRuntime{}, node: &nodeMetrics{procRoot: t.TempDir()}}
-	if b := a.memoryBreakdown(t.Context(), nodeSample{memTotalMB: 1000}, nil); b != nil {
-		t.Fatalf("got %v", b)
+	if sys := <-a.systemMemory(t.Context(), nodeSample{memTotalMB: 1000}); sys != nil {
+		t.Fatalf("got %v", sys)
 	}
 }

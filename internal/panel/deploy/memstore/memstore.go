@@ -537,11 +537,19 @@ func (y *system) PutNodeMetrics(ctx context.Context, pts []store.NodeMetricPoint
 	s := y.st()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	type key struct {
+		node string
+		at   int64
+	}
+	put := make(map[key]bool, len(pts))
 	for _, p := range pts {
-		s.nodeMetrics = slices.DeleteFunc(s.nodeMetrics, func(q store.NodeMetricPoint) bool {
-			return q.NodeID == p.NodeID && q.At.Equal(p.At)
-		})
-		s.nodeMetrics = append(s.nodeMetrics, p)
+		put[key{p.NodeID, p.At.UnixNano()}] = true
+	}
+	s.nodeMetrics = slices.DeleteFunc(s.nodeMetrics, func(q store.NodeMetricPoint) bool { return put[key{q.NodeID, q.At.UnixNano()}] })
+	for _, p := range pts {
+		if s.nodes[p.NodeID] != nil { // dropped for a node deleted since
+			s.nodeMetrics = append(s.nodeMetrics, p)
+		}
 	}
 	return nil
 }

@@ -51,6 +51,11 @@ func TestNodeMetrics(t *testing.T) {
 	if all, _ := sys.NodeMetrics(ctx, "n1", time.Time{}); len(all) != 0 {
 		t.Fatalf("after delete %+v", all)
 	}
+	// a flush racing the delete does not bring the node's points back
+	must(t, sys.PutNodeMetrics(ctx, []store.NodeMetricPoint{{NodeID: "n1", At: now, UsedMB: 1}}))
+	if all, _ := sys.NodeMetrics(ctx, "n1", time.Time{}); len(all) != 0 {
+		t.Fatalf("deleted node written %+v", all)
+	}
 }
 
 func TestNodeMetricOtherClamped(t *testing.T) {

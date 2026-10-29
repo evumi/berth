@@ -499,13 +499,22 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		case <-t.C:
 		}
 		n := a.node.sample()
+		// Stats and the system containers' memory share one deadline and run side by side, so
+		// the breakdown adds no delay to the heartbeat.
 		sctx, cancel := context.WithTimeout(ctx, a.cfg.HeartbeatInterval)
+		sysc := a.systemMemory(sctx, n)
 		stats, err := a.rt.Stats(sctx)
-		cancel()
 		if err != nil {
 			a.log.Warn("container stats", "err", err)
 		}
-		memory := a.memoryBreakdown(ctx, n, stats)
+		sys := <-sysc
+		cancel()
+		var memory *agentpb.MemoryBreakdown
+		// Without workload stats the breakdown would file every workload under "other".
+		if err == nil && sys != nil {
+			rss, _ := a.node.selfRSS()
+			memory = memoryBreakdown(n, rss, stats, *sys)
+		}
 		_, meshIP, relayed := a.mesh.snapshot()
 		iso, isoErr := a.isolation()
 		ext, extErr, extN := a.externalAllowlist()
@@ -535,22 +544,26 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 	}
 }
 
-// memoryBreakdown is nil when the runtime cannot list Berth's containers or the host memory is
-// unknown; the panel then shows only memory_used_mb.
-func (a *agent) memoryBreakdown(ctx context.Context, n nodeSample, stats []*agentpb.ContainerStats) *agentpb.MemoryBreakdown {
+// systemMemory reads the memory of Berth's own containers in the background. It yields nil
+// when the runtime cannot list them or the host memory is unknown; the heartbeat then carries
+// no breakdown and the panel shows only memory_used_mb.
+func (a *agent) systemMemory(ctx context.Context, n nodeSample) <-chan *docker.SystemMemory {
+	out := make(chan *docker.SystemMemory, 1)
 	r, ok := a.rt.(SystemMemoryReader)
 	if !ok || n.memTotalMB == 0 {
-		return nil
+		out <- nil
+		return out
 	}
-	sctx, cancel := context.WithTimeout(ctx, a.cfg.HeartbeatInterval)
-	sys, err := r.SystemMemory(sctx)
-	cancel()
-	if err != nil {
-		a.log.Warn("system container memory", "err", err)
-		return nil
-	}
-	rss, _ := a.node.selfRSS()
-	return memoryBreakdown(n, rss, stats, sys)
+	go func() {
+		sys, err := r.SystemMemory(ctx)
+		if err != nil {
+			a.log.Warn("system container memory", "err", err)
+			out <- nil
+			return
+		}
+		out <- &sys
+	}()
+	return out
 }
 
 // meshLoop refreshes the mesh IP and DERP-only detection once the node joined.

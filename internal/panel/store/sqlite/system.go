@@ -490,9 +490,11 @@ func (s *systemStore) PutNodeMetrics(ctx context.Context, points []store.NodeMet
 	}
 	return s.d.atomic(ctx, func(t *DB) error {
 		for _, p := range points {
-			if _, err := t.q.ExecContext(ctx, `INSERT OR REPLACE INTO node_metrics(`+nodeMetricCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			// A point for a node deleted since its heartbeats were summed is dropped.
+			if _, err := t.q.ExecContext(ctx, `INSERT OR REPLACE INTO node_metrics(`+nodeMetricCols+`)
+				SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM nodes WHERE id = ?)`,
 				p.NodeID, ts(p.At), p.Detailed, p.TotalMB, p.UsedMB, p.WorkloadsMB, p.BuildkitMB, p.IngressMB,
-				p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB); err != nil {
+				p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB, p.NodeID); err != nil {
 				return mapErr(err, "node metrics")
 			}
 		}
@@ -505,8 +507,8 @@ func (s *systemStore) NodeMetrics(ctx context.Context, nodeID string, since time
 }
 
 func (s *systemStore) LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]store.NodeMetricPoint, error) {
-	pts, err := s.queryNodeMetrics(ctx, `SELECT `+nodeMetricCols+` FROM node_metrics m WHERE at = (
-		SELECT MAX(at) FROM node_metrics WHERE node_id = m.node_id AND at >= ?)`, ts(since))
+	pts, err := s.queryNodeMetrics(ctx, `SELECT `+nodeMetricCols+` FROM node_metrics m WHERE at >= ? AND at = (
+		SELECT MAX(at) FROM node_metrics WHERE node_id = m.node_id AND at >= ?)`, ts(since), ts(since))
 	if err != nil {
 		return nil, err
 	}

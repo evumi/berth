@@ -4,8 +4,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -64,14 +62,62 @@ func TestNodeMetricsFlush(t *testing.T) {
 	}
 }
 
-func TestReadVmRSS(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "status")
-	if err := os.WriteFile(p, []byte("Name:\tberth-panel\nVmRSS:\t  204800 kB\n"), 0o600); err != nil {
+// A minute where some heartbeats carry no breakdown sets the breakdown against the used memory
+// of the heartbeats that did.
+func TestNodeMetricsMixedMinute(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	base := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "n", Name: "n", CreatedAt: base}); err != nil {
 		t.Fatal(err)
 	}
-	if kib, ok := readVmRSS(p); !ok || kib != 204800 {
-		t.Fatalf("%d %v", kib, ok)
+	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m.addNode("n", base, &agentpb.Heartbeat{MemoryUsedMb: 3000, Memory: &agentpb.MemoryBreakdown{TotalMb: 4000, WorkloadsMb: 2000}})
+	m.addNode("n", base.Add(10*time.Second), &agentpb.Heartbeat{MemoryUsedMb: 1000})
+	if err := m.flush(ctx, base.Add(time.Minute), false); err != nil {
+		t.Fatal(err)
 	}
+	got, err := st.System().NodeMetrics(ctx, "n", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].UsedMB != 3000 || got[0].WorkloadsMB != 2000 || got[0].OtherMB() != 1000 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestFitParts(t *testing.T) {
+	p := store.NodeMetricPoint{UsedMB: 1000, WorkloadsMB: 900, BuildkitMB: 300, PanelMB: 0, AgentMB: 0}
+	fitParts(&p)
+	if p.WorkloadsMB != 750 || p.BuildkitMB != 250 {
+		t.Fatalf("got %+v", p)
+	}
+	q := store.NodeMetricPoint{UsedMB: 1000, WorkloadsMB: 400}
+	fitParts(&q)
+	if q.WorkloadsMB != 400 {
+		t.Fatalf("parts under used changed: %+v", q)
+	}
+}
+
+func TestControlNodeCached(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	now := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	calls := 0
+	m.isControl = func(core.Node) bool { calls++; return true }
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "a", Name: "a", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if m.controlNode(ctx, now) != "a" || m.controlNode(ctx, now.Add(time.Minute)) != "a" || calls != 1 {
+		t.Fatalf("lookup not reused: %d calls", calls)
+	}
+	if m.controlNode(ctx, now.Add(controlNodeTTL)) != "a" || calls != 2 {
+		t.Fatalf("lookup not refreshed: %d calls", calls)
+	}
+}
+
+func TestSelfMemoryMB(t *testing.T) {
 	if selfMemoryMB() <= 0 {
 		t.Fatal("no panel memory")
 	}
