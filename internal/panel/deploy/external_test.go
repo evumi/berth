@@ -34,6 +34,19 @@ func (e *tenv) external(svcID string) *store.ExternalAccess {
 	return a
 }
 
+// externalRun is the last RunContainer that published external ports.
+func externalRun(e *tenv) sent {
+	e.t.Helper()
+	runs := e.agents.cmds("run")
+	for i := len(runs) - 1; i >= 0; i-- {
+		if len(runs[i].msg.GetRun().GetExternalPorts()) > 0 {
+			return runs[i]
+		}
+	}
+	e.t.Fatal("no RunContainer published external ports")
+	return sent{}
+}
+
 func lastRun(e *tenv) *agentpb.RunContainer {
 	runs := e.agents.cmds("run")
 	if len(runs) == 0 {

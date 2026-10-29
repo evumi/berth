@@ -219,7 +219,8 @@ const PgBouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 // pgbouncerScript runs PgBouncer in transaction pooling, so PAUSE waits for running
 // transactions and holds new ones while the primary changes. Protocol-level prepared
 // statements are tracked (max_prepared_statements). PgBouncer computes the SCRAM exchange from
-// the userlist entry; the password is in no config the database user can read.
+// the userlist entry; the password is in no config the database user can read. A replaced
+// member keeps its alias but not its address, so DNS answers are cached for a second only.
 const pgbouncerScript = `set -eu
 esc() { printf '%s' "$1" | sed 's/"/""/g'; }
 umask 077
@@ -241,6 +242,7 @@ max_prepared_statements = 512
 server_reset_query = DISCARD ALL
 ignore_startup_parameters = extra_float_digits,options
 server_connect_timeout = 3
+dns_max_ttl = 1
 server_login_retry = 1
 query_wait_timeout = 120
 unix_socket_dir =
@@ -275,6 +277,7 @@ mysql_variables={
 	monitor_read_only_timeout=500
 	monitor_read_only_max_timeout_count=2
 	monitor_connect_interval=2000
+	monitor_local_dns_cache_ttl=1000
 	connect_timeout_server_max=60000
 	shun_on_failures=1000
 }

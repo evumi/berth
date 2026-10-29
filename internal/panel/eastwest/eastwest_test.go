@@ -340,3 +340,34 @@ func TestRunDebounces(t *testing.T) {
 		t.Fatalf("pushes = %d, want 1 (empty set, then nothing changed)", n)
 	}
 }
+
+// A clustered database's members are reached by their member alias and its proxies by the
+// slug; before any proxy is live (migration from a single copy) members carry the slug too.
+func TestComputeClusterAliases(t *testing.T) {
+	const h = core.InstanceHealthy
+	pg := svc("svc_pg", "org1", "prj1", "pg", 5432)
+	pg.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres"}
+	app := svc("svc_app", "org1", "prj1", "app", 3000)
+	services := map[string]core.Service{"svc_pg": pg, "svc_app": app}
+	member := func(id, node, addr string, m int) core.Instance {
+		i := inst(id, "org1", "svc_pg", "production", node, addr, h, 100)
+		i.Member = m
+		return i
+	}
+	base := []core.Instance{
+		member("m0", "A", "10.0.0.1:5432", 0),
+		member("m1", "B", "10.0.0.2:5432", 1),
+		inst("app", "org1", "svc_app", "production", "C", "10.0.0.3:3000", h, 100),
+	}
+	got := render(Compute(Input{Instances: base, Services: services, Nodes: []string{"C"}}), "C")
+	if want := "C: production[org1/prj1]{pg:5432=10.0.0.1:5432,10.0.0.2:5432 pg--m0:5432=10.0.0.1:5432 pg--m1:5432=10.0.0.2:5432}\n"; got != want {
+		t.Errorf("without proxies:\n got %s want %s", got, want)
+	}
+	withProxy := append(base, member("px", "A", "10.0.0.1:6432", -1))
+	got = render(Compute(Input{Instances: withProxy, Services: services, Nodes: []string{"A", "C"}}), "A", "C")
+	want := "A: production[org1/prj1]{app:3000=10.0.0.3:3000 pg--m1:5432=10.0.0.2:5432}\n" +
+		"C: production[org1/prj1]{pg:5432=10.0.0.1:6432 pg--m0:5432=10.0.0.1:5432 pg--m1:5432=10.0.0.2:5432}\n"
+	if got != want {
+		t.Errorf("with a proxy:\n got %s want %s", got, want)
+	}
+}
