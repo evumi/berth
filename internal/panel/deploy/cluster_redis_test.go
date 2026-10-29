@@ -87,7 +87,7 @@ func TestRedisClusterBootstrap(t *testing.T) {
 		r := s.msg.GetRun()
 		env := r.GetEnv()
 		if r.GetImage() == databases.HAProxyImage {
-			if !slices.Equal(r.GetNetworkAliases(), []string{"x"}) {
+			if !slices.Equal(r.GetNetworkAliases(), []string{"x", core.ServiceHostname("svc_x", e.env)}) {
 				t.Errorf("proxy aliases %v", r.GetNetworkAliases())
 			}
 			continue

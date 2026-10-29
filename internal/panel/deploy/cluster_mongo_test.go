@@ -58,7 +58,7 @@ func TestClusterMongoBootstrap(t *testing.T) {
 	for _, s := range e.agents.cmds("run") {
 		r := s.msg.GetRun()
 		m := r.GetEnv()[databases.EnvMember]
-		if want := []string{"x--m" + m, "x"}; !slices.Equal(r.GetNetworkAliases(), want) {
+		if want := []string{"x--m" + m, "x", core.ServiceHostname("svc_x", e.env)}; !slices.Equal(r.GetNetworkAliases(), want) {
 			t.Errorf("member %s aliases %v, want %v", m, r.GetNetworkAliases(), want)
 		}
 	}
