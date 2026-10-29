@@ -1,7 +1,7 @@
 name: Web browser tests
 
 # Pull requests only: main is validated by release.yml, and the browser suite is the slowest check.
-# One job instead of shards saves repeated installs; no caches, since Blacksmith bills cache storage.
+# Three shards cut the wait to about a third; no caches, since Blacksmith bills cache storage.
 on:
   pull_request:
     paths:
@@ -20,7 +20,11 @@ concurrency:
 jobs:
   playwright:
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v4
@@ -32,6 +36,7 @@ jobs:
       - name: Install dependencies
         run: pnpm --dir sdk/js-berth install --frozen-lockfile && pnpm --dir web install --frozen-lockfile
       - name: Typecheck
+        if: matrix.shard == 1
         working-directory: web
         run: pnpm typecheck
       - name: Install Chromium
@@ -41,10 +46,10 @@ jobs:
         working-directory: web
         env:
           E2E_THEMES: light
-        run: pnpm screenshots --workers=4
+        run: pnpm screenshots --workers=4 --shard=${{ matrix.shard }}/3
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: browser-failures
+          name: browser-failures-${{ matrix.shard }}
           path: web/test-results/
           retention-days: 7
