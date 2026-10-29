@@ -1172,7 +1172,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		ContainerPort: int32(r.svc.Port), CpuMilli: int32(spec.resources.CPUMilli), MemoryMb: int32(spec.resources.MemoryMB),
 		CpuRequestMilli: int32(spec.resources.CPURequest()),
 		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
-		RegistryAuth: spec.auth, ExternalPorts: extPorts,
+		RegistryAuth: spec.auth, ExternalPorts: extPorts, LogMaxBytes: r.o.logMaxBytes(cctx),
 	}}})
 	if err != nil {
 		// The agent may still be creating the container (the panel stopped waiting: a cancel,

@@ -96,7 +96,7 @@ func TestCreateOptionsSecurity(t *testing.T) {
 	if h.Runtime != "runsc" || h.NanoCPUs != 500_000_000 || h.Memory != 256<<20 || h.PidsLimit == nil || *h.PidsLimit <= 0 {
 		t.Fatalf("resources %+v", h.Resources)
 	}
-	if h.LogConfig.Type != "json-file" || h.LogConfig.Config["max-size"] != "10m" || h.LogConfig.Config["max-file"] != "5" {
+	if h.LogConfig.Type != "json-file" || h.LogConfig.Config["max-size"] != "10240k" || h.LogConfig.Config["max-file"] != "3" {
 		t.Fatalf("log config %+v", h.LogConfig)
 	}
 	if h.RestartPolicy.Name != "on-failure" || h.RestartPolicy.MaximumRetryCount != 5 {
@@ -180,5 +180,21 @@ func TestCPUMilli(t *testing.T) {
 	}
 	if cpuMilli(prev, cur, false) != 0 || cpuMilli(cur, prev, true) != 0 {
 		t.Fatal("expected 0")
+	}
+}
+
+func TestLogConfig(t *testing.T) {
+	for _, tt := range []struct {
+		max  int64
+		size string
+	}{
+		{0, "10240k"},        // default 30 MB
+		{90 << 20, "30720k"}, // 3 x 30 MB
+		{1 << 20, "342k"},    // rounded up
+	} {
+		c := logConfig(tt.max)
+		if c.Type != "json-file" || c.Config["max-size"] != tt.size || c.Config["max-file"] != "3" {
+			t.Errorf("logConfig(%d) = %+v", tt.max, c)
+		}
 	}
 }

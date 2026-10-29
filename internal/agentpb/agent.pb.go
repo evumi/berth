@@ -1676,6 +1676,8 @@ type NodeCleanupResult struct {
 	TempBytes         int64                  `protobuf:"varint,6,opt,name=temp_bytes,json=tempBytes,proto3" json:"temp_bytes,omitempty"`
 	OrphanVolumes     []*OrphanVolume        `protobuf:"bytes,7,rep,name=orphan_volumes,json=orphanVolumes,proto3" json:"orphan_volumes,omitempty"`
 	Warnings          []string               `protobuf:"bytes,8,rep,name=warnings,proto3" json:"warnings,omitempty"`
+	LogFilesRemoved   int32                  `protobuf:"varint,9,opt,name=log_files_removed,json=logFilesRemoved,proto3" json:"log_files_removed,omitempty"` // container log files deleted or emptied
+	LogBytes          int64                  `protobuf:"varint,10,opt,name=log_bytes,json=logBytes,proto3" json:"log_bytes,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -1764,6 +1766,20 @@ func (x *NodeCleanupResult) GetWarnings() []string {
 		return x.Warnings
 	}
 	return nil
+}
+
+func (x *NodeCleanupResult) GetLogFilesRemoved() int32 {
+	if x != nil {
+		return x.LogFilesRemoved
+	}
+	return 0
+}
+
+func (x *NodeCleanupResult) GetLogBytes() int64 {
+	if x != nil {
+		return x.LogBytes
+	}
+	return 0
 }
 
 type OrphanVolume struct {
@@ -3294,8 +3310,13 @@ type NodeCleanup struct {
 	// berth-<org>-<service>-<environment>- of every service and environment that exists. A
 	// service volume matching none of them, and used by no container, is an orphan.
 	KnownVolumePrefixes []string `protobuf:"bytes,8,rep,name=known_volume_prefixes,json=knownVolumePrefixes,proto3" json:"known_volume_prefixes,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Container log retention (berth.instance and job containers): rotated json-file logs older
+	// than log_max_age_seconds, or beyond log_max_bytes per container counting newest first, are
+	// deleted. 0 skips that limit.
+	LogMaxAgeSeconds int64 `protobuf:"varint,9,opt,name=log_max_age_seconds,json=logMaxAgeSeconds,proto3" json:"log_max_age_seconds,omitempty"`
+	LogMaxBytes      int64 `protobuf:"varint,10,opt,name=log_max_bytes,json=logMaxBytes,proto3" json:"log_max_bytes,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *NodeCleanup) Reset() {
@@ -3382,6 +3403,20 @@ func (x *NodeCleanup) GetKnownVolumePrefixes() []string {
 		return x.KnownVolumePrefixes
 	}
 	return nil
+}
+
+func (x *NodeCleanup) GetLogMaxAgeSeconds() int64 {
+	if x != nil {
+		return x.LogMaxAgeSeconds
+	}
+	return 0
+}
+
+func (x *NodeCleanup) GetLogMaxBytes() int64 {
+	if x != nil {
+		return x.LogMaxBytes
+	}
+	return 0
 }
 
 // RemoveOrphanVolume removes one service volume an admin confirmed: refused unless the name has
@@ -4382,8 +4417,11 @@ type RunContainer struct {
 	// Scheduling reservation / relative CPU weight; cpu_milli remains the hard cap.
 	// Older agents ignore this field and keep enforcing the hard cap.
 	CpuRequestMilli int32 `protobuf:"varint,19,opt,name=cpu_request_milli,json=cpuRequestMilli,proto3" json:"cpu_request_milli,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Docker json-file log cap for the container (split over 3 files). 0: the agent's default
+	// (30 MB). Older agents keep their own fixed cap.
+	LogMaxBytes   int64 `protobuf:"varint,20,opt,name=log_max_bytes,json=logMaxBytes,proto3" json:"log_max_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RunContainer) Reset() {
@@ -4545,6 +4583,13 @@ func (x *RunContainer) GetKvGateway() bool {
 func (x *RunContainer) GetCpuRequestMilli() int32 {
 	if x != nil {
 		return x.CpuRequestMilli
+	}
+	return 0
+}
+
+func (x *RunContainer) GetLogMaxBytes() int64 {
+	if x != nil {
+		return x.LogMaxBytes
 	}
 	return 0
 }
@@ -8134,7 +8179,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\fnode_cleanup\x18\x18 \x01(\v2!.berth.agent.v1.NodeCleanupResultH\x00R\vnodeCleanup\x125\n" +
 	"\x04pull\x18\x19 \x01(\v2\x1f.berth.agent.v1.PullImageResultH\x00R\x04pull\x12R\n" +
 	"\x10database_control\x18\x1a \x01(\v2%.berth.agent.v1.DatabaseControlResultH\x00R\x0fdatabaseControlB\b\n" +
-	"\x06result\"\xe2\x02\n" +
+	"\x06result\"\xab\x03\n" +
 	"\x11NodeCleanupResult\x12-\n" +
 	"\x12containers_removed\x18\x01 \x01(\x05R\x11containersRemoved\x12%\n" +
 	"\x0eimages_removed\x18\x02 \x01(\x05R\rimagesRemoved\x12\x1f\n" +
@@ -8145,7 +8190,10 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"temp_bytes\x18\x06 \x01(\x03R\ttempBytes\x12C\n" +
 	"\x0eorphan_volumes\x18\a \x03(\v2\x1c.berth.agent.v1.OrphanVolumeR\rorphanVolumes\x12\x1a\n" +
-	"\bwarnings\x18\b \x03(\tR\bwarnings\"`\n" +
+	"\bwarnings\x18\b \x03(\tR\bwarnings\x12*\n" +
+	"\x11log_files_removed\x18\t \x01(\x05R\x0flogFilesRemoved\x12\x1b\n" +
+	"\tlog_bytes\x18\n" +
+	" \x01(\x03R\blogBytes\"`\n" +
 	"\fOrphanVolume\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
@@ -8270,7 +8318,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0fpanel_endpoints\x18, \x01(\v2!.berth.agent.v1.SetPanelEndpointsH\x00R\x0epanelEndpointsB\x05\n" +
 	"\x03cmd\")\n" +
 	"\x11SetPanelEndpoints\x12\x14\n" +
-	"\x05addrs\x18\x01 \x03(\tR\x05addrs\"\x8c\x03\n" +
+	"\x05addrs\x18\x01 \x03(\tR\x05addrs\"\xdf\x03\n" +
 	"\vNodeCleanup\x12\x1f\n" +
 	"\vkeep_images\x18\x01 \x03(\tR\n" +
 	"keepImages\x12!\n" +
@@ -8280,7 +8328,10 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x18prune_stopped_containers\x18\x05 \x01(\bR\x16pruneStoppedContainers\x126\n" +
 	"\x18temp_dir_max_age_seconds\x18\x06 \x01(\x03R\x14tempDirMaxAgeSeconds\x122\n" +
 	"\x15report_orphan_volumes\x18\a \x01(\bR\x13reportOrphanVolumes\x122\n" +
-	"\x15known_volume_prefixes\x18\b \x03(\tR\x13knownVolumePrefixes\"(\n" +
+	"\x15known_volume_prefixes\x18\b \x03(\tR\x13knownVolumePrefixes\x12-\n" +
+	"\x13log_max_age_seconds\x18\t \x01(\x03R\x10logMaxAgeSeconds\x12\"\n" +
+	"\rlog_max_bytes\x18\n" +
+	" \x01(\x03R\vlogMaxBytes\"(\n" +
 	"\x12RemoveOrphanVolume\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"\xc1\x02\n" +
 	"\n" +
@@ -8361,7 +8412,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06labels\x18\x02 \x03(\v2).berth.agent.v1.EnsureNetwork.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xeb\x06\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8f\a\n" +
 	"\fRunContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12\x14\n" +
@@ -8384,7 +8435,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0econfig_gateway\x18\x11 \x01(\bR\rconfigGateway\x12\x1d\n" +
 	"\n" +
 	"kv_gateway\x18\x12 \x01(\bR\tkvGateway\x12*\n" +
-	"\x11cpu_request_milli\x18\x13 \x01(\x05R\x0fcpuRequestMilli\x1a6\n" +
+	"\x11cpu_request_milli\x18\x13 \x01(\x05R\x0fcpuRequestMilli\x12\"\n" +
+	"\rlog_max_bytes\x18\x14 \x01(\x03R\vlogMaxBytes\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a9\n" +

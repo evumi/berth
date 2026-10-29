@@ -41,8 +41,8 @@ func (d *dispatcher) nodeCleanup(ctx context.Context, req *agentpb.NodeCleanup) 
 	res := &agentpb.NodeCleanupResult{}
 	if nc, ok := d.rt.(NodeCleaner); ok {
 		res = nc.Cleanup(ctx, req, platformImages)
-	} else if req.GetPruneImages() || req.GetPruneStoppedContainers() || req.GetReportOrphanVolumes() {
-		res.Warnings = append(res.Warnings, "image and container cleanup is not available on this node")
+	} else if req.GetPruneImages() || req.GetPruneStoppedContainers() || req.GetReportOrphanVolumes() || req.GetLogMaxAgeSeconds() > 0 || req.GetLogMaxBytes() > 0 {
+		res.Warnings = append(res.Warnings, "image, container and log cleanup is not available on this node")
 	}
 	cc, _ := d.builder.(CacheCleaner)
 	if cc == nil && (req.GetPruneBuildCache() || req.GetTempDirMaxAgeSeconds() > 0) {
@@ -63,7 +63,7 @@ func (d *dispatcher) nodeCleanup(ctx context.Context, req *agentpb.NodeCleanup) 
 		}
 	}
 	d.log.Info("node cleanup", "containers", res.ContainersRemoved, "images", res.ImagesRemoved,
-		"image_bytes", res.ImageBytes, "build_cache_bytes", res.BuildCacheBytes, "temp_dirs", res.TempDirsRemoved,
+		"image_bytes", res.ImageBytes, "log_files", res.LogFilesRemoved, "log_bytes", res.LogBytes, "build_cache_bytes", res.BuildCacheBytes, "temp_dirs", res.TempDirsRemoved,
 		"orphan_volumes", len(res.OrphanVolumes), "warnings", len(res.Warnings))
 	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_NodeCleanup{NodeCleanup: res}}
 }

@@ -1497,6 +1497,9 @@ export interface NodeCleanupSettings {
   build_cache_keep_gb: number
   stopped_containers: boolean
   temp_dirs: boolean
+  /** Container log retention per service instance: days (1–365) and MB (1–10240). */
+  log_days: number
+  log_mb: number
 }
 
 export interface OrphanVolume {
@@ -1516,6 +1519,8 @@ export interface NodeCleanupResult {
   build_cache_bytes: number
   temp_dirs_removed: number
   temp_bytes: number
+  log_files_removed: number
+  log_bytes: number
   orphan_volumes: OrphanVolume[]
   warnings: string[]
   error?: string

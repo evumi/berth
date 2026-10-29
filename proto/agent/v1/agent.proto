@@ -212,6 +212,8 @@ message NodeCleanupResult {
   int64 temp_bytes = 6;
   repeated OrphanVolume orphan_volumes = 7;
   repeated string warnings = 8;
+  int32 log_files_removed = 9; // container log files deleted or emptied
+  int64 log_bytes = 10;
 }
 
 message OrphanVolume {
@@ -391,6 +393,11 @@ message NodeCleanup {
   // berth-<org>-<service>-<environment>- of every service and environment that exists. A
   // service volume matching none of them, and used by no container, is an orphan.
   repeated string known_volume_prefixes = 8;
+  // Container log retention (berth.instance and job containers): rotated json-file logs older
+  // than log_max_age_seconds, or beyond log_max_bytes per container counting newest first, are
+  // deleted. 0 skips that limit.
+  int64 log_max_age_seconds = 9;
+  int64 log_max_bytes = 10;
 }
 
 // RemoveOrphanVolume removes one service volume an admin confirmed: refused unless the name has
@@ -549,6 +556,9 @@ message RunContainer {
   // Scheduling reservation / relative CPU weight; cpu_milli remains the hard cap.
   // Older agents ignore this field and keep enforcing the hard cap.
   int32 cpu_request_milli = 19;
+  // Docker json-file log cap for the container (split over 3 files). 0: the agent's default
+  // (30 MB). Older agents keep their own fixed cap.
+  int64 log_max_bytes = 20;
 }
 
 message ExternalPort {

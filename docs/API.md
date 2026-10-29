@@ -2041,20 +2041,25 @@ and `results`. Settings are:
   "build_cache": true,
   "build_cache_keep_gb": 0,
   "stopped_containers": true,
-  "temp_dirs": true
+  "temp_dirs": true,
+  "log_days": 30,
+  "log_mb": 30
 }
 ```
 
 `weekdays` is empty for daily execution, otherwise a set of weekday numbers (0 Sunday through
 6 Saturday). Time uses the panel timezone reported by `timezone`. `hour` accepts 0–23,
-`minute` 0–59, and `keep_deployments` 1–20. Invalid settings return 422. Cache capacity applies
+`minute` 0–59, `keep_deployments` 1–20, `log_days` 1–365, and `log_mb` 1–10240. Fields left out of a PUT keep
+their defaults. Invalid settings return 422. The log limits apply per container: every run
+trims older and larger container logs, and new deployments get `log_mb` as their Docker log cap. Cache capacity applies
 per organization BuildKit daemon; zero removes all unused cache. Image pruning and orphan
 volume reporting are always part of a run. The settings enable switch controls the scheduler;
 an administrator can still run cleanup manually while scheduling is disabled.
 
 Each result includes `node_id`, `status` (`ok`, `failed`, `agent_too_old`, or `offline`),
 `started_at`, `finished_at`, `containers_removed`, `images_removed`, `image_bytes`,
-`build_cache_bytes`, `temp_dirs_removed`, `temp_bytes`, `warnings`, and `orphan_volumes`.
+`build_cache_bytes`, `temp_dirs_removed`, `temp_bytes`, `log_files_removed`, `log_bytes`,
+`warnings`, and `orphan_volumes`.
 Failures may include `error`. Warnings describe partial failures even when the command completed.
 An orphan entry includes `name`, `size_bytes` (-1 if unknown), and `created_at`.
 

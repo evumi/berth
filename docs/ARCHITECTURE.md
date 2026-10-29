@@ -596,8 +596,10 @@ reuse; there is no VACUUM.
 
 ## 7. Logs and metrics
 
-- Containers use Docker's `json-file` driver with `max-size=10m,max-file=5`; Docker does the
-  retention. The agent reads logs through the Docker API (`ContainerLogs`, follow + since/tail),
+- Containers use Docker's `json-file` driver over 3 files capped together at the node cleanup
+  log size (default 30 MB per container; older agents keep `max-size=10m,max-file=5`). Docker
+  enforces the size; node cleanup enforces the age and trims containers started under a larger
+  cap (see Node cleanup). The agent reads logs through the Docker API (`ContainerLogs`, follow + since/tail),
   redacts, and streams them to the panel on demand (`StreamLogs` command, `LogChunk`
   messages). The panel fans them out to browsers over SSE.
 - Deployment logs (build output, pull progress, start-up output; §3) are streamed the same way
@@ -2721,6 +2723,15 @@ cache). A stopped idle daemon is started temporarily and stopped again afterward
 directory cleanup is limited to `berth-src-`, `berth-plan-`, and `berth-app-` directories older
 than 24 hours; the agent enforces a minimum six-hour threshold. Independent step failures are
 returned as warnings so the other cleanup steps can finish.
+
+Container log retention (`log_days`, default 30, and `log_mb`, default 30) applies per service
+instance and job container. The panel passes the size to `RunContainer`, where it becomes the
+json-file cap of new containers. Each cleanup run passes both limits; the agent inspects each
+container's log path and, counting from the newest file, deletes rotated files past either
+limit together with every older one, and empties the active file in place when it was last
+written before the age limit or alone exceeds the size. Docker keeps appending to the emptied
+file. Log files the agent cannot reach (Docker Desktop's VM, rootless daemons) are reported as
+one warning.
 
 Volumes are never deleted by scheduled or run-now cleanup. Only Berth service volumes whose
 names match `berth-<org>-<service>-<environment>-<name>`, have no container mounts, and have no
