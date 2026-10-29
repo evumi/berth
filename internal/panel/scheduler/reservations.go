@@ -148,6 +148,14 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 			return true, err
 		}
 		h.pending[node]--
+		if h.pending[node] == 0 {
+			delete(h.pending, node)
+		}
+		// Durable instances now account for the whole group. Keeping its replacement
+		// claims would block later members of the same rolling deployment.
+		if len(h.pending) == 0 {
+			delete(s.holds, h)
+		}
 		return true, nil
 	}, nil
 }

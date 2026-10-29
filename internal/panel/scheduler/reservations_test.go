@@ -140,6 +140,37 @@ func TestCancelledReservationDoesNotConsumeCapacity(t *testing.T) {
 	release("", nil)
 }
 
+func TestSequentialMemberReplacementReleasesConsumedCredits(t *testing.T) {
+	s, st := reservationScheduler(t)
+	ctx := context.Background()
+	resources := core.Resources{CPURequestMilli: 400, MemoryMB: 128}
+	for _, id := range []string{"old-1", "old-2"} {
+		if err := st.Org("one").CreateInstance(ctx, &core.Instance{ID: id, NodeID: "worker", State: core.InstanceHealthy, Resources: &resources}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stopped []string
+	for n, id := range []string{"old-1", "old-2"} {
+		if err := st.Org("one").UpdateInstanceRouting(ctx, id, core.InstanceHealthy, core.InstanceStopped, 0); err != nil {
+			t.Fatal(err)
+		}
+		stopped = append(stopped, id)
+		_, transfer, err := s.ReservePlace(ctx, 1, resources, []string{"worker"}, stopped, false)
+		if err != nil {
+			t.Fatalf("member %d: %v", n, err)
+		}
+		defer transfer("", nil)
+		if consumed, err := transfer("worker", func() error {
+			return st.Org("one").CreateInstance(ctx, &core.Instance{ID: fmt.Sprintf("new-%d", n), NodeID: "worker", State: core.InstanceStarting, Resources: &resources})
+		}); !consumed || err != nil {
+			t.Fatalf("persist member %d: %v", n, err)
+		}
+	}
+	if _, _, err := s.ReservePlace(ctx, 1, core.Resources{CPURequestMilli: 200}, nil, nil, false); !errors.Is(err, scheduler.ErrNoNode) {
+		t.Fatalf("new members must still count toward CPU capacity: %v", err)
+	}
+}
+
 func TestTogetherReservationsRequireRoomForTheWholeGroup(t *testing.T) {
 	for _, splitOnly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("split-only=%t", splitOnly), func(t *testing.T) {
