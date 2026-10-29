@@ -579,6 +579,12 @@ func (c *cluster) stoppedIDs() []string {
 
 // control runs a DatabaseControl operation in inst's container.
 func (c *cluster) control(ctx context.Context, inst *core.Instance, op, target, position string) (*agentpb.DatabaseControlResult, error) {
+	return c.controlMembers(ctx, inst, op, target, position, c.aliases())
+}
+
+// controlMembers is control with the member list the operation acts on (MongoDB's rs_sync
+// drops a leaving member from it).
+func (c *cluster) controlMembers(ctx context.Context, inst *core.Instance, op, target, position string, members []string) (*agentpb.DatabaseControlResult, error) {
 	if inst == nil {
 		return nil, fmt.Errorf("%s: the container is not running", op)
 	}
@@ -586,7 +592,7 @@ func (c *cluster) control(ctx context.Context, inst *core.Instance, op, target, 
 	defer cancel()
 	res, err := c.r.o.call(cctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_DatabaseControl{DatabaseControl: &agentpb.DatabaseControl{
 		ContainerId: inst.ContainerID, InstanceId: inst.ID, OrgId: inst.OrgID, ServiceId: inst.ServiceID, EnvironmentId: inst.EnvironmentID,
-		Kind: c.kind, Op: op, Target: target, Members: c.aliases(), Position: position,
+		Kind: c.kind, Op: op, Target: target, Members: members, Position: position,
 	}}})
 	if err != nil {
 		return nil, fmt.Errorf("%s on instance %s: %w", op, inst.ID, err)
