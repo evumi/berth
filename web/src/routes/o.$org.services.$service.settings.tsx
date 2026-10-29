@@ -10,6 +10,7 @@ import { qk } from '@/lib/queries'
 import type { DuckDB, DuckDBStorage, Service, Strategy } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
+import { isClusteredDatabase } from '@/lib/database-cluster'
 import { commandPatch } from '@/lib/command'
 import { useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
@@ -79,8 +80,9 @@ function SettingsTab() {
       const stateful = effectiveStateful(svc, v)
       const overlapChanged = overlapApplies(svc) && v.volumeOverlap !== !!svc.volume_overlap
       const statefulChanged = stateful !== svc.stateful
-      const replicas = stateful ? 1 : Math.max(1, Number(v.replicas) || 1)
-      const strategy: Strategy = stateful ? 'recreate' : v.strategy === 'recreate' && v.volumeOverlap ? 'bluegreen' : v.strategy
+      const clustered = isClusteredDatabase(svc)
+      const replicas = clustered ? Math.min(5, Math.max(1, Math.trunc(Number(v.replicas) || 1))) : stateful ? 1 : Math.max(1, Number(v.replicas) || 1)
+      const strategy: Strategy = clustered ? 'rolling' : stateful ? 'recreate' : v.strategy === 'recreate' && v.volumeOverlap ? 'bluegreen' : v.strategy
       return api.updateService(org, svc.id, {
         source:
           svc.source.type === 'git'
@@ -119,6 +121,7 @@ function SettingsTab() {
   const dirty = useStore(form.store, (s) => s.isDirty)
   const stateful = effectiveStateful(svc, v)
   const isDb = svc.source.type === 'database'
+  const clustered = isClusteredDatabase(svc)
   const isWorker = svc.source.type === 'worker'
   // Databases are always stateful (the API enforces it), so they get no switch for it.
   const toggles: ('public' | 'stateful' | 'volumeOverlap')[] = ['public']
@@ -147,7 +150,7 @@ function SettingsTab() {
     <form.Field name={name}>
       {(f) => (
         <Field label={label} hint={hint} htmlFor={`s-${name}`}>
-          <Input id={`s-${name}`} type="number" min={name === 'cpuRequest' ? 0 : name === 'cpu' ? 0.01 : undefined} max={name === 'cpuRequest' ? Math.round(Number(v.cpu) * 1000) : name === 'cpu' ? 64 : undefined} step={name === 'cpu' ? 0.01 : 1} disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
+          <Input id={`s-${name}`} type="number" min={name === 'replicas' ? 1 : name === 'cpuRequest' ? 0 : name === 'cpu' ? 0.01 : undefined} max={name === 'replicas' && clustered ? 5 : name === 'cpuRequest' ? Math.round(Number(v.cpu) * 1000) : name === 'cpu' ? 64 : undefined} step={name === 'cpu' ? 0.01 : 1} disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
         </Field>
       )}
     </form.Field>
@@ -214,7 +217,7 @@ function SettingsTab() {
         <div className="flex flex-col gap-6">
           <div className="grid gap-5 sm:grid-cols-2">
             {num('port', t.wizard.port, t.wizard.portHint, isWorker)}
-            {num('replicas', t.wizard.replicasLabel, isWorker ? w.runtimeHint : t.wizard.replicasHint, stateful || isWorker)}
+            {num('replicas', t.wizard.replicasLabel, clustered ? t.cluster.membersHint : isWorker ? w.runtimeHint : t.wizard.replicasHint, (stateful && !clustered) || isWorker)}
             {num('cpu', t.wizard.cpu)}
             {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
             {num('memoryMb', t.wizard.memory)}
@@ -226,14 +229,14 @@ function SettingsTab() {
               {(f) => (
                 <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
                   {STRATEGIES.map((s) => {
-                    const active = (stateful ? 'recreate' : f.state.value) === s
+                    const active = (clustered ? 'rolling' : stateful ? 'recreate' : f.state.value) === s
                     return (
                       <button
                         key={s}
                         type="button"
                         role="radio"
                         aria-checked={active}
-                        disabled={!canWrite || isWorker || (stateful && s !== 'recreate')}
+                        disabled={!canWrite || isWorker || (clustered ? s !== 'rolling' : stateful && s !== 'recreate')}
                         onClick={() => f.handleChange(s)}
                         className={cn(
                           'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',

@@ -341,13 +341,27 @@ stores Docker's cumulative counters and the API converts; a point with no earlie
 after a counter reset (container restart), counts the whole counter. Rate = delta ÷ seconds
 since the previous point (60 for the first).
 
+## Replicated database members
+
+`GET /orgs/{org}/services/{service}/members?environment=` returns
+`{items: [{ordinal, role, node_id, node_name, node_online, instance_id?, live}], lag_unit}`.
+The environment defaults to production. Stored roles are `primary`, `replica`, or `syncing`.
+`live` is null when the member cannot be queried; otherwise it contains
+`{role, ready, lag}` from the database. Lag units are `bytes` for Postgres, `seconds` for
+MySQL and MongoDB, and an empty string for Redis. Proxies are excluded. Non-clustered
+services return 422; another organization's service or environment returns 404.
+
+Instance responses include `member` and `role` for clustered databases. Proxy instances
+have role `proxy` and omit `member`. Workbench commands run on the primary; backups prefer
+a running replica and fall back to the primary. See ARCHITECTURE §16b for deployment limits.
+
 ## Terminal
 
 An interactive shell in a running instance's container (ARCHITECTURE §13).
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/services/{service}/instances?environment=` | running instances (`starting`, `healthy`, `draining`) of the service in the environment (default production), newest first: `{id, deployment_id, node_id, node_name, node_online, state, created_at}` |
+| GET | `/orgs/{org}/services/{service}/instances?environment=` | running instances (`starting`, `healthy`, `draining`) of the service in the environment (default production), newest first: `{id, deployment_id, node_id, node_name, node_online, state, created_at, member?, role?}` |
 | GET (WebSocket) | `/orgs/{org}/instances/{instance}/terminal?csrf=&cols=80&rows=24&shell=` | see below |
 
 **Permission.** Owners; members only when the org's `terminal_for_members` is true (default

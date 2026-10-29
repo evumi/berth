@@ -70,6 +70,7 @@ import type {
   ApiTokenPermission,
   ServiceWithStatus,
   ServiceInstance,
+  DatabaseMembers,
   Backup,
   BackupTarget,
   BackupTargetInput,
@@ -507,6 +508,9 @@ export const api = {
   /** Running instances (starting, healthy, draining) of the service in an environment, newest first. */
   instances: (org: string, service: string, environment?: string) =>
     list<ServiceInstance>(`${o(org)}/services/${id(service)}/instances`, { environment }),
+  /** Members of a clustered database (primary and replicas) in an environment. */
+  databaseMembers: (org: string, service: string, environment?: string) =>
+    request<DatabaseMembers>(`${o(org)}/services/${id(service)}/members`, { query: { environment } }),
   serviceCheck: (org: string, service: string) =>
     list<CheckHint>(`${o(org)}/services/${id(service)}/check`),
 

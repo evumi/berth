@@ -2,6 +2,13 @@ import { storageZh } from './storage'
 // Chinese is the source of truth; en.ts must have the same shape (checked by the type).
 export const zh = {
   storage: storageZh,
+  cluster: {
+    title: '数据库成员', membersHint: '1–5 个成员，包含主节点。滚动更新建议至少两个成员。',
+    primary: '主节点', replica: '副本', syncing: '同步中', proxy: '代理',
+    ready: '就绪', unavailable: '状态不可用', empty: '部署后创建成员。',
+    lag: '复制延迟', seconds: '秒', bytes: '字节', error: '无法加载成员。',
+  },
+
   app: { name: 'Berth', tagline: '把代码变成网站，不用管服务器' },
   editor: {
     keyboardHint: 'Tab 缩进，Shift+Tab 取消缩进。先按 Esc 再按 Tab 可以离开编辑器。',
@@ -224,6 +231,7 @@ export const zh = {
     wake: '唤醒预览',
   } as Record<string, string>,
   hints: {
+    database_single_member: '单成员部署时会暂停写入；Redis 和 MongoDB 客户端可能短暂断开。增加副本后可切换主节点。',
     public_without_port: '设成了公开访问，但没有端口，外面的流量进不来。请填写程序监听的端口。',
     no_health_path: '没设置健康检查路径，只能确认端口能连上，程序还没准备好时流量就可能切过去。建议填一个，比如 /healthz。',
     stateful_recreate: '有状态服务部署时会短暂断开（从停止旧版本到新版本健康检查通过，大约是应用停止加启动的时间），只跑 1 个副本。可在设置里允许两个副本同时挂载数据卷来实现不停机部署。',
@@ -962,6 +970,7 @@ export const zh = {
         offline: '离线',
       },
       hints: {
+    database_single_member: '单成员部署时会暂停写入；Redis 和 MongoDB 客户端可能短暂断开。增加副本后可切换主节点。',
         current: '和控制面版本一致。',
         pending: '可以自动升级。',
         updating: '正在下载新 agent 并重启。',
@@ -2086,6 +2095,7 @@ export const zh = {
       steps: ['在「概览」里把服务绑定到 D2。', '重新部署服务，它会拿到 LIBSQL_URL 和 LIBSQL_AUTH_TOKEN。', '用下面的代码连接；每个环境连的是自己的库。'],
       language: '语言',
       hints: {
+    database_single_member: '单成员部署时会暂停写入；Redis 和 MongoDB 客户端可能短暂断开。增加副本后可切换主节点。',
         ts: '文档接口不需要建表：按集合存取 JSON 文档，支持过滤、排序、分页和自增。',
         sql: '需要自己设计表结构时，直接用 libSQL 客户端执行 SQL。',
         python: '使用 libSQL 的 Python SDK，接口和 sqlite3 一致。',

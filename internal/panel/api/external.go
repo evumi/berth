@@ -411,7 +411,7 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	inst, err := runningInstance(ctx, os, svc.ID, env.ID)
+	inst, err := databaseInstance(ctx, os, svc, env.ID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return

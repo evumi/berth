@@ -70,7 +70,10 @@ func MemberInstance(ctx context.Context, os store.OrgStore, svc *core.Service, e
 		return nil, err
 	}
 	// No members yet: the database still runs as the single copy it was before clustering.
-	role := map[int]core.DBRole{0: core.DBPrimary}
+	role := map[int]core.DBRole{}
+	if len(ms) == 0 {
+		role[0] = core.DBPrimary
+	}
 	for _, m := range ms {
 		role[m.Ordinal] = m.Role
 	}

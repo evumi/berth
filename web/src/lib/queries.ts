@@ -24,6 +24,7 @@ export const qk = {
   service: (org: string, s: string) => ['org', org, 'service', s] as const,
   check: (org: string, s: string) => ['org', org, 'service', s, 'check'] as const,
   instances: (org: string, s: string, env: string) => ['org', org, 'service', s, 'instances', env] as const,
+  databaseMembers: (org: string, s: string, env: string) => ['org', org, 'service', s, 'members', env] as const,
   deployments: (org: string, s: string, env: string) => ['org', org, 'service', s, 'deployments', env] as const,
   // Under the service prefix, so every mutation that refreshes the service refreshes it too.
   deploymentPages: (org: string, s: string, env: string, status: string) =>
@@ -97,6 +98,8 @@ export const q = {
     queryOptions({ queryKey: qk.service(org, s), queryFn: () => api.service(org, s) }),
   instances: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.instances(org, s, env), queryFn: () => api.instances(org, s, env), refetchInterval: 15_000 }),
+  databaseMembers: (org: string, s: string, env: string) =>
+    queryOptions({ queryKey: qk.databaseMembers(org, s, env), queryFn: () => api.databaseMembers(org, s, env), refetchInterval: 10_000 }),
   check: (org: string, s: string) =>
     queryOptions({ queryKey: qk.check(org, s), queryFn: () => api.serviceCheck(org, s) }),
   deployments: (org: string, s: string, env: string) =>

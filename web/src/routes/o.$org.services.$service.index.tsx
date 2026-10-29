@@ -18,6 +18,8 @@ import {
   TriangleAlert,
   Undo2,
 } from 'lucide-react'
+import { isClusteredDatabase } from '@/lib/database-cluster'
+import { DatabaseMembers } from '@/components/database-members'
 import { q, serviceStatusFor } from '@/lib/queries'
 import type { Deployment, Instance } from '@/lib/types'
 import { isTerminal } from '@/lib/types'
@@ -171,6 +173,7 @@ function OverviewTab() {
 
         <aside className="grid min-w-0 content-start gap-6 @[40rem]/service:grid-cols-2 @[72rem]/service:grid-cols-1">
           <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} worker={svc.source.type === 'worker'} />
+          {isClusteredDatabase(svc) && <DatabaseMembers org={org} service={svc.id} environment={env.id} />}
           <Instances org={org} liveId={liveId} />
         </aside>
       </div>

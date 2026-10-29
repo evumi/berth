@@ -3,6 +3,13 @@ import type { Messages } from './zh'
 
 export const en: Messages = {
   storage: storageEn,
+  cluster: {
+    title: 'Database members', membersHint: '1–5 members including the primary. Use at least two for rolling updates.',
+    primary: 'Primary', replica: 'Replica', syncing: 'Syncing', proxy: 'Proxy',
+    ready: 'Ready', unavailable: 'Status unavailable', empty: 'Deploy to create members.',
+    lag: 'Replication lag', seconds: 's', bytes: 'bytes', error: 'Could not load members.',
+  },
+
   app: { name: 'Berth', tagline: 'Turn code into a website without babysitting servers' },
   editor: {
     keyboardHint: 'Tab indents, Shift+Tab outdents. Press Esc, then Tab, to leave the editor.',
@@ -226,6 +233,7 @@ export const en: Messages = {
     wake: 'Preview wake',
   },
   hints: {
+    database_single_member: 'A single member pauses writes during deployment; Redis and MongoDB clients may disconnect briefly. Add a replica to switch primaries.',
     public_without_port:
       'It is set to public but has no port, so no traffic can reach it. Set the port your app listens on.',
     no_health_path:
@@ -977,6 +985,7 @@ export const en: Messages = {
         offline: 'Offline',
       },
       hints: {
+    database_single_member: 'A single member pauses writes during deployment; Redis and MongoDB clients may disconnect briefly. Add a replica to switch primaries.',
         current: 'Runs the control plane’s version.',
         pending: 'Can be upgraded remotely.',
         updating: 'Downloading the new agent and restarting.',
@@ -2101,6 +2110,7 @@ export const en: Messages = {
       steps: ['Bind the service to D2 under Overview.', 'Redeploy the service; it receives LIBSQL_URL and LIBSQL_AUTH_TOKEN.', 'Connect with the code below; each environment uses its own database.'],
       language: 'Language',
       hints: {
+    database_single_member: 'A single member pauses writes during deployment; Redis and MongoDB clients may disconnect briefly. Add a replica to switch primaries.',
         ts: 'The document API needs no tables: store JSON documents by collection, with filters, sorting, paging and increments.',
         sql: 'When you want your own schema, run SQL with the libSQL client.',
         python: 'The libSQL Python SDK follows the sqlite3 interface.',

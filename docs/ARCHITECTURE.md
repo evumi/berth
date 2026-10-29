@@ -273,7 +273,10 @@ and wait until its failure handling is done, and only then take the instances ou
 and stop them. A cancelled build is cancelled on its node too (`StopStream` with the build's
 request id).
 
-Strategy `recreate` (stateful services): place → network + image pull on the target node(s)
+Replicated Postgres, MySQL, Redis and MongoDB use the member deployment flow in §16b.
+The following single-volume rules apply to other stateful services.
+
+Strategy `recreate` (other stateful services): place → network + image pull on the target node(s)
 → stop old → start new → health → route. Everything that does not need the old version gone
 runs before the stop, while the deployment can still be cancelled, so the outage is stop +
 start + health check (not the pull), and a failed pull leaves the old version serving. With
@@ -1131,7 +1134,8 @@ connection and external access".
   the unique index picks again. The port check is cross-org (the system query returns port
   numbers only), and a conflict says only "used by another database on this node".
 - **Placement**: the port is reserved where the database runs: the API takes the node of the
-  running production instance; a database not placed yet reserves it on its first deployment
+  running production instance (for a replicated database the port is published by the proxy
+  instance on that node, which always reaches the primary, §16b); a database not placed yet reserves it on its first deployment
   (`RunContainer` time; auto re-picks if taken there, a custom port fails the deployment with a
   clear message). An enabled database is pinned to that node (its data volume is there too): a
   deployment while the node is offline fails instead of moving it. A pin to a node that was
@@ -1492,6 +1496,77 @@ the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker
   (production without credentials fails, the environment's prefix and platform values win),
   `internal/panel/api/duckdb_test.go` (defaults, validation, lock after a deployment),
   `internal/panel/store/sqlite` CRUD, `internal/panel/templates` (`TestEvumiDuckDB`).
+
+## 16b. Replicated databases (zero-downtime deploys)
+
+Postgres, MySQL, Redis and MongoDB (`databases.Clustered`) run as **members**: one primary and up
+to four replicas (`service.replicas` = members, 1-5; strategy forced to `rolling`). Packages:
+`internal/panel/databases/cluster.go` (member and proxy scripts, names),
+`internal/panel/deploy/cluster*.go` (the flow and one engine per kind),
+`internal/agent/dbcontrol` (the control operations), store table `db_members`.
+
+- **Members** are stable slots `(service, environment, ordinal)` with a node and a role
+  (`primary`, `replica`, `syncing`: copying the primary, serves nothing yet). Containers come
+  and go; the member, its volume (`MemberVolume`: member 0 keeps the single-copy name, member
+  *k* adds `-mk`) and its node stay. Exactly one member is the primary (`SetDBPrimary` in one
+  transaction). Members prefer distinct nodes. `Instance.Member` names the member an instance
+  runs; proxies have `ProxyMember` (-1).
+- **Entry point**: clients dial the database slug, which resolves to a proxy instance on every
+  member's node (and on the external-port node): PgBouncer (transaction pooling; `PAUSE` holds
+  queries during a switchover), ProxySQL (its writer hostgroup follows `read_only`; queries
+  wait while it is empty), HAProxy for Redis (routes to the member reporting `role:master`).
+  MongoDB has no proxy: the slug is a seed and drivers follow the replica set. Members are
+  reached as `<slug>--m<k>` (`MemberAlias`; `--` never appears in a slug) through the east-west
+  proxy. Proxies list every ordinal below `MaxOrdinal` up front, so adding or removing a member
+  never restarts a proxy.
+- **Scripts**: member and proxy commands are constant scripts; member, role and primary arrive as
+  `BERTH_*` variables, credentials as the database's own variables, so no user input or secret
+  is in a command line. Control operations (`DatabaseControl`: status, fence, promote, follow,
+  clone, handover, rs_sync, proxy_pause/resume/primary) run fixed clients in the container
+  with secrets in env or stdin; targets are validated member aliases of the same database.
+- **Deploy** (`clusterDeploy`): load members → stop instances that belong to no member → a
+  database that ran as a single copy becomes member 0 on its volume (one restart during migration) → remove members beyond `replicas` (highest ordinals,
+  never the primary; their volumes stay on their nodes) → replace every replica with the new
+  version, one at a time, each waiting until it streams from the primary again (a replica that
+  does not catch up is copied from the primary again) → add members (lowest free ordinal, a
+  free node, a full copy of the primary before it counts) → start this version's proxies next
+  to the old ones, then retire the old ones → switch the primary over to an up-to-date replica
+  of the new version → recreate the old primary as a replica. Every instance started is marked
+  serving at once, so a failure or cancel keeps what was replaced and the next deployment
+  continues from there; from the switchover on, cancel does not interrupt.
+- **Switchover** per engine:
+  - Postgres: PgBouncer pauses on every proxy (running transactions finish, new ones wait), the
+    old primary checkpoints and stops cleanly (which ships all its WAL), the target is promoted
+    once it replayed up to the old primary's last position (30 s, else the old primary is
+    started again and nothing changes), the proxies are pointed at it and resume.
+  - MySQL: ProxySQL takes the old primary offline (soft), it is fenced (`super_read_only`
+    persisted) and reports its GTID set, the target applies that set and is promoted, the other
+    replicas follow it. A failed promotion makes the old primary writable again.
+  - Redis: `FAILOVER TO` on the old primary (writes pause, the target catches up and takes
+    over; Redis rolls it back itself after 15 s), then the other replicas follow it.
+  - MongoDB: `replSetStepUp` on the target; drivers retry writes across the election.
+- **One member**: the primary restarts in place. PgBouncer and ProxySQL hold queries meanwhile;
+  Redis and MongoDB clients see a short interruption. `GET /services/{id}/check` hints to add a
+  replica.
+- **Around the database**: the workbench runs in the primary's container; backups in a
+  replica's (the primary when none runs; Postgres replicas run with `hot_standby_feedback` so a
+  long `pg_dump` is not cancelled); external access is published by the proxy on the
+  external-port node (by a member for MongoDB); terminals and the instance list label each
+  instance with its member and role; `GET /services/{id}/members` reports each member's live
+  replication state.
+- **Limits**: the external-port proxy is replaced in place because its host port has one
+  owner; external connections can disconnect during that replacement. Redis connections also
+  reconnect when HAProxy detects a primary change. MongoDB external drivers must be able to
+  resolve and reach the replica-set member addresses advertised by the server. MongoDB members
+  use the generated `MONGO_REPLICA_KEY` variable for internal authentication.
+- **Not in this version**: automatic failover when the primary's node fails (the primary changes
+  only during a deployment); replicas left following the old primary between a switchover and
+  their next replacement may replicate through it (cascading) until the next deployment; the
+  volumes of removed members are not deleted; a panel restart in the middle of replacing a
+  member can leave that member stopped until the next deployment; Postgres session features
+  (LISTEN/NOTIFY, session advisory locks, `SET` outside a transaction) do not survive
+  transaction pooling. None of this is verified against real containers by the unit tests
+  (they use fake agents); the docker-tagged tests cover single-copy databases only.
 
 ## 17. Deletion and teardown
 
