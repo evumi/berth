@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -212,6 +213,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	next := *cur
 	next.Command = append([]string(nil), cur.Command...)
 	next.Volumes = append([]core.Volume(nil), cur.Volumes...)
+	next.DuckDB = duckdb.Clone(cur.DuckDB)
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&next); err != nil {
 		s.writeError(w, r, invalid("", "malformed JSON body"))
 		return
@@ -268,6 +270,17 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if duckdb.Locked(cur.DuckDB, next.DuckDB) || duckdb.VolumeChanged(cur, &next) {
+		deployed, err := hasDeployments(ctx, os, cur)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if deployed {
+			s.writeError(w, r, invalid("duckdb", "the service has deployed, so its DuckDB volume, mount path, storage, bucket, endpoint and prefix are fixed: a change would open an empty database"))
+			return
+		}
+	}
 	if err := s.checkQuota(ctx, os, &next, false); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -283,6 +296,24 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, os, "service.update", "service:"+next.ID, meta)
 	writeJSON(w, http.StatusOK, next)
+}
+
+// hasDeployments reports whether svc was ever deployed in any environment of its project.
+func hasDeployments(ctx context.Context, os store.OrgStore, svc *core.Service) (bool, error) {
+	envs, err := os.Environments(ctx, svc.ProjectID)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range envs {
+		ds, err := os.Deployments(ctx, svc.ID, e.ID, 1)
+		if err != nil {
+			return false, err
+		}
+		if len(ds) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // overlapTransition keeps a PATCH that only flips volume_overlap coherent: turning it on moves

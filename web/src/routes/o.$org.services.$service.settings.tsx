@@ -3,10 +3,10 @@ import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { GitBranch, Info, Package, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { Database, GitBranch, Info, Package, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
-import type { Service, Strategy } from '@/lib/types'
+import type { DuckDB, DuckDBStorage, Service, Strategy } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
 import { commandPatch } from '@/lib/command'
@@ -288,6 +288,7 @@ function SettingsTab() {
         </div>
       </SettingsCard>
 
+      {svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
 
       {canWrite && (
         <SettingsCard
@@ -318,6 +319,129 @@ function SettingsTab() {
         </SettingsCard>
       )}
     </form>
+  )
+}
+
+function duckValues(d: DuckDB | null | undefined) {
+  return {
+    mountPath: d?.mount_path ?? '/data/duckdb',
+    storage: (d?.storage ?? 'local') as DuckDBStorage,
+    bucket: d?.r2?.bucket ?? '',
+    endpoint: d?.r2?.endpoint ?? '',
+    region: d?.r2?.region ?? 'auto',
+    prefix: d?.r2?.prefix ?? '',
+  }
+}
+
+/**
+ * The service's embedded DuckDB database. It has its own save: adding one changes how the
+ * service deploys (stateful, 1 replica), and the server fixes where the data lives after the
+ * first deploy (a 422 explains it).
+ */
+function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrite: boolean }) {
+  const t = useT()
+  const d = t.settings.duckdb
+  const qc = useQueryClient()
+  const [v, setV] = React.useState(() => duckValues(svc.duckdb))
+  React.useEffect(() => setV(duckValues(svc.duckdb)), [svc.duckdb])
+  const save = useMutation({
+    mutationFn: (body: DuckDB | null) => api.updateService(org, svc.id, { duckdb: body }),
+    onSuccess: (s) => {
+      qc.setQueryData(qk.service(org, svc.id), s)
+      void qc.invalidateQueries({ queryKey: qk.check(org, svc.id) })
+      toast(t.settings.saveOk)
+    },
+    onError: (e) => toastError(t, e),
+  })
+  const submit = () =>
+    save.mutate({
+      mount_path: v.mountPath.trim(),
+      storage: v.storage,
+      ...(v.storage === 'r2' ? { r2: { bucket: v.bucket.trim(), endpoint: v.endpoint.trim(), region: v.region.trim(), prefix: v.prefix.trim() } } : {}),
+    })
+  const field = (name: 'mountPath' | 'bucket' | 'endpoint' | 'region' | 'prefix', label: string, hint?: string) => (
+    <Field label={label} hint={hint} htmlFor={`duck-${name}`}>
+      <Input id={`duck-${name}`} disabled={!canWrite} value={v[name]} onChange={(e) => setV({ ...v, [name]: e.target.value })} className="font-mono" />
+    </Field>
+  )
+  const dirty = JSON.stringify(v) !== JSON.stringify(duckValues(svc.duckdb))
+
+  return (
+    <SettingsCard
+      icon={<Database />}
+      title={d.title}
+      description={d.hint}
+      footer={
+        canWrite && (
+          <>
+            <p className="flex items-center gap-1.5 font-desc text-sm text-description">
+              <Info className="size-3.5 shrink-0" />
+              {d.fixedHint}
+            </p>
+            <div className="flex justify-end gap-2">
+              {svc.duckdb ? (
+                <>
+                  <Button type="button" variant="ghost" disabled={save.isPending} onClick={() => save.mutate(null)}>
+                    {d.remove}
+                  </Button>
+                  <Button type="button" variant="primary" disabled={!dirty} loading={save.isPending} onClick={submit}>
+                    {t.common.save}
+                  </Button>
+                </>
+              ) : (
+                <Button type="button" variant="primary" loading={save.isPending} onClick={submit}>
+                  {d.add}
+                </Button>
+              )}
+            </div>
+          </>
+        )
+      }
+    >
+      <div className="flex flex-col gap-5">
+        {field('mountPath', d.mountPath, d.mountPathHint)}
+        <div role="radiogroup" aria-label={d.storage} className="grid gap-2 sm:grid-cols-2">
+          {(['local', 'r2'] as const).map((s) => {
+            const active = v.storage === s
+            return (
+              <button
+                key={s}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={!canWrite}
+                onClick={() => setV({ ...v, storage: s })}
+                className={cn(
+                  'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',
+                  active && 'border-primary bg-fill-weak hover:border-primary',
+                )}
+              >
+                <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
+                  {active && <span className="size-2 rounded-full bg-primary" />}
+                </span>
+                <span>
+                  <span className="block text-base font-medium text-title">{d.storages[s].name}</span>
+                  <span className="block font-desc text-xs text-description">{d.storages[s].hint}</span>
+                </span>
+              </button>
+            )
+          })}
+        </div>
+        {v.storage === 'r2' ? (
+          <>
+            <div className="grid gap-5 sm:grid-cols-2">
+              {field('bucket', d.bucket)}
+              {field('endpoint', d.endpoint, d.endpointHint)}
+              {field('region', d.region)}
+              {field('prefix', d.prefix, d.prefixHint)}
+            </div>
+            <Callout title={d.credentialsTitle}>{d.credentials('DUCKDB_S3_ACCESS_KEY_ID', 'DUCKDB_S3_SECRET_ACCESS_KEY')}</Callout>
+          </>
+        ) : (
+          <Callout tone="warn">{d.localWarn}</Callout>
+        )}
+      </div>
+    </SettingsCard>
   )
 }
 

@@ -248,6 +248,9 @@ func TestEveryTemplateThroughAPI(t *testing.T) {
 		for _, v := range tpl.Variables {
 			if v.Required {
 				vars[v.Key] = "https://site.example.com"
+				if v.Key == "EVUMI_VERSION" {
+					vars[v.Key] = "test-release"
+				}
 			}
 		}
 		var res importResult
@@ -261,10 +264,16 @@ func TestEveryTemplateThroughAPI(t *testing.T) {
 		if len(res.Planned) != len(tpl.Services) || (tpl.Database != nil) != (res.Database != nil) {
 			t.Fatalf("%s: %+v", tpl.ID, res)
 		}
+		// Every service has a port; internal ones (Evumi's analytics) are reached through a public one.
+		public := false
 		for _, p := range res.Planned {
-			if p.Service.Port == 0 || !p.Service.Public {
-				t.Errorf("%s/%s: not reachable", tpl.ID, p.Service.Name)
+			if p.Service.Port == 0 {
+				t.Errorf("%s/%s: no port", tpl.ID, p.Service.Name)
 			}
+			public = public || p.Service.Public
+		}
+		if !public {
+			t.Errorf("%s: no public service", tpl.ID)
 		}
 	}
 	var res importResult

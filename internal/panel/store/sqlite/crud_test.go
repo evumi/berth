@@ -226,7 +226,8 @@ func TestServices(t *testing.T) {
 		Source:  core.Source{Type: core.SourceImage, Image: "postgres:17"},
 		Command: []string{"postgres", "-c", "fsync=off"},
 		Volumes: []core.Volume{{Name: "data", MountPath: "/var/lib/postgresql/data"}},
-		Health:  core.HealthCheck{Path: "/healthz"}}
+		Health:  core.HealthCheck{Path: "/healthz"},
+		DuckDB:  &core.DuckDB{MountPath: "/data/duckdb", Storage: core.DuckDBStorageLocal}}
 	s.Defaults()
 	must(t, os.CreateService(ctx, s))
 	got, err := os.Service(ctx, s.ID)
@@ -240,7 +241,12 @@ func TestServices(t *testing.T) {
 	isErr(t, os.CreateService(ctx, &dup), core.ErrConflict)
 
 	got.Name, got.Replicas, got.Source.GitHubRepoID = "database", 1, 43
+	got.DuckDB = &core.DuckDB{MountPath: "/data/duckdb", Storage: core.DuckDBStorageR2,
+		R2: &core.DuckDBR2{Bucket: "bkt", Endpoint: "acct.r2.cloudflarestorage.com", Region: "auto", Prefix: "app"}}
 	must(t, os.UpdateService(ctx, got))
+	if updated, _ := os.Service(ctx, s.ID); updated.DuckDB == nil || updated.DuckDB.R2 == nil || updated.DuckDB.R2.Prefix != "app" {
+		t.Fatalf("duckdb update %+v", updated.DuckDB)
+	}
 	byRepo, _ := os.ServicesByRepo(ctx, 43)
 	if len(byRepo) != 1 || byRepo[0].Name != "database" {
 		t.Fatalf("by repo %+v", byRepo)

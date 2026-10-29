@@ -265,8 +265,11 @@ type Service struct {
 	// VolumeOverlap: the app tolerates two copies mounting its volumes at the same time (uploads,
 	// caches), so it deploys without downtime instead of as a stateful recreate. Every copy still
 	// runs on the node that holds the volumes. Never allowed for database services.
-	VolumeOverlap bool      `json:"volume_overlap"`
-	CreatedAt     time.Time `json:"created_at"`
+	VolumeOverlap bool `json:"volume_overlap"`
+	// DuckDB marks one of the service's volumes as an embedded DuckDB database
+	// (internal/panel/duckdb). The service is its only writer.
+	DuckDB    *DuckDB   `json:"duckdb,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 	// CreatedDatabaseKind is the database kind the service was created as ("" for anything
 	// else). The store sets it on insert and never changes it; the credential reveal (AGENTS.md
 	// rule 3) requires it to equal Source.DatabaseKind, so a service whose source was turned
@@ -320,6 +323,30 @@ func (s *Service) CreatedAsDatabase() bool {
 type Volume struct {
 	Name      string `json:"name"`
 	MountPath string `json:"mount_path"`
+}
+
+// DuckDB storage backends.
+const (
+	DuckDBStorageLocal = "local"
+	DuckDBStorageR2    = "r2"
+)
+
+// DuckDB is a service's embedded DuckDB database: files in the volume at MountPath, or, with
+// Storage r2, a writable database in an S3-compatible bucket (the duckdb_object_storage
+// extension) that keeps only locks, state and spill files in the volume. Only non-secret
+// settings live here; the bucket credentials are ordinary service variables.
+type DuckDB struct {
+	MountPath string    `json:"mount_path"`
+	Storage   string    `json:"storage"`
+	R2        *DuckDBR2 `json:"r2,omitempty"`
+}
+
+// DuckDBR2 is the bucket of a DuckDB database with Storage r2.
+type DuckDBR2 struct {
+	Bucket   string `json:"bucket"`
+	Endpoint string `json:"endpoint"` // host[:port], no scheme
+	Region   string `json:"region"`
+	Prefix   string `json:"prefix"`
 }
 
 // Defaults fills zero fields with platform defaults.

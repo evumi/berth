@@ -8,7 +8,9 @@ import (
 	"context"
 	"crypto/rand"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -23,6 +25,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/compose"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -39,7 +42,7 @@ type Text struct {
 type Variable struct {
 	Key         string  `yaml:"key" json:"key"`
 	Description Text    `yaml:"description" json:"description"`
-	Generate    string  `yaml:"generate,omitempty" json:"generate,omitempty"` // password | secret | uuid
+	Generate    string  `yaml:"generate,omitempty" json:"generate,omitempty"` // password | secret | uuid | base64
 	Default     *string `yaml:"default,omitempty" json:"default,omitempty"`
 	Required    bool    `yaml:"required,omitempty" json:"required"`
 }
@@ -50,6 +53,31 @@ type Database struct {
 	Name   string   `yaml:"name" json:"name"`
 	Kind   string   `yaml:"kind" json:"kind"`
 	LinkTo []string `yaml:"link_to" json:"link_to"`
+}
+
+// DuckDB gives one compose service an embedded DuckDB database (core.Service.DuckDB). R2
+// names the template variables that hold the bucket settings: when the bucket variable is
+// filled the database lives in R2, otherwise in the service's volume. The credential
+// variables must also be passed to the service in the compose file (as
+// DUCKDB_S3_ACCESS_KEY_ID and DUCKDB_S3_SECRET_ACCESS_KEY) so they are stored encrypted.
+type DuckDB struct {
+	Service   string    `yaml:"service" json:"service"`
+	MountPath string    `yaml:"mount_path,omitempty" json:"mount_path,omitempty"`
+	R2        *DuckDBR2 `yaml:"r2,omitempty" json:"r2,omitempty"`
+}
+
+// DuckDBR2 maps the R2 settings to template variable keys.
+type DuckDBR2 struct {
+	Bucket          string `yaml:"bucket" json:"bucket"`
+	Endpoint        string `yaml:"endpoint" json:"endpoint"`
+	Region          string `yaml:"region,omitempty" json:"region,omitempty"`
+	Prefix          string `yaml:"prefix" json:"prefix"`
+	AccessKeyID     string `yaml:"access_key_id" json:"access_key_id"`
+	SecretAccessKey string `yaml:"secret_access_key" json:"secret_access_key"`
+}
+
+func (r *DuckDBR2) keys() []string {
+	return []string{r.Bucket, r.Endpoint, r.Region, r.Prefix, r.AccessKeyID, r.SecretAccessKey}
 }
 
 // Template is one catalog entry.
@@ -65,6 +93,7 @@ type Template struct {
 	Icon           string     `yaml:"icon" json:"icon"`
 	Website        string     `yaml:"website" json:"website,omitempty"`
 	Database       *Database  `yaml:"database,omitempty" json:"database,omitempty"`
+	DuckDB         *DuckDB    `yaml:"duckdb,omitempty" json:"duckdb,omitempty"`
 	Variables      []Variable `yaml:"variables" json:"variables"`
 	Compose        string     `yaml:"compose" json:"-"`
 	// Services are the compose service names (filled at load).
@@ -137,7 +166,7 @@ func load(fsys fs.FS) ([]Template, error) {
 		}
 		for _, v := range t.Variables {
 			switch v.Generate {
-			case "", "password", "secret", "uuid":
+			case "", "password", "secret", "uuid", "base64":
 			default:
 				return nil, fmt.Errorf("template %s: variable %s: unknown generator %q", t.ID, v.Key, v.Generate)
 			}
@@ -155,6 +184,9 @@ func load(fsys fs.FS) ([]Template, error) {
 			t.Services = append(t.Services, s)
 		}
 		sort.Strings(t.Services)
+		if err := validateDuckDB(&t); err != nil {
+			return nil, fmt.Errorf("template %s: %w", t.ID, err)
+		}
 		if t.Variables == nil {
 			t.Variables = []Variable{}
 		}
@@ -162,6 +194,72 @@ func load(fsys fs.FS) ([]Template, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+func validateDuckDB(t *Template) error {
+	d := t.DuckDB
+	if d == nil {
+		return nil
+	}
+	if t.Kind == "git" {
+		return fmt.Errorf("duckdb is for compose templates")
+	}
+	if i := sort.SearchStrings(t.Services, d.Service); i == len(t.Services) || t.Services[i] != d.Service {
+		return fmt.Errorf("duckdb service %q is not in the compose file", d.Service)
+	}
+	if d.R2 == nil {
+		return nil
+	}
+	vars := map[string]bool{}
+	for _, v := range t.Variables {
+		vars[v.Key] = true
+	}
+	for i, k := range d.R2.keys() {
+		if k == "" && i == 2 { // region is optional
+			continue
+		}
+		if !vars[k] {
+			return fmt.Errorf("duckdb r2 refers to unknown variable %q", k)
+		}
+	}
+	return nil
+}
+
+// applyDuckDB sets the DuckDB database on its planned service: r2 when the bucket variable is
+// filled (then every other R2 input is required, so production can deploy), else local.
+func (t *Template) applyDuckDB(plan *compose.Plan, vars map[string]string) error {
+	d := t.DuckDB
+	if d == nil {
+		return nil
+	}
+	for _, p := range plan.Services {
+		if p.ComposeName != d.Service {
+			continue
+		}
+		db := &core.DuckDB{MountPath: d.MountPath, Storage: core.DuckDBStorageLocal}
+		if r := d.R2; r != nil && vars[r.Bucket] != "" {
+			for i, k := range r.keys() {
+				if i != 2 && vars[k] == "" {
+					return &InputError{"variables." + k, k + " is required when " + r.Bucket + " is set"}
+				}
+			}
+			db.Storage = core.DuckDBStorageR2
+			db.R2 = &core.DuckDBR2{Bucket: vars[r.Bucket], Endpoint: vars[r.Endpoint], Prefix: vars[r.Prefix]}
+			if r.Region != "" {
+				db.R2.Region = vars[r.Region]
+			}
+		}
+		p.Service.DuckDB = db
+		if err := duckdb.Normalize(&p.Service); err != nil {
+			var ie *duckdb.InvalidError
+			if errors.As(err, &ie) && d.R2 != nil {
+				return &InputError{"variables", ie.Message}
+			}
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("template %s: duckdb service %s is not planned: %w", t.ID, d.Service, core.ErrInvalid)
 }
 
 // InputError is a problem with the caller's variables; its message is safe to show.
@@ -211,6 +309,10 @@ func generate(kind string) string {
 		b[8] = b[8]&0x3f | 0x80
 		h := hex.EncodeToString(b)
 		return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+	case "base64": // a 32-byte key, standard encoding
+		b := make([]byte, 32)
+		_, _ = rand.Read(b)
+		return base64.StdEncoding.EncodeToString(b)
 	default: // secret
 		b := make([]byte, 32)
 		_, _ = rand.Read(b)
@@ -288,6 +390,9 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	}
 	plan, err := compose.Parse(ctx, []byte(t.Compose), compose.Options{Env: env})
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := t.applyDuckDB(plan, vars); err != nil {
 		return nil, nil, nil, err
 	}
 	if err := in.Importer.Check(ctx, os, projectID, plan); err != nil {

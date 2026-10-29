@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net"
 	"net/url"
 	"path"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/duckdb"
 )
 
 func itoa(n int) string { return strconv.Itoa(n) }
@@ -247,6 +249,13 @@ func normalizeService(s *core.Service) error {
 		s.Source = core.Source{Type: core.SourceWorker, RepoURL: src.RepoURL, Branch: src.Branch, Subdir: src.Subdir, GitHubRepoID: src.GitHubRepoID}
 	default:
 		return invalid("source.type", "source.type must be git or image")
+	}
+	if err := duckdb.Normalize(s); err != nil {
+		var ie *duckdb.InvalidError
+		if errors.As(err, &ie) {
+			return invalid(ie.Field, ie.Message)
+		}
+		return err
 	}
 	if s.Port < 0 || s.Port > 65535 {
 		return invalid("port", "port must be between 1 and 65535, or 0 for no port")

@@ -377,18 +377,18 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 // ---- services ----
 
 const serviceCols = `id, org_id, project_id, slug, name, source, port, public, replicas, strategy, canary_percent, health, resources,
-	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id`
+	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb`
 
 // serviceSelect adds the tombstone, which INSERT and UPDATE never write.
 const serviceSelect = serviceCols + `, deleting_at`
 
 func scanService(s scanner) (*core.Service, error) {
 	var v core.Service
-	var src, health, res, cmd, vols, strategy string
+	var src, health, res, cmd, vols, duck, strategy string
 	var public, stateful, overlap int
 	var created, deleting int64
 	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &public, &v.Replicas, &strategy, &v.Canary,
-		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &deleting); err != nil {
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &deleting); err != nil {
 		return nil, err
 	}
 	v.Deleting = deleting != 0
@@ -397,7 +397,7 @@ func scanService(s scanner) (*core.Service, error) {
 	for _, j := range []struct {
 		s   string
 		dst any
-	}{{src, &v.Source}, {health, &v.Health}, {res, &v.Resources}, {cmd, &v.Command}, {vols, &v.Volumes}} {
+	}{{src, &v.Source}, {health, &v.Health}, {res, &v.Resources}, {cmd, &v.Command}, {vols, &v.Volumes}, {duck, &v.DuckDB}} {
 		if err := json.Unmarshal([]byte(j.s), j.dst); err != nil {
 			return nil, fmt.Errorf("service %s: decode: %w", v.ID, err)
 		}
@@ -441,10 +441,10 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 				return core.ErrInvalid
 			}
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 			jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-			ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, v.Source.GitHubRepoID)
+			ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), v.Source.GitHubRepoID)
 		return mapErr(err, "service")
 	})
 }
@@ -479,10 +479,10 @@ func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, port = ?, public = ?, replicas = ?,
 		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
-		volume_overlap = ? WHERE org_id = ? AND id = ?`,
+		volume_overlap = ?, duckdb = ? WHERE org_id = ? AND id = ?`,
 		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-		b2i(v.VolumeOverlap), s.org, v.ID)
+		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), s.org, v.ID)
 	return affected(res, err, "service")
 }
 

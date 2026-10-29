@@ -91,7 +91,7 @@ applies).
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances}]`, one entry per non-deleted environment (see below) |
-| POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, volumes, stateful, volume_overlap`); defaults applied; returns service. Does not deploy. |
+| POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. Does not deploy. |
 | GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below) |
 | GET | `/orgs/{org}/services/{service}/check` | zero-downtime readiness hints, list of `{level: warn|info, code, message}` (codes below) |
 
@@ -164,6 +164,23 @@ Service body rules:
   strategy; a PATCH that turns it off makes a service with volumes `stateful` again
   (`recreate`, `replicas` 1). A change is audited as `service.update` with
   `meta.changes.volume_overlap: {old, new}`.
+- `duckdb` (default `null`): an embedded DuckDB database the service opens (image, Git and
+  compose services; database services and Workers get 422 `duckdb`). Body
+  `{mount_path?, storage?: "local" | "r2", r2?: {bucket, endpoint, region?, prefix}}`.
+  `mount_path` defaults to `/data/duckdb`; a volume already mounted there is reused, otherwise a
+  volume named `duckdb` is added. The service becomes `stateful` (`recreate`, `replicas` 1) and
+  `volume_overlap` is refused, because DuckDB allows one writer. `endpoint` is a host with an
+  optional port and no scheme (`ACCOUNT_ID.r2.cloudflarestorage.com`), `region` defaults to
+  `auto`, `prefix` is at most 160 characters in up to four segments of letters, digits, underscore or hyphen. Every deployment gets `DUCKDB_DATA_DIR`, `ANALYTICS_DATA_DIR` and
+  `DUCKDB_STORAGE` (`local` or `s3`); with `r2` also `DUCKDB_S3_BUCKET`, `DUCKDB_S3_ENDPOINT`,
+  `DUCKDB_S3_REGION`, `DUCKDB_S3_USE_SSL=true` and `DUCKDB_S3_PREFIX` =
+  `<prefix>/production` or `<prefix>/preview-<environment id>`. These platform values replace
+  variables of the same name. The bucket credentials are ordinary service variables
+  `DUCKDB_S3_ACCESS_KEY_ID` and `DUCKDB_S3_SECRET_ACCESS_KEY`: a production deployment without
+  them fails, and a preview without them uses a local database in its own volume. Once the
+  service has a deployment in any environment, a PATCH that changes the backing volume name, `mount_path`, `storage`,
+  `bucket`, `endpoint` or `prefix`, or removes `duckdb`, is 422 `duckdb` (the app would open
+  an empty database); `region` can still change. Local DuckDB volumes have no Berth backups.
 - PATCH merges the body onto the stored service: absent fields keep their value, including
   fields nested in `source`, `health` and `resources`; send `""` to clear a string such as
   `health.path` or `source.subdir`. Arrays are replaced, so `command: []` clears the command.
@@ -717,8 +734,14 @@ they were). A browser already signed in as a member keeps that login.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid, default?, required}]}]}` |
+| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}]}]}` |
 | POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}}` → 201 `{services, database?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, warnings}` without writing |
+
+A compose entry's `duckdb` gives the named compose service a DuckDB database (`duckdb` above).
+Its `r2` names template variables: when the bucket variable is filled the database uses
+`storage: "r2"` and the endpoint, prefix and both credential variables are required (422
+naming the missing one), otherwise `local`. `generate: base64` makes a 32-byte key in
+standard base64.
 
 Git catalog entries add `kind: "git"`, `repo`, `branch`, `subdir` and `worker_database`;
 legacy entries use `kind: "compose"`. Git installation fetches the template repository once
@@ -1866,3 +1889,5 @@ change a Worker into another source type, replace its command/volume, enable vol
 change port or scale beyond one replica. Environment variables, resource budgets, domains and
 logs use existing APIs. Publishing is recreate and may briefly interrupt service. Production
 promotion keeps the same image but uses production variables and its independent named volume.
+
+The Evumi template requires `EVUMI_VERSION`: select a published version with both the base and `-object-storage` images. No release is assumed to exist.

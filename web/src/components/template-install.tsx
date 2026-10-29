@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Activity, ArrowRight, ChartLine, ChartPie, ExternalLink, Ghost, GitBranch, HardDrive, Image as ImageIcon, KeyRound, NotebookPen, Sparkles, Workflow, type LucideIcon } from 'lucide-react'
+import { Activity, ArrowRight, ChartColumn, ChartLine, ChartPie, ExternalLink, Ghost, GitBranch, HardDrive, Image as ImageIcon, KeyRound, NotebookPen, Sparkles, Workflow, type LucideIcon } from 'lucide-react'
 import { secretInputProps } from '@/lib/form'
 import { api, ApiError } from '@/lib/api'
 import { qk } from '@/lib/queries'
@@ -30,6 +30,7 @@ const ICONS: Record<string, LucideIcon> = {
   vaults3: HardDrive,
   blog: NotebookPen,
   imagegen: ImageIcon,
+  evumi: ChartColumn,
 }
 
 export function TemplateIcon({ tpl, className }: { tpl: Pick<Template, 'id' | 'icon' | 'name'>; className?: string }) {

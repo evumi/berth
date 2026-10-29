@@ -85,7 +85,7 @@ func setup(t *testing.T) (*memstore.Store, string, *core.Project, *core.Environm
 
 func TestCatalog(t *testing.T) {
 	all := All()
-	if len(all) != 11 {
+	if len(all) != 12 {
 		t.Fatalf("catalog has %d templates", len(all))
 	}
 	for _, tpl := range all {
@@ -110,6 +110,9 @@ func TestEveryTemplateImports(t *testing.T) {
 			for _, v := range tpl.Variables {
 				if v.Required {
 					given[v.Key] = "https://example.com"
+					if v.Key == "EVUMI_VERSION" {
+						given[v.Key] = "test-release"
+					}
 				}
 			}
 			dry, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, true)
@@ -166,7 +169,8 @@ func TestEveryTemplateImports(t *testing.T) {
 						found = true
 					}
 				}
-				if !found {
+				// Redis apps need only the linked REDIS_URL.
+				if !found && tpl.Database.Kind != "redis" {
 					t.Error("no app variable carries the database password")
 				}
 			}
@@ -266,5 +270,60 @@ func TestVaultS3(t *testing.T) {
 	}
 	if got["VAULTS3_ACCESS_KEY"] != "vaults3-admin" || len(got["VAULTS3_SECRET_KEY"]) != 24 || got["VAULTS3_DEFAULT_BUCKETS"] != "uploads" {
 		t.Fatalf("variables = %v", got)
+	}
+}
+
+func TestEvumiDuckDB(t *testing.T) {
+	tpl, ok := Get("evumi")
+	if !ok {
+		t.Fatal("evumi missing")
+	}
+	ctx := context.Background()
+	analytics := func(res *Result) core.Service {
+		for _, s := range res.Services {
+			if s.Source.ComposeService == "analytics" {
+				return s
+			}
+		}
+		t.Fatal("no analytics service")
+		return core.Service{}
+	}
+	base := map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "test-release"}
+
+	ms, org, p, env, in := setup(t)
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, base, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := analytics(res)
+	if a.DuckDB == nil || a.DuckDB.Storage != core.DuckDBStorageLocal || a.DuckDB.MountPath != "/data/analytics" ||
+		len(a.Volumes) != 1 || a.Replicas != 1 || a.Strategy != core.StrategyRecreate || a.Public {
+		t.Fatalf("local analytics %+v (duckdb %+v)", a, a.DuckDB)
+	}
+	vars, _ := ms.Org(org).Variables(ctx, env.ID)
+	for _, v := range vars {
+		if v.Key == "TOKEN_ENCRYPTION_KEY" && len(v.Ciphertext) != 44 {
+			t.Fatalf("TOKEN_ENCRYPTION_KEY is not a base64 32-byte key: %d chars", len(v.Ciphertext))
+		}
+	}
+
+	r2 := map[string]string{"APP_URL": base["APP_URL"], "EVUMI_VERSION": base["EVUMI_VERSION"], "R2_BUCKET": "evumi-data", "R2_ENDPOINT": "acct.r2.cloudflarestorage.com"}
+	_, org, p, _, in = setup(t)
+	if _, err := in.Install(ctx, org, p.ID, "usr_x", tpl, r2, true); !errors.Is(err, core.ErrInvalid) || !strings.Contains(err.Error(), "R2_ACCESS_KEY_ID") {
+		t.Fatalf("r2 without credentials: %v", err)
+	}
+	r2["R2_ACCESS_KEY_ID"], r2["R2_SECRET_ACCESS_KEY"] = "id", "secret"
+	res, err = in.Install(ctx, org, p.ID, "usr_x", tpl, r2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a = analytics(res)
+	if a.DuckDB.Storage != core.DuckDBStorageR2 || *a.DuckDB.R2 != (core.DuckDBR2{Bucket: "evumi-data", Endpoint: "acct.r2.cloudflarestorage.com", Region: "auto", Prefix: "evumi"}) {
+		t.Fatalf("r2 analytics %+v", a.DuckDB)
+	}
+	r2["R2_ENDPOINT"] = "https://acct.r2.cloudflarestorage.com"
+	_, org, p, _, in = setup(t)
+	if _, err := in.Install(ctx, org, p.ID, "usr_x", tpl, r2, true); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("endpoint with scheme: %v", err)
 	}
 }
