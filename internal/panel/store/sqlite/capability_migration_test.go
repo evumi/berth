@@ -26,9 +26,11 @@ func TestCapabilityMigrationPreservesLegacyDataAndCronNames(t *testing.T) {
 	names, err := fs.Glob(migrationFS, "migrations/*.sql")
 	must(t, err)
 	sort.Strings(names)
+	// Every migration except the ones under test: later migrations add columns today's fixture
+	// helpers write, so stopping at 0041 would break this test with each new column.
 	for _, name := range names {
-		if name >= "migrations/0041" {
-			break
+		if name >= "migrations/0041" && name < "migrations/0043" {
+			continue
 		}
 		body, err := migrationFS.ReadFile(name)
 		must(t, err)
