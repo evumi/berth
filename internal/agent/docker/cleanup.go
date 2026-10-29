@@ -168,7 +168,7 @@ func (r *Runtime) pruneImages(ctx context.Context, keep map[string]bool) (int, i
 		if used[im.ID] || im.Created > cutoff || keptRef(keep, im.RepoTags...) || keptRef(keep, im.RepoDigests...) {
 			continue
 		}
-		_, err := r.cli.ImageRemove(ctx, im.ID, client.ImageRemoveOptions{PruneChildren: true})
+		_, err := r.cli.ImageRemove(ctx, im.ID, client.ImageRemoveOptions{PruneChildren: false})
 		switch {
 		case err == nil:
 			n++
