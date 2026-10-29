@@ -272,6 +272,9 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		}
 	}
 
+	if err := validPlatform(req.GetPlatform()); err != nil {
+		return nil, err
+	}
 	worker, err := validateBuildSource(req, b.cfg.AllowLocalGit)
 	if err != nil {
 		return nil, err
@@ -318,6 +321,10 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		FrontendAttrs:       map[string]string{},
 		SharedKey:           req.GetOrgId() + "/" + req.GetServiceId(),
 		AllowedEntitlements: nil, // no network.host, no security.insecure
+	}
+	// Both frontends read "platform" from the attrs; an empty value keeps the node's own platform.
+	if p := req.GetPlatform(); p != "" {
+		solve.FrontendAttrs["platform"] = p
 	}
 	ctxFS, err := fsutil.NewFS(co.Dir)
 	if err != nil {
@@ -495,10 +502,20 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		FoundVercelJson: pf.haveVercel,
 		FilesChecked:    true,
 		WorkerLockfile:  workerLock,
+		Platform:        req.GetPlatform(),
 	}, nil
 }
 
 var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// validPlatform accepts "" (the node's own platform) or a platform the panel may ask for.
+func validPlatform(p string) error {
+	switch p {
+	case "", "linux/amd64", "linux/arm64":
+		return nil
+	}
+	return fmt.Errorf("build: unsupported platform %q", p)
+}
 
 // loadImage streams a docker-format tarball into the daemon's image store.
 func (b *Builder) loadImage(ctx context.Context, r *io.PipeReader) error {

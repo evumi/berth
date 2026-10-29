@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -51,9 +52,12 @@ type Deps struct {
 	Deploys       core.DeployNotifier
 	Logs          core.LogSource
 	Nodes         core.NodeAdmin
-	Certs         core.CertRequester
-	Routes        core.RouteRefresher
-	Stopper       core.ServiceStopper
+	Drainer       NodeDrainer
+	// PanelEndpoints: nil hides the agent endpoint list (503).
+	PanelEndpoints PanelEndpoints
+	Certs          core.CertRequester
+	Routes         core.RouteRefresher
+	Stopper        core.ServiceStopper
 	// Teardown deletes services and projects with everything they run and store (the
 	// orchestrator, ARCHITECTURE §17). Nil: Stopper stops the instances and the rows are
 	// deleted (tests).
@@ -150,6 +154,8 @@ type server struct {
 	termCfg           atomic.Pointer[terminalConfig]
 	reveals           revealLimiter
 	databaseWorkbench databaseWorkbenchLimiter
+	// nodeSched serializes read-modify-writes of a node's worker/builder/cordoned flags.
+	nodeSched sync.Mutex
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -265,7 +271,10 @@ func (s *server) routes() http.Handler {
 				r.Get("/resources", s.nodeResources)
 				r.Get("/{node}/metrics", s.nodeMetrics)
 				r.Post("/join-tokens", s.createJoinToken)
+				r.Get("/panel-endpoints", s.getPanelEndpoints)
+				r.Put("/panel-endpoints", s.putPanelEndpoints)
 				r.Patch("/{node}", s.patchNode)
+				r.Post("/{node}/drain", s.drainNode)
 				r.Delete("/{node}", s.deleteNode)
 			})
 			r.Route("/updates", func(r chi.Router) {

@@ -89,6 +89,11 @@ message Hello {
   // running or not. The panel removes every one whose run it is not waiting for (an agent or
   // panel restart lost it). Unset (older agents): none.
   repeated RunningJob jobs = 22;
+  // The panel addresses (host:port) the agent dials, in order: the last SetPanelEndpoints it
+  // stored, then its --panel flag. Unset (older agents): the agent never stores endpoints, so
+  // the panel sends it none.
+  repeated string panel_endpoints = 23;
+  bool panel_endpoints_supported = 24;
 }
 
 message RunningJob {
@@ -207,6 +212,8 @@ message NodeCleanupResult {
   int64 temp_bytes = 6;
   repeated OrphanVolume orphan_volumes = 7;
   repeated string warnings = 8;
+  int32 log_files_removed = 9; // container log files deleted or emptied
+  int64 log_bytes = 10;
 }
 
 message OrphanVolume {
@@ -243,6 +250,7 @@ message BuildResult {
   // Older agents leave it false and the panel keeps the service's file jobs as they are.
   bool files_checked = 9;
   string worker_lockfile = 10; // generated bun.lock; persisted with the immutable worker revision
+  string platform = 11;        // Build.platform the image was built for ("" when none was asked)
 }
 
 message HealthResult { bool healthy = 1; string detail = 2; }
@@ -354,7 +362,17 @@ message PanelMessage {
     NodeCleanup node_cleanup = 41;
     RemoveOrphanVolume remove_orphan_volume = 42;
     DatabaseControl database_control = 43;
+    SetPanelEndpoints panel_endpoints = 44;
   }
+}
+
+// SetPanelEndpoints replaces the panel addresses the agent dials (host:port, tried in order,
+// its --panel flag last). The agent persists them, so a control plane that moved (a migration,
+// an IP install switched to a DNS name) is reached without editing agent.env on every node.
+// Every address must present a certificate from the same panel CA the agent enrolled with.
+// The agent keeps its current connection; the list applies to the next dial.
+message SetPanelEndpoints {
+  repeated string addrs = 1;
 }
 
 // NodeCleanup reclaims disk on the node (the platform's scheduled cleanup). Never removed: an
@@ -375,6 +393,11 @@ message NodeCleanup {
   // berth-<org>-<service>-<environment>- of every service and environment that exists. A
   // service volume matching none of them, and used by no container, is an orphan.
   repeated string known_volume_prefixes = 8;
+  // Container log retention (berth.instance and job containers): rotated json-file logs older
+  // than log_max_age_seconds, or beyond log_max_bytes per container counting newest first, are
+  // deleted. 0 skips that limit.
+  int64 log_max_age_seconds = 9;
+  int64 log_max_bytes = 10;
 }
 
 // RemoveOrphanVolume removes one service volume an admin confirmed: refused unless the name has
@@ -533,6 +556,9 @@ message RunContainer {
   // Scheduling reservation / relative CPU weight; cpu_milli remains the hard cap.
   // Older agents ignore this field and keep enforcing the hard cap.
   int32 cpu_request_milli = 19;
+  // Docker json-file log cap for the container (split over 3 files). 0: the agent's default
+  // (30 MB). Older agents keep their own fixed cap.
+  int64 log_max_bytes = 20;
 }
 
 message ExternalPort {
@@ -637,6 +663,10 @@ message Build {
   // A full-stack Worker: repo_url/ref/git_token/subdir are cloned as for git, berth.json's
   // "worker" section drives the build, and worker_database is set; worker_files etc. are empty.
   bool worker_app = 20;
+  // Target platform ("linux/amd64", "linux/arm64"). Empty: the node's own. A different one is
+  // built through the node's binfmt emulation (QEMU or Rosetta); the agent echoes it in
+  // BuildResult.platform, so an older agent that built natively is detected.
+  string platform = 21;
 }
 
 message CheckHealth {

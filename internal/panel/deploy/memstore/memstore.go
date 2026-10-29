@@ -285,7 +285,7 @@ func (y *system) UpsertNode(ctx context.Context, n *core.Node) error {
 	defer s.mu.Unlock()
 	c := cp(n)
 	if cur, ok := s.nodes[n.ID]; ok {
-		c.PublicAddress = cur.PublicAddress // admin-owned, as in sqlite
+		c.PublicAddress, c.Builder, c.Cordoned = cur.PublicAddress, cur.Builder, cur.Cordoned // admin-owned, as in sqlite
 	}
 	s.nodes[n.ID] = c
 	return nil
@@ -304,6 +304,7 @@ func (y *system) UpdateNodeIfSerial(ctx context.Context, n *core.Node, serial st
 	}
 	c := cp(n)
 	c.CreatedAt, c.PublicAddress = cur.CreatedAt, cur.PublicAddress
+	c.Worker, c.Builder, c.Cordoned = cur.Worker, cur.Builder, cur.Cordoned
 	s.nodes[n.ID] = c
 	return nil
 }
@@ -351,6 +352,18 @@ func (y *system) SetNodePublicAddress(ctx context.Context, id, addr string) erro
 		return notFound("node", id)
 	}
 	n.PublicAddress = addr
+	return nil
+}
+
+func (y *system) SetNodeScheduling(ctx context.Context, id string, sc store.NodeScheduling) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[id]
+	if !ok {
+		return notFound("node", id)
+	}
+	n.Worker, n.Builder, n.Cordoned = sc.Worker, sc.Builder, sc.Cordoned
 	return nil
 }
 
@@ -1133,6 +1146,16 @@ func (o *orgStore) SetDeploymentImage(ctx context.Context, id, image, sha, msg s
 		return notFound("deployment", id)
 	}
 	d.Image, d.CommitSHA, d.CommitMessage = image, sha, msg
+	return nil
+}
+
+func (o *orgStore) SetDeploymentArch(ctx context.Context, id, arch string) error {
+	defer o.lock()()
+	d, ok := o.s.deployments[id]
+	if !ok || d.OrgID != o.org {
+		return notFound("deployment", id)
+	}
+	d.ImageArch = arch
 	return nil
 }
 

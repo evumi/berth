@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -221,6 +222,18 @@ func (s *panelSession) waitHeartbeat(t *testing.T) *agentpb.Heartbeat {
 	}
 }
 
+// unusedLocalAddr returns a loopback address that refuses connections.
+func unusedLocalAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
 func startPanel(t *testing.T, p *fakePanel) string {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -314,6 +327,9 @@ func TestEndToEnd(t *testing.T) {
 		len(hello.GetJobs()) != 1 || hello.GetJobs()[0].GetRunId() != "run_a" {
 		t.Fatalf("hello %+v", hello)
 	}
+	if !hello.GetPanelEndpointsSupported() || len(hello.GetPanelEndpoints()) != 0 { // nothing pushed yet
+		t.Fatalf("hello panel endpoints %v supported=%v", hello.GetPanelEndpoints(), hello.GetPanelEndpointsSupported())
+	}
 	s := <-p.sessions
 
 	// RunContainer -> result; the same request id again is answered from the cache
@@ -365,13 +381,34 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("renewals=%d, cert changed=%v", renewals, after.CertPEM != before.CertPEM)
 	}
 
+	// the panel pushes a new address list ahead of its own address; the closed first entry must
+	// fall through to the real panel on the reconnect
+	closed := unusedLocalAddr(t)
+	push := &agentpb.PanelMessage{RequestId: "ep-1", Cmd: &agentpb.PanelMessage_PanelEndpoints{
+		PanelEndpoints: &agentpb.SetPanelEndpoints{Addrs: []string{closed, addr}},
+	}}
+	if err := s.stream.Send(push); err != nil {
+		t.Fatal(err)
+	}
+	if r := s.waitResult(t, "ep-1"); !r.GetOk() {
+		t.Fatalf("set endpoints: %+v", r)
+	}
+	if stored, err := openPanelEndpoints(dir, addr); err != nil {
+		t.Fatal(err)
+	} else if got, _ := stored.dialList(); !slices.Equal(got, []string{closed, addr}) {
+		t.Fatalf("stored endpoints %q", got)
+	}
+
 	// the panel drops the stream: the agent reconnects, says Hello again, and the cached result
 	// for req-1 is still served on the new stream
 	close(s.closeMe)
 	select {
-	case <-p.hellos:
+	case hello = <-p.hellos:
 	case <-time.After(10 * time.Second):
 		t.Fatal("no reconnect")
+	}
+	if !slices.Equal(hello.GetPanelEndpoints(), []string{closed, addr}) {
+		t.Fatalf("reconnect hello panel endpoints %v", hello.GetPanelEndpoints())
 	}
 	s2 := <-p.sessions
 	if err := s2.stream.Send(run); err != nil {

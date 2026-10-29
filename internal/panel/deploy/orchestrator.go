@@ -144,6 +144,17 @@ type Deps struct {
 	GitTokens GitTokenSource // nil: anonymous clones
 	Hooks     Hooks          // P2 hooks (hooks.go)
 	Registry  ImageRegistry  // nil: no registry (P0, single node)
+	// LogLimit is the json-file log cap of new containers (nodecleanup.LogMaxBytes). nil or 0:
+	// the agent's default.
+	LogLimit func(context.Context) int64
+}
+
+// logMaxBytes is the log cap new containers start with; 0 leaves it to the agent.
+func (o *Orchestrator) logMaxBytes(ctx context.Context) int64 {
+	if o.logCap == nil {
+		return 0
+	}
+	return o.logCap(ctx)
 }
 
 // Orchestrator implements core.DeployNotifier, core.LogSource, core.RouteRefresher,
@@ -159,6 +170,7 @@ type Orchestrator struct {
 	hooks   Hooks
 	reg     ImageRegistry
 	remote  RemoteBuilder
+	logCap  func(context.Context) int64
 	log     *slog.Logger
 	hub     *hub
 	journal *journal
@@ -207,7 +219,7 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 	}
 	return &Orchestrator{
 		cfg: cfg, store: d.Store, agents: d.Agents, placer: d.Placer, router: d.Router,
-		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, remote: d.Remote, hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
+		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, remote: d.Remote, logCap: d.LogLimit, hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
 		offline: map[string]*time.Timer{},
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
 		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{},
@@ -307,10 +319,11 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 	}
 	sort.Strings(keys)
 	// With no worker online (e.g. agents still reconnecting after a panel restart) deployments
-	// stay queued instead of failing; OnHello kicks the queue when a node connects.
+	// stay queued instead of failing; OnHello kicks the queue when a node connects. A cordoned
+	// worker counts: deployments pinned to it run in place, the rest fail with a clear error.
 	noWorker := false
 	if len(keys) > 0 {
-		_, err := o.placer.BuildNode(ctx)
+		_, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true, AllowCordoned: true})
 		noWorker = errors.Is(err, scheduler.ErrNoNode)
 	}
 	for _, k := range keys {

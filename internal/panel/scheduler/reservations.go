@@ -40,7 +40,7 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 		nodes, err := s.Place(ctx, replicas, resources.MemoryMB, only)
 		return nodes, func(string, func() error) (bool, error) { return false, nil }, err
 	}
-	ws, err := s.Workers(ctx)
+	ws, err := s.candidates(ctx, only)
 	if err != nil {
 		return nil, nil, err
 	}

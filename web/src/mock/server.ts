@@ -1738,12 +1738,69 @@ on('POST', '/nodes/join-tokens', (_m, b) => {
 on('PATCH', '/nodes/:n', (m, b) => {
   const n = F.nodes.find((x) => x.id === m[1])
   if (!n) return err(404, 'not_found', 'node not found')
-  const v = String(b?.public_address ?? '').trim().toLowerCase().replace(/\.$/, '')
-  if (v && !/^[0-9a-f:.]+$/.test(v) && !/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(v)) {
-    return err(422, 'invalid', 'public_address must be an IP address or a DNS name', 'public_address')
+  const body = b ?? {}
+  const flags = ['worker', 'builder', 'cordoned'] as const
+  if (body.public_address === undefined && flags.every((k) => body[k] === undefined)) {
+    return err(422, 'invalid', 'send at least one of public_address, worker, builder, cordoned')
   }
-  n.public_address = v
+  for (const k of flags) {
+    if (body[k] !== undefined && typeof body[k] !== 'boolean') return err(422, 'invalid', `${k} must be true or false`, k)
+  }
+  let publicAddress: string | undefined
+  if (body.public_address !== undefined) {
+    publicAddress = String(body.public_address).trim().toLowerCase().replace(/\.$/, '')
+    if (publicAddress && !/^[0-9a-f:.]+$/.test(publicAddress) && !/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(publicAddress)) {
+      return err(422, 'invalid', 'public_address must be an IP address or a DNS name', 'public_address')
+    }
+  }
+  if (publicAddress !== undefined) n.public_address = publicAddress
+  for (const k of flags) if (body[k] !== undefined) n[k] = body[k]
   return json(200, n)
+})
+on('POST', '/nodes/:n/drain', (m) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const n = F.nodes.find((x) => x.id === m[1])
+  if (!n) return err(404, 'not_found', 'node not found')
+  n.cordoned = true
+  const moved: object[] = []
+  const blocked: object[] = []
+  const seen = new Set<string>()
+  for (const i of F.instances) {
+    if (i.node_id !== n.id || !['starting', 'healthy', 'draining'].includes(i.state)) continue
+    const s = F.services.find((x) => x.id === i.service_id)
+    const key = `${i.service_id}/${i.environment_id}`
+    if (!s || seen.has(key)) continue
+    seen.add(key)
+    const item = { org_id: s.org_id, service_id: s.id, service_name: s.name, environment_id: i.environment_id }
+    const ext = F.externalAccess[s.id]
+    if (s.volumes?.length) blocked.push({ ...item, reason: 'volumes' })
+    else if (ext?.enabled && ext.node_id === n.id) blocked.push({ ...item, reason: 'external_access' })
+    else moved.push(item)
+  }
+  return json(200, { moved, blocked })
+})
+
+// Each agent's panel endpoint list; an agent too old for the feature never receives one.
+let panelEndpoints: string[] = []
+const agentEndpoints: Record<string, string[]> = { node_tokyo2: ['panel-old.harbor.dev:7001'] }
+const panelEndpointsView = () => ({
+  endpoints: panelEndpoints,
+  nodes: F.nodes
+    .filter((n) => n.status === 'online')
+    .map((n) => ({ node_id: n.id, supported: n.version >= '0.4.2', endpoints: agentEndpoints[n.id] ?? [] })),
+})
+on('GET', '/nodes/panel-endpoints', () => platformAdmin ? json(200, panelEndpointsView()) : err(403, 'forbidden', 'platform admin required'))
+on('PUT', '/nodes/panel-endpoints', (_m, b) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const list: unknown = b?.endpoints
+  if (!Array.isArray(list) || list.length > 8) return err(422, 'invalid', 'endpoints must be a list of at most 8 host:port', 'endpoints')
+  for (const e of list) {
+    const m = typeof e === 'string' && /^(\[[0-9a-fA-F:.]+\]|[^\s:[\]]+):(\d{1,5})$/.exec(e)
+    if (!m || Number(m[2]) < 1 || Number(m[2]) > 65535) return err(422, 'invalid', `${e} is not host:port`, 'endpoints')
+  }
+  panelEndpoints = [...(list as string[])]
+  for (const n of F.nodes) if (n.status === 'online' && n.version >= '0.4.2') agentEndpoints[n.id] = [...panelEndpoints]
+  return json(200, panelEndpointsView())
 })
 on('DELETE', '/nodes/:n', (m) => {
   const i = F.nodes.findIndex((x) => x.id === m[1])

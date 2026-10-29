@@ -47,10 +47,14 @@ type Settings struct {
 	BuildCacheKeepGB  int64 `json:"build_cache_keep_gb"`
 	StoppedContainers bool  `json:"stopped_containers"`
 	TempDirs          bool  `json:"temp_dirs"`
+	// Container logs of each service instance: at most LogDays old and LogMB in size. The size
+	// also caps Docker's json-file log of containers started after it is saved.
+	LogDays int `json:"log_days"`
+	LogMB   int `json:"log_mb"`
 }
 
 func Defaults() Settings {
-	return Settings{Weekdays: []int{}, Hour: 3, KeepDeployments: 3, BuildCache: true, StoppedContainers: true, TempDirs: true}
+	return Settings{Weekdays: []int{}, Hour: 3, KeepDeployments: 3, BuildCache: true, StoppedContainers: true, TempDirs: true, LogDays: 30, LogMB: 30}
 }
 
 type InputError struct{ Field, Message string }
@@ -67,6 +71,10 @@ func (s Settings) Validate() error {
 		return bad("keep_deployments", "keep_deployments must be between 1 and 20")
 	case s.BuildCacheKeepGB < 0 || s.BuildCacheKeepGB > 1048576:
 		return bad("build_cache_keep_gb", "build_cache_keep_gb must be between 0 and 1048576")
+	case s.LogDays < 1 || s.LogDays > 365:
+		return bad("log_days", "log_days must be between 1 and 365")
+	case s.LogMB < 1 || s.LogMB > 10240:
+		return bad("log_mb", "log_mb must be between 1 and 10240")
 	}
 	seen := map[int]bool{}
 	for _, d := range s.Weekdays {
@@ -94,6 +102,8 @@ type Result struct {
 	BuildCacheBytes   int64          `json:"build_cache_bytes"`
 	TempDirsRemoved   int32          `json:"temp_dirs_removed"`
 	TempBytes         int64          `json:"temp_bytes"`
+	LogFilesRemoved   int32          `json:"log_files_removed"`
+	LogBytes          int64          `json:"log_bytes"`
 	OrphanVolumes     []OrphanVolume `json:"orphan_volumes"`
 	Warnings          []string       `json:"warnings"`
 	Error             string         `json:"error,omitempty"`
@@ -148,8 +158,13 @@ func New(ctx context.Context, c Config) *Manager {
 // Close cancels accepted work and waits before the application's store is closed.
 func (m *Manager) Close() { m.mu.Lock(); m.closed = true; m.cancel(); m.mu.Unlock(); m.wg.Wait() }
 func (m *Manager) settings(ctx context.Context) (Settings, error) {
+	return loadSettings(ctx, m.cfg.Store)
+}
+
+// loadSettings reads the stored settings over the defaults, so fields added later keep theirs.
+func loadSettings(ctx context.Context, st SettingReader) (Settings, error) {
 	s := Defaults()
-	b, err := m.cfg.Store.SystemSetting(ctx, settingsKey)
+	b, err := st.SystemSetting(ctx, settingsKey)
 	if errors.Is(err, core.ErrNotFound) {
 		return s, nil
 	}
@@ -164,6 +179,22 @@ func (m *Manager) settings(ctx context.Context) (Settings, error) {
 	}
 	return s, s.Validate()
 }
+
+// SettingReader reads one system setting (store.SystemStore).
+type SettingReader interface {
+	SystemSetting(context.Context, string) ([]byte, error)
+}
+
+// LogMaxBytes is the per-container log cap new containers start with (Settings.LogMB). On a
+// settings read error it is 0: the agent's default.
+func LogMaxBytes(ctx context.Context, st SettingReader) int64 {
+	s, err := loadSettings(ctx, st)
+	if err != nil {
+		return 0
+	}
+	return int64(s.LogMB) << 20
+}
+
 func (m *Manager) Put(ctx context.Context, s Settings) error {
 	if err := s.Validate(); err != nil {
 		return err
@@ -343,6 +374,7 @@ func (m *Manager) execute(s Settings, slot string) {
 	if s.TempDirs {
 		req.TempDirMaxAgeSeconds = 24 * 60 * 60
 	}
+	req.LogMaxAgeSeconds, req.LogMaxBytes = int64(s.LogDays)*24*60*60, int64(s.LogMB)<<20
 	for _, n := range nodes {
 		r := Result{NodeID: n.ID, Status: "failed", StartedAt: time.Now().UTC()}
 		r.normalize()
@@ -378,6 +410,8 @@ func (m *Manager) execute(s Settings, slot string) {
 				r.BuildCacheBytes = c.BuildCacheBytes
 				r.TempDirsRemoved = c.TempDirsRemoved
 				r.TempBytes = c.TempBytes
+				r.LogFilesRemoved = c.LogFilesRemoved
+				r.LogBytes = c.LogBytes
 				r.Warnings = append(r.Warnings, c.Warnings...)
 				for _, v := range c.OrphanVolumes {
 					if v != nil {

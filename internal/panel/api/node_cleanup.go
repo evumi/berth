@@ -37,7 +37,7 @@ func (s *server) putNodeCleanup(w http.ResponseWriter, r *http.Request) {
 	if !s.cleanupAvailable(w, r) {
 		return
 	}
-	var req nodecleanup.Settings
+	req := nodecleanup.Defaults() // fields an older client does not send keep their defaults
 	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
 		return

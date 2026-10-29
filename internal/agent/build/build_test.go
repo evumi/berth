@@ -256,6 +256,7 @@ func TestBuildRejectsBadRequests(t *testing.T) {
 			r.BuildEnv = map[string]string{"K": "v"}
 		},
 		"http url": func(r *agentpb.Build) { r.RepoUrl = "http://example.com/a.git" },
+		"platform": func(r *agentpb.Build) { r.Platform = "linux/386" },
 	}
 	for name, mut := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -268,6 +269,30 @@ func TestBuildRejectsBadRequests(t *testing.T) {
 	}
 	if _, err := b.Build(context.Background(), nil, nil); err == nil {
 		t.Fatal("nil request accepted")
+	}
+}
+
+func TestValidPlatform(t *testing.T) {
+	tests := []struct {
+		platform string
+		wantErr  bool
+	}{
+		{platform: "", wantErr: false},
+		{platform: "linux/amd64"},
+		{platform: "linux/arm64"},
+		{platform: "linux/386", wantErr: true},
+		{platform: "linux/arm64/v8", wantErr: true},
+		{platform: "linux/amd64,linux/arm64", wantErr: true},
+		{platform: "Linux/amd64", wantErr: true},
+		{platform: " linux/amd64", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.platform, func(t *testing.T) {
+			err := validPlatform(tt.platform)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validPlatform(%q) = %v, wantErr %v", tt.platform, err, tt.wantErr)
+			}
+		})
 	}
 }
 

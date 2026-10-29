@@ -19,10 +19,12 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   SlidersHorizontal,
+  ArrowRight,
   ArrowUpCircle,
   Boxes,
   Check,
   ChevronDown,
+  ChevronsUpDown,
   RefreshCw,
   CircleHelp,
   Command,
@@ -789,6 +791,77 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   )
 }
 
+/** One breadcrumb switcher: the name links to the scope, the chevron opens a list of siblings. */
+function CrumbSwitcher({ link, label, menuLabel, children, current }: {
+  link: React.ReactElement; label: string; menuLabel: string; children: React.ReactNode; current?: boolean
+}) {
+  return (
+    <span className={cn('flex min-w-0 items-center', current ? 'shrink' : 'shrink-[2]')}>
+      <span className="min-w-0 truncate rounded-full px-1.5 py-1 text-base font-medium text-title transition-colors hover:bg-fill-weak [&>a]:min-w-0">{link}</span>
+      <Menu>
+        <MenuTrigger asChild>
+          <button type="button" aria-label={`${menuLabel}: ${label}`} className="grid h-7 w-5 shrink-0 place-items-center rounded-full text-helper transition-colors hover:bg-fill-weak hover:text-title data-[state=open]:bg-fill-weak">
+            <ChevronsUpDown className="size-3.5" />
+          </button>
+        </MenuTrigger>
+        <MenuContent className="max-h-[60vh] w-64 overflow-y-auto">{children}</MenuContent>
+      </Menu>
+    </span>
+  )
+}
+
+function ProjectCrumb({ org, project }: { org: string; project: string }) {
+  const t = useT()
+  const navigate = useNavigate()
+  const { data: p } = useQuery(q.project(org, project))
+  const { data: list } = useQuery(q.projects(org))
+  const name = p?.name ?? '…'
+  return (
+    <CrumbSwitcher label={name} menuLabel={t.nav.switchProject} link={
+      <Link to="/o/$org/projects/$project" params={{ org, project }} className="flex min-w-0 items-center gap-2">
+        <FolderKanban className="size-4 shrink-0 text-description" strokeWidth={1.8} />
+        <span className="truncate">{name}</span>
+      </Link>
+    }>
+      <MenuLabel>{t.nav.switchProject}</MenuLabel>
+      {(list?.items ?? []).map((x) => (
+        <MenuItem key={x.id} onSelect={() => navigate({ to: '/o/$org/projects/$project', params: { org, project: x.id } })}>
+          <FolderKanban />
+          <span className="min-w-0 flex-1 truncate">{x.name}</span>
+          {x.id === project && <Check className="!text-title" />}
+        </MenuItem>
+      ))}
+      <MenuSeparator />
+      <MenuItem onSelect={() => navigate({ to: '/o/$org', params: { org } })}><ArrowRight />{t.nav.allProjects}</MenuItem>
+    </CrumbSwitcher>
+  )
+}
+
+function ServiceCrumb({ org, project, service }: { org: string; project: string; service: string }) {
+  const t = useT()
+  const navigate = useNavigate()
+  const { data: svc } = useQuery(q.service(org, service))
+  const { data: list } = useQuery(q.services(org, project))
+  // Switching services keeps the environment being looked at.
+  const env = useRouterState({ select: (s) => (s.location.search as { env?: string }).env })
+  const name = svc?.name ?? '…'
+  return (
+    <CrumbSwitcher current label={name} menuLabel={t.nav.switchService} link={
+      <Link to="/o/$org/services/$service" params={{ org, service }} search={env ? { env } : {}} className="block truncate">{name}</Link>
+    }>
+      <MenuLabel>{t.nav.switchService}</MenuLabel>
+      {(list?.items ?? []).map((x) => (
+        <MenuItem key={x.id} onSelect={() => navigate({ to: '/o/$org/services/$service', params: { org, service: x.id }, search: env ? { env } : {} })}>
+          <span className="min-w-0 flex-1 truncate">{x.name}</span>
+          {x.id === service && <Check className="!text-title" />}
+        </MenuItem>
+      ))}
+      <MenuSeparator />
+      <MenuItem onSelect={() => navigate({ to: '/o/$org/projects/$project', params: { org, project } })}><ArrowRight />{t.nav.allServices}</MenuItem>
+    </CrumbSwitcher>
+  )
+}
+
 /**
  * "Berth vX is available · View update", for platform admins only, until dismissed for that
  * version (the dismissal lives in localStorage; without storage it simply shows again).
@@ -901,7 +974,14 @@ export function AppShell({ org, children }: { org: string; children: React.React
           <Link to="/o/$org" params={{ org }} className="mr-0.5 shrink-0 rounded-[7px] sm:hidden" aria-label="Berth">
             <Logo className="size-6" />
           </Link>
-          <div className="flex-1" />
+          {/* Service pages: project and sibling services one click away (below md the page's back link does it). */}
+          {project && service ? (
+            <nav aria-label={t.nav.breadcrumb} className="hidden min-w-0 flex-1 items-center gap-0.5 md:flex">
+              <ProjectCrumb org={org} project={project} />
+              <span aria-hidden className="shrink-0 px-1 text-helper">/</span>
+              <ServiceCrumb org={org} project={project} service={service} />
+            </nav>
+          ) : <div className="flex-1" />}
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"

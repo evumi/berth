@@ -523,6 +523,12 @@ export interface BerthNode {
   public_ip?: string
   /** Admin override shown to users instead of public_ip ("" = none). */
   public_address?: string
+  /** CPU architecture the agent reports ("amd64", "arm64"); "" when unknown. */
+  arch: string
+  /** Preferred for image builds; a builder may have worker=false. */
+  builder: boolean
+  /** No new work is placed here; services whose volumes or external port are here still land here. */
+  cordoned: boolean
   mesh_relayed: boolean
   runsc: boolean
   version: string
@@ -535,6 +541,44 @@ export interface BerthNode {
   created_at: string
   /** The newest minute of memory by owner; null when the node reported nothing in the last 5 minutes. */
   memory?: NodeMemory | null
+}
+
+/** PATCH /nodes/{node}: at least one field. */
+export interface NodePatch {
+  public_address?: string
+  worker?: boolean
+  builder?: boolean
+  cordoned?: boolean
+}
+
+export type DrainBlockReason = 'volumes' | 'external_access'
+
+export interface DrainItem {
+  org_id: string
+  service_id: string
+  service_name: string
+  environment_id: string
+  /** Only on blocked items: why the service stays on the drained node. */
+  reason?: DrainBlockReason
+}
+
+/** POST /nodes/{node}/drain: the node is cordoned; moved services are queued to move. */
+export interface DrainResult {
+  moved: DrainItem[]
+  blocked: DrainItem[]
+}
+
+export interface PanelEndpointNodeStatus {
+  node_id: string
+  /** False for an older agent that cannot receive the list. */
+  supported: boolean
+  endpoints: string[]
+}
+
+/** GET/PUT /nodes/panel-endpoints: the addresses agents try before their original --panel address. */
+export interface PanelEndpoints {
+  endpoints: string[]
+  nodes: PanelEndpointNodeStatus[]
 }
 
 /** One minute of a node's memory by owner, in MB (GET /nodes/{node}/metrics). */
@@ -1453,6 +1497,9 @@ export interface NodeCleanupSettings {
   build_cache_keep_gb: number
   stopped_containers: boolean
   temp_dirs: boolean
+  /** Container log retention per service instance: days (1–365) and MB (1–10240). */
+  log_days: number
+  log_mb: number
 }
 
 export interface OrphanVolume {
@@ -1472,6 +1519,8 @@ export interface NodeCleanupResult {
   build_cache_bytes: number
   temp_dirs_removed: number
   temp_bytes: number
+  log_files_removed: number
+  log_bytes: number
   orphan_volumes: OrphanVolume[]
   warnings: string[]
   error?: string

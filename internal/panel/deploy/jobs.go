@@ -76,7 +76,7 @@ func (r *run) inheritJobConfig(ctx context.Context, srcID string) error {
 }
 
 // jobContainer is the RunJob container of this run's service in its environment.
-func (r *run) jobContainer(node core.Node, env map[string]string, argv []string) *agentpb.RunContainer {
+func (r *run) jobContainer(ctx context.Context, node core.Node, env map[string]string, argv []string) *agentpb.RunContainer {
 	return &agentpb.RunContainer{
 		Image: r.image, Network: networkName(r.env.ID), Env: env,
 		Labels: map[string]string{
@@ -86,6 +86,7 @@ func (r *run) jobContainer(node core.Node, env map[string]string, argv []string)
 		CpuMilli: int32(r.svc.Resources.CPUMilli), MemoryMb: int32(r.svc.Resources.MemoryMB),
 		CpuRequestMilli: int32(r.svc.Resources.CPURequest()),
 		UseRunsc:        node.Runsc, Command: argv, Redact: r.red.Values(), RegistryAuth: r.registryAuth(),
+		LogMaxBytes: r.o.logMaxBytes(ctx),
 	}
 }
 
@@ -118,7 +119,7 @@ func (r *run) predeploy(ctx context.Context) error {
 	cctx, cancel := context.WithTimeout(ctx, predeployTimeout+2*time.Minute)
 	defer cancel()
 	res, err := r.callLogged(cctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_RunJob{RunJob: &agentpb.RunJob{
-		JobId: "predeploy", RunId: runID, Container: r.jobContainer(node, r.env_(), argv),
+		JobId: "predeploy", RunId: runID, Container: r.jobContainer(ctx, node, r.env_(), argv),
 		TimeoutSeconds: int32(predeployTimeout / time.Second),
 	}}}, "[predeploy] ")
 	if err != nil {
@@ -220,7 +221,7 @@ func (o *Orchestrator) JobContainer(ctx context.Context, orgID, serviceID, envID
 	}
 	r.red = r.red.Add(red...)
 	r.vars = vars
-	return &JobTarget{Node: *node, Container: r.jobContainer(*node, r.env_(), argv), Deployment: live, Redact: r.red.Values()}, nil
+	return &JobTarget{Node: *node, Container: r.jobContainer(ctx, *node, r.env_(), argv), Deployment: live, Redact: r.red.Values()}, nil
 }
 
 // PredeployActive reports whether a predeploy job with this run id is in progress (Hello

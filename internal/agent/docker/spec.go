@@ -160,6 +160,25 @@ func redactEnvKeys(env map[string]string) []string {
 	return keys
 }
 
+// DefaultLogMaxBytes is a container's json-file log cap when the panel sends none.
+const DefaultLogMaxBytes = 30 << 20
+
+// logFiles is how many json-file files the cap is split over: Docker rotates whole files, so
+// more files lose less history at each rotation.
+const logFiles = 3
+
+// logConfig caps the container's json-file log at maxBytes (DefaultLogMaxBytes when 0).
+func logConfig(maxBytes int64) container.LogConfig {
+	if maxBytes <= 0 {
+		maxBytes = DefaultLogMaxBytes
+	}
+	kb := max(1, (maxBytes/logFiles+1023)/1024)
+	return container.LogConfig{
+		Type:   "json-file",
+		Config: map[string]string{"max-size": strconv.FormatInt(kb, 10) + "k", "max-file": strconv.Itoa(logFiles)},
+	}
+}
+
 // createOptions translates a RunContainer into Docker create options. It is a pure function so
 // the security-relevant settings are unit-tested without Docker.
 func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime string) client.ContainerCreateOptions {
@@ -196,10 +215,7 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	}
 
 	host := &container.HostConfig{
-		LogConfig: container.LogConfig{
-			Type:   "json-file",
-			Config: map[string]string{"max-size": "10m", "max-file": "5"},
-		},
+		LogConfig: logConfig(req.GetLogMaxBytes()),
 		// on-failure (not unless-stopped) so a crash loop ends and the panel sees the instance die.
 		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyOnFailure, MaximumRetryCount: 5},
 		CapDrop:       append([]string(nil), droppedCaps...),

@@ -67,8 +67,8 @@ func keptRef(keys map[string]bool, refs ...string) bool {
 	return false
 }
 
-// Cleanup runs the Docker steps of NodeCleanup: stopped instance containers, unused images and
-// the orphan volume report. protected are the agent's own pinned images. Each step's error is a
+// Cleanup runs the Docker steps of NodeCleanup: stopped instance containers, unused images,
+// container log retention and the orphan volume report. protected are the agent's own pinned images. Each step's error is a
 // warning in the result; the other steps still run.
 func (r *Runtime) Cleanup(ctx context.Context, req *agentpb.NodeCleanup, protected []string) *agentpb.NodeCleanupResult {
 	res := &agentpb.NodeCleanupResult{}
@@ -87,6 +87,13 @@ func (r *Runtime) Cleanup(ctx context.Context, req *agentpb.NodeCleanup, protect
 		res.ImagesRemoved, res.ImageBytes = int32(n), bytes
 		if err != nil {
 			warn("images: %v", err)
+		}
+	}
+	if age, limit := time.Duration(req.GetLogMaxAgeSeconds())*time.Second, req.GetLogMaxBytes(); age > 0 || limit > 0 {
+		n, bytes, err := r.pruneContainerLogs(ctx, age, limit)
+		res.LogFilesRemoved, res.LogBytes = int32(n), bytes
+		if err != nil {
+			warn("container logs: %v", err)
 		}
 	}
 	if req.GetReportOrphanVolumes() {

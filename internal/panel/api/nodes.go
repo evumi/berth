@@ -1,12 +1,15 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/agentsrv"
+	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -137,4 +140,93 @@ func (s *server) deleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	noContent(w)
+}
+
+// NodeDrainer moves a node's stateless services elsewhere (deploy.Orchestrator.DrainNode).
+type NodeDrainer interface {
+	DrainNode(ctx context.Context, nodeID string) (deploy.DrainReport, error)
+}
+
+// drainNode cordons the node, then queues a move of each service that can leave it. The
+// response lists what moves and what stays (data on the node) and why.
+func (s *server) drainNode(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := chi.URLParam(r, "node")
+	if s.d.Drainer == nil {
+		s.writeError(w, r, unavailable("node drain"))
+		return
+	}
+	if err := s.cordonNode(ctx, id); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	rep, err := s.d.Drainer.DrainNode(ctx, id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.auditNode(r, "node.drain", id, map[string]any{"moved": len(rep.Moved), "blocked": len(rep.Blocked)})
+	writeJSON(w, http.StatusOK, rep)
+}
+
+// cordonNode sets the node's cordoned flag, keeping its roles.
+func (s *server) cordonNode(ctx context.Context, id string) error {
+	s.nodeSched.Lock()
+	defer s.nodeSched.Unlock()
+	n, err := s.d.Store.System().Node(ctx, id)
+	if err != nil || n.Cordoned {
+		return err
+	}
+	return s.d.Store.System().SetNodeScheduling(ctx, id, store.NodeScheduling{Worker: n.Worker, Builder: n.Builder, Cordoned: true})
+}
+
+// PanelEndpoints is the agent endpoint list (*agentsrv.Server): addresses agents try before
+// their --panel, used to move the panel to another machine.
+type PanelEndpoints interface {
+	AgentEndpoints(ctx context.Context) ([]string, error)
+	SetAgentEndpoints(ctx context.Context, addrs []string) ([]string, error)
+	AgentEndpointStatus() []agentsrv.EndpointStatus
+}
+
+type panelEndpointsView struct {
+	Endpoints []string                  `json:"endpoints"`
+	Nodes     []agentsrv.EndpointStatus `json:"nodes"`
+}
+
+func (s *server) getPanelEndpoints(w http.ResponseWriter, r *http.Request) {
+	if s.d.PanelEndpoints == nil {
+		s.writeError(w, r, unavailable("panel endpoints"))
+		return
+	}
+	eps, err := s.d.PanelEndpoints.AgentEndpoints(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, panelEndpointsView{Endpoints: eps, Nodes: s.d.PanelEndpoints.AgentEndpointStatus()})
+}
+
+func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
+	if s.d.PanelEndpoints == nil {
+		s.writeError(w, r, unavailable("panel endpoints"))
+		return
+	}
+	var req struct {
+		Endpoints []string `json:"endpoints"`
+	}
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if _, err := agentsrv.ValidPanelEndpoints(req.Endpoints); err != nil {
+		s.writeError(w, r, invalid("endpoints", "each endpoint must be host:port (at most 8)"))
+		return
+	}
+	eps, err := s.d.PanelEndpoints.SetAgentEndpoints(r.Context(), req.Endpoints)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.auditPlatform(r, "node.panel_endpoints", map[string]any{"endpoints": eps})
+	writeJSON(w, http.StatusOK, panelEndpointsView{Endpoints: eps, Nodes: s.d.PanelEndpoints.AgentEndpointStatus()})
 }

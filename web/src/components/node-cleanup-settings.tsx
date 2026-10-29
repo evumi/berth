@@ -64,6 +64,8 @@ function CleanupForm({ state }: { state: NodeCleanupState }) {
     && Number.isInteger(draft.build_cache_keep_gb) && draft.build_cache_keep_gb >= 0 && draft.build_cache_keep_gb <= 1_048_576
     && Number.isInteger(draft.hour) && draft.hour >= 0 && draft.hour <= 23
     && Number.isInteger(draft.minute) && draft.minute >= 0 && draft.minute <= 59
+    && Number.isInteger(draft.log_days) && draft.log_days >= 1 && draft.log_days <= 365
+    && Number.isInteger(draft.log_mb) && draft.log_mb >= 1 && draft.log_mb <= 10240
     && (!weekly || draft.weekdays.length > 0)
   const locked = save.isPending || run.isPending || state.running
   const toggle = (key: 'enabled' | 'build_cache' | 'stopped_containers' | 'temp_dirs', label: string) => (
@@ -100,6 +102,13 @@ function CleanupForm({ state }: { state: NodeCleanupState }) {
           <Field label={c.cacheKeep} hint={c.cacheHint} htmlFor="cleanup-cache"><Input id="cleanup-cache" className="sm:max-w-48" type="number" min={0} max={1_048_576} step={1} required disabled={!draft.build_cache || locked} value={draft.build_cache_keep_gb} onChange={(e) => patch({ build_cache_keep_gb: e.target.valueAsNumber })} /></Field>
           {toggle('stopped_containers', c.stopped)}
           {toggle('temp_dirs', c.temp)}
+          <div className="flex flex-col gap-2">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label={c.logDays} htmlFor="cleanup-log-days"><Input id="cleanup-log-days" type="number" min={1} max={365} step={1} required disabled={locked} value={draft.log_days} onChange={(e) => patch({ log_days: e.target.valueAsNumber })} /></Field>
+              <Field label={c.logMb} htmlFor="cleanup-log-mb"><Input id="cleanup-log-mb" type="number" min={1} max={10240} step={1} required disabled={locked} value={draft.log_mb} onChange={(e) => patch({ log_mb: e.target.valueAsNumber })} /></Field>
+            </div>
+            <p className="font-desc text-sm text-description">{c.logHint}</p>
+          </div>
           {save.error && <Callout tone="danger">{errorText(t, save.error)}</Callout>}
         </CardBody>
         <CardFooter className="min-h-14 justify-end rounded-b-lg bg-fill-weak px-5 py-3"><Button type="submit" variant="primary" size="sm" disabled={!dirty || !valid || locked} loading={save.isPending}>{t.common.save}</Button></CardFooter>
@@ -120,7 +129,7 @@ function NodeResult({ result: r, name, running, onDelete }: { result: NodeCleanu
   const t = useT()
   const c = t.nodeCleanup
   const lang = useLang()
-  const rows = [[c.containers, r.containers_removed], [c.images, r.images_removed], [c.imageBytes, fmtBytes(r.image_bytes)], [c.cacheBytes, fmtBytes(r.build_cache_bytes)], [c.tempDirs, r.temp_dirs_removed], [c.tempBytes, fmtBytes(r.temp_bytes)]] as const
+  const rows = [[c.containers, r.containers_removed], [c.images, r.images_removed], [c.imageBytes, fmtBytes(r.image_bytes)], [c.cacheBytes, fmtBytes(r.build_cache_bytes)], [c.tempDirs, r.temp_dirs_removed], [c.tempBytes, fmtBytes(r.temp_bytes)], [c.logFiles, r.log_files_removed ?? 0], [c.logBytes, fmtBytes(r.log_bytes ?? 0)]] as const
   return <Panel className="flex min-w-0 flex-col gap-3">
     <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="break-all font-medium text-title">{name}</h3><StatusPill tone={r.status === 'ok' ? 'live' : r.status === 'failed' ? 'failed' : 'idle'}>{c.status[r.status]}</StatusPill></div>
     <p className="font-desc text-xs text-description">{c.started}: {fmtDateTime(lang, r.started_at)} · {c.finished}: {fmtDateTime(lang, r.finished_at)}</p>

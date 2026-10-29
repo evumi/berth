@@ -603,8 +603,10 @@ reuse; there is no VACUUM.
 
 ## 7. Logs and metrics
 
-- Containers use Docker's `json-file` driver with `max-size=10m,max-file=5`; Docker does the
-  retention. The agent reads logs through the Docker API (`ContainerLogs`, follow + since/tail),
+- Containers use Docker's `json-file` driver over 3 files capped together at the node cleanup
+  log size (default 30 MB per container; older agents keep `max-size=10m,max-file=5`). Docker
+  enforces the size; node cleanup enforces the age and trims containers started under a larger
+  cap (see Node cleanup). The agent reads logs through the Docker API (`ContainerLogs`, follow + since/tail),
   redacts, and streams them to the panel on demand (`StreamLogs` command, `LogChunk`
   messages). The panel fans them out to browsers over SSE.
 - Deployment logs (build output, pull progress, start-up output; §3) are streamed the same way
@@ -867,6 +869,40 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
     listener. Headscale needs a certificate for both names; with Let's Encrypt use
     `tls_letsencrypt_challenge_type: TLS-ALPN-01`, which works through the passthrough
     (HTTP-01 on :80 belongs to the panel's ACME route).
+
+### Node roles, drain and moving the panel
+
+Columns `nodes.builder`, `nodes.cordoned`, `nodes.arch` and `deployments.image_arch`
+(migration 0043). Roles are admin-owned (`PATCH /nodes/{node}`, `SetNodeScheduling`): `UpsertNode`
+and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
+
+- **Schedulable** = worker, not cordoned, online. A cordoned node is still a placement candidate
+  when listed in `only` (volume pin, external-access pin, an image that exists only there), so
+  stateful services keep running on it until their data moves.
+- **Build node**: online, not cordoned, worker or builder; builders first, then most free memory.
+  Without a registry the image stays on the build node, so only workers qualify
+  (`BuildOpts.NeedWorker`). The queue's "no worker" check and offline failover also need a worker.
+- **Architecture**: Hello reports `GOARCH`. With a registry and one worker architecture that
+  differs from the builder's (an arm64 Mac mini building for amd64 servers) the panel sends
+  `Build.platform` and BuildKit cross-builds (binfmt/QEMU on the build host). The agent echoes
+  `BuildResult.platform`; a mismatch fails the build ("update its agent") instead of shipping a
+  wrong-arch image. On mixed clusters the build is native and placement is restricted to workers
+  of `deployments.image_arch` (`ArchNodes`; nil = no restriction). Rollbacks and failover moves
+  carry the arch. GitHub Actions builds use `linux/arm64` when every worker is arm64, else amd64.
+- **Drain** (`POST /nodes/{node}/drain`): cordon, then `queueMoves` for every stateless service
+  with an instance there; services with volumes or a reserved external port stay and are
+  reported. Nothing is stopped by the drain itself: the move deployment replaces the old
+  instances like any rollout.
+- **Panel endpoints** (system setting `agent_endpoints`): addresses agents dial before `--panel`.
+  The panel pushes `SetPanelEndpoints` on change and on Hello when the agent's list differs
+  (pushes to one agent are serialized and re-read the setting, so the last one wins); the agent
+  persists `panel-endpoints.json` (0600), applies it on the next dial, rotates through the list
+  on short sessions and keeps `--panel` last, so a bad list never strands a node. Endpoint hosts
+  are added to the listener certificate's SANs. The CA must be the same on both panels (it is
+  in the `.bdr` backup), which is what makes a new address trustworthy to existing agents.
+  Planned move: restore the backup on the new machine (stopped), add its address, wait until
+  every node reports it, stop the old panel, start the new one; agents fail over within one
+  reconnect. RECOVERY.md has the runbook.
 
 ## 11. East-west traffic and isolation
 
@@ -2694,6 +2730,15 @@ cache). A stopped idle daemon is started temporarily and stopped again afterward
 directory cleanup is limited to `berth-src-`, `berth-plan-`, and `berth-app-` directories older
 than 24 hours; the agent enforces a minimum six-hour threshold. Independent step failures are
 returned as warnings so the other cleanup steps can finish.
+
+Container log retention (`log_days`, default 30, and `log_mb`, default 30) applies per service
+instance and job container. The panel passes the size to `RunContainer`, where it becomes the
+json-file cap of new containers. Each cleanup run passes both limits; the agent inspects each
+container's log path and, counting from the newest file, deletes rotated files past either
+limit together with every older one, and empties the active file in place when it was last
+written before the age limit or alone exceeds the size. Docker keeps appending to the emptied
+file. Log files the agent cannot reach (Docker Desktop's VM, rootless daemons) are reported as
+one warning.
 
 Volumes are never deleted by scheduled or run-now cleanup. Only Berth service volumes whose
 names match `berth-<org>-<service>-<environment>-<name>`, have no container mounts, and have no

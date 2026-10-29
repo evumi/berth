@@ -118,7 +118,10 @@ func TestSettingsAndJSON(t *testing.T) {
 	if strings.Contains(string(b), "null") {
 		t.Fatal(string(b))
 	}
-	for _, field := range []string{"hour", "minute", "keep_deployments", "weekdays", "build_cache_keep_gb"} {
+	if v.Settings.LogDays != 30 || v.Settings.LogMB != 30 {
+		t.Fatalf("log defaults %+v", v.Settings)
+	}
+	for _, field := range []string{"hour", "minute", "keep_deployments", "weekdays", "build_cache_keep_gb", "log_days", "log_mb"} {
 		s := Defaults()
 		switch field {
 		case "hour":
@@ -131,6 +134,10 @@ func TestSettingsAndJSON(t *testing.T) {
 			s.Weekdays = []int{1, 1}
 		case "build_cache_keep_gb":
 			s.BuildCacheKeepGB = -1
+		case "log_days":
+			s.LogDays = 0
+		case "log_mb":
+			s.LogMB = 10241
 		}
 		var e *InputError
 		if err := m.Put(context.Background(), s); !errors.As(err, &e) || e.Field != field {
@@ -154,7 +161,8 @@ func TestRunResultsAndSnapshot(t *testing.T) {
 	a.mu.Lock()
 	p := a.calls[0].GetNodeCleanup()
 	a.mu.Unlock()
-	if p.KeepImages[0] != "app:live" || p.KnownVolumePrefixes[0] != "berth-org_a-svc_a-env_a-" || p.TempDirMaxAgeSeconds != 86400 || !p.ReportOrphanVolumes {
+	if p.KeepImages[0] != "app:live" || p.KnownVolumePrefixes[0] != "berth-org_a-svc_a-env_a-" || p.TempDirMaxAgeSeconds != 86400 || !p.ReportOrphanVolumes ||
+		p.LogMaxAgeSeconds != 30*86400 || p.LogMaxBytes != 30<<20 {
 		t.Fatalf("%+v", p)
 	}
 	s.protectErr = errors.New("db read")
@@ -331,5 +339,22 @@ func TestResultSurvivesManagerRestart(t *testing.T) {
 	v, err := other.Get(context.Background())
 	if err != nil || len(v.Results) != 2 || v.Results[0].Status != "ok" {
 		t.Fatalf("%+v %v", v, err)
+	}
+}
+
+// Settings saved before the log limits existed read with the defaults; LogMaxBytes follows them.
+func TestLogLimitsFromOlderSettings(t *testing.T) {
+	_, s, _ := fixture(t)
+	s.data[settingsKey] = []byte(`{"enabled":true,"weekdays":[],"hour":3,"minute":0,"keep_deployments":3}`)
+	if got := LogMaxBytes(context.Background(), s); got != 30<<20 {
+		t.Fatalf("LogMaxBytes = %d", got)
+	}
+	s.data[settingsKey] = []byte(`{"weekdays":[],"hour":3,"keep_deployments":3,"log_days":7,"log_mb":100}`)
+	if got := LogMaxBytes(context.Background(), s); got != 100<<20 {
+		t.Fatalf("LogMaxBytes = %d", got)
+	}
+	s.data[settingsKey] = []byte(`not json`)
+	if got := LogMaxBytes(context.Background(), s); got != 0 {
+		t.Fatalf("LogMaxBytes on a bad setting = %d, want the agent default", got)
 	}
 }

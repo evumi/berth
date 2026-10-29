@@ -103,12 +103,16 @@ func (s *server) checkPanelDomainDNS(w http.ResponseWriter, r *http.Request) {
 
 // auditPlatform records a platform action in the platform org's log (its owners are the admins).
 func (s *server) auditPlatform(r *http.Request, action string, meta map[string]any) {
+	s.auditTarget(r, action, "platform", meta)
+}
+
+func (s *server) auditTarget(r *http.Request, action, target string, meta map[string]any) {
 	ctx := r.Context()
 	orgID, err := s.d.Store.System().FirstOrgID(ctx)
 	if err != nil || orgID == "" {
 		return
 	}
-	if err := audit.Record(ctx, s.d.Store.Org(orgID), s.user(r).ID, action, "platform", meta); err != nil {
+	if err := audit.Record(ctx, s.d.Store.Org(orgID), s.user(r).ID, action, target, meta); err != nil {
 		s.log.ErrorContext(ctx, "audit", "action", action, "err", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -20,6 +21,17 @@ type RemoteBuilder interface {
 	Consume(context.Context, store.OrgStore, string) (*core.RemoteBuild, error)
 }
 
+// remotePlatform is the architecture of the workers when they all share arm64 or amd64, else
+// amd64 (placement then keeps the image on amd64 workers).
+func (r *run) remotePlatform(ctx context.Context) string {
+	if a, ok := r.o.placer.(ArchPlacer); ok {
+		if archs, err := a.WorkerArchs(ctx); err == nil && len(archs) == 1 && archs[0] == "arm64" {
+			return "linux/arm64"
+		}
+	}
+	return "linux/amd64"
+}
+
 func (r *run) remoteBuild(ctx context.Context) error {
 	if r.o.remote == nil {
 		return errors.New("GitHub Actions build executor is unavailable")
@@ -30,7 +42,8 @@ func (r *run) remoteBuild(ctx context.Context) error {
 	// Retain the service/environment lock while letting other services deploy.
 	resume, release := r.o.parkRemote()
 	defer release()
-	b, err := r.o.remote.Ensure(ctx, r.os, r.dep, r.svc, r.env, "linux/amd64")
+	platform := r.remotePlatform(ctx)
+	b, err := r.o.remote.Ensure(ctx, r.os, r.dep, r.svc, r.env, platform)
 	if err != nil {
 		return err
 	}
@@ -65,7 +78,11 @@ func (r *run) remoteBuild(ctx context.Context) error {
 			if _, err := r.o.remote.Consume(ctx, r.os, b.ID); err != nil {
 				return err
 			}
-			r.image = b.Image()
+			arch := strings.TrimPrefix(platform, "linux/")
+			if err := r.os.SetDeploymentArch(ctx, r.dep.ID, arch); err != nil {
+				return err
+			}
+			r.image, r.imageArch = b.Image(), arch
 			r.dep.CommitSHA = b.SourceSHA
 			return nil
 		case core.RemoteFailed, core.RemoteCancelled, core.RemoteTimedOut, core.RemoteSuperseded:
