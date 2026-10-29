@@ -12,7 +12,7 @@ it('escapes volume paths and sends the exact confirmation with CSRF', async () =
   vi.stubGlobal('fetch', fetch)
   await api.deleteNodeVolume('node/a', 'volume + #?', 'volume + #?')
   const [path, options] = fetch.mock.calls[0] as unknown as [string, RequestInit]
-  expect(path).toBe('/api/v1/nodes/node%2Fa/volumes/volume%20%2B%20%23%3F')
+  expect(path).toBe('/api/v1/platform/node-cleanup/nodes/node%2Fa/volumes/volume%20%2B%20%23%3F')
   expect(options.method).toBe('DELETE')
   expect(options.headers).toMatchObject({ 'X-Berth-CSRF': 'test-token', 'Content-Type': 'application/json' })
   expect(JSON.parse(options.body as string)).toEqual({ confirm: 'volume + #?' })

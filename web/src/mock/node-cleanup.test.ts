@@ -53,7 +53,7 @@ describe('node cleanup mock contract', () => {
     const { request, state } = setup()
     const result = (await state()).results[0]!
     const name = result.orphan_volumes[0]!.name
-    const path = `/nodes/${result.node_id}/volumes/${encodeURIComponent(name)}`
+    const path = `/platform/node-cleanup/nodes/${result.node_id}/volumes/${encodeURIComponent(name)}`
     expect(request('DELETE', path, { confirm: `${name} ` }).status).toBe(422)
     expect((await state()).results[0]!.orphan_volumes).toHaveLength(1)
     expect(request('DELETE', path, { confirm: name }).status).toBe(204)
@@ -66,6 +66,6 @@ describe('node cleanup mock contract', () => {
     expect(request('GET').status).toBe(403)
     expect(request('PUT', undefined, {}).status).toBe(403)
     expect(request('POST', '/platform/node-cleanup/run').status).toBe(403)
-    expect(request('DELETE', '/nodes/node_tokyo1/volumes/test', { confirm: 'test' }).status).toBe(403)
+    expect(request('DELETE', '/platform/node-cleanup/nodes/node_tokyo1/volumes/test', { confirm: 'test' }).status).toBe(403)
   })
 })

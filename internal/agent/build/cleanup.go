@@ -112,7 +112,11 @@ func pruneTempDirs(dir string, maxAge time.Duration, now time.Time) (int, int64,
 			continue
 		}
 		info, err := e.Info()
-		if err != nil || now.Sub(info.ModTime()) < maxAge {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("inspect temporary directory %s: %w", e.Name(), err))
+			continue
+		}
+		if now.Sub(info.ModTime()) < maxAge {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())

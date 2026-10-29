@@ -46,7 +46,7 @@ export function installNodeCleanupMock({ on, json, err, admin }: Hooks) {
     remainingPolls = 1
     return json(202, undefined)
   })
-  on('DELETE', '/nodes/:node/volumes/:name', (match, body) => {
+  on('DELETE', '/platform/node-cleanup/nodes/:node/volumes/:name', (match, body) => {
     if (!admin()) return forbidden()
     if (state.running) return err(409, 'conflict', 'Cleanup is running')
     const node = decodeURIComponent(match[1]!)

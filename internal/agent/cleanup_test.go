@@ -17,14 +17,16 @@ type cleanRuntime struct {
 	protected []string
 	block     chan struct{}
 	removed   []string
+	deadline  time.Time
 }
 
-func (c *cleanRuntime) Cleanup(_ context.Context, req *agentpb.NodeCleanup, protected []string) *agentpb.NodeCleanupResult {
+func (c *cleanRuntime) Cleanup(ctx context.Context, req *agentpb.NodeCleanup, protected []string) *agentpb.NodeCleanupResult {
 	if c.block != nil {
 		<-c.block
 	}
 	c.mu.Lock()
 	c.got, c.protected = req, protected
+	c.deadline, _ = ctx.Deadline()
 	c.mu.Unlock()
 	return &agentpb.NodeCleanupResult{ImagesRemoved: 2, ImageBytes: 100,
 		OrphanVolumes: []*agentpb.OrphanVolume{{Name: "berth-org_a-svc_b-env_c-data", SizeBytes: 5}}}
@@ -114,5 +116,20 @@ func TestNodeCleanupSerializedWithoutSlot(t *testing.T) {
 	close(rt.block)
 	if r := s.nextResult(t, "a"); !r.GetOk() {
 		t.Fatalf("cleanup %+v", r)
+	}
+}
+
+func TestNodeCleanupDeadlineAndMissingCacheCapability(t *testing.T) {
+	rt := &cleanRuntime{fakeRuntime: &fakeRuntime{}}
+	d := newTestDispatcher(t, rt.fakeRuntime, newSink())
+	d.rt = rt
+	d.builder = &fakeBuilder{}
+	before := time.Now()
+	r := d.nodeCleanup(context.Background(), &agentpb.NodeCleanup{PruneBuildCache: true, TempDirMaxAgeSeconds: 86400})
+	if !r.Ok || len(r.GetNodeCleanup().Warnings) != 1 {
+		t.Fatalf("missing capability not reported: %+v", r)
+	}
+	if rt.deadline.Before(before) || rt.deadline.After(time.Now().Add(10*time.Minute)) {
+		t.Fatalf("cleanup deadline %s", rt.deadline)
 	}
 }

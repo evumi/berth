@@ -29,10 +29,15 @@ function CleanupForm({ state }: { state: NodeCleanupState }) {
   const nodes = useQuery({ ...q.nodes(), refetchInterval: false })
   const [draft, setDraft] = React.useState<Settings>(state.settings)
   const [weekly, setWeekly] = React.useState(state.settings.weekdays.length > 0)
+  const previousSettings = React.useRef(state.settings)
   React.useEffect(() => {
-    setDraft(state.settings)
-    setWeekly(state.settings.weekdays.length > 0)
-  }, [state.settings])
+    const previous = previousSettings.current
+    previousSettings.current = state.settings
+    if (JSON.stringify(draft) === JSON.stringify(previous)) {
+      setDraft(state.settings)
+      setWeekly(state.settings.weekdays.length > 0)
+    }
+  }, [state.settings, draft])
   const [deleting, setDeleting] = React.useState<{ node: string; volume: OrphanVolume } | null>(null)
   const patch = (value: Partial<Settings>) => setDraft((old) => ({ ...old, ...value }))
   const save = useMutation({

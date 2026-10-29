@@ -36,6 +36,8 @@ func (d *dispatcher) nodeCleanup(ctx context.Context, req *agentpb.NodeCleanup) 
 	}
 	defer d.cleanupMu.Unlock()
 
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
 	res := &agentpb.NodeCleanupResult{}
 	if nc, ok := d.rt.(NodeCleaner); ok {
 		res = nc.Cleanup(ctx, req, platformImages)
@@ -43,6 +45,9 @@ func (d *dispatcher) nodeCleanup(ctx context.Context, req *agentpb.NodeCleanup) 
 		res.Warnings = append(res.Warnings, "image and container cleanup is not available on this node")
 	}
 	cc, _ := d.builder.(CacheCleaner)
+	if cc == nil && (req.GetPruneBuildCache() || req.GetTempDirMaxAgeSeconds() > 0) {
+		res.Warnings = append(res.Warnings, "build cache and temporary directory cleanup is not available on this node")
+	}
 	if req.GetPruneBuildCache() && cc != nil {
 		n, err := cc.PruneCache(ctx, req.GetBuildCacheKeepBytes())
 		res.BuildCacheBytes = n
