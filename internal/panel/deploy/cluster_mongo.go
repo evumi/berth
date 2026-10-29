@@ -29,6 +29,10 @@ func (mongoEngine) joined(ctx context.Context, c *cluster, m int, _ bool) error 
 	return nil
 }
 
+func (mongoEngine) switchNote() string {
+	return "drivers see an election and retry writes across it."
+}
+
 func (mongoEngine) leaving(ctx context.Context, c *cluster, m int) error {
 	p := c.primary()
 	if c.inst[p] == nil {

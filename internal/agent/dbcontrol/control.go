@@ -416,7 +416,7 @@ func redisCLI(env map[string]string, timeout time.Duration, args ...string) step
 		env: []string{"REDISCLI_AUTH=" + env["REDIS_PASSWORD"]}, timeout: timeout}
 }
 
-// haproxyConfig must match the cfg path of databases.haproxyRedisScript.
+// haproxyConfig must match the cfg path of databases.haproxyRedisTemplate.
 const haproxyConfig = "/tmp/haproxy.cfg"
 
 func planRedis(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {

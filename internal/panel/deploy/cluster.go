@@ -63,6 +63,8 @@ type clusterEngine interface {
 	// switchover makes member to the primary (and calls c.setPrimary). It may stop the old
 	// primary's container; the old primary is replaced as a replica afterwards either way.
 	switchover(ctx context.Context, c *cluster, to int) error
+	// switchNote tells users what clients see during the switchover.
+	switchNote() string
 }
 
 func engineFor(kind string) (clusterEngine, error) {
@@ -816,7 +818,10 @@ func (c *cluster) proxyNodes() []string {
 	return slices.Sorted(maps.Keys(set))
 }
 
-// ensureProxies keeps existing client sessions unless the published port bindings change.
+// ensureProxies keeps existing client sessions unless the published port bindings change or the
+// proxy runs an older configuration. It runs before the switchover, so every proxy that serves
+// clients during it, including one kept on a node whose members were removed, has the current
+// configuration.
 func (c *cluster) ensureProxies(ctx context.Context) error {
 	if !databases.UsesProxy(c.kind) {
 		return nil
@@ -826,7 +831,18 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, id := range c.proxyNodes() {
+	// Replaced proxies drain together once every node has its new proxy.
+	var retiring []*core.Instance
+	nodes := c.proxyNodes()
+	for id, p := range c.proxies {
+		if slices.Contains(nodes, id) || !c.proxyOutdated(ctx, p) {
+			continue
+		}
+		r.event(ctx, "", fmt.Sprintf("The database proxy kept on node %s runs an older configuration and is stopped; its client connections are closed once and reconnect through the other proxies.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
+		retiring = append(retiring, p)
+		delete(c.proxies, id)
+	}
+	for _, id := range nodes {
 		old := c.proxies[id]
 		bindingMatches := true
 		wantsPort := r.ext != nil && id == c.extNode()
@@ -851,7 +867,11 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			continue
 		}
 		if outdated {
-			r.event(ctx, "", fmt.Sprintf("The database proxy on node %s runs an older configuration and is replaced; its client connections are closed once and must reconnect.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
+			msg := "The database proxy on node %s runs an older configuration and is replaced; its client connections are closed once and must reconnect."
+			if id == c.extNode() {
+				msg = "The database proxy on node %s runs an older configuration and is replaced; it owns the published port, so external connections are closed and refused until the new proxy is healthy."
+			}
+			r.event(ctx, "", fmt.Sprintf(msg, nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
 		}
 		var replace []string
 		if old := c.proxies[id]; old != nil {
@@ -894,12 +914,13 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		}
 		c.proxies[id] = inst
 		if old != nil {
-			if err := c.retire(ctx, old); err != nil {
-				return err
-			}
+			retiring = append(retiring, old)
 		}
 	}
-	return nil
+	if len(retiring) == 0 {
+		return nil
+	}
+	return c.retire(ctx, retiring)
 }
 
 // proxyOutdated reports whether a running proxy was started with an older configuration than
@@ -912,21 +933,21 @@ func (c *cluster) proxyOutdated(ctx context.Context, p *core.Instance) bool {
 	}
 	res, err := c.control(ctx, p, "proxy_config", "", "")
 	if err != nil {
-		c.r.event(ctx, "", "Warning: the configuration of database proxy "+p.ID+" could not be read, so it is kept: "+c.r.red.String(humanize(err)))
+		c.r.event(ctx, "", "Warning: the configuration of database proxy "+p.ID+" could not be read, so it is kept and may still route clients with an older configuration (for Redis: up to about 2 s of READONLY after a switchover); the next deployment checks again. "+c.r.red.String(humanize(err)))
 		return false
 	}
 	return res.GetPosition() != want
 }
 
-// retire drains an old proxy (its clients finish on it while new ones reach the new proxy)
-// and stops it.
-func (c *cluster) retire(ctx context.Context, old *core.Instance) error {
+// retire drains old proxies (their clients finish on them while new ones reach the other
+// proxies), waits one drain period for all of them and stops them.
+func (c *cluster) retire(ctx context.Context, old []*core.Instance) error {
 	r := c.r
-	if err := r.drain(ctx, []*core.Instance{old}); err != nil {
+	if err := r.drain(ctx, old); err != nil {
 		return err
 	}
 	_ = r.o.cfg.Sleep(ctx, time.Duration(r.svc.DrainSecs)*time.Second)
-	if err := r.stopOld([]*core.Instance{old}); err != nil {
+	if err := r.stopOld(old); err != nil {
 		r.event(ctx, "", "Warning: "+r.red.String(humanize(err))+" It stays out of the routes and is stopped when its node can be reached.")
 	}
 	return nil
@@ -970,11 +991,7 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if c.kind == "redis" {
-		r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; Redis pauses writes until member %d has caught up, and a write still waiting when the switch happens is answered READONLY (it was not executed).", p, to, to))
-	} else {
-		r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; the proxies hold queries meanwhile.", p, to))
-	}
+	r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; %s", p, to, c.eng.switchNote()))
 	if err := c.eng.switchover(ctx, c, to); err != nil {
 		return fmt.Errorf("switchover to member %d: %w", to, err)
 	}
@@ -1015,6 +1032,7 @@ func (pgEngine) joined(ctx context.Context, c *cluster, m int, _ bool) error {
 	return nil
 }
 func (pgEngine) leaving(context.Context, *cluster, int) error { return nil }
+func (pgEngine) switchNote() string                           { return "the proxies hold queries meanwhile." }
 
 func (pgEngine) hold(ctx context.Context, c *cluster) error {
 	for _, p := range c.proxyList() {

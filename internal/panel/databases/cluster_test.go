@@ -163,7 +163,7 @@ func TestRedisProxyDetectsDemotionFast(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(string(out), "\n")
-	if lines[0] != ProxyConfigVersion("redis") {
+	if !strings.HasPrefix(lines[0], "# berth-redis-proxy ") || lines[0] != ProxyConfigVersion("redis") {
 		t.Fatalf("first line %q, want the version %q", lines[0], ProxyConfigVersion("redis"))
 	}
 	var checks []string
@@ -185,7 +185,7 @@ func TestRedisProxyDetectsDemotionFast(t *testing.T) {
 		`tcp-check send "AUTH ${REDIS_PASSWORD}\r\n"`,
 		"tcp-check expect string +OK",
 		`tcp-check send "INFO replication\r\nQUIT\r\n"`,
-		"tcp-check expect string role:master",
+		"tcp-check expect min-recv 40 string role:master",
 	}
 	if !reflect.DeepEqual(checks, want) {
 		t.Fatalf("checks\n got %q\nwant %q", checks, want)

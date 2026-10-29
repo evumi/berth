@@ -12,6 +12,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 func redisCluster(e *tenv, id string, replicas int) *core.Service {
@@ -313,5 +314,71 @@ func TestRedisClusterScaleDown(t *testing.T) {
 	live := e.live("svc_x")
 	if len(live[0]) != 1 || len(live[1]) != 0 || len(live[2]) != 0 || len(live[databases.ProxyMember]) != 3 {
 		t.Fatalf("live %+v", live)
+	}
+}
+
+// outdatedProxies makes every proxy report an older configuration; FAILOVER takes effect.
+func outdatedProxies(e *tenv, svcID string) {
+	handover := handoverHook(e, svcID)
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_config" {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: &agentpb.DatabaseControlResult{Position: "# berth-redis-proxy 000000000000"}}}, nil, true
+		}
+		return handover(node, m)
+	})
+}
+
+// A proxy kept on a node whose members were removed still serves clients, so an outdated one
+// is retired instead of kept.
+func TestRedisClusterRetiresOutdatedStaleProxies(t *testing.T) {
+	e := newTestEnv(t, 3)
+	redisCluster(e, "svc_x", 3)
+	d1 := e.queue("svc_x", nil)
+	e.wait(d1.ID, core.DeployLive)
+	if err := e.st.Org(e.org).UpdateService(context.Background(), func() *core.Service {
+		s, _ := e.st.Org(e.org).Service(context.Background(), "svc_x")
+		s.Replicas = 1
+		return s
+	}()); err != nil {
+		t.Fatal(err)
+	}
+	e.agents.reset()
+	outdatedProxies(e, "svc_x")
+
+	d2 := e.queue("svc_x", nil)
+	e.wait(d2.ID, core.DeployLive)
+	proxies := e.live("svc_x")[databases.ProxyMember]
+	if len(proxies) != 1 || proxies[0].DeploymentID != d2.ID || proxies[0].NodeID != e.live("svc_x")[0][0].NodeID {
+		t.Fatalf("proxies %+v", proxies)
+	}
+	if evs := e.events(d2.ID); strings.Count(evs, "database proxy kept on node") != 2 {
+		t.Fatalf("events:\n%s", evs)
+	}
+}
+
+// The proxy owning the published port cannot overlap its replacement; the event says so.
+func TestRedisClusterReplacesOutdatedExternalProxy(t *testing.T) {
+	e := newTestEnv(t, 2)
+	redisCluster(e, "svc_x", 2)
+	e.setExternal(&store.ExternalAccess{ServiceID: "svc_x", Enabled: true, RequestedPort: 26379, Port: 26379})
+	d1 := e.queue("svc_x", nil)
+	e.wait(d1.ID, core.DeployLive)
+	old := externalRun(e)
+	e.agents.reset()
+	outdatedProxies(e, "svc_x")
+
+	d2 := e.queue("svc_x", nil)
+	e.wait(d2.ID, core.DeployLive)
+	if !slices.ContainsFunc(e.agents.cmds("stop"), func(s sent) bool {
+		return s.msg.GetStop().GetContainerId() == "ctr-"+old.msg.GetRun().GetInstanceId()
+	}) {
+		t.Fatal("the outdated external proxy was kept")
+	}
+	if ext := externalRun(e); ext.msg.GetRun().GetInstanceId() == old.msg.GetRun().GetInstanceId() {
+		t.Fatal("no new proxy took the published port")
+	}
+	evs := e.events(d2.ID)
+	if strings.Count(evs, "older configuration and is replaced") != 2 || strings.Count(evs, "owns the published port") != 1 {
+		t.Fatalf("events:\n%s", evs)
 	}
 }

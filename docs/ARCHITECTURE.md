@@ -1637,14 +1637,20 @@ to four replicas (`service.replicas` = members, 1-5; MongoDB accepts 1 or 3-5 vo
     old primary when it turns into a replica is answered `-READONLY` (Redis re-runs postponed
     commands after the switch and rejects writes on a replica; the command was not executed),
     and so is every further write on that connection until HAProxy marks the old primary down
-    and closes its sessions (`on-marked-down shutdown-sessions`). The check pipelines `QUIT`
-    after `INFO replication`, so a reply without `role:master` fails as soon as Redis closes
-    the connection, and runs every 200 ms (`fall 2`, `rise 1`): the old primary leaves and the
-    new one joins within about 0.5 s, during which a new connection can reach either member
+    and closes its sessions (`on-marked-down shutdown-sessions`). The check's
+    `expect min-recv 40 string role:master` decides on the first 40 bytes of the `INFO
+    replication` reply (the role line ends by byte 33), so a replica fails at once instead of
+    at `timeout check`; it runs every 200 ms (`fall 2`, `rise 1`): the old primary leaves and
+    the new one joins within about 0.5 s, during which a new connection can reach either member
     (or, briefly, none). Proxies are reused across deployments, so the configuration's first
-    line carries a version (`databases.ProxyConfigVersion`, read with control op
-    `proxy_config`); a proxy started with an older one is replaced before the switchover, which
-    closes its client sessions once. A proxy whose version cannot be read is kept.
+    line carries a hash of the proxy script (`databases.ProxyConfigVersion`, read with control
+    op `proxy_config`; PgBouncer and ProxySQL report none yet). Before the switchover, an
+    outdated proxy is replaced, and an outdated one kept on a node whose members were removed is
+    stopped; the old proxies drain together once the new ones run, closing their client
+    sessions once. The proxy owning the published external port cannot overlap its
+    replacement, so external connections are refused until the new one is healthy. A proxy
+    whose version cannot be read is kept with a warning event (the next deployment checks
+    again).
   - MongoDB: `replSetStepUp` on the target; drivers retry writes across the election.
 - **Uncertain promotion**: Postgres and MySQL persist a pending promotion before fencing.
   A lost reply is resolved by querying the target's live role. If it cannot be confirmed ready

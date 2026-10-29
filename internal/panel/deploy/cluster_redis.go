@@ -15,6 +15,11 @@ type redisEngine struct{}
 func (redisEngine) joined(context.Context, *cluster, int, bool) error { return nil }
 func (redisEngine) leaving(context.Context, *cluster, int) error      { return nil }
 
+// HAProxy cannot hold a TCP session, so the paused write that FAILOVER rejects reaches clients.
+func (redisEngine) switchNote() string {
+	return "Redis pauses writes until the target has caught up, and a write still waiting when the switch happens is answered READONLY (it was not executed)."
+}
+
 // HAProxy cannot hold queries, so a single member's restart is a short blip for clients.
 func (redisEngine) hold(context.Context, *cluster) error    { return nil }
 func (redisEngine) release(context.Context, *cluster) error { return nil }

@@ -45,6 +45,7 @@ func (mysqlEngine) joined(ctx context.Context, c *cluster, m int, fresh bool) er
 }
 
 func (mysqlEngine) leaving(context.Context, *cluster, int) error { return nil }
+func (mysqlEngine) switchNote() string                           { return "the proxies hold queries meanwhile." }
 
 func (mysqlEngine) hold(ctx context.Context, c *cluster) error {
 	target := c.alias(c.primary())
