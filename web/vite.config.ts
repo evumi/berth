@@ -84,6 +84,9 @@ export default defineConfig({
     exclude: ['@pierre/diffs', '@pierre/highlights', '@tanstack/react-router'],
     // ...so their CommonJS dependencies need converting explicitly.
     include: ['@pierre/diffs > lru_map'],
+    // The browser suite (VITE_MOCK) reaches lazily imported deps (typescript) mid-run; finding one
+    // then re-optimizes and reloads every open page. Scan all sources up front instead.
+    entries: process.env.VITE_MOCK ? ['src/**/*.{ts,tsx}'] : undefined,
   },
   server: {
     port: 5173,

@@ -213,9 +213,9 @@ test('a 401 drops every cached query; signing in starts from an empty cache', as
     )
   expect(await orgKeys()).toBeGreaterThan(0)
   await mock(page, (m) => m.expireSession())
-  // Any navigation that loads data now gets the 401 (here: up to the team's overview).
-  // Use the persistent sidebar home link; scope switches no longer live in the header.
-  await page.locator('aside.app-sidebar').getByRole('link', { name: 'Berth', exact: true }).evaluate((link: HTMLAnchorElement) => link.click())
+  // Any request now gets the 401. Refetch on purpose: clicking a link raced the page's own
+  // polling (which could redirect first) and could land on a cached page that fetched nothing.
+  await page.evaluate(() => (window as any).__berthQueryClient.invalidateQueries())
   await expect(page).toHaveURL(/\/login/)
   await expect.poll(orgKeys).toBe(0)
 
