@@ -27,7 +27,7 @@ import { cn, shortId, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { can, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
-import { DeployStatusBadge, Dot, Mono, Segmented, statusTone } from '@/components/common'
+import { CopyButton, DeployStatusBadge, Dot, Mono, Segmented, statusTone } from '@/components/common'
 import { SourceLine } from '@/components/source'
 import { ConfirmDialog } from '@/components/confirm'
 import { DeployProgress, deployDuration, useDeploymentDetail, useDeploymentStream } from '@/components/deploy'
@@ -106,7 +106,7 @@ function OverviewTab() {
     <div className="@container/service min-w-0">
       <div className="grid min-w-0 gap-6 @[72rem]/service:grid-cols-[minmax(0,1fr)_300px]">
         <div className="flex min-w-0 flex-col gap-6">
-          <Overview org={org} dep={live ?? current} loading={deps.isPending || (!!liveId && !live && liveDetail.isPending)} />
+          <Overview org={org} dep={live ?? current} hostname={summary ? serviceStatusFor(summary, env.id)?.internal_hostname : undefined} loading={deps.isPending || (!!liveId && !live && liveDetail.isPending)} />
           {deps.isPending ? (
             <Card className="p-4">
               <Skeleton className="h-5 w-40" />
@@ -191,7 +191,7 @@ function OverviewItem({ label, children, className }: { label: React.ReactNode; 
 }
 
 /** What is serving right now, where, and from which commit. */
-function Overview({ org, dep, loading }: { org: string; dep?: Deployment; loading: boolean }) {
+function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployment; loading: boolean; hostname?: string }) {
   const t = useT()
   const lang = useLang()
   const userName = useUserName(org)
@@ -205,6 +205,12 @@ function Overview({ org, dep, loading }: { org: string; dep?: Deployment; loadin
   return (
     <Card className="@container/overview rounded-xl p-5">
         <dl className="grid min-w-0 content-start gap-4">
+          {hostname && svc.port > 0 && <OverviewItem label={t.dbConn.internalHost}>
+            <span className="inline-flex max-w-full items-center gap-2">
+              <span className="min-w-0 break-all font-mono text-sm">{hostname}:{svc.port}</span>
+              <CopyButton value={`${hostname}:${svc.port}`} />
+            </span>
+          </OverviewItem>}
           <OverviewItem label={t.deployments.current}>
             {loading ? (
               <Skeleton className="h-4 w-40" />

@@ -57,13 +57,14 @@ func aliases(sv *core.Service, i core.Instance, proxied bool) []string {
 // traffic. The output is sorted.
 func Compute(in Input) map[string][]*agentpb.EnvProxy {
 	type envData struct {
-		project  string
-		bad      bool
-		present  map[string]bool                      // node -> has any live instance
-		local    map[string]map[string]bool           // node -> alias -> routed here
-		backends map[string]map[string]netip.AddrPort // alias -> instance -> addr
-		nodeOf   map[string]map[netip.AddrPort]string // alias -> addr -> node
-		port     map[string]int                       // alias -> port
+		serviceID map[string]string // client alias -> service ID; member aliases have no stable client hostname
+		project   string
+		bad       bool
+		present   map[string]bool                      // node -> has any live instance
+		local     map[string]map[string]bool           // node -> alias -> routed here
+		backends  map[string]map[string]netip.AddrPort // alias -> instance -> addr
+		nodeOf    map[string]map[netip.AddrPort]string // alias -> addr -> node
+		port      map[string]int                       // alias -> port
 	}
 	envs := map[envKey]*envData{}
 	proxied := map[string]bool{} // service|env -> a database proxy is live
@@ -80,7 +81,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		k := envKey{i.OrgID, i.EnvironmentID}
 		e := envs[k]
 		if e == nil {
-			e = &envData{project: sv.ProjectID, present: map[string]bool{}, local: map[string]map[string]bool{},
+			e = &envData{serviceID: map[string]string{}, project: sv.ProjectID, present: map[string]bool{}, local: map[string]map[string]bool{},
 				backends: map[string]map[string]netip.AddrPort{}, nodeOf: map[string]map[netip.AddrPort]string{}, port: map[string]int{}}
 			envs[k] = e
 		}
@@ -111,6 +112,9 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 			e.backends[a][i.ID] = ap
 			e.nodeOf[a][ap] = i.NodeID
 			e.port[a] = sv.Port
+			if a == sv.Slug {
+				e.serviceID[a] = sv.ID
+			}
 		}
 	}
 
@@ -165,7 +169,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 				for _, ap := range addrs {
 					bs = append(bs, ap.String())
 				}
-				ps = append(ps, &agentpb.ProxiedService{Alias: id, Port: int32(e.port[id]), Backends: bs})
+				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], Port: int32(e.port[id]), Backends: bs})
 			}
 			if len(ps) == 0 {
 				continue

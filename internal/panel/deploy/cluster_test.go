@@ -98,7 +98,7 @@ func TestClusterBootstrap(t *testing.T) {
 		r := s.msg.GetRun()
 		env := r.GetEnv()
 		if r.GetImage() == databases.PgBouncerImage {
-			if !slices.Equal(r.GetNetworkAliases(), []string{"pg"}) || env["BERTH_PRIMARY_HOST"] != "pg--m0" || len(r.GetVolumes()) != 0 {
+			if !slices.Equal(r.GetNetworkAliases(), []string{"pg", core.ServiceHostname("svc_pg", e.env)}) || env["BERTH_PRIMARY_HOST"] != "pg--m0" || len(r.GetVolumes()) != 0 {
 				t.Errorf("proxy run %v %v", r.GetNetworkAliases(), r.GetVolumes())
 			}
 			continue

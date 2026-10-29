@@ -14,8 +14,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"strings"
@@ -29,6 +31,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 const busyboxImage = "busybox:1.37"
@@ -108,6 +111,34 @@ func pull(ctx context.Context, t *testing.T, cli *client.Client, image string) {
 	}
 }
 
+// Nested daemons do not inherit the host's registry networking. Transfer the exact cached
+// image via the Docker APIs so DNS/isolation assertions do not depend on a second image pull.
+func seedImage(ctx context.Context, t *testing.T, host, target *client.Client, image string) string {
+	t.Helper()
+	pull(ctx, t, host, image)
+	ins, err := host.ImageInspect(ctx, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := host.ImageSave(ctx, []string{image})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	loaded, err := target.ImageLoad(ctx, archive, client.ImageLoadWithQuiet(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loaded.Close()
+	if _, err := io.Copy(io.Discard, loaded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.ImageInspect(ctx, ins.ID); err != nil {
+		t.Fatal(err)
+	}
+	return ins.ID
+}
+
 func startNode(ctx context.Context, t *testing.T, cli *client.Client, name, netName string) *node {
 	t.Helper()
 	apiPort, _ := network.PortFrom(2375, network.TCP)
@@ -157,10 +188,28 @@ func startNode(ctx context.Context, t *testing.T, cli *client.Client, name, netN
 }
 
 // runtimeFor builds the agent's container runtime against a node's dockerd.
-func runtimeFor(ctx context.Context, t *testing.T, n *node, backendIP string) *docker.Runtime {
+func runtimeFor(ctx context.Context, t *testing.T, n *node, backendIP string, pulledImages ...string) *docker.Runtime {
 	t.Helper()
 	t.Setenv("DOCKER_HOST", n.host)
-	rt, err := docker.New(ctx, docker.Options{BackendIP: backendIP, ExtraLabels: testLabels})
+	var ledger *docker.PullLedger
+	if len(pulledImages) > 0 {
+		entries := map[string]any{}
+		for _, id := range pulledImages {
+			entries[id] = map[string]any{"principals": []string{"*"}, "at": time.Now()}
+		}
+		data, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := t.TempDir() + "/pulls.json"
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// These exact images were pulled anonymously by the outer daemon and transferred
+		// unchanged above. Preserve that provenance in the fixture's agent pull ledger.
+		ledger = docker.NewPullLedger(path, quiet())
+	}
+	rt, err := docker.New(ctx, docker.Options{BackendIP: backendIP, ExtraLabels: testLabels, Pulls: ledger})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,22 +308,25 @@ func TestEastWestTwoNodes(t *testing.T) {
 	nodeA := startNode(ctx, t, host, "berth-test-ew-a-"+runID, meshName)
 	nodeB := startNode(ctx, t, host, "berth-test-ew-b-"+runID, meshName)
 	t.Logf("mesh %s, node A %s, node B %s", meshRange, nodeA.ip, nodeB.ip)
+	var busyboxID string
 	for _, n := range []*node{nodeA, nodeB} {
-		pull(ctx, t, n.cli, busyboxImage)
+		busyboxID = seedImage(ctx, t, host, n.cli, busyboxImage)
 	}
-	pull(ctx, t, nodeA.cli, DefaultImage)
+	proxyImage := seedImage(ctx, t, host, nodeA.cli, DefaultImage)
 
 	// Node B: env X's "db" (an HTTP server is enough to show TCP forwarding), published on
 	// B's mesh address by the agent's runtime, as for every instance.
-	rtB := runtimeFor(ctx, t, nodeB, nodeB.ip.String())
+	rtB := runtimeFor(ctx, t, nodeB, nodeB.ip.String(), busyboxID)
 	envX, envY := "envx"+runID, "envy"+runID
 	netX, netY := "berth-"+envX, "berth-"+envY
+	envPreview := "envpreview" + runID
+	netPreview := "berth-" + envPreview
 	if err := rtB.EnsureNetwork(ctx, &agentpb.EnsureNetwork{Name: netX, Labels: map[string]string{"berth.org": "org_x", "berth.env": envX}}); err != nil {
 		t.Fatal(err)
 	}
 	db, err := rtB.RunContainer(ctx, &agentpb.RunContainer{
 		InstanceId: "ins_db" + runID, Image: busyboxImage, Name: "berth-db-ins_db" + runID,
-		Network: netX, NetworkAliases: []string{"db"}, ContainerPort: 8080,
+		Network: netX, NetworkAliases: []string{"db", core.ServiceHostname("svc_db", envX)}, ContainerPort: 8080,
 		Command: []string{"httpd", "-f", "-p", "8080", "-h", "/etc"},
 		Labels:  map[string]string{"berth.org": "org_x", "berth.env": envX},
 	})
@@ -300,7 +352,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 
 	// Node A: networks of env X (org X) and env Y (org Y), created by the agent's runtime.
 	rtA := runtimeFor(ctx, t, nodeA, nodeA.ip.String())
-	for _, n := range []struct{ name, org, env string }{{netX, "org_x", envX}, {netY, "org_y", envY}} {
+	for _, n := range []struct{ name, org, env string }{{netX, "org_x", envX}, {netY, "org_y", envY}, {netPreview, "org_x", envPreview}} {
 		if err := rtA.EnsureNetwork(ctx, &agentpb.EnsureNetwork{Name: n.name, Labels: map[string]string{"berth.org": n.org, "berth.env": n.env}}); err != nil {
 			t.Fatal(err)
 		}
@@ -325,6 +377,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 
 	ex := dindExec{cli: host, ctr: nodeA.name}
 	m := New(Config{
+		Image:       proxyImage,
 		Docker:      DockerAPI{Client: nodeA.cli},
 		Isolator:    &Isolator{Exec: ex},
 		StateFile:   t.TempDir() + "/state.json",
@@ -342,7 +395,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 	dead := netip.AddrPortFrom(nodeB.ip, 1)
 	res, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000001-a", Envs: []*agentpb.EnvProxy{{
 		EnvId: envX, Network: netX, Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
-		Services: []*agentpb.ProxiedService{{Alias: "db", Port: 8080, Backends: []string{dead.String(), backend.String()}}},
+		Services: []*agentpb.ProxiedService{{Alias: "db", ServiceId: "svc_db", Port: 8080, Backends: []string{dead.String(), backend.String()}}},
 	}}})
 	if err != nil || !res.GetIsolation() {
 		t.Fatalf("apply: %v %v", res, err)
@@ -354,6 +407,12 @@ func TestEastWestTwoNodes(t *testing.T) {
 		t.Fatalf("proxies = %+v", proxy)
 	}
 	proxyIP := proxy[0].IPs[netX]
+	stableHost := core.ServiceHostname("svc_db", envX)
+	for _, n := range []*node{nodeA, nodeB} {
+		if ok, out := fetch(ctx, t, n.cli, netX, "http://"+stableHost+":8080/hostname"); !ok || out != dbHostname {
+			t.Fatalf("stable host from %s: ok=%v out=%q", n.name, ok, out)
+		}
+	}
 
 	// 1. env X reaches its db on node B by slug, through the proxy, every time.
 	for i := 0; i < 4; i++ {
@@ -376,6 +435,12 @@ func TestEastWestTwoNodes(t *testing.T) {
 		}
 	}
 	// 4. Env Y (another org) on the same node: no slug, no proxy, no backend.
+	if ok, _ := fetch(ctx, t, nodeA.cli, netY, "http://"+stableHost+":8080/hostname"); ok {
+		t.Fatal("env Y reached env X by its globally unique hostname")
+	}
+	if ok, _ := fetch(ctx, t, nodeA.cli, netPreview, "http://"+stableHost+":8080/hostname"); ok {
+		t.Fatal("preview reached production by its stable hostname")
+	}
 	if ok, _ := fetch(ctx, t, nodeA.cli, netY, "http://db:8080/hostname"); ok {
 		t.Fatal("env Y resolved env X's db")
 	}
@@ -393,12 +458,29 @@ func TestEastWestTwoNodes(t *testing.T) {
 
 	// 6. New set: db loses its dead backend (HAProxy reloads in place) and a second service on
 	// the same port needs a second proxy container (one address per container and network).
+	cache, err := rtB.RunContainer(ctx, &agentpb.RunContainer{
+		InstanceId: "ins_cache" + runID, Image: busyboxImage, Name: "berth-cache-ins_cache" + runID,
+		Network: netX, NetworkAliases: []string{"cache", core.ServiceHostname("svc_cache", envX)}, ContainerPort: 8080,
+		Command: []string{"httpd", "-f", "-p", "8080", "-h", "/etc"},
+		Labels:  map[string]string{"berth.org": "org_x", "berth.env": envX},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheInfo, err := nodeB.cli.ContainerInspect(ctx, cache.GetContainerId(), client.ContainerInspectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheHostname := strings.TrimSpace(cacheInfo.Container.Config.Hostname)
+	if cacheHostname == dbHostname {
+		t.Fatal("fixtures must be distinguishable")
+	}
 	before := proxy[0].ID
 	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000002-a", Envs: []*agentpb.EnvProxy{{
 		EnvId: envX, Network: netX, Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
 		Services: []*agentpb.ProxiedService{
-			{Alias: "db", Port: 8080, Backends: []string{backend.String()}},
-			{Alias: "cache", Port: 8080, Backends: []string{backend.String()}},
+			{Alias: "db", ServiceId: "svc_db", Port: 8080, Backends: []string{backend.String()}},
+			{Alias: "cache", ServiceId: "svc_cache", Port: 8080, Backends: []string{cache.GetBackendAddr()}},
 		},
 	}}}); err != nil {
 		t.Fatal(err)
@@ -411,8 +493,12 @@ func TestEastWestTwoNodes(t *testing.T) {
 	if len(ps) != 2 || names[ProxyName(envX, 1)] == "" {
 		t.Fatalf("proxies = %+v", ps)
 	}
-	for _, alias := range []string{"db", "cache"} {
-		if ok, out := fetch(ctx, t, nodeA.cli, netX, "http://"+alias+":8080/hostname"); !ok || out != dbHostname {
+	for _, alias := range []string{"db", "cache", stableHost, core.ServiceHostname("svc_cache", envX)} {
+		want := dbHostname
+		if alias == "cache" || alias == core.ServiceHostname("svc_cache", envX) {
+			want = cacheHostname
+		}
+		if ok, out := fetch(ctx, t, nodeA.cli, netX, "http://"+alias+":8080/hostname"); !ok || out != want {
 			rules, _ := ex.Run(ctx, nil, "iptables", "-S", "BERTH-ISO-FWD")
 			for _, p := range ps {
 				lr, _ := nodeA.cli.ContainerLogs(ctx, p.ID, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true})
@@ -424,9 +510,19 @@ func TestEastWestTwoNodes(t *testing.T) {
 		}
 	}
 	t.Logf("db proxy kept its container: %v (cache sorts first, so slot 0 changed aliases and was replaced)", names[ProxyName(envX, 0)] == before)
+	// A replacement backend and a renamed display slug keep the exact same service hostname.
+	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000003-a", Envs: []*agentpb.EnvProxy{{
+		EnvId: envX, Network: netX, Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
+		Services: []*agentpb.ProxiedService{{Alias: "renamed-db", ServiceId: "svc_db", Port: 8080, Backends: []string{cache.GetBackendAddr()}}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, out := fetch(ctx, t, nodeA.cli, netX, "http://"+stableHost+":8080/hostname"); !ok || out != cacheHostname {
+		t.Fatalf("replacement stable host: ok=%v out=%q", ok, out)
+	}
 
 	// 7. The env is no longer listed: its proxies go, the slugs stop resolving.
-	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000003-b"}); err != nil {
+	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000004-b"}); err != nil {
 		t.Fatal(err)
 	}
 	if ps, _ := m.cfg.Docker.ListProxies(ctx); len(ps) != 0 {

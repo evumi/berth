@@ -112,6 +112,31 @@ func TestPlanRejects(t *testing.T) {
 	}
 }
 
+func TestStableHostnameSharesProxyAndValidatesIdentity(t *testing.T) {
+	a := svc("redis", 6379, "100.64.0.2:32000")
+	a.ServiceId = "svc_cache"
+	b := svc("cache", 6379, "100.64.0.2:32001")
+	b.ServiceId = "svc_other"
+	req := &agentpb.ApplyEnvProxies{Envs: []*agentpb.EnvProxy{env("env_prod", a, b)}}
+	plan, err := Plan(req)
+	if err != nil || len(plan) != 2 {
+		t.Fatalf("want two services, not four alias proxies: %v %v", plan, err)
+	}
+	for _, p := range plan {
+		if len(p.Aliases()) != 2 || len(p.Services) != 1 {
+			t.Fatalf("alias grouping: %+v", p)
+		}
+	}
+	b.ServiceId = a.ServiceId
+	if _, err := Plan(req); !errors.Is(err, ErrInvalid) {
+		t.Fatal("duplicate service identity accepted")
+	}
+	b.ServiceId = "svc_foreign.example"
+	if _, err := Plan(req); !errors.Is(err, ErrInvalid) {
+		t.Fatal("invalid service identity accepted")
+	}
+}
+
 func TestProxyBackends(t *testing.T) {
 	p := Proxy{Services: []Service{
 		{Alias: "a", Port: 1, Backends: []netip.AddrPort{netip.MustParseAddrPort("100.64.0.2:2"), netip.MustParseAddrPort("100.64.0.1:1")}},

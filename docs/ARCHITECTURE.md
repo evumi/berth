@@ -86,8 +86,19 @@ Variables belong to (project, environment) and optionally a single service.
   (P2), or one service of a compose file (P2). Its config is per project; per-environment
   differences are variables and domains only.
 - Docker network per (project, environment): `berth-<envid>`. Services of the same environment
-  reach each other by service slug (Docker DNS alias), across nodes through the environment's
-  east-west proxy (§11). Nothing else is attached to it.
+  reach each other by `<service-id>.<environment-id>.berth.internal` (ID underscores become
+  hyphens), across nodes through the environment's east-west proxy (§11). Service slugs remain
+  compatibility aliases. The stable hostname survives renames, restarts and deployments;
+  deleting and recreating the service creates a new identity. It grants no access across
+  projects or environments. Nothing else is attached to the network.
+- `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID`, and `BERTH_SERVICE_HOST` are runtime identity
+  variables set by the orchestrator. One proxied service exposes both DNS names on the same
+  proxy and port, rather than consuming two proxy slots. Local DNS keeps the existing Docker
+  endpoint behavior; adding a name does not implement health-gated or weighted local routing.
+  Upgrade all agents before the panel starts generating stable database connection URLs.
+  Existing containers acquire the added local DNS alias on their next deployment. Do not
+  switch a running application's saved connection URL until its database has that alias;
+  existing saved URL variables are not bulk-rewritten by this change.
 - Docker volume per (org, service, environment, volume label):
   `berth-<orgid>-<serviceid>-<envid>-<name>`, built from server-side ids only, so no two
   services, environments or orgs ever share a volume.
@@ -851,7 +862,8 @@ and `internal/agent/eastwest` (proxies, iptables).
 - **Proxies** (agent): per (environment, node) one system container
   `berth-envproxy-<envid>` (more, `-<n>`, only when two proxied services use the same port: a
   container has one address per network) on `berth-<envid>` with network aliases = the listed
-  slugs. Image: pinned `haproxy:3.4.7-alpine@sha256:…` (66 MB). TCP mode, round robin,
+  slugs and their stable service/environment hostnames. Both names share one listener.
+  Image: pinned `haproxy:3.4.7-alpine@sha256:…` (66 MB). TCP mode, round robin,
   `timeout connect 2s`, `retries 2` with `option redispatch 1` (a failed connect goes to the
   next backend), active TCP checks every 3 s (down after 2 failures, up after 1 success).
   HAProxy rather than Traefik: Traefik's TCP load balancer does not retry a failed dial on

@@ -63,6 +63,10 @@ func TestBlueGreenImage(t *testing.T) {
 	}
 	for _, r := range runs {
 		rc := r.msg.GetRun()
+		host := core.ServiceHostname(rc.Labels["berth.service"], e.env)
+		if !contains(rc.NetworkAliases, host) || rc.Env["BERTH_SERVICE_HOST"] != host || rc.Env["BERTH_SERVICE_ID"] != rc.Labels["berth.service"] || rc.Env["BERTH_ENVIRONMENT_ID"] != e.env {
+			t.Fatal("stable service address and identity missing from run")
+		}
 		if rc.Env["DB_PASSWORD"] != secretValue || rc.Env["PORT"] != "8080" || rc.Env["BERTH_SERVICE"] != "web" || rc.Env["BERTH_ENVIRONMENT"] != "production" {
 			t.Fatalf("env = %v", rc.Env)
 		}

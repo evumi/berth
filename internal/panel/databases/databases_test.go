@@ -174,7 +174,7 @@ func TestCreateLinksAndPerEnvCredentials(t *testing.T) {
 		t.Fatalf("each environment needs its own password: %v / %v", prodDB, prevDB)
 	}
 	appProd := vars(t, f.os, f.prod.ID, f.app.ID)
-	if !strings.Contains(appProd["POSTGRES_URL"], prodDB["POSTGRES_PASSWORD"]) || !strings.Contains(appProd["POSTGRES_URL"], "@postgres-db:5432/") {
+	if !strings.Contains(appProd["POSTGRES_URL"], prodDB["POSTGRES_PASSWORD"]) || !strings.Contains(appProd["POSTGRES_URL"], "@"+core.ServiceHostname(db.ID, f.prod.ID)+":5432/") {
 		t.Fatalf("app url %q", appProd["POSTGRES_URL"])
 	}
 	if strings.Contains(vars(t, f.os, f.preview.ID, f.app.ID)["POSTGRES_URL"], prodDB["POSTGRES_PASSWORD"]) {

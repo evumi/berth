@@ -281,6 +281,8 @@ export interface DuckDB {
 /** Per-environment summary on GET /projects/{p}/services (`environments[]`). */
 export interface ServiceEnvStatus {
   environment_id: string
+  /** Stable internal DNS name of this service in this deployment environment. */
+  internal_hostname?: string
   name: string
   kind: EnvKind
   /** Latest deployment's status; absent when the service was never deployed there. */

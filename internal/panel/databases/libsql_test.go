@@ -123,7 +123,7 @@ func TestLibSQLCreateLinkAndKeys(t *testing.T) {
 			t.Fatalf("%s: token: %v", env.Name, err)
 		}
 		av := vars(t, f.os, env.ID, f.app.ID)
-		if av[LibSQLURLKey] != "http://libsql-db:8080" || av[LibSQLTokenKey] != dv[LibSQLTokenKey] {
+		if av[LibSQLURLKey] != "http://"+core.ServiceHostname(db.ID, env.ID)+":8080" || av[LibSQLTokenKey] != dv[LibSQLTokenKey] {
 			t.Fatalf("%s: app variables %v", env.Name, av)
 		}
 		// Neither the database's nor the app's variables carry the private key.
@@ -198,7 +198,7 @@ func TestLibSQLRepairAndPreviewProvisioning(t *testing.T) {
 	if err := f.m.PrepareDeploy(ctx, f.os, f.app, pr2); err != nil {
 		t.Fatal(err)
 	}
-	if got := vars(t, f.os, pr2.ID, f.app.ID); got[LibSQLTokenKey] != d2[LibSQLTokenKey] || got[LibSQLURLKey] != "http://libsql-db:8080" {
+	if got := vars(t, f.os, pr2.ID, f.app.ID); got[LibSQLTokenKey] != d2[LibSQLTokenKey] || got[LibSQLURLKey] != "http://"+core.ServiceHostname(db.ID, pr2.ID)+":8080" {
 		t.Fatalf("app after prepare %v", got)
 	}
 }

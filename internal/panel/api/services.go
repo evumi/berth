@@ -27,12 +27,13 @@ func (s *server) checkQuota(ctx context.Context, os store.OrgStore, svc *core.Se
 }
 
 type envStatus struct {
-	EnvironmentID string            `json:"environment_id"`
-	Name          string            `json:"name"`
-	Kind          core.EnvKind      `json:"kind"`
-	Status        core.DeployStatus `json:"status,omitempty"` // latest deployment's status, empty if never deployed
-	DeploymentID  string            `json:"deployment_id,omitempty"`
-	LiveID        string            `json:"live_deployment_id,omitempty"`
+	EnvironmentID    string            `json:"environment_id"`
+	InternalHostname string            `json:"internal_hostname"`
+	Name             string            `json:"name"`
+	Kind             core.EnvKind      `json:"kind"`
+	Status           core.DeployStatus `json:"status,omitempty"` // latest deployment's status, empty if never deployed
+	DeploymentID     string            `json:"deployment_id,omitempty"`
+	LiveID           string            `json:"live_deployment_id,omitempty"`
 	// UpdatedAt is when the latest deployment finished, or was created while still running.
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 	// URL is https://<first custom domain>, else the generated hostname; empty without domains.
@@ -84,7 +85,7 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Service, e *core.Environment) (envStatus, error) {
-	st := envStatus{EnvironmentID: e.ID, Name: e.Name, Kind: e.Kind}
+	st := envStatus{EnvironmentID: e.ID, InternalHostname: core.ServiceHostname(svc.ID, e.ID), Name: e.Name, Kind: e.Kind}
 	ds, err := os.Deployments(ctx, svc.ID, e.ID, 1)
 	if err != nil {
 		return st, err

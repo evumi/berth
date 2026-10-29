@@ -26,6 +26,7 @@ import (
 	"github.com/evumi/berth/internal/panel/compose"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/duckdb"
+	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -371,7 +372,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	var creds *databases.Credentials
 	if t.Database != nil {
 		k, _ := databases.Lookup(t.Database.Kind)
-		db = &core.Service{Name: t.Database.Name, Slug: compose.Slugify(t.Database.Name), ProjectID: projectID,
+		db = &core.Service{ID: ids.New(ids.Service), Name: t.Database.Name, Slug: compose.Slugify(t.Database.Name), ProjectID: projectID,
 			Source: core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name}}
 		db.Resources.MemoryMB = k.MemoryMB
 		db.Defaults()
@@ -385,8 +386,22 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		}
 		c := databases.Generate(k.Name)
 		creds = &c
-		env["DB_HOST"], env["DB_PORT"], env["DB_USER"], env["DB_PASSWORD"], env["DB_NAME"] = db.Slug, strconv.Itoa(k.Port), c.User, c.Password, c.Database
-		env["DB_URL"] = databases.URL(k.Name, db.Slug, c)
+		environments, err := os.Environments(ctx, projectID)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		host := ""
+		for _, environment := range environments {
+			if environment.Kind == core.EnvProduction {
+				host = core.ServiceHostname(db.ID, environment.ID)
+				break
+			}
+		}
+		if host == "" {
+			return nil, nil, nil, fmt.Errorf("project has no production environment: %w", core.ErrNotFound)
+		}
+		env["DB_HOST"], env["DB_PORT"], env["DB_USER"], env["DB_PASSWORD"], env["DB_NAME"] = host, strconv.Itoa(k.Port), c.User, c.Password, c.Database
+		env["DB_URL"] = databases.URL(k.Name, host, c)
 	}
 	plan, err := compose.Parse(ctx, []byte(t.Compose), compose.Options{Env: env})
 	if err != nil {

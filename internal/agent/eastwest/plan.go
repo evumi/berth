@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // Container labels. Proxy containers never carry berth.instance, so the user-container code
@@ -64,6 +65,7 @@ func invalid(format string, a ...any) error {
 // Service is one proxied service: clients dial Alias:Port.
 type Service struct {
 	Alias    string
+	Hostname string
 	Port     int
 	Backends []netip.AddrPort // sorted, deduplicated
 }
@@ -82,9 +84,12 @@ type Proxy struct {
 
 // Aliases are the network aliases of the container.
 func (p Proxy) Aliases() []string {
-	out := make([]string, len(p.Services))
-	for i, s := range p.Services {
-		out[i] = s.Alias
+	var out []string
+	for _, s := range p.Services {
+		out = append(out, s.Alias)
+		if s.Hostname != "" {
+			out = append(out, s.Hostname)
+		}
 	}
 	return out
 }
@@ -175,6 +180,22 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 				return nil, invalid("environment %s: alias %s listed twice", envID, alias)
 			}
 			seenAlias[alias] = true
+			hostname := ""
+			if id := s.GetServiceId(); id != "" {
+				if !envIDRE.MatchString(id) {
+					return nil, invalid("environment %s: service id %q", envID, id)
+				}
+				hostname = core.ServiceHostname(id, envID)
+				for _, label := range strings.Split(hostname, ".") {
+					if !aliasRE.MatchString(label) {
+						return nil, invalid("environment %s: service hostname %q", envID, hostname)
+					}
+				}
+				if seenAlias[hostname] {
+					return nil, invalid("environment %s: hostname %s listed twice", envID, hostname)
+				}
+				seenAlias[hostname] = true
+			}
 			if s.GetPort() < 1 || s.GetPort() > 65535 {
 				return nil, invalid("environment %s: %s: port %d", envID, alias, s.GetPort())
 			}
@@ -198,7 +219,7 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 				continue
 			}
 			sort.Slice(backends, func(i, j int) bool { return addrPortLess(backends[i], backends[j]) })
-			svcs = append(svcs, Service{Alias: alias, Port: int(s.GetPort()), Backends: backends})
+			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, Port: int(s.GetPort()), Backends: backends})
 		}
 		if len(svcs) == 0 {
 			continue

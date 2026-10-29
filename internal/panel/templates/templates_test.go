@@ -160,7 +160,7 @@ func TestEveryTemplateImports(t *testing.T) {
 						url = string(v.Ciphertext)
 					}
 				}
-				if len(dbPass) != 32 || !strings.Contains(url, dbPass) || !strings.Contains(url, "@"+res.Database.Slug+":") {
+				if len(dbPass) != 32 || !strings.Contains(url, dbPass) || !strings.Contains(url, "@"+core.ServiceHostname(res.Database.ID, env.ID)+":") {
 					t.Fatalf("db password %q, url %q", dbPass, url)
 				}
 				found := false

@@ -430,7 +430,7 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 				return err
 			}
 			for _, e := range envs {
-				if err := m.setVars(ctx, os, &e, id, LinkVariables(svc.Source.DatabaseKind, svc.Slug, creds[e.ID]), opt.UpdatedBy); err != nil {
+				if err := m.setVars(ctx, os, &e, id, LinkVariables(svc.Source.DatabaseKind, core.ServiceHostname(svc.ID, e.ID), creds[e.ID]), opt.UpdatedBy); err != nil {
 					return err
 				}
 			}
@@ -547,7 +547,7 @@ func (m *Manager) LinkIn(ctx context.Context, st store.Store, orgID, databaseID,
 		if err != nil {
 			return err
 		}
-		if err := m.setVars(ctx, os, &e, t.ID, LinkVariables(db.Source.DatabaseKind, db.Slug, c), by); err != nil {
+		if err := m.setVars(ctx, os, &e, t.ID, LinkVariables(db.Source.DatabaseKind, core.ServiceHostname(db.ID, e.ID), c), by); err != nil {
 			return err
 		}
 	}
@@ -696,7 +696,7 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		if err != nil {
 			return err
 		}
-		all := LinkVariables(kind, db.Slug, c)
+		all := LinkVariables(kind, core.ServiceHostname(db.ID, env.ID), c)
 		vals := map[string]string{}
 		for _, key := range missing {
 			vals[key] = all[key]

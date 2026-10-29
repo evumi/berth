@@ -1463,7 +1463,7 @@ export const en: Messages = {
   dbConn: {
     passwordPlaceholder: '<password>',
     internalTitle: 'Internal credentials',
-    internalSubtitle: 'Services in the same environment connect by service name, never over the internet.',
+    internalSubtitle: 'Services in the same environment connect by stable internal address, never over the internet.',
     host: 'Host',
     port: 'Port',
     user: 'User',

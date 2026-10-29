@@ -1449,7 +1449,7 @@ export const zh = {
   dbConn: {
     passwordPlaceholder: '<密码>',
     internalTitle: '内部凭据',
-    internalSubtitle: '同一个环境里的服务用服务名连接，不经过公网。',
+    internalSubtitle: '同一个环境里的服务用固定内部地址连接，不经过公网。',
     host: '主机',
     port: '端口',
     user: '用户名',

@@ -506,7 +506,7 @@ message RunContainer {
   string image = 2;
   string name = 3;         // berth-<service slug>-<instance id>
   string network = 4;
-  repeated string network_aliases = 5; // service slug
+  repeated string network_aliases = 5; // legacy slug and stable service/environment hostname
   map<string, string> env = 6;         // plain values: only ever sent over mTLS
   map<string, string> labels = 7;      // berth.org, berth.project, berth.env, berth.service, berth.deployment, berth.instance
   int32 container_port = 8;            // 0: not published
@@ -795,6 +795,7 @@ message ProxiedService {
   string alias = 1;              // service slug (Docker DNS alias on the env network)
   int32 port = 2;                // container port the clients dial
   repeated string backends = 3;  // remote host:port (mesh IP + published port)
+  string service_id = 4;         // stable hostname derived with EnvProxy.env_id; alias retained for older agents
 }
 
 // SetConfig updates the node's in-memory config cache (ARCHITECTURE "Config"). The panel sends

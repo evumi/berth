@@ -185,6 +185,15 @@ Service list `environments[]` entries:
 - `url`: `https://` + the first custom domain, else the generated hostname; absent when the
   service has no domain in that environment.
 - `instances`: healthy instances of the live deployment (0 when nothing is live).
+- `internal_hostname`: stable service/environment DNS name, using IDs with underscores
+  replaced by hyphens: `svc-<id>.env-<id>.berth.internal`. Available only within the same
+  project and deployment environment. It is an identity, not a readiness assertion.
+  Restarts, new deployments and service renames retain it; service deletion/recreation does not.
+  Database connection views and newly generated link URLs use this name. Older saved URL
+  variables retain their values. Existing database containers must acquire the alias through
+  a deployment before clients switch to it; all agents must support stable proxy hostnames.
+  Containers receive `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID` and `BERTH_SERVICE_HOST`
+  in addition to the existing service/environment display names.
 
 Service body rules:
 
@@ -868,7 +877,7 @@ production instance, not to the service config, and a change may recreate the da
 
 ```
 {environment_id,
- internal: {host: <slug>, port, user, database, password_variable, url_template, url_variable,
+ internal: {host: <stable service/environment hostname>, port, user, database, password_variable, url_template, url_variable,
            link_variables},
  external: {available, enabled, state, closing_ports, requested_port, port, allow_cidrs,
             open_to_all, host, host_source, node_id, url_template, allowlist_enforced,
@@ -886,7 +895,7 @@ production instance, not to the service config, and a change may recreate the da
   422.
 - The current values of the database service's own credential variables (only the keys its
   engine generates, ARCHITECTURE §5; a value the user replaced is returned as it is now), the
-  full internal URL (`<slug>:<port>`) and, while external access is on and the host is known,
+  full internal URL (`<stable hostname>:<port>`) and, while external access is on and the host is known,
   the full external URL (`external_url`, else `""`; IPv6 hosts bracketed). `database` is `""`
   for MongoDB, `0` for Redis. libSQL: `password` is the auth token (`LIBSQL_AUTH_TOKEN`),
   `user` and `database` are `""`, and the URLs carry no credentials (`http://<host>:<port>`);
@@ -993,7 +1002,7 @@ process environment (unset variables become empty and are reported).
   `network_mode`, `networks`, `pid`, `ipc`, `extra_hosts`, `secrets`, `configs`, `restart`,
   `user`, `labels`, `sysctls`, `ulimits`, `security_opt`, ... Unknown keys that are not valid
   compose are a 422.
-- Services reach each other by service slug: a compose name that is not a valid slug
+- Services retain compatibility aliases by service slug: a compose name that is not a valid slug
   (`my_db`) is renamed (`my-db`) with a warning.
 
 **Database services.** Kinds and pinned images: `postgres` 17 (`postgres:17.11-alpine`),
@@ -1006,7 +1015,7 @@ per environment (previews get their own the first time they deploy the database)
 variables of the database service (`POSTGRES_USER/PASSWORD/DB`, `MYSQL_ROOT_PASSWORD`,
 `MYSQL_USER/PASSWORD/DATABASE`, `REDIS_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME/PASSWORD`).
 Linked services get `POSTGRES_URL` / `MYSQL_URL` / `REDIS_URL` / `MONGODB_URL` with the database's
-slug as host (e.g. `postgres://app:…@main-db:5432/app?sslmode=disable`). Changing a password
+stable service/environment hostname as host (e.g. `postgres://app:…@svc-<id>.env-<id>.berth.internal:5432/app?sslmode=disable`). Changing a password
 variable later does not change the password inside an initialised database.
 
 **libSQL.** sqld authenticates clients with JWTs (EdDSA). Per environment Berth generates an
@@ -1017,7 +1026,7 @@ variable: it is sealed with the org key (`database_signing_keys`, purpose `datab
 used by the panel to mint tokens, today the read-only token of each backup. A deployment puts a
 deleted `SQLD_AUTH_JWT_KEY` or `SQLD_NODE` back from the stored key (without the public key sqld
 would accept every client) and fails when there is nothing to restore from. Linked services get
-`LIBSQL_URL=http://<slug>:8080` and `LIBSQL_AUTH_TOKEN`; with `@libsql/client`:
+`LIBSQL_URL=http://<stable hostname>:8080` and `LIBSQL_AUTH_TOKEN`; with `@libsql/client`:
 `createClient({url: process.env.LIBSQL_URL, authToken: process.env.LIBSQL_AUTH_TOKEN})`. Use
 `http://` (or `ws://`): the clients read `libsql://` as TLS, which this server does not have
 (`libsql://host:port?tls=0` also works). Replacing `LIBSQL_AUTH_TOKEN` with a token signed by
