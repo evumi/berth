@@ -24,10 +24,10 @@ func (y *system) RetainedImages(ctx context.Context, keep int) ([]string, error)
 		if d.Image == "" {
 			continue
 		}
-		switch {
-		case !d.Status.Terminal(), d.Status == core.DeployLive, serving[d.OrgID+"|"+d.ID]:
+		if !d.Status.Terminal() || d.Status == core.DeployLive || serving[d.OrgID+"|"+d.ID] {
 			set[d.Image] = true
-		case d.Status == core.DeploySuperseded:
+		}
+		if d.Status == core.DeploySuperseded {
 			sc := store.DeployScope{OrgID: d.OrgID, ServiceID: d.ServiceID, EnvironmentID: d.EnvironmentID}
 			superseded[sc] = append(superseded[sc], d)
 		}
