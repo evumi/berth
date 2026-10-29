@@ -505,6 +505,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		if err != nil {
 			a.log.Warn("container stats", "err", err)
 		}
+		memory := a.memoryBreakdown(ctx, n, stats)
 		_, meshIP, relayed := a.mesh.snapshot()
 		iso, isoErr := a.isolation()
 		ext, extErr, extN := a.externalAllowlist()
@@ -523,6 +524,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			DiskFreeMb:             n.diskFreeMB,
 			Containers:             stats,
 			Edge:                   a.edge.status(),
+			Memory:                 memory,
 		}
 		hb.RouterRequests = a.routers.sample(ctx)
 		select {
@@ -531,6 +533,24 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			return
 		}
 	}
+}
+
+// memoryBreakdown is nil when the runtime cannot list Berth's containers or the host memory is
+// unknown; the panel then shows only memory_used_mb.
+func (a *agent) memoryBreakdown(ctx context.Context, n nodeSample, stats []*agentpb.ContainerStats) *agentpb.MemoryBreakdown {
+	r, ok := a.rt.(SystemMemoryReader)
+	if !ok || n.memTotalMB == 0 {
+		return nil
+	}
+	sctx, cancel := context.WithTimeout(ctx, a.cfg.HeartbeatInterval)
+	sys, err := r.SystemMemory(sctx)
+	cancel()
+	if err != nil {
+		a.log.Warn("system container memory", "err", err)
+		return nil
+	}
+	rss, _ := a.node.selfRSS()
+	return memoryBreakdown(n, rss, stats, sys)
 }
 
 // meshLoop refreshes the mesh IP and DERP-only detection once the node joined.

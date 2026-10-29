@@ -11,6 +11,7 @@ import { ErrorState, NodeStatusBadge, PageHeader } from '@/components/common'
 import { CodeBlock } from '@/components/code-block'
 import { NodeResourcePanel, resourceCPU, resourceMemory } from '@/components/resources'
 import { ConfirmDialog } from '@/components/confirm'
+import { NodeMemoryBar, NodeMemoryDialog } from '@/components/node-memory'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, Tile } from '@/components/ui/card'
@@ -173,6 +174,7 @@ function NodesPage() {
   const [adding, setAdding] = React.useState(false)
   const [removing, setRemoving] = React.useState<BerthNode | null>(null)
   const [editing, setEditing] = React.useState<BerthNode | null>(null)
+  const [memoryOf, setMemoryOf] = React.useState<BerthNode | null>(null)
   const del = useMutation({
     mutationFn: (n: BerthNode) => api.deleteNode(n.id),
     onSuccess: () => void qc.invalidateQueries({ queryKey: qk.nodes }),
@@ -211,9 +213,12 @@ function NodesPage() {
                     <IsolationBadge n={n} />
                   </div>
                   <NodeAddresses n={n} />
-                  <p className="font-desc text-xs text-description">
-                    {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} · v{n.version}
-                  </p>
+                  <div>
+                    <p className="font-desc text-xs text-description">
+                      {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} · v{n.version}
+                    </p>
+                    <NodeMemoryBar node={n} onOpen={() => setMemoryOf(n)} />
+                  </div>
                   <p className="font-desc text-xs text-description">{n.last_seen && !n.last_seen.startsWith('0001-') ? t.nodes.lastSeen(relTime(lang, n.last_seen)) : t.nodes.neverSeen}</p>
                 </div>
               </div>
@@ -261,6 +266,7 @@ function NodesPage() {
           <div className="whitespace-nowrap font-desc text-xs text-subtitle tabular-nums">
             {c.row.original.cpu_milli > 0 ? resourceCPU(c.row.original.cpu_milli) : t.resources.unknown} · {c.row.original.memory_mb > 0 ? resourceMemory(c.row.original.memory_mb) : t.resources.unknown}
             <div className="mt-0.5 font-mono text-description">v{c.row.original.version}</div>
+            <NodeMemoryBar node={c.row.original} onOpen={() => setMemoryOf(c.row.original)} />
           </div>
         ),
       }),
@@ -361,6 +367,7 @@ function NodesPage() {
       )}
       <AddNodeDialog open={adding} onOpenChange={setAdding} />
       <PublicAddressDialog node={editing} onClose={() => setEditing(null)} />
+      <NodeMemoryDialog node={memoryOf} onClose={() => setMemoryOf(null)} />
       <ConfirmDialog
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}

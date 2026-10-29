@@ -1,0 +1,47 @@
+import type { BerthNode, NodeMemory } from '@/lib/types'
+
+// Deterministic per-node memory: a slow wave on workloads, build bursts, a steady platform.
+const PROFILES: Record<string, { workloads: number; builds: number; panel: number; old?: boolean }> = {
+  node_tokyo1: { workloads: 6200, builds: 900, panel: 210 },
+  node_tokyo2: { workloads: 3100, builds: 0, panel: 0 },
+  node_home: { workloads: 9800, builds: 1400, panel: 0, old: true }, // agent 0.4.1: no breakdown
+}
+
+export function nodeMemoryAt(n: BerthNode, at: number, j: number): NodeMemory | null {
+  const p = PROFILES[n.id]
+  if (!p || n.status !== 'online') return null
+  const wave = Math.sin(j / 9 + n.id.length) * 0.5 + 0.5
+  const workloads = Math.round(p.workloads * (0.86 + 0.12 * wave))
+  const buildkit = p.builds ? Math.round(p.builds * (j % 40 > 30 ? 1.6 : 0.35)) : 0
+  const ingress = n.ingress ? 46 + (j % 5) : 0
+  const m: NodeMemory = {
+    at: new Date(at).toISOString(),
+    detailed: !p.old,
+    total_mb: p.old ? 0 : n.memory_mb,
+    used_mb: 0,
+    workloads_mb: p.old ? 0 : workloads,
+    buildkit_mb: p.old ? 0 : buildkit,
+    ingress_mb: p.old ? 0 : ingress,
+    proxies_mb: p.old ? 0 : 18,
+    registry_mb: p.old ? 0 : p.panel ? 34 : 0,
+    agent_mb: p.old ? 0 : 58,
+    panel_mb: p.panel ? p.panel + (j % 7) * 3 : 0,
+    other_mb: 0,
+  }
+  const system = Math.round(n.memory_mb * 0.07)
+  m.used_mb = workloads + buildkit + ingress + 18 + (p.panel ? 34 : 0) + 58 + m.panel_mb + system
+  m.other_mb = p.old ? m.used_mb - m.panel_mb : system
+  return m
+}
+
+export function nodeMemorySeries(n: BerthNode, since: number): NodeMemory[] {
+  const now = Math.floor(Date.now() / 60e3) * 60e3
+  const span = now - since
+  const step = Math.max(60e3, Math.round(span / 120 / 60e3) * 60e3)
+  const out: NodeMemory[] = []
+  for (let at = now - Math.floor(span / step) * step, j = 0; at <= now; at += step, j++) {
+    const m = nodeMemoryAt(n, at, Math.round(at / step))
+    if (m) out.push(m)
+  }
+  return out
+}

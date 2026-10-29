@@ -97,7 +97,15 @@ type SystemStore interface {
 
 	// Per-container metrics, 1-minute points, pruned after 7 days.
 	PutMetrics(ctx context.Context, points []MetricPoint) error
+	// PruneMetrics also prunes node metrics.
 	PruneMetrics(ctx context.Context, before time.Time) error
+	// Per-node memory by owner, 1-minute points, pruned with PruneMetrics. A point for the same
+	// node and minute replaces the stored one. DeleteNode drops the node's points.
+	PutNodeMetrics(ctx context.Context, points []NodeMetricPoint) error
+	// NodeMetrics returns the node's points at or after since, oldest first.
+	NodeMetrics(ctx context.Context, nodeID string, since time.Time) ([]NodeMetricPoint, error)
+	// LatestNodeMetrics returns each node's newest point at or after since, by node id.
+	LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]NodeMetricPoint, error)
 
 	// GitHub App installations by GitHub's installation id (webhooks arrive without an org).
 	InstallationByGitHubID(ctx context.Context, installationID int64) (*core.GitHubInstallation, error)
@@ -222,6 +230,31 @@ type MetricPoint struct {
 	MemoryMB   int       `json:"memory_mb"`
 	NetRxBytes int64     `json:"net_rx_bytes"`
 	NetTxBytes int64     `json:"net_tx_bytes"`
+}
+
+// NodeMetricPoint is where a node's memory went during one minute (averages, MB). Detailed is
+// false when the agent sent no breakdown (an older agent): only the totals and PanelMB are known.
+type NodeMetricPoint struct {
+	NodeID        string    `json:"node_id"`
+	At            time.Time `json:"at"`
+	Detailed      bool      `json:"detailed"`
+	TotalMB       int       `json:"total_mb"`
+	UsedMB        int       `json:"used_mb"`
+	WorkloadsMB   int       `json:"workloads_mb"`
+	BuildkitMB    int       `json:"buildkit_mb"`
+	IngressMB     int       `json:"ingress_mb"`
+	ProxiesMB     int       `json:"proxies_mb"`
+	RegistryMB    int       `json:"registry_mb"`
+	AgentMB       int       `json:"agent_mb"`
+	PanelMB       int       `json:"panel_mb"`
+	SystemOtherMB int       `json:"system_other_mb"` // other berth.system containers
+}
+
+// OtherMB is used memory not attributed to any owner above: the OS and processes Berth does
+// not run. Samples are taken at slightly different moments, so it is clamped at 0.
+func (p NodeMetricPoint) OtherMB() int {
+	return max(0, p.UsedMB-p.WorkloadsMB-p.BuildkitMB-p.IngressMB-p.ProxiesMB-p.RegistryMB-
+		p.AgentMB-p.PanelMB-p.SystemOtherMB)
 }
 
 // OrgUpdate names the org fields to change; nil fields keep their stored value.

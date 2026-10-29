@@ -440,6 +440,9 @@ func (s *systemStore) DeleteNode(ctx context.Context, id string) error {
 		if _, err := d.q.ExecContext(ctx, `UPDATE database_external_access SET node_id = '' WHERE node_id = ?`, id); err != nil {
 			return err
 		}
+		if _, err := d.q.ExecContext(ctx, `DELETE FROM node_metrics WHERE node_id = ?`, id); err != nil {
+			return err
+		}
 		_, err = d.q.ExecContext(ctx, `DELETE FROM removals WHERE node_id = ?`, id)
 		return err
 	})
@@ -471,8 +474,67 @@ func (s *systemStore) PutMetrics(ctx context.Context, points []store.MetricPoint
 }
 
 func (s *systemStore) PruneMetrics(ctx context.Context, before time.Time) error {
-	_, err := s.d.q.ExecContext(ctx, `DELETE FROM metrics WHERE at < ?`, ts(before))
+	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM metrics WHERE at < ?`, ts(before)); err != nil {
+		return err
+	}
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM node_metrics WHERE at < ?`, ts(before))
 	return err
+}
+
+const nodeMetricCols = `node_id, at, detailed, mem_total_mb, mem_used_mb, workloads_mb, buildkit_mb, ingress_mb,
+	proxies_mb, registry_mb, agent_mb, panel_mb, system_other_mb`
+
+func (s *systemStore) PutNodeMetrics(ctx context.Context, points []store.NodeMetricPoint) error {
+	if len(points) == 0 {
+		return nil
+	}
+	return s.d.atomic(ctx, func(t *DB) error {
+		for _, p := range points {
+			if _, err := t.q.ExecContext(ctx, `INSERT OR REPLACE INTO node_metrics(`+nodeMetricCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				p.NodeID, ts(p.At), p.Detailed, p.TotalMB, p.UsedMB, p.WorkloadsMB, p.BuildkitMB, p.IngressMB,
+				p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB); err != nil {
+				return mapErr(err, "node metrics")
+			}
+		}
+		return nil
+	})
+}
+
+func (s *systemStore) NodeMetrics(ctx context.Context, nodeID string, since time.Time) ([]store.NodeMetricPoint, error) {
+	return s.queryNodeMetrics(ctx, `SELECT `+nodeMetricCols+` FROM node_metrics WHERE node_id = ? AND at >= ? ORDER BY at`, nodeID, ts(since))
+}
+
+func (s *systemStore) LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]store.NodeMetricPoint, error) {
+	pts, err := s.queryNodeMetrics(ctx, `SELECT `+nodeMetricCols+` FROM node_metrics m WHERE at = (
+		SELECT MAX(at) FROM node_metrics WHERE node_id = m.node_id AND at >= ?)`, ts(since))
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]store.NodeMetricPoint, len(pts))
+	for _, p := range pts {
+		out[p.NodeID] = p
+	}
+	return out, nil
+}
+
+func (s *systemStore) queryNodeMetrics(ctx context.Context, query string, args ...any) ([]store.NodeMetricPoint, error) {
+	rows, err := s.d.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.NodeMetricPoint
+	for rows.Next() {
+		var p store.NodeMetricPoint
+		var at int64
+		if err := rows.Scan(&p.NodeID, &at, &p.Detailed, &p.TotalMB, &p.UsedMB, &p.WorkloadsMB, &p.BuildkitMB, &p.IngressMB,
+			&p.ProxiesMB, &p.RegistryMB, &p.AgentMB, &p.PanelMB, &p.SystemOtherMB); err != nil {
+			return nil, err
+		}
+		p.At = fromTS(at)
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 func (s *systemStore) InstallationByGitHubID(ctx context.Context, installationID int64) (*core.GitHubInstallation, error) {

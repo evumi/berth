@@ -3,6 +3,7 @@ package agent
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agentpb"
 )
 
 // nodeMetrics samples host CPU, memory and disk from procfs. CPU is the delta since the previous
@@ -109,4 +113,46 @@ func (m *nodeMetrics) readMem() (total, avail uint64, ok bool) {
 		}
 	}
 	return total, avail, gotT && gotA && avail <= total
+}
+
+// selfRSS returns this process's resident set (VmRSS) in KiB.
+func (m *nodeMetrics) selfRSS() (uint64, bool) {
+	b, err := os.ReadFile(filepath.Join(m.procRoot, "self", "status"))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		v, found := strings.CutPrefix(line, "VmRSS:")
+		if !found {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+// SystemMemoryReader reports the memory of Berth's own containers (*docker.Runtime). Optional:
+// without it the heartbeat carries no memory breakdown.
+type SystemMemoryReader interface {
+	SystemMemory(ctx context.Context) (docker.SystemMemory, error)
+}
+
+// memoryBreakdown splits the sampled used memory by owner. The panel derives the rest (OS and
+// processes Berth does not run) from memory_used_mb.
+func memoryBreakdown(n nodeSample, agentKiB uint64, stats []*agentpb.ContainerStats, sys docker.SystemMemory) *agentpb.MemoryBreakdown {
+	var workloads int32
+	for _, c := range stats {
+		workloads += c.GetMemoryMb()
+	}
+	return &agentpb.MemoryBreakdown{
+		TotalMb:       n.memTotalMB,
+		AgentMb:       int32(agentKiB >> 10),
+		WorkloadsMb:   workloads,
+		BuildkitMb:    int32(sys.Buildkit >> 20),
+		IngressMb:     int32(sys.Ingress >> 20),
+		ProxiesMb:     int32(sys.Proxies >> 20),
+		RegistryMb:    int32(sys.Registry >> 20),
+		SystemOtherMb: int32(sys.Other >> 20),
+	}
 }
