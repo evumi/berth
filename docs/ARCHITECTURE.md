@@ -93,19 +93,31 @@ Variables belong to (project, environment) and optionally a single service.
   (P2), or one service of a compose file (P2). Its config is per project; per-environment
   differences are variables and domains only.
 - Docker network per (project, environment): `berth-<envid>`. Services of the same environment
-  reach each other by `<service-id>.<environment-id>.berth.internal` (ID underscores become
-  hyphens), across nodes through the environment's east-west proxy (§11). Service slugs remain
-  compatibility aliases. The stable hostname survives renames, restarts and deployments;
+  reach each other by `<service-id>.pro.env-<dns-code>.berth.internal` in production and
+  `<service-id>.env-<dns-code>.berth.internal` in previews (service ID underscores become
+  hyphens), across nodes through the environment's east-west proxy (§11). Environment DNS
+  codes are immutable, globally unique six-character random base32 strings. Migration 0044
+  backfills existing environments transactionally; allocation retries collisions under a unique
+  index. Environment IDs, networks, volumes, credentials and resource scopes do not change.
+  Service slugs and the old `<service-id>.<environment-id>.berth.internal` remain aliases.
+  Docker DNS resolves the registered aliases directly; it does not query the panel database.
+  The stable hostname survives renames, restarts and deployments;
   deleting and recreating the service creates a new identity. It grants no access across
   projects or environments. Nothing else is attached to the network.
 - `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID`, and `BERTH_SERVICE_HOST` are runtime identity
-  variables set by the orchestrator. One proxied service exposes both DNS names on the same
+  variables set by the orchestrator. One proxied service exposes its slug, short DNS name and legacy DNS name on the same
   proxy and port, rather than consuming two proxy slots. Local DNS keeps the existing Docker
   endpoint behavior; adding a name does not implement health-gated or weighted local routing.
-  Upgrade all agents before the panel starts generating stable database connection URLs.
+  Upgrade all agents before the panel starts generating short database connection URLs.
+  EnvProxy carries the immutable DNS code and environment kind separately from its network ID;
+  agents validate them and derive both hostnames. The panel loads the environment through its
+  org-scoped store and checks that the service and environment belong to the same project.
   Existing containers acquire the added local DNS alias on their next deployment. Do not
   switch a running application's saved connection URL until its database has that alias;
-  existing saved URL variables are not bulk-rewritten by this change.
+  existing saved URL variables are not bulk-rewritten by this change. Upgrade DNS aliases on
+  database endpoints before switching clients; a panel upgrade alone does not mutate running
+  containers' Docker endpoint aliases. Application networks stay isolated by deployment
+  environment and project. The separate, authorized shared-preview D2/KV gateways are unchanged.
 - Docker volume per (org, service, environment, volume label):
   `berth-<orgid>-<serviceid>-<envid>-<name>`, built from server-side ids only, so no two
   services, environments or orgs ever share a volume.

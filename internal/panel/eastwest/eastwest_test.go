@@ -197,6 +197,9 @@ func TestManagerSyncVersions(t *testing.T) {
 	ctx := context.Background()
 	st := memstore.New()
 	o := st.Org("org1")
+	if err := o.CreateEnvironment(ctx, &core.Environment{ID: "env_prod", ProjectID: "prj1", Kind: core.EnvProduction, DNSCode: "abc234"}); err != nil {
+		t.Fatal(err)
+	}
 	for _, s := range []core.Service{svc("svc_app", "org1", "prj1", "app", 3000), svc("svc_db", "org1", "prj1", "db", 5432)} {
 		s := s
 		if err := o.CreateService(ctx, &s); err != nil {
@@ -285,6 +288,9 @@ func TestAgentsHook(t *testing.T) {
 	ctx := context.Background()
 	st := memstore.New()
 	o := st.Org("org1")
+	if err := o.CreateEnvironment(ctx, &core.Environment{ID: "env_prod", ProjectID: "prj1", Kind: core.EnvProduction, DNSCode: "abc234"}); err != nil {
+		t.Fatal(err)
+	}
 	s1, s2 := svc("svc_app", "org1", "prj1", "app", 3000), svc("svc_db", "org1", "prj1", "db", 5432)
 	_ = o.CreateService(ctx, &s1)
 	_ = o.CreateService(ctx, &s2)

@@ -147,6 +147,10 @@ organizations with legacy slug spellings remain supported without renaming resou
 | POST | `/orgs/{org}/environments/{env}/approve` | member: approve a fork PR preview (P1) |
 | POST | `/orgs/{org}/environments/{env}/wake` | P1 |
 
+Environment responses include immutable `dns_code` (six lowercase base32 characters).
+It is server-assigned, distinct from `id`, and cannot be set or changed by clients. Existing
+environments receive a code during migration; API identifiers remain unchanged.
+
 ## Services
 
 | Method | Path | Body / notes |
@@ -193,13 +197,16 @@ Service list `environments[]` entries:
 - `url`: `https://` + the first custom domain, else the generated hostname; absent when the
   service has no domain in that environment.
 - `instances`: healthy instances of the live deployment (0 when nothing is live).
-- `internal_hostname`: stable service/environment DNS name, using IDs with underscores
-  replaced by hyphens: `svc-<id>.env-<id>.berth.internal`. Available only within the same
+- `internal_hostname`: stable service/environment DNS name. Production uses
+  `<service-id>.pro.env-<dns_code>.berth.internal`; preview uses
+  `<service-id>.env-<dns_code>.berth.internal` (service ID underscores become hyphens).
+  The old `<service-id>.<environment-id>.berth.internal` remains a DNS alias.
+  Available only within the same
   project and deployment environment. It is an identity, not a readiness assertion.
   Restarts, new deployments and service renames retain it; service deletion/recreation does not.
   Database connection views and newly generated link URLs use this name. Older saved URL
   variables retain their values. Existing database containers must acquire the alias through
-  a deployment before clients switch to it; all agents must support stable proxy hostnames.
+  a deployment before clients switch to it; all agents must support short environment DNS namespaces.
   Containers receive `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID` and `BERTH_SERVICE_HOST`
   in addition to the existing service/environment display names.
 

@@ -275,14 +275,14 @@ func (s *orgStore) MarkProjectDeleting(ctx context.Context, id string) error {
 
 // ---- environments ----
 
-const envCols = `id, org_id, project_id, kind, name, status, pr_number, branch, head_sha, from_fork, last_active, created_at, pr_repo_id, capability_scope`
+const envCols = `id, org_id, project_id, kind, name, status, pr_number, branch, head_sha, from_fork, last_active, created_at, pr_repo_id, capability_scope, dns_code`
 
 func scanEnv(s scanner) (*core.Environment, error) {
 	var e core.Environment
 	var kind, status string
 	var fork int
 	var la, created int64
-	if err := s.Scan(&e.ID, &e.OrgID, &e.ProjectID, &kind, &e.Name, &status, &e.PRNumber, &e.Branch, &e.HeadSHA, &fork, &la, &created, &e.PRRepoID, &e.CapabilityScope); err != nil {
+	if err := s.Scan(&e.ID, &e.OrgID, &e.ProjectID, &kind, &e.Name, &status, &e.PRNumber, &e.Branch, &e.HeadSHA, &fork, &la, &created, &e.PRRepoID, &e.CapabilityScope, &e.DNSCode); err != nil {
 		return nil, err
 	}
 	e.Kind, e.Status, e.FromFork, e.LastActive, e.CreatedAt = core.EnvKind(kind), core.EnvStatus(status), fork == 1, fromTS(la), fromTS(created)
@@ -306,9 +306,23 @@ func (s *orgStore) CreateEnvironment(ctx context.Context, e *core.Environment) e
 		} else if p.Deleting {
 			return fmt.Errorf("project %s is being deleted: %w", e.ProjectID, core.ErrNotFound)
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO environments(`+envCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			e.ID, s.org, e.ProjectID, e.Kind, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), ts(e.CreatedAt), e.PRRepoID, b2i(e.CapabilityScope))
-		return mapErr(err, "environment")
+		// Codes are always server-generated, including when callers clone an environment.
+		for attempt := 0; attempt < 32; attempt++ {
+			e.DNSCode = ids.Random(6)
+			res, err := t.d.q.ExecContext(ctx, `INSERT INTO environments(`+envCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_code) WHERE dns_code <> '' DO NOTHING`,
+				e.ID, s.org, e.ProjectID, e.Kind, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), ts(e.CreatedAt), e.PRRepoID, b2i(e.CapabilityScope), e.DNSCode)
+			if err != nil {
+				return mapErr(err, "environment")
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 1 {
+				return nil
+			}
+		}
+		return fmt.Errorf("allocate environment DNS code: %w", core.ErrConflict)
 	})
 }
 

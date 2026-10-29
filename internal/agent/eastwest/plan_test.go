@@ -147,3 +147,34 @@ func TestProxyBackends(t *testing.T) {
 		t.Fatalf("backends = %v", got)
 	}
 }
+
+func TestShortDNSNamespaceValidation(t *testing.T) {
+	s := svc("db", 5432, "100.64.0.2:32000")
+	s.ServiceId = "svc_evumi_abc234"
+	e := env("env_longidentifier", s)
+	req := &agentpb.ApplyEnvProxies{Envs: []*agentpb.EnvProxy{e}}
+	for _, kind := range []string{"production", "preview"} {
+		e.DnsCode, e.EnvironmentKind = "def567", kind
+		plan, err := Plan(req)
+		if err != nil || len(plan) != 1 || len(plan[0].Aliases()) != 3 {
+			t.Fatalf("aliases: %v %v", plan, err)
+		}
+		prefix := ""
+		if kind == "production" {
+			prefix = "pro."
+		}
+		if plan[0].Services[0].Hostname != "svc-evumi-abc234."+prefix+"env-def567.berth.internal" {
+			t.Fatal("wrong namespace")
+		}
+	}
+	for _, code := range []string{"abcdefg", "../../", "abc12d", "a.b.c.", "ABCDEF"} {
+		e.DnsCode = code
+		if _, err := Plan(req); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("accepted DNS code %q", code)
+		}
+	}
+	e.DnsCode, e.EnvironmentKind = "abc234", "unknown"
+	if _, err := Plan(req); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted unknown environment kind")
+	}
+}

@@ -156,6 +156,7 @@ type Environment struct {
 	// CapabilityScope marks the durable preview resource host, never a PR deployment.
 	CapabilityScope bool      `json:"capability_scope,omitempty"`
 	ID              string    `json:"id"`
+	DNSCode         string    `json:"dns_code,omitempty"` // immutable DNS identity, separate from storage IDs
 	OrgID           string    `json:"org_id"`
 	ProjectID       string    `json:"project_id"`
 	Kind            EnvKind   `json:"kind"`

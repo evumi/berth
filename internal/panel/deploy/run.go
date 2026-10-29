@@ -1049,7 +1049,7 @@ func (r *run) env_() map[string]string {
 	env["BERTH_ENVIRONMENT"] = r.env.Name
 	env["BERTH_SERVICE_ID"] = r.svc.ID
 	env["BERTH_ENVIRONMENT_ID"] = r.env.ID
-	env["BERTH_SERVICE_HOST"] = core.ServiceHostname(r.svc.ID, r.env.ID)
+	env["BERTH_SERVICE_HOST"] = r.env.ServiceHostname(r.svc.ID)
 	if r.svc.Port > 0 {
 		env["PORT"] = strconv.Itoa(r.svc.Port)
 	}
@@ -1095,11 +1095,11 @@ func publicURL(ds []core.Domain) string {
 // instanceSpec is what an instance's container runs: the service itself (appSpec), or a member
 // or proxy of a clustered database (cluster.go).
 // The stable client name follows the service endpoint, never an individual database replica.
-func serviceNetworkAliases(aliases []string, svc *core.Service, envID string) []string {
+func serviceNetworkAliases(aliases []string, svc *core.Service, env *core.Environment) []string {
 	out := append([]string(nil), aliases...)
 	for _, alias := range aliases {
 		if alias == svc.Slug {
-			return append(out, core.ServiceHostname(svc.ID, envID))
+			return append(out, env.ServiceHostnames(svc.ID)...)
 		}
 	}
 	return out
@@ -1169,7 +1169,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 	defer cancel()
 	res, err := r.o.call(cctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Run{Run: &agentpb.RunContainer{
 		InstanceId: inst.ID, Image: spec.image, Name: "berth-" + strings.ToLower(r.svc.Slug) + "-" + inst.ID,
-		Network: networkName(r.env.ID), NetworkAliases: serviceNetworkAliases(spec.aliases, r.svc, r.env.ID), Env: env,
+		Network: networkName(r.env.ID), NetworkAliases: serviceNetworkAliases(spec.aliases, r.svc, r.env), Env: env,
 		Labels: map[string]string{
 			"berth.org": r.dep.OrgID, "berth.project": r.svc.ProjectID, "berth.env": r.env.ID,
 			"berth.service": r.svc.ID, "berth.deployment": r.dep.ID, "berth.instance": inst.ID,

@@ -19,7 +19,8 @@ type Input struct {
 	// but any live instance makes its environment present on its node.
 	Instances []core.Instance
 	// Services by id, each loaded through the org-scoped store of the instance's org.
-	Services map[string]core.Service
+	Services     map[string]core.Service
+	Environments map[string]core.Environment
 	// Nodes are the nodes to compute for (the connected ones).
 	Nodes []string
 }
@@ -77,6 +78,12 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		sv, ok := in.Services[i.ServiceID]
 		if !ok || sv.OrgID != i.OrgID || i.EnvironmentID == "" || i.NodeID == "" {
 			continue
+		}
+		if in.Environments != nil {
+			env, found := in.Environments[i.EnvironmentID]
+			if !found || env.OrgID != i.OrgID || env.ProjectID != sv.ProjectID {
+				continue
+			}
 		}
 		k := envKey{i.OrgID, i.EnvironmentID}
 		e := envs[k]
@@ -176,10 +183,12 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 			}
 			env := strings.ToLower(k.env)
 			out[node] = append(out[node], &agentpb.EnvProxy{
-				EnvId:    env,
-				Network:  "berth-" + env,
-				Labels:   map[string]string{"berth.org": k.org, "berth.project": e.project, "berth.env": env},
-				Services: ps,
+				EnvId:           env,
+				Network:         "berth-" + env,
+				Labels:          map[string]string{"berth.org": k.org, "berth.project": e.project, "berth.env": env},
+				Services:        ps,
+				DnsCode:         in.Environments[k.env].DNSCode,
+				EnvironmentKind: string(in.Environments[k.env].Kind),
 			})
 		}
 	}

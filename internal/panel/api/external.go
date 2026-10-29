@@ -282,8 +282,8 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 	}
 	c := databases.ConnectionOf(kind)
 	v := &connectionView{EnvironmentID: env.ID, Internal: internalConn{
-		Host: core.ServiceHostname(svc.ID, env.ID), Port: port, User: c.User, Database: c.Database, PasswordVariable: c.PasswordVariable,
-		URLTemplate: databases.URLTemplate(kind, core.ServiceHostname(svc.ID, env.ID), port), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind),
+		Host: env.ServiceHostname(svc.ID), Port: port, User: c.User, Database: c.Database, PasswordVariable: c.PasswordVariable,
+		URLTemplate: databases.URLTemplate(kind, env.ServiceHostname(svc.ID), port), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind),
 	}}
 	a, err := s.externalAccessOf(ctx, os, svc.ID)
 	if err != nil {

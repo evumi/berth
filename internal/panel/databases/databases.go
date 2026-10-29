@@ -439,7 +439,7 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 				return err
 			}
 			for _, e := range envs {
-				if err := m.setVars(ctx, os, &e, id, LinkVariables(svc.Source.DatabaseKind, core.ServiceHostname(svc.ID, e.ID), creds[e.ID]), opt.UpdatedBy); err != nil {
+				if err := m.setVars(ctx, os, &e, id, LinkVariables(svc.Source.DatabaseKind, e.ServiceHostname(svc.ID), creds[e.ID]), opt.UpdatedBy); err != nil {
 					return err
 				}
 			}
@@ -563,7 +563,7 @@ func (m *Manager) LinkIn(ctx context.Context, st store.Store, orgID, databaseID,
 		if err != nil {
 			return err
 		}
-		if err := m.setVars(ctx, os, &e, t.ID, LinkVariables(db.Source.DatabaseKind, core.ServiceHostname(db.ID, e.ID), c), by); err != nil {
+		if err := m.setVars(ctx, os, &e, t.ID, LinkVariables(db.Source.DatabaseKind, e.ServiceHostname(db.ID), c), by); err != nil {
 			return err
 		}
 	}
@@ -738,7 +738,7 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		if err != nil {
 			return err
 		}
-		host := core.ServiceHostname(db.ID, env.ID)
+		host := env.ServiceHostname(db.ID)
 		if db.Platform == core.PlatformD2 && env.Kind == core.EnvPreview {
 			host = "berth-d2-gateway.invalid"
 		}

@@ -275,6 +275,12 @@ func hostAddrsOf(ex dindExec) func() ([]netip.Addr, error) {
 }
 
 func TestEastWestTwoNodes(t *testing.T) {
+	for _, kind := range []core.EnvKind{core.EnvProduction, core.EnvPreview} {
+		t.Run(string(kind), func(t *testing.T) { testEastWestTwoNodes(t, kind) })
+	}
+}
+
+func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	host, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
@@ -319,6 +325,9 @@ func TestEastWestTwoNodes(t *testing.T) {
 	rtB := runtimeFor(ctx, t, nodeB, nodeB.ip.String(), busyboxID)
 	envX, envY := "envx"+runID, "envy"+runID
 	netX, netY := "berth-"+envX, "berth-"+envY
+	dnsEnv := core.Environment{ID: envX, Kind: kind, DNSCode: "abc234"}
+	envOtherProject := "envproject" + runID
+	netOtherProject := "berth-" + envOtherProject
 	envPreview := "envpreview" + runID
 	netPreview := "berth-" + envPreview
 	if err := rtB.EnsureNetwork(ctx, &agentpb.EnsureNetwork{Name: netX, Labels: map[string]string{"berth.org": "org_x", "berth.env": envX}}); err != nil {
@@ -326,7 +335,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 	}
 	db, err := rtB.RunContainer(ctx, &agentpb.RunContainer{
 		InstanceId: "ins_db" + runID, Image: busyboxImage, Name: "berth-db-ins_db" + runID,
-		Network: netX, NetworkAliases: []string{"db", core.ServiceHostname("svc_db", envX)}, ContainerPort: 8080,
+		Network: netX, NetworkAliases: append([]string{"db"}, dnsEnv.ServiceHostnames("svc_db")...), ContainerPort: 8080,
 		Command: []string{"httpd", "-f", "-p", "8080", "-h", "/etc"},
 		Labels:  map[string]string{"berth.org": "org_x", "berth.env": envX},
 	})
@@ -352,7 +361,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 
 	// Node A: networks of env X (org X) and env Y (org Y), created by the agent's runtime.
 	rtA := runtimeFor(ctx, t, nodeA, nodeA.ip.String())
-	for _, n := range []struct{ name, org, env string }{{netX, "org_x", envX}, {netY, "org_y", envY}, {netPreview, "org_x", envPreview}} {
+	for _, n := range []struct{ name, org, env string }{{netX, "org_x", envX}, {netY, "org_y", envY}, {netPreview, "org_x", envPreview}, {netOtherProject, "org_x", envOtherProject}} {
 		if err := rtA.EnsureNetwork(ctx, &agentpb.EnsureNetwork{Name: n.name, Labels: map[string]string{"berth.org": n.org, "berth.env": n.env}}); err != nil {
 			t.Fatal(err)
 		}
@@ -394,7 +403,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 	// request that works shows the connect retry on the next backend.
 	dead := netip.AddrPortFrom(nodeB.ip, 1)
 	res, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000001-a", Envs: []*agentpb.EnvProxy{{
-		EnvId: envX, Network: netX, Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
+		EnvId: envX, Network: netX, DnsCode: dnsEnv.DNSCode, EnvironmentKind: string(kind), Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
 		Services: []*agentpb.ProxiedService{{Alias: "db", ServiceId: "svc_db", Port: 8080, Backends: []string{dead.String(), backend.String()}}},
 	}}})
 	if err != nil || !res.GetIsolation() {
@@ -407,10 +416,19 @@ func TestEastWestTwoNodes(t *testing.T) {
 		t.Fatalf("proxies = %+v", proxy)
 	}
 	proxyIP := proxy[0].IPs[netX]
-	stableHost := core.ServiceHostname("svc_db", envX)
+	stableHost := dnsEnv.ServiceHostname("svc_db")
 	for _, n := range []*node{nodeA, nodeB} {
-		if ok, out := fetch(ctx, t, n.cli, netX, "http://"+stableHost+":8080/hostname"); !ok || out != dbHostname {
-			t.Fatalf("stable host from %s: ok=%v out=%q", n.name, ok, out)
+		for _, hostname := range dnsEnv.ServiceHostnames("svc_db") {
+			if ok, out := fetch(ctx, t, n.cli, netX, "http://"+hostname+":8080/hostname"); !ok || out != dbHostname {
+				t.Fatalf("host %s from %s: ok=%v out=%q", hostname, n.name, ok, out)
+			}
+		}
+	}
+	// A known short address must grant neither DNS visibility nor direct-IP access
+	// to another project in the same organization.
+	for _, target := range []string{stableHost + ":8080", proxyIP.String() + ":8080", backend.String()} {
+		if ok, _ := fetch(ctx, t, nodeA.cli, netOtherProject, "http://"+target+"/hostname"); ok {
+			t.Fatal("another project reached the service")
 		}
 	}
 
@@ -460,7 +478,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 	// the same port needs a second proxy container (one address per container and network).
 	cache, err := rtB.RunContainer(ctx, &agentpb.RunContainer{
 		InstanceId: "ins_cache" + runID, Image: busyboxImage, Name: "berth-cache-ins_cache" + runID,
-		Network: netX, NetworkAliases: []string{"cache", core.ServiceHostname("svc_cache", envX)}, ContainerPort: 8080,
+		Network: netX, NetworkAliases: append([]string{"cache"}, dnsEnv.ServiceHostnames("svc_cache")...), ContainerPort: 8080,
 		Command: []string{"httpd", "-f", "-p", "8080", "-h", "/etc"},
 		Labels:  map[string]string{"berth.org": "org_x", "berth.env": envX},
 	})
@@ -477,7 +495,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 	}
 	before := proxy[0].ID
 	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000002-a", Envs: []*agentpb.EnvProxy{{
-		EnvId: envX, Network: netX, Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
+		EnvId: envX, Network: netX, DnsCode: dnsEnv.DNSCode, EnvironmentKind: string(kind), Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
 		Services: []*agentpb.ProxiedService{
 			{Alias: "db", ServiceId: "svc_db", Port: 8080, Backends: []string{backend.String()}},
 			{Alias: "cache", ServiceId: "svc_cache", Port: 8080, Backends: []string{cache.GetBackendAddr()}},
@@ -493,9 +511,9 @@ func TestEastWestTwoNodes(t *testing.T) {
 	if len(ps) != 2 || names[ProxyName(envX, 1)] == "" {
 		t.Fatalf("proxies = %+v", ps)
 	}
-	for _, alias := range []string{"db", "cache", stableHost, core.ServiceHostname("svc_cache", envX)} {
+	for _, alias := range []string{"db", "cache", stableHost, dnsEnv.ServiceHostname("svc_cache"), core.ServiceHostname("svc_db", envX), core.ServiceHostname("svc_cache", envX)} {
 		want := dbHostname
-		if alias == "cache" || alias == core.ServiceHostname("svc_cache", envX) {
+		if alias == "cache" || alias == dnsEnv.ServiceHostname("svc_cache") || alias == core.ServiceHostname("svc_cache", envX) {
 			want = cacheHostname
 		}
 		if ok, out := fetch(ctx, t, nodeA.cli, netX, "http://"+alias+":8080/hostname"); !ok || out != want {
@@ -512,7 +530,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 	t.Logf("db proxy kept its container: %v (cache sorts first, so slot 0 changed aliases and was replaced)", names[ProxyName(envX, 0)] == before)
 	// A replacement backend and a renamed display slug keep the exact same service hostname.
 	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000003-a", Envs: []*agentpb.EnvProxy{{
-		EnvId: envX, Network: netX, Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
+		EnvId: envX, Network: netX, DnsCode: dnsEnv.DNSCode, EnvironmentKind: string(kind), Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
 		Services: []*agentpb.ProxiedService{{Alias: "renamed-db", ServiceId: "svc_db", Port: 8080, Backends: []string{cache.GetBackendAddr()}}},
 	}}}); err != nil {
 		t.Fatal(err)

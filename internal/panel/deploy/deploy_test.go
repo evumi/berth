@@ -828,3 +828,40 @@ func TestWaitsForAWorker(t *testing.T) {
 	e.o.OnHello(ctx, *n, &agentpb.Hello{NodeId: "node1"})
 	e.wait(d.ID, core.DeployLive)
 }
+
+func TestShortHostRegisteredOnContainerAndStableAcrossRedeploy(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ctx := context.Background()
+	os := e.st.Org(e.org)
+	env, err := os.Environment(ctx, e.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.DNSCode = "abc234"
+	if err := os.UpdateEnvironment(ctx, env); err != nil {
+		t.Fatal(err)
+	}
+	e.service("svc_web", nil)
+	for attempt := 0; attempt < 2; attempt++ {
+		d := e.queue("svc_web", nil)
+		e.wait(d.ID, core.DeployLive)
+	}
+	runs := e.agents.cmds("run")
+	if len(runs) != 2 {
+		t.Fatalf("run count: %d", len(runs))
+	}
+	for _, command := range runs {
+		run := command.msg.GetRun()
+		if run.Env["BERTH_SERVICE_HOST"] != "svc-web.pro.env-abc234.berth.internal" {
+			t.Fatal("runtime did not receive short hostname")
+		}
+		for _, host := range env.ServiceHostnames("svc_web") {
+			if !contains(run.NetworkAliases, host) {
+				t.Fatalf("DNS alias %q was not registered", host)
+			}
+		}
+		if run.Network != networkName(env.ID) {
+			t.Fatal("DNS code changed network identity")
+		}
+	}
+}

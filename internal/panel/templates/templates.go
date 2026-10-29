@@ -397,7 +397,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		host := ""
 		for _, environment := range environments {
 			if environment.Kind == core.EnvProduction {
-				host = core.ServiceHostname(db.ID, environment.ID)
+				host = environment.ServiceHostname(db.ID)
 				break
 			}
 		}

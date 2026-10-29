@@ -146,6 +146,11 @@ func (d *DB) migrate(ctx context.Context) error {
 			if _, err := t.q.ExecContext(ctx, string(body)); err != nil {
 				return err
 			}
+			if version == "0044_environment_dns" {
+				if err := t.backfillEnvironmentDNS(ctx); err != nil {
+					return err
+				}
+			}
 			_, err := t.q.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, version, time.Now().UnixNano())
 			return err
 		})

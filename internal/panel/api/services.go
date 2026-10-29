@@ -85,7 +85,7 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Service, e *core.Environment) (envStatus, error) {
-	st := envStatus{EnvironmentID: e.ID, InternalHostname: core.ServiceHostname(svc.ID, e.ID), Name: e.Name, Kind: e.Kind}
+	st := envStatus{EnvironmentID: e.ID, InternalHostname: e.ServiceHostname(svc.ID), Name: e.Name, Kind: e.Kind}
 	ds, err := os.Deployments(ctx, svc.ID, e.ID, 1)
 	if err != nil {
 		return st, err

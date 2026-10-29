@@ -68,7 +68,7 @@ func TestLibSQLDatabaseAPI(t *testing.T) {
 		t.Fatal("sealed key opened for another org")
 	}
 	app, _, _ := h.box.Resolve(ctx, os, w.prod, w.svc)
-	if app["LIBSQL_URL"] != "http://"+core.ServiceHostname(db.ID, w.prod)+":8080" || app["LIBSQL_AUTH_TOKEN"] != vals["LIBSQL_AUTH_TOKEN"] {
+	if app["LIBSQL_URL"] != "http://"+testServiceHostname(t, h, w.orgA, db.ID, w.prod)+":8080" || app["LIBSQL_AUTH_TOKEN"] != vals["LIBSQL_AUTH_TOKEN"] {
 		t.Fatalf("linked app got %q", app["LIBSQL_URL"])
 	}
 
@@ -76,8 +76,8 @@ func TestLibSQLDatabaseAPI(t *testing.T) {
 	var cv connectionView
 	r = c.must(200, "GET", o+"/services/"+db.ID+"/connection", nil, &cv)
 	in := cv.Internal
-	if in.Host != core.ServiceHostname(db.ID, w.prod) || in.Port != 8080 || in.User != "" || in.Database != "" || in.PasswordVariable != "LIBSQL_AUTH_TOKEN" ||
-		in.URLTemplate != "http://"+core.ServiceHostname(db.ID, w.prod)+":8080" || in.URLVariable != "LIBSQL_URL" || strings.Join(in.LinkVariables, ",") != "LIBSQL_URL,LIBSQL_AUTH_TOKEN" {
+	if in.Host != testServiceHostname(t, h, w.orgA, db.ID, w.prod) || in.Port != 8080 || in.User != "" || in.Database != "" || in.PasswordVariable != "LIBSQL_AUTH_TOKEN" ||
+		in.URLTemplate != "http://"+testServiceHostname(t, h, w.orgA, db.ID, w.prod)+":8080" || in.URLVariable != "LIBSQL_URL" || strings.Join(in.LinkVariables, ",") != "LIBSQL_URL,LIBSQL_AUTH_TOKEN" {
 		t.Fatalf("internal %+v", in)
 	}
 	if strings.Contains(string(r.body), jwtPrefix) {
@@ -137,7 +137,7 @@ func TestLibSQLReveal(t *testing.T) {
 	var v revealView
 	r := c.must(200, "POST", o+"/services/"+db.ID+"/connection/reveal", nil, &v)
 	if v.Password != vals["LIBSQL_AUTH_TOKEN"] || !strings.HasPrefix(v.Password, jwtPrefix) || v.User != "" || v.Database != "" ||
-		v.InternalURL != "http://"+core.ServiceHostname(db.ID, w.prod)+":8080" || v.ExternalURL != "http://198.51.100.20:25080" {
+		v.InternalURL != "http://"+testServiceHostname(t, h, w.orgA, db.ID, w.prod)+":8080" || v.ExternalURL != "http://198.51.100.20:25080" {
 		t.Fatalf("reveal %+v", v)
 	}
 	if strings.Contains(string(r.body), vals["SQLD_AUTH_JWT_KEY"]) {

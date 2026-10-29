@@ -147,8 +147,19 @@ func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, er
 		return nil, fmt.Errorf("load instances: %w", err)
 	}
 	services := map[string]core.Service{}
+	environments := map[string]core.Environment{}
 	missing := map[string]bool{}
 	for _, i := range insts {
+		if _, ok := environments[i.EnvironmentID]; !ok {
+			env, err := m.store.Org(i.OrgID).Environment(ctx, i.EnvironmentID)
+			if errors.Is(err, core.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("load environment %s: %w", i.EnvironmentID, err)
+			}
+			environments[env.ID] = *env
+		}
 		if _, ok := services[i.ServiceID]; ok || missing[i.ServiceID] {
 			continue
 		}
@@ -166,7 +177,7 @@ func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, er
 	}
 	nodes := m.nodes.ConnectedNodes()
 	sort.Strings(nodes)
-	return Compute(Input{Instances: insts, Services: services, Nodes: nodes}), nil
+	return Compute(Input{Instances: insts, Services: services, Environments: environments, Nodes: nodes}), nil
 }
 
 // Sync pushes every connected node's set where it changed. It returns an error naming the

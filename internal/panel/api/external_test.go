@@ -66,8 +66,8 @@ func TestExternalAccessAPI(t *testing.T) {
 	var cv connectionView
 	r := c.must(200, "GET", o+"/services/"+db.ID+"/connection", nil, &cv)
 	in := cv.Internal
-	if in.Host != core.ServiceHostname(db.ID, w.prod) || in.Port != 5432 || in.User != "app" || in.Database != "app" || in.PasswordVariable != "POSTGRES_PASSWORD" ||
-		in.URLTemplate != "postgres://app:<password>@"+core.ServiceHostname(db.ID, w.prod)+":5432/app?sslmode=disable" || in.URLVariable != "POSTGRES_URL" {
+	if in.Host != testServiceHostname(t, h, w.orgA, db.ID, w.prod) || in.Port != 5432 || in.User != "app" || in.Database != "app" || in.PasswordVariable != "POSTGRES_PASSWORD" ||
+		in.URLTemplate != "postgres://app:<password>@"+testServiceHostname(t, h, w.orgA, db.ID, w.prod)+":5432/app?sslmode=disable" || in.URLVariable != "POSTGRES_URL" {
 		t.Fatalf("internal %+v", in)
 	}
 	if cv.External.Enabled || !cv.External.Available || cv.External.AllowlistEnforced != nil || cv.EnvironmentID != w.prod {
@@ -77,7 +77,7 @@ func TestExternalAccessAPI(t *testing.T) {
 		t.Fatal("allow_cidrs must be an array")
 	}
 	c.must(200, "GET", o+"/services/"+db.ID+"/connection?environment="+w.preview, nil, &cv)
-	if cv.External.Available || cv.EnvironmentID != w.preview || cv.Internal.Host != core.ServiceHostname(db.ID, w.preview) || cv.Internal.Host == in.Host {
+	if cv.External.Available || cv.EnvironmentID != w.preview || cv.Internal.Host != testServiceHostname(t, h, w.orgA, db.ID, w.preview) || cv.Internal.Host == in.Host {
 		t.Fatalf("preview external %+v", cv.External)
 	}
 

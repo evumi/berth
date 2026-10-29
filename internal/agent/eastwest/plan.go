@@ -64,10 +64,11 @@ func invalid(format string, a ...any) error {
 
 // Service is one proxied service: clients dial Alias:Port.
 type Service struct {
-	Alias    string
-	Hostname string
-	Port     int
-	Backends []netip.AddrPort // sorted, deduplicated
+	Alias          string
+	Hostname       string
+	LegacyHostname string
+	Port           int
+	Backends       []netip.AddrPort // sorted, deduplicated
 }
 
 // Proxy is one proxy container. An environment needs more than one when two proxied services
@@ -89,6 +90,9 @@ func (p Proxy) Aliases() []string {
 		out = append(out, s.Alias)
 		if s.Hostname != "" {
 			out = append(out, s.Hostname)
+		}
+		if s.LegacyHostname != "" && s.LegacyHostname != s.Hostname {
+			out = append(out, s.LegacyHostname)
 		}
 	}
 	return out
@@ -146,6 +150,10 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 			return nil, invalid("environment %s listed twice", envID)
 		}
 		seenEnv[envID] = true
+		env := core.Environment{ID: envID, DNSCode: e.GetDnsCode(), Kind: core.EnvKind(e.GetEnvironmentKind())}
+		if env.DNSCode != "" && (!core.ValidEnvironmentDNSCode(env.DNSCode) || (env.Kind != core.EnvProduction && env.Kind != core.EnvPreview)) {
+			return nil, invalid("environment %s: invalid DNS namespace", envID)
+		}
 		// The proxy of env X may only join env X's network.
 		if e.GetNetwork() != "berth-"+envID {
 			return nil, invalid("environment %s: network must be berth-%s", envID, envID)
@@ -180,21 +188,24 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 				return nil, invalid("environment %s: alias %s listed twice", envID, alias)
 			}
 			seenAlias[alias] = true
-			hostname := ""
+			hostname, legacyHostname := "", ""
 			if id := s.GetServiceId(); id != "" {
 				if !envIDRE.MatchString(id) {
 					return nil, invalid("environment %s: service id %q", envID, id)
 				}
-				hostname = core.ServiceHostname(id, envID)
-				for _, label := range strings.Split(hostname, ".") {
-					if !aliasRE.MatchString(label) {
-						return nil, invalid("environment %s: service hostname %q", envID, hostname)
+				hostname = env.ServiceHostname(id)
+				legacyHostname = core.ServiceHostname(id, envID)
+				for _, name := range env.ServiceHostnames(id) {
+					for _, label := range strings.Split(name, ".") {
+						if !aliasRE.MatchString(label) {
+							return nil, invalid("environment %s: service hostname %q", envID, name)
+						}
 					}
+					if seenAlias[name] {
+						return nil, invalid("environment %s: hostname %s listed twice", envID, name)
+					}
+					seenAlias[name] = true
 				}
-				if seenAlias[hostname] {
-					return nil, invalid("environment %s: hostname %s listed twice", envID, hostname)
-				}
-				seenAlias[hostname] = true
 			}
 			if s.GetPort() < 1 || s.GetPort() > 65535 {
 				return nil, invalid("environment %s: %s: port %d", envID, alias, s.GetPort())
@@ -219,7 +230,7 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 				continue
 			}
 			sort.Slice(backends, func(i, j int) bool { return addrPortLess(backends[i], backends[j]) })
-			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, Port: int(s.GetPort()), Backends: backends})
+			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, Port: int(s.GetPort()), Backends: backends})
 		}
 		if len(svcs) == 0 {
 			continue

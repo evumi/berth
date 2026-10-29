@@ -55,7 +55,7 @@ func TestRevealDatabaseCredentials(t *testing.T) {
 		t.Fatalf("Cache-Control %q", r.header.Get("Cache-Control"))
 	}
 	if v.User != "app" || v.Database != "app" || v.Password != password || v.EnvironmentID != w.prod ||
-		v.InternalURL != "postgres://app:"+password+"@"+core.ServiceHostname(pg.ID, w.prod)+":5432/app?sslmode=disable" || v.ExternalURL != "" {
+		v.InternalURL != "postgres://app:"+password+"@"+testServiceHostname(t, h, w.orgA, pg.ID, w.prod)+":5432/app?sslmode=disable" || v.ExternalURL != "" {
 		t.Fatalf("reveal %+v", v)
 	}
 
@@ -81,11 +81,11 @@ func TestRevealDatabaseCredentials(t *testing.T) {
 
 	// Redis and MongoDB URL shapes.
 	member.must(200, "POST", reveal(rd.ID), nil, &v)
-	if v.User != "default" || v.Database != "0" || !strings.HasPrefix(v.InternalURL, "redis://default:") || !strings.HasSuffix(v.InternalURL, "@"+core.ServiceHostname(rd.ID, w.prod)+":6379/0") {
+	if v.User != "default" || v.Database != "0" || !strings.HasPrefix(v.InternalURL, "redis://default:") || !strings.HasSuffix(v.InternalURL, "@"+testServiceHostname(t, h, w.orgA, rd.ID, w.prod)+":6379/0") {
 		t.Fatalf("redis %+v", v)
 	}
 	member.must(200, "POST", reveal(mg.ID), nil, &v)
-	if v.User != "root" || v.Database != "" || !strings.HasPrefix(v.InternalURL, "mongodb://root:") || !strings.HasSuffix(v.InternalURL, "@"+core.ServiceHostname(mg.ID, w.prod)+":27017/?authSource=admin") {
+	if v.User != "root" || v.Database != "" || !strings.HasPrefix(v.InternalURL, "mongodb://root:") || !strings.HasSuffix(v.InternalURL, "@"+testServiceHostname(t, h, w.orgA, mg.ID, w.prod)+":27017/?authSource=admin") {
 		t.Fatalf("mongodb %+v", v)
 	}
 

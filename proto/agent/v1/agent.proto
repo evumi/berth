@@ -819,6 +819,8 @@ message EnvProxy {
   string network = 2;            // berth-<envid>
   map<string, string> labels = 3; // berth.org, berth.project, berth.env
   repeated ProxiedService services = 4;
+  string dns_code = 5;           // immutable six-character base32 environment namespace
+  string environment_kind = 6;   // production adds pro. before env-<dns_code>
 }
 
 message ProxiedService {
