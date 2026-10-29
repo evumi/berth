@@ -6,11 +6,11 @@ import { Link } from '@tanstack/react-router'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query'
 import { defineChart, colorLegend, lineY } from '@tanstack/charts'
 import { scaleLinear } from '@tanstack/charts/scales/linear'
-import { tooltip } from '@tanstack/charts/tooltip'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { Chart } from '@tanstack/charts/react'
 import { AlarmClock, ArrowLeft, Cloud, Eye, KeyRound, ListOrdered, Pencil, Plus, RotateCcw, Send, Settings2, ShieldCheck, Skull, Target, Trash2, X } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
+import { timeTooltip } from '@/lib/chart-tooltip'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
 import type {
   AlarmTarget,
@@ -636,7 +636,7 @@ function SeriesCard({ qu }: { qu?: QueueDetail }) {
         },
         color: { legend: colorLegend({}) },
         focus: 'group-x',
-        tooltip,
+        tooltip: timeTooltip(lang, (v: number) => String(Math.round(v))),
       }),
     [rows, lang],
   )

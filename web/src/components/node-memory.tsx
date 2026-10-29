@@ -2,11 +2,11 @@ import * as React from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { areaY, colorLegend, defineChart, stack } from '@tanstack/charts'
 import { scaleLinear } from '@tanstack/charts/scales/linear'
-import { tooltip } from '@tanstack/charts/tooltip'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { Chart } from '@tanstack/charts/react'
 import { MemoryStick } from 'lucide-react'
 import { q } from '@/lib/queries'
+import { timeTooltip } from '@/lib/chart-tooltip'
 import type { BerthNode, NodeMemory } from '@/lib/types'
 import { cn, fmtMem } from '@/lib/utils'
 import { useLang, useT, type Lang } from '@/i18n'
@@ -241,7 +241,7 @@ function MemoryChart({ points, total, lang, label }: { points: NodeMemory[]; tot
           ? { domain: names, range: GROUPS.map((g) => GROUP_COLOR[g]), legend: colorLegend({}) }
           : { domain: names, range: ['var(--chart-1)'] },
         focus: 'group-x',
-        tooltip,
+        tooltip: timeTooltip(lang, (v: number) => fmtMem(Math.round(v))),
       }),
     [rows, names, detailed, lang, span, total],
   )

@@ -3,11 +3,11 @@ import { createFileRoute } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { colorLegend, defineChart, lineY } from '@tanstack/charts'
 import { scaleLinear } from '@tanstack/charts/scales/linear'
-import { tooltip } from '@tanstack/charts/tooltip'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { Chart } from '@tanstack/charts/react'
 import { Activity, ArrowDownUp, Cpu, MemoryStick } from 'lucide-react'
 import { q } from '@/lib/queries'
+import { timeTooltip } from '@/lib/chart-tooltip'
 import type { InstanceMetrics } from '@/lib/types'
 import { fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
 import { useLang, useT, type Lang } from '@/i18n'
@@ -216,7 +216,7 @@ function MetricCard({
         },
         color: legend ? { legend: colorLegend({}) } : undefined,
         focus: 'group-x',
-        tooltip,
+        tooltip: timeTooltip(lang, FORMATS[kind]),
       }),
     [rows, lang, span, kind, legend],
   )
