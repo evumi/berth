@@ -312,21 +312,21 @@ for (const [vp, size] of Object.entries(viewports)) {
 
       test('github connect', async ({ page }) => {
         await prep(page, theme)
-        await page.goto(`${ORG}/settings?gh=connected`)
+        await page.goto(`${ORG}/settings/git?gh=connected`)
         const card = page.getByTestId('github-card')
         await expect(card.getByText('linxz', { exact: true })).toBeVisible()
         await expect(card.getByText('已连接 2 个账号')).toBeVisible()
         await shot(page, n('16-github-connect'))
         if (!darkOnly) {
           // The panel's setup redirect lands here with the outcome.
-          await page.goto(`${ORG}/settings?github=error&reason=invalid`)
+          await page.goto(`${ORG}/settings/git?github=error&reason=invalid`)
           await expect(card.getByText('这次连接的链接已失效', { exact: false })).toBeVisible()
-          await expect(page).toHaveURL(/\/settings$/)
+          await expect(page).toHaveURL(/\/settings\/git$/)
           // One toast and the callout, not a toast per mount.
           await expect(page.getByText('GitHub 没有连接成功')).toHaveCount(2)
           await shot(page, n('16b-github-return-error'))
-          await page.goto(`${ORG}/settings?gh=off`)
-          await expect(card.getByText('先创建 GitHub App')).toBeVisible()
+          await page.goto(`${ORG}/settings/git?gh=off&admin=1`)
+          await expect(page.getByTestId('github-create-app')).toBeVisible()
           await shot(page, n('16c-github-not-configured'))
         }
       })
@@ -779,7 +779,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         test.skip(darkOnly || vp === 'mobile')
         await prep(page, theme)
         await page.goto(`${ORG}/services/svc_web?quota=full`)
-        await page.getByRole('button', { name: '重新部署' }).click()
+        await page.getByRole('button', { name: '重新构建' }).click()
         await expect(page.getByText('没法部署 web：团队的服务一共要用 34816 MB 内存，上限是 32768 MB。', { exact: false })).toBeVisible()
         await shot(page, n('28-quota-error'), false)
       })

@@ -530,6 +530,26 @@ export interface BerthNode {
   capacity_reported_at?: string
   last_seen: string
   created_at: string
+  /** The newest minute of memory by owner; null when the node reported nothing in the last 5 minutes. */
+  memory?: NodeMemory | null
+}
+
+/** One minute of a node's memory by owner, in MB (GET /nodes/{node}/metrics). */
+export interface NodeMemory {
+  at: string
+  /** False: the agent is too old to report a breakdown; only total_mb (0), used_mb and panel_mb are known. */
+  detailed: boolean
+  total_mb: number
+  used_mb: number
+  workloads_mb: number
+  buildkit_mb: number
+  ingress_mb: number
+  proxies_mb: number
+  registry_mb: number
+  agent_mb: number
+  panel_mb: number
+  /** The OS and processes Berth does not run (dockerd, tailscaled, Headscale…). */
+  other_mb: number
 }
 
 export interface JoinTokenResult {

@@ -53,7 +53,10 @@ type Config struct {
 	ReconnectGrace time.Duration
 	// JoinTokenTTL is the lifetime of join tokens (default 24 h).
 	JoinTokenTTL time.Duration
-	Logger       *slog.Logger
+	// IsControlNode reports whether a node runs on the panel host; the panel's own memory is
+	// recorded on that node. Nil: the panel's memory is not recorded.
+	IsControlNode func(core.Node) bool
+	Logger        *slog.Logger
 }
 
 // Server implements EnrollService, AgentService and core.NodeAdmin.
@@ -122,6 +125,7 @@ func NewServer(cfg Config, st store.Store) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, st: st, ca: ca, log: cfg.Logger, cert: cert, now: time.Now, removed: map[string]bool{}}
 	s.reg = newRegistry(st, cfg.Logger, cfg.ReconnectGrace)
+	s.reg.metrics.isControl = cfg.IsControlNode
 	return s, nil
 }
 

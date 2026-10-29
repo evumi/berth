@@ -9,6 +9,7 @@ import * as F from './fixtures'
 import { installStorageMock, storageMockView } from './storage'
 import { d2Enabled, enableD2, installD2Mock } from './d2'
 import { certificateRecords } from './certificates'
+import { nodeMemoryAt, nodeMemorySeries } from './node-memory'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
 import type { Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
@@ -1691,7 +1692,18 @@ on('GET', '/orgs/:org/services/:s/metrics', (m, _b, url) => {
 })
 
 // ---------- nodes ----------
-on('GET', '/nodes', () => platformAdmin ? list(F.nodes) : err(403, 'forbidden', 'platform admin required'))
+on('GET', '/nodes', () => {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const now = Math.floor(Date.now() / 60e3) * 60e3
+  return list(F.nodes.map((n) => ({ ...n, memory: nodeMemoryAt(n, now, Math.round(now / 60e3)) })))
+})
+on('GET', '/nodes/:n/metrics', (m, _b, url) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const n = F.nodes.find((x) => x.id === m[1])
+  if (!n) return err(404, 'not_found', 'node not found')
+  const since = Date.parse(url.searchParams.get('since') ?? '') || Date.now() - 3600_000
+  return json(200, { points: nodeMemorySeries(n, Math.max(since, Date.now() - 7 * 24 * 3600_000)) })
+})
 on('GET', '/nodes/resources', () => platformAdmin ? json(200, mockNodeResources()) : err(403, 'forbidden', 'platform admin required'))
 on('POST', '/nodes/join-tokens', (_m, b) => {
   if (enrollOff) return err(503, 'unavailable', 'node enrollment is not configured')

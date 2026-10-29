@@ -573,6 +573,12 @@ reuse; there is no VACUUM.
   `Heartbeat.router_requests`; the panel turns increases into preview `last_active`.
 - Heartbeat carries node metrics and per-container CPU/mem/net from `ContainerStats`. The panel
   keeps 7 days at 1-minute resolution.
+- Heartbeat `memory` (`MemoryBreakdown`) splits the node's used memory by owner: service
+  containers (summed from `ContainerStats`), buildkitd (`berth.buildkit`), Traefik, east-west
+  proxies and the registry (`berth.system`), and the agent's own VmRSS. The panel averages it per
+  node and minute into `node_metrics` (same 7-day pruning), adds its own resident set to the node
+  it runs on (`isControlNode`), and leaves the remainder as OS and other processes. Agents that
+  send no breakdown get totals only.
 
 ## 8. Data directories
 

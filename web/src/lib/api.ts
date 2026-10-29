@@ -11,6 +11,7 @@ import type {
  DatabaseQueryResult,
   AuditEntry,
   BerthNode,
+  NodeMemory,
   CapabilityName,
   CronJob,
   D2View,
@@ -593,6 +594,8 @@ export const api = {
   // Nodes (platform admin)
   nodes: () => list<BerthNode>('/nodes'),
   nodeResources: () => request<NodeResourceList>('/nodes/resources'),
+  nodeMetrics: (node: string, since?: string) =>
+    request<{ points: NodeMemory[] }>(`/nodes/${id(node)}/metrics`, { query: { since } }),
   createJoinToken: (ingress: boolean) =>
     request<JoinTokenResult>('/nodes/join-tokens', { method: 'POST', body: { ingress } }),
   deleteNode: (node: string) => request<void>(`/nodes/${id(node)}`, { method: 'DELETE' }),
