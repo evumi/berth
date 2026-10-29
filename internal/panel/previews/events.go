@@ -50,7 +50,7 @@ func (m *Manager) Push(ctx context.Context, orgID string, ev github.PushEvent) e
 		if branch == "" {
 			branch = ev.DefaultBranch
 		}
-		if svc.Source.Type != core.SourceGit || branch == "" || branch != ev.Branch {
+		if svc.Source.Type != core.SourceGit || branch == "" || branch != ev.Branch || svc.ManualProductionDeploy() {
 			continue
 		}
 		prod, err := productionEnv(ctx, os, svc.ProjectID)

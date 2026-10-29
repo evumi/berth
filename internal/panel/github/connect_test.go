@@ -310,7 +310,7 @@ func TestManifestFlowHotReload(t *testing.T) {
 		m.SetupURL != base+"/api/v1/github/setup" || len(m.CallbackURLs) != 1 || m.CallbackURLs[0] != base+"/api/v1/github/oauth/callback" || m.Public {
 		t.Fatalf("manifest %+v", m)
 	}
-	want := map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write", "statuses": "write"}
+	want := map[string]string{"contents": "read", "metadata": "read", "pull_requests": "write", "statuses": "write", "actions": "write", "deployments": "write"}
 	if len(m.Permissions) != len(want) {
 		t.Fatalf("permissions %v", m.Permissions)
 	}

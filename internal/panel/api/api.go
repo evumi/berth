@@ -85,9 +85,10 @@ type Deps struct {
 	// process, so the cookies stop counting after a restart.
 	DeviceKey []byte
 	// P1 GitHub App and previews (github.go). Nil: those routes answer 503.
-	GitHub        GitHubApp
-	GitHubWebhook http.Handler
-	Previews      Previews
+	ActionsWorkflowRefs []string
+	GitHub              GitHubApp
+	GitHubWebhook       http.Handler
+	Previews            Previews
 	// GitHubSettings creates and manages the GitHub App from the UI (platform admins). Nil:
 	// those routes answer 503.
 	GitHubSettings GitHubSettings
@@ -329,7 +330,15 @@ func (s *server) routes() http.Handler {
 				r.With(member).Post("/environments/{env}/variables/{variable}/reveal", s.revealVariable)
 				r.With(member).Delete("/variables/{variable}", s.deleteVariable)
 
+				r.With(owner).Get("/registry-credentials", s.listRegistryCredentials)
+				r.With(owner).Post("/registry-credentials", s.createRegistryCredential)
+				r.With(owner).Get("/registry-credentials/{credential}", s.getRegistryCredential)
+				r.With(owner).Put("/registry-credentials/{credential}", s.updateRegistryCredential)
+				r.With(owner).Delete("/registry-credentials/{credential}", s.deleteRegistryCredential)
 				r.Get("/services/{service}", s.getService)
+				r.Get("/services/{service}/production", s.productionStatus)
+				r.With(owner).Get("/services/{service}/build/integration", s.buildIntegration)
+				r.With(owner).Get("/services/{service}/build/workflow", s.buildWorkflow)
 				r.With(member).Patch("/services/{service}", s.patchService)
 				r.With(member).Delete("/services/{service}", s.deleteService)
 				r.Get("/services/{service}/check", s.checkService)

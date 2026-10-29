@@ -192,7 +192,48 @@ export interface Volume {
   mount_path: string
 }
 
+export interface Build {
+  executor: 'berth' | 'github_actions'
+  actions?: {
+    trigger: 'dispatch' | 'external'
+    workflow: string
+    runs_on: { labels?: string[]; group?: string }
+    image_repository: string
+    registry_credential_id?: string
+    timeout_minutes: number
+    allow_fork_on_self_hosted?: boolean
+  }
+}
+export interface RegistryCredential {
+  id: string; org_id: string; name: string; server: string; username: string
+  password_last4: string; created_at: string; updated_at: string; created_by?: string
+}
+export interface RegistryCredentialInput { name: string; server: string; username: string; password?: string }
+export interface BuildIntegration {
+  actions_write: boolean
+  deployments_write: boolean
+  workflow_exists: boolean
+  default_branch: string
+  installation_url: string
+  workflow_run: boolean | null
+  reusable_workflows: string[]
+  workflow_parse_error: string
+  enabled: boolean
+  trusted: boolean
+  build_secret_keys: string[]
+}
+export interface ProductionState {
+  mode: 'auto' | 'manual'; branch: string; head?: { sha: string }; live_sha?: string; pending_sha?: string
+}
+export interface RemoteBuild {
+  id: string; status: string; workflow: string; source_sha: string; built_sha?: string
+  run_id?: number; run_attempt?: number; run_url?: string; runner_environment?: string
+  image_repository: string; image_digest?: string; error?: string
+}
+
 export interface Service {
+  build?: Build
+  production_deploy?: 'auto' | 'manual'
   owner_service_id?: string
   id: string
   org_id: string
@@ -261,6 +302,8 @@ export interface ServiceWithStatus extends Service {
 export type CreateServiceInput = Partial<
   Pick<
     Service,
+    | 'build'
+    | 'production_deploy'
     | 'name'
     | 'source'
     | 'port'
@@ -278,6 +321,9 @@ export type CreateServiceInput = Partial<
 > & { name: string; source: Source; health?: Partial<HealthCheck> }
 
 export type DeployStatus =
+  | 'dispatching'
+  | 'waiting_runner'
+  | 'artifact_ready'
   | 'queued'
   | 'building'
   | 'starting'
@@ -366,6 +412,7 @@ export interface ServiceInstance {
 }
 
 export interface DeploymentDetail {
+  build?: RemoteBuild | null
   deployment: Deployment
   events: DeployEvent[]
   instances: Instance[]

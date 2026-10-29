@@ -2,6 +2,7 @@
 import type {
   NodeCleanupSettings,
   NodeCleanupState,
+  RegistryCredential, RegistryCredentialInput, ProductionState, BuildIntegration,
   ProjectHTTPS,
   CertificateRecord,
  DatabaseRows,
@@ -469,6 +470,13 @@ export const api = {
   wakeEnvironment: (org: string, env: string) =>
     request<Environment>(`${o(org)}/environments/${id(env)}/wake`, { method: 'POST' }),
 
+  registryCredentials: (org: string) => list<RegistryCredential>(`${o(org)}/registry-credentials`),
+  createRegistryCredential: (org: string, body: RegistryCredentialInput) => request<RegistryCredential>(`${o(org)}/registry-credentials`, { method: 'POST', body }),
+  updateRegistryCredential: (org: string, credential: string, body: RegistryCredentialInput) => request<RegistryCredential>(`${o(org)}/registry-credentials/${id(credential)}`, { method: 'PUT', body }),
+  deleteRegistryCredential: (org: string, credential: string) => request<void>(`${o(org)}/registry-credentials/${id(credential)}`, { method: 'DELETE' }),
+  buildIntegration: (org: string, service: string) => request<BuildIntegration>(`${o(org)}/services/${id(service)}/build/integration`),
+  buildWorkflow: (org: string, service: string) => request<{ path: string; content: string }>(`${o(org)}/services/${id(service)}/build/workflow`),
+  production: (org: string, service: string) => request<ProductionState>(`${o(org)}/services/${id(service)}/production`),
   // Services
   services: (org: string, project: string) =>
     list<ServiceWithStatus>(`${o(org)}/projects/${id(project)}/services`),
@@ -532,7 +540,7 @@ export const api = {
     request<void>(`${o(org)}/domains/${id(domain)}`, { method: 'DELETE' }),
 
   // Deployments
-  deploy: (org: string, service: string, body: { environment_id: string; ref?: string }) =>
+  deploy: (org: string, service: string, body: { environment_id: string; ref?: string; mode?: 'rebuild' | 'redeploy' }) =>
     request<Deployment>(`${o(org)}/services/${id(service)}/deployments`, { method: 'POST', body }),
   rollback: (org: string, deployment: string) =>
     request<Deployment>(`${o(org)}/deployments/${id(deployment)}/rollback`, { method: 'POST' }),

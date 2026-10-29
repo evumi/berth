@@ -17,6 +17,9 @@ export function statusTone(s: DeployStatus | 'none'): Tone {
       return 'ok'
     case 'failed':
       return 'danger'
+    case 'dispatching':
+    case 'waiting_runner':
+    case 'artifact_ready':
     case 'queued':
     case 'building':
     case 'starting':

@@ -822,7 +822,7 @@ func TestViewerCannotWrite(t *testing.T) {
 		"org": w.orgA, "project": w.project, "env": w.prod, "service": w.svc, "variable": w.variable, "domain": w.domain,
 		"deployment": w.dep, "user": w.member, "template": "postgres",
 	}
-	ownerOnlyReads := map[string]bool{"/api/v1/orgs/{org}/audit": true}
+	ownerOnlyReads := map[string]bool{"/api/v1/orgs/{org}/audit": true, "/api/v1/orgs/{org}/registry-credentials": true, "/api/v1/orgs/{org}/registry-credentials/{credential}": true, "/api/v1/orgs/{org}/services/{service}/build/integration": true, "/api/v1/orgs/{org}/services/{service}/build/workflow": true}
 	n := 0
 	for _, rt := range routeTable(t, h.s) {
 		method, route := rt[0], rt[1]

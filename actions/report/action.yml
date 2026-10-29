@@ -1,0 +1,35 @@
+name: Report artifact to Berth
+description: Report an existing image digest using GitHub Actions OIDC. Requires id-token write.
+inputs:
+  berth-url:
+    description: Trusted HTTPS panel base URL
+    required: true
+  audience:
+    description: Panel OIDC audience
+    required: true
+  build-id:
+    description: Pre-registered build ID (dispatch mode)
+    required: false
+  image:
+    description: Exact image repository without tag or digest
+    required: true
+  digest:
+    description: Published sha256 digest
+    required: true
+  built-sha:
+    description: Full source commit SHA verified by the calling workflow
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Report authenticated artifact
+      shell: bash
+      env:
+        BERTH_REPORT_URL: ${{ inputs.berth-url }}
+        BERTH_REPORT_AUDIENCE: ${{ inputs.audience }}
+        BERTH_REPORT_BUILD_ID: ${{ inputs.build-id }}
+        BERTH_REPORT_IMAGE: ${{ inputs.image }}
+        BERTH_REPORT_DIGEST: ${{ inputs.digest }}
+        BERTH_REPORT_SHA: ${{ inputs.built-sha }}
+        BERTH_REPORT_ACTION_PATH: ${{ github.action_path }}
+      run: node "$BERTH_REPORT_ACTION_PATH/report.mjs"

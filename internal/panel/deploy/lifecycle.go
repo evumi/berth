@@ -51,6 +51,12 @@ func (o *Orchestrator) recoverOne(ctx context.Context, e journalEntry) {
 	if err != nil {
 		return
 	}
+	if d.BuildExecutor == core.BuildExecutorActions && d.Status.PreStart() && d.Status != core.DeployQueued {
+		if err := os.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployQueued, "", o.cfg.Now()); err != nil {
+			o.log.Warn("recover remote build", "err", err)
+		}
+		return
+	}
 	news, _ := os.Instances(ctx, d.ID)
 	switch d.Status {
 	case core.DeployLive, core.DeploySuperseded:

@@ -423,6 +423,20 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if err != nil {
 			return fail(err, red)
 		}
+		if expected := c.Pull.GetExpectedRevision(); expected != "" {
+			verifier, supported := d.rt.(interface {
+				VerifyImageRevision(context.Context, string, string) error
+			})
+			if !supported {
+				return fail(fmt.Errorf("image revision verification is not available on this node"), red)
+			}
+			if err := verifier.VerifyImageRevision(ctx, c.Pull.GetImage(), expected); err != nil {
+				return fail(err, red)
+			}
+			return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Pull{
+				Pull: &agentpb.PullImageResult{VerifiedRevision: expected},
+			}}
+		}
 		return ok()
 
 	case *agentpb.PanelMessage_Network:

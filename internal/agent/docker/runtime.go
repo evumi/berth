@@ -450,6 +450,40 @@ func (r *Runtime) PullImage(ctx context.Context, image string, auth *agentpb.Reg
 	return r.pull(ctx, image, auth)
 }
 
+// VerifyImageRevision inspects metadata only. Digest pinning prevents a concurrent pull
+// from moving a tag between this verification and the eventual container creation.
+func (r *Runtime) VerifyImageRevision(ctx context.Context, image, expected string) error {
+	if expected == "" {
+		return invalid("expected image revision is required")
+	}
+	if err := checkImageRef(image); err != nil {
+		return err
+	}
+	named, err := reference.ParseNormalizedNamed(image)
+	if err != nil {
+		return err
+	}
+	if _, pinned := named.(reference.Canonical); !pinned {
+		return invalid("image revision verification requires a digest-pinned image")
+	}
+	_, labels, found, err := (cliImages{r: r}).inspectImage(ctx, image)
+	if err != nil {
+		return fmt.Errorf("verify image revision: %w", err)
+	}
+	if !found {
+		return fmt.Errorf("verify image revision: pulled image not found")
+	}
+	actual := labels["org.opencontainers.image.revision"]
+	if actual == "" {
+		return fmt.Errorf("verify image revision: image revision label is missing")
+	}
+	if actual != expected {
+		// Do not echo untrusted image metadata into deployment errors or logs.
+		return fmt.Errorf("verify image revision: image revision label does not match expected revision")
+	}
+	return nil
+}
+
 func (r *Runtime) pull(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
 	if _, err := parseImage(image); err != nil {
 		return err

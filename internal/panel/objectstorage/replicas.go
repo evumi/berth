@@ -293,7 +293,7 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 		starting := false
 		for _, dep := range deps {
 			switch dep.Status {
-			case core.DeployQueued, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
+			case core.DeployQueued, core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
 				starting = true
 			}
 		}

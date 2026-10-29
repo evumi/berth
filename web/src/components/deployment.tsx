@@ -1,3 +1,4 @@
+import { deploymentRequest } from '@/lib/builds'
 // Pieces shared by the service overview, the deployment list and the deployment detail page.
 import * as React from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
@@ -44,7 +45,7 @@ export function useUserName(org: string) {
 }
 
 /** The API cancels only before traffic switches. */
-export const cancellable = (s: DeployStatus) => s === 'queued' || s === 'building' || s === 'starting'
+export const cancellable = (s: DeployStatus) => ['queued', 'dispatching', 'waiting_runner', 'building', 'artifact_ready', 'starting'].includes(s)
 
 /** Rolling back reuses the image of a deployment that once served. */
 export const rollbackable = (d: Deployment, liveId?: string) =>
@@ -59,7 +60,7 @@ export function branchFor(svc: Service, env?: Environment): string | undefined {
 /** Status filter groups of the deployments list and the API statuses each one asks for. */
 export const STATUS_GROUPS = {
   all: [],
-  active: ['queued', 'building', 'starting', 'healthy', 'switching'],
+  active: ['queued', 'dispatching', 'waiting_runner', 'artifact_ready', 'building', 'starting', 'healthy', 'switching'],
   live: ['live'],
   failed: ['failed'],
   superseded: ['superseded', 'rolled_back'],
@@ -114,12 +115,12 @@ export function useRollback(org: string, dep: Deployment) {
  * Deploys the deployment's code again: a git deployment of production rebuilds its commit; a
  * preview (pinned to its pull request head, rule 7) or an image service deploys as configured.
  */
-export function useRedeploy(org: string, dep: Deployment, svc: Service, env?: Environment) {
+export function useRedeploy(org: string, dep: Deployment, svc: Service, env?: Environment, mode: 'rebuild' | 'redeploy' = 'rebuild') {
   const t = useT()
   const qc = useQueryClient()
-  const ref = svc.source.type === 'git' && env?.kind === 'production' && dep.commit_sha && /^[0-9a-f]{7,40}$/.test(dep.commit_sha) ? dep.commit_sha : undefined
+  const body = deploymentRequest(dep, svc, env, mode)
   const m = useMutation({
-    mutationFn: () => api.deploy(org, dep.service_id, { environment_id: dep.environment_id, ...(ref ? { ref } : {}) }),
+    mutationFn: () => api.deploy(org, dep.service_id, body),
     onSuccess: () => {
       toast(t.deployments.redeployOk)
       void qc.invalidateQueries({ queryKey: qk.service(org, dep.service_id) })
@@ -127,7 +128,7 @@ export function useRedeploy(org: string, dep: Deployment, svc: Service, env?: En
     },
     onError: (e) => toastError(t, e),
   })
-  return { ...m, rebuildsCommit: !!ref }
+  return { ...m, rebuildsCommit: !!body.ref }
 }
 
 export function useCancelDeployment(org: string, dep: Deployment) {
@@ -178,7 +179,8 @@ export function RedeployConfirm({
   onDone: (created?: Deployment) => void
 }) {
   const t = useT()
-  const m = useRedeploy(org, dep, svc, env)
+  const [mode, setMode] = React.useState<'rebuild' | 'redeploy'>('rebuild')
+  const m = useRedeploy(org, dep, svc, env, mode)
   return (
     <ConfirmDialog
       open
@@ -186,7 +188,11 @@ export function RedeployConfirm({
       title={t.deployments.redeploy}
       body={
         <>
-          {m.rebuildsCommit ? t.deployments.redeployConfirm : t.deployments.redeployConfirmImage}
+          <span className="flex flex-col gap-3">
+            <label className="flex items-center gap-2"><input type="radio" name="deploy-mode" checked={mode === 'rebuild'} onChange={() => setMode('rebuild')} />{t.remoteBuild.rebuild}</label>
+            <label className="flex items-center gap-2"><input type="radio" name="deploy-mode" checked={mode === 'redeploy'} onChange={() => setMode('redeploy')} />{t.remoteBuild.reuse}</label>
+            <span>{mode === 'redeploy' ? t.remoteBuild.reuseHint : m.rebuildsCommit ? t.remoteBuild.rebuildHint : t.deployments.redeployConfirmImage}</span>
+          </span>
           {(dep.commit_message || dep.commit_sha) && (
             <span className="mt-2 block font-mono text-xs text-description">
               {dep.commit_sha ? `${shortSha(dep.commit_sha)} · ` : ''}

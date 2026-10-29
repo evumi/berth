@@ -59,6 +59,9 @@ type EventHandler interface {
 
 // Webhook serves POST /api/v1/github/webhook.
 type Webhook struct {
+	WorkflowRuns interface {
+		WorkflowRun(context.Context, string, int64, int64) error
+	}
 	App     *App
 	Store   store.Store
 	Handler EventHandler
@@ -226,6 +229,9 @@ func (h *Webhook) Drain(ctx context.Context) bool {
 }
 
 type payload struct {
+	WorkflowRun struct {
+		ID int64 `json:"id"`
+	} `json:"workflow_run"`
 	Action       string `json:"action"`
 	Installation struct {
 		ID int64 `json:"id"`
@@ -287,6 +293,11 @@ func (h *Webhook) Handle(ctx context.Context, event string, body []byte) error {
 	org := inst.OrgID
 	os := h.Store.Org(org)
 	switch event {
+	case "workflow_run":
+		if h.WorkflowRuns == nil || p.WorkflowRun.ID <= 0 || p.Repository.ID <= 0 {
+			return nil
+		}
+		return h.WorkflowRuns.WorkflowRun(ctx, org, p.Repository.ID, p.WorkflowRun.ID)
 	case "installation":
 		h.App.Forget(p.Installation.ID)
 		if p.Action == "deleted" {

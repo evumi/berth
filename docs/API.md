@@ -1945,3 +1945,40 @@ mounted volumes and non-service volumes. A stale report is therefore not suffici
 to delete a now-used volume. Successful deletion removes the candidate from the stored report.
 Settings changes, run-now requests, and manual deletions create `platform.node_cleanup.*` audit
 records. There is no bulk volume-prune endpoint.
+## GitHub Actions image builds
+
+See [Actions build setup and limitations](ACTIONS_BUILDS.md) for trust configuration and rollout.
+GitHub-connected Git services accept `build.executor:github_actions` with `build.actions`:
+`trigger:dispatch`, `workflow`, `runs_on:{labels,group?}`, `image_repository`,
+`registry_credential_id?`, `timeout_minutes` and `allow_fork_on_self_hosted`.
+The default executor remains `berth`; external triggers are deferred. Changes to build settings
+require an org owner. `production_deploy:auto|manual` controls push-driven production deploys
+independently of previews.
+
+| Method | Path under `/api/v1` | Access and result |
+|---|---|---|
+| GET | `/orgs/{org}/services/{service}/build/integration` | owner; integration metadata, enabled/trusted flags and build-secret key names |
+| GET | `/orgs/{org}/services/{service}/build/workflow` | owner; `{path,content}` for the default-branch caller using configured trusted reference |
+| GET / POST | `/orgs/{org}/registry-credentials` | owner; list metadata / create sealed pull credential |
+| GET / PUT / DELETE | `/orgs/{org}/registry-credentials/{credential}` | owner; metadata / update / delete; referenced credential deletion conflicts |
+| POST | `/builds/callback` | public route authenticated only by GitHub OIDC bearer token; no session/CSRF authentication |
+
+Credential writes accept `name`, `server`, `username`, `password`; create requires password,
+update may omit it. Read responses expose metadata and `password_last4`, never the password.
+Tenant IDs are always resolved through the org scope.
+
+Deployment creation accepts `mode:rebuild|redeploy`, default `rebuild`. Redeploy uses the live
+image and rejects `ref`; rollback also reuses a historical artifact. Remote deployments expose
+`build_executor` and pass through `dispatching`, `waiting_runner`, `building` and
+`artifact_ready` before the normal start/health/switch phases. The remote-build view carries
+source/built SHA, run/attempt/link, digest and status; an artifact being ready is not a live
+service. The recorded runner environment identifies the OIDC publish job.
+
+Callback JSON is `{build_id,run_id,run_attempt,status,image,digest,built_sha,error?}` with
+numeric run and attempt, and status `succeeded|failed`. The maximum body is 64 KiB. Success
+requires the exact registered image repository and SHA plus `sha256:` followed by 64 lower-case
+hex digits. The bearer token must bind the configured audience, repository/owner, default-branch
+caller workflow, explicitly trusted reusable workflow, run and attempt. The publish runner must
+be GitHub-hosted. Old attempts, terminal/inactive builds, moved preview heads and superseded
+deployments conflict; an identical accepted artifact/attempt is idempotent. The callback only
+registers an artifact; it cannot select an org, environment, service, credential or deployment.

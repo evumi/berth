@@ -1,3 +1,4 @@
+import { BuildSettings } from '@/components/build-settings'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
@@ -184,6 +185,8 @@ function SettingsTab() {
           </div>
         </div>
       </SettingsCard>
+
+      {svc.source.type === 'git' && <BuildSettings key={svc.id + JSON.stringify(svc.build) + svc.production_deploy} org={org} svc={svc} />}
 
       <SettingsCard
         icon={<SlidersHorizontal />}

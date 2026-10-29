@@ -162,6 +162,10 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.checkBuildChange(ctx, os, nil, &svc, membership(r).Role); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	unlock := lockQuota(os.OrgID()) // check + insert are atomic per org
 	if err := s.checkQuota(ctx, os, &svc, true); err != nil {
 		unlock()
@@ -214,6 +218,11 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	next.Command = append([]string(nil), cur.Command...)
 	next.Volumes = append([]core.Volume(nil), cur.Volumes...)
 	next.DuckDB = duckdb.Clone(cur.DuckDB)
+	if cur.Build.Actions != nil { // decoded into: never share cur's
+		a := *cur.Build.Actions
+		a.RunsOn.Labels = append([]string(nil), a.RunsOn.Labels...)
+		next.Build.Actions = &a
+	}
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&next); err != nil {
 		s.writeError(w, r, invalid("", "malformed JSON body"))
 		return
@@ -281,6 +290,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := s.checkBuildChange(ctx, os, cur, &next, membership(r).Role); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if err := s.checkQuota(ctx, os, &next, false); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -290,9 +303,20 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var meta map[string]any
+	changes := map[string]any{}
 	if next.VolumeOverlap != cur.VolumeOverlap {
 		// a data-safety setting: say who turned it on or off (same shape as org.update)
-		meta = map[string]any{"changes": map[string]any{"volume_overlap": map[string]any{"old": cur.VolumeOverlap, "new": next.VolumeOverlap}}}
+		changes["volume_overlap"] = map[string]any{"old": cur.VolumeOverlap, "new": next.VolumeOverlap}
+	}
+	// where code runs and whether pushes reach production: recorded like volume_overlap
+	if !sameBuild(cur.Build, next.Build) {
+		changes["build"] = map[string]any{"old": cur.Build, "new": next.Build}
+	}
+	if next.ProductionDeploy != cur.ProductionDeploy {
+		changes["production_deploy"] = map[string]any{"old": cur.ProductionDeploy, "new": next.ProductionDeploy}
+	}
+	if len(changes) > 0 {
+		meta = map[string]any{"changes": changes}
 	}
 	s.audit(r, os, "service.update", "service:"+next.ID, meta)
 	writeJSON(w, http.StatusOK, next)

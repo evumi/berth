@@ -377,23 +377,28 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 // ---- services ----
 
 const serviceCols = `id, org_id, project_id, slug, name, source, port, public, replicas, strategy, canary_percent, health, resources,
-	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb`
+	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy`
 
 // serviceSelect adds the tombstone, which INSERT and UPDATE never write.
 const serviceSelect = serviceCols + `, deleting_at`
 
 func scanService(s scanner) (*core.Service, error) {
 	var v core.Service
-	var src, health, res, cmd, vols, duck, strategy string
+	var src, health, res, cmd, vols, duck, strategy, build string
 	var public, stateful, overlap int
 	var created, deleting int64
 	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &public, &v.Replicas, &strategy, &v.Canary,
-		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &deleting); err != nil {
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &deleting); err != nil {
 		return nil, err
 	}
 	v.Deleting = deleting != 0
 	v.Public, v.Stateful, v.Strategy, v.CreatedAt = public == 1, stateful == 1, core.Strategy(strategy), fromTS(created)
 	v.VolumeOverlap = overlap == 1
+	if build != "" {
+		if err := json.Unmarshal([]byte(build), &v.Build); err != nil {
+			return nil, fmt.Errorf("service %s: decode build: %w", v.ID, err)
+		}
+	}
 	for _, j := range []struct {
 		s   string
 		dst any
@@ -403,6 +408,21 @@ func scanService(s scanner) (*core.Service, error) {
 		}
 	}
 	return &v, nil
+}
+
+// buildCol stores the default (built on a node) as ” so old rows and new ones read the same.
+func buildCol(b core.Build) string {
+	if b.Executor == "" || b.Executor == core.BuildExecutorBerth && b.Actions == nil {
+		return ""
+	}
+	return jsonCol(b)
+}
+
+func productionDeploy(v string) string {
+	if v == core.ProductionDeployManual {
+		return v
+	}
+	return core.ProductionDeployAuto
 }
 
 func jsonCol(v any) string {
@@ -441,10 +461,10 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 				return core.ErrInvalid
 			}
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 			jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-			ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), v.Source.GitHubRepoID)
+			ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Source.GitHubRepoID)
 		return mapErr(err, "service")
 	})
 }
@@ -479,10 +499,10 @@ func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, port = ?, public = ?, replicas = ?,
 		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
-		volume_overlap = ?, duckdb = ? WHERE org_id = ? AND id = ?`,
+		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ? WHERE org_id = ? AND id = ?`,
 		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), s.org, v.ID)
+		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), s.org, v.ID)
 	return affected(res, err, "service")
 }
 
@@ -695,14 +715,14 @@ func (s *orgStore) DeleteDomain(ctx context.Context, id string) error {
 // ---- deployments ----
 
 const deploymentCols = `id, org_id, project_id, service_id, environment_id, status, trigger, commit_sha, commit_message, image, rollback_of,
-	error, created_by, created_at, started_at, finished_at, logs_pruned`
+	error, created_by, created_at, started_at, finished_at, logs_pruned, build_executor`
 
 func scanDeployment(s scanner) (*core.Deployment, error) {
 	var d core.Deployment
 	var status string
 	var c, st, fin, pruned int64
 	if err := s.Scan(&d.ID, &d.OrgID, &d.ProjectID, &d.ServiceID, &d.EnvironmentID, &status, &d.Trigger, &d.CommitSHA, &d.CommitMessage,
-		&d.Image, &d.RollbackOf, &d.Error, &d.CreatedBy, &c, &st, &fin, &pruned); err != nil {
+		&d.Image, &d.RollbackOf, &d.Error, &d.CreatedBy, &c, &st, &fin, &pruned, &d.BuildExecutor); err != nil {
 		return nil, err
 	}
 	d.Status, d.CreatedAt, d.StartedAt, d.FinishedAt = core.DeployStatus(status), fromTS(c), fromTS(st), fromTS(fin)
@@ -765,9 +785,12 @@ func (s *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 			}
 		}
 		d.ProjectID = svc.ProjectID
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO deployments(`+deploymentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		// The executor is fixed now: a later settings change never moves a build in flight.
+		// Deployments of an existing image (rollback, redeploy, failover) build nothing.
+		d.BuildExecutor = svc.ExecutorFor(d)
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO deployments(`+deploymentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			d.ID, t.org, d.ProjectID, d.ServiceID, d.EnvironmentID, d.Status, d.Trigger, d.CommitSHA, d.CommitMessage, d.Image, d.RollbackOf,
-			d.Error, d.CreatedBy, ts(d.CreatedAt), ts(d.StartedAt), ts(d.FinishedAt), b2i(d.LogsPruned))
+			d.Error, d.CreatedBy, ts(d.CreatedAt), ts(d.StartedAt), ts(d.FinishedAt), b2i(d.LogsPruned), d.BuildExecutor)
 		return mapErr(err, "deployment")
 	})
 }
@@ -812,7 +835,7 @@ func (s *orgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, 
 	if at.IsZero() {
 		at = now()
 	}
-	started := to == core.DeployBuilding || to == core.DeployStarting
+	started := to == core.DeployDispatching || to == core.DeployBuilding || to == core.DeployStarting
 	return s.tx(ctx, func(t *orgStore) error {
 		res, err := t.d.q.ExecContext(ctx, `UPDATE deployments SET status = ?,
 			error = CASE WHEN ? <> '' THEN ? ELSE error END,

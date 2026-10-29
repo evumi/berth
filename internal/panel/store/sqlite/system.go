@@ -409,7 +409,7 @@ func (s *systemStore) QueuedDeployments(ctx context.Context, limit int) ([][2]st
 // ActiveDeployments lists deployments the orchestrator was in the middle of, across orgs, so
 // it can recover them after a restart.
 func (s *systemStore) ActiveDeployments(ctx context.Context) ([][2]string, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, id FROM deployments WHERE status IN ('building','starting','healthy','switching') ORDER BY created_at, rowid`)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, id FROM deployments WHERE status IN ('dispatching','waiting_runner','building','artifact_ready','starting','healthy','switching') ORDER BY created_at, rowid`)
 	if err != nil {
 		return nil, err
 	}

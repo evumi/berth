@@ -5,6 +5,10 @@ import { pollInterval } from './updates'
 
 // One key prefix per resource so mutations can invalidate precisely.
 export const qk = {
+  buildIntegration: (org: string, s: string) => ['org', org, 'service', s, 'build-integration'] as const,
+  buildWorkflow: (org: string, s: string) => ['org', org, 'service', s, 'build-workflow'] as const,
+  registryCredentials: (org: string) => ['org', org, 'registry-credentials'] as const,
+  production: (org: string, s: string) => ['org', org, 'service', s, 'production'] as const,
  projectHTTPS: (org:string,p:string)=>org&&p?["org",org,"project",p,"https"] as const:["platform","https"] as const,
  certificateRecords: ['platform', 'https', 'records'] as const,
   setup: ['setup'] as const,
