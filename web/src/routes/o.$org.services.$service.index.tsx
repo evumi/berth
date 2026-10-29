@@ -183,9 +183,9 @@ function OverviewTab() {
 
 function OverviewItem({ label, children, className }: { label: React.ReactNode; children: React.ReactNode; className?: string }) {
   return (
-    <div className={cn('grid min-w-0 grid-cols-1 items-start gap-x-5 gap-y-2 @[26rem]/overview:grid-cols-[5.5rem_minmax(0,1fr)]', className)}>
-      <dt className="pt-0.5 font-desc text-sm leading-6 text-description">{label}</dt>
-      <dd className="min-w-0 text-sm leading-7 text-title [overflow-wrap:anywhere]">{children}</dd>
+    <div className={cn('grid min-w-0 grid-cols-1 items-center gap-x-5 gap-y-2 @[26rem]/overview:grid-cols-[5.5rem_minmax(0,1fr)]', className)}>
+      <dt className="font-desc text-sm leading-6 text-description">{label}</dt>
+      <dd className="min-w-0 text-sm leading-6 text-title [overflow-wrap:anywhere]">{children}</dd>
     </div>
   )
 }
@@ -206,7 +206,7 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
     <Card className="@container/overview rounded-xl p-5">
         <dl className="grid min-w-0 content-start gap-4">
           {hostname && svc.port > 0 && <OverviewItem label={t.dbConn.internalHost}>
-            <span className="inline-flex max-w-full items-center gap-2">
+            <span className="flex max-w-full items-center gap-2">
               <span className="min-w-0 break-all font-mono text-sm">{hostname}:{svc.port}</span>
               <CopyButton value={`${hostname}:${svc.port}`} />
             </span>
