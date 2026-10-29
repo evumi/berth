@@ -274,14 +274,14 @@ func (s *orgStore) MarkProjectDeleting(ctx context.Context, id string) error {
 
 // ---- environments ----
 
-const envCols = `id, org_id, project_id, kind, name, status, pr_number, branch, head_sha, from_fork, last_active, created_at, pr_repo_id`
+const envCols = `id, org_id, project_id, kind, name, status, pr_number, branch, head_sha, from_fork, last_active, created_at, pr_repo_id, capability_scope`
 
 func scanEnv(s scanner) (*core.Environment, error) {
 	var e core.Environment
 	var kind, status string
 	var fork int
 	var la, created int64
-	if err := s.Scan(&e.ID, &e.OrgID, &e.ProjectID, &kind, &e.Name, &status, &e.PRNumber, &e.Branch, &e.HeadSHA, &fork, &la, &created, &e.PRRepoID); err != nil {
+	if err := s.Scan(&e.ID, &e.OrgID, &e.ProjectID, &kind, &e.Name, &status, &e.PRNumber, &e.Branch, &e.HeadSHA, &fork, &la, &created, &e.PRRepoID, &e.CapabilityScope); err != nil {
 		return nil, err
 	}
 	e.Kind, e.Status, e.FromFork, e.LastActive, e.CreatedAt = core.EnvKind(kind), core.EnvStatus(status), fork == 1, fromTS(la), fromTS(created)
@@ -305,8 +305,8 @@ func (s *orgStore) CreateEnvironment(ctx context.Context, e *core.Environment) e
 		} else if p.Deleting {
 			return fmt.Errorf("project %s is being deleted: %w", e.ProjectID, core.ErrNotFound)
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO environments(`+envCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			e.ID, s.org, e.ProjectID, e.Kind, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), ts(e.CreatedAt), e.PRRepoID)
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO environments(`+envCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			e.ID, s.org, e.ProjectID, e.Kind, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), ts(e.CreatedAt), e.PRRepoID, b2i(e.CapabilityScope))
 		return mapErr(err, "environment")
 	})
 }
@@ -345,6 +345,13 @@ func (s *orgStore) EnvironmentForPR(ctx context.Context, projectID string, repoI
 
 // UpdateEnvironment updates the mutable fields; kind and project never change.
 func (s *orgStore) UpdateEnvironment(ctx context.Context, e *core.Environment) error {
+	current, err := s.Environment(ctx, e.ID)
+	if err != nil {
+		return err
+	}
+	if current.CapabilityScope {
+		return core.ErrConflict
+	}
 	res, err := s.d.q.ExecContext(ctx, `UPDATE environments SET name = ?, status = ?, pr_number = ?, branch = ?, head_sha = ?, from_fork = ?, last_active = ?,
 		pr_repo_id = ? WHERE org_id = ? AND id = ?`, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), e.PRRepoID, s.org, e.ID)
 	return affected(res, err, "environment")
@@ -356,6 +363,13 @@ func (s *orgStore) UpdateEnvironmentLastActive(ctx context.Context, id string, a
 }
 
 func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from, to core.EnvStatus, ifHead string, lastActive time.Time) error {
+	current, err := s.Environment(ctx, id)
+	if err != nil {
+		return err
+	}
+	if current.CapabilityScope {
+		return core.ErrConflict
+	}
 	return s.tx(ctx, func(t *orgStore) error {
 		res, err := t.d.q.ExecContext(ctx, `UPDATE environments SET status = ?, last_active = CASE WHEN ? > 0 THEN ? ELSE last_active END
 			WHERE org_id = ? AND id = ? AND status = ? AND (? = '' OR head_sha = ?)`,
@@ -512,6 +526,9 @@ func (s *orgStore) DeleteService(ctx context.Context, id string) error {
 	return s.tx(ctx, func(t *orgStore) error {
 		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM metrics WHERE org_id = ? AND instance_id IN
 			(SELECT id FROM instances WHERE org_id = ? AND service_id = ?)`, t.org, t.org, id); err != nil {
+			return err
+		}
+		if _, err := t.d.q.ExecContext(ctx, `UPDATE queues SET bindings=(SELECT json_group_array(value) FROM json_each(queues.bindings) WHERE value <> ?) WHERE org_id=?`, id, t.org); err != nil {
 			return err
 		}
 		res, err := t.d.q.ExecContext(ctx, `DELETE FROM services WHERE org_id = ? AND id = ?`, t.org, id)
@@ -742,9 +759,15 @@ func (s *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 	}
 	d.OrgID = s.org
 	return s.tx(ctx, func(t *orgStore) error {
-		svc, _, err := t.svcEnv(ctx, d.ServiceID, d.EnvironmentID)
+		svc, env, err := t.svcEnv(ctx, d.ServiceID, d.EnvironmentID)
 		if err != nil {
 			return err
+		}
+		if env.CapabilityScope && svc.Platform != core.PlatformD2 {
+			return core.ErrNotFound
+		}
+		if svc.Platform == core.PlatformD2 && env.Kind == core.EnvPreview && !env.CapabilityScope {
+			return core.ErrConflict
 		}
 		if svc.Deleting {
 			return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)
@@ -847,6 +870,19 @@ func (s *orgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, 
 			return mapErr(err, "deployment")
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
+			if to.Terminal() {
+				d, err := t.Deployment(ctx, id)
+				if err != nil {
+					return err
+				}
+				svc, err := t.Service(ctx, d.ServiceID)
+				if err != nil {
+					return err
+				}
+				if svc.Source.Type == core.SourceWorker {
+					return t.pruneWorkerVersions(ctx, svc.ProjectID)
+				}
+			}
 			return nil
 		}
 		if _, err := t.Deployment(ctx, id); err != nil {

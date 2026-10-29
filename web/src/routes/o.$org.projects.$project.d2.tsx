@@ -10,8 +10,7 @@ import { can, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { PageHeader } from '@/components/common'
 import { CapabilityViews } from '@/components/capability-views'
-import { EnvTabs } from '@/components/env-tabs'
-import { visibleEnvs } from '@/components/preview'
+import { CapabilityEnvTabs as EnvTabs, capabilityEnvironments } from '@/components/capability-env-tabs'
 import { CapabilityGate, useCapabilityToggle } from '@/components/capabilities'
 import { ConfirmDialog } from '@/components/confirm'
 import { D2Actions, D2Console, d2Key, type D2Tab } from '@/components/d2'
@@ -52,9 +51,9 @@ function D2Environments({ org, project, projectName, canWrite, owner }: { org: s
   const { data: envs } = useSuspenseQuery(q.environments(org, project))
   const { toggle, pending } = useCapabilityToggle(org, project, projectName)
   const [disabling, setDisabling] = React.useState(false)
-  const shown = visibleEnvs(envs.items)
+  const shown = capabilityEnvironments(envs.items)
   const prod = shown.find((e) => e.kind === 'production')
-  const env: Environment | undefined = shown.find((e) => e.id === search.env) ?? prod
+  const env: Environment | undefined = shown.find((e) => e.id === (envs.items.some((old) => old.id === search.env && old.kind === 'preview') ? 'preview' : search.env)) ?? prod
   const tab: D2Tab = search.view ?? 'overview'
   // Shares D2Console's cache entry; a D2 created with a service is deleted only with it.
   const view = useQuery({ queryKey: d2Key(org, project, env?.id), queryFn: () => api.d2(org, project, env?.id ?? ''), enabled: !!env })
@@ -65,7 +64,7 @@ function D2Environments({ org, project, projectName, canWrite, owner }: { org: s
   if (!env) return null
   return (
     <>
-      <EnvTabs envs={shown} current={env.id} onSelect={(id) => go({ env: id, view: tab }, true)} />
+      <EnvTabs reset={{ org, project, capability: 'd2' }} envs={shown} current={env.id} onSelect={(id) => go({ env: id, view: tab }, true)} />
       <CapabilityViews<D2Tab>
         label={t.d2.title}
         value={tab}

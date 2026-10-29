@@ -22,8 +22,8 @@ func TestPreviewDeploysD2ButNotOtherPlatformServices(t *testing.T) {
 	storage := mk("berth-storage-test", core.PlatformStorage, core.Source{Type: core.SourceImage, Image: "example/vaults3:1"})
 	w.send("pull_request", pr(w.a, "opened", 73, sha1, w.a.repo))
 	env := w.previewEnv(w.a, 73)
-	if got := w.deployments(w.a, d2, env.ID); len(got) != 1 {
-		t.Fatalf("D2 not deployed into the preview: %+v", got)
+	if got := w.deployments(w.a, d2, env.ID); len(got) != 0 {
+		t.Fatalf("D2 deployed into a PR environment: %+v", got)
 	}
 	for _, svc := range []*core.Service{valkey, storage} {
 		if got := w.deployments(w.a, svc, env.ID); len(got) != 0 {

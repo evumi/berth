@@ -16,6 +16,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/audit"
 	"github.com/evumi/berth/internal/panel/capabilities"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -79,6 +80,11 @@ func (m *Manager) Reconcile(ctx context.Context, dep *core.Deployment, svc *core
 	if err != nil || actualSvc.ProjectID != svc.ProjectID || actualSvc.Platform != "" {
 		return fmt.Errorf("resource declarations: deployment service is unavailable")
 	}
+	resourceEnv, err := capabilityscope.Resolve(ctx, os, svc.ProjectID, env.ID)
+	if err != nil {
+		return err
+	}
+	env = resourceEnv
 	record := func(kind, id string) error {
 		if err := audit.Record(ctx, os, by, "resource.ensure", audit.Target(kind, id), map[string]any{"source": "berth.json", "deployment_id": dep.ID, "service_id": svc.ID, "environment_id": env.ID, "project_id": svc.ProjectID}); err != nil {
 			return problem("record resource audit entry")
@@ -158,6 +164,9 @@ func (m *Manager) Reconcile(ctx context.Context, dep *core.Deployment, svc *core
 		}
 		existing, e := os.Queue(ctx, env.ID, q.Name)
 		if e == nil {
+			if err := m.bindQueue(ctx, org, env.ID, q.Name, svc.ID); err != nil {
+				return err
+			}
 			if !queueMatches(existing, q) && warn != nil {
 				warn(fmt.Sprintf("Queue %s already exists with different settings; keeping the existing definition.", q.Name))
 			}
@@ -166,7 +175,8 @@ func (m *Manager) Reconcile(ctx context.Context, dep *core.Deployment, svc *core
 		if !errors.Is(e, core.ErrNotFound) {
 			return problem("read queue " + q.Name)
 		}
-		in := capabilities.QueueInput{Name: q.Name, Mode: &q.Mode, ConsumerServiceID: &q.ConsumerServiceID, Path: &q.Path, MaxBatchSize: &q.MaxBatchSize, MaxBatchTimeout: &q.MaxBatchTimeout, Concurrency: &q.Concurrency, MaxAttempts: &q.MaxAttempts, TimeoutSeconds: &q.TimeoutSeconds, RetentionSeconds: &q.RetentionSeconds}
+		bindings := []string{svc.ID}
+		in := capabilities.QueueInput{BindingServiceIDs: &bindings, Name: q.Name, Mode: &q.Mode, ConsumerServiceID: &q.ConsumerServiceID, Path: &q.Path, MaxBatchSize: &q.MaxBatchSize, MaxBatchTimeout: &q.MaxBatchTimeout, Concurrency: &q.Concurrency, MaxAttempts: &q.MaxAttempts, TimeoutSeconds: &q.TimeoutSeconds, RetentionSeconds: &q.RetentionSeconds}
 		if err := record("queue", q.Name); err != nil {
 			return err
 		}
@@ -175,6 +185,9 @@ func (m *Manager) Reconcile(ctx context.Context, dep *core.Deployment, svc *core
 			existing, e = os.Queue(ctx, env.ID, q.Name)
 			if e != nil {
 				return problem("create queue " + q.Name + "; check queue limits and the consumer service")
+			}
+			if err := m.bindQueue(ctx, org, env.ID, q.Name, svc.ID); err != nil {
+				return err
 			}
 			if !queueMatches(existing, q) && warn != nil {
 				warn(fmt.Sprintf("Queue %s was created concurrently with different settings; keeping it.", q.Name))
@@ -329,4 +342,27 @@ func (m *Manager) wait(ctx context.Context, check func() (bool, error)) error {
 func queueMatches(q *store.Queue, w berthjson.Queue) bool {
 	got := berthjson.Queue{Name: q.Name, Mode: q.Mode, ConsumerServiceID: q.ConsumerServiceID, Path: q.Path, MaxBatchSize: q.MaxBatchSize, MaxBatchTimeout: q.MaxBatchTimeout, Concurrency: q.Concurrency, MaxAttempts: q.MaxAttempts, TimeoutSeconds: q.TimeoutSeconds, RetentionSeconds: q.RetentionSeconds}
 	return got == w
+}
+
+func (m *Manager) bindQueue(ctx context.Context, org, env, name, service string) error {
+	changed := false
+	err := m.Store.Tx(ctx, func(tx store.Store) error {
+		os := tx.Org(org)
+		q, err := os.Queue(ctx, env, name)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(q.BindingServiceIDs, service) {
+			return nil
+		}
+		q.BindingServiceIDs = append(q.BindingServiceIDs, service)
+		changed = true
+		return os.UpdateQueue(ctx, q)
+	})
+	if err == nil && changed {
+		if notifier, ok := m.Capabilities.(interface{ ResourceBindingsChanged(string, string) }); ok {
+			notifier.ResourceBindingsChanged(org, env)
+		}
+	}
+	return err
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
@@ -288,6 +289,10 @@ func (m *Manager) ensureUser(ctx context.Context, os store.OrgStore, env *core.E
 }
 
 func (m *Manager) ensureUserLocked(ctx context.Context, os store.OrgStore, env *core.Environment, pv *store.ProjectValkey) (*store.ValkeyUser, []byte, error) {
+	env, err := capabilityscope.Resolve(ctx, os, env.ProjectID, env.ID)
+	if err != nil {
+		return nil, nil, err
+	}
 	u, err := os.ValkeyUser(ctx, env.ID)
 	if errors.Is(err, core.ErrNotFound) {
 		pw := []byte(databases.Password(32))
@@ -361,7 +366,7 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 	}
 	for _, u := range gone {
 		// Deleting a user disconnects its clients; its keys go with it.
-		cmds = append(cmds, []string{"ACL", "DELUSER", u.Username}, []string{"EVAL", unlinkPrefixScript, "0", UserPrefix(&u) + "*"})
+		cmds = append(cmds, []string{"ACL", "DELUSER", u.Username})
 	}
 	cmds = append(cmds, []string{"ACL", "SAVE"})
 	replies, err := m.exec(ctx, t, cmds...)
@@ -373,11 +378,7 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 			return "", fmt.Errorf("valkey: %s: %s", cmds[i][0]+" "+cmds[i][1], r.GetError())
 		}
 	}
-	for _, u := range gone {
-		if err := os.DeleteValkeyUser(ctx, u.EnvironmentID); err != nil && !errors.Is(err, core.ErrNotFound) {
-			return "", err
-		}
-	}
+
 	return strings.Join(fp, ","), nil
 }
 

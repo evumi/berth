@@ -1201,6 +1201,7 @@ export interface QueueStats {
 }
 
 export interface Queue {
+  binding_service_ids?: string[]
   name: string
   mode: QueueMode
   /** Empty for pull queues. */
@@ -1234,6 +1235,7 @@ export interface QueueDetail extends Queue {
 }
 
 export interface QueueInput {
+  binding_service_ids?: string[]
   name?: string
   mode?: QueueMode
   consumer_service_id?: string
@@ -1396,6 +1398,7 @@ export interface CronJob {
 }
 
 export interface CronJobInput {
+  environment_id?: string
   service_id: string
   name: string
   schedule: string

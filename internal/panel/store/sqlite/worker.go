@@ -76,17 +76,20 @@ func (s *orgStore) PutWorkerDocument(ctx context.Context, d *store.WorkerDocumen
 			return mapErr(err, "worker version")
 		}
 		_, err = t.d.q.ExecContext(ctx, `UPDATE worker_projects SET current_revision=? WHERE org_id=? AND project_id=?`, d.Revision, t.org, p.ID)
-		return mapErr(err, "worker")
+		if err != nil {
+			return mapErr(err, "worker")
+		}
+		return t.pruneWorkerVersions(ctx, p.ID)
 	})
 }
 func (s *orgStore) WorkerVersions(ctx context.Context, projectID string, limit int) ([]store.WorkerDocument, error) {
 	if _, err := s.Project(ctx, projectID); err != nil {
 		return nil, err
 	}
-	if limit <= 0 || limit > 100 {
-		limit = 30
+	if limit <= 0 || limit > store.WorkerHistoryLimit {
+		limit = store.WorkerHistoryLimit
 	}
-	rows, err := s.d.q.QueryContext(ctx, `SELECT document,lockfile FROM worker_versions WHERE org_id=? AND project_id=? ORDER BY created_at DESC, revision DESC LIMIT ?`, s.org, projectID, limit)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT document,lockfile FROM worker_versions WHERE org_id=? AND project_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?`, s.org, projectID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -118,4 +121,16 @@ func (s *orgStore) SetWorkerLockfile(ctx context.Context, projectID, revision, l
 		_, err = t.d.q.ExecContext(ctx, `UPDATE worker_versions SET lockfile=? WHERE org_id=? AND project_id=? AND revision=?`, lock, t.org, projectID, revision)
 		return err
 	})
+}
+
+// Old source and lock blobs are removed together. Live and queued work must remain reproducible.
+func (s *orgStore) pruneWorkerVersions(ctx context.Context, projectID string) error {
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM worker_versions
+ WHERE org_id=? AND project_id=?
+ AND revision NOT IN (SELECT revision FROM worker_versions WHERE org_id=? AND project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 5)
+ AND revision NOT IN (SELECT current_revision FROM worker_projects WHERE org_id=? AND project_id=?)
+ AND NOT EXISTS (SELECT 1 FROM deployments d JOIN worker_projects p ON p.org_id=d.org_id AND p.service_id=d.service_id
+ WHERE p.org_id=worker_versions.org_id AND p.project_id=worker_versions.project_id AND d.commit_sha=worker_versions.revision
+ AND d.status NOT IN ('failed','rolled_back','superseded','cancelled'))`, s.org, projectID, s.org, projectID, s.org, projectID)
+	return err
 }

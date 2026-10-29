@@ -11,6 +11,7 @@ import (
 // Queue is one queue definition of an environment. The name "_alarms" is the environment's
 // alarm target (its consumer and path), stored like a queue.
 type Queue struct {
+	BindingServiceIDs []string // injection bindings; independent from the single push consumer
 	OrgID             string
 	ProjectID         string
 	EnvironmentID     string

@@ -119,18 +119,21 @@ func TestQueueDefinitionsAndAgentEntry(t *testing.T) {
 		}
 	}
 
-	// A new preview copies production's definitions (never messages); closing it drops them.
+	// PR creation never copies production definitions. Closing a PR retains shared definitions.
 	if err := f.m.SnapshotPreview(ctx, "org1", f.prev); err != nil {
 		t.Fatal(err)
 	}
 	l, err := f.m.Queues(ctx, "org1", "prj1", f.prev.ID)
-	if err != nil || len(l) != 2 {
+	if err != nil || len(l) != 0 {
 		t.Fatalf("preview queues %+v %v", l, err)
+	}
+	if _, err := f.m.CreateQueue(ctx, "org1", "prj1", f.prev.ID, QueueInput{Name: "shared"}, ""); err != nil {
+		t.Fatal(err)
 	}
 	if err := f.m.Drop(ctx, "org1", f.prev.ID); err != nil {
 		t.Fatal(err)
 	}
-	if l, _ := f.m.Queues(ctx, "org1", "prj1", f.prev.ID); len(l) != 0 {
+	if l, _ := f.m.Queues(ctx, "org1", "prj1", f.prev.ID); len(l) != 1 {
 		t.Fatalf("closed preview keeps queues: %+v", l)
 	}
 
@@ -299,5 +302,64 @@ func TestQueueManagementValkey(t *testing.T) {
 	}
 	if _, err := f.m.Queue(ctx, "org1", "prj1", env, "jobs"); !isCode(err, "not_found") {
 		t.Fatalf("deleted queue: %v", err)
+	}
+}
+
+func TestQueueBindingsSharePreviewScopeAndKeepSingleConsumer(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	os := f.st.Org("org1")
+	for _, id := range []string{"producer", "consumer"} {
+		if err := os.CreateService(ctx, &core.Service{ID: id, ProjectID: "prj1", Slug: id, Source: core.Source{Type: core.SourceImage}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := f.m.Set(ctx, "org1", "prj1", "queues", true, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.live(t, "nodeA")
+	bindings := []string{"producer", "consumer"}
+	mode, consumer, path := "push", "consumer", "/messages"
+	if _, err := f.m.CreateQueue(ctx, "org1", "prj1", f.prev.ID, QueueInput{Name: "jobs", Mode: &mode, ConsumerServiceID: &consumer, Path: &path, BindingServiceIDs: &bindings}, ""); err != nil {
+		t.Fatal(err)
+	}
+	pr2 := &core.Environment{ID: "env_pr2", ProjectID: "prj1", Kind: core.EnvPreview, Name: "pr-2", Status: core.EnvActive}
+	if err := os.CreateEnvironment(ctx, pr2); err != nil {
+		t.Fatal(err)
+	}
+	a, err := f.m.EnvQueues(ctx, "org1", "prj1", f.prev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.m.EnvQueues(ctx, "org1", "prj1", pr2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ResourceEnvironmentId != b.ResourceEnvironmentId || string(a.MessageKey) != string(b.MessageKey) || a.SigningSecret != b.SigningSecret || a.Prefix != b.Prefix {
+		t.Fatal("preview queue identities differ")
+	}
+	if len(b.Queues) != 1 || b.Queues[0].ConsumerServiceId != "consumer" {
+		t.Fatal("bindings changed delivery target")
+	}
+	for _, id := range bindings {
+		run := f.m.prepareRun(ctx, &agentpb.RunContainer{Labels: map[string]string{"berth.org": "org1", "berth.env": pr2.ID, "berth.service": id}})
+		if run == nil || run.Env["BERTH_QUEUE_BINDINGS"] != "{\"jobs\":\"/v1/queues/jobs\"}" {
+			t.Fatal("binding not injected")
+		}
+	}
+	production, err := f.m.EnvQueues(ctx, "org1", "prj1", f.prod.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(production.Queues) != 0 || string(production.MessageKey) == string(a.MessageKey) {
+		t.Fatal("production queue isolation lost")
+	}
+	empty := []string{}
+	if _, _, err := f.m.UpdateQueue(ctx, "org1", "prj1", pr2.ID, "jobs", QueueInput{BindingServiceIDs: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	q, err := f.m.Queue(ctx, "org1", "prj1", f.prev.ID, "jobs")
+	if err != nil || q.ConsumerServiceID != "consumer" {
+		t.Fatal("unbind changed queue consumer", err)
 	}
 }

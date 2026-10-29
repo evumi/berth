@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 
 	"time"
@@ -12,14 +13,18 @@ import (
 )
 
 const queueCols = `org_id, project_id, environment_id, name, mode, consumer_service_id, path, max_batch_size, max_batch_timeout, concurrency, max_attempts,
-	timeout_seconds, retention_seconds, created_by, created_at, updated_at`
+	timeout_seconds, retention_seconds, created_by, created_at, updated_at, bindings`
 
 func scanQueue(s scanner) (*store.Queue, error) {
 	var q store.Queue
+	var bindings string
 	var consumer sql.NullString
 	var created, updated int64
 	if err := s.Scan(&q.OrgID, &q.ProjectID, &q.EnvironmentID, &q.Name, &q.Mode, &consumer, &q.Path, &q.MaxBatchSize, &q.MaxBatchTimeout, &q.Concurrency, &q.MaxAttempts,
-		&q.TimeoutSeconds, &q.RetentionSeconds, &q.CreatedBy, &created, &updated); err != nil {
+		&q.TimeoutSeconds, &q.RetentionSeconds, &q.CreatedBy, &created, &updated, &bindings); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(bindings), &q.BindingServiceIDs); err != nil {
 		return nil, err
 	}
 	q.ConsumerServiceID = consumer.String
@@ -99,6 +104,21 @@ func (s *orgStore) CreateQueue(ctx context.Context, q *store.Queue, max int) err
 		if env.Status == core.EnvDeleted {
 			return fmt.Errorf("environment %s: %w", env.ID, core.ErrNotFound)
 		}
+		for _, id := range q.BindingServiceIDs {
+			if id == "" {
+				return core.ErrInvalid
+			}
+			if err := t.checkConsumer(ctx, env.ProjectID, id); err != nil {
+				return err
+			}
+			svc, err := t.Service(ctx, id)
+			if err != nil {
+				return err
+			}
+			if svc.Deleting || svc.Source.Type == core.SourceDatabase {
+				return core.ErrNotFound
+			}
+		}
 		if err := t.checkConsumer(ctx, env.ProjectID, q.ConsumerServiceID); err != nil {
 			return err
 		}
@@ -118,9 +138,9 @@ func (s *orgStore) CreateQueue(ctx context.Context, q *store.Queue, max int) err
 		if at.IsZero() {
 			at = now()
 		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO queues(`+queueCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO queues(`+queueCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			t.org, env.ProjectID, env.ID, q.Name, q.Mode, nullable(q.ConsumerServiceID), q.Path, q.MaxBatchSize, q.MaxBatchTimeout, q.Concurrency, q.MaxAttempts,
-			q.TimeoutSeconds, q.RetentionSeconds, q.CreatedBy, ts(at), ts(at))
+			q.TimeoutSeconds, q.RetentionSeconds, q.CreatedBy, ts(at), ts(at), jsonCol(q.BindingServiceIDs))
 		if err != nil {
 			return mapErr(err, "queue "+q.Name)
 		}
@@ -135,6 +155,21 @@ func (s *orgStore) UpdateQueue(ctx context.Context, q *store.Queue) error {
 		if err != nil {
 			return err
 		}
+		for _, id := range q.BindingServiceIDs {
+			if id == "" {
+				return core.ErrInvalid
+			}
+			if err := t.checkConsumer(ctx, cur.ProjectID, id); err != nil {
+				return err
+			}
+			svc, err := t.Service(ctx, id)
+			if err != nil {
+				return err
+			}
+			if svc.Deleting || svc.Source.Type == core.SourceDatabase {
+				return core.ErrNotFound
+			}
+		}
 		if err := t.checkConsumer(ctx, cur.ProjectID, q.ConsumerServiceID); err != nil {
 			return err
 		}
@@ -143,8 +178,8 @@ func (s *orgStore) UpdateQueue(ctx context.Context, q *store.Queue) error {
 			at = now()
 		}
 		res, err := t.d.q.ExecContext(ctx, `UPDATE queues SET mode = ?, consumer_service_id = ?, path = ?, max_batch_size = ?, max_batch_timeout = ?, concurrency = ?, max_attempts = ?,
-			timeout_seconds = ?, retention_seconds = ?, updated_at = ? WHERE org_id = ? AND environment_id = ? AND name = ?`,
-			q.Mode, nullable(q.ConsumerServiceID), q.Path, q.MaxBatchSize, q.MaxBatchTimeout, q.Concurrency, q.MaxAttempts, q.TimeoutSeconds, q.RetentionSeconds, ts(at),
+			timeout_seconds = ?, retention_seconds = ?, updated_at = ?, bindings = ? WHERE org_id = ? AND environment_id = ? AND name = ?`,
+			q.Mode, nullable(q.ConsumerServiceID), q.Path, q.MaxBatchSize, q.MaxBatchTimeout, q.Concurrency, q.MaxAttempts, q.TimeoutSeconds, q.RetentionSeconds, ts(at), jsonCol(q.BindingServiceIDs),
 			t.org, q.EnvironmentID, q.Name)
 		if err := affected(res, err, "queue"); err != nil {
 			return err
@@ -185,7 +220,7 @@ func (s *orgStore) CopyQueues(ctx context.Context, fromEnvID, toEnvID string, at
 		}
 		res, err := t.d.q.ExecContext(ctx, `INSERT INTO queues(`+queueCols+`)
 			SELECT org_id, project_id, ?, name, mode, consumer_service_id, path, max_batch_size, max_batch_timeout, concurrency, max_attempts, timeout_seconds,
-				retention_seconds, created_by, ?, ? FROM queues WHERE org_id = ? AND environment_id = ?`,
+				retention_seconds, created_by, ?, ?, bindings FROM queues WHERE org_id = ? AND environment_id = ?`,
 			to.ID, ts(at), ts(at), t.org, from.ID)
 		if err != nil {
 			return mapErr(err, "queues")

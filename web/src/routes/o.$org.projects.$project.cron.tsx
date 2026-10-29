@@ -29,8 +29,7 @@ import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { Dot, ErrorState, PageHeader, Segmented } from '@/components/common'
 import { CapabilityViews } from '@/components/capability-views'
-import { EnvTabs } from '@/components/env-tabs'
-import { visibleEnvs } from '@/components/preview'
+import { CapabilityEnvTabs as EnvTabs, capabilityEnvironments } from '@/components/capability-env-tabs'
 import { CapabilityEmpty } from '@/components/capabilities'
 import { CommandEditor } from '@/components/command-editor'
 import { CodeBlock, InlineCode } from '@/components/code-block'
@@ -122,15 +121,6 @@ function CronPage() {
       <PageHeader
         title={t.capPage.cron.title}
         description={t.cron.description}
-        actions={
-          on &&
-          canWrite && (
-            <Button variant="primary" onClick={() => setCreating(true)}>
-              <Plus />
-              {t.cron.add}
-            </Button>
-          )
-        }
       />
       {caps.isError ? (
         <ErrorState error={caps.error} onRetry={() => caps.refetch()} />
@@ -181,14 +171,14 @@ function CronView({
   const search = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
   const { data: envs } = useSuspenseQuery(q.environments(org, project))
-  const shown = visibleEnvs(envs.items)
+  const shown = capabilityEnvironments(envs.items)
   const prod = shown.find((e) => e.kind === 'production')
-  const env = shown.find((e) => e.id === search.env) ?? prod
+  const env = shown.find((e) => e.id === (envs.items.some((old) => old.id === search.env && old.kind === 'preview') ? 'preview' : search.env)) ?? prod
   const select = (id: string) => navigate({ search: id === prod?.id ? {} : { env: id }, replace: true })
   const [view, setView] = React.useState<'jobs' | 'runs' | 'docs'>('jobs')
   return (
     <>
-      {shown.length > 1 && <EnvTabs envs={shown} current={env?.id} onSelect={select} />}
+      {shown.length > 1 && <EnvTabs envs={shown} current={env?.id} onSelect={select} actions={canWrite && <Button size="sm" variant="primary" onClick={() => setCreating(true)}><Plus />{t.cron.add}</Button>} />}
       {!canWrite && <Callout>{t.cron.viewerHint}</Callout>}
       {env?.kind === 'preview' && <Callout>{t.cron.previewNote}</Callout>}
       <CapabilityViews value={view} onChange={setView} label={t.capPage.cron.title} options={[
@@ -200,7 +190,7 @@ function CronView({
         {view === 'runs' && env && <CronHistory key={env.id} org={org} project={project} env={env} canWrite={canWrite} />}
         {view === 'docs' && <FilesCard />}
       </CapabilityViews>
-      {creating && <JobDialog org={org} project={project} onClose={() => setCreating(false)} />}
+      {creating && <JobDialog org={org} project={project} environment={env?.id} onClose={() => setCreating(false)} />}
     </>
   )
 }
@@ -537,7 +527,7 @@ function hasVolumesStateful(s?: Pick<ServiceWithStatus, 'stateful' | 'volumes'>)
   return !!s?.stateful && (s.volumes?.length ?? 0) > 0
 }
 
-function JobDialog({ org, project, job, onClose }: { org: string; project: string; job?: CronJob; onClose: () => void }) {
+function JobDialog({ org, project, job, environment, onClose }: { org: string; project: string; environment?: string; job?: CronJob; onClose: () => void }) {
   const t = useT()
   const lang = useLang()
   const qc = useQueryClient()
@@ -555,7 +545,7 @@ function JobDialog({ org, project, job, onClose }: { org: string; project: strin
   const [method, setMethod] = React.useState<CronHttpMethod>(job?.target.kind === 'http' ? job.target.method : 'POST')
   const [path, setPath] = React.useState(job?.target.kind === 'http' ? job.target.path : '/')
   const [timeout, setTimeoutText] = React.useState(job ? fmtTimeout(job.timeout_seconds) : '')
-  const [previews, setPreviews] = React.useState(job?.previews ?? false)
+  const previews = job?.previews ?? environment === 'preview'
   const [enabled, setEnabled] = React.useState(job?.enabled ?? true)
   const [errors, setErrors] = React.useState<Partial<Record<FieldKey, string>>>({})
   const limits = TIMEOUT_LIMITS[kind]
@@ -579,7 +569,7 @@ function JobDialog({ org, project, job, onClose }: { org: string; project: strin
 
   const save = useMutation({
     mutationFn: (body: CronJobInput) => {
-      if (!job) return api.createCronJob(org, project, body)
+      if (!job) return api.createCronJob(org, project, { ...body, environment_id: environment })
       const { service_id: _s, ...rest } = body
       return api.updateCronJob(org, project, job.id, rest)
     },
@@ -846,7 +836,6 @@ function JobDialog({ org, project, job, onClose }: { org: string; project: strin
             </Field>
 
             <div className="flex flex-col divide-y divide-border-light rounded-lg border border-border-light">
-              <SwitchLine id="cron-previews" label={t.cron.dialog.previews} hint={t.cron.dialog.previewsHint} checked={previews} onChange={setPreviews} />
               <SwitchLine id="cron-enabled" label={t.cron.dialog.enabled} hint={t.cron.dialog.enabledHint} checked={enabled} onChange={setEnabled} />
             </div>
             {err('form') && <Callout tone="danger">{err('form')}</Callout>}

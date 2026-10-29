@@ -348,8 +348,8 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 	n, domains := 0, false
 	for i := range svcs {
 		svc := &svcs[i]
-		if svc.Platform != "" && svc.Platform != core.PlatformD2 {
-			continue // Valkey and object storage run in production only; D2 gets a database per preview
+		if svc.Platform != "" {
+			continue // Platform resources have an independent capability lifecycle
 		}
 		ofPR := OfPR(svc, repoID)
 		d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "pr", CreatedBy: createdBy}
@@ -368,7 +368,7 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 			}
 			// Workers are published explicitly. A Git preview may only restore a
 			// Worker already published in this environment, never publish its draft.
-			if src == nil && svc.Source.Type == core.SourceWorker {
+			if src == nil && (svc.Source.Type == core.SourceWorker || (env.PRNumber == 0 && repoID == 0 && env.HeadSHA == "")) {
 				continue
 			}
 			if src != nil {

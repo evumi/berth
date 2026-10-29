@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/go-chi/chi/v5"
 )
@@ -75,7 +76,7 @@ func (s *server) storageScope(w http.ResponseWriter, r *http.Request) (org, proj
 		return
 	}
 	if env != "" {
-		e, err := s.org(r).Environment(r.Context(), env)
+		e, err := capabilityscope.Resolve(r.Context(), s.org(r), project, env)
 		if err == nil && (e.ProjectID != project || e.Status.RemovesData()) {
 			err = core.ErrNotFound
 		}

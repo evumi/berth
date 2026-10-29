@@ -34,6 +34,10 @@ type QueuesSource interface {
 }
 
 // Sender delivers a command to a node's agent (agentsrv.Registry).
+type D2Source interface {
+	EnvD2(ctx context.Context, orgID, projectID, envID string) (*agentpb.EnvD2, error)
+}
+
 type Sender interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
 }
@@ -57,6 +61,7 @@ type Syncer struct {
 	KV KVSource
 	// Queues adds the queues entry (capabilities.Manager); nil: none.
 	Queues QueuesSource
+	D2     D2Source
 
 	mu        sync.Mutex
 	supported map[string]bool              // node -> its agent serves config (Hello)
@@ -289,6 +294,13 @@ func (s *Syncer) entry(ctx context.Context, orgID, envID string) (*agentpb.EnvCo
 			sum := sha256.Sum256(b)
 			fp = append(fp, "queues", hex.EncodeToString(sum[:12]))
 		}
+	}
+	if s.D2 != nil {
+		ec.D2, err = s.D2.EnvD2(ctx, orgID, e.ProjectID, e.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		fp = append(fp, "d2", ec.D2.GetBackend(), ec.D2.GetNodeId(), ec.D2.GetResourceEnvironmentId())
 	}
 	return ec, strings.Join(fp, "|"), nil
 }

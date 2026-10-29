@@ -10,7 +10,8 @@ import { appEntryFile, fileLanguage, functionTemplate, interceptorTemplate, sour
 import { can, useOrgRole } from '../shell'
 import { Button } from '../ui/button'
 import { Dialog, DialogContent } from '../ui/dialog'
-import { Field, Input, NativeSelect } from '../ui/input'
+import { EnvironmentScopeTabs } from '../capability-env-tabs'
+import { Field, Input } from '../ui/input'
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '../ui/menu'
 import { Skeleton, toast } from '../ui/feedback'
 import { PanelSeparator, useWorkerPanels } from './panels'
@@ -79,16 +80,18 @@ function Workbench({ org, project, projectName, document, writable }: { org: str
   const [packageName, setPackageName] = React.useState('')
   const [packageVersion, setPackageVersion] = React.useState('')
   const [confirm, setConfirm] = React.useState<'reload' | 'delete' | 'publish' | 'promote' | WorkerVersion | null>(null)
-  const envs = useQuery(q.environments(org, project))
-  const activeEnvs = (envs.data?.items ?? []).filter((env) => env.status === 'active')
+  const envs = useQuery({ ...q.environments(org, project), refetchInterval: 5000 })
+  const availableEnvs = (envs.data?.items ?? []).filter((env) => env.status !== 'deleted')
+  const activeEnvs = availableEnvs.filter((env) => env.status === 'active')
+  const scopeEnvs = [availableEnvs.find((env) => env.kind === 'production'), availableEnvs.find((env) => env.kind === 'preview' && env.name === 'preview') ?? availableEnvs.find((env) => env.kind === 'preview' && !env.pr_number)].filter((env): env is NonNullable<typeof env> => !!env)
   // An app from a template deploys to production first; other Workers start in preview.
-  const environment = activeEnvs.find((env) => env.id === envId) ?? (isApp ? activeEnvs.find((env) => env.kind === 'production') : undefined) ?? activeEnvs.find((env) => env.kind === 'preview' && env.name === 'preview') ?? activeEnvs.find((env) => env.kind === 'preview') ?? activeEnvs[0]
+  const environment = scopeEnvs.find((env) => env.id === envId) ?? (isApp ? scopeEnvs.find((env) => env.kind === 'production') : undefined) ?? scopeEnvs.find((env) => env.kind === 'preview' && env.name === 'preview') ?? scopeEnvs.find((env) => env.kind === 'preview') ?? scopeEnvs[0]
   const deployments = useQuery({ ...q.deployments(org, document.service.id, environment?.id ?? ''), enabled: !!environment, refetchInterval: 5000 })
   // Query live deployments independently: a long run of failed builds must not hide the serving image.
   const live = useQuery({ queryKey: ['org', org, 'service', document.service.id, 'worker-live'], queryFn: () => api.deploymentPage(org, document.service.id, { status: ['live'], limit: 100 }), refetchInterval: 5000 })
   const allDeployments = live.data?.items ?? []
   const envDeployments = [...(deployments.data?.items ?? []), ...allDeployments.filter((d) => d.environment_id === environment?.id && !deployments.data?.items.some((item) => item.id === d.id))]
-  const serving = allDeployments.some((d) => d.environment_id === environment?.id)
+  const serving = environment?.status === 'active' && allDeployments.some((d) => d.environment_id === environment?.id)
   const dirty = !isGit && sourceFingerprint(draft) !== sourceFingerprint(base)
   const selected = draft.files.find((f) => f.path === file)
   const production = activeEnvs.find((env) => env.kind === 'production')
@@ -107,6 +110,7 @@ function Workbench({ org, project, projectName, document, writable }: { org: str
     environment_id: (promote ? production?.id : environment?.id) ?? '', ...(isGit ? (!promote && ref.trim() ? { ref: ref.trim() } : {}) : { revision: base.revision }),
     ...(promote && promotable ? { source_deployment_id: promotable.id } : {}),
   }), onSuccess: () => { toast(w.deploying); void deployments.refetch(); void live.refetch(); void qc.invalidateQueries({ queryKey: qk.services(org, project) }) } })
+  const resume = useMutation({ mutationFn: () => environment?.status === 'archived' ? api.resumeEnvironment(org, environment.id) : api.wakeEnvironment(org, environment!.id), onSuccess: () => { void envs.refetch(); void deployments.refetch(); void live.refetch() } })
   const reload = useMutation({ mutationFn: () => workerApi.get(org, project), onSuccess: (doc) => { accept(doc); save.reset(); qc.setQueryData(workerKeys.document(org, project), doc) } })
   const busy = save.isPending || reload.isPending
   const editable = writable && !busy && !isGit
@@ -133,9 +137,9 @@ function Workbench({ org, project, projectName, document, writable }: { org: str
     <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border-light px-2 sm:px-4" data-testid="worker-toolbar">
       <WorkerHeading org={org} project={project} name={projectName} />
       {!writable && <span className="hidden shrink-0 text-[11px] text-helper md:inline">{w.readOnly}</span>}
-      <NativeSelect aria-label={w.environment} inputSize="sm" className="w-24 shrink-0 sm:w-36 [&_[data-select-trigger]]:rounded-[6px] [&_[data-select-trigger]]:px-2 [&_[data-select-trigger]]:pr-6 [&_[data-select-trigger]]:text-xs [&>svg]:right-2" value={environment?.id ?? ''} onChange={(e) => setEnvId(e.target.value)}>{!activeEnvs.length && <option value="">{w.noEnvironment}</option>}{activeEnvs.map((env) => <option key={env.id} value={env.id}>{env.name}</option>)}</NativeSelect>
+      <EnvironmentScopeTabs envs={scopeEnvs} current={environment?.id} onSelect={setEnvId} />
       {!isGit && <Button size="sm" className="w-8 rounded-[6px] p-0 text-xs sm:w-auto sm:px-3 has-[>svg:first-child]:pl-0 sm:has-[>svg:first-child]:pl-2" aria-label={w.save} title={w.save} disabled={!editable || !dirty} loading={save.isPending} onClick={() => save.mutate()}>{!save.isPending && <Save />}<span className="hidden sm:inline">{w.save}</span></Button>}
-      <Button size="sm" variant="primary" className="w-8 rounded-[6px] p-0 text-xs sm:w-auto sm:px-3 has-[>svg:first-child]:pl-0 sm:has-[>svg:first-child]:pl-2" aria-label={publishLabel} loading={publish.isPending} disabled={!writable || dirty || busy || !environment} title={dirty ? w.saveFirst : publishLabel} onClick={() => environment?.kind === 'production' ? setConfirm('publish') : publish.mutate(false)}>{!publish.isPending && <Rocket />}<span className="hidden sm:inline">{publishLabel}</span></Button>
+      <Button size="sm" variant="primary" className="w-8 rounded-[6px] p-0 text-xs sm:w-auto sm:px-3 has-[>svg:first-child]:pl-0 sm:has-[>svg:first-child]:pl-2" aria-label={publishLabel} loading={publish.isPending} disabled={!writable || dirty || busy || environment?.status !== 'active'} title={dirty ? w.saveFirst : publishLabel} onClick={() => environment?.kind === 'production' ? setConfirm('publish') : publish.mutate(false)}>{!publish.isPending && <Rocket />}<span className="hidden sm:inline">{publishLabel}</span></Button>
       {production && promotable && <Button size="sm" className="hidden rounded-[6px] text-xs lg:inline-flex" disabled={!writable || dirty || publish.isPending} onClick={() => setConfirm('promote')}>{w.promote}</Button>}
       <Menu><MenuTrigger asChild><Button size="icon-sm" variant="ghost" className="rounded-[6px]" aria-label={w.settings}><MoreHorizontal /></Button></MenuTrigger><MenuContent align="end">
         {production && promotable && <MenuItem className="lg:hidden" disabled={!writable || dirty || publish.isPending} onSelect={() => setConfirm('promote')}>{w.promote}</MenuItem>}
@@ -144,7 +148,8 @@ function Workbench({ org, project, projectName, document, writable }: { org: str
         <MenuItem asChild><Link to="/o/$org/services/$service/settings" params={{ org, service: document.service.id }}>{w.settings}</Link></MenuItem>
       </MenuContent></Menu>
     </header>
-    {(save.error || publish.error || reload.error || envs.error || deployments.error || live.error) && <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-danger/20 bg-danger/5 px-3 py-2 text-xs text-danger-fg"><span className="min-w-0 flex-1">{conflict ? w.conflict : errorText(t, save.error ?? publish.error ?? reload.error ?? envs.error ?? deployments.error ?? live.error)}</span>{conflict && <Button size="sm" className="rounded-[6px] text-xs" variant="ghost" onClick={() => setConfirm('reload')}>{w.reload}</Button>}</div>}
+    {environment?.kind === 'preview' && environment.status !== 'active' && <div className="flex shrink-0 items-center gap-3 border-b border-border-light bg-fill-weak px-3 py-2 text-xs text-description"><span className="min-w-0 flex-1">{environment.status === 'archiving' ? t.preview.archivingBody : environment.status === 'archived' ? t.preview.archivedBody : t.preview.sleepingBody(24)}</span>{writable && ['archived', 'sleeping'].includes(environment.status) && <Button size="sm" className="shrink-0" loading={resume.isPending} onClick={() => resume.mutate()}>{environment.status === 'archived' ? t.preview.resume : t.project.wake}</Button>}</div>}
+    {(resume.error || save.error || publish.error || reload.error || envs.error || deployments.error || live.error) && <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-danger/20 bg-danger/5 px-3 py-2 text-xs text-danger-fg"><span className="min-w-0 flex-1">{conflict ? w.conflict : errorText(t, resume.error ?? save.error ?? publish.error ?? reload.error ?? envs.error ?? deployments.error ?? live.error)}</span>{conflict && <Button size="sm" className="rounded-[6px] text-xs" variant="ghost" onClick={() => setConfirm('reload')}>{w.reload}</Button>}</div>}
     <div className={cn("h-9 shrink-0 border-b border-border-light", sizes.narrow ? "flex" : "hidden")} aria-label={w.title}>{(isGit ? ['code', 'debug'] as const : ['explorer', 'code', 'debug'] as const).map((key) => <button type="button" key={key} aria-pressed={pane === key} onClick={() => setPane(key)} className={cn('flex-1 border-b-2 border-transparent text-xs text-description', pane === key && 'border-primary text-title')}>{isGit && key === 'code' ? w.source : w[key]}</button>)}</div>
     <div ref={panels.container} className="grid min-h-0 min-w-0 flex-1 overflow-hidden" style={{ gridTemplateColumns: sizes.narrow ? "minmax(0,1fr)" : isGit ? `minmax(0,1fr) 7px ${sizes.debug}px` : `${sizes.explorer}px 7px minmax(0,1fr) 7px ${sizes.debug}px`, gridTemplateRows: "minmax(0,1fr)" }} data-testid="worker-panes">
       {!isGit && <aside className={cn('min-h-0 min-w-0 flex-col overflow-auto bg-surface-medium', !sizes.narrow || pane === 'explorer' ? 'flex' : 'hidden')} aria-label={w.files} data-testid="worker-explorer">

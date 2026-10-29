@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+const WorkerHistoryLimit = 5
+
 const (
 	WorkerModeInline = "inline"
 	WorkerModeGit    = "git"

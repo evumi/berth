@@ -8,8 +8,7 @@ import { can, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { PageHeader } from '@/components/common'
 import { CapabilityViews } from '@/components/capability-views'
-import { EnvTabs } from '@/components/env-tabs'
-import { visibleEnvs } from '@/components/preview'
+import { CapabilityEnvTabs as EnvTabs, capabilityEnvironments } from '@/components/capability-env-tabs'
 import { CapabilityGate, useCapabilityToggle } from '@/components/capabilities'
 import { AlarmUsage, AlarmsOff, AlarmsView, CloudflareUsage, QueueDetailView, QueueList, QueueUsage, type QueueCtx } from '@/components/queues'
 import { Button, Spinner } from '@/components/ui/button'
@@ -50,9 +49,9 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
   const search = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
   const { data: envs } = useSuspenseQuery(q.environments(org, project))
-  const shown = visibleEnvs(envs.items)
+  const shown = capabilityEnvironments(envs.items)
   const prod = shown.find((e) => e.kind === 'production')
-  const env = shown.find((e) => e.id === search.env) ?? prod
+  const env = shown.find((e) => e.id === (envs.items.some((old) => old.id === search.env && old.kind === 'preview') ? 'preview' : search.env)) ?? prod
   const queuesOn = caps.queues.enabled
   const alarmsOn = caps.alarms.enabled
   const view: View = search.queue ? 'queues' : (search.view ?? (queuesOn || !alarmsOn ? 'queues' : 'alarms'))
@@ -71,7 +70,7 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
   const usageQueue = search.queue ? detail.data : undefined
   return (
     <>
-      <EnvTabs envs={shown} current={env.id} onSelect={(id) => go({ env: id, view: search.view, queue: search.queue }, true)} />
+      <EnvTabs reset={{ org, project, capability: view === 'alarms' ? 'alarms' : 'queues' }} envs={shown} current={env.id} onSelect={(id) => go({ env: id, view: search.view, queue: search.queue }, true)} />
       <CapabilityViews<View>
           label={t.capPage.queues.title}
           value={view}

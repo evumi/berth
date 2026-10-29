@@ -2,6 +2,7 @@ package previews_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
@@ -84,4 +85,53 @@ func TestWorkerPreviewWakeUsesOnlyThatEnvironmentsPublishedImage(t *testing.T) {
 		t.Fatal("wake changed the editor draft")
 	}
 	w.assertBUntouched()
+}
+
+func TestManualWorkerPreviewUsesProjectIdleLimitButResourcesRemain(t *testing.T) {
+	w := newWorld(t)
+	os := w.db.Org(w.a.org.ID)
+	worker, doc := w.worker()
+	p, err := os.Project(w.ctx, w.a.project.ID)
+	w.must(err)
+	p.PreviewIdleHours = 1
+	w.must(os.UpdateProject(w.ctx, p))
+	preview := &core.Environment{ProjectID: p.ID, Kind: core.EnvPreview, Name: "preview", Status: core.EnvActive, CreatedAt: w.clk.Now(), LastActive: w.clk.Now()}
+	w.must(os.CreateEnvironment(w.ctx, preview))
+	scope := &core.Environment{ID: "env_resources_" + p.ID, ProjectID: p.ID, Kind: core.EnvPreview, Name: "shared-resources", Status: core.EnvActive, CapabilityScope: true, CreatedAt: w.clk.Now()}
+	w.must(os.CreateEnvironment(w.ctx, scope))
+	w.must(os.CreateQueue(w.ctx, &store.Queue{EnvironmentID: scope.ID, Name: "retained", Mode: "pull", BindingServiceIDs: []string{worker.ID}}, 20))
+	w.must(os.CreateDeployment(w.ctx, &core.Deployment{ServiceID: worker.ID, EnvironmentID: preview.ID, Status: core.DeployLive, CommitSHA: doc.Revision, Image: "worker:preview", CreatedAt: w.clk.Now()}))
+	w.clk.Add(59 * time.Minute)
+	w.m.Sweep(w.ctx)
+	got, err := os.Environment(w.ctx, preview.ID)
+	w.must(err)
+	if got.Status != core.EnvActive {
+		t.Fatal("worker expired before project limit")
+	}
+	w.clk.Add(2 * time.Minute)
+	w.m.Sweep(w.ctx)
+	got, err = os.Environment(w.ctx, preview.ID)
+	w.must(err)
+	if got.Status != core.EnvArchived {
+		t.Fatalf("manual worker not reclaimed: %s", got.Status)
+	}
+	kept, err := os.Environment(w.ctx, scope.ID)
+	w.must(err)
+	if kept.Status != core.EnvActive {
+		t.Fatal("shared resources inherited runtime expiry")
+	}
+	_, err = os.Queue(w.ctx, scope.ID, "retained")
+	w.must(err)
+	prod, err := os.Environment(w.ctx, w.a.prod.ID)
+	w.must(err)
+	if prod.Status != core.EnvActive {
+		t.Fatal("production expired")
+	}
+	_, err = w.m.Wake(w.ctx, w.a.org.ID, preview.ID)
+	w.must(err)
+	got, err = os.Environment(w.ctx, preview.ID)
+	w.must(err)
+	if got.Status != core.EnvActive {
+		t.Fatal("manual worker did not resume")
+	}
 }

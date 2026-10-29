@@ -80,6 +80,7 @@ test.describe('Cron page', () => {
     })
     await expect(row(page, 'reindex')).toContainText('每小时第 00 分')
 
+    await page.getByRole('radio', { name: '预览环境', exact: true }).click()
     await page.getByRole('button', { name: c.add }).click()
     await selectOption(d.getByLabel(c.dialog.service), 'svc_web')
     await d.getByLabel(c.dialog.name, { exact: true }).fill('ping')
@@ -87,7 +88,6 @@ test.describe('Cron page', () => {
     await d.getByRole('radio', { name: c.dialog.kindHttp }).click()
     await d.getByRole('radio', { name: 'GET' }).click()
     await d.getByLabel(c.dialog.path).fill('/api/ping')
-    await d.getByRole('switch', { name: c.dialog.previews }).click()
     await d.getByRole('button', { name: zh.common.create }).click()
     await expect(dialog(page)).toHaveCount(0)
     await expect(row(page, 'ping')).toContainText('/api/ping')
@@ -199,15 +199,14 @@ test.describe('Cron page', () => {
 
   test('environments: previews show only the jobs that run there', async ({ page }) => {
     await page.goto(`${PAGE}?cron=on`)
-    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
-    await expect(page).toHaveURL(/env=env_shop_pr42/)
+    await page.getByRole('radio', { name: '预览环境', exact: true }).click()
+    await expect(page).toHaveURL(/env=preview/)
     await expect(page.getByText(c.previewNote)).toBeVisible()
     await expect(row(page, 'smoke-test')).toBeVisible()
     await expect(row(page, 'cleanup')).toHaveCount(0)
-    await expect(row(page, 'smoke-test')).toContainText(c.runStatus.succeeded)
-    // The sleeping preview has no live deployment of web.
-    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr38')
-    await expect(row(page, 'smoke-test')).toContainText(c.paused.no_deployment)
+    await expect(page.getByRole('radiogroup', { name: '能力资源环境' }).getByRole('radio')).toHaveCount(2)
+    await page.getByRole('radio', { name: '生产环境', exact: true }).click()
+    await expect(row(page, 'cleanup')).toBeVisible()
   })
 
   test('viewers read but cannot change or run', async ({ page }) => {

@@ -275,7 +275,7 @@ func TestReadyAppliesEnvironmentUsers(t *testing.T) {
 	if pv.Status != store.ValkeyReady {
 		t.Fatalf("status %s", pv.Status)
 	}
-	previewUser, _ := f.st.Org("org1").ValkeyUser(ctx, f.prev.ID)
+	previewUser, _ := f.st.Org("org1").ValkeyUser(ctx, "env_resources_prj1")
 	cmds := f.agents.commands("nodeA")
 	users := map[string][]string{}
 	for _, c := range cmds {
@@ -378,59 +378,46 @@ func TestPreviewLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.live(t, "nodeA")
-	n0 := len(f.agents.commands("nodeA"))
-	// A new preview: the reconcile creates and applies its user.
+	first, err := f.m.EnvKV(ctx, "org1", "prj1", f.prev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pr2 := &core.Environment{ID: "env_pr2", ProjectID: "prj1", Kind: core.EnvPreview, Name: "pr-2", Status: core.EnvActive}
 	if err := os.CreateEnvironment(ctx, pr2); err != nil {
 		t.Fatal(err)
 	}
-	f.m.Reconcile(ctx)
-	if _, err := os.ValkeyUser(ctx, pr2.ID); err != nil {
+	second, err := f.m.EnvKV(ctx, "org1", "prj1", pr2.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	newUser, _ := os.ValkeyUser(ctx, pr2.ID)
-	oldUser, _ := os.ValkeyUser(ctx, f.prev.ID)
-	applied := false
-	for _, c := range f.agents.commands("nodeA")[n0:] {
-		applied = applied || (c[0] == "ACL" && c[1] == "SETUSER" && c[2] == newUser.Username)
+	if first.User != second.User || first.Password != second.Password || first.Prefix != second.Prefix {
+		t.Fatal("previews did not share resource credentials")
 	}
-	if !applied {
-		t.Fatal("new preview user not applied")
+	if _, err := os.ValkeyUser(ctx, pr2.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatal("created per-PR identity")
 	}
-	// Nothing changed: no ACL traffic.
-	n1 := len(f.agents.commands("nodeA"))
-	f.m.Reconcile(ctx)
-	for _, c := range f.agents.commands("nodeA")[n1:] {
-		if c[0] == "ACL" {
-			t.Fatalf("re-applied without a change: %v", c)
-		}
+	if err := f.m.KVPut(ctx, "org1", "prj1", f.prev.ID, "shared", []byte("retained"), 0); err != nil {
+		t.Fatal(err)
 	}
-	// The preview closes: its user and its keys go.
+	n := len(f.agents.commands("nodeA"))
 	if err := os.UpdateEnvironmentStatus(ctx, f.prev.ID, core.EnvActive, core.EnvDeleted, "", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	f.m.Reconcile(ctx)
-	var del, unlink bool
-	for _, c := range f.agents.commands("nodeA")[n1:] {
-		del = del || (c[0] == "ACL" && c[1] == "DELUSER" && c[2] == oldUser.Username)
-		unlink = unlink || (c[0] == "EVAL" && c[len(c)-1] == UserPrefix(oldUser)+"*")
-	}
-	if !del || !unlink {
-		t.Fatalf("closed preview: deluser %v unlink %v", del, unlink)
-	}
-	if _, err := os.ValkeyUser(ctx, f.prev.ID); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("user row: %v", err)
-	}
-	if kv, _ := f.m.EnvKV(ctx, "org1", "prj1", f.prev.ID); kv != nil {
-		t.Fatal("closed preview still has kv")
-	}
-	// A recreate on another node re-applies everything there.
-	if err := os.UpdateInstanceRouting(ctx, "ins_nodeA", "", core.InstanceStopped, 0); err != nil {
+	if err := f.m.Drop(ctx, "org1", f.prev.ID); err != nil {
 		t.Fatal(err)
 	}
-	f.live(t, "nodeB")
-	if len(f.agents.commands("nodeB")) == 0 {
-		t.Fatal("users not applied on the new node")
+	f.m.Reconcile(ctx)
+	for _, cmd := range f.agents.commands("nodeA")[n:] {
+		if cmd[0] == "EVAL" || cmd[0] == "UNLINK" {
+			t.Fatalf("destructive cleanup: %v", cmd)
+		}
+	}
+	val, err := f.m.KVGet(ctx, "org1", "prj1", pr2.ID, "shared")
+	if err != nil || val.Value != "retained" {
+		t.Fatalf("shared data lost: %+v %v", val, err)
+	}
+	if kv, _ := f.m.EnvKV(ctx, "org1", "prj1", f.prev.ID); kv != nil {
+		t.Fatal("closed deployment has KV access")
 	}
 }
 
@@ -550,7 +537,7 @@ func TestKVBrowser(t *testing.T) {
 	if err != nil || len(page.Items) != 1 || page.Items[0].Key != "user/1" {
 		t.Fatalf("list %+v %v", page, err)
 	}
-	prevUser, err := f.st.Org("org1").ValkeyUser(ctx, f.prev.ID)
+	prevUser, err := f.st.Org("org1").ValkeyUser(ctx, "env_resources_prj1")
 	if err != nil {
 		t.Fatal(err)
 	}

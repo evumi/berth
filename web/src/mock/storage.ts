@@ -1,3 +1,4 @@
+import { capabilityScope } from './capability-scope'
 import type { Domain } from '@/lib/types'
 import type { StorageDomain, StorageObject, StorageView } from '@/lib/storage'
 import * as F from './fixtures'
@@ -44,12 +45,17 @@ export function storageMockView(project: string, environment = 'env_shop_prod', 
   return views.get(key)!
 }
 
+export function resetStoragePreview(project: string) {
+  const v = storageMockView(project, `env_resources_${project}`)
+  for (const bucket of v.buckets) objects.set(bucket.id, [])
+}
+
 export function installStorageMock({ on, json, err, role, flag }: Hooks) {
   const base = '/orgs/:org/projects/:project/storage'
   function view(m: RegExpMatchArray, url: URL): StorageView | Response {
     const project = F.projects.find((p) => p.id === m[2] && p.org_id === m[1])
-    const environment = url.searchParams.get('environment') || F.environments.find((e) => e.project_id === project?.id && e.kind === 'production')?.id
-    if (!project || !environment || !F.environments.some((e) => e.id === environment && e.project_id === project.id)) return err(404, 'not_found', 'Project or environment not found')
+    const environment = project && capabilityScope(project.id, url.searchParams.get('environment'))?.id
+    if (!project || !environment) return err(404, 'not_found', 'Project or environment not found')
     return storageMockView(project.id, environment, flag('storage', 'ready'))
   }
   const register = (method: string, suffix: string, handler: (v: StorageView, m: RegExpMatchArray, b: any, url: URL) => Response) => on(method, base + suffix, (m, b, url) => {

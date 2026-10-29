@@ -18,6 +18,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -33,6 +34,15 @@ type Sealer interface {
 // Get returns the environment's secret name, creating it on first use. Concurrent first uses
 // agree on one value (CreatePlatformSecret keeps the first).
 func Get(ctx context.Context, box Sealer, os store.OrgStore, envID, name string) ([]byte, error) {
+	e, err := os.Environment(ctx, envID)
+	if err != nil {
+		return nil, err
+	}
+	scope, err := capabilityscope.Resolve(ctx, os, e.ProjectID, envID)
+	if err != nil {
+		return nil, err
+	}
+	envID = scope.ID
 	p, err := os.PlatformSecret(ctx, envID, name)
 	if errors.Is(err, core.ErrNotFound) {
 		b := make([]byte, 32)

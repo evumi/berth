@@ -54,15 +54,13 @@ test.describe('queues', () => {
     await expect(page.getByTestId('queue-usage').getByTestId('queue-semantics')).toContainText('2xx')
     await page.getByRole('tab', { name: Q.views.queues, exact: true }).click()
 
-    // PR #42: same names, other numbers.
-    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
-    await expect(page).toHaveURL(/env=env_shop_pr42/)
-    await expect(row(page, 'webhooks-out')).toContainText('7')
-    await expect(row(page, 'webhooks-out')).not.toContainText('248')
-    // PR #38 has never had queues of its own: production's definitions, no messages.
-    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr38')
-    await expect(row(page, 'emails')).toBeVisible()
-    await expect(row(page, 'emails').getByText('12', { exact: true })).toHaveCount(0)
+    // Shared preview starts independently; production definitions are not copied.
+    await page.getByRole('radio', { name: '预览环境', exact: true }).click()
+    await expect(page).toHaveURL(/env=preview/)
+    await expect(row(page, 'emails')).toHaveCount(0)
+    await expect(row(page, 'webhooks-out')).toHaveCount(0)
+    await page.getByRole('radio', { name: '生产环境', exact: true }).click()
+    await expect(row(page, 'webhooks-out')).toContainText('248')
   })
 
   test('create checks the form, sends the settings and opens the new queue', async ({ page }) => {
@@ -105,6 +103,7 @@ test.describe('queues', () => {
     await expect(dialog).toHaveCount(0)
     expect((await lastRequest(page, 'POST', /\/queues$/)).body).toEqual({
       name: 'invoices',
+      binding_service_ids: [],
       mode: 'push',
       consumer_service_id: 'svc_worker',
       path: '/jobs/invoices',
@@ -183,10 +182,10 @@ test.describe('queues', () => {
     await page.getByTestId('queue-usage').getByRole('radio', { name: 'Go' }).click()
     await expect(page.getByTestId('queue-snippet')).toContainText('github.com/evumi/berth/sdk/go/berth')
 
-    // The same queue in PR #42 stays open.
-    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
-    await expect(page).toHaveURL(/env=env_shop_pr42.*queue=emails|queue=emails.*env=env_shop_pr42/)
-    await expect(page.getByTestId('queue-stats')).toContainText('1')
+    // Preview has independent definitions, so a missing queue is explicit.
+    await page.getByRole('radio', { name: '预览环境', exact: true }).click()
+    await expect(page).toHaveURL(/env=preview.*queue=emails|queue=emails.*env=preview/)
+    await expect(page.getByText(Q.detail.notFound('emails'))).toBeVisible()
     // A queue that does not exist says so.
     await page.goto(`${PAGE}?queue=nope`)
     await expect(page.getByText(Q.detail.notFound('nope'))).toBeVisible()

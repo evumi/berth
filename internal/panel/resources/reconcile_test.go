@@ -46,7 +46,7 @@ func (f *fakeCaps) EnvQueues(context.Context, string, string, string) (*agentpb.
 func (f *fakeCaps) CreateQueue(ctx context.Context, org, p, e string, in capabilities.QueueInput, by string) (*capabilities.QueueView, error) {
 	f.creates++
 	f.actors = append(f.actors, by)
-	return nil, f.os.CreateQueue(ctx, &store.Queue{EnvironmentID: e, Name: in.Name, Mode: *in.Mode, ConsumerServiceID: *in.ConsumerServiceID, Path: *in.Path, MaxBatchSize: *in.MaxBatchSize, MaxBatchTimeout: *in.MaxBatchTimeout, Concurrency: *in.Concurrency, MaxAttempts: *in.MaxAttempts, TimeoutSeconds: *in.TimeoutSeconds, RetentionSeconds: *in.RetentionSeconds}, 100)
+	return nil, f.os.CreateQueue(ctx, &store.Queue{EnvironmentID: e, BindingServiceIDs: *in.BindingServiceIDs, Name: in.Name, Mode: *in.Mode, ConsumerServiceID: *in.ConsumerServiceID, Path: *in.Path, MaxBatchSize: *in.MaxBatchSize, MaxBatchTimeout: *in.MaxBatchTimeout, Concurrency: *in.Concurrency, MaxAttempts: *in.MaxAttempts, TimeoutSeconds: *in.TimeoutSeconds, RetentionSeconds: *in.RetentionSeconds}, 100)
 }
 
 type fakeStorage struct {
@@ -59,6 +59,9 @@ type fakeStorage struct {
 }
 
 func (f *fakeStorage) Get(_ context.Context, o, p, e string) (*objectstorage.View, error) {
+	if f.views[e] == nil {
+		f.views[e] = &objectstorage.View{Status: "ready"}
+	}
 	return f.views[e], nil
 }
 func (f *fakeStorage) CreateBucket(_ context.Context, o, p, e string, in objectstorage.BucketInput, by string) (*objectstorage.Bucket, error) {
@@ -108,7 +111,7 @@ func fixture(t *testing.T) (*Manager, *core.Service, *core.Environment, *core.En
 		t.Fatal(err)
 	}
 	caps := &fakeCaps{os: os, ready: true}
-	storage := &fakeStorage{views: map[string]*objectstorage.View{prod.ID: {Enabled: true, Status: "ready"}, preview.ID: {Enabled: true, Status: "ready"}}}
+	storage := &fakeStorage{views: map[string]*objectstorage.View{prod.ID: {Enabled: true, Status: "ready"}, "env_resources_p": {Enabled: true, Status: "ready"}}}
 	return &Manager{Store: st, Capabilities: caps, Storage: storage, Timeout: 25 * time.Millisecond, PollInterval: time.Millisecond}, svc, prod, preview, caps, storage
 }
 func config(t *testing.T, s string) *berthjson.Config {
@@ -131,10 +134,10 @@ func TestManualPreviewIsolationAndCreateOnly(t *testing.T) {
 	if caps.creates != 2 || storage.creates != 2 || storage.binds != 2 {
 		t.Fatalf("creates: queues=%d buckets=%d bindings=%d", caps.creates, storage.creates, storage.binds)
 	}
-	if storage.views[prod.ID].Buckets[0].Name == storage.views[prev.ID].Buckets[0].Name {
+	if storage.views[prod.ID].Buckets[0].Name == storage.views["env_resources_p"].Buckets[0].Name {
 		t.Fatal("shared bucket")
 	}
-	q, _ := caps.os.Queue(ctx, prev.ID, "jobs")
+	q, _ := caps.os.Queue(ctx, "env_resources_p", "jobs")
 	if q.ConsumerServiceID != s.ID {
 		t.Fatal("self unresolved")
 	}
@@ -143,7 +146,7 @@ func TestManualPreviewIsolationAndCreateOnly(t *testing.T) {
 	if e := m.Reconcile(ctx, deployment("org", s, prev), s, prev, c, func(s string) { warnings = append(warnings, s) }); e != nil {
 		t.Fatal(e)
 	}
-	q, _ = caps.os.Queue(ctx, prev.ID, "jobs")
+	q, _ = caps.os.Queue(ctx, "env_resources_p", "jobs")
 	if len(warnings) != 1 || q.Concurrency == c.Queues[0].Concurrency {
 		t.Fatal("existing queue mutated or no warning")
 	}
@@ -180,7 +183,7 @@ func TestRequiredResourceFailures(t *testing.T) {
 	})
 	t.Run("binding differs", func(t *testing.T) {
 		m, s, _, e, _, storage := fixture(t)
-		storage.views[e.ID].Bindings = []objectstorage.Binding{{ServiceID: s.ID, Bucket: "other", Permission: "write", Status: "active"}}
+		storage.views["env_resources_p"].Bindings = []objectstorage.Binding{{ServiceID: s.ID, Bucket: "other", Permission: "write", Status: "active"}}
 		if err := m.Reconcile(context.Background(), deployment("org", s, e), s, e, config(t, `{"buckets":[{"name":"uploads"}]}`), nil); err == nil || storage.binds != 0 {
 			t.Fatal("different binding accepted or mutated")
 		}
@@ -247,7 +250,7 @@ func TestRetryFailedEnabledInfrastructure(t *testing.T) {
 		t.Fatal(err)
 	}
 	caps.recoverFailed = true
-	storage.views[env.ID].Status = "failed"
+	storage.views["env_resources_p"].Status = "failed"
 	cfg := config(t, `{"capabilities":["kv","storage"]}`)
 	if err := m.Reconcile(ctx, deployment("org", s, env), s, env, cfg, nil); err != nil {
 		t.Fatal(err)
@@ -259,12 +262,12 @@ func TestRetryFailedEnabledInfrastructure(t *testing.T) {
 
 func TestResourceCreationRecordsStorageOwner(t *testing.T) {
 	m, s, _, env, _, storage := fixture(t)
-	storage.views[env.ID].Enabled = false
+	storage.views["env_resources_p"].Enabled = false
 	err := m.Reconcile(context.Background(), deployment("org", s, env), s, env, config(t, `{"buckets":[{"name":"uploads"}]}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if storage.views[env.ID].OwnerServiceID != s.ID || storage.views[env.ID].Buckets[0].OwnerServiceID != s.ID {
+	if storage.views["env_resources_p"].OwnerServiceID != s.ID || storage.views["env_resources_p"].Buckets[0].OwnerServiceID != s.ID {
 		t.Fatal("resource creation omitted ownership")
 	}
 }

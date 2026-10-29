@@ -1551,26 +1551,11 @@ export const alarmData: Record<string, MockAlarmState> = {
   env_shop_pr42: { target: null, pending: pending(2, 9), dead: [], deliveries: [], delivered_1h: 0, failed_1h: 0 },
 }
 
-function previewOf(envId: string): string | undefined {
-  const e = environments.find((x) => x.id === envId)
-  return e && e.kind === 'preview' ? environments.find((x) => x.project_id === e.project_id && x.kind === 'production')?.id : undefined
-}
-
-/** An environment's queues: a preview with none yet starts from production's definitions. */
+/** Preview definitions are independent from production. */
 export function queueEnv(envId: string): Map<string, MockQueueState> {
-  const have = queueData[envId]
-  if (have) return have
-  const prod = previewOf(envId)
-  const m = new Map<string, MockQueueState>()
-  for (const [k, v] of (prod && queueData[prod]) || []) m.set(k, qstate({ ...v, ready: 0, in_flight: 0, delayed: 0, delivered_1h: 0, failed_1h: 0, series: qseries(0, 0, 0), deliveries: [], dlq: [], messages: new Map() }))
-  return (queueData[envId] = m)
+  return (queueData[envId] ??= new Map())
 }
 
-/** An environment's alarms: a preview starts with production's target and nothing pending. */
 export function alarmEnv(envId: string): MockAlarmState {
-  const have = alarmData[envId]
-  if (have) return have
-  const prod = previewOf(envId)
-  const target = prod ? alarmData[prod]?.target : null
-  return (alarmData[envId] = { target: target ? { ...target } : null, pending: [], dead: [], deliveries: [], delivered_1h: 0, failed_1h: 0 })
+  return (alarmData[envId] ??= { target: null, pending: [], dead: [], deliveries: [], delivered_1h: 0, failed_1h: 0 })
 }

@@ -152,3 +152,15 @@ func TestDispatcherKVURL(t *testing.T) {
 		t.Fatalf("no kv_gateway flag: %v", got.GetEnv())
 	}
 }
+
+func TestPreviewD2URLUsesLocalConfigGateway(t *testing.T) {
+	d := &dispatcher{config: &fakeConfig{urls: map[string]string{"berth-preview": "http://172.20.0.1:7300"}}}
+	req := &agentpb.RunContainer{ConfigGateway: true, Network: "berth-preview", Env: map[string]string{"LIBSQL_URL": "http://berth-d2-gateway.invalid/v1/d2", "LIBSQL_AUTH_TOKEN": "scope-jwt"}}
+	got := d.withConfigURL(context.Background(), req)
+	if got.Env["LIBSQL_URL"] != "http://172.20.0.1:7300/v1/d2" || got.Env["LIBSQL_AUTH_TOKEN"] != "scope-jwt" {
+		t.Fatal("D2 gateway variables incorrect")
+	}
+	if req.Env["LIBSQL_URL"] != "http://berth-d2-gateway.invalid/v1/d2" {
+		t.Fatal("dispatch input mutated")
+	}
+}

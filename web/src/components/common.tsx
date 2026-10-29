@@ -325,6 +325,7 @@ export function Segmented<V extends string>({
   size?: 'sm' | 'md'
   'aria-label'?: string
 }) {
+  const refs = React.useRef<(HTMLButtonElement | null)[]>([])
   return (
     <div
       role="radiogroup"
@@ -335,11 +336,20 @@ export function Segmented<V extends string>({
         className,
       )}
     >
-      {options.map((o) => (
+      {options.map((o, index) => (
         <button
           key={o.value}
+          ref={element => { refs.current[index] = element }}
           type="button"
           role="radio"
+          tabIndex={value === o.value ? 0 : -1}
+          onKeyDown={event => {
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : event.key === 'ArrowRight' ? (index + 1) % options.length : event.key === 'ArrowLeft' ? (index + options.length - 1) % options.length : -1
+            if (next < 0) return
+            event.preventDefault()
+            onChange(options[next]!.value)
+            refs.current[next]?.focus()
+          }}
           aria-checked={value === o.value}
           onClick={() => onChange(o.value)}
           className={cn(

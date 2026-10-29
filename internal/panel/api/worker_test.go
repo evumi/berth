@@ -272,7 +272,7 @@ func TestWorkerWithoutDatabase(t *testing.T) {
 	}
 }
 
-func TestWorkerCreatesVisibleOwnedD2(t *testing.T) {
+func TestWorkerCreatesVisibleSharedD2(t *testing.T) {
 	h := newHarness(t)
 	world := setupWorld(t, h)
 	var project struct {
@@ -288,15 +288,15 @@ func TestWorkerCreatesVisibleOwnedD2(t *testing.T) {
 	world.owner.must(200, "GET", root+"/services", nil, &services)
 	var db core.Service
 	for _, s := range services.Items {
-		if s.OwnerServiceID == doc.Service.ID {
+		if s.Source.DatabaseKind == "libsql" {
 			db = s
 		}
 	}
 	if db.ID == "" || db.Source.DatabaseKind != "libsql" {
-		t.Fatalf("owned D2 not visible: %+v", services.Items)
+		t.Fatalf("shared D2 not visible: %+v", services.Items)
 	}
 	world.owner.must(409, "DELETE", root+"/d2/bindings/"+doc.Service.ID, nil, nil)
-	// It goes with the Worker, never on its own.
+	// A Worker cannot lose its fixed D2 binding, including through generic service APIs.
 	world.owner.must(409, "PUT", root+"/d2", map[string]bool{"enabled": false}, nil)
 	world.owner.must(409, "DELETE", "/orgs/"+world.orgA+"/services/"+db.ID, nil, nil)
 }

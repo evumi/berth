@@ -1,4 +1,5 @@
 import { isClusteredDatabase } from '@/lib/database-cluster'
+import { capabilityScope } from './capability-scope'
 import { installNodeCleanupMock } from './node-cleanup'
 import { installAccountsMock } from './accounts'
 import { installWorkerMock } from './worker'
@@ -6,7 +7,7 @@ import { blogAppFiles } from './worker-app'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
-import { installStorageMock, storageMockView } from './storage'
+import { installStorageMock, storageMockView, resetStoragePreview } from './storage'
 import { d2Enabled, enableD2, installD2Mock } from './d2'
 import { certificateRecords } from './certificates'
 import { nodeMemoryAt, nodeMemorySeries } from './node-memory'
@@ -859,12 +860,28 @@ on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
   return json(200, capView(p.id))
 })
 
+on('POST', '/orgs/:org/projects/:project/capabilities/:name/reset-preview', (m, b, url) => {
+  const p = capProject(m)
+  if (!p) return err(404, 'not_found', 'project not found')
+  if (roleOverride && roleOverride !== 'owner') return err(403, 'forbidden', 'owners only')
+  if (b?.confirm !== p.name || b?.scope !== 'preview' || url.searchParams.has('environment')) return err(422, 'invalid', 'confirm preview and project name')
+  const env = capabilityScope(p.id, 'preview')!.id
+  switch (m[3]) {
+    case 'kv': F.kvData[env] = new Map(); break
+    case 'queues': for (const q of F.queueEnv(env).values()) Object.assign(q, { ready: 0, in_flight: 0, delayed: 0, delivered_1h: 0, failed_1h: 0, deliveries: [], dlq: [], messages: new Map(), series: [] }); break
+    case 'alarms': Object.assign(F.alarmEnv(env), { pending: [], dead: [], deliveries: [], delivered_1h: 0, failed_1h: 0 }); break
+    case 'storage': resetStoragePreview(p.id); break
+    default: return err(503, 'unavailable', 'Reset is not simulated for this capability')
+  }
+  return json(204, undefined)
+})
+
 const KV = '/orgs/:org/projects/:project/environments/:env/kv'
 const b64ToUtf8 = (s: string) => new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(s), (ch) => ch.charCodeAt(0)))
 const b64Size = (s: string) => Math.floor((s.replace(/=+$/, '').length * 3) / 4)
 function kvStore(m: RegExpMatchArray): Map<string, F.KvEntry> | Response {
   const p = capProject(m)
-  const e = F.environments.find((x) => x.id === m[3] && x.project_id === m[2])
+  const e = capabilityScope(m[2]!, m[3])
   if (!p || !e) return err(404, 'not_found', 'environment not found')
   if (!F.capsOf(p.id).kv) return err(404, 'capability_disabled', 'kv is not enabled for this project')
   if (F.capsOf(p.id).valkey.status !== 'ready') return err(503, 'unavailable', 'the Valkey instance is not ready')
@@ -954,7 +971,7 @@ const Q_RANGES = {
 /** The environment, after the capability, role and Valkey checks a route asks for. */
 function qctx(m: RegExpMatchArray, cap: 'queues' | 'alarms', opts: { write?: boolean; data?: boolean } = {}): { envId: string; project: string } | Response {
   const p = capProject(m)
-  const e = F.environments.find((x) => x.id === m[3] && x.project_id === m[2])
+  const e = capabilityScope(m[2]!, m[3])
   if (!p || !e) return err(404, 'not_found', 'environment not found')
   const c = F.capsOf(p.id)
   if (!c[cap]) return err(404, 'capability_disabled', `${cap} is not enabled for this project`)
@@ -1241,9 +1258,7 @@ function cronSettle(r: F.CronRunRow) {
 function cronScope(m: RegExpMatchArray, envId?: string | null): { p: (typeof F.projects)[number]; env: (typeof F.environments)[number] } | Response {
   const p = capProject(m)
   if (!p) return err(404, 'not_found', 'project not found')
-  const env = envId
-    ? F.environments.find((e) => e.id === envId && e.project_id === p.id && e.status !== 'deleted')
-    : F.environments.find((e) => e.project_id === p.id && e.kind === 'production')
+  const env = capabilityScope(p.id, envId)
   if (!env) return err(404, 'not_found', 'environment not found')
   return { p, env }
 }
@@ -1287,9 +1302,7 @@ function cronJobsIn(project: string, env: (typeof F.environments)[number]) {
   return F.cronJobs
     .filter((j) => j.project_id === project)
     .filter((j) =>
-      env.kind === 'production'
-        ? j.source === 'ui' || j.environment_id === env.id
-        : j.previews && (j.source === 'ui' || j.environment_id === env.id),
+      j.environment_id ? j.environment_id === env.id : env.kind === 'production' || j.previews,
     )
     .sort((a, b) => svcName(a.service_id).localeCompare(svcName(b.service_id)) || a.name.localeCompare(b.name))
 }
@@ -1339,7 +1352,7 @@ on('GET', CRON + '/jobs', (m, _b, url) => {
   return list(cronJobsIn(sc.p.id, sc.env).map((j) => cronView(j, sc.env.id)))
 })
 on('POST', CRON + '/jobs', (m, b) => {
-  const sc = cronScope(m)
+  const sc = cronScope(m, b?.environment_id)
   if (sc instanceof Response) return sc
   if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
   if (!F.capsOf(sc.p.id).cron) return err(404, 'capability_disabled', 'cron is not enabled for this project')
@@ -1356,12 +1369,12 @@ on('POST', CRON + '/jobs', (m, b) => {
     project_id: sc.p.id,
     service_id: svc.id,
     source: 'ui',
-    environment_id: '',
-    previews: false,
+    environment_id: sc.env.id,
     enabled: true,
     created_at: now,
     updated_at: now,
     ...(v as Pick<F.CronJobRow, 'name' | 'schedule' | 'target' | 'timeout_seconds'>),
+    previews: sc.env.kind === 'preview',
   }
   F.cronJobs.push(job)
   return json(201, cronView(job, sc.env.id))

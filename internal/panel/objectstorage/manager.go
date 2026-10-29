@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/store"
@@ -60,7 +61,7 @@ func (m *Manager) scope(ctx context.Context, org, project, env string) (store.Or
 			}
 		}
 	}
-	e, err := os.Environment(ctx, env)
+	e, err := capabilityscope.Resolve(ctx, os, project, env)
 	if err != nil {
 		return nil, nil, nil, err
 	}

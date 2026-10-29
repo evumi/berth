@@ -13,8 +13,7 @@ import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { ErrorState, PageHeader, Segmented } from '@/components/common'
 import { CapabilityViews } from '@/components/capability-views'
-import { EnvTabs } from '@/components/env-tabs'
-import { visibleEnvs } from '@/components/preview'
+import { CapabilityEnvTabs as EnvTabs, capabilityEnvironments } from '@/components/capability-env-tabs'
 import { CapabilityGate } from '@/components/capabilities'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
@@ -59,15 +58,15 @@ function KvView({ org, project, caps, canWrite }: { org: string; project: string
   const search = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
   const { data: envs } = useSuspenseQuery(q.environments(org, project))
-  const shown = visibleEnvs(envs.items)
+  const shown = capabilityEnvironments(envs.items)
   const prod = shown.find((e) => e.kind === 'production')
-  const env = shown.find((e) => e.id === search.env) ?? prod
+  const env = shown.find((e) => e.id === (envs.items.some((old) => old.id === search.env && old.kind === 'preview') ? 'preview' : search.env)) ?? prod
   const select = (id: string) => navigate({ search: id === prod?.id ? {} : { env: id }, replace: true })
   const [view, setView] = React.useState<'data' | 'connect'>('data')
   const st = caps.valkey.status
   return (
     <>
-      <EnvTabs envs={shown} current={env?.id} onSelect={select} />
+      <EnvTabs reset={{ org, project, capability: 'kv' }} envs={shown} current={env?.id} onSelect={select} />
       <CapabilityViews value={view} onChange={setView} label={t.capPage.kv.title} options={[
         { value: 'data', label: t.capabilityViews.data },
         { value: 'connect', label: t.capabilityViews.connect },

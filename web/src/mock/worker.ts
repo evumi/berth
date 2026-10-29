@@ -54,6 +54,10 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
       if (scenario === 'compare-many') for (let index = 0; index < 105; index++) F.deployments.push(deployment(`dep_worker_older_${index}`, old.revision, 'superseded', new Date(Date.parse('2026-10-27T09:00:00Z') - index * 60_000).toISOString()))
     } else F.deployments.unshift({ id: 'dep_functions_preview', org_id: 'org_harbor', project_id: 'prj_shop', service_id: doc.service.id, environment_id: preview.id, status: 'live', trigger: 'manual', commit_sha: doc.mode === 'git' ? 'a'.repeat(40) : doc.revision, image: 'berth/functions:mock', created_at: now() })
   }
+  if (flag('worker', 'off') === 'archived') {
+    const preview = F.environments.find(e => e.project_id === 'prj_shop' && e.name === 'preview')
+    if (preview) preview.status = 'archived'
+  }
   const base = '/orgs/:org/projects/:project/worker'
   const register = (method: string, suffix: string, handler: (m: RegExpMatchArray, b: any, doc?: WorkerDocument) => Response) => on(method, base + suffix, (m, b) => {
     if (!F.projects.some((p) => p.id === m[2] && p.org_id === m[1])) return err(404, 'not_found', 'Project not found')
@@ -80,7 +84,7 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
     versions.get(m[2]!)!.unshift({ ...sourceOf(saved), revision: saved.revision, created_at: now() })
     return json(200, saved)
   })
-  register('GET', '/versions', (m) => json(200, { items: versions.get(m[2]!) ?? [] }))
+  register('GET', '/versions', (m) => json(200, { items: (versions.get(m[2]!) ?? []).slice(0, 5) }))
   register('GET', '/versions/:revision', (m) => { const version = versions.get(m[2]!)?.find((item) => item.revision === m[3]); return version ? json(200, version) : err(404, 'not_found', 'Version not found') })
   register('POST', '/deploy', (m, b, doc) => {
     if (doc!.mode !== 'git' && b.revision !== doc!.revision) return err(409, 'conflict', 'Save the current revision first')

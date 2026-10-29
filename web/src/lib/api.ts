@@ -394,6 +394,8 @@ export const api = {
       method: 'PUT',
       body: enabled || confirm === undefined ? { enabled } : { enabled, confirm },
     }),
+  resetPreviewData: (org: string, project: string, name: 'kv' | 'queues' | 'alarms' | 'storage' | 'd2', confirm: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/capabilities/${id(name)}/reset-preview`, { method: 'POST', body: { confirm, scope: 'preview' } }),
   d2: (org: string, project: string, env: string) =>
     request<D2View>(`${o(org)}/projects/${id(project)}/d2`, { query: { environment: env } }),
   setD2: (org: string, project: string, enabled: boolean) =>

@@ -61,7 +61,7 @@ func (o *Orchestrator) DeleteService(ctx context.Context, orgID, serviceID strin
 		return rep, err
 	}
 	for _, child := range children {
-		if child.OwnerServiceID != svc.ID {
+		if child.OwnerServiceID != svc.ID || child.Platform == core.PlatformD2 {
 			continue
 		}
 		childRep, err := o.DeleteService(ctx, orgID, child.ID)
@@ -399,6 +399,9 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 	if err != nil {
 		return err
 	}
+	if env.CapabilityScope {
+		return core.ErrConflict
+	}
 	svcs, err := os.Services(ctx, env.ProjectID)
 	if err != nil {
 		return fmt.Errorf("list services: %w", err)
@@ -412,7 +415,7 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 		pin, _ := os.VolumeNode(ctx, svc.ID, env.ID)
 		for n := range got {
 			nodes[n] = true
-			if len(svc.Volumes) > 0 || pin != "" {
+			if svc.Platform != core.PlatformD2 && (len(svc.Volumes) > 0 || pin != "") {
 				if err := o.queueCleanup(n, cleanupItem{kind: core.RemoveVolumesKind, org: orgID, svc: svc.ID, env: env.ID}); err != nil {
 					return fmt.Errorf("persist preview volume cleanup: %w", err)
 				}
@@ -431,6 +434,9 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 	}
 	stopErr := o.StopEnvironment(ctx, orgID, envID)
 	for _, svc := range svcs {
+		if svc.Platform == core.PlatformD2 {
+			continue
+		}
 		// The pin goes with the volumes: a reopened preview starts on new ones, anywhere.
 		if err := os.SetVolumeNode(ctx, svc.ID, env.ID, ""); err != nil && !errors.Is(err, core.ErrNotFound) {
 			o.log.Warn("release the volume pin of a closed preview", "environment", env.ID, "err", err)

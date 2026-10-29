@@ -230,6 +230,56 @@ func TestLibSQLMissingKeyFailsClosed(t *testing.T) {
 	}
 }
 
+func TestSharedD2RetriesFailedProvisioningWithoutReplacingLiveDatabase(t *testing.T) {
+	for _, status := range []core.DeployStatus{core.DeployFailed, core.DeployCancelled, core.DeployQueued, core.DeployLive} {
+		t.Run(string(status), func(t *testing.T) {
+			ctx := context.Background()
+			f := setup(t)
+			db := &core.Service{ID: ids.New(ids.Service), ProjectID: f.project.ID, Name: "d2", Slug: "d2", Platform: core.PlatformD2, Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "libsql"}}
+			db.Defaults()
+			if err := f.m.Create(ctx, f.ms, f.org, db, CreateOptions{LinkTo: []string{f.app.ID}}); err != nil {
+				t.Fatal(err)
+			}
+			scope, err := f.os.Environment(ctx, "env_resources_"+f.project.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: db.ID, EnvironmentID: scope.ID, Status: status, Image: "libsql:first", CreatedAt: time.Now().Add(-time.Hour)}
+			if err := f.os.CreateDeployment(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if status == core.DeployFailed || status == core.DeployCancelled {
+				want = 2
+			}
+			if status == core.DeployLive {
+				// A failed newer deployment does not make a serving database disappear.
+				if err := f.os.CreateDeployment(ctx, &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: db.ID, EnvironmentID: scope.ID, Status: core.DeployFailed, CreatedAt: time.Now()}); err != nil {
+					t.Fatal(err)
+				}
+				want = 2
+			}
+			for range 2 {
+				if err := f.m.PrepareDeploy(ctx, f.os, f.app, f.preview); err != nil {
+					t.Fatal(err)
+				}
+			}
+			deps, err := f.os.Deployments(ctx, db.ID, scope.ID, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(deps) != want {
+				t.Fatalf("got %d deployments, want %d", len(deps), want)
+			}
+			if status == core.DeployFailed || status == core.DeployCancelled {
+				if deps[0].Status != core.DeployQueued {
+					t.Fatalf("retry not queued: %+v", deps[0])
+				}
+			}
+		})
+	}
+}
+
 func TestQueryTokenAccessAndExpiry(t *testing.T) {
 	f := setup(t)
 	db := f.newDB(t, "libsql")

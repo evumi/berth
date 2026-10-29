@@ -103,6 +103,27 @@ Variables belong to (project, environment) and optionally a single service.
   `berth-<orgid>-<serviceid>-<envid>-<name>`, built from server-side ids only, so no two
   services, environments or orgs ever share a volume.
 
+### Project capability scopes
+
+Deployment environments retain independent containers, variables, networks and ordinary volumes.
+Project capabilities have exactly two scopes: production and shared preview. Every PR, manual,
+Compose and Docker preview resolves to the project’s canonical `env_resources_<projectID>` row
+(`capability_scope=true`). It is hidden from deployment environment lists, excluded from preview
+quotas and idle reclamation, and cannot accept ordinary application deployments. Production
+identities remain unchanged. All tenant lookups still use the org-scoped store.
+
+KV ACL prefixes, queue definitions/data, alarm targets/data, signing/encryption identities,
+object buckets/bindings, D2 and Cron definitions resolve through `capabilityscope.Resolve`.
+Shared data survives application deletion, PR closure and preview runtime expiry. There is no
+scheduled reset. Owners can explicitly reset preview KV, queues, alarms, storage or D2 through
+the dedicated API, after confirming the project name and preview scope. Stop writers first:
+cleanup does not quiesce running applications. KV preserves queue/alarm internals; queue/alarm
+resets preserve definitions and bindings; storage empties source buckets but retains replica
+copies, buckets and policies; D2 drops user schema/data in a transaction and requires migrations
+again. Resets preserve credentials. Failures may leave partial cleanup for multi-key/bucket
+operations; clients do not automatically retry. Ordinary resource quotas and key/message TTLs
+still apply. See `docs/CAPABILITY-SCOPES.md` for rollout and retained legacy data.
+
 ## 3. Deploy flow (zero downtime, all source types)
 
 The orchestrator (`internal/panel/deploy`) drives a deployment through these states:
@@ -1956,8 +1977,8 @@ in `internal/agent/eastwest/iptables.go`. API contract in API.md "Project capabi
   to Valkey. A user is created on first use (an instance starting in the environment, the agent
   push, the Valkey becoming ready) and applied at once when the Valkey runs; the reconcile
   (every 30 s) re-applies when the set of users or the container changed (a new preview, a
-  recreate), and for an environment that is gone (a closed preview) runs `ACL DELUSER` (which
-  disconnects its clients) and a Lua `SCAN`/`UNLINK` of `e:<env>:*`, then deletes the row.
+  recreate), and revokes legacy closed-preview users with `ACL DELUSER`. Legacy key data and
+  credential rows remain for recovery; canonical preview ACL/data survive runtime removal.
 - **Lifecycle**: turning on the first of kv/queues/alarms creates the service, the row
   (`provisioning`) and a queued production deployment in one transaction and kicks the
   orchestrator. `deploy.Hooks.Finished` (chained after notifications): live → apply all users,
@@ -2029,8 +2050,8 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
 "Cron".
 
 - **Store** (migration 0022, org-scoped, every method in the cross-tenant test): `cron_jobs`
-  (definition; `environment_id` NULL for UI jobs, the declaring environment for file jobs; unique
-  per (service, environment, name)), `cron_runs` (+ `cron_run_logs`, the last 256 KB of output),
+  (definition; `environment_id` identifies production or the canonical preview scope for
+  both UI and file jobs; unique per (service, scope, name, UI/file source)), `cron_runs` (+ `cron_run_logs`, the last 256 KB of output),
   `cron_cursors` (the last schedule slot handled per (job, environment)),
   `deployment_job_configs` (the parsed berth.json/vercel.json of a deployment),
   `env_platform_secrets` (`BERTH_SIGNING_SECRET`, `CRON_SECRET`, sealed with the org DEK,
@@ -2053,14 +2074,15 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   parses them again and stores the config with the deployment; a rollback, or a failover that
   reuses the live image, copies the config of the deployment it restores. When a deployment
   goes **live** (`deploy.Hooks.Finished`), `SyncFileCronJobs` makes the file jobs of (service,
-  environment) equal to the declared crons (same name keeps the id, runs and cursor; a changed
+  capability scope) equal to the latest declared crons (same name keeps the id, runs and cursor; a changed
   schedule resets the cursor). A deployment that declared nothing (image sources, older agents)
   leaves them. UI jobs are independent of deployments. File jobs are read-only in the API (409
   `read_only`).
 - **Scheduler** (`cron.Manager.Run`, one goroutine): each new minute it evaluates every
-  (job, environment) pair of every project with jobs. Pairs: UI jobs apply to production and,
-  with `previews`, to each preview; file jobs to their environment (a preview's only with
-  `previews`). For a pair, the cursor (or the job's last change, at most the previous minute)
+  (job, scope) pair of every project with jobs. UI and file definitions belong to production
+  or shared preview. Preview jobs choose the active environment with the newest live service deployment (ID breaks ties);
+  the shared cursor and unfinished-run check prevent per-PR fanout and replay on target changes.
+  For a pair, the cursor (or the job's last change, at most the previous minute)
   gives `next = Next(cursor)`; when `next <= slot` the slot is due: a pair that cannot run
   (`paused_reason`: capability off, job disabled, no live deployment, sleeping or pending
   preview, a stateful service with volumes for command jobs, no port for HTTP jobs) only moves
@@ -2234,9 +2256,10 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
   `_alarms` row in `queues`: a service and a path), retried 6 times from 2 s, then kept in its
   DLQ. Without a target due alarms wait.
 - **Store** (migration 0023, org-scoped, every method in the cross-tenant test): `queues` (per
-  environment; `consumer_service_id` set to NULL when the service is deleted; a preview gets a
-  copy of production's rows when it is created, through the preview config hooks, and loses them
-  when it is closed). The message key is Cron's `env_platform_secrets` (0022) row
+  capability scope; `consumer_service_id` set to NULL and its binding removed when a service
+  is deleted). Preview definitions start empty and survive PR closure. `bindings` supports
+  multiple application IDs, injected as `BERTH_QUEUE_BINDINGS`; this is an injection convenience,
+  not an ACL. One push consumer remains configured per queue; pull consumers compete, not broadcast. The message key is Cron's `env_platform_secrets` (0022) row
   `QUEUE_MESSAGE_KEY` (0023 rebuilds the table to allow the name), made and read through
   `internal/panel/envsecrets` like `BERTH_SIGNING_SECRET` and `CRON_SECRET`. Quota: 20
   queues per environment (the alarm target not counted); messages and alarms per environment and
@@ -2474,19 +2497,17 @@ credentials, link variables, backups and the workbench reuse the database code. 
 lock serializes enable, disable and binding changes. Enable holds the org quota lock across the quota
 check and the insert. Template installs call `Attach` inside their own transaction, so the
 template's Worker and its D2 binding commit together or not at all. Blank Worker creation
-with `d2: true` uses the same transaction. A newly created database records its immutable
-`services.owner_service_id`; the owner's binding cannot be removed. Service deletion
-recursively tears down owned services before deleting the owner row, retaining tombstones
-on failure for retry. Existing resources do not acquire ownership merely by being bound.
+with `d2: true` uses the same transaction. Worker bindings are always locked, including bindings to an existing D2 service. Application
+removal drops only that binding; D2 remains project-owned.
 
-Unlike the Valkey and object storage, D2 runs in every environment. The preview manager
-deploys it like a regular database. A preview gets fresh credentials and an empty volume on
-its first deployment, and preview teardown and archive remove that volume with the rest of
-the environment. Enabling D2 deploys it to production and every running preview; sleeping
-and archived previews get theirs when they wake. Bound services receive `LIBSQL_URL` and
-`LIBSQL_AUTH_TOKEN` per environment through `PrepareDeploy`; the values never appear in the
-D2 view. Disable unbinds every service, then deletes the service through the normal
-teardown, which removes every environment's volume.
+D2 runs in production and the canonical shared preview resource environment only. It is never
+recreated per PR. Bound production services use the normal database address; preview services
+receive an agent-local `/v1/d2` gateway URL and the shared preview JWT. The gateway selects a
+fixed D2 backend from the caller's network configuration, permits stateless libSQL protocol
+paths only, and never accepts an arbitrary upstream URL. It preserves production/project
+isolation. Loopback backends are valid only on the owning node; remote backends use node
+addresses. Disabling D2 is blocked while a Worker is bound. Removing all ordinary bindings does
+not delete data. Explicit database/capability deletion remains a separate destructive action.
 
 ## 26. Project Workers
 
@@ -2494,7 +2515,16 @@ A `worker` service uses an editor source snapshot rather than Git. `worker_proje
 one immutable `worker_versions` document; saves compare the expected revision and hash sorted
 files, dependency declarations and database mode. Deployments pin this SHA256 in `commit_sha`.
 Automatic restarts retain the live revision; they never publish the current draft. Every query
-is org-scoped. Project/service deletion cascades source versions.
+is org-scoped. Project/service deletion cascades source versions. History lists at most the latest five revisions.
+Source and lockfile blobs older than five are pruned transactionally, except the current draft
+and revisions required by live/in-progress deployments. These safety references are pruned after
+release. Previously published comparisons require retained snapshots; missing snapshots are not
+reconstructed from drafts. Pruning releases SQLite pages for reuse, without automatic VACUUM.
+
+Manual Worker previews use the project's `preview_idle_hours`, just like service previews.
+Successful invocation updates activity; expiry reclaims instances and dedicated volumes. Explicit
+resume restores only images already published in that manual preview, never unrelated services
+or a newer draft. Shared capability data is retained until an explicit manual reset.
 
 A Worker with `source.repo_url` is a Git full-stack app. Its immutable WorkerDocument has
 `mode: git` and fixed database settings; its deployment SHA is a Git commit, never the
@@ -2518,7 +2548,7 @@ resolution. The hook uses existing capability/storage managers with the deployme
 org scope; ensure attempts have value-free berth.json/deployment audit metadata. It creates
 missing definitions/bindings, never edits/deletes existing ones. Provisioning readiness has a
 bounded wait with the deployment slot parked. Queues and physical bucket names are isolated by
-environment; ordinary rollback and image reuse do not replay declarations. Git template installs
+production/shared-preview scope; ordinary rollback and image reuse do not replay declarations. Git template installs
 create the Worker, preview, encrypted variables and optional database in one transaction, then
 queue deployments outside it. User variable input targets one explicit environment; generated
 secrets and managed database credentials are independently generated in other environments.
@@ -2616,13 +2646,10 @@ Browsing and SQL use separate per-user minute budgets (120 and 60), independent 
 reveals; throttled responses include Retry-After. Audits hold only request metadata; engine errors are replaced with
 fixed messages. No SQL history or row values are persisted by this feature.
 
-Service-created object storage records the owning service in its persisted storage document;
-new buckets on an existing source record their own owner. Default owned bindings cannot be
-removed. Service deletion runs the blocking storage cleanup hook before removing the owner:
-a managed source created for that service and its node replicas are deleted, while a
-pre-existing source retains its unrelated buckets. Failures retain the tombstone and ownership
-record for retry. Preview removal purges only that environment's buckets and node replica data.
-Externally configured S3 replica destinations remain user-owned and are not purged.
+Object storage sources and buckets outlive consuming services. Service deletion revokes only
+that application's credentials and releases legacy ownership markers; it retains source services,
+buckets, replicas and other bindings. Preview removal does not purge the shared preview scope.
+Explicit preview reset empties source buckets only and retains destinations' existing copies.
 
 The Evumi template requires `EVUMI_VERSION`: select a published version with both the base and `-object-storage` images. No release is assumed to exist.
 ## Node cleanup

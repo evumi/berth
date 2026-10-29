@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/envsecrets"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/queues"
@@ -38,6 +40,7 @@ func invalidField(field, msg string) *Error {
 
 // QueueView is a queue as the API shows it.
 type QueueView struct {
+	BindingServiceIDs   []string        `json:"binding_service_ids"`
 	Name                string          `json:"name"`
 	Mode                string          `json:"mode"`
 	ConsumerServiceID   string          `json:"consumer_service_id"`
@@ -57,16 +60,17 @@ type QueueView struct {
 
 // QueueInput creates or changes a queue; nil fields keep their value (or the default).
 type QueueInput struct {
-	Name              string  `json:"name"`
-	Mode              *string `json:"mode"`
-	ConsumerServiceID *string `json:"consumer_service_id"`
-	Path              *string `json:"path"`
-	MaxBatchSize      *int    `json:"max_batch_size"`
-	MaxBatchTimeout   *int    `json:"max_batch_timeout"`
-	Concurrency       *int    `json:"concurrency"`
-	MaxAttempts       *int    `json:"max_attempts"`
-	TimeoutSeconds    *int    `json:"timeout_seconds"`
-	RetentionSeconds  *int    `json:"retention_seconds"`
+	BindingServiceIDs *[]string `json:"binding_service_ids"`
+	Name              string    `json:"name"`
+	Mode              *string   `json:"mode"`
+	ConsumerServiceID *string   `json:"consumer_service_id"`
+	Path              *string   `json:"path"`
+	MaxBatchSize      *int      `json:"max_batch_size"`
+	MaxBatchTimeout   *int      `json:"max_batch_timeout"`
+	Concurrency       *int      `json:"concurrency"`
+	MaxAttempts       *int      `json:"max_attempts"`
+	TimeoutSeconds    *int      `json:"timeout_seconds"`
+	RetentionSeconds  *int      `json:"retention_seconds"`
 }
 
 // scope is an environment of the project with the capability on.
@@ -79,7 +83,7 @@ type scope struct {
 
 func (m *Manager) scope(ctx context.Context, orgID, projectID, envID, capability string) (*scope, error) {
 	os := m.Store.Org(orgID)
-	env, err := os.Environment(ctx, envID)
+	env, err := capabilityscope.Resolve(ctx, os, projectID, envID)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +157,7 @@ func (m *Manager) serviceNames(ctx context.Context, sc *scope) map[string]string
 }
 
 func view(q *store.Queue, names map[string]string) *QueueView {
-	return &QueueView{Name: q.Name, Mode: q.Mode, ConsumerServiceID: q.ConsumerServiceID, ConsumerServiceName: names[q.ConsumerServiceID],
+	return &QueueView{BindingServiceIDs: q.BindingServiceIDs, Name: q.Name, Mode: q.Mode, ConsumerServiceID: q.ConsumerServiceID, ConsumerServiceName: names[q.ConsumerServiceID],
 		Path: q.Path, MaxBatchSize: q.MaxBatchSize, MaxBatchTimeout: q.MaxBatchTimeout, Concurrency: q.Concurrency,
 		MaxAttempts: q.MaxAttempts, TimeoutSeconds: q.TimeoutSeconds, RetentionSeconds: q.RetentionSeconds,
 		CreatedAt: q.CreatedAt, UpdatedAt: q.UpdatedAt}
@@ -220,6 +224,14 @@ func (m *Manager) Queue(ctx context.Context, orgID, projectID, envID, name strin
 
 // apply validates in onto q (a new queue has the defaults already).
 func applyInput(q *store.Queue, in QueueInput) error {
+	if in.BindingServiceIDs != nil {
+		if len(*in.BindingServiceIDs) > 100 {
+			return invalidField("binding_service_ids", "At most 100 services may be bound.")
+		}
+		q.BindingServiceIDs = slices.Clone(*in.BindingServiceIDs)
+		slices.Sort(q.BindingServiceIDs)
+		q.BindingServiceIDs = slices.Compact(q.BindingServiceIDs)
+	}
 	if in.Mode != nil {
 		q.Mode = *in.Mode
 	}
@@ -339,6 +351,9 @@ func (m *Manager) UpdateQueue(ctx context.Context, orgID, projectID, envID, name
 		return nil, nil, err
 	}
 	var changed []string
+	if !slices.Equal(cur.BindingServiceIDs, next.BindingServiceIDs) {
+		changed = append(changed, "binding_service_ids")
+	}
 	for _, f := range []struct {
 		name string
 		a, b any
@@ -777,3 +792,6 @@ func (m *Manager) CancelAlarm(ctx context.Context, orgID, projectID, envID, key 
 	}
 	return nil
 }
+
+// ResourceBindingsChanged refreshes all deployment networks sharing a resource scope.
+func (m *Manager) ResourceBindingsChanged(org, env string) { m.envChanged(org, env) }

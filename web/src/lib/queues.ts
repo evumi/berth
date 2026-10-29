@@ -33,6 +33,7 @@ export const MAX_DELAY_SECONDS = 7 * 86400
 export const MAX_BODY_BYTES = 256 * 1024
 
 export type QueueForm = {
+  binding_service_ids?: string[]
   name: string
   mode: QueueMode
   consumer_service_id: string
@@ -77,6 +78,7 @@ export function checkQueueForm(f: QueueForm, isNew: boolean): { field: QueueForm
 /** The request body: everything for a new queue, only what changed for an edit. */
 export function queueBody(f: QueueForm, prev?: Queue): QueueInput {
   const full: QueueInput = {
+    ...(f.binding_service_ids !== undefined ? { binding_service_ids: f.binding_service_ids } : {}),
     mode: f.mode,
     ...(f.mode === 'push' ? { consumer_service_id: f.consumer_service_id, path: f.path.trim() } : {}),
     max_batch_size: Number(f.max_batch_size),
@@ -88,7 +90,11 @@ export function queueBody(f: QueueForm, prev?: Queue): QueueInput {
   }
   if (!prev) return { name: f.name.trim(), ...full }
   const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(full)) if ((prev as unknown as Record<string, unknown>)[k] !== v) out[k] = v
+  for (const [k, v] of Object.entries(full)) {
+    if (k === 'binding_service_ids') {
+      if (JSON.stringify([...(v as string[])].sort()) !== JSON.stringify([...(prev.binding_service_ids ?? [])].sort())) out[k] = v
+    } else if ((prev as unknown as Record<string, unknown>)[k] !== v) out[k] = v
+  }
   return out as QueueInput
 }
 

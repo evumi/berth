@@ -153,12 +153,14 @@ func (s EnvStatus) RemovesData() bool {
 }
 
 type Environment struct {
-	ID        string    `json:"id"`
-	OrgID     string    `json:"org_id"`
-	ProjectID string    `json:"project_id"`
-	Kind      EnvKind   `json:"kind"`
-	Name      string    `json:"name"` // "production", "pr-123" or "pr-123-<repo>" (see previews.EnvName)
-	Status    EnvStatus `json:"status"`
+	// CapabilityScope marks the durable preview resource host, never a PR deployment.
+	CapabilityScope bool      `json:"capability_scope,omitempty"`
+	ID              string    `json:"id"`
+	OrgID           string    `json:"org_id"`
+	ProjectID       string    `json:"project_id"`
+	Kind            EnvKind   `json:"kind"`
+	Name            string    `json:"name"` // "production", "pr-123" or "pr-123-<repo>" (see previews.EnvName)
+	Status          EnvStatus `json:"status"`
 	// Preview only.
 	PRNumber int `json:"pr_number,omitempty"`
 	// PRRepoID is the GitHub id of the pull request's base repository: preview environments

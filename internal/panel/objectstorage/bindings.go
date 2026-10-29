@@ -57,7 +57,7 @@ func (m *Manager) Bind(ctx context.Context, org, project, env string, in Binding
 		return nil, err
 	}
 	id := ids.New("sbind")
-	r := bindingRecord{Binding: Binding{Locked: b.OwnerServiceID == svc.ID || d.OwnerServiceID == svc.ID, ID: id, ServiceID: svc.ID, EnvironmentID: e.ID, Bucket: b.ID, Permission: in.Permission, Status: "active", CreatedAt: m.now()}, User: id, Policy: id}
+	r := bindingRecord{Binding: Binding{Locked: false, ID: id, ServiceID: svc.ID, EnvironmentID: e.ID, Bucket: b.ID, Permission: in.Permission, Status: "active", CreatedAt: m.now()}, User: id, Policy: id}
 	cred, err := c.Grant(ctx, r.User, r.Policy, b.Name, r.Permission)
 	if err != nil {
 		return nil, upstreamError(err)
@@ -92,9 +92,6 @@ func (m *Manager) Unbind(ctx context.Context, org, project, env, id string) erro
 		r := &d.Bindings[i]
 		if r.ID != id || r.EnvironmentID != e.ID {
 			continue
-		}
-		if r.Locked {
-			return core.ErrConflict
 		}
 		if r.Status == "revoked" {
 			return nil

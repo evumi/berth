@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -356,7 +357,7 @@ func activeEnvs(ctx context.Context, os store.OrgStore, projectID string) ([]cor
 	}
 	out := envs[:0]
 	for _, e := range envs {
-		if e.Status != core.EnvDeleted {
+		if e.Status != core.EnvDeleted && !e.CapabilityScope {
 			out = append(out, e)
 		}
 	}
@@ -406,6 +407,17 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 		envs, err := activeEnvs(ctx, os, svc.ProjectID)
 		if err != nil {
 			return err
+		}
+		if svc.Platform == core.PlatformD2 {
+			prod, err := capabilityscope.Resolve(ctx, os, svc.ProjectID, "production")
+			if err != nil {
+				return err
+			}
+			preview, err := capabilityscope.Preview(ctx, os, svc.ProjectID)
+			if err != nil {
+				return err
+			}
+			envs = []core.Environment{*prod, *preview}
 		}
 		creds := map[string]Credentials{}
 		for _, e := range envs {
@@ -477,6 +489,13 @@ func hasVar(vars []core.Variable, serviceID, key string) bool {
 // ensureCredentials provisions the database in env if it has no credentials there yet and
 // returns them.
 func (m *Manager) ensureCredentials(ctx context.Context, os store.OrgStore, db *core.Service, env *core.Environment) (Credentials, error) {
+	if db.Platform == core.PlatformD2 {
+		var err error
+		env, err = capabilityscope.Resolve(ctx, os, db.ProjectID, env.ID)
+		if err != nil {
+			return Credentials{}, err
+		}
+	}
 	vars, err := os.Variables(ctx, env.ID)
 	if err != nil {
 		return Credentials{}, err
@@ -565,7 +584,11 @@ func (m *Manager) Unlink(ctx context.Context, orgID, databaseID, serviceID strin
 	if !IsDatabase(db) {
 		return ErrNotDatabase
 	}
-	if db.OwnerServiceID == serviceID {
+	target, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return err
+	}
+	if db.OwnerServiceID == serviceID || db.Platform == core.PlatformD2 && target.Source.Type == core.SourceWorker {
 		return core.ErrConflict
 	}
 	return os.DeleteServiceLink(ctx, databaseID, serviceID)
@@ -653,6 +676,9 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *co
 // linked to databases gets their URL variables in that environment if it lacks them.
 func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) error {
 	if IsDatabase(svc) {
+		if svc.Platform == core.PlatformD2 && env.Kind == core.EnvPreview && !env.CapabilityScope {
+			return core.ErrConflict
+		}
 		_, err := m.ensureCredentials(ctx, os, svc, env)
 		return err
 	}
@@ -677,6 +703,25 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		if !linked {
 			continue
 		}
+		if db.Platform == core.PlatformD2 {
+			scope, err := capabilityscope.Resolve(ctx, os, db.ProjectID, env.ID)
+			if err != nil {
+				return err
+			}
+			ds, err := os.Deployments(ctx, db.ID, scope.ID, 1)
+			if err != nil {
+				return err
+			}
+			live, liveErr := os.LiveDeployment(ctx, db.ID, scope.ID)
+			if liveErr != nil && !errors.Is(liveErr, core.ErrNotFound) {
+				return liveErr
+			}
+			if live == nil && (len(ds) == 0 || ds[0].Status.Terminal()) {
+				if err := os.CreateDeployment(ctx, &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: db.ID, EnvironmentID: scope.ID, Trigger: "manual", Status: core.DeployQueued, CreatedAt: m.now()}); err != nil {
+					return err
+				}
+			}
+		}
 		if vars == nil {
 			if vars, err = os.Variables(ctx, env.ID); err != nil {
 				return err
@@ -685,7 +730,7 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		kind := db.Source.DatabaseKind
 		var missing []string
 		for _, key := range LinkKeys(kind) {
-			if !hasVar(vars, svc.ID, key) {
+			if db.Platform == core.PlatformD2 || !hasVar(vars, svc.ID, key) {
 				missing = append(missing, key)
 			}
 		}
@@ -696,7 +741,14 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		if err != nil {
 			return err
 		}
-		all := LinkVariables(kind, core.ServiceHostname(db.ID, env.ID), c)
+		host := core.ServiceHostname(db.ID, env.ID)
+		if db.Platform == core.PlatformD2 && env.Kind == core.EnvPreview {
+			host = "berth-d2-gateway.invalid"
+		}
+		all := LinkVariables(kind, host, c)
+		if host == "berth-d2-gateway.invalid" {
+			all["LIBSQL_URL"] = "http://berth-d2-gateway.invalid/v1/d2"
+		}
 		vals := map[string]string{}
 		for _, key := range missing {
 			vals[key] = all[key]

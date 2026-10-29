@@ -500,3 +500,34 @@ func TestSettle(t *testing.T) {
 		t.Error("an alarm's 2xx is an ack")
 	}
 }
+
+func TestPreviewQueueCiphertextSharesScopeNotDeployment(t *testing.T) {
+	entry := func(env, scope, project string) *qEntry {
+		e := qEnv(env, "token", "127.0.0.1:6379", true, false)
+		e.OrgId = "org"
+		e.ProjectId = project
+		e.Queues.ResourceEnvironmentId = scope
+		e.Queues.Prefix = "e:" + scope + ":"
+		if err := validateQueues(e); err != nil {
+			t.Fatal(err)
+		}
+		return newQEntry(e)
+	}
+	a := entry("pr1", "env_resources_p", "p")
+	b := entry("pr2", "env_resources_p", "p")
+	aad := func(e *qEntry) queues.AAD {
+		return queues.AAD{Org: e.org, Project: e.project, Env: e.resourceEnv, Queue: "jobs", ID: "message"}
+	}
+	sealed, err := queues.Seal(a.key, aad(a), queues.Payload{Body: []byte("shared")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := queues.Open(b.key, aad(b), sealed); err != nil || string(got.Body) != "shared" {
+		t.Fatal("preview scope cannot consume", err)
+	}
+	for _, other := range []*qEntry{entry("prod", "prod", "p"), entry("pr3", "env_resources_other", "other")} {
+		if _, err := queues.Open(other.key, aad(other), sealed); err == nil {
+			t.Fatal("cross-scope payload accepted")
+		}
+	}
+}

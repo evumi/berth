@@ -92,7 +92,7 @@ test('republishing the same revision reports no source changes and switching env
   await expect(dialog.getByTestId('worker-no-source-changes')).toBeVisible()
   await expect(dialog.getByTestId('worker-published-diff')).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
-  await selectOption(page.getByRole('combobox', { name: 'Environment', exact: true }), { label: 'production' })
+  await page.getByRole('radio', { name: 'Production', exact: true }).click()
   const production = await openComparison(page, 'dep_worker_other_environment')
   await expect(production).toContainText('No earlier published deployment was found in this environment')
   await expect(production.getByTestId('worker-no-source-changes')).toHaveCount(0)

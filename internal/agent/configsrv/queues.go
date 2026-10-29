@@ -34,6 +34,7 @@ const (
 // qEntry is an environment's queues entry.
 type qEntry struct {
 	org, project, env string
+	resourceEnv       string
 	namespace         string
 	backend           string
 	user, password    string
@@ -59,15 +60,19 @@ func newQEntry(e *agentpb.EnvConfig) *qEntry {
 	out := &qEntry{namespace: q.GetPrefix(), org: e.GetOrgId(), project: e.GetProjectId(), env: e.GetEnvId(), backend: q.GetBackend(), user: q.GetUser(),
 		password: q.GetPassword(), key: append([]byte(nil), q.GetMessageKey()...), secret: q.GetSigningSecret(),
 		queuesOn: q.GetQueuesEnabled(), alarms: q.GetAlarms(), perDay: int(q.GetMessagesPerDay()), defs: map[string]qdef{}}
+	out.resourceEnv = q.GetResourceEnvironmentId()
+	if out.resourceEnv == "" {
+		out.resourceEnv = out.env
+	}
 	var sum strings.Builder
 	fmt.Fprintf(&sum, "%s|%s|%x|%t|%t|%d", out.backend, out.user, out.key[:4], out.queuesOn, out.alarms, out.perDay)
 	for _, d := range q.GetQueues() {
-		def := queues.Def{Env: out.env, Name: d.GetName(), Mode: d.GetMode(), BatchSize: int(d.GetMaxBatchSize()),
+		def := queues.Def{Env: out.resourceEnv, Name: d.GetName(), Mode: d.GetMode(), BatchSize: int(d.GetMaxBatchSize()),
 			BatchWait: time.Duration(d.GetMaxBatchTimeoutSeconds()) * time.Second, Concurrency: int(d.GetConcurrency()),
 			MaxAttempts: int(d.GetMaxAttempts()), Timeout: time.Duration(d.GetTimeoutSeconds()) * time.Second,
 			Retention: time.Duration(d.GetRetentionSeconds()) * time.Second}
 		if def.IsAlarms() {
-			def = queues.AlarmDef(out.env, def.Timeout)
+			def = queues.AlarmDef(out.resourceEnv, def.Timeout)
 			def.Mode = d.GetMode()
 		}
 		def.Namespace = out.namespace
@@ -75,7 +80,7 @@ func newQEntry(e *agentpb.EnvConfig) *qEntry {
 		fmt.Fprintf(&sum, "|%s/%s/%s/%s/%d/%d/%d/%d/%d", d.GetName(), d.GetMode(), d.GetConsumerServiceId(), d.GetPath(),
 			d.GetMaxBatchSize(), d.GetMaxBatchTimeoutSeconds(), d.GetConcurrency(), d.GetMaxAttempts(), d.GetTimeoutSeconds())
 	}
-	out.sum = sum.String()
+	out.sum = out.resourceEnv + "|" + out.namespace + "|" + sum.String()
 	return out
 }
 
@@ -84,7 +89,11 @@ func validateQueues(e *agentpb.EnvConfig) error {
 	if q == nil {
 		return nil
 	}
-	if !queues.ValidPrefix(e.GetEnvId(), q.GetPrefix()) {
+	scopeID := q.GetResourceEnvironmentId()
+	if scopeID == "" {
+		scopeID = e.GetEnvId()
+	}
+	if !queues.ValidPrefix(scopeID, q.GetPrefix()) {
 		return fmt.Errorf("config: environment %s: queues prefix must be e:<env id>:", e.GetEnvId())
 	}
 	if b := q.GetBackend(); b != "" {
@@ -219,7 +228,7 @@ func (s *Server) dialValkey(ctx context.Context, addr string) (*valkey.Conn, err
 // ---- the app API ----
 
 func (q *qEntry) aad(queue, id string) queues.AAD {
-	return queues.AAD{Org: q.org, Project: q.project, Env: q.env, Queue: queue, ID: id}
+	return queues.AAD{Org: q.org, Project: q.project, Env: q.resourceEnv, Queue: queue, ID: id}
 }
 
 // authFail is why a queues or alarms request was refused.
@@ -589,7 +598,7 @@ func (s *Server) serveAlarms(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	ex := envExec{s, q}
-	d := queues.AlarmDef(q.env, queues.DefaultTimeout)
+	d := queues.AlarmDef(q.resourceEnv, queues.DefaultTimeout)
 	d.Namespace = q.namespace
 	switch r.Method {
 	case http.MethodPut:

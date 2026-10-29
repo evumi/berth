@@ -148,21 +148,50 @@ func (st *projectState) hasLive(ctx context.Context, svcID, envID string) bool {
 	return v
 }
 
-// envsOf are the environments a job applies to: production and (with previews) every preview
-// for UI jobs; its own environment for file jobs (a preview's only with previews).
-func (st *projectState) envsOf(j *store.CronJob) []core.Environment {
+// The resource scope owns the cursor; execution uses the newest live preview deployment.
+func (st *projectState) targetForScope(ctx context.Context, j *store.CronJob, scope *core.Environment) *core.Environment {
+	if scope.Kind == core.EnvProduction {
+		return scope
+	}
+	var target *core.Environment
+	var newest time.Time
+	for i := range st.envs {
+		e := &st.envs[i]
+		if e.Kind != core.EnvPreview || e.CapabilityScope || e.Status != core.EnvActive {
+			continue
+		}
+		d, err := st.os.LiveDeployment(ctx, j.ServiceID, e.ID)
+		if err != nil || d.Image == "" {
+			continue
+		}
+		at := d.FinishedAt
+		if at.IsZero() {
+			at = d.CreatedAt
+		}
+		if target == nil || at.After(newest) || (at.Equal(newest) && e.ID < target.ID) {
+			target, newest = e, at
+		}
+	}
+	return target
+}
+func (st *projectState) envsOf(ctx context.Context, j *store.CronJob) []core.Environment {
 	var out []core.Environment
-	for _, e := range st.envs {
-		if e.Status.RemovesData() {
+	for i := range st.envs {
+		scope := &st.envs[i]
+		if scope.Kind == core.EnvPreview && !scope.CapabilityScope {
 			continue
 		}
-		if j.EnvironmentID != "" && e.ID != j.EnvironmentID {
+		if j.EnvironmentID != "" && j.EnvironmentID != scope.ID {
 			continue
 		}
-		if e.Kind == core.EnvPreview && !j.Previews {
+		if scope.Kind == core.EnvPreview && !j.Previews {
 			continue
 		}
-		out = append(out, e)
+		if target := st.targetForScope(ctx, j, scope); target != nil {
+			out = append(out, *target)
+		} else {
+			out = append(out, *scope)
+		}
 	}
 	return out
 }
@@ -217,7 +246,7 @@ func (m *Manager) evaluateProject(ctx context.Context, orgID, projectID string, 
 		if err != nil {
 			continue // stored definitions are validated; nothing to run
 		}
-		for _, env := range st.envsOf(j) {
+		for _, env := range st.envsOf(ctx, j) {
 			ok, err := m.evaluatePair(ctx, st, j, &env, sched, slot)
 			if err != nil {
 				m.log().Warn("cron schedule", "job", j.ID, "environment", env.ID, "err", err)
@@ -236,7 +265,11 @@ func (m *Manager) evaluateProject(ctx context.Context, orgID, projectID string, 
 // slot is not missed and nothing old is caught up. Paused pairs move their cursor at each due
 // slot without running, so only panel downtime leads to a catch-up.
 func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.CronJob, env *core.Environment, sched cronexpr.Schedule, slot time.Time) (bool, error) {
-	cur, err := st.os.CronCursor(ctx, j.ID, env.ID)
+	scopeID := j.EnvironmentID
+	if scopeID == "" {
+		scopeID = env.ID
+	}
+	cur, err := st.os.CronCursor(ctx, j.ID, scopeID)
 	if err != nil {
 		return false, err
 	}
@@ -259,16 +292,22 @@ func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.C
 		trigger = store.TriggerCatchup
 	}
 	if st.paused(ctx, j, env) != "" {
-		return false, st.os.SetCronCursor(ctx, j.ID, env.ID, slot)
+		return false, st.os.SetCronCursor(ctx, j.ID, scopeID, slot)
 	}
 	run := &store.CronRun{JobID: j.ID, EnvironmentID: env.ID, Trigger: trigger, Status: store.RunQueued, ScheduledAt: latest, CreatedAt: m.now()}
-	if prev, err := st.os.UnfinishedCronRun(ctx, j.ID, env.ID); err == nil {
+	if prev, err := st.os.UnfinishedCronRun(ctx, j.ID, ""); err == nil {
 		run.Status, run.FinishedAt = store.RunSkipped, m.now()
 		run.Error = "skipped: the previous run (" + prev.ID + ") was still " + prev.Status
 	} else if !errors.Is(err, core.ErrNotFound) {
 		return false, err
 	}
-	if err := st.os.CreateCronRun(ctx, run, slot); err != nil {
+	if err := m.Store.Tx(ctx, func(tx store.Store) error {
+		os := tx.Org(st.os.OrgID())
+		if err := os.CreateCronRun(ctx, run, time.Time{}); err != nil {
+			return err
+		}
+		return os.SetCronCursor(ctx, j.ID, scopeID, slot)
+	}); err != nil {
 		return false, err
 	}
 	return run.Status == store.RunQueued, nil

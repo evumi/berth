@@ -30,7 +30,7 @@ func TestCronAPI(t *testing.T) {
 	var j cron.Job
 	w.owner.must(201, "POST", base+"/jobs", job, &j)
 	if j.Name != "cleanup" || j.Source != "ui" || j.ServiceName != "Web Frontend" || j.TimeoutSeconds != 3600 || j.PausedReason != cron.PausedNoDeploy ||
-		j.Target.Kind != "command" || len(j.Target.Command) != 2 || j.EnvironmentID != "" || j.LastRun != nil {
+		j.Target.Kind != "command" || len(j.Target.Command) != 2 || j.EnvironmentID == "" || j.LastRun != nil {
 		t.Fatalf("created: %+v", j)
 	}
 	// raw shape the web reads
@@ -62,12 +62,12 @@ func TestCronAPI(t *testing.T) {
 	}
 
 	w.owner.must(200, "PATCH", base+"/jobs/"+j.ID, map[string]any{"schedule": "*/10 * * * *", "previews": true}, &j)
-	if j.Schedule != "*/10 * * * *" || !j.Previews {
+	if j.Schedule != "*/10 * * * *" || j.Previews {
 		t.Fatalf("patched: %+v", j)
 	}
-	// previews: the job is listed there too
+	// Scope does not change when a legacy client sends previews=true.
 	w.owner.must(200, "GET", base+"/jobs?environment="+w.preview, nil, &jobs)
-	if len(jobs.Items) != 1 {
+	if len(jobs.Items) != 0 {
 		t.Fatalf("preview jobs: %+v", jobs)
 	}
 	// run now without a deployment: 409 with the reason

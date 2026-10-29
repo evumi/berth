@@ -175,7 +175,7 @@ func (y *system) PreviewEnvironments(ctx context.Context) ([]core.Environment, e
 	defer s.mu.Unlock()
 	var out []core.Environment
 	for _, e := range s.envs {
-		if e.Kind == core.EnvPreview && e.Status != core.EnvDeleted {
+		if e.Kind == core.EnvPreview && !e.CapabilityScope && e.Status != core.EnvDeleted {
 			out = append(out, *e)
 		}
 	}

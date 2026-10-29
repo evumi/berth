@@ -160,5 +160,5 @@ func (s *orgStore) SetPushHead(ctx context.Context, h *store.PushHead) error {
 
 func (s *systemStore) PreviewEnvironments(ctx context.Context) ([]core.Environment, error) {
 	o := &orgStore{d: s.d}
-	return o.queryEnvs(ctx, `SELECT `+envCols+` FROM environments WHERE kind = 'preview' AND status <> 'deleted' ORDER BY org_id, created_at, id`)
+	return o.queryEnvs(ctx, `SELECT `+envCols+` FROM environments WHERE kind = 'preview' AND capability_scope = 0 AND status <> 'deleted' ORDER BY org_id, created_at, id`)
 }

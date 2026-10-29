@@ -190,7 +190,13 @@ func (s *server) listEnvironments(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items(envs))
+	visible := make([]core.Environment, 0, len(envs))
+	for _, e := range envs {
+		if !e.CapabilityScope {
+			visible = append(visible, e)
+		}
+	}
+	writeJSON(w, http.StatusOK, items(visible))
 }
 
 // approveEnvironment lets a member release a fork PR preview (rule 7: never automatic).

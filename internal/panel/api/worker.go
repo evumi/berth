@@ -305,7 +305,7 @@ func (s *server) putWorker(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, v)
 }
 func (s *server) workerVersions(w http.ResponseWriter, r *http.Request) {
-	vs, err := s.org(r).WorkerVersions(r.Context(), chi.URLParam(r, "project"), 30)
+	vs, err := s.org(r).WorkerVersions(r.Context(), chi.URLParam(r, "project"), store.WorkerHistoryLimit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -495,6 +495,11 @@ func (s *server) invokeWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := res.GetInvokeHttp()
+	if env.Kind == core.EnvPreview && out.Status >= 200 && out.Status < 400 {
+		if err := os.UpdateEnvironmentLastActive(ctx, env.ID, s.now()); err != nil {
+			s.log.WarnContext(ctx, "record Worker preview activity", "environment", env.ID)
+		}
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	s.audit(r, os, "worker.invoke", "service:"+svc.ID, map[string]any{"environment_id": env.ID, "method": req.Method})
 	writeJSON(w, 200, map[string]any{"status": out.Status, "duration_ms": out.DurationMs, "body": string(out.BodySnippet), "error": out.Error, "headers": out.Headers, "truncated": len(out.BodySnippet) >= 4096})

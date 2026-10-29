@@ -409,7 +409,7 @@ func (m *Manager) checkPreviewLimit(ctx context.Context, os store.OrgStore) erro
 			return err
 		}
 		for _, e := range envs {
-			if e.Kind == core.EnvPreview && !e.Status.RemovesData() {
+			if e.Kind == core.EnvPreview && !e.CapabilityScope && !e.Status.RemovesData() {
 				n++
 			}
 		}
@@ -554,7 +554,7 @@ func (m *Manager) previewEnv(ctx context.Context, os store.OrgStore, envID strin
 	if err != nil {
 		return nil, err
 	}
-	if env.Kind != core.EnvPreview {
+	if env.Kind != core.EnvPreview || env.CapabilityScope {
 		return nil, fmt.Errorf("%w: only preview environments can be approved, woken or put to sleep", ErrState)
 	}
 	return env, nil
@@ -752,7 +752,7 @@ func (m *Manager) enforceMaxPreviews(ctx context.Context, os store.OrgStore, kee
 		}
 		for _, e := range envs {
 			// Pending previews hold their approved commit's instances, so they count as awake.
-			if e.Kind == core.EnvPreview && (e.Status == core.EnvActive || e.Status == core.EnvPending) {
+			if e.Kind == core.EnvPreview && !e.CapabilityScope && (e.Status == core.EnvActive || e.Status == core.EnvPending) {
 				awake = append(awake, e)
 			}
 		}

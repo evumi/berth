@@ -12,6 +12,7 @@ import (
 	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/cronexpr"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -90,20 +91,7 @@ func targetOf(c berthjson.Cron) Target {
 
 // environment resolves envID (default: production) to an environment of the project.
 func environment(ctx context.Context, os store.OrgStore, projectID, envID string) (*core.Environment, error) {
-	envs, err := os.Environments(ctx, projectID)
-	if err != nil {
-		return nil, err
-	}
-	for i := range envs {
-		e := &envs[i]
-		if e.Status.RemovesData() {
-			continue
-		}
-		if envID == "" && e.Kind == core.EnvProduction || envID != "" && e.ID == envID {
-			return e, nil
-		}
-	}
-	return nil, &Error{Status: 404, Code: "not_found", Message: "environment not found"}
+	return capabilityscope.Resolve(ctx, os, projectID, envID)
 }
 
 func (m *Manager) view(ctx context.Context, st *projectState, j *store.CronJob, env *core.Environment) Job {
@@ -113,6 +101,9 @@ func (m *Manager) view(ctx context.Context, st *projectState, j *store.CronJob, 
 	if s := st.services[j.ServiceID]; s != nil {
 		v.ServiceName = s.Name
 	}
+	if target := st.targetForScope(ctx, j, env); target != nil {
+		env = target
+	}
 	v.PausedReason = st.paused(ctx, j, env)
 	if v.PausedReason == "" {
 		if sched, err := cronexpr.Parse(j.Schedule); err == nil {
@@ -121,7 +112,11 @@ func (m *Manager) view(ctx context.Context, st *projectState, j *store.CronJob, 
 			}
 		}
 	}
-	if runs, err := st.os.CronRuns(ctx, j.ID, env.ID, 1); err == nil && len(runs) == 1 {
+	runEnv := env.ID
+	if env.Kind == core.EnvPreview {
+		runEnv = ""
+	}
+	if runs, err := st.os.CronRuns(ctx, j.ID, runEnv, 1); err == nil && len(runs) == 1 {
 		v.LastRun = runView(&runs[0])
 	}
 	return v
@@ -140,7 +135,10 @@ func (m *Manager) Jobs(ctx context.Context, orgID, projectID, envID string) ([]J
 	out := []Job{}
 	for i := range jobs {
 		j := &jobs[i]
-		applies := slices.ContainsFunc(st.envsOf(j), func(e core.Environment) bool { return e.ID == env.ID })
+		if env.Kind == core.EnvPreview && !j.Previews {
+			continue
+		}
+		applies := j.EnvironmentID == env.ID || (j.EnvironmentID == "" && (env.Kind == core.EnvProduction || j.Previews))
 		if !applies {
 			continue
 		}
@@ -157,6 +155,7 @@ func (m *Manager) Jobs(ctx context.Context, orgID, projectID, envID string) ([]J
 
 // JobInput is a create or (with nil fields kept) an update.
 type JobInput struct {
+	EnvironmentID  string  `json:"environment_id"`
 	ServiceID      string  `json:"service_id"`
 	Name           *string `json:"name"`
 	Schedule       *string `json:"schedule"`
@@ -279,7 +278,12 @@ func (m *Manager) CreateJob(ctx context.Context, orgID, projectID string, in Job
 	if countForQuota(ctx, os, projectID, jobs) >= MaxJobsPerProject {
 		return nil, errQuota
 	}
-	j := &store.CronJob{ProjectID: projectID, ServiceID: in.ServiceID, Source: berthjson.SourceUI, Cron: c, Enabled: enabled,
+	scope, err := environment(ctx, os, projectID, in.EnvironmentID)
+	if err != nil {
+		return nil, err
+	}
+	c.Previews = scope.Kind == core.EnvPreview
+	j := &store.CronJob{EnvironmentID: scope.ID, ProjectID: projectID, ServiceID: in.ServiceID, Source: berthjson.SourceUI, Cron: c, Enabled: enabled,
 		CreatedBy: by, CreatedAt: m.now(), UpdatedAt: m.now()}
 	if err := os.CreateCronJob(ctx, j); err != nil {
 		if errors.Is(err, core.ErrConflict) {
@@ -295,7 +299,7 @@ func countForQuota(ctx context.Context, os store.OrgStore, projectID string, job
 	prod, _ := environment(ctx, os, projectID, "")
 	n := 0
 	for _, j := range jobs {
-		if j.EnvironmentID == "" || prod != nil && j.EnvironmentID == prod.ID {
+		if j.EnvironmentID == "" || j.EnvironmentID == "env_resources_"+projectID || prod != nil && j.EnvironmentID == prod.ID {
 			n++
 		}
 	}
@@ -345,6 +349,11 @@ func (m *Manager) UpdateJob(ctx context.Context, orgID, projectID, jobID string,
 	}
 	before := j.Cron
 	changed := apply(&j.Cron, &j.Enabled, in)
+	scope, err := environment(ctx, os, projectID, j.EnvironmentID)
+	if err != nil {
+		return nil, nil, err
+	}
+	j.Previews = scope.Kind == core.EnvPreview
 	if err := validate(&j.Cron); err != nil {
 		return nil, nil, err
 	}
@@ -403,7 +412,10 @@ func (m *Manager) RunNow(ctx context.Context, orgID, projectID, jobID, envID, by
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(st.envsOf(j), func(e core.Environment) bool { return e.ID == env.ID }) {
+	if target := st.targetForScope(ctx, j, env); target != nil {
+		env = target
+	}
+	if !slices.ContainsFunc(st.envsOf(ctx, j), func(e core.Environment) bool { return e.ID == env.ID }) {
 		return nil, conflict("this job does not run in that environment")
 	}
 	switch why := st.paused(ctx, j, env); why {
@@ -417,7 +429,7 @@ func (m *Manager) RunNow(ctx context.Context, orgID, projectID, jobID, envID, by
 	default:
 		return nil, conflict("the job cannot run now: " + why)
 	}
-	if prev, err := st.os.UnfinishedCronRun(ctx, j.ID, env.ID); err == nil {
+	if prev, err := st.os.UnfinishedCronRun(ctx, j.ID, ""); err == nil {
 		return nil, conflict("a run of this job is already " + prev.Status + " (" + prev.ID + ")")
 	}
 	r := &store.CronRun{JobID: j.ID, EnvironmentID: env.ID, Trigger: store.TriggerManual, Status: store.RunQueued,
@@ -443,7 +455,11 @@ func (m *Manager) Runs(ctx context.Context, orgID, projectID, jobID, envID strin
 	if err != nil {
 		return nil, err
 	}
-	runs, err := os.CronRuns(ctx, j.ID, env.ID, limit)
+	runEnv := env.ID
+	if env.Kind == core.EnvPreview {
+		runEnv = ""
+	}
+	runs, err := os.CronRuns(ctx, j.ID, runEnv, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -597,7 +613,13 @@ func (m *Manager) DeploymentFinished(orgID string, d core.Deployment, svc core.S
 	if source == "" {
 		source = berthjson.SourceBerth
 	}
-	if _, err := os.SyncFileCronJobs(ctx, svc.ID, env.ID, source, cfg.Crons, m.now()); err != nil {
+	scope, err := capabilityscope.Resolve(ctx, os, svc.ProjectID, env.ID)
+	if err != nil {
+		m.log().Warn("cron scope", "err", err)
+		return
+	}
+	// Sharing the resource scope must not opt production-only declarations into previews.
+	if _, err := os.SyncFileCronJobs(ctx, svc.ID, scope.ID, source, cfg.Crons, m.now()); err != nil {
 		m.log().Warn("cron jobs of a live deployment", "deployment", d.ID, "err", err)
 	}
 }

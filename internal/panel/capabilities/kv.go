@@ -12,6 +12,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -57,7 +58,7 @@ type KVValue struct {
 // kvTarget checks the environment (and that kv is on for its project) and finds the Valkey.
 func (m *Manager) kvTarget(ctx context.Context, orgID, projectID, envID string) (*target, string, error) {
 	os := m.Store.Org(orgID)
-	env, err := os.Environment(ctx, envID)
+	env, err := capabilityscope.Resolve(ctx, os, projectID, envID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -89,7 +90,7 @@ func (m *Manager) kvTarget(ctx context.Context, orgID, projectID, envID string) 
 	if err != nil {
 		return nil, "", err
 	}
-	user, err := os.ValkeyUser(ctx, env.ID)
+	user, _, err := m.ensureUser(ctx, os, env, pv)
 	if err != nil {
 		return nil, "", ErrNotReady
 	}

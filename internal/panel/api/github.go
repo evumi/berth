@@ -784,7 +784,7 @@ func (s *server) listEnvironmentsP1(w http.ResponseWriter, r *http.Request) {
 	out := make([]envView, 0, len(envs))
 	for _, e := range envs {
 		v := envView{Environment: e}
-		if e.Kind == core.EnvPreview && e.Status != core.EnvDeleted {
+		if e.Kind == core.EnvPreview && !e.CapabilityScope && e.Status != core.EnvDeleted {
 			if svcs == nil {
 				if svcs, err = os.Services(ctx, p.ID); err != nil {
 					s.writeError(w, r, err)

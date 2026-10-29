@@ -160,7 +160,7 @@ func (s *orgStore) SyncFileCronJobs(ctx context.Context, serviceID, environmentI
 		if env.ProjectID != svc.ProjectID {
 			return fmt.Errorf("environment %s: %w", environmentID, core.ErrNotFound)
 		}
-		cur, err := t.queryCronJobs(ctx, `SELECT `+cronJobCols+` FROM cron_jobs WHERE org_id = ? AND service_id = ? AND environment_id = ?`,
+		cur, err := t.queryCronJobs(ctx, `SELECT `+cronJobCols+` FROM cron_jobs WHERE org_id = ? AND service_id = ? AND environment_id = ? AND source <> 'ui'`,
 			t.org, serviceID, environmentID)
 		if err != nil {
 			return err
@@ -202,7 +202,7 @@ func (s *orgStore) SyncFileCronJobs(ctx context.Context, serviceID, environmentI
 				}
 			}
 		}
-		out, err = t.queryCronJobs(ctx, `SELECT `+cronJobCols+` FROM cron_jobs WHERE org_id = ? AND service_id = ? AND environment_id = ? ORDER BY name`,
+		out, err = t.queryCronJobs(ctx, `SELECT `+cronJobCols+` FROM cron_jobs WHERE org_id = ? AND service_id = ? AND environment_id = ? AND source <> 'ui' ORDER BY name`,
 			t.org, serviceID, environmentID)
 		return err
 	})
@@ -383,8 +383,8 @@ func (s *orgStore) CronRuns(ctx context.Context, jobID, environmentID string, li
 	if limit <= 0 || limit > store.CronRunsKept {
 		limit = store.CronRunsKept
 	}
-	return s.queryCronRuns(ctx, `SELECT `+cronRunCols+` FROM cron_runs WHERE org_id = ? AND job_id = ? AND environment_id = ?
-		ORDER BY created_at DESC, rowid DESC LIMIT ?`, s.org, jobID, environmentID, limit)
+	return s.queryCronRuns(ctx, `SELECT `+cronRunCols+` FROM cron_runs WHERE org_id = ? AND job_id = ? AND (? = '' OR environment_id = ?)
+		ORDER BY created_at DESC, rowid DESC LIMIT ?`, s.org, jobID, environmentID, environmentID, limit)
 }
 
 func (s *orgStore) CronRunsForCleanup(ctx context.Context, environmentID string) ([]store.CronRun, error) {
@@ -395,8 +395,8 @@ func (s *orgStore) CronRunsForCleanup(ctx context.Context, environmentID string)
 }
 
 func (s *orgStore) UnfinishedCronRun(ctx context.Context, jobID, environmentID string) (*store.CronRun, error) {
-	r, err := scanCronRun(s.d.q.QueryRowContext(ctx, `SELECT `+cronRunCols+` FROM cron_runs WHERE org_id = ? AND job_id = ? AND environment_id = ?
-		AND status IN ('queued', 'running', 'recovering') ORDER BY created_at DESC LIMIT 1`, s.org, jobID, environmentID))
+	r, err := scanCronRun(s.d.q.QueryRowContext(ctx, `SELECT `+cronRunCols+` FROM cron_runs WHERE org_id = ? AND job_id = ? AND (? = '' OR environment_id = ?)
+		AND status IN ('queued', 'running', 'recovering') ORDER BY created_at DESC LIMIT 1`, s.org, jobID, environmentID, environmentID))
 	return r, mapErr(err, "cron run")
 }
 

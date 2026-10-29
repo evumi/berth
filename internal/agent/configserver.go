@@ -66,6 +66,9 @@ func (d *dispatcher) withConfigURL(ctx context.Context, req *agentpb.RunContaine
 		c.Env = map[string]string{}
 	}
 	c.Env["BERTH_CONFIG_URL"] = u
+	if c.Env["LIBSQL_URL"] == "http://berth-d2-gateway.invalid/v1/d2" {
+		c.Env["LIBSQL_URL"] = u + "/v1/d2"
+	}
 	return c
 }
 

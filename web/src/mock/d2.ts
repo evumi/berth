@@ -1,3 +1,4 @@
+import { capabilityScope } from './capability-scope'
 import type { D2View } from '@/lib/types'
 import * as F from './fixtures'
 
@@ -35,8 +36,7 @@ export function installD2Mock({ on, json, err, role, flag }: Hooks) {
   const environment = (m: RegExpMatchArray, url: URL) => {
     const p = project(m)
     if (!p) return undefined
-    const id = url.searchParams.get('environment') || F.environments.find((e) => e.project_id === p.id && e.kind === 'production')?.id
-    return F.environments.find((e) => e.id === id && e.project_id === p.id && e.org_id === p.org_id)
+    return capabilityScope(p.id, url.searchParams.get('environment'))
   }
   const view = (m: RegExpMatchArray, env: string): D2View => {
     const s = d2State(m[2]!)

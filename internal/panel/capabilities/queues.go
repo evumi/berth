@@ -9,6 +9,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/envsecrets"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/queues"
@@ -46,7 +47,7 @@ func (m *Manager) queueMessagesPerDay() int {
 // nil when neither queues nor alarms is on for the project.
 func (m *Manager) EnvQueues(ctx context.Context, orgID, projectID, envID string) (*agentpb.EnvQueues, error) {
 	os := m.Store.Org(orgID)
-	env, err := os.Environment(ctx, envID)
+	env, err := capabilityscope.Resolve(ctx, os, projectID, envID)
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +80,7 @@ func (m *Manager) EnvQueues(ctx context.Context, orgID, projectID, envID string)
 	if err != nil {
 		return nil, err
 	}
-	eq := &agentpb.EnvQueues{User: user.Username, Password: string(pw), Prefix: UserPrefix(user), MessageKey: key,
+	eq := &agentpb.EnvQueues{ResourceEnvironmentId: env.ID, User: user.Username, Password: string(pw), Prefix: UserPrefix(user), MessageKey: key,
 		SigningSecret: string(sig), Alarms: caps[core.CapabilityAlarms], QueuesEnabled: caps[core.CapabilityQueues],
 		MessagesPerDay: int64(m.queueMessagesPerDay())}
 	if pv.Status == store.ValkeyReady {
@@ -127,48 +128,25 @@ func (a adminExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.Valke
 	return a.m.execRaw(ctx, a.t, req)
 }
 
-// SnapshotPreview gives a new preview production's queue definitions and alarm target (never
-// messages); a preview that has definitions keeps them.
+// Preview creation and closure do not create, copy, or remove capability data.
 func (m *Manager) SnapshotPreview(ctx context.Context, orgID string, preview *core.Environment) error {
-	os := m.Store.Org(orgID)
-	prod, err := prodEnv(ctx, os, preview.ProjectID)
-	if err != nil {
-		return err
-	}
-	n, err := os.CopyQueues(ctx, prod.ID, preview.ID, m.now())
-	if err == nil && n > 0 {
-		m.envChanged(orgID, preview.ID)
-	}
-	return err
+	return nil
 }
-
-// Drop deletes a closed preview's queue definitions, secrets, messages and alarms. (The
-// Valkey reconcile also removes every key of a closed environment with its user.)
-func (m *Manager) Drop(ctx context.Context, orgID, envID string) error {
-	os := m.Store.Org(orgID)
-	env, err := os.Environment(ctx, envID)
-	if err != nil {
-		return err
-	}
-	if pv, err := os.ProjectValkey(ctx, env.ProjectID); err == nil && pv.Status == store.ValkeyReady {
-		if t, err := m.target(ctx, os, pv); err == nil {
-			u, uerr := os.ValkeyUser(ctx, envID)
-			if uerr != nil && !errors.Is(uerr, core.ErrNotFound) {
-				return uerr
-			}
-			if u != nil {
-				if err := queues.DeleteNamespaceData(ctx, adminExec{m, t}, UserPrefix(u)); err != nil {
-					m.log().Warn("delete a closed preview's queue data", "environment", envID, "err", err)
-				}
-			}
-		}
-	}
-	return os.DeleteEnvQueues(ctx, envID)
-}
+func (m *Manager) Drop(ctx context.Context, orgID, envID string) error { return nil }
 
 func (m *Manager) envChanged(orgID, envID string) {
 	if m.Push != nil {
 		m.Push.EnvChanged(orgID, envID)
+		os := m.Store.Org(orgID)
+		if e, err := os.Environment(context.Background(), envID); err == nil && e.CapabilityScope {
+			if es, err := os.Environments(context.Background(), e.ProjectID); err == nil {
+				for _, other := range es {
+					if other.Kind == core.EnvPreview && !other.Status.RemovesData() {
+						m.Push.EnvChanged(orgID, other.ID)
+					}
+				}
+			}
+		}
 	}
 }
 

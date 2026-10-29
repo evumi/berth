@@ -11,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/capabilities"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 )
 
@@ -27,6 +28,7 @@ type Capabilities interface {
 
 func (s *server) capabilityRoutes(r chi.Router) {
 	member := s.mw.RequireRole(core.RoleMember)
+	r.With(s.mw.RequireRole(core.RoleOwner)).Post("/projects/{project}/capabilities/{name}/reset-preview", s.resetPreviewData)
 	r.Get("/projects/{project}/capabilities", s.getCapabilities)
 	r.With(member).Put("/projects/{project}/capabilities/{name}", s.putCapability)
 	kv := "/projects/{project}/environments/{env}/kv"
@@ -49,7 +51,7 @@ func (s *server) scope(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if id := chi.URLParam(r, "env"); id != "" {
-		e, err := os.Environment(r.Context(), id)
+		e, err := capabilityscope.Resolve(r.Context(), os, p.ID, id)
 		if err == nil && (e.ProjectID != p.ID || e.Status == core.EnvDeleted) {
 			err = notFound("environment")
 		}

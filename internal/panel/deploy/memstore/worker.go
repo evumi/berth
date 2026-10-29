@@ -3,10 +3,11 @@ package memstore
 import (
 	"context"
 	"encoding/json"
-	"github.com/evumi/berth/internal/core"
-	"github.com/evumi/berth/internal/panel/store"
 	"sort"
 	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 func cloneWorker(d *store.WorkerDocument) *store.WorkerDocument {
@@ -82,8 +83,8 @@ func (o *orgStore) WorkerVersions(ctx context.Context, p string, limit int) ([]s
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
-	if limit <= 0 || limit > 100 {
-		limit = 30
+	if limit <= 0 || limit > store.WorkerHistoryLimit {
+		limit = store.WorkerHistoryLimit
 	}
 	if len(out) > limit {
 		out = out[:limit]

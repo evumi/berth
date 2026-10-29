@@ -2,6 +2,7 @@ package capabilities
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -104,6 +106,27 @@ func (m *Manager) prepareRun(ctx context.Context, run *agentpb.RunContainer) *ag
 		c.KvGateway = true
 		c.Redact = append(c.Redact, string(pw))
 	}
+	scope, e := capabilityscope.Resolve(ctx, os, svc.ProjectID, env.ID)
+	if e == nil {
+		caps, _ := os.ProjectCapabilities(ctx, svc.ProjectID)
+		if slices.Contains(caps, core.CapabilityQueues) {
+			defs, e := os.Queues(ctx, scope.ID)
+			if e != nil {
+				m.log().Warn("queue bindings for instance", "service", svcID, "err", e)
+			}
+			bindings := map[string]string{}
+			for _, q := range defs {
+				if slices.Contains(q.BindingServiceIDs, svcID) {
+					bindings[q.Name] = "/v1/queues/" + q.Name
+				}
+			}
+			if len(bindings) > 0 {
+				b, _ := json.Marshal(bindings)
+				clone()
+				c.Env["BERTH_QUEUE_BINDINGS"] = string(b)
+			}
+		}
+	}
 	return c
 }
 
@@ -142,7 +165,7 @@ func (m *Manager) EnvKV(ctx context.Context, orgID, projectID, envID string) (*a
 	if err != nil || user == nil {
 		return nil, err
 	}
-	kv := &agentpb.EnvKV{User: user.Username, Password: string(pw), Prefix: UserPrefix(user)}
+	kv := &agentpb.EnvKV{ResourceEnvironmentId: user.EnvironmentID, User: user.Username, Password: string(pw), Prefix: UserPrefix(user)}
 	pv, err := os.ProjectValkey(ctx, env.ProjectID)
 	if err != nil {
 		return nil, err

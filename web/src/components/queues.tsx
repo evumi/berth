@@ -284,6 +284,7 @@ function formOf(qu?: Queue): QueueForm {
     name: qu?.name ?? '',
     mode: qu?.mode ?? 'push',
     consumer_service_id: qu?.consumer_service_id ?? '',
+    binding_service_ids: qu?.binding_service_ids ?? [],
     path: qu?.path ?? '',
     max_batch_size: n('max_batch_size'),
     max_batch_timeout: n('max_batch_timeout'),
@@ -308,6 +309,8 @@ export function QueueDialog({ ctx, queue, onClose, onCreated }: { ctx: QueueCtx;
   const { org, project, env } = ctx
   const isNew = !queue
   const F = t.queues.form
+  const bindingLang = useLang()
+  const bindable = useQuery(q.services(ctx.org, ctx.project))
   const [f, setF] = React.useState<QueueForm>(() => formOf(queue))
   const [error, setError] = React.useState<{ field: QueueFormField | 'form'; text: string }>()
   const hasConsumers = useHasConsumers(ctx)
@@ -367,8 +370,16 @@ export function QueueDialog({ ctx, queue, onClose, onCreated }: { ctx: QueueCtx;
             submit()
           }}
         >
+            <fieldset className="space-y-2">
+            <legend className="text-sm font-medium">{bindingLang === 'zh' ? '绑定服务' : 'Bound services'}</legend>
+            <p className="text-xs text-description">{bindingLang === 'zh' ? '向所选服务注入队列连接信息。Push 仅投递给下方消费服务；Pull 由多个服务竞争消费，不广播。' : 'Inject queue connection information into these services. Push uses one consumer below; pull consumers compete for messages, without broadcasting.'}</p>
+            {(bindable.data?.items ?? []).filter((s) => s.source.type !== 'database').map((s) => <label key={s.id} className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={f.binding_service_ids?.includes(s.id) ?? false} onChange={(event) => set('binding_service_ids', event.target.checked ? [...(f.binding_service_ids ?? []), s.id] : (f.binding_service_ids ?? []).filter((id) => id !== s.id))} />{s.name}
+            </label>)}
+          </fieldset>
           {isNew && (
-            <Field label={F.name} htmlFor="q-name" hint={F.nameHint} error={err('name')}>
+
+          <Field label={F.name} htmlFor="q-name" hint={F.nameHint} error={err('name')}>
               <Input
                 id="q-name"
                 value={f.name}

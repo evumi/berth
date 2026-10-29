@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/quota"
@@ -109,12 +110,7 @@ func (m *Manager) scope(ctx context.Context, orgID, projectID, envID string) (st
 	if p.Deleting {
 		return nil, nil, core.ErrNotFound
 	}
-	var env *core.Environment
-	if envID == "" {
-		env, err = productionEnv(ctx, os, projectID)
-	} else {
-		env, err = os.Environment(ctx, envID)
-	}
+	env, err := capabilityscope.Resolve(ctx, os, projectID, envID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -182,17 +178,29 @@ func (m *Manager) spec(projectID string) (*core.Service, error) {
 }
 
 func (m *Manager) deploy(ctx context.Context, os store.OrgStore, serviceID, envID, by string) error {
+	ds, err := os.Deployments(ctx, serviceID, envID, 1)
+	if err != nil {
+		return err
+	}
+	if len(ds) > 0 && (ds[0].Status == core.DeployLive || !ds[0].Status.Terminal()) {
+		return nil
+	}
 	return os.CreateDeployment(ctx, &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: serviceID, EnvironmentID: envID,
 		Trigger: "manual", Status: core.DeployQueued, CreatedBy: by, CreatedAt: m.now()})
 }
 
-// deployAll starts the database in production and in every running preview. Sleeping and
-// archived previews get theirs when they wake, like any other service of the project.
+// deployAll starts the production and durable shared-preview databases independently of
+// application preview lifetimes.
 func (m *Manager) deployAll(ctx context.Context, os store.OrgStore, db *core.Service, by string) error {
-	envs, err := os.Environments(ctx, db.ProjectID)
+	preview, err := capabilityscope.Preview(ctx, os, db.ProjectID)
 	if err != nil {
 		return err
 	}
+	prod, err := productionEnv(ctx, os, db.ProjectID)
+	if err != nil {
+		return err
+	}
+	envs := []core.Environment{*prod, *preview}
 	deployed := false
 	for _, e := range envs {
 		if e.Kind != core.EnvProduction && e.Status != core.EnvActive {
@@ -230,6 +238,9 @@ func (m *Manager) Enable(ctx context.Context, orgID, projectID, by string) (*Vie
 		if existing.Deleting {
 			return nil, ErrDeleting
 		}
+		if err := m.deployAll(ctx, os, existing, by); err != nil {
+			return nil, err
+		}
 		return m.view(ctx, os, existing, prod)
 	}
 	s, err := m.spec(projectID)
@@ -245,6 +256,9 @@ func (m *Manager) Enable(ctx context.Context, orgID, projectID, by string) (*Vie
 	if existing != nil {
 		if existing.Deleting {
 			return nil, ErrDeleting
+		}
+		if err := m.deployAll(ctx, os, existing, by); err != nil {
+			return nil, err
 		}
 		return m.view(ctx, os, existing, prod)
 	}
@@ -281,6 +295,19 @@ func (m *Manager) Disable(ctx context.Context, orgID, projectID string) error {
 	// A database created with a service lives and dies with it.
 	if existing.OwnerServiceID != "" {
 		return core.ErrConflict
+	}
+	linksForDisable, err := os.ServiceLinks(ctx, existing.ID)
+	if err != nil {
+		return err
+	}
+	for _, l := range linksForDisable {
+		s, err := os.Service(ctx, l.ServiceID)
+		if err != nil {
+			return err
+		}
+		if s.Source.Type == core.SourceWorker {
+			return core.ErrConflict
+		}
 	}
 	if m.Teardown == nil {
 		return errors.New("d2: no teardown configured")
@@ -357,7 +384,11 @@ func (m *Manager) Unbind(ctx context.Context, orgID, projectID, serviceID string
 	if err != nil {
 		return err
 	}
-	if db.OwnerServiceID == serviceID {
+	target, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return err
+	}
+	if db.OwnerServiceID == serviceID || target.Source.Type == core.SourceWorker {
 		return core.ErrConflict
 	}
 	return m.Store.Tx(ctx, func(tx store.Store) error {
@@ -453,7 +484,6 @@ func (m *Manager) Attach(ctx context.Context, st store.Store, orgID, projectID, 
 		if err != nil {
 			return "", err
 		}
-		s.OwnerServiceID = serviceID
 		if m.Quota != nil {
 			if err := m.Quota(ctx, os, s); err != nil {
 				return "", err
@@ -524,7 +554,7 @@ func (m *Manager) view(ctx context.Context, os store.OrgStore, svc *core.Service
 		return nil, err
 	}
 	for _, e := range envs {
-		if e.Status == core.EnvDeleted {
+		if e.Status == core.EnvDeleted || (e.Kind == core.EnvPreview && !e.CapabilityScope) {
 			continue
 		}
 		ds, err := os.Deployments(ctx, svc.ID, e.ID, 5)
@@ -552,7 +582,7 @@ func (m *Manager) view(ctx context.Context, os store.OrgStore, svc *core.Service
 		if err != nil {
 			return nil, err
 		}
-		v.Bindings = append(v.Bindings, Binding{ServiceID: t.ID, Name: t.Name, Locked: svc.OwnerServiceID == t.ID})
+		v.Bindings = append(v.Bindings, Binding{ServiceID: t.ID, Name: t.Name, Locked: svc.OwnerServiceID == t.ID || t.Source.Type == core.SourceWorker})
 	}
 	sort.Slice(v.Bindings, func(i, j int) bool {
 		if v.Bindings[i].Name != v.Bindings[j].Name {

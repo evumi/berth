@@ -161,7 +161,7 @@ test('a new project starts empty; its cloud function is added as a service', asy
   await expect(page).toHaveURL(/\/functions$/)
   await expect(editor(page)).toContainText('FunctionContext')
   expect((await writes(page)).filter((r) => r.path.endsWith('/worker') && r.method === 'POST')).toHaveLength(1)
-  await expect(page.getByRole('combobox', { name: 'Environment', exact: true })).not.toHaveAttribute('data-value', '')
+  await expect(page.getByRole('radiogroup', { name: 'Capability resource scope' }).getByRole('radio', { checked: true })).toHaveCount(1)
   await expect(page.getByRole('heading', { name: 'Functions', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Back to project', exact: true })).toBeVisible()
   await expectViewportWorkspace(page)
@@ -195,10 +195,11 @@ test('desktop fills the viewport with aligned panes and a console confined to th
   expect(headings.map(({ height }) => height)).toEqual([40, 40, 40])
   expect((await bounds('worker-explorer')).width).toBe(232)
   expect((await bounds('worker-debugger-pane')).width).toBe(360)
-  for (const control of [page.getByRole('combobox', { name: 'Environment', exact: true }), page.getByRole('combobox', { name: 'Method', exact: true }), page.getByRole('textbox', { name: 'Request path', exact: true }), page.getByRole('button', { name: 'Save', exact: true })]) {
+  for (const control of [page.getByRole('combobox', { name: 'Method', exact: true }), page.getByRole('textbox', { name: 'Request path', exact: true }), page.getByRole('button', { name: 'Save', exact: true })]) {
     expect((await control.boundingBox())!.height).toBe(32)
     await expect(control).toHaveCSS('border-radius', '6px')
   }
+  expect((await page.getByRole('radiogroup', { name: 'Capability resource scope' }).boundingBox())!.height).toBe(32)
   const contentBefore = await bounds('worker-editor-content')
   const consoleBefore = await bounds('worker-console')
   const debugBefore = await bounds('worker-debugger-pane')

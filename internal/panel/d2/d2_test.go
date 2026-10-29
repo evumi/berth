@@ -353,6 +353,10 @@ func TestUnbindKeepsKeysAnotherDatabaseSupplies(t *testing.T) {
 
 func TestAttachInsideTransaction(t *testing.T) {
 	e := newEnv(t)
+	e.app.Source.Type = core.SourceWorker
+	if err := e.store().UpdateService(e.ctx, e.app); err != nil {
+		t.Fatal(err)
+	}
 	var first string
 	err := e.ms.Tx(e.ctx, func(tx store.Store) error {
 		id, err := e.m.Attach(e.ctx, tx, e.org, e.project, e.app.ID, "u")
@@ -378,7 +382,7 @@ func TestAttachInsideTransaction(t *testing.T) {
 	if err := e.m.Disable(e.ctx, e.org, e.project); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("owned database disabled: %v", err)
 	}
-	if v.OwnerServiceID != e.app.ID {
+	if v.OwnerServiceID != "" {
 		t.Fatalf("view owner = %q", v.OwnerServiceID)
 	}
 	err = e.ms.Tx(e.ctx, func(tx store.Store) error {
@@ -452,7 +456,7 @@ func TestTargetScopesEnvironment(t *testing.T) {
 		wantErr error
 	}{
 		{"default is production", "", e.prod, nil},
-		{"preview", e.preview, e.preview, nil},
+		{"preview", e.preview, "env_resources_" + e.project, nil},
 		{"unknown environment", "env_missing", "", core.ErrNotFound},
 	}
 	for _, tc := range cases {
@@ -511,7 +515,7 @@ func TestEnableDeploysIntoRunningPreviewsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := e.d2Services()[0]
-	for envID, want := range map[string]int{e.prod: 1, e.preview: 1, sleeping.ID: 0} {
+	for envID, want := range map[string]int{e.prod: 1, e.preview: 0, sleeping.ID: 0, "env_resources_" + e.project: 1} {
 		deps, err := os.Deployments(e.ctx, db.ID, envID, 10)
 		if err != nil {
 			t.Fatal(err)
@@ -547,7 +551,56 @@ func TestGetReportsTheRequestedEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pv.Environment != e.preview || pv.Status == "ready" {
+	if pv.Environment != "env_resources_"+e.project || pv.Status == "ready" {
 		t.Fatalf("preview view = %+v", pv)
+	}
+}
+
+func TestMultiServicePreviewInjectionUsesSharedD2(t *testing.T) {
+	e := newEnv(t)
+	os := e.store()
+	ctx := e.ctx
+	if _, err := e.m.Enable(ctx, e.org, e.project, ""); err != nil {
+		t.Fatal(err)
+	}
+	second := e.makeService("second", "", e.project, "")
+	pr2 := &core.Environment{ID: "env_second_preview", ProjectID: e.project, Kind: core.EnvPreview, Name: "compose-preview", Status: core.EnvActive}
+	if err := os.CreateEnvironment(ctx, pr2); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*core.Service{e.app, second} {
+		if err := e.m.Bind(ctx, e.org, e.project, s.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstEnv, _ := os.Environment(ctx, e.preview)
+	prodEnv, _ := os.Environment(ctx, e.prod)
+	if err := e.dbs.PrepareDeploy(ctx, os, e.app, firstEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.dbs.PrepareDeploy(ctx, os, second, pr2); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.dbs.PrepareDeploy(ctx, os, e.app, prodEnv); err != nil {
+		t.Fatal(err)
+	}
+	a, b, p := e.varsOf(e.preview, e.app.ID), e.varsOf(pr2.ID, second.ID), e.varsOf(e.prod, e.app.ID)
+	if a[databases.LibSQLTokenKey] == "" || a[databases.LibSQLTokenKey] != b[databases.LibSQLTokenKey] || a[databases.LibSQLURLKey] != b[databases.LibSQLURLKey] {
+		t.Fatal("preview bindings disagree")
+	}
+	if a[databases.LibSQLTokenKey] == p[databases.LibSQLTokenKey] || a[databases.LibSQLURLKey] == p[databases.LibSQLURLKey] {
+		t.Fatal("production credentials injected into preview")
+	}
+	if err := e.m.Unbind(ctx, e.org, e.project, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.d2Services()) != 1 {
+		t.Fatal("unbind removed database")
+	}
+	if got := e.varsOf(pr2.ID, second.ID); got[databases.LibSQLTokenKey] != "" {
+		t.Fatal("unbound variables remain")
+	}
+	if got := e.varsOf(e.preview, e.app.ID); got[databases.LibSQLTokenKey] != a[databases.LibSQLTokenKey] {
+		t.Fatal("other service lost binding")
 	}
 }

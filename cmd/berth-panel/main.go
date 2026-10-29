@@ -564,6 +564,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			return quota.Checker{Capacity: resources.Defaults}.CheckServices(ctx, os, svc)
 		}}
 	capMgr.D2 = d2Mgr
+	cfgSync.D2 = d2Mgr
 	cronMgr.Agents, cronMgr.Orch = orch.Agents(), orch
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
 	// ---- self-update (update.go) ----

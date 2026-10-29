@@ -167,7 +167,7 @@ func newWorld(t *testing.T) *world {
 	w.prod = env.ID
 	w.svc = &core.Service{ID: "svc_a", ProjectID: w.project, Name: "web", Slug: "web", Port: 8080, Source: core.Source{Type: core.SourceImage, Image: "app:1"}}
 	must(t, w.os.CreateService(ctx, w.svc))
-	must(t, w.os.CreateDeployment(ctx, &core.Deployment{ID: "dep_1", ServiceID: w.svc.ID, EnvironmentID: w.prod, Status: core.DeployLive, Image: "app:1"}))
+	must(t, w.os.CreateDeployment(ctx, &core.Deployment{ID: "dep_1", ServiceID: w.svc.ID, EnvironmentID: w.prod, Status: core.DeployLive, Image: "app:1", CreatedAt: w.clock}))
 	must(t, w.os.CreateInstance(ctx, &core.Instance{ID: "ins_1", DeploymentID: "dep_1", ServiceID: w.svc.ID, EnvironmentID: w.prod,
 		NodeID: "nod_1", State: core.InstanceHealthy, BackendAddr: "127.0.0.1:30001", Weight: 100}))
 	must(t, w.os.SetProjectCapability(ctx, w.project, core.CapabilityCron, true, "", time.Time{}))
@@ -548,6 +548,53 @@ func TestOnHelloRemovesUnknownJobContainers(t *testing.T) {
 	w.wait(t, j.ID, store.RunCancelled)
 }
 
+func TestPreviewFileJobsKeepExplicitOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, body string
+		want               int
+	}{
+		{"default", "berth.json", `{"crons":[{"name":"cleanup","schedule":"* * * * *","command":["node","c.js"]}]}`, 0},
+		{"disabled", "berth.json", `{"crons":[{"name":"cleanup","schedule":"* * * * *","command":["node","c.js"],"previews":false}]}`, 0},
+		{"enabled", "berth.json", `{"crons":[{"name":"cleanup","schedule":"* * * * *","command":["node","c.js"],"previews":true}]}`, 1},
+		{"vercel", "vercel.json", `{"crons":[{"path":"/api/cron","schedule":"* * * * *"}]}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			ctx := context.Background()
+			preview := &core.Environment{ID: "env_preview", ProjectID: w.project, Name: "pr-1", Kind: core.EnvPreview, Status: core.EnvActive}
+			must(t, w.os.CreateEnvironment(ctx, preview))
+			dep := &core.Deployment{ID: "dep_preview", ServiceID: w.svc.ID, EnvironmentID: preview.ID, Status: core.DeployLive, Image: "app:preview", CreatedAt: w.clock}
+			must(t, w.os.CreateDeployment(ctx, dep))
+			cfg, err := berthjson.ParseBerth([]byte(tc.body))
+			if tc.source == "vercel.json" {
+				cfg, err = berthjson.ParseVercel([]byte(tc.body))
+			}
+			must(t, err)
+			body, err := json.Marshal(cfg)
+			must(t, err)
+			must(t, w.os.SetDeploymentJobConfig(ctx, dep.ID, body))
+			w.m.DeploymentFinished(w.org, *dep, *w.svc, *preview, core.DeployLive, "")
+			jobs, err := w.m.Jobs(ctx, w.org, w.project, "preview")
+			must(t, err)
+			if len(jobs) != tc.want {
+				t.Fatalf("preview jobs: got %d want %d", len(jobs), tc.want)
+			}
+			w.clock = w.clock.Add(time.Minute)
+			w.m.Evaluate(ctx, w.clock)
+			stored, err := w.os.CronJobs(ctx, w.project)
+			must(t, err)
+			if len(stored) != 1 {
+				t.Fatalf("missing stored declaration: %+v", stored)
+			}
+			runs, err := w.os.CronRuns(ctx, stored[0].ID, "", 10)
+			must(t, err)
+			if len(runs) != tc.want {
+				t.Fatalf("preview scheduled runs: got %d want %d", len(runs), tc.want)
+			}
+		})
+	}
+}
+
 func TestRecoverLegacyRunReportsUnknownWithoutReplaying(t *testing.T) {
 	w := newWorld(t)
 	ctx := context.Background()
@@ -603,4 +650,60 @@ func (r *recorder) Send(ctx context.Context, node string, cmd *agentpb.PanelMess
 		r.onRun(c.GetContainer())
 	}
 	return &agentpb.CommandResult{Ok: true}, nil
+}
+
+func TestSharedPreviewScheduleKeepsCursorAcrossTargetChanges(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	for _, id := range []string{"pr1", "pr2"} {
+		must(t, w.os.CreateEnvironment(ctx, &core.Environment{ID: id, ProjectID: w.project, Kind: core.EnvPreview, Name: id, Status: core.EnvActive}))
+		must(t, w.os.CreateDeployment(ctx, &core.Deployment{ID: "deploy-" + id, ServiceID: w.svc.ID, EnvironmentID: id, Status: core.DeployLive, Image: "app:1", CreatedAt: w.clock}))
+	}
+	j, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{EnvironmentID: "preview", ServiceID: w.svc.ID, Name: sp("shared"), Schedule: sp("* * * * *"), Target: &cmdTarget}, "usr_a")
+	must(t, err)
+	w.clock = w.clock.Add(time.Minute)
+	w.m.Evaluate(ctx, w.clock)
+	runs, err := w.os.CronRuns(ctx, j.ID, "", 20)
+	must(t, err)
+	if len(runs) != 1 || runs[0].EnvironmentID != "pr1" {
+		t.Fatalf("preview fanout: %+v", runs)
+	}
+	first := runs[0]
+	first.Status = store.RunSucceeded
+	first.FinishedAt = w.clock
+	must(t, w.os.UpdateCronRun(ctx, &first, store.RunQueued))
+	must(t, w.os.UpdateEnvironmentStatus(ctx, "pr1", core.EnvActive, core.EnvDeleted, "", w.clock))
+	w.m.Evaluate(ctx, w.clock)
+	runs, err = w.os.CronRuns(ctx, j.ID, "", 20)
+	must(t, err)
+	if len(runs) != 1 {
+		t.Fatal("target switch replayed same minute")
+	}
+	w.clock = w.clock.Add(time.Minute)
+	w.m.Evaluate(ctx, w.clock)
+	runs, err = w.os.CronRuns(ctx, j.ID, "", 20)
+	must(t, err)
+	if len(runs) != 2 || runs[0].EnvironmentID != "pr2" {
+		t.Fatalf("target did not switch: %+v", runs)
+	}
+	views, err := w.m.Runs(ctx, w.org, w.project, j.ID, "preview", 20)
+	must(t, err)
+	if len(views) != 2 {
+		t.Fatal("shared history lost old preview")
+	}
+	// No live preview advances the same scope cursor without executing or catching up later.
+	last := runs[0]
+	last.Status = store.RunSucceeded
+	last.FinishedAt = w.clock
+	must(t, w.os.UpdateCronRun(ctx, &last, store.RunQueued))
+	must(t, w.os.UpdateEnvironmentStatus(ctx, "pr2", core.EnvActive, core.EnvSleeping, "", w.clock))
+	w.clock = w.clock.Add(time.Minute)
+	w.m.Evaluate(ctx, w.clock)
+	must(t, w.os.UpdateEnvironmentStatus(ctx, "pr2", core.EnvSleeping, core.EnvActive, "", w.clock))
+	w.m.Evaluate(ctx, w.clock)
+	runs, err = w.os.CronRuns(ctx, j.ID, "", 20)
+	must(t, err)
+	if len(runs) != 2 {
+		t.Fatal("paused slot replayed")
+	}
 }

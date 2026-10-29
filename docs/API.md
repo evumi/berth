@@ -753,8 +753,8 @@ a public https address (then use `POST /platform/github-app/urls`).
   (at most 200 valid keys; the list replaces the previous one; `GET`/`PATCH` of a project return
   it). Other preview variables are set like any environment's; `variables/copy` copies chosen
   keys later.
-- **Idle reclamation and resume.** Default `preview_idle_hours=24`. After no successful 2xx/3xx traffic or new deployment for that period, the minute sweep moves a preview to `archiving`, cancels work, removes containers/volumes/networks, and clears its Valkey namespace. Offline-node cleanup is durable; resume stays disabled until removals are acknowledged. Then it becomes `archived`. Configuration, variable definitions, domains, PR identity and history remain. Deleted runtime data cannot be recovered.
-- `POST /environments/{env}/resume` (member) and the compatible `/wake` endpoint recreate an archived preview with fresh data; a fork returns to `pending_approval`. Legacy sleeping previews can also be explicitly woken. GET on its hostname returns a 503/no-store/noindex explanation and a panel link without allocating work or refreshing automatically.
+- **Idle reclamation and resume.** Default `preview_idle_hours=24`. After no successful 2xx/3xx traffic or new deployment for that period, the minute sweep moves a preview to `archiving`, cancels work, removes containers/volumes/networks, but retains shared preview capability data. This also applies to manual cloud-function previews. Offline-node cleanup is durable; resume stays disabled until removals are acknowledged. Then it becomes `archived`. Configuration, variable definitions, domains, PR identity and history remain. Deleted runtime data cannot be recovered.
+- `POST /environments/{env}/resume` (member) and the compatible `/wake` endpoint recreate an archived preview with fresh dedicated volumes and retained shared capability data; a fork returns to `pending_approval`. Legacy sleeping previews can also be explicitly woken. GET on its hostname returns a 503/no-store/noindex explanation and a panel link without allocating work or refreshing automatically.
 - **Limit.** Active/sleeping/pending previews count against preview quota. Archived previews release runtime quota; resume must pass the current quota. Idle eviction reclaims data rather than implicitly waking another environment.
 
 ## Preview protection and toolbar
@@ -1218,6 +1218,31 @@ definitions and stops scheduling them.
 | GET | `/orgs/{org}/projects/{project}/capabilities` | viewer: `{cron, kv, queues, alarms, valkey}`, each capability `{enabled}`; `valkey` is `{status, error, memory_limit_mb, used_bytes, node_id, updated_at}` with `status` `none` (no Valkey; `updated_at` null, `memory_limit_mb` the default for a new one), `provisioning`, `ready`, `failed` (`error` says why) or `deleting`. `used_bytes` is Valkey's `used_memory` at the last check (every 30 s); `node_id` the node it runs on ("" when not running) |
 | PUT | `/orgs/{org}/projects/{project}/capabilities/{name}` | member: `{enabled: true}` or `{enabled: false, confirm}` → the same shape as GET. Turning on the first of kv/queues/alarms starts provisioning (`status` `provisioning`, then `ready` or `failed`, asynchronously); turning one on while the Valkey is `failed` retries it; while it is `deleting` is 409 `conflict`. Turning off the last of them needs `confirm` equal to the project's name, else 422 `confirm_required`; it then deletes the Valkey, its volume and every key (`status` `deleting`, then `none`). Unknown `{name}`: 404. Idempotent. Audited `project.capability` with `{name, enabled, valkey?}` (`valkey`: `provisioning` or `deleting` when this started it) |
 
+### Production and shared preview
+
+Capability environment parameters accept a production ID (or `production`) and `preview`.
+Existing deployment-preview IDs resolve to the project's shared preview scope. Other projects'
+IDs return 404. Capability pages use two tabs: production and preview. Runtime environments and
+cloud-function deployment targets remain actual environment IDs, never resource-host IDs.
+
+`POST /orgs/{org}/projects/{project}/capabilities/{name}/reset-preview` is owner-only,
+session/CSRF protected, with `{confirm: "<exact project name>", scope: "preview"}`.
+Supported names: `kv`, `queues`, `alarms`, `storage`, `d2`; no environment override is accepted.
+Success: 204. Responses are `no-store`, with `X-Should-Retry: false`. Requested/completed audit
+records contain scope and capability only. There is no automatic reset or timer.
+
+- KV deletes preview user keys, preserving queue/alarm internals and daily quota counters.
+- Queues clear messages, DLQs and delivery logs while retaining definitions/bindings.
+- Alarms clear tasks and deliveries while retaining their consumer target.
+- Storage empties all preview source buckets, preserving bucket configuration/bindings and
+  replica destinations' existing copies. An active replica sync returns conflict.
+- D2 drops user tables, views, triggers and data transactionally. Credentials/bindings remain;
+  run application migrations again afterward. A running D2 instance and upgraded agent are required.
+
+Stop preview writers before resetting; concurrent writers may recreate data. Multi-resource
+cleanup can partially succeed. An unconfirmed D2 response returns `write_outcome_unknown`;
+inspect before retrying. Automatic retry is disabled. Existing quotas and TTLs still apply.
+
 ### KV browser
 
 Through the panel, as the admin user, always inside the environment's key prefix
@@ -1254,7 +1279,7 @@ the API; `BERTH_KV_URL` holds the password and is redacted from logs, `BERTH_KV_
 - `BERTH_KV_URL`: `redis://env-<environment id>:<password>@<gateway IP of the environment's
   network on this node>:7301/0`. The agent's KV proxy on that address forwards the connection to
   the project's Valkey, on whatever node it runs. Any Redis client works. The user and password
-  are the environment's own (production and every preview have different ones). An agent
+  belong to production or the shared preview scope (all project previews use the same identity). An agent
   without the proxy (older agents, `--kv-port off`) leaves the host `kv.berth.invalid:6379`,
   which does not resolve.
 - `BERTH_KV_PREFIX`: `e:<environment id>:`. **Every key (and pub/sub channel) the app uses must
@@ -1287,8 +1312,8 @@ panel has no `/v1/kv` fallback.
 Scheduled jobs of a project (docs/PLATFORM-SERVICES.md §2, ARCHITECTURE "Cron"). Need the
 project's `cron` capability: while it is off the jobs stay listed (definitions are kept) but
 nothing is scheduled, and every write below answers 404 `capability_disabled`. A job belongs to
-one service of the project and runs in production; it also runs in previews when it says
-`previews: true`. Schedules are 5-field cron expressions in **UTC** (`*/15 * * * *`, ranges,
+one service and one production/shared-preview scope. Preview schedules choose the newest live
+preview deployment, with one execution per slot across all previews. Schedules are 5-field cron expressions in **UTC** (`*/15 * * * *`, ranges,
 lists, steps, `JAN`-`DEC`, `SUN`-`SAT`) or `@hourly`, `@daily`, `@weekly`, `@monthly`,
 `@yearly`; the smallest interval is one minute.
 
@@ -1314,7 +1339,7 @@ Targets:
   <run id>`, `Berth-Attempt: 1`, `Berth-Scheduled-Time: <unix ms>`. Jobs from `vercel.json` keep
   Vercel's semantics: `GET` without a body and `Authorization: Bearer <CRON_SECRET>`.
 
-Semantics: a run that is due while the previous run of the same job in the same environment is
+Semantics: a run that is due while the previous run of the same job in the same capability scope is
 still queued, running or recovering is recorded as `skipped`. Slots missed while the panel was
 down run at most once (`trigger: catchup`) when it is back. At most 3 runs per project run at once; more
 wait as `queued`. A job runs only where the service has a live deployment (`paused_reason`
@@ -1359,8 +1384,7 @@ the one sent).
 A **job** is `{id, project_id, service_id, service_name, name, schedule, target, timeout_seconds,
 previews, enabled, source, environment_id, next_run_at, paused_reason, last_run, created_at,
 updated_at}`: `target` is `{kind: "command", command: [...]}` or `{kind: "http", method, path}`;
-`environment_id` is `""` for UI jobs (they apply to production and, with `previews`, to every
-preview) and the environment whose deployment declared it for file jobs; `next_run_at` is the
+`environment_id` is the production or canonical shared-preview resource scope for UI and file jobs; `next_run_at` is the
 next scheduled time in the listed environment (absent when it does not run there);
 `paused_reason` is `""` (scheduled) or `capability_disabled`, `disabled` (`enabled: false`),
 `no_deployment` (no live deployment of the service in that environment), `stateful_volumes`,
@@ -1400,13 +1424,14 @@ pending; successful cleanup leaves the recorded execution outcome `result_unknow
 
 ## Queues and alarms
 
-Per project, per environment, used the way Cloudflare Queues and Durable Object alarms are
-used (ARCHITECTURE "Queues and alarms"). Turn on `queues` and/or `alarms` in the project's
-capabilities. **Definitions** (queues, the alarm target) live in the panel's database, one set
-per environment; **messages and alarms** live in the project's Valkey under the environment's
-prefix (`e:<environment id>:q:`), so a preview has its own queues with the same names (a preview
-starts with a copy of production's definitions, never its messages or alarms, and loses them
-when it is closed).
+Per project, production and shared preview have separate definitions, messages and alarms.
+Enable `queues` and/or `alarms` in project capabilities. Every PR/manual/Compose preview in a
+project uses the same preview scope and namespace; definitions start empty and survive runtime
+expiry and PR closure. Payload encryption and signing use the resource scope identity.
+Queues support `binding_service_ids` (multiple same-project application IDs) independently of
+`consumer_service_id` (one push consumer). Bindings inject `BERTH_QUEUE_BINDINGS`, not ACLs;
+pull consumers compete for messages rather than broadcasting them.
+
 
 Semantics: at-least-once, no ordering guarantee. A queue delivers **batches** to its consumer
 (push) or lets apps pull them; a message is retried until it is acknowledged: a non-2xx answer
@@ -1888,18 +1913,17 @@ existing keys and retry on later scans. Source deletions are deliberately not mi
 history, IAM, automatic failover, bidirectional writes and CDN caching are not provided.
 `last_sync_at`, `last_success_at`, copied counts and safe errors expose progress. Disabling the
 capability does not delete retained files or stop their allocated compute resources. Preview
-archiving revokes its identities, makes its buckets private, empties and deletes its buckets,
-and removes its bindings, domains and replica copies before resume is allowed. A resumed
-preview starts with no buckets and no bindings. Previously issued URLs still expire at their
-original deadline.
+archiving retains shared preview buckets, bindings and replicas. Owners can explicitly reset
+preview source data using the capability reset endpoint. Replica copies are not erased.
+Previously issued URLs retain their original expiry.
 
 ## D2 (project libSQL)
 
-D2 is an opt-in project capability (`d2`): one libSQL database per environment, visible in the
-service list. `GET .../capabilities` includes `d2: {enabled}`. Installing a git template that
-declares a database turns D2 on and binds it to the new Worker in the same transaction. Creating a Worker with `d2: true` does the same. Newly created D2 services record
-`owner_service_id`; deleting that owner tears down D2 in all environments. Existing databases
-are bound without transferring ownership. Regular database pages remain available.
+D2 is an opt-in project capability (`d2`): one production and one shared preview libSQL
+database, visible in the service list. `GET .../capabilities` includes `d2: {enabled}`. Worker
+creation with D2 binds atomically. Worker bindings cannot be removed, including bindings to
+existing databases. Deleting consuming services retains D2 and other bindings. Ordinary
+database pages remain available.
 
 All paths below start at `/orgs/{org}/projects/{project}/d2`. Optional
 `?environment=<environment_id>` selects the environment; omitted means production. Viewers can
@@ -1909,9 +1933,9 @@ workbench rules (owner role and `confirm_write`).
 | Method | Path | Body / result |
 |---|---|---|
 | GET | `` | `{enabled, status, environment, environments, bindings, env_keys}`. `status` is the selected environment's: `disabled`, `provisioning`, `ready`, `failed` or `deleting`. `environments` lists `{environment_id, name, kind, status}`; `bindings` lists `{service_id, service_name, locked}`; `env_keys` names the injected variables (`LIBSQL_URL`, `LIBSQL_AUTH_TOKEN`). Never contains credentials. |
-| PUT | `` | `{enabled}` → view. Enabling is idempotent: it creates the database and deploys it to production and every running preview. Disabling unbinds every service and deletes every environment's database. |
+| PUT | `` | `{enabled}` → view. Enabling is idempotent: it creates the database and deploys it to production and the shared preview scope. Disabling is blocked while a Worker is bound; otherwise it deletes both databases. |
 | POST | `/bindings` | `{service_id}` → view. Binding twice is a no-op. Database services and platform services are rejected. The service receives the variables in every environment on its next deployment. |
-| DELETE | `/bindings/{service}` | 409 for the owning service’s fixed binding; otherwise 204. Removes the variables D2 injected unless another linked database supplies the same key. |
+| DELETE | `/bindings/{service}` | 409 for a Worker’s fixed binding; otherwise 204. Removes the variables D2 injected unless another linked database supplies the same key. |
 | POST | `/data` | Database workbench browse body and result, against the selected environment's D2. |
 | POST | `/query` | Database workbench query body and result (`Cache-Control: no-store`), against the selected environment's D2. |
 
@@ -1928,10 +1952,16 @@ panel. `database` is `none` (no database initialization or persistent volume),
 | GET | `` | WorkerDocument; 404 if not initialized. |
 | POST | `` | `{database?,d2?:boolean,source?:{repo_url?,branch?,subdir?,github_repo_id?}}` creates one fixed Worker service and manual `preview` environment. Omit `source` for editor starter files; supply it for a Git Worker (repo URL or authorized GitHub repository ID required). Returns 201 WorkerDocument; existing Worker returns 409. |
 | PUT | `` | `{revision,files:[{path,content}],dependencies:{package:version},database}` compares the current revision, validates and saves an immutable source version. Stale revision → 409. Database mode cannot change. Returns WorkerDocument. |
-| GET | `/versions` | `{items:[...]}` newest 30 revision metadata; file contents and lock omitted. |
-| GET | `/versions/{revision}` | Full immutable WorkerDocument source for inspection or loading into the editor; lock omitted. |
+| GET | `/versions` | `{items:[...]}` newest 5 revision metadata; file contents and lock omitted. |
+| GET | `/versions/{revision}` | Retained immutable WorkerDocument source for inspection or loading into the editor; lock omitted. Pruned revisions return 404. |
 | POST | `/deploy` | `{environment_id,revision?,source_deployment_id?}` queues selected immutable source (current draft if revision omitted). `source_deployment_id` promotes the selected ready/live preview image to production; it must belong to this service and revision. Returns 201 Deployment. |
 | POST | `/invoke` | `{environment_id,method,path,headers?,body?}` invokes a live instance in the selected environment; relative absolute path only, no arbitrary URL or `/__berth` endpoint. Returns `{status,duration_ms,body,error,headers,truncated}`. |
+
+Only the latest five saved revisions are listed. Older source/lockfile blobs are pruned, except
+the current revision and versions referenced by live/in-progress deployments. Released references
+are eligible for pruning. Deployment metadata/images have independent retention. Source comparisons
+require retained snapshots; the editor never silently substitutes the current draft.
+Worker preview expiry and explicit resume follow the project's ordinary preview idle policy.
 
 App Workers (`mode: "app"`, created from a Git template) keep a whole application in the
 document: `files` holds every source file at its repository path (text only; at most 1000

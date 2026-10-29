@@ -392,6 +392,24 @@ func (s *server) deleteService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, fmt.Errorf("%s was created with another service and is deleted with it: %w", svc.Name, core.ErrConflict))
 		return
 	}
+	if svc.Platform == core.PlatformD2 {
+		links, err := os.ServiceLinks(ctx, svc.ID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		for _, link := range links {
+			target, err := os.Service(ctx, link.ServiceID)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			if target.Source.Type == core.SourceWorker {
+				s.writeError(w, r, core.ErrConflict)
+				return
+			}
+		}
+	}
 	if s.d.Teardown != nil {
 		rep, err := s.d.Teardown.DeleteService(ctx, os.OrgID(), svc.ID)
 		if err != nil {

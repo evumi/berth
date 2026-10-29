@@ -56,7 +56,11 @@ func validateKV(e *agentpb.EnvConfig) error {
 	if k == nil {
 		return nil
 	}
-	if !queues.ValidPrefix(e.GetEnvId(), k.GetPrefix()) {
+	scopeID := k.GetResourceEnvironmentId()
+	if scopeID == "" {
+		scopeID = e.GetEnvId()
+	}
+	if !queues.ValidPrefix(scopeID, k.GetPrefix()) {
 		return fmt.Errorf("config: environment %s: kv prefix must be e:<env id>:", e.GetEnvId())
 	}
 	if b := k.GetBackend(); b != "" {

@@ -80,7 +80,7 @@ test('files preserve keys, paginate by prefix, upload, preview and delete with c
   await page.getByRole('dialog').getByRole('button', { name: zh.common.delete }).click()
   expect((await lastRequest(page, 'POST', /\/objects\/delete$/)).body).toEqual({ keys: ['a + #?.txt'] })
   await expect(page.getByText('a + #?.txt', { exact: true })).toHaveCount(0)
-  await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
+  await page.getByRole('radio', { name: '预览环境', exact: true }).click()
   await expect(page.getByText(S.noBuckets)).toBeVisible()
 })
 

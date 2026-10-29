@@ -307,7 +307,7 @@ func previewCount(ctx context.Context, os store.OrgStore) (int, error) {
 			return 0, err
 		}
 		for _, e := range envs {
-			if e.Kind == core.EnvPreview && !e.Status.RemovesData() {
+			if e.Kind == core.EnvPreview && !e.CapabilityScope && !e.Status.RemovesData() {
 				n++
 			}
 		}

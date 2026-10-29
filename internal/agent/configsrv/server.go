@@ -77,6 +77,7 @@ type entry struct {
 	changed chan struct{}
 	kv      *kvEntry // nil: kv is not enabled for the project
 	q       *qEntry  // nil: neither queues nor alarms is enabled for the project
+	d2      *agentpb.EnvD2
 }
 
 type listener struct {
@@ -141,6 +142,7 @@ func (s *Server) mux() http.Handler {
 	m.Handle("/v1/kv/", http.HandlerFunc(s.serveKV))
 	m.Handle("/v1/queues/", http.HandlerFunc(s.serveQueues))
 	m.Handle("/v1/alarms/", http.HandlerFunc(s.serveAlarms))
+	m.Handle("/v1/d2/", http.HandlerFunc(s.serveD2))
 	m.Handle(cfcompat.Prefix+"/", s.cfHandler())
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	return m
@@ -202,6 +204,9 @@ func validate(e *agentpb.EnvConfig) error {
 	if err := validateKV(e); err != nil {
 		return err
 	}
+	if err := validateD2(e.GetD2()); err != nil {
+		return err
+	}
 	return validateQueues(e)
 }
 
@@ -252,6 +257,9 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 		}
 		ne.kv = newKVEntry(u.GetKv())
 		ne.q = newQEntry(u)
+		if d := u.GetD2(); d != nil {
+			ne.d2 = &agentpb.EnvD2{Backend: d.GetBackend(), NodeId: d.GetNodeId(), ResourceEnvironmentId: d.GetResourceEnvironmentId()}
+		}
 		old := s.envs[u.GetEnvId()]
 		if old != nil && !old.kv.same(ne.kv) {
 			s.closeKVConnsLocked(u.GetEnvId()) // a new backend or user, or kv turned off

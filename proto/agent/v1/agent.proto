@@ -825,9 +825,17 @@ message EnvConfig {
   // The environment's queues (unset: queues is not enabled for the project). /v1/queues and
   // the push dispatcher use the environment's ACL user on the same Valkey.
   EnvQueues queues = 10;
+  EnvD2 d2 = 11; // Fixed libSQL backend for this network’s capability scope.
+}
+
+message EnvD2 {
+  string backend = 1; // numeric host:port, supplied only by the panel
+  string node_id = 2; // loopback backends are reachable only on this node
+  string resource_environment_id = 3;
 }
 
 message EnvQueues {
+  string resource_environment_id = 11; // durable production/preview scope; empty for legacy agents
   string backend = 1;        // host:port of the Valkey's backend binding ("": not running yet)
   string user = 2;           // the environment's ACL user
   string password = 3;
@@ -853,6 +861,7 @@ message QueueDef {
   int32 max_batch_timeout_seconds = 10; // push: how long a partial batch waits
 }
 message EnvKV {
+  string resource_environment_id = 5; // durable production/preview scope
   string backend = 1;   // host:port of the Valkey's backend binding ("": not running yet)
   string user = 2;      // the environment's ACL user
   string password = 3;
@@ -917,6 +926,7 @@ message DatabaseQuery {
  string sql = 7;
  bool write = 8;
  string token = 9;
+ bool reset_preview = 10; // Fixed libSQL schema reset; only on a durable preview resource host.
 }
 message DatabaseQueryResult { bytes json = 1; string error_code = 2; }
 

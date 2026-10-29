@@ -280,7 +280,7 @@ func (o *orgStore) runsOf(jobID, envID string) []*store.CronRun {
 	t := o.cron()
 	var out []*store.CronRun
 	for _, r := range t.runs {
-		if r.OrgID == o.org && r.JobID == jobID && r.EnvironmentID == envID {
+		if r.OrgID == o.org && r.JobID == jobID && (envID == "" || r.EnvironmentID == envID) {
 			out = append(out, r)
 		}
 	}

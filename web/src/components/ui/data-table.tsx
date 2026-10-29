@@ -42,7 +42,7 @@ export function DataTable<T extends RowData>({
   const shownOnPhone = ids.filter((id) => !m(id)?.hideOnMobile)
   const phoneLast = shownOnPhone.length < ids.length ? shownOnPhone[shownOnPhone.length - 1] : undefined
   return (
-    <div className={cn('overflow-x-auto p-1 scrollbar-thin sm:p-2', className)}>
+    <div className={cn('relative min-w-0 overflow-x-auto p-1 scrollbar-thin sm:p-2', className)}>
       <table className="w-full border-separate border-spacing-0 font-desc text-base text-title">
         <thead>
           {table.getHeaderGroups().map((g) => (

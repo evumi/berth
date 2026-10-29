@@ -26,6 +26,7 @@ const QueryMaxRows = 200
 const QueryMaxSQL = 32 << 10
 
 type QueryResult struct {
+	PreviewReset bool        `json:"preview_reset,omitempty"`
 	Columns      []string    `json:"columns"`
 	Rows         [][]*string `json:"rows"`
 	AffectedRows int64       `json:"affected_rows"`
@@ -221,7 +222,10 @@ func (r *Runner) Query(ctx context.Context, q *agentpb.DatabaseQuery) (*agentpb.
 	fail := func(code string) (*agentpb.DatabaseQueryResult, error) {
 		return &agentpb.DatabaseQueryResult{ErrorCode: code}, nil
 	}
-	if ValidateQuery(q.GetSql(), q.GetWrite()) != nil {
+	if q.GetResetPreview() && (q.GetKind() != "libsql" || !q.GetWrite() || q.GetSql() != "" || !strings.HasPrefix(q.GetEnvironmentId(), "env_resources_")) {
+		return fail("invalid")
+	}
+	if !q.GetResetPreview() && ValidateQuery(q.GetSql(), q.GetWrite()) != nil {
 		return fail("invalid")
 	}
 	if _, busy := r.active.LoadOrStore(q.GetContainerId(), true); busy {
@@ -240,6 +244,9 @@ func (r *Runner) Query(ctx context.Context, q *agentpb.DatabaseQuery) (*agentpb.
 		if want == "" || c.Config.Labels[key] != want {
 			return fail("unavailable")
 		}
+	}
+	if q.GetResetPreview() && q.GetEnvironmentId() != "env_resources_"+c.Config.Labels["berth.project"] {
+		return fail("invalid")
 	}
 	env := map[string]string{}
 	for _, v := range c.Config.Env {
@@ -269,7 +276,12 @@ func (r *Runner) Query(ctx context.Context, q *agentpb.DatabaseQuery) (*agentpb.
 		if e != nil {
 			return fail("unavailable")
 		}
-		err = queryLibSQL(ctx, addr, q, out)
+		if q.GetResetPreview() {
+			err = resetPreviewLibSQL(ctx, addr, q.GetToken())
+			out.PreviewReset = err == nil
+		} else {
+			err = queryLibSQL(ctx, addr, q, out)
+		}
 	default:
 		return fail("invalid")
 	}
