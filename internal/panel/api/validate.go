@@ -225,8 +225,9 @@ func normalizeService(s *core.Service) error {
 		return invalid("source.type", "compose services are created through POST /projects/{project}/compose")
 	case core.SourceWorker:
 		dataVolume := len(s.Volumes) == 1 && s.Volumes[0].Name == "data" && s.Volumes[0].MountPath == "/data" && s.Stateful
-		// A Git app on remote libSQL keeps no local data, so it may also run without a volume.
-		appStateless := src.WorkerApp() && len(s.Volumes) == 0 && !s.Stateful
+		// A Worker without a database, or an app on remote libSQL, keeps no local data and runs
+		// without a volume. Updates cannot change a Worker's storage (services.go).
+		appStateless := len(s.Volumes) == 0 && !s.Stateful
 		if s.Replicas != 1 || s.VolumeOverlap || s.Strategy != core.StrategyRecreate || s.Port != 3000 || len(s.Command) != 0 || !(dataVolume || appStateless) {
 			return invalid("source", "Workers use one Bun process, port 3000, and a private data volume with recreate deployments")
 		}

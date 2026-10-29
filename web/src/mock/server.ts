@@ -1,4 +1,5 @@
 import { installWorkerMock } from './worker'
+import { blogAppFiles } from './worker-app'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
@@ -2051,10 +2052,15 @@ on('POST', '/orgs/:org/projects/:p/templates/:t', (m, b, url) => {
   if (miss) return err(422, 'invalid', `${miss.key} is required`, `variables.${miss.key}`)
   if (tpl.kind === 'git') {
     if (F.services.some((s) => s.project_id === m[2] && s.source.type === 'worker')) return err(409, 'conflict', 'this project already has a worker')
-    if (url.searchParams.get('dry_run')) return json(200, { services: [], planned: [], warnings: [] })
-    const doc = worker.create(m[1]!, m[2]!, { repo_url: tpl.repo ?? '', branch: tpl.branch, subdir: tpl.subdir }, tpl.database ? 'libsql' : 'none')
+    const production = prodOf(m[2]!)
+    if (url.searchParams.get('dry_run')) return json(200, { services: [], planned: [], warnings: [], environment: production, d2: !!tpl.database })
+    // Like the panel: the template's source is copied in once and deployed to production.
+    const doc = worker.create(m[1]!, m[2]!, undefined, tpl.database ? 'libsql' : 'sqlite', blogAppFiles)
     if (tpl.database) enableD2(m[2]!, doc.service.id)
-    return json(201, { services: [doc.service], warnings: [], d2: !!tpl.database })
+    for (const v of tpl.variables) if (vars[v.key]?.trim() || v.generate || v.default) addVar(production.id, v.key, doc.service.id)
+    const deployment: Deployment = { id: rid('dep'), org_id: m[1]!, project_id: m[2]!, service_id: doc.service.id, environment_id: production.id, status: 'building', trigger: 'manual', commit_sha: doc.revision, image: '', created_at: new Date().toISOString() }
+    F.deployments.unshift(deployment)
+    return json(201, { services: [doc.service], warnings: [], d2: !!tpl.database, environment: production, commit: 'a'.repeat(40), deployment })
   }
   const names = [...tpl.services, ...(tpl.database ? [tpl.database.name] : [])]
   const clash = names.find((n) => F.services.some((s) => s.project_id === m[2] && s.slug === n))

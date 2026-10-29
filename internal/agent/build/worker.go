@@ -20,8 +20,29 @@ func workerSource(req *agentpb.Build) workerbundle.Source {
 	return workerbundle.Source{Files: req.GetWorkerFiles(), Dependencies: req.GetWorkerDependencies(), Revision: req.GetWorkerRevision(), Database: req.GetWorkerDatabase(), Lockfile: req.GetWorkerLockfile()}
 }
 
+// editableApp is a full-stack Worker whose files come from the panel (an app copied from a
+// template) instead of a repository: worker_app with files and no repository.
+func editableApp(req *agentpb.Build) bool {
+	return req.GetWorkerApp() && len(req.GetWorkerFiles()) > 0 && req.GetRepoUrl() == ""
+}
+
 func validateBuildSource(req *agentpb.Build, allowLocal bool) (bool, error) {
 	inline := len(req.GetWorkerFiles()) > 0 || len(req.GetWorkerDependencies()) > 0 || req.GetWorkerRevision() != "" || req.GetWorkerLockfile() != ""
+	if editableApp(req) {
+		if req.GetRef() != "" || req.GetGitToken() != "" || req.GetSubdir() != "" || req.GetDockerfilePath() != "" || len(req.GetWorkerDependencies()) > 0 {
+			return false, errors.New("worker: an editable app cannot carry git, Dockerfile or dependency settings")
+		}
+		if req.GetWorkerRevision() == "" || len(req.GetWorkerRevision()) > 128 {
+			return false, errors.New("worker: an editable app needs its revision")
+		}
+		if d := req.GetWorkerDatabase(); d != "none" && d != "sqlite" && d != "libsql" {
+			return false, errors.New("worker: database must be none, sqlite or libsql")
+		}
+		if len(req.GetWorkerLockfile()) > workerbundle.MaxLockBytes {
+			return false, errors.New("worker: lockfile exceeds 1 MiB")
+		}
+		return false, workerbundle.ValidateApp(req.GetWorkerFiles())
+	}
 	if req.GetWorkerApp() {
 		// A Git Worker is a git build whose Dockerfile Berth generates from berth.json.
 		if inline || req.GetDockerfilePath() != "" {
@@ -63,7 +84,7 @@ func appSelection(req *agentpb.Build, dir string, pf *platformFiles) (selection,
 	for k := range req.GetBuildSecrets() {
 		keys = append(keys, k)
 	}
-	dfDir, err := workerbundle.WriteApp(dir, workerbundle.App{Config: *cfg.Worker, Database: req.GetWorkerDatabase(), SecretKeys: keys})
+	dfDir, err := workerbundle.WriteApp(dir, workerbundle.App{Config: *cfg.Worker, Database: req.GetWorkerDatabase(), SecretKeys: keys, Editable: editableApp(req), Lockfile: req.GetWorkerLockfile()})
 	if err != nil {
 		return selection{}, err
 	}
@@ -81,6 +102,21 @@ func (b *Builder) prepareSource(ctx context.Context, req *agentpb.Build, worker 
 		}
 		out.Line("==> preparing Worker source snapshot")
 		return &gitsrc.Checkout{Root: dir, Dir: dir, CommitSHA: req.GetWorkerRevision(), CommitMessage: "Worker source snapshot"}, func() { _ = os.RemoveAll(dir) }, nil
+	}
+	if editableApp(req) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		dir, err := os.MkdirTemp(b.cfg.TempDir, "berth-app-")
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := workerbundle.WriteAppFiles(dir, req.GetWorkerFiles()); err != nil {
+			_ = os.RemoveAll(dir)
+			return nil, nil, err
+		}
+		out.Line("==> preparing app source snapshot")
+		return &gitsrc.Checkout{Root: dir, Dir: dir, CommitSHA: req.GetWorkerRevision(), CommitMessage: "App source snapshot"}, func() { _ = os.RemoveAll(dir) }, nil
 	}
 	var dial *netguard.Policy
 	if b.cfg.DialDeny != nil {

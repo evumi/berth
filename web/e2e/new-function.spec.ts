@@ -22,18 +22,20 @@ test('a blank cloud function opens the workspace', async ({ page }) => {
   await expect(page.getByRole('navigation', { name: 'functions', exact: true }).getByRole('link', { name: 'Functions', exact: true })).toHaveAttribute('aria-current', 'page')
 })
 
-test('a git template shows its repository, D2 and variables before it installs', async ({ page }) => {
+test('a git template explains the copy, production deploy, D2 and variables before it creates', async ({ page }) => {
   await page.goto(NEW)
   await page.getByRole('radio', { name: /New cloud function/ }).click()
   await page.getByRole('dialog').getByRole('radio', { name: /^Blog/ }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Next', exact: true }).click()
 
   const confirm = page.getByRole('dialog')
-  await expect(confirm.getByText('Install Blog', { exact: true })).toBeVisible()
-  await expect(confirm.getByText(/github\.com\/evumi\/berth-template-blog/)).toBeVisible()
-  await expect(confirm.getByText('Also turns on D2 and binds it to the Worker.')).toBeVisible()
+  await expect(confirm.getByText('Create from Blog', { exact: true })).toBeVisible()
+  await expect(confirm.getByText(/Copies the template's full source/)).toBeVisible()
+  await expect(confirm.getByText(/Deploys it to production right away/)).toBeVisible()
+  await expect(confirm.getByText(/Also turns on D2 and binds it to the Worker/)).toBeVisible()
+  await expect(confirm.getByText(/berth-template-blog/)).toHaveCount(0)
   await expect(confirm.getByText('ADMIN_EMAILS', { exact: true })).toBeVisible()
-  const install = confirm.getByRole('button', { name: 'Install', exact: true })
+  const install = confirm.getByRole('button', { name: 'Create', exact: true })
   await expect(install).toBeDisabled()
 
   await confirm.locator('#tv-ADMIN_EMAILS').fill('admin@example.com')

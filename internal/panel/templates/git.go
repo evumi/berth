@@ -88,7 +88,11 @@ func validateKind(t *Template) error {
 	return nil
 }
 
-func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string, original *Template, given map[string]string, dry bool) (*Result, error) {
+// installApp copies a Git template into the project as an editable app: the source is fetched
+// once, here, and from then on is edited and published in the panel. It deploys to production
+// (database first, so berth.json's predeploy migrates it); variable_environment "preview" keeps
+// the older preview-environment install for API callers.
+func (in *Installer) installApp(ctx context.Context, orgID, projectID, by string, original *Template, given map[string]string, dry bool) (*Result, error) {
 	t := *original
 	if err := validateKind(&t); err != nil {
 		return nil, err
@@ -99,10 +103,10 @@ func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string
 	}
 	scope := in.VariableEnvironment
 	if scope == "" {
-		scope = "preview"
+		scope = "production"
 	}
 	if scope != "preview" && scope != "production" {
-		return nil, &InputError{"variable_environment", "variable_environment must be preview or production"}
+		return nil, &InputError{"variable_environment", "variable_environment must be production or preview"}
 	}
 	values, err := t.Resolve(given)
 	if err != nil {
@@ -118,13 +122,8 @@ func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string
 	} else if !errors.Is(err, core.ErrNotFound) {
 		return nil, err
 	}
-	doc, err := workers.GitDocument(t.WorkerDatabase)
-	if err != nil {
-		return nil, err
-	}
-	doc.ProjectID = projectID
 	svc := core.Service{ProjectID: projectID, Name: "Worker", Slug: "worker", Resources: core.Resources{CPUMilli: 500, MemoryMB: 512}}
-	workers.ConfigureService(&svc, t.WorkerDatabase, &core.Source{RepoURL: t.Repo, Branch: t.Branch, Subdir: t.Subdir})
+	workers.ConfigureApp(&svc, t.WorkerDatabase)
 	svc.Defaults()
 	planned := &compose.Planned{Service: svc, ComposeName: "worker", Variables: []string{}}
 	for _, v := range t.Variables {
@@ -138,38 +137,70 @@ func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string
 	if err != nil {
 		return nil, err
 	}
-	var preview *core.Environment
+	var target, preview *core.Environment
 	used := map[string]bool{}
 	for i := range envs {
 		e := &envs[i]
 		used[e.Name] = true
+		if e.Kind == core.EnvProduction && e.Status != core.EnvDeleted && target == nil {
+			target = e
+		}
 		if e.Name == "preview" && e.Kind == core.EnvPreview && e.Status == core.EnvActive && e.PRNumber == 0 && e.PRRepoID == 0 {
 			preview = e
 		}
 	}
-	createPreview := preview == nil
-	if createPreview {
-		if in.PreviewQuota != nil {
-			if err = in.PreviewQuota(ctx, os); err != nil {
-				return nil, err
+	createPreview := false
+	if scope == "preview" {
+		if createPreview = preview == nil; createPreview {
+			if in.PreviewQuota != nil {
+				if err = in.PreviewQuota(ctx, os); err != nil {
+					return nil, err
+				}
 			}
+			name := "preview"
+			for n := 2; used[name]; n++ {
+				name = fmt.Sprintf("preview-%d", n)
+			}
+			preview = &core.Environment{ProjectID: projectID, Kind: core.EnvPreview, Name: name, Status: core.EnvActive, LastActive: time.Now().UTC()}
 		}
-		name := "preview"
-		for n := 2; used[name]; n++ {
-			name = fmt.Sprintf("preview-%d", n)
-		}
-		preview = &core.Environment{ProjectID: projectID, Kind: core.EnvPreview, Name: name, Status: core.EnvActive, LastActive: time.Now().UTC()}
+		target = preview
+	} else if target == nil {
+		return nil, fmt.Errorf("project %s has no production environment: %w", projectID, core.ErrNotFound)
 	}
 	if in.Quota != nil {
 		if err = in.Quota(ctx, os, &svc); err != nil {
 			return nil, err
 		}
 	}
-	res := &Result{Services: []core.Service{}, Warnings: []compose.Warning{}, Preview: preview, D2: needsD2}
+	res := &Result{Services: []core.Service{}, Warnings: []compose.Warning{}, Environment: target, D2: needsD2}
+	if scope == "preview" {
+		res.Preview = preview
+	}
 	if dry {
 		res.Planned = []*compose.Planned{planned}
 		return res, nil
 	}
+	// Fetched outside the transaction; a failure leaves nothing behind.
+	if in.Fetcher == nil {
+		return nil, fmt.Errorf("template %s: no template source fetcher: %w", t.ID, ErrUnavailable)
+	}
+	snap, err := in.Fetcher.Fetch(ctx, orgID, t.Repo, t.Branch, t.Subdir)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]store.WorkerFile, 0, len(snap.Files))
+	for name, content := range snap.Files {
+		files = append(files, store.WorkerFile{Path: name, Content: content})
+	}
+	doc, err := workers.AppDocument(files, t.WorkerDatabase)
+	if err == nil {
+		err = workers.CheckApp(doc)
+	}
+	if err != nil {
+		return nil, &FetchError{"template source cannot be published: " + strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error())}
+	}
+	doc.ProjectID = projectID
+	res.Commit = snap.Commit
 	var d2ServiceID string
 	err = in.Store.Tx(ctx, func(st store.Store) error {
 		tx := st.Org(orgID)
@@ -190,7 +221,7 @@ func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string
 			if env.Status == core.EnvDeleted {
 				continue
 			}
-			selected := (scope == "preview" && env.ID == preview.ID) || (scope == "production" && env.Kind == core.EnvProduction)
+			selected := env.ID == target.ID
 			for _, v := range t.Variables {
 				value := values[v.Key]
 				if !selected {
@@ -225,24 +256,24 @@ func (in *Installer) installGit(ctx context.Context, orgID, projectID, by string
 	}
 	res.Services = []core.Service{svc}
 	if in.Queue == nil {
-		res.Warnings = append(res.Warnings, compose.Warning{Key: "deployment", Message: "Installed successfully; preview deployment must be started manually"})
+		res.Warnings = append(res.Warnings, compose.Warning{Key: "deployment", Message: "Installed successfully; the first deployment must be started manually"})
 		return res, nil
 	}
 	// The database is queued first so the Worker never starts before its libSQL is ready.
 	if d2ServiceID != "" {
 		db, qErr := os.Service(ctx, d2ServiceID)
-		// A database created by Attach was already queued for every environment, this preview included.
+		// A database created by Attach was already queued for every environment.
 		if qErr == nil && db.OwnerServiceID != svc.ID {
-			_, qErr = in.Queue(ctx, os, db, preview)
+			_, qErr = in.Queue(ctx, os, db, target)
 		}
 		if qErr != nil {
-			res.Warnings = append(res.Warnings, compose.Warning{Key: "deployment", Message: "Installed successfully; database preview could not be queued, so app deployment was not queued"})
+			res.Warnings = append(res.Warnings, compose.Warning{Key: "deployment", Message: "Installed successfully; the database deployment could not be queued, so the app deployment was not queued"})
 			return res, nil
 		}
 	}
-	res.Deployment, err = in.Queue(ctx, os, &svc, preview)
+	res.Deployment, err = in.Queue(ctx, os, &svc, target)
 	if err != nil {
-		res.Warnings = append(res.Warnings, compose.Warning{Key: "deployment", Message: "Installed successfully; app preview deployment could not be queued"})
+		res.Warnings = append(res.Warnings, compose.Warning{Key: "deployment", Message: "Installed successfully; the app deployment could not be queued"})
 	}
 	return res, nil
 }

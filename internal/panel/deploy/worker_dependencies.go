@@ -13,7 +13,7 @@ import (
 // waitWorkerDatabases gates migrations and startup on managed libSQL dependencies. Explicit
 // external LIBSQL_URL values without a managed link have no platform deployment to await.
 func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, timeout, poll time.Duration) error {
-	if !svc.Source.WorkerApp() {
+	if svc.Source.Type != core.SourceWorker {
 		return nil
 	}
 	services, err := os.Services(ctx, svc.ProjectID)

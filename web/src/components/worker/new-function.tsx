@@ -55,6 +55,7 @@ export function NewFunctionDialog({ org, project, open, onOpenChange }: { org: s
       intro={
         <ul className="flex list-disc flex-col gap-2 pl-5 font-desc text-base text-body">
           <li>{t.newFunction.willCreate}</li>
+          <li>{t.newFunction.willProduction}</li>
           {picked.database && <li>{t.newFunction.willD2}</li>}
         </ul>
       }

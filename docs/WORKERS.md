@@ -35,6 +35,20 @@ Git Worker 默认资源为 500m CPU / 512 MiB，固定端口 3000、单副本、
 
 发布时留空 commit 会构建配置分支的最新提交，也可以指定 commit SHA。自动重启必须沿用已上线 commit；尚无上线版本时不会自动构建分支。预览晋升复用已验证的镜像和 commit，使用生产环境自己的变量和数据。Git Worker 暂不支持推送自动部署或 GitHub PR 自动预览。
 
+## 从模板创建（可编辑的全栈应用）
+
+在「新建云函数」中选择 Blog、Image generation 等模板时，面板在创建那一刻从模板仓库拉取一次源码（固定到分支当时的 commit），把全部文件复制进本项目的 Worker，作为可编辑的应用（`mode: "app"`）。之后源码只存在于面板：在工作台中查看、修改、保存和发布，与模板仓库不再关联，模板后续更新也不会自动同步。
+
+- 创建后直接部署到**生产环境**，向导中填写的设置保存到生产环境，不再自动创建预览环境（需要时可以自行创建预览环境并发布）。
+- 模板声明数据库时同时开启 D2 并绑定到这个 Worker：先部署 D2，再部署 Worker，`berth.json` 的 predeploy（如 `bun run db:migrate`）在首次启动前建表。示例数据（seed）不会自动写入。
+- 构建方式与 Git 全栈 Worker 相同：根目录必须有 `package.json` 和带 `worker` 段的 `berth.json`，发布时缺少它们会返回 422。依赖在 `package.json` 中修改，工作台不显示依赖面板。
+- 锁文件：某个保存版本第一次构建时不使用 `--frozen-lockfile`（编辑后无法在浏览器里重新生成 `bun.lock`），构建得到的 `bun.lock` 记录到该版本；之后重建、回滚和预览晋升都按记录的锁文件 frozen 安装。`package.json` 与 `bun.lock` 都未改动的保存会沿用上一版本的锁文件。
+- 限制：最多 1000 个文件，单个文件 1 MiB，合计 8 MiB；只接受文本文件；路径不能包含 `.berth`、`.git` 或 `node_modules` 段。模板中的符号链接不会复制。
+- 模板仓库是私有仓库时，面板需要配置 git token（`BERTH_GIT_TOKEN` 并允许 `--git-token-hosts github.com`，必要时用 `--git-token-orgs` 限定团队）；拉取失败返回 502 `template_fetch_failed`，不会留下任何服务或变量。
+- 节点 agent 需要升级到同一版本：应用源码随部署请求发送，agent 的 gRPC 接收上限提高到 16 MiB。
+
+已有的 Git 模式 Worker 和「连接自己的 Git 仓库」不受影响。
+
 ## 编辑器类型提示
 
 编辑器使用 TypeScript 官方 Language Service，在浏览器的独立 Web Worker 中分析当前项目，包括尚未保存的文件。服务器不运行额外的语言服务进程；分析不会执行函数源码，也不会从 CDN 或 npm 自动获取类型。

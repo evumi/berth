@@ -31,7 +31,8 @@ function Nodes({ node, saved, selected, onSelect, depth, searching }: { node: No
   return <>{[...node.children.values()].sort((a, b) => Number(!!a.file) - Number(!!b.file) || a.name.localeCompare(b.name)).map((child) => child.file ? <button key={child.path} type="button" title={child.path} aria-label={child.path} aria-current={child.path === selected ? 'true' : undefined} onClick={() => onSelect(child.path)} style={{ paddingLeft: 12 + depth * 12 }} className={cn('flex w-full items-center gap-2 py-1.5 pr-3 text-left text-xs text-subtitle hover:bg-fill-weak', child.path === selected && 'bg-fill-weak text-title')}><FileCode2 className="size-3.5 shrink-0 text-helper" /><span className="min-w-0 truncate font-mono">{child.name}</span>{saved.find((file) => file.path === child.path)?.content !== child.file.content && <span className="ml-auto size-1.5 shrink-0 rounded-full bg-warning" aria-label={w.unsaved} />}</button> : <Directory key={child.path} node={child} saved={saved} selected={selected} onSelect={onSelect} depth={depth} searching={searching} />)}</>
 }
 function Directory(props: React.ComponentProps<typeof Nodes>) {
-  const [expanded, setExpanded] = React.useState(true)
+  // A whole app has deep trees: open the top level and the way to the selected file.
+  const [expanded, setExpanded] = React.useState(props.depth === 0 || props.selected.startsWith(props.node.path + '/'))
   const open = expanded || props.searching
   return <div><button type="button" onClick={() => setExpanded(!expanded)} aria-expanded={open} style={{ paddingLeft: 10 + props.depth * 12 }} className="flex w-full items-center gap-1.5 py-1.5 pr-3 text-left text-[11px] text-description hover:bg-fill-weak">{open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}<Folder className="size-3.5" /><span className="truncate font-mono">{props.node.name}</span></button>{open && <Nodes {...props} depth={props.depth + 1} />}</div>
 }

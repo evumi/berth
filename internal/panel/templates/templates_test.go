@@ -78,7 +78,7 @@ func setup(t *testing.T) (*memstore.Store, string, *core.Project, *core.Environm
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := &Installer{Store: ms, Importer: &compose.Importer{Secrets: plainBox{}, Validate: validate},
+	in := &Installer{Store: ms, Fetcher: &fakeFetcher{}, Importer: &compose.Importer{Secrets: plainBox{}, Validate: validate},
 		Databases: &databases.Manager{Store: ms, Secrets: plainBox{}}, D2: &fakeD2{}}
 	return ms, o.ID, p, env, in
 }

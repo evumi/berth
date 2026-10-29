@@ -516,6 +516,10 @@ export interface ImportResult {
   warnings: ImportWarning[]
   /** Git templates: the D2 database was created and bound to the worker. */
   d2?: boolean
+  /** Git templates: where the copied app was deployed (production unless preview was asked for). */
+  environment?: Environment
+  /** Git templates: the template commit the app was copied from. */
+  commit?: string
 }
 
 export type DatabaseKind = 'postgres' | 'mysql' | 'redis' | 'mongodb' | 'libsql'

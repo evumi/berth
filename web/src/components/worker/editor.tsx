@@ -12,6 +12,7 @@ import { forceLinting } from '@codemirror/lint'
 import { useResolvedTheme } from '@/lib/theme'
 import { createWorkerLanguageClient, type LanguageStatus, type WorkerLanguageClient } from '@/lib/worker-language/client'
 import type { LanguageDeclaration, LanguageDefinition, LanguageProject } from '@/lib/worker-language/protocol'
+import { fileLanguage } from '@/lib/worker'
 import { languageExtensions } from './language'
 import { useWorkerText } from './text'
 import { workerHighlights } from './highlights'
@@ -37,8 +38,10 @@ const theme = EditorView.theme({
   '.worker-language-open-source:hover': { backgroundColor: 'var(--color-fill-weak)' },
 })
 
-export function WorkerEditor({ projectKey, source, target, onNavigate, path, value, onChange, onSave, readOnly, label, onCursor }: {
-  projectKey: string; source: LanguageProject; target?: LanguageDefinition; onNavigate: (target: LanguageDefinition, declaration?: LanguageDeclaration) => void
+// An app's packages are not installed in the browser, so the platform's type service would flag
+// every import. Apps get highlighting only; the build is their type check.
+export function WorkerEditor({ projectKey, plain = false, source, target, onNavigate, path, value, onChange, onSave, readOnly, label, onCursor }: {
+  projectKey: string; plain?: boolean; source: LanguageProject; target?: LanguageDefinition; onNavigate: (target: LanguageDefinition, declaration?: LanguageDeclaration) => void
   path: string; value: string; onChange: (value: string) => void; onSave: () => void; readOnly: boolean; label: string
   onCursor?: (line: number, column: number) => void
 }) {
@@ -58,6 +61,7 @@ export function WorkerEditor({ projectKey, source, target, onNavigate, path, val
   const previousSource = React.useRef(source)
 
   React.useEffect(() => {
+    if (plain) return
     setStatus('loading')
     try {
       const language = createWorkerLanguageClient(setStatus)
@@ -65,7 +69,7 @@ export function WorkerEditor({ projectKey, source, target, onNavigate, path, val
       language.update(latest.current.source)
       return () => { language.dispose(); if (client.current === language) client.current = null }
     } catch { setStatus('failed') }
-  }, [projectKey, attempt])
+  }, [projectKey, attempt, plain])
 
   React.useEffect(() => {
     client.current?.update(source)
@@ -81,11 +85,13 @@ export function WorkerEditor({ projectKey, source, target, onNavigate, path, val
   React.useEffect(() => {
     if (!host.current) return
     const current = latest.current
+    const lang = fileLanguage(path)
+    const typed = !plain && (lang === 'typescript' || lang === 'javascript')
     const state = states.current.get(stateKey) ?? EditorState.create({
       doc: current.value,
       extensions: [
         lineNumbers(), highlightActiveLineGutter(), foldGutter(), history(), drawSelection(), indentOnInput(), bracketMatching(),
-        closeBrackets(), ...(path.endsWith('.json') ? [autocompletion()] : [languageExtensions(path, () => client.current, (target) => {
+        closeBrackets(), ...(!typed ? [autocompletion()] : [languageExtensions(path, () => client.current, (target) => {
           if (!target.readOnly) { latest.current.onNavigate(target); return }
           const language = client.current
           const editor = view.current
@@ -94,8 +100,8 @@ export function WorkerEditor({ projectKey, source, target, onNavigate, path, val
           })
         }, () => latest.current.text)]), highlightActiveLine(), highlightSelectionMatches(),
         keymap.of([{ key: 'Mod-s', run: () => { latest.current.onSave(); return true } }, ...completionKeymap, ...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
-        path.endsWith('.json') ? json() : javascript({ typescript: path.endsWith('.ts') }),
-        workerHighlights(path.endsWith('.json') ? 'json' : path.endsWith('.js') ? 'javascript' : 'typescript'), theme,
+        lang === 'json' ? json() : lang === 'typescript' || lang === 'javascript' ? javascript({ typescript: lang === 'typescript', jsx: /\.[jt]sx$/.test(path) }) : [],
+        lang === 'text' ? [] : workerHighlights(lang), theme,
         access.current.of([EditorState.readOnly.of(current.readOnly), EditorView.editable.of(!current.readOnly)]),
         appearance.current.of(EditorView.theme({}, { dark: current.scheme === 'dark' })),
         EditorView.contentAttributes.of({ 'aria-label': current.label, 'data-testid': 'worker-code-editor', 'aria-multiline': 'true' }),
@@ -132,5 +138,5 @@ export function WorkerEditor({ projectKey, source, target, onNavigate, path, val
     editor.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(from, { y: 'center' }) })
     editor.focus()
   }, [target, path])
-  return <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"><div ref={host} className="min-h-0 min-w-0 flex-1 overflow-hidden" /><div className="flex h-6 shrink-0 items-center gap-2 border-t border-border-light px-3 text-[10px] text-helper" data-testid="worker-language-status" role="status"><span>{status === 'loading' ? w.typesLoading : status === 'failed' ? w.typesFailed : w.typesReady}</span>{status === 'failed' ? <button className="text-info-fg hover:underline" onClick={() => setAttempt((attempt) => attempt + 1)}>{w.retry}</button> : <><span className="hidden truncate sm:inline" title={w.importNavigation}>{w.importNavigation}</span><span className="ml-auto truncate" title={w.typesBoundary}>{w.typesScope}</span></>}</div></div>
+  return <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"><div ref={host} className="min-h-0 min-w-0 flex-1 overflow-hidden" /><div className="flex h-6 shrink-0 items-center gap-2 border-t border-border-light px-3 text-[10px] text-helper" data-testid="worker-language-status" role="status">{plain ? <span className="truncate" title={w.appTypes}>{w.appTypes}</span> : <><span>{status === 'loading' ? w.typesLoading : status === 'failed' ? w.typesFailed : w.typesReady}</span>{status === 'failed' ? <button className="text-info-fg hover:underline" onClick={() => setAttempt((attempt) => attempt + 1)}>{w.retry}</button> : <><span className="hidden truncate sm:inline" title={w.importNavigation}>{w.importNavigation}</span><span className="ml-auto truncate" title={w.typesBoundary}>{w.typesScope}</span></>}</>}</div></div>
 }

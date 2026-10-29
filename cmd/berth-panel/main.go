@@ -49,6 +49,7 @@ import (
 	"github.com/evumi/berth/internal/panel/storageproxy"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
+	"github.com/evumi/berth/internal/panel/templates"
 	"github.com/evumi/berth/internal/panel/updates"
 	"github.com/evumi/berth/internal/panel/webui"
 	"github.com/evumi/berth/internal/queues"
@@ -661,8 +662,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Capabilities:          capMgr,
 		ObjectStorage:         storageMgr,
 		D2:                    d2Mgr,
-		Queues:                capMgr,
-		Cron:                  cronMgr,
+		// Template source is fetched with the same clone token policy as Git deployments.
+		TemplateFetcher: &templates.GitHub{Tokens: gitTokens},
+		Queues:          capMgr,
+		Cron:            cronMgr,
 	}))
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener

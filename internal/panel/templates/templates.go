@@ -226,7 +226,7 @@ type Installer struct {
 	// Quota checks every new service (apps and database) before anything is written.
 	Quota        func(ctx context.Context, os store.OrgStore, svcs ...*core.Service) error
 	PreviewQuota func(context.Context, store.OrgStore) error
-	// VariableEnvironment scopes user inputs to preview (default) or production.
+	// VariableEnvironment scopes a Git template's inputs to production (default) or preview.
 	VariableEnvironment string
 	// Queue runs after commit, database first. Errors become warnings.
 	Queue func(context.Context, store.OrgStore, *core.Service, *core.Environment) (*core.Deployment, error)
@@ -234,18 +234,24 @@ type Installer struct {
 	ValidateDatabase func(*core.Service) error
 	// D2 provides libSQL to Git templates that declare a database (may be nil otherwise).
 	D2 D2
+	// Fetcher copies a Git template's source at install time (required for Git templates).
+	Fetcher Fetcher
 }
 
 // Result is what an install creates (or would create, in a dry run). A Git template with D2
 // reports D2 instead of a Database service.
 type Result struct {
-	Services   []core.Service     `json:"services"`
-	Preview    *core.Environment  `json:"preview,omitempty"`
-	Deployment *core.Deployment   `json:"deployment,omitempty"`
-	Planned    []*compose.Planned `json:"planned,omitempty"`
-	Database   *core.Service      `json:"database,omitempty"`
-	D2         bool               `json:"d2,omitempty"`
-	Warnings   []compose.Warning  `json:"warnings"`
+	Services []core.Service    `json:"services"`
+	Preview  *core.Environment `json:"preview,omitempty"`
+	// Environment is where a Git template's app deploys first; Commit is the template commit
+	// its source was copied from.
+	Environment *core.Environment  `json:"environment,omitempty"`
+	Commit      string             `json:"commit,omitempty"`
+	Deployment  *core.Deployment   `json:"deployment,omitempty"`
+	Planned     []*compose.Planned `json:"planned,omitempty"`
+	Database    *core.Service      `json:"database,omitempty"`
+	D2          bool               `json:"d2,omitempty"`
+	Warnings    []compose.Warning  `json:"warnings"`
 }
 
 // Plan resolves variables, generates database credentials and parses the compose file. It
@@ -310,7 +316,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 // plan. Everything is created in one transaction.
 func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t *Template, given map[string]string, dryRun bool) (*Result, error) {
 	if t.Kind == "git" {
-		return in.installGit(ctx, orgID, projectID, by, t, given, dryRun)
+		return in.installApp(ctx, orgID, projectID, by, t, given, dryRun)
 	}
 	os := in.Store.Org(orgID)
 	plan, db, creds, err := in.plan(ctx, os, t, projectID, given)

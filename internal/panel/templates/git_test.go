@@ -16,6 +16,30 @@ import (
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
 
+// fakeFetcher serves a minimal app instead of GitHub and records what it was asked for.
+type fakeFetcher struct {
+	calls int
+	err   error
+	files map[string]string
+}
+
+func (f *fakeFetcher) Fetch(_ context.Context, orgID, repo, branch, subdir string) (*Snapshot, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	files := f.files
+	if files == nil {
+		files = map[string]string{
+			"package.json":  `{"name":"fixture","scripts":{"build":"vite build"}}`,
+			"berth.json":    `{"worker":{"framework":"tanstack-start","build":["bun","run","build"],"entry":"dist/server/server.js","assets":"dist/client"},"predeploy":["bun","run","db:migrate"]}`,
+			"bun.lock":      "{}",
+			"src/server.ts": "export default {}",
+		}
+	}
+	return &Snapshot{Commit: strings.Repeat("a", 40), Files: files}, nil
+}
+
 func gitFixture() *Template {
 	return &Template{ID: "fixture", Kind: "git", Repo: "https://example.com/fixture.git", Branch: "main", WorkerDatabase: "libsql", Database: &Database{Name: "app-db", Kind: "libsql", LinkTo: []string{"worker"}}, Variables: []Variable{{Key: "SECRET", Generate: "secret"}, {Key: "INPUT", Required: true}}}
 }
@@ -61,7 +85,7 @@ func gitSetup(t *testing.T) (store.Store, string, *core.Project, *core.Environme
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := &Installer{Store: db, Importer: &compose.Importer{Secrets: plainBox{}, Validate: validate}, Databases: &databases.Manager{Store: db, Secrets: plainBox{}}, D2: &fakeD2{}}
+	in := &Installer{Store: db, Importer: &compose.Importer{Secrets: plainBox{}, Validate: validate}, Databases: &databases.Manager{Store: db, Secrets: plainBox{}}, D2: &fakeD2{}, Fetcher: &fakeFetcher{}}
 	return db, org.ID, p, prod, in
 }
 func TestGitCatalogValidation(t *testing.T) {
@@ -100,6 +124,7 @@ func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 	st, org, p, prod, in := gitSetup(t)
 	d2 := in.D2.(*fakeD2)
 	var queued []string
+	var deployRevision string
 	in.Queue = func(ctx context.Context, os store.OrgStore, s *core.Service, e *core.Environment) (*core.Deployment, error) {
 		// Queue must observe the committed document and variables through the outer store.
 		if _, err := st.Org(org).WorkerDocument(ctx, p.ID); err != nil {
@@ -107,24 +132,34 @@ func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 		}
 		vars, err := st.Org(org).Variables(ctx, e.ID)
 		if err != nil || len(vars) == 0 {
-			t.Fatal("preview credentials absent")
+			t.Fatal("production variables absent")
+		}
+		if e.Kind != core.EnvProduction {
+			t.Fatalf("queued to %s, want production", e.Kind)
+		}
+		if s.Slug == "worker" {
+			doc, _ := st.Org(org).WorkerDocument(ctx, p.ID)
+			deployRevision = doc.Revision
 		}
 		queued = append(queued, s.Slug)
 		return &core.Deployment{ID: "dep-" + s.Slug, ServiceID: s.ID, EnvironmentID: e.ID}, nil
 	}
-	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "preview only"}, false)
+	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "production input"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(queued, ",") != "d2,worker" || res.Deployment == nil || res.Preview == nil || res.Preview.Kind != core.EnvPreview {
+	if strings.Join(queued, ",") != "d2,worker" || res.Deployment == nil || res.Preview != nil || res.Environment == nil || res.Environment.ID != prod.ID || res.Commit != strings.Repeat("a", 40) {
 		t.Fatalf("queue/result: %v %+v", queued, res)
 	}
 	if res.Database != nil || !res.D2 {
 		t.Fatalf("D2 result: database %+v d2 %v", res.Database, res.D2)
 	}
 	doc, err := st.Org(org).WorkerDocument(ctx, p.ID)
-	if err != nil || doc.Mode != store.WorkerModeGit || doc.ServiceID != res.Services[0].ID {
+	if err != nil || doc.Mode != store.WorkerModeApp || doc.ServiceID != res.Services[0].ID || len(doc.Files) != 4 || len(doc.Dependencies) != 0 || doc.Revision != deployRevision {
 		t.Fatalf("document: %+v %v", doc, err)
+	}
+	if envs, _ := st.Org(org).Environments(ctx, p.ID); len(envs) != 1 {
+		t.Fatalf("install created %d environments, want production only", len(envs))
 	}
 	if len(d2.attached) != 1 || d2.attached[0] != res.Services[0].ID {
 		t.Fatalf("D2 attached to %v, want the worker once", d2.attached)
@@ -134,7 +169,7 @@ func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 		t.Fatalf("services %d, want the worker and the D2 service only", len(services))
 	}
 	svc := res.Services[0]
-	if svc.Source.RepoURL != "https://example.com/fixture.git" || svc.Stateful || len(svc.Volumes) != 0 {
+	if svc.Source.Type != core.SourceWorker || svc.Source.RepoURL != "" || svc.Stateful || len(svc.Volumes) != 0 || svc.Resources.MemoryMB != 512 {
 		t.Fatalf("service: %+v", svc)
 	}
 	vals := func(env string) map[string]string {
@@ -151,9 +186,8 @@ func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 		}
 		return out
 	}
-	a, b := vals(prod.ID), vals(res.Preview.ID)
-	if a["INPUT"] != "" || b["INPUT"] != "preview only" || len(a["SECRET"]) != 64 || a["SECRET"] == b["SECRET"] {
-		t.Fatalf("input or secret isolation failed")
+	if a := vals(prod.ID); a["INPUT"] != "production input" || len(a["SECRET"]) != 64 {
+		t.Fatalf("production inputs not stored")
 	}
 	if _, err = in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("duplicate Worker: %v", err)
@@ -232,6 +266,7 @@ func TestGitInstallQuotaAndDryRun(t *testing.T) {
 				}
 			}
 			if kind == "preview" {
+				in.VariableEnvironment = "preview"
 				in.PreviewQuota = func(context.Context, store.OrgStore) error { called = true; return errors.New("quota") }
 			}
 			res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, kind == "dry")
@@ -239,8 +274,8 @@ func TestGitInstallQuotaAndDryRun(t *testing.T) {
 				if err != nil || len(res.Planned) != 1 || !res.D2 || res.Database != nil {
 					t.Fatalf("dry run: %+v %v", res, err)
 				}
-				if len(in.D2.(*fakeD2).attached) != 0 {
-					t.Fatal("dry run attached D2")
+				if len(in.D2.(*fakeD2).attached) != 0 || in.Fetcher.(*fakeFetcher).calls != 0 {
+					t.Fatal("dry run attached D2 or fetched the template")
 				}
 			} else if err == nil || !called {
 				t.Fatal("quota bypass")
@@ -285,7 +320,7 @@ func TestGitD2FailureRollsBackWorkerAndVariables(t *testing.T) {
 	}
 }
 
-func TestGitExplicitProductionInputsAndPreviewReuse(t *testing.T) {
+func TestGitExplicitPreviewInputsAndPreviewReuse(t *testing.T) {
 	ctx := context.Background()
 	st, org, p, prod, in := gitSetup(t)
 	preview := &core.Environment{ProjectID: p.ID, Name: "preview", Kind: core.EnvPreview, Status: core.EnvActive}
@@ -296,12 +331,17 @@ func TestGitExplicitProductionInputsAndPreviewReuse(t *testing.T) {
 		t.Fatal("reused preview must not consume quota")
 		return nil
 	}
-	in.VariableEnvironment = "production"
-	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "production only", "SECRET": "explicit production secret"}, false)
+	var target string
+	in.Queue = func(_ context.Context, _ store.OrgStore, s *core.Service, e *core.Environment) (*core.Deployment, error) {
+		target = e.ID
+		return &core.Deployment{ServiceID: s.ID, EnvironmentID: e.ID}, nil
+	}
+	in.VariableEnvironment = "preview"
+	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "preview only", "SECRET": "explicit preview secret"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Preview.ID != preview.ID {
+	if res.Preview == nil || res.Preview.ID != preview.ID || target != preview.ID {
 		t.Fatal("preview not reused")
 	}
 	for _, e := range []*core.Environment{prod, preview} {
@@ -315,12 +355,37 @@ func TestGitExplicitProductionInputsAndPreviewReuse(t *testing.T) {
 				values[v.Key] = string(v.Ciphertext)
 			}
 		}
-		if e.ID == prod.ID {
-			if values["INPUT"] != "production only" || values["SECRET"] != "explicit production secret" {
-				t.Fatal("production input not stored")
+		if e.ID == preview.ID {
+			if values["INPUT"] != "preview only" || values["SECRET"] != "explicit preview secret" {
+				t.Fatal("preview input not stored")
 			}
 		} else if values["INPUT"] != "" || len(values["SECRET"]) != 64 {
-			t.Fatal("production values leaked to preview")
+			t.Fatal("preview values leaked to production")
 		}
+	}
+}
+
+func TestGitFetchFailureLeavesNothing(t *testing.T) {
+	cases := map[string]*fakeFetcher{
+		"unreachable":   {err: &FetchError{"could not reach GitHub"}},
+		"no berth.json": {files: map[string]string{"package.json": "{}"}},
+		"binary":        {files: map[string]string{"package.json": "{}", "berth.json": "{}", "logo.png": "\x89PNG\x00"}},
+	}
+	for name, f := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			st, org, p, _, in := gitSetup(t)
+			in.Fetcher = f
+			_, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false)
+			var fe *FetchError
+			if !errors.As(err, &fe) {
+				t.Fatalf("want a FetchError, got %v", err)
+			}
+			services, _ := st.Org(org).Services(ctx, p.ID)
+			envs, _ := st.Org(org).Environments(ctx, p.ID)
+			if _, err := st.Org(org).WorkerDocument(ctx, p.ID); len(services) != 0 || len(envs) != 1 || !errors.Is(err, core.ErrNotFound) || len(in.D2.(*fakeD2).attached) != 0 {
+				t.Fatalf("fetch failure wrote state: %d services, %d envs, %v", len(services), len(envs), err)
+			}
+		})
 	}
 }

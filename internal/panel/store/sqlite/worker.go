@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
@@ -70,7 +69,7 @@ func (s *orgStore) PutWorkerDocument(ctx context.Context, d *store.WorkerDocumen
 			return err
 		}
 		lock := ""
-		if cur != nil && maps.Equal(cur.Dependencies, d.Dependencies) {
+		if store.KeepsLockfile(cur, d) {
 			lock = cur.Lockfile
 		}
 		if _, err = t.d.q.ExecContext(ctx, `INSERT INTO worker_versions(project_id,org_id,revision,document,created_at,lockfile) VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,revision) DO NOTHING`, p.ID, t.org, d.Revision, raw, ts(d.CreatedAt), lock); err != nil {

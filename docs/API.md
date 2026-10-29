@@ -721,15 +721,22 @@ they were). A browser already signed in as a member keeps that login.
 | POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}}` → 201 `{services, database?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, warnings}` without writing |
 
 Git catalog entries add `kind: "git"`, `repo`, `branch`, `subdir` and `worker_database`;
-legacy entries use `kind: "compose"`. Git installation creates a Worker and manual preview
-atomically with encrypted variables and an optional managed libSQL database linked to `worker`.
-The request also accepts `variable_environment: "preview" | "production"` (Git default:
-preview). Supplied variable values go only to that environment; generated secrets are
-independent in other environments. Git results additionally include `preview` and, when
-queued, `deployment`. Queueing happens after installation commits; a queue failure is a
-warning with the installed services retained. Dry runs do not create resources or deploy.
-No repository is copied into the caller's GitHub account. The catalog currently has no blog
-or image-generation entry until those template repositories are published.
+legacy entries use `kind: "compose"`. Git installation fetches the template repository once
+(github.com tarball pinned to the branch head commit; private repositories use the panel's
+scoped git token) and copies its files into an editable app Worker (`mode: "app"`), atomically
+with encrypted variables and an optional managed libSQL database linked to `worker`. The
+repository is not consulted again. The request also accepts `variable_environment: "preview" |
+"production"` (Git default: production). Supplied variable values go only to that environment;
+generated secrets are independent in other environments. Production is the default target and
+no preview environment is created; `"preview"` finds or creates the manual preview (preview
+quota applies). The database is queued before the Worker, so its predeploy migration runs
+against a ready database. Git results additionally include `environment` (the target),
+`commit` (the template commit copied), `preview` (only when targeting preview) and, when queued,
+`deployment`. Queueing happens after installation commits; a queue failure is a warning with
+the installed services retained. A template that cannot be fetched or is not a valid app
+(missing `package.json` / `berth.json` with a `worker` section, binary files, over the app
+limits) is 502 `template_fetch_failed` and nothing is created. Dry runs neither fetch nor
+create resources. No repository is copied into the caller's GitHub account.
 
 | POST | `/orgs/{org}/projects/{project}/compose` | member: `{compose_yaml, repo_url?, branch?}` → 201 `{services, warnings}`; `?dry_run=1` → 200 `{services: [], planned: [{service, variables: [keys], depends_on, compose_name}], warnings}`. All or nothing: any rejected service is 422 with every problem in `message` |
 | POST | `/orgs/{org}/projects/{project}/services` (`source.type = database`) | member: `{name, source: {type: database, database_kind, database_version?}, resources?, link_to?: [service ids], backup_hour?}` → 201 service + `{link_to, backup_hour, url_variable, link_variables}` |
@@ -1810,6 +1817,18 @@ panel. `database` is `none` (no database initialization or persistent volume),
 | GET | `/versions/{revision}` | Full immutable WorkerDocument source for inspection or loading into the editor; lock omitted. |
 | POST | `/deploy` | `{environment_id,revision?,source_deployment_id?}` queues selected immutable source (current draft if revision omitted). `source_deployment_id` promotes the selected ready/live preview image to production; it must belong to this service and revision. Returns 201 Deployment. |
 | POST | `/invoke` | `{environment_id,method,path,headers?,body?}` invokes a live instance in the selected environment; relative absolute path only, no arbitrary URL or `/__berth` endpoint. Returns `{status,duration_ms,body,error,headers,truncated}`. |
+
+App Workers (`mode: "app"`, created from a Git template) keep a whole application in the
+document: `files` holds every source file at its repository path (text only; at most 1000
+files, 1 MiB each, 8 MiB total; no `.berth`, `.git` or `node_modules` segments) and
+`dependencies` is always empty: dependencies come from `package.json`, and a save with
+dependencies is 422. They are built like Git Workers from `berth.json` (`bun install` plus its
+`build` argv). `POST /deploy` without `source_deployment_id` is 422 unless the draft has
+`package.json` and a `berth.json` with a `worker` section. The first build of a revision installs
+without `--frozen-lockfile` and records the resulting `bun.lock`; later builds of that revision
+install frozen from it, and a save that changes neither `package.json` nor `bun.lock` keeps it.
+Deployments' `commit_sha` is the source revision, as for editor Workers. `PUT` bodies may
+be up to 12 MiB.
 
 Git Workers return `mode: "git"`, empty `files`/`dependencies`, and repository fields on
 `service.source`. Their document `revision` identifies fixed settings, **not a Git commit**.

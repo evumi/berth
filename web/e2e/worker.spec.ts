@@ -305,14 +305,17 @@ test('Git Worker exposes source details and publishes without an editor revision
   await expect(page.getByRole('button', { name: /Compare source/ })).toHaveCount(0)
 })
 
-test('a git template installs a Git Worker', async ({ page }) => {
+test('a git template copies an editable app and deploys it to production', async ({ page }) => {
   await page.goto('/o/org_harbor/projects/prj_shop/new')
   await page.getByRole('radio', { name: /New cloud function/ }).click()
   await page.getByRole('dialog').getByRole('radio', { name: /^Blog/ }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Next', exact: true }).click()
   await page.getByRole('dialog').locator('#tv-ADMIN_EMAILS').fill('admin@example.com')
-  await page.getByRole('dialog').getByRole('button', { name: 'Install', exact: true }).click()
-  await expect(page.getByTestId('worker-git-source')).toContainText('berth-template-blog')
+  await page.getByRole('dialog').getByRole('button', { name: 'Create', exact: true }).click()
+  await expect(page.getByTestId('worker-app-hint')).toBeVisible()
+  await expect(page.getByTestId('worker-git-source')).toHaveCount(0)
+  for (const path of ['berth.json', 'package.json', 'README.md']) await expect(page.getByRole('button', { name: path, exact: true })).toBeVisible()
   const install = (await writes(page)).find((r) => r.method === 'POST' && r.path.includes('/templates/'))!
   expect(install.body).toMatchObject({ variables: { ADMIN_EMAILS: 'admin@example.com' } })
+  expect(install.body).not.toHaveProperty('variable_environment')
 })

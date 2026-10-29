@@ -24,6 +24,8 @@ const en = {
   leaveTitle: 'Discard unsaved changes?', leaveBody: 'Your edits have not been saved. Stay here to save them, or discard and leave.', stay: 'Keep editing', discard: 'Discard changes', cancel: 'Cancel', confirm: 'Confirm',
   code: 'Code', explorer: 'Explorer', close: 'Close', editorLabel: 'TypeScript source editor', readOnly: 'Read only', line: 'Ln', column: 'Col', allFunctions: 'All functions', noSelection: 'Select a file to start editing', reloadTitle: 'Reload the saved version?', reloadBody: 'This replaces all local edits with the latest saved source.',
   enableError: 'The project is ready, but the Worker could not be created. Open Functions to retry.',
+  appHint: 'The full app source, copied from its template. Edit freely: publishing installs package.json and builds with berth.json.', addAppFile: 'New file', appFileHint: 'A path in the project, e.g. src/routes/about.tsx.',
+  appTypes: 'Syntax highlighting · types are checked when the app builds', appProductionBody: 'This builds the saved app source (bun install, then berth.json build) and publishes it to production. predeploy runs first.',
 } as const
 type WorkerText = { [K in keyof typeof en]: string }
 const zh: WorkerText = {
@@ -46,5 +48,7 @@ const zh: WorkerText = {
   debug: 'HTTP 调试', method: '方法', path: '请求路径', send: '发送请求', request: '请求', query: '参数', headers: '请求头', body: '请求体', key: '名称', value: '值', addRow: '添加一行', removeRow: '删除此行', response: '响应', noResponse: '发送请求，查看已部署 Worker 的响应。', deployedOnly: '请求使用已部署版本。调试新修改前，请先保存并发布。', invalidPath: '请输入以 / 开头、不含片段标识的相对路径。', invalidHeader: '请求头名称和值不能包含非法字符或换行。', requestFailed: '请求失败。', truncated: '响应已截断', noBody: '此方法不发送请求体。',
   logs: '运行日志', deployments: '发布历史', versions: '保存记录', noLogs: '暂无运行日志。', logsConnecting: '正在连接日志…', logsDisconnected: '日志连接已断开', retry: '重试', clear: '清空', noDeployments: '发布 Worker 后，可在此查看部署记录。', noVersions: '暂无保存记录。', restore: '载入编辑器', restoreHint: '已载入编辑器，保存后会创建新版本。', openDeployment: '查看部署',
   leaveTitle: '放弃未保存的修改？', leaveBody: '当前修改尚未保存。你可以继续编辑并保存，或放弃修改后离开。', stay: '继续编辑', discard: '放弃修改', cancel: '取消', confirm: '确认', code: '代码', explorer: '文件', close: '关闭', editorLabel: 'TypeScript 源码编辑器', readOnly: '只读', line: '行', column: '列', allFunctions: '所有函数', noSelection: '选择文件开始编辑', reloadTitle: '重新载入已保存版本？', reloadBody: '这会用最新保存的源码替换所有本地修改。', enableError: '项目已创建，但 Worker 创建失败。请在云函数页面重试。',
+  appHint: '完整应用源码，从模板复制而来，可以自由修改。发布时按 package.json 安装依赖，并按 berth.json 构建。', addAppFile: '新建文件', appFileHint: '项目内的路径，例如 src/routes/about.tsx。',
+  appTypes: '语法高亮 · 类型在构建时检查', appProductionBody: '将构建已保存的应用源码（bun install，再按 berth.json 构建）并发布到生产环境。发布前会先执行 predeploy。',
 }
 export function useWorkerText(): WorkerText { return useLang() === 'zh' ? zh : en }

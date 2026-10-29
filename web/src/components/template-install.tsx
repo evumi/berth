@@ -147,7 +147,6 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
             {intro}
             <div className="flex flex-col gap-1">
               <p className="font-desc text-base text-body">{tpl.description[lang] || tpl.description.en}</p>
-              {tpl.kind === 'git' && <p className="break-all font-mono text-xs text-description">{tpl.repo} · {tpl.branch || 'main'}{tpl.subdir ? ` / ${tpl.subdir}` : ''}</p>}
               {tpl.website && (
                 <a href={tpl.website} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 self-start rounded-xs font-mono text-xs text-description hover:text-title">
                   <ExternalLink className="size-3" />

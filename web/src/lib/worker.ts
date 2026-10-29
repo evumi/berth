@@ -9,7 +9,9 @@ export interface WorkerSource {
   database: 'none' | 'sqlite' | 'libsql'
 }
 export interface WorkerGitSource { repo_url: string; branch?: string; subdir?: string; github_repo_id?: number }
-export interface WorkerDocument extends WorkerSource { mode?: 'inline' | 'git'; service: ServiceWithStatus; revision: string }
+/** inline: functions/ and lib/ files; git: built from a repository (read only); app: a whole
+ * framework project (copied from a template) edited here and built from its berth.json. */
+export interface WorkerDocument extends WorkerSource { mode?: 'inline' | 'git' | 'app'; service: ServiceWithStatus; revision: string }
 export interface WorkerVersion extends WorkerSource { revision: string; created_at: string }
 export type WorkerVersionSummary = Omit<WorkerVersion, 'files'>
 export interface WorkerInvocation {
@@ -65,6 +67,22 @@ export function validWorkerPath(path: string): boolean {
     } else if (!/^[A-Za-z0-9_-]+$/.test(part)) return false
   }
   return !path.startsWith('functions/__berth/') && !/^functions\/__berth\.[jt]s$/.test(path)
+}
+/** Mirrors workerbundle.ValidateApp's path rules (internal/workerbundle/app_files.go). */
+export function validAppPath(path: string): boolean {
+  if (!path || path.length > 240 || path.startsWith('/') || path.startsWith('-') || path.endsWith('/') || /[\\\u0000-\u001f\u007f]/.test(path)) return false
+  return path.split('/').every((part) => part !== '' && part !== '.' && part !== '..' && part !== '.berth' && part !== '.git' && part !== 'node_modules')
+}
+/** The file an app opens with: its build config, else its home route, else anything. */
+export function appEntryFile(files: WorkerFile[]): string {
+  for (const path of ['berth.json', 'src/routes/index.tsx', 'README.md']) if (files.some((f) => f.path === path)) return path
+  return files[0]?.path ?? ''
+}
+export function fileLanguage(path: string): EngineLang | 'text' {
+  if (/\.(ts|tsx|mts|cts)$/.test(path)) return 'typescript'
+  if (/\.(js|jsx|mjs|cjs)$/.test(path)) return 'javascript'
+  const other: Record<string, EngineLang> = { json: 'json', css: 'css', sql: 'sql', html: 'html', yaml: 'yaml', yml: 'yaml', toml: 'toml', sh: 'bash' }
+  return other[path.match(/\.([a-z]+)$/)?.[1] ?? ''] ?? 'text'
 }
 export function validDependency(name: string, version: string): boolean {
   return name !== '@evumi/berth' && name.length <= 214 && /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name) && version.length > 0 && version.length <= 128 && version.trim() === version && /^[~^<>=*\dA-Za-z.+| -]+$/.test(version)
@@ -150,7 +168,7 @@ export function workerSourceChanges(before: WorkerSource | null, after: WorkerSo
     const oldValue = oldFiles.get(path)
     const newValue = newFiles.get(path)
     if (oldValue === newValue) continue
-    changes.push({ key: `file:${path}`, path, category: 'file', kind: oldValue === undefined ? 'added' : newValue === undefined ? 'deleted' : 'modified', before: oldValue ?? '', after: newValue ?? '', language: path.endsWith('.ts') ? 'typescript' : path.endsWith('.js') ? 'javascript' : path.endsWith('.json') ? 'json' : 'text' })
+    changes.push({ key: `file:${path}`, path, category: 'file', kind: oldValue === undefined ? 'added' : newValue === undefined ? 'deleted' : 'modified', before: oldValue ?? '', after: newValue ?? '', language: fileLanguage(path) })
   }
   const oldConfiguration = before ? workerConfiguration(before) : ''
   const newConfiguration = workerConfiguration(after)

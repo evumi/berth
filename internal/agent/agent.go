@@ -267,6 +267,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	dial := []grpc.DialOption{
 		grpc.WithTransportCredentials(credentials.NewTLS(holder.clientTLS(hostOnly(cfg.PanelAddr)))),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
+		// An editable app's build request carries its files (up to 8 MiB); gRPC's default is 4 MiB.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16 << 20)),
 	}
 	conn, err := grpc.NewClient(cfg.PanelAddr, append(dial, deps.DialOptions...)...)
 	if err != nil {

@@ -99,3 +99,69 @@ func TestGitWorkerSelection(t *testing.T) {
 		}
 	}
 }
+
+func editableAppRequest() *agentpb.Build {
+	return &agentpb.Build{OrgId: "org", ProjectId: "prj", ServiceId: "svc", Image: "berth/svc:app", WorkerApp: true, WorkerDatabase: "libsql", WorkerRevision: strings.Repeat("a", 64), WorkerFiles: map[string]string{
+		"package.json":         `{"name":"blog"}`,
+		"berth.json":           `{"worker": {"framework": "tanstack-start"}}`,
+		"src/routes/index.tsx": "export {}",
+	}}
+}
+
+func TestEditableAppBuildSource(t *testing.T) {
+	if !editableApp(editableAppRequest()) {
+		t.Fatal("not recognized as an editable app")
+	}
+	if worker, err := validateBuildSource(editableAppRequest(), false); err != nil || worker {
+		t.Fatalf("editable app: inline=%v %v", worker, err)
+	}
+	for name, change := range map[string]func(*agentpb.Build){
+		"ref":          func(r *agentpb.Build) { r.Ref = "main" },
+		"token":        func(r *agentpb.Build) { r.GitToken = "secret" },
+		"subdir":       func(r *agentpb.Build) { r.Subdir = "app" },
+		"dockerfile":   func(r *agentpb.Build) { r.DockerfilePath = "Dockerfile" },
+		"dependencies": func(r *agentpb.Build) { r.WorkerDependencies = map[string]string{"zod": "3.0.0"} },
+		"revision":     func(r *agentpb.Build) { r.WorkerRevision = "" },
+		"database":     func(r *agentpb.Build) { r.WorkerDatabase = "" },
+		"platform dir": func(r *agentpb.Build) { r.WorkerFiles[".berth/runner.ts"] = "x" },
+		"escape":       func(r *agentpb.Build) { r.WorkerFiles["../x"] = "x" },
+	} {
+		r := editableAppRequest()
+		change(r)
+		if _, err := validateBuildSource(r, false); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestEditableAppPreparationAndSelection(t *testing.T) {
+	b := &Builder{cfg: Config{TempDir: t.TempDir()}}
+	req := editableAppRequest()
+	co, cleanup, err := b.prepareSource(context.Background(), req, false, newLineWriter(NewRedactor(nil), nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if co.CommitSHA != req.WorkerRevision {
+		t.Fatalf("revision %s", co.CommitSHA)
+	}
+	if b, err := os.ReadFile(co.Dir + "/src/routes/index.tsx"); err != nil || string(b) != "export {}" {
+		t.Fatalf("app file %q %v", b, err)
+	}
+	pf, err := readPlatformFiles(co.Dir, co.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No bun.lock and none recorded yet: the first build resolves it.
+	if _, err := appSelection(req, co.Dir, pf); err != nil {
+		t.Fatal(err)
+	}
+	df, _ := os.ReadFile(co.Dir + "/.berth/Dockerfile")
+	if strings.Contains(string(df), "--frozen-lockfile") {
+		t.Fatalf("first build must not be frozen:\n%s", df)
+	}
+	cleanup()
+	if _, err := os.Stat(co.Dir); !os.IsNotExist(err) {
+		t.Fatalf("app source retained: %v", err)
+	}
+}

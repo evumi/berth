@@ -130,3 +130,52 @@ func TestGitWorkerBuildContract(t *testing.T) {
 		})
 	}
 }
+
+func TestEditableAppBuildContract(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unsupported", true: "supported"}[supported], func(t *testing.T) {
+			e := newTestEnv(t, 1)
+			ctx := context.Background()
+			e.service("svc_app", func(s *core.Service) {
+				s.Source = core.Source{Type: core.SourceWorker}
+				s.Port = 3000
+				s.Replicas = 1
+				s.Strategy = core.StrategyRecreate
+			})
+			doc := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_app", Revision: strings.Repeat("c", 64), Database: "none", Mode: store.WorkerModeApp, Dependencies: map[string]string{},
+				Files: []store.WorkerFile{{Path: "berth.json", Content: `{"worker":{"framework":"tanstack-start"}}`}, {Path: "package.json", Content: "{}"}}}
+			if err := e.st.Org(e.org).PutWorkerDocument(ctx, doc, ""); err != nil {
+				t.Fatal(err)
+			}
+			e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+				b := m.GetBuild()
+				if b == nil {
+					return nil, nil, false
+				}
+				if !b.WorkerApp || b.RepoUrl != "" || b.GitToken != "" || len(b.WorkerDependencies) != 0 || b.WorkerRevision != doc.Revision || b.WorkerFiles["berth.json"] == "" {
+					t.Errorf("incorrect app envelope %+v", b)
+				}
+				e.agents.emit(m.RequestId, &agentpb.LogChunk{Eof: true})
+				result := &agentpb.BuildResult{Image: b.Image, CommitSha: b.WorkerRevision, Builder: "worker", WorkerLockfile: "resolved-lock"}
+				if supported {
+					result.FilesChecked = true
+					result.FoundBerthJson = true
+					result.BerthJson = []byte(doc.Files[0].Content)
+				}
+				return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Build{Build: result}}, nil, true
+			})
+			d := e.queue("svc_app", func(d *core.Deployment) { d.CommitSHA = doc.Revision })
+			if !supported {
+				failed := e.wait(d.ID, core.DeployFailed)
+				if !strings.Contains(failed.Error, "update the agent") || len(e.agents.cmds("run")) != 0 {
+					t.Fatalf("unsupported agent accepted: %+v", failed)
+				}
+				return
+			}
+			e.wait(d.ID, core.DeployLive)
+			if frozen, err := e.st.Org(e.org).WorkerRevision(ctx, e.proj, doc.Revision); err != nil || frozen.Lockfile != "resolved-lock" {
+				t.Fatal("the resolved lock was not recorded", err)
+			}
+		})
+	}
+}

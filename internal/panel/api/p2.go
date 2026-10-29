@@ -51,6 +51,7 @@ func p2Error(err error) error {
 		te *templates.InputError
 		be *backups.InputError
 		ne *notify.InputError
+		fe *templates.FetchError
 	)
 	switch {
 	case errors.As(err, &ce):
@@ -64,6 +65,8 @@ func p2Error(err error) error {
 		return invalid(be.Field, be.Msg)
 	case errors.As(err, &ne):
 		return invalid(ne.Field, ne.Msg)
+	case errors.As(err, &fe):
+		return &Error{Status: http.StatusBadGateway, Code: "template_fetch_failed", Message: fe.Msg}
 	case errors.Is(err, databases.ErrNotDatabase):
 		return invalid("", "the service is not a database")
 	}
@@ -104,13 +107,16 @@ type composeReq struct {
 }
 
 type importResult struct {
-	Services   []core.Service     `json:"services"`
-	Preview    *core.Environment  `json:"preview,omitempty"`
-	Deployment *core.Deployment   `json:"deployment,omitempty"`
-	Planned    []*compose.Planned `json:"planned,omitempty"`
-	Database   *core.Service      `json:"database,omitempty"`
-	D2         bool               `json:"d2,omitempty"`
-	Warnings   []compose.Warning  `json:"warnings"`
+	Services []core.Service    `json:"services"`
+	Preview  *core.Environment `json:"preview,omitempty"`
+	// Environment and Commit: where a Git template deploys first and the commit it copied.
+	Environment *core.Environment  `json:"environment,omitempty"`
+	Commit      string             `json:"commit,omitempty"`
+	Deployment  *core.Deployment   `json:"deployment,omitempty"`
+	Planned     []*compose.Planned `json:"planned,omitempty"`
+	Database    *core.Service      `json:"database,omitempty"`
+	D2          bool               `json:"d2,omitempty"`
+	Warnings    []compose.Warning  `json:"warnings"`
 }
 
 func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
@@ -211,8 +217,12 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	fetcher := s.d.TemplateFetcher
+	if fetcher == nil {
+		fetcher = &templates.GitHub{}
+	}
 	in := &templates.Installer{
-		Store: s.d.Store, Importer: s.importer(), Databases: s.d.P2.Databases, D2: s.d.D2,
+		Store: s.d.Store, Importer: s.importer(), Databases: s.d.P2.Databases, D2: s.d.D2, Fetcher: fetcher,
 		Quota: func(ctx2 context.Context, os store.OrgStore, svcs ...*core.Service) error {
 			return s.quotaChecker().CheckServices(ctx2, os, svcs...)
 		},
@@ -234,6 +244,14 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 				s.routesChanged(ctx)
 			}
 			d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID}
+			// A Worker from the editor deploys its saved revision.
+			if svc.Source.Type == core.SourceWorker && !svc.Source.WorkerApp() {
+				doc, err := os.WorkerDocument(ctx, svc.ProjectID)
+				if err != nil {
+					return nil, err
+				}
+				d.CommitSHA = doc.Revision
+			}
 			if err := s.enqueue(r, os, d); err != nil {
 				return nil, err
 			}
@@ -251,16 +269,20 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if dryRun(r) {
-		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Deployment: res.Deployment})
+		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Deployment: res.Deployment})
 		return
 	}
 	for _, c := range res.Services {
-		s.audit(r, os, "service.create", "service:"+c.ID, map[string]any{"name": c.Name, "project_id": p.ID, "template": tpl.ID})
+		meta := map[string]any{"name": c.Name, "project_id": p.ID, "template": tpl.ID}
+		if res.Commit != "" {
+			meta["template_commit"] = res.Commit
+		}
+		s.audit(r, os, "service.create", "service:"+c.ID, meta)
 	}
 	if res.Database != nil {
 		s.audit(r, os, "service.create", "service:"+res.Database.ID, map[string]any{"name": res.Database.Name, "project_id": p.ID, "template": tpl.ID})
 	}
-	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Deployment: res.Deployment})
+	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Commit: res.Commit, Deployment: res.Deployment})
 }
 
 // ---------- database services ----------

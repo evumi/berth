@@ -252,7 +252,7 @@ func (r *run) execute(ctx context.Context) error {
 		}
 	}
 
-	if svc.Source.WorkerApp() {
+	if svc.Source.Type == core.SourceWorker {
 		unpark := r.o.park() // the database must be able to deploy even with one worker slot
 		err := waitWorkerDatabases(ctx, r.os, svc, env.ID, r.o.cfg.RunTimeout, r.o.cfg.CancelPoll)
 		unpark()
@@ -424,7 +424,17 @@ func (r *run) build(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("worker revision is missing: %w", err)
 		}
-	} else {
+	}
+	// An editable app runs its own install and build scripts, so it gets the build variables
+	// (as secret mounts) like a Git Worker; it has no repository to authenticate to.
+	if editable := worker != nil && worker.Mode == store.WorkerModeApp; editable {
+		var bred []string
+		buildSecrets, bred, err = r.o.secrets.ResolveBuild(ctx, r.os, r.env.ID, r.svc.ID)
+		if err != nil {
+			return fmt.Errorf("could not load build variables: %w", err)
+		}
+		r.red = r.red.Add(bred...)
+	} else if worker == nil {
 		if cs, ok := r.o.git.(GitCloneSource); ok {
 			repoURL, token, err = cs.GitClone(ctx, r.svc)
 		} else {
@@ -484,7 +494,11 @@ func (r *run) build(ctx context.Context) error {
 		for _, f := range worker.Files {
 			buildReq.WorkerFiles[f.Path] = f.Content
 		}
-		buildReq.WorkerDependencies = worker.Dependencies
+		if worker.Mode == store.WorkerModeApp {
+			buildReq.WorkerApp = true
+		} else {
+			buildReq.WorkerDependencies = worker.Dependencies
+		}
 		buildReq.WorkerRevision = worker.Revision
 		buildReq.WorkerDatabase = worker.Database
 		buildReq.WorkerLockfile = worker.Lockfile
@@ -519,6 +533,9 @@ func (r *run) build(ctx context.Context) error {
 		if len(sha) != 40 || strings.Trim(sha, "0123456789abcdef") != "" || br.GetBuilder() != "worker" || !br.GetFilesChecked() || !br.GetFoundBerthJson() {
 			return errors.New("node agent did not return a verified Git Worker build; update the agent")
 		}
+	}
+	if worker != nil && worker.Mode == store.WorkerModeApp && (br.GetBuilder() != "worker" || !br.GetFilesChecked() || !br.GetFoundBerthJson()) {
+		return errors.New("node agent did not return a verified app build; update the agent")
 	}
 	if worker != nil {
 		if br.GetWorkerLockfile() == "" || br.GetCommitSha() != worker.Revision {

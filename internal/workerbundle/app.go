@@ -26,6 +26,11 @@ type App struct {
 	// SecretKeys are the build secrets' ids, exposed to the build command as environment
 	// variables through BuildKit secret mounts (never build args or image layers).
 	SecretKeys []string
+	// Editable marks an app whose files live in the panel. Its users cannot regenerate bun.lock
+	// after editing package.json, so the first build of a revision installs without
+	// --frozen-lockfile; Lockfile, the lock that build produced, pins every later rebuild.
+	Editable bool
+	Lockfile string
 }
 
 var secretKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
@@ -55,8 +60,19 @@ func WriteApp(dir string, a App) (string, error) {
 	if !regularFile(filepath.Join(dir, "package.json")) {
 		return "", errors.New("worker: package.json is missing from the build directory")
 	}
+	frozen := true
+	switch {
+	case a.Editable && a.Lockfile != "":
+		if len(a.Lockfile) > MaxLockBytes {
+			return "", errors.New("worker: the recorded bun.lock is too large")
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bun.lock"), []byte(a.Lockfile), 0600); err != nil {
+			return "", fmt.Errorf("worker: %w", err)
+		}
+	case a.Editable:
+		frozen = false
 	// A pinned lockfile makes rebuilds and promotions reproducible, as for editor Workers.
-	if !regularFile(filepath.Join(dir, "bun.lock")) && !regularFile(filepath.Join(dir, "bun.lockb")) {
+	case !regularFile(filepath.Join(dir, "bun.lock")) && !regularFile(filepath.Join(dir, "bun.lockb")):
 		return "", errors.New("worker: commit bun.lock; Git Workers install with --frozen-lockfile")
 	}
 	keys := append([]string(nil), a.SecretKeys...)
@@ -155,7 +171,11 @@ func WriteApp(dir string, a App) (string, error) {
 	for _, k := range keys {
 		fmt.Fprintf(&mounts, " --mount=type=secret,id=%s,env=%s", k, k)
 	}
-	df.WriteString("RUN" + mounts.String() + " [\"bun\", \"install\", \"--frozen-lockfile\"]\n")
+	install := []string{"bun", "install"}
+	if frozen {
+		install = append(install, "--frozen-lockfile")
+	}
+	df.WriteString("RUN" + mounts.String() + " " + argv(install) + "\n")
 	df.WriteString("RUN" + mounts.String() + " " + argv(c.Build) + "\n")
 	// Fail the build, not the first start, when the build did not produce the entry module.
 	df.WriteString("RUN " + argv([]string{"test", "-f", c.Entry}) + "\n")

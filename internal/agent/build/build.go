@@ -444,7 +444,8 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 				if err := labelImageConfig(res, stamp); err != nil {
 					return nil, err
 				}
-				if worker {
+				// An editable app reports the lock its install resolved, so the panel can pin it.
+				if worker || editableApp(req) {
 					ref, err := res.SingleRef()
 					if err != nil {
 						return nil, fmt.Errorf("worker: build result: %w", err)

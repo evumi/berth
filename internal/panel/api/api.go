@@ -28,6 +28,7 @@ import (
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/templates"
 )
 
 // Secrets is what the API needs from internal/panel/secrets (*secrets.Box satisfies it). The
@@ -125,6 +126,8 @@ type Deps struct {
 	ObjectStorage ObjectStorage
 	// D2 is the project's D2 database service (d2.go). Nil: 503.
 	D2 D2
+	// TemplateFetcher copies Git templates' source at install time. Nil: GitHub.
+	TemplateFetcher templates.Fetcher
 	// Queues manages queues and alarms (queues.go; needs Capabilities). Nil: 503.
 	Queues Queues
 	// Cron is the project Cron manager (cron.go). Nil: 503.

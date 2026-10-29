@@ -257,7 +257,8 @@ func (s *server) putWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req workerWrite
-	if err = decode(w, r, &req, 8<<20); err != nil {
+	// An app's files total up to 8 MiB before JSON escaping.
+	if err = decode(w, r, &req, 12<<20); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -268,7 +269,19 @@ func (s *server) putWorker(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("database", "database mode is fixed at project creation; migrate data explicitly before creating a different Worker"))
 		return
 	}
-	d, err := workerSnapshot(req)
+	var d *store.WorkerDocument
+	if cur.Mode == store.WorkerModeApp {
+		// An app declares its packages in package.json; there is no separate list to save.
+		if len(req.Dependencies) > 0 {
+			s.writeError(w, r, invalid("dependencies", "edit package.json to change an app's dependencies"))
+			return
+		}
+		if d, err = workers.AppDocument(req.Files, req.Database); err != nil {
+			err = invalid("files", strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error()))
+		}
+	} else {
+		d, err = workerSnapshot(req)
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -359,6 +372,13 @@ func (s *server) deployWorker(w http.ResponseWriter, r *http.Request) {
 	if s.d.Deploys == nil {
 		s.writeError(w, r, unavailable("deployment orchestrator"))
 		return
+	}
+	// Saving accepts unfinished apps; a build is only worth queuing once one can start.
+	if doc.Mode == store.WorkerModeApp && req.SourceDeploymentID == "" {
+		if err = workers.CheckApp(doc); err != nil {
+			s.writeError(w, r, invalid("files", strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error())))
+			return
+		}
 	}
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, CommitSHA: doc.Revision, Trigger: "manual", CreatedBy: s.user(r).ID}
 	if gitApp {

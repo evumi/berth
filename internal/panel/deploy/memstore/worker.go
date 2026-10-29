@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
-	"maps"
 	"sort"
 	"time"
 )
@@ -59,7 +58,7 @@ func (o *orgStore) PutWorkerDocument(ctx context.Context, d *store.WorkerDocumen
 	if o.s.workerVersions[key] == nil {
 		copy := cloneWorker(d)
 		copy.Lockfile = ""
-		if cur != nil && maps.Equal(cur.Dependencies, d.Dependencies) {
+		if store.KeepsLockfile(cur, d) {
 			copy.Lockfile = cur.Lockfile
 		}
 		o.s.workerVersions[key] = copy
