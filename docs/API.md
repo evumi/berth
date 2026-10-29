@@ -875,7 +875,7 @@ create resources. No repository is copied into the caller's GitHub account.
 | POST | `/orgs/{org}/projects/{project}/compose` | member: `{compose_yaml, repo_url?, branch?}` → 201 `{services, warnings}`; `?dry_run=1` → 200 `{services: [], planned: [{service, variables: [keys], depends_on, compose_name}], warnings}`. All or nothing: any rejected service is 422 with every problem in `message` |
 | POST | `/orgs/{org}/projects/{project}/services` (`source.type = database`) | member: `{name, source: {type: database, database_kind, database_version?}, resources?, link_to?: [service ids], backup_hour?, per_environment_previews?}` → 201 service + `{link_to, backup_hour, url_variable, link_variables, preview_mode, preview_gateway_port?}`. New databases are shared by the project's previews (`preview_mode: "shared"`) unless `per_environment_previews: true` |
 | GET | `/orgs/{org}/services/{service}/links` | database services: `{...service, link_to, backup_hour, url_variable, link_variables, preview_mode, preview_gateway_port?}`. `preview_mode` `""`: a database from before shared previews, one copy per preview (nothing was migrated) |
-| PUT | `/orgs/{org}/services/{service}/preview-database` | owner (CSRF applies): `{mode: "shared"\|"environment"}` → 200 `{mode, previous, gateway_port, rewritten, customized, redeploy, scope_queued}` (entries `"<service id>/<environment id>"`, never values). 422: not a database or an unknown mode; 409: a platform (D2) database, one being deleted, or all 64 of the project's gateway ports are in use; another org's service 404. Below |
+| PUT | `/orgs/{org}/services/{service}/preview-database` | owner (CSRF applies): `{mode: "shared"\|"environment"}` → 200 `{mode, previous, gateway_port, rewritten, customized, redeploy, scope_queued, previews_queued}` (entries `"<service id>/<environment id>"`, never values). 422: not a database or an unknown mode; 409: a platform (D2) database, one being deleted, or all 64 of the project's gateway ports are in use; another org's service 404. Below |
 | POST | `/orgs/{org}/services/{service}/links` | member: `{service_id}`: link an application later; its `link_variables` (`<KIND>_URL`, for libSQL also `LIBSQL_AUTH_TOKEN`) are set in every environment |
 | DELETE | `/orgs/{org}/services/{service}/links/{target}` | member: removes the link; the URL variable stays (delete it like any variable) |
 
@@ -885,7 +885,8 @@ the previous mode set; a hand-edited one is listed in `customized` and left alon
 variables, every preview's own database copy (container, volume, credentials) and the shared
 copy's data are never changed, moved, merged or deleted, so switching back reuses them.
 Switching to shared queues the database's deployment in the project's preview resource scope
-when previews link to it (`scope_queued`). Redeploy the services in `redeploy` to apply. Audit
+when previews link to it (`scope_queued`); switching back queues each linked pull request
+preview's own copy where none is live or under way (`previews_queued`). Redeploy the services in `redeploy` to apply. Audit
 `service.preview_database` with `{mode, previous, rewritten, customized}` counts only.
 
 | Method | Path | Body / notes |

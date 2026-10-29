@@ -497,5 +497,9 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 	if err != nil {
 		return nil, err
 	}
+	if res.Database != nil {
+		// A shared database linked to the template's services: the previews get its gateway.
+		in.Databases.PushPreviews(ctx, orgID, projectID)
+	}
 	return res, nil
 }

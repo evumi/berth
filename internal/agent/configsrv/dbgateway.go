@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -36,13 +37,15 @@ type dbBackend struct {
 type dbRoute struct {
 	service, scope string
 	backends       []dbBackend
+	// primaryOnly: forward only to the backend that reports itself the writable primary.
+	primaryOnly bool
 }
 
 func (a *dbRoute) same(b *dbRoute) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.service != b.service || a.scope != b.scope || len(a.backends) != len(b.backends) {
+	if a.service != b.service || a.scope != b.scope || a.primaryOnly != b.primaryOnly || len(a.backends) != len(b.backends) {
 		return false
 	}
 	for i := range a.backends {
@@ -104,7 +107,7 @@ func newDBRoutes(e *agentpb.EnvConfig) map[int]*dbRoute {
 	}
 	out := map[int]*dbRoute{}
 	for _, d := range e.GetDatabases() {
-		r := &dbRoute{service: d.GetServiceId(), scope: d.GetResourceEnvironmentId()}
+		r := &dbRoute{service: d.GetServiceId(), scope: d.GetResourceEnvironmentId(), primaryOnly: d.GetWritablePrimaryOnly()}
 		for _, b := range d.GetBackends() {
 			ap, _ := netip.ParseAddrPort(b.GetAddr()) // validated
 			r.backends = append(r.backends, dbBackend{addr: ap, node: b.GetNodeId()})
@@ -127,6 +130,7 @@ func (s *Server) closeDBConnsLocked(env string, ports ...int) {
 		for c := range conns {
 			_ = c.Close()
 		}
+		delete(s.dbConns, k) // a client still dialling sees it is gone and gives up
 	}
 }
 
@@ -178,6 +182,7 @@ func (s *Server) syncDBListenersLocked() bool {
 		delete(s.dbListeners, k)
 		changed = true
 	}
+	dbFailed := map[string]bool{}
 	keys := make([]string, 0, len(want))
 	for k := range want {
 		keys = append(keys, k)
@@ -191,6 +196,7 @@ func (s *Server) syncDBListenersLocked() bool {
 		ln, err := net.Listen("tcp", k)
 		if err != nil {
 			s.failed[w.network] = "database gateway: " + err.Error()
+			dbFailed[w.network] = true
 			s.cfg.Log.Warn("database gateway listener", "network", w.network, "addr", k, "err", err)
 			continue
 		}
@@ -198,6 +204,13 @@ func (s *Server) syncDBListenersLocked() bool {
 		s.dbListeners[k] = l
 		changed = true
 		go s.acceptDB(l)
+	}
+	// A database gateway failure that healed (or whose environment left) is no longer reported;
+	// other failures of the network are left to their own code.
+	for n, msg := range s.failed {
+		if strings.HasPrefix(msg, "database gateway: ") && !dbFailed[n] {
+			delete(s.failed, n)
+		}
 	}
 	return changed
 }
@@ -252,6 +265,7 @@ func (s *Server) proxyDB(c net.Conn, network string, port int) {
 	}
 	s.dbConns[k][c] = struct{}{}
 	backends := append([]dbBackend(nil), r.backends...)
+	primaryOnly := r.primaryOnly
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -265,6 +279,9 @@ func (s *Server) proxyDB(c net.Conn, network string, port int) {
 	var b net.Conn
 	for _, be := range backends {
 		if be.addr.Addr().IsLoopback() && be.node != s.cfg.NodeID {
+			continue
+		}
+		if primaryOnly && !s.writablePrimary(be.addr.String()) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -291,6 +308,20 @@ func (s *Server) proxyDB(c net.Conn, network string, port int) {
 	go func() { _, _ = io.Copy(b, c); done <- struct{}{} }()
 	go func() { _, _ = io.Copy(c, b); done <- struct{}{} }()
 	<-done
+}
+
+// writablePrimary probes addr on a connection of its own: a secondary or an unreachable member
+// is skipped, so a preview never writes to (or reads stale data from) a former primary.
+func (s *Server) writablePrimary(addr string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), mongoProbeWait)
+	defer cancel()
+	c, err := s.dialDB(ctx, addr)
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	ok, err := mongoWritablePrimary(c)
+	return err == nil && ok
 }
 
 // DatabasePorts lists the database gateway ports listened on per network (the isolation rules

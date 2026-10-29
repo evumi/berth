@@ -418,7 +418,11 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 			if opt.PerEnvironmentPreviews {
 				mode = store.PreviewDatabaseEnvironment
 			}
-			p := &store.PreviewDatabase{ServiceID: svc.ID, ProjectID: svc.ProjectID, Mode: mode, UpdatedBy: opt.UpdatedBy, UpdatedAt: m.now()}
+			avoid, err := gatewayPortsInUse(ctx, st.System())
+			if err != nil {
+				return err
+			}
+			p := &store.PreviewDatabase{ServiceID: svc.ID, ProjectID: svc.ProjectID, Mode: mode, UpdatedBy: opt.UpdatedBy, UpdatedAt: m.now(), Avoid: avoid}
 			if err := os.SetPreviewDatabase(ctx, p); err != nil {
 				return err
 			}
@@ -666,6 +670,10 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *co
 	if !IsDatabase(db) {
 		return nil, nil
 	}
+	// The service is marked deleting: the previews lose its gateway now, not at the next sync.
+	if _, shared, err := SharedPreview(ctx, os, db); err == nil && shared {
+		m.PushPreviews(ctx, os.OrgID(), db.ProjectID)
+	}
 	if p, err := os.Project(ctx, db.ProjectID); err != nil || p.Deleting {
 		return nil, err // the whole project goes: nothing to keep consistent
 	}
@@ -779,7 +787,7 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 			if err != nil {
 				return err
 			}
-			if err := m.ensureScopeDeployment(ctx, os, db, scope); err != nil {
+			if _, err := m.ensureDeployment(ctx, os, db, scope); err != nil {
 				return err
 			}
 		}

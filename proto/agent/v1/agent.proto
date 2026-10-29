@@ -878,6 +878,9 @@ message EnvDatabase {
   int32 port = 2;                        // gateway port, 7310-7373, unique within the entry
   string resource_environment_id = 3;    // the project's shared preview scope
   repeated DatabaseBackend backends = 4; // in order of preference; empty: not running yet
+  // MongoDB elects primaries on its own: backends are every member, and the agent forwards
+  // only to the one whose hello (on a separate probe connection) reports isWritablePrimary.
+  bool writable_primary_only = 5;
 }
 
 message DatabaseBackend {

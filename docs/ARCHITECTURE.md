@@ -2603,7 +2603,9 @@ preview capability scope (`env_resources_<project>`, CAPABILITY-SCOPES.md), like
 database has a `preview_databases` row (migration 0045): `mode` `shared` or `environment`, and
 a `gateway_port` from 7310-7373 that is unique in the project and never changes once assigned
 (published URLs name it). No row is the per-preview mode databases had before; nothing was
-migrated. `dbexternal` reserves 7310-7373, so no external port can take a gateway's place.
+migrated. `dbexternal` reserves 7310-7373, so no external port can take a gateway's place; an external
+port given or requested in that range before the upgrade (any org) is skipped when a gateway
+port is assigned, since Docker publishes on every address, bridge gateways included.
 
 **Ownership and credentials.** The scope's copy has its own generated credentials (variables of
 the database in the scope); production credentials never reach a preview. Linked services in a
@@ -2629,7 +2631,10 @@ other orgs and ordinary apps' environments get no entry, so their bridges have n
 the isolation drop applies; a container that knows the hostname or a short code resolves
 nothing or reaches only its own gateway, and the database itself still checks the scope's
 credentials. Backends are the scope's proxy instances (PgBouncer/ProxySQL/HAProxy) when it has
-them, else the single primary member (none while a promotion is unconfirmed), never a replica;
+them, else the single primary member (none while a promotion is unconfirmed), never a replica.
+MongoDB elects primaries without the panel, so its entry lists every member with
+`writable_primary_only`: per connection the agent sends `hello` on a separate probe connection
+and forwards only to the member reporting `isWritablePrimary` (nothing during an election);
 a loopback backend is only dialled on its own node, others over the mesh. A changed backend set
 closes proxied connections so clients reconnect to the new primary; config pushes follow every
 scope deployment, link change and mode change, and the periodic sync repairs a missed one.

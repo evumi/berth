@@ -2335,7 +2335,7 @@ on('PUT', '/orgs/:org/services/:s/preview-database', (m, b) => {
   const s = F.services.find((x) => x.id === m[2])
   if (!s || s.source.type !== 'database') return err(404, 'not_found', 'service not found')
   if (b?.mode !== 'shared' && b?.mode !== 'environment') return err(422, 'invalid', 'mode must be shared or environment', 'mode')
-  return json(200, { mode: b.mode, previous: '', gateway_port: 7310, rewritten: [], customized: [], redeploy: [], scope_queued: b.mode === 'shared' })
+  return json(200, { mode: b.mode, previous: '', gateway_port: 7310, rewritten: [], customized: [], redeploy: [], scope_queued: b.mode === 'shared', previews_queued: [] })
 })
 on('DELETE', '/orgs/:org/services/:s/links/:t', (m) => {
   F.links[m[2]!] = (F.links[m[2]!] ?? []).filter((x) => x !== m[3])

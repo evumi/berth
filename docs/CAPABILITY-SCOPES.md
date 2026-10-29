@@ -42,7 +42,8 @@ lists the previews to redeploy. Old per-preview copies are retained, never merge
 torn down its volume stays. Export what you need from them and import it into the shared copy.
 
 Rollback: `PUT ... {mode: "environment"}` restores the per-preview link variables (each
-preview's own credentials, generated if it never had any) and leaves the shared copy and its
+preview's own credentials, generated if it never had any), queues the copy of each linked
+preview that has none running, and leaves the shared copy and its
 data in the scope. Reverting the panel binary is safe without a down migration: the previous
 binary ignores the table (dropping it loses only the modes). If the previous binary runs while
 databases are shared, pull request previews keep the gateway URL in their variables; switch

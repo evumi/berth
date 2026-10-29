@@ -278,6 +278,9 @@ func (o *orgStore) SetPreviewDatabase(ctx context.Context, p *store.PreviewDatab
 		p.GatewayPort = cur.GatewayPort
 	} else if p.GatewayPort == 0 {
 		taken := map[int]bool{}
+		for _, a := range p.Avoid {
+			taken[a] = true
+		}
 		for id, u := range d.previewDB {
 			if _, err := o.svc(id); err == nil && u.OrgID == o.org && u.ProjectID == sv.ProjectID {
 				taken[u.GatewayPort] = true

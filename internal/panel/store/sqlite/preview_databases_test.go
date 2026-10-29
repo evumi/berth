@@ -118,6 +118,32 @@ func TestPreviewDatabases(t *testing.T) {
 	must(t, os.SetPreviewDatabase(ctx, &store.PreviewDatabase{ServiceID: last.ID, ProjectID: g.project.ID, Mode: store.PreviewDatabaseShared}))
 }
 
+// Ports published in the gateway range before it was reserved, by any org, are listed (enabled,
+// disabled or only requested) and skipped by a new assignment.
+func TestExternalPortsBetween(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	a, b := buildGraph(t, db, "alpha", 111), buildGraph(t, db, "bravo", 222)
+	oa, ob := db.Org(a.org.ID), db.Org(b.org.ID)
+	x := newDBService(t, ob, b.project.ID, "x")
+	must(t, ob.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: x.ID, Enabled: false, RequestedPort: 7310, Port: 7310}))
+	y := newDBService(t, ob, b.project.ID, "y")
+	must(t, ob.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: y.ID, Enabled: true, Port: 7312, NodeID: b.instance.NodeID}))
+	z := newDBService(t, ob, b.project.ID, "z")
+	must(t, ob.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: z.ID, Enabled: true, Port: 25000, NodeID: b.instance.NodeID}))
+	got, err := db.System().ExternalPortsBetween(ctx, store.PreviewGatewayPortFirst, store.PreviewGatewayPortFirst+store.PreviewGatewayPorts-1)
+	must(t, err)
+	if len(got) != 2 || got[0] != 7310 || got[1] != 7312 {
+		t.Fatalf("ports %v", got)
+	}
+	pg := newDBService(t, oa, a.project.ID, "pg")
+	p := &store.PreviewDatabase{ServiceID: pg.ID, ProjectID: a.project.ID, Mode: store.PreviewDatabaseShared, Avoid: got}
+	must(t, oa.SetPreviewDatabase(ctx, p))
+	if p.GatewayPort != 7311 {
+		t.Fatalf("assigned %d", p.GatewayPort)
+	}
+}
+
 // A shared database deploys to the capability scope and production, never into a pull request
 // preview; a per-environment (or legacy) database still deploys into previews.
 func TestCreateDeploymentSharedPreviewDatabase(t *testing.T) {

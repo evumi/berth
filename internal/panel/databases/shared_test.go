@@ -228,9 +228,23 @@ func TestSharedPreviewGatewayBackends(t *testing.T) {
 	if err := f.os.PutDBMember(ctx, &core.DBMember{ServiceID: mg.ID, EnvironmentID: scope, Ordinal: 1, NodeID: "node2", Role: core.DBPrimary}); err != nil {
 		t.Fatal(err)
 	}
+	// MongoDB has no proxy and elects on its own: every member, the recorded primary first; the
+	// agent forwards only to the one that reports itself the writable primary.
 	bs, _ := GatewayBackends(ctx, f.os, mg, scope)
-	if len(bs) != 1 || bs[0].GetAddr() != "100.64.0.3:32021" {
+	if len(bs) != 2 || bs[0].GetAddr() != "100.64.0.3:32021" || bs[1].GetAddr() != "100.64.0.2:32020" {
 		t.Fatalf("mongodb %v", bs)
+	}
+	if err := f.m.Link(ctx, f.org, mg.ID, f.app.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	es, err := f.m.EnvDatabases(ctx, f.org, f.project.ID, f.preview.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range es {
+		if e.GetWritablePrimaryOnly() != (e.GetServiceId() == mg.ID) {
+			t.Fatalf("writable_primary_only on %s: %v", e.GetServiceId(), e.GetWritablePrimaryOnly())
+		}
 	}
 }
 
@@ -289,6 +303,18 @@ func TestSetPreviewMode(t *testing.T) {
 	}
 	if back.GatewayPort != 7310 || !slices.Contains(back.Rewritten, f.app.ID+"/"+f.preview.ID) {
 		t.Fatalf("back %+v", back)
+	}
+	// Each linked preview gets its own copy queued again (none was running while shared).
+	if !slices.Equal(back.PreviewsQueued, sortedIDs(f.preview.ID, pr2.ID)) {
+		t.Fatalf("previews queued %v", back.PreviewsQueued)
+	}
+	for _, e := range []string{f.preview.ID, pr2.ID} {
+		if ds, _ := f.os.Deployments(ctx, db.ID, e, 5); len(ds) != 1 || ds[0].Status != core.DeployQueued {
+			t.Fatalf("preview %s deployments %+v", e, ds)
+		}
+	}
+	if ds, _ := f.os.Deployments(ctx, db.ID, f.prod.ID, 5); len(ds) != 0 {
+		t.Fatalf("production redeployed: %+v", ds)
 	}
 	if u := vars(t, f.os, f.preview.ID, f.app.ID)["POSTGRES_URL"]; !strings.Contains(u, ownDB["POSTGRES_PASSWORD"]) {
 		t.Fatalf("switching back did not reuse the preview's own copy: %q", u)
@@ -359,6 +385,21 @@ func TestSetPreviewModeCrossTenant(t *testing.T) {
 	}
 }
 
+// An external port published in the gateway range before it was reserved (any org) is never
+// handed out as a gateway port: Docker publishes on every address, the bridge gateway included.
+func TestSharedPreviewGatewayPortSkipsExternalPorts(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	old := f.newEnvDB(t, "postgres") // reserves 7310 for itself
+	if err := f.os.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: old.ID, Enabled: true, RequestedPort: 7311, Port: 7311, NodeID: "node1"}); err != nil {
+		t.Fatal(err)
+	}
+	db := f.newDB(t, "redis", f.app.ID)
+	if pd, err := f.os.PreviewDatabase(ctx, db.ID); err != nil || pd.GatewayPort != 7312 {
+		t.Fatalf("gateway port %+v %v", pd, err)
+	}
+}
+
 // Linking and unlinking a shared database re-pushes the previews' gateways; a per-environment
 // database pushes nothing.
 func TestSharedPreviewLinkPushes(t *testing.T) {
@@ -387,6 +428,21 @@ func TestSharedPreviewLinkPushes(t *testing.T) {
 	if got := p.take(); !slices.Equal(got, []string{f.preview.ID}) {
 		t.Fatalf("unlink pushed %v", got)
 	}
+	// Deleting it removes the previews' gateway right away.
+	if err := f.os.MarkServiceDeleting(ctx, db.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.ServiceDeleting(ctx, f.os, db); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.take(); !slices.Equal(got, []string{f.preview.ID}) {
+		t.Fatalf("delete pushed %v", got)
+	}
+}
+
+func sortedIDs(ids ...string) []string {
+	slices.Sort(ids)
+	return ids
 }
 
 func mapsEqual(a, b map[string]string) bool {

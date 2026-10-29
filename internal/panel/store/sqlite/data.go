@@ -296,6 +296,9 @@ func (s *orgStore) SetPreviewDatabase(ctx context.Context, p *store.PreviewDatab
 				return err
 			}
 			taken := map[int]bool{}
+			for _, a := range p.Avoid {
+				taken[a] = true
+			}
 			for _, u := range used {
 				taken[u.GatewayPort] = true
 			}

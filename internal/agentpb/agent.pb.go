@@ -6895,8 +6895,11 @@ type EnvDatabase struct {
 	Port                  int32                  `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`                                                                 // gateway port, 7310-7373, unique within the entry
 	ResourceEnvironmentId string                 `protobuf:"bytes,3,opt,name=resource_environment_id,json=resourceEnvironmentId,proto3" json:"resource_environment_id,omitempty"` // the project's shared preview scope
 	Backends              []*DatabaseBackend     `protobuf:"bytes,4,rep,name=backends,proto3" json:"backends,omitempty"`                                                          // in order of preference; empty: not running yet
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// MongoDB elects primaries on its own: backends are every member, and the agent forwards
+	// only to the one whose hello (on a separate probe connection) reports isWritablePrimary.
+	WritablePrimaryOnly bool `protobuf:"varint,5,opt,name=writable_primary_only,json=writablePrimaryOnly,proto3" json:"writable_primary_only,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *EnvDatabase) Reset() {
@@ -6955,6 +6958,13 @@ func (x *EnvDatabase) GetBackends() []*DatabaseBackend {
 		return x.Backends
 	}
 	return nil
+}
+
+func (x *EnvDatabase) GetWritablePrimaryOnly() bool {
+	if x != nil {
+		return x.WritablePrimaryOnly
+	}
+	return false
 }
 
 type DatabaseBackend struct {
@@ -8845,13 +8855,14 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06queues\x18\n" +
 	" \x01(\v2\x19.berth.agent.v1.EnvQueuesR\x06queues\x12%\n" +
 	"\x02d2\x18\v \x01(\v2\x15.berth.agent.v1.EnvD2R\x02d2\x129\n" +
-	"\tdatabases\x18\f \x03(\v2\x1b.berth.agent.v1.EnvDatabaseR\tdatabases\"\xb5\x01\n" +
+	"\tdatabases\x18\f \x03(\v2\x1b.berth.agent.v1.EnvDatabaseR\tdatabases\"\xe9\x01\n" +
 	"\vEnvDatabase\x12\x1d\n" +
 	"\n" +
 	"service_id\x18\x01 \x01(\tR\tserviceId\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\x05R\x04port\x126\n" +
 	"\x17resource_environment_id\x18\x03 \x01(\tR\x15resourceEnvironmentId\x12;\n" +
-	"\bbackends\x18\x04 \x03(\v2\x1f.berth.agent.v1.DatabaseBackendR\bbackends\">\n" +
+	"\bbackends\x18\x04 \x03(\v2\x1f.berth.agent.v1.DatabaseBackendR\bbackends\x122\n" +
+	"\x15writable_primary_only\x18\x05 \x01(\bR\x13writablePrimaryOnly\">\n" +
 	"\x0fDatabaseBackend\x12\x12\n" +
 	"\x04addr\x18\x01 \x01(\tR\x04addr\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"r\n" +

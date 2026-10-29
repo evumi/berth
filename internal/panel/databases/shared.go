@@ -118,23 +118,30 @@ func (m *Manager) linkValues(ctx context.Context, os store.OrgStore, sys store.S
 	return LinkVariables(db.Source.DatabaseKind, host, c), nil
 }
 
-// ensureScopeDeployment queues a deployment of db in the scope unless one is live or under way.
-func (m *Manager) ensureScopeDeployment(ctx context.Context, os store.OrgStore, db *core.Service, scope *core.Environment) error {
-	ds, err := os.Deployments(ctx, db.ID, scope.ID, 1)
+// gatewayPortsInUse are the gateway-range ports an external port took before the range was
+// reserved (dbexternal refuses them since): Docker publishes on every address, gateways included.
+func gatewayPortsInUse(ctx context.Context, sys store.SystemStore) ([]int, error) {
+	return sys.ExternalPortsBetween(ctx, store.PreviewGatewayPortFirst, store.PreviewGatewayPortFirst+store.PreviewGatewayPorts-1)
+}
+
+// ensureDeployment queues a deployment of db in env (the scope, or a preview's own copy)
+// unless one is live or under way. It reports whether one was queued.
+func (m *Manager) ensureDeployment(ctx context.Context, os store.OrgStore, db *core.Service, env *core.Environment) (bool, error) {
+	ds, err := os.Deployments(ctx, db.ID, env.ID, 1)
 	if err != nil {
-		return err
+		return false, err
 	}
-	live, err := os.LiveDeployment(ctx, db.ID, scope.ID)
+	live, err := os.LiveDeployment(ctx, db.ID, env.ID)
 	if err != nil && !errors.Is(err, core.ErrNotFound) {
-		return err
+		return false, err
 	}
 	if live != nil || (len(ds) > 0 && !ds[0].Status.Terminal()) {
-		return nil
+		return false, nil
 	}
-	if _, err := m.ensureCredentials(ctx, os, db, scope); err != nil {
-		return err
+	if _, err := m.ensureCredentials(ctx, os, db, env); err != nil {
+		return false, err
 	}
-	return os.CreateDeployment(ctx, &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: db.ID, EnvironmentID: scope.ID,
+	return true, os.CreateDeployment(ctx, &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: db.ID, EnvironmentID: env.ID,
 		Trigger: "manual", Status: core.DeployQueued, CreatedAt: m.now()})
 }
 
@@ -150,6 +157,9 @@ type ModeChange struct {
 	Redeploy []string `json:"redeploy"`
 	// ScopeQueued is true when a deployment of the database in the scope was queued.
 	ScopeQueued bool `json:"scope_queued"`
+	// PreviewsQueued lists the pull request previews whose own copy was queued (switching
+	// back to per-environment mode).
+	PreviewsQueued []string `json:"previews_queued"`
 
 	projectID string
 }
@@ -183,11 +193,15 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 		if cur != nil {
 			prev = cur.Mode
 		}
-		p := &store.PreviewDatabase{ServiceID: db.ID, ProjectID: db.ProjectID, Mode: mode, UpdatedBy: by, UpdatedAt: m.now()}
+		avoid, err := gatewayPortsInUse(ctx, st.System())
+		if err != nil {
+			return err
+		}
+		p := &store.PreviewDatabase{ServiceID: db.ID, ProjectID: db.ProjectID, Mode: mode, UpdatedBy: by, UpdatedAt: m.now(), Avoid: avoid}
 		if err := os.SetPreviewDatabase(ctx, p); err != nil {
 			return err
 		}
-		out = &ModeChange{Mode: mode, Previous: prev, GatewayPort: p.GatewayPort, Rewritten: []string{}, Customized: []string{}, Redeploy: []string{},
+		out = &ModeChange{Mode: mode, Previous: prev, GatewayPort: p.GatewayPort, Rewritten: []string{}, Customized: []string{}, Redeploy: []string{}, PreviewsQueued: []string{},
 			projectID: db.ProjectID}
 		wasShared := prev == store.PreviewDatabaseShared
 		nowShared := mode == store.PreviewDatabaseShared
@@ -287,22 +301,28 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 			}
 		}
 		if nowShared && previews > 0 {
-			before, err := os.Deployments(ctx, db.ID, scope.ID, 1)
+			if out.ScopeQueued, err = m.ensureDeployment(ctx, os, db, scope); err != nil {
+				return err
+			}
+		}
+		// Back to per-environment copies: a preview opened while the database was shared has
+		// none (or an old one that was stopped); queue it so the redeployed apps find it.
+		for i := range envs {
+			if nowShared || len(links) == 0 || !prPreview(&envs[i]) {
+				continue
+			}
+			queued, err := m.ensureDeployment(ctx, os, db, &envs[i])
 			if err != nil {
 				return err
 			}
-			if err := m.ensureScopeDeployment(ctx, os, db, scope); err != nil {
-				return err
+			if queued {
+				out.PreviewsQueued = append(out.PreviewsQueued, envs[i].ID)
 			}
-			after, err := os.Deployments(ctx, db.ID, scope.ID, 1)
-			if err != nil {
-				return err
-			}
-			out.ScopeQueued = len(after) > 0 && (len(before) == 0 || before[0].ID != after[0].ID)
 		}
 		sort.Strings(out.Rewritten)
 		sort.Strings(out.Customized)
 		sort.Strings(out.Redeploy)
+		sort.Strings(out.PreviewsQueued)
 		return nil
 	})
 	if err == nil {
@@ -368,7 +388,8 @@ func (m *Manager) EnvDatabases(ctx context.Context, orgID, projectID, envID stri
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, &agentpb.EnvDatabase{ServiceId: db.ID, Port: int32(p.GatewayPort), ResourceEnvironmentId: scope.ID, Backends: backends})
+		out = append(out, &agentpb.EnvDatabase{ServiceId: db.ID, Port: int32(p.GatewayPort), ResourceEnvironmentId: scope.ID, Backends: backends,
+			WritablePrimaryOnly: db.Source.DatabaseKind == "mongodb"})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].GetPort() < out[j].GetPort() })
 	return out, nil
@@ -376,7 +397,8 @@ func (m *Manager) EnvDatabases(ctx context.Context, orgID, projectID, envID stri
 
 // GatewayBackends are the instances of db in envID a gateway may forward to, in order: the
 // proxy instances of a clustered database that has them (they follow the primary), else the
-// primary member, else (a single-copy database) its routable instances.
+// primary member, else (a single-copy database) its routable instances. MongoDB: every member,
+// the agent picks the writable primary itself.
 func GatewayBackends(ctx context.Context, os store.OrgStore, db *core.Service, envID string) ([]*agentpb.DatabaseBackend, error) {
 	insts, err := os.ServiceInstances(ctx, db.ID, envID)
 	if err != nil {
@@ -407,6 +429,23 @@ func GatewayBackends(ctx context.Context, os store.OrgStore, db *core.Service, e
 			}
 		}
 		return out
+	}
+	if db.Source.DatabaseKind == "mongodb" {
+		// MongoDB elects a new primary without the panel: every member is a backend and the
+		// agent forwards only to the one reporting itself the writable primary
+		// (EnvDatabase.writable_primary_only). The recorded primary goes first.
+		ms, err := os.DBMembers(ctx, db.ID, envID)
+		if err != nil {
+			return nil, err
+		}
+		recorded := -1
+		for _, mb := range ms {
+			if mb.Role == core.DBPrimary && !mb.PromotionPending {
+				recorded = mb.Ordinal
+			}
+		}
+		first := pick(func(in core.Instance) bool { return in.Member != ProxyMember && in.Member == recorded })
+		return append(first, pick(func(in core.Instance) bool { return in.Member != ProxyMember && in.Member != recorded })...), nil
 	}
 	if !IsCluster(db) {
 		return pick(func(core.Instance) bool { return true }), nil

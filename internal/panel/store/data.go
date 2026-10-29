@@ -78,6 +78,9 @@ type PreviewDatabase struct {
 	GatewayPort int       `json:"gateway_port"`
 	UpdatedBy   string    `json:"-"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	// Avoid lists ports a newly assigned gateway port must skip (external ports published in
+	// the gateway range before it was reserved: Docker would take the gateway's traffic). Not stored.
+	Avoid []int `json:"-"`
 }
 
 // Preview database modes.
@@ -223,4 +226,8 @@ type DataSystemStore interface {
 	// is closing). A database that is not placed yet reserves nothing, so nodeID "" returns
 	// nothing: its port is checked on the node it is placed on. Only port numbers leave this call.
 	ExternalPortsInUse(ctx context.Context, nodeID, exceptServiceID string) ([]int, error)
+	// ExternalPortsBetween lists the external ports in [lo, hi] any database of any org was
+	// given or requested, enabled or not, on any node, plus live holds. Only port numbers leave
+	// this call (shared preview database gateway ports skip them).
+	ExternalPortsBetween(ctx context.Context, lo, hi int) ([]int, error)
 }

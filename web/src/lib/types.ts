@@ -710,6 +710,7 @@ export interface PreviewModeChange {
   customized: string[]
   redeploy: string[]
   scope_queued: boolean
+  previews_queued: string[]
 }
 
 /** GET .../services/{s}/connection: how to reach a database, inside the environment and from outside. */
