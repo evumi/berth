@@ -353,6 +353,7 @@ func (r *Registry) recordHeartbeat(ctx context.Context, nodeID string, hb *agent
 		at = r.now()
 	}
 	r.metrics.add(nodeID, at, hb.GetContainers())
+	r.metrics.addNode(nodeID, at, hb)
 }
 
 // ---------- metrics: heartbeats every 10 s become 1-minute points ----------
@@ -373,13 +374,22 @@ type agg struct {
 type metricsAgg struct {
 	st  store.Store
 	log *slog.Logger
+	// isControl picks the node the panel's own memory is recorded on (nil: none); panelMB
+	// samples that memory at flush.
+	isControl func(core.Node) bool
+	panelMB   func() int
 
-	mu   sync.Mutex
-	aggs map[aggKey]*agg
+	ctlMu     sync.Mutex // guards the cached control node
+	controlID string
+	controlAt time.Time
+
+	mu    sync.Mutex
+	aggs  map[aggKey]*agg
+	nodes map[nodeKey]*nodeAgg
 }
 
 func newMetricsAgg(st store.Store, log *slog.Logger) *metricsAgg {
-	return &metricsAgg{st: st, log: log, aggs: map[aggKey]*agg{}}
+	return &metricsAgg{st: st, log: log, aggs: map[aggKey]*agg{}, nodes: map[nodeKey]*nodeAgg{}, panelMB: selfMemoryMB}
 }
 
 func (m *metricsAgg) add(nodeID string, at time.Time, cs []*agentpb.ContainerStats) {
@@ -417,9 +427,17 @@ func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 			delete(m.aggs, k)
 		}
 	}
+	readyNodes := map[nodeKey]*nodeAgg{}
+	for k, a := range m.nodes {
+		if all || k.minute < cur {
+			readyNodes[k] = a
+			delete(m.nodes, k)
+		}
+	}
 	m.mu.Unlock()
+	nodeErr := m.flushNodes(ctx, now, readyNodes)
 	if len(ready) == 0 {
-		return nil
+		return nodeErr
 	}
 	insts, err := m.st.System().AllLiveInstances(ctx)
 	if err != nil {
@@ -444,7 +462,7 @@ func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 		})
 	}
 	if len(pts) == 0 {
-		return nil
+		return nodeErr
 	}
-	return m.st.System().PutMetrics(ctx, pts)
+	return errors.Join(nodeErr, m.st.System().PutMetrics(ctx, pts))
 }

@@ -409,6 +409,7 @@ instance stopped), and hangs the process up. An expired session is noticed at th
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/nodes` | admin: list of nodes |
+| GET | `/nodes/{node}/metrics?since=` | admin: `{points: [node memory]}` oldest first, one per minute; `since` (RFC 3339) defaults to 1 h ago and is clamped to 7 days back; 422 `field: since` when it does not parse, 404 for an unknown node |
 | GET | `/nodes/resources` | admin: `{at, summary, items, next: ""}` with cluster planning totals and each node's resource detail (below) |
 | POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
 | PATCH | `/nodes/{node}` | admin: `{public_address}`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`. Returns the node. Audited as `node.public_address` in the platform org |
@@ -418,7 +419,7 @@ Platform admin = owner role in the org created by `/setup`.
 
 A node is `{id, name, status, ingress, worker, backend_ip, public_ip?, public_address, mesh_relayed, runsc,
 version, cpu_milli, memory_mb, external_allowlist, external_allowlist_error?, external_ports,
-edge_proxy, edge_port?, warnings, last_seen, capacity_reported_at, created_at}` (`public_ip`: what the agent detected: its `--public-ip`, a
+edge_proxy, edge_port?, warnings, last_seen, capacity_reported_at, created_at, memory}` (`public_ip`: what the agent detected: its `--public-ip`, a
 public interface address or the cloud metadata external IP, refreshed by heartbeats;
 `public_address`: the admin's override, `""` when unset; `external_*`: whether the agent enforces database external
 port allowlists, why not, and how many external ports it publishes; `edge_proxy`: an ingress
@@ -430,6 +431,18 @@ database external access allowlists not enforced (only on a node that publishes 
 ports; the reason is appended), the edge proxy of an ingress node not running (protected
 hostnames answer 503 there; the reason is appended), mesh traffic relayed through DERP, and gVisor (`runsc`) missing. Clients show them as they are
 and must not parse them.
+
+`memory` is the node's newest minute of node memory, `null` when it reported none in the last
+5 minutes. Node memory is `{at, detailed, total_mb, used_mb, workloads_mb, buildkit_mb, ingress_mb,
+proxies_mb, registry_mb, agent_mb, panel_mb, other_mb}` (MB, averaged over the minute):
+`used_mb` is the host's MemTotal − MemAvailable; `workloads_mb` the service containers;
+`buildkit_mb` the buildkitd daemons; `ingress_mb` Traefik; `proxies_mb` the east-west proxies;
+`registry_mb` the panel registry; `agent_mb` and `panel_mb` the resident sets of berth-agent and
+berth-panel (`panel_mb` only on the node the panel runs on); `other_mb` is the rest of `used_mb`
+(the OS, dockerd, tailscaled, Headscale, other processes; never negative). Container values
+exclude reclaimable page cache, as `docker stats` does. `detailed: false` means the agent is too
+old to report a breakdown: `total_mb` and every part but `panel_mb` are 0 and `other_mb` is
+`used_mb − panel_mb`.
 
 `capacity_reported_at` is the time of the last Hello with reported hardware capacity;
 heartbeats advance only `last_seen`. Older rows have an unknown report time until the next

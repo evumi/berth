@@ -144,6 +144,22 @@ message Heartbeat {
   // public IP reaches the panel without a reconnect. Empty: unknown (or an older agent).
   string public_ip = 14;
   EdgeStatus edge = 15;    // as in Hello; changes when the edge stops
+  // Where the node's memory goes. Unset: an older agent (only memory_used_mb is known).
+  MemoryBreakdown memory = 16;
+}
+
+// MemoryBreakdown splits memory_used_mb by owner. Container values use the same reading as
+// ContainerStats (usage minus reclaimable page cache); the rest of memory_used_mb is the OS
+// and processes Berth does not run (dockerd, tailscaled, Headscale, the panel).
+message MemoryBreakdown {
+  int32 total_mb = 1;        // MemTotal
+  int32 agent_mb = 2;        // this agent's resident set
+  int32 workloads_mb = 3;    // user containers (berth.instance)
+  int32 buildkit_mb = 4;     // buildkitd daemons (berth.buildkit)
+  int32 ingress_mb = 5;      // Traefik (berth.system=traefik)
+  int32 proxies_mb = 6;      // east-west proxies (berth.system=envproxy)
+  int32 registry_mb = 7;     // the panel registry (berth.system=registry)
+  int32 system_other_mb = 8; // other berth.system containers
 }
 
 message ContainerStats {

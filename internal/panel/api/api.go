@@ -263,6 +263,7 @@ func (s *server) routes() http.Handler {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.listNodes)
 				r.Get("/resources", s.nodeResources)
+				r.Get("/{node}/metrics", s.nodeMetrics)
 				r.Post("/join-tokens", s.createJoinToken)
 				r.Patch("/{node}", s.patchNode)
 				r.Delete("/{node}", s.deleteNode)

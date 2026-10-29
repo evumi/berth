@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -41,6 +42,7 @@ type Store struct {
 	settings       map[string][]byte
 	acme           map[string]acmeToken
 	metrics        []store.MetricPoint
+	nodeMetrics    []store.NodeMetricPoint
 	installs       map[string]*core.GitHubInstallation
 	projects       map[string]*core.Project
 	envs           map[string]*core.Environment
@@ -356,6 +358,7 @@ func (y *system) DeleteNode(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.nodes, id)
+	s.nodeMetrics = slices.DeleteFunc(s.nodeMetrics, func(p store.NodeMetricPoint) bool { return p.NodeID == id })
 	for k, r := range s.removals {
 		if r.NodeID == id {
 			delete(s.removals, k)
@@ -526,7 +529,56 @@ func (y *system) PruneMetrics(ctx context.Context, before time.Time) error {
 		}
 	}
 	s.metrics = kept
+	s.nodeMetrics = slices.DeleteFunc(s.nodeMetrics, func(p store.NodeMetricPoint) bool { return p.At.Before(before) })
 	return nil
+}
+
+func (y *system) PutNodeMetrics(ctx context.Context, pts []store.NodeMetricPoint) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	type key struct {
+		node string
+		at   int64
+	}
+	put := make(map[key]bool, len(pts))
+	for _, p := range pts {
+		put[key{p.NodeID, p.At.UnixNano()}] = true
+	}
+	s.nodeMetrics = slices.DeleteFunc(s.nodeMetrics, func(q store.NodeMetricPoint) bool { return put[key{q.NodeID, q.At.UnixNano()}] })
+	for _, p := range pts {
+		if s.nodes[p.NodeID] != nil { // dropped for a node deleted since
+			s.nodeMetrics = append(s.nodeMetrics, p)
+		}
+	}
+	return nil
+}
+
+func (y *system) NodeMetrics(ctx context.Context, nodeID string, since time.Time) ([]store.NodeMetricPoint, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []store.NodeMetricPoint
+	for _, p := range s.nodeMetrics {
+		if p.NodeID == nodeID && !p.At.Before(since) {
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].At.Before(out[b].At) })
+	return out, nil
+}
+
+func (y *system) LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]store.NodeMetricPoint, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]store.NodeMetricPoint{}
+	for _, p := range s.nodeMetrics {
+		if q, ok := out[p.NodeID]; !p.At.Before(since) && (!ok || p.At.After(q.At)) {
+			out[p.NodeID] = p
+		}
+	}
+	return out, nil
 }
 
 func (y *system) InstallationByGitHubID(ctx context.Context, id int64) (*core.GitHubInstallation, error) {

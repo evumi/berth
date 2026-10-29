@@ -12,7 +12,7 @@ test.beforeEach(async ({ page }) => {
 
 test('a new deployment shows persisted events that preceded its live connection', async ({ page }, testInfo) => {
   await page.goto(`${ORG}/services/svc_web`)
-  await page.getByRole('button', { name: zh.service.redeploy, exact: true }).click()
+  await page.getByRole('button', { name: zh.remoteBuild.rebuild, exact: true }).click()
   await expect(page.getByRole('button', { name: zh.deployments.cancel, exact: true })).toBeVisible()
   await page.getByRole('radio', { name: zh.deployments.timeline, exact: true }).click()
   // queued is persisted before POST returns; the SSE protocol does not replay it.

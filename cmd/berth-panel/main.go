@@ -393,6 +393,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelURL:      panelURL,
 		PanelURLFunc:  pu.URL,
 		AdvertiseAddr: advertise,
+		IsControlNode: isControlNode,
 		Logger:        log.With("component", "agentsrv"),
 	}, db)
 	if err != nil {

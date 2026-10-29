@@ -178,15 +178,17 @@ func (m *meshRuntime) RemoveOrphanVolume(ctx context.Context, name string) error
 
 // The teardown commands must reach Docker through the runtime the agent really uses.
 var (
-	_ InstanceRemover = (*meshRuntime)(nil)
-	_ DataRemover     = (*meshRuntime)(nil)
-	_ NodeCleaner     = (*meshRuntime)(nil)
-	_ InstanceRemover = (*docker.Runtime)(nil)
-	_ DataRemover     = (*docker.Runtime)(nil)
-	_ NodeCleaner     = (*docker.Runtime)(nil)
-	_ JobRunner       = (*meshRuntime)(nil)
-	_ JobRunner       = (*docker.Runtime)(nil)
-	_ CacheCleaner    = (*build.Builder)(nil)
+	_ InstanceRemover    = (*meshRuntime)(nil)
+	_ DataRemover        = (*meshRuntime)(nil)
+	_ NodeCleaner        = (*meshRuntime)(nil)
+	_ InstanceRemover    = (*docker.Runtime)(nil)
+	_ DataRemover        = (*docker.Runtime)(nil)
+	_ NodeCleaner        = (*docker.Runtime)(nil)
+	_ JobRunner          = (*meshRuntime)(nil)
+	_ JobRunner          = (*docker.Runtime)(nil)
+	_ CacheCleaner       = (*build.Builder)(nil)
+	_ SystemMemoryReader = (*meshRuntime)(nil)
+	_ SystemMemoryReader = (*docker.Runtime)(nil)
 )
 
 func (m *meshRuntime) PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
@@ -209,6 +211,9 @@ func (m *meshRuntime) Events(ctx context.Context, emit func(*agentpb.ContainerEv
 }
 func (m *meshRuntime) Stats(ctx context.Context) ([]*agentpb.ContainerStats, error) {
 	return m.rt().Stats(ctx)
+}
+func (m *meshRuntime) SystemMemory(ctx context.Context) (docker.SystemMemory, error) {
+	return m.rt().SystemMemory(ctx)
 }
 
 // ---------- mesh membership ----------

@@ -139,19 +139,23 @@ func (r *Runtime) oneStat(ctx context.Context, id, instance string) *agentpb.Con
 	r.statsMu.Unlock()
 	out.CpuMilli = cpuMilli(prev, cur, ok)
 
-	mem := s.MemoryStats.Usage
-	// match `docker stats`: page cache that can be reclaimed is not "used"
-	if v, ok := s.MemoryStats.Stats["inactive_file"]; ok && v < mem {
-		mem -= v
-	} else if v, ok := s.MemoryStats.Stats["total_inactive_file"]; ok && v < mem {
-		mem -= v
-	}
-	out.MemoryMb = int32(mem >> 20)
+	out.MemoryMb = int32(usedMemory(&s) >> 20)
 	for _, n := range s.Networks {
 		out.NetRxBytes += int64(n.RxBytes)
 		out.NetTxBytes += int64(n.TxBytes)
 	}
 	return out
+}
+
+// usedMemory matches `docker stats`: page cache that can be reclaimed is not "used".
+func usedMemory(s *container.StatsResponse) uint64 {
+	mem := s.MemoryStats.Usage
+	if v, ok := s.MemoryStats.Stats["inactive_file"]; ok && v < mem {
+		mem -= v
+	} else if v, ok := s.MemoryStats.Stats["total_inactive_file"]; ok && v < mem {
+		mem -= v
+	}
+	return mem
 }
 
 func cpuMilli(prev, cur cpuSample, havePrev bool) int32 {
