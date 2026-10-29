@@ -681,7 +681,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle("/api/", api.New(api.Deps{
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(),
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
-		Deploys: orch, Logs: orch, Nodes: srv, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
+		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, PanelEndpoints: srv, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),

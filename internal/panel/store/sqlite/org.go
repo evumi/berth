@@ -732,14 +732,14 @@ func (s *orgStore) DeleteDomain(ctx context.Context, id string) error {
 // ---- deployments ----
 
 const deploymentCols = `id, org_id, project_id, service_id, environment_id, status, trigger, commit_sha, commit_message, image, rollback_of,
-	error, created_by, created_at, started_at, finished_at, logs_pruned, build_executor`
+	error, created_by, created_at, started_at, finished_at, logs_pruned, build_executor, image_arch`
 
 func scanDeployment(s scanner) (*core.Deployment, error) {
 	var d core.Deployment
 	var status string
 	var c, st, fin, pruned int64
 	if err := s.Scan(&d.ID, &d.OrgID, &d.ProjectID, &d.ServiceID, &d.EnvironmentID, &status, &d.Trigger, &d.CommitSHA, &d.CommitMessage,
-		&d.Image, &d.RollbackOf, &d.Error, &d.CreatedBy, &c, &st, &fin, &pruned, &d.BuildExecutor); err != nil {
+		&d.Image, &d.RollbackOf, &d.Error, &d.CreatedBy, &c, &st, &fin, &pruned, &d.BuildExecutor, &d.ImageArch); err != nil {
 		return nil, err
 	}
 	d.Status, d.CreatedAt, d.StartedAt, d.FinishedAt = core.DeployStatus(status), fromTS(c), fromTS(st), fromTS(fin)
@@ -811,9 +811,9 @@ func (s *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 		// The executor is fixed now: a later settings change never moves a build in flight.
 		// Deployments of an existing image (rollback, redeploy, failover) build nothing.
 		d.BuildExecutor = svc.ExecutorFor(d)
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO deployments(`+deploymentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO deployments(`+deploymentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			d.ID, t.org, d.ProjectID, d.ServiceID, d.EnvironmentID, d.Status, d.Trigger, d.CommitSHA, d.CommitMessage, d.Image, d.RollbackOf,
-			d.Error, d.CreatedBy, ts(d.CreatedAt), ts(d.StartedAt), ts(d.FinishedAt), b2i(d.LogsPruned), d.BuildExecutor)
+			d.Error, d.CreatedBy, ts(d.CreatedAt), ts(d.StartedAt), ts(d.FinishedAt), b2i(d.LogsPruned), d.BuildExecutor, d.ImageArch)
 		return mapErr(err, "deployment")
 	})
 }
@@ -895,6 +895,11 @@ func (s *orgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, 
 func (s *orgStore) SetDeploymentImage(ctx context.Context, id, image, commitSHA, commitMsg string) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE deployments SET image = ?, commit_sha = ?, commit_message = ? WHERE org_id = ? AND id = ?`,
 		image, commitSHA, commitMsg, s.org, id)
+	return affected(res, err, "deployment")
+}
+
+func (s *orgStore) SetDeploymentArch(ctx context.Context, id, arch string) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE deployments SET image_arch = ? WHERE org_id = ? AND id = ?`, arch, s.org, id)
 	return affected(res, err, "deployment")
 }
 

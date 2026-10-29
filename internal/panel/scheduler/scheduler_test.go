@@ -83,7 +83,7 @@ func TestSchedulerFilters(t *testing.T) {
 	if !reflect.DeepEqual(ids, []string{"n2", "n1"}) {
 		t.Fatalf("workers = %v", ids)
 	}
-	b, err := s.BuildNode(ctx)
+	b, err := s.BuildNode(ctx, BuildOpts{})
 	if err != nil || b.ID != "n2" {
 		t.Fatalf("build node = %v, %v", b.ID, err)
 	}
@@ -100,7 +100,7 @@ func TestSchedulerFilters(t *testing.T) {
 		t.Fatalf("restricted place = %v, %v", placed, err)
 	}
 	s.SetExclude(func(id string) bool { return id == "n2" })
-	if b, _ := s.BuildNode(ctx); b.ID != "n1" {
+	if b, _ := s.BuildNode(ctx, BuildOpts{}); b.ID != "n1" {
 		t.Fatalf("excluded node chosen: %v", b.ID)
 	}
 	// Excluded (e.g. not mesh-ready) ingress nodes still get route pushes while connected.
@@ -108,7 +108,209 @@ func TestSchedulerFilters(t *testing.T) {
 	if ing, _ := s.IngressNodes(ctx); len(ing) != 2 || ing[1].ID != "n4" {
 		t.Fatalf("ingress with exclude = %v", ing)
 	}
-	if _, err := New(nodes{}, nil).BuildNode(ctx); !errors.Is(err, ErrNoNode) {
+	if _, err := New(nodes{}, nil).BuildNode(ctx, BuildOpts{}); !errors.Is(err, ErrNoNode) {
 		t.Fatalf("want ErrNoNode, got %v", err)
+	}
+}
+
+func TestSchedulableExcludesCordoned(t *testing.T) {
+	tests := []struct {
+		name string
+		node core.Node
+		want bool
+	}{
+		{"online worker", core.Node{ID: "w", Worker: true, Status: core.NodeOnline}, true},
+		{"cordoned worker", core.Node{ID: "w", Worker: true, Cordoned: true, Status: core.NodeOnline}, false},
+		{"builder only", core.Node{ID: "b", Builder: true, Status: core.NodeOnline}, false},
+		{"offline worker", core.Node{ID: "w", Worker: true, Status: core.NodeOffline}, false},
+	}
+	s := New(nodes{}, nil)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := s.Schedulable(tt.node); got != tt.want {
+				t.Fatalf("Schedulable = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildNodeChoice(t *testing.T) {
+	online := core.NodeOnline
+	tests := []struct {
+		name  string
+		nodes []core.Node
+		usage usage
+		opts  BuildOpts
+		want  string
+		err   error
+	}{
+		{
+			name: "builder beats worker with more memory",
+			nodes: []core.Node{
+				{ID: "w", Worker: true, MemoryMB: 8000, Status: online},
+				{ID: "b", Worker: true, Builder: true, MemoryMB: 4000, Status: online},
+			},
+			usage: usage{used: map[string]int{"b": 3000}},
+			want:  "b",
+		},
+		{
+			name: "cordoned builder is skipped",
+			nodes: []core.Node{
+				{ID: "w", Worker: true, MemoryMB: 8000, Status: online},
+				{ID: "b", Worker: true, Builder: true, Cordoned: true, MemoryMB: 4000, Status: online},
+			},
+			want: "w",
+		},
+		{
+			name: "offline builder is skipped",
+			nodes: []core.Node{
+				{ID: "w", Worker: true, MemoryMB: 8000, Status: online},
+				{ID: "b", Worker: true, Builder: true, MemoryMB: 4000, Status: core.NodeOffline},
+			},
+			want: "w",
+		},
+		{
+			name: "builder only node is used without NeedWorker",
+			nodes: []core.Node{
+				{ID: "b", Builder: true, MemoryMB: 4000, Status: online},
+			},
+			want: "b",
+		},
+		{
+			name: "NeedWorker skips builder only node",
+			nodes: []core.Node{
+				{ID: "b", Builder: true, MemoryMB: 4000, Status: online},
+			},
+			opts: BuildOpts{NeedWorker: true},
+			err:  ErrNoNode,
+		},
+		{
+			name: "NeedWorker picks a worker over a builder",
+			nodes: []core.Node{
+				{ID: "b", Builder: true, MemoryMB: 8000, Status: online},
+				{ID: "w", Worker: true, MemoryMB: 4000, Status: online},
+			},
+			opts: BuildOpts{NeedWorker: true},
+			want: "w",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := New(nodes(tt.nodes), tt.usage)
+			got, err := s.BuildNode(context.Background(), tt.opts)
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("err = %v, want %v", err, tt.err)
+			}
+			if got.ID != tt.want {
+				t.Fatalf("node = %q, want %q", got.ID, tt.want)
+			}
+		})
+	}
+}
+
+func TestWorkerArchs(t *testing.T) {
+	online := core.NodeOnline
+	ns := nodes{
+		{ID: "a1", Worker: true, Arch: "arm64", Status: online},
+		{ID: "a2", Worker: true, Arch: "amd64", Status: online},
+		{ID: "a3", Worker: true, Arch: "arm64", Status: online},
+		{ID: "unknown", Worker: true, Status: online},
+		{ID: "cordoned", Worker: true, Cordoned: true, Arch: "riscv64", Status: online},
+		{ID: "builder", Builder: true, Arch: "s390x", Status: online},
+	}
+	got, err := New(ns, nil).WorkerArchs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"amd64", "arm64"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("archs = %v, want %v", got, want)
+	}
+}
+
+func TestArchNodes(t *testing.T) {
+	online := core.NodeOnline
+	tests := []struct {
+		name  string
+		arch  string
+		nodes nodes
+		want  []string
+	}{
+		{
+			name:  "no arch means no restriction",
+			arch:  "",
+			nodes: nodes{{ID: "a", Worker: true, Arch: "amd64", Status: online}},
+			want:  nil,
+		},
+		{
+			name: "uniform workers need no restriction",
+			arch: "amd64",
+			nodes: nodes{
+				{ID: "a", Worker: true, Arch: "amd64", Status: online},
+				{ID: "b", Worker: true, Arch: "amd64", Status: online},
+			},
+			want: nil,
+		},
+		{
+			name: "mixed workers list the ones that can run it",
+			arch: "amd64",
+			nodes: nodes{
+				{ID: "a", Worker: true, Arch: "amd64", Status: online},
+				{ID: "b", Worker: true, Arch: "arm64", Status: online},
+				{ID: "c", Worker: true, Status: online},
+				{ID: "d", Worker: true, Arch: "amd64", Cordoned: true, Status: online},
+			},
+			want: []string{"a", "c"},
+		},
+		{
+			name: "no matching worker gives an empty list",
+			arch: "amd64",
+			nodes: nodes{
+				{ID: "b", Worker: true, Arch: "arm64", Status: online},
+			},
+			want: []string{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := New(tt.nodes, nil).ArchNodes(context.Background(), tt.arch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("ArchNodes = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPlaceCordonedOnlyWhenPinned(t *testing.T) {
+	ns := nodes{
+		{ID: "pinned", Worker: true, Cordoned: true, MemoryMB: 8000, Status: core.NodeOnline},
+	}
+	s := New(ns, nil)
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		only []string
+		want []string
+		err  error
+	}{
+		{"pinned cordoned node is used", []string{"pinned"}, []string{"pinned"}, nil},
+		{"cordoned node is never a free choice", nil, nil, ErrNoNode},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			placed, err := s.Place(ctx, 1, 512, tt.only)
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("err = %v, want %v", err, tt.err)
+			}
+			var ids []string
+			for _, n := range placed {
+				ids = append(ids, n.ID)
+			}
+			if !reflect.DeepEqual(ids, tt.want) {
+				t.Fatalf("placed = %v, want %v", ids, tt.want)
+			}
+		})
 	}
 }

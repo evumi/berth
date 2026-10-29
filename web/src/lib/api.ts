@@ -12,6 +12,9 @@ import type {
   AuditEntry,
   BerthNode,
   NodeMemory,
+  NodePatch,
+  DrainResult,
+  PanelEndpoints,
   CapabilityName,
   CronJob,
   D2View,
@@ -603,6 +606,10 @@ export const api = {
   deleteNode: (node: string) => request<void>(`/nodes/${id(node)}`, { method: 'DELETE' }),
   setNodePublicAddress: (node: string, publicAddress: string) =>
     request<BerthNode>(`/nodes/${id(node)}`, { method: 'PATCH', body: { public_address: publicAddress } }),
+  patchNode: (node: string, body: NodePatch) => request<BerthNode>(`/nodes/${id(node)}`, { method: 'PATCH', body }),
+  drainNode: (node: string) => request<DrainResult>(`/nodes/${id(node)}/drain`, { method: 'POST' }),
+  panelEndpoints: () => request<PanelEndpoints>('/nodes/panel-endpoints'),
+  putPanelEndpoints: (endpoints: string[]) => request<PanelEndpoints>('/nodes/panel-endpoints', { method: 'PUT', body: { endpoints } }),
 
   // Updates (platform admin)
   updates: () => request<UpdateStatus>('/updates'),

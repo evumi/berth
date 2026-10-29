@@ -237,6 +237,7 @@ func TestCrossTenant(t *testing.T) {
 			notFound(t, sb.UpdateDeploymentStatus(ctx, a.deployment.ID, core.DeployLive, core.DeploySuperseded, "", time.Now()))
 		},
 		"SetDeploymentImage": func(t *testing.T) { notFound(t, sb.SetDeploymentImage(ctx, a.deployment.ID, "evil", "", "")) },
+		"SetDeploymentArch":  func(t *testing.T) { notFound(t, sb.SetDeploymentArch(ctx, a.deployment.ID, "arm64")) },
 		"LiveDeployment": func(t *testing.T) {
 			_, err := sb.LiveDeployment(ctx, a.service.ID, a.prod.ID)
 			notFound(t, err)

@@ -56,6 +56,7 @@ export const qk = {
   githubInstallations: (org: string) => ['org', org, 'github', 'installations'] as const,
   nodes: ['nodes'] as const,
   nodeResources: ['nodes', 'resources'] as const,
+  panelEndpoints: ['nodes', 'panel-endpoints'] as const,
   nodeMetrics: (node: string, since: string) => ['nodes', node, 'metrics', since] as const,
   updates: ['updates'] as const,
   nodeCleanup: ['platform', 'node-cleanup'] as const,
@@ -169,6 +170,7 @@ export const q = {
     queryOptions({ queryKey: qk.githubRepos(org), queryFn: () => api.githubRepos(org), staleTime: 60_000, retry: false }),
   nodeResources: () => queryOptions({ queryKey: qk.nodeResources, queryFn: api.nodeResources, refetchInterval: 15_000 }),
   nodes: () => queryOptions({ queryKey: qk.nodes, queryFn: api.nodes, refetchInterval: 15_000 }),
+  panelEndpoints: () => queryOptions({ queryKey: qk.panelEndpoints, queryFn: api.panelEndpoints, refetchInterval: 15_000 }),
   nodeMetrics: (node: string, since: string) =>
     queryOptions({ queryKey: qk.nodeMetrics(node, since), queryFn: () => api.nodeMetrics(node, since), refetchInterval: 60_000 }),
   // Platform admins only. Polls fast while an upgrade runs and while the panel restarts itself

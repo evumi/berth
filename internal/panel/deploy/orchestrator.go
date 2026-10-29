@@ -310,7 +310,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 	// stay queued instead of failing; OnHello kicks the queue when a node connects.
 	noWorker := false
 	if len(keys) > 0 {
-		_, err := o.placer.BuildNode(ctx)
+		_, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true})
 		noWorker = errors.Is(err, scheduler.ErrNoNode)
 	}
 	for _, k := range keys {

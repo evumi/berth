@@ -31,6 +31,7 @@ import (
 var (
 	_ Agents             = (*agentsrv.Registry)(nil)
 	_ Placer             = (*scheduler.Scheduler)(nil)
+	_ ArchPlacer         = (*scheduler.Scheduler)(nil)
 	_ Router             = (*routing.Refresher)(nil)
 	_ SecretResolver     = (*secrets.Box)(nil)
 	_ routing.CertKeys   = (*secrets.Box)(nil)

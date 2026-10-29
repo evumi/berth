@@ -54,7 +54,7 @@ func (o *Orchestrator) failover(nodeID string) {
 	}
 	// With no other worker the redeploys would only wait in the queue and then rerun on this
 	// node once it is back; leave the services alone instead.
-	if _, err := o.placer.BuildNode(ctx); errors.Is(err, scheduler.ErrNoNode) {
+	if _, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true}); errors.Is(err, scheduler.ErrNoNode) {
 		o.log.Warn("node offline but no other worker is online; not moving its services", "node", nodeID)
 		return
 	}
@@ -75,5 +75,5 @@ func (o *Orchestrator) keepImage(ctx context.Context, os store.OrgStore, d *core
 		d.CommitSHA, d.CommitMessage = live.CommitSHA, live.CommitMessage
 		return
 	}
-	d.Image, d.CommitSHA, d.CommitMessage = live.Image, live.CommitSHA, live.CommitMessage
+	d.Image, d.ImageArch, d.CommitSHA, d.CommitMessage = live.Image, live.ImageArch, live.CommitSHA, live.CommitMessage
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -25,7 +26,9 @@ type Agents interface {
 
 // Placer picks nodes (scheduler.Scheduler in production).
 type Placer interface {
-	BuildNode(ctx context.Context) (core.Node, error)
+	// BuildNode prefers nodes with the builder role. opts.NeedWorker restricts it to workers,
+	// for images that must run where they were built (no registry).
+	BuildNode(ctx context.Context, opts scheduler.BuildOpts) (core.Node, error)
 	// Place returns one node per replica. only, when non-empty, restricts candidates.
 	Place(ctx context.Context, replicas, memMB int, only []string) ([]core.Node, error)
 }
@@ -34,6 +37,14 @@ type Placer interface {
 // standalone embedders; the production scheduler always implements it.
 type ReservingPlacer interface {
 	ReservePlace(context.Context, int, core.Resources, []string, []string, bool) ([]core.Node, func(string, func() error) (bool, error), error)
+}
+
+// ArchPlacer knows worker architectures (the production scheduler implements it). Without one
+// builds are native and placement ignores architecture.
+type ArchPlacer interface {
+	WorkerArchs(ctx context.Context) ([]string, error)
+	// ArchNodes is nil when every worker runs arch, else the ones that do.
+	ArchNodes(ctx context.Context, arch string) ([]string, error)
 }
 
 // Router renders and pushes routes (routing.Refresher in production).

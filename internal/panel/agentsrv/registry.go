@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +62,12 @@ type conn struct {
 	stream agentpb.AgentService_ConnectServer
 	done   chan struct{}
 	cancel context.CancelFunc
+
+	// Panel endpoints the agent has (Hello, then each successful push).
+	pushMu      sync.Mutex
+	epMu        sync.Mutex
+	epSupported bool
+	endpoints   []string
 }
 
 // sendTimeout bounds one Send on an agent stream. gRPC flow control blocks Send while the
@@ -277,6 +284,21 @@ func (r *Registry) waitConnNow(nodeID string) (*conn, error) {
 		return c, nil
 	}
 	return nil, fmt.Errorf("node %s: %w", nodeID, ErrNodeOffline)
+}
+
+func (r *Registry) allConns() []*conn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]*conn, 0, len(r.conns))
+	for _, c := range r.conns {
+		out = append(out, c)
+	}
+	return out
+}
+
+// endpointConns are the connections of agents that accept SetPanelEndpoints.
+func (r *Registry) endpointConns() []*conn {
+	return slices.DeleteFunc(r.allConns(), func(c *conn) bool { return !c.epSupported })
 }
 
 // Disconnect ends the node's stream, if any.

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -69,8 +70,11 @@ type Server struct {
 	ca   *CA
 	reg  *Registry
 	log  *slog.Logger
-	cert tls.Certificate
+	cert atomic.Pointer[tls.Certificate] // replaced when the endpoint list adds hosts
+	sans []string                        // from the config; endpoint hosts are added to them
 	now  func() time.Time
+
+	epMu sync.Mutex // serializes SetAgentEndpoints
 
 	removedMu sync.Mutex
 	removed   map[string]bool
@@ -119,11 +123,14 @@ func NewServer(cfg Config, st store.Store) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	cert, err := ca.ServerCert(sans)
+	s := &Server{cfg: cfg, st: st, ca: ca, log: cfg.Logger, sans: sans, now: time.Now, removed: map[string]bool{}}
+	eps, err := s.AgentEndpoints(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, st: st, ca: ca, log: cfg.Logger, cert: cert, now: time.Now, removed: map[string]bool{}}
+	if err := s.reissueCert(eps); err != nil {
+		return nil, err
+	}
 	s.reg = newRegistry(st, cfg.Logger, cfg.ReconnectGrace)
 	s.reg.metrics.isControl = cfg.IsControlNode
 	return s, nil
@@ -152,10 +159,10 @@ func (s *Server) Excluded(nodeID string) bool {
 // has none) and enforced per RPC on AgentService.
 func (s *Server) TLSConfig() *tls.Config {
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{s.cert},
-		ClientAuth:   tls.VerifyClientCertIfGiven,
-		ClientCAs:    s.ca.Pool(),
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: s.getCertificate,
+		ClientAuth:     tls.VerifyClientCertIfGiven,
+		ClientCAs:      s.ca.Pool(),
 	}
 }
 
@@ -366,6 +373,9 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	n.Runsc = hello.GetRunsc()
 	n.BackendIP = hello.GetBackendIp()
 	n.PublicIP = hello.GetPublicIp()
+	if a := hello.GetArch(); a != "" {
+		n.Arch = a
+	}
 	// Keep the last successful hardware report if Docker info is temporarily unavailable.
 	// Heartbeats update LastSeen, never this hardware timestamp.
 	if hello.GetCpuMilli() > 0 && hello.GetMemoryMb() > 0 {
@@ -386,8 +396,10 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		return status.Error(codes.Internal, "could not save node")
 	}
 
-	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel}
+	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
+		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints()}
 	s.reg.register(c)
+	go s.pushEndpoints(c)
 	s.log.Info("node connected", "node", n.ID, "version", n.Version, "ingress", n.Ingress)
 	hooks := s.reg.getHooks()
 	if hooks.OnHello != nil {

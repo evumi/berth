@@ -170,7 +170,7 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 	case *agentpb.PanelMessage_Build:
 		f.emit(m.RequestId, &agentpb.LogChunk{Kind: agentpb.LogKind_LOG_KIND_BUILD, Data: []byte("step 1/2\n")})
 		f.emit(m.RequestId, &agentpb.LogChunk{Kind: agentpb.LogKind_LOG_KIND_BUILD, Data: []byte("step 2/2\n"), Eof: true})
-		res.Result = &agentpb.CommandResult_Build{Build: &agentpb.BuildResult{Image: c.Build.Image, CommitSha: "0123456789abcdef", CommitMessage: "fix", Builder: "dockerfile"}}
+		res.Result = &agentpb.CommandResult_Build{Build: &agentpb.BuildResult{Image: c.Build.Image, CommitSha: "0123456789abcdef", CommitMessage: "fix", Builder: "dockerfile", Platform: c.Build.Platform}}
 	case *agentpb.PanelMessage_Routes:
 		f.mu.Lock()
 		conf := !f.unconfirmed

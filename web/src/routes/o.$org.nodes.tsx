@@ -1,10 +1,11 @@
 import * as React from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Activity, AlertTriangle, Globe, PenLine, Plus, Server, ShieldCheck, Shuffle, Terminal, Trash2 } from 'lucide-react'
+import { Activity, AlertTriangle, Ban, Check, Globe, Hammer, MoreHorizontal, PenLine, Plus, Server, ShieldCheck, Shuffle, Terminal, Trash2, X } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { BerthNode, JoinTokenResult } from '@/lib/types'
+import { MAX_PANEL_ENDPOINTS, agentEndpointState, isValidPanelEndpoint, sameEndpoints } from '@/lib/panel-endpoints'
+import type { BerthNode, DrainItem, DrainResult, JoinTokenResult, NodePatch } from '@/lib/types'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
 import { ErrorState, NodeStatusBadge, PageHeader } from '@/components/common'
@@ -17,7 +18,7 @@ import { Button } from '@/components/ui/button'
 import { Card, Tile } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Switch, Tooltip } from '@/components/ui/menu'
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Switch, Tooltip } from '@/components/ui/menu'
 import { Field, Input } from '@/components/ui/input'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 
@@ -46,7 +47,35 @@ function RoleBadges({ n }: { n: BerthNode }) {
           </Badge>
         </Tooltip>
       )}
+      {n.builder && (
+        <Tooltip content={t.nodes.roleHints.builder}>
+          <Badge tone="accent" tabIndex={0}>
+            <Hammer />
+            {t.nodes.roles.builder}
+          </Badge>
+        </Tooltip>
+      )}
+      {n.cordoned && (
+        <Tooltip content={t.nodes.roleHints.cordoned}>
+          <Badge tone="warn" tabIndex={0}>
+            <Ban />
+            {t.nodes.roles.cordoned}
+          </Badge>
+        </Tooltip>
+      )}
     </>
+  )
+}
+
+function ArchBadge({ n }: { n: BerthNode }) {
+  const t = useT()
+  if (!n.arch) return null
+  return (
+    <Tooltip content={t.nodes.archHint}>
+      <Badge tone="outline" className="font-mono" tabIndex={0}>
+        {n.arch}
+      </Badge>
+    </Tooltip>
   )
 }
 
@@ -175,11 +204,22 @@ function NodesPage() {
   const [removing, setRemoving] = React.useState<BerthNode | null>(null)
   const [editing, setEditing] = React.useState<BerthNode | null>(null)
   const [memoryOf, setMemoryOf] = React.useState<BerthNode | null>(null)
+  const [draining, setDraining] = React.useState<BerthNode | null>(null)
+  const [drained, setDrained] = React.useState<{ node: BerthNode; result: DrainResult } | null>(null)
   const del = useMutation({
     mutationFn: (n: BerthNode) => api.deleteNode(n.id),
     onSuccess: () => void qc.invalidateQueries({ queryKey: qk.nodes }),
     onError: (e) => toastError(t, e),
     onSettled: () => setRemoving(null),
+  })
+  const drain = useMutation({
+    mutationFn: (n: BerthNode) => api.drainNode(n.id),
+    onSuccess: (result, n) => {
+      void qc.invalidateQueries({ queryKey: qk.nodes })
+      setDraining(null)
+      setDrained({ node: n, result })
+    },
+    onError: (e) => toastError(t, e),
   })
 
   const columns = React.useMemo(
@@ -211,6 +251,7 @@ function NodesPage() {
                     <NodeStatusBadge status={n.status} />
                     <RoleBadges n={n} />
                     <IsolationBadge n={n} />
+                    <ArchBadge n={n} />
                   </div>
                   <NodeAddresses n={n} />
                   <div>
@@ -252,7 +293,12 @@ function NodesPage() {
       col.display({
         id: 'isolation',
         header: t.nodes.columns.isolation,
-        cell: (c) => <IsolationBadge n={c.row.original} />,
+        cell: (c) => (
+          <div className="flex flex-col items-start gap-1.5">
+            <IsolationBadge n={c.row.original} />
+            <ArchBadge n={c.row.original} />
+          </div>
+        ),
       }),
       col.display({
         id: 'address',
@@ -280,6 +326,7 @@ function NodesPage() {
                 <PenLine />
               </Button>
             </Tooltip>
+            <NodeActionsMenu node={c.row.original} onDrain={() => setDraining(c.row.original)} />
             <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.common.remove} ${c.row.original.name}`} onClick={() => setRemoving(c.row.original)}>
               <Trash2 />
             </Button>
@@ -328,6 +375,7 @@ function NodesPage() {
           <NodeResourcePanel />
           {items.length > 0 && <NodeWarnings nodes={items} />}
           {items.length === 1 && <Callout title={t.nodes.singleTitle}>{t.nodes.singleBody}</Callout>}
+          <PanelEndpointsCard nodes={items} />
           <Card className="min-w-0" data-testid="nodes-list">
             {nodes.isPending ? (
               <TableSkeleton rows={3} cols={5} />
@@ -358,7 +406,7 @@ function NodesPage() {
                   isolation: { className: 'node-detail-cell w-28' },
                   address: { className: 'node-detail-cell w-56' },
                   resources: { className: 'node-detail-cell w-36' },
-                  actions: { className: 'w-20 whitespace-nowrap' },
+                  actions: { className: 'w-28 whitespace-nowrap' },
                 }}
               />
             )}
@@ -368,6 +416,16 @@ function NodesPage() {
       <AddNodeDialog open={adding} onOpenChange={setAdding} />
       <PublicAddressDialog node={editing} onClose={() => setEditing(null)} />
       <NodeMemoryDialog node={memoryOf} onClose={() => setMemoryOf(null)} />
+      <ConfirmDialog
+        open={!!draining}
+        onOpenChange={(o) => !o && setDraining(null)}
+        title={draining ? t.nodes.drain.title(draining.name) : ''}
+        body={t.nodes.drain.body}
+        confirmLabel={t.nodes.drain.confirm}
+        loading={drain.isPending}
+        onConfirm={() => draining && drain.mutate(draining)}
+      />
+      <DrainResultDialog drained={drained} onClose={() => setDrained(null)} />
       <ConfirmDialog
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
@@ -379,6 +437,221 @@ function NodesPage() {
         onConfirm={() => removing && del.mutate(removing)}
       />
     </>
+  )
+}
+
+function NodeActionsMenu({ node: n, onDrain }: { node: BerthNode; onDrain: () => void }) {
+  const t = useT()
+  const qc = useQueryClient()
+  const patch = useMutation({
+    mutationFn: (body: NodePatch) => api.patchNode(n.id, body),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.nodes }),
+    onError: (e) => toastError(t, e),
+  })
+  return (
+    <Menu>
+      <MenuTrigger asChild>
+        <Button size="icon-sm" variant="ghost" aria-label={t.nodes.actions.label(n.name)}>
+          <MoreHorizontal />
+        </Button>
+      </MenuTrigger>
+      <MenuContent align="end" className="w-64">
+        <MenuItem disabled={patch.isPending} onSelect={() => patch.mutate({ worker: !n.worker })}>
+          <Server />
+          {t.nodes.actions.worker}
+          {n.worker && <Check className="ml-auto" />}
+        </MenuItem>
+        <MenuItem disabled={patch.isPending} onSelect={() => patch.mutate({ builder: !n.builder })}>
+          <Hammer />
+          {t.nodes.actions.builder}
+          {n.builder && <Check className="ml-auto" />}
+        </MenuItem>
+        <MenuItem disabled={patch.isPending} onSelect={() => patch.mutate({ cordoned: !n.cordoned })}>
+          <Ban />
+          {n.cordoned ? t.nodes.actions.uncordon : t.nodes.actions.cordon}
+        </MenuItem>
+        <MenuSeparator />
+        <MenuItem onSelect={onDrain}>
+          <Shuffle />
+          {t.nodes.actions.drain}
+        </MenuItem>
+      </MenuContent>
+    </Menu>
+  )
+}
+
+function DrainList({ title, empty, items }: { title: string; empty: string; items: DrainItem[] }) {
+  const t = useT()
+  return (
+    <section>
+      <h3 className="text-sm font-medium text-title">
+        {title} <span className="tabular-nums text-description">{items.length}</span>
+      </h3>
+      {items.length === 0 ? (
+        <p className="mt-1 font-desc text-sm text-description">{empty}</p>
+      ) : (
+        <ul className="mt-2 flex flex-col divide-y divide-border-light rounded-md border border-border-light">
+          {items.map((d) => (
+            <li key={`${d.service_id}/${d.environment_id}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm">
+              <span className="min-w-0 break-all font-mono text-title">{d.service_name}</span>
+              {d.reason && <span className="font-desc text-xs text-description">{t.nodes.drain.reasons[d.reason]}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function DrainResultDialog({ drained, onClose }: { drained: { node: BerthNode; result: DrainResult } | null; onClose: () => void }) {
+  const t = useT()
+  return (
+    <Dialog open={!!drained} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent
+        title={drained ? t.nodes.drain.resultTitle(drained.node.name) : ''}
+        description={t.nodes.drain.resultBody}
+        className="sm:max-w-lg"
+        footer={
+          <Button variant="primary" onClick={onClose}>
+            {t.common.done}
+          </Button>
+        }
+      >
+        {drained && (
+          <div className="flex flex-col gap-4">
+            <DrainList title={t.nodes.drain.moved} empty={t.nodes.drain.movedNone} items={drained.result.moved} />
+            <DrainList title={t.nodes.drain.blocked} empty={t.nodes.drain.blockedNone} items={drained.result.blocked} />
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/** The panel's gRPC addresses: agents try them, in order, before the --panel address they were installed with. */
+function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
+  const t = useT()
+  const qc = useQueryClient()
+  const panel = useQuery({ ...q.panelEndpoints(), retry: false })
+  // null: the draft is the saved list; set once the admin edits a row.
+  const [rows, setRows] = React.useState<string[] | null>(null)
+  const [rejected, setRejected] = React.useState(false)
+  const saved = panel.data?.endpoints ?? []
+  const draft = rows ?? saved
+  const cleaned = draft.map((r) => r.trim()).filter(Boolean)
+  const invalid = draft.some((r) => r.trim() && !isValidPanelEndpoint(r.trim()))
+  const dirty = !sameEndpoints(cleaned, saved)
+  const names = new Map(nodes.map((n) => [n.id, n.name]))
+  const save = useMutation({
+    mutationFn: () => api.putPanelEndpoints(cleaned),
+    onSuccess: (r) => {
+      qc.setQueryData(qk.panelEndpoints, r)
+      setRows(null)
+      setRejected(false)
+      toast(t.nodes.panel.saved)
+    },
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 422) setRejected(true)
+      else toastError(t, e)
+    },
+  })
+  const setRow = (i: number, value: string) => {
+    setRows(draft.map((r, j) => (j === i ? value : r)))
+    setRejected(false)
+  }
+  return (
+    <Card className="flex min-w-0 flex-col gap-4 p-4" data-testid="panel-endpoints">
+      <div>
+        <div className="flex items-center gap-2 text-base font-medium text-title">
+          <Globe className="size-4" />
+          {t.nodes.panel.title}
+        </div>
+        <p className="mt-1 font-desc text-sm text-subtitle">{t.nodes.panel.body}</p>
+      </div>
+      {panel.isError ? (
+        <ErrorState error={panel.error} onRetry={() => panel.refetch()} />
+      ) : (
+        <>
+          <div className="flex flex-col gap-2">
+            {draft.map((r, i) => {
+              const bad = !!r.trim() && !isValidPanelEndpoint(r.trim())
+              return (
+                <div key={i} className="flex flex-col gap-1">
+                  <div className="flex items-center gap-1">
+                    <Input
+                      inputSize="sm"
+                      className="font-mono text-sm"
+                      value={r}
+                      placeholder={t.nodes.panel.placeholder}
+                      disabled={panel.isPending || save.isPending}
+                      aria-label={`${t.nodes.panel.endpoint} ${i + 1}`}
+                      aria-invalid={bad || undefined}
+                      autoComplete="off"
+                      spellCheck={false}
+                      onChange={(e) => setRow(i, e.target.value)}
+                    />
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      aria-label={t.nodes.panel.remove}
+                      disabled={save.isPending}
+                      onClick={() => setRows(draft.filter((_, j) => j !== i))}
+                    >
+                      <X />
+                    </Button>
+                  </div>
+                  {bad && (
+                    <p className="font-desc text-xs text-danger-fg" role="alert">
+                      {t.nodes.panel.invalid}
+                    </p>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {draft.length < MAX_PANEL_ENDPOINTS ? (
+              <Button size="sm" variant="ghost" className="-ml-2" disabled={save.isPending} onClick={() => setRows([...draft, ''])}>
+                <Plus />
+                {t.nodes.panel.add}
+              </Button>
+            ) : (
+              <span />
+            )}
+            <span className="font-desc text-xs text-description">{t.nodes.panel.max(MAX_PANEL_ENDPOINTS)}</span>
+          </div>
+          {rejected && (
+            <Callout tone="danger" title={t.nodes.panel.rejectedTitle}>
+              {t.nodes.panel.rejected}
+            </Callout>
+          )}
+          <div className="flex justify-end">
+            <Button variant="primary" loading={save.isPending} disabled={invalid || !dirty || panel.isPending} onClick={() => save.mutate()}>
+              {t.common.save}
+            </Button>
+          </div>
+          <div className="flex flex-col gap-2 border-t border-border-light pt-4">
+            <h3 className="text-sm font-medium text-title">{t.nodes.panel.statusTitle}</h3>
+            {panel.data && panel.data.nodes.length === 0 ? (
+              <p className="font-desc text-sm text-description">{t.nodes.panel.statusEmpty}</p>
+            ) : (
+              <ul className="flex flex-col divide-y divide-border-light rounded-md border border-border-light">
+                {(panel.data?.nodes ?? []).map((s) => {
+                  const state = agentEndpointState(saved, s)
+                  return (
+                    <li key={s.node_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm">
+                      <span className="min-w-0 break-all font-mono text-title">{names.get(s.node_id) ?? s.node_id}</span>
+                      <Badge tone={state === 'current' ? 'ok' : state === 'outdated' ? 'warn' : 'neutral'}>{t.nodes.panel.state[state]}</Badge>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+            <p className="font-desc text-xs text-description">{t.nodes.panel.statusHint}</p>
+          </div>
+        </>
+      )}
+    </Card>
   )
 }
 

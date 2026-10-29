@@ -24,6 +24,39 @@ func reservationScheduler(t *testing.T) (*scheduler.Scheduler, *memstore.Store) 
 	return s, st
 }
 
+func TestReservePlaceCordonedOnlyWhenPinned(t *testing.T) {
+	tests := []struct {
+		name string
+		only []string
+		want string
+		err  error
+	}{
+		{"pinned cordoned node takes the reservation", []string{"pinned"}, "pinned", nil},
+		{"cordoned node is never a free choice", nil, "", scheduler.ErrNoNode},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := memstore.New()
+			ctx := context.Background()
+			if err := st.System().UpsertNode(ctx, &core.Node{ID: "pinned", Worker: true, Cordoned: true, Status: core.NodeOnline, CPUMilli: 1000, MemoryMB: 8192}); err != nil {
+				t.Fatal(err)
+			}
+			s := scheduler.New(st.System(), nil)
+			s.SetReservationStore(st)
+			nodes, release, err := s.ReservePlace(ctx, 1, core.Resources{CPUMilli: 1000, CPURequestMilli: 100, MemoryMB: 128}, tt.only, nil, false)
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("err = %v, want %v", err, tt.err)
+			}
+			if err == nil {
+				if len(nodes) != 1 || nodes[0].ID != tt.want {
+					t.Fatalf("placed = %v, want %s", nodes, tt.want)
+				}
+				release("", nil)
+			}
+		})
+	}
+}
+
 func TestConcurrentReservationsCannotOverbook(t *testing.T) {
 	s, _ := reservationScheduler(t)
 	var wg sync.WaitGroup

@@ -861,6 +861,40 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
     `tls_letsencrypt_challenge_type: TLS-ALPN-01`, which works through the passthrough
     (HTTP-01 on :80 belongs to the panel's ACME route).
 
+### Node roles, drain and moving the panel
+
+Columns `nodes.builder`, `nodes.cordoned`, `nodes.arch` and `deployments.image_arch`
+(migration 0043). Roles are admin-owned (`PATCH /nodes/{node}`, `SetNodeScheduling`): `UpsertNode`
+and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
+
+- **Schedulable** = worker, not cordoned, online. A cordoned node is still a placement candidate
+  when listed in `only` (volume pin, external-access pin, an image that exists only there), so
+  stateful services keep running on it until their data moves.
+- **Build node**: online, not cordoned, worker or builder; builders first, then most free memory.
+  Without a registry the image stays on the build node, so only workers qualify
+  (`BuildOpts.NeedWorker`). The queue's "no worker" check and offline failover also need a worker.
+- **Architecture**: Hello reports `GOARCH`. With a registry and one worker architecture that
+  differs from the builder's (an arm64 Mac mini building for amd64 servers) the panel sends
+  `Build.platform` and BuildKit cross-builds (binfmt/QEMU on the build host). The agent echoes
+  `BuildResult.platform`; a mismatch fails the build ("update its agent") instead of shipping a
+  wrong-arch image. On mixed clusters the build is native and placement is restricted to workers
+  of `deployments.image_arch` (`ArchNodes`; nil = no restriction). Rollbacks and failover moves
+  carry the arch. GitHub Actions builds use `linux/arm64` when every worker is arm64, else amd64.
+- **Drain** (`POST /nodes/{node}/drain`): cordon, then `queueMoves` for every stateless service
+  with an instance there; services with volumes or a reserved external port stay and are
+  reported. Nothing is stopped by the drain itself: the move deployment replaces the old
+  instances like any rollout.
+- **Panel endpoints** (system setting `agent_endpoints`): addresses agents dial before `--panel`.
+  The panel pushes `SetPanelEndpoints` on change and on Hello when the agent's list differs
+  (pushes to one agent are serialized and re-read the setting, so the last one wins); the agent
+  persists `panel-endpoints.json` (0600), applies it on the next dial, rotates through the list
+  on short sessions and keeps `--panel` last, so a bad list never strands a node. Endpoint hosts
+  are added to the listener certificate's SANs. The CA must be the same on both panels (it is
+  in the `.bdr` backup), which is what makes a new address trustworthy to existing agents.
+  Planned move: restore the backup on the new machine (stopped), add its address, wait until
+  every node reports it, stop the old panel, start the new one; agents fail over within one
+  reconnect. RECOVERY.md has the runbook.
+
 ## 11. East-west traffic and isolation
 
 Environment networks are per-node bridges, so a service's slug resolves only to containers on

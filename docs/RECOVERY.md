@@ -96,6 +96,19 @@ berth-panel backup --data-dir /var/lib/berth/panel --upload
 
 允许归档的内容是 `berth.db`、`master.key`、`ca/ca.crt`、`ca/ca.key`，以及存在时的 `gate/signing.key`、`gate/previous.pub`、`acme/**`、`registry/credentials.json`、`route-seq`、`deploy-journal.json`。日志、二进制、加入令牌文件、更新回滚标记等不打包。归档最多 4096 个文件、总计 32 GiB；格式为分帧 XChaCha20-Poly1305，强制认证结束帧，拒绝截断、篡改、重复路径、符号链接及清单外文件。Linux 与 macOS 支持恢复目录原子发布，其他系统会明确报错。
 
+## 4a. 计划内迁移 panel 到新机器
+
+与故障恢复不同，旧 panel 仍在运行，可以先让节点知道新地址再切换：
+
+1. 在新机器安装同版本 Berth，用最新 `.bdr` 执行 `restore`，**先不要启动** panel。CA 来自备份，节点继续信任它。
+2. 在旧 panel 的节点页（或 `PUT /api/v1/nodes/panel-endpoints`）添加新 panel 的 gRPC 地址，例如 `new.example.com:7001`。panel 把地址写入监听证书 SAN 并推送给所有节点；节点保存到 `panel-endpoints.json`，原来的 `--panel` 永远排在最后作为兜底。
+3. 等节点页显示每个节点都已拿到新列表。显示“不支持”的节点 agent 太旧，先升级；否则它只会连原地址。
+4. 停止旧 panel 前再做一次备份并恢复到新机器，避免丢失期间的变更。然后停止并隔离旧 panel，启动新 panel。节点在一次重连内切到新地址。
+5. 同步 DNS（面板域名、ingress）、Headscale 和镜像仓库地址；它们不随此流程自动迁移。
+6. 新 panel 稳定后，可把列表改成只含新地址，并在节点的 `/etc/berth/agent.env` 中更新 `--panel`。
+
+迁移节点（而非 panel）时：先在节点页把旧节点设为 cordoned 并执行 drain，无状态服务会移到其他节点；带卷或外部端口的服务会列为“未迁移”，需要先迁移数据再删除节点。
+
 ## 5. Cron、Queues 与 KV 的持久性边界
 
 - **Cron 命令**：SQLite 在派发前保存执行目标；agent 将执行凭据写入本地 journal，并保留容器和结果直到 panel 确认。断线或重启后进入 `recovering`，接回原任务；明确找不到或旧 agent 不支持查询时进入 `result_unknown`，不会盲目重跑。恢复后不重放原始 Docker 日志，以免丢失旧脱敏上下文后泄露变量。agent 离线时无法执行超时终止，重启后按原始截止时间立即处理过期任务。永久的 run tombstone 防止旧 ID 再执行，目前需要随任务量监控 journal 的磁盘与启动开销。

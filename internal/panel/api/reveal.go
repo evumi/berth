@@ -16,7 +16,6 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
-	"github.com/evumi/berth/internal/panel/audit"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -166,6 +165,9 @@ func (s *server) externalHost(n *core.Node) (host, source string) {
 
 type patchNodeReq struct {
 	PublicAddress *string `json:"public_address"`
+	Worker        *bool   `json:"worker"`
+	Builder       *bool   `json:"builder"`
+	Cordoned      *bool   `json:"cordoned"`
 }
 
 // validPublicAddress accepts "" (clear), an IP address without a zone, or a DNS name.
@@ -184,6 +186,11 @@ func validPublicAddress(a string) (string, bool) {
 	return a, validHostname(a)
 }
 
+// auditNode records a node action in the platform org's log.
+func (s *server) auditNode(r *http.Request, action, nodeID string, meta map[string]any) {
+	s.auditTarget(r, action, "node:"+nodeID, meta)
+}
+
 func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := chi.URLParam(r, "node")
@@ -196,24 +203,44 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if req.PublicAddress == nil {
-		s.writeError(w, r, invalid("public_address", "public_address is required"))
+	if req.PublicAddress == nil && req.Worker == nil && req.Builder == nil && req.Cordoned == nil {
+		s.writeError(w, r, invalid("public_address", "public_address, worker, builder or cordoned is required"))
 		return
 	}
-	addr, ok := validPublicAddress(*req.PublicAddress)
-	if !ok {
-		s.writeError(w, r, invalid("public_address", "public_address must be an IP address or a DNS name"))
-		return
-	}
-	if err := s.d.Store.System().SetNodePublicAddress(ctx, id, addr); err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	// Platform actions are recorded in the platform org's log (its owners are the admins).
-	if orgID, err := s.d.Store.System().FirstOrgID(ctx); err == nil && orgID != "" {
-		if err := audit.Record(ctx, s.d.Store.Org(orgID), s.user(r).ID, "node.public_address", "node:"+id, map[string]any{"public_address": addr}); err != nil {
-			s.log.ErrorContext(ctx, "audit", "action", "node.public_address", "err", err)
+	if req.PublicAddress != nil {
+		addr, ok := validPublicAddress(*req.PublicAddress)
+		if !ok {
+			s.writeError(w, r, invalid("public_address", "public_address must be an IP address or a DNS name"))
+			return
 		}
+		if err := s.d.Store.System().SetNodePublicAddress(ctx, id, addr); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.auditNode(r, "node.public_address", id, map[string]any{"public_address": addr})
+	}
+	if req.Worker != nil || req.Builder != nil || req.Cordoned != nil {
+		cur, err := s.d.Store.System().Node(ctx, id)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		sc := store.NodeScheduling{Worker: cur.Worker, Builder: cur.Builder, Cordoned: cur.Cordoned}
+		if req.Worker != nil {
+			sc.Worker = *req.Worker
+		}
+		if req.Builder != nil {
+			sc.Builder = *req.Builder
+		}
+		if req.Cordoned != nil {
+			sc.Cordoned = *req.Cordoned
+		}
+		if err := s.d.Store.System().SetNodeScheduling(ctx, id, sc); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.auditNode(r, "node.scheduling", id, map[string]any{"worker": sc.Worker, "builder": sc.Builder, "cordoned": sc.Cordoned})
+		s.kick() // deployments waiting for a worker or builder may run now
 	}
 	n, err := s.d.Store.System().Node(ctx, id)
 	if err != nil {

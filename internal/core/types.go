@@ -456,7 +456,10 @@ type Deployment struct {
 	CommitSHA     string       `json:"commit_sha,omitempty"`
 	CommitMessage string       `json:"commit_message,omitempty"`
 	Image         string       `json:"image,omitempty"`
-	RollbackOf    string       `json:"rollback_of,omitempty"` // deployment id whose image is reused
+	// ImageArch is the architecture a Berth build produced Image for (amd64, arm64). "":
+	// unknown or a registry image (assumed multi-arch), placed on any worker.
+	ImageArch  string `json:"image_arch,omitempty"`
+	RollbackOf string `json:"rollback_of,omitempty"` // deployment id whose image is reused
 	// BuildExecutor is the Service.Build executor the deployment was queued with ("" = berth,
 	// or no build). Fixed at creation, so a settings change never moves a build in flight.
 	BuildExecutor string    `json:"build_executor,omitempty"`
@@ -607,8 +610,18 @@ type Node struct {
 	// no hostname through the edge; protected ones answer 503 there. EdgePort is the edge's
 	// loopback listen port (also when it is not running: the port is the agent's), which no
 	// database external port may use on this node.
-	EdgeProxy  bool      `json:"edge_proxy"`
-	EdgePort   int       `json:"edge_port,omitempty"`
+	EdgeProxy bool `json:"edge_proxy"`
+	EdgePort  int  `json:"edge_port,omitempty"`
+	// Arch is the agent's GOARCH from its Hello (amd64, arm64). "": older agent, unknown.
+	Arch string `json:"arch"`
+	// Builder: the node runs builds and is preferred for them (a Mac mini or NAS at home).
+	// With Worker false it runs no workloads; its images then need the registry to run
+	// anywhere. Admin-owned like PublicAddress: agents never write it.
+	Builder bool `json:"builder"`
+	// Cordoned: the node takes no new work (builds, new placements). Work pinned to it (its
+	// volumes, a database external port, an image only it holds) still lands, so a cordoned
+	// node's stateful services keep deploying in place. Admin-owned.
+	Cordoned   bool      `json:"cordoned"`
 	CertSerial string    `json:"-"`
 	LastSeen   time.Time `json:"last_seen"`
 	// CapacityReportedAt records the last Hello with hardware capacity; heartbeats only

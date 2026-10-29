@@ -55,6 +55,8 @@ type dispatcher struct {
 
 	config ConfigServer // node-local project config; nil: SetConfig is refused
 
+	endpoints *panelEndpoints // SetPanelEndpoints; nil: refused
+
 	updater *selfUpdater // UpdateAgent (self-update); nil: refused
 
 	browse  DatabaseBrowser
@@ -463,6 +465,15 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return &agentpb.CommandResult{Error: "project config is not served on this node"}
 		}
 		if err := d.config.Apply(ctx, c.Config); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_PanelEndpoints:
+		if d.endpoints == nil {
+			return &agentpb.CommandResult{Error: "panel endpoints are not available on this node"}
+		}
+		if err := d.endpoints.set(c.PanelEndpoints.GetAddrs()); err != nil {
 			return fail(err, nil)
 		}
 		return ok()

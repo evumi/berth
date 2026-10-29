@@ -47,7 +47,8 @@ type agent struct {
 	envProxies EnvProxies
 	edge       *edgeRunner // ingress nodes; nil otherwise
 	// pubIP detects and caches the node's public IP (publicip.go); nil: interface only.
-	pubIP *publicIPWatcher
+	pubIP     *publicIPWatcher
+	endpoints *panelEndpoints
 
 	sessMu sync.Mutex
 	sess   *session
@@ -174,13 +175,18 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	}
 	edgeRun := startEdge(ctx, cfg, ident.Ingress, routes)
 
+	endpoints, err := openPanelEndpoints(cfg.DataDir, cfg.PanelAddr)
+	if err != nil {
+		return err
+	}
 	a := &agent{
-		cfg:  cfg,
-		log:  cfg.Logger.With("node_id", ident.NodeID),
-		rt:   rt,
-		id:   holder,
-		node: &nodeMetrics{procRoot: "/proc", diskPath: cfg.DataDir},
-		mesh: mn,
+		cfg:       cfg,
+		log:       cfg.Logger.With("node_id", ident.NodeID),
+		rt:        rt,
+		id:        holder,
+		node:      &nodeMetrics{procRoot: "/proc", diskPath: cfg.DataDir},
+		mesh:      mn,
+		endpoints: endpoints,
 
 		envProxies: envProxies,
 		edge:       edgeRun,
@@ -245,6 +251,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		envProxies: envProxies,
 		extPorts:   &externalPortGuard{},
 		config:     cfgSrv,
+		endpoints:  endpoints,
 	}
 	if deps.Runtime == nil {
 		if cli, err := client.New(client.FromEnv); err == nil {
@@ -266,18 +273,19 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	execer, _ := rt.(Execer)
 	a.disp.exec = newExecManager(a.log, execer, execLimits{MaxSessions: cfg.MaxExecSessions}, a.send)
 
-	dial := []grpc.DialOption{
-		grpc.WithTransportCredentials(credentials.NewTLS(holder.clientTLS(hostOnly(cfg.PanelAddr)))),
-		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
-		// An editable app's build request carries its files (up to 8 MiB); gRPC's default is 4 MiB.
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16 << 20)),
+	conns := &panelConns{conns: map[string]*grpc.ClientConn{}, dial: func(addr string) []grpc.DialOption {
+		return append([]grpc.DialOption{
+			grpc.WithTransportCredentials(credentials.NewTLS(holder.clientTLS(hostOnly(addr)))),
+			grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
+			// An editable app's build request carries its files (up to 8 MiB); gRPC's default is 4 MiB.
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16 << 20)),
+		}, deps.DialOptions...)
+	}}
+	defer conns.closeAll()
+	addrs, ver := endpoints.dialList()
+	if _, err := conns.use(addrs[0]); err != nil {
+		return err
 	}
-	conn, err := grpc.NewClient(cfg.PanelAddr, append(dial, deps.DialOptions...)...)
-	if err != nil {
-		return fmt.Errorf("dial panel: %w", err)
-	}
-	defer conn.Close()
-	client := agentpb.NewAgentServiceClient(conn)
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -286,7 +294,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	wg.Add(4)
 	go func() { defer wg.Done(); a.meshLoop(ctx) }()
 	go func() { defer wg.Done(); a.eventsLoop(ctx) }()
-	go func() { defer wg.Done(); a.renewLoop(ctx, conn) }()
+	go func() { defer wg.Done(); a.renewLoop(ctx, conns.current) }()
 	go func() { defer wg.Done(); a.sweepLoop(ctx) }()
 	if proxyLoop != nil {
 		wg.Add(1)
@@ -301,19 +309,31 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		}
 	}
 
-	attempt := 0
+	attempt, idx := 0, 0
 	for {
+		// A changed list restarts at its first address, so a new endpoint is tried right away.
+		addrs, v := endpoints.dialList()
+		if v != ver {
+			ver, idx = v, 0
+		}
+		addr := addrs[idx]
+		a.log.Info("dialing panel", "panel", addr)
 		start := time.Now()
-		err := a.session(ctx, client)
+		conn, err := conns.use(addr)
+		if err == nil {
+			err = a.session(ctx, agentpb.NewAgentServiceClient(conn))
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		if time.Since(start) > time.Minute {
+		lasted := time.Since(start)
+		if lasted > time.Minute {
 			attempt = 0
 		}
 		delay := backoff(attempt, cfg.ReconnectMin, cfg.ReconnectMax)
 		attempt++
-		a.log.Warn("panel stream ended, reconnecting", "err", err, "in", delay.Round(time.Millisecond))
+		idx = nextPanelAddr(len(addrs), idx, lasted)
+		a.log.Warn("panel stream ended, reconnecting", "panel", addr, "err", err, "in", delay.Round(time.Millisecond))
 		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -445,32 +465,35 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		}
 	}
 	_, tunErr := os.Stat("/dev/net/tun")
+	panelAddrs := a.endpoints.pushedList()
 	backend, _, relayed := a.mesh.snapshot()
 	iso, isoErr := a.isolation()
 	ext, extErr, extN := a.externalAllowlist()
 	return &agentpb.Hello{
-		Isolation:              iso,
-		IsolationError:         isoErr,
-		ExternalAllowlist:      ext,
-		ExternalAllowlistError: extErr,
-		ExternalPorts:          int32(extN),
-		NodeId:                 ident.NodeID,
-		Version:                a.cfg.Version,
-		DockerVersion:          caps.DockerVersion,
-		Runsc:                  caps.Runsc,
-		Tun:                    tunErr == nil,
-		BackendIp:              backend,
-		MeshRelayed:            relayed,
-		PublicIp:               a.publicIP(),
-		Ingress:                ident.Ingress,
-		CpuMilli:               int32(caps.NCPU * 1000),
-		MemoryMb:               int32(caps.MemTotalBytes >> 20),
-		Containers:             containers,
-		Jobs:                   jobs,
-		Edge:                   a.edge.status(),
-		Config:                 a.configStatus(),
-		Arch:                   runtime.GOARCH,
-		SelfUpdate:             a.disp.updater != nil,
+		Isolation:               iso,
+		IsolationError:          isoErr,
+		ExternalAllowlist:       ext,
+		ExternalAllowlistError:  extErr,
+		ExternalPorts:           int32(extN),
+		NodeId:                  ident.NodeID,
+		Version:                 a.cfg.Version,
+		DockerVersion:           caps.DockerVersion,
+		Runsc:                   caps.Runsc,
+		Tun:                     tunErr == nil,
+		BackendIp:               backend,
+		MeshRelayed:             relayed,
+		PublicIp:                a.publicIP(),
+		Ingress:                 ident.Ingress,
+		CpuMilli:                int32(caps.NCPU * 1000),
+		MemoryMb:                int32(caps.MemTotalBytes >> 20),
+		Containers:              containers,
+		Jobs:                    jobs,
+		Edge:                    a.edge.status(),
+		Config:                  a.configStatus(),
+		Arch:                    runtime.GOARCH,
+		SelfUpdate:              a.disp.updater != nil,
+		PanelEndpoints:          panelAddrs,
+		PanelEndpointsSupported: true,
 	}, nil
 }
 
@@ -610,9 +633,9 @@ func (a *agent) eventsLoop(ctx context.Context) {
 	}
 }
 
-func (a *agent) renewLoop(ctx context.Context, conn grpc.ClientConnInterface) {
+func (a *agent) renewLoop(ctx context.Context, conn func() grpc.ClientConnInterface) {
 	check := func() {
-		renewed, err := renew(ctx, conn, a.id, a.cfg.DataDir, time.Now())
+		renewed, err := renew(ctx, conn(), a.id, a.cfg.DataDir, time.Now())
 		if err != nil {
 			a.log.Warn("certificate renewal failed", "err", err)
 		} else if renewed {

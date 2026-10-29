@@ -19,6 +19,7 @@ import (
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -47,6 +48,7 @@ type run struct {
 	pullAuth            *agentpb.RegistryAuth
 	image               string
 	only                []string // nodes the image exists on (locally built images)
+	imageArch           string   // architecture the image was built for ("" when unknown)
 	vars                map[string]string
 	duckEnv             map[string]string     // platform DuckDB variables, over vars
 	ext                 *store.ExternalAccess // enabled database external access (external.go)
@@ -349,9 +351,12 @@ func (r *run) resolveImage(ctx context.Context) error {
 		if src.Image == "" {
 			return fmt.Errorf("deployment %s has no image to roll back to", src.ID)
 		}
-		r.image = src.Image
+		r.image, r.imageArch = src.Image, src.ImageArch
 		d.CommitSHA = src.CommitSHA
 		if err := r.os.SetDeploymentImage(ctx, d.ID, src.Image, src.CommitSHA, src.CommitMessage); err != nil {
+			return fmt.Errorf("could not record the image: %w", err)
+		}
+		if err := r.os.SetDeploymentArch(ctx, d.ID, src.ImageArch); err != nil {
 			return fmt.Errorf("could not record the image: %w", err)
 		}
 		if r.local(src.Image) {
@@ -380,7 +385,7 @@ func (r *run) resolveImage(ctx context.Context) error {
 				return err
 			}
 		}
-		r.image = d.Image
+		r.image, r.imageArch = d.Image, d.ImageArch
 		// a failover move reuses the live image: it keeps that version's jobs
 		if live, err := r.os.LiveDeployment(ctx, r.svc.ID, r.env.ID); err == nil && live.Image == d.Image {
 			return r.inheritJobConfig(ctx, live.ID)
@@ -422,7 +427,7 @@ func commitSuffix(sha string) string {
 }
 
 func (r *run) build(ctx context.Context) error {
-	node, err := r.o.placer.BuildNode(ctx)
+	node, err := r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil})
 	// Without a registry the image must be built on the node holding this Worker's data.
 	// A removed volume node is an error: silently creating an empty database loses data.
 	if r.svc.Source.Type == core.SourceWorker && len(r.svc.Volumes) > 0 && r.o.reg == nil {
@@ -524,6 +529,11 @@ func (r *run) build(ctx context.Context) error {
 		DockerfilePath: r.svc.Source.DockerfilePath, Image: tag, BuildSecrets: buildSecrets,
 		Redact: r.red.Values(), Push: push,
 	}
+	// A pushed image runs on any worker: when they all share one architecture and the builder
+	// has another (an arm64 Mac mini building for amd64 servers), cross-build for theirs.
+	if push != nil {
+		buildReq.Platform = r.targetPlatform(ctx, node)
+	}
 	if worker != nil {
 		buildReq.Ref = ""
 		buildReq.WorkerFiles = map[string]string{}
@@ -581,6 +591,17 @@ func (r *run) build(ctx context.Context) error {
 			return fmt.Errorf("could not pin Worker dependencies: %w", err)
 		}
 	}
+	if buildReq.Platform != "" && br.GetPlatform() != buildReq.Platform {
+		return fmt.Errorf("node %s built for its own architecture instead of %s; update its agent", nodeName(node), buildReq.Platform)
+	}
+	arch := node.Arch
+	if p := buildReq.Platform; p != "" {
+		arch = strings.TrimPrefix(p, "linux/")
+	}
+	if err := r.os.SetDeploymentArch(ctx, r.dep.ID, arch); err != nil {
+		return fmt.Errorf("could not record the image: %w", err)
+	}
+	r.imageArch = arch
 	image := br.GetImage()
 	if image == "" {
 		image = tag
@@ -606,6 +627,19 @@ func (r *run) build(ctx context.Context) error {
 	}
 	r.event(ctx, "", fmt.Sprintf("Build finished with %s%s.", builder, commitSuffix(sha)))
 	return nil
+}
+
+// targetPlatform is the platform to cross-build for on node, or "" to build natively.
+func (r *run) targetPlatform(ctx context.Context, node core.Node) string {
+	a, ok := r.o.placer.(ArchPlacer)
+	if !ok || node.Arch == "" {
+		return ""
+	}
+	archs, err := a.WorkerArchs(ctx)
+	if err != nil || len(archs) != 1 || archs[0] == node.Arch {
+		return "" // mixed workers: build natively and place on the matching ones
+	}
+	return "linux/" + archs[0]
 }
 
 func (r *run) forwardBuildLogs(logs <-chan *agentpb.LogChunk, stop <-chan struct{}, done chan<- struct{}) {
@@ -663,6 +697,18 @@ func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool)
 			return nil, fmt.Errorf("the service's volumes are on node %s, but the image exists only on node(s) %s; volumes are node-local, so the service can only run on %s", pin, strings.Join(only, ", "), pin)
 		}
 		only = []string{pin}
+	}
+	if len(only) == 0 && r.imageArch != "" {
+		if a, ok := r.o.placer.(ArchPlacer); ok {
+			ids, err := a.ArchNodes(ctx, r.imageArch)
+			if err != nil {
+				return nil, err
+			}
+			if ids != nil && len(ids) == 0 {
+				return nil, fmt.Errorf("no online worker runs %s images", r.imageArch)
+			}
+			only = ids
+		}
 	}
 	// First copies sharing a volume must fit together; selecting by memory alone can pin
 	// them to a CPU-full node while another node can accommodate the complete group.

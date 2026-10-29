@@ -72,7 +72,7 @@ func (s *Scheduler) online(n core.Node) bool {
 // Schedulable is the worker eligibility policy shared with capacity reporting. Hardware
 // observations do not affect eligibility: a newly connected worker can report them later.
 func (s *Scheduler) Schedulable(n core.Node) bool {
-	return n.Worker && s.online(n)
+	return n.Worker && !n.Cordoned && s.online(n)
 }
 
 func (s *Scheduler) free(n core.Node) int {
@@ -90,15 +90,82 @@ func (s *Scheduler) free(n core.Node) int {
 	return f
 }
 
-// Workers returns online worker nodes, most free memory first.
-func (s *Scheduler) Workers(ctx context.Context) ([]Candidate, error) {
+// WorkerArchs returns the distinct known architectures of schedulable workers, sorted.
+func (s *Scheduler) WorkerArchs(ctx context.Context) ([]string, error) {
 	nodes, err := s.nodes.ListNodes(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
+	seen := map[string]bool{}
+	var out []string
+	for _, n := range nodes {
+		if n.Arch == "" || !s.Schedulable(n) || seen[n.Arch] {
+			continue
+		}
+		seen[n.Arch] = true
+		out = append(out, n.Arch)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// ArchNodes returns the ids of schedulable workers that can run an image built for arch, or nil
+// when every one runs it and no restriction is needed. Cordoned workers are left out: placement
+// lets a node listed in only take work even when cordoned, and an arch list must not do that.
+func (s *Scheduler) ArchNodes(ctx context.Context, arch string) ([]string, error) {
+	if arch == "" {
+		return nil, nil
+	}
+	nodes, err := s.nodes.ListNodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	out := []string{}
+	uniform := true
+	for _, n := range nodes {
+		if !s.Schedulable(n) {
+			continue
+		}
+		switch {
+		case n.Arch == arch:
+			out = append(out, n.ID)
+		case n.Arch == "":
+			// Unknown architecture: an older agent. It may or may not run the image.
+			uniform = false
+			out = append(out, n.ID)
+		default:
+			uniform = false
+		}
+	}
+	if uniform && len(out) > 0 {
+		return nil, nil
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// Workers returns schedulable worker nodes, most free memory first.
+func (s *Scheduler) Workers(ctx context.Context) ([]Candidate, error) {
+	return s.candidates(ctx, nil)
+}
+
+// candidates returns the nodes placement may use. Cordoned workers are only candidates when
+// pinned by id in only: they take no new work, but work explicitly pinned to them still lands.
+func (s *Scheduler) candidates(ctx context.Context, only []string) ([]Candidate, error) {
+	nodes, err := s.nodes.ListNodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	allowed := map[string]bool{}
+	for _, id := range only {
+		allowed[id] = true
+	}
 	var out []Candidate
 	for _, n := range nodes {
-		if s.Schedulable(n) {
+		if len(only) > 0 && !allowed[n.ID] {
+			continue
+		}
+		if s.Schedulable(n) || allowed[n.ID] && n.Worker && s.online(n) {
 			out = append(out, Candidate{Node: n, FreeMB: s.free(n)})
 		}
 	}
@@ -125,37 +192,50 @@ func (s *Scheduler) IngressNodes(ctx context.Context) ([]core.Node, error) {
 	return out, nil
 }
 
-// BuildNode picks the online worker with the most free memory.
-func (s *Scheduler) BuildNode(ctx context.Context) (core.Node, error) {
-	ws, err := s.Workers(ctx)
+// BuildOpts narrows the build node choice.
+type BuildOpts struct {
+	// NeedWorker: the image stays on the build node (no registry), so it must run workloads.
+	NeedWorker bool
+}
+
+// BuildNode picks a builder first, then the online node with the most free memory.
+func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, error) {
+	nodes, err := s.nodes.ListNodes(ctx)
 	if err != nil {
-		return core.Node{}, err
+		return core.Node{}, fmt.Errorf("list nodes: %w", err)
 	}
-	if len(ws) == 0 {
+	var cands []Candidate
+	for _, n := range nodes {
+		if !s.online(n) || n.Cordoned || !(n.Worker || n.Builder) {
+			continue
+		}
+		if opts.NeedWorker && !n.Worker {
+			continue
+		}
+		cands = append(cands, Candidate{Node: n, FreeMB: s.free(n)})
+	}
+	if len(cands) == 0 {
 		return core.Node{}, ErrNoNode
 	}
-	return ws[0].Node, nil
+	sort.Slice(cands, func(i, j int) bool {
+		a, b := cands[i], cands[j]
+		if a.Node.Builder != b.Node.Builder {
+			return a.Node.Builder
+		}
+		if a.FreeMB != b.FreeMB {
+			return a.FreeMB > b.FreeMB
+		}
+		return a.Node.ID < b.Node.ID
+	})
+	return cands[0].Node, nil
 }
 
 // Place picks a node for each of replicas instances needing memMB each. When only is non-empty,
 // placement is restricted to those node ids (images that exist on one node only).
 func (s *Scheduler) Place(ctx context.Context, replicas, memMB int, only []string) ([]core.Node, error) {
-	ws, err := s.Workers(ctx)
+	ws, err := s.candidates(ctx, only)
 	if err != nil {
 		return nil, err
-	}
-	if len(only) > 0 {
-		allowed := map[string]bool{}
-		for _, id := range only {
-			allowed[id] = true
-		}
-		kept := ws[:0]
-		for _, c := range ws {
-			if allowed[c.Node.ID] {
-				kept = append(kept, c)
-			}
-		}
-		ws = kept
 	}
 	ids, err := Spread(ws, replicas, memMB)
 	if err != nil {

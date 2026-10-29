@@ -65,6 +65,11 @@ type SystemStore interface {
 	// UpsertNode inserts it but never changes it on conflict, and UpdateNodeIfSerial never
 	// writes it, so an agent cannot overwrite the override.
 	SetNodePublicAddress(ctx context.Context, id, addr string) error
+	// SetNodeScheduling stores the admin's roles and cordon of a node. Like the public address,
+	// UpsertNode never changes builder/cordoned on conflict and UpdateNodeIfSerial never writes
+	// worker, builder or cordoned, so an agent reconnecting cannot undo the change. Missing
+	// node: core.ErrNotFound.
+	SetNodeScheduling(ctx context.Context, id string, s NodeScheduling) error
 	// SetNodeWarning adds (on) or removes one warning of the node and writes nothing else, so
 	// it never undoes a concurrent status, address or Hello write. Missing node: core.ErrNotFound.
 	SetNodeWarning(ctx context.Context, id, warning string, on bool) error
@@ -233,6 +238,13 @@ type MetricPoint struct {
 	NetTxBytes int64     `json:"net_tx_bytes"`
 }
 
+// NodeScheduling is what a platform admin decides about a node's work.
+type NodeScheduling struct {
+	Worker   bool
+	Builder  bool
+	Cordoned bool
+}
+
 // NodeMetricPoint is where a node's memory went during one minute (averages, MB). Detailed is
 // false when the agent sent no breakdown (an older agent): only the totals and PanelMB are known.
 type NodeMetricPoint struct {
@@ -352,6 +364,8 @@ type OrgStore interface {
 	// UpdateDeploymentStatus moves status only if the current status is `from` (CAS).
 	UpdateDeploymentStatus(ctx context.Context, id string, from, to core.DeployStatus, errMsg string, at time.Time) error
 	SetDeploymentImage(ctx context.Context, id, image, commitSHA, commitMsg string) error
+	// SetDeploymentArch records the architecture the deployment's image was built for.
+	SetDeploymentArch(ctx context.Context, id, arch string) error
 	LiveDeployment(ctx context.Context, serviceID, environmentID string) (*core.Deployment, error)
 	AddDeployEvent(ctx context.Context, e *core.DeployEvent) error
 	DeployEvents(ctx context.Context, deploymentID string) ([]core.DeployEvent, error)
