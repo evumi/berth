@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { SettingsSkeleton } from './settings-skeleton'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
@@ -11,13 +12,13 @@ import { Card, CardHeader, CardBody, CardFooter, Panel } from './ui/card'
 import { Button } from './ui/button'
 import { Field, Input, Checkbox, NativeSelect } from './ui/input'
 import { Switch } from './ui/menu'
-import { Callout, Skeleton, toast } from './ui/feedback'
+import { Callout, toast } from './ui/feedback'
 import { StatusPill } from './ui/badge'
 import { Dialog, DialogContent } from './ui/dialog'
 
 export function NodeCleanupSettings() {
   const state = useQuery(q.nodeCleanup())
-  if (state.isPending) return <Card className="p-5"><Skeleton className="h-4 w-48" /><Skeleton className="mt-4 h-40 w-full" /></Card>
+  if (state.isPending) return <SettingsSkeleton />
   if (state.isError) return <ErrorState error={state.error} onRetry={() => state.refetch()} />
   return <CleanupForm state={state.data} />
 }

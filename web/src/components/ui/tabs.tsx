@@ -1,4 +1,4 @@
-import type * as React from 'react'
+import * as React from 'react'
 import { cn } from '@/lib/utils'
 
 // Underline tabs: 44 px tall, quiet labels, a short 20 px bar under the current one.
@@ -17,4 +17,24 @@ export function tabCls(active: boolean, className?: string) {
 /** The number next to a tab label. */
 export function TabCount({ children }: { children: React.ReactNode }) {
   return <span className="text-xs font-medium tabular-nums text-description">{children}</span>
+}
+
+/** Keep the active route tab visible without scrolling the page. */
+export function useActiveTabScroll(current: string) {
+  const ref = React.useRef<HTMLElement>(null)
+  React.useEffect(() => {
+    const nav = ref.current
+    if (!nav) return
+    const revealCurrent = () => {
+      if (nav.clientWidth === 0 || nav.scrollWidth <= nav.clientWidth) return
+      const active = nav.querySelector<HTMLElement>('[aria-current="page"]')
+      if (!active) return
+      nav.scrollLeft += active.getBoundingClientRect().left - nav.getBoundingClientRect().left - (nav.clientWidth - active.offsetWidth) / 2
+    }
+    revealCurrent()
+    const observer = new ResizeObserver(revealCurrent)
+    observer.observe(nav)
+    return () => observer.disconnect()
+  }, [current])
+  return ref
 }

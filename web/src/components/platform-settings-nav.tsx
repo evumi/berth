@@ -1,10 +1,9 @@
-import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useT } from '@/i18n'
 import { cn } from '@/lib/utils'
-import { tabCls, tabListCls } from './ui/tabs'
+import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const PLATFORM_SECTIONS = ['domain', 'preview', 'providers', 'certificates', 'github', 'maintenance'] as const
+export const PLATFORM_SECTIONS = ['domain', 'preview', 'providers', 'certificates', 'github'] as const
 export type PlatformSection = (typeof PLATFORM_SECTIONS)[number]
 
 export function isPlatformSection(value: unknown): value is PlatformSection {
@@ -18,21 +17,7 @@ export function currentPlatformSection(search: { section?: unknown; github_app?:
 
 export function PlatformSectionNav({ org, current, className }: { org: string; current: PlatformSection; className?: string }) {
   const t = useT()
-  const ref = React.useRef<HTMLElement>(null)
-  React.useEffect(() => {
-    const nav = ref.current
-    if (!nav) return
-    const revealCurrent = () => {
-      if (nav.clientWidth === 0 || nav.scrollWidth <= nav.clientWidth) return
-      const active = nav.querySelector<HTMLElement>('[aria-current="page"]')
-      if (!active) return
-      nav.scrollLeft += active.getBoundingClientRect().left - nav.getBoundingClientRect().left - (nav.clientWidth - active.offsetWidth) / 2
-    }
-    revealCurrent()
-    const observer = new ResizeObserver(revealCurrent)
-    observer.observe(nav)
-    return () => observer.disconnect()
-  }, [current])
+  const ref = useActiveTabScroll(current)
   return (
     <nav ref={ref} aria-label={t.platformSections.title} className={cn(tabListCls, className)}>
       {PLATFORM_SECTIONS.map((section) => (

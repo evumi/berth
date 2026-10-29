@@ -28,7 +28,7 @@ import { toastError } from './shell'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardHeader } from './ui/card'
-import { Callout, Skeleton, toast } from './ui/feedback'
+import { Callout, toast } from './ui/feedback'
 import { Field, Input } from './ui/input'
 import { Switch } from './ui/menu'
 
@@ -341,7 +341,7 @@ export function GitHubGate({
 }) {
   const t = useT()
   const { app, configured, installs } = useGitHub(org)
-  if (app.isPending) return <Skeleton className="m-5 h-20" />
+  if (app.isPending) return <SettingsSkeleton variant="list" embedded />
   if (app.isError) return <ErrorState className="m-4" error={app.error} onRetry={() => app.refetch()} />
   if (!configured) {
     if (app.data.can_create) return <CreateGitHubAppForm org={org} compact />
@@ -353,7 +353,7 @@ export function GitHubGate({
       )
     return <AskAdminForGitHub org={org} />
   }
-  if (installs.isPending) return <Skeleton className="m-5 h-20" />
+  if (installs.isPending) return <SettingsSkeleton variant="list" embedded />
   if (installs.isError) return <ErrorState className="m-4" error={installs.error} onRetry={() => installs.refetch()} />
   if (installs.data.items.length === 0) return <ConnectGitHubEmpty org={org} canConnect={canConnect} returnTo={returnTo} />
   return <>{children}</>

@@ -1,9 +1,8 @@
 import * as React from 'react'
-import { NodeCleanupSettings } from '@/components/node-cleanup-settings'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { HTTPSSettings } from '@/components/https-settings'
 import { currentPlatformSection, isPlatformSection, PlatformSectionNav, type PlatformSection } from '@/components/platform-settings-nav'
-import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { createFileRoute, redirect, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Server, ShieldAlert } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
@@ -22,7 +21,7 @@ import { Switch } from '@/components/ui/menu'
 import { PlatformGitHubSection, type GitHubAppReturn } from '@/components/github'
 
 interface PlatformSearch {
-  section?: PlatformSection
+  section?: PlatformSection | 'maintenance'
   /** Set by the panel's redirect after the GitHub App was created (docs/API.md "GitHub"). */
   github_app?: 'created' | 'error'
   reason?: string
@@ -30,10 +29,15 @@ interface PlatformSearch {
 
 export const Route = createFileRoute('/o/$org/settings/platform')({
   validateSearch: (s: Record<string, unknown>): PlatformSearch => ({
-    ...(isPlatformSection(s.section) ? { section: s.section } : {}),
+    ...((isPlatformSection(s.section) || s.section === 'maintenance') ? { section: s.section } : {}),
     ...(s.github_app === 'created' || s.github_app === 'error' ? { github_app: s.github_app } : {}),
     ...(typeof s.reason === 'string' && s.reason ? { reason: s.reason.slice(0, 64) } : {}),
   }),
+  beforeLoad: ({ search, params }) => {
+    if (search.section === 'maintenance') {
+      throw redirect({ to: '/o/$org/settings/system', params, search: { section: 'maintenance' }, replace: true })
+    }
+  },
   component: PlatformSettingsPage,
 })
 
@@ -97,7 +101,6 @@ function PlatformSections() {
   return (
     <>
       <PlatformSectionNav org={org} current={section} />
-      {section === 'maintenance' && <NodeCleanupSettings />}
       {section === 'domain' && <PanelDomainSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
         <React.Suspense key={section} fallback={<SettingsSkeleton variant={section === 'providers' || section === 'certificates' ? 'list' : 'form'} />}>

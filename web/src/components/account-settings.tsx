@@ -14,9 +14,6 @@ import { Field, Input } from './ui/input'
 import { Callout, toast } from './ui/feedback'
 import { Switch } from './ui/menu'
 
-export function AccountLoading() {
-  return <SettingsSkeleton />
-}
 export function AccountLinkResult({ result }: { result: AccountLink }) {
   const a = useAccountText()
   const lang = useLang()
@@ -40,7 +37,7 @@ export function AccountSettingsSection() {
 }
 export function MailSettingsSection() {
   const state = useQuery({ queryKey: ['platform-mail'], queryFn: api.mailSettings })
-  if (state.isPending) return <AccountLoading />
+  if (state.isPending) return <SettingsSkeleton />
   if (state.isError) return <ErrorState error={state.error} onRetry={() => state.refetch()} />
   return <MailForm settings={state.data} />
 }

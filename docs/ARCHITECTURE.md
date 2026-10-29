@@ -2518,7 +2518,7 @@ The Evumi template requires `EVUMI_VERSION`: select a published version with bot
 
 `internal/panel/nodecleanup` owns platform-wide node maintenance. Settings live in
 `node_cleanup.settings` in the system settings table; schedules are disabled by default.
-The platform maintenance page supports daily or selected-weekday runs at a fixed time in the
+System settings → Node maintenance supports daily or selected-weekday runs at a fixed time in the
 panel's local timezone (default 03:00), plus an explicit run-now operation. A persisted
 `node_cleanup.last_slot` prevents a minute from being dispatched twice. Manual and scheduled
 runs share one running guard; agent cleanup also has its own guard and does not occupy an
@@ -2621,7 +2621,7 @@ Enabled Resend configuration also serves org email notifications; existing SMTP 
 a compatibility fallback for notifications. Disabling UI mail does not alter legacy flags.
 
 The sidebar separates infrastructure under Platform (domain, HTTPS/DNS, certificates and
-GitHub App) from System settings (registration, users and email). Both use persistent tabs
+GitHub App) from System settings (registration, users, email and node maintenance). Both use persistent tabs
 and settings-shaped loading skeletons. The SPA uses `/invite` and `/reset-password` fragment links and removes their fragments after
 reading. Tokens and generated links stay in local component state; no query cache or browser
 storage persists them. Email links use the trusted configured public panel URL. Failed email

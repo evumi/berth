@@ -4,7 +4,8 @@ import { api } from '@/lib/api'
 import type { AccountLink, Invitation, Role } from '@/lib/types'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
 import { useAccountText } from '@/i18n/accounts'
-import { AccountLinkResult, AccountLoading } from './account-settings'
+import { SettingsSkeleton } from './settings-skeleton'
+import { AccountLinkResult } from './account-settings'
 import { ErrorState } from './common'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
@@ -26,7 +27,7 @@ export function Invitations({ org }: { org: string }) {
     if (action.kind === 'revoke') await api.revokeInvitation(org, action.invite.id)
     else setResult(await api.renewInvitation(org, action.invite.id, action.kind === 'send'))
   }, onSuccess: () => { setAction(null); void qc.invalidateQueries({ queryKey: key }) } })
-  if (state.isPending) return <AccountLoading />
+  if (state.isPending) return <SettingsSkeleton variant="list" />
   if (state.isError) return <ErrorState error={state.error} onRetry={() => state.refetch()} />
   return <>
     <Card><CardHeader title={a.invitations} description={a.invitationHint} /><CardBody>

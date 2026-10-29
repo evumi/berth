@@ -7,6 +7,7 @@ import type { RegistryCredential, RegistryCredentialInput } from '@/lib/types'
 import { useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { ErrorState } from '@/components/common'
+import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { ConfirmDialog } from '@/components/confirm'
 import { Button } from '@/components/ui/button'
 import { Field, Input } from '@/components/ui/input'
@@ -24,6 +25,7 @@ function Credentials() {
   const [removing, setRemoving] = React.useState<RegistryCredential | null>(null)
   const remove = useMutation({ mutationFn: (id: string) => api.deleteRegistryCredential(org, id), onSuccess: () => { setRemoving(null); void qc.invalidateQueries({ queryKey: qk.registryCredentials(org) }); toast(b.deleted) }, onError: (e) => toastError(t, e) })
   if (!owner) return <Callout>{b.owner}</Callout>
+  if (list.isPending) return <SettingsSkeleton variant="list" />
   return <section className="flex flex-col gap-5 rounded-lg bg-surface-medium p-5 shadow-xs sm:p-6">
     <div className="flex items-center justify-between gap-3"><h2 className="text-2xl font-medium text-title">{b.registries}</h2><Button variant="primary" onClick={() => setEditing('new')}>{b.add}</Button></div>
     {list.isError && <ErrorState error={list.error} onRetry={() => void list.refetch()} />}
