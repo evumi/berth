@@ -13,13 +13,16 @@ type registrySecretOpener interface {
 }
 
 func (r *run) loadRemoteRegistry(ctx context.Context) error {
-	a := r.svc.Build.Actions
-	if a == nil || a.RegistryCredentialID == "" {
+	id := r.svc.Source.RegistryCredentialID
+	if id == "" && r.svc.Build.Actions != nil {
+		id = r.svc.Build.Actions.RegistryCredentialID
+	}
+	if id == "" {
 		return nil
 	}
 	// Never send a registry's password to an image hosted somewhere else, including when
 	// rolling back after the service's image repository configuration changed.
-	cred, err := r.os.RegistryCredential(ctx, a.RegistryCredentialID)
+	cred, err := r.os.RegistryCredential(ctx, id)
 	if err != nil {
 		return errors.New("the configured registry credential is unavailable")
 	}
@@ -39,7 +42,9 @@ func (r *run) loadRemoteRegistry(ctx context.Context) error {
 	if err != nil {
 		return errors.New("could not decrypt the registry credential")
 	}
-	r.pullAuth = &agentpb.RegistryAuth{Server: cred.Server, Username: cred.Username, Password: string(password)}
+	// Server requests installation of the panel CA on older agents. External registries
+	// use Docker's system roots; Docker resolves their host from the image reference.
+	r.pullAuth = &agentpb.RegistryAuth{Username: cred.Username, Password: string(password)}
 	r.red = r.red.Add(string(password))
 	return nil
 }

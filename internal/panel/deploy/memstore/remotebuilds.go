@@ -250,7 +250,7 @@ func (o *orgStore) DeleteRegistryCredential(ctx context.Context, id string) erro
 		return err
 	}
 	for _, sv := range o.s.services {
-		if sv.OrgID == o.org && sv.Build.Actions != nil && sv.Build.Actions.RegistryCredentialID == id {
+		if sv.OrgID == o.org && (sv.Source.RegistryCredentialID == id || sv.Build.Actions != nil && sv.Build.Actions.RegistryCredentialID == id) {
 			return fmt.Errorf("registry credential is used by a service: %w", core.ErrConflict)
 		}
 	}

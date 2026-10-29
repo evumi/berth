@@ -167,6 +167,7 @@ export interface Source {
   dockerfile_path?: string
   github_repo_id?: number
   image?: string
+  registry_credential_id?: string
   database_kind?: string
   database_version?: string
   compose_file?: string

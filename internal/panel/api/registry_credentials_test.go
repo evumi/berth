@@ -133,6 +133,12 @@ func TestRegistryCredentialAPI(t *testing.T) {
 	}
 	call(world.orgA, "DELETE", cred.ID, "", 409)
 	svc.Build = core.Build{}
+	svc.Source.RegistryCredentialID = cred.ID
+	if err := os.UpdateService(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	call(world.orgA, "DELETE", cred.ID, "", 409)
+	svc.Source.RegistryCredentialID = ""
 	if err := os.UpdateService(ctx, svc); err != nil {
 		t.Fatal(err)
 	}

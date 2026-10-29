@@ -201,7 +201,8 @@ type Source struct {
 	DockerfilePath string `json:"dockerfile_path,omitempty"` // empty: auto (Dockerfile if present, else Railpack)
 	GitHubRepoID   int64  `json:"github_repo_id,omitempty"`  // P1, set when connected through the GitHub App
 	// image
-	Image string `json:"image,omitempty"`
+	Image                string `json:"image,omitempty"`
+	RegistryCredentialID string `json:"registry_credential_id,omitempty"`
 	// database (P2)
 	DatabaseKind    string `json:"database_kind,omitempty"` // postgres | mysql | redis | mongodb | libsql
 	DatabaseVersion string `json:"database_version,omitempty"`

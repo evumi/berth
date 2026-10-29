@@ -3,7 +3,7 @@ import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Database, GitBranch, Info, Package, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
@@ -35,6 +35,7 @@ function toValues(s: Service) {
     subdir: s.source.subdir ?? '',
     dockerfilePath: s.source.dockerfile_path ?? '',
     image: s.source.image ?? '',
+    registryCredential: s.source.registry_credential_id ?? '',
     port: String(s.port),
     replicas: String(s.replicas),
     strategy: s.strategy,
@@ -71,6 +72,7 @@ function SettingsTab() {
   const { org, svc, envs } = useServiceEnv()
   const role = useOrgRole(org)
   const canWrite = can(role, 'member')
+  const credentials = useQuery({ queryKey: qk.registryCredentials(org), queryFn: () => api.registryCredentials(org), enabled: can(role, 'owner') && svc.source.type === 'image' })
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [confirm, setConfirm] = React.useState('')
@@ -89,7 +91,7 @@ function SettingsTab() {
             ? // PATCH merges fields into the stored source, so "" (not undefined) clears one.
               { ...svc.source, repo_url: v.repoUrl.trim(), branch: v.branch.trim(), subdir: v.subdir.trim(), dockerfile_path: v.dockerfilePath.trim() }
             : svc.source.type === 'image'
-              ? { ...svc.source, image: v.image.trim() }
+              ? { ...svc.source, image: v.image.trim(), registry_credential_id: v.registryCredential }
               : svc.source,
         port: Math.max(0, Number(v.port) || 0),
         public: v.public,
@@ -175,7 +177,16 @@ function SettingsTab() {
               {text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint)}
             </>
           ) : svc.source.type === 'image' ? (
-            <div className="sm:col-span-2">{text('image', t.wizard.image, undefined, (x) => (!RE.image.test(x.trim()) ? t.wizard.imageInvalid : undefined))}</div>
+            <>
+              <div className="sm:col-span-2">{text('image', t.wizard.image, undefined, (x) => (!RE.image.test(x.trim()) ? t.wizard.imageInvalid : undefined))}</div>
+              <form.Field name="registryCredential">{(f) => <Field label={t.remoteBuild.credential}>
+                <select aria-label={t.remoteBuild.credential} className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50" disabled={!can(role, 'owner') || credentials.isError} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)}>
+                  <option value="">{t.remoteBuild.none}</option>
+                  {f.state.value && !credentials.data?.items.some(c => c.id === f.state.value) && <option value={f.state.value}>{f.state.value}</option>}
+                  {credentials.data?.items.map(c => <option key={c.id} value={c.id}>{c.name} · {c.server}</option>)}
+                </select>
+              </Field>}</form.Field>
+            </>
           ) : null}
           <div className="sm:col-span-2">
             <form.Field name="command">

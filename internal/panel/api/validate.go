@@ -217,7 +217,7 @@ func normalizeService(s *core.Service) error {
 		if !validImage(src.Image) {
 			return invalid("source.image", "image must be a valid image reference, e.g. nginx:1.27 or ghcr.io/org/app@sha256:…")
 		}
-		s.Source = core.Source{Type: src.Type, Image: src.Image}
+		s.Source = core.Source{Type: src.Type, Image: src.Image, RegistryCredentialID: src.RegistryCredentialID}
 	case core.SourceDatabase:
 		// The database kind fixes image, port, volume and privacy (internal/panel/databases).
 		if err := databases.Normalize(s); err != nil {

@@ -198,7 +198,10 @@ Service list `environments[]` entries:
 Service body rules:
 
 - `source`: `{type: git, repo_url, branch?, subdir?, dockerfile_path?}` or
-  `{type: image, image}`; fields of the other type are dropped. `image` must not be in the
+  `{type: image, image, registry_credential_id?}`; fields of the other type are dropped.
+  Only owners can attach or change an image pull credential. It must belong to the same org
+  and match the image's explicit registry host. Pulls and rollbacks check the registry again;
+  referenced credentials cannot be deleted. `image` must not be in the
   panel registry (its host) or start with `berth/` (`docker.io/berth/`): those names are
   reserved for images Berth builds (422 `source.image`; also for compose/template imports).
 - Defaults for zero/absent fields: `replicas` 1, `strategy` `bluegreen` (`recreate` when

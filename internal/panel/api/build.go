@@ -118,6 +118,23 @@ func defaultImageRepo(repoURL, slug string) string {
 // the org, and only owners choose where builds run (a runner selection decides whose machine
 // runs repository code).
 func (s *server) checkBuildChange(ctx context.Context, os store.OrgStore, cur, next *core.Service, role core.Role) error {
+	credentialChanged := next.Source.RegistryCredentialID != ""
+	if cur != nil {
+		credentialChanged = cur.Source.RegistryCredentialID != next.Source.RegistryCredentialID
+	}
+	if credentialChanged && role != core.RoleOwner {
+		return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "only owners can change image pull credentials", Field: "source.registry_credential_id"}
+	}
+	if next.Source.RegistryCredentialID != "" {
+		cred, err := os.RegistryCredential(ctx, next.Source.RegistryCredentialID)
+		if err != nil {
+			return err
+		}
+		host, _, ok := strings.Cut(next.Source.Image, "/")
+		if !ok || !strings.EqualFold(host, cred.Server) {
+			return invalid("source.registry_credential_id", "the image registry does not match the pull credential")
+		}
+	}
 	if cur != nil && sameBuild(cur.Build, next.Build) {
 		return nil
 	}

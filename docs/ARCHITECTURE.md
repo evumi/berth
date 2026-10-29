@@ -162,7 +162,11 @@ previous live deployment once the new one is live.
    Run `systemctl daemon-reload` and restart `berth-agent` after active deployments finish.
    Existing application containers stay running. Removing the drop-in and restarting the
    agent restores the official source; Docker registry mirrors are configured independently.
-   Image sources skip this step and `PullImage` instead.
+   Image sources skip this step and `PullImage` instead. An owner may bind an org-scoped
+   registry credential through `source.registry_credential_id`; the panel checks its host
+   against the resolved image on every deployment and sends it only over the agent stream.
+   External registry credentials omit the agent auth `server` field: Docker resolves the host
+   from the image and retains system roots instead of installing the panel CA for that host.
 3. **starting**: the scheduler places `replicas` instances. For each, the panel sends
    `RunContainer` with the image, env (decrypted variables + system variables), the env
    network, resource limits, runtime (`runsc` if the node advertises it), labels, and the
