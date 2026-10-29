@@ -331,7 +331,7 @@ func (d *dispatcher) execute(ctx context.Context, id string, msg *agentpb.PanelM
 func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessage) *agentpb.CommandResult {
 	switch c := msg.GetCmd().(type) {
 	case *agentpb.PanelMessage_Run:
-		req := d.withKVURL(d.withConfigURL(ctx, c.Run))
+		req := d.withDatabaseHosts(ctx, d.withKVURL(d.withConfigURL(ctx, c.Run)))
 		vals := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
 		for _, v := range req.GetEnv() {
 			vals = append(vals, v)

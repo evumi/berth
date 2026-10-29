@@ -115,6 +115,9 @@ message ConfigStatus {
   // The agent serves /v1/queues on the config listener and delivers push queues (ARCHITECTURE
   // "Queues and alarms"). false: older agents.
   bool queues = 5;
+  // The agent serves shared preview database gateways (EnvConfig.databases) and maps
+  // RunContainer.database_hosts to the container's gateway. false: older agents.
+  bool database_gateway = 6;
 }
 
 message EdgeStatus {
@@ -560,6 +563,11 @@ message RunContainer {
   // Docker json-file log cap for the container (split over 3 files). 0: the agent's default
   // (30 MB). Older agents keep their own fixed cap.
   int64 log_max_bytes = 20;
+  // database_hosts: hostnames of shared preview databases (ARCHITECTURE "Shared preview
+  // databases"). An agent that serves database gateways resolves each, in the container's
+  // /etc/hosts, to this network's gateway, where it listens on the databases' gateway ports.
+  // Older agents ignore it and the names do not resolve.
+  repeated string database_hosts = 21;
 }
 
 message ExternalPort {
@@ -859,6 +867,22 @@ message EnvConfig {
   // the push dispatcher use the environment's ACL user on the same Valkey.
   EnvQueues queues = 10;
   EnvD2 d2 = 11; // Fixed libSQL backend for this network’s capability scope.
+  // Shared preview databases this environment may reach (ARCHITECTURE "Shared preview
+  // databases"). The agent listens on this network's gateway at each port and forwards, unparsed,
+  // to that database's backends only. Only preview environments get entries.
+  repeated EnvDatabase databases = 12;
+}
+
+message EnvDatabase {
+  string service_id = 1;
+  int32 port = 2;                        // gateway port, 7310-7373, unique within the entry
+  string resource_environment_id = 3;    // the project's shared preview scope
+  repeated DatabaseBackend backends = 4; // in order of preference; empty: not running yet
+}
+
+message DatabaseBackend {
+  string addr = 1;    // numeric host:port, supplied only by the panel
+  string node_id = 2; // loopback addresses are reachable only on this node
 }
 
 message EnvD2 {

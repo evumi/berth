@@ -15,8 +15,9 @@ import (
 type dataTables struct {
 	targets   map[string]*store.BackupTarget // org -> target
 	backups   map[string]*store.Backup
-	schedules map[string]*store.BackupSchedule // service -> schedule
-	links     map[[2]string]*store.ServiceLink // (database, service)
+	schedules map[string]*store.BackupSchedule  // service -> schedule
+	links     map[[2]string]*store.ServiceLink  // (database, service)
+	previewDB map[string]*store.PreviewDatabase // service id
 	channels  map[string][]store.NotificationChannel
 	langs     map[string]string
 }
@@ -27,7 +28,8 @@ func (s *Store) tables() *dataTables {
 		s.data = &dataTables{
 			targets: map[string]*store.BackupTarget{}, backups: map[string]*store.Backup{},
 			schedules: map[string]*store.BackupSchedule{}, links: map[[2]string]*store.ServiceLink{},
-			channels: map[string][]store.NotificationChannel{}, langs: map[string]string{},
+			previewDB: map[string]*store.PreviewDatabase{},
+			channels:  map[string][]store.NotificationChannel{}, langs: map[string]string{},
 		}
 	}
 	return s.data
@@ -232,6 +234,70 @@ func (o *orgStore) DeleteServiceLink(ctx context.Context, databaseID, serviceID 
 		return notFound("service link", serviceID)
 	}
 	delete(d.links, k)
+	return nil
+}
+
+func (o *orgStore) PreviewDatabase(ctx context.Context, serviceID string) (*store.PreviewDatabase, error) {
+	defer o.lock()()
+	if _, err := o.svc(serviceID); err != nil {
+		return nil, err
+	}
+	if p, ok := o.s.tables().previewDB[serviceID]; ok && p.OrgID == o.org {
+		return cp(p), nil
+	}
+	return nil, notFound("preview database", serviceID)
+}
+
+func (o *orgStore) PreviewDatabases(ctx context.Context, projectID string) ([]store.PreviewDatabase, error) {
+	defer o.lock()()
+	var out []store.PreviewDatabase
+	for id, p := range o.s.tables().previewDB {
+		if _, err := o.svc(id); err != nil || p.OrgID != o.org || p.ProjectID != projectID {
+			continue
+		}
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].GatewayPort < out[j].GatewayPort })
+	return out, nil
+}
+
+func (o *orgStore) SetPreviewDatabase(ctx context.Context, p *store.PreviewDatabase) error {
+	if p.Mode != store.PreviewDatabaseShared && p.Mode != store.PreviewDatabaseEnvironment {
+		return core.ErrInvalid
+	}
+	defer o.lock()()
+	sv, err := o.svc(p.ServiceID)
+	if err != nil {
+		return err
+	}
+	if sv.Source.Type != core.SourceDatabase || sv.Platform != "" {
+		return core.ErrInvalid
+	}
+	d := o.s.tables()
+	if cur, ok := d.previewDB[p.ServiceID]; ok {
+		p.GatewayPort = cur.GatewayPort
+	} else if p.GatewayPort == 0 {
+		taken := map[int]bool{}
+		for id, u := range d.previewDB {
+			if _, err := o.svc(id); err == nil && u.OrgID == o.org && u.ProjectID == sv.ProjectID {
+				taken[u.GatewayPort] = true
+			}
+		}
+		for port := store.PreviewGatewayPortFirst; port < store.PreviewGatewayPortFirst+store.PreviewGatewayPorts; port++ {
+			if !taken[port] {
+				p.GatewayPort = port
+				break
+			}
+		}
+		if p.GatewayPort == 0 {
+			return core.ErrConflict
+		}
+	}
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = time.Now().UTC()
+	}
+	p.OrgID, p.ProjectID = o.org, sv.ProjectID
+	d.previewDB[p.ServiceID] = cp(p)
 	return nil
 }
 

@@ -2595,6 +2595,58 @@ isolation. Loopback backends are valid only on the owning node; remote backends 
 addresses. Disabling D2 is blocked while a Worker is bound. Removing all ordinary bindings does
 not delete data. Explicit database/capability deletion remains a separate destructive action.
 
+## Shared preview databases
+
+PostgreSQL, MySQL, Redis, MongoDB and libSQL services the user creates run once in production
+and, by default, once more for all of the project's pull request previews: in the project's
+preview capability scope (`env_resources_<project>`, CAPABILITY-SCOPES.md), like D2. Each
+database has a `preview_databases` row (migration 0045): `mode` `shared` or `environment`, and
+a `gateway_port` from 7310-7373 that is unique in the project and never changes once assigned
+(published URLs name it). No row is the per-preview mode databases had before; nothing was
+migrated. `dbexternal` reserves 7310-7373, so no external port can take a gateway's place.
+
+**Ownership and credentials.** The scope's copy has its own generated credentials (variables of
+the database in the scope); production credentials never reach a preview. Linked services in a
+pull request preview get `URLAt(kind, <db>.<scope>.berth.internal, gateway_port, scope
+credentials)` (MongoDB adds `directConnection=true`: the gateway is the primary, discovering
+members would bypass it; libSQL the scope's token). Production and the scope keep the ordinary
+`<db>.<env>.berth.internal:<port>` URL (or its short `pro.env-<code>`/`env-<code>` name once
+every node supports it, as for any service). The gateway hostname deliberately stays the
+scope's legacy name: the agent maps it in `/etc/hosts`, so it never depends on DNS namespaces,
+and a preview cannot use the scope's short name to reach the scope's network. Switching modes
+treats a link holding either the short or the legacy per-preview name as that mode's value. A shared database never deploys into a pull request
+preview (the store refuses it, 409); deploying a linked app there queues the scope's copy once.
+
+**Reaching it without bridging networks.** Each preview keeps its own bridge. The panel pushes
+pull request previews (only those, only of the database's own project, only shared databases
+with links) an `EnvConfig.databases` entry: `{service_id, port, resource_environment_id,
+backends}`. The agent's config server listens on that preview bridge's gateway IPv4 at the
+port and forwards TCP to the backends; `BERTH-ISO-IN` accepts exactly
+`-i <bridge> -d <gateway> --dport <port>`. RunContainer `database_hosts` lists the hostnames;
+the agent maps them to the container's own gateway in `/etc/hosts` (only `*.berth.internal`,
+IPv4, never loopback; Workers run as containers too). Production, other projects' previews,
+other orgs and ordinary apps' environments get no entry, so their bridges have no listener and
+the isolation drop applies; a container that knows the hostname or a short code resolves
+nothing or reaches only its own gateway, and the database itself still checks the scope's
+credentials. Backends are the scope's proxy instances (PgBouncer/ProxySQL/HAProxy) when it has
+them, else the single primary member (none while a promotion is unconfirmed), never a replica;
+a loopback backend is only dialled on its own node, others over the mesh. A changed backend set
+closes proxied connections so clients reconnect to the new primary; config pushes follow every
+scope deployment, link change and mode change, and the periodic sync repairs a missed one.
+
+**Lifecycle.** The scope is not a pull request: closing or expiring a preview, deleting an app,
+redeploying or a node reconnect never touches the shared copy or its data. Reset is manual
+(connect with the scope's credentials and drop what is not needed); there is no automatic
+reset. A pull request copy from before a switch to shared keeps its volume and pin when the
+preview is torn down (like D2's): it is never removed automatically.
+
+**Switching** (`PUT .../preview-database`, owners): one transaction; rewrites only preview link
+variables that still hold the previous mode's value, reports hand-edited ones; leaves
+production, every preview copy and the shared data in place. Old agents (no
+`ConfigStatus.database_gateway`) ignore the new fields: a preview on such a node cannot reach a
+shared database (the name does not resolve) and never falls back to another address. Upgrade
+agents before the panel.
+
 ## 26. Project Workers
 
 A `worker` service uses an editor source snapshot rather than Git. `worker_projects` points to

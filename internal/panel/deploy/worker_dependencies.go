@@ -7,12 +7,14 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
 // waitWorkerDatabases gates migrations and startup on managed libSQL dependencies. Explicit
 // external LIBSQL_URL values without a managed link have no platform deployment to await.
-func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, timeout, poll time.Duration) error {
+func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, timeout, poll time.Duration) error {
 	if svc.Source.Type != core.SourceWorker {
 		return nil
 	}
@@ -39,6 +41,28 @@ func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Servi
 	if len(dependencies) == 0 {
 		return nil
 	}
+	// A database previews share (D2, or a shared preview database) runs in the project's
+	// preview resource scope, not in the pull request: wait for it there.
+	where := map[string]string{}
+	for i := range dependencies {
+		where[dependencies[i].ID] = env.ID
+		if env.Kind != core.EnvPreview || env.CapabilityScope {
+			continue
+		}
+		shared := dependencies[i].Platform == core.PlatformD2
+		if !shared {
+			if _, shared, err = databases.SharedPreview(ctx, os, &dependencies[i]); err != nil {
+				return err
+			}
+		}
+		if shared {
+			scope, err := capabilityscope.Preview(ctx, os, svc.ProjectID)
+			if err != nil {
+				return err
+			}
+			where[dependencies[i].ID] = scope.ID
+		}
+	}
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
@@ -55,6 +79,7 @@ func waitWorkerDatabases(ctx context.Context, os store.OrgStore, svc *core.Servi
 		}
 		ready := true
 		for _, db := range dependencies {
+			envID := where[db.ID]
 			live, err := os.LiveDeployment(ctx, db.ID, envID)
 			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return err

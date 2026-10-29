@@ -233,6 +233,90 @@ func (s *orgStore) DeleteServiceLink(ctx context.Context, databaseID, serviceID 
 	return affected(res, err, "service link")
 }
 
+// ---- preview databases ----
+
+const previewDatabaseCols = `org_id, service_id, project_id, mode, gateway_port, updated_by, updated_at`
+
+func scanPreviewDatabase(r scanner) (*store.PreviewDatabase, error) {
+	var p store.PreviewDatabase
+	var at int64
+	if err := r.Scan(&p.OrgID, &p.ServiceID, &p.ProjectID, &p.Mode, &p.GatewayPort, &p.UpdatedBy, &at); err != nil {
+		return nil, err
+	}
+	p.UpdatedAt = fromTS(at)
+	return &p, nil
+}
+
+func (s *orgStore) PreviewDatabase(ctx context.Context, serviceID string) (*store.PreviewDatabase, error) {
+	p, err := scanPreviewDatabase(s.d.q.QueryRowContext(ctx, `SELECT `+previewDatabaseCols+` FROM preview_databases
+		WHERE org_id = ? AND service_id = ?`, s.org, serviceID))
+	return p, mapErr(err, "preview database")
+}
+
+func (s *orgStore) PreviewDatabases(ctx context.Context, projectID string) ([]store.PreviewDatabase, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+previewDatabaseCols+` FROM preview_databases
+		WHERE org_id = ? AND project_id = ? ORDER BY gateway_port`, s.org, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.PreviewDatabase
+	for rows.Next() {
+		p, err := scanPreviewDatabase(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *p)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) SetPreviewDatabase(ctx context.Context, p *store.PreviewDatabase) error {
+	if p.Mode != store.PreviewDatabaseShared && p.Mode != store.PreviewDatabaseEnvironment {
+		return core.ErrInvalid
+	}
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = now()
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		svc, err := t.Service(ctx, p.ServiceID)
+		if err != nil {
+			return err
+		}
+		if svc.Source.Type != core.SourceDatabase || svc.Platform != "" {
+			return core.ErrInvalid
+		}
+		if cur, err := t.PreviewDatabase(ctx, p.ServiceID); err == nil {
+			p.GatewayPort = cur.GatewayPort // a published URL names it: never moves
+		} else if !errors.Is(err, core.ErrNotFound) {
+			return err
+		} else if p.GatewayPort == 0 {
+			used, err := t.PreviewDatabases(ctx, svc.ProjectID)
+			if err != nil {
+				return err
+			}
+			taken := map[int]bool{}
+			for _, u := range used {
+				taken[u.GatewayPort] = true
+			}
+			for port := store.PreviewGatewayPortFirst; port < store.PreviewGatewayPortFirst+store.PreviewGatewayPorts; port++ {
+				if !taken[port] {
+					p.GatewayPort = port
+					break
+				}
+			}
+			if p.GatewayPort == 0 {
+				return fmt.Errorf("the project has no free preview database gateway port: %w", core.ErrConflict)
+			}
+		}
+		p.OrgID, p.ProjectID = t.org, svc.ProjectID
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO preview_databases(`+previewDatabaseCols+`) VALUES (?,?,?,?,?,?,?)
+			ON CONFLICT(service_id) DO UPDATE SET mode = excluded.mode, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+			t.org, p.ServiceID, p.ProjectID, p.Mode, p.GatewayPort, p.UpdatedBy, ts(p.UpdatedAt))
+		return mapErr(err, "preview database")
+	})
+}
+
 // ---- notifications ----
 
 func (s *orgStore) NotificationChannels(ctx context.Context) ([]store.NotificationChannel, error) {

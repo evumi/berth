@@ -434,6 +434,9 @@ func TestCrossTenant(t *testing.T) {
 	for k, v := range githubOutboxCrossTenant(t, db, a, b) {
 		cases[k] = v
 	}
+	for k, v := range previewDatabaseCrossTenant(t, db, a, b) { // shared preview databases (preview_databases_test.go)
+		cases[k] = v
+	}
 
 	cases["ObjectStorage"] = func(t *testing.T) { _, err := sb.ObjectStorage(ctx, a.project.ID); notFound(t, err) }
 	cases["PutObjectStorage"] = func(t *testing.T) {

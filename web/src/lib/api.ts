@@ -81,6 +81,8 @@ import type {
   ChannelInput,
   DatabaseKind,
   DatabaseView,
+  PreviewDatabaseMode,
+  PreviewModeChange,
   DatabaseConnection,
   DatabaseCredentials,
   ExternalAccessInput,
@@ -688,6 +690,8 @@ export const api = {
     request<DatabaseView>(`${o(org)}/services/${id(service)}/links`, { method: 'POST', body: { service_id: target } }),
   deleteLink: (org: string, service: string, target: string) =>
     request<void>(`${o(org)}/services/${id(service)}/links/${id(target)}`, { method: 'DELETE' }),
+  putPreviewDatabase: (org: string, service: string, mode: PreviewDatabaseMode) =>
+    request<PreviewModeChange>(`${o(org)}/services/${id(service)}/preview-database`, { method: 'PUT', body: { mode } }),
   connection: async (org: string, service: string, environment?: string) =>
     normConnection(await request<DatabaseConnection>(`${o(org)}/services/${id(service)}/connection`, { query: { environment } })),
   /** Decrypts the database's credentials (audited, rate limited). Never cache the result. */

@@ -83,6 +83,11 @@ func (p Policy) Allowed(port int) error {
 	if reserved[port] || (port >= EphemeralMin && port <= EphemeralMax) {
 		return ErrPortReserved
 	}
+	// The shared preview database gateways listen on each preview bridge's gateway at these
+	// ports; an external port bound on every address would take them over.
+	if port >= store.PreviewGatewayPortFirst && port < store.PreviewGatewayPortFirst+store.PreviewGatewayPorts {
+		return ErrPortReserved
+	}
 	if contains(p.Extra, port) || (p.More != nil && contains(p.More(), port)) {
 		return ErrPortReserved
 	}

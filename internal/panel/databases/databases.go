@@ -335,6 +335,9 @@ type Manager struct {
 	// DefaultBackupHour is the UTC hour 0-23 of the daily backup for new databases; nil means 3.
 	// A pointer, so that 0 (midnight) is a real choice.
 	DefaultBackupHour *int
+	// Push re-pushes environment config when shared preview database gateways change; nil: the
+	// periodic resync picks changes up.
+	Push EnvPusher
 }
 
 // BuiltinBackupHour is the default when Manager.DefaultBackupHour is nil.
@@ -372,6 +375,9 @@ type CreateOptions struct {
 	// up front so their other services can reference them).
 	Credentials *Credentials
 	UpdatedBy   string
+	// PerEnvironmentPreviews keeps one copy of the database per preview (the mode databases had
+	// before shared previews). Default: previews share one copy in the capability scope.
+	PerEnvironmentPreviews bool
 }
 
 // Create stores svc (already Normalized, with ProjectID and Slug set) with its credentials in
@@ -406,6 +412,34 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 		if err != nil {
 			return err
 		}
+		var shared *store.PreviewDatabase
+		if svc.Platform == "" {
+			mode := store.PreviewDatabaseShared
+			if opt.PerEnvironmentPreviews {
+				mode = store.PreviewDatabaseEnvironment
+			}
+			p := &store.PreviewDatabase{ServiceID: svc.ID, ProjectID: svc.ProjectID, Mode: mode, UpdatedBy: opt.UpdatedBy, UpdatedAt: m.now()}
+			if err := os.SetPreviewDatabase(ctx, p); err != nil {
+				return err
+			}
+			if mode == store.PreviewDatabaseShared {
+				shared = p
+			}
+		}
+		// Where the database runs and has credentials; envs below are where links get values.
+		hosts := envs
+		var scope *core.Environment
+		if shared != nil {
+			if scope, err = capabilityscope.Preview(ctx, os, svc.ProjectID); err != nil {
+				return err
+			}
+			hosts = []core.Environment{*scope}
+			for _, e := range envs {
+				if !prPreview(&e) {
+					hosts = append(hosts, e)
+				}
+			}
+		}
 		if svc.Platform == core.PlatformD2 {
 			prod, err := capabilityscope.Resolve(ctx, os, svc.ProjectID, "production")
 			if err != nil {
@@ -416,9 +450,10 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 				return err
 			}
 			envs = []core.Environment{*prod, *preview}
+			hosts = envs
 		}
 		creds := map[string]Credentials{}
-		for _, e := range envs {
+		for _, e := range hosts {
 			c := Generate(svc.Source.DatabaseKind)
 			if opt.Credentials != nil && e.Kind == core.EnvProduction {
 				c = *opt.Credentials
@@ -444,7 +479,11 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 				if err != nil {
 					return err
 				}
-				if err := m.setVars(ctx, os, &e, id, LinkVariables(svc.Source.DatabaseKind, host, creds[e.ID]), opt.UpdatedBy); err != nil {
+				vals := LinkVariables(svc.Source.DatabaseKind, host, creds[e.ID])
+				if shared != nil && prPreview(&e) {
+					vals = SharedLinkVariables(svc.Source.DatabaseKind, GatewayHost(svc.ID, scope.ID), shared.GatewayPort, creds[scope.ID])
+				}
+				if err := m.setVars(ctx, os, &e, id, vals, opt.UpdatedBy); err != nil {
 					return err
 				}
 			}
@@ -531,9 +570,26 @@ func (m *Manager) ensureCredentials(ctx context.Context, os store.OrgStore, db *
 
 // Link links serviceID to the database and sets the URL variable in every active environment.
 func (m *Manager) Link(ctx context.Context, orgID, databaseID, serviceID, by string) error {
-	return m.Store.Tx(ctx, func(st store.Store) error {
+	err := m.Store.Tx(ctx, func(st store.Store) error {
 		return m.LinkIn(ctx, st, orgID, databaseID, serviceID, by)
 	})
+	if err == nil {
+		m.pushDatabase(ctx, orgID, databaseID)
+	}
+	return err
+}
+
+// pushDatabase re-pushes the previews' gateway entries after a shared database's links changed
+// (a database without links has no gateway).
+func (m *Manager) pushDatabase(ctx context.Context, orgID, databaseID string) {
+	os := m.Store.Org(orgID)
+	db, err := os.Service(ctx, databaseID)
+	if err != nil {
+		return
+	}
+	if _, shared, err := SharedPreview(ctx, os, db); err == nil && shared {
+		m.PushPreviews(ctx, orgID, db.ProjectID)
+	}
 }
 
 // LinkIn is Link on st, which may already be a transaction the caller commits with its own writes.
@@ -564,15 +620,11 @@ func (m *Manager) LinkIn(ctx context.Context, st store.Store, orgID, databaseID,
 		return err
 	}
 	for _, e := range envs {
-		c, err := m.ensureCredentials(ctx, os, db, &e)
+		vals, err := m.linkValues(ctx, os, st.System(), db, &e)
 		if err != nil {
 			return err
 		}
-		host, err := serviceaddress.Hostname(ctx, os, st.System(), db.ID, &e)
-		if err != nil {
-			return err
-		}
-		if err := m.setVars(ctx, os, &e, t.ID, LinkVariables(db.Source.DatabaseKind, host, c), by); err != nil {
+		if err := m.setVars(ctx, os, &e, t.ID, vals, by); err != nil {
 			return err
 		}
 	}
@@ -597,7 +649,11 @@ func (m *Manager) Unlink(ctx context.Context, orgID, databaseID, serviceID strin
 	if db.OwnerServiceID == serviceID || db.Platform == core.PlatformD2 && target.Source.Type == core.SourceWorker {
 		return core.ErrConflict
 	}
-	return os.DeleteServiceLink(ctx, databaseID, serviceID)
+	if err := os.DeleteServiceLink(ctx, databaseID, serviceID); err != nil {
+		return err
+	}
+	m.pushDatabase(ctx, orgID, databaseID)
+	return nil
 }
 
 // ServiceDeleting removes, when db is a database being deleted, the link variables it gave its
@@ -682,8 +738,13 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *co
 // linked to databases gets their URL variables in that environment if it lacks them.
 func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) error {
 	if IsDatabase(svc) {
-		if svc.Platform == core.PlatformD2 && env.Kind == core.EnvPreview && !env.CapabilityScope {
+		if svc.Platform == core.PlatformD2 && prPreview(env) {
 			return core.ErrConflict
+		}
+		if _, shared, err := SharedPreview(ctx, os, svc); err != nil {
+			return err
+		} else if shared && prPreview(env) {
+			return fmt.Errorf("%s is shared by the project's previews and runs in its preview resource scope, not in a pull request: %w", svc.Name, core.ErrConflict)
 		}
 		_, err := m.ensureCredentials(ctx, os, svc, env)
 		return err
@@ -708,6 +769,19 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		}
 		if !linked {
 			continue
+		}
+		_, shared, err := SharedPreview(ctx, os, db)
+		if err != nil {
+			return err
+		}
+		if shared && prPreview(env) {
+			scope, err := capabilityscope.Preview(ctx, os, db.ProjectID)
+			if err != nil {
+				return err
+			}
+			if err := m.ensureScopeDeployment(ctx, os, db, scope); err != nil {
+				return err
+			}
 		}
 		if db.Platform == core.PlatformD2 {
 			scope, err := capabilityscope.Resolve(ctx, os, db.ProjectID, env.ID)
@@ -741,6 +815,20 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 			}
 		}
 		if len(missing) == 0 {
+			continue
+		}
+		if db.Platform != core.PlatformD2 {
+			all, err := m.linkValues(ctx, os, m.Store.System(), db, env)
+			if err != nil {
+				return err
+			}
+			vals := map[string]string{}
+			for _, key := range missing {
+				vals[key] = all[key]
+			}
+			if err := m.setVars(ctx, os, env, svc.ID, vals, ""); err != nil {
+				return err
+			}
 			continue
 		}
 		c, err := m.ensureCredentials(ctx, os, db, env)

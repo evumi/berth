@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Eye, EyeOff, Globe, Info, KeyRound, Link2, Network, PenLine, Plus, Server, ShieldCheck, Trash2, Unlink, X } from 'lucide-react'
 import { ApiError, api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { DatabaseConnection, DatabaseCredentials, DatabaseKind, ExternalAccessResult } from '@/lib/types'
+import type { DatabaseConnection, DatabaseCredentials, DatabaseKind, DatabaseView, ExternalAccessResult, PreviewDatabaseMode } from '@/lib/types'
 import { PASSWORD_PLACEHOLDER, isOpenCidr, isValidCidr, localizeUrlTemplate, maskUrlTemplate, reservedPort } from '@/lib/dbconn'
 import { useT } from '@/i18n'
 import { can, toastError, useMe, useOrgRole } from '@/components/shell'
@@ -95,7 +95,8 @@ function ConnectionTab() {
   const t = useT()
   const { org, svc, env } = useServiceEnv()
   const qc = useQueryClient()
-  const canWrite = can(useOrgRole(org), 'member')
+  const role = useOrgRole(org)
+  const canWrite = can(role, 'member')
   const isDb = svc.source.type === 'database'
   const links = useQuery({ ...q.links(org, svc.id), enabled: isDb })
   const conn = useQuery({ ...q.connection(org, svc.id, env.id), enabled: isDb })
@@ -166,6 +167,9 @@ function ConnectionTab() {
         <Callout tone={rolling ? 'info' : 'warn'} title={rolling ? t.db.rollingTitle : t.db.statefulTitle}>
           {rolling ? t.db.rollingBody : isClusteredDatabase(svc) ? t.db.clusterCreateHint : t.db.statefulBody}
         </Callout>
+        {links.data && (
+          <PreviewModeCard org={org} serviceId={svc.id} view={links.data} canEdit={can(role, 'owner')} onSaved={(v) => qc.setQueryData(qk.links(org, svc.id), v)} />
+        )}
         <Card>
           <CardHeader className="px-5 pt-5" icon={<Link2 />} title={t.db.linksTitle} description={urlKey ? t.db.linksSubtitle(urlKey) : undefined} />
           {links.isPending ? (
@@ -781,4 +785,38 @@ function SaveResultMain({ org, serviceId, result }: { org: string; serviceId: st
   if (result.warnings.some((w) => w.code === 'redeploy_unavailable')) return <Callout tone="warn">{t.dbConn.redeployUnavailable}</Callout>
   if (result.allowlist_applied) return <Callout tone="ok">{t.dbConn.allowlistApplied}</Callout>
   return null
+}
+
+/** Whether the project's previews share one copy of the database (PUT .../preview-database, owners). */
+function PreviewModeCard({ org, serviceId, view, canEdit, onSaved }: { org: string; serviceId: string; view: DatabaseView; canEdit: boolean; onSaved: (v: DatabaseView) => void }) {
+  const t = useT()
+  const mode: PreviewDatabaseMode = view.preview_mode === 'shared' ? 'shared' : 'environment'
+  const save = useMutation({
+    mutationFn: (m: PreviewDatabaseMode) => api.putPreviewDatabase(org, serviceId, m),
+    onSuccess: (r) => {
+      onSaved({ ...view, preview_mode: r.mode, preview_gateway_port: r.gateway_port })
+      toast(t.db.previewSwitched(r.rewritten.length, r.customized.length))
+    },
+    onError: (e) => toastError(t, e),
+  })
+  return (
+    <Card>
+      <CardHeader className="px-5 pt-5" icon={<Server />} title={t.db.previewTitle} />
+      <CardBody className="flex flex-col gap-3 px-5 pb-5">
+        <span title={canEdit ? undefined : t.db.previewOwnerOnly}>
+          <Segmented
+            size="sm"
+            aria-label={t.db.previewTitle}
+            value={mode}
+            onChange={(m) => canEdit && !save.isPending && m !== mode && save.mutate(m)}
+            options={[
+              { value: 'shared', label: t.db.previewShared },
+              { value: 'environment', label: t.db.previewEnvironment },
+            ]}
+          />
+        </span>
+        <p className="font-desc text-sm text-description">{mode === 'shared' ? t.db.previewSharedBody : t.db.previewEnvironmentBody}</p>
+      </CardBody>
+    </Card>
+  )
 }

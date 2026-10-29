@@ -106,7 +106,7 @@ func setup(t *testing.T) *env {
 	e.db = &core.Service{ProjectID: p.ID, Name: "pg", Slug: "pg", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres"}}
 	e.db.Defaults()
 	_ = databases.Normalize(e.db)
-	if err := dbs.Create(ctx, ms, e.org, e.db, databases.CreateOptions{}); err != nil {
+	if err := dbs.Create(ctx, ms, e.org, e.db, databases.CreateOptions{PerEnvironmentPreviews: true}); err != nil {
 		t.Fatal(err)
 	}
 	e.m = New(Config{LookupIP: publicDNS, Now: func() time.Time { return e.now }, S3: func(*store.BackupTarget, string) (ObjectStore, error) { return e.s3, nil }},

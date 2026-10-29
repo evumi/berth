@@ -1164,6 +1164,7 @@ export const zh = {
       'platform.github_app.delete': '断开 GitHub App',
       'service.link': '关联数据库',
       'service.unlink': '取消关联数据库',
+      'service.preview_database': '修改预览环境的数据库方式',
       'database.external_access': '修改数据库外部访问',
       'backup.run': '手动备份',
       'backup.schedule': '修改备份时间',
@@ -1493,6 +1494,14 @@ export const zh = {
     unlinkLocked: '随服务一起创建，不能取消关联',
     unlinkTitle: (name: string) => `取消关联 ${name}？`,
     unlinkBody: (url: string) => `${url} 变量会保留在那个服务里，不需要的话请在它的变量里删掉。`,
+    previewTitle: '预览环境',
+    previewShared: '共享',
+    previewEnvironment: '每个预览一份',
+    previewSharedBody: '该项目的所有预览环境共用这个数据库的一份副本，与生产环境隔离。PR 关闭或预览过期后数据仍然保留。',
+    previewEnvironmentBody: '每个预览环境各有一份空的数据库副本，随预览一起删除。',
+    previewSwitched: (n: number, custom: number) =>
+      `已切换，更新了 ${n} 个预览关联变量` + (custom ? `，${custom} 个手动修改过的变量保持不变` : '') + '。重新部署预览后生效。',
+    previewOwnerOnly: '只有所有者可以修改',
   },
   dbConn: {
     passwordPlaceholder: '<密码>',

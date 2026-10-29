@@ -278,7 +278,7 @@ func (r *run) execute(ctx context.Context) error {
 
 	if svc.Source.Type == core.SourceWorker {
 		unpark := r.o.park() // the database must be able to deploy even with one worker slot
-		err := waitWorkerDatabases(ctx, r.os, svc, env.ID, r.o.cfg.RunTimeout, r.o.cfg.CancelPoll)
+		err := waitWorkerDatabases(ctx, r.os, svc, env, r.o.cfg.RunTimeout, r.o.cfg.CancelPoll)
 		unpark()
 		if err != nil {
 			return err

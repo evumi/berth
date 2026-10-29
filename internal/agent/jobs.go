@@ -145,7 +145,7 @@ func (d *dispatcher) runJob(ctx context.Context, id string, req *agentpb.RunJob)
 	}
 	if c != nil {
 		req = proto.Clone(req).(*agentpb.RunJob)
-		req.Container = d.withKVURL(d.withConfigURL(ctx, c))
+		req.Container = d.withDatabaseHosts(ctx, d.withKVURL(d.withConfigURL(ctx, c)))
 		if err := d.trustRegistry(c.GetRegistryAuth()); err != nil {
 			return fail(fmt.Errorf("trust registry: %w", err), red)
 		}

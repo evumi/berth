@@ -104,7 +104,7 @@ func assertNoPrivateKey(t *testing.T, key ed25519.PrivateKey, vals map[string]st
 func TestLibSQLCreateLinkAndKeys(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t)
-	db := f.newDB(t, "libsql", f.app.ID)
+	db := f.newEnvDB(t, "libsql", f.app.ID)
 	if db.Health.Path != "/health" || db.Port != 8080 || db.Source.Image != "ghcr.io/tursodatabase/libsql-server:v0.24.33" {
 		t.Fatalf("normalized %+v", db)
 	}
@@ -155,7 +155,7 @@ func TestLibSQLCreateLinkAndKeys(t *testing.T) {
 func TestLibSQLRepairAndPreviewProvisioning(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t)
-	db := f.newDB(t, "libsql")
+	db := f.newEnvDB(t, "libsql")
 	before := vars(t, f.os, f.prod.ID, db.ID)
 	// Deleting the public key variable would leave sqld open to everyone; the next deploy
 	// puts it back from the stored key (and keeps the token).

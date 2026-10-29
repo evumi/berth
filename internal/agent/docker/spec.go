@@ -236,6 +236,7 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	if c := req.GetCpuRequestMilli(); c > 0 {
 		host.CPUShares = max(2, min(262144, int64(c)*1024/1000))
 	}
+	host.ExtraHosts = databaseExtraHosts(req.GetDatabaseHosts())
 	for _, v := range req.GetVolumes() {
 		host.Mounts = append(host.Mounts, mount.Mount{Type: mount.TypeVolume, Source: v.GetName(), Target: v.GetMountPath()})
 	}

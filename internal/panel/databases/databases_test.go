@@ -136,7 +136,7 @@ func setup(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	os := ms.Org(o.ID)
-	p := &core.Project{Slug: "p"}
+	p := &core.Project{ID: ids.New(ids.Project), Slug: "p"}
 	prod, err := os.CreateProject(ctx, p)
 	if err != nil {
 		t.Fatal(err)
@@ -154,12 +154,23 @@ func setup(t *testing.T) *fixture {
 
 func (f *fixture) newDB(t *testing.T, kind string, link ...string) *core.Service {
 	t.Helper()
+	return f.newDBWith(t, kind, CreateOptions{LinkTo: link})
+}
+
+// newEnvDB is a database whose previews each get their own copy.
+func (f *fixture) newEnvDB(t *testing.T, kind string, link ...string) *core.Service {
+	t.Helper()
+	return f.newDBWith(t, kind, CreateOptions{LinkTo: link, PerEnvironmentPreviews: true})
+}
+
+func (f *fixture) newDBWith(t *testing.T, kind string, opt CreateOptions) *core.Service {
+	t.Helper()
 	db := &core.Service{ProjectID: f.project.ID, Name: kind + "-db", Slug: kind + "-db", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: kind}}
 	db.Defaults()
 	if err := Normalize(db); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.m.Create(context.Background(), f.ms, f.org, db, CreateOptions{LinkTo: link}); err != nil {
+	if err := f.m.Create(context.Background(), f.ms, f.org, db, opt); err != nil {
 		t.Fatal(err)
 	}
 	return db
@@ -203,7 +214,7 @@ func TestCreateLinksAndPerEnvCredentials(t *testing.T) {
 func TestLinkLaterAndPrepareDeploy(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t)
-	db := f.newDB(t, "mysql")
+	db := f.newEnvDB(t, "mysql")
 	if err := f.m.Link(ctx, f.org, db.ID, f.app.ID, "usr_x"); err != nil {
 		t.Fatal(err)
 	}

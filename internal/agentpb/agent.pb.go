@@ -779,9 +779,12 @@ type ConfigStatus struct {
 	KvPort int32 `protobuf:"varint,4,opt,name=kv_port,json=kvPort,proto3" json:"kv_port,omitempty"`
 	// The agent serves /v1/queues on the config listener and delivers push queues (ARCHITECTURE
 	// "Queues and alarms"). false: older agents.
-	Queues        bool `protobuf:"varint,5,opt,name=queues,proto3" json:"queues,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Queues bool `protobuf:"varint,5,opt,name=queues,proto3" json:"queues,omitempty"`
+	// The agent serves shared preview database gateways (EnvConfig.databases) and maps
+	// RunContainer.database_hosts to the container's gateway. false: older agents.
+	DatabaseGateway bool `protobuf:"varint,6,opt,name=database_gateway,json=databaseGateway,proto3" json:"database_gateway,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ConfigStatus) Reset() {
@@ -845,6 +848,13 @@ func (x *ConfigStatus) GetKvPort() int32 {
 func (x *ConfigStatus) GetQueues() bool {
 	if x != nil {
 		return x.Queues
+	}
+	return false
+}
+
+func (x *ConfigStatus) GetDatabaseGateway() bool {
+	if x != nil {
+		return x.DatabaseGateway
 	}
 	return false
 }
@@ -4427,7 +4437,12 @@ type RunContainer struct {
 	CpuRequestMilli int32 `protobuf:"varint,19,opt,name=cpu_request_milli,json=cpuRequestMilli,proto3" json:"cpu_request_milli,omitempty"`
 	// Docker json-file log cap for the container (split over 3 files). 0: the agent's default
 	// (30 MB). Older agents keep their own fixed cap.
-	LogMaxBytes   int64 `protobuf:"varint,20,opt,name=log_max_bytes,json=logMaxBytes,proto3" json:"log_max_bytes,omitempty"`
+	LogMaxBytes int64 `protobuf:"varint,20,opt,name=log_max_bytes,json=logMaxBytes,proto3" json:"log_max_bytes,omitempty"`
+	// database_hosts: hostnames of shared preview databases (ARCHITECTURE "Shared preview
+	// databases"). An agent that serves database gateways resolves each, in the container's
+	// /etc/hosts, to this network's gateway, where it listens on the databases' gateway ports.
+	// Older agents ignore it and the names do not resolve.
+	DatabaseHosts []string `protobuf:"bytes,21,rep,name=database_hosts,json=databaseHosts,proto3" json:"database_hosts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4600,6 +4615,13 @@ func (x *RunContainer) GetLogMaxBytes() int64 {
 		return x.LogMaxBytes
 	}
 	return 0
+}
+
+func (x *RunContainer) GetDatabaseHosts() []string {
+	if x != nil {
+		return x.DatabaseHosts
+	}
+	return nil
 }
 
 type ExternalPort struct {
@@ -6743,8 +6765,12 @@ type EnvConfig struct {
 	Kv *EnvKV `protobuf:"bytes,9,opt,name=kv,proto3" json:"kv,omitempty"`
 	// The environment's queues (unset: queues is not enabled for the project). /v1/queues and
 	// the push dispatcher use the environment's ACL user on the same Valkey.
-	Queues        *EnvQueues `protobuf:"bytes,10,opt,name=queues,proto3" json:"queues,omitempty"`
-	D2            *EnvD2     `protobuf:"bytes,11,opt,name=d2,proto3" json:"d2,omitempty"` // Fixed libSQL backend for this network’s capability scope.
+	Queues *EnvQueues `protobuf:"bytes,10,opt,name=queues,proto3" json:"queues,omitempty"`
+	D2     *EnvD2     `protobuf:"bytes,11,opt,name=d2,proto3" json:"d2,omitempty"` // Fixed libSQL backend for this network’s capability scope.
+	// Shared preview databases this environment may reach (ARCHITECTURE "Shared preview
+	// databases"). The agent listens on this network's gateway at each port and forwards, unparsed,
+	// to that database's backends only. Only preview environments get entries.
+	Databases     []*EnvDatabase `protobuf:"bytes,12,rep,name=databases,proto3" json:"databases,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6856,6 +6882,133 @@ func (x *EnvConfig) GetD2() *EnvD2 {
 	return nil
 }
 
+func (x *EnvConfig) GetDatabases() []*EnvDatabase {
+	if x != nil {
+		return x.Databases
+	}
+	return nil
+}
+
+type EnvDatabase struct {
+	state                 protoimpl.MessageState `protogen:"open.v1"`
+	ServiceId             string                 `protobuf:"bytes,1,opt,name=service_id,json=serviceId,proto3" json:"service_id,omitempty"`
+	Port                  int32                  `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`                                                                 // gateway port, 7310-7373, unique within the entry
+	ResourceEnvironmentId string                 `protobuf:"bytes,3,opt,name=resource_environment_id,json=resourceEnvironmentId,proto3" json:"resource_environment_id,omitempty"` // the project's shared preview scope
+	Backends              []*DatabaseBackend     `protobuf:"bytes,4,rep,name=backends,proto3" json:"backends,omitempty"`                                                          // in order of preference; empty: not running yet
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
+}
+
+func (x *EnvDatabase) Reset() {
+	*x = EnvDatabase{}
+	mi := &file_agent_v1_agent_proto_msgTypes[74]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EnvDatabase) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EnvDatabase) ProtoMessage() {}
+
+func (x *EnvDatabase) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[74]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EnvDatabase.ProtoReflect.Descriptor instead.
+func (*EnvDatabase) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{74}
+}
+
+func (x *EnvDatabase) GetServiceId() string {
+	if x != nil {
+		return x.ServiceId
+	}
+	return ""
+}
+
+func (x *EnvDatabase) GetPort() int32 {
+	if x != nil {
+		return x.Port
+	}
+	return 0
+}
+
+func (x *EnvDatabase) GetResourceEnvironmentId() string {
+	if x != nil {
+		return x.ResourceEnvironmentId
+	}
+	return ""
+}
+
+func (x *EnvDatabase) GetBackends() []*DatabaseBackend {
+	if x != nil {
+		return x.Backends
+	}
+	return nil
+}
+
+type DatabaseBackend struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Addr          string                 `protobuf:"bytes,1,opt,name=addr,proto3" json:"addr,omitempty"`                   // numeric host:port, supplied only by the panel
+	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // loopback addresses are reachable only on this node
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DatabaseBackend) Reset() {
+	*x = DatabaseBackend{}
+	mi := &file_agent_v1_agent_proto_msgTypes[75]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DatabaseBackend) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DatabaseBackend) ProtoMessage() {}
+
+func (x *DatabaseBackend) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[75]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DatabaseBackend.ProtoReflect.Descriptor instead.
+func (*DatabaseBackend) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{75}
+}
+
+func (x *DatabaseBackend) GetAddr() string {
+	if x != nil {
+		return x.Addr
+	}
+	return ""
+}
+
+func (x *DatabaseBackend) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
 type EnvD2 struct {
 	state                 protoimpl.MessageState `protogen:"open.v1"`
 	Backend               string                 `protobuf:"bytes,1,opt,name=backend,proto3" json:"backend,omitempty"`             // numeric host:port, supplied only by the panel
@@ -6867,7 +7020,7 @@ type EnvD2 struct {
 
 func (x *EnvD2) Reset() {
 	*x = EnvD2{}
-	mi := &file_agent_v1_agent_proto_msgTypes[74]
+	mi := &file_agent_v1_agent_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6879,7 +7032,7 @@ func (x *EnvD2) String() string {
 func (*EnvD2) ProtoMessage() {}
 
 func (x *EnvD2) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[74]
+	mi := &file_agent_v1_agent_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6892,7 +7045,7 @@ func (x *EnvD2) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvD2.ProtoReflect.Descriptor instead.
 func (*EnvD2) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{74}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *EnvD2) GetBackend() string {
@@ -6935,7 +7088,7 @@ type EnvQueues struct {
 
 func (x *EnvQueues) Reset() {
 	*x = EnvQueues{}
-	mi := &file_agent_v1_agent_proto_msgTypes[75]
+	mi := &file_agent_v1_agent_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6947,7 +7100,7 @@ func (x *EnvQueues) String() string {
 func (*EnvQueues) ProtoMessage() {}
 
 func (x *EnvQueues) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[75]
+	mi := &file_agent_v1_agent_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6960,7 +7113,7 @@ func (x *EnvQueues) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvQueues.ProtoReflect.Descriptor instead.
 func (*EnvQueues) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{75}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *EnvQueues) GetResourceEnvironmentId() string {
@@ -7058,7 +7211,7 @@ type QueueDef struct {
 
 func (x *QueueDef) Reset() {
 	*x = QueueDef{}
-	mi := &file_agent_v1_agent_proto_msgTypes[76]
+	mi := &file_agent_v1_agent_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7070,7 +7223,7 @@ func (x *QueueDef) String() string {
 func (*QueueDef) ProtoMessage() {}
 
 func (x *QueueDef) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[76]
+	mi := &file_agent_v1_agent_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7083,7 +7236,7 @@ func (x *QueueDef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueueDef.ProtoReflect.Descriptor instead.
 func (*QueueDef) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{76}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *QueueDef) GetName() string {
@@ -7169,7 +7322,7 @@ type EnvKV struct {
 
 func (x *EnvKV) Reset() {
 	*x = EnvKV{}
-	mi := &file_agent_v1_agent_proto_msgTypes[77]
+	mi := &file_agent_v1_agent_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7181,7 +7334,7 @@ func (x *EnvKV) String() string {
 func (*EnvKV) ProtoMessage() {}
 
 func (x *EnvKV) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[77]
+	mi := &file_agent_v1_agent_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7194,7 +7347,7 @@ func (x *EnvKV) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnvKV.ProtoReflect.Descriptor instead.
 func (*EnvKV) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{77}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *EnvKV) GetResourceEnvironmentId() string {
@@ -7248,7 +7401,7 @@ type ValkeyExec struct {
 
 func (x *ValkeyExec) Reset() {
 	*x = ValkeyExec{}
-	mi := &file_agent_v1_agent_proto_msgTypes[78]
+	mi := &file_agent_v1_agent_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7260,7 +7413,7 @@ func (x *ValkeyExec) String() string {
 func (*ValkeyExec) ProtoMessage() {}
 
 func (x *ValkeyExec) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[78]
+	mi := &file_agent_v1_agent_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7273,7 +7426,7 @@ func (x *ValkeyExec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValkeyExec.ProtoReflect.Descriptor instead.
 func (*ValkeyExec) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{78}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *ValkeyExec) GetContainerId() string {
@@ -7299,7 +7452,7 @@ type ValkeyCommand struct {
 
 func (x *ValkeyCommand) Reset() {
 	*x = ValkeyCommand{}
-	mi := &file_agent_v1_agent_proto_msgTypes[79]
+	mi := &file_agent_v1_agent_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7311,7 +7464,7 @@ func (x *ValkeyCommand) String() string {
 func (*ValkeyCommand) ProtoMessage() {}
 
 func (x *ValkeyCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[79]
+	mi := &file_agent_v1_agent_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7324,7 +7477,7 @@ func (x *ValkeyCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValkeyCommand.ProtoReflect.Descriptor instead.
 func (*ValkeyCommand) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{79}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *ValkeyCommand) GetArgs() [][]byte {
@@ -7343,7 +7496,7 @@ type ValkeyResult struct {
 
 func (x *ValkeyResult) Reset() {
 	*x = ValkeyResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[80]
+	mi := &file_agent_v1_agent_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7355,7 +7508,7 @@ func (x *ValkeyResult) String() string {
 func (*ValkeyResult) ProtoMessage() {}
 
 func (x *ValkeyResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[80]
+	mi := &file_agent_v1_agent_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7368,7 +7521,7 @@ func (x *ValkeyResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValkeyResult.ProtoReflect.Descriptor instead.
 func (*ValkeyResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{80}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *ValkeyResult) GetReplies() []*ValkeyReply {
@@ -7394,7 +7547,7 @@ type ValkeyReply struct {
 
 func (x *ValkeyReply) Reset() {
 	*x = ValkeyReply{}
-	mi := &file_agent_v1_agent_proto_msgTypes[81]
+	mi := &file_agent_v1_agent_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7406,7 +7559,7 @@ func (x *ValkeyReply) String() string {
 func (*ValkeyReply) ProtoMessage() {}
 
 func (x *ValkeyReply) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[81]
+	mi := &file_agent_v1_agent_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7419,7 +7572,7 @@ func (x *ValkeyReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValkeyReply.ProtoReflect.Descriptor instead.
 func (*ValkeyReply) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{81}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *ValkeyReply) GetError() string {
@@ -7481,7 +7634,7 @@ type ConfigTokenHash struct {
 
 func (x *ConfigTokenHash) Reset() {
 	*x = ConfigTokenHash{}
-	mi := &file_agent_v1_agent_proto_msgTypes[82]
+	mi := &file_agent_v1_agent_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7493,7 +7646,7 @@ func (x *ConfigTokenHash) String() string {
 func (*ConfigTokenHash) ProtoMessage() {}
 
 func (x *ConfigTokenHash) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[82]
+	mi := &file_agent_v1_agent_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7506,7 +7659,7 @@ func (x *ConfigTokenHash) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigTokenHash.ProtoReflect.Descriptor instead.
 func (*ConfigTokenHash) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{82}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *ConfigTokenHash) GetSha256() []byte {
@@ -7543,7 +7696,7 @@ type DatabaseBrowse struct {
 
 func (x *DatabaseBrowse) Reset() {
 	*x = DatabaseBrowse{}
-	mi := &file_agent_v1_agent_proto_msgTypes[83]
+	mi := &file_agent_v1_agent_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7555,7 +7708,7 @@ func (x *DatabaseBrowse) String() string {
 func (*DatabaseBrowse) ProtoMessage() {}
 
 func (x *DatabaseBrowse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[83]
+	mi := &file_agent_v1_agent_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7568,7 +7721,7 @@ func (x *DatabaseBrowse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseBrowse.ProtoReflect.Descriptor instead.
 func (*DatabaseBrowse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{83}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *DatabaseBrowse) GetContainerId() string {
@@ -7657,7 +7810,7 @@ type DatabaseBrowseResult struct {
 
 func (x *DatabaseBrowseResult) Reset() {
 	*x = DatabaseBrowseResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[84]
+	mi := &file_agent_v1_agent_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7669,7 +7822,7 @@ func (x *DatabaseBrowseResult) String() string {
 func (*DatabaseBrowseResult) ProtoMessage() {}
 
 func (x *DatabaseBrowseResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[84]
+	mi := &file_agent_v1_agent_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7682,7 +7835,7 @@ func (x *DatabaseBrowseResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseBrowseResult.ProtoReflect.Descriptor instead.
 func (*DatabaseBrowseResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{84}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *DatabaseBrowseResult) GetJson() []byte {
@@ -7711,7 +7864,7 @@ type DatabaseQuery struct {
 
 func (x *DatabaseQuery) Reset() {
 	*x = DatabaseQuery{}
-	mi := &file_agent_v1_agent_proto_msgTypes[85]
+	mi := &file_agent_v1_agent_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7723,7 +7876,7 @@ func (x *DatabaseQuery) String() string {
 func (*DatabaseQuery) ProtoMessage() {}
 
 func (x *DatabaseQuery) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[85]
+	mi := &file_agent_v1_agent_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7736,7 +7889,7 @@ func (x *DatabaseQuery) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseQuery.ProtoReflect.Descriptor instead.
 func (*DatabaseQuery) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{85}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *DatabaseQuery) GetContainerId() string {
@@ -7819,7 +7972,7 @@ type DatabaseQueryResult struct {
 
 func (x *DatabaseQueryResult) Reset() {
 	*x = DatabaseQueryResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[86]
+	mi := &file_agent_v1_agent_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7831,7 +7984,7 @@ func (x *DatabaseQueryResult) String() string {
 func (*DatabaseQueryResult) ProtoMessage() {}
 
 func (x *DatabaseQueryResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[86]
+	mi := &file_agent_v1_agent_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7844,7 +7997,7 @@ func (x *DatabaseQueryResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseQueryResult.ProtoReflect.Descriptor instead.
 func (*DatabaseQueryResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{86}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *DatabaseQueryResult) GetJson() []byte {
@@ -7884,7 +8037,7 @@ type DatabaseControl struct {
 
 func (x *DatabaseControl) Reset() {
 	*x = DatabaseControl{}
-	mi := &file_agent_v1_agent_proto_msgTypes[87]
+	mi := &file_agent_v1_agent_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7896,7 +8049,7 @@ func (x *DatabaseControl) String() string {
 func (*DatabaseControl) ProtoMessage() {}
 
 func (x *DatabaseControl) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[87]
+	mi := &file_agent_v1_agent_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7909,7 +8062,7 @@ func (x *DatabaseControl) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseControl.ProtoReflect.Descriptor instead.
 func (*DatabaseControl) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{87}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *DatabaseControl) GetContainerId() string {
@@ -7994,7 +8147,7 @@ type DatabaseControlResult struct {
 
 func (x *DatabaseControlResult) Reset() {
 	*x = DatabaseControlResult{}
-	mi := &file_agent_v1_agent_proto_msgTypes[88]
+	mi := &file_agent_v1_agent_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8006,7 +8159,7 @@ func (x *DatabaseControlResult) String() string {
 func (*DatabaseControlResult) ProtoMessage() {}
 
 func (x *DatabaseControlResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_agent_proto_msgTypes[88]
+	mi := &file_agent_v1_agent_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8019,7 +8172,7 @@ func (x *DatabaseControlResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseControlResult.ProtoReflect.Descriptor instead.
 func (*DatabaseControlResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_agent_proto_rawDescGZIP(), []int{88}
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *DatabaseControlResult) GetRole() string {
@@ -8114,13 +8267,14 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
 	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12\x14\n" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12\x15\n" +
-	"\x06org_id\x18\x04 \x01(\tR\x05orgId\"\x83\x01\n" +
+	"\x06org_id\x18\x04 \x01(\tR\x05orgId\"\xae\x01\n" +
 	"\fConfigStatus\x12\x18\n" +
 	"\arunning\x18\x01 \x01(\bR\arunning\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\x05R\x04port\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12\x17\n" +
 	"\akv_port\x18\x04 \x01(\x05R\x06kvPort\x12\x16\n" +
-	"\x06queues\x18\x05 \x01(\bR\x06queues\"P\n" +
+	"\x06queues\x18\x05 \x01(\bR\x06queues\x12)\n" +
+	"\x10database_gateway\x18\x06 \x01(\bR\x0fdatabaseGateway\"P\n" +
 	"\n" +
 	"EdgeStatus\x12\x18\n" +
 	"\arunning\x18\x01 \x01(\bR\arunning\x12\x12\n" +
@@ -8437,7 +8591,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06labels\x18\x02 \x03(\v2).berth.agent.v1.EnsureNetwork.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8f\a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb6\a\n" +
 	"\fRunContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12\x14\n" +
@@ -8461,7 +8615,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"kv_gateway\x18\x12 \x01(\bR\tkvGateway\x12*\n" +
 	"\x11cpu_request_milli\x18\x13 \x01(\x05R\x0fcpuRequestMilli\x12\"\n" +
-	"\rlog_max_bytes\x18\x14 \x01(\x03R\vlogMaxBytes\x1a6\n" +
+	"\rlog_max_bytes\x18\x14 \x01(\x03R\vlogMaxBytes\x12%\n" +
+	"\x0edatabase_hosts\x18\x15 \x03(\tR\rdatabaseHosts\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a9\n" +
@@ -8675,7 +8830,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05prune\x18\x02 \x01(\bR\x05prune\x12 \n" +
 	"\fkeep_env_ids\x18\x03 \x03(\tR\n" +
 	"keepEnvIds\x12$\n" +
-	"\x0eremove_env_ids\x18\x04 \x03(\tR\fremoveEnvIds\"\xfa\x02\n" +
+	"\x0eremove_env_ids\x18\x04 \x03(\tR\fremoveEnvIds\"\xb5\x03\n" +
 	"\tEnvConfig\x12\x15\n" +
 	"\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n" +
 	"\n" +
@@ -8689,7 +8844,17 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x02kv\x18\t \x01(\v2\x15.berth.agent.v1.EnvKVR\x02kv\x121\n" +
 	"\x06queues\x18\n" +
 	" \x01(\v2\x19.berth.agent.v1.EnvQueuesR\x06queues\x12%\n" +
-	"\x02d2\x18\v \x01(\v2\x15.berth.agent.v1.EnvD2R\x02d2\"r\n" +
+	"\x02d2\x18\v \x01(\v2\x15.berth.agent.v1.EnvD2R\x02d2\x129\n" +
+	"\tdatabases\x18\f \x03(\v2\x1b.berth.agent.v1.EnvDatabaseR\tdatabases\"\xb5\x01\n" +
+	"\vEnvDatabase\x12\x1d\n" +
+	"\n" +
+	"service_id\x18\x01 \x01(\tR\tserviceId\x12\x12\n" +
+	"\x04port\x18\x02 \x01(\x05R\x04port\x126\n" +
+	"\x17resource_environment_id\x18\x03 \x01(\tR\x15resourceEnvironmentId\x12;\n" +
+	"\bbackends\x18\x04 \x03(\v2\x1f.berth.agent.v1.DatabaseBackendR\bbackends\">\n" +
+	"\x0fDatabaseBackend\x12\x12\n" +
+	"\x04addr\x18\x01 \x01(\tR\x04addr\x12\x17\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"r\n" +
 	"\x05EnvD2\x12\x18\n" +
 	"\abackend\x18\x01 \x01(\tR\abackend\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x126\n" +
@@ -8826,7 +8991,7 @@ func file_agent_v1_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 101)
+var file_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 103)
 var file_agent_v1_agent_proto_goTypes = []any{
 	(LogKind)(0),                  // 0: berth.agent.v1.LogKind
 	(*EnrollRequest)(nil),         // 1: berth.agent.v1.EnrollRequest
@@ -8903,33 +9068,35 @@ var file_agent_v1_agent_proto_goTypes = []any{
 	(*ProxiedService)(nil),        // 72: berth.agent.v1.ProxiedService
 	(*SetConfig)(nil),             // 73: berth.agent.v1.SetConfig
 	(*EnvConfig)(nil),             // 74: berth.agent.v1.EnvConfig
-	(*EnvD2)(nil),                 // 75: berth.agent.v1.EnvD2
-	(*EnvQueues)(nil),             // 76: berth.agent.v1.EnvQueues
-	(*QueueDef)(nil),              // 77: berth.agent.v1.QueueDef
-	(*EnvKV)(nil),                 // 78: berth.agent.v1.EnvKV
-	(*ValkeyExec)(nil),            // 79: berth.agent.v1.ValkeyExec
-	(*ValkeyCommand)(nil),         // 80: berth.agent.v1.ValkeyCommand
-	(*ValkeyResult)(nil),          // 81: berth.agent.v1.ValkeyResult
-	(*ValkeyReply)(nil),           // 82: berth.agent.v1.ValkeyReply
-	(*ConfigTokenHash)(nil),       // 83: berth.agent.v1.ConfigTokenHash
-	(*DatabaseBrowse)(nil),        // 84: berth.agent.v1.DatabaseBrowse
-	(*DatabaseBrowseResult)(nil),  // 85: berth.agent.v1.DatabaseBrowseResult
-	(*DatabaseQuery)(nil),         // 86: berth.agent.v1.DatabaseQuery
-	(*DatabaseQueryResult)(nil),   // 87: berth.agent.v1.DatabaseQueryResult
-	(*DatabaseControl)(nil),       // 88: berth.agent.v1.DatabaseControl
-	(*DatabaseControlResult)(nil), // 89: berth.agent.v1.DatabaseControlResult
-	nil,                           // 90: berth.agent.v1.Heartbeat.RouterRequestsEntry
-	nil,                           // 91: berth.agent.v1.InvokeHTTP.HeadersEntry
-	nil,                           // 92: berth.agent.v1.InvokeHTTPResult.HeadersEntry
-	nil,                           // 93: berth.agent.v1.EnsureNetwork.LabelsEntry
-	nil,                           // 94: berth.agent.v1.RunContainer.EnvEntry
-	nil,                           // 95: berth.agent.v1.RunContainer.LabelsEntry
-	nil,                           // 96: berth.agent.v1.Build.BuildSecretsEntry
-	nil,                           // 97: berth.agent.v1.Build.BuildEnvEntry
-	nil,                           // 98: berth.agent.v1.Build.WorkerFilesEntry
-	nil,                           // 99: berth.agent.v1.Build.WorkerDependenciesEntry
-	nil,                           // 100: berth.agent.v1.RunBackup.DbEnvEntry
-	nil,                           // 101: berth.agent.v1.EnvProxy.LabelsEntry
+	(*EnvDatabase)(nil),           // 75: berth.agent.v1.EnvDatabase
+	(*DatabaseBackend)(nil),       // 76: berth.agent.v1.DatabaseBackend
+	(*EnvD2)(nil),                 // 77: berth.agent.v1.EnvD2
+	(*EnvQueues)(nil),             // 78: berth.agent.v1.EnvQueues
+	(*QueueDef)(nil),              // 79: berth.agent.v1.QueueDef
+	(*EnvKV)(nil),                 // 80: berth.agent.v1.EnvKV
+	(*ValkeyExec)(nil),            // 81: berth.agent.v1.ValkeyExec
+	(*ValkeyCommand)(nil),         // 82: berth.agent.v1.ValkeyCommand
+	(*ValkeyResult)(nil),          // 83: berth.agent.v1.ValkeyResult
+	(*ValkeyReply)(nil),           // 84: berth.agent.v1.ValkeyReply
+	(*ConfigTokenHash)(nil),       // 85: berth.agent.v1.ConfigTokenHash
+	(*DatabaseBrowse)(nil),        // 86: berth.agent.v1.DatabaseBrowse
+	(*DatabaseBrowseResult)(nil),  // 87: berth.agent.v1.DatabaseBrowseResult
+	(*DatabaseQuery)(nil),         // 88: berth.agent.v1.DatabaseQuery
+	(*DatabaseQueryResult)(nil),   // 89: berth.agent.v1.DatabaseQueryResult
+	(*DatabaseControl)(nil),       // 90: berth.agent.v1.DatabaseControl
+	(*DatabaseControlResult)(nil), // 91: berth.agent.v1.DatabaseControlResult
+	nil,                           // 92: berth.agent.v1.Heartbeat.RouterRequestsEntry
+	nil,                           // 93: berth.agent.v1.InvokeHTTP.HeadersEntry
+	nil,                           // 94: berth.agent.v1.InvokeHTTPResult.HeadersEntry
+	nil,                           // 95: berth.agent.v1.EnsureNetwork.LabelsEntry
+	nil,                           // 96: berth.agent.v1.RunContainer.EnvEntry
+	nil,                           // 97: berth.agent.v1.RunContainer.LabelsEntry
+	nil,                           // 98: berth.agent.v1.Build.BuildSecretsEntry
+	nil,                           // 99: berth.agent.v1.Build.BuildEnvEntry
+	nil,                           // 100: berth.agent.v1.Build.WorkerFilesEntry
+	nil,                           // 101: berth.agent.v1.Build.WorkerDependenciesEntry
+	nil,                           // 102: berth.agent.v1.RunBackup.DbEnvEntry
+	nil,                           // 103: berth.agent.v1.EnvProxy.LabelsEntry
 }
 var file_agent_v1_agent_proto_depIdxs = []int32{
 	6,   // 0: berth.agent.v1.AgentMessage.hello:type_name -> berth.agent.v1.Hello
@@ -8943,7 +9110,7 @@ var file_agent_v1_agent_proto_depIdxs = []int32{
 	8,   // 8: berth.agent.v1.Hello.config:type_name -> berth.agent.v1.ConfigStatus
 	7,   // 9: berth.agent.v1.Hello.jobs:type_name -> berth.agent.v1.RunningJob
 	13,  // 10: berth.agent.v1.Heartbeat.containers:type_name -> berth.agent.v1.ContainerStats
-	90,  // 11: berth.agent.v1.Heartbeat.router_requests:type_name -> berth.agent.v1.Heartbeat.RouterRequestsEntry
+	92,  // 11: berth.agent.v1.Heartbeat.router_requests:type_name -> berth.agent.v1.Heartbeat.RouterRequestsEntry
 	9,   // 12: berth.agent.v1.Heartbeat.edge:type_name -> berth.agent.v1.EdgeStatus
 	12,  // 13: berth.agent.v1.Heartbeat.memory:type_name -> berth.agent.v1.MemoryBreakdown
 	18,  // 14: berth.agent.v1.CommandResult.run:type_name -> berth.agent.v1.RunContainerResult
@@ -8954,15 +9121,15 @@ var file_agent_v1_agent_proto_depIdxs = []int32{
 	23,  // 19: berth.agent.v1.CommandResult.mesh:type_name -> berth.agent.v1.MeshResult
 	24,  // 20: berth.agent.v1.CommandResult.env_proxies:type_name -> berth.agent.v1.EnvProxiesResult
 	17,  // 21: berth.agent.v1.CommandResult.remove_volumes:type_name -> berth.agent.v1.RemoveVolumesResult
-	81,  // 22: berth.agent.v1.CommandResult.valkey:type_name -> berth.agent.v1.ValkeyResult
+	83,  // 22: berth.agent.v1.CommandResult.valkey:type_name -> berth.agent.v1.ValkeyResult
 	33,  // 23: berth.agent.v1.CommandResult.invoke_http:type_name -> berth.agent.v1.InvokeHTTPResult
 	35,  // 24: berth.agent.v1.CommandResult.run_job:type_name -> berth.agent.v1.RunJobResult
-	85,  // 25: berth.agent.v1.CommandResult.database_browse:type_name -> berth.agent.v1.DatabaseBrowseResult
-	87,  // 26: berth.agent.v1.CommandResult.database_query:type_name -> berth.agent.v1.DatabaseQueryResult
+	87,  // 25: berth.agent.v1.CommandResult.database_browse:type_name -> berth.agent.v1.DatabaseBrowseResult
+	89,  // 26: berth.agent.v1.CommandResult.database_query:type_name -> berth.agent.v1.DatabaseQueryResult
 	38,  // 27: berth.agent.v1.CommandResult.job_status:type_name -> berth.agent.v1.JobStatus
 	15,  // 28: berth.agent.v1.CommandResult.node_cleanup:type_name -> berth.agent.v1.NodeCleanupResult
 	56,  // 29: berth.agent.v1.CommandResult.pull:type_name -> berth.agent.v1.PullImageResult
-	89,  // 30: berth.agent.v1.CommandResult.database_control:type_name -> berth.agent.v1.DatabaseControlResult
+	91,  // 30: berth.agent.v1.CommandResult.database_control:type_name -> berth.agent.v1.DatabaseControlResult
 	16,  // 31: berth.agent.v1.NodeCleanupResult.orphan_volumes:type_name -> berth.agent.v1.OrphanVolume
 	0,   // 32: berth.agent.v1.LogChunk.kind:type_name -> berth.agent.v1.LogKind
 	46,  // 33: berth.agent.v1.PanelMessage.run:type_name -> berth.agent.v1.RunContainer
@@ -8988,65 +9155,67 @@ var file_agent_v1_agent_proto_depIdxs = []int32{
 	54,  // 53: berth.agent.v1.PanelMessage.remove_network:type_name -> berth.agent.v1.RemoveNetwork
 	73,  // 54: berth.agent.v1.PanelMessage.config:type_name -> berth.agent.v1.SetConfig
 	39,  // 55: berth.agent.v1.PanelMessage.update_agent:type_name -> berth.agent.v1.UpdateAgent
-	79,  // 56: berth.agent.v1.PanelMessage.valkey:type_name -> berth.agent.v1.ValkeyExec
+	81,  // 56: berth.agent.v1.PanelMessage.valkey:type_name -> berth.agent.v1.ValkeyExec
 	32,  // 57: berth.agent.v1.PanelMessage.invoke_http:type_name -> berth.agent.v1.InvokeHTTP
 	34,  // 58: berth.agent.v1.PanelMessage.run_job:type_name -> berth.agent.v1.RunJob
 	36,  // 59: berth.agent.v1.PanelMessage.cancel_job:type_name -> berth.agent.v1.CancelJob
-	84,  // 60: berth.agent.v1.PanelMessage.database_browse:type_name -> berth.agent.v1.DatabaseBrowse
-	86,  // 61: berth.agent.v1.PanelMessage.database_query:type_name -> berth.agent.v1.DatabaseQuery
+	86,  // 60: berth.agent.v1.PanelMessage.database_browse:type_name -> berth.agent.v1.DatabaseBrowse
+	88,  // 61: berth.agent.v1.PanelMessage.database_query:type_name -> berth.agent.v1.DatabaseQuery
 	37,  // 62: berth.agent.v1.PanelMessage.inspect_job:type_name -> berth.agent.v1.InspectJob
 	32,  // 63: berth.agent.v1.PanelMessage.invoke_worker_http:type_name -> berth.agent.v1.InvokeHTTP
 	30,  // 64: berth.agent.v1.PanelMessage.node_cleanup:type_name -> berth.agent.v1.NodeCleanup
 	31,  // 65: berth.agent.v1.PanelMessage.remove_orphan_volume:type_name -> berth.agent.v1.RemoveOrphanVolume
-	88,  // 66: berth.agent.v1.PanelMessage.database_control:type_name -> berth.agent.v1.DatabaseControl
+	90,  // 66: berth.agent.v1.PanelMessage.database_control:type_name -> berth.agent.v1.DatabaseControl
 	29,  // 67: berth.agent.v1.PanelMessage.panel_endpoints:type_name -> berth.agent.v1.SetPanelEndpoints
-	91,  // 68: berth.agent.v1.InvokeHTTP.headers:type_name -> berth.agent.v1.InvokeHTTP.HeadersEntry
-	92,  // 69: berth.agent.v1.InvokeHTTPResult.headers:type_name -> berth.agent.v1.InvokeHTTPResult.HeadersEntry
+	93,  // 68: berth.agent.v1.InvokeHTTP.headers:type_name -> berth.agent.v1.InvokeHTTP.HeadersEntry
+	94,  // 69: berth.agent.v1.InvokeHTTPResult.headers:type_name -> berth.agent.v1.InvokeHTTPResult.HeadersEntry
 	46,  // 70: berth.agent.v1.RunJob.container:type_name -> berth.agent.v1.RunContainer
 	35,  // 71: berth.agent.v1.JobStatus.result:type_name -> berth.agent.v1.RunJobResult
-	93,  // 72: berth.agent.v1.EnsureNetwork.labels:type_name -> berth.agent.v1.EnsureNetwork.LabelsEntry
-	94,  // 73: berth.agent.v1.RunContainer.env:type_name -> berth.agent.v1.RunContainer.EnvEntry
-	95,  // 74: berth.agent.v1.RunContainer.labels:type_name -> berth.agent.v1.RunContainer.LabelsEntry
+	95,  // 72: berth.agent.v1.EnsureNetwork.labels:type_name -> berth.agent.v1.EnsureNetwork.LabelsEntry
+	96,  // 73: berth.agent.v1.RunContainer.env:type_name -> berth.agent.v1.RunContainer.EnvEntry
+	97,  // 74: berth.agent.v1.RunContainer.labels:type_name -> berth.agent.v1.RunContainer.LabelsEntry
 	49,  // 75: berth.agent.v1.RunContainer.volumes:type_name -> berth.agent.v1.VolumeMount
 	50,  // 76: berth.agent.v1.RunContainer.registry_auth:type_name -> berth.agent.v1.RegistryAuth
 	47,  // 77: berth.agent.v1.RunContainer.external_ports:type_name -> berth.agent.v1.ExternalPort
 	47,  // 78: berth.agent.v1.SetExternalAllowlist.external_ports:type_name -> berth.agent.v1.ExternalPort
 	50,  // 79: berth.agent.v1.PullImage.auth:type_name -> berth.agent.v1.RegistryAuth
-	96,  // 80: berth.agent.v1.Build.build_secrets:type_name -> berth.agent.v1.Build.BuildSecretsEntry
-	97,  // 81: berth.agent.v1.Build.build_env:type_name -> berth.agent.v1.Build.BuildEnvEntry
+	98,  // 80: berth.agent.v1.Build.build_secrets:type_name -> berth.agent.v1.Build.BuildSecretsEntry
+	99,  // 81: berth.agent.v1.Build.build_env:type_name -> berth.agent.v1.Build.BuildEnvEntry
 	50,  // 82: berth.agent.v1.Build.push:type_name -> berth.agent.v1.RegistryAuth
-	98,  // 83: berth.agent.v1.Build.worker_files:type_name -> berth.agent.v1.Build.WorkerFilesEntry
-	99,  // 84: berth.agent.v1.Build.worker_dependencies:type_name -> berth.agent.v1.Build.WorkerDependenciesEntry
+	100, // 83: berth.agent.v1.Build.worker_files:type_name -> berth.agent.v1.Build.WorkerFilesEntry
+	101, // 84: berth.agent.v1.Build.worker_dependencies:type_name -> berth.agent.v1.Build.WorkerDependenciesEntry
 	64,  // 85: berth.agent.v1.ApplyRoutes.certs:type_name -> berth.agent.v1.CertFile
 	60,  // 86: berth.agent.v1.ApplyRoutes.edge:type_name -> berth.agent.v1.ApplyEdge
 	61,  // 87: berth.agent.v1.ApplyEdge.hosts:type_name -> berth.agent.v1.EdgeHost
 	62,  // 88: berth.agent.v1.EdgeHost.backends:type_name -> berth.agent.v1.EdgeBackend
 	63,  // 89: berth.agent.v1.EdgeHost.deployment:type_name -> berth.agent.v1.EdgeDeployment
-	100, // 90: berth.agent.v1.RunBackup.db_env:type_name -> berth.agent.v1.RunBackup.DbEnvEntry
+	102, // 90: berth.agent.v1.RunBackup.db_env:type_name -> berth.agent.v1.RunBackup.DbEnvEntry
 	69,  // 91: berth.agent.v1.RunBackup.target:type_name -> berth.agent.v1.S3Target
 	71,  // 92: berth.agent.v1.ApplyEnvProxies.envs:type_name -> berth.agent.v1.EnvProxy
-	101, // 93: berth.agent.v1.EnvProxy.labels:type_name -> berth.agent.v1.EnvProxy.LabelsEntry
+	103, // 93: berth.agent.v1.EnvProxy.labels:type_name -> berth.agent.v1.EnvProxy.LabelsEntry
 	72,  // 94: berth.agent.v1.EnvProxy.services:type_name -> berth.agent.v1.ProxiedService
 	74,  // 95: berth.agent.v1.SetConfig.upsert:type_name -> berth.agent.v1.EnvConfig
-	83,  // 96: berth.agent.v1.EnvConfig.tokens:type_name -> berth.agent.v1.ConfigTokenHash
-	78,  // 97: berth.agent.v1.EnvConfig.kv:type_name -> berth.agent.v1.EnvKV
-	76,  // 98: berth.agent.v1.EnvConfig.queues:type_name -> berth.agent.v1.EnvQueues
-	75,  // 99: berth.agent.v1.EnvConfig.d2:type_name -> berth.agent.v1.EnvD2
-	77,  // 100: berth.agent.v1.EnvQueues.queues:type_name -> berth.agent.v1.QueueDef
-	80,  // 101: berth.agent.v1.ValkeyExec.commands:type_name -> berth.agent.v1.ValkeyCommand
-	82,  // 102: berth.agent.v1.ValkeyResult.replies:type_name -> berth.agent.v1.ValkeyReply
-	82,  // 103: berth.agent.v1.ValkeyReply.array:type_name -> berth.agent.v1.ValkeyReply
-	1,   // 104: berth.agent.v1.EnrollService.Enroll:input_type -> berth.agent.v1.EnrollRequest
-	5,   // 105: berth.agent.v1.AgentService.Connect:input_type -> berth.agent.v1.AgentMessage
-	3,   // 106: berth.agent.v1.AgentService.Renew:input_type -> berth.agent.v1.RenewRequest
-	2,   // 107: berth.agent.v1.EnrollService.Enroll:output_type -> berth.agent.v1.EnrollResponse
-	28,  // 108: berth.agent.v1.AgentService.Connect:output_type -> berth.agent.v1.PanelMessage
-	4,   // 109: berth.agent.v1.AgentService.Renew:output_type -> berth.agent.v1.RenewResponse
-	107, // [107:110] is the sub-list for method output_type
-	104, // [104:107] is the sub-list for method input_type
-	104, // [104:104] is the sub-list for extension type_name
-	104, // [104:104] is the sub-list for extension extendee
-	0,   // [0:104] is the sub-list for field type_name
+	85,  // 96: berth.agent.v1.EnvConfig.tokens:type_name -> berth.agent.v1.ConfigTokenHash
+	80,  // 97: berth.agent.v1.EnvConfig.kv:type_name -> berth.agent.v1.EnvKV
+	78,  // 98: berth.agent.v1.EnvConfig.queues:type_name -> berth.agent.v1.EnvQueues
+	77,  // 99: berth.agent.v1.EnvConfig.d2:type_name -> berth.agent.v1.EnvD2
+	75,  // 100: berth.agent.v1.EnvConfig.databases:type_name -> berth.agent.v1.EnvDatabase
+	76,  // 101: berth.agent.v1.EnvDatabase.backends:type_name -> berth.agent.v1.DatabaseBackend
+	79,  // 102: berth.agent.v1.EnvQueues.queues:type_name -> berth.agent.v1.QueueDef
+	82,  // 103: berth.agent.v1.ValkeyExec.commands:type_name -> berth.agent.v1.ValkeyCommand
+	84,  // 104: berth.agent.v1.ValkeyResult.replies:type_name -> berth.agent.v1.ValkeyReply
+	84,  // 105: berth.agent.v1.ValkeyReply.array:type_name -> berth.agent.v1.ValkeyReply
+	1,   // 106: berth.agent.v1.EnrollService.Enroll:input_type -> berth.agent.v1.EnrollRequest
+	5,   // 107: berth.agent.v1.AgentService.Connect:input_type -> berth.agent.v1.AgentMessage
+	3,   // 108: berth.agent.v1.AgentService.Renew:input_type -> berth.agent.v1.RenewRequest
+	2,   // 109: berth.agent.v1.EnrollService.Enroll:output_type -> berth.agent.v1.EnrollResponse
+	28,  // 110: berth.agent.v1.AgentService.Connect:output_type -> berth.agent.v1.PanelMessage
+	4,   // 111: berth.agent.v1.AgentService.Renew:output_type -> berth.agent.v1.RenewResponse
+	109, // [109:112] is the sub-list for method output_type
+	106, // [106:109] is the sub-list for method input_type
+	106, // [106:106] is the sub-list for extension type_name
+	106, // [106:106] is the sub-list for extension extendee
+	0,   // [0:106] is the sub-list for field type_name
 }
 
 func init() { file_agent_v1_agent_proto_init() }
@@ -9124,7 +9293,7 @@ func file_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_v1_agent_proto_rawDesc), len(file_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   101,
+			NumMessages:   103,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

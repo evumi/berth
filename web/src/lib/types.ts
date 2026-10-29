@@ -691,6 +691,25 @@ export interface DatabaseView extends Service {
   url_variable: string
   /** Every variable linked services get (libSQL: LIBSQL_URL and LIBSQL_AUTH_TOKEN). */
   link_variables?: string[]
+  /** "shared": one copy for all of the project's previews; "environment" or "" (from before
+   * shared previews): one copy per preview. */
+  preview_mode?: PreviewDatabaseMode | ''
+  /** Port previews reach the shared copy at. */
+  preview_gateway_port?: number
+}
+
+export type PreviewDatabaseMode = 'shared' | 'environment'
+
+/** PUT .../services/{s}/preview-database. Entries are "<service id>/<environment id>". */
+export interface PreviewModeChange {
+  mode: PreviewDatabaseMode
+  previous: PreviewDatabaseMode | ''
+  gateway_port: number
+  rewritten: string[]
+  /** Link variables that were edited by hand: left alone. */
+  customized: string[]
+  redeploy: string[]
+  scope_queued: boolean
 }
 
 /** GET .../services/{s}/connection: how to reach a database, inside the environment and from outside. */

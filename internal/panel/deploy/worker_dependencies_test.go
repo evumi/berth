@@ -11,6 +11,9 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
+// previewEnv is a pull request preview; its libSQL dependency is per environment (no mode row).
+var previewEnv = &core.Environment{ID: "preview", ProjectID: "project", Kind: core.EnvPreview}
+
 func TestWorkerDatabaseReadiness(t *testing.T) {
 	for _, scenario := range []string{"unlinked external", "missing deployment", "failed", "other environment", "healthy live", "queued timeout", "live timeout", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -55,7 +58,7 @@ func TestWorkerDatabaseReadiness(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			err := waitWorkerDatabases(ctx, os, svc, "preview", 10*time.Millisecond, time.Millisecond)
+			err := waitWorkerDatabases(ctx, os, svc, previewEnv, 10*time.Millisecond, time.Millisecond)
 			switch scenario {
 			case "unlinked external", "healthy live":
 				if err != nil {
@@ -98,7 +101,7 @@ func TestWorkerDatabaseWaitsForQueuedDeployment(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)
-	go func() { result <- waitWorkerDatabases(ctx, os, svc, "preview", time.Second, time.Millisecond) }()
+	go func() { result <- waitWorkerDatabases(ctx, os, svc, previewEnv, time.Second, time.Millisecond) }()
 	select {
 	case err := <-result:
 		t.Fatalf("returned before dependency ready: %v", err)

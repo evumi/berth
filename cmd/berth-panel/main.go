@@ -507,7 +507,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	gitTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
 	deps := deploy.Deps{
-		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: cron.AgentsWrapper{Inner: objectstorage.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: storageMgr}, Manager: cronMgr}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, InternalURL: c.internalURL, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: hooks,
+		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: cron.AgentsWrapper{Inner: objectstorage.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: storageMgr}, Manager: cronMgr}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, DatabaseHosts: data.dbs.EnvDatabaseHosts, InternalURL: c.internalURL, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: box, Hooks: hooks,
 		GitTokens: gitTokens,
 		LogLimit:  func(ctx context.Context) int64 { return nodecleanup.LogMaxBytes(ctx, db.System()) },
 	}
@@ -566,6 +566,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		}}
 	capMgr.D2 = d2Mgr
 	cfgSync.D2 = d2Mgr
+	// Shared preview databases (ARCHITECTURE "Shared preview databases"): gateway entries ride
+	// on the config push of pull request previews.
+	data.dbs.Push = cfgSync
+	cfgSync.Databases = data.dbs
 	cronMgr.Agents, cronMgr.Orch = orch.Agents(), orch
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
 	// ---- self-update (update.go) ----
