@@ -18,6 +18,7 @@ import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch, Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { cn } from '@/lib/utils'
+import { isClusteredDatabase } from '@/lib/database-cluster'
 
 export const Route = createFileRoute('/o/$org/services/$service/connection')({
   component: ConnectionTab,
@@ -135,6 +136,7 @@ function ConnectionTab() {
   const urlKey = linkVars?.join(', ') ?? links.data?.url_variable ?? conn.data?.internal.url_variable ?? ''
   const nameOf = (id: string) => others.find((s) => s.id === id)?.name ?? services.data?.items.find((s) => s.id === id)?.name ?? id
   const kind = (svc.source.database_kind ?? 'postgres') as DatabaseKind
+  const rolling = isClusteredDatabase(svc) && svc.replicas >= (kind === 'mongodb' ? 3 : 2)
 
   return (
     <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
@@ -161,8 +163,8 @@ function ConnectionTab() {
       </div>
 
       <div className="flex flex-col gap-6">
-        <Callout tone="warn" title={t.db.statefulTitle}>
-          {t.db.statefulBody}
+        <Callout tone={rolling ? 'info' : 'warn'} title={rolling ? t.db.rollingTitle : t.db.statefulTitle}>
+          {rolling ? t.db.rollingBody : isClusteredDatabase(svc) ? t.db.clusterCreateHint : t.db.statefulBody}
         </Callout>
         <Card>
           <CardHeader className="px-5 pt-5" icon={<Link2 />} title={t.db.linksTitle} description={urlKey ? t.db.linksSubtitle(urlKey) : undefined} />

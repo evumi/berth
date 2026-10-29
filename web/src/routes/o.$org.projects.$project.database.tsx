@@ -121,7 +121,7 @@ function NewDatabase() {
               <Field
                 label={t.wizard.serviceName}
                 htmlFor="db-name"
-                hint={t.db.nameHint(serviceSlug(name) || 'db', meta.port)}
+                hint={t.db.nameHint(meta.port)}
                 error={touched && !nameOk ? (taken ? t.db.nameTaken : t.wizard.serviceNameInvalid) : undefined}
               >
                 <Input
@@ -197,7 +197,7 @@ function NewDatabase() {
               </div>
               <div className="flex flex-wrap items-center gap-2 pl-6">
                 <Badge tone="warn">{t.db.statefulBadge}</Badge>
-                <span className="font-desc text-sm text-description">{t.db.statefulBody}</span>
+                <span className="font-desc text-sm text-description">{kind === 'libsql' ? t.db.statefulBody : t.db.clusterCreateHint}</span>
               </div>
             </div>
             {create.error != null && (
