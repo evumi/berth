@@ -115,6 +115,9 @@ func TestRedisClusterRollingHandover(t *testing.T) {
 
 	d2 := e.queue("svc_x", nil)
 	e.wait(d2.ID, core.DeployLive)
+	if log := storedLog(t, e, d2.ID); !strings.Contains(log, "(rolling strategy)") || strings.Contains(log, "(recreate strategy)") {
+		t.Fatalf("cluster deployment reports wrong strategy: %s", log)
+	}
 	if p := e.primaryOf("svc_x"); p != 1 {
 		t.Fatalf("primary %d, want the first replica of the new version", p)
 	}

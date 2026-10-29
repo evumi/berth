@@ -201,6 +201,11 @@ func (r *run) execute(ctx context.Context) error {
 		return errors.New("the service no longer exists")
 	}
 	svc.Defaults()
+	// Defaults applies the shared-volume safety rule. Database members instead use
+	// independent volumes and the replication orchestrator below.
+	if databases.IsCluster(svc) {
+		svc.Strategy = core.StrategyRolling
+	}
 	r.svc = svc
 	env, err := r.os.Environment(ctx, r.dep.EnvironmentID)
 	if err != nil {
