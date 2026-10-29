@@ -806,6 +806,21 @@ export const templates: Template[] = [
     ],
   },
   {
+    id: 'evumi',
+    name: 'Evumi',
+    icon: 'evumi',
+    website: 'https://github.com/evumi/evumi',
+    description: text('注重隐私的网站分析，每个团队一个 DuckDB 数据库，存放在 analytics 卷或 Cloudflare R2。', 'Privacy-friendly web analytics with per-team DuckDB databases in a volume or Cloudflare R2.'),
+    services: ['analytics', 'app'],
+    database: { name: 'evumi-redis', kind: 'redis', link_to: ['app', 'analytics'] },
+    duckdb: { service: 'analytics', mount_path: '/data/analytics', r2: { bucket: 'R2_BUCKET', endpoint: 'R2_ENDPOINT', region: 'R2_REGION', prefix: 'R2_PREFIX', access_key_id: 'R2_ACCESS_KEY_ID', secret_access_key: 'R2_SECRET_ACCESS_KEY' } },
+    variables: [
+      { key: 'APP_URL', description: text('Evumi 的公开地址。', 'Public URL of Evumi.'), required: true },
+      { key: 'BETTER_AUTH_SECRET', description: text('用于签名登录会话的密钥。', 'Secret used to sign login sessions.'), generate: 'secret', required: false },
+      { key: 'R2_BUCKET', description: text('可选，存放 DuckDB 数据库的 R2 bucket。', 'Optional R2 bucket for the DuckDB databases.'), required: false },
+    ],
+  },
+  {
     id: 'vaultwarden',
     name: 'Vaultwarden',
     icon: 'vaultwarden',

@@ -573,6 +573,15 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
     s.stateful = true
     if (b.replicas === undefined) s.replicas = 1
   }
+  // Like the API: DuckDB has one writer and a volume at its mount path.
+  if (s.duckdb) {
+    const d = s.duckdb
+    d.mount_path ||= '/data/duckdb'
+    if (d.storage !== 'r2') delete d.r2
+    else if (d.r2) d.r2.region ||= 'auto'
+    if (!s.volumes?.some((v) => v.mount_path === d.mount_path)) s.volumes = [...(s.volumes ?? []), { name: 'duckdb', mount_path: d.mount_path }]
+    Object.assign(s, { stateful: true, replicas: 1, strategy: 'recreate', volume_overlap: false })
+  }
   if (s.stateful) s.strategy = 'recreate'
   return json(200, s)
 })

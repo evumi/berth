@@ -17,6 +17,7 @@ import (
 	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -46,6 +47,7 @@ type run struct {
 	image               string
 	only                []string // nodes the image exists on (locally built images)
 	vars                map[string]string
+	duckEnv             map[string]string     // platform DuckDB variables, over vars
 	ext                 *store.ExternalAccess // enabled database external access (external.go)
 	ownImage            bool                  // image is in the panel registry and was built by this service
 	userCancelled       atomic.Bool
@@ -237,6 +239,14 @@ func (r *run) execute(ctx context.Context) error {
 	}
 	r.red = r.red.Add(red...)
 	r.vars = vars
+	duckEnv, note, err := duckdb.Env(svc.DuckDB, env, vars)
+	if err != nil {
+		return err
+	}
+	if note != "" {
+		r.logf(ctx, "%s", note)
+	}
+	r.duckEnv = duckEnv
 	if svc.Source.Type == core.SourceWorker {
 		var doc *store.WorkerDocument
 		if svc.Source.WorkerApp() {
@@ -943,6 +953,9 @@ func (r *run) env_() map[string]string {
 			env["BERTH_SQLITE_PATH"] = "/data/worker.sqlite"
 		}
 		env["BERTH_WORKER_REVISION"] = r.dep.CommitSHA
+	}
+	for k, v := range r.duckEnv {
+		env[k] = v
 	}
 	env["BERTH_SERVICE"] = r.svc.Slug
 	env["BERTH_ENVIRONMENT"] = r.env.Name

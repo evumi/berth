@@ -1455,6 +1455,44 @@ WebSocket), data in `/var/lib/sqld`, HTTP health check `GET /health` (no token n
   Hrana write and read with the generated token, no private key in the container env, backup
   through the panel, restore into a second server).
 
+## 16a. DuckDB embedded databases
+
+`internal/panel/duckdb`. DuckDB is a library, not a server: one process opens the files and
+it allows a single writer. So it is not a fifth database container. It is an attachment on
+the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker's SQLite.
+
+- **Single writer.** `duckdb.Normalize` (called from the API's service validation, and so also
+  from compose and template imports) adds or reuses a volume at the mount path and forces
+  `stateful`, one replica, `recreate`, and no `volume_overlap`. The old container stops before
+  the new one opens the database.
+- **Variables.** The deploy run merges `duckdb.Env` over the resolved variables: the data
+  directory and storage, and for R2 the bucket, endpoint, region and prefix. These are the
+  names Evumi reads. The credentials stay ordinary encrypted service variables (§5); they are
+  never platform values, never in the service row, and never in an API field.
+- **Storage target per environment.** With R2 the database lives in the bucket through the
+  `duckdb_object_storage` extension (SlateDB). Two writers on one prefix would corrupt it, so
+  production writes `<prefix>/production` and each preview `<prefix>/preview-<env id>`. These
+  sibling namespaces never contain each other, so garbage collection never overlaps. A preview
+  does not inherit the credentials (rule 7). Without them it falls back to a local database in
+  its own volume and the deployment log says so. Production without them fails before any
+  container starts.
+- **Fixed after the first deploy.** Changing the backing volume name, mount path, storage, bucket, endpoint or
+  prefix (or removing `duckdb`) after any deployment would open an empty database, so the API
+  refuses it. A new service is the way to move the data.
+- **No Berth backups.** A consistent copy needs the owning process (a file copy of a live
+  database plus WAL can tear, and pausing the container was rejected as downtime). So local
+  mode keeps no backups, and durability comes from R2 storage. The UI says so.
+- **Not covered.** Cron jobs cannot target the service (stateful services with volumes are
+  refused). Workers cannot use DuckDB. R2 prefixes of closed previews are not deleted.
+- **Template.** `catalog/evumi.yaml` runs Evumi's `app` (control SQLite, public) and
+  `analytics` (the DuckDB owner, internal, on the `-object-storage` image that ships the
+  extensions) with a linked Redis. CSV/ZIP/CE imports need `/data/imports` shared by both
+  services; Berth volumes are per service, so imports are unavailable.
+- **Proven by**: `internal/panel/duckdb/duckdb_test.go`, `internal/panel/deploy/duckdb_test.go`
+  (production without credentials fails, the environment's prefix and platform values win),
+  `internal/panel/api/duckdb_test.go` (defaults, validation, lock after a deployment),
+  `internal/panel/store/sqlite` CRUD, `internal/panel/templates` (`TestEvumiDuckDB`).
+
 ## 17. Deletion and teardown
 
 `internal/panel/deploy/teardown.go` (orchestrator), `cleanup.go` (the cleanup queue),
@@ -2475,6 +2513,7 @@ pre-existing source retains its unrelated buckets. Failures retain the tombstone
 record for retry. Preview removal purges only that environment's buckets and node replica data.
 Externally configured S3 replica destinations remain user-owned and are not purged.
 
+The Evumi template requires `EVUMI_VERSION`: select a published version with both the base and `-object-storage` images. No release is assumed to exist.
 ## Node cleanup
 
 `internal/panel/nodecleanup` owns platform-wide node maintenance. Settings live in

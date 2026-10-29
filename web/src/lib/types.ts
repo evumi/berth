@@ -214,7 +214,27 @@ export interface Service {
   volumes?: Volume[]
   /** Two copies may mount the volumes at once during a deploy (zero downtime). Never for databases. */
   volume_overlap?: boolean
+  /** Embedded DuckDB database the service opens (one writer: stateful, 1 replica). */
+  duckdb?: DuckDB | null
   created_at: string
+}
+
+export type DuckDBStorage = 'local' | 'r2'
+
+export interface DuckDBR2 {
+  bucket: string
+  /** Host[:port] without a scheme, e.g. ACCOUNT_ID.r2.cloudflarestorage.com. */
+  endpoint: string
+  region: string
+  /** Each environment writes below `<prefix>/production` or `<prefix>/preview-<id>`. */
+  prefix: string
+}
+
+/** Mount path, storage, bucket, endpoint and prefix are fixed once the service has deployed. */
+export interface DuckDB {
+  mount_path: string
+  storage: DuckDBStorage
+  r2?: DuckDBR2
 }
 
 /** Per-environment summary on GET /projects/{p}/services (`environments[]`). */
@@ -253,6 +273,7 @@ export type CreateServiceInput = Partial<
     | 'volumes'
     | 'stateful'
     | 'volume_overlap'
+    | 'duckdb'
   >
 > & { name: string; source: Source; health?: Partial<HealthCheck> }
 
@@ -470,7 +491,7 @@ export interface TemplateVariable {
   key: string
   description: LocalText
   /** Created server side when no value is given. */
-  generate?: 'password' | 'secret' | 'uuid'
+  generate?: 'password' | 'secret' | 'uuid' | 'base64'
   default?: string
   required: boolean
 }
@@ -489,6 +510,8 @@ export interface Template {
   /** Compose service names. */
   services: string[]
   database?: { name: string; kind: DatabaseKind; link_to: string[] }
+  /** Compose service that gets a DuckDB database; R2 names the variables that turn on R2 storage. */
+  duckdb?: { service: string; mount_path?: string; r2?: { bucket: string; endpoint: string; region?: string; prefix: string; access_key_id: string; secret_access_key: string } }
   variables: TemplateVariable[]
 }
 

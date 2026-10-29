@@ -1,0 +1,133 @@
+id: evumi
+name: Evumi
+icon: evumi
+website: https://github.com/evumi/evumi
+description:
+  en: Privacy-friendly web analytics with per-team DuckDB databases, stored in the analytics service's volume or in Cloudflare R2. CSV/ZIP imports are not available yet (they need a volume shared by both services).
+  zh: 注重隐私的网站分析，每个团队一个 DuckDB 数据库，存放在 analytics 服务的卷里或 Cloudflare R2。暂不支持 CSV/ZIP 导入（需要两个服务共享的卷）。
+database:
+  name: evumi-redis
+  kind: redis
+  link_to: [app, analytics]
+duckdb:
+  service: analytics
+  mount_path: /data/analytics
+  r2:
+    bucket: R2_BUCKET
+    endpoint: R2_ENDPOINT
+    region: R2_REGION
+    prefix: R2_PREFIX
+    access_key_id: R2_ACCESS_KEY_ID
+    secret_access_key: R2_SECRET_ACCESS_KEY
+variables:
+  - key: EVUMI_VERSION
+    description:
+      en: Published Evumi version with both base and object-storage image tags. Publish the object-storage release workflow first; no version is assumed available.
+      zh: 已发布且同时提供基础镜像与 object-storage 镜像的 Evumi 版本。请先发布对象存储镜像，不预设可用版本。
+    required: true
+  - key: APP_URL
+    description:
+      en: Public URL of Evumi, e.g. https://analytics.example.com (used for login links and the tracker snippet).
+      zh: Evumi 的公开地址，例如 https://analytics.example.com（用于登录链接和统计脚本）。
+    required: true
+  - key: BETTER_AUTH_SECRET
+    description:
+      en: Secret used to sign login sessions.
+      zh: 用于签名登录会话的密钥。
+    generate: secret
+  - key: INTERNAL_API_SECRET
+    description:
+      en: Secret the app and the analytics service use to talk to each other.
+      zh: app 与 analytics 服务之间通信用的密钥。
+    generate: secret
+  - key: TOKEN_ENCRYPTION_KEY
+    description:
+      en: Key that encrypts stored Google and notification credentials.
+      zh: 加密保存的 Google 与通知凭据的密钥。
+    generate: base64
+  - key: ALLOW_SIGNUP
+    description:
+      en: Allow anyone to sign up (true or false). Keep false and create the first owner from the CLI.
+      zh: 是否允许任何人注册（true 或 false）。建议保持 false，用命令行创建第一个所有者。
+    default: "false"
+  - key: RESEND_API_KEY
+    description:
+      en: Optional Resend API key for email sign-in.
+      zh: 可选，用于邮件登录的 Resend API Key。
+  - key: EMAIL_FROM
+    description:
+      en: Optional sender address for email sign-in, e.g. Evumi <no-reply@example.com>.
+      zh: 可选，邮件登录的发件人，例如 Evumi <no-reply@example.com>。
+  - key: R2_BUCKET
+    description:
+      en: Optional R2 bucket for the DuckDB databases. Leave empty to keep them in the analytics volume (no backups). Cannot be changed after the first deploy.
+      zh: 可选，存放 DuckDB 数据库的 R2 bucket。留空则存在 analytics 卷里（无备份）。首次部署后不能修改。
+  - key: R2_ENDPOINT
+    description:
+      en: R2 endpoint host without https://, e.g. ACCOUNT_ID.r2.cloudflarestorage.com (required with R2_BUCKET).
+      zh: R2 endpoint 主机名，不带 https://，例如 ACCOUNT_ID.r2.cloudflarestorage.com（填了 R2_BUCKET 时必填）。
+  - key: R2_REGION
+    description:
+      en: R2 region.
+      zh: R2 区域。
+    default: auto
+  - key: R2_PREFIX
+    description:
+      en: Object prefix of this instance; each environment writes below its own sub-prefix.
+      zh: 本实例的对象前缀；每个环境写在各自的子前缀下。
+    default: evumi
+  - key: R2_ACCESS_KEY_ID
+    description:
+      en: R2 access key ID (required with R2_BUCKET).
+      zh: R2 Access Key ID（填了 R2_BUCKET 时必填）。
+  - key: R2_SECRET_ACCESS_KEY
+    description:
+      en: R2 secret access key (required with R2_BUCKET).
+      zh: R2 Secret Access Key（填了 R2_BUCKET 时必填）。
+compose: |
+  services:
+    app:
+      image: ghcr.io/evumi/evumi:${EVUMI_VERSION}
+      ports: ["8787"]
+      environment:
+        APP_URL: ${APP_URL}
+        BIND_HOST: 0.0.0.0
+        SQLITE_PATH: /data/control/control.sqlite
+        ANALYTICS_URL: http://analytics:8788
+        IMPORTS_DATA_DIR: /data/imports
+        BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
+        INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
+        TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY}
+        TRUST_PROXY: "true"
+        ALLOW_SIGNUP: ${ALLOW_SIGNUP}
+        RESEND_API_KEY: ${RESEND_API_KEY}
+        EMAIL_FROM: ${EMAIL_FROM}
+      volumes: ["evumi-control:/data/control", "evumi-imports:/data/imports"]
+      depends_on: [analytics]
+      healthcheck:
+        test: ["CMD", "bun", "-e", "const r=await fetch('http://127.0.0.1:8787/health/ready');process.exit(r.ok?0:1)"]
+        interval: 15s
+        start_period: 60s
+      stop_grace_period: 60s
+      mem_limit: 256m
+    analytics:
+      image: ghcr.io/evumi/evumi:${EVUMI_VERSION}-object-storage
+      command: ["bun", "--smol", "run", "apps/analytics/src/index.ts"]
+      expose: ["8788"]
+      environment:
+        ANALYTICS_PORT: "8788"
+        BIND_HOST: 0.0.0.0
+        ANALYTICS_DATA_DIR: /data/analytics
+        IMPORTS_DATA_DIR: /data/imports
+        INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
+        DUCKDB_MEMORY_LIMIT: 128MB
+        DUCKDB_THREADS: "1"
+        DUCKDB_S3_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+        DUCKDB_S3_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      volumes: ["evumi-analytics:/data/analytics"]
+      stop_grace_period: 60s
+      mem_limit: 512m
+  volumes:
+    evumi-control:
+    evumi-imports:
+    evumi-analytics:
