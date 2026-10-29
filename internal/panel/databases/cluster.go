@@ -341,9 +341,17 @@ exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 // stops being the primary has its client connections closed so clients reconnect to the new
 // one. HAProxy expands "${REDIS_PASSWORD}" itself (quoted heredoc), so the password is not
 // written to the file.
+//
+// The demoted primary answers FAILOVER's paused writes with READONLY and keeps answering every
+// later write on its connections that way until it is marked down, so detection must be fast:
+// QUIT is pipelined with INFO so a reply without role:master fails the check as soon as Redis
+// closes the connection (an expect that does not match otherwise waits for "timeout check"),
+// and checks run every 200ms. fall 2 keeps one slow answer from dropping a healthy primary's
+// sessions.
 const haproxyRedisScript = `set -eu
 cfg=/tmp/haproxy.cfg
 cat > $cfg <<'EOF'
+# ` + redisProxyConfig + `
 global
 	maxconn 20000
 resolvers docker
@@ -355,7 +363,7 @@ defaults
 	timeout client 1h
 	timeout server 1h
 	timeout check 1s
-	default-server init-addr none resolvers docker inter 1s fall 1 rise 1 on-marked-down shutdown-sessions
+	default-server init-addr none resolvers docker inter 200ms fall 2 rise 1 on-marked-down shutdown-sessions
 frontend redis
 	bind :6379
 	default_backend primary
@@ -364,10 +372,8 @@ backend primary
 	tcp-check connect
 	tcp-check send "AUTH ${REDIS_PASSWORD}\r\n"
 	tcp-check expect string +OK
-	tcp-check send "INFO replication\r\n"
+	tcp-check send "INFO replication\r\nQUIT\r\n"
 	tcp-check expect string role:master
-	tcp-check send "QUIT\r\n"
-	tcp-check expect string +OK
 EOF
 i=0
 while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
@@ -375,6 +381,21 @@ while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
 	i=$((i + 1))
 done
 exec haproxy -W -db -f $cfg`
+
+// redisProxyConfig is the first line of the HAProxy configuration (a comment). Running proxies
+// are reused across deployments, so the panel reads it back (control op proxy_config) to find a
+// proxy started with an older configuration. Bump it whenever haproxyRedisScript changes how
+// clients are routed.
+const redisProxyConfig = "berth-redis-proxy 2"
+
+// ProxyConfigVersion is what a current proxy of kind reports to proxy_config, or "" when kind's
+// proxies are not versioned.
+func ProxyConfigVersion(kind string) string {
+	if kind == "redis" {
+		return "# " + redisProxyConfig
+	}
+	return ""
+}
 
 // ProxyImage is the image of kind's proxy instances ("" when clients dial members directly).
 func ProxyImage(kind string) string {

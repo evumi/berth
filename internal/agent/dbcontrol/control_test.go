@@ -18,7 +18,7 @@ func TestPlansKeepSecretsOutOfArgv(t *testing.T) {
 	ops := map[string][]string{
 		"postgres": {"status", "unfence", "fence", "promote", "follow", "proxy_pause", "proxy_resume", "proxy_primary"},
 		"mysql":    {"status", "fence", "promote", "follow", "clone", "proxy_pause", "proxy_resume"},
-		"redis":    {"status", "fence", "handover", "promote", "follow"},
+		"redis":    {"status", "fence", "handover", "promote", "follow", "proxy_config"},
 		"mongodb":  {"status", "rs_sync", "promote"},
 	}
 	for kind, list := range ops {
@@ -108,6 +108,20 @@ func TestParse(t *testing.T) {
 	}
 	if _, err := parsePgStatus([]byte("ERROR")); err == nil {
 		t.Error("garbage parsed")
+	}
+}
+
+func TestRedisProxyConfigReadsVersionLine(t *testing.T) {
+	p, err := plan(&agentpb.DatabaseControl{Kind: "redis", Op: "proxy_config"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 1 || strings.Join(p.steps[0].argv, " ") != "sed -n 1p "+haproxyConfig || len(p.steps[0].env) != 0 {
+		t.Fatalf("steps %+v", p.steps)
+	}
+	r, err := p.parse([]byte("# berth-redis-proxy 2\n"))
+	if err != nil || r.GetPosition() != "# berth-redis-proxy 2" {
+		t.Fatalf("parse %+v %v", r, err)
 	}
 }
 

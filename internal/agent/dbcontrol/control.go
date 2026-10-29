@@ -416,7 +416,18 @@ func redisCLI(env map[string]string, timeout time.Duration, args ...string) step
 		env: []string{"REDISCLI_AUTH=" + env["REDIS_PASSWORD"]}, timeout: timeout}
 }
 
+// haproxyConfig must match the cfg path of databases.haproxyRedisScript.
+const haproxyConfig = "/tmp/haproxy.cfg"
+
 func planRedis(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
+	if q.GetOp() == "proxy_config" {
+		// On the HAProxy proxy: the configuration's first line names its version, so the panel
+		// can replace a proxy started with an older one.
+		return &op{steps: []step{{argv: []string{"sed", "-n", "1p", haproxyConfig}, timeout: 5 * time.Second}},
+			parse: func(out []byte) (*agentpb.DatabaseControlResult, error) {
+				return &agentpb.DatabaseControlResult{Position: strings.TrimSpace(string(out))}, nil
+			}}, nil
+	}
 	status := redisCLI(env, 10*time.Second, "INFO", "replication")
 	switch q.GetOp() {
 	case "status", "fence":

@@ -1631,7 +1631,20 @@ to four replicas (`service.replicas` = members, 1-5; MongoDB accepts 1 or 3-5 vo
     replicas follow it. Existing data directories start read-only even when persisted flags
     say otherwise; only an explicit control operation opens the confirmed primary for writes.
   - Redis: `FAILOVER TO` on the old primary (writes pause, the target catches up and takes
-    over; Redis rolls it back itself after 15 s), then the other replicas follow it.
+    over; Redis rolls it back itself after 15 s), then the other replicas follow it. The pause
+    lasts until the target's next replication ACK (up to about 1 s). HAProxy cannot hold or
+    move a TCP session, so what clients see is bounded, not hidden: a write still paused on the
+    old primary when it turns into a replica is answered `-READONLY` (Redis re-runs postponed
+    commands after the switch and rejects writes on a replica; the command was not executed),
+    and so is every further write on that connection until HAProxy marks the old primary down
+    and closes its sessions (`on-marked-down shutdown-sessions`). The check pipelines `QUIT`
+    after `INFO replication`, so a reply without `role:master` fails as soon as Redis closes
+    the connection, and runs every 200 ms (`fall 2`, `rise 1`): the old primary leaves and the
+    new one joins within about 0.5 s, during which a new connection can reach either member
+    (or, briefly, none). Proxies are reused across deployments, so the configuration's first
+    line carries a version (`databases.ProxyConfigVersion`, read with control op
+    `proxy_config`); a proxy started with an older one is replaced before the switchover, which
+    closes its client sessions once. A proxy whose version cannot be read is kept.
   - MongoDB: `replSetStepUp` on the target; drivers retry writes across the election.
 - **Uncertain promotion**: Postgres and MySQL persist a pending promotion before fencing.
   A lost reply is resolved by querying the target's live role. If it cannot be confirmed ready
@@ -1655,8 +1668,15 @@ to four replicas (`service.replicas` = members, 1-5; MongoDB accepts 1 or 3-5 vo
 - **Limits**: ordinary deployments and settings updates reuse proxies with unchanged port
   bindings. Changing or removing a published port requires proxy replacement and can disconnect
   sessions; its host port has one owner. Proxies retained after scale-down continue using node
-  resources to preserve existing sessions. Redis connections also
-  reconnect when HAProxy detects a primary change. MongoDB external drivers must be able to
+  resources to preserve existing sessions. Redis clients are not transparent across a
+  switchover: they must reconnect after the proxy closes their connection, and retry a command
+  rejected with `READONLY` (or `-UNBLOCKED`, `EXECABORT ... READONLY`) on a new connection.
+  That retry is safe even for `INCR`/`LPUSH`, because the rejection proves the command did not
+  run; a command whose connection closed with no reply has an unknown outcome in general and
+  only idempotent ones should be retried blindly. Blocked `BLPOP`-style calls on the old
+  primary get `-UNBLOCKED`; subscribers must resubscribe and miss messages published meanwhile.
+  Truly hiding the switch needs a RESP-aware proxy that holds and replays commands; HAProxy in
+  TCP mode cannot. MongoDB external drivers must be able to
   resolve and reach the replica-set member addresses advertised by the server. MongoDB members
   use the generated `MONGO_REPLICA_KEY` variable for internal authentication.
 - **Not in this version**: automatic failover when the primary's node fails (the primary changes

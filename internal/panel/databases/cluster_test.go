@@ -148,3 +148,49 @@ func TestMemberStartupSafety(t *testing.T) {
 		t.Fatal("primary restart clears persistent fence")
 	}
 }
+
+// The Redis proxy's check decides how long clients stay on a demoted primary after FAILOVER
+// (every write there is answered READONLY): it must close its connection so a reply without
+// role:master fails at once instead of after "timeout check", and run often.
+func TestRedisProxyDetectsDemotionFast(t *testing.T) {
+	cfg := t.TempDir() + "/haproxy.cfg"
+	script := strings.Replace(haproxyRedisScript, "cfg=/tmp/haproxy.cfg", "cfg="+cfg, 1)
+	script = strings.Replace(script, "exec haproxy -W -db -f $cfg", "cat $cfg", 1)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"BERTH_SLUG=rd", "BERTH_MAX_ORDINAL=2", "PATH=/usr/bin:/bin"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(out), "\n")
+	if lines[0] != ProxyConfigVersion("redis") {
+		t.Fatalf("first line %q, want the version %q", lines[0], ProxyConfigVersion("redis"))
+	}
+	var checks []string
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "default-server ") {
+			for _, want := range []string{" inter 200ms ", " fall 2 ", " rise 1 ", " on-marked-down shutdown-sessions"} {
+				if !strings.Contains(l+" ", want) {
+					t.Errorf("default-server %q lacks %q", l, want)
+				}
+			}
+		}
+		if strings.HasPrefix(l, "tcp-check ") {
+			checks = append(checks, l)
+		}
+	}
+	want := []string{
+		"tcp-check connect",
+		`tcp-check send "AUTH ${REDIS_PASSWORD}\r\n"`,
+		"tcp-check expect string +OK",
+		`tcp-check send "INFO replication\r\nQUIT\r\n"`,
+		"tcp-check expect string role:master",
+	}
+	if !reflect.DeepEqual(checks, want) {
+		t.Fatalf("checks\n got %q\nwant %q", checks, want)
+	}
+	if !strings.Contains(string(out), "server m0 rd--m0:6379 check\n") || !strings.Contains(string(out), "server m1 rd--m1:6379 check\n") {
+		t.Fatalf("servers missing:\n%s", out)
+	}
+}

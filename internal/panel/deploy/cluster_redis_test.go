@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -150,6 +151,83 @@ func TestRedisClusterRollingHandover(t *testing.T) {
 	}
 	if got := e.dep(d1.ID).Status; got != core.DeploySuperseded {
 		t.Fatalf("previous deployment %s", got)
+	}
+}
+
+// Proxies are reused across deployments, so one started with an older HAProxy configuration
+// (slower primary detection) is replaced before the switchover relies on it. Current proxies
+// are kept, and a proxy whose configuration cannot be read is kept too.
+func TestRedisClusterReplacesOutdatedProxies(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		answer   func(m *agentpb.PanelMessage) (*agentpb.CommandResult, error)
+		replaced bool
+	}{
+		{"older configuration", func(m *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: &agentpb.DatabaseControlResult{Position: "global"}}}, nil
+		}, true},
+		{"current configuration", nil, false},
+		{"unreadable", func(*agentpb.PanelMessage) (*agentpb.CommandResult, error) { return nil, errors.New("exec failed") }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, 2)
+			redisCluster(e, "svc_x", 2)
+			d1 := e.queue("svc_x", nil)
+			e.wait(d1.ID, core.DeployLive)
+			e.agents.reset()
+			handover := handoverHook(e, "svc_x")
+			var mu sync.Mutex
+			var order []string
+			e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+				mu.Lock()
+				if r := m.GetRun(); r != nil && r.GetImage() == databases.HAProxyImage {
+					order = append(order, "proxy")
+				}
+				if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "handover" {
+					order = append(order, "handover")
+				}
+				mu.Unlock()
+				if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_config" && tc.answer != nil {
+					res, err := tc.answer(m)
+					return res, err, true
+				}
+				return handover(node, m)
+			})
+
+			d2 := e.queue("svc_x", nil)
+			e.wait(d2.ID, core.DeployLive)
+			if p := e.primaryOf("svc_x"); p != 1 {
+				t.Fatalf("primary %d", p)
+			}
+			proxies := e.live("svc_x")[databases.ProxyMember]
+			if len(proxies) != 2 {
+				t.Fatalf("proxies %+v", proxies)
+			}
+			want := d1.ID
+			if tc.replaced {
+				want = d2.ID
+			}
+			for _, p := range proxies {
+				if p.DeploymentID != want {
+					t.Fatalf("proxy %+v, want deployment %s", p, want)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.replaced && !slices.Equal(order, []string{"proxy", "proxy", "handover"}) {
+				t.Fatalf("outdated proxies must be replaced before the switchover: %v", order)
+			}
+			if !tc.replaced && !slices.Equal(order, []string{"handover"}) {
+				t.Fatalf("current proxies must be kept: %v", order)
+			}
+			evs := e.events(d2.ID)
+			if got := strings.Contains(evs, "older configuration and is replaced"); got != tc.replaced {
+				t.Fatalf("replacement event %v:\n%s", got, evs)
+			}
+			if !strings.Contains(evs, "answered READONLY (it was not executed)") || strings.Contains(evs, "the proxies hold queries") {
+				t.Fatalf("switchover event misstates what Redis clients see:\n%s", evs)
+			}
+		})
 	}
 }
 

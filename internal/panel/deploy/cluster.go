@@ -843,11 +843,15 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		if wantsPort && !foundPort {
 			bindingMatches = false
 		}
-		if old != nil && bindingMatches {
+		outdated := old != nil && bindingMatches && c.proxyOutdated(ctx, old)
+		if old != nil && bindingMatches && !outdated {
 			if err := c.serve(ctx, old); err != nil {
 				return err
 			}
 			continue
+		}
+		if outdated {
+			r.event(ctx, "", fmt.Sprintf("The database proxy on node %s runs an older configuration and is replaced; its client connections are closed once and must reconnect.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
 		}
 		var replace []string
 		if old := c.proxies[id]; old != nil {
@@ -896,6 +900,22 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// proxyOutdated reports whether a running proxy was started with an older configuration than
+// databases.ProxyConfigVersion. A proxy that cannot be read is kept: replacing it closes its
+// client sessions.
+func (c *cluster) proxyOutdated(ctx context.Context, p *core.Instance) bool {
+	want := databases.ProxyConfigVersion(c.kind)
+	if want == "" {
+		return false
+	}
+	res, err := c.control(ctx, p, "proxy_config", "", "")
+	if err != nil {
+		c.r.event(ctx, "", "Warning: the configuration of database proxy "+p.ID+" could not be read, so it is kept: "+c.r.red.String(humanize(err)))
+		return false
+	}
+	return res.GetPosition() != want
 }
 
 // retire drains an old proxy (its clients finish on it while new ones reach the new proxy)
@@ -950,7 +970,11 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; the proxies hold queries meanwhile.", p, to))
+	if c.kind == "redis" {
+		r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; Redis pauses writes until member %d has caught up, and a write still waiting when the switch happens is answered READONLY (it was not executed).", p, to, to))
+	} else {
+		r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; the proxies hold queries meanwhile.", p, to))
+	}
 	if err := c.eng.switchover(ctx, c, to); err != nil {
 		return fmt.Errorf("switchover to member %d: %w", to, err)
 	}
