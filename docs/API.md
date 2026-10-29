@@ -62,6 +62,54 @@ the owner on a fresh browser gets in after at most 30 s during an attack; a brow
 known-device cookie for that email skips the per-email cap entirely (its own pair backoff still
 applies).
 
+## Platform accounts and email
+
+Registration is disabled by default. Platform administrators (owners of the first org) manage
+these settings; other org owners cannot change registration, list platform users, or reset
+another user's password. All authenticated writes require session + CSRF. Email keys are
+write-only and encrypted with the panel master key. All responses are `no-store`.
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/auth/registration` | Public `{allow_registration}` |
+| POST | `/auth/register` | `{email, password, name, org_name}` → 201 `{user, org}` and session cookies; 403 when registration is closed. Creates a separate team, never platform-admin privileges. Initial setup must be completed first |
+| GET / PATCH | `/platform/accounts` | Admin: `{allow_registration}`; persisted, effective immediately; audited `platform.registration.update` |
+| GET | `/platform/accounts/users?search=&offset=0&limit=50` | Admin: `{items: User[], has_more}`; search by name/email, limit 1–100. No password hashes |
+| POST | `/platform/accounts/users/{user}/reset-password` | Admin: `{send_email: bool}` → 201 `{url, expires_at, delivery}`. New one-hour link invalidates previous reset links for this user. Does not change the password until used |
+| POST | `/auth/reset-password` | Public: `{token, password}`. Atomically consumes the token, changes the password and revokes all sessions; 204. Invalid/expired/used token → 404. Open terminals recheck immediately. No automatic login |
+| GET / PUT | `/platform/mail` | Admin: `{enabled, provider: "resend", from, reply_to, key_set}`. PUT accepts these fields except `key_set`, plus optional `api_key`: omitted keeps it; empty clears it. Enabling requires a sender and key. Only Resend is supported in UI configuration |
+| POST | `/platform/mail/test` | Admin: sends a test to the current admin's email using saved settings; 204 if accepted, 503 if delivery fails |
+
+Account links carry credentials in URL **fragments**, removed from browser history after the
+page reads them. Only SHA-256 hashes are stored. Link responses appear once, never in list
+APIs, query caches, logs or audit metadata. `delivery` is `sent` (Resend accepted the message,
+not proof of inbox delivery), `failed`, or `not_requested`. A failed email does not invalidate
+the link; copy it manually or generate another. Absolute email links use the configured panel
+URL, never request Host. Without a configured URL, links are relative and email delivery fails
+explicitly; the UI can still copy an absolute link using its current origin.
+
+Public registration, invite inspection/acceptance and reset use the login limiter's client and
+network budgets (10 initial attempts per action/client before backoff). Invitation creation,
+renewal, reset-link generation and test email share a 20-action/5-minute per-user cap. Provider
+responses never flow into logs or API errors. Resend delivery has a 15-second timeout and does
+not follow redirects. Runtime notification emails use enabled Resend settings; existing SMTP
+flags remain a legacy fallback for notifications only.
+
+## Invitations
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/orgs/{org}/invitations` | Owner: `{items: [{id, org_id, email, role, status, created_at, expires_at}], email_enabled}`. Pending and expired invitations; accepted/revoked rows are excluded |
+| POST | `/orgs/{org}/invitations` | Owner: `{email, role, send_email}` → 201 `{invitation, url, expires_at, delivery}`; seven-day single-use invitation. Existing membership or pending invitation for the email → 409 |
+| POST | `/orgs/{org}/invitations/{invitation}/renew` | Owner: `{send_email}` → new link and seven-day expiry; old link invalidated. Can renew expired invitations, not accepted/revoked ones |
+| DELETE | `/orgs/{org}/invitations/{invitation}` | Owner: revoke pending/expired invitation; 204 |
+| POST | `/auth/invitations/inspect` | Public: `{org, token}` → `{email, role, org_name, existing_user, expires_at}`; invalid/expired/used/revoked → 404 |
+| POST | `/auth/invitations/accept` | Public: `{org, token, name, password}` → `{org_id, user}` and session cookies. New users choose name/password even when public registration is off. Existing users must verify their current password; name/password are never overwritten. Existing membership retains its role |
+
+Every invitation lookup/mutation is org-scoped, including public lookup by token. Acceptance
+consumes the invitation and creates the account/membership in one transaction. Invitation
+create/renew/revoke/accept and password-reset issue/completion are audited without credentials.
+
 ## Org
 
 | Method | Path | Body / notes |
@@ -70,7 +118,7 @@ applies).
 | GET | `/orgs/{org}/quota` | viewer: effective `limits`, platform `defaults`, this org's configured `usage`, and a tenant-safe cluster `capacity` summary (below). No other org's services or allocations are returned |
 | PATCH | `/orgs/{org}` | owner: `{name?, terminal_for_members?}`; quota fields (`max_services`, `max_memory_mb`, `max_cpu_milli`, `max_previews`) need a platform admin. Only the fields sent are written, so concurrent PATCHes of different fields do not undo each other. Audited as `org.update` with meta `{"changes": {"<field>": {"old": ..., "new": ...}}}` for each field whose value changed. Turning `terminal_for_members` off ends members' open terminals at once |
 | GET | `/orgs/{org}/members` | list of `{user, role}` |
-| POST | `/orgs/{org}/members` | owner: `{email, role}` → 201 `{user, role}`; the user must exist (404 `not_found` otherwise; invites later), 409 if already a member |
+| POST | `/orgs/{org}/members` | owner: `{email, role}` → 201 `{user, role}`; the user must exist (404 `not_found` otherwise; use invitations below for new users), 409 if already a member |
 | PATCH | `/orgs/{org}/members/{user}` | owner: `{role}` → `{user, role}`; `{user}` is the user id; the last owner cannot be demoted (409). Open terminals of that user in the org that the new role does not allow end at once |
 | DELETE | `/orgs/{org}/members/{user}` | owner; the user's open terminals in the org end at once |
 | GET | `/orgs/{org}/audit?before=&limit=` | owner: newest first, `limit` 1–200 (default 50). Items `{id, org_id, actor_id, action, target, meta?, at}`; `meta` is a JSON string. When a full page comes back, `next` is an opaque cursor (the last entry's time and id) to pass as `before` for the following page; entries that share a timestamp are neither skipped nor repeated. `before` also accepts an RFC 3339 time (entries strictly older; kept for older clients). A malformed `before` is 422 `invalid` |
@@ -1029,7 +1077,7 @@ are errors, never a silent return to fixed 32 GiB/32 CPU limits.
 | `webhook` | `url` (secret), `signing_secret` (≥ 16 chars, secret). `POST` JSON `{event, org_id, project, service, service_id, environment, deployment_id, node, hostname, title, message, at}` with headers `X-Berth-Event`, `X-Berth-Timestamp` (unix seconds) and `X-Berth-Signature: sha256=<hex HMAC-SHA256(signing_secret, "<timestamp>.<body>")>` |
 | `slack` | `url`: the incoming webhook URL (secret, https) |
 | `telegram` | `bot_token` (secret), `target`: numeric chat id or `@channel` |
-| `email` | `target`: one address; sent through the panel's SMTP relay (`--smtp-host`, `--smtp-port`, `--smtp-user`, `--smtp-from`, password in `BERTH_SMTP_PASSWORD`); not available without it |
+| `email` | `target`: one address; uses enabled platform Resend settings first, otherwise the panel's legacy SMTP relay (`--smtp-host`, `--smtp-port`, `--smtp-user`, `--smtp-from`, password in `BERTH_SMTP_PASSWORD`); not available without it |
 
 Events (`events` empty = all): `deployment.failed`, `deployment.live`, `container.crash_loop`
 (an instance exits more than 3 times in 5 minutes; at most one notice per instance per 30

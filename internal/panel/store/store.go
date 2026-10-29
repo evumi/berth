@@ -33,6 +33,9 @@ type SystemStore interface {
 	UserByID(ctx context.Context, id string) (*core.User, error)
 	UserByEmail(ctx context.Context, email string) (*core.User, error)
 	CountUsers(ctx context.Context) (int, error)
+	ListUsers(ctx context.Context, search string, limit, offset int) ([]core.User, error)
+	PutPasswordReset(ctx context.Context, userID string, hash []byte, expires time.Time) error
+	ResetPassword(ctx context.Context, tokenHash []byte, passwordHash string, at time.Time) (string, error)
 	// FirstOrgID is the org created by /setup; its owners are platform admins.
 	FirstOrgID(ctx context.Context) (string, error)
 
@@ -244,6 +247,12 @@ type OrgStore interface {
 	UpdateOrg(ctx context.Context, u OrgUpdate) error
 
 	Members(ctx context.Context) ([]core.Membership, []core.User, error)
+	CreateInvitation(ctx context.Context, invite *core.Invitation) error
+	Invitations(ctx context.Context) ([]core.Invitation, error)
+	Invitation(ctx context.Context, id string) (*core.Invitation, error)
+	InvitationByToken(ctx context.Context, hash []byte, at time.Time) (*core.Invitation, error)
+	RotateInvitation(ctx context.Context, id string, hash []byte, expires time.Time) error
+	FinishInvitation(ctx context.Context, id, status string) error
 	AddMember(ctx context.Context, userID string, role core.Role) error
 	SetMemberRole(ctx context.Context, userID string, role core.Role) error
 	RemoveMember(ctx context.Context, userID string) error

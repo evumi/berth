@@ -1,4 +1,5 @@
 import { installNodeCleanupMock } from './node-cleanup'
+import { installAccountsMock } from './accounts'
 import { installWorkerMock } from './worker'
 import { blogAppFiles } from './worker-app'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
@@ -71,6 +72,7 @@ const on = (method: string, pattern: string, h: Handler) =>
   routes.push([method, new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), h])
 
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
+installAccountsMock(on, platformAdmin)
 
 let idSeq = 1000
 const rid = (p: string) => `${p}_${(idSeq++).toString(36)}${Math.random().toString(36).slice(2, 10)}`
@@ -2506,7 +2508,7 @@ export async function mockFetch(input: string, init: RequestInit): Promise<Respo
   const path = url.pathname.slice(BASE.length)
   const method = (init.method ?? 'GET').toUpperCase()
   await new Promise((r) => setTimeout(r, 120 + Math.random() * 200))
-  const open = path === '/setup' || path === '/auth/login'
+  const open = path === '/setup' || path === '/auth/login' || path === '/auth/registration'
   if (!open && !loggedIn) return err(401, 'unauthorized', 'not signed in')
   if (method !== 'GET' && !open && !(init.headers as Record<string, string>)?.['X-Berth-CSRF'])
     return err(403, 'forbidden', 'missing CSRF header')

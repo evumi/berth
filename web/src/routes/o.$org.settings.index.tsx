@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
@@ -32,6 +33,7 @@ export const Route = createFileRoute('/o/$org/settings/')({
   validateSearch: (s: Record<string, unknown>): SettingsSearch => githubReturnSearch(s),
   loader: ({ context, params }) => context.queryClient.ensureQueryData(q.org(params.org)),
   ...pageDefaults,
+  pendingComponent: SettingsSkeleton,
   component: OrgSettingsPage,
 })
 

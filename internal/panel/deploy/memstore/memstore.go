@@ -28,6 +28,8 @@ type Store struct {
 	githubDeployments map[string]*store.GitHubDeployment
 	mu                sync.Mutex
 
+	invitations    map[string]*core.Invitation
+	passwordResets map[string]passwordReset
 	users          map[string]*core.User
 	sessions       map[string]sessionRow
 	orgs           map[string]*core.Org

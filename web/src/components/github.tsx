@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { SettingsSkeleton } from './settings-skeleton'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Building2,
@@ -234,7 +235,7 @@ export function CreateGitHubAppForm({ org, compact }: { org: string; compact?: b
       else toastError(t, e)
     },
   })
-  if (status.isPending) return <Skeleton className="m-5 h-24" />
+  if (status.isPending) return <SettingsSkeleton embedded />
   if (status.isError) return <ErrorState className="m-4" error={status.error} onRetry={() => status.refetch()} />
   const s = status.data
   const otherOrigin = typeof window !== 'undefined' && s.panel_url && !s.panel_url.startsWith(window.location.origin)
@@ -826,7 +827,7 @@ export function PlatformGitHubSection({ org, returned }: { org: string; returned
         </div>
       )}
       {status.isPending ? (
-        <Skeleton className="m-5 h-24" />
+        <SettingsSkeleton embedded />
       ) : unavailable ? (
         <div className="p-5">
           <Callout>{t.githubApp.errorReasons.unavailable}</Callout>

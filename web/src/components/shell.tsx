@@ -551,7 +551,10 @@ function useOrgTabs(org: string): TabItem[] {
       { to: '/o/$org/settings/backups', label: t.orgSettings.tabs.backups, icon: Archive, nested: true },
     )
   if (role === 'owner') items.push({ to: '/o/$org/settings/registry-credentials', label: t.remoteBuild.registries, icon: SlidersHorizontal, nested: true })
-  if (me.platform_admin) items.push({ to: '/o/$org/settings/platform', label: t.orgSettings.tabs.platform, icon: Globe, nested: true })
+  if (me.platform_admin) items.push(
+    { to: '/o/$org/settings/platform', label: t.orgSettings.tabs.platform, icon: Globe, nested: true },
+    { to: '/o/$org/settings/system', label: t.orgSettings.tabs.system, icon: Settings, nested: true },
+  )
   return items
 }
 

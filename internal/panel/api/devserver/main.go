@@ -48,6 +48,7 @@ import (
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
@@ -107,7 +108,7 @@ func run() error {
 	// P2 collaborators work without agents, except that a backup needs a running database
 	// instance (there is none here, so it answers 422 like a real panel would).
 	dbs := &databases.Manager{Store: db, Secrets: box}
-	notifier := notify.New(notify.Config{Log: log.With("component", "notify")}, db, box)
+	notifier := notify.New(notify.Config{Log: log.With("component", "notify"), Mailer: mailer.New(db, box)}, db, box)
 	// The devserver has no real storage or DNS: every backup endpoint "resolves" to one public
 	// address so the save-time address check passes offline.
 	bk := backups.New(backups.Config{Log: log.With("component", "backups"),

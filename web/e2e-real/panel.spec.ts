@@ -209,23 +209,24 @@ test('add a custom domain', async () => {
 test('members: add the seeded user and change the role', async () => {
   await page.goto(`/o/${orgId}/members`)
   await expect(page.getByRole('heading', { name: 'Members' })).toBeVisible()
-  await page.getByRole('button', { name: 'Add member' }).click()
-  await page.getByLabel('Email').fill(SEED.email)
-  await page.getByRole('dialog').getByRole('button', { name: 'Add', exact: true }).click()
-  await expect(page.getByRole('dialog')).toBeHidden()
+  // Keep coverage of the existing direct-add API; invitation acceptance is covered in accounts.spec.ts.
+  const csrf = (await page.context().cookies()).find((c) => c.name === 'berth_csrf')!.value
+  const added = await page.request.post(`/api/v1/orgs/${orgId}/members`, {headers: {'X-Berth-CSRF': csrf}, data: {email: SEED.email, role: 'member'}})
+  expect(added.status()).toBe(201)
+  await page.reload()
   const row = page.getByRole('row').filter({ hasText: SEED.email })
   await expect(row).toBeVisible()
   await expect(row.getByRole('combobox')).toHaveValue('member')
   await row.getByRole('combobox').selectOption('viewer')
   await page.reload()
   await expect(page.getByRole('row').filter({ hasText: SEED.email }).getByRole('combobox')).toHaveValue('viewer')
-  // Adding an unknown user explains itself.
-  await page.getByRole('button', { name: 'Add member' }).click()
-  await page.getByLabel('Email').fill('nobody@example.com')
-  await page.getByRole('dialog').getByRole('button', { name: 'Add', exact: true }).click()
-  await expect(page.getByRole('dialog').getByText('We could not find that', { exact: false })).toBeVisible()
-  await shot('12-members-unknown-user')
-  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+  // A new email now gets a usable invitation instead of an account-not-found error.
+  await page.getByRole('button', { name: 'Invite member' }).click()
+  await page.getByRole('dialog').getByLabel('Email').fill('nobody@example.com')
+  await page.getByRole('dialog').getByRole('button', { name: 'Invite member' }).click()
+  await expect(page.getByRole('dialog').getByLabel('Link created')).toHaveValue(/invite#.*token=/)
+  await shot('12-members-invitation')
+  await page.getByRole('dialog').getByRole('button', { name: 'Done' }).click()
   await shot('13-members')
 })
 

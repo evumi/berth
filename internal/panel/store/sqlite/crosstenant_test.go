@@ -48,10 +48,31 @@ func TestCrossTenant(t *testing.T) {
 		}
 	}
 
+	invite := &core.Invitation{ID: "inv_alpha", Email: "invited@example.com", Role: core.RoleMember, TokenHash: []byte("alpha-hash"), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	must(t, db.Org(a.org.ID).CreateInvitation(ctx, invite))
 	cases := map[string]func(t *testing.T){
-		"WorkerDocument": func(t *testing.T) { _, err := sb.WorkerDocument(ctx, a.project.ID); notFound(t, err) },
-		"WorkerRevision": func(t *testing.T) { _, err := sb.WorkerRevision(ctx, a.project.ID, "r1"); notFound(t, err) },
-		"WorkerVersions": func(t *testing.T) { _, err := sb.WorkerVersions(ctx, a.project.ID, 10); notFound(t, err) },
+		"CreateInvitation": func(t *testing.T) {
+			i := &core.Invitation{ID: "inv_bravo", OrgID: a.org.ID, Email: "bravo@example.com", Role: core.RoleViewer, TokenHash: []byte("bravo-hash"), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+			must(t, sb.CreateInvitation(ctx, i))
+			if i.OrgID != b.org.ID {
+				t.Fatal("invitation escaped scope")
+			}
+			_, err := db.Org(a.org.ID).Invitation(ctx, i.ID)
+			notFound(t, err)
+		},
+		"Invitations": func(t *testing.T) { list, err := sb.Invitations(ctx); must(t, err); noA(t, list) },
+		"Invitation":  func(t *testing.T) { _, err := sb.Invitation(ctx, invite.ID); notFound(t, err) },
+		"InvitationByToken": func(t *testing.T) {
+			_, err := sb.InvitationByToken(ctx, invite.TokenHash, time.Now())
+			notFound(t, err)
+		},
+		"RotateInvitation": func(t *testing.T) {
+			notFound(t, sb.RotateInvitation(ctx, invite.ID, []byte("hijack"), time.Now().Add(time.Hour)))
+		},
+		"FinishInvitation": func(t *testing.T) { notFound(t, sb.FinishInvitation(ctx, invite.ID, "revoked")) },
+		"WorkerDocument":   func(t *testing.T) { _, err := sb.WorkerDocument(ctx, a.project.ID); notFound(t, err) },
+		"WorkerRevision":   func(t *testing.T) { _, err := sb.WorkerRevision(ctx, a.project.ID, "r1"); notFound(t, err) },
+		"WorkerVersions":   func(t *testing.T) { _, err := sb.WorkerVersions(ctx, a.project.ID, 10); notFound(t, err) },
 		"PutWorkerDocument": func(t *testing.T) {
 			notFound(t, sb.PutWorkerDocument(ctx, &store.WorkerDocument{ProjectID: a.project.ID, ServiceID: a.service.ID, Revision: "r1"}, ""))
 		},
@@ -415,6 +436,13 @@ func TestCrossTenant(t *testing.T) {
 		t.Run(n, cases[n])
 	}
 
+	t.Run("A invitation intact", func(t *testing.T) {
+		i, err := db.Org(a.org.ID).InvitationByToken(ctx, invite.TokenHash, time.Now())
+		must(t, err)
+		if i.Status != "pending" {
+			t.Fatal("invitation changed")
+		}
+	})
 	t.Run("A intact", func(t *testing.T) { assertIntact(t, db, a) })
 	t.Run("A data intact", dataIntact)
 }

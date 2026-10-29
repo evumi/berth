@@ -1,0 +1,229 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+	"github.com/go-chi/chi/v5"
+)
+
+func (s *server) listInvitations(w http.ResponseWriter, r *http.Request) {
+	invites, err := s.org(r).Invitations(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	for i := range invites {
+		if !invites[i].ExpiresAt.After(s.now()) {
+			invites[i].Status = "expired"
+		}
+	}
+	writeJSON(w, 200, map[string]any{"items": invites, "email_enabled": s.d.Mail.Configured(r.Context())})
+}
+func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAccountAdmin(w, r) {
+		return
+	}
+	var in struct {
+		Email     string    `json:"email"`
+		Role      core.Role `json:"role"`
+		SendEmail bool      `json:"send_email"`
+	}
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	email, err := validEmail("email", in.Email)
+	if err == nil {
+		err = validRole(in.Role)
+	}
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	token, hash := auth.NewToken()
+	invite := &core.Invitation{ID: "inv_" + ids.Random(20), OrgID: s.org(r).OrgID(), Email: email, Role: in.Role, TokenHash: hash, Status: "pending", CreatedAt: s.now(), ExpiresAt: s.now().Add(7 * 24 * time.Hour)}
+	err = s.d.Store.Tx(r.Context(), func(st store.Store) error {
+		os := st.Org(invite.OrgID)
+		_, users, err := os.Members(r.Context())
+		if err != nil {
+			return err
+		}
+		for _, u := range users {
+			if u.Email == email {
+				return conflict("user is already a member")
+			}
+		}
+		return os.CreateInvitation(r.Context(), invite)
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.invitationResult(w, r, invite, token, in.SendEmail, "invitation.create")
+}
+func (s *server) invitationResult(w http.ResponseWriter, r *http.Request, i *core.Invitation, token string, send bool, action string) {
+	link := s.accountLink("/invite", url.Values{"org": {i.OrgID}, "token": {token}})
+	delivery := s.deliverAccountLink(r, i.Email, "Berth · Team invitation / 团队邀请", link, send)
+	s.audit(r, s.org(r), action, "invitation:"+i.ID, map[string]any{"role": i.Role, "delivery": delivery})
+	writeJSON(w, 201, map[string]any{"invitation": i, "url": link, "expires_at": i.ExpiresAt, "delivery": delivery})
+}
+func (s *server) renewInvitation(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAccountAdmin(w, r) {
+		return
+	}
+	var in struct {
+		SendEmail bool `json:"send_email"`
+	}
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	i, err := s.org(r).Invitation(r.Context(), chi.URLParam(r, "invitation"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	token, hash := auth.NewToken()
+	i.ExpiresAt = s.now().Add(7 * 24 * time.Hour)
+	if err := s.org(r).RotateInvitation(r.Context(), i.ID, hash, i.ExpiresAt); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.invitationResult(w, r, i, token, in.SendEmail, "invitation.renew")
+}
+func (s *server) revokeInvitation(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "invitation")
+	if err := s.org(r).FinishInvitation(r.Context(), id, "revoked"); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, s.org(r), "invitation.revoke", "invitation:"+id, nil)
+	noContent(w)
+}
+
+type invitationInput struct {
+	Org      string `json:"org"`
+	Token    string `json:"token"`
+	Name     string `json:"name"`
+	Password string `json:"password"`
+}
+
+func (s *server) readInvitation(w http.ResponseWriter, r *http.Request) (invitationInput, *core.Invitation, error) {
+	var in invitationInput
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+		return in, nil, err
+	}
+	if len(in.Org) > 100 || len(in.Token) != 43 {
+		return in, nil, notFound("invitation")
+	}
+	i, err := s.d.Store.Org(in.Org).InvitationByToken(r.Context(), auth.HashToken(in.Token), s.now())
+	return in, i, err
+}
+func (s *server) inspectInvitation(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAccountAction(w, r, "invite-inspect") {
+		return
+	}
+	_, i, err := s.readInvitation(w, r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	org, err := s.d.Store.Org(i.OrgID).Get(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	_, err = s.d.Store.System().UserByEmail(r.Context(), i.Email)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"email": i.Email, "role": i.Role, "org_name": org.Name, "existing_user": err == nil, "expires_at": i.ExpiresAt})
+}
+func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAccountAction(w, r, "invite-accept") {
+		return
+	}
+	in, i, err := s.readInvitation(w, r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if len(in.Password) > auth.MaxPasswordLen {
+		s.writeError(w, r, errBadLogin)
+		return
+	}
+	u, err := s.d.Store.System().UserByEmail(r.Context(), i.Email)
+	existing := err == nil
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		s.writeError(w, r, err)
+		return
+	}
+	if existing {
+		// Possessing an invitation must never reset an existing account's password or bypass login.
+		ok, e := auth.VerifyPassword(u.PasswordHash, in.Password)
+		if e != nil || !ok {
+			s.writeError(w, r, errBadLogin)
+			return
+		}
+	} else {
+		name, e := validName("name", in.Name, 100)
+		if e == nil {
+			e = validPassword(in.Password)
+		}
+		if e != nil {
+			s.writeError(w, r, e)
+			return
+		}
+		hash, e := auth.HashPassword(in.Password)
+		if e != nil {
+			s.writeError(w, r, e)
+			return
+		}
+		u = &core.User{ID: ids.New(ids.User), Email: i.Email, Name: name, PasswordHash: hash, CreatedAt: s.now()}
+	}
+	err = s.d.Store.Tx(r.Context(), func(st store.Store) error {
+		os := st.Org(i.OrgID)
+		live, err := os.InvitationByToken(r.Context(), auth.HashToken(in.Token), s.now())
+		if err != nil {
+			return err
+		}
+		if existing {
+			current, err := st.System().UserByID(r.Context(), u.ID)
+			if err != nil {
+				return err
+			}
+			if current.PasswordHash != u.PasswordHash {
+				return errBadLogin
+			}
+		} else if err := st.System().CreateUser(r.Context(), u); err != nil {
+			return err
+		}
+		if _, err := st.System().Membership(r.Context(), live.OrgID, u.ID); errors.Is(err, core.ErrNotFound) {
+			if err := os.AddMember(r.Context(), u.ID, live.Role); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		// An existing membership keeps its role; an old invite must not elevate a demoted user.
+		return os.FinishInvitation(r.Context(), live.ID, "accepted")
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r.WithContext(auth.WithUser(r.Context(), u)), s.d.Store.Org(i.OrgID), "invitation.accept", "invitation:"+i.ID, nil)
+	if err := s.startSession(w, r, u); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"org_id": i.OrgID, "user": u})
+}

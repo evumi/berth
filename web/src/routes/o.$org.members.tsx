@@ -1,12 +1,12 @@
 import * as React from 'react'
+import { Invitations } from '@/components/invitations'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { Plus, Trash2 } from 'lucide-react'
+import { Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { List, Member, Role } from '@/lib/types'
-import { RE } from '@/lib/form'
-import { useT, errorText } from '@/i18n'
+import { useT } from '@/i18n'
 import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { PageHeader } from '@/components/common'
@@ -15,9 +15,8 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { DataTable, columnHelper } from '@/components/ui/data-table'
-import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Field, Input, NativeSelect } from '@/components/ui/input'
-import { Callout, toast } from '@/components/ui/feedback'
+import { NativeSelect } from '@/components/ui/input'
+import { Callout } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/members')({
   loader: ({ context, params }) => context.queryClient.ensureQueryData(q.members(params.org)),
@@ -36,7 +35,6 @@ function MembersPage() {
   const isOwner = can(role, 'owner')
   const qc = useQueryClient()
   const { data } = useSuspenseQuery(q.members(org))
-  const [adding, setAdding] = React.useState(false)
   const [removing, setRemoving] = React.useState<Member | null>(null)
   const key = qk.members(org)
 
@@ -141,14 +139,7 @@ function MembersPage() {
       <PageHeader
         title={t.members.title}
         description={t.members.subtitle}
-        actions={
-          isOwner && (
-            <Button variant="primary" onClick={() => setAdding(true)}>
-              <Plus />
-              {t.members.add}
-            </Button>
-          )
-        }
+
       />
       {!isOwner && <Callout>{t.members.ownerOnly}</Callout>}
       <Card>
@@ -162,7 +153,7 @@ function MembersPage() {
           </div>
         ))}
       </div>
-      <AddMemberDialog org={org} open={adding} onOpenChange={setAdding} />
+      {isOwner && <Invitations org={org} />}
       <ConfirmDialog
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
@@ -174,60 +165,5 @@ function MembersPage() {
         onConfirm={() => removing && remove.mutate(removing)}
       />
     </>
-  )
-}
-
-function AddMemberDialog({ org, open, onOpenChange }: { org: string; open: boolean; onOpenChange: (v: boolean) => void }) {
-  const t = useT()
-  const qc = useQueryClient()
-  const [email, setEmail] = React.useState('')
-  const [role, setRole] = React.useState<Role>('member')
-  const m = useMutation({
-    mutationFn: () => api.addMember(org, { email: email.trim(), role }),
-    onSuccess: () => {
-      toast(t.members.addOk)
-      void qc.invalidateQueries({ queryKey: qk.members(org) })
-      onOpenChange(false)
-      setEmail('')
-    },
-  })
-  const valid = RE.email.test(email.trim())
-  return (
-    <Dialog open={open} onOpenChange={(v) => (m.reset(), onOpenChange(v))}>
-      <DialogContent
-        title={t.members.add}
-        description={t.members.addHint}
-        footer={
-          <>
-            <Button onClick={() => onOpenChange(false)}>{t.common.cancel}</Button>
-            <Button variant="primary" type="submit" form="add-member" disabled={!valid} loading={m.isPending}>
-              {t.common.add}
-            </Button>
-          </>
-        }
-      >
-        <form
-          id="add-member"
-          className="flex flex-col gap-4"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (valid) m.mutate()
-          }}
-        >
-          <Field label={t.members.email} htmlFor="m-email" error={m.error ? errorText(t, m.error) : undefined}>
-            <Input id="m-email" type="email" autoFocus value={email} onChange={(e) => setEmail(e.target.value)} />
-          </Field>
-          <Field label={t.members.role} htmlFor="m-role" hint={t.roleHints[role]}>
-            <NativeSelect id="m-role" value={role} onChange={(e) => setRole(e.target.value as Role)}>
-              {ROLES.map((r) => (
-                <option key={r} value={r}>
-                  {t.roles[r]}
-                </option>
-              ))}
-            </NativeSelect>
-          </Field>
-        </form>
-      </DialogContent>
-    </Dialog>
   )
 }

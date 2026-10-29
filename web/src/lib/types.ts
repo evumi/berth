@@ -1433,3 +1433,9 @@ export interface NodeCleanupState {
   timezone: string
   results: NodeCleanupResult[]
 }
+export interface AccountPolicy { allow_registration: boolean }
+export interface MailSettings { enabled: boolean; provider: 'resend'; from: string; reply_to: string; key_set: boolean }
+export type MailSettingsInput = Omit<MailSettings, 'key_set'> & { api_key?: string }
+export interface Invitation { id: string; org_id: string; email: string; role: Role; status: 'pending' | 'expired'; created_at: string; expires_at: string }
+export interface AccountLink { url: string; expires_at: string; delivery: 'sent' | 'failed' | 'not_requested' }
+export interface InvitationInfo { email: string; role: Role; org_name: string; existing_user: boolean; expires_at: string }

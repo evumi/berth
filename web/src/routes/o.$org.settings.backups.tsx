@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { secretInputProps } from '@/lib/form'
@@ -14,7 +15,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
-import { Callout, Skeleton, toast } from '@/components/ui/feedback'
+import { Callout, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/settings/backups')({
   component: BackupTargetPage,
@@ -82,14 +83,7 @@ function BackupTargetPage() {
   const fieldErr = (f: string) => (save.error instanceof ApiError && save.error.field === f ? errorText(t, save.error) : undefined)
   const valid = /^https?:\/\/[^\s/]+\/?$/.test(d.endpoint.trim()) && !!d.bucket.trim() && !!d.access_key.trim() && (!!loaded || !!d.secret_key)
 
-  if (target.isPending)
-    return (
-      <Card className="p-5">
-        <Skeleton className="h-4 w-48" />
-        <Skeleton className="mt-4 h-10 w-full" />
-        <Skeleton className="mt-3 h-10 w-full" />
-      </Card>
-    )
+  if (target.isPending) return <SettingsSkeleton variant="form" />
   if (target.isError) return <ErrorState error={target.error} onRetry={() => target.refetch()} />
 
   return (

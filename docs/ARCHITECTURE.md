@@ -2596,3 +2596,35 @@ Store updates currently use status CAS, with a fresh transactional row read and 
 build locks. One manager is shared by the process. A revision/attempt CAS is needed before
 supporting independent concurrent panel writers. The migration sequence on this branch uses
 0035 for DuckDB, 0036 for remote builds and 0037 for the feedback outbox.
+
+## Platform accounts, invitations and Resend
+
+Migration 0038 adds org-scoped `invitations` and system `password_resets`. Invitations are
+email-bound and valid for seven days; reset links last one hour. Both store SHA-256 token
+hashes only. Pending invites are unique per org/email; renewal rotates the token, revocation
+and acceptance make it unusable. Public lookups use `Store.Org(orgID)` plus the token hash.
+Account/membership creation and invite consumption commit atomically. Existing users must
+verify their password and existing roles are not elevated by an old invitation.
+
+The `account_policy` system setting disables public signup by default. Enabled signup creates
+an ordinary user and a separate org using the existing default quota rules. It cannot run
+before setup. Only first-org owners manage signup, platform users, password-reset links and
+mail configuration. User-chosen password resets atomically consume the token and revoke all
+sessions; login/session creation checks the authenticated password hash inside a transaction
+so a login racing with a reset cannot recreate an obsolete session. Terminals recheck too.
+
+`internal/panel/mailer` reads the `platform_mail` system setting at send time. Resend is the
+only UI-managed provider. Its API key is sealed by `internal/panel/secrets` with the master key
+and dedicated AAD (`system:resend-api-key`); no API reveals it. Requests go only to the fixed
+Resend HTTPS endpoint, with timeout and redirects disabled. Errors discard provider bodies.
+Enabled Resend configuration also serves org email notifications; existing SMTP flags remain
+a compatibility fallback for notifications. Disabling UI mail does not alter legacy flags.
+
+The sidebar separates infrastructure under Platform (domain, HTTPS/DNS, certificates and
+GitHub App) from System settings (registration, users and email). Both use persistent tabs
+and settings-shaped loading skeletons. The SPA uses `/invite` and `/reset-password` fragment links and removes their fragments after
+reading. Tokens and generated links stay in local component state; no query cache or browser
+storage persists them. Email links use the trusted configured public panel URL. Failed email
+is distinct from successful link creation, and successful provider acceptance is not claimed
+as inbox delivery. Authenticated writes retain CSRF, public actions share login abuse limits,
+and sensitive admin actions are limited per user and audited without values.

@@ -10,7 +10,10 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as InviteRouteImport } from './routes/invite'
 import { Route as LoginRouteImport } from './routes/login'
+import { Route as RegisterRouteImport } from './routes/register'
+import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as OOrgRouteImport } from './routes/o.$org'
 import { Route as OOrgIndexRouteImport } from './routes/o.$org.index'
@@ -25,6 +28,7 @@ import { Route as OOrgSettingsBackupsRouteImport } from './routes/o.$org.setting
 import { Route as OOrgSettingsNotificationsRouteImport } from './routes/o.$org.settings.notifications'
 import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settings.platform'
 import { Route as OOrgSettingsRegistryCredentialsRouteImport } from './routes/o.$org.settings.registry-credentials'
+import { Route as OOrgSettingsSystemRouteImport } from './routes/o.$org.settings.system'
 import { Route as OOrgProjectsProjectIndexRouteImport } from './routes/o.$org.projects.$project.index'
 import { Route as OOrgProjectsProjectComposeRouteImport } from './routes/o.$org.projects.$project.compose'
 import { Route as OOrgProjectsProjectConfigRouteImport } from './routes/o.$org.projects.$project.config'
@@ -63,9 +67,24 @@ const IndexRoute = IndexRouteImport.update({
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const InviteRoute = InviteRouteImport.update({
+  id: '/invite',
+  path: '/invite',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const LoginRoute = LoginRouteImport.update({
   id: '/login',
   path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const RegisterRoute = RegisterRouteImport.update({
+  id: '/register',
+  path: '/register',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ResetPasswordRoute = ResetPasswordRouteImport.update({
+  id: '/reset-password',
+  path: '/reset-password',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SetupRoute = SetupRouteImport.update({
@@ -140,6 +159,11 @@ const OOrgSettingsRegistryCredentialsRoute =
     path: '/registry-credentials',
     getParentRoute: () => OOrgSettingsRoute,
   } as any)
+const OOrgSettingsSystemRoute = OOrgSettingsSystemRouteImport.update({
+  id: '/system',
+  path: '/system',
+  getParentRoute: () => OOrgSettingsRoute,
+} as any)
 const OOrgProjectsProjectIndexRoute =
   OOrgProjectsProjectIndexRouteImport.update({
     id: '/projects/$project/',
@@ -329,7 +353,10 @@ const OOrgServicesServiceDeploymentsDeploymentRoute =
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
+  '/register': typeof RegisterRoute
+  '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
   '/o/$org': typeof OOrgRouteWithChildren
   '/o/$org/audit': typeof OOrgAuditRoute
@@ -343,6 +370,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
+  '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
@@ -379,7 +407,10 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
+  '/register': typeof RegisterRoute
+  '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/members': typeof OOrgMembersRoute
@@ -390,6 +421,7 @@ export interface FileRoutesByTo {
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
+  '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
@@ -426,7 +458,10 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
+  '/register': typeof RegisterRoute
+  '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
   '/o/$org': typeof OOrgRouteWithChildren
   '/o/$org/audit': typeof OOrgAuditRoute
@@ -440,6 +475,7 @@ export interface FileRoutesById {
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
+  '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
@@ -478,7 +514,10 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/invite'
     | '/login'
+    | '/register'
+    | '/reset-password'
     | '/setup'
     | '/o/$org'
     | '/o/$org/audit'
@@ -492,6 +531,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
+    | '/o/$org/settings/system'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
@@ -528,7 +568,10 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/invite'
     | '/login'
+    | '/register'
+    | '/reset-password'
     | '/setup'
     | '/o/$org/audit'
     | '/o/$org/members'
@@ -539,6 +582,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
+    | '/o/$org/settings/system'
     | '/o/$org/settings'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
@@ -574,7 +618,10 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/'
+    | '/invite'
     | '/login'
+    | '/register'
+    | '/reset-password'
     | '/setup'
     | '/o/$org'
     | '/o/$org/audit'
@@ -588,6 +635,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
+    | '/o/$org/settings/system'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
@@ -625,7 +673,10 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  InviteRoute: typeof InviteRoute
   LoginRoute: typeof LoginRoute
+  RegisterRoute: typeof RegisterRoute
+  ResetPasswordRoute: typeof ResetPasswordRoute
   SetupRoute: typeof SetupRoute
   OOrgRoute: typeof OOrgRouteWithChildren
 }
@@ -639,11 +690,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/invite': {
+      id: '/invite'
+      path: '/invite'
+      fullPath: '/invite'
+      preLoaderRoute: typeof InviteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/login': {
       id: '/login'
       path: '/login'
       fullPath: '/login'
       preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/register': {
+      id: '/register'
+      path: '/register'
+      fullPath: '/register'
+      preLoaderRoute: typeof RegisterRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/reset-password': {
+      id: '/reset-password'
+      path: '/reset-password'
+      fullPath: '/reset-password'
+      preLoaderRoute: typeof ResetPasswordRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/setup': {
@@ -742,6 +814,13 @@ declare module '@tanstack/react-router' {
       path: '/registry-credentials'
       fullPath: '/o/$org/settings/registry-credentials'
       preLoaderRoute: typeof OOrgSettingsRegistryCredentialsRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
+    '/o/$org/settings/system': {
+      id: '/o/$org/settings/system'
+      path: '/system'
+      fullPath: '/o/$org/settings/system'
+      preLoaderRoute: typeof OOrgSettingsSystemRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
     '/o/$org/projects/$project/': {
@@ -976,6 +1055,7 @@ interface OOrgSettingsRouteChildren {
   OOrgSettingsNotificationsRoute: typeof OOrgSettingsNotificationsRoute
   OOrgSettingsPlatformRoute: typeof OOrgSettingsPlatformRoute
   OOrgSettingsRegistryCredentialsRoute: typeof OOrgSettingsRegistryCredentialsRoute
+  OOrgSettingsSystemRoute: typeof OOrgSettingsSystemRoute
   OOrgSettingsIndexRoute: typeof OOrgSettingsIndexRoute
 }
 
@@ -984,6 +1064,7 @@ const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
   OOrgSettingsNotificationsRoute: OOrgSettingsNotificationsRoute,
   OOrgSettingsPlatformRoute: OOrgSettingsPlatformRoute,
   OOrgSettingsRegistryCredentialsRoute: OOrgSettingsRegistryCredentialsRoute,
+  OOrgSettingsSystemRoute: OOrgSettingsSystemRoute,
   OOrgSettingsIndexRoute: OOrgSettingsIndexRoute,
 }
 
@@ -1110,7 +1191,10 @@ const OOrgRouteWithChildren = OOrgRoute._addFileChildren(OOrgRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  InviteRoute: InviteRoute,
   LoginRoute: LoginRoute,
+  RegisterRoute: RegisterRoute,
+  ResetPasswordRoute: ResetPasswordRoute,
   SetupRoute: SetupRoute,
   OOrgRoute: OOrgRouteWithChildren,
 }

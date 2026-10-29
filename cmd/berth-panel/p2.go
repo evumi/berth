@@ -15,6 +15,7 @@ import (
 	"github.com/evumi/berth/internal/panel/backups"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/deploy"
+	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
@@ -73,7 +74,7 @@ type agentSender interface {
 
 func newP2(f p2Flags, db store.Store, box *secrets.Box, agents agentSender, log *slog.Logger) *p2 {
 	f.smtp.Password = os.Getenv("BERTH_SMTP_PASSWORD")
-	n := notify.New(notify.Config{SMTP: f.smtp, AllowPrivate: f.notifyAllowPrivate, Log: log.With("component", "notify")}, db, box)
+	n := notify.New(notify.Config{SMTP: f.smtp, Mailer: mailer.New(db, box), AllowPrivate: f.notifyAllowPrivate, Log: log.With("component", "notify")}, db, box)
 	dbs := &databases.Manager{Store: db, Secrets: box, DefaultBackupHour: f.backupHour.h}
 	b := backups.New(backups.Config{AllowHTTP: f.backupAllowHTTP, AllowPrivate: f.backupAllowPrivate, Log: log.With("component", "backups")},
 		db, box, dbs, agents, n.Notify)

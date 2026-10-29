@@ -18,6 +18,9 @@ import (
 // validated when the channel was saved; headers are built from fixed text and the
 // MIME-encoded subject, so no input can add headers.
 func (n *Notifier) sendMail(ctx context.Context, to, subject, body string) error {
+	if n.cfg.Mailer != nil && n.cfg.Mailer.Configured(ctx) {
+		return n.cfg.Mailer.Send(ctx, to, subject, body)
+	}
 	c := n.cfg.SMTP
 	if c.Host == "" {
 		return permanent{errors.New("email is not configured on this panel")}

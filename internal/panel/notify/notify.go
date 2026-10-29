@@ -34,7 +34,7 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-// SMTP is the panel's mail relay (flags). Empty Host disables email channels.
+// SMTP is the panel's legacy mail relay (flags), used when the UI mailer is not enabled.
 type SMTP struct {
 	Host     string
 	Port     int // 587 (STARTTLS) by default; 465 = implicit TLS
@@ -47,7 +47,11 @@ type SMTP struct {
 
 // Config tunes the notifier.
 type Config struct {
-	SMTP SMTP
+	SMTP   SMTP
+	Mailer interface {
+		Configured(context.Context) bool
+		Send(context.Context, string, string, string) error
+	}
 	// AllowPrivate lets webhooks reach loopback and private addresses (development and
 	// tests). By default those are refused so a webhook cannot probe the panel's network.
 	AllowPrivate bool
@@ -331,8 +335,8 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 			sec.URL, sec.SigningSecret = "", ""
 			last4 = tail(sec.BotToken)
 		case "email":
-			if n.cfg.SMTP.Host == "" {
-				return nil, &InputError{f + ".kind", "email is not configured on this panel (start it with --smtp-host)"}
+			if n.cfg.SMTP.Host == "" && (n.cfg.Mailer == nil || !n.cfg.Mailer.Configured(ctx)) {
+				return nil, &InputError{f + ".kind", "email is not configured on this panel"}
 			}
 			a, err := mail.ParseAddress(ch.Target)
 			if err != nil || a.Name != "" || a.Address != ch.Target || strings.ContainsAny(ch.Target, "\r\n") {

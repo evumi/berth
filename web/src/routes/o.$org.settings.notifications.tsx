@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BellRing, Mail, MessageSquare, Pencil, Plus, Send, Trash2, Webhook, type LucideIcon } from 'lucide-react'
@@ -18,7 +19,7 @@ import { Card, CardFooter, CardHeader, Tile } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Checkbox, Field, Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
-import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
+import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/settings/notifications')({
   component: NotificationsPage,
@@ -54,14 +55,7 @@ function NotificationsPage() {
   })
   const putError = (e: unknown) => (e instanceof StaleSettingsError ? toast(t.notify.changedElsewhere, 'info') : toastError(t, e))
 
-  if (settings.isPending) {
-    return (
-      <Card className="p-5">
-        <Skeleton className="h-4 w-40" />
-        <Skeleton className="mt-4 h-10 w-full" />
-      </Card>
-    )
-  }
+  if (settings.isPending) return <SettingsSkeleton variant="list" />
   if (settings.isError) {
     if (settings.error instanceof ApiError && settings.error.code === 'unavailable')
       return (

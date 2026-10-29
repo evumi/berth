@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { NodeCleanupSettings } from '@/components/node-cleanup-settings'
+import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { HTTPSSettings } from '@/components/https-settings'
 import { currentPlatformSection, isPlatformSection, PlatformSectionNav, type PlatformSection } from '@/components/platform-settings-nav'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
@@ -16,7 +17,7 @@ import { Badge, StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader, Panel } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
-import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
+import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
 import { PlatformGitHubSection, type GitHubAppReturn } from '@/components/github'
 
@@ -99,7 +100,7 @@ function PlatformSections() {
       {section === 'maintenance' && <NodeCleanupSettings />}
       {section === 'domain' && <PanelDomainSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
-        <React.Suspense fallback={<Spinner />}>
+        <React.Suspense key={section} fallback={<SettingsSkeleton variant={section === 'providers' || section === 'certificates' ? 'list' : 'form'} />}>
           <HTTPSSettings key={section} org="" project="" canWrite section={section} />
         </React.Suspense>
       )}
@@ -110,14 +111,7 @@ function PlatformSections() {
 
 function PanelDomainSection() {
   const state = useQuery(q.panelDomain())
-  if (state.isPending)
-    return (
-      <Card className="p-5">
-        <Skeleton className="h-4 w-48" />
-        <Skeleton className="mt-4 h-10 w-full" />
-        <Skeleton className="mt-3 h-10 w-full" />
-      </Card>
-    )
+  if (state.isPending) return <SettingsSkeleton />
   if (state.isError) return <ErrorState error={state.error} onRetry={() => state.refetch()} />
   return <PanelDomainForm s={state.data} />
 }

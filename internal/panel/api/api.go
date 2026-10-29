@@ -25,6 +25,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capacity"
+	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
@@ -43,6 +44,7 @@ type Secrets interface {
 // routes that need it (503) so the API can run and be tested alone. Pass nil interfaces, not
 // typed nil pointers.
 type Deps struct {
+	Mail          *mailer.Service
 	DatabaseAgent DatabaseAgent
 	Store         store.Store
 	Secrets       Secrets
@@ -163,6 +165,10 @@ func New(d Deps) http.Handler {
 }
 
 func newServer(d Deps) *server {
+	if d.Mail == nil {
+		box, _ := d.Secrets.(mailer.Box)
+		d.Mail = mailer.New(d.Store, box)
+	}
 	rawStore := d.Store
 	if d.Clock == nil {
 		d.Clock = time.Now
@@ -211,6 +217,11 @@ func (s *server) routes() http.Handler {
 		r.Get("/setup", s.getSetup)
 		r.Post("/setup", s.postSetup)
 		r.Post("/auth/login", s.login)
+		r.Get("/auth/registration", s.registrationStatus)
+		r.Post("/auth/register", s.register)
+		r.Post("/auth/invitations/inspect", s.inspectInvitation)
+		r.Post("/auth/invitations/accept", s.acceptInvitation)
+		r.Post("/auth/reset-password", s.resetPassword)
 		r.Post("/github/webhook", s.githubWebhook) // public; HMAC-verified
 		// Browser redirects back from GitHub (GET, so no CSRF header): each needs the session
 		// its single-use state is bound to, and sends a browser without one to the sign-in page.
@@ -226,6 +237,19 @@ func (s *server) routes() http.Handler {
 			r.Post("/orgs", s.createOrg)
 			r.Get("/github/app", s.githubApp)
 			r.Get("/templates", s.listTemplates)
+			r.Route("/platform/accounts", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.accountSettings)
+				r.Patch("/", s.patchAccountSettings)
+				r.Get("/users", s.listPlatformUsers)
+				r.Post("/users/{user}/reset-password", s.createPasswordReset)
+			})
+			r.Route("/platform/mail", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.mailSettings)
+				r.Put("/", s.putMailSettings)
+				r.Post("/test", s.testMail)
+			})
 
 			r.Route("/platform/github-app", func(r chi.Router) {
 				r.Use(s.requireAdmin)
@@ -289,6 +313,10 @@ func (s *server) routes() http.Handler {
 				r.Get("/quota", s.orgQuota)
 				r.With(owner).Patch("/", s.patchOrg)
 				r.Get("/members", s.listMembers)
+				r.With(owner).Get("/invitations", s.listInvitations)
+				r.With(owner).Post("/invitations", s.createInvitation)
+				r.With(owner).Post("/invitations/{invitation}/renew", s.renewInvitation)
+				r.With(owner).Delete("/invitations/{invitation}", s.revokeInvitation)
 				r.With(owner).Post("/members", s.addMember)
 				r.With(owner).Patch("/members/{user}", s.patchMember)
 				r.With(owner).Delete("/members/{user}", s.deleteMember)

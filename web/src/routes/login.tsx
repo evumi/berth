@@ -1,6 +1,7 @@
 import * as React from 'react'
-import { createFileRoute, redirect, useNavigate } from '@tanstack/react-router'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useAccountText } from '@/i18n/accounts'
+import { Link, createFileRoute, redirect, useNavigate } from '@tanstack/react-router'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Lock, UserRound } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q } from '@/lib/queries'
@@ -37,6 +38,8 @@ export const Route = createFileRoute('/login')({
 
 function LoginPage() {
   const t = useT()
+  const a = useAccountText()
+  const registration = useQuery({queryKey:['registration'], queryFn:api.registration, staleTime:0})
   const qc = useQueryClient()
   const navigate = useNavigate()
   const { next } = Route.useSearch()
@@ -87,6 +90,7 @@ function LoginPage() {
           {login.isPending ? t.auth.loggingIn : t.auth.login}
         </Button>
       </form>
+      {registration.data?.allow_registration && <Link to="/register" className="mt-5 inline-block text-sm font-medium text-primary hover:underline">{a.register}</Link>}
       <div className="mt-7 flex flex-col gap-2 border-t border-border-light pt-4">
         {t.auth.loginFine.map((line, i) => {
           const Icon = i === 0 ? Lock : UserRound

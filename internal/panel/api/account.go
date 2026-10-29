@@ -165,7 +165,17 @@ func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *core.Us
 	tok, hash := auth.NewToken()
 	csrf, _ := auth.NewToken()
 	exp := s.now().Add(auth.SessionTTL)
-	if err := s.d.Store.System().CreateSession(r.Context(), hash, u.ID, exp); err != nil {
+	if err := s.d.Store.Tx(r.Context(), func(st store.Store) error {
+		current, err := st.System().UserByID(r.Context(), u.ID)
+		if err != nil {
+			return err
+		}
+		// A reset may have revoked sessions while login was computing the password hash.
+		if current.PasswordHash != u.PasswordHash {
+			return errBadLogin
+		}
+		return st.System().CreateSession(r.Context(), hash, u.ID, exp)
+	}); err != nil {
 		return err
 	}
 	auth.SetSessionCookies(w, tok, csrf, exp, s.secure(r))
