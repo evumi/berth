@@ -193,6 +193,22 @@ type panelEndpointsView struct {
 	Nodes     []agentsrv.EndpointStatus `json:"nodes"`
 }
 
+func panelEndpointsResponse(endpoints []string, nodes []agentsrv.EndpointStatus) panelEndpointsView {
+	// Protobuf empty repeated fields may arrive as nil; the HTTP contract uses arrays.
+	if endpoints == nil {
+		endpoints = []string{}
+	}
+	if nodes == nil {
+		nodes = []agentsrv.EndpointStatus{}
+	}
+	for i := range nodes {
+		if nodes[i].Endpoints == nil {
+			nodes[i].Endpoints = []string{}
+		}
+	}
+	return panelEndpointsView{Endpoints: endpoints, Nodes: nodes}
+}
+
 func (s *server) getPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 	if s.d.PanelEndpoints == nil {
 		s.writeError(w, r, unavailable("panel endpoints"))
@@ -203,7 +219,7 @@ func (s *server) getPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, panelEndpointsView{Endpoints: eps, Nodes: s.d.PanelEndpoints.AgentEndpointStatus()})
+	writeJSON(w, http.StatusOK, panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus()))
 }
 
 func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
@@ -228,5 +244,5 @@ func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditPlatform(r, "node.panel_endpoints", map[string]any{"endpoints": eps})
-	writeJSON(w, http.StatusOK, panelEndpointsView{Endpoints: eps, Nodes: s.d.PanelEndpoints.AgentEndpointStatus()})
+	writeJSON(w, http.StatusOK, panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus()))
 }

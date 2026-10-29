@@ -632,7 +632,7 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
           </div>
           <div className="flex flex-col gap-2 border-t border-border-light pt-4">
             <h3 className="text-sm font-medium text-title">{t.nodes.panel.statusTitle}</h3>
-            {panel.data && panel.data.nodes.length === 0 ? (
+            {panel.data && (panel.data.nodes ?? []).length === 0 ? (
               <p className="font-desc text-sm text-description">{t.nodes.panel.statusEmpty}</p>
             ) : (
               <ul className="flex flex-col divide-y divide-border-light rounded-md border border-border-light">

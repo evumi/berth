@@ -40,6 +40,13 @@ describe('agentEndpointState', () => {
 })
 
 describe('sameEndpoints', () => {
+  it('treats legacy null or missing endpoint lists as empty', () => {
+    expect(sameEndpoints([], null)).toBe(true)
+    expect(sameEndpoints(undefined, [])).toBe(true)
+    expect(sameEndpoints(null, null)).toBe(true)
+    expect(sameEndpoints(['panel:7001'], null)).toBe(false)
+    expect(sameEndpoints(null, ['panel:7001'])).toBe(false)
+  })
   it('compares arrays element by element', () => {
     expect(sameEndpoints([], [])).toBe(true)
     expect(sameEndpoints(['a:1'], ['a:1'])).toBe(true)

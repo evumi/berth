@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/evumi/berth/internal/core"
@@ -91,5 +92,38 @@ func TestPanelEndpointsAPI(t *testing.T) {
 	c.must(200, "GET", "/nodes/panel-endpoints", nil, &v)
 	if len(v.Endpoints) != 1 || !v.Nodes[0].Supported {
 		t.Fatalf("%+v", v)
+	}
+}
+
+type disconnectedEndpoints struct{ fakeEndpoints }
+
+func (*disconnectedEndpoints) AgentEndpointStatus() []agentsrv.EndpointStatus { return nil }
+
+func TestPanelEndpointsEmptyListsAreArrays(t *testing.T) {
+	for _, connected := range []bool{false, true} {
+		t.Run(fmt.Sprint(connected), func(t *testing.T) {
+			h, w, _ := p2Harness(t)
+			if connected {
+				h.s.d.PanelEndpoints = &fakeEndpoints{}
+			} else {
+				h.s.d.PanelEndpoints = &disconnectedEndpoints{}
+			}
+			for _, method := range []string{"GET", "PUT"} {
+				var v panelEndpointsView
+				var body any
+				if method == "PUT" {
+					body = map[string]any{"endpoints": []string{}}
+				}
+				w.owner.must(200, method, "/nodes/panel-endpoints", body, &v)
+				if v.Endpoints == nil || v.Nodes == nil {
+					t.Fatalf("%s returned null arrays: %+v", method, v)
+				}
+				for _, n := range v.Nodes {
+					if n.Endpoints == nil {
+						t.Fatalf("%s returned null agent endpoints: %+v", method, n)
+					}
+				}
+			}
+		})
 	}
 }

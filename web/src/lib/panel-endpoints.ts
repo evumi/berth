@@ -11,8 +11,11 @@ export function isValidPanelEndpoint(value: string): boolean {
   return port >= 1 && port <= 65535
 }
 
-export function sameEndpoints(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i])
+export function sameEndpoints(a: string[] | null | undefined, b: string[] | null | undefined): boolean {
+  // Older panels serialize an agent's empty protobuf endpoint list as null.
+  const left = a ?? []
+  const right = b ?? []
+  return left.length === right.length && left.every((v, i) => v === right[i])
 }
 
 export type AgentEndpointState = 'current' | 'outdated' | 'unsupported'
