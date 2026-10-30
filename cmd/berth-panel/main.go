@@ -206,6 +206,13 @@ func (s githubSealer) Open(id string, c, n []byte) ([]byte, error) {
 // ---- end P1 GitHub App + previews ----
 
 func main() {
+	if handled, err := handoffCommand(os.Args[1:], os.Stdout); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "berth-panel:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if handled, err := recoveryCommand(os.Args[1:], os.Stdout); handled {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "berth-panel:", err)
