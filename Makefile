@@ -1,7 +1,9 @@
 export GOTOOLCHAIN := auto
 GOBIN_DIR := $(shell GOTOOLCHAIN=local go env GOBIN)
 
-.PHONY: proto build test test-docker web lint dev-up dev-down
+VERSION ?= dev
+
+.PHONY: proto build build-cli test test-cli test-docker web lint dev-up dev-down
 
 proto:
 	PATH="$(GOBIN_DIR):$$PATH" protoc -I proto \
@@ -14,18 +16,25 @@ web:
 	cd web && pnpm install --frozen-lockfile && pnpm build
 	rm -rf internal/panel/webui/dist && mkdir -p internal/panel/webui/dist && cp -r web/dist/client/. internal/panel/webui/dist/ && touch internal/panel/webui/dist/.keep
 
-build:
+build: build-cli
 	go build -o bin/berth-panel ./cmd/berth-panel
 	go build -o bin/berth-agent ./cmd/berth-agent
 
-test:
+build-cli:
+	cd cli && go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o ../bin/berth ./cmd/berth
+
+test: test-cli
 	go test ./...
+
+test-cli:
+	cd cli && CGO_ENABLED=1 go test -race -vet=all -count=1 ./...
 
 test-docker:
 	go test -tags docker ./...
 
 lint:
 	go vet ./...
+	cd cli && go vet ./...
 
 dev-up:
 	./deploy/dev/traefik.sh
