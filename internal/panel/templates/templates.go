@@ -115,12 +115,11 @@ type Template struct {
 }
 
 var (
-	loadOnce             sync.Once
-	catalog              []Template
-	loadErr              error
-	idRe                 = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
-	imageTag             = regexp.MustCompile(`image:\s*["']?([^\s"']+)`)
-	handoffCompatibility = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	loadOnce sync.Once
+	catalog  []Template
+	loadErr  error
+	idRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
+	imageTag = regexp.MustCompile(`image:\s*["']?([^\s"']+)`)
 )
 
 // All returns the catalog sorted by id. It panics if the embedded catalog is broken (the
@@ -463,8 +462,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		if r, ok := t.Rollouts[p.ComposeName]; ok {
 			if t.ID == "evumi" && r.VolumeOverlap {
 				values := p.Values()
-				if vars["EVUMI_VERSION"] != "0.2.10" || values["EVUMI_HANDOFF"] != "1" || !handoffCompatibility.MatchString(values["EVUMI_HANDOFF_COMPATIBILITY"]) ||
-					(values["EVUMI_HANDOFF_BOOTSTRAP"] != "0" && values["EVUMI_HANDOFF_BOOTSTRAP"] != "1") || len(values["INTERNAL_API_SECRET"]) < 32 {
+				if vars["EVUMI_VERSION"] != "0.2.10" || duckdb.ValidateHandoffSettings(values) != nil {
 					return nil, nil, nil, &InputError{"variables", "Evumi overlap requires reviewed release 0.2.10, handoff enabled, a compatibility identifier, bootstrap 0 or 1, and an internal secret of at least 32 characters"}
 				}
 			}

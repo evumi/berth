@@ -4,6 +4,9 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/duckdb"
@@ -121,5 +124,42 @@ func TestDuckDBHandoffDeployAndRollbackGuard(t *testing.T) {
 	failed := e.wait(e.queue("svc_analytics", func(d *core.Deployment) { d.RollbackOf = first.ID; d.Trigger = "rollback" }).ID, core.DeployFailed)
 	if !strings.Contains(failed.Error, "unreviewed previous image") || len(e.agents.cmds("run")) != before {
 		t.Fatalf("unsafe rollback ran: %s", failed.Error)
+	}
+}
+
+// The store fake normally ignores cancellation; enforce it for cleanup metadata writes.
+type cleanupContextStore struct {
+	store.OrgStore
+	writeErr error
+}
+
+func (s *cleanupContextStore) UpdateInstanceRouting(ctx context.Context, id string, from, to core.InstanceState, weight int) error {
+	s.writeErr = ctx.Err()
+	if s.writeErr != nil {
+		return s.writeErr
+	}
+	return s.OrgStore.UpdateInstanceRouting(ctx, id, from, to, weight)
+}
+
+func TestHandoffCleanupMetadataBudgetStartsAfterStop(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.stop()
+	svc := e.service("svc_cleanup", func(s *core.Service) { s.StopGrace = 60 })
+	os := &cleanupContextStore{OrgStore: e.st.Org(e.org)}
+	inst := &core.Instance{ID: "ins_cleanup", OrgID: e.org, ServiceID: svc.ID, EnvironmentID: e.env, NodeID: "node1", ContainerID: "ctr-cleanup", State: core.InstanceHealthy}
+	if err := os.CreateInstance(context.Background(), inst); err != nil {
+		t.Fatal(err)
+	}
+	e.agents.setHook(func(_ string, msg *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if msg.GetStop() != nil {
+			time.Sleep(10100 * time.Millisecond)
+			return okRes(msg), nil, true
+		}
+		return nil, nil, false
+	})
+	r := &run{o: e.o, os: os, svc: svc, newInsts: []*core.Instance{inst}}
+	r.cleanupNew(core.InstanceFailed)
+	if os.writeErr != nil {
+		t.Fatalf("cleanup used expired metadata context: %v", os.writeErr)
 	}
 }

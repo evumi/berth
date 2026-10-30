@@ -305,15 +305,17 @@ func (r *run) execute(ctx context.Context) error {
 	if note != "" {
 		r.logf(ctx, "%s", note)
 	}
-	effective := make(map[string]string, len(vars)+len(duckEnv))
-	for key, value := range vars {
-		effective[key] = value
-	}
-	for key, value := range duckEnv {
-		effective[key] = value
-	}
-	if err := duckdb.ValidateHandoff(svc, r.image, effective); err != nil {
-		return err
+	if svc.DuckDB != nil && svc.DuckDB.Handoff != "" {
+		effective := make(map[string]string, len(vars)+len(duckEnv))
+		for key, value := range vars {
+			effective[key] = value
+		}
+		for key, value := range duckEnv {
+			effective[key] = value
+		}
+		if err := duckdb.ValidateHandoff(svc, r.image, effective); err != nil {
+			return err
+		}
 	}
 	r.duckEnv = duckEnv
 	if svc.Source.Type == core.SourceWorker {
@@ -2002,12 +2004,14 @@ func (r *run) cleanupNew(state core.InstanceState) {
 		go func(i *core.Instance) {
 			defer wg.Done()
 			defer r.o.clearInflight(i.ID)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
 			r.mu.Lock()
 			cp := *i
 			r.mu.Unlock()
-			if err := r.o.removeInstance(cp, grace, state); err != nil {
+			err := r.o.removeInstance(cp, grace, state)
+			// Graceful ownership transfer can outlast the metadata write budget.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err != nil {
 				// May still run: out of the routes, draining, for the sweep (never "failed"
 				// while a container may hold the service's volumes).
 				_ = r.os.UpdateInstanceRouting(ctx, i.ID, "", core.InstanceDraining, 0)

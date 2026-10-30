@@ -170,7 +170,7 @@ func TestLocked(t *testing.T) {
 func handoffService() core.Service {
 	return core.Service{Source: core.Source{Type: core.SourceImage, Image: "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60"},
 		Command: []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}, DuckDB: &core.DuckDB{Handoff: "evumi-v1"},
-		VolumeOverlap: true, Replicas: 1, Strategy: core.StrategyBlueGreen, Health: core.HealthCheck{Path: "/_evumi/ready"}, StopGrace: 60}
+		Port: 8788, VolumeOverlap: true, Replicas: 1, Strategy: core.StrategyBlueGreen, Health: core.HealthCheck{Path: "/_evumi/ready"}, StopGrace: 60}
 }
 func TestExplicitHandoff(t *testing.T) {
 	for _, tc := range []struct {
@@ -182,6 +182,7 @@ func TestExplicitHandoff(t *testing.T) {
 		{"multiple replicas", func(s *core.Service) { s.Replicas = 2 }},
 		{"no overlap", func(s *core.Service) { s.VolumeOverlap = false }},
 		{"canary", func(s *core.Service) { s.Strategy = core.StrategyCanary }},
+		{"portless readiness", func(s *core.Service) { s.Port = 0 }},
 		{"TCP readiness", func(s *core.Service) { s.Health.Path = "" }},
 		{"short grace", func(s *core.Service) { s.StopGrace = 10 }},
 		{"wrong entrypoint", func(s *core.Service) { s.Command = nil }},

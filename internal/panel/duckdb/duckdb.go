@@ -44,10 +44,11 @@ const (
 )
 
 var (
-	bucketRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
-	regionRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
-	prefixRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_-]{0,63}){0,3}$`)
-	hostRe   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+	handoffCompatibility = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	bucketRe             = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	regionRe             = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+	prefixRe             = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_-]{0,63}){0,3}$`)
+	hostRe               = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 )
 
 // InvalidError names the offending field (the API maps it to a 422).
@@ -78,8 +79,8 @@ func Normalize(svc *core.Service) error {
 		if svc.Source.Image != "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60" || !slices.Equal(svc.Command, []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}) {
 			return invalid("handoff", "evumi-v1 requires the reviewed Evumi 0.2.10 object-storage analytics entrypoint")
 		}
-		if !svc.VolumeOverlap || svc.Replicas != 1 || (svc.Strategy != core.StrategyBlueGreen && svc.Strategy != core.StrategyRolling) || svc.Health.Path != "/_evumi/ready" || svc.StopGrace < 60 {
-			return invalid("handoff", "evumi-v1 requires volume overlap, one replica, bluegreen or rolling, /_evumi/ready and at least 60 seconds stop grace")
+		if !svc.VolumeOverlap || svc.Replicas != 1 || (svc.Strategy != core.StrategyBlueGreen && svc.Strategy != core.StrategyRolling) || svc.Port < 1 || svc.Health.Path != "/_evumi/ready" || svc.StopGrace < 60 {
+			return invalid("handoff", "evumi-v1 requires volume overlap, one replica, bluegreen or rolling, an HTTP port, /_evumi/ready and at least 60 seconds stop grace")
 		}
 	}
 	if svc.VolumeOverlap && d.Handoff == "" {
@@ -251,14 +252,22 @@ func ValidateHandoff(svc *core.Service, image string, vars map[string]string) er
 	if err := Normalize(&copy); err != nil {
 		return err
 	}
-	if vars["EVUMI_HANDOFF"] != "1" || !regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`).MatchString(vars["EVUMI_HANDOFF_COMPATIBILITY"]) || len(vars["INTERNAL_API_SECRET"]) < 32 || (vars["EVUMI_HANDOFF_BOOTSTRAP"] != "0" && vars["EVUMI_HANDOFF_BOOTSTRAP"] != "1") {
-		return invalid("handoff", "missing or invalid shared Evumi ownership settings")
+	if err := ValidateHandoffSettings(vars); err != nil {
+		return err
 	}
 	if vars[AnalyticsDataDirKey] != "" && vars[AnalyticsDataDirKey] != svc.DuckDB.MountPath {
 		return invalid("handoff", "analytics ownership directory must be on the DuckDB data volume")
 	}
 	if vars["EVUMI_HANDOFF_HOST"] != "" {
 		return invalid("handoff", "handoff host must use the container private address discovery")
+	}
+	return nil
+}
+
+// ValidateHandoffSettings shares the ownership contract between templates and deployment.
+func ValidateHandoffSettings(vars map[string]string) error {
+	if vars["EVUMI_HANDOFF"] != "1" || !handoffCompatibility.MatchString(vars["EVUMI_HANDOFF_COMPATIBILITY"]) || len(vars["INTERNAL_API_SECRET"]) < 32 || (vars["EVUMI_HANDOFF_BOOTSTRAP"] != "0" && vars["EVUMI_HANDOFF_BOOTSTRAP"] != "1") {
+		return invalid("handoff", "missing or invalid shared Evumi ownership settings")
 	}
 	return nil
 }
