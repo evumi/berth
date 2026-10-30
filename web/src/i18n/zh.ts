@@ -341,6 +341,8 @@ export const zh = {
     statusUnavailable: '状态暂不可用',
     statusRetry: '项目详情加载失败，请重试。',
     statusStale: '刷新失败，当前显示上次加载的信息。',
+    refreshFailed: '刷新失败',
+    loadFailed: '加载失败',
     search: '搜索项目…',
     noMatch: '没有匹配的项目',
   },

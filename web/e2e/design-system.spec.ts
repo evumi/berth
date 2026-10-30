@@ -103,12 +103,8 @@ test('a stale project card keeps row footers aligned and can retry', async ({ pa
   const retry = cards.first().getByRole('button', { name: zh.common.retry })
   await expect(retry).toBeVisible()
   await expect(retry).toHaveAttribute('aria-description', zh.projects.statusStale)
+  await expect(cards.first().getByText(zh.projects.refreshFailed, { exact: true })).toHaveAttribute('title', zh.projects.statusStale)
   expect(Math.abs((await cards.first().boundingBox())!.height - initialHeight)).toBeLessThan(1)
-  await retry.hover()
-  await expect(page.getByRole('tooltip')).toContainText(zh.projects.statusStale)
-  await page.keyboard.press('Escape')
-  await page.mouse.move(0, 0)
-  await expect(page.getByRole('tooltip')).toHaveCount(0)
   const rows = await cards.evaluateAll((elements) => elements.map((element) => {
     const card = element.getBoundingClientRect()
     const footer = element.lastElementChild!.getBoundingClientRect()

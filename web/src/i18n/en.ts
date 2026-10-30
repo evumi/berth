@@ -353,6 +353,8 @@ export const en: Messages = {
     statusUnavailable: 'Status unavailable',
     statusRetry: 'Could not load project details. Try again.',
     statusStale: 'Refresh failed. Showing saved details.',
+    refreshFailed: 'Refresh failed',
+    loadFailed: 'Failed to load',
     search: 'Search projects…',
     noMatch: 'No projects match',
   },
