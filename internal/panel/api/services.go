@@ -286,7 +286,8 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if duckdb.Locked(cur.DuckDB, next.DuckDB) || duckdb.VolumeChanged(cur, &next) {
+	if duckdb.Locked(cur.DuckDB, next.DuckDB) || duckdb.VolumeChanged(cur, &next) ||
+		(next.DuckDB != nil && next.DuckDB.Handoff != "" && (cur.DuckDB == nil || cur.DuckDB.Handoff == "")) {
 		deployed, err := hasDeployments(ctx, os, cur)
 		if err != nil {
 			s.writeError(w, r, err)

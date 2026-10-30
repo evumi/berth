@@ -4,6 +4,9 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/duckdb"
@@ -62,5 +65,101 @@ func TestDuckDBR2Env(t *testing.T) {
 		if env[k] != want {
 			t.Errorf("%s = %q, want %q", k, env[k], want)
 		}
+	}
+}
+
+func TestDuckDBHandoffMissingSettingsStartsNothing(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.stop()
+	e.secrets = duckSecrets{}
+	e.start()
+	e.service("svc_analytics", func(s *core.Service) {
+		s.Source = core.Source{Type: core.SourceImage, Image: "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60"}
+		s.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1", Storage: "local"}
+		s.Command = []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}
+		s.VolumeOverlap = true
+		s.Replicas = 1
+		s.Strategy = core.StrategyBlueGreen
+		s.Health.Path = "/_evumi/ready"
+		s.StopGrace = 60
+		s.Volumes = []core.Volume{{Name: "analytics", MountPath: "/data/analytics"}}
+	})
+	d := e.wait(e.queue("svc_analytics", nil).ID, core.DeployFailed)
+	if !strings.Contains(d.Error, "ownership settings") {
+		t.Fatalf("unexpected error %q", d.Error)
+	}
+	if len(e.agents.cmds("run")) != 0 {
+		t.Fatal("candidate started without handoff settings")
+	}
+}
+
+func TestDuckDBHandoffDeployAndRollbackGuard(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.stop()
+	e.secrets = duckSecrets{vars: map[string]string{"EVUMI_HANDOFF": "1", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.2.10", "EVUMI_HANDOFF_BOOTSTRAP": "1", "INTERNAL_API_SECRET": strings.Repeat("s", 32)}}
+	e.start()
+	e.service("svc_analytics", func(s *core.Service) {
+		s.Source = core.Source{Type: core.SourceImage, Image: "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60"}
+		s.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1", Storage: "local"}
+		s.Command = []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}
+		s.VolumeOverlap = true
+		s.Replicas = 1
+		s.Strategy = core.StrategyBlueGreen
+		s.Health.Path = "/_evumi/ready"
+		s.StopGrace = 60
+		s.Volumes = []core.Volume{{Name: "analytics", MountPath: "/data/analytics"}}
+	})
+	for _, key := range []string{"EVUMI_HANDOFF", "EVUMI_HANDOFF_COMPATIBILITY", "EVUMI_HANDOFF_BOOTSTRAP", "INTERNAL_API_SECRET"} {
+		if err := e.st.Org(e.org).SetVariable(context.Background(), &core.Variable{ID: "var_" + key, OrgID: e.org, ProjectID: e.proj, EnvironmentID: e.env, Key: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
+	e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
+	// A historical deployment from a non-protocol image must fail before any new run.
+	if err := e.st.Org(e.org).SetDeploymentImage(context.Background(), first.ID, "ghcr.io/evumi/evumi:0.2.7", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	before := len(e.agents.cmds("run"))
+	failed := e.wait(e.queue("svc_analytics", func(d *core.Deployment) { d.RollbackOf = first.ID; d.Trigger = "rollback" }).ID, core.DeployFailed)
+	if !strings.Contains(failed.Error, "unreviewed previous image") || len(e.agents.cmds("run")) != before {
+		t.Fatalf("unsafe rollback ran: %s", failed.Error)
+	}
+}
+
+// The store fake normally ignores cancellation; enforce it for cleanup metadata writes.
+type cleanupContextStore struct {
+	store.OrgStore
+	writeErr error
+}
+
+func (s *cleanupContextStore) UpdateInstanceRouting(ctx context.Context, id string, from, to core.InstanceState, weight int) error {
+	s.writeErr = ctx.Err()
+	if s.writeErr != nil {
+		return s.writeErr
+	}
+	return s.OrgStore.UpdateInstanceRouting(ctx, id, from, to, weight)
+}
+
+func TestHandoffCleanupMetadataBudgetStartsAfterStop(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.stop()
+	svc := e.service("svc_cleanup", func(s *core.Service) { s.StopGrace = 60 })
+	os := &cleanupContextStore{OrgStore: e.st.Org(e.org)}
+	inst := &core.Instance{ID: "ins_cleanup", OrgID: e.org, ServiceID: svc.ID, EnvironmentID: e.env, NodeID: "node1", ContainerID: "ctr-cleanup", State: core.InstanceHealthy}
+	if err := os.CreateInstance(context.Background(), inst); err != nil {
+		t.Fatal(err)
+	}
+	e.agents.setHook(func(_ string, msg *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if msg.GetStop() != nil {
+			time.Sleep(10100 * time.Millisecond)
+			return okRes(msg), nil, true
+		}
+		return nil, nil, false
+	})
+	r := &run{o: e.o, os: os, svc: svc, newInsts: []*core.Instance{inst}}
+	r.cleanupNew(core.InstanceFailed)
+	if os.writeErr != nil {
+		t.Fatalf("cleanup used expired metadata context: %v", os.writeErr)
 	}
 }

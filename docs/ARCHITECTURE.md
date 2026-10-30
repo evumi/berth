@@ -1616,8 +1616,55 @@ the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker
   refused). Workers cannot use DuckDB. R2 prefixes of closed previews are not deleted.
 - **Template.** `catalog/evumi.yaml` runs Evumi's `app` (control SQLite, public) and
   `analytics` (the DuckDB owner, internal, on the `-object-storage` image that ships the
-  extensions) with a linked Redis. CSV/ZIP/CE imports need `/data/imports` shared by both
-  services; Berth volumes are per service, so imports are unavailable.
+  extensions) with a linked Redis. The catalog's `database.replicas: 2` selects one primary
+  plus one replica and the managed Redis rolling/`FAILOVER TO` flow (§16b), including proxy
+  config refresh and old-session closure. This is planned-deploy availability, not automatic
+  primary failover; clients can observe brief reconnects or `READONLY` during the switch.
+  Catalog `rollouts` supplies per-Compose-service `strategy`, `volume_overlap` and optional
+  `health_path` before import validation; ordinary Compose imports keep their conservative defaults.
+  Evumi's app uses `bluegreen`, one replica, and explicit volume overlap on its pinned node.
+  The published `v0.2.10` source (`f4c448b7faedbf4b11f07a20321ddb7e95891628`)
+  implements `serveWithHandoff` for both processes; the object-storage image extends the same
+  base image; that commit's release workflow succeeded. The template accepts only reviewed
+  version `0.2.10` for overlap, with immutable base/object-storage digests from release
+  workflow `40915190434` pinned in the catalog; new versions require a protocol/compatibility review before
+  extending the allowlist. Older local app source can lack this protocol.
+  Both services receive `EVUMI_HANDOFF=1`, a reviewed `EVUMI_HANDOFF_COMPATIBILITY`, and the
+  same internal secret. Each service owns a separate directory in its own persistent volume:
+  `.app-ownership` beside control SQLite, `.analytics-ownership` below analytics data.
+  The durable generation/CAS record and atomic directory mutex have no timed expiry. The old
+  process drains active requests, closes workers/storage, then grants the candidate permission
+  to open. Close/partial-open cleanup uncertainty writes a fenced state; crashes or stale mutexes
+  require operator isolation/recovery, never an automatic takeover. Old HTTP instances forward
+  to the private container address of the current owner on the same node/environment bridge.
+  `/_evumi/ready` becomes healthy only after the instance has owned an opened runtime, and stays
+  healthy as a forwarding standby; it is not continuous remote-owner or queue health monitoring.
+  This explicit HTTP path avoids importing Bun's Compose health command as TCP readiness.
+  Use bootstrap `1` only on a fresh install with no legacy writer; after both initial deployments
+  are ready, set the project production bootstrap to `0`. Never enable handoff over an active
+  legacy writer's volume. Matching compatibility strings do not prove schema compatibility.
+  Analytics explicitly declares `duckdb.handoff: evumi-v1`, one replica and bluegreen overlap
+  for both local and R2 storage. Admission and deployment require the exact reviewed release,
+  entrypoint, /_evumi/ready, shared protocol variables and at least 60-second stop grace.
+  ANALYTICS_DATA_DIR must equal the managed volume mount (also overwritten by platform
+  values). Authentication and compatibility changes are refused by the current owner before
+  close/grant, never interpreted as permission to steal ownership; handoff=0 fails prestart.
+  Ordinary DuckDB remains recreate; this opt-in is persisted in the existing DuckDB JSON
+  column. Protocol identity locks with the storage after deployment. The actual rollback
+  image and any previous container image are checked before candidate startup; unreviewed
+  images fail closed. No generic lease or arbitrary volume overlap is treated as proof of
+  writer safety. Long queries/workers can exceed grace or the 20-second request deadline;
+  crashes, partitions, stale locks or fenced state need operator recovery and can cause 503.
+  Shared secrets and handoff settings are encrypted once as project-level production variables
+  (`project_variables`), with no service copies to shadow later rotation. Ports, paths, addresses,
+  and analytics R2 credentials stay service-specific. `REDIS_URL` comes only from managed links.
+  Resolution reads the selected environment only, project values first, then service overrides;
+  previews inherit none of production's shared variables. Existing project keys are rejected
+  during installation rather than silently rotating secrets for unrelated services.
+  The app has no analytics startup dependency, so intake can start while analytics recovers.
+  Template changes affect new installs only; existing instances need separately reviewed settings.
+  CSV/ZIP/CE imports need `/data/imports` shared by both services; Berth volumes are per service,
+  so imports are unavailable. Neither volume overlap nor R2 makes those volumes cross-service.
 - **Proven by**: `internal/panel/duckdb/duckdb_test.go`, `internal/panel/deploy/duckdb_test.go`
   (production without credentials fails, the environment's prefix and platform values win),
   `internal/panel/api/duckdb_test.go` (defaults, validation, lock after a deployment),

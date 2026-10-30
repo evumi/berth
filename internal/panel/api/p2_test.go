@@ -249,7 +249,7 @@ func TestEveryTemplateThroughAPI(t *testing.T) {
 			if v.Required {
 				vars[v.Key] = "https://site.example.com"
 				if v.Key == "EVUMI_VERSION" {
-					vars[v.Key] = "test-release"
+					vars[v.Key] = "0.2.10"
 				}
 			}
 		}

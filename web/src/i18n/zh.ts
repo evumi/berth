@@ -829,7 +829,7 @@ export const zh = {
     volumeOverlapWarn: '部署时新旧版本会同时挂载这些数据卷。适合上传目录、缓存这类数据；如果卷里是 SQLite 或其他嵌入式数据库，不要打开，否则数据可能损坏。',
     duckdb: {
       title: 'DuckDB',
-      hint: '这个服务打开的嵌入式 DuckDB 数据库。Berth 挂载一个专用卷，并设置 DUCKDB_DATA_DIR 和 DUCKDB_STORAGE（R2 模式下还有 DUCKDB_S3_* 配置）。DuckDB 只允许一个写者，所以服务只跑 1 个副本，部署时先停旧版本。',
+      hint: '这个服务打开的嵌入式 DuckDB 数据库。Berth 挂载一个专用卷，并设置 DUCKDB_DATA_DIR 和 DUCKDB_STORAGE（R2 模式下还有 DUCKDB_S3_* 配置）。DuckDB 只允许一个写者。默认部署先停旧版本；显式审核过的所有权交接允许容器重叠，但始终只有一个数据库写者。',
       add: '添加 DuckDB',
       remove: '移除',
       fixedHint: '首次部署后，挂载路径、存储方式、bucket、endpoint 和前缀都不能再改。',

@@ -593,7 +593,8 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
     if (d.storage !== 'r2') delete d.r2
     else if (d.r2) d.r2.region ||= 'auto'
     if (!s.volumes?.some((v) => v.mount_path === d.mount_path)) s.volumes = [...(s.volumes ?? []), { name: 'duckdb', mount_path: d.mount_path }]
-    Object.assign(s, { stateful: true, replicas: 1, strategy: 'recreate', volume_overlap: false })
+    if (d.handoff === 'evumi-v1') Object.assign(s, { stateful: false, replicas: 1, volume_overlap: true })
+    else Object.assign(s, { stateful: true, replicas: 1, strategy: 'recreate', volume_overlap: false })
   }
   if (isClusteredDatabase(s)) s.strategy = 'rolling'
   else if (s.stateful) s.strategy = 'recreate'

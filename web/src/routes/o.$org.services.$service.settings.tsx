@@ -342,6 +342,7 @@ function SettingsTab() {
 function duckValues(d: DuckDB | null | undefined) {
   return {
     mountPath: d?.mount_path ?? '/data/duckdb',
+    handoff: d?.handoff ?? '',
     storage: (d?.storage ?? 'local') as DuckDBStorage,
     bucket: d?.r2?.bucket ?? '',
     endpoint: d?.r2?.endpoint ?? '',
@@ -373,6 +374,7 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
   const submit = () =>
     save.mutate({
       mount_path: v.mountPath.trim(),
+      ...(v.handoff === 'evumi-v1' ? { handoff: 'evumi-v1' as const } : {}),
       storage: v.storage,
       ...(v.storage === 'r2' ? { r2: { bucket: v.bucket.trim(), endpoint: v.endpoint.trim(), region: v.region.trim(), prefix: v.prefix.trim() } } : {}),
     })
@@ -416,6 +418,7 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
       }
     >
       <div className="flex flex-col gap-5">
+        {svc.duckdb?.handoff && <p className="font-desc text-sm text-description">Ownership handoff: {svc.duckdb.handoff}. One database writer; old and new containers may overlap. Protocol changes are locked after deployment.</p>}
         {field('mountPath', d.mountPath, d.mountPathHint)}
         <div role="radiogroup" aria-label={d.storage} className="grid gap-2 sm:grid-cols-2">
           {(['local', 'r2'] as const).map((s) => {
