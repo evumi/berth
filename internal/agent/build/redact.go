@@ -14,8 +14,9 @@ type Redactor interface {
 }
 
 // NewRedactor returns the agent redactor (internal/agent/redact): every value of at least
-// redact.MinLen bytes and its base64, query- and path-escaped forms become "***", and
-// overlapping matches are merged so no part of either secret survives.
+// redact.MinLen bytes and its base64, query- and path-escaped forms become "***", as does each
+// line of a multi-line value (redact.Lines), and overlapping matches are merged so no part of
+// either secret survives.
 func NewRedactor(values []string) Redactor {
 	return redact.New(values)
 }

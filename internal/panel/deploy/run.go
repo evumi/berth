@@ -438,7 +438,7 @@ func commitSuffix(sha string) string {
 }
 
 func (r *run) build(ctx context.Context) error {
-	node, err := r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil})
+	node, err := r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil, Preview: r.env.Kind == core.EnvPreview})
 	// Without a registry the image stays on the build node, so a service with volumes must be
 	// built on the node holding them (even when cordoned): placement is pinned there.
 	if len(r.svc.Volumes) > 0 && r.o.reg == nil {
@@ -459,6 +459,12 @@ func (r *run) build(ctx context.Context) error {
 	}
 	if err != nil {
 		return fmt.Errorf("no node is available to build on: %w", err)
+	}
+	if r.env.Kind == core.EnvPreview {
+		capable, ok := r.o.placer.(interface{ PreviewBuildIsolation(string) bool })
+		if !ok || !capable.PreviewBuildIsolation(node.ID) {
+			return fmt.Errorf("preview build refused on node %s: upgrade its agent to support preview build cache isolation", nodeName(node))
+		}
 	}
 	if err := r.to(ctx, core.DeployBuilding, fmt.Sprintf("Building on node %s.", nodeName(node))); err != nil {
 		return err
@@ -539,6 +545,8 @@ func (r *run) build(ctx context.Context) error {
 		RepoUrl: repoURL, Ref: ref, GitToken: token, Subdir: r.svc.Source.Subdir,
 		DockerfilePath: r.svc.Source.DockerfilePath, Image: tag, BuildSecrets: buildSecrets,
 		Redact: r.red.Values(), Push: push,
+		// A preview builds on the org's preview buildkitd, never with production's caches.
+		Preview: r.env.Kind == core.EnvPreview, EnvironmentId: r.env.ID,
 	}
 	// A pushed image runs on any worker: when they all share one architecture and the builder
 	// has another (an arm64 Mac mini building for amd64 servers), cross-build for theirs.

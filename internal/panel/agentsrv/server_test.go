@@ -561,3 +561,38 @@ func TestHelloShortDNSCapabilityIsNotInferredFromVersion(t *testing.T) {
 		waitFor(t, "agent disconnect", func() bool { return !h.srv.Registry().Connected(e.id) })
 	}
 }
+
+func TestPreviewBuildCapabilityHelloAndReconnect(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	token, _, _, _ := h.srv.CreateJoinToken(ctx, false, "u")
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := h.srv.Registry()
+	for _, supported := range []bool{true, false} {
+		a, err := h.connect(e, &agentpb.Hello{NodeId: e.id, Version: "v99.0.0", PreviewBuildIsolation: supported})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentLoop(a, func(m *agentpb.PanelMessage) []*agentpb.AgentMessage { return []*agentpb.AgentMessage{ok(m.RequestId)} })
+		waitFor(t, "capability from current Hello", func() bool { return reg.Connected(e.id) && reg.PreviewBuildIsolation(e.id) == supported })
+		for _, preview := range []bool{false, true} {
+			_, err := reg.Send(ctx, e.id, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Build{Build: &agentpb.Build{Preview: preview}}})
+			if preview && !supported {
+				if err == nil || !strings.Contains(err.Error(), "upgrade") {
+					t.Fatalf("legacy dispatch: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		}
+		a.cancel()
+		waitFor(t, "disconnect", func() bool { return !reg.Connected(e.id) })
+		if reg.PreviewBuildIsolation(e.id) {
+			t.Fatal("disconnected capability retained")
+		}
+	}
+}

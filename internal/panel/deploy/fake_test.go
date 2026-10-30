@@ -35,8 +35,9 @@ type fakeAgents struct {
 	subs    map[string][]chan *agentpb.LogChunk
 	running map[string]bool // container id -> running
 	// primaries: containers started as or promoted to a database primary.
-	primaries map[string]bool
-	offline   map[string]bool
+	primaries   map[string]bool
+	legacyBuild map[string]bool // agents that did not advertise preview cache isolation
+	offline     map[string]bool
 	// hook may answer a command itself (handled=true).
 	hook func(node string, m *agentpb.PanelMessage) (res *agentpb.CommandResult, err error, handled bool)
 	// onRoutes observes the store at each ApplyRoutes.
@@ -305,7 +306,7 @@ func newTestEnv(t *testing.T, nodes int, opts ...envOpt) *tenv {
 }
 
 func (e *tenv) start(opts ...envOpt) {
-	sched := scheduler.New(e.st.System(), nil)
+	sched := scheduler.New(e.st.System(), e.agents)
 	router := routing.NewRefresher(e.st, e.agents, sched, e.secrets, routing.Options{}, nil)
 	cfg := Config{
 		DataDir: e.dir, PollInterval: 20 * time.Millisecond, CancelPoll: 10 * time.Millisecond, RouteRetry: 10 * time.Millisecond,
@@ -432,4 +433,16 @@ func (e *tenv) routed(svcID string) map[string]int {
 		}
 	}
 	return out
+}
+
+func (f *fakeAgents) Connected(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.offline[id]
+}
+func (f *fakeAgents) MemoryUsedMB(string) (int, bool) { return 0, false }
+func (f *fakeAgents) PreviewBuildIsolation(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.offline[id] && !f.legacyBuild[id]
 }

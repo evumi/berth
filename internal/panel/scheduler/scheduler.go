@@ -200,6 +200,14 @@ type BuildOpts struct {
 	// AllowCordoned also counts cordoned nodes: for asking whether any node is up at all, since
 	// work pinned to a cordoned node (volumes, a reserved port) still runs there.
 	AllowCordoned bool
+	// Preview requires an explicit capability from the live agent connection.
+	Preview bool
+}
+
+// PreviewBuildIsolation fails closed when the connection provider lacks the capability.
+func (s *Scheduler) PreviewBuildIsolation(nodeID string) bool {
+	u, ok := s.usage.(interface{ PreviewBuildIsolation(string) bool })
+	return ok && u.PreviewBuildIsolation(nodeID)
 }
 
 // BuildNode picks a builder first, then the online node with the most free memory.
@@ -216,9 +224,15 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		if opts.NeedWorker && !n.Worker {
 			continue
 		}
+		if opts.Preview && !s.PreviewBuildIsolation(n.ID) {
+			continue
+		}
 		cands = append(cands, Candidate{Node: n, FreeMB: s.free(n)})
 	}
 	if len(cands) == 0 {
+		if opts.Preview {
+			return core.Node{}, fmt.Errorf("preview builds require cache isolation: upgrade an eligible builder agent and reconnect it: %w", ErrNoNode)
+		}
 		return core.Node{}, ErrNoNode
 	}
 	sort.Slice(cands, func(i, j int) bool {

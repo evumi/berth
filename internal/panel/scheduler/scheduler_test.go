@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/evumi/berth/internal/core"
@@ -328,5 +329,45 @@ func TestPlaceCordonedOnlyWhenPinned(t *testing.T) {
 				t.Fatalf("placed = %v, want %v", ids, tt.want)
 			}
 		})
+	}
+}
+
+type isolationUsage struct {
+	usage
+	capable map[string]bool
+}
+
+func (u isolationUsage) PreviewBuildIsolation(id string) bool { return u.capable[id] }
+
+func TestPreviewBuildMixedFleet(t *testing.T) {
+	old := node("old", 8192, true, false, core.NodeOnline)
+	old.Builder = true
+	modern := node("modern", 1024, true, false, core.NodeOnline)
+	for _, tt := range []struct {
+		name    string
+		capable map[string]bool
+		preview bool
+		want    string
+	}{
+		{"production keeps legacy builder", nil, false, "old"},
+		{"preview skips preferred legacy builder", map[string]bool{"modern": true}, true, "modern"},
+		{"preview refuses legacy fleet", nil, true, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := New(nodes{old, modern}, isolationUsage{capable: tt.capable})
+			got, err := s.BuildNode(context.Background(), BuildOpts{Preview: tt.preview})
+			if tt.want == "" {
+				if !errors.Is(err, ErrNoNode) || !strings.Contains(err.Error(), "upgrade") {
+					t.Fatalf("%v", err)
+				}
+				return
+			}
+			if err != nil || got.ID != tt.want {
+				t.Fatalf("got %s, %v", got.ID, err)
+			}
+		})
+	}
+	if _, err := New(nodes{modern}, nil).BuildNode(context.Background(), BuildOpts{Preview: true}); err == nil {
+		t.Fatal("missing capability provider allowed preview")
 	}
 }

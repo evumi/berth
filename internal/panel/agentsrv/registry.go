@@ -57,11 +57,12 @@ type Hooks struct {
 }
 
 type conn struct {
-	nodeID string
-	mu     sync.Mutex // grpc streams forbid concurrent Send
-	stream agentpb.AgentService_ConnectServer
-	done   chan struct{}
-	cancel context.CancelFunc
+	previewBuildIsolation bool // immutable capability from this connection's Hello
+	nodeID                string
+	mu                    sync.Mutex // grpc streams forbid concurrent Send
+	stream                agentpb.AgentService_ConnectServer
+	done                  chan struct{}
+	cancel                context.CancelFunc
 
 	// Panel endpoints the agent has (Hello, then each successful push).
 	pushMu      sync.Mutex
@@ -194,6 +195,14 @@ func (r *Registry) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func())
 	}
 }
 
+// PreviewBuildIsolation reports only the current connection's advertised capability.
+func (r *Registry) PreviewBuildIsolation(nodeID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	return c != nil && c.previewBuildIsolation
+}
+
 // Send delivers cmd to the node and waits for the matching CommandResult. A request id is
 // assigned when cmd has none. The wait ends with ctx. If the stream drops while waiting, Send
 // waits up to the reconnect grace for the agent to come back and resends the same request id
@@ -217,6 +226,10 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		c, err := r.waitConn(ctx, nodeID)
 		if err != nil {
 			return nil, err
+		}
+		// Recheck every retry: a reconnect may replace a capable agent with an older binary.
+		if cmd.GetBuild().GetPreview() && !c.previewBuildIsolation {
+			return nil, errors.New("preview build refused: upgrade this node agent to support preview build cache isolation")
 		}
 		if err := c.send(cmd); err != nil {
 			if cmd.GetDatabaseQuery() != nil {

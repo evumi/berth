@@ -5,6 +5,7 @@ package build
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,6 +83,9 @@ type Config struct {
 	AllowLocalGit bool
 	// TempDir is the parent for checkouts and plan files. Empty: os.TempDir().
 	TempDir string
+	// StateDir keeps the node's secrets-hash key (the agent's data directory). Empty: a random
+	// key per Builder, so Railpack's secret layers are rebuilt after a restart.
+	StateDir string
 
 	// NewRedactor builds the redactor for one build from the values to hide. Nil: NewRedactor.
 	// internal/agent/redact can be plugged in here.
@@ -136,6 +140,7 @@ type Builder struct {
 	log     *slog.Logger
 	daemons *daemons
 	slots   chan struct{}
+	hashKey []byte // see secretsHash
 }
 
 // New validates cfg, applies defaults and starts the idle reaper.
@@ -196,6 +201,19 @@ func New(cfg Config) (*Builder, error) {
 		}
 		b.docker, b.ownsCli = c, true
 	}
+	if cfg.StateDir != "" {
+		key, err := loadHashKey(cfg.StateDir)
+		if err != nil {
+			b.log.Warn("build secrets-hash key unavailable; using a temporary one", "err", err)
+		}
+		b.hashKey = key
+	}
+	if b.hashKey == nil {
+		b.hashKey = make([]byte, 32)
+		if _, err := rand.Read(b.hashKey); err != nil {
+			return nil, err
+		}
+	}
 	b.daemons = newDaemons(b.docker, &b.cfg, b.log)
 	b.daemons.startReaper()
 	return b, nil
@@ -214,6 +232,14 @@ func (b *Builder) Close() error {
 func (b *Builder) ReapIdle(ctx context.Context) { b.daemons.reap(ctx) }
 
 var idRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+// previewEnv is the environment a preview build's caches are scoped to; "" for production.
+func previewEnv(req *agentpb.Build) string {
+	if req.GetPreview() {
+		return req.GetEnvironmentId()
+	}
+	return ""
+}
 
 // Build clones req.repo_url at req.ref, builds it in the org's buildkitd and produces req.image.
 // Build output goes to log, line-buffered and redacted. The returned error is redacted too.
@@ -254,6 +280,9 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	}
 	if !idRe.MatchString(req.GetProjectId()) {
 		return nil, errors.New("build: invalid project id")
+	}
+	if req.GetPreview() && !idRe.MatchString(req.GetEnvironmentId()) {
+		return nil, errors.New("build: invalid preview environment id")
 	}
 	if req.GetImage() == "" || strings.ContainsAny(req.GetImage(), " \t\r\n,=") {
 		return nil, errors.New("build: invalid image name")
@@ -385,8 +414,8 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		solve.Frontend = "gateway.v0"
 		solve.FrontendAttrs["source"] = b.cfg.RailpackFrontend
 		solve.FrontendAttrs["filename"] = railpackPlanFile
-		solve.FrontendAttrs["build-arg:cache-key"] = railpackCacheKey(req.GetOrgId(), req.GetProjectId())
-		solve.FrontendAttrs["build-arg:secrets-hash"] = secretsHash(env)
+		solve.FrontendAttrs["build-arg:cache-key"] = railpackCacheKey(req.GetOrgId(), req.GetProjectId(), previewEnv(req))
+		solve.FrontendAttrs["build-arg:secrets-hash"] = secretsHash(b.orgHashKey(req.GetOrgId()), env)
 	}
 
 	solve.Session = []session.Attachable{
@@ -400,7 +429,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	var release func()
 	err = runStage(ctx, out, "preparing BuildKit", func() error {
 		var err error
-		bk, release, err = b.daemons.acquire(ctx, req.GetOrgId(), out)
+		bk, release, err = b.daemons.acquire(ctx, pool{org: req.GetOrgId(), preview: req.GetPreview()}, out)
 		return err
 	})
 	if err != nil {

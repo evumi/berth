@@ -151,7 +151,7 @@ func TestBuildkitMirrorConfigCopiedBeforeStartWithoutHostMount(t *testing.T) {
 	m := newDaemons(cli, &Config{NamePrefix: "berth-test-", BuildkitImage: DefaultBuildkitImage}, slog.Default())
 	sp := m.spec(ModeStandard)
 	sp.args = append(sp.args, "--config", buildkitMirrorConfigPath)
-	if err := m.create(context.Background(), "org", ModeStandard, sp, newLineWriter(NewRedactor(nil), nil), config, hash); err != nil {
+	if err := m.create(context.Background(), pool{org: "org"}, ModeStandard, sp, newLineWriter(NewRedactor(nil), nil), config, hash); err != nil {
 		t.Fatal(err)
 	}
 	if !started {
@@ -301,10 +301,10 @@ func TestBuildkitGHCRConfigChangeRecreatesOnlyIdleDaemon(t *testing.T) {
 			}
 			defer cli.Close()
 			m := newDaemons(cli, cfg, slog.Default())
-			m.orgs["org"] = &daemon{active: active}
+			m.orgs[pool{org: "org"}] = &daemon{active: active}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			_, err = m.ensureMode(ctx, "org", ModeRootless, newLineWriter(NewRedactor(nil), nil))
+			_, err = m.ensureMode(ctx, pool{org: "org"}, ModeRootless, newLineWriter(NewRedactor(nil), nil))
 			if err == nil {
 				t.Fatal("fake must stop before connecting")
 			}

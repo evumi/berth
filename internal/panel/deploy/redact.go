@@ -8,7 +8,8 @@ import (
 )
 
 // Redactor removes secret values from text that leaves the orchestrator (errors, events, build
-// logs). It matches each value and its base64 and URL-encoded forms, like the agent does.
+// logs). It matches each value and its base64 and URL-encoded forms, and each line of a
+// multi-line value on its own (a PEM key printed line by line), like the agent does.
 type Redactor struct {
 	needles []string
 }
@@ -34,11 +35,33 @@ func NewRedactor(values ...[]string) *Redactor {
 			add(base64.URLEncoding.EncodeToString([]byte(v)))
 			add(url.QueryEscape(v))
 			add(url.PathEscape(v))
+			for _, l := range lines(v) {
+				add(l)
+			}
 		}
 	}
 	// Longest first so a value that contains another is replaced whole.
 	sort.Slice(n, func(i, j int) bool { return len(n[i]) > len(n[j]) })
 	return &Redactor{needles: n}
+}
+
+// minLineLen is redact.MinLineLen (internal/agent/redact): shorter lines of a multi-line value
+// are mostly structure ("{", "},") and would blank ordinary output.
+const minLineLen = 8
+
+// lines returns the lines of a multi-line value redacted on their own, trimmed of whitespace
+// and \r. They are in Values too, so the agent matches them even before it splits values itself.
+func lines(v string) []string {
+	if !strings.ContainsAny(v, "\r\n") {
+		return nil
+	}
+	var out []string
+	for _, l := range strings.FieldsFunc(v, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		if l = strings.TrimSpace(l); len(l) >= minLineLen {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // Add returns a Redactor that also covers values.

@@ -1,7 +1,9 @@
 package build
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -92,31 +94,50 @@ func TestSelectBuilder(t *testing.T) {
 }
 
 func TestSecretsHash(t *testing.T) {
-	a := secretsHash(map[string]string{"B": "2", "A": "1"})
-	b := secretsHash(map[string]string{"A": "1", "B": "2"})
+	key := []byte("org key")
+	a := secretsHash(key, map[string]string{"B": "2", "A": "1"})
+	b := secretsHash(key, map[string]string{"A": "1", "B": "2"})
 	if a != b {
 		t.Fatal("hash depends on map order")
 	}
-	sum := sha256.Sum256([]byte("A=1\nB=2\n"))
-	if a != hex.EncodeToString(sum[:]) {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("A=1\nB=2\n"))
+	if a != hex.EncodeToString(mac.Sum(nil)) {
 		t.Fatalf("unexpected hash %s", a)
 	}
-	if secretsHash(map[string]string{"A": "1", "B": "3"}) == a {
+	// Without the key, a build step cannot confirm a guess with a plain hash.
+	plain := sha256.Sum256([]byte("A=1\nB=2\n"))
+	if a == hex.EncodeToString(plain[:]) {
+		t.Fatal("hash is not keyed")
+	}
+	if secretsHash([]byte("other org"), map[string]string{"A": "1", "B": "2"}) == a {
+		t.Fatal("hash does not depend on the key")
+	}
+	if secretsHash(key, map[string]string{"A": "1", "B": "3"}) == a {
 		t.Fatal("value change did not change hash")
 	}
 	// "A=1\nB" vs "A" with value "1\nB": the separator makes these distinct inputs per key.
-	if secretsHash(map[string]string{"AB": "1"}) == secretsHash(map[string]string{"A": "B1"}) {
+	if secretsHash(key, map[string]string{"AB": "1"}) == secretsHash(key, map[string]string{"A": "B1"}) {
 		t.Fatal("key/value boundary is ambiguous")
-	}
-	empty := sha256.Sum256(nil)
-	if secretsHash(nil) != hex.EncodeToString(empty[:]) {
-		t.Fatal("empty hash")
 	}
 }
 
-func TestRailpackCacheKey(t *testing.T) {
-	if got := railpackCacheKey("org1", "prj1"); got != "org1-prj1" {
-		t.Fatal(got)
+func TestOrgHashKeyStableAndPerOrg(t *testing.T) {
+	dir := t.TempDir()
+	k1, err := loadHashKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := loadHashKey(dir)
+	if err != nil || !bytes.Equal(k1, k2) || len(k1) != 32 {
+		t.Fatalf("key not stable across restarts: %v", err)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, hashKeyFile)); err != nil || fi.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("key file readable by others: %v %v", fi.Mode(), err)
+	}
+	b := &Builder{hashKey: k1}
+	if bytes.Equal(b.orgHashKey("orgA"), b.orgHashKey("orgB")) || !bytes.Equal(b.orgHashKey("orgA"), b.orgHashKey("orgA")) {
+		t.Fatal("org keys not distinct and stable")
 	}
 }
 

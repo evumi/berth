@@ -96,6 +96,7 @@ message Hello {
   bool panel_endpoints_supported = 24;
   bool short_environment_dns = 25; // recognizes EnvProxy DNS namespaces; false on older agents
   bool short_service_dns = 26; // recognizes immutable ProxiedService DNS labels
+  bool preview_build_isolation = 27; // separate preview buildkitd and state; false on older agents
 }
 
 message RunningJob {
@@ -677,6 +678,11 @@ message Build {
   // built through the node's binfmt emulation (QEMU or Rosetta); the agent echoes it in
   // BuildResult.platform, so an older agent that built natively is detected.
   string platform = 21;
+  // A preview environment's build runs on the org's separate preview buildkitd (its own state
+  // volume, layer and mount caches) and scopes Railpack cache ids to environment_id, so a pull
+  // request can neither poison nor read a cache a production build uses.
+  bool preview = 22;
+  string environment_id = 23;
 }
 
 message CheckHealth {

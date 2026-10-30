@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,12 +20,14 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 )
 
-// Images in the node's store are shared by every org on the node. A registry image that org A
-// pulled with its own credentials must not satisfy org B just because it is cached, so the
-// agent records, per image id, who obtained it from a registry: an org that pulled it with its
-// credentials, or "anyone" when an anonymous pull succeeded. Before org B's container is
-// created from an image B has not obtained itself, the agent pulls it again with B's
-// credentials (or anonymously); a failed pull refuses the run. The registry is asked every
+// Images in the node's store are shared by every project of every org on the node. A registry
+// image that project A pulled with its own credentials must not satisfy project B (of the same
+// org or another) just because it is cached, so the agent records, per image id, who obtained
+// it from a registry: a project that pulled it with its credentials, or "anyone" when an
+// anonymous pull succeeded. Before B's container is created from an image B has not obtained
+// itself, the agent pulls it again with B's credentials (or anonymously); a failed pull refuses
+// the run. Entries recorded per org by older agents ("org:<id>") no longer satisfy a project:
+// the next run pulls once with the project's own credentials. The registry is asked every
 // time (a pull resolves the manifest even when the layers are cached), so the check is the
 // registry's own access control. berth/ images are never pulled and stay governed by the
 // berth.org label check.
@@ -96,26 +99,46 @@ func NewPullLedger(path string, log *slog.Logger) *PullLedger {
 	return l
 }
 
-func principalFor(org string, auth *agentpb.RegistryAuth) string {
+// LabelProject is the project label the panel sets on containers.
+const LabelProject = "berth.project"
+
+// imageOwner is who asks to run an image: the container's org and project labels.
+type imageOwner struct{ org, project string }
+
+func ownerOf(labels map[string]string) imageOwner {
+	return imageOwner{org: labels[LabelOrg], project: labels[LabelProject]}
+}
+
+// principal names the owner in the ledger; "" when nobody may reuse its pulls.
+func (o imageOwner) principal() string {
+	switch {
+	case o.org == "" || strings.Contains(o.org, "/") || strings.Contains(o.project, "/"):
+		return ""
+	case o.project == "":
+		return "" // missing project labels must never reuse legacy private pulls
+	default:
+		return "project:" + o.org + "/" + o.project
+	}
+}
+
+func principalFor(o imageOwner, auth *agentpb.RegistryAuth) string {
 	if auth == nil || (auth.GetUsername() == "" && auth.GetPassword() == "") {
 		return principalAnyone
 	}
-	if org == "" {
-		return "" // credentials without an org: nobody may reuse the pull
-	}
-	return "org:" + org
+	return o.principal() // credentials without an org: nobody may reuse the pull
 }
 
-// allowed reports whether org may use image id without pulling it again.
-func (l *PullLedger) allowed(id, org string) bool {
+// allowed reports whether o may use image id without pulling it again.
+func (l *PullLedger) allowed(id string, o imageOwner) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	e := l.m[id]
 	if e == nil {
 		return false
 	}
+	want := o.principal()
 	for _, p := range e.Principals {
-		if p == principalAnyone || (org != "" && p == "org:"+org) {
+		if p == principalAnyone || (want != "" && p == want) {
 			return true
 		}
 	}
@@ -203,9 +226,9 @@ type imageStore interface {
 	pullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error
 }
 
-// admitImage makes sure org may create a container from image and returns the image labels
+// admitImage makes sure owner may create a container from image and returns the image labels
 // for the org label check. The caller holds lockImage(image).
-func admitImage(ctx context.Context, st imageStore, l *PullLedger, image, org string, auth *agentpb.RegistryAuth) (map[string]string, error) {
+func admitImage(ctx context.Context, st imageStore, l *PullLedger, image string, owner imageOwner, auth *agentpb.RegistryAuth) (map[string]string, error) {
 	if err := checkImageRef(image); err != nil {
 		return nil, err
 	}
@@ -219,11 +242,11 @@ func admitImage(ctx context.Context, st imageStore, l *PullLedger, image, org st
 		}
 		return labels, nil
 	}
-	if found && l.allowed(id, org) {
+	if found && l.allowed(id, owner) {
 		return labels, nil
 	}
-	// Not obtained by this org (or by an anonymous pull): ask the registry with this org's
-	// credentials. A cached copy is never a substitute.
+	// Not obtained by this project (or by an anonymous pull): ask the registry with this
+	// project's credentials. A cached copy is never a substitute.
 	if err := st.pullImage(ctx, image, auth); err != nil {
 		return nil, err
 	}
@@ -234,7 +257,7 @@ func admitImage(ctx context.Context, st imageStore, l *PullLedger, image, org st
 	if !found {
 		return nil, fmt.Errorf("image %s is missing after pull", image)
 	}
-	l.record(id, principalFor(org, auth))
+	l.record(id, principalFor(owner, auth))
 	return labels, nil
 }
 

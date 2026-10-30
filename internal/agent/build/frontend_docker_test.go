@@ -33,7 +33,7 @@ func TestRailpackFrontendStandardGateway(t *testing.T) {
 	var logs logBuf
 	out := newLineWriter(NewRedactor(nil), logs.write)
 	defer out.Flush()
-	bk, release, err := b.daemons.acquire(ctx, org, out)
+	bk, release, err := b.daemons.acquire(ctx, pool{org: org}, out)
 	if err != nil {
 		t.Fatalf("prepare daemon: %v\n%s", err, logs.String())
 	}
@@ -74,7 +74,7 @@ func TestRailpackFrontendStandardGateway(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "failed to parse railpack plan") {
 		// This daemon belongs only to this test, with no tenant secrets or other builds.
 		var stderr bytes.Buffer
-		if stream, logErr := e.docker.ContainerLogs(ctx, b.daemons.containerName(org), client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "80"}); logErr == nil {
+		if stream, logErr := e.docker.ContainerLogs(ctx, b.daemons.containerName(pool{org: org}), client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "80"}); logErr == nil {
 			_, _ = stdcopy.StdCopy(&stderr, &stderr, stream)
 			_ = stream.Close()
 		}
@@ -84,7 +84,7 @@ func TestRailpackFrontendStandardGateway(t *testing.T) {
 
 func assertStandardBuildkitIsolation(t *testing.T, ctx context.Context, b *Builder, org string) {
 	t.Helper()
-	name := b.daemons.containerName(org)
+	name := b.daemons.containerName(pool{org: org})
 	ins, err := b.docker.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
 	if err != nil {
 		t.Fatal(err)

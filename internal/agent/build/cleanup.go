@@ -18,9 +18,10 @@ import (
 // editable app snapshots). Each build removes its own; a crashed agent leaves them behind.
 var tempPrefixes = []string{"berth-src-", "berth-plan-", "berth-app-"}
 
-// PruneCache prunes the build cache of every org's buildkitd on this node, keeping keepBytes
-// per daemon (0: all unused cache). A daemon stopped by the idle reaper is started for the
-// prune and stopped again, one org at a time. An org with a build in flight is skipped.
+// PruneCache prunes the build cache of every buildkitd on this node (each org's production and
+// preview daemon), keeping keepBytes per daemon (0: all unused cache). A daemon stopped by the
+// idle reaper is started for the prune and stopped again, one at a time. A daemon with a build
+// in flight is skipped.
 func (b *Builder) PruneCache(ctx context.Context, keepBytes int64) (int64, error) {
 	m := b.daemons
 	list, err := m.docker.ContainerList(ctx, client.ContainerListOptions{All: true,
@@ -31,32 +32,32 @@ func (b *Builder) PruneCache(ctx context.Context, keepBytes int64) (int64, error
 	var total int64
 	var errs []error
 	for _, s := range list.Items {
-		orgID := s.Labels[LabelOrg]
-		if orgID == "" || !hasName(s.Names, m.containerName(orgID)) {
+		p := poolOf(s.Labels)
+		if p.org == "" || !hasName(s.Names, m.containerName(p)) {
 			continue
 		}
-		n, err := m.pruneOrg(ctx, orgID, s.State == "running", keepBytes)
+		n, err := m.prunePool(ctx, p, s.State == "running", keepBytes)
 		total += n
 		if err != nil {
-			errs = append(errs, fmt.Errorf("org %s: %w", orgID, err))
+			errs = append(errs, fmt.Errorf("buildkitd %s: %w", p.id(), err))
 		}
 	}
 	return total, errors.Join(errs...)
 }
 
-func (m *daemons) pruneOrg(ctx context.Context, orgID string, running bool, keepBytes int64) (int64, error) {
-	if m.busy(orgID) {
+func (m *daemons) prunePool(ctx context.Context, p pool, running bool, keepBytes int64) (int64, error) {
+	if m.busy(p) {
 		return 0, nil
 	}
-	d := m.get(orgID)
+	d := m.get(p)
 	if !d.mu.TryLock() {
 		return 0, nil // a build is preparing this daemon
 	}
 	defer d.mu.Unlock()
-	if m.busy(orgID) {
+	if m.busy(p) {
 		return 0, nil
 	}
-	c, err := m.ensure(ctx, orgID, newLineWriter(NewRedactor(nil), func([]byte) {}))
+	c, err := m.ensure(ctx, p, newLineWriter(NewRedactor(nil), func([]byte) {}))
 	if err != nil {
 		return 0, err
 	}
@@ -66,8 +67,8 @@ func (m *daemons) pruneOrg(ctx context.Context, orgID string, running bool, keep
 			timeout := 10
 			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			if _, err := m.docker.ContainerStop(sctx, m.containerName(orgID), client.ContainerStopOptions{Timeout: &timeout}); err != nil {
-				m.log.Warn("stop buildkitd after cache prune", "org", orgID, "err", err)
+			if _, err := m.docker.ContainerStop(sctx, m.containerName(p), client.ContainerStopOptions{Timeout: &timeout}); err != nil {
+				m.log.Warn("stop buildkitd after cache prune", "org", p.org, "preview", p.preview, "err", err)
 			}
 		}()
 	}

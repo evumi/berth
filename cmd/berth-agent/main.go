@@ -173,6 +173,8 @@ func run(ctx context.Context, args []string) error {
 	}
 	cfg.DialDeny = deny
 	bcfg := build.Config{Logger: cfg.Logger, AllowPrivateGit: *allowPrivate, BuildkitPidsLimit: *bkPids, DialDeny: deny.Rules, BuildConcurrency: concurrency}
+	// builder: the secrets-hash key lives with the agent's other node state.
+	bcfg.StateDir = cfg.DataDir
 	if *bkMemMB != 0 {
 		bcfg.BuildkitMemoryBytes = *bkMemMB << 20
 		if *bkMemMB < 0 {

@@ -27,15 +27,15 @@ func TestBuildkitRuntimeCapabilitiesAndIdentity(t *testing.T) {
 		t.Fatal("runtime identity does not distinguish old capabilities or modes")
 	}
 	labels := map[string]string{labelImage: "image", labelMode: string(ModeStandard), LabelBuildkit: "1", LabelOrg: "org", labelLimits: "limits", labelRuntime: standard.runtimeKey()}
-	if !daemonCurrent(labels, "org", ModeStandard, "image", "limits", standard.runtimeKey()) {
+	if !daemonCurrent(labels, pool{org: "org"}, ModeStandard, "image", "limits", standard.runtimeKey()) {
 		t.Fatal("matching runtime rejected")
 	}
 	labels[labelRuntime] = old.runtimeKey()
-	if daemonCurrent(labels, "org", ModeStandard, "image", "limits", standard.runtimeKey()) {
+	if daemonCurrent(labels, pool{org: "org"}, ModeStandard, "image", "limits", standard.runtimeKey()) {
 		t.Fatal("old capabilities accepted")
 	}
 	delete(labels, labelRuntime)
-	if daemonCurrent(labels, "org", ModeStandard, "image", "limits", standard.runtimeKey()) {
+	if daemonCurrent(labels, pool{org: "org"}, ModeStandard, "image", "limits", standard.runtimeKey()) {
 		t.Fatal("pre-migration daemon accepted")
 	}
 }
@@ -93,10 +93,10 @@ func TestBuildkitRuntimeChangeRecreatesOnlyIdleDaemonAndKeepsCache(t *testing.T)
 				}
 				defer cli.Close()
 				m.docker = cli
-				m.orgs["org"] = &daemon{active: active}
+				m.orgs[pool{org: "org"}] = &daemon{active: active}
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 				defer cancel()
-				if _, err := m.ensureMode(ctx, "org", ModeStandard, newLineWriter(NewRedactor(nil), nil)); err == nil {
+				if _, err := m.ensureMode(ctx, pool{org: "org"}, ModeStandard, newLineWriter(NewRedactor(nil), nil)); err == nil {
 					t.Fatal("fake must stop before connecting")
 				}
 				if want := active == 0 && recorded != "current"; removed != want || recreated != want {

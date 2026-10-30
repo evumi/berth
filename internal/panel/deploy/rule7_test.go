@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -149,5 +150,57 @@ func TestBuildUsesTokenSourceCloneURL(t *testing.T) {
 	b := e.agents.cmds("build")[0].msg.GetBuild()
 	if b.RepoUrl != "https://github.com/acme/real.git" || b.GitToken != "ghs_installation" {
 		t.Fatalf("build repo %q token %q", b.RepoUrl, b.GitToken)
+	}
+}
+
+// A preview build is marked as such, so the agent runs it on the org's preview buildkitd with
+// environment-scoped caches; a production build is not.
+func TestPreviewBuildIsolatedFromProductionCache(t *testing.T) {
+	e := newTestEnv(t, 1)
+	env := e.preview("env_pr1", core.EnvActive, 42)
+	e.service("svc_app", gitService(42))
+
+	prod := e.queue("svc_app", nil)
+	e.wait(prod.ID, core.DeployLive)
+	pr := e.queue("svc_app", func(d *core.Deployment) { d.EnvironmentID = env.ID; d.CommitSHA = approvedSHA })
+	e.wait(pr.ID, core.DeployLive)
+
+	builds := e.agents.cmds("build")
+	if len(builds) != 2 {
+		t.Fatalf("builds = %d", len(builds))
+	}
+	if b := builds[0].msg.GetBuild(); b.GetPreview() {
+		t.Fatalf("production build marked preview: %v", b)
+	}
+	if b := builds[1].msg.GetBuild(); !b.GetPreview() || b.GetEnvironmentId() != env.ID {
+		t.Fatalf("preview build not isolated: preview=%v env=%q", b.GetPreview(), b.GetEnvironmentId())
+	}
+}
+
+func TestPreviewBuildLegacyFleetAndPinnedNode(t *testing.T) {
+	for _, pinned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pinned=%v", pinned), func(t *testing.T) {
+			e := newTestEnv(t, 2)
+			env := e.preview("env_pr1", core.EnvActive, 42)
+			e.agents.mu.Lock()
+			e.agents.legacyBuild = map[string]bool{"node1": true, "node2": !pinned}
+			e.agents.mu.Unlock()
+			e.service("svc_app", func(s *core.Service) {
+				gitService(42)(s)
+				if pinned {
+					s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
+				}
+			})
+			if pinned {
+				if err := e.st.Org(e.org).SetVolumeNode(context.Background(), "svc_app", env.ID, "node1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d := e.queue("svc_app", func(d *core.Deployment) { d.EnvironmentID = env.ID; d.CommitSHA = approvedSHA })
+			failed := e.wait(d.ID, core.DeployFailed)
+			if !strings.Contains(failed.Error, "upgrade") || len(e.agents.cmds("build")) != 0 {
+				t.Fatalf("preview dispatched: %s", failed.Error)
+			}
+		})
 	}
 }
