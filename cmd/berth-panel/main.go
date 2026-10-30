@@ -493,7 +493,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- end project capabilities ----
 	// ---- cron (ARCHITECTURE "Cron"): jobs follow live deployments; runs are cancelled before a
 	// service's rows go ----
-	cronMgr := &cron.Manager{Store: db, Box: box, Log: log.With("component", "cron")}
+	cronMgr := &cron.Manager{Store: db, Box: box, Connected: reg.Connected, Log: log.With("component", "cron")}
 	prevFinished := hooks.Finished
 	hooks.Finished = func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus, msg string) {
 		prevFinished(orgID, d, svc, env, st, msg)

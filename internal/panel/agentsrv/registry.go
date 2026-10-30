@@ -206,8 +206,9 @@ func (r *Registry) PreviewBuildIsolation(nodeID string) bool {
 // Send delivers cmd to the node and waits for the matching CommandResult. A request id is
 // assigned when cmd has none. The wait ends with ctx. If the stream drops while waiting, Send
 // waits up to the reconnect grace for the agent to come back and resends the same request id
-// (agents deduplicate by request id). A result with ok=false is returned as a result, not an
-// error.
+// (agents deduplicate by request id). Database queries and HTTP invocations are not replayed:
+// their external side effects have no durable request receipt across an agent restart.
+// A result with ok=false is returned as a result, not an error.
 func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
 	if cmd.RequestId == "" {
 		cmd.RequestId = NewRequestID()
@@ -235,6 +236,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 			if cmd.GetDatabaseQuery() != nil {
 				return nil, errors.New("database query delivery unknown")
 			}
+			if cmd.GetInvokeHttp() != nil {
+				return nil, errors.New("HTTP invocation delivery unknown")
+			}
 			// The stream is broken; the receive side will notice and close done.
 			select {
 			case <-c.done:
@@ -257,6 +261,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		case <-c.done:
 			if cmd.GetDatabaseQuery() != nil {
 				return nil, errors.New("database query disconnected; outcome unknown")
+			}
+			if cmd.GetInvokeHttp() != nil {
+				return nil, errors.New("HTTP invocation disconnected; outcome unknown")
 			}
 			r.log.Info("node disconnected while a command was in flight; waiting for it to reconnect",
 				"node", nodeID, "request_id", cmd.RequestId)

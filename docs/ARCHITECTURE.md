@@ -2326,7 +2326,12 @@ removals), `internal/panel/api/cron.go`, `internal/agent/jobs.go` + `internal/ag
   `Authorization: Bearer <CRON_SECRET>` (the service's own `CRON_SECRET` variable when set). 2xx
   is success; a known non-2xx response fails. A lost response, timeout without an HTTP status,
   or panel restart after dispatch ends as `result_unknown`; cancellation cannot undo an
-  accepted handler request. HTTP runs are never automatically replayed.
+  accepted handler request. HTTP runs are never automatically replayed, including by the
+  agent connection registry after a stream failure. While all eligible agents are disconnected,
+  queued runs remain unstarted until the dispatcher observes a connection; persisted healthy
+  instances alone do not prove readiness after a panel restart. A connected replica is preferred.
+  This readiness check is not a delivery receipt: a disconnect racing with dispatch still
+  leaves an unknown outcome and must not authorize a retry.
 - **Platform variables**: while cron is on, `cron.AgentsWrapper` adds `BERTH_SIGNING_SECRET` and
   `CRON_SECRET` (unless the service sets its own) to every container of the project's user
   services (RunContainer and RunJob), redacted. Created per environment on first use.

@@ -334,7 +334,8 @@ func scheduled(r *store.CronRun) time.Time {
 }
 
 // target is a healthy instance of the service's live deployment in the environment with a
-// backend address.
+// backend address, preferring connected nodes. An offline candidate is returned only when
+// none are connected, so Dispatch can distinguish reconnection from a missing deployment.
 func (m *Manager) target(ctx context.Context, os store.OrgStore, svcID, envID string) (*core.Instance, error) {
 	live, err := os.LiveDeployment(ctx, svcID, envID)
 	if err != nil {
@@ -344,10 +345,16 @@ func (m *Manager) target(ctx context.Context, os store.OrgStore, svcID, envID st
 	if err != nil {
 		return nil, err
 	}
-	var any *core.Instance
+	var any, offline *core.Instance
 	for i := range insts {
 		in := &insts[i]
 		if in.State != core.InstanceHealthy || in.BackendAddr == "" || in.NodeID == "" {
+			continue
+		}
+		if !m.agentConnected(in.NodeID) {
+			if offline == nil {
+				offline = in
+			}
 			continue
 		}
 		if in.DeploymentID == live.ID && in.Weight > 0 {
@@ -360,7 +367,22 @@ func (m *Manager) target(ctx context.Context, os store.OrgStore, svcID, envID st
 	if any != nil {
 		return any, nil
 	}
+	if offline != nil {
+		return offline, nil
+	}
 	return nil, errors.New("the service has no healthy instance in this environment")
+}
+
+// This readiness snapshot prevents cold-start dispatch, not in-flight delivery ambiguity.
+// Once Send is attempted, a lost response must still never authorize another HTTP execution.
+func (m *Manager) agentConnected(nodeID string) bool {
+	if m.Connected != nil {
+		return m.Connected(nodeID)
+	}
+	if agents, ok := m.Agents.(interface{ Connected(string) bool }); ok {
+		return agents.Connected(nodeID)
+	}
+	return true
 }
 
 // safeErr keeps only the first line of an error (lower layers may add details).
