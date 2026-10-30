@@ -14,9 +14,6 @@ import (
 const (
 	EdgeService  = "berth-edge"
 	EdgeURLToken = "${BERTH_EDGE_URL}"
-	// EdgeUnavailableService has no servers: Traefik answers 503. Protected hostnames use it on
-	// ingress nodes without a running edge proxy (Options.NoEdge).
-	EdgeUnavailableService = "berth-edge-unavailable"
 )
 
 // EdgeSource says which hostnames go through the edge proxy (internal/panel/gate).

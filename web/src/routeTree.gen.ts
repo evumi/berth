@@ -15,8 +15,10 @@ import { Route as LoginRouteImport } from './routes/login'
 import { Route as RegisterRouteImport } from './routes/register'
 import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as SetupRouteImport } from './routes/setup'
+import { Route as CliAuthorizeRouteImport } from './routes/cli.authorize'
 import { Route as OOrgRouteImport } from './routes/o.$org'
 import { Route as OOrgIndexRouteImport } from './routes/o.$org.index'
+import { Route as OOrgAccountRouteImport } from './routes/o.$org.account'
 import { Route as OOrgAuditRouteImport } from './routes/o.$org.audit'
 import { Route as OOrgMembersRouteImport } from './routes/o.$org.members'
 import { Route as OOrgNodesRouteImport } from './routes/o.$org.nodes'
@@ -93,6 +95,11 @@ const SetupRoute = SetupRouteImport.update({
   path: '/setup',
   getParentRoute: () => rootRouteImport,
 } as any)
+const CliAuthorizeRoute = CliAuthorizeRouteImport.update({
+  id: '/cli/authorize',
+  path: '/cli/authorize',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const OOrgRoute = OOrgRouteImport.update({
   id: '/o/$org',
   path: '/o/$org',
@@ -101,6 +108,11 @@ const OOrgRoute = OOrgRouteImport.update({
 const OOrgIndexRoute = OOrgIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => OOrgRoute,
+} as any)
+const OOrgAccountRoute = OOrgAccountRouteImport.update({
+  id: '/account',
+  path: '/account',
   getParentRoute: () => OOrgRoute,
 } as any)
 const OOrgAuditRoute = OOrgAuditRouteImport.update({
@@ -364,7 +376,9 @@ export interface FileRoutesByFullPath {
   '/register': typeof RegisterRoute
   '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
+  '/cli/authorize': typeof CliAuthorizeRoute
   '/o/$org': typeof OOrgRouteWithChildren
+  '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
@@ -419,6 +433,8 @@ export interface FileRoutesByTo {
   '/register': typeof RegisterRoute
   '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
+  '/cli/authorize': typeof CliAuthorizeRoute
+  '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
@@ -471,7 +487,9 @@ export interface FileRoutesById {
   '/register': typeof RegisterRoute
   '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
+  '/cli/authorize': typeof CliAuthorizeRoute
   '/o/$org': typeof OOrgRouteWithChildren
+  '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
@@ -528,7 +546,9 @@ export interface FileRouteTypes {
     | '/register'
     | '/reset-password'
     | '/setup'
+    | '/cli/authorize'
     | '/o/$org'
+    | '/o/$org/account'
     | '/o/$org/audit'
     | '/o/$org/members'
     | '/o/$org/nodes'
@@ -583,6 +603,8 @@ export interface FileRouteTypes {
     | '/register'
     | '/reset-password'
     | '/setup'
+    | '/cli/authorize'
+    | '/o/$org/account'
     | '/o/$org/audit'
     | '/o/$org/members'
     | '/o/$org/nodes'
@@ -634,7 +656,9 @@ export interface FileRouteTypes {
     | '/register'
     | '/reset-password'
     | '/setup'
+    | '/cli/authorize'
     | '/o/$org'
+    | '/o/$org/account'
     | '/o/$org/audit'
     | '/o/$org/members'
     | '/o/$org/nodes'
@@ -690,6 +714,7 @@ export interface RootRouteChildren {
   RegisterRoute: typeof RegisterRoute
   ResetPasswordRoute: typeof ResetPasswordRoute
   SetupRoute: typeof SetupRoute
+  CliAuthorizeRoute: typeof CliAuthorizeRoute
   OOrgRoute: typeof OOrgRouteWithChildren
 }
 
@@ -737,6 +762,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SetupRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/cli/authorize': {
+      id: '/cli/authorize'
+      path: '/cli/authorize'
+      fullPath: '/cli/authorize'
+      preLoaderRoute: typeof CliAuthorizeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/o/$org': {
       id: '/o/$org'
       path: '/o/$org'
@@ -749,6 +781,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/o/$org/'
       preLoaderRoute: typeof OOrgIndexRouteImport
+      parentRoute: typeof OOrgRoute
+    }
+    '/o/$org/account': {
+      id: '/o/$org/account'
+      path: '/account'
+      fullPath: '/o/$org/account'
+      preLoaderRoute: typeof OOrgAccountRouteImport
       parentRoute: typeof OOrgRoute
     }
     '/o/$org/audit': {
@@ -1162,6 +1201,7 @@ const OOrgProjectsProjectSettingsRouteWithChildren =
   )
 
 interface OOrgRouteChildren {
+  OOrgAccountRoute: typeof OOrgAccountRoute
   OOrgAuditRoute: typeof OOrgAuditRoute
   OOrgMembersRoute: typeof OOrgMembersRoute
   OOrgNodesRoute: typeof OOrgNodesRoute
@@ -1185,6 +1225,7 @@ interface OOrgRouteChildren {
 }
 
 const OOrgRouteChildren: OOrgRouteChildren = {
+  OOrgAccountRoute: OOrgAccountRoute,
   OOrgAuditRoute: OOrgAuditRoute,
   OOrgMembersRoute: OOrgMembersRoute,
   OOrgNodesRoute: OOrgNodesRoute,
@@ -1217,6 +1258,7 @@ const rootRouteChildren: RootRouteChildren = {
   RegisterRoute: RegisterRoute,
   ResetPasswordRoute: ResetPasswordRoute,
   SetupRoute: SetupRoute,
+  CliAuthorizeRoute: CliAuthorizeRoute,
   OOrgRoute: OOrgRouteWithChildren,
 }
 export const routeTree = rootRouteImport

@@ -15,6 +15,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/routing"
 )
 
 func statuses(t *testing.T, ch <-chan core.DeployUpdate) []core.DeployStatus {
@@ -661,7 +662,10 @@ func TestStopService(t *testing.T) {
 	if k != "routes,stop,remove,stop,remove" {
 		t.Fatalf("commands = %s", k)
 	}
-	if y := string(e.agents.cmds("routes")[0].msg.GetRoutes().TraefikYaml); strings.Contains(y, "svc_del") {
+	// Its domain stays, answered by the platform's not-ready page; nothing routes to the service.
+	y := string(e.agents.cmds("routes")[0].msg.GetRoutes().TraefikYaml)
+	if strings.Contains(y, "svc-svc_del") || strings.Contains(y, routing.DomainRouterPrefix+"dom_svc_del") ||
+		!strings.Contains(y, routing.NotReadyRouterPrefix+"dom_svc_del") {
 		t.Fatal(y)
 	}
 	// Another org cannot stop it.

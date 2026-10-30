@@ -22,6 +22,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -175,11 +176,11 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 		}
 		services[svc.ID] = *svc
 	}
-	sleeping, err := r.sleepingEnvs(ctx, domains)
+	sleeping, previews, err := r.environmentKinds(ctx, domains)
 	if err != nil {
 		return Input{}, err
 	}
-	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping}
+	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, Previews: previews}
 	if r.edge != nil {
 		if in.Edge, err = r.edge.EdgeInput(ctx, domains); err != nil {
 			return Input{}, fmt.Errorf("edge table: %w", err)
@@ -214,10 +215,11 @@ func (r *Refresher) remoteOptions(ctx context.Context) Options {
 	return o
 }
 
-// sleepingEnvs finds the preview environments that are asleep or (re)starting, so their
-// hostnames without a routed instance point at the panel's wake page instead of a 404.
-func (r *Refresher) sleepingEnvs(ctx context.Context, domains []core.Domain) (map[string]bool, error) {
-	out := map[string]bool{}
+// environmentKinds finds the preview environments that are asleep or (re)starting, so their
+// hostnames without a routed instance point at the panel's wake page instead of a 404, and every
+// preview environment, whose hostnames are kept out of search engines.
+func (r *Refresher) environmentKinds(ctx context.Context, domains []core.Domain) (asleep, previews map[string]bool, err error) {
+	asleep, previews = map[string]bool{}, map[string]bool{}
 	seen := map[string]bool{}
 	for _, d := range domains {
 		if seen[d.EnvironmentID] {
@@ -229,13 +231,17 @@ func (r *Refresher) sleepingEnvs(ctx context.Context, domains []core.Domain) (ma
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("load environment %s: %w", d.EnvironmentID, err)
+			return nil, nil, fmt.Errorf("load environment %s: %w", d.EnvironmentID, err)
 		}
-		if e.Kind == core.EnvPreview && (e.Status == core.EnvSleeping || e.Status == core.EnvActive || e.Status == core.EnvArchiving || e.Status == core.EnvArchived) {
-			out[e.ID] = true
+		if e.Kind != core.EnvPreview {
+			continue
+		}
+		previews[e.ID] = true
+		if e.Status == core.EnvSleeping || e.Status == core.EnvActive || e.Status == core.EnvArchiving || e.Status == core.EnvArchived {
+			asleep[e.ID] = true
 		}
 	}
-	return out, nil
+	return asleep, previews, nil
 }
 
 // RefreshRoutes pushes the current routes to every online ingress node and waits until each
@@ -318,11 +324,25 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	// Ingress nodes other than the control node get their own variant (panel over the mesh,
 	// no passthrough), and nodes without a running edge proxy theirs (Options.NoEdge). One
 	// version covers them all, so it changes when any does.
-	type variant struct{ remote, noEdge bool }
-	renders := map[variant]*Rendered{{}: rend}
-	of := map[string]variant{}
+	type variant struct {
+		remote, noEdge bool
+		tag            string
+	}
+	// The version covers every ingress node, not only the ones this push targets, so a push to
+	// one node does not change the version of an unchanged table.
+	every, err := r.ingress.IngressNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, n := range nodes {
-		v := variant{remote: !r.control(n), noEdge: !n.EdgeProxy}
+		if !slices.ContainsFunc(every, func(e core.Node) bool { return e.ID == n.ID }) {
+			every = append(every, n)
+		}
+	}
+	renders := map[variant]*Rendered{}
+	of := map[string]variant{}
+	for _, n := range every {
+		v := variant{remote: !r.control(n), noEdge: !n.EdgeProxy, tag: errorpage.NodeTag(n.ID)}
 		of[n.ID] = v
 		if _, ok := renders[v]; ok {
 			continue
@@ -331,7 +351,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 		if v.remote {
 			o = r.remoteOptions(ctx)
 		}
-		o.NoEdge = v.noEdge
+		o.NoEdge, o.NodeTag = v.noEdge, v.tag
 		if renders[v], err = Render(in, o); err != nil {
 			return nil, err
 		}
@@ -341,11 +361,13 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 				"node", n.ID)
 		}
 	}
+	// Each node's X-Berth-Id names it, so every node has its own document. The hash walks the
+	// nodes in ID order to stay deterministic.
+	byID := slices.Clone(every)
+	slices.SortFunc(byID, func(a, b core.Node) int { return strings.Compare(a.ID, b.ID) })
 	hash := rend.Hash
-	for _, v := range []variant{{true, false}, {false, true}, {true, true}} {
-		if x, ok := renders[v]; ok {
-			hash = combinedHash(hash, x.Hash)
-		}
+	for _, n := range byID {
+		hash = combinedHash(hash, renders[of[n.ID]].Hash)
 	}
 	ver := r.version(hash)
 	msgs := map[variant]*agentpb.ApplyRoutes{}

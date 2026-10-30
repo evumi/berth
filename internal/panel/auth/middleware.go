@@ -14,6 +14,11 @@ import (
 // ErrCSRF is returned by RequireCSRF; it wraps core.ErrForbidden.
 var ErrCSRF = fmt.Errorf("missing or invalid CSRF token: %w", core.ErrForbidden)
 
+// ErrTwoCredentials is a request with both a session cookie and a bearer token. Picking one
+// would let a page the user visits ride their session while presenting someone else's token
+// (or the reverse), so it is refused.
+var ErrTwoCredentials = errors.New("send either a session cookie or an Authorization header, not both")
+
 type ctxKey int
 
 const (
@@ -63,7 +68,9 @@ func Require(ctx context.Context, level core.Role) error {
 
 // Middleware builds the HTTP middleware. OnError writes an error response (the API's mapper).
 type Middleware struct {
-	Store   store.Store
+	Store store.Store
+	// Bearer resolves OAuth access tokens. Nil: Authorization headers are rejected.
+	Bearer  BearerAuthenticator
 	Now     func() time.Time
 	OnError func(w http.ResponseWriter, r *http.Request, err error)
 }
@@ -84,10 +91,28 @@ func (m *Middleware) fail(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 // LoadUser attaches the session's user to the context when the cookie is valid. It never
-// rejects; use RequireUser for that.
+// rejects a missing or stale cookie; use RequireUser for that. A bearer token, unlike a
+// cookie, is sent on purpose, so a bad one is an error rather than an anonymous request.
 func (m *Middleware) LoadUser(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok := SessionToken(r)
+		if bt, ok := bearerToken(r); ok {
+			if tok != "" {
+				m.fail(w, r, ErrTwoCredentials)
+				return
+			}
+			if m.Bearer == nil {
+				m.fail(w, r, fmt.Errorf("bearer tokens are not accepted here: %w", core.ErrUnauthorized))
+				return
+			}
+			b, err := m.Bearer.AuthenticateBearer(r.Context(), bt)
+			if err != nil {
+				m.fail(w, r, err)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(WithBearer(r.Context(), b)))
+			return
+		}
 		if tok == "" || len(tok) > 128 {
 			next.ServeHTTP(w, r)
 			return
@@ -121,7 +146,8 @@ func (m *Middleware) RequireUser(next http.Handler) http.Handler {
 // RequireCSRF rejects unsafe requests that fail the double-submit check with ErrForbidden.
 func (m *Middleware) RequireCSRF(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !CheckCSRF(r) {
+		// CSRF rides ambient cookies; a bearer token is never sent by the browser on its own.
+		if BearerFrom(r.Context()) == nil && !CheckCSRF(r) {
 			m.fail(w, r, ErrCSRF)
 			return
 		}
@@ -137,6 +163,10 @@ func (m *Middleware) RequireMember(orgID func(*http.Request) string) func(http.H
 			u := UserFrom(r.Context())
 			id := orgID(r)
 			if u == nil || id == "" {
+				m.fail(w, r, fmt.Errorf("org: %w", core.ErrNotFound))
+				return
+			}
+			if b := BearerFrom(r.Context()); b != nil && !b.HasOrg(id) {
 				m.fail(w, r, fmt.Errorf("org: %w", core.ErrNotFound))
 				return
 			}

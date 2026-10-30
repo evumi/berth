@@ -40,7 +40,7 @@ func (r *edgeRunner) status() *agentpb.EdgeStatus {
 // is bound before Traefik is told about it: an edge that cannot listen (port busy) leaves
 // EdgeURL empty, so nothing is routed to a dead or foreign listener, and Hello reports it so
 // the panel sends the node no hostname that needs the edge (protected ones fail closed).
-func startEdge(ctx context.Context, cfg Config, ingress bool, routes *traefik.Writer) *edgeRunner {
+func startEdge(ctx context.Context, cfg Config, nodeID string, ingress bool, routes *traefik.Writer) *edgeRunner {
 	if !ingress {
 		return nil
 	}
@@ -48,7 +48,7 @@ func startEdge(ctx context.Context, cfg Config, ingress bool, routes *traefik.Wr
 		cfg.Logger.Warn("edge proxy is off (--edge off): protected hostnames answer 503 on this node and toolbars are not injected")
 		return &edgeRunner{why: "edge proxy is off (--edge off)"}
 	}
-	e := edge.New(edge.Config{Addr: cfg.EdgeAddr, Log: cfg.Logger.With("component", "edge")})
+	e := edge.New(edge.Config{Addr: cfg.EdgeAddr, Log: cfg.Logger.With("component", "edge"), NodeID: nodeID})
 	r := &edgeRunner{port: e.Port()}
 	// Never a database's external port, whether or not the edge got its port.
 	docker.ReserveHostPorts(r.port)

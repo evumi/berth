@@ -391,6 +391,20 @@ Instance responses include `member` and `role` for clustered databases. Proxy in
 have role `proxy` and omit `member`. Workbench commands run on the primary; backups prefer
 a running replica and fall back to the primary. See ARCHITECTURE §16b for deployment limits.
 
+## Response headers and error codes
+
+ARCHITECTURE §6 has the rules. API clients can rely on these:
+
+- Every response from the ingress has `Server: Berth`. Generated and preview domains also get
+  `X-Robots-Tag: noindex`.
+- `X-Berth-Id` (`<nodeTag>::<deploymentId>[::<requestId>]`) names the node and deployment that
+  answered. Quote it when reporting a problem; the request id matches the id on an error page.
+- `X-Berth-Error` names a platform error: `NOT_FOUND` (404), `DEPLOYMENT_NOT_READY` (503),
+  `PREVIEW_SLEEPING` (503), `PREVIEW_PROTECTED` (401), `EDGE_UNAVAILABLE` (503),
+  `UPSTREAM_ERROR` (502), `UPSTREAM_TIMEOUT` (504). An application's own response never carries it.
+- Error pages are HTML by default. With `Accept: application/json` the body is
+  `{"error":{"code","message","id"}}`.
+
 ## Terminal
 
 An interactive shell in a running instance's container (ARCHITECTURE §13).

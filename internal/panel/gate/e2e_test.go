@@ -19,6 +19,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/routing"
+	"gopkg.in/yaml.v3"
 )
 
 // edgeSender plays the ingress agent: it applies the edge table that travels with the routes.
@@ -248,7 +249,22 @@ func TestEndToEnd(t *testing.T) {
 	must(t, os.UpdateProject(ctx, p))
 	must(t, ref.RefreshRoutes(ctx))
 	// (Bravo's protected preview still goes through the edge.)
-	if !strings.Contains(sender.yaml, "rule: Host(`"+w.prHost+"`)\n      service: svc-") {
+	var doc struct {
+		HTTP struct {
+			Routers map[string]struct {
+				Rule    string `yaml:"rule"`
+				Service string `yaml:"service"`
+			} `yaml:"routers"`
+		} `yaml:"http"`
+	}
+	must(t, yaml.Unmarshal([]byte(sender.yaml), &doc))
+	direct := false
+	for _, rt := range doc.HTTP.Routers {
+		if rt.Rule == "Host(`"+w.prHost+"`)" {
+			direct = strings.HasPrefix(rt.Service, "svc-")
+		}
+	}
+	if !direct {
 		t.Fatalf("pr-1 still routed through the edge:\n%s", sender.yaml)
 	}
 }

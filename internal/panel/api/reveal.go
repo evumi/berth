@@ -36,6 +36,9 @@ const (
 type revealLimiter struct {
 	mu   sync.Mutex
 	hits map[string][]time.Time
+	// limit and window override revealLimit and revealWindow when set.
+	limit  int
+	window time.Duration
 }
 
 // allow records a reveal by user at now, or returns how long to wait.
@@ -45,14 +48,18 @@ func (l *revealLimiter) allow(user string, now time.Time) (bool, time.Duration) 
 	if l.hits == nil {
 		l.hits = map[string][]time.Time{}
 	}
-	cut := now.Add(-revealWindow)
+	limit, window := revealLimit, revealWindow
+	if l.limit > 0 {
+		limit, window = l.limit, l.window
+	}
+	cut := now.Add(-window)
 	h := l.hits[user]
 	i := 0
 	for i < len(h) && !h[i].After(cut) {
 		i++
 	}
 	h = h[i:]
-	if len(h) >= revealLimit {
+	if len(h) >= limit {
 		l.hits[user] = h
 		return false, h[0].Sub(cut)
 	}

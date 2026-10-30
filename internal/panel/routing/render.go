@@ -20,6 +20,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/errorpage"
 )
 
 // Options configures rendering. Zero values get the defaults below.
@@ -63,6 +64,8 @@ type Options struct {
 	// EdgeUnavailableService), toolbar-only ones get direct routes without the toolbar, and no
 	// edge table goes along. Set per node by the refresher.
 	NoEdge bool
+	// NodeTag is the ingress node's errorpage.NodeTag, sent in X-Berth-Id. Empty: no X-Berth-Id.
+	NodeTag string
 }
 
 // ReservedHosts are the hostnames the platform itself serves (the panel, Headscale, DERP):
@@ -136,6 +139,8 @@ type Input struct {
 	// Edge lists the domains that go through the ingress nodes' edge proxy (preview protection
 	// and toolbar); nil: none.
 	Edge *EdgeInput
+	// Previews are the ids of all preview environments; their hostnames get X-Robots-Tag noindex.
+	Previews map[string]bool
 }
 
 // Rendered is one dynamic config document plus what goes along with it.
@@ -160,6 +165,10 @@ const CertDirPlaceholder = "${BERTH_CERT_DIR}"
 const (
 	panelService       = "berth-panel"
 	redirectMW         = "berth-redirect-https"
+	errorsMiddleware   = "berth-errors"
+	nodeHeadersMW      = "berth-node-hdr"
+	robotsMW           = "berth-robots-nx"
+	notFoundRouter     = "berth-not-found"
 	acmePathPrefix     = "/.well-known/acme-challenge/"
 	configMarkerPrefix = "berth-config-"
 )
@@ -177,6 +186,9 @@ func safe(s string) string { return unsafeName.ReplaceAllString(s, "_") }
 const (
 	DomainRouterPrefix = "dom-"
 	WakeRouterPrefix   = "wake-"
+	// NotReadyRouterPrefix is not DomainRouterPrefix: these routes answer with the platform
+	// page, so they must not count as application traffic for the preview sweeper.
+	NotReadyRouterPrefix = "notready-"
 )
 
 // ServiceName is the Traefik service for a (service, environment).
@@ -236,11 +248,31 @@ type router struct {
 
 type middleware struct {
 	RedirectScheme *redirectScheme `yaml:"redirectScheme,omitempty"`
+	Headers        *headersMW      `yaml:"headers,omitempty"`
+	ReplacePath    *replacePathMW  `yaml:"replacePath,omitempty"`
+	Errors         *errorsMW       `yaml:"errors,omitempty"`
 }
 
 type redirectScheme struct {
 	Scheme    string `yaml:"scheme"`
 	Permanent bool   `yaml:"permanent"`
+}
+
+// headersMW sets response headers; an empty value removes the header, so an application cannot
+// forge X-Berth-Error.
+type headersMW struct {
+	CustomResponseHeaders map[string]string `yaml:"customResponseHeaders"`
+}
+
+type replacePathMW struct {
+	Path string `yaml:"path"`
+}
+
+// errorsMW replaces an upstream 502 or 504 with the panel's page.
+type errorsMW struct {
+	Status  []string `yaml:"status"`
+	Service string   `yaml:"service"`
+	Query   string   `yaml:"query"`
 }
 
 type service struct {
@@ -301,6 +333,16 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		Servers: []server{{URL: opt.PanelBackend}}, PassHostHeader: true,
 	}}
 	d.HTTP.Middlewares[redirectMW] = middleware{RedirectScheme: &redirectScheme{Scheme: "https", Permanent: true}}
+	d.HTTP.Middlewares[errorsMiddleware] = middleware{Errors: &errorsMW{
+		Status: []string{"502", "504"}, Service: panelService, Query: errorpage.Prefix + "{status}",
+	}}
+	d.HTTP.Middlewares[robotsMW] = middleware{Headers: &headersMW{CustomResponseHeaders: map[string]string{"X-Robots-Tag": "noindex"}}}
+	if opt.NodeTag != "" {
+		d.HTTP.Middlewares[nodeHeadersMW] = middleware{Headers: &headersMW{CustomResponseHeaders: map[string]string{
+			"X-Berth-Id": errorpage.ID(opt.NodeTag, "", ""),
+		}}}
+	}
+	d.HTTP.Routers[notFoundRouter] = pageRouter(d, opt, errorpage.NotFound, "PathPrefix(`/`)", 1)
 	d.HTTP.Routers["berth-acme"] = router{
 		EntryPoints: []string{"web"}, Rule: "PathPrefix(`" + acmePathPrefix + "`)",
 		Priority: 1 << 30, Service: panelService,
@@ -329,6 +371,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	// Group routed instances per (service, env), then per weight.
 	type key struct{ svc, env string }
 	groups := map[key]map[int][]string{}
+	// A canary group has one X-Berth-Id: the deployment of its highest-weight instance.
+	deployOf := map[key]string{}
+	topWeight := map[key]int{}
 	storageEndpoints := map[key]bool{}
 	for _, domain := range in.Domains {
 		if domain.StorageEndpoint {
@@ -348,6 +393,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			groups[k] = map[int][]string{}
 		}
 		groups[k][i.Weight] = append(groups[k][i.Weight], "http://"+i.BackendAddr)
+		if i.Weight > topWeight[k] {
+			topWeight[k], deployOf[k] = i.Weight, i.DeploymentID
+		}
 	}
 	var expect []string
 	viaEdge := edgeOnly(in)
@@ -389,22 +437,22 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			continue // the panel's and the mesh's names are never a tenant's (the API refuses them)
 		}
 		// TLS is selected before an HTTP router. A registered domain keeps its issued
-		// certificate while its service has no healthy backend (e.g. a first build failed).
-		// Without a router it still returns 404; do not substitute Traefik's default certificate.
+		// certificate while its service has no healthy backend (e.g. a first build failed), so
+		// its router answers with the panel's not-ready page rather than Traefik's default one.
 		hosts[host] = true
+		k := key{dm.ServiceID, dm.EnvironmentID}
+		byWeight, live := groups[k]
+		noindex := dm.Generated || in.Previews[dm.EnvironmentID]
+		name := DomainRouterPrefix + safe(dm.ID)
 		if dm.StorageBucket != "" {
 			// The panel's narrow anonymous object proxy enforces bucket-only reads even on
 			// older ingress agents. It preserves object paths and streams response bodies.
-			d.HTTP.Routers[DomainRouterPrefix+safe(dm.ID)] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{}}
+			d.HTTP.Routers[name] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{}}
 			continue
 		}
 		if _, ok := in.Edge.host(dm.ID); ok && opt.NoEdge {
-			// Protected, and this node cannot check the gate: never the app, never the panel.
-			d.HTTP.Services[EdgeUnavailableService] = service{LoadBalancer: &loadBalancer{Servers: []server{}}}
-			d.HTTP.Routers[DomainRouterPrefix+safe(dm.ID)] = router{
-				EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: EdgeUnavailableService, TLS: &struct{}{},
-			}
-			hosts[host] = true
+			// Protected, and this node cannot check the gate: never the app.
+			d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.EdgeUnavailable, hostRule(host), 0)
 			continue
 		}
 		if eh, ok := in.Edge.host(dm.ID); ok {
@@ -413,8 +461,6 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			}
 			h := &agentpb.EdgeHost{Host: host, OrgId: dm.OrgID, EnvId: dm.EnvironmentID, ServiceId: dm.ServiceID,
 				Protected: eh.Protected, Toolbar: eh.Toolbar, ForwardUser: eh.ForwardUser, Deployment: eh.Deployment}
-			byWeight, live := groups[key{dm.ServiceID, dm.EnvironmentID}]
-			name := DomainRouterPrefix + safe(dm.ID)
 			switch {
 			case !live && in.Sleeping[dm.EnvironmentID]:
 				// The wake page is the panel's; the gate still applies.
@@ -422,7 +468,8 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				h.Wake, h.Toolbar = true, false
 				h.Backends = []*agentpb.EdgeBackend{{Url: opt.PanelBackend, Weight: 1}}
 			case !live:
-				continue // nothing to route to yet
+				d.HTTP.Routers[NotReadyRouterPrefix+safe(dm.ID)] = pageRouter(d, opt, errorpage.DeploymentNotReady, hostRule(host), 0)
+				continue
 			default:
 				sv, ok := in.Services[dm.ServiceID]
 				if !ok || !sv.Public {
@@ -432,31 +479,32 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				h.HealthPath = sv.Health.Path
 			}
 			ae.Hosts = append(ae.Hosts, h)
-			d.HTTP.Routers[name] = router{
-				EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: EdgeService, TLS: &struct{}{},
+			r := router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: EdgeService, TLS: &struct{}{}}
+			if noindex {
+				r.Middlewares = []string{robotsMW}
 			}
-			hosts[host] = true
+			d.HTTP.Routers[name] = r
 			continue
 		}
-		if _, live := groups[key{dm.ServiceID, dm.EnvironmentID}]; !live && in.Sleeping[dm.EnvironmentID] {
+		if !live && in.Sleeping[dm.EnvironmentID] {
 			d.HTTP.Routers[WakeRouterPrefix+safe(dm.ID)] = router{
 				EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{},
 			}
-			hosts[host] = true
 			continue
 		}
 		sv, ok := in.Services[dm.ServiceID]
 		if !ok || (!sv.Public && !dm.StorageEndpoint) {
 			continue
 		}
-		if _, ok := groups[key{dm.ServiceID, dm.EnvironmentID}]; !ok {
-			continue // nothing to route to yet
+		if !live {
+			d.HTTP.Routers[NotReadyRouterPrefix+safe(dm.ID)] = pageRouter(d, opt, errorpage.DeploymentNotReady, hostRule(host), 0)
+			continue
 		}
-		d.HTTP.Routers[DomainRouterPrefix+safe(dm.ID)] = router{
-			EntryPoints: []string{"websecure"}, Rule: hostRule(host),
-			Service: ServiceName(dm.ServiceID, dm.EnvironmentID), TLS: &struct{}{},
+		d.HTTP.Routers[name] = router{
+			EntryPoints: []string{"websecure"}, Rule: hostRule(host), TLS: &struct{}{},
+			Service:     ServiceName(dm.ServiceID, dm.EnvironmentID),
+			Middlewares: []string{errorsMiddleware, tenantMiddleware(d, opt, dm.ServiceID, dm.EnvironmentID, deployOf[k], noindex)},
 		}
-		hosts[host] = true
 	}
 
 	if ae != nil {
@@ -599,6 +647,34 @@ func healthFor(sv core.Service, opt Options) *healthCheck {
 }
 
 func hostRule(h string) string { return "Host(`" + h + "`)" }
+
+// pageRouter answers with a platform page the panel serves under errorpage.Prefix.
+func pageRouter(d doc, opt Options, k errorpage.Kind, rule string, priority int) router {
+	mw := "berth-page-" + k.Path
+	d.HTTP.Middlewares[mw] = middleware{ReplacePath: &replacePathMW{Path: errorpage.Path(k)}}
+	r := router{EntryPoints: []string{"websecure"}, Rule: rule, Priority: priority, Service: panelService,
+		TLS: &struct{}{}, Middlewares: []string{mw}}
+	if opt.NodeTag != "" {
+		r.Middlewares = append(r.Middlewares, nodeHeadersMW)
+	}
+	return r
+}
+
+// tenantMiddleware sets the response headers of an application route. The empty X-Berth-Error
+// drops whatever the application sent; X-Robots-Tag is only added to platform and preview hosts.
+func tenantMiddleware(d doc, opt Options, svc, env, deployment string, noindex bool) string {
+	name := "berth-hdr-" + safe(svc) + "-" + safe(env)
+	headers := map[string]string{"Server": errorpage.ServerName, "X-Berth-Error": ""}
+	if opt.NodeTag != "" {
+		headers["X-Berth-Id"] = errorpage.ID(opt.NodeTag, deployment, "")
+	}
+	if noindex {
+		name += "-nx"
+		headers["X-Robots-Tag"] = "noindex"
+	}
+	d.HTTP.Middlewares[name] = middleware{Headers: &headersMW{CustomResponseHeaders: headers}}
+	return name
+}
 
 // validBackend accepts host:port with an IP or a DNS name.
 func validBackend(addr string) bool {

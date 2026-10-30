@@ -9,6 +9,7 @@ import (
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
+	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/templates"
@@ -22,6 +23,8 @@ type Error struct {
 	Code    string
 	Message string
 	Field   string
+	// RequiredScope is the OAuth scope a bearer token lacked (403 only).
+	RequiredScope string
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -81,7 +84,10 @@ func mapError(err error) *Error {
 	var pin *paneldomain.InputError
 	var pst *paneldomain.ErrState
 	var nci *nodecleanup.InputError
+	var oie *oauth.InputError
 	switch {
+	case errors.As(err, &oie):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: oie.Message, Field: oie.Field}
 	case errors.As(err, &nci):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: nci.Message, Field: nci.Field}
 	case errors.Is(err, nodecleanup.ErrUnavailable):
@@ -98,6 +104,8 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: pst.Message}
 	case errors.Is(err, templates.ErrUnavailable):
 		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: "the template needs a capability this panel does not provide"}
+	case errors.Is(err, auth.ErrTwoCredentials):
+		return &Error{Status: http.StatusBadRequest, Code: codeInvalid, Message: auth.ErrTwoCredentials.Error()}
 	case errors.Is(err, auth.ErrCSRF):
 		return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "missing or invalid CSRF token"}
 	case errors.As(err, &mbe):
@@ -123,6 +131,8 @@ type errorBody struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 		Field   string `json:"field,omitempty"`
+		// RequiredScope tells the CLI which scope to ask for when it signs in again.
+		RequiredScope string `json:"required_scope,omitempty"`
 	} `json:"error"`
 }
 
@@ -147,7 +157,10 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		}
 		s.log.WarnContext(r.Context(), "request forbidden", "method", r.Method, "path", r.URL.Path, "user", uid, "reason", e.Message)
 	}
+	if e.Status == http.StatusUnauthorized && r.Header.Get("Authorization") != "" {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+	}
 	var b errorBody
-	b.Error.Code, b.Error.Message, b.Error.Field = e.Code, e.Message, e.Field
+	b.Error.Code, b.Error.Message, b.Error.Field, b.Error.RequiredScope = e.Code, e.Message, e.Field, e.RequiredScope
 	writeJSON(w, e.Status, b)
 }

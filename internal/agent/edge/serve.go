@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/gatetoken"
 )
 
@@ -45,10 +46,12 @@ const (
 	ShareParam = "_berth_share"
 	// UserHeader names the gated visitor (email) for projects that opt in.
 	UserHeader = "X-Berth-User"
-	prefixPath = "/_berth/"
-	stateTTL   = 10 * time.Minute
-	bindTTL    = 30 * 24 * time.Hour
-	retryTTL   = 2 * time.Minute
+	// RequestIDHeader carries the edge's request id to the app; the app echoes nothing back.
+	RequestIDHeader = "X-Berth-Request-Id"
+	prefixPath      = "/_berth/"
+	stateTTL        = 10 * time.Minute
+	bindTTL         = 30 * 24 * time.Hour
+	retryTTL        = 2 * time.Minute
 	// maxStates bounds the per-flow state cookies of one browser; the oldest go first.
 	maxStates = 4
 )
@@ -97,29 +100,41 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t := s.tab.Load()
 	host := hostOnly(r.Host)
 	e := t.hosts[host]
+	rid := randomB64(8)
+	// Set once here: the proxied response copies the app's headers on top of these.
+	h := w.Header()
+	h.Set("Server", errorpage.ServerName)
+	h.Set("X-Berth-Id", errorpage.ID(s.tag, deploymentOf(e), rid))
 	if e == nil {
-		page(w, http.StatusNotFound, "Not found", "未找到", "No application is served at this address.", "此地址没有对应的应用。", "")
+		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.NotFound, RequestID: rid})
 		return
 	}
 	secure := isHTTPS(r)
 	if strings.HasPrefix(r.URL.Path, prefixPath) {
-		s.serveBerth(w, r, t, e, host, secure)
+		s.serveBerth(w, r, t, e, host, secure, rid)
 		return
 	}
 	var v *visitor
 	if e.cfg.GetProtected() {
 		var ok bool
-		if v, ok = s.gate(w, r, t, e, host, secure); !ok {
+		if v, ok = s.gate(w, r, t, e, host, secure, rid); !ok {
 			return
 		}
 	}
-	s.proxy(w, r, t, e, v)
+	s.proxy(w, r, t, e, v, rid)
+}
+
+func deploymentOf(e *hostEntry) string {
+	if e == nil {
+		return ""
+	}
+	return e.cfg.GetDeployment().GetDeploymentId()
 }
 
 // gate admits a visitor with a valid (bound) gate cookie, a share token or a share cookie;
 // otherwise it answers (a redirect to the panel login for browsers, 401 for everything else)
 // and returns false. A member's gate cookie wins over a share link opened in the same browser.
-func (s *Server) gate(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool) (*visitor, bool) {
+func (s *Server) gate(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool, rid string) (*visitor, bool) {
 	now := s.cfg.Now()
 	rest, shareTok, hasShare := cutParam(r.URL.RawQuery, ShareParam)
 	stripShare := func() {
@@ -157,8 +172,7 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, t *table, e *hostE
 		return nil, false
 	}
 	w.Header().Set("WWW-Authenticate", `Berth realm="preview"`)
-	w.Header().Set("Cache-Control", "no-store")
-	http.Error(w, "authentication required: open this URL in a browser and sign in to Berth, or use a share link", http.StatusUnauthorized)
+	errorpage.Write(w, r, errorpage.Page{Kind: errorpage.PreviewProtected, RequestID: rid})
 	return nil, false
 }
 
@@ -284,7 +298,7 @@ func isB64(s string) bool {
 }
 
 // serveBerth answers /_berth/*: the login callback, logout, toolbar assets and metadata.
-func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool) {
+func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool, rid string) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	switch r.URL.Path {
 	case "/_berth/callback":
@@ -304,7 +318,7 @@ func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e 
 		}
 		body := e.toolbarPublic
 		if e.cfg.GetProtected() {
-			if _, ok := s.gate(w, r, t, e, host, secure); !ok {
+			if _, ok := s.gate(w, r, t, e, host, secure, rid); !ok {
 				return
 			}
 			body = e.toolbar
@@ -477,9 +491,9 @@ func cutParam(raw, name string) (rest, value string, found bool) {
 }
 
 // proxy forwards to the host's backends.
-func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, v *visitor) {
+func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, v *visitor, rid string) {
 	if len(e.pool.backends) == 0 {
-		page(w, http.StatusServiceUnavailable, "Unavailable", "暂不可用", "This application has no running instance.", "此应用当前没有运行中的实例。", "")
+		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.DeploymentNotReady, RequestID: rid})
 		return
 	}
 	inject := e.toolbar != nil && wantsHTML(r) && (r.Method == http.MethodGet)
@@ -492,6 +506,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 			out.URL.Scheme, out.URL.Host = "http", "backend"
 			out.Host = pr.In.Host
 			stripBerthHeaders(out.Header)
+			out.Header.Set(RequestIDHeader, rid)
 			forwarded(pr.In, out)
 			stripGateCookies(out)
 			// From the inbound query: ReverseProxy drops pairs with ';' from the outbound one,
@@ -507,6 +522,11 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			// The wake page is the panel's own and keeps its X-Berth-Error.
+			if !e.cfg.GetWake() {
+				stripBerthHeaders(resp.Header)
+			}
+			resp.Header.Del("Server")
 			if protected {
 				privatize(resp.Header)
 			}
@@ -523,7 +543,12 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 				return
 			}
 			s.log.Debug("edge: backend error", "host", r.Host, "err", err)
-			page(w, http.StatusBadGateway, "Bad gateway", "网关错误", "The application did not answer.", "应用没有响应。", "")
+			k := errorpage.UpstreamError
+			var ne net.Error
+			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+				k = errorpage.UpstreamTimeout
+			}
+			errorpage.Write(w, r, errorpage.Page{Kind: k, RequestID: rid})
 		},
 	}
 	ctx := context.WithValue(r.Context(), poolKey{}, e.pool)

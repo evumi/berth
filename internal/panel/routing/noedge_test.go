@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 )
@@ -22,16 +24,42 @@ func TestRenderNoEdge(t *testing.T) {
 		t.Fatalf("edge in a no-edge document:\n%s", y)
 	}
 	for _, h := range []string{"web-pr-1.acme.preview.example.com", "web-pr-2.acme.preview.example.com"} {
-		if !strings.Contains(y, "rule: Host(`"+h+"`)\n      service: "+EdgeUnavailableService) {
+		if !failsClosed(t, r.YAML, h) {
 			t.Fatalf("%s does not fail closed:\n%s", h, y)
 		}
 	}
-	if !strings.Contains(y, "rule: Host(`shop.example.org`)\n      service: svc-svc_web-env_prod") || strings.Contains(y, "10.0.0.1:32001") {
+	if rt, ok := routerFor(t, r.YAML, "shop.example.org"); !ok || rt.Service != ServiceName("svc_web", "env_prod") || strings.Contains(y, "10.0.0.1:32001") {
 		t.Fatalf("toolbar-only host not routed directly (or a protected backend leaked):\n%s", y)
 	}
-	if strings.Contains(strings.Join(r.ExpectServices, ","), EdgeUnavailableService) {
-		t.Fatalf("expect = %v", r.ExpectServices)
+}
+
+// failsClosed reports whether host's router is the panel's edge-unavailable page.
+func failsClosed(t *testing.T, document []byte, host string) bool {
+	t.Helper()
+	rt, ok := routerFor(t, document, host)
+	if !ok || rt.Service != panelService || len(rt.Middlewares) == 0 {
+		return false
 	}
+	var d doc
+	if err := yaml.Unmarshal(document, &d); err != nil {
+		t.Fatal(err)
+	}
+	mw := d.HTTP.Middlewares[rt.Middlewares[0]]
+	return mw.ReplacePath != nil && mw.ReplacePath.Path == "/_berth/error/edge-unavailable"
+}
+
+func routerFor(t *testing.T, document []byte, host string) (router, bool) {
+	t.Helper()
+	var d doc
+	if err := yaml.Unmarshal(document, &d); err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range d.HTTP.Routers {
+		if rt.Rule == hostRule(host) {
+			return rt, true
+		}
+	}
+	return router{}, false
 }
 
 type recSender struct {
@@ -70,7 +98,7 @@ func TestRefresherEdgePerNode(t *testing.T) {
 	if len(n1.GetEdge().GetHosts()) != 1 || !strings.Contains(string(n1.GetTraefikYaml()), "service: "+EdgeService) {
 		t.Fatalf("n1 (edge):\n%s", n1.GetTraefikYaml())
 	}
-	if n2.GetEdge() != nil || !strings.Contains(string(n2.GetTraefikYaml()), "service: "+EdgeUnavailableService) || strings.Contains(string(n2.GetTraefikYaml()), EdgeURLToken) {
+	if n2.GetEdge() != nil || !failsClosed(t, n2.GetTraefikYaml(), "web.example.org") || strings.Contains(string(n2.GetTraefikYaml()), EdgeURLToken) {
 		t.Fatalf("n2 (no edge):\n%s", n2.GetTraefikYaml())
 	}
 }

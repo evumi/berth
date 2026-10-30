@@ -22,6 +22,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/debugsrv"
+	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/api"
 	"github.com/evumi/berth/internal/panel/apitokens"
@@ -39,6 +40,7 @@ import (
 	"github.com/evumi/berth/internal/panel/ghoidc"
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
+	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/panelurl"
@@ -406,7 +408,14 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	ghApp, err := newGitHubApp(c, pu.Public, log.With("component", "github"))
 	deviceKey := auth.DeviceKey(kek) // known-device login cookies (panel-core)
+	// --- panel-core: CLI sign-in (OpenID Provider, ARCHITECTURE §20) ---
+	// Its signing and code keys are derived from the master key, so they need it before clear.
+	cliAuth, cliAuthErr := oauth.New(oauth.Config{Store: db.System(), MasterKey: kek, PanelURL: pu.URL, Log: log.With("component", "oauth")})
+	// --- end panel-core ---
 	clear(kek)
+	if cliAuthErr != nil {
+		return cliAuthErr
+	}
 	if err != nil {
 		return err
 	}
@@ -719,7 +728,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		TemplateFetcher: &templates.GitHub{Tokens: gitTokens},
 		Queues:          capMgr,
 		Cron:            cronMgr,
+		OAuth:           cliAuth, // panel-core: CLI sign-in
 	}))
+	mux.Handle(oauth.Path+"/", cliAuth.Handler()) // panel-core: CLI sign-in protocol endpoints
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
 	mux.Handle("/v1/config/", cfgSvc.PublicHandler())
@@ -731,6 +742,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	mux.Handle("/install.sh", mn.install)
 	mux.Handle("/downloads/", mn.install)
+	mux.Handle(errorpage.Prefix, errorpage.Handler()) // error pages for Traefik and the edge
 	mux.Handle("/", webui.Handler())
 
 	httpLis, err := net.Listen("tcp", c.httpAddr)
@@ -776,6 +788,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go watchHealth(ctx, guard, httpLis.Addr(), cancelRun, log)
 	go func() { _ = updMgr.Run(ctx) }()
 	go cleanupMgr.Run(ctx)
+	go cliAuth.Run(ctx) // panel-core: purges expired CLI tokens
 	go pruneMetrics(ctx, db, log)
 	go func() { _ = prev.Run(ctx) }()
 	data.run(ctx)

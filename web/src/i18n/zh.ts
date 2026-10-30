@@ -1134,6 +1134,8 @@ export const zh = {
     ownerOnly: '只有所有者能查看审计日志。',
     columns: { at: '时间', actor: '操作人', action: '操作', target: '对象' },
     actions: {
+      'oauth.grant_created': '授权 CLI 登录',
+      'oauth.grant_revoked': '撤销 CLI 登录',
       'invitation.create': '创建邀请',
       'invitation.renew': '重新生成邀请',
       'invitation.revoke': '撤销邀请',
