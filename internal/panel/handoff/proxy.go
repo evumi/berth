@@ -302,6 +302,13 @@ func Serve(ctx context.Context, c Config) error {
 	if !filepath.IsAbs(c.AdminSocket) {
 		return errors.New("admin socket must be an absolute path")
 	}
+	parent, err := os.Stat(filepath.Dir(c.AdminSocket))
+	if err != nil {
+		return err
+	}
+	if !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+		return errors.New("admin socket directory must be private (mode 0700)")
+	}
 	l, err := net.Listen("tcp", c.Listen)
 	if err != nil {
 		return err
