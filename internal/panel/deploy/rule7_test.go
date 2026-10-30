@@ -151,3 +151,27 @@ func TestBuildUsesTokenSourceCloneURL(t *testing.T) {
 		t.Fatalf("build repo %q token %q", b.RepoUrl, b.GitToken)
 	}
 }
+
+// A preview build is marked as such, so the agent runs it on the org's preview buildkitd with
+// environment-scoped caches; a production build is not.
+func TestPreviewBuildIsolatedFromProductionCache(t *testing.T) {
+	e := newTestEnv(t, 1)
+	env := e.preview("env_pr1", core.EnvActive, 42)
+	e.service("svc_app", gitService(42))
+
+	prod := e.queue("svc_app", nil)
+	e.wait(prod.ID, core.DeployLive)
+	pr := e.queue("svc_app", func(d *core.Deployment) { d.EnvironmentID = env.ID; d.CommitSHA = approvedSHA })
+	e.wait(pr.ID, core.DeployLive)
+
+	builds := e.agents.cmds("build")
+	if len(builds) != 2 {
+		t.Fatalf("builds = %d", len(builds))
+	}
+	if b := builds[0].msg.GetBuild(); b.GetPreview() {
+		t.Fatalf("production build marked preview: %v", b)
+	}
+	if b := builds[1].msg.GetBuild(); !b.GetPreview() || b.GetEnvironmentId() != env.ID {
+		t.Fatalf("preview build not isolated: preview=%v env=%q", b.GetPreview(), b.GetEnvironmentId())
+	}
+}

@@ -5271,7 +5271,12 @@ type Build struct {
 	// Target platform ("linux/amd64", "linux/arm64"). Empty: the node's own. A different one is
 	// built through the node's binfmt emulation (QEMU or Rosetta); the agent echoes it in
 	// BuildResult.platform, so an older agent that built natively is detected.
-	Platform      string `protobuf:"bytes,21,opt,name=platform,proto3" json:"platform,omitempty"`
+	Platform string `protobuf:"bytes,21,opt,name=platform,proto3" json:"platform,omitempty"`
+	// A preview environment's build runs on the org's separate preview buildkitd (its own state
+	// volume, layer and mount caches) and scopes Railpack cache ids to environment_id, so a pull
+	// request can neither poison nor read a cache a production build uses.
+	Preview       bool   `protobuf:"varint,22,opt,name=preview,proto3" json:"preview,omitempty"`
+	EnvironmentId string `protobuf:"bytes,23,opt,name=environment_id,json=environmentId,proto3" json:"environment_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5449,6 +5454,20 @@ func (x *Build) GetWorkerApp() bool {
 func (x *Build) GetPlatform() string {
 	if x != nil {
 		return x.Platform
+	}
+	return ""
+}
+
+func (x *Build) GetPreview() bool {
+	if x != nil {
+		return x.Preview
+	}
+	return false
+}
+
+func (x *Build) GetEnvironmentId() string {
+	if x != nil {
+		return x.EnvironmentId
 	}
 	return ""
 }
@@ -8693,7 +8712,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\bprogress\x18\x03 \x01(\bR\bprogress\x12+\n" +
 	"\x11expected_revision\x18\x04 \x01(\tR\x10expectedRevision\">\n" +
 	"\x0fPullImageResult\x12+\n" +
-	"\x11verified_revision\x18\x01 \x01(\tR\x10verifiedRevision\"\xe2\b\n" +
+	"\x11verified_revision\x18\x01 \x01(\tR\x10verifiedRevision\"\xa3\t\n" +
 	"\x05Build\x12\x15\n" +
 	"\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n" +
 	"\n" +
@@ -8719,7 +8738,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0fworker_lockfile\x18\x13 \x01(\tR\x0eworkerLockfile\x12\x1d\n" +
 	"\n" +
 	"worker_app\x18\x14 \x01(\bR\tworkerApp\x12\x1a\n" +
-	"\bplatform\x18\x15 \x01(\tR\bplatform\x1a?\n" +
+	"\bplatform\x18\x15 \x01(\tR\bplatform\x12\x18\n" +
+	"\apreview\x18\x16 \x01(\bR\apreview\x12%\n" +
+	"\x0eenvironment_id\x18\x17 \x01(\tR\renvironmentId\x1a?\n" +
 	"\x11BuildSecretsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +

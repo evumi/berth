@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -41,15 +42,17 @@ const DefaultRailpackFrontend = "ghcr.io/railwayapp/railpack-frontend:" + Railpa
 // railpackPlanFile is the file name the frontend reads from the "dockerfile" local mount.
 const railpackPlanFile = "railpack-plan.json"
 
-// secretsHash is sha256 over the sorted "key=value\n" pairs. Railpack mounts it into layers
-// that use secrets so a changed secret value invalidates their cache.
-func secretsHash(secrets map[string]string) string {
+// secretsHash is HMAC-SHA256 under the org's hash key over the sorted "key=value\n" pairs.
+// Railpack mounts it into layers that use secrets so a changed secret value invalidates their
+// cache; build steps can read it (/secrets-hash, cache keys), so a plain hash would let them
+// guess low-entropy secrets offline. The key never enters the build.
+func secretsHash(orgKey []byte, secrets map[string]string) string {
 	keys := make([]string, 0, len(secrets))
 	for k := range secrets {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	h := sha256.New()
+	h := hmac.New(sha256.New, orgKey)
 	for _, k := range keys {
 		h.Write([]byte(k))
 		h.Write([]byte{'='})
@@ -60,8 +63,13 @@ func secretsHash(secrets map[string]string) string {
 }
 
 // railpackCacheKey prefixes every mount cache id so caches never cross projects (and, with
-// per-org buildkitd, never cross orgs).
-func railpackCacheKey(orgID, projectID string) string {
+// per-org buildkitd, never cross orgs). Preview builds run on the org's preview daemon and are
+// further scoped to their environment, so one pull request's caches do not feed another's; the
+// production key is unchanged so existing caches stay warm.
+func railpackCacheKey(orgID, projectID string, previewEnvID string) string {
+	if previewEnvID != "" {
+		return orgID + "-" + projectID + "-" + previewEnvID
+	}
 	return orgID + "-" + projectID
 }
 

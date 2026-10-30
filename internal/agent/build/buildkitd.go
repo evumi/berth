@@ -59,7 +59,49 @@ const (
 	labelLimits = "berth.buildkit.limits"
 	// Docker cannot add capabilities to an existing container; replace it when idle.
 	labelRuntime = "berth.buildkit.runtime"
+	// labelPool is "preview" on the preview daemon's container, volume and network.
+	labelPool = "berth.buildkit.pool"
 )
+
+// pool selects one buildkitd. Every org has one daemon for production (and every other
+// non-preview build) and a separate one for its preview environments, each with its own state
+// volume and network: a pull request's build steps can neither write a layer or cache mount
+// (Railpack's or a Dockerfile's RUN --mount=type=cache, whose id defaults to its path) that a
+// production build later consumes, nor read what production left there.
+type pool struct {
+	org     string
+	preview bool
+}
+
+// previewSuffix ends the preview daemon's name. Org ids never contain '.', so <org>.preview is
+// never another org's production daemon.
+const previewSuffix = ".preview"
+
+func (p pool) id() string {
+	if p.preview {
+		return p.org + previewSuffix
+	}
+	return p.org
+}
+
+func (p pool) label() string {
+	if p.preview {
+		return "preview"
+	}
+	return ""
+}
+
+func (p pool) what() string {
+	if p.preview {
+		return "this org's previews"
+	}
+	return "this org"
+}
+
+// poolOf reads a daemon's pool back from its labels.
+func poolOf(labels map[string]string) pool {
+	return pool{org: labels[LabelOrg], preview: labels[labelPool] == "preview"}
+}
 
 type daemonSpec struct {
 	image     string
@@ -109,14 +151,14 @@ type daemon struct {
 	lastUsed time.Time  // guarded by daemons.mu
 }
 
-// daemons runs one buildkitd container per org.
+// daemons runs one buildkitd container per pool (org, preview or not).
 type daemons struct {
 	docker *client.Client
 	cfg    *Config
 	log    *slog.Logger
 
 	mu   sync.Mutex
-	orgs map[string]*daemon
+	orgs map[pool]*daemon
 	mode Mode // resolved mode once auto has decided
 
 	stop     chan struct{}
@@ -125,36 +167,36 @@ type daemons struct {
 }
 
 func newDaemons(docker *client.Client, cfg *Config, log *slog.Logger) *daemons {
-	return &daemons{docker: docker, cfg: cfg, log: log, orgs: map[string]*daemon{}, mode: cfg.Mode, stop: make(chan struct{})}
+	return &daemons{docker: docker, cfg: cfg, log: log, orgs: map[pool]*daemon{}, mode: cfg.Mode, stop: make(chan struct{})}
 }
 
-func (m *daemons) containerName(orgID string) string { return m.cfg.NamePrefix + orgID }
+func (m *daemons) containerName(p pool) string { return m.cfg.NamePrefix + p.id() }
 
-func (m *daemons) volumeName(orgID string, mode Mode) string {
-	return m.containerName(orgID) + "-state-" + string(mode)
+func (m *daemons) volumeName(p pool, mode Mode) string {
+	return m.containerName(p) + "-state-" + string(mode)
 }
 
-func (m *daemons) get(orgID string) *daemon {
+func (m *daemons) get(p pool) *daemon {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	d, ok := m.orgs[orgID]
+	d, ok := m.orgs[p]
 	if !ok {
 		d = &daemon{}
-		m.orgs[orgID] = d
+		m.orgs[p] = d
 	}
 	return d
 }
 
-// acquire makes sure the org's buildkitd runs and returns a connected client. release must be
+// acquire makes sure the pool's buildkitd runs and returns a connected client. release must be
 // called when the build is done; the reaper never stops a daemon with builds in flight.
-func (m *daemons) acquire(ctx context.Context, orgID string, out *lineWriter) (*bkclient.Client, func(), error) {
-	d := m.get(orgID)
+func (m *daemons) acquire(ctx context.Context, p pool, out *lineWriter) (*bkclient.Client, func(), error) {
+	d := m.get(p)
 	if err := waitBuildkitLock(ctx, &d.mu, out); err != nil {
 		return nil, nil, err
 	}
 	defer d.mu.Unlock()
 
-	c, err := m.ensure(ctx, orgID, out)
+	c, err := m.ensure(ctx, p, out)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -177,7 +219,7 @@ func (m *daemons) acquire(ctx context.Context, orgID string, out *lineWriter) (*
 
 var errDaemonExited = errors.New("buildkitd exited")
 
-func (m *daemons) ensure(ctx context.Context, orgID string, out *lineWriter) (*bkclient.Client, error) {
+func (m *daemons) ensure(ctx context.Context, p pool, out *lineWriter) (*bkclient.Client, error) {
 	m.mu.Lock()
 	mode := m.mode
 	m.mu.Unlock()
@@ -185,7 +227,7 @@ func (m *daemons) ensure(ctx context.Context, orgID string, out *lineWriter) (*b
 	if mode == ModeAuto {
 		// An existing daemon records the mode an earlier probe settled on; reuse it instead of
 		// probing (and recreating the container) again after an agent restart.
-		if info, err := m.docker.ContainerInspect(ctx, m.containerName(orgID), client.ContainerInspectOptions{}); err == nil && info.Container.Config != nil {
+		if info, err := m.docker.ContainerInspect(ctx, m.containerName(p), client.ContainerInspectOptions{}); err == nil && info.Container.Config != nil {
 			l := info.Container.Config.Labels
 			for _, known := range []Mode{ModeRootless, ModeStandard} {
 				if l[labelMode] == string(known) && l[labelImage] == m.spec(known).image {
@@ -196,9 +238,9 @@ func (m *daemons) ensure(ctx context.Context, orgID string, out *lineWriter) (*b
 		}
 	}
 	if mode != ModeAuto {
-		return m.ensureMode(ctx, orgID, mode, out)
+		return m.ensureMode(ctx, p, mode, out)
 	}
-	c, err := m.ensureMode(ctx, orgID, ModeRootless, out)
+	c, err := m.ensureMode(ctx, p, ModeRootless, out)
 	if err == nil {
 		m.setMode(ModeRootless)
 		return c, nil
@@ -208,11 +250,11 @@ func (m *daemons) ensure(ctx context.Context, orgID string, out *lineWriter) (*b
 	}
 	m.log.Warn("rootless buildkitd does not start on this host, falling back to standard mode", "err", err)
 	out.Line("rootless buildkitd unavailable on this node, using standard buildkitd")
-	if err := m.removeContainer(ctx, m.containerName(orgID)); err != nil {
+	if err := m.removeContainer(ctx, m.containerName(p)); err != nil {
 		return nil, err
 	}
-	_, _ = m.docker.VolumeRemove(ctx, m.volumeName(orgID, ModeRootless), client.VolumeRemoveOptions{})
-	c, err = m.ensureMode(ctx, orgID, ModeStandard, out)
+	_, _ = m.docker.VolumeRemove(ctx, m.volumeName(p, ModeRootless), client.VolumeRemoveOptions{})
+	c, err = m.ensureMode(ctx, p, ModeStandard, out)
 	if err == nil {
 		m.setMode(ModeStandard)
 	}
@@ -227,8 +269,8 @@ func (m *daemons) setMode(mode Mode) {
 	m.mu.Unlock()
 }
 
-func (m *daemons) ensureMode(ctx context.Context, orgID string, mode Mode, out *lineWriter) (*bkclient.Client, error) {
-	name := m.containerName(orgID)
+func (m *daemons) ensureMode(ctx context.Context, p pool, mode Mode, out *lineWriter) (*bkclient.Client, error) {
+	name := m.containerName(p)
 	sp := m.spec(mode)
 	mirrorConfig, mirrorHash, skippedMirrors, err := m.registryMirrors(ctx)
 	if err != nil {
@@ -244,8 +286,8 @@ func (m *daemons) ensureMode(ctx context.Context, orgID string, mode Mode, out *
 	info, err := m.docker.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
 	switch {
 	case cerrdefs.IsNotFound(err):
-		out.Line("starting buildkitd for this org")
-		if err := m.create(ctx, orgID, mode, sp, out, mirrorConfig, mirrorHash); err != nil {
+		out.Line("starting buildkitd for " + p.what())
+		if err := m.create(ctx, p, mode, sp, out, mirrorConfig, mirrorHash); err != nil {
 			return nil, err
 		}
 	case err != nil:
@@ -256,24 +298,24 @@ func (m *daemons) ensureMode(ctx context.Context, orgID string, mode Mode, out *
 		if ctr.Config != nil {
 			labels = ctr.Config.Labels
 		}
-		stale := !daemonCurrent(labels, orgID, mode, sp.image, m.limitsKey(), sp.runtimeKey()) || labels[labelMirrors] != mirrorHash
-		if stale && m.busy(orgID) && labels[labelImage] == sp.image && labels[labelMode] == string(mode) &&
-			labels[LabelBuildkit] == "1" && labels[LabelOrg] == orgID {
+		stale := !daemonCurrent(labels, p, mode, sp.image, m.limitsKey(), sp.runtimeKey()) || labels[labelMirrors] != mirrorHash
+		if stale && m.busy(p) && labels[labelImage] == sp.image && labels[labelMode] == string(mode) &&
+			labels[LabelBuildkit] == "1" && poolOf(labels) == p {
 			// Limits, runtime settings or mirrors changed: recreate once builds finish.
-			m.log.Info("buildkitd configuration changed; recreating it when its builds finish", "org", orgID)
+			m.log.Info("buildkitd configuration changed; recreating it when its builds finish", "org", p.org, "preview", p.preview)
 			stale = false
 		}
 		if stale {
-			// Replace the container for new settings, keeping the org's cache volume.
+			// Replace the container for new settings, keeping the pool's cache volume.
 			if err := m.removeContainer(ctx, name); err != nil {
 				return nil, err
 			}
-			out.Line("starting buildkitd for this org")
-			if err := m.create(ctx, orgID, mode, sp, out, mirrorConfig, mirrorHash); err != nil {
+			out.Line("starting buildkitd for " + p.what())
+			if err := m.create(ctx, p, mode, sp, out, mirrorConfig, mirrorHash); err != nil {
 				return nil, err
 			}
 		} else if ctr.State == nil || !ctr.State.Running {
-			out.Line("starting buildkitd for this org")
+			out.Line("starting buildkitd for " + p.what())
 			// A previous copy/start attempt may have failed after creating the container.
 			if err := m.copyMirrorConfig(ctx, name, mirrorConfig); err != nil {
 				return nil, err
@@ -298,21 +340,22 @@ func (m *daemons) ensureMode(ctx context.Context, orgID string, mode Mode, out *
 	return connected, err
 }
 
-func (m *daemons) create(ctx context.Context, orgID string, mode Mode, sp daemonSpec, out *lineWriter, mirrorConfig []byte, mirrorHash string) error {
-	name := m.containerName(orgID)
-	labels := m.labels(orgID)
+func (m *daemons) create(ctx context.Context, p pool, mode Mode, sp daemonSpec, out *lineWriter, mirrorConfig []byte, mirrorHash string) error {
+	name := m.containerName(p)
+	labels := m.labels(p)
 	labels[labelImage] = sp.image
 	labels[labelMode] = string(mode)
 	labels[labelLimits] = m.limitsKey()
 	labels[labelRuntime] = sp.runtimeKey()
 	labels[labelMirrors] = mirrorHash
 
-	volume := m.volumeName(orgID, mode)
-	if _, err := m.docker.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: m.labels(orgID)}); err != nil {
+	volume := m.volumeName(p, mode)
+	if _, err := m.docker.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: m.labels(p)}); err != nil {
 		return fmt.Errorf("build: buildkitd volume: %w", err)
 	}
-	// A network of its own: the daemon shares no bridge with user containers or other orgs.
-	if err := m.ensureNetwork(ctx, orgID, name); err != nil {
+	// A network of its own: the daemon shares no bridge with user containers, other orgs or
+	// the org's other pool.
+	if err := m.ensureNetwork(ctx, p, name); err != nil {
 		return err
 	}
 
@@ -359,7 +402,7 @@ func (m *daemons) create(ctx context.Context, orgID string, mode Mode, sp daemon
 // east-west isolation wildcard rule covers it from the first packet instead of from the next
 // reconcile. An older network without that name is recreated (no container is attached: the
 // daemon is being created). Then the isolation rules are refreshed through NetworkHook.
-func (m *daemons) ensureNetwork(ctx context.Context, orgID, name string) error {
+func (m *daemons) ensureNetwork(ctx context.Context, p pool, name string) error {
 	bridge := docker.BridgeName(name)
 	res, err := m.docker.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
 	switch {
@@ -374,7 +417,7 @@ func (m *daemons) ensureNetwork(ctx context.Context, orgID, name string) error {
 	}
 	_, err = m.docker.NetworkCreate(ctx, name, client.NetworkCreateOptions{
 		Driver:  "bridge",
-		Labels:  m.labels(orgID),
+		Labels:  m.labels(p),
 		Options: map[string]string{bridgeNameOption: bridge},
 	})
 	if err != nil && !cerrdefs.IsConflict(err) && !cerrdefs.IsAlreadyExists(err) {
@@ -427,22 +470,25 @@ func (m *daemons) limitsKey() string {
 
 // daemonCurrent reports whether an existing buildkitd container (by its labels) matches what
 // would be created now.
-func daemonCurrent(labels map[string]string, orgID string, mode Mode, image, limits, runtimeConfig string) bool {
+func daemonCurrent(labels map[string]string, p pool, mode Mode, image, limits, runtimeConfig string) bool {
 	return labels != nil && labels[labelImage] == image && labels[labelMode] == string(mode) &&
-		labels[LabelBuildkit] == "1" && labels[LabelOrg] == orgID && labels[labelLimits] == limits &&
-		labels[labelRuntime] == runtimeConfig
+		labels[LabelBuildkit] == "1" && labels[LabelOrg] == p.org && labels[labelPool] == p.label() &&
+		labels[labelLimits] == limits && labels[labelRuntime] == runtimeConfig
 }
 
-// busy reports builds in flight on the org's daemon.
-func (m *daemons) busy(orgID string) bool {
+// busy reports builds in flight on the pool's daemon.
+func (m *daemons) busy(p pool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	d := m.orgs[orgID]
+	d := m.orgs[p]
 	return d != nil && d.active > 0
 }
 
-func (m *daemons) labels(orgID string) map[string]string {
-	l := map[string]string{LabelBuildkit: "1", LabelOrg: orgID}
+func (m *daemons) labels(p pool) map[string]string {
+	l := map[string]string{LabelBuildkit: "1", LabelOrg: p.org}
+	if p.preview {
+		l[labelPool] = p.label()
+	}
 	for k, v := range m.cfg.Labels {
 		l[k] = v
 	}
@@ -597,11 +643,11 @@ func (m *daemons) reap(ctx context.Context) {
 		return
 	}
 	for _, s := range list.Items {
-		orgID := s.Labels[LabelOrg]
-		if orgID == "" || !hasName(s.Names, m.containerName(orgID)) {
+		p := poolOf(s.Labels)
+		if p.org == "" || !hasName(s.Names, m.containerName(p)) {
 			continue
 		}
-		d := m.get(orgID)
+		d := m.get(p)
 		if !d.mu.TryLock() {
 			continue // being ensured right now
 		}
@@ -619,9 +665,9 @@ func (m *daemons) reap(ctx context.Context) {
 		if active == 0 && !last.IsZero() && time.Since(last) > m.cfg.IdleTimeout {
 			timeout := 10
 			if _, err := m.docker.ContainerStop(ctx, s.ID, client.ContainerStopOptions{Timeout: &timeout}); err != nil {
-				m.log.Warn("buildkitd reaper: stop", "org", orgID, "err", err)
+				m.log.Warn("buildkitd reaper: stop", "org", p.org, "preview", p.preview, "err", err)
 			} else {
-				m.log.Info("stopped idle buildkitd", "org", orgID)
+				m.log.Info("stopped idle buildkitd", "org", p.org, "preview", p.preview)
 			}
 		}
 		d.mu.Unlock()
