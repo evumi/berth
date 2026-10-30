@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueries, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { ChevronDown, FolderKanban, FolderPlus, GitPullRequest, Search, Server, UserPlus } from 'lucide-react'
+import { ChevronDown, FolderKanban, FolderPlus, GitPullRequest, RefreshCw, Search, Server, UserPlus } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
 import type { DeployStatus, Project, ServiceWithStatus } from '@/lib/types'
@@ -13,7 +13,7 @@ import { SourceIcon, SourceLine } from '@/components/source'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Field, IconInput, Input } from '@/components/ui/input'
-import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/menu'
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Tooltip } from '@/components/ui/menu'
 import { EmptyState, Skeleton } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/')({
@@ -155,18 +155,10 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
           )}
         </div>
       </div>
-      <div className="flex min-h-16 min-w-0 flex-1 flex-col gap-2 px-4 py-3">
+      <div className="flex min-h-16 min-w-0 flex-1 flex-col justify-center gap-2 px-4 py-3">
         {loading ? <Skeleton className="h-5 w-40 max-w-full" /> : unavailable ? (
           <p className="font-desc text-sm text-description">{t.projects.statusRetry}</p>
         ) : main ? <SourceLine source={main.source} /> : <p className="font-desc text-sm text-description">{t.project.emptyTitle}</p>}
-        {failed && (
-          <div className="flex flex-wrap items-center gap-2">
-            {!unavailable && <span className="font-desc text-xs text-description">{t.projects.statusStale}</span>}
-            <Button variant="ghost" size="sm" className="relative z-10 self-start" loading={services.isFetching || envs.isFetching} onClick={() => { void services.refetch(); void envs.refetch() }}>
-              {t.common.retry}
-            </Button>
-          </div>
-        )}
       </div>
       <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-t border-border-light px-4 py-3 font-desc text-xs text-description">
         {loading ? <Skeleton className="h-4 w-32" /> : unavailable ? <span>{t.projects.statusUnavailable}</span> : (
@@ -179,6 +171,13 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
               <GitPullRequest aria-hidden className="size-3.5" /><span aria-hidden className="tabular-nums">{previews}</span><span className="sr-only">{t.projects.previews(previews)}</span>
             </span>}
           </>
+        )}
+        {failed && (
+          <Tooltip content={unavailable ? t.projects.statusRetry : t.projects.statusStale}>
+            <Button variant="ghost" size="icon-xs" className="relative z-10 -my-1 text-warning-fg" aria-label={t.common.retry} aria-description={unavailable ? t.projects.statusRetry : t.projects.statusStale} disabled={services.isFetching || envs.isFetching} onClick={() => { void services.refetch(); void envs.refetch() }}>
+              <RefreshCw aria-hidden className={services.isFetching || envs.isFetching ? 'animate-spin' : undefined} />
+            </Button>
+          </Tooltip>
         )}
       </div>
     </article>

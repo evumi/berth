@@ -95,11 +95,20 @@ test('a stale project card keeps row footers aligned and can retry', async ({ pa
   await page.goto(org)
   const cards = page.getByTestId('project-card')
   await expect(cards.first().getByText('shop.harbor.dev', { exact: true })).toBeVisible()
+  const initialHeight = (await cards.first().boundingBox())!.height
   await page.evaluate(() => {
     const query = (window as any).__berthQueryClient.getQueryCache().find({ queryKey: ['org', 'org_harbor', 'project', 'prj_shop', 'services'] })
     query.setState({ status: 'error', error: new Error('Unavailable'), fetchStatus: 'idle' })
   })
-  await expect(cards.first().getByText(zh.projects.statusStale)).toBeVisible()
+  const retry = cards.first().getByRole('button', { name: zh.common.retry })
+  await expect(retry).toBeVisible()
+  await expect(retry).toHaveAttribute('aria-description', zh.projects.statusStale)
+  expect(Math.abs((await cards.first().boundingBox())!.height - initialHeight)).toBeLessThan(1)
+  await retry.hover()
+  await expect(page.getByRole('tooltip')).toContainText(zh.projects.statusStale)
+  await page.keyboard.press('Escape')
+  await page.mouse.move(0, 0)
+  await expect(page.getByRole('tooltip')).toHaveCount(0)
   const rows = await cards.evaluateAll((elements) => elements.map((element) => {
     const card = element.getBoundingClientRect()
     const footer = element.lastElementChild!.getBoundingClientRect()
@@ -113,10 +122,10 @@ test('a stale project card keeps row footers aligned and can retry', async ({ pa
   }
   await page.screenshot({ path: testInfo.outputPath('stale-projects.png'), fullPage: true })
   await page.setViewportSize({ width: 390, height: 900 })
-  await expect(cards.first().getByText(zh.projects.statusStale)).toBeVisible()
+  await expect(retry).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await cards.first().getByRole('button', { name: zh.common.retry }).click()
-  await expect(cards.first().getByText(zh.projects.statusStale)).toHaveCount(0)
+  await expect(retry).toHaveCount(0)
   await expect(page).toHaveURL(/\/o\/org_harbor$/)
 })
 
