@@ -60,3 +60,35 @@ func TestDatabaseDNSUpgradeKeepsExistingLinksUsable(t *testing.T) {
 	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "nod_old_source", Worker: true, Status: core.NodeOnline}))
 	check(legacy)
 }
+
+func TestDatabaseConnectionReadyTracksOnlyHealthyInstancesInEnvironment(t *testing.T) {
+	ctx := context.Background()
+	h, w, _ := p2Harness(t)
+	os := h.db.Org(w.orgA)
+	root := "/orgs/" + w.orgA
+	var db databaseView
+	w.owner.must(201, "POST", root+"/projects/"+w.project+"/services", map[string]any{"name": "ready-cache", "source": map[string]any{"type": "database", "database_kind": "redis"}}, &db)
+	check := func(environment string, want bool) {
+		t.Helper()
+		var cv connectionView
+		w.owner.must(200, "GET", root+"/services/"+db.ID+"/connection?environment="+environment, nil, &cv)
+		if cv.Internal.Ready != want {
+			t.Fatalf("ready = %v, want %v", cv.Internal.Ready, want)
+		}
+	}
+	check(w.prod, false)
+	dep := &core.Deployment{ServiceID: db.ID, EnvironmentID: w.prod, Status: core.DeployStarting}
+	must(t, os.CreateDeployment(ctx, dep))
+	instance := &core.Instance{DeploymentID: dep.ID, NodeID: "nod_ready", State: core.InstanceStarting, ContainerID: "ready-cache"}
+	must(t, os.CreateInstance(ctx, instance))
+	check(w.prod, false)
+	instance.State = core.InstanceHealthy
+	must(t, os.UpdateInstance(ctx, instance))
+	check(w.prod, false)
+	must(t, os.UpdateDeploymentStatus(ctx, dep.ID, core.DeployStarting, core.DeployLive, "", h.s.now()))
+	check(w.prod, true)
+	check(w.preview, false)
+	instance.State = core.InstanceStopped
+	must(t, os.UpdateInstance(ctx, instance))
+	check(w.prod, false)
+}

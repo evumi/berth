@@ -74,23 +74,67 @@ for (const theme of ['light', 'dark']) test(`flat content regions and bucket ali
 
 test('failed card details show an error and retry without navigating', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('berth_lang', 'zh'))
-  await page.goto(`${org}/settings`)
-  await page.evaluate(async () => {
-    const { api } = await import(/* @vite-ignore */ '/src/lib/api.ts' as string)
-    const original = api.services
-    Object.assign(window, { restoreServices: () => { api.services = original } })
-    api.services = async () => { throw new Error('Unavailable') }
-    history.pushState({}, '', '/o/org_harbor')
-    dispatchEvent(new PopStateEvent('popstate'))
-  })
+  await page.goto(org)
   const card = page.getByTestId('project-card').filter({ has: page.getByRole('link', { name: '在线商城', exact: true }) })
+  await expect(card.getByText('shop.harbor.dev', { exact: true })).toBeVisible()
+  await page.evaluate(() => {
+    const query = (window as any).__berthQueryClient.getQueryCache().find({ queryKey: ['org', 'org_harbor', 'project', 'prj_shop', 'services'] })
+    query.setState({ data: undefined, status: 'error', error: new Error('Unavailable'), fetchStatus: 'idle' })
+  })
   await expect(card.getByText(zh.projects.statusRetry)).toBeVisible({ timeout: 15_000 })
   await expect(card.getByText(zh.project.emptyTitle)).toHaveCount(0)
   await expect(card.getByText(zh.projects.services(0), { exact: true })).toHaveCount(0)
-  await page.evaluate(() => (window as any).restoreServices())
   await card.getByRole('button', { name: zh.common.retry }).click()
   await expect(card.getByText('shop.harbor.dev', { exact: true })).toBeVisible()
   await expect(page).toHaveURL(/\/o\/org_harbor$/)
+})
+
+test('a stale project card keeps row footers aligned and can retry', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'zh'))
+  await page.goto(org)
+  const cards = page.getByTestId('project-card')
+  await expect(cards.first().getByText('shop.harbor.dev', { exact: true })).toBeVisible()
+  await page.evaluate(() => {
+    const query = (window as any).__berthQueryClient.getQueryCache().find({ queryKey: ['org', 'org_harbor', 'project', 'prj_shop', 'services'] })
+    query.setState({ status: 'error', error: new Error('Unavailable'), fetchStatus: 'idle' })
+  })
+  await expect(cards.first().getByText(zh.projects.statusStale)).toBeVisible()
+  const rows = await cards.evaluateAll((elements) => elements.map((element) => {
+    const card = element.getBoundingClientRect()
+    const footer = element.lastElementChild!.getBoundingClientRect()
+    return { top: card.top, bottom: card.bottom, footer: footer.top }
+  }))
+  const row = rows.filter((r) => r.top === rows[0]!.top)
+  expect(row.length).toBeGreaterThan(1)
+  for (const r of row) {
+    expect(Math.abs(r.bottom - row[0]!.bottom)).toBeLessThan(1)
+    expect(Math.abs(r.footer - row[0]!.footer)).toBeLessThan(1)
+  }
+  await page.screenshot({ path: testInfo.outputPath('stale-projects.png'), fullPage: true })
+  await page.setViewportSize({ width: 390, height: 900 })
+  await expect(cards.first().getByText(zh.projects.statusStale)).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await cards.first().getByRole('button', { name: zh.common.retry }).click()
+  await expect(cards.first().getByText(zh.projects.statusStale)).toHaveCount(0)
+  await expect(page).toHaveURL(/\/o\/org_harbor$/)
+})
+
+test('database connection controls wait for a healthy live deployment', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'zh'))
+  await page.goto(`${org}/services/svc_pg/connection`)
+  const internal = page.getByTestId('db-internal')
+  await expect(page.getByTestId('db-internal-url')).toBeVisible()
+  await page.evaluate(() => {
+    const qc = (window as any).__berthQueryClient
+    qc.setQueryData(['org', 'org_harbor', 'service', 'svc_pg', 'connection', 'env_shop_prod'], (data: any) => ({ ...data, internal: { ...data.internal, ready: false } }))
+  })
+  await expect(internal.getByText(zh.dbConn.notReady)).toBeVisible()
+  await expect(internal.getByRole('button')).toHaveCount(0)
+  await expect(page.getByTestId('db-internal-url')).toHaveCount(0)
+  await expect(page.getByTestId('db-external-url')).toHaveCount(0)
+  await page.evaluate(() => (window as any).__berthQueryClient.invalidateQueries({ queryKey: ['org', 'org_harbor', 'service', 'svc_pg', 'connection'] }))
+  await expect(page.getByTestId('db-internal-url')).toBeVisible()
 })
 
 test('project cards retain keyboard navigation at narrow breakpoints', async ({ page }) => {

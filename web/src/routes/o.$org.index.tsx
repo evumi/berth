@@ -99,7 +99,7 @@ function ProjectsPage() {
           ) : (
             // Columns follow the content width (sidebar excluded), capped at four; a lone card keeps its column width.
             <div className="@container">
-              <div className="grid grid-cols-1 items-start gap-3 @md:grid-cols-2 @3xl:grid-cols-3 @5xl:grid-cols-4">
+              <div className="grid grid-cols-1 items-stretch gap-3 @md:grid-cols-2 @3xl:grid-cols-3 @5xl:grid-cols-4">
                 {shown.map((p) => (
                   <ProjectCard key={p.id} org={org} project={p} />
                 ))}
@@ -132,7 +132,7 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
   const worst = statuses.reduce<DeployStatus | 'none'>((w, s) => (rank[statusTone(s)] > rank[statusTone(w)] ? s : w), 'none')
   const last = st.map((x) => x?.updated_at).filter((x): x is string => !!x && !!statuses.length).sort().at(-1)
   const main = mainService(items)
-  const domain = st.find((x) => x?.url)?.url
+  const domain = st.find((x) => x?.live_deployment_id && x.url)?.url
   const loading = services.isPending || envs.isPending
   const failed = services.isError || envs.isError
   const unavailable = failed && (!services.data || !envs.data)
@@ -155,7 +155,7 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
           )}
         </div>
       </div>
-      <div className="flex min-h-16 min-w-0 flex-col justify-center gap-2 px-4 py-3">
+      <div className="flex min-h-16 min-w-0 flex-1 flex-col gap-2 px-4 py-3">
         {loading ? <Skeleton className="h-5 w-40 max-w-full" /> : unavailable ? (
           <p className="font-desc text-sm text-description">{t.projects.statusRetry}</p>
         ) : main ? <SourceLine source={main.source} /> : <p className="font-desc text-sm text-description">{t.project.emptyTitle}</p>}

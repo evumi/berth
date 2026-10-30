@@ -204,7 +204,7 @@ export const q = {
     }),
   links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
   connection: (org: string, s: string, env: string) =>
-    queryOptions({ queryKey: qk.connection(org, s, env), queryFn: () => api.connection(org, s, env) }),
+    queryOptions({ queryKey: qk.connection(org, s, env), queryFn: () => api.connection(org, s, env), refetchInterval: 15_000 }),
   backups: (org: string, s: string) =>
     queryOptions({
       queryKey: qk.backups(org, s),

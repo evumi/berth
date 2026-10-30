@@ -366,6 +366,12 @@ function InternalCard({
   const token = kind === 'libsql'
   const plainUrl = !i.url_template.includes(PASSWORD_PLACEHOLDER)
   const linkVars = i.link_variables ?? (i.url_variable ? [i.url_variable] : [])
+  if (i.ready === false) return (
+    <Card data-testid="db-internal">
+      <CardHeader className="px-5 pt-5" icon={<KeyRound />} title={t.dbConn.internalTitle} />
+      <CardBody className="px-5 pb-5 pt-3"><Callout tone="info">{t.dbConn.notReady}</Callout></CardBody>
+    </Card>
+  )
   return (
     <Card data-testid="db-internal">
       <CardHeader className="px-5 pt-5" icon={<KeyRound />} title={t.dbConn.internalTitle} description={t.dbConn.internalSubtitle} />
@@ -522,7 +528,7 @@ function ExternalCard({
     else save.mutate()
   }
 
-  const placed = ext.enabled && ext.port > 0
+  const placed = ext.enabled && ext.port > 0 && conn.internal.ready !== false
   // libSQL: no credentials in the URL, nothing to reveal.
   const plainUrl = !!ext.url_template && !ext.url_template.includes(PASSWORD_PLACEHOLDER)
   const securityPort = mode === 'custom' ? (portErr ? '' : portText) : ext.enabled && ext.port && !ext.requested_port ? String(ext.port) : ''

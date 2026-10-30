@@ -717,6 +717,8 @@ export interface PreviewModeChange {
 export interface DatabaseConnection {
   environment_id: string
   internal: {
+    /** A healthy instance exists; omitted by older panels. */
+    ready?: boolean
     /** The database's slug, resolved on the environment network. */
     host: string
     port: number

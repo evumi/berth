@@ -252,7 +252,7 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
         </div>
       </div>
       <div className="flex min-h-12 min-w-0 items-center px-4 py-3">
-        {st?.url ? (
+        {st?.live_deployment_id && st.url ? (
           <a
             href={st.url}
             target="_blank"

@@ -46,6 +46,7 @@ const (
 )
 
 type internalConn struct {
+	Ready            bool   `json:"ready"`
 	Host             string `json:"host"`
 	Port             int    `json:"port"`
 	User             string `json:"user"`
@@ -290,6 +291,22 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 		Host: host, Port: port, User: c.User, Database: c.Database, PasswordVariable: c.PasswordVariable,
 		URLTemplate: databases.URLTemplate(kind, host, port), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind),
 	}}
+	live, err := os.LiveDeployment(ctx, svc.ID, env.ID)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		return nil, err
+	}
+	if err == nil {
+		instances, err := os.Instances(ctx, live.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, instance := range instances {
+			if instance.State == core.InstanceHealthy {
+				v.Internal.Ready = true
+				break
+			}
+		}
+	}
 	a, err := s.externalAccessOf(ctx, os, svc.ID)
 	if err != nil {
 		return nil, err

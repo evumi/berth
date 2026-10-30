@@ -1520,6 +1520,7 @@ export const en: Messages = {
   dbConn: {
     passwordPlaceholder: '<password>',
     internalTitle: 'Internal credentials',
+    notReady: 'No healthy database instance is running. Connection details will appear after a successful deployment.',
     internalSubtitle: 'Services in the same environment connect by stable internal address, never over the internet.',
     host: 'Host',
     port: 'Port',

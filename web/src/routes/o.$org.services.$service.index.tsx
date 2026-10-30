@@ -198,14 +198,14 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
   const { svc, env } = useServiceEnv()
   const db = svc.source.type === 'database'
   const domains = useQuery({ ...q.domains(org, svc.id, env.id), enabled: !db })
-  const hosts = (domains.data?.items ?? []).map((d) => d.hostname)
+  const hosts = dep?.status === 'live' ? (domains.data?.items ?? []).map((d) => d.hostname) : []
   // What the page serves now: the live deployment's status, else the latest one's.
   const status = dep?.status ?? 'none'
   const branch = svc.source.type === 'git' ? svc.source.branch : undefined
   return (
     <Card className="@container/overview rounded-xl p-5">
         <dl className="grid min-w-0 content-start gap-4">
-          {hostname && svc.port > 0 && <OverviewItem label={t.dbConn.internalHost}>
+          {dep?.status === 'live' && hostname && svc.port > 0 && <OverviewItem label={t.dbConn.internalHost}>
             <span className="flex max-w-full items-center gap-2">
               <span className="min-w-0 break-all font-mono text-sm">{hostname}:{svc.port}</span>
               <CopyButton value={`${hostname}:${svc.port}`} />

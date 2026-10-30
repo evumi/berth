@@ -913,12 +913,17 @@ production instance, not to the service config, and a change may recreate the da
 
 ```
 {environment_id,
- internal: {host: <stable service/environment hostname>, port, user, database, password_variable, url_template, url_variable,
+ internal: {ready, host: <stable service/environment hostname>, port, user, database, password_variable, url_template, url_variable,
            link_variables},
  external: {available, enabled, state, closing_ports, requested_port, port, allow_cidrs,
             open_to_all, host, host_source, node_id, url_template, allowlist_enforced,
             allowlist_error, allowlist_error_code}}
 ```
+
+`internal.ready` is true only when this database's live deployment has a healthy instance in the selected
+environment. Host and URL templates remain configuration metadata before deployment;
+the panel hides connection/copy controls until ready and polls to reflect deployment changes.
+Service overview and project/service cards expose visit links only for a live deployment.
 
 `POST .../connection/reveal` (no body):
 

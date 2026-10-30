@@ -2400,6 +2400,7 @@ function connectionView(s: Service, envId: string) {
   return {
     environment_id: envId,
     internal: {
+      ready: true,
       host: s.slug,
       port: s.port,
       user: k.user,

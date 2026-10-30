@@ -1506,6 +1506,7 @@ export const zh = {
   dbConn: {
     passwordPlaceholder: '<密码>',
     internalTitle: '内部凭据',
+    notReady: '数据库尚无健康的运行实例，连接地址暂不可用。部署成功后会显示。',
     internalSubtitle: '同一个环境里的服务用固定内部地址连接，不经过公网。',
     host: '主机',
     port: '端口',
