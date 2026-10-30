@@ -64,7 +64,12 @@ func (st *storage) DeleteAuthRequest(_ context.Context, id string) error {
 // --- device flow ---
 
 func (st *storage) StoreDeviceAuthorization(ctx context.Context, clientID, deviceCode, userCode string, expires time.Time, scopes []string) error {
-	return st.s.pending.addDevice(ctx, clientID, deviceCode, userCode, expires, scopes)
+	err := st.s.pending.addDevice(ctx, clientID, deviceCode, userCode, expires, scopes)
+	// op would answer any storage error with a 500; a full quota is the client's cue to back off.
+	if errors.Is(err, core.ErrQuotaExceeded) {
+		return oidc.ErrSlowDown().WithParent(err).WithDescription("too many sign-ins in progress; try again later")
+	}
+	return err
 }
 
 func (st *storage) GetDeviceAuthorizatonState(_ context.Context, clientID, deviceCode string) (*op.DeviceAuthorizationState, error) {

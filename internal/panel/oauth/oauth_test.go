@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zitadel/oidc/v3/pkg/oidc"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
@@ -392,5 +395,31 @@ func TestCryptoKeepsCodesOpaque(t *testing.T) {
 	}
 	if s, err := c.Decrypt(code); err != nil || s != "request-id" {
 		t.Fatalf("decrypt code %q %v", s, err)
+	}
+}
+
+func TestPendingCapPerIP(t *testing.T) {
+	p := newPendingStore(time.Now)
+	expires := time.Now().Add(time.Minute)
+	add := func(i int, ip string) error {
+		ctx := withOrigin(context.Background(), Origin{IP: ip})
+		return p.addDevice(ctx, ClientID, randomID(18), fmt.Sprintf("C%04d", i), expires, []string{"projects:read"})
+	}
+	for i := range maxPendingPerIP {
+		if err := add(i, "203.0.113.7"); err != nil {
+			t.Fatalf("pending %d from one IP: %v", i, err)
+		}
+	}
+	if err := add(maxPendingPerIP, "203.0.113.7"); !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("pending over the per-IP cap: %v", err)
+	}
+	if err := add(maxPendingPerIP+1, "198.51.100.9"); err != nil {
+		t.Fatalf("another IP after the cap: %v", err)
+	}
+	st := &storage{s: &Service{pending: p}}
+	ctx := withOrigin(context.Background(), Origin{IP: "203.0.113.7"})
+	var oe *oidc.Error
+	if err := st.StoreDeviceAuthorization(ctx, ClientID, randomID(18), "C9999", expires, nil); !errors.As(err, &oe) || oe.ErrorType != oidc.SlowDown {
+		t.Fatalf("device path over the per-IP cap: %v", err)
 	}
 }

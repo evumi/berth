@@ -125,11 +125,16 @@ const (
 	codeTTL = time.Minute
 	// maxPending caps memory: device_authorization is unauthenticated.
 	maxPending = 10000
+	// maxPendingPerIP stops one address from filling maxPending and locking everyone else out.
+	maxPendingPerIP = 20
 	// issuedTTL bounds how long a finished device state waits for its token to be created.
 	issuedTTL = time.Minute
 )
 
-var errFull = fmt.Errorf("too many pending sign-ins: %w", core.ErrQuotaExceeded)
+var (
+	errFull          = fmt.Errorf("too many pending sign-ins: %w", core.ErrQuotaExceeded)
+	errTooManyFromIP = fmt.Errorf("too many pending sign-ins from this address: %w", core.ErrQuotaExceeded)
+)
 
 type pendingStore struct {
 	mu       sync.Mutex
@@ -213,6 +218,17 @@ func (p *pendingStore) addLocked(e *entry) error {
 	p.sweepLocked(t)
 	if len(p.byID) >= maxPending {
 		return errFull
+	}
+	if e.Origin.IP != "" {
+		n := 0
+		for _, o := range p.byID {
+			if o.Origin.IP == e.Origin.IP && t.Before(o.ExpiresAt) {
+				n++
+			}
+		}
+		if n >= maxPendingPerIP {
+			return errTooManyFromIP
+		}
 	}
 	e.ID = randomID(18)
 	e.CreatedAt = t
