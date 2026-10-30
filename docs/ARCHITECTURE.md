@@ -1610,7 +1610,8 @@ the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker
   The published `v0.2.10` source (`f4c448b7faedbf4b11f07a20321ddb7e95891628`)
   implements `serveWithHandoff` for both processes; the object-storage image extends the same
   base image; that commit's release workflow succeeded. The template accepts only reviewed
-  version `0.2.10` for overlap; new versions require a protocol/compatibility review before
+  version `0.2.10` for overlap, with immutable base/object-storage digests from release
+  workflow `40915190434` pinned in the catalog; new versions require a protocol/compatibility review before
   extending the allowlist. Older local app source can lack this protocol.
   Both services receive `EVUMI_HANDOFF=1`, a reviewed `EVUMI_HANDOFF_COMPATIBILITY`, and the
   same internal secret. Each service owns a separate directory in its own persistent volume:
@@ -1626,15 +1627,18 @@ the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker
   Use bootstrap `1` only on a fresh install with no legacy writer; after both initial deployments
   are ready, set the project production bootstrap to `0`. Never enable handoff over an active
   legacy writer's volume. Matching compatibility strings do not prove schema compatibility.
-  Analytics stays `recreate`, one replica, no volume overlap, for both local and R2 storage:
-  even upstream Berth `1c16dfe` rejects overlap in `duckdb.Normalize` and forces recreate.
-  Enabling overlapping analytics while retaining managed storage requires a separately validated
-  handoff capability in the DuckDB service/API contract; this template does not bypass that
-  protection by dropping the attachment. The protocol still provides authenticated ownership
-  and unauthenticated readiness during stop-first restarts. Both services retain 60-second stop
-  grace; long workers/queries may exceed it and must be rehearsed. Requests wait at most the
-  protocol's 20-second deadline; slow replacement can return 503. Redis HA may briefly reject
-  intake on reconnect; this configuration does not promise unlimited zero-downtime operation.
+  Analytics explicitly declares `duckdb.handoff: evumi-v1`, one replica and bluegreen overlap
+  for both local and R2 storage. Admission and deployment require the exact reviewed release,
+  entrypoint, /_evumi/ready, shared protocol variables and at least 60-second stop grace.
+  ANALYTICS_DATA_DIR must equal the managed volume mount (also overwritten by platform
+  values). Authentication and compatibility changes are refused by the current owner before
+  close/grant, never interpreted as permission to steal ownership; handoff=0 fails prestart.
+  Ordinary DuckDB remains recreate; this opt-in is persisted in the existing DuckDB JSON
+  column. Protocol identity locks with the storage after deployment. The actual rollback
+  image and any previous container image are checked before candidate startup; unreviewed
+  images fail closed. No generic lease or arbitrary volume overlap is treated as proof of
+  writer safety. Long queries/workers can exceed grace or the 20-second request deadline;
+  crashes, partitions, stale locks or fenced state need operator recovery and can cause 503.
   Shared secrets and handoff settings are encrypted once as project-level production variables
   (`project_variables`), with no service copies to shadow later rotation. Ports, paths, addresses,
   and analytics R2 credentials stay service-specific. `REDIS_URL` comes only from managed links.

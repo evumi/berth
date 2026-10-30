@@ -2150,3 +2150,30 @@ caller workflow, explicitly trusted reusable workflow, run and attempt. The publ
 be GitHub-hosted. Old attempts, terminal/inactive builds, moved preview heads and superseded
 deployments conflict; an identical accepted artifact/attempt is idempotent. The callback only
 registers an artifact; it cannot select an org, environment, service, credential or deployment.
+
+### Explicit DuckDB ownership handoff
+
+`duckdb.handoff: "evumi-v1"` admits only the reviewed
+`ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60` analytics entrypoint
+`["bun","--smol","run","apps/analytics/src/index.ts"]`. It requires one replica,
+`volume_overlap: true`, strategy `bluegreen` or `rolling`, health path
+`/_evumi/ready`, and `stop_grace_seconds >= 60`. Other protocol values fail 422.
+The JSON DuckDB column persists this optional field; existing rows require no migration.
+Without this field the ordinary single-writer recreate rules remain unchanged.
+
+Before starting a container, deployment revalidates the actual image (including rollback),
+shared `EVUMI_HANDOFF=1`, a valid `EVUMI_HANDOFF_COMPATIBILITY`, bootstrap `0` or `1`,
+and an internal secret of at least 32 characters. Explicit advertised-host overrides are
+refused. Previous running images must match the reviewed image; legacy writers require an
+offline migration. The ownership protocol cannot be changed after deployment, just like
+storage identity. The API never initializes or clears an ownership record.
+
+The protocol closes the old runtime before granting ownership to the candidate; cleanup
+uncertainty fences storage and crashes require operator recovery, without expiring leases.
+Bootstrap `1` is only for a fresh empty installation with no legacy writer; change the
+project-production value to `0` after initial ownership is established. Keep shared settings
+in project-production scope, not service overrides. Previews require their own explicit
+settings and secrets; R2 preview prefixes and production storage locks remain enforced.
+Readiness includes a previously active forwarding standby, so it is not a remote-owner
+availability guarantee. Deadlines, hard crashes and schema-incompatible releases can cause
+503 or fail closed; no automatic recovery may start a second database writer.

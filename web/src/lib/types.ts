@@ -274,6 +274,8 @@ export interface DuckDBR2 {
 
 /** Mount path, storage, bucket, endpoint and prefix are fixed once the service has deployed. */
 export interface DuckDB {
+  /** Explicit reviewed close-before-open ownership protocol. */
+  handoff?: 'evumi-v1'
   mount_path: string
   storage: DuckDBStorage
   r2?: DuckDBR2

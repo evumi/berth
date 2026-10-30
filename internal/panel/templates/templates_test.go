@@ -50,7 +50,7 @@ func (plainBox) OpenOrgSecret(_ context.Context, orgID, purpose, id string, ct, 
 	return append([]byte(nil), ct...), nil
 }
 
-var pinned = regexp.MustCompile(`^[a-z0-9./-]+(:[A-Za-z0-9_.-]+)$`)
+var pinned = regexp.MustCompile(`^[a-z0-9./-]+(:[A-Za-z0-9_.-]+|@sha256:[a-f0-9]{64})$`)
 
 // validate is a stand-in for the API's normalizeService (the API tests run the real one).
 func validate(s *core.Service) error {
@@ -299,10 +299,10 @@ func TestEvumiDuckDB(t *testing.T) {
 	}
 	a := analytics(res)
 	if a.DuckDB == nil || a.DuckDB.Storage != core.DuckDBStorageLocal || a.DuckDB.MountPath != "/data/analytics" ||
-		len(a.Volumes) != 1 || a.Replicas != 1 || a.Strategy != core.StrategyRecreate || a.Public {
+		len(a.Volumes) != 1 || a.Replicas != 1 || a.Strategy != core.StrategyBlueGreen || a.Public {
 		t.Fatalf("local analytics %+v (duckdb %+v)", a, a.DuckDB)
 	}
-	if a.VolumeOverlap || !a.Stateful || a.StopGrace != 60 || a.Health.Path != "/_evumi/ready" {
+	if !a.VolumeOverlap || a.Stateful || a.StopGrace != 60 || a.Health.Path != "/_evumi/ready" {
 		t.Fatalf("analytics writer/probe contract: %+v", a)
 	}
 	if res.Database == nil || res.Database.Replicas != 2 || res.Database.Strategy != core.StrategyRolling || res.Database.Source.DatabaseKind != "redis" {
@@ -344,7 +344,7 @@ func TestEvumiDuckDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	a = analytics(res)
-	if a.Strategy != core.StrategyRecreate || a.VolumeOverlap || a.Replicas != 1 || !a.Stateful || a.StopGrace != 60 {
+	if a.Strategy != core.StrategyBlueGreen || !a.VolumeOverlap || a.Replicas != 1 || a.Stateful || a.StopGrace != 60 {
 		t.Fatalf("R2 must retain a single stop-first writer: %+v", a)
 	}
 	if a.DuckDB.Storage != core.DuckDBStorageR2 || *a.DuckDB.R2 != (core.DuckDBR2{Bucket: "evumi-data", Endpoint: "acct.r2.cloudflarestorage.com", Region: "auto", Prefix: "evumi"}) {

@@ -12,6 +12,7 @@ import (
 	"net"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -70,7 +71,18 @@ func Normalize(svc *core.Service) error {
 	if svc.Source.Type == core.SourceWorker {
 		return invalid("", "Workers keep their data in SQLite or libSQL; DuckDB is for image, Git and compose services")
 	}
-	if svc.VolumeOverlap {
+	if d.Handoff != "" && d.Handoff != "evumi-v1" {
+		return invalid("handoff", "unsupported ownership protocol")
+	}
+	if d.Handoff == "evumi-v1" {
+		if svc.Source.Image != "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60" || !slices.Equal(svc.Command, []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}) {
+			return invalid("handoff", "evumi-v1 requires the reviewed Evumi 0.2.10 object-storage analytics entrypoint")
+		}
+		if !svc.VolumeOverlap || svc.Replicas != 1 || (svc.Strategy != core.StrategyBlueGreen && svc.Strategy != core.StrategyRolling) || svc.Health.Path != "/_evumi/ready" || svc.StopGrace < 60 {
+			return invalid("handoff", "evumi-v1 requires volume overlap, one replica, bluegreen or rolling, /_evumi/ready and at least 60 seconds stop grace")
+		}
+	}
+	if svc.VolumeOverlap && d.Handoff == "" {
 		return invalid("", "DuckDB allows one writer, so volume_overlap is not allowed with duckdb")
 	}
 	if d.MountPath == "" {
@@ -101,7 +113,11 @@ func Normalize(svc *core.Service) error {
 		}
 		svc.Volumes = append(svc.Volumes, core.Volume{Name: VolumeName, MountPath: d.MountPath})
 	}
-	svc.Stateful, svc.Replicas, svc.Strategy, svc.Canary = true, 1, core.StrategyRecreate, 0
+	if d.Handoff == "evumi-v1" {
+		svc.Stateful, svc.Canary = false, 0
+	} else {
+		svc.Stateful, svc.Replicas, svc.Strategy, svc.Canary = true, 1, core.StrategyRecreate, 0
+	}
 	return nil
 }
 
@@ -150,7 +166,7 @@ func Locked(cur, next *core.DuckDB) bool {
 	if cur == nil {
 		return false
 	}
-	if next == nil || cur.MountPath != next.MountPath || cur.Storage != next.Storage {
+	if next == nil || cur.MountPath != next.MountPath || cur.Storage != next.Storage || cur.Handoff != next.Handoff {
 		return true
 	}
 	if cur.R2 == nil || next.R2 == nil {
@@ -222,4 +238,27 @@ func VolumeChanged(cur, next *core.Service) bool {
 		return ""
 	}
 	return name(cur) != name(next)
+}
+
+// ValidateHandoff checks the effective image and environment again before any container
+// starts. Rollback images and variable changes must not bypass admission validation.
+func ValidateHandoff(svc *core.Service, image string, vars map[string]string) error {
+	if svc.DuckDB == nil || svc.DuckDB.Handoff == "" {
+		return nil
+	}
+	copy := *svc
+	copy.Source.Image = image
+	if err := Normalize(&copy); err != nil {
+		return err
+	}
+	if vars["EVUMI_HANDOFF"] != "1" || !regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`).MatchString(vars["EVUMI_HANDOFF_COMPATIBILITY"]) || len(vars["INTERNAL_API_SECRET"]) < 32 || (vars["EVUMI_HANDOFF_BOOTSTRAP"] != "0" && vars["EVUMI_HANDOFF_BOOTSTRAP"] != "1") {
+		return invalid("handoff", "missing or invalid shared Evumi ownership settings")
+	}
+	if vars[AnalyticsDataDirKey] != "" && vars[AnalyticsDataDirKey] != svc.DuckDB.MountPath {
+		return invalid("handoff", "analytics ownership directory must be on the DuckDB data volume")
+	}
+	if vars["EVUMI_HANDOFF_HOST"] != "" {
+		return invalid("handoff", "handoff host must use the container private address discovery")
+	}
+	return nil
 }

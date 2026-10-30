@@ -350,6 +350,8 @@ type DuckDB struct {
 	MountPath string    `json:"mount_path"`
 	Storage   string    `json:"storage"`
 	R2        *DuckDBR2 `json:"r2,omitempty"`
+	// Handoff is an explicitly reviewed application ownership protocol, not a lease election.
+	Handoff string `json:"handoff,omitempty"`
 }
 
 // DuckDBR2 is the bucket of a DuckDB database with Storage r2.

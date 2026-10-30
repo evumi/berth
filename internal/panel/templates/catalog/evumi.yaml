@@ -3,8 +3,8 @@ name: Evumi
 icon: evumi
 website: https://github.com/evumi/evumi
 description:
-  en: Privacy-friendly analytics with two managed Redis members, blue-green app deploys and stop-first single-writer DuckDB analytics upgrades (local volume or R2). Use an overlap-compatible Evumi release. CSV/ZIP/CE imports are unavailable (they need a volume shared by both services).
-  zh: 注重隐私的网站分析，使用两个托管 Redis 成员、app 蓝绿部署，以及先停旧进程再启动新进程的 DuckDB 单写入者升级（本地卷或 R2）。须选择支持 app 重叠运行的 Evumi 版本。暂不支持 CSV/ZIP/CE 导入（需要跨服务共享卷）。
+  en: Privacy-friendly analytics with two managed Redis members, blue-green app deploys and single-writer DuckDB handoff upgrades (local volume or R2). Use an overlap-compatible Evumi release. CSV/ZIP/CE imports are unavailable (they need a volume shared by both services).
+  zh: 注重隐私的网站分析，使用两个托管 Redis 成员、app 蓝绿部署，以及DuckDB 单写入者交接升级（本地卷或 R2）。须选择支持 app 重叠运行的 Evumi 版本。暂不支持 CSV/ZIP/CE 导入（需要跨服务共享卷）。
 database:
   name: evumi-redis
   kind: redis
@@ -18,9 +18,9 @@ rollouts:
     volume_overlap: true
     health_path: /_evumi/ready
   analytics:
-    # Berth's managed DuckDB attachment still rejects overlap, even with handoff.
-    strategy: recreate
-    volume_overlap: false
+    # The reviewed protocol closes the old DuckDB owner before granting ownership.
+    strategy: bluegreen
+    volume_overlap: true
     health_path: /_evumi/ready
 # One source in the project's production environment; previews inherit none of it.
 project_variables:
@@ -36,6 +36,7 @@ project_variables:
   - EVUMI_HANDOFF_BOOTSTRAP
 duckdb:
   service: analytics
+  handoff: evumi-v1
   mount_path: /data/analytics
   r2:
     bucket: R2_BUCKET
@@ -128,7 +129,7 @@ variables:
 compose: |
   services:
     app:
-      image: ghcr.io/evumi/evumi:${EVUMI_VERSION}
+      image: ghcr.io/evumi/evumi@sha256:76f71f306af389ec634dc7e03ee8846d78aa6ef704e0c6c7e8a9fca1bf68ce41
       ports: ["8787"]
       environment:
         APP_URL: ${APP_URL}
@@ -154,7 +155,7 @@ compose: |
       stop_grace_period: 60s
       mem_limit: 256m
     analytics:
-      image: ghcr.io/evumi/evumi:${EVUMI_VERSION}-object-storage
+      image: ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60
       command: ["bun", "--smol", "run", "apps/analytics/src/index.ts"]
       expose: ["8788"]
       environment:

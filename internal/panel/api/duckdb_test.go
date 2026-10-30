@@ -64,3 +64,36 @@ func TestServiceDuckDB(t *testing.T) {
 	}
 
 }
+
+func TestServiceDuckDBExplicitHandoff(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	c := w.owner
+	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/services"
+	body := map[string]any{"name": "handoff-analytics", "source": map[string]any{"type": "image", "image": "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60"}, "port": 8788,
+		"replicas": 1, "strategy": "bluegreen", "volume_overlap": true, "stop_grace_seconds": 60,
+		"command": []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}, "health": map[string]any{"path": "/_evumi/ready"},
+		"duckdb": map[string]any{"handoff": "evumi-v1", "mount_path": "/data/analytics", "storage": "local"}}
+	var svc core.Service
+	c.must(201, "POST", base, body, &svc)
+	if svc.DuckDB.Handoff != "evumi-v1" || svc.Stateful || svc.Strategy != core.StrategyBlueGreen {
+		t.Fatalf("handoff normalized incorrectly: %+v", svc)
+	}
+	path := "/orgs/" + w.orgA + "/services/" + svc.ID
+	var got core.Service
+	c.must(200, "GET", path, nil, &got)
+	if got.DuckDB.Handoff != "evumi-v1" {
+		t.Fatal("handoff did not persist")
+	}
+	for _, patch := range []map[string]any{{"replicas": 2}, {"strategy": "canary", "canary_percent": 10}, {"stop_grace_seconds": 10}, {"health": map[string]any{"path": "/health"}}, {"source": map[string]any{"type": "image", "image": "nginx:1.27"}}} {
+		if r := c.do("PATCH", path, patch); r.status != 422 {
+			t.Fatalf("unsafe patch accepted: %d %s", r.status, r.body)
+		}
+	}
+	if err := h.db.Org(w.orgA).CreateDeployment(context.Background(), &core.Deployment{ID: "dep_handoff", ProjectID: w.project, ServiceID: svc.ID, EnvironmentID: w.prod, Status: core.DeployLive, Trigger: "manual", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if r := c.do("PATCH", path, map[string]any{"duckdb": map[string]any{"handoff": ""}, "volume_overlap": false, "strategy": "recreate"}); r.status != 422 {
+		t.Fatalf("deployed protocol changed: %d %s", r.status, r.body)
+	}
+}

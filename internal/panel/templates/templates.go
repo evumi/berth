@@ -64,6 +64,7 @@ type Database struct {
 // DUCKDB_S3_ACCESS_KEY_ID and DUCKDB_S3_SECRET_ACCESS_KEY) so they are stored encrypted.
 type DuckDB struct {
 	Service   string    `yaml:"service" json:"service"`
+	Handoff   string    `yaml:"handoff,omitempty" json:"handoff,omitempty"`
 	MountPath string    `yaml:"mount_path,omitempty" json:"mount_path,omitempty"`
 	R2        *DuckDBR2 `yaml:"r2,omitempty" json:"r2,omitempty"`
 }
@@ -222,7 +223,7 @@ func load(fsys fs.FS) ([]Template, error) {
 			if r.HealthPath != "" && !strings.HasPrefix(r.HealthPath, "/") {
 				return nil, fmt.Errorf("template %s: rollout health path must start with /", t.ID)
 			}
-			if t.DuckDB != nil && t.DuckDB.Service == name && (r.VolumeOverlap || r.Strategy != core.StrategyRecreate) {
+			if t.DuckDB != nil && t.DuckDB.Service == name && (t.DuckDB.Handoff == "" && (r.VolumeOverlap || r.Strategy != core.StrategyRecreate)) {
 				return nil, fmt.Errorf("template %s: DuckDB owner must use recreate without volume overlap", t.ID)
 			}
 		}
@@ -278,7 +279,7 @@ func (t *Template) applyDuckDB(plan *compose.Plan, vars map[string]string) error
 		if p.ComposeName != d.Service {
 			continue
 		}
-		db := &core.DuckDB{MountPath: d.MountPath, Storage: core.DuckDBStorageLocal}
+		db := &core.DuckDB{MountPath: d.MountPath, Storage: core.DuckDBStorageLocal, Handoff: d.Handoff}
 		if r := d.R2; r != nil && vars[r.Bucket] != "" {
 			for i, k := range r.keys() {
 				if i != 2 && vars[k] == "" {
@@ -297,6 +298,9 @@ func (t *Template) applyDuckDB(plan *compose.Plan, vars map[string]string) error
 			if errors.As(err, &ie) && d.R2 != nil {
 				return &InputError{"variables", ie.Message}
 			}
+			return err
+		}
+		if err := duckdb.ValidateHandoff(&p.Service, p.Service.Source.Image, p.Values()); err != nil {
 			return err
 		}
 		return nil

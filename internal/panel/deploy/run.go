@@ -259,12 +259,61 @@ func (r *run) execute(ctx context.Context) error {
 	}
 	r.red = r.red.Add(red...)
 	r.vars = vars
+	if svc.DuckDB != nil && svc.DuckDB.Handoff != "" {
+		scoped, err := r.os.Variables(ctx, env.ID)
+		if err != nil {
+			return err
+		}
+		required := map[string]bool{"EVUMI_HANDOFF": false, "EVUMI_HANDOFF_COMPATIBILITY": false, "EVUMI_HANDOFF_BOOTSTRAP": false, "INTERNAL_API_SECRET": false}
+		for _, variable := range scoped {
+			if _, shared := required[variable.Key]; shared {
+				if variable.ServiceID == svc.ID {
+					return errors.New("DuckDB handoff settings must use project environment scope without service overrides")
+				}
+				if variable.ServiceID == "" {
+					required[variable.Key] = true
+				}
+			}
+		}
+		for _, present := range required {
+			if !present {
+				return errors.New("DuckDB handoff requires project environment ownership settings")
+			}
+		}
+		instances, err := r.os.ServiceInstances(ctx, svc.ID, env.ID)
+		if err != nil {
+			return err
+		}
+		for _, instance := range instances {
+			if instance.ContainerID == "" || instance.State == core.InstanceStopped || instance.State == core.InstanceFailed {
+				continue
+			}
+			previous, err := r.os.Deployment(ctx, instance.DeploymentID)
+			if err != nil {
+				return err
+			}
+			if previous.Image != r.image {
+				return errors.New("DuckDB handoff cannot overlap an unreviewed previous image")
+			}
+		}
+	}
+
 	duckEnv, note, err := duckdb.Env(svc.DuckDB, env, vars)
 	if err != nil {
 		return err
 	}
 	if note != "" {
 		r.logf(ctx, "%s", note)
+	}
+	effective := make(map[string]string, len(vars)+len(duckEnv))
+	for key, value := range vars {
+		effective[key] = value
+	}
+	for key, value := range duckEnv {
+		effective[key] = value
+	}
+	if err := duckdb.ValidateHandoff(svc, r.image, effective); err != nil {
+		return err
 	}
 	r.duckEnv = duckEnv
 	if svc.Source.Type == core.SourceWorker {
