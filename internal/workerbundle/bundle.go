@@ -24,8 +24,9 @@ const (
 	MaxSourceBytes = 1 << 20
 	MaxLockBytes   = 1 << 20
 	// Pin the runtime as well as the package lock: rebuilding must not silently upgrade Bun.
-	BunImage  = "oven/bun:1.3.14-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821d7d0477435ea04"
-	EventPath = "/__berth/events"
+	BunVersion = "1.4.3"
+	BunImage   = "oven/bun:" + BunVersion + "-slim@sha256:14a223fa35747ec728bce300ef85888bc5f7958164d15bbba6a54b22b52a3288"
+	EventPath  = "/__berth/events"
 )
 
 //go:embed runtime/*.ts
