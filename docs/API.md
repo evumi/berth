@@ -2053,7 +2053,7 @@ change port or scale beyond one replica. Environment variables, resource budgets
 logs use existing APIs. Publishing is recreate and may briefly interrupt service. Production
 promotion keeps the same image but uses production variables and its independent named volume.
 
-The Evumi template requires `EVUMI_VERSION`: select a published version with both the base and `-object-storage` images. No release is assumed to exist.
+The Evumi template currently accepts reviewed `EVUMI_VERSION=0.2.12`, which is also its default. Its base and `-object-storage` images are pinned by published digest; other versions require a compatibility review and catalog update. Existing deployments are not automatically upgraded.
 ## Node cleanup (platform admins)
 
 All paths below are relative to `/api/v1`. They require a platform administrator and the usual

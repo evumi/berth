@@ -248,8 +248,8 @@ func TestEveryTemplateThroughAPI(t *testing.T) {
 		for _, v := range tpl.Variables {
 			if v.Required {
 				vars[v.Key] = "https://site.example.com"
-				if v.Key == "EVUMI_VERSION" {
-					vars[v.Key] = "0.2.10"
+				if v.Default != nil {
+					vars[v.Key] = *v.Default
 				}
 			}
 		}

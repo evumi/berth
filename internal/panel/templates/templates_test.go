@@ -112,8 +112,8 @@ func TestEveryTemplateImports(t *testing.T) {
 			for _, v := range tpl.Variables {
 				if v.Required {
 					given[v.Key] = "https://example.com"
-					if v.Key == "EVUMI_VERSION" {
-						given[v.Key] = "0.2.12"
+					if v.Default != nil {
+						given[v.Key] = *v.Default
 					}
 				}
 			}
