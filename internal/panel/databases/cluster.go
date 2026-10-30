@@ -58,7 +58,11 @@ func Clustered(kind string) bool {
 }
 
 // IsCluster reports whether svc is a clustered database.
-func IsCluster(svc *core.Service) bool { return IsDatabase(svc) && Clustered(svc.Source.DatabaseKind) }
+func IsCluster(svc *core.Service) bool {
+	// Platform databases own their startup command, ACLs and persistent-volume lifecycle.
+	// In particular, project Valkey must not run the standalone Redis member script.
+	return IsDatabase(svc) && svc.Platform == "" && Clustered(svc.Source.DatabaseKind)
+}
 
 // UsesProxy reports whether clients of kind reach the primary through proxy instances.
 func UsesProxy(kind string) bool { return Clustered(kind) && kind != "mongodb" }

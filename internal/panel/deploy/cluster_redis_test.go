@@ -25,6 +25,43 @@ func redisCluster(e *tenv, id string, replicas int) *core.Service {
 	})
 }
 
+func TestPlatformValkeyRedeployPreservesCommandAndVolume(t *testing.T) {
+	e := newTestEnv(t, 1)
+	command := []string{"valkey-server", "--aclfile", "/data/users.acl"}
+	e.service("svc_kv", func(s *core.Service) {
+		s.Port, s.Public, s.Stateful = 6379, false, true
+		s.Replicas, s.Strategy = 1, core.StrategyRecreate
+		s.Platform = core.PlatformValkey
+		s.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: "redis", Image: "valkey/valkey:9.0.6-alpine"}
+		s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
+		s.Command = command
+	})
+	for range 2 {
+		d := e.queue("svc_kv", nil)
+		e.wait(d.ID, core.DeployLive)
+	}
+	if ms := e.members("svc_kv"); len(ms) != 0 {
+		t.Fatalf("platform KV must not acquire cluster members: %+v", ms)
+	}
+	runs := e.agents.cmds("run")
+	if len(runs) != 2 {
+		t.Fatalf("want two KV containers, no cluster proxies; got %d", len(runs))
+	}
+	for _, cmd := range runs {
+		r := cmd.msg.GetRun()
+		if !slices.Equal(r.GetCommand(), command) {
+			t.Fatalf("platform startup command replaced: %v", r.GetCommand())
+		}
+		if r.GetEnv()[databases.EnvMember] != "" {
+			t.Fatal("platform KV received cluster member variables")
+		}
+	}
+	first, second := runs[0].msg.GetRun().GetVolumes(), runs[1].msg.GetRun().GetVolumes()
+	if len(first) != 1 || len(second) != 1 || first[0].GetName() != second[0].GetName() {
+		t.Fatal("platform KV redeployment changed its persistent volume")
+	}
+}
+
 // fakeClock makes the deploy's waits advance a clock instead of sleeping.
 func fakeClock() envOpt {
 	var mu sync.Mutex
