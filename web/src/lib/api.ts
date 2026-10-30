@@ -673,7 +673,7 @@ export const api = {
   createDatabase: (
     org: string,
     project: string,
-    body: { name: string; kind: DatabaseKind; version?: string; link_to?: string[]; backup_hour?: number; memory_mb?: number },
+    body: { name: string; kind: DatabaseKind; version?: string; link_to?: string[]; backup_hour?: number; memory_mb?: number; replicas?: number },
   ) =>
     request<DatabaseView>(`${o(org)}/projects/${id(project)}/services`, {
       method: 'POST',
@@ -683,6 +683,7 @@ export const api = {
         ...(body.memory_mb ? { resources: { memory_mb: body.memory_mb } } : {}),
         link_to: body.link_to,
         backup_hour: body.backup_hour,
+        replicas: body.replicas,
       },
     }),
   links: (org: string, service: string) => request<DatabaseView>(`${o(org)}/services/${id(service)}/links`),

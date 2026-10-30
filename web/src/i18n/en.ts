@@ -1468,6 +1468,11 @@ export const en: Messages = {
   db: {
     kinds: { postgres: 'PostgreSQL', mysql: 'MySQL', redis: 'Redis', mongodb: 'MongoDB', libsql: 'libSQL' },
     newTitle: 'Add a database',
+    managedStartup: 'Berth manages database startup automatically. No startup command is needed.',
+    redisMode: 'Redis deployment mode',
+    redisHA: 'HA primary and replica (default, 2 members)',
+    redisSingle: 'Single member',
+    redisHAHint: 'Automatically configures replication, separate volumes and a stable connection address for rolling updates. Two members use two resource allocations; host failure resilience requires different nodes.',
     newSubtitle: 'Data lives in its own volume, passwords are generated, and the services you pick get a connection URL.',
     kind: 'Database',
     version: 'Version',

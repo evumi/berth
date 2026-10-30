@@ -104,7 +104,7 @@ function SettingsTab() {
         health: { path: v.healthPath.trim() },
         resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512 },
         // Only a changed argv goes out, so an untouched command is never rewritten.
-        command: commandPatch(svc.command, v.command),
+        command: svc.source.type === 'database' ? undefined : commandPatch(svc.command, v.command),
         ...(overlapChanged ? { volume_overlap: v.volumeOverlap } : {}),
       })
     },
@@ -188,7 +188,7 @@ function SettingsTab() {
               </Field>}</form.Field>
             </>
           ) : null}
-          <div className="sm:col-span-2">
+          {isDb ? <p className="sm:col-span-2 font-desc text-sm text-description">{t.db.managedStartup}</p> : <div className="sm:col-span-2">
             <form.Field name="command">
               {(f) => (
                 <Field label={t.wizard.command} hint={t.wizard.commandHint}>
@@ -196,7 +196,7 @@ function SettingsTab() {
                 </Field>
               )}
             </form.Field>
-          </div>
+          </div>}
         </div>
       </SettingsCard>
 

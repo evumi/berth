@@ -48,12 +48,13 @@ function NewDatabase() {
   const [touched, setTouched] = React.useState(false)
   const [links, setLinks] = React.useState<string[]>([])
   const [hour, setHour] = React.useState(3)
+  const [redisHA, setRedisHA] = React.useState(true)
   const meta = DB_META[kind]
   const taken = services.items.some((s) => s.slug === serviceSlug(name))
   const nameOk = RE.serviceName.test(name) && !taken
 
   const create = useMutation({
-    mutationFn: () => api.createDatabase(org, project, { name, kind, version: meta.version, link_to: links, backup_hour: hour }),
+    mutationFn: () => api.createDatabase(org, project, { name, kind, version: meta.version, link_to: links, backup_hour: hour, replicas: kind === 'redis' ? (redisHA ? 2 : 1) : undefined }),
     onSuccess: (db) => {
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
       toast(t.db.created(db.name))
@@ -142,6 +143,13 @@ function NewDatabase() {
               </Field>
             </div>
 
+            {kind === 'redis' && <Field label={t.db.redisMode} htmlFor="db-redis-mode" hint={redisHA ? t.db.redisHAHint : t.db.statefulBody}>
+              <NativeSelect id="db-redis-mode" value={redisHA ? 'ha' : 'single'} onChange={(e) => setRedisHA(e.target.value === 'ha')}>
+                <option value="ha">{t.db.redisHA}</option>
+                <option value="single">{t.db.redisSingle}</option>
+              </NativeSelect>
+            </Field>}
+
             <div className="flex flex-col gap-2">
               <div>
                 <div className="text-base font-medium text-title">{t.db.linkTo}</div>
@@ -196,8 +204,8 @@ function NewDatabase() {
                 <p className="font-desc text-base text-body">{t.db.privateNote}</p>
               </div>
               <div className="flex flex-wrap items-center gap-2 pl-6">
-                <Badge tone="warn">{t.db.statefulBadge}</Badge>
-                <span className="font-desc text-sm text-description">{kind === 'libsql' ? t.db.statefulBody : t.db.clusterCreateHint}</span>
+                <Badge tone={kind === 'redis' && redisHA ? 'neutral' : 'warn'}>{kind === 'redis' && redisHA ? t.db.rollingTitle : t.db.statefulBadge}</Badge>
+                <span className="font-desc text-sm text-description">{kind === 'redis' && redisHA ? t.db.rollingBody : kind === 'libsql' || kind === 'redis' ? t.db.statefulBody : t.db.clusterCreateHint}</span>
               </div>
             </div>
             {create.error != null && (

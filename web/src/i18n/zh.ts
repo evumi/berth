@@ -1454,6 +1454,11 @@ export const zh = {
   db: {
     kinds: { postgres: 'PostgreSQL', mysql: 'MySQL', redis: 'Redis', mongodb: 'MongoDB', libsql: 'libSQL' },
     newTitle: '添加数据库',
+    managedStartup: '启动方式由 Berth 自动管理，无需填写启动命令。',
+    redisMode: 'Redis 部署模式',
+    redisHA: 'HA 主从（默认，2 个成员）',
+    redisSingle: '单成员',
+    redisHAHint: '自动配置主从复制、独立数据卷和稳定连接地址，支持滚动更新。两个成员会占用两份资源；整机故障容灾需要部署到不同节点。',
     newSubtitle: '数据保存在专用的数据卷里，密码自动生成，并自动告诉你选中的服务怎么连接。',
     kind: '数据库类型',
     version: '版本',
