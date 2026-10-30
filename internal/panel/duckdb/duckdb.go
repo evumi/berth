@@ -76,8 +76,13 @@ func Normalize(svc *core.Service) error {
 		return invalid("handoff", "unsupported ownership protocol")
 	}
 	if d.Handoff == "evumi-v1" {
-		if svc.Source.Image != "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60" || !slices.Equal(svc.Command, []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}) {
-			return invalid("handoff", "evumi-v1 requires the reviewed Evumi 0.2.10 object-storage analytics entrypoint")
+		// Keep the previous reviewed digest valid for existing installations and rollback.
+		reviewed := slices.Contains([]string{
+			"ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60", // 0.2.10
+			"ghcr.io/evumi/evumi@sha256:ed1f826a8de8420d9878668fbfcf9d606596cf1f0edbabe1f6e6538ccd901a6b", // 0.2.12
+		}, svc.Source.Image)
+		if !reviewed || !slices.Equal(svc.Command, []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}) {
+			return invalid("handoff", "evumi-v1 requires a reviewed Evumi object-storage image digest and analytics entrypoint")
 		}
 		if !svc.VolumeOverlap || svc.Replicas != 1 || (svc.Strategy != core.StrategyBlueGreen && svc.Strategy != core.StrategyRolling) || svc.Port < 1 || svc.Health.Path != "/_evumi/ready" || svc.StopGrace < 60 {
 			return invalid("handoff", "evumi-v1 requires volume overlap, one replica, bluegreen or rolling, an HTTP port, /_evumi/ready and at least 60 seconds stop grace")

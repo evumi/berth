@@ -230,3 +230,19 @@ func TestExplicitHandoff(t *testing.T) {
 		t.Fatal("protocol changed on deployed storage")
 	}
 }
+
+func TestUpdatedHandoffImage(t *testing.T) {
+	s := handoffService()
+	s.Source.Image = "ghcr.io/evumi/evumi@sha256:ed1f826a8de8420d9878668fbfcf9d606596cf1f0edbabe1f6e6538ccd901a6b"
+	vars := map[string]string{"EVUMI_HANDOFF": "1", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.2.10", "EVUMI_HANDOFF_BOOTSTRAP": "0", "INTERNAL_API_SECRET": strings.Repeat("s", 32)}
+	if err := ValidateHandoff(&s, s.Source.Image, vars); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateHandoff(&s, "ghcr.io/evumi/evumi:0.2.12-object-storage", vars); err == nil {
+		t.Fatal("mutable tag bypassed digest review")
+	}
+	s.Command = []string{"bun", "run", "apps/server/src/index.ts"}
+	if err := ValidateHandoff(&s, s.Source.Image, vars); err == nil {
+		t.Fatal("wrong entrypoint accepted")
+	}
+}

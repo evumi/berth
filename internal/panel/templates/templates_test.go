@@ -113,7 +113,7 @@ func TestEveryTemplateImports(t *testing.T) {
 				if v.Required {
 					given[v.Key] = "https://example.com"
 					if v.Key == "EVUMI_VERSION" {
-						given[v.Key] = "0.2.10"
+						given[v.Key] = "0.2.12"
 					}
 				}
 			}
@@ -290,7 +290,7 @@ func TestEvumiDuckDB(t *testing.T) {
 		t.Fatal("no analytics service")
 		return core.Service{}
 	}
-	base := map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.10"}
+	base := map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}
 
 	ms, org, p, env, in := setup(t)
 	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, base, false)
@@ -383,7 +383,7 @@ func TestRolloutRequiresExplicitVolumeOverlap(t *testing.T) {
 	tpl.Rollouts = map[string]Rollout{"app": {Strategy: core.StrategyBlueGreen}}
 	_, org, p, _, in := setup(t)
 	_, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl,
-		map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.10"}, true)
+		map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}, true)
 	if !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("missing overlap contract: %v", err)
 	}
@@ -411,7 +411,7 @@ func TestEvumiProjectProductionVariables(t *testing.T) {
 	in.Importer.Secrets = box
 	in.Databases.Secrets = box
 	tpl, _ := Get("evumi")
-	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.10"}, false)
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,13 +498,13 @@ func TestEvumiProjectProductionVariables(t *testing.T) {
 
 func TestEvumiRejectsUnsafeHandoffInputs(t *testing.T) {
 	for _, tc := range []struct{ key, value string }{
-		{"EVUMI_VERSION", "0.2.7"}, {"EVUMI_HANDOFF", "0"}, {"EVUMI_HANDOFF_COMPATIBILITY", "bad identifier"},
+		{"EVUMI_VERSION", "0.2.7"}, {"EVUMI_VERSION", "0.2.10"}, {"EVUMI_VERSION", "0.2.11"}, {"EVUMI_HANDOFF", "0"}, {"EVUMI_HANDOFF_COMPATIBILITY", "bad identifier"},
 		{"EVUMI_HANDOFF_BOOTSTRAP", "yes"}, {"INTERNAL_API_SECRET", "short"},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			_, org, p, _, in := setup(t)
 			tpl, _ := Get("evumi")
-			vars := map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.10", tc.key: tc.value}
+			vars := map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12", tc.key: tc.value}
 			if _, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl, vars, true); !errors.Is(err, core.ErrInvalid) {
 				t.Fatalf("unsafe handoff accepted: %v", err)
 			}

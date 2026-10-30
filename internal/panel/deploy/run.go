@@ -1309,7 +1309,9 @@ func (r *run) healthWithin(ctx context.Context, inst *core.Instance, startTimeou
 		switch hr := res.GetHealth(); {
 		case err != nil:
 			r.logf(ctx, "Instance %s: health check did not complete after %s: %s", short, since(start), err)
-		case hr != nil && !hr.GetHealthy():
+		case hr == nil:
+			r.logf(ctx, "Instance %s failed its health check after %s: missing health result.", short, since(start))
+		case !hr.GetHealthy():
 			r.logf(ctx, "Instance %s failed its health check after %s: %s", short, since(start), hr.GetDetail())
 		default:
 			r.logf(ctx, "Instance %s is healthy (%s).", short, since(start))
@@ -1320,7 +1322,10 @@ func (r *run) healthWithin(ctx context.Context, inst *core.Instance, startTimeou
 			}
 			return fmt.Errorf("instance %s failed its health check: %w", inst.ID, err)
 		}
-		if hr := res.GetHealth(); hr != nil && !hr.GetHealthy() {
+		if res.GetHealth() == nil {
+			return fmt.Errorf("instance %s failed its health check: missing health result", inst.ID)
+		}
+		if hr := res.GetHealth(); !hr.GetHealthy() {
 			detail := hr.GetDetail()
 			if detail == "" {
 				detail = "no details"

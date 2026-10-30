@@ -168,6 +168,41 @@ func TestHealthFailureLeavesRoutesAndScrubs(t *testing.T) {
 	}
 }
 
+func TestMissingHealthResultCannotPublishCandidate(t *testing.T) {
+	for _, wrongKind := range []bool{false, true} {
+		t.Run(fmt.Sprint("wrong-kind=", wrongKind), func(t *testing.T) {
+			e := newTestEnv(t, 1)
+			e.service("svc_api", nil)
+			old := e.queue("svc_api", nil)
+			e.wait(old.ID, core.DeployLive)
+			e.agents.reset()
+			e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+				if m.GetHealth() == nil {
+					return nil, nil, false
+				}
+				res := okRes(m)
+				if wrongKind {
+					res.Result = &agentpb.CommandResult_Run{Run: &agentpb.RunContainerResult{}}
+				}
+				return res, nil, true
+			})
+			next := e.queue("svc_api", nil)
+			got := e.wait(next.ID, core.DeployFailed)
+			if !strings.Contains(got.Error, "missing health result") {
+				t.Fatalf("error = %q", got.Error)
+			}
+			if e.dep(old.ID).Status != core.DeployLive || e.routed("svc_api")[old.ID] != 1 || len(e.agents.cmds("routes")) != 0 {
+				t.Fatal("unverified candidate replaced the serving version")
+			}
+			for _, i := range e.instances(next.ID) {
+				if i.State != core.InstanceFailed {
+					t.Fatalf("candidate state = %s", i.State)
+				}
+			}
+		})
+	}
+}
+
 func TestGitBuild(t *testing.T) {
 	e := newTestEnv(t, 2)
 	e.service("svc_app", func(s *core.Service) {

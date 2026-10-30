@@ -240,7 +240,8 @@ previous live deployment once the new one is live.
    in a row, or fails after `start_timeout` (or at once when the container exits). Any instance
    failing → stop new instances, deployment `failed`, routes untouched. The whole start-up
    check runs on the agent (one `CheckHealth` command, one result), so no probe pays a panel
-   round trip.
+   round trip. A successful command acknowledgement without an explicit `HealthResult` is
+   a failed start-up check, never proof that the candidate is ready.
    - **Probe**: a database service gets an engine probe (`CheckHealth.probe`, from
      `databases.HealthProbe`): Postgres a StartupMessage, ready on an authentication request,
      not ready on SQLSTATE 57P03 (starting up, recovering, shutting down), like `pg_isready`;
@@ -1623,12 +1624,14 @@ the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker
   Catalog `rollouts` supplies per-Compose-service `strategy`, `volume_overlap` and optional
   `health_path` before import validation; ordinary Compose imports keep their conservative defaults.
   Evumi's app uses `bluegreen`, one replica, and explicit volume overlap on its pinned node.
-  The published `v0.2.10` source (`f4c448b7faedbf4b11f07a20321ddb7e95891628`)
+  The published `v0.2.12` source (`0bd47402da3a0e8b0aab2250d73cd804083b790b`)
   implements `serveWithHandoff` for both processes; the object-storage image extends the same
   base image; that commit's release workflow succeeded. The template accepts only reviewed
-  version `0.2.10` for overlap, with immutable base/object-storage digests from release
-  workflow `40915190434` pinned in the catalog; new versions require a protocol/compatibility review before
-  extending the allowlist. Older local app source can lack this protocol.
+  version `0.2.12` for overlap, with immutable base/object-storage digests from release
+  workflow `41026630401` pinned in the catalog; new versions require a protocol/compatibility review before
+  extending the allowlist. The previous 0.2.10 object-storage digest remains accepted for
+  existing managed DuckDB services and explicit rollback; new template installs use 0.2.12.
+  Older local app source can lack this protocol.
   Both services receive `EVUMI_HANDOFF=1`, a reviewed `EVUMI_HANDOFF_COMPATIBILITY`, and the
   same internal secret. Each service owns a separate directory in its own persistent volume:
   `.app-ownership` beside control SQLite, `.analytics-ownership` below analytics data.
@@ -1638,7 +1641,10 @@ the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker
   require operator isolation/recovery, never an automatic takeover. Old HTTP instances forward
   to the private container address of the current owner on the same node/environment bridge.
   `/_evumi/ready` becomes healthy only after the instance has owned an opened runtime, and stays
-  healthy as a forwarding standby; it is not continuous remote-owner or queue health monitoring.
+  healthy as a forwarding standby only while an authenticated probe confirms the current
+  owner identity and availability. It does not check queue health; `/health/ready` additionally
+  runs the application dependency check. Concurrent candidates wait for admission instead of
+  treating an in-progress transfer as permanent failure.
   This explicit HTTP path avoids importing Bun's Compose health command as TCP readiness.
   Use bootstrap `1` only on a fresh install with no legacy writer; after both initial deployments
   are ready, set the project production bootstrap to `0`. Never enable handoff over an active

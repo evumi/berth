@@ -462,8 +462,8 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		if r, ok := t.Rollouts[p.ComposeName]; ok {
 			if t.ID == "evumi" && r.VolumeOverlap {
 				values := p.Values()
-				if vars["EVUMI_VERSION"] != "0.2.10" || duckdb.ValidateHandoffSettings(values) != nil {
-					return nil, nil, nil, &InputError{"variables", "Evumi overlap requires reviewed release 0.2.10, handoff enabled, a compatibility identifier, bootstrap 0 or 1, and an internal secret of at least 32 characters"}
+				if vars["EVUMI_VERSION"] != "0.2.12" || duckdb.ValidateHandoffSettings(values) != nil {
+					return nil, nil, nil, &InputError{"variables", "Evumi overlap requires reviewed release 0.2.12, handoff enabled, a compatibility identifier, bootstrap 0 or 1, and an internal secret of at least 32 characters"}
 				}
 			}
 			p.Service.VolumeOverlap = r.VolumeOverlap

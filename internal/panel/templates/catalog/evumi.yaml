@@ -48,9 +48,9 @@ duckdb:
 variables:
   - key: EVUMI_VERSION
     description:
-      en: Published Evumi version with both base and object-storage images implementing the handoff protocol (verified source in 0.2.10). Review storage and queue compatibility before changing versions.
-      zh: 已发布且基础镜像与 object-storage 镜像均包含交接协议的版本（已核对 0.2.10 源码）。修改版本前须审核存储及队列兼容性。
-    default: "0.2.10"
+      en: Published Evumi version with both base and object-storage images implementing the handoff protocol (verified source in 0.2.12). Review storage and queue compatibility before changing versions.
+      zh: 已发布且基础镜像与 object-storage 镜像均包含交接协议的版本（已核对 0.2.12 源码）。修改版本前须审核存储及队列兼容性。
+    default: "0.2.12"
     required: true
   - key: EVUMI_HANDOFF
     description:
@@ -129,7 +129,7 @@ variables:
 compose: |
   services:
     app:
-      image: ghcr.io/evumi/evumi@sha256:76f71f306af389ec634dc7e03ee8846d78aa6ef704e0c6c7e8a9fca1bf68ce41
+      image: ghcr.io/evumi/evumi@sha256:5dc4266800b73c5f8622591b82c5e80ebb673fa782c8a7a7969527381b07d302
       ports: ["8787"]
       environment:
         APP_URL: ${APP_URL}
@@ -155,7 +155,7 @@ compose: |
       stop_grace_period: 60s
       mem_limit: 256m
     analytics:
-      image: ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60
+      image: ghcr.io/evumi/evumi@sha256:ed1f826a8de8420d9878668fbfcf9d606596cf1f0edbabe1f6e6538ccd901a6b
       command: ["bun", "--smol", "run", "apps/analytics/src/index.ts"]
       expose: ["8788"]
       environment:
