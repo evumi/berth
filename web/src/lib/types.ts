@@ -140,6 +140,8 @@ export type EnvKind = 'production' | 'preview'
 export type EnvStatus = 'active' | 'sleeping' | 'pending_approval' | 'archiving' | 'archived' | 'deleted'
 
 export interface Environment {
+  dns_code?: string
+  capability_scope?: boolean
   id: string
   org_id: string
   project_id: string

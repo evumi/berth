@@ -37,6 +37,15 @@ function flag(name: string, fallback: string): string {
   if (p) sessionStorage.setItem(`berth_mock_${name}`, p)
   return sessionStorage.getItem(`berth_mock_${name}`) ?? fallback
 }
+// ?envnames=long exercises short codes and legacy labels without changing normal fixtures.
+if (flag('envnames', 'default') === 'long') {
+  const preview = F.environments.find(e => e.id === 'env_shop_pr42')!
+  Object.assign(preview, { name: 'env_resources_prj_g7yp5n6cw2v4ypu3sxsa', dns_code: 'pvwabc', pr_number: undefined, branch: 'feature/' + 'long-branch-name-'.repeat(8) })
+  const legacy = F.environments.find(e => e.id === 'env_shop_pr45')!
+  Object.assign(legacy, { name: 'legacy-preview-' + 'long-environment-name-'.repeat(8), pr_number: undefined })
+  F.projects.find(p => p.id === 'prj_shop')!.name = 'rolling-whoami-' + 'long-project-name-'.repeat(8)
+  F.services.find(s => s.id === 'svc_web')!.name = 'rolling-whoami-' + 'long-service-name-'.repeat(8)
+}
 if(flag('preview','default')==='archived'){const e=F.environments.find(e=>e.id==='env_shop_pr38');if(e)e.status='archived'}
 const ghMode = flag('gh', 'connected')
 const logsDown = flag('logs', 'up') === 'down'

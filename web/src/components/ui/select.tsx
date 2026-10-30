@@ -92,7 +92,7 @@ const SingleSelect = React.forwardRef<HTMLSelectElement, SelectProps>(function S
     if (option.hidden) return null
     return <SelectPrimitive.Item key={`${option.value}-${index}`} value={`option:${option.value}`} data-value={option.value} disabled={option.disabled}
       className="relative my-0.5 flex min-h-9 cursor-default select-none items-center gap-2 rounded-sm py-2 pl-2 pr-9 text-base text-title outline-none focus-visible:shadow-none data-[state=checked]:bg-fill-weak data-[highlighted]:bg-fill-weak data-[state=checked]:data-[highlighted]:bg-fill data-[disabled]:pointer-events-none data-[disabled]:text-disabled">
-      <SelectPrimitive.ItemText><span className="break-words">{option.label}</span></SelectPrimitive.ItemText>
+      <SelectPrimitive.ItemText className="min-w-0 [overflow-wrap:anywhere]">{option.label}</SelectPrimitive.ItemText>
       <SelectPrimitive.ItemIndicator className="absolute right-2 flex size-5 items-center justify-center"><Check aria-hidden className="size-4" strokeWidth={1.8} /></SelectPrimitive.ItemIndicator>
     </SelectPrimitive.Item>
   }
@@ -114,7 +114,8 @@ const SingleSelect = React.forwardRef<HTMLSelectElement, SelectProps>(function S
         className={cn(triggerBase, 'group flex items-center justify-between gap-2 px-3 text-left data-[state=open]:border-focus aria-invalid:data-[state=open]:border-danger', inputSize === 'sm' ? 'h-8' : inputSize === 'md' ? 'h-9' : 'h-10',
           appearance === 'chip' && 'h-8 w-auto max-w-full gap-1.5 rounded-full border-border-light bg-surface pl-3 pr-2.5 text-sm font-medium shadow-xs enabled:hover:border-border enabled:hover:bg-fill-weak data-[state=open]:border-border data-[state=open]:bg-fill-weak')}>
         {leading && <span aria-hidden className="flex shrink-0 items-center gap-1.5">{leading}</span>}
-        <SelectPrimitive.Value className="min-w-0 flex-1 truncate">{selected?.label ?? ' '}</SelectPrimitive.Value>
+        {/* Radix Value discards className; the wrapper owns text truncation. */}
+        <span className="min-w-0 flex-1 truncate"><SelectPrimitive.Value>{selected?.label ?? ' '}</SelectPrimitive.Value></span>
         <SelectPrimitive.Icon asChild><ChevronDown aria-hidden strokeWidth={1.8} className="size-4 shrink-0 text-helper transition-transform duration-200 ease-out group-data-[state=open]:rotate-180 group-disabled:text-disabled motion-reduce:transition-none" /></SelectPrimitive.Icon>
       </SelectPrimitive.Trigger>
       <SelectPrimitive.Portal>

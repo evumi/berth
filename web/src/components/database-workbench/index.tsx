@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox, Input } from '@/components/ui/input'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { SqlEditor } from './sql-editor'
+import { envLabel } from '@/components/preview'
 
 type Position = { collection?: string; schema?: string; offset?: number; cursor?: string }
 const copy = {
@@ -61,7 +62,8 @@ export type DatabaseSource = {
 }
 
 export function DatabaseWorkbench({ org, service, environment, owner, source }: { org: string; service: Pick<Service, 'id' | 'name'> & { source: { database_kind?: string } }; environment: Environment; owner: boolean; source?: DatabaseSource }) {
-  const h = useT().databaseData, w = copy[useLang()]
+  const t = useT()
+  const h = t.databaseData, w = copy[useLang()]
   const [tablesOpen, setTablesOpen] = React.useState(false)
   const [tableFocus, setTableFocus] = React.useState(0)
   const [tab, setTab] = React.useState<'data' | 'sql'>('data')
@@ -267,7 +269,7 @@ export function DatabaseWorkbench({ org, service, environment, owner, source }: 
           <Tabs.List className="flex h-10 shrink-0" aria-label={w.database}>{(['data', 'sql'] as const).map((name) => <Tabs.Trigger key={name} value={name} className="h-full border-b-2 border-transparent px-3 text-xs text-description hover:text-title aria-selected:border-title aria-selected:text-title">{w[name]}</Tabs.Trigger>)}</Tabs.List>
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-description">{tab === 'data' ? position.collection : service.source.database_kind}</span>
           {tab === 'data' && position.collection && <button className={toolButton} aria-label={w.refresh} title={w.refresh} disabled={!!busy || retrySeconds > 0} onClick={() => void load(position)}><RefreshCw className={`size-3.5 ${busy === 'data' ? 'animate-spin' : ''}`} /></button>}
-          <span className="hidden truncate text-xs text-helper sm:block">{environment.name}</span>
+          <span className="hidden truncate text-xs text-helper sm:block">{envLabel(t, environment)}</span>
           <details className="relative"><summary className="cursor-pointer list-none px-2 text-xs text-helper" aria-label={w.help}>?</summary><div className="absolute right-0 top-7 z-20 w-72 max-w-[calc(100vw-3rem)] max-h-80 overflow-auto rounded bg-surface p-3 text-xs leading-relaxed text-description shadow-lg"><p>{w.temporary}</p><p className="mt-2">{tab === 'sql' ? w.hint : h.hint}</p>{tab === 'sql' && <p className="mt-2">{w.subset}</p>}</div></details>
         </div>
         {writeUnknown && <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-border-light bg-danger-bg px-3 py-2 text-xs text-danger-fg"><span className="flex-1">{w.unknown}</span><button className={toolButton} onClick={() => setWriteUnknown(false)}>{w.acknowledge}</button></div>}
@@ -292,7 +294,7 @@ export function DatabaseWorkbench({ org, service, environment, owner, source }: 
     </div>
     <Dialog open={tablesOpen} onOpenChange={setTablesOpen}><DialogContent title={w.tables}><div className="flex max-h-[65dvh] flex-col">{tableList}</div></DialogContent></Dialog>
     <Dialog open={confirm} onOpenChange={(open) => { if (!open) resetConfirmation() }}><DialogContent title={w.confirm} description={w.warning} footer={<><Button onClick={resetConfirmation}>{w.cancel}</Button><Button variant="danger" disabled={!accepted || (production && (confirmService !== service.name || confirmEnvironment !== environment.name))} onClick={() => void execute()}>{w.execute}</Button></>}>
-      <p className="mb-3 break-all text-sm font-medium">{service.name} · {environment.name}</p><pre className="max-h-40 overflow-auto rounded-md bg-fill-weak p-3 font-mono text-xs">{sql}</pre>
+      <p className="mb-3 break-all text-sm font-medium">{service.name} · {envLabel(t, environment)}</p><pre className="max-h-40 overflow-auto rounded-md bg-fill-weak p-3 font-mono text-xs">{sql}</pre>
       {production && <div className="mt-4 space-y-3"><p className="text-sm text-danger-fg">{w.production}</p><label className="block text-sm">{w.service}: {service.name}<Input aria-label={w.service} value={confirmService} onChange={(event) => setConfirmService(event.target.value)} autoComplete="off" /></label><label className="block text-sm">{w.environment}: {environment.name}<Input aria-label={w.environment} value={confirmEnvironment} onChange={(event) => setConfirmEnvironment(event.target.value)} autoComplete="off" /></label></div>}
       <label className="mt-4 flex items-start gap-2 text-sm"><Checkbox checked={accepted} onChange={(event) => setAccepted(event.target.checked)} />{w.accept}</label>
     </DialogContent></Dialog>

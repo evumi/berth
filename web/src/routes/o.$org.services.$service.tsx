@@ -101,7 +101,7 @@ function ServiceLayout() {
         <span className="truncate">{project.name}</span>
       </Link>
       <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-        <div className="flex min-w-0 items-center gap-3.5">
+        <div className="flex min-w-0 flex-1 items-center gap-3.5">
           <SourceIcon service={svc} className="size-11 rounded-full bg-surface shadow-xs [&_svg]:size-5" />
           <div className="flex min-w-0 flex-col gap-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -110,15 +110,15 @@ function ServiceLayout() {
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm text-description">
               <SourceLine source={svc.source} className="text-sm text-description [&_svg]:size-3.5" />
-              <span className="inline-flex items-center gap-1.5">
+              <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
                 <Layers className="size-3.5 shrink-0" />
-                {envLabel(t, env)}
+                <span className="truncate" title={envLabel(t, env)}>{envLabel(t, env)}</span>
               </span>
             </div>
           </div>
         </div>
         {!onDeploymentDetail && (
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex min-w-0 max-w-full shrink-0 items-center gap-2">
             {envs.length > 1 && (
               <NativeSelect
                 inputSize="md"
@@ -135,7 +135,7 @@ function ServiceLayout() {
                   }
                   navigate({ to: '.', search: id === envs.find((x) => x.kind === 'production')?.id ? {} : { env: id }, replace: true })
                 }}
-                className="min-w-0 flex-1 md:w-48 md:flex-none"
+                className="w-40 min-w-0 shrink md:w-48"
               >
                 {envs.map((e) => (
                   <option key={e.id} value={e.id}>
