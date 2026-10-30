@@ -10,6 +10,7 @@ import { can, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { Dot, PageHeader, statusTone } from '@/components/common'
 import { SourceIcon, SourceLine } from '@/components/source'
+import { visibleEnvs } from '@/components/preview'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Field, IconInput, Input } from '@/components/ui/input'
@@ -125,7 +126,7 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
   const lang = useLang()
   const [services, envs] = useQueries({ queries: [q.services(org, project.id), q.environments(org, project.id)] })
   const prod = envs.data?.items.find((e) => e.kind === 'production')
-  const previews = envs.data?.items.filter((e) => e.kind === 'preview' && e.status !== 'deleted').length ?? 0
+  const previews = visibleEnvs(envs.data?.items ?? []).filter((e) => e.kind === 'preview').length
   const items = services.data?.items ?? []
   const st = items.map((s) => (prod ? serviceStatusFor(s, prod.id) : undefined))
   const statuses: (DeployStatus | 'none')[] = st.map((x) => x?.status ?? 'none')

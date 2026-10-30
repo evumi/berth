@@ -16,11 +16,16 @@ import { Card, Tile } from './ui/card'
 import { toast } from './ui/feedback'
 import { Tooltip } from './ui/menu'
 
-/** Production first, then live previews newest PR first. Deleted previews are never shown. */
+// Older responses may omit capability_scope; the internal ID is still reserved.
+function isResourceScope(e: Environment): boolean {
+  return !!e.capability_scope || e.id.startsWith('env_resources_') || e.name.startsWith('env_resources_')
+}
+
+/** Production first, then live deployment previews newest PR first. */
 export function visibleEnvs(envs: Environment[]): Environment[] {
-  const prod = envs.filter((e) => e.kind === 'production')
+  const prod = envs.filter((e) => e.kind === 'production' && !isResourceScope(e))
   const previews = envs
-    .filter((e) => e.kind === 'preview' && e.status !== 'deleted')
+    .filter((e) => e.kind === 'preview' && e.status !== 'deleted' && !isResourceScope(e))
     .sort((a, b) => (b.pr_number ?? 0) - (a.pr_number ?? 0))
   return [...prod, ...previews]
 }
@@ -256,7 +261,7 @@ export function PreviewList({
 }) {
   const t = useT()
   const lang = useLang()
-  const previews = envs.filter((e) => e.kind === 'preview' && e.status !== 'deleted')
+  const previews = visibleEnvs(envs).filter((e) => e.kind === 'preview')
   if (!previews.length && !enabled) return null
   return (
     <section id="previews" className="flex scroll-mt-16 flex-col gap-3">
