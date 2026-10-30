@@ -51,9 +51,10 @@ type Variable struct {
 // Database is the template's managed database. Its credentials are available to the compose
 // file as ${DB_HOST}, ${DB_PORT}, ${DB_USER}, ${DB_PASSWORD}, ${DB_NAME} and ${DB_URL}.
 type Database struct {
-	Name   string   `yaml:"name" json:"name"`
-	Kind   string   `yaml:"kind" json:"kind"`
-	LinkTo []string `yaml:"link_to" json:"link_to"`
+	Name     string   `yaml:"name" json:"name"`
+	Kind     string   `yaml:"kind" json:"kind"`
+	Replicas int      `yaml:"replicas,omitempty" json:"replicas,omitempty"`
+	LinkTo   []string `yaml:"link_to" json:"link_to"`
 }
 
 // DuckDB gives one compose service an embedded DuckDB database (core.Service.DuckDB). R2
@@ -81,32 +82,44 @@ func (r *DuckDBR2) keys() []string {
 	return []string{r.Bucket, r.Endpoint, r.Region, r.Prefix, r.AccessKeyID, r.SecretAccessKey}
 }
 
+// Rollout supplies Berth settings that Compose cannot express. VolumeOverlap is an
+// application contract: use it only when old and new processes can share the volumes.
+type Rollout struct {
+	Strategy      core.Strategy `yaml:"strategy" json:"strategy"`
+	VolumeOverlap bool          `yaml:"volume_overlap,omitempty" json:"volume_overlap,omitempty"`
+	HealthPath    string        `yaml:"health_path,omitempty" json:"health_path,omitempty"`
+}
+
 // Template is one catalog entry.
 type Template struct {
-	ID             string     `yaml:"id" json:"id"`
-	Kind           string     `yaml:"kind,omitempty" json:"kind"`
-	Repo           string     `yaml:"repo,omitempty" json:"repo,omitempty"`
-	Branch         string     `yaml:"branch,omitempty" json:"branch,omitempty"`
-	Subdir         string     `yaml:"subdir,omitempty" json:"subdir,omitempty"`
-	WorkerDatabase string     `yaml:"worker_database,omitempty" json:"worker_database,omitempty"`
-	Name           string     `yaml:"name" json:"name"`
-	Description    Text       `yaml:"description" json:"description"`
-	Icon           string     `yaml:"icon" json:"icon"`
-	Website        string     `yaml:"website" json:"website,omitempty"`
-	Database       *Database  `yaml:"database,omitempty" json:"database,omitempty"`
-	DuckDB         *DuckDB    `yaml:"duckdb,omitempty" json:"duckdb,omitempty"`
-	Variables      []Variable `yaml:"variables" json:"variables"`
-	Compose        string     `yaml:"compose" json:"-"`
+	ID             string             `yaml:"id" json:"id"`
+	Kind           string             `yaml:"kind,omitempty" json:"kind"`
+	Repo           string             `yaml:"repo,omitempty" json:"repo,omitempty"`
+	Branch         string             `yaml:"branch,omitempty" json:"branch,omitempty"`
+	Subdir         string             `yaml:"subdir,omitempty" json:"subdir,omitempty"`
+	WorkerDatabase string             `yaml:"worker_database,omitempty" json:"worker_database,omitempty"`
+	Name           string             `yaml:"name" json:"name"`
+	Description    Text               `yaml:"description" json:"description"`
+	Icon           string             `yaml:"icon" json:"icon"`
+	Website        string             `yaml:"website" json:"website,omitempty"`
+	Database       *Database          `yaml:"database,omitempty" json:"database,omitempty"`
+	DuckDB         *DuckDB            `yaml:"duckdb,omitempty" json:"duckdb,omitempty"`
+	Rollouts       map[string]Rollout `yaml:"rollouts,omitempty" json:"rollouts,omitempty"`
+	// ProjectVariables are lifted from Compose into production's project scope.
+	ProjectVariables []string   `yaml:"project_variables,omitempty" json:"project_variables,omitempty"`
+	Variables        []Variable `yaml:"variables" json:"variables"`
+	Compose          string     `yaml:"compose" json:"-"`
 	// Services are the compose service names (filled at load).
 	Services []string `yaml:"-" json:"services"`
 }
 
 var (
-	loadOnce sync.Once
-	catalog  []Template
-	loadErr  error
-	idRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
-	imageTag = regexp.MustCompile(`image:\s*["']?([^\s"']+)`)
+	loadOnce             sync.Once
+	catalog              []Template
+	loadErr              error
+	idRe                 = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
+	imageTag             = regexp.MustCompile(`image:\s*["']?([^\s"']+)`)
+	handoffCompatibility = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 )
 
 // All returns the catalog sorted by id. It panics if the embedded catalog is broken (the
@@ -165,6 +178,15 @@ func load(fsys fs.FS) ([]Template, error) {
 				return nil, fmt.Errorf("template %s: image %s must have a pinned tag", t.ID, ref)
 			}
 		}
+		for _, key := range t.ProjectVariables {
+			found := false
+			for _, v := range t.Variables {
+				found = found || v.Key == key
+			}
+			if !found || key == "REDIS_URL" {
+				return nil, fmt.Errorf("template %s: project variable %s must be a declared input, not a database link", t.ID, key)
+			}
+		}
 		for _, v := range t.Variables {
 			switch v.Generate {
 			case "", "password", "secret", "uuid", "base64":
@@ -185,6 +207,25 @@ func load(fsys fs.FS) ([]Template, error) {
 			t.Services = append(t.Services, s)
 		}
 		sort.Strings(t.Services)
+		if t.Database != nil && (t.Database.Replicas < 0 || t.Database.Replicas > databases.MaxMembers ||
+			(t.Database.Replicas > 1 && !databases.Clustered(t.Database.Kind)) ||
+			(t.Database.Kind == "mongodb" && t.Database.Replicas == 2)) {
+			return nil, fmt.Errorf("template %s: invalid database replicas", t.ID)
+		}
+		for name, r := range t.Rollouts {
+			if _, ok := doc.Services[name]; !ok {
+				return nil, fmt.Errorf("template %s: rollout service %s is missing", t.ID, name)
+			}
+			if r.Strategy != core.StrategyBlueGreen && r.Strategy != core.StrategyRolling && r.Strategy != core.StrategyRecreate {
+				return nil, fmt.Errorf("template %s: invalid rollout strategy for %s", t.ID, name)
+			}
+			if r.HealthPath != "" && !strings.HasPrefix(r.HealthPath, "/") {
+				return nil, fmt.Errorf("template %s: rollout health path must start with /", t.ID)
+			}
+			if t.DuckDB != nil && t.DuckDB.Service == name && (r.VolumeOverlap || r.Strategy != core.StrategyRecreate) {
+				return nil, fmt.Errorf("template %s: DuckDB owner must use recreate without volume overlap", t.ID)
+			}
+		}
 		if err := validateDuckDB(&t); err != nil {
 			return nil, fmt.Errorf("template %s: %w", t.ID, err)
 		}
@@ -379,6 +420,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		db = &core.Service{ID: ids.NewService(org.Slug), Name: t.Database.Name, Slug: compose.Slugify(t.Database.Name), ProjectID: projectID,
 			Source: core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name}}
 		db.Resources.MemoryMB = k.MemoryMB
+		db.Replicas = t.Database.Replicas
 		db.Defaults()
 		if err := databases.Normalize(db); err != nil {
 			return nil, nil, nil, err
@@ -412,6 +454,26 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	plan, err := compose.Parse(ctx, []byte(t.Compose), compose.Options{Env: env})
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	for _, p := range plan.Services {
+		if r, ok := t.Rollouts[p.ComposeName]; ok {
+			if t.ID == "evumi" && r.VolumeOverlap {
+				values := p.Values()
+				if vars["EVUMI_VERSION"] != "0.2.10" || values["EVUMI_HANDOFF"] != "1" || !handoffCompatibility.MatchString(values["EVUMI_HANDOFF_COMPATIBILITY"]) ||
+					(values["EVUMI_HANDOFF_BOOTSTRAP"] != "0" && values["EVUMI_HANDOFF_BOOTSTRAP"] != "1") || len(values["INTERNAL_API_SECRET"]) < 32 {
+					return nil, nil, nil, &InputError{"variables", "Evumi overlap requires reviewed release 0.2.10, handoff enabled, a compatibility identifier, bootstrap 0 or 1, and an internal secret of at least 32 characters"}
+				}
+			}
+			p.Service.VolumeOverlap = r.VolumeOverlap
+			p.Service.Strategy = r.Strategy
+			if r.HealthPath != "" {
+				p.Service.Health.Path = r.HealthPath
+			}
+			p.Service.Defaults()
+			if p.Service.Strategy != r.Strategy {
+				return nil, nil, nil, fmt.Errorf("template %s: rollout for %s needs volume_overlap: %w", t.ID, p.ComposeName, core.ErrInvalid)
+			}
+		}
 	}
 	if err := t.applyDuckDB(plan, vars); err != nil {
 		return nil, nil, nil, err
@@ -470,6 +532,61 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 		return res, nil
 	}
 	err = in.Store.Tx(ctx, func(tx store.Store) error {
+		os := tx.Org(orgID)
+		if len(t.ProjectVariables) > 0 {
+			envs, err := os.Environments(ctx, projectID)
+			if err != nil {
+				return err
+			}
+			prodID := ""
+			for _, e := range envs {
+				if e.Kind == core.EnvProduction {
+					prodID = e.ID
+				}
+			}
+			if prodID == "" {
+				return core.ErrNotFound
+			}
+			existing, err := os.Variables(ctx, prodID)
+			if err != nil {
+				return err
+			}
+			for _, key := range t.ProjectVariables {
+				var value string
+				found := false
+				for _, p := range plan.Services {
+					if val, ok := p.Values()[key]; ok {
+						if found && val != value {
+							return fmt.Errorf("project variable %s differs across services: %w", key, core.ErrInvalid)
+						}
+						value, found = val, true
+					}
+					keys := p.Variables[:0]
+					for _, k := range p.Variables {
+						if k != key {
+							keys = append(keys, k)
+						}
+					}
+					p.Variables = keys
+				}
+				if !found {
+					return fmt.Errorf("project variable %s is absent from Compose: %w", key, core.ErrInvalid)
+				}
+				// Installing into a populated project must not rotate its shared secrets.
+				for _, v := range existing {
+					if v.ServiceID == "" && v.Key == key {
+						return fmt.Errorf("project variable %s already exists: %w", key, core.ErrInvalid)
+					}
+				}
+				v := &core.Variable{ID: ids.New(ids.Variable), OrgID: orgID, ProjectID: projectID, EnvironmentID: prodID, Key: key, UpdatedBy: by}
+				if err := in.Importer.Secrets.EncryptVariable(ctx, v, []byte(value)); err != nil {
+					return err
+				}
+				if err := os.SetVariable(ctx, v); err != nil {
+					return err
+				}
+			}
+		}
 		created, err := in.Importer.Apply(ctx, tx, orgID, projectID, by, plan)
 		if err != nil {
 			return err

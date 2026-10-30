@@ -3,12 +3,37 @@ name: Evumi
 icon: evumi
 website: https://github.com/evumi/evumi
 description:
-  en: Privacy-friendly web analytics with per-team DuckDB databases, stored in the analytics service's volume or in Cloudflare R2. CSV/ZIP imports are not available yet (they need a volume shared by both services).
-  zh: 注重隐私的网站分析，每个团队一个 DuckDB 数据库，存放在 analytics 服务的卷里或 Cloudflare R2。暂不支持 CSV/ZIP 导入（需要两个服务共享的卷）。
+  en: Privacy-friendly analytics with two managed Redis members, blue-green app deploys and stop-first single-writer DuckDB analytics upgrades (local volume or R2). Use an overlap-compatible Evumi release. CSV/ZIP/CE imports are unavailable (they need a volume shared by both services).
+  zh: 注重隐私的网站分析，使用两个托管 Redis 成员、app 蓝绿部署，以及先停旧进程再启动新进程的 DuckDB 单写入者升级（本地卷或 R2）。须选择支持 app 重叠运行的 Evumi 版本。暂不支持 CSV/ZIP/CE 导入（需要跨服务共享卷）。
 database:
   name: evumi-redis
   kind: redis
+  replicas: 2
   link_to: [app, analytics]
+# Redis uses Berth's managed member rolling deploy, not application blue-green.
+rollouts:
+  app:
+    strategy: bluegreen
+    # Released Evumi closes the old SQLite runtime before opening the candidate.
+    volume_overlap: true
+    health_path: /_evumi/ready
+  analytics:
+    # Berth's managed DuckDB attachment still rejects overlap, even with handoff.
+    strategy: recreate
+    volume_overlap: false
+    health_path: /_evumi/ready
+# One source in the project's production environment; previews inherit none of it.
+project_variables:
+  - APP_URL
+  - BETTER_AUTH_SECRET
+  - INTERNAL_API_SECRET
+  - TOKEN_ENCRYPTION_KEY
+  - ALLOW_SIGNUP
+  - RESEND_API_KEY
+  - EMAIL_FROM
+  - EVUMI_HANDOFF
+  - EVUMI_HANDOFF_COMPATIBILITY
+  - EVUMI_HANDOFF_BOOTSTRAP
 duckdb:
   service: analytics
   mount_path: /data/analytics
@@ -22,9 +47,25 @@ duckdb:
 variables:
   - key: EVUMI_VERSION
     description:
-      en: Published Evumi version with both base and object-storage image tags. Publish the object-storage release workflow first; no version is assumed available.
-      zh: 已发布且同时提供基础镜像与 object-storage 镜像的 Evumi 版本。请先发布对象存储镜像，不预设可用版本。
+      en: Published Evumi version with both base and object-storage images implementing the handoff protocol (verified source in 0.2.10). Review storage and queue compatibility before changing versions.
+      zh: 已发布且基础镜像与 object-storage 镜像均包含交接协议的版本（已核对 0.2.10 源码）。修改版本前须审核存储及队列兼容性。
+    default: "0.2.10"
     required: true
+  - key: EVUMI_HANDOFF
+    description:
+      en: Enable the released single-writer handoff protocol for both processes. Keep 1.
+      zh: 为两个进程启用已发布的单写入者交接协议，保持为 1。
+    default: "1"
+  - key: EVUMI_HANDOFF_COMPATIBILITY
+    description:
+      en: Reviewed storage compatibility identifier shared by old and new versions; changing it refuses overlap. A matching identifier alone does not prove schema compatibility.
+      zh: 新旧版本共享的已审核存储兼容标识；修改后拒绝重叠交接。标识相同不代表模式兼容性已获验证。
+    default: evumi-0.2.10
+  - key: EVUMI_HANDOFF_BOOTSTRAP
+    description:
+      en: Use 1 only for a fresh empty installation with no legacy writer. Set the project production value to 0 after both initial deployments are ready; never clear ownership records to recover a crash without fencing all writers.
+      zh: 仅在无旧写入者的全新空实例上使用 1。两个服务首次就绪后，将项目生产环境值设为 0；崩溃恢复前必须隔离所有写入者，不得直接删除所有权记录。
+    default: "1"
   - key: APP_URL
     description:
       en: Public URL of Evumi, e.g. https://analytics.example.com (used for login links and the tracker snippet).
@@ -97,13 +138,15 @@ compose: |
         IMPORTS_DATA_DIR: /data/imports
         BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
         INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
+        EVUMI_HANDOFF: ${EVUMI_HANDOFF}
+        EVUMI_HANDOFF_COMPATIBILITY: ${EVUMI_HANDOFF_COMPATIBILITY}
+        EVUMI_HANDOFF_BOOTSTRAP: ${EVUMI_HANDOFF_BOOTSTRAP}
         TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY}
         TRUST_PROXY: "true"
         ALLOW_SIGNUP: ${ALLOW_SIGNUP}
         RESEND_API_KEY: ${RESEND_API_KEY}
         EMAIL_FROM: ${EMAIL_FROM}
       volumes: ["evumi-control:/data/control", "evumi-imports:/data/imports"]
-      depends_on: [analytics]
       healthcheck:
         test: ["CMD", "bun", "-e", "const r=await fetch('http://127.0.0.1:8787/health/ready');process.exit(r.ok?0:1)"]
         interval: 15s
@@ -120,6 +163,9 @@ compose: |
         ANALYTICS_DATA_DIR: /data/analytics
         IMPORTS_DATA_DIR: /data/imports
         INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
+        EVUMI_HANDOFF: ${EVUMI_HANDOFF}
+        EVUMI_HANDOFF_COMPATIBILITY: ${EVUMI_HANDOFF_COMPATIBILITY}
+        EVUMI_HANDOFF_BOOTSTRAP: ${EVUMI_HANDOFF_BOOTSTRAP}
         DUCKDB_MEMORY_LIMIT: 128MB
         DUCKDB_THREADS: "1"
         DUCKDB_S3_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
