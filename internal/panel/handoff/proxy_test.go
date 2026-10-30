@@ -185,6 +185,27 @@ func TestUpstreamFailureIsNotHiddenOrReplayed(t *testing.T) {
 	}
 }
 
+func TestExpiredQueueReturnsErrorWithoutDispatch(t *testing.T) {
+	var writes atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writes.Add(1)
+	}))
+	defer up.Close()
+	p, err := New(Config{InitialTarget: "a", Targets: map[string]Target{"a": {URL: up.URL}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.maxWait = 10 * time.Millisecond
+	if err = p.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, httptest.NewRequest("POST", "http://panel/write", strings.NewReader("mutation")))
+	if w.Code != http.StatusGatewayTimeout || writes.Load() != 0 || p.Snapshot().Waiting != 0 {
+		t.Fatalf("status=%d writes=%d state=%+v", w.Code, writes.Load(), p.Snapshot())
+	}
+}
+
 func TestRejectUnsafeOrigins(t *testing.T) {
 	for _, u := range []string{"http://10.0.0.1:7000", "https://user:password@example.com", "https://example.com/path", "ftp://example.com"} {
 		if _, err := New(Config{InitialTarget: "a", Targets: map[string]Target{"a": {URL: u}}}); err == nil {
