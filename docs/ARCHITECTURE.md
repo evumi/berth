@@ -46,7 +46,13 @@ the same change.
   panel through the Docker API, published only on the control node's mesh IP (or a LAN IP),
   htpasswd + TLS from the panel CA; see §10.
 - **buildkitd** per node, run by the agent as a container on demand, one per org
-  (`berth-buildkit-<orgid>`), so build caches never cross orgs.
+  (`berth-buildkit-<orgid>`), so build caches never cross orgs, plus a separate one per org for
+  preview environments (`berth-buildkit-<orgid>.preview`, label `berth.buildkit.pool=preview`,
+  its own state volume and `bth-` network; `Build.preview`), so a pull request's build steps can
+  neither poison nor read the layer cache or the Railpack/Dockerfile cache mounts production
+  builds use. Railpack cache ids are `<org>-<project>` in production and
+  `<org>-<project>-<env>` in a preview. Railpack's secrets hash (readable by build steps) is
+  HMAC-SHA256 under a per-org key derived from the node's random `<data dir>/build-hash.key`.
   Rootless when the host allows unprivileged user namespaces, else the standard image with
   `CAP_SYS_ADMIN` and `CAP_NET_ADMIN` (+ unconfined seccomp/AppArmor, private cgroup ns), never `--privileged`, no
   host mounts, no published ports, its own bridge network and state volume per org. The agent
@@ -535,7 +541,10 @@ reuse; there is no VACUUM.
   on (§21); users cannot set `BERTH_*` keys.
 - The agent also redacts every non-system env value of a container; it records which env keys to
   redact in the agent-owned label `berth.redact-env` so this survives agent restarts. Values
-  shorter than 4 characters are not redacted (too many false positives).
+  shorter than 4 characters are not redacted (too many false positives). Output is matched per
+  line, so each line of a multi-line value (a PEM key, JSON credentials), trimmed of whitespace
+  and `\r`, is also redacted on its own when it has at least 8 characters (shorter lines are
+  mostly structure such as `{`); the panel's redactor does the same.
 
 ## 6. Routing and certificates
 
@@ -1028,14 +1037,15 @@ and `internal/agent/eastwest` (proxies, iptables).
   Dockerfile `LABEL`). The agent refuses to run an image under `berth/` or with a `berth.org`
   label that differs from the container's org; `berth/` images are never pulled. Images built
   before this change have no label, so rolling back to them is refused until a rebuild.
-- **Registry images are per-org on a shared node.** Image ids (`sha256:<hex>`, a bare hex
+- **Registry images are per-project on a shared node.** Image ids (`sha256:<hex>`, a bare hex
   prefix) are refused by the panel and the agent, which would otherwise resolve them against
   everything in the node's store; digests are accepted only as `name@sha256:<64 hex>`. The
   agent records in `<data dir>/image-pulls.json` which principal obtained each image id from a
-  registry: an org that pulled it with its own `RegistryAuth`, or "anyone" after an anonymous
-  pull. Before org X's container is created from an image X has not obtained (cached by another
-  org, by a panel pre-pull, which carries no org, or by an older agent), the agent pulls it
-  again with X's credentials or anonymously, and a failed pull refuses the run. A pull always
+  registry: a project (`berth.org` + `berth.project` labels) that pulled it with its own
+  `RegistryAuth`, or "anyone" after an anonymous pull. Before project X's container is created
+  from an image X has not obtained (cached by another project or org, by a panel pre-pull, which
+  carries no org, or by an older agent, whose entries were per org), the agent pulls it again
+  with X's credentials or anonymously, and a failed pull refuses the run. A pull always
   asks the registry for the manifest, so the registry's access control decides. Check, pull and
   create hold a per-image-name lock so another org's pull cannot move the tag in between.
   Images that are no longer pullable (deleted from the registry) cannot be rolled back to.
@@ -2831,7 +2841,7 @@ are skipped. The one-hour grace period reduces the window in which a deployment 
 the panel snapshot could lose its new image; it does not make cleanup and deployment one
 transaction. Image byte totals are measured from Docker disk usage before and after cleanup.
 
-BuildKit cache pruning visits each organization's idle daemon under its preparation lock,
+BuildKit cache pruning visits each organization's idle daemons (production and preview) under its preparation lock,
 skips active builds, and applies the configured per-daemon keep capacity (zero means all unused
 cache). A stopped idle daemon is started temporarily and stopped again afterward. Temporary
 directory cleanup is limited to `berth-src-`, `berth-plan-`, and `berth-app-` directories older
