@@ -312,7 +312,7 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		org := req.GetLabels()[LabelOrg]
 		unlockImg := r.pulls.lockImage(req.GetImage())
 		defer unlockImg() // held through create, so the tag checked is the tag created from
-		imgLabels, err := admitImage(ctx, cliImages{r}, r.pulls, req.GetImage(), org, req.GetRegistryAuth())
+		imgLabels, err := admitImage(ctx, cliImages{r}, r.pulls, req.GetImage(), ownerOf(req.GetLabels()), req.GetRegistryAuth())
 		if err != nil {
 			return nil, err
 		}
