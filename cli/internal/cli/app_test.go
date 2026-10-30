@@ -153,3 +153,69 @@ func TestLocalLogoutRepairsCorruptCredentials(t *testing.T) {
 		t.Fatal("missing revocation disclosure")
 	}
 }
+
+func TestDeployCommitSHA(t *testing.T) {
+	for _, ref := range []string{"abcdef0", strings.Repeat("a", 40), "main", "v1.0.0", "ABCDEF0", "abcdef", strings.Repeat("a", 41)} {
+		t.Run(ref, func(t *testing.T) {
+			valid := ref == "abcdef0" || ref == strings.Repeat("a", 40)
+			called := false
+			server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+				called = true
+				var payload map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				if payload["ref"] != ref {
+					t.Errorf("ref = %q", payload["ref"])
+				}
+				io.WriteString(w, `{}`)
+			})
+			s := store{dir: t.TempDir()}
+			seed(t, s, server.URL, false)
+			err := Run(context.Background(), []string{"deploy", "--org", "org_test", "--service", "svc_test", "--env", "env_test", "--ref", ref, "--panel", server.URL, "--config-dir", s.dir}, io.Discard, io.Discard, "test")
+			if valid && err != nil {
+				t.Fatal(err)
+			}
+			if !valid && (err == nil || !strings.Contains(err.Error(), "commit SHA")) {
+				t.Fatalf("validation: %v", err)
+			}
+			if called != valid {
+				t.Fatalf("API called = %v", called)
+			}
+		})
+	}
+}
+
+func TestStructuredAPIErrors(t *testing.T) {
+	cases := []struct {
+		name, contentType, body, want string
+		status                        int
+	}{
+		{"validation", "application/json", `{"error":{"code":"invalid","message":"ref must be a commit SHA","field":"ref"}}`, "field: ref", 422},
+		{"scope", "application/json; charset=utf-8", `{"error":{"code":"forbidden","message":"missing scope","required_scope":"deploy"}}`, "grant scope deploy", 403},
+		{"conflict", "application/json", `{"error":{"code":"conflict","message":"environment must be resumed before deploying"}}`, "environment must be resumed", 409},
+		{"proxy", "text/html", `<html>access-secret</html>`, "API returned HTTP 502", 502},
+		{"unknown", "application/json", `{"error":{"code":"proxy_error","message":"access-secret"}}`, "API returned HTTP 502", 502},
+		{"malformed", "application/json", `{"error":`, "API returned HTTP 502", 502},
+		{"reflected-token", "application/json", `{"error":{"code":"invalid","message":"access-secret"}}`, "[redacted]", 422},
+		{"terminal-escape", "application/json", `{"error":{"code":"invalid","message":"bad\u001b[2J"}}`, `\x1b`, 422},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", c.contentType)
+				w.WriteHeader(c.status)
+				io.WriteString(w, c.body)
+			})
+			s := store{dir: t.TempDir()}
+			seed(t, s, server.URL, false)
+			err := request(context.Background(), s, server.URL, transport(), "GET", "/me", nil, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error = %v, want %q", err, c.want)
+			}
+			if strings.Contains(err.Error(), "access-secret") || strings.ContainsRune(err.Error(), '\x1b') {
+				t.Fatalf("unsafe error: %v", err)
+			}
+		})
+	}
+}

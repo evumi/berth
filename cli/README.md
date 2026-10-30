@@ -60,7 +60,7 @@ berth environments --org org_example --project prj_example
 berth deploy --org org_example --service svc_example --env env_example
 ```
 
-`deploy` queues a build and prints the deployment JSON; it does not wait for the deployment to become healthy. `--ref` selects a Git ref. `--mode redeploy` reuses the live image and cannot be combined with `--ref`. Organization, project, service and environment values are IDs, not display names. `BERTH_ORG` supplies a default organization.
+`deploy` queues a build and prints the deployment JSON; it does not wait for the deployment to become healthy. `--ref` selects a commit SHA (7 to 40 lowercase hexadecimal characters); branch and tag names must be resolved to a SHA first. `--mode redeploy` reuses the live image and cannot be combined with `--ref`. Organization, project, service and environment values are IDs, not display names. `BERTH_ORG` supplies a default organization.
 
 Other scoped API routes can be called explicitly:
 
@@ -78,7 +78,7 @@ All data commands print JSON. `--data-file -` reads JSON from stdin. API request
 
 Credentials are stored separately for each panel origin in `berth/` under the OS user configuration directory, using an atomic write and a mode-0600 file (mode-0700 directory). On Unix, existing directories must be owned by the current user and have no group/other permissions. On Windows, credential contents are encrypted with per-user DPAPI; ciphertext file access still follows the parent directory ACL. Use `BERTH_CONFIG_DIR` or `--config-dir` to choose a private directory.
 
-Access tokens refresh automatically before expiry. An OS file lock serializes refresh and logout across CLI processes because refresh tokens rotate and reuse revokes the grant. An interrupted rotation or a lost token response can require signing in again; token requests are not blindly retried.
+Access tokens refresh automatically before expiry. An OS file lock serializes refresh and logout across CLI processes because refresh tokens rotate and reuse revokes the grant. An interrupted rotation or a lost token response can require signing in again; token requests are not blindly retried. If saving rotated credentials fails, the CLI attempts to revoke the new grant and reports whether manual revocation in panel settings is needed. Clear the old file with `berth logout --local`, then run `berth login`, using the same panel and configuration directory.
 
 ```bash
 berth logout

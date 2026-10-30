@@ -199,7 +199,7 @@ func accessToken(ctx context.Context, s store, panel string, h *http.Client) (st
 	if c.Token.Valid() {
 		return c.Token.AccessToken, nil
 	}
-	cfg, _, err := discover(ctx, h, panel, nil)
+	cfg, endpoint, err := discover(ctx, h, panel, nil)
 	if err != nil {
 		return "", err
 	}
@@ -209,7 +209,14 @@ func accessToken(ctx context.Context, s store, panel string, h *http.Client) (st
 	}
 	c.Token = token
 	if err := s.save(c); err != nil {
-		return "", errors.New("could not save rotated credentials; run berth login again")
+		// The persisted refresh token has already been consumed. Revoke the new grant
+		// before discarding its only usable token, even if the command was canceled.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if revokeToken(cleanupCtx, h, endpoint, token) != nil {
+			return "", errors.New("could not save rotated credentials; revoke this CLI grant in panel settings, then run berth logout --local followed by berth login (use the same --panel and --config-dir)")
+		}
+		return "", errors.New("could not save rotated credentials; the server grant was revoked; run berth logout --local followed by berth login (use the same --panel and --config-dir)")
 	}
 	return token.AccessToken, nil
 }
@@ -228,9 +235,16 @@ func logout(ctx context.Context, s store, panel string, h *http.Client) error {
 	if err != nil {
 		return err
 	}
-	token, hint := c.Token.RefreshToken, "refresh_token"
+	if err := revokeToken(ctx, h, endpoint, c.Token); err != nil {
+		return err
+	}
+	return removeCredentials(s, panel)
+}
+
+func revokeToken(ctx context.Context, h *http.Client, endpoint string, credentials *oauth2.Token) error {
+	token, hint := credentials.RefreshToken, "refresh_token"
 	if token == "" {
-		token, hint = c.Token.AccessToken, "access_token"
+		token, hint = credentials.AccessToken, "access_token"
 	}
 	form := url.Values{"client_id": {clientID}, "token": {token}, "token_type_hint": {hint}}
 	req, _ := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form.Encode()))
@@ -243,5 +257,5 @@ func logout(ctx context.Context, s store, panel string, h *http.Client) error {
 	if res.StatusCode != 200 {
 		return errors.New("revocation failed; credentials retained so you can retry")
 	}
-	return removeCredentials(s, panel)
+	return nil
 }

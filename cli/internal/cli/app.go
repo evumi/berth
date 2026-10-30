@@ -8,10 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -83,7 +85,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		if command == "deploy" {
 			fs.StringVar(&service, "service", "", "Service ID")
 			fs.StringVar(&environment, "env", "", "Environment ID")
-			fs.StringVar(&ref, "ref", "", "Git ref")
+			fs.StringVar(&ref, "ref", "", "Commit SHA (7 to 40 lowercase hex characters)")
 			fs.StringVar(&mode, "mode", "rebuild", "Deployment mode (rebuild or redeploy)")
 		}
 	case "api":
@@ -230,6 +232,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 				if mode == "redeploy" && ref != "" {
 					return errors.New("--ref cannot be used with --mode redeploy")
 				}
+				if ref != "" && !commitSHA.MatchString(ref) {
+					return errors.New("--ref must be a commit SHA (7 to 40 lowercase hex characters)")
+				}
 				path += "/services/" + service + "/deployments"
 				method = "POST"
 				body, _ = json.Marshal(map[string]string{"environment_id": environment, "mode": mode, "ref": ref})
@@ -238,6 +243,8 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	}
 	return request(ctx, s, normalized, h, method, path, body, out)
 }
+
+var commitSHA = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 
 func validID(id string) error {
 	if id == "" {
@@ -288,7 +295,12 @@ func request(ctx context.Context, s store, panel string, h *http.Client, method,
 		return errors.New("API response exceeds 8 MiB")
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		// Do not echo error bodies: proxies and server diagnostics may reflect credentials.
+		// Only the panel's JSON error envelope is safe to display. Proxy pages and
+		// unknown response formats must not become terminal output.
+		if detail := panelError(res.Header.Get("Content-Type"), b); detail != "" {
+			detail = strings.ReplaceAll(detail, token, "[redacted]")
+			return fmt.Errorf("API returned HTTP %d: %s", res.StatusCode, detail)
+		}
 		if res.StatusCode == 401 {
 			return errors.New("API returned 401; run berth logout then berth login to renew authorization")
 		}
@@ -306,6 +318,42 @@ func request(ctx context.Context, s store, panel string, h *http.Client, method,
 	}
 	_, err = fmt.Fprintln(out, pretty.String())
 	return err
+}
+
+func panelError(contentType string, body []byte) string {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil || mediaType != "application/json" {
+		return ""
+	}
+	var envelope struct {
+		Error struct {
+			Code          string `json:"code"`
+			Message       string `json:"message"`
+			Field         string `json:"field"`
+			RequiredScope string `json:"required_scope"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return ""
+	}
+	e := envelope.Error
+	switch e.Code {
+	case "not_found", "conflict", "invalid", "forbidden", "unauthorized", "quota_exceeded", "internal", "rate_limited", "unavailable", "not_implemented", "too_large", "durability_unknown":
+	default:
+		return ""
+	}
+	if e.Message == "" {
+		return ""
+	}
+	detail := e.Code + ": " + e.Message
+	if e.Field != "" {
+		detail += " (field: " + e.Field + ")"
+	}
+	if e.RequiredScope != "" {
+		detail += "; sign in again and grant scope " + e.RequiredScope
+	}
+	// Quote control characters so an error cannot inject terminal escape sequences.
+	return fmt.Sprintf("%q", detail)
 }
 
 func removeCredentials(s store, panel string) error { return os.Remove(s.path(panel)) }

@@ -275,3 +275,61 @@ func TestAPINeverFollowsRedirectOrLeaksErrorBody(t *testing.T) {
 		t.Fatal("leaked error body")
 	}
 }
+
+func TestRefreshSaveFailureRevokesNewToken(t *testing.T) {
+	for _, revokeFails := range []bool{false, true} {
+		t.Run(fmt.Sprint(revokeFails), func(t *testing.T) {
+			s := store{dir: t.TempDir()}
+			var revoked string
+			server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				switch r.URL.Path {
+				case "/oauth/token":
+					// Keep the old credential file but make temporary-file creation fail.
+					if err := os.Rename(s.dir, s.dir+"-saved"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(s.dir, nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+					io.WriteString(w, `{"access_token":"rotated-access","refresh_token":"rotated-refresh","token_type":"Bearer","expires_in":3600}`)
+				case "/oauth/revoke":
+					revoked = r.Form.Get("token")
+					if revokeFails {
+						w.WriteHeader(503)
+					}
+				}
+			})
+			seed(t, s, server.URL, true)
+			t.Cleanup(func() { os.Remove(s.dir); os.RemoveAll(s.dir + "-saved") })
+			_, err := accessToken(context.Background(), s, server.URL, transport())
+			if err == nil || !strings.Contains(err.Error(), "logout --local") || !strings.Contains(err.Error(), "followed by berth login") {
+				t.Fatalf("recovery error: %v", err)
+			}
+			if revoked != "rotated-refresh" {
+				t.Fatalf("revoked %q", revoked)
+			}
+			if revokeFails && !strings.Contains(err.Error(), "panel settings") {
+				t.Fatalf("missing manual revocation: %v", err)
+			}
+			if !revokeFails && !strings.Contains(err.Error(), "grant was revoked") {
+				t.Fatalf("missing revocation result: %v", err)
+			}
+			if strings.Contains(err.Error(), "rotated-refresh") || strings.Contains(err.Error(), "rotated-access") {
+				t.Fatal("token leaked")
+			}
+			if err := os.Remove(s.dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(s.dir+"-saved", s.dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := Run(context.Background(), []string{"logout", "--local", "--panel", server.URL, "--config-dir", s.dir}, io.Discard, io.Discard, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(s.path(server.URL)); !os.IsNotExist(err) {
+				t.Fatal("recovery retained credentials")
+			}
+		})
+	}
+}
