@@ -341,6 +341,14 @@ func (m *Manager) Dispatch(ctx context.Context) {
 		if busy[r.ProjectID] >= m.maxConcurrent() {
 			continue
 		}
+		// A restored healthy instance is not evidence that its agent has reconnected.
+		// Keep unsent HTTP work queued (and cancellable) until a target is reachable.
+		os := m.Store.Org(r.OrgID)
+		if j, err := os.CronJob(ctx, r.JobID); err == nil && j.Kind == "http" {
+			if inst, err := m.target(ctx, os, j.ServiceID, r.EnvironmentID); err == nil && !m.agentConnected(inst.NodeID) {
+				continue
+			}
+		}
 		busy[r.ProjectID]++
 		m.startLocked(ctx, r)
 	}

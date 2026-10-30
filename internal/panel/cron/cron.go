@@ -97,6 +97,8 @@ type Manager struct {
 	Agents Agents
 	Orch   Orchestrator
 	Box    Box
+	// Connected reads the registry directly; variable-injection wrappers may not expose it.
+	Connected func(nodeID string) bool
 	// MaxConcurrent runs per project (default 3); more wait queued.
 	MaxConcurrent int
 	Now           func() time.Time

@@ -103,16 +103,19 @@ berth-panel backup --data-dir /var/lib/berth/panel --upload
 1. 在新机器安装同版本 Berth，用最新 `.bdr` 执行 `restore`，**先不要启动** panel。CA 来自备份，节点继续信任它。
 2. 在旧 panel 的节点页（或 `PUT /api/v1/nodes/panel-endpoints`）添加新 panel 的 gRPC 地址，例如 `new.example.com:7001`。panel 把地址写入监听证书 SAN 并推送给所有节点；节点保存到 `panel-endpoints.json`，原来的 `--panel` 永远排在最后作为兜底。
 3. 等节点页显示每个节点都已拿到新列表。显示“不支持”的节点 agent 太旧，先升级；否则它只会连原地址。
-4. 停止旧 panel 前再做一次备份并恢复到新机器，避免丢失期间的变更。然后停止并隔离旧 panel，启动新 panel。节点在一次重连内切到新地址。
-5. 同步 DNS（面板域名、ingress）、Headscale 和镜像仓库地址；它们不随此流程自动迁移。
-6. 新 panel 稳定后，可把列表改成只含新地址，并在节点的 `/etc/berth/agent.env` 中更新 `--panel`。
+4. 先冻结面板变更，再停止并隔离旧 panel，取得最终备份并恢复到新机器，避免在线预备快照之后的记录丢失。全程只能有一个 panel 写入；迁回时也必须从当前控制节点取得最新快照，不能直接启用旧机器上遗留的旧数据。
+5. 如果同时迁移 Headscale/ingress，先恢复 Headscale 状态与配置、启动 Headscale 和目标 Traefik，并核对目标的域名 SNI、证书及 Headscale API 可达。可用 `curl --resolve` 指向目标 IP 做证书验证，不能用 `-k` 绕过失败。确认目标路由已加载后再启动新 panel；否则首次 mesh 同步会失败，等待下一轮同步与 agent 退避重连，扩大面板不可用窗口。
+6. 启动新 panel 后，先定向验证面板 HTTPS、两个节点重连、路由确认、现有业务域名及数据库读取，再同步 DNS（面板域名、ingress）、Headscale 和镜像仓库地址；它们不随此流程自动迁移。旧入口要继续转发到新控制节点直到旧 DNS TTL 过期，并验证权威解析与实际客户端连接的 IP，再撤除旧入口。不能让已停用的旧 panel 因主机重启再次启动。
+7. 新 panel 稳定后，可把列表改成只含新地址，并在节点的 `/etc/berth/agent.env` 中更新 `--panel`。恢复临时监听、路由与节点角色时，核对两侧实际配置和面板记录一致；验证既有业务容器、数据与下一轮 Cron 后再完成收尾。
+
+这是一套单控制面的计划停机流程，不是自动主备或零停机迁移。停止旧 panel 到新 panel、mesh 和路由就绪之间，面板访问可能返回 502；现有业务容器仍运行，但其公网可用性还依赖入口、证书及 mesh。应分别记录控制面与业务探测结果，不能用容器未重启证明公网全程可用。
 
 迁移节点（而非 panel）时：先在节点页把旧节点设为 cordoned 并执行 drain，无状态服务会移到其他节点；带卷或外部端口的服务会列为“未迁移”，需要先迁移数据再删除节点。
 
 ## 5. Cron、Queues 与 KV 的持久性边界
 
 - **Cron 命令**：SQLite 在派发前保存执行目标；agent 将执行凭据写入本地 journal，并保留容器和结果直到 panel 确认。断线或重启后进入 `recovering`，接回原任务；明确找不到或旧 agent 不支持查询时进入 `result_unknown`，不会盲目重跑。恢复后不重放原始 Docker 日志，以免丢失旧脱敏上下文后泄露变量。agent 离线时无法执行超时终止，重启后按原始截止时间立即处理过期任务。永久的 run tombstone 防止旧 ID 再执行，目前需要随任务量监控 journal 的磁盘与启动开销。
-- **HTTP Cron**：没有可靠响应时是 `result_unknown`，HTTP 接收方可能已完成外部操作；不自动重试。应用应自行使用稳定业务标识实现幂等。
+- **HTTP Cron**：冷启动时若目标 agent 尚未连接，任务保持 `queued`，重连后再派发，等待中可以取消。派发后没有可靠响应时是 `result_unknown`，HTTP 接收方可能已完成外部操作；包括底层断线重连在内都不自动重试。应用应自行使用稳定业务标识实现幂等。
 - **Cron 记录与清理**：每个任务/环境保留最近 50 条记录，并额外保留所有 `queued`、`running`、`recovering` 和 `result_unknown` 元数据。`result_unknown` 是终态；其元数据保留到所属任务/环境删除，以免丢失原节点和执行 ID。反复出现未知结果会增加数据库占用，日志仍按最近 20 条/7 天限制清理。预览归档/删除会按原租户、节点和 run ID 主动清理包括旧迁移记录在内的残留任务，不依赖下一次 Hello；无法确认清理时保持归档中，清理成功也不改变未知执行结果。
 - **Queues / Alarms**：成功返回前在同一 Valkey 连接等待本机 AOF fsync。失败返回 `durability_unknown` 并带 `x-should-retry: false`，表示可能已经写入，客户端不能盲目重试；发送者应保留稳定 `dedup_id` 并先核对结果。仍然是至少一次投递，业务处理需幂等。
 - **直接 Redis KV**：保持 `appendfsync everysec`，没有逐请求落盘确认。KV、队列、闹钟仍共用项目内存配额，KV 写满可能影响任务写入。
