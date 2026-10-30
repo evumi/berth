@@ -16,19 +16,25 @@ import { Card, Tile } from './ui/card'
 import { toast } from './ui/feedback'
 import { Tooltip } from './ui/menu'
 
-/** Production first, then live previews newest PR first. Deleted previews are never shown. */
+// Older responses may omit capability_scope; the internal ID is still reserved.
+function isResourceScope(e: Environment): boolean {
+  return !!e.capability_scope || e.id.startsWith('env_resources_') || e.name.startsWith('env_resources_')
+}
+
+/** Production first, then live deployment previews newest PR first. */
 export function visibleEnvs(envs: Environment[]): Environment[] {
-  const prod = envs.filter((e) => e.kind === 'production')
+  const prod = envs.filter((e) => e.kind === 'production' && !isResourceScope(e))
   const previews = envs
-    .filter((e) => e.kind === 'preview' && e.status !== 'deleted')
+    .filter((e) => e.kind === 'preview' && e.status !== 'deleted' && !isResourceScope(e))
     .sort((a, b) => (b.pr_number ?? 0) - (a.pr_number ?? 0))
   return [...prod, ...previews]
 }
 
-/** Production, "PR #n", or the environment's name for a preview without a pull request number. */
+/** Production, "PR #n", or the short DNS identity; legacy environments keep their name. */
 export function envLabel(t: Messages, e: Environment): string {
   if (e.kind === 'production') return t.project.production
-  return e.pr_number ? t.project.previewOf(e.pr_number) : e.name
+  if (e.pr_number) return t.project.previewOf(e.pr_number)
+  return e.dns_code || (e.capability_scope || e.name.startsWith('env_resources_') ? t.project.previews : e.name)
 }
 
 export function envTone(e: Environment): 'ok' | 'warn' | 'neutral' {
@@ -153,13 +159,13 @@ export function PreviewBanner({
             <GitPullRequest />
           </Tile>
           <div className="flex min-w-0 flex-col gap-1">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 text-md font-medium text-title">
-              {envLabel(t, env)}
-            </span>
-            <EnvStatusBadge status={env.status} />
-          </div>
-          <PreviewFacts env={env} lang={lang} t={t} />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="min-w-0 truncate text-md font-medium text-title" title={envLabel(t, env)}>
+                {envLabel(t, env)}
+              </span>
+              <EnvStatusBadge status={env.status} />
+            </div>
+            <PreviewFacts env={env} lang={lang} t={t} />
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -255,7 +261,7 @@ export function PreviewList({
 }) {
   const t = useT()
   const lang = useLang()
-  const previews = envs.filter((e) => e.kind === 'preview' && e.status !== 'deleted')
+  const previews = visibleEnvs(envs).filter((e) => e.kind === 'preview')
   if (!previews.length && !enabled) return null
   return (
     <section id="previews" className="flex scroll-mt-16 flex-col gap-3">
@@ -277,7 +283,7 @@ export function PreviewList({
                 className="flex min-w-0 items-center gap-2 rounded-xs text-left after:absolute after:inset-0 focus-visible:shadow-none focus-visible:after:shadow-[inset_0_0_0_2px_var(--focus)] sm:w-28 sm:shrink-0"
               >
                 <GitPullRequest className="size-3.5 shrink-0 text-description" />
-                <span className="text-base font-medium text-title">{envLabel(t, e)}</span>
+                <span className="min-w-0 truncate text-base font-medium text-title" title={envLabel(t, e)}>{envLabel(t, e)}</span>
               </button>
               <PreviewFacts env={{ ...e, last_active: undefined }} lang={lang} t={t} className="min-w-0 flex-1" />
               <div className="flex min-w-0 items-center gap-3 sm:justify-end">

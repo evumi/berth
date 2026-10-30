@@ -7,7 +7,7 @@ import { q, qk } from '@/lib/queries'
 import { API_TOKEN_EXPIRY, API_TOKEN_NAME_MAX, API_TOKEN_PERMISSIONS, apiTokenState, checkApiTokenForm } from '@/lib/api-tokens'
 import type { ApiToken, ApiTokenPermission } from '@/lib/types'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
-import { visibleEnvs } from './preview'
+import { envLabel, visibleEnvs } from './preview'
 import { toastError } from './shell'
 import { CopyButton } from './common'
 import { ConfirmDialog } from './confirm'
@@ -224,7 +224,7 @@ function CreateApiTokenDialog({ org, project, onClose }: { org: string; project:
               <NativeSelect id="tok-env" value={envId} onChange={(e) => setEnv(e.target.value)}>
                 {shown.map((e) => (
                   <option key={e.id} value={e.id}>
-                    {e.name}
+                    {envLabel(t, e)}
                   </option>
                 ))}
               </NativeSelect>
