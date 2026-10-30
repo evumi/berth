@@ -246,6 +246,8 @@ func (r Resources) CPURequest() int {
 }
 
 type Service struct {
+	// DNSLabel is allocated by the store and never changes with display names or slugs.
+	DNSLabel string `json:"-"`
 	// OwnerServiceID is set at creation for resources deleted with their owning service.
 	OwnerServiceID string      `json:"owner_service_id,omitempty"`
 	ID             string      `json:"id"`
@@ -494,18 +496,19 @@ const (
 // Instance is one running container of a deployment.
 type Instance struct {
 	// DNSCode records the aliases requested when this container was created; empty on legacy instances.
-	DNSCode       string        `json:"-"`
-	ID            string        `json:"id"`
-	OrgID         string        `json:"org_id"`
-	DeploymentID  string        `json:"deployment_id"`
-	ServiceID     string        `json:"service_id"`
-	EnvironmentID string        `json:"environment_id"`
-	NodeID        string        `json:"node_id"`
-	ContainerID   string        `json:"container_id"`
-	BackendAddr   string        `json:"backend_addr"` // host:port the ingress dials
-	State         InstanceState `json:"state"`
-	Weight        int           `json:"weight"`              // routing weight, 0 = not routed
-	Resources     *Resources    `json:"resources,omitempty"` // immutable allocation at creation; nil for legacy instances
+	DNSCode         string        `json:"-"`
+	ServiceDNSLabel string        `json:"-"`
+	ID              string        `json:"id"`
+	OrgID           string        `json:"org_id"`
+	DeploymentID    string        `json:"deployment_id"`
+	ServiceID       string        `json:"service_id"`
+	EnvironmentID   string        `json:"environment_id"`
+	NodeID          string        `json:"node_id"`
+	ContainerID     string        `json:"container_id"`
+	BackendAddr     string        `json:"backend_addr"` // host:port the ingress dials
+	State           InstanceState `json:"state"`
+	Weight          int           `json:"weight"`              // routing weight, 0 = not routed
+	Resources       *Resources    `json:"resources,omitempty"` // immutable allocation at creation; nil for legacy instances
 	// Member is the database cluster member the instance runs (its volume and node); 0 for
 	// every other service.
 	Member    int       `json:"member,omitempty"`
@@ -584,6 +587,7 @@ const (
 
 type Node struct {
 	// ShortEnvironmentDNS is advertised by Hello, never inferred from a version string.
+	ShortServiceDNS     bool       `json:"-"`
 	ShortEnvironmentDNS bool       `json:"-"`
 	ID                  string     `json:"id"`
 	Name                string     `json:"name"`

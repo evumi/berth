@@ -841,21 +841,39 @@ func TestShortHostRegisteredOnContainerAndStableAcrossRedeploy(t *testing.T) {
 	if err := os.UpdateEnvironment(ctx, env); err != nil {
 		t.Fatal(err)
 	}
-	e.service("svc_web", nil)
-	for attempt := 0; attempt < 2; attempt++ {
+	node, err := e.st.System().Node(ctx, "node1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.ShortEnvironmentDNS, node.ShortServiceDNS = true, true
+	if err := e.st.System().UpsertNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	svc := e.service("svc_web", func(s *core.Service) { s.DNSLabel = "svc-alpha-def567" })
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt == 2 {
+			// Even an offline older agent must not receive a hostname its proxy cannot register.
+			if err := e.st.System().UpsertNode(ctx, &core.Node{ID: "old-node", Status: core.NodeOffline, Version: "v99.0.0", ShortEnvironmentDNS: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		d := e.queue("svc_web", nil)
 		e.wait(d.ID, core.DeployLive)
 	}
 	runs := e.agents.cmds("run")
-	if len(runs) != 2 {
+	if len(runs) != 3 {
 		t.Fatalf("run count: %d", len(runs))
 	}
-	for _, command := range runs {
+	for index, command := range runs {
 		run := command.msg.GetRun()
-		if run.Env["BERTH_SERVICE_HOST"] != "svc-web.pro.env-abc234.berth.internal" {
+		want := env.ServiceHostname(svc.ID)
+		if index == 1 {
+			want = svc.ServiceHostname(*env)
+		}
+		if run.Env["BERTH_SERVICE_HOST"] != want {
 			t.Fatal("runtime did not receive short hostname")
 		}
-		for _, host := range env.ServiceHostnames("svc_web") {
+		for _, host := range svc.ServiceHostnames(*env) {
 			if !contains(run.NetworkAliases, host) {
 				t.Fatalf("DNS alias %q was not registered", host)
 			}

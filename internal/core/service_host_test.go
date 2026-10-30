@@ -32,3 +32,23 @@ func TestEnvironmentServiceHostnames(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyServiceDNSIdentityAndCompatibility(t *testing.T) {
+	s := Service{ID: "svc_ud2u7yn4makp4fonugfu", DNSLabel: "svc-team-a-abc234"}
+	for _, kind := range []EnvKind{EnvProduction, EnvPreview} {
+		e := Environment{ID: "env_original", Kind: kind, DNSCode: "def567"}
+		hosts := s.ServiceHostnames(e)
+		if len(hosts) != 3 || hosts[0] != e.ServiceHostname(s.DNSLabel) || hosts[1] != e.ServiceHostname(s.ID) || hosts[2] != ServiceHostname(s.ID, e.ID) {
+			t.Fatalf("compatibility aliases: %v", hosts)
+		}
+		s.Name, s.Slug = "renamed", "renamed"
+		if s.ServiceHostname(e) != hosts[0] {
+			t.Fatal("rename changed DNS")
+		}
+	}
+	for _, bad := range []string{"svc-evumi-abc234.evil", "svc--abc234", "svc-foo-123456", "svc-Foo-abc234", "svc-foo--abc234"} {
+		if ValidServiceDNSLabel(bad) {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}

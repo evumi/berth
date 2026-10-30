@@ -178,3 +178,34 @@ func TestShortDNSNamespaceValidation(t *testing.T) {
 		t.Fatal("accepted unknown environment kind")
 	}
 }
+
+func TestServiceShortDNSKeepsBothLegacyAliases(t *testing.T) {
+	s := svc("app", 8080, "100.64.0.2:32000")
+	s.ServiceId = "svc_legacy"
+	s.DnsLabel = "svc-alpha-abc234"
+	e := env("env_prod", s)
+	e.DnsCode = "def567"
+	e.EnvironmentKind = "production"
+	req := &agentpb.ApplyEnvProxies{Envs: []*agentpb.EnvProxy{e}}
+	p, err := Plan(req)
+	if err != nil || len(p) != 1 || len(p[0].Aliases()) != 4 {
+		t.Fatalf("aliases: %v %v", p, err)
+	}
+	if p[0].Services[0].Hostname != "svc-alpha-abc234.pro.env-def567.berth.internal" {
+		t.Fatal("new hostname not registered")
+	}
+	for _, bad := range []string{"svc-alpha-abc234.evil", "svc-other-123456"} {
+		s.DnsLabel = bad
+		if _, err := Plan(req); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("accepted label %q", bad)
+		}
+	}
+	s.DnsLabel = "svc-alpha-abc234"
+	other := svc("other", 8081, "100.64.0.2:32001")
+	other.ServiceId = "svc_other"
+	other.DnsLabel = s.DnsLabel
+	e.Services = append(e.Services, other)
+	if _, err := Plan(req); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted duplicate service DNS identity")
+	}
+}

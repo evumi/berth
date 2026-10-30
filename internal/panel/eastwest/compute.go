@@ -176,7 +176,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 				for _, ap := range addrs {
 					bs = append(bs, ap.String())
 				}
-				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], Port: int32(e.port[id]), Backends: bs})
+				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs})
 			}
 			if len(ps) == 0 {
 				continue

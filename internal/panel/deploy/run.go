@@ -20,6 +20,7 @@ import (
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
+	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -46,6 +47,7 @@ type run struct {
 	status              core.DeployStatus
 	red                 *Redactor
 	pullAuth            *agentpb.RegistryAuth
+	serviceHost         string
 	image               string
 	only                []string // nodes the image exists on (locally built images)
 	imageArch           string   // architecture the image was built for ("" when unknown)
@@ -214,6 +216,10 @@ func (r *run) execute(ctx context.Context) error {
 		return errors.New("the environment no longer exists")
 	}
 	r.env = env
+	r.serviceHost, err = serviceaddress.Hostname(ctx, r.os, r.o.store.System(), svc.ID, env)
+	if err != nil {
+		return fmt.Errorf("resolve service DNS identity: %w", err)
+	}
 	if err := r.checkEnv(ctx); err != nil {
 		return err
 	}
@@ -772,6 +778,7 @@ func (r *run) persistStarting(ctx context.Context, inst *core.Instance) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	inst.DNSCode = r.env.DNSCode
+	inst.ServiceDNSLabel = r.svc.DNSLabel
 	persist := func() error { return r.os.CreateInstance(ctx, inst) }
 	for _, release := range r.reservations {
 		if consumed, err := release(inst.NodeID, persist); consumed || err != nil {
@@ -1050,7 +1057,7 @@ func (r *run) env_() map[string]string {
 	env["BERTH_ENVIRONMENT"] = r.env.Name
 	env["BERTH_SERVICE_ID"] = r.svc.ID
 	env["BERTH_ENVIRONMENT_ID"] = r.env.ID
-	env["BERTH_SERVICE_HOST"] = r.env.ServiceHostname(r.svc.ID)
+	env["BERTH_SERVICE_HOST"] = r.serviceHost
 	if r.svc.Port > 0 {
 		env["PORT"] = strconv.Itoa(r.svc.Port)
 	}
@@ -1100,7 +1107,7 @@ func serviceNetworkAliases(aliases []string, svc *core.Service, env *core.Enviro
 	out := append([]string(nil), aliases...)
 	for _, alias := range aliases {
 		if alias == svc.Slug {
-			return append(out, env.ServiceHostnames(svc.ID)...)
+			return append(out, svc.ServiceHostnames(*env)...)
 		}
 	}
 	return out

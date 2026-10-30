@@ -198,14 +198,17 @@ Service list `environments[]` entries:
   service has no domain in that environment.
 - `instances`: healthy instances of the live deployment (0 when nothing is live).
 - `internal_hostname`: stable service/environment DNS name. Production uses
-  `<service-id>.pro.env-<dns_code>.berth.internal`; preview uses
-  `<service-id>.env-<dns_code>.berth.internal` (service ID underscores become hyphens).
-  The old `<service-id>.<environment-id>.berth.internal` remains a DNS alias.
+  `svc-<org-slug>-<6-char-service-code>.pro.env-<dns_code>.berth.internal`; preview uses
+  `svc-<org-slug>-<6-char-service-code>.env-<dns_code>.berth.internal`.
+  Service DNS labels are immutable and allocated from the owning organization slug, including
+  legacy long-ID services; clients cannot set them. Existing short service IDs retain their spelling.
+  Both prior service-ID-based names (short and long environment suffixes) remain DNS aliases.
   Available only within the same project and deployment environment. It is an identity, not a readiness assertion.
   Restarts, new deployments and service renames retain it; service deletion/recreation does not.
   Database connection views and newly generated link URLs use this name once all enrolled
   agents advertise short-DNS support and all active endpoint instances were created with
-  the current DNS code. Until then they retain the legacy name, including mixed-version
+  the current environment DNS code and service DNS label. The separate agent capability
+  for short service names must also be present. Until then they retain an earlier usable name, including mixed-version
   and mixed-container rolling upgrades. Older saved URL variables retain their values. Existing database containers must acquire the alias through
   a deployment before clients switch to it; all agents must support short environment DNS namespaces.
   Containers receive `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID` and `BERTH_SERVICE_HOST`

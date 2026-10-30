@@ -164,7 +164,7 @@ func TestJobContainer(t *testing.T) {
 	}
 	inst := e.instances(d.ID)[0]
 	c := tgt.Container
-	if tgt.Node.ID != inst.NodeID || c.GetImage() != "nginx:1.27" || c.GetEnv()["DB_PASSWORD"] != secretValue || c.GetEnv()["BERTH_SERVICE"] != "web" ||
+	if tgt.Node.ID != inst.NodeID || c.GetImage() != "nginx:1.27" || c.GetEnv()["DB_PASSWORD"] != secretValue || c.GetEnv()["BERTH_SERVICE"] != "web" || c.GetEnv()["BERTH_SERVICE_HOST"] != core.ServiceHostname("svc_web", e.env) ||
 		c.GetNetwork() != networkName(e.env) || len(c.GetNetworkAliases()) != 0 || c.GetContainerPort() != 0 || c.GetLabels()["berth.instance"] != "" ||
 		strings.Join(c.GetCommand(), " ") != "node x.js" || !contains(tgt.Redact, secretValue) {
 		t.Fatalf("target = %+v %+v", tgt.Node, c)

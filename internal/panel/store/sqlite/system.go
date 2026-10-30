@@ -198,7 +198,7 @@ func (s *systemStore) UseJoinToken(ctx context.Context, tokenHash []byte, at tim
 
 const nodeCols = `id, name, status, ingress, worker, backend_ip, public_ip, mesh_relayed, runsc, version, cpu_milli, memory_mb, cert_serial, last_seen, created_at, warnings,
 	external_allowlist, external_allowlist_error, external_ports, public_address, edge_proxy, edge_port, capacity_reported_at,
-	arch, builder, cordoned, short_environment_dns`
+	arch, builder, cordoned, short_environment_dns, short_service_dns`
 
 func scanNode(s scanner) (*core.Node, error) {
 	var n core.Node
@@ -209,7 +209,7 @@ func scanNode(s scanner) (*core.Node, error) {
 	if err := s.Scan(&n.ID, &n.Name, &status, &ingress, &worker, &n.BackendIP, &n.PublicIP, &relayed, &runsc, &n.Version,
 		&n.CPUMilli, &n.MemoryMB, &n.CertSerial, &seen, &created, &warnings,
 		&extAllow, &n.ExternalAllowlistError, &n.ExternalPorts, &n.PublicAddress, &edge, &n.EdgePort, &reported,
-		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS); err != nil {
+		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS); err != nil {
 		return nil, err
 	}
 	n.ExternalAllowlist = extAllow == 1
@@ -238,18 +238,18 @@ func (s *systemStore) UpsertNode(ctx context.Context, n *core.Node) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.d.q.ExecContext(ctx, `INSERT INTO nodes(`+nodeCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = s.d.q.ExecContext(ctx, `INSERT INTO nodes(`+nodeCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, status=excluded.status, ingress=excluded.ingress, worker=excluded.worker,
 		backend_ip=excluded.backend_ip, public_ip=excluded.public_ip, mesh_relayed=excluded.mesh_relayed, runsc=excluded.runsc,
 		version=excluded.version, cpu_milli=excluded.cpu_milli, memory_mb=excluded.memory_mb, cert_serial=excluded.cert_serial,
 		last_seen=excluded.last_seen, warnings=excluded.warnings, external_allowlist=excluded.external_allowlist,
 		external_allowlist_error=excluded.external_allowlist_error, external_ports=excluded.external_ports,
 		edge_proxy=excluded.edge_proxy, edge_port=excluded.edge_port, capacity_reported_at=excluded.capacity_reported_at,
-		arch=excluded.arch, short_environment_dns=excluded.short_environment_dns`,
+		arch=excluded.arch, short_environment_dns=excluded.short_environment_dns, short_service_dns=excluded.short_service_dns`,
 		n.ID, n.Name, n.Status, b2i(n.Ingress), b2i(n.Worker), n.BackendIP, n.PublicIP, b2i(n.MeshRelayed), b2i(n.Runsc), n.Version,
 		n.CPUMilli, n.MemoryMB, n.CertSerial, ts(n.LastSeen), ts(n.CreatedAt), string(wj),
 		b2i(n.ExternalAllowlist), n.ExternalAllowlistError, n.ExternalPorts, n.PublicAddress, b2i(n.EdgeProxy), n.EdgePort, ts(n.CapacityReportedAt),
-		n.Arch, b2i(n.Builder), b2i(n.Cordoned), b2i(n.ShortEnvironmentDNS))
+		n.Arch, b2i(n.Builder), b2i(n.Cordoned), b2i(n.ShortEnvironmentDNS), b2i(n.ShortServiceDNS))
 	return mapErr(err, "node")
 }
 
@@ -282,11 +282,11 @@ func (s *systemStore) UpdateNodeIfSerial(ctx context.Context, n *core.Node, seri
 	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET name = ?, status = ?, ingress = ?, backend_ip = ?, public_ip = ?,
 		mesh_relayed = ?, runsc = ?, version = ?, cpu_milli = ?, memory_mb = ?, cert_serial = ?, last_seen = ?, warnings = ?,
 		external_allowlist = ?, external_allowlist_error = ?, external_ports = ?, edge_proxy = ?, edge_port = ?, capacity_reported_at = ?,
-		arch = ?, short_environment_dns = ?
+		arch = ?, short_environment_dns = ?, short_service_dns = ?
 		WHERE id = ? AND cert_serial = ?`,
 		n.Name, n.Status, b2i(n.Ingress), n.BackendIP, n.PublicIP, b2i(n.MeshRelayed), b2i(n.Runsc), n.Version,
 		n.CPUMilli, n.MemoryMB, n.CertSerial, ts(n.LastSeen), string(wj),
-		b2i(n.ExternalAllowlist), n.ExternalAllowlistError, n.ExternalPorts, b2i(n.EdgeProxy), n.EdgePort, ts(n.CapacityReportedAt), n.Arch, b2i(n.ShortEnvironmentDNS), n.ID, serial)
+		b2i(n.ExternalAllowlist), n.ExternalAllowlistError, n.ExternalPorts, b2i(n.EdgeProxy), n.EdgePort, ts(n.CapacityReportedAt), n.Arch, b2i(n.ShortEnvironmentDNS), b2i(n.ShortServiceDNS), n.ID, serial)
 	if err != nil {
 		return mapErr(err, "node")
 	}

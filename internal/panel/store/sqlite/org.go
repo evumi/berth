@@ -406,7 +406,7 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 // ---- services ----
 
 const serviceCols = `id, org_id, project_id, slug, name, source, port, public, replicas, strategy, canary_percent, health, resources,
-	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy`
+	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label`
 
 // serviceSelect adds the tombstone, which INSERT and UPDATE never write.
 const serviceSelect = serviceCols + `, deleting_at`
@@ -417,7 +417,7 @@ func scanService(s scanner) (*core.Service, error) {
 	var public, stateful, overlap int
 	var created, deleting int64
 	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &public, &v.Replicas, &strategy, &v.Canary,
-		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &deleting); err != nil {
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &deleting); err != nil {
 		return nil, err
 	}
 	v.Deleting = deleting != 0
@@ -496,10 +496,27 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 			if generated {
 				v.ID = ids.NewService(org.Slug)
 			}
-			_, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			dnsID := v.ID
+			if !generated && attempt > 0 {
+				dnsID = ""
+			}
+			v.DNSLabel = serviceDNSLabel(dnsID, org.Slug)
+			res, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
 				v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 				jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Source.GitHubRepoID)
+				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Source.GitHubRepoID)
+			if err == nil {
+				n, e := res.RowsAffected()
+				if e != nil {
+					return e
+				}
+				if n == 0 {
+					if !generated && core.ValidServiceDNSLabel(strings.ReplaceAll(v.ID, "_", "-")) {
+						return core.ErrConflict
+					}
+					continue
+				}
+			}
 			mapped := mapErr(err, "service")
 			if !generated || !errors.Is(mapped, core.ErrConflict) {
 				return mapped
@@ -1019,7 +1036,7 @@ func (s *orgStore) BuildLog(ctx context.Context, deploymentID string) ([]byte, e
 
 // ---- instances ----
 
-const instanceCols = `id, org_id, deployment_id, service_id, environment_id, node_id, container_id, backend_addr, state, weight, created_at, resources, member, dns_code`
+const instanceCols = `id, org_id, deployment_id, service_id, environment_id, node_id, container_id, backend_addr, state, weight, created_at, resources, member, dns_code, service_dns_label`
 
 func queryInstances(ctx context.Context, q querier, query string, args ...any) ([]core.Instance, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
@@ -1034,7 +1051,7 @@ func queryInstances(ctx context.Context, q querier, query string, args ...any) (
 		var created int64
 		var resources sql.NullString
 		if err := rows.Scan(&i.ID, &i.OrgID, &i.DeploymentID, &i.ServiceID, &i.EnvironmentID, &i.NodeID, &i.ContainerID, &i.BackendAddr,
-			&state, &i.Weight, &created, &resources, &i.Member, &i.DNSCode); err != nil {
+			&state, &i.Weight, &created, &resources, &i.Member, &i.DNSCode, &i.ServiceDNSLabel); err != nil {
 			return nil, err
 		}
 		if resources.Valid {
@@ -1074,8 +1091,8 @@ func (s *orgStore) CreateInstance(ctx context.Context, i *core.Instance) error {
 			}
 			resources = string(b)
 		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO instances(`+instanceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			i.ID, t.org, i.DeploymentID, i.ServiceID, i.EnvironmentID, i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, ts(i.CreatedAt), resources, i.Member, i.DNSCode)
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO instances(`+instanceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			i.ID, t.org, i.DeploymentID, i.ServiceID, i.EnvironmentID, i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, ts(i.CreatedAt), resources, i.Member, i.DNSCode, i.ServiceDNSLabel)
 		return mapErr(err, "instance")
 	})
 }

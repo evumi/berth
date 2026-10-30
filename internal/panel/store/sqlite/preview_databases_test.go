@@ -188,7 +188,8 @@ func TestPreviewDatabaseMigrationKeepsLegacyPreviews(t *testing.T) {
 	must(t, err)
 	sort.Strings(names)
 	for _, name := range names {
-		if name >= "migrations/0045" {
+		// Skip only the migration under test; current store helpers require later columns.
+		if name == "migrations/0045_preview_databases.sql" {
 			continue
 		}
 		body, err := migrationFS.ReadFile(name)

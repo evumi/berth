@@ -95,6 +95,7 @@ message Hello {
   repeated string panel_endpoints = 23;
   bool panel_endpoints_supported = 24;
   bool short_environment_dns = 25; // recognizes EnvProxy DNS namespaces; false on older agents
+  bool short_service_dns = 26; // recognizes immutable ProxiedService DNS labels
 }
 
 message RunningJob {
@@ -833,6 +834,7 @@ message EnvProxy {
 }
 
 message ProxiedService {
+  string dns_label = 5; // immutable scoped label, separate from service_id
   string alias = 1;              // service slug (Docker DNS alias on the env network)
   int32 port = 2;                // container port the clients dial
   repeated string backends = 3;  // remote host:port (mesh IP + published port)

@@ -146,6 +146,11 @@ func (d *DB) migrate(ctx context.Context) error {
 			if _, err := t.q.ExecContext(ctx, string(body)); err != nil {
 				return err
 			}
+			if version == "0046_service_dns" {
+				if err := t.backfillServiceDNS(ctx); err != nil {
+					return err
+				}
+			}
 			if version == "0044_environment_dns" {
 				if err := t.backfillEnvironmentDNS(ctx); err != nil {
 					return err
@@ -160,7 +165,12 @@ func (d *DB) migrate(ctx context.Context) error {
 	}
 	// A temporarily downgraded panel may have inserted environments using the column
 	// default. Recover those identities too, without changing any assigned code.
-	return d.atomic(ctx, func(t *DB) error { return t.backfillEnvironmentDNS(ctx) })
+	return d.atomic(ctx, func(t *DB) error {
+		if err := t.backfillEnvironmentDNS(ctx); err != nil {
+			return err
+		}
+		return t.backfillServiceDNS(ctx)
+	})
 }
 
 // ---- helpers ----

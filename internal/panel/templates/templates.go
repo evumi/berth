@@ -27,7 +27,6 @@ import (
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/ids"
-	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -398,10 +397,9 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		host := ""
 		for _, environment := range environments {
 			if environment.Kind == core.EnvProduction {
-				host, err = serviceaddress.Hostname(ctx, os, in.Store.System(), db.ID, &environment)
-				if err != nil {
-					return nil, nil, nil, err
-				}
+				// The database is only planned here, so no persisted DNS identity or live alias exists.
+				// Its legacy address remains registered after the first deployment too.
+				host = core.ServiceHostname(db.ID, environment.ID)
 				break
 			}
 		}

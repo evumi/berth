@@ -245,7 +245,7 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 					return err
 				}
 				if ok {
-					for _, h := range e.ServiceHostnames(db.ID) {
+					for _, h := range db.ServiceHostnames(*e) {
 						froms = append(froms, LinkVariables(kind, h, c))
 					}
 				}

@@ -20,7 +20,10 @@ func TestStableHostSurvivesReplacementAndRename(t *testing.T) {
 		inst("app", "org1", "svc_app", "env_prod", "A", "100.64.0.1:32001", core.InstanceHealthy, 100),
 	}
 	env := core.Environment{ID: "env_prod", OrgID: "org1", ProjectID: "project1", Kind: core.EnvProduction, DNSCode: "abc234"}
-	host := env.ServiceHostname("svc_cache")
+	cache := services["svc_cache"]
+	cache.DNSLabel = "svc-team-abc234"
+	services[cache.ID] = cache
+	host := cache.ServiceHostname(env)
 	for _, renamed := range []bool{false, true} {
 		if renamed {
 			s := services["svc_cache"]

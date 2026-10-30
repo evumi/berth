@@ -491,6 +491,7 @@ type Hello struct {
 	PanelEndpoints          []string `protobuf:"bytes,23,rep,name=panel_endpoints,json=panelEndpoints,proto3" json:"panel_endpoints,omitempty"`
 	PanelEndpointsSupported bool     `protobuf:"varint,24,opt,name=panel_endpoints_supported,json=panelEndpointsSupported,proto3" json:"panel_endpoints_supported,omitempty"`
 	ShortEnvironmentDns     bool     `protobuf:"varint,25,opt,name=short_environment_dns,json=shortEnvironmentDns,proto3" json:"short_environment_dns,omitempty"` // recognizes EnvProxy DNS namespaces; false on older agents
+	ShortServiceDns         bool     `protobuf:"varint,26,opt,name=short_service_dns,json=shortServiceDns,proto3" json:"short_service_dns,omitempty"`             // recognizes immutable ProxiedService DNS labels
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -696,6 +697,13 @@ func (x *Hello) GetPanelEndpointsSupported() bool {
 func (x *Hello) GetShortEnvironmentDns() bool {
 	if x != nil {
 		return x.ShortEnvironmentDns
+	}
+	return false
+}
+
+func (x *Hello) GetShortServiceDns() bool {
+	if x != nil {
+		return x.ShortServiceDns
 	}
 	return false
 }
@@ -6611,6 +6619,7 @@ func (x *EnvProxy) GetEnvironmentKind() string {
 
 type ProxiedService struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	DnsLabel      string                 `protobuf:"bytes,5,opt,name=dns_label,json=dnsLabel,proto3" json:"dns_label,omitempty"`    // immutable scoped label, separate from service_id
 	Alias         string                 `protobuf:"bytes,1,opt,name=alias,proto3" json:"alias,omitempty"`                          // service slug (Docker DNS alias on the env network)
 	Port          int32                  `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`                           // container port the clients dial
 	Backends      []string               `protobuf:"bytes,3,rep,name=backends,proto3" json:"backends,omitempty"`                    // remote host:port (mesh IP + published port)
@@ -6647,6 +6656,13 @@ func (x *ProxiedService) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ProxiedService.ProtoReflect.Descriptor instead.
 func (*ProxiedService) Descriptor() ([]byte, []int) {
 	return file_agent_v1_agent_proto_rawDescGZIP(), []int{71}
+}
+
+func (x *ProxiedService) GetDnsLabel() string {
+	if x != nil {
+		return x.DnsLabel
+	}
+	return ""
 }
 
 func (x *ProxiedService) GetAlias() string {
@@ -8240,7 +8256,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05event\x18\x05 \x01(\v2\x1e.berth.agent.v1.ContainerEventH\x00R\x05event\x12=\n" +
 	"\vexec_output\x18\x06 \x01(\v2\x1a.berth.agent.v1.ExecOutputH\x00R\n" +
 	"execOutputB\x05\n" +
-	"\x03msg\"\xb9\a\n" +
+	"\x03msg\"\xe5\a\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -8271,7 +8287,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x04jobs\x18\x16 \x03(\v2\x1a.berth.agent.v1.RunningJobR\x04jobs\x12'\n" +
 	"\x0fpanel_endpoints\x18\x17 \x03(\tR\x0epanelEndpoints\x12:\n" +
 	"\x19panel_endpoints_supported\x18\x18 \x01(\bR\x17panelEndpointsSupported\x122\n" +
-	"\x15short_environment_dns\x18\x19 \x01(\bR\x13shortEnvironmentDns\"s\n" +
+	"\x15short_environment_dns\x18\x19 \x01(\bR\x13shortEnvironmentDns\x12*\n" +
+	"\x11short_service_dns\x18\x1a \x01(\bR\x0fshortServiceDns\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -8828,8 +8845,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x10environment_kind\x18\x06 \x01(\tR\x0fenvironmentKind\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"u\n" +
-	"\x0eProxiedService\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x92\x01\n" +
+	"\x0eProxiedService\x12\x1b\n" +
+	"\tdns_label\x18\x05 \x01(\tR\bdnsLabel\x12\x14\n" +
 	"\x05alias\x18\x01 \x01(\tR\x05alias\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\x05R\x04port\x12\x1a\n" +
 	"\bbackends\x18\x03 \x03(\tR\bbackends\x12\x1d\n" +

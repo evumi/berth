@@ -11,6 +11,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -214,6 +215,10 @@ func (o *Orchestrator) JobContainer(ctx context.Context, orgID, serviceID, envID
 		return nil, fmt.Errorf("node %s: %w", nodeID, err)
 	}
 	r := &run{o: o, os: os, dep: live, svc: svc, env: env, red: NewRedactor(), image: live.Image}
+	r.serviceHost, err = serviceaddress.Hostname(ctx, os, o.store.System(), svc.ID, env)
+	if err != nil {
+		return nil, fmt.Errorf("resolve job service DNS identity: %w", err)
+	}
 	r.ownImage = r.builtHere(ctx, live.Image)
 	vars, red, err := o.secrets.Resolve(ctx, os, env.ID, svc.ID)
 	if err != nil {

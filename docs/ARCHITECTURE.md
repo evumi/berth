@@ -93,14 +93,19 @@ Variables belong to (project, environment) and optionally a single service.
   (P2), or one service of a compose file (P2). Its config is per project; per-environment
   differences are variables and domains only.
 - Docker network per (project, environment): `berth-<envid>`. Services of the same environment
-  reach each other by `<service-id>.pro.env-<dns-code>.berth.internal` in production and
-  `<service-id>.env-<dns-code>.berth.internal` in previews (service ID underscores become
-  hyphens), across nodes through the environment's east-west proxy (§11). Environment DNS
+  reach each other by `svc-<org-slug>-<service-code>.pro.env-<dns-code>.berth.internal` in production and
+  `svc-<org-slug>-<service-code>.env-<dns-code>.berth.internal` in previews, across nodes through the environment's east-west proxy (§11). Environment DNS
   codes are immutable, globally unique six-character random base32 strings. Migration 0044
   backfills existing environments transactionally; reopening also repairs empty codes left by
   an older panel during a temporary downgrade. Allocation retries collisions under a unique
   index. Environment IDs, networks, volumes, credentials and resource scopes do not change.
-  Service slugs and the old `<service-id>.<environment-id>.berth.internal` remain aliases.
+  Migration 0046 allocates immutable service DNS labels from each owning organization's slug
+  and six random base32 characters, including legacy long-ID services. Existing short IDs
+  retain their spelling. Invalid legacy organization slugs get a generated DNS namespace.
+  A unique index with retries prevents collisions; existing short IDs are reserved first.
+  Service IDs and all dependent references remain unchanged. Service slugs and both prior
+  `<service-id>.pro.env-<dns-code>` / `<service-id>.<environment-id>` names remain aliases
+  under `berth.internal`. Reopening repairs blank labels left by an older panel.
   Docker DNS resolves the registered aliases directly; it does not query the panel database.
   The stable hostname survives renames, restarts and deployments;
   deleting and recreating the service creates a new identity. It grants no access across
@@ -111,12 +116,14 @@ Variables belong to (project, environment) and optionally a single service.
   endpoint behavior; adding a name does not implement health-gated or weighted local routing.
   Panel-first rolling updates retain legacy displayed and injected endpoints until every
   enrolled agent advertises short-DNS support in Hello and every active instance of the
-  target service records the current DNS code. Existing instance rows default to an empty
+  target service records the current DNS code and service DNS label. Existing instance rows default to an empty
   marker; the orchestrator records the code only when creating a new container. An upgraded
   agent alone does not make an old local container's aliases ready. Offline older agents
   conservatively gate short endpoints too; no version-string guessing is used.
   EnvProxy carries the immutable DNS code and environment kind separately from its network ID;
-  agents validate them and derive both hostnames. The panel loads the environment through its
+  ProxiedService carries the immutable service DNS label separately from the service ID.
+  Agents validate them and derive all compatibility hostnames. A separate short-service-DNS
+  Hello capability gates promotion; older agents keep the environment-short endpoint. The panel loads the environment through its
   org-scoped store and checks that the service and environment belong to the same project.
   Existing containers acquire the added local DNS alias on their next deployment. Existing saved
   URL variables are not bulk-rewritten by this change. Explicit relinking selects the short

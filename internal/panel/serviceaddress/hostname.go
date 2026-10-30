@@ -14,6 +14,15 @@ import (
 func Hostname(ctx context.Context, os store.OrgStore, sys store.SystemStore, serviceID string, env *core.Environment) (string, error) {
 	legacy := core.ServiceHostname(serviceID, env.ID)
 	short := env.ServiceHostname(serviceID)
+	svc, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return "", err
+	}
+	if svc.ProjectID != env.ProjectID {
+		return "", core.ErrNotFound
+	}
+	current := svc.ServiceHostname(*env)
+	serviceReady := true
 	if short == legacy {
 		return legacy, nil
 	}
@@ -22,6 +31,9 @@ func Hostname(ctx context.Context, os store.OrgStore, sys store.SystemStore, ser
 		return "", err
 	}
 	for _, node := range nodes {
+		if !node.ShortServiceDNS {
+			serviceReady = false
+		}
 		if !node.ShortEnvironmentDNS {
 			return legacy, nil
 		}
@@ -30,10 +42,21 @@ func Hostname(ctx context.Context, os store.OrgStore, sys store.SystemStore, ser
 	if err != nil {
 		return "", err
 	}
+	active := 0
 	for _, instance := range instances {
+		if instance.State == core.InstanceStopped || instance.State == core.InstanceFailed {
+			continue
+		}
+		active++
+		if instance.ServiceDNSLabel != svc.DNSLabel {
+			serviceReady = false
+		}
 		if instance.DNSCode != env.DNSCode {
 			return legacy, nil
 		}
+	}
+	if serviceReady && active > 0 {
+		return current, nil
 	}
 	return short, nil
 }

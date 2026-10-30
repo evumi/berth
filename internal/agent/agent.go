@@ -496,6 +496,7 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		PanelEndpoints:          panelAddrs,
 		PanelEndpointsSupported: true,
 		ShortEnvironmentDns:     true,
+		ShortServiceDns:         true,
 	}, nil
 }
 
