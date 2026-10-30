@@ -21,6 +21,11 @@ the same change.
 - **berth-panel** (`cmd/berth-panel`): REST API under `/api/v1`, serves the SPA, owns SQLite,
   schedules and orchestrates deployments, renders Traefik routes, issues certificates, runs the
   agent gRPC server. One process.
+- **Optional handoff proxy** (`berth-panel handoff-proxy`, `internal/panel/handoff`): a separate
+  operator-managed process that queues new panel HTTP requests while the single writer moves.
+  It binds loopback, has a private Unix control socket, and never retries an attempted request.
+  It does not perform migration, provide HA, or keep Headscale/agent connections alive. See
+  [HANDOFF.md](HANDOFF.md) for the readiness, drain, routing and timeout requirements.
 - **berth-agent** (`cmd/berth-agent`): one per node. Dials the panel, runs commands against the
   local Docker daemon and buildkitd, health-checks containers, writes Traefik dynamic config
   files (ingress nodes), streams logs and metrics. Recoverable Cron commands also retain
