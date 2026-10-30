@@ -51,7 +51,7 @@ func tanstackFixture(t *testing.T) map[string]string {
 func TestGitAppTanStackBun(t *testing.T) {
 	bun := os.Getenv("BERTH_TEST_BUN")
 	if bun == "" {
-		t.Skip("set BERTH_TEST_BUN to Bun 1.3.14 for the real framework build")
+		t.Skip("set BERTH_TEST_BUN to Bun " + workerbundle.BunVersion + " for the real framework build")
 	}
 	// The flag form matches internal/workerbundle's Bun test, which shares the variable.
 	if bun == "1" {
@@ -64,8 +64,8 @@ func TestGitAppTanStackBun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	version, err := exec.CommandContext(ctx, bun, "--version").Output()
-	if err != nil || strings.TrimSpace(string(version)) != "1.3.14" {
-		t.Fatalf("need Bun 1.3.14: %s %v", version, err)
+	if err != nil || strings.TrimSpace(string(version)) != workerbundle.BunVersion {
+		t.Fatalf("need Bun %s: %s %v", workerbundle.BunVersion, version, err)
 	}
 	dir := t.TempDir()
 	for name, content := range tanstackFixture(t) {

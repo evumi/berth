@@ -2742,7 +2742,9 @@ still supplies editing behaviours such as folding and indentation.
 
 Build messages carry bounded Worker files, dependencies, revision, database mode and bun.lock.
 The shared `workerbundle` validator is applied by panel and agent. The agent writes a private
-build context and supplies fixed Bun/SDK/runtime files; no tenant code executes on the panel or
+build context and supplies fixed Bun/SDK/runtime files. Worker builds and runtime use Bun
+1.4.3 with an immutable multi-platform image digest; CI uses the same Bun version. Existing
+Worker images retain their runtime until rebuilt. No tenant code executes on the panel or
 agent host. Bun install disables lifecycle scripts, returns a bounded lockfile from BuildKit,
 and subsequent builds use frozen install. The lock is pinned once; concurrent conflicting
 locks fail the deployment. Source-only edits inherit the prior lock. Worker builds receive no
