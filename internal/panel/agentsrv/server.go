@@ -399,7 +399,8 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	}
 
 	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
-		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints()}
+		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(),
+		previewBuildIsolation: hello.GetPreviewBuildIsolation()}
 	s.reg.register(c)
 	go s.pushEndpoints(c)
 	s.log.Info("node connected", "node", n.ID, "version", n.Version, "ingress", n.Ingress)

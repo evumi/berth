@@ -196,3 +196,16 @@ func TestAdmitImagePerProject(t *testing.T) {
 		t.Fatal("ambiguous principal")
 	}
 }
+
+func TestMissingProjectCannotReusePrivateLedger(t *testing.T) {
+	l := NewPullLedger("", nil)
+	l.record("private", "org:orgA")
+	owner := ownerOf(map[string]string{LabelOrg: "orgA"})
+	if l.allowed("private", owner) || principalFor(owner, auth("alice")) != "" {
+		t.Fatal("missing project reused legacy org principal")
+	}
+	l.record("public", principalAnyone)
+	if !l.allowed("public", owner) {
+		t.Fatal("anonymous provenance lost")
+	}
+}

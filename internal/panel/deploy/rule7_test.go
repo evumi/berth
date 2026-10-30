@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -173,5 +174,33 @@ func TestPreviewBuildIsolatedFromProductionCache(t *testing.T) {
 	}
 	if b := builds[1].msg.GetBuild(); !b.GetPreview() || b.GetEnvironmentId() != env.ID {
 		t.Fatalf("preview build not isolated: preview=%v env=%q", b.GetPreview(), b.GetEnvironmentId())
+	}
+}
+
+func TestPreviewBuildLegacyFleetAndPinnedNode(t *testing.T) {
+	for _, pinned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pinned=%v", pinned), func(t *testing.T) {
+			e := newTestEnv(t, 2)
+			env := e.preview("env_pr1", core.EnvActive, 42)
+			e.agents.mu.Lock()
+			e.agents.legacyBuild = map[string]bool{"node1": true, "node2": !pinned}
+			e.agents.mu.Unlock()
+			e.service("svc_app", func(s *core.Service) {
+				gitService(42)(s)
+				if pinned {
+					s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
+				}
+			})
+			if pinned {
+				if err := e.st.Org(e.org).SetVolumeNode(context.Background(), "svc_app", env.ID, "node1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d := e.queue("svc_app", func(d *core.Deployment) { d.EnvironmentID = env.ID; d.CommitSHA = approvedSHA })
+			failed := e.wait(d.ID, core.DeployFailed)
+			if !strings.Contains(failed.Error, "upgrade") || len(e.agents.cmds("build")) != 0 {
+				t.Fatalf("preview dispatched: %s", failed.Error)
+			}
+		})
 	}
 }

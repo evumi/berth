@@ -53,6 +53,10 @@ the same change.
   builds use. Railpack cache ids are `<org>-<project>` in production and
   `<org>-<project>-<env>` in a preview. Railpack's secrets hash (readable by build steps) is
   HMAC-SHA256 under a per-org key derived from the node's random `<data dir>/build-hash.key`.
+  Agents explicitly advertise `Hello.preview_build_isolation`; preview scheduling requires it
+  on the current connection (including volume-pinned builds), and command dispatch rechecks
+  it on every retry. Older agents still build production; previews require upgrading an
+  eligible builder. No database capability state or version-string inference is used.
   Rootless when the host allows unprivileged user namespaces, else the standard image with
   `CAP_SYS_ADMIN` and `CAP_NET_ADMIN` (+ unconfined seccomp/AppArmor, private cgroup ns), never `--privileged`, no
   host mounts, no published ports, its own bridge network and state volume per org. The agent
@@ -1049,6 +1053,8 @@ and `internal/agent/eastwest` (proxies, iptables).
   asks the registry for the manifest, so the registry's access control decides. Check, pull and
   create hold a per-image-name lock so another org's pull cannot move the tag in between.
   Images that are no longer pullable (deleted from the registry) cannot be rolled back to.
+  A request without a project label never records or reuses private provenance, including
+  legacy per-org ledger entries; anonymous pull provenance remains reusable.
 - **buildkitd** networks use `bth-…` bridge names so the isolation chain covers them from the
   first build; the agent refreshes isolation before starting a buildkitd. Default limits: 4096
   pids, min(4 GiB, half the host's memory), min(2, host/2) CPUs (`--buildkit-*` flags). The

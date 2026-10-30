@@ -96,6 +96,7 @@ message Hello {
   bool panel_endpoints_supported = 24;
   bool short_environment_dns = 25; // recognizes EnvProxy DNS namespaces; false on older agents
   bool short_service_dns = 26; // recognizes immutable ProxiedService DNS labels
+  bool preview_build_isolation = 27; // separate preview buildkitd and state; false on older agents
 }
 
 message RunningJob {

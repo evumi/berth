@@ -115,7 +115,7 @@ func (o imageOwner) principal() string {
 	case o.org == "" || strings.Contains(o.org, "/") || strings.Contains(o.project, "/"):
 		return ""
 	case o.project == "":
-		return "org:" + o.org
+		return "" // missing project labels must never reuse legacy private pulls
 	default:
 		return "project:" + o.org + "/" + o.project
 	}
