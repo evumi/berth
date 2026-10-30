@@ -8,7 +8,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -179,11 +179,12 @@ func TestDatabaseGatewayBackendSelection(t *testing.T) {
 	ctx := context.Background()
 	db := newFakeValkey(t, map[string][2]string{"scope": {"p", ""}})
 	var dialled []string
-	var n atomic.Int32
+	var dialMu sync.Mutex
 	s, _ := newDBServer(t, nil)
 	s.cfg.DBDial = func(ctx context.Context, addr string) (net.Conn, error) {
-		n.Add(1)
+		dialMu.Lock()
 		dialled = append(dialled, addr)
+		dialMu.Unlock()
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", addr)
 	}
@@ -201,6 +202,8 @@ func TestDatabaseGatewayBackendSelection(t *testing.T) {
 	if l, err := redisCmd(c, r, "PING"); err != nil || l != "+PONG" {
 		t.Fatalf("failover: %q %v", l, err)
 	}
+	dialMu.Lock()
+	defer dialMu.Unlock()
 	for _, a := range dialled {
 		if a == "127.0.0.1:1" {
 			t.Fatal("dialled another node's loopback backend")
