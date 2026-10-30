@@ -639,6 +639,34 @@ reuse; there is no VACUUM.
   `pr-<n>` or `pr-<n>-<repo>`; one label under the per-org wildcard), else the sslip.io form. Hostnames of sleeping or starting previews route to
   the panel's wake page, which redeploys the env's last live images.
 
+### Response headers and error codes
+
+Every response the ingress answers, or forwards from an app, carries:
+
+- `Server: Berth`.
+- `X-Berth-Id: <nodeTag>::<deploymentId>` (`::<requestId>` from the edge). `nodeTag` is the
+  first 8 hex characters of SHA-256 of the node id, so no node name or address leaks.
+- `X-Robots-Tag: noindex` on generated and preview domains only, never on production custom
+  domains.
+- `X-Berth-Error: <CODE>` on platform errors only. Tenant routes blank it, and the edge strips
+  every `X-Berth-*` header an app sends, so an app cannot pass off its own 502 as a platform one.
+
+Platform error pages live under `/_berth/error/` on the panel, for any Host. Traefik uses them
+for 502 and 504 (its `errors` middleware) and for the routes that have nothing to serve; the
+edge answers with the same pages. A page is one self-contained HTML document (inline CSS, no
+external requests, light and dark by `prefers-color-scheme`), or JSON when the client asks for
+`application/json`.
+
+| Code | Status | When |
+|---|---|---|
+| `NOT_FOUND` | 404 | No route for the host |
+| `DEPLOYMENT_NOT_READY` | 503 | No healthy instance yet |
+| `PREVIEW_SLEEPING` | 503 | Preview paused or starting (wake page) |
+| `PREVIEW_PROTECTED` | 401 | Protected preview without a sign-in or share link |
+| `EDGE_UNAVAILABLE` | 503 | Protected host on a node whose edge proxy is not running |
+| `UPSTREAM_ERROR` | 502 | The app did not answer |
+| `UPSTREAM_TIMEOUT` | 504 | The app took too long to answer |
+
 ## 7. Logs and metrics
 
 - Containers use Docker's `json-file` driver over 3 files capped together at the node cleanup

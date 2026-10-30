@@ -231,6 +231,8 @@ type client struct {
 	h      *harness
 	hc     *http.Client
 	noCSRF bool
+	// bearer, when set, is sent as an OAuth access token.
+	bearer string
 }
 
 func (h *harness) client() *client {
@@ -286,6 +288,9 @@ func (c *client) do(method, path string, body any) resp {
 	}
 	if rd != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearer)
 	}
 	if !c.noCSRF {
 		if v := c.csrf(); v != "" {

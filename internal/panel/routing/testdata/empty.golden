@@ -14,13 +14,36 @@ http:
       middlewares:
         - berth-redirect-https
       service: noop@internal
+    berth-not-found:
+      entryPoints:
+        - websecure
+      rule: PathPrefix(`/`)
+      priority: 1
+      middlewares:
+        - berth-page-404
+      service: berth-panel
+      tls: {}
   middlewares:
+    berth-errors:
+      errors:
+        status:
+          - "502"
+          - "504"
+        service: berth-panel
+        query: /_berth/error/{status}
+    berth-page-404:
+      replacePath:
+        path: /_berth/error/404
     berth-redirect-https:
       redirectScheme:
         scheme: https
         permanent: true
+    berth-robots-nx:
+      headers:
+        customResponseHeaders:
+          X-Robots-Tag: noindex
   services:
-    berth-config-0798a2d8f3c0535ea37bcbc59d94b758895e2726392b90f4df71aec11aaa02b4:
+    berth-config-6b4af3977335d6ac6a340ba5a0c4cac25c48d8ed52752522855f94dcee7ac9fc:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

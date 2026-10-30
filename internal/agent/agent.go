@@ -173,7 +173,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if cfg.KVPort > 0 {
 		docker.ReserveHostPorts(cfg.KVPort) // nor the KV proxy's
 	}
-	edgeRun := startEdge(ctx, cfg, ident.Ingress, routes)
+	edgeRun := startEdge(ctx, cfg, ident.NodeID, ident.Ingress, routes)
 
 	endpoints, err := openPanelEndpoints(cfg.DataDir, cfg.PanelAddr)
 	if err != nil {

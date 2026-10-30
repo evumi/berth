@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/gatetoken"
 )
 
@@ -51,12 +52,15 @@ type Config struct {
 	MaxInjecting int
 	// HealthConcurrency bounds the active health checks running at once (16).
 	HealthConcurrency int
+	// NodeID is hashed into X-Berth-Id (errorpage.NodeTag); the id itself never leaves the node.
+	NodeID string
 }
 
 // Server is the edge proxy. Create it with New; it is safe for concurrent use.
 type Server struct {
 	cfg   Config
 	log   *slog.Logger
+	tag   string
 	tab   atomic.Pointer[table]
 	mu    sync.Mutex // serializes Apply
 	pools map[string]*pool
@@ -106,7 +110,7 @@ func New(cfg Config) *Server {
 	if cfg.HealthConcurrency <= 0 {
 		cfg.HealthConcurrency = 16
 	}
-	s := &Server{cfg: cfg, log: cfg.Log, pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting)}
+	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting)}
 	s.tr = cfg.Transport
 	if s.tr == nil {
 		s.tr = &http.Transport{

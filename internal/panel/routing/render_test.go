@@ -60,7 +60,7 @@ func TestRenderGolden(t *testing.T) {
 		{name: "empty", in: Input{}},
 		{
 			name: "full",
-			opt:  Options{PanelHost: "panel.example.com", PanelBackend: "http://127.0.0.1:7000"},
+			opt:  Options{PanelHost: "panel.example.com", PanelBackend: "http://127.0.0.1:7000", NodeTag: "a1b2c3d4"},
 			in: Input{
 				Instances: []core.Instance{
 					inst("i3", "svc_web", "env_p", "dep2", "127.0.0.1:32003", 100),
@@ -80,8 +80,9 @@ func TestRenderGolden(t *testing.T) {
 					{ID: "dom_d", ServiceID: "svc_priv", EnvironmentID: "env_p", Hostname: "private.example.org"},
 					{ID: "dom_e", ServiceID: "svc_web", EnvironmentID: "env_p", Hostname: "bad`host.example.org"},
 				},
-				Certs: []core.Certificate{unrelated, cert, expired, panel},
-				Now:   now,
+				Certs:    []core.Certificate{unrelated, cert, expired, panel},
+				Now:      now,
+				Previews: map[string]bool{"env_preview": true},
 			},
 		},
 		{

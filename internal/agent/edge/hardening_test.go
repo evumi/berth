@@ -59,6 +59,9 @@ func TestUnderscoreBerthHeadersStripped(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	for k, v := range f.last().Header {
+		if k == RequestIDHeader {
+			continue // the edge's own request id, never the client's
+		}
 		if strings.HasPrefix(strings.ReplaceAll(strings.ToLower(k), "_", "-"), "x-berth-") {
 			t.Fatalf("app saw %s: %v", k, v)
 		}

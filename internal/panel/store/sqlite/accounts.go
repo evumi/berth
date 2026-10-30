@@ -42,6 +42,9 @@ func (s *systemStore) ResetPassword(ctx context.Context, tokenHash []byte, passw
 		if _, err := d.q.ExecContext(ctx, `DELETE FROM sessions WHERE user_id=?`, userID); err != nil {
 			return err
 		}
+		if err := revokeUserOAuthGrants(ctx, d, userID, at); err != nil {
+			return err
+		}
 		_, err := d.q.ExecContext(ctx, `DELETE FROM password_resets WHERE user_id=?`, userID)
 		return err
 	})

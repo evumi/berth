@@ -33,7 +33,7 @@ func TestStartEdgePortBusy(t *testing.T) {
 	defer ln.Close()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	routes := &traefik.Writer{Dir: t.TempDir()}
-	r := startEdge(context.Background(), Config{EdgeAddr: ln.Addr().String(), Logger: log}, true, routes)
+	r := startEdge(context.Background(), Config{EdgeAddr: ln.Addr().String(), Logger: log}, "n1", true, routes)
 	st := r.status()
 	if r.srv != nil || routes.EdgeURL != "" || st.GetRunning() || st.GetError() == "" || int(st.GetPort()) != ln.Addr().(*net.TCPAddr).Port {
 		t.Fatalf("busy port: srv=%v url=%q status=%v", r.srv, routes.EdgeURL, st)
@@ -43,12 +43,12 @@ func TestStartEdgePortBusy(t *testing.T) {
 		t.Fatal("the edge port was accepted as a database external port")
 	}
 	// --edge off.
-	r = startEdge(context.Background(), Config{Logger: log}, true, &traefik.Writer{Dir: t.TempDir()})
+	r = startEdge(context.Background(), Config{Logger: log}, "n1", true, &traefik.Writer{Dir: t.TempDir()})
 	if st := r.status(); st == nil || st.GetRunning() || st.GetError() == "" {
 		t.Fatalf("off: %v", st)
 	}
 	// Not an ingress node: nothing to report.
-	if r := startEdge(context.Background(), Config{Logger: log}, false, nil); r.status() != nil {
+	if r := startEdge(context.Background(), Config{Logger: log}, "n1", false, nil); r.status() != nil {
 		t.Fatal("non-ingress node reports an edge")
 	}
 	// A free port: Traefik is pointed at it.
@@ -58,7 +58,7 @@ func TestStartEdgePortBusy(t *testing.T) {
 	free, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := free.Addr().String()
 	free.Close()
-	r = startEdge(ctx, Config{EdgeAddr: addr, Logger: log}, true, w)
+	r = startEdge(ctx, Config{EdgeAddr: addr, Logger: log}, "n1", true, w)
 	if r.srv == nil || w.EdgeURL != "http://"+addr {
 		t.Fatalf("free port: %+v %q", r, w.EdgeURL)
 	}

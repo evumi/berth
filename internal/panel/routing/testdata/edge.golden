@@ -14,6 +14,15 @@ http:
       middlewares:
         - berth-redirect-https
       service: noop@internal
+    berth-not-found:
+      entryPoints:
+        - websecure
+      rule: PathPrefix(`/`)
+      priority: 1
+      middlewares:
+        - berth-page-404
+      service: berth-panel
+      tls: {}
     berth-panel:
       entryPoints:
         - websecure
@@ -25,12 +34,17 @@ http:
       entryPoints:
         - websecure
       rule: Host(`api.example.org`)
+      middlewares:
+        - berth-errors
+        - berth-hdr-svc_api-env_prod
       service: svc-svc_api-env_prod
       tls: {}
     dom-dom_pr1:
       entryPoints:
         - websecure
       rule: Host(`web-pr-1.acme.preview.example.com`)
+      middlewares:
+        - berth-robots-nx
       service: berth-edge
       tls: {}
     dom-dom_shop:
@@ -43,15 +57,36 @@ http:
       entryPoints:
         - websecure
       rule: Host(`web-pr-2.acme.preview.example.com`)
+      middlewares:
+        - berth-robots-nx
       service: berth-edge
       tls: {}
   middlewares:
+    berth-errors:
+      errors:
+        status:
+          - "502"
+          - "504"
+        service: berth-panel
+        query: /_berth/error/{status}
+    berth-hdr-svc_api-env_prod:
+      headers:
+        customResponseHeaders:
+          Server: Berth
+          X-Berth-Error: ""
+    berth-page-404:
+      replacePath:
+        path: /_berth/error/404
     berth-redirect-https:
       redirectScheme:
         scheme: https
         permanent: true
+    berth-robots-nx:
+      headers:
+        customResponseHeaders:
+          X-Robots-Tag: noindex
   services:
-    berth-config-973e1cf9dee3deb8d4b359a2fdd42e1e07744bd529a6ab4f88736acb73309b50:
+    berth-config-befad5b954408006d618aba9f89fe5d03032b2f2dd86bada6a8cdae1e8abafcc:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

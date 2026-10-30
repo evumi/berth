@@ -3,7 +3,7 @@ import type {
   NodeCleanupSettings,
   NodeCleanupState,
   RegistryCredential, RegistryCredentialInput, ProductionState, BuildIntegration,
-  AccountPolicy, MailSettings, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
+  AccountPolicy, MailSettings, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
   ProjectHTTPS,
   CertificateRecord,
  DatabaseRows,
@@ -346,6 +346,14 @@ export const api = {
     request<{ user: User }>('/auth/login', { method: 'POST', body }),
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
   me: () => request<Me>('/me'),
+  // CLI sign-in: cookie session only (an OAuth token can never approve another sign-in).
+  cliDevice: (userCode: string) => request<CliAuthView>('/oauth/device', { query: { user_code: userCode } }),
+  cliRequest: (req: string) => request<CliAuthView>(`/oauth/requests/${id(req)}`),
+  approveCli: (req: string, body: CliApproval) =>
+    request<{ grant: CliGrant; redirect: string }>(`/oauth/requests/${id(req)}/approve`, { method: 'POST', body }),
+  denyCli: (req: string) => request<{ redirect: string }>(`/oauth/requests/${id(req)}/deny`, { method: 'POST' }),
+  cliGrants: () => list<CliGrant>('/oauth/grants'),
+  revokeCliGrant: (grant: string) => request<void>(`/oauth/grants/${id(grant)}`, { method: 'DELETE' }),
   createOrg: (name: string, slug?: string) => request<Org>('/orgs', { method: 'POST', body: { name, slug } }),
 
   // Org

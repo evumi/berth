@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   Rocket,
   Terminal,
+  TerminalSquare,
   Braces,
   Clock,
   Database,
@@ -70,6 +71,7 @@ import {
 } from './ui/menu'
 import { Skeleton, toast } from './ui/feedback'
 import { useWorkerText } from './worker/text'
+import { useCliAuthText } from '@/i18n/cli-auth'
 import { ScopeSwitcher, TeamMark } from './scope-switcher'
 
 export function useMe(): Me {
@@ -245,7 +247,9 @@ function ThemeRadios() {
 
 function UserMenu() {
   const t = useT()
+  const c = useCliAuthText()
   const me = useMe()
+  const { org } = useParams({ strict: false }) as { org?: string }
   const logout = useLogout()
   return (
     <Menu>
@@ -266,6 +270,14 @@ function UserMenu() {
           </div>
         </div>
         <MenuSeparator />
+        {org && (
+          <MenuItem asChild>
+            <Link to="/o/$org/account" params={{ org }}>
+              <TerminalSquare />
+              {c.grants}
+            </Link>
+          </MenuItem>
+        )}
         <MenuLabel>{t.common.theme}</MenuLabel>
         <ThemeRadios />
         <MenuSeparator />
@@ -1100,9 +1112,9 @@ export function PageSkeleton() {
 
 /**
  * Sign-in and first-run setup: one centered card on a soft warm glow, the lockup above it,
- * language and theme in the corner.
+ * language and theme in the corner. `wide` for forms with lists (the CLI consent page).
  */
-export function AuthLayout({ children }: { children: React.ReactNode }) {
+export function AuthLayout({ children, wide }: { children: React.ReactNode; wide?: boolean }) {
   const t = useT()
   return (
     <div className="relative isolate flex min-h-dvh flex-col overflow-hidden bg-bg">
@@ -1118,7 +1130,7 @@ export function AuthLayout({ children }: { children: React.ReactNode }) {
         </div>
       </div>
       <main className="flex flex-1 flex-col items-center px-4 pb-10 pt-6 sm:justify-center sm:pb-16 sm:pt-0">
-        <div className="w-full max-w-[420px] animate-reveal rounded-2xl border border-border-light bg-surface px-5 py-7 shadow-hero sm:px-9 sm:py-9">
+        <div className={cn('w-full animate-reveal rounded-2xl border border-border-light bg-surface px-5 py-7 shadow-hero sm:px-9 sm:py-9', wide ? 'max-w-[560px]' : 'max-w-[420px]')}>
           {children}
         </div>
         <p className="mt-6 text-center font-desc text-xs text-description">{t.app.tagline}</p>

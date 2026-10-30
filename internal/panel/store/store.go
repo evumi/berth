@@ -127,6 +127,8 @@ type SystemStore interface {
 	CronSystemStore
 	// Project API tokens (apitokens.go).
 	APITokenSystemStore
+	// OAuth grants and tokens (oauth.go).
+	OAuthSystemStore
 	// GitHub Actions builds (remotebuilds.go).
 	GitHubOutboxSystemStore
 	RemoteBuildSystemStore

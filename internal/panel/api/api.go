@@ -58,6 +58,8 @@ type Deps struct {
 	Certs          core.CertRequester
 	Routes         core.RouteRefresher
 	Stopper        core.ServiceStopper
+	// OAuth is the OpenID Provider behind CLI sign-in. Nil: the consent API answers 503.
+	OAuth OAuthService
 	// Teardown deletes services and projects with everything they run and store (the
 	// orchestrator, ARCHITECTURE §17). Nil: Stopper stops the instances and the rows are
 	// deleted (tests).
@@ -143,16 +145,20 @@ type Deps struct {
 }
 
 type server struct {
-	d                 Deps
-	storageStore      store.Store
-	log               *slog.Logger
-	mw                *auth.Middleware
-	limiter           *auth.Limiter
-	heartbeat         time.Duration
-	terms             terminalCounter
-	termReg           terminalRegistry
-	termCfg           atomic.Pointer[terminalConfig]
-	reveals           revealLimiter
+	d            Deps
+	storageStore store.Store
+	log          *slog.Logger
+	mw           *auth.Middleware
+	limiter      *auth.Limiter
+	heartbeat    time.Duration
+	terms        terminalCounter
+	termReg      terminalRegistry
+	termCfg      atomic.Pointer[terminalConfig]
+	reveals      revealLimiter
+	// mux is the router routes() built; requireScope resolves bearer requests' patterns on it.
+	mux               *chi.Mux
+	oauthLookups      revealLimiter
+	oauthStepUps      revealLimiter
 	databaseWorkbench databaseWorkbenchLimiter
 	// nodeSched serializes read-modify-writes of a node's worker/builder/cordoned flags.
 	nodeSched sync.Mutex
@@ -193,6 +199,8 @@ func newServer(d Deps) *server {
 		d.PublicIP = "127.0.0.1"
 	}
 	s := &server{d: d, storageStore: rawStore, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
+	s.oauthLookups = revealLimiter{limit: oauthLookupLimit, window: oauthLimitWindow}
+	s.oauthStepUps = revealLimiter{limit: oauthStepUpLimit, window: oauthLimitWindow}
 	s.termCfg.Store(&terminalConfig{check: terminalPing, rate: terminalInputRate, burst: terminalInputBurst})
 	if d.TrustedProxies != nil {
 		s.limiter.SetTrustedProxies(d.TrustedProxies)
@@ -202,10 +210,15 @@ func newServer(d Deps) *server {
 		s.d.DeviceKey = auth.DeviceKey([]byte(k))
 	}
 	s.mw = &auth.Middleware{Store: d.Store, Now: d.Clock, OnError: s.writeError}
+	if d.OAuth != nil {
+		s.mw.Bearer = d.OAuth
+	}
 	return s
 }
 
 func (s *server) now() time.Time { return s.d.Clock().UTC() }
+
+const apiPrefix = "/api/v1"
 
 func (s *server) routes() http.Handler {
 	r := chi.NewRouter()
@@ -218,8 +231,9 @@ func (s *server) routes() http.Handler {
 	member := m.RequireRole(core.RoleMember)
 	owner := m.RequireRole(core.RoleOwner)
 
-	r.Route("/api/v1", func(r chi.Router) {
-		r.Use(m.LoadUser)
+	s.mux = r
+	r.Route(apiPrefix, func(r chi.Router) {
+		r.Use(m.LoadUser, s.requireScope)
 		r.Get("/setup", s.getSetup)
 		r.Post("/setup", s.postSetup)
 		r.Post("/auth/login", s.login)
@@ -240,6 +254,7 @@ func (s *server) routes() http.Handler {
 			r.Use(m.RequireUser, m.RequireCSRF)
 			r.Post("/auth/logout", s.logout)
 			r.Get("/me", s.me)
+			s.oauthRoutes(r)
 			r.Post("/orgs", s.createOrg)
 			r.Get("/github/app", s.githubApp)
 			r.Get("/templates", s.listTemplates)

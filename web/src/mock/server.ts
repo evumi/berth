@@ -2,6 +2,7 @@ import { isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
 import { installNodeCleanupMock } from './node-cleanup'
 import { installAccountsMock } from './accounts'
+import { installCliAuthMock } from './cli-auth'
 import { installWorkerMock } from './worker'
 import { blogAppFiles } from './worker-app'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
@@ -76,6 +77,7 @@ const on = (method: string, pattern: string, h: Handler) =>
 
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installAccountsMock(on, platformAdmin)
+installCliAuthMock(on, platformAdmin, ME)
 
 let idSeq = 1000
 const rid = (p: string) => `${p}_${(idSeq++).toString(36)}${Math.random().toString(36).slice(2, 10)}`

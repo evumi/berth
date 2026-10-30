@@ -1562,3 +1562,39 @@ export type MailSettingsInput = Omit<MailSettings, 'key_set'> & { api_key?: stri
 export interface Invitation { id: string; org_id: string; email: string; role: Role; status: 'pending' | 'expired'; created_at: string; expires_at: string }
 export interface AccountLink { url: string; expires_at: string; delivery: 'sent' | 'failed' | 'not_requested' }
 export interface InvitationInfo { email: string; role: Role; org_name: string; existing_user: boolean; expires_at: string }
+
+// CLI sign-in (docs/API.md "CLI sign-in"): the consent page and the user's signed-in CLIs.
+export type CliHighRiskTtl = '1h' | '24h' | '168h'
+export interface CliScope { name: string; high_risk: boolean; step_up: boolean; platform_admin: boolean; default: boolean; read_only: boolean }
+export interface CliAuthRequest {
+  id: string
+  kind: 'device' | 'browser'
+  client_id: string
+  /** Catalog scopes the CLI asked for. */
+  scopes: string[]
+  user_code?: string
+  origin: { ip: string; user_agent: string; device_name: string }
+  created_at: string
+  expires_at: string
+}
+export interface CliAuthView {
+  request: CliAuthRequest
+  client_name: string
+  /** The whole catalog, in display order. */
+  scopes: CliScope[]
+  high_risk_ttls: CliHighRiskTtl[]
+  platform_admin: boolean
+  orgs: { id: string; slug: string; name: string; role: Role }[]
+}
+export interface CliApproval { orgs: string[]; scopes: string[]; high_risk_ttl?: CliHighRiskTtl; password?: string; device_name?: string }
+export interface CliGrant {
+  id: string
+  client_id: string
+  client_name: string
+  device_name: string
+  scopes: string[]
+  org_ids: string[]
+  high_risk_expires_at: string | null
+  created_at: string
+  last_used_at: string | null
+}

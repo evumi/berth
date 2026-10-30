@@ -1149,6 +1149,8 @@ export const en: Messages = {
     ownerOnly: 'Only owners can read the audit log.',
     columns: { at: 'Time', actor: 'Who', action: 'Action', target: 'Target' },
     actions: {
+      'oauth.grant_created': 'Signed in a CLI',
+      'oauth.grant_revoked': 'Revoked a CLI sign-in',
       'invitation.create': 'Created an invitation',
       'invitation.renew': 'Renewed an invitation',
       'invitation.revoke': 'Revoked an invitation',

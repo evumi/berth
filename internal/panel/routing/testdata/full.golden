@@ -14,6 +14,16 @@ http:
       middlewares:
         - berth-redirect-https
       service: noop@internal
+    berth-not-found:
+      entryPoints:
+        - websecure
+      rule: PathPrefix(`/`)
+      priority: 1
+      middlewares:
+        - berth-page-404
+        - berth-node-hdr
+      service: berth-panel
+      tls: {}
     berth-panel:
       entryPoints:
         - websecure
@@ -25,21 +35,70 @@ http:
       entryPoints:
         - websecure
       rule: Host(`api.example.org`)
+      middlewares:
+        - berth-errors
+        - berth-hdr-svc_api-env_p
       service: svc-svc_api-env_p
       tls: {}
     dom-dom_b:
       entryPoints:
         - websecure
       rule: Host(`web-production.acme.apps.example.com`)
+      middlewares:
+        - berth-errors
+        - berth-hdr-svc_web-env_p-nx
       service: svc-svc_web-env_p
       tls: {}
+    notready-dom_c:
+      entryPoints:
+        - websecure
+      rule: Host(`nothing-live.example.org`)
+      middlewares:
+        - berth-page-not-ready
+        - berth-node-hdr
+      service: berth-panel
+      tls: {}
   middlewares:
+    berth-errors:
+      errors:
+        status:
+          - "502"
+          - "504"
+        service: berth-panel
+        query: /_berth/error/{status}
+    berth-hdr-svc_api-env_p:
+      headers:
+        customResponseHeaders:
+          Server: Berth
+          X-Berth-Error: ""
+          X-Berth-Id: a1b2c3d4::dep_old
+    berth-hdr-svc_web-env_p-nx:
+      headers:
+        customResponseHeaders:
+          Server: Berth
+          X-Berth-Error: ""
+          X-Berth-Id: a1b2c3d4::dep2
+          X-Robots-Tag: noindex
+    berth-node-hdr:
+      headers:
+        customResponseHeaders:
+          X-Berth-Id: 'a1b2c3d4::'
+    berth-page-404:
+      replacePath:
+        path: /_berth/error/404
+    berth-page-not-ready:
+      replacePath:
+        path: /_berth/error/not-ready
     berth-redirect-https:
       redirectScheme:
         scheme: https
         permanent: true
+    berth-robots-nx:
+      headers:
+        customResponseHeaders:
+          X-Robots-Tag: noindex
   services:
-    berth-config-de8b8fd88f6916fdc0a9616984daf2f9aa4dfa8998d18d472df3b87bc9438090:
+    berth-config-fb09d465d706156fb403242a044428bd8650aee3f8abb88e62ac683248936bbd:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

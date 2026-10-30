@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/errorpage"
 )
 
 // Routing sends the hostnames of sleeping or starting previews to the panel (see
@@ -145,6 +146,7 @@ func writeWakePage(w http.ResponseWriter, st core.EnvStatus, panelURL string) {
 	}
 	page := strings.NewReplacer("{{title}}", title, "{{line1}}", l1, "{{line2}}", l2, "{{refresh}}", refresh, "{{spinner}}", spinner, "{{action}}", action).Replace(wakeHTML)
 	h := w.Header()
+	errorpage.SetCode(h, errorpage.PreviewSleeping)
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Retry-After", "5")
