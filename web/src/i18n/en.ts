@@ -843,6 +843,7 @@ export const en: Messages = {
     volumeOverlapWarn: 'During a deploy the old and new versions mount these volumes at the same time. Fine for uploads or caches; do not turn this on if a volume holds SQLite or another embedded database, or the data may be corrupted.',
     duckdb: {
       title: 'DuckDB',
+      optionalHint: 'Optional. DuckDB is not enabled for this service. Add it only if your app uses an embedded DuckDB database.',
       hint: 'An embedded DuckDB database this service opens. Berth mounts a private volume and sets DUCKDB_DATA_DIR and DUCKDB_STORAGE (plus the DUCKDB_S3_* settings for R2). DuckDB allows one writer. By default deployments stop the old copy first; an explicitly reviewed ownership handoff may overlap containers while keeping one writer.',
       add: 'Add DuckDB',
       remove: 'Remove',

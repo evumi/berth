@@ -360,8 +360,12 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
   const t = useT()
   const d = t.settings.duckdb
   const qc = useQueryClient()
+  const [adding, setAdding] = React.useState(false)
   const [v, setV] = React.useState(() => duckValues(svc.duckdb))
-  React.useEffect(() => setV(duckValues(svc.duckdb)), [svc.duckdb])
+  React.useEffect(() => {
+    setV(duckValues(svc.duckdb))
+    setAdding(false)
+  }, [svc.id, svc.duckdb])
   const save = useMutation({
     mutationFn: (body: DuckDB | null) => api.updateService(org, svc.id, { duckdb: body }),
     onSuccess: (s) => {
@@ -384,6 +388,20 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
     </Field>
   )
   const dirty = JSON.stringify(v) !== JSON.stringify(duckValues(svc.duckdb))
+
+  if (!svc.duckdb && !adding) {
+    return (
+      <SettingsCard icon={<Database />} title={d.title} description={d.optionalHint}>
+        {canWrite && (
+          <div>
+            <Button type="button" variant="secondary" aria-expanded={false} onClick={() => setAdding(true)}>
+              {d.add}
+            </Button>
+          </div>
+        )}
+      </SettingsCard>
+    )
+  }
 
   return (
     <SettingsCard
@@ -408,9 +426,17 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
                   </Button>
                 </>
               ) : (
-                <Button type="button" variant="primary" loading={save.isPending} onClick={submit}>
-                  {d.add}
-                </Button>
+                <>
+                  <Button type="button" variant="ghost" disabled={save.isPending} onClick={() => {
+                    setV(duckValues(svc.duckdb))
+                    setAdding(false)
+                  }}>
+                    {t.common.cancel}
+                  </Button>
+                  <Button type="button" variant="primary" loading={save.isPending} onClick={submit}>
+                    {d.add}
+                  </Button>
+                </>
               )}
             </div>
           </>
