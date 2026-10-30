@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -406,6 +407,21 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 	if err != nil {
 		return fmt.Errorf("list services: %w", err)
 	}
+	// A database that previews now share (ARCHITECTURE "Shared preview databases") keeps the
+	// data its pull request copy had before the switch: it is never removed automatically, so
+	// switching back, or a manual export, still finds it.
+	keep := map[string]bool{}
+	for i := range svcs {
+		if svcs[i].Platform == core.PlatformD2 {
+			keep[svcs[i].ID] = true
+			continue
+		}
+		_, shared, err := databases.SharedPreview(ctx, os, &svcs[i])
+		if err != nil {
+			return err
+		}
+		keep[svcs[i].ID] = shared
+	}
 	nodes := map[string]bool{}
 	for _, svc := range svcs {
 		got, err := o.nodesOf(ctx, os, svc.ID, env.ID)
@@ -415,7 +431,7 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 		pin, _ := os.VolumeNode(ctx, svc.ID, env.ID)
 		for n := range got {
 			nodes[n] = true
-			if svc.Platform != core.PlatformD2 && (len(svc.Volumes) > 0 || pin != "") {
+			if !keep[svc.ID] && (len(svc.Volumes) > 0 || pin != "") {
 				if err := o.queueCleanup(n, cleanupItem{kind: core.RemoveVolumesKind, org: orgID, svc: svc.ID, env: env.ID}); err != nil {
 					return fmt.Errorf("persist preview volume cleanup: %w", err)
 				}
@@ -434,7 +450,7 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 	}
 	stopErr := o.StopEnvironment(ctx, orgID, envID)
 	for _, svc := range svcs {
-		if svc.Platform == core.PlatformD2 {
+		if keep[svc.ID] {
 			continue
 		}
 		// The pin goes with the volumes: a reopened preview starts on new ones, anywhere.

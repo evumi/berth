@@ -104,7 +104,10 @@ type Config struct {
 	ConfigPort int
 	// KVPort is the project KV proxy's port on the same gateways (0: none).
 	KVPort int
-	Log    *slog.Logger
+	// GatewayPorts lists the shared preview database gateway ports per network
+	// (configsrv.Server.DatabasePorts); nil: none. SetGatewayPorts sets it after New.
+	GatewayPorts func() map[string][]int
+	Log          *slog.Logger
 }
 
 // Manager applies ApplyEnvProxies and keeps proxies and isolation rules in place. It is safe
@@ -126,6 +129,13 @@ type Manager struct {
 	extCount    int
 	extOverride map[string][]docker.ExternalSpec
 	extPending  map[string]pendingExternal
+}
+
+// SetGatewayPorts sets Config.GatewayPorts (the config server is built after the Manager).
+func (m *Manager) SetGatewayPorts(f func() map[string][]int) {
+	m.mu.Lock()
+	m.cfg.GatewayPorts = f
+	m.mu.Unlock()
 }
 
 // New builds a Manager. Call Init before serving.
@@ -455,12 +465,19 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort, KVPort: m.cfg.KVPort}
 	netByName := map[string]NetInfo{}
 	ipv6 := false
+	var dbPorts map[string][]int
+	if m.cfg.GatewayPorts != nil {
+		dbPorts = m.cfg.GatewayPorts()
+	}
 	for _, n := range nets {
 		netByName[n.Name] = n
 		in.Bridges = append(in.Bridges, n.Bridge)
 		ipv6 = ipv6 || n.IPv6
 		for _, g := range n.Gateways {
 			in.ConfigGateways = append(in.ConfigGateways, BridgeAddr{Bridge: n.Bridge, Addr: g})
+			for _, p := range dbPorts[n.Name] {
+				in.GatewayPorts = append(in.GatewayPorts, BridgePort{Bridge: n.Bridge, Addr: g, Port: p})
+			}
 		}
 	}
 	hosts, err := m.cfg.HostAddrs()

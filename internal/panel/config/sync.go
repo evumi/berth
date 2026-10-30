@@ -38,6 +38,12 @@ type D2Source interface {
 	EnvD2(ctx context.Context, orgID, projectID, envID string) (*agentpb.EnvD2, error)
 }
 
+// DatabasesSource is the shared preview database part of an environment's entry
+// (databases.Manager.EnvDatabases): only pull request previews get entries.
+type DatabasesSource interface {
+	EnvDatabases(ctx context.Context, orgID, projectID, envID string) ([]*agentpb.EnvDatabase, error)
+}
+
 type Sender interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
 }
@@ -62,6 +68,8 @@ type Syncer struct {
 	// Queues adds the queues entry (capabilities.Manager); nil: none.
 	Queues QueuesSource
 	D2     D2Source
+	// Databases adds the shared preview database gateways (databases.Manager); nil: none.
+	Databases DatabasesSource
 
 	mu        sync.Mutex
 	supported map[string]bool              // node -> its agent serves config (Hello)
@@ -301,6 +309,21 @@ func (s *Syncer) entry(ctx context.Context, orgID, envID string) (*agentpb.EnvCo
 			return nil, "", err
 		}
 		fp = append(fp, "d2", ec.D2.GetBackend(), ec.D2.GetNodeId(), ec.D2.GetResourceEnvironmentId())
+	}
+	if s.Databases != nil {
+		dbs, err := s.Databases.EnvDatabases(ctx, orgID, e.ProjectID, e.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(dbs) > 0 {
+			ec.Databases = dbs
+			b, err := proto.MarshalOptions{Deterministic: true}.Marshal(&agentpb.EnvConfig{Databases: dbs})
+			if err != nil {
+				return nil, "", err
+			}
+			sum := sha256.Sum256(b)
+			fp = append(fp, "databases", hex.EncodeToString(sum[:12]))
+		}
 	}
 	return ec, strings.Join(fp, "|"), nil
 }

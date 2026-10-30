@@ -65,6 +65,37 @@ type ServiceLink struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// PreviewDatabase is how the previews of a database service's project reach it
+// (ARCHITECTURE "Shared preview databases"). A service without a row runs one database per
+// preview environment, as before. "shared": every preview of the project uses one database in
+// the project's preview capability scope, through the agents' gateway port GatewayPort.
+// The port stays reserved for the service when the mode goes back to "environment".
+type PreviewDatabase struct {
+	OrgID       string    `json:"-"`
+	ServiceID   string    `json:"service_id"`
+	ProjectID   string    `json:"project_id"`
+	Mode        string    `json:"mode"`
+	GatewayPort int       `json:"gateway_port"`
+	UpdatedBy   string    `json:"-"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	// Avoid lists ports a newly assigned gateway port must skip (external ports published in
+	// the gateway range before it was reserved: Docker would take the gateway's traffic). Not stored.
+	Avoid []int `json:"-"`
+}
+
+// Preview database modes.
+const (
+	PreviewDatabaseShared      = "shared"
+	PreviewDatabaseEnvironment = "environment"
+)
+
+// The gateway ports of shared preview databases, on every environment bridge's gateway next to
+// the config (7300) and KV (7301) listeners. A project has at most PreviewGatewayPorts of them.
+const (
+	PreviewGatewayPortFirst = 7310
+	PreviewGatewayPorts     = 64
+)
+
 // ExternalAccess is the opt-in public host port of a database service's production instance
 // (ARCHITECTURE "Database external access"). Port is unique per node among enabled rows.
 type ExternalAccess struct {
@@ -147,6 +178,16 @@ type DataStore interface {
 	ServiceLinks(ctx context.Context, databaseID string) ([]ServiceLink, error)
 	DeleteServiceLink(ctx context.Context, databaseID, serviceID string) error
 
+	// PreviewDatabase returns a database service's preview mode, core.ErrNotFound when it has
+	// none (one database per preview environment).
+	PreviewDatabase(ctx context.Context, serviceID string) (*PreviewDatabase, error)
+	// PreviewDatabases lists the rows of a project's database services.
+	PreviewDatabases(ctx context.Context, projectID string) ([]PreviewDatabase, error)
+	// SetPreviewDatabase inserts or updates the row of a database service of this org. A new
+	// row with GatewayPort 0 gets the project's lowest free port; an existing row keeps its
+	// port. core.ErrConflict when the project has no free port left.
+	SetPreviewDatabase(ctx context.Context, p *PreviewDatabase) error
+
 	// ExternalAccess returns a database service's external access, core.ErrNotFound when it
 	// was never set.
 	ExternalAccess(ctx context.Context, serviceID string) (*ExternalAccess, error)
@@ -185,4 +226,8 @@ type DataSystemStore interface {
 	// is closing). A database that is not placed yet reserves nothing, so nodeID "" returns
 	// nothing: its port is checked on the node it is placed on. Only port numbers leave this call.
 	ExternalPortsInUse(ctx context.Context, nodeID, exceptServiceID string) ([]int, error)
+	// ExternalPortsBetween lists the external ports in [lo, hi] any database of any org was
+	// given or requested, enabled or not, on any node, plus live holds. Only port numbers leave
+	// this call (shared preview database gateway ports skip them).
+	ExternalPortsBetween(ctx context.Context, lo, hi int) ([]int, error)
 }

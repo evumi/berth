@@ -18,6 +18,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -350,6 +351,11 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 		svc := &svcs[i]
 		if svc.Platform != "" {
 			continue // Platform resources have an independent capability lifecycle
+		}
+		if _, shared, err := databases.SharedPreview(ctx, os, svc); err != nil {
+			return n, err
+		} else if shared {
+			continue // runs once in the project's preview resource scope, reached through the gateway
 		}
 		ofPR := OfPR(svc, repoID)
 		d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "pr", CreatedBy: createdBy}

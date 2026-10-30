@@ -40,6 +40,9 @@ type Agents struct {
 	PublicURLFunc func() string
 	// Wait bounds the pre-start push (default 10 s); a slow push never fails the deployment.
 	Wait time.Duration
+	// DatabaseHosts lists the shared preview database hostnames of an environment
+	// (databases.Manager.EnvDatabaseHosts); nil: none.
+	DatabaseHosts func(ctx context.Context, orgID, envID string) ([]string, error)
 }
 
 func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
@@ -95,6 +98,13 @@ func (a Agents) prepare(ctx context.Context, nodeID string, run *agentpb.RunCont
 	}
 	c.Env[EnvToken] = tok
 	c.ConfigGateway = true
+	if a.DatabaseHosts != nil {
+		hosts, err := a.DatabaseHosts(ctx, org, env)
+		if err != nil {
+			a.Service.log().Warn("shared preview database hosts for a new instance", "environment", env, "err", err)
+		}
+		c.DatabaseHosts = hosts
+	}
 	c.Redact = append(c.Redact, tok)
 	return c
 }

@@ -127,6 +127,29 @@ func (o *orgStore) ExternalHolds(ctx context.Context, serviceID string) ([]store
 	return out, nil
 }
 
+func (y *system) ExternalPortsBetween(ctx context.Context, lo, hi int) ([]int, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := map[int]bool{}
+	var out []int
+	add := func(p int) {
+		if p >= lo && p <= hi && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, x := range s.externalRows() {
+		add(x.Port)
+		add(x.RequestedPort)
+	}
+	for _, h := range s.liveHolds() {
+		add(h.Port)
+	}
+	sort.Ints(out)
+	return out, nil
+}
+
 func (y *system) ExternalPortsInUse(ctx context.Context, nodeID, exceptServiceID string) ([]int, error) {
 	if nodeID == "" {
 		return nil, nil

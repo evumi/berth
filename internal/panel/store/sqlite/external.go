@@ -117,6 +117,26 @@ func (s *orgStore) ExternalHolds(ctx context.Context, serviceID string) ([]store
 	return out, rows.Err()
 }
 
+func (s *systemStore) ExternalPortsBetween(ctx context.Context, lo, hi int) ([]int, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT port FROM database_external_access WHERE port BETWEEN ? AND ?
+		UNION SELECT requested_port FROM database_external_access WHERE requested_port BETWEEN ? AND ?
+		UNION SELECT port FROM database_external_holds WHERE port BETWEEN ? AND ?
+		ORDER BY 1`, lo, hi, lo, hi, lo, hi)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int
+	for rows.Next() {
+		var p int
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 func (s *systemStore) ExternalPortsInUse(ctx context.Context, nodeID, exceptServiceID string) ([]int, error) {
 	if nodeID == "" {
 		return nil, nil // not placed: nothing to collide with until it is

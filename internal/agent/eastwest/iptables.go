@@ -74,6 +74,16 @@ type RuleInput struct {
 	ConfigGateways []BridgeAddr
 	// KVPort: the project KV proxy on the same gateways (configsrv/kv.go). 0: none.
 	KVPort int
+	// GatewayPorts are the shared preview database gateways (configsrv/dbgateway.go): one
+	// port on one bridge's gateway each, never a range and never another bridge's gateway.
+	GatewayPorts []BridgePort
+}
+
+// BridgePort is a TCP port of the host on one bridge's address.
+type BridgePort struct {
+	Bridge string
+	Addr   netip.Addr
+	Port   int
 }
 
 // BridgeAddr is an address of the host on one bridge.
@@ -242,6 +252,29 @@ func Render(in RuleInput, family int) ([]byte, error) {
 				w("-A %s -i %s -d %s -p tcp --dport %d -j RETURN", chainIn, g.Bridge, hostPfx(a), p)
 			}
 		}
+	}
+	gps := append([]BridgePort(nil), in.GatewayPorts...)
+	sort.Slice(gps, func(i, j int) bool {
+		if gps[i].Bridge != gps[j].Bridge {
+			return gps[i].Bridge < gps[j].Bridge
+		}
+		if gps[i].Addr != gps[j].Addr {
+			return gps[i].Addr.Less(gps[j].Addr)
+		}
+		return gps[i].Port < gps[j].Port
+	})
+	for i, g := range gps {
+		a := g.Addr.Unmap().WithZone("")
+		if !a.IsValid() || a.Is4() != is4 || a.IsLinkLocalUnicast() || g.Port <= 0 || g.Port > 65535 {
+			continue
+		}
+		if i > 0 && gps[i-1] == g {
+			continue
+		}
+		if !ifaceRE.MatchString(g.Bridge) {
+			return nil, fmt.Errorf("bridge name %q", g.Bridge)
+		}
+		w("-A %s -i %s -d %s -p tcp --dport %d -j RETURN", chainIn, g.Bridge, hostPfx(a), g.Port)
 	}
 	if !is4 {
 		// neighbour discovery and router solicitation on the bridge

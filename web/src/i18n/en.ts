@@ -1179,6 +1179,7 @@ export const en: Messages = {
       'platform.github_app.delete': 'Disconnected the GitHub App',
       'service.link': 'Linked a database',
       'service.unlink': 'Unlinked a database',
+      'service.preview_database': 'Changed how previews get a database',
       'database.external_access': 'Changed database external access',
       'backup.run': 'Ran a backup',
       'backup.schedule': 'Changed the backup time',
@@ -1507,6 +1508,14 @@ export const en: Messages = {
     unlinkLocked: 'Created with this service; it cannot be unlinked',
     unlinkTitle: (name: string) => `Unlink ${name}?`,
     unlinkBody: (url: string) => `The ${url} variable stays on that service; delete it in its variables if you no longer need it.`,
+    previewTitle: 'Preview environments',
+    previewShared: 'Shared',
+    previewEnvironment: 'Per preview',
+    previewSharedBody: 'All of this project\'s previews use one copy of this database, separate from production. Its data stays when a pull request closes or a preview expires.',
+    previewEnvironmentBody: 'Every preview gets its own empty copy of this database, removed with the preview.',
+    previewSwitched: (n: number, custom: number) =>
+      `Switched; ${n} preview link variable(s) updated` + (custom ? `, ${custom} edited by hand left unchanged` : '') + '. Redeploy the previews to apply.',
+    previewOwnerOnly: 'Only owners can change this',
   },
   dbConn: {
     passwordPlaceholder: '<password>',

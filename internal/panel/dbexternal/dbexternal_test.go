@@ -25,6 +25,7 @@ func TestAllowed(t *testing.T) {
 		{18082, ErrPortReserved}, {18083, ErrPortReserved}, {18443, ErrPortReserved}, {41641, ErrPortReserved},
 		{32768, ErrPortReserved}, {45000, ErrPortReserved}, {60999, ErrPortReserved},
 		{9000, ErrPortReserved}, {5000, ErrPortReserved},
+		{7309, nil}, {7310, ErrPortReserved}, {7373, ErrPortReserved}, {7374, nil}, // shared preview database gateways
 	} {
 		if err := pol.Allowed(c.port); !errors.Is(err, c.want) && !(err == nil && c.want == nil) {
 			t.Errorf("Allowed(%d) = %v, want %v", c.port, err, c.want)

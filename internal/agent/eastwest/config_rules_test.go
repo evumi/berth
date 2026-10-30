@@ -102,3 +102,54 @@ func TestRenderKVException(t *testing.T) {
 		t.Fatalf("rules:\n%s", strings.Join(got, "\n"))
 	}
 }
+
+// Shared preview database gateways: one exact (bridge, gateway, port) rule each, before the
+// drops; another bridge's gateway and the ports in between stay closed.
+func TestRenderDatabaseGatewayPorts(t *testing.T) {
+	in := ruleInput()
+	in.ConfigPort = 7300
+	in.ConfigGateways = []BridgeAddr{{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("172.21.0.1")}}
+	in.GatewayPorts = []BridgePort{
+		{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("172.21.0.1"), Port: 7312},
+		{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("172.21.0.1"), Port: 7310},
+		{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("172.21.0.1"), Port: 7310}, // duplicate
+		{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("fd00:21::1"), Port: 7310}, // other family
+		{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("fe80::1"), Port: 7310},    // link-local: never
+		{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("172.21.0.1"), Port: 0},    // invalid
+	}
+	doc, err := Render(in, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	firstDrop, lastAccept := -1, -1
+	for i, l := range strings.Split(string(doc), "\n") {
+		if strings.Contains(l, "--dport 73") {
+			got = append(got, l)
+			lastAccept = i
+		}
+		if firstDrop < 0 && strings.HasPrefix(l, "-A "+chainIn+" ") && strings.HasSuffix(l, "-j DROP") {
+			firstDrop = i
+		}
+	}
+	want := []string{
+		"-A BERTH-ISO-IN -i bth-aaaaaaaaaaa -d 172.21.0.1/32 -p tcp --dport 7300 -j RETURN",
+		"-A BERTH-ISO-IN -i bth-aaaaaaaaaaa -d 172.21.0.1/32 -p tcp --dport 7310 -j RETURN",
+		"-A BERTH-ISO-IN -i bth-aaaaaaaaaaa -d 172.21.0.1/32 -p tcp --dport 7312 -j RETURN",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") || lastAccept > firstDrop {
+		t.Fatalf("rules:\n%s", strings.Join(got, "\n"))
+	}
+	doc6, err := Render(in, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc6), "-A BERTH-ISO-IN -i bth-aaaaaaaaaaa -d fd00:21::1/128 -p tcp --dport 7310 -j RETURN") ||
+		strings.Contains(string(doc6), "fe80::1") {
+		t.Fatalf("v6 rules:\n%s", doc6)
+	}
+	in.GatewayPorts = []BridgePort{{Bridge: "bad bridge", Addr: netip.MustParseAddr("172.21.0.1"), Port: 7310}}
+	if _, err := Render(in, 4); err == nil {
+		t.Fatal("bad bridge name accepted")
+	}
+}

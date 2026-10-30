@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/api"
 	"github.com/evumi/berth/internal/panel/backups"
 	"github.com/evumi/berth/internal/panel/databases"
@@ -82,7 +83,11 @@ func newP2(f p2Flags, db store.Store, box *secrets.Box, agents agentSender, log 
 }
 
 func (p *p2) deployHooks() deploy.Hooks {
-	return deploy.Hooks{Prepare: p.dbs.PrepareDeploy, Finished: p.notify.DeploymentFinished, ServiceDeleting: p.dbs.ServiceDeleting}
+	finished := func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus, msg string) {
+		p.notify.DeploymentFinished(orgID, d, svc, env, st, msg)
+		p.dbs.DeploymentFinished(orgID, d, svc, env, st, msg) // shared preview database gateways
+	}
+	return deploy.Hooks{Prepare: p.dbs.PrepareDeploy, Finished: finished, ServiceDeleting: p.dbs.ServiceDeleting}
 }
 
 func (p *p2) apiDeps() api.P2Deps {

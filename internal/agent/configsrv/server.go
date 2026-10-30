@@ -63,6 +63,8 @@ type Config struct {
 	Backends func(ctx context.Context, envID, serviceID string) ([]string, error)
 	// Invoke makes the delivery requests (tests); nil: invoke.New().
 	Invoke *invoke.Client
+	// DBDial connects the database gateway to a backend (tests). Default: TCP, 5 s.
+	DBDial func(ctx context.Context, addr string) (net.Conn, error)
 }
 
 type tokenHash struct {
@@ -78,6 +80,7 @@ type entry struct {
 	kv      *kvEntry // nil: kv is not enabled for the project
 	q       *qEntry  // nil: neither queues nor alarms is enabled for the project
 	d2      *agentpb.EnvD2
+	dbs     map[int]*dbRoute // shared preview database gateway port -> route (dbgateway.go)
 }
 
 type listener struct {
@@ -101,6 +104,9 @@ type Server struct {
 	kvListeners map[string]net.Listener          // gateway address -> KV proxy listener
 	kvConns     map[string]map[net.Conn]struct{} // env id -> open proxied client connections
 
+	dbListeners map[string]*dbListener              // gateway:port -> database gateway listener
+	dbConns     map[dbConnKey]map[net.Conn]struct{} // open proxied database connections
+
 	vpool      pool          // Valkey connections of /v1/queues, /v1/alarms and the dispatcher
 	wakeCh     chan struct{} // a message was sent on this node
 	disp       dispatcher
@@ -121,6 +127,7 @@ func New(cfg Config) *Server {
 	}
 	s := &Server{cfg: cfg, envs: map[string]*entry{}, byNet: map[string]string{}, listeners: map[string]*listener{},
 		netGWs: map[string][]string{}, failed: map[string]string{}, kvListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
+		dbListeners: map[string]*dbListener{}, dbConns: map[dbConnKey]map[net.Conn]struct{}{},
 		wakeCh: make(chan struct{}, 1)}
 	s.vpool.dial = s.dialValkey
 	s.http = &http.Server{
@@ -161,7 +168,8 @@ func (s *Server) Status() *agentpb.ConfigStatus {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	st := &agentpb.ConfigStatus{Running: true, Port: int32(s.cfg.Port), Queues: s.cfg.Backends != nil}
+	st := &agentpb.ConfigStatus{Running: true, Port: int32(s.cfg.Port), Queues: s.cfg.Backends != nil,
+		DatabaseGateway: true}
 	if s.cfg.KVPort > 0 {
 		st.KvPort = int32(s.cfg.KVPort)
 	}
@@ -217,6 +225,9 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 		if err := validate(e); err != nil {
 			return err
 		}
+		if err := validateDatabases(e, s.cfg.Port, s.cfg.KVPort); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	keep := map[string]bool{}
@@ -229,6 +240,7 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 	drop := func(id string) {
 		if e, ok := s.envs[id]; ok {
 			s.closeKVConnsLocked(id)
+			s.closeDBConnsLocked(id)
 			close(e.changed) // long polls re-check and find the environment gone
 			delete(s.byNet, e.network)
 			delete(s.envs, id)
@@ -260,9 +272,16 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 		if d := u.GetD2(); d != nil {
 			ne.d2 = &agentpb.EnvD2{Backend: d.GetBackend(), NodeId: d.GetNodeId(), ResourceEnvironmentId: d.GetResourceEnvironmentId()}
 		}
+		ne.dbs = newDBRoutes(u)
 		old := s.envs[u.GetEnvId()]
 		if old != nil && !old.kv.same(ne.kv) {
 			s.closeKVConnsLocked(u.GetEnvId()) // a new backend or user, or kv turned off
+		}
+		if old != nil {
+			// A new primary or proxy set, or a database switched back to per-environment mode.
+			if ports := changedDBPorts(old.dbs, ne.dbs); len(ports) > 0 {
+				s.closeDBConnsLocked(u.GetEnvId(), ports...)
+			}
 		}
 		switch {
 		case old == nil:
@@ -286,6 +305,7 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 			pooled[e.q.backend+"|"+e.q.user] = true
 		}
 	}
+	dbChanged := s.syncDBListenersLocked()
 	s.mu.Unlock()
 	s.vpool.drop(func(k string) bool { return pooled[k] })
 	s.wake() // new or changed queues are polled at once
@@ -293,6 +313,9 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 	// the reconcile) get one now.
 	for _, n := range nets {
 		s.Network(ctx, n)
+	}
+	if dbChanged {
+		s.onListen(ctx)
 	}
 	return nil
 }
@@ -434,6 +457,7 @@ func (s *Server) Reconcile(ctx context.Context) error {
 			delete(s.failed, name)
 		}
 	}
+	added = s.syncDBListenersLocked() || added
 	s.mu.Unlock()
 	if added {
 		s.onListen(ctx)
@@ -477,6 +501,7 @@ func (s *Server) listen(nets []Net) bool {
 			s.netGWs[n.Name] = append(s.netGWs[n.Name], key)
 			added = true
 			s.listenKVLocked(n.Name, key)
+			s.syncDBListenersLocked()
 			go func() {
 				if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 					s.cfg.Log.Warn("config listener stopped", "addr", key, "err", err)
@@ -517,6 +542,15 @@ func (s *Server) Close() {
 	for g, l := range s.kvListeners {
 		_ = l.Close()
 		delete(s.kvListeners, g)
+	}
+	for k, l := range s.dbListeners {
+		_ = l.ln.Close()
+		delete(s.dbListeners, k)
+	}
+	for _, conns := range s.dbConns {
+		for c := range conns {
+			_ = c.Close()
+		}
 	}
 	s.mu.Unlock()
 	_ = s.http.Close()

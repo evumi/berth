@@ -42,6 +42,8 @@ func (s *server) p2Routes(r chi.Router) {
 	r.Get("/services/{service}/links", s.listLinks)
 	r.With(member).Post("/services/{service}/links", s.addLink)
 	r.With(member).Delete("/services/{service}/links/{target}", s.deleteLink)
+	// Switching rewrites the preview link variables of every linked service: owners only.
+	r.With(owner).Put("/services/{service}/preview-database", s.putPreviewDatabase)
 }
 
 // p2Error maps the P2 packages' validation errors to API errors with their messages.
@@ -291,6 +293,9 @@ type databaseReq struct {
 	core.Service
 	LinkTo     []string `json:"link_to"`
 	BackupHour *int     `json:"backup_hour"`
+	// PerEnvironmentPreviews gives every preview its own copy (the default is one copy shared
+	// by the project's previews).
+	PerEnvironmentPreviews bool `json:"per_environment_previews"`
 }
 
 type databaseView struct {
@@ -300,6 +305,11 @@ type databaseView struct {
 	URLKey     string   `json:"url_variable"`
 	// LinkKeys are every variable linked services receive (libSQL: URL and token).
 	LinkKeys []string `json:"link_variables"`
+	// PreviewMode is "shared" (one copy for all the project's previews), "environment" (one per
+	// preview), or "" (one per preview, from before shared previews; nothing was migrated).
+	PreviewMode string `json:"preview_mode"`
+	// PreviewGatewayPort is the port previews reach a shared database at (0: never shared).
+	PreviewGatewayPort int `json:"preview_gateway_port,omitempty"`
 }
 
 // createServiceP2 sends source.type=database to createDatabase and everything else to the
@@ -375,7 +385,8 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		return
 	}
 	err = s.d.Store.Tx(ctx, func(tx store.Store) error {
-		if err := s.d.P2.Databases.Create(ctx, tx, os.OrgID(), &svc, databases.CreateOptions{LinkTo: req.LinkTo, UpdatedBy: s.user(r).ID}); err != nil {
+		if err := s.d.P2.Databases.Create(ctx, tx, os.OrgID(), &svc, databases.CreateOptions{LinkTo: req.LinkTo, UpdatedBy: s.user(r).ID,
+			PerEnvironmentPreviews: req.PerEnvironmentPreviews}); err != nil {
 			return err
 		}
 		if req.BackupHour != nil {
@@ -392,6 +403,9 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		return
 	}
 	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID, "database": svc.Source.DatabaseKind})
+	if len(req.LinkTo) > 0 {
+		s.d.P2.Databases.PushPreviews(ctx, os.OrgID(), p.ID)
+	}
 	v, err := s.databaseView(r, os, &svc)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -419,7 +433,52 @@ func (s *server) databaseView(r *http.Request, os store.OrgStore, svc *core.Serv
 	} else if !errors.Is(err, core.ErrNotFound) {
 		return nil, err
 	}
+	pd, err := databases.PreviewMode(ctx, os, svc)
+	if err != nil {
+		return nil, err
+	}
+	if pd != nil {
+		v.PreviewMode, v.PreviewGatewayPort = pd.Mode, pd.GatewayPort
+	}
 	return v, nil
+}
+
+// putPreviewDatabase switches a database between one copy shared by the project's previews and
+// one per preview. Nothing is moved, merged or deleted: the response lists which link variables
+// were rewritten, which were left alone because they were customized, and what to redeploy.
+func (s *server) putPreviewDatabase(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Secrets == nil || s.d.P2.Databases == nil {
+		s.writeError(w, r, unavailable("database services"))
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.Mode != store.PreviewDatabaseShared && req.Mode != store.PreviewDatabaseEnvironment {
+		s.writeError(w, r, invalid("mode", "mode must be shared or environment"))
+		return
+	}
+	os := s.org(r)
+	res, err := s.d.P2.Databases.SetPreviewMode(r.Context(), os.OrgID(), svc.ID, req.Mode, s.user(r).ID)
+	if err != nil {
+		if errors.Is(err, core.ErrConflict) {
+			err = conflict("this database's previews cannot be switched (a platform database, being deleted, or the project's 64 shared database ports are in use)")
+		}
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	s.audit(r, os, "service.preview_database", "service:"+svc.ID, map[string]any{"mode": res.Mode, "previous": res.Previous,
+		"rewritten": len(res.Rewritten), "customized": len(res.Customized)})
+	writeJSON(w, http.StatusOK, res)
 }
 
 // createDomainP2 refuses domains for database services (they are never public).

@@ -789,11 +789,19 @@ func (s *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 		if err != nil {
 			return err
 		}
-		if env.CapabilityScope && svc.Platform != core.PlatformD2 {
+		shared := false
+		if svc.Source.Type == core.SourceDatabase && svc.Platform == "" && env.Kind == core.EnvPreview {
+			if p, err := t.PreviewDatabase(ctx, svc.ID); err == nil {
+				shared = p.Mode == store.PreviewDatabaseShared
+			} else if !errors.Is(err, core.ErrNotFound) {
+				return err
+			}
+		}
+		if env.CapabilityScope && svc.Platform != core.PlatformD2 && !shared {
 			return core.ErrNotFound
 		}
-		if svc.Platform == core.PlatformD2 && env.Kind == core.EnvPreview && !env.CapabilityScope {
-			return core.ErrConflict
+		if (svc.Platform == core.PlatformD2 || shared) && env.Kind == core.EnvPreview && !env.CapabilityScope {
+			return core.ErrConflict // previews share the capability scope's database
 		}
 		if svc.Deleting {
 			return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)

@@ -1,8 +1,11 @@
 # Production and shared preview capabilities
 
 All deployment previews in a project share one preview capability scope. Production and other
-projects remain isolated. Runtime networks, ordinary database volumes, variables and domains
-remain per deployment environment. Resource hosts are internal and cannot be selected as an
+projects remain isolated. Runtime networks, variables and domains remain per deployment environment.
+Database services are shared by the previews by default (one copy in the scope, reached
+through the agent's per-bridge database gateway, ARCHITECTURE "Shared preview databases");
+a database switched to per-environment mode, or created before shared previews, keeps one copy
+per preview. Resource hosts are internal and cannot be selected as an
 application deployment target.
 
 ## Upgrade and existing data
@@ -25,6 +28,27 @@ Queue bindings can list multiple services, independently of the single push cons
 consumers compete; bindings do not create broadcast delivery or service ACLs. Runtime injection
 includes `BERTH_QUEUE_BINDINGS`, storage bindings and scope-appropriate D2 credentials. Worker
 D2 bindings are locked. Removing a consumer retains resources and other application bindings.
+
+### Shared preview databases (migration 0045)
+
+Order: upgrade every node agent first (it adds the database gateway, its isolation rules and the
+`/etc/hosts` mapping), then the panel. Migration 0045 only adds the `preview_databases` table:
+existing databases get no row and keep one copy per preview, with their volumes, credentials
+and link variables unchanged; production is not redeployed. New databases are shared.
+
+To move an existing database: `PUT .../preview-database {mode: "shared"}` (owner). It queues
+the scope's copy (empty, new credentials), rewrites only untouched preview link variables and
+lists the previews to redeploy. Old per-preview copies are retained, never merged; when one is
+torn down its volume stays. Export what you need from them and import it into the shared copy.
+
+Rollback: `PUT ... {mode: "environment"}` restores the per-preview link variables (each
+preview's own credentials, generated if it never had any), queues the copy of each linked
+preview that has none running, and leaves the shared copy and its
+data in the scope. Reverting the panel binary is safe without a down migration: the previous
+binary ignores the table (dropping it loses only the modes). If the previous binary runs while
+databases are shared, pull request previews keep the gateway URL in their variables; switch
+them back to `environment` before downgrading, or redeploy the previews after it so they
+deploy their own copies again.
 
 ## Retention and explicit reset
 

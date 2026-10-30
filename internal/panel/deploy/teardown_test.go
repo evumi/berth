@@ -632,3 +632,43 @@ func TestOwnedCleanupFailureRetainsServiceForRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A database previews now share keeps the volume its pull request copy had from before the
+// switch (it is never removed automatically); a per-environment database's copy goes with the
+// preview as before.
+func TestSharedPreviewDatabaseCleanupKeepsLegacyCopy(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ctx := context.Background()
+	os := e.st.Org(e.org)
+	pr := e.openPreview("db-preview")
+	asDB := func(s *core.Service) {
+		s.Public, s.Port = false, 5432
+		s.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres", Image: "postgres:17"}
+		withVolumes(s)
+	}
+	e.service("shared", asDB)
+	e.service("own", asDB)
+	for _, id := range []string{"shared", "own"} {
+		d := e.queueIn(id, pr)
+		e.wait(d.ID, core.DeployLive)
+	}
+	e.settle()
+	if err := os.SetPreviewDatabase(ctx, &store.PreviewDatabase{ServiceID: "shared", ProjectID: e.proj, Mode: store.PreviewDatabaseShared}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.SetPreviewDatabase(ctx, &store.PreviewDatabase{ServiceID: "own", ProjectID: e.proj, Mode: store.PreviewDatabaseEnvironment}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.o.TeardownEnvironment(ctx, e.org, pr, func(ctx context.Context) error {
+		return os.UpdateEnvironmentStatus(ctx, pr, core.EnvActive, core.EnvDeleted, "", time.Time{})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var removed []string
+	for _, c := range e.agents.cmds("removevolumes") {
+		removed = append(removed, c.msg.GetRemoveVolumes().GetServiceId())
+	}
+	if slices.Contains(removed, "shared") || !slices.Contains(removed, "own") {
+		t.Fatalf("volume removals %v", removed)
+	}
+}

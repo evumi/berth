@@ -36,6 +36,9 @@ func newConfigServer(ctx context.Context, cfg Config, envProxies EnvProxies, nod
 		ccfg.OnListen = r.Refresh
 	}
 	s := configsrv.New(ccfg)
+	if g, ok := envProxies.(interface{ SetGatewayPorts(func() map[string][]int) }); ok {
+		g.SetGatewayPorts(s.DatabasePorts)
+	}
 	if err := s.Reconcile(ctx); err != nil {
 		cfg.Logger.Warn("config listeners at start", "err", err)
 	}
@@ -99,6 +102,33 @@ func (d *dispatcher) withKVURL(req *agentpb.RunContainer) *agentpb.RunContainer 
 	u.Host = hp
 	c := proto.Clone(req).(*agentpb.RunContainer)
 	c.Env[EnvKVURL] = u.String()
+	return c
+}
+
+// withDatabaseHosts resolves the shared preview database hostnames the panel listed to this
+// node's gateway on the container's network ("<host>:<gateway>", docker/spec.go turns them
+// into /etc/hosts entries). Without a gateway the names stay unresolved and the app cannot
+// connect: it never falls back to another address.
+func (d *dispatcher) withDatabaseHosts(ctx context.Context, req *agentpb.RunContainer) *agentpb.RunContainer {
+	if len(req.GetDatabaseHosts()) == 0 || d.config == nil {
+		return req
+	}
+	g, ok := d.config.(interface{ Gateway(network string) string })
+	if !ok {
+		return req
+	}
+	d.config.Network(ctx, req.GetNetwork())
+	gw := g.Gateway(req.GetNetwork())
+	c := proto.Clone(req).(*agentpb.RunContainer)
+	c.DatabaseHosts = nil
+	if gw == "" {
+		return c
+	}
+	for _, h := range req.GetDatabaseHosts() {
+		if docker.ValidDatabaseHost(h) {
+			c.DatabaseHosts = append(c.DatabaseHosts, h+":"+gw)
+		}
+	}
 	return c
 }
 
