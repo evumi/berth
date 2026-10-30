@@ -9,7 +9,12 @@
 // secrets. Every byte covered by any match is replaced, overlapping matches are merged, and each
 // merged run becomes a single "***".
 //
-// Known limits: base64 of a secret embedded at a non-multiple-of-3 offset inside a larger base64
+// Output is matched within a line (callers buffer whole lines), so a value that spans lines (a
+// PEM key, a JSON service account) would never match whole. Each line of such a value of at
+// least MinLineLen bytes, trimmed of surrounding whitespace and \r, is therefore also a pattern
+// of its own, which also catches the value behind per-line prefixes (BuildKit's "#5 0.123 ").
+//
+// Known limits: lines of a multi-line value shorter than MinLineLen survive; base64 of a secret embedded at a non-multiple-of-3 offset inside a larger base64
 // blob encodes differently and is not caught; percent-encoding with lower-case hex is not caught.
 package redact
 
@@ -17,10 +22,16 @@ import (
 	"encoding/base64"
 	"net/url"
 	"sort"
+	"strings"
 )
 
 // MinLen is the shortest secret value that is redacted.
 const MinLen = 4
+
+// MinLineLen is the shortest line of a multi-line value that is redacted on its own. It is
+// higher than MinLen because such lines are often structure ("{", "},", `"a": 1,`) that would
+// otherwise blank common output, while key material lines (64 base64 bytes in PEM) are long.
+const MinLineLen = 8
 
 // Mask replaces every redacted run.
 var Mask = []byte("***")
@@ -45,6 +56,9 @@ func New(values []string) *Redactor {
 				seen[p] = struct{}{}
 			}
 		}
+		for _, l := range Lines(v) {
+			seen[l] = struct{}{}
+		}
 	}
 	patterns := make([]string, 0, len(seen))
 	for p := range seen {
@@ -60,6 +74,21 @@ func New(values []string) *Redactor {
 		r.root[c] = r.next[0][byte(c)] // 0 when absent: stay at root
 	}
 	return r
+}
+
+// Lines returns the lines of a multi-line value that are redacted on their own: trimmed of
+// whitespace (including \r of CRLF), at least MinLineLen bytes. A single-line value has none.
+func Lines(v string) []string {
+	if !strings.ContainsAny(v, "\r\n") {
+		return nil
+	}
+	var out []string
+	for _, l := range strings.FieldsFunc(v, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		if l = strings.TrimSpace(l); len(l) >= MinLineLen {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 func variants(v string) []string {
