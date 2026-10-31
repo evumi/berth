@@ -1,0 +1,43 @@
+name: Mirror existing release to R2
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to mirror (empty selects latest stable)
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: berth-r2-publish
+  cancel-in-progress: false
+jobs:
+  mirror:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install R2 publishing dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/r2-aws"
+          "$RUNNER_TEMP/r2-aws/bin/pip" install awscli==1.46.2
+          echo "$RUNNER_TEMP/r2-aws/bin" >> "$GITHUB_PATH"
+      - name: Download and mirror the existing public release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+          R2_PREFIX: berth
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -eu
+          tag="$REQUESTED_TAG"
+          if [ -z "$tag" ]; then tag=$(gh release view --json tagName -q .tagName); fi
+          python3 -c 'import runpy,sys; runpy.run_path("scripts/ci/publish-r2.py")["version"](sys.argv[1])' "$tag"
+          gh release view "$tag" --json isDraft,publishedAt > release.json
+          test "$(jq -r .isDraft release.json)" = false
+          gh release download "$tag" --dir dist
+          python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+          python3 scripts/ci/publish-r2.py dist "$tag" --published-at "$(jq -r .publishedAt release.json)"

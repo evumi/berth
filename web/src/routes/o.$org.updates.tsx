@@ -6,7 +6,6 @@ import {
   Check,
   CircleAlert,
   ExternalLink,
-  KeyRound,
   Loader2,
   RefreshCw,
   Server,
@@ -17,25 +16,22 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
-import { secretInputProps } from '@/lib/form'
 import { q, qk } from '@/lib/queries'
 import type { NodeUpdateState, UpdateNode, UpdateStatus } from '@/lib/types'
 import { cn, fmtBytes } from '@/lib/utils'
 import { PANEL_STEPS, fmtVersion, isActive, parseNotes, restartPending, updateCheckState, updateErrorKey, validWindowTime } from '@/lib/updates'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
-import { GitUpdateAccessDetails, updateAppAccessQuery } from '@/components/git-update-access'
 import { ErrorState, PageHeader } from '@/components/common'
 import { useUpdatedPanelReload } from '@/components/app-recovery'
 import { CodeBlock } from '@/components/code-block'
 import { fencedLanguage } from '@/lib/highlight/types'
-import { ConfirmDialog } from '@/components/confirm'
 import { Badge } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
-import { Card, CardBody, CardFooter, CardHeader, Tile } from '@/components/ui/card'
+import { Card, CardBody, CardHeader, Tile } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Switch, Tooltip } from '@/components/ui/menu'
-import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
+import { Checkbox, Field, Input } from '@/components/ui/input'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/updates')({
@@ -92,7 +88,14 @@ function UpdatesBody({ s, away }: { s: UpdateStatus; away: boolean }) {
       <LastResult s={s} />
       <div className="grid min-w-0 gap-6 @[64rem]/updates:grid-cols-2 @[64rem]/updates:items-start">
         <SettingsCard s={s} />
-        <TokenCard s={s} />
+        {s.settings.release_base_url && (
+          <Card>
+            <CardHeader title={t.updates.publicSource} description={t.updates.publicSourceHint} />
+            <CardBody>
+              <a className="break-all text-sm underline" href={`${s.settings.release_base_url}/latest.json`} target="_blank" rel="noreferrer">{s.settings.release_base_url}</a>
+            </CardBody>
+          </Card>
+         )}
       </div>
       <Callout title={t.updates.rollbackTitle}>{t.updates.rollbackNote}</Callout>
     </div>
@@ -190,14 +193,8 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
               tone="danger"
               title={t.updates.errors[errKey]}
             >
-              {!errKey.startsWith('app_') && <span className="font-mono text-xs [overflow-wrap:anywhere]">{s.error}</span>}
-              {(['token_missing', 'token_invalid', 'app_unavailable', 'app_ambiguous'].includes(errKey)) && (
-                <div className="mt-2">
-                  <Button size="sm" variant="outline" onClick={() => document.getElementById(errKey.startsWith('app_') ? 'upd-app-access' : 'upd-token')?.focus()}>
-                    {errKey.startsWith('app_') ? t.updates.token.configureApp : t.updates.token.configure}
-                  </Button>
-                </div>
-              )}
+              <span className="font-mono text-xs [overflow-wrap:anywhere]">{s.error}</span>
+
             </Callout>
           )}
           {s.available && !s.signed && <Callout tone="warn" title={t.updates.unsigned}>{t.updates.unsignedHint}</Callout>}
@@ -606,9 +603,6 @@ function SettingsCard({ s }: { s: UpdateStatus }) {
     <Card className="flex min-w-0 flex-col rounded-xl">
       <CardHeader className="px-5 pt-5" icon={<Settings2 />} title={t.updates.settings.title} description={t.updates.settings.description} />
       <CardBody className="flex flex-1 flex-col gap-3 px-5 pb-5 pt-4">
-        <Field label={t.updates.settings.repo} hint={t.updates.settings.repoHint}>
-          <div className="truncate rounded-md border border-border-light bg-fill-weak px-3 py-2 font-mono text-sm text-subtitle">{s.settings.repo || '—'}</div>
-        </Field>
         <SettingRow
           title={t.updates.settings.auto}
           hint={t.updates.settings.autoHint}
@@ -671,147 +665,6 @@ function SettingsCard({ s }: { s: UpdateStatus }) {
           }
         />
       </CardBody>
-    </Card>
-  )
-}
-
-function TokenCard({ s }: { s: UpdateStatus }) {
-  const t = useT()
-  const qc = useQueryClient()
-  const [value, setValue] = React.useState('')
-  const [clearing, setClearing] = React.useState(false)
-  const recheck = async () => {
-    try {
-      const result = await api.checkUpdates()
-      qc.setQueryData(qk.updates, result)
-      if (updateCheckState(result) === 'error') toast(t.updates.errors[updateErrorKey(result.error_code)], 'danger')
-    } catch (e) {
-      toastError(t, e)
-    }
-  }
-  const set = useMutation({
-    mutationFn: (token: string) => api.setUpdateToken(token),
-    // Holds the token: never kept in the mutation cache.
-    gcTime: 0,
-    onSuccess: async (r) => {
-      qc.setQueryData(qk.updates, r)
-      setValue('')
-      toast(t.updates.token.saved)
-      await recheck()
-    },
-    onError: (e) => {
-      if (!(e instanceof ApiError && e.field === 'token')) toastError(t, e)
-    },
-  })
-  const clear = useMutation({
-    mutationFn: api.clearUpdateToken,
-    onSuccess: async (r) => {
-      qc.setQueryData(qk.updates, r)
-      setClearing(false)
-      toast(t.updates.token.cleared)
-      await recheck()
-    },
-    onError: (e) => toastError(t, e),
-  })
-  const st = s.settings
-  const fieldErr = set.error instanceof ApiError && set.error.field === 'token' ? t.updates.token.invalid : undefined
-  const savedHere = st.token_set && st.token_source === 'settings'
-  const installations = useQuery(updateAppAccessQuery())
-  const chooseApp = useMutation({
-    mutationFn: (id: number) => api.patchUpdateSettings({ app_installation_id: id }),
-    onSuccess: async (r) => {
-      qc.setQueryData(qk.updates, r)
-      await recheck()
-    },
-    onError: (e) => toastError(t, e),
-  })
-  const choices = installations.data
-  const selectedApp = st.app_installation_id || 0
-  const savedAppMissing = selectedApp > 0 && !choices?.items.some((i) => i.installation_id === selectedApp)
-  return (
-    <Card className="flex min-w-0 flex-col rounded-xl">
-      <CardHeader
-        className="px-5 pt-5"
-        icon={<KeyRound />}
-        title={
-          <span className="inline-flex flex-wrap items-center gap-2">
-            {t.updates.token.title}
-            {st.token_set ? (
-              <Badge tone="ok">{st.token_source === 'app' ? t.updates.token.sourceApp : st.token_source === 'env' ? t.updates.token.sourceEnv : t.updates.token.sourceSettings}</Badge>
-            ) : (
-              <Badge tone="warn">{t.updates.token.none}</Badge>
-            )}
-          </span>
-        }
-        description={t.updates.token.description}
-      />
-      <CardBody id="upd-app-access" tabIndex={-1} className="flex flex-col gap-3 rounded-md px-5 pt-4 focus-visible:outline-2 focus-visible:outline-focus">
-        {st.token_source === 'app' && <Callout tone="ok">{t.updates.token.usingApp(st.app_account || '', st.app_selected_installation_id || 0)}</Callout>}
-        <Field label={t.updates.token.appLabel} htmlFor="upd-app" hint={t.updates.token.appHint}>
-          <NativeSelect id="upd-app" value={selectedApp} disabled={chooseApp.isPending || installations.isPending || !!installations.error} aria-busy={installations.isPending} onChange={(e) => { if (!installations.isPending) chooseApp.mutate(Number(e.target.value)) }}>
-            <option value={0}>{t.updates.token.appAuto}</option>
-            {savedAppMissing && <option value={selectedApp}>{t.updates.token.appMissing(selectedApp)}</option>}
-            {choices?.items.map((i) => <option key={i.installation_id} value={i.installation_id}>{i.account} · #{i.installation_id}</option>)}
-          </NativeSelect>
-        </Field>
-        {installations.error && <Callout tone="warn">{errorText(t, installations.error)}</Callout>}
-        {choices && <GitUpdateAccessDetails access={choices} repo={s.settings.repo} />}
-        <div className="flex flex-wrap items-center gap-3">
-          {choices?.org_id && <a href={`/o/${choices.org_id}/settings/git`} className="text-sm text-subtitle underline underline-offset-4">{t.updates.token.appManage}</a>}
-          <Button size="sm" variant="ghost" loading={installations.isFetching} onClick={() => void installations.refetch()}>{t.updates.token.appRefresh}</Button>
-        </div>
-      </CardBody>
-      <form
-        className="flex flex-1 flex-col"
-        onSubmit={(e) => {
-          e.preventDefault()
-          if (value.trim()) set.mutate(value.trim())
-        }}
-      >
-        <CardBody className="flex flex-1 flex-col gap-3 px-5 pb-5 pt-4">
-          <Field
-            label={t.updates.token.label}
-            htmlFor="upd-token"
-            error={fieldErr}
-            hint={savedHere && st.token_last4 ? t.updates.token.keep(st.token_last4) : st.token_source === 'env' ? t.updates.token.fromEnv : t.updates.token.optional}
-          >
-            <Input
-              id="upd-token"
-              type="password"
-              className="font-mono"
-              placeholder={savedHere && st.token_last4 ? `••••${st.token_last4}` : t.updates.token.placeholder}
-              value={value}
-              spellCheck={false}
-              aria-invalid={!!fieldErr || undefined}
-              onChange={(e) => {
-                setValue(e.target.value)
-                if (set.error) set.reset()
-              }}
-              {...secretInputProps}
-            />
-          </Field>
-        </CardBody>
-        <CardFooter className="px-5">
-          {savedHere && (
-            <Button type="button" variant="danger-ghost" className="mr-auto" onClick={() => setClearing(true)}>
-              {t.updates.token.clear}
-            </Button>
-          )}
-          <Button type="submit" variant="primary" disabled={!value.trim()} loading={set.isPending}>
-            {savedHere ? t.updates.token.replace : t.updates.token.save}
-          </Button>
-        </CardFooter>
-      </form>
-      <ConfirmDialog
-        open={clearing}
-        onOpenChange={setClearing}
-        title={t.updates.token.clearTitle}
-        body={t.updates.token.clearBody}
-        danger
-        confirmLabel={t.updates.token.clear}
-        loading={clear.isPending}
-        onConfirm={() => clear.mutate()}
-      />
     </Card>
   )
 }

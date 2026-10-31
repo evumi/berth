@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -81,28 +82,33 @@ func TestSelfUpdate(t *testing.T) {
 				}
 				sig = string(s.Encode())
 			}
-			server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+					t.Error("public download leaked credentials")
+				}
 				switch r.URL.Path {
-				case "/repos/evumi/berth/releases/latest":
-					fmt.Fprintf(w, `{"tag_name":"v0.0.2","assets":[{"id":1,"name":"SHA256SUMS"},{"id":2,"name":"SHA256SUMS.minisig"},{"id":3,"name":%q}]}`, name)
-				case "/repos/evumi/berth/releases/assets/1":
+				case "/latest.json":
+					fmt.Fprintf(w, `{"schema":1,"tag_name":"v0.0.2","assets":[{"name":"SHA256SUMS","size":%d},{"name":"SHA256SUMS.minisig","size":%d},{"name":%q,"size":%d}]}`, len(c.sums), len(sig), name, len(c.bin))
+				case "/v0.0.2/SHA256SUMS":
 					io.WriteString(w, c.sums)
-				case "/repos/evumi/berth/releases/assets/2":
+				case "/v0.0.2/SHA256SUMS.minisig":
 					io.WriteString(w, sig)
-				case "/repos/evumi/berth/releases/assets/3":
+				case "/v0.0.2/" + name:
 					w.Write(c.bin)
 				default:
 					http.NotFound(w, r)
 				}
-			})
+			}))
+			t.Cleanup(server.Close)
 			exe := filepath.Join(t.TempDir(), "berth")
 			if err := os.WriteFile(exe, []byte("old binary"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			oldAPI, oldKey, oldExe := githubAPI, releasePublicKey, executablePath
-			githubAPI, releasePublicKey, executablePath = server.URL, key, func() (string, error) { return exe, nil }
-			t.Cleanup(func() { githubAPI, releasePublicKey, executablePath = oldAPI, oldKey, oldExe })
-			t.Setenv("GITHUB_TOKEN", "")
+			oldTransport, oldKey, oldExe := updateTransport, releasePublicKey, executablePath
+			updateTransport, releasePublicKey, executablePath = server.Client().Transport, key, func() (string, error) { return exe, nil }
+			t.Cleanup(func() { updateTransport, releasePublicKey, executablePath = oldTransport, oldKey, oldExe })
+			t.Setenv("BERTH_UPDATE_RELEASE_URL", server.URL)
+			t.Setenv("GITHUB_TOKEN", "must-not-be-sent")
 			t.Setenv("GH_TOKEN", "")
 
 			var out bytes.Buffer
@@ -122,20 +128,25 @@ func TestSelfUpdate(t *testing.T) {
 }
 
 func TestSelfUpdateCheckAndSize(t *testing.T) {
-	server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("public download leaked credentials")
+		}
 		switch r.URL.Path {
-		case "/repos/evumi/berth/releases/tags/v0.0.1":
-			io.WriteString(w, `{"tag_name":"v0.0.1","assets":[]}`)
-		case "/repos/evumi/berth/releases/latest":
-			io.WriteString(w, `{"tag_name":"v0.0.41","assets":[{"id":1,"name":"SHA256SUMS","size":999999999}]}`)
+		case "/v0.0.1/release.json":
+			io.WriteString(w, `{"schema":1,"tag_name":"v0.0.1","assets":[]}`)
+		case "/latest.json":
+			io.WriteString(w, `{"schema":1,"tag_name":"v0.0.41","assets":[{"id":1,"name":"SHA256SUMS","size":999999999}]}`)
 		default:
 			t.Errorf("downloaded %s", r.URL.Path)
 		}
-	})
-	old := githubAPI
-	githubAPI = server.URL
-	t.Cleanup(func() { githubAPI = old })
-	t.Setenv("GITHUB_TOKEN", "")
+	}))
+	t.Cleanup(server.Close)
+	old := updateTransport
+	updateTransport = server.Client().Transport
+	t.Cleanup(func() { updateTransport = old })
+	t.Setenv("BERTH_UPDATE_RELEASE_URL", server.URL)
+	t.Setenv("GITHUB_TOKEN", "must-not-be-sent")
 	t.Setenv("GH_TOKEN", "")
 	var out bytes.Buffer
 	if err := Run(context.Background(), []string{"self-update", "--check", "--version", "v0.0.1"}, &out, io.Discard, "v0.0.40"); err != nil || !strings.Contains(out.String(), "up to date") {
@@ -150,5 +161,35 @@ func TestSelfUpdateCheckAndSize(t *testing.T) {
 	// The panel updater keeps its own group.
 	if len(reg.byNoun["update"]) == 0 {
 		t.Error("the panel updater group is gone")
+	}
+}
+
+func TestHomebrewSelfUpdateUsesPackageManager(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/latest.json" {
+			t.Error("download attempted for Homebrew installation")
+		}
+		io.WriteString(w, `{"schema":1,"tag_name":"v0.0.2","assets":[]}`)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "bin", "berth")
+	os.MkdirAll(filepath.Dir(exe), 0755)
+	os.WriteFile(exe, []byte("brew-managed"), 0755)
+	os.WriteFile(filepath.Join(dir, "INSTALL_RECEIPT.json"), []byte("{}"), 0644)
+	oldTransport, oldExe := updateTransport, executablePath
+	updateTransport, executablePath = server.Client().Transport, func() (string, error) { return exe, nil }
+	t.Cleanup(func() { updateTransport, executablePath = oldTransport, oldExe })
+	t.Setenv("BERTH_UPDATE_RELEASE_URL", server.URL)
+	err := Run(context.Background(), []string{"self-update"}, io.Discard, io.Discard, "v0.0.1")
+	if err == nil || !strings.Contains(err.Error(), "brew upgrade evumi/berth/cli") {
+		t.Fatalf("%v", err)
+	}
+	b, _ := os.ReadFile(exe)
+	if string(b) != "brew-managed" {
+		t.Fatal("Homebrew file replaced")
+	}
+	if err := Run(context.Background(), []string{"self-update", "--check"}, io.Discard, io.Discard, "v0.0.1"); err != nil {
+		t.Fatal(err)
 	}
 }

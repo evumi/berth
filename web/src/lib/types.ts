@@ -1104,28 +1104,12 @@ export type UpdateErrorCode = 'token_missing' | 'token_invalid' | 'app_unavailab
 export type NodeUpdateState = 'current' | 'pending' | 'updating' | 'failed' | 'manual' | 'offline'
 
 export interface UpdateSettings {
-  repo: string
+  release_base_url?: string
   auto_upgrade: boolean
   /** HH:MM, UTC. */
   window_start: string
   window_end: string
   prerelease: boolean
-  token_set: boolean
-  token_last4?: string
-  token_source: 'settings' | 'env' | 'app' | ''
-  app_installation_id?: number
-  app_repo_id?: number
-  app_selected_installation_id?: number
-  app_account?: string
-}
-
-export type UpdateAppAccess = 'ready' | 'repository_missing' | 'contents_missing' | 'suspended' | 'missing'
-
-export interface UpdateAppInstallations {
-  configured: boolean
-  org_id: string
-  items: { installation_id: number; repo_id: number; account: string }[]
-  connections?: { installation_id: number; account: string; status: UpdateAppAccess }[]
 }
 
 export interface UpgradeProgress {

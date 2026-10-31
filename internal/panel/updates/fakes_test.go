@@ -16,7 +16,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -104,129 +103,73 @@ func buildRelease(t *testing.T, tag string, key *testKey, panelBin []byte) fakeR
 	return fakeRelease{tag: tag, assets: files}
 }
 
-// fakeGitHub serves npm and the GitHub API; asset downloads redirect to a second server, like
+// fakeReleases serves npm and the GitHub API; asset downloads redirect to a second server, like
 // GitHub's storage host.
-type fakeGitHub struct {
-	t        *testing.T
-	token    string
-	npm      *httptest.Server
-	api      *httptest.Server
-	storage  *httptest.Server
-	mu       sync.Mutex
-	latest   string
-	next     string
-	releases map[string]fakeRelease
-	calls    map[string]int
-	leaked   bool // the storage host saw an Authorization header
-	limited  bool
+type fakeReleases struct {
+	t            *testing.T
+	api          *httptest.Server
+	mu           sync.Mutex
+	latest, next string
+	releases     map[string]fakeRelease
+	calls        map[string]int
+	limited      bool
 }
 
-func newFakeGitHub(t *testing.T, token string) *fakeGitHub {
-	f := &fakeGitHub{t: t, token: token, releases: map[string]fakeRelease{}, calls: map[string]int{}}
-	f.npm = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newFakeReleases(t *testing.T) *fakeReleases {
+	f := &fakeReleases{t: t, releases: map[string]fakeRelease{}, calls: map[string]int{}}
+	f.api = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.calls["npm"]++
-		if r.URL.EscapedPath() != "/@evumi%2Fberth-config" && r.URL.EscapedPath() != "/@evumi%2fberth-config" {
-			http.NotFound(w, r)
-			return
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("public source received credentials")
 		}
-		tags := map[string]string{"latest": f.latest}
-		if f.next != "" {
-			tags["next"] = f.next
-		}
-		json.NewEncoder(w).Encode(map[string]any{"name": "@evumi/berth-config", "dist-tags": tags})
-	}))
-	f.storage = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		if r.Header.Get("Authorization") != "" {
-			f.leaked = true
-		}
-		parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 2)
-		rel, ok := f.releases[parts[0]]
-		if !ok || len(parts) < 2 {
-			http.NotFound(w, r)
-			return
-		}
-		w.Write(rel.assets[parts[1]])
-	}))
-	f.api = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.calls["github"]++
 		if f.limited {
-			w.Header().Set("X-RateLimit-Remaining", "0")
-			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
-			w.WriteHeader(http.StatusForbidden)
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer "+f.token {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		p := r.URL.Path
-		switch {
-		case p == "/repos/evumi/berth":
-			w.Write([]byte(`{"full_name":"evumi/berth"}`))
-		case strings.HasPrefix(p, "/repos/evumi/berth/releases/tags/"):
-			tag := strings.TrimPrefix(p, "/repos/evumi/berth/releases/tags/")
-			rel, ok := f.releases[tag]
-			if !ok {
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		tag := ""
+		switch p {
+		case "latest.json":
+			tag = f.latest
+			f.calls["manifest"]++
+		case "next.json":
+			tag = f.next
+			f.calls["manifest"]++
+		default:
+			parts := strings.SplitN(p, "/", 2)
+			if len(parts) != 2 {
 				http.NotFound(w, r)
 				return
 			}
-			var as []map[string]any
-			i := 0
-			for name, b := range rel.assets {
-				i++
-				as = append(as, map[string]any{"id": assetID(tag, name), "name": name, "size": len(b), "state": "uploaded"})
-			}
-			json.NewEncoder(w).Encode(map[string]any{"tag_name": tag, "body": "## Changes\n- faster\n<script>alert(1)</script>",
-				"html_url": "https://github.com/evumi/berth/releases/tag/" + tag, "published_at": "2026-10-26T00:00:00Z", "assets": as})
-		case strings.HasPrefix(p, "/repos/evumi/berth/releases/assets/"):
-			if r.Header.Get("Accept") != "application/octet-stream" {
-				http.Error(w, "want octet-stream", http.StatusBadRequest)
+			if parts[1] == "release.json" {
+				tag = parts[0]
+			} else {
+				b, ok := f.releases[parts[0]].assets[parts[1]]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				w.Write(b)
 				return
 			}
-			id := strings.TrimPrefix(p, "/repos/evumi/berth/releases/assets/")
-			for tag, rel := range f.releases {
-				for name := range rel.assets {
-					if strconv.FormatInt(assetID(tag, name), 10) == id {
-						http.Redirect(w, r, f.storage.URL+"/"+tag+"/"+name+"?sig=xyz", http.StatusFound)
-						return
-					}
-				}
-			}
-			http.NotFound(w, r)
-		default:
-			http.NotFound(w, r)
 		}
+		if tag == "" {
+			http.NotFound(w, r)
+			return
+		}
+		tag = "v" + strings.TrimPrefix(tag, "v")
+		rel, ok := f.releases[tag]
+		if !ok {
+			rel = fakeRelease{tag: tag}
+		}
+		json.NewEncoder(w).Encode(publicDocument(rel))
 	}))
-	t.Cleanup(func() { f.npm.Close(); f.api.Close(); f.storage.Close() })
+	t.Cleanup(f.api.Close)
 	return f
 }
-
-func assetID(tag, name string) int64 {
-	h := sha256.Sum256([]byte(tag + "/" + name))
-	var n int64
-	for _, b := range h[:6] {
-		n = n<<8 | int64(b)
-	}
-	return n
-}
-
-func (f *fakeGitHub) set(fn func(f *fakeGitHub)) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	fn(f)
-}
-
-func (f *fakeGitHub) count(k string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.calls[k]
-}
+func (f *fakeReleases) set(fn func(*fakeReleases)) { f.mu.Lock(); defer f.mu.Unlock(); fn(f) }
+func (f *fakeReleases) count(k string) int         { f.mu.Lock(); defer f.mu.Unlock(); return f.calls[k] }
 
 // memStore is an in-memory SettingsStore.
 type memStore struct {
@@ -246,18 +189,6 @@ func (m *memStore) SaveUpdateSettings(_ context.Context, s Settings) error {
 	m.s = s
 	return nil
 }
-
-// xorSealer is a toy sealer: the tests only need the token not to be stored as is.
-type xorSealer struct{}
-
-func (xorSealer) Seal(p []byte) ([]byte, []byte, error) {
-	out := make([]byte, len(p))
-	for i := range p {
-		out[i] = p[i] ^ 0x5a
-	}
-	return out, []byte("nonce"), nil
-}
-func (xorSealer) Open(c, _ []byte) ([]byte, error) { b, _, _ := xorSealer{}.Seal(c); return b, nil }
 
 // fileDB "backs up" by writing a file with known content.
 type fileDB struct{ content string }

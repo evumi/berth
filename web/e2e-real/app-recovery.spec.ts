@@ -38,8 +38,8 @@ function updateStatus(): UpdateStatus {
     signed: true, notes: '', checked_at: AT, restart: 'systemd', nodes: [],
     upgrade: { state: 'idle' }, last_result: null,
     settings: {
-      repo: 'evumi/berth', auto_upgrade: false, window_start: '03:00', window_end: '05:00',
-      prerelease: false, token_set: false, token_source: '',
+      release_base_url: 'https://releases.evumi.dev/berth', auto_upgrade: false, window_start: '03:00', window_end: '05:00',
+      prerelease: false,
     },
   }
 }

@@ -1,9 +1,7 @@
 package updates
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -21,7 +19,7 @@ import (
 
 type mgrFixture struct {
 	m        *Manager
-	gh       *fakeGitHub
+	gh       *fakeReleases
 	store    *memStore
 	nodes    *fakeNodes
 	data     string
@@ -36,7 +34,7 @@ type mgrFixture struct {
 func newMgr(t *testing.T, current string, nodes ...core.Node) *mgrFixture {
 	t.Helper()
 	f := &mgrFixture{key: newTestKey(t), panelBin: []byte("panel v0.0.2"), restarts: make(chan struct{}, 1), store: &memStore{}}
-	f.gh = newFakeGitHub(t, goodToken)
+	f.gh = newFakeReleases(t)
 	root := t.TempDir()
 	f.data = filepath.Join(root, "data")
 	f.exe = filepath.Join(root, "bin", "berth-panel")
@@ -46,7 +44,7 @@ func newMgr(t *testing.T, current string, nodes ...core.Node) *mgrFixture {
 	f.nodes = newFakeNodes(nodes...)
 	f.m = New(Config{
 		Version: current, DataDir: f.data, DBPath: filepath.Join(f.data, "berth.db"),
-		NPMURL: f.gh.npm.URL, GitHubAPI: f.gh.api.URL, PublicKey: f.key.pub, Arch: "amd64",
+		ReleaseURL: f.gh.api.URL, HTTP: f.gh.api.Client(), PublicKey: f.key.pub, Arch: "amd64",
 		AgentBinDir: filepath.Join(f.data, "agent-binaries"), PanelURL: func() string { return "https://berth.example.com" },
 		ReconnectTimeout: 5 * time.Second,
 		Executable:       func() (string, error) { return f.exe, nil },
@@ -55,7 +53,7 @@ func newMgr(t *testing.T, current string, nodes ...core.Node) *mgrFixture {
 			return strings.TrimPrefix(string(b), "panel "), err
 		},
 	}, Deps{
-		Store: f.store, Sealer: xorSealer{}, DB: fileDB{content: "db " + current}, Nodes: f.nodes, Agents: f.nodes, Routes: f.nodes,
+		Store: f.store, DB: fileDB{content: "db " + current}, Nodes: f.nodes, Agents: f.nodes, Routes: f.nodes,
 		Audit: func(_ context.Context, actor, action, _ string, _ map[string]any) {
 			f.mu.Lock()
 			f.audits = append(f.audits, actor+":"+action)
@@ -72,142 +70,21 @@ func (f *mgrFixture) publish(t *testing.T, tag string, signed bool) {
 		k = &f.key
 	}
 	rel := buildRelease(t, tag, k, f.panelBin)
-	f.gh.set(func(g *fakeGitHub) {
+	f.gh.set(func(g *fakeReleases) {
 		g.latest = strings.TrimPrefix(tag, "v")
 		g.releases[tag] = rel
 	})
-}
-
-func TestCheckFlow(t *testing.T) {
-	ctx := context.Background()
-	f := newMgr(t, "v0.0.1")
-	f.gh.set(func(g *fakeGitHub) { g.latest = "0.0.1" })
-	st := f.m.Check(ctx)
-	if st.Latest != "v0.0.1" || st.Available || st.Error != "" {
-		t.Fatalf("up to date: %+v", st)
-	}
-	if f.gh.count("github") != 0 {
-		t.Fatal("GitHub must not be asked while up to date")
-	}
-	// npm has v0.0.2, no token yet.
-	f.gh.set(func(g *fakeGitHub) { g.latest = "0.0.2" })
-	f.m.recheckSoon()
-	st = f.m.Check(ctx)
-	if st.Latest != "v0.0.2" || st.ErrorCode != CodeTokenMissing || st.Available {
-		t.Fatalf("no token: %+v", st)
-	}
-	// Token set, release not there yet: publishing.
-	if _, err := f.m.SetToken(ctx, goodToken, "usr_admin"); err != nil {
-		t.Fatal(err)
-	}
-	st = f.m.Check(ctx)
-	if !st.Publishing || st.Available || st.Error != "" {
-		t.Fatalf("publishing: %+v", st)
-	}
-	// Release with every asset: available, notes, signed.
-	f.publish(t, "v0.0.2", true)
-	f.m.recheckSoon()
-	st = f.m.Check(ctx)
-	if !st.Available || !st.Signed || !strings.Contains(st.Notes, "faster") || st.Latest != "v0.0.2" {
-		t.Fatalf("available: %+v", st)
-	}
-	// The manual check is rate limited: a second call does not hit npm again.
-	n := f.gh.count("npm")
-	f.m.Check(ctx)
-	if f.gh.count("npm") != n {
-		t.Fatal("check within 30 s must use the cached result")
-	}
-	// The token never appears in the status.
-	b, _ := json.Marshal(f.m.Status(ctx))
-	if bytes.Contains(b, []byte(goodToken)) || !strings.Contains(string(b), `"token_last4":"CDEF"`) || !strings.Contains(string(b), `"token_source":"settings"`) {
-		t.Fatalf("status leaks or misses token info: %s", b)
-	}
-	// Stored sealed.
-	if s, _ := f.store.UpdateSettings(ctx); bytes.Contains(s.TokenCipher, []byte(goodToken)) {
-		t.Fatal("token stored in clear")
-	}
-}
-
-func TestCheckFailureKeepsDiscoveredVersionWithoutOfferingInstall(t *testing.T) {
-	ctx := context.Background()
-	f := newMgr(t, "v0.0.3")
-	f.publish(t, "v0.0.4", true)
-	if _, err := f.m.SetToken(ctx, goodToken, "u"); err != nil {
-		t.Fatal(err)
-	}
-	if st := f.m.Check(ctx); !st.Available || !st.Signed {
-		t.Fatalf("first release: %+v", st)
-	}
-	f.publish(t, "v0.0.5", true)
-	if _, err := f.m.ClearToken(ctx, "u"); err != nil {
-		t.Fatal(err)
-	}
-	// Clearing the token bypasses the 30 s cache and must not leave the old
-	// release installable or hide the version discovered through public npm.
-	st := f.m.Check(ctx)
-	if st.Latest != "v0.0.5" || st.Available || st.Signed || st.Publishing || st.Notes != "" || st.ErrorCode != CodeTokenMissing {
-		t.Fatalf("after token removal: %+v", st)
-	}
-	if err := f.m.StartUpgrade(ctx, "v0.0.5", false, "u"); err == nil {
-		t.Fatal("an unreadable release was offered for install")
-	}
-	if _, err := f.m.SetToken(ctx, goodToken, "u"); err != nil {
-		t.Fatal(err)
-	}
-	st = f.m.Check(ctx)
-	if !st.Available || !st.Signed || st.Latest != "v0.0.5" || st.Error != "" {
-		t.Fatalf("token restored: %+v", st)
-	}
 }
 
 type checkTransport func(*http.Request) (*http.Response, error)
 
 func (f checkTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestCheckRefreshesTokenChangedDuringBackgroundCheck(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	f := newMgr(t, "v0.0.3")
-	f.publish(t, "v0.0.5", true)
-	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	f.m.client.HTTP = &http.Client{Transport: checkTransport(func(r *http.Request) (*http.Response, error) {
-		once.Do(func() {
-			close(entered)
-			select {
-			case <-release:
-			case <-ctx.Done():
-			}
-		})
-		return http.DefaultTransport.RoundTrip(r)
-	})}
-	backgroundDone := make(chan struct{})
-	go func() {
-		defer close(backgroundDone)
-		f.m.runCheck(ctx)
-	}()
-	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal("background check did not start")
-	}
-	if _, err := f.m.SetToken(ctx, goodToken, "u"); err != nil {
-		t.Fatal(err)
-	}
-	close(release)
-	st := f.m.Check(ctx)
-	<-backgroundDone
-	if st.Latest != "v0.0.5" || !st.Available || st.Error != "" || f.gh.count("npm") != 2 {
-		t.Fatalf("token change did not refresh the in-flight check: %+v (npm calls=%d)", st, f.gh.count("npm"))
-	}
-}
-
 func TestCheckWaitsForBackgroundResult(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	f := newMgr(t, "v0.0.3")
 	f.publish(t, "v0.0.5", true)
-	f.m.cfg.EnvToken = goodToken
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	f.m.client.HTTP = &http.Client{Transport: checkTransport(func(r *http.Request) (*http.Response, error) {
@@ -218,7 +95,7 @@ func TestCheckWaitsForBackgroundResult(t *testing.T) {
 			case <-ctx.Done():
 			}
 		})
-		return http.DefaultTransport.RoundTrip(r)
+		return f.gh.api.Client().Transport.RoundTrip(r)
 	})}
 	go f.m.runCheck(ctx)
 	select {
@@ -237,7 +114,7 @@ func TestCheckWaitsForBackgroundResult(t *testing.T) {
 	close(release)
 	select {
 	case st := <-result:
-		if st.Latest != "v0.0.5" || !st.Available || st.Error != "" || f.gh.count("npm") != 1 {
+		if st.Latest != "v0.0.5" || !st.Available || st.Error != "" || f.gh.count("manifest") != 1 {
 			t.Fatalf("manual check did not reuse background result: %+v", st)
 		}
 	case <-ctx.Done():
@@ -289,31 +166,31 @@ func TestSlowCheckUsesCompletionTimeForCache(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	f := newMgr(t, "v0.0.3")
-	f.gh.set(func(g *fakeGitHub) { g.latest = "0.0.3" })
+	f.gh.set(func(g *fakeReleases) { g.latest = "0.0.3" })
 	start := time.Now()
 	var elapsed atomic.Int64
 	f.m.cfg.Now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
 	f.m.client.HTTP = &http.Client{Transport: checkTransport(func(r *http.Request) (*http.Response, error) {
 		elapsed.Add(int64(31 * time.Second))
-		return http.DefaultTransport.RoundTrip(r)
+		return f.gh.api.Client().Transport.RoundTrip(r)
 	})}
 	s := f.m.Check(ctx)
-	if s.Latest != "v0.0.3" || s.Error != "" || f.gh.count("npm") != 1 {
+	if s.Latest != "v0.0.3" || s.Error != "" || f.gh.count("manifest") != 1 {
 		t.Fatalf("slow check retried instead of completing: %+v", s)
 	}
 	f.m.Check(ctx)
-	if f.gh.count("npm") != 1 {
+	if f.gh.count("manifest") != 1 {
 		t.Fatal("slow result was not cached from completion")
 	}
 }
 
-func TestCheckBadTokenAndBackoff(t *testing.T) {
+func TestCheckNetworkFailureAndBackoff(t *testing.T) {
 	ctx := context.Background()
 	f := newMgr(t, "v0.0.1")
 	f.publish(t, "v0.0.2", true)
-	f.m.cfg.EnvToken = "github_pat_expiredexpiredexpired"
+	f.gh.set(func(g *fakeReleases) { g.limited = true })
 	st := f.m.Check(ctx)
-	if st.ErrorCode != CodeTokenInvalid || st.Settings.TokenSource != "env" || st.Settings.TokenLast4 != "" {
+	if st.ErrorCode != CodeNetwork {
 		t.Fatalf("%+v", st)
 	}
 	if strings.Contains(st.Error, "expiredexpired") {
@@ -334,7 +211,6 @@ func TestCheckBadTokenAndBackoff(t *testing.T) {
 func TestDevBuildNeverOffered(t *testing.T) {
 	f := newMgr(t, "dev")
 	f.publish(t, "v0.0.2", true)
-	f.m.cfg.EnvToken = goodToken
 	st := f.m.Check(context.Background())
 	if !st.Dev || st.Available {
 		t.Fatalf("%+v", st)
@@ -347,9 +223,8 @@ func TestDevBuildNeverOffered(t *testing.T) {
 func TestPrereleaseChannel(t *testing.T) {
 	ctx := context.Background()
 	f := newMgr(t, "v0.0.2")
-	f.m.cfg.EnvToken = goodToken
 	f.publish(t, "v0.1.0-rc.1", true)
-	f.gh.set(func(g *fakeGitHub) { g.latest, g.next = "0.0.2", "0.1.0-rc.1" })
+	f.gh.set(func(g *fakeReleases) { g.latest, g.next = "0.0.2", "0.1.0-rc.1" })
 	if st := f.m.Check(ctx); st.Available {
 		t.Fatalf("prerelease offered on the stable channel: %+v", st)
 	}
@@ -371,19 +246,10 @@ func TestSettingsValidation(t *testing.T) {
 	if !errors.As(err, &ue) || ue.Field != "window_start" || !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("%v", err)
 	}
-	for _, tok := range []string{"", "short", "has space in it 12345678901234567890", "x$y12345678901234567890"} {
-		if _, err := f.m.SetToken(ctx, tok, "u"); !errors.As(err, &ue) || ue.Field != "token" {
-			t.Errorf("token %q: %v", tok, err)
-		}
-	}
 	on, s, e := true, "22:30", "01:00"
 	st, err := f.m.UpdateSettings(ctx, SettingsPatch{AutoUpgrade: &on, WindowStart: &s, WindowEnd: &e}, "u")
 	if err != nil || !st.Settings.AutoUpgrade || st.Settings.WindowStart != "22:30" {
 		t.Fatalf("%+v %v", st.Settings, err)
-	}
-	st, _ = f.m.ClearToken(ctx, "u")
-	if st.Settings.TokenSet {
-		t.Fatal("cleared")
 	}
 }
 
@@ -434,7 +300,6 @@ func TestUpgradeSwapsAndRestarts(t *testing.T) {
 	writeAgentBins(t, filepath.Join(f.data, "agent-binaries"))
 	os.WriteFile(filepath.Join(f.data, "agent-binaries", AgentBinary("amd64")), []byte("agent v0.0.1 amd64"), 0o755)
 	f.publish(t, "v0.0.2", true)
-	f.m.cfg.EnvToken = goodToken
 	f.m.Check(ctx)
 
 	// Old backups beyond the newest 3 are pruned.
@@ -522,7 +387,6 @@ func TestUpgradeUnsignedNeedsConsent(t *testing.T) {
 	ctx := context.Background()
 	f := newMgr(t, "v0.0.1")
 	f.publish(t, "v0.0.2", false)
-	f.m.cfg.EnvToken = goodToken
 	if st := f.m.Check(ctx); !st.Available || st.Signed {
 		t.Fatalf("%+v", st)
 	}
@@ -551,7 +415,6 @@ func TestAutoUpgradeInWindow(t *testing.T) {
 	ctx := context.Background()
 	f := newMgr(t, "v0.0.1")
 	f.publish(t, "v0.0.2", true)
-	f.m.cfg.EnvToken = goodToken
 	f.m.Check(ctx)
 	on, s, e := true, "03:00", "05:00"
 	f.m.UpdateSettings(ctx, SettingsPatch{AutoUpgrade: &on, WindowStart: &s, WindowEnd: &e}, "u")
@@ -588,7 +451,6 @@ func TestUpgradeRefusesUnwritableBinary(t *testing.T) {
 	ctx := context.Background()
 	f := newMgr(t, "v0.0.1")
 	f.publish(t, "v0.0.2", true)
-	f.m.cfg.EnvToken = goodToken
 	f.m.Check(ctx)
 	os.Chmod(filepath.Dir(f.exe), 0o555)
 	defer os.Chmod(filepath.Dir(f.exe), 0o755)
@@ -603,7 +465,6 @@ func TestUpgradeFailureKeepsOldVersion(t *testing.T) {
 	f := newMgr(t, "v0.0.1")
 	f.panelBin = []byte("panel v0.0.9") // reports the wrong version
 	f.publish(t, "v0.0.2", true)
-	f.m.cfg.EnvToken = goodToken
 	f.m.Check(ctx)
 	if err := f.m.StartUpgrade(ctx, "v0.0.2", false, "u"); err != nil {
 		t.Fatal(err)
@@ -640,5 +501,18 @@ func TestStatusNodes(t *testing.T) {
 	}
 	if !strings.Contains(got["n3"].ManualCommand, "https://berth.example.com/downloads/berth-agent-linux-$(uname -m") {
 		t.Fatalf("manual command %q", got["n3"].ManualCommand)
+	}
+}
+
+func TestCheckPublicFlowAndCache(t *testing.T) {
+	f := newMgr(t, "v0.0.1")
+	f.publish(t, "v0.0.2", true)
+	s := f.m.Check(context.Background())
+	if !s.Available || !s.Signed || s.Error != "" || s.Latest != "v0.0.2" {
+		t.Fatalf("%+v", s)
+	}
+	f.m.Check(context.Background())
+	if f.gh.count("manifest") != 1 {
+		t.Fatal("check was not cached")
 	}
 }

@@ -1908,30 +1908,7 @@ if (updMode === 'uptodate') Object.assign(U, { latest: U.current, available: fal
 if (updMode === 'publishing') Object.assign(U, { available: false, publishing: true })
 if (updMode === 'unsigned') Object.assign(U, { signed: false })
 if (updMode === 'dev') Object.assign(U, { current: 'dev', dev: true, available: false })
-if (updMode === 'error')
-  Object.assign(U, {
-    available: false,
-    error: 'GET https://api.github.com/repos/evumi/berth/releases/tags/v0.5.0: 401 Bad credentials',
-    error_code: 'token_invalid',
-  })
-if (updMode === 'token_missing') {
-  Object.assign(U, {
-    available: false,
-    signed: false,
-    error: 'a GitHub token is needed to read the releases of evumi/berth',
-    error_code: 'token_missing',
-  })
-  Object.assign(U.settings, { token_set: false, token_last4: '', token_source: '' })
-}
-const updateAppItems = ['app', 'app_ambiguous'].includes(updMode)
-  ? [{ installation_id: 100, repo_id: 11, account: 'evumi' }, ...(updMode === 'app_ambiguous' ? [{ installation_id: 101, repo_id: 11, account: 'evumi-backup' }] : [])]
-  : []
-if (updMode === 'app_unavailable') Object.assign(U, { available: false, signed: false, error: 'connect an active installation with Contents: read access', error_code: 'app_unavailable' })
-if (updMode === 'app') Object.assign(U.settings, { token_set: true, token_source: 'app', token_last4: '', app_selected_installation_id: 100, app_account: 'evumi' })
-if (updMode === 'app_ambiguous') {
-  Object.assign(U.settings, { token_set: false, token_source: '', token_last4: '' })
-  Object.assign(U, { available: false, signed: false, error: 'multiple installations can read evumi/berth; select one', error_code: 'app_ambiguous' })
-}
+if (updMode === 'error') Object.assign(U, { available: false, error: 'Public release source is unavailable', error_code: 'network' })
 if (updMode === 'rolledback')
   U.last_result = {
     from: 'v0.4.2',
@@ -1952,7 +1929,6 @@ if (updMode === 'running')
 const mockUpgradeKey = `berth_mock_upgrade_${updMode}_${U.latest}`
 let upgradeStarted = Number(sessionStorage.getItem(mockUpgradeKey)) || 0
 if (upgradeStarted) U.upgrade = { state: 'downloading', target: U.latest, started_at: new Date(upgradeStarted).toISOString() }
-let updateTokenChanged = false
 const STEP_MS = 1500
 function updateState(): UpdateStatus | 'away' {
   if (!upgradeStarted) return U
@@ -1997,30 +1973,10 @@ const updReply = () => {
   return json(200, s)
 }
 on('GET', '/updates', () => updGuard() ?? updReply())
-on('GET', '/updates/github-installations', () => updGuard() ?? json(200, {
-  configured: ghConfigured, org_id: 'org_harbor', items: ghConfigured ? updateAppItems : [],
-  connections: ghConfigured ? (updateAppItems.length ? updateAppItems.map((i) => ({ ...i, status: 'ready' })) : ghInstalls.map((i) => ({
-    installation_id: i.installation_id, account: i.account_login,
-    status: i.status === 'active' ? 'repository_missing' : i.status === 'suspended' ? 'suspended' : 'missing',
-  }))) : [],
-}))
 on('POST', '/updates/check', () => {
   const g = updGuard()
   if (g) return g
   U.checked_at = new Date().toISOString()
-  if (updateTokenChanged) {
-    updateTokenChanged = false
-    const newer = U.latest !== U.current && !U.dev
-    const app = updateAppItems.find((i) => i.installation_id === U.settings.app_installation_id) || (updateAppItems.length === 1 ? updateAppItems[0] : undefined)
-    if (U.settings.token_source !== 'settings' && U.settings.token_source !== 'env' && app) {
-      Object.assign(U.settings, { token_set: true, token_source: 'app', token_last4: '', app_selected_installation_id: app.installation_id, app_account: app.account })
-    }
-    if (newer && !U.settings.token_set) {
-      Object.assign(U, { available: false, signed: false, error: 'a GitHub token is needed to read the releases of evumi/berth', error_code: 'token_missing' })
-    } else {
-      Object.assign(U, { available: newer && !U.publishing, signed: newer && updMode !== 'unsigned', error: '', error_code: '' })
-    }
-  }
   return updReply()
 })
 on('PATCH', '/updates/settings', (_m, b) => {
@@ -2029,32 +1985,9 @@ on('PATCH', '/updates/settings', (_m, b) => {
   for (const k of ['window_start', 'window_end'] as const) {
     if (b[k] !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(b[k])) return err(422, 'invalid', `${k} must be HH:MM`, k)
   }
-  if (b.app_installation_id !== undefined) {
-    const id = Number(b.app_installation_id)
-    if (id && !updateAppItems.some((i) => i.installation_id === id)) return err(422, 'invalid', 'installation unavailable', 'app_installation_id')
-    U.settings.app_installation_id = id
-    U.settings.app_repo_id = id ? 11 : 0
-    updateTokenChanged = true
-  }
   for (const k of ['auto_upgrade', 'window_start', 'window_end', 'prerelease'] as const) {
     if (b[k] !== undefined) (U.settings as unknown as Record<string, unknown>)[k] = b[k]
   }
-  return updReply()
-})
-on('PUT', '/updates/token', (_m, b) => {
-  const g = updGuard()
-  if (g) return g
-  const tok = String(b?.token ?? '').trim()
-  if (tok.length < 20 || /\s/.test(tok)) return err(422, 'invalid', 'token is not a GitHub token', 'token')
-  Object.assign(U.settings, { token_set: true, token_last4: tok.slice(-4), token_source: 'settings' })
-  updateTokenChanged = true
-  return updReply()
-})
-on('DELETE', '/updates/token', () => {
-  const g = updGuard()
-  if (g) return g
-  Object.assign(U.settings, { token_set: false, token_last4: '', token_source: '' })
-  updateTokenChanged = true
   return updReply()
 })
 on('POST', '/updates/upgrade', (_m, b) => {

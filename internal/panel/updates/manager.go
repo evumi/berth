@@ -1,6 +1,6 @@
 // Package updates keeps the panel and its agents up to date (ARCHITECTURE §19): it learns about
-// new versions from npm (@evumi/berth-config moves with the panel), downloads them from the
-// GitHub release with an explicit token or the platform team's App, verifies the minisign signature and every checksum,
+// new versions from the public release source,
+// verifies the minisign signature and every checksum,
 // backs up the database, swaps the panel binary, restarts, and then rolls the agents.
 package updates
 
@@ -24,18 +24,12 @@ import (
 	"github.com/evumi/berth/internal/selfupdate"
 )
 
-// Settings are the admin's update settings, one row in the database. The token is sealed
-// with the master key; only its last 4 characters are ever shown.
+// Settings are the admin's update settings, one row in the database.
 type Settings struct {
-	AutoUpgrade       bool
-	WindowStart       string // HH:MM UTC
-	WindowEnd         string
-	Prerelease        bool
-	TokenCipher       []byte
-	TokenNonce        []byte
-	TokenLast4        string
-	AppInstallationID int64
-	AppRepoID         int64
+	AutoUpgrade bool
+	WindowStart string // HH:MM UTC
+	WindowEnd   string
+	Prerelease  bool
 }
 
 // Default window: 03:00–05:00 UTC.
@@ -48,12 +42,6 @@ const (
 type SettingsStore interface {
 	UpdateSettings(ctx context.Context) (Settings, error)
 	SaveUpdateSettings(ctx context.Context, s Settings) error
-}
-
-// Sealer encrypts the token with the master key (secrets.Box.SealCertKey under a fixed id).
-type Sealer interface {
-	Seal(plain []byte) (cipherText, nonce []byte, err error)
-	Open(cipherText, nonce []byte) ([]byte, error)
 }
 
 // DBBackuper writes a consistent copy of the live database (VACUUM INTO).
@@ -80,16 +68,10 @@ type RouteConfirmer interface {
 
 // Config configures the Manager.
 type Config struct {
-	Version   string // the running panel's version
-	DataDir   string
-	DBPath    string
-	Repo      string // owner/name of the release repository
-	NPMURL    string
-	GitHubAPI string
-	Package   string
-	// EnvToken is the token from BERTH_UPDATE_GITHUB_TOKEN or --update-github-token-file; a
-	// token saved in the settings takes precedence.
-	EnvToken string
+	ReleaseURL string // public HTTPS release root; defaults to the public R2 release root
+	Version    string // the running panel's version
+	DataDir    string
+	DBPath     string
 	// AgentBinDir is where /downloads/ serves agents from (--agent-binaries, else
 	// <data dir>/agent-binaries); upgrades install the new agents there.
 	AgentBinDir string
@@ -114,9 +96,7 @@ type Config struct {
 
 // Deps are the Manager's collaborators.
 type Deps struct {
-	App    AppCredentials
 	Store  SettingsStore
-	Sealer Sealer
 	DB     DBBackuper
 	Nodes  NodeLister
 	Agents AgentSender
@@ -143,20 +123,16 @@ func invalid(field, msg string) error { return &Error{Kind: core.ErrInvalid, Fie
 
 // Upgrade steps.
 const (
-	StepIdle       = "idle"
-	StepDownload   = "downloading"
-	StepVerify     = "verifying"
-	StepBackup     = "backing_up"
-	StepInstall    = "installing"
-	StepRestart    = "restarting"
-	StepAgents     = "agents"
-	StepDone       = "done"
-	StepFailed     = "failed"
-	tokenSealingID = "system:update-github-token"
+	StepIdle     = "idle"
+	StepDownload = "downloading"
+	StepVerify   = "verifying"
+	StepBackup   = "backing_up"
+	StepInstall  = "installing"
+	StepRestart  = "restarting"
+	StepAgents   = "agents"
+	StepDone     = "done"
+	StepFailed   = "failed"
 )
-
-// TokenSealingID is the id the token is sealed under (the AAD of secrets.Box.SealCertKey).
-const TokenSealingID = tokenSealingID
 
 // Status is GET /updates (docs/API.md "Updates").
 type Status struct {
@@ -182,18 +158,11 @@ type Status struct {
 
 // StatusSettings never carries the token itself.
 type StatusSettings struct {
-	Repo                      string `json:"repo"`
-	AutoUpgrade               bool   `json:"auto_upgrade"`
-	WindowStart               string `json:"window_start"`
-	WindowEnd                 string `json:"window_end"`
-	Prerelease                bool   `json:"prerelease"`
-	TokenSet                  bool   `json:"token_set"`
-	TokenLast4                string `json:"token_last4"`
-	TokenSource               string `json:"token_source"`
-	AppInstallationID         int64  `json:"app_installation_id"`
-	AppRepoID                 int64  `json:"app_repo_id"`
-	AppSelectedInstallationID int64  `json:"app_selected_installation_id"`
-	AppAccount                string `json:"app_account"`
+	ReleaseURL  string `json:"release_base_url,omitempty"`
+	AutoUpgrade bool   `json:"auto_upgrade"`
+	WindowStart string `json:"window_start"`
+	WindowEnd   string `json:"window_end"`
+	Prerelease  bool   `json:"prerelease"`
 }
 
 // UpgradeStatus is the running or last upgrade or agent rollout of this process.
@@ -261,34 +230,24 @@ type Manager struct {
 	d      Deps
 	client *Client
 
-	mu                sync.Mutex
-	check             checkState
-	up                UpgradeStatus
-	busy              bool
-	caps              map[string]nodeCap
-	nodeState         map[string]string // per-node rollout state (updating, failed)
-	nodeErr           map[string]string
-	started           time.Time
-	checking          chan struct{} // closed when the running check ends; nil when none runs
-	kick              chan struct{}
-	ctx               context.Context
-	appUsed           AppInstallation
-	credentialVersion uint64
+	mu              sync.Mutex
+	check           checkState
+	up              UpgradeStatus
+	busy            bool
+	caps            map[string]nodeCap
+	nodeState       map[string]string // per-node rollout state (updating, failed)
+	nodeErr         map[string]string
+	started         time.Time
+	checking        chan struct{} // closed when the running check ends; nil when none runs
+	kick            chan struct{}
+	ctx             context.Context
+	settingsVersion uint64
 }
 
 // New builds a Manager.
 func New(cfg Config, d Deps) *Manager {
-	if cfg.Repo == "" {
-		cfg.Repo = DefaultRepo
-	}
-	if cfg.NPMURL == "" {
-		cfg.NPMURL = DefaultNPMURL
-	}
-	if cfg.GitHubAPI == "" {
-		cfg.GitHubAPI = DefaultGitHubAPI
-	}
-	if cfg.Package == "" {
-		cfg.Package = DefaultPackage
+	if cfg.ReleaseURL == "" {
+		cfg.ReleaseURL = DefaultReleaseURL
 	}
 	if cfg.PublicKey == "" {
 		cfg.PublicKey = ReleasePublicKey
@@ -336,8 +295,7 @@ func New(cfg Config, d Deps) *Manager {
 	}
 	m := &Manager{
 		cfg: cfg, d: d,
-		client: &Client{HTTP: cfg.HTTP, NPMURL: cfg.NPMURL, GitHubAPI: cfg.GitHubAPI, Repo: cfg.Repo,
-			Package: cfg.Package, UserAgent: "berth-panel/" + cfg.Version},
+		client:    &Client{ReleaseURL: cfg.ReleaseURL, HTTP: cfg.HTTP, UserAgent: "berth-panel/" + cfg.Version},
 		up:        UpgradeStatus{State: StepIdle},
 		caps:      map[string]nodeCap{},
 		nodeState: map[string]string{},
@@ -346,7 +304,6 @@ func New(cfg Config, d Deps) *Manager {
 		started:   cfg.Now(),
 		ctx:       context.Background(),
 	}
-	m.client.Credential = m.requestCredential
 	return m
 }
 
@@ -407,7 +364,7 @@ func (m *Manager) Check(ctx context.Context) Status {
 		recent := !m.check.lastAttempt.IsZero() && m.now().Sub(m.check.checkedAt) < 30*time.Second
 		m.mu.Unlock()
 		if ch != nil {
-			// A token save can trigger a background check just before this request.
+			// A settings change can trigger a background check just before this request.
 			// Wait for its result instead of returning the old authentication error.
 			select {
 			case <-ch:
@@ -456,7 +413,7 @@ func (m *Manager) runCheck(ctx context.Context) {
 	defer m.mu.Unlock()
 	if m.check.lastAttempt.IsZero() {
 		// Settings changed during the request. Leave the fresh check scheduled and
-		// do not overwrite its state with a response using the old token/channel.
+		// do not overwrite its state with a response using the old channel.
 		return
 	}
 	now := m.now()
@@ -497,39 +454,15 @@ type fetchResult struct {
 	release    *Release
 }
 
-// fetch asks npm for the newest version and, only when it is newer than the running one, GitHub
-// for its release. No GitHub credentials are needed when the current version is up to date.
+// fetch reads the public channel manifest without any credentials.
 func (m *Manager) fetch(ctx context.Context, st Settings) (fetchResult, error) {
-	latest, next, err := m.client.NPMVersions(ctx)
+	rel, err := m.client.publicLatest(ctx, st.Prerelease)
 	if err != nil {
 		return fetchResult{}, err
 	}
-	cand := latest
-	if st.Prerelease && next != "" && (cand == "" || selfupdate.Newer(next, cand)) {
-		cand = next
-	}
-	v, ok := selfupdate.Parse(cand)
-	if !ok {
-		return fetchResult{}, &CheckError{Code: CodeNotFound, Msg: "npm registry: no usable version of " + m.cfg.Package}
-	}
-	if v.Prerelease() && !st.Prerelease {
-		return fetchResult{}, &CheckError{Code: CodeNotFound, Msg: "npm registry: the latest tag is a prerelease"}
-	}
-	tag := v.String()
-	res := fetchResult{latest: tag}
-	if !selfupdate.Newer(tag, m.cfg.Version) {
+	res := fetchResult{latest: rel.Tag}
+	if !selfupdate.Newer(rel.Tag, m.cfg.Version) {
 		return res, nil
-	}
-	tok, _ := m.token(st)
-	rel, err := m.client.Release(ctx, tok, tag)
-	if errors.Is(err, ErrPublishing) {
-		res.publishing = true
-		return res, nil
-	}
-	if err != nil {
-		// Version discovery is public. Keep the discovered version visible even
-		// when private release metadata cannot be read, without offering install.
-		return res, err
 	}
 	if len(missingAssets(rel, m.cfg.Arch)) > 0 {
 		res.publishing = true
@@ -540,7 +473,7 @@ func (m *Manager) fetch(ctx context.Context, st Settings) (fetchResult, error) {
 	return res, nil
 }
 
-// ---------- settings and token ----------
+// ---------- settings ----------
 
 func (m *Manager) settings(ctx context.Context) (Settings, error) {
 	st, err := m.d.Store.UpdateSettings(ctx)
@@ -553,31 +486,12 @@ func (m *Manager) settings(ctx context.Context) (Settings, error) {
 	return st, err
 }
 
-// token returns the token to use and where it came from ("settings", "env", "").
-func (m *Manager) token(st Settings) (string, string) {
-	if len(st.TokenCipher) > 0 {
-		if m.d.Sealer != nil {
-			b, err := m.d.Sealer.Open(st.TokenCipher, st.TokenNonce)
-			if err == nil && len(b) > 0 {
-				return string(b), "settings"
-			}
-		}
-		m.cfg.Log.Error("update: the stored GitHub token does not decrypt")
-		return "", "settings" // never silently borrow another credential on failure
-	}
-	if m.cfg.EnvToken != "" {
-		return m.cfg.EnvToken, "env"
-	}
-	return "", ""
-}
-
 // SettingsPatch is PATCH /updates/settings.
 type SettingsPatch struct {
-	AutoUpgrade       *bool   `json:"auto_upgrade"`
-	WindowStart       *string `json:"window_start"`
-	WindowEnd         *string `json:"window_end"`
-	Prerelease        *bool   `json:"prerelease"`
-	AppInstallationID *int64  `json:"app_installation_id"`
+	AutoUpgrade *bool   `json:"auto_upgrade"`
+	WindowStart *string `json:"window_start"`
+	WindowEnd   *string `json:"window_end"`
+	Prerelease  *bool   `json:"prerelease"`
 }
 
 var hhmmRE = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
@@ -595,23 +509,6 @@ func (m *Manager) UpdateSettings(ctx context.Context, p SettingsPatch, actor str
 	}
 	meta := map[string]any{}
 	prereleaseChanged := false
-	if p.AppInstallationID != nil {
-		if *p.AppInstallationID < 0 {
-			return Status{}, invalid("app_installation_id", "installation id must not be negative")
-		}
-		st.AppInstallationID, st.AppRepoID = *p.AppInstallationID, 0
-		if st.AppInstallationID > 0 {
-			if m.d.App == nil {
-				return Status{}, invalid("app_installation_id", "GitHub App is not configured")
-			}
-			selected, _, err := m.d.App.Resolve(ctx, m.cfg.Repo, st.AppInstallationID, 0, false)
-			if err != nil {
-				return Status{}, invalid("app_installation_id", err.Error())
-			}
-			st.AppRepoID = selected.RepoID
-		}
-		meta["app_installation_id"] = st.AppInstallationID
-	}
 	if p.AutoUpgrade != nil {
 		st.AutoUpgrade = *p.AutoUpgrade
 		meta["auto_upgrade"] = st.AutoUpgrade
@@ -633,62 +530,18 @@ func (m *Manager) UpdateSettings(ctx context.Context, p SettingsPatch, actor str
 		return Status{}, err
 	}
 	m.d.Audit(ctx, actor, "update.settings", "updates", meta)
-	if prereleaseChanged || p.AppInstallationID != nil {
+	if prereleaseChanged {
 		m.recheckSoon()
 	}
 	return m.Status(ctx), nil
 }
 
-var tokenRE = regexp.MustCompile(`^[A-Za-z0-9_]{20,255}$`)
-
-// SetToken stores the GitHub token sealed with the master key.
-func (m *Manager) SetToken(ctx context.Context, token, actor string) (Status, error) {
-	token = strings.TrimSpace(token)
-	if !tokenRE.MatchString(token) {
-		return Status{}, invalid("token", "token must be a GitHub token (letters, digits and _, at least 20 characters)")
-	}
-	if m.d.Sealer == nil {
-		return Status{}, errors.New("updates: no sealer")
-	}
-	c, n, err := m.d.Sealer.Seal([]byte(token))
-	if err != nil {
-		return Status{}, err
-	}
-	st, err := m.settings(ctx)
-	if err != nil {
-		return Status{}, err
-	}
-	st.TokenCipher, st.TokenNonce, st.TokenLast4 = c, n, token[len(token)-4:]
-	if err := m.d.Store.SaveUpdateSettings(ctx, st); err != nil {
-		return Status{}, err
-	}
-	m.d.Audit(ctx, actor, "update.token_set", "updates", map[string]any{"last4": st.TokenLast4})
-	m.recheckSoon()
-	return m.Status(ctx), nil
-}
-
-// ClearToken forgets the stored token.
-func (m *Manager) ClearToken(ctx context.Context, actor string) (Status, error) {
-	st, err := m.settings(ctx)
-	if err != nil {
-		return Status{}, err
-	}
-	st.TokenCipher, st.TokenNonce, st.TokenLast4 = nil, nil, ""
-	if err := m.d.Store.SaveUpdateSettings(ctx, st); err != nil {
-		return Status{}, err
-	}
-	m.d.Audit(ctx, actor, "update.token_cleared", "updates", nil)
-	m.recheckSoon()
-	return m.Status(ctx), nil
-}
-
-// recheckSoon makes the next loop pass check (a new token or channel deserves a fresh look).
+// recheckSoon makes the next loop pass check (a new channel deserves a fresh look).
 func (m *Manager) recheckSoon() {
 	m.mu.Lock()
-	m.credentialVersion++
+	m.settingsVersion++
 	m.check.nextCheck = m.now()
 	m.check.lastAttempt = time.Time{}
-	m.appUsed = AppInstallation{}
 	m.mu.Unlock()
 	select {
 	case m.kick <- struct{}{}:
@@ -704,31 +557,22 @@ func (m *Manager) Status(ctx context.Context) Status {
 	if err != nil {
 		m.cfg.Log.Warn("update: read settings", "err", err)
 	}
-	_, src := m.token(st)
 	s := Status{
 		Current: m.cfg.Version,
 		Dev:     !selfupdate.IsRelease(m.cfg.Version),
 		Settings: StatusSettings{
-			Repo: m.cfg.Repo, AutoUpgrade: st.AutoUpgrade, WindowStart: st.WindowStart, WindowEnd: st.WindowEnd,
-			Prerelease: st.Prerelease, TokenSet: src != "", TokenSource: src,
-			AppInstallationID: st.AppInstallationID, AppRepoID: st.AppRepoID,
+			ReleaseURL: m.cfg.ReleaseURL, AutoUpgrade: st.AutoUpgrade, WindowStart: st.WindowStart, WindowEnd: st.WindowEnd,
+			Prerelease: st.Prerelease,
 		},
 		Restart:    "exec",
 		LastResult: LastResult(m.cfg.DataDir),
 		Nodes:      []NodeStatus{},
-	}
-	if src == "settings" {
-		s.Settings.TokenLast4 = st.TokenLast4
 	}
 	if selfupdate.Supervised() {
 		s.Restart = "systemd"
 	}
 	m.mu.Lock()
 	c := m.check
-	if src == "" && m.appUsed.InstallationID != 0 {
-		s.Settings.TokenSource, s.Settings.TokenSet = "app", true
-		s.Settings.AppSelectedInstallationID, s.Settings.AppAccount = m.appUsed.InstallationID, m.appUsed.Account
-	}
 	s.Upgrade = m.up
 	nodeState := maps(m.nodeState)
 	nodeErr := maps(m.nodeErr)
@@ -895,9 +739,6 @@ func (m *Manager) StartUpgrade(ctx context.Context, version string, allowUnsigne
 	if err := selfupdate.CheckWritable(exe); err != nil {
 		return invalid("", fmt.Sprintf("cannot replace the panel binary %s: %v. Run the panel as the user that owns it (the systemd unit in the README) or upgrade by hand", exe, err))
 	}
-	if _, err := m.requestCredential(ctx, false); err != nil {
-		return invalid("token", err.Error())
-	}
 	m.mu.Lock()
 	if m.busy {
 		m.mu.Unlock()
@@ -909,7 +750,7 @@ func (m *Manager) StartUpgrade(ctx context.Context, version string, allowUnsigne
 	m.mu.Unlock()
 	m.d.Audit(ctx, actor, "update.started", "panel", map[string]any{"from": m.cfg.Version, "to": version,
 		"signed": c.signed, "automatic": actor == ""})
-	go m.runUpgrade(runCtx, c.release, "", exe, allowUnsigned)
+	go m.runUpgrade(runCtx, c.release, exe, allowUnsigned)
 	return nil
 }
 
@@ -934,9 +775,9 @@ func (m *Manager) downloadProgress(p DownloadProgress) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) runUpgrade(ctx context.Context, rel *Release, tok, exe string, allowUnsigned bool) {
+func (m *Manager) runUpgrade(ctx context.Context, rel *Release, exe string, allowUnsigned bool) {
 	staged, err := stage(ctx, m.client, stageOptions{
-		Release: rel, Token: tok, Arch: m.cfg.Arch, DataDir: m.cfg.DataDir, PublicKey: m.cfg.PublicKey,
+		Release: rel, Arch: m.cfg.Arch, DataDir: m.cfg.DataDir, PublicKey: m.cfg.PublicKey,
 		AllowUnsigned: allowUnsigned, Step: m.step, Progress: m.downloadProgress, Version: m.cfg.BinaryVersion,
 	})
 	if err != nil {

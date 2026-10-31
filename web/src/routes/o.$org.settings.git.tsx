@@ -3,7 +3,6 @@ import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { GitHubCard, PlatformGitHubSection, useAnnounceGitHubReturn, useGitHub, type GitHubAppReturn } from '@/components/github'
 import { can, useMe, useOrgRole } from '@/components/shell'
-import { GitUpdateAccess } from '@/components/git-update-access'
 import { Callout } from '@/components/ui/feedback'
 import { ErrorState } from '@/components/common'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
@@ -57,7 +56,6 @@ function GitSettingsPage() {
     </ol>
     {appReturn?.github_app === 'created' && <Callout tone="ok" title={t.githubApp.createdTitle}>{t.githubApp.createdBody}</Callout>}
     {me.platform_admin && !configured ? <PlatformGitHubSection org={org} returned={appReturn} /> : <GitHubCard org={org} canConnect={can(role, 'member')} canUnlink={can(role, 'owner')} returned={returned} returnTo={`/o/${org}/settings/git`} />}
-    {me.platform_admin && configured && <GitUpdateAccess org={org} />}
     {me.platform_admin && configured && <details key={search.section ?? 'connections'} open={search.section === 'app'} className="group border-t border-border-light pt-5">
       <summary className="cursor-pointer rounded-md text-base font-medium text-title focus-visible:outline-2 focus-visible:outline-focus">{t.github.appConfiguration}</summary>
       <p className="mt-2 font-desc text-sm text-description">{t.github.appConfigurationHint}</p>

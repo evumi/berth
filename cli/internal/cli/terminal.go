@@ -9,11 +9,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -37,7 +35,7 @@ func (e *ErrTerminalExit) Error() string { return "shell exited with status " + 
 type termIO struct {
 	in     io.Reader
 	out    io.Writer
-	mu     sync.Mutex // guards cols and rows: the SIGWINCH watcher writes, the resize sender reads
+	mu     sync.Mutex // guards cols and rows: the resize watcher writes, the resize sender reads
 	cols   int
 	rows   int
 	resize <-chan struct{}
@@ -68,29 +66,28 @@ func stdioTerminal() *termIO {
 	if c, r, err := term.GetSize(fd); err == nil && c > 0 && r > 0 {
 		t.cols, t.rows = c, r
 	}
+	ch := make(chan struct{}, 1)
+	t.resize = ch
 	t.raw = func() (func(), error) {
 		state, err := term.MakeRaw(fd)
 		if err != nil {
 			return nil, err
 		}
-		return func() { _ = term.Restore(fd, state) }, nil
-	}
-	ch := make(chan struct{}, 1)
-	t.resize = ch
-	go func() {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGWINCH)
-		defer signal.Stop(sig)
-		for range sig {
+		stop := watchTerminalResize(func() {
 			if c, r, err := term.GetSize(fd); err == nil {
+				oldC, oldR := t.size()
+				if c == oldC && r == oldR {
+					return
+				}
 				t.setSize(c, r)
 				select {
 				case ch <- struct{}{}:
 				default:
 				}
 			}
-		}
-	}()
+		})
+		return func() { stop(); _ = term.Restore(fd, state) }, nil
+	}
 	return t
 }
 

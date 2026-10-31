@@ -65,18 +65,17 @@ cd web && pnpm typecheck && pnpm build && pnpm screenshots && pnpm e2e:real
 
 ## 服务器安装
 
-一条命令把一台新的 Linux 服务器（amd64 / arm64，systemd，已装 Docker Engine）装成控制节点：面板、本机 agent（第一个入口 + 工作节点）、Traefik（80/443，自动 HTTPS）和 gVisor。仓库和发布是私有的，下载要 GitHub 令牌；在登录了 `gh` 的机器上：
+安装脚本把一台新的 Linux 服务器（amd64 / arm64，systemd，已装 Docker Engine）装成控制节点：面板、本机 agent、Traefik 和 gVisor。构建产物公开存放在 R2，无需 GitHub 令牌；仓库仍可保持私有。从 `https://releases.evumi.dev/berth/latest.json` 查看稳定版本，将下面的 `vX.Y.Z` 替换为该版本：
 
 ```sh
-gh release download --repo evumi/berth --pattern install.sh --output - | sudo sh
-# 带参数：... | sudo sh -s -- --domain berth.example.com --acme-email ops@example.com
+curl -fSLo install.sh https://releases.evumi.dev/berth/vX.Y.Z/install.sh
+sudo sh install.sh --version vX.Y.Z
 ```
 
-脚本本身也是发布里的文件（列在签过名的 `SHA256SUMS` 里），可以先下载、校验、看一遍再 `sudo sh install.sh [参数]`。仓库公开后不需要 gh：`curl -fsSL https://github.com/evumi/berth/releases/latest/download/install.sh | sudo sh`。
+脚本也列在签过名的 `SHA256SUMS` 里，可以先下载校验、阅读再执行。历史版本镜像保留当时的原始脚本；切换到 R2 之前发布的脚本仍走 GitHub，可使用 `--from-dir` 离线安装。
 
 脚本按顺序：检查 root、架构、systemd、Docker、`/dev/net/tun`（只有多服务器组网需要，缺了只警告）、端口 80/443/7000/7001 和磁盘；下载最新发布（`--version vX.Y.Z` 指定版本），先校验 `SHA256SUMS` 的签名（装了 `minisign` 时，用内置的发布公钥；`--require-signature` 时没签名或没 minisign 就停）和每个文件的 sha256，校验通过之前不运行任何下载的程序；然后安装、启动并注册本机节点，最后打印面板地址。
 
-- **令牌**：`--github-token-file <文件>`，或环境变量 `GITHUB_TOKEN`（`sudo -E`），或 `gh auth token`（root 没登录时用 sudo 前的用户的）。令牌只写进临时目录里 0600 的请求头文件交给 curl，不出现在命令行参数和输出里。fine-grained 令牌只给这个仓库的 Contents: Read-only 就够。
 - **离线安装**：把发布里的 `berth_<版本>_linux_<架构>.tar.gz`、`SHA256SUMS`（和 `SHA256SUMS.minisig`、`install.sh`）放到一个目录，`sudo sh install.sh --from-dir <目录>`。
 - **参数**（都会记在 `/etc/berth/install.env`，重跑时沿用；传空值如 `--domain ''` 清掉）：`--domain berth.example.com`（一开始就绑面板域名，立即申请证书）、`--acme-email`、`--base-domain apps.example.com`、`--public-ip`（默认自动探测：默认路由的公网地址，否则云厂商元数据）、`--http`（默认 `0.0.0.0:7000`）、`--data-dir`（默认 `/var/lib/berth`）、`--no-traefik`（自带 Traefik 时）、`--no-gvisor`。没装 Docker 时加 `--install-docker`（用 get.docker.com）。
 - **gVisor**：默认安装（Debian/Ubuntu 用 gVisor 官方签名的 apt 源，其他系统用官方发布包并校验 sha512），用 `berth-agent setup-runtime` 把 `runsc` 合并进 `/etc/docker/daemon.json`（保留原有配置，旧文件留作 `.bak`），重启 Docker 后用一个测试容器确认能跑。机器上已经有容器在跑而 Docker 没开 `live-restore` 时，重启 Docker 会让它们重启，脚本先问（`--yes` 不问；没有终端时跳过并说明怎么补做）。内核或虚拟化不支持 gVisor 时只警告，用户容器继续用 runc。已有节点补装：控制节点重跑安装脚本（`--gvisor` 取消之前的 `--no-gvisor`），其他节点执行 `curl -fsSL https://<面板域名>/install.sh | sudo sh -s -- --gvisor-only`。
@@ -192,7 +191,7 @@ Environment="BERTH_BUILDKIT_GHCR_MIRRORS=https://<trusted-ghcr-mirror>"
 2. 前端产物就绪后，Go 校验（包括两个 Go SDK）与 linux amd64 / arm64 二进制构建并行执行，复用同一份内嵌前端。`go test -race -vet=all` 在同一次编译流程中执行 race 测试和完整 vet 检查，避免先做普通编译的 vet、再做 race 编译。GitHub Release 等待前端、SDK、Go 校验和二进制构建全部成功后才发布：
    - `berth_<版本>_linux_<架构>.tar.gz`：`berth-panel`、`berth-agent`、`agent-binaries/`（两种架构的 agent，供 `--agent-binaries` 给新节点下载）
    - 单独的二进制、控制节点安装脚本 `install.sh`（`scripts/install.sh`）和覆盖它们全部的 `SHA256SUMS`
-3. npm 包 `@evumi/berth-config` 和 `@evumi/berth` 只等待各自共享的 JS SDK 校验任务，不等待 Go 测试或二进制构建。npmjs.org（公开）和 GitHub Packages（跟随仓库可见性）并行发布同一份已测试 tarball，不重新安装依赖或构建 SDK。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。npm 可能先于 GitHub Release 出现，面板会继续显示「发布中」，直到完整 Release 可用。
+3. npm 包 `@evumi/berth-config` 和 `@evumi/berth` 只等待各自共享的 JS SDK 校验任务，不等待 Go 测试或二进制构建。npmjs.org（公开）和 GitHub Packages（跟随仓库可见性）并行发布同一份已测试 tarball，不重新安装依赖或构建 SDK。带 `-` 的版本（如 `v0.1.0-rc.1`）标为预发布，npm 用 `next` 标签。npm 可先于二进制发布；面板的公开 R2 更新源仅在全部产物上传并校验后公布新版本。
 
 并行执行缩短等待时间，不会直接减少计费分钟；复用前端 / SDK 产物和合并 Go 校验编译才减少重复工作。race 测试仍实际执行（`-count=1`），不使用缓存测试结果替代验证。保留 setup-go 缓存，但 GitHub 的 tag 缓存互相隔离，不能假定下个版本能复用上个版本的缓存。中间产物保留 7 天，这段时间内可以只重跑失败的发布任务，复用已通过验证的产物；具体耗时以 Actions 记录为准。
 
@@ -202,6 +201,7 @@ Environment="BERTH_BUILDKIT_GHCR_MIRRORS=https://<trusted-ghcr-mirror>"
 
 签名私钥（minisign）由维护者保存在 Bitwarden，仓库 Secret `MINISIGN_SECRET_KEY` 里是同一把；代码里只有公钥（`internal/panel/updates/verify.go`）。
 
+- `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`：仅限公开发布桶的对象读写凭据；账户、桶名和域名放 Actions 变量，配置见 [R2 发布说明](docs/R2-RELEASES.md)。
 - `NPM_TOKEN`：有 `@evumi` 作用域发布权限的 npm automation token。
 - `MINISIGN_SECRET_KEY`：给 `SHA256SUMS` 签名（生成 `SHA256SUMS.minisig`），面板升级前用内置公钥（`internal/panel/updates.ReleasePublicKey`）验签。值是 minisign 私钥文件的完整内容；私钥加了密码时再配 `MINISIGN_PASSWORD`。没配时发布照常进行，但会打警告，这个版本面板不会自动升级，只能管理员手动确认「未签名的版本」后安装。签名工具 `tools/release-sign` 会拒绝公钥对不上的私钥。
 
@@ -209,9 +209,9 @@ Environment="BERTH_BUILDKIT_GHCR_MIRRORS=https://<trusted-ghcr-mirror>"
 
 ## 升级
 
-面板每 6 小时（以及在「更新」页点「立即检查」时）查一次 npm 上 `@evumi/berth-config` 的最新版本（和面板同版本号），有新版本且 GitHub Release 的文件都传完了，平台管理员会在顶部看到「Berth vX 可用」。还在构建中的版本显示「发布中」，稍后自动重查。
+面板每 6 小时（以及在「更新」页点「立即检查」时）读取公开 R2 的 `latest.json`；开启预发布时也读取 `next.json`，按版本号选择较新版本。发布流程先上传并校验全部文件，再更新版本索引。有新版本时平台管理员会看到「Berth vX 可用」。安装脚本与 CLI 的 `berth update` 也默认走 R2。
 
-1. **GitHub 令牌**：发布在私有仓库 `evumi/berth`，下载需要令牌。在 GitHub 建一个 fine-grained token，只选这个仓库，权限只给 Contents: Read-only，然后在「更新」页保存（只写不读，界面只显示后 4 位）。无界面安装也可以用 `BERTH_UPDATE_GITHUB_TOKEN` 或 `--update-github-token-file`。用 fork 或镜像时改 `--update-repo owner/name`。
+1. **更新来源**：默认 `https://releases.evumi.dev/berth`，无需 GitHub 令牌。用 `BERTH_UPDATE_RELEASE_URL` 或面板参数 `--update-release-url` 指定其他可信 HTTPS 发布源。旧版 GitHub 下载及升级令牌配置已下线；数据库迁移会清除保存的升级凭证。旧面板需先升级一次到支持 R2 的版本，之后才会改用 R2。发布桶和 CI 配置见 [R2 发布说明](docs/R2-RELEASES.md)。
 2. **升级**：点「升级」。面板下载对应架构的 tar 包和 `SHA256SUMS`，验签名和每个文件的 sha256，跑一次新二进制的 `--version`，用 `VACUUM INTO` 备份数据库到 `<data-dir>/backups/`（保留最近 3 份），把新的 agent 放到 `/downloads/` 的目录（`--agent-binaries`，默认 `<data-dir>/agent-binaries`），然后原子替换自己的二进制（旧的留作 `.prev`）并重启。重启期间面板界面断开几秒到一分钟，应用不受影响。
 3. **回滚**：新版本如果迁移失败、60 秒内没起来、或者连续崩溃 3 次，会自动换回 `.prev`、恢复数据库备份和 agent 文件，再由 systemd 拉起旧版本；「更新」页会显示失败原因，自动升级不会再试这个版本。
 4. **节点**：面板升级成功后逐台升级 agent：普通节点每批 3 台，入口节点一台一台来，等它带着新版本重连、路由确认后才继续；任何一台失败就停下。离线的节点显示「待升级」（开了自动升级则重连时自动升级）；太老、不认识升级命令的 agent 显示「需要手动升级」和一行命令。

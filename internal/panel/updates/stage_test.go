@@ -76,14 +76,14 @@ func TestStage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			f := newFakeGitHub(t, goodToken)
+			f := newFakeReleases(t)
 			rel := buildRelease(t, "v0.0.2", &k, panelBin)
 			if tc.mutate != nil {
 				tc.mutate(&rel, k)
 			}
 			f.releases["v0.0.2"] = rel
 			c := testClient(f)
-			r, err := c.Release(ctx, goodToken, "v0.0.2")
+			r, err := c.Release(ctx, "v0.0.2")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -92,7 +92,7 @@ func TestStage(t *testing.T) {
 			if v == "" {
 				v = "v0.0.2"
 			}
-			st, err := stage(ctx, c, stageOptions{Release: r, Token: goodToken, Arch: "amd64", DataDir: dir, PublicKey: k.pub,
+			st, err := stage(ctx, c, stageOptions{Release: r, Arch: "amd64", DataDir: dir, PublicKey: k.pub,
 				AllowUnsigned: tc.allow, Step: func(string) {},
 				Version: func(_ context.Context, bin string) (string, error) {
 					if b, _ := os.ReadFile(bin); !bytes.Equal(b, panelBin) {

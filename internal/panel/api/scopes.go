@@ -228,10 +228,7 @@ var bearerScopes = map[string]string{
 	"GET /updates/":                                                                     oauth.ScopePlatformAdmin,
 	"POST /updates/agents":                                                              oauth.ScopePlatformAdmin,
 	"POST /updates/check":                                                               oauth.ScopePlatformAdmin,
-	"GET /updates/github-installations":                                                 oauth.ScopePlatformAdmin,
 	"PATCH /updates/settings":                                                           oauth.ScopePlatformAdmin,
-	"DELETE /updates/token":                                                             oauth.ScopePlatformAdmin,
-	"PUT /updates/token":                                                                oauth.ScopePlatformAdmin,
 	"POST /updates/upgrade":                                                             oauth.ScopePlatformAdmin,
 }
 

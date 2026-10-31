@@ -60,12 +60,11 @@ func missingAssets(r *Release, arch string) []string {
 
 // downloader is what staging needs from Client.
 type downloader interface {
-	Download(ctx context.Context, token string, a Asset, w io.Writer, max int64) error
+	Download(ctx context.Context, a Asset, w io.Writer, max int64) error
 }
 
 type stageOptions struct {
 	Release       *Release
-	Token         string
 	Arch          string
 	DataDir       string
 	PublicKey     string
@@ -101,11 +100,11 @@ func stage(ctx context.Context, dl downloader, o stageOptions) (*Staged, error) 
 	}
 	o.Step("downloading")
 	var sums, sig strings.Builder
-	if err := dl.Download(ctx, o.Token, r.Assets[SumsAsset], &sums, maxSums); err != nil {
+	if err := dl.Download(ctx, r.Assets[SumsAsset], &sums, maxSums); err != nil {
 		return nil, err
 	}
 	if signed {
-		if err := dl.Download(ctx, o.Token, r.Assets[SigAsset], &sig, maxSums); err != nil {
+		if err := dl.Download(ctx, r.Assets[SigAsset], &sig, maxSums); err != nil {
 			return nil, err
 		}
 	}
@@ -115,7 +114,7 @@ func stage(ctx context.Context, dl downloader, o stageOptions) (*Staged, error) 
 	if err != nil {
 		return nil, err
 	}
-	err = dl.Download(ctx, o.Token, r.Assets[tarName], f, maxTarball)
+	err = dl.Download(ctx, r.Assets[tarName], f, maxTarball)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}

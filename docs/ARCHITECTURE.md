@@ -2124,27 +2124,36 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
 (semver, the atomic swap and the restart, shared by panel and agent), the agent's
 `selfupdate.go`, `cmd/berth-panel/update.go`, `tools/release-sign`.
 
-- **Discovery**: every 6 h (`--update-check-interval`), 30 s after start and on demand (at
-  most once per 30 s), the panel reads `dist-tags` of `@evumi/berth-config` from the public npm
-  registry (abbreviated metadata, no auth); the SDK is published with the same version as the
-  binaries. `latest` is the stable channel; `next` is considered only with the "prerelease"
-  setting. Only when that version is newer (semver, prereleases before their release) than the
-  running one does the panel ask GitHub (`GET /repos/{repo}/releases/tags/v<version>`, repo
-  from `--update-repo`, default `evumi/berth`) with explicit credentials or an eligible platform-org GitHub App installation token. A missing release, a
-  draft, or a missing `berth_<tag>_linux_<arch>.tar.gz` / `SHA256SUMS` means "publishing"
-  (npm publishes before the binaries finish building): checked again in 15 min. Errors back
-  off 15 min, 30 min, ... up to the interval; a development build (`version` not semver) is
-  never offered an update. GitHub is never asked while the panel is current.
-- **Token**: a fine-grained token with read-only Contents on the release repository, stored
-  through `PUT /updates/token` sealed with the master key (`SealCertKey`, id
-  `system:update-github-token`, table `update_settings`, migration 0020), shown only as
-  `last4`; `BERTH_UPDATE_GITHUB_TOKEN` / `--update-github-token-file` for headless installs (the
-  stored token wins). Asset downloads go to the API with `Accept: application/octet-stream`;
-  GitHub redirects to a storage host, and the client drops `Authorization` on any redirect to
-  another host or scheme.
+- **Public releases (default)**: `--update-release-url` / `BERTH_UPDATE_RELEASE_URL`
+  defaults to `https://releases.evumi.dev/berth`, backed by the dedicated public-only
+  `berth-releases` R2 bucket. Every 6 h, 30 s after startup, and on demand (at most
+  once per 30 s), the panel reads `latest.json`; prerelease opt-in also reads `next.json`
+  and selects the newer semver. No npm or GitHub request or credential is needed.
+  Schema-1 manifests contain `tag_name`, `prerelease`, `published_at` and an allowlist of
+  asset names/sizes. Download paths are derived locally as `<root>/<tag>/<asset>`;
+  metadata cannot redirect downloads to another host. HTTPS and same-origin redirects
+  are required, with no cookies or authorization. Incomplete manifests show publishing;
+  malformed/unreachable sources show errors, with no silent GitHub fallback.
+  Existing signature, checksum, explicit unsigned consent, rollback and agent rollout
+  behavior remains in force. Agents receive the verified binaries from the panel over
+  the existing `/downloads/` flow, not separate R2 credentials.
+- **Publishing**: GitHub Release assets are mirrored by an explicit allowlist only
+  (both architectures' archives, panel/agent binaries, installer, SHA256SUMS and optional
+  minisign signature). Source, logs, credentials and arbitrary build files are excluded.
+  The publisher validates checksums, uploads immutable version paths, verifies public
+  downloads, then publishes `<tag>/release.json` and finally the no-store channel manifest.
+  It refuses changed bytes at existing version paths and never moves a channel backward.
+  Release and backfill workflows share one publication concurrency group. See
+  `docs/R2-RELEASES.md` for configuration and recovery.
+- **Credential retirement**: all online checks and downloads use the public release root.
+  Empty configuration also selects R2. The npm/GitHub provider, upgrade token/App API,
+  UI controls and CLI commands have been removed. Migration 0050 clears stored update
+  credentials; project deployment GitHub connections are unrelated and remain available.
+  Errors back off 15 min, 30 min, ... up to the check interval; development builds never
+  offer an update.
 - **Download reliability**: asset transfers use a two-hour budget per asset instead of the
   metadata client's total timeout. A 90-second no-data deadline detects stalled connections.
-  Up to four attempts reacquire the GitHub redirect and resume with `Range`; an ignored range
+  Up to four attempts reconnect to R2 and resume with `Range`; an ignored range
   safely truncates/restarts the destination, and an invalid range is refused. Resume is scoped
   to one running upgrade, not persisted across restarts. The update status exposes asset name,
   bytes/total, average bytes/s and connection attempt, without credentials or signed URLs.
@@ -2157,14 +2166,14 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   warns) is installed only when the admin confirms "unsigned" (`allow_unsigned`), never
   automatically. Rotating the key needs a release signed with the old key that ships the new
   public key.
-- **Release checks**: main and manual runs validate without publishing, and warm compilation
-  caches that later tags can read (GitHub isolates caches belonging to different tags).
-  Go race/vet checks partition all root-module packages into API, store and remaining-package
-  jobs; new packages enter the remaining group. Go SDK checks run once. Compilation caches
-  are separated by shard/build mode and saved even after test failures; test results are
-  always rerun with `-count=1`. API/store fixtures clone immutable bytes from a real, fully
-  migrated empty database, then open independent files with the production WAL/FULL settings.
-  Migration-specific tests still start from their own empty or old-version databases.
+- **Release checks**: main and manual runs validate without publishing. A single Blacksmith
+  runner installs/tests/builds web and SDKs, runs root/CLI/Go SDK race and vet checks with
+  Valkey/Bun integration, then builds the binaries. All intermediates remain local to the
+  runner; no Actions artifact storage or build caches are required. Tag runs sign and
+  publish only after validation, mirror the GitHub Release bytes to R2, and publish the
+  same tested SDK tarballs to npm and GitHub Packages. Release/backfill jobs serialize
+  R2 publication; private intermediates are never uploaded to the public bucket.
+
 - **Panel upgrade** (`POST /updates/upgrade`, or automatically in the window): refused up front
   when the binary's directory is not writable by the panel's user. Steps:
   `downloading` (SHA256SUMS, the signature, the archive for the panel's GOARCH into
@@ -2217,15 +2226,14 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   page. The guard uses session storage; if it is unavailable, recovery stays manual. HTML
   remains uncached while hashed assets are immutable.
 - **Proven by**: `internal/selfupdate` (semver incl. prereleases, swap/restore, checksum, size
-  cap), `internal/panel/updates` (npm/GitHub fakes: publishing, 401/403/rate limit, 404 repo,
-  token not sent to the storage host; signature good/bad/missing/swapped sums; tampered archive;
+  cap), `internal/panel/updates` (HTTPS R2 fakes: channel selection, publishing, network backoff,
+  credential isolation and off-origin redirect rejection; signature good/bad/missing/swapped sums; tampered archive;
   wrong `--version`; guard: healthy, rollback, too many starts, interrupted swap; full upgrade
   with backups pruned and rollback restoring binary, DB and agents; unwritable binary; auto
   window and unsigned refusal; rollout batches, one ingress at a time, stop on failure, routes
   must confirm, old agents), `internal/agent/selfupdate_test.go` (UpdateAgent end to end over
   the stream: bad digest, wrong version, bad URL, same version, swap and restart),
-  `internal/panel/api/updates_test.go` (platform admin only, token never returned or stored in
-  clear, validation, audit).
+  `internal/panel/api/updates_test.go` (platform admin only, retired credential APIs return 404, validation, audit).
 
 ## 20. Project capabilities and Valkey
 

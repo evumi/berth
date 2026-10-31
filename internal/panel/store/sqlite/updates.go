@@ -15,8 +15,8 @@ import (
 func (d *DB) UpdateSettings(ctx context.Context) (updates.Settings, error) {
 	s := updates.Settings{WindowStart: updates.DefaultWindowStart, WindowEnd: updates.DefaultWindowEnd}
 	var auto, pre int
-	err := d.q.QueryRowContext(ctx, `SELECT auto_upgrade, window_start, window_end, prerelease, token_cipher, token_nonce, token_last4, app_installation_id, app_repo_id
-		FROM update_settings WHERE id = 1`).Scan(&auto, &s.WindowStart, &s.WindowEnd, &pre, &s.TokenCipher, &s.TokenNonce, &s.TokenLast4, &s.AppInstallationID, &s.AppRepoID)
+	err := d.q.QueryRowContext(ctx, `SELECT auto_upgrade, window_start, window_end, prerelease
+		FROM update_settings WHERE id = 1`).Scan(&auto, &s.WindowStart, &s.WindowEnd, &pre)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, nil
 	}
@@ -35,7 +35,7 @@ func (d *DB) SaveUpdateSettings(ctx context.Context, s updates.Settings) error {
 		ON CONFLICT(id) DO UPDATE SET auto_upgrade = excluded.auto_upgrade, window_start = excluded.window_start,
 			window_end = excluded.window_end, prerelease = excluded.prerelease, token_cipher = excluded.token_cipher,
 			token_nonce = excluded.token_nonce, token_last4 = excluded.token_last4, app_installation_id = excluded.app_installation_id, app_repo_id = excluded.app_repo_id, updated_at = excluded.updated_at`,
-		b2i(s.AutoUpgrade), s.WindowStart, s.WindowEnd, b2i(s.Prerelease), s.TokenCipher, s.TokenNonce, s.TokenLast4, s.AppInstallationID, s.AppRepoID,
+		b2i(s.AutoUpgrade), s.WindowStart, s.WindowEnd, b2i(s.Prerelease), nil, nil, "", 0, 0,
 		time.Now().UnixNano())
 	if err != nil {
 		return fmt.Errorf("save update settings: %w", err)

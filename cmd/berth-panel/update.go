@@ -6,37 +6,26 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/panel/audit"
-	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 	"github.com/evumi/berth/internal/panel/updates"
 	"github.com/evumi/berth/internal/selfupdate"
 )
 
 type updateFlags struct {
-	repo          string
-	tokenFile     string
-	npmURL        string
-	githubAPI     string
+	releaseURL    string
 	checkInterval time.Duration
 }
 
 func (u *updateFlags) register() {
-	flag.StringVar(&u.repo, "update-repo", envOr("BERTH_UPDATE_REPO", updates.DefaultRepo),
-		"GitHub repository (owner/name) whose releases the panel upgrades from (env BERTH_UPDATE_REPO)")
-	flag.StringVar(&u.tokenFile, "update-github-token-file", os.Getenv("BERTH_UPDATE_GITHUB_TOKEN_FILE"),
-		"file holding a GitHub token with read access to the release repository (or env BERTH_UPDATE_GITHUB_TOKEN); a token saved in the UI takes precedence")
-	flag.StringVar(&u.npmURL, "update-npm-url", updates.DefaultNPMURL, "npm registry the panel asks for the newest version")
-	flag.StringVar(&u.githubAPI, "update-github-api", updates.DefaultGitHubAPI, "GitHub API base URL for releases (GitHub Enterprise: https://<host>/api/v3)")
+	flag.StringVar(&u.releaseURL, "update-release-url", envOr("BERTH_UPDATE_RELEASE_URL", updates.DefaultReleaseURL), "public HTTPS release root (default: R2)")
 	flag.DurationVar(&u.checkInterval, "update-check-interval", 6*time.Hour, "how often the panel checks for a new version")
 }
 
@@ -47,18 +36,6 @@ func envOr(name, def string) string {
 	return def
 }
 
-func (u *updateFlags) token() (string, error) {
-	tok := os.Getenv("BERTH_UPDATE_GITHUB_TOKEN")
-	if u.tokenFile != "" {
-		b, err := os.ReadFile(u.tokenFile)
-		if err != nil {
-			return "", fmt.Errorf("update token: %w", err)
-		}
-		tok = string(b)
-	}
-	return strings.TrimSpace(tok), nil
-}
-
 // agentBinDir is where /downloads/ serves agents from and where upgrades install new ones:
 // --agent-binaries, else <data dir>/agent-binaries.
 func agentBinDir(c config) string {
@@ -66,16 +43,6 @@ func agentBinDir(c config) string {
 		return c.multi.agentBinaries
 	}
 	return filepath.Join(c.dataDir, "agent-binaries")
-}
-
-// tokenSealer stores the update token with the master key (AAD names the purpose).
-type tokenSealer struct{ box *secrets.Box }
-
-func (s tokenSealer) Seal(p []byte) ([]byte, []byte, error) {
-	return s.box.SealCertKey(updates.TokenSealingID, p)
-}
-func (s tokenSealer) Open(c, n []byte) ([]byte, error) {
-	return s.box.OpenCertKey(updates.TokenSealingID, c, n)
 }
 
 // platformAudit records platform actions in the first org's audit log (its owners are the

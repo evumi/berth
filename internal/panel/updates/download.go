@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"time"
+
+	"github.com/evumi/berth/internal/selfupdate"
 )
 
 const downloadAttempts = 4
@@ -29,7 +30,7 @@ type downloadProgressKey struct{}
 // Download streams an asset with a two-hour budget and an idle-data deadline.
 // Interrupted transfers resume with Range and a fresh signed URL. Staging still
 // verifies the signature and checksum before installing any downloaded bytes.
-func (c *Client) Download(ctx context.Context, token string, a Asset, w io.Writer, maxBytes int64) error {
+func (c *Client) Download(ctx context.Context, a Asset, w io.Writer, maxBytes int64) error {
 	if a.Size > maxBytes || maxBytes < 0 {
 		return fmt.Errorf("download %s: larger than %d bytes", a.Name, maxBytes)
 	}
@@ -70,7 +71,12 @@ func (c *Client) Download(ctx context.Context, token string, a Asset, w io.Write
 		if received > 0 {
 			headers.Set("Range", fmt.Sprintf("bytes=%d-", received))
 		}
-		resp, err := client.apiRequest(attemptCtx, token, "/repos/"+c.Repo+"/releases/assets/"+strconv.FormatInt(a.ID, 10), "application/octet-stream", false, headers)
+		if !selfupdate.IsRelease(a.PublicTag) || !publicAssetName(a.PublicTag, a.Name) {
+			timer.Stop()
+			stop(nil)
+			return errors.New("invalid public release asset")
+		}
+		resp, err := client.publicRequest(attemptCtx, a.PublicTag+"/"+a.Name, headers)
 		retry := false
 		if err == nil {
 			if resp.StatusCode == http.StatusPartialContent {

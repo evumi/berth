@@ -16,7 +16,7 @@ Or from the repository root:
 make build-cli
 ```
 
-Tagged releases include `berth-{linux,darwin,windows}-{amd64,arm64}` (Windows binaries end in `.exe`) and their checksums in `SHA256SUMS`. Download the matching binary, verify its checksum, rename it to `berth` (or `berth.exe`) and place it on PATH. Private repository release downloads still require GitHub access.
+Tagged releases include `berth-{linux,darwin,windows}-{amd64,arm64}` (Windows binaries end in `.exe`) and their checksums in `SHA256SUMS`. Download the matching binary, verify its checksum, rename it to `berth` (or `berth.exe`) and place it on PATH. Public binaries and signed checksums are available from `https://releases.evumi.dev/berth/<tag>/`.
 
 ## Sign in
 
@@ -99,7 +99,6 @@ All data commands print JSON; add `--table` for a table (one row per item, `id` 
 
 `sql --org ID --service ID [--env ID]` runs SQL on a database service through the workbench route (scope `databases:query`, a step-up scope): one statement with `--query`, one from `--file` (`-` for stdin), piped stdin as one statement, or on a terminal a `berth>` prompt where statements end with `;` and `\q` quits. Statements are read-only unless `--write` is given; every write is confirmed by typing `yes`, or with `--yes` in scripts. Results print as an aligned table (`NULL` for nulls, long cells cut), or as the panel's JSON with `--json`. `database query` remains the one-shot spec command.
 
-`self-update` downloads the latest release of this CLI from GitHub (or `--version vX.Y.Z`), verifies `SHA256SUMS` against the release signing key with minisign, checks the binary's checksum and swaps it in place atomically; `--check` only reports. A private repository needs `GITHUB_TOKEN`. It talks to GitHub only and needs no panel sign-in. (`berth update ...` is the panel and agent updater.)
 
 `login` requests the read/write scopes of everyday work, including `org:admin`, `projects:delete`, `capabilities:write` and `api_tokens:write`; the consent page is where you narrow them. High-risk permissions (`secrets:reveal`, `databases:read`, `databases:query`, `terminal`, `platform:admin`) are never requested by default: pass them with `--scopes` when you need `variable reveal`, `database reveal`, the workbench, `kv`, queue messages, storage objects or the `node`, `platform` and `update` groups. `variable reveal` and `database reveal` print the secret once to stdout and are audited by the panel.
 
@@ -122,3 +121,18 @@ Only HTTPS panel origins are accepted, except HTTP on loopback addresses for loc
 ```bash
 go test -race -vet=all ./...
 ```
+
+## Homebrew and public downloads
+
+```sh
+brew install evumi/berth/cli
+berth version
+brew upgrade evumi/berth/cli
+```
+
+The public `evumi/homebrew-berth` tap installs the signed release's CLI binary from R2
+for macOS and Linux (arm64 and amd64). Homebrew verifies its pinned SHA-256 checksum.
+Standalone installations use `berth self-update` (or `--check` / `--version vX.Y.Z`),
+which verifies minisign and SHA-256. All online update requests use
+`https://releases.evumi.dev/berth`; `BERTH_UPDATE_RELEASE_URL` can select a trusted
+HTTPS mirror. No GitHub release token is read. `berth update` manages the panel and agents.

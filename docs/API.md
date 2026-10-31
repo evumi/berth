@@ -551,11 +551,8 @@ Platform admins only (403 for everyone else). Every write is audited in the plat
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/updates` | the update status (below) |
-| GET | `/updates/github-installations` | admin: `{configured, org_id, items: [{installation_id, repo_id, account}], connections: [{installation_id, account, status}]}`; `items` contains eligible platform-org installations covering the release repository; `connections` diagnoses only that org’s bindings (`ready`, `repository_missing`, `contents_missing`, `suspended`, `missing`), never tokens |
-| POST | `/updates/check` | checks now (npm, then the GitHub release when npm has a newer version) and returns the status. At most one check per 30 s: an earlier call answers the cached status |
-| PATCH | `/updates/settings` | `{auto_upgrade?, window_start?, window_end?, prerelease?, app_installation_id?}` (`window_*` are `HH:MM` in UTC; the window may wrap past midnight; equal start and end = all day) → status. 422 with `field` for a bad time. Audited `update.settings` |
-| PUT | `/updates/token` | `{token}`: the GitHub token used to read the release repository (fine-grained, read-only Contents on that repository). Sealed with the master key; never returned (the status shows `token_last4`). 422 `field: token` when empty or not a plausible token. Audited `update.token_set` (no value) |
-| DELETE | `/updates/token` | forgets the stored token (an env/file token still applies) → status. Audited `update.token_cleared` |
+| POST | `/updates/check` | checks the public R2 channel now and returns the status. At most one check per 30 s: an earlier call answers the cached status |
+| PATCH | `/updates/settings` | `{auto_upgrade?, window_start?, window_end?, prerelease?}` (`window_*` are `HH:MM` in UTC; the window may wrap past midnight; equal start and end = all day) → status. 422 with `field` for a bad time. Audited `update.settings` |
 | POST | `/updates/upgrade` | `{version, allow_unsigned?}` → 202 status. `version` must equal the status' `latest` while `available`; else 409 `conflict`. A release without `SHA256SUMS.minisig` needs `allow_unsigned: true` (else 422 `field: allow_unsigned`). 409 while an upgrade or agent rollout runs. Audited `update.started` |
 | POST | `/updates/agents` | `{node_ids?}`: rolls the agents to the panel's version (all lagging online nodes when omitted) → 202 status. 409 while one runs, 422 `field: node_ids` for an unknown or offline node or one that cannot update itself. Audited `update.agents_started` |
 
@@ -565,18 +562,16 @@ Status:
 {
   current: "v0.0.2",            // the running panel
   dev: false,                   // a development build: never offered an update
-  latest: "v0.0.3",             // newest release on npm for the channel ("" = unknown)
-  available: true,              // latest > current and its GitHub release has every asset
-  publishing: false,            // npm has latest but the release or an asset is missing yet ("发布中")
+  latest: "v0.0.3",             // newest published release for the channel ("" = unknown)
+  available: true,              // latest > current and its manifest has every required asset
+  publishing: false,            // the release manifest is incomplete ("发布中")
   signed: true,                 // the release has SHA256SUMS.minisig
   notes: "markdown text",       // release body (untrusted text; render as plain text)
   release_url: "https://github.com/<repo>/releases/tag/v0.0.3",
   published_at: "...",
   checked_at: "...", next_check_at: "...",
-  error: "", error_code: "",    // last check: token_missing | token_invalid | app_unavailable | app_ambiguous | repo_unavailable | not_found | rate_limited | network | ""
-  settings: {repo, auto_upgrade, window_start: "03:00", window_end: "05:00", prerelease,
-             token_set, token_last4, token_source: "settings" | "env" | "app" | "",
-             app_installation_id, app_repo_id, app_selected_installation_id, app_account},
+  error: "", error_code: "",    // last check: not_found | rate_limited | network | ""
+  settings: {release_base_url: "https://releases.evumi.dev/berth", auto_upgrade, window_start: "03:00", window_end: "05:00", prerelease},
   restart: "systemd" | "exec",  // how the panel restarts itself after the binary swap
   upgrade: {                    // the current or last upgrade of this process (state "idle" when none)
     state: "idle" | "downloading" | "verifying" | "backing_up" | "installing" | "restarting" | "agents" | "done" | "failed",
@@ -601,18 +596,10 @@ it resets for each asset and may decrease if the server ignores Range and the tr
 Transfers have a two-hour budget per asset, reconnect after 90 seconds without data, and make
 at most four attempts. Resume applies within the current upgrade attempt, not across panel
 restarts or a manually restarted upgrade. Signature and checksum verification still follow.
-`app_installation_id: 0` selects automatic discovery. A positive ID must belong to the
-platform org and grant Contents read access to the configured release repository; the server
-pins its repository ID. Only one eligible installation can be selected automatically; multiple
-matches require an explicit choice. Explicit saved or environment/file credentials take
-precedence, including their errors: an invalid explicit token never silently falls back to an
-App. Installation tokens are ephemeral and never returned in status or `token_last4`.
-Failed checks keep an actionable error in the UI instead of showing a success notification.
-`repo_unavailable` means GitHub returned 404 for both the requested release and its repository:
-the configured credential cannot see the repository, or its name is wrong. It does not mean
-the version is missing. A missing release in a visible repository instead sets `publishing`.
-`not_found` covers an absent npm package or unusable version metadata, and remains recognized
-by the client for statuses saved by older panels.
+`settings.release_base_url` identifies the public HTTPS release source. Checks and downloads
+never consult GitHub credentials. `/updates/token` and `/updates/github-installations` are
+removed (404), and `app_installation_id` is no longer accepted in settings. Migration 0050
+clears old stored upgrade credentials. Agents fetch verified binaries from `/downloads/`.
 
 ## Panel domain (platform admins)
 

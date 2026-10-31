@@ -603,18 +603,13 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cronMgr.Agents, cronMgr.Orch = orch.Agents(), orch
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
 	// ---- self-update (update.go) ----
-	updTok, err := c.update.token()
-	if err != nil {
-		return err
-	}
 	updMgr := updates.New(updates.Config{
 		Version: version, DataDir: c.dataDir, DBPath: filepath.Join(c.dataDir, "berth.db"),
-		Repo: c.update.repo, NPMURL: c.update.npmURL, GitHubAPI: c.update.githubAPI, EnvToken: updTok,
+		ReleaseURL:  c.update.releaseURL,
 		AgentBinDir: c.multi.agentBinaries, PanelURL: pu.URL, CheckInterval: c.update.checkInterval,
 		Log: log.With("component", "updates"),
 	}, updates.Deps{
-		Store: db, Sealer: tokenSealer{box}, DB: db, Nodes: db.System(), Agents: reg, Routes: router,
-		App:   github.NewUpdateCredentials(ghApp, db, c.update.githubAPI),
+		Store: db, DB: db, Nodes: db.System(), Agents: reg, Routes: router,
 		Guard: guard, Audit: platformAudit(db, log), Restart: func() { cancelRun(errRestart) },
 	})
 	// ---- end self-update ----

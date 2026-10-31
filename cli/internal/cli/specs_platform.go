@@ -104,11 +104,8 @@ var platformSpecs = []*spec{
 	// ---- updates (admin) ----
 	{name: "update status", use: "Update status", method: "GET", path: "/updates/", scope: "platform:admin", aliases: []string{"updates"}},
 	{name: "update check", use: "Check for a new release now", method: "POST", path: "/updates/check", scope: "platform:admin"},
-	{name: "update installations", use: "GitHub installations usable for releases", method: "GET", path: "/updates/github-installations", scope: "platform:admin"},
 	{name: "update settings", use: "Auto-upgrade settings", method: "PATCH", path: "/updates/settings", scope: "platform:admin", dataFile: true,
-		body: []field{boolean("auto-upgrade", "auto_upgrade", "Upgrade automatically"), str("window-start", "window_start", "HH:MM UTC"), str("window-end", "window_end", "HH:MM UTC"), boolean("prerelease", "prerelease", "Take prereleases"), num("app-installation-id", "app_installation_id", "GitHub installation ID")}},
-	{name: "update token", use: "Store the GitHub token that reads releases", method: "PUT", path: "/updates/token", scope: "platform:admin", body: []field{req("token", "token", "Fine-grained read-only token (prefer --data-file)")}},
-	{name: "update token-delete", use: "Forget the stored token", method: "DELETE", path: "/updates/token", scope: "platform:admin"},
+		body: []field{boolean("auto-upgrade", "auto_upgrade", "Upgrade automatically"), str("window-start", "window_start", "HH:MM UTC"), str("window-end", "window_end", "HH:MM UTC"), boolean("prerelease", "prerelease", "Take prereleases")}},
 	{name: "update upgrade", use: "Upgrade the panel to the available version", method: "POST", path: "/updates/upgrade", scope: "platform:admin", body: []field{req("version", "version", "Must equal the status' latest"), boolean("allow-unsigned", "allow_unsigned", "Accept a release without a signature")}},
 	{name: "update agents", use: "Roll the agents to the panel's version", method: "POST", path: "/updates/agents", scope: "platform:admin", emptyObject: true, body: []field{list("nodes", "node_ids", "Node IDs (default: every lagging node)")}},
 }

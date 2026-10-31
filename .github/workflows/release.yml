@@ -1,343 +1,259 @@
-# Validate main and release tags on Blacksmith runners. Publish only on v* tags.
-# No dependency or build caches: on Blacksmith they are billed storage.
-# Web and SDK validation start together; the Go checks and
-# binary build then share the verified web artifact and run concurrently.
-# Each npm registry receives the same tested tarballs as soon as SDK checks pass.
-# GitHub Release publication waits for the Go checks, web, SDKs and binary build.
-#
-# Secrets: NPM_TOKEN, optional MINISIGN_SECRET_KEY / MINISIGN_PASSWORD.
-# Unsigned releases retain the explicit-admin-confirmation policy in the updater.
+# Keep tested intermediates on one runner: no Actions artifact storage or build caches.
+---
 name: Validate and release
-
-on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
-
 env:
   GOTOOLCHAIN: auto
-  CGO_ENABLED: "0"
-  PNPM_VERSION: "10"
-  NODE_VERSION: "24"
-  RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.0-ci' }}
-
+  CGO_ENABLED: '0'
+  PNPM_VERSION: '10'
+  NODE_VERSION: '24'
+  RELEASE_TAG: "${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.0-ci'
+    }}"
 jobs:
-  web:
+  validate-and-release:
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - name: Install, check, test and build the web UI once
-        working-directory: web
-        # Worker editor declarations are compiled from SDK sources, including optional adapters.
-        run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile && pnpm typecheck && pnpm test && pnpm build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: web-ui
-          path: web/dist/client/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 1
-
-  sdk:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.4.3"
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - name: Test and pack the versioned SDKs once
-        env:
-          TAG: ${{ env.RELEASE_TAG }}
-        run: |
-          set -eu
-          version="${TAG#v}"
-          mkdir -p "$RUNNER_TEMP/npm-packages"
-          for sdk in sdk/js sdk/js-berth; do
-            (
-              cd "$sdk"
-              pnpm install --frozen-lockfile
-              npm version "$version" --no-git-tag-version --allow-same-version
-              pnpm typecheck
-              # The test script builds dist before testing its ESM/CJS output.
-              pnpm test
-              if [ "$sdk" = "sdk/js-berth" ]; then pnpm test:bun; fi
-              npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-packages"
-            )
-          done
-          bun test internal/workerbundle/runtime/router.test.ts
-      - uses: actions/upload-artifact@v4
-        with:
-          name: npm-packages
-          path: ${{ runner.temp }}/npm-packages/*.tgz
-          if-no-files-found: error
-          retention-days: 1
-
-  go-test:
-    needs: web
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [api, store, rest]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    env:
-      CGO_ENABLED: "1" # the race detector needs cgo
+    timeout-minutes: 45
+    concurrency:
+      group: berth-r2-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
     services:
       valkey:
         image: valkey/valkey:9.0.6-alpine
         ports:
-          - 127.0.0.1:6379:6379
+        - 127.0.0.1:6379:6379
     steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.4.3"
-      - name: Enable Valkey AOF for durability tests
-        env:
-          VALKEY_CONTAINER: ${{ job.services.valkey.id }}
-        run: docker exec "$VALKEY_CONTAINER" valkey-cli -e CONFIG SET appendonly yes appendfsync always
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-ui
-          path: internal/panel/webui/dist
-      - name: Go race tests and full vet checks
-        env:
-          BERTH_TEST_VALKEY: 127.0.0.1:6379
-          BERTH_TEST_BUN: "1"
-          TEST_SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          go list ./... | python3 scripts/ci/go-packages.py "$TEST_SHARD" > packages.txt
-          mapfile -t packages < packages.txt
-          test "${#packages[@]}" -gt 0
-          go test -race -vet=all -count=1 "${packages[@]}" | tee go-tests.log
-      - name: Go SDK tests
-        if: matrix.shard == 'rest'
-        run: |
-          set -eu
-          for sdk in sdk/go sdk/go/berth; do
-            (cd "$sdk" && go test -race -vet=all -count=1 ./...)
+    - uses: actions/checkout@v5
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: 1.4.3
+    - uses: pnpm/action-setup@v4
+      with:
+        version: "${{ env.PNPM_VERSION }}"
+    - uses: actions/setup-node@v5
+      with:
+        node-version: "${{ env.NODE_VERSION }}"
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache: false
+    - name: Enable Valkey AOF for durability tests
+      env:
+        VALKEY_CONTAINER: "${{ job.services.valkey.id }}"
+      run: docker exec "$VALKEY_CONTAINER" valkey-cli -e CONFIG SET appendonly yes
+        appendfsync always
+    - name: Test and pack the versioned SDKs once
+      env:
+        TAG: "${{ env.RELEASE_TAG }}"
+      run: |
+        set -eu
+        version="${TAG#v}"
+        mkdir -p "$RUNNER_TEMP/npm-packages"
+        for sdk in sdk/js sdk/js-berth; do
+          (
+            cd "$sdk"
+            pnpm install --frozen-lockfile
+            npm version "$version" --no-git-tag-version --allow-same-version
+            pnpm typecheck
+            # The test script builds dist before testing its ESM/CJS output.
+            pnpm test
+            if [ "$sdk" = "sdk/js-berth" ]; then pnpm test:bun; fi
+            npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-packages"
+          )
+        done
+        bun test internal/workerbundle/runtime/router.test.ts
+    - name: Install, check, test and build the web UI once
+      working-directory: web
+      run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile
+        && pnpm typecheck && pnpm test && pnpm build
+    - name: Embed the validated web UI
+      run: |-
+        mkdir -p internal/panel/webui/dist
+        cp -a web/dist/client/. internal/panel/webui/dist/
+    - name: Go race tests and full vet checks
+      env:
+        CGO_ENABLED: '1'
+        BERTH_TEST_VALKEY: 127.0.0.1:6379
+        BERTH_TEST_BUN: '1'
+      run: go test -race -vet=all -count=1 ./...
+    - name: Go SDK tests
+      run: |
+        set -eu
+        for sdk in sdk/go sdk/go/berth; do
+          (cd "$sdk" && go test -race -vet=all -count=1 ./...)
+        done
+      env:
+        CGO_ENABLED: '1'
+    - name: CLI race tests and full vet checks
+      working-directory: cli
+      run: go test -race -vet=all -count=1 ./...
+      env:
+        CGO_ENABLED: '1'
+    - name: Test public release publication
+      run: python3 -B -m unittest discover -s scripts/ci -p 'test_*.py'
+    - name: Build binaries
+      env:
+        VERSION: "${{ env.RELEASE_TAG }}"
+      run: |
+        set -eu
+        mkdir -p out
+        for arch in amd64 arm64; do
+          for cmd in berth-panel berth-agent; do
+            GOOS=linux GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION}" \
+              -o "out/${cmd}-linux-${arch}" "./cmd/${cmd}"
           done
-      - name: Keep package results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: go-tests-${{ matrix.shard }}
-          path: |
-            packages.txt
-            go-tests.log
-          retention-days: 1
-
-  cli-test:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    env:
-      CGO_ENABLED: "1" # the race detector needs cgo
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: cli/go.mod
-          cache: false
-      - name: CLI race tests and full vet checks
-        working-directory: cli
-        run: go test -race -vet=all -count=1 ./...
-
-  build:
-    needs: web
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-ui
-          path: internal/panel/webui/dist
-      - name: Build binaries
-        env:
-          VERSION: ${{ env.RELEASE_TAG }}
-        run: |
-          set -eu
-          mkdir -p out
+        done
+    - name: Build standalone CLI binaries
+      working-directory: cli
+      env:
+        VERSION: "${{ env.RELEASE_TAG }}"
+      run: |
+        set -eu
+        for os in linux darwin windows; do
+          ext=""
+          if [ "$os" = windows ]; then ext=".exe"; fi
           for arch in amd64 arm64; do
-            for cmd in berth-panel berth-agent; do
-              GOOS=linux GOARCH=$arch go build -trimpath \
-                -ldflags "-s -w -X main.version=${VERSION}" \
-                -o "out/${cmd}-linux-${arch}" "./cmd/${cmd}"
-            done
+            GOOS="$os" GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION}" \
+              -o "../out/berth-${os}-${arch}${ext}" ./cmd/berth
           done
-      - name: Build standalone CLI binaries
-        working-directory: cli
-        env:
-          VERSION: ${{ env.RELEASE_TAG }}
-        run: |
-          set -eu
-          for os in linux darwin windows; do
-            ext=""
-            if [ "$os" = windows ]; then ext=".exe"; fi
-            for arch in amd64 arm64; do
-              GOOS="$os" GOARCH="$arch" go build -trimpath \
-                -ldflags "-s -w -X main.version=${VERSION}" \
-                -o "../out/berth-${os}-${arch}${ext}" ./cmd/berth
-            done
-          done
-      - name: Package
-        env:
-          VERSION: ${{ env.RELEASE_TAG }}
-        run: |
-          set -eu
-          mkdir -p dist
-          # One archive per control-node architecture. agent-binaries/ holds the agents for every
-          # architecture, served to new nodes by install.sh (panel flag --agent-binaries).
-          for arch in amd64 arm64; do
-            d="berth_${VERSION}_linux_${arch}"
-            mkdir -p "$d/agent-binaries"
-            cp "out/berth-panel-linux-${arch}" "$d/berth-panel"
-            cp "out/berth-agent-linux-${arch}" "$d/berth-agent"
-            cp out/berth-agent-linux-amd64 out/berth-agent-linux-arm64 "$d/agent-binaries/"
-            cp README.md "$d/"
-            tar -czf "dist/${d}.tar.gz" "$d"
-          done
-          # Single binaries for scripted installs.
-          cp out/berth-panel-linux-* out/berth-agent-linux-* dist/
-          cp out/berth-linux-* out/berth-darwin-* out/berth-windows-* dist/
-          # The control-node installer, listed in (and signed with) SHA256SUMS like the binaries.
-          cp scripts/install.sh dist/install.sh
-          (cd dist && sha256sum * > SHA256SUMS)
-          cat dist/SHA256SUMS
-      - name: Sign SHA256SUMS
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-          TAG: ${{ env.RELEASE_TAG }}
-        run: |
-          set -eu
-          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
-            echo "::warning title=Unsigned release::MINISIGN_SECRET_KEY is not set, so SHA256SUMS is not signed. Panels install this release only after an admin confirms an unsigned version, and never automatically."
-            exit 0
-          fi
-          # Refuses a key whose public half is not the one built into the panel.
-          go run ./tools/release-sign -trusted-comment "berth ${TAG} SHA256SUMS" dist/SHA256SUMS
-          cat dist/SHA256SUMS.minisig
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-files
-          path: dist/
-          if-no-files-found: error
-          retention-days: 1
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [web, sdk, go-test, cli-test, build]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-files
-          path: dist
-      - name: Verify downloaded release files
-        working-directory: dist
-        run: sha256sum -c SHA256SUMS
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ env.RELEASE_TAG }}
-        run: |
-          set -eu
-          flags=""
-          case "$TAG" in *-*) flags="--prerelease" ;; esac
+        done
+    - name: Package
+      env:
+        VERSION: "${{ env.RELEASE_TAG }}"
+      run: |
+        set -eu
+        mkdir -p dist
+        # One archive per control-node architecture. agent-binaries/ holds the agents for every
+        # architecture, served to new nodes by install.sh (panel flag --agent-binaries).
+        for arch in amd64 arm64; do
+          d="berth_${VERSION}_linux_${arch}"
+          mkdir -p "$d/agent-binaries"
+          cp "out/berth-panel-linux-${arch}" "$d/berth-panel"
+          cp "out/berth-agent-linux-${arch}" "$d/berth-agent"
+          cp out/berth-agent-linux-amd64 out/berth-agent-linux-arm64 "$d/agent-binaries/"
+          cp README.md "$d/"
+          tar -czf "dist/${d}.tar.gz" "$d"
+        done
+        # Single binaries for scripted installs.
+        cp out/berth-panel-linux-* out/berth-agent-linux-* dist/
+        cp out/berth-linux-* out/berth-darwin-* out/berth-windows-* dist/
+        # The control-node installer, listed in (and signed with) SHA256SUMS like the binaries.
+        cp scripts/install.sh dist/install.sh
+        (cd dist && sha256sum * > SHA256SUMS)
+        cat dist/SHA256SUMS
+    - name: Sign SHA256SUMS
+      if: startsWith(github.ref, 'refs/tags/v')
+      env:
+        MINISIGN_SECRET_KEY: "${{ secrets.MINISIGN_SECRET_KEY }}"
+        MINISIGN_PASSWORD: "${{ secrets.MINISIGN_PASSWORD }}"
+        TAG: "${{ env.RELEASE_TAG }}"
+      run: |
+        set -eu
+        if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+          echo "::warning title=Unsigned release::MINISIGN_SECRET_KEY is not set, so SHA256SUMS is not signed. Panels install this release only after an admin confirms an unsigned version, and never automatically."
+          exit 0
+        fi
+        # Refuses a key whose public half is not the one built into the panel.
+        go run ./tools/release-sign -trusted-comment "berth ${TAG} SHA256SUMS" dist/SHA256SUMS
+        cat dist/SHA256SUMS.minisig
+    - name: Verify downloaded release files
+      working-directory: dist
+      run: sha256sum -c SHA256SUMS
+      if: startsWith(github.ref, 'refs/tags/v')
+    - name: Create GitHub Release
+      env:
+        GH_TOKEN: "${{ github.token }}"
+        TAG: "${{ env.RELEASE_TAG }}"
+      run: |
+        set -eu
+        flags=""
+        case "$TAG" in *-*) flags="--prerelease" ;; esac
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          test "$(gh release view "$TAG" --json isDraft -q .isDraft)" = false
+          gh release download "$TAG" --dir dist --clobber
+        else
           gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes $flags
-
-  npm:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: sdk
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    steps:
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          registry-url: https://registry.npmjs.org
-      - uses: actions/download-artifact@v4
-        with:
-          name: npm-packages
-          path: packages
-      - name: Publish tested SDK tarballs to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          TAG: ${{ env.RELEASE_TAG }}
-        run: |
-          set -eu
-          version="${TAG#v}"
-          dist_tag=latest
-          case "$version" in *-*) dist_tag=next ;; esac
-          for name in berth-config berth; do
-            if npm view "@evumi/${name}@${version}" version >/dev/null 2>&1; then
-              echo "@evumi/${name}@${version} is already published"
-              continue
-            fi
-            npm publish "./packages/evumi-${name}-${version}.tgz" --ignore-scripts --access public --tag "$dist_tag"
-          done
-
-  # These packages follow repository visibility, unlike the public npm registry.
-  github-packages:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: sdk
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          registry-url: https://npm.pkg.github.com
-          scope: "@evumi"
-      - uses: actions/download-artifact@v4
-        with:
-          name: npm-packages
-          path: packages
-      - name: Publish tested SDK tarballs to GitHub Packages
-        env:
-          NODE_AUTH_TOKEN: ${{ github.token }}
-          TAG: ${{ env.RELEASE_TAG }}
-        run: |
-          set -eu
-          version="${TAG#v}"
-          dist_tag=latest
-          case "$version" in *-*) dist_tag=next ;; esac
-          for name in berth-config berth; do
-            if npm view "@evumi/${name}@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
-              echo "@evumi/${name}@${version} is already on GitHub Packages"
-              continue
-            fi
-            npm publish "./packages/evumi-${name}-${version}.tgz" --ignore-scripts --registry https://npm.pkg.github.com --tag "$dist_tag"
-          done
+        fi
+      if: startsWith(github.ref, 'refs/tags/v')
+    - name: Install R2 publishing dependency
+      run: |
+        python3 -m venv "$RUNNER_TEMP/r2-aws"
+        "$RUNNER_TEMP/r2-aws/bin/pip" install awscli==1.46.2
+        echo "$RUNNER_TEMP/r2-aws/bin" >> "$GITHUB_PATH"
+      if: startsWith(github.ref, 'refs/tags/v')
+    - name: Mirror public artifacts to R2, then publish the update channel
+      env:
+        GH_TOKEN: "${{ github.token }}"
+        TAG: "${{ env.RELEASE_TAG }}"
+        R2_ACCOUNT_ID: "${{ vars.R2_ACCOUNT_ID }}"
+        R2_BUCKET: "${{ vars.R2_BUCKET }}"
+        R2_PUBLIC_URL: "${{ vars.R2_PUBLIC_URL }}"
+        R2_PREFIX: berth
+        R2_ACCESS_KEY_ID: "${{ secrets.R2_ACCESS_KEY_ID }}"
+        R2_SECRET_ACCESS_KEY: "${{ secrets.R2_SECRET_ACCESS_KEY }}"
+      run: |
+        set -eu
+        python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+        published_at=$(gh release view "$TAG" --json publishedAt -q .publishedAt)
+        python3 scripts/ci/publish-r2.py dist "$TAG" --published-at "$published_at"
+      if: startsWith(github.ref, 'refs/tags/v')
+    - uses: actions/setup-node@v5
+      with:
+        node-version: "${{ env.NODE_VERSION }}"
+        registry-url: https://registry.npmjs.org
+      if: startsWith(github.ref, 'refs/tags/v')
+    - name: Publish tested SDK tarballs to npm
+      env:
+        NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}"
+        TAG: "${{ env.RELEASE_TAG }}"
+      run: |
+        set -eu
+        version="${TAG#v}"
+        dist_tag=latest
+        case "$version" in *-*) dist_tag=next ;; esac
+        for name in berth-config berth; do
+          if npm view "@evumi/${name}@${version}" version >/dev/null 2>&1; then
+            echo "@evumi/${name}@${version} is already published"
+            continue
+          fi
+          npm publish "${RUNNER_TEMP}/npm-packages/evumi-${name}-${version}.tgz" --ignore-scripts --access public --tag "$dist_tag"
+        done
+      if: startsWith(github.ref, 'refs/tags/v')
+    - uses: actions/setup-node@v5
+      with:
+        node-version: "${{ env.NODE_VERSION }}"
+        registry-url: https://npm.pkg.github.com
+        scope: "@evumi"
+      if: startsWith(github.ref, 'refs/tags/v')
+    - name: Publish tested SDK tarballs to GitHub Packages
+      env:
+        NODE_AUTH_TOKEN: "${{ github.token }}"
+        TAG: "${{ env.RELEASE_TAG }}"
+      run: |
+        set -eu
+        version="${TAG#v}"
+        dist_tag=latest
+        case "$version" in *-*) dist_tag=next ;; esac
+        for name in berth-config berth; do
+          if npm view "@evumi/${name}@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "@evumi/${name}@${version} is already on GitHub Packages"
+            continue
+          fi
+          npm publish "${RUNNER_TEMP}/npm-packages/evumi-${name}-${version}.tgz" --ignore-scripts --registry https://npm.pkg.github.com --tag "$dist_tag"
+        done
+      if: startsWith(github.ref, 'refs/tags/v')
+'on':
+  push:
+    branches:
+    - main
+    tags:
+    - v*
+  workflow_dispatch:

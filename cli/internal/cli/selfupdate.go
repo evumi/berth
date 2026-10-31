@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -31,18 +32,18 @@ var releasePublicKey = "RWSOvdkU1aPNoMMiHBmB3ukc7m7vwfpU3V0iROFdY+jbfq7Gzku/kbkK
 
 // Test seams.
 var (
-	githubAPI      = "https://api.github.com"
-	releaseRepo    = "evumi/berth"
-	executablePath = os.Executable
+	updateTransport http.RoundTripper
+	executablePath  = os.Executable
 )
 
 var releaseTag = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$`)
 
-type ghRelease struct {
-	TagName string `json:"tag_name"`
-	Draft   bool   `json:"draft"`
-	Assets  []struct {
-		ID   int64  `json:"id"`
+type releaseManifest struct {
+	Schema     int    `json:"schema"`
+	Prerelease bool   `json:"prerelease"`
+	TagName    string `json:"tag_name"`
+	Draft      bool   `json:"draft"`
+	Assets     []struct {
 		Name string `json:"name"`
 		Size int64  `json:"size"`
 	} `json:"assets"`
@@ -56,29 +57,36 @@ func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.
 	if version != "" && !releaseTag.MatchString(version) {
 		return errors.New("--version must be a release tag such as v0.0.40")
 	}
-	// GitHub tokens come only from the environment (private repositories need one).
-	token := os.Getenv("GITHUB_TOKEN")
-	if token == "" {
-		token = os.Getenv("GH_TOKEN")
+	source := os.Getenv("BERTH_UPDATE_RELEASE_URL")
+	if source == "" {
+		source = "https://releases.evumi.dev/berth"
 	}
-	gh := &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		// Asset downloads redirect to GitHub's storage; Go drops Authorization on the way.
-		if len(via) >= 5 || req.URL.Scheme != "https" {
+	u, urlErr := url.Parse(source)
+	if urlErr != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("public release source must be an HTTPS URL without credentials, query or fragment")
+	}
+	h := &http.Client{Transport: updateTransport, Timeout: 10 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 || req.URL.Scheme != "https" || (req.URL.Host != u.Host || req.URL.User != nil) {
 			return errors.New("refusing redirect")
 		}
+		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
 		return nil
 	}}
-	path := "/repos/" + releaseRepo + "/releases/latest"
+	path := "latest.json"
 	if version != "" {
-		path = "/repos/" + releaseRepo + "/releases/tags/" + version
+		path = version + "/release.json"
 	}
-	var rel ghRelease
-	b, err := ghGet(ctx, gh, token, path, "application/vnd.github+json", 1<<20)
+	var rel releaseManifest
+	b, err := publicGet(ctx, h, source, path, 1<<20)
 	if err != nil {
 		return err
 	}
 	if json.Unmarshal(b, &rel) != nil || !releaseTag.MatchString(rel.TagName) || rel.Draft {
-		return errors.New("GitHub returned an unexpected release")
+		return errors.New("release source returned an unexpected release")
+	}
+	if version != "" && rel.TagName != version || (rel.Schema != 1 || version == "" && (rel.Prerelease || strings.Contains(rel.TagName, "-"))) {
+		return errors.New("release manifest version or channel mismatch")
 	}
 	newer := newerVersion(rel.TagName, currentVersion)
 	if check {
@@ -95,6 +103,14 @@ func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.
 		return nil
 	}
 
+	if exe, err := executablePath(); err == nil {
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			if _, err := os.Stat(filepath.Join(filepath.Dir(filepath.Dir(real)), "INSTALL_RECEIPT.json")); err == nil {
+				return errors.New("this CLI is managed by Homebrew; run brew upgrade evumi/berth/cli")
+			}
+		}
+	}
+
 	name := "berth-" + runtime.GOOS + "-" + runtime.GOARCH
 	if runtime.GOOS == "windows" {
 		name += ".exe"
@@ -107,7 +123,10 @@ func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.
 			if a.Size > limit {
 				return nil, fmt.Errorf("release file %s is larger than expected", n)
 			}
-			return ghGet(ctx, gh, token, "/repos/"+releaseRepo+"/releases/assets/"+strconv.FormatInt(a.ID, 10), "application/octet-stream", limit)
+			if a.Size <= 0 {
+				return nil, errors.New("release asset has invalid size")
+			}
+			return publicGet(ctx, h, source, rel.TagName+"/"+n, limit)
 		}
 		return nil, fmt.Errorf("release %s has no %s", rel.TagName, n)
 	}
@@ -142,36 +161,23 @@ func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.
 	return nil
 }
 
-func ghGet(ctx context.Context, h *http.Client, token, path, accept string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", githubAPI+path, nil)
+func publicGet(ctx context.Context, h *http.Client, source, path string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(source, "/")+"/"+path, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid public release URL")
 	}
-	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "berth-cli")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
 	res, err := h.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, errors.New("could not reach GitHub")
+		return nil, errors.New("could not reach public release source")
 	}
 	defer res.Body.Close()
-	switch {
-	case res.StatusCode == 404 && token == "":
-		return nil, errors.New("GitHub returned 404; for a private repository set GITHUB_TOKEN to a token that can read its releases")
-	case res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 404:
-		return nil, fmt.Errorf("GitHub returned HTTP %d; check GITHUB_TOKEN and the release", res.StatusCode)
-	case res.StatusCode != 200:
-		return nil, fmt.Errorf("GitHub returned HTTP %d", res.StatusCode)
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("public release source returned HTTP %d", res.StatusCode)
 	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil {
-		return nil, errors.New("download interrupted")
+		return nil, errors.New("public release download interrupted")
 	}
 	if int64(len(b)) > limit {
 		return nil, errors.New("release file is larger than expected")

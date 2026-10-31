@@ -1,0 +1,70 @@
+# Public Berth releases
+
+The dedicated `berth-releases` bucket in your Cloudflare account holds only
+public installation artifacts. Its custom domain is `releases.evumi.dev` and the
+Berth prefix is `berth`. Do not upload backups, source archives, logs or credentials.
+
+```
+berth/latest.json                    stable manifest, Cache-Control: no-store
+berth/next.json                      prerelease manifest, Cache-Control: no-store
+berth/vX.Y.Z/release.json            immutable schema-1 manifest
+berth/vX.Y.Z/SHA256SUMS
+berth/vX.Y.Z/SHA256SUMS.minisig       when signed
+berth/vX.Y.Z/install.sh
+berth/vX.Y.Z/berth_vX.Y.Z_linux_{amd64,arm64}.tar.gz
+berth/vX.Y.Z/berth-{panel,agent}-linux-{amd64,arm64}
+berth/vX.Y.Z/berth-{linux,darwin}-{amd64,arm64}
+berth/vX.Y.Z/berth-windows-{amd64,arm64}.exe
+```
+
+The versioned files use `public, max-age=31536000, immutable`. Do not configure a
+Cloudflare cache rule that overrides `no-store` on the channel manifests. No `r2.dev`
+endpoint, Worker, public bucket listing, or client-side R2 key is required.
+
+GitHub Actions variables:
+
+- `R2_ACCOUNT_ID`: `<your-cloudflare-account-id>`
+- `R2_BUCKET`: `berth-releases`
+- `R2_PUBLIC_URL`: `https://releases.evumi.dev`
+
+Secrets `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` must belong to an R2 Object Read
+& Write token scoped only to this bucket. The existing `MINISIGN_SECRET_KEY` remains
+in GitHub Actions; only its signature is public. R2 never receives the signing key.
+The runner requires Python 3 and AWS CLI. The publisher passes credentials via
+environment variables, never argv or logs.
+
+The release workflow continues to publish GitHub Release assets and additionally
+runs `scripts/ci/publish-r2.py`. It hashes the exact public files, uploads them,
+checks every public download, and only then promotes the channel. Re-running uses
+the already published GitHub bytes. If R2 fails, GitHub remains available and the
+previous R2 channel stays active unless promotion itself succeeded before verification
+failed. Inspect the live channel before retrying; versioned bytes cannot be changed.
+
+Use **Mirror existing release to R2** (`mirror-releases.yml`) with an existing tag to
+backfill or recover without building, tagging or deploying. Empty input selects the
+latest stable GitHub Release. Backfills never downgrade latest/next. Run publication
+through these workflows so the shared concurrency group serializes promotion.
+Older releases may omit the entire six-platform CLI set; a partial CLI set or missing panel/agent/installer files is rejected.
+
+Before releasing the first R2-enabled panel, mirror at least the current stable release
+and verify anonymous manifest and binary access. Existing installed panels continue to
+use their old GitHub updater until upgraded once to the new code. New panels use only R2, including when the configured source is empty. Changing
+`BERTH_UPDATE_RELEASE_URL` selects another trusted HTTPS release root. No automatic
+fallback occurs, and invalid signatures remain fatal.
+
+The control-node installer defaults to R2. Download the versioned `install.sh` for a
+published tag and run it with `--version vX.Y.Z`. `--from-dir` remains available for offline installation.
+The old GitHub/token flags and credential APIs have been removed. Migration 0050 clears
+stored upgrade credentials. Historical release files retain their original bytes and behavior.
+
+## Homebrew
+
+`brew install evumi/berth/cli` uses the public `evumi/homebrew-berth` tap. The formula
+supports macOS/Linux amd64 and arm64 and downloads from the same immutable R2 paths.
+`scripts/ci/update-homebrew.py` is the canonical formula generator; the tap carries a
+copy as `scripts/update.py`. Keep them in sync when changing release format or trust keys.
+The tap's scheduled workflow checks every 15 minutes (GitHub scheduling may delay runs),
+verifies minisign and all four binaries, then commits new stable versions with its own
+repository-scoped Actions token. No cross-repository PAT or R2 write key is needed.
+After a release, run `gh workflow run update.yml --repo evumi/homebrew-berth` to refresh immediately.
+Homebrew-owned binaries use `brew upgrade evumi/berth/cli`, not in-place self-update.

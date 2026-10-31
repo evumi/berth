@@ -2,36 +2,17 @@ package updates
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net"
 	"net/http"
-	"net/url"
-	"strconv"
-	"strings"
 	"time"
-)
-
-// Defaults for Config.
-const (
-	DefaultRepo      = "evumi/berth"
-	DefaultNPMURL    = "https://registry.npmjs.org"
-	DefaultGitHubAPI = "https://api.github.com"
-	DefaultPackage   = "@evumi/berth-config"
 )
 
 // Check errors, as error_code in the status.
 const (
-	CodeTokenMissing    = "token_missing"
-	CodeTokenInvalid    = "token_invalid"
-	CodeRepoUnavailable = "repo_unavailable"
-	CodeNotFound        = "not_found"
-	CodeRateLimited     = "rate_limited"
-	CodeNetwork         = "network"
-	CodeAppUnavailable  = "app_unavailable"
-	CodeAppAmbiguous    = "app_ambiguous"
+	CodeNotFound    = "not_found"
+	CodeRateLimited = "rate_limited"
+	CodeNetwork     = "network"
 )
 
 // CheckError is a failed check with a code the UI translates. Messages never contain the token.
@@ -42,11 +23,10 @@ type CheckError struct {
 
 func (e *CheckError) Error() string { return e.Msg }
 
-// ErrPublishing means npm has the version but its GitHub release or a needed asset is not
-// there yet (npm publishes before the binaries finish building).
+// ErrPublishing means a required published asset is not available yet.
 var ErrPublishing = errors.New("the release is still being published")
 
-// Release is the part of a GitHub release the updater uses.
+// Release is the public release metadata the updater uses.
 type Release struct {
 	Tag         string
 	Body        string
@@ -57,122 +37,22 @@ type Release struct {
 	Assets      map[string]Asset
 }
 
-// Asset is a release asset, downloaded through the API by id.
+// Asset is a release asset, downloaded from its versioned public path.
 type Asset struct {
-	ID   int64
-	Name string
-	Size int64
+	PublicTag string
+	Name      string
+	Size      int64
 }
 
-// Client talks to the npm registry (version discovery, public, no auth) and the GitHub API
-// (release metadata and assets, with the admin's token).
 type Client struct {
-	HTTP      *http.Client
-	NPMURL    string
-	GitHubAPI string
-	Repo      string
-	Package   string
-	UserAgent string
-	// Credential is called for every API request, so short-lived App tokens are
-	// refreshed between assets. Explicit tokens are never retried as App tokens.
-	Credential          func(context.Context, bool) (Credential, error)
+	ReleaseURL          string
+	HTTP                *http.Client
+	UserAgent           string
 	downloadIdleTimeout time.Duration // zero uses the production default; overridden by tests
 }
 
 // maxMeta caps JSON metadata responses.
 const maxMeta = 8 << 20
-
-// NPMVersions returns the dist-tags latest and next of the package ("" when absent).
-func (c *Client) NPMVersions(ctx context.Context) (latest, next string, err error) {
-	u := strings.TrimRight(c.NPMURL, "/") + "/" + strings.Replace(url.PathEscape(c.Package), "%40", "@", 1)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return "", "", err
-	}
-	// The abbreviated document is enough for dist-tags and much smaller.
-	req.Header.Set("Accept", "application/vnd.npm.install-v1+json")
-	resp, err := c.do(req)
-	if err != nil {
-		return "", "", safeRequestError("npm registry", err)
-	}
-	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode == http.StatusNotFound:
-		return "", "", &CheckError{Code: CodeNotFound, Msg: "npm registry: package " + c.Package + " not found"}
-	case resp.StatusCode == http.StatusTooManyRequests:
-		return "", "", &CheckError{Code: CodeRateLimited, Msg: "npm registry: rate limited"}
-	case resp.StatusCode != http.StatusOK:
-		return "", "", &CheckError{Code: CodeNetwork, Msg: fmt.Sprintf("npm registry: HTTP %d", resp.StatusCode)}
-	}
-	var doc struct {
-		DistTags map[string]string `json:"dist-tags"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMeta)).Decode(&doc); err != nil {
-		return "", "", &CheckError{Code: CodeNetwork, Msg: "npm registry: malformed response"}
-	}
-	return doc.DistTags["latest"], doc.DistTags["next"], nil
-}
-
-func (c *Client) api(ctx context.Context, token, path, accept string) (*http.Response, error) {
-	return c.apiAttempt(ctx, token, path, accept, false)
-}
-
-func (c *Client) apiAttempt(ctx context.Context, token, path, accept string, refresh bool) (*http.Response, error) {
-	return c.apiRequest(ctx, token, path, accept, refresh, nil)
-}
-
-func (c *Client) apiRequest(ctx context.Context, token, path, accept string, refresh bool, headers http.Header) (*http.Response, error) {
-	refreshable := false
-	if c.Credential != nil {
-		credential, err := c.Credential(ctx, refresh)
-		if err != nil {
-			return nil, err
-		}
-		token, refreshable = credential.Token, credential.Refreshable
-	}
-	if token == "" {
-		return nil, &CheckError{Code: CodeTokenMissing, Msg: "a GitHub token is needed to read the releases of " + c.Repo}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.GitHubAPI, "/")+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", accept)
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	for key, values := range headers {
-		req.Header[key] = append([]string(nil), values...)
-	}
-	resp, err := c.do(req)
-	if err != nil {
-		return nil, safeRequestError("GitHub", err)
-	}
-	switch resp.StatusCode {
-	case http.StatusOK:
-		return resp, nil
-	case http.StatusPartialContent:
-		if headers.Get("Range") != "" {
-			return resp, nil
-		}
-	case http.StatusUnauthorized:
-		resp.Body.Close()
-		if refreshable && !refresh {
-			return c.apiRequest(ctx, "", path, accept, true, headers)
-		}
-		return nil, &CheckError{Code: CodeTokenInvalid, Msg: "GitHub rejected the token (401): it is wrong, expired or revoked"}
-	case http.StatusForbidden, http.StatusTooManyRequests:
-		resp.Body.Close()
-		if resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.StatusCode == http.StatusTooManyRequests {
-			return nil, &CheckError{Code: CodeRateLimited, Msg: "GitHub API rate limit reached" + resetHint(resp)}
-		}
-		return nil, &CheckError{Code: CodeTokenInvalid, Msg: "GitHub refused the token (403): it needs read access to Contents of " + c.Repo}
-	case http.StatusNotFound:
-		resp.Body.Close()
-		return nil, errNotFound
-	}
-	resp.Body.Close()
-	return nil, &CheckError{Code: CodeNetwork, Msg: fmt.Sprintf("GitHub: HTTP %d", resp.StatusCode)}
-}
 
 // url.Error includes the final redirect URL, which can contain a private asset's
 // signed query. Classify failures without returning transport-controlled strings.
@@ -193,78 +73,7 @@ func safeRequestError(service string, err error) *CheckError {
 
 var errNotFound = errors.New("not found")
 
-func resetHint(resp *http.Response) string {
-	n, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64)
-	if err != nil {
-		return ""
-	}
-	return " until " + time.Unix(n, 0).UTC().Format(time.RFC3339)
-}
-
-// Release fetches the release of tag. A missing release is ErrPublishing when the repository
-// is visible to the token, and a repo_unavailable CheckError when it is not (GitHub answers 404 for
-// private repositories the token cannot read).
-func (c *Client) Release(ctx context.Context, token, tag string) (*Release, error) {
-	resp, err := c.api(ctx, token, "/repos/"+c.Repo+"/releases/tags/"+url.PathEscape(tag), "application/vnd.github+json")
-	if errors.Is(err, errNotFound) {
-		r2, err2 := c.api(ctx, token, "/repos/"+c.Repo, "application/vnd.github+json")
-		if errors.Is(err2, errNotFound) {
-			return nil, &CheckError{Code: CodeRepoUnavailable, Msg: "GitHub: repository " + c.Repo + " is not accessible to the configured credential (404); verify the repository name and grant Contents read access"}
-		}
-		if err2 != nil {
-			return nil, err2
-		}
-		r2.Body.Close()
-		return nil, ErrPublishing
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	var doc struct {
-		TagName     string    `json:"tag_name"`
-		Body        string    `json:"body"`
-		HTMLURL     string    `json:"html_url"`
-		Draft       bool      `json:"draft"`
-		Prerelease  bool      `json:"prerelease"`
-		PublishedAt time.Time `json:"published_at"`
-		Assets      []struct {
-			ID    int64  `json:"id"`
-			Name  string `json:"name"`
-			Size  int64  `json:"size"`
-			State string `json:"state"`
-		} `json:"assets"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMeta)).Decode(&doc); err != nil {
-		return nil, &CheckError{Code: CodeNetwork, Msg: "GitHub: malformed release"}
-	}
-	if doc.TagName != tag {
-		return nil, &CheckError{Code: CodeNetwork, Msg: "GitHub: the release answered for another tag"}
-	}
-	if doc.Draft {
-		return nil, ErrPublishing
-	}
-	r := &Release{Tag: tag, Body: doc.Body, HTMLURL: doc.HTMLURL, PublishedAt: doc.PublishedAt,
-		Prerelease: doc.Prerelease, Assets: map[string]Asset{}}
-	for _, a := range doc.Assets {
-		if a.State != "" && a.State != "uploaded" {
-			continue // still uploading
-		}
-		r.Assets[a.Name] = Asset{ID: a.ID, Name: a.Name, Size: a.Size}
-	}
-	return r, nil
-}
-
-func (c *Client) do(req *http.Request) (*http.Response, error) {
-	if c.UserAgent != "" {
-		req.Header.Set("User-Agent", c.UserAgent)
-	}
-	return c.HTTP.Do(req)
-}
-
-// NewHTTPClient is the updater's HTTP client: never sends the Authorization header to another
-// host than the one it was set for (GitHub redirects asset downloads to a storage host with
-// its own signed URL), and follows at most 5 redirects.
+// NewHTTPClient bounds requests; publicRequest enforces HTTPS and same-origin redirects.
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
@@ -279,4 +88,9 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 			return nil
 		},
 	}
+}
+
+// Release fetches immutable version metadata from the public source.
+func (c *Client) Release(ctx context.Context, tag string) (*Release, error) {
+	return c.publicManifest(ctx, tag+"/release.json", tag)
 }

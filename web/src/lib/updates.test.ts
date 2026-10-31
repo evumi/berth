@@ -10,7 +10,7 @@ const base = (over: Partial<UpdateStatus> = {}): UpdateStatus => ({
   publishing: false,
   signed: true,
   notes: '',
-  settings: { repo: 'evumi/berth', auto_upgrade: false, window_start: '03:00', window_end: '05:00', prerelease: false, token_set: false, token_source: '' },
+  settings: { release_base_url: 'https://releases.evumi.dev/berth', auto_upgrade: false, window_start: '03:00', window_end: '05:00', prerelease: false, },
   restart: 'systemd',
   upgrade: { state: 'idle' },
   last_result: null,

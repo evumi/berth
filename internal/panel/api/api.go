@@ -309,11 +309,8 @@ func (s *server) routes() http.Handler {
 			r.Route("/updates", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getUpdates)
-				r.Get("/github-installations", s.getUpdateInstallations)
 				r.Post("/check", s.checkUpdates)
 				r.Patch("/settings", s.patchUpdateSettings)
-				r.Put("/token", s.putUpdateToken)
-				r.Delete("/token", s.deleteUpdateToken)
 				r.Post("/upgrade", s.postUpgrade)
 				r.Post("/agents", s.postUpdateAgents)
 			})

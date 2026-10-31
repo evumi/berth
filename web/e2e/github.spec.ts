@@ -111,17 +111,12 @@ test.describe('github flows', () => {
     await p2.getByRole('dialog').getByRole('button', { name: '断开 GitHub App' }).click()
     await expect(card.getByTestId('github-create-app')).toBeVisible()
   })
-  test('connected installations show repository-specific update access and a single Git entry', async ({ page }) => {
+  test('deployment Git connections no longer show release credentials', async ({ page }) => {
     await prep(page)
     await page.goto(`${ORG}/settings/git?mock=in&gh=connected&upd=app_unavailable`)
     await expect(page.getByTestId('github-installation')).toHaveCount(2)
-    await expect(page.getByTestId('git-update-access')).toContainText('账号已连接，但此安装未包含发布仓库')
-    await expect(page.getByTestId('git-update-access')).toContainText('个人账号的「全部仓库」不包含其加入的组织仓库')
+    await expect(page.getByTestId('git-update-access')).toHaveCount(0)
     await expect(page.getByTestId('git-setup-steps')).toContainText('身份验证不会扩大仓库权限')
-    await page.getByRole('link', { name: '前往检查更新' }).click()
-    await expect(page).toHaveURL(/\/updates$/)
-    await page.getByRole('link', { name: /Git 配置/, exact: false }).last().click()
-    await expect(page).toHaveURL(/\/settings\/git$/)
   })
 
   test('viewer can see installation instructions but cannot start a connection', async ({ page }) => {

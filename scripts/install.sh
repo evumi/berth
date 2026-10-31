@@ -2,7 +2,8 @@
 # Berth control-node installer: turns a fresh Linux server into a Berth control node (panel,
 # a local agent as the first ingress + worker node, and Traefik for HTTPS).
 #
-#   gh release download --repo evumi/berth --pattern install.sh --output - | sudo sh
+#   curl -fSLo install.sh https://releases.evumi.dev/berth/vX.Y.Z/install.sh
+#   sudo sh install.sh --version vX.Y.Z
 #   sudo sh install.sh --from-dir ./release            (a downloaded release, no network)
 #   sudo sh install.sh --uninstall [--purge --yes]
 #
@@ -10,16 +11,15 @@
 # remembered (/etc/berth/install.env), and only what changed is restarted.
 #
 # Strict POSIX sh. Every value from flags, files or the network is validated against a strict
-# character set and always used quoted; nothing is ever eval'ed. The GitHub token never
-# appears in argv (curl reads it from a 0600 header file) or in the output. A downloaded binary
-# runs only after its SHA-256 matched SHA256SUMS.
+# character set and always used quoted; nothing is ever eval'ed.
+# A downloaded binary runs only after its SHA-256 matched SHA256SUMS.
 #
 # Everything that acts lives in main, called on the last line, so a truncated download does
 # nothing.
 set -eu
 
 REPO='evumi/berth'
-GITHUB_API='https://api.github.com'
+RELEASE_URL='https://releases.evumi.dev/berth'
 # minisign public key that signs SHA256SUMS (internal/panel/updates.ReleasePublicKey).
 RELEASE_PUBKEY='RWSOvdkU1aPNoMMiHBmB3ukc7m7vwfpU3V0iROFdY+jbfq7Gzku/kbkK'
 # Pinned Traefik for ingress nodes (internal/panel/install.DefaultTraefikImage).
@@ -64,8 +64,6 @@ usage: install.sh [options]          install, upgrade or repair a Berth control 
 
 Release:
   --version vX.Y.Z         release to install (default: the latest release)
-  --github-token-file F    file with a GitHub token that can read evumi/berth releases
-                           (else $GITHUB_TOKEN, else `gh auth token`, also as the sudo user)
   --from-dir DIR           install from DIR holding berth_<ver>_linux_<arch>.tar.gz and
                            SHA256SUMS (and SHA256SUMS.minisig), without network access
   --require-signature      fail unless SHA256SUMS.minisig verifies (needs minisign)
@@ -214,7 +212,6 @@ semver_cmp() {
 # ---------- settings ----------
 
 OPT_VERSION=''
-TOKEN_FILE=''
 FROM_DIR=''
 REQUIRE_SIG=0
 ALLOW_DOWNGRADE=0
@@ -250,8 +247,6 @@ parse_args() {
 		case "$1" in
 		--version) need_value "$1" $#; OPT_VERSION=$2; shift 2 ;;
 		--version=*) OPT_VERSION=${1#*=}; shift ;;
-		--github-token-file) need_value "$1" $#; TOKEN_FILE=$2; shift 2 ;;
-		--github-token-file=*) TOKEN_FILE=${1#*=}; shift ;;
 		--from-dir) need_value "$1" $#; FROM_DIR=$2; shift 2 ;;
 		--from-dir=*) FROM_DIR=${1#*=}; shift ;;
 		--require-signature) REQUIRE_SIG=1; shift ;;
@@ -784,46 +779,8 @@ detect_public_ip() {
 
 # ---------- release download ----------
 
-HDR=''
-setup_token() {
-	tok=''
-	if [ -n "$TOKEN_FILE" ]; then
-		[ -r "$TOKEN_FILE" ] || die "cannot read --github-token-file $TOKEN_FILE"
-		tok=$(head -n 1 "$TOKEN_FILE" | tr -d ' \r\n\t')
-	elif [ -n "${GITHUB_TOKEN:-}" ]; then
-		tok=$(printf '%s' "$GITHUB_TOKEN" | tr -d ' \r\n\t')
-	elif command -v gh >/dev/null 2>&1; then
-		tok=$(gh auth token 2>/dev/null || true)
-		if [ -z "$tok" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
-			case "$SUDO_USER" in
-			*[!A-Za-z0-9._-]*) ;;
-			*)
-				if command -v runuser >/dev/null 2>&1; then
-					tok=$(runuser -u "$SUDO_USER" -- gh auth token 2>/dev/null || true)
-				fi
-				;;
-			esac
-		fi
-		tok=$(printf '%s' "$tok" | tr -d ' \r\n\t')
-	fi
-	[ -n "$tok" ] || die "a GitHub token is needed to download releases of the private repository $REPO: pass --github-token-file FILE, set GITHUB_TOKEN (sudo -E), log in with gh, or use --from-dir. A fine-grained token with read-only Contents on $REPO is enough."
-	case "$tok" in
-	*[!A-Za-z0-9_.-]*) die "the GitHub token has unexpected characters" ;;
-	esac
-	# The token reaches curl through a 0600 file (-H @file), never through argv.
-	HDR="$TMP/auth-header"
-	(umask 077 && printf 'Authorization: Bearer %s\n' "$tok" >"$HDR")
-	tok=''
-}
-
-# gh_api PATH OUT: GET the GitHub API; prints the HTTP status.
-gh_api() {
-	curl -sS --proto '=https' --tlsv1.2 -H @"$HDR" -H 'Accept: application/vnd.github+json' \
-		-H 'X-GitHub-Api-Version: 2022-11-28' -o "$2" -w '%{http_code}' "$GITHUB_API$1" || echo 000
-}
-
 # release_assets JSON prints "tag <tag_name>" and one "asset <id> <name>" per release asset. A
-# minimal JSON scanner: GitHub's object key order is not relied on, only nesting.
+# minimal JSON scanner: object key order is not relied on, only nesting.
 release_assets() {
 	awk 'BEGIN { RS = "\001" } {
 		s = $0; n = length(s); d = 0; instr = 0; buf = ""; prim = ""
@@ -864,43 +821,33 @@ release_assets() {
 	}' "$1"
 }
 
-asset_id() {
-	awk -v n="$2" '$1 == "asset" && $3 == n { print $2; exit }' "$1"
-}
-
 download_release() {
-	step "Downloading the release from github.com/$REPO"
-	setup_token
+	step "Downloading the public Berth release"
 	if [ -n "$OPT_VERSION" ]; then
-		path="/repos/$REPO/releases/tags/$OPT_VERSION"
+		manifest="$RELEASE_URL/$OPT_VERSION/release.json"
 	else
-		path="/repos/$REPO/releases/latest"
+		manifest="$RELEASE_URL/latest.json"
 	fi
-	code=$(gh_api "$path" "$TMP/release.json")
-	case "$code" in
-	200) ;;
-	401) die "GitHub rejected the token (401): it is wrong or expired" ;;
-	403) die "GitHub refused the request (403): the token lacks access to $REPO or hit a rate limit" ;;
-	404) die "GitHub answered 404 for ${OPT_VERSION:-the latest release}: no such release, or the token cannot see the private repository $REPO" ;;
-	*) die "GitHub API request failed (HTTP $code)" ;;
-	esac
+	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 \
+		-o "$TMP/release.json" "$manifest" || die "public release manifest is unavailable"
+	# Reuse the bounded-purpose scanner: public assets have no IDs, and this path
+	# only consumes its top-level tag. All asset paths below are derived locally.
 	release_assets "$TMP/release.json" >"$TMP/assets"
 	VERSION=$(awk '$1 == "tag" { print $2; exit }' "$TMP/assets")
-	valid_version "$VERSION" || die "unexpected release tag from GitHub: $VERSION"
+	valid_version "$VERSION" || die "unexpected public release tag"
+	[ -z "$OPT_VERSION" ] || [ "$VERSION" = "$OPT_VERSION" ] || die "public manifest version mismatch"
 	TARBALL="berth_${VERSION}_linux_$ARCH.tar.gz"
 	mkdir -p "$TMP/dl"
 	for name in SHA256SUMS "$TARBALL" SHA256SUMS.minisig; do
-		id=$(asset_id "$TMP/assets" "$name")
-		if [ -z "$id" ]; then
-			[ "$name" = SHA256SUMS.minisig ] && continue
-			die "release $VERSION has no $name (still being published? try again in a few minutes)"
-		fi
-		case "$id" in *[!0-9]*) die "unexpected asset id for $name" ;; esac
 		info "$name"
-		curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H @"$HDR" -H 'Accept: application/octet-stream' \
-			-o "$TMP/dl/$name" "$GITHUB_API/repos/$REPO/releases/assets/$id" || die "download of $name failed"
+		code=$(curl -sSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 \
+			-o "$TMP/dl/$name" -w '%{http_code}' "$RELEASE_URL/$VERSION/$name") || die "download of $name failed"
+		if [ "$name" = SHA256SUMS.minisig ] && [ "$code" = 404 ]; then
+			rm -f "$TMP/dl/$name"
+			continue
+		fi
+		[ "$code" = 200 ] || die "download of $name failed (HTTP $code)"
 	done
-	rm -f "$HDR"
 	SRC_DIR="$TMP/dl"
 }
 

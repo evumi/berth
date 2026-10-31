@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"github.com/evumi/berth/internal/core"
@@ -14,10 +16,7 @@ import (
 type Updates interface {
 	Status(ctx context.Context) updates.Status
 	Check(ctx context.Context) updates.Status
-	AppInstallations(ctx context.Context) (updates.AppInstallations, error)
 	UpdateSettings(ctx context.Context, p updates.SettingsPatch, actor string) (updates.Status, error)
-	SetToken(ctx context.Context, token, actor string) (updates.Status, error)
-	ClearToken(ctx context.Context, actor string) (updates.Status, error)
 	StartUpgrade(ctx context.Context, version string, allowUnsigned bool, actor string) error
 	StartAgents(ctx context.Context, nodeIDs []string, actor string) error
 }
@@ -56,18 +55,6 @@ func (s *server) getUpdates(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.d.Updates.Status(r.Context()))
 }
 
-func (s *server) getUpdateInstallations(w http.ResponseWriter, r *http.Request) {
-	if !s.updatesOr503(w, r) {
-		return
-	}
-	choices, err := s.d.Updates.AppInstallations(r.Context())
-	if err != nil {
-		s.writeError(w, r, updateError(err))
-		return
-	}
-	writeJSON(w, http.StatusOK, choices)
-}
-
 func (s *server) checkUpdates(w http.ResponseWriter, r *http.Request) {
 	if !s.updatesOr503(w, r) {
 		return
@@ -77,45 +64,26 @@ func (s *server) checkUpdates(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) patchUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var req updates.SettingsPatch
-	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+	if err := requireJSON(r); err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, defaultBodyLimit)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		s.writeError(w, r, invalid("", "invalid update settings body"))
+		return
+	}
+	var extra any
+	if decoder.Decode(&extra) != io.EOF {
+		s.writeError(w, r, invalid("", "unexpected data after JSON body"))
 		return
 	}
 	if !s.updatesOr503(w, r) {
 		return
 	}
 	st, err := s.d.Updates.UpdateSettings(r.Context(), req, s.user(r).ID)
-	if err != nil {
-		s.writeError(w, r, updateError(err))
-		return
-	}
-	writeJSON(w, http.StatusOK, st)
-}
-
-func (s *server) putUpdateToken(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Token string `json:"token"`
-	}
-	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	if !s.updatesOr503(w, r) {
-		return
-	}
-	st, err := s.d.Updates.SetToken(r.Context(), req.Token, s.user(r).ID)
-	if err != nil {
-		s.writeError(w, r, updateError(err))
-		return
-	}
-	writeJSON(w, http.StatusOK, st)
-}
-
-func (s *server) deleteUpdateToken(w http.ResponseWriter, r *http.Request) {
-	if !s.updatesOr503(w, r) {
-		return
-	}
-	st, err := s.d.Updates.ClearToken(r.Context(), s.user(r).ID)
 	if err != nil {
 		s.writeError(w, r, updateError(err))
 		return
