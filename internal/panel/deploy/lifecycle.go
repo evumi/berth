@@ -260,13 +260,8 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 					continue
 				}
 				if inst, ok := byID[id]; ok {
-					if addr := c.GetBackendAddr(); inst.NodeID == node.ID && addr != "" && addr != inst.BackendAddr {
-						// Only the address: a whole row from this copy would undo routing
-						// changes a deployment made since it was read.
-						if err := o.store.Org(inst.OrgID).UpdateInstanceAddr(ctx, inst.ID, "", addr); err == nil {
-							changed = true
-							o.noteAddr(inst.ID, addr)
-						}
+					if o.adoptAddr(ctx, node.ID, inst, c.GetContainerId(), c.GetBackendAddr()) {
+						changed = true
 					}
 					continue
 				}
@@ -342,10 +337,36 @@ func (o *Orchestrator) sweepLeftovers(ctx context.Context, nodeID string) {
 	}
 }
 
-// OnEvent records container crashes on the deployment timeline. Wire it as agentsrv.Hooks.OnEvent.
+// adoptAddr records the address a node reports for one of its instances' containers, when it
+// differs from the stored one. Only a container of the instance on that node may move it: a
+// node never redirects another node's (or another org's) instance. Only the address is
+// written: a whole row from this copy would undo routing changes a deployment made since it
+// was read. It reports whether the address changed (the caller pushes routes).
+func (o *Orchestrator) adoptAddr(ctx context.Context, nodeID string, inst core.Instance, containerID, addr string) bool {
+	if inst.NodeID != nodeID || addr == "" || addr == inst.BackendAddr {
+		return false
+	}
+	if containerID != "" && inst.ContainerID != "" && containerID != inst.ContainerID {
+		return false
+	}
+	if err := o.store.Org(inst.OrgID).UpdateInstanceAddr(ctx, inst.ID, "", addr); err != nil {
+		return false
+	}
+	o.noteAddr(inst.ID, addr)
+	o.log.Info("instance address changed", "node", nodeID, "instance", inst.ID, "from", inst.BackendAddr, "to", addr)
+	return true
+}
+
+// OnEvent records container crashes on the deployment timeline, and follows a container that
+// Docker restarted onto another port (one created without a fixed port, by an older agent).
+// Wire it as agentsrv.Hooks.OnEvent.
 func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	switch ev.GetAction() {
 	case "die", "oom":
+	case "start":
+		if ev.GetBackendAddr() == "" {
+			return
+		}
 	default:
 		return
 	}
@@ -356,11 +377,22 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 		return
 	}
 	for _, i := range live {
-		if i.ID == ev.GetInstanceId() {
-			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", exitMessage(ev, i.Resources))
-			o.log.Warn("instance exited", "node", nodeID, "instance", i.ID, "action", ev.GetAction(), "exit_code", ev.GetExitCode())
+		if i.ID != ev.GetInstanceId() {
+			continue
+		}
+		if ev.GetAction() == "start" {
+			if o.adoptAddr(ctx, nodeID, i, ev.GetContainerId(), ev.GetBackendAddr()) {
+				rctx, rcancel := context.WithTimeout(context.Background(), o.cfg.RouteTimeout)
+				if err := o.router.RefreshRoutes(rctx); err != nil {
+					o.log.Warn("push routes after an instance moved", "instance", i.ID, "err", err)
+				}
+				rcancel()
+			}
 			return
 		}
+		o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", exitMessage(ev, i.Resources))
+		o.log.Warn("instance exited", "node", nodeID, "instance", i.ID, "action", ev.GetAction(), "exit_code", ev.GetExitCode())
+		return
 	}
 }
 

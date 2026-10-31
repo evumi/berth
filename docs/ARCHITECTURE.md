@@ -239,10 +239,17 @@ previous live deployment once the new one is live.
    network, resource limits, runtime (`runsc` if the node advertises it), labels, and the
    container port. The agent publishes the container port on the node's backend address
    (`127.0.0.1` on a single node, the mesh IP in P1) at an agent-chosen free host port and
-   returns it. A database with external access (§14) also gets `external_ports`: the same
+   returns it. The port is bound explicitly (never left for Docker to pick), so when Docker
+   restarts a crashed container (restart policy `on-failure`, 5 retries) it comes back on the
+   same address: the stored `backend_addr`, the running health check and the routes stay
+   right. Containers an older agent created with a Docker-picked port can move on such a
+   restart; the agent reports the address with every `start` event (`ContainerEvent`) and in
+   Hello, and the panel stores it and pushes routes, but only for that instance's own container
+   on its own node. A database with external access (§14) also gets `external_ports`: the same
    container port published on every host address at its reserved host port.
 4. **healthy**: the agent health-checks each instance until it passes `healthy_threshold` times
-   in a row, or fails after `start_timeout` (or at once when the container exits). Any instance
+   in a row, or fails after `start_timeout` (or at once when the container exits; one Docker is
+   restarting is still starting, and a crash loop exits after the last retry). Any instance
    failing → stop new instances, deployment `failed`, routes untouched. The whole start-up
    check runs on the agent (one `CheckHealth` command, one result), so no probe pays a panel
    round trip. A successful command acknowledgement without an explicit `HealthResult` is

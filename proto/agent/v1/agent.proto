@@ -341,6 +341,10 @@ message ContainerEvent {
   string action = 3;       // die | oom | health_status | start | stop
   int32 exit_code = 4;
   int64 at_unix = 5;
+  // start: the backend address after this start (as RunningContainer.backend_addr), so the
+  // panel follows a container Docker restarted onto another port (one an older agent created
+  // without a fixed port). Empty when there is none or it could not be read.
+  string backend_addr = 6;
 }
 
 // ExecOutput is terminal output of an exec session (stream_id = the ExecStart request_id),

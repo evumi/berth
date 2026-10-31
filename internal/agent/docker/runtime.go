@@ -47,6 +47,7 @@ type Runtime struct {
 	pulls     *PullLedger
 
 	locks keyedMutex
+	ports portPicks
 
 	runscMu   sync.Mutex
 	runscAt   time.Time
@@ -309,58 +310,32 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 	if err != nil {
 		return nil, err
 	}
-	created := false
-	if id == "" {
-		org := req.GetLabels()[LabelOrg]
-		unlockImg := r.pulls.lockImage(req.GetImage())
-		defer unlockImg() // held through create, so the tag checked is the tag created from
-		imgLabels, err := admitImage(ctx, cliImages{r}, r.pulls, req.GetImage(), ownerOf(req.GetLabels()), req.GetRegistryAuth())
+	for attempt := 1; ; attempt++ {
+		created := false
+		release := func() {}
+		if id == "" {
+			var port uint16
+			if req.GetContainerPort() > 0 {
+				if port, release, err = r.pickBackendPort(ctx); err != nil {
+					return nil, err
+				}
+			}
+			id, created, err = r.createInstance(ctx, req, runtime, port)
+			if err != nil {
+				release()
+				return nil, err
+			}
+		}
+		err = r.startStopped(ctx, id, req, created)
+		release()
+		if err != nil && created && portTaken(err) && attempt < 3 {
+			id = "" // startStopped removed it: create again on another port
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		if err := imageOrgAllowed(req.GetImage(), imgLabels, org); err != nil {
-			return nil, err
-		}
-		opts := createOptions(req, r.backendIP, runtime)
-		for k, v := range r.extra {
-			opts.Config.Labels[k] = v
-		}
-		res, err := r.cli.ContainerCreate(ctx, opts)
-		if cerrdefs.IsConflict(err) {
-			// name taken: ours (lost cache) or a foreign container
-			ins, ierr := r.cli.ContainerInspect(ctx, req.GetName(), client.ContainerInspectOptions{})
-			if ierr == nil && ins.Container.Config != nil && ins.Container.Config.Labels[LabelInstance] == req.GetInstanceId() {
-				res.ID, err = ins.Container.ID, nil
-			} else {
-				return nil, fmt.Errorf("container name %s is already in use", req.GetName())
-			}
-		} else if err == nil {
-			created = true
-		}
-		if err != nil {
-			return nil, fmt.Errorf("create container: %w", err)
-		}
-		id = res.ID
-	}
-
-	ins, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("inspect container: %w", err)
-	}
-	if ins.Container.State == nil || !ins.Container.State.Running {
-		if err := r.copyFiles(ctx, id, req.GetFiles()); err != nil {
-			if created {
-				_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
-			}
-			return nil, err
-		}
-		if _, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
-			if created {
-				// leave nothing half-made behind, so a retry starts clean
-				_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
-			}
-			return nil, fmt.Errorf("start container: %w", err)
-		}
+		break
 	}
 
 	if req.GetContainerPort() <= 0 {
@@ -369,7 +344,7 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 	// The binding appears once the container is running; it can lag start by a moment.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		ins, err = r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+		ins, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("inspect container: %w", err)
 		}
@@ -389,6 +364,64 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// createInstance creates the container of req (hostPort: its fixed backend port, 0 for
+// Docker's pick). created is false when a container of the instance already had the name.
+func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer, runtime string, hostPort uint16) (id string, created bool, err error) {
+	org := req.GetLabels()[LabelOrg]
+	unlockImg := r.pulls.lockImage(req.GetImage())
+	defer unlockImg() // held through create, so the tag checked is the tag created from
+	imgLabels, err := admitImage(ctx, cliImages{r}, r.pulls, req.GetImage(), ownerOf(req.GetLabels()), req.GetRegistryAuth())
+	if err != nil {
+		return "", false, err
+	}
+	if err := imageOrgAllowed(req.GetImage(), imgLabels, org); err != nil {
+		return "", false, err
+	}
+	opts := createOptions(req, r.backendIP, runtime)
+	pinBackendPort(&opts, req.GetContainerPort(), hostPort)
+	for k, v := range r.extra {
+		opts.Config.Labels[k] = v
+	}
+	res, err := r.cli.ContainerCreate(ctx, opts)
+	if cerrdefs.IsConflict(err) {
+		// name taken: ours (lost cache) or a foreign container
+		ins, ierr := r.cli.ContainerInspect(ctx, req.GetName(), client.ContainerInspectOptions{})
+		if ierr == nil && ins.Container.Config != nil && ins.Container.Config.Labels[LabelInstance] == req.GetInstanceId() {
+			return ins.Container.ID, false, nil
+		}
+		return "", false, fmt.Errorf("container name %s is already in use", req.GetName())
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("create container: %w", err)
+	}
+	return res.ID, true, nil
+}
+
+// startStopped starts the container unless it runs already. A container this call created is
+// removed when it cannot start, so a retry starts clean.
+func (r *Runtime) startStopped(ctx context.Context, id string, req *agentpb.RunContainer, created bool) error {
+	ins, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		return fmt.Errorf("inspect container: %w", err)
+	}
+	if ins.Container.State != nil && ins.Container.State.Running {
+		return nil
+	}
+	if err := r.copyFiles(ctx, id, req.GetFiles()); err != nil {
+		if created {
+			_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+		}
+		return err
+	}
+	if _, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
+		if created {
+			_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+		}
+		return fmt.Errorf("start container: %w", err)
+	}
+	return nil
 }
 
 // copyFiles writes the instance's files into the stopped container before it starts. It is a
@@ -606,8 +639,10 @@ func (r *Runtime) ContainerRunning(ctx context.Context, containerID string) (boo
 	if st == nil {
 		return false, "unknown state", nil
 	}
-	// a restarting container has crashed at least once: that is a failed start, not a slow one
-	if st.Running && !st.Restarting {
+	// A restarting container keeps its fixed address (hostport.go) and may still come up
+	// (an app that retries its own initialization): keep probing. A crash loop ends soon
+	// anyway, as exited, after the restart policy's last retry.
+	if st.Running || st.Restarting {
 		return true, "", nil
 	}
 	detail := fmt.Sprintf("%s (exit code %d)", st.Status, st.ExitCode)

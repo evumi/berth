@@ -36,10 +36,37 @@ func (r *Runtime) Events(ctx context.Context, emit func(*agentpb.ContainerEvent)
 				return fmt.Errorf("docker events: stream closed")
 			}
 			if ev := toEvent(m); ev != nil {
+				if ev.Action == string(events.ActionStart) {
+					ev.BackendAddr = r.currentBackend(ctx, ev.ContainerId)
+				}
 				emit(ev)
 			}
 		}
 	}
+}
+
+// currentBackend is the backend address of a container that just started, "" when it has
+// none or it cannot be read. Docker binds a port it picked anew on each start; the binding can
+// lag the start event by a moment (as in RunContainer), so a container with ports is read
+// again for up to a second.
+func (r *Runtime) currentBackend(ctx context.Context, id string) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for range 10 {
+		ins, found, err := r.inspectManaged(ctx, id)
+		if err != nil || !found || ins.Config == nil || len(ins.Config.ExposedPorts) == 0 {
+			return ""
+		}
+		if a := anyBackendAddr(ins, r.backendIP); a != "" {
+			return a
+		}
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return ""
 }
 
 func toEvent(m events.Message) *agentpb.ContainerEvent {

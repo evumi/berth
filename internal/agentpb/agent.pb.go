@@ -2758,12 +2758,16 @@ func (x *LogChunk) GetEof() bool {
 }
 
 type ContainerEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	InstanceId    string                 `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
-	ContainerId   string                 `protobuf:"bytes,2,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
-	Action        string                 `protobuf:"bytes,3,opt,name=action,proto3" json:"action,omitempty"` // die | oom | health_status | start | stop
-	ExitCode      int32                  `protobuf:"varint,4,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
-	AtUnix        int64                  `protobuf:"varint,5,opt,name=at_unix,json=atUnix,proto3" json:"at_unix,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	InstanceId  string                 `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	ContainerId string                 `protobuf:"bytes,2,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	Action      string                 `protobuf:"bytes,3,opt,name=action,proto3" json:"action,omitempty"` // die | oom | health_status | start | stop
+	ExitCode    int32                  `protobuf:"varint,4,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	AtUnix      int64                  `protobuf:"varint,5,opt,name=at_unix,json=atUnix,proto3" json:"at_unix,omitempty"`
+	// start: the backend address after this start (as RunningContainer.backend_addr), so the
+	// panel follows a container Docker restarted onto another port (one an older agent created
+	// without a fixed port). Empty when there is none or it could not be read.
+	BackendAddr   string `protobuf:"bytes,6,opt,name=backend_addr,json=backendAddr,proto3" json:"backend_addr,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2831,6 +2835,13 @@ func (x *ContainerEvent) GetAtUnix() int64 {
 		return x.AtUnix
 	}
 	return 0
+}
+
+func (x *ContainerEvent) GetBackendAddr() string {
+	if x != nil {
+		return x.BackendAddr
+	}
+	return ""
 }
 
 // ExecOutput is terminal output of an exec session (stream_id = the ExecStart request_id),
@@ -9116,14 +9127,15 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"atUnixNano\x12\x16\n" +
 	"\x06stderr\x18\x05 \x01(\bR\x06stderr\x12\x12\n" +
 	"\x04data\x18\x06 \x01(\fR\x04data\x12\x10\n" +
-	"\x03eof\x18\a \x01(\bR\x03eof\"\xa2\x01\n" +
+	"\x03eof\x18\a \x01(\bR\x03eof\"\xc5\x01\n" +
 	"\x0eContainerEvent\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +
 	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12\x16\n" +
 	"\x06action\x18\x03 \x01(\tR\x06action\x12\x1b\n" +
 	"\texit_code\x18\x04 \x01(\x05R\bexitCode\x12\x17\n" +
-	"\aat_unix\x18\x05 \x01(\x03R\x06atUnix\"\xb7\x01\n" +
+	"\aat_unix\x18\x05 \x01(\x03R\x06atUnix\x12!\n" +
+	"\fbackend_addr\x18\x06 \x01(\tR\vbackendAddr\"\xb7\x01\n" +
 	"\n" +
 	"ExecOutput\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\tR\bstreamId\x12\x12\n" +

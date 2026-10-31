@@ -317,6 +317,27 @@ func backendAddr(ins container.InspectResponse, containerPort int32, backendIP n
 	return "", false
 }
 
+// anyBackendAddr is backendAddr for whichever container port is the backend one (the
+// container's exposed ports: one backend port, plus external ones).
+func anyBackendAddr(ins container.InspectResponse, backendIP netip.Addr) string {
+	if ins.NetworkSettings == nil {
+		return ""
+	}
+	ports := make([]network.Port, 0, len(ins.NetworkSettings.Ports))
+	for p := range ins.NetworkSettings.Ports {
+		if p.Proto() == network.TCP {
+			ports = append(ports, p)
+		}
+	}
+	sort.Slice(ports, func(i, j int) bool { return ports[i].Num() < ports[j].Num() })
+	for _, p := range ports {
+		if a, ok := backendAddr(ins, int32(p.Num()), backendIP); ok && a != "" {
+			return a
+		}
+	}
+	return ""
+}
+
 func mustPort(s string) uint16 {
 	n, _ := strconv.Atoi(s)
 	return uint16(n)
