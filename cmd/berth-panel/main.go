@@ -234,7 +234,7 @@ func main() {
 	flag.StringVar(&c.advertiseGRPC, "advertise-grpc", "", "host:port agents dial (default: the gRPC listen address, 127.0.0.1 if unspecified)")
 	flag.StringVar(&c.actionsWorkflowRefs, "actions-workflow-refs", "", "comma-separated trusted reusable workflow OIDC refs (owner/repo/.github/workflows/build.yml@refs/tags/version); empty disables remote builds")
 	// ---- remote template catalog (owner: templates) ----
-	flag.StringVar(&c.templateCatalogURL, "template-catalog-url", os.Getenv("BERTH_TEMPLATE_CATALOG_URL"), "https URL of a remote template catalog pointer, <base>/v1/latest.json, merged with the built-in templates and refreshed every 10 minutes (env BERTH_TEMPLATE_CATALOG_URL; empty: built-in templates only)")
+	flag.StringVar(&c.templateCatalogURL, "template-catalog-url", envOr("BERTH_TEMPLATE_CATALOG_URL", templates.DefaultCatalogURL), "https URL of a remote template catalog pointer, <base>/v1/latest.json, merged with the built-in templates and refreshed every 10 minutes (env BERTH_TEMPLATE_CATALOG_URL; \"off\": built-in templates only)")
 	// ---- end remote template catalog ----
 	flag.StringVar(&c.panelURL, "panel-url", "", "public URL of the panel, e.g. https://berth.example.com (empty: local only); a panel domain bound in Settings overrides it, this stays the fallback")
 	// ---- trusted internal API origin (owner: config) ----
@@ -837,7 +837,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go pruneMetrics(ctx, db, log)
 	go func() { _ = prev.Run(ctx) }()
 	// ---- remote template catalog (owner: templates) ----
-	if c.templateCatalogURL != "" {
+	if c.templateCatalogURL != "" && c.templateCatalogURL != "off" {
 		// A bad URL or an unreachable catalog only costs the remote templates.
 		if rc, err := templates.NewRemote(templates.RemoteConfig{URL: c.templateCatalogURL, DataDir: c.dataDir, Log: log.With("component", "templates")}); err != nil {
 			log.Error("remote template catalog disabled", "err", err)

@@ -219,6 +219,10 @@ Environment="BERTH_BUILDKIT_GHCR_MIRRORS=https://<trusted-ghcr-mirror>"
 
 面板支持比自己旧一个版本的 agent（协议只做增量扩展），所以升级过程中新旧 agent 可以同时在线。
 
+## 远程模板
+
+除了内置模板，面板默认还读取官方远程模板目录 `https://releases.evumi.dev/berth-templates/v1/latest.json`（由 `evumi/berth-templates` 发布）：启动时后台拉取，之后每 10 分钟刷新，校验大小和 sha256，并按内置模板的同一套规则加载。id 和内置模板冲突时内置优先；拉取失败时保留上一次成功的目录（缓存在 `<data-dir>/template-catalog/`），不影响面板启动和内置模板。用 `BERTH_TEMPLATE_CATALOG_URL` 或 `--template-catalog-url` 换成其他 HTTPS 目录，设为 `off` 只用内置模板。
+
 ## 目录
 
 ```
