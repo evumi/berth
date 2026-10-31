@@ -1,7 +1,8 @@
-// Package templates is the embedded app catalog. A template is a compose file plus metadata;
-// installing one generates its secrets server side, creates its database (when it has one)
-// through internal/panel/databases and its services through the compose importer, and links
-// them. Image tags are pinned; the catalog test imports every template.
+// Package templates is the app catalog: the embedded templates plus an optional remote catalog
+// (remote.go). A template is a compose file plus metadata; installing one generates its secrets
+// server side, creates its database (when it has one) through internal/panel/databases and its
+// services through the compose importer, and links them. Image tags are pinned; the catalog
+// test imports every template.
 package templates
 
 import (
@@ -143,6 +144,10 @@ type Template struct {
 	Compose          string     `yaml:"compose" json:"-"`
 	// Services are the compose service names (filled at load).
 	Services []string `yaml:"-" json:"services"`
+	// Source is SourceBuiltin or SourceRemote; Commit is the remote catalog's source commit.
+	// Neither can be set by a template file (KnownFields rejects them).
+	Source string `yaml:"-" json:"source"`
+	Commit string `yaml:"-" json:"commit,omitempty"`
 }
 
 var (
@@ -153,21 +158,42 @@ var (
 	imageTag = regexp.MustCompile(`image:\s*["']?([^\s"']+)`)
 )
 
-// All returns the catalog sorted by id. It panics if the embedded catalog is broken (the
-// package tests guarantee it is not).
-func All() []Template {
-	loadOnce.Do(func() { catalog, loadErr = load(catalogFS) })
+// builtinTemplates returns the embedded catalog sorted by id. It panics if the embedded
+// catalog is broken (the package tests guarantee it is not).
+func builtinTemplates() []Template {
+	loadOnce.Do(func() {
+		catalog, loadErr = load(catalogFS)
+		for i := range catalog {
+			catalog[i].Source = SourceBuiltin
+		}
+	})
 	if loadErr != nil {
 		panic(loadErr)
 	}
 	return catalog
 }
 
-// Get returns the template with id.
+// All returns the built-in templates plus the active remote catalog's, sorted by id.
+func All() []Template {
+	builtin := builtinTemplates()
+	var remote []Template
+	if r := active.Load(); r != nil {
+		remote = r.Templates()
+	}
+	if len(remote) == 0 {
+		return builtin
+	}
+	out := make([]Template, 0, len(builtin)+len(remote))
+	out = append(append(out, builtin...), remote...)
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// Get returns a copy of the template with id as the catalog has it now; an install keeps
+// using that copy even if the remote catalog changes meanwhile.
 func Get(id string) (*Template, bool) {
-	for i := range All() {
-		if catalog[i].ID == id {
-			t := catalog[i]
+	for _, t := range All() {
+		if t.ID == id {
 			return &t, true
 		}
 	}

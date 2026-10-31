@@ -65,6 +65,7 @@ var version = "dev"
 
 type config struct {
 	dataDir             string
+	templateCatalogURL  string
 	httpAddr            string
 	grpcAddr            string
 	advertiseGRPC       string
@@ -232,6 +233,9 @@ func main() {
 	flag.StringVar(&c.grpcAddr, "grpc", "0.0.0.0:7001", "agent gRPC listen address")
 	flag.StringVar(&c.advertiseGRPC, "advertise-grpc", "", "host:port agents dial (default: the gRPC listen address, 127.0.0.1 if unspecified)")
 	flag.StringVar(&c.actionsWorkflowRefs, "actions-workflow-refs", "", "comma-separated trusted reusable workflow OIDC refs (owner/repo/.github/workflows/build.yml@refs/tags/version); empty disables remote builds")
+	// ---- remote template catalog (owner: templates) ----
+	flag.StringVar(&c.templateCatalogURL, "template-catalog-url", os.Getenv("BERTH_TEMPLATE_CATALOG_URL"), "https URL of a remote template catalog pointer, <base>/v1/latest.json, merged with the built-in templates and refreshed every 10 minutes (env BERTH_TEMPLATE_CATALOG_URL; empty: built-in templates only)")
+	// ---- end remote template catalog ----
 	flag.StringVar(&c.panelURL, "panel-url", "", "public URL of the panel, e.g. https://berth.example.com (empty: local only); a panel domain bound in Settings overrides it, this stays the fallback")
 	// ---- trusted internal API origin (owner: config) ----
 	flag.StringVar(&c.internalURL, "internal-url", os.Getenv("BERTH_INTERNAL_URL"), "HTTPS panel origin reachable privately by apps and external API clients; requires private DNS, a trusted TLS certificate and an existing listener (env BERTH_INTERNAL_URL)")
@@ -832,6 +836,16 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go cliAuth.Run(ctx) // panel-core: purges expired CLI tokens
 	go pruneMetrics(ctx, db, log)
 	go func() { _ = prev.Run(ctx) }()
+	// ---- remote template catalog (owner: templates) ----
+	if c.templateCatalogURL != "" {
+		// A bad URL or an unreachable catalog only costs the remote templates.
+		if rc, err := templates.NewRemote(templates.RemoteConfig{URL: c.templateCatalogURL, DataDir: c.dataDir, Log: log.With("component", "templates")}); err != nil {
+			log.Error("remote template catalog disabled", "err", err)
+		} else {
+			go rc.Run(ctx)
+		}
+	}
+	// ---- end remote template catalog ----
 	data.run(ctx)
 	if dr != nil {
 		go func() { _ = dr.Run(ctx) }()

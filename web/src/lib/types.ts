@@ -687,6 +687,10 @@ export interface Template {
   /** Compose service that gets a DuckDB database; R2 names the variables that turn on R2 storage. */
   duckdb?: { service: string; mount_path?: string; r2?: { bucket: string; endpoint: string; region?: string; prefix: string; access_key_id: string; secret_access_key: string } }
   variables: TemplateVariable[]
+  /** "builtin" ships in the panel binary; "remote" comes from the configured remote catalog. */
+  source?: 'builtin' | 'remote'
+  /** Source commit of the remote catalog the template came from. */
+  commit?: string
 }
 
 export interface TemplateDatabase {

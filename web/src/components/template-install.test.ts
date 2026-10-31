@@ -1,6 +1,7 @@
+import { Bird, Package, Waypoints } from 'lucide-react'
 import { describe, expect, it } from 'vitest'
 import type { TemplateDatabase, TemplateDatabaseChoice } from '@/lib/types'
-import { defaultDBChoiceMode, isDBChoiceMissing } from './template-install'
+import { defaultDBChoiceMode, isDBChoiceMissing, templateIcon } from './template-install'
 
 const existing: TemplateDatabase = { name: 'db', kind: 'postgres', link_to: ['app'], env_prefix: 'DATABASE', bind: 'existing' }
 const either: TemplateDatabase = { name: 'db2', kind: 'redis', link_to: ['app'], env_prefix: 'CACHE', bind: 'either' }
@@ -37,5 +38,18 @@ describe('isDBChoiceMissing', () => {
   it('one missing choice among several is enough to block', () => {
     const choices: Record<string, TemplateDatabaseChoice> = { CACHE: { mode: 'existing', service_id: 'svc_2' } }
     expect(isDBChoiceMissing([existing, either], choices)).toBe(true)
+  })
+})
+
+describe('templateIcon', () => {
+  it('maps the remote catalog icons it knows', () => {
+    expect(templateIcon({ id: 'magpie', icon: 'magpie' })).toBe(Bird)
+    expect(templateIcon({ id: 'sub2api', icon: 'sub2api' })).toBe(Waypoints)
+  })
+  it('falls back to the id, then to a generic icon', () => {
+    expect(templateIcon({ id: 'magpie', icon: 'unknown' })).toBe(Bird)
+    expect(templateIcon({ id: 'brand-new', icon: 'brand-new' })).toBe(Package)
+    expect(templateIcon({ id: 'x', icon: '' })).toBe(Package)
+    expect(templateIcon({ id: 'constructor', icon: 'toString' })).toBe(Package)
   })
 })

@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Activity, ArrowRight, ChartColumn, ChartLine, ChartPie, ExternalLink, Ghost, GitBranch, HardDrive, Image as ImageIcon, KeyRound, NotebookPen, Sparkles, Workflow, type LucideIcon } from 'lucide-react'
+import { Activity, ArrowRight, Bird, ChartColumn, ChartLine, ChartPie, ExternalLink, Ghost, GitBranch, HardDrive, Image as ImageIcon, KeyRound, NotebookPen, Package, Sparkles, Waypoints, Workflow, type LucideIcon } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { secretInputProps } from '@/lib/form'
 import { api, ApiError } from '@/lib/api'
@@ -101,10 +101,17 @@ const ICONS: Record<string, LucideIcon> = {
   blog: NotebookPen,
   imagegen: ImageIcon,
   evumi: ChartColumn,
+  magpie: Bird,
+  sub2api: Waypoints,
+}
+
+/** Remote catalogs can name icons this build does not know; those get a generic one. */
+export function templateIcon(tpl: Pick<Template, 'id' | 'icon'>): LucideIcon {
+  return (Object.hasOwn(ICONS, tpl.icon) && ICONS[tpl.icon]) || (Object.hasOwn(ICONS, tpl.id) && ICONS[tpl.id]) || Package
 }
 
 export function TemplateIcon({ tpl, className }: { tpl: Pick<Template, 'id' | 'icon' | 'name'>; className?: string }) {
-  const Icon = ICONS[tpl.icon] ?? ICONS[tpl.id]
+  const Icon = templateIcon(tpl)
   return (
     <span
       className={cn(
@@ -113,7 +120,7 @@ export function TemplateIcon({ tpl, className }: { tpl: Pick<Template, 'id' | 'i
       )}
       aria-hidden
     >
-      {Icon ? <Icon className="size-5" strokeWidth={1.8} /> : <span className="text-base font-medium">{tpl.name.slice(0, 1)}</span>}
+      <Icon className="size-5" strokeWidth={1.8} />
     </span>
   )
 }

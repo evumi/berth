@@ -244,6 +244,9 @@ func TestEveryTemplateThroughAPI(t *testing.T) {
 		t.Fatalf("catalog %d", len(cat.Items))
 	}
 	for _, tpl := range cat.Items {
+		if tpl.Source != templates.SourceBuiltin {
+			t.Errorf("%s: source %q", tpl.ID, tpl.Source)
+		}
 		vars := map[string]string{}
 		for _, v := range tpl.Variables {
 			if v.Required {
