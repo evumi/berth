@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -107,6 +109,7 @@ func (c *terminalCounter) release(org, user, node string) {
 type terminalHandle struct {
 	org, user string
 	session   []byte // session token hash
+	grant     string // OAuth grant of a CLI terminal
 	recheck   chan struct{}
 }
 
@@ -327,13 +330,18 @@ func (s *server) terminal(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if !s.sameOrigin(r) {
-		s.writeError(w, r, forbidden("cross-origin terminal request"))
-		return
-	}
-	if !csrfQuery(r) {
-		s.writeError(w, r, auth.ErrCSRF)
-		return
+	// Origin and the double-submit token guard ambient cookies. A bearer token is never ambient:
+	// browsers cannot put Authorization on a WebSocket handshake, so only the CLI sends one.
+	bearer := auth.BearerFrom(r.Context())
+	if bearer == nil {
+		if !s.sameOrigin(r) {
+			s.writeError(w, r, forbidden("cross-origin terminal request"))
+			return
+		}
+		if !csrfQuery(r) {
+			s.writeError(w, r, auth.ErrCSRF)
+			return
+		}
 	}
 	ctx := r.Context()
 	os := s.org(r)
@@ -375,6 +383,9 @@ func (s *server) terminal(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.terms.release(os.OrgID(), user.ID, plan.inst.NodeID)
 	h := &terminalHandle{org: os.OrgID(), user: user.ID, session: auth.SessionHashFrom(ctx), recheck: make(chan struct{}, 1)}
+	if bearer != nil {
+		h.grant = bearer.GrantID
+	}
 	defer s.termReg.add(h)()
 
 	sess, err := s.d.Terminals.OpenTerminal(sctx, plan.inst.NodeID, core.TerminalRequest{
@@ -402,6 +413,14 @@ func (s *server) terminalAccess(ctx context.Context, h *terminalHandle, inst *co
 	if h.session != nil {
 		u, err := s.d.Store.System().SessionUser(ctx, h.session, s.now())
 		if gone(err) || (err == nil && u.ID != h.user) {
+			return errRevoked
+		}
+	}
+	if h.grant != "" {
+		// A revoked grant, an expired high-risk window or an org removed from the grant ends it.
+		g, err := s.d.Store.System().OAuthGrant(ctx, h.grant)
+		if gone(err) || (err == nil && (g.UserID != h.user || !g.HasOrg(h.org) ||
+			!slices.Contains(oauth.EffectiveScopes(g, s.now()), oauth.ScopeTerminal))) {
 			return errRevoked
 		}
 	}

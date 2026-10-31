@@ -1,16 +1,12 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"mime"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,32 +16,138 @@ import (
 
 const help = `Berth CLI
 
-Usage: berth <command> [flags]
+Usage: berth <command> [subcommand] [flags]
 
-Commands:
-  login        Sign in with browser PKCE, or --device for headless machines
-  logout       Revoke the current CLI grant and remove saved credentials
-  whoami       Show your account and authorized organizations
-  projects     List projects (--org required)
-  services     List services (--org and --project required)
-  environments List deployment environments (--org and --project required)
-  deploy       Queue a deployment (--org, --service and --env required)
-  api          Call a relative /api/v1 path (JSON output)
-  version      Show CLI version
+Account:
+  login                 Sign in with browser PKCE, or --device for headless machines
+  logout                Revoke the current CLI grant and remove saved credentials
+  whoami                Show your account and authorized organizations
+
+Browse:
+  projects              List projects (--org)
+  services              List services (--org, --project)
+  environments          List deployment environments (--org, --project)
+  instances             List running instances (--org, --service [--env])
+
+Deploy:
+  deploy                Queue a deployment (--org, --service, --env [--ref|--mode] [--wait])
+  deployments list      List deployments (--org, --service [--env --status --limit --before])
+  deployments get       Show a deployment with events and instances (--org, --deployment)
+  deployments log       Print a deployment log (--org, --deployment [--follow])
+  deployments cancel    Cancel a deployment before it switches (--org, --deployment)
+  deployments rollback  Redeploy a previous deployment's image (--org, --deployment [--wait])
+
+Operate:
+  logs                  Print or follow runtime logs (--org, --service [--env --tail --follow])
+  terminal              Open a shell in a running instance (--org, --instance | --service)
+  sql                   Run SQL or open a SQL prompt (--org, --service [--env --query --file])
+
+Configure:
+  variables list        List variable metadata, never values (--org, --env)
+  variables set         Upsert variables from a dotenv file (--org, --env, --file)
+  variables delete      Delete a variable (--org, --variable)
+  variables copy        Copy variables between environments server side (--org, --env, --from, --keys)
+  variables reveal      Print one saved value (--org, --env, --variable; scope secrets:reveal)
+  domains list          List domains (--org, --service [--env])
+  domains add           Add a custom domain (--org, --service, --env, --hostname)
+  domains remove        Remove a domain (--org, --domain)
+
+Other:
+  api                   Call a relative /api/v1 path (JSON output)
+  update                Install the latest signed CLI release (--check, --version)
+  version               Show CLI version
 
 Common flags (after command):
   --panel URL       Panel origin (or BERTH_PANEL)
   --config-dir DIR  Credential directory (or BERTH_CONFIG_DIR)
+  --org ID          Organization ID (or BERTH_ORG)
 
 Examples:
   berth login --panel https://berth.example.com
-  berth login --panel https://berth.example.com --device
-  berth projects --org org_example
-  berth deploy --org org_example --service svc_example --env env_example
+  berth deploy --org org_example --service svc_example --env env_example --wait
+  berth logs --org org_example --service svc_example --follow
+  berth variables set --org org_example --env env_example --file .env
+  berth terminal --org org_example --service svc_example
   berth api --path /me
 
-All data commands print JSON. IDs are explicit; deploy returns a queued deployment.
+Data commands print JSON. IDs are explicit; run berth <command> -h for its flags.
+High-risk commands (terminal, sql, variables reveal) need scopes requested with
+berth login --scopes.
 `
+
+// opts holds every command's flags; each command registers the ones it uses.
+type opts struct {
+	panel, dir string
+
+	device, local     bool
+	scope, deviceName string
+
+	org, project, service, env, ref, mode string
+	path, method, data                    string
+
+	deployment, status, before string
+	limit, tail                int
+	wait, follow, jsonOut      bool
+	instance, since            string
+
+	file, variable, from, keys string
+	buildTime                  bool
+	hostname, domain           string
+
+	shell, query string
+	write, yes   bool
+
+	check   bool
+	version string
+}
+
+type command struct {
+	flags func(*flag.FlagSet, *opts)
+	run   func(context.Context, *client, *opts) error
+	// long commands stream or are interactive and get no overall time limit.
+	long bool
+	// local commands do not talk to a panel.
+	local bool
+}
+
+var commands = map[string]command{
+	"login":        {flags: loginFlags, run: runLogin},
+	"logout":       {flags: func(fs *flag.FlagSet, o *opts) { fs.BoolVar(&o.local, "local", false, "Remove local credentials without server revocation (recovery only)") }, run: runLogout},
+	"whoami":       {run: func(ctx context.Context, c *client, _ *opts) error { return c.print(ctx, "GET", "/me", nil, nil) }},
+	"projects":     {flags: orgFlag, run: runProjects},
+	"services":     {flags: withProject, run: runProjectList("services")},
+	"environments": {flags: withProject, run: runProjectList("environments")},
+	"instances":    {flags: withServiceEnv, run: runInstances},
+	"deploy":       {flags: deployFlags, run: runDeploy, long: true},
+	"api":          {flags: apiFlags, run: runAPI},
+
+	"deployments list":     {flags: deploymentsListFlags, run: runDeploymentsList},
+	"deployments get":      {flags: withDeployment, run: runDeploymentGet},
+	"deployments log":      {flags: deploymentLogFlags, run: runDeploymentLog, long: true},
+	"deployments cancel":   {flags: withDeployment, run: runDeploymentAction("cancel")},
+	"deployments rollback": {flags: rollbackFlags, run: runRollback, long: true},
+
+	"logs":     {flags: logsFlags, run: runLogs, long: true},
+	"terminal": {flags: terminalFlags, run: runTerminal, long: true},
+	"sql":      {flags: sqlFlags, run: runSQL, long: true},
+
+	"variables list":   {flags: withEnv, run: runVariablesList},
+	"variables set":    {flags: variablesSetFlags, run: runVariablesSet},
+	"variables delete": {flags: withVariable, run: runVariablesDelete},
+	"variables copy":   {flags: variablesCopyFlags, run: runVariablesCopy},
+	"variables reveal": {flags: variablesRevealFlags, run: runVariablesReveal},
+
+	"domains list":   {flags: withServiceEnv, run: runDomainsList},
+	"domains add":    {flags: domainsAddFlags, run: runDomainsAdd},
+	"domains remove": {flags: domainsRemoveFlags, run: runDomainsRemove},
+
+	"update": {flags: updateFlags, run: runUpdate, long: true, local: true},
+}
+
+var groups = map[string]bool{"deployments": true, "variables": true, "domains": true}
+
+// currentVersion is the running binary's version, for update.
+var currentVersion = "dev"
 
 // Run executes one command. Tokens are never written to stdout or errors.
 func Run(ctx context.Context, args []string, out, errOut io.Writer, version string) error {
@@ -57,43 +159,29 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		fmt.Fprintln(out, version)
 		return nil
 	}
-	command := args[0]
-	switch command {
-	case "login", "logout", "whoami", "projects", "services", "environments", "deploy", "api":
-	default:
-		return fmt.Errorf("unknown command %q; run berth help", command)
+	currentVersion = version
+	name, rest := args[0], args[1:]
+	if groups[name] {
+		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
+			return fmt.Errorf("%s needs a subcommand; run berth help", name)
+		}
+		name, rest = name+" "+rest[0], rest[1:]
 	}
-	fs := flag.NewFlagSet(command, flag.ContinueOnError)
+	cmd, ok := commands[name]
+	if !ok {
+		return fmt.Errorf("unknown command %q; run berth help", name)
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL")
-	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
-	var device, local bool
-	var scope, deviceName, org, project, service, environment, ref, mode, path, method, data string
-	switch command {
-	case "login":
-		fs.BoolVar(&device, "device", false, "Use device-code login")
-		fs.StringVar(&scope, "scopes", "", "Space- or comma-separated permissions; consent may adjust them")
-		hostname, _ := os.Hostname()
-		fs.StringVar(&deviceName, "name", hostname, "Device label on consent page")
-	case "logout":
-		fs.BoolVar(&local, "local", false, "Remove local credentials without server revocation (recovery only)")
-	case "projects", "services", "environments", "deploy":
-		fs.StringVar(&org, "org", os.Getenv("BERTH_ORG"), "Organization ID")
-		if command == "services" || command == "environments" {
-			fs.StringVar(&project, "project", "", "Project ID")
-		}
-		if command == "deploy" {
-			fs.StringVar(&service, "service", "", "Service ID")
-			fs.StringVar(&environment, "env", "", "Environment ID")
-			fs.StringVar(&ref, "ref", "", "Commit SHA (7 to 40 lowercase hex characters)")
-			fs.StringVar(&mode, "mode", "rebuild", "Deployment mode (rebuild or redeploy)")
-		}
-	case "api":
-		fs.StringVar(&path, "path", "", "Relative API path, e.g. /me")
-		fs.StringVar(&method, "method", "GET", "HTTP method")
-		fs.StringVar(&data, "data-file", "", "Read JSON request body from a file (or - for stdin)")
+	o := &opts{}
+	if !cmd.local {
+		fs.StringVar(&o.panel, "panel", os.Getenv("BERTH_PANEL"), "Panel origin URL")
+		fs.StringVar(&o.dir, "config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
 	}
-	if err := fs.Parse(args[1:]); err != nil {
+	if cmd.flags != nil {
+		cmd.flags(fs, o)
+	}
+	if err := fs.Parse(rest); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
@@ -102,146 +190,213 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	if fs.NArg() != 0 {
 		return errors.New("unexpected positional arguments; use command flags")
 	}
-	normalized, err := normalizePanel(*panel)
+	if !cmd.long {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+	}
+	c := &client{out: out, err: errOut, in: stdin, h: transport(), sh: streamTransport()}
+	if !cmd.local {
+		normalized, err := normalizePanel(o.panel)
+		if err != nil {
+			return err
+		}
+		if o.dir == "" {
+			base, err := os.UserConfigDir()
+			if err != nil {
+				return err
+			}
+			o.dir = filepath.Join(base, "berth")
+		}
+		c.panel, c.s = normalized, store{dir: o.dir}
+	}
+	return cmd.run(ctx, c, o)
+}
+
+// Flag sets shared by several commands.
+
+func orgFlag(fs *flag.FlagSet, o *opts) {
+	fs.StringVar(&o.org, "org", os.Getenv("BERTH_ORG"), "Organization ID")
+}
+
+func withProject(fs *flag.FlagSet, o *opts) {
+	orgFlag(fs, o)
+	fs.StringVar(&o.project, "project", "", "Project ID")
+}
+
+func withService(fs *flag.FlagSet, o *opts) {
+	orgFlag(fs, o)
+	fs.StringVar(&o.service, "service", "", "Service ID")
+}
+
+func withServiceEnv(fs *flag.FlagSet, o *opts) {
+	withService(fs, o)
+	fs.StringVar(&o.env, "env", "", "Environment ID (default production)")
+}
+
+func withEnv(fs *flag.FlagSet, o *opts) {
+	orgFlag(fs, o)
+	fs.StringVar(&o.env, "env", "", "Environment ID")
+}
+
+func withDeployment(fs *flag.FlagSet, o *opts) {
+	orgFlag(fs, o)
+	fs.StringVar(&o.deployment, "deployment", "", "Deployment ID")
+}
+
+func withVariable(fs *flag.FlagSet, o *opts) {
+	orgFlag(fs, o)
+	fs.StringVar(&o.variable, "variable", "", "Variable ID")
+}
+
+// ids checks every named ID before anything reaches a URL path.
+func ids(pairs ...string) error {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if err := validID(pairs[i+1]); err != nil {
+			return fmt.Errorf("--%s: %w", pairs[i], err)
+		}
+	}
+	return nil
+}
+
+// optionalID validates an ID flag that may be empty.
+func optionalID(name, v string) error {
+	if v == "" {
+		return nil
+	}
+	return ids(name, v)
+}
+
+func loginFlags(fs *flag.FlagSet, o *opts) {
+	fs.BoolVar(&o.device, "device", false, "Use device-code login")
+	fs.StringVar(&o.scope, "scopes", "", "Space- or comma-separated permissions; consent may adjust them")
+	hostname, _ := os.Hostname()
+	fs.StringVar(&o.deviceName, "name", hostname, "Device label on consent page")
+}
+
+func runLogin(ctx context.Context, c *client, o *opts) error {
+	scopes := defaultScopes
+	if o.scope != "" {
+		scopes = append([]string{"openid", "offline_access"}, strings.Fields(strings.ReplaceAll(o.scope, ",", " "))...)
+	}
+	cfg, _, err := discover(ctx, c.h, c.panel, scopes)
 	if err != nil {
 		return err
 	}
-	if *dir == "" {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			return err
-		}
-		*dir = filepath.Join(base, "berth")
+	unlock, err := c.s.lock(ctx, c.panel)
+	if err != nil {
+		return err
 	}
-	s := store{dir: *dir}
-	h := transport()
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	switch command {
-	case "login":
-		scopes := defaultScopes
-		if scope != "" {
-			scopes = append([]string{"openid", "offline_access"}, strings.Fields(strings.ReplaceAll(scope, ",", " "))...)
-		}
-		cfg, _, err := discover(ctx, h, normalized, scopes)
-		if err != nil {
-			return err
-		}
-		unlock, err := s.lock(ctx, normalized)
+	defer unlock()
+	// Do not overwrite an existing grant and leave it active on the panel.
+	if _, err := os.Stat(c.s.path(c.panel)); err == nil {
+		return errors.New("already signed in; run berth logout before signing in again")
+	}
+	var cr credentials
+	cr.Panel = c.panel
+	authCtx := authContext(ctx, c.h)
+	if o.device {
+		cr.Token, err = deviceLogin(authCtx, cfg, o.deviceName, c.err)
+	} else {
+		cr.Token, err = browserLogin(authCtx, cfg, o.deviceName, c.err, openBrowser)
+	}
+	if err != nil {
+		return err
+	}
+	if cr.Token.AccessToken == "" || !strings.EqualFold(cr.Token.TokenType, "Bearer") || cr.Token.RefreshToken == "" {
+		return errors.New("panel returned an incomplete OAuth token response")
+	}
+	if err = c.s.save(&cr); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.out, "Signed in to %s\n", c.panel)
+	return nil
+}
+
+func runLogout(ctx context.Context, c *client, o *opts) error {
+	if o.local {
+		unlock, err := c.s.lock(ctx, c.panel)
 		if err != nil {
 			return err
 		}
 		defer unlock()
-		// Do not overwrite an existing grant and leave it active on the panel.
-		if _, err := os.Stat(s.path(normalized)); err == nil {
-			return errors.New("already signed in; run berth logout before signing in again")
+		if err := removeCredentials(c.s, c.panel); err != nil && !os.IsNotExist(err) {
+			return err
 		}
-		var c credentials
-		c.Panel = normalized
-		authCtx := authContext(ctx, h)
-		if device {
-			c.Token, err = deviceLogin(authCtx, cfg, deviceName, errOut)
-		} else {
-			c.Token, err = browserLogin(authCtx, cfg, deviceName, errOut, openBrowser)
+		fmt.Fprintln(c.out, "Local credentials removed. The server grant was not revoked; revoke it in panel settings.")
+		return nil
+	}
+	if err := logout(ctx, c.s, c.panel, c.h); err != nil {
+		return err
+	}
+	fmt.Fprintln(c.out, "Signed out.")
+	return nil
+}
+
+func runProjects(ctx context.Context, c *client, o *opts) error {
+	if err := ids("org", o.org); err != nil {
+		return err
+	}
+	return c.print(ctx, "GET", "/orgs/"+o.org+"/projects", nil, nil)
+}
+
+func runProjectList(kind string) func(context.Context, *client, *opts) error {
+	return func(ctx context.Context, c *client, o *opts) error {
+		if err := ids("org", o.org, "project", o.project); err != nil {
+			return err
 		}
+		return c.print(ctx, "GET", "/orgs/"+o.org+"/projects/"+o.project+"/"+kind, nil, nil)
+	}
+}
+
+func apiFlags(fs *flag.FlagSet, o *opts) {
+	fs.StringVar(&o.path, "path", "", "Relative API path, e.g. /me")
+	fs.StringVar(&o.method, "method", "GET", "HTTP method")
+	fs.StringVar(&o.data, "data-file", "", "Read JSON request body from a file (or - for stdin)")
+}
+
+func runAPI(ctx context.Context, c *client, o *opts) error {
+	method := strings.ToUpper(o.method)
+	switch method {
+	case "GET", "POST", "PUT", "PATCH", "DELETE":
+	default:
+		return errors.New("unsupported HTTP method")
+	}
+	var body []byte
+	if o.data != "" {
+		b, err := readInput(c, o.data, 1<<20)
 		if err != nil {
 			return err
 		}
-		if c.Token.AccessToken == "" || !strings.EqualFold(c.Token.TokenType, "Bearer") || c.Token.RefreshToken == "" {
-			return errors.New("panel returned an incomplete OAuth token response")
+		if !json.Valid(b) {
+			return errors.New("request body must be valid JSON up to 1 MiB")
 		}
-		if err = s.save(&c); err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Signed in to %s\n", normalized)
-		return nil
-	case "logout":
-		if local {
-			unlock, err := s.lock(ctx, normalized)
-			if err != nil {
-				return err
-			}
-			defer unlock()
-			if err := removeCredentials(s, normalized); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			fmt.Fprintln(out, "Local credentials removed. The server grant was not revoked; revoke it in panel settings.")
-			return nil
-		}
-		if err := logout(ctx, s, normalized, h); err != nil {
-			return err
-		}
-		fmt.Fprintln(out, "Signed out.")
-		return nil
+		body = b
 	}
-	var body []byte
-	if command == "api" {
-		method = strings.ToUpper(method)
-		switch method {
-		case "GET", "POST", "PUT", "PATCH", "DELETE":
-		default:
-			return errors.New("unsupported HTTP method")
-		}
-		if data != "" {
-			var r io.Reader
-			if data == "-" {
-				r = os.Stdin
-			} else {
-				f, err := os.Open(data)
-				if err != nil {
-					return err
-				}
-				defer f.Close()
-				r = f
-			}
-			body, err = io.ReadAll(io.LimitReader(r, (1<<20)+1))
-			if err != nil {
-				return err
-			}
-			if len(body) > 1<<20 || !json.Valid(body) {
-				return errors.New("request body must be valid JSON up to 1 MiB")
-			}
-		}
+	return c.print(ctx, method, o.path, nil, body)
+}
+
+// readInput reads a file, or stdin for "-", refusing more than limit bytes.
+func readInput(c *client, name string, limit int64) ([]byte, error) {
+	var r io.Reader
+	if name == "-" {
+		r = c.in
 	} else {
-		method = "GET"
-		if command == "whoami" {
-			path = "/me"
-		} else {
-			if err := validID(org); err != nil {
-				return fmt.Errorf("--org: %w", err)
-			}
-			path = "/orgs/" + org
-			switch command {
-			case "projects":
-				path += "/projects"
-			case "services", "environments":
-				if err := validID(project); err != nil {
-					return fmt.Errorf("--project: %w", err)
-				}
-				path += "/projects/" + project + "/" + command
-			case "deploy":
-				if err := validID(service); err != nil {
-					return fmt.Errorf("--service: %w", err)
-				}
-				if err := validID(environment); err != nil {
-					return fmt.Errorf("--env: %w", err)
-				}
-				if mode != "rebuild" && mode != "redeploy" {
-					return errors.New("--mode must be rebuild or redeploy")
-				}
-				if mode == "redeploy" && ref != "" {
-					return errors.New("--ref cannot be used with --mode redeploy")
-				}
-				if ref != "" && !commitSHA.MatchString(ref) {
-					return errors.New("--ref must be a commit SHA (7 to 40 lowercase hex characters)")
-				}
-				path += "/services/" + service + "/deployments"
-				method = "POST"
-				body, _ = json.Marshal(map[string]string{"environment_id": environment, "mode": mode, "ref": ref})
-			}
+		f, err := os.Open(name)
+		if err != nil {
+			return nil, err
 		}
+		defer f.Close()
+		r = f
 	}
-	return request(ctx, s, normalized, h, method, path, body, out)
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("input exceeds %d bytes", limit)
+	}
+	return b, nil
 }
 
 var commitSHA = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
@@ -250,110 +405,15 @@ func validID(id string) error {
 	if id == "" {
 		return errors.New("ID is required")
 	}
+	if len(id) > 128 {
+		return errors.New("invalid ID")
+	}
 	for _, r := range id {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
 			return errors.New("invalid ID")
 		}
 	}
 	return nil
-}
-
-func request(ctx context.Context, s store, panel string, h *http.Client, method, path string, body []byte, out io.Writer) error {
-	u, err := url.Parse(path)
-	if err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || u.IsAbs() || u.Host != "" || u.Fragment != "" || strings.ContainsAny(u.Path, "\\\r\n") {
-		return errors.New("API path must be relative, for example /me")
-	}
-	for _, part := range strings.Split(u.Path, "/") {
-		if part == ".." || part == "." {
-			return errors.New("API path cannot contain dot segments")
-		}
-	}
-	token, err := accessToken(ctx, s, panel, h)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, method, panel+"/api/v1"+u.String(), bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "berth-cli")
-	if len(body) > 0 {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	res, err := h.Do(req)
-	if err != nil {
-		return errors.New("API request failed; check the panel connection")
-	}
-	defer res.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
-	if err != nil {
-		return errors.New("could not read API response")
-	}
-	if len(b) > 8<<20 {
-		return errors.New("API response exceeds 8 MiB")
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		// Only the panel's JSON error envelope is safe to display. Proxy pages and
-		// unknown response formats must not become terminal output.
-		if detail := panelError(res.Header.Get("Content-Type"), b); detail != "" {
-			detail = strings.ReplaceAll(detail, token, "[redacted]")
-			return fmt.Errorf("API returned HTTP %d: %s", res.StatusCode, detail)
-		}
-		if res.StatusCode == 401 {
-			return errors.New("API returned 401; run berth logout then berth login to renew authorization")
-		}
-		if res.StatusCode == 403 {
-			return errors.New("API returned 403; check granted organizations, scopes and role")
-		}
-		return fmt.Errorf("API returned HTTP %d", res.StatusCode)
-	}
-	if len(b) == 0 {
-		return nil
-	}
-	var pretty bytes.Buffer
-	if err := json.Indent(&pretty, b, "", "  "); err != nil {
-		return errors.New("API did not return JSON")
-	}
-	_, err = fmt.Fprintln(out, pretty.String())
-	return err
-}
-
-func panelError(contentType string, body []byte) string {
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil || mediaType != "application/json" {
-		return ""
-	}
-	var envelope struct {
-		Error struct {
-			Code          string `json:"code"`
-			Message       string `json:"message"`
-			Field         string `json:"field"`
-			RequiredScope string `json:"required_scope"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(body, &envelope) != nil {
-		return ""
-	}
-	e := envelope.Error
-	switch e.Code {
-	case "not_found", "conflict", "invalid", "forbidden", "unauthorized", "quota_exceeded", "internal", "rate_limited", "unavailable", "not_implemented", "too_large", "durability_unknown":
-	default:
-		return ""
-	}
-	if e.Message == "" {
-		return ""
-	}
-	detail := e.Code + ": " + e.Message
-	if e.Field != "" {
-		detail += " (field: " + e.Field + ")"
-	}
-	if e.RequiredScope != "" {
-		detail += "; sign in again and grant scope " + e.RequiredScope
-	}
-	// Quote control characters so an error cannot inject terminal escape sequences.
-	return fmt.Sprintf("%q", detail)
 }
 
 func removeCredentials(s store, panel string) error { return os.Remove(s.path(panel)) }

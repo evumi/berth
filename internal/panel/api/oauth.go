@@ -269,6 +269,7 @@ func (s *server) revokeOAuthGrant(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	s.termReg.recheck("", u.ID) // the grant's CLI terminals end now
 	for _, org := range g.OrgIDs {
 		s.audit(r, s.d.Store.Org(org), "oauth.grant_revoked", "user:"+u.ID, map[string]any{"grant_id": g.ID, "device_name": g.DeviceName})
 	}
