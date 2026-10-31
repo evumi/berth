@@ -940,6 +940,7 @@ export const backupHours: Record<string, number> = { svc_pg: 3 }
 
 /** Database external access (production only), as stored by the panel. */
 export interface ExternalRow {
+  tls?: boolean
   enabled: boolean
   requested_port: number
   port: number

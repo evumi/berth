@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +46,12 @@ type Options struct {
 	// node's backend (mesh) IP on that port. Both empty: PanelBackend everywhere (one node).
 	RemotePanelBackend string
 	RemotePanelPort    int
+	// StandbyPanelBackends are further panel origins after PanelBackend (the panel_http_backends
+	// setting). Without a relay, Traefik balances over all backends with a health check.
+	StandbyPanelBackends []string
+	// PanelRelay: the node's agent serves the panel relay on loopback, so the panel service points
+	// at PanelRelayURLToken and the relay gets every backend (ApplyRoutes.panel_relay).
+	PanelRelay bool
 	// Passthrough routes TLS hosts untouched (SNI, no termination) to a TCP backend on the
 	// websecure entrypoint, only in the control node's document: Headscale's control endpoint
 	// and its embedded DERP, which terminate TLS themselves.
@@ -58,6 +65,10 @@ type Options struct {
 	// continue, and the first confirmation clears it.
 	DegradedAfter int
 	DegradedGrace time.Duration
+	// DisconnectGrace is how long a node that dropped its agent stream keeps its backends in
+	// the routes (presence.Clock; default 2 min, the orchestrator's OfflineGrace). Its running
+	// containers are still there; Traefik's health checks cover the ones that are not.
+	DisconnectGrace time.Duration
 
 	// NoEdge renders the document of an ingress node whose edge proxy is not running (older
 	// agent, --edge off, port busy; core.Node.EdgeProxy): protected hostnames fail closed (503,
@@ -157,15 +168,24 @@ type Rendered struct {
 	ExpectServices []string
 	// Edge is the edge proxy's host table (version set by the refresher); nil without Input.Edge.
 	Edge *agentpb.ApplyEdge
+	// PanelRelay is the relay's backends and health path; nil without Options.PanelRelay.
+	PanelRelay *agentpb.PanelRelay
 }
 
 // CertDirPlaceholder is substituted by the agent when it writes the dynamic config.
 const CertDirPlaceholder = "${BERTH_CERT_DIR}"
 
+// PanelRelayURLToken is the panel service's server URL on a node with the panel relay; the agent
+// replaces it with its loopback relay.
+const PanelRelayURLToken = "${BERTH_PANEL_RELAY_URL}"
+
 const (
 	panelService       = "berth-panel"
+	panelHealthPath    = "/api/v1/healthz"
 	redirectMW         = "berth-redirect-https"
 	errorsMiddleware   = "berth-errors"
+	retryMiddleware    = "berth-retry"
+	tenantTransport    = "berth-backends"
 	nodeHeadersMW      = "berth-node-hdr"
 	robotsMW           = "berth-robots-nx"
 	notFoundRouter     = "berth-not-found"
@@ -232,9 +252,18 @@ type tcpServer struct {
 }
 
 type httpConf struct {
-	Routers     map[string]router     `yaml:"routers"`
-	Middlewares map[string]middleware `yaml:"middlewares"`
-	Services    map[string]service    `yaml:"services"`
+	Routers           map[string]router           `yaml:"routers"`
+	Middlewares       map[string]middleware       `yaml:"middlewares"`
+	Services          map[string]service          `yaml:"services"`
+	ServersTransports map[string]serversTransport `yaml:"serversTransports,omitempty"`
+}
+
+type serversTransport struct {
+	ForwardingTimeouts forwardingTimeouts `yaml:"forwardingTimeouts"`
+}
+
+type forwardingTimeouts struct {
+	DialTimeout string `yaml:"dialTimeout"`
 }
 
 type router struct {
@@ -251,6 +280,14 @@ type middleware struct {
 	Headers        *headersMW      `yaml:"headers,omitempty"`
 	ReplacePath    *replacePathMW  `yaml:"replacePath,omitempty"`
 	Errors         *errorsMW       `yaml:"errors,omitempty"`
+	Retry          *retryMW        `yaml:"retry,omitempty"`
+}
+
+// retryMW is attached only to GET/HEAD routes: no response does not prove that a write
+// never reached the application.
+type retryMW struct {
+	Attempts        int    `yaml:"attempts"`
+	InitialInterval string `yaml:"initialInterval"`
 }
 
 type redirectScheme struct {
@@ -278,12 +315,23 @@ type errorsMW struct {
 type service struct {
 	LoadBalancer *loadBalancer `yaml:"loadBalancer,omitempty"`
 	Weighted     *weighted     `yaml:"weighted,omitempty"`
+	Failover     *failover     `yaml:"failover,omitempty"`
+}
+
+// failover sends everything to Service while it is healthy and to Fallback only while it
+// is not. HealthCheck (empty) makes the failover itself report health, which a failover
+// nested as another one's fallback needs.
+type failover struct {
+	Service     string    `yaml:"service"`
+	Fallback    string    `yaml:"fallback"`
+	HealthCheck *struct{} `yaml:"healthCheck,omitempty"`
 }
 
 type loadBalancer struct {
-	Servers        []server     `yaml:"servers"`
-	PassHostHeader bool         `yaml:"passHostHeader"`
-	HealthCheck    *healthCheck `yaml:"healthCheck,omitempty"`
+	Servers          []server     `yaml:"servers"`
+	PassHostHeader   bool         `yaml:"passHostHeader"`
+	HealthCheck      *healthCheck `yaml:"healthCheck,omitempty"`
+	ServersTransport string       `yaml:"serversTransport,omitempty"`
 }
 
 type server struct {
@@ -329,9 +377,30 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		Services:    map[string]service{},
 	}}
 
-	d.HTTP.Services[panelService] = service{LoadBalancer: &loadBalancer{
-		Servers: []server{{URL: opt.PanelBackend}}, PassHostHeader: true,
-	}}
+	backends := panelBackends(opt)
+	var relay *agentpb.PanelRelay
+	switch {
+	case opt.PanelRelay:
+		relay = &agentpb.PanelRelay{Backends: backends, HealthPath: panelHealthPath}
+		d.HTTP.Services[panelService] = service{LoadBalancer: &loadBalancer{
+			Servers: []server{{URL: PanelRelayURLToken}}, PassHostHeader: true,
+		}}
+	case len(backends) > 1:
+		// Without the relay: a failover chain in list order, never a balancer. Two healthy
+		// panels are two SQLite writers, so a standby takes requests only while every
+		// backend before it is down (the relay's pick, in Traefik's terms).
+		for name, sv := range panelFailoverChain(backends) {
+			d.HTTP.Services[name] = sv
+		}
+	default:
+		d.HTTP.Services[panelService] = service{LoadBalancer: &loadBalancer{
+			Servers: []server{{URL: opt.PanelBackend}}, PassHostHeader: true,
+		}}
+	}
+	d.HTTP.ServersTransports = map[string]serversTransport{
+		tenantTransport: {ForwardingTimeouts: forwardingTimeouts{DialTimeout: "3s"}},
+	}
+	d.HTTP.Middlewares[retryMiddleware] = middleware{Retry: &retryMW{Attempts: 2, InitialInterval: "100ms"}}
 	d.HTTP.Middlewares[redirectMW] = middleware{RedirectScheme: &redirectScheme{Scheme: "https", Permanent: true}}
 	d.HTTP.Middlewares[errorsMiddleware] = middleware{Errors: &errorsMW{
 		Status: []string{"502", "504"}, Service: panelService, Query: errorpage.Prefix + "{status}",
@@ -466,7 +535,11 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				// The wake page is the panel's; the gate still applies.
 				name = WakeRouterPrefix + safe(dm.ID)
 				h.Wake, h.Toolbar = true, false
-				h.Backends = []*agentpb.EdgeBackend{{Url: opt.PanelBackend, Weight: 1}}
+				wake := opt.PanelBackend
+				if opt.PanelRelay {
+					wake = PanelRelayURLToken
+				}
+				h.Backends = []*agentpb.EdgeBackend{{Url: wake, Weight: 1}}
 			case !live:
 				d.HTTP.Routers[NotReadyRouterPrefix+safe(dm.ID)] = pageRouter(d, opt, errorpage.DeploymentNotReady, hostRule(host), 0)
 				continue
@@ -500,11 +573,16 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			d.HTTP.Routers[NotReadyRouterPrefix+safe(dm.ID)] = pageRouter(d, opt, errorpage.DeploymentNotReady, hostRule(host), 0)
 			continue
 		}
-		d.HTTP.Routers[name] = router{
+		rt := router{
 			EntryPoints: []string{"websecure"}, Rule: hostRule(host), TLS: &struct{}{},
 			Service:     ServiceName(dm.ServiceID, dm.EnvironmentID),
 			Middlewares: []string{errorsMiddleware, tenantMiddleware(d, opt, dm.ServiceID, dm.EnvironmentID, deployOf[k], noindex)},
 		}
+		d.HTTP.Routers[name] = rt
+		read := rt
+		read.Rule += " && (Method(`GET`) || Method(`HEAD`))"
+		read.Middlewares = []string{errorsMiddleware, retryMiddleware, tenantMiddleware(d, opt, dm.ServiceID, dm.EnvironmentID, deployOf[k], noindex)}
+		d.HTTP.Routers[name+"-read"] = read
 	}
 
 	if ae != nil {
@@ -588,6 +666,14 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		h.Write([]byte("\x00edge\x00"))
 		h.Write(b)
 	}
+	if relay != nil {
+		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(relay)
+		if err != nil {
+			return nil, fmt.Errorf("encode panel relay: %w", err)
+		}
+		h.Write([]byte("\x00relay\x00"))
+		h.Write(b)
+	}
 	hash := hex.EncodeToString(h.Sum(nil))
 	marker := configMarkerPrefix + hash
 	// No router references this service, so it cannot expose an endpoint. The name changes
@@ -605,6 +691,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		Certs:          certs,
 		ExpectServices: expect,
 		Edge:           ae,
+		PanelRelay:     relay,
 	}, nil
 }
 
@@ -624,11 +711,53 @@ func encodeDocument(d doc) ([]byte, error) {
 func lb(urls []string, hc *healthCheck) *loadBalancer {
 	urls = append([]string(nil), urls...)
 	sort.Strings(urls)
-	l := &loadBalancer{PassHostHeader: true, HealthCheck: hc}
+	l := &loadBalancer{PassHostHeader: true, HealthCheck: hc, ServersTransport: tenantTransport}
 	for _, u := range urls {
 		l.Servers = append(l.Servers, server{URL: u})
 	}
 	return l
+}
+
+// panelBackends are the panel origins a document routes to: the primary first, then the
+// standbys, without repeats.
+// panelFailoverChain is the panel service for a node without the relay: one health-checked
+// service per backend, chained so that backends[i+1] serves only while backends[0..i] are
+// all down. The chain's head is panelService.
+func panelFailoverChain(backends []string) map[string]service {
+	out := map[string]service{}
+	backend := func(i int) string { return fmt.Sprintf("%s-%d", panelService, i) }
+	for i, u := range backends {
+		out[backend(i)] = service{LoadBalancer: &loadBalancer{
+			Servers:        []server{{URL: u}},
+			PassHostHeader: true,
+			HealthCheck:    &healthCheck{Path: panelHealthPath, Interval: "2s", Timeout: "1s"},
+		}}
+	}
+	// Built from the tail: the last failover's fallback is the last backend itself.
+	fallback := backend(len(backends) - 1)
+	for i := len(backends) - 2; i >= 0; i-- {
+		name := panelService
+		if i > 0 {
+			name = fmt.Sprintf("%s-failover-%d", panelService, i)
+		}
+		f := &failover{Service: backend(i), Fallback: fallback}
+		if i > 0 {
+			f.HealthCheck = &struct{}{}
+		}
+		out[name] = service{Failover: f}
+		fallback = name
+	}
+	return out
+}
+
+func panelBackends(opt Options) []string {
+	out := []string{opt.PanelBackend}
+	for _, b := range opt.StandbyPanelBackends {
+		if !slices.Contains(out, b) {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func healthFor(sv core.Service, opt Options) *healthCheck {

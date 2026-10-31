@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/edge"
@@ -22,6 +23,8 @@ type edgeRunner struct {
 	srv  *edge.Server // nil: not running (off, or the port could not be bound)
 	port int
 	why  string // why srv is nil
+	stop context.CancelFunc
+	done chan struct{}
 }
 
 // status is EdgeStatus for Hello and Heartbeat; nil on nodes that are not ingress nodes.
@@ -48,7 +51,7 @@ func startEdge(ctx context.Context, cfg Config, nodeID string, ingress bool, rou
 		cfg.Logger.Warn("edge proxy is off (--edge off): protected hostnames answer 503 on this node and toolbars are not injected")
 		return &edgeRunner{why: "edge proxy is off (--edge off)"}
 	}
-	e := edge.New(edge.Config{Addr: cfg.EdgeAddr, Log: cfg.Logger.With("component", "edge"), NodeID: nodeID})
+	e := edge.New(edge.Config{Addr: cfg.EdgeAddr, StateFile: filepath.Join(cfg.DataDir, "edge-table.json"), Log: cfg.Logger.With("component", "edge"), NodeID: nodeID})
 	r := &edgeRunner{port: e.Port()}
 	// Never a database's external port, whether or not the edge got its port.
 	docker.ReserveHostPorts(r.port)
@@ -61,7 +64,10 @@ func startEdge(ctx context.Context, cfg Config, nodeID string, ingress bool, rou
 	}
 	r.srv = e
 	routes.EdgeURL = e.URL()
+	ctx, r.stop = context.WithCancel(ctx)
+	r.done = make(chan struct{})
 	go func() {
+		defer close(r.done)
 		if err := e.Serve(ctx, ln); err != nil {
 			cfg.Logger.Error("edge proxy stopped; protected and toolbar hostnames answer 502", "err", err)
 		}
@@ -92,6 +98,18 @@ func (d *dispatcher) applyEdge(req *agentpb.ApplyRoutes) error {
 		ae = proto.Clone(req.GetEdge()).(*agentpb.ApplyEdge)
 	}
 	ae.Version = req.GetVersion()
+	// Wake pages are the panel's: through the relay like every other panel route, so they wait
+	// out a panel move instead of failing (closed, like Traefik's, without a relay).
+	for _, h := range ae.GetHosts() {
+		for _, b := range h.GetBackends() {
+			if b.GetUrl() == traefik.PanelRelayURLToken {
+				b.Url = d.routes.PanelRelayURL
+				if b.Url == "" {
+					b.Url = traefik.EdgeClosedURL
+				}
+			}
+		}
+	}
 	if err := d.edge.Apply(ae); err != nil && !errors.Is(err, edge.ErrStale) {
 		return fmt.Errorf("edge: %w", err)
 	}

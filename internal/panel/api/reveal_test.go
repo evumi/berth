@@ -75,7 +75,7 @@ func TestRevealDatabaseCredentials(t *testing.T) {
 	must(t, os.CreateInstance(ctx, &core.Instance{DeploymentID: dep.ID, NodeID: "nod_r1", ContainerID: "ctr", State: core.InstanceHealthy, CreatedAt: time.Now()}))
 	member.must(200, "PUT", o+"/services/"+pg.ID+"/external-access", map[string]any{"enabled": true, "port": 25432}, nil)
 	member.must(200, "POST", reveal(pg.ID), nil, &v)
-	if v.ExternalURL != "postgres://app:my-own-password-1234@[2001:db8:42::7]:25432/app?sslmode=disable" {
+	if v.ExternalURL != "postgres://app:my-own-password-1234@[2001:db8:42::7]:25432/app?sslmode=verify-full&sslrootcert=ca.pem" {
 		t.Fatalf("external url %q", v.ExternalURL)
 	}
 

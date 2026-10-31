@@ -125,6 +125,11 @@ func (r *Runtime) Exec(ctx context.Context, req *agentpb.ExecStart) (*ExecProces
 	values := append([]string(nil), r.redact[instance]...)
 	r.redactMu.Unlock()
 	values = append(values, envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])...)
+	fv, err := r.fileSecrets(ctx, ins.ID, ins.Config.Labels[LabelFiles])
+	if err != nil {
+		return nil, err
+	}
+	values = append(values, fv...)
 	return &ExecProcess{cli: r.cli, execID: ex.ID, containerID: ins.ID, hj: hj.HijackedResponse, Argv: argv, Redact: values}, nil
 }
 

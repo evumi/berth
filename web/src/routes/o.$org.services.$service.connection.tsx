@@ -6,7 +6,7 @@ import { ApiError, api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { DatabaseConnection, DatabaseCredentials, DatabaseKind, DatabaseView, ExternalAccessResult, PreviewDatabaseMode } from '@/lib/types'
 import { PASSWORD_PLACEHOLDER, isOpenCidr, isValidCidr, localizeUrlTemplate, maskUrlTemplate, reservedPort } from '@/lib/dbconn'
-import { useT } from '@/i18n'
+import { fmtDateTime, useLang, useT } from '@/i18n'
 import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, ErrorState, Mono, Segmented } from '@/components/common'
@@ -106,7 +106,7 @@ function ConnectionTab() {
   // Kept here: the external card remounts with the saved state after a save.
   const [saved, setSaved] = React.useState<ExternalAccessResult | null>(null)
   const ext = conn.data?.external
-  const creds = useCredentials(org, svc.id, env.id, `${env.id}|${ext?.enabled}|${ext?.host}|${ext?.port}`, canWrite)
+  const creds = useCredentials(org, svc.id, env.id, `${env.id}|${ext?.enabled}|${ext?.host}|${ext?.port}|${ext?.tls}`, canWrite)
 
   const add = useMutation({
     mutationFn: (target: string) => api.addLink(org, svc.id, target),
@@ -148,6 +148,7 @@ function ConnectionTab() {
             key={JSON.stringify(conn.data.external)}
             org={org}
             serviceId={svc.id}
+            kind={kind}
             conn={conn.data}
             canWrite={canWrite}
             creds={creds}
@@ -459,6 +460,7 @@ function rowError(t: ReturnType<typeof useT>, rows: string[], i: number): string
 function ExternalCard({
   org,
   serviceId,
+  kind,
   conn,
   canWrite,
   creds,
@@ -467,6 +469,7 @@ function ExternalCard({
 }: {
   org: string
   serviceId: string
+  kind: DatabaseKind
   conn: DatabaseConnection
   canWrite: boolean
   creds: Creds
@@ -477,12 +480,28 @@ function ExternalCard({
   const me = useMe()
   const ext = conn.external
   const [enabled, setEnabled] = React.useState(ext.enabled)
+  const lang = useLang()
+  const [downloading, setDownloading] = React.useState(false)
+  async function downloadCa() {
+    setDownloading(true)
+    try {
+      const pem = await api.externalCaCertificate(org, serviceId)
+      const url = URL.createObjectURL(new Blob([pem], { type: 'application/x-pem-file' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'ca.pem'
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (e) { toastError(t, e) } finally { setDownloading(false) }
+  }
   const [mode, setMode] = React.useState<PortMode>(ext.requested_port ? 'custom' : 'auto')
   const [portText, setPortText] = React.useState(ext.requested_port ? String(ext.requested_port) : '')
   const [rows, setRows] = React.useState<string[]>(ext.allow_cidrs.length ? ext.allow_cidrs : [])
   const [serverErr, setServerErr] = React.useState<{ field: string; message: string } | null>(null)
   const [confirming, setConfirming] = React.useState(false)
   const editable = canWrite && ext.available
+  // External access is TLS-only; kinds without a TLS listener cannot be exposed.
+  const exposable = ext.tls_supported !== false
 
   const port = mode === 'auto' ? 0 : Number(portText)
   const portErr =
@@ -499,7 +518,7 @@ function ExternalCard({
   const rowErrs = rows.map((_, i) => rowError(t, rows, i) ?? (serverErr?.field === `allow_cidrs[${cidrs.indexOf(rows[i]!.trim())}]` && rows[i]!.trim() ? serverErr.message : undefined))
   const invalid = !!portErr || rowErrs.some(Boolean)
 
-  // Toggle and port changes recreate the container; the allowlist alone is applied live.
+  // Access and port changes recreate the container; allowlist-only edits apply live.
   const recreate = enabled !== ext.enabled || (enabled && port !== ext.requested_port)
   const dirty = recreate || cidrs.join('\n') !== ext.allow_cidrs.join('\n')
   const openToAll = enabled && (cidrs.length === 0 || cidrs.some(isOpenCidr))
@@ -524,7 +543,7 @@ function ExternalCard({
 
   function submit() {
     if (invalid || !dirty) return
-    if (recreate) setConfirming(true)
+    if (recreate || (openToAll && cidrs.join('\n') !== ext.allow_cidrs.join('\n'))) setConfirming(true)
     else save.mutate()
   }
 
@@ -549,7 +568,7 @@ function ExternalCard({
             <span>{t.dbConn.enable}</span>
             <Switch
               checked={enabled}
-              disabled={!editable}
+              disabled={!editable || (!exposable && !enabled)}
               onCheckedChange={(v) => {
                 setEnabled(v)
                 setServerErr(null)
@@ -585,7 +604,6 @@ function ExternalCard({
             {!enabled && <p className="font-desc text-base text-description">{t.dbConn.enableHint}</p>}
             {enabled && (
               <>
-                <Callout tone="warn">{t.dbConn.warnPlaintext}</Callout>
                 <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
                   <Field
                     label={t.dbConn.externalPort}
@@ -669,7 +687,19 @@ function ExternalCard({
                   <Info className="mt-px size-3.5 shrink-0" />
                   {t.dbConn.warnSecurityGroup(securityPort)}
                 </p>
-                <div className="flex flex-col gap-1.5 border-t border-border-light pt-4">
+              </>
+            )}
+            <div className="flex flex-col gap-3 border-t border-border-light pt-4" data-testid="db-external-tls">
+              <span className="text-sm font-medium text-title">{t.dbConn.tlsTitle}</span>
+              {exposable ? <p className="font-desc text-xs text-description">{t.dbConn.tlsHint}</p> : <Callout tone="info">{t.dbConn.tlsUnsupported}</Callout>}
+              {ext.tls && <>
+                <Callout tone="info">{t.dbConn.tlsRequired}</Callout>
+                {kind === 'mysql' && <p className="font-desc text-sm text-subtitle" data-testid="db-external-mysql-tls">{t.dbConn.tlsMysql}</p>}
+                {ext.tls_expires_at && <p className="font-desc text-sm text-subtitle">{t.dbConn.tlsExpires(fmtDateTime(lang, ext.tls_expires_at))}</p>}
+                {canWrite && ext.tls_expires_at && <Button size="sm" className="self-start" loading={downloading} onClick={() => void downloadCa()} data-testid="db-external-ca">{t.dbConn.downloadCa}</Button>}
+              </>}
+            </div>
+                <div className="flex flex-col gap-1.5 border-t border-border-light pt-4" data-testid="db-external-allowlist">
                   <span className="text-sm font-medium text-subtitle">{t.dbConn.allowTitle}</span>
                   <p className="font-desc text-xs text-description">{t.dbConn.allowHint}</p>
                   {rows.length > 0 && (
@@ -719,8 +749,6 @@ function ExternalCard({
                     {t.dbConn.warnOpenBody}
                   </Callout>
                 )}
-              </>
-            )}
             {result && <SaveResult org={org} serviceId={serviceId} result={result} />}
           </>
         )}
@@ -736,11 +764,11 @@ function ExternalCard({
       <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
-        title={enabled !== ext.enabled ? t.dbConn.confirmTitle(enabled) : t.dbConn.confirmPortTitle}
+        title={enabled !== ext.enabled ? t.dbConn.confirmTitle(enabled) : openToAll ? t.dbConn.warnOpenTitle : t.dbConn.confirmPortTitle}
         body={
           <>
-            <span className="block">{t.dbConn.warnRecreate}</span>
-            <span className="block">{t.dbConn.confirmBody}</span>
+            {openToAll && <span className="mb-2 block text-warning-fg">{t.dbConn.confirmOpen}</span>}
+            {recreate && <><span className="block">{t.dbConn.warnRecreate}</span><span className="block">{t.dbConn.confirmBody}</span></>}
           </>
         }
         confirmLabel={t.dbConn.confirm}

@@ -81,12 +81,14 @@ type Limiter struct {
 
 	mu      sync.Mutex
 	trusted []netip.Prefix
-	hits    map[key][]time.Time
-	pairs   map[key]*pairState
-	emails  map[key]*capWindow
-	ips     map[key]*capWindow
-	subnets map[key]*capWindow
-	ops     int
+	// trustedFn adds peers the panel resolves at request time (its own ingress nodes).
+	trustedFn func() []netip.Prefix
+	hits      map[key][]time.Time
+	pairs     map[key]*pairState
+	emails    map[key]*capWindow
+	ips       map[key]*capWindow
+	subnets   map[key]*capWindow
+	ops       int
 }
 
 // NewLimiter allows limit events per key per window. now may be nil.
@@ -162,6 +164,16 @@ func ParseTrustedProxies(v string) ([]netip.Prefix, error) {
 func (l *Limiter) SetTrustedProxies(p []netip.Prefix) {
 	l.mu.Lock()
 	l.trusted = append([]netip.Prefix(nil), p...)
+	l.mu.Unlock()
+}
+
+// SetTrustedProxySource adds proxies resolved on every request, next to SetTrustedProxies:
+// the panel's online ingress nodes, whose Traefik forwards panel requests from another host.
+// Without it every client behind such a node shares that node's address. fn runs with the
+// limiter locked and must not call back into it.
+func (l *Limiter) SetTrustedProxySource(fn func() []netip.Prefix) {
+	l.mu.Lock()
+	l.trustedFn = fn
 	l.mu.Unlock()
 }
 
@@ -418,7 +430,15 @@ func LoginKey(r *http.Request, email string) string {
 // ClientIP is the client address of r with the default trusted proxies (loopback).
 func ClientIP(r *http.Request) string { return clientIP(r, DefaultTrustedProxies()) }
 
-func (l *Limiter) clientIPLocked(r *http.Request) string { return clientIP(r, l.trusted) }
+func (l *Limiter) clientIPLocked(r *http.Request) string {
+	trusted := l.trusted
+	if l.trustedFn != nil {
+		if extra := l.trustedFn(); len(extra) > 0 {
+			trusted = append(append(make([]netip.Prefix, 0, len(trusted)+len(extra)), trusted...), extra...)
+		}
+	}
+	return clientIP(r, trusted)
+}
 
 // clientIP is the connection's remote IP, unless that peer is a trusted proxy (Traefik on the
 // same host): then the right-most X-Forwarded-For entry that is not itself a trusted proxy,

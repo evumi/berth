@@ -285,9 +285,11 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		return nil, errors.New("this instance was removed by the panel; it is not started again")
 	}
 
-	if len(req.GetRedact()) > 0 {
+	// Container file contents (database TLS keys) are redacted like RunContainer.redact: the
+	// panel only lists them in r.red, which does not reach this agent's log stream.
+	if vals := append(append([]string(nil), req.GetRedact()...), fileSecrets(req.GetFiles())...); len(vals) > 0 {
 		r.redactMu.Lock()
-		r.redact[req.GetInstanceId()] = append([]string(nil), req.GetRedact()...)
+		r.redact[req.GetInstanceId()] = vals
 		r.redactMu.Unlock()
 	}
 
@@ -346,6 +348,12 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		return nil, fmt.Errorf("inspect container: %w", err)
 	}
 	if ins.Container.State == nil || !ins.Container.State.Running {
+		if err := r.copyFiles(ctx, id, req.GetFiles()); err != nil {
+			if created {
+				_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+			}
+			return nil, err
+		}
 		if _, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
 			if created {
 				// leave nothing half-made behind, so a retry starts clean
@@ -381,6 +389,24 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// copyFiles writes the instance's files into the stopped container before it starts. It is a
+// no-op without files, so containers that have none are not touched.
+func (r *Runtime) copyFiles(ctx context.Context, id string, files []*agentpb.ContainerFile) error {
+	if len(files) == 0 {
+		return nil
+	}
+	tarball, err := filesArchive(files)
+	if err != nil {
+		return err
+	}
+	if _, err := r.cli.CopyToContainer(ctx, id, client.CopyToContainerOptions{
+		DestinationPath: "/", Content: tarball, CopyUIDGID: true,
+	}); err != nil {
+		return fmt.Errorf("copy files into container: %w", err)
+	}
+	return nil
 }
 
 func (r *Runtime) findInstance(ctx context.Context, instanceID string) (string, error) {
@@ -617,7 +643,28 @@ func (r *Runtime) ContainerSecrets(ctx context.Context, containerID string) ([]s
 	r.redactMu.Lock()
 	values := append([]string(nil), r.redact[ins.Config.Labels[LabelInstance]]...)
 	r.redactMu.Unlock()
-	return append(values, envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])...), nil
+	values = append(values, envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])...)
+	fv, err := r.fileSecrets(ctx, ins.ID, ins.Config.Labels[LabelFiles])
+	if err != nil {
+		return nil, err
+	}
+	return append(values, fv...), nil
+}
+
+// fileSecrets returns the contents of the container's files (LabelFiles) for redaction, read
+// back from the container so they survive an agent restart as env values do. Without the label
+// there is nothing to read. A read failure is an error: a stream that could leak the files is
+// not opened.
+func (r *Runtime) fileSecrets(ctx context.Context, containerID, label string) ([]string, error) {
+	if label == "" {
+		return nil, nil
+	}
+	res, err := r.cli.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: FilesDir})
+	if err != nil {
+		return nil, fmt.Errorf("read container files for redaction: %w", err)
+	}
+	defer res.Content.Close()
+	return secretsFromFilesArchive(res.Content, label)
 }
 
 type keyedMutex struct {

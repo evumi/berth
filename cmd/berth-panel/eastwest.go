@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/agentsrv"
@@ -112,8 +113,8 @@ func isControlNode(n core.Node) bool {
 	return false
 }
 
-func newEastWest(st store.Store, srv *agentsrv.Server, log *slog.Logger) *eastwest.Manager {
-	return eastwest.New(st, srv.Registry(), srv.Registry(), eastwest.Config{Log: log.With("component", "eastwest")})
+func newEastWest(st store.Store, srv *agentsrv.Server, disconnectGrace time.Duration, log *slog.Logger) *eastwest.Manager {
+	return eastwest.New(st, srv.Registry(), srv.Registry(), eastwest.Config{DisconnectGrace: disconnectGrace, Log: log.With("component", "eastwest")})
 }
 
 func runEastWest(ctx context.Context, ew *eastwest.Manager) error { return ew.Run(ctx) }

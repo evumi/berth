@@ -13,6 +13,8 @@ import { CodeBlock } from '@/components/code-block'
 import { NodeResourcePanel, resourceCPU, resourceMemory } from '@/components/resources'
 import { ConfirmDialog } from '@/components/confirm'
 import { NodeMemoryBar, NodeMemoryDialog } from '@/components/node-memory'
+import { OfflineReportDialog, OfflineStatus, PanelBackendsCard, TakeOfflineDialog } from '@/components/node-operations'
+import { canBringOnline, canTakeOffline } from '@/lib/node-ops'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, Tile } from '@/components/ui/card'
@@ -201,6 +203,8 @@ function NodesPage() {
   // GET /nodes is platform-admin only; nobody else should poll it every 15 s for a 403.
   const nodes = useQuery({ ...q.nodes(), retry: false, enabled: me.platform_admin })
   const [adding, setAdding] = React.useState(false)
+  const [offlineOf, setOfflineOf] = React.useState<BerthNode | null>(null)
+  const [reportOf, setReportOf] = React.useState<string | null>(null)
   const [removing, setRemoving] = React.useState<BerthNode | null>(null)
   const [editing, setEditing] = React.useState<BerthNode | null>(null)
   const [memoryOf, setMemoryOf] = React.useState<BerthNode | null>(null)
@@ -237,6 +241,7 @@ function NodesPage() {
                 <div className="flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="truncate font-mono text-sm font-medium text-title">{n.name}</span>
                   {n.mesh_relayed && <RelayedBadge />}
+                  <OfflineStatus node={n} onReport={() => setReportOf(n.id)} />
                   {!!n.warnings?.length && (
                     <Tooltip content={n.warnings.map((w) => warningInfo(t, w).title).join(' · ')}>
                       <Badge tone="warn" tabIndex={0} aria-label={t.nodes.warn.count(n.warnings.length)}>
@@ -326,7 +331,7 @@ function NodesPage() {
                 <PenLine />
               </Button>
             </Tooltip>
-            <NodeActionsMenu node={c.row.original} onDrain={() => setDraining(c.row.original)} />
+            <NodeActionsMenu node={c.row.original} onDrain={() => setDraining(c.row.original)} onOffline={() => setOfflineOf(c.row.original)} onReport={() => setReportOf(c.row.original.id)} />
             <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.common.remove} ${c.row.original.name}`} onClick={() => setRemoving(c.row.original)}>
               <Trash2 />
             </Button>
@@ -375,7 +380,10 @@ function NodesPage() {
           <NodeResourcePanel />
           {items.length > 0 && <NodeWarnings nodes={items} />}
           {items.length === 1 && <Callout title={t.nodes.singleTitle}>{t.nodes.singleBody}</Callout>}
-          <PanelEndpointsCard nodes={items} />
+          <div className="grid items-start gap-4 xl:grid-cols-2">
+            <PanelEndpointsCard nodes={items} />
+            <PanelBackendsCard />
+          </div>
           <Card className="min-w-0" data-testid="nodes-list">
             {nodes.isPending ? (
               <TableSkeleton rows={3} cols={5} />
@@ -414,6 +422,8 @@ function NodesPage() {
         </div>
       )}
       <AddNodeDialog open={adding} onOpenChange={setAdding} />
+      {offlineOf && <TakeOfflineDialog key={offlineOf.id} node={offlineOf} onClose={() => setOfflineOf(null)} />}
+      <OfflineReportDialog node={items.find((n) => n.id === reportOf)} onClose={() => setReportOf(null)} />
       <PublicAddressDialog node={editing} onClose={() => setEditing(null)} />
       <NodeMemoryDialog node={memoryOf} onClose={() => setMemoryOf(null)} />
       <ConfirmDialog
@@ -440,9 +450,14 @@ function NodesPage() {
   )
 }
 
-function NodeActionsMenu({ node: n, onDrain }: { node: BerthNode; onDrain: () => void }) {
+function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: BerthNode; onDrain: () => void; onOffline: () => void; onReport: () => void }) {
   const t = useT()
   const qc = useQueryClient()
+  const online = useMutation({
+    mutationFn: () => api.onlineNode(n.id),
+    onSuccess: () => { void qc.invalidateQueries({ queryKey: qk.nodes }); toast(t.nodes.offline.onlineSaved) },
+    onError: (e) => toastError(t, e),
+  })
   const patch = useMutation({
     mutationFn: (body: NodePatch) => api.patchNode(n.id, body),
     onSuccess: () => void qc.invalidateQueries({ queryKey: qk.nodes }),
@@ -456,25 +471,29 @@ function NodeActionsMenu({ node: n, onDrain }: { node: BerthNode; onDrain: () =>
         </Button>
       </MenuTrigger>
       <MenuContent align="end" className="w-64">
-        <MenuItem disabled={patch.isPending} onSelect={() => patch.mutate({ worker: !n.worker })}>
+        <MenuItem disabled={patch.isPending || !!n.offline_state} onSelect={() => patch.mutate({ worker: !n.worker })}>
           <Server />
           {t.nodes.actions.worker}
           {n.worker && <Check className="ml-auto" />}
         </MenuItem>
-        <MenuItem disabled={patch.isPending} onSelect={() => patch.mutate({ builder: !n.builder })}>
+        <MenuItem disabled={patch.isPending || !!n.offline_state} onSelect={() => patch.mutate({ builder: !n.builder })}>
           <Hammer />
           {t.nodes.actions.builder}
           {n.builder && <Check className="ml-auto" />}
         </MenuItem>
-        <MenuItem disabled={patch.isPending} onSelect={() => patch.mutate({ cordoned: !n.cordoned })}>
+        <MenuItem disabled={patch.isPending || !!n.offline_state} onSelect={() => patch.mutate({ cordoned: !n.cordoned })}>
           <Ban />
           {n.cordoned ? t.nodes.actions.uncordon : t.nodes.actions.cordon}
         </MenuItem>
         <MenuSeparator />
-        <MenuItem onSelect={onDrain}>
+        <MenuItem disabled={!!n.offline_state} onSelect={onDrain}>
           <Shuffle />
           {t.nodes.actions.drain}
         </MenuItem>
+        <MenuSeparator />
+        <MenuItem disabled={!canTakeOffline(n.offline_state) || online.isPending} onSelect={onOffline}><Ban />{t.nodes.offline.take}</MenuItem>
+        {canBringOnline(n.offline_state) && <MenuItem disabled={online.isPending} onSelect={() => online.mutate()}><Check />{t.nodes.offline.online}</MenuItem>}
+        {!!n.offline_state && <MenuItem onSelect={onReport}><Activity />{t.nodes.offline.report}</MenuItem>}
       </MenuContent>
     </Menu>
   )

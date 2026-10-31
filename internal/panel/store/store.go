@@ -70,6 +70,10 @@ type SystemStore interface {
 	// worker, builder or cordoned, so an agent reconnecting cannot undo the change. Missing
 	// node: core.ErrNotFound.
 	SetNodeScheduling(ctx context.Context, id string, s NodeScheduling) error
+	// SetNodeOffline stores where taking the node out of service stands (state, safe error,
+	// time it was requested; nil clears it) and writes nothing else. UpsertNode and
+	// UpdateNodeIfSerial never write these columns. Missing node: core.ErrNotFound.
+	SetNodeOffline(ctx context.Context, id string, state core.NodeOfflineState, errMsg string, at *time.Time) error
 	// SetNodeWarning adds (on) or removes one warning of the node and writes nothing else, so
 	// it never undoes a concurrent status, address or Hello write. Missing node: core.ErrNotFound.
 	SetNodeWarning(ctx context.Context, id, warning string, on bool) error

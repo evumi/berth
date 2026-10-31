@@ -45,7 +45,8 @@ func toNodeMemory(p store.NodeMetricPoint) nodeMemory {
 
 type nodeWithMemory struct {
 	core.Node
-	Memory *nodeMemory `json:"memory"`
+	Memory        *nodeMemory           `json:"memory"`
+	OfflineReport *deploy.OfflineReport `json:"offline_report,omitempty"`
 }
 
 func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +67,7 @@ func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
 			n.Warnings = []string{} // documented as always an array
 		}
 		out[i] = nodeWithMemory{Node: n}
+		s.addOfflineReport(&out[i])
 		if p, ok := latest[n.ID]; ok {
 			m := toNodeMemory(p)
 			out[i].Memory = &m

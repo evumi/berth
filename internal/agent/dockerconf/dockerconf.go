@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/evumi/berth/internal/agent/atomicfile"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -231,54 +232,16 @@ func Apply(daemonJSONPath, name, runtimePath string, remove, dryRun bool) (Resul
 			return Result{}, fmt.Errorf("write backup: %w", err)
 		}
 	}
-	if err := writeFileAtomic(daemonJSONPath, res.JSON, mode, uid, gid, haveOwner); err != nil {
-		return Result{}, err
+	var werr error
+	if haveOwner {
+		werr = atomicfile.WriteOwned(daemonJSONPath, res.JSON, mode, uid, gid)
+	} else {
+		werr = atomicfile.Write(daemonJSONPath, res.JSON, mode)
+	}
+	if werr != nil {
+		return Result{}, werr
 	}
 	return res, nil
-}
-
-// writeFileAtomic writes data to path via a temp file in the same directory, so a reader (or a
-// crash) never sees a partial daemon.json.
-func writeFileAtomic(path string, data []byte, mode fs.FileMode, uid, gid int, haveOwner bool) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	tmp := f.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			f.Close()
-			os.Remove(tmp)
-		}
-	}()
-	if err := f.Chmod(mode); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if haveOwner {
-		if err := f.Chown(uid, gid); err != nil {
-			return fmt.Errorf("write %s: %w", path, err)
-		}
-	}
-	if _, err := f.Write(data); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	ok = true
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync() // not every filesystem supports it; the rename is already durable either way
-		d.Close()
-	}
-	return nil
 }
 
 // CheckRuntime reports whether Docker loaded the named runtime. For runsc it also checks

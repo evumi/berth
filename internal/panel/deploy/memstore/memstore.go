@@ -367,6 +367,25 @@ func (y *system) SetNodeScheduling(ctx context.Context, id string, sc store.Node
 	return nil
 }
 
+// SetNodeOffline stores the admin's out-of-service state of a node.
+func (y *system) SetNodeOffline(ctx context.Context, id string, state core.NodeOfflineState, errMsg string, at *time.Time) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[id]
+	if !ok {
+		return notFound("node", id)
+	}
+	n.OfflineState, n.OfflineError = state, errMsg
+	if at == nil {
+		n.OfflineAt = nil
+	} else {
+		t := *at
+		n.OfflineAt = &t
+	}
+	return nil
+}
+
 // DeleteNode removes a node row.
 func (y *system) DeleteNode(ctx context.Context, id string) error {
 	s := y.st()

@@ -55,9 +55,13 @@ type Deps struct {
 	Drainer       NodeDrainer
 	// PanelEndpoints: nil hides the agent endpoint list (503).
 	PanelEndpoints PanelEndpoints
-	Certs          core.CertRequester
-	Routes         core.RouteRefresher
-	Stopper        core.ServiceStopper
+	// PanelBackends: nil hides the panel HTTP backend list (503).
+	PanelBackends PanelBackends
+	// NodeOffline: nil makes taking a node out of service unavailable (503).
+	NodeOffline NodeOfflineManager
+	Certs       core.CertRequester
+	Routes      core.RouteRefresher
+	Stopper     core.ServiceStopper
 	// OAuth is the OpenID Provider behind CLI sign-in. Nil: the consent API answers 503.
 	OAuth OAuthService
 	// Teardown deletes services and projects with everything they run and store (the
@@ -88,6 +92,9 @@ type Deps struct {
 	// as returned by auth.ParseTrustedProxies (which always keeps loopback unless "none").
 	// Nil: loopback only (Traefik on the same host); empty and non-nil: no proxy is trusted.
 	TrustedProxies []netip.Prefix
+	// TrustedProxySource adds proxies the panel resolves at request time (the mesh addresses
+	// of its online ingress nodes, see cmd/berth-panel) to TrustedProxies. Nil: none.
+	TrustedProxySource func() []netip.Prefix
 	// DeviceKey signs known-device cookies (auth.DeviceKey of the master key), which exempt a
 	// browser that logged in before from the per-email login cap. Nil: a random key per
 	// process, so the cookies stop counting after a restart.
@@ -205,6 +212,9 @@ func newServer(d Deps) *server {
 	if d.TrustedProxies != nil {
 		s.limiter.SetTrustedProxies(d.TrustedProxies)
 	}
+	if d.TrustedProxySource != nil {
+		s.limiter.SetTrustedProxySource(d.TrustedProxySource)
+	}
 	if len(s.d.DeviceKey) == 0 {
 		k, _ := auth.NewToken()
 		s.d.DeviceKey = auth.DeviceKey([]byte(k))
@@ -288,8 +298,12 @@ func (s *server) routes() http.Handler {
 				r.Post("/join-tokens", s.createJoinToken)
 				r.Get("/panel-endpoints", s.getPanelEndpoints)
 				r.Put("/panel-endpoints", s.putPanelEndpoints)
+				r.Get("/panel-backends", s.getPanelBackends)
+				r.Put("/panel-backends", s.putPanelBackends)
 				r.Patch("/{node}", s.patchNode)
 				r.Post("/{node}/drain", s.drainNode)
+				r.Post("/{node}/offline", s.takeNodeOffline)
+				r.Post("/{node}/online", s.bringNodeOnline)
 				r.Delete("/{node}", s.deleteNode)
 			})
 			r.Route("/updates", func(r chi.Router) {

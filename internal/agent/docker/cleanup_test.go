@@ -65,12 +65,14 @@ func TestRemovableStopped(t *testing.T) {
 
 func TestServiceVolumeForm(t *testing.T) {
 	for name, want := range map[string]bool{
-		"berth-org_a1-svc_b2-env_c3-data":      true,
-		"berth-org_a1-svc_b2-env_c3-":          false,
-		"berth-buildkit-org_a1-state-rootless": false,
-		"berth-registry-data":                  false,
-		"berth-org_a1-svc_b2-data":             false,
-		"other-org_a1-svc_b2-env_c3-data":      false,
+		"berth-org_a1-svc_b2-env_c3-data":                          true,
+		"berth-org_a1-svc_abc123_def456-env_c3-data":               true,
+		"berth-org_a1-svc_abc123_def456-env_resources_prj123-data": true,
+		"berth-org_a1-svc_b2-env_c3-":                              false,
+		"berth-buildkit-org_a1-state-rootless":                     false,
+		"berth-registry-data":                                      false,
+		"berth-org_a1-svc_b2-data":                                 false,
+		"other-org_a1-svc_b2-env_c3-data":                          false,
 	} {
 		if got := serviceVolumeRE.MatchString(name); got != want {
 			t.Errorf("%s: %v, want %v", name, got, want)

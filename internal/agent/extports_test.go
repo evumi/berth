@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strconv"
 	"strings"
@@ -72,7 +73,10 @@ func TestListensOn(t *testing.T) {
 	}
 }
 
-type fakeExtProxies struct{ prepared int }
+type fakeExtProxies struct {
+	prepared int
+	err      error
+}
 
 func (f *fakeExtProxies) Apply(context.Context, *agentpb.ApplyEnvProxies) (*agentpb.EnvProxiesResult, string, error) {
 	return &agentpb.EnvProxiesResult{}, "", nil
@@ -80,7 +84,7 @@ func (f *fakeExtProxies) Apply(context.Context, *agentpb.ApplyEnvProxies) (*agen
 func (f *fakeExtProxies) Isolation() (bool, string) { return true, "" }
 func (f *fakeExtProxies) PrepareExternal(context.Context, string, string, []*agentpb.ExternalPort) (func(), error) {
 	f.prepared++
-	return func() {}, nil
+	return func() {}, f.err
 }
 func (f *fakeExtProxies) SetExternalAllowlist(context.Context, *agentpb.SetExternalAllowlist) error {
 	return nil
@@ -110,5 +114,30 @@ func TestRunRefusesOwnExternalPort(t *testing.T) {
 	msg.GetRun().ExternalPorts[0].HostPort = 25432
 	if res := d.run(context.Background(), "r2", msg); !res.GetOk() || ep.prepared != 1 {
 		t.Fatalf("free port: %v", res)
+	}
+}
+
+// A restricted port whose rules could not be written never reaches RunContainer; an open
+// port still starts with the error as a warning.
+func TestRunRefusesUnenforcedAllowlist(t *testing.T) {
+	rt := &fakeRuntime{}
+	d := newTestDispatcher(t, rt, &sink{})
+	d.envProxies = &fakeExtProxies{err: errors.New("iptables lock timeout")}
+	d.extPorts = &externalPortGuard{listening: func(int) (bool, error) { return false, nil }}
+	for i, tc := range []struct {
+		port  *agentpb.ExternalPort
+		start bool
+	}{
+		{&agentpb.ExternalPort{HostPort: 25432, ContainerPort: 5432, AllowCidrs: []string{"203.0.113.0/24"}}, false},
+		{&agentpb.ExternalPort{HostPort: 25432, ContainerPort: 5432, Closed: true}, false},
+		{&agentpb.ExternalPort{HostPort: 25432, ContainerPort: 5432}, true},
+	} {
+		before := rt.runs.Load()
+		msg := runMsg("r"+strconv.Itoa(i), "ins_db")
+		msg.GetRun().ExternalPorts = []*agentpb.ExternalPort{tc.port}
+		res := d.run(context.Background(), "r"+strconv.Itoa(i), msg)
+		if started := rt.runs.Load() > before; res.GetOk() != tc.start || started != tc.start {
+			t.Fatalf("%d: result %v started %v", i, res, started)
+		}
 	}
 }

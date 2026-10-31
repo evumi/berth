@@ -40,12 +40,32 @@ http:
         - berth-hdr-svc_api-env_p
       service: svc-svc_api-env_p
       tls: {}
+    dom-dom_a-read:
+      entryPoints:
+        - websecure
+      rule: Host(`api.example.org`) && (Method(`GET`) || Method(`HEAD`))
+      middlewares:
+        - berth-errors
+        - berth-retry
+        - berth-hdr-svc_api-env_p
+      service: svc-svc_api-env_p
+      tls: {}
     dom-dom_b:
       entryPoints:
         - websecure
       rule: Host(`web-production.acme.apps.example.com`)
       middlewares:
         - berth-errors
+        - berth-hdr-svc_web-env_p-nx
+      service: svc-svc_web-env_p
+      tls: {}
+    dom-dom_b-read:
+      entryPoints:
+        - websecure
+      rule: Host(`web-production.acme.apps.example.com`) && (Method(`GET`) || Method(`HEAD`))
+      middlewares:
+        - berth-errors
+        - berth-retry
         - berth-hdr-svc_web-env_p-nx
       service: svc-svc_web-env_p
       tls: {}
@@ -93,12 +113,16 @@ http:
       redirectScheme:
         scheme: https
         permanent: true
+    berth-retry:
+      retry:
+        attempts: 2
+        initialInterval: 100ms
     berth-robots-nx:
       headers:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-fb09d465d706156fb403242a044428bd8650aee3f8abb88e62ac683248936bbd:
+    berth-config-09e5722c68a1674755d428e06d55db1ba9bd52dbd5d0ffdd2562f3c08815d6eb:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1
@@ -120,12 +144,14 @@ http:
         servers:
           - url: http://127.0.0.1:32010
         passHostHeader: true
+        serversTransport: berth-backends
     svc-svc_api-env_p-w90:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:32011
           - url: http://127.0.0.1:32012
         passHostHeader: true
+        serversTransport: berth-backends
     svc-svc_web-env_p:
       loadBalancer:
         servers:
@@ -136,6 +162,11 @@ http:
           path: /healthz
           interval: 10s
           timeout: 3s
+        serversTransport: berth-backends
+  serversTransports:
+    berth-backends:
+      forwardingTimeouts:
+        dialTimeout: 3s
 tls:
   certificates:
     - certFile: ${BERTH_CERT_DIR}/crt_panel.crt

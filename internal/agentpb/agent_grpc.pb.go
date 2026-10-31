@@ -127,8 +127,10 @@ var EnrollService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	AgentService_Connect_FullMethodName = "/berth.agent.v1.AgentService/Connect"
-	AgentService_Renew_FullMethodName   = "/berth.agent.v1.AgentService/Renew"
+	AgentService_Connect_FullMethodName       = "/berth.agent.v1.AgentService/Connect"
+	AgentService_Renew_FullMethodName         = "/berth.agent.v1.AgentService/Renew"
+	AgentService_SendVolume_FullMethodName    = "/berth.agent.v1.AgentService/SendVolume"
+	AgentService_ReceiveVolume_FullMethodName = "/berth.agent.v1.AgentService/ReceiveVolume"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -139,6 +141,13 @@ type AgentServiceClient interface {
 	Connect(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[AgentMessage, PanelMessage], error)
 	// Certificate rotation before expiry, authenticated by the current client certificate.
 	Renew(ctx context.Context, in *RenewRequest, opts ...grpc.CallOption) (*RenewResponse, error)
+	// Volume transfer between nodes (node offline, ARCHITECTURE "Taking a node offline"). The
+	// panel pairs one SendVolume (source agent, after ExportVolume) with one ReceiveVolume
+	// (target agent, after ImportVolume) by transfer_id; the client certificate must name the
+	// node the transfer was issued to. Separate HTTP/2 streams, so bulk data never queues behind
+	// the Connect stream's commands and heartbeats.
+	SendVolume(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[VolumeChunk, VolumeSendAck], error)
+	ReceiveVolume(ctx context.Context, in *ReceiveVolumeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[VolumeChunk], error)
 }
 
 type agentServiceClient struct {
@@ -172,6 +181,38 @@ func (c *agentServiceClient) Renew(ctx context.Context, in *RenewRequest, opts .
 	return out, nil
 }
 
+func (c *agentServiceClient) SendVolume(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[VolumeChunk, VolumeSendAck], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AgentService_ServiceDesc.Streams[1], AgentService_SendVolume_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[VolumeChunk, VolumeSendAck]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_SendVolumeClient = grpc.ClientStreamingClient[VolumeChunk, VolumeSendAck]
+
+func (c *agentServiceClient) ReceiveVolume(ctx context.Context, in *ReceiveVolumeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[VolumeChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AgentService_ServiceDesc.Streams[2], AgentService_ReceiveVolume_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ReceiveVolumeRequest, VolumeChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_ReceiveVolumeClient = grpc.ServerStreamingClient[VolumeChunk]
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
@@ -180,6 +221,13 @@ type AgentServiceServer interface {
 	Connect(grpc.BidiStreamingServer[AgentMessage, PanelMessage]) error
 	// Certificate rotation before expiry, authenticated by the current client certificate.
 	Renew(context.Context, *RenewRequest) (*RenewResponse, error)
+	// Volume transfer between nodes (node offline, ARCHITECTURE "Taking a node offline"). The
+	// panel pairs one SendVolume (source agent, after ExportVolume) with one ReceiveVolume
+	// (target agent, after ImportVolume) by transfer_id; the client certificate must name the
+	// node the transfer was issued to. Separate HTTP/2 streams, so bulk data never queues behind
+	// the Connect stream's commands and heartbeats.
+	SendVolume(grpc.ClientStreamingServer[VolumeChunk, VolumeSendAck]) error
+	ReceiveVolume(*ReceiveVolumeRequest, grpc.ServerStreamingServer[VolumeChunk]) error
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -195,6 +243,12 @@ func (UnimplementedAgentServiceServer) Connect(grpc.BidiStreamingServer[AgentMes
 }
 func (UnimplementedAgentServiceServer) Renew(context.Context, *RenewRequest) (*RenewResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Renew not implemented")
+}
+func (UnimplementedAgentServiceServer) SendVolume(grpc.ClientStreamingServer[VolumeChunk, VolumeSendAck]) error {
+	return status.Error(codes.Unimplemented, "method SendVolume not implemented")
+}
+func (UnimplementedAgentServiceServer) ReceiveVolume(*ReceiveVolumeRequest, grpc.ServerStreamingServer[VolumeChunk]) error {
+	return status.Error(codes.Unimplemented, "method ReceiveVolume not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
 func (UnimplementedAgentServiceServer) testEmbeddedByValue()                      {}
@@ -242,6 +296,24 @@ func _AgentService_Renew_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AgentService_SendVolume_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(AgentServiceServer).SendVolume(&grpc.GenericServerStream[VolumeChunk, VolumeSendAck]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_SendVolumeServer = grpc.ClientStreamingServer[VolumeChunk, VolumeSendAck]
+
+func _AgentService_ReceiveVolume_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ReceiveVolumeRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(AgentServiceServer).ReceiveVolume(m, &grpc.GenericServerStream[ReceiveVolumeRequest, VolumeChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_ReceiveVolumeServer = grpc.ServerStreamingServer[VolumeChunk]
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -260,6 +332,16 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 			Handler:       _AgentService_Connect_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
+		},
+		{
+			StreamName:    "SendVolume",
+			Handler:       _AgentService_SendVolume_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "ReceiveVolume",
+			Handler:       _AgentService_ReceiveVolume_Handler,
+			ServerStreams: true,
 		},
 	},
 	Metadata: "agent/v1/agent.proto",

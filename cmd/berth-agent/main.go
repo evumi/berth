@@ -24,6 +24,7 @@ import (
 	"github.com/evumi/berth/internal/agent"
 	"github.com/evumi/berth/internal/agent/build"
 	"github.com/evumi/berth/internal/agent/dockerconf"
+	"github.com/evumi/berth/internal/agent/handover"
 	"github.com/evumi/berth/internal/debugsrv"
 	"github.com/evumi/berth/internal/selfupdate"
 )
@@ -128,6 +129,9 @@ func run(ctx context.Context, args []string) error {
 	// ---- edge proxy (preview protection and toolbar; owner: agent-runtime) ----
 	fs.StringVar(&cfg.EdgeAddr, "edge", "", "loopback address of the edge proxy for protected and toolbar hostnames, ingress nodes (default 127.0.0.1:18090; off disables it: protected hostnames then answer 503 on this node and toolbars are not injected)")
 	// ---- end edge ----
+	// ---- panel relay (owner: agent-runtime) ----
+	fs.StringVar(&cfg.PanelRelayAddr, "panel-relay", "", "loopback address of the panel relay, ingress nodes (default 127.0.0.1:18091; off disables)")
+	// ---- end panel relay ----
 	// ---- project config (owner: agent-runtime) ----
 	configPort := fs.String("config-port", "7300", "port of the project config listener on every environment bridge's gateway (BERTH_CONFIG_URL); off disables it (apps then read the panel's /v1/config)")
 	kvPort := fs.String("kv-port", "7301", "port of the project KV proxy (BERTH_KV_URL) on every environment bridge's gateway; off disables it (needs the config listener)")
@@ -202,6 +206,12 @@ func run(ctx context.Context, args []string) error {
 			return xerr
 		}
 		cfg.Logger.Info("restarting with the new agent binary", "supervised", selfupdate.Supervised())
+		// Replace the process in place (same PID, so systemd keeps tracking it) and hand the
+		// loopback listeners over; exiting would leave them closed for RestartSec.
+		if handover.Supported {
+			xerr = handover.Exec(exe)
+			cfg.Logger.Warn("in-place restart failed; exiting for the supervisor instead", "err", xerr)
+		}
 		return selfupdate.Restart(exe)
 	}
 	if errors.Is(err, agent.ErrNotEnrolled) {

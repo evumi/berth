@@ -1218,10 +1218,21 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 	r.mu.Unlock()
 	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.New = ids })
 
+	// Refuse the node before anything is reserved for the instance: a start the admin fence
+	// turns down must not leave an external-port hold or a reissued certificate behind.
+	if err := r.checkStartNode(ctx, node.ID); err != nil {
+		inst.State = core.InstanceFailed
+		_ = r.os.UpdateInstance(context.WithoutCancel(ctx), inst)
+		return inst, err
+	}
 	var extPorts []*agentpb.ExternalPort
 	var err error
 	if spec.external {
 		extPorts, err = r.externalPorts(ctx, node)
+	}
+	var files []*agentpb.ContainerFile
+	if err == nil {
+		files, err = r.externalTLS(ctx, node, extPorts)
 	}
 	if err == nil {
 		err = r.holdExternal(ctx, inst, node, extPorts)
@@ -1230,6 +1241,15 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		inst.State = core.InstanceFailed
 		_ = r.os.UpdateInstance(context.WithoutCancel(ctx), inst)
 		return inst, err
+	}
+	if spec.external {
+		env = maps.Clone(env)
+		env["BERTH_EXTERNAL_TLS_FINGERPRINT"] = tlsFingerprint(len(files) > 0, func() string {
+			if r.ext != nil {
+				return r.ext.TLSCertPEM
+			}
+			return ""
+		}())
 	}
 	r.logf(ctx, "Creating instance %s on node %s…", shortInstance(inst.ID), nodeName(node))
 	cctx, cancel := context.WithTimeout(ctx, r.o.cfg.RunTimeout)
@@ -1244,7 +1264,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		ContainerPort: int32(r.svc.Port), CpuMilli: int32(spec.resources.CPUMilli), MemoryMb: int32(spec.resources.MemoryMB),
 		CpuRequestMilli: int32(spec.resources.CPURequest()),
 		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
-		RegistryAuth: spec.auth, ExternalPorts: extPorts, LogMaxBytes: r.o.logMaxBytes(cctx),
+		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, LogMaxBytes: r.o.logMaxBytes(cctx),
 	}}})
 	if err != nil {
 		// The agent may still be creating the container (the panel stopped waiting: a cancel,

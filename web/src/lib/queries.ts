@@ -2,6 +2,7 @@ import { queryOptions } from '@tanstack/react-query'
 import { api, ApiError } from './api'
 import type { ProjectCapabilities, ServiceEnvStatus, ServiceWithStatus } from './types'
 import { pollInterval } from './updates'
+import { nodesPollInterval } from './node-ops'
 
 // One key prefix per resource so mutations can invalidate precisely.
 export const qk = {
@@ -57,6 +58,7 @@ export const qk = {
   nodes: ['nodes'] as const,
   nodeResources: ['nodes', 'resources'] as const,
   panelEndpoints: ['nodes', 'panel-endpoints'] as const,
+  panelBackends: ['nodes', 'panel-backends'] as const,
   nodeMetrics: (node: string, since: string) => ['nodes', node, 'metrics', since] as const,
   updates: ['updates'] as const,
   nodeCleanup: ['platform', 'node-cleanup'] as const,
@@ -169,8 +171,14 @@ export const q = {
   githubRepos: (org: string) =>
     queryOptions({ queryKey: qk.githubRepos(org), queryFn: () => api.githubRepos(org), staleTime: 60_000, retry: false }),
   nodeResources: () => queryOptions({ queryKey: qk.nodeResources, queryFn: api.nodeResources, refetchInterval: 15_000 }),
-  nodes: () => queryOptions({ queryKey: qk.nodes, queryFn: api.nodes, refetchInterval: 15_000 }),
+  nodes: () =>
+    queryOptions({
+      queryKey: qk.nodes,
+      queryFn: api.nodes,
+      refetchInterval: (query) => nodesPollInterval(query.state.data?.items),
+    }),
   panelEndpoints: () => queryOptions({ queryKey: qk.panelEndpoints, queryFn: api.panelEndpoints, refetchInterval: 15_000 }),
+  panelBackends: () => queryOptions({ queryKey: qk.panelBackends, queryFn: api.panelBackends }),
   nodeMetrics: (node: string, since: string) =>
     queryOptions({ queryKey: qk.nodeMetrics(node, since), queryFn: () => api.nodeMetrics(node, since), refetchInterval: 60_000 }),
   // Platform admins only. Polls fast while an upgrade runs and while the panel restarts itself

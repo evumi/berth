@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/eastwest"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/redact"
@@ -49,7 +51,9 @@ type dispatcher struct {
 
 	exec *execManager // interactive terminals; nil: refused
 
-	edge EdgeApplier // ingress edge proxy; nil: no edge on this node
+	edge    EdgeApplier       // ingress edge proxy; nil: no edge on this node
+	relay   PanelRelayApplier // ingress panel relay; nil: unavailable
+	routeMu sync.Mutex        // orders edge, relay and Traefik together
 
 	extPorts *externalPortGuard // refuses external ports the node uses; nil: not checked
 
@@ -59,9 +63,12 @@ type dispatcher struct {
 
 	updater *selfUpdater // UpdateAgent (self-update); nil: refused
 
-	browse  DatabaseBrowser
-	control DatabaseController // DatabaseControl (clustered database replication); nil: refused
-	valkey  ValkeyRunner       // ValkeyExec (project Valkey admin commands); nil: refused
+	browse    DatabaseBrowser
+	control   DatabaseController // DatabaseControl (clustered database replication); nil: refused
+	valkey    ValkeyRunner       // ValkeyExec (project Valkey admin commands); nil: refused
+	volumes   *volumeRunner
+	exportSem chan struct{}
+	importSem chan struct{}
 
 	// One-off jobs (RunJob) and HTTP deliveries (InvokeHTTP) get their own slots: a job may run
 	// for hours and must not hold a command slot. nil: they share cmdSem (tests).
@@ -163,6 +170,10 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			sem, ctx = d.logSem, sessCtx
 		}
 		switch msg.GetCmd().(type) {
+		case *agentpb.PanelMessage_ExportVolume:
+			sem, ctx = d.exportSem, sessCtx
+		case *agentpb.PanelMessage_ImportVolume:
+			sem, ctx = d.importSem, sessCtx
 		case *agentpb.PanelMessage_RunJob:
 			if d.jobSem != nil {
 				sem = d.jobSem
@@ -350,8 +361,12 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			}
 			done, err := ext.PrepareExternal(ctx, req.GetInstanceId(), req.GetNetwork(), req.GetExternalPorts())
 			if err != nil {
-				// The container still starts; the node reports the allowlist as not enforced.
-				d.log.Warn("external port allowlist not written before start", "instance", req.GetInstanceId(), "err", err)
+				if slices.ContainsFunc(req.GetExternalPorts(), eastwest.Restricted) {
+					// Publishing without the rules would admit every source.
+					done()
+					return fail(fmt.Errorf("external port allowlist: %w", err), red)
+				}
+				d.log.Warn("external port rules not written before start", "instance", req.GetInstanceId(), "err", err)
 			}
 			defer done()
 		}
@@ -387,6 +402,26 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_NodeCleanup:
 		return d.nodeCleanup(ctx, c.NodeCleanup)
+
+	case *agentpb.PanelMessage_ExportVolume:
+		if d.volumes == nil {
+			return &agentpb.CommandResult{Error: "volume transfers are not available on this node"}
+		}
+		out, err := d.volumes.Export(ctx, c.ExportVolume)
+		if err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_VolumeTransfer{VolumeTransfer: out}}
+
+	case *agentpb.PanelMessage_ImportVolume:
+		if d.volumes == nil {
+			return &agentpb.CommandResult{Error: "volume transfers are not available on this node"}
+		}
+		out, err := d.volumes.Import(ctx, c.ImportVolume)
+		if err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_VolumeTransfer{VolumeTransfer: out}}
 
 	case *agentpb.PanelMessage_RemoveOrphanVolume:
 		nc, okNC := d.rt.(NodeCleaner)
@@ -488,6 +523,17 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Health{Health: h}}
 
 	case *agentpb.PanelMessage_Routes:
+		d.routeMu.Lock()
+		defer d.routeMu.Unlock()
+		if d.routes == nil || c.Routes.GetVersion() == "" {
+			return fail(errors.New("route writer and version are required"), nil)
+		}
+		if err := ctx.Err(); err != nil {
+			return fail(err, nil)
+		}
+		if err := d.applyRelay(c.Routes); err != nil {
+			return fail(err, nil)
+		}
 		if err := d.applyEdge(c.Routes); err != nil {
 			return fail(err, nil)
 		}

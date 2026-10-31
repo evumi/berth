@@ -36,7 +36,8 @@ type fakeAgents struct {
 	running map[string]bool // container id -> running
 	// primaries: containers started as or promoted to a database primary.
 	primaries   map[string]bool
-	legacyBuild map[string]bool // agents that did not advertise preview cache isolation
+	tlsPrints   map[string]string // container: BERTH_EXTERNAL_TLS_FINGERPRINT it started with
+	legacyBuild map[string]bool   // agents that did not advertise preview cache isolation
 	offline     map[string]bool
 	// hook may answer a command itself (handled=true).
 	hook func(node string, m *agentpb.PanelMessage) (res *agentpb.CommandResult, err error, handled bool)
@@ -47,7 +48,7 @@ type fakeAgents struct {
 }
 
 func newFakeAgents(t *testing.T) *fakeAgents {
-	return &fakeAgents{t: t, port: 32000, subs: map[string][]chan *agentpb.LogChunk{}, running: map[string]bool{}, offline: map[string]bool{}, primaries: map[string]bool{}}
+	return &fakeAgents{t: t, port: 32000, subs: map[string][]chan *agentpb.LogChunk{}, running: map[string]bool{}, offline: map[string]bool{}, primaries: map[string]bool{}, tlsPrints: map[string]string{}}
 }
 
 func (f *fakeAgents) setHook(h func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool)) {
@@ -102,6 +103,9 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 	if r := m.GetRun(); r != nil && r.GetEnv()["BERTH_ROLE"] == "primary" {
 		f.primaries["ctr-"+r.GetInstanceId()] = true
 	}
+	if r := m.GetRun(); r != nil {
+		f.tlsPrints["ctr-"+r.GetInstanceId()] = r.GetEnv()["BERTH_EXTERNAL_TLS_FINGERPRINT"]
+	}
 	off := f.offline[node]
 	hook := f.hook
 	f.mu.Unlock()
@@ -140,6 +144,10 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 			r.Role = "primary"
 		case "proxy_config":
 			r = &agentpb.DatabaseControlResult{Position: databases.ProxyConfigVersion(c.DatabaseControl.GetKind())}
+		case "external_tls_config":
+			f.mu.Lock()
+			r = &agentpb.DatabaseControlResult{Position: f.tlsPrints[c.DatabaseControl.GetContainerId()]}
+			f.mu.Unlock()
 		case "status":
 			f.mu.Lock()
 			if f.primaries[c.DatabaseControl.GetContainerId()] {
@@ -269,8 +277,10 @@ func (fakeSecrets) Resolve(ctx context.Context, os store.OrgStore, env, svc stri
 func (fakeSecrets) ResolveBuild(ctx context.Context, os store.OrgStore, env, svc string) (map[string]string, []string, error) {
 	return map[string]string{"NPM_TOKEN": buildSecret}, []string{buildSecret}, nil
 }
-func (fakeSecrets) OpenCertKey(id string, c, n []byte) ([]byte, error)      { return c, nil }
-func (fakeSecrets) SealCertKey(id string, p []byte) ([]byte, []byte, error) { return p, nil, nil }
+func (fakeSecrets) OpenCertKey(id string, c, n []byte) ([]byte, error) { return c, nil }
+func (fakeSecrets) SealCertKey(id string, p []byte) ([]byte, []byte, error) {
+	return p, make([]byte, 12), nil
+}
 
 type tenv struct {
 	t       *testing.T
@@ -323,6 +333,8 @@ func (e *tenv) start(opts ...envOpt) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	// External access is TLS-only, so every agent here supports the certificate files.
+	o.SetExternalTLSDependencies(filesCapability(true), func(core.Node) string { return "198.51.100.1" })
 	ctx, cancel := context.WithCancel(context.Background())
 	e.o, e.cancel, e.done = o, cancel, make(chan struct{})
 	go func() { _ = o.Run(ctx); close(e.done) }()

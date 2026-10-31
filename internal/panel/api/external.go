@@ -59,17 +59,21 @@ type internalConn struct {
 }
 
 type externalConn struct {
-	Available         bool     `json:"available"`
-	Enabled           bool     `json:"enabled"`
-	RequestedPort     int      `json:"requested_port"`
-	Port              int      `json:"port"`
-	AllowCIDRs        []string `json:"allow_cidrs"`
-	OpenToAll         bool     `json:"open_to_all"`
-	Host              string   `json:"host"`
-	HostSource        string   `json:"host_source"`
-	NodeID            string   `json:"node_id"`
-	URLTemplate       string   `json:"url_template"`
-	AllowlistEnforced *bool    `json:"allowlist_enforced"`
+	TLS               bool       `json:"tls"`
+	TLSSupported      bool       `json:"tls_supported"`
+	TLSRequired       bool       `json:"tls_required"`
+	TLSExpiresAt      *time.Time `json:"tls_expires_at"`
+	Available         bool       `json:"available"`
+	Enabled           bool       `json:"enabled"`
+	RequestedPort     int        `json:"requested_port"`
+	Port              int        `json:"port"`
+	AllowCIDRs        []string   `json:"allow_cidrs"`
+	OpenToAll         bool       `json:"open_to_all"`
+	Host              string     `json:"host"`
+	HostSource        string     `json:"host_source"`
+	NodeID            string     `json:"node_id"`
+	URLTemplate       string     `json:"url_template"`
+	AllowlistEnforced *bool      `json:"allowlist_enforced"`
 	// AllowlistError is a fixed message for AllowlistErrorCode, never the node's raw error
 	// (iptables or Docker output is node-level detail; platform admins see it on GET /nodes).
 	AllowlistError     string `json:"allowlist_error"`
@@ -77,6 +81,12 @@ type externalConn struct {
 	State              string `json:"state"`
 	// ClosingPorts are ports a live container of this database still publishes (closed).
 	ClosingPorts []int `json:"closing_ports"`
+	// LegacyPlaintextPorts are closing ports a container from before TLS-only access still
+	// publishes in plaintext; the queued replacement closes them when its TLS proxy is live.
+	// Until then the database stays reachable, in plaintext, rather than down.
+	LegacyPlaintextPorts []int `json:"legacy_plaintext_ports"`
+	// TLSHosts are the hosts the certificate covers (every worker, before placement).
+	TLSHosts []string `json:"tls_hosts"`
 }
 
 // allowlistReason maps an agent's raw allowlist error to a fixed code and message for tenants.
@@ -141,9 +151,10 @@ type hint struct {
 }
 
 type externalAccessReq struct {
-	Enabled    *bool    `json:"enabled"`
-	Port       int      `json:"port"`
-	AllowCIDRs []string `json:"allow_cidrs"`
+	Enabled    *bool     `json:"enabled"`
+	Port       int       `json:"port"`
+	AllowCIDRs *[]string `json:"allow_cidrs"` // absent keeps the saved list
+	TLS        *bool     `json:"tls"`
 }
 
 type redeployView struct {
@@ -255,10 +266,10 @@ func (s *server) existingNode(ctx context.Context, id string) (string, error) {
 }
 
 // closingHolds are the live holds of svc whose port the setting a no longer publishes.
-func closingHolds(holds []store.ExternalHold, a *store.ExternalAccess) []store.ExternalHold {
+func closingHolds(holds []store.ExternalHold, a *store.ExternalAccess, tlsPort int) []store.ExternalHold {
 	var out []store.ExternalHold
 	for _, h := range holds {
-		if a.Enabled && h.Port == a.Port && (a.NodeID == "" || h.NodeID == a.NodeID) {
+		if a.Enabled && tlsPort != 0 && h.ContainerPort == tlsPort && h.Port == a.Port && (a.NodeID == "" || h.NodeID == a.NodeID) {
 			continue
 		}
 		out = append(out, h)
@@ -312,7 +323,16 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 		return nil, err
 	}
 	ext := externalConn{Available: env.Kind == core.EnvProduction, AllowCIDRs: a.AllowCIDRs, RequestedPort: a.RequestedPort, NodeID: a.NodeID,
-		State: extStateDisabled, ClosingPorts: []int{}}
+		State: extStateDisabled, ClosingPorts: []int{}, LegacyPlaintextPorts: []int{}, TLSHosts: []string{}}
+	// External access is TLS-only: a kind without a TLS listener cannot be published at all.
+	ext.TLSSupported = dbexternal.TLSSupported(svc) && ext.Available
+	ext.TLS, ext.TLSRequired = ext.TLSSupported, ext.TLSSupported
+	if ext.TLS && a.TLSCertPEM != "" {
+		if expiry, err := dbexternal.CertExpiry(a.TLSCertPEM); err == nil {
+			ext.TLSExpiresAt = &expiry
+		}
+		ext.TLSHosts = append(ext.TLSHosts, a.TLSHosts...)
+	}
 	if ext.AllowCIDRs == nil {
 		ext.AllowCIDRs = []string{}
 	}
@@ -321,20 +341,27 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 		if err != nil {
 			return nil, err
 		}
-		for _, h := range closingHolds(holds, a) {
+		tlsPort := databases.ExternalTLSPort(svc.Source.DatabaseKind)
+		for _, h := range closingHolds(holds, a, tlsPort) {
 			if !slices.Contains(ext.ClosingPorts, h.Port) {
 				ext.ClosingPorts = append(ext.ClosingPorts, h.Port)
 			}
+			if ext.TLSSupported && h.ContainerPort != tlsPort && !slices.Contains(ext.LegacyPlaintextPorts, h.Port) {
+				ext.LegacyPlaintextPorts = append(ext.LegacyPlaintextPorts, h.Port)
+			}
 		}
 		sort.Ints(ext.ClosingPorts)
+		sort.Ints(ext.LegacyPlaintextPorts)
 		switch {
 		case len(ext.ClosingPorts) > 0:
 			ext.State = extStateClosing
-		case a.Enabled:
+		case a.Enabled && ext.TLSSupported:
 			ext.State = extStateEnabled
 		}
 	}
-	if ext.Available && a.Enabled {
+	// A row saved before access became TLS-only for a kind without a TLS listener is never
+	// published (deploy skips it), so it is not reported as enabled either.
+	if ext.Available && a.Enabled && ext.TLSSupported {
 		ext.Enabled, ext.Port, ext.OpenToAll = true, a.Port, dbexternal.OpenToAll(a.AllowCIDRs)
 		ext.Host, ext.HostSource = s.externalHost(nil)
 		if a.NodeID != "" {
@@ -357,6 +384,7 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 		}
 		if ext.Host != "" && ext.Port > 0 {
 			ext.URLTemplate = databases.URLTemplate(kind, ext.Host, ext.Port)
+			ext.URLTemplate = dbexternal.TLSURL(kind, ext.URLTemplate)
 		}
 	} else if !ext.Available {
 		ext.RequestedPort, ext.NodeID, ext.AllowCIDRs = 0, "", []string{}
@@ -450,11 +478,6 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	cidrs, openToAll, err := dbexternal.ParseCIDRs(req.AllowCIDRs)
-	if err != nil {
-		s.writeError(w, r, externalErr(err))
-		return
-	}
 	os := s.org(r)
 	env, err := productionEnv(ctx, os, svc.ProjectID)
 	if err != nil {
@@ -476,14 +499,76 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	a := &store.ExternalAccess{ServiceID: svc.ID, Enabled: *req.Enabled, RequestedPort: req.Port, Port: old.Port,
-		AllowCIDRs: cidrs, NodeID: pin, UpdatedBy: s.user(r).ID, UpdatedAt: s.now()}
+	// Omitting the list must not publish a port configured before exposure to every address.
+	raw := old.AllowCIDRs
+	if req.AllowCIDRs != nil {
+		raw = *req.AllowCIDRs
+	}
+	cidrs, openToAll, err := dbexternal.ParseCIDRs(raw)
+	if err != nil {
+		s.writeError(w, r, externalErr(err))
+		return
+	}
+	aCopy := *old
+	a := &aCopy
+	a.ServiceID, a.Enabled, a.RequestedPort = svc.ID, *req.Enabled, req.Port
+	a.AllowCIDRs, a.NodeID, a.UpdatedBy, a.UpdatedAt = cidrs, pin, s.user(r).ID, s.now()
+	if req.TLS != nil && !*req.TLS {
+		s.writeError(w, r, invalid("tls", "external access is always TLS; it cannot be turned off"))
+		return
+	}
+	// The certificate is prepared even while disabled, so clients can pin it before exposure.
+	a.TLS = dbexternal.TLSSupported(svc)
+	if a.Enabled && !a.TLS {
+		s.writeError(w, r, invalid("enabled", dbexternal.ErrTLSUnsupported))
+		return
+	}
 	if inst != nil && inst.NodeID != "" {
 		if n, err := s.existingNode(ctx, inst.NodeID); err != nil {
 			s.writeError(w, r, err)
 			return
 		} else if n != "" {
 			a.NodeID = n // the port is reserved where the data volume is
+		}
+	}
+	if a.TLS {
+		box, ok := s.d.Secrets.(dbexternal.KeyBox)
+		if !ok {
+			s.writeError(w, r, unavailable("database TLS key encryption"))
+			return
+		}
+		var n *core.Node
+		if a.NodeID != "" {
+			n, err = s.d.Store.System().Node(ctx, a.NodeID)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+		}
+		hosts, err := s.certificateHosts(ctx, n)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		// An unplaced database may defer issuance until a public host is known at placement.
+		if len(hosts) > 0 {
+			if err := dbexternal.EnsureCertificate(box, os.OrgID(), a, hosts, s.now()); err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+		}
+	}
+	if a.Enabled && len(a.AllowCIDRs) > 0 && a.NodeID != "" {
+		n, err := s.d.Store.System().Node(ctx, a.NodeID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if !n.ExternalAllowlist {
+			// Leave a running listener alone: closing it here would stop the database proxy that
+			// internal clients use too. Disabling external access closes it through a redeploy.
+			s.writeError(w, r, conflict("the node cannot enforce the allowlist; the change was refused and current external access is unchanged (disable external access to close the port)"))
+			return
 		}
 	}
 	if err := dbexternal.Assign(ctx, s.d.Store, os.OrgID(), a, pol); err != nil {
@@ -495,7 +580,10 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 	toggled := old.Enabled != a.Enabled
 	portChanged := a.Enabled && old.Enabled && old.Port != a.Port
 	cidrsChanged := !sameStrings(old.AllowCIDRs, a.AllowCIDRs)
-	redeploy := toggled || portChanged
+	// TLS files only matter while the port is published; toggling them while disabled must not
+	// recreate the proxy internal clients use.
+	tlsChanged := a.Enabled && (old.TLS != a.TLS || old.TLSCertPEM != a.TLSCertPEM)
+	redeploy := toggled || portChanged || tlsChanged
 	deployed := inst != nil
 	if !deployed {
 		if d, err := os.LiveDeployment(ctx, svc.ID, env.ID); err == nil && d != nil {
@@ -517,7 +605,10 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 	}
 	// Ports a live container publishes that the setting no longer has: closed to every source
 	// right away; they stay reserved until a container without them has replaced it.
-	closing := closingHolds(holds, a)
+	closing := closingHolds(holds, a, databases.ExternalTLSPort(svc.Source.DatabaseKind))
+	if len(closing) > 0 {
+		redeploy = true
+	}
 	closeFailed := false
 	for _, h := range closing {
 		if err := push(h.InstanceID, h.Port, h.ContainerPort, nil, true); err != nil {
@@ -531,13 +622,14 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		// agent), a new container carries the list instead.
 		var targets []store.ExternalHold
 		for _, h := range holds {
-			if h.Port == a.Port && h.NodeID == a.NodeID {
+			if h.Port == a.Port && h.NodeID == a.NodeID && h.ContainerPort == databases.ExternalTLSPort(svc.Source.DatabaseKind) {
 				targets = append(targets, h)
 			}
 		}
 		if len(targets) == 0 && inst != nil && len(holds) == 0 && !redeploy {
-			// an instance started before holds were recorded
-			targets = append(targets, store.ExternalHold{InstanceID: inst.ID, Port: a.Port, ContainerPort: svc.Port})
+			// Without publication metadata we cannot prove this is a TLS listener.
+			// Replace it instead of reopening a possibly plaintext legacy port.
+			redeploy = true
 		}
 		if len(targets) > 0 {
 			applied := true
@@ -576,7 +668,7 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		resp.Warnings = append(resp.Warnings, hint{"allowlist_internal_range", "The allowlist includes Berth's internal network (the node mesh 100.64.0.0/10 or fd7a:115c:a1e0::/48, or a node's backend address): those addresses are the platform's nodes and their containers, not your clients."})
 	}
 	if len(closing) > 0 {
-		resp.Warnings = append(resp.Warnings, hint{"closing", "The old port is closed and stays reserved until the database runs without it."})
+		resp.Warnings = append(resp.Warnings, hint{"closing", "Closure of the old listener was requested; its port stays reserved until the container is replaced."})
 		if closeFailed {
 			resp.Warnings = append(resp.Warnings, hint{"closing_not_applied", "The node could not be told to close the old port now; it closes when the redeploy replaces the container."})
 		}
@@ -597,9 +689,68 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// certificateHosts are the hosts a database's external TLS certificate covers. Placed: its
+// node's public host. Not placed yet: the panel's host and every worker's, so the certificate
+// a client pins before the first deployment stays valid wherever the database lands (the
+// placement reissues only for a host that is not covered, and says so in the deployment log).
+func (s *server) certificateHosts(ctx context.Context, n *core.Node) ([]string, error) {
+	host, _ := s.externalHost(n)
+	if n != nil {
+		if host == "" {
+			return nil, nil
+		}
+		return []string{host}, nil
+	}
+	var hosts []string
+	add := func(h string) {
+		if h != "" && !slices.Contains(hosts, h) {
+			hosts = append(hosts, h)
+		}
+	}
+	add(host)
+	nodes, err := s.d.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		w := &nodes[i]
+		if !w.Worker || w.Status != core.NodeOnline || w.OfflineState != core.NodeInService {
+			continue
+		}
+		h, _ := s.externalHost(w)
+		add(h)
+	}
+	return hosts, nil
+}
+
+func (s *server) getExternalCA(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	os := s.org(r)
+	a, err := s.externalAccessOf(r.Context(), os, svc.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !a.TLS || a.TLSCertPEM == "" {
+		s.writeError(w, r, notFound("database TLS certificate"))
+		return
+	}
+	s.audit(r, os, "database.external_ca_downloaded", "service:"+svc.ID, nil)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Header().Set("Content-Disposition", `attachment; filename="ca.pem"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(a.TLSCertPEM))
+}
+
 // externalRoutes registers the routes (called inside /orgs/{org}).
 func (s *server) externalRoutes(r chi.Router) {
 	r.Get("/services/{service}/connection", s.getConnection)
 	r.With(s.mw.RequireRole(core.RoleMember)).Post("/services/{service}/connection/reveal", s.revealCredentials)
 	r.With(s.mw.RequireRole(core.RoleMember)).Put("/services/{service}/external-access", s.putExternalAccess)
+	r.With(s.mw.RequireRole(core.RoleMember)).Get("/services/{service}/external-access/ca.pem", s.getExternalCA)
 }

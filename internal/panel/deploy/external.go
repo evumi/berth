@@ -80,6 +80,16 @@ func (r *run) externalPorts(ctx context.Context, node core.Node) ([]*agentpb.Ext
 		r.ext = nil
 		return nil, nil
 	}
+	// A nonempty list restricts at least one address family, even when another has /0.
+	if len(a.AllowCIDRs) > 0 && !node.ExternalAllowlist {
+		return nil, errors.New("external allowlist is not enforced on the selected node; port publication refused")
+	}
+	if !dbexternal.TLSSupported(r.svc) {
+		// Saved before access became TLS-only: keep the database running, publish nothing.
+		r.event(ctx, "", "External access was not published: "+dbexternal.ErrTLSUnsupported+". Disable it in the database's connection settings.")
+		r.ext = nil
+		return nil, nil
+	}
 	if a.NodeID != node.ID {
 		before := a.Port
 		a.NodeID = node.ID
@@ -135,6 +145,16 @@ func (o *Orchestrator) SetExternalAllowlist(ctx context.Context, orgID, instance
 	_, err = o.call(ctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_ExternalAllowlist{ExternalAllowlist: &agentpb.SetExternalAllowlist{
 		InstanceId: inst.ID, ContainerId: inst.ContainerID, ExternalPorts: []*agentpb.ExternalPort{p},
 	}}})
+	if err != nil && (closed || len(cidrs) > 0) {
+		// Old agents and failed firewall writes must not leave an existing open listener.
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.cfg.RunTimeout)
+		defer cancel()
+		_, stopErr := o.call(sctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Stop{Stop: &agentpb.StopContainer{ContainerId: inst.ContainerID}}})
+		if stopErr != nil {
+			return fmt.Errorf("external allowlist failed; container closure could not be confirmed: %w", err)
+		}
+		return fmt.Errorf("external allowlist failed; container stopped to close its published port: %w", err)
+	}
 	return err
 }
 

@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/atomicfile"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -39,6 +40,9 @@ const EdgeURLToken = "${BERTH_EDGE_URL}"
 // EdgeClosedURL replaces EdgeURLToken on a node without an edge: nothing listens on port 1, so
 // Traefik answers 502 and protected hostnames never reach their app.
 const EdgeClosedURL = "http://127.0.0.1:1"
+
+// PanelRelayURLToken is replaced with the URL of the node's panel relay (internal/agent/panelrelay).
+const PanelRelayURLToken = "${BERTH_PANEL_RELAY_URL}"
 
 const (
 	configFile = "berth.yaml"
@@ -64,6 +68,10 @@ type Writer struct {
 	// edge) is applied with those routers pointing at EdgeClosedURL, so they fail closed (502)
 	// while every other route applies.
 	EdgeURL string
+	// PanelRelayURL is the local panel relay (http://127.0.0.1:<port>); empty: no relay on this
+	// node. A document that routes the panel hostnames to it is applied with those routers pointing
+	// at EdgeClosedURL, with a warning, so they fail closed.
+	PanelRelayURL string
 
 	mu sync.Mutex
 }
@@ -125,10 +133,10 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 			return nil, "", fmt.Errorf("certificate %q: empty cert or key", c.GetName())
 		}
 		crt, key := c.GetName()+".crt", c.GetName()+".key"
-		if err := writeAtomic(certDir, crt, c.GetCertPem(), 0o600); err != nil {
+		if err := atomicfile.Write(filepath.Join(certDir, crt), c.GetCertPem(), 0o600); err != nil {
 			return nil, "", err
 		}
-		if err := writeAtomic(certDir, key, c.GetKeyPem(), 0o600); err != nil {
+		if err := atomicfile.Write(filepath.Join(certDir, key), c.GetKeyPem(), 0o600); err != nil {
 			return nil, "", err
 		}
 		keep[crt], keep[key] = true, true
@@ -145,7 +153,16 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 		}
 		doc = bytes.ReplaceAll(doc, []byte(EdgeURLToken), []byte(edge))
 	}
-	if err := writeAtomicVia(filepath.Join(w.Dir, stagingDir), w.Dir, configFile, doc, 0o600); err != nil {
+	var relayWarn string
+	if bytes.Contains(doc, []byte(PanelRelayURLToken)) {
+		relay := w.PanelRelayURL
+		if relay == "" {
+			relay = EdgeClosedURL
+			relayWarn = "panel relay is not running on this node; panel requests on it fail closed (502)"
+		}
+		doc = bytes.ReplaceAll(doc, []byte(PanelRelayURLToken), []byte(relay))
+	}
+	if err := atomicfile.WriteVia(filepath.Join(w.Dir, stagingDir), filepath.Join(w.Dir, configFile), doc, 0o600); err != nil {
 		return nil, "", err
 	}
 	if err := w.saveVersion(req.GetVersion()); err != nil {
@@ -167,13 +184,23 @@ func (w *Writer) Apply(ctx context.Context, req *agentpb.ApplyRoutes) (res *agen
 	res = &agentpb.ApplyRoutesResult{Version: req.GetVersion()}
 	missing, err := w.confirm(ctx, req.GetExpectServices())
 	if err != nil {
-		return res, "routes written but not confirmed: " + err.Error(), nil
+		return res, joinWarnings(relayWarn, "routes written but not confirmed: "+err.Error()), nil
 	}
 	if len(missing) > 0 {
-		return res, "routes written but Traefik does not show services: " + strings.Join(missing, ", "), nil
+		return res, joinWarnings(relayWarn, "routes written but Traefik does not show services: "+strings.Join(missing, ", ")), nil
 	}
 	res.Confirmed = true
-	return res, "", nil
+	return res, relayWarn, nil
+}
+
+func joinWarnings(ws ...string) string {
+	var out []string
+	for _, w := range ws {
+		if w != "" {
+			out = append(out, w)
+		}
+	}
+	return strings.Join(out, "; ")
 }
 
 func (w *Writer) confirm(ctx context.Context, expect []string) (missing []string, err error) {
@@ -310,48 +337,5 @@ func (w *Writer) saveVersion(v string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return writeAtomic(dir, filepath.Base(w.StateFile), b, 0o600)
-}
-
-// writeAtomic writes dir/name via a temp file in the same dir, fsync and rename, so Traefik never
-// sees a partial file.
-func writeAtomic(dir, name string, data []byte, mode os.FileMode) error {
-	return writeAtomicVia(dir, dir, name, data, mode)
-}
-
-// writeAtomicVia is writeAtomic with the temp file in stage, a directory on dir's filesystem.
-func writeAtomicVia(stage, dir, name string, data []byte, mode os.FileMode) error {
-	f, err := os.CreateTemp(stage, ".tmp-"+name+"-*")
-	if err != nil {
-		return fmt.Errorf("write %s: %w", name, err)
-	}
-	tmp := f.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			f.Close()
-			os.Remove(tmp)
-		}
-	}()
-	if err := f.Chmod(mode); err != nil {
-		return fmt.Errorf("write %s: %w", name, err)
-	}
-	if _, err := f.Write(data); err != nil {
-		return fmt.Errorf("write %s: %w", name, err)
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("write %s: %w", name, err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("write %s: %w", name, err)
-	}
-	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
-		return fmt.Errorf("write %s: %w", name, err)
-	}
-	ok = true
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
-	}
-	return nil
+	return atomicfile.Write(w.StateFile, b, 0o600)
 }

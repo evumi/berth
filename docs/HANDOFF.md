@@ -10,6 +10,18 @@ dispatched request drains on its original upstream; a queued request is dispatch
 resume. Upstream errors remain errors. No maintenance page, synthetic success or automatic
 request replay is used. Transport keep-alive reuse is disabled to prevent implicit retries.
 
+## Built-in ingress relay
+
+Upgraded ingress agents also run a panel relay that uses `/api/v1/healthz` and the configured
+standby HTTP origins (`/nodes/panel-backends`). Traefik uses it automatically when the agent
+advertises the capability. The first healthy origin in configured order wins: primary before
+standbys, without round-robin between panels. This order does not fence a second SQLite writer.
+It can bridge a bounded readiness gap without separate helper routing. It does not provide an operator pause or drain acknowledgment, copy SQLite, or allow
+two writers. Use the explicit helper workflow below when the final snapshot needs a confirmed
+pause/drain barrier. Keep ingress and Headscale running independently of the panel move.
+Listener handover reduces connection refusals during agent self-update; existing long-lived
+connections can still require reconnecting.
+
 ## Private configuration
 
 The config is a regular private file (0600), in a directory writable only by the operator.
@@ -99,7 +111,9 @@ during arbitrary faults, exhausted limits, or lost client connections.
 
 Headscale TLS and the agent's in-process protected-preview edge listener are independent of
 this helper. Stopping Headscale can interrupt mesh control connections; restarting the only
-active ingress agent can cause protected-preview 502s. Existing direct mesh data connections
+active ingress agent can interrupt protected-preview connections. Upgraded agents persist the
+edge table and inherit its listener across supported self-updates, preserving queued new
+connections; existing connections may need to reconnect. Existing direct mesh data connections
 and application containers are separate again. Record these observations separately from
 panel HTTP results; a successful panel handoff does not prove every protocol stayed connected.
 

@@ -169,16 +169,19 @@ func TestExternalAccessAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	kicks := h.deploys.kickCount()
+	c.must(409, "PUT", put, map[string]any{"enabled": true, "port": 25432, "allow_cidrs": []string{"203.0.113.0/24"}}, nil)
+	node.ExternalAllowlist, node.ExternalAllowlistError = true, ""
+	must(t, sys.UpsertNode(ctx, node))
 	c.must(200, "PUT", put, map[string]any{"enabled": true, "port": 25432, "allow_cidrs": []string{"203.0.113.0/24"}}, &er)
 	ext = er.Connection.External
 	if !er.Redeploy.Queued || er.Redeploy.DeploymentID == "" || !er.has("redeploy_queued") || h.deploys.kickCount() == kicks {
 		t.Fatalf("port change must redeploy: %+v", er)
 	}
 	if ext.Port != 25432 || ext.NodeID != node.ID || ext.Host != "198.51.100.20" ||
-		ext.URLTemplate != "postgres://app:<password>@198.51.100.20:25432/app?sslmode=disable" {
+		ext.URLTemplate != "postgres://app:<password>@198.51.100.20:25432/app?sslmode=verify-full&sslrootcert=ca.pem" {
 		t.Fatalf("placed %+v", ext)
 	}
-	if ext.AllowlistEnforced == nil || *ext.AllowlistEnforced || ext.AllowlistError == "" || !er.has("allowlist_not_enforced") {
+	if ext.AllowlistEnforced == nil || !*ext.AllowlistEnforced || ext.AllowlistError != "" || er.has("allowlist_not_enforced") {
 		t.Fatalf("allowlist status %+v", ext)
 	}
 	d, err := os.Deployment(ctx, er.Redeploy.DeploymentID)
@@ -186,7 +189,7 @@ func TestExternalAccessAPI(t *testing.T) {
 		t.Fatalf("redeploy %+v %v", d, err)
 	}
 	// The recreated container publishes 25432 (the orchestrator records it before the start).
-	must(t, os.HoldExternalPort(ctx, &store.ExternalHold{InstanceID: inst.ID, NodeID: node.ID, Port: 25432, ContainerPort: 5432}))
+	must(t, os.HoldExternalPort(ctx, &store.ExternalHold{InstanceID: inst.ID, NodeID: node.ID, Port: 25432, ContainerPort: 6432}))
 
 	// Same port on the same node in another org: conflict, and nothing about the other org.
 	h.createUser("b@example.com", "b password!")

@@ -167,6 +167,60 @@ func TestClusterKeepsExternalProxyConnections(t *testing.T) {
 	}
 }
 
+func TestRetainedExternalProxyClosesOnDisable(t *testing.T) {
+	for _, tlsEnabled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plain", true: "tls"}[tlsEnabled], func(t *testing.T) {
+			e := newTestEnv(t, 3)
+			e.stop()
+			ctx := context.Background()
+			svc := dbService(e, "svc_db")
+			os := e.st.Org(e.org)
+			dep := &core.Deployment{ServiceID: svc.ID, EnvironmentID: e.env, Status: core.DeployStarting}
+			if err := os.CreateDeployment(ctx, dep); err != nil {
+				t.Fatal(err)
+			}
+			r := &run{o: e.o, os: os, dep: dep, svc: svc, env: &core.Environment{ID: e.env}, red: NewRedactor(nil), serving: map[string]bool{}, stopped: map[string]bool{}, wrote: map[string]core.InstanceState{}}
+			c := &cluster{r: r, kind: "postgres", members: map[int]*core.DBMember{0: {NodeID: "node1", Role: core.DBPrimary}}, proxies: map[string]*core.Instance{}, nodes: map[string]core.Node{}}
+			for _, id := range []string{"node1", "node2", "node3"} {
+				p := &core.Instance{ID: "ins_proxy_" + id, ServiceID: svc.ID, EnvironmentID: e.env, DeploymentID: dep.ID, NodeID: id, ContainerID: "ctr-proxy-" + id, State: core.InstanceHealthy, Weight: 100, Member: databases.ProxyMember}
+				if err := os.CreateInstance(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+				c.proxies[id] = p
+			}
+			containerPort := 5432
+			if tlsEnabled {
+				containerPort = databases.ExternalTLSPort("postgres")
+			}
+			if err := os.HoldExternalPort(ctx, &store.ExternalHold{InstanceID: c.proxies["node2"].ID, NodeID: "node2", Port: 25432, ContainerPort: containerPort}); err != nil {
+				t.Fatal(err)
+			}
+			// Disabled access no longer includes node2 in proxyNodes. Node3 is internal-only.
+			e.setExternal(&store.ExternalAccess{ServiceID: svc.ID, Enabled: false, TLS: tlsEnabled, Port: 25432, NodeID: "node2"})
+			if err := c.ensureProxies(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if c.proxies["node2"] != nil {
+				t.Fatal("retained published proxy survived disable")
+			}
+			if c.proxies["node3"] == nil {
+				t.Fatal("unrelated internal-only proxy lost sessions")
+			}
+			stops := e.agents.cmds("stop")
+			if len(stops) != 1 || stops[0].msg.GetStop().GetContainerId() != "ctr-proxy-node2" {
+				t.Fatalf("unexpected stops: %+v", stops)
+			}
+			holds, err := os.ExternalHolds(ctx, svc.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(holds) != 0 {
+				t.Fatalf("external port still held: %+v", holds)
+			}
+		})
+	}
+}
+
 func TestMySQLRecoversReadOnlyPrimary(t *testing.T) {
 	e := newTestEnv(t, 2)
 	mysqlCluster(e, "svc_db", 2)

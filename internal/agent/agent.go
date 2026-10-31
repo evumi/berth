@@ -21,11 +21,13 @@ import (
 	"github.com/evumi/berth/internal/agent/dbbrowse"
 	"github.com/evumi/berth/internal/agent/dbcontrol"
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/handover"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agent/traefik"
 	"github.com/evumi/berth/internal/agent/valkey"
+	"github.com/evumi/berth/internal/agent/volcopy"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/moby/moby/client"
 )
@@ -45,7 +47,8 @@ type agent struct {
 	mesh    *meshNode
 	// envProxies runs east-west proxies and isolation; nil with a fake runtime.
 	envProxies EnvProxies
-	edge       *edgeRunner // ingress nodes; nil otherwise
+	edge       *edgeRunner  // ingress nodes; nil otherwise
+	relay      *relayRunner // ingress nodes; nil otherwise
 	// pubIP detects and caches the node's public IP (publicip.go); nil: interface only.
 	pubIP     *publicIPWatcher
 	endpoints *panelEndpoints
@@ -65,7 +68,18 @@ type session struct {
 func Run(ctx context.Context, cfg Config, deps Deps) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	err := run(ctx, cfg, deps, func() { cancel(ErrRestart) })
+	err := run(ctx, cfg, deps, func() {
+		// Duplicate the loopback listeners before shutdown closes them, so the next binary
+		// takes them over (cmd/berth-agent execs it with handover.Exec).
+		if err := handover.Prepare(); err != nil {
+			log := cfg.Logger
+			if log == nil {
+				log = slog.Default()
+			}
+			log.Warn("listener handover unavailable; this restart may refuse connections briefly", "err", err)
+		}
+		cancel(ErrRestart)
+	})
 	if errors.Is(context.Cause(ctx), ErrRestart) {
 		return ErrRestart
 	}
@@ -174,6 +188,11 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		docker.ReserveHostPorts(cfg.KVPort) // nor the KV proxy's
 	}
 	edgeRun := startEdge(ctx, cfg, ident.NodeID, ident.Ingress, routes)
+	defer edgeRun.close()
+	relayRun := startRelay(ctx, cfg, ident.Ingress, routes)
+	defer relayRun.close()
+	// Every enabled listener has now adopted its socket; release disabled ones.
+	handover.CloseUnused()
 
 	endpoints, err := openPanelEndpoints(cfg.DataDir, cfg.PanelAddr)
 	if err != nil {
@@ -190,6 +209,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 
 		envProxies: envProxies,
 		edge:       edgeRun,
+		relay:      relayRun,
 	}
 	// The public IP for Hello and Heartbeat. Cloud metadata is asked only by the real agent
 	// (tests with a fake runtime must not depend on the host they run on).
@@ -259,6 +279,9 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			a.disp.valkey = &valkey.Runner{Docker: cli}
 			a.disp.browse = &dbbrowse.Runner{Docker: cli}
 			a.disp.control = &dbcontrol.Runner{Docker: cli}
+			a.disp.volumes = &volumeRunner{runtime: &volcopy.Runner{Docker: cli}}
+			a.disp.exportSem = make(chan struct{}, 1)
+			a.disp.importSem = make(chan struct{}, 1)
 		}
 	} else if deps.Valkey != nil {
 		a.disp.valkey = deps.Valkey
@@ -269,6 +292,9 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	}
 	if edgeRun != nil && edgeRun.srv != nil {
 		a.disp.edge = edgeRun.srv
+	}
+	if relayRun != nil && relayRun.srv != nil {
+		a.disp.relay = relayRun.srv
 	}
 	execer, _ := rt.(Execer)
 	a.disp.exec = newExecManager(a.log, execer, execLimits{MaxSessions: cfg.MaxExecSessions}, a.send)
@@ -360,6 +386,10 @@ func backoff(attempt int, min, max time.Duration) time.Duration {
 func (a *agent) session(ctx context.Context, client agentpb.AgentServiceClient) error {
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if a.disp.volumes != nil {
+		a.disp.volumes.setClient(client)
+		defer a.disp.volumes.setClient(nil)
+	}
 	stream, err := client.Connect(sctx)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
@@ -495,10 +525,24 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		SelfUpdate:              a.disp.updater != nil,
 		PanelEndpoints:          panelAddrs,
 		PanelEndpointsSupported: true,
+		PanelRelay:              a.relay.available(),
+		ListenerHandover:        handover.Supported,
 		ShortEnvironmentDns:     true,
 		ShortServiceDns:         true,
 		PreviewBuildIsolation:   true,
+		VolumeTransfer:          a.disp.volumes != nil && a.disp.volumes.runtime != nil,
+		ContainerFiles:          supportsContainerFiles(a.rt),
 	}, nil
+}
+
+// Injected runtimes must not advertise file installation they may silently ignore.
+func supportsContainerFiles(rt Runtime) bool {
+	switch rt.(type) {
+	case *docker.Runtime, *meshRuntime:
+		return true
+	default:
+		return false
+	}
 }
 
 // isolation reports the east-west isolation state for Hello and Heartbeat.

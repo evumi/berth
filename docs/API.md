@@ -57,7 +57,8 @@ cannot be established.
 
 **Login limits.** Clients are keyed by address block: an IPv4 client by its address, an IPv6
 client by its /64 (the client address comes from `X-Forwarded-For` only when the peer is a
-trusted proxy, `--trusted-proxy`). A (client, email) pair gets 10 attempts, then waits 1 s, 2 s,
+trusted proxy: loopback, the mesh address of an online, connected ingress node, or one listed
+in `--trusted-proxy`; `--trusted-proxy none` trusts nothing, ingress nodes included). A (client, email) pair gets 10 attempts, then waits 1 s, 2 s,
 4 s, ... (at most 15 min) between attempts; a success or 15 quiet minutes reset it. Each client
 may make 300 attempts per 15 minutes across all emails, each IPv4 /24 or IPv6 /48 1,000. Each
 email may get 100 attempts per 15-minute window from all clients together; after that, for
@@ -478,11 +479,26 @@ instance stopped), and hangs the process up. An expired session is noticed at th
 | POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
 | PATCH | `/nodes/{node}` | admin: any of `{public_address, worker, builder, cordoned}` (at least one, else 422 `field: public_address`). `public_address`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`; audited as `node.public_address`. `worker`: runs instances. `builder`: preferred for builds; may be set with `worker: false` (a Mac mini or NAS that only builds; without a registry builds still run on workers, since the image stays where it was built). `cordoned`: gets no new work; services whose volumes or external port are on it keep landing there. Fields not sent keep their value; audited as `node.scheduling` with all three. Agents never write these. Returns the node |
 | POST | `/nodes/{node}/drain` | admin: cordons the node, then queues a move (a `config` redeploy of the live image when it is in the registry) of every stateless service with an instance there. → `{moved: [item], blocked: [item]}`, item `{org_id, service_id, service_name, environment_id, reason?}`; `reason` of a blocked one is `volumes` (node-local data) or `external_access` (the database's external port is reserved there); they stay until their data is moved. Audited as `node.drain` (meta: counts). 503 without an orchestrator |
+| POST | `/nodes/{node}/offline` | admin, session/CSRF or platform-admin token: `{confirm: "exact node name"}` → 200 node with optional `offline_report`. Wrong name → 422 `field: confirm`; move already running, no other eligible worker, or last connected in-service ingress → 409. DNS must be moved separately. Cordons and moves workloads in the background, including supported stateful volumes; errors remain visible in node state/report. Audited `node.offline` |
+| POST | `/nodes/{node}/online` | admin: clears offline state and cordon; does not move services back. 409 while a move runs. Audited `node.online` |
+| GET / PUT | `/nodes/panel-backends` | admin: `{backends: ["http://100.64.0.9:7000"]}`. Standby panel HTTP origins, at most eight, normalized and deduplicated; no credentials, path, query or fragment. Plain `http` is accepted only toward a literal loopback, private (RFC 1918, fc00::/7), link-local or tailnet (100.64.0.0/10) address; a hostname or public address must be `https` (422 otherwise). Empty clears. Saved list is pushed to ingress nodes and survives a failed push for the next refresh. Audited `node.panel_backends` |
 | GET | `/nodes/panel-endpoints` | admin: `{endpoints: ["host:port"], nodes: [{node_id, supported, endpoints}]}`: the addresses agents dial before their `--panel` (in order, `--panel` last), and per connected node the list it has (`supported: false`: an agent too old to take one). 503 without node enrollment |
 | PUT | `/nodes/panel-endpoints` | admin: `{endpoints: ["host:port"]}` (at most 8, hosts lowercased, repeats dropped; else 422 `field: endpoints`) → same shape as GET. Stored, added to the gRPC listener certificate's SANs and pushed to every connected agent (`SetPanelEndpoints`); agents that connect later get it on Hello. `[]` clears it. Audited as `node.panel_endpoints` |
 | DELETE | `/nodes/{node}` | admin: stops the node's containers while it is still connected, marks every instance on it stopped (out of the routes; its external ports and its stateful services' single-copy guard are released), drops its cleanup queue and its external-access pins, revokes its certificate, removes it from Headscale and queues a redeploy of each service that ran there. Data volumes on the machine are left alone; services with volumes start on new, empty ones elsewhere (with a warning) |
 
 Platform admin = owner role in the org created by `/setup`.
+
+Node responses add `offline_state` (`""`, `moving`, `offline`, `failed`), optional
+`offline_error` and `offline_at`. The node list includes `offline_report` when a report exists
+in this panel process: `{node_id, state, items: [{org_id, service_id, service_name,
+environment_id, status: "moving"|"moved"|"failed", reason?}]}`. Clients poll the list while
+moving. The persisted state survives restart; detailed per-item reports do not.
+
+`GET /healthz` is unauthenticated and returns plain text with `Cache-Control: no-store`: 200
+while serving, 503 `draining` during graceful shutdown and 503 `standby` on a panel started
+with `--standby` (which answers every other request 503 `{"code": "standby"}` and accepts no
+agent). It bypasses panel redirects and preview wake pages, and is intended for direct backend
+readiness probes.
 
 A node is `{id, name, status, ingress, worker, builder, cordoned, arch, backend_ip, public_ip?, public_address, mesh_relayed, runsc,
 version, cpu_milli, memory_mb, external_allowlist, external_allowlist_error?, external_ports,
@@ -924,7 +940,8 @@ production instance, not to the service config, and a change may recreate the da
 |---|---|---|
 | GET | `/orgs/{org}/services/{service}/connection?environment=` | viewer; database services only (422 otherwise); default production. Below |
 | POST | `/orgs/{org}/services/{service}/connection/reveal?environment=` | member (viewers 403; CSRF applies); database services only (422 otherwise); default production. The one place a variable value is returned (AGENTS.md rule 3). Below |
-| PUT | `/orgs/{org}/services/{service}/external-access` | member: `{enabled, port?, allow_cidrs?}` → 200 below; database services only (422) |
+| PUT | `/orgs/{org}/services/{service}/external-access` | member: `{enabled, port?, allow_cidrs?}` (`tls` optional, only `true`) → 200 below; database services only (422) |
+| GET | `/orgs/{org}/services/{service}/external-access/ca.pem` | member: public database TLS certificate as PEM, audited, no-store; 404 until issued |
 
 `GET .../connection`:
 
@@ -934,7 +951,8 @@ production instance, not to the service config, and a change may recreate the da
            link_variables},
  external: {available, enabled, state, closing_ports, requested_port, port, allow_cidrs,
             open_to_all, host, host_source, node_id, url_template, allowlist_enforced,
-            allowlist_error, allowlist_error_code}}
+            allowlist_error, allowlist_error_code, tls, tls_supported, tls_required,
+            tls_expires_at, tls_hosts, legacy_plaintext_ports}}
 ```
 
 `internal.ready` is true only when this database's live deployment has a healthy instance in the selected
@@ -985,8 +1003,11 @@ Service overview and project/service cards expose visit links only for a live de
   metadata), else the panel's `--public-ip` unless loopback/unspecified (`"panel"`), else `""`
   (`host_source: ""`; the client explains how to set it). `url_template` is empty while
   disabled or while `host` is unknown. `allowlist_enforced` is `null`
-  until the node has reported, `false` when its agent cannot enforce the allowlist: the port
-  then accepts every address. `allowlist_error_code` says why (`not_root`,
+  until the node has reported, `false` when its agent cannot enforce the allowlist. A nonempty
+  allowlist requires enforcement before publication: on a node that reports it cannot enforce,
+  the change is refused (409) and a running listener is left as it was (`enabled: false` closes
+  it); a live rule write that fails stops the affected external container rather than claiming
+  the list is active. `allowlist_error_code` says why (`not_root`,
   `docker_iptables_off`, `ipv6_failed`, `firewall_failed`) and `allowlist_error` is its fixed
   message; the node's raw error (iptables or Docker output) is only on the platform admins'
   `GET /nodes`. `open_to_all`: enabled with an empty list or `0.0.0.0/0` / `::/0`.
@@ -995,13 +1016,19 @@ Service overview and project/service cards expose visit links only for a live de
   `closing_ports` lists those ports: they are closed to every source right away (pushed to the
   node) and stay reserved on their node until a deployment without them has replaced the
   container, so no other database can be given them while the old container holds them (also
-  when that redeploy fails).
+  when that redeploy fails). `legacy_plaintext_ports` are the closing ports a container from
+  before TLS-only access still publishes in plaintext: they are not closed live (that container
+  is the one internal clients use); the queued redeploy replaces it once the TLS proxy is live.
+- `tls_hosts`: the hosts the certificate covers. Before the database is placed it covers the
+  panel's host and every online worker's, so a certificate pinned before the first deployment
+  stays valid wherever the database lands; the placement reissues only for a host it does not
+  cover and says so in the deployment log.
 
 `PUT .../external-access` body and rules:
 
 - `enabled` is required. `port`: 0 (auto, picked from 20000-29999; the current port is kept
   while it stays free) or 1024-65535, not reserved: 22, 80, 443, 3478, 7000, 7001, 8082, 8083,
-  8085, 8090, 18080, 18081, 18082, 18083, 18090, 18443, 41641 (SSH, ingress, panel, Headscale
+  8085, 8090, 18080, 18081, 18082, 18083, 18090, 18091, 18443, 41641 (SSH, ingress, panel, Headscale
   and STUN, Traefik's API and metrics, the agent's edge proxy, development ports, the tailnet),
   the panel's `--http`/`--grpc` ports, the registry port, and 32768-60999 (Docker's ephemeral
   range, used for backend ports) → 422 `field: port`. A port already reserved on the database's
@@ -1013,11 +1040,31 @@ Service overview and project/service cards expose visit links only for a live de
   Traefik) or any other host process already uses.
 - `allow_cidrs`: at most 50 IPv4/IPv6 prefixes or single addresses (`/32`, `/128`), stored
   normalized (host bits cleared, sorted, duplicates removed, IPv4-mapped IPv6 unmapped); zones are
-  refused; a bad entry is 422 `field: allow_cidrs[i]`. Empty (or absent) = every address
-  (`open_to_all` and a warning); `0.0.0.0/0` is accepted only when sent. A list that includes
+  refused; a bad entry is 422 `field: allow_cidrs[i]`. Absent keeps the saved list; an explicit
+  empty list = every address (`open_to_all` and a warning); `0.0.0.0/0` is accepted only when sent. A list that includes
   Berth's internal ranges (the mesh `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or a node's backend
   address) is accepted with the warning `allowlist_internal_range`: those sources are the
   platform's nodes and their containers.
+- External access is TLS-only. PostgreSQL, MySQL and Redis (any replica count) publish the
+  port on a TLS-only listener of the database proxy (container port 6432, 3307, 6380), next to
+  the plaintext listener internal clients keep; MongoDB and libSQL have none, so enabling them
+  is 422 `field: enabled`. At panel startup, live legacy plaintext port holds are sent a close
+  request and supported engines get a TLS redeploy; unsupported engines are disabled and
+  redeployed without external publication. A failed or unreachable close remains unconfirmed
+  until replacement; certificate metadata alone does not prove the running listener uses TLS. `tls`
+  is optional and only `true` is accepted (`false` is 422); `tls`, `tls_supported` and
+  `tls_required` are always equal. The certificate is issued while `enabled: false` once the
+  public host is known (`tls_expires_at` null until then; placement may be required), so the
+  allowlist and certificate can be prepared before exposure. Certificates are self-signed trust
+  anchors limited by name constraints to the public host/IP, with the private key sealed at rest
+  and delivered only over mTLS. Connection URL templates and revealed external URLs always select
+  verified TLS. TLS terminates at PgBouncer, ProxySQL or HAProxy; the hop to the database member
+  stays plaintext inside the isolated environment network. Certificates are refreshed on
+  config/redeploy when the host changes or expiry is within 30 days, without a periodic renewal
+  scheduler; a public address change takes effect at the next deployment. Clients must download
+  a changed certificate again. MySQL's `?tls=berth` is specific to a registered
+  go-sql-driver/mysql TLS config with the downloaded CA and matching ServerName; MySQL CLI uses
+  `--ssl-mode=VERIFY_IDENTITY --ssl-ca=ca.pem` with the shown public host.
 - Response `{connection, redeploy: {queued, deployment_id?}, allowlist_applied, warnings:
   [{code, message}]}`. Turning access on or off, or changing the port, while the database has an
   instance or a live deployment in production queues a deployment (`trigger: config`, recreate:
@@ -1025,7 +1072,9 @@ Service overview and project/service cards expose visit links only for a live de
   applied without a restart (`allowlist_applied: true`); when the node cannot be reached a
   redeploy is queued instead. A port that is turned off or moved is closed on the running
   container at once (`state: closing`, above). Turning access back on while the old container
-  still has the port reopens it there with the current list. Warning codes: `redeploy_queued`,
+  still has a proven TLS listener reopens it there with the current list. A legacy plaintext
+  hold stays closing and queues replacement even if its host port matches the requested port;
+  publications without hold metadata require replacement instead of a live reopen. Warning codes: `redeploy_queued`,
   `not_deployed` (the port opens on the first deployment), `open_to_all`,
   `allowlist_internal_range`, `allowlist_not_enforced`, `closing` (the old port is closed and
   stays reserved until replaced), `closing_not_applied` (the node could not be told; the port
@@ -1033,8 +1082,8 @@ Service overview and project/service cards expose visit links only for a live de
 - Audit `database.external_access`, target `service:<id>`, meta `{enabled, port,
   requested_port, allow_cidrs, redeploy, allowlist_applied, closing_ports}` (`closing_ports`:
   how many). Never credentials.
-- Security: the databases do not enable TLS by default, so credentials and data cross the
-  internet in clear text; the cloud security group must also allow the port.
+- Security: the published port accepts only TLS; an IP allowlist additionally limits who can
+  connect. The cloud security group must also allow the port.
 
 **Compose mapping.** Parsed with compose-go; no file is ever read (`env_file`, `include`,
 `extends.file`, `secrets`, `configs` are reported, not followed) and `${VAR}` interpolation sees no
@@ -1116,7 +1165,7 @@ A failed backup sends a `backup.failed` notification. Restore is manual:
 | mysql | `gunzip -c backup.sql.gz \| docker exec -i -e MYSQL_PWD <container> mysql -u root` |
 | redis | stop the service, put the gunzipped file into the `data` volume as `dump.rdb` (with `appendonly` off for that start), start it |
 | mongodb | `gunzip backup.archive.gz`, `docker cp` it into the container, `mongorestore --archive=<file> --drop -u root --authenticationDatabase admin` |
-| libsql | into an empty database (a new libSQL service, or after dropping the tables), as one Hrana `sequence`: `gunzip -c backup.sql.gz \| jq -Rs '{requests: [{type: "sequence", sql: .}, {type: "close"}]}' \| curl -fsS -H "Authorization: Bearer $LIBSQL_AUTH_TOKEN" --data-binary @- "$LIBSQL_URL/v2/pipeline"` (the URL and token of that database, e.g. through external access or from a linked service) |
+| libsql | into an empty database (a new libSQL service, or after dropping the tables), as one Hrana `sequence`: `gunzip -c backup.sql.gz \| jq -Rs '{requests: [{type: "sequence", sql: .}, {type: "close"}]}' \| curl -fsS -H "Authorization: Bearer $LIBSQL_AUTH_TOKEN" --data-binary @- "$LIBSQL_URL/v2/pipeline"` (the URL and token of that database, from a linked service) |
 
 **Control-plane recovery.** The operator CLI can create and restore encrypted archives of
 the panel database, master key, CA and other allowed recovery material, with optional

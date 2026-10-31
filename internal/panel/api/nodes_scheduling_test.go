@@ -127,3 +127,22 @@ func TestPanelEndpointsEmptyListsAreArrays(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeSchedulingRejectsOfflineStatesBeforeCombinedPatch(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	ctx := context.Background()
+	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "nod_fenced", Name: "fenced", Worker: true, Status: core.NodeOnline}))
+	for _, state := range []core.NodeOfflineState{core.NodeOfflineMoving, core.NodeOfflineDone, core.NodeOfflineFailed} {
+		must(t, h.db.System().SetNodeOffline(ctx, "nod_fenced", state, "", nil))
+		for _, field := range []string{"worker", "builder", "cordoned"} {
+			w.owner.must(409, "PATCH", "/nodes/nod_fenced", map[string]any{field: false, "public_address": "new.example.com"}, nil)
+			n, err := h.db.System().Node(ctx, "nod_fenced")
+			must(t, err)
+			if n.PublicAddress != "" || !n.Worker || n.Builder || n.Cordoned {
+				t.Fatalf("rejected %s PATCH mutated node: %+v", state, n)
+			}
+		}
+	}
+	must(t, h.db.System().SetNodeOffline(ctx, "nod_fenced", core.NodeInService, "", nil))
+	w.owner.must(200, "PATCH", "/nodes/nod_fenced", map[string]any{"builder": true, "public_address": "new.example.com"}, nil)
+}

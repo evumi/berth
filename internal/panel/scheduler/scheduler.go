@@ -57,7 +57,7 @@ func New(nodes NodeLister, usage Usage) *Scheduler {
 func (s *Scheduler) SetExclude(f func(nodeID string) bool) { s.exclude = f }
 
 func (s *Scheduler) online(n core.Node) bool {
-	if n.Status != core.NodeOnline {
+	if n.Status != core.NodeOnline || n.OfflineState == core.NodeOfflineMoving || n.OfflineState == core.NodeOfflineDone {
 		return false
 	}
 	if s.exclude != nil && s.exclude(n.ID) {
@@ -72,7 +72,7 @@ func (s *Scheduler) online(n core.Node) bool {
 // Schedulable is the worker eligibility policy shared with capacity reporting. Hardware
 // observations do not affect eligibility: a newly connected worker can report them later.
 func (s *Scheduler) Schedulable(n core.Node) bool {
-	return n.Worker && !n.Cordoned && s.online(n)
+	return n.Worker && !n.Cordoned && n.OfflineState == core.NodeInService && s.online(n)
 }
 
 func (s *Scheduler) free(n core.Node) int {
@@ -218,7 +218,7 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 	}
 	var cands []Candidate
 	for _, n := range nodes {
-		if !s.online(n) || n.Cordoned && !opts.AllowCordoned || !(n.Worker || n.Builder) {
+		if !s.online(n) || n.OfflineState != core.NodeInService && !opts.AllowCordoned || n.Cordoned && !opts.AllowCordoned || !(n.Worker || n.Builder) {
 			continue
 		}
 		if opts.NeedWorker && !n.Worker {

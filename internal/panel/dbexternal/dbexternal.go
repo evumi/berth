@@ -47,7 +47,7 @@ const (
 // Traefik sends other tenants' traffic to). The agent refuses its own configured ports and any
 // port a host process listens on as well.
 var reserved = map[int]bool{22: true, 80: true, 443: true, 3478: true, 7000: true, 7001: true, 7300: true, 7301: true, 8082: true, 8083: true, 8085: true,
-	8090: true, 18080: true, 18081: true, 18082: true, 18083: true, 18090: true, 18443: true, 41641: true}
+	8090: true, 18080: true, 18081: true, 18082: true, 18083: true, 18090: true, 18091: true, 18443: true, 41641: true}
 
 // Reserved lists the fixed reserved ports, sorted (docs and tests).
 func Reserved() []int {

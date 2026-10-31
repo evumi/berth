@@ -16,6 +16,7 @@ import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resourc
 import type { Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
 import { nextRuns, parseSchedule } from '@/lib/cron'
+import { isValidPanelBackend, MAX_PANEL_BACKENDS } from '@/lib/panel-backends'
 
 const BASE = '/api/v1'
 const ME = 'usr_lin'
@@ -1733,8 +1734,68 @@ on('GET', '/orgs/:org/services/:s/metrics', (m, _b, url) => {
 })
 
 // ---------- nodes ----------
+// ?nodeops=failed|offline seeds a report; ?nodeops=fail makes a requested move fail.
+const nodeOpsMode = flag('nodeops', 'ok')
+if (nodeOpsMode === 'failed' || nodeOpsMode === 'offline') {
+  const n = F.nodes.find((n) => n.id === 'node_tokyo2')!
+  n.offline_state = nodeOpsMode
+  n.cordoned = true
+  n.offline_error = nodeOpsMode === 'failed' ? 'No eligible target has enough capacity.' : ''
+  n.offline_report = { node_id: n.id, state: nodeOpsMode, items: [{ org_id: 'org_harbor', service_id: 'svc_web', service_name: 'web', environment_id: 'env_shop_prod', status: nodeOpsMode === 'failed' ? 'failed' : 'moved', ...(nodeOpsMode === 'failed' ? { reason: 'No eligible target has enough capacity.' } : {}) }] }
+}
+const offlineReadyAt = new Map<string, number>()
+on('POST', '/nodes/:n/offline', (m, body) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const n = F.nodes.find((n) => n.id === m[1])
+  if (!n) return err(404, 'not_found', 'node not found')
+  if (body?.confirm !== n.name) return err(422, 'invalid', 'type the exact node name', 'confirm')
+  if (n.offline_state === 'moving' || n.offline_state === 'offline') return err(409, 'conflict', 'node is already moving or offline')
+  const seen = new Set<string>()
+  const items = F.instances.filter((i) => i.node_id === n.id && ['starting', 'healthy', 'draining'].includes(i.state)).flatMap((i) => {
+    const s = F.services.find((s) => s.id === i.service_id)
+    const key = `${i.service_id}/${i.environment_id}`
+    if (!s || seen.has(key)) return []
+    seen.add(key)
+    return [{ org_id: s.org_id, service_id: s.id, service_name: s.name, environment_id: i.environment_id, status: 'moving' as const }]
+  })
+  n.cordoned = true
+  n.offline_state = 'moving'
+  n.offline_error = ''
+  n.offline_report = { node_id: n.id, state: 'moving', items }
+  offlineReadyAt.set(n.id, Date.now() + 6000)
+  return json(200, n)
+})
+on('POST', '/nodes/:n/online', (m) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const n = F.nodes.find((n) => n.id === m[1])
+  if (!n) return err(404, 'not_found', 'node not found')
+  if (n.offline_state === 'moving') return err(409, 'conflict', 'services are still moving')
+  n.offline_state = ''
+  n.offline_error = ''
+  n.offline_report = null
+  n.cordoned = false
+  return json(200, n)
+})
+let panelBackends: string[] = ['http://100.64.0.2:7000']
+on('GET', '/nodes/panel-backends', () => platformAdmin ? json(200, { backends: panelBackends }) : err(403, 'forbidden', 'platform admin required'))
+on('PUT', '/nodes/panel-backends', (_m, body) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const values: unknown = body?.backends
+  if (!Array.isArray(values) || values.length > MAX_PANEL_BACKENDS || values.some((v) => typeof v !== 'string' || !isValidPanelBackend(v)) || new Set(values).size !== values.length) return err(422, 'invalid', 'use unique http(s) origins with an explicit port', 'backends')
+  panelBackends = values as string[]
+  return json(200, { backends: panelBackends })
+})
 on('GET', '/nodes', () => {
   if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  for (const n of F.nodes) {
+    if (n.offline_state !== 'moving' || Date.now() < (offlineReadyAt.get(n.id) ?? Infinity)) continue
+    n.offline_state = nodeOpsMode === 'fail' ? 'failed' : 'offline'
+    n.offline_error = nodeOpsMode === 'fail' ? 'No eligible target has enough capacity.' : ''
+    if (n.offline_report) {
+      n.offline_report.state = n.offline_state
+      for (const item of n.offline_report.items) { item.status = nodeOpsMode === 'fail' ? 'failed' : 'moved'; if (n.offline_error) item.reason = n.offline_error }
+    }
+  }
   const now = Math.floor(Date.now() / 60e3) * 60e3
   return list(F.nodes.map((n) => ({ ...n, memory: nodeMemoryAt(n, now, Math.round(now / 60e3)) })))
 })
@@ -2363,6 +2424,7 @@ on('DELETE', '/orgs/:org/services/:s/links/:t', (m) => {
 })
 // ?allowlist=off → the database's node reports that it cannot enforce IP allowlists
 const allowlistOff = flag('allowlist', 'on') === 'off'
+const mockTlsExpiry = new Date(Date.now() + 30 * 86400_000).toISOString()
 // ?extclosing=1 → the database's old container still holds a port that was turned off (closing)
 const extClosing = flag('extclosing', '0') === '1'
 // ?pubip=none → no node reported a public IP and the panel has none either
@@ -2415,7 +2477,16 @@ function connectionView(s: Service, envId: string) {
       : node?.public_ip
         ? [node.public_ip, 'node']
         : ['198.51.100.20', 'panel']
-  const active = available && row.enabled
+  // External access is TLS-only: kinds without a TLS listener are never published.
+  const tlsSupported = ['postgres', 'mysql', 'redis'].includes(kind)
+  const tls = tlsSupported
+  const active = available && row.enabled && tlsSupported
+  let externalUrl = active && row.port && host ? dbURL(kind, k.user, `${host.includes(':') ? `[${host}]` : host}:${row.port}`, k.database) : ''
+  if (tls && externalUrl) {
+    if (kind === 'postgres') externalUrl = externalUrl.replace('sslmode=disable', 'sslmode=verify-full&sslrootcert=ca.pem')
+    if (kind === 'mysql') externalUrl += '?tls=berth'
+    if (kind === 'redis') externalUrl = externalUrl.replace('redis:', 'rediss:')
+  }
   const closing = [...(row.closing_ports ?? []), ...(extClosing && s.id === 'svc_pg' && !row.closing_ports?.length ? [25433] : [])]
   return {
     environment_id: envId,
@@ -2440,7 +2511,11 @@ function connectionView(s: Service, envId: string) {
       host: active ? host : '',
       host_source: active ? hostSource : '',
       node_id: row.node_id,
-      url_template: active && row.port && host ? dbURL(kind, k.user, `${host.includes(':') ? `[${host}]` : host}:${row.port}`, k.database) : '',
+      url_template: externalUrl,
+      tls,
+      tls_supported: tlsSupported,
+      tls_required: tls,
+      tls_expires_at: tls ? mockTlsExpiry : undefined,
       allowlist_enforced: !row.node_id ? null : !allowlistOff,
       // Tenants get a fixed reason; the node's raw iptables output is only on the Nodes page.
       allowlist_error: row.node_id && allowlistOff ? "The node's agent does not run as root, so it cannot program the firewall." : '',
@@ -2478,6 +2553,13 @@ on('POST', '/orgs/:org/services/:s/connection/reveal', (m, _b, url) => {
     external_url: view.external.url_template ? fill(view.external.url_template) : '',
   })
 })
+on('GET', '/orgs/:org/services/:s/external-access/ca.pem', (m) => {
+  const s = F.services.find((s) => s.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (!connectionView(s, prodOf(s.project_id).id).external.tls) return err(404, 'not_found', 'external TLS is not configured')
+  // Public fixture material only; this endpoint never returns a private key.
+  return new Response('-----BEGIN CERTIFICATE-----\nQmVydGggbW9jayBDQSBjZXJ0aWZpY2F0ZQ==\n-----END CERTIFICATE-----\n', { headers: { 'Content-Type': 'application/x-pem-file', 'Cache-Control': 'no-store' } })
+})
 on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
   const s = F.services.find((x) => x.id === m[2])
   if (!s) return err(404, 'not_found', 'service not found')
@@ -2487,7 +2569,7 @@ on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
   const port = Number(b?.port ?? 0)
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) return err(422, 'invalid', 'port must be 0 (auto) or 1024-65535', 'port')
   if (port && reservedPort(port)) return err(422, 'invalid', `port ${port} is reserved by the platform`, 'port')
-  const raw: unknown[] = Array.isArray(b?.allow_cidrs) ? b.allow_cidrs : []
+  const raw: unknown[] = Array.isArray(b?.allow_cidrs) ? b.allow_cidrs : (F.externalAccess[s.id]?.allow_cidrs ?? [])
   if (raw.length > 50) return err(422, 'invalid', 'at most 50 IP ranges', 'allow_cidrs')
   const cidrs: string[] = []
   for (const [i, c] of raw.entries()) {
@@ -2506,12 +2588,15 @@ on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
     const p = 20000 + Math.floor(Math.random() * 10000)
     if (!used.has(p)) assigned = p
   }
-  const portChanged = enabled !== prev.enabled || (enabled && assigned !== prev.port)
+  const tls = ['postgres', 'mysql', 'redis'].includes(s.source.database_kind ?? '')
+  if (b?.tls === false) return err(422, 'invalid', 'external access is always TLS; it cannot be turned off', 'tls')
+  if (enabled && !tls) return err(422, 'invalid', 'external access is TLS-only and supports Postgres, MySQL and Redis databases; this database cannot be published', 'enabled')
+  const portChanged = enabled !== prev.enabled || (enabled && assigned !== prev.port) || tls !== !!prev.tls
   const prodId = prodOf(s.project_id).id
   const deployed = F.deployments.some((d) => d.service_id === s.id && d.environment_id === prodId)
   // The running container keeps publishing the old port (closed) until the redeploy replaces it.
   const closingPorts = deployed && prev.enabled && prev.port && (!enabled || assigned !== prev.port) ? [prev.port] : []
-  F.externalAccess[s.id] = { enabled, requested_port: port, port: assigned, allow_cidrs: cidrs, node_id: node, closing_ports: closingPorts }
+  F.externalAccess[s.id] = { enabled, requested_port: port, port: assigned, allow_cidrs: cidrs, node_id: node, closing_ports: closingPorts, tls }
   if (closingPorts.length) {
     setTimeout(() => {
       const r = F.externalAccess[s.id]

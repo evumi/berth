@@ -17,6 +17,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 
+	"github.com/evumi/berth/internal/agent/atomicfile"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -184,30 +185,14 @@ func (l *PullLedger) record(id, principal string) {
 		return
 	}
 	if err == nil {
-		err = writeFileAtomic(l.path, b)
+		err = os.MkdirAll(filepath.Dir(l.path), 0o700)
+	}
+	if err == nil {
+		err = atomicfile.Write(l.path, b, 0o600)
 	}
 	if err != nil {
 		l.log.Warn("persist image pull ledger", "err", err)
 	}
-}
-
-func writeFileAtomic(path string, b []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".image-pulls-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }
 
 // lockImage serializes check-pull-create for one image name, so another org's pull cannot

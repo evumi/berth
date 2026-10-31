@@ -23,6 +23,9 @@ const DefaultUser = "berth"
 // Headscale API is unreachable.
 var tailnetPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
+// tailnetPrefix6 is Headscale's default IPv6 range (one address per node, next to the IPv4).
+var tailnetPrefix6 = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+
 // Config configures the Manager. The mesh is optional: with HeadscaleURL empty the platform
 // stays in single-node/LAN mode and New returns a nil *Manager, whose methods are no-ops.
 type Config struct {
@@ -35,6 +38,9 @@ type Config struct {
 	PublishedPorts      string // see PolicyOptions
 	ControlPorts        []int
 	IngressControlPorts []int
+	// StandbyPanels returns the standby panel origins to open to ingress nodes (see
+	// PolicyOptions.StandbyPanels); nil: none. Read at every Sync.
+	StandbyPanels func(ctx context.Context) ([]string, error)
 
 	// LocalAddrs lists this host's addresses; the Headscale node owning one of them is the
 	// control node (the panel host). Default: net.InterfaceAddrs.
@@ -293,7 +299,14 @@ func (m *Manager) Sync(ctx context.Context) error {
 		// The panel host is in the tailnet without an agent of its own.
 		pn = append(pn, PolicyNode{ID: "control", IP: control, Control: true})
 	}
-	doc, err := RenderPolicy(pn, m.cfg.policyOptions())
+	opt := m.cfg.policyOptions()
+	if m.cfg.StandbyPanels != nil {
+		// Failing closes nothing: the policy is left as it is until the list can be read.
+		if opt.StandbyPanels, err = m.cfg.StandbyPanels(ctx); err != nil {
+			return fmt.Errorf("mesh: read standby panels: %w", err)
+		}
+	}
+	doc, err := RenderPolicy(pn, opt)
 	if err != nil {
 		return err
 	}

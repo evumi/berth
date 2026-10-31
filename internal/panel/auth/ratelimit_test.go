@@ -330,3 +330,33 @@ func TestLimiterTablesAreBounded(t *testing.T) {
 		}
 	}
 }
+
+// A proxy source (the panel's ingress nodes) makes X-Forwarded-For from those peers name the
+// client, so users behind one ingress get their own login keys; other peers' headers are
+// still ignored.
+func TestTrustedProxySource(t *testing.T) {
+	now := time.Unix(1000, 0)
+	l := NewLoginLimiter(func() time.Time { return now })
+	ingress := netip.MustParsePrefix("100.64.0.2/32")
+	l.SetTrustedProxySource(func() []netip.Prefix { return []netip.Prefix{ingress} })
+	for i := 0; i < loginFree+1; i++ {
+		l.AllowLogin(loginReq("100.64.0.2:5000", "203.0.113.66"), "victim@x.io", false)
+	}
+	if ok, _ := l.AllowLogin(loginReq("100.64.0.2:5000", "203.0.113.66"), "victim@x.io", false); ok {
+		t.Fatal("attacker behind the ingress not limited")
+	}
+	if ok, _ := l.AllowLogin(loginReq("100.64.0.2:5001", "192.0.2.10"), "victim@x.io", false); !ok {
+		t.Fatal("another client behind the same ingress locked out")
+	}
+	// A worker's forwarded header is not believed: its own address is the key.
+	if got := l.clientIPLocked(loginReq("100.64.0.3:1", "203.0.113.66")); got != "100.64.0.3" {
+		t.Fatalf("non-ingress peer client = %s", got)
+	}
+	if got := l.clientIPLocked(loginReq("100.64.0.2:1", "203.0.113.66")); got != "203.0.113.66" {
+		t.Fatalf("ingress peer client = %s", got)
+	}
+	// Loopback from SetTrustedProxies stays trusted next to the source.
+	if got := l.clientIPLocked(loginReq("127.0.0.1:1", "198.51.100.7")); got != "198.51.100.7" {
+		t.Fatalf("loopback peer client = %s", got)
+	}
+}

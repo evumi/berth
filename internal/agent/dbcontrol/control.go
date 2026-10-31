@@ -83,6 +83,9 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 	if err != nil {
 		return nil, err
 	}
+	if q.GetOp() == "external_tls_config" {
+		return &agentpb.DatabaseControlResult{Position: env["BERTH_EXTERNAL_TLS_FINGERPRINT"]}, nil
+	}
 	p, err := plan(q, env)
 	if err != nil {
 		return nil, err

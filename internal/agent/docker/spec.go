@@ -26,6 +26,7 @@ const (
 	LabelInstance   = "berth.instance"
 	LabelManaged    = "berth.managed"
 	LabelRedactEnv  = "berth.redact-env" // comma-separated env keys whose values are redacted from logs
+	LabelFiles      = "berth.files"      // JSON array of RunContainer.files paths; their contents are redacted from logs
 	LabelTest       = "berth.test"
 	NetworkPrefix   = "berth-"
 	RuntimeGVisor   = "runsc"
@@ -145,6 +146,17 @@ func validateRun(req *agentpb.RunContainer) error {
 	if len(req.GetExternalPorts()) > 0 && (req.GetNetwork() == "" || req.GetContainerPort() <= 0) {
 		return invalid("external ports need a network and a container port")
 	}
+	if err := validateFiles(req.GetFiles()); err != nil {
+		return err
+	}
+	if len(req.GetFiles()) > 0 {
+		for _, v := range req.GetVolumes() {
+			p := v.GetMountPath()
+			if p == FilesDir || strings.HasPrefix(FilesDir, p+"/") || strings.HasPrefix(p, FilesDir+"/") {
+				return invalid("volumes must not overlap container TLS files")
+			}
+		}
+	}
 	return ValidateExternalPorts(req.GetExternalPorts())
 }
 
@@ -195,6 +207,9 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	if keys := redactEnvKeys(req.GetEnv()); len(keys) > 0 {
 		labels[LabelRedactEnv] = strings.Join(keys, ",")
 	}
+	if fl := filesLabel(req.GetFiles()); fl != "" {
+		labels[LabelFiles] = fl
+	}
 
 	env := make([]string, 0, len(req.GetEnv()))
 	for k, v := range req.GetEnv() {
@@ -212,6 +227,12 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	}
 	if len(req.GetCommand()) > 0 {
 		cfg.Cmd = append([]string(nil), req.GetCommand()...)
+		if len(req.GetFiles()) > 0 {
+			// TLS proxies receive complete configs; image bootstrap scripts would overwrite them
+			// or print credential-bearing defaults. Execute the supplied binary directly.
+			cfg.Entrypoint = []string{req.GetCommand()[0]}
+			cfg.Cmd = append([]string(nil), req.GetCommand()[1:]...)
+		}
 	}
 
 	host := &container.HostConfig{

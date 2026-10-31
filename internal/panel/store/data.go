@@ -106,8 +106,17 @@ type ExternalAccess struct {
 	Port          int      // the assigned host port; kept while disabled so re-enabling is stable
 	AllowCIDRs    []string // normalized prefixes; empty = every address
 	NodeID        string   // node the port is reserved on; "" until the database is placed
-	UpdatedBy     string
-	UpdatedAt     time.Time
+	// TLS: the database serves external clients over TLS with a certificate of its own
+	// (self-signed, never the panel CA). TLSCertPEM is public; TLSKeySealed is the private key
+	// sealed by internal/panel/secrets and is opened only to build RunContainer.files.
+	// TLSHosts are the names/IPs the certificate covers; a change of the node's public host
+	// issues a new certificate.
+	TLS          bool
+	TLSCertPEM   string
+	TLSKeySealed []byte
+	TLSHosts     []string
+	UpdatedBy    string
+	UpdatedAt    time.Time
 }
 
 // ExternalHold is the external port a database instance was started with (migration 0016).

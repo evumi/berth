@@ -61,6 +61,29 @@ func TestSpread(t *testing.T) {
 	}
 }
 
+func TestOfflineSchedulingFencesPinnedPlacement(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range []core.NodeOfflineState{core.NodeOfflineMoving, core.NodeOfflineDone, core.NodeOfflineFailed} {
+		n := node("n", 8000, true, true, core.NodeOnline)
+		n.OfflineState = state
+		s := New(nodes{n}, nil)
+		if _, err := s.Place(ctx, 1, 100, nil); !errors.Is(err, ErrNoNode) {
+			t.Fatalf("state %s accepted ordinary work", state)
+		}
+		_, err := s.Place(ctx, 1, 100, []string{"n"})
+		if state == core.NodeOfflineFailed && err != nil {
+			t.Fatal("failed source must allow pinned rollback")
+		}
+		if state != core.NodeOfflineFailed && !errors.Is(err, ErrNoNode) {
+			t.Fatalf("state %s bypassed fence via pin", state)
+		}
+		ing, err := s.IngressNodes(ctx)
+		if err != nil || len(ing) != 1 {
+			t.Fatal("connected ingress must keep receiving route updates")
+		}
+	}
+}
+
 func TestSchedulerFilters(t *testing.T) {
 	ns := nodes{
 		node("n1", 8000, true, true, core.NodeOnline),

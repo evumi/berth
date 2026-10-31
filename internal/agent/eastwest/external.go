@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agent/docker"
@@ -183,10 +184,21 @@ func specsFrom(ports []*agentpb.ExternalPort) []docker.ExternalSpec {
 	return out
 }
 
+// ErrAllowlistNotEnforced: a port's allowlist restricts its sources, but the node cannot write
+// the rules that enforce it, so the container must not start with the port published.
+var ErrAllowlistNotEnforced = errors.New("external port allowlist is not enforced on this node")
+
+// Restricted reports whether p needs firewall rules before it is published: a closed port or
+// any allowlist. Even 0.0.0.0/0 alone still drops IPv6 sources, so only an empty list is open.
+func Restricted(p *agentpb.ExternalPort) bool {
+	return p.GetClosed() || len(p.GetAllowCidrs()) > 0
+}
+
 // PrepareExternal writes the rules for a container that RunContainer is about to create with
 // external ports. Call the returned func once RunContainer returned (the container's label
-// carries the rules from then on). The error says the rules could not be written; the caller
-// still starts the container (the node reports the allowlist as not enforced).
+// carries the rules from then on). A restricted port the node cannot enforce fails with
+// ErrAllowlistNotEnforced and must not be started; an open port keeps the error of the rule
+// write as a warning.
 func (m *Manager) PrepareExternal(ctx context.Context, instanceID, network string, ports []*agentpb.ExternalPort) (func(), error) {
 	if len(ports) == 0 {
 		return func() {}, nil
@@ -194,18 +206,37 @@ func (m *Manager) PrepareExternal(ctx context.Context, instanceID, network strin
 	if err := docker.ValidateExternalPorts(ports); err != nil {
 		return func() {}, err
 	}
+	limited := false
+	for _, p := range ports {
+		limited = limited || Restricted(p)
+	}
+	if limited {
+		if ok, why, _ := m.ExternalAllowlist(); !ok {
+			return func() {}, fmt.Errorf("%w: %s", ErrAllowlistNotEnforced, why)
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.extPending == nil {
 		m.extPending = map[string]pendingExternal{}
 	}
 	m.extPending[instanceID] = pendingExternal{network: network, specs: specsFrom(ports)}
+	err := m.rulesLocked(ctx)
+	if limited && err == nil {
+		if ok, why, _ := m.ExternalAllowlist(); !ok {
+			err = fmt.Errorf("%w: %s", ErrAllowlistNotEnforced, why)
+		}
+	}
+	if err != nil && limited {
+		delete(m.extPending, instanceID)
+		return func() {}, fmt.Errorf("%w: %v", ErrAllowlistNotEnforced, err)
+	}
 	done := func() {
 		m.mu.Lock()
 		delete(m.extPending, instanceID)
 		m.mu.Unlock()
 	}
-	return done, m.rulesLocked(ctx)
+	return done, err
 }
 
 // ErrNoExternal: the container has no such external ports.
@@ -244,10 +275,42 @@ func (m *Manager) SetExternalAllowlist(ctx context.Context, req *agentpb.SetExte
 		m.extOverride = map[string][]docker.ExternalSpec{}
 	}
 	m.extOverride[c.ID] = want
-	if err := m.saveExternalStateLocked(); err != nil {
+	err = m.saveExternalStateLocked()
+	if err == nil {
+		err = m.rulesLocked(ctx)
+	}
+	limited := false
+	for _, p := range req.GetExternalPorts() {
+		limited = limited || Restricted(p)
+	}
+	if limited && err == nil {
+		if ok, why, _ := m.ExternalAllowlist(); !ok {
+			err = fmt.Errorf("%w: %s", ErrAllowlistNotEnforced, why)
+		}
+	}
+	if limited && err != nil {
+		// A failed firewall change cannot leave the previously open listener serving.
+		stopper, ok := m.cfg.External.(interface {
+			StopExternal(context.Context, string) error
+		})
+		if !ok {
+			return fmt.Errorf("%w; fail-closed container stop unavailable", err)
+		}
+		if stopErr := stopper.StopExternal(context.WithoutCancel(ctx), c.ID); stopErr != nil {
+			return fmt.Errorf("%w; fail-closed container stop failed: %v", err, stopErr)
+		}
+		return fmt.Errorf("%w; database container stopped to close the external port", err)
+	}
+	return err
+}
+
+// StopExternal disables restart before stopping, so a firewall failure closes existing ports.
+func (d DockerAPI) StopExternal(ctx context.Context, id string) error {
+	if _, err := d.Client.ContainerUpdate(ctx, id, client.ContainerUpdateOptions{RestartPolicy: &container.RestartPolicy{Name: container.RestartPolicyDisabled}}); err != nil {
 		return err
 	}
-	return m.rulesLocked(ctx)
+	_, err := d.Client.ContainerStop(ctx, id, client.ContainerStopOptions{})
+	return err
 }
 
 func samePorts(a, b []docker.ExternalSpec) bool {

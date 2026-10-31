@@ -45,12 +45,16 @@ http:
       redirectScheme:
         scheme: https
         permanent: true
+    berth-retry:
+      retry:
+        attempts: 2
+        initialInterval: 100ms
     berth-robots-nx:
       headers:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-891b7b1a352202102d43903926cc509a03736bb9df02ba01c7e76631a0285ba3:
+    berth-config-6e8d3fb8e508bc7cbb3a889337b1757fa846a039db2557c9e06c384a91d518ae:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1
@@ -60,6 +64,10 @@ http:
         servers:
           - url: http://127.0.0.1:7000
         passHostHeader: true
+  serversTransports:
+    berth-backends:
+      forwardingTimeouts:
+        dialTimeout: 3s
 tcp:
   routers:
     berth-derp:

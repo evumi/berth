@@ -119,6 +119,34 @@ func TestClient(t *testing.T) {
 	}
 }
 
+// Ingress relays reach standby panels on tailnet addresses, and only those, on their port.
+func TestRenderPolicyStandbyPanels(t *testing.T) {
+	nodes := []PolicyNode{
+		{ID: "ctl", IP: "100.64.0.1", Ingress: true, Worker: true, Control: true},
+		{ID: "wrk", IP: "100.64.0.3", Worker: true},
+	}
+	got, err := RenderPolicy(nodes, PolicyOptions{StandbyPanels: []string{
+		"http://100.64.0.9:7000", "https://100.64.0.10", "http://100.64.0.9:7000",
+		"https://panel.example.com", "http://192.0.2.4:7000",
+		"http://[fd7a:115c:a1e0::9]:7000", "http://[fd00::9]:7000",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc policyDoc
+	if err := json.Unmarshal(got, &doc); err != nil {
+		t.Fatal(err)
+	}
+	last := doc.ACLs[len(doc.ACLs)-1]
+	if strings.Join(last.Src, ",") != "berth-ctl" || strings.Join(last.Dst, ",") != "berth-standby-100-64-0-10:443,berth-standby-100-64-0-9:7000,berth-standby-fd7a-115c-a1e0--9:7000" {
+		t.Fatalf("standby rule: %+v", last)
+	}
+	// The tailnet IPv6 standby is opened too; a ULA outside Headscale's range is not.
+	if doc.Hosts["berth-standby-100-64-0-9"] != "100.64.0.9/32" || doc.Hosts["berth-standby-fd7a-115c-a1e0--9"] != "fd7a:115c:a1e0::9/128" || len(doc.Hosts) != 6 {
+		t.Fatalf("hosts: %v", doc.Hosts)
+	}
+}
+
 func TestRenderPolicy(t *testing.T) {
 	nodes := []PolicyNode{
 		{ID: "node_wrk2", IP: "100.64.0.3", Worker: true},

@@ -198,3 +198,25 @@ func TestLogConfig(t *testing.T) {
 		}
 	}
 }
+
+// The files label names the paths only; the content stays out of Docker metadata.
+func TestCreateOptionsFilesLabel(t *testing.T) {
+	ip := netip.MustParseAddr("127.0.0.1")
+	if l := createOptions(validReq(), ip, "").Config.Labels; l[LabelFiles] != "" {
+		t.Fatalf("label without files: %q", l[LabelFiles])
+	}
+	req := validReq()
+	req.Files = []*agentpb.ContainerFile{
+		{Path: "/etc/berth-tls/server.crt", Content: []byte("CERT"), Mode: 0o644},
+		{Path: "/etc/berth-tls/server.key", Content: []byte("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----\n"), Mode: 0o600},
+	}
+	l := createOptions(req, ip, "").Config.Labels
+	if l[LabelFiles] != `["/etc/berth-tls/server.crt","/etc/berth-tls/server.key"]` {
+		t.Fatalf("files label %q", l[LabelFiles])
+	}
+	for _, v := range l {
+		if strings.Contains(v, "MIIEvQ") || strings.Contains(v, "CERT") {
+			t.Fatalf("file content in a label: %q", v)
+		}
+	}
+}

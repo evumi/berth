@@ -545,6 +545,30 @@ export interface BerthNode {
   created_at: string
   /** The newest minute of memory by owner; null when the node reported nothing in the last 5 minutes. */
   memory?: NodeMemory | null
+  /** "moving" while services are moved off, "offline" once out of service, "failed" when a move could not finish. */
+  offline_state?: OfflineState | ''
+  offline_error?: string
+  offline_at?: string
+  offline_report?: OfflineReport | null
+}
+
+export type OfflineState = 'moving' | 'offline' | 'failed'
+
+export interface OfflineItem {
+  org_id: string
+  service_id: string
+  service_name: string
+  environment_id: string
+  status: 'moving' | 'moved' | 'failed'
+  /** Safe backend reason; never contains credential values. */
+  reason?: string
+}
+
+/** Per-service outcome of taking a node offline. */
+export interface OfflineReport {
+  node_id: string
+  state: OfflineState
+  items: OfflineItem[]
 }
 
 /** PATCH /nodes/{node}: at least one field. */
@@ -583,6 +607,11 @@ export interface PanelEndpointNodeStatus {
 export interface PanelEndpoints {
   endpoints: string[]
   nodes: PanelEndpointNodeStatus[]
+}
+
+/** GET/PUT /nodes/panel-backends: panel origins ingress nodes forward to during a planned move. */
+export interface PanelBackends {
+  backends: string[]
 }
 
 /** One minute of a node's memory by owner, in MB (GET /nodes/{node}/metrics). */
@@ -752,6 +781,16 @@ export interface ExternalAccess {
   allow_cidrs: string[]
   /** Enabled with an empty allowlist (or 0.0.0.0/0, ::/0). */
   open_to_all: boolean
+  /** External access is TLS-only, behind a per-database self-signed certificate that clients
+   * trust as their CA; equals tls_supported. */
+  tls?: boolean
+  /** Whether this database can be exposed at all (Postgres, MySQL, Redis: a TLS-only listener).
+   * Omitted by older panels. */
+  tls_supported?: boolean
+  /** Always equals tls: the published port accepts only TLS. */
+  tls_required?: boolean
+  /** When the server certificate expires; set while TLS is on. */
+  tls_expires_at?: string
   /** The admin-set address of the node, else the IP its agent reported (flag, interface or
    * cloud metadata), else the panel's --public-ip; "" when unknown. */
   host: string

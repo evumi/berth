@@ -23,6 +23,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
+	"github.com/evumi/berth/internal/panel/presence"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -70,7 +71,28 @@ type Refresher struct {
 	isControl func(core.Node) bool
 	warned    map[string]bool // remote ingress nodes warned about a loopback-only panel
 	edge      EdgeSource      // preview protection and toolbar; nil: no edge routes
+	relayCaps RelayCaps       // which nodes' agents serve the panel relay; nil: none
 	nodes     map[string]*nodeState
+
+	// clock decides whether a disconnected node still serves (presence); shared rule with the
+	// east-west proxies. refreshAt holds the one-shot re-render armed for each node's window end.
+	clock     presence.Clock
+	refreshMu sync.Mutex // guards refreshAt; input runs under mu, so it cannot take mu again
+	refreshAt map[string]*time.Timer
+}
+
+// RelayCaps tells whether a node's current agent connection serves the panel relay
+// (agentsrv.Registry.Capabilities). Other nodes get the panel backends directly.
+type RelayCaps interface {
+	PanelRelay(nodeID string) bool
+}
+
+// SetRelayCaps installs the relay capability lookup. Call before the first push; nil: no node has
+// the relay.
+func (r *Refresher) SetRelayCaps(c RelayCaps) {
+	r.mu.Lock()
+	r.relayCaps = c
+	r.mu.Unlock()
 }
 
 // NewRefresher wires a Refresher. timeout bounds one push to one node (default 60 s; the agent
@@ -80,7 +102,8 @@ func NewRefresher(st store.Store, sender Sender, ingress IngressLister, keys Cer
 		log = slog.Default()
 	}
 	r := &Refresher{store: st, sender: sender, ingress: ingress, keys: keys, opts: opts, log: log, timeout: 60 * time.Second, now: time.Now,
-		warned: map[string]bool{}, nodes: map[string]*nodeState{}}
+		warned: map[string]bool{}, nodes: map[string]*nodeState{}, refreshAt: map[string]*time.Timer{}}
+	r.clock = presence.Clock{Now: func() time.Time { return r.now() }, Grace: opts.DisconnectGrace}
 	r.seq = r.loadSeq()
 	return r
 }
@@ -128,16 +151,38 @@ func (r *Refresher) Build(ctx context.Context) (*Rendered, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Render(in, r.opts)
+	o := r.opts
+	if o.StandbyPanelBackends, err = r.PanelBackends(ctx); err != nil {
+		return nil, err
+	}
+	return Render(in, o)
 }
 
-// input loads the route table.
+// input keeps healthy instances on draining nodes until their replacements are ready, and on
+// nodes whose agent stream dropped for as long as presence says they may be back (their
+// containers keep running; an agent self-update restart must not empty the routes). Nodes past
+// that window and completed offline nodes cannot serve backends.
 func (r *Refresher) input(ctx context.Context) (Input, error) {
 	sys := r.store.System()
 	insts, err := sys.AllLiveInstances(ctx)
 	if err != nil {
 		return Input{}, fmt.Errorf("load instances: %w", err)
 	}
+	nodes, err := sys.ListNodes(ctx)
+	if err != nil {
+		return Input{}, fmt.Errorf("load nodes: %w", err)
+	}
+	outOfService := map[string]bool{}
+	for _, n := range nodes {
+		if !r.clock.Serving(n) {
+			outOfService[n.ID] = true
+			continue
+		}
+		if n.Status != core.NodeOnline {
+			r.refreshWhenWindowEnds(n)
+		}
+	}
+	insts = slices.DeleteFunc(insts, func(i core.Instance) bool { return outOfService[i.NodeID] })
 	domains, err := sys.AllDomains(ctx)
 	if err != nil {
 		return Input{}, fmt.Errorf("load domains: %w", err)
@@ -244,6 +289,31 @@ func (r *Refresher) environmentKinds(ctx context.Context, domains []core.Domain)
 	return asleep, previews, nil
 }
 
+// refreshWhenWindowEnds arms one re-render for the moment a disconnected node's reconnect
+// window ends, so its backends leave the routes then even if nothing else changes. A node that
+// comes back cancels nothing: the re-render finds it online and keeps it.
+func (r *Refresher) refreshWhenWindowEnds(n core.Node) {
+	until := r.clock.Until(n)
+	if until.IsZero() {
+		return
+	}
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	if t := r.refreshAt[n.ID]; t != nil {
+		t.Stop()
+	}
+	r.refreshAt[n.ID] = time.AfterFunc(max(until.Sub(r.now()), 0)+time.Second, func() {
+		r.refreshMu.Lock()
+		delete(r.refreshAt, n.ID)
+		r.refreshMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+		defer cancel()
+		if err := r.RefreshRoutes(ctx); err != nil {
+			r.log.Warn("refresh routes after a node's reconnect window", "node", n.ID, "err", err)
+		}
+	})
+}
+
 // RefreshRoutes pushes the current routes to every online ingress node and waits until each
 // confirms. It returns an error naming every node that failed.
 func (r *Refresher) RefreshRoutes(ctx context.Context) error {
@@ -314,7 +384,13 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	if err != nil {
 		return nil, err
 	}
-	rend, err := Render(in, r.opts)
+	standby, err := r.PanelBackends(ctx)
+	if err != nil {
+		return nil, err
+	}
+	base := r.opts
+	base.StandbyPanelBackends = standby
+	rend, err := Render(in, base)
 	if err != nil {
 		return nil, err
 	}
@@ -322,11 +398,12 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 		return &snapshot{}, nil // rendered only to report a broken table; no version handed out
 	}
 	// Ingress nodes other than the control node get their own variant (panel over the mesh,
-	// no passthrough), and nodes without a running edge proxy theirs (Options.NoEdge). One
-	// version covers them all, so it changes when any does.
+	// no passthrough), nodes without a running edge proxy theirs (Options.NoEdge), and nodes
+	// whose agent serves the panel relay theirs (Options.PanelRelay). One version covers them
+	// all, so it changes when any does.
 	type variant struct {
-		remote, noEdge bool
-		tag            string
+		remote, noEdge, relay bool
+		tag                   string
 	}
 	// The version covers every ingress node, not only the ones this push targets, so a push to
 	// one node does not change the version of an unchanged table.
@@ -342,16 +419,17 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	renders := map[variant]*Rendered{}
 	of := map[string]variant{}
 	for _, n := range every {
-		v := variant{remote: !r.control(n), noEdge: !n.EdgeProxy, tag: errorpage.NodeTag(n.ID)}
+		v := variant{remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
 		of[n.ID] = v
 		if _, ok := renders[v]; ok {
 			continue
 		}
-		o := r.opts
+		o := base
 		if v.remote {
 			o = r.remoteOptions(ctx)
+			o.StandbyPanelBackends = standby
 		}
-		o.NoEdge, o.NodeTag = v.noEdge, v.tag
+		o.NoEdge, o.NodeTag, o.PanelRelay = v.noEdge, v.tag, v.relay
 		if renders[v], err = Render(in, o); err != nil {
 			return nil, err
 		}
@@ -740,6 +818,7 @@ func (r *Refresher) message(rend *Rendered, ver string) (*agentpb.ApplyRoutes, e
 		Version:        ver,
 		TraefikYaml:    rend.YAML,
 		ExpectServices: rend.ExpectServices,
+		PanelRelay:     rend.PanelRelay,
 	}
 	if rend.Edge != nil {
 		e := proto.Clone(rend.Edge).(*agentpb.ApplyEdge)

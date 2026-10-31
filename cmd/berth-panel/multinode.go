@@ -21,6 +21,7 @@ import (
 	"github.com/evumi/berth/internal/panel/install"
 	"github.com/evumi/berth/internal/panel/mesh"
 	"github.com/evumi/berth/internal/panel/registry"
+	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
@@ -108,7 +109,9 @@ func (m *multiNodeFlags) setup(c config, db *sqlite.DB, srv *agentsrv.Server, bo
 		mgr, err := mesh.New(mesh.Config{
 			HeadscaleURL: m.headscaleURL, APIKey: os.Getenv("BERTH_HEADSCALE_API_KEY"), LoginServer: login,
 			PublishedPorts: m.publishedPorts, ControlPorts: control, IngressControlPorts: ingressOnly,
-			Log: log.With("component", "mesh"),
+			// panel relay (routing): ingress nodes must reach the standby panel origins.
+			StandbyPanels: func(ctx context.Context) ([]string, error) { return routing.StoredPanelBackends(ctx, db.System()) },
+			Log:           log.With("component", "mesh"),
 		}, db.System(), srv.Registry())
 		if err != nil {
 			return nil, err

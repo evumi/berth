@@ -200,19 +200,32 @@ func (o *Orchestrator) JobContainer(ctx context.Context, orgID, serviceID, envID
 	if err != nil {
 		return nil, err
 	}
-	nodeID := ""
+	// The first healthy live instance on a node that can take a command job: a replica on a
+	// cordoned, offline or moving node is skipped, not the end of the search.
+	var node *core.Node
+	unavailable := ""
 	for _, i := range insts {
-		if i.State == core.InstanceHealthy && i.NodeID != "" && i.DeploymentID == live.ID {
-			nodeID = i.NodeID
-			break
+		if i.State != core.InstanceHealthy || i.NodeID == "" || i.DeploymentID != live.ID {
+			continue
 		}
+		n, err := o.store.System().Node(ctx, i.NodeID)
+		if err != nil {
+			return nil, fmt.Errorf("node %s: %w", i.NodeID, err)
+		}
+		if n.Status != core.NodeOnline || n.Cordoned || n.OfflineState != core.NodeInService {
+			if unavailable == "" {
+				unavailable = i.NodeID
+			}
+			continue
+		}
+		node = n
+		break
 	}
-	if nodeID == "" {
+	if node == nil {
+		if unavailable != "" {
+			return nil, fmt.Errorf("node %s is unavailable for command jobs: %w", unavailable, core.ErrConflict)
+		}
 		return nil, ErrNoLiveDeployment
-	}
-	node, err := o.store.System().Node(ctx, nodeID)
-	if err != nil {
-		return nil, fmt.Errorf("node %s: %w", nodeID, err)
 	}
 	r := &run{o: o, os: os, dep: live, svc: svc, env: env, red: NewRedactor(), image: live.Image}
 	r.serviceHost, err = serviceaddress.Hostname(ctx, os, o.store.System(), svc.ID, env)

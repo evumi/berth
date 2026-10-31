@@ -12,7 +12,7 @@ import (
 // listeners). The policy refuses all of them.
 func TestPlatformLoopbackPortsReserved(t *testing.T) {
 	var p Policy
-	for _, port := range []int{8090, 18090, 8082, 8083, 18082, 18083} {
+	for _, port := range []int{8090, 18090, 18091, 8082, 8083, 18082, 18083} {
 		if err := p.Allowed(port); err == nil {
 			t.Errorf("Allowed(%d) = nil: a tenant database can take a platform loopback port", port)
 		}

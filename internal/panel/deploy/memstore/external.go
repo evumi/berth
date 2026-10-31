@@ -23,6 +23,8 @@ func (s *Store) externalRows() map[string]*store.ExternalAccess {
 func cpAccess(a *store.ExternalAccess) *store.ExternalAccess {
 	c := *a
 	c.AllowCIDRs = append([]string{}, a.AllowCIDRs...)
+	c.TLSHosts = append([]string{}, a.TLSHosts...)
+	c.TLSKeySealed = append([]byte(nil), a.TLSKeySealed...)
 	return &c
 }
 

@@ -59,6 +59,16 @@ func lastRun(e *tenv) *agentpb.RunContainer {
 // reserved on the node the database lands on.
 func TestExternalPortsOnlyForEnabledDatabases(t *testing.T) {
 	e := newTestEnv(t, 2)
+	for _, id := range []string{"node1", "node2"} {
+		n, err := e.st.System().Node(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.ExternalAllowlist = true
+		if err := e.st.System().UpsertNode(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
 	dbService(e, "svc_pg")
 	e.service("svc_web", nil)
 	e.setExternal(&store.ExternalAccess{ServiceID: "svc_pg", Enabled: true, Port: 25432, RequestedPort: 25432, AllowCIDRs: []string{"203.0.113.0/24"}})
@@ -69,7 +79,7 @@ func TestExternalPortsOnlyForEnabledDatabases(t *testing.T) {
 	e.wait(d.ID, core.DeployLive)
 	run := lastRun(e)
 	ext := run.GetExternalPorts()
-	if len(ext) != 1 || ext[0].GetContainerPort() != 5432 || ext[0].GetHostPort() != 25432 || strings.Join(ext[0].GetAllowCidrs(), ",") != "203.0.113.0/24" {
+	if len(ext) != 1 || ext[0].GetContainerPort() != 6432 || ext[0].GetHostPort() != 25432 || strings.Join(ext[0].GetAllowCidrs(), ",") != "203.0.113.0/24" {
 		t.Fatalf("external ports %v", ext)
 	}
 	if run.GetContainerPort() != 5432 {

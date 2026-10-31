@@ -1,0 +1,508 @@
+// Package panelrelay is the ingress node's loopback reverse proxy in front of the panel. Traefik
+// routes the panel hostnames here, so a request that arrives while the panel is being moved waits
+// for a healthy backend instead of failing with 502.
+package panelrelay
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/evumi/berth/internal/agent/atomicfile"
+	"github.com/evumi/berth/internal/agent/handover"
+	"github.com/evumi/berth/internal/agentpb"
+)
+
+const (
+	maxBackends       = 9 // node-local primary plus eight standby origins
+	defaultHealthPath = "/api/v1/healthz"
+	dialTimeout       = 2 * time.Second
+	// dialFailureThreshold is how many consecutive failures to reach a backend (request dials
+	// and probe transport errors count together) take it out of rotation. One refused or
+	// timed-out dial is network noise; moving on it would hand the request, a write perhaps,
+	// to the next panel, and two panels taking writes are two SQLite databases. An explicit
+	// non-200 readiness answer still takes effect at once: the panel itself said it is not
+	// ready.
+	dialFailureThreshold = 3
+)
+
+var (
+	errUnavailable = errors.New("panel unavailable")
+	errNoBackend   = fmt.Errorf("%w: no panel is configured", errUnavailable)
+	errOverloaded  = fmt.Errorf("%w: too many requests are waiting", errUnavailable)
+	errWaitTimeout = fmt.Errorf("%w: no panel became healthy in time", errUnavailable)
+	errNotHealthy  = fmt.Errorf("%w: no panel is healthy", errUnavailable)
+)
+
+// Config configures the relay. Zero values get defaults.
+type Config struct {
+	// Addr is the loopback listen address (default 127.0.0.1:18091).
+	Addr string
+	// StateFile keeps the backend list across restarts (JSON, 0600). Empty: not persisted.
+	StateFile     string
+	Log           *slog.Logger
+	MaxWaiting    int           // requests that may wait for a panel at once (1024)
+	MaxWait       time.Duration // longest a request waits for a panel (60 s)
+	ProbeInterval time.Duration // health check period (1 s)
+	ProbeTimeout  time.Duration // one health check's deadline (2 s)
+}
+
+// Relay is the panel relay. Create it with New; it is safe for concurrent use.
+type Relay struct {
+	cfg         Config
+	log         *slog.Logger
+	proxy       *httputil.ReverseProxy
+	probeClient *http.Client
+
+	applyMu sync.Mutex // serializes Apply, persistence included
+
+	mu         sync.Mutex
+	backends   []*backend
+	healthPath string
+	changed    chan struct{} // closed and replaced when the health or the list changes
+	runCtx     context.Context
+	stopProbes context.CancelFunc
+	waiting    atomic.Int64
+}
+
+type backend struct {
+	origin       string // scheme://host:port
+	healthy      bool   // guarded by Relay.mu; only a successful readiness probe sets it true
+	dialFailures int    // consecutive failures to reach it while healthy; guarded by Relay.mu
+}
+
+// BackendStatus is one backend and whether requests may go to it now.
+type BackendStatus struct {
+	Origin  string
+	Healthy bool
+}
+
+// New returns a relay with the backend list from cfg.StateFile, if it has one.
+func New(cfg Config) *Relay {
+	if cfg.Addr == "" {
+		cfg.Addr = "127.0.0.1:18091"
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	if cfg.MaxWaiting <= 0 {
+		cfg.MaxWaiting = 1024
+	}
+	if cfg.MaxWait <= 0 {
+		cfg.MaxWait = 60 * time.Second
+	}
+	if cfg.ProbeInterval <= 0 {
+		cfg.ProbeInterval = time.Second
+	}
+	if cfg.ProbeTimeout <= 0 {
+		cfg.ProbeTimeout = 2 * time.Second
+	}
+	r := &Relay{
+		cfg:         cfg,
+		log:         cfg.Log,
+		changed:     make(chan struct{}),
+		probeClient: &http.Client{Timeout: cfg.ProbeTimeout, Transport: newTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}
+	r.proxy = &httputil.ReverseProxy{
+		Rewrite:       rewrite,
+		Transport:     &relayTransport{r: r, base: newTransport()},
+		FlushInterval: -1,
+		ErrorHandler:  r.handleError,
+		ErrorLog:      slog.NewLogLogger(cfg.Log.Handler(), slog.LevelWarn),
+	}
+	r.loadState()
+	return r
+}
+
+// newTransport dials every request fresh: a connection kept alive to a panel that just went away
+// would only fail on its next request.
+func newTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		DisableKeepAlives:     true,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
+// URL is what Traefik dials.
+func (r *Relay) URL() string { return "http://" + r.cfg.Addr }
+
+// Listen binds cfg.Addr, which must be loopback. The socket survives a self-update restart.
+func (r *Relay) Listen() (net.Listener, error) {
+	ap, err := netip.ParseAddrPort(r.cfg.Addr)
+	if err != nil || !ap.Addr().IsLoopback() {
+		return nil, fmt.Errorf("panel relay: listen address must be a loopback ip:port, got %q", r.cfg.Addr)
+	}
+	return handover.Listen("panel-relay", r.cfg.Addr)
+}
+
+// Serve proxies requests on ln and probes the backends until ctx ends.
+func (r *Relay) Serve(ctx context.Context, ln net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	r.mu.Lock()
+	r.runCtx = ctx
+	r.restartProbesLocked()
+	r.mu.Unlock()
+	hs := &http.Server{Handler: r.proxy, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		<-ctx.Done()
+		sc, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := hs.Shutdown(sc); err != nil {
+			_ = hs.Close()
+		}
+	}()
+	err := hs.Serve(ln)
+	cancel()
+	<-stopped
+	if !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// Apply replaces the backend list and health path, restarts the probes and saves them for the
+// next start. A bad backend refuses the whole list: the panel's list is the one that routes
+// requests.
+func (r *Relay) Apply(pr *agentpb.PanelRelay) error {
+	origins, err := parseBackends(pr.GetBackends())
+	if err != nil {
+		return err
+	}
+	healthPath, err := parseHealthPath(pr.GetHealthPath())
+	if err != nil {
+		return err
+	}
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	r.mu.Lock()
+	r.setBackendsLocked(origins, healthPath)
+	r.mu.Unlock()
+	// The list serves from memory; a state file that cannot be written only costs the next
+	// restart its head start. The Routes command this belongs to must not fail on it.
+	if err := r.save(origins, healthPath); err != nil {
+		r.log.Warn("panel relay: backends applied but not persisted", "err", err)
+	}
+	return nil
+}
+
+// Status reports the backends and their health, for logging.
+func (r *Relay) Status() []BackendStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]BackendStatus, 0, len(r.backends))
+	for _, b := range r.backends {
+		out = append(out, BackendStatus{Origin: b.origin, Healthy: b.healthy})
+	}
+	return out
+}
+
+func parseBackends(list []string) ([]string, error) {
+	if len(list) > maxBackends {
+		return nil, fmt.Errorf("panel relay: %d backends, at most %d", len(list), maxBackends)
+	}
+	origins := make([]string, 0, len(list))
+	for _, raw := range list {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+			u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return nil, fmt.Errorf("panel relay: invalid backend %q: want an http(s) origin", raw)
+		}
+		if u.Scheme == "http" && !plainHTTPAllowed(u.Hostname()) {
+			// The panel validates this too; the relay refuses on its own so no pushed list can
+			// send session cookies in clear over a public path.
+			return nil, fmt.Errorf("panel relay: invalid backend %q: plain http is only accepted toward loopback, private, link-local or tailnet addresses", raw)
+		}
+		origins = append(origins, u.Scheme+"://"+u.Host)
+	}
+	return origins, nil
+}
+
+// cgnatPrefix is the tailnet IPv4 range (100.64.0.0/10), which netip's IsPrivate leaves out.
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// plainHTTPAllowed mirrors routing.PlainHTTPAllowed: a literal operator-network address.
+func plainHTTPAllowed(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || cgnatPrefix.Contains(ip)
+}
+
+func parseHealthPath(p string) (string, error) {
+	if p == "" {
+		return defaultHealthPath, nil
+	}
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") || strings.ContainsAny(p, "?#") {
+		return "", fmt.Errorf("panel relay: invalid health path %q", p)
+	}
+	return p, nil
+}
+
+// setBackendsLocked keeps the health of backends that stay in the list, so a re-push does not
+// send requests to a draining panel while the probes catch up.
+func (r *Relay) setBackendsLocked(origins []string, healthPath string) {
+	known := map[string]bool{}
+	if healthPath == r.healthPath {
+		for _, b := range r.backends {
+			known[b.origin] = b.healthy
+		}
+	}
+	list := make([]*backend, 0, len(origins))
+	for _, o := range origins {
+		list = append(list, &backend{origin: o, healthy: known[o]})
+	}
+	r.backends = list
+	r.healthPath = healthPath
+	r.restartProbesLocked()
+	r.notifyLocked()
+}
+
+// restartProbesLocked stops the probes of the previous list and starts one per backend.
+func (r *Relay) restartProbesLocked() {
+	if r.stopProbes != nil {
+		r.stopProbes()
+		r.stopProbes = nil
+	}
+	if r.runCtx == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(r.runCtx)
+	r.stopProbes = cancel
+	for _, b := range r.backends {
+		go r.probe(ctx, b, r.healthPath)
+	}
+}
+
+func (r *Relay) notifyLocked() {
+	close(r.changed)
+	r.changed = make(chan struct{})
+}
+
+func (r *Relay) probe(ctx context.Context, b *backend, healthPath string) {
+	t := time.NewTicker(r.cfg.ProbeInterval)
+	defer t.Stop()
+	for {
+		switch ok, answered := r.checkHealth(ctx, b.origin+healthPath); {
+		case ok:
+			r.setHealth(ctx, b, true)
+		case answered:
+			r.setHealth(ctx, b, false)
+		default:
+			r.noteUnreachable(ctx, b)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// checkHealth reports whether the panel answered 200 (ready) and whether it answered at all:
+// 503 means it is draining or a standby, no answer means it could not be reached.
+func (r *Relay) checkHealth(ctx context.Context, target string) (ok, answered bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return false, false
+	}
+	resp, err := r.probeClient.Do(req)
+	if err != nil {
+		return false, false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK, true
+}
+
+// setHealth applies an explicit readiness answer. A ready answer also forgets the backend's
+// dial failures.
+func (r *Relay) setHealth(ctx context.Context, b *backend, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// A probe from a list that was replaced must not change the new list's backends.
+	if ctx.Err() != nil {
+		return
+	}
+	if ok {
+		b.dialFailures = 0
+	}
+	if b.healthy == ok {
+		return
+	}
+	b.healthy = ok
+	r.log.Info("panel relay: backend health changed", "backend", b.origin, "healthy", ok)
+	if ok {
+		r.notifyLocked()
+	}
+}
+
+// noteUnreachable counts a probe that got no answer; see unreachableLocked.
+func (r *Relay) noteUnreachable(ctx context.Context, b *backend) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	r.unreachableLocked(b)
+}
+
+// noteDialFailure counts a request whose dial to origin failed; see unreachableLocked.
+func (r *Relay) noteDialFailure(origin string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, b := range r.backends {
+		if b.origin == origin {
+			r.unreachableLocked(b)
+		}
+	}
+}
+
+// noteDialSuccess forgets origin's dial failures: it answered.
+func (r *Relay) noteDialSuccess(origin string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, b := range r.backends {
+		if b.origin == origin {
+			b.dialFailures = 0
+		}
+	}
+}
+
+// unreachableLocked takes a healthy backend out of rotation once dialFailureThreshold
+// consecutive attempts failed to reach it; the probes bring it back.
+func (r *Relay) unreachableLocked(b *backend) {
+	if !b.healthy {
+		b.dialFailures = 0
+		return
+	}
+	b.dialFailures++
+	if b.dialFailures < dialFailureThreshold {
+		r.log.Info("panel relay: backend did not answer", "backend", b.origin, "failures", b.dialFailures)
+		return
+	}
+	b.healthy = false
+	b.dialFailures = 0
+	r.log.Warn("panel relay: backend unreachable", "backend", b.origin)
+}
+
+// pick returns the first healthy backend in list order (the running panel, then the standbys),
+// waiting while none is: at most MaxWait, at most MaxWaiting requests at once, and never past
+// ctx. Never spread: two healthy panels are two SQLite writers, so a standby only takes
+// requests while every origin before it is down. Without wait it fails at once instead.
+func (r *Relay) pick(ctx context.Context, wait bool) (string, error) {
+	waiting := false
+	var timer *time.Timer
+	defer func() {
+		if waiting {
+			r.waiting.Add(-1)
+			timer.Stop()
+		}
+	}()
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		r.mu.Lock()
+		if len(r.backends) == 0 {
+			r.mu.Unlock()
+			return "", errNoBackend
+		}
+		for _, b := range r.backends {
+			if b.healthy {
+				r.mu.Unlock()
+				return b.origin, nil
+			}
+		}
+		ch := r.changed
+		r.mu.Unlock()
+		if !wait {
+			return "", errNotHealthy
+		}
+
+		if !waiting {
+			if r.waiting.Add(1) > int64(r.cfg.MaxWaiting) {
+				r.waiting.Add(-1)
+				return "", errOverloaded
+			}
+			waiting = true
+			timer = time.NewTimer(r.cfg.MaxWait)
+		}
+		select {
+		case <-ch:
+		case <-timer.C:
+			return "", errWaitTimeout
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+}
+
+// stateFile is the persisted backend list.
+type stateFile struct {
+	Backends   []string `json:"backends"`
+	HealthPath string   `json:"health_path"`
+}
+
+func (r *Relay) loadState() {
+	if r.cfg.StateFile == "" {
+		return
+	}
+	b, err := os.ReadFile(r.cfg.StateFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		r.log.Warn("panel relay: read state", "err", err)
+		return
+	}
+	var s stateFile
+	if err := json.Unmarshal(b, &s); err != nil {
+		r.log.Warn("panel relay: state file is corrupt; waiting for the panel to push backends", "err", err)
+		return
+	}
+	origins, err := parseBackends(s.Backends)
+	if err != nil {
+		r.log.Warn("panel relay: state file has invalid backends; ignored", "err", err)
+		return
+	}
+	healthPath, err := parseHealthPath(s.HealthPath)
+	if err != nil {
+		healthPath = defaultHealthPath
+	}
+	r.setBackendsLocked(origins, healthPath)
+}
+
+func (r *Relay) save(origins []string, healthPath string) error {
+	if r.cfg.StateFile == "" {
+		return nil
+	}
+	b, err := json.Marshal(stateFile{Backends: origins, HealthPath: healthPath})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(r.cfg.StateFile), 0o700); err != nil {
+		return err
+	}
+	return atomicfile.Write(r.cfg.StateFile, b, 0o600)
+}

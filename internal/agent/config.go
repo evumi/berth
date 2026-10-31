@@ -58,6 +58,11 @@ type Config struct {
 	// (ingress nodes; internal/agent/edge). Default 127.0.0.1:18090; "off" disables it.
 	EdgeAddr string
 
+	// PanelRelayAddr is the loopback address of the panel relay on ingress nodes, which holds
+	// requests while no panel is healthy (internal/agent/panelrelay). Default 127.0.0.1:18091;
+	// "off" disables it.
+	PanelRelayAddr string
+
 	// ConfigPort is the port of the node-local config listener on every environment bridge's
 	// gateway (ARCHITECTURE "Config"). Default 7300; negative disables it.
 	ConfigPort int
@@ -112,6 +117,12 @@ func (c *Config) defaults() {
 		c.EdgeAddr = "127.0.0.1:18090"
 	case "off":
 		c.EdgeAddr = ""
+	}
+	switch c.PanelRelayAddr {
+	case "":
+		c.PanelRelayAddr = "127.0.0.1:18091"
+	case "off":
+		c.PanelRelayAddr = ""
 	}
 	if c.ConfigPort == 0 {
 		c.ConfigPort = 7300

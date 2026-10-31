@@ -4,7 +4,7 @@
 // /_berth/* (login callback, logout, toolbar assets and metadata), proxies to the backends and
 // injects the toolbar into HTML pages.
 //
-// The host table comes from the panel in ApplyRoutes.edge and lives in memory only.
+// The host table comes from the panel in ApplyRoutes.edge and is restored from local state.
 package edge
 
 import (
@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/handover"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/gatetoken"
@@ -36,8 +37,10 @@ const URLToken = "${BERTH_EDGE_URL}"
 type Config struct {
 	// Addr is the loopback listen address (default 127.0.0.1:18090; install.sh uses :8090).
 	Addr string
-	Log  *slog.Logger
-	Now  func() time.Time
+	// StateFile keeps the applied table across restarts (protojson, 0600). Empty: not persisted.
+	StateFile string
+	Log       *slog.Logger
+	Now       func() time.Time
 	// Transport reaches the backends (tests). Default: a dedicated http.Transport.
 	Transport http.RoundTripper
 	// HealthInterval is the active health check period for hosts with a health path (10 s).
@@ -87,7 +90,7 @@ type hostEntry struct {
 	toolbarPublic []byte // toolbar.json on unprotected hosts: environment kind and status only
 }
 
-// New returns an edge with an empty host table (every host answers 404).
+// New restores the saved host table, or starts empty (every host answers 404).
 func New(cfg Config) *Server {
 	if cfg.Addr == "" {
 		cfg.Addr = "127.0.0.1:18090"
@@ -123,6 +126,7 @@ func New(cfg Config) *Server {
 		}
 	}
 	s.tab.Store(&table{hosts: map[string]*hostEntry{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})
+	s.loadState()
 	return s
 }
 
@@ -142,6 +146,20 @@ var ErrStale = errors.New("stale edge version ignored")
 func (s *Server) Apply(ae *agentpb.ApplyEdge) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.apply(ae); err != nil {
+		return err
+	}
+	// The table serves from memory. A state file that cannot be written (full or read-only
+	// disk) costs the next restart its head start, never this push: the Routes command it
+	// belongs to must still apply the tenant routes.
+	if err := s.persist(ae); err != nil {
+		s.log.Warn("edge: table applied but not persisted", "err", err)
+	}
+	return nil
+}
+
+// apply is Apply without persistence (loadState). The stale check lives here so both paths share it.
+func (s *Server) apply(ae *agentpb.ApplyEdge) error {
 	cur := s.tab.Load()
 	if ae.GetVersion() != "" && cur.version != "" && versionLess(ae.GetVersion(), cur.version) {
 		return fmt.Errorf("%w: %s < %s", ErrStale, ae.GetVersion(), cur.version)
@@ -293,7 +311,7 @@ func (s *Server) Listen() (net.Listener, error) {
 	if err != nil || !ap.Addr().IsLoopback() {
 		return nil, fmt.Errorf("edge: listen address must be a loopback ip:port, got %q", s.cfg.Addr)
 	}
-	ln, err := net.Listen("tcp", s.cfg.Addr)
+	ln, err := handover.Listen("edge", s.cfg.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("edge: %w", err)
 	}
@@ -337,16 +355,24 @@ func (s *Server) setStopped(why string) {
 
 // Serve serves on ln until ctx ends, and runs the active health checks.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	hs := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	go s.healthLoop(ctx)
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
 		sc, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = hs.Shutdown(sc)
+		if err := hs.Shutdown(sc); err != nil {
+			_ = hs.Close()
+		}
 	}()
 	s.running.Store(true)
 	err := hs.Serve(ln)
+	cancel()
+	<-stopped
 	if errors.Is(err, http.ErrServerClosed) {
 		s.setStopped("edge proxy stopped")
 		return nil

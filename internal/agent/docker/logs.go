@@ -31,9 +31,10 @@ type LogLine struct {
 }
 
 // Logs streams a managed container's logs. Every line is redacted with the values in
-// req.redact, the RunContainer.redact values seen by this agent, and the values of the
-// container's own non-system env variables (keys recorded in the berth.redact-env label), so
-// redaction also holds after an agent restart.
+// req.redact, the RunContainer.redact values seen by this agent, the values of the
+// container's own non-system env variables (keys recorded in the berth.redact-env label) and
+// the contents of its files (paths in the berth.files label), so redaction also holds after an
+// agent restart.
 func (r *Runtime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(LogLine)) error {
 	ins, found, err := r.inspectManaged(ctx, req.GetContainerId())
 	if err != nil {
@@ -52,7 +53,11 @@ func (r *Runtime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(L
 	values = append(values, r.redact[instance]...)
 	r.redactMu.Unlock()
 	values = append(values, envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])...)
-	red := redact.New(values)
+	fv, err := r.fileSecrets(ctx, ins.ID, ins.Config.Labels[LabelFiles])
+	if err != nil {
+		return err
+	}
+	red := redact.New(append(values, fv...))
 
 	opts := client.ContainerLogsOptions{
 		ShowStdout: true, ShowStderr: true, Timestamps: true, Follow: req.GetFollow(),

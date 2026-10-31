@@ -20,6 +20,7 @@ import (
 
 // Config tunes the orchestrator. Zero values get the defaults noted.
 type Config struct {
+
 	// ReconcileResources runs for freshly built or promoted declarations, before variables or predeploy.
 	ReconcileResources func(context.Context, *core.Deployment, *core.Service, *core.Environment, *berthjson.Config, func(string)) error
 
@@ -160,20 +161,21 @@ func (o *Orchestrator) logMaxBytes(ctx context.Context) int64 {
 // Orchestrator implements core.DeployNotifier, core.LogSource, core.RouteRefresher,
 // core.ServiceStopper and core.Teardown.
 type Orchestrator struct {
-	cfg     Config
-	store   store.Store
-	agents  Agents
-	placer  Placer
-	router  Router
-	secrets SecretResolver
-	git     GitTokenSource
-	hooks   Hooks
-	reg     ImageRegistry
-	remote  RemoteBuilder
-	logCap  func(context.Context) int64
-	log     *slog.Logger
-	hub     *hub
-	journal *journal
+	cfg             Config
+	store           store.Store
+	agents          Agents
+	placer          Placer
+	router          Router
+	secrets         SecretResolver
+	git             GitTokenSource
+	hooks           Hooks
+	reg             ImageRegistry
+	remote          RemoteBuilder
+	logCap          func(context.Context) int64
+	externalTLSDeps externalTLSDeps
+	log             *slog.Logger
+	hub             *hub
+	journal         *journal
 
 	kick chan struct{}
 
@@ -188,12 +190,19 @@ type Orchestrator struct {
 	loaded     chan struct{}            // closed once Run has loaded the persisted cleanup queue
 	waiting    map[string]bool          // deployments told they wait for a node
 	offline    map[string]*time.Timer   // node -> pending failover (P1)
-	parked     int                      // active runs waiting for route confirmations (no worker slot)
-	kept       map[string]keptInst      // old instance id -> kept running until routes are confirmed
-	runs       map[string]*run          // deployment id -> run in progress (address updates)
-	predeploys sync.Map                 // run id -> true while a predeploy job runs (jobs.go)
-	wg         sync.WaitGroup           // deployment workers
-	bg         sync.WaitGroup           // drains
+	failovers  map[string]*failoverAttempt
+	withdrawn  map[string]bool // nodes whose backends a disconnect took out of the routes
+	volumes    VolumeMover
+	offlines   map[string]*offlineMove
+	nodeOps    sync.Mutex // serializes administrative online/offline transitions
+	failoverMu sync.Mutex // serializes failover queue deduplication
+	failoverWG sync.WaitGroup
+	parked     int                 // active runs waiting for route confirmations (no worker slot)
+	kept       map[string]keptInst // old instance id -> kept running until routes are confirmed
+	runs       map[string]*run     // deployment id -> run in progress (address updates)
+	predeploys sync.Map            // run id -> true while a predeploy job runs (jobs.go)
+	wg         sync.WaitGroup      // deployment workers
+	bg         sync.WaitGroup      // drains
 }
 
 var (
@@ -261,10 +270,24 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	o.mu.Lock()
 	o.runCtx = ctx
 	o.mu.Unlock()
+	defer o.stopFailovers()
+	for ctx.Err() == nil {
+		if err := o.RecoverNodeOffline(ctx); err != nil {
+			o.log.Warn("recover interrupted node moves", "err", err)
+		} else if err := o.ResumeFailovers(ctx); err != nil {
+			o.log.Warn("resume offline node failovers", "err", err)
+		} else {
+			break
+		}
+		if err := o.cfg.Sleep(ctx, o.cfg.PollInterval); err != nil {
+			break
+		}
+	}
 	o.loadCleanup(ctx)
 	close(o.loaded)
 	o.recover(ctx)
 	o.recoverTeardowns(ctx)
+	o.upgradeExternalTLS(ctx) // after recover: its redeploys see which deployments are active
 	kept := o.keptIDs()
 	rctx, cancel := context.WithTimeout(ctx, o.cfg.RouteTimeout)
 	if err := o.router.RefreshRoutes(rctx); err != nil {

@@ -84,11 +84,9 @@ func TestLibSQLDatabaseAPI(t *testing.T) {
 		t.Fatal("connection info carries a token")
 	}
 	h.s.d.PublicIP = "198.51.100.20"
-	var er extResp
-	c.must(200, "PUT", o+"/services/"+db.ID+"/external-access", map[string]any{"enabled": true, "port": 25080, "allow_cidrs": []string{"203.0.113.0/24"}}, &er)
-	if ext := er.Connection.External; !ext.Enabled || ext.Port != 25080 || ext.URLTemplate != "http://198.51.100.20:25080" {
-		t.Fatalf("external %+v", ext)
-	}
+	// libSQL has no TLS listener, and external access is TLS-only.
+	c.must(422, "PUT", o+"/services/"+db.ID+"/external-access", map[string]any{"enabled": true, "port": 25080, "allow_cidrs": []string{"203.0.113.0/24"}}, nil)
+	c.must(200, "PUT", o+"/services/"+db.ID+"/external-access", map[string]any{"enabled": false}, nil)
 
 	// Backup: the agent gets a short-lived read-only token, never the stored full one.
 	tgt := map[string]any{"endpoint": "https://s3.example.com", "bucket": "acme-backups", "access_key": "AKIA", "secret_key": "s3-very-secret-key-1234"}
@@ -132,12 +130,11 @@ func TestLibSQLReveal(t *testing.T) {
 		"source": map[string]any{"type": "database", "database_kind": "libsql"}}, &db)
 	vals, _, err := h.box.Resolve(ctx, h.db.Org(w.orgA), w.prod, db.ID)
 	must(t, err)
-	c.must(200, "PUT", o+"/services/"+db.ID+"/external-access", map[string]any{"enabled": true, "port": 25080}, nil)
 	h.s.d.PublicIP = "198.51.100.20"
 	var v revealView
 	r := c.must(200, "POST", o+"/services/"+db.ID+"/connection/reveal", nil, &v)
 	if v.Password != vals["LIBSQL_AUTH_TOKEN"] || !strings.HasPrefix(v.Password, jwtPrefix) || v.User != "" || v.Database != "" ||
-		v.InternalURL != "http://"+testServiceHostname(t, h, w.orgA, db.ID, w.prod)+":8080" || v.ExternalURL != "http://198.51.100.20:25080" {
+		v.InternalURL != "http://"+testServiceHostname(t, h, w.orgA, db.ID, w.prod)+":8080" || v.ExternalURL != "" {
 		t.Fatalf("reveal %+v", v)
 	}
 	if strings.Contains(string(r.body), vals["SQLD_AUTH_JWT_KEY"]) {

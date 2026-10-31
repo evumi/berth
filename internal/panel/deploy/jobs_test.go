@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"github.com/evumi/berth/internal/panel/store"
 	"strings"
 	"testing"
 
@@ -203,5 +204,63 @@ func TestQueuedJobRemoval(t *testing.T) {
 	rm := e.agents.cmds("remove")
 	if len(rm) == 0 || rm[len(rm)-1].msg.GetRemove().GetJobRunId() != "run_x" {
 		t.Fatalf("remove = %v", rm)
+	}
+}
+
+// A replica on a cordoned node does not stop a command job: the next healthy replica on an
+// eligible node runs it. Only when no replica's node can take the job is it refused.
+func TestJobContainerSkipsCordonedReplica(t *testing.T) {
+	e := newTestEnv(t, 2)
+	e.service("svc_web", nil)
+	d := e.queue("svc_web", nil)
+	e.wait(d.ID, core.DeployLive)
+	e.settle()
+	ctx := context.Background()
+	os := e.st.Org(e.org)
+	live := e.instances(d.ID)[0]
+	// A second healthy replica of the live deployment on the other node.
+	other := "node1"
+	if live.NodeID == other {
+		other = "node2"
+	}
+	twin := live
+	twin.ID, twin.NodeID = "ins_twin", other
+	if err := os.CreateInstance(ctx, &twin); err != nil {
+		t.Fatal(err)
+	}
+	insts, err := os.ServiceInstances(ctx, "svc_web", e.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first, second string
+	for _, i := range insts {
+		if i.State != core.InstanceHealthy || i.DeploymentID != d.ID {
+			continue
+		}
+		if first == "" {
+			first = i.NodeID
+		} else if i.NodeID != first {
+			second = i.NodeID
+		}
+	}
+	if first == "" || second == "" {
+		t.Fatalf("want replicas on two nodes, got %q %q", first, second)
+	}
+	cordon := func(id string) {
+		if err := e.st.System().SetNodeScheduling(ctx, id, store.NodeScheduling{Worker: true, Cordoned: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cordon(first)
+	tgt, err := e.o.JobContainer(ctx, e.org, "svc_web", e.env, []string{"true"})
+	if err != nil {
+		t.Fatalf("a replica on an eligible node should run the job: %v", err)
+	}
+	if tgt.Node.ID != second {
+		t.Fatalf("job on %s, want the eligible %s", tgt.Node.ID, second)
+	}
+	cordon(second)
+	if _, err := e.o.JobContainer(ctx, e.org, "svc_web", e.env, []string{"true"}); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("every replica cordoned: %v", err)
 	}
 }

@@ -78,6 +78,7 @@ type config struct {
 	acmeOff             bool
 	jsonLogs            bool
 	trustedProxies      string
+	standby             bool // --standby: a restored panel that must not write (healthz.go)
 	gh                  githubFlags
 	p2                  p2Flags        // P2 data & ecosystem (p2.go)
 	multi               multiNodeFlags // P1 multi-node (mesh, registry, installer)
@@ -242,6 +243,7 @@ func main() {
 	flag.BoolVar(&c.acmeOff, "no-acme", false, "do not issue certificates (local development)")
 	flag.BoolVar(&c.jsonLogs, "json-logs", false, "log as JSON")
 	// ---- login limiting (owner: panel-core) ----
+	flag.BoolVar(&c.standby, "standby", os.Getenv("BERTH_STANDBY") == "1", "start as a standby for a planned panel move (env BERTH_STANDBY=1): opens the database and the HTTP address but answers readiness 503 \"standby\" and every request 503, accepts no agent and runs no background loop, so it never writes while the active panel runs; promote it by restarting without this flag once the active panel is stopped (docs/RECOVERY.md)")
 	flag.StringVar(&c.trustedProxies, "trusted-proxy", "", "comma-separated CIDRs or addresses of reverse proxies whose X-Forwarded-For names the client, in addition to loopback (Traefik on this host), which is always trusted; \"none\" trusts no proxy, not even loopback")
 	// ---- deployment log retention (owner: orchestrator) ----
 	flag.IntVar(&c.deployLogKeep, "deploy-log-keep", deploy.DefaultLogKeep, "build logs and deploy timelines kept per service and environment: the newest N deployments (the live and running ones always keep theirs); at least 1")
@@ -339,11 +341,13 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("control-plane backup configuration: %w", err)
 	}
-	// The updater and the trial watchdog end the panel through this context's cause.
-	ctx, cancelRun := context.WithCancelCause(ctx)
+	// Keep dependencies alive while HTTP drains; the signal only requests shutdown.
+	stopCtx, cancelRun := context.WithCancelCause(ctx)
 	defer cancelRun(nil)
+	ctx, stopRuntime := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopRuntime()
 	defer func() {
-		if cause := context.Cause(ctx); runErr == nil && (errors.Is(cause, errRestart) || errors.Is(cause, errTrialTimeout)) {
+		if cause := context.Cause(stopCtx); runErr == nil && (errors.Is(cause, errRestart) || errors.Is(cause, errTrialTimeout)) {
 			runErr = cause
 		}
 	}()
@@ -355,7 +359,13 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
-	defer db.Close()
+	defer func() {
+		stopRuntime()
+		_ = db.Close()
+	}()
+	if c.standby {
+		return runStandby(stopCtx, c, log, guard)
+	}
 	box, err := secrets.Open(filepath.Join(c.dataDir, "master.key"), db.System())
 	if err != nil {
 		return fmt.Errorf("master key: %w", err)
@@ -460,16 +470,18 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		RemotePanelPort:    remotePanelPort,
 		Passthrough:        passthrough,
 		SeqFile:            filepath.Join(c.dataDir, "route-seq"),
+		DisconnectGrace:    c.multi.offlineGrace,
 	}, log.With("component", "routing"))
 	data := newP2(c.p2, db, box, reg, log) // P2 data & ecosystem (p2.go)
 	router.SetControl(isControlNode)
+	router.SetRelayCaps(relayCaps{reg})
 	// Preview protection and toolbar (gate.go): edges get the gate's keys and host table.
 	previewGate, err := newGate(c.gate, c.dataDir, pu.URL, c.gh.webURL, db, log.With("component", "gate"))
 	if err != nil {
 		return err
 	}
 	router.SetEdge(previewGate)
-	ew := newEastWest(db, srv, log)
+	ew := newEastWest(db, srv, c.multi.offlineGrace, log)
 	// ---- project config (ARCHITECTURE "Config") ----
 	cfgSync := &projconfig.Syncer{Store: db, Sender: reg, Log: log.With("component", "config")}
 	cfgSvc := &projconfig.Service{Store: db, Box: box, Pusher: cfgSync, Log: log.With("component", "config")}
@@ -571,6 +583,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("orchestrator: %w", err)
 	}
+	orch.SetVolumeMover(offlineVolumes{server: srv})
+	orch.SetExternalTLSDependencies(relayCaps{reg}, func(core.Node) string { return c.publicIP })
 	wakeRemote = orch.Kick
 	orch.SetStatusHook(feedback)
 	capMgr.Teardown, capMgr.Deploys = orch, orch
@@ -702,7 +716,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle("/api/", api.New(api.Deps{
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(),
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
-		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, PanelEndpoints: srv, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
+		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelEndpoints: srv, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
@@ -710,6 +724,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		ActionsWorkflowRefs: actionsRefs(c.actionsWorkflowRefs),
 		P2:                  data.apiDeps(),
 		TrustedProxies:      trusted,
+		TrustedProxySource:  ingressProxySource(c.trustedProxies, db.System(), srv.Registry().Connected),
 		DeviceKey:           deviceKey,
 		// nil-safe: a nil *registry.Registry has no address.
 		RegistryAddr: mn.registry.Addr,
@@ -759,7 +774,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// Hostnames of sleeping or starting previews reach the panel; they get the wake page.
 	// "HTTPS only" (panel domain) redirects IP and plain-http access, loopback excepted.
 	// The internal origin exempts only authenticated machine API paths from public redirects.
-	hs := &http.Server{Handler: storageproxy.New(storageproxy.Config{Store: db, Next: internalURLHandler(c.internalURL, pu, prev.WakeHandler(mux)), BucketPublic: storageMgr.PublicBucket}), ReadHeaderTimeout: 10 * time.Second}
+	health := &healthz{}
+	hs := &http.Server{Handler: health, ReadHeaderTimeout: 10 * time.Second}
+	health.next = storageproxy.New(storageproxy.Config{Store: db, Next: internalURLHandler(c.internalURL, pu, prev.WakeHandler(mux)), BucketPublic: storageMgr.PublicBucket})
 
 	errc := make(chan error, 8)
 	// P1 loops return nil when their feature is off; only real failures stop the panel.
@@ -809,16 +826,20 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	log.Info("berth-panel ready", "version", version, "http", c.httpAddr, "grpc", grpcLis.Addr().String(),
 		"advertise", advertise, "ca_sha256", srv.Fingerprint())
 	select {
-	case <-ctx.Done():
+	case <-stopCtx.Done():
 	case err := <-errc:
 		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Error("component failed", "err", err)
 		}
 	}
+	// Relays see 503 and stop sending new requests here before the server closes.
+	health.draining.Store(true)
+	time.Sleep(shutdownDrain)
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = hs.Shutdown(shutdown)
 	drainWebhooks(webhook, 30*time.Second, log)
+	stopRuntime()
 	return nil
 }
 

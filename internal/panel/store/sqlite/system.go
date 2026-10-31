@@ -196,25 +196,34 @@ func (s *systemStore) UseJoinToken(ctx context.Context, tokenHash []byte, at tim
 	return &t, nil
 }
 
-const nodeCols = `id, name, status, ingress, worker, backend_ip, public_ip, mesh_relayed, runsc, version, cpu_milli, memory_mb, cert_serial, last_seen, created_at, warnings,
+// nodeWriteCols are what UpsertNode writes; the offline columns are SetNodeOffline's alone.
+const nodeWriteCols = `id, name, status, ingress, worker, backend_ip, public_ip, mesh_relayed, runsc, version, cpu_milli, memory_mb, cert_serial, last_seen, created_at, warnings,
 	external_allowlist, external_allowlist_error, external_ports, public_address, edge_proxy, edge_port, capacity_reported_at,
 	arch, builder, cordoned, short_environment_dns, short_service_dns`
+
+const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at`
 
 func scanNode(s scanner) (*core.Node, error) {
 	var n core.Node
 	var status string
 	var ingress, worker, relayed, runsc, extAllow, edge, builder, cordoned int
-	var seen, created, reported int64
-	var warnings string
+	var seen, created, reported, offlineAt int64
+	var warnings, offlineState string
 	if err := s.Scan(&n.ID, &n.Name, &status, &ingress, &worker, &n.BackendIP, &n.PublicIP, &relayed, &runsc, &n.Version,
 		&n.CPUMilli, &n.MemoryMB, &n.CertSerial, &seen, &created, &warnings,
 		&extAllow, &n.ExternalAllowlistError, &n.ExternalPorts, &n.PublicAddress, &edge, &n.EdgePort, &reported,
-		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS); err != nil {
+		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS,
+		&offlineState, &n.OfflineError, &offlineAt); err != nil {
 		return nil, err
 	}
 	n.ExternalAllowlist = extAllow == 1
 	n.EdgeProxy = edge == 1
 	n.Builder, n.Cordoned = builder == 1, cordoned == 1
+	n.OfflineState = core.NodeOfflineState(offlineState)
+	if offlineAt != 0 {
+		at := fromTS(offlineAt)
+		n.OfflineAt = &at
+	}
 	n.Warnings = []string{}
 	_ = json.Unmarshal([]byte(warnings), &n.Warnings)
 	n.Status = core.NodeStatus(status)
@@ -238,7 +247,7 @@ func (s *systemStore) UpsertNode(ctx context.Context, n *core.Node) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.d.q.ExecContext(ctx, `INSERT INTO nodes(`+nodeCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = s.d.q.ExecContext(ctx, `INSERT INTO nodes(`+nodeWriteCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, status=excluded.status, ingress=excluded.ingress, worker=excluded.worker,
 		backend_ip=excluded.backend_ip, public_ip=excluded.public_ip, mesh_relayed=excluded.mesh_relayed, runsc=excluded.runsc,
 		version=excluded.version, cpu_milli=excluded.cpu_milli, memory_mb=excluded.memory_mb, cert_serial=excluded.cert_serial,
@@ -267,6 +276,16 @@ func (s *systemStore) SetNodePublicAddress(ctx context.Context, id, addr string)
 func (s *systemStore) SetNodeScheduling(ctx context.Context, id string, sc store.NodeScheduling) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET worker = ?, builder = ?, cordoned = ? WHERE id = ?`,
 		b2i(sc.Worker), b2i(sc.Builder), b2i(sc.Cordoned), id)
+	return affected(res, err, "node")
+}
+
+func (s *systemStore) SetNodeOffline(ctx context.Context, id string, state core.NodeOfflineState, errMsg string, at *time.Time) error {
+	var atNS int64
+	if at != nil {
+		atNS = ts(*at)
+	}
+	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET offline_state = ?, offline_error = ?, offline_at = ? WHERE id = ?`,
+		string(state), errMsg, atNS, id)
 	return affected(res, err, "node")
 }
 

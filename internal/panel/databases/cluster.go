@@ -264,6 +264,28 @@ const (
 	HAProxyImage = "haproxy:3.4.7-alpine@sha256:2caaf8b1a1ef67f3f1ea9b721f2821675d3ba4500fb518e23884fecb93e8dbaa"
 )
 
+// ExternalTLSDir is where the proxy that publishes a database's external port gets its TLS
+// certificate and key (RunContainer files); the proxy scripts start a TLS-only listener when
+// they are present.
+const (
+	ExternalTLSDir  = "/etc/berth-tls/"
+	externalTLSData = "/etc/berth-tls"
+)
+
+// ExternalTLSPort is the container port of kind's TLS-only external listener (0: none). The
+// external port is published there, never on the plaintext port internal clients use.
+func ExternalTLSPort(kind string) int {
+	switch kind {
+	case "postgres":
+		return 6432
+	case "mysql":
+		return 3307
+	case "redis":
+		return 6380
+	}
+	return 0
+}
+
 // PgBouncerPrimaryFile holds the [databases] line naming the primary. The script writes it only
 // when missing, so a proxy restarted after a switchover keeps the primary the agent set
 // (DatabaseControl rewrites it, then RELOAD).
@@ -274,6 +296,11 @@ const PgBouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 // statements are tracked (max_prepared_statements). PgBouncer computes the SCRAM exchange from
 // the userlist entry; the password is in no config the database user can read. A replaced
 // member keeps its alias but not its address, so DNS answers are cached for a second only.
+//
+// With external TLS files present (the proxy that publishes the external port), a second
+// PgBouncer listens on 6432 and requires TLS, in session pooling in front of the first one:
+// internal clients keep the plaintext listener, the published port accepts only TLS, and
+// switchovers (PAUSE, primary rewrite) stay on the first one.
 const pgbouncerScript = `set -eu
 esc() { printf '%s' "$1" | sed 's/"/""/g'; }
 umask 077
@@ -300,6 +327,32 @@ server_login_retry = 1
 query_wait_timeout = 120
 unix_socket_dir =
 EOF
+if [ -f ` + ExternalTLSDir + `server.key ]; then
+cat > /etc/pgbouncer/external.ini <<EOF
+[databases]
+* = host=127.0.0.1 port=5432
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+pool_mode = session
+max_client_conn = 1000
+default_pool_size = 1000
+ignore_startup_parameters = extra_float_digits,options
+server_connect_timeout = 3
+server_login_retry = 1
+unix_socket_dir =
+client_tls_sslmode = require
+client_tls_cert_file = ` + ExternalTLSDir + `server.crt
+client_tls_key_file = ` + ExternalTLSDir + `server.key
+client_tls_protocols = secure
+EOF
+pgbouncer /etc/pgbouncer/external.ini &
+ext=$!
+sleep 1
+kill -0 "$ext"
+fi
 exec pgbouncer /etc/pgbouncer/pgbouncer.ini`
 
 // proxysqlScript lists every possible member in ProxySQL. Its monitor reads read_only on each
@@ -307,6 +360,9 @@ exec pgbouncer /etc/pgbouncer/pgbouncer.ini`
 // fences the old primary and makes the new one writable, the hostgroup is empty for a moment
 // and queries wait (connect_timeout_server_max) instead of failing. The admin interface (the
 // agent drains a member through it) listens on loopback only, with the root password.
+//
+// With external TLS files present, a second ProxySQL listens on 3307 in front of the first one
+// and requires TLS of every user (use_ssl); it reads its certificate from its datadir.
 const proxysqlScript = `set -eu
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 umask 077
@@ -341,6 +397,30 @@ mysql_users=(
 	{ username="root", password="$(esc "$MYSQL_ROOT_PASSWORD")", default_hostgroup=10, transaction_persistent=1 }
 )
 EOF
+if [ -f ` + ExternalTLSDir + `proxysql-key.pem ]; then
+cat > /etc/proxysql-external.cnf <<EOF
+datadir="` + externalTLSData + `"
+admin_variables={ admin_credentials="berth:$(esc "$MYSQL_ROOT_PASSWORD")" mysql_ifaces="127.0.0.1:6042" }
+mysql_variables={
+	threads=2
+	max_connections=1000
+	interfaces="0.0.0.0:3307"
+	server_version="8.4.0"
+	have_ssl=true
+	monitor_enabled=false
+	connect_timeout_server_max=60000
+}
+mysql_servers=( { address="127.0.0.1", port=3306, hostgroup=10, max_connections=1000 } )
+mysql_users=(
+	{ username="$(esc "$MYSQL_USER")", password="$(esc "$MYSQL_PASSWORD")", default_hostgroup=10, transaction_persistent=1, use_ssl=1 },
+	{ username="root", password="$(esc "$MYSQL_ROOT_PASSWORD")", default_hostgroup=10, transaction_persistent=1, use_ssl=1 }
+)
+EOF
+proxysql -f --initial -c /etc/proxysql-external.cnf -D ` + externalTLSData + ` &
+ext=$!
+sleep 1
+kill -0 "$ext"
+fi
 exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 
 // haproxyRedisScript sends clients to the member reporting role:master. Members are resolved
@@ -356,6 +436,8 @@ exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 // the role line ends by byte 33), and the pipelined QUIT closes the check connection cleanly.
 // Checks run every 200ms; fall 2 keeps one slow answer from dropping a healthy primary's
 // sessions. The first line carries a version (proxyConfigLine) that the panel reads back.
+// With the external TLS certificate present, a TLS-only frontend on 6380 serves the published
+// port.
 const haproxyRedisTemplate = `set -eu
 cfg=/tmp/haproxy.cfg
 cat > $cfg <<'EOF'
@@ -388,6 +470,9 @@ while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
 	printf '\tserver m%s %s--m%s:6379 check\n' "$i" "$BERTH_SLUG" "$i" >> $cfg
 	i=$((i + 1))
 done
+if [ -f ` + ExternalTLSDir + `server.pem ]; then
+	printf 'frontend external_tls\n\tbind :6380 ssl crt ` + ExternalTLSDir + `server.pem ssl-min-ver TLSv1.2\n\tdefault_backend primary\n' >> $cfg
+fi
 exec haproxy -W -db -f $cfg`
 
 // Running proxies are reused across deployments, so the configuration's first line names a hash

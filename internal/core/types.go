@@ -587,6 +587,16 @@ const (
 	NodePending NodeStatus = "pending"
 )
 
+// NodeOfflineState is where taking a node out of service stands.
+type NodeOfflineState string
+
+const (
+	NodeInService     NodeOfflineState = ""
+	NodeOfflineMoving NodeOfflineState = "moving"  // services are moving to other nodes
+	NodeOfflineDone   NodeOfflineState = "offline" // no tenant workload or route uses it
+	NodeOfflineFailed NodeOfflineState = "failed"  // a move failed; the rest stayed in place
+)
+
 type Node struct {
 	// ShortEnvironmentDNS is advertised by Hello, never inferred from a version string.
 	ShortServiceDNS     bool       `json:"-"`
@@ -632,9 +642,15 @@ type Node struct {
 	// Cordoned: the node takes no new work (builds, new placements). Work pinned to it (its
 	// volumes, a database external port, an image only it holds) still lands, so a cordoned
 	// node's stateful services keep deploying in place. Admin-owned.
-	Cordoned   bool      `json:"cordoned"`
-	CertSerial string    `json:"-"`
-	LastSeen   time.Time `json:"last_seen"`
+	Cordoned bool `json:"cordoned"`
+	// OfflineState: a platform admin took the node out of service (POST /nodes/{node}/offline,
+	// ARCHITECTURE "Taking a node offline"). Implies Cordoned. Admin-owned: agents never write
+	// it. OfflineError is a safe, value-free reason when the state is NodeOfflineFailed.
+	OfflineState NodeOfflineState `json:"offline_state"`
+	OfflineError string           `json:"offline_error,omitempty"`
+	OfflineAt    *time.Time       `json:"offline_at,omitempty"`
+	CertSerial   string           `json:"-"`
+	LastSeen     time.Time        `json:"last_seen"`
 	// CapacityReportedAt records the last Hello with hardware capacity; heartbeats only
 	// advance LastSeen. Zero means the report time is unknown (including older rows).
 	CapacityReportedAt time.Time `json:"capacity_reported_at"`

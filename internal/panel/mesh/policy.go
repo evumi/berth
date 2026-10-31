@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +43,10 @@ type PolicyOptions struct {
 	// IngressControlPorts on the control node only ingress nodes may reach (panel HTTP, for
 	// ACME challenges and the panel's own route).
 	IngressControlPorts []int
+	// StandbyPanels are standby panel origins (routing panel_http_backends) the ingress nodes'
+	// panel relays send panel requests to. Those on a tailnet IPv4 address are opened to ingress
+	// nodes on their port; others are not mesh traffic.
+	StandbyPanels []string
 }
 
 var portRange = regexp.MustCompile(`^[0-9]{1,5}(-[0-9]{1,5})?$`)
@@ -79,6 +85,7 @@ type policyDoc struct {
 //   - worker nodes may reach the published port range of other workers (east-west proxies);
 //   - every node may reach ControlPorts on the control node;
 //   - ingress nodes may also reach IngressControlPorts on the control node;
+//   - ingress nodes may reach the port of every standby panel on a tailnet address;
 //   - nothing else is allowed (Headscale denies by default once a policy exists).
 //
 // Rules use per-node host aliases rather than tags, so a node the panel removed loses access
@@ -141,7 +148,45 @@ func RenderPolicy(nodes []PolicyNode, opt PolicyOptions) ([]byte, error) {
 	if control != "" && len(ingress) > 0 && len(opt.IngressControlPorts) > 0 {
 		doc.ACLs = append(doc.ACLs, aclRule{Action: "accept", Src: ingress, Dst: []string{controlAlias + ":" + ports(opt.IngressControlPorts)}})
 	}
+	if standby := standbyDsts(doc.Hosts, opt.StandbyPanels); len(ingress) > 0 && len(standby) > 0 {
+		doc.ACLs = append(doc.ACLs, aclRule{Action: "accept", Src: ingress, Dst: standby})
+	}
 	return json.MarshalIndent(doc, "", "  ")
+}
+
+// standbyDsts adds a host alias per standby panel on a tailnet address (IPv4 or IPv6) and
+// returns its destinations, sorted. Hostnames and addresses outside the tailnet are left out:
+// the mesh cannot open them.
+func standbyDsts(hosts map[string]string, origins []string) []string {
+	var out []string
+	for _, o := range origins {
+		u, err := url.Parse(o)
+		if err != nil {
+			continue
+		}
+		ip, err := netip.ParseAddr(u.Hostname())
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if !(ip.Is4() && tailnetPrefix.Contains(ip)) && !(ip.Is6() && tailnetPrefix6.Contains(ip)) {
+			continue
+		}
+		port := u.Port()
+		if port == "" {
+			port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+		}
+		if port == "" {
+			continue
+		}
+		alias := "berth-standby-" + strings.NewReplacer(".", "-", ":", "-").Replace(ip.String())
+		hosts[alias] = netip.PrefixFrom(ip, ip.BitLen()).String()
+		if d := alias + ":" + port; !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func ports(ps []int) string {

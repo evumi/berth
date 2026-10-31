@@ -28,7 +28,7 @@ func TestDisableThenFailedRedeployKeepsPortReserved(t *testing.T) {
 	}
 	oldCtr := "ctr-" + old.msg.GetRun().GetInstanceId()
 	holds, err := e.st.Org(e.org).ExternalHolds(context.Background(), "svc_pg")
-	if err != nil || len(holds) != 1 || holds[0].Port != 25432 || holds[0].NodeID != old.node || holds[0].ContainerPort != 5432 {
+	if err != nil || len(holds) != 1 || holds[0].Port != 25432 || holds[0].NodeID != old.node || holds[0].ContainerPort != 6432 {
 		t.Fatalf("hold recorded before the start: %+v %v", holds, err)
 	}
 

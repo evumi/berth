@@ -21,7 +21,7 @@ import (
 // serviceVolumeRE is the form of the volumes the panel names (deploy.dockerVolumeName):
 // berth-<org>-<service>-<environment>-<name>. buildkitd state, the registry and headscale use
 // other forms and are never reported or removed as orphans.
-var serviceVolumeRE = regexp.MustCompile(`^berth-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}-.+$`)
+var serviceVolumeRE = regexp.MustCompile(`^berth-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-.+$`)
 
 // recentImage keeps images created in the last hour: a build or pull that started after the
 // panel computed keep_images has an image no container uses yet.

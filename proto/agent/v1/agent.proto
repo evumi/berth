@@ -15,6 +15,28 @@ service AgentService {
   rpc Connect(stream AgentMessage) returns (stream PanelMessage);
   // Certificate rotation before expiry, authenticated by the current client certificate.
   rpc Renew(RenewRequest) returns (RenewResponse);
+  // Volume transfer between nodes (node offline, ARCHITECTURE "Taking a node offline"). The
+  // panel pairs one SendVolume (source agent, after ExportVolume) with one ReceiveVolume
+  // (target agent, after ImportVolume) by transfer_id; the client certificate must name the
+  // node the transfer was issued to. Separate HTTP/2 streams, so bulk data never queues behind
+  // the Connect stream's commands and heartbeats.
+  rpc SendVolume(stream VolumeChunk) returns (VolumeSendAck);
+  rpc ReceiveVolume(ReceiveVolumeRequest) returns (stream VolumeChunk);
+}
+
+// VolumeChunk is a piece of a volume's tar stream. The first message of a SendVolume stream
+// carries transfer_id and token only; the last has eof and the sha256 of every data byte.
+message VolumeChunk {
+  string transfer_id = 1;
+  string token = 2;
+  bytes data = 3;          // at most 1 MiB
+  bool eof = 4;
+  string sha256 = 5;       // hex, on the eof chunk only
+}
+message VolumeSendAck { int64 size_bytes = 1; }
+message ReceiveVolumeRequest {
+  string transfer_id = 1;
+  string token = 2;
 }
 
 message EnrollRequest {
@@ -97,6 +119,16 @@ message Hello {
   bool short_environment_dns = 25; // recognizes EnvProxy DNS namespaces; false on older agents
   bool short_service_dns = 26; // recognizes immutable ProxiedService DNS labels
   bool preview_build_isolation = 27; // separate preview buildkitd and state; false on older agents
+  // Serves ApplyRoutes.panel_relay on loopback (ARCHITECTURE "Panel relay"). False: the panel
+  // routes its hostname straight to its backends with Traefik health checks.
+  bool panel_relay = 28;
+  // Restarts after UpdateAgent keep the edge and panel relay listening sockets (no refused
+  // connections) and restore the last edge table from disk.
+  bool listener_handover = 29;
+  // Understands ExportVolume / ImportVolume (node offline moves services with volumes).
+  bool volume_transfer = 30;
+  // Understands RunContainer.files (database external TLS certificates).
+  bool container_files = 31;
 }
 
 message RunningJob {
@@ -203,7 +235,13 @@ message CommandResult {
     NodeCleanupResult node_cleanup = 24;
     PullImageResult pull = 25;
     DatabaseControlResult database_control = 26;
+    VolumeTransferResult volume_transfer = 27;
   }
+}
+// VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
+message VolumeTransferResult {
+  int64 size_bytes = 1;
+  string sha256 = 2;
 }
 
 // NodeCleanupResult reports what NodeCleanup reclaimed. Byte counts are Docker's and BuildKit's
@@ -369,7 +407,25 @@ message PanelMessage {
     RemoveOrphanVolume remove_orphan_volume = 42;
     DatabaseControl database_control = 43;
     SetPanelEndpoints panel_endpoints = 44;
+    // Node offline: copy one volume to another node (no container may use it meanwhile).
+    ExportVolume export_volume = 45;
+    ImportVolume import_volume = 46;
   }
+}
+// ExportVolume: stream the named volume (a tar of its root, numeric owners kept) to the panel
+// with SendVolume. Refused when a running container mounts it.
+message ExportVolume {
+  string transfer_id = 1;
+  string token = 2;
+  string volume = 3;       // berth-<org>-<service>-<env>-<name>, built by the panel
+}
+// ImportVolume: create a fresh named volume (every preexisting target is refused) and extract
+// the ReceiveVolume stream into it. Failed imports remove only their own unmounted volume.
+message ImportVolume {
+  string transfer_id = 1;
+  string token = 2;
+  string volume = 3;
+  map<string, string> labels = 4; // the source volume's berth.* labels
 }
 
 // SetPanelEndpoints replaces the panel addresses the agent dials (host:port, tried in order,
@@ -570,6 +626,16 @@ message RunContainer {
   // /etc/hosts, to this network's gateway, where it listens on the databases' gateway ports.
   // Older agents ignore it and the names do not resolve.
   repeated string database_hosts = 21;
+  // files are copied into the created container before it starts (Docker CopyToContainer), so
+  // no host path is mounted. Agents with Hello.container_files only; values travel only here.
+  repeated ContainerFile files = 22;
+}
+message ContainerFile {
+  string path = 1;     // absolute path inside the container
+  bytes content = 2;
+  int32 mode = 3;      // e.g. 0400
+  int32 uid = 4;
+  int32 gid = 5;
 }
 
 message ExternalPort {
@@ -724,6 +790,16 @@ message ApplyRoutes {
   // local edge through the literal ${BERTH_EDGE_URL}; the agent applies this before it writes
   // the document. Absent: no hostname goes through the edge.
   ApplyEdge edge = 5;
+  // Panel relay (agents with Hello.panel_relay): the panel hostname's Traefik service points at
+  // the literal ${BERTH_PANEL_RELAY_URL}, which the agent replaces with its loopback relay.
+  PanelRelay panel_relay = 6;
+}
+// PanelRelay: every panel the relay may forward to, health-checked; at most one passes (one
+// writer). With none healthy, new requests wait (bounded) and are dispatched once, never
+// replayed. The agent persists the list, so it survives an agent restart while no panel runs.
+message PanelRelay {
+  repeated string backends = 1; // http(s)://host:port origins, no path
+  string health_path = 2;       // /api/v1/healthz
 }
 
 // ApplyEdge replaces the edge proxy's whole host table. Nothing in it is secret (public keys,

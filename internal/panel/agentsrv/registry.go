@@ -58,6 +58,7 @@ type Hooks struct {
 
 type conn struct {
 	previewBuildIsolation bool // immutable capability from this connection's Hello
+	caps                  Capabilities
 	nodeID                string
 	mu                    sync.Mutex // grpc streams forbid concurrent Send
 	stream                agentpb.AgentService_ConnectServer
@@ -203,6 +204,24 @@ func (r *Registry) PreviewBuildIsolation(nodeID string) bool {
 	return c != nil && c.previewBuildIsolation
 }
 
+// Capabilities are what the current connection's Hello advertised (never a version guess).
+type Capabilities struct {
+	PanelRelay       bool
+	ListenerHandover bool
+	VolumeTransfer   bool
+	ContainerFiles   bool
+}
+
+// Capabilities of the node's current connection; the zero value when it is not connected.
+func (r *Registry) Capabilities(nodeID string) Capabilities {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c := r.conns[nodeID]; c != nil {
+		return c.caps
+	}
+	return Capabilities{}
+}
+
 // Send delivers cmd to the node and waits for the matching CommandResult. A request id is
 // assigned when cmd has none. The wait ends with ctx. If the stream drops while waiting, Send
 // waits up to the reconnect grace for the agent to come back and resends the same request id
@@ -228,9 +247,24 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		if err != nil {
 			return nil, err
 		}
+		if cmd.GetRunJob() != nil {
+			n, err := r.st.System().Node(ctx, nodeID)
+			if err != nil {
+				return nil, fmt.Errorf("check job node: %w", err)
+			}
+			// Cordon only stops new placement: work the scheduler pins to a cordoned node
+			// (a predeploy beside its pinned deployment) still runs there, and command jobs
+			// already pick an uncordoned replica. A node being taken offline takes no job.
+			if n.OfflineState != core.NodeInService {
+				return nil, errors.New("job start refused: the selected node is being taken offline")
+			}
+		}
 		// Recheck every retry: a reconnect may replace a capable agent with an older binary.
 		if cmd.GetBuild().GetPreview() && !c.previewBuildIsolation {
 			return nil, errors.New("preview build refused: upgrade this node agent to support preview build cache isolation")
+		}
+		if len(cmd.GetRun().GetFiles()) > 0 && !c.caps.ContainerFiles {
+			return nil, errors.New("container files refused: upgrade this node agent to support container file installation")
 		}
 		if err := c.send(cmd); err != nil {
 			if cmd.GetDatabaseQuery() != nil {

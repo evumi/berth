@@ -15,6 +15,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/presence"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -33,7 +34,10 @@ type Config struct {
 	Debounce    time.Duration // quiet time before a triggered sync (default 250 ms)
 	Resync      time.Duration // full sync without a trigger (default 30 s)
 	PushTimeout time.Duration // one push to one node; the first one pulls the proxy image (default 2 min)
-	Log         *slog.Logger
+	// DisconnectGrace is how long a node that dropped its agent stream keeps its backends in
+	// the proxies (presence.Clock; default 2 min, the orchestrator's OfflineGrace).
+	DisconnectGrace time.Duration
+	Log             *slog.Logger
 }
 
 // Manager keeps every connected node's env proxy set current. Sync is idempotent: a node is
@@ -44,6 +48,7 @@ type Manager struct {
 	nodes  Connected
 	cfg    Config
 	now    func() time.Time
+	clock  presence.Clock // shared with the HTTP routes: who still serves while disconnected
 
 	trigger chan struct{}
 
@@ -80,9 +85,11 @@ func New(st store.Store, sender Sender, nodes Connected, cfg Config) *Manager {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Manager{store: st, sender: sender, nodes: nodes, cfg: cfg, now: time.Now,
+	m := &Manager{store: st, sender: sender, nodes: nodes, cfg: cfg, now: time.Now,
 		trigger: make(chan struct{}, 1), planning: make(chan struct{}, 1), pushing: map[string]chan struct{}{},
 		sent: map[string]sentState{}}
+	m.clock = presence.Clock{Now: func() time.Time { return m.now() }, Grace: cfg.DisconnectGrace}
+	return m
 }
 
 // Trigger asks for a sync soon (debounced). It never blocks.
@@ -146,6 +153,24 @@ func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, er
 	if err != nil {
 		return nil, fmt.Errorf("load instances: %w", err)
 	}
+	allNodes, err := m.store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load nodes: %w", err)
+	}
+	unavailable := map[string]bool{}
+	for _, n := range allNodes {
+		// The same rule as the HTTP routes (presence): a node whose stream dropped may still be
+		// serving every one of its containers. The periodic Sync removes it once its window ends.
+		unavailable[n.ID] = !m.clock.Serving(n)
+	}
+	// Draining nodes keep serving until each instance's weight is removed by its move.
+	filtered := insts[:0]
+	for _, i := range insts {
+		if !unavailable[i.NodeID] {
+			filtered = append(filtered, i)
+		}
+	}
+	insts = filtered
 	services := map[string]core.Service{}
 	environments := map[string]core.Environment{}
 	missing := map[string]bool{}

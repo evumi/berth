@@ -39,6 +39,16 @@ http:
         - berth-hdr-svc_api-env_prod
       service: svc-svc_api-env_prod
       tls: {}
+    dom-dom_api-read:
+      entryPoints:
+        - websecure
+      rule: Host(`api.example.org`) && (Method(`GET`) || Method(`HEAD`))
+      middlewares:
+        - berth-errors
+        - berth-retry
+        - berth-hdr-svc_api-env_prod
+      service: svc-svc_api-env_prod
+      tls: {}
     dom-dom_pr1:
       entryPoints:
         - websecure
@@ -81,12 +91,16 @@ http:
       redirectScheme:
         scheme: https
         permanent: true
+    berth-retry:
+      retry:
+        attempts: 2
+        initialInterval: 100ms
     berth-robots-nx:
       headers:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-befad5b954408006d618aba9f89fe5d03032b2f2dd86bada6a8cdae1e8abafcc:
+    berth-config-26ab2c8ebe5353a92fa413921770bc3d9d3a3165d37ed7b8e270388ca6c978e8:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1
@@ -106,3 +120,8 @@ http:
         servers:
           - url: http://10.0.0.4:32004
         passHostHeader: true
+        serversTransport: berth-backends
+  serversTransports:
+    berth-backends:
+      forwardingTimeouts:
+        dialTimeout: 3s

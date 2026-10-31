@@ -14,6 +14,7 @@ import type {
   NodeMemory,
   NodePatch,
   DrainResult,
+  PanelBackends,
   PanelEndpoints,
   CapabilityName,
   CronJob,
@@ -620,6 +621,11 @@ export const api = {
   drainNode: (node: string) => request<DrainResult>(`/nodes/${id(node)}/drain`, { method: 'POST' }),
   panelEndpoints: () => request<PanelEndpoints>('/nodes/panel-endpoints'),
   putPanelEndpoints: (endpoints: string[]) => request<PanelEndpoints>('/nodes/panel-endpoints', { method: 'PUT', body: { endpoints } }),
+  panelBackends: () => request<PanelBackends>('/nodes/panel-backends'),
+  putPanelBackends: (backends: string[]) => request<PanelBackends>('/nodes/panel-backends', { method: 'PUT', body: { backends } }),
+  /** Takes a node out of service; `confirm` must be the node's exact name. */
+  offlineNode: (node: string, confirm: string) => request<BerthNode>(`/nodes/${id(node)}/offline`, { method: 'POST', body: { confirm } }),
+  onlineNode: (node: string) => request<BerthNode>(`/nodes/${id(node)}/online`, { method: 'POST' }),
 
   // Updates (platform admin)
   updates: () => request<UpdateStatus>('/updates'),
@@ -710,6 +716,9 @@ export const api = {
     const r = await request<ExternalAccessResult>(`${o(org)}/services/${id(service)}/external-access`, { method: 'PUT', body })
     return { ...r, connection: normConnection(r.connection), warnings: r.warnings ?? [] }
   },
+  /** The database server's CA certificate (PEM). Public material, but still not worth caching across services. */
+  externalCaCertificate: (org: string, service: string) =>
+    request<string>(`${o(org)}/services/${id(service)}/external-access/ca.pem`, { text: true }),
 
   // Backups
   backups: (org: string, service: string) => list<Backup>(`${o(org)}/services/${id(service)}/backups`, { limit: 50 }),

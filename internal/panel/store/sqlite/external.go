@@ -14,18 +14,24 @@ import (
 func (s *orgStore) ExternalAccess(ctx context.Context, serviceID string) (*store.ExternalAccess, error) {
 	var a store.ExternalAccess
 	var enabled int
-	var cidrs string
+	var tlsOn int
+	var cidrs, hosts string
 	var up int64
-	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, service_id, enabled, requested_port, port, allow_cidrs, node_id, updated_by, updated_at
+	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, service_id, enabled, requested_port, port, allow_cidrs, node_id,
+		tls, tls_cert_pem, tls_key_sealed, tls_hosts, updated_by, updated_at
 		FROM database_external_access WHERE org_id = ? AND service_id = ?`, s.org, serviceID).
-		Scan(&a.OrgID, &a.ServiceID, &enabled, &a.RequestedPort, &a.Port, &cidrs, &a.NodeID, &a.UpdatedBy, &up)
+		Scan(&a.OrgID, &a.ServiceID, &enabled, &a.RequestedPort, &a.Port, &cidrs, &a.NodeID,
+			&tlsOn, &a.TLSCertPEM, &a.TLSKeySealed, &hosts, &a.UpdatedBy, &up)
 	if err != nil {
 		return nil, mapErr(err, "external access")
 	}
-	a.Enabled, a.UpdatedAt = enabled == 1, fromTS(up)
-	a.AllowCIDRs = []string{}
+	a.Enabled, a.TLS, a.UpdatedAt = enabled == 1, tlsOn == 1, fromTS(up)
+	a.AllowCIDRs, a.TLSHosts = []string{}, []string{}
 	if err := json.Unmarshal([]byte(cidrs), &a.AllowCIDRs); err != nil {
 		return nil, fmt.Errorf("external access: allow_cidrs: %w", err)
+	}
+	if err := json.Unmarshal([]byte(hosts), &a.TLSHosts); err != nil {
+		return nil, fmt.Errorf("external access: tls_hosts: %w", err)
 	}
 	return &a, nil
 }
@@ -39,6 +45,14 @@ func (s *orgStore) SetExternalAccess(ctx context.Context, a *store.ExternalAcces
 		cidrs = []string{}
 	}
 	cj, err := json.Marshal(cidrs)
+	if err != nil {
+		return err
+	}
+	hosts := a.TLSHosts
+	if hosts == nil {
+		hosts = []string{}
+	}
+	hj, err := json.Marshal(hosts)
 	if err != nil {
 		return err
 	}
@@ -63,11 +77,13 @@ func (s *orgStore) SetExternalAccess(ctx context.Context, a *store.ExternalAcces
 			}
 		}
 		_, err := x.d.q.ExecContext(ctx, `INSERT INTO database_external_access(service_id, org_id, enabled, requested_port, port,
-			allow_cidrs, node_id, updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+			allow_cidrs, node_id, tls, tls_cert_pem, tls_key_sealed, tls_hosts, updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(service_id) DO UPDATE SET enabled=excluded.enabled, requested_port=excluded.requested_port, port=excluded.port,
-			allow_cidrs=excluded.allow_cidrs, node_id=excluded.node_id, updated_by=excluded.updated_by, updated_at=excluded.updated_at
+			allow_cidrs=excluded.allow_cidrs, node_id=excluded.node_id, tls=excluded.tls, tls_cert_pem=excluded.tls_cert_pem,
+			tls_key_sealed=excluded.tls_key_sealed, tls_hosts=excluded.tls_hosts, updated_by=excluded.updated_by, updated_at=excluded.updated_at
 			WHERE database_external_access.org_id = excluded.org_id`,
-			a.ServiceID, x.org, b2i(a.Enabled), a.RequestedPort, a.Port, string(cj), a.NodeID, a.UpdatedBy, ts(a.UpdatedAt))
+			a.ServiceID, x.org, b2i(a.Enabled), a.RequestedPort, a.Port, string(cj), a.NodeID,
+			b2i(a.TLS), a.TLSCertPEM, a.TLSKeySealed, string(hj), a.UpdatedBy, ts(a.UpdatedAt))
 		return mapErr(err, "external port")
 	})
 }

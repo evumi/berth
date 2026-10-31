@@ -7,59 +7,374 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-// NodeDisconnected starts the failover timer for a node. Wire it as agentsrv.Hooks.OnDisconnect.
+// Pace of the retries after a failed failover run: the base doubles up to the max. Variables so
+// tests can shorten them.
+type failoverAttempt struct{ cancel context.CancelFunc }
+
+var errFailoverPending = errors.New("failover replacement is not live yet")
+
+var (
+	failoverRetryBase = 30 * time.Second
+	failoverRetryMax  = 5 * time.Minute
+)
+
+// NodeDisconnected starts the failover timer for a node and re-renders the routes. The node's
+// backends stay in them for the presence grace (its containers keep running through an agent
+// restart or a network blip; Traefik's health checks cover the dead ones) and leave when the
+// grace ends. Wire it as agentsrv.Hooks.OnDisconnect.
 func (o *Orchestrator) NodeDisconnected(nodeID string) {
+	o.mu.Lock()
+	if o.withdrawn == nil {
+		o.withdrawn = map[string]bool{}
+	}
+	o.withdrawn[nodeID] = true
+	o.mu.Unlock()
+	o.refreshRoutesAsync(nodeID, false)
 	if o.cfg.OfflineGrace < 0 {
 		return
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if t := o.offline[nodeID]; t != nil {
-		t.Stop()
-	}
-	o.offline[nodeID] = time.AfterFunc(o.cfg.OfflineGrace, func() { o.failover(nodeID) })
+	o.armFailover(nodeID, o.cfg.OfflineGrace, 0)
 }
 
-// cancelFailover stops a pending failover (the node came back, or is being removed).
-func (o *Orchestrator) cancelFailover(nodeID string) {
+// ResumeFailovers arms the failover of every node not connected at startup: offline ones and
+// those a previous process left "online" (agentsrv resets them concurrently, so the status read
+// here may still be the stale one). The grace counts from now, not from LastSeen: while the panel
+// was down it could not tell an unreachable node from its own outage, and agents need a moment
+// to reconnect to the new process. The timers do not survive a restart, so call it once the
+// store is ready. A node that reconnects cancels its entry.
+func (o *Orchestrator) ResumeFailovers(ctx context.Context) error {
+	if o.cfg.OfflineGrace < 0 {
+		return nil
+	}
+	nodes, err := o.store.System().ListNodes(ctx)
+	if err != nil {
+		return fmt.Errorf("list nodes: %w", err)
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	for _, n := range nodes {
+		if (n.Status != core.NodeOffline && n.Status != core.NodeOnline) || n.LastSeen.IsZero() || o.offline[n.ID] != nil || o.connected(n.ID) {
+			continue
+		}
+		o.armFailoverLocked(n.ID, o.cfg.OfflineGrace, 0)
+	}
+	return nil
+}
+
+// cancelFailover stops a pending failover. OnHello (the node reconnected) and NodeRemoved call
+// it; the routes are pushed again so a reconnected node gets its backends back.
+func (o *Orchestrator) cancelFailover(nodeID string) {
+	o.mu.Lock()
+	// Withdrawn even when no failover is pending any more (it completed, or grace is off).
+	wasOffline := o.offline[nodeID] != nil || o.failovers[nodeID] != nil || o.withdrawn[nodeID]
+	delete(o.withdrawn, nodeID)
 	if t := o.offline[nodeID]; t != nil {
 		t.Stop()
 		delete(o.offline, nodeID)
 	}
+	if a := o.failovers[nodeID]; a != nil {
+		a.cancel()
+		delete(o.failovers, nodeID)
+	}
+	o.mu.Unlock()
+	// OnHello already refreshes this node. A cluster-wide refresh is only needed
+	// when disconnect handling previously withdrew its backends on other nodes.
+	if wasOffline {
+		o.refreshRoutesAsync(nodeID, true)
+	}
 }
 
-func (o *Orchestrator) failover(nodeID string) {
+// refreshRoutesAsync re-renders the routes after a node went offline or came back; the router
+// also pushes the east-west backends. It runs in its own goroutine so the agent callback does not
+// wait for the pushes. With onlineOnly the push is skipped while the node is not online.
+func (o *Orchestrator) refreshRoutesAsync(nodeID string, onlineOnly bool) {
 	o.mu.Lock()
-	delete(o.offline, nodeID)
-	ctx := o.runCtx
+	base := o.runCtx
 	o.mu.Unlock()
-	if ctx.Err() != nil {
+	go func() {
+		ctx, cancel := context.WithTimeout(base, o.cfg.RouteTimeout)
+		defer cancel()
+		if onlineOnly {
+			n, err := o.store.System().Node(ctx, nodeID)
+			if err != nil {
+				if !errors.Is(err, core.ErrNotFound) && base.Err() == nil {
+					o.log.Warn("refresh routes: load node", "node", nodeID, "err", err)
+				}
+				return
+			}
+			if n.Status != core.NodeOnline {
+				return
+			}
+		}
+		if err := o.router.RefreshRoutes(ctx); err != nil && base.Err() == nil {
+			o.log.Warn("refresh routes after node status change", "node", nodeID, "err", err)
+		}
+	}()
+}
+
+func (o *Orchestrator) armFailover(nodeID string, d time.Duration, failures int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.armFailoverLocked(nodeID, d, failures)
+}
+
+// armFailoverLocked needs o.mu. The callback takes o.mu before it reads its timer, so it cannot
+// run before the timer is stored.
+func (o *Orchestrator) armFailoverLocked(nodeID string, d time.Duration, failures int) {
+	if o.runCtx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	n, err := o.store.System().Node(ctx, nodeID)
-	if err != nil || n.Status == core.NodeOnline {
+	if t := o.offline[nodeID]; t != nil {
+		t.Stop()
+	}
+	if a := o.failovers[nodeID]; a != nil {
+		a.cancel()
+		delete(o.failovers, nodeID)
+	}
+	var t *time.Timer
+	t = time.AfterFunc(d, func() {
+		o.mu.Lock()
+		fired := t
+		o.mu.Unlock()
+		o.failover(nodeID, fired, failures)
+	})
+	o.offline[nodeID] = t
+}
+
+// failover runs a node's failover when its timer fires. A timer that was cancelled or replaced
+// does nothing. A failed run is retried, with backoff, for as long as the node stays offline.
+func (o *Orchestrator) failover(nodeID string, fired *time.Timer, failures int) {
+	o.mu.Lock()
+	if o.offline[nodeID] != fired {
+		o.mu.Unlock()
 		return
 	}
-	// With no other worker the redeploys would only wait in the queue and then rerun on this
-	// node once it is back; leave the services alone instead.
-	if _, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true}); errors.Is(err, scheduler.ErrNoNode) {
-		o.log.Warn("node offline but no other worker is online; not moving its services", "node", nodeID)
+	base := o.runCtx
+	ctx, cancel := context.WithTimeout(base, time.Minute)
+	if o.failovers == nil {
+		o.failovers = map[string]*failoverAttempt{}
+	}
+	a := &failoverAttempt{cancel: cancel}
+	o.failovers[nodeID] = a
+	o.failoverWG.Add(1)
+	o.mu.Unlock()
+	defer o.failoverWG.Done()
+	err := o.failoverNow(ctx, nodeID)
+	cancel()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.failovers[nodeID] != a || o.offline[nodeID] != fired {
 		return
+	}
+	delete(o.failovers, nodeID)
+	delete(o.offline, nodeID)
+	if err == nil || base.Err() != nil {
+		return
+	}
+	delay, nextFailures := failoverRetryBase, 0
+	if !errors.Is(err, errFailoverPending) {
+		nextFailures = failures + 1
+		delay = failoverRetryDelay(nextFailures)
+		o.log.Warn("failover failed; retrying", "node", nodeID, "retry_in", delay, "err", err)
+	}
+	o.armFailoverLocked(nodeID, delay, nextFailures)
+}
+
+func (o *Orchestrator) stopFailovers() {
+	o.mu.Lock()
+	for id, t := range o.offline {
+		t.Stop()
+		delete(o.offline, id)
+	}
+	for id, a := range o.failovers {
+		a.cancel()
+		delete(o.failovers, id)
+	}
+	o.mu.Unlock()
+	o.failoverWG.Wait()
+}
+
+func failoverRetryDelay(failures int) time.Duration {
+	d := failoverRetryBase
+	for i := 1; i < failures && d < failoverRetryMax; i++ {
+		d *= 2
+	}
+	return min(d, failoverRetryMax)
+}
+
+// failoverNow queues the redeploys of the services that have an instance on the node, while the
+// node is still offline and another worker is online. An error means the run must be retried.
+func (o *Orchestrator) failoverNow(ctx context.Context, nodeID string) error {
+	n, err := o.offlineNode(ctx, nodeID)
+	if n == nil || err != nil {
+		return err
+	}
+	// Without another worker the redeploys would wait in the queue and then rerun on this node
+	// once it is back, so the run waits until a worker is online.
+	if _, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true}); err != nil {
+		return fmt.Errorf("pick a worker: %w", err)
+	}
+	live, err := o.store.System().AllLiveInstances(ctx)
+	if err != nil {
+		return fmt.Errorf("load instances: %w", err)
+	}
+	// The node may have reconnected while the instances were read.
+	if n, err = o.offlineNode(ctx, nodeID); n == nil || err != nil {
+		return err
 	}
 	o.log.Warn("node offline past the grace period; moving its services", "node", nodeID, "grace", o.cfg.OfflineGrace)
-	o.moveOff(ctx, nodeID, "which has been offline for more than "+o.cfg.OfflineGrace.String())
+	return o.queueFailover(ctx, n, live)
+}
+
+// offlineNode returns the node while it is out of contact; nil when it is online or was removed.
+func (o *Orchestrator) offlineNode(ctx context.Context, nodeID string) (*core.Node, error) {
+	n, err := o.store.System().Node(ctx, nodeID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load node: %w", err)
+	}
+	if n.Status != core.NodeOffline || n.OfflineState != core.NodeInService || o.connected(nodeID) {
+		return nil, nil
+	}
+	return n, nil
+}
+
+// queueFailover queues one redeploy per service and environment with an instance on the node,
+// unless the service already has a deployment created since the node was last seen that is in
+// progress or live. A run that failed part way is therefore completed by the retry without
+// duplicating the redeploys it already queued.
+func (o *Orchestrator) queueFailover(ctx context.Context, n *core.Node, live []core.Instance) error {
+	o.failoverMu.Lock()
+	defer o.failoverMu.Unlock()
+	defer o.Kick()
+	why := "which has been offline for more than " + o.cfg.OfflineGrace.String()
+	type key struct{ org, svc, env string }
+	seen := map[key]bool{}
+	pending := false
+	for _, i := range live {
+		k := key{i.OrgID, i.ServiceID, i.EnvironmentID}
+		if i.NodeID != n.ID || seen[k] {
+			continue
+		}
+		seen[k] = true
+		os := o.store.Org(i.OrgID)
+		svc, err := os.Service(ctx, i.ServiceID)
+		if errors.Is(err, core.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("load service %s: %w", i.ServiceID, err)
+		}
+		if svc.Deleting || len(svc.Volumes) > 0 || databases.IsCluster(svc) {
+			continue
+		}
+		env, err := os.Environment(ctx, i.EnvironmentID)
+		if errors.Is(err, core.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("load environment %s: %w", i.EnvironmentID, err)
+		}
+		if env.Status != core.EnvActive && env.Kind == core.EnvPreview {
+			continue // a closed or sleeping preview has nothing to move
+		}
+		moved, waiting, failed, err := movedSince(ctx, os, svc.ID, env.ID, n.ID, max(svc.Replicas, 1), n.LastSeen)
+		if err != nil {
+			return err
+		}
+		if !moved && failed >= maxFailoverReplacements {
+			// The replacement itself is broken (image, capacity, config): queueing it again on
+			// every retry fixes nothing. Its failed deployments say why; a new deployment or the
+			// node coming back ends this.
+			o.log.Warn("failover replacement failed repeatedly; not queued again", "node", n.ID, "service", svc.ID, "failed", failed)
+			continue
+		}
+		pending = pending || waiting || !moved
+		if moved {
+			continue
+		}
+		d := &core.Deployment{
+			ID: newID("dep_"), OrgID: i.OrgID, ProjectID: svc.ProjectID, ServiceID: svc.ID,
+			EnvironmentID: i.EnvironmentID, Status: core.DeployQueued, Trigger: "config",
+			CreatedAt: o.cfg.Now(),
+		}
+		o.keepImage(ctx, os, d)
+		// Cancellation and fresh connection checks cover a reconnect while tenant rows were read.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if current, err := o.offlineNode(ctx, n.ID); current == nil || err != nil {
+			return err
+		}
+		if err := os.CreateDeployment(ctx, d); err != nil {
+			return fmt.Errorf("queue redeploy of %s: %w", svc.ID, err)
+		}
+		if current, err := o.offlineNode(ctx, n.ID); ctx.Err() != nil || current == nil || err != nil {
+			_ = os.UpdateDeploymentStatus(context.WithoutCancel(ctx), d.ID, core.DeployQueued, core.DeployCancelled, "node reconnected before failover dispatch", o.cfg.Now())
+			return err
+		}
+		o.event(ctx, os, d.ID, core.DeployQueued, fmt.Sprintf("Queued to move the service off node %s, %s.", n.ID, why))
+	}
+	if pending {
+		return errFailoverPending
+	}
+	return nil
+}
+
+// maxFailoverReplacements is how many failed replacements of one service a node's outage
+// queues before the failover leaves that service alone.
+const maxFailoverReplacements = 3
+
+// movedSince separates a pending replacement from a completed recovery. Creation times
+// are not evidence of placement: the old live version may have been created just before loss.
+// failed counts the newest deployments in a row that were created after lost and failed.
+func movedSince(ctx context.Context, os store.OrgStore, svcID, envID, failedNode string, replicas int, lost time.Time) (moved, pending bool, failed int, err error) {
+	ds, err := os.Deployments(ctx, svcID, envID, 50)
+	if err != nil {
+		return false, false, 0, fmt.Errorf("list deployments of %s: %w", svcID, err)
+	}
+	streak := true
+	for _, d := range ds {
+		if !d.Status.Terminal() {
+			return true, true, failed, nil
+		}
+		if streak && d.Status == core.DeployFailed && d.CreatedAt.After(lost) {
+			failed++
+		} else {
+			streak = false
+		}
+		if d.Status == core.DeployLive {
+			insts, err := os.Instances(ctx, d.ID)
+			if err != nil {
+				return false, false, failed, err
+			}
+			onFailedNode, healthy := false, 0
+			for _, i := range insts {
+				if i.NodeID == failedNode && i.State != core.InstanceStopped && i.State != core.InstanceFailed {
+					onFailedNode = true
+				}
+				if i.NodeID != failedNode && i.State == core.InstanceHealthy {
+					healthy++
+				}
+			}
+			if !onFailedNode && healthy >= replicas {
+				return true, false, failed, nil
+			}
+		}
+	}
+	return false, false, failed, nil
 }
 
 // keepImage makes a move redeploy run the version that is live now instead of rebuilding from

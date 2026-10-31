@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // A clustered database (databases.IsCluster) deploys member by member, so its clients never
@@ -835,7 +836,23 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 	var retiring []*core.Instance
 	nodes := c.proxyNodes()
 	for id, p := range c.proxies {
-		if slices.Contains(nodes, id) || !c.proxyOutdated(ctx, p) {
+		if slices.Contains(nodes, id) {
+			continue
+		}
+		published := slices.ContainsFunc(holds, func(h store.ExternalHold) bool { return h.InstanceID == p.ID })
+		if published {
+			// Retained internal entry points keep their sessions, but a published listener
+			// outside the desired nodes must close even if replacement later fails.
+			if err := r.drain(ctx, []*core.Instance{p}); err != nil {
+				return err
+			}
+			if err := r.stopOld([]*core.Instance{p}); err != nil {
+				return fmt.Errorf("the retained database proxy's external port could not be closed: %w", err)
+			}
+			delete(c.proxies, id)
+			continue
+		}
+		if !c.proxyOutdated(ctx, p) {
 			continue
 		}
 		r.event(ctx, "", fmt.Sprintf("The database proxy kept on node %s runs an older configuration and is stopped; its client connections are closed once and reconnect through the other proxies.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
@@ -847,17 +864,38 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		bindingMatches := true
 		wantsPort := r.ext != nil && id == c.extNode()
 		foundPort := false
+		// The published port is the proxy's TLS-only listener.
+		externalPort := databases.ExternalTLSPort(c.kind)
 		for _, h := range holds {
 			if old == nil || h.InstanceID != old.ID {
 				continue
 			}
 			foundPort = true
-			if !wantsPort || h.Port != r.ext.Port || h.ContainerPort != r.svc.Port {
+			if !wantsPort || h.Port != r.ext.Port || h.ContainerPort != externalPort {
 				bindingMatches = false
 			}
 		}
 		if wantsPort && !foundPort {
 			bindingMatches = false
+		}
+		if wantsPort && old != nil {
+			// A certificate that must change (host, expiry) replaces the proxy below, and the
+			// replacement's start issues it; here nothing is written and no key is unsealed.
+			node, err := r.o.store.System().Node(ctx, id)
+			if err != nil {
+				return err
+			}
+			if r.externalCertStale(*node) {
+				bindingMatches = false
+			} else {
+				res, err := c.control(ctx, old, "external_tls_config", "", "")
+				if err != nil {
+					return fmt.Errorf("could not verify external TLS proxy settings: %w", err)
+				}
+				if res.GetPosition() != tlsFingerprint(true, r.ext.TLSCertPEM) {
+					bindingMatches = false
+				}
+			}
 		}
 		outdated := old != nil && bindingMatches && c.proxyOutdated(ctx, old)
 		if old != nil && bindingMatches && !outdated {
@@ -887,6 +925,15 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		old = c.proxies[id]
 		external := id == c.extNode()
 		cctx := ctx
+		if external {
+			// The old proxy owns the published port, so it stops before its replacement
+			// starts. Make sure the replacement can start at all first: on a node that cannot
+			// enforce the allowlist or run container files, stopping the old proxy would take
+			// the database down for its internal clients too, with nothing to replace it.
+			if err := r.externalPreflight(node); err != nil {
+				return fmt.Errorf("database proxy on node %s: %w", id, err)
+			}
+		}
 		if old != nil && external {
 			cctx = context.WithoutCancel(ctx)
 			if err := r.drain(cctx, []*core.Instance{old}); err != nil {

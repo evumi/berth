@@ -78,6 +78,10 @@ type Server struct {
 
 	removedMu sync.Mutex
 	removed   map[string]bool
+
+	volumeMu     sync.Mutex
+	volumes      map[string]*volumeTransfer
+	volumeReauth time.Duration // volumeReauthInterval; 0 re-verifies every chunk (tests)
 }
 
 var _ core.NodeAdmin = (*Server)(nil)
@@ -123,7 +127,7 @@ func NewServer(cfg Config, st store.Store) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, st: st, ca: ca, log: cfg.Logger, sans: sans, now: time.Now, removed: map[string]bool{}}
+	s := &Server{cfg: cfg, st: st, ca: ca, log: cfg.Logger, sans: sans, now: time.Now, removed: map[string]bool{}, volumeReauth: volumeReauthInterval}
 	eps, err := s.AgentEndpoints(context.Background())
 	if err != nil {
 		return nil, err
@@ -400,7 +404,9 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 
 	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
 		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(),
-		previewBuildIsolation: hello.GetPreviewBuildIsolation()}
+		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
+		caps: Capabilities{PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
+			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles()}}
 	s.reg.register(c)
 	go s.pushEndpoints(c)
 	s.log.Info("node connected", "node", n.ID, "version", n.Version, "ingress", n.Ingress)

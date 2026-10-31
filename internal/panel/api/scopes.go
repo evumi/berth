@@ -16,16 +16,21 @@ import (
 // needs a browser session. The role checks still run, so a grant never exceeds its user.
 // TestBearerScopeTable keeps this in step with the router.
 var bearerScopes = map[string]string{
+	"GET /orgs/{org}/services/{service}/external-access/ca.pem": oauth.ScopeServicesRead,
 	"GET /github/app":                                                                   oauth.ScopeProjectsRead,
 	"GET /me":                                                                           oauth.ScopeAccountRead,
 	"GET /nodes/":                                                                       oauth.ScopePlatformAdmin,
 	"POST /nodes/join-tokens":                                                           oauth.ScopePlatformAdmin,
 	"GET /nodes/panel-endpoints":                                                        oauth.ScopePlatformAdmin,
 	"PUT /nodes/panel-endpoints":                                                        oauth.ScopePlatformAdmin,
+	"GET /nodes/panel-backends":                                                         oauth.ScopePlatformAdmin,
+	"PUT /nodes/panel-backends":                                                         oauth.ScopePlatformAdmin,
 	"GET /nodes/resources":                                                              oauth.ScopePlatformAdmin,
 	"DELETE /nodes/{node}":                                                              oauth.ScopePlatformAdmin,
 	"PATCH /nodes/{node}":                                                               oauth.ScopePlatformAdmin,
 	"POST /nodes/{node}/drain":                                                          oauth.ScopePlatformAdmin,
+	"POST /nodes/{node}/offline":                                                        oauth.ScopePlatformAdmin,
+	"POST /nodes/{node}/online":                                                         oauth.ScopePlatformAdmin,
 	"GET /nodes/{node}/metrics":                                                         oauth.ScopePlatformAdmin,
 	"GET /orgs/{org}/":                                                                  oauth.ScopeOrgRead,
 	"PATCH /orgs/{org}/":                                                                oauth.ScopeOrgAdmin,

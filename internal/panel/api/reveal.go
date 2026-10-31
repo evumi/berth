@@ -17,6 +17,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -138,6 +139,9 @@ func (s *server) revealCredentials(w http.ResponseWriter, r *http.Request) {
 		InternalURL: databases.URLAt(kind, conn.Internal.Host, conn.Internal.Port, c)}
 	if e := conn.External; e.Enabled && e.Host != "" && e.Port > 0 {
 		v.ExternalURL = databases.URLAt(kind, e.Host, e.Port, c)
+		if e.TLS {
+			v.ExternalURL = dbexternal.TLSURL(kind, v.ExternalURL)
+		}
 	}
 	// Who saw which database's credentials, never the values.
 	s.audit(r, os, "database.credentials_revealed", "service:"+svc.ID, map[string]any{"environment_id": env.ID, "environment": env.Name})
@@ -214,6 +218,21 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("public_address", "public_address, worker, builder or cordoned is required"))
 		return
 	}
+	var current *core.Node
+	if req.Worker != nil || req.Builder != nil || req.Cordoned != nil {
+		s.nodeSched.Lock()
+		defer s.nodeSched.Unlock()
+		var err error
+		current, err = s.d.Store.System().Node(ctx, id)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if current.OfflineState != core.NodeInService {
+			s.writeError(w, r, core.ErrConflict)
+			return
+		}
+	}
 	if req.PublicAddress != nil {
 		addr, ok := validPublicAddress(*req.PublicAddress)
 		if !ok {
@@ -227,14 +246,7 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		s.auditNode(r, "node.public_address", id, map[string]any{"public_address": addr})
 	}
 	if req.Worker != nil || req.Builder != nil || req.Cordoned != nil {
-		s.nodeSched.Lock()
-		cur, err := s.d.Store.System().Node(ctx, id)
-		if err != nil {
-			s.nodeSched.Unlock()
-			s.writeError(w, r, err)
-			return
-		}
-		sc := store.NodeScheduling{Worker: cur.Worker, Builder: cur.Builder, Cordoned: cur.Cordoned}
+		sc := store.NodeScheduling{Worker: current.Worker, Builder: current.Builder, Cordoned: current.Cordoned}
 		if req.Worker != nil {
 			sc.Worker = *req.Worker
 		}
@@ -244,8 +256,7 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		if req.Cordoned != nil {
 			sc.Cordoned = *req.Cordoned
 		}
-		err = s.d.Store.System().SetNodeScheduling(ctx, id, sc)
-		s.nodeSched.Unlock()
+		err := s.d.Store.System().SetNodeScheduling(ctx, id, sc)
 		if err != nil {
 			s.writeError(w, r, err)
 			return
