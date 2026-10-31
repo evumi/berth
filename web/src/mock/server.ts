@@ -1967,7 +1967,17 @@ function updGuard(): Response | null {
   if (updMode === 'unavailable') return err(503, 'unavailable', 'updates are not configured')
   return null
 }
+// upd=stale: the panel starts an agent rollout right after the page loaded, so the page still
+// shows home-nas pending; a click is refused and the page must catch up.
+let staleRollout = false
 const updReply = () => {
+  if (updMode === 'stale' && !staleRollout) {
+    staleRollout = true
+    const s = structuredClone(U)
+    U.upgrade = { state: 'agents', target: U.current, started_at: new Date().toISOString(), agents: { total: 1, done: 0, failed: 0, node: 'home-nas' } }
+    for (const n of U.nodes) if (n.id === 'node_home') n.update = 'updating'
+    return json(200, s)
+  }
   const s = updateState()
   if (s === 'away') throw new TypeError('Failed to fetch')
   return json(200, s)
@@ -2005,6 +2015,7 @@ on('POST', '/updates/upgrade', (_m, b) => {
 on('POST', '/updates/agents', (_m, b) => {
   const g = updGuard()
   if (g) return g
+  if (U.upgrade.state === 'agents') return err(409, 'conflict', 'an upgrade or agent rollout is already running')
   const ids: string[] | undefined = b?.node_ids
   for (const n of U.nodes) {
     if ((n.update === 'pending' || n.update === 'failed') && (!ids || ids.includes(n.id))) n.update = 'updating'
@@ -2463,6 +2474,7 @@ function connectionView(s: Service, envId: string) {
       state: (available && closing.length ? 'closing' : active ? 'enabled' : 'disabled') as 'closing' | 'enabled' | 'disabled',
       closing_ports: available ? closing : [],
       legacy_plaintext_ports: legacyPorts,
+      platform_certificate: tlsSupported ? platformCertView() : { enabled: false, status: 'off' as const },
     },
   }
 }
@@ -2551,7 +2563,7 @@ on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
     if (F.orgs.find((o) => o.id === m[1])?.slug === 'db') return err(422, 'invalid', 'the organization slug "db" is reserved; rename the organization first', 'tls_issuer')
     if (!plat.default_provider_id) return err(422, 'invalid', 'no platform default DNS provider is set', 'tls_issuer')
     if (!tls) return err(422, 'invalid', 'this database engine has no external TLS listener', 'tls_issuer')
-    if (platformDBCertState.status !== 'issued') return err(409, 'certificate_pending', 'the platform wildcard certificate has not been issued yet')
+    if (platformDBCertState.status !== 'issued') return err(409, 'certificate_pending', 'the platform database certificate is not issued; nothing was saved', 'tls_issuer')
   }
   const portChanged = enabled !== prev.enabled || (enabled && assigned !== prev.port) || tls !== !!prev.tls
   const prodId = prodOf(s.project_id).id
@@ -3432,6 +3444,21 @@ on('POST', '/orgs/:org/projects/:project/https/certificates/:certificate/retry',
 const platformDBCertFlag = flag('dbcert', 'off') as 'off' | 'issued' | 'pending' | 'failed'
 const platformDBCertState: { enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off' } =
   { enabled: platformDBCertFlag !== 'off', status: platformDBCertFlag }
+// ?dbprovider=1 starts with a platform default DNS provider (a reload resets the in-page mock).
+if (flag('dbprovider', '0') === '1') {
+  const st = httpsState('platform'), now = new Date().toISOString()
+  st.providers.push({ id: 'dns_platform_default', kind: 'cloudflare', name: 'Default DNS', configured: true, updated_at: now, source: 'platform', zones: defaultZones('cloudflare'), zones_at: now, shared_org_ids: [] })
+  st.default_provider_id = 'dns_platform_default'
+}
+/** Mirrors the panel's platformDBCertState: issued, the request's state, else why it is off. */
+function platformCertView() {
+  const st = platformDBCertState
+  if (st.status === 'issued') return { enabled: st.enabled, status: 'issued' as const }
+  if (st.status === 'pending') return { enabled: st.enabled, status: 'pending' as const, reason: 'issuing' as const }
+  if (st.status === 'failed') return { enabled: st.enabled, status: 'failed' as const, reason: 'failed' as const }
+  const reason = !httpsState('platform').default_provider_id ? ('no_default_provider' as const) : ('not_enabled' as const)
+  return { enabled: st.enabled, status: 'off' as const, reason }
+}
 function platformHTTPSState() {
   const state = httpsState('platform')
   return { ...state, scope: 'platform' as const, base_domain: 'preview.berth.example.com', db_certificate: platformDBCertState, providers: state.providers.map((p) => ({ ...p, source: 'platform' as const })) }

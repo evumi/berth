@@ -474,7 +474,11 @@ function NodesCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
       qc.setQueryData(qk.updates, r)
       toast(t.updates.nodes.started)
     },
-    onError: (e) => toastError(t, e),
+    onError: (e) => {
+      toastError(t, e)
+      // The refusal usually means this page is behind (a rollout started, a node restarted).
+      void qc.invalidateQueries({ queryKey: qk.updates })
+    },
   })
   const nodes = s.nodes ?? []
   const upgradable = nodes.filter((n) => n.update === 'pending' || n.update === 'failed')

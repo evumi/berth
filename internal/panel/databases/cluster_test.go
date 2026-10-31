@@ -194,3 +194,30 @@ func TestRedisProxyDetectsDemotionFast(t *testing.T) {
 		t.Fatalf("servers missing:\n%s", out)
 	}
 }
+
+// The PgBouncer script writes the version line first (the agent reads it to replace proxies
+// started by an older script) and lets roles other than the admin log in through auth_user.
+func TestPgBouncerConfigVersionAndRoleAuth(t *testing.T) {
+	dir := t.TempDir() + "/"
+	script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
+	script = strings.Replace(script, "exec pgbouncer "+dir+"pgbouncer.ini", "cat "+dir+"pgbouncer.ini", 1)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg-0", "PATH=/usr/bin:/bin"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(out), "\n")
+	if want := ProxyConfigVersion("postgres"); want == "" || !strings.HasPrefix(want, "# berth-postgres-proxy ") || lines[0] != want {
+		t.Fatalf("first line %q, want the version %q", lines[0], want)
+	}
+	for _, want := range []string{"auth_user = postgres", "auth_dbname = postgres"} {
+		if !strings.Contains(string(out), want+"\n") {
+			t.Errorf("pgbouncer.ini lacks %q", want)
+		}
+	}
+	ext := pgbouncerScript[strings.Index(pgbouncerScript, "external.ini <<EOF"):]
+	if !strings.Contains(ext[:strings.Index(ext, "\nEOF")], "auth_user = $POSTGRES_USER\nauth_dbname = postgres\n") {
+		t.Error("the external TLS listener does not let isolated roles log in")
+	}
+}

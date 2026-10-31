@@ -220,3 +220,19 @@ func TestCreateOptionsFilesLabel(t *testing.T) {
 		}
 	}
 }
+
+// A platform proxy's command replaces the image entrypoint (PgBouncer's exits without
+// DB_HOST); a plain service keeps its image's.
+func TestCreateOptionsExecCommand(t *testing.T) {
+	ip := netip.MustParseAddr("127.0.0.1")
+	req := validReq()
+	req.Command = []string{"sh", "-c", "exec pgbouncer /etc/pgbouncer/pgbouncer.ini"}
+	if c := createOptions(req, ip, "").Config; len(c.Entrypoint) != 0 || strings.Join(c.Cmd, " ") != strings.Join(req.Command, " ") {
+		t.Fatalf("without exec_command: entrypoint %v cmd %v", c.Entrypoint, c.Cmd)
+	}
+	req.ExecCommand = true
+	c := createOptions(req, ip, "").Config
+	if strings.Join(c.Entrypoint, " ") != "sh" || strings.Join(c.Cmd, "|") != "-c|exec pgbouncer /etc/pgbouncer/pgbouncer.ini" {
+		t.Fatalf("exec_command: entrypoint %v cmd %v", c.Entrypoint, c.Cmd)
+	}
+}

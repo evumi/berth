@@ -629,6 +629,10 @@ message RunContainer {
   // files are copied into the created container before it starts (Docker CopyToContainer), so
   // no host path is mounted. Agents with Hello.container_files only; values travel only here.
   repeated ContainerFile files = 22;
+  // Run command[0] as the entrypoint, skipping the image's own bootstrap script. Platform
+  // proxies set it: their command writes the complete configuration itself, and an image
+  // entrypoint may refuse to start without its own variables (PgBouncer's needs DB_HOST).
+  bool exec_command = 23;
 }
 message ContainerFile {
   string path = 1;     // absolute path inside the container

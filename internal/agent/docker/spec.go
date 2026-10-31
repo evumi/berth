@@ -227,9 +227,9 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	}
 	if len(req.GetCommand()) > 0 {
 		cfg.Cmd = append([]string(nil), req.GetCommand()...)
-		if len(req.GetFiles()) > 0 {
-			// TLS proxies receive complete configs; image bootstrap scripts would overwrite them
-			// or print credential-bearing defaults. Execute the supplied binary directly.
+		if len(req.GetFiles()) > 0 || req.GetExecCommand() {
+			// Proxies write complete configs; image bootstrap scripts would overwrite them, print
+			// credential-bearing defaults or refuse to start. Execute the supplied binary directly.
 			cfg.Entrypoint = []string{req.GetCommand()[0]}
 			cfg.Cmd = append([]string(nil), req.GetCommand()[1:]...)
 		}

@@ -56,6 +56,9 @@ var appDBPassword = regexp.MustCompile(`^[A-Za-z0-9]{8,128}$`)
 // pgbouncerPrimaryFile must match databases.PgBouncerPrimaryFile (the proxy script includes it).
 const pgbouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 
+// pgbouncerConfigFile must match the config databases.pgbouncerTemplate writes.
+const pgbouncerConfigFile = "/etc/pgbouncer/pgbouncer.ini"
+
 const maxOutput = 64 << 10
 
 // maxRotatePayload bounds external_tls_rotate's Position (a JSON-encoded file list; see
@@ -387,6 +390,12 @@ func planPgBouncer(q *agentpb.DatabaseControl, env map[string]string) (*op, erro
 		}
 		write := step{argv: []string{"dd", "of=" + pgbouncerPrimaryFile, "status=none"}, stdin: "* = host=" + q.GetTarget() + " port=5432\n", timeout: 5 * time.Second}
 		return &op{steps: []step{write, pgbouncerAdmin(env, "RELOAD", 10*time.Second, nil)}}, nil
+	case "proxy_config":
+		// The configuration's first line names its version (databases.pgbouncerTemplate).
+		return &op{steps: []step{{argv: []string{"sed", "-n", "1p", pgbouncerConfigFile}, timeout: 5 * time.Second}},
+			parse: func(out []byte) (*agentpb.DatabaseControlResult, error) {
+				return &agentpb.DatabaseControlResult{Position: strings.TrimSpace(string(out))}, nil
+			}}, nil
 	}
 	return nil, unsupported(q)
 }

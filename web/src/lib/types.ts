@@ -1,4 +1,5 @@
 // JSON shapes from internal/core/types.go and docs/API.md. Keep field names identical.
+import type { PlatformCertState } from './platform-cert'
 
 export type Role = 'owner' | 'member' | 'viewer'
 
@@ -847,6 +848,8 @@ export interface ExternalAccess {
   tls_hosts?: string[]
   /** Legacy plaintext ports that should be replaced. */
   legacy_plaintext_ports?: number[]
+  /** The platform *.db.<base domain> certificate: whether tls_issuer "platform" can be saved. */
+  platform_certificate?: PlatformCertState
 }
 
 export type AllowlistErrorCode = 'not_root' | 'docker_iptables_off' | 'ipv6_failed' | 'firewall_failed'
@@ -1590,7 +1593,7 @@ export type ProjectHTTPS = {
   /** Whether this endpoint is deprecated (old project-scoped HTTPS). */
   deprecated?: boolean
   /** Database certificate configuration. */
-  db_certificate?: { enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off' }
+  db_certificate?: PlatformCertState & { error?: string }
   providers: DNSProvider[]
   certificates: ProjectCertificate[]
 }

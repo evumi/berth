@@ -373,16 +373,16 @@ func (s *systemStore) UpsertCertificate(ctx context.Context, c *core.Certificate
 		c.UpdatedAt = now()
 	}
 	doms, _ := json.Marshal(c.Domains)
-	_, err := s.d.q.ExecContext(ctx, `INSERT INTO certificates(id, domains, cert_pem, key_cipher, key_nonce, not_after, renew_after, updated_at, org_id, project_id, dns_managed)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET domains=excluded.domains, cert_pem=excluded.cert_pem,
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO certificates(id, domains, cert_pem, key_cipher, key_nonce, not_after, renew_after, updated_at, org_id, project_id, dns_managed, purpose)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET domains=excluded.domains, cert_pem=excluded.cert_pem,
 		key_cipher=excluded.key_cipher, key_nonce=excluded.key_nonce, not_after=excluded.not_after, renew_after=excluded.renew_after,
-		updated_at=excluded.updated_at, org_id=excluded.org_id, project_id=excluded.project_id, dns_managed=excluded.dns_managed`,
-		c.ID, string(doms), c.CertPEM, c.KeyCipher, c.KeyNonce, ts(c.NotAfter), ts(c.RenewAfter), ts(c.UpdatedAt), c.OrgID, c.ProjectID, c.DNSManaged)
+		updated_at=excluded.updated_at, org_id=excluded.org_id, project_id=excluded.project_id, dns_managed=excluded.dns_managed, purpose=excluded.purpose`,
+		c.ID, string(doms), c.CertPEM, c.KeyCipher, c.KeyNonce, ts(c.NotAfter), ts(c.RenewAfter), ts(c.UpdatedAt), c.OrgID, c.ProjectID, c.DNSManaged, c.Purpose)
 	return mapErr(err, "certificate")
 }
 
 func (s *systemStore) Certificates(ctx context.Context) ([]core.Certificate, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT id, domains, cert_pem, key_cipher, key_nonce, not_after, renew_after, updated_at, org_id, project_id, dns_managed FROM certificates ORDER BY id`)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT id, domains, cert_pem, key_cipher, key_nonce, not_after, renew_after, updated_at, org_id, project_id, dns_managed, purpose FROM certificates ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +392,7 @@ func (s *systemStore) Certificates(ctx context.Context) ([]core.Certificate, err
 		var c core.Certificate
 		var doms string
 		var na, ra, ua int64
-		if err := rows.Scan(&c.ID, &doms, &c.CertPEM, &c.KeyCipher, &c.KeyNonce, &na, &ra, &ua, &c.OrgID, &c.ProjectID, &c.DNSManaged); err != nil {
+		if err := rows.Scan(&c.ID, &doms, &c.CertPEM, &c.KeyCipher, &c.KeyNonce, &na, &ra, &ua, &c.OrgID, &c.ProjectID, &c.DNSManaged, &c.Purpose); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(doms), &c.Domains); err != nil {

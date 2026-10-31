@@ -108,7 +108,7 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
           </li>
         })}</ul>}
     </CardBody></Card>}
-    {platform && show('providers') && !projectId && <DBCertificateCard data={data} enabled={!!data.db_certificate?.enabled} status={data.db_certificate?.status ?? 'off'} saving={dbCert.isPending} onToggle={(v) => dbCert.mutate(v)} />}
+    {platform && show('providers') && !projectId && <DBCertificateCard data={data} enabled={!!data.db_certificate?.enabled} status={data.db_certificate?.status ?? 'off'} reason={data.db_certificate?.reason} error={data.db_certificate?.error} saving={dbCert.isPending} onToggle={(v) => dbCert.mutate(v)} />}
     {canWrite && !projectId && <Dialog open={editing !== undefined} onOpenChange={(open) => { if (!open) setEditing(undefined) }}>
       {editing !== undefined && <DialogContent title={editing ? `${h.edit} · ${editing.name}` : h.addProvider}>
         <ProviderForm key={editing?.id ?? 'new'} scope={scope} org={org} provider={editing} onClose={() => setEditing(undefined)} onSaved={() => { setEditing(undefined); void refresh() }} />
@@ -155,13 +155,15 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
   </>
 }
 
-function DBCertificateCard({ data, enabled, status, saving, onToggle }: { data: ProjectHTTPS; enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off'; saving: boolean; onToggle: (v: boolean) => void }) {
+function DBCertificateCard({ data, enabled, status, reason, error, saving, onToggle }: { data: ProjectHTTPS; enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off'; reason?: string; error?: string; saving: boolean; onToggle: (v: boolean) => void }) {
   const t = useT(), h = t.projectHTTPS
   return <Card data-testid="https-db-certificate">
     <CardHeader className={SEC_HEAD} title={h.dbCertTitle} actions={<label className="flex items-center gap-2 text-base font-medium text-title"><span>{h.dbCertEnable}</span><Switch checked={enabled} disabled={saving} onCheckedChange={onToggle} aria-label={h.dbCertEnable} /></label>} />
     <CardBody className={`${SEC_BODY} flex flex-col gap-2`}>
       <p className="font-desc text-sm text-description">{h.dbCertHint(data.base_domain || 'preview.example.com')}</p>
       <p className="text-sm"><Badge tone={status === 'issued' ? 'ok' : status === 'failed' ? 'danger' : status === 'pending' ? 'warn' : 'outline'}>{h.dbCertStatus[status]}</Badge></p>
+      {enabled && reason === 'no_default_provider' && <Callout tone="warn">{h.dbCertNoProvider}</Callout>}
+      {status === 'failed' && error && <p className="font-desc text-sm text-danger" data-testid="https-db-certificate-error">{error}</p>}
     </CardBody>
   </Card>
 }

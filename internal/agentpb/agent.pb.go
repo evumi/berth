@@ -4907,7 +4907,11 @@ type RunContainer struct {
 	DatabaseHosts []string `protobuf:"bytes,21,rep,name=database_hosts,json=databaseHosts,proto3" json:"database_hosts,omitempty"`
 	// files are copied into the created container before it starts (Docker CopyToContainer), so
 	// no host path is mounted. Agents with Hello.container_files only; values travel only here.
-	Files         []*ContainerFile `protobuf:"bytes,22,rep,name=files,proto3" json:"files,omitempty"`
+	Files []*ContainerFile `protobuf:"bytes,22,rep,name=files,proto3" json:"files,omitempty"`
+	// Run command[0] as the entrypoint, skipping the image's own bootstrap script. Platform
+	// proxies set it: their command writes the complete configuration itself, and an image
+	// entrypoint may refuse to start without its own variables (PgBouncer's needs DB_HOST).
+	ExecCommand   bool `protobuf:"varint,23,opt,name=exec_command,json=execCommand,proto3" json:"exec_command,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5094,6 +5098,13 @@ func (x *RunContainer) GetFiles() []*ContainerFile {
 		return x.Files
 	}
 	return nil
+}
+
+func (x *RunContainer) GetExecCommand() bool {
+	if x != nil {
+		return x.ExecCommand
+	}
+	return false
 }
 
 type ContainerFile struct {
@@ -9283,7 +9294,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06labels\x18\x02 \x03(\v2).berth.agent.v1.EnsureNetwork.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xeb\a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8e\b\n" +
 	"\fRunContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12\x14\n" +
@@ -9309,7 +9320,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x11cpu_request_milli\x18\x13 \x01(\x05R\x0fcpuRequestMilli\x12\"\n" +
 	"\rlog_max_bytes\x18\x14 \x01(\x03R\vlogMaxBytes\x12%\n" +
 	"\x0edatabase_hosts\x18\x15 \x03(\tR\rdatabaseHosts\x123\n" +
-	"\x05files\x18\x16 \x03(\v2\x1d.berth.agent.v1.ContainerFileR\x05files\x1a6\n" +
+	"\x05files\x18\x16 \x03(\v2\x1d.berth.agent.v1.ContainerFileR\x05files\x12!\n" +
+	"\fexec_command\x18\x17 \x01(\bR\vexecCommand\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a9\n" +

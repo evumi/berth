@@ -352,6 +352,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 		return err
 	}
 	plans := append(m.plans(remaining), managed...)
+	m.repairPurposes(ctx, plans, byID)
 	for _, p := range plans {
 		c, have := byID[p.id]
 		valid := have && len(c.CertPEM) > 0 && now.Before(c.NotAfter)
@@ -488,6 +489,48 @@ func (m *Manager) Sync(ctx context.Context) error {
 
 	m.reconcileDBRecords(ctx)
 	return nil
+}
+
+// repairPurposes restores Purpose on certificates saved while the SQLite store dropped it.
+// Only the row whose id is the platform's own *.db.<BaseDomain> request id (orgPlans sets
+// purpose only for that request) and whose owner and name match it is touched, so a tenant
+// or routing certificate is never promoted. The existing certificate is reused, not reordered.
+func (m *Manager) repairPurposes(ctx context.Context, plans []plan, byID map[string]core.Certificate) {
+	for _, p := range plans {
+		c, ok := byID[p.id]
+		if p.purpose == "" || p.request == nil || p.orgID != "" || !ok || c.Purpose == p.purpose {
+			continue
+		}
+		if c.OrgID != "" || c.ProjectID != "" || len(c.Domains) != 1 || c.Domains[0] != p.name || !leafCovers(c.CertPEM, p.name) {
+			m.log.Warn("certificate purpose not repaired: ownership mismatch", "id", c.ID)
+			continue
+		}
+		c.Purpose = p.purpose
+		if err := m.st.System().UpsertCertificate(ctx, &c); err != nil {
+			m.log.Warn("repair certificate purpose", "id", c.ID, "err", err)
+			continue
+		}
+		byID[c.ID] = c
+		m.log.Info("certificate purpose repaired", "id", c.ID, "purpose", c.Purpose)
+		if m.cfg.OnDBCertificate != nil {
+			if err := m.cfg.OnDBCertificate(ctx, c); err != nil {
+				m.log.Warn("database certificate hook failed", "err", err)
+			}
+		}
+	}
+}
+
+func leafCovers(certPEM []byte, name string) bool {
+	leaf, err := leafOf(certPEM)
+	if err != nil {
+		return false
+	}
+	for _, san := range leaf.DNSNames {
+		if strings.EqualFold(san, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // obtain orders (or renews) the certificate for p. renewal reports whether a certificate for

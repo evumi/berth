@@ -947,7 +947,7 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		env := r.env_()
 		maps.Copy(env, databases.ProxyEnv(r.svc.Slug, c.primary()))
 		spec := instanceSpec{image: databases.ProxyImage(c.kind), command: databases.ProxyCommand(c.kind), aliases: []string{r.svc.Slug},
-			member: databases.ProxyMember, resources: proxyResources, external: external}
+			member: databases.ProxyMember, resources: proxyResources, external: external, execCommand: true}
 		r.logf(ctx, "Starting the database proxy on node %s.", nodeName(node))
 		inst, err := r.startInstance(cctx, node, env, spec)
 		if err == nil {

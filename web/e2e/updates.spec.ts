@@ -179,6 +179,16 @@ test.describe('updates flows', () => {
     await expect(page.getByTestId('node-update-node_home')).toHaveText('升级中')
   })
 
+  test('a refused node upgrade refreshes the page to the running rollout', async ({ page }) => {
+    await prep(page, 'light', 'en')
+    await page.goto(`${ORG}/updates?mock=in&upd=stale&admin=1`)
+    await expect(page.getByTestId('node-update-node_home')).toHaveText("Upgrade pending")
+    await page.getByRole('button', { name: /home-nas/ }).click()
+    await mockRequest(page, 'POST', /^\/updates\/agents$/)
+    // No refresh by hand: the page shows what the panel is doing.
+    await expect(page.getByTestId('node-update-node_home')).toHaveText("Upgrading")
+  })
+
   for (const mode of ['publishing', 'error', 'dev', 'rolledback', 'running', 'unavailable', 'uptodate'] as const) {
     test(`state: ${mode}`, async ({ page }) => {
       await prep(page, 'light', 'zh')

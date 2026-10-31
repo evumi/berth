@@ -20,6 +20,13 @@ import (
 // routeRetryPause separates the route confirmations of an updated ingress node.
 var routeRetryPause = 5 * time.Second
 
+// After a panel upgrade the agents reconnect on their own backoff, often well after the new
+// panel is healthy: keep looking for lagging agents this long, every agentSweep.
+var (
+	postUpgradeAgentWindow = 10 * time.Minute
+	agentSweep             = 5 * time.Second
+)
+
 // plan orders an agent rollout: workers in batches of size, then every ingress node alone, so
 // at most one ingress is restarting at any time and traffic keeps flowing through the others.
 func plan(nodes []core.Node, size int) [][]core.Node {
@@ -64,7 +71,13 @@ func (m *Manager) StartAgents(ctx context.Context, nodeIDs []string, actor strin
 	for k, v := range m.caps {
 		caps[k] = v
 	}
+	rolling := make(map[string]bool, len(m.rolling))
+	for k := range m.rolling {
+		rolling[k] = true
+	}
 	m.mu.Unlock()
+	// A node already in the running rollout is on its way (it may be offline mid-restart):
+	// asking for it again is not an error.
 	var pick []core.Node
 	if len(nodeIDs) > 0 {
 		for _, id := range nodeIDs {
@@ -72,6 +85,8 @@ func (m *Manager) StartAgents(ctx context.Context, nodeIDs []string, actor strin
 			switch {
 			case !ok:
 				return invalid("node_ids", "unknown node "+id)
+			case rolling[id]:
+				continue
 			case !m.d.Agents.Connected(id):
 				return invalid("node_ids", "node "+n.Name+" is offline")
 			case !caps[id].selfUpdate:
@@ -83,7 +98,7 @@ func (m *Manager) StartAgents(ctx context.Context, nodeIDs []string, actor strin
 		}
 	} else {
 		for _, n := range nodes {
-			if n.Version != target && m.d.Agents.Connected(n.ID) && caps[n.ID].selfUpdate {
+			if n.Version != target && !rolling[n.ID] && m.d.Agents.Connected(n.ID) && caps[n.ID].selfUpdate {
 				pick = append(pick, n)
 			}
 		}
@@ -101,19 +116,20 @@ func (m *Manager) StartAgents(ctx context.Context, nodeIDs []string, actor strin
 		sums[a] = s
 	}
 	m.mu.Lock()
-	if m.busy {
-		m.mu.Unlock()
-		return conflict("an upgrade or agent rollout is already running")
-	}
 	if len(pick) == 0 {
 		m.mu.Unlock()
 		return nil
+	}
+	if m.busy {
+		m.mu.Unlock()
+		return conflict("an upgrade or agent rollout is already running")
 	}
 	m.busy = true
 	m.up = UpgradeStatus{State: StepAgents, Target: target, StartedAt: m.now(), Agents: AgentsStatus{Total: len(pick)}}
 	for _, n := range pick {
 		delete(m.nodeState, n.ID)
 		delete(m.nodeErr, n.ID)
+		m.rolling[n.ID] = true
 	}
 	runCtx := m.ctx
 	m.mu.Unlock()
@@ -124,6 +140,64 @@ func (m *Manager) StartAgents(ctx context.Context, nodeIDs []string, actor strin
 	m.d.Audit(ctx, actor, "update.agents_started", "agents", map[string]any{"version": target, "nodes": names, "automatic": actor == ""})
 	go m.runRollout(runCtx, target, plan(pick, m.cfg.BatchSize), caps, sums)
 	return nil
+}
+
+// catchUpAgents rolls every lagging agent that can update itself to the panel's version as it
+// connects, until deadline or until none is left to wait for. Each node is tried once: one that
+// fails keeps its failed state for the admin instead of being retried in a loop.
+func (m *Manager) catchUpAgents(ctx context.Context, deadline time.Time) {
+	target := m.cfg.Version
+	if !selfupdate.IsRelease(target) {
+		return
+	}
+	tried := map[string]bool{}
+	for {
+		nodes, err := m.d.Nodes.ListNodes(ctx)
+		if err != nil {
+			m.cfg.Log.Warn("update: list nodes", "err", err)
+		}
+		m.mu.Lock()
+		caps := make(map[string]nodeCap, len(m.caps))
+		for k, v := range m.caps {
+			caps[k] = v
+		}
+		m.mu.Unlock()
+		var ready []string
+		waiting := false
+		for _, n := range nodes {
+			cp, known := caps[n.ID]
+			switch {
+			case n.Version == target || tried[n.ID] || (known && !cp.selfUpdate):
+			case !known || !m.d.Agents.Connected(n.ID):
+				waiting = true // not back yet
+			default:
+				ready = append(ready, n.ID)
+			}
+		}
+		if len(ready) > 0 {
+			switch err := m.StartAgents(ctx, ready, ""); {
+			case err == nil:
+				for _, id := range ready {
+					tried[id] = true
+				}
+			case errors.Is(err, core.ErrConflict):
+				waiting = true // a rollout is running; the next sweep picks up the rest
+			default:
+				m.cfg.Log.Warn("update: agent rollout after the panel upgrade", "nodes", ready, "err", err)
+				for _, id := range ready {
+					tried[id] = true // e.g. no agent binary: retrying cannot help
+				}
+			}
+		}
+		if !waiting || time.Now().After(deadline) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(agentSweep):
+		}
+	}
 }
 
 func (m *Manager) agentSum(arch string) (string, error) {
@@ -177,6 +251,7 @@ func (m *Manager) runRollout(ctx context.Context, target string, batches [][]cor
 	}
 	m.mu.Lock()
 	m.busy = false
+	clear(m.rolling)
 	m.up.Agents.Node = ""
 	m.up.FinishedAt = m.now()
 	if failed != nil {

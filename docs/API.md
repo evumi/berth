@@ -1086,7 +1086,10 @@ Service overview and project/service cards expose visit links only for a live de
   organization must be renamed first), no platform default DNS provider set, or the database's
   engine has no external TLS listener at all (MongoDB, libSQL). A fifth requirement — the
   platform's own `*.db.<base domain>` wildcard certificate must already be issued — is
-  `409 certificate_pending` instead, since it is usually only a matter of time. Once accepted,
+  `409 certificate_pending` instead, field `tls_issuer`; its message says whether the
+  certificate is not enabled, still being issued or failed, and that nothing was saved. The
+  connection view's `external.platform_certificate` (`{enabled, status, reason}`, same values
+  as `db_certificate` below, without `error`) lets the client show that before saving. Once accepted,
   the connection URL gets the platform certificate's client parameters instead of the
   self-signed ones: PostgreSQL `sslmode=verify-full` with no `sslrootcert` (the platform
   certificate is publicly trusted), MySQL `?tls=true`, Redis `rediss://`. `tls_hosts` is the
@@ -2003,11 +2006,14 @@ slug, created_at}], truncated?}`, sorted by name — so the admin UI can build `
 above as a checklist instead of a free-text org id field. It is not paginated: past 500
 organizations it truncates and adds `truncated: true` rather than growing unbounded.
 
-`PUT /platform/https/db-certificate` `{enabled}` → `{enabled, status}` turns the automatic
-`*.db.<base domain>` wildcard certificate on or off — the certificate database external
-access's `tls_issuer: "platform"` depends on (see "Database connection and external access"
-above). `status` is derived, never stored: `"off"` while disabled, `"issued"` once the
-certificate exists, otherwise `"pending"` or `"failed"` from the matching request's state.
+`PUT /platform/https/db-certificate` `{enabled}` → `{enabled, status, reason?, error?}` turns
+the automatic `*.db.<base domain>` wildcard certificate on or off — the certificate database
+external access's `tls_issuer: "platform"` depends on (see "Database connection and external
+access" above). `status` is derived, never stored: `"issued"` while a valid certificate exists
+(disabling stops nothing already issued), `"pending"` or `"failed"` from the matching request's
+state, otherwise `"off"`. `reason` is a fixed code: `not_enabled`, `no_default_provider`
+(enabled, but nothing can issue it), `no_base_domain`, `issuing` or `failed`; `error` is the
+request's last error (platform admins only).
 Audited `platform.db_certificate.set`.
 
 `GET /platform/https/records` is the platform-admin-only unified certificate inventory. It

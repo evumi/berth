@@ -20,6 +20,7 @@ import { Switch, Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { cn } from '@/lib/utils'
 import { isClusteredDatabase } from '@/lib/database-cluster'
+import { platformCertGate } from '@/lib/platform-cert'
 
 export const Route = createFileRoute('/o/$org/services/$service/connection')({
   component: ConnectionTab,
@@ -479,6 +480,7 @@ function ExternalCard({
 }) {
   const t = useT()
   const me = useMe()
+  const qc = useQueryClient()
   const ext = conn.external
   const [enabled, setEnabled] = React.useState(ext.enabled)
   const lang = useLang()
@@ -519,7 +521,11 @@ function ExternalCard({
       : undefined
   const cidrs = rows.map((r) => r.trim()).filter(Boolean)
   const rowErrs = rows.map((_, i) => rowError(t, rows, i) ?? (serverErr?.field === `allow_cidrs[${cidrs.indexOf(rows[i]!.trim())}]` && rows[i]!.trim() ? serverErr.message : undefined))
-  const invalid = !!portErr || rowErrs.some(Boolean)
+  // The server refuses the platform issuer until its certificate is issued; say why before
+  // anything is submitted rather than after a refused save.
+  const certGate = platformCertGate(ext.platform_certificate, !!me.platform_admin)
+  const platformBlocked = ext.tls && tlsIssuer === 'platform' && certGate.blocked
+  const invalid = !!portErr || rowErrs.some(Boolean) || platformBlocked
 
   // Access, port and TLS issuer changes recreate the container; allowlist-only edits apply live.
   const issuerChanged = tlsIssuer !== (ext.tls_issuer ?? 'self_signed')
@@ -543,7 +549,9 @@ function ExternalCard({
         return
       }
       if (e instanceof ApiError && (e.field === 'tls_issuer' || e.code === 'certificate_pending')) {
-        setIssuerErr({ code: e.code, message: e.code === 'certificate_pending' ? t.dbConn.certificatePending : e.message })
+        setIssuerErr({ code: e.code, message: `${e.code === 'certificate_pending' ? t.dbConn.certificatePending : e.message}. ${t.dbConn.platformCertNotSaved}` })
+        // The refusal means the certificate state changed since the page loaded: show the current one.
+        void qc.invalidateQueries({ queryKey: qk.connection(org, serviceId, conn.environment_id) })
         return
       }
       toastError(t, e)
@@ -720,6 +728,25 @@ function ExternalCard({
                     ]}
                   />
                   <p className="font-desc text-xs text-description">{tlsIssuer === 'platform' ? t.dbConn.tlsIssuerPlatformHint : t.dbConn.tlsIssuerHint}</p>
+                  {platformBlocked && certGate.message && (
+                    <div data-testid="db-external-platform-blocked" data-status={ext.platform_certificate?.status ?? 'off'}>
+                      <Callout
+                        tone={certGate.tone}
+                        action={
+                          certGate.action === 'settings' && (
+                            <Button size="sm" variant="secondary" asChild>
+                              <Link to="/o/$org/settings/platform" params={{ org }} search={{ section: 'providers' }}>
+                                {t.dbConn.platformCertSettings}
+                              </Link>
+                            </Button>
+                          )
+                        }
+                      >
+                        {t.dbConn.platformCert[certGate.message]}
+                        {certGate.action === 'contact' && <span className="mt-1 block text-sm text-description">{t.dbConn.platformCertContact}</span>}
+                      </Callout>
+                    </div>
+                  )}
                   {issuerErr && <Callout tone="danger">{issuerErr.message}</Callout>}
                 </div>
                 {ext.tls_expires_at && <p className="font-desc text-sm text-subtitle">{t.dbConn.tlsExpires(fmtDateTime(lang, ext.tls_expires_at))}</p>}

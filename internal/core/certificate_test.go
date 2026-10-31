@@ -54,3 +54,17 @@ func TestStorageEndpointUsesPlatformCertificateScope(t *testing.T) {
 		t.Fatalf("generated hostname escaped platform scope: %+v", got)
 	}
 }
+
+// The platform's database certificate covers <org>-<label>.db.<base>; even for a host it
+// covers, it is never selected as a routing certificate.
+func TestSelectCertificateSkipsPurposeCertificates(t *testing.T) {
+	now := time.Now()
+	db := Certificate{ID: "crtproj_db", Domains: []string{"*.db.example.com"}, CertPEM: []byte("x"), NotAfter: now.Add(time.Hour), Purpose: "db-external"}
+	if c := SelectCertificate([]Certificate{db}, "", "", "acme-redis.db.example.com", now); c != nil {
+		t.Fatalf("selected %s", c.ID)
+	}
+	db.Purpose = ""
+	if c := SelectCertificate([]Certificate{db}, "", "", "acme-redis.db.example.com", now); c == nil {
+		t.Fatal("fixture: routing certificate not selected")
+	}
+}

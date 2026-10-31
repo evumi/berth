@@ -12,6 +12,8 @@ export function isActive(state: UpgradeState | undefined): boolean {
 }
 
 export const FAST_POLL = 2_000
+/** While a node is behind the panel: the panel rolls agents as they reconnect after its restart. */
+export const NODE_POLL = 10_000
 export const SLOW_POLL = 5 * 60_000
 
 /**
@@ -23,6 +25,7 @@ export function pollInterval(data: UpdateStatus | undefined, failing: boolean): 
   if (!data) return SLOW_POLL
   if (isActive(data.upgrade.state)) return FAST_POLL
   if (failing && restartPending(data)) return FAST_POLL
+  if (!failing && (data.nodes ?? []).some((n) => n.update === 'updating' || n.update === 'pending' || n.update === 'offline')) return NODE_POLL
   return SLOW_POLL
 }
 

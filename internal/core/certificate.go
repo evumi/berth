@@ -44,7 +44,8 @@ func SelectCertificate(cs []Certificate, org, project, host string, now time.Tim
 	score := -1
 	for i := range cs {
 		c := &cs[i]
-		if len(c.CertPEM) == 0 || !c.NotAfter.After(now) {
+		// A purpose-specific certificate (the *.db.<base> one) never serves HTTP routes.
+		if len(c.CertPEM) == 0 || !c.NotAfter.After(now) || c.Purpose != "" {
 			continue
 		}
 		if c.ProjectID != "" {

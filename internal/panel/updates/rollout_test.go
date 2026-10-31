@@ -193,3 +193,89 @@ func TestRolloutSendsVerifiedDownload(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// After a panel upgrade the agent reconnects on its own backoff, well after the new panel is
+// healthy. The rollout must wait for it (the field bug: one try 20 s after start found nothing
+// and the single node stayed behind), and try a failing node once, not in a loop.
+func TestCatchUpAgentsWaitsForLateReconnect(t *testing.T) {
+	defer func(d time.Duration) { agentSweep = d }(agentSweep)
+	agentSweep = 10 * time.Millisecond
+	ctx := context.Background()
+	f := newMgr(t, "v0.0.2", node("ctl", true, "v0.0.1"), node("bad", false, "v0.0.1"))
+	writeAgentBins(t, filepath.Join(f.data, "agent-binaries"))
+	f.nodes.connected["ctl"] = false // the panel restarted; the agent is not back yet
+	f.m.OnHello(node("bad", false, "v0.0.1"), &agentpb.Hello{Version: "v0.0.1", SelfUpdate: true, Arch: "amd64"})
+	f.nodes.onUpdate = func(id string, _ *agentpb.UpdateAgent) *agentpb.CommandResult {
+		if id == "bad" {
+			return &agentpb.CommandResult{Error: "download: 404 Not Found"}
+		}
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		f.m.catchUpAgents(ctx, time.Now().Add(10*time.Second))
+		close(done)
+	}()
+	waitState(t, f.m, StepFailed)
+	time.Sleep(50 * time.Millisecond)
+	f.nodes.mu.Lock()
+	f.nodes.connected["ctl"] = true
+	f.nodes.mu.Unlock()
+	f.m.OnHello(node("ctl", true, "v0.0.1"), &agentpb.Hello{Version: "v0.0.1", SelfUpdate: true, Arch: "amd64"})
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("catch-up never finished")
+	}
+	if u := waitState(t, f.m, StepDone, StepFailed); u.State != StepDone {
+		t.Fatalf("%+v", u)
+	}
+	f.nodes.mu.Lock()
+	defer f.nodes.mu.Unlock()
+	if f.nodes.nodes["ctl"].Version != "v0.0.2" {
+		t.Fatalf("the late agent was not updated: %+v (order %v)", f.nodes.nodes["ctl"], f.nodes.order)
+	}
+	if got := strings.Join(f.nodes.order, ","); got != "bad,ctl" {
+		t.Fatalf("UpdateAgent order = %s; a failed node is tried once", got)
+	}
+}
+
+// Clicking a node that the running rollout is already restarting (offline for the moment, or
+// queued) is not an error: the page may show it as pending until the next poll.
+func TestStartAgentsAgainWhileRolling(t *testing.T) {
+	ctx := context.Background()
+	f := rolloutFixture(t, node("ctl", true, "v0.0.1"))
+	sent := make(chan struct{})
+	f.nodes.onUpdate = func(id string, _ *agentpb.UpdateAgent) *agentpb.CommandResult {
+		f.nodes.mu.Lock()
+		f.nodes.connected[id] = false // restarting
+		f.nodes.mu.Unlock()
+		close(sent)
+		return nil
+	}
+	if err := f.m.StartAgents(ctx, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	<-sent
+	for _, ids := range [][]string{{"ctl"}, nil} {
+		if err := f.m.StartAgents(ctx, ids, "usr_admin"); err != nil {
+			t.Fatalf("StartAgents(%v) during the rollout: %v", ids, err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	f.nodes.mu.Lock()
+	f.nodes.connected["ctl"] = true
+	f.nodes.mu.Unlock()
+	if u := waitState(t, f.m, StepDone, StepFailed); u.State != StepDone || u.Agents.Total != 1 {
+		t.Fatalf("%+v", u)
+	}
+	// Done: the node is current, asking again is a no-op.
+	if err := f.m.StartAgents(ctx, []string{"ctl"}, "usr_admin"); err != nil {
+		t.Fatal(err)
+	}
+	f.nodes.mu.Lock()
+	defer f.nodes.mu.Unlock()
+	if len(f.nodes.order) != 1 {
+		t.Fatalf("UpdateAgent sent %d times", len(f.nodes.order))
+	}
+}

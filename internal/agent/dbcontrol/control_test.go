@@ -130,6 +130,20 @@ func TestRedisProxyConfigReadsVersionLine(t *testing.T) {
 	}
 }
 
+func TestPgBouncerProxyConfigReadsVersionLine(t *testing.T) {
+	p, err := plan(&agentpb.DatabaseControl{Kind: "postgres", Op: "proxy_config"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 1 || strings.Join(p.steps[0].argv, " ") != "sed -n 1p "+pgbouncerConfigFile || len(p.steps[0].env) != 0 {
+		t.Fatalf("steps %+v", p.steps)
+	}
+	r, err := p.parse([]byte("# berth-postgres-proxy 1\n"))
+	if err != nil || r.GetPosition() != "# berth-postgres-proxy 1" {
+		t.Fatalf("parse %+v %v", r, err)
+	}
+}
+
 func TestPostgresFenceClosesClientPaths(t *testing.T) {
 	p, err := planPostgres(&agentpb.DatabaseControl{Op: "fence"}, env)
 	if err != nil {

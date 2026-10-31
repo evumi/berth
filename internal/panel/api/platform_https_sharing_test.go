@@ -116,8 +116,26 @@ func TestDBCertificateSwitch(t *testing.T) {
 	// PUT's own response is the bare {enabled, status} object, not the GET view's nested one.
 	var dc dbCertFields
 	w.owner.must(200, "PUT", "/platform/https/db-certificate", map[string]bool{"enabled": true}, &dc)
-	if !dc.Enabled || dc.Status != "pending" {
-		t.Fatalf("enabled but unissued: %+v", dc)
+	// Enabled without a default DNS provider nothing can ever issue it: say so instead of pending.
+	if !dc.Enabled || dc.Status != "off" || dc.Reason != "no_default_provider" {
+		t.Fatalf("enabled without provider: %+v", dc)
+	}
+	ctx := context.Background()
+	cfg, err := h.db.System().PlatformHTTPS(ctx)
+	must(t, err)
+	cfg.DefaultProviderID = "dns_default"
+	must(t, h.db.System().PutPlatformHTTPS(ctx, cfg))
+	w.owner.must(200, "GET", "/platform/https", nil, &v)
+	if !v.DBCertificate.Enabled || v.DBCertificate.Status != "pending" || v.DBCertificate.Reason != "issuing" {
+		t.Fatalf("enabled but unissued: %+v", v.DBCertificate)
+	}
+	cfg, err = h.db.System().PlatformHTTPS(ctx)
+	must(t, err)
+	cfg.Requests = append(cfg.Requests, store.CertificateRequest{ID: "crtproj_db", ProviderID: "dns_default", Name: "*.db.db.test", Status: "failed", Error: "DNS-01 issuance failed."})
+	must(t, h.db.System().PutPlatformHTTPS(ctx, cfg))
+	w.owner.must(200, "GET", "/platform/https", nil, &v)
+	if v.DBCertificate.Status != "failed" || v.DBCertificate.Error == "" {
+		t.Fatalf("failed request not reflected: %+v", v.DBCertificate)
 	}
 	if fake.dbCertSet == nil || !*fake.dbCertSet {
 		t.Fatal("SetDBCertificate not called with true")
@@ -129,12 +147,15 @@ func TestDBCertificateSwitch(t *testing.T) {
 		t.Fatalf("issued certificate not reflected: %+v", v.DBCertificate)
 	}
 
+	// Disabling never removes the request or the certificate, which stays usable; the status
+	// must not claim otherwise.
+	dc = dbCertFields{}
 	w.owner.must(200, "PUT", "/platform/https/db-certificate", map[string]bool{"enabled": false}, &dc)
-	if dc.Enabled || dc.Status != "off" {
+	if dc.Enabled || dc.Status != "issued" {
 		t.Fatalf("disabled state: %+v", dc)
 	}
 
-	entries, err := h.db.Org(w.orgA).AuditLog(context.Background(), 50, store.AuditCursor{})
+	entries, err := h.db.Org(w.orgA).AuditLog(ctx, 50, store.AuditCursor{})
 	must(t, err)
 	seen := 0
 	for _, e := range entries {
@@ -150,6 +171,8 @@ func TestDBCertificateSwitch(t *testing.T) {
 type dbCertFields struct {
 	Enabled bool   `json:"enabled"`
 	Status  string `json:"status"`
+	Reason  string `json:"reason"`
+	Error   string `json:"error"`
 }
 type httpsView2 struct {
 	DBCertificate dbCertFields `json:"db_certificate"`

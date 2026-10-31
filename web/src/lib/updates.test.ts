@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { FAST_POLL, SLOW_POLL, fmtVersion, isActive, parseNotes, pollInterval, restartPending, updateCheckState, updateErrorKey, validWindowTime } from './updates'
+import { FAST_POLL, NODE_POLL, SLOW_POLL, fmtVersion, isActive, parseNotes, pollInterval, restartPending, updateCheckState, updateErrorKey, validWindowTime } from './updates'
 import type { UpdateStatus } from './types'
 
 const base = (over: Partial<UpdateStatus> = {}): UpdateStatus => ({
@@ -32,6 +32,13 @@ describe('upgrade state', () => {
     expect(pollInterval(base({ upgrade: { state: 'restarting', target: 'v0.0.2' } }), true)).toBe(FAST_POLL)
     // A failed check on an idle panel does not hammer it.
     expect(pollInterval(base(), true)).toBe(SLOW_POLL)
+  })
+  it('follows nodes behind the panel, which roll as their agents reconnect after the restart', () => {
+    const n = (update: UpdateStatus['nodes'][number]['update']): UpdateStatus['nodes'][number] => ({ id: 'n1', name: 'n1', ingress: true, status: 'online', version: 'v0.0.1', update })
+    expect(pollInterval(base({ current: 'v0.0.2', nodes: [n('offline')] }), false)).toBe(NODE_POLL)
+    expect(pollInterval(base({ current: 'v0.0.2', nodes: [n('pending')] }), false)).toBe(NODE_POLL)
+    expect(pollInterval(base({ current: 'v0.0.2', nodes: [n('updating')] }), false)).toBe(NODE_POLL)
+    expect(pollInterval(base({ current: 'v0.0.2', nodes: [n('current'), n('manual')] }), false)).toBe(SLOW_POLL)
   })
   it('restart pending until the panel runs the target', () => {
     expect(restartPending(base({ upgrade: { state: 'restarting', target: 'v0.0.2' } }))).toBe(true)

@@ -296,17 +296,20 @@ const PgBouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 // statements are tracked (max_prepared_statements). PgBouncer computes the SCRAM exchange from
 // the userlist entry; the password is in no config the database user can read. A replaced
 // member keeps its alias but not its address, so DNS answers are cached for a second only.
+// Roles other than the admin (a template's isolated t_* role) are looked up through
+// auth_user's default auth_query, so they log in through the proxy too.
 //
 // With external TLS files present (the proxy that publishes the external port), a second
 // PgBouncer listens on 6432 and requires TLS, in session pooling in front of the first one:
 // internal clients keep the plaintext listener, the published port accepts only TLS, and
 // switchovers (PAUSE, primary rewrite) stay on the first one.
-const pgbouncerScript = `set -eu
+const pgbouncerTemplate = `set -eu
 esc() { printf '%s' "$1" | sed 's/"/""/g'; }
 umask 077
 printf '"%s" "%s"\n' "$(esc "$POSTGRES_USER")" "$(esc "$POSTGRES_PASSWORD")" > /etc/pgbouncer/userlist.txt
 [ -f ` + PgBouncerPrimaryFile + ` ] || printf '* = host=%s port=5432\n' "$BERTH_PRIMARY_HOST" > ` + PgBouncerPrimaryFile + `
 cat > /etc/pgbouncer/pgbouncer.ini <<EOF
+# @CONFIG@
 [databases]
 %include ` + PgBouncerPrimaryFile + `
 [pgbouncer]
@@ -314,6 +317,8 @@ listen_addr = 0.0.0.0
 listen_port = 5432
 auth_type = scram-sha-256
 auth_file = /etc/pgbouncer/userlist.txt
+auth_user = $POSTGRES_USER
+auth_dbname = postgres
 admin_users = $POSTGRES_USER
 pool_mode = transaction
 max_client_conn = 4000
@@ -336,6 +341,8 @@ listen_addr = 0.0.0.0
 listen_port = 6432
 auth_type = scram-sha-256
 auth_file = /etc/pgbouncer/userlist.txt
+auth_user = $POSTGRES_USER
+auth_dbname = postgres
 pool_mode = session
 max_client_conn = 1000
 default_pool_size = 1000
@@ -481,6 +488,8 @@ exec haproxy -W -db -f $cfg`
 var (
 	redisProxyConfig   = proxyConfigLine("redis", haproxyRedisTemplate)
 	haproxyRedisScript = strings.Replace(haproxyRedisTemplate, "# @CONFIG@", redisProxyConfig, 1)
+	pgbouncerConfig    = proxyConfigLine("postgres", pgbouncerTemplate)
+	pgbouncerScript    = strings.Replace(pgbouncerTemplate, "# @CONFIG@", pgbouncerConfig, 1)
 )
 
 func proxyConfigLine(kind, template string) string {
@@ -489,10 +498,13 @@ func proxyConfigLine(kind, template string) string {
 }
 
 // ProxyConfigVersion is what a current proxy of kind reports to proxy_config, or "" when kind's
-// proxies cannot report one (PgBouncer and ProxySQL: their scripts carry no version line yet).
+// proxies cannot report one (ProxySQL: its script carries no version line yet).
 func ProxyConfigVersion(kind string) string {
-	if kind == "redis" {
+	switch kind {
+	case "redis":
 		return redisProxyConfig
+	case "postgres":
+		return pgbouncerConfig
 	}
 	return ""
 }

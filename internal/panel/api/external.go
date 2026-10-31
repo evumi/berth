@@ -102,6 +102,10 @@ type externalConn struct {
 	// TLSIssuer is "self_signed" (default) or "platform" (docs §4.1); always set, even while
 	// external access is disabled, so the client can show the chosen certificate source.
 	TLSIssuer string `json:"tls_issuer"`
+	// PlatformCertificate is the shared *.db.<base domain> certificate's state (status and a
+	// fixed reason code only; the request's raw error is for platform admins), so the client
+	// can say why the platform issuer cannot be chosen before anything is saved.
+	PlatformCertificate dbCertState `json:"platform_certificate"`
 }
 
 // allowlistReason maps an agent's raw allowlist error to a fixed code and message for tenants.
@@ -362,6 +366,10 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 		State: extStateDisabled, ClosingPorts: []int{}, LegacyPlaintextPorts: []int{}, TLSHosts: []string{}, TLSIssuer: issuer}
 	// External access is TLS-only: a kind without a TLS listener cannot be published at all.
 	ext.TLSSupported = dbexternal.TLSSupported(svc) && ext.Available
+	if ext.TLSSupported {
+		ext.PlatformCertificate = s.platformDBCertState(ctx)
+		ext.PlatformCertificate.Error = ""
+	}
 	ext.TLS, ext.TLSRequired = ext.TLSSupported, ext.TLSSupported
 	if ext.TLS {
 		// The platform issuer records TLSHosts without a per-service TLSCertPEM (the
@@ -626,15 +634,9 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, invalid("tls_issuer", "a platform default DNS provider must be configured before using the platform certificate"))
 			return
 		}
-		issued := false
-		if m, ok := s.d.Certs.(dbCertificateManager); ok {
-			if c, _, derr := m.DBCertificate(ctx); derr == nil && c != nil {
-				issued = true
-			}
-		}
-		if !issued {
-			s.writeError(w, r, &Error{Status: http.StatusConflict, Code: codeCertificatePending,
-				Message: "the platform wildcard certificate for *.db." + s.d.BaseDomain + " has not been issued yet"})
+		if st := s.platformDBCertState(ctx); st.Status != "issued" {
+			s.writeError(w, r, &Error{Status: http.StatusConflict, Code: codeCertificatePending, Field: "tls_issuer",
+				Message: dbCertBlockedMessage(st, s.d.BaseDomain)})
 			return
 		}
 	}
@@ -982,4 +984,16 @@ func (s *server) externalRoutes(r chi.Router) {
 	r.With(s.mw.RequireRole(core.RoleMember)).Put("/services/{service}/external-access", s.putExternalAccess)
 	r.With(s.mw.RequireRole(core.RoleMember)).Get("/services/{service}/external-access/ca.pem", s.getExternalCA)
 	r.With(s.mw.RequireRole(core.RoleMember)).Post("/services/{service}/external-access/dns-check", s.checkExternalAccessDNS)
+}
+
+// dbCertBlockedMessage says why the platform certificate cannot be used yet; nothing is saved.
+func dbCertBlockedMessage(st dbCertState, base string) string {
+	name := "*.db." + base
+	switch st.Reason {
+	case dbCertReasonNotEnabled:
+		return "the platform database certificate " + name + " is not enabled; a platform admin must enable it under Settings > Platform > DNS Provider. Nothing was saved"
+	case dbCertReasonFailed:
+		return "issuing the platform database certificate " + name + " failed; a platform admin can see the error under Settings > Platform > DNS Provider. Nothing was saved"
+	}
+	return "the platform database certificate " + name + " is still being issued; save again once it is issued. Nothing was saved"
 }

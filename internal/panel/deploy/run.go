@@ -1182,6 +1182,8 @@ type instanceSpec struct {
 	resources core.Resources
 	external  bool // publishes the database's external ports
 	pin       bool // records the node as the holder of the service's volumes
+	// execCommand skips the image entrypoint (platform proxies: command is the whole startup).
+	execCommand bool
 }
 
 func (r *run) appSpec() instanceSpec {
@@ -1264,7 +1266,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		ContainerPort: int32(r.svc.Port), CpuMilli: int32(spec.resources.CPUMilli), MemoryMb: int32(spec.resources.MemoryMB),
 		CpuRequestMilli: int32(spec.resources.CPURequest()),
 		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
-		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, LogMaxBytes: r.o.logMaxBytes(cctx),
+		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, ExecCommand: spec.execCommand, LogMaxBytes: r.o.logMaxBytes(cctx),
 	}}})
 	if err != nil {
 		// The agent may still be creating the container (the panel stopped waiting: a cancel,

@@ -101,7 +101,14 @@ func TestClusterBootstrap(t *testing.T) {
 			if !slices.Equal(r.GetNetworkAliases(), []string{"pg", core.ServiceHostname("svc_pg", e.env)}) || env["BERTH_PRIMARY_HOST"] != "pg--m0" || len(r.GetVolumes()) != 0 {
 				t.Errorf("proxy run %v %v", r.GetNetworkAliases(), r.GetVolumes())
 			}
+			// The pinned image's entrypoint exits without DB_HOST before Berth's script runs.
+			if !r.GetExecCommand() {
+				t.Error("the proxy must run its own command, not the image entrypoint")
+			}
 			continue
+		}
+		if r.GetExecCommand() {
+			t.Error("a member needs its image entrypoint (initdb)")
 		}
 		m := env[databases.EnvMember]
 		want := "pg--m" + m
@@ -307,5 +314,49 @@ func TestClusterSwitchoverAbortsWithoutCatchUp(t *testing.T) {
 	}
 	if live := e.live("svc_pg"); len(live[0]) != 1 || len(live[1]) != 1 || len(live[databases.ProxyMember]) != 2 {
 		t.Fatalf("live %+v", live)
+	}
+}
+
+// A PgBouncer started by an older script (no version line: it predates isolated-role auth)
+// is replaced on the next deployment; a current one is kept.
+func TestClusterReplacesOutdatedPgBouncer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		answer   string
+		replaced bool
+	}{
+		{"older configuration", "[databases]", true},
+		{"current configuration", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, 2)
+			pgCluster(e, "svc_pg", 2)
+			d1 := e.queue("svc_pg", nil)
+			e.wait(d1.ID, core.DeployLive)
+			e.agents.reset()
+			if tc.answer != "" {
+				e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+					if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_config" {
+						return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: &agentpb.DatabaseControlResult{Position: tc.answer}}}, nil, true
+					}
+					return nil, nil, false
+				})
+			}
+			d2 := e.queue("svc_pg", nil)
+			e.wait(d2.ID, core.DeployLive)
+			want := d1.ID
+			if tc.replaced {
+				want = d2.ID
+			}
+			proxies := e.live("svc_pg")[databases.ProxyMember]
+			if len(proxies) != 2 {
+				t.Fatalf("proxies %+v", proxies)
+			}
+			for _, p := range proxies {
+				if p.DeploymentID != want {
+					t.Fatalf("proxy %+v, want deployment %s", p, want)
+				}
+			}
+		})
 	}
 }

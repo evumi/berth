@@ -236,6 +236,7 @@ type Manager struct {
 	busy            bool
 	caps            map[string]nodeCap
 	nodeState       map[string]string // per-node rollout state (updating, failed)
+	rolling         map[string]bool   // nodes in the running agent rollout
 	nodeErr         map[string]string
 	started         time.Time
 	checking        chan struct{} // closed when the running check ends; nil when none runs
@@ -300,6 +301,7 @@ func New(cfg Config, d Deps) *Manager {
 		caps:      map[string]nodeCap{},
 		nodeState: map[string]string{},
 		nodeErr:   map[string]string{},
+		rolling:   map[string]bool{},
 		kick:      make(chan struct{}, 1),
 		started:   cfg.Now(),
 		ctx:       context.Background(),
@@ -318,17 +320,8 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.mu.Unlock()
 	if m.d.Guard != nil {
 		go func() {
-			if !m.d.Guard.WaitHealthy(ctx) {
-				return
-			}
-			// Agents reconnect within seconds of the panel restart; give them a moment.
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(20 * time.Second):
-			}
-			if err := m.StartAgents(ctx, nil, ""); err != nil {
-				m.cfg.Log.Warn("update: agent rollout after the panel upgrade", "err", err)
+			if m.d.Guard.WaitHealthy(ctx) {
+				m.catchUpAgents(ctx, time.Now().Add(postUpgradeAgentWindow))
 			}
 		}()
 	}
