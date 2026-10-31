@@ -4,55 +4,324 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"syscall"
+	"time"
 
 	"github.com/coder/websocket"
 	"golang.org/x/term"
 )
 
-// ExitError carries a remote process's exit status to the CLI's own.
-type ExitError struct{ Code int }
+// Terminal limits mirror the panel's (docs/API.md "Terminal").
+const (
+	termMaxInput = 64 << 10
+	termMaxCols  = 500
+	termMaxRows  = 200
+)
 
-func (e *ExitError) Error() string {
-	return fmt.Sprintf("remote process exited with status %d", e.Code)
+// ErrTerminalExit carries the shell's exit code so main can exit with it.
+type ErrTerminalExit struct{ Code int }
+
+func (e *ErrTerminalExit) Error() string { return "shell exited with status " + strconv.Itoa(e.Code) }
+
+// termIO is the local side of a terminal: a raw-mode stdin/stdout pair, its size, and a
+// channel that fires when the window is resized. Tests supply a non-TTY pair.
+type termIO struct {
+	in     io.Reader
+	out    io.Writer
+	mu     sync.Mutex // guards cols and rows: the SIGWINCH watcher writes, the resize sender reads
+	cols   int
+	rows   int
+	resize <-chan struct{}
+	// raw puts the local terminal into raw mode and returns how to restore it.
+	raw func() (func(), error)
 }
 
-func terminalFlags(fs *flag.FlagSet, o *opts) {
-	withServiceEnv(fs, o)
-	fs.StringVar(&o.instance, "instance", "", "Instance ID (default: the newest healthy instance of --service)")
-	fs.StringVar(&o.shell, "shell", "", "sh, bash or ash (default: the first one the image has)")
+func (t *termIO) size() (cols, rows int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return clamp(t.cols, 1, termMaxCols), clamp(t.rows, 1, termMaxRows)
 }
 
-type instanceInfo struct {
-	ID         string `json:"id"`
-	State      string `json:"state"`
-	NodeOnline bool   `json:"node_online"`
+func (t *termIO) setSize(cols, rows int) {
+	t.mu.Lock()
+	t.cols, t.rows = cols, rows
+	t.mu.Unlock()
 }
 
-// pickInstance chooses the instance a terminal opens in when only a service is named.
-func (c *client) pickInstance(ctx context.Context, o *opts) (string, error) {
-	if err := ids("service", o.service); err != nil {
-		return "", errors.New("--instance or --service is required")
+// stdioTerminal describes the process's own terminal. Without a TTY the session runs cooked:
+// input is forwarded line by line and the size falls back to 80x24.
+func stdioTerminal() *termIO {
+	t := &termIO{in: os.Stdin, out: os.Stdout, cols: 80, rows: 24, raw: func() (func(), error) { return func() {}, nil }}
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return t
 	}
-	if err := optionalID("env", o.env); err != nil {
+	if c, r, err := term.GetSize(fd); err == nil && c > 0 && r > 0 {
+		t.cols, t.rows = c, r
+	}
+	t.raw = func() (func(), error) {
+		state, err := term.MakeRaw(fd)
+		if err != nil {
+			return nil, err
+		}
+		return func() { _ = term.Restore(fd, state) }, nil
+	}
+	ch := make(chan struct{}, 1)
+	t.resize = ch
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGWINCH)
+		defer signal.Stop(sig)
+		for range sig {
+			if c, r, err := term.GetSize(fd); err == nil {
+				t.setSize(c, r)
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+	return t
+}
+
+// terminal opens an interactive shell in an instance over the panel's WebSocket. The panel
+// checks the Origin header on the handshake, so the CLI sends the panel origin; the double
+// submit csrf token is a browser defence and a bearer request carries none.
+func terminal(ctx context.Context, s store, panel string, h *http.Client, path, shell string, t *termIO, errOut io.Writer) error {
+	if err := checkPath(path); err != nil {
+		return err
+	}
+	switch shell {
+	case "", "sh", "bash", "ash":
+	default:
+		return errors.New("--shell must be sh, bash or ash")
+	}
+	token, err := accessToken(ctx, s, panel, h)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	cols, rows := t.size()
+	q.Set("cols", strconv.Itoa(cols))
+	q.Set("rows", strconv.Itoa(rows))
+	if shell != "" {
+		q.Set("shell", shell)
+	}
+	target := strings.Replace(panel, "http", "ws", 1) + "/api/v1" + path + "?" + q.Encode()
+	// The dial has a bound; the session itself runs until the shell exits or ctx ends.
+	dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	hc := *h
+	hc.Timeout = 0
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+token)
+	headers.Set("Origin", panel)
+	headers.Set("User-Agent", "berth-cli")
+	c, res, err := websocket.Dial(dctx, target, &websocket.DialOptions{HTTPClient: &hc, HTTPHeader: headers})
+	if err != nil {
+		if res != nil {
+			defer res.Body.Close()
+			b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			return terminalHandshakeError(res, b, token)
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return errors.New("could not open the terminal; check the panel connection")
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(1 << 20)
+
+	// Raw mode only once the socket is up, so a handshake error is printed on a sane terminal.
+	restore, err := t.raw()
+	if err != nil {
+		return fmt.Errorf("could not switch the terminal to raw mode: %w", err)
+	}
+	defer restore()
+
+	sctx, stop := context.WithCancel(ctx)
+	defer stop()
+	// stdin → socket. The reader goroutine outlives a finished session until the next read
+	// returns, which is fine: a stopped stdin read just ends with the process.
+	go func() {
+		buf := make([]byte, 16<<10)
+		for {
+			n, err := t.in.Read(buf)
+			if n > 0 {
+				wctx, cancel := context.WithTimeout(sctx, 10*time.Second)
+				werr := c.Write(wctx, websocket.MessageBinary, buf[:n])
+				cancel()
+				if werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				if sctx.Err() == nil {
+					// Local stdin closed (a pipe ended): the shell gets EOF through a close.
+					_ = c.Close(websocket.StatusNormalClosure, "stdin closed")
+				}
+				return
+			}
+		}
+	}()
+	if t.resize != nil {
+		go func() {
+			for {
+				select {
+				case <-sctx.Done():
+					return
+				case <-t.resize:
+					cols, rows := t.size()
+					msg, _ := json.Marshal(map[string]any{"type": "resize", "cols": cols, "rows": rows})
+					wctx, cancel := context.WithTimeout(sctx, 10*time.Second)
+					_ = c.Write(wctx, websocket.MessageText, msg)
+					cancel()
+				}
+			}
+		}()
+	}
+
+	// socket → stdout, and the control frames.
+	exit := -1
+	for {
+		typ, b, err := c.Read(sctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			switch websocket.CloseStatus(err) {
+			case websocket.StatusNormalClosure:
+				if exit == 0 {
+					return nil
+				}
+				return &ErrTerminalExit{Code: exit}
+			case websocket.StatusMessageTooBig:
+				return errors.New("terminal input is limited to 64 KiB per message; paste in smaller pieces")
+			case -1:
+				return errors.New("terminal connection lost")
+			}
+			return &ErrTerminalExit{Code: exit}
+		}
+		switch typ {
+		case websocket.MessageBinary:
+			if _, err := t.out.Write(b); err != nil {
+				return err
+			}
+		case websocket.MessageText:
+			// "code" is an int on exit and a string on error, so the frame is read field by field.
+			var raw map[string]json.RawMessage
+			if json.Unmarshal(b, &raw) != nil {
+				continue
+			}
+			var typ string
+			_ = json.Unmarshal(raw["type"], &typ)
+			switch typ {
+			case "ready":
+				var shell string
+				_ = json.Unmarshal(raw["shell"], &shell)
+				fmt.Fprintf(errOut, "Connected, running %s. Exit the shell to leave.\r\n", sanitize(shell))
+			case "exit":
+				var code int
+				if json.Unmarshal(raw["code"], &code) == nil {
+					exit = code
+				}
+			case "error":
+				var code, message string
+				_ = json.Unmarshal(raw["code"], &code)
+				_ = json.Unmarshal(raw["message"], &message)
+				restore()
+				return terminalSessionError(code, message)
+			}
+		}
+	}
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
+
+func clamp(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// terminalHandshakeError turns the plain HTTP refusal of the upgrade into a hint.
+func terminalHandshakeError(res *http.Response, body []byte, token string) error {
+	if detail := panelError(res.Header.Get("Content-Type"), body); detail != "" {
+		detail = strings.ReplaceAll(detail, token, "[redacted]")
+		if res.StatusCode == 403 && strings.Contains(detail, "scope") {
+			return fmt.Errorf("API returned HTTP 403: %s (terminal is a step-up scope: berth logout, then berth login --scopes terminal and confirm your password)", detail)
+		}
+		return fmt.Errorf("API returned HTTP %d: %s", res.StatusCode, detail)
+	}
+	switch res.StatusCode {
+	case 401:
+		return errors.New("API returned 401; run berth logout then berth login --scopes terminal")
+	case 403:
+		return errors.New("API returned 403; the terminal needs the terminal scope (berth login --scopes terminal, a step-up scope) and an owner role or terminal_for_members")
+	case 404:
+		return errors.New("instance not found; list running instances with berth service instances")
+	}
+	return fmt.Errorf("API returned HTTP %d", res.StatusCode)
+}
+
+// terminalSessionError is a failure the panel reported inside the socket.
+func terminalSessionError(code, message string) error {
+	message = sanitize(message)
+	switch code {
+	case "forbidden", "not_found", "invalid", "node_offline", "session_limit", "node_session_limit", "node_share_limit",
+		"unavailable", "no_shell", "idle_timeout", "max_duration", "output_overflow", "input_overflow", "node_busy", "revoked", "internal", "too_large":
+		return fmt.Errorf("terminal %s: %s", code, message)
+	}
+	return errors.New("terminal ended with an error")
+}
+
+// pickInstance chooses the instance a terminal opens in when only a service is named: the
+// newest healthy instance on an online node, else the newest on an online node. The panel
+// lists instances newest first.
+func pickInstance(ctx context.Context, s store, panel string, h *http.Client, org, service, env string) (string, error) {
+	if err := validID(org); err != nil {
+		return "", fmt.Errorf("--org: %w", err)
+	}
+	if err := validID(service); err != nil {
+		return "", fmt.Errorf("--service: %w", err)
+	}
+	path := "/orgs/" + org + "/services/" + service + "/instances"
+	if env != "" {
+		if err := validID(env); err != nil {
+			return "", fmt.Errorf("--env: %w", err)
+		}
+		path += "?environment=" + url.QueryEscape(env)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	b, err := callRaw(callCtx, s, panel, h, "GET", path, nil)
+	if err != nil {
 		return "", err
 	}
 	var list struct {
-		Items []instanceInfo `json:"items"`
+		Items []struct {
+			ID         string `json:"id"`
+			State      string `json:"state"`
+			NodeOnline bool   `json:"node_online"`
+		} `json:"items"`
 	}
-	if err := c.callJSON(ctx, "GET", "/orgs/"+o.org+"/services/"+o.service+"/instances", url.Values{"environment": {o.env}}, nil, &list); err != nil {
-		return "", err
+	if err := json.Unmarshal(b, &list); err != nil {
+		return "", errors.New("API returned an unexpected instance list")
 	}
-	// Newest first: the first healthy one on an online node, else any on an online node.
 	for _, want := range []string{"healthy", ""} {
 		for _, in := range list.Items {
 			if in.NodeOnline && (want == "" || in.State == want) && validID(in.ID) == nil {
@@ -61,170 +330,4 @@ func (c *client) pickInstance(ctx context.Context, o *opts) (string, error) {
 		}
 	}
 	return "", errors.New("the service has no running instance on an online node in that environment")
-}
-
-func runTerminal(ctx context.Context, c *client, o *opts) error {
-	if err := ids("org", o.org); err != nil {
-		return err
-	}
-	switch o.shell {
-	case "", "sh", "bash", "ash":
-	default:
-		return errors.New("--shell must be sh, bash or ash")
-	}
-	instance := o.instance
-	if instance == "" {
-		var err error
-		if instance, err = c.pickInstance(ctx, o); err != nil {
-			return err
-		}
-		fmt.Fprintf(c.err, "Opening a terminal in instance %s\n", instance)
-	} else if err := ids("instance", instance); err != nil {
-		return err
-	}
-
-	inFile, _ := c.in.(*os.File)
-	outFile, _ := c.out.(*os.File)
-	interactive := inFile != nil && term.IsTerminal(int(inFile.Fd()))
-	cols, rows := 80, 24
-	if outFile != nil && term.IsTerminal(int(outFile.Fd())) {
-		if w, h, err := term.GetSize(int(outFile.Fd())); err == nil && w > 0 && h > 0 {
-			cols, rows = min(w, 500), min(h, 200)
-		}
-	}
-
-	q := url.Values{"cols": {strconv.Itoa(cols)}, "rows": {strconv.Itoa(rows)}, "shell": {o.shell}}
-	target, err := apiURL(c.panel, "/orgs/"+o.org+"/instances/"+instance+"/terminal", q)
-	if err != nil {
-		return err
-	}
-	target = "ws" + strings.TrimPrefix(target, "http") // http→ws, https→wss
-	token, err := accessToken(ctx, c.s, c.panel, c.h)
-	if err != nil {
-		return err
-	}
-	conn, res, err := websocket.Dial(ctx, target, &websocket.DialOptions{
-		HTTPClient: c.sh,
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}, "User-Agent": {"berth-cli"}},
-	})
-	if err != nil {
-		if res != nil && res.StatusCode != http.StatusSwitchingProtocols {
-			var b []byte
-			if res.Body != nil {
-				b, _ = io.ReadAll(io.LimitReader(res.Body, 64<<10))
-				res.Body.Close()
-			}
-			return apiError(res, b, token)
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errors.New("could not open the terminal connection; check the panel connection")
-	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(4 << 20)
-
-	if interactive {
-		state, err := term.MakeRaw(int(inFile.Fd()))
-		if err != nil {
-			return errors.New("could not switch the terminal to raw mode")
-		}
-		defer term.Restore(int(inFile.Fd()), state)
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	var writeMu sync.Mutex
-	write := func(typ websocket.MessageType, b []byte) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		return conn.Write(ctx, typ, b)
-	}
-	// Set when sending input failed, so the cancel that follows is not mistaken for Ctrl-C.
-	var inputLost atomic.Bool
-	go func() {
-		// The panel closes sockets with input frames over 64 KiB.
-		buf := make([]byte, 32<<10)
-		for {
-			n, err := c.in.Read(buf)
-			if n > 0 {
-				if write(websocket.MessageBinary, buf[:n]) != nil {
-					inputLost.Store(true)
-					cancel()
-					return
-				}
-			}
-			if err != nil {
-				if !interactive {
-					// Piped input ended: send EOF to the shell, then let it finish.
-					_ = write(websocket.MessageBinary, []byte{4})
-					return
-				}
-				conn.Close(websocket.StatusNormalClosure, "")
-				return
-			}
-		}
-	}()
-	if outFile != nil && term.IsTerminal(int(outFile.Fd())) {
-		go watchResize(ctx, func() {
-			w, h, err := term.GetSize(int(outFile.Fd()))
-			if err != nil || w <= 0 || h <= 0 || (w == cols && h == rows) {
-				return
-			}
-			cols, rows = w, h
-			b, _ := json.Marshal(map[string]any{"type": "resize", "cols": min(w, 500), "rows": min(h, 200)})
-			_ = write(websocket.MessageText, b)
-		})
-	}
-
-	exitCode := -1
-	exited := false
-	var failure *struct{ code, message string }
-	for {
-		typ, b, err := conn.Read(ctx)
-		if err != nil {
-			status := websocket.CloseStatus(err)
-			switch {
-			case failure != nil:
-				return fmt.Errorf("terminal closed: %s (%s)", cleanText(failure.message), cleanText(failure.code))
-			case exited:
-				if exitCode != 0 {
-					return &ExitError{Code: exitCode}
-				}
-				return nil
-			case inputLost.Load():
-				return errors.New("terminal connection lost")
-			case status == websocket.StatusNormalClosure || ctx.Err() != nil:
-				return nil
-			case status == websocket.StatusMessageTooBig:
-				return errors.New("terminal closed: an input frame was too large")
-			}
-			return errors.New("terminal connection lost")
-		}
-		if typ == websocket.MessageBinary {
-			if _, err := c.out.Write(b); err != nil {
-				return err
-			}
-			continue
-		}
-		var m struct {
-			Type    string          `json:"type"`
-			Code    json.RawMessage `json:"code"`
-			Message string          `json:"message"`
-		}
-		if json.Unmarshal(b, &m) != nil {
-			continue
-		}
-		switch m.Type {
-		case "exit":
-			exited = true
-			if n, err := strconv.Atoi(string(m.Code)); err == nil {
-				exitCode = n
-			}
-		case "error":
-			var code string
-			_ = json.Unmarshal(m.Code, &code)
-			failure = &struct{ code, message string }{code, m.Message}
-		}
-	}
 }

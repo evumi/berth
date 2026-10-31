@@ -3,7 +3,7 @@
 一个轻量的自托管 PaaS。把 GitHub 仓库、Docker 镜像或 docker-compose 部署到自己的服务器上：不停机发布、自动 HTTPS、PR 预览、多服务器、多组织隔离。
 
 - 控制面（`berth-panel`）是一个 Go 二进制：API、界面（内嵌的 TanStack Start SPA）、SQLite、部署编排、证书、节点 gRPC 服务。常驻内存约 30 MB。
-- 独立终端客户端 `berth` 位于 [`cli/`](cli/README.md)：浏览器 PKCE / 设备码登录、令牌自动刷新、项目与服务查询、部署（可等待并跟随构建日志）、部署管理与回滚、运行日志流、交互终端、SQL 查询、变量与域名管理、签名校验的自更新和 JSON API；独立 Go 模块，通过公开接口连接面板。
+- 独立终端客户端 `berth` 位于 [`cli/`](cli/README.md)：浏览器 PKCE / 设备码登录、令牌自动刷新，`berth <组> <动作>` 命令覆盖面板的全部 CLI 路由（项目与环境、服务、部署与回滚（可等待并跟随构建日志）、运行日志流、交互终端、SQL 查询与交互提示符、变量与配置、数据库、Cron、KV、队列、存储、Worker、GitHub、节点与平台管理），`--table` 人类可读输出、签名校验的自更新和 JSON API；独立 Go 模块，通过公开接口连接面板。
 - 每台服务器跑一个 `berth-agent`，通过 mTLS 连回控制面，操作本机的 Docker 和 BuildKit。
 - 入口是 Traefik（file provider，由 agent 原子写入）；证书由控制面用 lego 统一签发。
 - 多服务器之间用自建 Headscale + Tailscale 客户端组内网；UDP 被挡时走 HTTPS 443 中继。

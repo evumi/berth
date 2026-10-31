@@ -20,7 +20,7 @@ import (
 
 const clientID = "berth-cli"
 
-var defaultScopes = []string{"openid", "offline_access", "account:read", "org:read", "projects:read", "projects:write", "services:read", "services:write", "deploy", "logs:read", "previews:access", "variables:read", "variables:write", "capabilities:read"}
+var defaultScopes = []string{"openid", "offline_access", "account:read", "org:read", "projects:read", "projects:write", "services:read", "services:write", "deploy", "logs:read", "previews:access", "variables:read", "variables:write", "capabilities:read", "capabilities:write", "api_tokens:write", "org:admin", "projects:delete"}
 
 func normalizePanel(raw string) (string, error) {
 	u, err := url.Parse(raw)

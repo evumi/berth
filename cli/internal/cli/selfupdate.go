@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,6 +22,9 @@ import (
 	minisign "github.com/jedisct1/go-minisign"
 )
 
+// currentVersion is the running CLI's release tag ("dev" for a local build); Run sets it.
+var currentVersion = "dev"
+
 // releasePublicKey verifies SHA256SUMS.minisig; it is the key the panel's updater trusts
 // (internal/panel/updates.ReleasePublicKey).
 var releasePublicKey = "RWSOvdkU1aPNoMMiHBmB3ukc7m7vwfpU3V0iROFdY+jbfq7Gzku/kbkK"
@@ -36,11 +38,6 @@ var (
 
 var releaseTag = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$`)
 
-func updateFlags(fs *flag.FlagSet, o *opts) {
-	fs.BoolVar(&o.check, "check", false, "Only report whether a newer release exists")
-	fs.StringVar(&o.version, "version", "", "Install this release tag (e.g. v0.0.40) instead of the latest")
-}
-
 type ghRelease struct {
 	TagName string `json:"tag_name"`
 	Draft   bool   `json:"draft"`
@@ -51,8 +48,12 @@ type ghRelease struct {
 	} `json:"assets"`
 }
 
-func runUpdate(ctx context.Context, c *client, o *opts) error {
-	if o.version != "" && !releaseTag.MatchString(o.version) {
+// selfUpdate installs the latest (or the named) signed CLI release over the running binary:
+// the release's SHA256SUMS must verify against the release public key and the downloaded
+// binary must match its listed checksum, or nothing is installed. It is `berth self-update`;
+// `berth update` is the panel and agent updater.
+func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.Writer) error {
+	if version != "" && !releaseTag.MatchString(version) {
 		return errors.New("--version must be a release tag such as v0.0.40")
 	}
 	// GitHub tokens come only from the environment (private repositories need one).
@@ -68,8 +69,8 @@ func runUpdate(ctx context.Context, c *client, o *opts) error {
 		return nil
 	}}
 	path := "/repos/" + releaseRepo + "/releases/latest"
-	if o.version != "" {
-		path = "/repos/" + releaseRepo + "/releases/tags/" + o.version
+	if version != "" {
+		path = "/repos/" + releaseRepo + "/releases/tags/" + version
 	}
 	var rel ghRelease
 	b, err := ghGet(ctx, gh, token, path, "application/vnd.github+json", 1<<20)
@@ -80,17 +81,17 @@ func runUpdate(ctx context.Context, c *client, o *opts) error {
 		return errors.New("GitHub returned an unexpected release")
 	}
 	newer := newerVersion(rel.TagName, currentVersion)
-	if o.check {
+	if check {
 		if newer {
-			fmt.Fprintf(c.out, "%s is available (installed: %s). Run berth update.\n", rel.TagName, currentVersion)
+			fmt.Fprintf(out, "%s is available (installed: %s). Run berth self-update.\n", rel.TagName, currentVersion)
 		} else {
-			fmt.Fprintf(c.out, "berth %s is up to date (release %s).\n", currentVersion, rel.TagName)
+			fmt.Fprintf(out, "berth %s is up to date (release %s).\n", currentVersion, rel.TagName)
 		}
 		return nil
 	}
 	// An explicit --version may also go back to an older release.
-	if rel.TagName == currentVersion || (o.version == "" && !newer) {
-		fmt.Fprintf(c.out, "berth %s is up to date.\n", currentVersion)
+	if rel.TagName == currentVersion || (version == "" && !newer) {
+		fmt.Fprintf(out, "berth %s is up to date.\n", currentVersion)
 		return nil
 	}
 
@@ -125,7 +126,7 @@ func runUpdate(ctx context.Context, c *client, o *opts) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.err, "Downloading %s %s...\n", name, rel.TagName)
+	fmt.Fprintf(errOut, "Downloading %s %s...\n", name, rel.TagName)
 	bin, err := download(name, 256<<20)
 	if err != nil {
 		return err
@@ -137,7 +138,7 @@ func runUpdate(ctx context.Context, c *client, o *opts) error {
 	if err := replaceExecutable(bin); err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, "Updated berth %s -> %s\n", currentVersion, rel.TagName)
+	fmt.Fprintf(out, "Updated berth %s -> %s\n", currentVersion, rel.TagName)
 	return nil
 }
 

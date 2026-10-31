@@ -1,0 +1,173 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const svc = org + "/services/svc_1"
+
+var serviceCases = []specCase{
+	{spec: "service list", args: []string{"service", "list", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: org + "/projects/prj_1/services"},
+	{spec: "service get", args: []string{"service", "get", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc},
+	{spec: "service create", args: []string{"service", "create", "--org", "org_1", "--project", "prj_1", "--name", "web", "--image", "nginx:1.27", "--port", "80", "--public"}, method: "POST", uri: org + "/projects/prj_1/services", body: `{"name":"web","source":{"type":"image","image":"nginx:1.27"},"port":80,"public":true}`},
+	{spec: "service create", args: []string{"service", "create", "--org", "org_1", "--project", "prj_1", "--name", "api", "--repo-url", "https://github.com/x/y", "--branch", "main", "--health-path", "/healthz", "--command", "node,server.js", "--cpu", "500", "--memory", "256"}, method: "POST", uri: org + "/projects/prj_1/services",
+		body: `{"name":"api","source":{"type":"git","repo_url":"https://github.com/x/y","branch":"main"},"health":{"path":"/healthz"},"command":["node","server.js"],"resources":{"cpu_milli":500,"memory_mb":256}}`},
+	{spec: "service create", args: []string{"service", "create", "--org", "org_1", "--project", "prj_1", "--data-file", "@FILE@"}, file: `{"name":"db","source":{"type":"database","database_kind":"postgres"},"link_to":["svc_1"]}`, method: "POST", uri: org + "/projects/prj_1/services", body: `{"name":"db","source":{"type":"database","database_kind":"postgres"},"link_to":["svc_1"]}`},
+	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--health-path", "", "--strategy", "canary", "--image", "nginx:1.28"}, method: "PATCH", uri: svc, body: `{"health":{"path":""},"strategy":"canary","source":{"type":"image","image":"nginx:1.28"}}`},
+	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--command", ""}, method: "PATCH", uri: svc, body: `{"command":[]}`},
+	{spec: "service create", args: []string{"service", "create", "--org", "org_1", "--project", "prj_1", "--name", "db", "--database-kind", "postgres", "--database-version", "16", "--link-to", "svc_1,svc_2", "--backup-hour", "4", "--per-environment-previews"}, method: "POST", uri: org + "/projects/prj_1/services",
+		body: `{"name":"db","source":{"type":"database","database_kind":"postgres","database_version":"16"},"link_to":["svc_1","svc_2"],"backup_hour":4,"per_environment_previews":true}`},
+	{spec: "service create", args: []string{"service", "create", "--org", "org_1", "--project", "prj_1", "--name", "files", "--image", "ghcr.io/x/y:1", "--registry-credential", "cred_1", "--volume", "data:/data,cache:/var/cache", "--stateful", "--strategy", "recreate"}, method: "POST", uri: org + "/projects/prj_1/services",
+		body: `{"name":"files","source":{"type":"image","image":"ghcr.io/x/y:1","registry_credential_id":"cred_1"},"volumes":[{"name":"data","mount_path":"/data"},{"name":"cache","mount_path":"/var/cache"}],"stateful":true,"strategy":"recreate"}`},
+	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--strategy", "canary", "--canary-percent", "10", "--cpu-request", "250", "--health-interval", "5", "--health-timeout", "3", "--health-threshold", "2", "--start-timeout", "300", "--volume-overlap"}, method: "PATCH", uri: svc,
+		body: `{"strategy":"canary","canary_percent":10,"resources":{"cpu_request_milli":250},"health":{"interval_seconds":5,"timeout_seconds":3,"healthy_threshold":2,"start_timeout_seconds":300},"volume_overlap":true}`},
+	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--duckdb-mount", "/data/duck", "--duckdb-r2-bucket", "b", "--duckdb-r2-endpoint", "acct.r2.cloudflarestorage.com", "--duckdb-r2-prefix", "analytics"}, method: "PATCH", uri: svc,
+		body: `{"duckdb":{"mount_path":"/data/duck","storage":"r2","r2":{"bucket":"b","endpoint":"acct.r2.cloudflarestorage.com","prefix":"analytics"}}}`},
+	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--duckdb-storage", "local"}, method: "PATCH", uri: svc, body: `{"duckdb":{"storage":"local"}}`},
+	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--no-duckdb"}, method: "PATCH", uri: svc, body: `{"duckdb":null}`},
+	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--volume", ""}, method: "PATCH", uri: svc, body: `{"volumes":[]}`},
+	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--data-file", "@FILE@", "--duckdb-r2-region", "auto"}, file: `{"duckdb":{"mount_path":"/d","storage":"r2","r2":{"bucket":"b","endpoint":"e","prefix":"p"}}}`, method: "PATCH", uri: svc,
+		body: `{"duckdb":{"mount_path":"/d","storage":"r2","r2":{"region":"auto"}}}`},
+	{spec: "service scale", args: []string{"service", "scale", "--org", "org_1", "--service", "svc_1", "--replicas", "3", "--memory", "1024"}, method: "PATCH", uri: svc, body: `{"replicas":3,"resources":{"memory_mb":1024}}`},
+	{spec: "service delete", args: []string{"service", "delete", "--org", "org_1", "--service", "svc_1"}, method: "DELETE", uri: svc},
+	{spec: "service check", args: []string{"service", "check", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/check"},
+	{spec: "service production", args: []string{"service", "production", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/production"},
+	{spec: "service instances", args: []string{"service", "instances", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: svc + "/instances?environment=env_1"},
+	{spec: "service metrics", args: []string{"service", "metrics", "--org", "org_1", "--service", "svc_1", "--since", "2026-01-01T00:00:00Z"}, method: "GET", uri: svc + "/metrics?since=2026-01-01T00%3A00%3A00Z"},
+	{spec: "service build-integration", args: []string{"service", "build-integration", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/build/integration"},
+	{spec: "service build-workflow", args: []string{"service", "build-workflow", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/build/workflow"},
+	{spec: "service links", args: []string{"service", "links", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/links"},
+	{spec: "service link", args: []string{"service", "link", "--org", "org_1", "--service", "svc_1", "--to", "svc_2"}, method: "POST", uri: svc + "/links", body: `{"service_id":"svc_2"}`},
+	{spec: "service unlink", args: []string{"service", "unlink", "--org", "org_1", "--service", "svc_1", "--target", "svc_2"}, method: "DELETE", uri: svc + "/links/svc_2"},
+	{spec: "service backups", args: []string{"service", "backups", "--org", "org_1", "--service", "svc_1", "--limit", "5"}, method: "GET", uri: svc + "/backups?limit=5"},
+	{spec: "service backup", args: []string{"service", "backup", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/backups", body: `{}`},
+	{spec: "service backup", args: []string{"service", "backup", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "POST", uri: svc + "/backups", body: `{"environment_id":"env_1"}`},
+	{spec: "service backup-schedule", args: []string{"service", "backup-schedule", "--org", "org_1", "--service", "svc_1", "--hour", "-1"}, method: "PUT", uri: svc + "/backup-schedule", body: `{"hour":-1}`},
+	{spec: "service preview-database", args: []string{"service", "preview-database", "--org", "org_1", "--service", "svc_1", "--mode", "shared"}, method: "PUT", uri: svc + "/preview-database", body: `{"mode":"shared"}`},
+
+	{spec: "deployment create", args: []string{"deployment", "create", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--ref", "abcdef0"}, method: "POST", uri: svc + "/deployments", body: `{"environment_id":"env_1","mode":"rebuild","ref":"abcdef0"}`},
+	{spec: "deployment create", args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--mode", "redeploy"}, method: "POST", uri: svc + "/deployments", body: `{"environment_id":"env_1","mode":"redeploy","ref":""}`},
+	{spec: "deployment list", args: []string{"deployment", "list", "--org", "org_1", "--service", "svc_1", "--status", "live,failed", "--limit", "5"}, method: "GET", uri: svc + "/deployments?limit=5&status=live%2Cfailed"},
+	{spec: "deployment get", args: []string{"deployment", "get", "--org", "org_1", "--deployment", "dep_1"}, method: "GET", uri: org + "/deployments/dep_1"},
+	{spec: "deployment rollback", args: []string{"deployment", "rollback", "--org", "org_1", "--deployment", "dep_1"}, method: "POST", uri: org + "/deployments/dep_1/rollback"},
+	{spec: "deployment cancel", args: []string{"deployment", "cancel", "--org", "org_1", "--deployment", "dep_1"}, method: "POST", uri: org + "/deployments/dep_1/cancel"},
+	{spec: "deployment log", args: []string{"deployment", "log", "--org", "org_1", "--deployment", "dep_1"}, method: "GET", uri: org + "/deployments/dep_1/build-log"},
+	{spec: "deployment watch", args: []string{"deployment", "watch", "--org", "org_1", "--deployment", "dep_1"}, method: "GET", uri: org + "/deployments/dep_1/stream"},
+
+	{spec: "logs", args: []string{"logs", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--instance", "ins_1", "--since", "2026-01-01T00:00:00Z"}, method: "GET", uri: svc + "/logs?environment=env_1&follow=0&instance=ins_1&since=2026-01-01T00%3A00%3A00Z"},
+	{spec: "logs", args: []string{"logs", "--org", "org_1", "--service", "svc_1", "--follow"}, method: "GET", uri: svc + "/logs"},
+
+	{spec: "domain list", args: []string{"domain", "list", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: svc + "/domains?environment=env_1"},
+	{spec: "domain add", args: []string{"domain", "add", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--hostname", "app.example.com"}, method: "POST", uri: svc + "/domains", body: `{"environment_id":"env_1","hostname":"app.example.com"}`},
+	{spec: "domain remove", args: []string{"domain", "remove", "--org", "org_1", "--domain", "dom_1"}, method: "DELETE", uri: org + "/domains/dom_1"},
+
+	// validation
+	{args: []string{"service", "scale", "--org", "org_1", "--service", "svc_1"}, errContains: "one of --replicas"},
+	{args: []string{"service", "create", "--org", "org_1", "--project", "prj_1", "--name", "x", "--image", "a", "--repo-url", "b"}, errContains: "exclusive"},
+	{args: []string{"service", "create", "--org", "org_1", "--project", "prj_1", "--name", "x", "--image", "a", "--database-kind", "postgres"}, errContains: "exclusive"},
+	{args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--volume", "data"}, errContains: "name:/mount/path"},
+	{args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--volume", "data:relative"}, errContains: "name:/mount/path"},
+	{args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--no-duckdb", "--duckdb-storage", "local"}, errContains: "cannot be combined"},
+	{args: []string{"service", "create", "--org", "org_1", "--project", "prj_1"}, errContains: "--name is required"},
+	{args: []string{"service", "backup-schedule", "--org", "org_1", "--service", "svc_1"}, errContains: "--hour is required"},
+	{args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--mode", "redeploy", "--ref", "abcdef0"}, errContains: "--ref cannot be used"},
+	{args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--mode", "nope"}, errContains: "--mode must be"},
+	{args: []string{"deploy", "--org", "org_1", "--service", "svc_1"}, errContains: "--env is required"},
+	{args: []string{"domain", "add", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, errContains: "--hostname is required"},
+}
+
+// A follow whose connection breaks is resumed from the last line shown: the next request
+// carries since= and no tail, a line the node resends for that second is shown once, a stream
+// the server ends cleanly is over, and --no-reconnect stops at the first break.
+func TestLogsReconnect(t *testing.T) {
+	for _, k := range []string{"BERTH_ORG", "BERTH_PROJECT", "BERTH_SERVICE", "BERTH_ENV"} {
+		t.Setenv(k, "")
+	}
+	line := func(at, text string) string {
+		return fmt.Sprintf("event: log\ndata: {\"instance_id\":\"ins_1\",\"at\":%q,\"stderr\":false,\"line\":%q}\n\n", at, text)
+	}
+	var mu sync.Mutex
+	var uris []string
+	server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		uris = append(uris, r.URL.RequestURI())
+		n := len(uris)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		f := w.(http.Flusher)
+		switch n {
+		case 1:
+			io.WriteString(w, line("2026-01-02T03:04:05.5Z", "one"))
+			io.WriteString(w, line("2026-01-02T03:04:06.2Z", "two"))
+			f.Flush()
+			// Abort the connection mid-stream: the client sees a broken body, not a clean end.
+			panic(http.ErrAbortHandler)
+		case 2:
+			// The node resends the rest of the cursor's second, then new lines, then ends.
+			io.WriteString(w, line("2026-01-02T03:04:06.2Z", "two"))
+			io.WriteString(w, line("2026-01-02T03:04:06.9Z", "two-and-a-half"))
+			io.WriteString(w, line("2026-01-02T03:04:07Z", "three"))
+			f.Flush()
+			panic(http.ErrAbortHandler)
+		default:
+			io.WriteString(w, "event: status\ndata: {\"status\":\"done\"}\n\n")
+			f.Flush()
+		}
+	})
+	s := store{dir: t.TempDir()}
+	seed(t, s, server.URL, false)
+	old := streamRetryMin
+	streamRetryMin = 5 * time.Millisecond
+	defer func() { streamRetryMin = old }()
+	var out, errOut bytes.Buffer
+	err := Run(context.Background(), []string{"logs", "--org", "org_1", "--service", "svc_1", "--follow", "--plain", "--tail", "50", "--panel", server.URL, "--config-dir", s.dir}, &out, &errOut, "test")
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	mu.Lock()
+	seen := append([]string(nil), uris...)
+	mu.Unlock()
+	if len(seen) != 3 {
+		t.Fatalf("connections %v", seen)
+	}
+	if seen[0] != "/api/v1/orgs/org_1/services/svc_1/logs?tail=50" {
+		t.Fatalf("first %s", seen[0])
+	}
+	if !strings.Contains(seen[1], "since=2026-01-02T03%3A04%3A06.2Z") || strings.Contains(seen[1], "tail=") {
+		t.Fatalf("second %s", seen[1])
+	}
+	if !strings.Contains(seen[2], "since=2026-01-02T03%3A04%3A07Z") {
+		t.Fatalf("third %s", seen[2])
+	}
+	want := "2026-01-02T03:04:05Z ins_1  one\n2026-01-02T03:04:06Z ins_1  two\n2026-01-02T03:04:06Z ins_1  two-and-a-half\n2026-01-02T03:04:07Z ins_1  three\n==> done\n"
+	if out.String() != want {
+		t.Fatalf("output %q", out.String())
+	}
+	if strings.Count(errOut.String(), "reconnecting") < 2 {
+		t.Fatalf("stderr %q", errOut.String())
+	}
+
+	// --no-reconnect stops at the first drop.
+	mu.Lock()
+	uris = nil
+	mu.Unlock()
+	out.Reset()
+	err = Run(context.Background(), []string{"logs", "--org", "org_1", "--service", "svc_1", "--follow", "--plain", "--no-reconnect", "--panel", server.URL, "--config-dir", s.dir}, &out, io.Discard, "test")
+	if err == nil || !strings.Contains(err.Error(), "stream interrupted") {
+		t.Fatalf("no-reconnect err = %v", err)
+	}
+	mu.Lock()
+	n := len(uris)
+	mu.Unlock()
+	if n != 1 {
+		t.Fatalf("no-reconnect connections %d", n)
+	}
+}

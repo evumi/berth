@@ -1,0 +1,230 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+var serviceSpecs = []*spec{
+	// ---- services ----
+	{name: "service list", use: "List services of a project with their environments", method: "GET", path: projP + "/services", scope: "services:read", aliases: []string{"services"}},
+	{name: "service get", use: "Show a service", method: "GET", path: svcP, scope: "services:read"},
+	{name: "service create", use: "Create a service (does not deploy); --data-file for anything the flags do not cover", method: "POST", path: projP + "/services", scope: "services:write", dataFile: true,
+		body:   append([]field{req("name", "name", "Service name")}, serviceFields...),
+		before: serviceBody},
+	{name: "service update", use: "Change settings (merged onto the stored service; \"\" clears a string, --command \"\" clears the command)", method: "PATCH", path: svcP, scope: "services:write", dataFile: true,
+		body: serviceFields, before: serviceBody},
+	{name: "service scale", use: "Change replicas, CPU or memory", method: "PATCH", path: svcP, scope: "services:write",
+		body: []field{num("replicas", "replicas", "Replicas"), num("cpu", "resources.cpu_milli", "CPU limit (milli)"), num("memory", "resources.memory_mb", "Memory limit (MiB)")},
+		before: func(in *invocation) error {
+			if len(in.body) == 0 {
+				return errors.New("one of --replicas, --cpu or --memory is required")
+			}
+			return nil
+		}},
+	{name: "service delete", use: "Delete a service with everything it runs and stores", method: "DELETE", path: svcP, scope: "services:write"},
+	{name: "service check", use: "Zero-downtime readiness hints", method: "GET", path: svcP + "/check", scope: "services:read"},
+	{name: "service production", use: "Production status", method: "GET", path: svcP + "/production", scope: "services:read"},
+	{name: "service instances", use: "Running instances", method: "GET", path: svcP + "/instances", scope: "services:read", query: []qparam{envQuery}},
+	{name: "service terminal", use: "Open a shell in a running instance (scope terminal, step-up)", method: "GET", path: orgP + "/instances/{instance}/terminal", scope: "terminal", out: outTerminal, aliases: []string{"ssh", "service ssh"}},
+	{name: "service metrics", use: "CPU, memory and network per instance (1-minute points)", method: "GET", path: svcP + "/metrics", scope: "services:read",
+		query: []qparam{envQuery, q("since", "since", "RFC 3339 start (default 1 h ago, at most 7 days)")}},
+	{name: "service build-integration", use: "GitHub Actions build integration (owner)", method: "GET", path: svcP + "/build/integration", scope: "services:read"},
+	{name: "service build-workflow", use: "Generated GitHub Actions workflow file (owner)", method: "GET", path: svcP + "/build/workflow", scope: "services:read"},
+	{name: "service links", use: "Linked services of a database", method: "GET", path: svcP + "/links", scope: "services:read"},
+	{name: "service link", use: "Link an application to a database", method: "POST", path: svcP + "/links", scope: "services:write", body: []field{req("to", "service_id", "Application service ID")}},
+	{name: "service unlink", use: "Remove a link (the URL variable stays)", method: "DELETE", path: svcP + "/links/{target}", scope: "services:write"},
+	{name: "service backups", use: "List backups of a database", method: "GET", path: svcP + "/backups", scope: "services:read", query: []qparam{q("limit", "limit", "Newest first")}},
+	{name: "service backup", use: "Run a backup now", method: "POST", path: svcP + "/backups", scope: "services:write", emptyObject: true, body: []field{str("env", "environment_id", "Environment (default production)")}},
+	{name: "service backup-schedule", use: "Daily backup hour (UTC), -1 disables", method: "PUT", path: svcP + "/backup-schedule", scope: "services:write", body: []field{num("hour", "hour", "0-23 or -1")},
+		before: func(in *invocation) error {
+			if !in.set["hour"] {
+				return errors.New("--hour is required")
+			}
+			return nil
+		}},
+	{name: "service preview-database", use: "Preview mode of a database: shared or environment", method: "PUT", path: svcP + "/preview-database", scope: "services:write", body: []field{req("mode", "mode", "shared or environment")}},
+
+	// ---- deployments ----
+	{name: "deployment create", use: "Queue a deployment", method: "POST", path: svcP + "/deployments", scope: "deploy", wait: true, aliases: []string{"deploy"},
+		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), str("ref", "ref", "Commit SHA (7 to 40 lowercase hex characters)"), str("mode", "mode", "rebuild (default) or redeploy")},
+		before: func(in *invocation) error {
+			mode, _ := in.body["mode"].(string)
+			if mode == "" {
+				mode = "rebuild"
+				in.body["mode"] = mode
+			}
+			if mode != "rebuild" && mode != "redeploy" {
+				return errors.New("--mode must be rebuild or redeploy")
+			}
+			ref, _ := in.body["ref"].(string)
+			if mode == "redeploy" && ref != "" {
+				return errors.New("--ref cannot be used with --mode redeploy")
+			}
+			if ref != "" && !commitSHA.MatchString(ref) {
+				return errors.New("--ref must be a commit SHA (7 to 40 lowercase hex characters)")
+			}
+			if ref == "" {
+				in.body["ref"] = ""
+			}
+			return nil
+		}},
+	{name: "deployment list", use: "Deployments of a service, newest first", method: "GET", path: svcP + "/deployments", scope: "services:read",
+		query: []qparam{envQuery, q("status", "status", "Comma-separated statuses"), q("before", "before", "Cursor from the previous page's next"), q("limit", "limit", "1-100 (default 20)")}},
+	{name: "deployment get", use: "A deployment with its events and instances", method: "GET", path: depP, scope: "services:read"},
+	{name: "deployment rollback", use: "New deployment reusing this deployment's image", method: "POST", path: depP + "/rollback", scope: "deploy", wait: true},
+	{name: "deployment cancel", use: "Cancel before it switches traffic", method: "POST", path: depP + "/cancel", scope: "deploy"},
+	{name: "deployment log", use: "The stored build and run log (text)", method: "GET", path: depP + "/build-log", scope: "logs:read", out: outText, aliases: []string{"deployment build-log"}},
+	{name: "deployment watch", use: "Follow a deployment's status, events and log until it ends", method: "GET", path: depP + "/stream", scope: "logs:read", out: outSSE, aliases: []string{"deployment stream"}},
+
+	// ---- logs ----
+	{name: "logs", use: "Container logs of a service (--follow to stream)", method: "GET", path: svcP + "/logs", scope: "logs:read", out: outSSE,
+		query: []qparam{envQuery, q("tail", "tail", "Lines of history (default 200, at most 10000)"), q("instance", "instance", "Only this instance"), q("since", "since", "RFC 3339 time to start after")},
+		body:  []field{boolean("follow", "_.follow", "Keep streaming new lines")},
+		before: func(in *invocation) error {
+			if !*in.bools["follow"] {
+				in.query.Set("follow", "0")
+			}
+			delete(in.body, "_")
+			return nil
+		}},
+
+	// ---- domains ----
+	{name: "domain list", use: "Domains of a service", method: "GET", path: svcP + "/domains", scope: "services:read", query: []qparam{envQuery}},
+	{name: "domain add", use: "Attach a hostname", method: "POST", path: svcP + "/domains", scope: "services:write",
+		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), req("hostname", "hostname", "Hostname")}},
+	{name: "domain remove", use: "Detach a domain", method: "DELETE", path: orgP + "/domains/{domain}", scope: "services:write"},
+}
+
+// inferSourceType sets source.type from the source flags given (image or git).
+func inferSourceType(in *invocation) error {
+	src, ok := in.body["source"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	if src["type"] != nil {
+		return nil
+	}
+	_, image := src["image"]
+	_, git := src["repo_url"]
+	_, db := src["database_kind"]
+	switch {
+	case image && git, image && db, git && db:
+		return errors.New("--image, --repo-url and --database-kind are exclusive")
+	case image:
+		src["type"] = "image"
+	case git:
+		src["type"] = "git"
+	case db:
+		src["type"] = "database"
+	}
+	return nil
+}
+
+// serviceFields are every core.Service field a client may send (docs/API.md "Services"),
+// shared by create and update. Nested fields use dotted keys; volumes and duckdb are built in
+// serviceBody from their own flags.
+var serviceFields = []field{
+	str("image", "source.image", "Image source (sets source.type=image)"),
+	str("registry-credential", "source.registry_credential_id", "Pull credential ID for a private image (owner)"),
+	str("repo-url", "source.repo_url", "Git source (sets source.type=git)"),
+	str("branch", "source.branch", "Git branch"),
+	str("subdir", "source.subdir", "Build directory"),
+	str("dockerfile", "source.dockerfile_path", "Dockerfile path"),
+	str("database-kind", "source.database_kind", "postgres, mysql, redis, mongodb or libsql (sets source.type=database; create only)"),
+	str("database-version", "source.database_version", "Database version (create only)"),
+	list("link-to", "link_to", "Application service IDs a new database links to (create only)"),
+	num("backup-hour", "backup_hour", "UTC hour of the daily backup of a new database (create only)"),
+	boolean("per-environment-previews", "per_environment_previews", "One database copy per preview instead of a shared one (create only)"),
+	num("port", "port", "Container port (0 = not exposed)"),
+	boolean("public", "public", "Route a domain to it"),
+	num("replicas", "replicas", "Replicas"),
+	str("strategy", "strategy", "bluegreen, recreate or canary"),
+	num("canary-percent", "canary_percent", "1-99, with strategy canary"),
+	num("cpu", "resources.cpu_milli", "CPU limit (milli)"),
+	num("cpu-request", "resources.cpu_request_milli", "CPU reservation (milli, 0 = automatic)"),
+	num("memory", "resources.memory_mb", "Memory limit (MiB)"),
+	str("health-path", "health.path", "HTTP health path (\"\" = TCP connect)"),
+	num("health-interval", "health.interval_seconds", "Seconds between probes"),
+	num("health-timeout", "health.timeout_seconds", "Seconds per probe"),
+	num("health-threshold", "health.healthy_threshold", "Passes in a row"),
+	num("start-timeout", "health.start_timeout_seconds", "Seconds for the whole start-up check"),
+	num("drain-seconds", "drain_seconds", "Drain seconds"),
+	num("stop-grace-seconds", "stop_grace_seconds", "Stop grace seconds"),
+	list("command", "command", "Command argv (comma-separated)"),
+	boolean("stateful", "stateful", "Never two copies (recreate, one replica)"),
+	boolean("volume-overlap", "volume_overlap", "Let two copies share the volumes during a deploy"),
+	str("volume", "_.volume", "Volumes as name:/mount/path, comma-separated (\"\" removes all)"),
+	str("duckdb-mount", "_.duckdb-mount", "Embedded DuckDB mount path (default /data/duckdb); sets duckdb"),
+	str("duckdb-storage", "_.duckdb-storage", "DuckDB storage: local or r2"),
+	str("duckdb-r2-bucket", "_.duckdb-r2-bucket", "R2 bucket"),
+	str("duckdb-r2-endpoint", "_.duckdb-r2-endpoint", "R2 endpoint host[:port], no scheme"),
+	str("duckdb-r2-region", "_.duckdb-r2-region", "R2 region (default auto)"),
+	str("duckdb-r2-prefix", "_.duckdb-r2-prefix", "R2 key prefix"),
+	boolean("no-duckdb", "_.no-duckdb", "Remove the embedded DuckDB (sends duckdb: null)"),
+}
+
+// serviceBody finishes a create or update body: source.type from the source flags given,
+// volumes from --volume, duckdb from --duckdb-*.
+func serviceBody(in *invocation) error {
+	scratch, _ := in.body["_"].(map[string]any)
+	delete(in.body, "_")
+	if err := inferSourceType(in); err != nil {
+		return err
+	}
+	if v, ok := scratch["volume"].(string); ok {
+		volumes := []any{}
+		for _, item := range splitList(v) {
+			name, mount, found := strings.Cut(item, ":")
+			if !found || name == "" || !strings.HasPrefix(mount, "/") {
+				return fmt.Errorf("--volume %q must be name:/mount/path", item)
+			}
+			volumes = append(volumes, map[string]any{"name": name, "mount_path": mount})
+		}
+		in.body["volumes"] = volumes
+	}
+	if remove, _ := scratch["no-duckdb"].(bool); remove {
+		for k := range scratch {
+			if strings.HasPrefix(k, "duckdb-") {
+				return errors.New("--no-duckdb cannot be combined with --duckdb-* flags")
+			}
+		}
+		in.body["duckdb"] = nil
+		return nil
+	}
+	duck := map[string]any{}
+	r2 := map[string]any{}
+	for k, v := range scratch {
+		switch k {
+		case "duckdb-mount":
+			duck["mount_path"] = v
+		case "duckdb-storage":
+			duck["storage"] = v
+		case "duckdb-r2-bucket":
+			r2["bucket"] = v
+		case "duckdb-r2-endpoint":
+			r2["endpoint"] = v
+		case "duckdb-r2-region":
+			r2["region"] = v
+		case "duckdb-r2-prefix":
+			r2["prefix"] = v
+		}
+	}
+	if len(r2) > 0 {
+		if duck["storage"] == nil {
+			duck["storage"] = "r2"
+		}
+		duck["r2"] = r2
+	}
+	if len(duck) > 0 {
+		if existing, ok := in.body["duckdb"].(map[string]any); ok {
+			for k, v := range duck {
+				existing[k] = v
+			}
+		} else {
+			in.body["duckdb"] = duck
+		}
+	}
+	return nil
+}

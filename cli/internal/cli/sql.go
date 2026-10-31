@@ -5,9 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -19,13 +19,15 @@ import (
 	"golang.org/x/term"
 )
 
-func sqlFlags(fs *flag.FlagSet, o *opts) {
-	withServiceEnv(fs, o)
-	fs.StringVar(&o.query, "query", "", "One SQL statement (default: read --file, piped stdin, or open a prompt)")
-	fs.StringVar(&o.file, "file", "", "Read one SQL statement from a file (- for stdin)")
-	fs.BoolVar(&o.write, "write", false, "Allow INSERT/UPDATE/DELETE (owners only; each statement is confirmed)")
-	fs.BoolVar(&o.yes, "yes", false, "With --write, skip the confirmation (for scripts)")
-	fs.BoolVar(&o.jsonOut, "json", false, "Print the raw JSON result instead of a table")
+// stdin is the process's standard input; tests replace it.
+var stdin io.Reader = os.Stdin
+
+// sqlOpts are the flags of `berth sql`.
+type sqlOpts struct {
+	org, service, env string
+	query, file       string
+	write, yes        bool
+	jsonOut           bool
 }
 
 type sqlResult struct {
@@ -37,44 +39,75 @@ type sqlResult struct {
 	Mode         string      `json:"mode"`
 }
 
-func runSQL(ctx context.Context, c *client, o *opts) error {
-	if err := ids("org", o.org, "service", o.service); err != nil {
-		return err
+const sqlMaxBytes = 32 << 10
+
+// sqlCommand runs SQL against a database service through the workbench route that
+// `database query` also uses: one statement from --query, a file or piped stdin, or an
+// interactive prompt on a terminal. Writes need --write and are confirmed one by one.
+func sqlCommand(ctx context.Context, s store, panel string, h *http.Client, o sqlOpts, out, errOut io.Writer) error {
+	if err := validID(o.org); err != nil {
+		return fmt.Errorf("--org: %w", err)
 	}
-	if err := optionalID("env", o.env); err != nil {
-		return err
+	if err := validID(o.service); err != nil {
+		return fmt.Errorf("--service: %w", err)
+	}
+	if o.env != "" {
+		if err := validID(o.env); err != nil {
+			return fmt.Errorf("--env: %w", err)
+		}
 	}
 	if o.query != "" && o.file != "" {
 		return errors.New("use either --query or --file")
 	}
-	inFile, _ := c.in.(*os.File)
+	inFile, _ := stdin.(*os.File)
 	tty := inFile != nil && term.IsTerminal(int(inFile.Fd()))
 	if o.write && !o.yes && !tty {
 		return errors.New("--write without a terminal to confirm on needs --yes")
 	}
-	in := bufio.NewReader(c.in)
-	lines := &lineReader{r: in}
-	run := func(stmt string) error { return c.runStatement(ctx, o, stmt, lines) }
+	lines := &lineReader{r: bufio.NewReader(stdin)}
+	run := func(stmt string) error { return runStatement(ctx, s, panel, h, o, stmt, lines, out, errOut) }
 	switch {
 	case o.query != "":
 		return run(o.query)
 	case o.file != "":
-		b, err := readInput(c, o.file, 32<<10)
+		b, err := readSQLFile(o.file)
 		if err != nil {
 			return err
 		}
 		return run(string(b))
 	case !tty:
-		b, err := io.ReadAll(io.LimitReader(in, (32<<10)+1))
+		b, err := io.ReadAll(io.LimitReader(stdin, sqlMaxBytes+1))
 		if err != nil {
 			return err
 		}
-		if len(b) > 32<<10 {
+		if len(b) > sqlMaxBytes {
 			return errors.New("SQL is limited to 32 KiB")
 		}
 		return run(string(b))
 	}
-	return c.sqlPrompt(ctx, o, lines, run)
+	return sqlPrompt(ctx, o, lines, run, errOut)
+}
+
+func readSQLFile(p string) ([]byte, error) {
+	var r io.Reader
+	if p == "-" {
+		r = stdin
+	} else {
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		r = f
+	}
+	b, err := io.ReadAll(io.LimitReader(r, sqlMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > sqlMaxBytes {
+		return nil, errors.New("SQL is limited to 32 KiB")
+	}
+	return b, nil
 }
 
 // lineReader reads lines in the background so a prompt waiting for input still ends on Ctrl-C.
@@ -116,7 +149,7 @@ func (l *lineReader) next(ctx context.Context) (string, error) {
 }
 
 // sqlPrompt reads statements ending with ";" until EOF, \q, exit or quit.
-func (c *client) sqlPrompt(ctx context.Context, o *opts, in *lineReader, run func(string) error) error {
+func sqlPrompt(ctx context.Context, o sqlOpts, in *lineReader, run func(string) error, errOut io.Writer) error {
 	env := o.env
 	if env == "" {
 		env = "production"
@@ -125,17 +158,17 @@ func (c *client) sqlPrompt(ctx context.Context, o *opts, in *lineReader, run fun
 	if o.write {
 		mode = "writes allowed, each confirmed"
 	}
-	fmt.Fprintf(c.err, "SQL on service %s (%s, %s). End statements with ; and quit with \\q.\n", o.service, env, mode)
+	fmt.Fprintf(errOut, "SQL on service %s (%s, %s). End statements with ; and quit with \\q.\n", o.service, env, mode)
 	var buf strings.Builder
 	for {
 		if buf.Len() == 0 {
-			fmt.Fprint(c.err, "berth> ")
+			fmt.Fprint(errOut, "berth> ")
 		} else {
-			fmt.Fprint(c.err, "   ... ")
+			fmt.Fprint(errOut, "   ... ")
 		}
 		line, err := in.next(ctx)
 		if err != nil && line == "" {
-			fmt.Fprintln(c.err)
+			fmt.Fprintln(errOut)
 			return nil // EOF or Ctrl-C ends the prompt
 		}
 		trimmed := strings.TrimSpace(line)
@@ -155,15 +188,15 @@ func (c *client) sqlPrompt(ctx context.Context, o *opts, in *lineReader, run fun
 		buf.Reset()
 		if err := run(stmt); err != nil {
 			if ctx.Err() != nil {
-				fmt.Fprintln(c.err)
+				fmt.Fprintln(errOut)
 				return nil
 			}
-			fmt.Fprintln(c.err, "error:", err)
+			fmt.Fprintln(errOut, "error:", err)
 		}
 	}
 }
 
-func (c *client) runStatement(ctx context.Context, o *opts, stmt string, in *lineReader) error {
+func runStatement(ctx context.Context, s store, panel string, h *http.Client, o sqlOpts, stmt string, in *lineReader, out, errOut io.Writer) error {
 	stmt = strings.TrimSpace(stmt)
 	for strings.HasSuffix(stmt, ";") {
 		stmt = strings.TrimSpace(strings.TrimSuffix(stmt, ";"))
@@ -171,7 +204,7 @@ func (c *client) runStatement(ctx context.Context, o *opts, stmt string, in *lin
 	if stmt == "" {
 		return errors.New("empty SQL statement")
 	}
-	if len(stmt) > 32<<10 {
+	if len(stmt) > sqlMaxBytes {
 		return errors.New("SQL is limited to 32 KiB")
 	}
 	body := map[string]any{"sql": stmt, "mode": "read"}
@@ -181,7 +214,7 @@ func (c *client) runStatement(ctx context.Context, o *opts, stmt string, in *lin
 			if env == "" {
 				env = "production"
 			}
-			fmt.Fprintf(c.err, "Run this statement with write access on %s? Committed changes cannot be undone. Type yes: ", env)
+			fmt.Fprintf(errOut, "Run this statement with write access on %s? Committed changes cannot be undone. Type yes: ", env)
 			answer, _ := in.next(ctx)
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -193,20 +226,24 @@ func (c *client) runStatement(ctx context.Context, o *opts, stmt string, in *lin
 		body["mode"], body["confirm_write"] = "write", true
 	}
 	b, _ := json.Marshal(body)
+	path := "/orgs/" + o.org + "/services/" + o.service + "/query"
+	if o.env != "" {
+		path += "?environment=" + url.QueryEscape(o.env)
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	raw, err := c.call(ctx, "POST", "/orgs/"+o.org+"/services/"+o.service+"/query", url.Values{"environment": {o.env}}, b)
+	raw, err := callRaw(ctx, s, panel, h, "POST", path, b)
 	if err != nil {
 		return err
 	}
 	if o.jsonOut {
-		return printJSON(c.out, raw)
+		return printJSON(raw, out)
 	}
 	var r sqlResult
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return errors.New("API returned an unexpected JSON shape")
 	}
-	printTable(c.out, r.Columns, r.Rows)
+	printSQLTable(out, r.Columns, r.Rows)
 	summary := fmt.Sprintf("(%d rows", len(r.Rows))
 	if r.Mode == "write" {
 		summary = fmt.Sprintf("(%d rows affected", r.AffectedRows)
@@ -214,31 +251,31 @@ func (c *client) runStatement(ctx context.Context, o *opts, stmt string, in *lin
 	if r.Truncated {
 		summary += ", truncated to the first 200"
 	}
-	fmt.Fprintf(c.err, "%s, %d ms)\n", summary, r.DurationMS)
+	fmt.Fprintf(errOut, "%s, %d ms)\n", summary, r.DurationMS)
 	return nil
 }
 
 var sgrRE = regexp.MustCompile("\x1b\\[[0-9;]*m")
 
-// printTable renders a result as an aligned text table; NULL is shown as NULL and long
+// printSQLTable renders a result as an aligned text table; NULL is shown as NULL and long
 // cells are cut, so one value cannot flood the screen.
-func printTable(w io.Writer, cols []string, rows [][]*string) {
+func printSQLTable(w io.Writer, cols []string, rows [][]*string) {
 	if len(cols) == 0 {
 		return
 	}
 	const maxWidth = 60
 	cell := func(s string) string {
-		s = strings.Join(strings.Fields(sgrRE.ReplaceAllString(cleanText(s), "")), " ")
-		if displayWidth(s) <= maxWidth {
+		s = strings.Join(strings.Fields(sanitize(sgrRE.ReplaceAllString(s, ""))), " ")
+		if sqlWidth(s) <= maxWidth {
 			return s
 		}
 		var b strings.Builder
 		w := 0
 		for _, r := range s {
-			if w+runeWidth(r) > maxWidth-1 {
+			if w+sqlRuneWidth(r) > maxWidth-1 {
 				break
 			}
-			w += runeWidth(r)
+			w += sqlRuneWidth(r)
 			b.WriteRune(r)
 		}
 		return b.String() + "…"
@@ -247,7 +284,7 @@ func printTable(w io.Writer, cols []string, rows [][]*string) {
 	header := make([]string, len(cols))
 	for i, c := range cols {
 		header[i] = cell(c)
-		widths[i] = displayWidth(header[i])
+		widths[i] = sqlWidth(header[i])
 	}
 	body := make([][]string, len(rows))
 	for r, row := range rows {
@@ -258,7 +295,7 @@ func printTable(w io.Writer, cols []string, rows [][]*string) {
 				v = cell(*row[i])
 			}
 			body[r][i] = v
-			widths[i] = max(widths[i], displayWidth(v))
+			widths[i] = max(widths[i], sqlWidth(v))
 		}
 	}
 	line := func(vals []string) {
@@ -269,7 +306,7 @@ func printTable(w io.Writer, cols []string, rows [][]*string) {
 			}
 			b.WriteString(v)
 			if i < len(vals)-1 {
-				b.WriteString(strings.Repeat(" ", widths[i]-displayWidth(v)))
+				b.WriteString(strings.Repeat(" ", widths[i]-sqlWidth(v)))
 			}
 		}
 		fmt.Fprintln(w, b.String())
@@ -285,16 +322,16 @@ func printTable(w io.Writer, cols []string, rows [][]*string) {
 	}
 }
 
-// displayWidth is the number of terminal cells s takes, so wide (CJK, emoji) cells align.
-func displayWidth(s string) int {
+// sqlWidth is the number of terminal cells s takes, so wide (CJK, emoji) cells align.
+func sqlWidth(s string) int {
 	w := 0
 	for _, r := range s {
-		w += runeWidth(r)
+		w += sqlRuneWidth(r)
 	}
 	return w
 }
 
-func runeWidth(r rune) int {
+func sqlRuneWidth(r rune) int {
 	switch {
 	case unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || r == 0x200b:
 		return 0
@@ -305,4 +342,26 @@ func runeWidth(r rune) int {
 		return 2
 	}
 	return 1
+}
+
+// callRaw performs one JSON API call and returns the response body (at most 8 MiB).
+func callRaw(ctx context.Context, s store, panel string, h *http.Client, method, path string, body []byte) ([]byte, error) {
+	var r io.Reader
+	ct := ""
+	if len(body) > 0 {
+		r, ct = strings.NewReader(string(body)), "application/json"
+	}
+	res, _, err := send(ctx, s, panel, h, method, path, r, int64(len(body)), ct, "application/json")
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
+	if err != nil {
+		return nil, errors.New("could not read API response")
+	}
+	if len(b) > 8<<20 {
+		return nil, errors.New("API response exceeds 8 MiB")
+	}
+	return b, nil
 }

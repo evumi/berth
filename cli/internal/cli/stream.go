@@ -1,0 +1,406 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// send performs one authenticated API request and returns the response. The caller owns the
+// body. Errors from the panel become the same safe messages as request's.
+func send(ctx context.Context, s store, panel string, h *http.Client, method, path string, body io.Reader, size int64, contentType string, accept string) (*http.Response, string, error) {
+	if err := checkPath(path); err != nil {
+		return nil, "", err
+	}
+	token, err := accessToken(ctx, s, panel, h)
+	if err != nil {
+		return nil, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, panel+"/api/v1"+path, body)
+	if err != nil {
+		return nil, "", err
+	}
+	if size >= 0 {
+		req.ContentLength = size
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", accept)
+	req.Header.Set("User-Agent", "berth-cli")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	res, err := h.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, "", err
+		}
+		return nil, "", errors.New("API request failed; check the panel connection")
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		defer res.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		return nil, "", apiError(res, b, token)
+	}
+	return res, token, nil
+}
+
+func checkPath(path string) error {
+	u, err := parseRelative(path)
+	if err != nil {
+		return err
+	}
+	for _, part := range strings.Split(u.Path, "/") {
+		if part == ".." || part == "." {
+			return errors.New("API path cannot contain dot segments")
+		}
+	}
+	return nil
+}
+
+func apiError(res *http.Response, b []byte, token string) error {
+	// Only the panel's JSON error envelope is safe to display. Proxy pages and unknown
+	// response formats must not become terminal output.
+	if detail := panelError(res.Header.Get("Content-Type"), b); detail != "" {
+		detail = strings.ReplaceAll(detail, token, "[redacted]")
+		if ra := res.Header.Get("Retry-After"); ra != "" && res.StatusCode == 429 {
+			detail += fmt.Sprintf(" (retry after %ss)", ra)
+		}
+		return fmt.Errorf("API returned HTTP %d: %s", res.StatusCode, detail)
+	}
+	switch res.StatusCode {
+	case 401:
+		return errors.New("API returned 401; run berth logout then berth login to renew authorization")
+	case 403:
+		return errors.New("API returned 403; check granted organizations, scopes and role")
+	}
+	return fmt.Errorf("API returned HTTP %d", res.StatusCode)
+}
+
+// text prints a text/plain answer (a build log, a cron run log, a PEM) as it is.
+func text(ctx context.Context, s store, panel string, h *http.Client, method, path string, body []byte, out io.Writer) error {
+	var r io.Reader
+	ct := ""
+	if len(body) > 0 {
+		r, ct = bytes.NewReader(body), "application/json"
+	}
+	res, _, err := send(ctx, s, panel, h, method, path, r, int64(len(body)), ct, "text/plain, application/json")
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if _, err := io.Copy(out, io.LimitReader(res.Body, 64<<20)); err != nil {
+		return errors.New("could not read API response")
+	}
+	return nil
+}
+
+// download writes a storage object to a file or stdout, streaming.
+func download(ctx context.Context, s store, panel string, h *http.Client, path, output string, out io.Writer) error {
+	res, _, err := send(ctx, s, panel, h, "GET", path, nil, -1, "", "*/*")
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	w := out
+	if output != "" {
+		f, err := os.OpenFile(output, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		w = f
+	}
+	if _, err := io.Copy(w, res.Body); err != nil {
+		return errors.New("download interrupted")
+	}
+	return nil
+}
+
+// upload sends a file as the raw request body with its size known up front (the panel
+// requires Content-Length).
+func upload(ctx context.Context, s store, panel string, h *http.Client, path, file, contentType string, out io.Writer) error {
+	f, err := os.Open(file)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("--file must be a regular file")
+	}
+	if st.Size() > 256<<20 {
+		return errors.New("uploads are limited to 256 MiB")
+	}
+	res, _, err := send(ctx, s, panel, h, "PUT", path, f, st.Size(), contentType, "application/json")
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	fmt.Fprintf(out, "Uploaded %d bytes\n", st.Size())
+	return nil
+}
+
+// Reconnect policy for a follow that drops: the wait doubles from streamRetryMin to
+// streamRetryMax and resets once events arrive again; streamRetryMax attempts in a row give up.
+const (
+	streamRetryMax      = 30 * time.Second
+	streamRetryAttempts = 10
+)
+
+// streamRetryMin is a variable so tests do not wait a second per reconnect.
+var streamRetryMin = time.Second
+
+// stream follows a server-sent event stream until it ends or ctx is done. Each event is
+// printed as one JSON line {"event", "data"}; with plain, log lines and log chunks are
+// printed as text. When the connection breaks before the server ended the stream and
+// reconnect is set, it dials again with since= the last log line shown (so nothing is lost
+// and, with whole-second since on the node, duplicates are dropped), backing off between
+// attempts. A stream the server closes cleanly is over.
+func stream(ctx context.Context, s store, panel string, h *http.Client, path string, plain, reconnect bool, out io.Writer, errOut io.Writer) error {
+	cursor := &streamCursor{}
+	wait := streamRetryMin
+	failures := 0
+	for {
+		ended, err := streamOnce(ctx, s, panel, h, cursor.pathWithSince(path), plain, cursor, out)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Only a connection that broke mid-stream is resumed. A stream the server ended
+		// cleanly (a restart, an idle cutoff, a bounded tail) is over; a refusal (a 4xx) or a
+		// local write error is final.
+		var dropped *streamDropped
+		if !reconnect || ended || !errors.As(err, &dropped) {
+			return err
+		}
+		if cursor.progressed {
+			wait, failures = streamRetryMin, 0
+			cursor.progressed = false
+		}
+		failures++
+		if failures > streamRetryAttempts {
+			return errors.New("stream dropped repeatedly; reconnect with --since to continue")
+		}
+		fmt.Fprintf(errOut, "stream dropped; reconnecting in %s (attempt %d of %d)\n", wait, failures, streamRetryAttempts)
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+		wait = min(wait*2, streamRetryMax)
+	}
+}
+
+// streamDropped: the connection ended without the server closing the stream.
+type streamDropped struct{}
+
+func (*streamDropped) Error() string { return "stream interrupted; reconnect with --since to continue" }
+
+// streamCursor remembers the newest log line shown, to resume from it.
+type streamCursor struct {
+	lastAt     time.Time
+	seen       map[string]bool // lines at lastAt already shown (since is whole-second on the node)
+	progressed bool
+}
+
+func (c *streamCursor) pathWithSince(path string) string {
+	if c.lastAt.IsZero() {
+		return path
+	}
+	u, err := url.Parse(path)
+	if err != nil {
+		return path
+	}
+	q := u.Query()
+	q.Set("since", c.lastAt.UTC().Format(time.RFC3339Nano))
+	q.Del("tail") // history was shown on the first connection
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// note records a log event; it returns false when the line was shown before the drop.
+func (c *streamCursor) note(data []byte) bool {
+	var v struct {
+		InstanceID string    `json:"instance_id"`
+		At         time.Time `json:"at"`
+		Line       *string   `json:"line"`
+	}
+	if json.Unmarshal(data, &v) != nil || v.Line == nil || v.At.IsZero() {
+		return true
+	}
+	key := v.At.Format(time.RFC3339Nano) + "\x00" + v.InstanceID + "\x00" + *v.Line
+	switch {
+	case v.At.After(c.lastAt):
+		c.lastAt = v.At
+		c.seen = map[string]bool{key: true}
+	case v.At.Equal(c.lastAt):
+		if c.seen[key] {
+			return false
+		}
+		c.seen[key] = true
+	default:
+		// Older than the cursor: the node resent the rest of the cursor's second.
+		return false
+	}
+	c.progressed = true
+	return true
+}
+
+// streamOnce runs one connection. ended is true when the server closed the stream itself.
+func streamOnce(ctx context.Context, s store, panel string, h *http.Client, path string, plain bool, cursor *streamCursor, out io.Writer) (ended bool, err error) {
+	// A follow has no natural end: drop the client timeout but keep ctx (Ctrl-C).
+	sh := *h
+	sh.Timeout = 0
+	res, _, err := send(ctx, s, panel, &sh, "GET", path, nil, -1, "", "text/event-stream")
+	if err != nil {
+		return false, err
+	}
+	defer res.Body.Close()
+	if ct := res.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		// A non-stream answer (an older panel, a proxy): show it like any JSON reply.
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+		return true, printJSON(b, out)
+	}
+	sc := bufio.NewScanner(res.Body)
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	event, data := "", []byte(nil)
+	flush := func() error {
+		if event == "" && data == nil {
+			return nil
+		}
+		defer func() { event, data = "", nil }()
+		if event == "log" && !cursor.note(data) {
+			return nil
+		}
+		if plain {
+			return printPlain(event, data, out)
+		}
+		line, err := json.Marshal(struct {
+			Event string          `json:"event"`
+			Data  json.RawMessage `json:"data"`
+		}{event, normalizeRaw(data)})
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, string(line))
+		return err
+	}
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == "":
+			if err := flush(); err != nil {
+				return false, err
+			}
+		case strings.HasPrefix(line, ":"):
+		case strings.HasPrefix(line, "event:"):
+			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case strings.HasPrefix(line, "data:"):
+			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")...)
+		}
+	}
+	if err := flush(); err != nil {
+		return false, err
+	}
+	if err := sc.Err(); err != nil && ctx.Err() == nil {
+		return false, &streamDropped{}
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	// The body ended cleanly: the server closed the stream (a terminal deployment status, a
+	// bounded tail, a server that shut down politely).
+	return true, nil
+}
+
+func normalizeRaw(data []byte) json.RawMessage {
+	if json.Valid(data) {
+		return json.RawMessage(data)
+	}
+	b, _ := json.Marshal(string(data))
+	return b
+}
+
+// printPlain renders a log event as "<time> <instance> <line>", a deployment log chunk as
+// its text and anything else as "<event> <json>".
+func printPlain(event string, data []byte, out io.Writer) error {
+	var v struct {
+		InstanceID string    `json:"instance_id"`
+		At         time.Time `json:"at"`
+		Stderr     bool      `json:"stderr"`
+		Line       *string   `json:"line"`
+		Chunk      *string   `json:"chunk"`
+		Status     string    `json:"status"`
+		Error      string    `json:"error"`
+		Message    string    `json:"message"`
+	}
+	if json.Unmarshal(data, &v) == nil {
+		switch {
+		case v.Line != nil:
+			mark := " "
+			if v.Stderr {
+				mark = "!"
+			}
+			_, err := fmt.Fprintf(out, "%s %s%s %s\n", v.At.Format(time.RFC3339), short(v.InstanceID), mark, sanitize(*v.Line))
+			return err
+		case v.Chunk != nil:
+			_, err := io.WriteString(out, sanitize(*v.Chunk))
+			return err
+		case event == "status":
+			if v.Error != "" {
+				_, err := fmt.Fprintf(out, "==> %s: %s\n", v.Status, sanitize(v.Error))
+				return err
+			}
+			_, err := fmt.Fprintf(out, "==> %s\n", v.Status)
+			return err
+		case event == "event" && v.Message != "":
+			_, err := fmt.Fprintf(out, "--- %s\n", sanitize(v.Message))
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(out, "%s %s\n", event, sanitize(string(data)))
+	return err
+}
+
+func short(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+// sanitize keeps terminal escape sequences out of streamed text (log lines are redacted by
+// the agent, but they are still what a container printed).
+func sanitize(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' || r >= 0x20 && r != 0x7f {
+			return r
+		}
+		return '?'
+	}, s)
+}
+
+func printJSON(b []byte, out io.Writer) error {
+	if len(b) == 0 {
+		return nil
+	}
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, b, "", "  "); err != nil {
+		return errors.New("API did not return JSON")
+	}
+	_, err := fmt.Fprintln(out, pretty.String())
+	return err
+}
