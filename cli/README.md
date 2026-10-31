@@ -60,7 +60,59 @@ berth environments --org org_example --project prj_example
 berth deploy --org org_example --service svc_example --env env_example
 ```
 
-`deploy` queues a build and prints the deployment JSON; it does not wait for the deployment to become healthy. `--ref` selects a commit SHA (7 to 40 lowercase hexadecimal characters); branch and tag names must be resolved to a SHA first. `--mode redeploy` reuses the live image and cannot be combined with `--ref`. Organization, project, service and environment values are IDs, not display names. `BERTH_ORG` supplies a default organization.
+`deploy` queues a build and prints the deployment JSON. With `--wait` it streams the build log to stderr, prints the final deployment JSON and exits non-zero unless the deployment went live; Ctrl-C stops following, not the deployment. `--ref` selects a commit SHA (7 to 40 lowercase hexadecimal characters); branch and tag names must be resolved to a SHA first. `--mode redeploy` reuses the live image and cannot be combined with `--ref`. Organization, project, service and environment values are IDs, not display names. `BERTH_ORG` supplies a default organization.
+
+### Deployments
+
+```bash
+berth deployments list --org org_example --service svc_example --env env_example --status live,failed
+```
+
+`deployments get`, `log` (`--follow` streams until the deployment finishes), `cancel` and `rollback` (`--wait` as for `deploy`) take `--deployment dep_example`.
+
+### Logs and instances
+
+```bash
+berth logs --org org_example --service svc_example --env env_example --follow
+```
+
+`--tail` (0–10000, default 200), `--since` (RFC 3339), `--instance` and `--json` narrow the output. A followed stream reconnects on its own and skips lines it already printed. `berth instances` lists a service's instances. Terminal control sequences other than colors are stripped from build and runtime logs.
+
+### Terminal
+
+```bash
+berth terminal --org org_example --service svc_example --env env_example
+```
+
+Opens a shell in the newest healthy instance (or `--instance ins_example`; `--shell sh|bash|ash`). The local terminal switches to raw mode and follows window resizes; piped stdin runs non-interactively. The remote shell's exit status becomes the CLI's.
+
+### SQL
+
+```bash
+berth sql --org org_example --service svc_database --env env_example
+```
+
+Without `--query` or `--file`, a terminal opens a `berth>` prompt (statements end with `;`, `\q` quits) and piped stdin is run as one statement. Statements are read-only unless `--write` is given; every write is confirmed by typing `yes`, or with `--yes` in scripts. Results print as a table, or the panel's JSON with `--json`.
+
+### Variables and domains
+
+```bash
+berth variables set --org org_example --env env_example --file .env
+```
+
+Values are read only from a dotenv file or stdin (`--file -`), never from arguments, and lists show metadata and the last four characters. `--service` scopes the variables to one service and `--build-time` exposes them to builds. `variables list`, `delete --variable`, `copy --from env_source --keys A,B` and `reveal --variable var_example --env env_example` complete the set; `reveal` prints the raw value so it can be piped and stores it nowhere. `domains list|add --hostname|remove --domain` manage custom domains.
+
+### Permissions for high-risk commands
+
+`terminal`, `sql` and `variables reveal` need the `terminal`, `databases:query` and `secrets:reveal` permissions, which are not requested by default and require the panel's step-up confirmation. Request them explicitly when signing in, for example:
+
+```bash
+berth login --panel https://berth.example.com --scopes "openid offline_access account:read org:read projects:read services:read logs:read deploy terminal databases:query"
+```
+
+Revoking the CLI's grant in panel settings, or its high-risk permission expiring, ends open terminal sessions immediately.
+
+### Raw API
 
 Other scoped API routes can be called explicitly:
 
@@ -86,7 +138,15 @@ berth logout
 
 Logout revokes the refresh token's grant on the panel before removing local credentials. If the panel cannot be reached, credentials are retained for a retry. You can revoke a stranded grant from the panel's signed-in CLI settings. Logging in again requires logging out first so an old grant is not silently abandoned. For a corrupt credential file or an unreachable panel, `berth logout --local` removes only the local file; it does not revoke the server grant, which must be revoked separately in panel settings.
 
-Only HTTPS panel origins are accepted, except HTTP on loopback addresses for local development. `version` prints the embedded release version; `help` lists commands. Exit status is zero on success, one on failure. This initial client does not yet implement interactive SQL, terminal sessions, log streaming, or a self-updater.
+Only HTTPS panel origins are accepted, except HTTP on loopback addresses for local development. `version` prints the embedded release version; `help` lists commands. Exit status is zero on success, one on failure (or the remote shell's status for `terminal`).
+
+## Update
+
+```bash
+berth update
+```
+
+Downloads the latest release for this OS and architecture, verifies the minisign signature on `SHA256SUMS` with the release key the panel also trusts, checks the binary's SHA-256 and atomically replaces the running executable. Nothing is installed if any check fails. `--check` only reports whether a newer release exists; `--version v0.0.40` installs a specific tag. For a private repository set `GITHUB_TOKEN` (or `GH_TOKEN`) to a token that can read its releases.
 
 ## Test
 
