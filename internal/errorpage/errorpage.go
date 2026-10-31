@@ -141,34 +141,54 @@ const pageHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>{{status}} · {{title}} · Berth</title>
+<title>{{status}}: {{code}} · Berth</title>
 <style>
-:root { color-scheme: light dark; --bg: #fbfaf9; --bg-medium: #f6f0ec; --surface: #ffffff; --border: #60200010; --title: #161616; --body: #1d1d1c; --desc: #7a6f6b; --helper: #9f928e; --shadow: 0 1px 2px rgb(60 34 20 / .04), 0 8px 24px -12px rgb(74 44 28 / .08); }
-@media (prefers-color-scheme: dark) { :root { --bg: #1d1d1c; --bg-medium: #161616; --surface: #242321; --border: #ffdcc61f; --title: #e5dcd9; --body: #dcd2ce; --desc: #ab9e9a; --helper: #877a76; --shadow: 0 1px 2px rgb(0 0 0 / .16), 0 12px 32px -16px rgb(0 0 0 / .4); } }
+:root { color-scheme: light dark; --bg: #fafafa; --fg: #171717; --muted: #666; --faint: #8f8f8f; --line: #eaeaea; --chip: #fff; --accent: #0070f3; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0a0a0a; --fg: #ededed; --muted: #a1a1a1; --faint: #7d7d7d; --line: #2e2e2e; --chip: #111; --accent: #52a8ff; } }
 * { box-sizing: border-box; }
-body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; color: var(--body); background: radial-gradient(60% 70% at 50% 0%, var(--bg-medium), transparent 75%), var(--bg);
-  font: 14px/20px system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; -webkit-font-smoothing: antialiased; }
-.card { width: 100%; max-width: 440px; background: var(--surface); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow); padding: 36px; }
-.logo { display: flex; align-items: center; gap: 8px; color: var(--title); font-size: 18px; font-weight: 500; letter-spacing: -.01em; }
-.logo svg { width: 24px; height: 24px; flex: none; }
-.status { margin: 32px 0 0; font-size: 48px; line-height: 48px; font-weight: 500; letter-spacing: -.02em; color: var(--title); font-variant-numeric: tabular-nums; }
-h1 { margin: 8px 0 0; font-size: 24px; line-height: 32px; font-weight: 500; color: var(--title); }
-.msg { margin: 4px 0 0; font-size: 15px; line-height: 22px; color: var(--desc); }
-.zh { margin: 12px 0 0; font-size: 14px; line-height: 22px; color: var(--desc); }
-.mono { margin: 24px 0 0; padding-top: 16px; border-top: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 16px; color: var(--helper); overflow-wrap: anywhere; }
+html, body { height: 100%; }
+body { margin: 0; display: flex; flex-direction: column; color: var(--fg); background: var(--bg);
+  font: 14px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; -webkit-font-smoothing: antialiased; }
+main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 48px 24px; }
+.wrap { width: 100%; max-width: 560px; }
+.head { display: flex; align-items: center; gap: 20px; }
+.status { margin: 0; padding-right: 20px; border-right: 1px solid var(--line); font-size: 32px; line-height: 48px; font-weight: 600; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+h1 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
+h1 span { display: block; color: var(--muted); font-weight: 400; font-size: 14px; }
+.msg { margin: 28px 0 0; color: var(--muted); }
+.msg span { display: block; }
+.meta { margin: 24px 0 0; border: 1px solid var(--line); border-radius: 8px; background: var(--chip); overflow: hidden;
+  font: 12px/18px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+.meta div { display: flex; gap: 16px; padding: 10px 14px; }
+.meta div + div { border-top: 1px solid var(--line); }
+.meta dt { width: 40px; flex: none; color: var(--faint); }
+.meta dd { margin: 0; overflow-wrap: anywhere; user-select: all; }
+.retry { display: inline-block; margin: 24px 0 0; color: var(--accent); text-decoration: none; font-weight: 500; }
+.retry:hover { text-decoration: underline; }
+footer { display: flex; justify-content: center; align-items: center; gap: 6px; padding: 24px; color: var(--faint); font-size: 12px; }
+footer svg { width: 14px; height: 14px; }
+@media (max-width: 480px) { .head { flex-direction: column; align-items: flex-start; gap: 8px; } .status { padding: 0; border: 0; } }
 </style>
 </head>
 <body>
-<main class="card">
-<div class="logo"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect width="24" height="24" rx="6.5" fill="currentColor" style="color: var(--title)"/><path d="M8.6 11.2V8.4a.9.9 0 0 1 .9-.9h3.2l2.6 3.7" style="stroke: var(--bg)" stroke-width="1.7" stroke-linejoin="round"/><path d="M4.9 11.2h14.2l-1.75 3.9a1.6 1.6 0 0 1-1.46.95H8.11a1.6 1.6 0 0 1-1.46-.95Z" style="fill: var(--bg)"/><path d="M4.6 18.9c1.23.85 2.47.85 3.7 0s2.47-.85 3.7 0 2.47-.85 3.7 0 2.47-.85 3.7 0" style="stroke: var(--bg)" stroke-width="1.6" stroke-linecap="round"/></svg>Berth</div>
+<main>
+<div class="wrap">
+<div class="head">
 <p class="status">{{status}}</p>
-<h1>{{title}}</h1>
-<p class="msg">{{message}}</p>
-<p class="zh">{{titleZH}} · {{messageZH}}</p>
-<p class="mono">{{code}} · {{id}}</p>
+<h1>{{title}}<span lang="zh-CN">{{titleZH}}</span></h1>
+</div>
+<p class="msg"><span>{{message}}</span><span lang="zh-CN">{{messageZH}}</span></p>
+<dl class="meta"><div><dt>Code</dt><dd>{{code}}</dd></div><div><dt>ID</dt><dd>{{id}}</dd></div></dl>
+{{retry}}</div>
 </main>
+<footer><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect width="24" height="24" rx="6.5" fill="currentColor"/><path d="M8.6 11.2V8.4a.9.9 0 0 1 .9-.9h3.2l2.6 3.7" stroke="var(--bg)" stroke-width="1.7" stroke-linejoin="round"/><path d="M4.9 11.2h14.2l-1.75 3.9a1.6 1.6 0 0 1-1.46.95H8.11a1.6 1.6 0 0 1-1.46-.95Z" fill="var(--bg)"/><path d="M4.6 18.9c1.23.85 2.47.85 3.7 0s2.47-.85 3.7 0 2.47-.85 3.7 0 2.47-.85 3.7 0" stroke="var(--bg)" stroke-width="1.6" stroke-linecap="round"/></svg>Berth</footer>
 </body>
 </html>
+`
+
+// retryHTML reloads the original URL (Traefik rewrites the path only upstream). Shown for
+// errors that a later attempt can clear.
+const retryHTML = `<a class="retry" href="">Try again · 重试 →</a>
 `
 
 func renderHTML(k Kind, id string) string {
@@ -180,5 +200,13 @@ func renderHTML(k Kind, id string) string {
 		"{{message}}", html.EscapeString(k.Message),
 		"{{code}}", html.EscapeString(k.Code),
 		"{{id}}", html.EscapeString(id),
+		"{{retry}}", retry(k),
 	).Replace(pageHTML)
+}
+
+func retry(k Kind) string {
+	if k.Status >= 500 {
+		return retryHTML
+	}
+	return ""
 }
