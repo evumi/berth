@@ -8,7 +8,8 @@ description:
 compose: |
   services:
     uptime-kuma:
-      image: louislam/uptime-kuma:2.5.7
+      # Official GHCR image, version 2.5.7; pinned by manifest digest.
+      image: ghcr.io/louislam/uptime-kuma@sha256:4b95dbe7ac5343b768f8e04e3035ccd59997872b1a35ab9b0f082d2cc279070e
       ports: ["3001"]
       volumes:
         - kuma-data:/app/data

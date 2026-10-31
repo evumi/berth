@@ -794,30 +794,6 @@ export const githubRepos: GitHubRepo[] = [
 const text = (zh: string, en: string) => ({ zh, en })
 export const templates: Template[] = [
   {
-    id: 'ghost',
-    name: 'Ghost',
-    icon: 'ghost',
-    website: 'https://ghost.org',
-    description: text('面向博客和电子报的发布平台，使用 MySQL 存储数据。', 'Publishing platform for blogs and newsletters, backed by MySQL.'),
-    services: ['ghost'],
-    database: { name: 'ghost-db', kind: 'mysql', link_to: ['ghost'] },
-    variables: [
-      { key: 'SITE_URL', description: text('站点的公开地址，例如 https://blog.example.com（Ghost 用它生成链接）。', 'Public URL of the site, e.g. https://blog.example.com.'), required: true },
-    ],
-  },
-  {
-    id: 'umami',
-    name: 'Umami',
-    icon: 'umami',
-    website: 'https://umami.is',
-    description: text('注重隐私的网站访问统计，不用 Cookie。', 'Privacy-friendly website analytics without cookies.'),
-    services: ['umami'],
-    database: { name: 'umami-db', kind: 'postgres', link_to: ['umami'] },
-    variables: [
-      { key: 'APP_SECRET', description: text('用来签名登录会话的随机密钥。', 'Random secret that signs login sessions.'), generate: 'secret', required: true },
-    ],
-  },
-  {
     id: 'evumi',
     name: 'Evumi',
     icon: 'evumi',
@@ -840,8 +816,8 @@ export const templates: Template[] = [
     description: text('兼容 Bitwarden 客户端的轻量密码管理服务。', 'Lightweight password manager compatible with Bitwarden clients.'),
     services: ['vaultwarden'],
     variables: [
-      { key: 'DOMAIN', description: text('访问地址，例如 https://vault.example.com。', 'Address, e.g. https://vault.example.com.'), required: true },
-      { key: 'ADMIN_TOKEN', description: text('进入 /admin 管理页的令牌。', 'Token for the /admin page.'), generate: 'password', required: false },
+      { key: 'DOMAIN', description: text('公开地址，留空自动使用 Berth 分配的公网地址。', 'Public URL; leave empty to use the URL assigned by Berth.'), default: '', required: false },
+      { key: 'ADMIN_TOKEN', description: text('进入 /admin 管理页的令牌，留空关闭。', 'Token for the /admin page; leave empty to disable it.'), default: '', required: false },
       { key: 'SIGNUPS_ALLOWED', description: text('是否允许任何人注册。', 'Whether anyone may sign up.'), default: 'false', required: false },
     ],
   },
@@ -860,8 +836,8 @@ export const templates: Template[] = [
       {
         key: 'VAULTS3_SECRET_KEY',
         description: text(
-          '管理员 Secret Key，即控制台密码。变量只写不读，请填写你自己保存好的值；若留空自动生成，之后可以给它设一个新值再重新部署来登录。',
-          'Admin secret key, the dashboard password. Variables are write-only, so type a value you keep. If you let Berth generate it, set a new value later and redeploy to log in.',
+          '管理员 Secret Key，即控制台密码。成员和所有者可在 Berth 变量页查看自动生成的值并登录。',
+          'Admin secret key, the dashboard password. Members and owners can reveal the generated value on the Berth variables page to sign in.',
         ),
         generate: 'password',
         required: false,
@@ -876,29 +852,6 @@ export const templates: Template[] = [
     website: 'https://uptime.kuma.pet',
     description: text('好看的自托管可用性监控，支持多种告警方式。', 'A fancy self-hosted uptime monitor with many alert channels.'),
     services: ['uptime-kuma'],
-    variables: [],
-  },
-  {
-    id: 'n8n',
-    name: 'n8n',
-    icon: 'n8n',
-    website: 'https://n8n.io',
-    description: text('可视化的工作流自动化工具，连接几百种服务。', 'Visual workflow automation that connects hundreds of services.'),
-    services: ['n8n'],
-    database: { name: 'n8n-db', kind: 'postgres', link_to: ['n8n'] },
-    variables: [
-      { key: 'N8N_ENCRYPTION_KEY', description: text('加密保存凭据用的密钥，之后不要改。', 'Encrypts stored credentials; never change it later.'), generate: 'secret', required: true },
-      { key: 'WEBHOOK_URL', description: text('外部回调用的公开地址。', 'Public URL for incoming webhooks.'), required: false },
-    ],
-  },
-  {
-    id: 'metabase',
-    name: 'Metabase',
-    icon: 'metabase',
-    website: 'https://www.metabase.com',
-    description: text('给团队用的数据看板和查询工具。', 'Dashboards and questions over your data, for the whole team.'),
-    services: ['metabase'],
-    database: { name: 'metabase-db', kind: 'postgres', link_to: ['metabase'] },
     variables: [],
   },
   {

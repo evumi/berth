@@ -219,7 +219,7 @@ func TestComposeAndTemplateQuota(t *testing.T) {
 	if r.status != 429 || r.errCode() != "quota_exceeded" || !strings.Contains(string(r.body), "limit of 3 services") {
 		t.Fatalf("compose quota: %d %s", r.status, r.body)
 	}
-	r = c.do("POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/umami", map[string]any{})
+	r = c.do("POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/evumi", map[string]any{"variables": map[string]string{"APP_URL": "https://analytics.example.com"}})
 	if r.status != 429 {
 		t.Fatalf("template quota: %d %s", r.status, r.body)
 	}
@@ -280,16 +280,24 @@ func TestEveryTemplateThroughAPI(t *testing.T) {
 		}
 	}
 	var res importResult
-	r := c.must(201, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/umami", map[string]any{}, &res)
-	if len(res.Services) != 1 || res.Database == nil || res.Database.Source.DatabaseKind != "postgres" || strings.Contains(string(r.body), "postgresql://") {
-		t.Fatalf("umami %s", r.body)
+	r := c.must(201, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/evumi", map[string]any{"variables": map[string]string{"APP_URL": "https://analytics.example.com"}}, &res)
+	if len(res.Services) != 2 || res.Database == nil || res.Database.Source.DatabaseKind != "redis" || strings.Contains(string(r.body), "redis://") {
+		t.Fatalf("evumi %s", r.body)
 	}
 	var v databaseView
 	c.must(200, "GET", "/orgs/"+w.orgA+"/services/"+res.Database.ID+"/links", nil, &v)
-	if len(v.LinkTo) != 1 || v.LinkTo[0] != res.Services[0].ID {
+	if len(v.LinkTo) != 2 {
 		t.Fatalf("links %+v", v)
 	}
-	c.must(422, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/ghost", map[string]any{}, nil) // SITE_URL required
+	for _, svc := range res.Services {
+		if v.LinkTo[0] != svc.ID && v.LinkTo[1] != svc.ID {
+			t.Fatalf("missing service link %s: %+v", svc.ID, v)
+		}
+	}
+	c.must(422, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/blog", map[string]any{}, nil) // Required email configuration.
+	for _, id := range []string{"umami", "gitea", "n8n", "ghost", "metabase"} {
+		c.must(404, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/"+id, map[string]any{}, nil)
+	}
 	c.must(422, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/memos", map[string]any{"variables": map[string]string{"NOPE": "1"}}, nil)
 	c.must(404, "POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/nope", map[string]any{}, nil)
 }

@@ -135,13 +135,13 @@ func templateIDs(ts []Template) []string {
 
 func TestRemoteFetch(t *testing.T) {
 	cs := newCatalogServer(t)
-	cs.publish(t, catalogBody(t, entry(t, "memos", "remote-memos", nil), entry(t, "n8n", "remote-n8n", nil)), nil)
+	cs.publish(t, catalogBody(t, entry(t, "memos", "remote-memos", nil), entry(t, "vaultwarden", "remote-vaultwarden", nil)), nil)
 	r := newTestRemote(t, cs, cs.url(), "", nil)
 	if err := r.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := r.Templates()
-	if strings.Join(templateIDs(got), ",") != "remote-memos,remote-n8n" {
+	if strings.Join(templateIDs(got), ",") != "remote-memos,remote-vaultwarden" {
 		t.Fatalf("templates = %v", templateIDs(got))
 	}
 	for _, tpl := range got {
@@ -177,12 +177,12 @@ func TestRemoteRejects(t *testing.T) {
 		{"path traversal", good, func(p map[string]any) { p["path"] = "../v1/catalog/" + p["sha256"].(string) + ".json" }, "path must be"},
 		{"bad commit", good, func(p map[string]any) { p["commit"] = "main; rm" }, "commit"},
 		{"unpinned image", catalogBody(t, entry(t, "memos", "remote-memos", func(m map[string]any) {
-			m["compose"] = strings.ReplaceAll(m["compose"].(string), "neosmemo/memos:0.31.0", "neosmemo/memos:latest")
+			m["compose"] = imageTag.ReplaceAllString(m["compose"].(string), "image: neosmemo/memos:latest")
 		})), nil, "pinned tag"},
 		{"unknown field", catalogBody(t, entry(t, "memos", "remote-memos", func(m map[string]any) { m["source"] = "builtin" })), nil, "not found"},
 		{"duplicate remote id", catalogBody(t, entry(t, "memos", "remote-memos", nil), entry(t, "memos", "remote-memos", nil)), nil, "duplicate id"},
-		{"bad database bind", catalogBody(t, entry(t, "n8n", "remote-n8n", func(m map[string]any) {
-			m["databases"] = []any{map[string]any{"name": "db", "kind": "postgres", "link_to": []any{"n8n"}, "bind": "sometimes"}}
+		{"bad database bind", catalogBody(t, entry(t, "vaultwarden", "remote-vaultwarden", func(m map[string]any) {
+			m["databases"] = []any{map[string]any{"name": "db", "kind": "postgres", "link_to": []any{"vaultwarden"}, "bind": "sometimes"}}
 			delete(m, "database")
 		})), nil, "bind"},
 	}
@@ -208,7 +208,7 @@ func TestRemoteRejects(t *testing.T) {
 
 func TestRemoteBuiltinIDWins(t *testing.T) {
 	cs := newCatalogServer(t)
-	cs.publish(t, catalogBody(t, entry(t, "n8n", "memos", nil), entry(t, "memos", "remote-memos", nil)), nil)
+	cs.publish(t, catalogBody(t, entry(t, "vaultwarden", "memos", nil), entry(t, "memos", "remote-memos", nil)), nil)
 	var logs bytes.Buffer
 	r := newTestRemote(t, cs, cs.url(), "", slog.New(slog.NewTextHandler(&logs, nil)))
 	if err := r.Refresh(context.Background()); err != nil {
@@ -368,7 +368,7 @@ func TestRemoteKeepsLastGoodAndCaches(t *testing.T) {
 	cs.mu.Lock()
 	cs.fail = false
 	cs.mu.Unlock()
-	cs.publish(t, catalogBody(t, entry(t, "memos", "remote-memos", nil), entry(t, "ghost", "remote-ghost", nil)), nil)
+	cs.publish(t, catalogBody(t, entry(t, "memos", "remote-memos", nil), entry(t, "vaults3", "remote-vaults3", nil)), nil)
 	if err := r2.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestAllMergesRemote(t *testing.T) {
 		t.Fatalf("get = %+v", tpl)
 	}
 	// The install holds its copy even if the catalog moves on.
-	cs.publish(t, catalogBody(t, entry(t, "n8n", "aaa-remote", nil)), nil)
+	cs.publish(t, catalogBody(t, entry(t, "vaultwarden", "aaa-remote", nil)), nil)
 	if err := r.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}

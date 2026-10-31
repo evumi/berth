@@ -19,8 +19,8 @@ variables:
     default: vaults3-admin
   - key: VAULTS3_SECRET_KEY
     description:
-      en: Admin secret key, the dashboard password. Variables are write-only, so type a value you keep. If you let Berth generate it, set a new value later and redeploy to log in.
-      zh: 管理员 Secret Key，即控制台密码。变量只写不读，请填写你自己保存好的值；若留空自动生成，之后可以给它设一个新值再重新部署来登录。
+      en: Admin secret key, the dashboard password. Members and owners can reveal the generated value on the Berth variables page to sign in.
+      zh: 管理员 Secret Key，即控制台密码。成员和所有者可在 Berth 变量页查看自动生成的值并登录，无需重设或重新部署。
     generate: password
   - key: VAULTS3_DEFAULT_BUCKETS
     description:
@@ -30,7 +30,8 @@ variables:
 compose: |
   services:
     vaults3:
-      image: eniz1806/vaults3:5.0.3
+      # Official publisher image, pinned by manifest digest.
+      image: eniz1806/vaults3@sha256:a66fea6728be66d11fe838c15643e0824b71e85acd4f224d39fe2f78cf82652a
       ports: ["9000"]
       environment:
         VAULTS3_ACCESS_KEY: ${VAULTS3_ACCESS_KEY}

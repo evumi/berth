@@ -54,7 +54,10 @@ test('a project with a cloud function cannot add another', async ({ page }) => {
 
 test('templates list no git templates', async ({ page }) => {
   await page.goto(`${PROJECT}/templates`)
-  await expect(page.getByRole('button', { name: /Ghost/ }).first()).toBeVisible()
+  await expect(page.getByRole('button', { name: /Uptime Kuma/ }).first()).toBeVisible()
+  for (const name of ['Umami', 'Gitea', 'n8n', 'Ghost', 'Metabase']) {
+    await expect(page.getByRole('button', { name: new RegExp(name) })).toHaveCount(0)
+  }
   await expect(page.getByRole('button', { name: /Blog/ })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /Image generation/ })).toHaveCount(0)
 })

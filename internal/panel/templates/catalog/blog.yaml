@@ -7,8 +7,8 @@ repo: https://github.com/evumi/berth-template-blog
 branch: main
 worker_database: libsql
 description:
-  en: A private blog with a writing studio, email sign-in, draft and published posts, and S3 image uploads. Data lives in D2.
-  zh: 带后台和邮件登录的博客，数据存在 D2
+  en: A private blog with a writing studio, email sign-in, draft and published posts, and S3 image uploads. Data lives in D2. The panel needs read access to the template GitHub repository.
+  zh: 带后台和邮件登录的博客，数据存在 D2；面板须具备模板 GitHub 仓库的读取权限
 database:
   name: d2
   kind: libsql

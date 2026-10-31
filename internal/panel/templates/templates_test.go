@@ -87,7 +87,7 @@ func setup(t *testing.T) (*memstore.Store, string, *core.Project, *core.Environm
 
 func TestCatalog(t *testing.T) {
 	all := All()
-	if len(all) != 12 {
+	if len(all) != 7 {
 		t.Fatalf("catalog has %d templates", len(all))
 	}
 	for _, tpl := range all {
@@ -203,27 +203,25 @@ func TestEveryTemplateImports(t *testing.T) {
 }
 
 func TestResolve(t *testing.T) {
-	tpl, ok := Get("ghost")
-	if !ok {
-		t.Fatal("ghost missing")
-	}
+	tpl := &Template{Variables: []Variable{{Key: "SITE_URL", Required: true}}}
 	if _, err := tpl.Resolve(nil); err == nil || !strings.Contains(err.Error(), "SITE_URL is required") {
 		t.Fatalf("required: %v", err)
 	}
 	if _, err := tpl.Resolve(map[string]string{"SITE_URL": "https://x", "NOPE": "1"}); err == nil {
 		t.Fatal("unknown variable accepted")
 	}
-	n8n, _ := Get("n8n")
-	a, err := n8n.Resolve(nil)
+	timezone := "UTC"
+	generated := &Template{Variables: []Variable{{Key: "KEY", Generate: "secret"}, {Key: "TIMEZONE", Default: &timezone}}}
+	a, err := generated.Resolve(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := n8n.Resolve(nil)
-	if len(a["N8N_ENCRYPTION_KEY"]) != 64 || a["N8N_ENCRYPTION_KEY"] == b["N8N_ENCRYPTION_KEY"] || a["GENERIC_TIMEZONE"] != "UTC" {
+	b, _ := generated.Resolve(nil)
+	if len(a["KEY"]) != 64 || a["KEY"] == b["KEY"] || a["TIMEZONE"] != "UTC" {
 		t.Fatalf("resolved = %v", a)
 	}
-	c, _ := n8n.Resolve(map[string]string{"N8N_ENCRYPTION_KEY": "mine"})
-	if c["N8N_ENCRYPTION_KEY"] != "mine" {
+	c, _ := generated.Resolve(map[string]string{"KEY": "mine"})
+	if c["KEY"] != "mine" {
 		t.Fatal("given value must win over generation")
 	}
 	if g := generate("uuid"); !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(g) {

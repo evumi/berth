@@ -8,13 +8,13 @@ description:
 variables:
   - key: ADMIN_TOKEN
     description:
-      en: Token for the /admin page; leave empty to disable it. Variables are write-only, so choose a value you keep.
-      zh: /admin 管理页面的令牌，留空则关闭该页面。变量只写不读，请填写你自己保存好的值。
+      en: Token for the /admin page; leave empty to disable it. Members and owners can reveal the saved variable in Berth.
+      zh: /admin 管理页面的令牌，留空则关闭该页面。成员和所有者可在 Berth 变量页查看已保存的值。
     default: ""
   - key: DOMAIN
     description:
-      en: Public URL, e.g. https://vault.example.com (needed for attachments and WebAuthn).
-      zh: 公开地址，例如 https://vault.example.com（附件和 WebAuthn 需要）。
+      en: Public URL, e.g. https://vault.example.com. Leave empty to use the public URL assigned by Berth.
+      zh: 公开地址，例如 https://vault.example.com。留空时自动使用 Berth 分配的公网地址。
     default: ""
   - key: SIGNUPS_ALLOWED
     description:
@@ -24,7 +24,10 @@ variables:
 compose: |
   services:
     vaultwarden:
-      image: vaultwarden/server:1.37.4
+      # Official GHCR image, version 1.37.4; pinned by manifest digest.
+      image: ghcr.io/dani-garcia/vaultwarden@sha256:efb3cde962015fcc036b2ea625242248611943b27212ebf4392841fb30fad055
+      # An empty DOMAIN overrides Vaultwarden's default and prevents startup.
+      command: ["/bin/sh", "-c", 'export DOMAIN="$${DOMAIN:-$$BERTH_PUBLIC_URL}"; exec /start.sh']
       ports: ["80"]
       environment:
         ADMIN_TOKEN: ${ADMIN_TOKEN}

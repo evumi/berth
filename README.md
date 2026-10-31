@@ -12,7 +12,7 @@
 
 ## 能做什么
 
-- **部署来源**：GitHub 仓库（有 Dockerfile 就用，没有就用 Railpack 自动识别）、Docker 镜像、docker-compose 导入、9 个开源应用模板（Umami、n8n、Uptime Kuma、Gitea、Ghost、Vaultwarden、Metabase、Memos、VaultS3）。
+- **部署来源**：GitHub 仓库（有 Dockerfile 就用，没有就用 Railpack 自动识别）、Docker 镜像、docker-compose 导入、7 个内置模板（Blog、Image Studio、Evumi、Uptime Kuma、Vaultwarden、Memos、VaultS3），另支持远程模板目录。
 - **不停机**：所有类型都是"新版本健康检查通过后再切流量"，支持蓝绿（默认）、滚动、金丝雀；有状态服务用先停后起。失败自动回滚，可以一键回到任意历史版本。
 - **PR 预览**：连上 GitHub App 后，每个 PR 一个独立环境和地址，PR 里自动评论链接；fork 来的 PR 要成员批准才部署；默认 24 小时无成功访问后删除容器和数据，保留配置；点击恢复后重新创建空数据，访问链接不会自动分配资源。预览变量独立，默认不继承生产变量。
 - **数据库**：Postgres / MySQL / Redis / MongoDB / libSQL，部署项目时选择是否添加；凭据自动生成，连接地址注入到关联的服务；每天备份到 S3。

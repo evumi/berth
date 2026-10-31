@@ -3235,7 +3235,7 @@ A compose template may declare more than one managed database (`internal/panel/t
 `Template.Databases`, each a `{name, kind, replicas, link_to, env_prefix, bind}`). The legacy
 singular `database` field still works unchanged: `load` normalizes it into a one-entry
 `Databases` with `env_prefix: DB, bind: new`, so every installer reads only `Databases` and the
-12 original catalog templates install identically (same services, same `DB_HOST`/`DB_PORT`/
+existing catalog templates retain their installation semantics (same services, same `DB_HOST`/`DB_PORT`/
 `DB_USER`/`DB_PASSWORD`/`DB_NAME`/`DB_URL`). `env_prefix` is a unique, uppercase identifier per
 template that must not collide with a declared `variables`/`project_variables` key (or that
 key's own derived `_HOST`/.../`_DB` suffix). `bind` is `new` (install always creates a fresh
