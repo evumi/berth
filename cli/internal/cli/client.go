@@ -92,7 +92,7 @@ func (c *client) do(ctx context.Context, h *http.Client, method, path string, q 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("API request failed; check the panel connection")
+		return nil, errUnreachable
 	}
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
 		return res, nil
@@ -100,6 +100,18 @@ func (c *client) do(ctx context.Context, h *http.Client, method, path string, q 
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	return nil, apiError(res, b, token)
+}
+
+var errUnreachable = errors.New("API request failed; check the panel connection")
+
+// retryable reports whether reopening a stream may succeed later: the panel was unreachable,
+// overloaded or restarting. Authorization and validation failures are final.
+func retryable(err error) bool {
+	var s *apiStatusError
+	if errors.As(err, &s) {
+		return s.Status >= 500 || s.Status == http.StatusTooManyRequests
+	}
+	return errors.Is(err, errUnreachable)
 }
 
 // apiStatusError is a non-2xx answer; Status lets callers tell retryable failures apart.

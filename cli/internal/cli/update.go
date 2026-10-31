@@ -42,10 +42,9 @@ func updateFlags(fs *flag.FlagSet, o *opts) {
 }
 
 type ghRelease struct {
-	TagName    string `json:"tag_name"`
-	Draft      bool   `json:"draft"`
-	Prerelease bool   `json:"prerelease"`
-	Assets     []struct {
+	TagName string `json:"tag_name"`
+	Draft   bool   `json:"draft"`
+	Assets  []struct {
 		ID   int64  `json:"id"`
 		Name string `json:"name"`
 		Size int64  `json:"size"`
@@ -80,16 +79,17 @@ func runUpdate(ctx context.Context, c *client, o *opts) error {
 	if json.Unmarshal(b, &rel) != nil || !releaseTag.MatchString(rel.TagName) || rel.Draft {
 		return errors.New("GitHub returned an unexpected release")
 	}
-	newer := o.version != "" || newerVersion(rel.TagName, currentVersion)
+	newer := newerVersion(rel.TagName, currentVersion)
 	if o.check {
-		if newer && rel.TagName != currentVersion {
+		if newer {
 			fmt.Fprintf(c.out, "%s is available (installed: %s). Run berth update.\n", rel.TagName, currentVersion)
 		} else {
-			fmt.Fprintf(c.out, "berth %s is up to date.\n", currentVersion)
+			fmt.Fprintf(c.out, "berth %s is up to date (release %s).\n", currentVersion, rel.TagName)
 		}
 		return nil
 	}
-	if !newer || rel.TagName == currentVersion {
+	// An explicit --version may also go back to an older release.
+	if rel.TagName == currentVersion || (o.version == "" && !newer) {
 		fmt.Fprintf(c.out, "berth %s is up to date.\n", currentVersion)
 		return nil
 	}
@@ -98,20 +98,17 @@ func runUpdate(ctx context.Context, c *client, o *opts) error {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	asset := func(n string) (int64, int64, error) {
-		for _, a := range rel.Assets {
-			if a.Name == n {
-				return a.ID, a.Size, nil
-			}
-		}
-		return 0, 0, fmt.Errorf("release %s has no %s", rel.TagName, n)
-	}
 	download := func(n string, limit int64) ([]byte, error) {
-		id, _, err := asset(n)
-		if err != nil {
-			return nil, err
+		for _, a := range rel.Assets {
+			if a.Name != n {
+				continue
+			}
+			if a.Size > limit {
+				return nil, fmt.Errorf("release file %s is larger than expected", n)
+			}
+			return ghGet(ctx, gh, token, "/repos/"+releaseRepo+"/releases/assets/"+strconv.FormatInt(a.ID, 10), "application/octet-stream", limit)
 		}
-		return ghGet(ctx, gh, token, "/repos/"+releaseRepo+"/releases/assets/"+strconv.FormatInt(id, 10), "application/octet-stream", limit)
+		return nil, fmt.Errorf("release %s has no %s", rel.TagName, n)
 	}
 	sums, err := download("SHA256SUMS", 1<<20)
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/coder/websocket"
 	"golang.org/x/term"
@@ -21,7 +22,9 @@ import (
 // ExitError carries a remote process's exit status to the CLI's own.
 type ExitError struct{ Code int }
 
-func (e *ExitError) Error() string { return fmt.Sprintf("remote process exited with status %d", e.Code) }
+func (e *ExitError) Error() string {
+	return fmt.Sprintf("remote process exited with status %d", e.Code)
+}
 
 func terminalFlags(fs *flag.FlagSet, o *opts) {
 	withServiceEnv(fs, o)
@@ -137,6 +140,8 @@ func runTerminal(ctx context.Context, c *client, o *opts) error {
 		defer writeMu.Unlock()
 		return conn.Write(ctx, typ, b)
 	}
+	// Set when sending input failed, so the cancel that follows is not mistaken for Ctrl-C.
+	var inputLost atomic.Bool
 	go func() {
 		// The panel closes sockets with input frames over 64 KiB.
 		buf := make([]byte, 32<<10)
@@ -144,6 +149,7 @@ func runTerminal(ctx context.Context, c *client, o *opts) error {
 			n, err := c.in.Read(buf)
 			if n > 0 {
 				if write(websocket.MessageBinary, buf[:n]) != nil {
+					inputLost.Store(true)
 					cancel()
 					return
 				}
@@ -186,6 +192,8 @@ func runTerminal(ctx context.Context, c *client, o *opts) error {
 					return &ExitError{Code: exitCode}
 				}
 				return nil
+			case inputLost.Load():
+				return errors.New("terminal connection lost")
 			case status == websocket.StatusNormalClosure || ctx.Err() != nil:
 				return nil
 			case status == websocket.StatusMessageTooBig:
@@ -200,9 +208,9 @@ func runTerminal(ctx context.Context, c *client, o *opts) error {
 			continue
 		}
 		var m struct {
-			Type    string `json:"type"`
+			Type    string          `json:"type"`
 			Code    json.RawMessage `json:"code"`
-			Message string `json:"message"`
+			Message string          `json:"message"`
 		}
 		if json.Unmarshal(b, &m) != nil {
 			continue

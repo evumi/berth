@@ -112,7 +112,7 @@ type command struct {
 
 var commands = map[string]command{
 	"login":        {flags: loginFlags, run: runLogin},
-	"logout":       {flags: func(fs *flag.FlagSet, o *opts) { fs.BoolVar(&o.local, "local", false, "Remove local credentials without server revocation (recovery only)") }, run: runLogout},
+	"logout":       {flags: logoutFlags, run: runLogout},
 	"whoami":       {run: func(ctx context.Context, c *client, _ *opts) error { return c.print(ctx, "GET", "/me", nil, nil) }},
 	"projects":     {flags: orgFlag, run: runProjects},
 	"services":     {flags: withProject, run: runProjectList("services")},
@@ -211,6 +211,10 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		c.panel, c.s = normalized, store{dir: o.dir}
 	}
 	return cmd.run(ctx, c, o)
+}
+
+func logoutFlags(fs *flag.FlagSet, o *opts) {
+	fs.BoolVar(&o.local, "local", false, "Remove local credentials without server revocation (recovery only)")
 }
 
 // Flag sets shared by several commands.

@@ -75,6 +75,9 @@ func (c *client) startDeployment(ctx context.Context, o *opts, path string, body
 	}
 	fmt.Fprintf(c.err, "Deployment %s queued; following its log (Ctrl-C stops following, not the deployment).\n", dep.ID)
 	status, msg, err := c.followDeployment(ctx, o.org, dep.ID, c.err)
+	if c.stoppedFollowing(ctx, err, dep.ID) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -105,7 +108,16 @@ func (c *client) followDeployment(ctx context.Context, org, dep string, w io.Wri
 		progressed := false
 		res, err := c.do(ctx, c.sh, "GET", "/orgs/"+org+"/deployments/"+dep+"/stream", nil, nil, "text/event-stream")
 		if err != nil {
-			return "", "", err
+			if !retryable(err) {
+				return "", "", err
+			}
+			if failures++; failures > 5 {
+				return "", "", errors.New("lost the deployment stream; check it with berth deployments get")
+			}
+			if err := sleep(ctx, backoff(failures)); err != nil {
+				return "", "", err
+			}
+			continue
 		}
 		err = readSSE(res.Body, func(ev sseEvent) error {
 			progressed = true
@@ -140,9 +152,10 @@ func (c *client) followDeployment(ctx context.Context, org, dep string, w io.Wri
 		})
 		res.Body.Close()
 		if err == nil && terminalStatus[status] {
-			// A finished deployment's stream carries only its status; print the stored log.
-			if printed == 0 {
-				if err := c.printBuildLog(ctx, org, dep, w); err != nil {
+			// A finished deployment's stream carries only its status, also when it finished
+			// while the stream was down; print the part of the stored log not shown yet.
+			if seen == 0 {
+				if err := c.printBuildLog(ctx, org, dep, w, printed); err != nil {
 					return "", "", err
 				}
 			}
@@ -231,6 +244,9 @@ func runDeploymentLog(ctx context.Context, c *client, o *opts) error {
 	}
 	if o.follow {
 		status, msg, err := c.followDeployment(ctx, o.org, o.deployment, c.out)
+		if c.stoppedFollowing(ctx, err, o.deployment) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -242,10 +258,12 @@ func runDeploymentLog(ctx context.Context, c *client, o *opts) error {
 		}
 		return nil
 	}
-	return c.printBuildLog(ctx, o.org, o.deployment, c.out)
+	return c.printBuildLog(ctx, o.org, o.deployment, c.out, 0)
 }
 
-func (c *client) printBuildLog(ctx context.Context, org, dep string, w io.Writer) error {
+// printBuildLog prints the stored deployment log from byte offset skip on; the offset counts
+// the raw log, as streamed build_log chunks do.
+func (c *client) printBuildLog(ctx context.Context, org, dep string, w io.Writer, skip int) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	res, err := c.do(ctx, c.h, "GET", "/orgs/"+org+"/deployments/"+dep+"/build-log", nil, nil, "text/plain")
@@ -257,8 +275,21 @@ func (c *client) printBuildLog(ctx context.Context, org, dep string, w io.Writer
 	if err != nil {
 		return errors.New("could not read the deployment log")
 	}
-	_, err = io.WriteString(w, cleanText(string(b)))
+	if skip >= len(b) {
+		return nil
+	}
+	_, err = io.WriteString(w, cleanText(string(b[skip:])))
 	return err
+}
+
+// stoppedFollowing reports whether err is the user's Ctrl-C, which stops following a
+// deployment but not the deployment itself.
+func (c *client) stoppedFollowing(ctx context.Context, err error, dep string) bool {
+	if !errors.Is(err, context.Canceled) || ctx.Err() == nil {
+		return false
+	}
+	fmt.Fprintf(c.err, "\nStopped following; deployment %s continues. Check it with berth deployments get.\n", dep)
+	return true
 }
 
 // Runtime logs and instances.
@@ -304,15 +335,27 @@ func runLogs(ctx context.Context, c *client, o *opts) error {
 	}
 	tail := o.tail
 	// Nodes apply since with whole-second precision, so a reconnect repeats the rest of the
-	// last second; lines of that second already printed are skipped.
-	var lastSecond time.Time
-	printedInSecond := map[string]bool{}
+	// last second; lines of that second already printed are skipped. Instances stream
+	// independently, so each one keeps its own position.
+	cursors := map[string]*logCursor{}
 	failures := 0
 	for {
 		q := url.Values{"environment": {o.env}, "tail": {strconv.Itoa(tail)}, "follow": {follow}, "instance": {o.instance}, "since": {since}}
 		res, err := c.do(ctx, c.sh, "GET", "/orgs/"+o.org+"/services/"+o.service+"/logs", q, nil, "text/event-stream")
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return nil
+			}
+			if !o.follow || !retryable(err) {
+				return err
+			}
+			if failures++; failures > 10 {
+				return errors.New("lost the log stream")
+			}
+			if sleep(ctx, backoff(failures)) != nil {
+				return nil
+			}
+			continue
 		}
 		progressed := false
 		err = readSSE(res.Body, func(ev sseEvent) error {
@@ -324,21 +367,15 @@ func runLogs(ctx context.Context, c *client, o *opts) error {
 			if json.Unmarshal(ev.data, &l) != nil {
 				return nil
 			}
-			at, perr := time.Parse(time.RFC3339Nano, l.At)
-			if perr == nil {
-				sec := at.Truncate(time.Second)
-				key := l.InstanceID + "\x00" + l.At + "\x00" + l.Line
-				switch {
-				case sec.Before(lastSecond):
-					return nil
-				case sec.After(lastSecond):
-					lastSecond = sec
-					clear(printedInSecond)
-				case printedInSecond[key]:
+			if at, perr := time.Parse(time.RFC3339Nano, l.At); perr == nil {
+				cur := cursors[l.InstanceID]
+				if cur == nil {
+					cur = &logCursor{printed: map[string]bool{}}
+					cursors[l.InstanceID] = cur
+				}
+				if !cur.admit(at, l.At+"\x00"+l.Line) {
 					return nil
 				}
-				printedInSecond[key] = true
-				since = l.At
 			}
 			return writeLogLine(c.out, l, ev.data, o.jsonOut)
 		})
@@ -358,13 +395,47 @@ func runLogs(ctx context.Context, c *client, o *opts) error {
 		if failures++; failures > 10 {
 			return errors.New("lost the log stream")
 		}
-		if since != "" {
+		// Resume from the instance that is furthest behind; the others skip what they showed.
+		var oldest time.Time
+		for _, cur := range cursors {
+			if oldest.IsZero() || cur.last.Before(oldest) {
+				oldest = cur.last
+			}
+		}
+		if !oldest.IsZero() {
+			since = oldest.Format(time.RFC3339Nano)
 			tail = 10000 // fill the gap since the last line shown
 		}
 		if err := sleep(ctx, backoff(failures)); err != nil {
 			return nil
 		}
 	}
+}
+
+// logCursor is one instance's position in a log stream.
+type logCursor struct {
+	last    time.Time       // newest line shown
+	second  time.Time       // its whole second
+	printed map[string]bool // lines of that second already shown
+}
+
+// admit reports whether a line is new for this instance and records it.
+func (c *logCursor) admit(at time.Time, key string) bool {
+	sec := at.Truncate(time.Second)
+	switch {
+	case sec.Before(c.second):
+		return false
+	case sec.After(c.second):
+		c.second = sec
+		clear(c.printed)
+	case c.printed[key]:
+		return false
+	}
+	c.printed[key] = true
+	if at.After(c.last) {
+		c.last = at
+	}
+	return true
 }
 
 func writeLogLine(w io.Writer, l logLine, raw []byte, asJSON bool) error {

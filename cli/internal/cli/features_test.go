@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -18,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 	minisign "github.com/jedisct1/go-minisign"
@@ -355,5 +357,170 @@ func TestUpdate(t *testing.T) {
 				t.Errorf("left temp files: %v", entries)
 			}
 		})
+	}
+}
+
+func TestLogsInstancesAndReconnect(t *testing.T) {
+	var queries []string
+	_, _, err := runWith(t, func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.RawQuery)
+		switch len(queries) {
+		case 1: // the panel is restarting
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2: // instance A's history arrives before instance B's older one
+			sse(w, "log", `{"instance_id":"a","at":"2026-10-31T10:00:01.5Z","line":"a1"}`,
+				"log", `{"instance_id":"b","at":"2026-10-31T10:00:00.2Z","line":"b1"}`)
+		case 3: // resumes from B, the instance furthest behind; A's line comes again
+			sse(w, "log", `{"instance_id":"a","at":"2026-10-31T10:00:01.5Z","line":"a1"}`,
+				"log", `{"instance_id":"b","at":"2026-10-31T10:00:00.2Z","line":"b1"}`,
+				"log", `{"instance_id":"b","at":"2026-10-31T10:00:00.7Z","line":"b2"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}, "", "logs", "--org", "org_a", "--service", "svc_a", "--follow")
+	var status *apiStatusError
+	if !errors.As(err, &status) || status.Status != 404 {
+		t.Fatalf("err %v", err)
+	}
+	if len(queries) != 4 || !strings.Contains(queries[2], "since=2026-10-31T10%3A00%3A00.2Z") || !strings.Contains(queries[2], "tail=10000") {
+		t.Errorf("queries %q", queries)
+	}
+}
+
+func TestLogsInstancesOutput(t *testing.T) {
+	out, _, err := runWith(t, func(w http.ResponseWriter, r *http.Request) {
+		sse(w, "log", `{"instance_id":"a","at":"2026-10-31T10:05:00Z","line":"a1"}`,
+			"log", `{"instance_id":"b","at":"2026-10-31T10:04:00Z","line":"b1"}`,
+			"log", `{"instance_id":"b","at":"2026-10-31T10:04:00Z","line":"b1"}`,
+			"log", `{"instance_id":"b","at":"2026-10-31T10:04:00Z","line":"b2"}`)
+	}, "", "logs", "--org", "org_a", "--service", "svc_a")
+	if err != nil || out != "a1\nb1\nb2\n" {
+		t.Errorf("%q %v", out, err)
+	}
+}
+
+func TestDeploymentLogTailAfterReconnect(t *testing.T) {
+	streams := 0
+	out, _, err := runWith(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/orgs/org_a/deployments/dep_1/stream":
+			switch streams++; streams {
+			case 1:
+				w.WriteHeader(http.StatusBadGateway)
+			case 2: // drops mid-build
+				sse(w, "status", `{"status":"building"}`, "build_log", `{"chunk":"step 1\n"}`)
+			default: // finished while the stream was down
+				sse(w, "status", `{"status":"failed","error":"exit 1"}`)
+			}
+		case "/api/v1/orgs/org_a/deployments/dep_1/build-log":
+			io.WriteString(w, "step 1\nstep 2 boom\n")
+		}
+	}, "", "deployments", "log", "--org", "org_a", "--deployment", "dep_1", "--follow")
+	if out != "step 1\nstep 2 boom\n" || err == nil || !strings.Contains(err.Error(), "failed") {
+		t.Errorf("%q %v", out, err)
+	}
+}
+
+func TestDeployWaitCtrlC(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/orgs/org_a/services/svc_a/deployments":
+			io.WriteString(w, `{"id":"dep_1"}`)
+		default:
+			sse(w, "build_log", `{"chunk":"step 1\n"}`)
+			w.(http.Flusher).Flush()
+			cancel() // the user presses Ctrl-C
+			<-r.Context().Done()
+		}
+	})
+	s := store{dir: t.TempDir()}
+	seed(t, s, server.URL, false)
+	var errOut bytes.Buffer
+	err := Run(ctx, []string{"deploy", "--org", "org_a", "--service", "svc_a", "--env", "env_a", "--wait", "--panel", server.URL, "--config-dir", s.dir}, io.Discard, &errOut, "test")
+	if err != nil || !strings.Contains(errOut.String(), "Stopped following; deployment dep_1 continues") {
+		t.Errorf("%v %q", err, errOut.String())
+	}
+}
+
+func TestSQLPromptCtrlC(t *testing.T) {
+	r, w := io.Pipe()
+	defer w.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &client{out: io.Discard, err: io.Discard}
+	done := make(chan error, 1)
+	go func() {
+		done <- c.sqlPrompt(ctx, &opts{service: "svc_a"}, &lineReader{r: bufio.NewReader(r)}, func(string) error { return nil })
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("err %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("prompt ignored Ctrl-C while waiting for input")
+	}
+}
+
+func TestPrintTableWide(t *testing.T) {
+	var b bytes.Buffer
+	name, long := "张三", strings.Repeat("宽", 40)
+	printTable(&b, []string{"name", "id"}, [][]*string{{&name, &name}, {&long, &name}})
+	lines := strings.Split(strings.TrimSuffix(b.String(), "\n"), "\n")
+	// Every separator sits in the same terminal column.
+	col := displayWidth(lines[0][:strings.Index(lines[0], "|")])
+	for _, l := range lines[2:] {
+		if got := displayWidth(l[:strings.Index(l, "|")]); got != col {
+			t.Errorf("%q: separator at %d, want %d", l, got, col)
+		}
+	}
+	if col > 61 {
+		t.Errorf("wide cell not cut: %d", col)
+	}
+}
+
+func TestUpdateCheckAndSize(t *testing.T) {
+	server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/evumi/berth/releases/tags/v0.0.1":
+			io.WriteString(w, `{"tag_name":"v0.0.1","assets":[]}`)
+		case "/repos/evumi/berth/releases/latest":
+			io.WriteString(w, `{"tag_name":"v0.0.41","assets":[{"id":1,"name":"SHA256SUMS","size":999999999}]}`)
+		default:
+			t.Errorf("downloaded %s", r.URL.Path)
+		}
+	})
+	old := githubAPI
+	githubAPI = server.URL
+	t.Cleanup(func() { githubAPI = old })
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+	var out bytes.Buffer
+	if err := Run(context.Background(), []string{"update", "--check", "--version", "v0.0.1"}, &out, io.Discard, "v0.0.40"); err != nil || !strings.Contains(out.String(), "up to date") {
+		t.Errorf("%q %v", out.String(), err)
+	}
+	if err := Run(context.Background(), []string{"update"}, io.Discard, io.Discard, "v0.0.40"); err == nil || !strings.Contains(err.Error(), "larger than expected") {
+		t.Errorf("err %v", err)
+	}
+}
+
+func TestRetryable(t *testing.T) {
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{errUnreachable, true},
+		{&apiStatusError{Status: 502}, true},
+		{&apiStatusError{Status: 429}, true},
+		{&apiStatusError{Status: 401}, false},
+		{&apiStatusError{Status: 404}, false},
+		{context.Canceled, false},
+	}
+	for _, c := range cases {
+		if got := retryable(c.err); got != c.want {
+			t.Errorf("retryable(%v) = %v", c.err, got)
+		}
 	}
 }
