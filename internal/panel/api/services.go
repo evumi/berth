@@ -302,11 +302,15 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if err := s.checkQuota(ctx, os, &next, false); err != nil {
-		s.writeError(w, r, err)
-		return
+	// The check compares against the stored version, so it and the write are one step per
+	// org: two concurrent edits cannot both pass against the same totals.
+	unlock := lockQuota(os.OrgID())
+	err = s.checkQuota(ctx, os, &next, false)
+	if err == nil {
+		err = os.UpdateService(ctx, &next)
 	}
-	if err := os.UpdateService(ctx, &next); err != nil {
+	unlock()
+	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}

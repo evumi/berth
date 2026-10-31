@@ -37,6 +37,8 @@ type orgCapacity struct {
 	Allocatable    capacity.Resources `json:"allocatable"`
 	EligibleNodes  int                `json:"eligible_nodes"`
 	UnknownNodes   int                `json:"unknown_nodes"`
+	Planning       capacity.Resources `json:"planning"`
+	PlanningNodes  int                `json:"planning_nodes"`
 	ReservePercent int                `json:"reserve_percent"`
 }
 
@@ -68,12 +70,15 @@ func (s *server) orgQuota(w http.ResponseWriter, r *http.Request) {
 	// Resolve both values from one inventory so they cannot describe different node states.
 	q := s.quotaChecker()
 	c := snapshot.Summary
-	defaults := core.Org{MaxMemoryMB: c.Allocatable.MemoryMB, MaxCPUMilli: c.Allocatable.CPUMilli}
+	// The inherited budget is the planning capacity (as enforced); allocatable is what can
+	// take new work right now.
+	defaults := core.Org{MaxMemoryMB: c.Planning.MemoryMB, MaxCPUMilli: c.Planning.CPUMilli}
 	writeJSON(w, http.StatusOK, quotaView{
 		CPUAccounting: q.CPUAccounting(o),
 		Limits:        limitsView(q.LimitsFor(o, defaults)), Defaults: limitsView(q.LimitsFor(&core.Org{}, defaults)), Usage: u,
 		Capacity: orgCapacity{At: snapshot.At, Hardware: c.Hardware, Reserved: c.Reserved, Allocatable: c.Allocatable,
-			EligibleNodes: c.EligibleNodes, UnknownNodes: c.UnknownNodes, ReservePercent: c.ReservePercent},
+			EligibleNodes: c.EligibleNodes, UnknownNodes: c.UnknownNodes, Planning: c.Planning, PlanningNodes: c.PlanningNodes,
+			ReservePercent: c.ReservePercent},
 	})
 }
 

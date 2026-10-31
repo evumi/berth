@@ -69,14 +69,32 @@ func TestCapacityFollowsEligibleWorkers(t *testing.T) {
 			t.Fatalf("%s reason = %q", id, byID[id].Reason)
 		}
 	}
+	// The planning budget keeps in-service workers whatever their connection state: "a",
+	// "b" and the disconnected "offline" (9999 → 8999 MiB / 9999 → 8999 m); not pending,
+	// ingress-only, excluded (being removed) or unreported nodes.
+	if snap.Summary.Planning != (Resources{5400 + 8999, 6173 + 8999}) || snap.Summary.PlanningNodes != 3 {
+		t.Fatalf("planning: %+v / %d", snap.Summary.Planning, snap.Summary.PlanningNodes)
+	}
+	// A worker that disconnects keeps its share of the inherited budget; one that is removed
+	// or taken offline by an admin does not.
 	first.Status = core.NodeOffline
 	putNode(t, st, first)
 	if err := st.System().DeleteNode(ctx, "b"); err != nil {
 		t.Fatal(err)
 	}
 	q, err = svc.Defaults(ctx)
+	if err != nil || q.MaxCPUMilli != 1800+8999 || q.MaxMemoryMB != 3132+8999 {
+		t.Fatalf("disconnected/removed capacity = %+v, %v", q, err)
+	}
+	if err := st.System().SetNodeOffline(ctx, "offline", core.NodeOfflineDone, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.System().SetNodeOffline(ctx, "a", core.NodeOfflineMoving, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	q, err = svc.Defaults(ctx)
 	if err != nil || q.MaxCPUMilli != 0 || q.MaxMemoryMB != 0 {
-		t.Fatalf("offline/removed capacity = %+v, %v", q, err)
+		t.Fatalf("taken-offline capacity = %+v, %v", q, err)
 	}
 }
 

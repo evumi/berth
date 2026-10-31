@@ -41,9 +41,15 @@ export function mockNodeResources(): NodeResourceList {
       capacity_reported_at: n.capacity_reported_at ?? null,
     }
   })
-  const summary: NodeResourceList['summary'] = { cpu_limit_milli: 0, hardware: zero(), reserved: zero(), allocatable: zero(), allocated: zero(), available: zero(), eligible_nodes: 0, unknown_nodes: 0, reserve_percent: 10 }
+  const summary: NodeResourceList['summary'] = { cpu_limit_milli: 0, hardware: zero(), reserved: zero(), allocatable: zero(), allocated: zero(), available: zero(), eligible_nodes: 0, unknown_nodes: 0, planning: { cpu_milli: 0, memory_mb: 0 }, planning_nodes: 0, reserve_percent: 10 }
   for (const n of items) {
     if (n.hardware.cpu_milli == null || n.hardware.memory_mb == null) summary.unknown_nodes++
+    // Planning keeps in-service workers whatever their connection state (as the panel does).
+    else if (n.worker && n.status !== 'pending' && n.id !== 'node_excluded') {
+      summary.planning_nodes!++
+      summary.planning!.cpu_milli += n.allocatable.cpu_milli ?? 0
+      summary.planning!.memory_mb += n.allocatable.memory_mb ?? 0
+    }
     if (!n.schedulable) continue
     summary.eligible_nodes++
     summary.cpu_limit_milli! += n.cpu_limit_milli || 0
@@ -58,7 +64,7 @@ export function mockNodeResources(): NodeResourceList {
 export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
   const snapshot = mockNodeResources()
   const { allocated: _allocated, available: _available, cpu_limit_milli: _limits, ...capacity } = snapshot.summary
-  const defaults = { max_services: 50, max_previews: 10, max_cpu_milli: capacity.allocatable.cpu_milli, max_memory_mb: capacity.allocatable.memory_mb }
+  const defaults = { max_services: 50, max_previews: 10, max_cpu_milli: capacity.planning!.cpu_milli, max_memory_mb: capacity.planning!.memory_mb }
   if (scenario === 'custom') { defaults.max_memory_mb = 6144; defaults.max_cpu_milli = 2750 }
   const services = F.services.filter((s) => s.org_id === org.id)
   const usage = services.reduce((u, s) => ({ ...u, services: u.services + 1, cpu_request_milli: u.cpu_request_milli + Math.max(1, s.replicas) * cpuRequest(s.resources), cpu_milli: u.cpu_milli + Math.max(1, s.replicas) * s.resources.cpu_milli, memory_mb: u.memory_mb + Math.max(1, s.replicas) * s.resources.memory_mb }), { services: 0, cpu_request_milli: 0, cpu_milli: 0, memory_mb: 0, previews: F.environments.filter((e) => e.org_id === org.id && e.kind === 'preview' && e.status !== 'deleted').length })

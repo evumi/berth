@@ -1612,7 +1612,7 @@ on('POST', '/orgs/:org/services/:s/deployments', (m, b) => {
   const s = F.services.find((x) => x.id === m[2])
   if (!s) return err(404, 'not_found', 'service not found')
   if (quotaFull)
-    return err(429, 'quota_exceeded', `cannot deploy ${s.name}: the org's services use 34816 MB of memory; the limit is 32768 MB. Reduce replicas or memory limits`)
+    return err(429, 'quota_exceeded', `cannot deploy ${s.name}: the org's configured memory limits total 34816 MB (replicas x memory limit, not memory in use). Reduce replicas or memory limits; the team limit is 32768 MB`)
   const d = createDeployment(s, b.environment_id, 'manual')
   return json(201, d)
 })

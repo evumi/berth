@@ -62,14 +62,17 @@ export function quotaText(t: Messages, msg: string): string | undefined {
   const q = t.quota.errors
   let m = /limit of (\d+) services \(it has (\d+); this would add (\d+)\)/.exec(msg)
   if (m) return q.services(+m[1]!, +m[2]!, +m[3]!)
-  m = /services would use (\d+) MB of memory .*the limit is (\d+) MB/.exec(msg)
-  if (m) return q.memory(+m[1]!, +m[2]!)
-  m = /services would use (\d+) millicores .*the limit is (\d+)/.exec(msg)
-  if (m) return q.cpu(+m[1]!, +m[2]!)
-  m = /cannot deploy (.+?): the org's services use (\d+) MB of memory; the limit is (\d+) MB/.exec(msg)
+  // No known worker capacity is not a team using up its quota (current panels).
+  if (/no worker with a known capacity is registered/.test(msg)) return q.noCapacity
+  // Current panels say "configured ... total"; older ones "services would use" / "services use".
+  m = /cannot deploy (.+?): the org's (?:configured memory limits total|services use) (\d+) MB.*(?:team limit|the limit) is (\d+) MB/.exec(msg)
   if (m) return q.deployMemory(m[1]!, +m[2]!, +m[3]!)
-  m = /cannot deploy (.+?): the org's services use (\d+) millicores; the limit is (\d+)/.exec(msg)
+  m = /cannot deploy (.+?): the org's (?:configured CPU totals|services use) (\d+) millicores.*(?:team limit|the limit) is (\d+)/.exec(msg)
   if (m) return q.deployCpu(m[1]!, +m[2]!, +m[3]!)
+  m = /(?:configured memory limits would total|services would use) (\d+) MB.*(?:team limit|the limit) is (\d+) MB/.exec(msg)
+  if (m) return q.memory(+m[1]!, +m[2]!)
+  m = /(?:configured CPU would total|services would use) (\d+) millicores.*(?:team limit|the limit) is (\d+)/.exec(msg)
+  if (m) return q.cpu(+m[1]!, +m[2]!)
   m = /cannot deploy (.+?): the org has (\d+) services; the limit is (\d+)/.exec(msg)
   if (m) return q.deployServices(m[1]!, +m[2]!, +m[3]!)
   m = /limit of (\d+) preview environments/.exec(msg)
@@ -81,7 +84,8 @@ export function errorText(t: Messages, err: unknown): string {
   if (err instanceof ApiError) {
     if (err.code === 'quota_exceeded') {
       const q = quotaText(t, err.message)
-      if (q) return `${q} ${t.quota.errors.fix}`
+      // "Lower your limits" is no advice when there is simply no known worker capacity.
+      if (q) return q === t.quota.errors.noCapacity ? q : `${q} ${t.quota.errors.fix}`
     }
     const base = (t.errors as Record<string, unknown>)[err.code]
     const msg = typeof base === 'string' ? base : t.errors.generic

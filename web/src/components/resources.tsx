@@ -45,6 +45,7 @@ export function CapacitySummary({ capacity }: { capacity: ClusterCapacity }) {
         { label: t.resources.allocatable, value: capacity.allocatable },
       ]} />
       {capacity.unknown_nodes > 0 && <Callout>{t.resources.unknownNodes(capacity.unknown_nodes)}</Callout>}
+      {(capacity.planning_nodes ?? 0) > capacity.eligible_nodes && <Callout>{t.resources.notSchedulableNow((capacity.planning_nodes ?? 0) - capacity.eligible_nodes)}</Callout>}
       <p className="font-desc text-xs text-description">{t.resources.reserveHint(capacity.reserve_percent)}</p>
     </div>
   )

@@ -344,12 +344,8 @@ func (o *Orchestrator) sweepLeftovers(ctx context.Context, nodeID string) {
 
 // OnEvent records container crashes on the deployment timeline. Wire it as agentsrv.Hooks.OnEvent.
 func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
-	var msg string
 	switch ev.GetAction() {
-	case "die":
-		msg = fmt.Sprintf("Instance %s exited with code %d.", ev.GetInstanceId(), ev.GetExitCode())
-	case "oom":
-		msg = fmt.Sprintf("Instance %s ran out of memory.", ev.GetInstanceId())
+	case "die", "oom":
 	default:
 		return
 	}
@@ -361,11 +357,29 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	}
 	for _, i := range live {
 		if i.ID == ev.GetInstanceId() {
-			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", msg)
+			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", exitMessage(ev, i.Resources))
 			o.log.Warn("instance exited", "node", nodeID, "instance", i.ID, "action", ev.GetAction(), "exit_code", ev.GetExitCode())
 			return
 		}
 	}
+}
+
+// exitMessage words a container event for the timeline. Docker's oom event is the evidence
+// of an out-of-memory kill, against the container's own memory limit (not the node's memory).
+// Exit code 137 alone only says the process got SIGKILL: an OOM kill, a stop timeout or an
+// operator kill all look the same, so it is not reported as out of memory.
+func exitMessage(ev *agentpb.ContainerEvent, res *core.Resources) string {
+	id := ev.GetInstanceId()
+	if ev.GetAction() == "oom" {
+		if res != nil && res.MemoryMB > 0 {
+			return fmt.Sprintf("Instance %s hit its container memory limit (%d MB) and was killed (out of memory).", id, res.MemoryMB)
+		}
+		return fmt.Sprintf("Instance %s hit its container memory limit and was killed (out of memory).", id)
+	}
+	if ev.GetExitCode() == 137 {
+		return fmt.Sprintf("Instance %s exited with code 137 (killed by SIGKILL). Without an out-of-memory event this does not by itself mean it ran out of memory.", id)
+	}
+	return fmt.Sprintf("Instance %s exited with code %d.", id, ev.GetExitCode())
 }
 
 // moveOff queues one redeploy per service with live instances on the node (see failover.go).

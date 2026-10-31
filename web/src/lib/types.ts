@@ -40,6 +40,9 @@ export interface ClusterCapacity {
   allocatable: ResourceAmounts
   eligible_nodes: number
   unknown_nodes: number
+  /** In-service workers' allocatable capacity, connected or not: the inherited team budget. Absent on older panels. */
+  planning?: ResourceAmounts
+  planning_nodes?: number
   reserve_percent: number
 }
 

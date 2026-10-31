@@ -114,7 +114,7 @@ func footprint(s *core.Service) (mem, cpu, request int) {
 // CPUAccounting preserves explicit quota policy while allowing idle services to share
 // physical CPU. Standalone callers without capacity keep the legacy limits policy.
 func (c Checker) CPUAccounting(o *core.Org) string {
-	if c.Capacity != nil && o.MaxCPUMilli <= 0 && c.Defaults.MaxCPUMilli <= 0 {
+	if c.cpuInherited(o) {
 		return "requests"
 	}
 	return "limits"
@@ -163,6 +163,14 @@ func usage(ctx context.Context, os store.OrgStore, skip map[string]bool) (Usage,
 // CheckServices verifies that the org stays within its limits once every service in svcs
 // exists. Services that already exist (matched by id) are replaced, not added; new services
 // count towards the service limit.
+//
+// A resource dimension (memory limits; CPU in the org's accounting: requests for inherited
+// budgets, limits for explicit quotas) fails only when the resulting org total is over its
+// limit AND at least one service in svcs grows in that dimension (a new service grows from
+// zero). So an org already over a limit can save edits that keep or lower every service's
+// footprint, step by step, while any increase is still refused. Dimensions are judged
+// separately: lowering memory never pays for more CPU. Callers hold Lock(orgID) from this
+// check until the write commits.
 func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*core.Service) error {
 	o, err := os.Get(ctx)
 	if err != nil {
@@ -183,30 +191,74 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 		return err
 	}
 	existing := u.Services
+	requests := c.CPUAccounting(o) == "requests"
+	added := 0
+	memGrows, cpuGrows := false, false
 	for _, s := range svcs {
 		m, cp, request := footprint(s)
 		u.Services++
 		u.MemoryMB += m
 		u.CPUMilli += cp
 		u.CPURequestMilli += request
-	}
-	// Updates of existing services never fail on the count, only on resources.
-	added := 0
-	for _, s := range svcs {
-		if s.ID == "" || !exists(ctx, os, s.ID) {
+		var oldMem, oldCPU int
+		if prev, ok := stored(ctx, os, s.ID); ok {
+			pm, pc, pr := footprint(prev)
+			oldMem, oldCPU = pm, pc
+			if requests {
+				oldCPU = pr
+			}
+		} else {
+			// Updates of existing services never fail on the count, only on resources.
 			added++
 		}
+		newCPU := cp
+		if requests {
+			newCPU = request
+		}
+		memGrows = memGrows || m > oldMem
+		cpuGrows = cpuGrows || newCPU > oldCPU
 	}
 	cpu, accounting := c.cpuUsage(o, u)
 	switch {
 	case added > 0 && existing+len(svcs) > q.MaxServices:
 		return &Error{fmt.Sprintf("the org has reached its limit of %d services (it has %d; this would add %d)", q.MaxServices, existing+len(svcs)-added, added)}
-	case u.MemoryMB > q.MaxMemoryMB:
-		return &Error{fmt.Sprintf("the org's services would use %d MB of memory (replicas x memory limit); the limit is %d MB", u.MemoryMB, q.MaxMemoryMB)}
-	case cpu > q.MaxCPUMilli:
-		return &Error{fmt.Sprintf("the org's services would use %d millicores (replicas x CPU %s); the limit is %d", cpu, accounting, q.MaxCPUMilli)}
+	case u.MemoryMB > q.MaxMemoryMB && memGrows:
+		return c.resourceError(c.memInherited(o), fmt.Sprintf("the org's configured memory limits would total %d MB (replicas x memory limit, not memory in use)", u.MemoryMB), q.MaxMemoryMB, "MB")
+	case cpu > q.MaxCPUMilli && cpuGrows:
+		return c.resourceError(c.cpuInherited(o), fmt.Sprintf("the org's configured CPU would total %d millicores (replicas x CPU %s)", cpu, accounting), q.MaxCPUMilli, "millicores")
 	}
 	return nil
+}
+
+// resourceError explains a resource refusal. An inherited limit of zero means no worker with
+// a known capacity is registered, which is a capacity problem, not a team using its budget.
+func (c Checker) resourceError(inherited bool, what string, limit int, unit string) error {
+	if limit == 0 && inherited {
+		return &Error{what + "; no worker with a known capacity is registered, so the inherited team budget is 0. Connect a worker node and try again"}
+	}
+	return &Error{fmt.Sprintf("%s; the team limit is %d %s", what, limit, unit)}
+}
+
+// memInherited and cpuInherited report whether a limit comes from worker capacity.
+func (c Checker) memInherited(o *core.Org) bool {
+	return c.Capacity != nil && o.MaxMemoryMB <= 0 && c.Defaults.MaxMemoryMB <= 0
+}
+
+func (c Checker) cpuInherited(o *core.Org) bool {
+	return c.Capacity != nil && o.MaxCPUMilli <= 0 && c.Defaults.MaxCPUMilli <= 0
+}
+
+// stored loads the saved version of a service through the org-scoped store; an id from
+// another org is simply not found.
+func stored(ctx context.Context, os store.OrgStore, id string) (*core.Service, bool) {
+	if id == "" {
+		return nil, false
+	}
+	prev, err := os.Service(ctx, id)
+	if err != nil {
+		return nil, false
+	}
+	return prev, true
 }
 
 var (
@@ -245,11 +297,6 @@ func Lock(orgID string) (unlock func()) {
 	}
 }
 
-func exists(ctx context.Context, os store.OrgStore, id string) bool {
-	_, err := os.Service(ctx, id)
-	return err == nil
-}
-
 // CheckDeployment re-checks the org's footprint before a deployment is queued, so lowering a
 // quota stops new deployments of an org that is now over it.
 func (c Checker) CheckDeployment(ctx context.Context, os store.OrgStore, svc *core.Service) error {
@@ -268,9 +315,9 @@ func (c Checker) CheckDeployment(ctx context.Context, os store.OrgStore, svc *co
 	cpu, accounting := c.cpuUsage(o, u)
 	switch {
 	case u.MemoryMB > q.MaxMemoryMB:
-		return &Error{fmt.Sprintf("cannot deploy %s: the org's services use %d MB of memory; the limit is %d MB. Reduce replicas or memory limits", svc.Name, u.MemoryMB, q.MaxMemoryMB)}
+		return c.resourceError(c.memInherited(o), fmt.Sprintf("cannot deploy %s: the org's configured memory limits total %d MB (replicas x memory limit, not memory in use). Reduce replicas or memory limits", svc.Name, u.MemoryMB), q.MaxMemoryMB, "MB")
 	case cpu > q.MaxCPUMilli:
-		return &Error{fmt.Sprintf("cannot deploy %s: the org's services use %d millicores; the limit is %d. Reduce replicas or CPU %ss", svc.Name, cpu, q.MaxCPUMilli, accounting)}
+		return c.resourceError(c.cpuInherited(o), fmt.Sprintf("cannot deploy %s: the org's configured CPU totals %d millicores (replicas x CPU %s). Reduce replicas or CPU %ss", svc.Name, cpu, accounting, accounting), q.MaxCPUMilli, "millicores")
 	case u.Services > q.MaxServices:
 		return &Error{fmt.Sprintf("cannot deploy %s: the org has %d services; the limit is %d", svc.Name, u.Services, q.MaxServices)}
 	}

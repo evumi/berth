@@ -28,15 +28,21 @@ type KnownResources struct {
 }
 
 type Summary struct {
-	CPULimitMilli  *int           `json:"cpu_limit_milli"`
-	Hardware       Resources      `json:"hardware"`
-	Reserved       Resources      `json:"reserved"`
-	Allocatable    Resources      `json:"allocatable"`
-	Allocated      KnownResources `json:"allocated"`
-	Available      KnownResources `json:"available"`
-	EligibleNodes  int            `json:"eligible_nodes"`
-	UnknownNodes   int            `json:"unknown_nodes"`
-	ReservePercent int            `json:"reserve_percent"`
+	CPULimitMilli *int           `json:"cpu_limit_milli"`
+	Hardware      Resources      `json:"hardware"`
+	Reserved      Resources      `json:"reserved"`
+	Allocatable   Resources      `json:"allocatable"`
+	Allocated     KnownResources `json:"allocated"`
+	Available     KnownResources `json:"available"`
+	EligibleNodes int            `json:"eligible_nodes"`
+	UnknownNodes  int            `json:"unknown_nodes"`
+	// Planning is the allocatable capacity of every worker that is still in service, whether
+	// or not it is connected or cordoned right now. Inherited team budgets follow it, so a
+	// worker that briefly disconnects or is cordoned for maintenance does not turn every
+	// team's budget into zero; placement still needs an eligible node (Allocatable).
+	Planning       Resources `json:"planning"`
+	PlanningNodes  int       `json:"planning_nodes"`
+	ReservePercent int       `json:"reserve_percent"`
 }
 
 type Node struct {
@@ -74,13 +80,30 @@ type Service struct {
 	Clock     func() time.Time
 }
 
-// Defaults reads only node hardware: quota checks do not scan every instance in the cluster.
+// Defaults is the inherited team budget: the planning capacity of in-service workers (see
+// Summary.Planning). It reads only node hardware: quota checks do not scan every instance.
 func (s Service) Defaults(ctx context.Context) (core.Org, error) {
 	snap, err := s.inventory(ctx)
 	if err != nil {
 		return core.Org{}, err
 	}
-	return core.Org{MaxCPUMilli: snap.Summary.Allocatable.CPUMilli, MaxMemoryMB: snap.Summary.Allocatable.MemoryMB}, nil
+	return core.Org{MaxCPUMilli: snap.Summary.Planning.CPUMilli, MaxMemoryMB: snap.Summary.Planning.MemoryMB}, nil
+}
+
+// excluded reports a node the scheduler drops for good (being removed), when it says so.
+func (s Service) excluded(id string) bool {
+	x, ok := s.Scheduler.(interface{ Excluded(string) bool })
+	return ok && x.Excluded(id)
+}
+
+// planned reports whether a node's capacity belongs to the planning budget. Connection state
+// and cordon are transient and do not remove it; a pending node, a non-worker, unknown
+// hardware, or a node being or already taken out of service does.
+func planned(n core.Node, hardware KnownResources) bool {
+	if !n.Worker || n.Status == core.NodePending || hardware.CPUMilli == nil || hardware.MemoryMB == nil {
+		return false
+	}
+	return n.OfflineState == core.NodeInService || n.OfflineState == core.NodeOfflineFailed
 }
 
 // Inventory reads only hardware and worker eligibility. Allocation fields stay unknown;
@@ -195,6 +218,10 @@ func (s Service) inventory(ctx context.Context) (Snapshot, error) {
 			add(&out.Summary.Hardware, Resources{n.CPUMilli, n.MemoryMB})
 			add(&out.Summary.Reserved, Resources{*r.Reserved.CPUMilli, *r.Reserved.MemoryMB})
 			add(&out.Summary.Allocatable, Resources{*r.Allocatable.CPUMilli, *r.Allocatable.MemoryMB})
+		}
+		if planned(n, r.Hardware) && !s.excluded(n.ID) {
+			out.Summary.PlanningNodes++
+			add(&out.Summary.Planning, Resources{*r.Allocatable.CPUMilli, *r.Allocatable.MemoryMB})
 		}
 		if !r.Schedulable && r.Reason != "unknown_capacity" {
 			r.Available = known(Resources{})

@@ -1,0 +1,37 @@
+import { describe, expect, it } from 'vitest'
+import { en } from './en'
+import { zh } from './zh'
+import { quotaText } from './index'
+
+// Server messages from internal/panel/quota: current wording and the one older panels send.
+const current = {
+  memory: "the org's configured memory limits would total 3840 MB (replicas x memory limit, not memory in use); the team limit is 3686 MB",
+  cpu: "the org's configured CPU would total 4000 millicores (replicas x CPU reservation); the team limit is 3600 millicores",
+  deployMemory: "cannot deploy queue: the org's configured memory limits total 3840 MB (replicas x memory limit, not memory in use). Reduce replicas or memory limits; the team limit is 3686 MB",
+  deployCpu: "cannot deploy queue: the org's configured CPU totals 4000 millicores (replicas x CPU reservation). Reduce replicas or CPU reservations; the team limit is 3600 millicores",
+  noCapacity: "the org's configured memory limits would total 64 MB (replicas x memory limit, not memory in use); no worker with a known capacity is registered, so the inherited team budget is 0. Connect a worker node and try again",
+}
+const legacy = {
+  memory: "the org's services would use 3840 MB of memory (replicas x memory limit); the limit is 3686 MB",
+  cpu: "the org's services would use 4000 millicores (replicas x CPU reservation); the limit is 3600",
+  deployMemory: "cannot deploy queue: the org's services use 3840 MB of memory; the limit is 3686 MB. Reduce replicas or memory limits",
+  deployCpu: "cannot deploy queue: the org's services use 4000 millicores; the limit is 3600. Reduce replicas or CPU reservations",
+}
+
+describe('quotaText', () => {
+  for (const [name, t] of [['en', en], ['zh', zh]] as const) {
+    it(`${name}: current and legacy server messages`, () => {
+      for (const msgs of [current, legacy]) {
+        expect(quotaText(t, msgs.memory)).toBe(t.quota.errors.memory(3840, 3686))
+        expect(quotaText(t, msgs.cpu)).toBe(t.quota.errors.cpu(4000, 3600))
+        expect(quotaText(t, msgs.deployMemory)).toBe(t.quota.errors.deployMemory('queue', 3840, 3686))
+        expect(quotaText(t, msgs.deployCpu)).toBe(t.quota.errors.deployCpu('queue', 4000, 3600))
+      }
+      expect(quotaText(t, current.noCapacity)).toBe(t.quota.errors.noCapacity)
+    })
+    it(`${name}: configured limits are not called memory in use`, () => {
+      expect(t.quota.errors.memory(1, 2)).not.toMatch(/would use|要用/)
+      expect(t.resources.available).not.toBe(name === 'en' ? 'Available headroom (estimate)' : '可用余量（估算）')
+    })
+  }
+})

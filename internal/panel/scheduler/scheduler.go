@@ -69,6 +69,10 @@ func (s *Scheduler) online(n core.Node) bool {
 	return true
 }
 
+// Excluded reports whether a node is filtered out by SetExclude (e.g. being removed); its
+// capacity is leaving, so capacity planning drops it too.
+func (s *Scheduler) Excluded(nodeID string) bool { return s.exclude != nil && s.exclude(nodeID) }
+
 // Schedulable is the worker eligibility policy shared with capacity reporting. Hardware
 // observations do not affect eligibility: a newly connected worker can report them later.
 func (s *Scheduler) Schedulable(n core.Node) bool {

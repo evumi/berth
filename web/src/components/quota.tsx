@@ -48,11 +48,14 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
   const cpuUsed = cpu_accounting === 'requests' ? u.cpu_request_milli : u.cpu_milli
   const eff = (k: keyof QuotaLimits) => ({ limit: effective[k], isDefault: limits[k] === 0 })
   const n = (x: number) => String(x)
+  // Compare with the planning budget: a worker that is briefly disconnected or cordoned is not
+  // a team going over capacity (older panels have no planning field and use allocatable).
+  const budget = capacity.planning ?? capacity.allocatable
   const overCapacity = [
-    { label: `${t.resources.teamQuota} · ${t.quota.memory}`, amount: effective.max_memory_mb - capacity.allocatable.memory_mb, fmt: resourceMemory },
-    { label: `${t.resources.teamQuota} · ${t.quota.cpu}`, amount: effective.max_cpu_milli - capacity.allocatable.cpu_milli, fmt: resourceCPU },
-    { label: `${t.resources.configured} · ${t.quota.memory}`, amount: u.memory_mb - capacity.allocatable.memory_mb, fmt: resourceMemory },
-    { label: `${t.resources.configured} · ${t.quota.cpu}`, amount: u.cpu_request_milli - capacity.allocatable.cpu_milli, fmt: resourceCPU },
+    { label: `${t.resources.teamQuota} · ${t.quota.memory}`, amount: effective.max_memory_mb - budget.memory_mb, fmt: resourceMemory },
+    { label: `${t.resources.teamQuota} · ${t.quota.cpu}`, amount: effective.max_cpu_milli - budget.cpu_milli, fmt: resourceCPU },
+    { label: `${t.resources.configured} · ${t.quota.memory}`, amount: u.memory_mb - budget.memory_mb, fmt: resourceMemory },
+    { label: `${t.resources.configured} · ${t.quota.cpu}`, amount: u.cpu_request_milli - budget.cpu_milli, fmt: resourceCPU },
   ].filter((x) => x.amount > 0)
   return (
     <div className="flex flex-col gap-4">
