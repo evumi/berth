@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 
 	quotapkg "github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/store"
@@ -12,9 +14,57 @@ func (s *server) quotaChecker() quotapkg.Checker {
 	c := quotapkg.Checker{Defaults: s.d.DefaultQuotas}
 	if s.d.Capacity != nil {
 		c.Capacity = s.d.Capacity.Defaults
+		if f, ok := s.d.Capacity.(interface {
+			MemoryFree(context.Context) (int, bool)
+		}); ok {
+			c.Free = f.MemoryFree
+		}
 	}
 	return c
 }
+
+// warningHeader carries quota advisories (a JSON array of the server's English sentences) on
+// a request that succeeded anyway, e.g. a service created over an inherited memory budget.
+const warningHeader = "Berth-Warnings"
+
+// quotaWarnings lets quota checks in mutating requests attach advisories to the response.
+func quotaWarnings(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx, warnings := quotapkg.WithWarnings(r.Context())
+		next.ServeHTTP(&warningWriter{ResponseWriter: w, warnings: warnings}, r.WithContext(ctx))
+	})
+}
+
+type warningWriter struct {
+	http.ResponseWriter
+	warnings *quotapkg.Warnings
+	wrote    bool
+}
+
+func (w *warningWriter) WriteHeader(status int) {
+	if !w.wrote {
+		w.wrote = true
+		if list := w.warnings.List(); len(list) > 0 && status < 400 {
+			if b, err := json.Marshal(list); err == nil {
+				w.Header().Set(warningHeader, string(b))
+			}
+		}
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *warningWriter) Write(b []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *warningWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // lockQuota serializes an org's quota check with the insert it guards (service create,
 // database create, compose/template import), so concurrent creates cannot all pass a check

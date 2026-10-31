@@ -1,11 +1,20 @@
 import { useQuery } from '@tanstack/react-query'
+import * as React from 'react'
+import { onServerWarnings } from '@/lib/api'
 import { q } from '@/lib/queries'
 import type { Org, QuotaLimits } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { useT } from '@/i18n'
+import { quotaWarningText, useT } from '@/i18n'
 import { ErrorState } from './common'
 import { SettingsCapacity, resourceCPU, resourceMemory } from './resources'
-import { Callout, Skeleton } from './ui/feedback'
+import { Callout, Skeleton, toast } from './ui/feedback'
+
+/** Shows quota advisories from successful requests (e.g. over a hardware-derived budget). */
+export function ServerWarnings() {
+  const t = useT()
+  React.useEffect(() => onServerWarnings((list) => list.forEach((m) => toast(quotaWarningText(t, m) ?? m, 'warn'))), [t])
+  return null
+}
 
 function Meter({ label, used, limit, fmt, isDefault }: { label: string; used: number; limit: number; fmt: (n: number) => string; isDefault: boolean }) {
   const t = useT()

@@ -234,7 +234,7 @@ const apiPrefix = "/api/v1"
 
 func (s *server) routes() http.Handler {
 	r := chi.NewRouter()
-	r.Use(s.recoverer, noStore)
+	r.Use(s.recoverer, noStore, quotaWarnings)
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, notFound("route")) })
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, &Error{Status: http.StatusMethodNotAllowed, Code: codeInvalid, Message: "method not allowed"})

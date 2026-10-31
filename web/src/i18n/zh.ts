@@ -1737,6 +1737,13 @@ export const zh = {
       previews: (limit: number) => `预览环境已经到上限（${limit} 个）。`,
       fix: '可以减少副本数或资源上限、删掉不用的服务，或请平台管理员在「设置」里调高额度。',
     },
+    // A budget derived from worker hardware only advises; the request succeeded.
+    warnings: {
+      memory: (use: number, limit: number) => `已保存，但请留意：所有服务的内存上限合计 ${use} MB，超过按节点硬件估算的团队预算 ${limit} MB。上限是封顶值，不是实际占用，这里只做提示。`,
+      deployMemory: (svc: string, use: number, limit: number) => `正在部署 ${svc}：所有服务的内存上限合计 ${use} MB，超过按节点硬件估算的团队预算 ${limit} MB，仅作提示。`,
+      free: (free: number) => `节点当前实测空闲内存约 ${free} MB。`,
+      short: (adds: number) => `这次新增的 ${adds} MB 超过了实测空闲内存，负载高时容器可能被 OOM 结束。`,
+    },
   },
   resources: {
     title: '节点容量',

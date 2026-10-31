@@ -5,6 +5,7 @@ import appCss from '@/styles.css?url'
 import { themeBootScript } from '@/lib/theme'
 import { CSP_NONCE_META, CSP_NONCE_PLACEHOLDER } from '@/lib/csp'
 import { Toaster } from '@/components/ui/feedback'
+import { ServerWarnings } from '@/components/quota'
 import { Button } from '@/components/ui/button'
 import { HeroLayout } from '@/components/shell'
 import { useT, errorText } from '@/i18n'
@@ -56,6 +57,7 @@ function RootComponent() {
     <QueryClientProvider client={queryClient}>
       <Outlet />
       <Toaster />
+      <ServerWarnings />
     </QueryClientProvider>
   )
 }

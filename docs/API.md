@@ -1243,6 +1243,15 @@ at once), and deployment queueing use the same backend resolver as the quota end
 Violations are 429 `quota_exceeded` with the numbers in `message`. Capacity lookup failures
 are errors, never a silent return to fixed 32 GiB/32 CPU limits.
 
+A memory budget inherited from worker capacity only advises: memory limits are ceilings and
+placement does not admit by memory, so going over it never fails a write or a deployment. The
+request succeeds and, on mutating requests, the response carries `Berth-Warnings`: a JSON array
+of English sentences with the configured total, the budget and, when every planning worker has
+a heartbeat sample from the last 5 minutes, their measured free memory (total minus used); a
+change adding more than that free memory says containers may be OOM-killed. A positive explicit
+org or platform memory quota still refuses with 429 `quota_exceeded`, as do CPU, service and
+preview limits.
+
 ## Notifications (P2)
 
 | Method | Path | Body / notes |

@@ -495,7 +495,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Log: log.With("component", "capabilities")}
 	storageMgr := &objectstorage.Manager{Store: db, Box: box, BaseDomain: c.baseDomain, PublicIP: c.publicIP, Image: defaultStorageImage, CORSOrigins: pu.Origins}
 	storageMgr.Quota = func(ctx context.Context, org string, svc *core.Service) error {
-		return (quota.Checker{Capacity: resources.Defaults}).CheckServices(ctx, db.Org(org), svc)
+		return (quota.Checker{Capacity: resources.Defaults, Free: resources.MemoryFree}).CheckServices(ctx, db.Org(org), svc)
 	}
 	cfgSync.Queues = capMgr // queues and alarms ride on the config push
 	cfgSync.KV = capMgr
@@ -597,7 +597,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// D2: the project's hidden libSQL database (internal/panel/d2).
 	d2Mgr := &d2.Manager{Store: db, Databases: data.dbs, Teardown: orch, Deploys: orch,
 		Quota: func(ctx context.Context, os store.OrgStore, svc *core.Service) error {
-			return quota.Checker{Capacity: resources.Defaults}.CheckServices(ctx, os, svc)
+			return quota.Checker{Capacity: resources.Defaults, Free: resources.MemoryFree}.CheckServices(ctx, os, svc)
 		}}
 	capMgr.D2 = d2Mgr
 	cfgSync.D2 = d2Mgr

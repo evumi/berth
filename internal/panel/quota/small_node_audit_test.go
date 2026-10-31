@@ -42,10 +42,11 @@ func named(name string, replicas, mem, cpu int) core.Service {
 
 // The investigation's reproduction: 4096 MiB configured against a 3686 MiB budget. Lowering
 // one service from 2048 to 1792 leaves 3840 MiB, still over. It used to be refused because
-// only the resulting total was compared; a reduction must be savable step by step.
+// only the resulting total was compared; a reduction must be savable step by step. Only an
+// explicit memory quota refuses, so the org sets one (CPU stays inherited).
 func TestStepwiseReductionOfAnOverQuotaOrgIsSavable(t *testing.T) {
 	ctx := context.Background()
-	os, pid := setup(t, core.Org{}, named("a", 1, 2048, 1000), named("b", 1, 2048, 1000))
+	os, pid := setup(t, core.Org{MaxMemoryMB: smallNode.MaxMemoryMB}, named("a", 1, 2048, 1000), named("b", 1, 2048, 1000))
 	c := inheritedChecker(smallNode)
 	a := byName(t, os, pid)["a"]
 	if err := c.CheckDeployment(ctx, os, a); !errors.Is(err, core.ErrQuotaExceeded) {
@@ -107,11 +108,12 @@ func TestReductionCannotFundAnotherDimension(t *testing.T) {
 	if !errors.Is(err, core.ErrQuotaExceeded) || !strings.Contains(err.Error(), "millicores") {
 		t.Fatalf("memory reduction funded a CPU reservation increase: %v", err)
 	}
-	// The other way round: CPU down, memory up, memory over → refused on memory.
+	// The other way round: CPU down, memory up, memory over. The inherited memory budget
+	// only advises, so it saves with a warning rather than being funded by the CPU reduction.
 	a.Resources.CPURequestMilli, a.Resources.CPUMilli, a.Resources.MemoryMB = 1000, 1000, 2100
-	err = c.CheckServices(ctx, os, a)
-	if !errors.Is(err, core.ErrQuotaExceeded) || !strings.Contains(err.Error(), "MB") {
-		t.Fatalf("CPU reduction funded a memory increase: %v", err)
+	wctx, w := WithWarnings(ctx)
+	if err := c.CheckServices(wctx, os, a); err != nil || len(w.List()) != 1 || !strings.Contains(w.List()[0], "4148 MB") {
+		t.Fatalf("memory growth over an inherited budget: %v, %q", err, w.List())
 	}
 	// Inherited budgets judge CPU by requests: a higher limit with the same request is not growth.
 	a.Resources.MemoryMB, a.Resources.CPURequestMilli, a.Resources.CPUMilli = 2048, 2000, 4000
@@ -155,14 +157,17 @@ func TestProductionTeamIsWithinItsInheritedBudget(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	// 451 MiB of headroom: a 512 MiB replica does not fit, a 448 MiB one does.
+	// 451 MiB of headroom: a 512 MiB replica goes over and is created with a warning, a
+	// 448 MiB one fits silently.
+	wctx, w := WithWarnings(ctx)
 	big := named("worker", 1, 512, 1000)
-	if err := c.CheckServices(ctx, os, &big); !errors.Is(err, core.ErrQuotaExceeded) {
-		t.Fatalf("over-budget service accepted: %v", err)
+	if err := c.CheckServices(wctx, os, &big); err != nil || len(w.List()) != 1 || !strings.Contains(w.List()[0], "3584 MB") || !strings.Contains(w.List()[0], "3523 MB") {
+		t.Fatalf("over-budget service: %v, %q", err, w.List())
 	}
+	wctx, w = WithWarnings(ctx)
 	small := named("worker", 1, 448, 1000)
-	if err := c.CheckServices(ctx, os, &small); err != nil {
-		t.Fatalf("fitting service refused: %v", err)
+	if err := c.CheckServices(wctx, os, &small); err != nil || len(w.List()) != 0 {
+		t.Fatalf("fitting service: %v, %q", err, w.List())
 	}
 }
 
@@ -213,5 +218,50 @@ func TestForeignServiceIDIsNotAReplacement(t *testing.T) {
 	foreign.Resources.MemoryMB = 512 // "lowering" another org's service
 	if err := (Checker{}).CheckServices(ctx, stores[0], &foreign); !errors.Is(err, core.ErrQuotaExceeded) {
 		t.Fatalf("foreign id treated as an existing service: %v", err)
+	}
+}
+
+// The reported case: 3328 MiB configured on one 3915 MiB worker (3523 MiB inherited) and a new
+// 512 MiB service. Configured limits are ceilings and the host has 1.8 GiB free, so it is
+// created; the warning reports measured free memory and flags a change larger than it.
+func TestInheritedMemoryBudgetAdvisesWithMeasuredFreeMemory(t *testing.T) {
+	ctx := context.Background()
+	os, pid := setup(t, core.Org{}, named("api", 2, 1024, 500), named("db", 1, 1280, 500))
+	free := 1843
+	c := inheritedChecker(core.Org{MaxCPUMilli: 3600, MaxMemoryMB: 3523})
+	c.Free = func(context.Context) (int, bool) { return free, true }
+	web := named("web", 1, 512, 500)
+	wctx, w := WithWarnings(ctx)
+	if err := c.CheckServices(wctx, os, &web); err != nil {
+		t.Fatalf("inherited memory budget refused: %v", err)
+	}
+	got := w.List()
+	if len(got) != 1 || !strings.Contains(got[0], "3840 MB") || !strings.Contains(got[0], "1843 MB of memory free") || strings.Contains(got[0], "OOM") {
+		t.Fatalf("warning = %q", got)
+	}
+	// Deployments of an org over its inherited budget proceed with the same advice.
+	api := byName(t, os, pid)["api"]
+	api.Replicas = 3
+	if err := os.UpdateService(ctx, api); err != nil {
+		t.Fatal(err)
+	}
+	wctx, w = WithWarnings(ctx)
+	if err := c.CheckDeployment(wctx, os, api); err != nil || len(w.List()) != 1 || !strings.HasPrefix(w.List()[0], "deploying ") {
+		t.Fatalf("deploy over inherited budget: %v, %q", err, w.List())
+	}
+	// A change larger than the measured free memory says so.
+	free = 256
+	wctx, w = WithWarnings(ctx)
+	if err := c.CheckServices(wctx, os, &web); err != nil || len(w.List()) != 1 || !strings.Contains(w.List()[0], "less than the 512 MB this change adds") {
+		t.Fatalf("change larger than free memory: %v, %q", err, w.List())
+	}
+	// Without a collector nothing is recorded and nothing fails.
+	if err := c.CheckServices(ctx, os, &web); err != nil {
+		t.Fatal(err)
+	}
+	// An explicit quota of the same size still refuses.
+	explicit, _ := setup(t, core.Org{MaxMemoryMB: 3523}, named("api", 2, 1024, 500), named("db", 1, 1280, 500))
+	if err := c.CheckServices(ctx, explicit, &web); !errors.Is(err, core.ErrQuotaExceeded) || !strings.Contains(err.Error(), "team limit is 3523 MB") {
+		t.Fatalf("explicit quota: %v", err)
 	}
 }

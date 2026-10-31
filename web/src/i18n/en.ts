@@ -1752,6 +1752,13 @@ export const en: Messages = {
       previews: (limit: number) => `The team reached its limit of ${limit} preview environments.`,
       fix: 'Lower replicas or resource limits, delete services you do not use, or ask a platform admin to raise the quota in Settings.',
     },
+    // A budget derived from worker hardware only advises; the request succeeded.
+    warnings: {
+      memory: (use: number, limit: number) => `Saved. Heads up: memory limits across services total ${use} MB, over the ${limit} MB team budget estimated from worker hardware. Limits are ceilings, not memory in use, so this is only a warning.`,
+      deployMemory: (svc: string, use: number, limit: number) => `Deploying ${svc}: memory limits across services total ${use} MB, over the ${limit} MB team budget estimated from worker hardware. This is only a warning.`,
+      free: (free: number) => `Workers have about ${free} MB of memory free right now.`,
+      short: (adds: number) => `The ${adds} MB this change adds is more than that, so containers may be OOM-killed under load.`,
+    },
   },
   resources: {
     title: 'Node capacity',

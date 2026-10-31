@@ -9,6 +9,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/capacity"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 func TestQuotaResourcesFollowWorkerInventoryAndEnforcement(t *testing.T) {
@@ -237,4 +238,36 @@ func TestResourceAllocationDoesNotExposeAnotherTeamsService(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A memory budget inherited from worker hardware advises: the service is created and the
+// response carries the warning. An explicit memory quota still refuses.
+func TestInheritedMemoryBudgetWarnsInsteadOfRefusing(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	ctx := context.Background()
+	h.s.d.DefaultQuotas = core.Org{}
+	n := &core.Node{ID: "small-worker", Name: "small", Status: core.NodeOnline, Worker: true,
+		CPUMilli: 4000, MemoryMB: 1024, LastSeen: h.s.now(), CapacityReportedAt: h.s.now()}
+	if err := h.db.System().UpsertNode(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.System().PutNodeMetrics(ctx, []store.NodeMetricPoint{{NodeID: n.ID, At: h.s.now(), Detailed: true, TotalMB: 1024, UsedMB: 400}}); err != nil {
+		t.Fatal(err)
+	}
+	path := "/orgs/" + w.orgA
+	body := map[string]any{"name": "big", "source": map[string]any{"type": "image", "image": "nginx:1.27"},
+		"resources": map[string]any{"cpu_milli": 100, "memory_mb": 1024}}
+	r := w.owner.must(201, "POST", path+"/projects/"+w.project+"/services", body, nil)
+	var warnings []string
+	if err := json.Unmarshal([]byte(r.header.Get(warningHeader)), &warnings); err != nil || len(warnings) != 1 ||
+		!strings.Contains(warnings[0], "derived from worker hardware") || !strings.Contains(warnings[0], "624 MB of memory free") {
+		t.Fatalf("warning header %q: %v", r.header.Get(warningHeader), err)
+	}
+	if r := w.owner.must(200, "GET", path+"/quota", nil, nil); r.header.Get(warningHeader) != "" {
+		t.Fatal("read carried a warning")
+	}
+	w.owner.must(200, "PATCH", path, map[string]int{"max_memory_mb": 900}, nil)
+	body["name"] = "bigger"
+	w.owner.must(429, "POST", path+"/projects/"+w.project+"/services", body, nil)
 }

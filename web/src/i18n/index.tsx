@@ -80,6 +80,20 @@ export function quotaText(t: Messages, msg: string): string | undefined {
   return undefined
 }
 
+/** Quota advisories (Berth-Warnings header) in the UI language; undefined for unknown shapes. */
+export function quotaWarningText(t: Messages, msg: string): string | undefined {
+  const w = t.quota.warnings
+  const m =
+    /^(?:deploying (.+?): )?the org's configured memory limits (?:would )?total (\d+) MB.*?team memory budget of (\d+) MB derived from worker hardware(?:; workers have (\d+) MB of memory free right now)?(?:, less than the (\d+) MB this change adds)?/.exec(
+      msg,
+    )
+  if (!m) return undefined
+  const parts = [m[1] ? w.deployMemory(m[1], +m[2]!, +m[3]!) : w.memory(+m[2]!, +m[3]!)]
+  if (m[4]) parts.push(w.free(+m[4]))
+  if (m[5]) parts.push(w.short(+m[5]))
+  return parts.join(' ')
+}
+
 export function errorText(t: Messages, err: unknown): string {
   if (err instanceof ApiError) {
     if (err.code === 'quota_exceeded') {

@@ -250,6 +250,26 @@ interface RequestOptions {
   signal?: AbortSignal
 }
 
+/** Advisories a successful mutating request carried (Berth-Warnings: a JSON string array). */
+type WarningListener = (messages: string[]) => void
+const warningListeners = new Set<WarningListener>()
+
+export function onServerWarnings(fn: WarningListener): () => void {
+  warningListeners.add(fn)
+  return () => warningListeners.delete(fn)
+}
+
+function emitWarnings(res: Response) {
+  const raw = res.headers?.get('Berth-Warnings')
+  if (!raw) return
+  try {
+    const list = JSON.parse(raw) as unknown
+    if (Array.isArray(list) && list.length > 0) warningListeners.forEach((f) => f(list.map(String)))
+  } catch {
+    // A malformed header is not worth failing a request that succeeded.
+  }
+}
+
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const method = opts.method ?? 'GET'
   const headers: Record<string, string> = { Accept: opts.text ? 'text/plain' : 'application/json' }
@@ -274,6 +294,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
     throw new ApiError(0, 'network', 'network error')
   }
   if (!res.ok) throw await toApiError(res)
+  emitWarnings(res)
   if (opts.text) return (await res.text()) as T
   if (res.status === 204) return undefined as T
   const raw = await res.text()

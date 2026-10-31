@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { en } from './en'
 import { zh } from './zh'
-import { quotaText } from './index'
+import { quotaText, quotaWarningText } from './index'
 
 // Server messages from internal/panel/quota: current wording and the one older panels send.
 const current = {
@@ -34,4 +34,30 @@ describe('quotaText', () => {
       expect(t.resources.available).not.toBe(name === 'en' ? 'Available headroom (estimate)' : '可用余量（估算）')
     })
   }
+})
+
+// Advisories from a budget derived from worker hardware (Berth-Warnings), as the panel words them.
+describe('quotaWarningText', () => {
+  const save =
+    "the org's configured memory limits would total 3840 MB (replicas x memory limit, not memory in use), over the team memory budget of 3523 MB derived from worker hardware; workers have 1843 MB of memory free right now. Saved anyway: that budget only advises"
+  const short =
+    "the org's configured memory limits would total 3840 MB (replicas x memory limit, not memory in use), over the team memory budget of 3523 MB derived from worker hardware; workers have 256 MB of memory free right now, less than the 512 MB this change adds, so containers may be OOM-killed under load. Saved anyway: that budget only advises"
+  const deploy =
+    "deploying web: the org's configured memory limits total 3840 MB (replicas x memory limit, not memory in use), over the team memory budget of 3523 MB derived from worker hardware"
+
+  it('says the numbers and measured free memory in both languages', () => {
+    for (const t of [zh, en]) {
+      const s = quotaWarningText(t, save)!
+      expect(s).toContain('3840')
+      expect(s).toContain('3523')
+      expect(s).toContain('1843')
+      expect(quotaWarningText(t, short)).toContain('512')
+      expect(quotaWarningText(t, deploy)).toContain('web')
+      expect(quotaWarningText(t, deploy)).not.toContain('undefined')
+    }
+  })
+
+  it('leaves unknown messages to the caller', () => {
+    expect(quotaWarningText(en, 'something else')).toBeUndefined()
+  })
 })

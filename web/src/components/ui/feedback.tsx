@@ -94,7 +94,7 @@ export function Callout({
 
 // ---------- Toasts: tiny module store, no provider needed ----------
 
-type Toast = { id: number; tone: 'ok' | 'danger' | 'info'; text: string }
+type Toast = { id: number; tone: 'ok' | 'danger' | 'info' | 'warn'; text: string }
 let toasts: Toast[] = []
 const subs = new Set<() => void>()
 let seq = 0
@@ -106,7 +106,7 @@ export function toast(text: string, tone: Toast['tone'] = 'ok') {
   setTimeout(() => {
     toasts = toasts.filter((t) => t.id !== id)
     subs.forEach((f) => f())
-  }, 4200)
+  }, tone === 'warn' ? 9000 : 4200)
 }
 
 export function Toaster() {
@@ -124,7 +124,7 @@ export function Toaster() {
       aria-live="polite"
     >
       {list.map((t) => {
-        const Icon = t.tone === 'ok' ? CircleCheck : t.tone === 'danger' ? CircleAlert : Info
+        const Icon = t.tone === 'ok' ? CircleCheck : t.tone === 'danger' || t.tone === 'warn' ? CircleAlert : Info
         return (
           <div
             key={t.id}
@@ -133,7 +133,7 @@ export function Toaster() {
             <Icon
               className={cn(
                 'size-[18px] shrink-0',
-                t.tone === 'ok' ? 'text-success' : t.tone === 'danger' ? 'text-danger' : 'text-description',
+                t.tone === 'ok' ? 'text-success' : t.tone === 'danger' ? 'text-danger' : t.tone === 'warn' ? 'text-warning' : 'text-description',
               )}
             />
             <span className="min-w-0">{t.text}</span>

@@ -3,6 +3,7 @@ package capacity
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
@@ -150,5 +151,37 @@ func TestProxiesFillNodeViewWithoutPushingTheTeamOverQuota(t *testing.T) {
 	}
 	if err := c.CheckDeployment(ctx, os, queue); err != nil {
 		t.Fatalf("proxies counted against the team: %v", err)
+	}
+}
+
+// Measured free memory sums total minus used over planning workers, and is unknown when one
+// of them has no fresh sample rather than understated.
+func TestMemoryFreeIsMeasured(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	at := time.Date(2026, 10, 31, 8, 0, 0, 0, time.UTC)
+	s := Service{Store: st, Clock: func() time.Time { return at }}
+	putNode(t, st, core.Node{ID: "a", Status: core.NodeOnline, Worker: true, MemoryMB: 3915, CPUMilli: 4000})
+	putNode(t, st, core.Node{ID: "ingress", Status: core.NodeOnline, MemoryMB: 2048, CPUMilli: 2000})
+	if _, ok := s.MemoryFree(ctx); ok {
+		t.Fatal("free memory known without samples")
+	}
+	pts := []store.NodeMetricPoint{
+		{NodeID: "a", At: at.Add(-time.Minute), Detailed: true, TotalMB: 3915, UsedMB: 2072},
+		{NodeID: "ingress", At: at.Add(-time.Minute), Detailed: true, TotalMB: 2048, UsedMB: 100},
+	}
+	if err := st.System().PutNodeMetrics(ctx, pts); err != nil {
+		t.Fatal(err)
+	}
+	if free, ok := s.MemoryFree(ctx); !ok || free != 1843 {
+		t.Fatalf("free = %d, %v", free, ok)
+	}
+	// A second worker without a fresh sample makes the figure unknown.
+	putNode(t, st, core.Node{ID: "b", Status: core.NodeOnline, Worker: true, MemoryMB: 4096, CPUMilli: 4000})
+	if err := st.System().PutNodeMetrics(ctx, []store.NodeMetricPoint{{NodeID: "b", At: at.Add(-time.Hour), UsedMB: 100}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.MemoryFree(ctx); ok {
+		t.Fatal("stale sample counted")
 	}
 }

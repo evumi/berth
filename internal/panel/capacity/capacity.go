@@ -90,6 +90,44 @@ func (s Service) Defaults(ctx context.Context) (core.Org, error) {
 	return core.Org{MaxCPUMilli: snap.Summary.Planning.CPUMilli, MaxMemoryMB: snap.Summary.Planning.MemoryMB}, nil
 }
 
+// MemoryFreshness is how old a node's latest memory sample may be to count as measured.
+const MemoryFreshness = 5 * time.Minute
+
+// MemoryFree is the measured free memory (total minus used, from agent heartbeats) of the
+// workers behind the planning budget. It is unknown when any of them has no fresh sample: a
+// partial sum would understate what is free and look precise.
+func (s Service) MemoryFree(ctx context.Context) (int, bool) {
+	nodes, err := s.Store.System().ListNodes(ctx)
+	if err != nil {
+		return 0, false
+	}
+	now := time.Now()
+	if s.Clock != nil {
+		now = s.Clock()
+	}
+	latest, err := s.Store.System().LatestNodeMetrics(ctx, now.Add(-MemoryFreshness))
+	if err != nil {
+		return 0, false
+	}
+	free, n := 0, 0
+	for _, node := range nodes {
+		if !planned(node, KnownResources{positive(node.CPUMilli), positive(node.MemoryMB)}) || s.excluded(node.ID) {
+			continue
+		}
+		p, ok := latest[node.ID]
+		total := p.TotalMB
+		if total <= 0 {
+			total = node.MemoryMB // older agents report used memory only
+		}
+		if !ok || total <= 0 {
+			return 0, false
+		}
+		free += max(0, total-p.UsedMB)
+		n++
+	}
+	return free, n > 0
+}
+
 // excluded reports a node the scheduler drops for good (being removed), when it says so.
 func (s Service) excluded(id string) bool {
 	x, ok := s.Scheduler.(interface{ Excluded(string) bool })

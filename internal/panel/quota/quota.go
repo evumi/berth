@@ -6,6 +6,11 @@
 //
 // An org field of 0 inherits Defaults, then the online worker capacity for resources.
 // Counts default to 50 services and 10 non-deleted previews.
+//
+// Memory limits are ceilings, not reservations, and placement does not admit by memory, so a
+// memory budget inherited from worker hardware only advises: going over it saves and deploys
+// with a warning (see WithWarnings) that also reports the workers' measured free memory. An
+// explicit org or panel memory quota still refuses.
 package quota
 
 import (
@@ -36,6 +41,63 @@ type Checker struct {
 	// Capacity returns the cluster's resource planning budget, including a legitimate zero
 	// when no worker is available. Explicit org and panel values always take precedence.
 	Capacity func(context.Context) (core.Org, error)
+	// Free reports the measured free memory of the workers behind the inherited budget (ok
+	// false when unknown). It only enriches warnings.
+	Free func(context.Context) (mb int, ok bool)
+}
+
+type warningsKey struct{}
+
+// Warnings collects advisories raised by checks running under a context from WithWarnings.
+type Warnings struct {
+	mu   sync.Mutex
+	list []string
+}
+
+// WithWarnings returns a context whose checks record advisories in the returned collector.
+// Without one, advisories are dropped: background callers proceed exactly as API callers do.
+func WithWarnings(ctx context.Context) (context.Context, *Warnings) {
+	w := &Warnings{}
+	return context.WithValue(ctx, warningsKey{}, w), w
+}
+
+// List returns the advisories recorded so far, without duplicates.
+func (w *Warnings) List() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.list...)
+}
+
+func warn(ctx context.Context, msg string) {
+	w, _ := ctx.Value(warningsKey{}).(*Warnings)
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, m := range w.list {
+		if m == msg {
+			return
+		}
+	}
+	w.list = append(w.list, msg)
+}
+
+// freeNote describes measured free worker memory against the memory a change adds (0 for
+// none), or "" when nothing was measured.
+func (c Checker) freeNote(ctx context.Context, adds int) string {
+	if c.Free == nil {
+		return ""
+	}
+	free, ok := c.Free(ctx)
+	if !ok {
+		return ""
+	}
+	note := fmt.Sprintf("; workers have %d MB of memory free right now", free)
+	if adds > free {
+		note += fmt.Sprintf(", less than the %d MB this change adds, so containers may be OOM-killed under load", adds)
+	}
+	return note
 }
 
 // Limits resolves explicit limits and static defaults. Dynamic callers use Resolve or
@@ -194,6 +256,7 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 	requests := c.CPUAccounting(o) == "requests"
 	added := 0
 	memGrows, cpuGrows := false, false
+	memAdds := 0
 	for _, s := range svcs {
 		m, cp, request := footprint(s)
 		u.Services++
@@ -216,14 +279,21 @@ func (c Checker) CheckServices(ctx context.Context, os store.OrgStore, svcs ...*
 			newCPU = request
 		}
 		memGrows = memGrows || m > oldMem
+		memAdds += m - oldMem
 		cpuGrows = cpuGrows || newCPU > oldCPU
 	}
 	cpu, accounting := c.cpuUsage(o, u)
-	switch {
-	case added > 0 && existing+len(svcs) > q.MaxServices:
+	if added > 0 && existing+len(svcs) > q.MaxServices {
 		return &Error{fmt.Sprintf("the org has reached its limit of %d services (it has %d; this would add %d)", q.MaxServices, existing+len(svcs)-added, added)}
-	case u.MemoryMB > q.MaxMemoryMB && memGrows:
-		return c.resourceError(c.memInherited(o), fmt.Sprintf("the org's configured memory limits would total %d MB (replicas x memory limit, not memory in use)", u.MemoryMB), q.MaxMemoryMB, "MB")
+	}
+	if u.MemoryMB > q.MaxMemoryMB && memGrows {
+		what := fmt.Sprintf("the org's configured memory limits would total %d MB (replicas x memory limit, not memory in use)", u.MemoryMB)
+		if !c.memInherited(o) {
+			return c.resourceError(false, what, q.MaxMemoryMB, "MB")
+		}
+		warn(ctx, fmt.Sprintf("%s, over the team memory budget of %d MB derived from worker hardware%s. Saved anyway: that budget only advises", what, q.MaxMemoryMB, c.freeNote(ctx, max(0, memAdds))))
+	}
+	switch {
 	case cpu > q.MaxCPUMilli && cpuGrows:
 		return c.resourceError(c.cpuInherited(o), fmt.Sprintf("the org's configured CPU would total %d millicores (replicas x CPU %s)", cpu, accounting), q.MaxCPUMilli, "millicores")
 	}
@@ -313,9 +383,13 @@ func (c Checker) CheckDeployment(ctx context.Context, os store.OrgStore, svc *co
 		return err
 	}
 	cpu, accounting := c.cpuUsage(o, u)
+	if u.MemoryMB > q.MaxMemoryMB {
+		if !c.memInherited(o) {
+			return c.resourceError(false, fmt.Sprintf("cannot deploy %s: the org's configured memory limits total %d MB (replicas x memory limit, not memory in use). Reduce replicas or memory limits", svc.Name, u.MemoryMB), q.MaxMemoryMB, "MB")
+		}
+		warn(ctx, fmt.Sprintf("deploying %s: the org's configured memory limits total %d MB (replicas x memory limit, not memory in use), over the team memory budget of %d MB derived from worker hardware%s", svc.Name, u.MemoryMB, q.MaxMemoryMB, c.freeNote(ctx, 0)))
+	}
 	switch {
-	case u.MemoryMB > q.MaxMemoryMB:
-		return c.resourceError(c.memInherited(o), fmt.Sprintf("cannot deploy %s: the org's configured memory limits total %d MB (replicas x memory limit, not memory in use). Reduce replicas or memory limits", svc.Name, u.MemoryMB), q.MaxMemoryMB, "MB")
 	case cpu > q.MaxCPUMilli:
 		return c.resourceError(c.cpuInherited(o), fmt.Sprintf("cannot deploy %s: the org's configured CPU totals %d millicores (replicas x CPU %s). Reduce replicas or CPU %ss", svc.Name, cpu, accounting, accounting), q.MaxCPUMilli, "millicores")
 	case u.Services > q.MaxServices:
