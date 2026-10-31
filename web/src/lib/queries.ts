@@ -11,6 +11,7 @@ export const qk = {
   registryCredentials: (org: string) => ['org', org, 'registry-credentials'] as const,
   production: (org: string, s: string) => ['org', org, 'service', s, 'production'] as const,
  projectHTTPS: (org:string,p:string)=>org&&p?["org",org,"project",p,"https"] as const:["platform","https"] as const,
+ orgHTTPS: (org: string) => ['org', org, 'https'] as const,
  certificateRecords: ['platform', 'https', 'records'] as const,
   setup: ['setup'] as const,
   me: ['me'] as const,
@@ -63,6 +64,7 @@ export const qk = {
   updates: ['updates'] as const,
   nodeCleanup: ['platform', 'node-cleanup'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
+  platformOrgs: ['platform', 'orgs'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
   connection: (org: string, s: string, env: string) => ['org', org, 'service', s, 'connection', env] as const,
   backups: (org: string, s: string) => ['org', org, 'service', s, 'backups'] as const,
@@ -73,6 +75,7 @@ export const qk = {
 
 export const q = {
  projectHTTPS: (org:string,p:string)=>queryOptions({queryKey:qk.projectHTTPS(org,p),queryFn:()=>api.projectHTTPS(org,p),refetchInterval:(query)=>query.state.data?.certificates.some(c=>['pending','issuing','deploying'].includes(c.status))?3000:30000,refetchOnWindowFocus:'always'}),
+ orgHTTPS: (org: string) => queryOptions({ queryKey: qk.orgHTTPS(org), queryFn: () => api.orgHTTPS(org), refetchInterval: (query) => query.state.data?.certificates.some(c => ['pending', 'issuing', 'deploying'].includes(c.status)) ? 3000 : 30000, refetchOnWindowFocus: 'always' }),
  certificateRecords: () => queryOptions({ queryKey: qk.certificateRecords, queryFn: api.certificateRecords, refetchInterval: (query) => query.state.data?.items.some(c => ['pending', 'issuing', 'deploying'].includes(c.status)) ? 3_000 : 30_000, refetchOnWindowFocus: 'always' }),
   setup: () => queryOptions({ queryKey: qk.setup, queryFn: api.setupStatus, staleTime: 60_000 }),
   me: () =>
@@ -171,6 +174,7 @@ export const q = {
   githubRepos: (org: string) =>
     queryOptions({ queryKey: qk.githubRepos(org), queryFn: () => api.githubRepos(org), staleTime: 60_000, retry: false }),
   nodeResources: () => queryOptions({ queryKey: qk.nodeResources, queryFn: api.nodeResources, refetchInterval: 15_000 }),
+  platformOrgs: () => queryOptions({ queryKey: qk.platformOrgs, queryFn: api.platformOrgs, staleTime: 30_000 }),
   nodes: () =>
     queryOptions({
       queryKey: qk.nodes,

@@ -73,6 +73,22 @@ func OpenKey(box KeyBox, org string, a *store.ExternalAccess) ([]byte, error) {
 	return box.OpenCertKey(keyPurpose(org, a.ServiceID), a.TLSKeySealed[12:], a.TLSKeySealed[:12])
 }
 
+// SealKey seals keyPEM into a.TLSKeySealed (the format OpenKey reads back), under the same AAD
+// EnsureCertificate uses. The platform-issuer path (deploy.Orchestrator) uses it to record the
+// shared *.db.<BaseDomain> certificate's key on a's row without going through
+// EnsureCertificate's self-signed issuance; a.TLSCertPEM is set by the caller.
+func SealKey(box KeyBox, org string, a *store.ExternalAccess, keyPEM []byte) error {
+	ct, nonce, err := box.SealCertKey(keyPurpose(org, a.ServiceID), keyPEM)
+	if err != nil {
+		return err
+	}
+	if len(nonce) != 12 {
+		return errors.New("invalid certificate key nonce")
+	}
+	a.TLSKeySealed = append(append([]byte(nil), nonce...), ct...)
+	return nil
+}
+
 // TLSURL selects verified client TLS. Clients must supply the downloaded CA file;
 // MySQL URL parameters are for go-sql-driver/mysql's registered TLS config named berth.
 func TLSURL(kind, raw string) string {

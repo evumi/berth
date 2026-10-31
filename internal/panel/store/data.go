@@ -58,11 +58,25 @@ type BackupSchedule struct {
 }
 
 // ServiceLink says that ServiceID receives the connection URL of DatabaseID as a variable.
+//
+// EnvPrefix, IsolatedDB and RedisDB are set only for a link a template install created by
+// binding one of a project's existing databases (templates.Database.Bind != "new"; ordinary
+// links made through the links API or a freshly created database keep them empty/-1, which
+// preserves every link's variable keys exactly as before this field existed):
+//   - EnvPrefix: the <PREFIX>_HOST/_PORT/_USER/_PASSWORD/_NAME/_URL (and, for redis, _DB)
+//     variable keys this link also writes, alongside the kind's ordinary <KIND>_URL key.
+//   - IsolatedDB: for postgres, the dedicated database and role name created in the bound
+//     instance for this application alone (never the instance's own admin credentials).
+//   - RedisDB: for redis, the logical database index (0-15) allocated to this application,
+//     distinct from every other link of the same instance; -1 when not applicable.
 type ServiceLink struct {
 	OrgID      string    `json:"-"`
 	DatabaseID string    `json:"database_id"`
 	ServiceID  string    `json:"service_id"`
 	CreatedAt  time.Time `json:"created_at"`
+	EnvPrefix  string    `json:"env_prefix,omitempty"`
+	IsolatedDB string    `json:"isolated_db,omitempty"`
+	RedisDB    int       `json:"redis_db,omitempty"`
 }
 
 // PreviewDatabase is how the previews of a database service's project reach it
@@ -115,6 +129,7 @@ type ExternalAccess struct {
 	TLSCertPEM   string
 	TLSKeySealed []byte
 	TLSHosts     []string
+	TLSIssuer    string // "self_signed" (default) or "platform"; empty = self_signed
 	UpdatedBy    string
 	UpdatedAt    time.Time
 }

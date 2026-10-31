@@ -402,6 +402,21 @@ func (s *server) deleteService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, fmt.Errorf("%s was created with another service and is deleted with it: %w", svc.Name, core.ErrConflict))
 		return
 	}
+	// A template bound this service to an existing database and created a dedicated database
+	// and role for it alone; deleting it drops that too (never the bound database itself), so
+	// it needs the same explicit, typed confirmation as other destructive one-way actions
+	// (api.putNodeOffline, api.resetPreview): ?confirm=<service slug>.
+	if s.d.P2.Databases != nil {
+		isolated, err := s.d.P2.Databases.HasIsolatedLinks(ctx, os, svc.ProjectID, svc.ID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if isolated && r.URL.Query().Get("confirm") != svc.Slug {
+			s.writeError(w, r, invalid("confirm", "this service has a dedicated database/role created for it; confirm=<service slug> to delete it too"))
+			return
+		}
+	}
 	if svc.Platform == core.PlatformD2 {
 		links, err := os.ServiceLinks(ctx, svc.ID)
 		if err != nil {

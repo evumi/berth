@@ -3,6 +3,7 @@ package certs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,17 @@ type cloudDNS struct {
 }
 
 func newCloudDNS(ctx context.Context, c DNSCredentials) (*cloudDNS, error) {
+	a, err := newSDKClients(c)
+	if err != nil {
+		return nil, err
+	}
+	return &cloudDNS{ctx: ctx, api: a, discover: discoverDNSRecord, records: map[string]dnsRecord{}}, nil
+}
+
+// newSDKClients builds the raw AliDNS/DNSPod client for c.Kind, shared by the ACME DNS-01
+// challenge provider (newCloudDNS, TXT records) and the A-record provider (providerRecords,
+// added alongside DNSRecords).
+func newSDKClients(c DNSCredentials) (*sdkDNS, error) {
 	a := &sdkDNS{}
 	var err error
 	if c.Kind == "alidns" {
@@ -46,7 +58,7 @@ func newCloudDNS(ctx context.Context, c DNSCredentials) (*cloudDNS, error) {
 	if err != nil {
 		return nil, errors.New("DNS provider client unavailable")
 	}
-	return &cloudDNS{ctx: ctx, api: a, discover: discoverDNSRecord, records: map[string]dnsRecord{}}, nil
+	return a, nil
 }
 func discoverDNSRecord(ctx context.Context, domain, key string) (dnsRecord, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -231,4 +243,184 @@ func (a *sdkDNS) find(ctx context.Context, r dnsRecord) ([]string, error) {
 		}
 	}
 	return nil, errors.New("DNS TXT lookup exceeds page budget")
+}
+
+// sdkDNS also implements providerRecords (A records for database external access DNS). It
+// reuses the same ali/tencent clients as the ACME DNS-01 (TXT) provider above; name arguments
+// here are the full, lowercase hostname, and zone is its registrable parent - the methods
+// compute the zone-relative RR themselves.
+
+// findA locates the single A record at the zone-relative label rr, if any.
+func (a *sdkDNS) findA(ctx context.Context, zone, rr string) (id, ip string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	if a.ali != nil {
+		q := new(aliapi.DescribeDomainRecordsRequest).SetDomainName(zone).SetRRKeyWord(rr).SetTypeKeyWord("A").SetSearchMode("COMBINATION").SetPageSize(100)
+		res, err := aliapi.DescribeDomainRecordsWithContext(ctx, a.ali, q, &dara.RuntimeOptions{})
+		if err != nil || res == nil || res.Body == nil || res.Body.DomainRecords == nil {
+			return "", "", errors.New("AliDNS A record lookup failed")
+		}
+		for _, row := range res.Body.DomainRecords.Record {
+			if row != nil && row.RR != nil && row.Type != nil && *row.RR == rr && *row.Type == "A" && row.RecordId != nil && row.Value != nil {
+				return *row.RecordId, *row.Value, nil
+			}
+		}
+		return "", "", nil
+	}
+	q := dnspod.NewDescribeRecordListRequest()
+	q.Domain = common.StringPtr(zone)
+	q.Subdomain = common.StringPtr(rr)
+	q.RecordType = common.StringPtr("A")
+	res, err := dnspod.DescribeRecordListWithContext(ctx, a.tencent, q)
+	var e *errorsdk.TencentCloudSDKError
+	if errors.As(err, &e) && e.Code == dnspod.RESOURCENOTFOUND_NODATAOFRECORD {
+		return "", "", nil
+	}
+	if err != nil || res == nil || res.Response == nil {
+		return "", "", errors.New("DNSPod A record lookup failed")
+	}
+	for _, row := range res.Response.RecordList {
+		if row != nil && row.Name != nil && row.Type != nil && *row.Name == rr && *row.Type == "A" && row.RecordId != nil && row.Value != nil {
+			return strconv.FormatUint(*row.RecordId, 10), *row.Value, nil
+		}
+	}
+	return "", "", nil
+}
+
+// upsertA creates or updates the A record for name (full hostname, under zone) to ip.
+func (a *sdkDNS) upsertA(ctx context.Context, zone, name, ip string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rr := strings.TrimSuffix(name, "."+zone)
+	if rr == "" || rr == name {
+		return fmt.Errorf("%s is not under zone %s", name, zone)
+	}
+	id, existingIP, err := a.findA(ctx, zone, rr)
+	if err != nil {
+		return err
+	}
+	if id != "" && existingIP == ip {
+		return nil // already correct
+	}
+	if a.ali != nil {
+		if id != "" {
+			q := new(aliapi.UpdateDomainRecordRequest).SetRecordId(id).SetRR(rr).SetType("A").SetValue(ip).SetTTL(60)
+			if _, err := aliapi.UpdateDomainRecordWithContext(ctx, a.ali, q, &dara.RuntimeOptions{}); err != nil {
+				return errors.New("AliDNS A record update failed")
+			}
+			return nil
+		}
+		q := new(aliapi.AddDomainRecordRequest).SetDomainName(zone).SetRR(rr).SetType("A").SetValue(ip).SetTTL(60)
+		if _, err := aliapi.AddDomainRecordWithContext(ctx, a.ali, q, &dara.RuntimeOptions{}); err != nil {
+			return errors.New("AliDNS A record creation failed")
+		}
+		return nil
+	}
+	if id != "" {
+		n, perr := strconv.ParseUint(id, 10, 64)
+		if perr != nil {
+			return errors.New("invalid DNS record ID")
+		}
+		q := dnspod.NewModifyRecordRequest()
+		q.Domain = common.StringPtr(zone)
+		q.RecordId = &n
+		q.SubDomain = common.StringPtr(rr)
+		q.RecordType = common.StringPtr("A")
+		q.RecordLine = common.StringPtr("默认")
+		q.Value = common.StringPtr(ip)
+		q.TTL = common.Uint64Ptr(60)
+		if _, err := dnspod.ModifyRecordWithContext(ctx, a.tencent, q); err != nil {
+			return errors.New("DNSPod A record update failed")
+		}
+		return nil
+	}
+	q := dnspod.NewCreateRecordRequest()
+	q.Domain = common.StringPtr(zone)
+	q.SubDomain = common.StringPtr(rr)
+	q.RecordType = common.StringPtr("A")
+	q.RecordLine = common.StringPtr("默认")
+	q.Value = common.StringPtr(ip)
+	q.TTL = common.Uint64Ptr(60)
+	if _, err := dnspod.CreateRecordWithContext(ctx, a.tencent, q); err != nil {
+		return errors.New("DNSPod A record creation failed")
+	}
+	return nil
+}
+
+// deleteA removes the A record for name, if any. Deleting by id is type-agnostic, so this
+// reuses the same remove() the TXT challenge cleanup uses.
+func (a *sdkDNS) deleteA(ctx context.Context, zone, name string) error {
+	rr := strings.TrimSuffix(name, "."+zone)
+	if rr == "" || rr == name {
+		return fmt.Errorf("%s is not under zone %s", name, zone)
+	}
+	id, _, err := a.findA(ctx, zone, rr)
+	if err != nil {
+		return err
+	}
+	if id == "" {
+		return nil
+	}
+	return a.remove(ctx, zone, id)
+}
+
+// listA returns every A record of zone, full (lowercase) name -> ip. "@" is the zone apex.
+func (a *sdkDNS) listA(ctx context.Context, zone string) (map[string]string, error) {
+	out := map[string]string{}
+	full := func(rr string) string {
+		if rr == "@" || rr == "" {
+			return strings.ToLower(zone)
+		}
+		return strings.ToLower(rr + "." + zone)
+	}
+	if a.ali != nil {
+		for page := int64(1); ; page++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			q := new(aliapi.DescribeDomainRecordsRequest).SetDomainName(zone).SetTypeKeyWord("A").SetPageSize(100).SetPageNumber(page)
+			res, err := aliapi.DescribeDomainRecordsWithContext(ctx, a.ali, q, &dara.RuntimeOptions{})
+			if err != nil || res == nil || res.Body == nil || res.Body.DomainRecords == nil {
+				return nil, errors.New("AliDNS A record listing failed")
+			}
+			rows := res.Body.DomainRecords.Record
+			for _, row := range rows {
+				if row != nil && row.RR != nil && row.Type != nil && row.Value != nil && *row.Type == "A" {
+					out[full(*row.RR)] = *row.Value
+				}
+			}
+			if len(rows) < 100 {
+				return out, nil
+			}
+		}
+	}
+	for page := int64(0); ; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		q := dnspod.NewDescribeRecordListRequest()
+		q.Domain = common.StringPtr(zone)
+		q.RecordType = common.StringPtr("A")
+		q.Limit = common.Uint64Ptr(100)
+		q.Offset = common.Uint64Ptr(uint64(page) * 100)
+		res, err := dnspod.DescribeRecordListWithContext(ctx, a.tencent, q)
+		var e *errorsdk.TencentCloudSDKError
+		if errors.As(err, &e) && e.Code == dnspod.RESOURCENOTFOUND_NODATAOFRECORD {
+			return out, nil
+		}
+		if err != nil || res == nil || res.Response == nil {
+			return nil, errors.New("DNSPod A record listing failed")
+		}
+		rows := res.Response.RecordList
+		for _, row := range rows {
+			if row != nil && row.Name != nil && row.Type != nil && row.Value != nil && *row.Type == "A" {
+				out[full(*row.Name)] = *row.Value
+			}
+		}
+		if len(rows) < 100 {
+			return out, nil
+		}
+	}
 }

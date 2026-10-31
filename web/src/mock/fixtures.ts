@@ -948,6 +948,16 @@ export interface ExternalRow {
   node_id: string
   /** A port the old container still publishes (closed, reserved) until it is replaced. */
   closing_ports?: number[]
+  /** TLS certificate issuer: "self_signed" (default) or "platform". */
+  tls_issuer?: 'self_signed' | 'platform'
+  /** Host for platform-issued certificate. */
+  host?: string
+  /** Host source for platform certificate. */
+  host_source?: 'platform' | ''
+  /** Platform-issued certificate hostnames. */
+  tls_hosts?: string[]
+  /** Legacy plaintext ports that should be replaced. */
+  legacy_plaintext_ports?: number[]
 }
 export const externalAccess: Record<string, ExternalRow> = {
   svc_pg: { enabled: true, requested_port: 0, port: 23817, allow_cidrs: ['203.0.113.0/24', '2001:db8:42::/48'], node_id: 'node_tokyo1' },

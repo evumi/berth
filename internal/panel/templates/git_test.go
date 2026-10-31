@@ -144,7 +144,7 @@ func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 		queued = append(queued, s.Slug)
 		return &core.Deployment{ID: "dep-" + s.Slug, ServiceID: s.ID, EnvironmentID: e.ID}, nil
 	}
-	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "production input"}, false)
+	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "production input"}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestGitInstallIsolationAndQueueOrder(t *testing.T) {
 	if a := vals(prod.ID); a["INPUT"] != "production input" || len(a["SECRET"]) != 64 {
 		t.Fatalf("production inputs not stored")
 	}
-	if _, err = in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false); !errors.Is(err, core.ErrConflict) {
+	if _, err = in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false, nil); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("duplicate Worker: %v", err)
 	}
 	if len(d2.attached) != 1 {
@@ -202,7 +202,7 @@ func TestGitD2MissingCapability(t *testing.T) {
 	st, org, p, _, in := gitSetup(t)
 	in.D2 = nil
 	for _, dry := range []bool{true, false} {
-		if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, dry); !errors.Is(err, ErrUnavailable) {
+		if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, dry, nil); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("dry=%v: %v", dry, err)
 		}
 	}
@@ -220,7 +220,7 @@ func TestGitWithoutDatabaseNeedsNoD2(t *testing.T) {
 	tpl.Database = nil
 	tpl.WorkerDatabase = "sqlite"
 	tpl.Variables = nil
-	res, err := in.Install(ctx, org, p.ID, "", tpl, nil, false)
+	res, err := in.Install(ctx, org, p.ID, "", tpl, nil, false, nil)
 	if err != nil || res.D2 || res.Database != nil || len(res.Services) != 1 {
 		t.Fatalf("sqlite Worker without D2: %+v %v", res, err)
 	}
@@ -235,7 +235,7 @@ func TestGitInstallAtomicity(t *testing.T) {
 	ctx := context.Background()
 	st, org, p, _, in := gitSetup(t)
 	in.Importer.Secrets = failingBox{}
-	if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false); err == nil {
+	if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false, nil); err == nil {
 		t.Fatal("expected encryption failure")
 	}
 	services, _ := st.Org(org).Services(ctx, p.ID)
@@ -269,7 +269,7 @@ func TestGitInstallQuotaAndDryRun(t *testing.T) {
 				in.VariableEnvironment = "preview"
 				in.PreviewQuota = func(context.Context, store.OrgStore) error { called = true; return errors.New("quota") }
 			}
-			res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, kind == "dry")
+			res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, kind == "dry", nil)
 			if kind == "dry" {
 				if err != nil || len(res.Planned) != 1 || !res.D2 || res.Database != nil {
 					t.Fatalf("dry run: %+v %v", res, err)
@@ -296,7 +296,7 @@ func TestGitQueueFailureLeavesReviewableInstall(t *testing.T) {
 		calls++
 		return nil, errors.New("secret internal error")
 	}
-	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false)
+	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false, nil)
 	if err != nil || calls != 1 || res.Deployment != nil || len(res.Services) != 1 || len(res.Warnings) != 1 || strings.Contains(res.Warnings[0].Message, "secret") {
 		t.Fatalf("queue failure: %+v %v", res, err)
 	}
@@ -306,7 +306,7 @@ func TestGitD2FailureRollsBackWorkerAndVariables(t *testing.T) {
 	ctx := context.Background()
 	st, org, p, prod, in := gitSetup(t)
 	in.D2.(*fakeD2).err = errors.New("d2 unavailable")
-	if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false); err == nil {
+	if _, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false, nil); err == nil {
 		t.Fatal("expected D2 attach failure")
 	}
 	services, _ := st.Org(org).Services(ctx, p.ID)
@@ -337,7 +337,7 @@ func TestGitExplicitPreviewInputsAndPreviewReuse(t *testing.T) {
 		return &core.Deployment{ServiceID: s.ID, EnvironmentID: e.ID}, nil
 	}
 	in.VariableEnvironment = "preview"
-	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "preview only", "SECRET": "explicit preview secret"}, false)
+	res, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "preview only", "SECRET": "explicit preview secret"}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +376,7 @@ func TestGitFetchFailureLeavesNothing(t *testing.T) {
 			ctx := context.Background()
 			st, org, p, _, in := gitSetup(t)
 			in.Fetcher = f
-			_, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false)
+			_, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false, nil)
 			var fe *FetchError
 			if !errors.As(err, &fe) {
 				t.Fatalf("want a FetchError, got %v", err)

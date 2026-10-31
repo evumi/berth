@@ -180,6 +180,30 @@ func TestRunPortsAndPortOf(t *testing.T) {
 	}
 }
 
+// PlatformHost used to be duplicated (api/external.go and deploy/external_tls.go), with
+// different parameter orders and different empty-input handling (one silently returned "",
+// the other never checked at all). All three inputs are required now.
+func TestPlatformHost(t *testing.T) {
+	for _, tc := range []struct{ base, slug, label, want string }{
+		{"example.com", "acme", "mydb", "acme-mydb.db.example.com"},
+		{"", "acme", "mydb", ""},
+		{"example.com", "", "mydb", ""},
+		{"example.com", "acme", "", ""},
+		{"", "", "", ""},
+	} {
+		got, err := PlatformHost(tc.base, tc.slug, tc.label)
+		if tc.want == "" {
+			if err == nil || !errors.Is(err, core.ErrInvalid) {
+				t.Errorf("PlatformHost(%q,%q,%q) = %q, %v; want ErrPlatformHostUnavailable", tc.base, tc.slug, tc.label, got, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("PlatformHost(%q,%q,%q) = %q, %v; want %q, nil", tc.base, tc.slug, tc.label, got, err, tc.want)
+		}
+	}
+}
+
 func mustDo(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {

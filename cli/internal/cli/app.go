@@ -339,6 +339,9 @@ var knownErrorCodes = map[string]bool{
 	"internal": true, "rate_limited": true, "unavailable": true, "not_implemented": true, "too_large": true, "durability_unknown": true,
 	"storage_unreachable": true, "capability_disabled": true, "read_only": true, "kv_full": true, "confirm_required": true,
 	"write_outcome_unknown": true, "query_timeout": true, "database_permission": true, "database_busy": true,
+	// DNS provider / certificate scope errors (docs/DNS-PROVIDERS-AND-DB-TLS.md §5).
+	"no_provider_for_zone": true, "ambiguous_provider": true, "shared_name_not_owned": true,
+	"certificate_pending": true, "publicly_trusted": true,
 }
 
 func panelError(contentType string, body []byte) string {
@@ -352,6 +355,9 @@ func panelError(contentType string, body []byte) string {
 			Message       string `json:"message"`
 			Field         string `json:"field"`
 			RequiredScope string `json:"required_scope"`
+			// Candidates is set for ambiguous_provider only (docs/DNS-PROVIDERS-AND-DB-TLS.md §3.3):
+			// the DNS provider ids the caller can resubmit with --provider.
+			Candidates []string `json:"candidates"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(body, &envelope) != nil {
@@ -364,6 +370,9 @@ func panelError(contentType string, body []byte) string {
 	detail := e.Code + ": " + e.Message
 	if e.Field != "" {
 		detail += " (field: " + e.Field + ")"
+	}
+	if len(e.Candidates) > 0 {
+		detail += "; candidates: " + strings.Join(e.Candidates, ", ")
 	}
 	if e.RequiredScope != "" {
 		detail += "; sign in again and grant scope " + e.RequiredScope

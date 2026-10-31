@@ -2,11 +2,12 @@ import * as React from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Activity, ArrowRight, ChartColumn, ChartLine, ChartPie, ExternalLink, Ghost, GitBranch, HardDrive, Image as ImageIcon, KeyRound, NotebookPen, Sparkles, Workflow, type LucideIcon } from 'lucide-react'
+import { useQuery } from '@tanstack/react-query'
 import { secretInputProps } from '@/lib/form'
 import { api, ApiError } from '@/lib/api'
-import { qk } from '@/lib/queries'
+import { q, qk } from '@/lib/queries'
 import { workerKeys } from '@/lib/worker'
-import type { ImportResult, Template } from '@/lib/types'
+import type { ImportResult, Template, TemplateDatabase, TemplateDatabaseChoice } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { errorText, useLang, useT } from '@/i18n'
 import { PlannedList, WarningList } from '@/components/import-plan'
@@ -14,9 +15,78 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Field, Input } from '@/components/ui/input'
+import { NativeSelect } from '@/components/ui/select'
 import { Callout, toast } from '@/components/ui/feedback'
 import { Mono } from '@/components/common'
 import { useWorkerText } from '@/components/worker/text'
+
+/** The mode a database's choice starts in before the caller picks one: "existing" is forced
+ * (there is no picker to change it, so defaulting to "new" would hide the service picker and
+ * leave the install button enabled with nothing actually selected); "either" defaults to "new"
+ * like before. */
+export function defaultDBChoiceMode(bind: TemplateDatabase['bind']): TemplateDatabaseChoice['mode'] {
+  return bind === 'existing' ? 'existing' : 'new'
+}
+
+/** Whether any of the template's bindable databases still needs a choice: "existing" (forced or
+ * picked under "either") with no service selected yet. Disables install/preview until resolved. */
+export function isDBChoiceMissing(bindable: TemplateDatabase[], dbChoices: Record<string, TemplateDatabaseChoice>): boolean {
+  return bindable.some((d) => (dbChoices[d.env_prefix]?.mode ?? defaultDBChoiceMode(d.bind)) === 'existing' && !dbChoices[d.env_prefix]?.service_id)
+}
+
+/** Picks "new" or an existing database for each of the template's databases whose bind is not
+ * fixed to "new" (bind: "existing" | "either"). Project databases of the right kind are listed
+ * from the project's own services (rule 2: never a host, port or credential). */
+function DatabaseBindFields({ org, project, tpl, choices, onChange }: {
+  org: string
+  project: string
+  tpl: Template
+  choices: Record<string, TemplateDatabaseChoice>
+  onChange: (prefix: string, choice: TemplateDatabaseChoice) => void
+}) {
+  const t = useT()
+  const bindable = (tpl.databases ?? []).filter((d) => d.bind !== 'new')
+  const services = useQuery(q.services(org, project))
+  if (bindable.length === 0) return null
+  return (
+    <div className="flex flex-col gap-4">
+      <h3 className="text-md font-medium text-title">{t.templates.databases}</h3>
+      {bindable.map((d) => {
+        const existing = (services.data?.items ?? []).filter((s) => s.source.type === 'database' && s.source.database_kind === d.kind)
+        const choice = choices[d.env_prefix] ?? { mode: defaultDBChoiceMode(d.bind) }
+        return (
+          <div key={d.env_prefix} className="flex flex-col gap-2 rounded-sm border border-border-light p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-sm text-title">{d.name}</span>
+              <Badge>{d.kind}</Badge>
+            </div>
+            {d.bind === 'either' && (
+              <NativeSelect
+                inputSize="md"
+                value={choice.mode}
+                onChange={(e) => onChange(d.env_prefix, { mode: e.target.value as 'new' | 'existing', service_id: choice.service_id })}
+              >
+                <option value="new">{t.templates.dbNew}</option>
+                <option value="existing">{t.templates.dbExisting}</option>
+              </NativeSelect>
+            )}
+            {choice.mode === 'existing' && (
+              <NativeSelect
+                inputSize="md"
+                value={choice.service_id ?? ''}
+                onChange={(e) => onChange(d.env_prefix, { mode: 'existing', service_id: e.target.value })}
+              >
+                <option value="" disabled hidden>{t.templates.dbPick}</option>
+                {existing.length === 0 && <option value="" disabled>{t.templates.dbNone(d.kind)}</option>}
+                {existing.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </NativeSelect>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
 
 const ICONS: Record<string, LucideIcon> = {
   ghost: Ghost,
@@ -70,13 +140,16 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
     Object.fromEntries(tpl.variables.map((v) => [v.key, v.default ?? ''])),
   )
   const [plan, setPlan] = React.useState<ImportResult | null>(null)
+  const [dbChoices, setDbChoices] = React.useState<Record<string, TemplateDatabaseChoice>>({})
   // Only send what the person typed; generated secrets are created server side.
   const body = () => Object.fromEntries(Object.entries(values).filter(([, v]) => v.trim() !== ''))
+  const bindable = tpl.databases?.filter((d) => d.bind !== 'new') ?? []
   const missing = tpl.variables.some((v) => v.required && !v.generate && !values[v.key]?.trim())
+    || isDBChoiceMissing(bindable, dbChoices)
 
-  const preview = useMutation({ mutationFn: () => api.installTemplate(org, project, tpl.id, body(), true), onSuccess: setPlan })
+  const preview = useMutation({ mutationFn: () => api.installTemplate(org, project, tpl.id, body(), true, dbChoices), onSuccess: setPlan })
   const install = useMutation({
-    mutationFn: () => api.installTemplate(org, project, tpl.id, body(), false),
+    mutationFn: () => api.installTemplate(org, project, tpl.id, body(), false, dbChoices),
     onSuccess: async (r) => {
       await qc.invalidateQueries({ queryKey: qk.services(org, project) })
       toast(t.templates.installed(tpl.name, r.services.length + (r.database ? 1 : 0)))
@@ -190,6 +263,13 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
                 ))}
               </div>
             )}
+            <DatabaseBindFields
+              org={org}
+              project={project}
+              tpl={tpl}
+              choices={dbChoices}
+              onChange={(prefix, choice) => setDbChoices((x) => ({ ...x, [prefix]: choice }))}
+            />
             {formError != null && !formErrorIsField && (
               <Callout tone="danger">
                 {formError instanceof ApiError && formError.code === 'unavailable' ? t.templates.unavailable : errorText(t, formError)}

@@ -651,6 +651,20 @@ func (r *Runtime) ContainerSecrets(ctx context.Context, containerID string) ([]s
 	return append(values, fv...), nil
 }
 
+// AddRedact extends instanceID's ad hoc redaction set (the one RunContainer.redact and
+// RunContainer.files seed) with more values, without touching the container: dbcontrol's
+// external_tls_rotate uses it for the new private key it writes into a running proxy, which
+// RunContainer never saw. A log reader that starts after the rotate is already covered by the
+// dynamic file re-read in fileSecrets (LabelFiles); this also protects one already streaming.
+func (r *Runtime) AddRedact(instanceID string, values []string) {
+	if instanceID == "" || len(values) == 0 {
+		return
+	}
+	r.redactMu.Lock()
+	r.redact[instanceID] = append(r.redact[instanceID], values...)
+	r.redactMu.Unlock()
+}
+
 // fileSecrets returns the contents of the container's files (LabelFiles) for redaction, read
 // back from the container so they survive an agent restart as env values do. Without the label
 // there is nothing to read. A read failure is an error: a stream that could leak the files is

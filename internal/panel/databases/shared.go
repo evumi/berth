@@ -59,8 +59,9 @@ func GatewayHost(dbID, scopeID string) string { return core.ServiceHostname(dbID
 
 // SharedLinkVariables are the link variables of a shared database in a preview: the scope's
 // credentials at the gateway. MongoDB connects directly: the gateway is the replica set's
-// primary, and discovering the members would bypass it.
-func SharedLinkVariables(kind, host string, port int, c Credentials) map[string]string {
+// primary, and discovering the members would bypass it. prefix is "" for an ordinary link; see
+// PrefixedLinkVariables for a template's bound-existing-database link.
+func SharedLinkVariables(kind, prefix, host string, port int, c Credentials) map[string]string {
 	u := URLAt(kind, host, port, c)
 	if kind == "mongodb" {
 		u += "&directConnection=true"
@@ -68,6 +69,18 @@ func SharedLinkVariables(kind, host string, port int, c Credentials) map[string]
 	vals := map[string]string{kinds[kind].URLKey: u}
 	if kind == "libsql" {
 		vals[LibSQLTokenKey] = c.Password
+	}
+	if prefix == "" {
+		return vals
+	}
+	for k, v := range PrefixedLinkVariables(kind, prefix, host, port, c) {
+		vals[k] = v
+	}
+	if kind == "mongodb" {
+		// Restore the gateway's directConnection=true suffix PrefixedLinkVariables does not
+		// know about, on both the key it also set.
+		vals[kinds[kind].URLKey] = u
+		vals[prefix+"_URL"] = u
 	}
 	return vals
 }
@@ -105,7 +118,7 @@ func (m *Manager) linkValues(ctx context.Context, os store.OrgStore, sys store.S
 		if err != nil {
 			return nil, err
 		}
-		return SharedLinkVariables(db.Source.DatabaseKind, GatewayHost(db.ID, scope.ID), p.GatewayPort, c), nil
+		return SharedLinkVariables(db.Source.DatabaseKind, "", GatewayHost(db.ID, scope.ID), p.GatewayPort, c), nil
 	}
 	c, err := m.ensureCredentials(ctx, os, db, env)
 	if err != nil {
@@ -115,7 +128,7 @@ func (m *Manager) linkValues(ctx context.Context, os store.OrgStore, sys store.S
 	if err != nil {
 		return nil, err
 	}
-	return LinkVariables(db.Source.DatabaseKind, host, c), nil
+	return LinkVariables(db.Source.DatabaseKind, "", host, c), nil
 }
 
 // gatewayPortsInUse are the gateway-range ports an external port took before the range was
@@ -225,7 +238,7 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 		if err != nil {
 			return err
 		}
-		sharedVals := SharedLinkVariables(kind, GatewayHost(db.ID, scope.ID), p.GatewayPort, sharedCreds)
+		sharedVals := SharedLinkVariables(kind, "", GatewayHost(db.ID, scope.ID), p.GatewayPort, sharedCreds)
 		previews := 0
 		for i := range envs {
 			e := &envs[i]
@@ -246,7 +259,7 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 				}
 				if ok {
 					for _, h := range db.ServiceHostnames(*e) {
-						froms = append(froms, LinkVariables(kind, h, c))
+						froms = append(froms, LinkVariables(kind, "", h, c))
 					}
 				}
 			} else {
@@ -259,7 +272,7 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 				if err != nil {
 					return err
 				}
-				to = LinkVariables(kind, host, c)
+				to = LinkVariables(kind, "", host, c)
 			}
 			for _, l := range links {
 				resolved, _, err := m.Secrets.Resolve(ctx, os, e.ID, l.ServiceID)
@@ -271,7 +284,7 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 					return err
 				}
 				vals, custom := map[string]string{}, false
-				for _, key := range LinkKeys(kind) {
+				for _, key := range LinkKeys(kind, "") {
 					have := hasVar(vars, l.ServiceID, key)
 					switch {
 					case !have:

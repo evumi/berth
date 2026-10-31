@@ -90,7 +90,7 @@ function PlatformSections() {
       {section === 'domain' && <PanelDomainSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
         <React.Suspense key={section} fallback={<SettingsSkeleton variant={section === 'providers' || section === 'certificates' ? 'list' : 'form'} />}>
-          <HTTPSSettings key={section} org="" project="" canWrite section={section} />
+          <HTTPSSettings key={section} scope="platform" org={org} canWrite section={section} />
         </React.Suspense>
       )}
     </>

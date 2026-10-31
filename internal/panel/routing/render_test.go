@@ -137,6 +137,35 @@ func TestRenderGolden(t *testing.T) {
 	}
 }
 
+// The platform's shared *.db.<BaseDomain> database-external-access certificate
+// (core.Certificate.Purpose == "db-external") has no route host, so Render must never select
+// or push it to Traefik even when it is present in Certs alongside ordinary routing certs.
+func TestRenderExcludesDBCertificate(t *testing.T) {
+	web := core.Service{ID: "svc_web", Port: 3000, Public: true}
+	dbCert := core.Certificate{ID: "crt_db", Domains: []string{"*.db.example.com"}, CertPEM: []byte("DB"), NotAfter: now.Add(time.Hour), Purpose: "db-external"}
+	webCert := core.Certificate{ID: "crt_web", Domains: []string{"*.acme.apps.example.com"}, CertPEM: []byte("WEB"), NotAfter: now.Add(time.Hour)}
+	in := Input{
+		Services: map[string]core.Service{web.ID: web},
+		Domains: []core.Domain{
+			{ID: "dom_web", ServiceID: "svc_web", EnvironmentID: "env_p", Hostname: "web-production.acme.apps.example.com", Generated: true},
+		},
+		Certs: []core.Certificate{dbCert, webCert},
+		Now:   now,
+	}
+	r, err := Render(in, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range r.Certs {
+		if c.ID == dbCert.ID {
+			t.Fatalf("db-external certificate was pushed to Traefik: %+v", r.Certs)
+		}
+	}
+	if len(r.Certs) != 1 || r.Certs[0].ID != webCert.ID {
+		t.Fatalf("certs = %+v", r.Certs)
+	}
+}
+
 func TestMatches(t *testing.T) {
 	tests := []struct {
 		name, host string

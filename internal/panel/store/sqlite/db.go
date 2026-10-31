@@ -156,6 +156,11 @@ func (d *DB) migrate(ctx context.Context) error {
 					return err
 				}
 			}
+			if version == "0051_org_https" {
+				if err := t.backfillOrgHTTPS(ctx); err != nil {
+					return err
+				}
+			}
 			_, err := t.q.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, version, time.Now().UnixNano())
 			return err
 		})

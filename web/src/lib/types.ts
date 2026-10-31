@@ -681,9 +681,30 @@ export interface Template {
   /** Compose service names. */
   services: string[]
   database?: { name: string; kind: DatabaseKind; link_to: string[] }
+  /** Current, possibly-multiple form of `database`; always set for a compose template (the
+   * legacy singular field normalizes into one entry with env_prefix "DB", bind "new"). */
+  databases?: TemplateDatabase[]
   /** Compose service that gets a DuckDB database; R2 names the variables that turn on R2 storage. */
   duckdb?: { service: string; mount_path?: string; r2?: { bucket: string; endpoint: string; region?: string; prefix: string; access_key_id: string; secret_access_key: string } }
   variables: TemplateVariable[]
+}
+
+export interface TemplateDatabase {
+  name: string
+  kind: DatabaseKind
+  link_to: string[]
+  /** Compose variable prefix: ${PREFIX_HOST}, _PORT, _USER, _PASSWORD, _NAME, _URL (redis: _DB). */
+  env_prefix: string
+  /** "new" always creates one; "existing" must bind one of the project's own; "either": the
+   * installer chooses (TemplateDatabaseChoice). Only postgres and redis support existing/either. */
+  bind: 'new' | 'existing' | 'either'
+}
+
+/** POST .../templates/{t} body field `databases`, keyed by env_prefix, for every database whose
+ * bind is not fixed to "new". */
+export interface TemplateDatabaseChoice {
+  mode: 'new' | 'existing'
+  service_id?: string
 }
 
 export interface ImportWarning {
@@ -707,6 +728,11 @@ export interface ImportResult {
   services: Service[]
   planned?: PlannedService[]
   database?: Service
+  /** Every database this install created ("new"), database's own entry included. */
+  databases?: Service[]
+  /** Every database this install bound instead of creating ("existing"); never deleted or
+   * deployed by this install. */
+  bound?: { env_prefix: string; service_id: string }[]
   warnings: ImportWarning[]
   /** Git templates: the D2 database was created and bound to the worker. */
   d2?: boolean
@@ -797,8 +823,8 @@ export interface ExternalAccess {
   /** The admin-set address of the node, else the IP its agent reported (flag, interface or
    * cloud metadata), else the panel's --public-ip; "" when unknown. */
   host: string
-  /** Where `host` came from; "" when unknown. */
-  host_source: 'admin' | 'node' | 'panel' | ''
+  /** Where `host` came from; "" when unknown. For platform TLS issuer, this is "platform". */
+  host_source: 'admin' | 'node' | 'panel' | 'platform' | ''
   node_id: string
   /** "" when not enabled. */
   url_template: string
@@ -811,6 +837,12 @@ export interface ExternalAccess {
    * or moved); it is closed to every source and stays reserved until the container is replaced. */
   state: 'disabled' | 'enabled' | 'closing'
   closing_ports: number[]
+  /** TLS certificate issuer: "self_signed" (default) or "platform" (uses public certificate). */
+  tls_issuer?: 'self_signed' | 'platform'
+  /** Platform-issued certificate hostnames (non-empty when tls_issuer is "platform"). */
+  tls_hosts?: string[]
+  /** Legacy plaintext ports that should be replaced. */
+  legacy_plaintext_ports?: number[]
 }
 
 export type AllowlistErrorCode = 'not_root' | 'docker_iptables_off' | 'ipv6_failed' | 'firewall_failed'
@@ -1504,12 +1536,60 @@ export interface CronJobInput {
   enabled?: boolean
 }
 
-export type DNSProvider = { id: string; name: string; kind: 'cloudflare' | 'alidns' | 'tencentcloud'; configured: boolean; updated_at: string }
-export type ProjectCertificate = {
-  id: string; provider_id: string; name: string; status: CertStatus; error: string;
-  attempts: number; retry_at: string; updated_at: string; not_after?: string; renew_after?: string;
+/** One row of GET /platform/orgs, the admin UI's organization picker for `shared_org_ids`. */
+export interface PlatformOrg {
+  id: string
+  name: string
+  slug: string
+  created_at: string
 }
-export type ProjectHTTPS = { scope?: 'platform'|'project'; base_domain?: string; default_provider_id?: string; providers: DNSProvider[]; certificates: ProjectCertificate[] }
+export interface PlatformOrgsList {
+  items: PlatformOrg[]
+  /** True once the list hit the server's safety cap; it is not paginated otherwise. */
+  truncated?: boolean
+}
+export type DNSProvider = {
+  id: string
+  name: string
+  kind: 'cloudflare' | 'alidns' | 'tencentcloud'
+  configured: boolean
+  updated_at: string
+  /** List of DNS zones; only present for configured providers. */
+  zones?: string[]
+  /** When zones were last refreshed. */
+  zones_at?: string
+  /** "org" (owned by organization) or "platform" (provided by platform). */
+  source?: 'org' | 'platform'
+  /** Whether this is a platform provider shared with this organization. */
+  shared?: boolean
+  /** Organization IDs this provider is shared with (platform view only). */
+  shared_org_ids?: string[]
+}
+export type ProjectCertificate = {
+  id: string
+  provider_id: string
+  name: string
+  status: CertStatus
+  error: string
+  attempts: number
+  retry_at: string
+  updated_at: string
+  not_after?: string
+  renew_after?: string
+  /** Project ID if this certificate was requested from a project (legacy or for filtering). */
+  project_id?: string
+}
+export type ProjectHTTPS = {
+  scope?: 'platform' | 'org' | 'project'
+  base_domain?: string
+  default_provider_id?: string
+  /** Whether this endpoint is deprecated (old project-scoped HTTPS). */
+  deprecated?: boolean
+  /** Database certificate configuration. */
+  db_certificate?: { enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off' }
+  providers: DNSProvider[]
+  certificates: ProjectCertificate[]
+}
 
 /** Public certificate metadata. Only platform administrators can list all scopes. */
 export interface CertificateRecord {

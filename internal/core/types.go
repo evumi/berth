@@ -678,6 +678,7 @@ type Certificate struct {
 	NotAfter   time.Time `json:"not_after"`
 	RenewAfter time.Time `json:"renew_after"`
 	UpdatedAt  time.Time `json:"updated_at"`
+	Purpose    string    `json:"purpose,omitempty"` // "" for routing, "db-external" for database cert
 }
 
 type AuditEntry struct {

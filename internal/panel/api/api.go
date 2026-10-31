@@ -124,6 +124,8 @@ type Deps struct {
 	// redeploy the database.
 	ExternalReservedPorts []int
 	ExternalAllowlists    ExternalAllowlists
+	// DNSResolver backs POST .../external-access/dns-check (external.go). Nil: net.DefaultResolver.
+	DNSResolver DNSResolver
 	// Credentials reveals a database service's own credentials (*secrets.Box). Nil: the
 	// reveal route answers 503.
 	Credentials CredentialRevealer
@@ -317,13 +319,19 @@ func (s *server) routes() http.Handler {
 
 			r.Route("/platform/https", func(r chi.Router) {
 				r.Use(s.requireAdmin)
-				r.Get("/", s.getProjectHTTPS)
+				r.Get("/", s.getHTTPSView)
 				r.Get("/records", s.getPlatformCertificateRecords)
 				r.Put("/providers", s.putDNSProvider)
 				r.Put("/default-provider", s.setPlatformDNSProvider)
+				r.Put("/db-certificate", s.putDBCertificate)
 				r.Post("/providers/{provider}/test", s.testDNSProvider)
 				r.Post("/certificates", s.requestCertificates)
 				r.Post("/certificates/{certificate}/retry", s.retryProjectCertificate)
+			})
+
+			r.Route("/platform/orgs", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getPlatformOrgs)
 			})
 
 			r.Route("/platform/node-cleanup", func(r chi.Router) {
@@ -368,11 +376,21 @@ func (s *server) routes() http.Handler {
 				r.Get("/projects/{project}/worker/versions/{revision}", s.getWorkerRevision)
 				r.With(member).Post("/projects/{project}/worker/deploy", s.deployWorker)
 				r.With(member).Post("/projects/{project}/worker/invoke", s.invokeWorker)
-				r.Get("/projects/{project}/https", s.getProjectHTTPS)
+				// Deprecated: the org's HTTPS configuration filtered to one project (docs §5).
+				// New clients use /orgs/{org}/https below.
+				r.Get("/projects/{project}/https", s.getHTTPSView)
 				r.With(owner).Put("/projects/{project}/https/providers", s.putDNSProvider)
 				r.With(owner).Post("/projects/{project}/https/providers/{provider}/test", s.testDNSProvider)
 				r.With(owner).Post("/projects/{project}/https/certificates", s.requestCertificates)
 				r.With(owner).Post("/projects/{project}/https/certificates/{certificate}/retry", s.retryProjectCertificate)
+
+				r.Route("/https", func(r chi.Router) {
+					r.Get("/", s.getHTTPSView)
+					r.With(owner).Put("/providers", s.putDNSProvider)
+					r.With(owner).Post("/providers/{provider}/test", s.testDNSProvider)
+					r.With(owner).Post("/certificates", s.requestCertificates)
+					r.With(owner).Post("/certificates/{certificate}/retry", s.retryProjectCertificate)
+				})
 
 				r.With(member).Patch("/projects/{project}", s.patchProjectP1)
 				r.With(owner).Delete("/projects/{project}", s.deleteProject)

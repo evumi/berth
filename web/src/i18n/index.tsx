@@ -90,7 +90,10 @@ export function errorText(t: Messages, err: unknown): string {
     const base = (t.errors as Record<string, unknown>)[err.code]
     const msg = typeof base === 'string' ? base : t.errors.generic
     // Server messages are human readable and secret-free; show them for validation-type errors.
-    if ((err.code === 'invalid' || err.code === 'conflict' || err.code === 'quota_exceeded') && err.message) {
+    if (
+      (err.code === 'invalid' || err.code === 'conflict' || err.code === 'quota_exceeded' || err.code === 'no_provider_for_zone' || err.code === 'shared_name_not_owned') &&
+      err.message
+    ) {
       return `${msg} ${t.errors.detail(err.message)}`
     }
     return msg

@@ -10,14 +10,19 @@ var dataSpecs = []*spec{
 	{name: "database connection", use: "Connection metadata (no credentials)", method: "GET", path: svcP + "/connection", scope: "services:read", query: []qparam{envQuery}},
 	{name: "database reveal", use: "Reveal the database credentials (scope secrets:reveal; audited)", method: "POST", path: svcP + "/connection/reveal", scope: "secrets:reveal", query: []qparam{envQuery}},
 	{name: "database external-access", use: "Set external access", method: "PUT", path: svcP + "/external-access", scope: "services:write",
-		body: []field{boolean("enabled", "enabled", "Enable external access"), num("port", "port", "Host port (0 = auto)"), list("allow-cidrs", "allow_cidrs", "Allowed CIDRs (comma-separated)"), boolean("tls", "tls", "Require TLS")},
+		body: []field{boolean("enabled", "enabled", "Enable external access"), num("port", "port", "Host port (0 = auto)"), list("allow-cidrs", "allow_cidrs", "Allowed CIDRs (comma-separated)"), boolean("tls", "tls", "Require TLS"),
+			str("tls-issuer", "tls_issuer", "self_signed (default) or platform; absent keeps the saved value")},
 		before: func(in *invocation) error {
 			if !in.set["enabled"] {
 				return errors.New("--enabled or --enabled=false is required")
 			}
+			if v, ok := in.body["tls_issuer"].(string); ok && v != "self_signed" && v != "platform" {
+				return errors.New("--tls-issuer must be self_signed or platform")
+			}
 			return nil
 		}},
-	{name: "database ca", use: "Public TLS certificate of external access (PEM)", method: "GET", path: svcP + "/external-access/ca.pem", scope: "services:read", out: outText},
+	{name: "database ca", use: "Public TLS certificate of external access (PEM); 404 publicly_trusted when tls_issuer is platform (no CA to pin)", method: "GET", path: svcP + "/external-access/ca.pem", scope: "services:read", out: outText},
+	{name: "database external-dns-check", use: "Compare the platform hostname's DNS answer with the database's node (tls_issuer: platform only)", method: "POST", path: svcP + "/external-access/dns-check", scope: "services:write"},
 	{name: "database members", use: "Replicated database members", method: "GET", path: svcP + "/members", scope: "services:read", query: []qparam{envQuery}},
 	{name: "database browse", use: "Browse a table or collection (scope databases:read)", method: "POST", path: svcP + "/data", scope: "databases:read", emptyObject: true, query: []qparam{envQuery},
 		body: []field{str("collection", "collection", "Table or collection"), str("schema", "schema", "Schema"), num("offset", "offset", "Row offset"), str("cursor", "cursor", "Page cursor")}},

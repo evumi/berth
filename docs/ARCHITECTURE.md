@@ -643,6 +643,12 @@ reuse; there is no VACUUM.
 - Preview hostnames: `<service>-<env name>.<org slug>.preview.<base domain>` (env name
   `pr-<n>` or `pr-<n>-<repo>`; one label under the per-org wildcard), else the sslip.io form. Hostnames of sleeping or starting previews route to
   the panel's wake page, which redeploys the env's last live images.
+- Certificate selection is isolated three ways (`core.SelectCertificate`): a platform
+  certificate (`OrgID == ""`) is only offered for domains `UsesPlatformCertificate` admits; an
+  organization certificate (`OrgID != "" && ProjectID == ""`) only for domains of the same
+  `OrgID`; a certificate carried over from before org-scoped DNS Providers (`ProjectID != ""`)
+  only for domains of the same `ProjectID`. One organization's domain can never pick another
+  organization's (or platform's) certificate, even with overlapping SANs.
 
 ### Response headers and error codes
 
@@ -1507,6 +1513,28 @@ connection and external access".
   an allowlist does not encrypt them. Audit: `database.external_access` with enabled, port,
   requested port, ranges and what was done (redeploy, live push), never credentials;
   `database.credentials_revealed` with the environment for every reveal, never the values.
+- **Platform certificate** (`tls_issuer: "platform"`, the alternative to the self-signed trust
+  anchor above, DNS-PROVIDERS-AND-DB-TLS.md §4): a publicly trusted `*.db.<base domain>`
+  wildcard the platform issues and renews through its default DNS Provider when any database has
+  `tls_issuer: "platform"` or a platform admin turns on the "database certificate" switch
+  (`PUT /platform/https/db-certificate`); the certificate record's `Purpose: "db-external"`
+  keeps it out of route rendering (it has no routing host) and visible on the unified
+  certificate records page. `host` is then always `<org slug>-<service DNS label>.db.<base
+  domain>`, independent of node placement (unlike the self-signed `host` above); switching to it
+  needs `--base-domain`, a non-`"db"` org slug, a platform default Provider, and the wildcard
+  itself already issued (`409 certificate_pending` otherwise), and it is checked whether or not
+  external access is enabled yet. `certs` reconciles one A record per such host to the
+  database's node's public IP (`DNSRecords.UpsertA`/`DeleteA`, Cloudflare/AliDNS/DNSPod,
+  restricted to names under `*.db.<base>`) on placement change and every `Sync` round;
+  `POST .../external-access/dns-check` compares the host's resolution against the database's own
+  node (not an ingress node). The proxy script is told the new certificate without replacing the
+  container: `agent/dbcontrol`'s `external_tls_rotate` writes the files and reloads in place
+  (HAProxy `SIGUSR2`, PgBouncer `SIGHUP`, ProxySQL `PROXYSQL RELOAD TLS`), and
+  `external_tls_config`'s fingerprint is read from the file on disk instead of the container's
+  env so `ensureProxies` recognizes the hot-reloaded certificate and does not fall back to
+  replacing the container. `GET .../external-access/ca.pem` is `404 publicly_trusted` for this
+  issuer (there is nothing to pin); clients use their platform trust store (`sslmode=verify-full`
+  with no `sslrootcert`, MySQL `?tls=true`, `rediss://`).
 - **Proven by**: `internal/panel/dbexternal` (reserved ports, CIDR parsing, assignment and
   uniqueness), `internal/panel/store/sqlite/external_test.go` and the cross-tenant cases,
   `internal/panel/api/external_test.go` (validation, 409 across orgs without leaking, role,
@@ -2718,27 +2746,60 @@ redeployed. Docker applies requests as CPU shares and still enforces the origina
 Protocol field `RunContainer.cpu_request_milli = 19` is additive; old agents retain the cap
 but do not apply the new CPU weight. Existing containers acquire weights on redeploy.
 
-## Project certificates, explicit reveal and preview data reclamation
+## Organization certificates, explicit reveal and preview data reclamation
 
-Project HTTPS configuration is stored as a versioned JSON document (CAS) per org/project, with encrypted provider payloads. Cloudflare uses a token; AliDNS and Tencent DNSPod use paired cloud API keys. Orders share the existing global/organization queue and priority policy. A new project request only takes over a domain after a valid project certificate exists; failed wildcard requests cannot suppress an existing leaf renewal. Route refresh acknowledgement gates `issued`. Restarted in-flight orders retain their lease and expose a recoverable interruption.
+Organization HTTPS configuration is stored as a versioned JSON document (CAS) per org (`org_https`; the
+previous per-project `project_https` table is migrated once into it, §3.1 of
+DNS-PROVIDERS-AND-DB-TLS.md, and then kept read-only), with encrypted provider payloads. Cloudflare
+uses a token; AliDNS and Tencent DNSPod use paired cloud API keys. Orders share the existing
+global/organization queue and priority policy. A new request only takes over a domain after a
+valid organization certificate exists; failed wildcard requests cannot suppress an existing leaf
+renewal. Route refresh acknowledgement gates `issued`. Restarted in-flight orders retain their
+lease and expose a recoverable interruption. `CertificateRequest.ProjectID` only tags which
+project page a request was made from, for display and filtering (the deprecated per-project API
+alias); it has no effect on matching, credentials or permissions, all of which are organization-wide.
 
-AliDNS/DNSPod adapters use SDK WithContext calls, remember the created TXT record ID and clean only that record. On an unknown create result, cleanup filters exact name/type/value. DNS discovery is read-only and may finish after cancellation; it cannot initiate a subsequent write. Cloudflare retains lego's provider; cleanup errors may leave a stale challenge TXT. ACME has a 10-minute request budget plus resolver/cleanup bounds, not an unconditional wall-clock deadline. Traefik has one shared default TLS certificate store: project scope controls management and configuration selection, not independent TLS termination per project; overlapping SANs may be selected by Traefik differently from the configured metadata.
+AliDNS/DNSPod adapters use SDK WithContext calls, remember the created TXT record ID and clean only that record. On an unknown create result, cleanup filters exact name/type/value. DNS discovery is read-only and may finish after cancellation; it cannot initiate a subsequent write. Cloudflare retains lego's provider; cleanup errors may leave a stale challenge TXT. ACME has a 10-minute request budget plus resolver/cleanup bounds, not an unconditional wall-clock deadline. Traefik has one shared default TLS certificate store: organization scope controls management and configuration selection, not independent TLS termination per organization; overlapping SANs may be selected by Traefik differently from the configured metadata.
 
 `RevealVariable` is a separate scoped, audited member action. Bulk variable APIs still return only hints, and platform service secrets cannot be revealed through it.
 
 Idle previews move through `archiving` to `archived` after all durable removals finish. Requests do not wake environments; authenticated resume creates fresh runtime data. New preview Valkey users have generation-specific `e-g:<environment>:<generation>:` namespaces, distinct from legacy `e:<environment>:` namespaces. KV, queues, daily counters and alarms use that namespace end-to-end. Old cleanup cannot match a resumed generation. Unknown removal RPC outcomes retain the same agent request ID; a confirmed failure advances the attempt ID. This depends on the agent command cache during that process lifetime; cross-restart daemon work is not a general transactional deletion fence.
 
 
-### Platform versus project DNS ownership
+### Platform versus organization DNS ownership
 
 `platform_https` is a singleton CAS record in SystemStore, separate from the org-scoped
-`project_https` table. Both use the same issuance lifecycle but distinct credentials: platform
-DNS uses master-key encryption with `dns-provider/platform/<id>` AAD; project DNS uses org DEK
-and project/provider AAD. Only platform-admin APIs enter the empty-org/empty-project system
-scope; request bodies cannot select it. No platform settings are attached to a tenant project.
+`org_https` table (one row per org, PK `org_id`). Both use the same issuance lifecycle but
+distinct credentials: platform DNS uses master-key encryption with
+`dns-provider/platform/<id>` AAD; organization DNS uses org DEK with AAD purpose
+`dns-provider`, id `org/<id>` (a provider migrated from the old per-project scope keeps
+decrypting with its original project-bound AAD, recorded in `LegacyProjectID`, until it is next
+saved with new credentials). Only platform-admin APIs enter the empty-org system scope; request
+bodies cannot select it. No platform settings are attached to a tenant organization, except
+through an explicit share.
+
+A platform Provider's `SharedOrgIDs` (`PUT /platform/https/providers` field `shared_org_ids`,
+whole-list replace) lets specific organizations request certificates through it without their
+own credentials. Resolution for a shared Provider stays at the platform scope
+(`providerCredentials("", id)`) gated on the caller's org being in `SharedOrgIDs`; the
+organization never receives the decrypted credentials. A name requested through a shared
+Provider must additionally be, or be covered by a one-level wildcard of, a custom domain the
+organization already added to one of its services (`shared_name_not_owned` otherwise) — a
+platform token proves the platform's control of the DNS zone, not the tenant's right to any name
+in it. Revoking a share does not touch a certificate that organization already has issued
+through it (continues renewing on the same credentials, flagged `shared_revoked` on the
+certificate record); only new requests through that Provider are refused, and re-checking the
+share restores both.
+
+Automatic Provider matching for an organization's request (`provider_id` omitted) considers its
+own Providers plus every Provider shared into it, picks the one whose `Zones` (refreshed on
+every successful save/test, `zones_at`) has the longest suffix match against the requested name,
+and returns `no_provider_for_zone` (none matched) or `ambiguous_provider` with `candidates`
+(more than one matched the same length) instead of guessing. An explicit `provider_id` skips
+matching entirely (its zone list may be stale).
 
 The platform default DNS provider queues one wildcard per actual generated-hostname parent.
-New organizations therefore get the appropriate wildcard depth automatically. Project DNS
+New organizations therefore get the appropriate wildcard depth automatically. Organization DNS
 requests cannot claim the reserved preview namespace or panel hostname. Generated routes
 ignore tenant certificates. A valid managed DNS certificate is preferred over its older leaf;
 the leaf remains a working fallback until the wildcard exists. Default-provider changes affect
@@ -3167,3 +3228,103 @@ storage persists them. Email links use the trusted configured public panel URL. 
 is distinct from successful link creation, and successful provider acceptance is not claimed
 as inbox delivery. Authenticated writes retain CSRF, public actions share login abuse limits,
 and sensitive admin actions are limited per user and audited without values.
+
+## Template databases
+
+A compose template may declare more than one managed database (`internal/panel/templates`:
+`Template.Databases`, each a `{name, kind, replicas, link_to, env_prefix, bind}`). The legacy
+singular `database` field still works unchanged: `load` normalizes it into a one-entry
+`Databases` with `env_prefix: DB, bind: new`, so every installer reads only `Databases` and the
+12 original catalog templates install identically (same services, same `DB_HOST`/`DB_PORT`/
+`DB_USER`/`DB_PASSWORD`/`DB_NAME`/`DB_URL`). `env_prefix` is a unique, uppercase identifier per
+template that must not collide with a declared `variables`/`project_variables` key (or that
+key's own derived `_HOST`/.../`_DB` suffix). `bind` is `new` (install always creates a fresh
+database), `existing` (install must bind one of the project's own databases of the same kind)
+or `either` (the caller chooses). Only postgres and redis support `existing`/`either`; any
+other kind is refused at catalog load, before it ever reaches a real install. A Git template's
+D2 database keeps its own single-`database` path entirely (`git.go`); `databases` (plural) is
+refused there.
+
+**Variables.** `${<EnvPrefix>_HOST}`, `_PORT`, `_USER`, `_PASSWORD`, `_NAME` and `_URL` (redis
+also `_DB`, the logical database index) are available to every template's compose file, for
+every database regardless of bind mode. Whether `compose.Parse`'s `${...}` interpolation can
+resolve to a *runtime* service variable was checked directly (`internal/panel/compose/compose.go`):
+it cannot. Interpolation happens once, at parse/install time, over the raw YAML text; the
+substituted value becomes a literal, static service variable, with no further resolution at
+deploy time. A `new` database therefore keeps doing exactly what the single-database case
+always did: its freshly generated credentials are substituted into `env` before `compose.Parse`
+and baked into the application's variables once, at install (unchanged from before this field
+supported more than one database). Baking would be wrong for an `existing` bind: the panel does
+not own that database, its credentials are not regenerated at install, and baking them would
+freeze the value forever (never picking up the database moving, or - for redis - its shared
+password rotating). So an `existing` bind contributes nothing to the `env` map; any
+`${<EnvPrefix>_...}` reference resolves to an empty string with an import warning, exactly like
+any other missing compose variable. `databases.LinkExisting` then sets the real values as
+ordinary `ServiceLink` variables on the application (the same mechanism `/services/{id}/links`
+already uses), which `databases.PrepareDeploy` always recomputes on every deployment for a
+bound link (`store.ServiceLink.EnvPrefix != ""`, the one and only marker of a template-bound
+link; an ordinary link, or a "new" database's own compose bake, is never touched by this and
+keeps every existing behaviour): the current host (it can move, or point at the preview
+gateway) always wins, and for redis the instance's own current shared password always wins too
+(its rotation is the database's, not the application's). A bound postgres link's own isolated
+role password is the one exception: it is this application's alone, read back from its
+existing variables and never regenerated by a refresh. `databases.LinkVariables`,
+`LinkKeys` and `SharedLinkVariables` all take this `env_prefix` (`""` for every call site that
+predates this field, which is every one of them outside the bind-existing path, keeping their
+output byte for byte unchanged).
+
+**Isolation.** Binding an existing postgres database provisions one dedicated database and
+role per application, in every environment the bound database runs in (`databases.
+LinkExisting`, `databases.PostgresIsolator`): never the instance's own admin credentials.  The
+name (`databases.identifierFor`: `t_<template id>_<6-char random suffix>`, strictly whitelisted
+by both the panel and the agent independently) is both the role and the database it owns.
+Provisioning is the agent's fixed, argv-only `DatabaseControl` operations `provision_app_db` /
+`deprovision_app_db` (`internal/agent/dbcontrol`), dispatched to the database's running primary
+member exactly like every other member control command (`api.databaseMembers`'s "status"):
+`CREATE ROLE`, `ALTER ROLE ... PASSWORD` (the new password travels through the exec's
+environment via psql's `\getenv`, never argv or a shell), `CREATE DATABASE ... OWNER`, `REVOKE
+ALL ... FROM PUBLIC`, each its own exec so an idempotent retry (`CREATE ROLE/DATABASE` have no
+`IF NOT EXISTS`) can tolerate "already exists" on one statement without skipping the next.
+Deprovisioning terminates the role's own backends, then `DROP DATABASE/ROLE IF EXISTS`. No SQL
+or shell string is built from a caller-supplied value anywhere in this path: `Target` is
+re-validated against the pattern above (`appDBName`), independently, by the agent itself.
+Binding an existing redis database instead allocates a logical database index (1-15; 0 stays
+the instance's own default connection) none of the instance's other bound links already uses
+(`databases.allocateRedisDB`), reusing the instance's own shared password (redis authenticates
+the connection, not the index); the link's host resolution is the same
+`serviceaddress.Hostname` every ordinary link already uses, which already resolves to the
+proxy/primary for a replicated redis (§16b), so a multi-replica bind needs no special case.
+Other kinds do not support binding an existing database in this release (refused at catalog
+load, see above).
+
+**Install.** The install request carries `databases` (`map[env_prefix]{mode, service_id}`),
+resolving every declared database whose `bind` is not fixed to `new`
+(`templates.DatabaseChoice`; `api.installTemplate`). The server never trusts a client-supplied
+host, port or credential: it re-reads `service_id` through the org-scoped store and checks it
+is a database, in the same project, of the declared kind, before binding it
+(`templates.Installer.resolveDatabases`); role/permission checks are the installer route's
+existing ones (member role). A dry run reports every database the install would create
+(`Result.Databases`) or bind (`Result.Bound`) without creating or touching anything.
+
+**Uninstall.** A bound database is never deleted or deployed by an install, and deleting it is
+unaffected by this feature. Deleting the application that bound it drops its isolated
+Postgres database/role (`databases.Manager.unbindApp`, wired into the existing
+`deploy.Hooks.ServiceDeleting`, which already runs for every deleted service); redis needs no
+such step (its allocated index is simply freed when the link row goes). Because that is a
+second, less obvious destructive action, `api.deleteService` requires an explicit
+`?confirm=<service slug>` first, the same shape `api.putNodeOffline` and `api.resetPreview`
+already use for other one-way actions.
+
+**Proven by**: `internal/panel/templates/templates_test.go`, `multidatabase_test.go` (catalog
+validation: the `database`/`databases` conflict, `bind` enum, kind support, `env_prefix`
+format/uniqueness/clashes, a Git template rejecting `databases`, the legacy field normalizing
+unchanged; install: a two-database new install, binding an existing database end to end,
+missing-choice/wrong-kind/non-database/cross-project/cross-org rejections, `either`'s default),
+`internal/panel/databases/isolate_test.go` (`identifierFor`, `allocateRedisDB`, `LinkExisting`
+for both kinds, failing closed without an `Isolator`, `unbindApp` dropping only the isolated
+resource, `PrepareDeploy` always refreshing a bound link - redis's rotation propagates,
+postgres's own password stays stable), `internal/agent/dbcontrol/control_test.go`
+(`provision_app_db`/`deprovision_app_db`: no secret in argv, the new password only ever in an
+exec's environment, idempotent tolerance, validation rejections). Not yet verified against a
+real Postgres/Redis container (`make test-docker`) or in a lab environment; see the PR
+description.

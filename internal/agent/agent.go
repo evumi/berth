@@ -278,7 +278,11 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			defer cli.Close()
 			a.disp.valkey = &valkey.Runner{Docker: cli}
 			a.disp.browse = &dbbrowse.Runner{Docker: cli}
-			a.disp.control = &dbcontrol.Runner{Docker: cli}
+			// Redact (optional): rt is the Runtime external_tls_rotate's new private key must
+			// be added to (its redaction set lives there, not in this standalone client); rt
+			// implements dbcontrol.Redactor through *docker.Runtime or the mesh wrapper.
+			redact, _ := rt.(dbcontrol.Redactor)
+			a.disp.control = &dbcontrol.Runner{Docker: cli, Redact: redact}
 			a.disp.volumes = &volumeRunner{runtime: &volcopy.Runner{Docker: cli}}
 			a.disp.exportSem = make(chan struct{}, 1)
 			a.disp.importSem = make(chan struct{}, 1)

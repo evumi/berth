@@ -1,0 +1,376 @@
+package databases
+
+// LinkExisting and the isolation it provisions (ARCHITECTURE "template databases"): a template
+// install may bind one of a project's existing databases instead of creating a new one. The
+// bound database is never deleted, never deployed and never shares its own admin credentials
+// with the application:
+//
+//   - postgres: a dedicated database and role, created and dropped through the agent's fixed
+//     provision_app_db/deprovision_app_db DatabaseControl operations (internal/agent/dbcontrol),
+//     never SQL built here or sent as a string;
+//   - redis: a logical database index (1-15; 0 stays the instance's own default connection)
+//     none of the instance's other links already uses, with the instance's own shared password
+//     (Redis authenticates the connection, not the index).
+//
+// Other kinds are rejected (templates.go's catalog validation already refuses them earlier).
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math/big"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/audit"
+	"github.com/evumi/berth/internal/panel/capabilityscope"
+	"github.com/evumi/berth/internal/panel/serviceaddress"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// PostgresIsolator creates and drops the dedicated database and role LinkExisting provisions
+// for one application bound to an existing Postgres instance, in one environment (every
+// environment the bound database runs in gets its own, since each is a separate container).
+type PostgresIsolator interface {
+	// Provision creates name as both the database and the role (password), only reachable as
+	// itself (REVOKE ALL ... FROM PUBLIC), idempotent if it already exists.
+	Provision(ctx context.Context, db *core.Service, envID, name, password string) error
+	// Deprovision drops name (database and role), idempotent if it does not exist. Terminates
+	// the role's own connections first; never touches anything else in the instance.
+	Deprovision(ctx context.Context, db *core.Service, envID, name string) error
+}
+
+// AgentSender dispatches one DatabaseControl command to the node running a container's agent.
+// api.DatabaseAgent and cmd/berth-panel's agentSender both already satisfy this (it is the same
+// method every other member control command uses, e.g. api.databaseMembers's "status").
+type AgentSender interface {
+	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
+}
+
+// ControlIsolator implements PostgresIsolator with the agent's fixed provision_app_db /
+// deprovision_app_db operations, sent to the database's running primary member instance. It
+// never builds SQL, a shell string or sends a credential of the instance itself: name and
+// password are the application's own new, dedicated role (the agent independently re-validates
+// name before using it in any identifier position; see internal/agent/dbcontrol).
+type ControlIsolator struct {
+	Store  store.Store
+	Agents AgentSender
+}
+
+func (c *ControlIsolator) Provision(ctx context.Context, db *core.Service, envID, name, password string) error {
+	return c.send(ctx, db, envID, "provision_app_db", name, password)
+}
+
+func (c *ControlIsolator) Deprovision(ctx context.Context, db *core.Service, envID, name string) error {
+	return c.send(ctx, db, envID, "deprovision_app_db", name, "")
+}
+
+func (c *ControlIsolator) send(ctx context.Context, db *core.Service, envID, op, name, password string) error {
+	os := c.Store.Org(db.OrgID)
+	in, err := MemberInstance(ctx, os, db, envID, core.DBPrimary)
+	if err != nil {
+		return err
+	}
+	if in == nil {
+		return fmt.Errorf("%s has no running primary instance in this environment: %w", db.Name, core.ErrConflict)
+	}
+	res, err := c.Agents.Send(ctx, in.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_DatabaseControl{DatabaseControl: &agentpb.DatabaseControl{
+		ContainerId: in.ContainerID, InstanceId: in.ID, OrgId: in.OrgID, ServiceId: in.ServiceID, EnvironmentId: in.EnvironmentID,
+		Kind: "postgres", Op: op, Target: name, Position: password,
+	}}})
+	if err != nil {
+		return err
+	}
+	if !res.GetOk() {
+		return fmt.Errorf("%s: %s failed", db.Name, op)
+	}
+	return nil
+}
+
+// identifierPattern is every name identifierFor can produce, and the only shape LinkExisting
+// (and internal/agent/dbcontrol's own identical, independent check) ever treats as a database
+// or role identifier: it is never accepted from a client.
+var identifierPattern = regexp.MustCompile(`^t_[a-z0-9_]{1,46}_[a-z0-9]{6}$`)
+
+const identifierAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+// identifierFor derives a safe, unique Postgres database/role name for one application bound to
+// a template's database: the template id (already constrained to ^[a-z0-9][a-z0-9-]{0,40}$ by
+// templates.idRe) plus a random suffix, so two installs of the same template in the same
+// instance never collide. It always matches identifierPattern.
+func identifierFor(templateID string) string {
+	base := "t_" + strings.ReplaceAll(strings.ToLower(templateID), "-", "_")
+	if len(base) > 46 {
+		base = base[:46]
+	}
+	b := make([]byte, 6)
+	for i := range b {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(identifierAlphabet))))
+		if err != nil {
+			panic("databases: crypto/rand failed: " + err.Error())
+		}
+		b[i] = identifierAlphabet[n.Int64()]
+	}
+	name := base + "_" + string(b)
+	if !identifierPattern.MatchString(name) {
+		// Unreachable given templates.idRe, but never hand out a name this package itself would
+		// not accept back.
+		panic("databases: generated an invalid isolated identifier")
+	}
+	return name
+}
+
+// allocateRedisDB picks the lowest logical database index in [1, 15] none of links already
+// uses (0 is reserved for the instance's own default connection; Generate("redis") always sets
+// Credentials.Database to "0"). Redis ships with 16 logical databases (0-15) by default; running
+// out means the instance already has 15 bound applications, a install-time failure here rather
+// than a silent collision at the server.
+func allocateRedisDB(links []store.ServiceLink) (int, error) {
+	used := map[int]bool{}
+	for _, l := range links {
+		if l.RedisDB >= 0 {
+			used[l.RedisDB] = true
+		}
+	}
+	for i := 1; i < 16; i++ {
+		if !used[i] {
+			return i, nil
+		}
+	}
+	return 0, fmt.Errorf("this Redis instance has no free database index left for another application: %w", core.ErrConflict)
+}
+
+// linkExistingHosts is the "where does a bound database's link live" computation LinkExisting,
+// PrepareLinkExistingPostgres and CommitLinkExistingPostgres all share: every active
+// environment (envs), and where credentials actually live (hosts) - the capability scope plus
+// every non-preview environment for a shared preview database, envs unchanged otherwise.
+func linkExistingHosts(ctx context.Context, os store.OrgStore, db *core.Service) (envs, hosts []core.Environment, preview *store.PreviewDatabase, shared bool, scope *core.Environment, err error) {
+	envs, err = activeEnvs(ctx, os, db.ProjectID)
+	if err != nil {
+		return nil, nil, nil, false, nil, err
+	}
+	preview, shared, err = SharedPreview(ctx, os, db)
+	if err != nil {
+		return nil, nil, nil, false, nil, err
+	}
+	hosts = envs
+	if shared {
+		if scope, err = capabilityscope.Preview(ctx, os, db.ProjectID); err != nil {
+			return nil, nil, nil, false, nil, err
+		}
+		hosts = []core.Environment{*scope}
+		for _, e := range envs {
+			if !prPreview(&e) {
+				hosts = append(hosts, e)
+			}
+		}
+	}
+	return envs, hosts, preview, shared, scope, nil
+}
+
+// linkExistingVars writes serviceID's bound-database variables in every active environment
+// (envs), given the credential each host in hosts resolved to (creds, keyed by environment id).
+// Shared by LinkExisting's redis path and CommitLinkExistingPostgres.
+func (m *Manager) linkExistingVars(ctx context.Context, st store.Store, os store.OrgStore, db *core.Service, kind, prefix string, envs []core.Environment, shared bool, scope *core.Environment, preview *store.PreviewDatabase, creds map[string]Credentials, serviceID, by string) error {
+	for _, e := range envs {
+		var vals map[string]string
+		if shared && prPreview(&e) {
+			if preview == nil {
+				return errors.New("shared preview database has no gateway port")
+			}
+			vals = PrefixedLinkVariables(kind, prefix, GatewayHost(db.ID, scope.ID), preview.GatewayPort, creds[scope.ID])
+		} else {
+			host, err := serviceaddress.Hostname(ctx, os, st.System(), db.ID, &e)
+			if err != nil {
+				return err
+			}
+			vals = PrefixedLinkVariables(kind, prefix, host, kinds[kind].Port, creds[e.ID])
+		}
+		if err := m.setVars(ctx, os, &e, serviceID, vals, by); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LinkExisting binds serviceID to databaseID, a database the caller selected (never one this
+// call creates): postgres gets a dedicated database and role (never the instance's own admin
+// credentials); redis gets an allocated database index with the instance's own shared password.
+// templateID names the Postgres identifier (identifierFor); prefix is the template's env_prefix
+// for this database (ARCHITECTURE "template databases"). The caller (templates.Installer) has
+// already checked that databaseID is a database of the right kind in the same org and project;
+// this re-checks kind support and ownership itself too (defense in depth, and so a direct,
+// non-template caller gets the same guarantees).
+//
+// This is a convenience for a caller that is not itself splitting its own write transaction
+// around the bind: redis makes no agent call, so it stays entirely inline, but postgres is
+// just PrepareLinkExistingPostgres + CommitLinkExistingPostgres + (on failure)
+// RollbackLinkExistingPostgres, run back to back. templates.Installer.Install calls those three
+// directly instead, with the Prepare step (the slow one: an agent round trip, up to ~45s per
+// environment, through Isolator.Provision) run before its own write transaction even starts -
+// see that file for why.
+func (m *Manager) LinkExisting(ctx context.Context, st store.Store, orgID, databaseID, serviceID, templateID, prefix, by string) error {
+	os := st.Org(orgID)
+	db, err := os.Service(ctx, databaseID)
+	if err != nil {
+		return err
+	}
+	if !IsDatabase(db) {
+		return ErrNotDatabase
+	}
+	kind := db.Source.DatabaseKind
+	if kind != "postgres" && kind != "redis" {
+		return fmt.Errorf("binding an existing %s database is not supported: %w", kind, core.ErrInvalid)
+	}
+	if kind == "postgres" {
+		p, err := m.PrepareLinkExistingPostgres(ctx, st, orgID, databaseID, templateID)
+		if err != nil {
+			return err
+		}
+		if err := m.CommitLinkExistingPostgres(ctx, st, orgID, p, serviceID, prefix, by); err != nil {
+			m.RollbackLinkExistingPostgres(ctx, st, orgID, p, by)
+			return err
+		}
+		return nil
+	}
+	t, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return err
+	}
+	if t.ProjectID != db.ProjectID {
+		return fmt.Errorf("service %s: %w", serviceID, core.ErrNotFound)
+	}
+	if IsDatabase(t) {
+		return fmt.Errorf("%s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
+	}
+	link := &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now(), EnvPrefix: prefix, RedisDB: -1}
+	envs, hosts, preview, shared, scope, err := linkExistingHosts(ctx, os, db)
+	if err != nil {
+		return err
+	}
+	existing, err := os.ServiceLinks(ctx, db.ID)
+	if err != nil {
+		return err
+	}
+	idx, err := allocateRedisDB(existing)
+	if err != nil {
+		return err
+	}
+	link.RedisDB = idx
+	if err := os.AddServiceLink(ctx, link); err != nil {
+		return err
+	}
+	creds := map[string]Credentials{}
+	for _, e := range hosts {
+		base, err := m.ensureCredentials(ctx, os, db, &e)
+		if err != nil {
+			return err
+		}
+		creds[e.ID] = Credentials{User: base.User, Password: base.Password, Database: strconv.Itoa(link.RedisDB)}
+	}
+	return m.linkExistingVars(ctx, st, os, db, kind, prefix, envs, shared, scope, preview, creds, t.ID, by)
+}
+
+// PreparedPostgresLink is the agent-contacted half of binding an existing Postgres database:
+// its own dedicated database and role, already created and reachable, before anything is
+// written to the store. Produced by PrepareLinkExistingPostgres; consumed by
+// CommitLinkExistingPostgres inside the caller's write transaction, or discarded via
+// RollbackLinkExistingPostgres if that transaction then fails.
+type PreparedPostgresLink struct {
+	db       *core.Service
+	name     string
+	password string
+	envIDs   []string // environments Provision succeeded on, in order (for Rollback)
+}
+
+// PrepareLinkExistingPostgres validates databaseID (a Postgres database owned by orgID) and
+// provisions its dedicated, isolated database/role on every environment the binding will need
+// it in. This is the slow half of binding an existing Postgres database: Isolator.Provision is
+// an agent round trip, up to ~45s per environment. Running it here, before any store write
+// transaction, instead of inside one (the previous behavior) keeps the single sqlite writer
+// free for that whole duration. st need not be, and for templates.Installer.Install's own
+// multi-step transaction must not be, inside a transaction already.
+func (m *Manager) PrepareLinkExistingPostgres(ctx context.Context, st store.Store, orgID, databaseID, templateID string) (*PreparedPostgresLink, error) {
+	if m.Isolator == nil {
+		return nil, fmt.Errorf("this panel cannot isolate a bound Postgres database: %w", ErrUnavailable)
+	}
+	os := st.Org(orgID)
+	db, err := os.Service(ctx, databaseID)
+	if err != nil {
+		return nil, err
+	}
+	if !IsDatabase(db) || db.Source.DatabaseKind != "postgres" {
+		return nil, fmt.Errorf("binding an existing %s database is not supported: %w", db.Source.DatabaseKind, core.ErrInvalid)
+	}
+	_, hosts, _, _, _, err := linkExistingHosts(ctx, os, db)
+	if err != nil {
+		return nil, err
+	}
+	p := &PreparedPostgresLink{db: db, name: identifierFor(templateID), password: Password(32)}
+	for _, e := range hosts {
+		if err := m.Isolator.Provision(ctx, db, e.ID, p.name, p.password); err != nil {
+			// Undo whatever succeeded before this host failed, then report the failure - never
+			// leave a partially provisioned link for the caller to discover was ever attempted.
+			m.RollbackLinkExistingPostgres(ctx, st, orgID, p, "")
+			return nil, err
+		}
+		p.envIDs = append(p.envIDs, e.ID)
+	}
+	return p, nil
+}
+
+// CommitLinkExistingPostgres writes serviceID's ServiceLink and bound-database variables for a
+// Postgres bind whose provisioning (PrepareLinkExistingPostgres) already succeeded. Every write
+// here is ordinary store I/O - no agent call - so it is safe to run inside a write transaction.
+func (m *Manager) CommitLinkExistingPostgres(ctx context.Context, st store.Store, orgID string, p *PreparedPostgresLink, serviceID, prefix, by string) error {
+	os := st.Org(orgID)
+	t, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return err
+	}
+	if t.ProjectID != p.db.ProjectID {
+		return fmt.Errorf("service %s: %w", serviceID, core.ErrNotFound)
+	}
+	if IsDatabase(t) {
+		return fmt.Errorf("%s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
+	}
+	link := &store.ServiceLink{DatabaseID: p.db.ID, ServiceID: t.ID, CreatedAt: m.now(), EnvPrefix: prefix, RedisDB: -1, IsolatedDB: p.name}
+	envs, hosts, preview, shared, scope, err := linkExistingHosts(ctx, os, p.db)
+	if err != nil {
+		return err
+	}
+	if err := os.AddServiceLink(ctx, link); err != nil {
+		return err
+	}
+	creds := map[string]Credentials{}
+	for _, e := range hosts {
+		creds[e.ID] = Credentials{User: p.name, Password: p.password, Database: p.name}
+	}
+	return m.linkExistingVars(ctx, st, os, p.db, "postgres", prefix, envs, shared, scope, preview, creds, t.ID, by)
+}
+
+// RollbackLinkExistingPostgres deprovisions everything PrepareLinkExistingPostgres (or a later
+// failed CommitLinkExistingPostgres) actually provisioned. Best effort: a failure to
+// deprovision is logged and recorded as an audit event rather than returned - the caller
+// already has the real error (why the bind failed) to report, and an orphaned isolated database
+// is a cleanup problem, not a reason to mask that error. by may be "" (e.g. called from inside
+// PrepareLinkExistingPostgres itself, before an actor is known to have done anything yet).
+func (m *Manager) RollbackLinkExistingPostgres(ctx context.Context, st store.Store, orgID string, p *PreparedPostgresLink, by string) {
+	if p == nil {
+		return
+	}
+	for _, envID := range p.envIDs {
+		if err := m.Isolator.Deprovision(ctx, p.db, envID, p.name); err != nil {
+			m.log().Error("roll back an orphaned isolated Postgres database after a failed bind",
+				"db", p.db.ID, "environment", envID, "name", p.name, "err", err)
+			if aerr := audit.Record(ctx, st.Org(orgID), by, "databases.link_rollback_failed", audit.Target("service", p.db.ID),
+				map[string]any{"environment_id": envID}); aerr != nil {
+				m.log().Error("record the rollback failure", "db", p.db.ID, "environment", envID, "err", aerr)
+			}
+		}
+	}
+}

@@ -68,9 +68,10 @@ type Store struct {
 	caps           capTables                        // project capabilities and Valkey (capabilities.go)
 	qs             *queueTables                     // queue definitions and environment secrets (queues.go)
 	cron           cronTables                       // cron (cron.go)
-	https          map[string]*store.HTTPSConfig
 	platformHTTPS  *store.HTTPSConfig
-	apiTokens      map[string]*store.APIToken // project API tokens (apitokens.go), created on first use
+	orgHTTPS       map[string]*store.HTTPSConfig // org id -> config (https.go)
+	projectHTTPS   map[string]*store.HTTPSConfig // project id -> config (https.go)
+	apiTokens      map[string]*store.APIToken    // project API tokens (apitokens.go), created on first use
 	objectStorage  map[string]*store.ProjectObjectStorage
 	workerDrafts   map[string]*store.WorkerDocument
 	workerVersions map[string]*store.WorkerDocument
@@ -100,6 +101,7 @@ func New() *Store {
 		variables: map[string]*core.Variable{}, domains: map[string]*core.Domain{},
 		deployments: map[string]*core.Deployment{}, events: map[string][]core.DeployEvent{},
 		buildLogs: map[string][]byte{}, instances: map[string]*core.Instance{},
+		orgHTTPS: map[string]*store.HTTPSConfig{}, projectHTTPS: map[string]*store.HTTPSConfig{},
 	}
 }
 
@@ -176,6 +178,25 @@ func (y *system) FirstOrgID(ctx context.Context) (string, error) {
 		return "", notFound("org", "")
 	}
 	return first.ID, nil
+}
+
+// ListOrgs returns every organization, sorted by name then id (T7: the platform admin UI's
+// organization picker, GET /platform/orgs).
+func (y *system) ListOrgs(ctx context.Context) ([]core.Org, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]core.Org, 0, len(s.orgs))
+	for _, o := range s.orgs {
+		out = append(out, *cp(o))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 
 func (y *system) CreateSession(ctx context.Context, h []byte, userID string, exp time.Time) error {

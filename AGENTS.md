@@ -63,8 +63,9 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
 | `internal/panel/store/sqlite`, `internal/panel/auth`, `internal/panel/secrets`, `internal/panel/api`, `internal/panel/audit` | panel-core |
 | `internal/agent/...` except `build` | agent-runtime |
 | `internal/agent/build`, `internal/gitsrc` | builder |
-| `internal/panel/agentsrv`, `internal/panel/deploy`, `internal/panel/routing`, `internal/panel/certs`, `internal/panel/scheduler` | orchestrator |
+| `internal/panel/agentsrv`, `internal/panel/deploy`, `internal/panel/routing`, `internal/panel/certs`, `internal/panel/scheduler`, `internal/panel/dbexternal`, `internal/panel/databases` | orchestrator |
 | `web/`, `internal/panel/webui` | web |
+| `internal/panel/store/https.go` | panel-core |
 | `cmd/` | integrator (owners may add flags/wiring for their package in a clearly marked block) |
 
 If you need a change in a path you do not own, do not make it. Write it in your final report

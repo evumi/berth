@@ -7,29 +7,26 @@ import (
 	"strings"
 )
 
-// Empty org AND project is a system scope, reached only by platform-admin APIs or
-// the reconciler. It has its own store and master-key-bound provider ciphertext.
-func (m *Manager) httpsConfig(ctx context.Context, org, project string) (*store.HTTPSConfig, error) {
-	if org == "" && project == "" {
+// Empty org is platform scope, reached only by platform-admin APIs or the reconciler.
+// org != "" is organization scope.
+func (m *Manager) httpsConfig(ctx context.Context, org string) (*store.HTTPSConfig, error) {
+	if org == "" {
 		return m.st.System().PlatformHTTPS(ctx)
 	}
-	if org == "" || project == "" {
-		return nil, core.ErrNotFound
-	}
-	return m.st.Org(org).ProjectHTTPS(ctx, project)
+	return m.st.Org(org).OrgHTTPS(ctx)
 }
 func (m *Manager) putHTTPSConfig(ctx context.Context, c *store.HTTPSConfig) error {
-	if c.OrgID == "" && c.ProjectID == "" {
+	if c.OrgID == "" {
 		return m.st.System().PutPlatformHTTPS(ctx, c)
 	}
-	return m.st.Org(c.OrgID).PutProjectHTTPS(ctx, c)
+	return m.st.Org(c.OrgID).PutOrgHTTPS(ctx, c)
 }
-func (m *Manager) httpsScopes(ctx context.Context) ([][2]string, error) {
-	pairs, err := m.st.System().HTTPSProjects(ctx)
+func (m *Manager) httpsScopes(ctx context.Context) ([]string, error) {
+	orgs, err := m.st.System().HTTPSOrgs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return append(pairs, [2]string{"", ""}), nil
+	return append(orgs, ""), nil // platform scope at the end
 }
 func managedCertificate(plans []plan, id string) bool {
 	for _, p := range plans {
@@ -42,9 +39,9 @@ func managedCertificate(plans []plan, id string) bool {
 func withinDNSName(name, parent string) bool {
 	return parent != "" && (name == parent || strings.HasSuffix(name, "."+parent))
 }
-func (m *Manager) allowedCertificateName(org, project, name string) bool {
+func (m *Manager) allowedCertificateName(org, name string) bool {
 	base := strings.TrimPrefix(name, "*.")
-	if org == "" && project == "" {
+	if org == "" {
 		// Platform DNS credentials manage the generated-domain namespace. The panel's
 		// own hostname keeps its separate binding/verification workflow.
 		return withinDNSName(base, m.cfg.BaseDomain)
@@ -64,7 +61,7 @@ func (m *Manager) allowedCertificateName(org, project, name string) bool {
 }
 
 func (m *Manager) SetPlatformDNSProvider(ctx context.Context, id string) error {
-	err := m.mutateHTTPS(ctx, "", "", func(c *store.HTTPSConfig) error {
+	err := m.mutateHTTPS(ctx, "", func(c *store.HTTPSConfig) error {
 		if id != "" {
 			if m.cfg.BaseDomain == "" {
 				return core.ErrInvalid
@@ -86,8 +83,11 @@ func (m *Manager) SetPlatformDNSProvider(ctx context.Context, id string) error {
 	return err
 }
 
+// dbCertificateName is the shared database external-access wildcard: *.db.<base>.
+func dbCertificateName(base string) string { return "*.db." + base }
+
 func (m *Manager) ensurePlatformRequests(ctx context.Context, domains []core.Domain) error {
-	c, err := m.httpsConfig(ctx, "", "")
+	c, err := m.httpsConfig(ctx, "")
 	if err != nil || c.DefaultProviderID == "" || m.cfg.BaseDomain == "" {
 		return err
 	}
@@ -110,12 +110,30 @@ func (m *Manager) ensurePlatformRequests(ctx context.Context, domains []core.Dom
 			seen[name] = true
 		}
 	}
+	if m.dbCertificateWanted(ctx, c) {
+		name := dbCertificateName(m.cfg.BaseDomain)
+		if !seen[name] {
+			names = append(names, name)
+			seen[name] = true
+		}
+	}
 	for len(names) > 0 {
 		n := min(20, len(names))
-		if err := m.RequestCertificates(ctx, "", "", c.DefaultProviderID, names[:n]); err != nil {
+		if err := m.RequestCertificates(ctx, "", c.DefaultProviderID, names[:n]); err != nil {
 			return err
 		}
 		names = names[n:]
 	}
 	return nil
+}
+
+// dbCertificateWanted reports whether the *.db.<BaseDomain> certificate should exist: a
+// platform admin's explicit toggle, or the database external-access integration saying some
+// database currently wants it. Either being true keeps the request; this never removes an
+// existing one (same as every other auto-issuance toggle here).
+func (m *Manager) dbCertificateWanted(ctx context.Context, c *store.HTTPSConfig) bool {
+	if c.DBCertificate {
+		return true
+	}
+	return m.cfg.DBCertificateNeeded != nil && m.cfg.DBCertificateNeeded(ctx)
 }

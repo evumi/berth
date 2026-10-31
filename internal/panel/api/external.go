@@ -9,6 +9,7 @@ package api
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -26,6 +27,17 @@ import (
 	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
+
+// External TLS issuers (store.ExternalAccess.TLSIssuer; docs/DNS-PROVIDERS-AND-DB-TLS.md §4.1).
+// "" (legacy rows) means self-signed.
+const (
+	tlsIssuerSelfSigned = "self_signed"
+	tlsIssuerPlatform   = "platform"
+)
+
+// hostSourcePlatform marks a host computed from the org slug and service DNS label under
+// *.db.<base domain>, never from a node's address (externalConn.HostSource).
+const hostSourcePlatform = "platform"
 
 // ExternalAllowlists pushes a running database instance's allowlist to its node without a
 // restart (*deploy.Orchestrator). closed: no source may connect (a port that is being turned
@@ -87,6 +99,9 @@ type externalConn struct {
 	LegacyPlaintextPorts []int `json:"legacy_plaintext_ports"`
 	// TLSHosts are the hosts the certificate covers (every worker, before placement).
 	TLSHosts []string `json:"tls_hosts"`
+	// TLSIssuer is "self_signed" (default) or "platform" (docs §4.1); always set, even while
+	// external access is disabled, so the client can show the chosen certificate source.
+	TLSIssuer string `json:"tls_issuer"`
 }
 
 // allowlistReason maps an agent's raw allowlist error to a fixed code and message for tenants.
@@ -103,6 +118,20 @@ func allowlistReason(raw string) (code, msg string) {
 		return "ipv6_failed", "The node could not program its IPv6 firewall rules."
 	}
 	return "firewall_failed", "The node could not program its firewall rules; a platform admin can see the details on the Nodes page."
+}
+
+// platformTLSURL applies the client parameters docs/DNS-PROVIDERS-AND-DB-TLS.md §4.5 names for
+// the platform's publicly trusted certificate: no CA pinning is needed, only verification.
+func platformTLSURL(kind, raw string) string {
+	switch kind {
+	case "postgres":
+		return strings.Replace(raw, "sslmode=disable", "sslmode=verify-full", 1)
+	case "mysql":
+		return raw + "?tls=true"
+	case "redis":
+		return strings.Replace(raw, "redis://", "rediss://", 1)
+	}
+	return raw
 }
 
 // internalRanges are Berth's own address ranges: an allowlist that includes them lets other
@@ -155,6 +184,9 @@ type externalAccessReq struct {
 	Port       int       `json:"port"`
 	AllowCIDRs *[]string `json:"allow_cidrs"` // absent keeps the saved list
 	TLS        *bool     `json:"tls"`
+	// TLSIssuer selects the certificate source: "self_signed" (default) or "platform" (docs
+	// §4.1). Absent keeps the saved value.
+	TLSIssuer *string `json:"tls_issuer"`
 }
 
 type redeployView struct {
@@ -300,7 +332,7 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 	c := databases.ConnectionOf(kind)
 	v := &connectionView{EnvironmentID: env.ID, Internal: internalConn{
 		Host: host, Port: port, User: c.User, Database: c.Database, PasswordVariable: c.PasswordVariable,
-		URLTemplate: databases.URLTemplate(kind, host, port), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind),
+		URLTemplate: databases.URLTemplate(kind, host, port), URLVariable: k.URLKey, LinkVariables: databases.LinkKeys(kind, ""),
 	}}
 	live, err := os.LiveDeployment(ctx, svc.ID, env.ID)
 	if err != nil && !errors.Is(err, core.ErrNotFound) {
@@ -322,16 +354,25 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 	if err != nil {
 		return nil, err
 	}
+	issuer := a.TLSIssuer
+	if issuer == "" {
+		issuer = tlsIssuerSelfSigned
+	}
 	ext := externalConn{Available: env.Kind == core.EnvProduction, AllowCIDRs: a.AllowCIDRs, RequestedPort: a.RequestedPort, NodeID: a.NodeID,
-		State: extStateDisabled, ClosingPorts: []int{}, LegacyPlaintextPorts: []int{}, TLSHosts: []string{}}
+		State: extStateDisabled, ClosingPorts: []int{}, LegacyPlaintextPorts: []int{}, TLSHosts: []string{}, TLSIssuer: issuer}
 	// External access is TLS-only: a kind without a TLS listener cannot be published at all.
 	ext.TLSSupported = dbexternal.TLSSupported(svc) && ext.Available
 	ext.TLS, ext.TLSRequired = ext.TLSSupported, ext.TLSSupported
-	if ext.TLS && a.TLSCertPEM != "" {
-		if expiry, err := dbexternal.CertExpiry(a.TLSCertPEM); err == nil {
-			ext.TLSExpiresAt = &expiry
-		}
+	if ext.TLS {
+		// The platform issuer records TLSHosts without a per-service TLSCertPEM (the
+		// certificate is the shared *.db.<base domain> one); only a self-signed certificate
+		// has an expiry to report here.
 		ext.TLSHosts = append(ext.TLSHosts, a.TLSHosts...)
+		if a.TLSCertPEM != "" {
+			if expiry, err := dbexternal.CertExpiry(a.TLSCertPEM); err == nil {
+				ext.TLSExpiresAt = &expiry
+			}
+		}
 	}
 	if ext.AllowCIDRs == nil {
 		ext.AllowCIDRs = []string{}
@@ -363,11 +404,11 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 	// published (deploy skips it), so it is not reported as enabled either.
 	if ext.Available && a.Enabled && ext.TLSSupported {
 		ext.Enabled, ext.Port, ext.OpenToAll = true, a.Port, dbexternal.OpenToAll(a.AllowCIDRs)
-		ext.Host, ext.HostSource = s.externalHost(nil)
+		var node *core.Node
 		if a.NodeID != "" {
 			// The node row is a system table; its id came from this org's own row.
 			if n, err := s.d.Store.System().Node(ctx, a.NodeID); err == nil {
-				ext.Host, ext.HostSource = s.externalHost(n)
+				node = n
 				if n.ExternalPorts > 0 || n.ExternalAllowlist || n.ExternalAllowlistError != "" {
 					enforced := n.ExternalAllowlist
 					ext.AllowlistEnforced = &enforced
@@ -382,9 +423,25 @@ func (s *server) connection(ctx context.Context, os store.OrgStore, svc *core.Se
 				return nil, err
 			}
 		}
+		if issuer == tlsIssuerPlatform {
+			// The host never depends on node placement: org slug + service DNS label are
+			// stable from the moment the service is created (docs §4.1).
+			org, err := os.Get(ctx)
+			if err != nil {
+				return nil, err
+			}
+			host, _ := dbexternal.PlatformHost(s.d.BaseDomain, org.Slug, svc.DNSLabel)
+			ext.Host, ext.HostSource = host, hostSourcePlatform
+		} else {
+			ext.Host, ext.HostSource = s.externalHost(node)
+		}
 		if ext.Host != "" && ext.Port > 0 {
 			ext.URLTemplate = databases.URLTemplate(kind, ext.Host, ext.Port)
-			ext.URLTemplate = dbexternal.TLSURL(kind, ext.URLTemplate)
+			if issuer == tlsIssuerPlatform {
+				ext.URLTemplate = platformTLSURL(kind, ext.URLTemplate)
+			} else {
+				ext.URLTemplate = dbexternal.TLSURL(kind, ext.URLTemplate)
+			}
 		}
 	} else if !ext.Available {
 		ext.RequestedPort, ext.NodeID, ext.AllowCIDRs = 0, "", []string{}
@@ -511,8 +568,23 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 	}
 	aCopy := *old
 	a := &aCopy
+	oldIssuer := old.TLSIssuer
+	if oldIssuer == "" {
+		oldIssuer = tlsIssuerSelfSigned
+	}
+	issuer := oldIssuer
+	if req.TLSIssuer != nil {
+		switch *req.TLSIssuer {
+		case tlsIssuerSelfSigned, tlsIssuerPlatform:
+			issuer = *req.TLSIssuer
+		default:
+			s.writeError(w, r, invalid("tls_issuer", "tls_issuer must be self_signed or platform"))
+			return
+		}
+	}
 	a.ServiceID, a.Enabled, a.RequestedPort = svc.ID, *req.Enabled, req.Port
 	a.AllowCIDRs, a.NodeID, a.UpdatedBy, a.UpdatedAt = cidrs, pin, s.user(r).ID, s.now()
+	a.TLSIssuer = issuer
 	if req.TLS != nil && !*req.TLS {
 		s.writeError(w, r, invalid("tls", "external access is always TLS; it cannot be turned off"))
 		return
@@ -523,6 +595,49 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("enabled", dbexternal.ErrTLSUnsupported))
 		return
 	}
+	// Choosing the platform certificate has its own preconditions (docs §4.1), checked
+	// whether or not access is enabled yet, so a client can be told it is missing something
+	// before it tries to turn access on.
+	var platformOrg *core.Org
+	if issuer == tlsIssuerPlatform {
+		if !a.TLS {
+			s.writeError(w, r, invalid("tls_issuer", dbexternal.ErrTLSUnsupported))
+			return
+		}
+		if s.d.BaseDomain == "" {
+			s.writeError(w, r, invalid("tls_issuer", "a platform base domain must be configured before using the platform certificate"))
+			return
+		}
+		platformOrg, err = os.Get(ctx)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if platformOrg.Slug == "db" {
+			s.writeError(w, r, invalid("tls_issuer", `the organization's slug "db" is reserved for database hostnames; rename the organization before using the platform certificate`))
+			return
+		}
+		platCfg, err := s.d.Store.System().PlatformHTTPS(ctx)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if platCfg.DefaultProviderID == "" {
+			s.writeError(w, r, invalid("tls_issuer", "a platform default DNS provider must be configured before using the platform certificate"))
+			return
+		}
+		issued := false
+		if m, ok := s.d.Certs.(dbCertificateManager); ok {
+			if c, _, derr := m.DBCertificate(ctx); derr == nil && c != nil {
+				issued = true
+			}
+		}
+		if !issued {
+			s.writeError(w, r, &Error{Status: http.StatusConflict, Code: codeCertificatePending,
+				Message: "the platform wildcard certificate for *.db." + s.d.BaseDomain + " has not been issued yet"})
+			return
+		}
+	}
 	if inst != nil && inst.NodeID != "" {
 		if n, err := s.existingNode(ctx, inst.NodeID); err != nil {
 			s.writeError(w, r, err)
@@ -531,7 +646,17 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 			a.NodeID = n // the port is reserved where the data volume is
 		}
 	}
-	if a.TLS {
+	if a.TLS && issuer == tlsIssuerPlatform {
+		// The shared *.db.<base domain> certificate covers this host already; no per-service
+		// self-signed material is needed (and any earlier one is dropped).
+		host, err := dbexternal.PlatformHost(s.d.BaseDomain, platformOrg.Slug, svc.DNSLabel)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		a.TLSHosts = []string{host}
+		a.TLSCertPEM, a.TLSKeySealed = "", nil
+	} else if a.TLS {
 		box, ok := s.d.Secrets.(dbexternal.KeyBox)
 		if !ok {
 			s.writeError(w, r, unavailable("database TLS key encryption"))
@@ -581,8 +706,9 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 	portChanged := a.Enabled && old.Enabled && old.Port != a.Port
 	cidrsChanged := !sameStrings(old.AllowCIDRs, a.AllowCIDRs)
 	// TLS files only matter while the port is published; toggling them while disabled must not
-	// recreate the proxy internal clients use.
-	tlsChanged := a.Enabled && (old.TLS != a.TLS || old.TLSCertPEM != a.TLSCertPEM)
+	// recreate the proxy internal clients use. Switching the certificate issuer counts as a
+	// change even if TLSCertPEM happens to already be empty on both sides.
+	tlsChanged := a.Enabled && (old.TLS != a.TLS || old.TLSCertPEM != a.TLSCertPEM || oldIssuer != issuer)
 	redeploy := toggled || portChanged || tlsChanged
 	deployed := inst != nil
 	if !deployed {
@@ -676,6 +802,7 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, os, "database.external_access", "service:"+svc.ID, map[string]any{
 		"enabled": a.Enabled, "port": a.Port, "requested_port": a.RequestedPort, "allow_cidrs": a.AllowCIDRs,
 		"redeploy": resp.Redeploy.Queued, "allowlist_applied": resp.AllowlistApplied, "closing_ports": len(closing),
+		"tls_issuer": a.TLSIssuer,
 	})
 	v, err := s.connection(ctx, os, svc, env)
 	if err != nil {
@@ -735,6 +862,13 @@ func (s *server) getExternalCA(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if a.TLSIssuer == tlsIssuerPlatform {
+		// The platform's wildcard certificate chains to a publicly trusted root; there is no
+		// CA file for a client to pin (docs §4.5).
+		s.writeError(w, r, &Error{Status: http.StatusNotFound, Code: codePubliclyTrusted,
+			Message: "the platform certificate is publicly trusted; no CA file is needed"})
+		return
+	}
 	if !a.TLS || a.TLSCertPEM == "" {
 		s.writeError(w, r, notFound("database TLS certificate"))
 		return
@@ -747,10 +881,105 @@ func (s *server) getExternalCA(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(a.TLSCertPEM))
 }
 
+// DNSResolver looks up A/AAAA records (*net.Resolver satisfies it; tests inject a fake so
+// dns-check never makes a real DNS query).
+type DNSResolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+func (s *server) resolver() DNSResolver {
+	if s.d.DNSResolver != nil {
+		return s.d.DNSResolver
+	}
+	return net.DefaultResolver
+}
+
+// resolveHost returns host's addresses, sorted and deduplicated: host itself when it already
+// is an IP address, otherwise what the resolver answers (errors become an empty list; the
+// caller reports that as "not resolved" through ok, not as a 500).
+func resolveHost(ctx context.Context, r DNSResolver, host string) []string {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []string{ip.Unmap().String()}
+	}
+	addrs, _ := r.LookupNetIP(ctx, "ip", host)
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		out = append(out, a.Unmap().String())
+	}
+	sort.Strings(out)
+	return out
+}
+
+func overlapsStrings(a, b []string) bool {
+	set := make(map[string]bool, len(a))
+	for _, v := range a {
+		set[v] = true
+	}
+	for _, v := range b {
+		if set[v] {
+			return true
+		}
+	}
+	return false
+}
+
+// checkExternalAccessDNS compares the platform hostname's DNS answer with the database's own
+// node address: paneldomain.CheckDNS compares against the ingress nodes instead, which is the
+// wrong target for a database (docs §4.3).
+func (s *server) checkExternalAccessDNS(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	os := s.org(r)
+	a, err := s.externalAccessOf(ctx, os, svc.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if a.TLSIssuer != tlsIssuerPlatform {
+		s.writeError(w, r, invalid("tls_issuer", "dns-check only applies to the platform certificate"))
+		return
+	}
+	org, err := os.Get(ctx)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	host, err := dbexternal.PlatformHost(s.d.BaseDomain, org.Slug, svc.DNSLabel)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var node *core.Node
+	if a.NodeID != "" {
+		node, err = s.d.Store.System().Node(ctx, a.NodeID)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	expectedHost, _ := s.externalHost(node)
+	if expectedHost == "" {
+		s.writeError(w, r, conflict("the database's node has no known public address yet"))
+		return
+	}
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resolver := s.resolver()
+	actual := resolveHost(lctx, resolver, host)
+	expected := resolveHost(lctx, resolver, expectedHost)
+	ok := len(actual) > 0 && len(expected) > 0 && overlapsStrings(actual, expected)
+	writeJSON(w, http.StatusOK, map[string]any{"host": host, "expected": expected, "actual": actual, "ok": ok})
+}
+
 // externalRoutes registers the routes (called inside /orgs/{org}).
 func (s *server) externalRoutes(r chi.Router) {
 	r.Get("/services/{service}/connection", s.getConnection)
 	r.With(s.mw.RequireRole(core.RoleMember)).Post("/services/{service}/connection/reveal", s.revealCredentials)
 	r.With(s.mw.RequireRole(core.RoleMember)).Put("/services/{service}/external-access", s.putExternalAccess)
 	r.With(s.mw.RequireRole(core.RoleMember)).Get("/services/{service}/external-access/ca.pem", s.getExternalCA)
+	r.With(s.mw.RequireRole(core.RoleMember)).Post("/services/{service}/external-access/dns-check", s.checkExternalAccessDNS)
 }

@@ -58,12 +58,15 @@ for (const [lang, theme, width] of [['zh', 'light', 1440], ['en', 'dark', 1440],
   })
 }
 
-test('project owners retain scoped providers and requests without fetching global records', async ({ page }) => {
+test('project owners retain scoped certificate requests without fetching global records', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
   await page.goto(project + '&admin=0')
-  await expect(page.getByRole('button', { name: en.projectHTTPS.addProvider, exact: true })).toBeVisible()
-  // Without a provider the request form is replaced by a pointer to add one first.
-  await expect(page.getByText(en.projectHTTPS.needProvider, { exact: true })).toBeVisible()
+  // DNS providers moved to organization settings; the project page never shows the provider form.
+  await expect(page.getByRole('button', { name: en.projectHTTPS.addProvider, exact: true })).toHaveCount(0)
+  await expect(page.getByText(en.projectHTTPS.projectNotice, { exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: en.projectHTTPS.projectNoticeLink, exact: true })).toHaveCount(1)
+  // Without an org-level provider the request form is replaced by a pointer to add one first.
+  await expect(page.getByText(en.projectHTTPS.projectNeedProvider, { exact: true })).toBeVisible()
   await expect(page.getByText(en.projectHTTPS.recordsNotice, { exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: en.projectHTTPS.recordsLink, exact: true })).toHaveCount(0)
   await expect(page.getByTestId('certificate-records')).toHaveCount(0)

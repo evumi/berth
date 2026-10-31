@@ -203,6 +203,12 @@ func (m *meshRuntime) ContainerEnv(ctx context.Context, id, key string) (string,
 func (m *meshRuntime) ContainerSecrets(ctx context.Context, id string) ([]string, error) {
 	return m.rt().ContainerSecrets(ctx, id)
 }
+
+// AddRedact implements dbcontrol.Redactor over the current *docker.Runtime (m.rt(), not a
+// snapshot: a mesh join can swap cur, and a call after that must reach the live one).
+func (m *meshRuntime) AddRedact(instanceID string, values []string) {
+	m.rt().AddRedact(instanceID, values)
+}
 func (m *meshRuntime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(docker.LogLine)) error {
 	return m.rt().Logs(ctx, req, emit)
 }

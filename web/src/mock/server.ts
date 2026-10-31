@@ -2362,6 +2362,8 @@ const mockTlsExpiry = new Date(Date.now() + 30 * 86400_000).toISOString()
 const extClosing = flag('extclosing', '0') === '1'
 // ?pubip=none → no node reported a public IP and the panel has none either
 const pubIPNone = flag('pubip', 'on') === 'none'
+// ?legacyports=1 → svc_pg's running container still publishes a pre-TLS plaintext port
+const legacyPlaintext = flag('legacyports', '0') === '1'
 /** Fake credentials for the reveal mock (never real). */
 function mockPassword(seed: string) {
   const a = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
@@ -2400,27 +2402,30 @@ function connectionView(s: Service, envId: string) {
   const kind = s.source.database_kind as DbKind
   const env = F.environments.find((e) => e.id === envId)
   const k = DB_USERS[kind]
-  const row = F.externalAccess[s.id] ?? { enabled: false, requested_port: 0, port: 0, allow_cidrs: [], node_id: '' }
+  const row = F.externalAccess[s.id] ?? { enabled: false, requested_port: 0, port: 0, allow_cidrs: [], node_id: '', tls_issuer: 'self_signed' }
   const available = env?.kind === 'production'
   const node = F.nodes.find((n) => n.id === row.node_id)
   const [host, hostSource] = pubIPNone
     ? ['', '']
-    : node?.public_address
-      ? [node.public_address, 'admin']
-      : node?.public_ip
-        ? [node.public_ip, 'node']
-        : ['198.51.100.20', 'panel']
+    : row.tls_issuer === 'platform' && row.host
+      ? [row.host, 'platform']
+      : node?.public_address
+        ? [node.public_address, 'admin']
+        : node?.public_ip
+          ? [node.public_ip, 'node']
+          : ['198.51.100.20', 'panel']
   // External access is TLS-only: kinds without a TLS listener are never published.
   const tlsSupported = ['postgres', 'mysql', 'redis'].includes(kind)
   const tls = tlsSupported
   const active = available && row.enabled && tlsSupported
   let externalUrl = active && row.port && host ? dbURL(kind, k.user, `${host.includes(':') ? `[${host}]` : host}:${row.port}`, k.database) : ''
   if (tls && externalUrl) {
-    if (kind === 'postgres') externalUrl = externalUrl.replace('sslmode=disable', 'sslmode=verify-full&sslrootcert=ca.pem')
-    if (kind === 'mysql') externalUrl += '?tls=berth'
+    if (kind === 'postgres') externalUrl = externalUrl.replace('sslmode=disable', row.tls_issuer === 'platform' ? 'sslmode=require' : 'sslmode=verify-full&sslrootcert=ca.pem')
+    if (kind === 'mysql') externalUrl += row.tls_issuer === 'platform' ? '?tls=true' : '?tls=berth'
     if (kind === 'redis') externalUrl = externalUrl.replace('redis:', 'rediss:')
   }
   const closing = [...(row.closing_ports ?? []), ...(extClosing && s.id === 'svc_pg' && !row.closing_ports?.length ? [25433] : [])]
+  const legacyPorts = row.legacy_plaintext_ports ?? (legacyPlaintext && s.id === 'svc_pg' ? [5432] : [])
   return {
     environment_id: envId,
     internal: {
@@ -2449,12 +2454,15 @@ function connectionView(s: Service, envId: string) {
       tls_supported: tlsSupported,
       tls_required: tls,
       tls_expires_at: tls ? mockTlsExpiry : undefined,
+      tls_issuer: row.tls_issuer ?? 'self_signed',
+      tls_hosts: row.tls_hosts ?? [],
       allowlist_enforced: !row.node_id ? null : !allowlistOff,
       // Tenants get a fixed reason; the node's raw iptables output is only on the Nodes page.
       allowlist_error: row.node_id && allowlistOff ? "The node's agent does not run as root, so it cannot program the firewall." : '',
       allowlist_error_code: row.node_id && allowlistOff ? ('not_root' as const) : ('' as const),
       state: (available && closing.length ? 'closing' : active ? 'enabled' : 'disabled') as 'closing' | 'enabled' | 'disabled',
       closing_ports: available ? closing : [],
+      legacy_plaintext_ports: legacyPorts,
     },
   }
 }
@@ -2489,9 +2497,20 @@ on('POST', '/orgs/:org/services/:s/connection/reveal', (m, _b, url) => {
 on('GET', '/orgs/:org/services/:s/external-access/ca.pem', (m) => {
   const s = F.services.find((s) => s.id === m[2])
   if (!s) return err(404, 'not_found', 'service not found')
-  if (!connectionView(s, prodOf(s.project_id).id).external.tls) return err(404, 'not_found', 'external TLS is not configured')
+  const view = connectionView(s, prodOf(s.project_id).id)
+  if (!view.external.tls) return err(404, 'not_found', 'external TLS is not configured')
+  // Platform issuer: certificate is publicly trusted, no CA needed
+  if (view.external.tls_issuer === 'platform') return err(404, 'publicly_trusted', 'certificate chains to a public root')
   // Public fixture material only; this endpoint never returns a private key.
   return new Response('-----BEGIN CERTIFICATE-----\nQmVydGggbW9jayBDQSBjZXJ0aWZpY2F0ZQ==\n-----END CERTIFICATE-----\n', { headers: { 'Content-Type': 'application/x-pem-file', 'Cache-Control': 'no-store' } })
+})
+on('POST', '/orgs/:org/services/:s/external-access/dns-check', (m) => {
+  const s = F.services.find((s) => s.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  const view = connectionView(s, prodOf(s.project_id).id)
+  if (view.external.tls_issuer !== 'platform') return err(422, 'invalid', 'dns-check only for platform TLS issuer', 'tls_issuer')
+  // Mock: expected and actual resolve to 203.0.113.1 (documentation prefix)
+  return json(200, { host: view.external.host || 'unknown', expected: ['203.0.113.1'], actual: ['203.0.113.1'], ok: true })
 })
 on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
   const s = F.services.find((x) => x.id === m[2])
@@ -2512,7 +2531,7 @@ on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
     if (!v.includes('/')) v += fam === 4 ? '/32' : '/128'
     if (!cidrs.includes(v)) cidrs.push(v)
   }
-  const prev = F.externalAccess[s.id] ?? { enabled: false, requested_port: 0, port: 0, allow_cidrs: [], node_id: '' }
+  const prev = F.externalAccess[s.id] ?? { enabled: false, requested_port: 0, port: 0, allow_cidrs: [], node_id: '', tls_issuer: 'self_signed' }
   const node = F.instances.find((i) => i.service_id === s.id && i.state === 'healthy')?.node_id ?? (prev.node_id || 'node_tokyo1')
   const used = new Set(Object.entries(F.externalAccess).filter(([id, r]) => id !== s.id && r.enabled && r.node_id === node).map(([, r]) => r.port))
   if (enabled && port && used.has(port)) return err(409, 'conflict', `port ${port} is already used on this node`, 'port')
@@ -2524,12 +2543,25 @@ on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
   const tls = ['postgres', 'mysql', 'redis'].includes(s.source.database_kind ?? '')
   if (b?.tls === false) return err(422, 'invalid', 'external access is always TLS; it cannot be turned off', 'tls')
   if (enabled && !tls) return err(422, 'invalid', 'external access is TLS-only and supports Postgres, MySQL and Redis databases; this database cannot be published', 'enabled')
+  const tls_issuer = b?.tls_issuer ?? prev.tls_issuer ?? 'self_signed'
+  // Choosing the platform certificate is checked whether or not external access is enabled yet.
+  if (b?.tls_issuer === 'platform') {
+    const plat = platformHTTPSState()
+    if (!plat.base_domain) return err(422, 'invalid', 'no platform base domain is configured', 'tls_issuer')
+    if (F.orgs.find((o) => o.id === m[1])?.slug === 'db') return err(422, 'invalid', 'the organization slug "db" is reserved; rename the organization first', 'tls_issuer')
+    if (!plat.default_provider_id) return err(422, 'invalid', 'no platform default DNS provider is set', 'tls_issuer')
+    if (!tls) return err(422, 'invalid', 'this database engine has no external TLS listener', 'tls_issuer')
+    if (platformDBCertState.status !== 'issued') return err(409, 'certificate_pending', 'the platform wildcard certificate has not been issued yet')
+  }
   const portChanged = enabled !== prev.enabled || (enabled && assigned !== prev.port) || tls !== !!prev.tls
   const prodId = prodOf(s.project_id).id
   const deployed = F.deployments.some((d) => d.service_id === s.id && d.environment_id === prodId)
   // The running container keeps publishing the old port (closed) until the redeploy replaces it.
   const closingPorts = deployed && prev.enabled && prev.port && (!enabled || assigned !== prev.port) ? [prev.port] : []
-  F.externalAccess[s.id] = { enabled, requested_port: port, port: assigned, allow_cidrs: cidrs, node_id: node, closing_ports: closingPorts, tls }
+  const host = tls_issuer === 'platform' ? `${s.id.substring(0, 10)}.db.preview.berth.example.com` : prev.host || ''
+  const host_source = tls_issuer === 'platform' ? 'platform' : prev.host_source || ''
+  const tls_hosts = tls_issuer === 'platform' ? [host] : []
+  F.externalAccess[s.id] = { enabled, requested_port: port, port: assigned, allow_cidrs: cidrs, node_id: node, closing_ports: closingPorts, tls, tls_issuer, host, host_source, tls_hosts, legacy_plaintext_ports: [] }
   if (closingPorts.length) {
     setTimeout(() => {
       const r = F.externalAccess[s.id]
@@ -3125,26 +3157,40 @@ export class MockWebSocket {
   }
 }
 
-// Project HTTPS: keep public metadata only, just like the real list endpoint.
-const httpsProjects = new Map<string, import('@/lib/types').ProjectHTTPS>()
+// HTTPS: one store per scope key ("platform" or an org id). DNS providers and certificate
+// requests are organization-scoped (DNS-PROVIDERS-AND-DB-TLS.md §3); the per-project alias
+// below reads/writes the same org-level state, filtered and tagged by `project_id`.
+const httpsStore = new Map<string, import('@/lib/types').ProjectHTTPS>()
 const httpsStarted = new Map<string, number>()
 const httpsRetryErrors = new Set<string>()
 if (flag('https', 'default') === 'failed') {
-  for (const id of ['platform', 'prj_shop', 'prj_blog']) {
-    const provider = `dns-retry-${id}`
-    const updated_at = new Date().toISOString()
-    httpsProjects.set(id, {
-      providers: [{ id: provider, name: `${id} DNS`, kind: 'cloudflare', configured: true, updated_at }],
-      certificates: [
-        { id: `crt-retry-${id}`, provider_id: provider, name: id === 'platform' ? '*.retry.preview.berth.example.com' : `${id}.retry.example.com`, status: 'failed', error: 'DNS provider rejected the previous request.', attempts: 3, retry_at: new Date(Date.now() + 86400000).toISOString(), updated_at },
-        { id: `crt-issued-${id}`, provider_id: provider, name: `${id}.issued.example.com`, status: 'issued', error: '', attempts: 1, retry_at: '0001-01-01T00:00:00Z', updated_at },
-      ],
-    })
-  }
+  const updated_at = new Date().toISOString()
+  const platformProvider = 'dns-retry-platform'
+  httpsStore.set('platform', {
+    providers: [{ id: platformProvider, name: 'platform DNS', kind: 'cloudflare', configured: true, updated_at, source: 'platform', zones: ['preview.berth.example.com'], zones_at: updated_at }],
+    certificates: [
+      { id: 'crt-retry-platform', provider_id: platformProvider, name: '*.retry.preview.berth.example.com', status: 'failed', error: 'DNS provider rejected the previous request.', attempts: 3, retry_at: new Date(Date.now() + 86400000).toISOString(), updated_at },
+      { id: 'crt-issued-platform', provider_id: platformProvider, name: 'platform.issued.example.com', status: 'issued', error: '', attempts: 1, retry_at: '0001-01-01T00:00:00Z', updated_at },
+    ],
+  })
+  // Simulates the org_https backfill (§3.1): prj_shop and prj_blog both belonged to org_harbor,
+  // so their old project-scoped requests merge into one org entry, each keeping its project_id.
+  const orgProvider = 'dns-retry-org_harbor'
+  httpsStore.set('org_harbor', {
+    scope: 'org',
+    providers: [{ id: orgProvider, name: 'org_harbor DNS', kind: 'cloudflare', configured: true, updated_at, source: 'org', zones: ['example.com', 'retry.example.com'], zones_at: updated_at }],
+    certificates: [
+      { id: 'crt-retry-prj_shop', provider_id: orgProvider, name: 'prj_shop.retry.example.com', status: 'failed', error: 'DNS provider rejected the previous request.', attempts: 3, retry_at: new Date(Date.now() + 86400000).toISOString(), updated_at, project_id: 'prj_shop' },
+      { id: 'crt-issued-prj_shop', provider_id: orgProvider, name: 'prj_shop.issued.example.com', status: 'issued', error: '', attempts: 1, retry_at: '0001-01-01T00:00:00Z', updated_at, project_id: 'prj_shop' },
+      { id: 'crt-retry-prj_blog', provider_id: orgProvider, name: 'prj_blog.retry.example.com', status: 'failed', error: 'DNS provider rejected the previous request.', attempts: 3, retry_at: new Date(Date.now() + 86400000).toISOString(), updated_at, project_id: 'prj_blog' },
+      { id: 'crt-issued-prj_blog', provider_id: orgProvider, name: 'prj_blog.issued.example.com', status: 'issued', error: '', attempts: 1, retry_at: '0001-01-01T00:00:00Z', updated_at, project_id: 'prj_blog' },
+    ],
+  })
 }
-function projectHTTPS(id: string) {
-  if (!httpsProjects.has(id)) httpsProjects.set(id, { providers: [], certificates: [] })
-  const state = httpsProjects.get(id)!
+/** The scope's own state (own providers only; shared platform providers are joined in by callers). */
+function httpsState(key: string) {
+  if (!httpsStore.has(key)) httpsStore.set(key, { providers: [], certificates: [] })
+  const state = httpsStore.get(key)!
   for (const c of state.certificates) {
     const started = httpsStarted.get(c.id)
     if (started !== undefined) {
@@ -3158,85 +3204,340 @@ function projectHTTPS(id: string) {
   }
   return state
 }
-on('GET', '/orgs/:org/projects/:project/https', m => json(200, projectHTTPS(m[2]!)))
-on('PUT', '/orgs/:org/projects/:project/https/providers', (m,b) => {
-  if (roleOverride !== 'owner') return err(403,'forbidden','Owner required')
-  const state=projectHTTPS(m[2]!)
-  const old=state.providers.find(p=>p.id===b.id)
-  if(old)old.name=b.name
-  else state.providers.push({id:rid('dns'),kind:b.kind??'cloudflare',name:b.name,configured:true,updated_at:new Date().toISOString()})
-  return json(200,state)
-})
-on('POST','/orgs/:org/projects/:project/https/providers/:provider/test',()=>json(200,{ok:true}))
-on('POST','/orgs/:org/projects/:project/https/certificates',(m,b)=>{
-  if(roleOverride!=='owner')return err(403,'forbidden','Owner required')
-  const state=projectHTTPS(m[2]!)
-  for(const name of b.names as string[]){if(state.certificates.some(c=>c.name===name))continue
-    const id=rid('crtproj');state.certificates.push({id,provider_id:b.provider_id,name,status:'pending',error:'',attempts:1,retry_at:'0001-01-01T00:00:00Z',updated_at:new Date().toISOString()});httpsStarted.set(id,Date.now())}
-  return json(200,state)
-})
-on('POST','/orgs/:org/projects/:project/https/certificates/:certificate/retry',(m)=>{
- if(roleOverride!=='owner')return err(403,'forbidden','Owner required')
- if(!F.projects.some(p=>p.org_id===m[1]&&p.id===m[2]))return err(404,'not_found','Project not found')
- return retryHTTPS(m[2]!,m[3]!)
-})
-function retryHTTPS(scope:string,id:string){
- const state=projectHTTPS(scope),c=state.certificates.find(c=>c.id===id)
- if(!c)return err(404,'not_found','Certificate request not found')
- if(c.status!=='failed')return err(409,'conflict','Only failed requests can be retried')
- if(flag('httpsretry','ok')==='error-once'&&!httpsRetryErrors.has(id)){httpsRetryErrors.add(id);return err(503,'unavailable','Unable to queue the certificate request. Try again.')}
- c.status='pending';c.error='';c.retry_at='0001-01-01T00:00:00Z';c.updated_at=new Date().toISOString();httpsStarted.set(c.id,Date.now())
- return json(200,state)
+function defaultZones(kind: string) {
+  return kind === 'cloudflare' ? ['example.com', 'test.io'] : ['example.org']
 }
+/** Platform providers shared into this org (§3.2), read-only and credential-free. */
+function sharedPlatformProviders(orgId: string): import('@/lib/types').DNSProvider[] {
+  return httpsState('platform').providers
+    .filter((p) => (p.shared_org_ids ?? []).includes(orgId))
+    .map((p) => ({ id: p.id, name: p.name, kind: p.kind, configured: true, updated_at: p.updated_at, zones: p.zones, zones_at: p.zones_at, source: 'platform' as const, shared: true as const }))
+}
+/** What an org can pick from: its own providers, then every platform provider shared into it. */
+function orgVisibleProviders(orgId: string): import('@/lib/types').DNSProvider[] {
+  return [...httpsState(orgId).providers.map((p) => ({ ...p, source: 'org' as const })), ...sharedPlatformProviders(orgId)]
+}
+/** A custom domain already added to one of the org's services (non-generated `F.domains`). */
+function orgOwnsName(orgId: string, name: string): boolean {
+  const n = name.trim().toLowerCase()
+  const bare = n.startsWith('*.') ? n.slice(2) : n
+  return F.domains.some((d) => {
+    if (d.org_id !== orgId || d.generated) return false
+    const h = d.hostname.toLowerCase()
+    return h === n || h === bare || h.endsWith('.' + bare)
+  })
+}
+/** Longest DNS-zone-suffix match among candidate providers (§3.3). */
+function matchProviders(providers: import('@/lib/types').DNSProvider[], name: string) {
+  const bare = name.trim().toLowerCase().replace(/^\*\./, '')
+  const matches: { provider: import('@/lib/types').DNSProvider; zoneLen: number }[] = []
+  for (const p of providers) {
+    let best = -1
+    for (const z of p.zones ?? []) {
+      const zone = z.toLowerCase()
+      if (bare === zone || bare.endsWith('.' + zone)) best = Math.max(best, zone.length)
+    }
+    if (best >= 0) matches.push({ provider: p, zoneLen: best })
+  }
+  if (!matches.length) return { ok: false as const, code: 'no_provider_for_zone' as const }
+  const maxLen = Math.max(...matches.map((m) => m.zoneLen))
+  const best = matches.filter((m) => m.zoneLen === maxLen)
+  if (best.length > 1) return { ok: false as const, code: 'ambiguous_provider' as const, candidates: best.map((m) => m.provider.id) }
+  return { ok: true as const, provider: best[0]!.provider }
+}
+/** Resolves (or validates) the provider for one requested name; see POST /orgs/{org}/https/certificates. */
+function resolveCertProvider(orgId: string, visible: import('@/lib/types').DNSProvider[], explicitProviderId: string | undefined, name: string) {
+  let provider: import('@/lib/types').DNSProvider | undefined
+  if (explicitProviderId) {
+    provider = visible.find((p) => p.id === explicitProviderId)
+    if (!provider) return { ok: false as const, status: 404, code: 'not_found', message: 'DNS provider not found' }
+  } else {
+    const m = matchProviders(visible, name)
+    if (!m.ok && m.code === 'no_provider_for_zone') return { ok: false as const, status: 422, code: 'no_provider_for_zone', message: `no DNS provider's zones match ${name}` }
+    if (!m.ok) return { ok: false as const, status: 422, code: 'ambiguous_provider', message: `more than one DNS provider matches ${name}`, candidates: m.candidates }
+    provider = m.provider
+  }
+  if (provider.source === 'platform' && !orgOwnsName(orgId, name)) {
+    return { ok: false as const, status: 422, code: 'shared_name_not_owned', message: `${name} is not a domain this organization has added to a service` }
+  }
+  return { ok: true as const, providerId: provider.id }
+}
+function orgView(orgId: string) {
+  const state = httpsState(orgId)
+  const visible = orgVisibleProviders(orgId)
+  const visibleIds = new Set(visible.map((p) => p.id))
+  const platformIds = new Set(httpsState('platform').providers.map((p) => p.id))
+  // A certificate issued through a platform-shared provider keeps renewing after the share is
+  // revoked (§3.2), but it is flagged here so the org can see why it is no longer re-selectable.
+  const certificates = state.certificates.map((c) =>
+    c.status === 'issued' && platformIds.has(c.provider_id) && !visibleIds.has(c.provider_id) ? { ...c, error: 'shared_revoked' } : c,
+  )
+  return { ...state, certificates, providers: visible, scope: 'org' as const }
+}
+on('GET', '/orgs/:org/https', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'Member required')
+  return json(200, orgView(m[1]!))
+})
+on('PUT', '/orgs/:org/https/providers', (m, b) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  const orgId = m[1]!
+  const state = httpsState(orgId)
+  const old = state.providers.find((p) => p.id === b.id)
+  const now = new Date().toISOString()
+  if (old) {
+    old.name = b.name
+    old.updated_at = now
+  } else {
+    if (state.providers.length >= 10) return err(422, 'invalid', 'at most 10 DNS providers per organization', 'id')
+    const newId = rid('dns')
+    const zones = defaultZones(b.kind)
+    state.providers.push({ id: newId, kind: b.kind ?? 'cloudflare', name: b.name, configured: true, updated_at: now, source: 'org', zones, zones_at: now })
+  }
+  return json(200, orgView(orgId))
+})
+on('POST', '/orgs/:org/https/providers/:provider/test', (m) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  const orgId = m[1]!
+  // A platform provider shared into this org is visible but not testable here (only the
+  // platform itself tests it): it is not in this org's own store, so this naturally 404s.
+  const provider = httpsState(orgId).providers.find((p) => p.id === m[2])
+  if (!provider) return err(404, 'not_found', 'Provider not found')
+  if (!provider.zones) {
+    provider.zones = defaultZones(provider.kind)
+    provider.zones_at = new Date().toISOString()
+  }
+  return json(200, { ok: true })
+})
+on('POST', '/orgs/:org/https/certificates', (m, b) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  const orgId = m[1]!
+  const state = httpsState(orgId)
+  const names = Array.from(new Set((Array.isArray(b?.names) ? b.names as string[] : []).map((n) => n.trim()).filter(Boolean)))
+  if (!names.length) return err(422, 'invalid', 'at least one name is required', 'names')
+  if (names.length > 20) return err(422, 'invalid', 'at most 20 unique names per request', 'names')
+  const visible = orgVisibleProviders(orgId)
+  const resolved: { name: string; providerId: string }[] = []
+  for (const name of names) {
+    const r = resolveCertProvider(orgId, visible, b?.provider_id, name)
+    if (!r.ok) {
+      if (r.code === 'ambiguous_provider') return json(r.status, { error: { code: r.code, message: r.message, candidates: r.candidates } })
+      return err(r.status, r.code, r.message, 'names')
+    }
+    resolved.push({ name, providerId: r.providerId })
+  }
+  for (const { name, providerId } of resolved) {
+    const existing = state.certificates.find((c) => c.name === name)
+    if (existing) {
+      if (existing.provider_id === providerId) continue
+      if (existing.status === 'issuing' || existing.status === 'deploying' || existing.status === 'issued') return err(409, 'conflict', `${name} already has a certificate request in progress`, 'names')
+      existing.provider_id = providerId
+      existing.status = 'pending'
+      existing.error = ''
+      existing.retry_at = '0001-01-01T00:00:00Z'
+      existing.updated_at = new Date().toISOString()
+      if (b?.project_id) existing.project_id = b.project_id
+      httpsStarted.set(existing.id, Date.now())
+      continue
+    }
+    const id = rid('crtorg')
+    state.certificates.push({ id, provider_id: providerId, name, status: 'pending', error: '', attempts: 1, retry_at: '0001-01-01T00:00:00Z', updated_at: new Date().toISOString(), project_id: b?.project_id ?? '' })
+    httpsStarted.set(id, Date.now())
+  }
+  return json(200, orgView(orgId))
+})
+function retryCertificate(state: import('@/lib/types').ProjectHTTPS, id: string) {
+  const c = state.certificates.find((c) => c.id === id)
+  if (!c) return err(404, 'not_found', 'Certificate request not found')
+  if (c.status !== 'failed') return err(409, 'conflict', 'Only failed requests can be retried')
+  if (flag('httpsretry', 'ok') === 'error-once' && !httpsRetryErrors.has(id)) {
+    httpsRetryErrors.add(id)
+    return err(503, 'unavailable', 'Unable to queue the certificate request. Try again.')
+  }
+  c.status = 'pending'
+  c.error = ''
+  c.retry_at = '0001-01-01T00:00:00Z'
+  c.updated_at = new Date().toISOString()
+  httpsStarted.set(c.id, Date.now())
+  return undefined
+}
+on('POST', '/orgs/:org/https/certificates/:certificate/retry', (m) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  const orgId = m[1]!
+  const state = httpsState(orgId)
+  const failed = retryCertificate(state, m[2]!)
+  if (failed) return failed
+  return json(200, orgView(orgId))
+})
 
+// Deprecated per-project alias (docs/API.md "Organization HTTPS certificates"): reads and
+// writes the same org-level state above, filtered/tagged to the URL's {project}.
+on('GET', '/orgs/:org/projects/:project/https', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'Member required')
+  const orgId = m[1]!, project = m[2]!
+  const view = orgView(orgId)
+  return json(200, { ...view, certificates: view.certificates.filter((c) => !c.project_id || c.project_id === project), deprecated: true })
+})
+on('PUT', '/orgs/:org/projects/:project/https/providers', (m, b) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  const orgId = m[1]!
+  const state = httpsState(orgId)
+  const old = state.providers.find((p) => p.id === b.id)
+  const now = new Date().toISOString()
+  if (old) { old.name = b.name; old.updated_at = now }
+  else state.providers.push({ id: rid('dns'), kind: b.kind ?? 'cloudflare', name: b.name, configured: true, updated_at: now, source: 'org', zones: defaultZones(b.kind), zones_at: now })
+  const view = orgView(orgId)
+  return json(200, { ...view, certificates: view.certificates.filter((c) => !c.project_id || c.project_id === m[2]), deprecated: true })
+})
+on('POST', '/orgs/:org/projects/:project/https/providers/:provider/test', (m) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  const provider = httpsState(m[1]!).providers.find((p) => p.id === m[3])
+  if (!provider) return err(404, 'not_found', 'Provider not found')
+  if (!provider.zones) { provider.zones = defaultZones(provider.kind); provider.zones_at = new Date().toISOString() }
+  return json(200, { ok: true })
+})
+on('POST', '/orgs/:org/projects/:project/https/certificates', (m, b) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  const orgId = m[1]!, project = m[2]!
+  const state = httpsState(orgId)
+  const visible = orgVisibleProviders(orgId)
+  const names = Array.from(new Set((Array.isArray(b?.names) ? b.names as string[] : []).map((n) => n.trim()).filter(Boolean)))
+  for (const name of names) {
+    const r = resolveCertProvider(orgId, visible, b?.provider_id, name)
+    if (!r.ok) {
+      if (r.code === 'ambiguous_provider') return json(r.status, { error: { code: r.code, message: r.message, candidates: r.candidates } })
+      return err(r.status, r.code, r.message, 'names')
+    }
+    if (state.certificates.some((c) => c.name === name)) continue
+    const id = rid('crtproj')
+    state.certificates.push({ id, provider_id: r.providerId, name, status: 'pending', error: '', attempts: 1, retry_at: '0001-01-01T00:00:00Z', updated_at: new Date().toISOString(), project_id: project })
+    httpsStarted.set(id, Date.now())
+  }
+  const view = orgView(orgId)
+  return json(200, { ...view, certificates: view.certificates.filter((c) => !c.project_id || c.project_id === project), deprecated: true })
+})
+on('POST', '/orgs/:org/projects/:project/https/certificates/:certificate/retry', (m) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  if (!F.projects.some((p) => p.org_id === m[1] && p.id === m[2])) return err(404, 'not_found', 'Project not found')
+  const orgId = m[1]!, project = m[2]!, certId = m[3]!
+  const state = httpsState(orgId)
+  // A certificate request from another project in the same org is out of this scope's reach.
+  const c = state.certificates.find((c) => c.id === certId)
+  if (!c || (c.project_id && c.project_id !== project)) return err(404, 'not_found', 'Certificate request not found')
+  const failed = retryCertificate(state, certId)
+  if (failed) return failed
+  const view = orgView(orgId)
+  return json(200, { ...view, certificates: view.certificates.filter((c) => !c.project_id || c.project_id === project), deprecated: true })
+})
+
+const platformDBCertFlag = flag('dbcert', 'off') as 'off' | 'issued' | 'pending' | 'failed'
+const platformDBCertState: { enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off' } =
+  { enabled: platformDBCertFlag !== 'off', status: platformDBCertFlag }
 function platformHTTPSState() {
- const state=projectHTTPS('platform');state.scope='platform';state.base_domain='preview.berth.example.com';return state
+  const state = httpsState('platform')
+  return { ...state, scope: 'platform' as const, base_domain: 'preview.berth.example.com', db_certificate: platformDBCertState, providers: state.providers.map((p) => ({ ...p, source: 'platform' as const })) }
 }
-on('GET', '/platform/https', () => platformAdmin?json(200, platformHTTPSState()):err(403,'forbidden','Platform admin required'))
+on('GET', '/platform/https', () => (platformAdmin ? json(200, platformHTTPSState()) : err(403, 'forbidden', 'Platform admin required')))
+on('GET', '/platform/orgs', () => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
+  const items = F.orgs
+    .map((o) => ({ id: o.id, name: o.name, slug: o.slug, created_at: o.created_at }))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+  return json(200, { items })
+})
 on('GET', '/platform/https/records', () => {
   if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
-  const items: import('@/lib/types').CertificateRecord[] = certificateRecords.map(c => ({ ...c }))
-  for (const [id] of httpsProjects) {
-    const state = projectHTTPS(id)
-    const platform = id === 'platform'
-    const project = F.projects.find(p => p.id === id)
-    for (const c of state.certificates) items.push({
-      id: c.id, names: [c.name], scope: platform ? 'platform' : 'project',
-      ...(!platform && { org_id: project?.org_id ?? 'org_harbor', org_name: F.orgs.find(o => o.id === (project?.org_id ?? 'org_harbor'))?.name, project_id: id, project_name: project?.name ?? id }),
-      usages: platform ? ['preview'] : ['service'], status: c.status,
-      provider_name: state.providers.find(p => p.id === c.provider_id)?.name,
-      issuer: c.status === 'issued' ? "Let's Encrypt" : undefined,
-      attempts: c.attempts, error: c.error || undefined, retry_at: c.retry_at,
-      not_after: c.not_after, renew_after: c.renew_after, updated_at: c.updated_at,
-    })
+  const items: import('@/lib/types').CertificateRecord[] = certificateRecords.map((c) => ({ ...c }))
+  for (const [key] of httpsStore) {
+    const platform = key === 'platform'
+    const state = httpsState(key)
+    if (!state.certificates.length) continue
+    const org = platform ? undefined : F.orgs.find((o) => o.id === key)
+    const visible = platform ? state.providers : orgVisibleProviders(key)
+    for (const c of state.certificates) {
+      const project = !platform && c.project_id ? F.projects.find((p) => p.id === c.project_id) : undefined
+      items.push({
+        id: c.id, names: [c.name], scope: platform ? 'platform' : 'project',
+        ...(!platform && { org_id: key, org_name: org?.name ?? key, project_id: c.project_id || undefined, project_name: project?.name }),
+        usages: platform ? ['preview'] : ['service'], status: c.status,
+        provider_name: visible.find((p) => p.id === c.provider_id)?.name,
+        issuer: c.status === 'issued' ? "Let's Encrypt" : undefined,
+        attempts: c.attempts, error: c.error || undefined, retry_at: c.retry_at,
+        not_after: c.not_after, renew_after: c.renew_after, updated_at: c.updated_at,
+      })
+    }
   }
   return json(200, { items, next: '' })
 })
-on('PUT', '/platform/https/providers', (_m,b) => {
-  if (!platformAdmin) return err(403,'forbidden','Owner required')
-  const state=platformHTTPSState()
-  const old=state.providers.find(p=>p.id===b.id)
-  if(old)old.name=b.name
-  else state.providers.push({id:rid('dns'),kind:b.kind??'cloudflare',name:b.name,configured:true,updated_at:new Date().toISOString()})
-  return json(200,state)
+on('PUT', '/platform/https/providers', (_m, b) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Owner required')
+  const state = httpsState('platform')
+  const old = state.providers.find((p) => p.id === b.id)
+  const now = new Date().toISOString()
+  if (b.shared_org_ids !== undefined) {
+    const unknown = (b.shared_org_ids as string[]).find((id) => !F.orgs.some((o) => o.id === id))
+    if (unknown) return err(422, 'invalid', `"${unknown}" is not an organization`, 'shared_org_ids')
+  }
+  if (old) {
+    old.name = b.name
+    old.updated_at = now
+    if (b.shared_org_ids !== undefined) old.shared_org_ids = b.shared_org_ids
+  } else {
+    const newId = rid('dns')
+    state.providers.push({ id: newId, kind: b.kind ?? 'cloudflare', name: b.name, configured: true, updated_at: now, source: 'platform', zones: defaultZones(b.kind), zones_at: now, shared_org_ids: b.shared_org_ids ?? [] })
+  }
+  return json(200, platformHTTPSState())
 })
-on('POST','/platform/https/providers/:provider/test',()=>json(200,{ok:true}))
-on('POST','/platform/https/certificates',(_m,b)=>{
-  if(!platformAdmin)return err(403,'forbidden','Owner required')
-  const state=platformHTTPSState()
-  for(const name of b.names as string[]){if(state.certificates.some(c=>c.name===name))continue
-    const id=rid('crtproj');state.certificates.push({id,provider_id:b.provider_id,name,status:'pending',error:'',attempts:1,retry_at:'0001-01-01T00:00:00Z',updated_at:new Date().toISOString()});httpsStarted.set(id,Date.now())}
-  return json(200,state)
+on('POST', '/platform/https/providers/:provider/test', (m) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
+  const provider = httpsState('platform').providers.find((p) => p.id === m[1])
+  if (!provider) return err(404, 'not_found', 'Provider not found')
+  if (!provider.zones) {
+    provider.zones = defaultZones(provider.kind)
+    provider.zones_at = new Date().toISOString()
+  }
+  return json(200, { ok: true })
 })
-on('POST','/platform/https/certificates/:certificate/retry',(m)=>{
- if(!platformAdmin)return err(403,'forbidden','Platform admin required')
- return retryHTTPS('platform',m[1]!)
+on('POST', '/platform/https/certificates', (_m, b) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Owner required')
+  const state = httpsState('platform')
+  const names = Array.from(new Set((Array.isArray(b?.names) ? b.names as string[] : []).map((n) => n.trim()).filter(Boolean)))
+  if (!names.length) return err(422, 'invalid', 'at least one name is required', 'names')
+  const resolved: { name: string; providerId: string }[] = []
+  for (const name of names) {
+    let providerId = b?.provider_id as string | undefined
+    if (!providerId) {
+      const match = matchProviders(state.providers, name)
+      if (!match.ok && match.code === 'no_provider_for_zone') return err(422, 'no_provider_for_zone', `no DNS provider's zones match ${name}`, 'names')
+      if (!match.ok) return json(422, { error: { code: 'ambiguous_provider', message: `more than one DNS provider matches ${name}`, candidates: match.candidates } })
+      providerId = match.provider.id
+    } else if (!state.providers.some((p) => p.id === providerId)) return err(404, 'not_found', 'DNS provider not found')
+    resolved.push({ name, providerId })
+  }
+  for (const { name, providerId } of resolved) {
+    if (state.certificates.some((c) => c.name === name)) continue
+    const id = rid('crtplat')
+    state.certificates.push({ id, provider_id: providerId, name, status: 'pending', error: '', attempts: 1, retry_at: '0001-01-01T00:00:00Z', updated_at: new Date().toISOString() })
+    httpsStarted.set(id, Date.now())
+  }
+  return json(200, platformHTTPSState())
 })
-
-on('PUT','/platform/https/default-provider',(_m,b)=>{
- if(!platformAdmin)return err(403,'forbidden','Platform admin required')
- const state=platformHTTPSState();state.default_provider_id=b.provider_id
- return json(200,state)
+on('POST', '/platform/https/certificates/:certificate/retry', (m) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
+  const failed = retryCertificate(httpsState('platform'), m[1]!)
+  if (failed) return failed
+  return json(200, platformHTTPSState())
+})
+on('PUT', '/platform/https/db-certificate', (_m, b) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
+  platformDBCertState.enabled = !!b?.enabled
+  platformDBCertState.status = b?.enabled ? 'issued' : 'off'
+  return json(200, platformDBCertState)
+})
+on('PUT', '/platform/https/default-provider', (_m, b) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
+  const state = httpsState('platform')
+  state.default_provider_id = b.provider_id
+  return json(200, platformHTTPSState())
 })
 // SQL fixtures only simulate bounded outcomes; the production agent validates SQL and permissions.
 on('POST', '/orgs/:org/services/:service/query', async (m, b, url) => {

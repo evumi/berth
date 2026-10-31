@@ -1,5 +1,7 @@
 package cli
 
+import "errors"
+
 var githubSpecs = []*spec{
 	// ---- github ----
 	{name: "github app", use: "GitHub App status of the panel", method: "GET", path: "/github/app", scope: "projects:read"},
@@ -17,12 +19,34 @@ var githubSpecs = []*spec{
 		body: []field{str("name", "name", "Name"), str("host", "registry", "Registry host"), str("username", "username", "Username"), str("password", "password", "Password or token")}},
 	{name: "registry delete", use: "Delete a credential", method: "DELETE", path: orgP + "/registry-credentials/{credential}", scope: "org:admin"},
 
-	// ---- project https ----
-	{name: "https status", use: "Project certificate requests and providers", method: "GET", path: projP + "/https", scope: "projects:read"},
-	{name: "https provider", use: "Add or edit a DNS provider (owner)", method: "PUT", path: projP + "/https/providers", scope: "org:admin", dataFile: true,
+	// ---- organization https (docs/DNS-PROVIDERS-AND-DB-TLS.md §3, §5) ----
+	// DNS providers and certificate requests are organization-scoped: one provider is shared
+	// by every project. The GET view also lists platform providers shared into this org
+	// (source: "platform").
+	{name: "https get", use: "Organization HTTPS: DNS providers (own and platform-shared) and certificate requests", method: "GET", path: orgP + "/https/", scope: "projects:read"},
+	{name: "https provider-set", use: "Add or edit an organization DNS provider (owner)", method: "PUT", path: orgP + "/https/providers", scope: "org:admin", dataFile: true,
+		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns or tencentcloud"),
+			str("token", "token", "API token (Cloudflare; prefer --token-file)"), str("token-file", "_.token-file", "Read the API token from a file (- for stdin)"),
+			str("key-id", "key_id", "Key ID (AliDNS/DNSPod)"),
+			str("key-secret", "key_secret", "Key secret (AliDNS/DNSPod; prefer --key-secret-file)"), str("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)")},
+		before: httpsProviderCredentialFiles},
+	{name: "https provider-test", use: "Read-only check of a provider's credentials (not for a platform-shared provider)", method: "POST", path: orgP + "/https/providers/{provider}/test", scope: "org:admin"},
+	{name: "https request", use: "Request certificates; omit --provider to match by DNS zone (422 no_provider_for_zone / ambiguous_provider)", method: "POST", path: orgP + "/https/certificates", scope: "org:admin",
+		body: []field{str("provider", "provider_id", "DNS provider ID (optional; omitted matches by DNS zone)"), req("names", "names", "Hostnames (comma-separated)"), str("project", "project_id", "Tag this request's project (display only)")},
+		before: func(in *invocation) error {
+			if s, ok := in.body["names"].(string); ok {
+				in.body["names"] = splitList(s)
+			}
+			return nil
+		}},
+	{name: "https retry", use: "Retry a failed certificate request", method: "POST", path: orgP + "/https/certificates/{certificate}/retry", scope: "org:admin"},
+
+	// ---- deprecated: per-project alias of the organization configuration above ----
+	{name: "https project-status", use: "Deprecated: project-filtered view of the organization's HTTPS config; use `https get`", method: "GET", path: projP + "/https", scope: "projects:read"},
+	{name: "https project-provider", use: "Deprecated: add or edit a DNS provider via the project route; use `https provider-set`", method: "PUT", path: projP + "/https/providers", scope: "org:admin", dataFile: true,
 		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns or tencentcloud"), str("token", "token", "API token (Cloudflare)"), str("key-id", "key_id", "Key ID"), str("key-secret", "key_secret", "Key secret")}},
-	{name: "https provider-test", use: "Read-only check of a provider's credentials", method: "POST", path: projP + "/https/providers/{provider}/test", scope: "org:admin"},
-	{name: "https request", use: "Request certificates for names", method: "POST", path: projP + "/https/certificates", scope: "org:admin",
+	{name: "https project-provider-test", use: "Deprecated: check a provider's credentials via the project route; use `https provider-test`", method: "POST", path: projP + "/https/providers/{provider}/test", scope: "org:admin"},
+	{name: "https project-request", use: "Deprecated: request certificates via the project route; use `https request`", method: "POST", path: projP + "/https/certificates", scope: "org:admin",
 		body: []field{req("provider", "provider_id", "DNS provider ID"), req("names", "names", "Hostnames (comma-separated)")},
 		before: func(in *invocation) error {
 			if s, ok := in.body["names"].(string); ok {
@@ -30,5 +54,34 @@ var githubSpecs = []*spec{
 			}
 			return nil
 		}},
-	{name: "https retry", use: "Retry a failed certificate request", method: "POST", path: projP + "/https/certificates/{certificate}/retry", scope: "org:admin"},
+	{name: "https project-retry", use: "Deprecated: retry a failed certificate request via the project route; use `https retry`", method: "POST", path: projP + "/https/certificates/{certificate}/retry", scope: "org:admin"},
+}
+
+// httpsProviderCredentialFiles merges --token-file/--key-secret-file into the token/key_secret
+// body fields, so a DNS provider credential need not appear on the command line or in shell
+// history (the data-file --token/--key-secret flags remain for scripts that already redact).
+func httpsProviderCredentialFiles(in *invocation) error {
+	scratch, _ := in.body["_"].(map[string]any)
+	delete(in.body, "_")
+	if f, ok := scratch["token-file"].(string); ok && f != "" {
+		if in.body["token"] != nil {
+			return errors.New("--token and --token-file are exclusive")
+		}
+		v, err := readValueFile(f)
+		if err != nil {
+			return err
+		}
+		in.body["token"] = v
+	}
+	if f, ok := scratch["key-secret-file"].(string); ok && f != "" {
+		if in.body["key_secret"] != nil {
+			return errors.New("--key-secret and --key-secret-file are exclusive")
+		}
+		v, err := readValueFile(f)
+		if err != nil {
+			return err
+		}
+		in.body["key_secret"] = v
+	}
+	return nil
 }

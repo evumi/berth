@@ -27,26 +27,26 @@ func TestPlatformPreviewCertificatesAreSeparate(t *testing.T) {
 	now := time.Now()
 	issuer := &fakeIssuer{now: func() time.Time { return now }, validity: 90 * 24 * time.Hour, fail: map[string]error{}}
 	m := NewWithIssuer(Config{BaseDomain: "preview.example.com", Now: func() time.Time { return now }}, st, fakeKeys{}, &failingRoutes{}, issuer)
-	projectProvider, err := m.SaveDNSProvider(ctx, "org", p.ID, "", "Project", DNSCredentials{Kind: "alidns", KeyID: "fixture", KeySecret: "project-key"})
+	projectProvider, err := m.SaveDNSProvider(ctx, "org", "", "Project", DNSCredentials{Kind: "alidns", KeyID: "fixture", KeySecret: "project-key"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	platformProvider, err := m.SaveDNSProvider(ctx, "", "", "", "Platform", DNSCredentials{Kind: "tencentcloud", KeyID: "fixture", KeySecret: "platform-key"})
+	platformProvider, err := m.SaveDNSProvider(ctx, "", "", "Platform", DNSCredentials{Kind: "tencentcloud", KeyID: "fixture", KeySecret: "platform-key"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = m.providerCredentials(ctx, "org", p.ID, platformProvider); err == nil {
-		t.Fatal("platform credentials reached project")
+	if _, err = m.providerCredentials(ctx, "org", platformProvider); err == nil {
+		t.Fatal("platform credentials reached org")
 	}
-	if _, err = m.providerCredentials(ctx, "", "", projectProvider); err == nil {
-		t.Fatal("project credentials reached platform")
+	if _, err = m.providerCredentials(ctx, "", projectProvider); err == nil {
+		t.Fatal("org credentials reached platform")
 	}
 	for _, name := range []string{"*.evumi.preview.example.com", "preview.example.com", "*.example.com"} {
-		if err = m.RequestCertificates(ctx, "org", p.ID, projectProvider, []string{name}); err == nil {
-			t.Fatalf("project accepted platform namespace: %s", name)
+		if err = m.RequestCertificatesWithProject(ctx, "org", p.ID, projectProvider, []string{name}); err == nil {
+			t.Fatalf("org accepted platform namespace: %s", name)
 		}
 	}
-	if err = m.RequestCertificates(ctx, "", "", platformProvider, []string{"*.custom.example.net"}); err == nil {
+	if err = m.RequestCertificates(ctx, "", platformProvider, []string{"*.custom.example.net"}); err == nil {
 		t.Fatal("platform accepted custom domain")
 	}
 	if err = m.SetPlatformDNSProvider(ctx, platformProvider); err != nil {
@@ -57,7 +57,7 @@ func TestPlatformPreviewCertificatesAreSeparate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = m.saveCertificate(ctx, CertID(d.Hostname), "", "", []string{d.Hostname}, leaf, key); err != nil {
+	if err = m.saveCertificate(ctx, CertID(d.Hostname), "", "", "", []string{d.Hostname}, leaf, key); err != nil {
 		t.Fatal(err)
 	}
 	issuer.takeCalls()
@@ -73,9 +73,9 @@ func TestPlatformPreviewCertificatesAreSeparate(t *testing.T) {
 	if chosen == nil || chosen.ID != platform.Requests[0].ID || chosen.ProjectID != "" || !chosen.DNSManaged {
 		t.Fatalf("wildcard did not take over: %+v", chosen)
 	}
-	project, _ := st.Org("org").ProjectHTTPS(ctx, p.ID)
-	if len(project.Requests) != 0 || len(project.Providers) != 1 {
-		t.Fatal("platform state mixed into project")
+	org_cfg, _ := st.Org("org").OrgHTTPS(ctx)
+	if len(org_cfg.Requests) != 0 || len(org_cfg.Providers) != 1 {
+		t.Fatal("platform state mixed into org")
 	}
 	if err = m.Sync(ctx); err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestPlatformPreviewCertificatesAreSeparate(t *testing.T) {
 func TestPlatformAutoRequestsExcludeCustomStorageEndpoints(t *testing.T) {
 	ctx := context.Background()
 	m, _, st, _, _ := newTestManager(t, true, 0)
-	provider, err := m.SaveDNSProvider(ctx, "", "", "", "Platform", DNSCredentials{Kind: "cloudflare", Token: "fixture-platform-token"})
+	provider, err := m.SaveDNSProvider(ctx, "", "", "Platform", DNSCredentials{Kind: "cloudflare", Token: "fixture-platform-token"})
 	if err != nil {
 		t.Fatal(err)
 	}

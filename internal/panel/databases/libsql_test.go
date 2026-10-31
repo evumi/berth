@@ -44,14 +44,14 @@ func TestLibSQLCredentials(t *testing.T) {
 	if u := URL("libsql", "my-db", c); u != "http://my-db:8080" {
 		t.Fatalf("url %q", u)
 	}
-	lv := LinkVariables("libsql", "my-db", c)
+	lv := LinkVariables("libsql", "", "my-db", c)
 	if lv[LibSQLURLKey] != "http://my-db:8080" || lv[LibSQLTokenKey] != c.Password || len(lv) != 2 {
 		t.Fatalf("link variables %v", lv)
 	}
-	if got := strings.Join(LinkKeys("libsql"), ","); got != "LIBSQL_URL,LIBSQL_AUTH_TOKEN" {
+	if got := strings.Join(LinkKeys("libsql", ""), ","); got != "LIBSQL_URL,LIBSQL_AUTH_TOKEN" {
 		t.Fatal(got)
 	}
-	if got := strings.Join(LinkKeys("postgres"), ","); got != "POSTGRES_URL" {
+	if got := strings.Join(LinkKeys("postgres", ""), ","); got != "POSTGRES_URL" {
 		t.Fatal(got)
 	}
 	if u := URLTemplate("libsql", "2001:db8::1", 20001); u != "http://[2001:db8::1]:20001" {

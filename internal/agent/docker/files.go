@@ -19,6 +19,14 @@ const FilesDir = "/etc/berth-tls"
 // maxFileBytes bounds one file; a TLS key or certificate is far below it.
 const maxFileBytes = 64 << 10
 
+// ValidateFiles exposes validateFiles to dbcontrol's external_tls_rotate, which writes files
+// into an already-running container (CopyToContainer) under the same rules RunContainer.files
+// enforces at create time: paths confined to FilesDir, one level deep, 1..64 KiB each.
+func ValidateFiles(files []*agentpb.ContainerFile) error { return validateFiles(files) }
+
+// FilesArchive exposes filesArchive to dbcontrol's external_tls_rotate.
+func FilesArchive(files []*agentpb.ContainerFile) (*bytes.Buffer, error) { return filesArchive(files) }
+
 func validateFiles(files []*agentpb.ContainerFile) error {
 	seen := map[string]bool{}
 	for _, f := range files {

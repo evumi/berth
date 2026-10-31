@@ -33,7 +33,13 @@ cannot be established.
   message), `durability_unknown` 503 (a queue/alarm mutation may have applied, but local AOF
   persistence was not confirmed; carries `x-should-retry: false`, see Queues and alarms),
   `storage_unreachable` 422 (backup target endpoint refused or not reachable; no
-  network details, see Backups). `field` names the offending input with dots and indexes as in the request body
+  network details, see Backups), `no_provider_for_zone` 422 and `ambiguous_provider` 422 (with
+  `candidates: [provider_id]`; automatic DNS provider matching, see Organization HTTPS
+  certificates), `shared_name_not_owned` 422 (a shared platform DNS provider used for a name
+  outside the organization's own domains, same section), `certificate_pending` 409 (a
+  certificate the request depends on has not been issued yet) and `publicly_trusted` 404
+  (there is no CA file to download for a publicly trusted certificate; see Database connection
+  and external access). `field` names the offending input with dots and indexes as in the request body
   (`name`, `source.image`, `health.path`, `items[2].value`, `hostname`); it is omitted when the
   error is not about one field. Requests with a body must be `Content-Type: application/json`
   (else 415 `invalid`). Messages are English, safe to show, and never contain secret values;
@@ -158,7 +164,7 @@ environments receive a code during migration; API identifiers remain unchanged.
 |---|---|---|
 | GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances}]`, one entry per non-deleted environment (see below) |
 | POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. Does not deploy. |
-| GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below) |
+| GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below). If a template bound this service to an existing database and created it a dedicated database/role (ARCHITECTURE "Template databases"), DELETE needs `?confirm=<service slug>` (422 `confirm` otherwise); the bound database itself is never deleted |
 | GET | `/orgs/{org}/services/{service}/check` | zero-downtime readiness hints, list of `{level: warn|info, code, message}` (codes below) |
 
 **Deleting a service or a project** (ARCHITECTURE §17). In order: the service is marked
@@ -865,8 +871,23 @@ they were). A browser already signed in as a member keeps that login.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}]}]}` |
-| POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}}` → 201 `{services, database?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, warnings}` without writing |
+| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}]}]}` |
+| POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
+
+A compose entry's `databases` (ARCHITECTURE "Template databases") replaces the single legacy
+`database`: each entry is `new` (installed and owned by this install, the only mode `database`
+ever had), `existing` (`databases.{ENV_PREFIX}.service_id` must name one of the project's own
+databases of that `kind`; a wrong kind, a service that is not a database, or one outside this
+org/project is 422) or `either` (the caller picks; omitting a choice defaults to `new`). Only
+postgres and redis support `existing`/`either`. A bound database is never created, deployed or
+deleted by this install; `bound` in the response lists `{env_prefix, service_id}` for each one.
+`databases` in the response lists every database this install created (`new`), alongside the
+legacy singular `database` (its first one, for callers that only know about one). Binding an
+existing postgres database creates a dedicated database/role for this application alone
+(never the bound database's own credentials); binding redis allocates it a database index none
+of the instance's other bound applications already uses. Deleting the application later needs
+`?confirm=<service slug>` on `DELETE .../services/{service}` if it isolated a Postgres
+database/role this way (see below); the bound database itself is unaffected either way.
 
 A compose entry's `duckdb` gives the named compose service a DuckDB database (`duckdb` above).
 Its `r2` names template variables: when the bucket variable is filled the database uses
@@ -927,8 +948,9 @@ production instance, not to the service config, and a change may recreate the da
 |---|---|---|
 | GET | `/orgs/{org}/services/{service}/connection?environment=` | viewer; database services only (422 otherwise); default production. Below |
 | POST | `/orgs/{org}/services/{service}/connection/reveal?environment=` | member (viewers 403; CSRF applies); database services only (422 otherwise); default production. The one place a variable value is returned (AGENTS.md rule 3). Below |
-| PUT | `/orgs/{org}/services/{service}/external-access` | member: `{enabled, port?, allow_cidrs?}` (`tls` optional, only `true`) → 200 below; database services only (422) |
-| GET | `/orgs/{org}/services/{service}/external-access/ca.pem` | member: public database TLS certificate as PEM, audited, no-store; 404 until issued |
+| PUT | `/orgs/{org}/services/{service}/external-access` | member: `{enabled, port?, allow_cidrs?, tls_issuer?}` (`tls` optional, only `true`) → 200 below; database services only (422) |
+| GET | `/orgs/{org}/services/{service}/external-access/ca.pem` | member: public database TLS certificate as PEM, audited, no-store; 404 until issued (`self_signed`), or 404 `publicly_trusted` for `tls_issuer: "platform"` (its certificate chains to a public root; there is nothing to pin) |
+| POST | `/orgs/{org}/services/{service}/external-access/dns-check` | member: no body → `{host, expected: [ip], actual: [ip], ok}`. `tls_issuer: "platform"` only (422 otherwise); resolves the platform hostname and the database's own node (not an ingress node) and reports whether they overlap |
 
 `GET .../connection`:
 
@@ -939,7 +961,7 @@ production instance, not to the service config, and a change may recreate the da
  external: {available, enabled, state, closing_ports, requested_port, port, allow_cidrs,
             open_to_all, host, host_source, node_id, url_template, allowlist_enforced,
             allowlist_error, allowlist_error_code, tls, tls_supported, tls_required,
-            tls_expires_at, tls_hosts, legacy_plaintext_ports}}
+            tls_expires_at, tls_hosts, legacy_plaintext_ports, tls_issuer}}
 ```
 
 `internal.ready` is true only when this database's live deployment has a healthy instance in the selected
@@ -988,7 +1010,10 @@ Service overview and project/service cards expose visit links only for a live de
   while enabled, else 0. `host` is the node's admin-set `public_address` (`host_source:
   "admin"`), else the public IP its agent reported (`"node"`: `--public-ip`, interface or cloud
   metadata), else the panel's `--public-ip` unless loopback/unspecified (`"panel"`), else `""`
-  (`host_source: ""`; the client explains how to set it). `url_template` is empty while
+  (`host_source: ""`; the client explains how to set it) — all for `tls_issuer: "self_signed"`.
+  For `tls_issuer: "platform"`, `host` is always `<org slug>-<service DNS label>.db.<base
+  domain>` and `host_source` is `"platform"`, regardless of where the database is placed (it
+  never depends on node placement, unlike the self-signed host). `url_template` is empty while
   disabled or while `host` is unknown. `allowlist_enforced` is `null`
   until the node has reported, `false` when its agent cannot enforce the allowlist. A nonempty
   allowlist requires enforcement before publication: on a node that reports it cannot enforce,
@@ -1052,6 +1077,21 @@ Service overview and project/service cards expose visit links only for a live de
   a changed certificate again. MySQL's `?tls=berth` is specific to a registered
   go-sql-driver/mysql TLS config with the downloaded CA and matching ServerName; MySQL CLI uses
   `--ssl-mode=VERIFY_IDENTITY --ssl-ca=ca.pem` with the shown public host.
+- `tls_issuer`: `"self_signed"` (default; old rows with no value are this) or `"platform"`.
+  Absent in the request keeps the saved value; switching it counts as a TLS change and queues a
+  redeploy like turning TLS on or off does. Choosing `"platform"` is checked whether or not
+  `enabled` is true yet (its host is prepared ahead of exposure, like the self-signed
+  certificate is), and each missing requirement is its own `422 invalid`, field `tls_issuer`:
+  no platform base domain configured, the organization's slug is the reserved `"db"` (a legacy
+  organization must be renamed first), no platform default DNS provider set, or the database's
+  engine has no external TLS listener at all (MongoDB, libSQL). A fifth requirement — the
+  platform's own `*.db.<base domain>` wildcard certificate must already be issued — is
+  `409 certificate_pending` instead, since it is usually only a matter of time. Once accepted,
+  the connection URL gets the platform certificate's client parameters instead of the
+  self-signed ones: PostgreSQL `sslmode=verify-full` with no `sslrootcert` (the platform
+  certificate is publicly trusted), MySQL `?tls=true`, Redis `rediss://`. `tls_hosts` is the
+  single platform hostname. Switching back to `"self_signed"` restores the self-signed
+  certificate (reissued if needed) and `ca.pem` downloads again.
 - Response `{connection, redeploy: {queued, deployment_id?}, allowlist_applied, warnings:
   [{code, message}]}`. Turning access on or off, or changing the port, while the database has an
   instance or a live deployment in production queues a deployment (`trigger: config`, recreate:
@@ -1067,8 +1107,8 @@ Service overview and project/service cards expose visit links only for a live de
   stays reserved until replaced), `closing_not_applied` (the node could not be told; the port
   closes when the container is replaced), `redeploy_unavailable` (no orchestrator attached).
 - Audit `database.external_access`, target `service:<id>`, meta `{enabled, port,
-  requested_port, allow_cidrs, redeploy, allowlist_applied, closing_ports}` (`closing_ports`:
-  how many). Never credentials.
+  requested_port, allow_cidrs, redeploy, allowlist_applied, closing_ports, tls_issuer}`
+  (`closing_ports`: how many). Never credentials.
 - Security: the published port accepts only TLS; an IP allowlist additionally limits who can
   connect. The cloud security group must also allow the port.
 
@@ -1815,19 +1855,59 @@ CPU placement keeps 10% of each worker's reported CPU for platform processes and
 reserves the remainder before starting replicas. Rolling/bluegreen need space for overlap;
 recreate may reuse only the capacity of the instances it will actually stop.
 
-## Project HTTPS certificates
+## Organization HTTPS certificates
 
-See [PROJECT-HTTPS.md](PROJECT-HTTPS.md) for setup, provider permissions, wildcard depth and operational limits.
+See [DNS-PROVIDERS-AND-DB-TLS.md](DNS-PROVIDERS-AND-DB-TLS.md) for the scope model, zone
+matching, provider sharing and the database external-access certificate; see
+[PROJECT-HTTPS.md](PROJECT-HTTPS.md) for the underlying setup, wildcard depth and operational
+limits (still accurate; only the scope moved from project to organization).
 
-| Method | Path under `/orgs/{org}/projects/{project}/https` | Contract |
+DNS providers and certificate requests are organization-scoped, not project-scoped: one
+provider is shared by every project in the organization.
+
+| Method | Path under `/orgs/{org}/https` | Contract |
 |---|---|---|
-| GET | `/` | Public provider metadata and certificate request status/attempts/retry/expiry/renewal, never credentials or private keys. |
-| PUT | `/providers` | Owner: `{id?,name,kind,token?,key_id?,key_secret?}`. `kind`: cloudflare/alidns/tencentcloud. Token for Cloudflare; paired key fields for AliDNS/DNSPod. Omit credentials when editing to preserve them; kind cannot change. |
-| POST | `/providers/{provider}/test` | Owner; bounded read-only token/zone-list check, no TXT creation. Does not prove DNS write permission. |
-| POST | `/certificates` | Owner: `{provider_id,names:[]}`, max 20 unique inputs, max 50 requests/project. Existing same-provider names skipped. Pending/failed requests may be rebound by resubmitting with another provider; in-progress/issued rebind is 409. |
-| POST | `/certificates/{certificate}/retry` | Owner; failed request only, clears its local backoff while retaining global order limits. |
+| GET | `/` | member (`projects:read`): the organization's view. Below. |
+| PUT | `/providers` | owner (`org:admin`): `{id?,name,kind,token?,key_id?,key_secret?}`. `kind`: cloudflare/alidns/tencentcloud. Token for Cloudflare; paired key fields for AliDNS/DNSPod. Omit credentials when editing to preserve them; kind cannot change. |
+| POST | `/providers/{provider}/test` | owner; bounded read-only token/zone-list check, no TXT creation. Does not prove DNS write permission. A platform provider shared into this organization is visible but not testable here (404; only the platform itself tests it). |
+| POST | `/certificates` | owner: `{provider_id?,names:[],project_id?}`, max 20 unique names, max 200 requests/organization. `provider_id` is optional: omitted, the organization's own providers and any providers the platform has shared into it are matched by DNS zone, longest suffix wins; no match is `422 no_provider_for_zone` (names the zone); more than one match is `422 ambiguous_provider` with `candidates: [provider_id]`, for the client to offer a choice. Using a shared platform provider additionally requires the name to be (or be covered by a wildcard of) a domain already added to one of the organization's services; otherwise `422 shared_name_not_owned` (a platform token proves the platform's control of the zone, not this tenant's right to any name in it). `project_id` only tags the request for display (which project page requested it); it does not affect matching or permissions. Existing same-provider names are skipped; a pending/failed request may be rebound by resubmitting with another provider, an in-progress/issued one is 409. |
+| POST | `/certificates/{certificate}/retry` | owner; failed request only, clears its local backoff while retaining global order limits. |
 
-Writes require CSRF and generate value-free audit entries. At most 10 providers/project. Provider secrets use the organization DEK with project/provider-bound AAD. Domain lists additionally expose selected configured certificate metadata (issuer, validity, SANs), not private material or a live TLS handshake result. `pending → issuing → deploying → issued`, or `failed` with safe error and retry time. Clients poll every 3 s while in progress, 30 s otherwise.
+`GET /` response:
+
+```
+{providers: [{id, name, kind, configured, updated_at, zones, zones_at,
+              source?: "platform", shared?: true, shared_org_ids?: [org_id]}],
+ certificates: [{id, provider_id, name, status, error, attempts, retry_at, updated_at,
+                 project_id, not_after?, renew_after?}],
+ scope: "org", base_domain, default_provider_id, deprecated?: true}
+```
+
+`providers` lists the organization's own providers first, then every platform provider shared
+into it (`source: "platform", shared: true`), read-only: it has no credentials to show
+(`configured` is always true for one of these) and cannot be edited or tested from this route.
+`zones` is the provider's last known DNS zone list (from the last successful save or test;
+`zones_at` its timestamp), used for the automatic provider match above; it is informational on
+a shared provider. `shared_org_ids` is only present on the platform's own view of its providers
+(`GET /platform/https/`, below), not here. `certificates` lists every request regardless of
+which project (if any) created it; `project_id` is `""` for one created directly at the
+organization level.
+
+Writes require CSRF and generate value-free audit entries. At most 10 providers/organization.
+Provider secrets use the organization DEK with organization-bound AAD (providers migrated from
+the old per-project scope keep decrypting with their original project-bound AAD until next
+edited, transparently). `pending → issuing → deploying → issued`, or `failed` with safe error
+and retry time. Clients poll every 3 s while in progress, 30 s otherwise.
+
+### Deprecated: per-project alias
+
+`/orgs/{org}/projects/{project}/https...` (GET, PUT `/providers`, POST
+`/providers/{provider}/test`, POST `/certificates`, POST `/certificates/{certificate}/retry`)
+keeps working, reading and writing the same organization-scoped configuration as above. The
+differences: GET's `certificates` is filtered to `project_id == ""` or `project_id ==
+{project}` (never another project's), the response has `"deprecated": true`, and POST
+`/certificates` records the URL's `{project}` as the request's `project_id` (the body's
+`project_id`, if any, is ignored on this route). New clients use `/orgs/{org}/https` instead.
 
 ## Database workbench
 
@@ -1900,11 +1980,35 @@ environment ID and mode before dispatch; no SQL, row values, credentials or engi
 
 Platform-admin-only `/platform/https` exposes the same GET, PUT `/providers`, POST
 `/providers/{provider}/test`, POST `/certificates`, and POST
-`/certificates/{certificate}/retry` actions as project HTTPS. It additionally exposes
-PUT `/default-provider` with `{provider_id}` (empty disables automatic new requests).
-The GET response includes `scope: "platform"`, `base_domain`, and `default_provider_id`.
-Project responses have `scope: "project"` and never list platform credentials or requests.
-All writes require CSRF and platform-scoped audit records. Other org owners receive 403.
+`/certificates/{certificate}/retry` actions as organization HTTPS above. It additionally
+exposes PUT `/default-provider` with `{provider_id}` (empty disables automatic new requests)
+and PUT `/db-certificate` (below). The GET response includes `scope: "platform"`,
+`base_domain`, `default_provider_id` and `db_certificate` (below); its `providers` are the
+platform's own only (nothing is "shared into" the platform) but each one's `shared_org_ids`
+is included, unlike an organization's view of its own providers. Organization/project
+responses have `scope: "org"` and never list platform credentials or requests. All writes
+require CSRF and platform-scoped audit records. Other org owners receive 403.
+
+`PUT /platform/https/providers` additionally accepts `shared_org_ids: [org_id]` (whole-list
+replace; the field absent keeps the saved list, `[]` revokes every share): which organizations
+may use this provider for their own certificate requests without adding their own credentials
+(see "Organization HTTPS certificates" above for the zone-matching and name-ownership rules
+that apply when they do). Every id must be an existing organization, or the write is `422
+invalid`, field `shared_org_ids`, and nothing is saved or shared. Revoking a share does not
+affect a certificate that organization already has issued through it (it keeps renewing); only
+new requests are refused.
+
+`GET /platform/orgs` (platform-admin-only) lists every organization — `{items: [{id, name,
+slug, created_at}], truncated?}`, sorted by name — so the admin UI can build `shared_org_ids`
+above as a checklist instead of a free-text org id field. It is not paginated: past 500
+organizations it truncates and adds `truncated: true` rather than growing unbounded.
+
+`PUT /platform/https/db-certificate` `{enabled}` → `{enabled, status}` turns the automatic
+`*.db.<base domain>` wildcard certificate on or off — the certificate database external
+access's `tls_issuer: "platform"` depends on (see "Database connection and external access"
+above). `status` is derived, never stored: `"off"` while disabled, `"issued"` once the
+certificate exists, otherwise `"pending"` or `"failed"` from the matching request's state.
+Audited `platform.db_certificate.set`.
 
 `GET /platform/https/records` is the platform-admin-only unified certificate inventory. It
 returns `{items, next: ""}` with one row per stored certificate/request, including pending

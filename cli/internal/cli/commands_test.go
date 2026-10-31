@@ -252,7 +252,12 @@ func TestLogsStream(t *testing.T) {
 }
 
 func TestKnownErrorCodesAreShown(t *testing.T) {
-	for code, want := range map[string]string{"capability_disabled": "capability_disabled: turn kv on", "kv_full": "kv_full: ", "proxy_error": "API returned HTTP 422"} {
+	for code, want := range map[string]string{
+		"capability_disabled": "capability_disabled: turn kv on", "kv_full": "kv_full: ", "proxy_error": "API returned HTTP 422",
+		// DNS provider / certificate scope errors (docs/DNS-PROVIDERS-AND-DB-TLS.md §5).
+		"no_provider_for_zone": "no_provider_for_zone: turn kv on", "shared_name_not_owned": "shared_name_not_owned: turn kv on",
+		"certificate_pending": "certificate_pending: turn kv on", "publicly_trusted": "publicly_trusted: turn kv on",
+	} {
 		server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(422)
 			fmt.Fprintf(w, `{"error":{"code":%q,"message":"turn kv on"}}`, code)
@@ -263,5 +268,21 @@ func TestKnownErrorCodesAreShown(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", code, err)
 		}
+	}
+}
+
+// TestAmbiguousProviderCandidatesShown checks that ambiguous_provider's candidate DNS provider
+// ids (docs/DNS-PROVIDERS-AND-DB-TLS.md §3.3) reach the terminal, so a caller knows which
+// --provider to resubmit with.
+func TestAmbiguousProviderCandidatesShown(t *testing.T) {
+	server := testPanel(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(422)
+		io.WriteString(w, `{"error":{"code":"ambiguous_provider","message":"more than one DNS provider matches this name","candidates":["prov_a","prov_b"]}}`)
+	})
+	s := store{dir: t.TempDir()}
+	seed(t, s, server.URL, false)
+	err := request(context.Background(), s, server.URL, transport(), "GET", "/me", nil, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "ambiguous_provider:") || !strings.Contains(err.Error(), "candidates: prov_a, prov_b") {
+		t.Fatalf("err = %v", err)
 	}
 }

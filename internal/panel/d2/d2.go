@@ -407,7 +407,7 @@ func (m *Manager) unbindIn(ctx context.Context, os store.OrgStore, db *core.Serv
 	if err != nil {
 		return err
 	}
-	keys := databases.LinkKeys(kind)
+	keys := databases.LinkKeys(kind, "")
 	for _, e := range envs {
 		vars, err := os.Variables(ctx, e.ID)
 		if err != nil {
@@ -444,7 +444,7 @@ func (m *Manager) keptKeys(ctx context.Context, os store.OrgStore, db *core.Serv
 		if !linked(links, serviceID) {
 			continue
 		}
-		for _, k := range databases.LinkKeys(o.Source.DatabaseKind) {
+		for _, k := range databases.LinkKeys(o.Source.DatabaseKind, "") {
 			keep[k] = true
 		}
 	}
@@ -541,13 +541,13 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID, envID string) (*Vie
 		return nil, err
 	}
 	if svc == nil {
-		return &View{Status: "disabled", Environment: env.ID, Environments: []EnvStatus{}, Bindings: []Binding{}, EnvKeys: databases.LinkKeys(kind)}, nil
+		return &View{Status: "disabled", Environment: env.ID, Environments: []EnvStatus{}, Bindings: []Binding{}, EnvKeys: databases.LinkKeys(kind, "")}, nil
 	}
 	return m.view(ctx, os, svc, env)
 }
 
 func (m *Manager) view(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (*View, error) {
-	v := &View{Enabled: !svc.Deleting, Status: "provisioning", Environment: env.ID, Environments: []EnvStatus{}, Bindings: []Binding{}, EnvKeys: databases.LinkKeys(kind), OwnerServiceID: svc.OwnerServiceID}
+	v := &View{Enabled: !svc.Deleting, Status: "provisioning", Environment: env.ID, Environments: []EnvStatus{}, Bindings: []Binding{}, EnvKeys: databases.LinkKeys(kind, ""), OwnerServiceID: svc.OwnerServiceID}
 	envs, err := os.Environments(ctx, svc.ProjectID)
 	if err != nil {
 		return nil, err

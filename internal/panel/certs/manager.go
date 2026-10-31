@@ -64,6 +64,23 @@ type Config struct {
 	Interval time.Duration
 	Now      func() time.Time
 	Log      *slog.Logger
+
+	// DBCertificateNeeded, asked at every certificate sync, reports whether any database
+	// external access currently wants the shared *.db.<BaseDomain> wildcard certificate.
+	// Combined with the platform admin's explicit store.HTTPSConfig.DBCertificate toggle:
+	// either one being true keeps the platform request; both being false never creates one,
+	// but an existing request/certificate is never removed (same as turning off any other
+	// auto-issuance). May be nil (no database-external integration wired up).
+	DBCertificateNeeded func(ctx context.Context) bool
+	// OnDBCertificate runs after every issuance and renewal of the *.db.<BaseDomain>
+	// certificate (core.Certificate.Purpose == "db-external"): the orchestrator (T4) uses it
+	// to hot-reload database external-access proxies. Its error is only logged; it never
+	// fails or blocks issuance.
+	OnDBCertificate func(ctx context.Context, cert core.Certificate) error
+	// DBRecordsWanted, when set, returns the full map of DNS A records (hostname under
+	// db.<BaseDomain> -> IPv4) that database external access currently wants. Sync
+	// reconciles the platform's default DNS provider to match it. nil: no reconciliation.
+	DBRecordsWanted func(ctx context.Context) (map[string]string, error)
 }
 
 func (c *Config) defaults() {
@@ -98,6 +115,17 @@ type Manager struct {
 	http   *HTTPChallenges
 	log    *slog.Logger
 	kick   chan struct{}
+	// zones fetches a DNS provider's zone list; nil in tests that do not exercise zone
+	// matching (New sets it to the real fetchZones; tests that do set it directly).
+	zones func(context.Context, DNSCredentials) ([]string, error)
+	// newRecords builds a providerRecords (A-record API) client for credentials; nil in tests
+	// that do not exercise DNSRecords (New sets it to the real newProviderRecords; tests that
+	// do set it directly, often to an in-memory fake).
+	newRecords func(DNSCredentials) (providerRecords, error)
+	// zoneRefreshSem bounds how many refreshZonesNow calls run at once, so a sweep that queues
+	// many providers at once (queueMissingZoneRefreshes) does not fire all their zone-listing
+	// API calls simultaneously. Buffered; acquired/released as a token, never closed.
+	zoneRefreshSem chan struct{}
 
 	syncMu    sync.Mutex
 	mu        sync.Mutex
@@ -133,7 +161,10 @@ func New(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher) (*Ma
 	if err != nil {
 		return nil, err
 	}
-	return newManager(cfg, st, keys, routes, iss, ch), nil
+	m := newManager(cfg, st, keys, routes, iss, ch)
+	m.zones = fetchZones
+	m.newRecords = newProviderRecords
+	return m, nil
 }
 
 // NewWithIssuer is New with a custom Issuer (tests).
@@ -147,6 +178,7 @@ func newManager(cfg Config, st store.Store, keys Keys, routes core.RouteRefreshe
 	return &Manager{
 		cfg: cfg, st: st, keys: keys, routes: routes, issuer: iss, http: ch, log: cfg.Log,
 		kick: make(chan struct{}, 1), backoff: map[string]backoffState{}, orgOrders: map[string][]time.Time{},
+		zoneRefreshSem: make(chan struct{}, zoneRefreshConcurrency),
 	}
 }
 
@@ -166,10 +198,21 @@ func (m *Manager) DomainsChanged() {
 
 // Run syncs at start, on every DomainsChanged and every Interval until ctx ends.
 func (m *Manager) Run(ctx context.Context) error {
+	mergePending := true
 	recoverPending := true
+	zonesPending := true
 	t := time.NewTicker(m.cfg.Interval)
 	defer t.Stop()
 	for {
+		if mergePending {
+			if err := m.MergeLegacyProviders(ctx); err != nil {
+				if ctx.Err() == nil {
+					m.log.Warn("merge legacy providers", "err", err)
+				}
+			} else {
+				mergePending = false
+			}
+		}
 		if recoverPending {
 			if err := m.recoverProjectIssuance(ctx); err != nil {
 				if ctx.Err() == nil {
@@ -177,6 +220,15 @@ func (m *Manager) Run(ctx context.Context) error {
 				}
 			} else {
 				recoverPending = false
+			}
+		}
+		if zonesPending {
+			if err := m.queueMissingZoneRefreshes(ctx); err != nil {
+				if ctx.Err() == nil {
+					m.log.Warn("queue missing DNS provider zone refreshes", "err", err)
+				}
+			} else {
+				zonesPending = false
 			}
 		}
 		if err := m.Sync(ctx); err != nil && ctx.Err() == nil {
@@ -193,12 +245,15 @@ func (m *Manager) Run(ctx context.Context) error {
 
 // plan is one certificate the domains need.
 type plan struct {
-	orgID, projectID string
-	request          *store.CertificateRequest
-	id               string
-	name             string // hostname or *.parent
-	dns01            bool
-	domains          []core.Domain
+	orgID   string
+	request *store.CertificateRequest
+	id      string
+	name    string // hostname or *.parent
+	dns01   bool
+	domains []core.Domain
+	// purpose is "" for a routing certificate or "db-external" for the platform's
+	// *.db.<BaseDomain> wildcard (set in orgPlans, carried through to saveCertificate).
+	purpose string
 }
 
 var hostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
@@ -292,7 +347,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 	if err := m.ensurePlatformRequests(ctx, domains); err != nil {
 		m.log.Warn("enqueue platform certificates", "err", err)
 	}
-	managed, remaining, err := m.projectPlans(ctx, domains, certs)
+	managed, remaining, err := m.orgPlans(ctx, domains, certs)
 	if err != nil {
 		return err
 	}
@@ -303,7 +358,13 @@ func (m *Manager) Sync(ctx context.Context) error {
 		if valid && now.Before(c.RenewAfter) {
 			if p.request != nil && p.request.Status != "issued" {
 				changed = true
-				if err := m.requestState(ctx, p.orgID, p.projectID, p.id, "deploying", "", time.Time{}, false); err != nil {
+				// This reconciliation transition never re-resolves credentials, so it must not
+				// erase a shared_revoked marker a previous renewal left on the request.
+				errMsg := ""
+				if p.request.Error == sharedRevokedError {
+					errMsg = sharedRevokedError
+				}
+				if err := m.requestState(ctx, p.orgID, p.request.ID, "deploying", errMsg, time.Time{}, false); err != nil {
 					return err
 				}
 			}
@@ -344,7 +405,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 			m.setStatus(ctx, p.domains, "issuing", "")
 		}
 		if p.request != nil {
-			if err := m.requestState(ctx, p.orgID, p.projectID, p.id, "issuing", "", now.Add(15*time.Minute), true, p.request.ProviderID); err != nil {
+			if err := m.requestState(ctx, p.orgID, p.request.ID, "issuing", "", now.Add(15*time.Minute), true, p.request.ProviderID); err != nil {
 				if errors.Is(err, core.ErrConflict) {
 					m.DomainsChanged()
 					continue
@@ -353,7 +414,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 			}
 		}
 		orderCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		err := m.obtain(orderCtx, p)
+		sharedRevoked, err := m.obtain(orderCtx, p, o.renewal)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -369,7 +430,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 			next := m.failed(p.id, now, msg)
 			m.log.Warn("certificate order failed", "name", p.name, "retry_at", next, "err", msg)
 			if p.request != nil {
-				if err := m.requestState(ctx, p.orgID, p.projectID, p.id, "failed", msg, next, false); err != nil {
+				if err := m.requestState(ctx, p.orgID, p.request.ID, "failed", msg, next, false); err != nil {
 					return err
 				}
 			}
@@ -383,7 +444,15 @@ func (m *Manager) Sync(ctx context.Context) error {
 		}
 		m.succeeded(p.id)
 		if p.request != nil {
-			if err := m.requestState(ctx, p.orgID, p.projectID, p.id, "deploying", "", time.Time{}, false); err != nil {
+			// A successful renewal through a since-revoked shared platform provider (see
+			// providerCredentialsForRequest) is marked even on success, because success is
+			// exactly when the normal flow would otherwise clear any error indicator - and an
+			// admin needs to see that this certificate is renewing on borrowed time.
+			errMsg := ""
+			if sharedRevoked {
+				errMsg = sharedRevokedError
+			}
+			if err := m.requestState(ctx, p.orgID, p.request.ID, "deploying", errMsg, time.Time{}, false); err != nil {
 				return err
 			}
 		}
@@ -417,31 +486,40 @@ func (m *Manager) Sync(ctx context.Context) error {
 		}
 	}
 
+	m.reconcileDBRecords(ctx)
 	return nil
 }
 
-func (m *Manager) obtain(ctx context.Context, p plan) error {
+// obtain orders (or renews) the certificate for p. renewal reports whether a certificate for
+// p.id already exists (possibly expired) - a renewal/auto-retry of a working deployment,
+// rather than a first issuance - which relaxes shared-provider access (see
+// providerCredentialsForRequest). sharedRevoked reports whether that relaxation was used.
+func (m *Manager) obtain(ctx context.Context, p plan, renewal bool) (sharedRevoked bool, err error) {
 	var certPEM, keyPEM []byte
-	var err error
 	if p.request != nil {
-		token, e := m.providerCredentials(ctx, p.orgID, p.projectID, p.request.ProviderID)
-		if e != nil {
-			return e
+		var token DNSCredentials
+		token, sharedRevoked, err = m.providerCredentialsForRequest(ctx, p.orgID, p.request, renewal)
+		if err != nil {
+			return sharedRevoked, err
 		}
 		iss, ok := m.issuer.(dnsIssuer)
 		if !ok {
-			return errors.New("DNS issuer unavailable")
+			return sharedRevoked, errors.New("DNS issuer unavailable")
 		}
 		certPEM, keyPEM, err = iss.ObtainDNS(ctx, []string{p.name}, token)
 	} else {
 		certPEM, keyPEM, err = m.issuer.Obtain(ctx, []string{p.name}, p.dns01)
 	}
 	if err != nil {
-		return err
+		return sharedRevoked, err
 	}
-	return m.saveCertificate(ctx, p.id, p.orgID, p.projectID, []string{p.name}, certPEM, keyPEM, p.request != nil)
+	projectID := ""
+	if p.request != nil {
+		projectID = p.request.ProjectID
+	}
+	return sharedRevoked, m.saveCertificate(ctx, p.id, p.orgID, projectID, p.purpose, []string{p.name}, certPEM, keyPEM, p.request != nil)
 }
-func (m *Manager) saveCertificate(ctx context.Context, id, org, project string, names []string, certPEM, keyPEM []byte, managed ...bool) error {
+func (m *Manager) saveCertificate(ctx context.Context, id, org, projectID, purpose string, names []string, certPEM, keyPEM []byte, managed ...bool) error {
 	leaf, err := leafOf(certPEM)
 	if err != nil {
 		return err
@@ -466,8 +544,16 @@ func (m *Manager) saveCertificate(ctx context.Context, id, org, project string, 
 	if at, ok := m.issuer.RenewAt(ctx, leaf); ok && at.Before(leaf.NotAfter) {
 		renew = at
 	}
-	c := &core.Certificate{DNSManaged: len(managed) > 0 && managed[0], ID: id, OrgID: org, ProjectID: project, Domains: names, CertPEM: certPEM, KeyCipher: cipher, KeyNonce: nonce, NotAfter: leaf.NotAfter, RenewAfter: renew, UpdatedAt: m.cfg.Now()}
-	return m.st.System().UpsertCertificate(ctx, c)
+	c := &core.Certificate{DNSManaged: len(managed) > 0 && managed[0], ID: id, OrgID: org, ProjectID: projectID, Domains: names, CertPEM: certPEM, KeyCipher: cipher, KeyNonce: nonce, NotAfter: leaf.NotAfter, RenewAfter: renew, UpdatedAt: m.cfg.Now(), Purpose: purpose}
+	if err := m.st.System().UpsertCertificate(ctx, c); err != nil {
+		return err
+	}
+	if purpose == "db-external" && m.cfg.OnDBCertificate != nil {
+		if err := m.cfg.OnDBCertificate(ctx, *c); err != nil {
+			m.log.Warn("database certificate hook failed", "err", err)
+		}
+	}
+	return nil
 }
 
 func leafOf(certPEM []byte) (*x509.Certificate, error) {

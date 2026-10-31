@@ -1,0 +1,9 @@
+CREATE TABLE org_https (
+ org_id TEXT PRIMARY KEY REFERENCES orgs(id) ON DELETE CASCADE,
+ version INTEGER NOT NULL,
+ data TEXT NOT NULL
+);
+
+ALTER TABLE certificates ADD COLUMN purpose TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE database_external_access ADD COLUMN tls_issuer TEXT NOT NULL DEFAULT '';

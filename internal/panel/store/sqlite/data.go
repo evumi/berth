@@ -202,14 +202,14 @@ func (s *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) err
 		if db.ProjectID != svc.ProjectID {
 			return fmt.Errorf("service link: service %s: %w", l.ServiceID, core.ErrNotFound)
 		}
-		_, err = x.d.q.ExecContext(ctx, `INSERT INTO service_links(org_id, database_id, service_id, created_at) VALUES (?,?,?,?)
-			ON CONFLICT(database_id, service_id) DO NOTHING`, x.org, l.DatabaseID, l.ServiceID, ts(l.CreatedAt))
+		_, err = x.d.q.ExecContext(ctx, `INSERT INTO service_links(org_id, database_id, service_id, created_at, env_prefix, isolated_db, redis_db) VALUES (?,?,?,?,?,?,?)
+			ON CONFLICT(database_id, service_id) DO NOTHING`, x.org, l.DatabaseID, l.ServiceID, ts(l.CreatedAt), l.EnvPrefix, l.IsolatedDB, l.RedisDB)
 		return mapErr(err, "service link")
 	})
 }
 
 func (s *orgStore) ServiceLinks(ctx context.Context, databaseID string) ([]store.ServiceLink, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, database_id, service_id, created_at FROM service_links
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, database_id, service_id, created_at, env_prefix, isolated_db, redis_db FROM service_links
 		WHERE org_id = ? AND database_id = ? ORDER BY created_at, service_id`, s.org, databaseID)
 	if err != nil {
 		return nil, err
@@ -219,7 +219,7 @@ func (s *orgStore) ServiceLinks(ctx context.Context, databaseID string) ([]store
 	for rows.Next() {
 		var l store.ServiceLink
 		var c int64
-		if err := rows.Scan(&l.OrgID, &l.DatabaseID, &l.ServiceID, &c); err != nil {
+		if err := rows.Scan(&l.OrgID, &l.DatabaseID, &l.ServiceID, &c, &l.EnvPrefix, &l.IsolatedDB, &l.RedisDB); err != nil {
 			return nil, err
 		}
 		l.CreatedAt = fromTS(c)

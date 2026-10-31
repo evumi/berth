@@ -27,7 +27,13 @@ type Store interface {
 type SystemStore interface {
 	PlatformHTTPS(context.Context) (*HTTPSConfig, error)
 	PutPlatformHTTPS(context.Context, *HTTPSConfig) error
-	// HTTPSProjects lists only scoped identities for the certificate reconciler.
+	// HTTPSOrgs lists only org identities for the certificate reconciler (new in T1).
+	HTTPSOrgs(context.Context) ([]string, error)
+	// ListOrgs lists every organization (id, name, slug, created_at), sorted by name then id.
+	// It backs the platform admin UI's organization picker (T7, GET /platform/orgs) and is not
+	// paginated: the API caller truncates past its own safety limit.
+	ListOrgs(context.Context) ([]core.Org, error)
+	// HTTPSProjects is deprecated; kept for backward compat in T1, will be removed in T2.
 	HTTPSProjects(context.Context) ([][2]string, error)
 	CreateUser(ctx context.Context, u *core.User) error
 	UserByID(ctx context.Context, id string) (*core.User, error)

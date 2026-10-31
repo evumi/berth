@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/url"
@@ -233,21 +234,74 @@ func URLAt(kind, host string, port int, c Credentials) string {
 	return ""
 }
 
-// LinkVariables are the variables a service linked to the database receives.
-func LinkVariables(kind, host string, c Credentials) map[string]string {
-	vals := map[string]string{kinds[kind].URLKey: URL(kind, host, c)}
+// redisURLAt is URLAt("redis", ...) but at c.Database's logical database index instead of the
+// fixed "/0" every other redis URL in this package uses (URLAt itself never changes: a "new"
+// database's own admin connection is always index 0). Only PrefixedLinkVariables's bound-redis
+// path (a different index allocated to one application; databases.LinkExisting) calls this.
+func redisURLAt(host string, port int, c Credentials) string {
+	hp := net.JoinHostPort(host, strconv.Itoa(port))
+	u := url.UserPassword(c.User, c.Password).String()
+	db := c.Database
+	if db == "" {
+		db = "0"
+	}
+	return "redis://" + u + "@" + hp + "/" + url.PathEscape(db)
+}
+
+// LinkVariables are the variables a service linked to the database receives. prefix is "" for
+// an ordinary link (unchanged: only the kind's <KIND>_URL key, and libSQL's token); see
+// PrefixedLinkVariables for a template's bound-existing-database link.
+func LinkVariables(kind, prefix, host string, c Credentials) map[string]string {
+	return PrefixedLinkVariables(kind, prefix, host, kinds[kind].Port, c)
+}
+
+// PrefixedLinkVariables is LinkVariables for an explicit port (a shared preview's gateway port,
+// or a bound existing database at its own port), additionally emitting, when prefix is not "",
+// <PREFIX>_HOST/_PORT/_USER/_PASSWORD/_NAME/_URL (redis also _DB: the logical database index in
+// c.Database) alongside the kind's ordinary key. A template's compose file reads these split
+// fields instead of a baked-in literal so a bound database's current host and (for redis) its
+// shared password keep reaching the application after a redeploy (ARCHITECTURE "template
+// databases"); a freshly created ("new") database still gets its variables baked into compose at
+// install time, unchanged, and never calls this with a non-empty prefix.
+func PrefixedLinkVariables(kind, prefix, host string, port int, c Credentials) map[string]string {
+	u := URLAt(kind, host, port, c)
+	if kind == "redis" && prefix != "" {
+		// A bound redis link's own allocated index, not every other redis URL's fixed "/0".
+		u = redisURLAt(host, port, c)
+	}
+	vals := map[string]string{kinds[kind].URLKey: u}
 	if kind == "libsql" {
 		vals[LibSQLTokenKey] = c.Password
+	}
+	if prefix == "" {
+		return vals
+	}
+	vals[prefix+"_HOST"] = host
+	vals[prefix+"_PORT"] = strconv.Itoa(port)
+	vals[prefix+"_USER"] = c.User
+	vals[prefix+"_PASSWORD"] = c.Password
+	vals[prefix+"_NAME"] = c.Database
+	vals[prefix+"_URL"] = u
+	if kind == "redis" {
+		vals[prefix+"_DB"] = c.Database
 	}
 	return vals
 }
 
-// LinkKeys are the keys of LinkVariables.
-func LinkKeys(kind string) []string {
+// LinkKeys are the keys LinkVariables(kind, prefix, ...) can set.
+func LinkKeys(kind, prefix string) []string {
+	keys := []string{kinds[kind].URLKey}
 	if kind == "libsql" {
-		return []string{LibSQLURLKey, LibSQLTokenKey}
+		keys = append(keys, LibSQLTokenKey)
 	}
-	return []string{kinds[kind].URLKey}
+	if prefix == "" {
+		return keys
+	}
+	keys = append(keys, prefix+"_HOST", prefix+"_PORT", prefix+"_USER", prefix+"_PASSWORD", prefix+"_NAME", prefix+"_URL")
+	if kind == "redis" {
+		keys = append(keys, prefix+"_DB")
+	}
+	return keys
 }
 
 // DumpEnv is what the agent's dump tool needs (RunBackup.db_env); never sent anywhere else.
@@ -338,10 +392,27 @@ type Manager struct {
 	// Push re-pushes environment config when shared preview database gateways change; nil: the
 	// periodic resync picks changes up.
 	Push EnvPusher
+	// Isolator provisions the dedicated Postgres database/role LinkExisting creates for an
+	// application bound to an existing database; nil: binding an existing postgres database
+	// fails closed (ErrUnavailable) instead of ever sharing the instance's own admin credentials.
+	Isolator PostgresIsolator
+	// Log is used only for best-effort failures that have nowhere better to go (e.g. a failed
+	// rollback of an already-provisioned isolated database); nil means slog.Default().
+	Log *slog.Logger
 }
+
+// ErrUnavailable means the panel cannot do something a bound database needs (no Isolator).
+var ErrUnavailable = errors.New("unavailable")
 
 // BuiltinBackupHour is the default when Manager.DefaultBackupHour is nil.
 const BuiltinBackupHour = 3
+
+func (m *Manager) log() *slog.Logger {
+	if m.Log != nil {
+		return m.Log
+	}
+	return slog.Default()
+}
 
 func (m *Manager) now() time.Time {
 	if m.Now != nil {
@@ -475,7 +546,7 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 			return err
 		}
 		for _, id := range opt.LinkTo {
-			if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: svc.ID, ServiceID: id, CreatedAt: m.now()}); err != nil {
+			if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: svc.ID, ServiceID: id, CreatedAt: m.now(), RedisDB: -1}); err != nil {
 				return err
 			}
 			for _, e := range envs {
@@ -483,9 +554,9 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 				if err != nil {
 					return err
 				}
-				vals := LinkVariables(svc.Source.DatabaseKind, host, creds[e.ID])
+				vals := LinkVariables(svc.Source.DatabaseKind, "", host, creds[e.ID])
 				if shared != nil && prPreview(&e) {
-					vals = SharedLinkVariables(svc.Source.DatabaseKind, GatewayHost(svc.ID, scope.ID), shared.GatewayPort, creds[scope.ID])
+					vals = SharedLinkVariables(svc.Source.DatabaseKind, "", GatewayHost(svc.ID, scope.ID), shared.GatewayPort, creds[scope.ID])
 				}
 				if err := m.setVars(ctx, os, &e, id, vals, opt.UpdatedBy); err != nil {
 					return err
@@ -616,7 +687,7 @@ func (m *Manager) LinkIn(ctx context.Context, st store.Store, orgID, databaseID,
 	if IsDatabase(t) {
 		return fmt.Errorf("%s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
 	}
-	if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now()}); err != nil {
+	if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now(), RedisDB: -1}); err != nil {
 		return err
 	}
 	envs, err := activeEnvs(ctx, os, db.ProjectID)
@@ -664,11 +735,14 @@ func (m *Manager) Unlink(ctx context.Context, orgID, databaseID, serviceID strin
 // linked services in every environment (their values name a host that no longer exists). A key
 // another remaining database linked to the same service also sets (two databases of one kind)
 // is kept. The linked services keep running with the old values until their next deployment.
+// When the deleted service is instead an application with a template-bound isolated link (its
+// own dedicated Postgres database/role in a database it never owned), that isolated
+// database/role is dropped here too (unbindApp); the bound database itself is never touched.
 // Wire it as deploy.Hooks.ServiceDeleting. It returns "<service>/<environment>/<key>" for each
 // variable removed, never a value.
 func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *core.Service) ([]string, error) {
 	if !IsDatabase(db) {
-		return nil, nil
+		return m.unbindApp(ctx, os, db)
 	}
 	// The service is marked deleting: the previews lose its gateway now, not at the next sync.
 	if _, shared, err := SharedPreview(ctx, os, db); err == nil && shared {
@@ -681,7 +755,6 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *co
 	if err != nil || len(links) == 0 {
 		return nil, err
 	}
-	keys := LinkKeys(db.Source.DatabaseKind)
 	// Keys still owned by another database linked to the same service.
 	svcs, err := os.Services(ctx, db.ProjectID)
 	if err != nil {
@@ -698,7 +771,7 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *co
 			return nil, err
 		}
 		for _, l := range ol {
-			for _, k := range LinkKeys(other.Source.DatabaseKind) {
+			for _, k := range LinkKeys(other.Source.DatabaseKind, l.EnvPrefix) {
 				if keep[l.ServiceID] == nil {
 					keep[l.ServiceID] = map[string]bool{}
 				}
@@ -706,9 +779,10 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *co
 			}
 		}
 	}
-	linked := map[string]bool{}
+	// keysFor is per linked service: a prefixed template bind also removes its split fields.
+	keysFor := map[string][]string{}
 	for _, l := range links {
-		linked[l.ServiceID] = true
+		keysFor[l.ServiceID] = LinkKeys(db.Source.DatabaseKind, l.EnvPrefix)
 	}
 	envs, err := os.Environments(ctx, db.ProjectID)
 	if err != nil {
@@ -722,7 +796,8 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *co
 			return removed, err
 		}
 		for _, v := range vars {
-			if !linked[v.ServiceID] || !slices.Contains(keys, v.Key) || keep[v.ServiceID][v.Key] {
+			keys, ok := keysFor[v.ServiceID]
+			if !ok || !slices.Contains(keys, v.Key) || keep[v.ServiceID][v.Key] {
 				continue
 			}
 			if err := os.DeleteVariable(ctx, v.ID); err != nil && !errors.Is(err, core.ErrNotFound) {
@@ -739,6 +814,83 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *co
 	}
 	sort.Strings(removed)
 	return removed, errors.Join(errs...)
+}
+
+// unbindApp drops the isolated Postgres database/role a template install created for svc (an
+// application, never a database itself) when it bound an existing database. It never touches
+// the bound database otherwise: a plain ordinary link, or a redis allocation, leaves nothing to
+// drop here (the link row itself goes with svc's own rows, like any other cascade). An error is
+// a warning only (deleting svc is never blocked by it; the caller already required an explicit
+// confirmation before tearing svc down with a dedicated database/role: api.deleteService).
+func (m *Manager) unbindApp(ctx context.Context, os store.OrgStore, svc *core.Service) ([]string, error) {
+	if p, err := os.Project(ctx, svc.ProjectID); err != nil || p.Deleting {
+		return nil, err
+	}
+	svcs, err := os.Services(ctx, svc.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	var errs []error
+	for i := range svcs {
+		db := &svcs[i]
+		if !IsDatabase(db) || db.Source.DatabaseKind != "postgres" {
+			continue
+		}
+		links, err := os.ServiceLinks(ctx, db.ID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, l := range links {
+			if l.ServiceID != svc.ID || l.IsolatedDB == "" {
+				continue
+			}
+			if m.Isolator == nil {
+				errs = append(errs, fmt.Errorf("%s: cannot drop isolated database %s: %w", db.Name, l.IsolatedDB, ErrUnavailable))
+				continue
+			}
+			envs, err := activeEnvs(ctx, os, db.ProjectID)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			for _, e := range envs {
+				if err := m.Isolator.Deprovision(ctx, db, e.ID, l.IsolatedDB); err != nil {
+					errs = append(errs, fmt.Errorf("%s/%s: drop isolated database %s: %w", db.Name, e.Name, l.IsolatedDB, err))
+					continue
+				}
+				removed = append(removed, db.ID+"/"+e.ID+"/isolated:"+l.IsolatedDB)
+			}
+		}
+	}
+	sort.Strings(removed)
+	return removed, errors.Join(errs...)
+}
+
+// HasIsolatedLinks reports whether svc has a template-bound link with a dedicated (isolated)
+// database/role created for it, so deleting svc also drops that database/role. Callers (e.g.
+// api.deleteService) use it to require an explicit confirmation first.
+func (m *Manager) HasIsolatedLinks(ctx context.Context, os store.OrgStore, projectID, serviceID string) (bool, error) {
+	svcs, err := os.Services(ctx, projectID)
+	if err != nil {
+		return false, err
+	}
+	for i := range svcs {
+		if !IsDatabase(&svcs[i]) {
+			continue
+		}
+		links, err := os.ServiceLinks(ctx, svcs[i].ID)
+		if err != nil {
+			return false, err
+		}
+		for _, l := range links {
+			if l.ServiceID == serviceID && l.IsolatedDB != "" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // PrepareDeploy runs before a deployment resolves its variables. A database deployed in an
@@ -771,13 +923,17 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		if err != nil {
 			return err
 		}
-		linked := false
-		for _, l := range links {
-			linked = linked || l.ServiceID == svc.ID
+		var link *store.ServiceLink
+		for i := range links {
+			if links[i].ServiceID == svc.ID {
+				link = &links[i]
+				break
+			}
 		}
-		if !linked {
+		if link == nil {
 			continue
 		}
+		bound := link.EnvPrefix != ""
 		_, shared, err := SharedPreview(ctx, os, db)
 		if err != nil {
 			return err
@@ -817,12 +973,29 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		}
 		kind := db.Source.DatabaseKind
 		var missing []string
-		for _, key := range LinkKeys(kind) {
-			if db.Platform == core.PlatformD2 || !hasVar(vars, svc.ID, key) {
+		for _, key := range LinkKeys(kind, link.EnvPrefix) {
+			if db.Platform == core.PlatformD2 || bound || !hasVar(vars, svc.ID, key) {
 				missing = append(missing, key)
 			}
 		}
 		if len(missing) == 0 {
+			continue
+		}
+		if bound {
+			// A template-bound link: always recompute (like D2), so the current host (it can
+			// move) and, for redis, the instance's current shared password keep reaching the
+			// application. Postgres keeps its isolated role's own stable password.
+			all, err := m.boundLinkValues(ctx, os, m.Store.System(), db, env, link, svc.ID)
+			if err != nil {
+				return err
+			}
+			vals := map[string]string{}
+			for _, key := range missing {
+				vals[key] = all[key]
+			}
+			if err := m.setVars(ctx, os, env, svc.ID, vals, ""); err != nil {
+				return err
+			}
 			continue
 		}
 		if db.Platform != core.PlatformD2 {
@@ -850,7 +1023,7 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		if db.Platform == core.PlatformD2 && env.Kind == core.EnvPreview {
 			host = "berth-d2-gateway.invalid"
 		}
-		all := LinkVariables(kind, host, c)
+		all := LinkVariables(kind, "", host, c)
 		if host == "berth-d2-gateway.invalid" {
 			all["LIBSQL_URL"] = "http://berth-d2-gateway.invalid/v1/d2"
 		}
@@ -863,6 +1036,61 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		}
 	}
 	return nil
+}
+
+// boundLinkValues recomputes the variables a template-bound link gives serviceID for db in env:
+// the current host always wins (it can move, or point at the preview gateway); postgres keeps
+// its isolated role's own stable password, read back from serviceID's existing variables (never
+// regenerated here: LinkExisting is the only place that creates it); redis always re-reads the
+// instance's own current shared password (its rotation is the database's, unlike a dedicated
+// Postgres role that is this application's alone) at its allocated index.
+func (m *Manager) boundLinkValues(ctx context.Context, os store.OrgStore, sys store.SystemStore, db *core.Service, env *core.Environment, link *store.ServiceLink, serviceID string) (map[string]string, error) {
+	kind := db.Source.DatabaseKind
+	p, shared, err := SharedPreview(ctx, os, db)
+	if err != nil {
+		return nil, err
+	}
+	var host string
+	var port int
+	var base Credentials
+	if shared && prPreview(env) {
+		scope, err := capabilityscope.Preview(ctx, os, db.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		if base, err = m.ensureCredentials(ctx, os, db, scope); err != nil {
+			return nil, err
+		}
+		if p == nil {
+			return nil, errors.New("shared preview database has no gateway port")
+		}
+		host, port = GatewayHost(db.ID, scope.ID), p.GatewayPort
+	} else {
+		if base, err = m.ensureCredentials(ctx, os, db, env); err != nil {
+			return nil, err
+		}
+		if host, err = serviceaddress.Hostname(ctx, os, sys, db.ID, env); err != nil {
+			return nil, err
+		}
+		port = kinds[kind].Port
+	}
+	c := base
+	switch kind {
+	case "postgres":
+		resolved, _, err := m.Secrets.Resolve(ctx, os, env.ID, serviceID)
+		if err != nil {
+			return nil, err
+		}
+		if u := resolved[link.EnvPrefix+"_USER"]; u != "" {
+			c = Credentials{User: u, Password: resolved[link.EnvPrefix+"_PASSWORD"], Database: resolved[link.EnvPrefix+"_NAME"]}
+		} else {
+			// Defensive only: LinkExisting always sets these in every active environment.
+			c = Credentials{User: link.IsolatedDB, Database: link.IsolatedDB}
+		}
+	case "redis":
+		c = Credentials{User: base.User, Password: base.Password, Database: strconv.Itoa(link.RedisDB)}
+	}
+	return PrefixedLinkVariables(kind, link.EnvPrefix, host, port, c), nil
 }
 
 // BackupCredentials returns the dump tool environment for the database in env.

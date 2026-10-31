@@ -44,7 +44,7 @@ func TestPlatformHTTPSAccessAndScope(t *testing.T) {
 	}
 	projectBase := "/orgs/" + w.orgA + "/projects/" + w.project + "/https"
 	w.owner.must(200, "GET", projectBase, nil, &v)
-	if len(v.Providers) != 0 || v.Scope != "project" {
+	if len(v.Providers) != 0 || v.Scope != "org" {
 		t.Fatal("platform providers visible in project")
 	}
 	w.owner.must(404, "POST", projectBase+"/providers/"+id+"/test", nil, nil)

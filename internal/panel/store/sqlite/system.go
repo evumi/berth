@@ -173,6 +173,26 @@ func (s *systemStore) FirstOrgID(ctx context.Context) (string, error) {
 	return id, mapErr(err, "org")
 }
 
+// ListOrgs returns every organization, sorted by name then id (T7: the platform admin UI's
+// organization picker, GET /platform/orgs). Organizations are platform-wide and few; the API
+// caller, not this query, enforces a safety limit.
+func (s *systemStore) ListOrgs(ctx context.Context) ([]core.Org, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+orgCols+` FROM orgs o ORDER BY o.name, o.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Org
+	for rows.Next() {
+		o, err := scanOrg(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *o)
+	}
+	return out, rows.Err()
+}
+
 func (s *systemStore) CreateJoinToken(ctx context.Context, t *core.JoinToken) error {
 	if t.ID == "" {
 		t.ID = ids.New(ids.JoinToken)

@@ -892,7 +892,7 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 				if err != nil {
 					return fmt.Errorf("could not verify external TLS proxy settings: %w", err)
 				}
-				if res.GetPosition() != tlsFingerprint(true, r.ext.TLSCertPEM) {
+				if res.GetPosition() != r.externalTLSFingerprintWant(ctx) {
 					bindingMatches = false
 				}
 			}

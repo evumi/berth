@@ -32,7 +32,7 @@ func TestExternalTLSRefusesStalePolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.o.secrets = box
-			e.o.SetExternalTLSDependencies(filesCapability(true), nil)
+			e.o.SetExternalTLSDependencies(filesCapability(true), nil, "", nil)
 			before := &store.ExternalAccess{ServiceID: svc.ID, Enabled: true, TLS: true, Port: 25432, NodeID: "node1", AllowCIDRs: []string{"203.0.113.1/32"}}
 			e.setExternal(before)
 			latest := *before
@@ -151,11 +151,11 @@ func TestExternalTLSCapabilityAndMaterial(t *testing.T) {
 	e.setExternal(r.ext)
 	node := core.Node{ID: "node1", PublicAddress: "db.example.com"}
 	ports := []*agentpb.ExternalPort{{HostPort: 25432, ContainerPort: 5432}}
-	r.o.SetExternalTLSDependencies(filesCapability(false), nil)
+	r.o.SetExternalTLSDependencies(filesCapability(false), nil, "", nil)
 	if _, err := r.externalTLS(context.Background(), node, ports); err == nil || !strings.Contains(err.Error(), "supporting container files") {
 		t.Fatalf("old agent accepted: %v", err)
 	}
-	r.o.SetExternalTLSDependencies(filesCapability(true), nil)
+	r.o.SetExternalTLSDependencies(filesCapability(true), nil, "", nil)
 	fs, err := r.externalTLS(context.Background(), node, ports)
 	if err != nil {
 		t.Fatal(err)

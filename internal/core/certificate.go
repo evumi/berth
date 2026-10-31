@@ -36,6 +36,9 @@ func CertificateCovers(name, host string) bool {
 // SelectCertificate prefers a project's managed certificate, then exact names, then expiry.
 // Platform certificates retain their legacy shared scope. This is configuration selection;
 // Traefik terminates TLS in its shared default certificate store.
+// Org isolation: org cert (OrgID!="" && ProjectID=="") only for same OrgID;
+// project cert (ProjectID!="") only for same ProjectID.
+// Platform cert (OrgID=="" && ProjectID=="") is filtered by SelectDomainCertificate via its UsesPlatformCertificate check.
 func SelectCertificate(cs []Certificate, org, project, host string, now time.Time) *Certificate {
 	var best *Certificate
 	score := -1
@@ -44,9 +47,17 @@ func SelectCertificate(cs []Certificate, org, project, host string, now time.Tim
 		if len(c.CertPEM) == 0 || !c.NotAfter.After(now) {
 			continue
 		}
-		if c.ProjectID != "" && (c.OrgID != org || c.ProjectID != project) {
-			continue
+		if c.ProjectID != "" {
+			if c.OrgID != org || c.ProjectID != project {
+				continue
+			}
+		} else if c.OrgID != "" {
+			if c.OrgID != org {
+				continue
+			}
 		}
+		// Platform certificate (OrgID=="" && ProjectID=="") is allowed as fallback here;
+		// SelectDomainCertificate enforces UsesPlatformCertificate via call-time adjustment.
 		n := -1
 		for _, name := range c.Domains {
 			if CertificateCovers(name, host) {

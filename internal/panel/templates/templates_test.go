@@ -117,7 +117,7 @@ func TestEveryTemplateImports(t *testing.T) {
 					}
 				}
 			}
-			dry, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, true)
+			dry, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, true, nil)
 			if err != nil {
 				t.Fatalf("dry run: %v", err)
 			}
@@ -130,7 +130,7 @@ func TestEveryTemplateImports(t *testing.T) {
 			if svcs, _ := ms.Org(org).Services(ctx, p.ID); len(svcs) != 0 {
 				t.Fatal("dry run created services")
 			}
-			res, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, false)
+			res, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, false, nil)
 			if err != nil {
 				t.Fatalf("install: %v", err)
 			}
@@ -195,7 +195,7 @@ func TestEveryTemplateImports(t *testing.T) {
 			if tpl.Kind == "git" {
 				want = core.ErrConflict
 			}
-			if _, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, false); !errors.Is(err, want) {
+			if _, err := in.Install(ctx, org, p.ID, "usr_x", &tpl, given, false, nil); !errors.Is(err, want) {
 				t.Fatalf("second install: %v", err)
 			}
 		})
@@ -242,7 +242,7 @@ func TestVaultS3(t *testing.T) {
 	}
 	ctx := context.Background()
 	ms, org, p, env, in := setup(t)
-	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"VAULTS3_DEFAULT_BUCKETS": "uploads"}, false)
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"VAULTS3_DEFAULT_BUCKETS": "uploads"}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestEvumiDuckDB(t *testing.T) {
 	base := map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}
 
 	ms, org, p, env, in := setup(t)
-	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, base, false)
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, base, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,11 +335,11 @@ func TestEvumiDuckDB(t *testing.T) {
 
 	r2 := map[string]string{"APP_URL": base["APP_URL"], "EVUMI_VERSION": base["EVUMI_VERSION"], "R2_BUCKET": "evumi-data", "R2_ENDPOINT": "acct.r2.cloudflarestorage.com"}
 	_, org, p, _, in = setup(t)
-	if _, err := in.Install(ctx, org, p.ID, "usr_x", tpl, r2, true); !errors.Is(err, core.ErrInvalid) || !strings.Contains(err.Error(), "R2_ACCESS_KEY_ID") {
+	if _, err := in.Install(ctx, org, p.ID, "usr_x", tpl, r2, true, nil); !errors.Is(err, core.ErrInvalid) || !strings.Contains(err.Error(), "R2_ACCESS_KEY_ID") {
 		t.Fatalf("r2 without credentials: %v", err)
 	}
 	r2["R2_ACCESS_KEY_ID"], r2["R2_SECRET_ACCESS_KEY"] = "id", "secret"
-	res, err = in.Install(ctx, org, p.ID, "usr_x", tpl, r2, false)
+	res, err = in.Install(ctx, org, p.ID, "usr_x", tpl, r2, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestEvumiDuckDB(t *testing.T) {
 	}
 	r2["R2_ENDPOINT"] = "https://acct.r2.cloudflarestorage.com"
 	_, org, p, _, in = setup(t)
-	if _, err := in.Install(ctx, org, p.ID, "usr_x", tpl, r2, true); !errors.Is(err, core.ErrInvalid) {
+	if _, err := in.Install(ctx, org, p.ID, "usr_x", tpl, r2, true, nil); !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("endpoint with scheme: %v", err)
 	}
 }
@@ -383,7 +383,7 @@ func TestRolloutRequiresExplicitVolumeOverlap(t *testing.T) {
 	tpl.Rollouts = map[string]Rollout{"app": {Strategy: core.StrategyBlueGreen}}
 	_, org, p, _, in := setup(t)
 	_, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl,
-		map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}, true)
+		map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}, true, nil)
 	if !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("missing overlap contract: %v", err)
 	}
@@ -411,7 +411,7 @@ func TestEvumiProjectProductionVariables(t *testing.T) {
 	in.Importer.Secrets = box
 	in.Databases.Secrets = box
 	tpl, _ := Get("evumi")
-	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}, false)
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +505,7 @@ func TestEvumiRejectsUnsafeHandoffInputs(t *testing.T) {
 			_, org, p, _, in := setup(t)
 			tpl, _ := Get("evumi")
 			vars := map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12", tc.key: tc.value}
-			if _, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl, vars, true); !errors.Is(err, core.ErrInvalid) {
+			if _, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl, vars, true, nil); !errors.Is(err, core.ErrInvalid) {
 				t.Fatalf("unsafe handoff accepted: %v", err)
 			}
 		})

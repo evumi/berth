@@ -305,6 +305,23 @@ func RunPorts(a *store.ExternalAccess, containerPort int) []*agentpb.ExternalPor
 	}}
 }
 
+// ErrPlatformHostUnavailable is PlatformHost's error when any input is empty: the base domain
+// is not configured, the org has no slug yet, or the service has no DNS label yet.
+var ErrPlatformHostUnavailable = fmt.Errorf("a platform base domain, organization slug and database DNS label are all required: %w", core.ErrInvalid)
+
+// PlatformHost is the stable hostname a database gets under the platform's shared wildcard
+// certificate (docs/DNS-PROVIDERS-AND-DB-TLS.md §4.1): <org slug>-<DNS label>.db.<base domain>.
+// Unlike the self-signed per-node host, it never depends on node placement. All three inputs
+// are required - ErrPlatformHostUnavailable otherwise - so a caller cannot end up building a
+// hostname with an empty label (api/external.go and deploy/external_tls.go each had their own
+// copy of this, one silently returning "" instead of erroring on a missing input).
+func PlatformHost(baseDomain, orgSlug, dnsLabel string) (string, error) {
+	if baseDomain == "" || orgSlug == "" || dnsLabel == "" {
+		return "", ErrPlatformHostUnavailable
+	}
+	return orgSlug + "-" + dnsLabel + ".db." + baseDomain, nil
+}
+
 // PortOf parses the port of a host:port address ("" or no port: 0).
 func PortOf(addr string) int {
 	ap, err := netip.ParseAddrPort(addr)

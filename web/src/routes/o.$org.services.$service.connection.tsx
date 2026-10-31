@@ -12,6 +12,7 @@ import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, ErrorState, Mono, Segmented } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { SourceIcon } from '@/components/source'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
@@ -497,7 +498,9 @@ function ExternalCard({
   const [mode, setMode] = React.useState<PortMode>(ext.requested_port ? 'custom' : 'auto')
   const [portText, setPortText] = React.useState(ext.requested_port ? String(ext.requested_port) : '')
   const [rows, setRows] = React.useState<string[]>(ext.allow_cidrs.length ? ext.allow_cidrs : [])
+  const [tlsIssuer, setTlsIssuer] = React.useState<'self_signed' | 'platform'>(ext.tls_issuer ?? 'self_signed')
   const [serverErr, setServerErr] = React.useState<{ field: string; message: string } | null>(null)
+  const [issuerErr, setIssuerErr] = React.useState<{ code: string; message: string } | null>(null)
   const [confirming, setConfirming] = React.useState(false)
   const editable = canWrite && ext.available
   // External access is TLS-only; kinds without a TLS listener cannot be exposed.
@@ -518,16 +521,18 @@ function ExternalCard({
   const rowErrs = rows.map((_, i) => rowError(t, rows, i) ?? (serverErr?.field === `allow_cidrs[${cidrs.indexOf(rows[i]!.trim())}]` && rows[i]!.trim() ? serverErr.message : undefined))
   const invalid = !!portErr || rowErrs.some(Boolean)
 
-  // Access and port changes recreate the container; allowlist-only edits apply live.
-  const recreate = enabled !== ext.enabled || (enabled && port !== ext.requested_port)
+  // Access, port and TLS issuer changes recreate the container; allowlist-only edits apply live.
+  const issuerChanged = tlsIssuer !== (ext.tls_issuer ?? 'self_signed')
+  const recreate = enabled !== ext.enabled || (enabled && port !== ext.requested_port) || issuerChanged
   const dirty = recreate || cidrs.join('\n') !== ext.allow_cidrs.join('\n')
   const openToAll = enabled && (cidrs.length === 0 || cidrs.some(isOpenCidr))
 
   const save = useMutation({
-    mutationFn: () => api.putExternalAccess(org, serviceId, { enabled, port: enabled ? port : 0, allow_cidrs: cidrs }),
+    mutationFn: () => api.putExternalAccess(org, serviceId, { enabled, port: enabled ? port : 0, allow_cidrs: cidrs, tls_issuer: tlsIssuer }),
     onSuccess: (r) => {
       setConfirming(false)
       setServerErr(null)
+      setIssuerErr(null)
       toast(r.redeploy.queued ? t.dbConn.redeployQueued : r.allowlist_applied ? t.dbConn.allowlistApplied : t.dbConn.saved)
       onSaved(r)
     },
@@ -535,6 +540,10 @@ function ExternalCard({
       setConfirming(false)
       if (e instanceof ApiError && e.field && (e.field === 'port' || e.field.startsWith('allow_cidrs'))) {
         setServerErr({ field: e.field, message: e.message })
+        return
+      }
+      if (e instanceof ApiError && (e.field === 'tls_issuer' || e.code === 'certificate_pending')) {
+        setIssuerErr({ code: e.code, message: e.code === 'certificate_pending' ? t.dbConn.certificatePending : e.message })
         return
       }
       toastError(t, e)
@@ -695,9 +704,37 @@ function ExternalCard({
               {ext.tls && <>
                 <Callout tone="info">{t.dbConn.tlsRequired}</Callout>
                 {kind === 'mysql' && <p className="font-desc text-sm text-subtitle" data-testid="db-external-mysql-tls">{t.dbConn.tlsMysql}</p>}
+                <div className="flex flex-col gap-1.5" data-testid="db-external-tls-issuer">
+                  <span className="text-sm font-medium text-subtitle">{t.dbConn.tlsIssuerTitle}</span>
+                  <Segmented
+                    size="sm"
+                    value={tlsIssuer}
+                    onChange={(v) => {
+                      if (!editable) return
+                      setTlsIssuer(v)
+                      setIssuerErr(null)
+                    }}
+                    options={[
+                      { value: 'self_signed', label: t.dbConn.tlsIssuerSelfSigned },
+                      { value: 'platform', label: t.dbConn.tlsIssuerPlatform },
+                    ]}
+                  />
+                  <p className="font-desc text-xs text-description">{tlsIssuer === 'platform' ? t.dbConn.tlsIssuerPlatformHint : t.dbConn.tlsIssuerHint}</p>
+                  {issuerErr && <Callout tone="danger">{issuerErr.message}</Callout>}
+                </div>
                 {ext.tls_expires_at && <p className="font-desc text-sm text-subtitle">{t.dbConn.tlsExpires(fmtDateTime(lang, ext.tls_expires_at))}</p>}
-                {canWrite && ext.tls_expires_at && <Button size="sm" className="self-start" loading={downloading} onClick={() => void downloadCa()} data-testid="db-external-ca">{t.dbConn.downloadCa}</Button>}
+                {ext.tls_issuer === 'platform' ? (
+                  <div className="flex flex-col gap-2" data-testid="db-external-platform-hosts">
+                    {!!ext.tls_hosts?.length && <p className="font-desc text-sm text-subtitle">{t.dbConn.tlsHostsLabel}: <span className="font-mono">{ext.tls_hosts.join(', ')}</span></p>}
+                    <DnsCheckButton org={org} serviceId={serviceId} />
+                  </div>
+                ) : (
+                  canWrite && ext.tls_expires_at && <Button size="sm" className="self-start" loading={downloading} onClick={() => void downloadCa()} data-testid="db-external-ca">{t.dbConn.downloadCa}</Button>
+                )}
               </>}
+              {!!ext.legacy_plaintext_ports?.length && (
+                <div data-testid="db-external-legacy-plaintext"><Callout tone="warn">{t.dbConn.legacyPlaintextPorts(ext.legacy_plaintext_ports.join(', '))}</Callout></div>
+              )}
             </div>
                 <div className="flex flex-col gap-1.5 border-t border-border-light pt-4" data-testid="db-external-allowlist">
                   <span className="text-sm font-medium text-subtitle">{t.dbConn.allowTitle}</span>
@@ -764,7 +801,7 @@ function ExternalCard({
       <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
-        title={enabled !== ext.enabled ? t.dbConn.confirmTitle(enabled) : openToAll ? t.dbConn.warnOpenTitle : t.dbConn.confirmPortTitle}
+        title={enabled !== ext.enabled ? t.dbConn.confirmTitle(enabled) : openToAll ? t.dbConn.warnOpenTitle : issuerChanged ? t.dbConn.confirmIssuerTitle : t.dbConn.confirmPortTitle}
         body={
           <>
             {openToAll && <span className="mb-2 block text-warning-fg">{t.dbConn.confirmOpen}</span>}
@@ -819,6 +856,27 @@ function SaveResultMain({ org, serviceId, result }: { org: string; serviceId: st
   if (result.warnings.some((w) => w.code === 'redeploy_unavailable')) return <Callout tone="warn">{t.dbConn.redeployUnavailable}</Callout>
   if (result.allowlist_applied) return <Callout tone="ok">{t.dbConn.allowlistApplied}</Callout>
   return null
+}
+
+/** POST .../external-access/dns-check: compares the platform hostname's resolution against the database's own node. */
+function DnsCheckButton({ org, serviceId }: { org: string; serviceId: string }) {
+  const t = useT()
+  const check = useMutation({ mutationFn: () => api.checkExternalAccessDNS(org, serviceId), onError: (e) => toastError(t, e) })
+  return (
+    <div className="flex flex-col gap-2" data-testid="db-external-dns-check">
+      <Button type="button" size="sm" variant="secondary" className="self-start" loading={check.isPending} onClick={() => check.mutate()}>
+        {t.dbConn.dnsCheck}
+      </Button>
+      {check.data && (
+        <div className="flex flex-col gap-1 font-desc text-sm text-subtitle">
+          <p>{t.dbConn.dnsCheckHost}: <Mono className="text-title">{check.data.host}</Mono></p>
+          <p>{t.dbConn.dnsCheckExpected}: <Mono className="text-title">{check.data.expected.join(', ') || '—'}</Mono></p>
+          <p>{t.dbConn.dnsCheckActual}: <Mono className="text-title">{check.data.actual.join(', ') || '—'}</Mono></p>
+          <p role="status"><Badge tone={check.data.ok ? 'ok' : 'warn'}>{check.data.ok ? t.dbConn.dnsCheckOk : t.dbConn.dnsCheckMismatch}</Badge></p>
+        </div>
+      )}
+    </div>
+  )
 }
 
 /** Whether the project's previews share one copy of the database (PUT .../preview-database, owners). */

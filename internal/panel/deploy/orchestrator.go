@@ -63,9 +63,14 @@ type Config struct {
 	// CleanupRetry is how often the cleanup queue (cleanup.go) is retried for connected nodes
 	// (default 30 s; negative disables the periodic retry, Hello still runs it).
 	CleanupRetry time.Duration
-	Sleep        func(ctx context.Context, d time.Duration) error
-	Now          func() time.Time
-	Log          *slog.Logger
+	// DBCertRetry is how often a platform-issuer database external access whose certificate hot
+	// reload failed (external_tls.go) is retried, independently of its own backoff (5 min,
+	// doubling, capped at 24 h) - this just bounds how often the backoff is checked (default
+	// 1 min; negative disables the periodic retry; OnDBCertificate still reconciles on its own).
+	DBCertRetry time.Duration
+	Sleep       func(ctx context.Context, d time.Duration) error
+	Now         func() time.Time
+	Log         *slog.Logger
 }
 
 func (c *Config) defaults() {
@@ -113,6 +118,9 @@ func (c *Config) defaults() {
 	}
 	if c.CleanupRetry == 0 {
 		c.CleanupRetry = 30 * time.Second
+	}
+	if c.DBCertRetry == 0 {
+		c.DBCertRetry = time.Minute
 	}
 	if c.Sleep == nil {
 		c.Sleep = func(ctx context.Context, d time.Duration) error {
@@ -203,6 +211,9 @@ type Orchestrator struct {
 	predeploys sync.Map            // run id -> true while a predeploy job runs (jobs.go)
 	wg         sync.WaitGroup      // deployment workers
 	bg         sync.WaitGroup      // drains
+
+	dbCertMu      sync.Mutex
+	dbCertBackoff map[string]dbCertBackoffState // "org|service" -> retry state (external_tls.go)
 }
 
 var (
@@ -233,7 +244,8 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
 		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{},
 		kept: map[string]keptInst{}, runs: map[string]*run{},
-		runCtx: context.Background(),
+		dbCertBackoff: map[string]dbCertBackoffState{},
+		runCtx:        context.Background(),
 	}, nil
 }
 
@@ -298,10 +310,11 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	cancel()
 	o.sweepLeftovers(ctx, "") // after the routes above no longer include them
 	var rec sync.WaitGroup
-	rec.Add(3)
+	rec.Add(4)
 	go func() { defer rec.Done(); o.reconcileKept(ctx) }()
 	go func() { defer rec.Done(); o.logRetentionLoop(ctx) }()
 	go func() { defer rec.Done(); o.cleanupLoop(ctx) }()
+	go func() { defer rec.Done(); o.dbCertRetryLoop(ctx) }()
 
 	t := time.NewTicker(o.cfg.PollInterval)
 	defer t.Stop()

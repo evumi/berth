@@ -15,14 +15,26 @@ type fakeCloudRecords struct {
 	calls   int
 }
 
+// dnsHTTP is a fake HTTP transport. body answers every call identically; bodies, when set,
+// answers call N with bodies[N] (pagination), repeating the last entry past the end - lets a
+// zone/record listing test hand back one JSON page per request.
 type dnsHTTP struct {
-	body  string
-	calls int
+	body   string
+	bodies []string
+	calls  int
 }
 
 func (h *dnsHTTP) RoundTrip(r *http.Request) (*http.Response, error) {
+	b := h.body
+	if len(h.bodies) > 0 {
+		i := h.calls
+		if i >= len(h.bodies) {
+			i = len(h.bodies) - 1
+		}
+		b = h.bodies[i]
+	}
 	h.calls++
-	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(h.body)), Request: r}, nil
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(b)), Request: r}, nil
 }
 func (h *dnsHTTP) Call(r *http.Request, _ *http.Transport) (*http.Response, error) {
 	return h.RoundTrip(r)

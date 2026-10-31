@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"strings"
@@ -148,6 +150,18 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 			f.mu.Lock()
 			r = &agentpb.DatabaseControlResult{Position: f.tlsPrints[c.DatabaseControl.GetContainerId()]}
 			f.mu.Unlock()
+		case "external_tls_rotate":
+			// Mirrors the real agent (agent/dbcontrol.externalTLSRotate): the fingerprint is the
+			// sha256 of the leading CERTIFICATE PEM block(s) of the rotated file (redis's
+			// server.pem has the private key appended; postgres/mysql's files do not), matching
+			// tlsFingerprint(true, certPEM) so ensureProxies sees the hot-reloaded proxy as current.
+			var files []*agentpb.ContainerFile
+			_ = json.Unmarshal([]byte(c.DatabaseControl.GetPosition()), &files)
+			fp := tlsFingerprint(true, string(leadingCertPEMForTest(rotatedCertFileContent(files, c.DatabaseControl.GetKind()))))
+			f.mu.Lock()
+			f.tlsPrints[c.DatabaseControl.GetContainerId()] = fp
+			f.mu.Unlock()
+			r = &agentpb.DatabaseControlResult{Position: fp, Ready: true}
 		case "status":
 			f.mu.Lock()
 			if f.primaries[c.DatabaseControl.GetContainerId()] {
@@ -203,6 +217,32 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 		}()
 	}
 	return res, nil
+}
+
+// rotatedCertFileContent finds the server certificate file in an external_tls_rotate payload
+// (tlsProxyFiles' naming per kind).
+func rotatedCertFileContent(files []*agentpb.ContainerFile, kind string) []byte {
+	name := map[string]string{"postgres": "server.crt", "mysql": "proxysql-cert.pem", "redis": "server.pem"}[kind]
+	for _, f := range files {
+		if strings.HasSuffix(f.GetPath(), "/"+name) {
+			return f.GetContent()
+		}
+	}
+	return nil
+}
+
+// leadingCertPEMForTest mirrors agent/dbcontrol.leadingCertPEM (duplicated rather than imported:
+// deploy's tests simulate what the agent reports, they do not call into agent code).
+func leadingCertPEMForTest(b []byte) []byte {
+	rest := b
+	for {
+		block, r := pem.Decode(rest)
+		if block == nil || block.Type != "CERTIFICATE" {
+			break
+		}
+		rest = r
+	}
+	return b[:len(b)-len(rest)]
 }
 
 // cmds returns sent commands of one kind, e.g. "run".
@@ -333,8 +373,10 @@ func (e *tenv) start(opts ...envOpt) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	// External access is TLS-only, so every agent here supports the certificate files.
-	o.SetExternalTLSDependencies(filesCapability(true), func(core.Node) string { return "198.51.100.1" })
+	// External access is TLS-only, so every agent here supports the certificate files. No base
+	// domain/certificate source by default (platform-issuer tests set their own with
+	// SetExternalTLSDependencies again).
+	o.SetExternalTLSDependencies(filesCapability(true), func(core.Node) string { return "198.51.100.1" }, "", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	e.o, e.cancel, e.done = o, cancel, make(chan struct{})
 	go func() { _ = o.Run(ctx); close(e.done) }()

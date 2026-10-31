@@ -69,10 +69,15 @@ var platformSpecs = []*spec{
 		body: []field{req("owner", "owner", "user or organization"), str("organization", "organization", "GitHub organization login"), req("name", "name", "App name"), boolean("public", "public", "Public app"), str("org", "org", "Berth org to return to")}},
 	{name: "platform github-app-urls", use: "Point the App's webhook at this panel", method: "POST", path: "/platform/github-app/urls", scope: "platform:admin", emptyObject: true, body: []field{boolean("confirm-manual", "confirm_manual", "Record that Setup/Callback URLs were changed on GitHub")}},
 	{name: "platform github-app-delete", use: "Forget the stored GitHub App", method: "DELETE", path: "/platform/github-app/", scope: "platform:admin"},
-	{name: "platform https", use: "Platform HTTPS: providers and certificate requests", method: "GET", path: "/platform/https/", scope: "platform:admin"},
+	{name: "platform https", use: "Platform HTTPS: providers (with shared_org_ids) and certificate requests", method: "GET", path: "/platform/https/", scope: "platform:admin"},
 	{name: "platform https-records", use: "Platform certificate records", method: "GET", path: "/platform/https/records", scope: "platform:admin"},
-	{name: "platform https-provider", use: "Add or edit a platform DNS provider", method: "PUT", path: "/platform/https/providers", scope: "platform:admin", dataFile: true,
-		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns or tencentcloud"), str("token", "token", "API token"), str("key-id", "key_id", "Key ID"), str("key-secret", "key_secret", "Key secret")}},
+	{name: "platform https-provider-set", use: "Add or edit a platform DNS provider, and its organization shares", method: "PUT", path: "/platform/https/providers", scope: "platform:admin", dataFile: true,
+		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns or tencentcloud"),
+			str("token", "token", "API token (prefer --token-file)"), str("token-file", "_.token-file", "Read the API token from a file (- for stdin)"),
+			str("key-id", "key_id", "Key ID"),
+			str("key-secret", "key_secret", "Key secret (prefer --key-secret-file)"), str("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)"),
+			list("shared-orgs", "shared_org_ids", "Organization IDs this provider is shared with, whole-list replace (comma-separated; omit to keep, empty revokes every share)")},
+		before: httpsProviderCredentialFiles},
 	{name: "platform https-default-provider", use: "Select the default DNS provider", method: "PUT", path: "/platform/https/default-provider", scope: "platform:admin", body: []field{req("provider", "provider_id", "Provider ID")}},
 	{name: "platform https-provider-test", use: "Check a provider's credentials", method: "POST", path: "/platform/https/providers/{provider}/test", scope: "platform:admin"},
 	{name: "platform https-request", use: "Request platform certificates", method: "POST", path: "/platform/https/certificates", scope: "platform:admin",
@@ -84,6 +89,14 @@ var platformSpecs = []*spec{
 			return nil
 		}},
 	{name: "platform https-retry", use: "Retry a failed platform certificate", method: "POST", path: "/platform/https/certificates/{certificate}/retry", scope: "platform:admin"},
+	{name: "platform https-db-certificate", use: "Turn the automatic *.db.<base domain> wildcard certificate on or off", method: "PUT", path: "/platform/https/db-certificate", scope: "platform:admin",
+		body: []field{boolean("enabled", "enabled", "true or false")},
+		before: func(in *invocation) error {
+			if !in.set["enabled"] {
+				return errors.New("--enabled or --enabled=false is required")
+			}
+			return nil
+		}},
 	{name: "platform node-cleanup", use: "Node cleanup settings and last results", method: "GET", path: "/platform/node-cleanup/", scope: "platform:admin"},
 	{name: "platform node-cleanup-set", use: "Replace node cleanup settings (JSON body)", method: "PUT", path: "/platform/node-cleanup/", scope: "platform:admin", rawBody: true,
 		before: func(in *invocation) error {
@@ -94,6 +107,7 @@ var platformSpecs = []*spec{
 		}},
 	{name: "platform node-cleanup-run", use: "Start a cleanup run", method: "POST", path: "/platform/node-cleanup/run", scope: "platform:admin"},
 	{name: "platform node-cleanup-delete-volume", use: "Delete one orphan volume reported by cleanup", method: "DELETE", path: "/platform/node-cleanup/nodes/{node}/volumes/{volume}", scope: "platform:admin", body: []field{req("confirm", "confirm", "Exact volume name")}},
+	{name: "platform orgs", use: "List every organization (id, name, slug, created_at)", method: "GET", path: "/platform/orgs/", scope: "platform:admin"},
 	{name: "platform panel-domain", use: "Panel domain state", method: "GET", path: "/platform/panel-domain/", scope: "platform:admin"},
 	{name: "platform panel-domain-set", use: "Set the panel domain", method: "PUT", path: "/platform/panel-domain/", scope: "platform:admin",
 		body: []field{req("domain", "domain", "Hostname"), boolean("https-only", "https_only", "Redirect HTTP"), boolean("skip-dns-check", "skip_dns_check", "Do not check DNS first")}},

@@ -77,6 +77,9 @@ func newP2(f p2Flags, db store.Store, box *secrets.Box, agents agentSender, log 
 	f.smtp.Password = os.Getenv("BERTH_SMTP_PASSWORD")
 	n := notify.New(notify.Config{SMTP: f.smtp, Mailer: mailer.New(db, box), AllowPrivate: f.notifyAllowPrivate, Log: log.With("component", "notify")}, db, box)
 	dbs := &databases.Manager{Store: db, Secrets: box, DefaultBackupHour: f.backupHour.h}
+	// ---- wiring (owner: data): template databases bound to an existing Postgres get a
+	// dedicated database/role through the same agent dispatch member control already uses. ----
+	dbs.Isolator = &databases.ControlIsolator{Store: db, Agents: agents}
 	b := backups.New(backups.Config{AllowHTTP: f.backupAllowHTTP, AllowPrivate: f.backupAllowPrivate, Log: log.With("component", "backups")},
 		db, box, dbs, agents, n.Notify)
 	return &p2{dbs: dbs, notify: n, backups: b}

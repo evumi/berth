@@ -9,12 +9,17 @@
 package dbcontrol
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,6 +27,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agent/dbbrowse"
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
@@ -37,14 +43,38 @@ var gtidRe = regexp.MustCompile(`^[0-9a-fA-F:,\- \n]*$`)
 // identRe bounds the user names written into a Postgres conninfo.
 var identRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,63}$`)
 
+// appDBName matches exactly what the panel's identifierFor (internal/panel/databases) ever
+// generates for provision_app_db/deprovision_app_db's Target: the only name this agent ever
+// treats as a Postgres database or role identifier. The agent never imports or trusts the
+// panel's own check; this is its own, independent copy of the same pattern.
+var appDBName = regexp.MustCompile(`^t_[a-z0-9_]{1,46}_[a-z0-9]{6}$`)
+
+// appDBPassword matches the alphabet databases.Password (internal/panel/databases) generates:
+// upper/lower/digit only, so it is always a safe psql -v string substitution body.
+var appDBPassword = regexp.MustCompile(`^[A-Za-z0-9]{8,128}$`)
+
 // pgbouncerPrimaryFile must match databases.PgBouncerPrimaryFile (the proxy script includes it).
 const pgbouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 
 const maxOutput = 64 << 10
 
+// maxRotatePayload bounds external_tls_rotate's Position (a JSON-encoded file list; see
+// rotateFiles): comfortably above any real certificate bundle (a handful of KiB) but well short
+// of letting a request exhaust memory.
+const maxRotatePayload = 512 << 10
+
 type Runner struct {
 	Docker *client.Client
+	// Redact extends a running container's ad hoc redaction set after external_tls_rotate
+	// writes a new private key into it (*docker.Runtime implements it). Optional: nil is safe,
+	// see docker.Runtime.AddRedact's doc comment.
+	Redact Redactor
 	active sync.Map // container id → an operation is running
+}
+
+// Redactor is the agent runtime capability external_tls_rotate needs (*docker.Runtime).
+type Redactor interface {
+	AddRedact(instanceID string, values []string)
 }
 
 // step is one client invocation.
@@ -79,12 +109,19 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 		return nil, errors.New("another database operation is running in this container")
 	}
 	defer r.active.Delete(q.GetContainerId())
-	_, env, err := dbbrowse.Scoped(ctx, r.Docker, q.GetContainerId(), dbbrowse.Scope{Instance: q.GetInstanceId(), Org: q.GetOrgId(), Service: q.GetServiceId(), Env: q.GetEnvironmentId()})
+	ins, env, err := dbbrowse.Scoped(ctx, r.Docker, q.GetContainerId(), dbbrowse.Scope{Instance: q.GetInstanceId(), Org: q.GetOrgId(), Service: q.GetServiceId(), Env: q.GetEnvironmentId()})
 	if err != nil {
 		return nil, err
 	}
-	if q.GetOp() == "external_tls_config" {
-		return &agentpb.DatabaseControlResult{Position: env["BERTH_EXTERNAL_TLS_FINGERPRINT"]}, nil
+	switch q.GetOp() {
+	case "external_tls_config":
+		return &agentpb.DatabaseControlResult{Position: r.externalTLSFingerprint(ctx, q.GetContainerId(), q.GetKind(), env)}, nil
+	case "external_tls_rotate":
+		instance := ""
+		if ins.Config != nil {
+			instance = ins.Config.Labels[docker.LabelInstance]
+		}
+		return r.externalTLSRotate(ctx, q, instance, env)
 	}
 	p, err := plan(q, env)
 	if err != nil {
@@ -125,6 +162,24 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 }
 
 func validate(q *agentpb.DatabaseControl) error {
+	if op := q.GetOp(); op == "provision_app_db" || op == "deprovision_app_db" {
+		// Target here is not a member alias (an application's dedicated database/role name
+		// instead), so this runs before, and instead of, the member/GTID checks below.
+		if q.GetKind() != "postgres" {
+			return errors.New("app database provisioning is only supported for postgres")
+		}
+		if !appDBName.MatchString(q.GetTarget()) {
+			return errors.New("invalid app database name")
+		}
+		if op == "provision_app_db" {
+			if !appDBPassword.MatchString(q.GetPosition()) {
+				return errors.New("invalid app database password")
+			}
+		} else if q.GetPosition() != "" {
+			return errors.New("deprovision_app_db takes no position")
+		}
+		return nil
+	}
 	if t := q.GetTarget(); t != "" && !aliasRe.MatchString(t) {
 		return errors.New("invalid target member")
 	}
@@ -135,6 +190,14 @@ func validate(q *agentpb.DatabaseControl) error {
 		if !aliasRe.MatchString(m) {
 			return errors.New("invalid member")
 		}
+	}
+	if q.GetOp() == "external_tls_rotate" {
+		// Position carries a JSON file list (rotateFiles), not a GTID set; rotateFiles itself
+		// re-validates every file's path and size with docker.ValidateFiles.
+		if n := len(q.GetPosition()); n == 0 || n > maxRotatePayload {
+			return errors.New("invalid file list")
+		}
+		return nil
 	}
 	if len(q.GetPosition()) > 64<<10 || !gtidRe.MatchString(q.GetPosition()) {
 		return errors.New("invalid position")
@@ -251,6 +314,36 @@ CHECKPOINT;
 		conninfo := "conninfo=host=" + q.GetTarget() + " port=5432 user=" + user + " application_name=m" + member
 		sql := "ALTER SYSTEM SET primary_conninfo = :'conninfo';\nSELECT pg_reload_conf();\n"
 		return &op{steps: []step{psql(env, sql, 15*time.Second, conninfo)}}, nil
+	case "provision_app_db":
+		// validate already bound Target to appDBName and Position to appDBPassword: the same
+		// name is both the dedicated role and the database it owns, so the application reaches
+		// only that one database, never the instance's own admin account or any other
+		// application's (templates.Database "existing" bind, databases.LinkExisting). Each
+		// statement is its own exec (CREATE ROLE/DATABASE have no IF NOT EXISTS, and
+		// CREATE DATABASE cannot run in the same script as a later statement once
+		// ON_ERROR_STOP has to tolerate "already exists" on an earlier one); ALTER ROLE always
+		// runs after CREATE ROLE, so a retry with a different generated password still ends
+		// with the password this call was given, never a stale one from a half-finished retry.
+		name := q.GetTarget()
+		createRole := psql(env, `CREATE ROLE :"name" WITH LOGIN;`, 10*time.Second, "name="+name)
+		createRole.tolerate = contains("already exists")
+		// The new password travels through the exec's environment, never argv (rule 1): \getenv
+		// (a psql meta-command, not a shell) reads it back into a psql variable to substitute.
+		alterRole := psql(env, "\\getenv password APPDB_PASSWORD\nALTER ROLE :\"name\" WITH PASSWORD :'password';\n", 10*time.Second, "name="+name)
+		alterRole.env = append(alterRole.env, "APPDB_PASSWORD="+q.GetPosition())
+		createDB := psql(env, `CREATE DATABASE :"name" OWNER :"name";`, 15*time.Second, "name="+name)
+		createDB.tolerate = contains("already exists")
+		revoke := psql(env, `REVOKE ALL ON DATABASE :"name" FROM PUBLIC;`, 10*time.Second, "name="+name)
+		return &op{steps: []step{createRole, alterRole, createDB, revoke}}, nil
+	case "deprovision_app_db":
+		// DROP DATABASE/ROLE IF EXISTS are themselves idempotent, so (unlike provisioning) this
+		// is one script. Terminating the role's own backends first lets the drop proceed even
+		// while the application still holds a connection open.
+		sql := `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :'name' AND pid <> pg_backend_pid();
+DROP DATABASE IF EXISTS :"name";
+DROP ROLE IF EXISTS :"name";
+`
+		return &op{steps: []step{psql(env, sql, 20*time.Second, "name="+q.GetTarget())}}, nil
 	}
 	return nil, unsupported(q)
 }
@@ -533,6 +626,207 @@ func parseJSON(out []byte) (*agentpb.DatabaseControlResult, error) {
 		return nil, errors.New("unexpected status output")
 	}
 	return &agentpb.DatabaseControlResult{Role: v.Role, Ready: v.Ready, Lag: v.Lag, Position: v.Position}, nil
+}
+
+// ---------- database external access TLS ----------
+//
+// Both operations act on the proxy container that publishes the database's external port
+// (PgBouncer, ProxySQL or the HAProxy/Redis proxy), not a database member. DatabaseControl's
+// proto is not extended for this: external_tls_rotate's file list travels as JSON in Position
+// (already capped at 64 KiB per file by docker.ValidateFiles, and at maxRotatePayload overall by
+// validate), reusing agentpb.ContainerFile's own shape so docker's existing file rules and
+// archive building apply unchanged.
+
+// externalTLSCertFile is the server certificate file external_tls_config reads back to compute
+// the fingerprint ensureProxies compares (deploy); it must match the name tlsProxyFiles writes
+// (internal/panel/deploy/external_tls.go).
+func externalTLSCertFile(kind string) string {
+	switch kind {
+	case "postgres":
+		return "server.crt"
+	case "mysql":
+		return "proxysql-cert.pem"
+	case "redis":
+		return "server.pem"
+	}
+	return ""
+}
+
+// externalTLSFingerprint is the sha256 of the proxy's current server certificate PEM, read back
+// from the container's file (not the env the proxy was started with), so a hot reload
+// (external_tls_rotate) is reflected without restarting it. redis's server.pem also holds the
+// private key after the certificate; leadingCertPEM strips it so the fingerprint matches exactly
+// what deploy hashes (sha256 of the certificate PEM alone). A container started before this
+// agent version (or one external_tls_rotate has not reached, e.g. it predates files entirely)
+// falls back to the env fingerprint it was started with.
+func (r *Runner) externalTLSFingerprint(ctx context.Context, containerID, kind string, env map[string]string) string {
+	name := externalTLSCertFile(kind)
+	if name != "" {
+		if b, err := r.readContainerFile(ctx, containerID, docker.FilesDir+"/"+name); err == nil {
+			if cert := leadingCertPEM(b); len(cert) > 0 {
+				return sha256Hex(cert)
+			}
+		}
+	}
+	return env["BERTH_EXTERNAL_TLS_FINGERPRINT"]
+}
+
+// leadingCertPEM returns the leading run of "CERTIFICATE" PEM blocks at the start of b, exactly
+// as written (byte for byte), stopping at the first block of another type (redis's server.pem:
+// certificate chain then the private key) or at the end of b (postgres' server.crt, mysql's
+// proxysql-cert.pem: certificate-only files). pem.Decode's rest is b advanced past the block it
+// parsed, so b with rest's length trimmed off the end is exactly the bytes consumed.
+func leadingCertPEM(b []byte) []byte {
+	rest := b
+	for {
+		block, r := pem.Decode(rest)
+		if block == nil || block.Type != "CERTIFICATE" {
+			break
+		}
+		rest = r
+	}
+	return b[:len(b)-len(rest)]
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// readContainerFile reads one file out of a running container (CopyFromContainer), bounded like
+// docker.ValidateFiles allows (maxOutput is also 64 KiB). Nothing here ever reaches the panel on
+// error: a missing or oversized file is just a cache miss for the caller.
+func (r *Runner) readContainerFile(ctx context.Context, containerID, filePath string) ([]byte, error) {
+	res, err := r.Docker.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: filePath})
+	if err != nil {
+		return nil, err
+	}
+	defer res.Content.Close()
+	tr := tar.NewReader(res.Content)
+	h, err := tr.Next()
+	if err != nil {
+		return nil, err
+	}
+	if h.Typeflag != tar.TypeReg {
+		return nil, errors.New("not a regular file")
+	}
+	b, err := io.ReadAll(io.LimitReader(tr, maxOutput+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxOutput {
+		return nil, errors.New("file too large")
+	}
+	return b, nil
+}
+
+// rotateFiles is external_tls_rotate's Position payload: a JSON array of agentpb.ContainerFile
+// (path/content/mode/uid/gid; encoding/json already round-trips it, including base64 for
+// content, since the generated struct's only exported fields are the proto ones).
+func rotateFiles(position string) ([]*agentpb.ContainerFile, error) {
+	var files []*agentpb.ContainerFile
+	if err := json.Unmarshal([]byte(position), &files); err != nil {
+		return nil, errors.New("invalid file list")
+	}
+	if len(files) == 0 {
+		return nil, errors.New("external_tls_rotate needs at least one file")
+	}
+	return files, nil
+}
+
+// externalTLSRotate writes the proxy's new certificate files with CopyToContainer (never a
+// shell) and reloads the proxy in place.
+func (r *Runner) externalTLSRotate(ctx context.Context, q *agentpb.DatabaseControl, instance string, env map[string]string) (*agentpb.DatabaseControlResult, error) {
+	files, err := rotateFiles(q.GetPosition())
+	if err != nil {
+		return nil, err
+	}
+	if err := docker.ValidateFiles(files); err != nil {
+		return nil, err
+	}
+	if r.Redact != nil {
+		var secrets []string
+		for _, f := range files {
+			if c := f.GetContent(); len(c) > 0 {
+				secrets = append(secrets, string(c))
+			}
+		}
+		r.Redact.AddRedact(instance, secrets)
+	}
+	tarball, err := docker.FilesArchive(files)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := r.Docker.CopyToContainer(ctx, q.GetContainerId(), client.CopyToContainerOptions{
+		DestinationPath: "/", Content: tarball, CopyUIDGID: true,
+	}); err != nil {
+		return nil, errors.New("could not write the certificate files")
+	}
+	if err := r.reloadExternalProxy(ctx, q.GetContainerId(), q.GetKind(), env); err != nil {
+		return nil, fmt.Errorf("the certificate files were written but the proxy could not be reloaded: %w", err)
+	}
+	name := externalTLSCertFile(q.GetKind())
+	var fingerprint string
+	for _, f := range files {
+		if path.Base(f.GetPath()) == name {
+			if cert := leadingCertPEM(f.GetContent()); len(cert) > 0 {
+				fingerprint = sha256Hex(cert)
+			}
+			break
+		}
+	}
+	return &agentpb.DatabaseControlResult{Position: fingerprint, Ready: true, Role: q.GetKind()}, nil
+}
+
+// pgbouncerExternalConfig must match the config path the external PgBouncer instance was started
+// with (databases.pgbouncerScript's external.ini), so pkill -f can find exactly that process.
+const pgbouncerExternalConfig = "external.ini"
+
+// reloadExternalProxy reloads the engine's external (TLS-only) listener so it serves the files
+// external_tls_rotate just wrote, without dropping connections on the plaintext listener.
+func (r *Runner) reloadExternalProxy(ctx context.Context, containerID, kind string, env map[string]string) error {
+	switch kind {
+	case "redis":
+		// The HAProxy/Redis proxy is PID 1, started with "-W" (master-worker): USR2 forks a new
+		// worker that re-reads its config and files, then the old worker drains and exits. No
+		// client connection is dropped (eastwest.DockerAPI.Reload uses the same signal).
+		if _, err := r.Docker.ContainerKill(ctx, containerID, client.ContainerKillOptions{Signal: "USR2"}); err != nil {
+			return fmt.Errorf("reload HAProxy: %w", err)
+		}
+		return nil
+	case "postgres":
+		// The external listener is a second, backgrounded PgBouncer process (not PID 1), so a
+		// container-wide signal is not enough; pkill -f targets it by its config file argument.
+		// PgBouncer has reloaded TLS certificate/key files on RELOAD (equivalent to SIGHUP) since
+		// 1.16.0, without recycling connections whose TLS settings did not change since 1.24.0;
+		// the pinned image (edoburu/pgbouncer v1.26.1-p0) is well past both.
+		if _, err := r.exec(ctx, containerID, pgbouncerExternalReloadStep()); err != nil {
+			return fmt.Errorf("reload PgBouncer: %w", err)
+		}
+		return nil
+	case "mysql":
+		// The external ProxySQL listener has its own admin interface (port 6042, datadir
+		// /etc/berth-tls; databases.proxysqlScript) with credentials from admin_variables:
+		// admin_credentials="berth:$MYSQL_ROOT_PASSWORD". "PROXYSQL RELOAD TLS" reloads the
+		// frontend certificate files from datadir with zero downtime since ProxySQL 2.3.0 (the
+		// pinned image is 3.0.11); the password travels through MYSQL_PWD, never argv.
+		if _, err := r.exec(ctx, containerID, proxysqlExternalReloadStep(env)); err != nil {
+			return fmt.Errorf("reload ProxySQL: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("%s: unsupported database engine", kind)
+}
+
+// pgbouncerExternalReloadStep is the exec that reloads the external PgBouncer's TLS files.
+func pgbouncerExternalReloadStep() step {
+	return step{argv: []string{"pkill", "-HUP", "-f", pgbouncerExternalConfig}, timeout: 5 * time.Second}
+}
+
+// proxysqlExternalReloadStep is the exec that reloads the external ProxySQL's TLS files. The
+// admin password travels through MYSQL_PWD (mysql's env, set by the mysql() helper), never argv.
+func proxysqlExternalReloadStep(env map[string]string) step {
+	return mysql(env, "6042", "berth", env["MYSQL_ROOT_PASSWORD"], "PROXYSQL RELOAD TLS;\n", 10*time.Second)
 }
 
 // ---------- exec ----------

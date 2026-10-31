@@ -44,7 +44,7 @@ func OrgSlug(s string) bool {
 		}
 	}
 	switch s {
-	case "admin", "admins", "super", "system", "support", "public", "private", "default", "owner", "owners", "staff", "billing", "status", "static", "assets", "berth", "login", "logout", "signup", "account", "accounts", "settings", "security", "internal", "official", "api", "root", "www":
+	case "admin", "admins", "super", "system", "support", "public", "private", "default", "owner", "owners", "staff", "billing", "status", "static", "assets", "berth", "login", "logout", "signup", "account", "accounts", "settings", "security", "internal", "official", "api", "root", "www", "db":
 		return false
 	}
 	return true

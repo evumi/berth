@@ -1,10 +1,15 @@
 package dbcontrol
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/moby/moby/client"
 )
 
 const secret = "s3cr3t'pw"
@@ -146,5 +151,220 @@ func TestPostgresUnfenceReloadsBeforeConnecting(t *testing.T) {
 	}
 	if len(p.steps) != 3 || p.steps[0].argv[0] != "sed" || !strings.Contains(strings.Join(p.steps[1].argv, " "), "kill -HUP") || p.steps[2].argv[0] != "psql" {
 		t.Fatal("must reload the socket fence before connecting")
+	}
+}
+
+// ---------- external TLS ----------
+
+func TestValidateExternalTLSRotatePosition(t *testing.T) {
+	files, err := json.Marshal([]*agentpb.ContainerFile{{Path: docker.FilesDir + "/server.crt", Content: []byte("x"), Mode: 0o644}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validate(&agentpb.DatabaseControl{Op: "external_tls_rotate", Position: string(files)}); err != nil {
+		t.Fatalf("a well formed file list rejected: %v", err)
+	}
+	// A GTID-shaped position must not need to pass gtidRe for this op (it carries JSON, not a
+	// position), and an empty or oversized payload is still rejected.
+	for _, bad := range []string{"", strings.Repeat("x", maxRotatePayload+1)} {
+		if err := validate(&agentpb.DatabaseControl{Op: "external_tls_rotate", Position: bad}); err == nil {
+			t.Errorf("accepted position of length %d", len(bad))
+		}
+	}
+	// Every other op keeps the GTID charset check: JSON (quotes, braces, colons-with-letters)
+	// must still be rejected as a position for them.
+	if err := validate(&agentpb.DatabaseControl{Op: "promote", Position: string(files)}); err == nil {
+		t.Fatal("a file list accepted as a GTID position")
+	}
+}
+
+func TestRotateFilesParsesAndRejects(t *testing.T) {
+	if _, err := rotateFiles("not json"); err == nil {
+		t.Fatal("garbage accepted")
+	}
+	if _, err := rotateFiles("[]"); err == nil {
+		t.Fatal("empty list accepted")
+	}
+	raw, err := json.Marshal([]*agentpb.ContainerFile{{Path: docker.FilesDir + "/server.crt", Content: []byte("hello"), Mode: 0o644, Uid: 70, Gid: 70}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := rotateFiles(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].GetPath() != docker.FilesDir+"/server.crt" || string(files[0].GetContent()) != "hello" || files[0].GetUid() != 70 {
+		t.Fatalf("round trip mismatch: %+v", files[0])
+	}
+}
+
+// docker.ValidateFiles is pure (no Docker calls), so external_tls_rotate's reuse of the same
+// RunContainer.files rules (path confined to FilesDir, one level deep, 1..64 KiB) is tested
+// without a container: a path outside FilesDir, a nested path and an oversized file are all
+// rejected the same way RunContainer.files would reject them.
+func TestExternalTLSRotateReusesFileValidation(t *testing.T) {
+	for _, f := range []*agentpb.ContainerFile{
+		{Path: "/etc/passwd", Content: []byte("x")},
+		{Path: docker.FilesDir + "/sub/server.crt", Content: []byte("x")},
+		{Path: docker.FilesDir + "/server.crt", Content: []byte(strings.Repeat("x", 64<<10+1))},
+		{Path: docker.FilesDir + "/server.crt", Content: nil},
+	} {
+		if err := docker.ValidateFiles([]*agentpb.ContainerFile{f}); err == nil {
+			t.Errorf("file %+v accepted", f)
+		}
+	}
+}
+
+func TestLeadingCertPEM(t *testing.T) {
+	cert := "-----BEGIN CERTIFICATE-----\nZmFrZS1jZXJ0\n-----END CERTIFICATE-----\n"
+	key := "-----BEGIN PRIVATE KEY-----\nZmFrZS1rZXk=\n-----END PRIVATE KEY-----\n"
+	for _, tc := range []struct {
+		name, in, want string
+	}{
+		{"certificate only (postgres server.crt, mysql proxysql-cert.pem)", cert, cert},
+		{"certificate then key (redis server.pem)", cert + key, cert},
+		{"two certificates then key (a full chain)", cert + cert + key, cert + cert},
+		{"empty", "", ""},
+		{"garbage", "not a pem file", ""},
+		{"key only, no leading certificate", key, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := string(leadingCertPEM([]byte(tc.in))); got != tc.want {
+				t.Fatalf("leadingCertPEM(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExternalTLSReloadStepsKeepSecretsOutOfArgv(t *testing.T) {
+	pg := pgbouncerExternalReloadStep()
+	if strings.Join(pg.argv, " ") != "pkill -HUP -f external.ini" {
+		t.Fatalf("pgbouncer reload argv = %v", pg.argv)
+	}
+	my := proxysqlExternalReloadStep(env)
+	if strings.Contains(strings.Join(my.argv, " "), secret) {
+		t.Fatalf("proxysql reload password in argv %v", my.argv)
+	}
+	if len(my.env) == 0 || !strings.Contains(strings.Join(my.env, " "), "MYSQL_PWD="+secret) {
+		t.Fatalf("proxysql reload password not carried through MYSQL_PWD: env=%v", my.env)
+	}
+	if my.argv[0] != "mysql" || !strings.Contains(strings.Join(my.argv, " "), "-P 6042") || !strings.Contains(strings.Join(my.argv, " "), "-uberth") {
+		t.Fatalf("proxysql reload does not target the external admin port as berth: %v", my.argv)
+	}
+}
+
+func TestExternalTLSFingerprintFallsBackWithoutDocker(t *testing.T) {
+	// A container the agent cannot reach (no Docker daemon at this address) falls back to the
+	// env fingerprint rather than failing the whole external_tls_config call.
+	cli, err := client.New(client.WithHost("tcp://127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	r := &Runner{Docker: cli}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	got := r.externalTLSFingerprint(ctx, "no-such-container", "postgres", map[string]string{"BERTH_EXTERNAL_TLS_FINGERPRINT": "legacy"})
+	if got != "legacy" {
+		t.Fatalf("fingerprint = %q, want the env fallback", got)
+	}
+	if got := externalTLSCertFile("mongodb"); got != "" {
+		t.Fatalf("unsupported engine %q has a cert file name", got)
+	}
+}
+
+// appDBFixture is a name matching internal/panel/databases's identifierFor shape.
+const appDBFixture = "t_gitea_ab12cd34_x7k2m9"
+
+func TestProvisionAppDB(t *testing.T) {
+	q := &agentpb.DatabaseControl{Kind: "postgres", Op: "provision_app_db", Target: appDBFixture, Position: "S3cr3tAppPassw0rd"}
+	if err := validate(q); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	p, err := plan(q, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 4 {
+		t.Fatalf("steps = %d, want 4 (create role, alter role, create database, revoke)", len(p.steps))
+	}
+	sawPassword := false
+	for i, s := range p.steps {
+		argv := strings.Join(s.argv, " ")
+		if strings.Contains(argv, "S3cr3tAppPassw0rd") {
+			t.Errorf("step %d: new password in argv %q", i, s.argv)
+		}
+		if strings.Contains(argv, secret) {
+			t.Errorf("step %d: admin password in argv %q", i, s.argv)
+		}
+		if s.timeout <= 0 {
+			t.Errorf("step %d: no timeout", i)
+		}
+		for _, e := range s.env {
+			if e == "APPDB_PASSWORD=S3cr3tAppPassw0rd" {
+				sawPassword = true
+			}
+			if strings.HasPrefix(e, "APPDB_PASSWORD=") && e != "APPDB_PASSWORD=S3cr3tAppPassw0rd" {
+				t.Errorf("step %d: wrong password in env %q", i, e)
+			}
+		}
+	}
+	if !sawPassword {
+		t.Fatal("the new password never travels through any step's environment")
+	}
+	// Only create role and create database tolerate "already exists" (idempotent retries);
+	// alter role and revoke must not silently swallow a real failure.
+	if p.steps[0].tolerate == nil || !p.steps[0].tolerate("role \"x\" already exists") {
+		t.Fatal("create role does not tolerate already-exists")
+	}
+	if p.steps[1].tolerate != nil {
+		t.Fatal("alter role must not tolerate failures")
+	}
+	if p.steps[2].tolerate == nil || !p.steps[2].tolerate(`database "x" already exists`) {
+		t.Fatal("create database does not tolerate already-exists")
+	}
+	if p.steps[3].tolerate != nil {
+		t.Fatal("revoke must not tolerate failures")
+	}
+}
+
+func TestDeprovisionAppDB(t *testing.T) {
+	q := &agentpb.DatabaseControl{Kind: "postgres", Op: "deprovision_app_db", Target: appDBFixture}
+	if err := validate(q); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	p, err := plan(q, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 1 {
+		t.Fatalf("steps = %d, want 1", len(p.steps))
+	}
+	s := p.steps[0]
+	if !strings.Contains(s.stdin, "DROP DATABASE IF EXISTS") || !strings.Contains(s.stdin, "DROP ROLE IF EXISTS") ||
+		!strings.Contains(s.stdin, "pg_terminate_backend") {
+		t.Fatalf("stdin = %q", s.stdin)
+	}
+	if strings.Contains(strings.Join(s.argv, " "), secret) {
+		t.Errorf("admin password in argv %q", s.argv)
+	}
+}
+
+func TestAppDBValidationRejects(t *testing.T) {
+	for _, q := range []*agentpb.DatabaseControl{
+		{Kind: "mysql", Op: "provision_app_db", Target: appDBFixture, Position: "S3cr3tAppPassw0rd"},
+		{Kind: "redis", Op: "provision_app_db", Target: appDBFixture, Position: "S3cr3tAppPassw0rd"},
+		{Kind: "postgres", Op: "provision_app_db", Target: appDBFixture + "; DROP TABLE x", Position: "S3cr3tAppPassw0rd"},
+		{Kind: "postgres", Op: "provision_app_db", Target: "db--m0", Position: "S3cr3tAppPassw0rd"}, // a member alias, not an app db name
+		{Kind: "postgres", Op: "provision_app_db", Target: "../../etc/passwd", Position: "S3cr3tAppPassw0rd"},
+		{Kind: "postgres", Op: "provision_app_db", Target: appDBFixture, Position: ""},
+		{Kind: "postgres", Op: "provision_app_db", Target: appDBFixture, Position: "short"},
+		{Kind: "postgres", Op: "provision_app_db", Target: appDBFixture, Position: "has spaces not allowed"},
+		{Kind: "postgres", Op: "deprovision_app_db", Target: appDBFixture, Position: "unexpected"},
+		{Kind: "postgres", Op: "deprovision_app_db", Target: ""},
+	} {
+		if err := validate(q); err == nil {
+			t.Errorf("accepted %+v", q)
+		}
 	}
 }

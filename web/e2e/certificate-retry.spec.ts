@@ -53,7 +53,10 @@ for (const [scope, lang, width] of [['project', 'zh', 1440], ['project', 'en', 3
       await expect(page.getByTestId('certificate-records').getByRole('button', { name: t.projectHTTPS.retry, exact: true })).toHaveCount(0)
     }
     const writes = await page.evaluate(() => (window as unknown as { __berthMock: { requests: { method: string; path: string }[] } }).__berthMock.requests.filter(r => r.method === 'POST'))
-    const path = `${isProject ? '/orgs/org_harbor/projects/prj_shop' : '/platform'}/https/certificates/${id}/retry`
+    // The project settings page retries through the org-level endpoint directly (the DNS provider
+    // and certificate list are organization-scoped); only the deprecated per-project alias, used
+    // above for the cross-project/cross-scope isolation checks, still lives under /projects/{id}.
+    const path = `${isProject ? '/orgs/org_harbor' : '/platform'}/https/certificates/${id}/retry`
     expect(writes.filter(r => r.path === path)).toHaveLength(errorOnce ? 2 : 1)
     expect(writes.some(r => r.path.endsWith('/https/certificates'))).toBe(false)
   })

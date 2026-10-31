@@ -25,7 +25,7 @@ func TestProjectHTTPSPermissionsAndSecrets(t *testing.T) {
 		t.Fatal("unsafe provider response")
 	}
 	id := v.Providers[0].ID
-	saved, err := h.db.Org(w.orgA).ProjectHTTPS(context.Background(), w.project)
+	saved, err := h.db.Org(w.orgA).OrgHTTPS(context.Background())
 	must(t, err)
 	if strings.Contains(string(saved.Providers[0].Cipher), "test-dns-credential") {
 		t.Fatal("unsealed token")
@@ -40,7 +40,7 @@ func TestProjectHTTPSPermissionsAndSecrets(t *testing.T) {
 	w.owner.must(403, "PUT", base+"/providers", map[string]string{"id": id, "name": "CF"}, nil)
 	w.owner.noCSRF = false
 	w.owner.must(200, "PUT", base+"/providers", map[string]string{"id": id, "name": "Rotated name"}, nil)
-	after, err := h.db.Org(w.orgA).ProjectHTTPS(context.Background(), w.project)
+	after, err := h.db.Org(w.orgA).OrgHTTPS(context.Background())
 	must(t, err)
 	if string(after.Providers[0].Cipher) != string(saved.Providers[0].Cipher) {
 		t.Fatal("blank edit erased token")

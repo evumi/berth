@@ -7,6 +7,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
+	"github.com/evumi/berth/internal/panel/certs"
 	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
@@ -25,6 +26,9 @@ type Error struct {
 	Field   string
 	// RequiredScope is the OAuth scope a bearer token lacked (403 only).
 	RequiredScope string
+	// Candidates lists the ambiguous DNS provider ids for codeAmbiguousProvider, so the client
+	// can offer them to the caller instead of guessing.
+	Candidates []string
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -43,6 +47,12 @@ const (
 	codeUnavailable    = "unavailable"
 	codeNotImplemented = "not_implemented"
 	codeTooLarge       = "too_large"
+	// DNS provider / certificate scope errors (docs/DNS-PROVIDERS-AND-DB-TLS.md §5).
+	codeNoProviderForZone  = "no_provider_for_zone"
+	codeAmbiguousProvider  = "ambiguous_provider"
+	codeSharedNameNotOwned = "shared_name_not_owned"
+	codeCertificatePending = "certificate_pending"
+	codePubliclyTrusted    = "publicly_trusted"
 )
 
 func invalid(field, msg string) error {
@@ -85,7 +95,16 @@ func mapError(err error) *Error {
 	var pst *paneldomain.ErrState
 	var nci *nodecleanup.InputError
 	var oie *oauth.InputError
+	var npz certs.ErrNoProviderForZone
+	var amb certs.ErrAmbiguousProvider
+	var sno certs.ErrSharedNameNotOwned
 	switch {
+	case errors.As(err, &amb):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeAmbiguousProvider, Message: amb.Error(), Candidates: amb.Candidates}
+	case errors.As(err, &npz):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeNoProviderForZone, Message: npz.Error()}
+	case errors.As(err, &sno):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeSharedNameNotOwned, Message: sno.Error()}
 	case errors.As(err, &oie):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: oie.Message, Field: oie.Field}
 	case errors.As(err, &nci):
@@ -133,6 +152,8 @@ type errorBody struct {
 		Field   string `json:"field,omitempty"`
 		// RequiredScope tells the CLI which scope to ask for when it signs in again.
 		RequiredScope string `json:"required_scope,omitempty"`
+		// Candidates is set for codeAmbiguousProvider only.
+		Candidates []string `json:"candidates,omitempty"`
 	} `json:"error"`
 }
 
@@ -162,5 +183,6 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	var b errorBody
 	b.Error.Code, b.Error.Message, b.Error.Field, b.Error.RequiredScope = e.Code, e.Message, e.Field, e.RequiredScope
+	b.Error.Candidates = e.Candidates
 	writeJSON(w, e.Status, b)
 }

@@ -93,7 +93,7 @@ func TestReplacementRefusedKeepsProxyRunning(t *testing.T) {
 		want  string
 	}{
 		{"old agent", func(e *tenv, _ *store.ExternalAccess) {
-			e.o.SetExternalTLSDependencies(filesCapability(false), func(core.Node) string { return "198.51.100.1" })
+			e.o.SetExternalTLSDependencies(filesCapability(false), func(core.Node) string { return "198.51.100.1" }, "", nil)
 		}, "upgrade the agent"},
 		{"allowlist not enforced", func(e *tenv, a *store.ExternalAccess) {
 			a.AllowCIDRs = []string{"203.0.113.0/24"}

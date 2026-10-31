@@ -117,8 +117,12 @@ type importResult struct {
 	Deployment  *core.Deployment   `json:"deployment,omitempty"`
 	Planned     []*compose.Planned `json:"planned,omitempty"`
 	Database    *core.Service      `json:"database,omitempty"`
-	D2          bool               `json:"d2,omitempty"`
-	Warnings    []compose.Warning  `json:"warnings"`
+	// Databases and Bound report a multi-database template install: every "new" database
+	// created (Databases includes Database's own entry too) and every "existing" one bound.
+	Databases []core.Service            `json:"databases,omitempty"`
+	Bound     []templates.BoundDatabase `json:"bound,omitempty"`
+	D2        bool                      `json:"d2,omitempty"`
+	Warnings  []compose.Warning         `json:"warnings"`
 }
 
 func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
@@ -212,12 +216,20 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Variables           map[string]string `json:"variables"`
 		VariableEnvironment string            `json:"variable_environment"`
+		// Databases resolves every one of the template's declared databases whose bind is not
+		// fixed to "new" (templates.Database.Bind), keyed by its env_prefix. Never a host, port
+		// or credential: ServiceID is re-read and re-validated server side (templates.Installer).
+		Databases map[string]templates.DatabaseChoice `json:"databases"`
 	}
 	if r.ContentLength != 0 {
 		if err := decode(w, r, &req, defaultBodyLimit); err != nil {
 			s.writeError(w, r, err)
 			return
 		}
+	}
+	if len(req.Databases) > 64 {
+		s.writeError(w, r, invalid("databases", "too many database choices"))
+		return
 	}
 	fetcher := s.d.TemplateFetcher
 	if fetcher == nil {
@@ -261,7 +273,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	unlock := lockQuota(os.OrgID()) // Install checks the quota and then creates
-	res, err := in.Install(ctx, os.OrgID(), p.ID, s.user(r).ID, tpl, req.Variables, dryRun(r))
+	res, err := in.Install(ctx, os.OrgID(), p.ID, s.user(r).ID, tpl, req.Variables, dryRun(r), req.Databases)
 	unlock()
 	if err != nil {
 		if errors.Is(err, core.ErrConflict) {
@@ -271,7 +283,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if dryRun(r) {
-		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Deployment: res.Deployment})
+		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, Databases: res.Databases, Bound: res.Bound, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Deployment: res.Deployment})
 		return
 	}
 	for _, c := range res.Services {
@@ -284,7 +296,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 	if res.Database != nil {
 		s.audit(r, os, "service.create", "service:"+res.Database.ID, map[string]any{"name": res.Database.Name, "project_id": p.ID, "template": tpl.ID})
 	}
-	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Commit: res.Commit, Deployment: res.Deployment})
+	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, Databases: res.Databases, Bound: res.Bound, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Commit: res.Commit, Deployment: res.Deployment})
 }
 
 // ---------- database services ----------
@@ -419,7 +431,7 @@ func (s *server) databaseView(r *http.Request, os store.OrgStore, svc *core.Serv
 	v := &databaseView{Service: *svc, LinkTo: []string{}, BackupHour: -1}
 	if k, ok := databases.Lookup(svc.Source.DatabaseKind); ok {
 		v.URLKey = k.URLKey
-		v.LinkKeys = databases.LinkKeys(k.Name)
+		v.LinkKeys = databases.LinkKeys(k.Name, "")
 	}
 	links, err := os.ServiceLinks(ctx, svc.ID)
 	if err != nil {

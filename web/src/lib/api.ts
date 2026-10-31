@@ -6,6 +6,7 @@ import type {
   AccountPolicy, MailSettings, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
   ProjectHTTPS,
   CertificateRecord,
+  PlatformOrgsList,
  DatabaseRows,
  DatabaseQueryInput,
  DatabaseQueryResult,
@@ -94,6 +95,7 @@ import type {
   PanelDomainInput,
   PanelDomainState,
   Template,
+  TemplateDatabaseChoice,
   UpdateSettingsInput,
   UpdateStatus,
   User,
@@ -131,6 +133,11 @@ export type ErrorCode =
   | 'database_permission'
   | 'query_timeout'
   | 'network'
+  | 'no_provider_for_zone'
+  | 'ambiguous_provider'
+  | 'shared_name_not_owned'
+  | 'certificate_pending'
+  | 'publicly_trusted'
 
 const KNOWN_CODES = new Set<string>([
   'not_found',
@@ -148,6 +155,11 @@ const KNOWN_CODES = new Set<string>([
   'confirm_required',
   'capability_disabled',
   'write_outcome_unknown',
+  'no_provider_for_zone',
+  'ambiguous_provider',
+  'shared_name_not_owned',
+  'certificate_pending',
+  'publicly_trusted',
   'database_busy',
   'database_permission',
   'query_timeout',
@@ -159,9 +171,11 @@ export class ApiError extends Error {
   readonly code: ErrorCode
   readonly field?: string
   readonly retryAfter?: number
+  /** `ambiguous_provider` only: the DNS provider ids the client may offer to choose from. */
+  readonly candidates?: string[]
   /** False when the response had no JSON error envelope (e.g. a proxy's 502 page). */
   readonly envelope: boolean
-  constructor(status: number, code: ErrorCode, message: string, field?: string, retryAfter?: number, envelope = true) {
+  constructor(status: number, code: ErrorCode, message: string, field?: string, retryAfter?: number, envelope = true, candidates?: string[]) {
     super(message)
     this.name = 'ApiError'
     this.status = status
@@ -169,6 +183,7 @@ export class ApiError extends Error {
     this.field = field
     this.retryAfter = retryAfter
     this.envelope = envelope
+    this.candidates = candidates
   }
 }
 
@@ -271,7 +286,7 @@ async function toApiError(res: Response): Promise<ApiError> {
   const seconds = header === null ? NaN : /^\d+$/.test(header) ? Number(header) : Math.ceil((Date.parse(header) - Date.now()) / 1000)
   const retryAfter = Number.isFinite(seconds) ? Math.max(0, seconds) : undefined
   try {
-    const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string } }
+    const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string; candidates?: string[] } }
     if (body?.error) {
       const code = body.error.code && KNOWN_CODES.has(body.error.code) ? (body.error.code as ErrorCode) : fallback
       return new ApiError(
@@ -280,6 +295,8 @@ async function toApiError(res: Response): Promise<ApiError> {
         body.error.message ?? res.statusText,
         body.error.field || undefined,
         retryAfter,
+        true,
+        body.error.candidates,
       )
     }
   } catch {
@@ -328,14 +345,27 @@ export const api = {
   revokeInvitation: (org: string, invitation: string) => request<void>(`${o(org)}/invitations/${id(invitation)}`, {method: 'DELETE'}),
   inspectInvitation: (body: {org: string; token: string}) => request<InvitationInfo>('/auth/invitations/inspect', {method: 'POST', body}),
   acceptInvitation: (body: {org: string; token: string; name: string; password: string}) => request<{org_id: string}>('/auth/invitations/accept', {method: 'POST', body}),
- setPlatformDNSProvider:(provider_id:string)=>request<ProjectHTTPS>('/platform/https/default-provider',{method:'PUT',body:{provider_id}}),
+ setPlatformDefaultDNSProvider:(provider_id:string)=>request<ProjectHTTPS>('/platform/https/default-provider',{method:'PUT',body:{provider_id}}),
  browseDatabase: (org:string,service:string,environment:string,body:{collection?:string;schema?:string;offset?:number;cursor?:string},signal?:AbortSignal)=>request<DatabaseRows>(`${o(org)}/services/${id(service)}/data`,{method:'POST',query:{environment},body,signal}),
  queryDatabase: (org:string,service:string,environment:string,body:DatabaseQueryInput,signal?:AbortSignal)=>request<DatabaseQueryResult>(`${o(org)}/services/${id(service)}/query`,{method:'POST',query:{environment},body,signal}),
+  // Organization-level HTTPS (new)
+  orgHTTPS: (org: string) => request<ProjectHTTPS>(`${o(org)}/https`),
+  saveOrgDNSProvider: (org: string, body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string }) => request<ProjectHTTPS>(`${o(org)}/https/providers`, { method: 'PUT', body }),
+  testOrgDNSProvider: (org: string, id: string) => request<{ok: boolean}>(`${o(org)}/https/providers/${id}/test`, { method: 'POST' }),
+  requestOrgCertificates: (org: string, provider_id: string | undefined, names: string[], project_id?: string) => request<ProjectHTTPS>(`${o(org)}/https/certificates`, { method: 'POST', body: { provider_id, names, project_id } }),
+  retryOrgCertificate: (org: string, id: string) => request<ProjectHTTPS>(`${o(org)}/https/certificates/${id}/retry`, { method: 'POST' }),
+  // Platform-level HTTPS
   projectHTTPS: (org: string, project: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}`),
   certificateRecords: () => request<List<CertificateRecord>>('/platform/https/records'),
+  platformHTTPS: () => request<ProjectHTTPS>('/platform/https'),
+  setPlatformDNSProvider: (body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string; shared_org_ids?: string[] }) => request<ProjectHTTPS>('/platform/https/providers', { method: 'PUT', body }),
+  testPlatformDNSProvider: (id: string) => request<{ok: boolean}>(`/platform/https/providers/${id}/test`, { method: 'POST' }),
+  setPlatformDBCertificate: (enabled: boolean) => request<{ enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off' }>('/platform/https/db-certificate', { method: 'PUT', body: { enabled } }),
+  platformOrgs: () => request<PlatformOrgsList>('/platform/orgs'),
+  // Legacy project-level HTTPS (deprecated)
   saveDNSProvider: (org: string, project: string, body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string }) => request<ProjectHTTPS>(`${httpsPath(org,project)}/providers`, { method: 'PUT', body }),
   testDNSProvider: (org: string, project: string, id: string) => request<{ok: boolean}>(`${httpsPath(org,project)}/providers/${id}/test`, { method: 'POST' }),
-  requestCertificates: (org: string, project: string, provider_id: string, names: string[]) => request<ProjectHTTPS>(`${httpsPath(org,project)}/certificates`, { method: 'POST', body: { provider_id, names } }),
+  requestCertificates: (org: string, project: string, provider_id: string | undefined, names: string[]) => request<ProjectHTTPS>(`${httpsPath(org,project)}/certificates`, { method: 'POST', body: { provider_id, names } }),
   retryProjectCertificate: (org: string, project: string, id: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}/certificates/${id}/retry`, { method: 'POST' }),
 
   // Auth and account
@@ -666,10 +696,17 @@ export const api = {
 
   // Templates and compose (dry_run: plan without writing)
   templates: () => list<Template>('/templates'),
-  installTemplate: (org: string, project: string, template: string, variables: Record<string, string>, dryRun: boolean) =>
+  installTemplate: (
+    org: string,
+    project: string,
+    template: string,
+    variables: Record<string, string>,
+    dryRun: boolean,
+    databases?: Record<string, TemplateDatabaseChoice>,
+  ) =>
     request<ImportResult>(`${o(org)}/projects/${id(project)}/templates/${id(template)}`, {
       method: 'POST',
-      body: { variables },
+      body: { variables, databases },
       query: { dry_run: dryRun ? 1 : undefined },
     }),
   importCompose: (org: string, project: string, body: { compose_yaml: string; repo_url?: string; branch?: string }, dryRun: boolean) =>
@@ -708,13 +745,16 @@ export const api = {
   /** Decrypts the database's credentials (audited, rate limited). Never cache the result. */
   revealCredentials: (org: string, service: string, environment?: string) =>
     request<DatabaseCredentials>(`${o(org)}/services/${id(service)}/connection/reveal`, { method: 'POST', query: { environment } }),
-  putExternalAccess: async (org: string, service: string, body: ExternalAccessInput) => {
+  putExternalAccess: async (org: string, service: string, body: ExternalAccessInput & { tls_issuer?: 'self_signed' | 'platform' }) => {
     const r = await request<ExternalAccessResult>(`${o(org)}/services/${id(service)}/external-access`, { method: 'PUT', body })
     return { ...r, connection: normConnection(r.connection), warnings: r.warnings ?? [] }
   },
   /** The database server's CA certificate (PEM). Public material, but still not worth caching across services. */
   externalCaCertificate: (org: string, service: string) =>
     request<string>(`${o(org)}/services/${id(service)}/external-access/ca.pem`, { text: true }),
+  /** Check DNS resolution for platform-issued external access certificate. */
+  checkExternalAccessDNS: (org: string, service: string) =>
+    request<{ host: string; expected: string[]; actual: string[]; ok: boolean }>(`${o(org)}/services/${id(service)}/external-access/dns-check`, { method: 'POST' }),
 
   // Backups
   backups: (org: string, service: string) => list<Backup>(`${o(org)}/services/${id(service)}/backups`, { limit: 50 }),

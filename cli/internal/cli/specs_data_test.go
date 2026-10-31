@@ -7,7 +7,9 @@ var dataCases = []specCase{
 	{spec: "database reveal", args: []string{"database", "reveal", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/connection/reveal"},
 	{spec: "database external-access", args: []string{"database", "external-access", "--org", "org_1", "--service", "svc_1", "--enabled", "--port", "25432", "--allow-cidrs", "1.2.3.0/24,10.0.0.0/8", "--tls"}, method: "PUT", uri: svc + "/external-access", body: `{"enabled":true,"port":25432,"allow_cidrs":["1.2.3.0/24","10.0.0.0/8"],"tls":true}`},
 	{spec: "database external-access", args: []string{"database", "external-access", "--org", "org_1", "--service", "svc_1", "--enabled=false"}, method: "PUT", uri: svc + "/external-access", body: `{"enabled":false}`},
+	{spec: "database external-access", args: []string{"database", "external-access", "--org", "org_1", "--service", "svc_1", "--enabled", "--tls-issuer", "platform"}, method: "PUT", uri: svc + "/external-access", body: `{"enabled":true,"tls_issuer":"platform"}`},
 	{spec: "database ca", args: []string{"database", "ca", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/external-access/ca.pem"},
+	{spec: "database external-dns-check", args: []string{"database", "external-dns-check", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/external-access/dns-check"},
 	{spec: "database members", args: []string{"database", "members", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/members"},
 	{spec: "database browse", args: []string{"database", "browse", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "POST", uri: svc + "/data?environment=env_1", body: `{}`},
 	{spec: "database browse", args: []string{"database", "browse", "--org", "org_1", "--service", "svc_1", "--collection", "users", "--offset", "40"}, method: "POST", uri: svc + "/data", body: `{"collection":"users","offset":40}`},
@@ -43,6 +45,7 @@ var dataCases = []specCase{
 
 	// validation
 	{args: []string{"database", "external-access", "--org", "org_1", "--service", "svc_1", "--port", "1"}, errContains: "--enabled"},
+	{args: []string{"database", "external-access", "--org", "org_1", "--service", "svc_1", "--enabled", "--tls-issuer", "nope"}, errContains: "--tls-issuer must be self_signed or platform"},
 	{args: []string{"database", "query", "--org", "org_1", "--service", "svc_1"}, errContains: "--sql is required"},
 	{args: []string{"cron", "create", "--org", "org_1", "--project", "prj_1", "--service", "svc_1", "--name", "n", "--schedule", "@daily"}, errContains: "--command or --path is required"},
 	{args: []string{"cron", "create", "--org", "org_1", "--project", "prj_1", "--service", "svc_1", "--name", "n", "--schedule", "@daily", "--command", "a", "--path", "/b"}, errContains: "exclusive"},

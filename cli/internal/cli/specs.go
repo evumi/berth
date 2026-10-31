@@ -27,7 +27,7 @@ var nounUse = map[string]string{
 	"api-token":   "Project API tokens for the Cloudflare-compatible queue API",
 	"github":      "GitHub App connections of an organization",
 	"registry":    "Image registry pull credentials",
-	"https":       "Project HTTPS certificates and DNS providers",
+	"https":       "Organization HTTPS certificates and DNS providers (project-scoped commands are deprecated)",
 	"node":        "Nodes (platform admin): list, scheduling, drain, offline, panel endpoints",
 	"platform":    "Platform settings (admin): accounts, mail, GitHub App, HTTPS, node cleanup, panel domain",
 	"update":      "Panel and agent self-update (platform admin)",

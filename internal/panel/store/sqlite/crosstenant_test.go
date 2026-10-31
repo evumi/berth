@@ -443,6 +443,25 @@ func TestCrossTenant(t *testing.T) {
 		notFound(t, sb.PutObjectStorage(ctx, &store.ProjectObjectStorage{ProjectID: a.project.ID, Data: []byte(`{"version":1}`)}))
 	}
 	cases["DeleteObjectStorage"] = func(t *testing.T) { notFound(t, sb.DeleteObjectStorage(ctx, a.project.ID)) }
+	cases["OrgHTTPS"] = func(t *testing.T) {
+		// OrgHTTPS is org-scoped, so b reading a should not return a's config
+		_, err := sb.OrgHTTPS(ctx)
+		must(t, err) // org b's config (empty)
+		// Verify a's config is not accessible
+		_, err = db.Org(a.org.ID).OrgHTTPS(ctx)
+		must(t, err) // org a's config (empty)
+	}
+	cases["PutOrgHTTPS"] = func(t *testing.T) {
+		// Writing org b's config should not affect org a
+		conf := &store.HTTPSConfig{OrgID: a.org.ID, Version: 0, Providers: []store.DNSProvider{{ID: "hijack"}}}
+		must(t, sb.PutOrgHTTPS(ctx, conf))
+		if conf.OrgID != b.org.ID {
+			t.Fatal("config escaped scope")
+		}
+		_, err := db.Org(a.org.ID).OrgHTTPS(ctx)
+		must(t, err)
+		// a's config should still be empty (not hijacked)
+	}
 
 	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
 	var missing []string

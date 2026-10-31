@@ -14,13 +14,25 @@ var githubCases = []specCase{
 	{spec: "registry update", args: []string{"registry", "update", "--org", "org_1", "--credential", "cred_1", "--data-file", "@FILE@"}, file: `{"name":"ghcr","registry":"ghcr.io","username":"u2","password":"p2"}`, method: "PUT", uri: org + "/registry-credentials/cred_1", body: `{"name":"ghcr","registry":"ghcr.io","username":"u2","password":"p2"}`},
 	{spec: "registry delete", args: []string{"registry", "delete", "--org", "org_1", "--credential", "cred_1"}, method: "DELETE", uri: org + "/registry-credentials/cred_1"},
 
-	{spec: "https status", args: []string{"https", "status", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: prj + "/https"},
-	{spec: "https provider", args: []string{"https", "provider", "--org", "org_1", "--project", "prj_1", "--name", "cf", "--kind", "cloudflare", "--token", "t"}, method: "PUT", uri: prj + "/https/providers", body: `{"name":"cf","kind":"cloudflare","token":"t"}`},
-	{spec: "https provider-test", args: []string{"https", "provider-test", "--org", "org_1", "--project", "prj_1", "--provider", "prov_1"}, method: "POST", uri: prj + "/https/providers/prov_1/test"},
-	{spec: "https request", args: []string{"https", "request", "--org", "org_1", "--project", "prj_1", "--provider", "prov_1", "--names", "a.example.com,b.example.com"}, method: "POST", uri: prj + "/https/certificates", body: `{"provider_id":"prov_1","names":["a.example.com","b.example.com"]}`},
-	{spec: "https retry", args: []string{"https", "retry", "--org", "org_1", "--project", "prj_1", "--certificate", "cert_1"}, method: "POST", uri: prj + "/https/certificates/cert_1/retry"},
+	// ---- organization https ----
+	{spec: "https get", args: []string{"https", "get", "--org", "org_1"}, method: "GET", uri: org + "/https/"},
+	{spec: "https provider-set", args: []string{"https", "provider-set", "--org", "org_1", "--name", "cf", "--kind", "cloudflare", "--token", "t"}, method: "PUT", uri: org + "/https/providers", body: `{"name":"cf","kind":"cloudflare","token":"t"}`},
+	{spec: "https provider-set", args: []string{"https", "provider-set", "--org", "org_1", "--name", "cf", "--kind", "cloudflare", "--token-file", "@FILE@"}, file: "t-from-file", method: "PUT", uri: org + "/https/providers", body: `{"name":"cf","kind":"cloudflare","token":"t-from-file"}`},
+	{spec: "https provider-test", args: []string{"https", "provider-test", "--org", "org_1", "--provider", "prov_1"}, method: "POST", uri: org + "/https/providers/prov_1/test"},
+	{spec: "https request", args: []string{"https", "request", "--org", "org_1", "--provider", "prov_1", "--names", "a.example.com,b.example.com"}, method: "POST", uri: org + "/https/certificates", body: `{"provider_id":"prov_1","names":["a.example.com","b.example.com"]}`},
+	{spec: "https request", args: []string{"https", "request", "--org", "org_1", "--names", "a.example.com", "--project", "prj_1"}, method: "POST", uri: org + "/https/certificates", body: `{"names":["a.example.com"],"project_id":"prj_1"}`},
+	{spec: "https retry", args: []string{"https", "retry", "--org", "org_1", "--certificate", "cert_1"}, method: "POST", uri: org + "/https/certificates/cert_1/retry"},
+
+	// ---- deprecated: per-project alias ----
+	{spec: "https project-status", args: []string{"https", "project-status", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: prj + "/https"},
+	{spec: "https project-provider", args: []string{"https", "project-provider", "--org", "org_1", "--project", "prj_1", "--name", "cf", "--kind", "cloudflare", "--token", "t"}, method: "PUT", uri: prj + "/https/providers", body: `{"name":"cf","kind":"cloudflare","token":"t"}`},
+	{spec: "https project-provider-test", args: []string{"https", "project-provider-test", "--org", "org_1", "--project", "prj_1", "--provider", "prov_1"}, method: "POST", uri: prj + "/https/providers/prov_1/test"},
+	{spec: "https project-request", args: []string{"https", "project-request", "--org", "org_1", "--project", "prj_1", "--provider", "prov_1", "--names", "a.example.com,b.example.com"}, method: "POST", uri: prj + "/https/certificates", body: `{"provider_id":"prov_1","names":["a.example.com","b.example.com"]}`},
+	{spec: "https project-retry", args: []string{"https", "project-retry", "--org", "org_1", "--project", "prj_1", "--certificate", "cert_1"}, method: "POST", uri: prj + "/https/certificates/cert_1/retry"},
 
 	// validation
-	{args: []string{"https", "request", "--org", "org_1", "--project", "prj_1", "--provider", "prov_1"}, errContains: "--names is required"},
+	{args: []string{"https", "request", "--org", "org_1", "--provider", "prov_1"}, errContains: "--names is required"},
+	{args: []string{"https", "provider-set", "--org", "org_1", "--name", "cf", "--kind", "cloudflare", "--token", "t", "--token-file", "@FILE@"}, file: "t2", errContains: "--token and --token-file are exclusive"},
+	{args: []string{"https", "project-request", "--org", "org_1", "--project", "prj_1", "--provider", "prov_1"}, errContains: "--names is required"},
 	{args: []string{"github", "disconnect", "--org", "org_1"}, errContains: "--installation"},
 }

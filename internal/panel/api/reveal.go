@@ -140,7 +140,11 @@ func (s *server) revealCredentials(w http.ResponseWriter, r *http.Request) {
 	if e := conn.External; e.Enabled && e.Host != "" && e.Port > 0 {
 		v.ExternalURL = databases.URLAt(kind, e.Host, e.Port, c)
 		if e.TLS {
-			v.ExternalURL = dbexternal.TLSURL(kind, v.ExternalURL)
+			if e.TLSIssuer == tlsIssuerPlatform {
+				v.ExternalURL = platformTLSURL(kind, v.ExternalURL)
+			} else {
+				v.ExternalURL = dbexternal.TLSURL(kind, v.ExternalURL)
+			}
 		}
 	}
 	// Who saw which database's credentials, never the values.

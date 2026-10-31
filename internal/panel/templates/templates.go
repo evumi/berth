@@ -48,14 +48,37 @@ type Variable struct {
 	Required    bool    `yaml:"required,omitempty" json:"required"`
 }
 
-// Database is the template's managed database. Its credentials are available to the compose
-// file as ${DB_HOST}, ${DB_PORT}, ${DB_USER}, ${DB_PASSWORD}, ${DB_NAME} and ${DB_URL}.
+// Database is one of the template's managed databases. A "new" bind gets its credentials baked
+// into the compose file at install time, exactly as before this field existed: ${DB_HOST},
+// ${DB_PORT}, ${DB_USER}, ${DB_PASSWORD}, ${DB_NAME} and ${DB_URL} for the legacy singular
+// `database` field (EnvPrefix defaults to DB there), or ${<EnvPrefix>_HOST} etc for a `databases`
+// entry. An "existing" bind never bakes anything into compose: the application receives the
+// same keys as ordinary ServiceLink variables instead (databases.LinkExisting), so they keep
+// following the bound database (its host, and for redis its shared password) across
+// redeployments. See docs/ARCHITECTURE.md "template databases".
 type Database struct {
 	Name     string   `yaml:"name" json:"name"`
 	Kind     string   `yaml:"kind" json:"kind"`
 	Replicas int      `yaml:"replicas,omitempty" json:"replicas,omitempty"`
 	LinkTo   []string `yaml:"link_to" json:"link_to"`
+	// EnvPrefix is the compose/variable prefix (${PREFIX_HOST}, ...). Unique within the
+	// template; must not clash with a declared variable or project_variable key. Required in
+	// `databases`; defaults to DB for the legacy singular `database` field.
+	EnvPrefix string `yaml:"env_prefix,omitempty" json:"env_prefix,omitempty"`
+	// Bind is "new" (install always creates a fresh database), "existing" (install must bind
+	// one of the project's existing databases of the same kind) or "either" (the caller chooses
+	// at install time). Default "new". Only postgres and redis support "existing"/"either" in
+	// this release; any other kind is refused at catalog load/validation time.
+	Bind string `yaml:"bind,omitempty" json:"bind,omitempty"`
 }
+
+// bindModes are the valid Database.Bind values.
+var bindModes = map[string]bool{"new": true, "existing": true, "either": true}
+
+// envPrefixPattern is every legal Database.EnvPrefix: an uppercase identifier, so it never
+// collides with a lowercase/mixed-case compose environment key by accident and reads clearly
+// next to the generated _HOST/_PORT/... suffixes.
+var envPrefixPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,30}$`)
 
 // DuckDB gives one compose service an embedded DuckDB database (core.Service.DuckDB). R2
 // names the template variables that hold the bucket settings: when the bucket variable is
@@ -93,19 +116,27 @@ type Rollout struct {
 
 // Template is one catalog entry.
 type Template struct {
-	ID             string             `yaml:"id" json:"id"`
-	Kind           string             `yaml:"kind,omitempty" json:"kind"`
-	Repo           string             `yaml:"repo,omitempty" json:"repo,omitempty"`
-	Branch         string             `yaml:"branch,omitempty" json:"branch,omitempty"`
-	Subdir         string             `yaml:"subdir,omitempty" json:"subdir,omitempty"`
-	WorkerDatabase string             `yaml:"worker_database,omitempty" json:"worker_database,omitempty"`
-	Name           string             `yaml:"name" json:"name"`
-	Description    Text               `yaml:"description" json:"description"`
-	Icon           string             `yaml:"icon" json:"icon"`
-	Website        string             `yaml:"website" json:"website,omitempty"`
-	Database       *Database          `yaml:"database,omitempty" json:"database,omitempty"`
-	DuckDB         *DuckDB            `yaml:"duckdb,omitempty" json:"duckdb,omitempty"`
-	Rollouts       map[string]Rollout `yaml:"rollouts,omitempty" json:"rollouts,omitempty"`
+	ID             string `yaml:"id" json:"id"`
+	Kind           string `yaml:"kind,omitempty" json:"kind"`
+	Repo           string `yaml:"repo,omitempty" json:"repo,omitempty"`
+	Branch         string `yaml:"branch,omitempty" json:"branch,omitempty"`
+	Subdir         string `yaml:"subdir,omitempty" json:"subdir,omitempty"`
+	WorkerDatabase string `yaml:"worker_database,omitempty" json:"worker_database,omitempty"`
+	Name           string `yaml:"name" json:"name"`
+	Description    Text   `yaml:"description" json:"description"`
+	Icon           string `yaml:"icon" json:"icon"`
+	Website        string `yaml:"website" json:"website,omitempty"`
+	// Database is the legacy single-database field (compose templates only, or a Git template's
+	// D2 database); Databases is the current, possibly-multiple form. A template declares one or
+	// the other, never both (load rejects it). After a template is loaded, a compose template's
+	// Databases is always populated (the legacy field normalizes into a one-entry Databases with
+	// EnvPrefix DB and Bind new); installers read only Databases. A Git template's D2 database
+	// stays in Database alone (git.go's own, unchanged, single-libsql-database rule); Databases
+	// is always empty there.
+	Database  *Database          `yaml:"database,omitempty" json:"database,omitempty"`
+	Databases []Database         `yaml:"databases,omitempty" json:"databases,omitempty"`
+	DuckDB    *DuckDB            `yaml:"duckdb,omitempty" json:"duckdb,omitempty"`
+	Rollouts  map[string]Rollout `yaml:"rollouts,omitempty" json:"rollouts,omitempty"`
 	// ProjectVariables are lifted from Compose into production's project scope.
 	ProjectVariables []string   `yaml:"project_variables,omitempty" json:"project_variables,omitempty"`
 	Variables        []Variable `yaml:"variables" json:"variables"`
@@ -194,8 +225,8 @@ func load(fsys fs.FS) ([]Template, error) {
 				return nil, fmt.Errorf("template %s: variable %s: unknown generator %q", t.ID, v.Key, v.Generate)
 			}
 		}
-		if t.Database != nil && !databases.ValidKind(t.Database.Kind) {
-			return nil, fmt.Errorf("template %s: unknown database kind %q", t.ID, t.Database.Kind)
+		if err := normalizeDatabases(&t); err != nil {
+			return nil, fmt.Errorf("template %s: %w", t.ID, err)
 		}
 		var doc struct {
 			Services map[string]any `yaml:"services"`
@@ -207,11 +238,6 @@ func load(fsys fs.FS) ([]Template, error) {
 			t.Services = append(t.Services, s)
 		}
 		sort.Strings(t.Services)
-		if t.Database != nil && (t.Database.Replicas < 0 || t.Database.Replicas > databases.MaxMembers ||
-			(t.Database.Replicas > 1 && !databases.Clustered(t.Database.Kind)) ||
-			(t.Database.Kind == "mongodb" && t.Database.Replicas == 2)) {
-			return nil, fmt.Errorf("template %s: invalid database replicas", t.ID)
-		}
 		for name, r := range t.Rollouts {
 			if _, ok := doc.Services[name]; !ok {
 				return nil, fmt.Errorf("template %s: rollout service %s is missing", t.ID, name)
@@ -236,6 +262,85 @@ func load(fsys fs.FS) ([]Template, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+// normalizeDatabases folds the legacy singular Database into Databases (so every installer
+// reads only Databases, for a compose template) and validates every entry: kind, replicas
+// (unchanged from before Databases existed), a unique, non-clashing EnvPrefix, and a supported
+// Bind. A Git template keeps its own single-Database (D2) path entirely unchanged (git.go);
+// Databases must be empty there and this never touches t.Database.
+func normalizeDatabases(t *Template) error {
+	if t.Database != nil && len(t.Databases) > 0 {
+		return fmt.Errorf("database and databases cannot both be set: %w", core.ErrInvalid)
+	}
+	if t.Kind == "git" {
+		if len(t.Databases) > 0 {
+			return fmt.Errorf("git templates use database (D2), not databases: %w", core.ErrInvalid)
+		}
+		return nil // git.go's validateKind already validated the single Database (D2) rule.
+	}
+	if t.Database != nil {
+		d := *t.Database
+		if d.EnvPrefix == "" {
+			d.EnvPrefix = "DB"
+		}
+		if d.Bind == "" {
+			d.Bind = "new"
+		}
+		t.Databases = []Database{d}
+	}
+	if len(t.Databases) == 0 {
+		return nil
+	}
+	known := map[string]bool{}
+	for _, v := range t.Variables {
+		known[v.Key] = true
+	}
+	for _, k := range t.ProjectVariables {
+		known[k] = true
+	}
+	seenName, seenPrefix := map[string]bool{}, map[string]bool{}
+	for i := range t.Databases {
+		d := &t.Databases[i]
+		if d.Name == "" || seenName[d.Name] {
+			return fmt.Errorf("database %d: missing or duplicate name: %w", i, core.ErrInvalid)
+		}
+		seenName[d.Name] = true
+		if !databases.ValidKind(d.Kind) {
+			return fmt.Errorf("database %s: unknown database kind %q", d.Name, d.Kind)
+		}
+		if d.Replicas < 0 || d.Replicas > databases.MaxMembers ||
+			(d.Replicas > 1 && !databases.Clustered(d.Kind)) ||
+			(d.Kind == "mongodb" && d.Replicas == 2) {
+			return fmt.Errorf("database %s: invalid replicas: %w", d.Name, core.ErrInvalid)
+		}
+		if d.Bind == "" {
+			d.Bind = "new"
+		}
+		if !bindModes[d.Bind] {
+			return fmt.Errorf("database %s: bind must be new, existing or either: %w", d.Name, core.ErrInvalid)
+		}
+		if d.Bind != "new" && d.Kind != "postgres" && d.Kind != "redis" {
+			return fmt.Errorf("database %s: binding an existing %s database is not supported yet; only postgres and redis: %w", d.Name, d.Kind, core.ErrInvalid)
+		}
+		if d.EnvPrefix == "" || !envPrefixPattern.MatchString(d.EnvPrefix) {
+			return fmt.Errorf("database %s: env_prefix must be an uppercase identifier: %w", d.Name, core.ErrInvalid)
+		}
+		if seenPrefix[d.EnvPrefix] {
+			return fmt.Errorf("duplicate env_prefix %q: %w", d.EnvPrefix, core.ErrInvalid)
+		}
+		seenPrefix[d.EnvPrefix] = true
+		if known[d.EnvPrefix] {
+			return fmt.Errorf("env_prefix %q clashes with a declared variable: %w", d.EnvPrefix, core.ErrInvalid)
+		}
+		suffixes := []string{"_HOST", "_PORT", "_USER", "_PASSWORD", "_NAME", "_URL", "_DB"}
+		for _, suffix := range suffixes {
+			if known[d.EnvPrefix+suffix] {
+				return fmt.Errorf("env_prefix %q clashes with declared variable %s: %w", d.EnvPrefix, d.EnvPrefix+suffix, core.ErrInvalid)
+			}
+		}
+	}
+	return nil
 }
 
 func validateDuckDB(t *Template) error {
@@ -385,6 +490,23 @@ type Installer struct {
 	Fetcher Fetcher
 }
 
+// DatabaseChoice is how the caller resolves one of a template's declared Databases whose Bind
+// is not fixed to "new": Mode is "new" or "existing" (required when Bind is "existing"; for
+// "either" it defaults to "new" when omitted, keeping a caller that does not know about binding
+// working exactly like a fixed "new" database); ServiceID names the existing database service
+// to bind when Mode is "existing". Keyed by Database.EnvPrefix.
+type DatabaseChoice struct {
+	Mode      string `json:"mode"`
+	ServiceID string `json:"service_id,omitempty"`
+}
+
+// BoundDatabase is one of the template's databases the install bound to an existing service
+// instead of creating (never deleted or deployed by this install).
+type BoundDatabase struct {
+	EnvPrefix string `json:"env_prefix"`
+	ServiceID string `json:"service_id"`
+}
+
 // Result is what an install creates (or would create, in a dry run). A Git template with D2
 // reports D2 instead of a Database service.
 type Result struct {
@@ -396,74 +518,162 @@ type Result struct {
 	Commit      string             `json:"commit,omitempty"`
 	Deployment  *core.Deployment   `json:"deployment,omitempty"`
 	Planned     []*compose.Planned `json:"planned,omitempty"`
-	Database    *core.Service      `json:"database,omitempty"`
-	D2          bool               `json:"d2,omitempty"`
-	Warnings    []compose.Warning  `json:"warnings"`
+	// Database is the first newly created database, kept for callers that only know about a
+	// single database; Databases lists every one a "new" bind created, in template order.
+	Database  *core.Service  `json:"database,omitempty"`
+	Databases []core.Service `json:"databases,omitempty"`
+	// Bound lists the template's "existing" binds: never created, never deleted or deployed by
+	// this install.
+	Bound    []BoundDatabase   `json:"bound,omitempty"`
+	D2       bool              `json:"d2,omitempty"`
+	Warnings []compose.Warning `json:"warnings"`
 }
 
-// Plan resolves variables, generates database credentials and parses the compose file. It
-// returns the plan, the database service (not yet stored) and its production credentials.
-func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, projectID string, given map[string]string) (*compose.Plan, *core.Service, *databases.Credentials, error) {
+// plannedDB is one of a template's Databases resolved to a concrete install action: service
+// (and creds) set for a "new" bind, existing set for an "existing" bind, never both.
+type plannedDB struct {
+	spec     Database
+	service  *core.Service
+	creds    *databases.Credentials
+	existing *core.Service
+}
+
+// resolveDatabases turns t.Databases into concrete actions, validating every choice the caller
+// made for a database whose Bind is not fixed to "new": the chosen service is a database, in
+// this org (os is already org-scoped) and project, and of the declared kind. It never trusts a
+// client-supplied host, port or credential: only a service id, re-read from the store.
+func (in *Installer) resolveDatabases(ctx context.Context, os store.OrgStore, t *Template, projectID string, choices map[string]DatabaseChoice) ([]plannedDB, error) {
+	out := make([]plannedDB, 0, len(t.Databases))
+	for _, d := range t.Databases {
+		mode := d.Bind
+		if d.Bind == "either" {
+			mode = "new"
+			if c, ok := choices[d.EnvPrefix]; ok && c.Mode != "" {
+				mode = c.Mode
+			}
+		}
+		switch mode {
+		case "new":
+			out = append(out, plannedDB{spec: d})
+		case "existing":
+			if d.Kind != "postgres" && d.Kind != "redis" {
+				// Unreachable: normalizeDatabases already refused this at catalog load time.
+				return nil, &InputError{"databases." + d.EnvPrefix, "binding an existing " + d.Kind + " database is not supported"}
+			}
+			c, ok := choices[d.EnvPrefix]
+			if !ok || c.ServiceID == "" {
+				return nil, &InputError{"databases." + d.EnvPrefix, "database " + d.EnvPrefix + " must bind an existing " + d.Kind + " service (service_id)"}
+			}
+			svc, err := os.Service(ctx, c.ServiceID)
+			if err != nil {
+				return nil, err
+			}
+			if svc.ProjectID != projectID {
+				return nil, &InputError{"databases." + d.EnvPrefix, "the selected service is not in this project"}
+			}
+			if !databases.IsDatabase(svc) {
+				return nil, &InputError{"databases." + d.EnvPrefix, "the selected service is not a database"}
+			}
+			if svc.Source.DatabaseKind != d.Kind {
+				return nil, &InputError{"databases." + d.EnvPrefix, "the selected service is not a " + d.Kind + " database"}
+			}
+			out = append(out, plannedDB{spec: d, existing: svc})
+		default:
+			return nil, &InputError{"databases." + d.EnvPrefix, "mode must be new or existing"}
+		}
+	}
+	return out, nil
+}
+
+// plan resolves variables, generates credentials for every "new" database, parses the compose
+// file and returns one plannedDB per declared database. A "new" database's credentials are
+// baked into compose (${<EnvPrefix>_...}), exactly as before this supported more than one
+// database; an "existing" (bound) database contributes nothing to compose (its variables are
+// never baked in: see databases.LinkExisting and ARCHITECTURE "template databases"), so any
+// ${<EnvPrefix>_...} reference in the file resolves to an empty string with a warning until
+// Install sets the real, live values afterward through the ordinary ServiceLink mechanism.
+func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, projectID string, given map[string]string, choices map[string]DatabaseChoice) (*compose.Plan, []plannedDB, error) {
 	vars, err := t.Resolve(given)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	env := map[string]string{}
 	for k, v := range vars {
 		env[k] = v
 	}
-	var db *core.Service
-	var creds *databases.Credentials
-	if t.Database != nil {
-		org, err := os.Get(ctx)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		k, _ := databases.Lookup(t.Database.Kind)
-		db = &core.Service{ID: ids.NewService(org.Slug), Name: t.Database.Name, Slug: compose.Slugify(t.Database.Name), ProjectID: projectID,
-			Source: core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name}}
-		db.Resources.MemoryMB = k.MemoryMB
-		db.Replicas = t.Database.Replicas
-		db.Defaults()
-		if err := databases.Normalize(db); err != nil {
-			return nil, nil, nil, err
-		}
-		if in.ValidateDatabase != nil {
-			if err := in.ValidateDatabase(db); err != nil {
-				return nil, nil, nil, err
-			}
-		}
-		c := databases.Generate(k.Name)
-		creds = &c
+	resolved, err := in.resolveDatabases(ctx, os, t, projectID, choices)
+	if err != nil {
+		return nil, nil, err
+	}
+	var org *core.Org
+	var prodHost func(serviceID string) (string, error)
+	if len(resolved) > 0 {
 		environments, err := os.Environments(ctx, projectID)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		host := ""
+		prodEnvID := ""
 		for _, environment := range environments {
 			if environment.Kind == core.EnvProduction {
-				// The database is only planned here, so no persisted DNS identity or live alias exists.
-				// Its legacy address remains registered after the first deployment too.
-				host = core.ServiceHostname(db.ID, environment.ID)
+				prodEnvID = environment.ID
 				break
 			}
 		}
-		if host == "" {
-			return nil, nil, nil, fmt.Errorf("project has no production environment: %w", core.ErrNotFound)
+		if prodEnvID == "" {
+			return nil, nil, fmt.Errorf("project has no production environment: %w", core.ErrNotFound)
 		}
-		env["DB_HOST"], env["DB_PORT"], env["DB_USER"], env["DB_PASSWORD"], env["DB_NAME"] = host, strconv.Itoa(k.Port), c.User, c.Password, c.Database
-		env["DB_URL"] = databases.URL(k.Name, host, c)
+		prodHost = func(serviceID string) (string, error) {
+			// The database is only planned here, so no persisted DNS identity or live alias
+			// exists yet. Its legacy address remains registered after the first deployment too.
+			return core.ServiceHostname(serviceID, prodEnvID), nil
+		}
+	}
+	for i := range resolved {
+		pd := &resolved[i]
+		if pd.existing != nil {
+			continue
+		}
+		if org == nil {
+			o, err := os.Get(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			org = o
+		}
+		k, _ := databases.Lookup(pd.spec.Kind)
+		db := &core.Service{ID: ids.NewService(org.Slug), Name: pd.spec.Name, Slug: compose.Slugify(pd.spec.Name), ProjectID: projectID,
+			Source: core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name}}
+		db.Resources.MemoryMB = k.MemoryMB
+		db.Replicas = pd.spec.Replicas
+		db.Defaults()
+		if err := databases.Normalize(db); err != nil {
+			return nil, nil, err
+		}
+		if in.ValidateDatabase != nil {
+			if err := in.ValidateDatabase(db); err != nil {
+				return nil, nil, err
+			}
+		}
+		c := databases.Generate(k.Name)
+		host, err := prodHost(db.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		p := pd.spec.EnvPrefix
+		env[p+"_HOST"], env[p+"_PORT"], env[p+"_USER"], env[p+"_PASSWORD"], env[p+"_NAME"] = host, strconv.Itoa(k.Port), c.User, c.Password, c.Database
+		env[p+"_URL"] = databases.URL(k.Name, host, c)
+		pd.service, pd.creds = db, &c
 	}
 	plan, err := compose.Parse(ctx, []byte(t.Compose), compose.Options{Env: env})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	for _, p := range plan.Services {
 		if r, ok := t.Rollouts[p.ComposeName]; ok {
 			if t.ID == "evumi" && r.VolumeOverlap {
 				values := p.Values()
 				if vars["EVUMI_VERSION"] != "0.2.12" || duckdb.ValidateHandoffSettings(values) != nil {
-					return nil, nil, nil, &InputError{"variables", "Evumi overlap requires reviewed release 0.2.12, handoff enabled, a compatibility identifier, bootstrap 0 or 1, and an internal secret of at least 32 characters"}
+					return nil, nil, &InputError{"variables", "Evumi overlap requires reviewed release 0.2.12, handoff enabled, a compatibility identifier, bootstrap 0 or 1, and an internal secret of at least 32 characters"}
 				}
 			}
 			p.Service.VolumeOverlap = r.VolumeOverlap
@@ -473,52 +683,96 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 			}
 			p.Service.Defaults()
 			if p.Service.Strategy != r.Strategy {
-				return nil, nil, nil, fmt.Errorf("template %s: rollout for %s needs volume_overlap: %w", t.ID, p.ComposeName, core.ErrInvalid)
+				return nil, nil, fmt.Errorf("template %s: rollout for %s needs volume_overlap: %w", t.ID, p.ComposeName, core.ErrInvalid)
 			}
 		}
 	}
 	if err := t.applyDuckDB(plan, vars); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	if err := in.Importer.Check(ctx, os, projectID, plan); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	if db != nil {
+	var existingServices []core.Service
+	for i := range resolved {
+		db := resolved[i].service
+		if db == nil {
+			continue
+		}
 		for _, p := range plan.Services {
 			if p.Service.Slug == db.Slug {
-				return nil, nil, nil, fmt.Errorf("template %s: database name clashes with a service: %w", t.ID, core.ErrInvalid)
+				return nil, nil, fmt.Errorf("template %s: database name clashes with a service: %w", t.ID, core.ErrInvalid)
 			}
 		}
-		existing, err := os.Services(ctx, projectID)
-		if err != nil {
-			return nil, nil, nil, err
+		if existingServices == nil {
+			if existingServices, err = os.Services(ctx, projectID); err != nil {
+				return nil, nil, err
+			}
 		}
-		for _, s := range existing {
+		for _, s := range existingServices {
 			if s.Slug == db.Slug {
-				return nil, nil, nil, &compose.Error{Problems: []compose.Problem{{Service: db.Name, Message: "a service named " + db.Slug + " already exists in the project"}}}
+				return nil, nil, &compose.Error{Problems: []compose.Problem{{Service: db.Name, Message: "a service named " + db.Slug + " already exists in the project"}}}
 			}
 		}
 	}
-	return plan, db, creds, nil
+	return plan, resolved, nil
+}
+
+// linkToPlanIndices returns, for each name in names, the plan.Services indices whose compose
+// name or slug matches - the same predicate Install uses after Apply to match LinkTo against
+// the created services, applied here before Apply against the plan itself. compose.Importer.Apply
+// returns created services in plan order, so a given index means the same service either way;
+// this lets Install resolve which plan entries a database bind will land on before the services
+// it binds to actually exist, which PrepareLinkExistingPostgres needs (see Install).
+func linkToPlanIndices(plan *compose.Plan, names []string) []int {
+	var idx []int
+	for _, name := range names {
+		for i, p := range plan.Services {
+			if p.Service.Source.ComposeService == name || p.Service.Slug == compose.Slugify(name) {
+				idx = append(idx, i)
+			}
+		}
+	}
+	return idx
+}
+
+// pendingBind is one database-bind match (a plannedDB with Bind=existing, matched to one
+// plan.Services entry by LinkTo) that Install resolves before its write transaction starts.
+// prepared is set only for a postgres bind: Install provisions it (the slow, agent-calling
+// half of databases.LinkExisting) before the transaction, and commits the fast, store-only half
+// inside it once planIndex's service actually exists. A redis bind has no agent call, so it
+// stays nil here and is committed through the ordinary databases.LinkExisting, inline.
+type pendingBind struct {
+	pd        *plannedDB
+	planIndex int
+	prepared  *databases.PreparedPostgresLink
 }
 
 // Install creates the template's services in the project. With dryRun it only returns the
-// plan. Everything is created in one transaction.
-func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t *Template, given map[string]string, dryRun bool) (*Result, error) {
+// plan. Everything is created in one transaction, except provisioning a Postgres bind's
+// isolated database/role (databases.PrepareLinkExistingPostgres): that is an agent round trip,
+// up to ~45s per environment, and runs before the transaction so it never holds the single
+// sqlite writer. If the transaction then fails anyway, the already-provisioned role is dropped
+// again (databases.RollbackLinkExistingPostgres) rather than left orphaned. dbChoices resolves
+// every declared database whose Bind is not fixed to "new" (nil is fine when every database is
+// "new", which includes every template that predates this field).
+func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t *Template, given map[string]string, dryRun bool, dbChoices map[string]DatabaseChoice) (*Result, error) {
 	if t.Kind == "git" {
 		return in.installApp(ctx, orgID, projectID, by, t, given, dryRun)
 	}
 	os := in.Store.Org(orgID)
-	plan, db, creds, err := in.plan(ctx, os, t, projectID, given)
+	plan, planned, err := in.plan(ctx, os, t, projectID, given, dbChoices)
 	if err != nil {
 		return nil, err
 	}
-	all := make([]*core.Service, 0, len(plan.Services)+1)
+	all := make([]*core.Service, 0, len(plan.Services)+len(planned))
 	for _, p := range plan.Services {
 		all = append(all, &p.Service)
 	}
-	if db != nil {
-		all = append(all, db)
+	for _, pd := range planned {
+		if pd.service != nil {
+			all = append(all, pd.service)
+		}
 	}
 	if in.Quota != nil {
 		if err := in.Quota(ctx, os, all...); err != nil {
@@ -526,12 +780,52 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 		}
 	}
 	res := &Result{Warnings: plan.Warnings, Services: []core.Service{}}
+	addPlanned := func(pd plannedDB) {
+		if pd.service != nil {
+			res.Databases = append(res.Databases, *pd.service)
+			if res.Database == nil {
+				res.Database = pd.service
+			}
+		} else {
+			res.Bound = append(res.Bound, BoundDatabase{EnvPrefix: pd.spec.EnvPrefix, ServiceID: pd.existing.ID})
+		}
+	}
 	if dryRun {
 		res.Planned = plan.Services
-		if db != nil {
-			res.Database = db
+		for _, pd := range planned {
+			addPlanned(pd)
 		}
 		return res, nil
+	}
+	// Resolve every database bind before the write transaction starts, and provision a postgres
+	// one's isolated database/role right here (databases.PrepareLinkExistingPostgres): the
+	// service each bind lands on is only created once the transaction runs (Apply), but
+	// provisioning only needs the existing database and the project's environments, both of
+	// which already exist. If a later prepare fails, roll back every one that already
+	// succeeded (they are never anything the transaction itself touches, so nothing else needs
+	// undoing) and fail before ever opening the transaction.
+	var pending []pendingBind
+	for i := range planned {
+		pd := &planned[i]
+		if pd.existing == nil {
+			continue
+		}
+		for _, idx := range linkToPlanIndices(plan, pd.spec.LinkTo) {
+			pb := pendingBind{pd: pd, planIndex: idx}
+			if pd.existing.Source.DatabaseKind == "postgres" {
+				p, perr := in.Databases.PrepareLinkExistingPostgres(ctx, in.Store, orgID, pd.existing.ID, t.ID)
+				if perr != nil {
+					for _, prev := range pending {
+						if prev.prepared != nil {
+							in.Databases.RollbackLinkExistingPostgres(ctx, in.Store, orgID, prev.prepared, by)
+						}
+					}
+					return nil, perr
+				}
+				pb.prepared = p
+			}
+			pending = append(pending, pb)
+		}
 	}
 	err = in.Store.Tx(ctx, func(tx store.Store) error {
 		os := tx.Org(orgID)
@@ -594,27 +888,53 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 			return err
 		}
 		res.Services = created
-		if db == nil {
-			return nil
-		}
-		var link []string
-		for _, name := range t.Database.LinkTo {
-			for _, c := range created {
-				if c.Source.ComposeService == name || c.Slug == compose.Slugify(name) {
-					link = append(link, c.ID)
+		// Commit every resolved bind now that its service actually exists (created is in plan
+		// order, matching the planIndex each pending entry was resolved against above). Only
+		// store writes happen here - a postgres bind's agent round trip already ran before this
+		// transaction opened.
+		for i := range pending {
+			pb := &pending[i]
+			svcID := created[pb.planIndex].ID
+			if pb.prepared != nil {
+				if err := in.Databases.CommitLinkExistingPostgres(ctx, tx, orgID, pb.prepared, svcID, pb.pd.spec.EnvPrefix, by); err != nil {
+					return err
 				}
+				continue
+			}
+			if err := in.Databases.LinkExisting(ctx, tx, orgID, pb.pd.existing.ID, svcID, t.ID, pb.pd.spec.EnvPrefix, by); err != nil {
+				return err
 			}
 		}
-		if err := in.Databases.Create(ctx, tx, orgID, db, databases.CreateOptions{LinkTo: link, Credentials: creds, UpdatedBy: by}); err != nil {
-			return err
+		for _, pd := range planned {
+			if pd.service != nil {
+				var link []string
+				for _, name := range pd.spec.LinkTo {
+					for _, c := range created {
+						if c.Source.ComposeService == name || c.Slug == compose.Slugify(name) {
+							link = append(link, c.ID)
+						}
+					}
+				}
+				if err := in.Databases.Create(ctx, tx, orgID, pd.service, databases.CreateOptions{LinkTo: link, Credentials: pd.creds, UpdatedBy: by}); err != nil {
+					return err
+				}
+			}
+			addPlanned(pd)
 		}
-		res.Database = db
 		return nil
 	})
 	if err != nil {
+		// The transaction rolled back, including every bind it just committed; a postgres
+		// bind's isolated database/role was provisioned before the transaction, though, and is
+		// now an orphan unless it is dropped again.
+		for _, pb := range pending {
+			if pb.prepared != nil {
+				in.Databases.RollbackLinkExistingPostgres(ctx, in.Store, orgID, pb.prepared, by)
+			}
+		}
 		return nil, err
 	}
-	if res.Database != nil {
+	if len(res.Databases) > 0 || len(res.Bound) > 0 {
 		// A shared database linked to the template's services: the previews get its gateway.
 		in.Databases.PushPreviews(ctx, orgID, projectID)
 	}

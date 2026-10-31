@@ -27,24 +27,24 @@ func TestProviderCredentialRotation(t *testing.T) {
 				input.KeySecret = ""
 				input.Token = "test-token"
 			}
-			id, err := m.SaveDNSProvider(ctx, "o", "p", "", "DNS", input)
+			id, err := m.SaveDNSProvider(ctx, "o", "", "DNS", input)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = m.SaveDNSProvider(ctx, "o", "p", id, "Renamed", DNSCredentials{Kind: kind}); err != nil {
+			if _, err = m.SaveDNSProvider(ctx, "o", id, "Renamed", DNSCredentials{Kind: kind}); err != nil {
 				t.Fatal(err)
 			}
-			got, err := m.providerCredentials(ctx, "o", "p", id)
+			got, err := m.providerCredentials(ctx, "o", id)
 			if err != nil || got != input {
 				t.Fatal("blank edit changed credentials", err)
 			}
 			if _, _, err := newDNSProvider(ctx, got); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = m.SaveDNSProvider(ctx, "o", "p", id, "DNS", DNSCredentials{Kind: kind, KeyID: "partial"}); !errors.Is(err, core.ErrInvalid) {
+			if _, err = m.SaveDNSProvider(ctx, "o", id, "DNS", DNSCredentials{Kind: kind, KeyID: "partial"}); !errors.Is(err, core.ErrInvalid) {
 				t.Fatal("partial rotation accepted")
 			}
-			if _, err = m.providerCredentials(ctx, "other", "p", id); !errors.Is(err, core.ErrNotFound) {
+			if _, err = m.providerCredentials(ctx, "other", id); !errors.Is(err, core.ErrNotFound) {
 				t.Fatal("foreign credentials accessible")
 			}
 		})
@@ -72,11 +72,11 @@ func TestPendingWildcardKeepsLeafRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	iss.takeCalls()
-	id, err := m.SaveDNSProvider(ctx, "o", "p", "", "DNS", DNSCredentials{Kind: "cloudflare", Token: "fake-token"})
+	id, err := m.SaveDNSProvider(ctx, "o", "", "DNS", DNSCredentials{Kind: "cloudflare", Token: "fake-token"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = m.RequestCertificates(ctx, "o", "p", id, []string{"*.example.com"}); err != nil {
+	if err = m.RequestCertificatesWithProject(ctx, "o", "p", id, []string{"*.example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(70 * 24 * time.Hour)
@@ -92,9 +92,9 @@ func TestPendingWildcardKeepsLeafRenewal(t *testing.T) {
 	if ds[0].CertStatus != "issued" {
 		t.Fatal(ds)
 	}
-	cfg, _ := os.ProjectHTTPS(ctx, "p")
+	cfg, _ := os.OrgHTTPS(ctx)
 	delete(iss.fail, "*.example.com")
-	if err = m.RetryCertificate(ctx, "o", "p", cfg.Requests[0].ID); err != nil {
+	if err = m.RetryCertificate(ctx, "o", cfg.Requests[0].ID); err != nil {
 		t.Fatal(err)
 	}
 	if err = m.Sync(ctx); err != nil {
@@ -103,10 +103,10 @@ func TestPendingWildcardKeepsLeafRenewal(t *testing.T) {
 	cs, _ := st.System().Certificates(ctx)
 	selected := core.SelectCertificate(cs, "o", "p", "web.example.com", now)
 	if selected == nil || selected.ProjectID != "p" {
-		t.Fatal("project wildcard did not take over")
+		t.Fatal("org wildcard did not take over")
 	}
 	// A later failed exact-name request must not replace the valid wildcard's state.
-	if err = m.RequestCertificates(ctx, "o", "p", id, []string{"web.example.com"}); err != nil {
+	if err = m.RequestCertificatesWithProject(ctx, "o", "p", id, []string{"web.example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	iss.fail["web.example.com"] = errors.New("bad DNS")
@@ -128,22 +128,22 @@ func TestRecoverInterruptedProjectIssuance(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := NewWithIssuer(Config{}, st, fakeKeys{}, nil, &fakeIssuer{})
-	id, err := m.SaveDNSProvider(ctx, "o", "p", "", "DNS", DNSCredentials{Kind: "cloudflare", Token: "fake-token"})
+	id, err := m.SaveDNSProvider(ctx, "o", "", "DNS", DNSCredentials{Kind: "cloudflare", Token: "fake-token"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = m.RequestCertificates(ctx, "o", "p", id, []string{"*.example.com"}); err != nil {
+	if err = m.RequestCertificatesWithProject(ctx, "o", "p", id, []string{"*.example.com"}); err != nil {
 		t.Fatal(err)
 	}
-	cfg, _ := os.ProjectHTTPS(ctx, "p")
+	cfg, _ := os.OrgHTTPS(ctx)
 	lease := time.Now().Add(15 * time.Minute)
-	if err = m.requestState(ctx, "o", "p", cfg.Requests[0].ID, "issuing", "", lease, true); err != nil {
+	if err = m.requestState(ctx, "o", cfg.Requests[0].ID, "issuing", "", lease, true); err != nil {
 		t.Fatal(err)
 	}
 	if err = m.recoverProjectIssuance(ctx); err != nil {
 		t.Fatal(err)
 	}
-	cfg, _ = os.ProjectHTTPS(ctx, "p")
+	cfg, _ = os.OrgHTTPS(ctx)
 	if cfg.Requests[0].Status != "failed" || !cfg.Requests[0].RetryAt.Equal(lease) {
 		t.Fatal(cfg.Requests)
 	}

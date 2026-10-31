@@ -584,7 +584,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return fmt.Errorf("orchestrator: %w", err)
 	}
 	orch.SetVolumeMover(offlineVolumes{server: srv})
-	orch.SetExternalTLSDependencies(relayCaps{reg}, func(core.Node) string { return c.publicIP })
+	// orch.SetExternalTLSDependencies moved below (---- database platform certificate hooks
+	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
 	wakeRemote = orch.Kick
 	orch.SetStatusHook(feedback)
 	capMgr.Teardown, capMgr.Deploys = orch, orch
@@ -672,12 +673,33 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			ExtraHosts:      nonEmpty(panelHost),
 			CloudflareToken: os.Getenv("BERTH_CLOUDFLARE_TOKEN"),
 			Log:             log.With("component", "certs"),
+			// ---- database platform certificate hooks (owner: orchestrator) ----
+			DBCertificateNeeded: orch.DBCertificateNeeded,
+			OnDBCertificate:     orch.OnDBCertificate,
+			DBRecordsWanted:     orch.DBRecordsWanted,
+			// ---- end database platform certificate hooks ----
 		}, db, box, orch)
 		if err != nil {
 			return fmt.Errorf("certificates: %w", err)
 		}
 		certReq = certMgr
 	}
+	// ---- database external access: external TLS dependencies (owner: orchestrator) ----
+	// certMgr exists only with ACME on; dbCert then wraps its DBCertificate (the shared
+	// *.db.<BaseDomain> certificate, §4.2), read fresh on every call, never cached here. With
+	// ACME off, dbCert stays nil and the platform issuer always fails a deployment (externalTLS).
+	var dbCert deploy.DBCertificateSource
+	if certMgr != nil {
+		dbCert = func(ctx context.Context) (string, []byte, error) {
+			cert, key, err := certMgr.DBCertificate(ctx)
+			if err != nil {
+				return "", nil, err
+			}
+			return string(cert.CertPEM), key, nil
+		}
+	}
+	orch.SetExternalTLSDependencies(relayCaps{reg}, func(core.Node) string { return c.publicIP }, c.baseDomain, dbCert)
+	// ---- end database external access ----
 	subscribePanelURL(ctx, pu, orch, certReq, log)
 	storageMgr.EnsureDomain = func(ctx context.Context, org string, svc *core.Service, env *core.Environment) (string, error) {
 		return ensureStorageDomain(ctx, db, org, svc, env, c.baseDomain, c.publicIP, orch, certReq)
