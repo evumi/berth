@@ -253,3 +253,14 @@ func TestServeRecoversOrphanedControlSocket(t *testing.T) {
 		t.Fatalf("socket retained after shutdown: %v", err)
 	}
 }
+
+func TestServeRejectsPublicControlDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	err := Serve(context.Background(), Config{Listen: "127.0.0.1:0", AdminSocket: filepath.Join(dir, "admin.sock"), InitialTarget: "local", Targets: map[string]Target{"local": {URL: "http://127.0.0.1:7000"}}})
+	if err == nil || !strings.Contains(err.Error(), "directory must be private") {
+		t.Fatalf("insecure control directory accepted: %v", err)
+	}
+}
