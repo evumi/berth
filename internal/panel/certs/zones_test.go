@@ -405,12 +405,16 @@ func TestRequestCertificatesAutoMatchesProvider(t *testing.T) {
 	ctx := context.Background()
 	st := memstore.New()
 	m := NewWithIssuer(Config{BaseDomain: "apps.example.com"}, st, fakeKeys{}, nil, &fakeIssuer{})
+	// Set once, before any save: refreshZones reads m.zones on a background goroutine, so
+	// swapping it between saves races that read. Each provider's token picks its zone.
+	m.zones = func(ctx context.Context, c DNSCredentials) ([]string, error) {
+		if c.Token == "ptok" {
+			return []string{"shared.example.net"}, nil
+		}
+		return []string{"example.com"}, nil
+	}
 	orgProvider, err := m.SaveDNSProvider(ctx, "org1", "", "Org", DNSCredentials{Kind: "cloudflare", Token: "tok"})
 	if err != nil {
-		t.Fatal(err)
-	}
-	m.zones = func(ctx context.Context, c DNSCredentials) ([]string, error) { return []string{"example.com"}, nil }
-	if _, err := m.SaveDNSProvider(ctx, "org1", orgProvider, "Org", DNSCredentials{}); err != nil {
 		t.Fatal(err)
 	}
 	// refreshZones runs in the background: wait for the zone list to actually land before
@@ -418,12 +422,6 @@ func TestRequestCertificatesAutoMatchesProvider(t *testing.T) {
 	waitProviderZones(t, st, "org1", orgProvider, "example.com")
 	platformProvider, err := m.SaveDNSProvider(ctx, "", "", "Platform", DNSCredentials{Kind: "cloudflare", Token: "ptok"})
 	if err != nil {
-		t.Fatal(err)
-	}
-	m.zones = func(ctx context.Context, c DNSCredentials) ([]string, error) {
-		return []string{"shared.example.net"}, nil
-	}
-	if _, err := m.SaveDNSProvider(ctx, "", platformProvider, "Platform", DNSCredentials{}); err != nil {
 		t.Fatal(err)
 	}
 	waitProviderZones(t, st, "", platformProvider, "shared.example.net")
