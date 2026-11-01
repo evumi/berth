@@ -684,6 +684,7 @@ func TestStopService(t *testing.T) {
 	e.service("svc_del", func(s *core.Service) { s.Replicas = 2 })
 	d := e.queue("svc_del", nil)
 	e.wait(d.ID, core.DeployLive)
+	e.settle() // the run's route sync after it ends, before the command log is counted
 	e.agents.reset()
 	if err := e.o.StopService(context.Background(), e.org, "svc_del"); err != nil {
 		t.Fatal(err)

@@ -2,15 +2,15 @@ import * as React from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, GitBranch, GitCommitHorizontal, GitFork, GitPullRequest, Link2, Moon, ShieldCheck, Sunrise } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
-import { qk } from '@/lib/queries'
-import type { Environment, List, Service } from '@/lib/types'
+import { qk, serviceStatusFor } from '@/lib/queries'
+import type { DeployStatus, Environment, List, Service, ServiceEnvStatus, ServiceWithStatus } from '@/lib/types'
 import { cn, shortSha } from '@/lib/utils'
 import { relTime, useLang, useT, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { toastError } from './shell'
 import { EnvStatusBadge } from './common'
 import { ConfirmDialog } from './confirm'
-import { Badge } from './ui/badge'
+import { Badge, StatusPill, type StatusTone } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, Tile } from './ui/card'
 import { toast } from './ui/feedback'
@@ -54,6 +54,121 @@ export function pullRequestUrl(services: Pick<Service, 'source'>[], pr?: number)
 
 function host(url: string) {
   return url.replace(/^https?:\/\//, '')
+}
+
+/** Where one service stands in one preview: whether it serves, and what its latest deployment does. */
+export type ServicePhase = 'pending' | 'queued' | 'building' | 'starting' | 'failed' | 'unavailable' | 'live' | 'updating' | 'update_failed'
+export type PreviewPhase = ServicePhase | 'partial'
+
+export interface PreviewReadiness {
+  phase: PreviewPhase
+  /** Services that serve traffic, out of the services deployed to the preview. */
+  ready: number
+  total: number
+  services: { id: string; name: string; phase: ServicePhase }[]
+}
+
+function step(s: DeployStatus): 'queued' | 'building' | 'starting' | undefined {
+  switch (s) {
+    case 'queued':
+    case 'dispatching':
+    case 'waiting_runner':
+      return 'queued'
+    case 'building':
+    case 'artifact_ready':
+      return 'building'
+    case 'starting':
+    case 'healthy':
+    case 'switching':
+      return 'starting'
+  }
+}
+
+/**
+ * A service's phase from its latest and its live deployment. A rolling update keeps the old
+ * version serving, so "latest is not live" alone never means unavailable.
+ */
+export function servicePhase(st: ServiceEnvStatus | undefined): ServicePhase {
+  if (!st?.status) return 'pending'
+  const serving = !!st.live_deployment_id && st.instances > 0
+  const s = step(st.status)
+  if (s) return serving ? 'updating' : s
+  switch (st.status) {
+    case 'live':
+      return serving ? 'live' : 'unavailable'
+    case 'failed':
+    case 'rolled_back':
+      return serving ? 'update_failed' : 'failed'
+    default: // cancelled, superseded: what serves is the live deployment
+      return serving ? 'live' : st.live_deployment_id ? 'unavailable' : 'pending'
+  }
+}
+
+const SERVING: ServicePhase[] = ['live', 'updating', 'update_failed']
+const STEPS: ServicePhase[] = ['queued', 'building', 'starting']
+
+/**
+ * Whether an active preview can be used, from the deployments of its services (environment
+ * status only says the environment exists). Services never deployed to the preview are left
+ * out once another one is.
+ */
+export function previewReadiness(env: Pick<Environment, 'id'>, services: ServiceWithStatus[]): PreviewReadiness {
+  const all = services.map((s) => ({ id: s.id, name: s.name, st: serviceStatusFor(s, env.id) }))
+  const deployed = all.filter((s) => s.st?.status)
+  const list = deployed.map((s) => ({ id: s.id, name: s.name, phase: servicePhase(s.st) }))
+  const ready = list.filter((s) => SERVING.includes(s.phase)).length
+  const total = list.length
+  const has = (p: ServicePhase) => list.some((s) => s.phase === p)
+  let phase: PreviewPhase
+  if (total === 0) phase = 'pending'
+  else if (ready === total) phase = has('update_failed') ? 'update_failed' : has('updating') ? 'updating' : 'live'
+  else if (ready > 0) phase = 'partial'
+  else if (has('failed')) phase = 'failed'
+  else if (has('unavailable')) phase = 'unavailable'
+  else phase = STEPS.find(has) ?? 'pending'
+  return { phase, ready, total, services: list }
+}
+
+const phaseTone: Record<PreviewPhase, StatusTone> = {
+  pending: 'idle',
+  queued: 'building',
+  building: 'building',
+  starting: 'building',
+  failed: 'failed',
+  unavailable: 'failed',
+  live: 'live',
+  updating: 'live',
+  update_failed: 'pending',
+  partial: 'pending',
+}
+
+/**
+ * A preview's status: the environment's lifecycle while it is not active (sleeping, archived,
+ * waiting for approval), else whether its services serve and what their deployments do.
+ */
+export function PreviewStatusBadge({ env, services }: { env: Environment; services?: ServiceWithStatus[] }) {
+  const t = useT()
+  if (env.status !== 'active' || !services) return <EnvStatusBadge status={env.status} />
+  const r = previewReadiness(env, services)
+  const label = r.phase === 'partial' ? t.preview.phase.partial(r.ready, r.total) : t.preview.phase[r.phase]
+  const help = r.services.length > 1 || r.phase === 'partial'
+    ? (
+        <ul className="flex flex-col gap-0.5">
+          {r.services.map((s) => (
+            <li key={s.id}>
+              {s.name}: {t.preview.phase[s.phase]}
+            </li>
+          ))}
+        </ul>
+      )
+    : t.preview.phaseHelp[r.phase]
+  return (
+    <Tooltip content={help}>
+      <StatusPill tone={phaseTone[r.phase]} tabIndex={0}>
+        {label}
+      </StatusPill>
+    </Tooltip>
+  )
 }
 
 /** Branch @sha, fork badge, last activity. */
@@ -135,6 +250,7 @@ export function PreviewBanner({
   prUrl,
   idleHours,
   onShare,
+  services,
   className,
 }: {
   org: string
@@ -143,6 +259,8 @@ export function PreviewBanner({
   canWrite: boolean
   prUrl?: string
   idleHours?: number
+  /** The project's services with their deployment summaries; the badge shows readiness from them. */
+  services?: ServiceWithStatus[]
   /** Opens the environment's share links (project page only). */
   onShare?: () => void
   className?: string
@@ -163,7 +281,7 @@ export function PreviewBanner({
               <span className="min-w-0 truncate text-md font-medium text-title" title={envLabel(t, env)}>
                 {envLabel(t, env)}
               </span>
-              <EnvStatusBadge status={env.status} />
+              <PreviewStatusBadge env={env} services={services} />
             </div>
             <PreviewFacts env={env} lang={lang} t={t} />
           </div>
@@ -252,10 +370,12 @@ export function PreviewBanner({
 /** All previews of a project at a glance (shown under the production tab). */
 export function PreviewList({
   envs,
+  services,
   enabled,
   onSelect,
 }: {
   envs: Environment[]
+  services: ServiceWithStatus[]
   enabled: boolean
   onSelect: (id: string) => void
 }) {
@@ -287,7 +407,7 @@ export function PreviewList({
               </button>
               <PreviewFacts env={{ ...e, last_active: undefined }} lang={lang} t={t} className="min-w-0 flex-1" />
               <div className="flex min-w-0 items-center gap-3 sm:justify-end">
-                <EnvStatusBadge status={e.status} />
+                <PreviewStatusBadge env={e} services={services} />
                 {e.url && e.status !== 'pending_approval' ? (
                   <a
                     href={e.url}

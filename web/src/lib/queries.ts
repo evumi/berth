@@ -1,6 +1,6 @@
 import { queryOptions } from '@tanstack/react-query'
 import { api, ApiError } from './api'
-import type { ProjectCapabilities, ServiceEnvStatus, ServiceWithStatus } from './types'
+import { TERMINAL_STATUSES, type ProjectCapabilities, type ServiceEnvStatus, type ServiceWithStatus } from './types'
 import { pollInterval } from './updates'
 import { nodesPollInterval } from './node-ops'
 
@@ -98,9 +98,10 @@ export const q = {
   project: (org: string, p: string) =>
     queryOptions({ queryKey: qk.project(org, p), queryFn: () => api.project(org, p) }),
   environments: (org: string, p: string) =>
-    queryOptions({ queryKey: qk.environments(org, p), queryFn: () => api.environments(org, p) }),
+    queryOptions({ queryKey: qk.environments(org, p), queryFn: () => api.environments(org, p), refetchInterval: 15_000 }),
+  // Faster while a deployment runs, so preview readiness follows it without a reload.
   services: (org: string, p: string) =>
-    queryOptions({ queryKey: qk.services(org, p), queryFn: () => api.services(org, p), refetchInterval: 15_000 }),
+    queryOptions({ queryKey: qk.services(org, p), queryFn: () => api.services(org, p), refetchInterval: (query) => (servicesBusy(query.state.data?.items) ? 3_000 : 15_000) }),
   service: (org: string, s: string) =>
     queryOptions({ queryKey: qk.service(org, s), queryFn: () => api.service(org, s) }),
   instances: (org: string, s: string, env: string) =>
@@ -242,6 +243,11 @@ export const q = {
 }
 
 /** The service's summary for one environment, from GET /projects/{p}/services. */
+/** Some service has a deployment in flight in some environment. */
+export function servicesBusy(items: ServiceWithStatus[] | undefined): boolean {
+  return !!items?.some((s) => s.environments?.some((e) => !!e.status && !TERMINAL_STATUSES.includes(e.status)))
+}
+
 export function serviceStatusFor(svc: ServiceWithStatus, envId: string): ServiceEnvStatus | undefined {
   return svc.environments?.find((x) => x.environment_id === envId)
 }

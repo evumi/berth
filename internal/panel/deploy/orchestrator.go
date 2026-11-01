@@ -14,6 +14,7 @@ import (
 	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -210,7 +211,10 @@ type Orchestrator struct {
 	runs       map[string]*run     // deployment id -> run in progress (address updates)
 	predeploys sync.Map            // run id -> true while a predeploy job runs (jobs.go)
 	wg         sync.WaitGroup      // deployment workers
-	bg         sync.WaitGroup      // drains
+	bg         sync.WaitGroup      // drains, route syncs
+	// settle: a route sync after finished runs is in flight (settleRoutes); settleAgain: one
+	// more finished while it was.
+	settling, settleAgain bool
 
 	dbCertMu      sync.Mutex
 	dbCertBackoff map[string]dbCertBackoffState // "org|service" -> retry state (external_tls.go)
@@ -463,6 +467,44 @@ func (o *Orchestrator) clearInflight(ids ...string) {
 		delete(o.inflight, id)
 	}
 	o.mu.Unlock()
+}
+
+// settleRoutes re-renders the routes once a run has ended. Ingress nodes carry deployment
+// metadata (the preview toolbar's status and commit) taken when routes were last pushed, and a
+// run's last push precedes its final status; without this the edge kept "switching" and the
+// previous commit until an unrelated change. Converge sends nothing when the table did not
+// change, and a failed push arms the refresher's own retry. Runs that end during a sync
+// coalesce into one more sync, which renders the store afresh.
+func (o *Orchestrator) settleRoutes() {
+	o.mu.Lock()
+	if o.settling {
+		o.settleAgain = true
+		o.mu.Unlock()
+		return
+	}
+	o.settling = true
+	base := o.runCtx
+	o.mu.Unlock()
+	o.bg.Add(1)
+	go func() {
+		defer o.bg.Done()
+		for {
+			ctx, cancel := context.WithTimeout(base, o.cfg.RouteTimeout)
+			err := o.router.Converge(ctx)
+			cancel()
+			if err != nil && !errors.Is(err, routing.ErrUnconfirmed) && base.Err() == nil {
+				o.log.Warn("push routes after a deployment ended", "err", err)
+			}
+			o.mu.Lock()
+			if !o.settleAgain || base.Err() != nil {
+				o.settling, o.settleAgain = false, false
+				o.mu.Unlock()
+				return
+			}
+			o.settleAgain = false
+			o.mu.Unlock()
+		}
+	}()
 }
 
 func (o *Orchestrator) refresh(ctx context.Context) error {

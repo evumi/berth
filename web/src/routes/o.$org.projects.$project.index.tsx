@@ -142,6 +142,7 @@ function ProjectPage() {
           prUrl={pullRequestUrl(services.items, env.pr_number)}
           idleHours={project.preview_idle_hours}
           onShare={env.status !== 'pending_approval' ? () => setShareOpen(true) : undefined}
+          services={services.items}
         />
       )}
 
@@ -183,7 +184,7 @@ function ProjectPage() {
         (!project.previews_enabled && previewsTab && !shown.some((e) => e.kind === 'preview') ? (
           <PreviewsOff org={org} project={projectId} />
         ) : (
-          <PreviewList envs={shown} enabled={project.previews_enabled} onSelect={select} />
+          <PreviewList envs={shown} services={services.items} enabled={project.previews_enabled} onSelect={select} />
         ))}
 
       {env && (

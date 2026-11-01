@@ -337,6 +337,7 @@ type tenv struct {
 	dir     string
 	hooks   Hooks
 	tokens  GitTokenSource // nil: StaticGitToken("ghp_tokenvalue123")
+	edge    routing.EdgeSource // nil: no edge routes
 }
 
 type envOpt func(*Config)
@@ -358,6 +359,9 @@ func newTestEnv(t *testing.T, nodes int, opts ...envOpt) *tenv {
 func (e *tenv) start(opts ...envOpt) {
 	sched := scheduler.New(e.st.System(), e.agents)
 	router := routing.NewRefresher(e.st, e.agents, sched, e.secrets, routing.Options{}, nil)
+	if e.edge != nil {
+		router.SetEdge(e.edge)
+	}
 	cfg := Config{
 		DataDir: e.dir, PollInterval: 20 * time.Millisecond, CancelPoll: 10 * time.Millisecond, RouteRetry: 10 * time.Millisecond,
 		Sleep: func(ctx context.Context, d time.Duration) error { return ctx.Err() },

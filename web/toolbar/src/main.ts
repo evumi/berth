@@ -141,13 +141,10 @@ function writeHidden(host: string, hidden: boolean) {
   }
 }
 
-function render(root: ShadowRoot, info: Info, t: Strings, cssHref: string) {
-  const wrap = el('div', { class: 'bt', hidden: '' })
-  const css = el('link', { rel: 'stylesheet', href: cssHref })
-  // Show nothing until the stylesheet is in: an unstyled toolbar would land in the page flow.
-  css.addEventListener('load', () => wrap.removeAttribute('hidden'))
-  root.append(css, wrap)
-
+// render fills wrap with the toolbar for info. Document listeners end with signal, so a
+// re-render (fresh metadata) replaces the toolbar without stacking handlers. busy() is true
+// while the visitor uses it (menu open or focus inside): updates wait then.
+function render(root: ShadowRoot, wrap: HTMLElement, info: Info, t: Strings, signal: AbortSignal): { busy: () => boolean } {
   const statusKey = info.status || 'unknown'
   const statusLabel = t.status[statusKey] ?? info.status
   const tone = STATUS_TONE[statusKey] ?? 'idle'
@@ -294,13 +291,31 @@ function render(root: ShadowRoot, info: Info, t: Strings, cssHref: string) {
     (e) => {
       if (open && !e.composedPath().includes(root.host)) setOpen(false)
     },
-    true,
+    { capture: true, signal },
   )
-  document.addEventListener('keydown', (e) => {
-    if (open && e.key === 'Escape') setOpen(false, 'pill')
-  })
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (open && e.key === 'Escape') setOpen(false, 'pill')
+    },
+    { signal },
+  )
 
   setHidden(readHidden(info.host), false)
+  return { busy: () => open || root.activeElement !== null }
+}
+
+// While a deployment moves the status is checked often; otherwise rarely, for the next push.
+const IN_FLIGHT = new Set(['queued', 'building', 'starting', 'healthy', 'switching', 'dispatching', 'waiting_runner', 'artifact_ready'])
+const POLL_IN_FLIGHT_MS = 5_000
+const POLL_STEADY_MS = 30_000
+
+async function load(url: string): Promise<{ raw: string; info: Info } | null> {
+  const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
+  if (!res.ok) return null
+  const raw = await res.text()
+  const info = parse(JSON.parse(raw))
+  return info ? { raw, info } : null
 }
 
 function base(): URL | null {
@@ -315,10 +330,9 @@ function base(): URL | null {
 
 async function start(b: URL) {
   if (document.querySelector(HOST_TAG)) return
-  const res = await fetch(new URL('toolbar.json', b).href, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
-  if (!res.ok) return
-  const info = parse(await res.json())
-  if (!info || document.querySelector(HOST_TAG)) return
+  const url = new URL('toolbar.json', b).href
+  const first = await load(url)
+  if (!first || document.querySelector(HOST_TAG)) return
   const host = document.createElement(HOST_TAG)
   // CSSOM writes (not a style attribute), so a CSP without 'unsafe-inline' allows them; inline
   // !important wins over any author rule, including `* { ... !important }`.
@@ -338,7 +352,15 @@ async function start(b: URL) {
     st.setProperty(k!, v!, 'important')
   }
   const root = host.attachShadow({ mode: 'open' })
-  render(root, info, strings(navigator.language), new URL('toolbar.css', b).href)
+  const wrap = el('div', { class: 'bt', hidden: '' })
+  const css = el('link', { rel: 'stylesheet', href: new URL('toolbar.css', b).href })
+  // Show nothing until the stylesheet is in: an unstyled toolbar would land in the page flow.
+  css.addEventListener('load', () => wrap.removeAttribute('hidden'))
+  root.append(css, wrap)
+  const t = strings(navigator.language)
+  let shown = first
+  let ctl = new AbortController()
+  let view = render(root, wrap, shown.info, t, ctl.signal)
   // On <html>, not <body>: a transform, filter or contain on body would make body the
   // containing block of the fixed host (off screen on a long page), and apps that replace body
   // (Turbo, `body.innerHTML = ...`) would drop it.
@@ -349,6 +371,35 @@ async function start(b: URL) {
   // Something removed it anyway (a whole-document swap): put it back. Only childList of <html>
   // is watched, and re-adding is a no-op once it is connected, so this cannot loop.
   new MutationObserver(mount).observe(document.documentElement, { childList: true })
+
+  // Follow the deployment on an open page: the edge updates toolbar.json when routes change
+  // (a new deployment, its final status). Failures and a lapsed sign-in keep what is shown.
+  let timer = 0
+  const schedule = () => {
+    clearTimeout(timer)
+    if (document.visibilityState !== 'visible') return
+    timer = window.setTimeout(poll, IN_FLIGHT.has(shown.info.status) ? POLL_IN_FLIGHT_MS : POLL_STEADY_MS)
+  }
+  const poll = async () => {
+    try {
+      const next = await load(url)
+      if (next && next.raw !== shown.raw && !view.busy()) {
+        shown = next
+        ctl.abort()
+        ctl = new AbortController()
+        wrap.replaceChildren()
+        view = render(root, wrap, shown.info, t, ctl.signal)
+      }
+    } catch {
+      /* keep the current toolbar */
+    }
+    schedule()
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void poll()
+    else clearTimeout(timer)
+  })
+  schedule()
 }
 
 ;(() => {

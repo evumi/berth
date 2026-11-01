@@ -90,6 +90,8 @@ func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
 	os := o.store.Org(d.OrgID)
 	r := &run{o: o, os: os, dep: d, status: d.Status, red: NewRedactor(), stopped: map[string]bool{}, prepared: map[string]bool{},
 		wrote: map[string]core.InstanceState{}, serving: map[string]bool{}}
+	// Deferred first, so it runs last: after the final status and every other write of the run.
+	defer o.settleRoutes()
 	defer r.releaseReservations()
 	o.mu.Lock()
 	o.runs[d.ID] = r

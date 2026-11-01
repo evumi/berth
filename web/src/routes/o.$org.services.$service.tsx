@@ -177,6 +177,7 @@ function ServiceLayout() {
           canWrite={can(role, 'member')}
           prUrl={pullRequestUrl(list?.items ?? [svc], env.pr_number)}
           idleHours={project.preview_idle_hours}
+          services={list?.items}
         />
       )}
       {deployUnavailable && (

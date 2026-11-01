@@ -256,3 +256,27 @@ test('mounts once even when the script runs twice', async ({ page }) => {
   await page.waitForTimeout(400)
   await expect(page.locator('berth-toolbar')).toHaveCount(1)
 })
+
+test('follows the deployment on an open page, and waits while the menu is open', async ({ page }) => {
+  const base = await info(page)
+  let body = { ...base, status: 'switching', commit: { sha: '9f7f8be53e15fe7d17b9066c6baf9f6feba00e68', message: 'old' } }
+  await page.route('**/_berth/toolbar.json', (r) => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) }))
+  await page.clock.install()
+  await ready(page)
+  await expect(pill(page).locator('.slabel')).toHaveText('切换中')
+  await expect(pill(page).locator('.sha')).toHaveText('9f7f8be')
+
+  body = { ...base, status: 'live', commit: { sha: '1c0679b4a022b6cff7b7622c073ed5f592db89f8', message: 'new' } }
+  await pill(page).click()
+  await page.clock.runFor(6_000)
+  // The visitor is in the menu: no re-render under them.
+  await expect(menu(page)).toBeVisible()
+  await expect(pill(page).locator('.sha')).toHaveText('9f7f8be')
+
+  await page.keyboard.press('Escape')
+  await pill(page).blur()
+  await page.clock.runFor(31_000)
+  await expect(pill(page).locator('.slabel')).toHaveText('运行中')
+  await expect(pill(page).locator('.sha')).toHaveText('1c0679b')
+  await expect(page.locator('berth-toolbar')).toHaveCount(1)
+})
