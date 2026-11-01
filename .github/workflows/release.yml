@@ -233,6 +233,8 @@ jobs:
         registry-url: https://npm.pkg.github.com
         scope: "@evumi"
       if: startsWith(github.ref, 'refs/tags/v')
+    # A mirror of the npm packages: by now the release, R2 and npm are already out, so a
+    # GitHub Packages failure (its billing limit returns 403) warns instead of failing the run.
     - name: Publish tested SDK tarballs to GitHub Packages
       env:
         NODE_AUTH_TOKEN: "${{ github.token }}"
@@ -247,7 +249,9 @@ jobs:
             echo "@evumi/${name}@${version} is already on GitHub Packages"
             continue
           fi
-          npm publish "${RUNNER_TEMP}/npm-packages/evumi-${name}-${version}.tgz" --ignore-scripts --registry https://npm.pkg.github.com --tag "$dist_tag"
+          if ! npm publish "${RUNNER_TEMP}/npm-packages/evumi-${name}-${version}.tgz" --ignore-scripts --registry https://npm.pkg.github.com --tag "$dist_tag"; then
+            echo "::warning title=GitHub Packages::@evumi/${name}@${version} was not published to GitHub Packages (see the npm error above); the release and npm are unaffected"
+          fi
         done
       if: startsWith(github.ref, 'refs/tags/v')
 'on':
