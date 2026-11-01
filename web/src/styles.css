@@ -171,8 +171,9 @@
   --shadow-card: 0 2px 8px 0 rgb(0 0 0 / 0.02);
   --shadow-popover: 0 12px 24px -4px rgb(0 0 0 / 0.06), 0 0 1px 0 rgb(0 0 0 / 0.1);
   --shadow-modal: 0 12px 32px -4px rgb(0 0 0 / 0.08), 0 0 1px 0 rgb(0 0 0 / 0.1);
-  --shadow-hero: 0 1px 2px rgb(60 34 20 / 0.06), 0 12px 32px -12px rgb(74 44 28 / 0.16),
-    0 32px 72px -32px rgb(74 44 28 / 0.26);
+  /* Hairline ring plus a short, tight drop: lifts a card without a muddy halo around it. */
+  --shadow-hero: 0 0 0 1px rgb(70 42 28 / 0.03), 0 1px 2px rgb(60 34 20 / 0.05),
+    0 10px 28px -14px rgb(74 44 28 / 0.18);
 
   /* Motion */
   --ease-out: cubic-bezier(0, 0, 0.2, 1);
@@ -308,6 +309,7 @@
   --shadow-card: 0 2px 8px 0 rgb(0 0 0 / 0.16);
   --shadow-popover: 0 12px 24px -4px rgb(0 0 0 / 0.4), 0 0 1px 0 rgb(255 255 255 / 0.12);
   --shadow-modal: 0 12px 32px -4px rgb(0 0 0 / 0.5), 0 0 1px 0 rgb(255 255 255 / 0.12);
+  --shadow-hero: 0 0 0 1px rgb(255 255 255 / 0.04), 0 1px 2px rgb(0 0 0 / 0.3), 0 16px 40px -16px rgb(0 0 0 / 0.6);
 }
 
 @theme inline {
@@ -711,6 +713,27 @@
   scrollbar-color: var(--fill-strong) transparent;
 }
 
+
+/* Sign-in showcase: a warm sheet with a dot grid and ripples spreading from the corner. */
+.auth-art { position: relative; isolation: isolate; overflow: hidden; border-radius: 24px;
+  background: linear-gradient(160deg, #f4ede8 0%, #ebdfd6 55%, #e2d0c4 100%); box-shadow: inset 0 0 0 1px rgb(70 42 28 / 0.06); }
+.auth-art::before, .auth-art::after { content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none; }
+.auth-art::before {
+  background-image: radial-gradient(rgb(90 60 44 / 0.16) 1px, transparent 1.2px);
+  background-size: 22px 22px;
+  mask-image: radial-gradient(80% 70% at 70% 35%, #000, transparent 85%);
+}
+.auth-art::after {
+  background-image: repeating-radial-gradient(circle at 105% 108%, transparent 0 46px, rgb(120 80 56 / 0.1) 46px 47px);
+  mask-image: radial-gradient(70% 70% at 100% 100%, #000, transparent 90%);
+}
+.auth-card { border: 1px solid rgb(70 42 28 / 0.07); background: rgb(255 255 255 / 0.86); backdrop-filter: blur(8px);
+  box-shadow: 0 1px 1px rgb(60 34 20 / 0.04), 0 4px 10px -4px rgb(60 34 20 / 0.06), 0 24px 48px -24px rgb(74 44 28 / 0.22); }
+[data-theme='dark'] .auth-art { background: linear-gradient(160deg, #262221 0%, #1f1c1a 55%, #2a211c 100%); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.05); }
+[data-theme='dark'] .auth-art::before { background-image: radial-gradient(rgb(255 236 222 / 0.1) 1px, transparent 1.2px); }
+[data-theme='dark'] .auth-art::after { background-image: repeating-radial-gradient(circle at 105% 108%, transparent 0 46px, rgb(255 210 180 / 0.07) 46px 47px); }
+[data-theme='dark'] .auth-card { border-color: rgb(255 255 255 / 0.07); background: rgb(36 33 31 / 0.82);
+  box-shadow: 0 1px 1px rgb(0 0 0 / 0.2), 0 24px 48px -20px rgb(0 0 0 / 0.65); }
 
 /* The navigation owns its scroll; the page sheet uses all remaining width. */
 .app-shell { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: 100dvh; padding: 12px 12px 12px 0; }

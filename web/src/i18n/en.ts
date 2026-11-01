@@ -290,6 +290,11 @@ export const en: Messages = {
       { title: 'Set up your team', body: 'You can rename it in Settings later, or create more teams.' },
       { title: 'Deploy your first service', body: 'Create a project, then add a service from a Git repository, a Docker image or a template.' },
     ],
+    artHeadline: 'Push code, and the site is live',
+    artLede: 'Services, databases and a preview for every pull request, on servers you own. Berth builds them, routes traffic and keeps them healthy.',
+    artDeploy: 'Deployment',
+    artPreview: 'Preview',
+    artSteps: ['Commit received', 'Image built', 'Health checks passed', 'Traffic switched'],
   },
   nav: {
     collapseSidebar: 'Collapse sidebar',

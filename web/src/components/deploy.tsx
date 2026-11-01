@@ -76,7 +76,7 @@ export function useDeploymentStream(org: string, dep: Deployment | undefined) {
   return { log, conn, active }
 }
 
-/** The deployment pipeline as a segmented bar with per-step timings; the current step animates. */
+/** The deployment pipeline as connected step circles with per-step timings; the current step pulses. */
 export function DeployProgress({
   deployment,
   events,
@@ -104,19 +104,17 @@ export function DeployProgress({
   }, [status, events, pipeline])
   const at = (s: DeployStatus) => events.find((e) => e.status === s)?.at
   const steps = pipeline.filter((s) => !(skipBuild && s === 'building'))
-  // One thin segment per step, label and timing underneath (left aligned), like a progress bar
-  // split into phases. The colour carries the state; only the current step animates.
-  // Phones: six labels do not fit, so the bar stands alone with one summary line under it.
+  // Phones: the labels do not fit, so the circles stand alone with one summary line under them.
   const curIdx = steps.findIndex((s) => pipeline.indexOf(s) >= reached)
   const cur = steps[curIdx === -1 ? steps.length - 1 : curIdx] ?? ('queued' as DeployStatus)
   const finished = status === 'live' || status === 'superseded' || status === 'rolled_back'
   const curStart = at(cur)
   return (
     <div className="flex flex-col gap-2">
-      <ol className="grid gap-x-1.5" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
-        {steps.map((s) => {
+      <ol className="grid" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
+        {steps.map((s, i) => {
           const idx = pipeline.indexOf(s)
-          const done = idx < reached || (idx === reached && (status === 'live' || status === 'superseded' || status === 'rolled_back'))
+          const done = idx < reached || (idx === reached && finished)
           const current = idx === reached && !done
           const bad = current && failed
           const start = at(s)
@@ -127,32 +125,30 @@ export function DeployProgress({
           const state = bad ? t.status[status] : done ? t.deployments.stepDone : current ? t.deployments.stepCurrent : t.deployments.stepPending
           return (
             <li key={s} className="flex min-w-0 flex-col gap-2" aria-current={current ? 'step' : undefined} aria-label={`${t.status[s]}: ${state}`}>
-              <span className="relative block h-1 overflow-hidden rounded-full bg-fill" aria-hidden>
+              <span className="flex items-center" aria-hidden>
                 <span
                   className={cn(
-                    'absolute inset-0 origin-left rounded-full transition-[transform,background-color] duration-500 ease-out',
-                    bad ? 'bg-danger' : done ? 'bg-title' : 'progress-stripes bg-info',
-                  )}
-                  style={{ transform: `scaleX(${done || current ? 1 : 0})` }}
-                />
-              </span>
-              <span className="flex min-w-0 flex-col max-sm:hidden">
-                <span
-                  className={cn(
-                    'flex min-w-0 items-center gap-1 text-xs font-medium',
-                    bad ? 'text-danger-fg' : done || current ? 'text-title' : 'text-description',
+                    'grid size-[18px] shrink-0 place-items-center rounded-full text-white transition-colors duration-300',
+                    bad ? 'bg-danger' : done ? 'bg-success' : current ? 'bg-info/15' : 'border-[1.5px] border-fill-strong',
                   )}
                 >
                   {bad ? (
-                    <X className="size-3 shrink-0" strokeWidth={3} />
-                  ) : current ? (
-                    <span className="size-1.5 shrink-0 animate-dot rounded-full bg-info" />
+                    <X className="size-2.5" strokeWidth={3} />
                   ) : done ? (
-                    <Check className="size-3 shrink-0 text-description" strokeWidth={3} />
+                    <Check className="size-2.5" strokeWidth={3} />
+                  ) : current ? (
+                    <span className="size-1.5 animate-dot rounded-full bg-info" />
                   ) : null}
-                  <span className="truncate">{bad ? t.status[status] : t.status[s]}</span>
                 </span>
-                <span className="h-4 truncate font-desc text-[11px] tabular-nums text-description">
+                {i < steps.length - 1 && (
+                  <span className={cn('mx-1.5 h-px flex-1 transition-colors duration-500', done ? 'bg-success' : 'bg-border')} />
+                )}
+              </span>
+              <span className="flex min-w-0 flex-col pr-2 max-sm:hidden">
+                <span className={cn('truncate text-xs font-medium', bad ? 'text-danger-fg' : done || current ? 'text-title' : 'text-description')}>
+                  {bad ? t.status[status] : t.status[s]}
+                </span>
+                <span className="h-4 truncate font-mono text-[11px] tabular-nums text-description">
                   {took !== undefined ? fmtDuration(t, took) : current && !bad && start ? <Elapsed since={start} /> : ''}
                 </span>
               </span>
@@ -161,20 +157,13 @@ export function DeployProgress({
         })}
       </ol>
       <p className={cn('flex items-center gap-1.5 text-xs font-medium sm:hidden', failed ? 'text-danger-fg' : 'text-title')}>
-        {failed ? (
-          <X className="size-3 shrink-0" strokeWidth={3} />
-        ) : finished ? (
-          <Check className="size-3 shrink-0 text-description" strokeWidth={3} />
-        ) : (
-          <span className="size-1.5 shrink-0 animate-dot rounded-full bg-info" />
-        )}
         <span>{failed ? `${t.status[status]} · ${t.status[cur]}` : finished ? t.status[status] : t.status[cur]}</span>
         {!failed && !finished && curStart && (
-          <span className="font-desc font-normal tabular-nums text-description">
+          <span className="font-mono font-normal tabular-nums text-description">
             · <Elapsed since={curStart} />
           </span>
         )}
-        <span className="ml-auto font-desc font-normal tabular-nums text-description">
+        <span className="ml-auto font-mono font-normal tabular-nums text-description">
           {finished ? steps.length : Math.max(curIdx, 0) + 1}/{steps.length}
         </span>
       </p>

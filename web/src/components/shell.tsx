@@ -14,7 +14,9 @@ import {
   Braces,
   Clock,
   Database,
+  GitBranch,
   GitPullRequest,
+  ArrowUpRight,
   HardDrive,
   ListOrdered,
   PanelLeftClose,
@@ -57,7 +59,7 @@ import { setTheme, useTheme, type ThemePref } from '@/lib/theme'
 import { setLang, useLang, useT, errorText } from '@/i18n'
 import { Lockup, Logo, PageTitleSlotProvider } from './common'
 import { Button } from './ui/button'
-import { Kbd } from './ui/badge'
+import { Kbd, StatusPill } from './ui/badge'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Field, Input } from './ui/input'
 import {
@@ -1083,20 +1085,15 @@ export function FullPageSkeleton() {
   </div>
 }
 
-/** The centered card used by sign-in and first-run setup while the route loads. */
+/** Sign-in and first-run setup while the route loads: the same split shell, the form sketched. */
 export function AuthSkeleton() {
-  return <div className="flex min-h-dvh flex-col bg-bg" aria-busy="true">
-    <div className="flex h-16 items-center px-4 sm:px-6"><Skeleton className="h-6 w-28" /></div>
-    <main className="flex flex-1 flex-col items-center px-4 pb-10 pt-6 sm:justify-center sm:pb-16 sm:pt-0">
-      <div className="w-full max-w-[420px] rounded-2xl border border-border-light bg-surface px-5 py-7 shadow-hero sm:px-9 sm:py-9">
-        <Skeleton className="h-7 w-44" />
-        <Skeleton className="mt-3 h-4 w-60 max-w-full" />
-        <Skeleton className="mt-7 h-10 w-full" />
-        <Skeleton className="mt-3 h-10 w-full" />
-        <Skeleton className="mt-6 h-10 w-full" />
-      </div>
-    </main>
-  </div>
+  return <AuthShell busy>
+    <Skeleton className="h-8 w-48" />
+    <Skeleton className="mt-3 h-4 w-60 max-w-full" />
+    <Skeleton className="mt-8 h-10 w-full" />
+    <Skeleton className="mt-4 h-10 w-full" />
+    <Skeleton className="mt-6 h-11 w-full" />
+  </AuthShell>
 }
 
 export function PageSkeleton() {
@@ -1113,33 +1110,92 @@ export function PageSkeleton() {
   )
 }
 
-/**
- * Sign-in and first-run setup: one centered card on a soft warm glow, the lockup above it,
- * language and theme in the corner. `wide` for forms with lists (the CLI consent page).
- */
-export function AuthLayout({ children, wide }: { children: React.ReactNode; wide?: boolean }) {
+const artTimes = ['0:01', '0:38', '0:06', '0:01']
+
+/** The showcase beside the form: one deployment going live and a preview on the side. Wide screens only. */
+function AuthArt() {
   const t = useT()
   return (
-    <div className="relative isolate flex min-h-dvh flex-col overflow-hidden bg-bg">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[520px] bg-[radial-gradient(60%_70%_at_50%_0%,var(--bg-medium),transparent_75%)]"
-      />
-      <div className="flex h-16 shrink-0 items-center justify-between gap-3 px-4 sm:px-6">
-        <Lockup />
-        <div className="flex items-center gap-2">
-          <LangToggle />
-          <ThemeToggle />
+    <aside aria-hidden className="auth-art m-3 ml-0 hidden flex-col lg:flex">
+      <div className="relative flex flex-1 items-center justify-center px-10 pt-16 xl:px-16">
+        <div className="relative w-full max-w-[440px]">
+          <div className="auth-card rounded-2xl p-5">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm font-medium text-subtitle">{t.auth.artDeploy}</span>
+              <StatusPill tone="live">{t.status.live}</StatusPill>
+            </div>
+            <div className="mt-3 flex min-w-0 items-center gap-2 font-mono text-[13px] text-title">
+              <GitBranch className="size-3.5 shrink-0 text-description" />
+              <span>main</span>
+              <span className="text-description">·</span>
+              <span className="text-description">a3f9c21</span>
+              <span className="truncate font-sans text-subtitle">feat: new checkout</span>
+            </div>
+            <ol className="mt-4 flex flex-col gap-2.5 border-t border-border-light pt-4">
+              {t.auth.artSteps.map((step, i) => (
+                <li key={step} className="flex items-center gap-2.5 text-sm text-title">
+                  <span className="grid size-4 shrink-0 place-items-center rounded-full bg-success text-white">
+                    <Check className="size-2.5" strokeWidth={3} />
+                  </span>
+                  <span className="flex-1 truncate">{step}</span>
+                  <span className="font-mono text-xs text-description">{artTimes[i]}</span>
+                </li>
+              ))}
+            </ol>
+            <div className="mt-4 flex items-center gap-2 rounded-lg bg-fill-weak px-3 py-2 font-mono text-[13px] text-title">
+              <Globe className="size-3.5 shrink-0 text-description" />
+              <span className="flex-1 truncate">app.example.com</span>
+              <ArrowUpRight className="size-3.5 shrink-0 text-description" />
+            </div>
+          </div>
+          <div className="auth-card absolute -right-6 -top-14 w-[248px] rotate-[2deg] rounded-xl px-4 py-3 xl:-right-12">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-subtitle">
+                <GitPullRequest className="size-3.5" />
+                {t.auth.artPreview} · #128
+              </span>
+              <StatusPill tone="building">{t.status.building}</StatusPill>
+            </div>
+            <div className="mt-1.5 truncate font-mono text-xs text-description">pr-128.preview.example.com</div>
+          </div>
         </div>
       </div>
-      <main className="flex flex-1 flex-col items-center px-4 pb-10 pt-6 sm:justify-center sm:pb-16 sm:pt-0">
-        <div className={cn('w-full animate-reveal rounded-2xl border border-border-light bg-surface px-5 py-7 shadow-hero sm:px-9 sm:py-9', wide ? 'max-w-[560px]' : 'max-w-[420px]')}>
-          {children}
+      <div className="px-10 pb-12 pt-10 xl:px-16">
+        <p className="max-w-[520px] text-balance text-[32px]/[40px] font-medium tracking-[-0.02em] text-title">{t.auth.artHeadline}</p>
+        <p className="mt-3 max-w-[480px] text-pretty font-desc text-base text-subtitle">{t.auth.artLede}</p>
+      </div>
+    </aside>
+  )
+}
+
+function AuthShell({ children, wide, busy }: { children: React.ReactNode; wide?: boolean; busy?: boolean }) {
+  const t = useT()
+  return (
+    <div className="grid min-h-dvh bg-bg lg:grid-cols-[minmax(0,1fr)_clamp(480px,54%,960px)]" aria-busy={busy || undefined}>
+      <div className="flex min-h-dvh min-w-0 flex-col">
+        <div className="flex h-16 shrink-0 items-center justify-between gap-3 px-5 sm:px-8 lg:h-[76px] lg:px-12">
+          <Lockup />
+          <div className="flex items-center gap-2">
+            <LangToggle />
+            <ThemeToggle />
+          </div>
         </div>
-        <p className="mt-6 text-center font-desc text-xs text-description">{t.app.tagline}</p>
-      </main>
+        <main className="flex flex-1 flex-col px-5 pb-10 pt-4 sm:items-center sm:justify-center sm:px-8 lg:px-12">
+          <div className={cn('w-full', !busy && 'animate-reveal', wide ? 'max-w-[520px]' : 'max-w-[380px]')}>{children}</div>
+        </main>
+        <p className="px-5 pb-6 font-desc text-xs text-description sm:px-8 lg:px-12">{t.app.tagline}</p>
+      </div>
+      <AuthArt />
     </div>
   )
+}
+
+/**
+ * Sign-in, registration and first-run setup: the form flat on the left with no card around it,
+ * a deployment showcase on the right (wide screens). `wide` for forms with lists (the CLI consent page).
+ */
+export function AuthLayout({ children, wide }: { children: React.ReactNode; wide?: boolean }) {
+  return <AuthShell wide={wide}>{children}</AuthShell>
 }
 
 /** "What happens next" steps (setup) and the divider label above them. */

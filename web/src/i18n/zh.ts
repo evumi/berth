@@ -278,6 +278,11 @@ export const zh = {
       { title: '建好你的团队', body: '团队名称之后可以在设置里改，也可以再建更多团队。' },
       { title: '部署第一个服务', body: '新建项目，从 Git 仓库、Docker 镜像或模板创建服务。' },
     ],
+    artHeadline: '推送代码，网站就上线了',
+    artLede: '服务、数据库，还有每个 Pull Request 的预览环境，都跑在你自己的服务器上。构建、路由和健康检查交给 Berth。',
+    artDeploy: '部署',
+    artPreview: '预览环境',
+    artSteps: ['收到提交', '镜像构建完成', '健康检查通过', '流量已切换'],
   },
   nav: {
     collapseSidebar: '收起侧边栏',
