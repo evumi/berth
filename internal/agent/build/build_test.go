@@ -162,6 +162,28 @@ func TestRedactor(t *testing.T) {
 	}
 }
 
+func TestBuildPublicLogSettings(t *testing.T) {
+	var red Redactor
+	b := &Builder{cfg: Config{NewRedactor: func(values []string) Redactor {
+		red = NewRedactor(values)
+		return red
+	}}}
+	// Invalid org stops before any network or Docker call, after the build redactor is built.
+	_, err := b.Build(context.Background(), &agentpb.Build{
+		BuildSecrets: map[string]string{
+			"PORT": "8080", "NODE_ENV": "production", "LOG_LEVEL": "info", "PASSWORD": "6379",
+		},
+		Redact: []string{"explicit-secret"}, GitToken: "git-secret",
+	}, nil)
+	if err == nil || red == nil {
+		t.Fatal("expected validation failure after redactor initialization")
+	}
+	got := string(red.Redact([]byte("listen :8080 production info 6379 explicit-secret git-secret")))
+	if want := "listen :8080 production info *** *** ***"; got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
 // Two secrets that overlap in the output: the old longest-first replace masked one and left
 // the rest of the other readable.
 func TestRedactorOverlappingSecrets(t *testing.T) {

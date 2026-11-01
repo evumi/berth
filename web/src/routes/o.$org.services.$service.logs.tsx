@@ -9,7 +9,7 @@ import { SeenLines, capBuffer } from '@/lib/logs'
 import { cn, shortId } from '@/lib/utils'
 import { errorText, useLang, useT } from '@/i18n'
 import { useServiceEnv } from '@/components/service-ctx'
-import { Dot } from '@/components/common'
+import { CopyButton, Dot } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { IconInput, NativeSelect } from '@/components/ui/input'
 import { Card } from '@/components/ui/card'
@@ -198,6 +198,10 @@ function LogsTab() {
             {t.logs.autoScroll}
           </label>
           <div className="ml-auto flex items-center gap-1 sm:ml-0">
+            <CopyButton
+              value={visible.map((l) => `${l.at} [${l.instance_id}] ${l.stderr ? 'stderr' : 'stdout'} ${l.line}`).join('\n')}
+              label={t.logs.copyVisible}
+            />
             <Button size="sm" variant={paused ? 'primary' : 'secondary'} onClick={() => (paused ? resume() : setPaused(true))}>
               {paused ? <Play /> : <Pause />}
               {paused ? t.logs.resume : t.logs.pause}
@@ -219,10 +223,15 @@ function LogsTab() {
         </div>
         <div
           ref={scroller}
+          onPointerDown={() => {
+            pausedRef.current = true
+            setPaused(true)
+            setFollow(false)
+          }}
           onWheel={(e) => {
             if (e.deltaY < 0 && follow) setFollow(false)
           }}
-          className="h-[min(62vh,560px)] overflow-auto py-2 font-mono text-[12px] leading-[1.65] [scrollbar-color:var(--term-border)_transparent] [scrollbar-width:thin]"
+          className="h-[min(62vh,560px)] select-text overflow-auto py-2 font-mono text-[12px] leading-[1.65] [scrollbar-color:var(--term-border)_transparent] [scrollbar-width:thin]"
           role="log"
           aria-live="off"
         >

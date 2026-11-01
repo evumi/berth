@@ -16,6 +16,7 @@ import (
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agent/traefik"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -344,8 +345,10 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 	case *agentpb.PanelMessage_Run:
 		req := d.withDatabaseHosts(ctx, d.withKVURL(d.withConfigURL(ctx, c.Run)))
 		vals := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
-		for _, v := range req.GetEnv() {
-			vals = append(vals, v)
+		for k, v := range req.GetEnv() {
+			if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
+				vals = append(vals, v)
+			}
 		}
 		red := redact.New(vals)
 		if err := d.trustRegistry(req.GetRegistryAuth()); err != nil {
@@ -697,8 +700,10 @@ func (d *dispatcher) streamLogs(ctx context.Context, id string, req *agentpb.Str
 func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *agentpb.CommandResult {
 	vals := append([]string(nil), req.GetRedact()...)
 	vals = append(vals, req.GetGitToken())
-	for _, v := range req.GetBuildSecrets() {
-		vals = append(vals, v)
+	for k, v := range req.GetBuildSecrets() {
+		if !core.PublicLogVariable(k, v) {
+			vals = append(vals, v)
+		}
 	}
 	vals = append(vals, authSecrets(req.GetPush())...)
 	red := redact.New(vals)

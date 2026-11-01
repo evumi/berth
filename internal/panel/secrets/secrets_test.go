@@ -130,6 +130,31 @@ func (e *env) set(t *testing.T, g graphIDs, serviceID, key, value string, build 
 	return v
 }
 
+func TestResolvePublicLogSettings(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	for key, value := range map[string]string{
+		"PORT": "8080", "REDIS_PORT": "6379", "NODE_ENV": "production", "LOG_LEVEL": "info",
+		"PASSWORD": "6379", "TOKEN": "private-token", "HTTP_PORT": "not-a-port",
+	} {
+		e.set(t, e.a, "", key, value, true)
+	}
+	for _, build := range []bool{false, true} {
+		resolve := e.box.Resolve
+		if build {
+			resolve = e.box.ResolveBuild
+		}
+		env, red, err := resolve(ctx, e.db.Org(e.a.org), e.a.prod, e.a.svc)
+		must(t, err)
+		if env["PORT"] != "8080" || env["PASSWORD"] != "6379" {
+			t.Fatal("redaction policy changed injected values")
+		}
+		if want := []string{"private-token", "not-a-port", "6379"}; !reflect.DeepEqual(red, want) {
+			t.Fatalf("build=%v redact=%v want=%v", build, red, want)
+		}
+	}
+}
+
 func TestResolve(t *testing.T) {
 	ctx := context.Background()
 	e := setup(t)
@@ -150,10 +175,10 @@ func TestResolve(t *testing.T) {
 	}{
 		{"web run", a.svc, false,
 			map[string]string{"DATABASE_URL": "postgres://web-only-secret", "LOG_LEVEL": "info", "EMPTY": ""},
-			[]string{"postgres://web-only-secret", "info"}},
+			[]string{"postgres://web-only-secret"}},
 		{"worker run", a.svc2, false,
 			map[string]string{"DATABASE_URL": "postgres://shared-secret", "LOG_LEVEL": "info", "QUEUE": "worker-queue-secret", "EMPTY": ""},
-			[]string{"postgres://shared-secret", "worker-queue-secret", "info"}},
+			[]string{"postgres://shared-secret", "worker-queue-secret"}},
 		{"web build", a.svc, true,
 			map[string]string{"DATABASE_URL": "postgres://shared-secret"},
 			[]string{"postgres://shared-secret"}},
@@ -162,7 +187,7 @@ func TestResolve(t *testing.T) {
 			[]string{"postgres://shared-secret", "worker-queue-secret"}},
 		{"env only", "", false,
 			map[string]string{"DATABASE_URL": "postgres://shared-secret", "LOG_LEVEL": "info", "EMPTY": ""},
-			[]string{"postgres://shared-secret", "info"}},
+			[]string{"postgres://shared-secret"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

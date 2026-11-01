@@ -36,8 +36,11 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
    only over the mTLS gRPC stream. This explicit reveal contract supersedes write-only
    variables at the owner's request; bulk reads still never return plaintext.
 4. **Build secrets never become build args.** They go in as BuildKit secret mounts.
-5. **Agent logs are redacted** before they leave the agent: every value of every variable the
-   container was started with, plus its base64 and URL-encoded forms, becomes `***`.
+5. **Agent logs are redacted** before they leave the agent: private variable values and their
+   base64 and URL-encoded forms become `***`. System variables and validated public diagnostic
+   settings in `core.PublicLogVariable` (known ports, runtime modes, log levels) are excluded
+   from log matching. Unknown settings remain private; a value shared with a private variable
+   is still redacted. This does not change variable API visibility or build secret mounts.
 6. **No Docker socket, no host bind mounts, no privileged mode** for user containers. User
    containers run with the gVisor runtime (`runsc`) when the node has it.
 7. **Fork PRs never deploy automatically** and preview environments never inherit production

@@ -653,6 +653,7 @@ export const zh = {
     open: '查看详情',
   },
   logs: {
+    copyVisible: '复制当前日志',
     omitted: (n: number) => `已省略 ${n} 行`,
     title: '运行日志',
     allInstances: '所有实例',

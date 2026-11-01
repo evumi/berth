@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"encoding/base64"
 	"errors"
 	"net/netip"
 	"strings"
@@ -128,6 +129,23 @@ func TestEnvSecrets(t *testing.T) {
 	got := envSecrets([]string{"PATH=/usr/bin", "SECRET=abc=def", "PORT=80", "TOKEN=t"}, "SECRET,TOKEN")
 	if strings.Join(got, "|") != "abc=def|t" {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestPublicSettingsInContainerLogs(t *testing.T) {
+	env := map[string]string{
+		"PORT": "8080", "REDIS_PORT": "6379", "NODE_ENV": "production", "LOG_LEVEL": "info",
+		"PASSWORD": "6379", "TOKEN": "private-token",
+	}
+	for _, label := range []string{
+		strings.Join(redactEnvKeys(env), ","),
+		"PORT,REDIS_PORT,NODE_ENV,LOG_LEVEL,PASSWORD,TOKEN", // pre-upgrade label after restart
+	} {
+		r := redact.New(envSecrets(envList(env), label))
+		got := r.String("listen :8080 production info credential=6379 token=private-token encoded=" + base64.StdEncoding.EncodeToString([]byte("6379")))
+		if want := "listen :8080 production info credential=*** token=*** encoded=***"; got != want {
+			t.Fatalf("label=%q got=%q want=%q", label, got, want)
+		}
 	}
 }
 

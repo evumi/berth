@@ -667,6 +667,7 @@ export const en: Messages = {
     open: 'Open details',
   },
   logs: {
+    copyVisible: 'Copy visible logs',
     omitted: (n: number) => `${n} line${n === 1 ? '' : 's'} omitted`,
     title: 'Logs',
     allInstances: 'All instances',

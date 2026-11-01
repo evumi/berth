@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -94,6 +96,22 @@ func runMsg(id, inst string) *agentpb.PanelMessage {
 	return &agentpb.PanelMessage{RequestId: id, Cmd: &agentpb.PanelMessage_Run{Run: &agentpb.RunContainer{
 		InstanceId: inst, Image: "x", Name: "berth-x-" + inst, Env: map[string]string{"DB_PASSWORD": "correct-horse"},
 	}}}
+}
+
+func TestRunErrorPreservesPublicLogSettings(t *testing.T) {
+	s := newSink()
+	rt := &fakeRuntime{runErr: errors.New("listen :8080 production info credential=6379 encoded=" + base64.StdEncoding.EncodeToString([]byte("6379")))}
+	d := newTestDispatcher(t, rt, s)
+	msg := runMsg("public-settings", "i1")
+	msg.GetRun().Env = map[string]string{
+		"PORT": "8080", "NODE_ENV": "production", "LOG_LEVEL": "info", "PASSWORD": "6379",
+	}
+	ctx := context.Background()
+	d.handle(ctx, ctx, msg)
+	got := s.nextResult(t, "public-settings").GetError()
+	if want := "listen :8080 production info credential=*** encoded=***"; got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
 }
 
 func TestIdempotentByRequestID(t *testing.T) {

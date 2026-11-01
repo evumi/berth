@@ -159,10 +159,14 @@ func TestJobMutationsCarryOrg(t *testing.T) {
 }
 
 func TestRunJobStreamsRedactedOutput(t *testing.T) {
-	rt := &fakeJobs{fakeRuntime: &fakeRuntime{}, lines: []string{"pw=correct-horse", "x=extra-secret-1 port 8080"}, exit: 3}
+	rt := &fakeJobs{fakeRuntime: &fakeRuntime{}, lines: []string{"pw=correct-horse", "x=extra-secret-1 port 8080 redis 6379 production info"}, exit: 3}
 	s := newSink()
 	d := jobDispatcher(t, rt, s)
-	d.handle(context.Background(), context.Background(), jobMsg("r1", "run_a"))
+	msg := jobMsg("r1", "run_a")
+	msg.GetRunJob().Container.Env["REDIS_PORT"] = "6379"
+	msg.GetRunJob().Container.Env["NODE_ENV"] = "production"
+	msg.GetRunJob().Container.Env["LOG_LEVEL"] = "info"
+	d.handle(context.Background(), context.Background(), msg)
 	res := s.nextResult(t, "r1")
 	if !res.GetOk() || res.GetRunJob().GetExitCode() != 3 {
 		t.Fatalf("result %+v", res)
@@ -171,7 +175,7 @@ func TestRunJobStreamsRedactedOutput(t *testing.T) {
 	if !eof || strings.Contains(logs, "correct-horse") || strings.Contains(logs, "extra-secret-1") {
 		t.Fatalf("logs %q eof %v", logs, eof)
 	}
-	if !strings.Contains(logs, "pw=***") || !strings.Contains(logs, "port 8080") {
+	if !strings.Contains(logs, "pw=***") || !strings.Contains(logs, "port 8080 redis 6379 production info") {
 		t.Fatalf("logs %q", logs)
 	}
 	for _, m := range s.msgs {

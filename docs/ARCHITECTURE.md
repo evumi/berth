@@ -556,12 +556,20 @@ reuse; there is no VACUUM.
   `BERTH_KV_PREFIX` (not secret) by the capabilities wrapper when kv is on (§20),
   `BERTH_SIGNING_SECRET` and `CRON_SECRET` (secret, redacted) by the cron wrapper when cron is
   on (§21); users cannot set `BERTH_*` keys.
-- The agent also redacts every non-system env value of a container; it records which env keys to
+- Log matching excludes validated public diagnostic settings (`core.PublicLogVariable`):
+  known port keys with decimal values 0–65535, standard `NODE_ENV` modes and `LOG_LEVEL` levels.
+  Unknown keys and nonstandard values stay private. A value also used by a private variable
+  remains redacted, including its encoded forms. This exception applies to runtime, build and
+  job logs; variables remain encrypted, hidden in bulk APIs and mounted as build secrets.
+- The agent also redacts every other non-system env value of a container; it records which env keys to
   redact in the agent-owned label `berth.redact-env` so this survives agent restarts. Values
   shorter than 4 characters are not redacted (too many false positives). Output is matched per
   line, so each line of a multi-line value (a PEM key, JSON credentials), trimmed of whitespace
   and `\r`, is also redacted on its own when it has at least 8 characters (shorter lines are
   mostly structure such as `{`); the panel's redactor does the same.
+  Reading existing container labels rechecks the public-setting policy. Explicit redaction
+  lists remain authoritative; upgrade both panel and agents and redeploy to replace old lists.
+  Previously stored redacted deployment logs cannot recover their original text.
 
 ## 6. Routing and certificates
 
@@ -693,6 +701,9 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
   cap (see Node cleanup). The agent reads logs through the Docker API (`ContainerLogs`, follow + since/tail),
   redacts, and streams them to the panel on demand (`StreamLogs` command, `LogChunk`
   messages). The panel fans them out to browsers over SSE.
+  The log viewer copies the current filtered buffer with timestamps, instance IDs and stream
+  names. Starting a text selection pauses incoming display updates and automatic scrolling;
+  the bounded pending buffer resumes through the existing Continue/Auto-scroll controls.
 - Deployment logs (build output, pull progress, start-up output; §3) are streamed the same way
   and also persisted by the panel (last 1 MB per deployment) in SQLite, subject to deployment
   log retention (§3).

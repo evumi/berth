@@ -300,7 +300,7 @@ func Last4(value string) string {
 }
 
 // Resolve decrypts the variables a service sees at run time: env-wide variables overlaid by the
-// service's own (service wins). redact lists every resolved non-empty value, sorted longest
+// service's own (service wins). redact lists private resolved non-empty values, sorted longest
 // first, for log redaction (the agent adds encodings). This is the only bulk decrypting call.
 func (b *Box) Resolve(ctx context.Context, os store.OrgStore, envID, serviceID string) (env map[string]string, redact []string, err error) {
 	return b.resolve(ctx, os, envID, serviceID, false)
@@ -350,8 +350,8 @@ func (b *Box) resolve(ctx context.Context, os store.OrgStore, envID, serviceID s
 	}
 	seen := map[string]bool{}
 	redact := make([]string, 0, len(env))
-	for _, val := range env {
-		if val != "" && !seen[val] {
+	for key, val := range env {
+		if val != "" && !core.PublicLogVariable(key, val) && !seen[val] {
 			seen[val] = true
 			redact = append(redact, val)
 		}

@@ -18,6 +18,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // Labels the agent owns. The panel sets the berth.org/project/env/service/deployment/instance
@@ -160,11 +161,11 @@ func validateRun(req *agentpb.RunContainer) error {
 	return ValidateExternalPorts(req.GetExternalPorts())
 }
 
-// redactEnvKeys lists the env keys whose values are secret (everything but system variables).
+// redactEnvKeys excludes system variables and validated public diagnostic settings.
 func redactEnvKeys(env map[string]string) []string {
 	keys := make([]string, 0, len(env))
-	for k := range env {
-		if !systemEnv[k] && !strings.Contains(k, ",") {
+	for k, v := range env {
+		if !systemEnv[k] && !core.PublicLogVariable(k, v) && !strings.Contains(k, ",") {
 			keys = append(keys, k)
 		}
 	}

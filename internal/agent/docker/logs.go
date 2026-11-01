@@ -15,6 +15,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // DefaultTail is used when StreamLogs has neither tail nor since, so an unbounded history is
@@ -106,7 +107,8 @@ func envSecrets(env []string, keysLabel string) []string {
 	var out []string
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
-		if ok && keys[k] {
+		// Recheck old labels too, so an agent restart applies the current policy.
+		if ok && keys[k] && !core.PublicLogVariable(k, v) {
 			out = append(out, v)
 		}
 	}

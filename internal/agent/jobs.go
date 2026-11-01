@@ -9,6 +9,7 @@ import (
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -134,7 +135,7 @@ func (d *dispatcher) runJob(ctx context.Context, id string, req *agentpb.RunJob)
 	vals := append([]string(nil), c.GetRedact()...)
 	vals = append(vals, authSecrets(c.GetRegistryAuth())...)
 	for k, v := range c.GetEnv() {
-		if !systemEnvKey(k) {
+		if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
 			vals = append(vals, v)
 		}
 	}

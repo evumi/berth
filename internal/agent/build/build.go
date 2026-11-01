@@ -33,6 +33,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/gitsrc"
 	"github.com/evumi/berth/internal/workerbundle"
 )
@@ -251,8 +252,10 @@ func (b *Builder) Build(ctx context.Context, req *agentpb.Build, log func(chunk 
 		if req.GetGitToken() != "" {
 			hide = append(hide, gitsrc.BasicAuthUser+":"+req.GetGitToken())
 		}
-		for _, v := range req.GetBuildSecrets() {
-			hide = append(hide, v)
+		for k, v := range req.GetBuildSecrets() {
+			if !core.PublicLogVariable(k, v) {
+				hide = append(hide, v)
+			}
 		}
 		if p := req.GetPush(); p != nil {
 			hide = append(hide, p.GetPassword())
