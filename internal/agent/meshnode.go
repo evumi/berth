@@ -144,6 +144,9 @@ func (m *meshRuntime) RemoveContainer(ctx context.Context, id string) error {
 func (m *meshRuntime) RemoveInstance(ctx context.Context, instanceID string) error {
 	return m.rt().RemoveInstance(ctx, instanceID)
 }
+func (m *meshRuntime) RecoverContainer(ctx context.Context, req *agentpb.RecoverContainer) (*agentpb.RecoverContainerResult, error) {
+	return m.rt().RecoverContainer(ctx, req)
+}
 func (m *meshRuntime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan struct{}, emit func(docker.LogLine)) (*agentpb.RunJobResult, error) {
 	return m.jobs.RunJob(ctx, req, cancel, emit)
 }

@@ -561,7 +561,13 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		PreviewBuildIsolation:   true,
 		VolumeTransfer:          a.disp.volumes != nil && a.disp.volumes.runtime != nil,
 		ContainerFiles:          supportsContainerFiles(a.rt),
+		ContainerRecovery:       supportsRecovery(a.rt),
 	}, nil
+}
+
+func supportsRecovery(rt Runtime) bool {
+	_, ok := rt.(ContainerRecoverer)
+	return ok
 }
 
 // Injected runtimes must not advertise file installation they may silently ignore.

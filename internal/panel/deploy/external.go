@@ -146,7 +146,9 @@ func (o *Orchestrator) SetExternalAllowlist(ctx context.Context, orgID, instance
 		InstanceId: inst.ID, ContainerId: inst.ContainerID, ExternalPorts: []*agentpb.ExternalPort{p},
 	}}})
 	if err != nil && (closed || len(cidrs) > 0) {
-		// Old agents and failed firewall writes must not leave an existing open listener.
+		// Old agents and failed firewall writes must not leave an existing open listener, and
+		// container recovery must not reopen it.
+		o.stoppedOutside(inst.NodeID, inst.ID, inst.ContainerID)
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.cfg.RunTimeout)
 		defer cancel()
 		_, stopErr := o.call(sctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Stop{Stop: &agentpb.StopContainer{ContainerId: inst.ContainerID}}})

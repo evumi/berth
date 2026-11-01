@@ -406,7 +406,8 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(),
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
 		caps: Capabilities{PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
-			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles()}}
+			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(),
+			ContainerRecovery: hello.GetContainerRecovery()}}
 	s.reg.register(c)
 	go s.pushEndpoints(c)
 	s.log.Info("node connected", "node", n.ID, "version", n.Version, "ingress", n.Ingress)

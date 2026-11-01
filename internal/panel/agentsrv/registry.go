@@ -21,6 +21,10 @@ import (
 // within the grace period).
 var ErrNodeOffline = errors.New("node is not connected")
 
+// ErrRecoveryUnsupported is returned by Send for RecoverContainer to an agent that does not
+// advertise it (older agents keep Docker's restart policy as the only recovery).
+var ErrRecoveryUnsupported = errors.New("container recovery refused: upgrade this node agent to support it")
+
 var idEnc = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 // NewID returns prefix + 20 random base32 characters (lowercase, so it is usable in Docker
@@ -210,6 +214,8 @@ type Capabilities struct {
 	ListenerHandover bool
 	VolumeTransfer   bool
 	ContainerFiles   bool
+	// ContainerRecovery: understands RecoverContainer.
+	ContainerRecovery bool
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -265,6 +271,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		if len(cmd.GetRun().GetFiles()) > 0 && !c.caps.ContainerFiles {
 			return nil, errors.New("container files refused: upgrade this node agent to support container file installation")
+		}
+		if cmd.GetRecoverContainer() != nil && !c.caps.ContainerRecovery {
+			return nil, ErrRecoveryUnsupported
 		}
 		if err := c.send(cmd); err != nil {
 			if cmd.GetDatabaseQuery() != nil {

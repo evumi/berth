@@ -129,6 +129,8 @@ message Hello {
   bool volume_transfer = 30;
   // Understands RunContainer.files (database external TLS certificates).
   bool container_files = 31;
+  // Understands RecoverContainer (the panel starts an exited container Docker gave up on).
+  bool container_recovery = 32;
 }
 
 message RunningJob {
@@ -236,6 +238,7 @@ message CommandResult {
     PullImageResult pull = 25;
     DatabaseControlResult database_control = 26;
     VolumeTransferResult volume_transfer = 27;
+    RecoverContainerResult recover_container = 28;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -414,6 +417,9 @@ message PanelMessage {
     // Node offline: copy one volume to another node (no container may use it meanwhile).
     ExportVolume export_volume = 45;
     ImportVolume import_volume = 46;
+    // One request id per attempt: a resend after a reconnect gets the cached result instead
+    // of a second start.
+    RecoverContainer recover_container = 47;
   }
 }
 // ExportVolume: stream the named volume (a tar of its root, numeric owners kept) to the panel
@@ -671,6 +677,26 @@ message RegistryAuth { string server = 1; string username = 2; string password =
 message StopContainer {
   string container_id = 1;
   int32 grace_seconds = 2;
+}
+
+// RecoverContainer starts a managed container that exited and that Docker is not restarting
+// (its restart manager was cancelled or ran out of retries). The check and the start happen
+// together on the agent: a running or restarting container is left alone, and nothing is done
+// unless the container carries berth.instance=<instance_id>.
+message RecoverContainer {
+  string instance_id = 1;
+  string container_id = 2;
+}
+
+// RecoverContainerResult: outcome is started | running | restarting | not_found | mismatch.
+// A failed start is ok=false with the error. The other fields describe the container as found
+// before any action.
+message RecoverContainerResult {
+  string outcome = 1;
+  string state = 2;        // docker state: exited | running | restarting | ...
+  int32 exit_code = 3;
+  bool oom_killed = 4;
+  int32 restart_count = 5;
 }
 
 // RemoveContainer force-removes a managed container. With instance_id (and no container_id) it

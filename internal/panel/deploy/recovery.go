@@ -1,0 +1,292 @@
+package deploy
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
+)
+
+// Container recovery: Docker's on-failure policy restarts a crashed container, but not one
+// whose restart manager was cancelled (`docker kill -s <signal>`), that used up its retries, or
+// that exited while the node was away. A live instance in that state serves nothing until
+// someone redeploys. The panel starts such a container again, a bounded number of times, and
+// only while the instance is still meant to serve. The agent checks and starts in one step, so
+// a container Docker is restarting is never started twice.
+
+// recovery is the per-instance state; it lives in memory only (a panel restart resets the
+// budget, and the reconnect Hellos that follow find what is still down).
+type recovery struct {
+	node      string
+	container string
+	cancel    context.CancelFunc // pending attempt; nil when none is scheduled
+	gen       int                // tells a cancelled attempt from the current one
+	attempts  []time.Time
+	stopped   bool // `docker stop` outside Berth: honoured, never undone
+	exhausted bool // the budget ran out; reported once
+}
+
+// scheduleRecovery arms one attempt for the instance after delay, unless one is pending or the
+// instance must not be recovered any more. Only the instance's own node and container count.
+func (o *Orchestrator) scheduleRecovery(inst core.Instance, nodeID, containerID string, delay time.Duration) {
+	if o.cfg.RecoverGrace < 0 || inst.NodeID != nodeID || containerID == "" ||
+		(inst.ContainerID != "" && inst.ContainerID != containerID) {
+		return
+	}
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[inst.ID]
+	if r == nil || r.container != containerID || r.node != nodeID {
+		r = &recovery{node: nodeID, container: containerID}
+		o.recoveries[inst.ID] = r
+	}
+	if r.cancel != nil || r.stopped || r.exhausted {
+		return
+	}
+	o.mu.Lock()
+	parent := o.runCtx
+	o.mu.Unlock()
+	if parent.Err() != nil {
+		return // shutting down; the next Hello reports the container again
+	}
+	ctx, cancel := context.WithCancel(parent)
+	r.gen++
+	r.cancel = cancel
+	gen := r.gen
+	o.bg.Go(func() {
+		defer cancel()
+		if err := o.cfg.Sleep(ctx, delay); err != nil {
+			return
+		}
+		if !o.takeRecovery(inst.ID, gen) {
+			return
+		}
+		o.attemptRecovery(ctx, inst, containerID)
+	})
+}
+
+// takeRecovery clears the pending attempt gen, reporting false when it was cancelled.
+func (o *Orchestrator) takeRecovery(instID string, gen int) bool {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	if r == nil || r.gen != gen || r.cancel == nil {
+		return false
+	}
+	r.cancel = nil
+	return true
+}
+
+// cancelRecovery drops a pending attempt: Docker started the container itself.
+func (o *Orchestrator) cancelRecovery(nodeID, instID, containerID string) {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	if r := o.recoveries[instID]; r != nil && r.node == nodeID && r.container == containerID && r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+}
+
+// stoppedOutside keeps a container stopped: an explicit `docker stop` (the panel's own stops
+// drain the instance first, so OnEvent only sees one for an instance that still serves), or a
+// stop the panel made to close a port (external.go).
+func (o *Orchestrator) stoppedOutside(nodeID, instID, containerID string) {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	if r == nil || r.container != containerID || r.node != nodeID {
+		r = &recovery{node: nodeID, container: containerID}
+		o.recoveries[instID] = r
+	}
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+	r.stopped = true
+}
+
+// pruneRecoveries forgets instances that are no longer live.
+func (o *Orchestrator) pruneRecoveries(live []core.Instance) {
+	ids := make(map[string]bool, len(live))
+	for _, i := range live {
+		ids[i.ID] = true
+	}
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	for id, r := range o.recoveries {
+		if !ids[id] {
+			if r.cancel != nil {
+				r.cancel()
+			}
+			delete(o.recoveries, id)
+		}
+	}
+}
+
+// reserveAttempt counts one attempt against the budget. It returns false, and whether the
+// caller should report that recovery stopped, when the budget is spent.
+func (o *Orchestrator) reserveAttempt(instID string) (n int, ok, report bool) {
+	now := o.cfg.Now()
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[instID]
+	if r == nil || r.stopped || r.exhausted {
+		return 0, false, false
+	}
+	kept := r.attempts[:0]
+	for _, at := range r.attempts {
+		if now.Sub(at) < o.cfg.RecoverWindow {
+			kept = append(kept, at)
+		}
+	}
+	r.attempts = kept
+	if len(r.attempts) >= o.cfg.RecoverMaxAttempts {
+		r.exhausted = true
+		return len(r.attempts), false, true
+	}
+	r.attempts = append(r.attempts, now)
+	return len(r.attempts), true, false
+}
+
+// recoveryDelay is the wait before the next attempt: the grace, times 4 per attempt already
+// made in the window (30 s, 2 min, 8 min with the defaults).
+func (o *Orchestrator) recoveryDelay(instID string) time.Duration {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	d := o.cfg.RecoverGrace
+	if r := o.recoveries[instID]; r != nil {
+		now := o.cfg.Now()
+		for _, at := range r.attempts {
+			if now.Sub(at) < o.cfg.RecoverWindow {
+				d *= 4
+			}
+		}
+	}
+	return d
+}
+
+// recoverable re-reads everything that decides whether the instance should still serve: the
+// copy the event came with may be stale by the time the grace has passed.
+func (o *Orchestrator) recoverable(ctx context.Context, ev core.Instance, containerID string) (*core.Instance, string) {
+	os := o.store.Org(ev.OrgID)
+	inst, err := os.Instance(ctx, ev.ID)
+	if err != nil {
+		return nil, "instance not found"
+	}
+	if inst.NodeID != ev.NodeID || (inst.ContainerID != "" && inst.ContainerID != containerID) {
+		return nil, "instance moved"
+	}
+	if inst.State != core.InstanceHealthy {
+		return nil, "instance is " + string(inst.State)
+	}
+	o.mu.Lock()
+	// Not o.inflight: a run leaves its serving instances marked after it ends.
+	busy := o.active[inst.ServiceID+"|"+inst.EnvironmentID] != nil || o.heldLocked(inst.ServiceID, inst.EnvironmentID)
+	_, kept := o.kept[inst.ID]
+	o.mu.Unlock()
+	if busy || kept {
+		return nil, "a deployment or stop of the service is in progress"
+	}
+	d, err := os.LiveDeployment(ctx, inst.ServiceID, inst.EnvironmentID)
+	if err != nil || d.ID != inst.DeploymentID || d.Status != core.DeployLive {
+		return nil, "deployment is not the live one"
+	}
+	ds, err := os.Deployments(ctx, inst.ServiceID, inst.EnvironmentID, 20)
+	if err != nil {
+		return nil, "deployments unavailable"
+	}
+	for _, x := range ds {
+		if !x.Status.Terminal() {
+			return nil, "a newer deployment is queued or running"
+		}
+	}
+	svc, err := os.Service(ctx, inst.ServiceID)
+	if err != nil || svc.Deleting {
+		return nil, "service is deleted"
+	}
+	if databases.IsCluster(svc) || inst.Member != 0 {
+		return nil, "database cluster members have their own recovery"
+	}
+	env, err := os.Environment(ctx, inst.EnvironmentID)
+	if err != nil || env.Status != core.EnvActive {
+		return nil, "environment is not active"
+	}
+	if len(svc.Volumes) > 0 {
+		// Single writer: nothing else of the service may hold its volumes.
+		others, err := os.ServiceInstances(ctx, inst.ServiceID, inst.EnvironmentID)
+		if err != nil {
+			return nil, "instances unavailable"
+		}
+		for _, x := range others {
+			if x.ID != inst.ID && (x.State == core.InstanceStarting || x.State == core.InstanceHealthy || x.State == core.InstanceDraining) {
+				return nil, "another instance of the service holds its volumes"
+			}
+		}
+	}
+	return inst, ""
+}
+
+// attemptRecovery runs one attempt and, when the start itself failed, arms the next one.
+func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, containerID string) {
+	rctx, cancel := context.WithTimeout(ctx, o.cfg.RunTimeout)
+	defer cancel()
+	inst, why := o.recoverable(rctx, ev, containerID)
+	if inst == nil {
+		o.log.Debug("container recovery skipped", "instance", ev.ID, "reason", why)
+		return
+	}
+	os := o.store.Org(inst.OrgID)
+	n, ok, report := o.reserveAttempt(inst.ID)
+	if !ok {
+		if report {
+			o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
+				"Instance %s keeps exiting: automatic recovery stopped after %d attempts within %s. Redeploy the service to start it again.",
+				inst.ID, n, o.cfg.RecoverWindow))
+			o.log.Warn("container recovery budget spent", "instance", inst.ID, "attempts", n)
+		}
+		return
+	}
+	res, err := o.agents.Send(rctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_RecoverContainer{
+		RecoverContainer: &agentpb.RecoverContainer{InstanceId: inst.ID, ContainerId: containerID},
+	}})
+	if err != nil {
+		// Not delivered (old agent, node away): no attempt was made. The node's next Hello
+		// reports the container again.
+		o.refundAttempt(inst.ID)
+		o.log.Info("container recovery not sent", "instance", inst.ID, "node", inst.NodeID, "err", err)
+		return
+	}
+	if !res.GetOk() {
+		o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
+			"Instance %s exited and Docker did not restart it. Berth could not start it again (attempt %d of %d): %s",
+			inst.ID, n, o.cfg.RecoverMaxAttempts, res.GetError()))
+		o.log.Warn("container recovery failed", "instance", inst.ID, "attempt", n, "err", res.GetError())
+		o.scheduleRecovery(*inst, inst.NodeID, containerID, o.recoveryDelay(inst.ID))
+		return
+	}
+	r := res.GetRecoverContainer()
+	switch r.GetOutcome() {
+	case "started":
+		o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
+			"Instance %s exited with code %d and Docker did not restart it. Berth started it again (attempt %d of %d).",
+			inst.ID, r.GetExitCode(), n, o.cfg.RecoverMaxAttempts))
+		o.log.Warn("container recovered", "instance", inst.ID, "node", inst.NodeID, "attempt", n, "exit_code", r.GetExitCode(), "oom_killed", r.GetOomKilled())
+	case "running", "restarting":
+		o.refundAttempt(inst.ID) // Docker had it in hand
+	default:
+		o.refundAttempt(inst.ID)
+		o.log.Info("container recovery found nothing to start", "instance", inst.ID, "outcome", r.GetOutcome())
+	}
+}
+
+// refundAttempt takes back the newest attempt when nothing was started.
+func (o *Orchestrator) refundAttempt(instID string) {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	if r := o.recoveries[instID]; r != nil && len(r.attempts) > 0 {
+		r.attempts = r.attempts[:len(r.attempts)-1]
+	}
+}

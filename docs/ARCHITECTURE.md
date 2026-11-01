@@ -247,6 +247,23 @@ previous live deployment once the new one is live.
    Hello, and the panel stores it and pushes routes, but only for that instance's own container
    on its own node. A database with external access (§14) also gets `external_ports`: the same
    container port published on every host address at its reserved host port.
+
+   **Container recovery** (`internal/panel/deploy/recovery.go`). Docker does not restart a
+   container whose restart manager was cancelled (`docker kill -s <signal>`), that used up its
+   retries, or that exited while its node was away, and the policy field still reads
+   `on-failure` in each case. When a healthy instance of the live deployment dies (`die`/`oom`)
+   and no `start` follows within 30 s, or a Hello reports its container `exited`, the panel
+   re-reads the instance, deployment, service and environment and sends `RecoverContainer`
+   only if all of these hold: the instance is still healthy on that node with that container,
+   its deployment is the live one with nothing newer queued or running, the service is not
+   being deleted and is not a database cluster, the environment is active, and (for services
+   with volumes) no other instance holds the volumes. The agent inspects the container and
+   starts it under the instance lock, and only when it exited and Docker is neither running
+   nor restarting it. The fresh start re-arms Docker's restart manager. The panel makes at
+   most 3 attempts per instance in 30 minutes, each waiting 4 times longer, then writes one
+   timeline note and stops until a new deployment. An explicit `docker stop` of a serving
+   instance is honoured and noted, never undone. Agents without `Hello.container_recovery`
+   are never sent the command.
 4. **healthy**: the agent health-checks each instance until it passes `healthy_threshold` times
    in a row, or fails after `start_timeout` (or at once when the container exits; one Docker is
    restarting is still starting, and a crash loop exits after the last retry). Any instance

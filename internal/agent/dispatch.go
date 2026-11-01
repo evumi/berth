@@ -385,6 +385,17 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		return ok()
 
+	case *agentpb.PanelMessage_RecoverContainer:
+		rc, okRC := d.rt.(ContainerRecoverer)
+		if !okRC {
+			return &agentpb.CommandResult{Error: "container recovery is not available on this node"}
+		}
+		r, err := rc.RecoverContainer(ctx, c.RecoverContainer)
+		if err != nil {
+			return fail(err, nil)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_RecoverContainer{RecoverContainer: r}}
+
 	case *agentpb.PanelMessage_Remove:
 		if c.Remove.GetContainerId() == "" && c.Remove.GetInstanceId() == "" && c.Remove.GetJobRunId() != "" {
 			return d.removeJob(ctx, c.Remove.GetJobRunId(), c.Remove.GetOrgId())

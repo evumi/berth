@@ -69,9 +69,16 @@ type Config struct {
 	// doubling, capped at 24 h) - this just bounds how often the backoff is checked (default
 	// 1 min; negative disables the periodic retry; OnDBCertificate still reconciles on its own).
 	DBCertRetry time.Duration
-	Sleep       func(ctx context.Context, d time.Duration) error
-	Now         func() time.Time
-	Log         *slog.Logger
+	// Container recovery (recovery.go): a live instance whose container exited and that Docker
+	// does not restart is started again after RecoverGrace (default 30 s; negative disables),
+	// at most RecoverMaxAttempts times (default 3) within RecoverWindow (default 30 min), each
+	// further attempt waiting 4 times longer.
+	RecoverGrace       time.Duration
+	RecoverMaxAttempts int
+	RecoverWindow      time.Duration
+	Sleep              func(ctx context.Context, d time.Duration) error
+	Now                func() time.Time
+	Log                *slog.Logger
 }
 
 func (c *Config) defaults() {
@@ -122,6 +129,15 @@ func (c *Config) defaults() {
 	}
 	if c.DBCertRetry == 0 {
 		c.DBCertRetry = time.Minute
+	}
+	if c.RecoverGrace == 0 {
+		c.RecoverGrace = 30 * time.Second
+	}
+	if c.RecoverMaxAttempts <= 0 {
+		c.RecoverMaxAttempts = 3
+	}
+	if c.RecoverWindow <= 0 {
+		c.RecoverWindow = 30 * time.Minute
 	}
 	if c.Sleep == nil {
 		c.Sleep = func(ctx context.Context, d time.Duration) error {
@@ -218,6 +234,9 @@ type Orchestrator struct {
 
 	dbCertMu      sync.Mutex
 	dbCertBackoff map[string]dbCertBackoffState // "org|service" -> retry state (external_tls.go)
+
+	recoverMu  sync.Mutex           // taken before mu, never while holding it
+	recoveries map[string]*recovery // instance id -> container recovery state (recovery.go)
 }
 
 var (
@@ -249,6 +268,7 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{},
 		kept: map[string]keptInst{}, runs: map[string]*run{},
 		dbCertBackoff: map[string]dbCertBackoffState{},
+		recoveries:    map[string]*recovery{},
 		runCtx:        context.Background(),
 	}, nil
 }

@@ -302,6 +302,8 @@ func cmdKind(m *agentpb.PanelMessage) string {
 		return "removenetwork"
 	case *agentpb.PanelMessage_DatabaseControl:
 		return "dbcontrol"
+	case *agentpb.PanelMessage_RecoverContainer:
+		return "recover"
 	}
 	return "other"
 }

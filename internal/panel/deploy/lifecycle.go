@@ -242,6 +242,8 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	o.cancelFailover(node.ID)
 	changed := false
 	var untracked []string // container ids
+	var exited []core.Instance
+	var exitedCtr []string
 	if len(hello.GetContainers()) > 0 {
 		live, err := o.store.System().AllLiveInstances(ctx)
 		if err != nil {
@@ -262,6 +264,10 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 				if inst, ok := byID[id]; ok {
 					if o.adoptAddr(ctx, node.ID, inst, c.GetContainerId(), c.GetBackendAddr()) {
 						changed = true
+					}
+					if c.GetState() == "exited" && inst.State == core.InstanceHealthy {
+						exited = append(exited, inst)
+						exitedCtr = append(exitedCtr, c.GetContainerId())
 					}
 					continue
 				}
@@ -303,6 +309,11 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	}
 	o.sweepLeftovers(ctx, node.ID)
 	o.sweepTornDown(ctx, node.ID)
+	// Containers that exited while the node was away, or that Docker gave up on: Docker's
+	// own restarts are over by now, so no grace.
+	for k, i := range exited {
+		o.scheduleRecovery(i, node.ID, exitedCtr[k], 0)
+	}
 }
 
 // sweepLeftovers stops instances (on nodeID, or everywhere for "") that are still draining,
@@ -366,13 +377,14 @@ func (o *Orchestrator) adoptAddr(ctx context.Context, nodeID string, inst core.I
 	return true
 }
 
-// OnEvent records container crashes on the deployment timeline, and follows a container that
-// Docker restarted onto another port (one created without a fixed port, by an older agent).
-// Wire it as agentsrv.Hooks.OnEvent.
+// OnEvent records container crashes on the deployment timeline and arms their recovery
+// (recovery.go), and follows a container that Docker restarted onto another port (one created
+// without a fixed port, by an older agent). Wire it as agentsrv.Hooks.OnEvent.
 func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	switch ev.GetAction() {
-	case "die", "oom":
+	case "die", "oom", "stop":
 	case "start":
+		o.cancelRecovery(nodeID, ev.GetInstanceId(), ev.GetContainerId())
 		if ev.GetBackendAddr() == "" {
 			return
 		}
@@ -399,8 +411,25 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 			}
 			return
 		}
+		if i.NodeID != nodeID || (i.ContainerID != "" && i.ContainerID != ev.GetContainerId()) {
+			return
+		}
+		if ev.GetAction() == "stop" {
+			// The panel drains an instance before it stops it: a stop of a healthy one came
+			// from outside Berth (docker stop), and is left as it is.
+			if i.State == core.InstanceHealthy {
+				o.stoppedOutside(nodeID, i.ID, ev.GetContainerId())
+				o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", fmt.Sprintf(
+					"Instance %s was stopped outside Berth (docker stop). It is not started again automatically; redeploy the service to start it.", i.ID))
+			}
+			return
+		}
 		o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", exitMessage(ev, i.Resources))
 		o.log.Warn("instance exited", "node", nodeID, "instance", i.ID, "action", ev.GetAction(), "exit_code", ev.GetExitCode())
+		if i.State == core.InstanceHealthy {
+			o.pruneRecoveries(live)
+			o.scheduleRecovery(i, nodeID, ev.GetContainerId(), o.recoveryDelay(i.ID))
+		}
 		return
 	}
 }

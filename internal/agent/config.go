@@ -178,6 +178,12 @@ type InstanceRemover interface {
 	RemoveInstance(ctx context.Context, instanceID string) error
 }
 
+// ContainerRecoverer starts an exited container Docker gave up on (*docker.Runtime).
+// Optional: without it RecoverContainer is refused and Hello does not advertise it.
+type ContainerRecoverer interface {
+	RecoverContainer(ctx context.Context, req *agentpb.RecoverContainer) (*agentpb.RecoverContainerResult, error)
+}
+
 // DataRemover removes what deleted services and environments leave besides containers
 // (*docker.Runtime). Optional: without it RemoveVolumes and RemoveNetwork are refused.
 type DataRemover interface {
