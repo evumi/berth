@@ -5,10 +5,12 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
@@ -670,5 +672,51 @@ func TestSharedPreviewDatabaseCleanupKeepsLegacyCopy(t *testing.T) {
 	}
 	if slices.Contains(removed, "shared") || !slices.Contains(removed, "own") {
 		t.Fatalf("volume removals %v", removed)
+	}
+}
+
+// The agent's own id check decides each removal (field report: svc_evumi_<suffix> was refused
+// as "not a panel id" and retried forever). Old and org-scoped service ids are removed and leave
+// the queue; a volume still in use stays queued until it is free.
+func TestVolumeRemovalOfScopedServiceIDsLeavesTheQueue(t *testing.T) {
+	e := newTestEnv(t, 1, func(c *Config) { c.CleanupRetry = -1 })
+	var mu sync.Mutex
+	inUse := true
+	var prefixes []string
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		rv := m.GetRemoveVolumes()
+		if rv == nil {
+			return nil, nil, false
+		}
+		p, err := docker.VolumePrefix(rv.GetOrgId(), rv.GetServiceId(), rv.GetEnvironmentId())
+		if err != nil {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Error: err.Error()}, nil, true
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if inUse && strings.Contains(p, "svc_evumi_") {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Error: "volume " + p + "data is still in use by a container"}, nil, true
+		}
+		prefixes = append(prefixes, p)
+		return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true}, nil, true
+	})
+	e.o.queueCleanup("node1", cleanupItem{kind: core.RemoveVolumesKind, org: "org_abc", svc: "svc_evumi_ab2c7d"})
+	e.o.queueCleanup("node1", cleanupItem{kind: core.RemoveVolumesKind, org: "org_abc", svc: "svc_legacy234567"})
+	e.o.flushCleanup("node1")
+	rs := e.removals()
+	if len(rs) != 1 || rs[0].ServiceID != "svc_evumi_ab2c7d" || !strings.Contains(rs[0].LastError, "in use") {
+		t.Fatalf("queue %+v", rs)
+	}
+	mu.Lock()
+	inUse = false
+	mu.Unlock()
+	e.o.flushCleanup("node1")
+	if len(e.removals()) != 0 || len(e.o.PendingCleanup("node1")) != 0 {
+		t.Fatalf("queue %+v", e.removals())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(prefixes, []string{"berth-org_abc-svc_legacy234567-", "berth-org_abc-svc_evumi_ab2c7d-"}) {
+		t.Fatalf("removed prefixes %v", prefixes)
 	}
 }

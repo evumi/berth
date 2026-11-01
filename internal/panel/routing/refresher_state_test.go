@@ -45,12 +45,12 @@ func TestCoveredPushIgnoresOtherCallersCancel(t *testing.T) {
 
 	actx, cancelA := context.WithCancel(context.Background())
 	aDone := make(chan error, 1)
-	go func() { aDone <- r.pushNode(actx, "n1", &agentpb.ApplyRoutes{Version: "0000000000000002-b"}, 2) }()
+	go func() { aDone <- r.pushNode(actx, "n1", &agentpb.ApplyRoutes{Version: "0000000000000002-b"}, 2, false) }()
 	<-s.started // A holds the node's queue
 
 	dDone := make(chan error, 1)
 	go func() {
-		dDone <- r.pushNode(context.Background(), "n1", &agentpb.ApplyRoutes{Version: "0000000000000001-a"}, 1)
+		dDone <- r.pushNode(context.Background(), "n1", &agentpb.ApplyRoutes{Version: "0000000000000001-a"}, 1, false)
 	}()
 	time.Sleep(50 * time.Millisecond) // D waits on the semaphore
 	cancelA()                         // A's caller goes away

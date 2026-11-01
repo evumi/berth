@@ -51,6 +51,8 @@ type ArchPlacer interface {
 type Router interface {
 	RefreshRoutes(ctx context.Context) error
 	RefreshNode(ctx context.Context, nodeID string) error
+	// Converge pushes the current routes to every ingress node that has not confirmed them.
+	Converge(ctx context.Context) error
 }
 
 // SecretResolver is the slice of internal/panel/secrets the orchestrator needs; *secrets.Box

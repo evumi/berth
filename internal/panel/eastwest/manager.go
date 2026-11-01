@@ -419,6 +419,7 @@ func (a Agents) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func()) {
 type RouterInner interface {
 	RefreshRoutes(ctx context.Context) error
 	RefreshNode(ctx context.Context, nodeID string) error
+	Converge(ctx context.Context) error
 }
 
 // Router triggers a sync after every route refresh: routing weights are what decide which
@@ -436,6 +437,12 @@ func (r Router) RefreshRoutes(ctx context.Context) error {
 
 func (r Router) RefreshNode(ctx context.Context, nodeID string) error {
 	err := r.Inner.RefreshNode(ctx, nodeID)
+	r.EW.Trigger()
+	return err
+}
+
+func (r Router) Converge(ctx context.Context) error {
+	err := r.Inner.Converge(ctx)
 	r.EW.Trigger()
 	return err
 }

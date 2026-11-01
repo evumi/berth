@@ -339,7 +339,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		}
 	}
 
-	attempt, idx := 0, 0
+	attempt, unreachable, idx := 0, 0, 0
 	for {
 		// A changed list restarts at its first address, so a new endpoint is tried right away.
 		addrs, v := endpoints.dialList()
@@ -347,6 +347,23 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			ver, idx = v, 0
 			conns.retain(addrs)
 		}
+		i, err := conns.ready(ctx, addrs, idx, cfg.DialBudget)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			// Nothing answered: the panel is down or moving. Waiting on gRPC's own backoff
+			// here once kept agents from a panel that was already back for over a minute;
+			// rounds stay a dial budget apart instead, with jitter so agents spread out.
+			delay := backoff(unreachable, cfg.ReconnectMin, max(cfg.ReconnectMin, cfg.DialBudget))
+			unreachable++
+			a.log.Warn("panel unreachable, retrying", "panels", addrs, "err", err, "in", delay.Round(time.Millisecond))
+			if !sleepCtx(ctx, delay) {
+				return nil
+			}
+			continue
+		}
+		unreachable, idx = 0, i
 		addr := addrs[idx]
 		a.log.Info("dialing panel", "panel", addr)
 		start := time.Now()
@@ -365,13 +382,21 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		attempt++
 		idx = nextPanelAddr(len(addrs), idx, lasted)
 		a.log.Warn("panel stream ended, reconnecting", "panel", addr, "err", err, "in", delay.Round(time.Millisecond))
-		t := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			t.Stop()
+		if !sleepCtx(ctx, delay) {
 			return nil
-		case <-t.C:
 		}
+	}
+}
+
+// sleepCtx waits for d and reports false when ctx ended first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 

@@ -333,7 +333,13 @@ previous live deployment once the new one is live.
    first confirmation clears the state. A node that disconnects is no longer pushed to, also
    in the middle of a push (its failed push does not fail the caller; it gets the routes on
    reconnect); its own backends stay in the documents for the disconnect grace below. A reconnect (Hello) or leaving the ingress list resets the degraded state: a
-   node that comes back must confirm again, with a new grace period. The deploy journal
+   node that comes back must confirm again, with a new grace period. Every Hello, also one
+   with unchanged addresses, converges all ingress nodes (`Refresher.Converge`): a node whose
+   last confirmed version is not the current one is pushed again, so an ingress that was
+   rendered a not-ready route while another node was away (or before a fresh panel ever saw
+   it) recovers without an unrelated change. A failed or unconfirmed push is retried by one
+   coalesced timer with backoff (2 s doubling to 1 min) until every connected ingress has
+   confirmed; versions are ordered per node, so an older snapshot never replaces a newer one. The deploy journal
    (`<data dir>/deploy-journal.json`, written
    to a temp file, fsynced, renamed, directory fsynced) keeps a deployment until its drain is
    done or its kept instances are stopped, so a restart mid-drain hands the old instances to
@@ -1042,7 +1048,12 @@ and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
   The panel pushes `SetPanelEndpoints` on change and on Hello when the agent's list differs
   (pushes to one agent are serialized and re-read the setting, so the last one wins); the agent
   persists `panel-endpoints.json` (0600), applies it on the next dial, rotates through the list
-  on short sessions and keeps `--panel` last, so a bad list never strands a node. Endpoint hosts
+  on short sessions and keeps `--panel` last, so a bad list never strands a node. Before each
+  stream the agent takes every listed address's connection out of gRPC's reconnect backoff
+  and dials them together, opening its one stream on the first that completes the TLS
+  handshake within the dial budget (10 s); a dead or blackholed address never delays a live
+  one, and a panel back on its old address is reached within about two budgets, not after
+  gRPC's backoff (up to 2 min) with its stale "connection refused". Endpoint hosts
   are added to the listener certificate's SANs. The CA must be the same on both panels (it is
   in the `.bdr` backup), which is what makes a new address trustworthy to existing agents.
   Planned move: restore the backup on the new machine and start it with `--standby` (it takes

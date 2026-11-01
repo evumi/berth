@@ -4,9 +4,12 @@ package handoff
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -34,6 +37,8 @@ type Config struct {
 	Targets        map[string]Target `json:"targets"`
 	MaxWaiting     int               `json:"max_waiting"`
 	MaxWaitSeconds int               `json:"max_wait_seconds"`
+	// Logger receives one redacted record per failed upstream request; nil uses slog.Default.
+	Logger *slog.Logger `json:"-"`
 }
 
 type State struct {
@@ -53,6 +58,7 @@ type Proxy struct {
 	stateFile  string
 	maxWaiting int
 	maxWait    time.Duration
+	log        *slog.Logger
 }
 
 func New(c Config) (*Proxy, error) {
@@ -62,7 +68,10 @@ func New(c Config) (*Proxy, error) {
 	if c.MaxWaitSeconds <= 0 {
 		c.MaxWaitSeconds = 90
 	}
-	p := &Proxy{state: State{Target: c.InitialTarget}, changed: make(chan struct{}), proxies: map[string]*httputil.ReverseProxy{}, targets: c.Targets, transports: map[string]*http.Transport{}, stateFile: c.StateFile, maxWaiting: c.MaxWaiting, maxWait: time.Duration(c.MaxWaitSeconds) * time.Second}
+	p := &Proxy{state: State{Target: c.InitialTarget}, changed: make(chan struct{}), proxies: map[string]*httputil.ReverseProxy{}, targets: c.Targets, transports: map[string]*http.Transport{}, stateFile: c.StateFile, maxWaiting: c.MaxWaiting, maxWait: time.Duration(c.MaxWaitSeconds) * time.Second, log: c.Logger}
+	if p.log == nil {
+		p.log = slog.Default()
+	}
 	for name, t := range c.Targets {
 		u, err := url.Parse(t.URL)
 		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
@@ -107,7 +116,8 @@ func New(c Config) (*Proxy, error) {
 			if t.BridgeToken != "" {
 				r.Out.Header.Set(BridgeHeader, t.BridgeToken)
 			}
-		}, ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+		}, ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			p.upstreamFailed(r, name, u.Host, t.DialAddress, err)
 			http.Error(w, "panel upstream unavailable; request was not replayed", http.StatusBadGateway)
 		}}
 		p.proxies[name] = rp
@@ -256,7 +266,65 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.state.Active++
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); p.state.Active--; p.mu.Unlock() }()
-	rp.ServeHTTP(w, r)
+	rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sentAtKey{}, time.Now())))
+}
+
+type sentAtKey struct{}
+
+// upstreamFailed records why a forwarded request got a 502, so an operator can tell a dial
+// timeout on the mesh from a TLS failure or a reset mid-response. The record names the
+// configured target and the method only: no path, query, headers, body or raw error text,
+// which may carry tokens.
+func (p *Proxy) upstreamFailed(r *http.Request, target, host, dial string, err error) {
+	attrs := []any{"target", target, "upstream", host, "class", classifyUpstream(err), "method", r.Method}
+	if dial != "" {
+		attrs = append(attrs, "dial_address", dial)
+	}
+	if at, ok := r.Context().Value(sentAtKey{}).(time.Time); ok {
+		attrs = append(attrs, "elapsed_ms", time.Since(at).Milliseconds())
+	}
+	p.log.Warn("handoff upstream request failed; not replayed", attrs...)
+}
+
+// classifyUpstream names the failure stage of a proxied request without echoing the error,
+// whose text can contain the request URL.
+func classifyUpstream(err error) string {
+	var (
+		op      *net.OpError
+		verify  *tls.CertificateVerificationError
+		record  tls.RecordHeaderError
+		alert   tls.AlertError
+		timeout interface{ Timeout() bool }
+	)
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, context.Canceled):
+		return "client_canceled"
+	case errors.As(err, &op) && op.Op == "dial":
+		switch {
+		case op.Timeout():
+			return "dial_timeout"
+		case errors.Is(err, syscall.ECONNREFUSED):
+			return "dial_refused"
+		case errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+			return "dial_unreachable"
+		}
+		return "dial_error"
+	case errors.As(err, &verify), errors.As(err, &record), errors.As(err, &alert):
+		return "tls_error"
+	case err.Error() == "net/http: TLS handshake timeout":
+		return "tls_handshake_timeout"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return "connection_reset"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "upstream_closed"
+	case err.Error() == "net/http: timeout awaiting response headers":
+		return "response_header_timeout"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	}
+	return "other"
 }
 
 // Admin is served only on a mode-0600 Unix socket, never on the ingress listener.

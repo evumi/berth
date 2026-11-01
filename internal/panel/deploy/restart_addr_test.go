@@ -1,11 +1,14 @@
 package deploy
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/routing"
 )
 
 // A container Docker restarted onto another port (created by an agent without fixed ports)
@@ -77,5 +80,75 @@ func TestHelloIgnoresStrayContainerAddr(t *testing.T) {
 	}})
 	if got := e.instances(d.ID)[0].BackendAddr; got != inst.BackendAddr {
 		t.Fatalf("address moved to %s", got)
+	}
+}
+
+// Field report (v0.0.45/48 control-node migration): ingress B held a not-ready route for a
+// service whose only replica runs on A while A was away. A reconnected with the same backend
+// address, so nothing "changed", and only A was pushed routes: B answered 503 until an operator
+// forced a full refresh. The panel here never saw A leave (no failover state), like a panel
+// freshly restored on a new machine. For an ingress A and a worker-only A alike, the Hello
+// alone must bring B back to the real backend.
+func TestHelloWithSameAddressRestoresOtherIngress(t *testing.T) {
+	for _, ingressA := range []bool{true, false} {
+		t.Run(fmt.Sprintf("A ingress=%v", ingressA), func(t *testing.T) {
+			e := newTestEnv(t, 2)
+			ctx := t.Context()
+			sys := e.st.System()
+			// node1 is ingress B and runs nothing; node2 is A and runs the service.
+			b := core.Node{ID: "node1", Status: core.NodeOnline, Ingress: true, MemoryMB: 8000}
+			a := core.Node{ID: "node2", Status: core.NodeOnline, Worker: true, Ingress: ingressA, MemoryMB: 8000}
+			for _, n := range []core.Node{b, a} {
+				if err := sys.UpsertNode(ctx, &n); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.service("svc_s3", nil)
+			d := e.queue("svc_s3", nil)
+			e.wait(d.ID, core.DeployLive)
+			inst := e.instances(d.ID)[0]
+			if inst.NodeID != "node2" || inst.BackendAddr == "" {
+				t.Fatalf("instance on %s at %q", inst.NodeID, inst.BackendAddr)
+			}
+			lastToB := func() string {
+				var y string
+				for _, s := range e.agents.cmds("routes") {
+					if s.node == "node1" {
+						y = string(s.msg.GetRoutes().GetTraefikYaml())
+					}
+				}
+				return y
+			}
+
+			// A is away past any reconnect window: B is pushed routes without its backend.
+			e.agents.mu.Lock()
+			e.agents.offline["node2"] = true
+			e.agents.mu.Unlock()
+			a.Status = core.NodeOffline
+			if err := sys.UpsertNode(ctx, &a); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.o.router.RefreshRoutes(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if y := lastToB(); strings.Contains(y, inst.BackendAddr) || !strings.Contains(y, routing.NotReadyRouterPrefix) {
+				t.Fatalf("B should route to the not-ready page now:\n%s", y)
+			}
+
+			// A reconnects with the same address; nobody refreshes anything by hand.
+			e.agents.mu.Lock()
+			e.agents.offline["node2"] = false
+			e.agents.mu.Unlock()
+			a.Status, a.LastSeen = core.NodeOnline, time.Now()
+			if err := sys.UpsertNode(ctx, &a); err != nil {
+				t.Fatal(err)
+			}
+			e.o.OnHello(ctx, a, &agentpb.Hello{NodeId: "node2", Containers: []*agentpb.RunningContainer{
+				{InstanceId: inst.ID, ContainerId: inst.ContainerID, State: "running", BackendAddr: inst.BackendAddr},
+			}})
+			if y := lastToB(); !strings.Contains(y, inst.BackendAddr) {
+				t.Fatalf("B still lacks A's backend after A's Hello:\n%s", y)
+			}
+		})
 	}
 }

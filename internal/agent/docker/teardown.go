@@ -22,6 +22,10 @@ import (
 // No '-', so berth-<org>-<service>- names exactly one service's volumes.
 var teardownIDRE = regexp.MustCompile(`^[a-z]+_[a-z0-9]{1,64}$`)
 
+// teardownServiceIDRE also admits the org-scoped service ids (ids.NewService):
+// svc_<org slug, 5-8 [a-z0-9]>_<6 base32>. Still no '-', so the prefix stays exact.
+var teardownServiceIDRE = regexp.MustCompile(`^(?:[a-z]+_[a-z0-9]{1,64}|svc_[a-z0-9]{5,8}_[a-z2-7]{6})$`)
+
 // removedTTL is how long a removed instance id refuses RunContainer: longer than the command
 // cache (10 min), so no duplicate of the start can arrive after it.
 const removedTTL = time.Hour
@@ -82,10 +86,8 @@ func (r *Runtime) RemoveInstance(ctx context.Context, instanceID string) error {
 // VolumePrefix is the name prefix of a service's volumes (environmentID "": all environments),
 // as the panel names them (deploy.dockerVolumeName). Ids must be panel ids.
 func VolumePrefix(orgID, serviceID, environmentID string) (string, error) {
-	for _, id := range []string{orgID, serviceID} {
-		if !teardownIDRE.MatchString(id) {
-			return "", invalid("org_id and service_id must be panel ids")
-		}
+	if !teardownIDRE.MatchString(orgID) || !teardownServiceIDRE.MatchString(serviceID) {
+		return "", invalid("org_id and service_id must be panel ids")
 	}
 	p := "berth-" + orgID + "-" + serviceID + "-"
 	if environmentID != "" {

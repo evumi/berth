@@ -117,6 +117,19 @@ connections; existing connections may need to reconnect. Existing direct mesh da
 and application containers are separate again. Record these observations separately from
 panel HTTP results; a successful panel handoff does not prove every protocol stayed connected.
 
+### Mesh data path during a control-node move
+
+Headscale's embedded DERP is the mesh's only relay, and it stops with Headscale. A node pair
+whose traffic is relayed (the node page's "relayed through DERP" warning, or `tailscale ping`
+answering via DERP) loses its data path while Headscale is down: cross-node health checks
+fail, a service whose replicas are all on the other node is withdrawn from routes, and its
+domains answer 503. This helper does not cover that. A move without application interruption
+needs, before Headscale stops, a data path that does not stop with the control plane: direct
+UDP verified for every node pair that carries traffic (check each pair, both directions; the
+node warning covers the paths the agent checks, not every worker pair), or a relay that runs
+elsewhere. Without one, plan the move as a maintenance window. Relaxed health checks, a
+substituted 200 or 503, or replayed requests do not make it zero-downtime.
+
 ## Verification
 
 The Go tests use real HTTP servers to check drain-before-switch, queued POST delivery once,

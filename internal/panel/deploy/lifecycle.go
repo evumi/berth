@@ -274,11 +274,20 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	}
 	rctx, cancel := context.WithTimeout(ctx, o.cfg.RouteTimeout)
 	var err error
-	switch {
-	case changed:
+	if changed {
 		err = o.router.RefreshRoutes(rctx)
-	case node.Ingress:
-		err = o.router.RefreshNode(rctx, node.ID)
+	} else {
+		if node.Ingress {
+			err = o.router.RefreshNode(rctx, node.ID)
+		}
+		// Every other ingress node may still hold routes rendered while this node was away,
+		// without its backends (its disconnect grace or the startup window ran out), even
+		// though no address changed. Whether that happened is the router's to know, not this
+		// process's failover state (a fresh panel never saw the node leave), so ask it to
+		// bring every ingress node that lacks the current routes up to date.
+		if cerr := o.router.Converge(rctx); err == nil {
+			err = cerr
+		}
 	}
 	cancel()
 	if err != nil {

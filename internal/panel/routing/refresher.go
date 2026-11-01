@@ -79,6 +79,13 @@ type Refresher struct {
 	clock     presence.Clock
 	refreshMu sync.Mutex // guards refreshAt; input runs under mu, so it cannot take mu again
 	refreshAt map[string]*time.Timer
+
+	// One pending re-push after a failed push (scheduleRetry); later failures coalesce into it.
+	retryMu   sync.Mutex
+	retryT    *time.Timer
+	retryN    int // consecutive failed rounds: the delay doubles from retryBase up to retryMax
+	retryBase time.Duration
+	retryMax  time.Duration
 }
 
 // RelayCaps tells whether a node's current agent connection serves the panel relay
@@ -102,7 +109,8 @@ func NewRefresher(st store.Store, sender Sender, ingress IngressLister, keys Cer
 		log = slog.Default()
 	}
 	r := &Refresher{store: st, sender: sender, ingress: ingress, keys: keys, opts: opts, log: log, timeout: 60 * time.Second, now: time.Now,
-		warned: map[string]bool{}, nodes: map[string]*nodeState{}, refreshAt: map[string]*time.Timer{}}
+		warned: map[string]bool{}, nodes: map[string]*nodeState{}, refreshAt: map[string]*time.Timer{},
+		retryBase: 2 * time.Second, retryMax: time.Minute}
 	r.clock = presence.Clock{Now: func() time.Time { return r.now() }, Grace: opts.DisconnectGrace}
 	r.seq = r.loadSeq()
 	return r
@@ -322,7 +330,22 @@ func (r *Refresher) RefreshRoutes(ctx context.Context) error {
 		return err
 	}
 	r.forgetDeparted(ctx, nodes)
-	return r.push(ctx, nodes)
+	return r.push(ctx, nodes, false)
+}
+
+// Converge pushes the current routes to every online ingress node that has not confirmed them
+// yet, and skips the ones that have. A node's backends leave and re-enter every ingress node's
+// table (disconnect grace, startup window, a reconnect), so a change seen by one node is a
+// change for all of them; callers that cannot tell whether anything changed call this instead
+// of pushing to one node only.
+func (r *Refresher) Converge(ctx context.Context) error {
+	nodes, err := r.ingress.IngressNodes(ctx)
+	if err != nil {
+		r.scheduleRetry()
+		return err
+	}
+	r.forgetDeparted(ctx, nodes)
+	return r.push(ctx, nodes, true)
 }
 
 // RefreshNode pushes the current routes to one node (an ingress agent that just connected). A
@@ -334,16 +357,17 @@ func (r *Refresher) RefreshNode(ctx context.Context, nodeID string) error {
 		n = &core.Node{ID: nodeID}
 	}
 	r.resetDegraded(ctx, nodeID)
-	return r.push(ctx, []core.Node{*n})
+	return r.push(ctx, []core.Node{*n}, false)
 }
 
 // forgetDeparted resets the degraded state of nodes that are no longer ingress nodes online
-// (disconnected or removed), so a node that comes back is not excused from its first push.
+// (disconnected or removed), so a node that comes back is not excused from its first push, nor
+// skipped by Converge for a version it confirmed before it left.
 func (r *Refresher) forgetDeparted(ctx context.Context, nodes []core.Node) {
 	r.mu.Lock()
 	var gone []string
 	for id, ns := range r.nodes {
-		if ns.unconfirmed > 0 || !ns.degradedSince.IsZero() || ns.warned {
+		if ns.unconfirmed > 0 || !ns.degradedSince.IsZero() || ns.warned || ns.applied != "" {
 			if !slices.ContainsFunc(nodes, func(n core.Node) bool { return n.ID == id }) {
 				gone = append(gone, id)
 			}
@@ -361,7 +385,7 @@ func (r *Refresher) resetDegraded(ctx context.Context, id string) {
 	warned := false
 	if ns != nil {
 		warned = ns.warned
-		ns.unconfirmed, ns.degradedSince = 0, time.Time{}
+		ns.unconfirmed, ns.degradedSince, ns.applied = 0, time.Time{}, ""
 	}
 	r.mu.Unlock()
 	if warned {
@@ -466,8 +490,11 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 // other callers: each node has its own queue, see pushNode). A node that already runs a newer
 // version (a previous panel process, or the clock stepped back before the sequence was
 // persisted) ignores ours: that is not a confirmation, so the sequence is moved past the
-// agent's version and the routes are rendered and pushed again.
-func (r *Refresher) push(ctx context.Context, nodes []core.Node) error {
+// agent's version and the routes are rendered and pushed again. With skipCurrent a node that
+// already confirmed the rendered version is not sent it again (Converge). A push that fails
+// for a node still connected arms a retry (scheduleRetry), so no node keeps old routes until
+// the next unrelated change.
+func (r *Refresher) push(ctx context.Context, nodes []core.Node, skipCurrent bool) error {
 	if len(nodes) == 0 {
 		// Still render: a broken route table is an error even without an ingress node.
 		if _, err := r.snapshot(ctx, nil); err != nil {
@@ -481,6 +508,7 @@ func (r *Refresher) push(ctx context.Context, nodes []core.Node) error {
 	for round := 0; ; round++ {
 		snap, err := r.snapshot(ctx, pending)
 		if err != nil {
+			r.scheduleRetry()
 			return err
 		}
 		type res struct {
@@ -489,7 +517,7 @@ func (r *Refresher) push(ctx context.Context, nodes []core.Node) error {
 		}
 		out := make(chan res, len(pending))
 		for _, n := range pending {
-			go func(id string) { out <- res{id, r.pushNode(ctx, id, snap.msgs[id], snap.seq)} }(n.ID)
+			go func(id string) { out <- res{id, r.pushNode(ctx, id, snap.msgs[id], snap.seq, skipCurrent)} }(n.ID)
 		}
 		var stale []core.Node
 		var newest int64
@@ -540,6 +568,11 @@ func (r *Refresher) push(ctx context.Context, nodes []core.Node) error {
 	sort.Strings(failed)
 	sort.Strings(unconfirmed)
 	if len(failed) > 0 {
+		r.scheduleRetry()
+	} else {
+		r.retrySucceeded()
+	}
+	if len(failed) > 0 {
 		return fmt.Errorf("routes not applied by ingress node(s) %v: %w", failed, errors.Join(errs...))
 	}
 	if len(unconfirmed) > 0 {
@@ -583,6 +616,9 @@ type nodeState struct {
 	// store that already had the older caller's changes) and is not sent.
 	sentSeq int64
 	sentErr error
+	// applied is the version the node last confirmed; "" once it left or reconnected (its
+	// agent may hold anything then).
+	applied string
 	// unconfirmed counts consecutive pushes the node accepted but did not confirm; at
 	// DegradedAfter the node is degraded since degradedSince.
 	unconfirmed   int
@@ -602,7 +638,8 @@ func (r *Refresher) nodeState(id string) *nodeState {
 }
 
 // pushNode sends one snapshot to one node, after the pushes to that node queued before it.
-func (r *Refresher) pushNode(ctx context.Context, id string, msg *agentpb.ApplyRoutes, seq int64) error {
+// With skipCurrent a node that already confirmed msg's version gets nothing.
+func (r *Refresher) pushNode(ctx context.Context, id string, msg *agentpb.ApplyRoutes, seq int64, skipCurrent bool) error {
 	ns := r.nodeState(id)
 	select {
 	case ns.sem <- struct{}{}:
@@ -612,9 +649,13 @@ func (r *Refresher) pushNode(ctx context.Context, id string, msg *agentpb.ApplyR
 	defer func() { <-ns.sem }()
 	r.mu.Lock()
 	covered, prev := ns.sentSeq > seq, ns.sentErr
+	current := ns.applied != "" && ns.applied == msg.GetVersion()
 	r.mu.Unlock()
 	if covered {
 		return prev
+	}
+	if skipCurrent && current {
+		return nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, r.timeout)
 	err := r.pushOne(cctx, id, msg)
@@ -631,16 +672,19 @@ func (r *Refresher) pushNode(ctx context.Context, id string, msg *agentpb.ApplyR
 		// caller forever.
 		err = fmt.Errorf("%s: no answer within %s: %w", id, r.timeout, ErrUnconfirmed)
 	}
-	r.record(ctx, id, ns, seq, err)
+	r.record(ctx, id, ns, seq, msg.GetVersion(), err)
 	return err
 }
 
 // record keeps the node's last result and its degraded state.
-func (r *Refresher) record(ctx context.Context, id string, ns *nodeState, seq int64, err error) {
+func (r *Refresher) record(ctx context.Context, id string, ns *nodeState, seq int64, version string, err error) {
 	var se *staleError
 	r.mu.Lock()
 	if seq >= ns.sentSeq && !errors.As(err, &se) {
 		ns.sentSeq, ns.sentErr = seq, err
+		if err == nil {
+			ns.applied = version
+		}
 	}
 	now := r.now()
 	degraded, recovered := false, false
@@ -666,6 +710,35 @@ func (r *Refresher) record(ctx context.Context, id string, ns *nodeState, seq in
 		r.log.Info("ingress node confirms routes again", "node", id)
 		r.setWarning(ctx, id, ns, false)
 	}
+}
+
+// scheduleRetry arms one Converge after a failed push or render. Retries coalesce into one
+// timer, the delay doubles while they keep failing, and each retry renders the store afresh,
+// so it never sends a snapshot older than what a node already has (pushNode orders versions).
+func (r *Refresher) scheduleRetry() {
+	r.retryMu.Lock()
+	defer r.retryMu.Unlock()
+	if r.retryT != nil {
+		return
+	}
+	d := min(r.retryBase<<min(r.retryN, 10), r.retryMax)
+	r.retryN++
+	r.retryT = time.AfterFunc(d, func() {
+		r.retryMu.Lock()
+		r.retryT = nil
+		r.retryMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+		defer cancel()
+		if err := r.Converge(ctx); err != nil && !errors.Is(err, ErrUnconfirmed) {
+			r.log.Warn("re-push routes after a failed push", "err", err)
+		}
+	})
+}
+
+func (r *Refresher) retrySucceeded() {
+	r.retryMu.Lock()
+	r.retryN = 0
+	r.retryMu.Unlock()
 }
 
 // WarnRoutesUnconfirmed is the node warning of a degraded ingress node.

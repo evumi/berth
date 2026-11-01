@@ -21,13 +21,16 @@ func TestTeardownDocker(t *testing.T) {
 	r, run := newTestRuntime(t)
 	ctx := context.Background()
 	org, svc, other := "org_t"+run, "svc_t"+run, "svc_o"+run
+	scoped := "svc_evumi_" + strings.Map(func(r rune) rune { return 'a' + (r % 26) }, run)[:6]
 	envA, envB := "env_a"+run, "env_b"+run
 	names := []string{
 		"berth-" + org + "-" + svc + "-" + envA + "-data",
 		"berth-" + org + "-" + svc + "-" + envA + "-cache",
 		"berth-" + org + "-" + svc + "-" + envB + "-data",
-		"berth-" + org + "-" + other + "-" + envA + "-data", // another service of the org
-		"berth-" + org + "x-" + svc + "-" + envA + "-data",  // an org whose id extends this one
+		"berth-" + org + "-" + other + "-" + envA + "-data",  // another service of the org
+		"berth-" + org + "x-" + svc + "-" + envA + "-data",   // an org whose id extends this one
+		"berth-" + org + "-" + scoped + "-" + envA + "-data", // an org-scoped service id
+		"berth-" + org + "-" + scoped + "x-" + envA + "-data",
 	}
 	for _, n := range names {
 		if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: n, Labels: map[string]string{LabelTest: "1", "berth.test.run": run}}); err != nil {
@@ -62,8 +65,14 @@ func TestTeardownDocker(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "in use") || len(removed) != 0 || !exists(names[2]) {
 		t.Fatalf("in-use volume: removed %v err %v", removed, err)
 	}
-	if !exists(names[3]) || !exists(names[4]) {
+	if !exists(names[3]) || !exists(names[4]) || !exists(names[5]) || !exists(names[6]) {
 		t.Fatal("a volume of another service or org was removed")
+	}
+	// An org-scoped service id (svc_<org slug>_<suffix>) is a panel id too, and its prefix
+	// stays exact: the service whose id extends it keeps its volume.
+	removed, err = r.RemoveVolumes(ctx, &agentpb.RemoveVolumes{OrgId: org, ServiceId: scoped})
+	if err != nil || len(removed) != 1 || exists(names[5]) || !exists(names[6]) {
+		t.Fatalf("scoped service id: removed %v err %v", removed, err)
 	}
 
 	// The network is refused while the container is attached, and for another org.

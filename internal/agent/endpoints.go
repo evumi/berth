@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"unicode"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 )
 
 // panelEndpointsFile holds the panel addresses the panel pushed, relative to the data dir.
@@ -187,6 +189,15 @@ type panelConns struct {
 func (p *panelConns) use(addr string) (*grpc.ClientConn, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	c, err := p.get(addr)
+	if err != nil {
+		return nil, err
+	}
+	p.cur = c
+	return c, nil
+}
+
+func (p *panelConns) get(addr string) (*grpc.ClientConn, error) {
 	c, ok := p.conns[addr]
 	if !ok {
 		var err error
@@ -196,8 +207,56 @@ func (p *panelConns) use(addr string) (*grpc.ClientConn, error) {
 		}
 		p.conns[addr] = c
 	}
-	p.cur = c
 	return c, nil
+}
+
+// errNoPanelReady: no panel address finished a TLS handshake within the dial budget.
+var errNoPanelReady = errors.New("no panel address ready")
+
+// ready returns the index of a panel address whose connection is READY: addrs[from] when it
+// already is, else the first to get there within budget. A connection that failed before sits
+// in gRPC's reconnect backoff (up to two minutes) and fails every call with its old error even
+// once the panel is back, so every address is taken out of backoff and dialed at once: a dead
+// address never holds up a live one. Only the address returned carries a stream.
+func (p *panelConns) ready(ctx context.Context, addrs []string, from int, budget time.Duration) (int, error) {
+	conns := make([]*grpc.ClientConn, len(addrs))
+	p.mu.Lock()
+	for i, addr := range addrs {
+		c, err := p.get(addr)
+		if err != nil {
+			p.mu.Unlock()
+			return 0, err
+		}
+		conns[i] = c
+	}
+	p.mu.Unlock()
+	if conns[from].GetState() == connectivity.Ready {
+		return from, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	got := make(chan int, len(conns))
+	for i, c := range conns {
+		c.ResetConnectBackoff()
+		c.Connect()
+		go func() {
+			for s := c.GetState(); s != connectivity.Ready; s = c.GetState() {
+				if s == connectivity.Shutdown || !c.WaitForStateChange(ctx, s) {
+					return
+				}
+			}
+			got <- i
+		}()
+	}
+	select {
+	case i := <-got:
+		return i, nil
+	case <-ctx.Done():
+		if err := ctx.Err(); !errors.Is(err, context.DeadlineExceeded) {
+			return 0, err
+		}
+		return 0, fmt.Errorf("%w within %v", errNoPanelReady, budget)
+	}
 }
 
 // current is the connection of the address used last. It is nil until the first use.

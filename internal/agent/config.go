@@ -37,6 +37,7 @@ type Config struct {
 	MaxStreams        int           // concurrent log streams, default 64
 	ReconnectMin      time.Duration // default 1s
 	ReconnectMax      time.Duration // default 60s
+	DialBudget        time.Duration // wait for a ready panel address, and pause while none is; default 10s
 	ResultTTL         time.Duration // idempotency cache, default 10m
 	MaxExecSessions   int           // concurrent terminal sessions, default 16
 
@@ -105,6 +106,9 @@ func (c *Config) defaults() {
 	}
 	if c.ReconnectMax <= 0 {
 		c.ReconnectMax = 60 * time.Second
+	}
+	if c.DialBudget <= 0 {
+		c.DialBudget = 10 * time.Second
 	}
 	if c.ResultTTL <= 0 {
 		c.ResultTTL = 10 * time.Minute
