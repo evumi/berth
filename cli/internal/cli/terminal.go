@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -148,6 +149,9 @@ func terminal(ctx context.Context, s store, panel string, h *http.Client, path, 
 
 	sctx, stop := context.WithCancel(ctx)
 	defer stop()
+	// Set when stdin ended and this side started the normal close. Read may then fail with a
+	// plain closed-connection error instead of the close frame; that is still a normal end.
+	var stdinClosed atomic.Bool
 	// stdin → socket. The reader goroutine outlives a finished session until the next read
 	// returns, which is fine: a stopped stdin read just ends with the process.
 	go func() {
@@ -165,6 +169,7 @@ func terminal(ctx context.Context, s store, panel string, h *http.Client, path, 
 			if err != nil {
 				if sctx.Err() == nil {
 					// Local stdin closed (a pipe ended): the shell gets EOF through a close.
+					stdinClosed.Store(true)
 					_ = c.Close(websocket.StatusNormalClosure, "stdin closed")
 				}
 				return
@@ -196,7 +201,11 @@ func terminal(ctx context.Context, s store, panel string, h *http.Client, path, 
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			switch websocket.CloseStatus(err) {
+			status := websocket.CloseStatus(err)
+			if status == -1 && stdinClosed.Load() {
+				status = websocket.StatusNormalClosure
+			}
+			switch status {
 			case websocket.StatusNormalClosure:
 				if exit == 0 {
 					return nil
