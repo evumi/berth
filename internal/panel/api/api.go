@@ -458,6 +458,7 @@ func (s *server) routes() http.Handler {
 				r.With(member).Post("/services/{service}/deployments", s.createDeployment)
 				r.Get("/services/{service}/logs", s.serviceLogs)
 				r.Get("/services/{service}/metrics", s.serviceMetrics)
+				r.Get("/services/{service}/http-metrics", s.serviceHTTPMetrics)
 				r.Get("/services/{service}/instances", s.serviceInstances)
 				r.Get("/services/{service}/members", s.databaseMembers)
 				r.Get("/instances/{instance}/terminal", s.terminal)

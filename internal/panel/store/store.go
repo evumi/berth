@@ -446,6 +446,8 @@ type OrgStore interface {
 	DeleteDBMember(ctx context.Context, serviceID, environmentID string, ordinal int) error
 
 	Metrics(ctx context.Context, instanceIDs []string, since time.Time) ([]MetricPoint, error)
+	PutHTTPMetrics(ctx context.Context, points []HTTPMetric) error
+	HTTPMetrics(ctx context.Context, serviceID, environmentID string, since time.Time, resolution time.Duration) ([]HTTPMetric, error)
 
 	Audit(ctx context.Context, e *core.AuditEntry) error
 	// AuditLog lists newest first (ties on At in reverse insertion order), strictly after the

@@ -53,6 +53,14 @@ func TestCrossTenant(t *testing.T) {
 	invite := &core.Invitation{ID: "inv_alpha", Email: "invited@example.com", Role: core.RoleMember, TokenHash: []byte("alpha-hash"), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 	must(t, db.Org(a.org.ID).CreateInvitation(ctx, invite))
 	cases := map[string]func(t *testing.T){
+		"HTTPMetrics": func(t *testing.T) {
+			_, e := sb.HTTPMetrics(ctx, a.service.ID, a.prod.ID, time.Time{}, time.Minute)
+			notFound(t, e)
+		},
+		"PutHTTPMetrics": func(t *testing.T) {
+			notFound(t, sb.PutHTTPMetrics(ctx, []store.HTTPMetric{{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, Seconds: 10}}))
+		},
+
 		"WAFSettings":    func(t *testing.T) { _, e := sb.WAFSettings(ctx, a.project.ID); notFound(t, e) },
 		"PutWAFSettings": func(t *testing.T) { notFound(t, sb.PutWAFSettings(ctx, a.project.ID, core.DefaultWAFSettings())) },
 		"WAFEvents": func(t *testing.T) {

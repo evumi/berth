@@ -513,6 +513,20 @@ export interface MetricPoint {
   net_tx_bytes: number
 }
 
+export interface HTTPMetricPoint {
+  at: string
+  requests: number
+  qps: number
+  statuses: Record<string, number>
+}
+
+export interface HTTPMetrics {
+  points: HTTPMetricPoint[]
+  last_sample: string | null
+  stale: boolean
+  resolution_seconds: number
+}
+
 export interface InstanceMetrics {
   instance_id: string
   points: MetricPoint[]

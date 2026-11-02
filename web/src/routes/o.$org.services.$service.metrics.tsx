@@ -14,6 +14,7 @@ import { useLang, useT, type Lang } from '@/i18n'
 import { useServiceEnv } from '@/components/service-ctx'
 import { Segmented } from '@/components/common'
 import { Card } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
 import { EmptyState, Skeleton } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/services/$service/metrics')({
@@ -35,8 +36,14 @@ function MetricsTab() {
   const { org, svc, env } = useServiceEnv()
   const [range, setRange] = React.useState<Range>('1h')
   // Round to the minute so the query key is stable between renders.
-  const since = React.useMemo(() => new Date(Math.floor((Date.now() - RANGES[range]) / 60e3) * 60e3).toISOString(), [range])
+  const [clock, setClock] = React.useState(Date.now)
+  React.useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 30_000); return () => clearInterval(timer) }, [])
+  const since = new Date(Math.floor((clock - RANGES[range]) / 60e3) * 60e3).toISOString()
   const m = useQuery(q.metrics(org, svc.id, env.id, since))
+  const isDatabase = svc.source.type === 'database'
+  const domains = useQuery({ ...q.domains(org, svc.id, env.id), enabled: !isDatabase })
+  // Database external ports use TCP; only domain-backed HTTP ingress has these counters.
+  const hasHTTPIngress = !isDatabase && domains.data?.items.some((d) => svc.public || d.storage_endpoint)
   const items = m.data?.items ?? []
   const has = items.some((i) => i.points.length > 1)
   const rows = React.useMemo(() => {
@@ -56,6 +63,7 @@ function MetricsTab() {
           options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
         />
       </div>
+      {hasHTTPIngress && <HTTPMetricsSection org={org} service={svc.id} environment={env.id} since={since} />}
       {m.isPending ? (
         <div className="grid gap-3 lg:grid-cols-2">
           {[0, 1, 2].map((i) => (
@@ -111,6 +119,68 @@ function MetricsTab() {
   )
 }
 
+function HTTPMetricsSection({ org, service, environment, since }: { org: string; service: string; environment: string; since: string }) {
+  const t = useT()
+  const lang = useLang()
+  const query = useQuery(q.httpMetrics(org, service, environment, since))
+  const data = query.data
+  const points = data?.points ?? []
+  const statuses = new Map<string, number>()
+  let total = 0
+  let serverErrors = 0
+  for (const p of points) {
+    total += p.requests
+    for (const [code, count] of Object.entries(p.statuses)) {
+      statuses.set(code, (statuses.get(code) ?? 0) + count)
+      if (code.startsWith('5')) serverErrors += count
+    }
+  }
+  const codes = [...statuses].filter(([, count]) => count > 0).sort(([a], [b]) => Number(a) - Number(b))
+  const fmt = new Intl.NumberFormat(lang === 'zh' ? 'zh-CN' : 'en', { maximumFractionDigits: 2 })
+  const percent = (v: number) => total ? `${fmt.format(v / total * 100)}%` : '0%'
+  const rows: Row[] = []
+  let segment = 0
+  points.forEach((p, i) => {
+    if (i && Date.parse(p.at) - Date.parse(points[i - 1]!.at) > (data?.resolution_seconds ?? 60) * 1000 * 1.5) segment++
+    rows.push({ t: Date.parse(p.at), v: p.qps, series: `QPS ${segment}` })
+  })
+  return <section className="flex flex-col gap-3" aria-label={t.metrics.http}>
+    <div>
+      <h3 className="text-sm font-medium text-title">{t.metrics.http}</h3>
+      <p className="mt-1 text-xs text-description">{t.metrics.httpScope}</p>
+    </div>
+    {query.isError ? <Card className="flex items-center justify-between gap-3 p-4"><p role="alert">{t.metrics.httpError}</p><Button size="sm" onClick={() => query.refetch()}>{t.metrics.retry}</Button></Card>
+      : query.isPending ? <Card className="p-4"><Skeleton className="h-44 w-full" /></Card>
+      : points.length === 0 ? <Card><EmptyState icon={Activity} title={t.metrics.httpEmpty} body={t.metrics.httpEmptyBody} /></Card>
+      : <>
+        {data?.stale && <p role="status" className="text-xs text-description">{t.metrics.httpStale}</p>}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {[[t.metrics.latestQPS, data?.stale ? '—' : fmt.format(points[points.length - 1]!.qps)], [t.metrics.requests, fmt.format(total)], [t.metrics.serverErrors, percent(serverErrors)]].map(([label, value]) =>
+            <Card key={label} className="p-4"><div className="text-xs text-description">{label}</div><div className="mt-2 text-2xl font-medium tabular-nums text-title">{value}</div></Card>)}
+        </div>
+        <div className="grid gap-3 lg:grid-cols-2">
+          <MetricCard icon={<Activity />} title={t.metrics.qps} headline="" sub={t.metrics.httpWindow(data!.resolution_seconds)} rows={rows} lang={lang} kind="qps" label={t.metrics.qps} legend={false} />
+          <Card className="p-4">
+            <h4 className="text-sm font-medium text-title">{t.metrics.statusCodes}</h4>
+            <div className="my-4 flex h-2 overflow-hidden rounded-full bg-fill-weak" aria-hidden="true">
+              {codes.map(([code, count]) => <span key={code} style={{ width: `${count / total * 100}%`, background: statusColor(code) }} />)}
+            </div>
+            <div className="max-h-56 overflow-auto">
+              <table className="w-full text-sm tabular-nums">
+                <thead><tr className="text-xs text-description"><th className="pb-2 text-left font-normal">{t.metrics.status}</th><th className="pb-2 text-right font-normal">{t.metrics.requests}</th><th className="pb-2 text-right font-normal">{t.metrics.share}</th></tr></thead>
+                <tbody>{codes.map(([code, count]) => <tr key={code} className="border-t border-border-light"><td className="py-2"><span className="mr-2 inline-block size-2 rounded-full" style={{ background: statusColor(code) }} />{code}</td><td className="text-right">{fmt.format(count)}</td><td className="text-right text-description">{percent(count)}</td></tr>)}</tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      </>}
+  </section>
+}
+
+function statusColor(code: string) {
+  return ({ '1': '#64748b', '2': '#16a34a', '3': '#2563eb', '4': '#d97706', '5': '#dc2626' } as Record<string, string>)[code[0]!] ?? '#64748b'
+}
+
 function toRows(items: InstanceMetrics[]) {
   const cpu: Row[] = []
   const mem: Row[] = []
@@ -155,6 +225,7 @@ function summary(items: InstanceMetrics[]) {
 }
 
 const FORMATS = {
+  qps: (v: number) => `${new Intl.NumberFormat('en', { maximumFractionDigits: 2 }).format(v)}/s`,
   cpu: (v: number) => fmtCpu(v),
   mem: (v: number) => fmtMem(Math.round(v)),
   net: (v: number) => `${fmtBytes(v)}/s`,
@@ -207,12 +278,12 @@ function MetricCard({
     () =>
       defineChart({
         marks: [
-          lineY(rows, { x: 't', y: 'v', z: 'series', strokeWidth: 2 }),
+          lineY(rows, { x: 't', y: 'v', z: 'series', strokeWidth: 2, ...(kind === 'qps' ? { stroke: '#2563eb' } : {}) }),
           crosshair({ x: true, y: false }),
         ],
         scales: {
           x: { scale: scaleLinear, axis: { ticks: { count: 5, format: timeFmt(lang, span), size: 0 } } },
-          y: { scale: scaleLinear, nice: true, grid: true, axis: { ticks: { count: 4, format: FORMATS[kind], size: 0 } } },
+          y: { scale: kind === 'qps' ? scaleLinear().domain([0, Math.max(1, ...rows.map((r) => r.v))]) : scaleLinear, nice: true, grid: true, axis: { ticks: { count: 4, format: FORMATS[kind], size: 0 } } },
         },
         color: legend ? { legend: colorLegend({}) } : undefined,
         focus: 'group-x',

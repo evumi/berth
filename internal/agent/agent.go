@@ -674,7 +674,12 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 				a.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_WafEventsJson{WafEventsJson: b}})
 			}
 		}
-		hb.RouterRequests = a.routers.sample(ctx)
+		if sample, err := a.routers.sampleHTTP(ctx); err == nil && sample != nil {
+			hb.RouterRequests = successfulRouterRequests(sample)
+			hb.RouterHttp = sample.routers
+			hb.RouterHttpAtUnixNano = sample.at.UnixNano()
+			hb.TraefikStartedAt = sample.started
+		}
 		select {
 		case s.out <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
 		case <-ctx.Done():

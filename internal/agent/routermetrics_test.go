@@ -44,3 +44,36 @@ func TestRouterMetricsSample(t *testing.T) {
 		t.Fatal("unreachable endpoint returned data")
 	}
 }
+
+func TestHTTPMetricsAllStatusesAndIncompleteScrape(t *testing.T) {
+	s, err := parseRouterHTTP(strings.NewReader(traefikMetrics + `
+process_start_time_seconds 1000
+traefik_router_requests_total{code="503",router="dom-dom_abc@file",method="GET"} 5
+traefik_router_requests_total{code="503",router="dom-dom_abc@file",method="POST"} 2
+traefik_router_requests_total{code="700",router="dom-dom_abc@file"} 100
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.started != 1000 || s.at.IsZero() {
+		t.Fatalf("missing scrape identity: %+v", s)
+	}
+	found := false
+	for _, r := range s.routers {
+		if r.Router == "dom-dom_abc@file" {
+			found = true
+			if !reflect.DeepEqual(r.StatusCounts, map[int32]int64{200: 12, 404: 3, 503: 7}) {
+				t.Fatal(r)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("missing router")
+	}
+	if successfulRouterRequests(s)["dom-dom_abc@file"] != 12 {
+		t.Fatal("changed preview activity semantics")
+	}
+	if partial, err := parseRouterHTTP(strings.NewReader(traefikMetrics + strings.Repeat("x", 2<<20))); err == nil || partial != nil {
+		t.Fatal("accepted a partial scrape")
+	}
+}

@@ -124,6 +124,12 @@ export const q = {
       refetchInterval: (query) => query.state.data?.items.some((d) => ['pending', 'issuing', 'deploying'].includes(d.cert_status)) ? 3_000 : 30_000,
       refetchOnWindowFocus: true,
     }),
+  httpMetrics: (org: string, s: string, env: string, since: string) =>
+    queryOptions({
+      queryKey: ['org', org, 'service', s, 'http-metrics', env, since],
+      queryFn: () => api.httpMetrics(org, s, env, since),
+      refetchInterval: 30_000,
+    }),
   metrics: (org: string, s: string, env: string, since: string) =>
     queryOptions({
       queryKey: qk.metrics(org, s, env, since),

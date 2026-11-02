@@ -760,6 +760,26 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
   `--metrics.prometheus=true --metrics.prometheus.addrouterslabels=true` on a loopback
   entrypoint) and report cumulative `traefik_router_requests_total` per router in
   `Heartbeat.router_requests`; the panel turns increases into preview `last_active`.
+- HTTP monitoring reuses that scrape, with independent `router_http` status counters and a
+  successful scrape timestamp/process-start marker. The original preview map remains 2xx/3xx
+  only. No MoeJS hook or extra monitoring process runs per request. The agent caps scrape
+  input at 16 MiB, 20,000 routers and 100,000 router/status pairs; a truncated scrape is discarded.
+  The panel differences per node/router/code, discards baselines after failed scrapes,
+  detected process/counter resets or >30-second gaps, and expires disconnected-node baselines after one minute.
+  It keeps minute accumulators on the panel receipt clock, sealing flushed minutes so node
+  clock skew cannot overwrite history (failed writes retry for at most five minutes), resolves
+  domain ownership from the route catalog, accepts only ingress-node data and writes through
+  `OrgStore.PutHTTPMetrics` in separate service/environment batches so concurrent deletion
+  cannot discard other services' statistics. SQLite migration 0056 stores one compact status-count map per
+  service/environment/node/router/minute and cascades service/environment/org deletion.
+  `PruneMetrics` includes these rows in the existing seven-day hourly cleanup. SQL aggregates
+  nodes/routers before returning points, bounding response memory independently of replica
+  count; long-range downsampling also runs in SQLite before maps are allocated in Go. The service Monitoring tab shows observed QPS, requests, 5xx rate and exact status
+  distribution only for non-database services with public HTTP domains in the selected
+  environment; TCP database access does not enable this section. Resource metrics remain
+  available for internal services and databases. The API identifies stale data. See API §Logs and
+  metrics for missing-sample and ingress coverage semantics. Panel and ingress agents must
+  both support the new heartbeat fields; older agents leave HTTP monitoring unavailable.
 - Heartbeat carries node metrics and per-container CPU/mem/net from `ContainerStats`. The panel
   keeps 7 days at 1-minute resolution.
 - Heartbeat `memory` (`MemoryBreakdown`) splits the node's used memory by owner: service
@@ -924,8 +944,8 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
   `internal/panel/install/gvisor.sh`, shared verbatim with the control-node installer.
 - **Control-node install** (`scripts/install.sh`, attached to every release and listed in the
   signed `SHA256SUMS`): one POSIX sh script installs the panel, the local agent (first ingress +
-  worker, enrolled with `bootstrap-join.env`), Traefik (same flags as above) and gVisor from a
-  GitHub release (API asset downloads with a token from a 0600 header file) or `--from-dir`.
+  worker, enrolled with `bootstrap-join.env`), Traefik (same flags as above) and gVisor using
+  public versioned R2 release assets or `--from-dir`; no GitHub download token is required.
   It verifies the signature when `minisign` is present and every sha256 before running
   anything it downloaded. Layout: `/opt/berth/berth-panel` in a directory owned by the `berth`
   user (the self-update swaps it in place, §19), `/usr/local/bin/berth-agent` (root), data in

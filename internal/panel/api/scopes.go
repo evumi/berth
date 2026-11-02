@@ -210,6 +210,7 @@ var bearerScopes = map[string]string{
 	"GET /orgs/{org}/services/{service}/logs":                                           oauth.ScopeLogsRead,
 	"GET /orgs/{org}/services/{service}/members":                                        oauth.ScopeServicesRead,
 	"GET /orgs/{org}/services/{service}/metrics":                                        oauth.ScopeServicesRead,
+	"GET /orgs/{org}/services/{service}/http-metrics":                                   oauth.ScopeServicesRead,
 	"PUT /orgs/{org}/services/{service}/preview-database":                               oauth.ScopeServicesWrite,
 	"GET /orgs/{org}/services/{service}/production":                                     oauth.ScopeServicesRead,
 	"POST /orgs/{org}/services/{service}/query":                                         oauth.ScopeDatabasesQuery,

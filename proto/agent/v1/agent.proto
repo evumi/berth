@@ -196,6 +196,10 @@ message Heartbeat {
   MemoryBreakdown memory = 16;
   bytes waf_status_json = 17;
   bytes moe_status_json = 18;
+  // Separate from successful preview activity counters. Absent on old/failed scrapes.
+  repeated RouterHTTPMetric router_http = 19;
+  int64 router_http_at_unix_nano = 20;
+  double traefik_started_at = 21;
 }
 
 // MemoryBreakdown splits memory_used_mb by owner. Container values use the same reading as
@@ -1163,3 +1167,8 @@ message SetMoePlugin {
 }
 message ExecuteMoe { bytes request_json = 1; }
 message ExecuteMoeResult { bytes output_json = 1; string error_code = 2; }
+
+message RouterHTTPMetric {
+  string router = 1;
+  map<int32, int64> status_counts = 2;
+}

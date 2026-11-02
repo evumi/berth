@@ -528,7 +528,10 @@ func (s *systemStore) PruneMetrics(ctx context.Context, before time.Time) error 
 	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM metrics WHERE at < ?`, ts(before)); err != nil {
 		return err
 	}
-	_, err := s.d.q.ExecContext(ctx, `DELETE FROM node_metrics WHERE at < ?`, ts(before))
+	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM node_metrics WHERE at < ?`, ts(before)); err != nil {
+		return err
+	}
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM http_metrics WHERE at < ?`, ts(before))
 	return err
 }
 

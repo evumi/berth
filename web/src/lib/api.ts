@@ -57,7 +57,7 @@ import type {
   GitHubRepo,
   Domain,
   Environment,
-  InstanceMetrics,
+  InstanceMetrics, HTTPMetrics,
   JoinTokenResult,
   List,
   LogLine,
@@ -654,6 +654,8 @@ export const api = {
     request<string>(`${o(org)}/deployments/${id(deployment)}/build-log`, { text: true }),
 
   // Metrics
+  httpMetrics: (org: string, service: string, environment: string, since: string) =>
+    request<HTTPMetrics>(`${o(org)}/services/${id(service)}/http-metrics`, { query: { environment, since } }),
   metrics: (org: string, service: string, environment?: string, since?: string) =>
     list<InstanceMetrics>(`${o(org)}/services/${id(service)}/metrics`, { environment, since }),
 

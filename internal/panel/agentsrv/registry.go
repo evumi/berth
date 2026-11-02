@@ -442,6 +442,7 @@ func (r *Registry) recordHeartbeat(ctx context.Context, nodeID string, hb *agent
 	}
 	r.metrics.add(nodeID, at, hb.GetContainers())
 	r.metrics.addNode(nodeID, at, hb)
+	r.metrics.addHTTP(nodeID, r.now(), hb)
 }
 
 // ---------- metrics: heartbeats every 10 s become 1-minute points ----------
@@ -471,9 +472,12 @@ type metricsAgg struct {
 	controlID string
 	controlAt time.Time
 
-	mu    sync.Mutex
-	aggs  map[aggKey]*agg
-	nodes map[nodeKey]*nodeAgg
+	mu               sync.Mutex
+	aggs             map[aggKey]*agg
+	nodes            map[nodeKey]*nodeAgg
+	httpPrev         map[string]httpBaseline
+	httpBuckets      map[httpKey]*store.HTTPMetric
+	httpClosedBefore int64
 }
 
 func newMetricsAgg(st store.Store, log *slog.Logger) *metricsAgg {
@@ -523,7 +527,7 @@ func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 		}
 	}
 	m.mu.Unlock()
-	nodeErr := m.flushNodes(ctx, now, readyNodes)
+	nodeErr := errors.Join(m.flushNodes(ctx, now, readyNodes), m.flushHTTP(ctx, now, all))
 	if len(ready) == 0 {
 		return nodeErr
 	}

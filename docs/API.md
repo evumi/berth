@@ -376,6 +376,7 @@ a deployment orchestrator the stream answers 503 `unavailable` for a running dep
 |---|---|---|
 | GET (SSE) | `/orgs/{org}/services/{service}/logs?environment=&tail=200&follow=1&instance=&since=` | event `log`: `{instance_id, at, stderr, line}`; `since` (RFC 3339, nanoseconds allowed) starts after that time, so a client reconnects with the `at` of the last line it showed; nodes apply it with whole-second precision, so the rest of that second comes again and the client drops lines it already has; a malformed `since` is 422 |
 | GET | `/orgs/{org}/services/{service}/metrics?environment=&since=` | list of `{instance_id, points: [{at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes}]}` for the instances currently running; `since` defaults to 1 h ago, at most 7 days back |
+| GET | `/orgs/{org}/services/{service}/http-metrics?environment=&since=` | `{points: [{at, requests, qps, statuses}], last_sample, stale, resolution_seconds}`; environment defaults to production; `since` defaults to 1 h and is clamped to 7 days; invalid time is 422, another org/project's service/environment is 404 |
 
 Metric points are 1-minute buckets, oldest first. `cpu_milli` and `memory_mb` are the bucket's
 averages. `net_rx_bytes` / `net_tx_bytes` are **per-point deltas**: bytes received / sent since
@@ -383,6 +384,36 @@ the instance's previous point (normally the minute before; longer across gaps). 
 stores Docker's cumulative counters and the API converts; a point with no earlier point, or
 after a counter reset (container restart), counts the whole counter. Rate = delta ÷ seconds
 since the previous point (60 for the first).
+
+HTTP metrics count completed requests observed at domain ingress routers, including WAF,
+request-rule, preview wake and not-ready responses. They exclude direct internal traffic,
+unmatched entrypoint requests and WebSocket messages after the handshake. `statuses` maps
+exact HTTP status codes (100–599) to observed request counts. `qps` sums each reporting
+node/router's counter delta divided by its observed seconds; it is not an average across
+replicas. Points survive deployment changes and are scoped to the service and environment.
+
+The agent scrapes every 10 seconds by default. Only successful complete scrapes contribute;
+first samples, detected counter/process resets and gaps over 30 seconds establish a new baseline. Their
+unobserved requests are not reconstructed. A valid unchanged counter produces a zero; an
+old agent, missing endpoint or a route with no counters yet produces no points. Minute
+buckets are flushed after a 20-second boundary grace period. An interval belongs to the
+minute in which the panel receives it (an exact minute boundary belongs to the previous minute).
+Counter rates use agent scrape intervals; bucket placement uses the panel clock so node clock
+skew cannot reopen a flushed minute. `last_sample` is the panel receipt time of the newest
+included scrape; `stale` is true if none exists or it is over
+two minutes old. This does not certify that every ingress node reported: totals are observed
+traffic and can be partial during node outages. No per-request payloads, URLs, IPs or logs
+are stored by this feature.
+
+Storage retains at most the same seven-day window as container/node metrics, pruned by the
+existing hourly sweep. Responses use 60-second buckets for up to 6 hours, 300 seconds up to
+24 hours, and 900 seconds beyond that. Coarser buckets sum counts and average their observed
+minute QPS values, excluding missing minutes. Empty `points` means unavailable/no samples,
+not zero traffic. The service Monitoring tab refreshes HTTP data every 30 seconds and uses
+the same environment and 1h/6h/24h/7d range controls as resource metrics. The HTTP section is
+shown and queried only for non-database services with a public HTTP domain in the selected
+environment (including storage HTTP endpoints). Internal services and databases, even with
+external TCP access enabled, keep resource monitoring without the QPS/status section.
 
 ## Replicated database members
 

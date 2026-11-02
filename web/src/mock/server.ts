@@ -60,6 +60,8 @@ if (flag('envnames', 'default') === 'long') {
 if(flag('preview','default')==='archived'){const e=F.environments.find(e=>e.id==='env_shop_pr38');if(e)e.status='archived'}
 const ghMode = flag('gh', 'connected')
 const logsDown = flag('logs', 'up') === 'down'
+// Retained domains must not make an internal service eligible for HTTP monitoring.
+if (flag('httpaccess', 'public') === 'private') F.services.find((s) => s.id === 'svc_web')!.public = false
 const enrollOff = flag('enroll', 'on') === 'off'
 // ?quota=full → deploys answer 429 like an org over its memory limit
 const quotaFull = flag('quota', 'ok') === 'full'
@@ -1735,6 +1737,25 @@ on('GET', '/orgs/:org/services/:s/metrics', (m, _b, url) => {
       }),
     })),
   )
+})
+
+on('GET', '/orgs/:org/services/:s/http-metrics', (m, _b, url) => {
+  if (!F.services.some((s) => s.id === m[2])) return err(404, 'not_found', 'service not found')
+  if (flag('httpmetrics', '') === 'error') return err(503, 'unavailable', 'metrics unavailable')
+  const empty = flag('httpmetrics', '') === 'empty' || url.searchParams.get('environment') !== 'env_shop_prod'
+  const stale = flag('httpmetrics', '') === 'stale'
+  const since = Date.parse(url.searchParams.get('since') ?? '') || Date.now() - 3600_000
+  const span = Date.now() - since
+  const resolution = span > 86400_000 ? 900 : span > 21600_000 ? 300 : 60
+  const end = Math.floor((Date.now() - (stale ? 600_000 : 60_000)) / (resolution * 1000)) * resolution * 1000
+  const n = Math.max(0, Math.min(672, Math.floor((end - since) / (resolution * 1000))))
+  return json(200, { resolution_seconds: resolution, stale: stale || empty, last_sample: empty ? null : new Date(end).toISOString(), points: empty ? [] : Array.from({ length: n }, (_, i) => {
+    const success = Math.round(1800 + 900 * Math.sin(i / 6))
+    const scale = resolution / 60
+    const statuses = { '200': success * scale, '302': 40 * scale, '404': 18 * scale, '429': 6 * scale, '500': i % 7 === 0 ? 12 * scale : 0 }
+    const requests = Object.values(statuses).reduce((a, b) => a + b, 0)
+    return { at: new Date(end - (n - i) * resolution * 1000).toISOString(), statuses, requests, qps: requests / resolution }
+  }) })
 })
 
 // ---------- nodes ----------

@@ -1,0 +1,694 @@
+# Berth 部署操作手册
+
+适用：当前仓库实现的 Linux + systemd + Docker 部署。供管理员实际操作，也供 AI 在获得目标机器、域名和部署授权后执行。本文不会自动部署任何环境；示例中的 `example.com`、`203.0.113.*`、`vX.Y.Z` 和 ID 都必须替换。发行版可能落后于当前源码，执行前记录实际版本，并核对该版本的 CLI `help`、安装器 `--help` 和 [API](API.md)。
+
+本文的服务器命令使用 POSIX shell；在 Linux 上以有 sudo 权限的账号执行。Mac 上的 SSH / CLI 命令在本地执行；本地默认使用 fish 时，可先进入 `sh` 执行包含 `export`、`$(...)` 的示例。配置文件中的值不是 shell 命令，不要直接执行整个配置块。
+
+## 0. 给 AI 的执行约定与输入表
+
+先读本节与域名表，收集缺失信息，再选择单机或多节点路径。先检查目标机器现状，已有 Docker、反向代理、数据目录、DNS 记录时按现状合并配置；不要把已有业务机器当成空白机器重装。
+
+| 输入 | 示例 | 用途 |
+|---|---|---|
+| 发布版本 | 从稳定索引读取后固定为 `vX.Y.Z` | 一次部署使用同一版本，记录版本与来源 |
+| SSH 目标 | `root@203.0.113.10` | 控制节点；多节点逐台列出 |
+| 控制 / 首入口公网 IP | `203.0.113.10` | 面板、首个 HTTP 入口 |
+| 面板域名 | `berth.example.com` | 浏览器、CLI、GitHub 回调、安装器下载 |
+| 生成域名基础域 | `preview.example.com` | panel 的 `--base-domain`，不带 `*.`、协议或路径 |
+| 组织 slug | `team1` | 必须从实际组织记录读取，不是显示名称或 `org_…` ID |
+| ACME 邮箱 | `ops@example.com` | 证书账户联系邮箱 |
+| DNS Provider / zone | Cloudflare / `example.com` | 平台证书与 DNS 操作所用权限 |
+| 节点角色 | 控制节点兼入口/运行；第二台运行节点 | 先决定哪些机器接公网 HTTP |
+| 节点公网域名 | `node01.nodes.example.com`、`node02.nodes.example.com` | 每台机器自己的公网地址，主要供数据库外部连接使用 |
+| gRPC 域名（可选） | `agent.example.com:7001` | agents 连接控制面；初始可沿用安装命令里的面板域名/IP |
+| 跨节点网络 | 单机 / 私有 LAN / Headscale | 多节点必须能互访容器后端，只有 gRPC 连上不够 |
+| Headscale 域名（可选） | `mesh.example.com` | 组网控制与内嵌 DERP；不属于应用 Preview 域名 |
+| 备份目的地 | S3 endpoint、bucket、独立恢复密钥位置 | 控制面与业务数据分别规划 |
+
+凭据通过受限文件、面板表单或授权的秘密管理工具输入。不要把 DNS Token、加入令牌、API Key、数据库密码或备份密钥写进仓库、执行报告或聊天记录。CLI 优先用 `--token-file`、`--key-secret-file`、`--value-file`。不要通过打印整个 env 文件来“核对配置”。
+
+执行顺序：
+
+1. 核对机器、版本、现有服务、域名和 DNS 权限。
+2. 单机按 §1–6 部署；多节点先完成 §8 的网络前置条件，再按 §7 加入节点。
+3. 每完成一阶段就验证该阶段，不把“命令退出 0”当作全部部署完成。
+4. 应用健康、真实 TLS、Preview 和跨节点流量均通过后，按 §10 交付结果。
+5. 不为排错执行清库、删卷、删除节点、`--purge`、取消 TLS 校验或对公网开放所有端口。
+
+## 1. 先分清五类域名
+
+假设基础域是 `preview.example.com`，实际组织 slug 为 `team1`：
+
+| 名称 | DNS 应指向哪里 | 在 Berth 哪里设置 | 证书由谁处理 |
+|---|---|---|---|
+| `berth.example.com` | 控制节点入口，或已经验证可转发面板的入口 | 安装器 `--domain`；平台“访问域名” | 面板域名流程，通常 HTTP-01 |
+| `web-production.team1.preview.example.com`、`web-pr-42.team1.preview.example.com` | **入口节点**，不是应用所在 worker | `--base-domain preview.example.com` 后由服务/环境生成 | 平台 DNS Provider，DNS-01 通配符 |
+| `node02.nodes.example.com` | **node02 自己**的公网 IP | 节点 → 公网地址 | 设置字段本身不申请证书；数据库 TLS 单独处理 |
+| `agent.example.com:7001` | **控制面 gRPC listener** 所在机器 | 节点页“面板地址”列表；安装时 `--panel` | Berth 内部 CA / mTLS，不是 Let's Encrypt |
+| `mesh.example.com`（多节点可选） | Headscale 所在控制节点 | Headscale 配置和 panel 的 Headscale 参数 | Headscale 自己终止 TLS，Traefik 做 SNI 透传 |
+
+一个节点可以兼任入口、运行和构建角色。应用即使运行在 node02，浏览器仍先访问入口，入口再通过私网转到 node02。把 Preview DNS 指到一个非入口 worker，不会自动让它具备 HTTP 入口能力。
+
+### 1.1 DNS 记录示例
+
+在 DNS 控制台中创建以下记录；这里的 Name 是完整域名，若控制台自动追加 zone 后缀，只输入相对部分，例如 `*.team1.preview`。
+
+| 类型 | Name | 值 | 初始用途 |
+|---|---|---|---|
+| A | `berth.example.com` | `203.0.113.10` | 面板 |
+| A | `*.team1.preview.example.com` | `203.0.113.10` | 这个组织的生产生成域名、PR / 手动 Preview、平台 HTTP 地址 |
+| A | `node01.nodes.example.com` | `203.0.113.10` | 节点 1 自己的公网地址 |
+| A | `node02.nodes.example.com` | `203.0.113.20` | 加节点 2 时创建 |
+| A | `agent.example.com` | `203.0.113.10` | 需要独立 gRPC 域名时创建 |
+| A | `mesh.example.com` | `203.0.113.10` | 启用 Headscale 时创建 |
+
+初次部署使用 DNS only（Cloudflare 灰云），先直连验证。gRPC 7001、节点数据库 TCP 端口以及 Headscale/DERP 不应套用普通 HTTP CDN 代理配置。面板与应用以后若使用 CDN，需另行验证端口、源站 TLS、访问保护、客户端 IP、WebSocket 和缓存规则。
+
+只有 IPv6 确实通到对应 listener、路由、防火墙均验证后才添加 AAAA。遗留 AAAA 指向旧服务器会造成部分客户端和证书验证失败。初始 TTL 可设 300 秒；不要删除无关记录。
+
+**DNS 通配符与 TLS 通配符不是同一种匹配规则。** DNS 可能在不存在更具体记录时匹配更深的名字，但 TLS 的 `*.preview.example.com` 不覆盖 `web-pr-42.team1.preview.example.com`。本指南显式按组织创建 DNS 记录和 `*.team1.preview.example.com` 证书，避免依赖深层 DNS 通配符的隐式行为。通配符证书也不覆盖其根名 `team1.preview.example.com`。
+
+## 2. 服务器前置检查与端口
+
+控制节点要求 Linux amd64 / arm64、systemd；安装器支持已运行的 Docker Engine，或显式使用 `--install-docker` 安装。先执行：
+
+```sh
+uname -s
+uname -m
+ps -p 1 -o comm=
+systemctl is-active docker
+docker version
+df -h / /var/lib/docker
+free -h
+ss -lntup
+```
+
+没有 Docker 时，`systemctl` / `docker` 命令失败是待安装项。已有 nginx、Caddy、其他 PaaS 或容器占用 80/443 时，先设计入口迁移；不要直接停掉未知业务。磁盘空间同时要容纳镜像、构建缓存、业务卷和备份；CPU/内存按实际应用与构建峰值规划。
+
+同时检查云安全组、宿主机防火墙和 Docker 发布端口。不要只看 UFW 规则就认定 Docker 端口已被限制。
+
+**按部署方式放行以下端口：**
+
+| 端口 | 放行位置 | 用途 |
+|---|---|---|
+| TCP 22（或实际 SSH 端口） | 需要远程管理的服务器，仅管理来源 | SSH |
+| TCP 80 | 对外入口节点 | HTTP、证书验证 |
+| TCP 443 | 对外入口节点 | HTTPS |
+| UDP 41641（多节点组网） | Tailscale 节点，按实际监听端口 | 节点直连；不放行可能退回 DERP 中继 |
+| UDP 3478（启用内嵌 DERP） | Headscale / DERP 所在节点 | STUN |
+
+单机不需要上述 UDP 端口。7000、7001 不需要向全公网开放；多节点的 7001 优先走私网，首次注册尚无私网时仅放行新节点来源 IP。数据库外部访问仅放行实际选用的端口及客户端来源。
+
+## 3. 安装控制节点
+
+### 3.1 固定版本并取得安装器
+
+在控制节点执行：
+
+```sh
+curl -fSLo /tmp/berth-latest.json https://releases.evumi.dev/berth/latest.json
+```
+
+读取 JSON 的 `tag_name`，记录实际值后替换下面所有 `vX.Y.Z`。不要把示例字符串原样执行，不要从任意第三方脚本地址安装。公开 R2 只提供发行产物，无需 GitHub Token；私有业务仓库授权在后面的 GitHub App 流程完成。
+
+```sh
+curl -fSLo /tmp/berth-install.sh https://releases.evumi.dev/berth/vX.Y.Z/install.sh
+sh /tmp/berth-install.sh --help
+```
+
+检查该版本脚本。安装器会验证发行包的 SHA256；安装了 minisign 时会验证签名，生产安装推荐加 `--require-signature`，此时没有 minisign 或签名验证不通过都会停止。最初安装器的信任来自官方 HTTPS 地址或已核验的仓库源码；需要独立验证它时，按 [发行说明](R2-RELEASES.md) 获取签名清单，使用仓库固定发布公钥验证后再执行。
+
+### 3.2 单入口安装
+
+先确认 `berth.example.com` 解析到控制节点。执行：
+
+```sh
+sudo sh /tmp/berth-install.sh --version vX.Y.Z \
+  --require-signature \
+  --domain berth.example.com \
+  --base-domain preview.example.com \
+  --public-ip 203.0.113.10 \
+  --acme-email ops@example.com \
+  --http 127.0.0.1:7000
+```
+
+若尚未安装 Docker，可在上述命令增加 `--install-docker`。`--base-domain` 只填写 `preview.example.com`，不是 `*.preview.example.com`，也不是组织的 `team1.preview.example.com`。
+
+默认安装 panel、本机 agent、Traefik 和 gVisor；**不自动安装 Headscale、Tailscale、私有 registry 或 DNS A 记录**。gVisor 配置可能需要重启 Docker；现有容器的影响应先核对，不要对已有业务机器盲目加 `--yes`。gVisor 失败可回退 runc，须在交付报告中说明实际运行时。
+
+安装结果：
+
+| 路径 / 服务 | 内容 |
+|---|---|
+| `/opt/berth/berth-panel` | panel 二进制，`/usr/local/bin/berth-panel` 指向它 |
+| `/usr/local/bin/berth-agent` | 节点 agent |
+| `/var/lib/berth/panel` | SQLite、主密钥、CA、证书及控制面状态 |
+| `/var/lib/berth/agent` | 本机节点身份、路由和运行状态 |
+| `/etc/berth/install.env` | 安装器重跑时沿用的非秘密安装选项 |
+| `/etc/berth/panel.env`、`agent.env` | systemd 环境，权限应为 0600 |
+| `berth-panel.service`、`berth-agent.service` | 系统服务 |
+| `berth-traefik` | 本机入口容器 |
+
+### 3.3 初始化与健康检查
+
+在管理员自己的电脑上建立隧道：
+
+```sh
+ssh -N -L 17000:127.0.0.1:7000 root@203.0.113.10
+```
+
+打开 `http://127.0.0.1:17000` 完成第一个账号与组织初始化，记录实际组织 ID 和 slug。首个组织的 owner 是平台管理员；slug 决定生成域名，显示名称不能代替它。首次初始化前还应限制外部访问面板域名的来源，避免别人抢先完成初始化。
+
+控制节点验收：
+
+```sh
+systemctl is-active berth-panel berth-agent
+curl -fsS http://127.0.0.1:7000/api/v1/healthz
+sudo docker ps --filter name=berth-traefik
+sudo journalctl -u berth-panel -u berth-agent --since '10 minutes ago' --no-pager
+```
+
+预期：两个服务 active，healthz 返回成功，Traefik 运行，面板“节点”中本机在线、角色包含入口与运行节点。分享日志前脱敏；不要导出 env 或密钥文件。
+
+## 4. 面板域名和 CLI 授权
+
+1. 平台设置 → **访问域名**，确认 `berth.example.com`。如果安装时没填 `--domain`，在这里输入。
+2. 执行 DNS 检查，应解析到在线入口地址。默认不要跳过检查；错误时先修正 DNS、AAAA、CDN 代理状态或节点公网地址。
+3. 保存后等待证书签发。HTTP-01 要求公网 TCP 80 能到入口；只开放 443 不够。
+4. 证书已签发后点击“切换到 https://berth.example.com”。保存域名与切换面板 URL 是两个动作；读取实际状态，不要假定安装完成就已切换。
+5. 在新域名重新登录。确认安装器、Preview 登录回调、CLI 和 GitHub 链接使用这个地址，再打开“只允许通过域名访问”。
+
+外部机器验证（不用 `-k`）：
+
+```sh
+dig +short A berth.example.com
+dig +short AAAA berth.example.com
+curl -fsS https://berth.example.com/api/v1/healthz
+curl -fsS https://berth.example.com/install.sh -o /tmp/berth-node-install.sh
+```
+
+`/install.sh` 必须可下载，才继续添加其他节点。它是**节点安装器**，不是 R2 的控制节点安装器。
+
+### CLI 登录
+
+本地 Mac 可使用 `brew install evumi/berth/cli`；其他平台从同一版本发行目录取得对应 CLI 并验证。首次初始化仍在面板完成，随后：
+
+```sh
+berth login --panel https://berth.example.com --scopes platform:admin
+berth platform panel-domain
+berth node list --table
+berth platform orgs
+```
+
+上述授权用于平台配置。组织/应用命令需要另外授权对应组织及 `projects:read`、`services:read`、`deploy` 等 scope；浏览器授权页是最终权限来源。无浏览器使用 `--device`。不要为自动化读取浏览器 Cookie 或复制账号密码。
+
+等价的平台操作（根据当前状态按顺序执行，不要在已切换时重复 switch）：
+
+```sh
+berth platform panel-domain-dns-check --domain berth.example.com
+berth platform panel-domain-set --domain berth.example.com
+berth platform panel-domain
+# 确认返回的证书状态 issued 后：
+berth platform panel-domain-switch
+berth platform panel-domain-set --domain berth.example.com --https-only
+```
+
+已配置 GitHub App 时，切换面板 URL 后在 Git 设置检查 Webhook、Setup URL、Callback URL。不要只修改 DNS 而保留旧回调地址。
+
+### 先用一个 HTTP 服务打通链路
+
+可先用已核验的 HTTP 容器镜像验收入口，避免同时排查 GitHub、构建和网络。创建项目不会自动部署服务；记录每次响应中的实际 ID，再进行下一步。重新执行时先 list/get，复用已有测试项目，不重复创建。
+
+```sh
+# 登录时选择目标组织并授予这些权限，平台管理员能力按需要保留：
+berth login --panel https://berth.example.com \
+  --scopes platform:admin,projects:read,projects:write,services:read,services:write,deploy
+berth project create --org org_actual --name deployment-check
+berth environment list --org org_actual --project prj_actual
+berth service create --org org_actual --project prj_actual --name web \
+  --image '<已核验的HTTP镜像@sha256:实际摘要>' \
+  --port 80 --public --health-path / --replicas 1
+berth deploy --org org_actual --service svc_actual --env env_actual --wait
+berth service instances --org org_actual --service svc_actual --env env_actual
+berth domain list --org org_actual --service svc_actual --env env_actual
+```
+
+`env_actual` 选择返回的 production 环境 ID。镜像、端口、健康路径与 CPU/内存预算必须符合实际测试镜像，不能拿示例 digest 或端口原样执行。接着配置 §5 的 DNS/证书，并访问最后一条命令返回的实际 hostname。构建路径另用真实 Git 仓库验收。
+
+## 5. 配置泛域名 Preview
+
+### 5.1 先确认实际域名层级
+
+当前生成规则是：
+
+```text
+<service slug>-<environment name>.<organization slug>.<base-domain>
+
+生产：web-production.team1.preview.example.com
+PR：  web-pr-42.team1.preview.example.com
+证书：*.team1.preview.example.com
+```
+
+“Preview 基础域名”也用于生产环境的**平台生成域名**，不是只有 PR 才使用。服务名、环境名可能截断或为避免冲突增加后缀，所以**始终复制服务域名页/API 返回的实际 hostname**，不要用示例拼出连接地址。
+
+在平台 DNS Provider 页检查返回的 `base_domain` 是 `preview.example.com`。当前没有单独的 `--preview-domain` 参数；它对应 panel 的 `--base-domain`。若未设置，回到控制节点，用同版本安装器补上 `--base-domain preview.example.com`；重跑会沿用其他保存选项。已有生成域名不会因此全部自动重写，已部署平台更换基础域必须单独安排迁移。
+
+### 5.2 配 DNS，再配证书
+
+1. 在权威 DNS 为实际组织增加 `*.team1.preview.example.com` → 入口 IP 的 A 记录。
+2. 平台设置 → **DNS Provider**，添加 Cloudflare、阿里云 DNS 或腾讯云 DNSPod。
+3. 填入受限凭据并保存、测试连接，确认显示的 zone 覆盖 `example.com`。测试只验证读取，不证明创建/删除 TXT 的权限。
+4. 选择该 Provider 作为**自动签发 Provider**。存在生成域名后，系统按其父域建立通配符申请；新组织后续也会自动建立对应申请。
+5. 需要提前准备时，在平台证书申请里显式申请 `*.team1.preview.example.com`。不要只申请 `*.preview.example.com`。
+6. 等待证书状态完成签发并下发入口，查看平台“证书”列表和服务域名的 TLS 状态，再做真实握手。
+
+| Provider | Berth kind | 凭据与需要的权限 |
+|---|---|---|
+| Cloudflare | `cloudflare` | 目标 Zone 的 API Token；Zone Read、DNS Edit |
+| 阿里云 DNS | `alidns` | AccessKey ID / Secret；列 zone，增加、读取、删除目标区域记录 |
+| 腾讯云 DNSPod | `tencentcloud` | 云 API SecretId / SecretKey；DescribeDomainList、CreateRecord、DescribeRecordList、DeleteRecord |
+
+腾讯云这里不是旧版 DNSPod ID/Token。若 `_acme-challenge` 做了 CNAME 委派，还必须能够写委派目标的 zone。详细权限、续期、共享规则见 [HTTPS 指南](PROJECT-HTTPS.md)。
+
+平台保存 Provider **不等于自动创建 Preview 的 A/AAAA 记录**；它主要自动维护 ACME 挑战 TXT 与证书。增加组织时也要配置该组织的 DNS 入口记录。不要把数据库专用 DNS 对账能力误认为所有域名都会自动配置。
+
+CLI 示例，令牌预先存入操作者自己的 0600 文件：
+
+```sh
+berth platform https-provider-set --name preview-dns --kind cloudflare \
+  --token-file /secure/cloudflare-token
+# 从返回 JSON 读取真实 provider ID，替换 prov_actual：
+berth platform https-provider-test --provider prov_actual
+berth platform https-default-provider --provider prov_actual
+berth platform https-request --provider prov_actual --names '*.team1.preview.example.com'
+berth platform https
+```
+
+阿里云和 DNSPod 用 `--key-id`、`--key-secret-file`，kind 见上表。不要把 `prov_actual` 当真实 ID，也不要重复创建多个同 zone Provider；编辑已有 Provider 用其 `--id`。已有申请时先读状态，需要时调用 retry，而非反复下单。
+
+### 5.3 DNS 与 TLS 分别验收
+
+取一个**已经存在于 Berth 服务域名列表**的实际 hostname：
+
+```sh
+dig +short A web-production.team1.preview.example.com
+dig +short AAAA web-production.team1.preview.example.com
+curl -I https://web-production.team1.preview.example.com/
+openssl s_client -connect web-production.team1.preview.example.com:443 \
+  -servername web-production.team1.preview.example.com -verify_return_error </dev/null
+```
+
+预期 DNS 到入口，TLS 验证成功、证书 SAN 覆盖实际 host；HTTP 返回应用预期响应或明确的访问保护响应。受保护 Preview 重定向到登录页是预期行为，不能因此说应用 200 验收通过；使用成员登录后继续验证。
+
+多入口时，每个入口单独测试 SNI 和证书，不依赖 DNS 随机选择：
+
+```sh
+curl -I --resolve web-production.team1.preview.example.com:443:203.0.113.10 \
+  https://web-production.team1.preview.example.com/
+curl -I --resolve web-production.team1.preview.example.com:443:203.0.113.20 \
+  https://web-production.team1.preview.example.com/
+```
+
+第二条只在 node02 已配置成入口时执行。这里的 `--resolve` 保留了正确的 Host 和 SNI，**不要改成访问 IP 再加 `-k`**。没有实际路由的随机子域可能拿到默认 TLS 证书或 404，不能用它证明已部署服务的证书不可用。
+
+### 5.4 真正触发一次 PR Preview
+
+1. Git 设置中创建/配置 GitHub App，安装到目标账号与仓库，组织完成连接。
+2. 创建 Git 服务，设置正确端口、健康检查与构建方式，先完成一次生产部署。
+3. 项目设置 → Preview，检查功能开关、数量限制、回收策略和访问保护。
+4. 单独配置 Preview 变量。不要假定生产密码自动继承；数据库使用共享 Preview 或独立实例时，按服务实际模式验证数据隔离。
+5. 打开一个测试 PR；fork PR 按提示由成员批准。确认 webhook 收到、构建成功、实例健康、环境存在且服务返回实际 Preview URL。
+6. 使用实际 URL 验证 DNS、TLS、成员登录/分享访问、应用功能；检查 GitHub 评论链接指向当前面板/Preview。
+7. 关闭测试 PR 后确认环境状态符合配置。不要拿唯一业务数据做回收测试。
+
+## 6. 自定义业务域名
+
+例如 `www.example.net`：在**服务 → 域名**选择环境并添加，然后将 A/AAAA 或 CNAME 指向入口，检查 DNS 与 TLS。
+
+- 平台生成域名归平台管理；业务自定义域名的 Provider 在**组织设置 → HTTPS 证书**管理。
+- 项目设置 → HTTPS 证书只负责申请/展示本项目证书，不再保存独立 Provider。
+- 可使用已有组织 Provider，或平台管理员共享给该组织的 Provider。用共享 Provider 签发前，先把自定义域名加到该组织服务上。
+- 未使用 DNS Provider 的普通非通配符域名可按面板的 HTTP-01 流程签发，但仍须让域名与 TCP 80 正确到达入口。
+- 自定义域名不能占用面板、mesh 或平台生成域名保留空间。
+
+验证方法同 §5.3。DNS 指向入口、证书签出、服务实例健康是三个独立条件。
+
+## 7. 节点域名与加入流程
+
+### 7.1 “节点公网地址”怎么设置
+
+为 node02 创建 DNS only A 记录 `node02.nodes.example.com` → `203.0.113.20`。确认 DNS 后，在节点列表的操作菜单进入**公网地址**，填 `node02.nodes.example.com`，不带 `https://`、端口或路径。
+
+CLI 等价操作：
+
+```sh
+berth node list --table
+berth node update --node node_actual --public-address node02.nodes.example.com
+berth node list
+```
+
+这个字段主要覆盖数据库外部连接显示的 host。**不会**改机器 hostname、创建 DNS、部署 Traefik、迁移数据库、改 agent 的 `--panel`，也不会创建域名 HTTPS 首页。运行节点没有 HTTP 服务监听 443 时，访问 `https://node02.nodes.example.com` 不成功是正常的。
+
+留空恢复使用 agent 检测到的公网 IP：
+
+```sh
+berth node update --node node_actual --public-address ''
+```
+
+若数据库已对外开放，改域名后须检查该数据库 TLS 主机名是否包含新域名；不要只改连接字符串就假定证书已更新。平台证书模式下数据库使用固定的服务域名，详见 §9。
+
+### 7.2 agent 连接的域名怎么设置
+
+安装时的 `--panel host:7001` 指向**控制面**。`--domain berth.example.com` 会让控制节点安装器把该域名写进新节点的 advertised gRPC 地址；它需要直达 7001。后来仅在 UI 切换面板网页域名，不会自动替换全部已安装 agent 的连接配置。
+
+要独立使用 `agent.example.com`：
+
+1. 创建 DNS only A/AAAA，指向当前控制面，验证节点能连接 TCP 7001。
+2. 在节点页“面板地址”增加 `agent.example.com:7001`，**保留已有可用地址**。
+3. 保存会更新 listener 证书 SAN，并下发给在线 agent。逐台确认列表已收到、保持连接；离线或旧 agent 另行处理。
+4. 所有节点验证通过前不删除旧地址、不关闭旧 listener。
+
+```sh
+berth node panel-endpoints
+# 这是整体替换；把上一步返回的现有地址保留在列表中：
+berth node panel-endpoints-set --endpoints 'agent.example.com:7001,203.0.113.10:7001'
+berth node panel-endpoints
+```
+
+agents 会先按列表尝试，再尝试安装时的 `--panel`。不要把每台 worker 的公网域名放进这张表；除非那台机器真的运行可用的控制面。这个设置也不等于“备用面板后端”（HTTP origin），更不会复制面板数据。
+
+### 7.3 加入一个运行节点或入口节点
+
+前提：已完成 §8 的私网配置；新节点安装 Docker；mesh 模式下已安装并启动 Tailscale，且 `/dev/net/tun` 存在。**不要先手动登录 tailscale.com**，Berth 会安排加入自己的 Headscale。
+
+1. 面板 → 节点 → 添加节点。只运行应用选普通节点；确实承接公网 HTTP 才选入口。
+2. 创建加入令牌（只显示一次，有有效期）。复制返回的完整命令到目标机器以 root 执行，确认 `--panel` 和 CA 指纹来自当前面板。
+3. 指定该节点真实 `--public-ip`；`--hostname` 是节点显示名称，不会创建 DNS。在私有 LAN 模式附加 `--backend-ip <本机可达私网IP>`；mesh 模式通常由 Berth 自动设置后端 IP。
+4. 添加入口时，令牌的 ingress 授权与安装命令 `--ingress` 都需要；后者启动节点上的 Traefik。不要只给普通节点命令手动附加 `--ingress` 就认为权限已经改变。
+
+命令形状（不是真实令牌）：
+
+```sh
+curl -fsSLo /tmp/berth-node-install.sh https://berth.example.com/install.sh
+sudo sh /tmp/berth-node-install.sh \
+  --panel berth.example.com:7001 \
+  --token '<面板刚返回的一次性令牌>' \
+  --ca-sha256 '<面板返回的CA指纹>' \
+  --hostname node02 \
+  --public-ip 203.0.113.20
+```
+
+节点安装器当前使用 `--token` 接收一次性令牌，内部注册 agent 时改用环境变量；复制这条命令时避免写入共享终端记录或报告。手动执行 `berth-agent enroll` 的高级流程可用 `BERTH_JOIN_TOKEN`，不能假设节点安装器本身支持 `--token-file`。仅使用面板返回的短期令牌，用完不保留。
+
+CLI 生成命令：普通节点 `berth node join-token`，入口节点 `berth node join-token --ingress`。不要将返回值原样贴进公开日志。
+
+节点端检查：
+
+```sh
+systemctl is-active docker berth-agent
+sudo journalctl -u berth-agent --since '10 minutes ago' --no-pager
+# 仅入口节点：
+sudo docker ps --filter name=berth-traefik
+```
+
+面板确认节点 online、资源和版本已上报、实际角色正确；mesh 模式还要等私网就绪、没有排除调度的提示。然后设置 §7.1 的公网域名，再部署一次实际落在该节点的测试服务，证明入口可以到达它。
+
+只有以上测试通过，才将该入口 IP 加进 Preview DNS 或外部负载均衡。多条 A 记录只是分流，不会自动剔除故障入口。
+
+## 8. 多节点私网与镜像分发
+
+单机可跳过本节。添加第二台机器之前，选定以下一种网络；公网地址、节点在线和私网互通不是同一件事。
+
+### 8.1 已有可信私有 LAN
+
+所有节点必须能从私网访问彼此的后端地址。新节点安装命令增加 `--backend-ip <该节点私网IP>`；控制节点本机 agent 的 `BERTH_AGENT_EXTRA_ARGS` 也需要指向本机私网地址。默认 loopback 只适合单机。
+
+保留原有额外参数后，在 `/etc/berth/agent.env` 中合并，例如：
+
+```ini
+BERTH_AGENT_EXTRA_ARGS=--backend-ip 10.10.0.10
+```
+
+在没有活跃部署时重启该 agent。已有实例的发布地址可能仍是旧值，需通过可控重部署验证；不能只看到新 Hello 就认定所有旧容器已迁移。
+
+多入口还必须能访问控制面 HTTP。把 panel 改为监听控制节点的私网 IP（如 `10.10.0.10:7000`），通过同版本控制节点安装器的 `--http` 保存；允许入口私网访问、拒绝公网。重绑后本地 healthz 和 SSH 隧道目标也应改为这个私网 IP。
+
+### 8.2 Headscale 模式：职责与前置条件
+
+Berth 自动负责节点注册、发放 Headscale 预授权和管理 ACL；**Headscale 服务、TLS、Tailscale 客户端和主机防火墙由部署者准备**。不要把一个正在服务其他团队的 Headscale 直接交给 Berth 覆写 ACL，使用专用实例。
+
+仓库 Docker 集成测试固定 Headscale `0.29.6`，镜像 digest 见 [mesh_docker_test.go](../internal/panel/mesh/mesh_docker_test.go)。下面沿用该版本的配置结构；升级 Headscale 要对照对应版本配置和 API 重新验证，不盲目拉 `latest`。
+
+可复用已经正确部署的专用 Headscale；继续前必须取得：REST URL、公开登录 URL、API Key、`policy.mode: database`，以及客户端信任的完整 TLS 证书链。
+
+### 8.3 在控制节点部署专用 Headscale（可选示例）
+
+此路径使用 `mesh.example.com` 同时承载控制协议与内嵌 DERP，减少一个域名。它的 DNS 指向控制节点；Traefik 透传其 443 到本机 `127.0.0.1:8085`。如果另用 `derp.example.com`，还要设置 DERP 公布地址、加入该域名的证书 SAN 和对应透传，不是只创建 DNS 就完成。
+
+**先准备证书。** mesh 域名不是平台 Preview 证书申请对象。本例用独立 DNS-01 客户端管理它的 TLS；不占用已经给 Traefik 使用的 80/443。以 Cloudflare / Certbot 为例，先按系统安装 Certbot 和 dns-cloudflare 插件，再在 0600 文件 `/etc/berth/mesh-cloudflare.ini` 保存 `dns_cloudflare_api_token = <受限Token>`，执行：
+
+```sh
+sudo certbot certonly --dns-cloudflare \
+  --dns-cloudflare-credentials /etc/berth/mesh-cloudflare.ini \
+  --cert-name berth-mesh -d mesh.example.com \
+  --email ops@example.com --agree-tos --non-interactive
+```
+
+其他 DNS Provider 用该 ACME 客户端支持的对应插件；不要把 Cloudflare 示例参数原样用于阿里云。证书客户端行为见 [Certbot dns-cloudflare](https://certbot-dns-cloudflare.readthedocs.io/en/stable/)。
+
+创建仅 root 可写的目录并复制证书；下面针对首次配置，已有文件先备份、核对所属服务：
+
+```sh
+sudo install -d -m 0700 /etc/berth/headscale /var/lib/berth/headscale
+sudo install -m 0644 /etc/letsencrypt/live/berth-mesh/fullchain.pem /etc/berth/headscale/tls.crt
+sudo install -m 0600 /etc/letsencrypt/live/berth-mesh/privkey.pem /etc/berth/headscale/tls.key
+```
+
+写 `/etc/berth/headscale/config.yaml`：
+
+```yaml
+server_url: https://mesh.example.com
+listen_addr: 0.0.0.0:8085
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: berth
+    region_name: Berth
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+  urls: []
+  paths: []
+  auto_update_enabled: false
+disable_check_updates: true
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+tls_cert_path: /etc/headscale/tls.crt
+tls_key_path: /etc/headscale/tls.key
+policy:
+  mode: database
+dns:
+  magic_dns: false
+  override_local_dns: false
+  nameservers:
+    global: []
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+log:
+  level: info
+logtail:
+  enabled: false
+```
+
+将 `100.64.0.0/10` 与现有 VPN/路由冲突情况纳入检查。以下是管理员维护的基础设施容器，不是 Berth 用户服务，目录挂载仅用于它自己的配置和状态：
+
+```sh
+sudo docker run -d --name berth-headscale --restart unless-stopped \
+  --read-only --tmpfs /var/run/headscale \
+  -v /etc/berth/headscale:/etc/headscale:ro \
+  -v /var/lib/berth/headscale:/var/lib/headscale \
+  -p 127.0.0.1:8085:8085 -p 3478:3478/udp \
+  headscale/headscale:0.29.6@sha256:cabe84f0699913dbca9320f0883dca7565dd08df3c5be29edfabbebeff763966 serve
+sudo docker logs --tail 100 berth-headscale
+curl -fsS --resolve mesh.example.com:8085:127.0.0.1 https://mesh.example.com:8085/health
+```
+
+若同名容器/数据已存在，先检查并复用，不先删除。配置出错先停止此阶段。Headscale 容器与 TLS 字段参考 [官方站点容器指南](https://headscale.net/stable/setup/install/container/) 和 [TLS 指南](https://headscale.net/stable/ref/tls/)，本例的字段基于仓库固定版本，外部指南不代表已在目标节点验证。
+
+配置独立的证书续期任务：成功续期后把 `/etc/letsencrypt/live/berth-mesh/fullchain.pem`、`privkey.pem` 更新到上述受限路径，再重启 `berth-headscale` 加载新证书；安排维护窗口并复查 `/health`。保留 Certbot 原凭据文件，并验证续期定时器与 `certbot renew --dry-run`。不要只复制一次证书然后遗漏续期。它不受 Berth 的平台证书自动续期管理。
+
+### 8.4 连接 panel 与 Headscale
+
+在每个节点（含控制节点）安装官方 Tailscale Linux 客户端，启动 `tailscaled`，检查 `/dev/net/tun`。不要执行登录 tailscale.com 的命令。当前安装入口见 [Tailscale Linux](https://tailscale.com/download/linux)。
+
+在控制节点生成 Headscale API Key，把 stdout 重定向到 root-only 文件，避免显示出来：
+
+```sh
+sudo sh -c 'umask 077; docker exec berth-headscale headscale apikeys create --expiration 2160h > /etc/berth/headscale-api-key'
+```
+
+用安全编辑方式把该值保存到 `/etc/berth/panel.env` 的 `BERTH_HEADSCALE_API_KEY`。到期前轮换。保留已有设置，添加以下环境项：
+
+```ini
+BERTH_HEADSCALE_URL=https://mesh.example.com:8085
+BERTH_HEADSCALE_LOGIN_SERVER=https://mesh.example.com
+BERTH_HEADSCALE_PUBLIC_HOST=mesh.example.com
+BERTH_HEADSCALE_TLS_BACKEND=127.0.0.1:8085
+BERTH_HEADSCALE_API_KEY=<上一步生成的API Key>
+```
+
+`BERTH_HEADSCALE_URL` 是 panel 自己访问 REST 的地址，必须能访问并通过 TLS 验证；本文让它使用证书匹配的 hostname，避免 `https://127.0.0.1` 名称不匹配。为控制节点本机配置 `/etc/hosts` 的 `127.0.0.1 mesh.example.com` 条目（保留其他条目），从而通过 loopback 访问 8085；其他节点仍通过公共 DNS 的 443 登录。执行前确认这种本机覆盖与现有网络规划相容。
+
+先验证本机 `https://mesh.example.com:8085/health`，再重启 panel / 本机 agent 使配置生效。Berth 将创建 mesh 用户、维护 ACL，并通过节点连接下发加入命令；无需手工逐节点 `tailscale up`。
+
+```sh
+sudo systemctl restart berth-panel
+sudo systemctl restart berth-agent
+sudo journalctl -u berth-panel -u berth-agent --since '5 minutes ago' --no-pager
+tailscale ip -4
+tailscale status
+```
+
+从另一台机器检查公开的 `https://mesh.example.com/health`。证书错误、HTTP 代理升级协议错误或 443 不通时，不继续加业务节点。
+
+**多入口 HTTP 可达性**：mesh 就绪后，让 panel 监听控制节点实际 mesh IP 的 7000，或监听 `0.0.0.0:7000` 并用主机和云侧规则只允许可信入口访问。单机的 `127.0.0.1:7000` 不能给远程入口使用。用同版本安装器的 `--http` 持久化，更新本地健康检查/应急隧道目标；如果只绑定 mesh IP，还要保证系统启动时该地址先于 panel 可用。
+
+按 §7 加入第二台节点后，检查双方 `tailscale status`、实际 peer 的 `tailscale ping <mesh-IP>`，再部署跨节点应用验证 HTTP。显示 DERP 中继表示直连未建立，应查 UDP、NAT 和安全组；中继可工作，但吞吐与延迟需按业务实测。
+
+### 8.5 私有 registry 与独立构建节点
+
+没有 registry 时，构建出的本地镜像留在构建机器，构建必须落在可运行服务的节点；仅把机器标为 builder 不会解决镜像分发。
+
+需要跨节点复用构建镜像时，panel 可启用 `--registry`。它需要访问本机 Docker，安装器默认的 `berth` 用户没有这项权限：
+
+```sh
+sudo usermod -aG docker berth
+```
+
+在 `/etc/berth/panel.env` 的 `BERTH_PANEL_EXTRA_ARGS` **合并** `--registry`，不要覆盖已有参数。无 mesh 的 LAN 模式同时设置 `--registry-addr 10.10.0.10:5000`；mesh 模式默认使用控制节点 mesh IP 的 5000。重启 panel 后验证 registry 只绑定该私网地址，agent 信任内部 CA，完成一次实际 push/pull，再启用独立 builder。
+
+不同 CPU 架构的构建还需要匹配构建目标及 binfmt/QEMU 支持；“节点 online”不代表所有跨架构构建都会成功。多节点网络、镜像和调度契约见 [架构 §10](ARCHITECTURE.md#10-multi-node-p1)。
+
+## 9. 数据库外部访问：节点域名与平台证书
+
+数据库在服务内部网络可用，不代表已经对外开放。打开服务“连接”页的外部访问，设置允许的客户端 CIDR，保存后读取**实际 host、port、TLS 模式和运行状态**，按该节点开放对应端口。
+
+### 默认自签模式
+
+主机名可使用 §7.1 配置的节点公网地址；从连接页取得 CA，客户端同时验证 CA 与主机名。不要用 `sslmode=disable` 或关闭证书校验来证明成功。改节点域名后重新核对证书包含的 TLS hosts 和生效状态。
+
+### 平台公共证书模式
+
+1. 平台已设置 `--base-domain` 和默认 DNS Provider。
+2. 平台 DNS Provider 页开启“数据库证书”，或执行 `berth platform https-db-certificate --enabled`。
+3. 等待 `*.db.preview.example.com` 签出。这个通配符与 `*.team1.preview.example.com` 不同。
+4. 数据库外部访问选择“平台通配符证书”，再保存。`certificate_pending` 表示尚未满足条件，不是已开启成功。
+5. 从响应/页面读取服务的实际专用域名，形如 `<org-slug>-<service-dns-label>.db.preview.example.com`；不要自己拼接 ID。
+6. 系统为该模式的数据库域名对账 A 记录，指向**数据库所在节点**；执行页面 DNS 检查。不能把这批数据库域名统一指到 HTTP 入口。
+7. 用实际数据库客户端从允许的外部地址发一次连接/只读查询；检查证书校验、端口和 CIDR 均生效。
+
+此模式不使用节点公网域名作为最终连接 host，服务域名在节点移动后保持稳定。MongoDB、libSQL 当前不提供该外部 TLS 监听能力，不能照抄 Postgres/Redis 的流程。具体引擎与接口见 [数据库 TLS 说明](DNS-PROVIDERS-AND-DB-TLS.md) 和 [API](API.md)。
+
+数据库外部端口是 TCP，**不会因此获得 HTTP QPS/状态统计**。
+
+## 10. 最终验收与交付
+
+| 项目 | 检查方式 | 通过条件 |
+|---|---|---|
+| 进程 | systemd、容器、版本 | panel/agent 正常，预期节点在线，版本记录明确 |
+| 面板 | 外部 HTTPS healthz + 登录 | 无跳过 TLS 校验；域名已切换，CLI / 安装脚本地址正确 |
+| 资源 | 节点资源页、磁盘、实际运行时 | 容量可用，知道是否启用 runsc，没有假定无限构建余量 |
+| 生成域名 | 实际生产 hostname 的 DNS + TLS + 应用请求 | 到达入口，SAN 正确，应用健康 |
+| Preview | 测试 PR 或手动 Preview | 环境与 URL 真实存在，变量/访问保护符合预期 |
+| 多入口 | 对每个 IP 执行 `curl --resolve` | 每个入口都有证书和路由，能访问远程 worker |
+| 节点域名 | 逐个 dig、节点 API 回读 | 各自指向对应机器，没有把 worker 写成面板 endpoint |
+| mesh / registry（如启用） | peer 通信、跨节点部署、实际 push/pull | 不止 agent 连接成功，真实数据流和镜像分发也成功 |
+| 数据库外部访问（如启用） | 允许来源的客户端只读操作 | 正确 host/port/TLS/CIDR，不使用跳过校验 |
+| HTTP 监控 | 对测试 HTTP 服务请求后等采样落盘 | 监控 Tab 有 QPS/状态；数据库/内部服务仅资源监控 |
+| 备份 | 按恢复文档执行验证 | 控制面独立密钥可恢复；数据库/业务卷另有方案 |
+
+HTTP 监控复用 Traefik 的 Prometheus scrape，无需额外安装 Traefik 插件或逐请求运行 MoeJS。入口应启用 `--metrics.prometheus=true`、`--metrics.prometheus.addrouterslabels=true`，agent 使用 `--traefik-metrics http://127.0.0.1:8083/metrics`（标准安装器已配置）。panel 与入口 agent 都需要支持新协议；第一次只建立基线，通常需等待至少一个完整分钟及落盘宽限，短暂无数据不等于零流量。保留周期为 7 天，按现有小时清理任务执行；API 查询也限制到 7 天。
+
+AI 的最终交付至少包含：实际版本/安装来源、各节点 ID/角色/IP/域名、面板 URL、基础域与组织 slug、DNS 变更表、证书状态与到期时间、网络模式、一次真实部署/Preview 的验收结果、备份与恢复位置、尚未通过的检查。只写凭据的位置或引用，绝不输出其值。未实测的项目明确标为未验证。
+
+## 11. 日常维护、升级与应急
+
+### 参数持久化
+
+安装器重跑读取 `/etc/berth/install.env`，并重写 `BERTH_PANEL_ARGS`、`BERTH_AGENT_ARGS`。自定义 flags 放对应 `BERTH_*_EXTRA_ARGS`，独立秘密环境项放自己的行。编辑前备份文件、保留权限，合并而不是覆盖。不要把 systemd 的 EnvironmentFile 当成可随意 `source` 的 shell 脚本。
+
+修改 env 内容后重启对应服务；修改 unit/drop-in 后先 `systemctl daemon-reload`。agent 重启前等活跃构建结束，panel 重启与 Headscale/registry 调整均需观察连接恢复。重跑安装器升级与修复会影响服务进程，不要在没有核对状态时并发执行。
+
+### 升级与离线安装
+
+- 面板更新使用公开 R2，默认每 6 小时检查；也可手动检查。先 panel 后 agents，确认全部完成，离线节点另行追踪。
+- 可选 WAF/MoeJS 使用匹配版本的独立签名资产；普通业务服务不需要添加插件依赖。
+- 通过同版本安装器重跑可修复安装；升级使用新版本脚本与 `--version`。不要无意降级。
+- 离线时准备版本对应的 tar.gz、`SHA256SUMS`、签名和安装器，执行 `sudo sh install.sh --from-dir <目录> --require-signature`。
+- 升级备份不代替异地灾备。按 [RECOVERY](RECOVERY.md) 保存独立恢复密钥、验证归档、测试恢复；计划控制面迁移另读 [HANDOFF](HANDOFF.md)。
+
+### 应急恢复面板域名
+
+保留 SSH。如果域名配置导致无法登录，先用 SSH 隧道连接实际 HTTP listener。需要清除面板域名时，在控制节点停止 panel 后执行：
+
+```sh
+sudo systemctl stop berth-panel
+sudo -u berth /opt/berth/berth-panel --data-dir /var/lib/berth/panel --reset-panel-domain
+sudo systemctl start berth-panel
+```
+
+路径需按实际安装调整。该命令清除数据库里的域名设置；还需检查安装参数中 `--panel-url` 的回退值，必要时用同版本安装器 `--domain ''` 清除安装器保存值。它不会自动把 loopback listener 改成公网监听。通过 SSH 隧道重新登录后修复；不要删 SQLite、master key 或 CA。
+
+## 12. 排错表
+
+| 现象 | 优先检查 | 下一步 |
+|---|---|---|
+| 安装器报端口占用 | `ss -lntup`、Docker 已有入口 | 找到所属业务，规划迁移或自管 Traefik；不要直接杀进程 |
+| 面板 DNS 检查不通过 | A/AAAA、CDN 代理、在线 ingress、公网 IP | 修正记录或节点实际地址，重新检查 |
+| Preview 能解析但 TLS 错误 | 实际 hostname 层级、SAN、每个入口的证书 | 申请组织层的通配符；不能用上层通配符替代 |
+| DNS Provider 测试成功但签发失败 | TXT 写权限、zone/CNAME 委派、传播、ACME 错误 | 修权限，等待退避或对失败申请 retry |
+| 新组织 Preview 不通 | 新组织的 DNS wildcard 是否存在 | 新增对应组织入口记录；自动签证书不等于自动建 A 记录 |
+| `/install.sh` 返回 503 | 面板有效 URL 是否 HTTPS、agent 下载文件是否齐全 | 先完成面板域名切换并检查版本文件 |
+| node online 但跨节点 502/503 | backend IP 是否仍 loopback、mesh ACL、后端端口、健康状态 | 先验证入口到实际后端，再重部署测试服务 |
+| 非控制入口的面板/Preview 登录失败 | panel HTTP 是否仅绑定 `127.0.0.1` | 改为入口可达的私网 listener，并限制防火墙 |
+| agent 连不上新域名 | `:7001`、DNS only、endpoint SAN、旧节点支持情况 | 保留旧地址，修复新链路后逐台确认 |
+| 节点公网域名没有网页 | 节点角色、是否存在 HTTP router | 该字段不是网站；按数据库 TCP 或真正服务域名验证 |
+| mesh 一直未就绪 | tailscaled、TUN、Headscale API Key/ACL、TLS | 检查 panel/agent 日志；不要绕过 mesh 检查强行调度 |
+| 只有 DERP、速度慢 | UDP 41641、STUN、NAT、云安全组 | 修直连并实测；不是换一个域名就能解决 |
+| 镜像/构建下载失败 | 失败的 registry、DNS、架构、信任链、授权 | 按 §13 分别处理 Docker / BuildKit / GitHub 下载 |
+| 数据库显示外部设置但连不上 | 实际生效状态、port、节点 DNS、CIDR、证书 hosts | 用真实客户端逐层检查，不要把“保存成功”当可连接 |
+| HTTP 指标一直为空 | 是否有公共 HTTP domain、agent 版本、scrape、实际请求 | 等首分钟，查入口指标；数据库/内部服务无此统计是预期 |
+
+## 13. 下载受限环境
+
+每台节点分别验证，不能以本地电脑能下载代替服务器结果。保持 HTTPS 和 digest/签名验证；不要把某次测速或第三方镜像站当成长期可用保证。
+
+- **Docker Hub**：管理员将可信的 HTTPS `registry-mirrors` 合并到 `/etc/docker/daemon.json`，保留 `runtimes.runsc`、日志及其他字段；reload Docker 后用 `docker info` 和实际拉取验证。Berth 会传给独立 BuildKit，配置变化在其空闲重建后生效。
+- **GHCR 的 Docker 拉取**：Docker containerd image store 的 registry hosts 配置与 Hub mirrors 不同；先确认 `docker info -f '{{ .DriverStatus }}'` 包含相应 snapshotter。仅在所用 Docker 版本支持时配置 `/etc/docker/certs.d/ghcr.io/hosts.toml`，普通公共镜像站只给 `pull`，保持 `skip_verify = false`。tag 解析仍可能需要官方 GHCR。不要为此直接切换现有 image store。
+- **BuildKit 的 GHCR 拉取**：独立 BuildKit 不读取宿主机上述 hosts 文件；需要管理员在 agent 环境设置 `BERTH_BUILDKIT_GHCR_MIRRORS=https://<可信镜像服务>`，多个来源用逗号分隔。此配置授予 pull/resolve 语义，只应信任可为标签提供正确内容的服务；不会把不同 host 的仓库凭据转交镜像站。
+- **mise 的公开 GitHub Release**：agent 可配置 `BERTH_GITHUB_RELEASE_MIRROR`；只影响固定公开资产，不代理 Git 克隆、私有仓库或 Berth 的 R2 更新。
+
+这些环境项属于 **agent 进程**，不是项目构建变量。用 systemd drop-in 保存，daemon-reload 后在无活跃构建时重启 agent，再验证实际构建。失效时移除自己增加的配置、重载并回退官方源，保留原有其他设置。
+
+## 14. 实现依据与延伸阅读
+
+- 控制节点安装参数与行为：[scripts/install.sh](../scripts/install.sh)。
+- 新节点安装器：[install.sh.tmpl](../internal/panel/install/install.sh.tmpl)。
+- 域名生成与已有域名行为：[domains.go](../internal/panel/api/domains.go)。
+- Headscale、registry 参数：[multinode.go](../cmd/berth-panel/multinode.go)；SNI 与 HTTP 后端：[eastwest.go](../cmd/berth-panel/eastwest.go)。
+- 平台 / 组织证书与共享：[PROJECT-HTTPS](PROJECT-HTTPS.md)；接口与权限：[API](API.md)。
+- CLI 的实际命令：[CLI README](../cli/README.md) 与 `berth help <group>`。
+- DNS 通配符与代理行为：[Cloudflare wildcard DNS](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/)、[Proxy status](https://developers.cloudflare.com/dns/proxy-status/)。
+
+本文已按源码核对命令与配置入口；部署验收仍须在目标 Linux、实际 DNS zone、ACME、GitHub 和网络上执行，不把文档示例或本地 mock 当成已经部署成功。

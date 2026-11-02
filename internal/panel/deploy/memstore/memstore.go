@@ -50,6 +50,7 @@ type Store struct {
 	settings         map[string][]byte
 	acme             map[string]acmeToken
 	metrics          []store.MetricPoint
+	httpMetrics      map[string][]store.HTTPMetric
 	nodeMetrics      []store.NodeMetricPoint
 	installs         map[string]*core.GitHubInstallation
 	projects         map[string]*core.Project
@@ -592,6 +593,9 @@ func (y *system) PruneMetrics(ctx context.Context, before time.Time) error {
 	}
 	s.metrics = kept
 	s.nodeMetrics = slices.DeleteFunc(s.nodeMetrics, func(p store.NodeMetricPoint) bool { return p.At.Before(before) })
+	for org, ps := range s.httpMetrics {
+		s.httpMetrics[org] = slices.DeleteFunc(ps, func(p store.HTTPMetric) bool { return p.At.Before(before) })
+	}
 	return nil
 }
 
