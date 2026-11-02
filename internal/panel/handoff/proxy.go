@@ -317,7 +317,9 @@ func classifyUpstream(err error) string {
 		return "tls_handshake_timeout"
 	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
 		return "connection_reset"
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+	// An early upstream close can race the request writer; Linux's readfrom path
+	// then wraps net.ErrClosed instead of returning EOF or a connection reset.
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, net.ErrClosed):
 		return "upstream_closed"
 	case err.Error() == "net/http: timeout awaiting response headers":
 		return "response_header_timeout"

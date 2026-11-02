@@ -123,6 +123,8 @@ func TestClassifyUpstream(t *testing.T) {
 		{errors.New("net/http: TLS handshake timeout"), "tls_handshake_timeout"},
 		{&net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, "connection_reset"},
 		{fmt.Errorf("readLoopPeekFailLocked: %w", io.EOF), "upstream_closed"},
+		{&net.OpError{Op: "readfrom", Net: "tcp", Err: &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed}}, "upstream_closed"},
+		{errors.Join(context.Canceled, net.ErrClosed), "client_canceled"},
 		{errors.New("net/http: timeout awaiting response headers"), "response_header_timeout"},
 		{context.DeadlineExceeded, "timeout"},
 		{&net.OpError{Op: "read", Err: timeoutErr{}}, "timeout"},
