@@ -92,7 +92,8 @@ func (o *Orchestrator) cancelRecovery(nodeID, instID, containerID string) {
 			r.cancel()
 			r.cancel = nil
 		}
-		r.stopped = false // an explicit start re-enables recovery after an operator stop
+		r.stopped = false              // an explicit start re-enables recovery after an operator stop
+		r.unhealthySince = time.Time{} // every new process gets its startup grace, never traffic
 	}
 }
 
@@ -283,6 +284,8 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 			"Instance %s exited and Docker did not restart it. Berth could not start it again (attempt %d of %d): %s",
 			inst.ID, n, o.cfg.RecoverMaxAttempts, res.GetError()))
 		o.log.Warn("container recovery failed", "instance", inst.ID, "attempt", n, "err", res.GetError())
+		// Release the service slot before arming the next attempt, including zero-delay clocks.
+		release()
 		o.scheduleRecovery(*inst, inst.NodeID, containerID, o.recoveryDelay(inst.ID))
 		return
 	}

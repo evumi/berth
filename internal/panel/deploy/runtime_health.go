@@ -23,13 +23,16 @@ func (o *Orchestrator) claimRecovery(parent context.Context, i core.Instance) (c
 	ctx, cancel := context.WithCancelCause(parent)
 	ar := &activeRun{cancel: cancel, done: make(chan struct{})}
 	o.active[key] = ar
+	var once sync.Once
 	return ctx, func() {
-		cancel(nil)
-		o.mu.Lock()
-		delete(o.active, key)
-		close(ar.done)
-		o.mu.Unlock()
-		o.Kick()
+		once.Do(func() {
+			cancel(nil)
+			o.mu.Lock()
+			delete(o.active, key)
+			close(ar.done)
+			o.mu.Unlock()
+			o.Kick()
+		})
 	}, ar
 }
 
