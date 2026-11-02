@@ -42,6 +42,7 @@ export function PlatformWAFSettings() {
 
 function PlatformForm({ view }: { view: WAFPlatformView }) {
   const T = useT(), t = T.extensions.waf.platform, states = T.extensions.moe.state, qc = useQueryClient()
+  const nodes = useQuery(queries.nodes())
   const [draft, setDraft] = React.useState(view.settings)
   const [raw, setRaw] = React.useState<Partial<Record<NumberKey, string>>>({})
   const previous = React.useRef(view.settings)
@@ -68,7 +69,7 @@ function PlatformForm({ view }: { view: WAFPlatformView }) {
         {view.nodes.length === 0 && <p className="font-desc text-sm text-description">{t.noNodes}</p>}
         <ul className="divide-y divide-border-light">{view.nodes.map(n => <li key={n.node} className="py-4 first:pt-0 last:pb-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-mono text-sm text-title">{n.node}</span>
+            <span className="break-words text-sm font-medium text-title" title={n.node}>{nodes.data?.items.find(node => node.id === n.node)?.name || n.node}</span>
             <span className="flex items-center gap-2"><Badge tone={stateTone(n.state)}>{states[n.state as keyof typeof states] ?? n.state}</Badge>{n.version && <span className="font-mono text-xs text-description">{n.version}</span>}</span>
           </div>
           {n.error && <p className="mt-1 text-sm text-danger-fg">{n.error}</p>}

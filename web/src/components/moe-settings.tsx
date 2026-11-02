@@ -30,6 +30,7 @@ export function stateTone(state: string) {
 export function PlatformMoeSettings() {
   const T = useT(), t = T.extensions.moe.platform, states = T.extensions.moe.state
   const q = useQuery({ queryKey: ['moe-platform'], queryFn: moeAPI.platform, refetchInterval: 15000 })
+  const nodes = useQuery(queries.nodes())
   const qc = useQueryClient()
   const save = useMutation({
     mutationFn: (enabled: boolean) => moeAPI.putPlatform({ ...q.data!.settings, enabled }),
@@ -49,7 +50,7 @@ export function PlatformMoeSettings() {
       </div>}
       {settings && q.data?.nodes.length === 0 && <p className="font-desc text-sm text-description">{t.noNodes}</p>}
       {!!q.data?.nodes.length && <ul className="divide-y divide-border-light">{q.data.nodes.map(n => <li key={n.node} className="flex flex-wrap items-center justify-between gap-3 py-3">
-        <span className="font-mono text-sm text-title">{n.node}</span>
+        <span className="break-words text-sm font-medium text-title" title={n.node}>{nodes.data?.items.find(node => node.id === n.node)?.name || n.node}</span>
         <span className="flex flex-wrap items-center gap-3 font-desc text-sm text-description">
           <Badge tone={stateTone(n.state)}>{states[n.state] ?? n.state}</Badge>
           <span>{t.nodeCounts(n.inspections, n.failures)}</span>
