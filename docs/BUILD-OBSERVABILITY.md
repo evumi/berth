@@ -74,7 +74,7 @@ Docker daemon 的 registry mirrors 原先不会自动传给 BuildKit，因而可
 
 配置用 Docker CopyToContainer 写入 `/tmp/berth-buildkitd.toml`，不用 host bind；rootless/standard 均通过 `--config` 指定。配置 hash 变化后仅在空闲时重建 daemon，保留 cache volume，不中断活跃构建。官方 Docker Hub fallback 仍由 BuildKit 处理。
 
-GHCR 通过 agent 进程的 `BERTH_BUILDKIT_GHCR_MIRRORS` 单独配置，值为逗号分隔的受信 HTTPS URL；项目变量无权选择来源。相同配置文件包含 `registry."ghcr.io"`，覆盖 Railpack frontend 和 GHCR 基础镜像，官方 GHCR 保留为后备。BuildKit 的 mirrors 同时具有 pull/resolve 权限，不能表达 Docker hosts.toml 的 pull-only 限制，因此不自动导入该文件。镜像站可解析未固定 digest 的标签并看到仓库路径；只应使用管理员明确信任的来源。原有镜像引用、digest、凭据隔离、TLS 校验和上游重定向限制保持不变。操作与回滚见 [README](../README.md#国内服务器的下载配置)。
+GHCR 通过 agent 进程的 `BERTH_BUILDKIT_GHCR_MIRRORS` 单独配置，值为逗号分隔的受信 HTTPS URL；项目变量无权选择来源。相同配置文件包含 `registry."ghcr.io"`，覆盖 Railpack frontend 和 GHCR 基础镜像，官方 GHCR 保留为后备。BuildKit 的 mirrors 同时具有 pull/resolve 权限，不能表达 Docker hosts.toml 的 pull-only 限制，因此不自动导入该文件。镜像站可解析未固定 digest 的标签并看到仓库路径；只应使用管理员明确信任的来源。原有镜像引用、digest、凭据隔离、TLS 校验和上游重定向限制保持不变。操作与回滚见 [部署指南](DEPLOYMENT.zh-CN.md#13-下载受限环境)。
 
 回归覆盖 TOML scope/order/path/hash、每个 authority 的显式 HTTPS 设置、不安全 URI 拒绝与错误脱敏，以及 create→tar config copy→start 顺序、无 host bind、配置 hash/argv。节点上的单次镜像范围测速不能代替完整 manifest/blob 拉取或私有认证验收。
 

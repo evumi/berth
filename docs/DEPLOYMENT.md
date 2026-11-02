@@ -1,76 +1,78 @@
-# Berth 部署操作手册
+# Berth deployment guide
 
-适用：当前仓库实现的 Linux + systemd + Docker 部署。供管理员实际操作，也供 AI 在获得目标机器、域名和部署授权后执行。本文不会自动部署任何环境；示例中的 `example.com`、`203.0.113.*`、`vX.Y.Z` 和 ID 都必须替换。发行版可能落后于当前源码，执行前记录实际版本，并核对该版本的 CLI `help`、安装器 `--help` 和 [API](API.md)。
+**English** | [简体中文](DEPLOYMENT.zh-CN.md)
 
-本文的服务器命令使用 POSIX shell；在 Linux 上以有 sudo 权限的账号执行。Mac 上的 SSH / CLI 命令在本地执行；本地默认使用 fish 时，可先进入 `sh` 执行包含 `export`、`$(...)` 的示例。配置文件中的值不是 shell 命令，不要直接执行整个配置块。
+This guide covers the Linux + systemd + Docker deployment implemented in this repository. It is intended for administrators and AI operators with access to the target machines, domains, and deployment authorization. It does not deploy anything by itself. Replace every `example.com`, `203.0.113.*`, `vX.Y.Z`, and example ID. Published releases may lag behind the source; record the actual version and check its CLI `help`, installer `--help`, and [API](API.md) before proceeding.
 
-## 0. 给 AI 的执行约定与输入表
+Server commands use POSIX shell syntax and should run on Linux under an account with sudo privileges. Run local SSH / CLI commands on your own computer. If your local shell is fish, enter `sh` before using examples with `export` or `$(...)`. Configuration values are not shell commands: do not execute entire configuration blocks.
 
-先读本节与域名表，收集缺失信息，再选择单机或多节点路径。先检查目标机器现状，已有 Docker、反向代理、数据目录、DNS 记录时按现状合并配置；不要把已有业务机器当成空白机器重装。
+## 0. Instructions and required inputs for AI operators
 
-| 输入 | 示例 | 用途 |
+Read this section and the domain table first, collect missing inputs, then choose the single-server or multi-node path. Inspect existing Docker installations, reverse proxies, data directories, and DNS records. Merge changes into the actual configuration rather than treating a server with existing workloads as a blank machine.
+
+| Input | Example | Purpose |
 |---|---|---|
-| 发布版本 | 从稳定索引读取后固定为 `vX.Y.Z` | 一次部署使用同一版本，记录版本与来源 |
-| SSH 目标 | `root@203.0.113.10` | 控制节点；多节点逐台列出 |
-| 控制 / 首入口公网 IP | `203.0.113.10` | 面板、首个 HTTP 入口 |
-| 面板域名 | `berth.example.com` | 浏览器、CLI、GitHub 回调、安装器下载 |
-| 生成域名基础域 | `preview.example.com` | panel 的 `--base-domain`，不带 `*.`、协议或路径 |
-| 组织 slug | `team1` | 必须从实际组织记录读取，不是显示名称或 `org_…` ID |
-| ACME 邮箱 | `ops@example.com` | 证书账户联系邮箱 |
-| DNS Provider / zone | Cloudflare / `example.com` | 平台证书与 DNS 操作所用权限 |
-| 节点角色 | 控制节点兼入口/运行；第二台运行节点 | 先决定哪些机器接公网 HTTP |
-| 节点公网域名 | `node01.nodes.example.com`、`node02.nodes.example.com` | 每台机器自己的公网地址，主要供数据库外部连接使用 |
-| gRPC 域名（可选） | `agent.example.com:7001` | agents 连接控制面；初始可沿用安装命令里的面板域名/IP |
-| 跨节点网络 | 单机 / 私有 LAN / Headscale | 多节点必须能互访容器后端，只有 gRPC 连上不够 |
-| Headscale 域名（可选） | `mesh.example.com` | 组网控制与内嵌 DERP；不属于应用 Preview 域名 |
-| 备份目的地 | S3 endpoint、bucket、独立恢复密钥位置 | 控制面与业务数据分别规划 |
+| Release version | Read the stable index, then pin `vX.Y.Z` | Use one version throughout the deployment; record its source |
+| SSH target | `root@203.0.113.10` | Control node; list each additional node separately |
+| Control / first ingress public IP | `203.0.113.10` | Panel and first HTTP ingress |
+| Panel domain | `berth.example.com` | Browser, CLI, GitHub callbacks, installer downloads |
+| Base domain for generated addresses | `preview.example.com` | Panel `--base-domain`, without `*.`, scheme, or path |
+| Organization slug | `team1` | Read the actual organization record; not its display name or `org_…` ID |
+| ACME email | `ops@example.com` | Certificate account contact |
+| DNS provider / zone | Cloudflare / `example.com` | Permissions for platform certificates and DNS operations |
+| Node roles | Control + ingress + runtime; second runtime node | Decide which machines receive public HTTP traffic |
+| Node public domains | `node01.nodes.example.com`, `node02.nodes.example.com` | Each machine's public address, mainly for external database connections |
+| Optional gRPC domain | `agent.example.com:7001` | Agent-to-panel connection; initially use the panel domain/IP in the enrollment command |
+| Cross-node network | Single server / private LAN / Headscale | Nodes must reach container backends; a gRPC connection alone is insufficient |
+| Optional Headscale domain | `mesh.example.com` | Mesh control and embedded DERP; separate from application previews |
+| Backup destination | S3 endpoint, bucket, separate recovery-key location | Plan control-plane and application backups separately |
 
-凭据通过受限文件、面板表单或授权的秘密管理工具输入。不要把 DNS Token、加入令牌、API Key、数据库密码或备份密钥写进仓库、执行报告或聊天记录。CLI 优先用 `--token-file`、`--key-secret-file`、`--value-file`。不要通过打印整个 env 文件来“核对配置”。
+Enter credentials through restricted files, panel forms, or an authorized secret-management tool. Never put DNS tokens, join tokens, API keys, database passwords, or backup keys in the repository, reports, or chat. Prefer CLI options such as `--token-file`, `--key-secret-file`, and `--value-file`. Do not print an entire environment file to inspect configuration.
 
-执行顺序：
+Execution order:
 
-1. 核对机器、版本、现有服务、域名和 DNS 权限。
-2. 单机按 §1–6 部署；多节点先完成 §8 的网络前置条件，再按 §7 加入节点。
-3. 每完成一阶段就验证该阶段，不把“命令退出 0”当作全部部署完成。
-4. 应用健康、真实 TLS、Preview 和跨节点流量均通过后，按 §10 交付结果。
-5. 不为排错执行清库、删卷、删除节点、`--purge`、取消 TLS 校验或对公网开放所有端口。
+1. Verify machines, version, existing workloads, domains, and DNS permissions.
+2. For one server, follow §1–6. For multiple nodes, complete the networking prerequisites in §8 before enrolling nodes through §7.
+3. Verify each stage as it completes. A command exiting with status 0 does not prove the deployment is complete.
+4. After application health, real TLS, previews, and cross-node traffic pass, deliver the results listed in §10.
+5. Do not troubleshoot by clearing databases, deleting volumes or nodes, using `--purge`, disabling TLS verification, or exposing all ports publicly.
 
-## 1. 先分清五类域名
+## 1. Understand the five kinds of domains
 
-假设基础域是 `preview.example.com`，实际组织 slug 为 `team1`：
+Assume the base domain is `preview.example.com` and the actual organization slug is `team1`:
 
-| 名称 | DNS 应指向哪里 | 在 Berth 哪里设置 | 证书由谁处理 |
+| Name | DNS target | Where to configure it | Certificate handling |
 |---|---|---|---|
-| `berth.example.com` | 控制节点入口，或已经验证可转发面板的入口 | 安装器 `--domain`；平台“访问域名” | 面板域名流程，通常 HTTP-01 |
-| `web-production.team1.preview.example.com`、`web-pr-42.team1.preview.example.com` | **入口节点**，不是应用所在 worker | `--base-domain preview.example.com` 后由服务/环境生成 | 平台 DNS Provider，DNS-01 通配符 |
-| `node02.nodes.example.com` | **node02 自己**的公网 IP | 节点 → 公网地址 | 设置字段本身不申请证书；数据库 TLS 单独处理 |
-| `agent.example.com:7001` | **控制面 gRPC listener** 所在机器 | 节点页“面板地址”列表；安装时 `--panel` | Berth 内部 CA / mTLS，不是 Let's Encrypt |
-| `mesh.example.com`（多节点可选） | Headscale 所在控制节点 | Headscale 配置和 panel 的 Headscale 参数 | Headscale 自己终止 TLS，Traefik 做 SNI 透传 |
+| `berth.example.com` | Control-node ingress, or an ingress verified to forward panel traffic | Installer `--domain`; platform access-domain settings | Panel domain flow, usually HTTP-01 |
+| `web-production.team1.preview.example.com`, `web-pr-42.team1.preview.example.com` | **Ingress nodes**, not the application's worker | Generated from service/environment after setting `--base-domain preview.example.com` | Platform DNS provider; DNS-01 wildcard |
+| `node02.nodes.example.com` | **node02's own** public IP | Nodes → Public address | Setting this field does not request a certificate; database TLS is separate |
+| `agent.example.com:7001` | Machine hosting the **control-plane gRPC listener** | Nodes → Panel endpoints; enrollment `--panel` | Berth internal CA / mTLS, not Let's Encrypt |
+| Optional `mesh.example.com` | Control node hosting Headscale | Headscale configuration and panel Headscale options | Headscale terminates TLS; Traefik provides SNI passthrough |
 
-一个节点可以兼任入口、运行和构建角色。应用即使运行在 node02，浏览器仍先访问入口，入口再通过私网转到 node02。把 Preview DNS 指到一个非入口 worker，不会自动让它具备 HTTP 入口能力。
+A node can have ingress, runtime, and build roles together. Even when an application runs on node02, browsers first reach ingress, which forwards to node02 over the private network. Pointing preview DNS at a worker without ingress does not give that worker HTTP ingress capability.
 
-### 1.1 DNS 记录示例
+### 1.1 Example DNS records
 
-在 DNS 控制台中创建以下记录；这里的 Name 是完整域名，若控制台自动追加 zone 后缀，只输入相对部分，例如 `*.team1.preview`。
+Create these records in your DNS console. Names below are fully qualified; if the console appends the zone suffix, enter only the relative part, such as `*.team1.preview`.
 
-| 类型 | Name | 值 | 初始用途 |
+| Type | Name | Value | Initial purpose |
 |---|---|---|---|
-| A | `berth.example.com` | `203.0.113.10` | 面板 |
-| A | `*.team1.preview.example.com` | `203.0.113.10` | 这个组织的生产生成域名、PR / 手动 Preview、平台 HTTP 地址 |
-| A | `node01.nodes.example.com` | `203.0.113.10` | 节点 1 自己的公网地址 |
-| A | `node02.nodes.example.com` | `203.0.113.20` | 加节点 2 时创建 |
-| A | `agent.example.com` | `203.0.113.10` | 需要独立 gRPC 域名时创建 |
-| A | `mesh.example.com` | `203.0.113.10` | 启用 Headscale 时创建 |
+| A | `berth.example.com` | `203.0.113.10` | Panel |
+| A | `*.team1.preview.example.com` | `203.0.113.10` | This organization's generated production domains, PR / manual previews, and platform HTTP addresses |
+| A | `node01.nodes.example.com` | `203.0.113.10` | Node 1's own public address |
+| A | `node02.nodes.example.com` | `203.0.113.20` | Add when enrolling node 2 |
+| A | `agent.example.com` | `203.0.113.10` | Add if using a separate gRPC domain |
+| A | `mesh.example.com` | `203.0.113.10` | Add when enabling Headscale |
 
-初次部署使用 DNS only（Cloudflare 灰云），先直连验证。gRPC 7001、节点数据库 TCP 端口以及 Headscale/DERP 不应套用普通 HTTP CDN 代理配置。面板与应用以后若使用 CDN，需另行验证端口、源站 TLS、访问保护、客户端 IP、WebSocket 和缓存规则。
+Initially use DNS-only records, such as Cloudflare's gray-cloud mode, and verify direct connections. Do not apply an ordinary HTTP CDN proxy configuration to gRPC port 7001, node database TCP ports, or Headscale/DERP. Before later enabling a CDN for the panel or applications, separately verify ports, origin TLS, access protection, client IPs, WebSockets, and caching.
 
-只有 IPv6 确实通到对应 listener、路由、防火墙均验证后才添加 AAAA。遗留 AAAA 指向旧服务器会造成部分客户端和证书验证失败。初始 TTL 可设 300 秒；不要删除无关记录。
+Add AAAA records only after verifying IPv6 connectivity to the intended listener, routes, and firewall. Stale AAAA records pointing at an old server can break some clients and certificate checks. An initial TTL of 300 seconds is reasonable. Preserve unrelated records.
 
-**DNS 通配符与 TLS 通配符不是同一种匹配规则。** DNS 可能在不存在更具体记录时匹配更深的名字，但 TLS 的 `*.preview.example.com` 不覆盖 `web-pr-42.team1.preview.example.com`。本指南显式按组织创建 DNS 记录和 `*.team1.preview.example.com` 证书，避免依赖深层 DNS 通配符的隐式行为。通配符证书也不覆盖其根名 `team1.preview.example.com`。
+**DNS wildcards and TLS wildcards follow different matching rules.** DNS can sometimes match deeper names when no more-specific record exists, but a TLS certificate for `*.preview.example.com` does not cover `web-pr-42.team1.preview.example.com`. This guide explicitly creates organization-level DNS records and certificates for `*.team1.preview.example.com`. That wildcard certificate does not cover the bare name `team1.preview.example.com` either.
 
-## 2. 服务器前置检查与端口
+## 2. Server prerequisites and ports
 
-控制节点要求 Linux amd64 / arm64、systemd；安装器支持已运行的 Docker Engine，或显式使用 `--install-docker` 安装。先执行：
+The control node needs Linux amd64 / arm64 and systemd. The installer supports an existing Docker Engine or installs it when explicitly passed `--install-docker`. Check:
 
 ```sh
 uname -s
@@ -83,44 +85,44 @@ free -h
 ss -lntup
 ```
 
-没有 Docker 时，`systemctl` / `docker` 命令失败是待安装项。已有 nginx、Caddy、其他 PaaS 或容器占用 80/443 时，先设计入口迁移；不要直接停掉未知业务。磁盘空间同时要容纳镜像、构建缓存、业务卷和备份；CPU/内存按实际应用与构建峰值规划。
+If Docker is missing, failed `systemctl` / `docker` checks indicate a prerequisite still to install. If nginx, Caddy, another PaaS, or a container already uses ports 80/443, plan the ingress migration first; do not stop an unknown workload. Disk must accommodate images, build caches, application volumes, and backups. Budget CPU and memory for application and build peaks.
 
-同时检查云安全组、宿主机防火墙和 Docker 发布端口。不要只看 UFW 规则就认定 Docker 端口已被限制。
+Check cloud security groups, the host firewall, and Docker-published ports together. UFW rules alone do not prove that Docker ports are restricted.
 
-**按部署方式放行以下端口：**
+**Allow the following ports as required by your topology:**
 
-| 端口 | 放行位置 | 用途 |
+| Port | Where to allow it | Purpose |
 |---|---|---|
-| TCP 22（或实际 SSH 端口） | 需要远程管理的服务器，仅管理来源 | SSH |
-| TCP 80 | 对外入口节点 | HTTP、证书验证 |
-| TCP 443 | 对外入口节点 | HTTPS |
-| UDP 41641（多节点组网） | Tailscale 节点，按实际监听端口 | 节点直连；不放行可能退回 DERP 中继 |
-| UDP 3478（启用内嵌 DERP） | Headscale / DERP 所在节点 | STUN |
+| TCP 22, or your configured SSH port | Remotely managed servers; management sources only | SSH |
+| TCP 80 | Public ingress nodes | HTTP and certificate validation |
+| TCP 443 | Public ingress nodes | HTTPS |
+| UDP 41641, for multi-node mesh | Tailscale nodes; use the actual listening port | Direct node connections; blocking it may force DERP relay |
+| UDP 3478, with embedded DERP | Headscale / DERP node | STUN |
 
-单机不需要上述 UDP 端口。7000、7001 不需要向全公网开放；多节点的 7001 优先走私网，首次注册尚无私网时仅放行新节点来源 IP。数据库外部访问仅放行实际选用的端口及客户端来源。
+A single-server installation does not need these UDP ports. Ports 7000 and 7001 do not need unrestricted public access. Prefer private connectivity for multi-node port 7001; if the private network is not available during initial enrollment, allow only the new node's source IP. For external databases, allow only the chosen ports and authorized client sources.
 
-## 3. 安装控制节点
+## 3. Install the control node
 
-### 3.1 固定版本并取得安装器
+### 3.1 Pin a version and obtain the installer
 
-在控制节点执行：
+On the control node:
 
 ```sh
 curl -fSLo /tmp/berth-latest.json https://releases.evumi.dev/berth/latest.json
 ```
 
-读取 JSON 的 `tag_name`，记录实际值后替换下面所有 `vX.Y.Z`。不要把示例字符串原样执行，不要从任意第三方脚本地址安装。公开 R2 只提供发行产物，无需 GitHub Token；私有业务仓库授权在后面的 GitHub App 流程完成。
+Read and record `tag_name` from the JSON, then replace every `vX.Y.Z` below. Do not execute the placeholder unchanged or install from an arbitrary third-party script URL. Public R2 serves release artifacts without a GitHub token; authorize private application repositories later through the GitHub App flow.
 
 ```sh
 curl -fSLo /tmp/berth-install.sh https://releases.evumi.dev/berth/vX.Y.Z/install.sh
 sh /tmp/berth-install.sh --help
 ```
 
-检查该版本脚本。安装器会验证发行包的 SHA256；安装了 minisign 时会验证签名，生产安装推荐加 `--require-signature`，此时没有 minisign 或签名验证不通过都会停止。最初安装器的信任来自官方 HTTPS 地址或已核验的仓库源码；需要独立验证它时，按 [发行说明](R2-RELEASES.md) 获取签名清单，使用仓库固定发布公钥验证后再执行。
+Inspect the script for that version. The installer verifies release-package SHA256 checksums and verifies signatures when minisign is installed. For production, add `--require-signature`: installation stops if minisign is missing or verification fails. Initial trust in the installer comes from the official HTTPS URL or verified repository source. To independently verify it, follow [Release documentation](R2-RELEASES.md) to obtain the signed manifest and verify it with the repository's pinned release public key before execution.
 
-### 3.2 单入口安装
+### 3.2 Single-ingress installation
 
-先确认 `berth.example.com` 解析到控制节点。执行：
+First verify that `berth.example.com` resolves to the control node. Run:
 
 ```sh
 sudo sh /tmp/berth-install.sh --version vX.Y.Z \
@@ -132,34 +134,34 @@ sudo sh /tmp/berth-install.sh --version vX.Y.Z \
   --http 127.0.0.1:7000
 ```
 
-若尚未安装 Docker，可在上述命令增加 `--install-docker`。`--base-domain` 只填写 `preview.example.com`，不是 `*.preview.example.com`，也不是组织的 `team1.preview.example.com`。
+Add `--install-docker` if Docker is not installed. Set `--base-domain` to `preview.example.com`, not `*.preview.example.com` or the organization's `team1.preview.example.com`.
 
-默认安装 panel、本机 agent、Traefik 和 gVisor；**不自动安装 Headscale、Tailscale、私有 registry 或 DNS A 记录**。gVisor 配置可能需要重启 Docker；现有容器的影响应先核对，不要对已有业务机器盲目加 `--yes`。gVisor 失败可回退 runc，须在交付报告中说明实际运行时。
+By default, this installs the panel, local agent, Traefik, and gVisor. It **does not install Headscale, Tailscale, a private registry, or DNS A records**. Configuring gVisor may require restarting Docker; assess existing containers before using `--yes` on a server with workloads. If gVisor fails and the runtime falls back to runc, record the actual runtime in the handover report.
 
-安装结果：
+Installation results:
 
-| 路径 / 服务 | 内容 |
+| Path / service | Contents |
 |---|---|
-| `/opt/berth/berth-panel` | panel 二进制，`/usr/local/bin/berth-panel` 指向它 |
-| `/usr/local/bin/berth-agent` | 节点 agent |
-| `/var/lib/berth/panel` | SQLite、主密钥、CA、证书及控制面状态 |
-| `/var/lib/berth/agent` | 本机节点身份、路由和运行状态 |
-| `/etc/berth/install.env` | 安装器重跑时沿用的非秘密安装选项 |
-| `/etc/berth/panel.env`、`agent.env` | systemd 环境，权限应为 0600 |
-| `berth-panel.service`、`berth-agent.service` | 系统服务 |
-| `berth-traefik` | 本机入口容器 |
+| `/opt/berth/berth-panel` | Panel binary; `/usr/local/bin/berth-panel` links to it |
+| `/usr/local/bin/berth-agent` | Node agent |
+| `/var/lib/berth/panel` | SQLite, master key, CA, certificates, and control-plane state |
+| `/var/lib/berth/agent` | Local node identity, routes, and runtime state |
+| `/etc/berth/install.env` | Non-secret installation options retained across reruns |
+| `/etc/berth/panel.env`, `agent.env` | systemd environment files; permissions should be 0600 |
+| `berth-panel.service`, `berth-agent.service` | System services |
+| `berth-traefik` | Local ingress container |
 
-### 3.3 初始化与健康检查
+### 3.3 Initialization and health checks
 
-在管理员自己的电脑上建立隧道：
+Create a tunnel from the administrator's own computer:
 
 ```sh
 ssh -N -L 17000:127.0.0.1:7000 root@203.0.113.10
 ```
 
-打开 `http://127.0.0.1:17000` 完成第一个账号与组织初始化，记录实际组织 ID 和 slug。首个组织的 owner 是平台管理员；slug 决定生成域名，显示名称不能代替它。首次初始化前还应限制外部访问面板域名的来源，避免别人抢先完成初始化。
+Open `http://127.0.0.1:17000` to initialize the first account and organization. Record the actual organization ID and slug. The first organization's owner is the platform administrator. The slug determines generated domains; the display name is not interchangeable with it. Restrict external access to the panel domain until initialization is complete so nobody else can initialize it first.
 
-控制节点验收：
+Verify the control node:
 
 ```sh
 systemctl is-active berth-panel berth-agent
@@ -168,17 +170,17 @@ sudo docker ps --filter name=berth-traefik
 sudo journalctl -u berth-panel -u berth-agent --since '10 minutes ago' --no-pager
 ```
 
-预期：两个服务 active，healthz 返回成功，Traefik 运行，面板“节点”中本机在线、角色包含入口与运行节点。分享日志前脱敏；不要导出 env 或密钥文件。
+Expected: both services are active, healthz succeeds, Traefik is running, and the local node appears online with ingress and runtime roles. Redact logs before sharing; do not export environment or key files.
 
-## 4. 面板域名和 CLI 授权
+## 4. Panel domain and CLI authorization
 
-1. 平台设置 → **访问域名**，确认 `berth.example.com`。如果安装时没填 `--domain`，在这里输入。
-2. 执行 DNS 检查，应解析到在线入口地址。默认不要跳过检查；错误时先修正 DNS、AAAA、CDN 代理状态或节点公网地址。
-3. 保存后等待证书签发。HTTP-01 要求公网 TCP 80 能到入口；只开放 443 不够。
-4. 证书已签发后点击“切换到 https://berth.example.com”。保存域名与切换面板 URL 是两个动作；读取实际状态，不要假定安装完成就已切换。
-5. 在新域名重新登录。确认安装器、Preview 登录回调、CLI 和 GitHub 链接使用这个地址，再打开“只允许通过域名访问”。
+1. In Platform settings → **Access domain**, confirm `berth.example.com`. Enter it here if installation omitted `--domain`.
+2. Run the DNS check. It should resolve to online ingress addresses. Do not skip it by default; first fix DNS, AAAA records, CDN proxy state, or the node's public address.
+3. Save and wait for certificate issuance. HTTP-01 requires public TCP 80 to reach ingress; port 443 alone is insufficient.
+4. After issuance, choose **Switch to https://berth.example.com**. Saving the domain and switching the panel URL are separate actions. Read the actual state rather than assuming installation performed the switch.
+5. Sign in at the new domain. Confirm that installers, preview login callbacks, CLI, and GitHub links use it before enabling domain-only access.
 
-外部机器验证（不用 `-k`）：
+Verify from another machine, without `-k`:
 
 ```sh
 dig +short A berth.example.com
@@ -187,11 +189,11 @@ curl -fsS https://berth.example.com/api/v1/healthz
 curl -fsS https://berth.example.com/install.sh -o /tmp/berth-node-install.sh
 ```
 
-`/install.sh` 必须可下载，才继续添加其他节点。它是**节点安装器**，不是 R2 的控制节点安装器。
+The `/install.sh` download must succeed before adding nodes. It is the **node installer**, not the control-node installer hosted on R2.
 
-### CLI 登录
+### CLI sign-in
 
-本地 Mac 可使用 `brew install evumi/berth/cli`；其他平台从同一版本发行目录取得对应 CLI 并验证。首次初始化仍在面板完成，随后：
+On a local Mac, use `brew install evumi/berth/cli`; on other platforms, obtain and verify the matching CLI from the same release directory. Complete initial setup in the panel first, then:
 
 ```sh
 berth login --panel https://berth.example.com --scopes platform:admin
@@ -200,95 +202,95 @@ berth node list --table
 berth platform orgs
 ```
 
-上述授权用于平台配置。组织/应用命令需要另外授权对应组织及 `projects:read`、`services:read`、`deploy` 等 scope；浏览器授权页是最终权限来源。无浏览器使用 `--device`。不要为自动化读取浏览器 Cookie 或复制账号密码。
+This authorization covers platform configuration. Organization/application operations need authorization for the target organization and scopes such as `projects:read`, `services:read`, and `deploy`; the browser consent page is authoritative. Use `--device` without a browser. Do not extract browser cookies or copy account passwords for automation.
 
-等价的平台操作（根据当前状态按顺序执行，不要在已切换时重复 switch）：
+Equivalent platform operations follow. Execute them according to the current state; do not repeat the switch after it has completed:
 
 ```sh
 berth platform panel-domain-dns-check --domain berth.example.com
 berth platform panel-domain-set --domain berth.example.com
 berth platform panel-domain
-# 确认返回的证书状态 issued 后：
+# After the returned certificate status is issued:
 berth platform panel-domain-switch
 berth platform panel-domain-set --domain berth.example.com --https-only
 ```
 
-已配置 GitHub App 时，切换面板 URL 后在 Git 设置检查 Webhook、Setup URL、Callback URL。不要只修改 DNS 而保留旧回调地址。
+If a GitHub App is already configured, check its Webhook, Setup URL, and Callback URL in Git settings after switching the panel URL. Updating DNS while leaving old callbacks is insufficient.
 
-### 先用一个 HTTP 服务打通链路
+### Verify ingress with one HTTP service first
 
-可先用已核验的 HTTP 容器镜像验收入口，避免同时排查 GitHub、构建和网络。创建项目不会自动部署服务；记录每次响应中的实际 ID，再进行下一步。重新执行时先 list/get，复用已有测试项目，不重复创建。
+Start with a verified HTTP container image to isolate ingress testing from GitHub and build issues. Creating a project does not deploy a service automatically. Record the real IDs from each response before proceeding. When rerunning, list/get existing resources and reuse the test project rather than creating duplicates.
 
 ```sh
-# 登录时选择目标组织并授予这些权限，平台管理员能力按需要保留：
+# Select the target organization and grant these scopes; retain platform admin access if needed:
 berth login --panel https://berth.example.com \
   --scopes platform:admin,projects:read,projects:write,services:read,services:write,deploy
 berth project create --org org_actual --name deployment-check
 berth environment list --org org_actual --project prj_actual
 berth service create --org org_actual --project prj_actual --name web \
-  --image '<已核验的HTTP镜像@sha256:实际摘要>' \
+  --image '<verified-HTTP-image@sha256:actual-digest>' \
   --port 80 --public --health-path / --replicas 1
 berth deploy --org org_actual --service svc_actual --env env_actual --wait
 berth service instances --org org_actual --service svc_actual --env env_actual
 berth domain list --org org_actual --service svc_actual --env env_actual
 ```
 
-`env_actual` 选择返回的 production 环境 ID。镜像、端口、健康路径与 CPU/内存预算必须符合实际测试镜像，不能拿示例 digest 或端口原样执行。接着配置 §5 的 DNS/证书，并访问最后一条命令返回的实际 hostname。构建路径另用真实 Git 仓库验收。
+Select the returned production environment ID for `env_actual`. Match the image, port, health path, and CPU/memory budget to the actual test image; do not run a placeholder digest or assume the example port applies. Configure DNS/certificates in §5 and visit the real hostname returned by the last command. Separately verify builds using a real Git repository.
 
-## 5. 配置泛域名 Preview
+## 5. Configure wildcard previews
 
-### 5.1 先确认实际域名层级
+### 5.1 Confirm the actual domain hierarchy
 
-当前生成规则是：
+Current generated-domain format:
 
 ```text
 <service slug>-<environment name>.<organization slug>.<base-domain>
 
-生产：web-production.team1.preview.example.com
-PR：  web-pr-42.team1.preview.example.com
-证书：*.team1.preview.example.com
+Production: web-production.team1.preview.example.com
+PR:         web-pr-42.team1.preview.example.com
+Certificate: *.team1.preview.example.com
 ```
 
-“Preview 基础域名”也用于生产环境的**平台生成域名**，不是只有 PR 才使用。服务名、环境名可能截断或为避免冲突增加后缀，所以**始终复制服务域名页/API 返回的实际 hostname**，不要用示例拼出连接地址。
+The preview base domain also serves **platform-generated production domains**, not only PRs. Service and environment names may be truncated or receive collision-avoidance suffixes. **Always copy the actual hostname from the service domain page/API**, rather than constructing an address from these examples.
 
-在平台 DNS Provider 页检查返回的 `base_domain` 是 `preview.example.com`。当前没有单独的 `--preview-domain` 参数；它对应 panel 的 `--base-domain`。若未设置，回到控制节点，用同版本安装器补上 `--base-domain preview.example.com`；重跑会沿用其他保存选项。已有生成域名不会因此全部自动重写，已部署平台更换基础域必须单独安排迁移。
+On the platform DNS provider page, confirm that the returned `base_domain` is `preview.example.com`. There is no separate `--preview-domain` option; this is the panel's `--base-domain`. If missing, rerun the same-version control-node installer with `--base-domain preview.example.com`; other saved options are retained. Existing generated domains are not all rewritten automatically. Changing an established platform's base domain requires a separate migration plan.
 
-### 5.2 配 DNS，再配证书
+### 5.2 Configure DNS, then certificates
 
-1. 在权威 DNS 为实际组织增加 `*.team1.preview.example.com` → 入口 IP 的 A 记录。
-2. 平台设置 → **DNS Provider**，添加 Cloudflare、阿里云 DNS 或腾讯云 DNSPod。
-3. 填入受限凭据并保存、测试连接，确认显示的 zone 覆盖 `example.com`。测试只验证读取，不证明创建/删除 TXT 的权限。
-4. 选择该 Provider 作为**自动签发 Provider**。存在生成域名后，系统按其父域建立通配符申请；新组织后续也会自动建立对应申请。
-5. 需要提前准备时，在平台证书申请里显式申请 `*.team1.preview.example.com`。不要只申请 `*.preview.example.com`。
-6. 等待证书状态完成签发并下发入口，查看平台“证书”列表和服务域名的 TLS 状态，再做真实握手。
+1. In authoritative DNS, add `*.team1.preview.example.com` → ingress IP for the actual organization.
+2. In Platform settings → **DNS Provider**, add Cloudflare, Alibaba Cloud DNS, or Tencent Cloud DNSPod.
+3. Save restricted credentials and test connectivity. Confirm the displayed zone covers `example.com`. This test checks reading, not permission to create/delete TXT records.
+4. Select this provider as the **automatic issuance provider**. Once generated domains exist, the system creates wildcard requests for their parent domains; later organizations also receive corresponding requests.
+5. To prepare in advance, explicitly request `*.team1.preview.example.com` in platform certificate requests. Do not request only `*.preview.example.com`.
+6. Wait for issuance and delivery to ingress. Check the platform certificate list and service domain TLS status, then perform a real handshake.
 
-| Provider | Berth kind | 凭据与需要的权限 |
+| Provider | Berth kind | Credentials and required permissions |
 |---|---|---|
-| Cloudflare | `cloudflare` | 目标 Zone 的 API Token；Zone Read、DNS Edit |
-| 阿里云 DNS | `alidns` | AccessKey ID / Secret；列 zone，增加、读取、删除目标区域记录 |
-| 腾讯云 DNSPod | `tencentcloud` | 云 API SecretId / SecretKey；DescribeDomainList、CreateRecord、DescribeRecordList、DeleteRecord |
+| Cloudflare | `cloudflare` | API token scoped to the target zone; Zone Read and DNS Edit |
+| Alibaba Cloud DNS | `alidns` | AccessKey ID / Secret; list zones and add, read, delete target-zone records |
+| Tencent Cloud DNSPod | `tencentcloud` | Cloud API SecretId / SecretKey; DescribeDomainList, CreateRecord, DescribeRecordList, DeleteRecord |
 
-腾讯云这里不是旧版 DNSPod ID/Token。若 `_acme-challenge` 做了 CNAME 委派，还必须能够写委派目标的 zone。详细权限、续期、共享规则见 [HTTPS 指南](PROJECT-HTTPS.md)。
+Tencent Cloud uses the cloud API credentials, not legacy DNSPod ID/Token. With `_acme-challenge` CNAME delegation, permissions must also cover the delegated target zone. See the [HTTPS guide](PROJECT-HTTPS.md) for permissions, renewal, and sharing.
 
-平台保存 Provider **不等于自动创建 Preview 的 A/AAAA 记录**；它主要自动维护 ACME 挑战 TXT 与证书。增加组织时也要配置该组织的 DNS 入口记录。不要把数据库专用 DNS 对账能力误认为所有域名都会自动配置。
+Saving a platform provider **does not automatically create preview A/AAAA records**. It primarily manages ACME challenge TXT records and certificates. Add ingress DNS records for each new organization. Database-specific DNS reconciliation does not imply that all domain records are configured automatically.
 
-CLI 示例，令牌预先存入操作者自己的 0600 文件：
+CLI example, with the token already stored in the operator's own 0600 file:
 
 ```sh
 berth platform https-provider-set --name preview-dns --kind cloudflare \
   --token-file /secure/cloudflare-token
-# 从返回 JSON 读取真实 provider ID，替换 prov_actual：
+# Read the actual provider ID from the returned JSON and replace prov_actual:
 berth platform https-provider-test --provider prov_actual
 berth platform https-default-provider --provider prov_actual
 berth platform https-request --provider prov_actual --names '*.team1.preview.example.com'
 berth platform https
 ```
 
-阿里云和 DNSPod 用 `--key-id`、`--key-secret-file`，kind 见上表。不要把 `prov_actual` 当真实 ID，也不要重复创建多个同 zone Provider；编辑已有 Provider 用其 `--id`。已有申请时先读状态，需要时调用 retry，而非反复下单。
+For Alibaba Cloud and DNSPod, use `--key-id` and `--key-secret-file` with the kinds above. Replace `prov_actual` with the real ID. Avoid duplicate providers for the same zone; edit an existing provider using its `--id`. Read existing certificate-request state and retry a failed request when appropriate instead of repeatedly submitting new ones.
 
-### 5.3 DNS 与 TLS 分别验收
+### 5.3 Verify DNS and TLS separately
 
-取一个**已经存在于 Berth 服务域名列表**的实际 hostname：
+Use an actual hostname **already present in the Berth service domain list**:
 
 ```sh
 dig +short A web-production.team1.preview.example.com
@@ -298,9 +300,9 @@ openssl s_client -connect web-production.team1.preview.example.com:443 \
   -servername web-production.team1.preview.example.com -verify_return_error </dev/null
 ```
 
-预期 DNS 到入口，TLS 验证成功、证书 SAN 覆盖实际 host；HTTP 返回应用预期响应或明确的访问保护响应。受保护 Preview 重定向到登录页是预期行为，不能因此说应用 200 验收通过；使用成员登录后继续验证。
+Expected: DNS reaches ingress, TLS verification succeeds, certificate SANs cover the hostname, and HTTP returns the application's expected response or an explicit access-protection response. A protected preview redirecting to sign-in is expected, but does not prove the application returns 200; sign in as a member and continue testing.
 
-多入口时，每个入口单独测试 SNI 和证书，不依赖 DNS 随机选择：
+For multiple ingress nodes, check each IP's SNI and certificate individually:
 
 ```sh
 curl -I --resolve web-production.team1.preview.example.com:443:203.0.113.10 \
@@ -309,37 +311,37 @@ curl -I --resolve web-production.team1.preview.example.com:443:203.0.113.20 \
   https://web-production.team1.preview.example.com/
 ```
 
-第二条只在 node02 已配置成入口时执行。这里的 `--resolve` 保留了正确的 Host 和 SNI，**不要改成访问 IP 再加 `-k`**。没有实际路由的随机子域可能拿到默认 TLS 证书或 404，不能用它证明已部署服务的证书不可用。
+Run the second command only when node02 is configured as ingress. `--resolve` preserves the correct Host and SNI. **Do not replace it with an IP URL and `-k`.** A random subdomain without a real route may return a default certificate or 404; it cannot establish that a deployed service's certificate is broken.
 
-### 5.4 真正触发一次 PR Preview
+### 5.4 Trigger a real PR preview
 
-1. Git 设置中创建/配置 GitHub App，安装到目标账号与仓库，组织完成连接。
-2. 创建 Git 服务，设置正确端口、健康检查与构建方式，先完成一次生产部署。
-3. 项目设置 → Preview，检查功能开关、数量限制、回收策略和访问保护。
-4. 单独配置 Preview 变量。不要假定生产密码自动继承；数据库使用共享 Preview 或独立实例时，按服务实际模式验证数据隔离。
-5. 打开一个测试 PR；fork PR 按提示由成员批准。确认 webhook 收到、构建成功、实例健康、环境存在且服务返回实际 Preview URL。
-6. 使用实际 URL 验证 DNS、TLS、成员登录/分享访问、应用功能；检查 GitHub 评论链接指向当前面板/Preview。
-7. 关闭测试 PR 后确认环境状态符合配置。不要拿唯一业务数据做回收测试。
+1. Create/configure the GitHub App in Git settings, install it for the intended account and repository, and connect the organization.
+2. Create a Git service with the correct port, health check, and builder. Complete a production deployment first.
+3. In Project settings → Preview, check enablement, limits, reclamation policy, and access protection.
+4. Configure preview variables separately. Do not assume production passwords are inherited. Verify data isolation for the service's actual database mode, whether shared preview or a separate instance.
+5. Open a test PR. Have a member approve fork PRs when prompted. Verify webhook receipt, successful build, healthy instances, an actual environment, and the returned preview URL.
+6. Test DNS, TLS, member sign-in/share access, and application behavior at the real URL. Check that GitHub comment links point to the current panel/preview.
+7. After closing the test PR, confirm the environment state matches configuration. Do not test reclamation with the only copy of business data.
 
-## 6. 自定义业务域名
+## 6. Custom application domains
 
-例如 `www.example.net`：在**服务 → 域名**选择环境并添加，然后将 A/AAAA 或 CNAME 指向入口，检查 DNS 与 TLS。
+For a domain such as `www.example.net`, select the environment under **Service → Domains**, add the domain, then point A/AAAA or CNAME records at ingress and check DNS/TLS.
 
-- 平台生成域名归平台管理；业务自定义域名的 Provider 在**组织设置 → HTTPS 证书**管理。
-- 项目设置 → HTTPS 证书只负责申请/展示本项目证书，不再保存独立 Provider。
-- 可使用已有组织 Provider，或平台管理员共享给该组织的 Provider。用共享 Provider 签发前，先把自定义域名加到该组织服务上。
-- 未使用 DNS Provider 的普通非通配符域名可按面板的 HTTP-01 流程签发，但仍须让域名与 TCP 80 正确到达入口。
-- 自定义域名不能占用面板、mesh 或平台生成域名保留空间。
+- Platform-generated domains are platform-managed. Providers for custom application domains are managed under **Organization settings → HTTPS certificates**.
+- Project settings → HTTPS certificates requests/displays project certificates; it does not store a separate provider.
+- Use an existing organization provider or one shared with the organization by a platform administrator. Before issuing with a shared provider, add the custom domain to a service in that organization.
+- Ordinary non-wildcard domains without a DNS provider can follow the panel's HTTP-01 flow, but the domain and TCP 80 must still reach ingress correctly.
+- Custom domains cannot occupy reserved panel, mesh, or platform-generated namespaces.
 
-验证方法同 §5.3。DNS 指向入口、证书签出、服务实例健康是三个独立条件。
+Verify as in §5.3. DNS reaching ingress, certificate issuance, and healthy application instances are three separate requirements.
 
-## 7. 节点域名与加入流程
+## 7. Node domains and enrollment
 
-### 7.1 “节点公网地址”怎么设置
+### 7.1 Set a node's public address
 
-为 node02 创建 DNS only A 记录 `node02.nodes.example.com` → `203.0.113.20`。确认 DNS 后，在节点列表的操作菜单进入**公网地址**，填 `node02.nodes.example.com`，不带 `https://`、端口或路径。
+Create a DNS-only A record `node02.nodes.example.com` → `203.0.113.20`. After verifying DNS, open **Public address** in the node's action menu and enter `node02.nodes.example.com`, without `https://`, a port, or a path.
 
-CLI 等价操作：
+Equivalent CLI commands:
 
 ```sh
 berth node list --table
@@ -347,105 +349,105 @@ berth node update --node node_actual --public-address node02.nodes.example.com
 berth node list
 ```
 
-这个字段主要覆盖数据库外部连接显示的 host。**不会**改机器 hostname、创建 DNS、部署 Traefik、迁移数据库、改 agent 的 `--panel`，也不会创建域名 HTTPS 首页。运行节点没有 HTTP 服务监听 443 时，访问 `https://node02.nodes.example.com` 不成功是正常的。
+This field mainly overrides the host displayed for external database connections. It **does not** rename the machine, create DNS, deploy Traefik, migrate databases, change the agent's `--panel`, or create an HTTPS website. A runtime node without an HTTP service listening on 443 is not expected to serve `https://node02.nodes.example.com`.
 
-留空恢复使用 agent 检测到的公网 IP：
+Clear the field to use the public IP detected by the agent:
 
 ```sh
 berth node update --node node_actual --public-address ''
 ```
 
-若数据库已对外开放，改域名后须检查该数据库 TLS 主机名是否包含新域名；不要只改连接字符串就假定证书已更新。平台证书模式下数据库使用固定的服务域名，详见 §9。
+If external database access is already enabled, verify that database TLS hostnames include the new domain and that the change is active. Editing a connection string alone does not update a certificate. Platform-certificate mode uses a stable service domain instead; see §9.
 
-### 7.2 agent 连接的域名怎么设置
+### 7.2 Set the agent connection domain
 
-安装时的 `--panel host:7001` 指向**控制面**。`--domain berth.example.com` 会让控制节点安装器把该域名写进新节点的 advertised gRPC 地址；它需要直达 7001。后来仅在 UI 切换面板网页域名，不会自动替换全部已安装 agent 的连接配置。
+Enrollment `--panel host:7001` points to the **control plane**. The control-node installer's `--domain berth.example.com` writes that domain into the advertised gRPC address for new nodes; it must directly reach port 7001. Later changing only the panel's browser URL in the UI does not replace every installed agent's connection settings.
 
-要独立使用 `agent.example.com`：
+To use a separate `agent.example.com`:
 
-1. 创建 DNS only A/AAAA，指向当前控制面，验证节点能连接 TCP 7001。
-2. 在节点页“面板地址”增加 `agent.example.com:7001`，**保留已有可用地址**。
-3. 保存会更新 listener 证书 SAN，并下发给在线 agent。逐台确认列表已收到、保持连接；离线或旧 agent 另行处理。
-4. 所有节点验证通过前不删除旧地址、不关闭旧 listener。
+1. Create DNS-only A/AAAA records pointing at the current control plane and verify node connectivity to TCP 7001.
+2. Add `agent.example.com:7001` to **Panel endpoints** on the nodes page, **keeping existing working addresses**.
+3. Saving updates listener-certificate SANs and distributes the list to online agents. Verify receipt and continued connectivity on each node; handle offline or older agents separately.
+4. Keep old addresses/listeners until every node has passed verification.
 
 ```sh
 berth node panel-endpoints
-# 这是整体替换；把上一步返回的现有地址保留在列表中：
+# This replaces the entire list; retain working addresses returned above:
 berth node panel-endpoints-set --endpoints 'agent.example.com:7001,203.0.113.10:7001'
 berth node panel-endpoints
 ```
 
-agents 会先按列表尝试，再尝试安装时的 `--panel`。不要把每台 worker 的公网域名放进这张表；除非那台机器真的运行可用的控制面。这个设置也不等于“备用面板后端”（HTTP origin），更不会复制面板数据。
+Agents try the list, then their installation-time `--panel` fallback. Do not put each worker's public domain in this list unless that machine actually hosts a usable control plane. This setting is also separate from a fallback panel HTTP origin and does not replicate panel data.
 
-### 7.3 加入一个运行节点或入口节点
+### 7.3 Enroll a runtime or ingress node
 
-前提：已完成 §8 的私网配置；新节点安装 Docker；mesh 模式下已安装并启动 Tailscale，且 `/dev/net/tun` 存在。**不要先手动登录 tailscale.com**，Berth 会安排加入自己的 Headscale。
+Prerequisites: complete private networking in §8, install Docker on the new node, and, for mesh mode, install/start Tailscale and verify `/dev/net/tun`. **Do not sign into tailscale.com manually**; Berth arranges enrollment into its own Headscale instance.
 
-1. 面板 → 节点 → 添加节点。只运行应用选普通节点；确实承接公网 HTTP 才选入口。
-2. 创建加入令牌（只显示一次，有有效期）。复制返回的完整命令到目标机器以 root 执行，确认 `--panel` 和 CA 指纹来自当前面板。
-3. 指定该节点真实 `--public-ip`；`--hostname` 是节点显示名称，不会创建 DNS。在私有 LAN 模式附加 `--backend-ip <本机可达私网IP>`；mesh 模式通常由 Berth 自动设置后端 IP。
-4. 添加入口时，令牌的 ingress 授权与安装命令 `--ingress` 都需要；后者启动节点上的 Traefik。不要只给普通节点命令手动附加 `--ingress` 就认为权限已经改变。
+1. In Panel → Nodes → Add node, select an ordinary node for applications only, or ingress if it will actually receive public HTTP traffic.
+2. Create a join token, which is shown once and expires. Run the returned full command as root on the target machine. Confirm that `--panel` and the CA fingerprint belong to the current panel.
+3. Supply the node's actual `--public-ip`. `--hostname` sets the node display name; it does not create DNS. For private LAN mode, add `--backend-ip <this-node-reachable-private-IP>`. In mesh mode, Berth normally sets the backend IP automatically.
+4. An ingress node requires both ingress authorization in the token and `--ingress` in the command; the latter starts Traefik. Appending `--ingress` to an ordinary-node command alone does not grant permission.
 
-命令形状（不是真实令牌）：
+Command shape, with placeholders rather than a real token:
 
 ```sh
 curl -fsSLo /tmp/berth-node-install.sh https://berth.example.com/install.sh
 sudo sh /tmp/berth-node-install.sh \
   --panel berth.example.com:7001 \
-  --token '<面板刚返回的一次性令牌>' \
-  --ca-sha256 '<面板返回的CA指纹>' \
+  --token '<one-time-token-just-returned-by-panel>' \
+  --ca-sha256 '<CA-fingerprint-returned-by-panel>' \
   --hostname node02 \
   --public-ip 203.0.113.20
 ```
 
-节点安装器当前使用 `--token` 接收一次性令牌，内部注册 agent 时改用环境变量；复制这条命令时避免写入共享终端记录或报告。手动执行 `berth-agent enroll` 的高级流程可用 `BERTH_JOIN_TOKEN`，不能假设节点安装器本身支持 `--token-file`。仅使用面板返回的短期令牌，用完不保留。
+The node installer currently accepts the one-time token through `--token`, then uses an environment variable for internal agent enrollment. Avoid shared terminal histories or reports when copying this command. Advanced manual `berth-agent enroll` supports `BERTH_JOIN_TOKEN`; do not assume the node installer supports `--token-file`. Use only the short-lived token returned by the panel and do not retain it afterward.
 
-CLI 生成命令：普通节点 `berth node join-token`，入口节点 `berth node join-token --ingress`。不要将返回值原样贴进公开日志。
+Generate commands with `berth node join-token` for ordinary nodes or `berth node join-token --ingress` for ingress. Do not copy the output unchanged into public logs.
 
-节点端检查：
+Check the node:
 
 ```sh
 systemctl is-active docker berth-agent
 sudo journalctl -u berth-agent --since '10 minutes ago' --no-pager
-# 仅入口节点：
+# Ingress nodes only:
 sudo docker ps --filter name=berth-traefik
 ```
 
-面板确认节点 online、资源和版本已上报、实际角色正确；mesh 模式还要等私网就绪、没有排除调度的提示。然后设置 §7.1 的公网域名，再部署一次实际落在该节点的测试服务，证明入口可以到达它。
+In the panel, verify online state, reported resources/version, and actual roles. For mesh, wait for private-network readiness and no scheduling-exclusion warnings. Set the public domain from §7.1, then deploy a test service that actually lands on this node and verify ingress can reach it.
 
-只有以上测试通过，才将该入口 IP 加进 Preview DNS 或外部负载均衡。多条 A 记录只是分流，不会自动剔除故障入口。
+Only after these checks pass should you add the ingress IP to preview DNS or an external load balancer. Multiple A records distribute traffic but do not automatically remove failed ingress nodes.
 
-## 8. 多节点私网与镜像分发
+## 8. Multi-node networking and image distribution
 
-单机可跳过本节。添加第二台机器之前，选定以下一种网络；公网地址、节点在线和私网互通不是同一件事。
+Skip this section for a single server. Before adding a second machine, choose one networking mode. A public address, online agent, and working private network are separate conditions.
 
-### 8.1 已有可信私有 LAN
+### 8.1 Existing trusted private LAN
 
-所有节点必须能从私网访问彼此的后端地址。新节点安装命令增加 `--backend-ip <该节点私网IP>`；控制节点本机 agent 的 `BERTH_AGENT_EXTRA_ARGS` 也需要指向本机私网地址。默认 loopback 只适合单机。
+All nodes must reach one another's backend addresses privately. Add `--backend-ip <node-private-IP>` to new-node installation commands. The control node's local agent also needs its private address in `BERTH_AGENT_EXTRA_ARGS`; the default loopback is suitable only for one server.
 
-保留原有额外参数后，在 `/etc/berth/agent.env` 中合并，例如：
+Preserve existing extra arguments and merge this into `/etc/berth/agent.env`, for example:
 
 ```ini
 BERTH_AGENT_EXTRA_ARGS=--backend-ip 10.10.0.10
 ```
 
-在没有活跃部署时重启该 agent。已有实例的发布地址可能仍是旧值，需通过可控重部署验证；不能只看到新 Hello 就认定所有旧容器已迁移。
+Restart the agent when no deployment is active. Existing instances may still advertise old addresses; verify through a controlled redeployment. A new Hello message alone does not prove all old containers have migrated.
 
-多入口还必须能访问控制面 HTTP。把 panel 改为监听控制节点的私网 IP（如 `10.10.0.10:7000`），通过同版本控制节点安装器的 `--http` 保存；允许入口私网访问、拒绝公网。重绑后本地 healthz 和 SSH 隧道目标也应改为这个私网 IP。
+Additional ingress nodes also need control-plane HTTP access. Bind the panel to the control node's private IP, such as `10.10.0.10:7000`, and persist it with the same-version control-node installer's `--http`. Allow ingress private addresses and deny public access. Update local healthz checks and SSH tunnel targets to that private IP after rebinding.
 
-### 8.2 Headscale 模式：职责与前置条件
+### 8.2 Headscale responsibilities and prerequisites
 
-Berth 自动负责节点注册、发放 Headscale 预授权和管理 ACL；**Headscale 服务、TLS、Tailscale 客户端和主机防火墙由部署者准备**。不要把一个正在服务其他团队的 Headscale 直接交给 Berth 覆写 ACL，使用专用实例。
+Berth handles node registration, Headscale preauthorization, and ACL management. **The operator provisions Headscale, TLS, Tailscale clients, and host firewalls.** Use a dedicated Headscale instance; do not let Berth overwrite ACLs on an instance serving unrelated teams.
 
-仓库 Docker 集成测试固定 Headscale `0.29.6`，镜像 digest 见 [mesh_docker_test.go](../internal/panel/mesh/mesh_docker_test.go)。下面沿用该版本的配置结构；升级 Headscale 要对照对应版本配置和 API 重新验证，不盲目拉 `latest`。
+Repository Docker integration tests pin Headscale `0.29.6`; see the image digest in [mesh_docker_test.go](../internal/panel/mesh/mesh_docker_test.go). The configuration below follows that version. Recheck configuration and APIs when upgrading Headscale rather than pulling `latest` blindly.
 
-可复用已经正确部署的专用 Headscale；继续前必须取得：REST URL、公开登录 URL、API Key、`policy.mode: database`，以及客户端信任的完整 TLS 证书链。
+You may reuse an existing, correctly configured dedicated Headscale instance. Before proceeding, obtain its REST URL, public login URL, API key, `policy.mode: database`, and a full TLS chain trusted by clients.
 
-### 8.3 在控制节点部署专用 Headscale（可选示例）
+### 8.3 Dedicated Headscale on the control node: optional example
 
-此路径使用 `mesh.example.com` 同时承载控制协议与内嵌 DERP，减少一个域名。它的 DNS 指向控制节点；Traefik 透传其 443 到本机 `127.0.0.1:8085`。如果另用 `derp.example.com`，还要设置 DERP 公布地址、加入该域名的证书 SAN 和对应透传，不是只创建 DNS 就完成。
+This topology uses `mesh.example.com` for both control traffic and embedded DERP. DNS points at the control node; Traefik passes its port 443 traffic through to `127.0.0.1:8085`. If you choose a separate `derp.example.com`, also configure its advertised DERP address, certificate SAN, and passthrough; creating DNS alone is insufficient.
 
-**先准备证书。** mesh 域名不是平台 Preview 证书申请对象。本例用独立 DNS-01 客户端管理它的 TLS；不占用已经给 Traefik 使用的 80/443。以 Cloudflare / Certbot 为例，先按系统安装 Certbot 和 dns-cloudflare 插件，再在 0600 文件 `/etc/berth/mesh-cloudflare.ini` 保存 `dns_cloudflare_api_token = <受限Token>`，执行：
+**Prepare the certificate first.** The mesh domain is not part of platform preview certificate requests. This example uses a separate DNS-01 client, leaving ports 80/443 available to Traefik. For Cloudflare / Certbot, install Certbot and its dns-cloudflare plugin, then store `dns_cloudflare_api_token = <restricted-token>` in a 0600 file at `/etc/berth/mesh-cloudflare.ini`:
 
 ```sh
 sudo certbot certonly --dns-cloudflare \
@@ -454,9 +456,9 @@ sudo certbot certonly --dns-cloudflare \
   --email ops@example.com --agree-tos --non-interactive
 ```
 
-其他 DNS Provider 用该 ACME 客户端支持的对应插件；不要把 Cloudflare 示例参数原样用于阿里云。证书客户端行为见 [Certbot dns-cloudflare](https://certbot-dns-cloudflare.readthedocs.io/en/stable/)。
+For another provider, use the matching ACME-client plugin; do not reuse Cloudflare flags for Alibaba Cloud. See [Certbot dns-cloudflare](https://certbot-dns-cloudflare.readthedocs.io/en/stable/) for client behavior.
 
-创建仅 root 可写的目录并复制证书；下面针对首次配置，已有文件先备份、核对所属服务：
+Create root-writable-only directories and copy certificates. This example is for first-time setup; back up existing files and identify their owning services first:
 
 ```sh
 sudo install -d -m 0700 /etc/berth/headscale /var/lib/berth/headscale
@@ -464,7 +466,7 @@ sudo install -m 0644 /etc/letsencrypt/live/berth-mesh/fullchain.pem /etc/berth/h
 sudo install -m 0600 /etc/letsencrypt/live/berth-mesh/privkey.pem /etc/berth/headscale/tls.key
 ```
 
-写 `/etc/berth/headscale/config.yaml`：
+Write `/etc/berth/headscale/config.yaml`:
 
 ```yaml
 server_url: https://mesh.example.com
@@ -511,7 +513,7 @@ logtail:
   enabled: false
 ```
 
-将 `100.64.0.0/10` 与现有 VPN/路由冲突情况纳入检查。以下是管理员维护的基础设施容器，不是 Berth 用户服务，目录挂载仅用于它自己的配置和状态：
+Check for conflicts between `100.64.0.0/10` and existing VPNs/routes. This is an administrator-managed infrastructure container, not a Berth tenant service; its directory mounts are limited to its own configuration and state:
 
 ```sh
 sudo docker run -d --name berth-headscale --restart unless-stopped \
@@ -524,33 +526,33 @@ sudo docker logs --tail 100 berth-headscale
 curl -fsS --resolve mesh.example.com:8085:127.0.0.1 https://mesh.example.com:8085/health
 ```
 
-若同名容器/数据已存在，先检查并复用，不先删除。配置出错先停止此阶段。Headscale 容器与 TLS 字段参考 [官方站点容器指南](https://headscale.net/stable/setup/install/container/) 和 [TLS 指南](https://headscale.net/stable/ref/tls/)，本例的字段基于仓库固定版本，外部指南不代表已在目标节点验证。
+If the container or data already exists, inspect and reuse it rather than deleting it first. Stop this stage on configuration errors. See the official [container guide](https://headscale.net/stable/setup/install/container/) and [TLS guide](https://headscale.net/stable/ref/tls/). The example follows the repository's pinned version; external documentation does not establish verification on your target node.
 
-配置独立的证书续期任务：成功续期后把 `/etc/letsencrypt/live/berth-mesh/fullchain.pem`、`privkey.pem` 更新到上述受限路径，再重启 `berth-headscale` 加载新证书；安排维护窗口并复查 `/health`。保留 Certbot 原凭据文件，并验证续期定时器与 `certbot renew --dry-run`。不要只复制一次证书然后遗漏续期。它不受 Berth 的平台证书自动续期管理。
+Configure a separate certificate-renewal task. After renewal succeeds, copy `/etc/letsencrypt/live/berth-mesh/fullchain.pem` and `privkey.pem` to the restricted paths above, restart `berth-headscale` to load them, and recheck `/health` during a maintenance window. Retain Certbot's credentials file and verify its renewal timer with `certbot renew --dry-run`. A one-time certificate copy is insufficient. Berth's platform certificate renewal does not manage this certificate.
 
-### 8.4 连接 panel 与 Headscale
+### 8.4 Connect the panel to Headscale
 
-在每个节点（含控制节点）安装官方 Tailscale Linux 客户端，启动 `tailscaled`，检查 `/dev/net/tun`。不要执行登录 tailscale.com 的命令。当前安装入口见 [Tailscale Linux](https://tailscale.com/download/linux)。
+Install the official Tailscale Linux client on every node, including the control node. Start `tailscaled` and check `/dev/net/tun`. Do not run a tailscale.com sign-in command. See [Tailscale Linux](https://tailscale.com/download/linux) for installation.
 
-在控制节点生成 Headscale API Key，把 stdout 重定向到 root-only 文件，避免显示出来：
+On the control node, create a Headscale API key and redirect stdout into a root-only file rather than displaying it:
 
 ```sh
 sudo sh -c 'umask 077; docker exec berth-headscale headscale apikeys create --expiration 2160h > /etc/berth/headscale-api-key'
 ```
 
-用安全编辑方式把该值保存到 `/etc/berth/panel.env` 的 `BERTH_HEADSCALE_API_KEY`。到期前轮换。保留已有设置，添加以下环境项：
+Use a secure editor to store the value as `BERTH_HEADSCALE_API_KEY` in `/etc/berth/panel.env`, and rotate it before expiry. Preserve existing configuration and add:
 
 ```ini
 BERTH_HEADSCALE_URL=https://mesh.example.com:8085
 BERTH_HEADSCALE_LOGIN_SERVER=https://mesh.example.com
 BERTH_HEADSCALE_PUBLIC_HOST=mesh.example.com
 BERTH_HEADSCALE_TLS_BACKEND=127.0.0.1:8085
-BERTH_HEADSCALE_API_KEY=<上一步生成的API Key>
+BERTH_HEADSCALE_API_KEY=<API-key-created-above>
 ```
 
-`BERTH_HEADSCALE_URL` 是 panel 自己访问 REST 的地址，必须能访问并通过 TLS 验证；本文让它使用证书匹配的 hostname，避免 `https://127.0.0.1` 名称不匹配。为控制节点本机配置 `/etc/hosts` 的 `127.0.0.1 mesh.example.com` 条目（保留其他条目），从而通过 loopback 访问 8085；其他节点仍通过公共 DNS 的 443 登录。执行前确认这种本机覆盖与现有网络规划相容。
+`BERTH_HEADSCALE_URL` is the REST address used by the panel itself and must be reachable with valid TLS. The example uses the certificate's hostname instead of a mismatched `https://127.0.0.1`. Add `127.0.0.1 mesh.example.com` to the control node's `/etc/hosts`, preserving other entries, so local REST traffic reaches loopback port 8085. Other nodes still use public DNS and port 443 for login. Confirm this local override fits your network plan.
 
-先验证本机 `https://mesh.example.com:8085/health`，再重启 panel / 本机 agent 使配置生效。Berth 将创建 mesh 用户、维护 ACL，并通过节点连接下发加入命令；无需手工逐节点 `tailscale up`。
+Verify local `https://mesh.example.com:8085/health`, then restart the panel/local agent to apply configuration. Berth creates the mesh user, maintains ACLs, and sends enrollment commands over node connections; you do not need to run `tailscale up` manually on each node.
 
 ```sh
 sudo systemctl restart berth-panel
@@ -560,87 +562,87 @@ tailscale ip -4
 tailscale status
 ```
 
-从另一台机器检查公开的 `https://mesh.example.com/health`。证书错误、HTTP 代理升级协议错误或 443 不通时，不继续加业务节点。
+From another machine, check public `https://mesh.example.com/health`. Do not add workload nodes while certificate errors, protocol-upgrade/proxy errors, or port 443 connectivity issues remain.
 
-**多入口 HTTP 可达性**：mesh 就绪后，让 panel 监听控制节点实际 mesh IP 的 7000，或监听 `0.0.0.0:7000` 并用主机和云侧规则只允许可信入口访问。单机的 `127.0.0.1:7000` 不能给远程入口使用。用同版本安装器的 `--http` 持久化，更新本地健康检查/应急隧道目标；如果只绑定 mesh IP，还要保证系统启动时该地址先于 panel 可用。
+**HTTP reachability for multiple ingress nodes:** after mesh is ready, bind the panel to the control node's actual mesh IP on port 7000, or to `0.0.0.0:7000` with host and cloud rules allowing only trusted ingress sources. Remote ingress cannot use the single-server `127.0.0.1:7000` listener. Persist `--http` through the same-version installer and update local health checks/emergency tunnel targets. If binding only the mesh IP, ensure that address is ready before the panel starts at boot.
 
-按 §7 加入第二台节点后，检查双方 `tailscale status`、实际 peer 的 `tailscale ping <mesh-IP>`，再部署跨节点应用验证 HTTP。显示 DERP 中继表示直连未建立，应查 UDP、NAT 和安全组；中继可工作，但吞吐与延迟需按业务实测。
+After adding node 2 through §7, inspect `tailscale status` on both nodes and run `tailscale ping <mesh-IP>` against the actual peer. Then deploy a cross-node application and verify HTTP. DERP indicates that a direct connection was not established; inspect UDP, NAT, and security groups. Relays can work, but measure throughput and latency for your workload.
 
-### 8.5 私有 registry 与独立构建节点
+### 8.5 Private registry and dedicated builders
 
-没有 registry 时，构建出的本地镜像留在构建机器，构建必须落在可运行服务的节点；仅把机器标为 builder 不会解决镜像分发。
+Without a registry, locally built images remain on the build machine, so builds must run on a node capable of hosting the service. Merely marking a machine as a builder does not distribute images.
 
-需要跨节点复用构建镜像时，panel 可启用 `--registry`。它需要访问本机 Docker，安装器默认的 `berth` 用户没有这项权限：
+Enable panel `--registry` to reuse built images across nodes. It needs local Docker access, which the installer's default `berth` user does not have:
 
 ```sh
 sudo usermod -aG docker berth
 ```
 
-在 `/etc/berth/panel.env` 的 `BERTH_PANEL_EXTRA_ARGS` **合并** `--registry`，不要覆盖已有参数。无 mesh 的 LAN 模式同时设置 `--registry-addr 10.10.0.10:5000`；mesh 模式默认使用控制节点 mesh IP 的 5000。重启 panel 后验证 registry 只绑定该私网地址，agent 信任内部 CA，完成一次实际 push/pull，再启用独立 builder。
+**Merge** `--registry` into `BERTH_PANEL_EXTRA_ARGS` in `/etc/berth/panel.env`, retaining existing options. For LAN mode without mesh, also set `--registry-addr 10.10.0.10:5000`; mesh mode defaults to port 5000 on the control node's mesh IP. After restarting the panel, verify private-only binding, agent trust in the internal CA, and a real push/pull before enabling dedicated builders.
 
-不同 CPU 架构的构建还需要匹配构建目标及 binfmt/QEMU 支持；“节点 online”不代表所有跨架构构建都会成功。多节点网络、镜像和调度契约见 [架构 §10](ARCHITECTURE.md#10-multi-node-p1)。
+Cross-architecture builds need matching targets and binfmt/QEMU support. An online node does not guarantee every architecture combination can build. See [Architecture §10](ARCHITECTURE.md#10-multi-node-p1) for networking, image, and scheduling contracts.
 
-## 9. 数据库外部访问：节点域名与平台证书
+## 9. External database access: node domains and platform certificates
 
-数据库在服务内部网络可用，不代表已经对外开放。打开服务“连接”页的外部访问，设置允许的客户端 CIDR，保存后读取**实际 host、port、TLS 模式和运行状态**，按该节点开放对应端口。
+Internal service-network access does not imply public database access. Enable external access on the service's connection page, configure allowed client CIDRs, save, and read the **actual host, port, TLS mode, and effective status**. Allow the corresponding port on the database node.
 
-### 默认自签模式
+### Default self-signed mode
 
-主机名可使用 §7.1 配置的节点公网地址；从连接页取得 CA，客户端同时验证 CA 与主机名。不要用 `sslmode=disable` 或关闭证书校验来证明成功。改节点域名后重新核对证书包含的 TLS hosts 和生效状态。
+The host can use the node public address configured in §7.1. Obtain the CA from the connection page and verify both CA and hostname on clients. Do not use `sslmode=disable` or disable certificate checks to claim success. After changing a node domain, recheck the certificate's TLS hosts and effective status.
 
-### 平台公共证书模式
+### Platform public-certificate mode
 
-1. 平台已设置 `--base-domain` 和默认 DNS Provider。
-2. 平台 DNS Provider 页开启“数据库证书”，或执行 `berth platform https-db-certificate --enabled`。
-3. 等待 `*.db.preview.example.com` 签出。这个通配符与 `*.team1.preview.example.com` 不同。
-4. 数据库外部访问选择“平台通配符证书”，再保存。`certificate_pending` 表示尚未满足条件，不是已开启成功。
-5. 从响应/页面读取服务的实际专用域名，形如 `<org-slug>-<service-dns-label>.db.preview.example.com`；不要自己拼接 ID。
-6. 系统为该模式的数据库域名对账 A 记录，指向**数据库所在节点**；执行页面 DNS 检查。不能把这批数据库域名统一指到 HTTP 入口。
-7. 用实际数据库客户端从允许的外部地址发一次连接/只读查询；检查证书校验、端口和 CIDR 均生效。
+1. Configure platform `--base-domain` and a default DNS provider.
+2. Enable **Database certificates** on the platform DNS provider page, or run `berth platform https-db-certificate --enabled`.
+3. Wait for `*.db.preview.example.com` to be issued. This differs from `*.team1.preview.example.com`.
+4. Select **Platform wildcard certificate** for external database access, then save. `certificate_pending` means prerequisites are incomplete, not successful activation.
+5. Read the actual dedicated service domain from the page/response, shaped like `<org-slug>-<service-dns-label>.db.preview.example.com`. Do not concatenate IDs yourself.
+6. For this mode, the system reconciles A records to the **node hosting the database**. Run the page's DNS check. Do not point every database domain at HTTP ingress.
+7. From an allowed external client, connect and perform a read-only query with the real database client. Verify certificates, port, and CIDR enforcement.
 
-此模式不使用节点公网域名作为最终连接 host，服务域名在节点移动后保持稳定。MongoDB、libSQL 当前不提供该外部 TLS 监听能力，不能照抄 Postgres/Redis 的流程。具体引擎与接口见 [数据库 TLS 说明](DNS-PROVIDERS-AND-DB-TLS.md) 和 [API](API.md)。
+This mode uses a stable service domain as the connection host, rather than the node's public domain, and retains it when the service moves. MongoDB and libSQL currently do not provide this external TLS listener; do not copy the Postgres/Redis procedure for them. See [Database TLS](DNS-PROVIDERS-AND-DB-TLS.md) and [API](API.md) for engine support and interfaces.
 
-数据库外部端口是 TCP，**不会因此获得 HTTP QPS/状态统计**。
+External database ports are TCP and **do not enable HTTP QPS/status metrics**.
 
-## 10. 最终验收与交付
+## 10. Acceptance and handover
 
-| 项目 | 检查方式 | 通过条件 |
+| Area | How to check | Passing condition |
 |---|---|---|
-| 进程 | systemd、容器、版本 | panel/agent 正常，预期节点在线，版本记录明确 |
-| 面板 | 外部 HTTPS healthz + 登录 | 无跳过 TLS 校验；域名已切换，CLI / 安装脚本地址正确 |
-| 资源 | 节点资源页、磁盘、实际运行时 | 容量可用，知道是否启用 runsc，没有假定无限构建余量 |
-| 生成域名 | 实际生产 hostname 的 DNS + TLS + 应用请求 | 到达入口，SAN 正确，应用健康 |
-| Preview | 测试 PR 或手动 Preview | 环境与 URL 真实存在，变量/访问保护符合预期 |
-| 多入口 | 对每个 IP 执行 `curl --resolve` | 每个入口都有证书和路由，能访问远程 worker |
-| 节点域名 | 逐个 dig、节点 API 回读 | 各自指向对应机器，没有把 worker 写成面板 endpoint |
-| mesh / registry（如启用） | peer 通信、跨节点部署、实际 push/pull | 不止 agent 连接成功，真实数据流和镜像分发也成功 |
-| 数据库外部访问（如启用） | 允许来源的客户端只读操作 | 正确 host/port/TLS/CIDR，不使用跳过校验 |
-| HTTP 监控 | 对测试 HTTP 服务请求后等采样落盘 | 监控 Tab 有 QPS/状态；数据库/内部服务仅资源监控 |
-| 备份 | 按恢复文档执行验证 | 控制面独立密钥可恢复；数据库/业务卷另有方案 |
+| Processes | systemd, containers, versions | Panel/agents healthy, expected nodes online, versions recorded |
+| Panel | External HTTPS healthz and sign-in | TLS verification enabled; domain switched; CLI / installer URLs correct |
+| Resources | Node resources, disk, actual runtime | Sufficient capacity; runsc status known; build headroom not assumed unlimited |
+| Generated domains | DNS, TLS, and application request to an actual production hostname | Reaches ingress, correct SANs, healthy app |
+| Preview | Test PR or manual preview | Real environment/URL, expected variable isolation and access protection |
+| Multiple ingress nodes | `curl --resolve` for every IP | Certificates/routes on each ingress; remote workers reachable |
+| Node domains | Individual dig checks and node API readback | Each points to its own machine; workers are not mistaken for panel endpoints |
+| Mesh / registry, if enabled | Peer connectivity, cross-node deployment, real push/pull | Actual traffic and image distribution work, beyond agent connectivity |
+| External database access, if enabled | Read-only client operation from an allowed source | Correct host/port/TLS/CIDR without bypassing verification |
+| HTTP monitoring | Request a test HTTP service and wait for persisted samples | QPS/status in the monitoring tab; databases/internal services retain resource metrics only |
+| Backups | Follow recovery verification | Control plane recoverable with its separate key; databases/application volumes have their own plan |
 
-HTTP 监控复用 Traefik 的 Prometheus scrape，无需额外安装 Traefik 插件或逐请求运行 MoeJS。入口应启用 `--metrics.prometheus=true`、`--metrics.prometheus.addrouterslabels=true`，agent 使用 `--traefik-metrics http://127.0.0.1:8083/metrics`（标准安装器已配置）。panel 与入口 agent 都需要支持新协议；第一次只建立基线，通常需等待至少一个完整分钟及落盘宽限，短暂无数据不等于零流量。保留周期为 7 天，按现有小时清理任务执行；API 查询也限制到 7 天。
+HTTP monitoring reuses Traefik Prometheus scraping; it needs no additional Traefik plugin or per-request MoeJS execution. Ingress must enable `--metrics.prometheus=true` and `--metrics.prometheus.addrouterslabels=true`; agents use `--traefik-metrics http://127.0.0.1:8083/metrics`, already configured by the standard installer. Both panel and ingress agents need the supported protocol. The first sample establishes a baseline; normally wait at least one full minute plus the persistence grace period. Briefly missing data does not mean zero traffic. Retention is 7 days, enforced by the existing hourly cleanup; API queries are also limited to 7 days.
 
-AI 的最终交付至少包含：实际版本/安装来源、各节点 ID/角色/IP/域名、面板 URL、基础域与组织 slug、DNS 变更表、证书状态与到期时间、网络模式、一次真实部署/Preview 的验收结果、备份与恢复位置、尚未通过的检查。只写凭据的位置或引用，绝不输出其值。未实测的项目明确标为未验证。
+An AI handover must include the actual version/source, node IDs/roles/IPs/domains, panel URL, base domain and organization slug, DNS change table, certificate status/expiry, network mode, real deployment/preview results, backup/recovery locations, and checks that have not passed. Report only secret locations/references, never values. Explicitly mark anything not tested as unverified.
 
-## 11. 日常维护、升级与应急
+## 11. Maintenance, upgrades, and emergency access
 
-### 参数持久化
+### Persisting arguments
 
-安装器重跑读取 `/etc/berth/install.env`，并重写 `BERTH_PANEL_ARGS`、`BERTH_AGENT_ARGS`。自定义 flags 放对应 `BERTH_*_EXTRA_ARGS`，独立秘密环境项放自己的行。编辑前备份文件、保留权限，合并而不是覆盖。不要把 systemd 的 EnvironmentFile 当成可随意 `source` 的 shell 脚本。
+Installer reruns read `/etc/berth/install.env` and rewrite `BERTH_PANEL_ARGS` / `BERTH_AGENT_ARGS`. Put custom flags in the corresponding `BERTH_*_EXTRA_ARGS`, and independent secrets on their own environment lines. Back up files, preserve permissions, and merge rather than overwrite. A systemd EnvironmentFile is not an arbitrary shell script to `source`.
 
-修改 env 内容后重启对应服务；修改 unit/drop-in 后先 `systemctl daemon-reload`。agent 重启前等活跃构建结束，panel 重启与 Headscale/registry 调整均需观察连接恢复。重跑安装器升级与修复会影响服务进程，不要在没有核对状态时并发执行。
+Restart the corresponding service after editing its environment. After unit/drop-in changes, run `systemctl daemon-reload` first. Wait for active builds before restarting an agent; observe reconnection after panel restarts or Headscale/registry changes. Installer-based upgrades and repairs affect service processes, so do not run them concurrently without checking current state.
 
-### 升级与离线安装
+### Upgrades and offline installation
 
-- 面板更新使用公开 R2，默认每 6 小时检查；也可手动检查。先 panel 后 agents，确认全部完成，离线节点另行追踪。
-- 可选 WAF/MoeJS 使用匹配版本的独立签名资产；普通业务服务不需要添加插件依赖。
-- 通过同版本安装器重跑可修复安装；升级使用新版本脚本与 `--version`。不要无意降级。
-- 离线时准备版本对应的 tar.gz、`SHA256SUMS`、签名和安装器，执行 `sudo sh install.sh --from-dir <目录> --require-signature`。
-- 升级备份不代替异地灾备。按 [RECOVERY](RECOVERY.md) 保存独立恢复密钥、验证归档、测试恢复；计划控制面迁移另读 [HANDOFF](HANDOFF.md)。
+- Panel updates use public R2, checked every 6 hours by default or manually. Upgrade the panel, then agents; verify completion and track offline nodes separately.
+- Optional WAF/MoeJS components use matching, separately signed artifacts. Ordinary applications do not need plugin dependencies.
+- Rerun the same-version installer to repair installation; use the new version's script and `--version` to upgrade. Avoid accidental downgrades.
+- For offline installation, prepare the matching tar.gz, `SHA256SUMS`, signature, and installer, then run `sudo sh install.sh --from-dir <directory> --require-signature`.
+- Upgrade backups are not off-site disaster recovery. Follow [RECOVERY](RECOVERY.md) to retain a separate recovery key, verify archives, and test restores. Read [HANDOFF](HANDOFF.md) for planned control-plane migration.
 
-### 应急恢复面板域名
+### Recover panel access after a domain mistake
 
-保留 SSH。如果域名配置导致无法登录，先用 SSH 隧道连接实际 HTTP listener。需要清除面板域名时，在控制节点停止 panel 后执行：
+Retain SSH access. If a domain change prevents sign-in, first tunnel to the actual HTTP listener. To clear the panel domain, stop the panel on the control node and run:
 
 ```sh
 sudo systemctl stop berth-panel
@@ -648,47 +650,47 @@ sudo -u berth /opt/berth/berth-panel --data-dir /var/lib/berth/panel --reset-pan
 sudo systemctl start berth-panel
 ```
 
-路径需按实际安装调整。该命令清除数据库里的域名设置；还需检查安装参数中 `--panel-url` 的回退值，必要时用同版本安装器 `--domain ''` 清除安装器保存值。它不会自动把 loopback listener 改成公网监听。通过 SSH 隧道重新登录后修复；不要删 SQLite、master key 或 CA。
+Adjust paths for the actual installation. This clears the database's domain setting; also inspect the `--panel-url` fallback in installation arguments. If needed, use the same-version installer's `--domain ''` to clear its saved value. This does not change a loopback listener into a public one. Sign in through the SSH tunnel and repair configuration; do not delete SQLite, the master key, or the CA.
 
-## 12. 排错表
+## 12. Troubleshooting
 
-| 现象 | 优先检查 | 下一步 |
+| Symptom | Check first | Next step |
 |---|---|---|
-| 安装器报端口占用 | `ss -lntup`、Docker 已有入口 | 找到所属业务，规划迁移或自管 Traefik；不要直接杀进程 |
-| 面板 DNS 检查不通过 | A/AAAA、CDN 代理、在线 ingress、公网 IP | 修正记录或节点实际地址，重新检查 |
-| Preview 能解析但 TLS 错误 | 实际 hostname 层级、SAN、每个入口的证书 | 申请组织层的通配符；不能用上层通配符替代 |
-| DNS Provider 测试成功但签发失败 | TXT 写权限、zone/CNAME 委派、传播、ACME 错误 | 修权限，等待退避或对失败申请 retry |
-| 新组织 Preview 不通 | 新组织的 DNS wildcard 是否存在 | 新增对应组织入口记录；自动签证书不等于自动建 A 记录 |
-| `/install.sh` 返回 503 | 面板有效 URL 是否 HTTPS、agent 下载文件是否齐全 | 先完成面板域名切换并检查版本文件 |
-| node online 但跨节点 502/503 | backend IP 是否仍 loopback、mesh ACL、后端端口、健康状态 | 先验证入口到实际后端，再重部署测试服务 |
-| 非控制入口的面板/Preview 登录失败 | panel HTTP 是否仅绑定 `127.0.0.1` | 改为入口可达的私网 listener，并限制防火墙 |
-| agent 连不上新域名 | `:7001`、DNS only、endpoint SAN、旧节点支持情况 | 保留旧地址，修复新链路后逐台确认 |
-| 节点公网域名没有网页 | 节点角色、是否存在 HTTP router | 该字段不是网站；按数据库 TCP 或真正服务域名验证 |
-| mesh 一直未就绪 | tailscaled、TUN、Headscale API Key/ACL、TLS | 检查 panel/agent 日志；不要绕过 mesh 检查强行调度 |
-| 只有 DERP、速度慢 | UDP 41641、STUN、NAT、云安全组 | 修直连并实测；不是换一个域名就能解决 |
-| 镜像/构建下载失败 | 失败的 registry、DNS、架构、信任链、授权 | 按 §13 分别处理 Docker / BuildKit / GitHub 下载 |
-| 数据库显示外部设置但连不上 | 实际生效状态、port、节点 DNS、CIDR、证书 hosts | 用真实客户端逐层检查，不要把“保存成功”当可连接 |
-| HTTP 指标一直为空 | 是否有公共 HTTP domain、agent 版本、scrape、实际请求 | 等首分钟，查入口指标；数据库/内部服务无此统计是预期 |
+| Installer reports a port conflict | `ss -lntup`, existing Docker ingress | Identify its owner; plan migration or self-managed Traefik instead of killing a process |
+| Panel DNS check fails | A/AAAA, CDN proxy, online ingress, public IP | Correct DNS or the node address and check again |
+| Preview DNS resolves but TLS fails | Actual hostname hierarchy, SANs, each ingress certificate | Request the organization-level wildcard; a parent wildcard is insufficient |
+| Provider test succeeds but issuance fails | TXT write permissions, zone/CNAME delegation, propagation, ACME errors | Fix permissions; wait for backoff or retry the failed request |
+| New organization's previews fail | Organization wildcard DNS | Add its ingress records; automatic certificate issuance does not create A records |
+| `/install.sh` returns 503 | Effective panel URL is HTTPS; agent download artifacts available | Complete the panel domain switch and check release files |
+| Online node, but cross-node 502/503 | Backend IP still loopback, mesh ACL, backend port, health | Test ingress-to-backend connectivity, then redeploy the test service |
+| Panel/preview sign-in fails on secondary ingress | Panel HTTP bound only to `127.0.0.1` | Use a reachable private listener with restricted firewall access |
+| Agent cannot connect to new domain | `:7001`, DNS-only mode, endpoint SANs, older-agent support | Keep the old address; repair and verify the new connection per node |
+| Node public domain has no website | Node role, presence of an HTTP router | The field is not a website; test database TCP or a real service domain |
+| Mesh never becomes ready | tailscaled, TUN, Headscale API key/ACL, TLS | Inspect panel/agent logs; do not bypass mesh readiness to force scheduling |
+| DERP only, low throughput | UDP 41641, STUN, NAT, cloud security groups | Repair direct connections and measure; changing a domain alone will not help |
+| Image/build download fails | Failing registry, DNS, architecture, trust chain, authorization | Follow §13 separately for Docker, BuildKit, and GitHub downloads |
+| Saved database external settings, but connection fails | Effective state, port, node DNS, CIDR, certificate hosts | Test each layer with a real client; saved configuration does not prove connectivity |
+| HTTP metrics remain empty | Public HTTP domain, agent version, scrape, real requests | Wait for the first minute and inspect ingress metrics; absence on databases/internal services is expected |
 
-## 13. 下载受限环境
+## 13. Restricted download environments
 
-每台节点分别验证，不能以本地电脑能下载代替服务器结果。保持 HTTPS 和 digest/签名验证；不要把某次测速或第三方镜像站当成长期可用保证。
+Verify each server separately; a download working on your laptop does not prove it works on the node. Retain HTTPS and digest/signature verification. A one-time speed test or third-party mirror is not a long-term availability guarantee.
 
-- **Docker Hub**：管理员将可信的 HTTPS `registry-mirrors` 合并到 `/etc/docker/daemon.json`，保留 `runtimes.runsc`、日志及其他字段；reload Docker 后用 `docker info` 和实际拉取验证。Berth 会传给独立 BuildKit，配置变化在其空闲重建后生效。
-- **GHCR 的 Docker 拉取**：Docker containerd image store 的 registry hosts 配置与 Hub mirrors 不同；先确认 `docker info -f '{{ .DriverStatus }}'` 包含相应 snapshotter。仅在所用 Docker 版本支持时配置 `/etc/docker/certs.d/ghcr.io/hosts.toml`，普通公共镜像站只给 `pull`，保持 `skip_verify = false`。tag 解析仍可能需要官方 GHCR。不要为此直接切换现有 image store。
-- **BuildKit 的 GHCR 拉取**：独立 BuildKit 不读取宿主机上述 hosts 文件；需要管理员在 agent 环境设置 `BERTH_BUILDKIT_GHCR_MIRRORS=https://<可信镜像服务>`，多个来源用逗号分隔。此配置授予 pull/resolve 语义，只应信任可为标签提供正确内容的服务；不会把不同 host 的仓库凭据转交镜像站。
-- **mise 的公开 GitHub Release**：agent 可配置 `BERTH_GITHUB_RELEASE_MIRROR`；只影响固定公开资产，不代理 Git 克隆、私有仓库或 Berth 的 R2 更新。
+- **Docker Hub:** merge trusted HTTPS `registry-mirrors` into `/etc/docker/daemon.json`, preserving `runtimes.runsc`, logging, and other settings. Reload Docker, inspect `docker info`, and pull an image. Berth passes this configuration to its separate BuildKit instance; changes apply after an idle rebuild of that instance.
+- **GHCR through Docker:** registry hosts for Docker's containerd image store are different from Hub mirrors. First confirm the relevant snapshotter in `docker info -f '{{ .DriverStatus }}'`. Configure `/etc/docker/certs.d/ghcr.io/hosts.toml` only when supported by the installed Docker version. Give ordinary public mirrors only `pull` capability and keep `skip_verify = false`; tag resolution may still need official GHCR. Do not switch an existing image store just for this.
+- **GHCR through BuildKit:** the separate BuildKit does not read the host's registry hosts file. An administrator can set agent environment `BERTH_BUILDKIT_GHCR_MIRRORS=https://<trusted-mirror>`, with multiple sources separated by commas. This grants pull/resolve semantics, so trust only services that return correct content for tags. Repository credentials for another host are not forwarded to the mirror.
+- **Public GitHub Releases used by mise:** set agent `BERTH_GITHUB_RELEASE_MIRROR` if needed. It affects only pinned public artifacts, not Git clones, private repositories, or Berth's R2 updates.
 
-这些环境项属于 **agent 进程**，不是项目构建变量。用 systemd drop-in 保存，daemon-reload 后在无活跃构建时重启 agent，再验证实际构建。失效时移除自己增加的配置、重载并回退官方源，保留原有其他设置。
+These settings belong to the **agent process**, not project build variables. Persist them with a systemd drop-in, run daemon-reload, restart the agent when no build is active, and verify a real build. If a mirror fails, remove only the configuration you added, reload, and return to official sources while preserving other settings.
 
-## 14. 实现依据与延伸阅读
+## 14. Implementation references and further reading
 
-- 控制节点安装参数与行为：[scripts/install.sh](../scripts/install.sh)。
-- 新节点安装器：[install.sh.tmpl](../internal/panel/install/install.sh.tmpl)。
-- 域名生成与已有域名行为：[domains.go](../internal/panel/api/domains.go)。
-- Headscale、registry 参数：[multinode.go](../cmd/berth-panel/multinode.go)；SNI 与 HTTP 后端：[eastwest.go](../cmd/berth-panel/eastwest.go)。
-- 平台 / 组织证书与共享：[PROJECT-HTTPS](PROJECT-HTTPS.md)；接口与权限：[API](API.md)。
-- CLI 的实际命令：[CLI README](../cli/README.md) 与 `berth help <group>`。
-- DNS 通配符与代理行为：[Cloudflare wildcard DNS](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/)、[Proxy status](https://developers.cloudflare.com/dns/proxy-status/)。
+- Control-node installation options and behavior: [scripts/install.sh](../scripts/install.sh).
+- New-node installer: [install.sh.tmpl](../internal/panel/install/install.sh.tmpl).
+- Domain generation and existing domains: [domains.go](../internal/panel/api/domains.go).
+- Headscale/registry flags: [multinode.go](../cmd/berth-panel/multinode.go); SNI and HTTP backends: [eastwest.go](../cmd/berth-panel/eastwest.go).
+- Platform/organization certificates and sharing: [PROJECT-HTTPS](PROJECT-HTTPS.md); interfaces and permissions: [API](API.md).
+- Actual CLI commands: [CLI README](../cli/README.md) and `berth help <group>`.
+- DNS wildcard/proxy behavior: [Cloudflare wildcard DNS](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/), [Proxy status](https://developers.cloudflare.com/dns/proxy-status/).
 
-本文已按源码核对命令与配置入口；部署验收仍须在目标 Linux、实际 DNS zone、ACME、GitHub 和网络上执行，不把文档示例或本地 mock 当成已经部署成功。
+Commands and configuration entry points have been checked against the source. Deployment acceptance still requires the target Linux servers, real DNS zones, ACME, GitHub, and networking. Documentation examples and a local mock do not establish a successful deployment.

@@ -1,44 +1,48 @@
+<p align="center"><img src="docs/assets/logo.svg" alt="Berth logo" width="80" height="80"></p>
+
 # Berth
 
-轻量的自托管 PaaS：把 GitHub 仓库、Docker 镜像、Compose 应用和 Worker 部署到自己的 Linux 服务器，统一管理发布、域名、HTTPS、PR Preview、数据库和多节点。
+**English** | [简体中文](README.zh-CN.md)
 
-**第一次部署请从 [完整部署指南](docs/DEPLOYMENT.md) 开始。** 文档包含单机安装、泛域名 Preview、节点公网域名、agent 连接域名、多节点组网、CLI 操作、验收和排错；也可以直接交给 AI 按步骤执行。以下功能描述对应当前源码，安装某个已发布版本时以该版本的功能和 `--help` 为准。
+A lightweight, self-hosted PaaS. Deploy GitHub repositories, Docker images, Compose apps, and Workers to your own Linux servers, with one place to manage releases, domains, HTTPS, PR previews, databases, and multiple nodes.
 
-## 架构
+**Start with the [deployment guide](docs/DEPLOYMENT.md).** It covers single-server installation, wildcard previews, public node domains, agent connection domains, multi-node networking, CLI operations, verification, and troubleshooting. You can also give it to an AI operator to follow step by step. Features below describe the current source; when installing a published release, check that version's capabilities and `--help` output.
 
-- **`berth-panel`**：Go 控制面，内嵌 TanStack Start 界面，使用 SQLite；负责 API、调度、证书、部署编排和节点连接。
-- **`berth-agent`**：每个节点一个，使用 mTLS 连接控制面，操作本机 Docker、BuildKit、健康检查、日志和资源采集。
-- **Traefik**：HTTP 入口；agent 下发路由，控制面通过 lego 管理 HTTPS 证书。
-- **Headscale + Tailscale**：可选的跨节点私网。安装器不会自动部署 Headscale；单机不需要它，多节点也可使用已连通的私有 LAN。
-- **`berth` CLI**：独立客户端，通过浏览器 PKCE 或设备码授权连接面板，支持 JSON 输出，方便终端操作和 AI 自动化。
-- **可选组件**：`berth-waf` 提供 Coraza/CRS；`berth-moe` 执行隔离的 JavaScript 扩展。它们是独立发布产物，按配置启用，不要求业务容器逐个安装插件。
+## Architecture
 
-运行内存取决于服务数、构建并发、平台能力和可选组件，不能把控制面进程的内存当成整台节点的容量预算。
+- **`berth-panel`**: a Go control plane with an embedded TanStack Start UI and SQLite. Owns the API, scheduling, certificates, deployment orchestration, and node connections.
+- **`berth-agent`**: one per node. Connects over mTLS and manages local Docker, BuildKit, health checks, logs, and resource collection.
+- **Traefik**: HTTP ingress. Agents apply routes; the control plane manages HTTPS certificates through lego.
+- **Headscale + Tailscale**: an optional private network across nodes. The installer does not provision Headscale. A single server does not need it; multiple nodes can also use a connected private LAN.
+- **`berth` CLI**: a standalone client with browser PKCE or device-code authorization and JSON output for terminal workflows and AI automation.
+- **Optional components**: `berth-waf` provides Coraza/CRS; `berth-moe` runs isolated JavaScript extensions. They ship separately and are enabled through configuration. Application containers do not each need a plugin installation.
 
-## 主要能力
+Memory usage depends on service count, build concurrency, platform capabilities, and optional components. The control-plane process's memory usage is not a capacity budget for the whole node.
 
-| 能力 | 当前行为 |
+## Capabilities
+
+| Capability | Current behavior |
 |---|---|
-| 应用部署 | GitHub、Docker 镜像、Compose、内置及远程模板；有 Dockerfile 使用 Dockerfile，否则由 Railpack 构建 |
-| 发布与回滚 | 蓝绿、滚动、金丝雀；新实例通过健康检查后切流量。有状态服务默认先停后起，不能保证所有服务零中断 |
-| PR / 手动 Preview | 独立环境与域名、环境变量隔离、访问保护、分享链接；fork PR 需成员批准，默认不继承生产变量 |
-| Preview 回收 | 默认 24 小时无成功访问后回收容器和数据、保留配置；恢复会重新创建数据，不能用 Preview 保存唯一数据副本 |
-| HTTPS | 平台生成域名与组织自定义域名分开管理；Cloudflare、阿里云 DNS、腾讯云 DNSPod；通配符、自动续期、证书复用与全局记录 |
-| 数据库 | Postgres、MySQL、Redis、MongoDB、libSQL；服务关联与凭据注入、数据库管理、备份；外部访问与 TLS 取决于引擎能力 |
-| Worker | 浏览器编辑 TS / 全栈项目、npm 依赖、文件路由、调试、Preview、同一镜像晋升；可接 SQLite/libSQL 文档数据库 |
-| 项目能力 | Config、KV、Cron、Queues、Alarms、S3 对象存储；按项目启用、环境隔离，提供 JS / Go SDK 和 Cloudflare Queues REST 兼容接口 |
-| 监控 | 实时与构建日志、CPU/内存/网络；有对外 HTTP 入口的服务在监控 Tab 显示 QPS、请求数、5xx 比例和状态码分布，历史保留 7 天 |
-| 多节点 | 入口、运行、构建角色；调度、资源视图、排空与下线迁移；跨节点构建分发可启用私有 registry |
-| 安全与扩展 | 组织隔离、变量默认隐藏、日志脱敏、gVisor、审计、可选 WAF，以及请求规则 / 部署策略 / 通知模板 / 入站 Webhook 的 JavaScript 扩展 |
-| 运维与恢复 | 通知、配额、节点清理、R2 签名更新；控制面加密灾备、恢复验证、计划内迁移 |
+| Application deployment | GitHub, Docker images, Compose, and built-in or remote templates. Uses a Dockerfile when available, otherwise Railpack |
+| Releases and rollbacks | Blue-green, rolling, and canary strategies; traffic switches after health checks. Stateful services stop before restarting by default, so uninterrupted releases are not guaranteed for every service |
+| PR / manual previews | Separate environments and domains, isolated variables, access protection, and share links. Fork PRs require member approval; production variables are not inherited by default |
+| Preview reclamation | By default, containers and environment-local data are reclaimed after 24 hours without successful access, while configuration is retained. Shared preview capability data has a separate lifetime; never use a preview as the only copy of important data |
+| HTTPS | Separate management for platform-generated and organization-owned domains; Cloudflare, Alibaba Cloud DNS, and Tencent Cloud DNSPod; wildcards, automatic renewal, certificate reuse, and global records |
+| Databases | Postgres, MySQL, Redis, MongoDB, and libSQL; service linking, secret injection, administration, and backups. External access and TLS depend on the engine |
+| Workers | Edit TypeScript and full-stack projects in the browser; npm dependencies, file-based routing, debugging, previews, and promotion of the same image. Optional SQLite/libSQL document database |
+| Platform capabilities | Config, KV, Cron, Queues, Alarms, and S3 object storage, enabled per project with separate production and shared preview scopes. JS / Go SDKs and a Cloudflare Queues-compatible REST API |
+| Monitoring | Runtime and build logs, CPU/memory/network metrics. Services with public HTTP ingress show QPS, request counts, 5xx ratios, and status-code distributions in the monitoring tab, with 7 days of history |
+| Multiple nodes | Ingress, runtime, and build roles; scheduling, resource views, draining, and migration during node retirement. An optional private registry distributes build images across nodes |
+| Security and extensions | Organization isolation, variables hidden by default, log redaction, gVisor, auditing, optional WAF, and JavaScript extensions for request rules, deployment policies, notification templates, and inbound webhooks |
+| Operations and recovery | Notifications, quotas, node cleanup, signed R2 updates, encrypted control-plane backups, recovery verification, and planned migrations |
 
-HTTP 统计只计算入口观测到的完成请求，不是调用链追踪或完整访问日志；数据库即使开放了外部 TCP 端口，也不会显示 HTTP QPS 和状态码。服务端指标首次采样、重启和采集缺口不会伪造为流量。详见 [API：Logs and metrics](docs/API.md#logs-and-metrics)。
+HTTP metrics count completed requests observed at ingress; they are not distributed traces or complete access logs. A database does not receive HTTP QPS or status-code metrics merely because its external TCP port is open. Initial samples, restarts, and collection gaps do not generate artificial traffic. See [API: Logs and metrics](docs/API.md#logs-and-metrics).
 
-## 安装入口
+## Installation
 
-目标服务器：Linux amd64 / arm64、systemd、Docker Engine。先规划面板域名、生成域名的基础域名以及入口 IP，避免部署应用后再改域名层级。
+Target servers need Linux amd64 / arm64, systemd, and Docker Engine. Plan the panel domain, generated-domain base, and ingress IP before deploying applications.
 
-从公开 [稳定版本索引](https://releases.evumi.dev/berth/latest.json) 读取 `tag_name`，将下面的 `vX.Y.Z` 替换为实际版本。发布下载不需要 GitHub Token；GitHub 仓库授权是另一回事。
+Read `tag_name` from the public [stable release index](https://releases.evumi.dev/berth/latest.json), then replace `vX.Y.Z` below with that exact version. Release downloads do not require a GitHub token; application repositories are authorized separately.
 
 ```sh
 curl -fSLo install.sh https://releases.evumi.dev/berth/vX.Y.Z/install.sh
@@ -50,11 +54,11 @@ sudo sh install.sh --version vX.Y.Z \
   --http 127.0.0.1:7000
 ```
 
-以上域名和 IP 都是示例；安装前须替换并完成 DNS。初始化可用 SSH 隧道访问本机 7000。已安装 `minisign` 的服务器可加 `--require-signature`，缺少 Docker 时可加 `--install-docker`。详见 [部署指南：安装控制节点](docs/DEPLOYMENT.md#3-安装控制节点)。
+Replace the example domains and IP and configure DNS before installation. Use an SSH tunnel to local port 7000 for initial setup. Add `--require-signature` when `minisign` is installed, or `--install-docker` when Docker is missing. See [Install the control node](docs/DEPLOYMENT.md#3-install-the-control-node).
 
-生成域名形如 `web-production.team1.preview.example.com`、`web-pr-42.team1.preview.example.com`。它们都需要 `*.team1.preview.example.com` 的证书；仅有 `*.preview.example.com` 证书不够。DNS 记录与证书要分别配置，完整步骤见 [泛域名 Preview](docs/DEPLOYMENT.md#5-配置泛域名-preview)。
+Generated domains look like `web-production.team1.preview.example.com` and `web-pr-42.team1.preview.example.com`. Both need a certificate for `*.team1.preview.example.com`; `*.preview.example.com` alone does not cover them. DNS records and certificates are separate configuration steps. See [Wildcard previews](docs/DEPLOYMENT.md#5-configure-wildcard-previews).
 
-其他节点使用面板「节点 → 添加节点」生成的命令，不要在每台机器上运行控制节点安装器。节点“公网地址”、gRPC“面板地址”和应用域名用途不同，见 [节点域名与加入流程](docs/DEPLOYMENT.md#7-节点域名与加入流程)。
+For additional nodes, use the command generated by **Nodes → Add node**. Do not run the control-node installer on every machine. A node's public address, the gRPC panel endpoint, and application domains serve different purposes; see [Node domains and enrollment](docs/DEPLOYMENT.md#7-node-domains-and-enrollment).
 
 ### CLI
 
@@ -64,17 +68,17 @@ berth login --panel https://berth.example.com
 berth help
 ```
 
-无浏览器的终端使用 `berth login --panel https://berth.example.com --device`。Linux / Windows 也可安装发布目录中的对应二进制；Homebrew 安装的 CLI 用 `brew upgrade evumi/berth/cli` 升级。命令、权限、变量文件和自动化用法见 [CLI 文档](cli/README.md)。
+For a terminal without a browser, use `berth login --panel https://berth.example.com --device`. Linux and Windows binaries are available in the release directory. Upgrade a Homebrew installation with `brew upgrade evumi/berth/cli`. See the [CLI documentation](cli/README.md) for commands, permissions, variable files, and automation.
 
-## 平台变量只用于服务端
+## Platform credentials are server-side only
 
-Config、KV、Cron、Queues、Alarms 和对象存储的绑定变量在服务容器及一次性任务启动时注入，不自动传入构建。`BERTH_CONFIG_TOKEN`、`BERTH_KV_URL`、`BERTH_SIGNING_SECRET`、平台生成的 `CRON_SECRET` 和 `BERTH_S3_*` 凭据不能下发给浏览器；普通变量的“查看”接口也不会返回这些平台凭据。
+Config, KV, Cron, Queues, Alarms, and object-storage binding variables are injected when service containers and one-off jobs start; they are not automatically passed to builds. Never expose `BERTH_CONFIG_TOKEN`, `BERTH_KV_URL`, `BERTH_SIGNING_SECRET`, platform-generated `CRON_SECRET`, or `BERTH_S3_*` credentials to browsers. The ordinary variable-reveal API does not return these platform credentials.
 
-`@evumi/berth-config`、`@evumi/berth` 用于服务端代码。浏览器通过应用后端访问所需数据。不要把凭据复制到 `NEXT_PUBLIC_*`、`VITE_*`、构建器的 `define`、HTML 或客户端 props。BuildKit secret 控制传输方式，不能阻止应用主动把秘密写进产物。
+`@evumi/berth-config` and `@evumi/berth` are for server-side code. Browsers access required data through the application's backend. Do not copy credentials into `NEXT_PUBLIC_*`, `VITE_*`, build-time `define` settings, HTML, or client props. BuildKit secrets protect transport; they cannot prevent application code from writing secrets into build artifacts.
 
-## 本地开发
+## Local development
 
-需要 Docker；`go.mod` 固定 Go 工具链，使用 `GOTOOLCHAIN=auto`。前端使用 pnpm。以下是 POSIX shell 命令；使用 fish 时可进入 `sh` 执行。
+Docker is required. `go.mod` pins the Go toolchain; use `GOTOOLCHAIN=auto`. The frontend uses pnpm. These commands use POSIX shell syntax; enter `sh` first if your shell is fish.
 
 ```sh
 make web
@@ -83,7 +87,7 @@ make dev-up
 ./bin/berth-panel --data-dir .berth/panel --http 127.0.0.1:7000 --grpc 127.0.0.1:7001 --no-acme
 ```
 
-另一终端注册并运行本机 agent：
+Enroll and run the local agent in another terminal:
 
 ```sh
 set -a
@@ -95,13 +99,13 @@ unset BERTH_JOIN_TOKEN
   --traefik-api http://127.0.0.1:18082 --traefik-metrics http://127.0.0.1:18083/metrics
 ```
 
-打开 `http://127.0.0.1:7000` 初始化。开发 Traefik 使用 18080 / 18443；使用实际服务域名验收：
+Open `http://127.0.0.1:7000` to initialize the panel. Development Traefik uses ports 18080 / 18443. Check an actual service domain:
 
 ```sh
-curl -k --resolve '<服务实际域名>:18443:127.0.0.1' 'https://<服务实际域名>:18443/'
+curl -k --resolve '<actual-service-domain>:18443:127.0.0.1' 'https://<actual-service-domain>:18443/'
 ```
 
-`-k` 仅用于这里的 `--no-acme` 本地环境。前端单独开发：`cd web && pnpm dev`；无后端界面预览用 `pnpm dev:mock`。
+Use `-k` only for this local `--no-acme` environment. Run the frontend separately with `cd web && pnpm dev`, or use `pnpm dev:mock` for a UI preview without a backend.
 
 ```sh
 make test
@@ -113,46 +117,46 @@ pnpm screenshots
 pnpm e2e:real
 ```
 
-## 发布、升级和恢复
+## Releases, upgrades, and recovery
 
-- `v*` 标签触发发布流程：构建前端、Go 二进制和 SDK，发布签名产物到公开 R2；全部产物验证后才更新版本索引。详见 [R2 发布与 Homebrew](docs/R2-RELEASES.md) 和 [release.yml](.github/workflows/release.yml)。
-- 面板“更新”页从 R2 检查版本。面板升级后按批次更新 agent；开启可选组件的节点也应检查对应版本及运行状态。发布文件无需 GitHub Token，GitHub App / 私有镜像凭据不用于升级。
-- 安装器重跑会保留数据和设置；持久自定义参数放在 `/etc/berth/panel.env`、`agent.env` 的 `BERTH_*_EXTRA_ARGS`，不要只改安装器生成的基础参数行。
-- 升级前准备可验证的备份。控制面 SQLite、主密钥、CA 与应用数据卷是不同备份对象；控制面备份不等于数据库或业务卷备份。见 [恢复指南](docs/RECOVERY.md) 与 [计划迁移](docs/HANDOFF.md)。
+- A `v*` tag triggers the release workflow: it builds the frontend, Go binaries, and SDKs, publishes signed artifacts to public R2, and updates the version index only after all artifacts are verified. See [R2 releases and Homebrew](docs/R2-RELEASES.md) and [release.yml](.github/workflows/release.yml).
+- The panel's update page checks R2. After upgrading the panel, update agents in batches and verify any enabled optional components. Downloads need no GitHub token; GitHub App and private-registry credentials are not used for upgrades.
+- Rerunning the installer preserves data and settings. Persist custom arguments in `BERTH_*_EXTRA_ARGS` in `/etc/berth/panel.env` or `agent.env`, rather than editing only the generated base-argument lines.
+- Prepare verified backups before upgrading. Control-plane SQLite, the master key, the CA, and application data volumes are distinct backup targets. A control-plane backup is not a database or application-volume backup. See [Recovery](docs/RECOVERY.md) and [Planned migration](docs/HANDOFF.md).
 
-## 文档导航
+## Documentation
 
-| 文档 | 用途 |
+| Document | Purpose |
 |---|---|
-| [DEPLOYMENT](docs/DEPLOYMENT.md) | 面向人和 AI 的部署操作手册：域名、DNS、证书、节点、验证、排错 |
-| [PROJECT-HTTPS](docs/PROJECT-HTTPS.md) | 平台 / 组织 DNS Provider、共享、通配符与自动续期 |
-| [DNS-PROVIDERS-AND-DB-TLS](docs/DNS-PROVIDERS-AND-DB-TLS.md) | 数据库外部访问的平台证书与 DNS |
-| [ARCHITECTURE](docs/ARCHITECTURE.md)、[API](docs/API.md) | 当前架构与接口契约 |
-| [WORKERS](docs/WORKERS.md)、[PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Worker 与项目平台能力 |
-| [WAF](docs/WAF.md)、[ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | 可选 WAF、GitHub Actions 构建 |
-| [RECOVERY](docs/RECOVERY.md)、[HANDOFF](docs/HANDOFF.md) | 灾备、恢复和控制面迁移 |
-| [AGENTS](AGENTS.md) | 修改本仓库代码前的规则 |
+| [Deployment guide](docs/DEPLOYMENT.md) / [中文部署指南](docs/DEPLOYMENT.zh-CN.md) | Operations manual for people and AI: domains, DNS, certificates, nodes, verification, and troubleshooting |
+| [PROJECT-HTTPS](docs/PROJECT-HTTPS.md) | Platform / organization DNS providers, sharing, wildcards, and automatic renewal |
+| [DNS-PROVIDERS-AND-DB-TLS](docs/DNS-PROVIDERS-AND-DB-TLS.md) | Platform certificates and DNS for external database access |
+| [ARCHITECTURE](docs/ARCHITECTURE.md), [API](docs/API.md) | Current architecture and API contracts |
+| [WORKERS](docs/WORKERS.md), [PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Workers and project platform capabilities |
+| [WAF](docs/WAF.md), [ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | Optional WAF and GitHub Actions builds |
+| [RECOVERY](docs/RECOVERY.md), [HANDOFF](docs/HANDOFF.md) | Backups, recovery, and control-plane migration |
+| [AGENTS](AGENTS.md) | Rules for modifying this repository |
 
-## 目录
+## Repository layout
 
 ```text
-cmd/berth-panel, cmd/berth-agent   控制面与节点入口
-cmd/berth-waf, cmd/berth-moe       可选 WAF / JavaScript 运行时
-cli/                             独立终端客户端
-internal/core                    共享类型
-internal/panel                   API、存储、部署、路由、证书、调度与平台能力
-internal/agent                   容器、构建、网络、日志与运行时
-proto/agent/v1                   面板与 agent 的 gRPC 契约
-web/                             管理界面
-sdk/                             应用 SDK
-scripts/                         安装与发布工具
-docs/                            架构、部署与运维文档
+cmd/berth-panel, cmd/berth-agent   Control-plane and node entry points
+cmd/berth-waf, cmd/berth-moe       Optional WAF / JavaScript runtime
+cli/                             Standalone CLI
+internal/core                    Shared types
+internal/panel                   API, storage, deployment, routing, certificates, scheduling, capabilities
+internal/agent                   Containers, builds, networking, logs, runtime
+proto/agent/v1                   Panel-to-agent gRPC contract
+web/                             Management UI
+sdk/                             Application SDKs
+scripts/                         Installation and release tooling
+docs/                            Architecture, deployment, and operations documentation
 ```
 
-## 运行边界
+## Operational boundaries
 
-- 多入口 DNS 不自带健康检查；移除失效入口 IP 需要 DNS 或外部负载均衡。只有一个可写控制面，备用面板地址不会自动复制 SQLite。
-- 有状态服务不能靠删节点自动恢复数据；排空、下线迁移、移除节点的效果不同，先检查数据迁移和恢复方案。
-- gVisor 不可用时回退 runc，节点页会提示；它不代表整台主机已实现硬件级隔离。
-- Preview 回收不是备份，数据库备份只有在目标存储、计划和实际恢复均验证后才算可用。
-- 完整生产验收必须在目标服务器、真实 DNS/ACME、真实 GitHub App 和跨节点网络上进行；单元测试或 mock 面板不代替部署验证。
+- Multiple ingress DNS records do not provide health checks. DNS or an external load balancer must remove failed ingress IPs. There is one writable control plane; alternate panel addresses do not replicate SQLite.
+- Removing a node does not recover stateful data. Draining, retirement migration, and removal have different effects; check data migration and recovery plans first.
+- If gVisor is unavailable, the runtime falls back to runc and the node page indicates this. gVisor does not imply hardware-level isolation for the entire host.
+- Preview reclamation is not a backup. Database backups are usable only after the destination, schedule, and an actual restore have been verified.
+- Complete production acceptance requires the target servers, real DNS/ACME, a real GitHub App, and cross-node networking. Unit tests and a mock panel do not replace deployment verification.
