@@ -419,6 +419,10 @@ func (r *registry) nouns() []string {
 
 // help lists every command of a noun, or the nouns when noun is "".
 func (r *registry) help(w io.Writer, noun string) error {
+	if noun == "panel" {
+		fmt.Fprint(w, panelHelp)
+		return nil
+	}
 	if noun == "" {
 		fmt.Fprint(w, helpHeader)
 		fmt.Fprintln(w, "Command groups (berth help <group> lists its commands):")
@@ -476,6 +480,6 @@ func (r *registry) help(w io.Writer, noun string) error {
 		}
 		fmt.Fprintln(w, line)
 	}
-	fmt.Fprintln(w, "\nEvery command also takes --panel URL (or BERTH_PANEL) and --config-dir DIR (or BERTH_CONFIG_DIR).")
+	fmt.Fprintln(w, "\nEvery command also takes --panel URL (or BERTH_PANEL; otherwise uses the saved default) and --config-dir DIR (or BERTH_CONFIG_DIR).")
 	return nil
 }

@@ -3,11 +3,14 @@ package cli
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -25,16 +28,83 @@ func (s store) path(panel string) string {
 	return filepath.Join(s.dir, fmt.Sprintf("%x.json", sha256.Sum256([]byte(panel))))
 }
 
+var (
+	errNoSavedPanel   = errors.New("no saved panel; run berth login --panel <URL>")
+	errMultiplePanels = errors.New("multiple saved panels; run berth panel list, then berth panel use <URL> once to save a default")
+)
+
+func (s store) savedPanel() (string, error) {
+	panels, err := s.savedPanels()
+	if err != nil {
+		return "", err
+	}
+	switch len(panels) {
+	case 0:
+		return "", errNoSavedPanel
+	case 1:
+		return panels[0], nil
+	default:
+		return "", errMultiplePanels
+	}
+}
+
+func (s store) savedPanels() ([]string, error) {
+	if err := privateDir(s.dir); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	entries, err := os.ReadDir(s.dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var panels []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		hash, err := hex.DecodeString(strings.TrimSuffix(name, ".json"))
+		if err != nil || len(hash) != sha256.Size {
+			continue
+		}
+		path := filepath.Join(s.dir, name)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		b, err = unseal(b)
+		var c credentials
+		if err != nil || json.Unmarshal(b, &c) != nil {
+			return nil, errors.New("cannot read saved panel; use --panel <URL> with berth logout --local to reset credentials")
+		}
+		panel, err := normalizePanel(c.Panel)
+		if err != nil || panel != c.Panel || s.path(panel) != path || c.Token == nil || c.Token.AccessToken == "" {
+			return nil, errors.New("invalid saved panel; use --panel <URL> with berth logout --local to reset credentials")
+		}
+		panels = append(panels, panel)
+	}
+	sort.Strings(panels)
+	return panels, nil
+}
+
 // An OS lock covers the entire read/refresh/write transaction. Refresh-token reuse revokes
 // the server grant, so independent CLI processes must never rotate the same token.
 func (s store) lock(ctx context.Context, panel string) (func(), error) {
+	return s.lockFile(ctx, s.path(panel)+".lock")
+}
+
+func (s store) lockFile(ctx context.Context, path string) (func(), error) {
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return nil, err
 	}
 	if err := privateDir(s.dir); err != nil {
 		return nil, err
 	}
-	path := s.path(panel) + ".lock"
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -79,7 +149,11 @@ func (s store) save(c *credentials) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(s.dir, ".credentials-*")
+	return s.writeFile(s.path(c.Panel), b)
+}
+
+func (s store) writeFile(path string, b []byte) error {
+	f, err := os.CreateTemp(s.dir, ".berth-*")
 	if err != nil {
 		return err
 	}
@@ -94,5 +168,5 @@ func (s store) save(c *credentials) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), s.path(c.Panel))
+	return os.Rename(f.Name(), path)
 }

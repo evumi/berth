@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -27,6 +26,7 @@ Session:
   login        Sign in with browser PKCE, or --device for headless machines
   logout       Revoke the current CLI grant and remove saved credentials
   whoami       Show your account and authorized organizations
+  panel        List saved panels, show the default, or switch with panel use <URL>
   api          Call a relative /api/v1 path (JSON output)
   sql          Run SQL on a database service: one statement, a file, stdin or a prompt
   self-update  Install the latest signed CLI release (--check, --version)
@@ -38,12 +38,13 @@ Shortcuts: projects, services, environments, deploy, logs, ssh, nodes, templates
 
 const helpFooter = `
 Common flags (after the command):
-  --panel URL       Panel origin (or BERTH_PANEL)
+  --panel URL       Override the saved default for this command (or BERTH_PANEL)
   --config-dir DIR  Credential directory (or BERTH_CONFIG_DIR)
   --org, --project, --service, --env take defaults from BERTH_ORG, BERTH_PROJECT, BERTH_SERVICE, BERTH_ENV.
 
 Examples:
   berth login --panel https://berth.example.com
+  berth panel use https://berth.example.com
   berth projects --org org_example
   berth deploy --org org_example --service svc_example --env env_example --wait
   berth logs --org org_example --service svc_example --env env_example --follow --plain
@@ -74,6 +75,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		return nil
 	}
 	currentVersion = version
+	if args[0] == "panel" {
+		return panelCommand(ctx, args[1:], out, errOut)
+	}
 	if args[0] == "self-update" {
 		// Talks to GitHub only: no panel, no credentials.
 		fs := flag.NewFlagSet("self-update", flag.ContinueOnError)
@@ -103,7 +107,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL")
+	panel := fs.String("panel", os.Getenv("BERTH_PANEL"), "Panel origin URL (default: BERTH_PANEL or saved default)")
 	dir := fs.String("config-dir", os.Getenv("BERTH_CONFIG_DIR"), "Credential directory")
 	var device, local bool
 	var scope, deviceName, path, method, data string
@@ -142,18 +146,20 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	if fs.NArg() != 0 {
 		return errors.New("unexpected positional arguments; use command flags")
 	}
+	s, err := configStore(*dir)
+	if err != nil {
+		return err
+	}
+	if *panel == "" {
+		*panel, err = s.defaultPanel(ctx)
+		if err != nil {
+			return err
+		}
+	}
 	normalized, err := normalizePanel(*panel)
 	if err != nil {
 		return err
 	}
-	if *dir == "" {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			return err
-		}
-		*dir = filepath.Join(base, "berth")
-	}
-	s := store{dir: *dir}
 	h := transport()
 	if in == nil || (in.spec.out != outSSE && in.spec.out != outTerminal && !in.wait) {
 		// A stream, a shell or a followed deployment has no natural end; everything else is bounded.
@@ -165,6 +171,10 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	case "sql":
 		return sqlCommand(ctx, s, normalized, h, sqlo, out, errOut)
 	case "login":
+		// Migrate the old login before adding another one, preserving its default.
+		if err := s.initializeDefault(ctx); err != nil {
+			return err
+		}
 		scopes := defaultScopes
 		if scope != "" {
 			scopes = append([]string{"openid", "offline_access"}, strings.Fields(strings.ReplaceAll(scope, ",", " "))...)
@@ -198,6 +208,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		}
 		if err = s.save(&c); err != nil {
 			return err
+		}
+		if err := s.initializeDefault(ctx); err != nil {
+			return fmt.Errorf("login saved, but could not save default panel; use berth panel use <URL>: %w", err)
 		}
 		fmt.Fprintf(out, "Signed in to %s\n", normalized)
 		return nil

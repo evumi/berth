@@ -34,10 +34,37 @@ berth login --panel https://berth.example.com --device
 
 Open the printed verification URL on another device and enter the displayed code. Both flows time out after ten minutes and can be canceled with Ctrl-C. `--name` sets the machine label. `--scopes` accepts comma- or space-separated permissions; the browser consent page remains the final authority. High-risk permissions are not requested by default.
 
-Set the panel for later commands:
+The first login becomes the persisted default panel. Later commands reuse it without
+`--panel`, including in new terminals. Logging in to another panel does not change the default.
 
 ```bash
-export BERTH_PANEL=https://berth.example.com
+berth panel list                              # saved logins; current marks the default
+berth panel use https://other.example.com     # switch once, remember for later commands
+berth panel current                           # show the saved default
+```
+
+The selection is stored as `current_panel` in `config.json` in the CLI configuration directory,
+separately from per-panel credentials. On macOS this is
+`~/Library/Application Support/berth/config.json`; all panel commands accept `--config-dir`
+or `BERTH_CONFIG_DIR`. The file is written atomically with mode 0600 and configuration writes
+are serialized across CLI processes.
+
+**Upgrading an existing installation:** existing credentials are reused without signing in
+again. If there is one old login and no configuration, the CLI automatically saves that panel
+as the default. If there are multiple old logins, run `panel list` and `panel use <URL>` once;
+the CLI does not guess. A saved default stays selected until you explicitly switch it, even
+after logout; commands then ask you to sign in, rather than falling back to another panel.
+
+The precedence for ordinary commands is `--panel`, then `BERTH_PANEL`, then the saved default.
+Neither a one-off `--panel` nor the environment changes the saved selection. `panel current`
+shows the persisted selection; `panel use` warns if `BERTH_PANEL` still overrides it.
+Unset that environment variable to follow the saved default (`set -eU BERTH_PANEL` for a
+fish universal variable, or `unset BERTH_PANEL` in bash/zsh).
+
+Optional overrides and resource defaults:
+
+```bash
+export BERTH_PANEL=https://berth.example.com  # optional panel override
 export BERTH_ORG=org_example        # optional defaults, also BERTH_PROJECT, BERTH_SERVICE, BERTH_ENV
 ```
 
