@@ -202,8 +202,8 @@ jobs:
       run: |
         set -eu
         python3 -m unittest discover -s scripts/ci -p 'test_*.py'
-        published_at=$(gh release view "$TAG" --json publishedAt -q .publishedAt)
-        python3 scripts/ci/publish-r2.py dist "$TAG" --published-at "$published_at"
+        gh release view "$TAG" --json tagName,isDraft,publishedAt,body,url > release-metadata.json
+        python3 scripts/ci/publish-r2.py dist "$TAG" --published-at "$(jq -r .publishedAt release-metadata.json)" --release-metadata release-metadata.json
       if: startsWith(github.ref, 'refs/tags/v')
     - uses: actions/setup-node@v5
       with:

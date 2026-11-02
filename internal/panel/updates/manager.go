@@ -453,7 +453,8 @@ func (m *Manager) fetch(ctx context.Context, st Settings) (fetchResult, error) {
 	if err != nil {
 		return fetchResult{}, err
 	}
-	res := fetchResult{latest: rel.Tag}
+	res := fetchResult{latest: rel.Tag, release: rel}
+	_, res.signed = rel.Assets[SigAsset]
 	if !selfupdate.Newer(rel.Tag, m.cfg.Version) {
 		return res, nil
 	}
@@ -461,8 +462,7 @@ func (m *Manager) fetch(ctx context.Context, st Settings) (fetchResult, error) {
 		res.publishing = true
 		return res, nil
 	}
-	res.available, res.release = true, rel
-	_, res.signed = rel.Assets[SigAsset]
+	res.available = true
 	return res, nil
 }
 
@@ -580,7 +580,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 	if c.err != nil {
 		s.Error, s.ErrorCode = c.err.Msg, c.err.Code
 	}
-	if c.release != nil && s.Available {
+	if c.release != nil && c.err == nil && !s.Dev {
 		s.Notes, s.ReleaseURL, s.PublishedAt = c.release.Body, c.release.HTMLURL, c.release.PublishedAt
 	}
 	nodes, err := m.d.Nodes.ListNodes(ctx)

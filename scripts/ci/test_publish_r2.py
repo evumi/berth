@@ -79,6 +79,30 @@ class PublishTests(unittest.TestCase):
                                                  dict(name='SHA256SUMS', size=64)])
         self.assertEqual(mod.channel_manifest(manifest)['assets'], [dict(name='SHA256SUMS', size=64)])
         self.assertEqual(len(manifest['assets']), 2)
+    def test_notes_backfill_preserves_immutable_release(self):
+        old = FakePublisher()
+        self.publish(old)
+        metadata = dict(tagName=self.tag, publishedAt='2026-10-31T00:00:00Z', isDraft=False,
+                        body='## 修复\n\n- 保留 `更新说明`\n<script>literal</script>\n',
+                        url='https://github.com/evumi/berth/releases/tag/' + self.tag)
+        p = FakePublisher(current=self.tag)
+        mod.publish(p, self.directory, self.tag, metadata['publishedAt'], metadata)
+        channel = json.loads(p.files['latest.json'])
+        self.assertEqual(channel['body'], metadata['body'])
+        self.assertEqual(channel['html_url'], metadata['url'])
+        for key, value in old.files.items():
+            if key != 'latest.json':
+                self.assertEqual(p.files[key], value)
+    def test_wrong_notes_metadata_fails_before_upload(self):
+        base = dict(tagName=self.tag, publishedAt='2026-10-31T00:00:00Z', isDraft=False,
+                    body='notes', url='https://github.com/evumi/berth/releases/tag/' + self.tag)
+        for change in [dict(tagName='v9.0.0'), dict(publishedAt='wrong'), dict(isDraft=True),
+                       dict(body=None), dict(url='javascript:alert(1)'), dict(url='https://user@example.com')]:
+            with self.subTest(change=change):
+                p = FakePublisher()
+                with self.assertRaises(ValueError):
+                    mod.publish(p, self.directory, self.tag, base['publishedAt'], dict(base, **change))
+                self.assertEqual(p.events, [])
     def test_prerelease_channel_uses_compatible_manifest(self):
         # Exercise next.json through the publisher, including archive names with a suffix.
         old_tag, self.tag = self.tag, 'v1.2.3-rc.1'

@@ -23,6 +23,8 @@ type publicManifest struct {
 	Tag         string    `json:"tag_name"`
 	PublishedAt time.Time `json:"published_at"`
 	Prerelease  bool      `json:"prerelease"`
+	Body        string    `json:"body"`
+	HTMLURL     string    `json:"html_url"`
 	Assets      []struct {
 		Name string `json:"name"`
 		Size int64  `json:"size"`
@@ -86,7 +88,11 @@ func (c *Client) publicManifest(ctx context.Context, path, tag string) (*Release
 	if doc.Schema != 1 || !ok || v.String() != doc.Tag || tag != "" && doc.Tag != tag || doc.Prerelease != v.Prerelease() {
 		return nil, &CheckError{Code: CodeInvalidManifest, Msg: "release source: invalid version manifest"}
 	}
-	r := &Release{Tag: doc.Tag, Prerelease: doc.Prerelease, PublishedAt: doc.PublishedAt, Assets: map[string]Asset{}}
+	r := &Release{Tag: doc.Tag, Prerelease: doc.Prerelease, PublishedAt: doc.PublishedAt, Body: doc.Body, Assets: map[string]Asset{}}
+	// This is a display link only; artifact URLs always come from the configured source.
+	if u, err := url.Parse(doc.HTMLURL); err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil {
+		r.HTMLURL = doc.HTMLURL
+	}
 	for _, a := range doc.Assets {
 		if !publicAssetName(doc.Tag, a.Name) || a.Size <= 0 || a.Size > maxTarball {
 			return nil, &CheckError{Code: CodeInvalidManifest, Msg: "release source: invalid asset"}

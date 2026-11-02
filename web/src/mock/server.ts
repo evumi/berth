@@ -1909,6 +1909,7 @@ if (updMode === 'downloading' || updMode === 'download_failed') {
   }
 }
 if (updMode === 'uptodate') Object.assign(U, { latest: U.current, available: false, notes: '' })
+if (updMode === 'current_notes') Object.assign(U, { current: U.latest, available: false })
 if (updMode === 'publishing') Object.assign(U, { available: false, publishing: true })
 if (updMode === 'unsigned') Object.assign(U, { signed: false })
 if (updMode === 'dev') Object.assign(U, { current: 'dev', dev: true, available: false })

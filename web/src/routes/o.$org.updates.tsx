@@ -121,6 +121,7 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
   })
   const errKey = updateErrorKey(s.error_code)
   const checkState = updateCheckState(s)
+  const showNotes = !s.dev && checkState !== 'error' && (s.available || s.publishing || !!s.notes)
   const latestBadge = s.dev ? null : checkState === 'error' ? (
     <Badge tone="warn">
       <CircleAlert />
@@ -166,7 +167,7 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
           </>
         }
       />
-      <CardBody className={cn('grid min-w-0 gap-8 p-5', (s.available || s.publishing) && !s.dev && '@[56rem]/updates:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]')}>
+      <CardBody className={cn('grid min-w-0 gap-8 p-5', showNotes && '@[56rem]/updates:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]')}>
         <div className="flex min-w-0 flex-col gap-4">
           <dl className="flex min-w-0 flex-col divide-y divide-border-light" data-testid="update-versions">
             <VersionTile label={t.updates.current} value={fmtVersion(s.current)} badge={s.dev ? <Badge tone="warn">{t.updates.devBuild}</Badge> : null} />
@@ -199,7 +200,7 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
           )}
           {s.available && !s.signed && <Callout tone="warn" title={t.updates.unsigned}>{t.updates.unsignedHint}</Callout>}
         </div>
-        {(s.available || s.publishing) && !s.dev && (
+        {showNotes && (
           <section aria-label={t.updates.notes} className="flex min-w-0 flex-col gap-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h4 className="text-base font-medium text-title">

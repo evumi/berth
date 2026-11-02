@@ -50,6 +50,13 @@ Optional component binaries remain uploaded, signed and listed in the full versi
 names. Re-running the mirror for the current tag repairs the mutable channel without
 changing any immutable versioned bytes.
 
+The release and mirror workflows copy GitHub Release Markdown (`body`) and its HTTPS
+page (`html_url`) into the mutable channel via `--release-metadata`. The JSON file must
+match the published tag and timestamp and must not describe a draft. Notes are display
+metadata, not download URLs. They can be edited or backfilled by rerunning the mirror;
+immutable versioned manifests and signed binaries retain their original bytes. Panels
+read notes from R2 without contacting GitHub. Older panels ignore these optional fields.
+
 Older releases may omit the entire six-platform CLI set; a partial CLI set or missing panel/agent/installer files is rejected.
 
 Before releasing the first R2-enabled panel, mirror at least the current stable release

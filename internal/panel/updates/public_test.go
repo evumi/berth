@@ -61,6 +61,50 @@ func publicDocument(rel fakeRelease) map[string]any {
 	return map[string]any{"schema": 1, "tag_name": rel.tag, "prerelease": strings.Contains(rel.tag, "-"), "assets": assets, "published_at": "2026-10-31T00:00:00Z"}
 }
 
+func TestPublicReleaseNotesReachStatus(t *testing.T) {
+	const notes = "## 修复\n\n- 保留 `更新说明`\n<script>literal text</script>\n"
+	const page = "https://github.com/evumi/berth/releases/tag/v0.0.2"
+	for _, current := range []string{"v0.0.1", "v0.0.2"} {
+		t.Run(current, func(t *testing.T) {
+			f := newMgr(t, current)
+			doc := publicDocument(buildRelease(t, "v0.0.2", &f.key, f.panelBin))
+			doc["body"], doc["html_url"] = notes, page
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/latest.json" || r.Header.Get("Authorization") != "" {
+					t.Errorf("unexpected request: %s", r.URL.Path)
+				}
+				json.NewEncoder(w).Encode(doc)
+			}))
+			defer srv.Close()
+			f.m.client.ReleaseURL, f.m.client.HTTP = srv.URL, srv.Client()
+			st := f.m.Check(context.Background())
+			if st.Error != "" || st.Notes != notes || st.ReleaseURL != page || st.PublishedAt.IsZero() || st.Available != (current == "v0.0.1") {
+				t.Fatalf("lost release metadata: %+v", st)
+			}
+		})
+	}
+}
+
+func TestPublicReleaseDisplayLink(t *testing.T) {
+	for _, link := range []string{"", "javascript:alert(1)", "http://example.com", "https://user@example.com", "https://example.com/releases/v1.0.0"} {
+		t.Run(link, func(t *testing.T) {
+			doc := publicDocument(fakeRelease{tag: "v1.0.0"})
+			doc["body"], doc["html_url"] = "notes", link
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(doc) }))
+			defer srv.Close()
+			c := Client{ReleaseURL: srv.URL, HTTP: srv.Client()}
+			r, err := c.Release(context.Background(), "v1.0.0")
+			want := ""
+			if link == "https://example.com/releases/v1.0.0" {
+				want = link
+			}
+			if err != nil || r.Body != "notes" || r.HTMLURL != want {
+				t.Fatalf("display metadata: %+v %v", r, err)
+			}
+		})
+	}
+}
+
 func TestPublicUpgradeWithoutGitHubCredentials(t *testing.T) {
 	f := newMgr(t, "v0.0.1")
 	rel := buildRelease(t, "v0.0.2", &f.key, f.panelBin)

@@ -127,7 +127,22 @@ class Publisher:
             raise ValueError('Public download verification failed: ' + key)
 
 
-def publish(publisher, directory, tag, published_at):
+def release_notes(metadata, tag, published_at):
+    if metadata is None:
+        return {}
+    if not isinstance(metadata, dict) or metadata.get('tagName') != tag or metadata.get('publishedAt') != published_at or metadata.get('isDraft') is not False:
+        raise ValueError('Release metadata must match the published tag and timestamp')
+    body, url = metadata.get('body'), metadata.get('url')
+    if not isinstance(body, str) or not isinstance(url, str):
+        raise ValueError('Release notes and URL must be strings')
+    u = urlsplit(url)
+    if u.scheme != 'https' or not u.hostname or u.username is not None:
+        raise ValueError('Release page must be an HTTPS URL without credentials')
+    return dict(body=body, html_url=url)
+
+
+def publish(publisher, directory, tag, published_at, metadata=None):
+    notes = release_notes(metadata, tag, published_at)
     names = prepare(directory, tag)
     channel = 'latest.json' if version(tag)[1] else 'next.json'
     current = publisher.read(channel)
@@ -146,7 +161,9 @@ def publish(publisher, directory, tag, published_at):
         # serializes normal releases and recovery/backfill jobs.
         if current is None or version(tag) >= version(current['tag_name']):
             channel_meta = Path(d) / channel
-            channel_meta.write_text(json.dumps(channel_manifest(manifest), sort_keys=True, indent=2) + '\n')
+            # Notes can be edited or backfilled without rewriting immutable artifacts or
+            # versioned manifests. Old updaters ignore these optional display fields.
+            channel_meta.write_text(json.dumps(dict(channel_manifest(manifest), **notes), sort_keys=True, indent=2) + '\n')
             publisher.put(channel, channel_meta, immutable=False)
             publisher.verify(channel, channel_meta)
     print('Verified public release:', tag)
@@ -157,5 +174,7 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('tag')
     parser.add_argument('--published-at', required=True)
+    parser.add_argument('--release-metadata', type=Path, help='GitHub Release JSON with tagName, publishedAt, isDraft, body and url')
     args = parser.parse_args()
-    publish(Publisher(), args.directory, args.tag, args.published_at)
+    metadata = json.loads(args.release_metadata.read_text()) if args.release_metadata else None
+    publish(Publisher(), args.directory, args.tag, args.published_at, metadata)

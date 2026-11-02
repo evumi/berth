@@ -36,8 +36,8 @@ jobs:
           tag="$REQUESTED_TAG"
           if [ -z "$tag" ]; then tag=$(gh release view --json tagName -q .tagName); fi
           python3 -c 'import runpy,sys; runpy.run_path("scripts/ci/publish-r2.py")["version"](sys.argv[1])' "$tag"
-          gh release view "$tag" --json isDraft,publishedAt > release.json
+          gh release view "$tag" --json tagName,isDraft,publishedAt,body,url > release.json
           test "$(jq -r .isDraft release.json)" = false
           gh release download "$tag" --dir dist
           python3 -m unittest discover -s scripts/ci -p 'test_*.py'
-          python3 scripts/ci/publish-r2.py dist "$tag" --published-at "$(jq -r .publishedAt release.json)"
+          python3 scripts/ci/publish-r2.py dist "$tag" --published-at "$(jq -r .publishedAt release.json)" --release-metadata release.json

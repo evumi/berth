@@ -572,7 +572,7 @@ Status:
   available: true,              // latest > current and its manifest has every required asset
   publishing: false,            // the release manifest is incomplete ("发布中")
   signed: true,                 // the release has SHA256SUMS.minisig
-  notes: "markdown text",       // release body (untrusted text; render as plain text)
+  notes: "markdown text",       // latest channel body from R2, including when already current (untrusted text)
   release_url: "https://github.com/<repo>/releases/tag/v0.0.3",
   published_at: "...",
   checked_at: "...", next_check_at: "...",
@@ -603,7 +603,10 @@ Transfers have a two-hour budget per asset, reconnect after 90 seconds without d
 at most four attempts. Resume applies within the current upgrade attempt, not across panel
 restarts or a manually restarted upgrade. Signature and checksum verification still follow.
 `settings.release_base_url` identifies the public HTTPS release source. Checks and downloads
-never consult GitHub credentials. `/updates/token` and `/updates/github-installations` are
+never consult GitHub credentials. Release notes and the HTTPS release-page link are optional
+R2 channel metadata. They remain available after upgrading to the channel version; missing
+fields in older manifests are accepted. Markdown is rendered as escaped text, never HTML.
+`/updates/token` and `/updates/github-installations` are
 removed (404), and `app_installation_id` is no longer accepted in settings. Migration 0050
 clears old stored upgrade credentials. Agents fetch verified binaries from `/downloads/`.
 

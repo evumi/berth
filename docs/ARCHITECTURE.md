@@ -2208,7 +2208,11 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   Channel `assets` retain the original R2 updater allowlist so older panels can upgrade.
   Optional components (WAF/Moe) remain in the full immutable `<tag>/release.json` and signed
   checksums; their managers read that versioned manifest. Invalid metadata reports
-  `invalid_manifest`, separately from network failures.
+  `invalid_manifest`, separately from network failures. Channel metadata also carries optional
+  `body` (Markdown) and `html_url` (HTTPS display link), copied from the published GitHub
+  Release during publication. The panel reads them from R2 only and retains the latest
+  channel notes after an upgrade. Notes never select artifact download URLs; versioned
+  manifests and signed assets remain immutable when channel notes are refreshed.
   Download paths are derived locally as `<root>/<tag>/<asset>`; metadata cannot redirect
   downloads to another host. HTTPS and same-origin redirects
   are required, with no cookies or authorization. Incomplete manifests show publishing;
