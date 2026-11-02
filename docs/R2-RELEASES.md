@@ -5,7 +5,7 @@ public installation artifacts. Its custom domain is `releases.evumi.dev` and the
 Berth prefix is `berth`. Do not upload backups, source archives, logs or credentials.
 
 ```
-berth/latest.json                    stable manifest, Cache-Control: no-store
+berth/latest.json                    compatible stable manifest, Cache-Control: no-store
 berth/next.json                      prerelease manifest, Cache-Control: no-store
 berth/vX.Y.Z/release.json            immutable schema-1 manifest
 berth/vX.Y.Z/SHA256SUMS
@@ -44,6 +44,12 @@ Use **Mirror existing release to R2** (`mirror-releases.yml`) with an existing t
 backfill or recover without building, tagging or deploying. Empty input selects the
 latest stable GitHub Release. Backfills never downgrade latest/next. Run publication
 through these workflows so the shared concurrency group serializes promotion.
+Channel manifests list only the original panel/agent/archive/CLI/installer/checksum assets.
+Optional component binaries remain uploaded, signed and listed in the full versioned
+`release.json`; never add them to the channel allowlist, since old updaters reject unknown
+names. Re-running the mirror for the current tag repairs the mutable channel without
+changing any immutable versioned bytes.
+
 Older releases may omit the entire six-platform CLI set; a partial CLI set or missing panel/agent/installer files is rejected.
 
 Before releasing the first R2-enabled panel, mirror at least the current stable release

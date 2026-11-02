@@ -10,9 +10,10 @@ import (
 
 // Check errors, as error_code in the status.
 const (
-	CodeNotFound    = "not_found"
-	CodeRateLimited = "rate_limited"
-	CodeNetwork     = "network"
+	CodeNotFound        = "not_found"
+	CodeRateLimited     = "rate_limited"
+	CodeNetwork         = "network"
+	CodeInvalidManifest = "invalid_manifest"
 )
 
 // CheckError is a failed check with a code the UI translates. Messages never contain the token.

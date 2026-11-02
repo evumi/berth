@@ -1138,7 +1138,7 @@ export type UpgradeState =
   | 'done'
   | 'failed'
 
-export type UpdateErrorCode = 'token_missing' | 'token_invalid' | 'app_unavailable' | 'app_ambiguous' | 'repo_unavailable' | 'not_found' | 'rate_limited' | 'network' | ''
+export type UpdateErrorCode = 'token_missing' | 'token_invalid' | 'app_unavailable' | 'app_ambiguous' | 'repo_unavailable' | 'not_found' | 'rate_limited' | 'invalid_manifest' | 'network' | ''
 
 export type NodeUpdateState = 'current' | 'pending' | 'updating' | 'failed' | 'manual' | 'offline'
 

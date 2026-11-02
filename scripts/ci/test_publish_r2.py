@@ -13,10 +13,12 @@ spec.loader.exec_module(mod)
 class FakePublisher:
     def __init__(self, current=None, fail=None):
         self.current, self.fail, self.events = current, fail, []
+        self.files = {}
     def read(self, key):
         return json.dumps({'tag_name': self.current}).encode() if self.current else None
     def put(self, key, path, immutable=True):
         self.events.append(('put', key))
+        self.files[key] = path.read_bytes()
     def verify(self, key, path):
         self.events.append(('verify', key))
         if key == self.fail:
@@ -51,6 +53,43 @@ class PublishTests(unittest.TestCase):
         p = FakePublisher(current='v1.2.4')
         self.publish(p)
         self.assertFalse(any(key == 'latest.json' for _, key in p.events))
+    def test_current_release_repair_preserves_full_manifest_and_signed_bytes(self):
+        # Include every original CLI platform, as well as both new component pairs.
+        names = [f'berth-{s}-{a}' + ('.exe' if s == 'windows' else '')
+                 for s in ('linux', 'darwin', 'windows') for a in ('amd64', 'arm64')]
+        components = [f'berth-{c}-linux-{a}' for c in ('waf', 'moe') for a in ('amd64', 'arm64')]
+        for name in names + components:
+            (self.directory / name).write_bytes(name.encode())
+            with (self.directory / 'SHA256SUMS').open('a') as f:
+                f.write(hashlib.sha256(name.encode()).hexdigest() + '  ' + name + '\n')
+        (self.directory / 'SHA256SUMS.minisig').write_bytes(b'unchanged signature')
+        all_names = mod.prepare(self.directory, self.tag)
+        original = dict(schema=1, tag_name=self.tag, published_at='2026-10-31T00:00:00Z', prerelease=False,
+                        assets=[dict(name=n, size=(self.directory / n).stat().st_size) for n in all_names])
+        p = FakePublisher(current=self.tag)
+        self.publish(p)
+        self.assertEqual(p.files[self.tag + '/release.json'], (json.dumps(original, sort_keys=True, indent=2) + '\n').encode())
+        channel = json.loads(p.files['latest.json'])
+        self.assertEqual(channel['assets'], [a for a in original['assets'] if a['name'] not in components])
+        for name in all_names:
+            self.assertEqual(p.files[self.tag + '/' + name], (self.directory / name).read_bytes())
+        self.assertEqual(p.events[-2:], [('put', 'latest.json'), ('verify', 'latest.json')])
+    def test_future_components_do_not_expand_channel_contract(self):
+        manifest = dict(tag_name=self.tag, assets=[dict(name='berth-future-linux-amd64', size=123),
+                                                 dict(name='SHA256SUMS', size=64)])
+        self.assertEqual(mod.channel_manifest(manifest)['assets'], [dict(name='SHA256SUMS', size=64)])
+        self.assertEqual(len(manifest['assets']), 2)
+    def test_prerelease_channel_uses_compatible_manifest(self):
+        # Exercise next.json through the publisher, including archive names with a suffix.
+        old_tag, self.tag = self.tag, 'v1.2.3-rc.1'
+        for arch in ('amd64', 'arm64'):
+            (self.directory / f'berth_{old_tag}_linux_{arch}.tar.gz').rename(self.directory / f'berth_{self.tag}_linux_{arch}.tar.gz')
+        sums = self.directory / 'SHA256SUMS'
+        sums.write_text(sums.read_text().replace(old_tag, self.tag))
+        p = FakePublisher()
+        self.publish(p)
+        self.assertNotIn('latest.json', p.files)
+        self.assertTrue(json.loads(p.files['next.json'])['prerelease'])
     def test_tampering_fails_before_any_upload(self):
         (self.directory / 'install.sh').write_text('tampered')
         p = FakePublisher()

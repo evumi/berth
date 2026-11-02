@@ -2204,8 +2204,13 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   once per 30 s), the panel reads `latest.json`; prerelease opt-in also reads `next.json`
   and selects the newer semver. No npm or GitHub request or credential is needed.
   Schema-1 manifests contain `tag_name`, `prerelease`, `published_at` and an allowlist of
-  asset names/sizes. Download paths are derived locally as `<root>/<tag>/<asset>`;
-  metadata cannot redirect downloads to another host. HTTPS and same-origin redirects
+  asset names/sizes.
+  Channel `assets` retain the original R2 updater allowlist so older panels can upgrade.
+  Optional components (WAF/Moe) remain in the full immutable `<tag>/release.json` and signed
+  checksums; their managers read that versioned manifest. Invalid metadata reports
+  `invalid_manifest`, separately from network failures.
+  Download paths are derived locally as `<root>/<tag>/<asset>`; metadata cannot redirect
+  downloads to another host. HTTPS and same-origin redirects
   are required, with no cookies or authorization. Incomplete manifests show publishing;
   malformed/unreachable sources show errors, with no silent GitHub fallback.
   Existing signature, checksum, explicit unsigned consent, rollback and agent rollout

@@ -31,6 +31,18 @@ def digest(path):
     return h.hexdigest()
 
 
+def channel_manifest(manifest):
+    # Freeze the channel allowlist at the first R2 updater's contract. Old panels
+    # reject unknown assets; optional components use the full versioned manifest.
+    tag = manifest['tag_name']
+    names = {'install.sh', 'SHA256SUMS', 'SHA256SUMS.minisig'}
+    for arch in ('amd64', 'arm64'):
+        names.update((f'berth_{tag}_linux_{arch}.tar.gz', f'berth-panel-linux-{arch}', f'berth-agent-linux-{arch}'))
+        for system in ('linux', 'darwin', 'windows'):
+            names.add(f'berth-{system}-{arch}' + ('.exe' if system == 'windows' else ''))
+    return dict(manifest, assets=[a for a in manifest['assets'] if a['name'] in names])
+
+
 def prepare(directory, tag):
     version(tag)
     names = {'install.sh'}
@@ -133,8 +145,10 @@ def publish(publisher, directory, tag, published_at):
         # Backfills never roll a channel backward. A single workflow concurrency group
         # serializes normal releases and recovery/backfill jobs.
         if current is None or version(tag) >= version(current['tag_name']):
-            publisher.put(channel, meta, immutable=False)
-            publisher.verify(channel, meta)
+            channel_meta = Path(d) / channel
+            channel_meta.write_text(json.dumps(channel_manifest(manifest), sort_keys=True, indent=2) + '\n')
+            publisher.put(channel, channel_meta, immutable=False)
+            publisher.verify(channel, channel_meta)
     print('Verified public release:', tag)
 
 

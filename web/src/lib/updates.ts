@@ -48,7 +48,7 @@ export function validWindowTime(s: string): boolean {
   return HHMM.test(s.trim())
 }
 
-const ERROR_CODES: readonly UpdateErrorCode[] = ['token_missing', 'token_invalid', 'app_unavailable', 'app_ambiguous', 'repo_unavailable', 'not_found', 'rate_limited', 'network']
+const ERROR_CODES: readonly UpdateErrorCode[] = ['token_missing', 'token_invalid', 'app_unavailable', 'app_ambiguous', 'repo_unavailable', 'not_found', 'rate_limited', 'invalid_manifest', 'network']
 /** Known error codes map to friendly text; anything else falls back to the server's message. */
 export function updateErrorKey(code: string | undefined): Exclude<UpdateErrorCode, ''> | 'other' {
   return code && (ERROR_CODES as readonly string[]).includes(code) ? (code as Exclude<UpdateErrorCode, ''>) : 'other'

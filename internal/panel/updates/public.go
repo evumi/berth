@@ -76,20 +76,23 @@ func (c *Client) publicManifest(ctx context.Context, path, tag string) (*Release
 	defer resp.Body.Close()
 	var doc publicManifest
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMeta+1))
-	if err != nil || len(data) > maxMeta || json.Unmarshal(data, &doc) != nil {
-		return nil, &CheckError{Code: CodeNetwork, Msg: "release source: malformed manifest"}
+	if err != nil {
+		return nil, safeRequestError("release source", err)
+	}
+	if len(data) > maxMeta || json.Unmarshal(data, &doc) != nil {
+		return nil, &CheckError{Code: CodeInvalidManifest, Msg: "release source: malformed manifest"}
 	}
 	v, ok := selfupdate.Parse(doc.Tag)
 	if doc.Schema != 1 || !ok || v.String() != doc.Tag || tag != "" && doc.Tag != tag || doc.Prerelease != v.Prerelease() {
-		return nil, &CheckError{Code: CodeNetwork, Msg: "release source: invalid version manifest"}
+		return nil, &CheckError{Code: CodeInvalidManifest, Msg: "release source: invalid version manifest"}
 	}
 	r := &Release{Tag: doc.Tag, Prerelease: doc.Prerelease, PublishedAt: doc.PublishedAt, Assets: map[string]Asset{}}
 	for _, a := range doc.Assets {
 		if !publicAssetName(doc.Tag, a.Name) || a.Size <= 0 || a.Size > maxTarball {
-			return nil, &CheckError{Code: CodeNetwork, Msg: "release source: invalid asset"}
+			return nil, &CheckError{Code: CodeInvalidManifest, Msg: "release source: invalid asset"}
 		}
 		if _, exists := r.Assets[a.Name]; exists {
-			return nil, &CheckError{Code: CodeNetwork, Msg: "release source: duplicate asset"}
+			return nil, &CheckError{Code: CodeInvalidManifest, Msg: "release source: duplicate asset"}
 		}
 		r.Assets[a.Name] = Asset{Name: a.Name, Size: a.Size, PublicTag: doc.Tag}
 	}
@@ -125,7 +128,7 @@ func (c *Client) publicLatest(ctx context.Context, prerelease bool) (*Release, e
 		return nil, err
 	}
 	if stable != nil && stable.Prerelease {
-		return nil, &CheckError{Code: CodeNetwork, Msg: "release source: stable channel contains a prerelease"}
+		return nil, &CheckError{Code: CodeInvalidManifest, Msg: "release source: stable channel contains a prerelease"}
 	}
 	if prerelease {
 		next, err := c.publicManifest(ctx, "next.json", "")

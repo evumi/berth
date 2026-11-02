@@ -946,6 +946,7 @@ export const en: Messages = {
       repo_unavailable: 'The update credential cannot access the release repository, so publication status is unknown. Check the repository name. For a private repository, select it in the token’s scope and grant Contents read access; obtain organization approval if required.',
       not_found: 'The update package or a usable version was not found. Use the details below to check the package name, release repository, and access permissions.',
       rate_limited: 'GitHub rate-limited the panel. It retries later on its own.',
+      invalid_manifest: 'The release manifest is invalid or incompatible with this updater. Contact the platform maintainer to repair the release manifest.',
       network: 'Could not reach the configured release source. Check the network of the panel’s machine.',
       other: 'The update check failed.',
     },

@@ -76,6 +76,7 @@ describe('formatting and validation', () => {
     expect(updateErrorKey('token_invalid')).toBe('token_invalid')
     expect(updateErrorKey('repo_unavailable')).toBe('repo_unavailable')
     expect(updateErrorKey('not_found')).toBe('not_found')
+    expect(updateErrorKey('invalid_manifest')).toBe('invalid_manifest')
     expect(updateErrorKey('')).toBe('other')
     expect(updateErrorKey(undefined)).toBe('other')
     expect(updateErrorKey('something_new')).toBe('other')

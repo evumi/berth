@@ -576,7 +576,7 @@ Status:
   release_url: "https://github.com/<repo>/releases/tag/v0.0.3",
   published_at: "...",
   checked_at: "...", next_check_at: "...",
-  error: "", error_code: "",    // last check: not_found | rate_limited | network | ""
+  error: "", error_code: "",    // last check: not_found | rate_limited | network | invalid_manifest | ""
   settings: {release_base_url: "https://releases.evumi.dev/berth", auto_upgrade, window_start: "03:00", window_end: "05:00", prerelease},
   restart: "systemd" | "exec",  // how the panel restarts itself after the binary swap
   upgrade: {                    // the current or last upgrade of this process (state "idle" when none)

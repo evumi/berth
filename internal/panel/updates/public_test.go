@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,45 @@ import (
 	"testing"
 	"time"
 )
+
+func TestPublicManifestFailureClassification(t *testing.T) {
+	valid := `{"schema":1,"tag_name":"v1.0.0","assets":[{"name":"SHA256SUMS","size":1}]}`
+	for _, tc := range []struct {
+		name, body, code string
+		status           int
+		truncated        bool
+	}{
+		{name: "json", body: `{`, code: CodeInvalidManifest},
+		{name: "schema", body: strings.Replace(valid, `"schema":1`, `"schema":2`, 1), code: CodeInvalidManifest},
+		{name: "unknown asset", body: strings.Replace(valid, "SHA256SUMS", ".env", 1), code: CodeInvalidManifest},
+		{name: "traversal", body: strings.Replace(valid, "SHA256SUMS", "../SHA256SUMS", 1), code: CodeInvalidManifest},
+		{name: "empty asset", body: strings.Replace(valid, `"size":1`, `"size":0`, 1), code: CodeInvalidManifest},
+		{name: "large asset", body: strings.Replace(valid, `"size":1`, `"size":1073741825`, 1), code: CodeInvalidManifest},
+		{name: "duplicate", body: strings.Replace(valid, `}]`, `},{"name":"SHA256SUMS","size":1}]`, 1), code: CodeInvalidManifest},
+		{name: "prerelease on stable", body: `{"schema":1,"tag_name":"v1.0.0-rc.1","prerelease":true}`, code: CodeInvalidManifest},
+		{name: "server failure", status: http.StatusBadGateway, code: CodeNetwork},
+		{name: "interrupted body", body: `{`, truncated: true, code: CodeNetwork},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.truncated {
+					w.Header().Set("Content-Length", "100")
+				}
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+				}
+				w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			c := Client{ReleaseURL: srv.URL, HTTP: srv.Client()}
+			_, err := c.publicLatest(context.Background(), false)
+			var ce *CheckError
+			if !errors.As(err, &ce) || ce.Code != tc.code {
+				t.Fatalf("got %v, want code %s", err, tc.code)
+			}
+		})
+	}
+}
 
 func publicDocument(rel fakeRelease) map[string]any {
 	assets := []map[string]any{}
