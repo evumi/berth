@@ -136,6 +136,7 @@ message Hello {
   bool edge_logs = 36; // bounded, sanitized Edge runtime event snapshots
   bool geo_routing = 35; // local MMDB lifecycle and region-aware Edge pools
   bool moe = 34;
+  bool runtime_health_recovery = 60; // health-aware recovery of running containers
   bool waf = 33; // understands WAF edge profiles and the optional plugin command
 }
 
@@ -706,9 +707,14 @@ message StopContainer {
 message RecoverContainer {
   string instance_id = 1;
   string container_id = 2;
+  // Runtime checks are capability gated; old agents must not silently ignore them.
+  CheckHealth health = 3;
+  bool inspect_only = 4;
+  int32 grace_seconds = 5;
 }
 
 // RecoverContainerResult: outcome is started | running | restarting | not_found | mismatch.
+// Health-aware requests also return healthy | unhealthy | exited | paused | changed.
 // A failed start is ok=false with the error. The other fields describe the container as found
 // before any action.
 message RecoverContainerResult {

@@ -79,3 +79,50 @@ func waitState(t *testing.T, r *Runtime, id string, ok func(state string, restar
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// A live PID with a broken readiness endpoint must not be mistaken for recovery.
+func TestRecoverRunningUnhealthyContainer(t *testing.T) {
+	r, run := newTestRuntime(t, imgBusybox)
+	ctx := context.Background()
+	inst := "health-" + run
+	res, err := r.RunContainer(ctx, &agentpb.RunContainer{
+		InstanceId: inst, Image: imgBusybox, Name: "berth-test-health-" + run, ContainerPort: 8080,
+		Command: []string{"sh", "-c", "mkdir -p /tmp/www; echo ready > /tmp/www/ready; exec httpd -f -p 8080 -h /tmp/www"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.GetContainerId()
+	req := &agentpb.RecoverContainer{InstanceId: inst, ContainerId: id, InspectOnly: true, GraceSeconds: 1,
+		Health: &agentpb.CheckHealth{ContainerId: id, BackendAddr: res.GetBackendAddr(), Path: "/ready", StartTimeoutSeconds: 2, TimeoutSeconds: 1, HealthyThreshold: 1},
+	}
+	if got, err := r.RecoverContainer(ctx, req); err != nil || got.GetOutcome() != "healthy" {
+		t.Fatalf("initial health: %v %v", got, err)
+	}
+	ex, err := r.cli.ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: []string{"rm", "/tmp/www/ready"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.cli.ExecStart(ctx, ex.ID, client.ExecStartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.RecoverContainer(ctx, req); err != nil || got.GetOutcome() != "unhealthy" {
+		t.Fatalf("live unhealthy process: %v %v", got, err)
+	}
+	before, _ := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	req.InspectOnly = false
+	if got, err := r.RecoverContainer(ctx, req); err != nil || got.GetOutcome() != RecoverStarted {
+		t.Fatalf("restart unhealthy: %v %v", got, err)
+	}
+	req.InspectOnly = true
+	if got, err := r.RecoverContainer(ctx, req); err != nil || got.GetOutcome() != "healthy" {
+		t.Fatalf("verify restart: %v %v", got, err)
+	}
+	after, _ := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if before.Container.State.StartedAt == after.Container.State.StartedAt {
+		t.Fatal("did not actually restart")
+	}
+	if after.Container.HostConfig.RestartPolicy.Name != "on-failure" || after.Container.HostConfig.RestartPolicy.MaximumRetryCount != 5 {
+		t.Fatal("restart policy changed")
+	}
+}

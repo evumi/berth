@@ -298,6 +298,8 @@ export interface ServiceEnvStatus {
   status?: DeployStatus
   deployment_id?: string
   live_deployment_id?: string
+  /** Current availability, independent of the last deployment outcome. */
+  runtime_status?: 'unhealthy' | 'degraded'
   /** When the latest deployment finished (or was created, while it runs). */
   updated_at?: string
   /** https URL: first custom domain, else the generated hostname. */

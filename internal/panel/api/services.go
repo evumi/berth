@@ -39,7 +39,9 @@ type envStatus struct {
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 	// URL is https://<first custom domain>, else the generated hostname; empty without domains.
 	URL string `json:"url,omitempty"`
-	// Instances counts the live deployment's healthy instances.
+	// RuntimeStatus reflects withdrawn instances without rewriting deployment history.
+	RuntimeStatus string `json:"runtime_status,omitempty"`
+	// Instances counts healthy instances still eligible for traffic.
 	Instances int `json:"instances"`
 }
 
@@ -114,8 +116,14 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 			return st, err
 		}
 		for _, in := range ins {
-			if in.State == core.InstanceHealthy {
+			if in.State == core.InstanceHealthy && (svc.Port == 0 || in.Weight > 0) {
 				st.Instances++
+			}
+		}
+		if svc.Port > 0 && st.Instances < max(svc.Replicas, 1) {
+			st.RuntimeStatus = "degraded"
+			if st.Instances == 0 {
+				st.RuntimeStatus = "unhealthy"
 			}
 		}
 	case !errors.Is(err, core.ErrNotFound):

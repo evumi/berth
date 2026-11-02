@@ -207,6 +207,8 @@ export const en: Messages = {
     cancelled: 'Cancelled',
     none: 'Not deployed',
   },
+  runtimeStatus: { unhealthy: 'Unhealthy', degraded: 'Degraded' },
+  runtimeStatusHelp: 'Current instances have not passed health checks. A successful deployment does not guarantee current availability.',
   statusHelp: {
     dispatching: 'Dispatching build', waiting_runner: 'Waiting for runner', artifact_ready: 'Image ready',
     queued: 'Waiting for earlier work to finish',

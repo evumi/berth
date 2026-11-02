@@ -222,7 +222,8 @@ type Capabilities struct {
 	VolumeTransfer   bool
 	ContainerFiles   bool
 	// ContainerRecovery: understands RecoverContainer.
-	ContainerRecovery bool
+	ContainerRecovery     bool
+	RuntimeHealthRecovery bool
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -285,7 +286,7 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		if cmd.GetGeoIp() != nil && !c.caps.GeoRouting {
 			return nil, errors.New("GeoIP requires an upgraded agent")
 		}
-		if cmd.GetRecoverContainer() != nil && !c.caps.ContainerRecovery {
+		if rc := cmd.GetRecoverContainer(); rc != nil && (!c.caps.ContainerRecovery || (rc.GetHealth() != nil && !c.caps.RuntimeHealthRecovery)) {
 			return nil, ErrRecoveryUnsupported
 		}
 		if err := c.send(cmd); err != nil {

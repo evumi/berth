@@ -28,7 +28,7 @@ func TestServiceListSummary(t *testing.T) {
 		}
 	}
 	for _, s := range []core.InstanceState{core.InstanceHealthy, core.InstanceHealthy, core.InstanceStarting} {
-		if err := os.CreateInstance(ctx, &core.Instance{DeploymentID: w.dep, State: s}); err != nil {
+		if err := os.CreateInstance(ctx, &core.Instance{DeploymentID: w.dep, State: s, Weight: 100}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -191,5 +191,27 @@ func TestCopyVariablesCount(t *testing.T) {
 		map[string]any{"from_environment": w.prod, "keys": []string{"STRIPE_KEY", "NOPE"}}, &out)
 	if out.Copied != 1 || len(out.Items) != 1 || len(out.Missing) != 1 || out.Missing[0] != "NOPE" {
 		t.Fatalf("copy %+v", out)
+	}
+}
+
+func TestServiceSummaryDoesNotCallWithdrawnInstanceHealthy(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	os := h.db.Org(w.orgA)
+	ctx := context.Background()
+	if err := os.UpdateDeploymentStatus(ctx, w.dep, core.DeployQueued, core.DeployLive, "", h.s.now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CreateInstance(ctx, &core.Instance{DeploymentID: w.dep, State: core.InstanceHealthy, Weight: 0}); err != nil {
+		t.Fatal(err)
+	}
+	svc, _ := os.Service(ctx, w.svc)
+	env, _ := os.Environment(ctx, w.prod)
+	summary, err := h.s.envSummary(ctx, os, svc, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Status != core.DeployLive || summary.Instances != 0 || summary.RuntimeStatus != "unhealthy" {
+		t.Fatalf("summary: %+v", summary)
 	}
 }

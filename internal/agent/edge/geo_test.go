@@ -53,8 +53,8 @@ func TestGeoHealthyPoolAndWeights(t *testing.T) {
 	if p.pickGeo(now, nil, choice) != nil {
 		t.Fatal("geo retried unhealthy backends")
 	}
-	if p.pick(now, nil) == nil {
-		t.Fatal("changed ordinary pool behavior")
+	if p.pick(now, nil) != nil {
+		t.Fatal("ordinary pool retried unhealthy backends")
 	}
 }
 func TestGeoProxyLocalLookupAndFallback(t *testing.T) {

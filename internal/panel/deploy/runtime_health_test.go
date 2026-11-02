@@ -1,0 +1,139 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+)
+
+func TestRuntimeHealthVerifiesRestartBeforeRestoringTraffic(t *testing.T) {
+	e := newTestEnv(t, 1)
+	_, d, inst := liveOne(t, e, "svc_runtime", func(s *core.Service) {
+		s.Health.Path = "/health/ready"
+		s.Health.StartTimeoutSecs = 60
+	})
+	now := time.Now()
+	e.o.cfg.Now = func() time.Time { return now }
+	healthy, restarts := false, 0
+	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		rc := m.GetRecoverContainer()
+		if rc == nil {
+			return nil, nil, false
+		}
+		if rc.Health == nil || rc.Health.Path != "/health/ready" || rc.Health.ContainerId != inst.ContainerID {
+			t.Errorf("missing scoped health check: %v", rc)
+		}
+		outcome := "unhealthy"
+		if healthy {
+			outcome = "healthy"
+		} else if !rc.InspectOnly {
+			restarts++
+			outcome = "started"
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_RecoverContainer{RecoverContainer: &agentpb.RecoverContainerResult{Outcome: outcome}}}, nil, true
+	})
+	check := func() { e.o.checkRuntimeHealth(context.Background(), inst); e.o.bg.Wait() }
+	check()
+	if got := e.instances(d.ID)[0]; got.Weight != 0 || restarts != 0 {
+		t.Fatalf("unhealthy should withdraw traffic and allow startup grace: %+v restarts=%d", got, restarts)
+	}
+	now = now.Add(61 * time.Second)
+	check()
+	if restarts != 1 {
+		t.Fatalf("restarts=%d", restarts)
+	}
+	// The start event is NOT readiness; the second process is still broken.
+	e.o.OnEvent(inst.NodeID, &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start"})
+	check()
+	if e.instances(d.ID)[0].Weight != 0 || restarts != 1 {
+		t.Fatal("start restored traffic or skipped grace")
+	}
+	now = now.Add(3 * time.Minute)
+	check()
+	if restarts != 2 {
+		t.Fatalf("unhealthy second boot was not recovered: %d", restarts)
+	}
+	healthy = true
+	check()
+	if got := e.instances(d.ID)[0]; got.Weight != inst.Weight {
+		t.Fatalf("healthy did not restore weight: %+v", got)
+	}
+	if !strings.Contains(e.events(d.ID), "passed runtime health checks") {
+		t.Fatal("missing recovery event")
+	}
+}
+
+func TestRuntimeHealthUnknownAndStoppedAreNotRestarted(t *testing.T) {
+	e := newTestEnv(t, 1)
+	_, d, inst := liveOne(t, e, "svc_unknown", nil)
+	calls := 0
+	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetRecoverContainer() == nil {
+			return nil, nil, false
+		}
+		calls++
+		return nil, errors.New("agent disconnected"), true
+	})
+	e.o.checkRuntimeHealth(context.Background(), inst)
+	if e.instances(d.ID)[0].Weight != inst.Weight {
+		t.Fatal("connection failure was treated as application failure")
+	}
+	e.o.stoppedOutside(inst.NodeID, inst.ID, inst.ContainerID)
+	e.o.checkRuntimeHealth(context.Background(), inst)
+	if calls != 1 {
+		t.Fatal("explicitly stopped container was probed/restarted")
+	}
+	e.o.cancelRecovery(inst.NodeID, inst.ID, inst.ContainerID)
+	e.o.checkRuntimeHealth(context.Background(), inst)
+	if calls != 2 {
+		t.Fatal("explicit start did not re-enable monitoring")
+	}
+}
+
+func TestRuntimeHealthDoesNotRaceServiceStop(t *testing.T) {
+	e := newTestEnv(t, 1)
+	_, _, inst := liveOne(t, e, "svc_health_stop", nil)
+	entered, finished := make(chan struct{}), make(chan struct{})
+	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetRecoverContainer() == nil {
+			return nil, nil, false
+		}
+		close(entered)
+		<-finished
+		return nil, errors.New("cancelled"), true
+	})
+	done := make(chan struct{})
+	go func() { e.o.checkRuntimeHealth(context.Background(), inst); close(done) }()
+	<-entered
+	stopped := make(chan struct{})
+	go func() {
+		release := e.o.stopRuns(context.Background(), inst.ServiceID+"|", errServiceStopped)
+		release()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("stop did not wait for health recovery")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(finished)
+	<-done
+	<-stopped
+}
+
+func TestRecoveryAllowsExplicitSameDeploymentVolumeOverlap(t *testing.T) {
+	e := newTestEnv(t, 1)
+	_, _, inst := liveOne(t, e, "svc_overlap", func(s *core.Service) {
+		s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
+		s.VolumeOverlap = true
+		s.Replicas = 2
+	})
+	if got, why := e.o.recoverable(context.Background(), inst, inst.ContainerID); got == nil {
+		t.Fatalf("explicit same-deployment overlap blocked recovery: %s", why)
+	}
+}

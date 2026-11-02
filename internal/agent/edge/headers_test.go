@@ -1,11 +1,14 @@
 package edge
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/errorpage"
@@ -119,5 +122,47 @@ func TestProtectedJSONErrorBody(t *testing.T) {
 	}
 	if body.Error.Code != "PREVIEW_PROTECTED" {
 		t.Fatalf("code = %q", body.Error.Code)
+	}
+}
+
+func TestApplicationErrorsPassThrough(t *testing.T) {
+	for _, code := range []int{500, 502, 503, 504} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			f := newFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(`{"application":"original error"}`))
+			}), func(h *agentpb.EdgeHost) { h.Protected = false; h.Toolbar = false })
+			resp := f.do("GET", "/", nil, nil)
+			defer resp.Body.Close()
+			var body map[string]string
+			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != code || resp.Header.Get("X-Berth-Error") != "" || body["application"] != "original error" {
+				t.Fatalf("application error replaced: %d %v", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+func TestAllUnhealthyBackendsReturnPlatform503(t *testing.T) {
+	f := newFixture(t, htmlApp(), func(h *agentpb.EdgeHost) { h.Protected = false })
+	p := newPool([]*backend{{addr: strings.TrimPrefix(f.backend.URL, "http://"), weight: 100, unhealthy: true}}, "/ready")
+	req := httptest.NewRequest("GET", "http://example.test/", nil)
+	_, err := (&poolTransport{base: http.DefaultTransport, now: func() time.Time { return time.Now() }}).RoundTrip(req.WithContext(context.WithValue(req.Context(), poolKey{}, p)))
+	if !errors.Is(err, errNoBackend) {
+		t.Fatalf("all unhealthy should return no-backend error: %v", err)
+	}
+	// Exercise the same error through the real edge response handler.
+	for _, entry := range f.edge.tab.Load().hosts {
+		for _, b := range entry.pool.backends {
+			entry.pool.setHealthy(b, false)
+		}
+	}
+	resp := f.do("GET", "/", nil, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != 503 || resp.Header.Get("X-Berth-Error") != "DEPLOYMENT_NOT_READY" {
+		t.Fatalf("platform unavailable: %d %v", resp.StatusCode, resp.Header)
 	}
 }

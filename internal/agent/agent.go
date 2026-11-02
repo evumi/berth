@@ -599,6 +599,7 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		VolumeTransfer:          a.disp.volumes != nil && a.disp.volumes.runtime != nil,
 		ContainerFiles:          supportsContainerFiles(a.rt),
 		ContainerRecovery:       supportsRecovery(a.rt),
+		RuntimeHealthRecovery:   supportsRecovery(a.rt),
 	}, nil
 }
 

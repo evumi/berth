@@ -76,9 +76,11 @@ type Config struct {
 	RecoverGrace       time.Duration
 	RecoverMaxAttempts int
 	RecoverWindow      time.Duration
-	Sleep              func(ctx context.Context, d time.Duration) error
-	Now                func() time.Time
-	Log                *slog.Logger
+	// RuntimeHealthInterval is the ongoing probe cadence (default 15s; negative disables).
+	RuntimeHealthInterval time.Duration
+	Sleep                 func(ctx context.Context, d time.Duration) error
+	Now                   func() time.Time
+	Log                   *slog.Logger
 }
 
 func (c *Config) defaults() {
@@ -129,6 +131,9 @@ func (c *Config) defaults() {
 	}
 	if c.DBCertRetry == 0 {
 		c.DBCertRetry = time.Minute
+	}
+	if c.RuntimeHealthInterval == 0 {
+		c.RuntimeHealthInterval = 15 * time.Second
 	}
 	if c.RecoverGrace == 0 {
 		c.RecoverGrace = 30 * time.Second
@@ -334,11 +339,12 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	cancel()
 	o.sweepLeftovers(ctx, "") // after the routes above no longer include them
 	var rec sync.WaitGroup
-	rec.Add(4)
+	rec.Add(5)
 	go func() { defer rec.Done(); o.reconcileKept(ctx) }()
 	go func() { defer rec.Done(); o.logRetentionLoop(ctx) }()
 	go func() { defer rec.Done(); o.cleanupLoop(ctx) }()
 	go func() { defer rec.Done(); o.dbCertRetryLoop(ctx) }()
+	go func() { defer rec.Done(); o.runtimeHealthLoop(ctx) }()
 
 	t := time.NewTicker(o.cfg.PollInterval)
 	defer t.Stop()
@@ -347,8 +353,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			o.wg.Wait()
-			o.bg.Wait()
 			rec.Wait()
+			o.bg.Wait()
 			return nil
 		case <-t.C:
 		case <-o.kick:

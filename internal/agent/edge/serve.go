@@ -563,7 +563,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 			}
 			s.log.Debug("edge: backend error", "host", r.Host, "err", err)
 			k := errorpage.UpstreamError
-			if e.geo != nil && errors.Is(err, errNoBackend) {
+			if errors.Is(err, errNoBackend) {
 				k = errorpage.DeploymentNotReady
 			}
 			var ne net.Error

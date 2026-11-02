@@ -7,7 +7,7 @@ import { Tooltip } from '@/components/ui/menu'
 import { toast } from '@/components/ui/feedback'
 import { cn } from '@/lib/utils'
 import { useT, errorText } from '@/i18n'
-import type { DeployStatus, EnvStatus, NodeStatus } from '@/lib/types'
+import type { DeployStatus, EnvStatus, NodeStatus, ServiceEnvStatus } from '@/lib/types'
 
 type Tone = 'ok' | 'warn' | 'danger' | 'progress' | 'neutral'
 
@@ -59,8 +59,11 @@ export function Dot({ tone, pulse, className }: { tone: Tone; pulse?: boolean; c
   )
 }
 
-export function DeployStatusBadge({ status, className, size }: { status: DeployStatus | 'none'; className?: string; size?: 'md' | 'lg' }) {
+export function DeployStatusBadge({ status, runtimeStatus, className, size }: { runtimeStatus?: ServiceEnvStatus['runtime_status']; status: DeployStatus | 'none'; className?: string; size?: 'md' | 'lg' }) {
   const t = useT()
+  if (runtimeStatus) {
+    return <Tooltip content={t.runtimeStatusHelp}><StatusPill tone={runtimeStatus === 'unhealthy' ? 'failed' : 'pending'} size={size} className={className}>{t.runtimeStatus[runtimeStatus]}</StatusPill></Tooltip>
+  }
   return (
     <Tooltip content={t.statusHelp[status]}>
       <StatusPill tone={pillTone[statusTone(status)]} size={size} className={className}>

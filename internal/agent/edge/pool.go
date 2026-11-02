@@ -24,7 +24,7 @@ type backend struct {
 }
 
 // pool is one host's backends: smooth weighted round robin (canary weights) over the healthy
-// ones, all of them when none is healthy (a check can be wrong; a 502 is no better).
+// ones. When none is healthy the edge returns the platform availability page.
 type pool struct {
 	health   string
 	mu       sync.Mutex
@@ -90,7 +90,7 @@ func (p *pool) pickGeo(now time.Time, skip map[*backend]bool, geo *geoChoice) *b
 	if b := choose(healthy); b != nil {
 		return b
 	}
-	return choose(func(*backend) bool { return true })
+	return nil
 }
 
 func (p *pool) markDown(b *backend, until time.Time) {
