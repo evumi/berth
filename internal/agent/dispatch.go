@@ -12,6 +12,8 @@ import (
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/eastwest"
+	"github.com/evumi/berth/internal/agent/edgelog"
+	"github.com/evumi/berth/internal/agent/geoplugin"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/moeplugin"
@@ -28,17 +30,18 @@ import (
 // reconnect and its result goes to whichever session is current when it finishes (and stays in
 // the cache for a retried request_id).
 type dispatcher struct {
-	log     *slog.Logger
-	rt      Runtime
-	builder Builder
-	backup  BackupRunner
-	health  *health.Checker
-	routes  *traefik.Writer
-	mesh    *mesh.Joiner
-	cache   *resultCache
-	cmdSem  chan struct{}
-	logSem  chan struct{}
-	send    func(ctx context.Context, m *agentpb.AgentMessage) bool
+	log      *slog.Logger
+	edgeLogs *edgelog.Buffer
+	rt       Runtime
+	builder  Builder
+	backup   BackupRunner
+	health   *health.Checker
+	routes   *traefik.Writer
+	mesh     *mesh.Joiner
+	cache    *resultCache
+	cmdSem   chan struct{}
+	logSem   chan struct{}
+	send     func(ctx context.Context, m *agentpb.AgentMessage) bool
 
 	streamsMu sync.Mutex
 	streams   map[string]context.CancelFunc
@@ -66,6 +69,7 @@ type dispatcher struct {
 
 	endpoints *panelEndpoints // SetPanelEndpoints; nil: refused
 
+	geo     *geoplugin.Manager
 	waf     *wafplugin.Manager
 	moe     *moeplugin.Manager
 	updater *selfUpdater // UpdateAgent (self-update); nil: refused
@@ -156,7 +160,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 	// requester must not start a database client later. Durable commands keep agentCtx.
 	browseCtx := sessCtx
 	var browseCancel context.CancelFunc
-	if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil {
+	if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil {
 		browseCtx, browseCancel = context.WithTimeout(sessCtx, 10*time.Second)
 		if msg.GetDatabaseQuery() != nil {
 			d.addStream(id, browseCancel)
@@ -223,7 +227,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		// A command cut short by shutdown/disconnect is not cached, so its retry runs again.
 		// StopStream on a log stream is a normal end.
 		keep := ctx.Err() == nil
-		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil {
+		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil {
 			keep = false
 		} // database rows must not remain in the result cache
 		if isLogs {
@@ -688,6 +692,23 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			}
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Moe{Moe: &agentpb.ExecuteMoeResult{OutputJson: out, ErrorCode: code}}}
+	case *agentpb.PanelMessage_EdgeLogs:
+		if d.edgeLogs == nil {
+			return &agentpb.CommandResult{Error: "Edge logs are unavailable on this node"}
+		}
+		data, err := json.Marshal(d.edgeLogs.Snapshot())
+		if err != nil {
+			return &agentpb.CommandResult{Error: "cannot read Edge logs"}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_EdgeLogsJson{EdgeLogsJson: data}}
+	case *agentpb.PanelMessage_GeoIp:
+		if d.geo == nil {
+			return &agentpb.CommandResult{Error: "GeoIP requires an ingress node"}
+		}
+		if err := d.geo.Set(c.GeoIp.Enabled, c.GeoIp.Version, c.GeoIp.Revision); err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		return &agentpb.CommandResult{Ok: true}
 	case *agentpb.PanelMessage_WafPlugin:
 		if d.waf == nil {
 			return &agentpb.CommandResult{Error: "WAF requires an ingress node"}

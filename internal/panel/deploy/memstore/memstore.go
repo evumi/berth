@@ -40,6 +40,7 @@ type Store struct {
 	joinTokens       map[string]*core.JoinToken // by hex hash
 	nodes            map[string]*core.Node
 	certs            map[string]*core.Certificate
+	geoSettings      map[string]core.ServiceGeoRouting
 	wafSettings      map[string]core.WAFSettings
 	wafEvents        []core.WAFEvent
 	scriptVersions   map[string]core.ScriptVersion
@@ -52,6 +53,9 @@ type Store struct {
 	metrics          []store.MetricPoint
 	httpMetrics      map[string][]store.HTTPMetric
 	nodeMetrics      []store.NodeMetricPoint
+	edgeLogs         map[string][]memoryEdgeLog
+	edgeCursors      map[string]edgeCursor
+	edgeLogSeq       int64
 	installs         map[string]*core.GitHubInstallation
 	projects         map[string]*core.Project
 	envs             map[string]*core.Environment
@@ -314,6 +318,7 @@ func (y *system) UpsertNode(ctx context.Context, n *core.Node) error {
 	defer s.mu.Unlock()
 	c := cp(n)
 	if cur, ok := s.nodes[n.ID]; ok {
+		c.Region = cur.Region
 		c.PublicAddress, c.Builder, c.Cordoned = cur.PublicAddress, cur.Builder, cur.Cordoned // admin-owned, as in sqlite
 	}
 	s.nodes[n.ID] = c
@@ -332,6 +337,7 @@ func (y *system) UpdateNodeIfSerial(ctx context.Context, n *core.Node, serial st
 		return fmt.Errorf("node %s: certificate changed: %w", n.ID, core.ErrConflict)
 	}
 	c := cp(n)
+	c.Region = cur.Region
 	c.CreatedAt, c.PublicAddress = cur.CreatedAt, cur.PublicAddress
 	c.Worker, c.Builder, c.Cordoned = cur.Worker, cur.Builder, cur.Cordoned
 	s.nodes[n.ID] = c
@@ -421,6 +427,8 @@ func (y *system) DeleteNode(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.nodes, id)
+	delete(s.edgeLogs, id)
+	delete(s.edgeCursors, id)
 	s.nodeMetrics = slices.DeleteFunc(s.nodeMetrics, func(p store.NodeMetricPoint) bool { return p.NodeID == id })
 	for k, r := range s.removals {
 		if r.NodeID == id {
@@ -1442,4 +1450,16 @@ func (o *orgStore) ServicesByRepo(ctx context.Context, repoID int64) ([]core.Ser
 		}
 	}
 	return out, nil
+}
+
+func (y *system) SetNodeRegion(ctx context.Context, id, region string) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[id]
+	if !ok {
+		return notFound("node", id)
+	}
+	n.Region = region
+	return nil
 }

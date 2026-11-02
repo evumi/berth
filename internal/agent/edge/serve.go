@@ -563,6 +563,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 			}
 			s.log.Debug("edge: backend error", "host", r.Host, "err", err)
 			k := errorpage.UpstreamError
+			if e.geo != nil && errors.Is(err, errNoBackend) {
+				k = errorpage.DeploymentNotReady
+			}
 			var ne net.Error
 			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
 				k = errorpage.UpstreamTimeout
@@ -571,6 +574,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 		},
 	}
 	ctx := context.WithValue(r.Context(), poolKey{}, e.pool)
+	if e.geo != nil && !e.cfg.GetWake() {
+		ctx = context.WithValue(ctx, geoChoiceKey{}, s.geoChoice(r, e.geo))
+	}
 	rp.ServeHTTP(w, r.WithContext(ctx))
 }
 

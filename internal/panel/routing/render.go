@@ -442,6 +442,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	// Group routed instances per (service, env), then per weight.
 	type key struct{ svc, env string }
 	groups := map[key]map[int][]string{}
+	backendNodes := map[key]map[string]string{}
 	// A canary group has one X-Berth-Id: the deployment of its highest-weight instance.
 	deployOf := map[key]string{}
 	topWeight := map[key]int{}
@@ -462,8 +463,10 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		k := key{i.ServiceID, i.EnvironmentID}
 		if groups[k] == nil {
 			groups[k] = map[int][]string{}
+			backendNodes[k] = map[string]string{}
 		}
 		groups[k][i.Weight] = append(groups[k][i.Weight], "http://"+i.BackendAddr)
+		backendNodes[k]["http://"+i.BackendAddr] = i.NodeID
 		if i.Weight > topWeight[k] {
 			topWeight[k], deployOf[k] = i.Weight, i.DeploymentID
 		}
@@ -540,6 +543,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			}
 			h := &agentpb.EdgeHost{Host: host, OrgId: dm.OrgID, EnvId: dm.EnvironmentID, ServiceId: dm.ServiceID,
 				Protected: eh.Protected, Toolbar: eh.Toolbar, ForwardUser: eh.ForwardUser, Deployment: eh.Deployment}
+			if eh.Geo != nil {
+				h.GeoProfileJson, _ = json.Marshal(eh.Geo)
+			}
 			if eh.Script != nil && !opt.NoMoe {
 				h.ScriptProfileJson, _ = json.Marshal(eh.Script)
 			}
@@ -565,6 +571,12 @@ func Render(in Input, opt Options) (*Rendered, error) {
 					continue
 				}
 				h.Backends = edgeBackends(byWeight)
+				if eh.Geo != nil {
+					for _, b := range h.Backends {
+						b.NodeId = backendNodes[k][b.Url]
+						b.Region = in.Edge.NodeRegions[b.NodeId]
+					}
+				}
 				h.HealthPath = sv.Health.Path
 			}
 			ae.Hosts = append(ae.Hosts, h)

@@ -62,7 +62,8 @@ type Hooks struct {
 }
 
 type conn struct {
-	previewBuildIsolation bool // immutable capability from this connection's Hello
+	geoStatus             []byte // latest ready state on this connection only, guarded by Registry.mu
+	previewBuildIsolation bool   // immutable capability from this connection's Hello
 	caps                  Capabilities
 	nodeID                string
 	mu                    sync.Mutex // grpc streams forbid concurrent Send
@@ -211,6 +212,9 @@ func (r *Registry) PreviewBuildIsolation(nodeID string) bool {
 
 // Capabilities are what the current connection's Hello advertised (never a version guess).
 type Capabilities struct {
+	EdgeLogHistory   bool
+	EdgeLogs         bool
+	GeoRouting       bool
 	WAF              bool
 	Moe              bool
 	PanelRelay       bool
@@ -274,6 +278,12 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		if len(cmd.GetRun().GetFiles()) > 0 && !c.caps.ContainerFiles {
 			return nil, errors.New("container files refused: upgrade this node agent to support container file installation")
+		}
+		if cmd.GetEdgeLogs() != nil && (!c.caps.EdgeLogs || !c.caps.EdgeLogHistory) {
+			return nil, ErrEdgeLogsUnsupported
+		}
+		if cmd.GetGeoIp() != nil && !c.caps.GeoRouting {
+			return nil, errors.New("GeoIP requires an upgraded agent")
 		}
 		if cmd.GetRecoverContainer() != nil && !c.caps.ContainerRecovery {
 			return nil, ErrRecoveryUnsupported
@@ -557,4 +567,26 @@ func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 		return nodeErr
 	}
 	return errors.Join(nodeErr, m.st.System().PutMetrics(ctx, pts))
+}
+
+// GeoStatus cannot inherit a ready report from a previous process or connection.
+func (r *Registry) GeoStatus(nodeID string) ([]byte, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	if c == nil || !c.caps.GeoRouting || len(c.geoStatus) == 0 {
+		return nil, false
+	}
+	return append([]byte(nil), c.geoStatus...), true
+}
+func (r *Registry) recordGeoStatus(c *conn, hb *agentpb.Heartbeat) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.conns[c.nodeID] != c {
+		return
+	}
+	c.geoStatus = nil
+	if hb.GetEdge().GetRunning() && len(hb.GetGeoStatusJson()) < 4096 {
+		c.geoStatus = append([]byte(nil), hb.GetGeoStatusJson()...)
+	}
 }

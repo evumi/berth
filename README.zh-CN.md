@@ -36,6 +36,8 @@
 | 安全与扩展 | 组织隔离、变量默认隐藏、日志脱敏、gVisor、审计、可选 WAF，以及请求规则 / 部署策略 / 通知模板 / 入站 Webhook 的 JavaScript 扩展 |
 | 运维与恢复 | 通知、配额、节点清理、R2 签名更新；控制面加密灾备、恢复验证、计划内迁移 |
 
+[可选地域路由](docs/GEO-ROUTING.zh-CN.md)
+
 HTTP 统计只计算入口观测到的完成请求，不是调用链追踪或完整访问日志；数据库即使开放了外部 TCP 端口，也不会显示 HTTP QPS 和状态码。服务端指标首次采样、重启和采集缺口不会伪造为流量。详见 [API：Logs and metrics](docs/API.md#logs-and-metrics)。
 
 ## 安装入口

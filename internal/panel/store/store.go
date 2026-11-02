@@ -71,6 +71,7 @@ type SystemStore interface {
 	// UpsertNode inserts it but never changes it on conflict, and UpdateNodeIfSerial never
 	// writes it, so an agent cannot overwrite the override.
 	SetNodePublicAddress(ctx context.Context, id, addr string) error
+	SetNodeRegion(ctx context.Context, id, region string) error
 	// SetNodeScheduling stores the admin's roles and cordon of a node. Like the public address,
 	// UpsertNode never changes builder/cordoned on conflict and UpdateNodeIfSerial never writes
 	// worker, builder or cordoned, so an agent reconnecting cannot undo the change. Missing
@@ -122,6 +123,8 @@ type SystemStore interface {
 	NodeMetrics(ctx context.Context, nodeID string, since time.Time) ([]NodeMetricPoint, error)
 	// LatestNodeMetrics returns each node's newest point at or after since, by node id.
 	LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]NodeMetricPoint, error)
+
+	EdgeLogSystemStore
 
 	// GitHub App installations by GitHub's installation id (webhooks arrive without an org).
 	InstallationByGitHubID(ctx context.Context, installationID int64) (*core.GitHubInstallation, error)
@@ -308,6 +311,8 @@ type OrgStore interface {
 	PutScriptBinding(context.Context, core.ScriptBinding) error
 	ScriptDecision(context.Context, string) (*core.ScriptDecision, error)
 	PutScriptDecision(context.Context, core.ScriptDecision) error
+	ServiceGeoRouting(context.Context, string) (*core.ServiceGeoRouting, error)
+	PutServiceGeoRouting(context.Context, string, core.ServiceGeoRouting) error
 	WAFSettings(context.Context, string) (*core.WAFSettings, error)
 	PutWAFSettings(context.Context, string, core.WAFSettings) error
 	AddWAFEvents(context.Context, []core.WAFEvent) error

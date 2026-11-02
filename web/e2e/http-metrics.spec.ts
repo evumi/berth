@@ -26,6 +26,31 @@ test('missing samples are not displayed as zero QPS', async ({ page }) => {
   await expect(page.getByText('最近采样 QPS')).toHaveCount(0)
 })
 
+test('sampling gaps are explained with the missing times', async ({ page }) => {
+  await page.goto(`${url}?httpmetrics=gap`)
+  const section = page.getByRole('region', { name: 'HTTP 请求', exact: true })
+  await section.getByText('检测到 1 处采样缺失 · 展开查看时间').click()
+  await expect(section.getByText('断线表示这些时间没有采样数据，不等于服务中断，也不按零请求计算。')).toBeVisible()
+  await expect(section.locator('details li')).toHaveCount(1)
+  await page.screenshot({ path: 'screenshots/http-metrics-gaps-20261102.png', fullPage: true })
+})
+
+test('range changes retain charts during slow requests without leaking across environments', async ({ page }) => {
+  await page.goto(`${url}?metricdelay=slow`)
+  const section = page.getByRole('region', { name: 'HTTP 请求', exact: true })
+  await expect(section.getByText('最近采样 QPS')).toBeVisible()
+  await expect(page.locator('.animate-skeleton')).toHaveCount(0)
+  await page.getByRole('radio', { name: '24 小时', exact: true }).click()
+  await expect(section.getByRole('status')).toHaveText('正在更新，暂显示上一时间范围的数据…')
+  await expect(section.getByText('最近采样 QPS')).toBeVisible()
+  await expect(page.locator('.animate-skeleton')).toHaveCount(0)
+  await expect(section.getByText('5 分钟聚合 · 采集缺口不计为零')).toBeVisible()
+  await expect(section.getByRole('status')).toHaveCount(0)
+  await selectOption(page.getByRole('combobox', { name: '环境', exact: true }), 'env_shop_pr42')
+  await expect(section.getByText('最近采样 QPS')).toHaveCount(0)
+  await expect(page.getByText('暂无 HTTP 采样数据')).toBeVisible()
+})
+
 test('stale samples keep history and hide current QPS', async ({ page }) => {
   await page.goto(`${url}?httpmetrics=stale`)
   await expect(page.getByText('采样已过期，当前展示历史数据。')).toBeVisible()

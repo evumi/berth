@@ -404,7 +404,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
 		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(),
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
-		caps: Capabilities{Moe: hello.GetMoe(), WAF: hello.GetWaf(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
+		caps: Capabilities{EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(),
 			ContainerRecovery: hello.GetContainerRecovery()}}
 	s.reg.register(c)
@@ -432,6 +432,9 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			lastMu.Lock()
 			last = s.now()
 			lastMu.Unlock()
+			if hb := m.GetHeartbeat(); hb != nil {
+				s.reg.recordGeoStatus(c, hb)
+			}
 			s.handle(ctx, n.ID, m, hooks, ms)
 		}
 	}()

@@ -132,6 +132,9 @@ message Hello {
   bool container_files = 31;
   // Understands RecoverContainer (the panel starts an exited container Docker gave up on).
   bool container_recovery = 32;
+  bool edge_log_history = 37; // stable boot/sequence IDs for durable event collection
+  bool edge_logs = 36; // bounded, sanitized Edge runtime event snapshots
+  bool geo_routing = 35; // local MMDB lifecycle and region-aware Edge pools
   bool moe = 34;
   bool waf = 33; // understands WAF edge profiles and the optional plugin command
 }
@@ -196,6 +199,7 @@ message Heartbeat {
   MemoryBreakdown memory = 16;
   bytes waf_status_json = 17;
   bytes moe_status_json = 18;
+  bytes geo_status_json = 22;
   // Separate from successful preview activity counters. Absent on old/failed scrapes.
   repeated RouterHTTPMetric router_http = 19;
   int64 router_http_at_unix_nano = 20;
@@ -249,6 +253,7 @@ message CommandResult {
     VolumeTransferResult volume_transfer = 27;
     RecoverContainerResult recover_container = 28;
     ExecuteMoeResult moe = 29;
+    bytes edge_logs_json = 30;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -433,6 +438,8 @@ message PanelMessage {
     SetWAFPlugin waf_plugin = 48;
     SetMoePlugin moe_plugin = 49;
     ExecuteMoe execute_moe = 50;
+    SetGeoIP geo_ip = 51;
+    ReadEdgeLogs edge_logs = 52;
   }
 }
 // ExportVolume: stream the named volume (a tar of its root, numeric owners kept) to the panel
@@ -878,11 +885,14 @@ message EdgeHost {
   bool wake = 11;
   bytes waf_profile_json = 12;
   bytes script_profile_json = 13;
+  bytes geo_profile_json = 14;
 }
 
 message EdgeBackend {
   string url = 1;                       // http://host:port
   int32 weight = 2;                     // canary weight; 0 counts as 1
+  string node_id = 3;
+  string region = 4;
 }
 
 message EdgeDeployment {
@@ -1172,3 +1182,13 @@ message RouterHTTPMetric {
   string router = 1;
   map<int32, int64> status_counts = 2;
 }
+
+// Data is pinned by the agent binary, never an arbitrary download URL.
+message SetGeoIP {
+  bool enabled = 1;
+  string version = 2;
+  string revision = 3;
+}
+
+// Read-only, bounded in-memory snapshot; no journal or container log access.
+message ReadEdgeLogs {}

@@ -698,3 +698,6 @@ Commands and configuration entry points have been checked against the source. De
 ## Application deployment metadata
 
 Environment type, deployment ID, Git SHA, PR number, and public/production URLs are injected automatically. See [Deployment variables](DEPLOYMENT-VARIABLES.md). Upgrade agents before the panel for this feature; existing containers receive the new variables on redeployment.
+
+
+Optional geographic routing: configure node regions, prepare ingress data, then opt services in. See the [operator guide](GEO-ROUTING.md). DNS/CDN entry selection remains operator-managed.

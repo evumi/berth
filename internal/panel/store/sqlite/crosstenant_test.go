@@ -53,6 +53,10 @@ func TestCrossTenant(t *testing.T) {
 	invite := &core.Invitation{ID: "inv_alpha", Email: "invited@example.com", Role: core.RoleMember, TokenHash: []byte("alpha-hash"), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 	must(t, db.Org(a.org.ID).CreateInvitation(ctx, invite))
 	cases := map[string]func(t *testing.T){
+		"ServiceGeoRouting": func(t *testing.T) { _, e := sb.ServiceGeoRouting(ctx, a.service.ID); notFound(t, e) },
+		"PutServiceGeoRouting": func(t *testing.T) {
+			notFound(t, sb.PutServiceGeoRouting(ctx, a.service.ID, core.ServiceGeoRouting{Production: true}))
+		},
 		"HTTPMetrics": func(t *testing.T) {
 			_, e := sb.HTTPMetrics(ctx, a.service.ID, a.prod.ID, time.Time{}, time.Minute)
 			notFound(t, e)

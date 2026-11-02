@@ -98,12 +98,25 @@ func (m *Manager) Settings(ctx context.Context) (core.WAFPlatform, error) {
 		return v, err
 	}
 	err = json.Unmarshal(b, &v)
+	v.ClientIP = normalizeClientIP(v.ClientIP)
 	return v, err
 }
+
+func normalizeClientIP(c core.WAFClientIP) core.WAFClientIP {
+	// Both legacy presets now select automatic direct/Cloudflare detection.
+	if c.Mode == "direct" || c.Mode == "cloudflare" {
+		c.Mode = "cloudflare"
+		c.Header = ""
+		c.TrustedCIDRs = []string{}
+	}
+	return c
+}
+
 func (m *Manager) Put(ctx context.Context, v core.WAFPlatform) error {
 	if err := v.Validate(); err != nil {
 		return err
 	}
+	v.ClientIP = normalizeClientIP(v.ClientIP)
 	b, _ := json.Marshal(v)
 	if err := m.c.Store.System().PutSystemSetting(ctx, "waf", b); err != nil {
 		return err
@@ -470,5 +483,25 @@ func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 	}
 	for org, items := range byOrg {
 		_ = m.c.Store.Org(org).AddWAFEvents(ctx, items)
+	}
+}
+
+// ClientIP is shared by ingress plugins even when WAF inspection is disabled.
+func (m *Manager) ClientIP(ctx context.Context) (core.WAFClientIP, error) {
+	p, err := m.Settings(ctx)
+	if err != nil {
+		return core.WAFClientIP{}, err
+	}
+	if p.ClientIP.Mode == "cloudflare" {
+		m.mu.Lock()
+		p.ClientIP.TrustedCIDRs = append([]string(nil), m.ranges.CIDRs...)
+		m.mu.Unlock()
+	}
+	return p.ClientIP, nil
+}
+func (m *Manager) RefreshClientIP(ctx context.Context) {
+	p, err := m.Settings(ctx)
+	if err == nil && p.ClientIP.Mode == "cloudflare" {
+		m.refreshRanges(ctx)
 	}
 }

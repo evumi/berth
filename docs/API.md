@@ -2392,6 +2392,9 @@ member/owner writes use `PUT .../waf`, `POST .../waf/exclusions` and
 `DELETE .../waf/exclusions/{exclusion}`. All paths have the normal `/api/v1` prefix.
 Production/previews independently support `response_headers` (default false), enabled,
 mode, paranoia and fail_mode. Stats are retained matching-event totals, not throughput.
+Platform `client_ip.mode` uses `cloudflare` for automatic direct/Cloudflare detection, or
+`custom` with an explicit header and trusted CIDRs. Legacy `direct` input and stored values
+normalize to `cloudflare`; the default is automatic. Custom mode remains independent.
 See [WAF.md](WAF.md) for contracts, filters, privacy and effective-policy rules.
 
 
@@ -2435,3 +2438,48 @@ org.admin scope. Only notification kind is accepted there; project endpoints rej
 The existing org notification settings page owns the template UI. Project settings expose
 request, webhook and deploy scripts in a separate Advanced entry (`settings/extensions`);
 the existing Danger zone entry and URL remain unchanged.
+
+## Geographic routing
+
+See [GEO-ROUTING.md](GEO-ROUTING.md) for activation and fallback semantics.
+Platform admins use GET/PUT `/platform/geo` with `{enabled,default_node,rules:[{country,regions}]}`;
+`revision` is server-owned, and saved enabled is distinct from observed active.
+Node PATCH accepts admin-owned `region`. Members read GET `/orgs/{org}/services/{service}/geo`;
+member/owner PUT saves `{production,previews}` for eligible public stateless HTTP services.
+Responses are no-store, mutations use normal CSRF/OAuth scopes, and all service IDs are org-scoped.
+
+## Node Edge runtime logs
+
+`GET /api/v1/nodes/{node}/edge-logs?before={cursor}&level={DEBUG|INFO|WARN|ERROR}` is
+platform-admin-only (OAuth `platform:admin`), requires an ingress node, and returns
+`Cache-Control: no-store`. Omit `before` for the latest page and `level` for all levels.
+
+```json
+{"state":"ready","entries":[{"id":12,"sequence":1,"at":"2026-11-02T12:00:00Z","level":"INFO","message":"edge: listener started"}],"next":"","retention_days":30,"max_mb":30}
+```
+
+Each page contains at most 200 entries in chronological collection order. `next` is the opaque
+cursor for an older page; filters apply in the database across all retained history. `state`
+reflects the current connection: `ready`, `offline`, or `unsupported` (upgrade the Agent).
+Offline/unsupported nodes still return saved history. Missing nodes return 404; non-ingress
+nodes and invalid cursors/levels return 422. Reads query the platform database, not the Agent.
+
+The collector reads ingress snapshots every five seconds, at most four nodes concurrently,
+with three-second RPC deadlines. Boot IDs and per-boot sequences make snapshots idempotent,
+including after panel restarts and log expiry. Agent buffers contain the latest 200 events;
+uncollected events can be lost on Agent exit or ring overflow. Detectable sequence gaps are
+stored as `edge: runtime events lost before collection`; collection is not a durable Agent spool.
+
+History uses `node_cleanup.settings.log_days` and `log_mb` (defaults: 30 days and 30 MB), applying
+the size budget per node. Retention age starts at first receipt by the panel, independent of
+node clock skew. Age and payload-size cleanup runs once per minute, including when scheduled
+node cleanup is disabled; changed settings apply on the next collection cycle. Age filtering
+also applies immediately at read time. The payload budget includes 128 bytes of metadata per
+entry, excluding SQLite indexes/pages, and can transiently exceed the budget between sweeps.
+Node deletion cascades to history and checkpoints. No independent retention setting is added.
+
+Only fixed diagnostic messages are stored: timestamp, level, message and sequence, with no
+attributes, raw errors, hostnames, URLs or tokens. DEBUG events are captured even if ordinary
+Agent logs start at INFO. This is runtime history, not per-request geographic/access logging.
+The UI refreshes its latest page every two seconds; pause/close stops UI reads, while backend
+collection continues. History navigation pauses live refresh, and copy exports the shown page.

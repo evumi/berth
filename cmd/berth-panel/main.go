@@ -36,7 +36,9 @@ import (
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/eastwest"
+	"github.com/evumi/berth/internal/panel/edgelogs"
 	"github.com/evumi/berth/internal/panel/gate"
+	"github.com/evumi/berth/internal/panel/georouting"
 	"github.com/evumi/berth/internal/panel/ghoidc"
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/moe"
@@ -490,7 +492,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	wafMgr := waf.New(waf.Config{Store: db, Agents: reg, Routes: router, Edge: previewGate, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
 	moeMgr := moe.New(moe.Config{Store: db, Agents: reg, Routes: router, Edge: wafMgr, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
-	router.SetEdge(moeMgr)
+	geoMgr := georouting.New(georouting.Config{Store: db, Agents: reg, Routes: router, Edge: moeMgr, IPs: wafMgr, IsControl: isControlNode})
+	router.SetEdge(geoMgr)
 	data.notify.Template = moeMgr.Template
 	ew := newEastWest(db, srv, c.multi.offlineGrace, log)
 	// ---- project config (ARCHITECTURE "Config") ----
@@ -630,6 +633,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- node cleanup ----
 	cleanupMgr := nodecleanup.New(ctx, nodecleanup.Config{Store: db.System(), Agents: reg, Log: log.With("component", "nodecleanup")})
 	defer cleanupMgr.Close()
+	edgeLogMgr := &edgelogs.Manager{Store: db.System(), Source: reg, Log: log.With("component", "edge-logs")}
 	// ---- end node cleanup ----
 	srv.SetHooks(agentsrv.Hooks{
 		OnWAFEvents: wafMgr.Receive,
@@ -746,7 +750,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		mux.Handle("/api/v1/builds/callback", remoteBuilds.Handler())
 	}
 	mux.Handle("/api/", api.New(api.Deps{
-		Store: db, Secrets: box, DatabaseAgent: srv.Registry(),
+		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelEndpoints: srv, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
@@ -775,6 +779,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelURL:              pu,
 		PanelDomain:           pd,
 		NodeCleanup:           cleanupMgr,
+		Geo:                   geoMgr,
 		WAF:                   wafMgr,
 		Moe:                   moeMgr,
 		Capabilities:          capMgr,
@@ -848,6 +853,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go watchHealth(ctx, guard, httpLis.Addr(), cancelRun, log)
 	go func() { _ = updMgr.Run(ctx) }()
 	go cleanupMgr.Run(ctx)
+	edgeLogCtx, stopEdgeLogs := context.WithCancel(ctx)
+	edgeLogDone := make(chan struct{})
+	go func() { defer close(edgeLogDone); edgeLogMgr.Run(edgeLogCtx) }()
+	defer func() { stopEdgeLogs(); <-edgeLogDone }()
+	go geoMgr.Run(ctx)
 	go wafMgr.Run(ctx)
 	go moeMgr.Run(ctx)
 	go cliAuth.Run(ctx) // panel-core: purges expired CLI tokens

@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { Activity, ArrowDownLeft, ArrowUpRight, Check, CircleHelp, Cloud, Globe2, Layers3, LockKeyhole, Network, Pause, Play, Server, ShieldCheck, ShieldOff, TriangleAlert } from 'lucide-react'
+import { Activity, ArrowDownLeft, ArrowUpRight, Check, CircleHelp, Globe2, Layers3, LockKeyhole, Network, Pause, Play, Server, ShieldCheck, ShieldOff, TriangleAlert } from 'lucide-react'
 import { useT } from '@/i18n'
 import type { WAFPlatformView } from '@/lib/waf'
 import { SEC_HEAD, SEC_BODY } from './project-settings'
@@ -67,7 +67,6 @@ export function WAFOverview({ view }: { view: WAFPlatformView }) {
   const tone: Tone = !enabled ? 'off' : ready ? 'good' : view.nodes.length ? 'warning' : 'neutral'
   const StatusIcon = !enabled ? Pause : ready ? Check : view.nodes.length ? TriangleAlert : CircleHelp
   const status = !enabled ? t.status.off : ready ? t.status.running : view.nodes.length ? t.status.attention : t.status.waiting
-  const cloud = view.settings.client_ip.mode === 'cloudflare'
   const proxy = view.settings.client_ip.mode === 'custom'
   const total = (key: 'inspections' | 'blocked' | 'logged' | 'timeouts' | 'failures') => reporting.reduce((sum, n) => sum + (n[key] || 0), 0)
   const inspections = total('inspections')
@@ -84,14 +83,14 @@ export function WAFOverview({ view }: { view: WAFPlatformView }) {
   }, [inspections, ready, motion])
 
   const nodes = [
-    { id: 'visitor' as const, icon: cloud ? Cloud : Globe2, title: cloud ? 'Cloudflare' : proxy ? t.node.upstream : t.node.visitors, label: cloud ? t.node.trustedRanges : proxy ? t.node.customProxy : t.node.publicRequests },
+    { id: 'visitor' as const, icon: Globe2, title: proxy ? t.node.upstream : t.node.visitors, label: proxy ? t.node.customProxy : t.node.automatic },
     { id: 'traefik' as const, icon: Network, title: 'Traefik', label: t.node.ingress },
     { id: 'edge' as const, icon: Layers3, title: 'Berth Edge', label: t.node.edge },
     { id: 'app' as const, icon: Server, title: t.node.app, label: t.node.appLabel },
   ]
   const d = t.detail
   const detail = {
-    visitor: { title: cloud ? d.visitorCloudTitle : d.visitorTitle, body: cloud ? d.visitorCloud : proxy ? d.visitorProxy : d.visitorDirect },
+    visitor: { title: d.visitorTitle, body: proxy ? d.visitorProxy : d.visitorAutomatic },
     traefik: { title: d.traefikTitle, body: d.traefik },
     edge: { title: d.edgeTitle, body: d.edge },
     app: { title: d.appTitle, body: d.app },

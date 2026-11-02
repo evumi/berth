@@ -46,6 +46,7 @@ type Secrets interface {
 type Deps struct {
 	Mail          *mailer.Service
 	DatabaseAgent DatabaseAgent
+	EdgeLogs      EdgeLogSource
 	Store         store.Store
 	Secrets       Secrets
 	Deploys       core.DeployNotifier
@@ -139,6 +140,7 @@ type Deps struct {
 	// PanelDomain is the platform panel domain setting (paneldomain.go). Nil: 503.
 	PanelDomain PanelDomain
 	NodeCleanup NodeCleanup
+	Geo         GeoManager
 	WAF         WAFManager
 	Moe         MoeManager
 	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
@@ -303,6 +305,7 @@ func (s *server) routes() http.Handler {
 				r.Get("/", s.listNodes)
 				r.Get("/resources", s.nodeResources)
 				r.Get("/{node}/metrics", s.nodeMetrics)
+				r.Get("/{node}/edge-logs", s.nodeEdgeLogs)
 				r.Post("/join-tokens", s.createJoinToken)
 				r.Get("/panel-endpoints", s.getPanelEndpoints)
 				r.Put("/panel-endpoints", s.putPanelEndpoints)
@@ -341,6 +344,7 @@ func (s *server) routes() http.Handler {
 			})
 
 			r.Route("/platform/moe", func(r chi.Router) { r.Use(s.requireAdmin); r.Get("/", s.getPlatformMoe); r.Put("/", s.putPlatformMoe) })
+			r.Route("/platform/geo", func(r chi.Router) { r.Use(s.requireAdmin); r.Get("/", s.getPlatformGeo); r.Put("/", s.putPlatformGeo) })
 			r.Route("/platform/waf", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getPlatformWAF)
@@ -459,6 +463,8 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/logs", s.serviceLogs)
 				r.Get("/services/{service}/metrics", s.serviceMetrics)
 				r.Get("/services/{service}/http-metrics", s.serviceHTTPMetrics)
+				r.Get("/services/{service}/geo", s.getServiceGeo)
+				r.With(member).Put("/services/{service}/geo", s.putServiceGeo)
 				r.Get("/services/{service}/instances", s.serviceInstances)
 				r.Get("/services/{service}/members", s.databaseMembers)
 				r.Get("/instances/{instance}/terminal", s.terminal)

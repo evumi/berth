@@ -1,0 +1,67 @@
+package core
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+)
+
+const GeoDatabaseVersion = "dbip-country-lite-2026-11"
+const GeoDatabaseURL = "https://download.db-ip.com/free/" + GeoDatabaseVersion + ".mmdb.gz"
+const GeoDatabaseSHA256 = "75fe430010f6d38a8c4331c202bf0df6ce3221a6e6d823b9e5a6d951e4cf9758"
+
+type GeoRule struct {
+	Country string   `json:"country"`
+	Regions []string `json:"regions"`
+}
+type GeoPlatform struct {
+	Revision    string    `json:"revision"` // server-owned activation generation
+	Enabled     bool      `json:"enabled"`
+	DefaultNode string    `json:"default_node"`
+	Rules       []GeoRule `json:"rules"`
+}
+type ServiceGeoRouting struct {
+	Production bool `json:"production"`
+	Previews   bool `json:"previews"`
+}
+type GeoProfile struct {
+	DefaultNode string      `json:"default_node"`
+	Rules       []GeoRule   `json:"rules"`
+	ClientIP    WAFClientIP `json:"client_ip"`
+}
+type GeoStatus struct {
+	Revision string `json:"revision"`
+	State    string `json:"state"`
+	Version  string `json:"version"`
+	Error    string `json:"error,omitempty"`
+	Bytes    int64  `json:"bytes"`
+}
+
+var regionPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+var countryPattern = regexp.MustCompile(`^[A-Z]{2}$`)
+
+func ValidRegion(s string) bool { return s == "" || regionPattern.MatchString(s) }
+func (p GeoPlatform) Validate() error {
+	data, _ := json.Marshal(p.Rules)
+	if len(data) > 48<<10 {
+		return fmt.Errorf("geo rules size: %w", ErrInvalid)
+	}
+	if len(p.Rules) > 250 || len(p.DefaultNode) > 128 {
+		return fmt.Errorf("geo settings: %w", ErrInvalid)
+	}
+	seen := map[string]bool{}
+	for _, r := range p.Rules {
+		if !countryPattern.MatchString(r.Country) || r.Country == "ZZ" || r.Country == "XX" || seen[r.Country] || len(r.Regions) == 0 || len(r.Regions) > 16 {
+			return fmt.Errorf("geo country rule: %w", ErrInvalid)
+		}
+		seen[r.Country] = true
+		regions := map[string]bool{}
+		for _, v := range r.Regions {
+			if v == "" || !ValidRegion(v) || regions[v] {
+				return fmt.Errorf("geo region: %w", ErrInvalid)
+			}
+			regions[v] = true
+		}
+	}
+	return nil
+}

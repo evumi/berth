@@ -8,6 +8,7 @@ import { Chart } from '@tanstack/charts/react'
 import { Activity, ArrowDownUp, Cpu, MemoryStick } from 'lucide-react'
 import { q } from '@/lib/queries'
 import { timeTooltip } from '@/lib/chart-tooltip'
+import { httpMetricSeries } from '@/lib/metrics'
 import type { InstanceMetrics } from '@/lib/types'
 import { fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
 import { useLang, useT, type Lang } from '@/i18n'
@@ -55,7 +56,10 @@ function MetricsTab() {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-lg font-medium text-title">{t.metrics.title}</h2>
+        <div className="flex items-center gap-2">
+          <h2 className="text-lg font-medium text-title">{t.metrics.title}</h2>
+          {m.isPlaceholderData && <span role="status" className="text-xs text-description">{t.metrics.updating}</span>}
+        </div>
         <Segmented
           size="sm"
           value={range}
@@ -138,11 +142,9 @@ function HTTPMetricsSection({ org, service, environment, since }: { org: string;
   const codes = [...statuses].filter(([, count]) => count > 0).sort(([a], [b]) => Number(a) - Number(b))
   const fmt = new Intl.NumberFormat(lang === 'zh' ? 'zh-CN' : 'en', { maximumFractionDigits: 2 })
   const percent = (v: number) => total ? `${fmt.format(v / total * 100)}%` : '0%'
-  const rows: Row[] = []
-  let segment = 0
-  points.forEach((p, i) => {
-    if (i && Date.parse(p.at) - Date.parse(points[i - 1]!.at) > (data?.resolution_seconds ?? 60) * 1000 * 1.5) segment++
-    rows.push({ t: Date.parse(p.at), v: p.qps, series: `QPS ${segment}` })
+  const { rows, gaps } = httpMetricSeries(points, data?.resolution_seconds ?? 60)
+  const gapTime = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   })
   return <section className="flex flex-col gap-3" aria-label={t.metrics.http}>
     <div>
@@ -150,10 +152,18 @@ function HTTPMetricsSection({ org, service, environment, since }: { org: string;
       <p className="mt-1 text-xs text-description">{t.metrics.httpScope}</p>
     </div>
     {query.isError ? <Card className="flex items-center justify-between gap-3 p-4"><p role="alert">{t.metrics.httpError}</p><Button size="sm" onClick={() => query.refetch()}>{t.metrics.retry}</Button></Card>
-      : query.isPending ? <Card className="p-4"><Skeleton className="h-44 w-full" /></Card>
+      : query.isPending ? <Card className="p-4"><Skeleton className="h-44 w-full rounded-md" /></Card>
       : points.length === 0 ? <Card><EmptyState icon={Activity} title={t.metrics.httpEmpty} body={t.metrics.httpEmptyBody} /></Card>
       : <>
+        {query.isPlaceholderData && <p role="status" className="text-xs text-description">{t.metrics.updating}</p>}
         {data?.stale && <p role="status" className="text-xs text-description">{t.metrics.httpStale}</p>}
+        {gaps.length > 0 && <details className="rounded-md border border-border-light px-3 py-2 text-xs text-description">
+          <summary className="cursor-pointer">{t.metrics.httpGaps(gaps.length)}</summary>
+          <p className="mt-2">{t.metrics.httpGapsBody}</p>
+          <ul className="mt-2 max-h-32 overflow-auto tabular-nums">
+            {gaps.map((gap) => <li key={gap.from}>{gapTime.format(gap.from)}{gap.to > gap.from ? ` – ${gapTime.format(gap.to)}` : ''}</li>)}
+          </ul>
+        </details>}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           {[[t.metrics.latestQPS, data?.stale ? '—' : fmt.format(points[points.length - 1]!.qps)], [t.metrics.requests, fmt.format(total)], [t.metrics.serverErrors, percent(serverErrors)]].map(([label, value]) =>
             <Card key={label} className="p-4"><div className="text-xs text-description">{label}</div><div className="mt-2 text-2xl font-medium tabular-nums text-title">{value}</div></Card>)}
@@ -287,9 +297,9 @@ function MetricCard({
         },
         color: legend ? { legend: colorLegend({}) } : undefined,
         focus: 'group-x',
-        tooltip: timeTooltip(lang, FORMATS[kind]),
+        tooltip: timeTooltip(lang, FORMATS[kind], kind === 'qps' ? label : undefined),
       }),
-    [rows, lang, span, kind, legend],
+    [rows, lang, span, kind, legend, label],
   )
   return (
     <Card className={className}>

@@ -493,3 +493,10 @@ func (m *Manager) DeleteVolume(ctx context.Context, node, name, confirm string) 
 	r.OrphanVolumes = kept
 	return m.save(ctx, resultPrefix+node, r)
 }
+
+// LogRetention shares the platform log policy with Edge history. Do not silently
+// prune with defaults on read errors: an unavailable setting must not erase history.
+func LogRetention(ctx context.Context, st SettingReader) (days int, maxBytes int64, err error) {
+	s, err := loadSettings(ctx, st)
+	return s.LogDays, int64(s.LogMB) << 20, err
+}

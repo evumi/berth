@@ -1,0 +1,111 @@
+import { test, expect } from '@playwright/test'
+import { selectOption } from './select'
+for (const lang of ['zh', 'en'] as const) {
+  test(`geographic plugin settings ${lang}`, async ({ page }) => {
+    await page.addInitScript(
+      (lang) => localStorage.setItem('berth_lang', lang),
+      lang,
+    )
+    await page.setViewportSize({
+      width: lang === 'zh' ? 1440 : 390,
+      height: 1000,
+    })
+    await page.goto('/o/org_harbor/plugins?plugin=geo&mock=in')
+    await expect(page.locator('#geo-enabled')).toBeVisible()
+    if (lang === 'en')
+      await page.getByRole('button', { name: 'Menu', exact: true }).click()
+    await expect(
+      page.getByRole('link', {
+        name: lang === 'zh' ? '插件' : 'Plugins',
+        exact: true,
+      }),
+    ).toBeVisible()
+    if (lang === 'en')
+      await page.getByRole('link', { name: 'Plugins', exact: true }).click()
+    await page.locator('#geo-enabled').click()
+    await page
+      .getByRole('button', {
+        name: lang === 'zh' ? '添加地域规则' : 'Add region rule',
+        exact: true,
+      })
+      .click()
+    await page.locator('#geo-country-0').fill('US')
+    await page.locator('#geo-regions-0').fill('us-west,sg')
+    await page
+      .getByRole('button', {
+        name: lang === 'zh' ? '保存' : 'Save',
+        exact: true,
+      })
+      .click()
+    await expect(
+      page.getByText(lang === 'zh' ? '已启用' : 'Active', { exact: true }),
+    ).toBeVisible({ timeout: 15000 })
+    await expect(page.locator('#geo-regions-0')).toHaveValue('us-west,sg')
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    ).toBe(true)
+    await page.screenshot({
+      path: `screenshots/geo-plugin-${lang}.png`,
+      fullPage: true,
+    })
+    await page.locator('#geo-enabled').click()
+    await page
+      .getByRole('button', {
+        name: lang === 'zh' ? '保存' : 'Save',
+        exact: true,
+      })
+      .click()
+    await expect(
+      page
+        .getByText(lang === 'zh' ? '未启用' : 'Disabled', { exact: true })
+        .first(),
+    ).toBeVisible()
+  })
+}
+test('legacy firewall entry keeps automatic and custom proxy choices', async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
+  await page.goto('/o/org_harbor/settings/system?section=waf&mock=in')
+  await expect(page).toHaveURL(/\/plugins\?plugin=waf/)
+  const source = page.getByRole('combobox', { name: 'Visitor IP source' })
+  await expect(source).toHaveText('Direct / Cloudflare (automatic)')
+  await selectOption(source, 'custom')
+  await expect(page.locator('#waf-cidrs')).toBeVisible()
+  await selectOption(source, 'cloudflare')
+  await expect(page.locator('#waf-cidrs')).toHaveCount(0)
+})
+test('node region and service opt-in persist independently', async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
+  await page.goto('/o/org_harbor/nodes?mock=in')
+  await page
+    .getByRole('button', { name: /Actions/ })
+    .first()
+    .click()
+  await page.getByRole('menuitem', { name: 'Configure region' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('textbox', { name: 'Node region' }).fill('us-west')
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(
+    dialog.getByRole('button', { name: 'Save', exact: true }),
+  ).toBeDisabled()
+  await page.goto('/o/org_harbor/services/svc_web/settings?mock=in')
+  await page.locator('#geo-production').click()
+  await page
+    .locator('#geo-production')
+    .locator('xpath=ancestor::form')
+    .getByRole('button', { name: 'Save', exact: true })
+    .click()
+  await expect(page.locator('#geo-production')).toHaveAttribute(
+    'aria-checked',
+    'true',
+  )
+  await expect(page.locator('#geo-previews')).toHaveAttribute(
+    'aria-checked',
+    'false',
+  )
+})

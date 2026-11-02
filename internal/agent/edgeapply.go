@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 
 	"github.com/evumi/berth/internal/agent/docker"
@@ -47,29 +48,35 @@ func startEdge(ctx context.Context, cfg Config, nodeID string, ingress bool, rou
 	if !ingress {
 		return nil
 	}
+	logger := cfg.Logger.With("component", "edge")
+	if cfg.EdgeLogs != nil {
+		logger = slog.New(cfg.EdgeLogs.Handler(logger.Handler()))
+	}
 	if cfg.EdgeAddr == "" {
-		cfg.Logger.Warn("edge proxy is off (--edge off): protected hostnames answer 503 on this node and toolbars are not injected")
+		logger.Warn("edge proxy is off (--edge off): protected hostnames answer 503 on this node and toolbars are not injected")
 		return &edgeRunner{why: "edge proxy is off (--edge off)"}
 	}
-	e := edge.New(edge.Config{WAF: cfg.WAF, Moe: cfg.Moe, Addr: cfg.EdgeAddr, StateFile: filepath.Join(cfg.DataDir, "edge-table.json"), Log: cfg.Logger.With("component", "edge"), NodeID: nodeID})
+	e := edge.New(edge.Config{Geo: cfg.Geo, WAF: cfg.WAF, Moe: cfg.Moe, Addr: cfg.EdgeAddr, StateFile: filepath.Join(cfg.DataDir, "edge-table.json"), Log: logger, NodeID: nodeID})
 	r := &edgeRunner{port: e.Port()}
 	// Never a database's external port, whether or not the edge got its port.
 	docker.ReserveHostPorts(r.port)
 	ln, err := e.Listen()
 	if err != nil {
-		cfg.Logger.Error("EDGE PROXY NOT RUNNING: protected hostnames answer 503 on this node until the agent restarts with a free --edge address",
+		logger.Error("EDGE PROXY NOT RUNNING: protected hostnames answer 503 on this node until the agent restarts with a free --edge address",
 			"addr", cfg.EdgeAddr, "err", err)
 		r.why = err.Error()
 		return r
 	}
+	logger.Info("edge: listener started")
 	r.srv = e
 	routes.EdgeURL = e.URL()
 	ctx, r.stop = context.WithCancel(ctx)
 	r.done = make(chan struct{})
 	go func() {
 		defer close(r.done)
+		defer logger.Info("edge: listener stopped")
 		if err := e.Serve(ctx, ln); err != nil {
-			cfg.Logger.Error("edge proxy stopped; protected and toolbar hostnames answer 502", "err", err)
+			logger.Error("edge proxy stopped; protected and toolbar hostnames answer 502", "err", err)
 		}
 	}()
 	return r

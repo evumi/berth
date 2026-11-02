@@ -3450,6 +3450,8 @@ The optional `berth-waf` process contains Coraza/CRS; panel and agent binaries d
 the engine. Platform policy is off by default. Signed versioned R2 assets are staged by
 the panel and installed on demand by ingress agents. Edge performs request inspection
 and optional response status/header phase 3 over an inherited private Unix socket.
+The default visitor-IP policy handles direct and Cloudflare traffic together, trusting
+CF-Connecting-IP only from official Cloudflare peers; custom proxies are configured separately.
 Organization-scoped SQLite settings/events, failure behavior, resource bounds, isolation
 and verification limitations are specified in [WAF.md](WAF.md).
 
@@ -3509,3 +3511,39 @@ A converter may return `{event:"ignore"}` (no ref/commit) for unrelated provider
 the delivery is marked done and answered 200 without a deployment. Owners revoke an
 endpoint by deleting it, which also drops its replay hashes; listing returns metadata
 and the public path only, never the signing key.
+
+## Optional geographic routing
+
+The GeoIP plugin is a data-backed module inside ingress Edge. Signed agent code pins the
+official DB-IP country archive and expanded checksum. SetGeoIP carries desired enablement,
+data version and activation revision; current-connection heartbeats must match before
+the panel publishes GeoProfile routes and reports activation after route confirmation.
+No per-request remote query or plugin IPC is involved. One synchronized read-only mmap
+serves all opted-in services. Region selection reuses existing weighted/healthy backend
+pools, then defaults to the chosen node's same-service instance and other healthy replicas.
+Node region is administrator-owned; service opt-ins are tenant scoped. Defaults are disabled.
+Lifecycle, resources, rollout and data-update limitations: [GEO-ROUTING.md](GEO-ROUTING.md).
+
+### Edge runtime log history
+
+Ingress agents keep a 200-entry fixed ring of allowlisted Edge event messages. A slog wrapper
+captures timestamp, level and fixed message only; attributes stay out of the ring. A random
+boot ID and monotonic sequence identify events. `Hello.edge_log_history` advertises durable
+collection support alongside `edge_logs`; snapshots bypass the Agent command-result cache.
+
+`internal/panel/edgelogs` collects snapshots every five seconds with at most four concurrent
+three-second RPCs. System-scoped `node_edge_logs` and `node_edge_log_cursors` persist history and
+checkpoints transactionally. Repeated snapshots do not reinsert expired logs. A missing sequence
+range creates a fixed gap diagnostic; the in-memory Agent ring is not a durable offline spool.
+Request paths never write to SQLite. Node deletion cascades to both tables.
+
+The collector reuses `node_cleanup.settings.log_days` and `log_mb`, default 30 days/30 MB per
+node, even if the maintenance scheduler is disabled. Cleanup runs once a minute and upon policy
+changes; age filtering applies on reads immediately. TTL uses first receipt by the panel, avoiding
+clock skew. The byte budget counts payload plus 128 bytes metadata per record, excluding SQLite
+indexes/pages, and may be exceeded briefly between sweeps. Checkpoints survive log expiry.
+
+The admin-only endpoint pages stored history by node and ID (200 records), with a database-level
+severity filter. Offline or older agents retain readable history. The UI uses temporary page state,
+foreground-only polling and AbortController cleanup. Closing the viewer stops only UI reads;
+collection continues until panel shutdown, which cancels and joins the collector before DB close.

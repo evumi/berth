@@ -221,7 +221,7 @@ const nodeWriteCols = `id, name, status, ingress, worker, backend_ip, public_ip,
 	external_allowlist, external_allowlist_error, external_ports, public_address, edge_proxy, edge_port, capacity_reported_at,
 	arch, builder, cordoned, short_environment_dns, short_service_dns`
 
-const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at`
+const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at, region`
 
 func scanNode(s scanner) (*core.Node, error) {
 	var n core.Node
@@ -233,7 +233,7 @@ func scanNode(s scanner) (*core.Node, error) {
 		&n.CPUMilli, &n.MemoryMB, &n.CertSerial, &seen, &created, &warnings,
 		&extAllow, &n.ExternalAllowlistError, &n.ExternalPorts, &n.PublicAddress, &edge, &n.EdgePort, &reported,
 		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS,
-		&offlineState, &n.OfflineError, &offlineAt); err != nil {
+		&offlineState, &n.OfflineError, &offlineAt, &n.Region); err != nil {
 		return nil, err
 	}
 	n.ExternalAllowlist = extAllow == 1
@@ -603,4 +603,9 @@ func (s *systemStore) InstallationByGitHubID(ctx context.Context, installationID
 	}
 	g.CreatedAt = fromTS(created)
 	return &g, nil
+}
+
+func (s *systemStore) SetNodeRegion(ctx context.Context, id, region string) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET region = ? WHERE id = ?`, region, id)
+	return affected(res, err, "node")
 }

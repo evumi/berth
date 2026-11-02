@@ -535,6 +535,7 @@ export interface InstanceMetrics {
 export type NodeStatus = 'online' | 'offline' | 'pending'
 
 export interface BerthNode {
+  region?: string
   id: string
   name: string
   status: NodeStatus
@@ -591,6 +592,7 @@ export interface OfflineReport {
 
 /** PATCH /nodes/{node}: at least one field. */
 export interface NodePatch {
+  region?: string
   public_address?: string
   worker?: boolean
   builder?: boolean

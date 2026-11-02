@@ -14,8 +14,9 @@ import (
 const passiveDown = 10 * time.Second
 
 type backend struct {
-	addr   string // host:port
-	weight int
+	node, region string
+	addr         string // host:port
+	weight       int
 
 	cur       int       // smooth weighted round robin state (pool.mu)
 	downUntil time.Time // passive: a dial failed (pool.mu)
@@ -39,7 +40,7 @@ func (p *pool) same(bs []*backend, healthPath string) bool {
 		return false
 	}
 	for i := range bs {
-		if p.backends[i].addr != bs[i].addr || p.backends[i].weight != bs[i].weight {
+		if p.backends[i].addr != bs[i].addr || p.backends[i].weight != bs[i].weight || p.backends[i].node != bs[i].node || p.backends[i].region != bs[i].region {
 			return false
 		}
 	}
@@ -48,6 +49,10 @@ func (p *pool) same(bs []*backend, healthPath string) bool {
 
 // pick chooses a backend, skipping ones in skip.
 func (p *pool) pick(now time.Time, skip map[*backend]bool) *backend {
+	return p.pickGeo(now, skip, nil)
+}
+
+func (p *pool) pickGeo(now time.Time, skip map[*backend]bool, geo *geoChoice) *backend {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	choose := func(ok func(*backend) bool) *backend {
@@ -68,7 +73,21 @@ func (p *pool) pick(now time.Time, skip map[*backend]bool) *backend {
 		}
 		return best
 	}
-	if b := choose(func(b *backend) bool { return !b.unhealthy && now.After(b.downUntil) }); b != nil {
+	healthy := func(b *backend) bool { return !b.unhealthy && !now.Before(b.downUntil) }
+	if geo != nil {
+		for _, region := range geo.regions {
+			if b := choose(func(b *backend) bool { return b.region == region && healthy(b) }); b != nil {
+				return b
+			}
+		}
+		if geo.defaultNode != "" {
+			if b := choose(func(b *backend) bool { return b.node == geo.defaultNode && healthy(b) }); b != nil {
+				return b
+			}
+		}
+		return choose(healthy)
+	}
+	if b := choose(healthy); b != nil {
 		return b
 	}
 	return choose(func(*backend) bool { return true })
@@ -104,7 +123,8 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	tried := map[*backend]bool{}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		b := p.pick(t.now(), tried)
+		geo, _ := req.Context().Value(geoChoiceKey{}).(*geoChoice)
+		b := p.pickGeo(t.now(), tried, geo)
 		if b == nil {
 			break
 		}

@@ -1,0 +1,370 @@
+import * as React from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Globe } from 'lucide-react'
+import { api } from '@/lib/api'
+import { geoAPI, type GeoView, type ServiceGeoView } from '@/lib/geo'
+import { q, qk } from '@/lib/queries'
+import type { BerthNode } from '@/lib/types'
+import { useGeoText } from '@/i18n/geo'
+import { useT } from '@/i18n'
+import { can, useOrgRole, toastError } from './shell'
+import { ErrorState } from './common'
+import { SettingsSkeleton } from './settings-skeleton'
+import { SwitchRow } from './project-settings'
+import { Card, CardHeader, CardBody, CardFooter } from './ui/card'
+import { Button } from './ui/button'
+import { Badge } from './ui/badge'
+import { Field, Input, NativeSelect } from './ui/input'
+import { Callout, toast } from './ui/feedback'
+
+export function PlatformGeoSettings() {
+  const query = useQuery({
+    queryKey: ['platform-geo'],
+    queryFn: geoAPI.platform,
+    refetchInterval: 5000,
+  })
+  if (query.isPending) return <SettingsSkeleton />
+  if (query.isError)
+    return <ErrorState error={query.error} onRetry={() => query.refetch()} />
+  return <GeoForm view={query.data} />
+}
+function GeoForm({ view }: { view: GeoView }) {
+  const t = useGeoText(),
+    T = useT(),
+    qc = useQueryClient(),
+    nodes = useQuery(q.nodes())
+  const [draft, setDraft] = React.useState(view.settings),
+    previous = React.useRef(view.settings)
+  React.useEffect(() => {
+    const old = previous.current
+    setDraft((current) =>
+      JSON.stringify(current) === JSON.stringify(old) ? view.settings : current,
+    )
+    previous.current = view.settings
+  }, [view.settings])
+  const save = useMutation({
+    mutationFn: () => geoAPI.putPlatform(draft),
+    onSuccess: (v) => {
+      qc.setQueryData(['platform-geo'], v)
+      setDraft(v.settings)
+      toast(t.saved)
+    },
+    onError: (e) => toastError(T, e),
+  })
+  const valid = draft.rules.every(
+    (r, i) =>
+      /^[A-Z]{2}$/.test(r.country) &&
+      !['XX', 'ZZ'].includes(r.country) &&
+      draft.rules.findIndex((v) => v.country === r.country) === i &&
+      r.regions.length > 0 &&
+      r.regions.length <= 16 &&
+      new Set(r.regions).size === r.regions.length &&
+      r.regions.every((v) => /^[a-z][a-z0-9-]{0,31}$/.test(v)),
+  )
+  return (
+    <div className="flex flex-col gap-5">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (valid) save.mutate()
+        }}
+      >
+        <Card>
+          <CardHeader
+            icon={<Globe />}
+            title={t.title}
+            description={t.description}
+            actions={
+              <Badge tone={view.state === 'active' ? 'ok' : 'neutral'}>
+                {t.state[view.state] ?? view.state}
+              </Badge>
+            }
+          />
+          <CardBody className="flex flex-col gap-5">
+            <SwitchRow
+              id="geo-enabled"
+              label={t.enable}
+              checked={draft.enabled}
+              onChange={(enabled) => setDraft({ ...draft, enabled })}
+            />
+            <p className="text-sm text-description">{t.lifecycle}</p>
+            <Field label={t.defaultNode} htmlFor="geo-default">
+              <NativeSelect
+                id="geo-default"
+                value={draft.default_node}
+                onChange={(e) =>
+                  setDraft({ ...draft, default_node: e.target.value })
+                }
+              >
+                <option value="">{t.automaticControl}</option>
+                {nodes.data?.items.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name}
+                    {n.region ? ` · ${n.region}` : ''}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+            <p className="text-sm text-description">{t.fallback}</p>
+            {!draft.rules.length && (
+              <p className="text-sm text-description">{t.noRules}</p>
+            )}
+            {draft.rules.map((r, i) => (
+              <div key={i} className="grid gap-3 sm:grid-cols-[8rem_1fr_auto]">
+                <Field label={t.country} htmlFor={`geo-country-${i}`}>
+                  <Input
+                    id={`geo-country-${i}`}
+                    maxLength={2}
+                    placeholder="US"
+                    value={r.country}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        rules: draft.rules.map((v, j) =>
+                          i === j
+                            ? { ...v, country: e.target.value.toUpperCase() }
+                            : v,
+                        ),
+                      })
+                    }
+                  />
+                </Field>
+                <Field label={t.regions} htmlFor={`geo-regions-${i}`}>
+                  <Input
+                    id={`geo-regions-${i}`}
+                    placeholder="us-west, sg"
+                    value={r.regions.join(',')}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        rules: draft.rules.map((v, j) =>
+                          i === j
+                            ? {
+                                ...v,
+                                regions: e.target.value
+                                  .split(',')
+                                  .map((s) => s.trim()),
+                              }
+                            : v,
+                        ),
+                      })
+                    }
+                  />
+                </Field>
+                <Button
+                  type="button"
+                  className="self-end"
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      rules: draft.rules.filter((_, j) => j !== i),
+                    })
+                  }
+                >
+                  {t.remove}
+                </Button>
+              </div>
+            ))}
+            <p className="text-sm text-description">{t.regionHint}</p>
+            <Button
+              type="button"
+              className="self-start"
+              disabled={draft.rules.length >= 250}
+              onClick={() =>
+                setDraft({
+                  ...draft,
+                  rules: [...draft.rules, { country: '', regions: [] }],
+                })
+              }
+            >
+              {t.add}
+            </Button>
+            {!valid && <Callout tone="warn">{t.invalid}</Callout>}
+            {view.error && <Callout tone="warn">{view.error}</Callout>}
+          </CardBody>
+          <CardFooter>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!valid}
+              loading={save.isPending}
+            >
+              {t.save}
+            </Button>
+          </CardFooter>
+        </Card>
+      </form>
+      <Card>
+        <CardHeader title={t.database} description={view.database_version} />
+        <CardBody className="flex flex-col gap-4">
+          {!view.nodes.length && <p>{t.noNodes}</p>}
+          {view.nodes.map((n) => (
+            <div key={n.node} className="border-b border-border-light pb-3">
+              <div className="flex items-center justify-between gap-3">
+                <span title={n.node}>
+                  {n.name}
+                  {n.region ? ` · ${n.region}` : ''}
+                </span>
+                <Badge tone={n.state === 'failed' ? 'warn' : 'neutral'}>
+                  {t.state[n.state] ?? n.state}
+                </Badge>
+              </div>
+              {n.bytes > 0 && (
+                <p className="text-sm text-description">
+                  {(n.bytes / 1048576).toFixed(1)} MiB · {n.version}
+                </p>
+              )}
+              {n.error && <p className="text-sm text-danger-fg">{n.error}</p>}
+            </div>
+          ))}
+          <a
+            href="https://db-ip.com"
+            target="_blank"
+            rel="noreferrer"
+            className="text-sm underline"
+          >
+            {t.source}
+          </a>
+        </CardBody>
+      </Card>
+    </div>
+  )
+}
+export function NodeRegionEditor({ node }: { node: BerthNode }) {
+  const t = useGeoText(),
+    T = useT(),
+    qc = useQueryClient(),
+    [value, setValue] = React.useState(node.region ?? '')
+  React.useEffect(() => setValue(node.region ?? ''), [node.region])
+  const save = useMutation({
+    mutationFn: () => api.patchNode(node.id, { region: value }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.nodes })
+      void qc.invalidateQueries({ queryKey: ['platform-geo'] })
+      toast(t.saved)
+    },
+    onError: (e) => toastError(T, e),
+  })
+  const valid = value === '' || /^[a-z][a-z0-9-]{0,31}$/.test(value)
+  return (
+    <form
+      className="flex flex-col gap-4"
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (valid && value !== (node.region ?? '') && !save.isPending) save.mutate()
+      }}
+    >
+      <Field
+        label={t.nodeRegion}
+        htmlFor={`region-${node.id}`}
+        hint={t.regionExample}
+      >
+        <Input
+          id={`region-${node.id}`}
+          value={value}
+          maxLength={32}
+          onChange={(e) => setValue(e.target.value)}
+        />
+      </Field>
+      <p className="text-xs text-description">{t.regionManual}</p>
+      <div className="flex justify-end border-t border-border-light pt-4">
+        <Button
+          type="submit"
+          variant="primary"
+          disabled={!valid || value === (node.region ?? '')}
+          loading={save.isPending}
+        >
+          {t.save}
+        </Button>
+      </div>
+    </form>
+  )
+}
+export function ServiceGeoSettings({
+  org,
+  service,
+}: {
+  org: string
+  service: string
+}) {
+  const query = useQuery({
+    queryKey: ['service-geo', org, service],
+    queryFn: () => geoAPI.service(org, service),
+    refetchInterval: 10000,
+  })
+  if (query.isPending) return <SettingsSkeleton />
+  if (query.isError)
+    return <ErrorState error={query.error} onRetry={() => query.refetch()} />
+  return <ServiceGeoForm org={org} service={service} view={query.data} />
+}
+function ServiceGeoForm({
+  org,
+  service,
+  view,
+}: {
+  org: string
+  service: string
+  view: ServiceGeoView
+}) {
+  const t = useGeoText(),
+    T = useT(),
+    qc = useQueryClient(),
+    writable = can(useOrgRole(org), 'member')
+  const [draft, setDraft] = React.useState(view.settings),
+    previous = React.useRef(view.settings)
+  React.useEffect(() => {
+    const old = previous.current
+    setDraft((current) =>
+      JSON.stringify(current) === JSON.stringify(old) ? view.settings : current,
+    )
+    previous.current = view.settings
+  }, [view.settings])
+  const save = useMutation({
+    mutationFn: () => geoAPI.putService(org, service, draft),
+    onSuccess: (v) => {
+      qc.setQueryData(['service-geo', org, service], v)
+      setDraft(v.settings)
+      toast(t.saved)
+    },
+    onError: (e) => toastError(T, e),
+  })
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        save.mutate()
+      }}
+    >
+      <Card>
+        <CardHeader title={t.service} description={t.serviceHint} />
+        <CardBody className="flex flex-col gap-4">
+          <SwitchRow
+            id="geo-production"
+            label={t.production}
+            checked={draft.production}
+            disabled={!writable}
+            onChange={(production) => setDraft({ ...draft, production })}
+          />
+          <SwitchRow
+            id="geo-previews"
+            label={t.previews}
+            checked={draft.previews}
+            disabled={!writable}
+            onChange={(previews) => setDraft({ ...draft, previews })}
+          />
+          {view.platform_state !== 'active' && <Callout>{t.pending}</Callout>}
+        </CardBody>
+        <CardFooter>
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={!writable}
+            loading={save.isPending}
+          >
+            {t.save}
+          </Button>
+        </CardFooter>
+      </Card>
+    </form>
+  )
+}

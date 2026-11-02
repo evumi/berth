@@ -8,10 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
-	"net/netip"
-	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -63,7 +60,7 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(p.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	clientIP, trustedCF := wafClientIP(r, p.ClientIP)
+	clientIP, trustedCF := resolveClientIP(r, p.ClientIP)
 	if p.ClientIP.Mode == "cloudflare" && !trustedCF {
 		r.Header.Del("CF-Connecting-IP")
 	}
@@ -123,66 +120,6 @@ type replayedBody struct {
 	io.Closer
 }
 
-func wafClientIP(r *http.Request, c core.WAFClientIP) (string, bool) {
-	remote, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		remote = r.RemoteAddr
-	}
-	peer, err := netip.ParseAddr(remote)
-	if err != nil {
-		return "", false
-	}
-	peer = peer.Unmap()
-	// Only the node-local Traefik may supply the chain. Never trust an external caller of edge.
-	if !peer.IsLoopback() {
-		return peer.String(), false
-	}
-	chain := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-	if len(chain) > 0 {
-		if a, e := netip.ParseAddr(strings.TrimSpace(chain[len(chain)-1])); e == nil {
-			peer = a.Unmap()
-		} else {
-			return peer.String(), false
-		}
-	}
-	trusted := func(a netip.Addr) bool {
-		for _, s := range c.TrustedCIDRs {
-			p, e := netip.ParsePrefix(s)
-			if e == nil && p.Contains(a) {
-				return true
-			}
-		}
-		return false
-	}
-	if c.Mode == "direct" || !trusted(peer) {
-		return peer.String(), false
-	}
-	header := c.Header
-	if c.Mode == "cloudflare" {
-		header = "CF-Connecting-IP"
-	}
-	value := r.Header.Get(header)
-	if header == "X-Forwarded-For" {
-		for i := len(chain) - 1; i >= 0; i-- {
-			a, e := netip.ParseAddr(strings.TrimSpace(chain[i]))
-			if e != nil {
-				return peer.String(), false
-			}
-			a = a.Unmap()
-			if !trusted(a) {
-				return a.String(), false
-			}
-		}
-		return peer.String(), false
-	}
-	if len(r.Header.Values(header)) != 1 {
-		return peer.String(), false
-	}
-	if a, e := netip.ParseAddr(strings.TrimSpace(value)); e == nil {
-		return a.Unmap().String(), c.Mode == "cloudflare"
-	}
-	return peer.String(), false
-}
 func decodeWAF(b []byte) (*core.WAFProfile, error) {
 	if len(b) == 0 {
 		return nil, nil
@@ -243,7 +180,7 @@ func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hos
 		return unavailable()
 	}
 	if v.Action == "log" || v.Action == "block" {
-		ip, _ := wafClientIP(r, p.ClientIP)
+		ip, _ := resolveClientIP(r, p.ClientIP)
 		s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: r.Method, ClientIP: ip, Action: v.Action, Matches: v.Matches})
 	}
 	if v.Action == "block" && p.Block {

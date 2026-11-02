@@ -1,0 +1,63 @@
+// Package edgelog keeps a bounded, sanitized view of Edge runtime events.
+package edgelog
+
+import (
+	"context"
+	"crypto/rand"
+	"log/slog"
+	"sync"
+
+	"github.com/evumi/berth/internal/core"
+)
+
+type Buffer struct {
+	mu          sync.Mutex
+	bootID      string
+	sequence    int64
+	entries     [core.EdgeLogLimit]core.EdgeLogEntry
+	next, count int
+}
+
+func New() *Buffer { return &Buffer{bootID: rand.Text()} }
+
+func (b *Buffer) Snapshot() core.EdgeLogSnapshot {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := core.EdgeLogSnapshot{BootID: b.bootID, State: "ready", Entries: make([]core.EdgeLogEntry, 0, b.count)}
+	for i := 0; i < b.count; i++ {
+		out.Entries = append(out.Entries, b.entries[(b.next-b.count+i+core.EdgeLogLimit)%core.EdgeLogLimit])
+	}
+	return out
+}
+
+func (b *Buffer) Handler(parent slog.Handler) slog.Handler { return &handler{b, parent} }
+
+type handler struct {
+	buffer *Buffer
+	parent slog.Handler
+}
+
+func (h *handler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *handler) Handle(ctx context.Context, r slog.Record) error {
+	if core.ValidEdgeLogMessage(r.Message) {
+		b := h.buffer
+		b.mu.Lock()
+		b.sequence++
+		b.entries[b.next] = core.EdgeLogEntry{Sequence: b.sequence, At: r.Time.UTC(), Level: r.Level.String(), Message: r.Message}
+		b.next = (b.next + 1) % core.EdgeLogLimit
+		if b.count < core.EdgeLogLimit {
+			b.count++
+		}
+		b.mu.Unlock()
+	}
+	if h.parent.Enabled(ctx, r.Level) {
+		return h.parent.Handle(ctx, r)
+	}
+	return nil
+}
+func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &handler{h.buffer, h.parent.WithAttrs(attrs)}
+}
+func (h *handler) WithGroup(name string) slog.Handler {
+	return &handler{h.buffer, h.parent.WithGroup(name)}
+}

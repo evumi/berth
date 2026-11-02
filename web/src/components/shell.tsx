@@ -1,9 +1,11 @@
 import * as React from 'react'
+import { useGeoText } from '@/i18n/geo'
 import { RouteSkeleton } from './page-skeleton'
 import { Link, useNavigate, useParams, useRouter, useRouterState } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { Dialog as D } from 'radix-ui'
 import {
+  Puzzle,
   Archive,
   Cable,
   ChartNoAxesCombined,
@@ -554,7 +556,7 @@ interface TabItem {
 }
 
 function useOrgTabs(org: string): TabItem[] {
-  const t = useT()
+  const t = useT(), geo = useGeoText()
   const me = useMe()
   const role = useOrgRole(org)
   const nodes = useQuery({ ...q.nodes(), enabled: me.platform_admin })
@@ -566,6 +568,7 @@ function useOrgTabs(org: string): TabItem[] {
     items.push({ to: '/o/$org/updates', label: t.nav.updates, icon: ArrowUpCircle, dot: updates.data?.available ? t.nav.updateAvailable : undefined })
   items.push({ to: '/o/$org/members', label: t.nav.members, icon: Users })
   if (role === 'owner') items.push({ to: '/o/$org/audit', label: t.nav.audit, icon: ScrollText })
+  if (me.platform_admin) items.push({ to: '/o/$org/plugins', label: geo.plugins, icon: Puzzle })
   items.push({ to: '/o/$org/settings', label: t.nav.settings, icon: Settings, heading: true })
   items.push(
       { to: '/o/$org/settings', label: t.orgSettings.tabs.general, icon: SlidersHorizontal, exact: true, nested: true },

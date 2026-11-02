@@ -22,6 +22,7 @@ import { Route as OOrgAccountRouteImport } from './routes/o.$org.account'
 import { Route as OOrgAuditRouteImport } from './routes/o.$org.audit'
 import { Route as OOrgMembersRouteImport } from './routes/o.$org.members'
 import { Route as OOrgNodesRouteImport } from './routes/o.$org.nodes'
+import { Route as OOrgPluginsRouteImport } from './routes/o.$org.plugins'
 import { Route as OOrgSettingsRouteImport } from './routes/o.$org.settings'
 import { Route as OOrgUpdatesRouteImport } from './routes/o.$org.updates'
 import { Route as OOrgServicesServiceRouteImport } from './routes/o.$org.services.$service'
@@ -130,6 +131,11 @@ const OOrgMembersRoute = OOrgMembersRouteImport.update({
 const OOrgNodesRoute = OOrgNodesRouteImport.update({
   id: '/nodes',
   path: '/nodes',
+  getParentRoute: () => OOrgRoute,
+} as any)
+const OOrgPluginsRoute = OOrgPluginsRouteImport.update({
+  id: '/plugins',
+  path: '/plugins',
   getParentRoute: () => OOrgRoute,
 } as any)
 const OOrgSettingsRoute = OOrgSettingsRouteImport.update({
@@ -395,6 +401,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
+  '/o/$org/plugins': typeof OOrgPluginsRoute
   '/o/$org/settings': typeof OOrgSettingsRouteWithChildren
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org/': typeof OOrgIndexRoute
@@ -453,6 +460,7 @@ export interface FileRoutesByTo {
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
+  '/o/$org/plugins': typeof OOrgPluginsRoute
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org': typeof OOrgIndexRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
@@ -510,6 +518,7 @@ export interface FileRoutesById {
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
+  '/o/$org/plugins': typeof OOrgPluginsRoute
   '/o/$org/settings': typeof OOrgSettingsRouteWithChildren
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org/': typeof OOrgIndexRoute
@@ -571,6 +580,7 @@ export interface FileRouteTypes {
     | '/o/$org/audit'
     | '/o/$org/members'
     | '/o/$org/nodes'
+    | '/o/$org/plugins'
     | '/o/$org/settings'
     | '/o/$org/updates'
     | '/o/$org/'
@@ -629,6 +639,7 @@ export interface FileRouteTypes {
     | '/o/$org/audit'
     | '/o/$org/members'
     | '/o/$org/nodes'
+    | '/o/$org/plugins'
     | '/o/$org/updates'
     | '/o/$org'
     | '/o/$org/settings/backups'
@@ -685,6 +696,7 @@ export interface FileRouteTypes {
     | '/o/$org/audit'
     | '/o/$org/members'
     | '/o/$org/nodes'
+    | '/o/$org/plugins'
     | '/o/$org/settings'
     | '/o/$org/updates'
     | '/o/$org/'
@@ -834,6 +846,13 @@ declare module '@tanstack/react-router' {
       path: '/nodes'
       fullPath: '/o/$org/nodes'
       preLoaderRoute: typeof OOrgNodesRouteImport
+      parentRoute: typeof OOrgRoute
+    }
+    '/o/$org/plugins': {
+      id: '/o/$org/plugins'
+      path: '/plugins'
+      fullPath: '/o/$org/plugins'
+      preLoaderRoute: typeof OOrgPluginsRouteImport
       parentRoute: typeof OOrgRoute
     }
     '/o/$org/settings': {
@@ -1249,6 +1268,7 @@ interface OOrgRouteChildren {
   OOrgAuditRoute: typeof OOrgAuditRoute
   OOrgMembersRoute: typeof OOrgMembersRoute
   OOrgNodesRoute: typeof OOrgNodesRoute
+  OOrgPluginsRoute: typeof OOrgPluginsRoute
   OOrgSettingsRoute: typeof OOrgSettingsRouteWithChildren
   OOrgUpdatesRoute: typeof OOrgUpdatesRoute
   OOrgIndexRoute: typeof OOrgIndexRoute
@@ -1273,6 +1293,7 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgAuditRoute: OOrgAuditRoute,
   OOrgMembersRoute: OOrgMembersRoute,
   OOrgNodesRoute: OOrgNodesRoute,
+  OOrgPluginsRoute: OOrgPluginsRoute,
   OOrgSettingsRoute: OOrgSettingsRouteWithChildren,
   OOrgUpdatesRoute: OOrgUpdatesRoute,
   OOrgIndexRoute: OOrgIndexRoute,

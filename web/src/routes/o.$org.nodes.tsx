@@ -2,6 +2,10 @@ import * as React from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, AlertTriangle, Ban, Check, Globe, Hammer, MoreHorizontal, PenLine, Plus, Server, ShieldCheck, Shuffle, Terminal, Trash2, X } from 'lucide-react'
+import { EdgeLogsDialog } from '@/components/edge-logs'
+import { useEdgeLogText } from '@/i18n/edge-logs'
+import { NodeRegionEditor } from '@/components/geo-settings'
+import { useGeoText } from '@/i18n/geo'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { MAX_PANEL_ENDPOINTS, agentEndpointState, isValidPanelEndpoint, sameEndpoints } from '@/lib/panel-endpoints'
@@ -82,10 +86,11 @@ function ArchBadge({ n }: { n: BerthNode }) {
 }
 
 function NodeAddresses({ n }: { n: BerthNode }) {
-  const t = useT()
+  const t = useT(), geo = useGeoText()
   return <dl className="grid min-w-0 grid-cols-[max-content_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs leading-5">
     <dt className="whitespace-nowrap font-desc text-description">{t.nodes.backendIp}</dt>
     <dd className="min-w-0 break-all font-mono text-title">{n.backend_ip || '—'}</dd>
+    {n.region && <><dt className="text-description">{geo.nodeRegion}</dt><dd>{n.region}</dd></>}
     {(n.public_address || n.public_ip) && <>
       <dt className="whitespace-nowrap font-desc text-description">{t.nodes.publicIp}</dt>
       <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
@@ -451,7 +456,7 @@ function NodesPage() {
 }
 
 function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: BerthNode; onDrain: () => void; onOffline: () => void; onReport: () => void }) {
-  const t = useT()
+  const t = useT(), geo = useGeoText(), edgeText = useEdgeLogText(), [regionOpen, setRegionOpen] = React.useState(false), [edgeLogsOpen, setEdgeLogsOpen] = React.useState(false)
   const qc = useQueryClient()
   const online = useMutation({
     mutationFn: () => api.onlineNode(n.id),
@@ -464,13 +469,15 @@ function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: Bert
     onError: (e) => toastError(t, e),
   })
   return (
-    <Menu>
+    <><Menu>
       <MenuTrigger asChild>
         <Button size="icon-sm" variant="ghost" aria-label={t.nodes.actions.label(n.name)}>
           <MoreHorizontal />
         </Button>
       </MenuTrigger>
       <MenuContent align="end" className="w-64">
+        <MenuItem onSelect={()=>setRegionOpen(true)}><Globe />{geo.editRegion}</MenuItem>
+        {n.ingress && <MenuItem onSelect={() => setEdgeLogsOpen(true)}><Terminal />{edgeText.title}</MenuItem>}
         <MenuItem disabled={patch.isPending || !!n.offline_state} onSelect={() => patch.mutate({ worker: !n.worker })}>
           <Server />
           {t.nodes.actions.worker}
@@ -495,7 +502,7 @@ function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: Bert
         {canBringOnline(n.offline_state) && <MenuItem disabled={online.isPending} onSelect={() => online.mutate()}><Check />{t.nodes.offline.online}</MenuItem>}
         {!!n.offline_state && <MenuItem onSelect={onReport}><Activity />{t.nodes.offline.report}</MenuItem>}
       </MenuContent>
-    </Menu>
+    </Menu><Dialog open={regionOpen} onOpenChange={setRegionOpen}><DialogContent title={`${n.name} · ${geo.nodeRegion}`}><NodeRegionEditor node={n} /></DialogContent></Dialog>{edgeLogsOpen && <EdgeLogsDialog node={n} onClose={() => setEdgeLogsOpen(false)} />}</>
   )
 }
 

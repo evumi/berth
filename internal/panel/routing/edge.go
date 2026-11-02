@@ -23,15 +23,17 @@ type EdgeSource interface {
 
 // EdgeInput is the edge part of the route table.
 type EdgeInput struct {
-	PanelURL   string
-	PublicKeys [][]byte
-	Revoked    []string
+	NodeRegions map[string]string
+	PanelURL    string
+	PublicKeys  [][]byte
+	Revoked     []string
 	// Hosts are the domains (by domain id) that go through the edge.
 	Hosts map[string]EdgeHost
 }
 
 // EdgeHost is one domain's edge settings.
 type EdgeHost struct {
+	Geo         *core.GeoProfile
 	Script      *core.ScriptProfile
 	WAF         *core.WAFProfile
 	Protected   bool

@@ -11,7 +11,7 @@ export interface TimeRow {
 
 /** Tooltip for a time-series chart: the time as the title, one row per series with its value.
  * The library default prints the raw epoch ms as "x" and the unformatted value as "y". */
-export function timeTooltip(lang: Lang, value: (v: number) => string) {
+export function timeTooltip(lang: Lang, value: (v: number) => string, label?: string) {
   const f = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', {
     month: 'numeric',
     day: 'numeric',
@@ -28,7 +28,7 @@ export function timeTooltip(lang: Lang, value: (v: number) => string) {
         title: f.format((first.datum as TimeRow).t),
         rows: points.map((p) => ({
           // datum.v, not yValue: in a stacked chart yValue is the running total
-          label: (p.datum as TimeRow).series,
+          label: label ?? (p.datum as TimeRow).series,
           value: value((p.datum as TimeRow).v),
           color: p.color,
         })),

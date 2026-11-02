@@ -18,6 +18,8 @@ import (
 	"github.com/evumi/berth/internal/agent/dbbrowse"
 	"github.com/evumi/berth/internal/agent/dbcontrol"
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/edgelog"
+	"github.com/evumi/berth/internal/agent/geoplugin"
 	"github.com/evumi/berth/internal/agent/handover"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
@@ -49,6 +51,7 @@ type agent struct {
 	mesh    *meshNode
 	// envProxies runs east-west proxies and isolation; nil with a fake runtime.
 	envProxies EnvProxies
+	geo        *geoplugin.Manager
 	waf        *wafplugin.Manager
 	moe        *moeplugin.Manager
 	edge       *edgeRunner  // ingress nodes; nil otherwise
@@ -191,17 +194,24 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if cfg.KVPort > 0 {
 		docker.ReserveHostPorts(cfg.KVPort) // nor the KV proxy's
 	}
+	var geo *geoplugin.Manager
 	var waf *wafplugin.Manager
 	var moe *moeplugin.Manager
 	if ident.Ingress {
+		geo = geoplugin.New(ctx, cfg.DataDir)
+		defer geo.Close()
 		download := newSelfUpdater(cfg.Version, cfg.Logger, func() []byte { return []byte(ident.CAPEM) }, func() {})
 		waf = wafplugin.New(ctx, wafplugin.Config{DataDir: cfg.DataDir, Version: cfg.Version, HTTP: download.client})
 		defer waf.Close()
 		moe = moeplugin.New(ctx, moeplugin.Config{DataDir: cfg.DataDir, Version: cfg.Version, HTTP: download.client})
 		defer moe.Close()
 	}
+	cfg.Geo = geo
 	cfg.WAF = waf
 	cfg.Moe = moe
+	if ident.Ingress {
+		cfg.EdgeLogs = edgelog.New()
+	}
 	edgeRun := startEdge(ctx, cfg, ident.NodeID, ident.Ingress, routes)
 	defer edgeRun.close()
 	relayRun := startRelay(ctx, cfg, ident.Ingress, routes)
@@ -224,6 +234,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 
 		envProxies: envProxies,
 		edge:       edgeRun,
+		geo:        geo,
 		waf:        waf,
 		moe:        moe,
 		relay:      relayRun,
@@ -261,20 +272,21 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		a.routers = &routerMetrics{url: cfg.TraefikMetrics, log: a.log}
 	}
 	a.disp = &dispatcher{
-		log:     a.log,
-		rt:      rt,
-		builder: deps.Builder,
-		backup:  bk,
-		health:  &health.Checker{State: rt},
-		routes:  routes,
-		mesh:    joiner,
-		cache:   newResultCache(cfg.ResultTTL),
-		cmdSem:  make(chan struct{}, cfg.MaxConcurrent),
-		logSem:  make(chan struct{}, cfg.MaxStreams),
-		jobSem:  make(chan struct{}, 32),
-		httpSem: make(chan struct{}, 64),
-		send:    a.send,
-		streams: map[string]context.CancelFunc{},
+		log:      a.log,
+		edgeLogs: cfg.EdgeLogs,
+		rt:       rt,
+		builder:  deps.Builder,
+		backup:   bk,
+		health:   &health.Checker{State: rt},
+		routes:   routes,
+		mesh:     joiner,
+		cache:    newResultCache(cfg.ResultTTL),
+		cmdSem:   make(chan struct{}, cfg.MaxConcurrent),
+		logSem:   make(chan struct{}, cfg.MaxStreams),
+		jobSem:   make(chan struct{}, 32),
+		httpSem:  make(chan struct{}, 64),
+		send:     a.send,
+		streams:  map[string]context.CancelFunc{},
 
 		meshNode: mn,
 		nodeID:   ident.NodeID,
@@ -289,6 +301,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		extPorts:   &externalPortGuard{},
 		config:     cfgSrv,
 		endpoints:  endpoints,
+		geo:        geo,
 		waf:        waf,
 		moe:        moe,
 	}
@@ -568,6 +581,9 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		Containers:              containers,
 		Jobs:                    jobs,
 		Edge:                    a.edge.status(),
+		GeoRouting:              true,
+		EdgeLogs:                true,
+		EdgeLogHistory:          true,
 		Waf:                     true,
 		Moe:                     true,
 		Config:                  a.configStatus(),
@@ -666,6 +682,9 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		}
 		if a.moe != nil {
 			hb.MoeStatusJson, _ = json.Marshal(a.moe.Status())
+		}
+		if a.geo != nil {
+			hb.GeoStatusJson, _ = json.Marshal(a.geo.Status())
 		}
 		if a.waf != nil {
 			hb.WafStatusJson, _ = json.Marshal(a.waf.Status())

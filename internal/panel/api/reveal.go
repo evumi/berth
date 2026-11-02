@@ -179,6 +179,7 @@ func (s *server) externalHost(n *core.Node) (host, source string) {
 }
 
 type patchNodeReq struct {
+	Region        *string `json:"region"`
 	PublicAddress *string `json:"public_address"`
 	Worker        *bool   `json:"worker"`
 	Builder       *bool   `json:"builder"`
@@ -218,8 +219,12 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if req.PublicAddress == nil && req.Worker == nil && req.Builder == nil && req.Cordoned == nil {
-		s.writeError(w, r, invalid("public_address", "public_address, worker, builder or cordoned is required"))
+	if req.Region == nil && req.PublicAddress == nil && req.Worker == nil && req.Builder == nil && req.Cordoned == nil {
+		s.writeError(w, r, invalid("public_address", "region, public_address, worker, builder or cordoned is required"))
+		return
+	}
+	if req.Region != nil && !core.ValidRegion(*req.Region) {
+		s.writeError(w, r, invalid("region", "use a lowercase region such as hk, sg or us-west (max 32 characters)"))
 		return
 	}
 	var current *core.Node
@@ -267,6 +272,16 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		}
 		s.auditNode(r, "node.scheduling", id, map[string]any{"worker": sc.Worker, "builder": sc.Builder, "cordoned": sc.Cordoned})
 		s.kick() // deployments waiting for a worker or builder may run now
+	}
+	if req.Region != nil {
+		if err := s.d.Store.System().SetNodeRegion(ctx, id, *req.Region); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.auditNode(r, "node.region", id, map[string]any{"region": *req.Region})
+		if s.d.Geo != nil {
+			s.d.Geo.Kick()
+		}
 	}
 	n, err := s.d.Store.System().Node(ctx, id)
 	if err != nil {

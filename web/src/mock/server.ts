@@ -1,3 +1,4 @@
+import { installGeoMock } from './geo'
 import { installWAFMock } from './waf'
 import { installMoeMock } from './moe'
 import { isClusteredDatabase } from '@/lib/database-cluster'
@@ -100,6 +101,7 @@ const on = (method: string, pattern: string, h: Handler) =>
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installAccountsMock(on, platformAdmin)
 installCliAuthMock(on, platformAdmin, ME)
+installGeoMock(on)
 installWAFMock(on)
 installMoeMock(on)
 
@@ -1755,7 +1757,7 @@ on('GET', '/orgs/:org/services/:s/http-metrics', (m, _b, url) => {
     const statuses = { '200': success * scale, '302': 40 * scale, '404': 18 * scale, '429': 6 * scale, '500': i % 7 === 0 ? 12 * scale : 0 }
     const requests = Object.values(statuses).reduce((a, b) => a + b, 0)
     return { at: new Date(end - (n - i) * resolution * 1000).toISOString(), statuses, requests, qps: requests / resolution }
-  }) })
+  }).filter((_, i) => flag('httpmetrics', '') !== 'gap' || i !== n - 6 && i !== n - 5) })
 })
 
 // ---------- nodes ----------
@@ -1824,6 +1826,28 @@ on('GET', '/nodes', () => {
   const now = Math.floor(Date.now() / 60e3) * 60e3
   return list(F.nodes.map((n) => ({ ...n, memory: nodeMemoryAt(n, now, Math.round(now / 60e3)) })))
 })
+const edgeLogHistory = new Map<string, {id:number;at:string;level:string;message:string}[]>()
+on('GET', '/nodes/:n/edge-logs', (m, _b, url) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const n = F.nodes.find(x => x.id === m[1])
+  if (!n) return err(404, 'not_found', 'node not found')
+  if (!n.ingress) return err(422, 'invalid', 'Edge logs require an ingress node')
+  const messages = ['edge: listener started','edge: routes applied','edge: backend error']
+  const before = Number(url.searchParams.get('before')) || 0
+  const level = url.searchParams.get('level')
+  let logs = edgeLogHistory.get(n.id)
+  if (!logs) {
+    logs = Array.from({length:450}, (_, i) => ({id:i+1,at:new Date(Date.now()-(450-i)*10000).toISOString(),level:i%3===2?'DEBUG':'INFO',message:messages[i%3]!}))
+    edgeLogHistory.set(n.id,logs)
+  }
+  if (!before && n.status !== 'offline') {
+    logs.push({id:logs.at(-1)!.id+1,at:new Date().toISOString(),level:'INFO',message:'edge: routes applied'})
+    if (logs.length>1000) logs.shift()
+  }
+  const filtered=logs.filter(e => (!before || e.id<before) && (!level || e.level===level))
+  const entries=filtered.slice(-200)
+  return json(200, { state: n.status==='offline'?'offline':'ready', entries, next:filtered.length>200?String(entries[0]!.id):'',retention_days:30,max_mb:30 })
+})
 on('GET', '/nodes/:n/metrics', (m, _b, url) => {
   if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
   const n = F.nodes.find((x) => x.id === m[1])
@@ -1846,7 +1870,7 @@ on('PATCH', '/nodes/:n', (m, b) => {
   if (!n) return err(404, 'not_found', 'node not found')
   const body = b ?? {}
   const flags = ['worker', 'builder', 'cordoned'] as const
-  if (body.public_address === undefined && flags.every((k) => body[k] === undefined)) {
+  if (body.region === undefined && body.public_address === undefined && flags.every((k) => body[k] === undefined)) {
     return err(422, 'invalid', 'send at least one of public_address, worker, builder, cordoned')
   }
   for (const k of flags) {
@@ -1859,6 +1883,7 @@ on('PATCH', '/nodes/:n', (m, b) => {
       return err(422, 'invalid', 'public_address must be an IP address or a DNS name', 'public_address')
     }
   }
+  if(body.region!==undefined){if(body.region!==''&&!/^[a-z][a-z0-9-]{0,31}$/.test(body.region))return err(422,'invalid','invalid region','region');n.region=body.region}
   if (publicAddress !== undefined) n.public_address = publicAddress
   for (const k of flags) if (body[k] !== undefined) n[k] = body[k]
   return json(200, n)
@@ -2743,6 +2768,8 @@ export async function mockFetch(input: string, init: RequestInit): Promise<Respo
   const url = new URL(input, location.origin)
   const path = url.pathname.slice(BASE.length)
   const method = (init.method ?? 'GET').toUpperCase()
+  if (/\/(http-metrics|metrics)$/.test(path) && flag('metricdelay', '') === 'slow')
+    await new Promise((r) => setTimeout(r, 1800))
   await new Promise((r) => setTimeout(r, 120 + Math.random() * 200))
   const open = path === '/setup' || path === '/auth/login' || path === '/auth/registration'
   if (!open && !loggedIn) return err(401, 'unauthorized', 'not signed in')

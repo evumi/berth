@@ -10,7 +10,8 @@ to rerun install.sh or create a system user.
 
 ```mermaid
 flowchart LR
-    Client[Visitor] --> CF[Cloudflare, when configured]
+    Client[Visitor] --> CF[Cloudflare, when used]
+    Client --> T
     CF --> T[Traefik TLS termination]
     T --> E[Berth Edge: preview gate]
     E --> App[Application]
@@ -49,7 +50,7 @@ at the request inspection timeout; each inspection call gets its own timeout.
 
 ## Enabling and effective policy
 
-1. A platform administrator enables WAF under System settings → Firewall.
+1. A platform administrator enables WAF under Plugins → Firewall.
 2. The panel verifies and stages the signed artifact for each supported ingress node.
 3. The agent starts the isolated plugin. Its state appears in the platform view.
 4. A project member enables production or previews in project preview settings. First
@@ -135,11 +136,16 @@ response transactions, 1000 queued node events, batches of 100 events. Profiles 
 ## Visitor IP and Cloudflare
 
 Only a loopback Traefik connection can supply X-Forwarded-For. The rightmost address is
-used as the original peer. In Cloudflare mode CF-Connecting-IP is accepted only when that
-peer is within official Cloudflare ranges. A direct client cannot gain trust by adding a
+used as the original peer. The default **Direct / Cloudflare (automatic)** mode supports
+both kinds of traffic at the same time. CF-Connecting-IP is accepted only when that
+peer is within official Cloudflare ranges; other peers use their actual address. A direct client cannot gain trust by adding a
 Cloudflare address to the left of the chain. Untrusted CF-Connecting-IP is removed before
 forwarding on WAF-enabled domains. Custom mode supports a restricted IP header and
-explicit trusted CIDRs. A proxy chain before Traefik must preserve the actual peer;
+explicit trusted CIDRs, separately from automatic Cloudflare detection. Legacy saved
+`direct` and `cloudflare` settings both resolve to automatic mode. The API and agent wire
+value remains `cloudflare` for compatibility with existing agents; writes normalize legacy
+`direct` to that value. Custom headers and ranges are preserved only in custom mode;
+automatic mode always uses the official range list supplied by the panel. A proxy chain before Traefik must preserve the actual peer;
 Traefik forwardedHeaders.insecure must not be enabled.
 
 Built-in ranges seed startup; the panel fetches the Cloudflare IP API daily, persists a

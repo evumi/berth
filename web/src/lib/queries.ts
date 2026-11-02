@@ -3,6 +3,7 @@ import { api, ApiError } from './api'
 import { TERMINAL_STATUSES, type ProjectCapabilities, type ServiceEnvStatus, type ServiceWithStatus } from './types'
 import { pollInterval } from './updates'
 import { nodesPollInterval } from './node-ops'
+import { metricPlaceholder } from './metrics'
 
 // One key prefix per resource so mutations can invalidate precisely.
 export const qk = {
@@ -128,12 +129,14 @@ export const q = {
     queryOptions({
       queryKey: ['org', org, 'service', s, 'http-metrics', env, since],
       queryFn: () => api.httpMetrics(org, s, env, since),
+      placeholderData: metricPlaceholder<Awaited<ReturnType<typeof api.httpMetrics>>>(['org', org, 'service', s, 'http-metrics', env]),
       refetchInterval: 30_000,
     }),
   metrics: (org: string, s: string, env: string, since: string) =>
     queryOptions({
       queryKey: qk.metrics(org, s, env, since),
       queryFn: () => api.metrics(org, s, env, since),
+      placeholderData: metricPlaceholder<Awaited<ReturnType<typeof api.metrics>>>(['org', org, 'service', s, 'metrics', env]),
       refetchInterval: 60_000,
     }),
   variables: (org: string, env: string) =>

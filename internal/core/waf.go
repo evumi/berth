@@ -25,6 +25,7 @@ type WAFPlatform struct {
 	ClientIP         WAFClientIP `json:"client_ip"`
 }
 type WAFClientIP struct {
+	// "cloudflare" supports direct traffic too; keep the wire value for older agents.
 	Mode         string   `json:"mode"`
 	Header       string   `json:"header"`
 	TrustedCIDRs []string `json:"trusted_cidrs"`
@@ -112,7 +113,7 @@ type WAFPluginStatus struct {
 }
 
 func DefaultWAFPlatform() WAFPlatform {
-	return WAFPlatform{MaxParanoia: 2, AllowBlockMode: true, FailMode: "open", InspectTimeoutMS: 50, BodyLimitKB: 128, CPU: 1, MemoryMB: 256, RetentionDays: 7, ClientIP: WAFClientIP{Mode: "direct", TrustedCIDRs: []string{}}}
+	return WAFPlatform{MaxParanoia: 2, AllowBlockMode: true, FailMode: "open", InspectTimeoutMS: 50, BodyLimitKB: 128, CPU: 1, MemoryMB: 256, RetentionDays: 7, ClientIP: WAFClientIP{Mode: "cloudflare", TrustedCIDRs: []string{}}}
 }
 func DefaultWAFSettings() WAFSettings {
 	e := WAFEnvironment{Mode: "log", Paranoia: 1, FailMode: "inherit"}

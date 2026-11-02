@@ -3,6 +3,7 @@ package waf
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -42,6 +43,7 @@ func TestLiveRepositoryPolicyAndFork(t *testing.T) {
 	m := New(Config{Store: db, Edge: emptyEdge{}})
 	p := core.DefaultWAFPlatform()
 	p.Enabled = true
+	p.ClientIP = core.WAFClientIP{Mode: "direct", TrustedCIDRs: []string{"192.0.2.0/24"}}
 	check(m.Put(ctx, p))
 	deploy := func(id string, pl int) *core.Deployment {
 		dep := &core.Deployment{Status: core.DeployQueued, ID: id, ServiceID: svc.ID, EnvironmentID: env.ID}
@@ -60,6 +62,9 @@ func TestLiveRepositoryPolicyAndFork(t *testing.T) {
 	}
 	if v := view(); v.Paranoia != 2 || !v.Block {
 		t.Fatal(v)
+	}
+	if v := view(); v.ClientIP.Mode != "cloudflare" || !reflect.DeepEqual(v.ClientIP.TrustedCIDRs, defaultRanges().CIDRs) {
+		t.Fatal("legacy direct policy did not receive official Cloudflare ranges")
 	}
 	check(os.UpdateDeploymentStatus(ctx, first.ID, core.DeployLive, core.DeploySuperseded, "", time.Now()))
 	second := deploy("second", 1)
@@ -81,6 +86,41 @@ func TestLiveRepositoryPolicyAndFork(t *testing.T) {
 	check(m.Put(ctx, p))
 	if view() != nil {
 		t.Fatal("disabled platform retained policy")
+	}
+}
+
+func TestClientIPSettingsCompatibility(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"direct", "cloudflare", "custom"} {
+		t.Run(mode, func(t *testing.T) {
+			db := memstore.New()
+			m := New(Config{Store: db})
+			p := core.DefaultWAFPlatform()
+			p.ClientIP = core.WAFClientIP{Mode: mode, Header: "X-Real-IP", TrustedCIDRs: []string{"192.0.2.0/24"}}
+			want := p.ClientIP
+			if mode != "custom" {
+				want = core.WAFClientIP{Mode: "cloudflare", TrustedCIDRs: []string{}}
+			}
+			// Seed a previous release's saved settings without going through Put.
+			b, _ := json.Marshal(p)
+			if err := db.System().PutSystemSetting(ctx, "waf", b); err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.Settings(ctx)
+			if err != nil || !reflect.DeepEqual(got.ClientIP, want) {
+				t.Fatalf("read: %+v, %v", got.ClientIP, err)
+			}
+			if err := m.Put(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			b, err = db.System().SystemSetting(ctx, "waf")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(b, &got); err != nil || !reflect.DeepEqual(got.ClientIP, want) {
+				t.Fatalf("write: %+v, %v", got.ClientIP, err)
+			}
+		})
 	}
 }
 func TestReinstallClearsAcceptedCommands(t *testing.T) {

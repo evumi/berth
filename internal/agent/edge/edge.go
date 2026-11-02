@@ -37,6 +37,7 @@ const URLToken = "${BERTH_EDGE_URL}"
 
 // Config configures the edge. Zero values get defaults.
 type Config struct {
+	Geo GeoLocator
 	Moe Moe
 	WAF WAF
 	// Addr is the loopback listen address (default 127.0.0.1:18090; install.sh uses :8090).
@@ -89,6 +90,7 @@ type table struct {
 }
 
 type hostEntry struct {
+	geo           *geoPolicy
 	waf           *core.WAFProfile
 	cfg           *agentpb.EdgeHost
 	pool          *pool
@@ -159,6 +161,7 @@ func (s *Server) Apply(ae *agentpb.ApplyEdge) error {
 	// The table serves from memory. A state file that cannot be written (full or read-only
 	// disk) costs the next restart its head start, never this push: the Routes command it
 	// belongs to must still apply the tenant routes.
+	s.log.Info("edge: routes applied")
 	if err := s.persist(ae); err != nil {
 		s.log.Warn("edge: table applied but not persisted", "err", err)
 	}
@@ -200,7 +203,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge) error {
 			if w <= 0 {
 				w = 1
 			}
-			bs = append(bs, &backend{addr: u.Host, weight: w})
+			bs = append(bs, &backend{addr: u.Host, weight: w, node: b.GetNodeId(), region: b.GetRegion()})
 		}
 		p := s.pools[host]
 		if p == nil || !p.same(bs, h.GetHealthPath()) {
@@ -214,7 +217,11 @@ func (s *Server) apply(ae *agentpb.ApplyEdge) error {
 		if wp != nil {
 			profiles[wp.ID] = *wp
 		}
-		e := &hostEntry{cfg: h, pool: p, waf: wp}
+		gp, err := decodeGeo(h.GetGeoProfileJson())
+		if err != nil {
+			return err
+		}
+		e := &hostEntry{cfg: h, pool: p, waf: wp, geo: gp}
 		if h.GetToolbar() && !h.GetWake() {
 			e.toolbar = toolbarJSON(host, h)
 			e.toolbarPublic = toolbarPublicJSON(h)

@@ -1,0 +1,120 @@
+package edge
+
+import (
+	"encoding/json"
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+)
+
+type geoFunc func(netip.Addr) string
+
+func (f geoFunc) Country(a netip.Addr) string { return f(a) }
+
+type geoTransport func(*http.Request) (*http.Response, error)
+
+func (f geoTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func TestGeoHealthyPoolAndWeights(t *testing.T) {
+	us1 := &backend{node: "us1", region: "us", weight: 3}
+	us2 := &backend{node: "us2", region: "us", weight: 1}
+	sg := &backend{node: "sg", region: "sg", weight: 1}
+	control := &backend{node: "control", region: "hk", weight: 1}
+	p := newPool([]*backend{us1, us2, sg, control}, "/health")
+	now := time.Now()
+	choice := &geoChoice{regions: []string{"us", "sg"}, defaultNode: "control"}
+	counts := map[string]int{}
+	for range 40 {
+		counts[p.pickGeo(now, nil, choice).node]++
+	}
+	if counts["us1"] != 30 || counts["us2"] != 10 {
+		t.Fatal(counts)
+	}
+	p.setHealthy(us1, false)
+	p.markDown(us2, now.Add(time.Minute))
+	if p.pickGeo(now, nil, choice) != sg {
+		t.Fatal("did not use next region")
+	}
+	p.setHealthy(sg, false)
+	if p.pickGeo(now, nil, choice) != control {
+		t.Fatal("did not use default node")
+	}
+	p.setHealthy(us1, true)
+	if got := p.pickGeo(now, nil, &geoChoice{defaultNode: "missing"}); got != us1 && got != control {
+		t.Fatal("missing default has no healthy fallback")
+	}
+	p.setHealthy(us1, false)
+	p.setHealthy(control, false)
+	if p.pickGeo(now, nil, choice) != nil {
+		t.Fatal("geo retried unhealthy backends")
+	}
+	if p.pick(now, nil) == nil {
+		t.Fatal("changed ordinary pool behavior")
+	}
+}
+func TestGeoProxyLocalLookupAndFallback(t *testing.T) {
+	calls := 0
+	srv := New(Config{Geo: geoFunc(func(ip netip.Addr) string {
+		calls++
+		if ip.String() == "203.0.113.4" {
+			return "US"
+		}
+		return ""
+	}), Transport: geoTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(r.URL.Host)), Request: r}, nil
+	})})
+	profile, _ := json.Marshal(core.GeoProfile{DefaultNode: "control", Rules: []core.GeoRule{{Country: "US", Regions: []string{"us"}}}, ClientIP: core.WAFClientIP{Mode: "cloudflare", TrustedCIDRs: []string{"173.245.48.0/20"}}})
+	table := &agentpb.ApplyEdge{Hosts: []*agentpb.EdgeHost{{Host: "app.example", GeoProfileJson: profile, Backends: []*agentpb.EdgeBackend{{Url: "http://127.0.0.1:9001", NodeId: "us", Region: "us", Weight: 1}, {Url: "http://127.0.0.1:9002", NodeId: "control", Region: "hk", Weight: 1}}}}}
+	if err := srv.Apply(table); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ name, xff, cf, want string }{{"direct", "203.0.113.4", "", "127.0.0.1:9001"}, {"cloudflare", "173.245.48.1", "203.0.113.4", "127.0.0.1:9001"}, {"spoof", "198.51.100.1", "203.0.113.4", "127.0.0.1:9002"}} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "http://app.example/", nil)
+			r.RemoteAddr = "127.0.0.1:1234"
+			r.Header.Set("X-Forwarded-For", tt.xff)
+			r.Header.Set("CF-Connecting-IP", tt.cf)
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, r)
+			if w.Code != 200 || w.Body.String() != tt.want {
+				t.Fatalf("%d %s", w.Code, w.Body.String())
+			}
+		})
+	}
+	if calls != 3 {
+		t.Fatal("lookup not exactly once per request", calls)
+	}
+	pool := srv.pools["app.example"]
+	if err := srv.Apply(table); err != nil {
+		t.Fatal(err)
+	}
+	if srv.pools["app.example"] != pool {
+		t.Fatal("health pool was duplicated")
+	}
+	for _, b := range pool.backends {
+		pool.setHealthy(b, false)
+	}
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, httptest.NewRequest("GET", "http://app.example/", nil))
+	if w.Code != 503 {
+		t.Fatal("all unhealthy", w.Code)
+	}
+}
+func BenchmarkGeoPool(b *testing.B) {
+	bs := make([]*backend, 24)
+	for i := range bs {
+		bs[i] = &backend{weight: 1, region: []string{"hk", "sg", "us"}[i%3]}
+	}
+	p := newPool(bs, "")
+	choice := &geoChoice{regions: []string{"us", "sg"}}
+	now := time.Now()
+	b.ReportAllocs()
+	for b.Loop() {
+		p.pickGeo(now, nil, choice)
+	}
+}

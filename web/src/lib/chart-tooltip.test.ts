@@ -17,3 +17,12 @@ it('titles the tooltip with the time and formats each series value', () => {
     { label: 'other', value: '10 MB', color: '#06c' },
   ])
 })
+
+it('uses the public label for disconnected QPS segments', () => {
+  for (const series of ['qps-0', 'qps-1']) {
+    const c = timeTooltip('en', (v) => `${v}/s`, 'QPS').content([
+      point({ t: Date.now(), series, v: 0 }),
+    ])
+    expect(c.rows).toEqual([{ label: 'QPS', value: '0/s', color: '#06c' }])
+  }
+})

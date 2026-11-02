@@ -48,7 +48,7 @@ function PlatformForm({ view }: { view: WAFPlatformView }) {
   const previous = React.useRef(view.settings)
   // Polling refreshes the view; only adopt it while the user has no unsaved edits.
   React.useEffect(() => { if (JSON.stringify(draft) === JSON.stringify(previous.current)) setDraft(view.settings); previous.current = view.settings }, [view.settings, draft])
-  const save = useMutation({ mutationFn: () => wafAPI.putPlatform(draft), onSuccess: v => { qc.setQueryData(['platform-waf'], v); setDraft(v.settings); setRaw({}); toast(t.saved) }, onError: e => toastError(T, e) })
+  const save = useMutation({ mutationFn: () => wafAPI.putPlatform({ ...draft, client_ip: { ...draft.client_ip, mode: draft.client_ip.mode === 'custom' ? 'custom' : 'cloudflare' } }), onSuccess: v => { qc.setQueryData(['platform-waf'], v); setDraft(v.settings); setRaw({}); toast(t.saved) }, onError: e => toastError(T, e) })
   const reinstall = useMutation({ mutationFn: wafAPI.reinstall, onSuccess: () => { void qc.invalidateQueries({ queryKey: ['platform-waf'] }) }, onError: e => toastError(T, e) })
   const patch = (p: Partial<typeof draft>) => setDraft(v => ({ ...v, ...p }))
   const invalid = (Object.keys(LIMITS) as NumberKey[]).filter(k => outOfRange(k, draft[k]))
@@ -91,13 +91,13 @@ function PlatformForm({ view }: { view: WAFPlatformView }) {
             {number('cpu_limit', t.cpu)}
             {number('memory_limit_mb', t.memory)}
             {number('event_retention_days', t.retention)}
-            <Choice label={t.ipSource} value={draft.client_ip.mode} onChange={v => patch({ client_ip: { ...draft.client_ip, mode: v as typeof draft.client_ip.mode, header: draft.client_ip.header || 'X-Real-IP' } })}><option value="direct">{t.direct}</option><option value="cloudflare">Cloudflare</option><option value="custom">{t.customProxy}</option></Choice>
+            <Choice label={t.ipSource} value={draft.client_ip.mode === 'custom' ? 'custom' : 'cloudflare'} onChange={v => patch({ client_ip: { ...draft.client_ip, mode: v as typeof draft.client_ip.mode, header: draft.client_ip.header || 'X-Real-IP' } })}><option value="cloudflare">{t.automatic}</option><option value="custom">{t.customProxy}</option></Choice>
           </div>
           {draft.client_ip.mode === 'custom' && <div className="grid gap-4 sm:grid-cols-2">
             <Choice label={t.ipHeader} value={draft.client_ip.header || 'X-Real-IP'} onChange={header => patch({ client_ip: { ...draft.client_ip, header } })}>{['X-Real-IP', 'X-Forwarded-For', 'True-Client-IP', 'Fastly-Client-IP'].map(v => <option key={v}>{v}</option>)}</Choice>
             <Field label={t.cidrs} htmlFor="waf-cidrs" hint={t.cidrsHint}><Input id="waf-cidrs" className="font-mono" value={draft.client_ip.trusted_cidrs.join(', ')} onChange={e => patch({ client_ip: { ...draft.client_ip, trusted_cidrs: e.target.value.split(',').map(s => s.trim()).filter(Boolean), header: draft.client_ip.header || 'X-Real-IP' } })} /></Field>
           </div>}
-          {draft.client_ip.mode === 'cloudflare' && <Callout tone={view.cloudflare_ranges.error ? 'warn' : undefined}>{t.cloudflare}{view.cloudflare_ranges.error && <> {view.cloudflare_ranges.error}</>}</Callout>}
+          {draft.client_ip.mode !== 'custom' && <Callout tone={view.cloudflare_ranges.error ? 'warn' : undefined}>{t.cloudflare}{view.cloudflare_ranges.error && <> {view.cloudflare_ranges.error}</>}</Callout>}
           <SwitchRow id="waf-allow-block" label={t.allowBlock} checked={draft.allow_block_mode} onChange={allow_block_mode => patch({ allow_block_mode })} />
           <p className="font-desc text-sm text-description">{t.softLimits}</p>
         </CardBody>

@@ -11,6 +11,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/edge"
+	"github.com/evumi/berth/internal/agent/edgelog"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
@@ -19,6 +20,7 @@ import (
 
 // Config is the agent configuration. Zero fields get defaults in Run.
 type Config struct {
+	Geo               edge.GeoLocator
 	WAF               edge.WAF
 	Moe               edge.Moe
 	PanelAddr         string // host:port of the panel's gRPC server (mTLS)
@@ -32,6 +34,7 @@ type Config struct {
 	TraefikMetrics string
 	Version        string
 	Logger         *slog.Logger
+	EdgeLogs       *edgelog.Buffer
 
 	// Tuning; defaults suit production.
 	HeartbeatInterval time.Duration // default 10s

@@ -598,6 +598,7 @@ const (
 )
 
 type Node struct {
+	Region string `json:"region"` // admin-owned deployment region; never overwritten by agents
 	// ShortEnvironmentDNS is advertised by Hello, never inferred from a version string.
 	ShortServiceDNS     bool       `json:"-"`
 	ShortEnvironmentDNS bool       `json:"-"`

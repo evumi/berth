@@ -85,26 +85,56 @@ func TestWAFUnavailableAndReplay(t *testing.T) {
 	}
 }
 func TestWAFCloudflareTrust(t *testing.T) {
-	c := core.WAFClientIP{Mode: "cloudflare", TrustedCIDRs: []string{"173.245.48.0/20", "2606:4700::/32"}}
+	c := core.DefaultWAFPlatform().ClientIP
+	c.TrustedCIDRs = []string{"173.245.48.0/20", "2606:4700::/32"}
 	for _, tt := range []struct {
 		name, remote, xff, cf, want string
 		trusted                     bool
 	}{
 		{"trusted", "127.0.0.1:1234", "173.245.48.1", "203.0.113.4", "203.0.113.4", true},
+		{"direct", "127.0.0.1:1234", "198.51.100.1", "", "198.51.100.1", false},
 		{"direct spoof", "127.0.0.1:1234", "198.51.100.1", "203.0.113.4", "198.51.100.1", false},
 		{"untrusted edge caller", "198.51.100.8:1234", "173.245.48.1", "203.0.113.4", "198.51.100.8", false},
 		{"forged left chain", "127.0.0.1:1234", "173.245.48.1, 198.51.100.1", "203.0.113.4", "198.51.100.1", false},
 		{"invalid header", "127.0.0.1:1234", "173.245.48.1", "evil", "173.245.48.1", false},
 		{"IPv6", "127.0.0.1:1234", "2606:4700::1", "2001:db8::1", "2001:db8::1", true},
+		{"direct IPv6 spoof", "[::1]:1234", "2001:db8::8", "203.0.113.4", "2001:db8::8", false},
+		{"mapped IPv4", "127.0.0.1:1234", "::ffff:173.245.48.1", "::ffff:203.0.113.4", "203.0.113.4", true},
+		{"missing CF header", "127.0.0.1:1234", "173.245.48.1", "", "173.245.48.1", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
 			r.RemoteAddr = tt.remote
 			r.Header.Set("X-Forwarded-For", tt.xff)
 			r.Header.Set("CF-Connecting-IP", tt.cf)
-			got, trust := wafClientIP(r, c)
+			got, trust := resolveClientIP(r, c)
 			if got != tt.want || trust != tt.trusted {
 				t.Fatalf("%s %v", got, trust)
+			}
+		})
+	}
+}
+
+func TestWAFCustomProxyTrust(t *testing.T) {
+	for _, tt := range []struct{ name, remote, xff, header, value, want string }{
+		{"trusted header", "127.0.0.1:1234", "192.0.2.1", "X-Real-IP", "203.0.113.4", "203.0.113.4"},
+		{"untrusted header", "127.0.0.1:1234", "198.51.100.1", "X-Real-IP", "203.0.113.4", "198.51.100.1"},
+		{"CF not custom proxy", "127.0.0.1:1234", "173.245.48.1", "X-Real-IP", "203.0.113.4", "173.245.48.1"},
+		{"trusted chain", "127.0.0.1:1234", "203.0.113.4, 192.0.2.2, 192.0.2.1", "X-Forwarded-For", "", "203.0.113.4"},
+		{"forged left chain", "127.0.0.1:1234", "203.0.113.4, 198.51.100.1, 192.0.2.1", "X-Forwarded-For", "", "198.51.100.1"},
+		{"external edge caller", "198.51.100.1:1234", "192.0.2.1", "X-Real-IP", "203.0.113.4", "198.51.100.1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+			r.RemoteAddr = tt.remote
+			r.Header.Set("X-Forwarded-For", tt.xff)
+			r.Header.Set("CF-Connecting-IP", "203.0.113.99")
+			if tt.header != "X-Forwarded-For" {
+				r.Header.Set(tt.header, tt.value)
+			}
+			c := core.WAFClientIP{Mode: "custom", Header: tt.header, TrustedCIDRs: []string{"192.0.2.0/24"}}
+			if ip, cf := resolveClientIP(r, c); ip != tt.want || cf {
+				t.Fatalf("got %q, CF=%v; want %q", ip, cf, tt.want)
 			}
 		})
 	}

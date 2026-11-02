@@ -36,6 +36,8 @@ Memory usage depends on service count, build concurrency, platform capabilities,
 | Security and extensions | Organization isolation, variables hidden by default, log redaction, gVisor, auditing, optional WAF, and JavaScript extensions for request rules, deployment policies, notification templates, and inbound webhooks |
 | Operations and recovery | Notifications, quotas, node cleanup, signed R2 updates, encrypted control-plane backups, recovery verification, and planned migrations |
 
+[Optional geographic routing](docs/GEO-ROUTING.md)
+
 HTTP metrics count completed requests observed at ingress; they are not distributed traces or complete access logs. A database does not receive HTTP QPS or status-code metrics merely because its external TCP port is open. Initial samples, restarts, and collection gaps do not generate artificial traffic. See [API: Logs and metrics](docs/API.md#logs-and-metrics).
 
 ## Installation

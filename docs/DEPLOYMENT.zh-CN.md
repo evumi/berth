@@ -698,3 +698,6 @@ sudo systemctl start berth-panel
 ## 应用部署元数据
 
 环境类型、部署 ID、Git SHA、PR 编号和公网/生产 URL 无需手动配置，见[部署平台变量](DEPLOYMENT-VARIABLES.zh-CN.md)。此功能先升级 agent 再升级 panel，已有容器需重新部署才会获得新变量。
+
+
+可选地域路由：先配置节点地域，再等待入口数据就绪，最后为服务开启。步骤见[地域路由部署说明](GEO-ROUTING.zh-CN.md)。DNS/CDN 入口仍由部署者配置。
