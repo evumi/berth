@@ -84,6 +84,9 @@ func appSelection(req *agentpb.Build, dir string, pf *platformFiles) (selection,
 	for k := range req.GetBuildSecrets() {
 		keys = append(keys, k)
 	}
+	for k := range req.GetBuildEnv() {
+		keys = append(keys, k)
+	}
 	dfDir, err := workerbundle.WriteApp(dir, workerbundle.App{Config: *cfg.Worker, Database: req.GetWorkerDatabase(), SecretKeys: keys, Editable: editableApp(req), Lockfile: req.GetWorkerLockfile()})
 	if err != nil {
 		return selection{}, err

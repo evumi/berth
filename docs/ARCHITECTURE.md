@@ -222,7 +222,21 @@ previous live deployment once the new one is live.
    agent with the clone URL + short-lived token (GitHub App services: GitHub's `clone_url` for
    the service's repository id, https on the configured GitHub host, never the stored
    `repo_url`; `deploy.GitCloneSource`), build settings, and build-time secrets. The
-   agent clones with go-git, builds with BuildKit (Dockerfile frontend, or the Railpack frontend
+   panel also supplies an explicit allowlist of public deployment metadata in `Build.build_env`;
+   runtime capability credentials remain excluded. The agent replaces `BERTH_GIT_COMMIT_SHA`
+   with the actual checkout SHA before planning/building. Dockerfile metadata uses build args;
+   Railpack and generated Worker app builds mount it through the BuildKit session. Generated
+   Worker app builds disable cache when build variables are present, including public metadata.
+   Actions dispatches carry the same allowlisted metadata as `config.build_env`; the reusable
+   workflow validates names, supplies Dockerfile args or Railpack session mounts, and includes
+   public metadata in the Railpack cache hash. No tenant secrets travel in this JSON.
+   Runtime containers, predeploy and Cron commands receive deployment metadata as well.
+   The platform overrides reserved metadata names but does not set NODE_ENV or Vercel variables.
+   Only public services with domains receive URLs. `BERTH_PROJECT_PRODUCTION_URL` resolves
+   the same service in the project's production environment through the org-scoped store,
+   including during preview builds and runs; it never falls back to a preview or another service. See [DEPLOYMENT-VARIABLES.md](DEPLOYMENT-VARIABLES.md)
+   for the variable contract, immutable image versus runtime semantics and upgrade order.
+   The agent clones with go-git, builds with BuildKit (Dockerfile frontend, or the Railpack frontend
    when there is no Dockerfile), and loads the image into the local Docker image store (P0) or
    pushes it to the panel registry (P1). Image tag: `berth/<serviceid>:<deploymentid>` locally,
    `<registry host:port>/<orgid>/<serviceid>:<deploymentid>` with the registry (instances of a

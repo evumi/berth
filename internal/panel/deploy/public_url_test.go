@@ -20,7 +20,7 @@ func TestPublicURL(t *testing.T) {
 		"first custom":  {[]core.Domain{custom, other}, "https://www.example.com"},
 		"custom no gen": {[]core.Domain{other}, "https://shop.example.com"},
 	} {
-		if got := publicURL(tc.ds); got != tc.want {
+		if got := core.DeploymentVariables(&core.Deployment{}, &core.Service{Public: true}, &core.Environment{}, tc.ds)["BERTH_PUBLIC_URL"]; got != tc.want {
 			t.Errorf("%s: %q, want %q", name, got, tc.want)
 		}
 	}

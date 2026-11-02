@@ -694,3 +694,7 @@ These settings belong to the **agent process**, not project build variables. Per
 - DNS wildcard/proxy behavior: [Cloudflare wildcard DNS](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/), [Proxy status](https://developers.cloudflare.com/dns/proxy-status/).
 
 Commands and configuration entry points have been checked against the source. Deployment acceptance still requires the target Linux servers, real DNS zones, ACME, GitHub, and networking. Documentation examples and a local mock do not establish a successful deployment.
+
+## Application deployment metadata
+
+Environment type, deployment ID, Git SHA, PR number, and public/production URLs are injected automatically. See [Deployment variables](DEPLOYMENT-VARIABLES.md). Upgrade agents before the panel for this feature; existing containers receive the new variables on redeployment.

@@ -17,6 +17,7 @@ import (
 	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/deploymentvars"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
@@ -589,6 +590,16 @@ func (r *run) build(ctx context.Context) error {
 			tag, push = ref, r.o.reg.Auth()
 		}
 	}
+	buildEnv, err := deploymentvars.Resolve(ctx, r.os, r.dep, r.svc, r.env)
+	if err != nil {
+		return fmt.Errorf("load build metadata: %w", err)
+	}
+	// User values for platform-owned names never become build arguments or override metadata.
+	for key := range buildSecrets {
+		if core.DeploymentVariable(key) {
+			delete(buildSecrets, key)
+		}
+	}
 	reqID := newID("req_")
 	logs, unsub := r.o.agents.Subscribe(reqID)
 	defer unsub()
@@ -601,7 +612,7 @@ func (r *run) build(ctx context.Context) error {
 	buildReq := &agentpb.Build{
 		OrgId: r.dep.OrgID, ProjectId: r.svc.ProjectID, ServiceId: r.svc.ID, DeploymentId: r.dep.ID,
 		RepoUrl: repoURL, Ref: ref, GitToken: token, Subdir: r.svc.Source.Subdir,
-		DockerfilePath: r.svc.Source.DockerfilePath, Image: tag, BuildSecrets: buildSecrets,
+		DockerfilePath: r.svc.Source.DockerfilePath, Image: tag, BuildSecrets: buildSecrets, BuildEnv: buildEnv,
 		Redact: r.red.Values(), Push: push,
 		// A preview builds on the org's preview buildkitd, never with production's caches.
 		Preview: r.env.Kind == core.EnvPreview, EnvironmentId: r.env.ID,
@@ -690,6 +701,7 @@ func (r *run) build(ctx context.Context) error {
 	if err := r.os.SetDeploymentImage(ctx, r.dep.ID, image, sha, msg); err != nil {
 		return fmt.Errorf("could not record the image: %w", err)
 	}
+	r.dep.CommitSHA, r.dep.CommitMessage = sha, msg
 	r.image = image
 	if push == nil {
 		r.only = []string{node.ID}
@@ -1108,7 +1120,9 @@ func networkName(envID string) string { return "berth-" + strings.ToLower(envID)
 func (r *run) env_() map[string]string {
 	env := make(map[string]string, len(r.vars)+5)
 	for k, v := range r.vars {
-		env[k] = v
+		if !core.DeploymentVariable(k) {
+			env[k] = v
+		}
 	}
 	if r.svc.Source.Type == core.SourceWorker {
 		if len(r.svc.Volumes) > 0 {
@@ -1119,51 +1133,18 @@ func (r *run) env_() map[string]string {
 	for k, v := range r.duckEnv {
 		env[k] = v
 	}
-	env["BERTH_SERVICE"] = r.svc.Slug
-	env["BERTH_ENVIRONMENT"] = r.env.Name
-	env["BERTH_SERVICE_ID"] = r.svc.ID
-	env["BERTH_ENVIRONMENT_ID"] = r.env.ID
 	env["BERTH_SERVICE_HOST"] = r.serviceHost
 	if r.svc.Port > 0 {
 		env["PORT"] = strconv.Itoa(r.svc.Port)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ds, err := r.os.Domains(ctx, r.svc.ID, r.env.ID)
-	if err != nil {
-		ds = nil
-	}
-	// Unset, not empty, without a domain: apps fall back to their own configuration.
-	if u := publicURL(ds); u != "" {
-		env["BERTH_PUBLIC_URL"] = u
-	}
-	if r.env.Kind == core.EnvPreview {
-		if r.env.PRNumber > 0 {
-			env["PR_NUMBER"] = strconv.Itoa(r.env.PRNumber)
-		}
-		if len(ds) > 0 {
-			ds = append([]core.Domain(nil), ds...)
-			sort.SliceStable(ds, func(i, j int) bool { return ds[i].Generated && !ds[j].Generated })
-			env["PREVIEW_URL"] = "https://" + ds[0].Hostname
-		}
+	// A failed domain lookup must not erase the container's identity metadata.
+	metadata, _ := deploymentvars.Resolve(ctx, r.os, r.dep, r.svc, r.env)
+	for k, v := range metadata {
+		env[k] = v
 	}
 	return env
-}
-
-// publicURL is the address the dashboard shows for the service in this environment: the first
-// custom domain the user added, otherwise the generated one. It is fixed when the container is
-// created; a domain added later reaches the app with the next deployment.
-func publicURL(ds []core.Domain) string {
-	url := ""
-	for _, d := range ds {
-		if !d.Generated {
-			return "https://" + d.Hostname
-		}
-		if url == "" {
-			url = "https://" + d.Hostname
-		}
-	}
-	return url
 }
 
 // instanceSpec is what an instance's container runs: the service itself (appSpec), or a member

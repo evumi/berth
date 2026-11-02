@@ -154,6 +154,15 @@ func TestEnsurePersistsBeforeDispatchAndPins(t *testing.T) {
 			t.Fatalf("%s=%q", k, config[k])
 		}
 	}
+	var metadata struct {
+		BuildEnv map[string]string `json:"build_env"`
+	}
+	must(t, json.Unmarshal([]byte(f.g.inputs["config"]), &metadata))
+	for key, want := range map[string]string{"BERTH": "1", "BERTH_DEPLOYMENT_ID": f.d.ID, "BERTH_PROJECT_ID": f.s.ProjectID, "BERTH_ENV": "production", "BERTH_GIT_COMMIT_SHA": testSHA} {
+		if metadata.BuildEnv[key] != want {
+			t.Fatalf("%s = %q, want %q", key, metadata.BuildEnv[key], want)
+		}
+	}
 	f.ensure(t)
 	if f.g.calls != 1 {
 		t.Fatal("redispatch")
@@ -562,5 +571,26 @@ func TestEnsureAcceptsOCISeparators(t *testing.T) {
 	b := f.ensure(t)
 	if b.ImageRepo != f.s.Build.Actions.ImageRepository {
 		t.Fatal(b.ImageRepo)
+	}
+}
+
+func TestPreviewBuildProductionURL(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	f.s.Public = true
+	must(t, f.os.UpdateService(ctx, f.s))
+	must(t, f.os.CreateDomain(ctx, &core.Domain{ServiceID: f.s.ID, EnvironmentID: f.env.ID, Hostname: "prod.example.com"}))
+	f.env = &core.Environment{ProjectID: f.s.ProjectID, Kind: core.EnvPreview, Name: "pr-production-url", PRNumber: 42, PRRepoID: f.s.Source.GitHubRepoID, HeadSHA: testSHA, Status: core.EnvActive}
+	must(t, f.os.CreateEnvironment(ctx, f.env))
+	must(t, f.os.CreateDomain(ctx, &core.Domain{ServiceID: f.s.ID, EnvironmentID: f.env.ID, Hostname: "pr.example.com", Generated: true}))
+	f.d = &core.Deployment{ServiceID: f.s.ID, EnvironmentID: f.env.ID, CommitSHA: testSHA, Trigger: "pr"}
+	must(t, f.os.CreateDeployment(ctx, f.d))
+	f.ensure(t)
+	var config struct {
+		BuildEnv map[string]string `json:"build_env"`
+	}
+	must(t, json.Unmarshal([]byte(f.g.inputs["config"]), &config))
+	if config.BuildEnv["BERTH_PROJECT_PRODUCTION_URL"] != "https://prod.example.com" || config.BuildEnv["BERTH_PUBLIC_URL"] != "https://pr.example.com" {
+		t.Fatal(config.BuildEnv)
 	}
 }

@@ -73,6 +73,9 @@ func TestPredeployFailureKeepsTheOldVersion(t *testing.T) {
 		got.GetContainer().GetImage() != e.dep(d2.ID).Image || !strings.HasPrefix(got.GetRunId(), "pre_") {
 		t.Fatalf("RunJob = %+v", got)
 	}
+	if env := got.GetContainer().GetEnv(); env["BERTH_DEPLOYMENT_ID"] != d2.ID || env["BERTH_GIT_COMMIT_SHA"] != "abc" {
+		t.Fatalf("predeploy metadata = %v", env)
+	}
 	log, _ := e.st.Org(e.org).BuildLog(context.Background(), d2.ID)
 	if !strings.Contains(string(log), "[predeploy] migrating with ***\n") || strings.Contains(string(log), secretValue) {
 		t.Fatalf("deployment log = %q", log)
@@ -90,6 +93,12 @@ func TestPredeployFailureKeepsTheOldVersion(t *testing.T) {
 	e.agents.reset()
 	rb := e.queue("svc_app", func(x *core.Deployment) { x.RollbackOf = d1.ID; x.Trigger = "rollback" })
 	e.wait(rb.ID, core.DeployLive)
+	for _, cmd := range e.agents.cmds("run") {
+		env := cmd.msg.GetRun().GetEnv()
+		if env["BERTH_DEPLOYMENT_ID"] != rb.ID || env["BERTH_GIT_COMMIT_SHA"] != e.dep(d1.ID).CommitSHA {
+			t.Fatalf("rollback metadata = %v", env)
+		}
+	}
 	if cfg, _ := DeploymentJobConfig(context.Background(), e.st.Org(e.org), rb.ID); cfg == nil || len(cfg.Crons) != 1 || len(cfg.Predeploy) != 0 {
 		t.Fatalf("rollback job config: %+v", cfg)
 	}
@@ -165,6 +174,9 @@ func TestJobContainer(t *testing.T) {
 	}
 	inst := e.instances(d.ID)[0]
 	c := tgt.Container
+	if c.GetEnv()["BERTH_DEPLOYMENT_ID"] != d.ID || c.GetEnv()["BERTH_ENV"] != "production" {
+		t.Fatal("Cron metadata missing")
+	}
 	if tgt.Node.ID != inst.NodeID || c.GetImage() != "nginx:1.27" || c.GetEnv()["DB_PASSWORD"] != secretValue || c.GetEnv()["BERTH_SERVICE"] != "web" || c.GetEnv()["BERTH_SERVICE_HOST"] != core.ServiceHostname("svc_web", e.env) ||
 		c.GetNetwork() != networkName(e.env) || len(c.GetNetworkAliases()) != 0 || c.GetContainerPort() != 0 || c.GetLabels()["berth.instance"] != "" ||
 		strings.Join(c.GetCommand(), " ") != "node x.js" || !contains(tgt.Redact, secretValue) {

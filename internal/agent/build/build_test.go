@@ -375,3 +375,26 @@ func TestBuildCanceled(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestResolvedBuildEnv(t *testing.T) {
+	for _, tc := range []struct{ name, repo, marker, initial, want string }{
+		{"branch checkout", "https://github.com/acme/app", "1", "", "actual"},
+		{"pinned checkout", "https://github.com/acme/app", "1", "requested", "actual"},
+		{"editor revision is not git", "", "1", "revision", ""},
+		{"old panel", "https://github.com/acme/app", "", "user-value", "user-value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &agentpb.Build{RepoUrl: tc.repo, BuildEnv: map[string]string{"BERTH": tc.marker, "BERTH_GIT_COMMIT_SHA": tc.initial, "CUSTOM": "keep"}, BuildSecrets: map[string]string{"NPM_TOKEN": "private"}}
+			env := resolvedBuildEnv(req, "actual")
+			if env["BERTH_GIT_COMMIT_SHA"] != tc.want || env["CUSTOM"] != "keep" {
+				t.Fatal(env)
+			}
+			if _, ok := env["NPM_TOKEN"]; ok {
+				t.Fatal("secret became public")
+			}
+			if req.BuildEnv["BERTH_GIT_COMMIT_SHA"] != tc.initial {
+				t.Fatal("input map mutated")
+			}
+		})
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/deploymentvars"
 	"github.com/evumi/berth/internal/panel/ghoidc"
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/ids"
@@ -192,7 +193,13 @@ func (m *Manager) Ensure(ctx context.Context, os store.OrgStore, dep *core.Deplo
 	b := &core.RemoteBuild{ID: ids.New("rb"), OrgID: d.OrgID, DeploymentID: d.ID, ServiceID: s.ID, EnvironmentID: v.ID, Trigger: core.ActionsTriggerDispatch, RepoID: repo.ID, OwnerID: meta.Owner.ID, InstallationID: repo.InstallationID, Repo: meta.FullName, WorkflowPath: a.Workflow, DispatchRef: meta.DefaultBranch, SourceSHA: sha, PRNumber: v.PRNumber, HeadSHA: v.HeadSHA, Fork: fork, ImageRepo: image, Status: core.RemoteDispatching, DeadlineAt: now.Add(time.Duration(mins) * time.Minute), CreatedAt: now}
 	// OIDC identifies the isolated publish job, not the selected build runner.
 	b.RunnerEnv = "github-hosted"
-	inputs, e := m.inputs(b, s, v, platform)
+	metadataDeployment := *d
+	metadataDeployment.CommitSHA = sha
+	buildEnv, e := deploymentvars.Resolve(ctx, os, &metadataDeployment, s, v)
+	if e != nil {
+		return nil, e
+	}
+	inputs, e := m.inputs(b, s, v, platform, buildEnv)
 	if e != nil {
 		return nil, e
 	}
@@ -252,7 +259,7 @@ func (m *Manager) Ensure(ctx context.Context, os store.OrgStore, dep *core.Deplo
 	return updated, err
 }
 
-func (m *Manager) inputs(b *core.RemoteBuild, s *core.Service, v *core.Environment, platform string) (map[string]string, error) {
+func (m *Manager) inputs(b *core.RemoteBuild, s *core.Service, v *core.Environment, platform string, buildEnv map[string]string) (map[string]string, error) {
 	r := s.Build.Actions.RunsOn
 	if len(r.Labels) == 0 && r.Group == "" {
 		r.Labels = []string{"ubuntu-latest"}
@@ -289,7 +296,7 @@ func (m *Manager) inputs(b *core.RemoteBuild, s *core.Service, v *core.Environme
 	if timeout == 0 {
 		timeout = 60
 	}
-	config, err := json.Marshal(map[string]any{"timeout_minutes": timeout, "sha": b.SourceSHA, "context": s.Source.Subdir, "dockerfile": s.Source.DockerfilePath, "builder": "auto", "railpack_version": "v0.43.0", "image": b.ImageRepo, "runs_on": runs, "berth_url": m.cfg.PanelURL, "audience": m.cfg.Audience, "cache": cache, "platform": platform, "preview": v.Kind == core.EnvPreview})
+	config, err := json.Marshal(map[string]any{"build_env": buildEnv, "timeout_minutes": timeout, "sha": b.SourceSHA, "context": s.Source.Subdir, "dockerfile": s.Source.DockerfilePath, "builder": "auto", "railpack_version": "v0.43.0", "image": b.ImageRepo, "runs_on": runs, "berth_url": m.cfg.PanelURL, "audience": m.cfg.Audience, "cache": cache, "platform": platform, "preview": v.Kind == core.EnvPreview})
 	if err != nil {
 		return nil, err
 	}

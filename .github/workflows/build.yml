@@ -94,6 +94,13 @@ jobs:
           builder = c['builder']
           if builder == 'auto':
               builder = 'dockerfile' if dockerfile.is_file() else 'railpack'
+          # Only public deployment metadata is accepted here; never forward arbitrary config
+          # or runner variables into a build. Older panels omit build_env.
+          metadata_keys = {'BERTH', 'BERTH_ENV', 'BERTH_ORG_ID', 'BERTH_PROJECT_ID', 'BERTH_DEPLOYMENT_ID', 'BERTH_SERVICE', 'BERTH_SERVICE_ID', 'BERTH_ENVIRONMENT', 'BERTH_ENVIRONMENT_ID', 'BERTH_GIT_COMMIT_SHA', 'BERTH_PR_NUMBER', 'PR_NUMBER', 'BERTH_PUBLIC_URL', 'BERTH_PREVIEW_URL', 'PREVIEW_URL', 'BERTH_PROJECT_PRODUCTION_URL'}
+          metadata = c.get('build_env', {})
+          assert isinstance(metadata, dict) and all(k in metadata_keys and isinstance(v, str) and '\x00' not in v for k, v in metadata.items()), 'invalid build metadata'
+          if metadata.get('BERTH') == '1':
+              metadata['BERTH_GIT_COMMIT_SHA'] = actual
           secret_args = []
           # This directory is never mounted into the metadata planner.
           secret_dir = pathlib.Path(tempfile.mkdtemp(prefix='berth-secret-', dir=os.environ['RUNNER_TEMP']))
@@ -123,12 +130,20 @@ jobs:
                   plan = tmp / 'railpack-plan.json'
                   # Planning inspects untrusted metadata in a container: no host files,
                   # Docker socket or runner credentials are mounted into this process.
-                  run(['docker','run','--rm','--network','bridge','--cap-drop','ALL','--security-opt','no-new-privileges','--mount','type=bind,src='+str(root)+',dst=/source,readonly','--mount','type=bind,src='+str(tmp)+',dst=/plan','--workdir','/source/'+str(context.relative_to(root)), 'alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f','/plan/railpack','prepare','--plan-out','/plan/railpack-plan.json'] + (['--env','NPM_TOKEN=berth-secret-mount'] if secret_args else []) + ['.'])
+                  planner_env = [arg for k, v in sorted(metadata.items()) for arg in ('--env', k + '=' + v)]
+                  for k, v in metadata.items():
+                      path = secret_dir / k
+                      path.write_text(v)
+                      path.chmod(0o600)
+                      secret_args += ['--secret', 'id=' + k + ',src=' + str(path)]
+                  run(['docker','run','--rm','--network','bridge','--cap-drop','ALL','--security-opt','no-new-privileges','--mount','type=bind,src='+str(root)+',dst=/source,readonly','--mount','type=bind,src='+str(tmp)+',dst=/plan','--workdir','/source/'+str(context.relative_to(root)), 'alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f','/plan/railpack','prepare','--plan-out','/plan/railpack-plan.json'] + (['--env','NPM_TOKEN=berth-secret-mount'] if token and not c['preview'] else []) + planner_env + ['.'])
                   assert plan.is_file() and not plan.is_symlink() and plan.stat().st_size <= 10*1024*1024, 'Railpack did not produce a bounded regular plan'
+                  args += ['--build-arg', 'secrets-hash=' + hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()]
                   args += ['--build-arg','BUILDKIT_SYNTAX=ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc','-f',str(plan)]
               else:
                   assert dockerfile.is_file(), 'Dockerfile missing'
                   args += ['-f',str(dockerfile)]
+                  args += [arg for k, v in sorted(metadata.items()) for arg in ('--build-arg', k + '=' + v)]
               # Only the trusted buildx client receives cache credentials; they are
               # never build args, secrets or planner/container environment variables.
               if c['cache'] != 'none' and not c['preview']:
@@ -143,6 +158,8 @@ jobs:
           finally:
               if token and not c['preview']:
                   (secret_dir / 'npm-token').unlink(missing_ok=True)
+              for k in metadata:
+                  (secret_dir / k).unlink(missing_ok=True)
               secret_dir.rmdir()
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

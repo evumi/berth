@@ -694,3 +694,7 @@ sudo systemctl start berth-panel
 - DNS 通配符与代理行为：[Cloudflare wildcard DNS](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/)、[Proxy status](https://developers.cloudflare.com/dns/proxy-status/)。
 
 本文已按源码核对命令与配置入口；部署验收仍须在目标 Linux、实际 DNS zone、ACME、GitHub 和网络上执行，不把文档示例或本地 mock 当成已经部署成功。
+
+## 应用部署元数据
+
+环境类型、部署 ID、Git SHA、PR 编号和公网/生产 URL 无需手动配置，见[部署平台变量](DEPLOYMENT-VARIABLES.zh-CN.md)。此功能先升级 agent 再升级 panel，已有容器需重新部署才会获得新变量。

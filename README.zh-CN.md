@@ -70,7 +70,9 @@ berth help
 
 无浏览器的终端使用 `berth login --panel https://berth.example.com --device`。Linux / Windows 也可安装发布目录中的对应二进制；Homebrew 安装的 CLI 用 `brew upgrade evumi/berth/cli` 升级。命令、权限、变量文件和自动化用法见 [CLI 文档](cli/README.md)。
 
-## 平台变量只用于服务端
+## 平台变量
+
+`BERTH_ENV`、`BERTH_DEPLOYMENT_ID`、`BERTH_GIT_COMMIT_SHA`、`BERTH_PROJECT_PRODUCTION_URL` 等非敏感元数据自动提供给构建和运行环境，完整列表与用法见[部署平台变量](docs/DEPLOYMENT-VARIABLES.zh-CN.md)。
 
 Config、KV、Cron、Queues、Alarms 和对象存储的绑定变量在服务容器及一次性任务启动时注入，不自动传入构建。`BERTH_CONFIG_TOKEN`、`BERTH_KV_URL`、`BERTH_SIGNING_SECRET`、平台生成的 `CRON_SECRET` 和 `BERTH_S3_*` 凭据不能下发给浏览器；普通变量的“查看”接口也不会返回这些平台凭据。
 

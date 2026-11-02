@@ -240,6 +240,20 @@ func TestGitBuild(t *testing.T) {
 	if bc.Image != want || bc.GitToken != "ghp_tokenvalue123" || bc.Ref != "main" || bc.Subdir != "web" || bc.BuildSecrets["NPM_TOKEN"] != buildSecret || bc.OrgId != e.org {
 		t.Fatalf("build = %v", bc)
 	}
+	for key, want := range map[string]string{"BERTH": "1", "BERTH_ENV": "production", "BERTH_DEPLOYMENT_ID": d.ID, "BERTH_PROJECT_ID": e.proj, "BERTH_PUBLIC_URL": "https://app.example.org"} {
+		if bc.BuildEnv[key] != want {
+			t.Fatalf("build %s = %q, want %q", key, bc.BuildEnv[key], want)
+		}
+	}
+	if _, ok := bc.BuildEnv["NPM_TOKEN"]; ok {
+		t.Fatal("secret promoted to build argument")
+	}
+	for _, cmd := range e.agents.cmds("run") {
+		env := cmd.msg.GetRun().GetEnv()
+		if env["BERTH_GIT_COMMIT_SHA"] != got.CommitSHA || env["BERTH_DEPLOYMENT_ID"] != d.ID {
+			t.Fatalf("runtime metadata = %v", env)
+		}
+	}
 	if !contains(bc.Redact, buildSecret) || !contains(bc.Redact, "ghp_tokenvalue123") {
 		t.Fatalf("build redact = %v", bc.Redact)
 	}

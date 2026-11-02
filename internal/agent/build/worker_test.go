@@ -81,6 +81,7 @@ func TestGitWorkerSelection(t *testing.T) {
 	}
 	req := gitWorkerRequest()
 	req.BuildSecrets = map[string]string{"VITE_KEY": "v"}
+	req.BuildEnv = map[string]string{"BERTH_ENV": "preview", "BERTH_DEPLOYMENT_ID": "dep_test"}
 	dir, pf := repo(`{"worker": {"framework": "tanstack-start"}}`)
 	sel, err := appSelection(req, dir, pf)
 	if err != nil {
@@ -89,7 +90,7 @@ func TestGitWorkerSelection(t *testing.T) {
 	if sel.Kind != KindWorker || sel.DockerfileDir != dir+"/.berth" || sel.DockerfileName != "Dockerfile" {
 		t.Fatalf("selection %+v", sel)
 	}
-	if b, _ := os.ReadFile(dir + "/.berth/Dockerfile"); !strings.Contains(string(b), "id=VITE_KEY,env=VITE_KEY") {
+	if b, _ := os.ReadFile(dir + "/.berth/Dockerfile"); !strings.Contains(string(b), "id=VITE_KEY,env=VITE_KEY") || !strings.Contains(string(b), "id=BERTH_ENV,env=BERTH_ENV") || !strings.Contains(string(b), "id=BERTH_DEPLOYMENT_ID,env=BERTH_DEPLOYMENT_ID") {
 		t.Fatalf("build secret not mounted:\n%s", b)
 	}
 	for name, berth := range map[string]string{"no berth.json": "", "no worker section": `{"crons": []}`} {

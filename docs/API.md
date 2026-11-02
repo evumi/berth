@@ -219,7 +219,10 @@ Service list `environments[]` entries:
   and mixed-container rolling upgrades. Older saved URL variables retain their values. Existing database containers must acquire the alias through
   a deployment before clients switch to it; all agents must support short environment DNS namespaces.
   Containers receive `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID` and `BERTH_SERVICE_HOST`
-  in addition to the existing service/environment display names.
+  in addition to the existing service/environment display names. Public deployment metadata
+  (`BERTH_ENV`, `BERTH_DEPLOYMENT_ID`, Git SHA, PR number and URLs) is also injected into
+  builds and runtime containers; see [DEPLOYMENT-VARIABLES.md](DEPLOYMENT-VARIABLES.md) for
+  names, availability and override rules. Capability credentials remain runtime-only.
 
 Service body rules:
 

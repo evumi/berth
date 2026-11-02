@@ -70,7 +70,9 @@ berth help
 
 For a terminal without a browser, use `berth login --panel https://berth.example.com --device`. Linux and Windows binaries are available in the release directory. Upgrade a Homebrew installation with `brew upgrade evumi/berth/cli`. See the [CLI documentation](cli/README.md) for commands, permissions, variable files, and automation.
 
-## Platform credentials are server-side only
+## Platform variables
+
+Non-secret deployment metadata, including `BERTH_ENV`, `BERTH_DEPLOYMENT_ID`, `BERTH_GIT_COMMIT_SHA`, and `BERTH_PROJECT_PRODUCTION_URL`, is available during builds and at runtime. See [Deployment variables](docs/DEPLOYMENT-VARIABLES.md) for the full list and usage.
 
 Config, KV, Cron, Queues, Alarms, and object-storage binding variables are injected when service containers and one-off jobs start; they are not automatically passed to builds. Never expose `BERTH_CONFIG_TOKEN`, `BERTH_KV_URL`, `BERTH_SIGNING_SECRET`, platform-generated `CRON_SECRET`, or `BERTH_S3_*` credentials to browsers. The ordinary variable-reveal API does not return these platform credentials.
 

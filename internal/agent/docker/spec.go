@@ -165,7 +165,7 @@ func validateRun(req *agentpb.RunContainer) error {
 func redactEnvKeys(env map[string]string) []string {
 	keys := make([]string, 0, len(env))
 	for k, v := range env {
-		if !systemEnv[k] && !core.PublicLogVariable(k, v) && !strings.Contains(k, ",") {
+		if !systemEnv[k] && !core.DeploymentVariable(k) && !core.PublicLogVariable(k, v) && !strings.Contains(k, ",") {
 			keys = append(keys, k)
 		}
 	}

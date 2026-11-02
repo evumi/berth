@@ -30,6 +30,7 @@ import (
 	"github.com/moby/moby/client"
 	"github.com/tonistiigi/fsutil"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
@@ -321,6 +322,11 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		return nil, err
 	}
 	defer cleanup()
+	// Resolve metadata after checkout; Ref may have been a moving branch name.
+	// Copy the map so callers retain their original request snapshot.
+	req = proto.Clone(req).(*agentpb.Build)
+	buildEnv := resolvedBuildEnv(req, co.CommitSHA)
+	req.BuildEnv = buildEnv
 	out.Line(fmt.Sprintf("==> commit %s %s", co.CommitSHA, co.CommitMessage))
 
 	pf, err := readPlatformFiles(co.Root, co.Dir)
@@ -369,6 +375,11 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	for k, v := range req.GetBuildSecrets() {
 		secrets[k] = []byte(v)
 	}
+	if req.GetWorkerApp() {
+		for k, v := range buildEnv {
+			secrets[k] = []byte(v)
+		}
+	}
 
 	switch sel.Kind {
 	case KindDockerfile, KindWorker:
@@ -379,7 +390,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		solve.LocalMounts["dockerfile"] = dfFS
 		solve.Frontend = "dockerfile.v0"
 		solve.FrontendAttrs["filename"] = sel.DockerfileName
-		if req.GetWorkerApp() && len(req.GetBuildSecrets()) > 0 {
+		if req.GetWorkerApp() && (len(req.GetBuildSecrets()) > 0 || len(buildEnv) > 0) {
 			// Secret mount contents are absent from BuildKit cache keys. Rebuild instead
 			// of retaining stale compiled configuration; never persist secret hashes.
 			solve.FrontendAttrs["no-cache"] = ""
@@ -667,4 +678,19 @@ func (e *buildError) Is(target error) bool {
 		return errors.Is(e.cause, target)
 	}
 	return false
+}
+
+// Old panels do not send deployment metadata: preserve their request semantics.
+func resolvedBuildEnv(req *agentpb.Build, sha string) map[string]string {
+	env := make(map[string]string, len(req.GetBuildEnv())+1)
+	for k, v := range req.GetBuildEnv() {
+		env[k] = v
+	}
+	if env["BERTH"] == "1" {
+		delete(env, "BERTH_GIT_COMMIT_SHA")
+		if req.GetRepoUrl() != "" && sha != "" {
+			env["BERTH_GIT_COMMIT_SHA"] = sha
+		}
+	}
+	return env
 }
