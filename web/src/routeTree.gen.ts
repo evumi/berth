@@ -61,6 +61,7 @@ import { Route as OOrgProjectsProjectSettingsAdvancedRouteImport } from './route
 import { Route as OOrgProjectsProjectSettingsApiTokensRouteImport } from './routes/o.$org.projects.$project.settings.api-tokens'
 import { Route as OOrgProjectsProjectSettingsCapabilitiesRouteImport } from './routes/o.$org.projects.$project.settings.capabilities'
 import { Route as OOrgProjectsProjectSettingsConfigRouteImport } from './routes/o.$org.projects.$project.settings.config'
+import { Route as OOrgProjectsProjectSettingsExtensionsRouteImport } from './routes/o.$org.projects.$project.settings.extensions'
 import { Route as OOrgProjectsProjectSettingsHttpsRouteImport } from './routes/o.$org.projects.$project.settings.https'
 import { Route as OOrgProjectsProjectSettingsPreviewsRouteImport } from './routes/o.$org.projects.$project.settings.previews'
 import { Route as OOrgServicesServiceDeploymentsIndexRouteImport } from './routes/o.$org.services.$service.deployments.index'
@@ -350,6 +351,12 @@ const OOrgProjectsProjectSettingsConfigRoute =
     path: '/config',
     getParentRoute: () => OOrgProjectsProjectSettingsRoute,
   } as any)
+const OOrgProjectsProjectSettingsExtensionsRoute =
+  OOrgProjectsProjectSettingsExtensionsRouteImport.update({
+    id: '/extensions',
+    path: '/extensions',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
 const OOrgProjectsProjectSettingsHttpsRoute =
   OOrgProjectsProjectSettingsHttpsRouteImport.update({
     id: '/https',
@@ -427,6 +434,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
+  '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
   '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
@@ -481,6 +489,7 @@ export interface FileRoutesByTo {
   '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
+  '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
   '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
@@ -540,6 +549,7 @@ export interface FileRoutesById {
   '/o/$org/projects/$project/settings/api-tokens': typeof OOrgProjectsProjectSettingsApiTokensRoute
   '/o/$org/projects/$project/settings/capabilities': typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
+  '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
   '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
@@ -600,6 +610,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/api-tokens'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
+    | '/o/$org/projects/$project/settings/extensions'
     | '/o/$org/projects/$project/settings/https'
     | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/services/$service/deployments/$deployment'
@@ -654,6 +665,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/api-tokens'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
+    | '/o/$org/projects/$project/settings/extensions'
     | '/o/$org/projects/$project/settings/https'
     | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/services/$service/deployments/$deployment'
@@ -712,6 +724,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/api-tokens'
     | '/o/$org/projects/$project/settings/capabilities'
     | '/o/$org/projects/$project/settings/config'
+    | '/o/$org/projects/$project/settings/extensions'
     | '/o/$org/projects/$project/settings/https'
     | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/services/$service/deployments/$deployment'
@@ -1096,6 +1109,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectSettingsConfigRouteImport
       parentRoute: typeof OOrgProjectsProjectSettingsRoute
     }
+    '/o/$org/projects/$project/settings/extensions': {
+      id: '/o/$org/projects/$project/settings/extensions'
+      path: '/extensions'
+      fullPath: '/o/$org/projects/$project/settings/extensions'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsExtensionsRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
     '/o/$org/projects/$project/settings/https': {
       id: '/o/$org/projects/$project/settings/https'
       path: '/https'
@@ -1193,6 +1213,7 @@ interface OOrgProjectsProjectSettingsRouteChildren {
   OOrgProjectsProjectSettingsApiTokensRoute: typeof OOrgProjectsProjectSettingsApiTokensRoute
   OOrgProjectsProjectSettingsCapabilitiesRoute: typeof OOrgProjectsProjectSettingsCapabilitiesRoute
   OOrgProjectsProjectSettingsConfigRoute: typeof OOrgProjectsProjectSettingsConfigRoute
+  OOrgProjectsProjectSettingsExtensionsRoute: typeof OOrgProjectsProjectSettingsExtensionsRoute
   OOrgProjectsProjectSettingsHttpsRoute: typeof OOrgProjectsProjectSettingsHttpsRoute
   OOrgProjectsProjectSettingsPreviewsRoute: typeof OOrgProjectsProjectSettingsPreviewsRoute
   OOrgProjectsProjectSettingsIndexRoute: typeof OOrgProjectsProjectSettingsIndexRoute
@@ -1208,6 +1229,8 @@ const OOrgProjectsProjectSettingsRouteChildren: OOrgProjectsProjectSettingsRoute
       OOrgProjectsProjectSettingsCapabilitiesRoute,
     OOrgProjectsProjectSettingsConfigRoute:
       OOrgProjectsProjectSettingsConfigRoute,
+    OOrgProjectsProjectSettingsExtensionsRoute:
+      OOrgProjectsProjectSettingsExtensionsRoute,
     OOrgProjectsProjectSettingsHttpsRoute:
       OOrgProjectsProjectSettingsHttpsRoute,
     OOrgProjectsProjectSettingsPreviewsRoute:

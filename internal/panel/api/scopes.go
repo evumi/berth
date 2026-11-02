@@ -4,10 +4,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/oauth"
+	"github.com/go-chi/chi/v5"
 )
 
 // bearerScopes is the scope an OAuth access token needs for each route, keyed by method and
@@ -16,7 +15,20 @@ import (
 // needs a browser session. The role checks still run, so a grant never exceeds its user.
 // TestBearerScopeTable keeps this in step with the router.
 var bearerScopes = map[string]string{
-	"GET /orgs/{org}/services/{service}/external-access/ca.pem": oauth.ScopeServicesRead,
+	"GET /orgs/{org}/notifications/scripts":                            oauth.ScopeOrgAdmin,
+	"POST /orgs/{org}/notifications/scripts":                           oauth.ScopeOrgAdmin,
+	"PUT /orgs/{org}/notifications/scripts/binding":                    oauth.ScopeOrgAdmin,
+	"POST /orgs/{org}/notifications/scripts/test":                      oauth.ScopeOrgAdmin,
+	"GET /platform/moe/":                                               oauth.ScopePlatformAdmin,
+	"PUT /platform/moe/":                                               oauth.ScopePlatformAdmin,
+	"GET /orgs/{org}/projects/{project}/scripts":                       oauth.ScopeProjectsRead,
+	"POST /orgs/{org}/projects/{project}/scripts":                      oauth.ScopeOrgAdmin,
+	"GET /orgs/{org}/projects/{project}/scripts/webhooks":              oauth.ScopeProjectsRead,
+	"POST /orgs/{org}/projects/{project}/scripts/webhooks":             oauth.ScopeOrgAdmin,
+	"DELETE /orgs/{org}/projects/{project}/scripts/webhooks/{webhook}": oauth.ScopeOrgAdmin,
+	"PUT /orgs/{org}/projects/{project}/scripts/bindings/{kind}":       oauth.ScopeOrgAdmin,
+	"POST /orgs/{org}/projects/{project}/scripts/test":                 oauth.ScopeOrgAdmin,
+	"GET /orgs/{org}/services/{service}/external-access/ca.pem":        oauth.ScopeServicesRead,
 	"GET /github/app":                                                                   oauth.ScopeProjectsRead,
 	"GET /me":                                                                           oauth.ScopeAccountRead,
 	"GET /nodes/":                                                                       oauth.ScopePlatformAdmin,
@@ -222,6 +234,15 @@ var bearerScopes = map[string]string{
 	"GET /platform/mail/":                                                               oauth.ScopePlatformAdmin,
 	"PUT /platform/mail/":                                                               oauth.ScopePlatformAdmin,
 	"POST /platform/mail/test":                                                          oauth.ScopePlatformAdmin,
+	"GET /platform/waf/":                                                                oauth.ScopePlatformAdmin,
+	"PUT /platform/waf/":                                                                oauth.ScopePlatformAdmin,
+	"POST /platform/waf/reinstall":                                                      oauth.ScopePlatformAdmin,
+	"GET /orgs/{org}/projects/{project}/waf":                                            oauth.ScopeProjectsRead,
+	"PUT /orgs/{org}/projects/{project}/waf":                                            oauth.ScopeProjectsWrite,
+	"GET /orgs/{org}/projects/{project}/waf/stats":                                      oauth.ScopeProjectsRead,
+	"GET /orgs/{org}/projects/{project}/waf/events":                                     oauth.ScopeProjectsRead,
+	"POST /orgs/{org}/projects/{project}/waf/exclusions":                                oauth.ScopeProjectsWrite,
+	"DELETE /orgs/{org}/projects/{project}/waf/exclusions/{exclusion}":                  oauth.ScopeProjectsWrite,
 	"GET /platform/node-cleanup/":                                                       oauth.ScopePlatformAdmin,
 	"PUT /platform/node-cleanup/":                                                       oauth.ScopePlatformAdmin,
 	"DELETE /platform/node-cleanup/nodes/{node}/volumes/{name}":                         oauth.ScopePlatformAdmin,

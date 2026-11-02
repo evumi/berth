@@ -1,0 +1,214 @@
+import * as React from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ShieldCheck } from 'lucide-react'
+import { useT } from '@/i18n'
+import { q as queries } from '@/lib/queries'
+import { wafAPI, type WAFPlatformView, type WAFProjectView, type WAFEnvironment } from '@/lib/waf'
+import { ErrorState, Segmented } from './common'
+import { WAFOverview } from './waf-overview'
+import { SettingsSkeleton } from './settings-skeleton'
+import { stateTone } from './moe-settings'
+import { can, useOrgRole, toastError } from './shell'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD, SwitchRow } from './project-settings'
+import { Card, CardHeader, CardBody, CardFooter } from './ui/card'
+import { TabCount } from './ui/tabs'
+import { Button } from './ui/button'
+import { Badge } from './ui/badge'
+import { Field, Input, NativeSelect } from './ui/input'
+import { Callout, toast } from './ui/feedback'
+
+function Choice({ label, value, onChange, disabled, children }: { label: string; value: string; onChange: (s: string) => void; disabled?: boolean; children: React.ReactNode }) {
+  const id = React.useId()
+  return <Field label={label} htmlFor={id}><NativeSelect id={id} value={value} disabled={disabled} onChange={e => onChange(e.target.value)}>{children}</NativeSelect></Field>
+}
+
+// Bounds mirror the server's validation so a bad value is flagged before the round trip.
+const LIMITS = {
+  inspect_timeout_ms: [10, 500],
+  body_limit_kb: [0, 1024],
+  cpu_limit: [1, 64],
+  memory_limit_mb: [64, 4096],
+  event_retention_days: [1, 90],
+} as const
+type NumberKey = keyof typeof LIMITS
+const outOfRange = (key: NumberKey, v: number) => !Number.isInteger(v) || v < LIMITS[key][0] || v > LIMITS[key][1]
+
+export function PlatformWAFSettings() {
+  const q = useQuery({ queryKey: ['platform-waf'], queryFn: wafAPI.platform, refetchInterval: 10000 })
+  if (q.isPending) return <SettingsSkeleton />
+  if (q.isError) return <ErrorState error={q.error} onRetry={() => q.refetch()} />
+  return <PlatformForm view={q.data} />
+}
+
+function PlatformForm({ view }: { view: WAFPlatformView }) {
+  const T = useT(), t = T.extensions.waf.platform, states = T.extensions.moe.state, qc = useQueryClient()
+  const [draft, setDraft] = React.useState(view.settings)
+  const [raw, setRaw] = React.useState<Partial<Record<NumberKey, string>>>({})
+  const previous = React.useRef(view.settings)
+  // Polling refreshes the view; only adopt it while the user has no unsaved edits.
+  React.useEffect(() => { if (JSON.stringify(draft) === JSON.stringify(previous.current)) setDraft(view.settings); previous.current = view.settings }, [view.settings, draft])
+  const save = useMutation({ mutationFn: () => wafAPI.putPlatform(draft), onSuccess: v => { qc.setQueryData(['platform-waf'], v); setDraft(v.settings); setRaw({}); toast(t.saved) }, onError: e => toastError(T, e) })
+  const reinstall = useMutation({ mutationFn: wafAPI.reinstall, onSuccess: () => { void qc.invalidateQueries({ queryKey: ['platform-waf'] }) }, onError: e => toastError(T, e) })
+  const patch = (p: Partial<typeof draft>) => setDraft(v => ({ ...v, ...p }))
+  const invalid = (Object.keys(LIMITS) as NumberKey[]).filter(k => outOfRange(k, draft[k]))
+  const number = (key: NumberKey, label: string) => {
+    const [min, max] = LIMITS[key], bad = invalid.includes(key)
+    return <Field key={key} label={label} htmlFor={`waf-${key}`} error={bad ? t.range(min, max) : undefined}>
+      <Input id={`waf-${key}`} type="number" inputMode="numeric" min={min} max={max} step={1} aria-invalid={bad || undefined} value={raw[key] ?? String(draft[key])} onChange={e => { const s = e.target.value; setRaw(r => ({ ...r, [key]: s })); patch({ [key]: s.trim() === '' ? NaN : Number(s) }) }} />
+    </Field>
+  }
+  const [tab, setTab] = React.useState<'overview' | 'settings'>(view.settings.enabled ? 'overview' : 'settings')
+  return <div className="flex flex-col gap-5">
+    <Segmented aria-label={t.views.label} value={tab} onChange={setTab} className="self-start" options={[{ value: 'overview', label: t.views.overview }, { value: 'settings', label: t.views.settings }]} />
+    {tab === 'overview' && <>
+    <WAFOverview view={view} />
+    <Card>
+      <CardHeader className={SEC_HEAD} title={t.nodesTitle} actions={<Button type="button" size="sm" onClick={() => reinstall.mutate()} loading={reinstall.isPending}>{t.reinstall}</Button>} />
+      <CardBody className={SEC_BODY}>
+        {view.nodes.length === 0 && <p className="font-desc text-sm text-description">{t.noNodes}</p>}
+        <ul className="divide-y divide-border-light">{view.nodes.map(n => <li key={n.node} className="py-4 first:pt-0 last:pb-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono text-sm text-title">{n.node}</span>
+            <span className="flex items-center gap-2"><Badge tone={stateTone(n.state)}>{states[n.state as keyof typeof states] ?? n.state}</Badge>{n.version && <span className="font-mono text-xs text-description">{n.version}</span>}</span>
+          </div>
+          {n.error && <p className="mt-1 text-sm text-danger-fg">{n.error}</p>}
+          <p className="mt-2 flex flex-wrap gap-x-4 font-desc text-sm text-description"><span>{t.memoryUsed((n.rss_bytes / 1048576).toFixed(1))}</span><span>{t.nodeCounts(n)}</span></p>
+        </li>)}</ul>
+      </CardBody>
+    </Card>
+    </>}
+    {tab === 'settings' && <form noValidate onSubmit={e => { e.preventDefault(); if (invalid.length) { toast(t.fixErrors, 'info'); document.getElementById(`waf-${invalid[0]}`)?.focus(); return } save.mutate() }}>
+      <Card>
+        <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={t.title} description={t.description} />
+        <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
+          <SwitchRow id="waf-platform-enabled" label={t.enable} checked={draft.enabled} onChange={enabled => patch({ enabled })} />
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Choice label={t.maxParanoia} value={String(draft.max_paranoia)} onChange={v => patch({ max_paranoia: Number(v) })}>{[1, 2, 3, 4].map(n => <option key={n} value={n}>{n}</option>)}</Choice>
+            <Choice label={t.failMode} value={draft.fail_mode} onChange={v => patch({ fail_mode: v as 'open' | 'closed' })}><option value="open">{t.allow}</option><option value="closed">{t.reject}</option></Choice>
+            {number('inspect_timeout_ms', t.timeout)}
+            {number('body_limit_kb', t.bodyLimit)}
+            {number('cpu_limit', t.cpu)}
+            {number('memory_limit_mb', t.memory)}
+            {number('event_retention_days', t.retention)}
+            <Choice label={t.ipSource} value={draft.client_ip.mode} onChange={v => patch({ client_ip: { ...draft.client_ip, mode: v as typeof draft.client_ip.mode, header: draft.client_ip.header || 'X-Real-IP' } })}><option value="direct">{t.direct}</option><option value="cloudflare">Cloudflare</option><option value="custom">{t.customProxy}</option></Choice>
+          </div>
+          {draft.client_ip.mode === 'custom' && <div className="grid gap-4 sm:grid-cols-2">
+            <Choice label={t.ipHeader} value={draft.client_ip.header || 'X-Real-IP'} onChange={header => patch({ client_ip: { ...draft.client_ip, header } })}>{['X-Real-IP', 'X-Forwarded-For', 'True-Client-IP', 'Fastly-Client-IP'].map(v => <option key={v}>{v}</option>)}</Choice>
+            <Field label={t.cidrs} htmlFor="waf-cidrs" hint={t.cidrsHint}><Input id="waf-cidrs" className="font-mono" value={draft.client_ip.trusted_cidrs.join(', ')} onChange={e => patch({ client_ip: { ...draft.client_ip, trusted_cidrs: e.target.value.split(',').map(s => s.trim()).filter(Boolean), header: draft.client_ip.header || 'X-Real-IP' } })} /></Field>
+          </div>}
+          {draft.client_ip.mode === 'cloudflare' && <Callout tone={view.cloudflare_ranges.error ? 'warn' : undefined}>{t.cloudflare}{view.cloudflare_ranges.error && <> {view.cloudflare_ranges.error}</>}</Callout>}
+          <SwitchRow id="waf-allow-block" label={t.allowBlock} checked={draft.allow_block_mode} onChange={allow_block_mode => patch({ allow_block_mode })} />
+          <p className="font-desc text-sm text-description">{t.softLimits}</p>
+        </CardBody>
+        <CardFooter className={SEC_FOOT}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>
+      </Card>
+    </form>}
+  </div>
+}
+
+export function ProjectWAFSettings({ org, project }: { org: string; project: string }) {
+  const q = useQuery({ queryKey: ['project-waf', org, project], queryFn: () => wafAPI.project(org, project) })
+  if (q.isPending) return <SettingsSkeleton />
+  if (q.isError) return <ErrorState error={q.error} onRetry={() => q.refetch()} />
+  return <ProjectForm org={org} project={project} view={q.data} />
+}
+
+function ProjectForm({ org, project, view }: { org: string; project: string; view: WAFProjectView }) {
+  const T = useT(), t = T.extensions.waf.project, qc = useQueryClient(), writable = can(useOrgRole(org), 'member')
+  const [draft, setDraft] = React.useState(view.settings)
+  const [rule, setRule] = React.useState(''), [path, setPath] = React.useState(''), [target, setTarget] = React.useState('')
+  const [requestID, setRequestID] = React.useState(''), [before, setBefore] = React.useState('')
+  const stats = useQuery({ queryKey: ['waf-stats', org, project], queryFn: () => wafAPI.stats(org, project), refetchInterval: 10000 })
+  const events = useQuery({ queryKey: ['waf-events', org, project, requestID, before], queryFn: () => wafAPI.events(org, project, requestID, before), refetchInterval: 10000 })
+  const services = useQuery(queries.services(org, project))
+  const envs = useQuery(queries.environments(org, project))
+  const serviceName = (id: string) => services.data?.items.find(s => s.id === id)?.name ?? (services.data ? t.unknown : id)
+  const envName = (id: string) => envs.data?.items.find(e => e.id === id)?.name ?? (envs.data ? t.unknown : id)
+  const save = useMutation({ mutationFn: () => wafAPI.putProject(org, project, draft), onSuccess: v => { qc.setQueryData(['project-waf', org, project], v); setDraft(v.settings); toast(v.routes_warning || t.saved) }, onError: e => toastError(T, e) })
+  const ruleBad = rule !== '' && !/^9\d{5}$/.test(rule)
+  const full = draft.exclusions.length >= 200
+  const [tab, setTab] = React.useState<'protection' | 'exclusions' | 'events'>('protection')
+  const prepare = (id: number) => { setRule(String(id)); setTab('exclusions'); requestAnimationFrame(() => document.getElementById('waf-rule')?.focus()) }
+
+  const envRow = (key: 'production' | 'previews') => {
+    const env = draft[key], update = (p: Partial<WAFEnvironment>) => setDraft(s => ({ ...s, [key]: { ...s[key], ...p } }))
+    return <div key={key} className="flex flex-col gap-4 py-4 first:pt-0">
+      <SwitchRow id={`waf-${key}`} label={key === 'production' ? t.production : t.previews} checked={env.enabled} disabled={!writable || !view.platform_enabled} onChange={enabled => update({ enabled })} />
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Choice label={t.mode} value={env.mode} disabled={!writable} onChange={mode => update({ mode: mode as 'log' | 'block' })}><option value="log">{t.logOnly}</option><option value="block" disabled={!view.allow_block_mode}>{t.block}</option></Choice>
+        <Choice label={t.paranoia} value={String(env.paranoia)} disabled={!writable} onChange={v => update({ paranoia: Number(v) })}>{[1, 2, 3, 4].map(n => <option key={n} value={n} disabled={n > view.max_paranoia}>{n}{n > view.max_paranoia ? t.platformLimited : ''}</option>)}</Choice>
+        <Choice label={t.failMode} value={env.fail_mode} disabled={!writable} onChange={v => update({ fail_mode: v as WAFEnvironment['fail_mode'] })}><option value="inherit">{t.inherit}</option><option value="open">{t.allow}</option><option value="closed">{t.reject}</option></Choice>
+      </div>
+      <SwitchRow id={`waf-${key}-response`} label={t.responseHeaders} hint={t.responseHeadersHint} checked={env.response_headers} disabled={!writable} onChange={response_headers => update({ response_headers })} />
+      {env.fail_mode === 'closed' && <Callout tone="warn">{t.failClosedWarn}</Callout>}
+    </div>
+  }
+
+  return <form onSubmit={e => { e.preventDefault(); save.mutate() }}>
+    <Card>
+      <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={t.title} description={t.description} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
+        {!view.platform_enabled && <Callout>{t.platformOff}</Callout>}
+        <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">
+          <Segmented aria-label={t.views.label} value={tab} onChange={setTab} options={[
+            { value: 'protection', label: t.views.protection },
+            { value: 'exclusions', label: <>{t.views.exclusions} <TabCount>{draft.exclusions.length}</TabCount></> },
+            { value: 'events', label: <>{t.views.events} <TabCount>{stats.data?.total ?? '—'}</TabCount></> },
+          ]} />
+        </div>
+
+        {tab === 'protection' && <>
+          <div className="divide-y divide-border-light">{envRow('production')}{envRow('previews')}</div>
+          <SwitchRow id="waf-repo" label={t.repoConfig} hint={t.repoConfigHint} checked={draft.allow_repo_config} disabled={!writable} onChange={allow_repo_config => setDraft(s => ({ ...s, allow_repo_config }))} />
+        </>}
+
+        {tab === 'exclusions' && <section className="flex flex-col gap-3">
+          <p className="font-desc text-sm text-description">{t.exclusionsHint}</p>
+          {draft.exclusions.length === 0
+            ? <p className="font-desc text-sm text-description">{t.exclusionsEmpty}</p>
+            : <ul className="divide-y divide-border-light rounded-lg border border-border-light">{draft.exclusions.map((x, i) => <li key={x.id || i} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
+              <span className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+                <span className="font-mono font-medium text-title">{x.rule_id}</span>
+                <span className="text-description">{t.path}: {x.path_prefix ? <code className="font-mono text-body">{x.path_prefix}</code> : t.allPaths}</span>
+                <span className="text-description">{t.target}: {x.target ? <code className="font-mono text-body">{x.target}</code> : t.allTargets}</span>
+              </span>
+              {writable && <Button type="button" size="sm" variant="danger-ghost" onClick={() => setDraft(s => ({ ...s, exclusions: s.exclusions.filter((_, n) => n !== i) }))}>{t.remove}</Button>}
+            </li>)}</ul>}
+          {writable && <>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field label={t.rule} htmlFor="waf-rule" hint={ruleBad ? undefined : t.ruleHint} error={ruleBad ? t.ruleInvalid : undefined}><Input id="waf-rule" inputMode="numeric" className="font-mono" aria-invalid={ruleBad || undefined} value={rule} onChange={e => setRule(e.target.value.trim())} placeholder="941100" /></Field>
+              <Field label={t.path + t.optional} htmlFor="waf-path"><Input id="waf-path" className="font-mono" value={path} onChange={e => setPath(e.target.value)} placeholder="/api/posts" /></Field>
+              <Field label={t.target + t.optional} htmlFor="waf-target"><Input id="waf-target" className="font-mono" value={target} onChange={e => setTarget(e.target.value)} placeholder="ARGS:content" /></Field>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <Button type="button" disabled={!/^9\d{5}$/.test(rule) || full} onClick={() => { setDraft(s => ({ ...s, exclusions: [...s.exclusions, { rule_id: Number(rule), path_prefix: path.trim(), target: target.trim() }] })); setRule(''); setPath(''); setTarget('') }}>{t.add}</Button>
+              <span className="font-desc text-sm text-description">{full ? t.limit : t.addHint}</span>
+            </div>
+          </>}
+        </section>}
+
+        {tab === 'events' && <div className="flex flex-col gap-4">
+          <p className="font-desc text-sm text-description">{t.eventsDescription} {stats.data && t.retained(stats.data.total, stats.data.blocked, stats.data.logged)}</p>
+          <Field label={t.filter} htmlFor="waf-request-id"><Input id="waf-request-id" className="font-mono" value={requestID} onChange={e => { setRequestID(e.target.value); setBefore('') }} /></Field>
+          {events.isError && <ErrorState error={events.error} onRetry={() => events.refetch()} />}
+          {events.data?.items.length === 0 && <p className="font-desc text-sm text-description">{t.noEvents}</p>}
+          <ul className="divide-y divide-border-light">{events.data?.items.map(e => <li key={e.id} className="flex flex-col gap-2 py-4 first:pt-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex flex-wrap items-center gap-2"><Badge tone={e.action === 'block' ? 'danger' : 'outline'}>{t.action[e.action] ?? e.action}</Badge><span className="font-medium text-title">{e.method} {e.host}</span></span>
+              <time dateTime={e.at} className="font-desc text-xs text-description">{new Date(e.at).toLocaleString()}</time>
+            </div>
+            <p className="flex flex-wrap gap-x-4 gap-y-1 font-desc text-xs text-description">
+              <span>{t.environment}: <span className="text-body">{envName(e.environment_id)}</span></span>
+              <span>{t.service}: <span className="text-body">{serviceName(e.service_id)}</span></span>
+              <span className="font-mono">{e.client_ip}</span>
+              <button type="button" className="break-all font-mono underline decoration-border hover:text-title" onClick={() => { setRequestID(e.request_id); setBefore('') }}>{e.request_id}</button>
+            </p>
+            {writable && e.matches.length > 0 && <div className="flex flex-wrap gap-2">{e.matches.map(m => <Button key={m.rule_id} type="button" size="sm" onClick={() => prepare(m.rule_id)}>{t.exclude(m.rule_id)}</Button>)}</div>}
+          </li>)}</ul>
+          {(before || events.data?.next) && <div className="flex gap-2">{before && <Button type="button" onClick={() => setBefore('')}>{t.latest}</Button>}{events.data?.next && <Button type="button" onClick={() => setBefore(events.data!.next)}>{t.older}</Button>}</div>}
+        </div>}
+      </CardBody>
+      {writable && tab !== 'events' && <CardFooter className={SEC_FOOT}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>}
+    </Card>
+  </form>
+}

@@ -9,16 +9,18 @@ import (
 	"path/filepath"
 	"time"
 
-	"google.golang.org/grpc"
-
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/edge"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
+	"google.golang.org/grpc"
 )
 
 // Config is the agent configuration. Zero fields get defaults in Run.
 type Config struct {
+	WAF               edge.WAF
+	Moe               edge.Moe
 	PanelAddr         string // host:port of the panel's gRPC server (mTLS)
 	DataDir           string // node.json, traefik/
 	BackendIP         string // default 127.0.0.1

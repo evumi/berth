@@ -68,3 +68,18 @@ verifies minisign and all four binaries, then commits new stable versions with i
 repository-scoped Actions token. No cross-repository PAT or R2 write key is needed.
 After a release, run `gh workflow run update.yml --repo evumi/homebrew-berth` to refresh immediately.
 Homebrew-owned binaries use `brew upgrade evumi/berth/cli`, not in-place self-update.
+
+### Optional WAF artifacts
+
+`berth-waf-linux-amd64` and `berth-waf-linux-arm64` are standalone signed release assets
+under the same version directories as panel/agent. They are excluded from install tarballs
+and fetched on demand. Publishing permits older releases without them but requires both
+architectures if either is present. SHA256SUMS includes both; existing manifest signing
+and public verification apply. See [WAF.md](WAF.md).
+
+
+The optional JavaScript executor is published as `berth-moe-linux-amd64` and
+`berth-moe-linux-arm64` beside the WAF artifacts, covered by SHA256SUMS/minisign.
+Both architectures must be present together when included. Agents verify the panel-provided
+signed checksum and require an exact release-version match. Neither normal panel nor agent
+binary includes the MoeJS engine.

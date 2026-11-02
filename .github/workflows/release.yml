@@ -104,8 +104,8 @@ jobs:
         set -eu
         mkdir -p out
         for arch in amd64 arm64; do
-          for cmd in berth-panel berth-agent; do
-            GOOS=linux GOARCH=$arch go build -trimpath \
+          for cmd in berth-panel berth-agent berth-waf berth-moe; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
               -ldflags "-s -w -X main.version=${VERSION}" \
               -o "out/${cmd}-linux-${arch}" "./cmd/${cmd}"
           done
@@ -143,7 +143,7 @@ jobs:
           tar -czf "dist/${d}.tar.gz" "$d"
         done
         # Single binaries for scripted installs.
-        cp out/berth-panel-linux-* out/berth-agent-linux-* dist/
+        cp out/berth-panel-linux-* out/berth-agent-linux-* out/berth-waf-linux-* out/berth-moe-linux-* dist/
         cp out/berth-linux-* out/berth-darwin-* out/berth-windows-* dist/
         # The control-node installer, listed in (and signed with) SHA256SUMS like the binaries.
         cp scripts/install.sh dist/install.sh

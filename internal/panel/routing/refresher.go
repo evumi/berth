@@ -18,13 +18,12 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/panel/presence"
 	"github.com/evumi/berth/internal/panel/store"
+	"google.golang.org/protobuf/proto"
 )
 
 // ErrUnconfirmed means every node accepted the routes but at least one could not see them in
@@ -71,7 +70,9 @@ type Refresher struct {
 	isControl func(core.Node) bool
 	warned    map[string]bool // remote ingress nodes warned about a loopback-only panel
 	edge      EdgeSource      // preview protection and toolbar; nil: no edge routes
-	relayCaps RelayCaps       // which nodes' agents serve the panel relay; nil: none
+	wafCaps   interface{ WAF(string) bool }
+	moeCaps   interface{ Moe(string) bool }
+	relayCaps RelayCaps // which nodes' agents serve the panel relay; nil: none
 	nodes     map[string]*nodeState
 
 	// clock decides whether a disconnected node still serves (presence); shared rule with the
@@ -99,6 +100,17 @@ type RelayCaps interface {
 func (r *Refresher) SetRelayCaps(c RelayCaps) {
 	r.mu.Lock()
 	r.relayCaps = c
+	r.mu.Unlock()
+}
+
+func (r *Refresher) SetMoeCaps(c interface{ Moe(string) bool }) {
+	r.mu.Lock()
+	r.moeCaps = c
+	r.mu.Unlock()
+}
+func (r *Refresher) SetWAFCaps(c interface{ WAF(string) bool }) {
+	r.mu.Lock()
+	r.wafCaps = c
 	r.mu.Unlock()
 }
 
@@ -426,8 +438,8 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	// whose agent serves the panel relay theirs (Options.PanelRelay). One version covers them
 	// all, so it changes when any does.
 	type variant struct {
-		remote, noEdge, relay bool
-		tag                   string
+		remote, noEdge, relay, noWAF, noMoe bool
+		tag                                 string
 	}
 	// The version covers every ingress node, not only the ones this push targets, so a push to
 	// one node does not change the version of an unchanged table.
@@ -443,7 +455,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	renders := map[variant]*Rendered{}
 	of := map[string]variant{}
 	for _, n := range every {
-		v := variant{remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
+		v := variant{noMoe: r.moeCaps == nil || !r.moeCaps.Moe(n.ID), noWAF: r.wafCaps == nil || !r.wafCaps.WAF(n.ID), remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
 		of[n.ID] = v
 		if _, ok := renders[v]; ok {
 			continue
@@ -453,6 +465,8 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 			o = r.remoteOptions(ctx)
 			o.StandbyPanelBackends = standby
 		}
+		o.NoWAF = v.noWAF
+		o.NoMoe = v.noMoe
 		o.NoEdge, o.NodeTag, o.PanelRelay = v.noEdge, v.tag, v.relay
 		if renders[v], err = Render(in, o); err != nil {
 			return nil, err

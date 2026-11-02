@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,10 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/keepalive"
-
 	"github.com/evumi/berth/internal/agent/backup"
 	"github.com/evumi/berth/internal/agent/dbbrowse"
 	"github.com/evumi/berth/internal/agent/dbcontrol"
@@ -24,12 +21,17 @@ import (
 	"github.com/evumi/berth/internal/agent/handover"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
+	"github.com/evumi/berth/internal/agent/moeplugin"
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agent/traefik"
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agent/volcopy"
+	"github.com/evumi/berth/internal/agent/wafplugin"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/moby/moby/client"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 )
 
 // outQueue is the per-session send buffer in front of the single writer goroutine.
@@ -47,6 +49,8 @@ type agent struct {
 	mesh    *meshNode
 	// envProxies runs east-west proxies and isolation; nil with a fake runtime.
 	envProxies EnvProxies
+	waf        *wafplugin.Manager
+	moe        *moeplugin.Manager
 	edge       *edgeRunner  // ingress nodes; nil otherwise
 	relay      *relayRunner // ingress nodes; nil otherwise
 	// pubIP detects and caches the node's public IP (publicip.go); nil: interface only.
@@ -187,6 +191,17 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if cfg.KVPort > 0 {
 		docker.ReserveHostPorts(cfg.KVPort) // nor the KV proxy's
 	}
+	var waf *wafplugin.Manager
+	var moe *moeplugin.Manager
+	if ident.Ingress {
+		download := newSelfUpdater(cfg.Version, cfg.Logger, func() []byte { return []byte(ident.CAPEM) }, func() {})
+		waf = wafplugin.New(ctx, wafplugin.Config{DataDir: cfg.DataDir, Version: cfg.Version, HTTP: download.client})
+		defer waf.Close()
+		moe = moeplugin.New(ctx, moeplugin.Config{DataDir: cfg.DataDir, Version: cfg.Version, HTTP: download.client})
+		defer moe.Close()
+	}
+	cfg.WAF = waf
+	cfg.Moe = moe
 	edgeRun := startEdge(ctx, cfg, ident.NodeID, ident.Ingress, routes)
 	defer edgeRun.close()
 	relayRun := startRelay(ctx, cfg, ident.Ingress, routes)
@@ -209,6 +224,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 
 		envProxies: envProxies,
 		edge:       edgeRun,
+		waf:        waf,
+		moe:        moe,
 		relay:      relayRun,
 	}
 	// The public IP for Hello and Heartbeat. Cloud metadata is asked only by the real agent
@@ -272,6 +289,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		extPorts:   &externalPortGuard{},
 		config:     cfgSrv,
 		endpoints:  endpoints,
+		waf:        waf,
+		moe:        moe,
 	}
 	if deps.Runtime == nil {
 		if cli, err := client.New(client.FromEnv); err == nil {
@@ -549,6 +568,8 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		Containers:              containers,
 		Jobs:                    jobs,
 		Edge:                    a.edge.status(),
+		Waf:                     true,
+		Moe:                     true,
 		Config:                  a.configStatus(),
 		Arch:                    runtime.GOARCH,
 		SelfUpdate:              a.disp.updater != nil,
@@ -642,6 +663,16 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			Containers:             stats,
 			Edge:                   a.edge.status(),
 			Memory:                 memory,
+		}
+		if a.moe != nil {
+			hb.MoeStatusJson, _ = json.Marshal(a.moe.Status())
+		}
+		if a.waf != nil {
+			hb.WafStatusJson, _ = json.Marshal(a.waf.Status())
+			if events := a.waf.Events(); len(events) > 0 {
+				b, _ := json.Marshal(events)
+				a.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_WafEventsJson{WafEventsJson: b}})
+			}
 		}
 		hb.RouterRequests = a.routers.sample(ctx)
 		select {

@@ -105,3 +105,7 @@ func (c relayCaps) PanelRelay(nodeID string) bool { return c.reg.Capabilities(no
 func (c relayCaps) SupportsContainerFiles(nodeID string) bool {
 	return c.reg.Capabilities(nodeID).ContainerFiles
 }
+
+func (c relayCaps) WAF(nodeID string) bool { return c.reg.Capabilities(nodeID).WAF }
+
+func (c relayCaps) Moe(nodeID string) bool { return c.reg.Capabilities(nodeID).Moe }

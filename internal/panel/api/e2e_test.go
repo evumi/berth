@@ -753,7 +753,8 @@ func TestCrossOrgAccess(t *testing.T) {
 	tested := 0
 	for _, rt := range routes {
 		method, route := rt[0], rt[1]
-		if !strings.Contains(route, "{org}") {
+		// Signed webhook endpoints carry an org ID but do not use session roles.
+		if !strings.HasPrefix(route, apiPrefix+"/orgs/{org}") {
 			continue
 		}
 		t.Run(method+" "+route, func(t *testing.T) {
@@ -827,7 +828,8 @@ func TestViewerCannotWrite(t *testing.T) {
 	n := 0
 	for _, rt := range routeTable(t, h.s) {
 		method, route := rt[0], rt[1]
-		if !strings.Contains(route, "{org}") {
+		// Signed webhook endpoints carry an org ID but do not use session roles.
+		if !strings.HasPrefix(route, apiPrefix+"/orgs/{org}") {
 			continue
 		}
 		if method == "GET" && !ownerOnlyReads[route] {

@@ -1,0 +1,88 @@
+.waf-overview { container-type: inline-size; color: var(--text-body); }
+.waf-flow-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-subtitle); }
+.waf-flow-status[data-tone='good'] > svg, .waf-inspector-health[data-tone='good'] > svg { color: var(--success-fg); }
+.waf-flow-status[data-tone='warning'] > svg, .waf-inspector-health[data-tone='warning'] > svg { color: var(--warning-fg); }
+.waf-flow-frame { min-width: 0; background: transparent; }
+.waf-flow-intro { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 4px 0 0; font-size: 12px; color: var(--text-description); }
+.waf-flow-intro > span:first-child { display: inline-flex; gap: 7px; align-items: center; color: var(--text-subtitle); }
+.waf-flow-canvas { position: relative; display: grid; grid-template-columns: 1fr 1fr 1.14fr 1.22fr; grid-template-rows: 132px 104px; column-gap: clamp(22px, 4cqw, 64px); row-gap: 42px; padding: 28px 0 24px; }
+.waf-flow-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; color: var(--text-description); }
+.waf-flow-lines > path { fill: none; stroke: var(--border); stroke-width: 1.5; }
+.waf-flow-lines > .waf-flow-branch { stroke: var(--text-description); stroke-dasharray: 4 5; }
+.waf-flow-node { position: relative; z-index: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; min-width: 0; gap: 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface); padding: 14px 8px; text-align: center; cursor: pointer; transition: border-color 120ms, box-shadow 120ms; }
+.waf-flow-node:hover { border-color: var(--text-description); }
+.waf-flow-node:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
+.waf-flow-node[aria-pressed='true'] { border-color: var(--text-title); box-shadow: 0 0 0 1px var(--text-title); }
+.waf-flow-node-icon { color: var(--text-description); display: flex; }
+.waf-flow-node-title { color: var(--text-title); font-size: 15px; font-weight: 600; line-height: 1.25; }
+.waf-flow-node-label { font-size: 11px; color: var(--text-description); line-height: 1.4; }
+.waf-flow-edge { border-color: var(--text-description); background: var(--surface-medium); box-shadow: none; }
+.waf-flow-edge .waf-flow-node-icon { color: var(--text-title); }
+.waf-flow-app { text-align: left; }
+.waf-flow-inspector { grid-column: 3 / 5; grid-row: 2; flex-direction: row; flex-wrap: wrap; justify-content: flex-start; gap: 10px 12px; padding: 17px 20px; text-align: left; }
+.waf-inspector-symbol { display: grid; place-items: center; width: 38px; height: 38px; flex-shrink: 0; border-radius: 50%; color: var(--text-subtitle); background: var(--fill); }
+.waf-inspector-symbol[data-tone='good'] { color: var(--success-fg); background: var(--success-bg); }
+.waf-inspector-symbol[data-tone='warning'] { color: var(--warning-fg); background: var(--warning-bg); }
+.waf-inspector-copy { display: flex; flex-direction: column; gap: 5px; }
+.waf-inspector-crs { font-weight: 400; color: var(--text-description); }
+.waf-inspector-phases { margin-left: auto; display: flex; gap: 7px; color: var(--text-subtitle); font-size: 10px; }
+.waf-inspector-phases > span { display: inline-flex; align-items: center; gap: 3px; border-radius: 5px; padding: 4px 5px; background: var(--fill-weak); }
+.waf-inspector-health { flex-basis: 100%; display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-description); }
+.waf-flow-bottom { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 20px; padding: 0 0 16px; font-size: 11px; color: var(--text-description); }
+.waf-flow-bottom > span { display: inline-flex; gap: 7px; align-items: center; }
+.waf-line-key { display: inline-block; width: 20px; border-top: 1.5px solid var(--text-description); }
+.waf-line-key-branch { border-top-style: dashed; }
+.waf-flow-bottom .waf-flow-scope { margin-left: auto; font-size: 10px; }
+.waf-flow-detail { display: flex; gap: 10px; border-top: 1px solid var(--border-light); padding: 16px 0; min-height: 100px; }
+.waf-detail-marker { flex-shrink: 0; width: 6px; height: 6px; margin-top: 7px; border-radius: 50%; background: var(--text-description); }
+.waf-flow-detail h4 { color: var(--text-title); font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+.waf-flow-detail p { max-width: 78ch; font-size: 12px; line-height: 1.7; color: var(--text-description); }
+.waf-flow-metrics { border-top: 1px solid var(--border-light); display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px 40px; padding: 20px 0; }
+.waf-metric-primary { display: flex; flex-direction: column; gap: 4px; }
+.waf-metric-value { font-size: 32px; line-height: 1.1; font-weight: 550; color: var(--text-title); font-variant-numeric: tabular-nums; }
+.waf-metric-label { font-size: 12px; color: var(--text-description); }
+.waf-flow-metrics dl { display: grid; grid-template-columns: repeat(4, minmax(64px, auto)); gap: 12px 28px; }
+.waf-flow-metrics dl > div { display: flex; flex-direction: column-reverse; gap: 2px; }
+.waf-flow-metrics dt { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-description); }
+.waf-flow-metrics dd { font-size: 17px; line-height: 1.3; font-weight: 500; color: var(--text-subtitle); font-variant-numeric: tabular-nums; }
+.waf-flow-metrics [data-warn] dt, .waf-flow-metrics [data-warn] dd { color: var(--warning-fg); }
+.waf-flow-footer { border-top: 1px solid var(--border-light); padding: 12px 0 0; display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; font-size: 11px; color: var(--text-description); }
+.waf-flow-footer > span { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+.waf-flow-footer details { max-width: 55ch; text-align: right; }
+.waf-flow-footer summary { cursor: pointer; }
+.waf-flow-footer details p { margin-top: 8px; line-height: 1.65; text-align: left; }
+@container (max-width: 740px) {
+  .waf-flow-canvas { column-gap: 22px; padding-inline: 0; grid-template-rows: 120px 120px; }
+  .waf-flow-node-title { font-size: 13px; }
+  .waf-flow-node-label { font-size: 10px; }
+  .waf-inspector-phases { margin-left: 0; }
+  .waf-flow-intro { padding-inline: 0; }
+  .waf-flow-bottom, .waf-flow-detail, .waf-flow-metrics, .waf-flow-footer { padding-inline: 0; }
+  .waf-flow-bottom .waf-flow-scope { flex-basis: 100%; margin-left: 0; }
+}
+@container (max-width: 480px) {
+  .waf-flow-intro { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .waf-flow-canvas { grid-template-columns: minmax(0, 1fr); grid-template-rows: 82px 82px 88px auto 82px; gap: 30px; padding: 24px 22px; margin-inline: 6px; }
+  .waf-flow-node { flex-direction: row; flex-wrap: wrap; justify-content: flex-start; padding: 15px 18px; gap: 5px 12px; text-align: left; }
+  .waf-flow-node-icon { grid-row: span 2; }
+  .waf-flow-node-title { font-size: 14px; }
+  .waf-flow-node-label { width: calc(100% - 38px); margin-left: 37px; }
+  .waf-flow-edge { grid-row: 3; }
+  .waf-flow-app { grid-row: 5; }
+  .waf-flow-inspector { grid-column: 1; grid-row: 4; padding: 14px 16px; min-height: 128px; }
+  .waf-inspector-copy .waf-flow-node-label { width: auto; margin-left: 0; }
+  .waf-inspector-phases { margin-left: 49px; }
+  .waf-inspector-health { margin-top: 4px; }
+  .waf-flow-metrics dl { grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .waf-flow-footer { flex-wrap: wrap; }
+  .waf-flow-footer details { text-align: left; }
+}
+@media (prefers-reduced-motion: reduce) { .waf-flow-node { transition: none; } }
+@media (forced-colors: active) { .waf-flow-lines > path { stroke: CanvasText; } .waf-flow-node[aria-pressed='true'] { outline: 2px solid Highlight; } }
+.waf-flow-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.waf-flow-tools button { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; border-radius: 5px; padding: 3px 5px; }
+.waf-flow-tools button:hover { color: var(--text-title); background: var(--fill); }
+.waf-flow-tools button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.waf-flow-particle > path { fill: none; stroke: var(--success-fg); stroke-width: 2.5; stroke-linecap: round; }
+@media (prefers-reduced-motion: reduce) { .waf-flow-particle, .waf-flow-tools { display: none; } }
+@media (forced-colors: active) { .waf-flow-particle > path { stroke: Highlight; } }

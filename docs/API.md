@@ -2346,3 +2346,55 @@ settings and secrets; R2 preview prefixes and production storage locks remain en
 Readiness includes a previously active forwarding standby, so it is not a remote-owner
 availability guarantee. Deadlines, hard crashes and schema-incompatible releases can cause
 503 or fail closed; no automatic recovery may start a second database writer.
+
+## Optional WAF
+
+Platform administrators use `GET/PUT /platform/waf` and `POST /platform/waf/reinstall`.
+Project members read `GET /orgs/{org}/projects/{project}/waf`, `/waf/events`, and `/waf/stats`;
+member/owner writes use `PUT .../waf`, `POST .../waf/exclusions` and
+`DELETE .../waf/exclusions/{exclusion}`. All paths have the normal `/api/v1` prefix.
+Production/previews independently support `response_headers` (default false), enabled,
+mode, paranoia and fail_mode. Stats are retained matching-event totals, not throughput.
+See [WAF.md](WAF.md) for contracts, filters, privacy and effective-policy rules.
+
+
+## Optional JavaScript extensions
+
+All paths below have `/api/v1` prefix. Authenticated mutations use normal session/CSRF
+and explicit OAuth scopes; source/results use `Cache-Control: no-store`.
+
+| Method | Path | Contract |
+|---|---|---|
+| GET/PUT | `/platform/moe` | platform admin; `{enabled,cpu,memory_mb}`, status includes ingress counters |
+| GET | `/orgs/{org}/projects/{project}/scripts` | member; immutable versions and active bindings |
+| POST | `/orgs/{org}/projects/{project}/scripts` | owner; `{name,kind,source}`, creates immutable version, max100/project |
+| PUT | `/orgs/{org}/projects/{project}/scripts/bindings/{kind}` | owner; `{version_id,fail_closed,revision}`; empty version disables; stale revision409 |
+| POST | `/orgs/{org}/projects/{project}/scripts/test` | owner; `{kind,source,input}`; isolated synthetic test,10/min/user, no business effects |
+| GET | `/orgs/{org}/projects/{project}/scripts/webhooks` | member; `{webhooks:[{id,service_id,environment_id,created_at,path}]}`, never key |
+| POST | `/orgs/{org}/projects/{project}/scripts/webhooks` | owner; `{service_id,environment_id,secret}` (32–256 bytes); returns endpoint path, never key |
+| DELETE | `/orgs/{org}/projects/{project}/scripts/webhooks/{webhook}` | owner; revokes the endpoint and its replay hashes, 204; audited |
+| POST | `/script-webhooks/{org}/{webhook}` | public signed endpoint; JSON body max96KiB,30/min/binding |
+
+Project kinds: request, webhook, deploy. Organization templates use notification kind.
+Each source exports default function(input).
+Webhook headers: `X-Berth-Timestamp` Unix seconds (past5min/future1min tolerance), and
+`X-Berth-Signature: sha256=<hex HMAC-SHA256(secret,timestamp+'.'+rawBody)>`.
+Webhook converter input includes `payload`; output `{event:"deploy",ref?,commit?}` needs
+at least one ref/commit, or `{event:"ignore"}` acknowledges the delivery with 200 `{ignored:true}`
+and no deployment. Ref must match the prebound service's configured branch; commit
+must be7–40 lowercase hex. Successful enqueue202; completed replay200; temporary execution
+failure503 is retryable. The signing key is encrypted through panel/secrets.
+
+Request output `{action}` permits allow/log/block (block403), redirect with root-relative
+`location` and301/302/303/307/308 status, or respond with400–599 `status`, plain-text `body`
+max8KiB and optional numeric `Retry-After` header. Deploy output requires boolean `allow`
+and optional fixed reason: policy_denied, approval_required, outside_window, untrusted_source.
+Notification output requires title<=256bytes and message<=8KiB; these remain plain text.
+
+Notification templates use owner-only `/orgs/{org}/notifications/scripts` (GET/POST),
+`/orgs/{org}/notifications/scripts/binding` (PUT), and
+`/orgs/{org}/notifications/scripts/test` (POST), with
+org.admin scope. Only notification kind is accepted there; project endpoints reject it.
+The existing org notification settings page owns the template UI. Project settings expose
+request, webhook and deploy scripts in a separate Advanced entry (`settings/extensions`);
+the existing Danger zone entry and URL remain unchanged.

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -16,12 +17,11 @@ import (
 	"strings"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-	"gopkg.in/yaml.v3"
-
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
+	"google.golang.org/protobuf/proto"
+	"gopkg.in/yaml.v3"
 )
 
 // Options configures rendering. Zero values get the defaults below.
@@ -75,6 +75,8 @@ type Options struct {
 	// EdgeUnavailableService), toolbar-only ones get direct routes without the toolbar, and no
 	// edge table goes along. Set per node by the refresher.
 	NoEdge bool
+	NoMoe  bool
+	NoWAF  bool // agent cannot interpret WAF profiles; closed policies use a static 503
 	// NodeTag is the ingress node's errorpage.NodeTag, sent in X-Berth-Id. Empty: no X-Berth-Id.
 	NodeTag string
 }
@@ -525,11 +527,25 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			continue
 		}
 		if eh, ok := in.Edge.host(dm.ID); ok {
+			if opt.NoMoe && eh.Script != nil && eh.Script.FailClosed {
+				d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
+				continue
+			}
+			if opt.NoWAF && eh.WAF != nil && eh.WAF.FailClosed {
+				d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
+				continue
+			}
 			if ae == nil {
 				ae = newEdge(in.Edge)
 			}
 			h := &agentpb.EdgeHost{Host: host, OrgId: dm.OrgID, EnvId: dm.EnvironmentID, ServiceId: dm.ServiceID,
 				Protected: eh.Protected, Toolbar: eh.Toolbar, ForwardUser: eh.ForwardUser, Deployment: eh.Deployment}
+			if eh.Script != nil && !opt.NoMoe {
+				h.ScriptProfileJson, _ = json.Marshal(eh.Script)
+			}
+			if eh.WAF != nil && !opt.NoWAF {
+				h.WafProfileJson, _ = json.Marshal(eh.WAF)
+			}
 			switch {
 			case !live && in.Sleeping[dm.EnvironmentID]:
 				// The wake page is the panel's; the gate still applies.

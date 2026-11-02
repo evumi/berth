@@ -3374,3 +3374,69 @@ postgres's own password stays stable), `internal/agent/dbcontrol/control_test.go
 exec's environment, idempotent tolerance, validation rejections). Not yet verified against a
 real Postgres/Redis container (`make test-docker`) or in a lab environment; see the PR
 description.
+
+## Optional ingress WAF
+
+The optional `berth-waf` process contains Coraza/CRS; panel and agent binaries do not import
+the engine. Platform policy is off by default. Signed versioned R2 assets are staged by
+the panel and installed on demand by ingress agents. Edge performs request inspection
+and optional response status/header phase 3 over an inherited private Unix socket.
+Organization-scoped SQLite settings/events, failure behavior, resource bounds, isolation
+and verification limitations are specified in [WAF.md](WAF.md).
+
+
+## Optional JavaScript extensions
+
+`berth-moe` is a separately signed official release artifact pinned to the agent/panel
+version. MoeJS v0.1.0-alpha.11 is linked only into this executable. A root Linux ingress
+agent starts it with a private inherited Unix listener, unprivileged identity, minimal
+chroot and separate network/PID/IPC/mount namespaces. The panel uses the existing mTLS
+command stream to select a connected ingress with a matching, isolated running runtime.
+It never evaluates tenant JavaScript itself. No installer rerun is needed on supported
+root Linux agents. Process GOMEMLIMIT and RSS supervision are approximate limits, not
+cgroup guarantees; runtime deadlines and VM memory budgets provide additional bounds.
+
+All hooks export a synchronous default function(input). No host I/O, environment, console,
+module resolver, timers, eval or Function capability is installed. Per-call runtime state is
+fresh. Source is capped at 64 KiB, input 128 KiB, output 32 KiB/4096 nodes, approximate VM
+memory 16 MiB and invocation 250 ms (edge requests 50 ms). Compiler allocations are outside
+the VM budget. The Unix protocol bounds total request/response sizes and admission slots.
+
+OrgStore owns immutable project script versions, compare-and-swap active bindings and
+immutable deployment policy decisions. Bindings apply to all project environments; scripts
+are not inherited from repository content. Owners create/activate/test; members may inspect.
+Source is code, not a secret store. Audit records hold IDs/kinds/hashes/results only. Test
+inputs/results exist only for the request and browser component state, never audit or query
+cache. Tests use the same isolated runner and cannot deploy or send notifications.
+
+Request rules execute after gate and WAF approval, supporting allow/log/block, safe relative
+redirects and bounded plain-text 4xx/5xx responses. They cannot change upstream destinations
+or credential headers. Fail-closed rules return 503 if unavailable; fail-open rules pass.
+Old agents incapable of script profiles receive static 503 for fail-closed rules. Global
+disable removes request profiles; deployment bindings remain fail-deny until disabled too.
+
+Admission runs before image resolution/build/secret resolution for manual, redeploy,
+rollback, GitHub push/approved PR and automatic recovery operations. Platform-managed
+services are exempt. Decision version/result are persisted before building and reused on
+resumption. A rollback evaluates the current binding for its newly created deployment.
+Existing gate/fork approval rules remain mandatory. Notification templates render once
+before channel secret decryption, and retry the same rendered text; errors fall back to
+built-in messages. Notification templates are org-wide and configured on the existing
+notification settings page; they apply to every notification channel. Notification
+versions/bindings have empty project scope, accepted only for notification kind. Project
+kinds require a valid owned project. Scoped store transactions validate version bindings
+against the organization, kind and project; organization deletion cascades, and a project
+deletion trigger removes its script versions and bindings.
+
+Generic inbound webhooks use a separate authenticated endpoint, prebound to a production
+Git service/environment. HMAC covers timestamp + '.' + exact body; verification precedes
+JSON decoding and conversion. Conversion cannot select ownership, service or environment;
+preview targets are refused, so provider payloads cannot assert GitHub fork approval.
+Replay hashes are org/webhook-scoped and deployment IDs deterministic; failed processing
+releases a reservation, and crash reservations expire after two minutes. Only approved
+metadata and bounded payload reach execution; raw payloads/results/signatures are never
+logged. Script execution results are excluded from agent command replay cache.
+A converter may return `{event:"ignore"}` (no ref/commit) for unrelated provider events;
+the delivery is marked done and answered 200 without a deployment. Owners revoke an
+endpoint by deleting it, which also drops its replay hashes; listing returns metadata
+and the public path only, never the signing key.

@@ -1,7 +1,7 @@
 import { useLang } from '.'
 
 const zh = {
-  system: '系统设置', adminOnly: '只有平台管理员可以管理系统设置。',
+  waf: '防火墙', system: '系统设置', adminOnly: '只有平台管理员可以管理系统设置。',
   access: '注册与访问', users: '用户管理', mail: '邮件服务', maintenance: '节点维护',
   accessHint: '控制新用户如何加入这个 Berth 平台。', registration: '允许公开注册',
   registrationHint: '关闭后只有持有效邀请链接的用户可以创建账号。已注册用户仍可登录。',
@@ -29,7 +29,7 @@ const zh = {
   joined: '已加入团队', loading: '加载中', generate: '生成链接', close: '完成',
 }
 const en: Record<keyof typeof zh, string> = {
-  system: 'System settings', adminOnly: 'Only platform administrators can manage system settings.',
+  waf: 'Firewall', system: 'System settings', adminOnly: 'Only platform administrators can manage system settings.',
   access: 'Registration', users: 'Users', mail: 'Email', maintenance: 'Node maintenance', accessHint: 'Control how new users join this Berth platform.',
   registration: 'Allow public registration', registrationHint: 'When disabled, new accounts require a valid invitation. Existing users can still sign in.',
   saved: 'Settings saved', userHint: 'Manage platform accounts. Reset links expire in one hour and revoke all old sessions when used.',

@@ -21,8 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capacity"
@@ -31,6 +29,7 @@ import (
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/templates"
+	"github.com/go-chi/chi/v5"
 )
 
 // Secrets is what the API needs from internal/panel/secrets (*secrets.Box satisfies it). The
@@ -140,6 +139,8 @@ type Deps struct {
 	// PanelDomain is the platform panel domain setting (paneldomain.go). Nil: 503.
 	PanelDomain PanelDomain
 	NodeCleanup NodeCleanup
+	WAF         WAFManager
+	Moe         MoeManager
 	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
 	Capabilities  Capabilities
 	ObjectStorage ObjectStorage
@@ -164,6 +165,8 @@ type server struct {
 	termReg      terminalRegistry
 	termCfg      atomic.Pointer[terminalConfig]
 	reveals      revealLimiter
+	scriptTests  revealLimiter
+	scriptHooks  revealLimiter
 	// mux is the router routes() built; requireScope resolves bearer requests' patterns on it.
 	mux               *chi.Mux
 	oauthLookups      revealLimiter
@@ -208,6 +211,8 @@ func newServer(d Deps) *server {
 		d.PublicIP = "127.0.0.1"
 	}
 	s := &server{d: d, storageStore: rawStore, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
+	s.scriptTests = revealLimiter{limit: 10, window: time.Minute}
+	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
 	s.oauthLookups = revealLimiter{limit: oauthLookupLimit, window: oauthLimitWindow}
 	s.oauthStepUps = revealLimiter{limit: oauthStepUpLimit, window: oauthLimitWindow}
 	s.termCfg.Store(&terminalConfig{check: terminalPing, rate: terminalInputRate, burst: terminalInputBurst})
@@ -254,6 +259,7 @@ func (s *server) routes() http.Handler {
 		r.Post("/auth/invitations/inspect", s.inspectInvitation)
 		r.Post("/auth/invitations/accept", s.acceptInvitation)
 		r.Post("/auth/reset-password", s.resetPassword)
+		r.Post("/script-webhooks/{org}/{webhook}", s.scriptWebhook)
 		r.Post("/github/webhook", s.githubWebhook) // public; HMAC-verified
 		// Browser redirects back from GitHub (GET, so no CSRF header): each needs the session
 		// its single-use state is bound to, and sends a browser without one to the sign-in page.
@@ -334,6 +340,13 @@ func (s *server) routes() http.Handler {
 				r.Get("/", s.getPlatformOrgs)
 			})
 
+			r.Route("/platform/moe", func(r chi.Router) { r.Use(s.requireAdmin); r.Get("/", s.getPlatformMoe); r.Put("/", s.putPlatformMoe) })
+			r.Route("/platform/waf", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getPlatformWAF)
+				r.Put("/", s.putPlatformWAF)
+				r.Post("/reinstall", s.reinstallWAF)
+			})
 			r.Route("/platform/node-cleanup", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getNodeCleanup)
@@ -369,6 +382,19 @@ func (s *server) routes() http.Handler {
 				r.Get("/projects", s.listProjects)
 				r.With(member).Post("/projects", s.createProject)
 				r.Get("/projects/{project}", s.getProjectP1)
+				r.With(member).Get("/projects/{project}/scripts", s.getScripts)
+				r.With(owner).Post("/projects/{project}/scripts", s.createScript)
+				r.With(member).Get("/projects/{project}/scripts/webhooks", s.listScriptWebhooks)
+				r.With(owner).Post("/projects/{project}/scripts/webhooks", s.createScriptWebhook)
+				r.With(owner).Delete("/projects/{project}/scripts/webhooks/{webhook}", s.deleteScriptWebhook)
+				r.With(owner).Put("/projects/{project}/scripts/bindings/{kind}", s.bindScript)
+				r.With(owner).Post("/projects/{project}/scripts/test", s.testScript)
+				r.Get("/projects/{project}/waf", s.getProjectWAF)
+				r.With(member).Put("/projects/{project}/waf", s.putProjectWAF)
+				r.With(member).Post("/projects/{project}/waf/exclusions", s.addWAFExclusion)
+				r.With(member).Delete("/projects/{project}/waf/exclusions/{exclusion}", s.deleteWAFExclusion)
+				r.Get("/projects/{project}/waf/events", s.getWAFEvents)
+				r.Get("/projects/{project}/waf/stats", s.getWAFStats)
 				r.Get("/projects/{project}/worker", s.getWorker)
 				r.With(member).Post("/projects/{project}/worker", s.createWorker)
 				r.With(member).Put("/projects/{project}/worker", s.putWorker)
@@ -450,6 +476,10 @@ func (s *server) routes() http.Handler {
 				r.With(owner).Delete("/github/installations/{installation}", s.unlinkInstallation)
 				r.Get("/github/repos", s.githubRepos)
 				r.With(owner).Put("/backup-target", s.putBackupTarget)
+				r.With(owner).Get("/notifications/scripts", s.getScripts)
+				r.With(owner).Post("/notifications/scripts", s.createScript)
+				r.With(owner).Put("/notifications/scripts/binding", s.bindScript)
+				r.With(owner).Post("/notifications/scripts/test", s.testScript)
 				r.Get("/notifications", s.getNotifications)
 				r.With(owner).Put("/notifications", s.putNotifications)
 				s.p2Routes(r)

@@ -121,6 +121,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	r, releaseWAF := s.prepareWAFResponse(r, e)
+	defer releaseWAF()
+	if !s.inspectWAF(w, r, e, rid) {
+		return
+	}
+	if !s.scriptRequest(w, r, e) {
+		return
+	}
 	s.proxy(w, r, t, e, v, rid)
 }
 
@@ -522,6 +530,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			if err := s.inspectWAFResponse(r, resp, e, rid); err != nil {
+				return err
+			}
 			// The wake page is the panel's own and keeps its X-Berth-Error.
 			if !e.cfg.GetWake() {
 				stripBerthHeaders(resp.Header)
@@ -539,6 +550,14 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, errWAFBlocked) {
+				errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFBlocked, RequestID: rid})
+				return
+			}
+			if errors.Is(err, errWAFUnavailable) {
+				errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFUnavailable, RequestID: rid})
+				return
+			}
 			if errors.Is(err, context.Canceled) {
 				return
 			}

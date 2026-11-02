@@ -52,6 +52,7 @@ import (
 	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
+	"github.com/evumi/berth/internal/panel/waf"
 	"github.com/evumi/berth/internal/panel/webui"
 	"github.com/evumi/berth/internal/queues/cfcompat"
 )
@@ -141,6 +142,7 @@ func run() error {
 		ghDeps = func(d *api.Deps) { d.GitHub, d.GitHubSettings, d.GitHubWebhook = app, set, wh }
 	}
 	deps := api.Deps{
+		WAF:    waf.New(waf.Config{Store: db, Edge: previewGate, Version: "dev", DataDir: dir, PanelURL: func() string { return "http://" + *addr }}),
 		Config: cfgSvc,
 		Shares: previewGate,
 		Store:  db, Secrets: box, Credentials: box, BaseDomain: *baseDomain, PublicIP: *publicIP, Logger: log,

@@ -32,8 +32,9 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
+import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 import { Tooltip } from '@/components/ui/menu'
+import { ConfigEditorSkeleton, EditorSkeleton, ListSkeleton } from '@/components/loading-skeleton'
 
 export const Route = createFileRoute('/o/$org/projects/$project/config')({
   validateSearch: (s: Record<string, unknown>): { env?: string } => (typeof s.env === 'string' ? { env: s.env } : {}),
@@ -134,12 +135,7 @@ function ConfigEditor({ org, project, env, canWrite }: { org: string; project: s
 
   if (doc.isError) return <ErrorState error={doc.error} onRetry={() => doc.refetch()} />
   if (!doc.data || text === null || !base) {
-    return (
-      <Card className="flex flex-col gap-3 p-4">
-        <Skeleton className="h-5 w-48" />
-        <Skeleton className="h-64 w-full" />
-      </Card>
-    )
+    return <ConfigEditorSkeleton />
   }
 
   const v = validateConfig(text)
@@ -460,10 +456,7 @@ function HistorySection({
       </div>
       <Card className="overflow-hidden">
         {pages.isPending ? (
-          <div className="flex flex-col gap-3 p-4">
-            <Skeleton className="h-4 w-56" />
-            <Skeleton className="h-4 w-44" />
-          </div>
+          <ListSkeleton rows={3} />
         ) : pages.isError ? (
           <ErrorState error={pages.error} onRetry={() => pages.refetch()} />
         ) : items.length === 0 ? (
@@ -584,7 +577,7 @@ function VersionDialog({
         {detail.isError ? (
           <ErrorState error={detail.error} onRetry={() => detail.refetch()} />
         ) : !detail.data ? (
-          <Skeleton className="h-40 w-full" />
+          <EditorSkeleton lines={6} />
         ) : (
           <div className="flex flex-col gap-3">
             {comparable && (

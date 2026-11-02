@@ -65,6 +65,7 @@ message AgentMessage {
     LogChunk log = 4;
     ContainerEvent event = 5;
     ExecOutput exec_output = 6;
+    bytes waf_events_json = 7;
   }
 }
 
@@ -131,6 +132,8 @@ message Hello {
   bool container_files = 31;
   // Understands RecoverContainer (the panel starts an exited container Docker gave up on).
   bool container_recovery = 32;
+  bool moe = 34;
+  bool waf = 33; // understands WAF edge profiles and the optional plugin command
 }
 
 message RunningJob {
@@ -191,6 +194,8 @@ message Heartbeat {
   EdgeStatus edge = 15;    // as in Hello; changes when the edge stops
   // Where the node's memory goes. Unset: an older agent (only memory_used_mb is known).
   MemoryBreakdown memory = 16;
+  bytes waf_status_json = 17;
+  bytes moe_status_json = 18;
 }
 
 // MemoryBreakdown splits memory_used_mb by owner. Container values use the same reading as
@@ -239,6 +244,7 @@ message CommandResult {
     DatabaseControlResult database_control = 26;
     VolumeTransferResult volume_transfer = 27;
     RecoverContainerResult recover_container = 28;
+    ExecuteMoeResult moe = 29;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -420,6 +426,9 @@ message PanelMessage {
     // One request id per attempt: a resend after a reconnect gets the cached result instead
     // of a second start.
     RecoverContainer recover_container = 47;
+    SetWAFPlugin waf_plugin = 48;
+    SetMoePlugin moe_plugin = 49;
+    ExecuteMoe execute_moe = 50;
   }
 }
 // ExportVolume: stream the named volume (a tar of its root, numeric owners kept) to the panel
@@ -863,6 +872,8 @@ message EdgeHost {
   // wake: the environment is asleep or starting and backends are the panel (wake page). The
   // gate still applies; the toolbar does not.
   bool wake = 11;
+  bytes waf_profile_json = 12;
+  bytes script_profile_json = 13;
 }
 
 message EdgeBackend {
@@ -1131,3 +1142,24 @@ message DatabaseControlResult {
   int64 lag = 3;        // replica: bytes (postgres, redis) or seconds (mysql, mongodb) behind
   string position = 4;  // fence: the GTID set (mysql) or WAL/replication offset
 }
+
+// A disabled command stops and removes the plugin. Profiles remain independently fail-closed.
+message SetWAFPlugin {
+  bool enabled = 1;
+  string version = 2;
+  string sha256 = 3;
+  string url = 4;
+  int32 cpu_limit = 5;
+  int32 memory_limit_mb = 6;
+}
+
+message SetMoePlugin {
+ bool enabled = 1;
+ string version = 2;
+ string sha256 = 3;
+ string url = 4;
+ int32 cpu_limit = 5;
+ int32 memory_limit_mb = 6;
+}
+message ExecuteMoe { bytes request_json = 1; }
+message ExecuteMoeResult { bytes output_json = 1; string error_code = 2; }

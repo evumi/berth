@@ -32,6 +32,8 @@ type EdgeInput struct {
 
 // EdgeHost is one domain's edge settings.
 type EdgeHost struct {
+	Script      *core.ScriptProfile
+	WAF         *core.WAFProfile
 	Protected   bool
 	Toolbar     bool
 	ForwardUser bool
@@ -101,7 +103,7 @@ func (e *EdgeInput) protectedOnly() *EdgeInput {
 	out := *e
 	out.Hosts = map[string]EdgeHost{}
 	for id, h := range e.Hosts {
-		if h.Protected {
+		if h.Protected || h.Script != nil && h.Script.FailClosed || h.WAF != nil && h.WAF.FailClosed {
 			out.Hosts[id] = h
 		}
 	}

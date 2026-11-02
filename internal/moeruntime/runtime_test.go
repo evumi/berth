@@ -1,0 +1,97 @@
+package moeruntime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestExecute(t *testing.T) {
+	for _, kind := range []string{Request, Webhook, Deploy, Notification} {
+		out, err := Execute(context.Background(), kind, `export default function(input) { return {ok:input.ok,n:[1,null,true]}; }`, json.RawMessage(`{"ok":"yes"}`), Limits{})
+		if err != nil || string(out) != `{"ok":"yes","n":[1,null,true]}` {
+			t.Fatalf("%s: %s %v", kind, out, err)
+		}
+	}
+}
+func TestFailures(t *testing.T) {
+	tests := []struct {
+		name, source, input, code string
+		limits                    Limits
+	}{
+		{name: "loop", source: `export default function(x){while(true){}}`, code: "timeout", limits: Limits{Timeout: 20 * time.Millisecond}},
+		{name: "load loop", source: `while(true){}; export default function(x){return x}`, code: "timeout", limits: Limits{Timeout: 20 * time.Millisecond}},
+		{name: "getter loop", source: `export default function(){return {get x(){while(true){}}}}`, code: "timeout", limits: Limits{Timeout: 20 * time.Millisecond}},
+		{name: "memory", source: `export default function(){let a=[];while(true){a.push({a:[1,2,3,4,5]})}}`, code: "memory_limit", limits: Limits{MemoryBytes: 256 << 10}},
+		{name: "import", source: `import x from 'node:fs'; export default function(){return x}`, code: "imports_disabled"},
+		{name: "eval", source: `export default function(){return eval('1')}`, code: "execution_failed"},
+		{name: "Function", source: `export default function(){return new Function('return 1')()}`, code: "execution_failed"},
+		{name: "async", source: `export default async function(){return 1}`, code: "async_result"},
+		{name: "dynamic import", source: `export default function(){return import('node:fs')}`, code: "async_result"},
+		{name: "input", source: `export default function(x){return x}`, input: `"too big"`, code: "input_limit", limits: Limits{InputBytes: 2}},
+		{name: "output", source: `export default function(){return 'a'.repeat(100)}`, code: "output_limit", limits: Limits{OutputBytes: 32}},
+		{name: "nodes", source: `export default function(){return {a:[1,2,3],b:4}}`, code: "output_limit", limits: Limits{OutputNodes: 5}},
+		{name: "secret", source: `export default function(x){throw new Error(x.secret)}`, input: `{"secret":"PRIVATE_SECRET"}`, code: "execution_failed"},
+		{name: "undefined", source: `export default function(){}`, code: "execution_failed"},
+		{name: "source", source: strings.Repeat(" ", 100), code: "source_limit", limits: Limits{SourceBytes: 10}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := tt.input
+			if input == "" {
+				input = `{}`
+			}
+			out, err := Execute(context.Background(), Request, tt.source, json.RawMessage(input), tt.limits)
+			var e *Error
+			if !errors.As(err, &e) || e.Code != tt.code || out != nil {
+				t.Fatalf("output=%s err=%v want=%s", out, err, tt.code)
+			}
+			if strings.Contains(err.Error(), "PRIVATE_SECRET") {
+				t.Fatal("leaked secret")
+			}
+		})
+	}
+}
+func TestIsolation(t *testing.T) {
+	source := `let calls=0;export default function(){globalThis.mine=(globalThis.mine||0)+1;return {calls:++calls,mine:globalThis.mine,env:typeof process,net:typeof fetch,fs:typeof require,console:typeof console,timer:typeof setTimeout}}`
+	for i := 0; i < 2; i++ {
+		out, err := Execute(context.Background(), Deploy, source, json.RawMessage(`{}`), Limits{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err = json.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got["calls"] != float64(1) || got["mine"] != float64(1) {
+			t.Fatalf("state leaked: %s", out)
+		}
+		for _, key := range []string{"env", "net", "fs", "console", "timer"} {
+			if got[key] != "undefined" {
+				t.Fatalf("capability %s present: %s", key, out)
+			}
+		}
+	}
+}
+func TestCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Execute(ctx, Deploy, `export default function(x){return x}`, json.RawMessage(`{}`), Limits{})
+	var e *Error
+	if !errors.As(err, &e) || e.Code != "timeout" {
+		t.Fatal(err)
+	}
+}
+func TestNodeCount(t *testing.T) {
+	for _, data := range []string{`{"a":[1,2],"b":{"c":true}}`, `[{},[],"x",null,1]`} {
+		if err := countNodes(context.Background(), []byte(data), 6); err != nil {
+			t.Fatal(err)
+		}
+		if err := countNodes(context.Background(), []byte(data), 5); err == nil {
+			t.Fatal("missing node limit")
+		}
+	}
+}

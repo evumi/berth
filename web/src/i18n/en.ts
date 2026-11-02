@@ -1,8 +1,10 @@
 import { storageEn } from './storage'
+import { extensionsEn } from './extensions'
 import type { Messages } from './zh'
 
 export const en: Messages = {
   storage: storageEn,
+  extensions: extensionsEn,
   cluster: {
     title: 'Database members', membersHint: '1–5 members including the primary. Rolling updates need at least two; MongoDB needs at least three and does not allow two.',
     primary: 'Primary', replica: 'Replica', syncing: 'Syncing', proxy: 'Proxy',
@@ -236,6 +238,7 @@ export const en: Messages = {
     rollback: 'Rollback',
     config: 'Config change',
     wake: 'Preview wake',
+    webhook: 'Webhook',
   },
   hints: {
     database_single_member: 'A single member pauses writes during deployment; Redis and MongoDB clients may disconnect briefly. Add a replica to switch primaries.',
@@ -1392,6 +1395,7 @@ export const en: Messages = {
     disconnected: 'GitHub App disconnected',
   },
   notify: {
+    tabs: { label: 'Notification settings', channels: 'Channels and language', templates: 'Custom template' },
     changedElsewhere: 'Someone else just changed the notification settings. They are refreshed now; check them and save again.',
     title: 'Notification channels',
     subtitle: 'Hear about failed deploys, crash loops, expiring certificates, offline nodes and failed backups right away.',
@@ -2147,9 +2151,10 @@ export const en: Messages = {
   "projectNeedProvider": "This organization has no DNS provider yet; add one in organization settings first."
 },
   projectSettings: {
+    previewTabs: { label: 'Previews and protection', previews: 'Preview settings', protection: 'Access protection', waf: 'Firewall', share: 'External sharing' },
     title: 'Project settings',
     sections: 'Settings sections',
-    nav: { https: "HTTPS certificates", general: 'General', previews: 'Previews & protection', config: 'Config', capabilities: 'Capabilities', apiTokens: 'API tokens', advanced: 'Danger zone' },
+    nav: { https: "HTTPS certificates", general: 'General', previews: 'Previews & protection', config: 'Config', capabilities: 'Capabilities', apiTokens: 'API tokens', extensions: 'Advanced', advanced: 'Danger zone' },
     nameHint: 'The name shown in the panel. Renaming does not change addresses already generated.',
     idTitle: 'Project ID',
     idHint: 'Used when calling the API or troubleshooting.',

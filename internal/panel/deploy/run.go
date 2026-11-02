@@ -225,6 +225,11 @@ func (r *run) execute(ctx context.Context) error {
 	if err := r.checkEnv(ctx); err != nil {
 		return err
 	}
+	if r.o.hooks.Admission != nil {
+		if err := r.o.hooks.Admission(ctx, r.os, r.dep, svc, env); err != nil {
+			return err
+		}
+	}
 	if r.ext, err = r.loadExternal(ctx); err != nil {
 		return err
 	}

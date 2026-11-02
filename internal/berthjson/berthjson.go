@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/cronexpr"
 )
 
@@ -71,12 +72,13 @@ type Cron struct {
 // Config is what a deployment declares. It is stored with the deployment and applied when the
 // deployment goes live.
 type Config struct {
-	Capabilities []string `json:"capabilities,omitempty"`
-	Queues       []Queue  `json:"queues,omitempty"`
-	Buckets      []Bucket `json:"buckets,omitempty"`
-	Source       string   `json:"source"` // berth.json | vercel.json | "" (no file)
-	Crons        []Cron   `json:"crons"`
-	Predeploy    []string `json:"predeploy,omitempty"`
+	WAF          *core.WAFRepo `json:"waf,omitempty"`
+	Capabilities []string      `json:"capabilities,omitempty"`
+	Queues       []Queue       `json:"queues,omitempty"`
+	Buckets      []Bucket      `json:"buckets,omitempty"`
+	Source       string        `json:"source"` // berth.json | vercel.json | "" (no file)
+	Crons        []Cron        `json:"crons"`
+	Predeploy    []string      `json:"predeploy,omitempty"`
 	// Worker configures a Git-sourced (full-stack) Worker's build; other services ignore it.
 	Worker *WorkerApp `json:"worker,omitempty"`
 }
@@ -232,6 +234,18 @@ func ParseBerth(b []byte) (*Config, error) {
 		return nil, errors.New("not a JSON object")
 	}
 	c := &Config{Source: SourceBerth, Crons: []Cron{}}
+	if raw, ok := top["waf"]; ok && !isNull(raw) {
+		var w core.WAFRepo
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.DisallowUnknownFields()
+		if d.Decode(&w) != nil {
+			return nil, ferr("waf", "invalid configuration")
+		}
+		if err := w.Validate(); err != nil {
+			return nil, ferr("waf", "invalid configuration")
+		}
+		c.WAF = &w
+	}
 	if err := parseResources(top, c); err != nil {
 		return nil, err
 	}

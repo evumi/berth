@@ -2,6 +2,8 @@ package sqlite
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"reflect"
 	"sort"
@@ -51,6 +53,31 @@ func TestCrossTenant(t *testing.T) {
 	invite := &core.Invitation{ID: "inv_alpha", Email: "invited@example.com", Role: core.RoleMember, TokenHash: []byte("alpha-hash"), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 	must(t, db.Org(a.org.ID).CreateInvitation(ctx, invite))
 	cases := map[string]func(t *testing.T){
+		"WAFSettings":    func(t *testing.T) { _, e := sb.WAFSettings(ctx, a.project.ID); notFound(t, e) },
+		"PutWAFSettings": func(t *testing.T) { notFound(t, sb.PutWAFSettings(ctx, a.project.ID, core.DefaultWAFSettings())) },
+		"WAFEvents": func(t *testing.T) {
+			_, e := sb.WAFEvents(ctx, core.WAFEventFilter{ProjectID: a.project.ID})
+			notFound(t, e)
+			_, e = sb.WAFEvents(ctx, core.WAFEventFilter{ProjectID: b.project.ID, EnvironmentID: a.prod.ID})
+			notFound(t, e)
+			_, e = sb.WAFEvents(ctx, core.WAFEventFilter{ProjectID: b.project.ID, ServiceID: a.service.ID})
+			notFound(t, e)
+		},
+		"WAFStats": func(t *testing.T) { _, e := sb.WAFStats(ctx, a.project.ID); notFound(t, e) },
+		"AddWAFEvents": func(t *testing.T) {
+			notFound(t, sb.AddWAFEvents(ctx, []core.WAFEvent{{OrgID: a.org.ID, ProjectID: a.project.ID, ServiceID: a.service.ID, EnvironmentID: a.prod.ID}}))
+			notFound(t, sb.AddWAFEvents(ctx, []core.WAFEvent{{OrgID: b.org.ID, ProjectID: b.project.ID, ServiceID: a.service.ID, EnvironmentID: b.prod.ID}}))
+		},
+		"PruneWAFEvents": func(t *testing.T) {
+			sa := db.Org(a.org.ID)
+			must(t, sa.AddWAFEvents(ctx, []core.WAFEvent{{ID: "waf_keep", OrgID: a.org.ID, ProjectID: a.project.ID, ServiceID: a.service.ID, EnvironmentID: a.prod.ID, At: time.Now().Add(-time.Hour), Action: "block"}}))
+			must(t, sb.PruneWAFEvents(ctx, time.Now()))
+			v, e := sa.WAFStats(ctx, a.project.ID)
+			must(t, e)
+			if v.Blocked != 1 {
+				t.Fatal("cross-tenant event pruned")
+			}
+		},
 		"CreateInvitation": func(t *testing.T) {
 			i := &core.Invitation{ID: "inv_bravo", OrgID: a.org.ID, Email: "bravo@example.com", Role: core.RoleViewer, TokenHash: []byte("bravo-hash"), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 			must(t, sb.CreateInvitation(ctx, i))
@@ -463,6 +490,37 @@ func TestCrossTenant(t *testing.T) {
 		// a's config should still be empty (not hijacked)
 	}
 
+	source := "export default x=>({allow:true})"
+	sum := sha256.Sum256([]byte(source))
+	version := &core.ScriptVersion{ID: "jsv_cross", ProjectID: a.project.ID, Kind: "deploy", Name: "policy", Source: source, SHA256: hex.EncodeToString(sum[:])}
+	must(t, db.Org(a.org.ID).CreateScriptVersion(ctx, version))
+	hook := &core.ScriptWebhook{ID: "jwh_cross", ProjectID: a.project.ID, ServiceID: a.service.ID, EnvironmentID: a.prod.ID, SecretCipher: []byte("cipher"), SecretNonce: []byte("nonce")}
+	must(t, db.Org(a.org.ID).CreateScriptWebhook(ctx, hook))
+	cases["CreateScriptVersion"] = func(t *testing.T) { v := *version; v.ID = "jsv_intrude"; notFound(t, sb.CreateScriptVersion(ctx, &v)) }
+	cases["ScriptVersion"] = func(t *testing.T) { _, err := sb.ScriptVersion(ctx, version.ID); notFound(t, err) }
+	cases["ScriptVersions"] = func(t *testing.T) { _, err := sb.ScriptVersions(ctx, a.project.ID); notFound(t, err) }
+	cases["ScriptBindings"] = func(t *testing.T) { _, err := sb.ScriptBindings(ctx, a.project.ID); notFound(t, err) }
+	cases["PutScriptBinding"] = func(t *testing.T) {
+		notFound(t, sb.PutScriptBinding(ctx, core.ScriptBinding{ProjectID: a.project.ID, Kind: "deploy", VersionID: version.ID}))
+	}
+	cases["ScriptDecision"] = func(t *testing.T) { _, err := sb.ScriptDecision(ctx, a.deployment.ID); notFound(t, err) }
+	cases["PutScriptDecision"] = func(t *testing.T) {
+		notFound(t, sb.PutScriptDecision(ctx, core.ScriptDecision{DeploymentID: a.deployment.ID, VersionID: version.ID}))
+	}
+	cases["CreateScriptWebhook"] = func(t *testing.T) { v := *hook; v.ID = "jwh_intrude"; notFound(t, sb.CreateScriptWebhook(ctx, &v)) }
+	cases["ScriptWebhook"] = func(t *testing.T) { _, err := sb.ScriptWebhook(ctx, hook.ID); notFound(t, err) }
+	cases["ScriptWebhooks"] = func(t *testing.T) { _, err := sb.ScriptWebhooks(ctx, a.project.ID); notFound(t, err) }
+	cases["DeleteScriptWebhook"] = func(t *testing.T) {
+		notFound(t, sb.DeleteScriptWebhook(ctx, hook.ID))
+		if _, err := db.Org(a.org.ID).ScriptWebhook(ctx, hook.ID); err != nil {
+			t.Fatalf("cross-org revoke removed webhook: %v", err)
+		}
+	}
+	cases["ClaimScriptDelivery"] = func(t *testing.T) {
+		_, err := sb.ClaimScriptDelivery(ctx, hook.ID, "hash", time.Now())
+		notFound(t, err)
+	}
+	cases["FinishScriptDelivery"] = func(t *testing.T) { notFound(t, sb.FinishScriptDelivery(ctx, hook.ID, "hash", time.Now(), true)) }
 	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
 	var missing []string
 	for i := 0; i < iface.NumMethod(); i++ {

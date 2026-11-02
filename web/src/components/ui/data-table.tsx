@@ -1,5 +1,7 @@
 import { createColumnHelper, tableFeatures, useTable, type ColumnDef, type RowData } from '@tanstack/react-table'
 import { cn } from '@/lib/utils'
+import { LoadingSkeleton } from '../loading-skeleton'
+import { Skeleton } from './feedback'
 
 // One feature set for every list in the app: plain rendering, no client sorting/paging
 // (the API pages with cursors).
@@ -99,15 +101,17 @@ export function DataTable<T extends RowData>({
 
 export function TableSkeleton({ rows = 4, cols = 4 }: { rows?: number; cols?: number }) {
   return (
-    <div className="p-2">
-      <div className="h-9 rounded-full bg-bg" />
+    <LoadingSkeleton className="p-1 sm:p-2">
+      <div className="flex h-9 items-center gap-4 rounded-full bg-bg px-3 sm:px-4">
+        {Array.from({ length: cols }, (_, j) => <Skeleton key={j} className={cn('h-3 min-w-0 flex-1', j > 1 && 'hidden sm:block')} />)}
+      </div>
       {Array.from({ length: rows }, (_, i) => (
-        <div key={i} className="flex h-[52px] items-center gap-6 border-b border-border-light px-4 last:border-0">
+        <div key={i} className="flex h-[52px] items-center gap-4 border-b border-border-light px-3 last:border-0 sm:px-4">
           {Array.from({ length: cols }, (_, j) => (
-            <div key={j} className={cn('skeleton h-3', j === 0 ? 'w-40' : 'w-20', j > 1 && 'hidden sm:block')} />
+            <div key={j} className={cn('min-w-0 flex-1', j > 1 && 'hidden sm:block')}><Skeleton className={j === 0 ? 'h-3 w-4/5' : 'h-3 w-3/5'} /></div>
           ))}
         </div>
       ))}
-    </div>
+    </LoadingSkeleton>
   )
 }

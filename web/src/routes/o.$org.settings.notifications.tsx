@@ -1,6 +1,7 @@
 import * as React from 'react'
+import { NotificationMoeSettings } from '@/components/moe-settings'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
-import { createFileRoute } from '@tanstack/react-router'
+import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BellRing, Mail, MessageSquare, Pencil, Plus, Send, Trash2, Webhook, type LucideIcon } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
@@ -20,8 +21,10 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Checkbox, Field, Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
+import { tabCls, tabListCls } from '@/components/ui/tabs'
 
 export const Route = createFileRoute('/o/$org/settings/notifications')({
+  validateSearch: (s: Record<string, unknown>): { section?: 'templates' } => (s.section === 'templates' ? { section: 'templates' } : {}),
   component: NotificationsPage,
 })
 
@@ -38,6 +41,8 @@ function NotificationsPage() {
   const { org } = Route.useParams()
   const qc = useQueryClient()
   const isOwner = can(useOrgRole(org), 'owner')
+  // Templates are owner-only; a shared link to that tab falls back to channels for others.
+  const section = isOwner ? Route.useSearch().section ?? 'channels' : 'channels'
   const settings = useQuery(q.notifications(org))
   const [editing, setEditing] = React.useState<NotificationChannel | 'new' | null>(null)
   const [removing, setRemoving] = React.useState<NotificationChannel | null>(null)
@@ -70,7 +75,18 @@ function NotificationsPage() {
 
   return (
     <div className="flex flex-col gap-6">
+      {isOwner && (
+        <nav aria-label={t.notify.tabs.label} className={tabListCls}>
+          {(['channels', 'templates'] as const).map((item) => (
+            <Link key={item} to="/o/$org/settings/notifications" params={{ org }} search={item === 'channels' ? {} : { section: item }} aria-current={section === item ? 'page' : undefined} className={tabCls(section === item)}>
+              {t.notify.tabs[item]}
+            </Link>
+          ))}
+        </nav>
+      )}
       {!isOwner && <Callout>{t.notify.ownerOnly}</Callout>}
+      {section === 'templates' && <NotificationMoeSettings org={org} />}
+      {section === 'channels' && <>
       <Card>
         <CardHeader
           className="px-5 pt-5"
@@ -169,6 +185,7 @@ function NotificationsPage() {
           <span className="font-desc text-sm text-description">{t.orgSettings.terminalFooter}</span>
         </CardFooter>
       </Card>
+      </>}
 
       <ChannelDialog
         key={editing === 'new' ? 'new' : editing?.id ?? 'none'}

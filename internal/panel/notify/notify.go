@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/evumi/berth/internal/panel/secrets"
 	"io"
 	"log/slog"
 	"net"
@@ -31,6 +30,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -67,12 +67,13 @@ type Config struct {
 
 // Notifier sends events and holds the channel configuration logic.
 type Notifier struct {
-	cfg   Config
-	store store.Store
-	box   Box
-	http  *http.Client
-	log   *slog.Logger
-	wg    sync.WaitGroup
+	Template func(context.Context, Event, string, string, string) (string, string)
+	cfg      Config
+	store    store.Store
+	box      Box
+	http     *http.Client
+	log      *slog.Logger
+	wg       sync.WaitGroup
 
 	mu        sync.Mutex
 	deaths    map[string][]time.Time // instance -> recent exits
@@ -413,6 +414,9 @@ func (n *Notifier) deliver(ctx context.Context, e Event) error {
 		return err
 	}
 	title, text := Render(lang, e)
+	if n.Template != nil {
+		title, text = n.Template(ctx, e, lang, title, text)
+	}
 	var errs []error
 	for _, c := range chans {
 		if !subscribed(c, e.Kind) {

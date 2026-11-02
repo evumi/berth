@@ -1,7 +1,9 @@
 import { storageZh } from './storage'
+import { extensionsZh } from './extensions'
 // Chinese is the source of truth; en.ts must have the same shape (checked by the type).
 export const zh = {
   storage: storageZh,
+  extensions: extensionsZh,
   cluster: {
     title: '数据库成员', membersHint: '1–5 个成员，包含主节点。滚动更新至少需要两个；MongoDB 至少需要三个，不能设置为两个。',
     primary: '主节点', replica: '副本', syncing: '同步中', proxy: '代理',
@@ -234,6 +236,7 @@ export const zh = {
     rollback: '回滚',
     config: '配置变更',
     wake: '唤醒预览',
+    webhook: 'Webhook',
   } as Record<string, string>,
   hints: {
     database_single_member: '单成员部署时会暂停写入；Redis 和 MongoDB 客户端可能短暂断开。增加副本后可切换主节点。',
@@ -1378,6 +1381,7 @@ export const zh = {
     disconnected: 'GitHub App 已断开',
   },
   notify: {
+    tabs: { label: '通知设置', channels: '渠道与语言', templates: '自定义模板' },
     changedElsewhere: '通知设置刚被别人改过，已经刷新成最新的。请看一下再保存。',
     title: '通知渠道',
     subtitle: '部署失败、容器反复崩溃、证书快过期、节点离线、备份失败时，第一时间告诉你。',
@@ -2132,9 +2136,10 @@ export const zh = {
   "projectNeedProvider": "该组织还没有配置 DNS Provider，请先在组织设置里添加。"
 },
   projectSettings: {
+    previewTabs: { label: '预览与保护', previews: '预览设置', protection: '访问保护', waf: '防火墙', share: '外部分享' },
     title: '项目设置',
     sections: '设置分区',
-    nav: { https: "HTTPS 证书", general: '常规', previews: '预览与保护', config: '配置', capabilities: '能力', apiTokens: 'API 令牌', advanced: '危险操作' },
+    nav: { https: "HTTPS 证书", general: '常规', previews: '预览与保护', config: '配置', capabilities: '能力', apiTokens: 'API 令牌', extensions: '高级', advanced: '危险操作' },
     nameHint: '显示在面板里的名字。改名不会改变已经生成的访问地址。',
     idTitle: '项目 ID',
     idHint: '调用 API 或排查问题时会用到。',

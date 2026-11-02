@@ -34,6 +34,8 @@ type Kind struct {
 }
 
 var (
+	WAFBlocked         = Kind{"waf-blocked", "WAF_BLOCKED", http.StatusForbidden, "Request blocked", "This request was blocked by the application firewall.", "请求已拦截", "请求被 Web 应用防火墙拦截。"}
+	WAFUnavailable     = Kind{"waf-unavailable", "WAF_UNAVAILABLE", http.StatusServiceUnavailable, "Firewall unavailable", "This application requires a firewall check that is temporarily unavailable.", "防火墙暂不可用", "此应用要求的防火墙检查暂不可用。"}
 	NotFound           = Kind{"404", "NOT_FOUND", http.StatusNotFound, "Not found", "No application is served at this address.", "未找到", "此地址没有对应的应用。"}
 	DeploymentNotReady = Kind{"not-ready", "DEPLOYMENT_NOT_READY", http.StatusServiceUnavailable, "Not ready", "This application has no healthy instance yet. Try again in a moment.", "暂未就绪", "此应用还没有健康的实例，请稍后再试。"}
 	PreviewSleeping    = Kind{"sleeping", "PREVIEW_SLEEPING", http.StatusServiceUnavailable, "Preview paused", "This preview is paused or starting. Sign in to Berth to wake it.", "预览已暂停", "此预览已暂停或正在启动，登录 Berth 后可唤醒。"}
@@ -43,7 +45,7 @@ var (
 	UpstreamTimeout    = Kind{"504", "UPSTREAM_TIMEOUT", http.StatusGatewayTimeout, "Gateway timeout", "The application took too long to answer.", "网关超时", "应用响应超时。"}
 )
 
-var kinds = []Kind{NotFound, DeploymentNotReady, PreviewSleeping, PreviewProtected, EdgeUnavailable, UpstreamError, UpstreamTimeout}
+var kinds = []Kind{WAFBlocked, WAFUnavailable, NotFound, DeploymentNotReady, PreviewSleeping, PreviewProtected, EdgeUnavailable, UpstreamError, UpstreamTimeout}
 
 // Page is one error response. RequestID is shown on the page; empty means a new one.
 type Page struct {

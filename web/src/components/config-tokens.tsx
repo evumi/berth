@@ -8,7 +8,9 @@ import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { ConfirmDialog } from './confirm'
 import { toastError } from './shell'
 import { Button } from './ui/button'
-import { Skeleton, toast } from './ui/feedback'
+import { toast } from './ui/feedback'
+import { ListSkeleton } from './loading-skeleton'
+import { ErrorState } from './common'
 
 /** The config token part of the project settings: one row per environment, never a value. */
 export function ConfigTokenSettings({ org, project, canWrite }: { org: string; project: string; canWrite: boolean }) {
@@ -55,9 +57,9 @@ export function ConfigTokenSettings({ org, project, canWrite }: { org: string; p
         )}
       </div>
       {tokens.isPending ? (
-        <div className="flex flex-col gap-2 rounded-lg border border-border-light p-3">
-          <Skeleton className="h-4 w-40" />
-        </div>
+        <ListSkeleton rows={2} />
+      ) : tokens.isError ? (
+        <ErrorState error={tokens.error} onRetry={() => tokens.refetch()} />
       ) : items.length === 0 ? (
         <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description">{t.config.tokenEmpty}</p>
       ) : (

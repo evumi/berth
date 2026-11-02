@@ -1,5 +1,6 @@
 import * as React from 'react'
-import { createFileRoute } from '@tanstack/react-router'
+import { ProjectWAFSettings } from '@/components/waf-settings'
+import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { GitPullRequest } from 'lucide-react'
 import { api } from '@/lib/api'
@@ -13,9 +14,14 @@ import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
+import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
+
+const SECTIONS = ['previews', 'protection', 'waf', 'share'] as const
+type Section = (typeof SECTIONS)[number]
 
 export const Route = createFileRoute('/o/$org/projects/$project/settings/previews')({
   ...pageDefaults,
+  validateSearch: (s: Record<string, unknown>): { section?: Section } => (SECTIONS.includes(s.section as Section) && s.section !== 'previews' ? { section: s.section as Section } : {}),
   component: PreviewSettings,
 })
 
@@ -24,6 +30,8 @@ const sameKeys = (a: string[], b: string[]) => [...a].sort().join(',') === [...b
 function PreviewSettings() {
   const t = useT()
   const { org, project: projectId } = Route.useParams()
+  const section = Route.useSearch().section ?? 'previews'
+  const navRef = useActiveTabScroll(section)
   const qc = useQueryClient()
   const canWrite = can(useOrgRole(org), 'member')
   const { data: project } = useSuspenseQuery(q.project(org, projectId))
@@ -58,8 +66,15 @@ function PreviewSettings() {
 
   return (
     <>
+      <nav ref={navRef} aria-label={t.projectSettings.previewTabs.label} className={tabListCls}>
+        {SECTIONS.map((item) => (
+          <Link key={item} to="/o/$org/projects/$project/settings/previews" params={{ org, project: projectId }} search={item === 'previews' ? {} : { section: item }} aria-current={section === item ? 'page' : undefined} className={tabCls(section === item)}>
+            {t.projectSettings.previewTabs[item]}
+          </Link>
+        ))}
+      </nav>
       {!canWrite && <Callout>{t.common.readonlyHint}</Callout>}
-      <form
+      {section === 'previews' && <form
         onSubmit={(e) => {
           e.preventDefault()
           if (dirty) save.mutate()
@@ -100,9 +115,10 @@ function PreviewSettings() {
             </CardFooter>
           )}
         </Card>
-      </form>
-      <ProtectionCards org={org} project={project} canWrite={canWrite} />
-      <ShareLinksCard org={org} project={project} envs={shown} canWrite={canWrite} />
+      </form>}
+      {section === 'protection' && <ProtectionCards org={org} project={project} canWrite={canWrite} />}
+      {section === 'waf' && <ProjectWAFSettings org={org} project={projectId} />}
+      {section === 'share' && <ShareLinksCard org={org} project={project} envs={shown} canWrite={canWrite} />}
     </>
   )
 }

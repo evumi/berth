@@ -30,54 +30,61 @@ type Store struct {
 	githubDeployments map[string]*store.GitHubDeployment
 	mu                sync.Mutex
 
-	invitations    map[string]*core.Invitation
-	passwordResets map[string]passwordReset
-	users          map[string]*core.User
-	sessions       map[string]sessionRow
-	orgs           map[string]*core.Org
-	members        map[string]map[string]core.Membership // org -> user -> m
-	orgKeys        map[string]*core.OrgKey
-	joinTokens     map[string]*core.JoinToken // by hex hash
-	nodes          map[string]*core.Node
-	certs          map[string]*core.Certificate
-	settings       map[string][]byte
-	acme           map[string]acmeToken
-	metrics        []store.MetricPoint
-	nodeMetrics    []store.NodeMetricPoint
-	installs       map[string]*core.GitHubInstallation
-	projects       map[string]*core.Project
-	envs           map[string]*core.Environment
-	services       map[string]*core.Service
-	variables      map[string]*core.Variable
-	domains        map[string]*core.Domain
-	deployments    map[string]*core.Deployment
-	events         map[string][]core.DeployEvent
-	buildLogs      map[string][]byte
-	instances      map[string]*core.Instance
-	audit          []core.AuditEntry
-	data           *dataTables                      // P2 tables (data.go), created on first use
-	external       map[string]*store.ExternalAccess // service id -> row (external.go)
-	holds          map[string]*store.ExternalHold   // instance id -> external port hold (external.go)
-	dbKeys         map[string]*store.DatabaseKey    // service|env -> row (dbkeys.go), created on first use
-	p1             p1Tables                         // GitHub + previews (previews.go)
-	shares         map[string]*core.ShareLink       // preview protection (sharelinks.go), created on first use
-	volumeNodes    map[string]string                // org|service|env -> node (pins.go), created on first use
-	dbMembers      map[string][]core.DBMember       // service|env -> members by ordinal (pins.go)
-	cfg            configTables                     // project config (config.go)
-	removals       map[string]core.Removal          // durable cleanup queue (teardown.go), created on first use
-	caps           capTables                        // project capabilities and Valkey (capabilities.go)
-	qs             *queueTables                     // queue definitions and environment secrets (queues.go)
-	cron           cronTables                       // cron (cron.go)
-	platformHTTPS  *store.HTTPSConfig
-	orgHTTPS       map[string]*store.HTTPSConfig // org id -> config (https.go)
-	projectHTTPS   map[string]*store.HTTPSConfig // project id -> config (https.go)
-	apiTokens      map[string]*store.APIToken    // project API tokens (apitokens.go), created on first use
-	objectStorage  map[string]*store.ProjectObjectStorage
-	workerDrafts   map[string]*store.WorkerDocument
-	workerVersions map[string]*store.WorkerDocument
-	remoteBuilds   map[string]*core.RemoteBuild // GitHub Actions builds (remotebuilds.go), created on first use
-	buildTokens    map[string]time.Time         // OIDC jti -> expiry
-	regCreds       map[string]*regCred          // registry credentials
+	invitations      map[string]*core.Invitation
+	passwordResets   map[string]passwordReset
+	users            map[string]*core.User
+	sessions         map[string]sessionRow
+	orgs             map[string]*core.Org
+	members          map[string]map[string]core.Membership // org -> user -> m
+	orgKeys          map[string]*core.OrgKey
+	joinTokens       map[string]*core.JoinToken // by hex hash
+	nodes            map[string]*core.Node
+	certs            map[string]*core.Certificate
+	wafSettings      map[string]core.WAFSettings
+	wafEvents        []core.WAFEvent
+	scriptVersions   map[string]core.ScriptVersion
+	scriptBindings   map[string]core.ScriptBinding
+	scriptDecisions  map[string]core.ScriptDecision
+	scriptWebhooks   map[string]core.ScriptWebhook
+	scriptDeliveries map[string]scriptDelivery
+	settings         map[string][]byte
+	acme             map[string]acmeToken
+	metrics          []store.MetricPoint
+	nodeMetrics      []store.NodeMetricPoint
+	installs         map[string]*core.GitHubInstallation
+	projects         map[string]*core.Project
+	envs             map[string]*core.Environment
+	services         map[string]*core.Service
+	variables        map[string]*core.Variable
+	domains          map[string]*core.Domain
+	deployments      map[string]*core.Deployment
+	events           map[string][]core.DeployEvent
+	buildLogs        map[string][]byte
+	instances        map[string]*core.Instance
+	audit            []core.AuditEntry
+	data             *dataTables                      // P2 tables (data.go), created on first use
+	external         map[string]*store.ExternalAccess // service id -> row (external.go)
+	holds            map[string]*store.ExternalHold   // instance id -> external port hold (external.go)
+	dbKeys           map[string]*store.DatabaseKey    // service|env -> row (dbkeys.go), created on first use
+	p1               p1Tables                         // GitHub + previews (previews.go)
+	shares           map[string]*core.ShareLink       // preview protection (sharelinks.go), created on first use
+	volumeNodes      map[string]string                // org|service|env -> node (pins.go), created on first use
+	dbMembers        map[string][]core.DBMember       // service|env -> members by ordinal (pins.go)
+	cfg              configTables                     // project config (config.go)
+	removals         map[string]core.Removal          // durable cleanup queue (teardown.go), created on first use
+	caps             capTables                        // project capabilities and Valkey (capabilities.go)
+	qs               *queueTables                     // queue definitions and environment secrets (queues.go)
+	cron             cronTables                       // cron (cron.go)
+	platformHTTPS    *store.HTTPSConfig
+	orgHTTPS         map[string]*store.HTTPSConfig // org id -> config (https.go)
+	projectHTTPS     map[string]*store.HTTPSConfig // project id -> config (https.go)
+	apiTokens        map[string]*store.APIToken    // project API tokens (apitokens.go), created on first use
+	objectStorage    map[string]*store.ProjectObjectStorage
+	workerDrafts     map[string]*store.WorkerDocument
+	workerVersions   map[string]*store.WorkerDocument
+	remoteBuilds     map[string]*core.RemoteBuild // GitHub Actions builds (remotebuilds.go), created on first use
+	buildTokens      map[string]time.Time         // OIDC jti -> expiry
+	regCreds         map[string]*regCred          // registry credentials
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.

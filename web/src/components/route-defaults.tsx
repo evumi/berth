@@ -1,5 +1,5 @@
 import { ErrorState } from './common'
-import { PageSkeleton } from './shell'
+import { RouteSkeleton } from './page-skeleton'
 import { useAssetRecovery } from './app-recovery'
 import { useT } from '@/i18n'
 
@@ -11,6 +11,6 @@ function PageError({ error, reset }: { error: unknown; reset: () => void }) {
 
 /** Spread into child routes of /o/$org: skeleton while loading, friendly error otherwise. */
 export const pageDefaults = {
-  pendingComponent: PageSkeleton,
+  pendingComponent: RouteSkeleton,
   errorComponent: PageError,
 }

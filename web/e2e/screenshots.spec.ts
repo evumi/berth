@@ -155,7 +155,7 @@ for (const [vp, size] of Object.entries(viewports)) {
       test('project protection settings', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
-        await page.goto(`${ORG}/projects/prj_shop/settings/previews`)
+        await page.goto(`${ORG}/projects/prj_shop/settings/previews?section=protection`)
         const dialog = page.getByRole('main')
         await expect(dialog.getByRole('heading', { name: '部署保护' })).toBeVisible()
         // Server defaults: previews protected, production open, toolbar on previews only.
@@ -170,6 +170,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await dialog.getByRole('heading', { name: '预览工具栏' }).scrollIntoViewIfNeeded()
         await shot(page, n('31-project-protection'), false)
         // Production is protected now: the share links list says so, and its header offers share links.
+        if (vp === 'desktop') await page.getByRole('link', { name: '外部分享' }).click()
         if (vp === 'desktop') await expect(page.getByTestId('share-link-envs').getByRole('listitem').filter({ hasText: '生产' }).getByText('受保护')).toBeVisible()
         if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         const navigation = vp === 'mobile' ? page.getByRole('dialog') : page.getByRole('navigation', { name: '服务' })

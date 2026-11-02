@@ -51,7 +51,7 @@ func startEdge(ctx context.Context, cfg Config, nodeID string, ingress bool, rou
 		cfg.Logger.Warn("edge proxy is off (--edge off): protected hostnames answer 503 on this node and toolbars are not injected")
 		return &edgeRunner{why: "edge proxy is off (--edge off)"}
 	}
-	e := edge.New(edge.Config{Addr: cfg.EdgeAddr, StateFile: filepath.Join(cfg.DataDir, "edge-table.json"), Log: cfg.Logger.With("component", "edge"), NodeID: nodeID})
+	e := edge.New(edge.Config{WAF: cfg.WAF, Moe: cfg.Moe, Addr: cfg.EdgeAddr, StateFile: filepath.Join(cfg.DataDir, "edge-table.json"), Log: cfg.Logger.With("component", "edge"), NodeID: nodeID})
 	r := &edgeRunner{port: e.Port()}
 	// Never a database's external port, whether or not the edge got its port.
 	docker.ReserveHostPorts(r.port)

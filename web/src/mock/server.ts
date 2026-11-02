@@ -1,3 +1,5 @@
+import { installWAFMock } from './waf'
+import { installMoeMock } from './moe'
 import { isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
 import { installNodeCleanupMock } from './node-cleanup'
@@ -96,6 +98,8 @@ const on = (method: string, pattern: string, h: Handler) =>
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installAccountsMock(on, platformAdmin)
 installCliAuthMock(on, platformAdmin, ME)
+installWAFMock(on)
+installMoeMock(on)
 
 let idSeq = 1000
 const rid = (p: string) => `${p}_${(idSeq++).toString(36)}${Math.random().toString(36).slice(2, 10)}`

@@ -43,6 +43,7 @@ func NewRequestID() string { return NewID("req_") }
 // Hooks are callbacks into the orchestrator. Each may be nil. They are called from their own
 // goroutines and must not block for long.
 type Hooks struct {
+	OnWAFEvents func(nodeID string, data []byte)
 	// OnHello runs after a node connected and its row was updated. Reconciliation and route
 	// pushes go here.
 	OnHello func(ctx context.Context, node core.Node, hello *agentpb.Hello)
@@ -210,6 +211,8 @@ func (r *Registry) PreviewBuildIsolation(nodeID string) bool {
 
 // Capabilities are what the current connection's Hello advertised (never a version guess).
 type Capabilities struct {
+	WAF              bool
+	Moe              bool
 	PanelRelay       bool
 	ListenerHandover bool
 	VolumeTransfer   bool

@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { RouteSkeleton } from './page-skeleton'
 import { Link, useNavigate, useParams, useRouter, useRouterState } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { Dialog as D } from 'radix-ui'
@@ -656,6 +657,7 @@ const PROJECT_SETTINGS_SECTIONS = [
   { path: '/config', key: 'config', icon: Braces },
   { path: '/capabilities', key: 'capabilities', icon: Boxes },
   { path: '/api-tokens', key: 'apiTokens', icon: Cable },
+  { path: '/extensions', key: 'extensions', icon: Braces },
   { path: '/advanced', key: 'advanced', icon: Settings },
 ] as const
 
@@ -1097,17 +1099,7 @@ export function AuthSkeleton() {
 }
 
 export function PageSkeleton() {
-  return (
-    <div>
-      <Skeleton className="h-7 w-48" />
-      <Skeleton className="mt-3 h-3.5 w-80 max-w-full" />
-      <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {[0, 1, 2].map((i) => (
-          <div key={i} className="h-36 animate-skeleton rounded-lg border border-border-light bg-fill-weak" />
-        ))}
-      </div>
-    </div>
-  )
+  return <RouteSkeleton />
 }
 
 const artTimes = ['0:01', '0:38', '0:06', '0:01']

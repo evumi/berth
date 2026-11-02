@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/handover"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/gatetoken"
 )
@@ -35,6 +37,8 @@ const URLToken = "${BERTH_EDGE_URL}"
 
 // Config configures the edge. Zero values get defaults.
 type Config struct {
+	Moe Moe
+	WAF WAF
 	// Addr is the loopback listen address (default 127.0.0.1:18090; install.sh uses :8090).
 	Addr string
 	// StateFile keeps the applied table across restarts (protojson, 0600). Empty: not persisted.
@@ -70,6 +74,7 @@ type Server struct {
 	tr    http.RoundTripper
 
 	injecting chan struct{} // MaxInjecting slots
+	wafSlots  chan struct{}
 
 	running atomic.Bool
 	stopErr atomic.Pointer[string]
@@ -84,6 +89,7 @@ type table struct {
 }
 
 type hostEntry struct {
+	waf           *core.WAFProfile
 	cfg           *agentpb.EdgeHost
 	pool          *pool
 	toolbar       []byte // toolbar.json for visitors past the gate
@@ -114,6 +120,7 @@ func New(cfg Config) *Server {
 		cfg.HealthConcurrency = 16
 	}
 	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting)}
+	s.wafSlots = make(chan struct{}, 32)
 	s.tr = cfg.Transport
 	if s.tr == nil {
 		s.tr = &http.Transport{
@@ -175,6 +182,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge) error {
 		t.revoked[id] = true
 	}
 	pools := map[string]*pool{}
+	profiles := map[string]core.WAFProfile{}
 	for _, h := range ae.GetHosts() {
 		host := strings.ToLower(strings.TrimSuffix(h.GetHost(), "."))
 		if !validHost.MatchString(host) {
@@ -199,12 +207,38 @@ func (s *Server) apply(ae *agentpb.ApplyEdge) error {
 			p = newPool(bs, h.GetHealthPath())
 		}
 		pools[host] = p
-		e := &hostEntry{cfg: h, pool: p}
+		wp, err := decodeWAF(h.GetWafProfileJson())
+		if err != nil {
+			return err
+		}
+		if wp != nil {
+			profiles[wp.ID] = *wp
+		}
+		e := &hostEntry{cfg: h, pool: p, waf: wp}
 		if h.GetToolbar() && !h.GetWake() {
 			e.toolbar = toolbarJSON(host, h)
 			e.toolbarPublic = toolbarPublicJSON(h)
 		}
 		t.hosts[host] = e
+	}
+
+	if s.cfg.WAF != nil {
+		ps := make([]core.WAFProfile, 0, len(profiles))
+		keys := make([]string, 0, len(profiles))
+		for key := range profiles {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys[:min(len(keys), 32)] {
+			ps = append(ps, profiles[key])
+		}
+		// Excess profiles remain in the routing table and use their declared failure policy.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := s.cfg.WAF.Configure(ctx, ps)
+		cancel()
+		if err != nil {
+			s.log.Warn("WAF profiles pending; affected hosts use their failure policy")
+		}
 	}
 	s.pools = pools
 	s.tab.Store(t)

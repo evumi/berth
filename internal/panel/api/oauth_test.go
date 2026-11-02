@@ -196,12 +196,14 @@ func TestOAuthUnavailable(t *testing.T) {
 }
 
 // sessionOnly are the routes a bearer token never reaches. Adding a route means adding it
-// to bearerScopes or here.
+// to bearerScopes or here. Public signed webhooks also belong here: they authenticate
+// their payloads rather than accepting OAuth bearer grants.
 var sessionOnly = map[string]bool{
 	"GET /setup": true, "POST /setup": true,
 	"POST /auth/login": true, "POST /auth/logout": true, "POST /auth/register": true, "GET /auth/registration": true,
 	"POST /auth/invitations/inspect": true, "POST /auth/invitations/accept": true, "POST /auth/reset-password": true,
-	"POST /github/webhook": true, "GET /github/setup": true, "GET /github/oauth/callback": true,
+	"POST /script-webhooks/{org}/{webhook}": true,
+	"POST /github/webhook":                  true, "GET /github/setup": true, "GET /github/oauth/callback": true,
 	"GET /github/manifest/form": true, "GET /github/manifest/callback": true,
 	"GET /oauth/device": true, "GET /oauth/requests/{request}": true, "POST /oauth/requests/{request}/approve": true,
 	"POST /oauth/requests/{request}/deny": true, "GET /oauth/grants": true, "DELETE /oauth/grants/{grant}": true,

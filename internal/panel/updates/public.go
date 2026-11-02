@@ -101,7 +101,7 @@ func publicAssetName(tag, name string) bool {
 		return true
 	}
 	for _, arch := range Archs {
-		if name == TarballName(tag, arch) || name == AgentBinary(arch) || name == "berth-panel-linux-"+arch {
+		if name == TarballName(tag, arch) || name == AgentBinary(arch) || name == "berth-panel-linux-"+arch || name == "berth-waf-linux-"+arch || name == "berth-moe-linux-"+arch {
 			return true
 		}
 	}

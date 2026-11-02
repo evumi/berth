@@ -1,0 +1,474 @@
+// Package waf manages the optional ingress firewall, its signed artifacts and scoped policy.
+package waf
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/berthjson"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/updates"
+	"github.com/evumi/berth/internal/selfupdate"
+)
+
+type Agents interface {
+	Connected(string) bool
+	Send(context.Context, string, *agentpb.PanelMessage) (*agentpb.CommandResult, error)
+	LastHeartbeat(string) (*agentpb.Heartbeat, bool)
+}
+type Config struct {
+	Store                        store.Store
+	Agents                       Agents
+	Routes                       core.RouteRefresher
+	Edge                         routing.EdgeSource
+	Version, DataDir, ReleaseURL string
+	PanelURL                     func() string
+	HTTP                         *http.Client
+	PublicKey                    string
+}
+type NodeStatus struct {
+	Node string `json:"node"`
+	core.WAFPluginStatus
+}
+type View struct {
+	Settings         core.WAFPlatform `json:"settings"`
+	Nodes            []NodeStatus     `json:"nodes"`
+	Error            string           `json:"error,omitempty"`
+	CloudflareRanges Ranges           `json:"cloudflare_ranges"`
+}
+type Manager struct {
+	c            Config
+	mu           sync.Mutex
+	reconcile    sync.Mutex
+	err          string
+	nodeErrors   map[string]string
+	installed    map[string]string
+	ranges       Ranges
+	rangeAttempt time.Time
+	wake         chan struct{}
+	ingest       chan batch
+}
+type batch struct {
+	node string
+	data []byte
+}
+
+func New(c Config) *Manager {
+	if c.HTTP == nil {
+		c.HTTP = updates.NewHTTPClient(30 * time.Second)
+	}
+	if c.ReleaseURL == "" {
+		c.ReleaseURL = updates.DefaultReleaseURL
+	}
+	if c.PublicKey == "" {
+		c.PublicKey = updates.ReleasePublicKey
+	}
+	m := &Manager{c: c, nodeErrors: map[string]string{}, installed: map[string]string{}, ranges: defaultRanges(), wake: make(chan struct{}, 1), ingest: make(chan batch, 32)}
+	if b, e := c.Store.System().SystemSetting(context.Background(), "waf.cloudflare"); e == nil {
+		var r Ranges
+		if json.Unmarshal(b, &r) == nil && validRanges(r.CIDRs) {
+			m.ranges = r
+		}
+	}
+	return m
+}
+func (m *Manager) Settings(ctx context.Context) (core.WAFPlatform, error) {
+	v := core.DefaultWAFPlatform()
+	b, err := m.c.Store.System().SystemSetting(ctx, "waf")
+	if errors.Is(err, core.ErrNotFound) {
+		return v, nil
+	}
+	if err != nil {
+		return v, err
+	}
+	err = json.Unmarshal(b, &v)
+	return v, err
+}
+func (m *Manager) Put(ctx context.Context, v core.WAFPlatform) error {
+	if err := v.Validate(); err != nil {
+		return err
+	}
+	b, _ := json.Marshal(v)
+	if err := m.c.Store.System().PutSystemSetting(ctx, "waf", b); err != nil {
+		return err
+	}
+	m.Kick()
+	if m.c.Routes != nil {
+		return m.c.Routes.RefreshRoutes(ctx)
+	}
+	return nil
+}
+func (m *Manager) Kick() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+func (m *Manager) Reinstall() {
+	m.mu.Lock()
+	m.installed = map[string]string{}
+	m.mu.Unlock()
+	m.Kick()
+}
+func (m *Manager) OnHello(node string) {
+	m.mu.Lock()
+	delete(m.installed, node)
+	m.mu.Unlock()
+	m.Kick()
+}
+func (m *Manager) View(ctx context.Context) (*View, error) {
+	p, err := m.Settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	v := &View{Settings: p, Nodes: []NodeStatus{}}
+	m.mu.Lock()
+	v.Error = m.err
+	v.CloudflareRanges = m.ranges
+	m.mu.Unlock()
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range nodes {
+		if !n.Ingress {
+			continue
+		}
+		status := core.WAFPluginStatus{State: "offline"}
+		if m.c.Agents != nil && m.c.Agents.Connected(n.ID) {
+			status.State = "pending"
+			if hb, ok := m.c.Agents.LastHeartbeat(n.ID); ok {
+				_ = json.Unmarshal(hb.WafStatusJson, &status)
+			}
+		}
+		m.mu.Lock()
+		if e := m.nodeErrors[n.ID]; e != "" {
+			status.State = "failed"
+			status.Error = e
+		}
+		m.mu.Unlock()
+		v.Nodes = append(v.Nodes, NodeStatus{Node: n.ID, WAFPluginStatus: status})
+	}
+	return v, nil
+}
+func (m *Manager) Run(ctx context.Context) {
+	done := make(chan struct{})
+	defer func() { <-done }()
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case b := <-m.ingest:
+				m.ingestEvents(ctx, b)
+			}
+		}
+	}()
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	m.Kick()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.wake:
+			m.sync(ctx)
+		case <-tick.C:
+			m.sync(ctx)
+		}
+	}
+}
+func (m *Manager) sync(ctx context.Context) {
+	m.reconcile.Lock()
+	defer m.reconcile.Unlock()
+	p, err := m.Settings(ctx)
+	if err != nil {
+		return
+	}
+	if p.Enabled && p.ClientIP.Mode == "cloudflare" {
+		m.refreshRanges(ctx)
+	}
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return
+	}
+	for _, n := range nodes {
+		if !n.Ingress || m.c.Agents == nil || !m.c.Agents.Connected(n.ID) {
+			continue
+		}
+		want := fmt.Sprintf("%t:%s:%d:%d", p.Enabled, n.Version, p.CPU, p.MemoryMB)
+		m.mu.Lock()
+		current := m.installed[n.ID]
+		m.mu.Unlock()
+		if current == want {
+			continue
+		}
+		d := &agentpb.SetWAFPlugin{Enabled: p.Enabled, Version: n.Version, CpuLimit: int32(p.CPU), MemoryLimitMb: int32(p.MemoryMB)}
+		if p.Enabled {
+			if n.Version != m.c.Version || !selfupdate.IsRelease(n.Version) {
+				m.nodeError(n.ID, "upgrade this agent to the panel release before enabling WAF")
+				continue
+			}
+			arch := n.Arch
+			if arch != "amd64" && arch != "arm64" {
+				m.nodeError(n.ID, "unsupported WAF architecture")
+				continue
+			}
+			sum, err := m.stage(ctx, n.Version, arch)
+			if err != nil {
+				m.nodeError(n.ID, err.Error())
+				continue
+			}
+			d.Sha256 = sum
+			d.Url = strings.TrimRight(m.c.PanelURL(), "/") + "/downloads/plugins/" + n.Version + "/berth-waf-linux-" + arch
+		}
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		res, err := m.c.Agents.Send(cctx, n.ID, &agentpb.PanelMessage{RequestId: ids.New("req_"), Cmd: &agentpb.PanelMessage_WafPlugin{WafPlugin: d}})
+		cancel()
+		if err != nil || !res.GetOk() {
+			m.nodeError(n.ID, "agent refused WAF configuration; upgrade it and check isolation support")
+			continue
+		}
+		m.mu.Lock()
+		m.installed[n.ID] = want
+		delete(m.nodeErrors, n.ID)
+		m.mu.Unlock()
+	}
+	orgs, err := m.c.Store.System().ListOrgs(ctx)
+	if err == nil {
+		for _, o := range orgs {
+			_ = m.c.Store.Org(o.ID).PruneWAFEvents(ctx, time.Now().Add(-time.Duration(p.RetentionDays)*24*time.Hour))
+		}
+	}
+}
+func (m *Manager) nodeError(id, e string) { m.mu.Lock(); m.nodeErrors[id] = e; m.mu.Unlock() }
+func (m *Manager) stage(ctx context.Context, version, arch string) (string, error) {
+	name := "berth-waf-linux-" + arch
+	dir := filepath.Join(m.c.DataDir, "plugins", "waf", version)
+	path := filepath.Join(dir, name)
+	client := &updates.Client{ReleaseURL: m.c.ReleaseURL, HTTP: m.c.HTTP}
+	rel, err := client.Release(ctx, version)
+	if err != nil {
+		return "", errors.New("WAF release metadata unavailable")
+	}
+	read := func(name string) ([]byte, error) {
+		a, ok := rel.Assets[name]
+		if !ok {
+			return nil, errors.New("WAF signed artifact missing from release")
+		}
+		var b bytes.Buffer
+		if err := client.Download(ctx, a, &b, 1<<20); err != nil {
+			return nil, errors.New("WAF release verification files unavailable")
+		}
+		return b.Bytes(), nil
+	}
+	sums, err := read(updates.SumsAsset)
+	if err != nil {
+		return "", err
+	}
+	sig, err := read(updates.SigAsset)
+	if err != nil {
+		return "", err
+	}
+	if updates.VerifySignature(m.c.PublicKey, sums, sig) != nil {
+		return "", errors.New("WAF release signature invalid")
+	}
+	hashes, err := updates.ParseSums(sums)
+	if err != nil || len(hashes[name]) != 64 {
+		return "", errors.New("WAF checksum absent from signed manifest")
+	}
+	sum := hashes[name]
+	if f, e := os.Open(path); e == nil {
+		h := sha256.New()
+		_, e = io.Copy(h, io.LimitReader(f, 64<<20+1))
+		f.Close()
+		if e == nil && hex.EncodeToString(h.Sum(nil)) == sum {
+			return sum, nil
+		}
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	a, ok := rel.Assets[name]
+	if !ok {
+		return "", errors.New("this release has no WAF plugin")
+	}
+	f, err := os.CreateTemp(dir, ".download-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err = client.Download(ctx, a, f, 64<<20); err != nil {
+		return "", errors.New("WAF download failed")
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	tmp, err := selfupdate.WriteFileSync(dir, ".verified-*", f, 0600, 64<<20, sum)
+	if err != nil {
+		return "", errors.New("WAF artifact checksum failed")
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return sum, nil
+}
+func (m *Manager) Download(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" && r.Method != "HEAD" {
+		w.WriteHeader(405)
+		return
+	}
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/downloads/plugins/"), "/")
+	if len(parts) != 2 || !selfupdate.IsRelease(parts[0]) || (parts[1] != "berth-waf-linux-amd64" && parts[1] != "berth-waf-linux-arm64") {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(filepath.Join(m.c.DataDir, "plugins", "waf", parts[0], parts[1]))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeContent(w, r, parts[1], st.ModTime(), f)
+}
+func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.EdgeInput, error) {
+	out, err := m.c.Edge.EdgeInput(ctx, domains)
+	if err != nil {
+		return nil, err
+	}
+	p, err := m.Settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !p.Enabled {
+		return out, nil
+	}
+	if p.ClientIP.Mode == "cloudflare" {
+		m.mu.Lock()
+		p.ClientIP.TrustedCIDRs = append([]string(nil), m.ranges.CIDRs...)
+		m.mu.Unlock()
+	}
+	settings := map[[2]string]*core.WAFSettings{}
+	for _, d := range domains {
+		if d.StorageEndpoint || d.StorageBucket != "" {
+			continue
+		}
+		os := m.c.Store.Org(d.OrgID)
+		env, err := os.Environment(ctx, d.EnvironmentID)
+		if errors.Is(err, core.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if env.Status == core.EnvDeleted {
+			continue
+		}
+		key := [2]string{d.OrgID, env.ProjectID}
+		s, ok := settings[key]
+		if !ok {
+			s, err = os.WAFSettings(ctx, env.ProjectID)
+			if err != nil {
+				return nil, err
+			}
+			settings[key] = s
+		}
+		var repo *core.WAFRepo
+		if s.AllowRepoConfig && !env.FromFork {
+			if live, e := os.LiveDeployment(ctx, d.ServiceID, env.ID); e == nil {
+				if b, e := os.DeploymentJobConfig(ctx, live.ID); e == nil {
+					var c berthjson.Config
+					if json.Unmarshal(b, &c) == nil {
+						repo = c.WAF
+					}
+				}
+			}
+		}
+		profile := core.EffectiveWAF(p, *s, env.Kind, repo)
+		if profile == nil {
+			continue
+		}
+		h := out.Hosts[d.ID]
+		h.WAF = profile
+		out.Hosts[d.ID] = h
+	}
+	return out, nil
+}
+func (m *Manager) Receive(node string, b []byte) {
+	if len(b) > 1<<20 {
+		return
+	}
+	select {
+	case m.ingest <- batch{node: node, data: append([]byte(nil), b...)}:
+	default:
+	}
+}
+func (m *Manager) ingestEvents(ctx context.Context, b batch) {
+	var es []core.WAFEvent
+	if json.Unmarshal(b.data, &es) != nil || len(es) > 100 {
+		return
+	}
+	n, err := m.c.Store.System().Node(ctx, b.node)
+	if err != nil || !n.Ingress {
+		return
+	}
+	byOrg := map[string][]core.WAFEvent{}
+	for _, e := range es {
+		os := m.c.Store.Org(e.OrgID)
+		svc, err := os.Service(ctx, e.ServiceID)
+		if err != nil {
+			continue
+		}
+		env, err := os.Environment(ctx, e.EnvironmentID)
+		if err != nil || env.ProjectID != svc.ProjectID {
+			continue
+		}
+		domains, err := os.Domains(ctx, e.ServiceID, e.EnvironmentID)
+		if err != nil {
+			continue
+		}
+		owned := false
+		for _, d := range domains {
+			owned = owned || d.Hostname == e.Host
+		}
+		if !owned {
+			continue
+		}
+		if len(e.RequestID) > 64 || len(e.Method) > 16 || len(e.ClientIP) > 64 || len(e.Matches) > 32 || (e.Action != "log" && e.Action != "block") {
+			continue
+		}
+		e.NodeID = b.node
+		e.ProjectID = svc.ProjectID
+		e.At = time.Now().UTC()
+		e.ID = fmt.Sprintf("%020d-%s", e.At.UnixNano(), ids.New("waf_"))
+		byOrg[e.OrgID] = append(byOrg[e.OrgID], e)
+	}
+	for org, items := range byOrg {
+		_ = m.c.Store.Org(org).AddWAFEvents(ctx, items)
+	}
+}

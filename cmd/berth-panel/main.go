@@ -39,6 +39,7 @@ import (
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/ghoidc"
 	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/moe"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
@@ -56,6 +57,7 @@ import (
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 	"github.com/evumi/berth/internal/panel/templates"
 	"github.com/evumi/berth/internal/panel/updates"
+	"github.com/evumi/berth/internal/panel/waf"
 	"github.com/evumi/berth/internal/panel/webui"
 	"github.com/evumi/berth/internal/queues"
 	"github.com/evumi/berth/internal/queues/cfcompat"
@@ -479,12 +481,17 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	data := newP2(c.p2, db, box, reg, log) // P2 data & ecosystem (p2.go)
 	router.SetControl(isControlNode)
 	router.SetRelayCaps(relayCaps{reg})
+	router.SetWAFCaps(relayCaps{reg})
+	router.SetMoeCaps(relayCaps{reg})
 	// Preview protection and toolbar (gate.go): edges get the gate's keys and host table.
 	previewGate, err := newGate(c.gate, c.dataDir, pu.URL, c.gh.webURL, db, log.With("component", "gate"))
 	if err != nil {
 		return err
 	}
-	router.SetEdge(previewGate)
+	wafMgr := waf.New(waf.Config{Store: db, Agents: reg, Routes: router, Edge: previewGate, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
+	moeMgr := moe.New(moe.Config{Store: db, Agents: reg, Routes: router, Edge: wafMgr, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
+	router.SetEdge(moeMgr)
+	data.notify.Template = moeMgr.Template
 	ew := newEastWest(db, srv, c.multi.offlineGrace, log)
 	// ---- project config (ARCHITECTURE "Config") ----
 	cfgSync := &projconfig.Syncer{Store: db, Sender: reg, Log: log.With("component", "config")}
@@ -500,6 +507,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cfgSync.Queues = capMgr // queues and alarms ride on the config push
 	cfgSync.KV = capMgr
 	hooks := data.deployHooks()
+	hooks.Admission = moeMgr.Admit
 	if prev := hooks.Finished; prev != nil {
 		hooks.Finished = func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus, msg string) {
 			prev(orgID, d, svc, env, st, msg)
@@ -624,8 +632,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	defer cleanupMgr.Close()
 	// ---- end node cleanup ----
 	srv.SetHooks(agentsrv.Hooks{
+		OnWAFEvents: wafMgr.Receive,
 		OnHello: func(ctx context.Context, n core.Node, h *agentpb.Hello) {
 			updMgr.OnHello(n, h)
+			wafMgr.OnHello(n.ID)
+			moeMgr.OnHello(n.ID)
 			go mn.mesh.OnHello(ctx, n, h) // a join can take a while; it must not delay route pushes
 			ew.NodeConnected(n.ID)
 			cfgSync.NodeConnected(n.ID, h.GetConfig().GetRunning())
@@ -764,6 +775,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelURL:              pu,
 		PanelDomain:           pd,
 		NodeCleanup:           cleanupMgr,
+		WAF:                   wafMgr,
+		Moe:                   moeMgr,
 		Capabilities:          capMgr,
 		ObjectStorage:         storageMgr,
 		D2:                    d2Mgr,
@@ -784,6 +797,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		mux.Handle(certs.ChallengePath, certMgr.ChallengeHandler())
 	}
 	mux.Handle("/install.sh", mn.install)
+	mux.Handle("/downloads/plugins/", http.HandlerFunc(wafMgr.Download))
+	mux.Handle("/downloads/moe/", http.HandlerFunc(moeMgr.Download))
 	mux.Handle("/downloads/", mn.install)
 	mux.Handle(errorpage.Prefix, errorpage.Handler()) // error pages for Traefik and the edge
 	mux.Handle("/", webui.Handler())
@@ -833,6 +848,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go watchHealth(ctx, guard, httpLis.Addr(), cancelRun, log)
 	go func() { _ = updMgr.Run(ctx) }()
 	go cleanupMgr.Run(ctx)
+	go wafMgr.Run(ctx)
+	go moeMgr.Run(ctx)
 	go cliAuth.Run(ctx) // panel-core: purges expired CLI tokens
 	go pruneMetrics(ctx, db, log)
 	go func() { _ = prev.Run(ctx) }()

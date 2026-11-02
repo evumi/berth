@@ -295,6 +295,26 @@ type OrgUpdate struct {
 // OrgStore is every tenant query, already constrained to one org. IDs from other orgs yield
 // core.ErrNotFound.
 type OrgStore interface {
+	CreateScriptWebhook(context.Context, *core.ScriptWebhook) error
+	ScriptWebhook(context.Context, string) (*core.ScriptWebhook, error)
+	ScriptWebhooks(context.Context, string) ([]core.ScriptWebhook, error)
+	DeleteScriptWebhook(context.Context, string) error
+	ClaimScriptDelivery(context.Context, string, string, time.Time) (bool, error)
+	FinishScriptDelivery(context.Context, string, string, time.Time, bool) error
+	CreateScriptVersion(context.Context, *core.ScriptVersion) error
+	ScriptVersion(context.Context, string) (*core.ScriptVersion, error)
+	ScriptVersions(context.Context, string) ([]core.ScriptVersion, error)
+	ScriptBindings(context.Context, string) ([]core.ScriptBinding, error)
+	PutScriptBinding(context.Context, core.ScriptBinding) error
+	ScriptDecision(context.Context, string) (*core.ScriptDecision, error)
+	PutScriptDecision(context.Context, core.ScriptDecision) error
+	WAFSettings(context.Context, string) (*core.WAFSettings, error)
+	PutWAFSettings(context.Context, string, core.WAFSettings) error
+	AddWAFEvents(context.Context, []core.WAFEvent) error
+	WAFStats(context.Context, string) (core.WAFStats, error)
+	WAFEvents(context.Context, core.WAFEventFilter) ([]core.WAFEvent, error)
+	PruneWAFEvents(context.Context, time.Time) error
+
 	HTTPSStore
 	OrgID() string
 	Get(ctx context.Context) (*core.Org, error)

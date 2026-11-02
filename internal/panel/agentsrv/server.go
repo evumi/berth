@@ -18,6 +18,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/store"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -25,11 +29,6 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-
-	"github.com/evumi/berth/internal/agentpb"
-	"github.com/evumi/berth/internal/core"
-	"github.com/evumi/berth/internal/panel/routing"
-	"github.com/evumi/berth/internal/panel/store"
 )
 
 // Config configures the agent gRPC server.
@@ -405,7 +404,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
 		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(),
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
-		caps: Capabilities{PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
+		caps: Capabilities{Moe: hello.GetMoe(), WAF: hello.GetWaf(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(),
 			ContainerRecovery: hello.GetContainerRecovery()}}
 	s.reg.register(c)
@@ -634,6 +633,10 @@ func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Hear
 
 func (s *Server) handle(ctx context.Context, nodeID string, m *agentpb.AgentMessage, hooks Hooks, ms *meshSeen) {
 	switch x := m.GetMsg().(type) {
+	case *agentpb.AgentMessage_WafEventsJson:
+		if hooks.OnWAFEvents != nil {
+			hooks.OnWAFEvents(nodeID, x.WafEventsJson)
+		}
 	case *agentpb.AgentMessage_Result:
 		s.reg.deliverResult(x.Result)
 	case *agentpb.AgentMessage_Log:

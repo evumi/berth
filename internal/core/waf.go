@@ -1,0 +1,240 @@
+package core
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// WAF configuration is data, never caller-supplied SecLang or executable code.
+type WAFPlatform struct {
+	Enabled          bool        `json:"enabled"`
+	MaxParanoia      int         `json:"max_paranoia"`
+	AllowBlockMode   bool        `json:"allow_block_mode"`
+	FailMode         string      `json:"fail_mode"`
+	InspectTimeoutMS int         `json:"inspect_timeout_ms"`
+	BodyLimitKB      int         `json:"body_limit_kb"`
+	CPU              int         `json:"cpu_limit"`
+	MemoryMB         int         `json:"memory_limit_mb"`
+	RetentionDays    int         `json:"event_retention_days"`
+	ClientIP         WAFClientIP `json:"client_ip"`
+}
+type WAFClientIP struct {
+	Mode         string   `json:"mode"`
+	Header       string   `json:"header"`
+	TrustedCIDRs []string `json:"trusted_cidrs"`
+}
+type WAFEnvironment struct {
+	ResponseHeaders bool   `json:"response_headers"`
+	Enabled         bool   `json:"enabled"`
+	Mode            string `json:"mode"`
+	Paranoia        int    `json:"paranoia"`
+	FailMode        string `json:"fail_mode"`
+}
+type WAFSettings struct {
+	Production       WAFEnvironment `json:"production"`
+	Previews         WAFEnvironment `json:"previews"`
+	AnomalyThreshold int            `json:"anomaly_threshold"`
+	BodyLimitKB      int            `json:"body_limit_kb"`
+	AllowRepoConfig  bool           `json:"allow_repo_config"`
+	Exclusions       []WAFExclusion `json:"exclusions"`
+}
+type WAFExclusion struct {
+	ID         string `json:"id,omitempty"`
+	RuleID     int    `json:"rule_id"`
+	PathPrefix string `json:"path_prefix,omitempty"`
+	Target     string `json:"target,omitempty"`
+	Note       string `json:"note,omitempty"`
+}
+type WAFRepo struct {
+	Mode       string         `json:"mode,omitempty"`
+	Paranoia   int            `json:"paranoia,omitempty"`
+	Exclusions []WAFExclusion `json:"exclusions,omitempty"`
+}
+type WAFProfile struct {
+	ResponseHeaders  bool           `json:"response_headers"`
+	ID               string         `json:"id"`
+	Paranoia         int            `json:"paranoia"`
+	Block            bool           `json:"block"`
+	FailClosed       bool           `json:"fail_closed"`
+	AnomalyThreshold int            `json:"anomaly_threshold"`
+	BodyLimitKB      int            `json:"body_limit_kb"`
+	TimeoutMS        int            `json:"timeout_ms"`
+	Exclusions       []WAFExclusion `json:"exclusions"`
+	ClientIP         WAFClientIP    `json:"client_ip"`
+}
+type WAFMatch struct {
+	RuleID int `json:"rule_id"`
+	// Only the fixed rule ID is exported. CRS messages and matched variable names can expand request values.
+}
+type WAFEvent struct {
+	ID            string     `json:"id"`
+	At            time.Time  `json:"at"`
+	RequestID     string     `json:"request_id"`
+	NodeID        string     `json:"node_id"`
+	OrgID         string     `json:"org_id"`
+	ProjectID     string     `json:"project_id"`
+	EnvironmentID string     `json:"environment_id"`
+	ServiceID     string     `json:"service_id"`
+	Host          string     `json:"host"`
+	Method        string     `json:"method"`
+	ClientIP      string     `json:"client_ip"`
+	Action        string     `json:"action"`
+	Matches       []WAFMatch `json:"matches"`
+}
+type WAFEventFilter struct {
+	ProjectID     string
+	EnvironmentID string
+	ServiceID     string
+	Action        string
+	RequestID     string
+	Before        string
+	RuleID        int
+	Limit         int
+}
+type WAFPluginStatus struct {
+	State       string `json:"state"`
+	Version     string `json:"version"`
+	Error       string `json:"error,omitempty"`
+	RSSBytes    uint64 `json:"rss_bytes"`
+	Blocked     uint64 `json:"blocked"`
+	Logged      uint64 `json:"logged"`
+	Inspections uint64 `json:"inspections"`
+	Timeouts    uint64 `json:"timeouts"`
+	Failures    uint64 `json:"failures"`
+	Dropped     uint64 `json:"dropped"`
+	Isolated    bool   `json:"isolated"`
+}
+
+func DefaultWAFPlatform() WAFPlatform {
+	return WAFPlatform{MaxParanoia: 2, AllowBlockMode: true, FailMode: "open", InspectTimeoutMS: 50, BodyLimitKB: 128, CPU: 1, MemoryMB: 256, RetentionDays: 7, ClientIP: WAFClientIP{Mode: "direct", TrustedCIDRs: []string{}}}
+}
+func DefaultWAFSettings() WAFSettings {
+	e := WAFEnvironment{Mode: "log", Paranoia: 1, FailMode: "inherit"}
+	return WAFSettings{Production: e, Previews: e, AnomalyThreshold: 5, BodyLimitKB: 128, Exclusions: []WAFExclusion{}}
+}
+func wafInvalid(field string) error { return fmt.Errorf("invalid WAF %s: %w", field, ErrInvalid) }
+func (p WAFPlatform) Validate() error {
+	if p.MaxParanoia < 1 || p.MaxParanoia > 4 || p.InspectTimeoutMS < 10 || p.InspectTimeoutMS > 500 || p.BodyLimitKB < 0 || p.BodyLimitKB > 1024 || p.CPU < 1 || p.CPU > 64 || p.MemoryMB < 64 || p.MemoryMB > 4096 || p.RetentionDays < 1 || p.RetentionDays > 90 {
+		return wafInvalid("limits")
+	}
+	if p.FailMode != "open" && p.FailMode != "closed" {
+		return wafInvalid("fail_mode")
+	}
+	return p.ClientIP.Validate()
+}
+func (c WAFClientIP) Validate() error {
+	if c.Mode != "direct" && c.Mode != "cloudflare" && c.Mode != "custom" {
+		return wafInvalid("client_ip.mode")
+	}
+	if len(c.TrustedCIDRs) > 100 {
+		return wafInvalid("trusted_cidrs")
+	}
+	if c.Mode == "custom" {
+		if c.Header != "X-Real-IP" && c.Header != "X-Forwarded-For" && c.Header != "True-Client-IP" && c.Header != "Fastly-Client-IP" {
+			return wafInvalid("client_ip.header")
+		}
+		if len(c.TrustedCIDRs) == 0 {
+			return wafInvalid("trusted_cidrs")
+		}
+	}
+	for _, s := range c.TrustedCIDRs {
+		p, e := netip.ParsePrefix(s)
+		if e != nil || p.Bits() == 0 || p.Addr().Is4In6() {
+			return wafInvalid("trusted_cidrs")
+		}
+	}
+	return nil
+}
+
+var wafTarget = regexp.MustCompile(`^(ARGS|REQUEST_COOKIES|REQUEST_HEADERS):[A-Za-z0-9_.\-\[\]]{1,128}$`)
+
+func ValidateWAFExclusions(xs []WAFExclusion) error {
+	if len(xs) > 200 {
+		return wafInvalid("exclusions")
+	}
+	for _, x := range xs {
+		if x.RuleID < 900000 || x.RuleID > 999999 || len(x.Note) > 256 || len(x.PathPrefix) > 256 || strings.ContainsAny(x.PathPrefix, "\r\n\x00") || x.PathPrefix != "" && !strings.HasPrefix(x.PathPrefix, "/") {
+			return wafInvalid("exclusion")
+		}
+		if x.Target != "" && !wafTarget.MatchString(x.Target) && x.Target != "ARGS_NAMES" && x.Target != "REQUEST_BODY" && x.Target != "REQUEST_FILENAME" {
+			return wafInvalid("exclusion target")
+		}
+	}
+	return nil
+}
+func (s WAFSettings) Validate() error {
+	for _, e := range []WAFEnvironment{s.Production, s.Previews} {
+		if e.Mode != "log" && e.Mode != "block" || e.Paranoia < 1 || e.Paranoia > 4 || e.FailMode != "inherit" && e.FailMode != "open" && e.FailMode != "closed" {
+			return wafInvalid("environment")
+		}
+	}
+	if s.AnomalyThreshold < 1 || s.AnomalyThreshold > 100 || s.BodyLimitKB < 0 || s.BodyLimitKB > 1024 {
+		return wafInvalid("limits")
+	}
+	return ValidateWAFExclusions(s.Exclusions)
+}
+func (r WAFRepo) Validate() error {
+	if r.Mode != "" && r.Mode != "log" && r.Mode != "block" || r.Paranoia < 0 || r.Paranoia > 4 {
+		return wafInvalid("repository configuration")
+	}
+	return ValidateWAFExclusions(r.Exclusions)
+}
+func EffectiveWAF(p WAFPlatform, s WAFSettings, kind EnvKind, repo *WAFRepo) *WAFProfile {
+	e := s.Previews
+	if kind == EnvProduction {
+		e = s.Production
+	}
+	if !p.Enabled || !e.Enabled {
+		return nil
+	}
+	xs := append([]WAFExclusion{}, s.Exclusions...)
+	if s.AllowRepoConfig && repo != nil {
+		e.Paranoia = max(e.Paranoia, repo.Paranoia)
+		if repo.Mode == "block" {
+			e.Mode = "block"
+		}
+		// Keep project exclusions first and bound the effective compiler input.
+		xs = append(xs, repo.Exclusions[:min(len(repo.Exclusions), 200-len(xs))]...)
+	}
+	fail := e.FailMode
+	if fail == "inherit" {
+		fail = p.FailMode
+	}
+	for i := range xs {
+		xs[i].ID = ""
+		xs[i].Note = ""
+	}
+	out := &WAFProfile{ResponseHeaders: e.ResponseHeaders, Paranoia: min(e.Paranoia, p.MaxParanoia), Block: e.Mode == "block" && p.AllowBlockMode, FailClosed: fail == "closed", AnomalyThreshold: s.AnomalyThreshold, BodyLimitKB: min(s.BodyLimitKB, p.BodyLimitKB), TimeoutMS: p.InspectTimeoutMS, Exclusions: xs, ClientIP: p.ClientIP}
+	b, _ := json.Marshal(out)
+	h := sha256.Sum256(b)
+	out.ID = hex.EncodeToString(h[:])
+	return out
+}
+func (p WAFProfile) Validate() error {
+	s := DefaultWAFSettings()
+	s.Production.Paranoia = p.Paranoia
+	s.Previews.Paranoia = p.Paranoia
+	s.BodyLimitKB = p.BodyLimitKB
+	s.AnomalyThreshold = p.AnomalyThreshold
+	s.Exclusions = p.Exclusions
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	if p.TimeoutMS < 10 || p.TimeoutMS > 500 || len(p.ID) != 64 {
+		return wafInvalid("profile")
+	}
+	return p.ClientIP.Validate()
+}
+
+// WAFStats counts retained matching events, not all traffic.
+type WAFStats struct {
+	Total   uint64 `json:"total"`
+	Blocked uint64 `json:"blocked"`
+	Logged  uint64 `json:"logged"`
+}

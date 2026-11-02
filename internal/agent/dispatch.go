@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,10 +14,13 @@ import (
 	"github.com/evumi/berth/internal/agent/eastwest"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
+	"github.com/evumi/berth/internal/agent/moeplugin"
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agent/traefik"
+	"github.com/evumi/berth/internal/agent/wafplugin"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/moewire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -62,6 +66,8 @@ type dispatcher struct {
 
 	endpoints *panelEndpoints // SetPanelEndpoints; nil: refused
 
+	waf     *wafplugin.Manager
+	moe     *moeplugin.Manager
 	updater *selfUpdater // UpdateAgent (self-update); nil: refused
 
 	browse    DatabaseBrowser
@@ -150,7 +156,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 	// requester must not start a database client later. Durable commands keep agentCtx.
 	browseCtx := sessCtx
 	var browseCancel context.CancelFunc
-	if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil {
+	if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil {
 		browseCtx, browseCancel = context.WithTimeout(sessCtx, 10*time.Second)
 		if msg.GetDatabaseQuery() != nil {
 			d.addStream(id, browseCancel)
@@ -217,7 +223,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		// A command cut short by shutdown/disconnect is not cached, so its retry runs again.
 		// StopStream on a log stream is a normal end.
 		keep := ctx.Err() == nil
-		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil {
+		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil {
 			keep = false
 		} // database rows must not remain in the result cache
 		if isLogs {
@@ -654,6 +660,42 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Valkey{Valkey: r}}
 
+	case *agentpb.PanelMessage_MoePlugin:
+		if d.moe == nil {
+			return &agentpb.CommandResult{Error: "execution plugin unavailable"}
+		}
+		if err := d.moe.Set(ctx, c.MoePlugin); err != nil {
+			return &agentpb.CommandResult{Error: "execution plugin configuration failed"}
+		}
+		return ok()
+	case *agentpb.PanelMessage_ExecuteMoe:
+		if d.moe == nil {
+			return &agentpb.CommandResult{Error: "execution plugin unavailable"}
+		}
+		var in moewire.Request
+		if len(c.ExecuteMoe.RequestJson) > moewire.MaxRequest || json.Unmarshal(c.ExecuteMoe.RequestJson, &in) != nil {
+			return &agentpb.CommandResult{Error: "invalid execution request"}
+		}
+		cctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		out, err := d.moe.Execute(cctx, in)
+		code := ""
+		if err != nil {
+			code = "execution_failed"
+			var e *moewire.Error
+			if errors.As(err, &e) {
+				code = e.Code
+			}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Moe{Moe: &agentpb.ExecuteMoeResult{OutputJson: out, ErrorCode: code}}}
+	case *agentpb.PanelMessage_WafPlugin:
+		if d.waf == nil {
+			return &agentpb.CommandResult{Error: "WAF requires an ingress node"}
+		}
+		if err := d.waf.Set(ctx, c.WafPlugin); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
 	case *agentpb.PanelMessage_UpdateAgent:
 		if d.updater == nil {
 			return &agentpb.CommandResult{Error: "self-update is not available on this agent"}

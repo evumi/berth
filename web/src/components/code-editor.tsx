@@ -10,7 +10,7 @@ import { useEngine, type EngineLang, type Tok } from '@/lib/highlight'
 // lines in view are rendered, so long documents stay cheap. Highlighting comes from the
 // Highlights WebAssembly engine, loaded on first use; until then the text renders plain.
 
-export type CodeLanguage = 'json' | 'yaml' | 'shell' | 'dotenv' | 'plain'
+export type CodeLanguage = 'javascript' | 'json' | 'yaml' | 'shell' | 'dotenv' | 'plain'
 
 export interface EditorMarker {
   /** 1-based line. */
@@ -91,7 +91,7 @@ const PAD = 12 // top/bottom and left padding, px
 const OVERSCAN = 8
 // Highlights' Bash lexer covers .env assignments, exports, comments and multiline quotes.
 // Parsing, validation and masked-value handling stay in lib/dotenv and lib/env-doc.
-const ENGINE: Partial<Record<CodeLanguage, EngineLang>> = { json: 'json', yaml: 'yaml', shell: 'bash', dotenv: 'bash' }
+const ENGINE: Partial<Record<CodeLanguage, EngineLang>> = { javascript: 'javascript', json: 'json', yaml: 'yaml', shell: 'bash', dotenv: 'bash' }
 
 // Shared by the textarea and the highlighted layer: any difference misaligns the caret.
 const textCls = 'font-mono text-[13px] leading-[22px] [font-variant-ligatures:none] [tab-size:2] whitespace-pre'
