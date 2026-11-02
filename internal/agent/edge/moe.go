@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/moehooks"
 	"github.com/evumi/berth/internal/moewire"
 )
@@ -24,12 +25,12 @@ func (s *Server) scriptRequest(w http.ResponseWriter, r *http.Request, e *hostEn
 	}
 	var p core.ScriptProfile
 	if len(raw) > 128<<10 || json.Unmarshal(raw, &p) != nil {
-		http.Error(w, "Request rules unavailable", 503)
+		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.RequestRulesUnavailable})
 		return false
 	}
 	unavailable := func() bool {
 		if p.FailClosed {
-			http.Error(w, "Request rules unavailable", 503)
+			errorpage.Write(w, r, errorpage.Page{Kind: errorpage.RequestRulesUnavailable})
 			return false
 		}
 		return true

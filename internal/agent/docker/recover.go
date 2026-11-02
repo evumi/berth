@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/evumi/berth/internal/agent/health"
+
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -39,6 +41,9 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 	if !found {
 		return &agentpb.RecoverContainerResult{Outcome: RecoverNotFound}, nil
 	}
+	if ins.Config.Labels[LabelInstance] != inst {
+		return &agentpb.RecoverContainerResult{Outcome: RecoverMismatch}, nil
+	}
 	res := &agentpb.RecoverContainerResult{}
 	if s := ins.State; s != nil {
 		res.State = string(s.Status)
@@ -54,9 +59,42 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 	case ins.State.Restarting:
 		// Docker marks a restarting container running too; check this first.
 		res.Outcome = RecoverRestarting
-	case ins.State.Running, ins.State.Paused:
+	case ins.State.Paused:
+		res.Outcome = "paused"
+	case ins.State.Running:
 		res.Outcome = RecoverRunning
+		if h := req.GetHealth(); h != nil {
+			if h.ContainerId != ins.ID {
+				return nil, invalid("health container_id does not match")
+			}
+			checker := health.Checker{State: r}
+			if checker.Check(ctx, h).GetHealthy() {
+				res.Outcome = "healthy"
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
+			} else if req.InspectOnly {
+				res.Outcome = "unhealthy"
+			} else {
+				latest, err := r.cli.ContainerInspect(ctx, ins.ID, client.ContainerInspectOptions{})
+				if err != nil {
+					return nil, err
+				}
+				if latest.Container.State == nil || !latest.Container.State.Running || latest.Container.State.Paused || latest.Container.State.StartedAt != ins.State.StartedAt {
+					res.Outcome = "changed"
+					return res, nil
+				}
+				grace := max(int(req.GraceSeconds), 1)
+				if _, err := r.cli.ContainerRestart(ctx, ins.ID, client.ContainerRestartOptions{Timeout: &grace}); err != nil {
+					return nil, fmt.Errorf("restart unhealthy container: %w", err)
+				}
+				res.Outcome = RecoverStarted
+			}
+		}
 	default:
+		if req.InspectOnly {
+			res.Outcome = "exited"
+			return res, nil
+		}
 		if _, err := r.cli.ContainerStart(ctx, ins.ID, client.ContainerStartOptions{}); err != nil {
 			return nil, fmt.Errorf("start container: %w", err)
 		}

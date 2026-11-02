@@ -20,13 +20,16 @@ import (
 // recovery is the per-instance state; it lives in memory only (a panel restart resets the
 // budget, and the reconnect Hellos that follow find what is still down).
 type recovery struct {
-	node      string
-	container string
-	cancel    context.CancelFunc // pending attempt; nil when none is scheduled
-	gen       int                // tells a cancelled attempt from the current one
-	attempts  []time.Time
-	stopped   bool // `docker stop` outside Berth: honoured, never undone
-	exhausted bool // the budget ran out; reported once
+	node           string
+	container      string
+	cancel         context.CancelFunc // pending attempt; nil when none is scheduled
+	gen            int                // tells a cancelled attempt from the current one
+	attempts       []time.Time
+	stopped        bool // `docker stop` outside Berth: honoured, never undone
+	exhausted      bool // the budget ran out; reported once
+	unhealthySince time.Time
+	nextRestart    time.Time
+	weight         int
 }
 
 // scheduleRecovery arms one attempt for the instance after delay, unless one is pending or the
@@ -84,9 +87,12 @@ func (o *Orchestrator) takeRecovery(instID string, gen int) bool {
 func (o *Orchestrator) cancelRecovery(nodeID, instID, containerID string) {
 	o.recoverMu.Lock()
 	defer o.recoverMu.Unlock()
-	if r := o.recoveries[instID]; r != nil && r.node == nodeID && r.container == containerID && r.cancel != nil {
-		r.cancel()
-		r.cancel = nil
+	if r := o.recoveries[instID]; r != nil && r.node == nodeID && r.container == containerID {
+		if r.cancel != nil {
+			r.cancel()
+			r.cancel = nil
+		}
+		r.stopped = false // an explicit start re-enables recovery after an operator stop
 	}
 }
 
@@ -171,6 +177,10 @@ func (o *Orchestrator) recoveryDelay(instID string) time.Duration {
 // recoverable re-reads everything that decides whether the instance should still serve: the
 // copy the event came with may be stale by the time the grace has passed.
 func (o *Orchestrator) recoverable(ctx context.Context, ev core.Instance, containerID string) (*core.Instance, string) {
+	return o.recoverableRun(ctx, ev, containerID, nil)
+}
+
+func (o *Orchestrator) recoverableRun(ctx context.Context, ev core.Instance, containerID string, own *activeRun) (*core.Instance, string) {
 	os := o.store.Org(ev.OrgID)
 	inst, err := os.Instance(ctx, ev.ID)
 	if err != nil {
@@ -184,7 +194,8 @@ func (o *Orchestrator) recoverable(ctx context.Context, ev core.Instance, contai
 	}
 	o.mu.Lock()
 	// Not o.inflight: a run leaves its serving instances marked after it ends.
-	busy := o.active[inst.ServiceID+"|"+inst.EnvironmentID] != nil || o.heldLocked(inst.ServiceID, inst.EnvironmentID)
+	ar := o.active[inst.ServiceID+"|"+inst.EnvironmentID]
+	busy := (ar != nil && ar != own) || o.heldLocked(inst.ServiceID, inst.EnvironmentID)
 	_, kept := o.kept[inst.ID]
 	o.mu.Unlock()
 	if busy || kept {
@@ -221,6 +232,9 @@ func (o *Orchestrator) recoverable(ctx context.Context, ev core.Instance, contai
 			return nil, "instances unavailable"
 		}
 		for _, x := range others {
+			if svc.VolumeOverlap && svc.Source.Type != core.SourceDatabase && x.DeploymentID == inst.DeploymentID {
+				continue
+			}
 			if x.ID != inst.ID && (x.State == core.InstanceStarting || x.State == core.InstanceHealthy || x.State == core.InstanceDraining) {
 				return nil, "another instance of the service holds its volumes"
 			}
@@ -231,9 +245,14 @@ func (o *Orchestrator) recoverable(ctx context.Context, ev core.Instance, contai
 
 // attemptRecovery runs one attempt and, when the start itself failed, arms the next one.
 func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, containerID string) {
+	ctx, release, own := o.claimRecovery(ctx, ev)
+	if release == nil {
+		return
+	}
+	defer release()
 	rctx, cancel := context.WithTimeout(ctx, o.cfg.RunTimeout)
 	defer cancel()
-	inst, why := o.recoverable(rctx, ev, containerID)
+	inst, why := o.recoverableRun(rctx, ev, containerID, own)
 	if inst == nil {
 		o.log.Debug("container recovery skipped", "instance", ev.ID, "reason", why)
 		return

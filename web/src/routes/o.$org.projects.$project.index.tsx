@@ -247,7 +247,7 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
             >
               {service.name}
             </Link>
-            <DeployStatusBadge status={status} className="relative z-10 -mt-0.5" />
+            <DeployStatusBadge runtimeStatus={st?.runtime_status} status={status} className="relative z-10 -mt-0.5" />
           </div>
           <SourceLine source={service.source} className="mt-0.5 flex" />
         </div>

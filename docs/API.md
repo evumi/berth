@@ -162,10 +162,15 @@ environments receive a code during migration; API identifiers remain unchanged.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances}]`, one entry per non-deleted environment (see below) |
+| GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances, runtime_status?}]`, one entry per non-deleted environment (see below) |
 | POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. Does not deploy. |
 | GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below). If a template bound this service to an existing database and created it a dedicated database/role (ARCHITECTURE "Template databases"), DELETE needs `?confirm=<service slug>` (422 `confirm` otherwise); the bound database itself is never deleted |
 | GET | `/orgs/{org}/services/{service}/check` | zero-downtime readiness hints, list of `{level: warn|info, code, message}` (codes below) |
+
+`instances` counts healthy live-deployment instances eligible for traffic. For services with
+an application port, `runtime_status` is `unhealthy` when none are available, or `degraded`
+when fewer than the configured replicas are available. It is omitted otherwise. `status`
+remains the historical latest deployment outcome; it must not be used as current readiness.
 
 **Deleting a service or a project** (ARCHITECTURE §17). In order: the service is marked
 deleting (no deployment is created or started for it any more; a `POST .../deployments` answers
@@ -442,7 +447,7 @@ ARCHITECTURE §6 has the rules. API clients can rely on these:
   answered. Quote it when reporting a problem; the request id matches the id on an error page.
 - `X-Berth-Error` names a platform error: `NOT_FOUND` (404), `DEPLOYMENT_NOT_READY` (503),
   `PREVIEW_SLEEPING` (503), `PREVIEW_PROTECTED` (401), `EDGE_UNAVAILABLE` (503),
-  `UPSTREAM_ERROR` (502), `UPSTREAM_TIMEOUT` (504). An application's own response never carries it.
+  `UPSTREAM_ERROR` (502), `UPSTREAM_TIMEOUT` (504), `REQUEST_RULES_UNAVAILABLE` (503). An application's own response never carries it.
 - Error pages are HTML by default. With `Accept: application/json` the body is
   `{"error":{"code","message","id"}}`.
 

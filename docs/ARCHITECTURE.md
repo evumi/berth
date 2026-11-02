@@ -297,13 +297,26 @@ previous live deployment once the new one is live.
    only if all of these hold: the instance is still healthy on that node with that container,
    its deployment is the live one with nothing newer queued or running, the service is not
    being deleted and is not a database cluster, the environment is active, and (for services
-   with volumes) no other instance holds the volumes. The agent inspects the container and
+   with volumes) no other instance holds the volumes, except explicitly allowed
+   same-deployment `volume_overlap` replicas. The agent inspects the container and
    starts it under the instance lock, and only when it exited and Docker is neither running
    nor restarting it. The fresh start re-arms Docker's restart manager. The panel makes at
    most 3 attempts per instance in 30 minutes, each waiting 4 times longer, then writes one
    timeline note and stops until a new deployment. An explicit `docker stop` of a serving
    instance is honoured and noted, never undone. Agents without `Hello.container_recovery`
    are never sent the command.
+   **Runtime health** (`runtime_health.go`). Every 15 seconds, bounded to four concurrent
+   service checks, the panel checks live application instances through agents advertising
+   `runtime_health_recovery`. Running is not readiness: failing checks withdraw the instance
+   (healthy lifecycle state, routing weight zero). After the configured startup window,
+   Berth rechecks and restarts an unhealthy process, using the existing recovery budget and
+   backoff. A Docker start never restores traffic; only successful health probes do. Agent
+   connection failures are unknown, not application failures. Recovery occupies the service's
+   deployment slot, so stop/delete waits for it and deployment cannot race it. Database cluster
+   members retain their own recovery. No-port workers retain process-exit recovery.
+   The API exposes current degradation separately from deployment history. Upgrade agents
+   before the panel; older agents reject health-aware recovery rather than silently ignoring it.
+
 4. **healthy**: the agent health-checks each instance until it passes `healthy_threshold` times
    in a row, or fails after `start_timeout` (or at once when the container exits; one Docker is
    restarting is still starting, and a crash loop exits after the last retry). Any instance
@@ -3509,3 +3522,12 @@ A converter may return `{event:"ignore"}` (no ref/commit) for unrelated provider
 the delivery is marked done and answered 200 without a deployment. Owners revoke an
 endpoint by deleting it, which also drops its replay hashes; listing returns metadata
 and the public path only, never the signing key.
+
+### Application error provenance
+
+Ordinary HTTP application domains use the edge proxy even without preview protection or a
+ toolbar. All known unhealthy backends yield the platform `DEPLOYMENT_NOT_READY` 503 page.
+Application responses, including 500/502/503/504, retain their original status and body.
+S3 domains keep their dedicated routing; older ingress agents without an edge retain legacy
+routing. Request-rule execution failures use `REQUEST_RULES_UNAVAILABLE` (503), while explicit
+script responses remain as configured.

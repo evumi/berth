@@ -14,8 +14,8 @@ import (
 
 var _ routing.EdgeSource = (*Gate)(nil)
 
-// EdgeInput decides which domains go through the edge: every domain of an environment whose
-// project protects it or shows the toolbar there. Each domain's environment, project and
+// EdgeInput decides which domains go through the edge: every ordinary application domain, so platform failures
+// are distinguishable from application HTTP error responses. Each domain's environment, project and
 // service are loaded through the domain's own org.
 func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.EdgeInput, error) {
 	revoked, err := g.c.Store.System().RevokedShareLinks(ctx, g.c.Now())
@@ -67,9 +67,6 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 			continue
 		}
 		protected, toolbar := p.Protected(env.Kind), p.ToolbarOn(env.Kind)
-		if !protected && !toolbar {
-			continue
-		}
 		mk := [3]string{d.OrgID, d.ServiceID, d.EnvironmentID}
 		meta, ok := metas[mk]
 		if !ok {

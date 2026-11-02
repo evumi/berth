@@ -205,6 +205,8 @@ export const zh = {
     cancelled: '已取消',
     none: '还没部署',
   },
+  runtimeStatus: { unhealthy: '应用不健康', degraded: '部分实例不健康' },
+  runtimeStatusHelp: '当前实例未通过健康检查；部署记录成功不代表应用当前可用。',
   statusHelp: {
     dispatching: '正在派发构建', waiting_runner: '等待构建运行器', artifact_ready: '镜像已就绪',
     queued: '在等前面的任务完成',

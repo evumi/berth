@@ -106,7 +106,7 @@ function ServiceLayout() {
           <div className="flex min-w-0 flex-col gap-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
               <h1 className="min-w-0 truncate text-3xl font-medium tracking-[-0.02em] text-title max-sm:text-2xl">{svc.name}</h1>
-              <DeployStatusBadge status={st?.status ?? 'none'} />
+              <DeployStatusBadge runtimeStatus={st?.runtime_status} status={st?.status ?? 'none'} />
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm text-description">
               <SourceLine source={svc.source} className="text-sm text-description [&_svg]:size-3.5" />

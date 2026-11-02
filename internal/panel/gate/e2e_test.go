@@ -244,7 +244,7 @@ func TestEndToEnd(t *testing.T) {
 	if resp, body := get(newClient(), tenant(w.prHost, "/open"), "text/html"); resp.StatusCode != 200 || !strings.Contains(body, "app /open") || !strings.Contains(body, edge.Snippet) {
 		t.Fatalf("unprotected: %d %q", resp.StatusCode, body)
 	}
-	// And toolbar off as well: the hostname leaves the edge for a direct Traefik route.
+	// And toolbar off as well: the hostname still uses the edge for platform error handling.
 	p.Toolbar.Previews = false
 	must(t, os.UpdateProject(ctx, p))
 	must(t, ref.RefreshRoutes(ctx))
@@ -261,10 +261,10 @@ func TestEndToEnd(t *testing.T) {
 	direct := false
 	for _, rt := range doc.HTTP.Routers {
 		if rt.Rule == "Host(`"+w.prHost+"`)" {
-			direct = strings.HasPrefix(rt.Service, "svc-")
+			direct = rt.Service == routing.EdgeService
 		}
 	}
 	if !direct {
-		t.Fatalf("pr-1 still routed through the edge:\n%s", sender.yaml)
+		t.Fatalf("pr-1 missing the platform edge route:\n%s", sender.yaml)
 	}
 }
