@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/evumi/berth/internal/agent/dbbrowse"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/audit"
@@ -88,7 +87,7 @@ func (s *server) runDatabaseQuery(ctx context.Context, w http.ResponseWriter, r 
 			return
 		}
 	}
-	if err = dbbrowse.ValidateQuery(body.SQL, write); err != nil {
+	if err = core.ValidateDatabaseQuery(body.SQL, write); err != nil {
 		s.writeError(w, r, invalid("sql", err.Error()))
 		return
 	}
@@ -185,8 +184,8 @@ func (s *server) runDatabaseQuery(ctx context.Context, w http.ResponseWriter, r 
 		}
 		return
 	}
-	var out dbbrowse.QueryResult
-	if len(result.Json) > 512<<10 || json.Unmarshal(result.Json, &out) != nil || out.Columns == nil || out.Rows == nil || len(out.Rows) > dbbrowse.QueryMaxRows || out.Mode != body.Mode {
+	var out core.DatabaseQueryResult
+	if len(result.Json) > 512<<10 || json.Unmarshal(result.Json, &out) != nil || out.Columns == nil || out.Rows == nil || len(out.Rows) > core.DatabaseQueryMaxRows || out.Mode != body.Mode {
 		if write {
 			unknown()
 		} else {

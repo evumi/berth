@@ -166,3 +166,17 @@ func (s *Service) ExecutorFor(d *Deployment) string {
 
 // ManualProductionDeploy reports whether pushes wait for a member before production deploys.
 func (s *Service) ManualProductionDeploy() bool { return s.ProductionDeploy == ProductionDeployManual }
+
+// IsCommitSHA accepts only full lowercase SHA-1 object IDs, not refs or abbreviated IDs.
+func IsCommitSHA(ref string) bool {
+	if len(ref) != 40 {
+		return false
+	}
+	for i := range len(ref) {
+		c := ref[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}

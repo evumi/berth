@@ -169,7 +169,7 @@ const themeIcon: Record<ThemePref, LucideIcon> = { light: Sun, dark: Moon, syste
 const ctlCls =
   'grid size-8 shrink-0 place-items-center rounded-full border border-border-light bg-surface text-subtitle shadow-xs transition-colors hover:bg-fill-weak hover:text-title [&_svg]:size-4'
 
-function ThemeToggle({ className }: { className?: string }) {
+export function ThemeToggle({ className }: { className?: string }) {
   const t = useT()
   const theme = useTheme()
   const ThemeIcon = themeIcon[theme]
@@ -186,7 +186,7 @@ function ThemeToggle({ className }: { className?: string }) {
   )
 }
 
-function LangToggle({ className }: { className?: string }) {
+export function LangToggle({ className }: { className?: string }) {
   const t = useT()
   const lang = useLang()
   return (

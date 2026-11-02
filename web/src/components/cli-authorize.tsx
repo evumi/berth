@@ -1,8 +1,9 @@
 import * as React from 'react'
+import { Tabs } from 'radix-ui'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
-  Box, Building2, CircleCheck, CircleX, Clock, Database, Eye, Globe, KeyRound, Laptop, Layers, Rocket, Server, ShieldCheck,
+  Box, Building2, ChevronDown, CircleCheck, CircleX, Clock, Database, Eye, Globe, KeyRound, Laptop, Layers, Rocket, Server, ShieldCheck,
   SquareTerminal, Table2, Terminal, Ticket, Timer, TriangleAlert, UserRound, type LucideIcon,
 } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
@@ -14,8 +15,9 @@ import {
 import { cn } from '@/lib/utils'
 import { errorText, relTime, useLang, useT } from '@/i18n'
 import { useCliAuthText } from '@/i18n/cli-auth'
-import { Logo, Mono, Segmented } from './common'
-import { AuthLayout, AuthSkeleton, useMe } from './shell'
+import { Lockup, Mono, Segmented } from './common'
+import { AuthLayout, AuthSkeleton, LangToggle, ThemeToggle, useMe } from './shell'
+import { TabCount, tabCls, tabListCls } from './ui/tabs'
 import { Button } from './ui/button'
 import { Chip } from './ui/badge'
 import { Checkbox, Field, Input, NativeSelect } from './ui/input'
@@ -75,7 +77,7 @@ export function CliAuthorizePage({ request, code }: { request?: string; code?: s
 
   const denyError = deny.error && !gone(deny.error) ? errorText(t, deny.error) : null
   return (
-    <AuthLayout wide={current.step === 'consent'}>
+    <CliLayout consent={current.step === 'consent'}>
       <div key={current.step} className="animate-reveal">
         {current.step === 'enter' && <EnterCode onFound={(view) => setPhase(viewPhase(view))} />}
         {current.step === 'confirm' && (
@@ -98,8 +100,19 @@ export function CliAuthorizePage({ request, code }: { request?: string; code?: s
         {current.step === 'denied' && <Denied browser={current.browser} />}
         {current.step === 'expired' && <Expired />}
       </div>
-    </AuthLayout>
+    </CliLayout>
   )
+}
+
+function CliLayout({ consent, children }: { consent: boolean; children: React.ReactNode }) {
+  if (!consent) return <AuthLayout>{children}</AuthLayout>
+  return <div className="min-h-dvh bg-bg">
+    <header className="mx-auto flex h-16 max-w-5xl items-center justify-between px-5 sm:px-8">
+      <Lockup />
+      <div className="flex items-center gap-2"><LangToggle /><ThemeToggle /></div>
+    </header>
+    <main className="mx-auto w-full max-w-5xl px-5 pb-8 pt-4 sm:px-8 sm:pt-7">{children}</main>
+  </div>
 }
 
 function Title({ step, title, children }: { step?: string; title: React.ReactNode; children?: React.ReactNode }) {
@@ -288,6 +301,9 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
   onApproved: (grant: CliGrant, redirect: string) => void
 }) {
   const c = useCliAuthText(), t = useT(), me = useMe()
+  const [tab, setTab] = React.useState('organizations')
+  // Radix moves focus programmatically; clear inherited keyboard rings on pointer selection.
+  const [keyboardTabs, setKeyboardTabs] = React.useState(true)
   const [orgs, setOrgs] = React.useState<ReadonlySet<string>>(() => new Set(defaultOrgs(view)))
   const [scopes, setScopes] = React.useState<ReadonlySet<string>>(() => new Set(defaultScopes(view)))
   const [ttl, setTtl] = React.useState<CliHighRiskTtl>(() => defaultTtl(view.high_risk_ttls))
@@ -298,6 +314,7 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
   const visible = visibleScopes(view)
   const risky = visible.filter((s) => s.high_risk)
   const asked = new Set(view.request.scopes)
+  const extraRequested = visible.filter((s) => scopes.has(s.name) && asked.has(s.name) && !s.default && !s.high_risk)
   const text = (s: CliScope) => c.scopeText[s.name] ?? { label: s.name, desc: '' }
 
   const approve = useMutation({
@@ -325,157 +342,102 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
 
   return (
     <>
-      <div className="mb-5 flex items-center gap-3" aria-hidden>
-        <span className="grid size-10 place-items-center rounded-[10px] bg-fill text-title"><Terminal className="size-5" strokeWidth={1.8} /></span>
-        <span className="flex gap-[3px] text-helper">{[0, 1, 2].map((i) => <span key={i} className="size-[3px] rounded-full bg-current" />)}</span>
-        <Logo className="size-10" />
-      </div>
-      <Title step={view.request.kind === 'device' ? c.step(2, 2) : undefined} title={c.consentTitle(view.client_name)}>
-        {(() => {
-          const [a, b, d] = c.consentSub(view.client_name, '\0', me.user.email)
-          const [pre, post] = a.split('\0')
-          return <>{pre}<b className="font-sans font-medium text-title">{device}</b>{post}<b className="font-sans font-medium text-title">{b}</b>{d}</>
-        })()}
-      </Title>
-
-      <section className="mt-7">
-        <SectionHead title={c.orgs}>
-          <span className="font-desc text-description tabular-nums">{orgs.size} / {view.orgs.length}</span>
-        </SectionHead>
-        <p className="mb-3 font-desc text-description">{c.orgsHint}</p>
-        {view.orgs.length ? (
-          <div className="divide-y divide-border-light overflow-hidden rounded-xl border border-border-light">
-            {view.orgs.map((o) => (
-              <Row
-                key={o.id}
-                icon={Building2}
-                checked={orgs.has(o.id)}
-                onChange={(on) => setOrgs(toggle(orgs, o.id, on))}
-                title={o.name}
-                desc={<Mono>{o.slug}</Mono>}
-                tail={<Chip>{t.roles[o.role]}</Chip>}
-              />
-            ))}
-          </div>
-        ) : (
-          <Callout>{c.noOrgs}</Callout>
-        )}
-      </section>
-
-      <section className="mt-7">
-        <SectionHead title={c.scopes}>
-          <Segmented<ScopePreset | ''>
-            size="sm"
-            aria-label={c.presets}
-            value={preset ?? ''}
-            onChange={(v) => v && applyPreset(v)}
-            options={[{ value: 'default', label: c.presetDefault }, { value: 'read', label: c.presetRead }]}
-          />
-        </SectionHead>
-        <p className="mb-3 font-desc text-description">{c.scopesHint}</p>
-        <div className="overflow-hidden rounded-xl border border-border-light">
-          {groupScopes(visible).map(({ group, scopes: list }, gi) => {
-            const Icon = GROUP_ICON[group]
-            return (
-              <div key={group} className={cn(gi > 0 && 'border-t border-border-light')}>
-                <div className="flex items-center gap-2 bg-fill-weak px-3.5 py-2 text-sm font-medium text-subtitle">
-                  <Icon className="size-4 text-description" strokeWidth={1.8} />
-                  {c.groups[group]}
-                </div>
-                <div className="divide-y divide-border-light border-t border-border-light">
-                  {list.map((s) => (
-                    <Row
-                      key={s.name}
-                      checked={scopes.has(s.name)}
-                      onChange={(on) => setScopes(toggle(scopes, s.name, on))}
-                      title={text(s).label}
-                      desc={text(s).desc}
-                      code={s.name}
-                      tail={<>
-                        {asked.has(s.name) && !s.default && <Chip dashed>{c.requested}</Chip>}
-                        <Chip>{s.read_only ? c.read : c.write}</Chip>
-                      </>}
-                    />
-                  ))}
-                </div>
-              </div>
-            )
-          })}
+      <div className="mb-5 flex items-start gap-3">
+        <span className="mt-1 grid size-10 shrink-0 place-items-center rounded-xl bg-fill text-title" aria-hidden><Terminal className="size-5" /></span>
+        <div className="min-w-0 break-words">
+          <Title step={view.request.kind === 'device' ? c.step(2, 2) : undefined} title={c.consentTitle(view.client_name)} />
+          <p className="mt-1 font-desc text-base text-description">{device} · {me.user.email}</p>
         </div>
-
-        {risky.length > 0 && (
-          <div className="mt-3 overflow-hidden rounded-xl border border-danger-line bg-danger-wash">
-            <div className="flex gap-2.5 p-3.5">
-              <TriangleAlert className="mt-0.5 size-4 shrink-0 text-danger-fg" strokeWidth={1.8} />
-              <div>
-                <div className="font-medium text-title">{c.highRisk}</div>
-                <div className="mt-0.5 font-desc text-description">{c.highRiskHint}</div>
-              </div>
-            </div>
-            <div className="divide-y divide-danger-line border-t border-danger-line">
-              {risky.map((s) => (
-                <Row
-                  key={s.name}
-                  danger
-                  icon={RISK_ICON[s.name] ?? TriangleAlert}
-                  checked={scopes.has(s.name)}
-                  onChange={(on) => setScopes(toggle(scopes, s.name, on))}
-                  title={text(s).label}
-                  desc={text(s).desc}
-                  code={s.name}
-                  tail={<>
-                    {asked.has(s.name) && <Chip dashed>{c.requested}</Chip>}
-                    {s.step_up && <Chip className="border-danger-border bg-danger-bg text-danger-fg">{c.needsPassword}</Chip>}
-                  </>}
-                />
-              ))}
-            </div>
-            {state.highRisk.length > 0 && (
-              <div className="grid gap-3 border-t border-danger-line p-3.5">
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <Field label={c.ttl} htmlFor="cli-ttl">
-                    <NativeSelect id="cli-ttl" value={ttl} onChange={(e) => setTtl(e.target.value as CliHighRiskTtl)}>
-                      {view.high_risk_ttls.map((v) => <option key={v} value={v}>{c.ttls[v] ?? v}</option>)}
-                    </NativeSelect>
-                  </Field>
-                  {state.stepUp && (
-                    <Field label={c.password} htmlFor="cli-password" error={pwError ? c.wrongPassword : undefined}>
-                      <Input
-                        id="cli-password"
-                        type="password"
-                        autoComplete="current-password"
-                        maxLength={1024}
-                        aria-invalid={pwError || undefined}
-                        value={password}
-                        onChange={(e) => {
-                          setPassword(e.target.value)
-                          if (pwError) approve.reset()
-                        }}
-                      />
-                    </Field>
-                  )}
-                </div>
-                <p className="font-desc text-xs text-helper">{c.ttlHint}</p>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
-
-      <p className="mt-3 font-desc text-description">
-        {!orgs.size ? c.pickOrg : !state.count ? c.pickScope : <>
-          {summary[0]}<b className="font-sans font-medium text-title">{summary[1]}</b>{summary[2]}<b className="font-sans font-medium text-title">{summary[3]}</b>
-          {state.highRisk.length ? <span className="text-danger-fg">{c.summaryRisk(state.highRisk.length, c.ttlAfter[ttl] ?? ttl)}</span> : c.summaryNoRisk}
-        </>}
-      </p>
-      {(errMsg || denyError) && <Callout tone="danger" className="mt-4">{errMsg ?? denyError}</Callout>}
-      <div className="mt-7 flex flex-col-reverse gap-3 sm:flex-row">
-        <Button size="xl" loading={denying} disabled={approve.isPending} onClick={onDeny}>{c.deny}</Button>
-        <Button variant="primary" size="xl" className="sm:flex-1" disabled={!state.canApprove || denying} loading={approve.isPending} onClick={() => approve.mutate()}>
-          {state.highRisk.length ? c.approveRisk(state.highRisk.length) : c.approve}
-        </Button>
       </div>
-      <Fine items={[{ icon: Timer, text: c.fineToken }, { icon: ShieldCheck, text: <GrantsLink parts={c.fineRevoke} /> }]} />
+
+      <div className="grid items-start gap-5 md:grid-cols-[minmax(0,1fr)_280px]">
+        <Tabs.Root value={tab} onValueChange={setTab} className="min-w-0 rounded-xl border border-border-light bg-surface">
+          <Tabs.List aria-label={c.tabsLabel} className={cn(tabListCls, 'gap-4 px-4')} onPointerDownCapture={() => setKeyboardTabs(false)} onKeyDownCapture={() => setKeyboardTabs(true)} onBlurCapture={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setKeyboardTabs(true) }}>
+            <Tabs.Trigger value="organizations" className={tabCls(tab === 'organizations', cn('outline-none', !keyboardTabs && 'focus-visible:shadow-none'))}>{c.orgs}<TabCount>{orgs.size}</TabCount></Tabs.Trigger>
+            <Tabs.Trigger value="permissions" className={tabCls(tab === 'permissions', cn('outline-none', !keyboardTabs && 'focus-visible:shadow-none'))}>{c.scopes}<TabCount>{state.count - state.highRisk.length}</TabCount></Tabs.Trigger>
+            {risky.length > 0 && <Tabs.Trigger value="risk" className={tabCls(tab === 'risk', cn('outline-none', !keyboardTabs && 'focus-visible:shadow-none'))}><TriangleAlert aria-hidden />{c.highRisk}<TabCount>{state.highRisk.length}</TabCount></Tabs.Trigger>}
+          </Tabs.List>
+
+          <Tabs.Content value="organizations" className="p-4 outline-none focus-visible:ring-2 focus-visible:ring-focus">
+            <p className="mb-3 font-desc text-sm text-description">{c.orgsHint}</p>
+            {view.orgs.length ? <div className="divide-y divide-border-light overflow-hidden rounded-lg border border-border-light">
+              {view.orgs.map((o) => <Row key={o.id} icon={Building2} checked={orgs.has(o.id)} onChange={(on) => setOrgs(toggle(orgs, o.id, on))} title={o.name} desc={<Mono>{o.slug}</Mono>} tail={<Chip>{t.roles[o.role]}</Chip>} />)}
+            </div> : <Callout>{c.noOrgs}</Callout>}
+            <details className="group mt-4 rounded-lg border border-border-light">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 p-3 text-sm font-medium text-title [&::-webkit-details-marker]:hidden">
+                {c.requestDetails}<ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" />
+              </summary>
+              <dl className="grid gap-3 border-t border-border-light p-3 text-sm">
+                {[{ label: c.client, value: view.client_name }, { label: c.device, value: device }, { label: c.ip, value: view.request.origin.ip || '—' }, { label: c.userAgent, value: view.request.origin.user_agent || '—' }].map(({ label, value }) => <div key={label}><dt className="text-description">{label}</dt><dd className="mt-0.5 break-words text-title">{value}</dd></div>)}
+              </dl>
+            </details>
+          </Tabs.Content>
+
+          <Tabs.Content value="permissions" className="p-4 outline-none focus-visible:ring-2 focus-visible:ring-focus">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <p className="font-desc text-sm text-description">{c.presets}</p>
+              <Segmented<ScopePreset | ''> size="sm" aria-label={c.presets} value={preset ?? ''} onChange={(v) => v && applyPreset(v)} options={[{ value: 'default', label: c.presetDefault }, { value: 'read', label: c.presetRead }]} />
+            </div>
+            <p className="mb-3 font-desc text-sm text-description">{c.scopesHint}</p>
+            <div className="divide-y divide-border-light overflow-hidden rounded-lg border border-border-light">
+              {groupScopes(visible).map(({ group, scopes: list }) => {
+                const Icon = GROUP_ICON[group]
+                return <details key={group} className="group">
+                  <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-3 text-sm font-medium text-title hover:bg-fill-weak [&::-webkit-details-marker]:hidden">
+                    <Icon className="size-4 shrink-0 text-description" />
+                    <span className="flex-1">{c.groups[group]}</span>
+                    <span className="text-xs tabular-nums text-description">{c.selectedCount(list.filter((s) => scopes.has(s.name)).length, list.length)}</span>
+                    <ChevronDown className="size-4 shrink-0 text-description transition-transform group-open:rotate-180" />
+                  </summary>
+                  <div className="divide-y divide-border-light border-t border-border-light">
+                    {list.map((s) => <Row key={s.name} checked={scopes.has(s.name)} onChange={(on) => setScopes(toggle(scopes, s.name, on))} title={text(s).label} desc={text(s).desc} code={s.name} tail={<>{asked.has(s.name) && !s.default && <Chip dashed>{c.requested}</Chip>}<Chip>{s.read_only ? c.read : c.write}</Chip></>} />)}
+                  </div>
+                </details>
+              })}
+            </div>
+          </Tabs.Content>
+
+          <Tabs.Content value="risk" className="p-4 outline-none focus-visible:ring-2 focus-visible:ring-focus">
+            <p className="mb-3 font-desc text-sm text-description">{c.highRiskHint}</p>
+            <div className="divide-y divide-danger-line overflow-hidden rounded-lg border border-danger-line bg-danger-wash">
+              {risky.map((s) => <Row key={s.name} danger icon={RISK_ICON[s.name] ?? TriangleAlert} checked={scopes.has(s.name)} onChange={(on) => setScopes(toggle(scopes, s.name, on))} title={text(s).label} desc={text(s).desc} code={s.name} tail={<>{asked.has(s.name) && <Chip dashed>{c.requested}</Chip>}{s.step_up && <Chip className="border-danger-border bg-danger-bg text-danger-fg">{c.needsPassword}</Chip>}</>} />)}
+            </div>
+          </Tabs.Content>
+        </Tabs.Root>
+
+        <aside className="min-w-0 space-y-4 md:sticky md:top-5" aria-label={c.review}>
+          <section className="rounded-xl border border-border-light bg-surface p-4">
+            <SectionHead title={c.review} />
+            <p className="mt-2 break-words font-desc text-sm text-description" aria-live="polite">
+              {!orgs.size ? c.pickOrg : !state.count ? c.pickScope : <>{summary[0]}<b className="font-sans font-medium text-title">{summary[1]}</b>{summary[2]}<b className="font-sans font-medium text-title">{summary[3]}</b>{!state.highRisk.length && c.summaryNoRisk}</>}
+            </p>
+            {extraRequested.length > 0 && <div className="mt-3 border-t border-border-light pt-3" aria-live="polite">
+              <p className="text-sm font-medium text-title">{c.extraRequested}</p>
+              <ul className="mt-2 list-inside list-disc text-sm text-subtitle">{extraRequested.map((s) => <li key={s.name}>{text(s).label}</li>)}</ul>
+            </div>}
+            {state.highRisk.length > 0 && <div className="mt-3 rounded-lg border border-danger-line bg-danger-wash p-3">
+              <p className="flex items-center gap-2 text-sm font-medium text-danger-fg"><TriangleAlert className="size-4 shrink-0" />{c.highRisk}</p>
+              <ul className="mt-2 list-inside list-disc text-sm text-title">{state.highRisk.map((s) => <li key={s.name}>{text(s).label}</li>)}</ul>
+              <Field className="mt-3" label={c.ttl} htmlFor="cli-ttl">
+                <NativeSelect id="cli-ttl" value={ttl} onChange={(e) => setTtl(e.target.value as CliHighRiskTtl)}>{view.high_risk_ttls.map((v) => <option key={v} value={v}>{c.ttls[v] ?? v}</option>)}</NativeSelect>
+              </Field>
+              {state.stepUp && <Field className="mt-3" label={c.password} htmlFor="cli-password" error={pwError ? c.wrongPassword : undefined}>
+                <Input id="cli-password" type="password" autoComplete="current-password" maxLength={1024} aria-invalid={pwError || undefined} value={password} onChange={(e) => { setPassword(e.target.value); if (pwError) approve.reset() }} />
+              </Field>}
+              <p className="mt-2 font-desc text-xs text-description">{c.ttlHint}</p>
+            </div>}
+            {(errMsg || denyError) && <Callout tone="danger" className="mt-3">{errMsg ?? denyError}</Callout>}
+            <div className="mt-4 flex flex-col gap-2">
+              <Button variant="primary" size="lg" className="w-full" disabled={!state.canApprove || denying} loading={approve.isPending} onClick={() => approve.mutate()}>{state.highRisk.length ? c.approveRisk(state.highRisk.length) : c.approve}</Button>
+              <Button size="lg" className="w-full" loading={denying} disabled={approve.isPending} onClick={onDeny}>{c.deny}</Button>
+            </div>
+          </section>
+          <details className="group rounded-lg border border-border-light">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 p-3 text-sm text-description [&::-webkit-details-marker]:hidden">{c.sessionDetails}<ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" /></summary>
+            <div className="space-y-2 border-t border-border-light p-3 font-desc text-xs text-description"><p>{c.fineToken}</p><p><GrantsLink parts={c.fineRevoke} /></p></div>
+          </details>
+        </aside>
+      </div>
     </>
   )
 }

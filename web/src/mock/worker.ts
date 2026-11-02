@@ -2,7 +2,7 @@ import * as F from './fixtures'
 import { enableD2 } from './d2'
 import type { Deployment, Service } from '@/lib/types'
 import { functionTemplate, sourceOf, validAppPath, validWorkerPath, type WorkerFile, type WorkerGitSource, type WorkerDocument, type WorkerVersion } from '@/lib/worker'
-import { blogAppFiles } from './worker-app'
+import { blogAppFiles, compactAppFiles } from './worker-app'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
 type Hooks = {
@@ -34,14 +34,19 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
     versions.set(project, source ? [] : [{ ...sourceOf(doc), revision: doc.revision, created_at: now() }])
     return doc
   }
-  if (flag('worker', 'off') === 'app') {
-    const doc = create('org_harbor', 'prj_shop', undefined, 'libsql', blogAppFiles)
+  if (['app', 'app-format'].includes(flag('worker', 'off'))) {
+    const doc = create('org_harbor', 'prj_shop', undefined, 'libsql', flag('worker', 'off') === 'app-format' ? compactAppFiles : blogAppFiles)
     const production = F.environments.find((e) => e.project_id === 'prj_shop' && e.kind === 'production')!
     F.deployments.unshift({ id: 'dep_functions_app', org_id: 'org_harbor', project_id: 'prj_shop', service_id: doc.service.id, environment_id: production.id, status: 'live', trigger: 'manual', commit_sha: doc.revision, image: 'berth/functions:mock', created_at: now() })
   } else if (flag('worker', 'off') !== 'off') {
     const doc = create('org_harbor', 'prj_shop', flag('worker', 'off') === 'git' ? { repo_url: 'https://github.com/acme/fullstack.git', branch: 'main', subdir: 'apps/web' } : undefined)
     const preview = F.environments.find((e) => e.project_id === 'prj_shop' && e.kind === 'preview' && e.name === 'preview' && e.status === 'active')!
     const scenario = flag('worker', 'off')
+    if (scenario === 'format-restore') {
+      doc.files[0] = { path: 'functions/hello.ts', content: 'export const GET=()=>({ok:true})' }
+      const current = { ...sourceOf(doc), revision: doc.revision, created_at: now() }
+      versions.set('prj_shop', [current, { ...sourceOf(current), revision: 'a'.repeat(64), created_at: '2026-10-27T08:00:00Z', files: [{ path: 'functions/hello.ts', content: 'export const GET = () => ({ ok: true })\n' }, ...current.files.slice(1)] }])
+    }
     if (scenario.startsWith('compare')) {
       const old: WorkerVersion = { database: 'sqlite', dependencies: {}, revision: 'a'.repeat(64), created_at: '2026-10-27T08:00:00Z', files: [{ path: 'functions/hello.ts', content: 'export const GET = () => ({ message: "published before" })\n' }, { path: 'lib/legacy.js', content: 'export const legacy = true\n' }, { path: 'lib/settings.json', content: '{"enabled":false}\n' }] }
       const published: WorkerVersion = { database: 'sqlite', dependencies: { zod: '^4.0.0' }, revision: 'b'.repeat(64), created_at: '2026-10-27T09:00:00Z', files: [{ path: 'functions/hello.ts', content: 'export const GET = () => ({ message: "published after" })\n' }, { path: 'lib/new.js', content: 'export const added = "new module"\n' }, { path: 'lib/settings.json', content: '{"enabled":true,"retries":2}\n' }] }

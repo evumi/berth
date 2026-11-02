@@ -1,0 +1,116 @@
+import { expect, test, type Page } from '@playwright/test'
+
+const consent = '/cli/authorize?request=req_browser'
+const tab = (page: Page, name: string) => page.getByRole('tab', { name: new RegExp(`^${name}`) })
+const scope = (page: Page, name: string) => page.getByRole('tabpanel').locator('label').filter({ has: page.getByText(name, { exact: true }) }).getByRole('checkbox')
+
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => { localStorage.setItem('berth_lang', 'en'); localStorage.setItem('berth_theme', 'light') })
+})
+
+test('compact consent keeps selections across accessible tabs and exposes all selected high-risk requirements', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto(consent)
+  await expect(page.getByRole('heading', { name: 'Authorize Berth CLI' })).toBeVisible()
+  await expect(tab(page, 'Organizations')).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('button', { name: 'Authorize', exact: true })).toBeInViewport()
+  await page.screenshot({ path: 'screenshots/cli-authorize-desktop.png', fullPage: true })
+  await tab(page, 'Organizations').focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(tab(page, 'Permissions')).toHaveAttribute('aria-selected', 'true')
+  await expect.poll(() => tab(page, 'Permissions').evaluate((el) => getComputedStyle(el).boxShadow)).not.toBe('none')
+  await tab(page, 'High-risk').click()
+  await expect(tab(page, 'High-risk')).toHaveCSS('outline-style', 'none')
+  await expect.poll(() => tab(page, 'High-risk').evaluate((el) => getComputedStyle(el).boxShadow)).not.toContain('inset')
+  await tab(page, 'Permissions').click()
+  const group = page.getByRole('tabpanel').locator('details').filter({ has: page.locator('summary').filter({ hasText: 'Projects & services' }) })
+  await expect(group).not.toHaveAttribute('open', '')
+  await group.locator('summary').click()
+  await scope(page, 'Change projects').uncheck()
+  await tab(page, 'High-risk').click()
+  await scope(page, 'Container terminal').check()
+  const review = page.getByRole('complementary', { name: 'Review access' })
+  await expect(review.getByText('Container terminal', { exact: true })).toBeVisible()
+  await expect(review.getByLabel('Confirm password')).toBeVisible()
+  await expect(review.getByRole('button', { name: 'Authorize with 1 high-risk' })).toBeDisabled()
+  await tab(page, 'Organizations').click()
+  await expect(review.getByLabel('Confirm password')).toBeVisible()
+  await review.getByLabel('Confirm password').fill('password')
+  await expect(review.getByRole('button', { name: 'Authorize with 1 high-risk' })).toBeEnabled()
+  await tab(page, 'Permissions').click()
+  await group.locator('summary').click()
+  await expect(scope(page, 'Change projects')).not.toBeChecked()
+  await expect(review.getByText('Container terminal', { exact: true })).toBeVisible()
+})
+
+test('requested nondefault permissions are named on the initial review and update when deselected', async ({ page }) => {
+  await page.goto('/cli/authorize')
+  await expect(page.getByLabel('Device code')).toBeVisible()
+  // Change only this test's request response; the real scope catalog and selection logic stay intact.
+  await page.evaluate(async () => {
+    const path = '/src/lib/api.ts'
+    const { api } = await import(path)
+    const lookup = api.cliDevice
+    api.cliDevice = async (code: string) => {
+      const view = await lookup(code)
+      return { ...view, request: { ...view.request, scopes: ['account:read', 'org:admin', 'projects:delete', 'terminal'] } }
+    }
+  })
+  await page.getByLabel('Device code').fill('BCDF-GHJK')
+  await page.getByRole('button', { name: 'Continue', exact: true }).click()
+  await page.getByRole('button', { name: 'Codes match, continue' }).click()
+  await expect(tab(page, 'Organizations')).toHaveAttribute('aria-selected', 'true')
+  const review = page.getByRole('complementary', { name: 'Review access' })
+  await expect(review.getByText('Additional CLI permissions selected', { exact: true })).toBeVisible()
+  await expect(review.getByText('Manage organizations', { exact: true })).toBeVisible()
+  await expect(review.getByText('Delete projects', { exact: true })).toBeVisible()
+  await expect(review.getByText('Container terminal', { exact: true })).toHaveCount(0)
+  await expect(review.getByText('View account', { exact: true })).toHaveCount(0)
+  await tab(page, 'Permissions').click()
+  await page.getByRole('tabpanel').locator('summary').filter({ hasText: 'Projects & services' }).click()
+  await scope(page, 'Delete projects').uncheck()
+  await tab(page, 'Organizations').click()
+  await expect(review.getByText('Delete projects', { exact: true })).toHaveCount(0)
+  await expect(review.getByText('Manage organizations', { exact: true })).toBeVisible()
+  await tab(page, 'Permissions').click()
+  await page.getByRole('tabpanel').locator('summary').filter({ hasText: 'Account & organizations' }).click()
+  await scope(page, 'Manage organizations').uncheck()
+  await expect(review.getByText('Additional CLI permissions selected', { exact: true })).toHaveCount(0)
+  expect(await page.evaluate(() => (window as any).__berthMock.requests.filter((r: { method: string }) => r.method === 'POST'))).toHaveLength(0)
+})
+
+test('device approval keeps password validation and expired requests retain recovery', async ({ page }) => {
+  await page.goto('/cli/authorize?code=BCDF-GHJK')
+  await expect(page.getByRole('heading', { name: 'Check the code in your terminal' })).toBeVisible()
+  await page.getByRole('button', { name: 'Codes match, continue' }).click()
+  await tab(page, 'High-risk').click()
+  await scope(page, 'Container terminal').check()
+  await page.getByLabel('Confirm password').fill('wrong-password')
+  await page.getByRole('button', { name: 'Authorize with 1 high-risk' }).click()
+  await expect(page.getByText('Wrong password.', { exact: true })).toBeVisible()
+  await page.getByLabel('Confirm password').fill('password')
+  await page.getByRole('button', { name: 'Authorize with 1 high-risk' }).click()
+  await expect(page.getByRole('heading', { name: 'Berth CLI authorized' })).toBeVisible()
+  await page.goto('/cli/authorize?request=missing_request')
+  await expect(page.getByRole('heading', { name: 'Request expired' })).toBeVisible()
+  await expect(page.locator('pre')).toContainText('berth auth login')
+})
+
+test('login returns to the original browser request and mobile tabs do not overflow', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await page.addInitScript(() => { if (!sessionStorage.getItem('berth_mock')) sessionStorage.setItem('berth_mock', 'loggedout') })
+  await page.goto(consent)
+  await expect(page).toHaveURL(/\/login\?next=/)
+  expect(new URL(page.url()).searchParams.get('next')).toBe(consent)
+  await page.locator('#email').fill('lin@example.com')
+  await page.locator('#password').fill('password')
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(page).toHaveURL(/\/cli\/authorize\?request=req_browser$/)
+  await expect(page.getByRole('heading', { name: 'Authorize Berth CLI' })).toBeVisible()
+  for (const name of ['Organizations', 'Permissions', 'High-risk', 'Organizations']) {
+    await tab(page, name).click()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  }
+  await expect(page.getByRole('button', { name: 'Authorize', exact: true })).toBeInViewport()
+  await page.screenshot({ path: 'screenshots/cli-authorize-mobile.png', fullPage: true })
+})

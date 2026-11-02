@@ -52,9 +52,26 @@ export function workerTypeFiles(): Record<string, string> {
 }
 
 export function workerTypesPlugin(): Plugin {
+  let build = false
   return {
     name: 'berth:worker-language-types',
-    resolveId(source) { if (source === 'virtual:worker-language-types') return '\0berth:worker-language-types' },
-    load(id) { if (id === '\0berth:worker-language-types') return `export default ${JSON.stringify(workerTypeFiles())}` },
+    configResolved(config) { build = config.command === 'build' },
+    resolveId(source) {
+      if (source === 'virtual:worker-language-types') return '\0berth:worker-language-types'
+      if (source === 'virtual:worker-language-types-loader') return '\0berth:worker-language-types-loader'
+    },
+    load(id) {
+      if (id === '\0berth:worker-language-types') return `export default ${JSON.stringify(workerTypeFiles())}`
+      if (id !== '\0berth:worker-language-types-loader') return
+      // Dev and tests inline the declarations. A build ships them as their own hashed asset so the
+      // Worker script holds only the compiler and fetches ~7 MB of text once an editor opens.
+      if (!build) return `export default async () => (await import('virtual:worker-language-types')).default`
+      const ref = this.emitFile({ type: 'asset', name: 'worker-types.json', source: JSON.stringify(workerTypeFiles()) })
+      return `export default async () => {
+  const response = await fetch(import.meta.ROLLUP_FILE_URL_${ref}, { credentials: 'same-origin' })
+  if (!response.ok) throw new Error('editor declarations: HTTP ' + response.status)
+  return response.json()
+}`
+    },
   }
 }

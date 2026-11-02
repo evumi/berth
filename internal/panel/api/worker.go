@@ -15,7 +15,6 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
-	"github.com/evumi/berth/internal/gitsrc"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/workers"
 	"github.com/evumi/berth/internal/workerbundle"
@@ -345,7 +344,7 @@ func (s *server) deployWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The agent checks out only full commit ids, and builds record the full SHA for promotion.
-	if req.Ref != "" && !gitsrc.IsCommitSHA(req.Ref) {
+	if req.Ref != "" && !core.IsCommitSHA(req.Ref) {
 		s.writeError(w, r, invalid("ref", "ref must be a full commit SHA (40 lowercase hex characters)"))
 		return
 	}

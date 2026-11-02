@@ -4,6 +4,7 @@ import viteReact from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { fileURLToPath, URL } from 'node:url'
 import { workerTypesPlugin } from './scripts/worker-types'
+import { formatterAssetsPlugin } from './scripts/formatter-assets'
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url))
 
@@ -67,7 +68,7 @@ function diffsWithoutShiki(): Plugin {
 // The panel serves the built SPA itself, so the build only needs the static shell + assets
 // (dist/client). Nothing from dist/server is used at runtime.
 export default defineConfig({
-  worker: { format: 'es', plugins: () => [workerTypesPlugin()] },
+  worker: { format: 'es', plugins: () => [workerTypesPlugin(), formatterAssetsPlugin()] },
   resolve: {
     alias: [
       { find: '@', replacement: here('./src') },
@@ -105,6 +106,7 @@ export default defineConfig({
   plugins: [
     routeLazyRecovery(),
     workerTypesPlugin(),
+    formatterAssetsPlugin(),
     diffsStyleNonce(),
     diffsWithoutShiki(),
     tanstackStart({

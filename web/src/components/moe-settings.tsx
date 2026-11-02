@@ -118,10 +118,13 @@ function ScriptPanel({ org, project, kind, owner, settings }: { org: string; pro
   const shown = examples.find(e => e.id === example) ?? first
   const [name, setName] = React.useState(t.examples[first.id] ?? t.defaultName[kind])
   const [source, setSource] = React.useState(first.source)
+  const formatting = React.useRef<AbortController | null>(null)
+  const [formatPending, setFormatPending] = React.useState(false)
   const [input, setInput] = React.useState(pretty(first.input))
   const [result, setResult] = React.useState<string>()
   const [confirmOff, setConfirmOff] = React.useState(false)
   const [view, setView] = React.useState<'docs' | 'examples' | 'editor' | 'versions'>(() => owner && settings.versions.some(v => v.kind === kind) ? 'editor' : 'docs')
+  React.useEffect(() => () => { formatting.current?.abort() }, [source, org, project, kind, view])
   const binding = settings.bindings.find(b => b.kind === kind)
   const versions = settings.versions.filter(v => v.kind === kind)
   const active = binding?.version_id ? versions.find(v => v.id === binding.version_id) : undefined
@@ -156,7 +159,18 @@ function ScriptPanel({ org, project, kind, owner, settings }: { org: string; pro
     onError: e => toastError(T, e),
   })
   const format = async () => {
-    try { const { formatScript } = await import('@/lib/moe-format'); setSource(await formatScript(source)) } catch (e) { toastError(T, e) }
+    formatting.current?.abort()
+    const request = new AbortController()
+    formatting.current = request
+    setFormatPending(true)
+    try {
+      const { formatScript } = await import('@/lib/worker-language/client')
+      const formatted = await formatScript(source, request.signal)
+      if (!request.signal.aborted) setSource(current => current === source ? formatted : current)
+    } catch (e) { if (!request.signal.aborted) toastError(T, e) }
+    finally {
+      if (formatting.current === request) { formatting.current = null; setFormatPending(false) }
+    }
   }
   const load = (code: string, title: string, sample?: unknown) => {
     setSource(code); setName(title); setResult(undefined)
@@ -213,7 +227,7 @@ function ScriptPanel({ org, project, kind, owner, settings }: { org: string; pro
     {view === 'editor' && <div className="flex flex-col gap-4">
       {owner && <Field label={t.editor.name} htmlFor={nameId}><Input id={nameId} value={name} maxLength={100} onChange={e => setName(e.target.value)} /></Field>}
       <CodeEditor title={t.editor.source} filename={`${kind}.js`} language="javascript" value={source} onChange={setSource} readOnly={!owner} minLines={10} maxLines={28}
-        headerActions={owner && <Button size="xs" onClick={() => void format()}>{t.editor.format}</Button>} />
+        headerActions={owner && <Button size="xs" loading={formatPending} onClick={() => void format()}>{t.editor.format}</Button>} />
       {owner && <>
         <CodeEditor title={t.editor.testInput} filename="input.json" language="json" value={input} onChange={setInput} minLines={4} maxLines={16}
           headerActions={<Button size="xs" onClick={() => { try { setInput(pretty(JSON.parse(input))) } catch { toast(t.editor.invalidJSON, 'danger') } }}>{t.editor.format}</Button>} />

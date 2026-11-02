@@ -1,5 +1,5 @@
 // Package webui serves the embedded single-page app built from web/ (`make web` copies
-// web/dist/client into dist/ here).
+// web/dist/client into dist/ here). Only the precompressed pack is embedded.
 package webui
 
 import (
@@ -14,10 +14,10 @@ import (
 	"path"
 	"regexp"
 	"strings"
-	"time"
+	"sync"
 )
 
-//go:embed all:dist
+//go:embed all:dist/packed
 var embedded embed.FS
 
 // Shell file names, in preference order. TanStack Start's SPA mode writes _shell.html; a plain
@@ -41,12 +41,14 @@ var noncePlaceholder = []byte("__BERTH_CSP_NONCE__")
 
 // Handler serves the embedded build.
 func Handler() http.Handler {
-	sub, err := fs.Sub(embedded, "dist")
+	sub, err := fs.Sub(embedded, "dist/packed")
 	if err != nil {
 		// Unreachable: the embed directive guarantees dist exists.
 		panic(err)
 	}
-	return New(sub)
+	h := New(sub).(*handler)
+	h.immutableAssets = true
+	return h
 }
 
 // New serves an SPA from fsys: real files as static assets, every other non-API path as the
@@ -54,7 +56,7 @@ func Handler() http.Handler {
 func New(fsys fs.FS) http.Handler {
 	var shell []byte
 	for _, name := range shellNames {
-		if b, err := fs.ReadFile(fsys, name); err == nil {
+		if b, err := readIdentity(fsys, name); err == nil {
 			shell = b
 			break
 		}
@@ -64,14 +66,18 @@ func New(fsys fs.FS) http.Handler {
 		shell:     shell,
 		scriptSrc: scriptSources(shell),
 		hasNonce:  bytes.Contains(shell, noncePlaceholder),
+		formatter: newFormatterAssets(),
 	}
 }
 
 type handler struct {
-	fsys      fs.FS
-	shell     []byte
-	scriptSrc string
-	hasNonce  bool // the shell carries noncePlaceholder
+	immutableAssets bool
+	assets          sync.Map
+	fsys            fs.FS
+	shell           []byte
+	scriptSrc       string
+	hasNonce        bool // the shell carries noncePlaceholder
+	formatter       *formatterAssets
 }
 
 var (
@@ -135,6 +141,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if h.serveFormatter(w, r) {
+		return
+	}
 	p := path.Clean("/" + r.URL.Path)
 	if p == "/api" || strings.HasPrefix(p, "/api/") {
 		// API routes are mounted elsewhere; never answer them with HTML.
@@ -144,15 +153,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(p, "/")
 
 	if name != "" && !isShell(name) {
-		if data, err := fs.ReadFile(h.fsys, name); err == nil {
-			h.setSecurityHeaders(w, r, "")
-			if strings.HasPrefix(name, "assets/") {
-				// Vite puts a content hash in every file name under assets/.
-				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			} else {
-				w.Header().Set("Cache-Control", "no-cache")
-			}
-			http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+		// Sidecars and build metadata are not public paths. In particular the compressed shell
+		// must never bypass nonce replacement by being requested directly.
+		if strings.HasSuffix(name, ".gz") || strings.HasPrefix(name, ".") {
+			http.NotFound(w, r)
+			return
+		}
+		if h.serveAsset(w, r, name) {
 			return
 		}
 		// A missing file that looks like an asset is a real 404, not a client route.

@@ -1,7 +1,7 @@
 import * as React from 'react'
-import { Compartment, EditorState } from '@codemirror/state'
+import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state'
 import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view'
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
+import { defaultKeymap, history, historyKeymap, indentWithTab, invertedEffects, isolateHistory } from '@codemirror/commands'
 import { bracketMatching, foldGutter, indentOnInput } from '@codemirror/language'
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete'
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
@@ -12,10 +12,23 @@ import { forceLinting } from '@codemirror/lint'
 import { useResolvedTheme } from '@/lib/theme'
 import { createWorkerLanguageClient, type LanguageStatus, type WorkerLanguageClient } from '@/lib/worker-language/client'
 import type { LanguageDeclaration, LanguageDefinition, LanguageProject } from '@/lib/worker-language/protocol'
+import type { SourceProvenance } from '@/lib/worker-format'
 import { fileLanguage } from '@/lib/worker'
 import { languageExtensions } from './language'
 import { useWorkerText } from './text'
 import { workerHighlights } from './highlights'
+
+export const setSourceProvenance = StateEffect.define<SourceProvenance | undefined>()
+export const sourceProvenanceField = StateField.define<SourceProvenance | undefined>({
+  create: () => undefined,
+  update: (value, transaction) => {
+    for (const effect of transaction.effects) if (effect.is(setSourceProvenance)) value = effect.value
+    return value
+  },
+})
+export const sourceProvenanceHistory = invertedEffects.of(transaction =>
+  transaction.effects.some(effect => effect.is(setSourceProvenance))
+    ? [setSourceProvenance.of(transaction.startState.field(sourceProvenanceField))] : [])
 
 const theme = EditorView.theme({
   '&': { height: '100%', fontSize: '13px', backgroundColor: 'var(--color-surface)', color: 'var(--color-body)' },
@@ -40,9 +53,9 @@ const theme = EditorView.theme({
 
 // An app's packages are not installed in the browser, so the platform's type service would flag
 // every import. Apps get highlighting only; the build is their type check.
-export function WorkerEditor({ projectKey, plain = false, source, target, onNavigate, path, value, onChange, onSave, readOnly, label, onCursor }: {
+export function WorkerEditor({ projectKey, plain = false, source, target, onNavigate, path, value, provenance, onChange, onSave, readOnly, label, onCursor }: {
   projectKey: string; plain?: boolean; source: LanguageProject; target?: LanguageDefinition; onNavigate: (target: LanguageDefinition, declaration?: LanguageDeclaration) => void
-  path: string; value: string; onChange: (value: string) => void; onSave: () => void; readOnly: boolean; label: string
+  path: string; value: string; provenance?: SourceProvenance; onChange: (value: string, provenance: SourceProvenance | undefined) => void; onSave: () => void; readOnly: boolean; label: string
   onCursor?: (line: number, column: number) => void
 }) {
   const host = React.useRef<HTMLDivElement>(null)
@@ -55,8 +68,8 @@ export function WorkerEditor({ projectKey, plain = false, source, target, onNavi
   const client = React.useRef<WorkerLanguageClient | null>(null)
   const [status, setStatus] = React.useState<LanguageStatus>('loading')
   const [attempt, setAttempt] = React.useState(0)
-  const latest = React.useRef({ onChange, onSave, onCursor, onNavigate, value, readOnly, label, scheme, source, text: w })
-  latest.current = { onChange, onSave, onCursor, onNavigate, value, readOnly, label, scheme, source, text: w }
+  const latest = React.useRef({ onChange, onSave, onCursor, onNavigate, value, provenance, readOnly, label, scheme, source, text: w })
+  latest.current = { onChange, onSave, onCursor, onNavigate, value, provenance, readOnly, label, scheme, source, text: w }
   const stateKey = `${projectKey}/${path}`
   const previousSource = React.useRef(source)
 
@@ -90,6 +103,7 @@ export function WorkerEditor({ projectKey, plain = false, source, target, onNavi
     const state = states.current.get(stateKey) ?? EditorState.create({
       doc: current.value,
       extensions: [
+        sourceProvenanceField.init(() => current.provenance), sourceProvenanceHistory,
         lineNumbers(), highlightActiveLineGutter(), foldGutter(), history(), drawSelection(), indentOnInput(), bracketMatching(),
         closeBrackets(), ...(!typed ? [autocompletion()] : [languageExtensions(path, () => client.current, (target) => {
           if (!target.readOnly) { latest.current.onNavigate(target); return }
@@ -107,7 +121,7 @@ export function WorkerEditor({ projectKey, plain = false, source, target, onNavi
         EditorView.contentAttributes.of({ 'aria-label': current.label, 'data-testid': 'worker-code-editor', 'aria-multiline': 'true' }),
         EditorView.cspNonce.of(getNonce() ?? ''),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) latest.current.onChange(update.state.doc.toString())
+          if (update.docChanged || update.startState.field(sourceProvenanceField) !== update.state.field(sourceProvenanceField)) latest.current.onChange(update.state.doc.toString(), update.state.field(sourceProvenanceField))
           if (update.docChanged || update.selectionSet) {
             const pos = update.state.selection.main.head
             const line = update.state.doc.lineAt(pos)
@@ -118,14 +132,14 @@ export function WorkerEditor({ projectKey, plain = false, source, target, onNavi
     })
     const editor = new EditorView({ state, parent: host.current })
     view.current = editor
-    if (editor.state.doc.toString() !== current.value) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: current.value } })
+    syncSource(editor, current.value, current.provenance)
     return () => { if (latest.current.source.files.some((file) => file.path === path)) states.current.set(stateKey, editor.state); editor.destroy(); view.current = null }
   }, [path, stateKey])
 
   React.useEffect(() => {
     const editor = view.current
-    if (editor && editor.state.doc.toString() !== value) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value } })
-  }, [value, path])
+    if (editor) syncSource(editor, value, provenance)
+  }, [value, provenance, path])
   React.useEffect(() => {
     view.current?.dispatch({ effects: [access.current.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]), appearance.current.reconfigure(EditorView.theme({}, { dark: scheme === 'dark' }))] })
   }, [readOnly, scheme, path])
@@ -139,4 +153,14 @@ export function WorkerEditor({ projectKey, plain = false, source, target, onNavi
     editor.focus()
   }, [target, path])
   return <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"><div ref={host} className="min-h-0 min-w-0 flex-1 overflow-hidden" /><div className="flex h-6 shrink-0 items-center gap-2 border-t border-border-light px-3 text-[10px] text-helper" data-testid="worker-language-status" role="status">{plain ? <span className="truncate" title={w.appTypes}>{w.appTypes}</span> : <><span>{status === 'loading' ? w.typesLoading : status === 'failed' ? w.typesFailed : w.typesReady}</span>{status === 'failed' ? <button className="text-info-fg hover:underline" onClick={() => setAttempt((attempt) => attempt + 1)}>{w.retry}</button> : <><span className="hidden truncate sm:inline" title={w.importNavigation}>{w.importNavigation}</span><span className="ml-auto truncate" title={w.typesBoundary}>{w.typesScope}</span></>}</>}</div></div>
+}
+
+function syncSource(editor: EditorView, value: string, provenance: SourceProvenance | undefined) {
+  const changed = editor.state.doc.toString() !== value
+  const provenanceChanged = editor.state.field(sourceProvenanceField) !== provenance
+  if (changed || provenanceChanged) editor.dispatch({
+    changes: changed ? { from: 0, to: editor.state.doc.length, insert: value } : undefined,
+    effects: provenanceChanged ? setSourceProvenance.of(provenance) : undefined,
+    annotations: isolateHistory.of('full'),
+  })
 }

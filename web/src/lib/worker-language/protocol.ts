@@ -17,4 +17,10 @@ export interface LanguageResults {
 }
 export type LanguageOperation = keyof LanguageResults
 export interface LanguageRequest { id: number; revision: number; operation: LanguageOperation; path: string; position: number; name?: string; project?: LanguageProject }
-export type LanguageResponse = { id: number; revision: number; result?: LanguageResults[LanguageOperation]; error?: true } | { ready: true }
+export type LanguageResponse = { id: number; revision: number; result?: LanguageResults[LanguageOperation]; error?: true } | LanguageStartup
+export type LanguageStartup = { ready: true } | { failed: true }
+
+// The same Worker entry, started under this name, loads only the local formatter.
+export const FORMAT_WORKER = 'berth-format'
+export type FormatRequest = { id: number; source: string; path?: string } | { id: number; files: SourceFile[] }
+export type FormatResponse = { id: number; formatted: string } | { id: number; files: SourceFile[] } | { id: number; file: SourceFile } | { id: number; error: true }

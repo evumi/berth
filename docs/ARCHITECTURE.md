@@ -81,6 +81,32 @@ tokens and falls back to plain text when a language is unsupported or the engine
 Syntax colouring does not replace each editor's parsing, validation or secret-masking rules.
 Terminals retain their terminal emulator; live log streams retain their log renderer.
 
+Code formatting runs locally in a browser Worker using optional Prettier modules. Production
+builds embed only the fixed-version integrity manifest, not Prettier or its parser code. The
+panel serves `/assets/vendor/prettier-<version>/…` from an exact file allowlist, downloading
+missing files from the pinned jsDelivr package and checking their byte length and SHA-256
+before serving them. Redirects are disabled; downloads have bounded concurrency and timeouts,
+a failure cooldown, and a memory cache bounded by the allowlist. Restarting the panel clears
+this cache. Browser imports remain same-origin under the existing CSP; tenant source is never
+uploaded for formatting. An unavailable formatter, unsupported file or parse error leaves the
+original source editable. Development uses the installed package instead of remote downloads.
+
+Editors keep saved raw source, the initially formatted baseline, and the current draft separate.
+Opening or formatting the initial display does not mark a file dirty or save it. Initial formatting
+has a one-second total budget: completed files keep their formatted display and the rest remain
+editable as saved, with no late formatting applied. Explicit saves preserve the original bytes of
+untouched files; each file's raw/display provenance moves with renames and participates in editor
+undo/redo. Restoring a historical version preserves that version's raw source even when it matches
+the current formatted display, and undoing the restore recovers the earlier provenance.
+Asynchronous formatting cannot replace newer edits.
+Language-service declarations load as a separate hashed asset only when needed. Web builds retain
+ordinary assets for development/preview and generate a packed asset directory; the panel embeds
+that directory alone and negotiates gzip. For embedded assets it caches representation sizes and
+ETags, so subsequent HEAD and matching conditional requests do not decompress or hash bodies
+again. Identity bodies are decompressed only for responses that need them and are not retained
+in the handler cache. Directory-backed previews read a fresh response snapshot instead, keeping
+metadata and body consistent when files are replaced.
+
 ## 2. Tenancy model
 
 ```

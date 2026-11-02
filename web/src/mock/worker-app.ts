@@ -14,3 +14,18 @@ export const blogAppFiles: WorkerFile[] = [
   { path: 'drizzle/0000_init.sql', content: 'CREATE TABLE `posts` (\n  `id` integer PRIMARY KEY NOT NULL,\n  `title` text NOT NULL\n);\n' },
   { path: 'src/styles.css', content: 'main {\n  max-width: 42rem;\n  margin: 0 auto;\n}\n' },
 ]
+
+// Compact inputs exercise presentation formatting without replacing their saved source bytes.
+export const compactAppFiles: WorkerFile[] = [
+  ...blogAppFiles.filter(file => !['package.json', 'tsconfig.json', 'README.md', 'src/styles.css'].includes(file.path)),
+  { path: 'package.json', content: '{"name":"format-fixture","scripts":{"build":"vite build"}}' },
+  { path: 'numbers.json', content: '{"large":9007199254740993,"enabled":true}' },
+  { path: 'tsconfig.json', content: '{/* keep config comment */"compilerOptions":{"strict":true,},}' },
+  { path: 'settings.jsonc', content: '{// keep comment\n"enabled":true,}' },
+  { path: 'src/styles.css', content: 'main{color:red;margin:0}' },
+  { path: 'theme.scss', content: '$color:red;.box{color:$color;&:hover{color:blue}}' },
+  { path: 'index.html', content: '<main><h1>Title</h1><p>Hello</p></main>' },
+  { path: 'README.md', content: '#    Title\n\n-   first\n-   second\n' },
+  { path: 'config.yaml', content: 'items: [first,second]\n' },
+  { path: 'invalid.json', content: '{"broken":}' },
+]

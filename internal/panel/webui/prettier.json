@@ -1,0 +1,37 @@
+{
+  "version": "3.9.10",
+  "files": {
+    "standalone.mjs": {
+      "size": 81957,
+      "sha256": "f1768fc437f0889f1548ec9d5d58c4ddea61f02e3dc85f9c3e371573465e770e"
+    },
+    "plugins/babel.mjs": {
+      "size": 318232,
+      "sha256": "b97b31d647e6a31e62fd2d69b02b28f257c4f7511b037d2a277138a83ef8f7d7"
+    },
+    "plugins/estree.mjs": {
+      "size": 212021,
+      "sha256": "a4c6f661c2a70ca8f02ae065324da643ef850026d0424c34e2f0b5ffdb7be066"
+    },
+    "plugins/typescript.mjs": {
+      "size": 901158,
+      "sha256": "9e38df010db02c605c6dbd96d0e0fe12dcf4b88a652bd2f387cf4be8b270523f"
+    },
+    "plugins/postcss.mjs": {
+      "size": 159749,
+      "sha256": "1a3c77bd44bf3ff5d8a0b87d312fe54594d112315d786a2eb10cab3a7e4e1bfa"
+    },
+    "plugins/html.mjs": {
+      "size": 168771,
+      "sha256": "fa6ec8d1b49cf5573863b34754e532203b165303ea04caaf328f54a12433c65d"
+    },
+    "plugins/markdown.mjs": {
+      "size": 293233,
+      "sha256": "dcf75e45faa68518c7eec0201727fbceb767d291a1d531d8944bb2299109b980"
+    },
+    "plugins/yaml.mjs": {
+      "size": 142826,
+      "sha256": "445ab91b88ba6d90495e59ecf59d4bf6bea5b8c5b9e964961d1280dc2fbcb0e2"
+    }
+  }
+}

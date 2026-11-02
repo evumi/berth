@@ -11,10 +11,10 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/core"
 )
 
 // ErrInvalidURL is returned for a repository URL Berth refuses to clone.
@@ -71,10 +71,8 @@ func ValidateURL(raw string, allowLocal bool) (*url.URL, error) {
 	}
 }
 
-var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
-
 // IsCommitSHA reports whether ref looks like a full 40-hex commit id.
-func IsCommitSHA(ref string) bool { return shaRe.MatchString(ref) }
+func IsCommitSHA(ref string) bool { return core.IsCommitSHA(ref) }
 
 // ValidateRef rejects refs git itself would reject, plus anything starting with '-'.
 func ValidateRef(ref string) error {

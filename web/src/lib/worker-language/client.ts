@@ -1,4 +1,4 @@
-import type { LanguageOperation, LanguageProject, LanguageRequest, LanguageResponse, LanguageResults } from './protocol'
+import { FORMAT_WORKER, type FormatRequest, type FormatResponse, type SourceFile, type LanguageOperation, type LanguageProject, type LanguageRequest, type LanguageResponse, type LanguageResults } from './protocol'
 
 export type LanguageStatus = 'loading' | 'ready' | 'failed'
 export interface LanguageWorker {
@@ -24,6 +24,7 @@ export class WorkerLanguageClient {
     this.startup = setTimeout(() => this.fail(), timeout)
     worker.onmessage = ({ data }) => {
       if (this.disposed) return
+      if ('failed' in data) { this.fail(); return }
       if ('ready' in data) { clearTimeout(this.startup); this.status = 'ready'; onStatus('ready'); return }
       const pending = this.pending.get(data.id)
       if (!pending) return
@@ -70,6 +71,50 @@ export class WorkerLanguageClient {
   }
 }
 
+// One entry point; each mode loads only the engine it uses.
+const startWorker = (name: string) => new Worker(new URL('./language.worker.ts', import.meta.url), { type: 'module', name })
+
 export function createWorkerLanguageClient(onStatus: (status: LanguageStatus) => void) {
-  return new WorkerLanguageClient(new Worker(new URL('./language.worker.ts', import.meta.url), { type: 'module', name: 'berth-typescript' }), onStatus)
+  return new WorkerLanguageClient(startWorker('berth-typescript'), onStatus)
+}
+
+// Each request owns its worker, so navigating away or a timeout releases all source and state.
+function runFormatter(request: FormatRequest, signal: AbortSignal, onFile?: (file: SourceFile) => void): Promise<FormatResponse> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason); return }
+    const worker = startWorker(FORMAT_WORKER)
+    const finish = (result?: FormatResponse, error?: unknown) => {
+      clearTimeout(timeout)
+      signal.removeEventListener('abort', abort)
+      worker.onmessage = null; worker.onerror = null; worker.onmessageerror = null
+      worker.terminate()
+      if (result !== undefined) resolve(result)
+      else reject(error)
+    }
+    const abort = () => finish(undefined, signal.reason)
+    const timeout = setTimeout(() => finish(undefined, new Error('Formatter timed out')), 15_000)
+    signal.addEventListener('abort', abort, { once: true })
+    worker.onmessage = ({ data }: MessageEvent<FormatResponse>) => {
+      if (data.id !== request.id) return
+      if ('file' in data) { onFile?.(data.file); return }
+      if ('error' in data) finish(undefined, new Error('Could not format this source'))
+      else finish(data)
+    }
+    worker.onerror = (event) => { event.preventDefault(); finish(undefined, new Error('Formatter stopped')) }
+    worker.onmessageerror = () => finish(undefined, new Error('Invalid formatter response'))
+    try { worker.postMessage(request) }
+    catch (error) { finish(undefined, error) }
+  })
+}
+
+export async function formatScript(source: string, signal: AbortSignal, path = 'hook.js'): Promise<string> {
+  const response = await runFormatter({ id: 1, source, path }, signal)
+  if (!('formatted' in response)) throw new Error('Invalid formatter response')
+  return response.formatted
+}
+
+export async function formatFiles(files: SourceFile[], signal: AbortSignal, onFile?: (file: SourceFile) => void): Promise<SourceFile[]> {
+  const response = await runFormatter({ id: 1, files }, signal, onFile)
+  if (!('files' in response)) throw new Error('Invalid formatter response')
+  return response.files
 }

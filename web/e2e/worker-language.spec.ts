@@ -1,6 +1,6 @@
 import { selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 
 const URL = '/o/org_harbor/projects/prj_shop/functions?worker=ready'
 const editor = (page: Page) => page.getByTestId('worker-code-editor')
@@ -220,17 +220,27 @@ test('the production compiler Worker starts without eval and reports local analy
   const assets = 'dist/client/assets'
   const worker = existsSync(assets) ? readdirSync(assets).find((name) => /^language\.worker-.*\.js$/.test(name)) : undefined
   test.skip(!worker, 'Build the web app first to measure the production compiler Worker')
-  const csp = "default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'none'"
+  const csp = "default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'"
   await page.route('**/__language-csp-test', (route) => route.fulfill({ contentType: 'text/html', headers: { 'content-security-policy': csp }, body: '<!doctype html><title>Compiler Worker test</title>' }))
-  await page.route('**/dist/client/assets/language.worker-*.js', async (route) => { const response = await route.fetch(); await route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } }) })
+  const builtFiles = new Set(readdirSync(assets))
+  await page.context().route('**/assets/*', async route => {
+    const name = new globalThis.URL(route.request().url()).pathname.split('/').at(-1)!
+    if (!builtFiles.has(name)) return route.continue()
+    await route.fulfill({ body: readFileSync(`${assets}/${name}`), contentType: name.endsWith('.json') ? 'application/json' : 'text/javascript', headers: { 'content-security-policy': csp } })
+  })
   await page.goto('/__language-csp-test')
   const timings = await page.evaluate(async (path) => {
     const started = performance.now()
     const worker = new Worker(path, { type: 'module' })
     const pending = new Map<number, (value: any) => void>()
     await new Promise<void>((resolve, reject) => {
-      worker.onmessage = ({ data }) => { if (data.ready) resolve(); else pending.get(data.id)?.(data) }
-      worker.onerror = reject
+      const timeout = setTimeout(() => reject(new Error('Worker startup timeout')), 15_000)
+      worker.onmessage = ({ data }) => {
+        if (data.ready) { clearTimeout(timeout); resolve() }
+        else if (data.failed) { clearTimeout(timeout); reject(new Error('Worker startup failed')) }
+        else pending.get(data.id)?.(data)
+      }
+      worker.onerror = (error) => { clearTimeout(timeout); reject(error) }
     })
     const cold = performance.now() - started
     let sequence = 0
@@ -247,7 +257,7 @@ test('the production compiler Worker starts without eval and reports local analy
     const completion = await call('completions', completionSource, 3, true)
     worker.terminate()
     return { cold, firstDiagnostics, editDiagnostics, completion }
-  }, `/dist/client/assets/${worker!}`)
+  }, `/assets/${worker!}`)
   console.log('Worker language timings (ms)', JSON.stringify(timings))
   expect(timings.cold).toBeLessThan(15_000)
   expect(timings.firstDiagnostics).toBeLessThan(8_000)

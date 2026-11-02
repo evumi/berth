@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -73,7 +74,7 @@ func TestQueryErrorCode(t *testing.T) {
 }
 
 func TestQueryRowBoundsAndNull(t *testing.T) {
-	out := &QueryResult{Columns: []string{"value"}, Rows: [][]*string{}, Mode: "read"}
+	out := &QueryResult{DatabaseQueryResult: core.DatabaseQueryResult{Columns: []string{"value"}, Rows: [][]*string{}, Mode: "read"}}
 	if err := appendQueryRow(out, []any{nil}); err != nil || out.Rows[0][0] != nil {
 		t.Fatal("NULL lost")
 	}
@@ -385,7 +386,7 @@ func TestPostgresQueryFailureClosesWithoutCommit(t *testing.T) {
 }
 
 func TestQueryJSONBudget(t *testing.T) {
-	out := &QueryResult{Columns: []string{"<column>\"\n "}, Rows: [][]*string{}, Mode: "write"}
+	out := &QueryResult{DatabaseQueryResult: core.DatabaseQueryResult{Columns: []string{"<column>\"\n "}, Rows: [][]*string{}, Mode: "write"}}
 	for _, values := range [][]any{{nil, "<&>\"\n ", []byte{0xff}}, {"second", ""}} {
 		if err := appendQueryRow(out, values); err != nil {
 			t.Fatal(err)
@@ -414,7 +415,7 @@ func TestQueryJSONBudget(t *testing.T) {
 		t.Fatal("accepted excess row")
 	}
 	for _, delta := range []int{0, 1} {
-		out := &QueryResult{Columns: []string{"c"}, Rows: [][]*string{}, Mode: "read"}
+		out := &QueryResult{DatabaseQueryResult: core.DatabaseQueryResult{Columns: []string{"c"}, Rows: [][]*string{}, Mode: "read"}}
 		if err := initQueryBudget(out); err != nil {
 			t.Fatal(err)
 		}
@@ -423,7 +424,7 @@ func TestQueryJSONBudget(t *testing.T) {
 			t.Fatalf("delta=%d err=%v", delta, err)
 		}
 	}
-	out = &QueryResult{Columns: []string{strings.Repeat("<", maxOutput/6)}, Rows: [][]*string{}}
+	out = &QueryResult{DatabaseQueryResult: core.DatabaseQueryResult{Columns: []string{strings.Repeat("<", maxOutput/6)}, Rows: [][]*string{}}}
 	if initQueryBudget(out) == nil {
 		t.Fatal("escaped columns escaped budget")
 	}
