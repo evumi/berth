@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,20 +19,41 @@ import (
 	"github.com/evumi/berth/internal/panel/ids"
 )
 
+// Record is one DNS record the operator may add for this node. State is the DNS check result
+// (CheckDNS), Backend the backend verification: core.IngressServed, IngressPartial,
+// IngressUnserved or IngressUnchecked. A wildcard's Backend is derived from the hostnames it
+// covers (Blocking names the ones that keep it out of the switchable list); panel and
+// bucket hostnames are served by the relay and the panel, so they are always "served".
 type Record struct {
-	Host              string   `json:"host"`
-	Kind              string   `json:"kind"`
-	Type              string   `json:"type"`
-	Value             string   `json:"value"`
-	State             string   `json:"state"`
-	Addresses         []string `json:"addresses"`
-	CheckCommand      string   `json:"check_command"`
-	CloudflareCommand string   `json:"cloudflare_command"`
+	Host              string                `json:"host"`
+	Kind              string                `json:"kind"`
+	Type              string                `json:"type"`
+	Value             string                `json:"value"`
+	State             string                `json:"state"`
+	Addresses         []string              `json:"addresses"`
+	CheckCommand      string                `json:"check_command"`
+	CloudflareCommand string                `json:"cloudflare_command"`
+	Backend           string                `json:"backend"`
+	CheckedAt         *time.Time            `json:"checked_at,omitempty"`
+	Instances         []core.IngressBackend `json:"instances"`
+	Blocking          []string              `json:"blocking,omitempty"`
 }
+
+// Summary counts the hostnames of a ready ingress: Switchable (served, or partial with a
+// warning) and Blocked (unserved or unchecked).
+type Summary struct {
+	Switchable int `json:"switchable"`
+	Blocked    int `json:"blocked"`
+}
+
+// View is GET /nodes/{node}/ingress. Records are the hostnames that can be switched to this
+// node now; Blocked the ones that cannot yet, with the instance results that say why.
 type View struct {
 	Node      core.Node `json:"node"`
 	Supported bool      `json:"supported"`
 	Records   []Record  `json:"records"`
+	Blocked   []Record  `json:"blocked"`
+	Summary   Summary   `json:"summary"`
 }
 type Resolver interface {
 	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
@@ -101,7 +121,7 @@ func (m *Manager) View(ctx context.Context, id string) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &View{Node: *n, Supported: m.c.Agents.Capabilities(id).IngressUpgrade, Records: []Record{}}
+	v := &View{Node: *n, Supported: m.c.Agents.Capabilities(id).IngressUpgrade, Records: []Record{}, Blocked: []Record{}}
 	// DNS changes become actionable only after preparation and public verification.
 	if !n.Ingress || n.IngressPhase != "ready" {
 		return v, nil
@@ -110,78 +130,84 @@ func (m *Manager) View(ctx context.Context, id string) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	hosts := map[string]string{}
-	add := func(h, kind string) {
-		h = strings.ToLower(strings.TrimSuffix(h, "."))
-		if validHost(strings.TrimPrefix(h, "*.")) {
-			hosts[h] = kind
-		}
-	}
-	for _, h := range m.c.PanelHosts() {
-		add(h, "panel")
-	}
-	if m.c.BaseDomain != "" {
-		orgs, e := m.c.Store.System().ListOrgs(ctx)
-		if e != nil {
-			return nil, e
-		}
-		for _, org := range orgs {
-			if org.Slug != "" {
-				add("*."+org.Slug+"."+m.c.BaseDomain, "preview")
-			}
-		}
-	}
-	domains, err := m.c.Store.System().AllDomains(ctx)
+	entries, err := m.hostnames(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range domains {
-		os := m.c.Store.Org(d.OrgID)
-		svc, e := os.Service(ctx, d.ServiceID)
-		if e != nil {
-			if errors.Is(e, core.ErrNotFound) {
-				continue
-			}
-			return nil, e
-		}
-		if !d.StorageEndpoint && d.StorageBucket == "" {
-			if !svc.Public || svc.Port == 0 || svc.Source.Type == core.SourceDatabase {
-				continue
-			}
-			if _, e = os.LiveDeployment(ctx, svc.ID, d.EnvironmentID); e != nil {
-				if errors.Is(e, core.ErrNotFound) {
-					continue
-				}
-				return nil, e
-			}
-		}
-		add(d.Hostname, "service")
-		if d.Generated && !strings.HasSuffix(d.Hostname, ".sslip.io") {
-			if _, parent, ok := strings.Cut(d.Hostname, "."); ok {
-				add("*."+parent, "preview")
-			}
-		}
+	results := map[string]core.IngressHostname{}
+	for _, h := range n.IngressBackends {
+		results[h.Host] = h
 	}
-	for h, kind := range hosts {
-		if strings.HasSuffix(h, ".sslip.io") {
-			continue
+	typ := "A"
+	if ip.Is6() {
+		typ = "AAAA"
+	}
+	records := make([]Record, 0, len(entries))
+	byHost := map[string]int{}
+	for _, e := range entries {
+		lookup := e.host
+		if strings.HasPrefix(e.host, "*.") {
+			lookup = wildcardProbeName(e.host)
 		}
-		typ := "A"
-		if ip.Is6() {
-			typ = "AAAA"
-		}
-		lookup := h
-		if strings.HasPrefix(h, "*.") {
-			lookup = wildcardProbeName(h)
-		}
-		record := Record{Host: h, Kind: kind, Type: typ, Value: ip.String(), State: "unchecked", Addresses: []string{}}
+		record := Record{Host: e.host, Kind: e.kind, Type: typ, Value: ip.String(), State: "unchecked", Addresses: []string{}, Backend: core.IngressServed, Instances: []core.IngressBackend{}}
 		record.CheckCommand = "dig +short '" + lookup + "' A\ndig +short '" + lookup + "' AAAA"
-		payload, _ := json.Marshal(map[string]any{"type": typ, "name": h, "content": ip.String(), "ttl": 1, "proxied": false})
+		payload, _ := json.Marshal(map[string]any{"type": typ, "name": e.host, "content": ip.String(), "ttl": 1, "proxied": false})
 		// Literal, validated host/IP only; credentials are supplied by the operator's shell.
 		record.CloudflareCommand = "curl --fail-with-body -X POST \"https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records\" \\\n  -H \"Authorization: Bearer $CF_API_TOKEN\" -H 'Content-Type: application/json' \\\n  --data '" + string(payload) + "'"
-		v.Records = append(v.Records, record)
+		if e.kind == "service" && !e.bucket {
+			if r, ok := results[e.host]; ok {
+				at := r.CheckedAt
+				record.Backend, record.CheckedAt = r.State, &at
+				if r.Instances != nil {
+					record.Instances = r.Instances
+				}
+			} else {
+				record.Backend = core.IngressUnchecked
+			}
+		}
+		byHost[e.host] = len(records)
+		records = append(records, record)
 	}
-	sort.Slice(v.Records, func(i, j int) bool { return v.Records[i].Host < v.Records[j].Host })
+	// A wildcard is offered only when every hostname it covers can be switched; otherwise the
+	// members that block it are named. The members are the direct children (one more label),
+	// the same grouping the console shows.
+	for i := range records {
+		r := &records[i]
+		if !strings.HasPrefix(r.Host, "*.") {
+			continue
+		}
+		suffix := r.Host[1:]
+		partial := false
+		for j := range records {
+			c := &records[j]
+			if strings.HasPrefix(c.Host, "*.") || !strings.HasSuffix(c.Host, suffix) || strings.Contains(strings.TrimSuffix(c.Host, suffix), ".") {
+				continue
+			}
+			switch c.Backend {
+			case core.IngressServed:
+			case core.IngressPartial:
+				partial = true
+			default:
+				r.Blocking = append(r.Blocking, c.Host)
+			}
+		}
+		switch {
+		case len(r.Blocking) > 0:
+			r.Backend = core.IngressUnserved
+		case partial:
+			r.Backend = core.IngressPartial
+		default:
+			r.Backend = core.IngressServed
+		}
+	}
+	for _, r := range records {
+		if r.Backend == core.IngressServed || r.Backend == core.IngressPartial {
+			v.Records = append(v.Records, r)
+		} else {
+			v.Blocked = append(v.Blocked, r)
+		}
+	}
+	v.Summary = Summary{Switchable: len(v.Records), Blocked: len(v.Blocked)}
 	return v, nil
 }
 
@@ -204,12 +230,19 @@ func (m *Manager) CheckDNS(ctx context.Context, id string, resolver Resolver) (*
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	all := make([]*Record, 0, len(v.Records)+len(v.Blocked))
+	for i := range v.Records {
+		all = append(all, &v.Records[i])
+	}
+	for i := range v.Blocked {
+		all = append(all, &v.Blocked[i])
+	}
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
 			for i := range jobs {
-				r := &v.Records[i]
+				r := all[i]
 				host := lookupName(r.CheckCommand, r.Host)
 				ips, e := resolver.LookupNetIP(ctx, "ip", host)
 				r.State = "missing"
@@ -239,7 +272,7 @@ func (m *Manager) CheckDNS(ctx context.Context, id string, resolver Resolver) (*
 			}
 		})
 	}
-	for i := range v.Records {
+	for i := range all {
 		jobs <- i
 	}
 	close(jobs)

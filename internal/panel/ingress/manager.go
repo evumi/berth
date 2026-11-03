@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"sync"
@@ -42,19 +43,34 @@ type Config struct {
 	PanelHosts  func() []string
 	ProbeHost   func() string
 	BaseDomain  string
+	Log         *slog.Logger
 }
 type Manager struct {
 	c        Config
 	dnsCheck chan struct{}
 	verify   func(context.Context, core.Node) error
 	now      func() time.Time
+	log      *slog.Logger
+	// backendTimeout bounds one CheckHealth to the candidate's agent, checkBudget the whole
+	// verification of a node; recheckDelay is the debounce of RoutesPushed.
+	backendTimeout time.Duration
+	checkBudget    time.Duration
+	recheckDelay   time.Duration
 
 	mu              sync.Mutex
 	activatingSince map[string]time.Time // first consecutive activation failure, per node
+	checking        map[string]bool      // nodes with a backend verification in flight
+	recheckAt       map[string]*time.Timer
+	// closed: Run returned (shutdown); no re-check timer is armed or fires after that.
+	closed bool
 }
 
 func New(c Config) *Manager {
-	m := &Manager{c: c, dnsCheck: make(chan struct{}, 1), now: time.Now, activatingSince: map[string]time.Time{}}
+	m := &Manager{c: c, dnsCheck: make(chan struct{}, 1), now: time.Now, activatingSince: map[string]time.Time{},
+		checking: map[string]bool{}, recheckAt: map[string]*time.Timer{}, backendTimeout: defaultBackendTimeout, checkBudget: defaultCheckBudget, recheckDelay: defaultRecheckDelay, log: c.Log}
+	if m.log == nil {
+		m.log = slog.Default()
+	}
 	m.verify = m.probe
 	return m
 }
@@ -104,6 +120,7 @@ const activationRetryBudget = 1 * time.Minute
 func (m *Manager) Run(ctx context.Context) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+	defer m.close()
 	for {
 		select {
 		case <-ctx.Done():
@@ -115,7 +132,9 @@ func (m *Manager) Run(ctx context.Context) {
 			continue
 		}
 		for _, n := range nodes {
-			if !n.PreparingIngress() && n.IngressPhase != "activating" {
+			// Every non-terminal phase resumes here, "verifying" and "activating" included:
+			// promote revalidates from the start, activate retries the commit.
+			if !n.PreparingIngress() {
 				m.clearActivating(n.ID)
 				continue
 			}
@@ -124,6 +143,19 @@ func (m *Manager) Run(ctx context.Context) {
 				return
 			}
 		}
+	}
+}
+
+// close stops the debounced re-checks (RoutesPushed) and refuses new ones: the route refresher
+// may still confirm pushes while the panel shuts down, and a check must not start against a
+// store that is closing.
+func (m *Manager) close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+	for id, t := range m.recheckAt {
+		t.Stop()
+		delete(m.recheckAt, id)
 	}
 }
 
@@ -235,7 +267,10 @@ func (m *Manager) promote(ctx context.Context, id string) (result error) {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		n, e := m.c.Store.System().Node(rctx, id)
-		if e == nil && !n.Ingress {
+		// A node that reached "activating" is not rolled back here: the commit may have landed
+		// without its acknowledgement, so Run retries activate (bounded by
+		// activationRetryBudget, which rolls back when it runs out).
+		if e == nil && !n.Ingress && n.IngressPhase != "activating" {
 			_ = m.rollback(rctx, id, result.Error())
 		}
 	}()
@@ -311,17 +346,22 @@ func (m *Manager) promote(ctx context.Context, id string) (result error) {
 	if err = m.verify(ctx, *n); err != nil {
 		return err
 	}
+	// Per-hostname backend verification, still in "verifying": its results decide which
+	// hostnames the DNS view offers, never whether the node becomes an ingress. A store or
+	// listing error here is logged and the hostnames stay "unchecked" (re-check later).
+	if _, err := m.recordBackends(ctx, *n); err != nil && !errors.Is(err, core.ErrConflict) {
+		m.log.Warn("ingress backend verification", "node", id, "err", err)
+	}
 	if err = m.phase(ctx, id, "activating"); err != nil {
 		return err
-	}
-	if m.c.Changed != nil {
-		m.c.Changed()
 	}
 	return m.activate(ctx, id)
 }
 
-// Once membership is persisted, ordinary route/plugin reconciliation includes this node.
-// Retrying activation after a restart is safe even if the Agent already committed it.
+// activate commits the public listener. The admin-owned ingress flag and "ready" are written
+// only once the Agent acknowledged the commit; from then on ordinary route/plugin/geo
+// reconciliation includes the node (Changed). Retrying activation after a restart is safe even
+// if the Agent already committed it.
 func (m *Manager) activate(ctx context.Context, id string) error {
 	req, ready, err := m.plugins(ctx, id)
 	if err != nil {
@@ -340,17 +380,23 @@ func (m *Manager) activate(ctx context.Context, id string) error {
 	if err = m.c.RefreshNode(ctx, id); err != nil {
 		return err
 	}
-	return m.phase(ctx, id, "ready")
+	if err = m.phase(ctx, id, "ready"); err != nil {
+		return err
+	}
+	if m.c.Changed != nil {
+		m.c.Changed()
+	}
+	return nil
 }
 func (m *Manager) rollback(ctx context.Context, id, message string) error {
 	n, err := m.c.Store.System().Node(ctx, id)
 	if err != nil {
 		return err
 	}
-	// A node still in "activating" carries the admin-owned ingress flag early (set before the
-	// Agent commits, per ARCHITECTURE.md), but it has not actually committed a public listener
-	// yet, so it can still be rolled back; a node that reached "ready" has, and must not be.
-	if n.Ingress && n.IngressPhase != "activating" {
+	// Only "ready" sets the ingress flag (the Agent acknowledged the commit): such a node has a
+	// committed public listener and must not be rolled back. Everything before, "activating"
+	// included, can be.
+	if n.Ingress {
 		return core.ErrConflict
 	}
 	if len(message) > 1024 {

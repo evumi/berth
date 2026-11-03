@@ -86,7 +86,7 @@ func TestBlueGreenImage(t *testing.T) {
 	}
 	routes := e.agents.cmds("routes")
 	last := string(routes[len(routes)-1].msg.GetRoutes().TraefikYaml)
-	if !strings.Contains(last, "web.example.org") || strings.Count(last, "url: http://127.0.0.1:320") != 2 {
+	if !strings.Contains(last, "web.example.org") || strings.Count(last, "url: http://10.0.0.") != 2 {
 		t.Fatalf("routes:\n%s", last)
 	}
 

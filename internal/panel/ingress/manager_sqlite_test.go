@@ -53,8 +53,9 @@ func sqliteFixture(t *testing.T) (*Manager, *sqlite.DB, *fakeAgents) {
 
 // TestSqliteSetNodeIngressPhaseCAS drives the manager's full promotion and rollback-from-
 // activating paths against a real sqlite store, checking the same ingress-flag invariants the
-// memstore tests check: CAS rejects a stale expected phase, "activating"/"ready" set the
-// ingress flag, and rolling back out of "activating" (a commit that never arrived) resets it.
+// memstore tests check: CAS rejects a stale expected phase, only "ready" sets the ingress
+// flag (after the Agent acknowledged the commit), "activating" does not, and rolling back out
+// of "activating" (a commit that never arrived) leaves it unset and clears backend results.
 func TestSqliteSetNodeIngressPhaseCAS(t *testing.T) {
 	m, db, a := sqliteFixture(t)
 	ctx := context.Background()
@@ -91,8 +92,11 @@ func TestSqliteSetNodeIngressPhaseCAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !stuck.Ingress {
-		t.Fatal("activating did not set the admin-owned ingress flag")
+	if stuck.Ingress {
+		t.Fatal("activating set the admin-owned ingress flag before the commit was acknowledged")
+	}
+	if err := db.System().SetNodeIngressBackends(ctx, "stuck", []core.IngressHostname{{Host: "app.example.com", State: core.IngressServed}}); err != nil {
+		t.Fatal(err)
 	}
 	if err := m.rollback(ctx, "stuck", "commit never acknowledged"); err != nil {
 		t.Fatal(err)
@@ -101,8 +105,12 @@ func TestSqliteSetNodeIngressPhaseCAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stuck.Ingress || stuck.IngressPhase != "failed" {
-		t.Fatalf("rollback from activating did not reset the ingress flag: %+v", stuck)
+	if stuck.Ingress || stuck.IngressPhase != "failed" || len(stuck.IngressBackends) != 0 {
+		t.Fatalf("rollback from activating left the node half admitted: %+v", stuck)
+	}
+	// A ready node is an ingress member and never changes phase through the CAS again.
+	if err := db.System().SetNodeIngressPhase(ctx, "worker", "ready", "preparing", ""); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("CAS accepted a phase change on a committed ingress: %v", err)
 	}
 	if a.commands[len(a.commands)-1] != "reset" {
 		t.Fatal("rollback did not reset the agent side")

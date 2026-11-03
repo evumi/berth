@@ -457,7 +457,7 @@ type Deployment struct {
 	ServiceID     string       `json:"service_id"`
 	EnvironmentID string       `json:"environment_id"`
 	Status        DeployStatus `json:"status"`
-	Trigger       string       `json:"trigger"` // manual | push | pr | rollback | config
+	Trigger       string       `json:"trigger"` // manual | push | pr | rollback | config | migrate
 	CommitSHA     string       `json:"commit_sha,omitempty"`
 	CommitMessage string       `json:"commit_message,omitempty"`
 	Image         string       `json:"image,omitempty"`
@@ -608,8 +608,12 @@ type Node struct {
 	Ingress             bool       `json:"ingress"`
 	IngressPhase        string     `json:"ingress_phase,omitempty"` // admin-owned promotion progress
 	IngressError        string     `json:"ingress_error,omitempty"`
-	Worker              bool       `json:"worker"`
-	BackendIP           string     `json:"backend_ip"` // 127.0.0.1 single-node, mesh IP in P1
+	// IngressBackends is the last per-hostname backend verification from this node (ingress
+	// manager; GET /nodes/{node}/ingress shows it). Admin-owned, cleared with a rollback or a
+	// new promotion. Never written by agents.
+	IngressBackends []IngressHostname `json:"-"`
+	Worker          bool              `json:"worker"`
+	BackendIP       string            `json:"backend_ip"` // 127.0.0.1 single-node, mesh IP in P1
 	// PublicIP is what the agent reports: its --public-ip, else a public default-route
 	// interface address, else the cloud metadata address.
 	PublicIP string `json:"public_ip,omitempty"`

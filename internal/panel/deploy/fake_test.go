@@ -47,6 +47,9 @@ type fakeAgents struct {
 	onRoutes func()
 	// unconfirmed makes ApplyRoutes answer like an agent whose Traefik did not catch up.
 	unconfirmed bool
+	// nodes, when set, makes a started container publish on its node's backend IP (what an
+	// agent started with --backend-ip reports); a node without one publishes on loopback.
+	nodes store.SystemStore
 }
 
 func newFakeAgents(t *testing.T) *fakeAgents {
@@ -130,12 +133,19 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 		port := f.port
 		id := "ctr-" + c.Run.InstanceId
 		f.running[id] = true
+		nodes := f.nodes
 		f.mu.Unlock()
 		var ext []int32
 		for _, p := range c.Run.GetExternalPorts() {
 			ext = append(ext, p.GetHostPort())
 		}
-		res.Result = &agentpb.CommandResult_Run{Run: &agentpb.RunContainerResult{ContainerId: id, BackendAddr: fmt.Sprintf("127.0.0.1:%d", port), ExternalHostPorts: ext}}
+		ip := "127.0.0.1"
+		if nodes != nil {
+			if n, err := nodes.Node(ctx, node); err == nil && n.BackendIP != "" {
+				ip = n.BackendIP
+			}
+		}
+		res.Result = &agentpb.CommandResult_Run{Run: &agentpb.RunContainerResult{ContainerId: id, BackendAddr: fmt.Sprintf("%s:%d", ip, port), ExternalHostPorts: ext}}
 	case *agentpb.PanelMessage_Health:
 		res.Result = &agentpb.CommandResult_Health{Health: &agentpb.HealthResult{Healthy: true}}
 	case *agentpb.PanelMessage_DatabaseControl:
@@ -349,11 +359,18 @@ func newTestEnv(t *testing.T, nodes int, opts ...envOpt) *tenv {
 	st := memstore.New()
 	ctx := context.Background()
 	for i := 1; i <= nodes; i++ {
-		_ = st.System().UpsertNode(ctx, &core.Node{ID: fmt.Sprintf("node%d", i), Status: core.NodeOnline, Worker: true, Ingress: i == 1, MemoryMB: 8000, Runsc: i == 1})
+		// More than one node: every node is on the mesh and its containers publish on its
+		// mesh address (an ingress node never dials a loopback backend of another node).
+		ip := ""
+		if nodes > 1 {
+			ip = fmt.Sprintf("10.0.0.%d", i)
+		}
+		_ = st.System().UpsertNode(ctx, &core.Node{ID: fmt.Sprintf("node%d", i), Status: core.NodeOnline, Worker: true, Ingress: i == 1, MemoryMB: 8000, Runsc: i == 1, BackendIP: ip})
 	}
 	_ = st.System().CreateOrg(ctx, &core.Org{ID: "org1"}, "usr1", nil)
 	env, _ := st.Org("org1").CreateProject(ctx, &core.Project{ID: "prj1"})
 	e := &tenv{t: t, st: st, secrets: fakeSecrets{}, agents: newFakeAgents(t), org: "org1", proj: "prj1", env: env.ID, dir: t.TempDir()}
+	e.agents.nodes = st.System()
 	e.start(opts...)
 	return e
 }

@@ -96,8 +96,8 @@ func TestHelloWithSameAddressRestoresOtherIngress(t *testing.T) {
 			ctx := t.Context()
 			sys := e.st.System()
 			// node1 is ingress B and runs nothing; node2 is A and runs the service.
-			b := core.Node{ID: "node1", Status: core.NodeOnline, Ingress: true, MemoryMB: 8000}
-			a := core.Node{ID: "node2", Status: core.NodeOnline, Worker: true, Ingress: ingressA, MemoryMB: 8000}
+			b := core.Node{ID: "node1", Status: core.NodeOnline, Ingress: true, MemoryMB: 8000, BackendIP: "10.0.0.1"}
+			a := core.Node{ID: "node2", Status: core.NodeOnline, Worker: true, Ingress: ingressA, MemoryMB: 8000, BackendIP: "10.0.0.2"}
 			for _, n := range []core.Node{b, a} {
 				if err := sys.UpsertNode(ctx, &n); err != nil {
 					t.Fatal(err)

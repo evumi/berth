@@ -77,6 +77,9 @@ type Refresher struct {
 	moeCaps   interface{ Moe(string) bool }
 	relayCaps RelayCaps // which nodes' agents serve the panel relay; nil: none
 	nodes     map[string]*nodeState
+	// pushed is told every node that confirmed a push (the ingress manager re-verifies the
+	// node's backends after a deployment changed instances); nil: nobody.
+	pushed func(nodeID string)
 
 	// clock decides whether a disconnected node still serves (presence); shared rule with the
 	// east-west proxies. refreshAt holds the one-shot re-render armed for each node's window end.
@@ -157,6 +160,14 @@ func (r *Refresher) saveSeq() {
 		r.seqErr = true
 		r.log.Warn("could not persist the route version sequence", "file", r.opts.SeqFile, "err", err)
 	}
+}
+
+// SetPushed installs the callback told after every push a node confirmed. Call before the
+// first push.
+func (r *Refresher) SetPushed(f func(nodeID string)) {
+	r.mu.Lock()
+	r.pushed = f
+	r.mu.Unlock()
 }
 
 // SetControl installs the control node test (multi-ingress). Call before the first push.
@@ -483,6 +494,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 		o.NoWAF = v.noWAF
 		o.NoMoe = v.noMoe
 		o.NoEdge, o.NodeTag, o.PanelRelay = v.noEdge, v.tag, v.relay
+		o.NodeID = n.ID // the tag is per node, so this variant is this node's alone
 		if renders[v], err = Render(in, o); err != nil {
 			return nil, err
 		}
@@ -724,6 +736,7 @@ func (r *Refresher) record(ctx context.Context, id string, ns *nodeState, seq in
 	}
 	now := r.now()
 	degraded, recovered := false, false
+	pushed := r.pushed
 	switch {
 	case err == nil:
 		ns.unconfirmed = 0
@@ -745,6 +758,9 @@ func (r *Refresher) record(ctx context.Context, id string, ns *nodeState, seq in
 	case recovered:
 		r.log.Info("ingress node confirms routes again", "node", id)
 		r.setWarning(ctx, id, ns, false)
+	}
+	if err == nil && pushed != nil {
+		pushed(id)
 	}
 }
 

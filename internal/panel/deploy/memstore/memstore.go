@@ -321,7 +321,7 @@ func (y *system) UpsertNode(ctx context.Context, n *core.Node) error {
 	c := cp(n)
 	if cur, ok := s.nodes[n.ID]; ok {
 		c.Region = cur.Region
-		c.IngressPhase, c.IngressError = cur.IngressPhase, cur.IngressError
+		c.IngressPhase, c.IngressError, c.IngressBackends = cur.IngressPhase, cur.IngressError, cur.IngressBackends
 		c.PublicAddress, c.Builder, c.Cordoned = cur.PublicAddress, cur.Builder, cur.Cordoned // admin-owned, as in sqlite
 	}
 	s.nodes[n.ID] = c
@@ -341,7 +341,7 @@ func (y *system) UpdateNodeIfSerial(ctx context.Context, n *core.Node, serial st
 	}
 	c := cp(n)
 	c.Region = cur.Region
-	c.IngressPhase, c.IngressError = cur.IngressPhase, cur.IngressError
+	c.IngressPhase, c.IngressError, c.IngressBackends = cur.IngressPhase, cur.IngressError, cur.IngressBackends
 	c.Ingress = cur.Ingress
 	c.CreatedAt, c.PublicAddress = cur.CreatedAt, cur.PublicAddress
 	c.Worker, c.Builder, c.Cordoned = cur.Worker, cur.Builder, cur.Cordoned

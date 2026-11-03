@@ -405,3 +405,143 @@ func TestRefresherMultiIngress(t *testing.T) {
 		t.Fatalf("other ingress document:\n%s", o)
 	}
 }
+
+// TestRenderSkipsLoopbackBackendsOfOtherNodes pins the loopback rule of per-node documents: an
+// instance published on 127.0.0.1 is reachable only from the node that runs it, so another
+// ingress node's Traefik never lists it, and a hostname with no reachable backend gets no
+// router there (the catch-all 404) instead of a 503 from a server it cannot dial. Mesh
+// addressed backends are rendered everywhere; a single-node render (no NodeID) skips nothing.
+func TestRenderSkipsLoopbackBackendsOfOtherNodes(t *testing.T) {
+	web := core.Service{ID: "svc_web", OrgID: "org1", Port: 3000, Public: true}
+	api := core.Service{ID: "svc_api", OrgID: "org1", Port: 3000, Public: true}
+	mixed := core.Service{ID: "svc_mixed", OrgID: "org1", Port: 3000, Public: true}
+	legacy, meshed, both := inst("i_legacy", "svc_web", "env", "d1", "127.0.0.1:32001", 100), inst("i_mesh", "svc_api", "env", "d2", "100.64.0.1:32002", 100), inst("i_both_a", "svc_mixed", "env", "d3", "127.0.0.1:32003", 100)
+	legacy.NodeID, meshed.NodeID, both.NodeID = "n_ctl", "n_ctl", "n_ctl"
+	bothB := inst("i_both_b", "svc_mixed", "env", "d3", "100.64.0.2:32004", 100)
+	bothB.NodeID = "n_ing"
+	in := Input{
+		Instances: []core.Instance{legacy, meshed, both, bothB},
+		Services:  map[string]core.Service{web.ID: web, api.ID: api, mixed.ID: mixed},
+		Domains: []core.Domain{
+			{ID: "dom_web", OrgID: "org1", ServiceID: "svc_web", EnvironmentID: "env", Hostname: "web.example.org"},
+			{ID: "dom_api", OrgID: "org1", ServiceID: "svc_api", EnvironmentID: "env", Hostname: "api.example.org"},
+			{ID: "dom_mixed", OrgID: "org1", ServiceID: "svc_mixed", EnvironmentID: "env", Hostname: "mixed.example.org"},
+		},
+		Now: now,
+	}
+	for _, tc := range []struct {
+		name, node          string
+		legacy, mesh, bothA bool
+	}{
+		{"same node", "n_ctl", true, true, true},
+		{"other node", "n_ing", false, true, false},
+		{"single node", "", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := Render(in, Options{NodeID: tc.node})
+			if err != nil {
+				t.Fatal(err)
+			}
+			y := string(r.YAML)
+			if got := strings.Contains(y, "http://127.0.0.1:32001"); got != tc.legacy {
+				t.Fatalf("legacy loopback backend rendered=%v:\n%s", got, y)
+			}
+			if got := strings.Contains(y, "dom-dom_web:"); got != tc.legacy {
+				t.Fatalf("router for a hostname with no reachable backend rendered=%v:\n%s", got, y)
+			}
+			if strings.Contains(y, "notready-dom_web") {
+				t.Fatalf("unreachable hostname rendered as not-ready (503) instead of no router:\n%s", y)
+			}
+			if got := strings.Contains(y, "http://100.64.0.1:32002"); got != tc.mesh {
+				t.Fatalf("mesh backend rendered=%v:\n%s", got, y)
+			}
+			if got := strings.Contains(y, "http://127.0.0.1:32003"); got != tc.bothA {
+				t.Fatalf("mixed service loopback backend rendered=%v:\n%s", got, y)
+			}
+			if !strings.Contains(y, "http://100.64.0.2:32004") || !strings.Contains(y, "dom-dom_mixed:") {
+				t.Fatalf("mixed service lost its reachable backend or router:\n%s", y)
+			}
+		})
+	}
+}
+
+// TestRenderEdgeTableSkipsLoopbackBackendsOfOtherNodes applies the same rule to the edge
+// backend table (protected/toolbar hosts): the edge of another node gets no loopback backend of
+// a foreign node, and a host left without any backend gets no edge entry and no router.
+func TestRenderEdgeTableSkipsLoopbackBackendsOfOtherNodes(t *testing.T) {
+	in := edgeInput()
+	for i := range in.Instances {
+		in.Instances[i].NodeID = "n_ctl"
+	}
+	// dom_pr1's two backends (a canary split), both loopback on n_ctl.
+	in.Instances[0].BackendAddr, in.Instances[1].BackendAddr = "127.0.0.1:32001", "127.0.0.1:32002"
+	ctl, err := Render(in, Options{PanelHost: "panel.example.com", NodeID: "n_ctl"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := Render(in, Options{PanelHost: "panel.example.com", NodeID: "n_ing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backends := func(r *Rendered, host string) []string {
+		var out []string
+		for _, h := range r.Edge.GetHosts() {
+			if h.GetHost() == host {
+				for _, b := range h.GetBackends() {
+					out = append(out, b.GetUrl())
+				}
+				return out
+			}
+		}
+		return nil
+	}
+	if got := backends(ctl, "web-pr-1.acme.preview.example.com"); len(got) != 2 {
+		t.Fatalf("same node edge backends %v", got)
+	}
+	if got := backends(other, "web-pr-1.acme.preview.example.com"); got != nil {
+		t.Fatalf("other node edge lists a loopback backend of a foreign node: %v", got)
+	}
+	if strings.Contains(string(other.YAML), "dom-dom_pr1") || strings.Contains(string(other.YAML), "notready-dom_pr1") {
+		t.Fatalf("other node still routes the unreachable host:\n%s", other.YAML)
+	}
+	if got := backends(other, "shop.example.org"); len(got) == 0 {
+		t.Fatalf("mesh addressed edge backends must be rendered everywhere: %v", other.Edge.GetHosts())
+	}
+}
+
+// TestRefresherSkipsForeignLoopbackBackends drives the rule through the refresher's per-node
+// variants: the node that runs a loopback-published instance keeps it, the other ingress node
+// does not, and an instance on a mesh address reaches both.
+func TestRefresherSkipsForeignLoopbackBackends(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	ctl := core.Node{ID: "n_ctl", Ingress: true, Worker: true, BackendIP: "100.64.0.1", Status: core.NodeOnline}
+	ing := core.Node{ID: "n_ing", Ingress: true, Worker: true, BackendIP: "100.64.0.2", Status: core.NodeOnline}
+	_ = st.System().UpsertNode(ctx, &ctl)
+	_ = st.System().UpsertNode(ctx, &ing)
+	os := st.Org("org1")
+	_ = os.CreateService(ctx, &core.Service{ID: "svc_old", Port: 3000, Public: true})
+	_ = os.CreateService(ctx, &core.Service{ID: "svc_new", Port: 3000, Public: true})
+	_ = os.CreateInstance(ctx, &core.Instance{ID: "i_old", ServiceID: "svc_old", EnvironmentID: "env1", NodeID: "n_ctl", BackendAddr: "127.0.0.1:32001", Weight: 100, State: core.InstanceHealthy})
+	_ = os.CreateInstance(ctx, &core.Instance{ID: "i_new", ServiceID: "svc_new", EnvironmentID: "env1", NodeID: "n_ctl", BackendAddr: "100.64.0.1:32002", Weight: 100, State: core.InstanceHealthy})
+	_ = os.CreateDomain(ctx, &core.Domain{ID: "d_old", ServiceID: "svc_old", EnvironmentID: "env1", Hostname: "old.example.org"})
+	_ = os.CreateDomain(ctx, &core.Domain{ID: "d_new", ServiceID: "svc_new", EnvironmentID: "env1", Hostname: "new.example.org"})
+	fs := &fakeSender{got: map[string][]*agentpb.ApplyRoutes{}, fail: map[string]string{}, unconf: map[string]bool{}}
+	r := NewRefresher(st, fs, ingress{ctl, ing}, kek{}, Options{PanelBackend: "http://127.0.0.1:7000", RemotePanelPort: 7000}, nil)
+	r.SetControl(func(n core.Node) bool { return n.ID == "n_ctl" })
+	if err := r.RefreshRoutes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c, o := string(fs.got["n_ctl"][0].TraefikYaml), string(fs.got["n_ing"][0].TraefikYaml)
+	if !strings.Contains(c, "http://127.0.0.1:32001") || !strings.Contains(c, "dom-d_old:") {
+		t.Fatalf("control node lost its own loopback backend:\n%s", c)
+	}
+	if strings.Contains(o, "http://127.0.0.1:32001") || strings.Contains(o, "dom-d_old:") {
+		t.Fatalf("other ingress node lists a loopback backend it cannot dial:\n%s", o)
+	}
+	for name, y := range map[string]string{"control": c, "other": o} {
+		if !strings.Contains(y, "http://100.64.0.1:32002") || !strings.Contains(y, "dom-d_new:") {
+			t.Fatalf("%s node lost the mesh addressed backend:\n%s", name, y)
+		}
+	}
+}

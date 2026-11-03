@@ -73,6 +73,10 @@ type SystemStore interface {
 	SetNodePublicAddress(ctx context.Context, id, addr string) error
 	SetNodeRegion(ctx context.Context, id, region string) error
 	SetNodeIngressPhase(ctx context.Context, id, expected, phase, message string) error
+	// SetNodeIngressBackends stores the node's per-hostname backend verification (nil or empty
+	// clears it) and writes nothing else. SetNodeIngressPhase clears it when a promotion starts
+	// over, rolls back or fails. Missing node: core.ErrNotFound.
+	SetNodeIngressBackends(ctx context.Context, id string, hosts []core.IngressHostname) error
 	// SetNodeScheduling stores the admin's roles and cordon of a node. Like the public address,
 	// UpsertNode never changes builder/cordoned on conflict and UpdateNodeIfSerial never writes
 	// worker, builder or cordoned, so an agent reconnecting cannot undo the change. Missing

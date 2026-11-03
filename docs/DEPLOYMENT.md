@@ -435,19 +435,38 @@ its configured private HTTP listener (§8). Keep existing DNS records unchanged.
 3. Berth opens the prepared listener, reconfirms routes, then probes the node IP directly over
    HTTPS using the effective panel hostname/SNI. Public port 443 must be reachable from the
    panel. An allowlist limited to Cloudflare IPs must also permit this probe source. Do not
-   disable certificate verification to bypass an error.
-4. Only when **Ingress ready** appears, copy the DNS records from **Ingress and DNS**. The list
-   includes panel domains, preview wildcard parents, deployed public service custom/main
-   domains, and public storage domains. Database TCP domains keep their own node addresses.
-5. Add the selected A/AAAA records at your DNS provider, retaining old working entrances until
+   disable certificate verification to bypass an error. Right after the probe, still in the
+   same step, the new node's Agent dials every routed instance behind every public hostname
+   over the mesh. This does not change the outcome of the promotion. It decides which
+   hostnames the DNS list offers.
+4. **Ingress ready** means the node's public HTTPS and panel relay passed. It does not mean
+   every application is reachable from it. The dialog says how many hostnames can be
+   switched and how many cannot yet. A hostname can be switched when the node reached its
+   backends (all of them, or some with a warning). Hostnames it could not reach are listed
+   separately with the reason per instance and a hint. The most common reason is an
+   instance created before its node joined the mesh. Such a container is published on
+   127.0.0.1 of that node, and no other node can reach it. Use **Migrate** `<service>`
+   there (or `POST /orgs/{org}/services/{service}/migrate-backend`): it recreates only
+   those instances on their own node with the mesh address, one at a time, while the other
+   instances keep serving. A stateful single-copy service (volumes, a database) stops once
+   for it and asks for confirmation first. **Re-check backends** repeats the verification.
+   It also runs on its own after each deployment that changes instances.
+5. Only then copy the DNS records from **Ingress and DNS**. The list includes panel domains,
+   preview wildcard parents, deployed public service custom/main domains, and public storage
+   domains. A wildcard is suggested only when every hostname it covers can be switched.
+   Database TCP domains keep their own node addresses. Several replicas of a service do not
+   mean it runs on more than one node. They may all be on one node, so a hostname does not
+   get cross-node high availability from replicas alone.
+6. Add the selected A/AAAA records at your DNS provider, retaining old working entrances until
    application checks pass. Explicit records override wildcards: inspect both. **Check DNS**
    verifies this new node's IP, not merely any Berth ingress. Check stale AAAA records too.
-6. For Cloudflare, the copyable command is a template for a **new DNS-only record**; set
+7. For Cloudflare, the copyable command is a template for a **new DNS-only record**; set
    `CF_ZONE_ID` and `CF_API_TOKEN` locally. For an existing record, edit its content in Cloudflare
    instead of blindly running the create command. Orange cloud is optional; use Full (strict).
    A `Cloudflare proxy` result does not prove the origin points here—verify its record content.
-7. Verify an actual panel login, deployed service, preview, TLS and cross-node request through
-   this entrance. The automated readiness probe is not a test of every application.
+8. Verify an actual panel login, deployed service, preview, TLS and cross-node request through
+   this entrance. The automated checks dial each backend's health endpoint. They are not a
+   test of every application path.
 
 Example checks (replace with an actual hostname/IP; use brackets around an IPv6 resolve target):
 
@@ -505,7 +524,7 @@ Preserve existing extra arguments and merge this into `/etc/berth/agent.env`, fo
 BERTH_AGENT_EXTRA_ARGS=--backend-ip 10.10.0.10
 ```
 
-Restart the agent when no deployment is active. Existing instances may still advertise old addresses; verify through a controlled redeployment. A new Hello message alone does not prove all old containers have migrated.
+Restart the agent when no deployment is active. Containers that were running before the change keep the address they were created with (127.0.0.1). Only new containers publish on the private address. A new Hello message does not change that. An ingress node on another machine leaves such containers out of its routes, and the node's **Ingress and DNS** dialog lists their hostnames as blocked. Use **Migrate** `<service>` there, or `POST /orgs/{org}/services/{service}/migrate-backend`, to recreate only those containers on their own node. A service that may run several copies is migrated one instance at a time without downtime. A single-copy stateful service (volumes, a database) restarts once and asks for confirmation. Nothing is migrated on its own, and no bulk restart happens.
 
 Additional ingress nodes also need control-plane HTTP access. Bind the panel to the control node's private IP, such as `10.10.0.10:7000`, and persist it with the same-version control-node installer's `--http`. Allow ingress private addresses and deny public access. Update local healthz checks and SSH tunnel targets to that private IP after rebinding.
 

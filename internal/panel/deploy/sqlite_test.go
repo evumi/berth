@@ -3,6 +3,7 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -53,12 +54,13 @@ func newSQLiteEnv(t *testing.T) *tenv {
 	if err := os.SetVariable(ctx, v); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"node1", "node2"} {
-		if err := db.System().UpsertNode(ctx, &core.Node{ID: n, Name: n, Status: core.NodeOnline, Worker: true, Ingress: n == "node1", MemoryMB: 8000}); err != nil {
+	for i, n := range []string{"node1", "node2"} {
+		if err := db.System().UpsertNode(ctx, &core.Node{ID: n, Name: n, Status: core.NodeOnline, Worker: true, Ingress: n == "node1", MemoryMB: 8000, BackendIP: fmt.Sprintf("10.0.0.%d", i+1)}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	e := &tenv{t: t, st: db, secrets: box, agents: newFakeAgents(t), org: "org_1", proj: "prj_1", env: env.ID, dir: dir}
+	e.agents.nodes = db.System()
 	e.start()
 	return e
 }

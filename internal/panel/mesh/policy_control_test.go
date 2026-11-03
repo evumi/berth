@@ -59,3 +59,42 @@ func TestPolicyOpensControlGRPCToEveryNode(t *testing.T) {
 		t.Fatal("control rule without a control node")
 	}
 }
+
+// TestPolicyOpensControlWorkerToIngress pins the rule the ingress backend verification relies
+// on: the control node, when it is also a worker (the usual single-server-turned-cluster), is
+// in the workers destination of the ingress rule, so a promoted ingress node may dial the
+// published port range of containers running on the control node over the mesh. Without it a
+// new ingress could never serve an app that runs on the control node.
+func TestPolicyOpensControlWorkerToIngress(t *testing.T) {
+	nodes := []PolicyNode{
+		{ID: "node_ctl", IP: "100.64.0.1", Ingress: true, Worker: true, Control: true},
+		{ID: "node_ing", IP: "100.64.0.2", Ingress: true, Worker: true},
+		{ID: "node_wrk", IP: "100.64.0.3", Worker: true},
+	}
+	got, err := RenderPolicy(nodes, PolicyOptions{ControlPorts: []int{7001}, IngressControlPorts: []int{7000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc policyDoc
+	if err := json.Unmarshal(got, &doc); err != nil {
+		t.Fatal(err)
+	}
+	want := hostAlias("node_ctl") + ":" + DefaultPublishedPorts
+	for _, src := range []string{"node_ing", "node_ctl"} {
+		ok := false
+		for _, r := range doc.ACLs {
+			if slices.Contains(r.Src, hostAlias(src)) && slices.Contains(r.Dst, want) {
+				ok = true
+			}
+		}
+		if !ok {
+			t.Errorf("%s may not reach the control node's published port range: %s", src, got)
+		}
+	}
+	// A builder-only control node (no workloads) opens no published range.
+	nodes[0].Worker = false
+	got, _ = RenderPolicy(nodes, PolicyOptions{ControlPorts: []int{7001}})
+	if strings.Contains(string(got), want) {
+		t.Fatalf("published range opened on a control node that runs no workloads:\n%s", got)
+	}
+}

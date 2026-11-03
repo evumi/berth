@@ -49,6 +49,18 @@ type fakeAgents struct {
 	commitError   bool
 	failResetOnce bool // the next Reset_ send fails once, like a disconnected agent
 	hb            *agentpb.Heartbeat
+
+	// health answers CheckHealth for a backend address (nil: healthy); dialled records the
+	// addresses the candidate's agent was asked to check, in order of arrival.
+	hmu     sync.Mutex
+	health  func(addr string) (*agentpb.CommandResult, error)
+	dialled []string
+}
+
+func (f *fakeAgents) dials() []string {
+	f.hmu.Lock()
+	defer f.hmu.Unlock()
+	return append([]string(nil), f.dialled...)
 }
 
 func (f *fakeAgents) Connected(string) bool { return true }
@@ -58,6 +70,16 @@ func (f *fakeAgents) Capabilities(string) agentsrv.Capabilities {
 func (f *fakeAgents) LastHeartbeat(string) (*agentpb.Heartbeat, bool) { return f.hb, true }
 func (f *fakeAgents) GeoStatus(string) ([]byte, bool)                 { return nil, false }
 func (f *fakeAgents) Send(_ context.Context, _ string, msg *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	if h := msg.GetHealth(); h != nil {
+		f.hmu.Lock()
+		f.dialled = append(f.dialled, h.GetBackendAddr())
+		health := f.health
+		f.hmu.Unlock()
+		if health != nil {
+			return health(h.GetBackendAddr())
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Health{Health: &agentpb.HealthResult{Healthy: true}}}, nil
+	}
 	if r := msg.GetConfigureIngress(); r != nil {
 		switch {
 		case r.GetReset_():
@@ -333,13 +355,22 @@ func TestDNSIncludesDeployedDomainsAndChecksTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]string{}
+	got, blocked := map[string]string{}, map[string]string{}
 	for _, r := range v.Records {
 		got[r.Host] = r.State
+	}
+	for _, r := range v.Blocked {
+		got[r.Host] = r.State
+		blocked[r.Host] = r.Backend
 	}
 	want := map[string]string{"panel.example.com": "points_to_node", "*.harbor.preview.example.com": "other_target", "app.example.com": "cloudflare_proxy", "shop.example.net": "other_target"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("records %+v", got)
+	}
+	// The deployed hostnames have no routed instance yet, so nothing serves them from this
+	// node: they are listed, DNS-checked, but blocked rather than offered.
+	if !reflect.DeepEqual(blocked, map[string]string{"app.example.com": core.IngressUnchecked, "shop.example.net": core.IngressUnchecked}) || v.Summary.Blocked != 2 || v.Summary.Switchable != 2 {
+		t.Fatalf("blocked %+v summary %+v", blocked, v.Summary)
 	}
 }
 
@@ -533,16 +564,17 @@ func TestActivationRecoversAfterCommitFailure(t *testing.T) {
 		t.Fatal("accepted missing commit ACK")
 	}
 	n, _ := st.System().Node(ctx, "worker")
-	if !n.Ingress || n.IngressPhase != "activating" {
-		t.Fatalf("public node lost route management: %+v", n)
+	// Not an ingress member yet: the flag waits for the acknowledged commit.
+	if n.Ingress || n.IngressPhase != "activating" {
+		t.Fatalf("activating node state: %+v", n)
 	}
 	a.commitError = false
 	if err := m.activate(ctx, "worker"); err != nil {
 		t.Fatal(err)
 	}
 	n, _ = st.System().Node(ctx, "worker")
-	if n.IngressPhase != "ready" {
-		t.Fatal("activation did not resume")
+	if n.IngressPhase != "ready" || !n.Ingress {
+		t.Fatalf("activation did not resume: %+v", n)
 	}
 }
 
@@ -560,7 +592,7 @@ func TestRunClearsActivationErrorOnSuccess(t *testing.T) {
 		t.Fatal("accepted missing commit ACK")
 	}
 	n, _ := st.System().Node(ctx, "worker")
-	if n.IngressPhase != "activating" || !n.Ingress {
+	if n.IngressPhase != "activating" || n.Ingress {
 		t.Fatalf("expected stuck activating: %+v", n)
 	}
 	m.attempt(ctx, *n)
@@ -571,15 +603,14 @@ func TestRunClearsActivationErrorOnSuccess(t *testing.T) {
 	a.commitError = false
 	m.attempt(ctx, *n)
 	n, _ = st.System().Node(ctx, "worker")
-	if n.IngressPhase != "ready" || n.IngressError != "" {
+	if n.IngressPhase != "ready" || n.IngressError != "" || !n.Ingress {
 		t.Fatalf("stale error after recovery: %+v", n)
 	}
 }
 
 // TestActivationRetryBudgetRollsBack reproduces the unbounded retry: a node stuck in
-// "activating" (commit never acknowledged) must eventually be rolled back to "failed" with
-// ingress=false, instead of retrying forever while looking like a committed ingress member to
-// route/WAF/geo reconciliation.
+// "activating" (commit never acknowledged) must eventually be rolled back to "failed",
+// instead of retrying forever. It never carried the ingress flag meanwhile.
 func TestActivationRetryBudgetRollsBack(t *testing.T) {
 	m, st, a := fixture(t)
 	ctx := context.Background()
@@ -589,7 +620,7 @@ func TestActivationRetryBudgetRollsBack(t *testing.T) {
 		t.Fatal("accepted missing commit ACK")
 	}
 	n, _ := st.System().Node(ctx, "worker")
-	if n.IngressPhase != "activating" || !n.Ingress {
+	if n.IngressPhase != "activating" || n.Ingress {
 		t.Fatalf("expected stuck activating: %+v", n)
 	}
 	fake := time.Now()

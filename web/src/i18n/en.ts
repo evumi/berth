@@ -239,6 +239,7 @@ export const en: Messages = {
     pr: 'Pull request',
     rollback: 'Rollback',
     config: 'Config change',
+    migrate: 'Backend migration',
     wake: 'Preview wake',
     webhook: 'Webhook',
   },

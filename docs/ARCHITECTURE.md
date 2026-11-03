@@ -941,6 +941,14 @@ Packages: `internal/panel/mesh` (Headscale client, join flow, ACL policy),
 `meshnode.go`. Everything is optional; with no Headscale and no registry configured the panel
 behaves exactly as in P0 (nodes publish on their `--backend-ip`, LAN mode).
 
+Joining the mesh changes the address of new containers only. A container created while the
+node published on 127.0.0.1 keeps that address in its instance row and in Docker until it is
+recreated. Such an instance serves its own node's ingress and nothing else: other ingress nodes
+leave it out of their routes (§6, backend reachability), the east-west proxies skip it, and the
+promotion view of a new ingress lists its hostnames as blocked with `loopback_on_node`. The
+operator recreates it with the migrate-backend action, per service, when convenient. The panel
+never restarts containers because a node joined.
+
 **Resource capacity and team quotas**: `internal/panel/capacity` shares the scheduler's worker
 eligibility (online, connected, not excluded for removal or mesh readiness). The panel wires
 the same service into the API and preview quota checker. CPU/memory defaults are reported
@@ -1076,9 +1084,26 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
   are not touched (the data may be wanted; the operator removes it); `DeleteNode` unpins external
   access and the next deployment of a service with volumes releases its volume pin with a
   warning and starts on new, empty volumes.
-- **Multi-ingress routing**: routing renders one variant of the dynamic config for the control
-  node's Traefik (the node whose backend IP is one of the panel host's addresses; loopback on a
-  single host) and one for every other ingress node. They differ in two places:
+- **Multi-ingress routing**: routing renders one document per ingress node. The control node's
+  (the node whose backend IP is one of the panel host's addresses; loopback on a single host)
+  differs from the other ingress nodes' in two places, the panel backend and the passthrough
+  routes, and every document differs in which backends it lists:
+  - *Backend reachability* (`routing.ReachableFrom`, `Options.NodeID`): an instance published
+    on a loopback address (`core.LoopbackBackend`) is reachable only from the node that runs
+    it. The document of any other node leaves it out, in the Traefik servers and in the edge
+    backend table alike. A hostname whose every backend is left out gets no router on that
+    node, so the catch-all answers 404 rather than a 503 from a server the node cannot dial.
+    Containers get a loopback address when they were created before their node had a mesh
+    (or LAN) backend address, and keep it until they are recreated: agents never re-publish a
+    running container. The migrate-backend action (`POST
+    /orgs/{org}/services/{service}/migrate-backend`, `deploy/migrate.go`) queues a deployment
+    with trigger `migrate` that reuses the live image and recreates only those instances, on
+    their own node: one at a time for a service that may run several copies (the new copy is
+    routed before the old one leaves, the others keep serving, a failure leaves the old copy
+    routed), through recreate for a stateful single-copy service (it stops once, the API asks
+    for `confirm: true`), through the cluster procedure for a clustered database. Instances
+    on a mesh address are never touched. Nothing migrates on its own when a node joins the
+    mesh. Several replicas of a service do not imply several nodes.
   - *Panel backend* (UI, wake page, ACME HTTP-01 answers), from `--http`:
     `127.0.0.1:7000` (default) → every Traefik uses loopback, which only works on the control
     node (a warning is logged per other ingress node); `<control mesh IP>:7000` → every Traefik
@@ -3633,10 +3658,30 @@ What each value comes from and when it is "unknown" is in [EDGE-OVERVIEW.md](EDG
 Platform admins promote existing nodes through `/nodes/{node}/ingress`. Node identity,
 worker/builder roles, containers, volumes and endpoints remain intact. Persisted node phases
 are `preparing → plugins → routes → opening → verifying → activating → ready`, with
-`rolling_back` before `failed` when a public attempt must be closed. Verified `activating`
-nodes set the admin-owned `ingress` flag before the Agent commits the listener. Hello/heartbeat updates cannot overwrite it.
+`rolling_back` before `failed` when a public attempt must be closed. The admin-owned `ingress`
+flag is set together with `ready`, only after the Agent acknowledged the commit of the public
+listener. Until then the node is a candidate: outside the scheduled ingress set, and a rollback
+never has an early flag to revert. Hello/heartbeat updates cannot overwrite the flag.
 A single background promotion runs at a time, with a ten-minute attempt budget; panel restarts
-resume pending work by revalidating all preparation steps. Offline intent fences phase writes.
+resume pending work by revalidating all preparation steps, `verifying` included. Offline intent
+fences phase writes.
+
+Two readiness definitions. *Ingress ready* (`ready`): the public TLS probe reached this node's
+catch-all page with its `X-Berth-Id` and the panel relay health endpoint answered 200. It says
+the node can take traffic. *A hostname can be switched*: the node reached the backends of that
+hostname. Right after the public probe, still in `verifying`, the panel sends the candidate's
+Agent one `CheckHealth{backend_addr}` per routed instance of every hostname the DNS view would
+list (panel hostnames excluded, the relay check covers them). The Agent dials the address over
+the mesh with the service's health path and answers ok, or why not. An instance published on a
+loopback address of another node is reported as `loopback_on_node` without a dial: no node can
+reach it, and the fix is the migrate-backend action (below) or a redeploy. The results are
+persisted on the node row (`ingress_backends`, with the check time) and fold into one state per
+hostname: `served`, `partial`, `unserved`, `unchecked`. The view offers served and partial
+hostnames and lists the rest as blocked with the reason and a hint per instance. A wildcard is
+offered only when every hostname it covers can be switched. A backend failure never rolls the
+promotion back. The check runs again on `POST /nodes/{node}/ingress/recheck` and, debounced,
+after every route push the node confirmed. A new attempt, a rollback or a failure clears the
+results.
 
 A current-connection `ingress_upgrade` capability gates commands, including after reconnects.
 On Linux, the agent installs the shared digest-pinned Traefik image using the Docker API,
@@ -3664,9 +3709,11 @@ Agent startup restores unfinished ingress privately without blocking the Worker'
 on a recovery failure. The panel reconfirms routes, verifies public HTTPS/SNI by dialing the
 candidate IP directly, checks this node's `X-Berth-Id` on the catch-all page, and checks the real
 panel relay health endpoint. Redirects are not followed and private/metadata targets are rejected.
-After persisting `activating`, normal route maintenance includes the node. Commit replaces the
-temporary container with the regular restartable ingress, persists an Agent activation marker,
-and reconfirms routes before `ready`. A lost commit ACK resumes idempotently after restart.
+Commit replaces the temporary container with the regular restartable ingress, persists an
+Agent activation marker, and reconfirms routes before `ready`. `ready` makes the node an
+ingress member: from then on normal route, geo and plugin maintenance includes it. A lost
+commit ACK keeps the node in `activating`, outside the ingress set, and resumes idempotently
+after a restart until the activation retry budget rolls it back.
 
 No DNS is changed automatically. Instructions become available only after verification.
 DNS checks compare with this particular node, use fresh random wildcard names, and distinguish

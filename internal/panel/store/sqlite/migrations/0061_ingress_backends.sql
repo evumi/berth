@@ -1,0 +1,1 @@
+ALTER TABLE nodes ADD COLUMN ingress_backends TEXT NOT NULL DEFAULT '';

@@ -652,7 +652,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	edgeLogMgr := &edgelogs.Manager{Store: db.System(), Source: reg, Log: log.With("component", "edge-logs")}
 	ingressMgr := ingress.New(ingress.Config{Store: db, Agents: reg, WAF: wafMgr, Moe: moeMgr, Geo: geoMgr,
 		Preflight: router.CheckIngressBackend,
-		MeshSync:  mn.mesh.Sync, RefreshNode: router.RefreshNode, Changed: func() { geoMgr.Kick(); orch.Kick() }, PanelHosts: pu.Hosts, ProbeHost: pu.Host, BaseDomain: c.baseDomain})
+		MeshSync:  mn.mesh.Sync, RefreshNode: router.RefreshNode, Changed: func() { geoMgr.Kick(); orch.Kick() }, PanelHosts: pu.Hosts, ProbeHost: pu.Host, BaseDomain: c.baseDomain,
+		Log: log.With("component", "ingress")})
+	// A route push after a deployment changed instances re-verifies the node's backends.
+	router.SetPushed(ingressMgr.RoutesPushed)
 	// ---- end node cleanup ----
 	srv.SetHooks(agentsrv.Hooks{
 		OnWAFEvents: wafMgr.Receive,

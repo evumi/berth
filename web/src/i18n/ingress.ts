@@ -24,13 +24,64 @@ const zh = {
     plugins: '等待已启用的插件就绪',
     routes: '同步证书和路由',
     opening: '开放公网入口',
-    verifying: '验证公网 HTTPS',
+    verifying: '验证公网 HTTPS 与应用后端',
     activating: '完成入口接管',
     rolling_back: '关闭未通过验证的入口',
-    ready: '入口已就绪，可以配置 DNS',
+    ready: '入口已就绪',
     failed: '准备失败',
   } as Record<string, string>,
+  readySummary: (n: number, m: number) =>
+    `入口已就绪：${n} 个域名可以切换，${m} 个暂时不能。`,
+  readyExplain:
+    '"入口已就绪"指此节点的公网 HTTPS 和面板中转已通过验证。每个域名还要单独验证：此节点能否访问它背后的每个实例。',
+  recheck: '重新检测后端',
+  rechecking: '正在检测后端…',
+  checkedAt: (at: string) => `后端检测时间：${at}`,
+  neverChecked: '后端尚未检测',
   dns: 'DNS 配置建议',
+  blockedTitle: '暂时不能切换的域名',
+  blockedHint:
+    '这些域名背后没有此节点能访问的实例。切换它们会导致访问失败。先按提示处理，再重新检测后端。',
+  backend: {
+    served: '后端可达',
+    partial: '部分后端可达',
+    unserved: '后端不可达',
+    unchecked: '后端未检测',
+  } as Record<string, string>,
+  partialWarning:
+    '只有部分实例能从此节点访问。可以切换，但这个域名在此节点上只有部分容量。',
+  reasons: {
+    loopback_on_node: '实例发布在其他节点的 127.0.0.1 上，只有那个节点能访问',
+    unreachable: '此节点无法连接到实例',
+    unhealthy: '连接成功，但健康检查失败',
+    agent_unavailable: '此节点的 Agent 没有响应检测',
+  } as Record<string, string>,
+  hints: {
+    migrateRolling: (service: string, node: string) =>
+      `迁移 ${service}：在节点 ${node} 上用网状网络地址重建这个实例，其他实例继续提供服务。`,
+    migrateRestart: (service: string, node: string) =>
+      `迁移 ${service}：在节点 ${node} 上重建它唯一的副本。重启期间服务会停止一次。`,
+    noMesh: (service: string, node: string) =>
+      `节点 ${node} 本身没有网状网络地址（未设置 --backend-ip）。先配置，再迁移 ${service}。`,
+    unreachable: (node: string) =>
+      `检查节点 ${node} 的网状网络策略和防火墙，然后重新检测。`,
+    unhealthy: '检查服务的健康检查路径和实例日志，然后重新检测。',
+    agent_unavailable: '检查此节点 Agent 的连接，然后重新检测。',
+  },
+  migrate: (service: string) => `迁移 ${service}`,
+  migrating: (service: string) => `正在迁移 ${service}…`,
+  migrateConfirmTitle: (service: string) => `迁移 ${service}？`,
+  migrateConfirmBody: (service: string) =>
+    `${service} 只运行一个副本并使用数据卷。迁移会先停止它，再用网状网络地址重建。重启期间服务不可用。`,
+  migrateConfirm: '停止并迁移',
+  migrateQueued: (service: string) => `已开始迁移 ${service}。完成后会自动重新检测后端。`,
+  migrateDone: (service: string) => `${service} 迁移完成，正在重新检测后端。`,
+  migrateFailed: (service: string) => `${service} 迁移失败。旧实例继续提供服务，详情见部署记录。`,
+  migrateUnavailable: '没有可以迁移的实例。',
+  replicasNote:
+    '一个服务的多个副本不代表它运行在多个节点上，也不提供跨节点的高可用。副本可能都在同一个节点。',
+  blockedMembers: '阻止此泛域名切换的域名',
+  noRecordForBlocked: '这些域名切换后才会给出泛域名记录。',
   covered: '可由此泛域名覆盖的域名',
   coveredHint:
     '通常无需逐条添加这些域名。已有独立记录会优先于泛域名生效；若要切换到此节点，请修改对应记录。检测 DNS 时仍会逐个核对实际解析。',
@@ -80,13 +131,64 @@ const en: typeof zh = {
     plugins: 'Wait for enabled plugins',
     routes: 'Synchronize certificates and routes',
     opening: 'Open public ingress',
-    verifying: 'Verify public HTTPS',
+    verifying: 'Verify public HTTPS and application backends',
     activating: 'Finalize ingress activation',
     rolling_back: 'Close unverified public ingress',
-    ready: 'Ingress ready — configure DNS',
+    ready: 'Ingress ready',
     failed: 'Preparation failed',
   },
+  readySummary: (n: number, m: number) =>
+    `Ingress ready: ${n} hostname${n === 1 ? '' : 's'} can be switched, ${m} cannot yet.`,
+  readyExplain:
+    '"Ingress ready" means this node’s public HTTPS and panel relay passed verification. Each hostname is verified separately: can this node reach every instance behind it?',
+  recheck: 'Re-check backends',
+  rechecking: 'Checking backends…',
+  checkedAt: (at: string) => `Backends checked at ${at}`,
+  neverChecked: 'Backends not checked yet',
   dns: 'DNS configuration suggestions',
+  blockedTitle: 'Hostnames that cannot be switched yet',
+  blockedHint:
+    'No instance behind these hostnames is reachable from this node. Switching them would make them fail. Follow the hint, then re-check backends.',
+  backend: {
+    served: 'Backends reachable',
+    partial: 'Some backends reachable',
+    unserved: 'Backends unreachable',
+    unchecked: 'Backends not checked',
+  },
+  partialWarning:
+    'Only some instances are reachable from this node. The hostname can be switched, with reduced capacity on this node.',
+  reasons: {
+    loopback_on_node: 'The instance is published on 127.0.0.1 of another node, which only that node can reach',
+    unreachable: 'This node could not connect to the instance',
+    unhealthy: 'Connected, but the health check failed',
+    agent_unavailable: 'This node’s Agent did not answer the check',
+  },
+  hints: {
+    migrateRolling: (service: string, node: string) =>
+      `Migrate ${service}: the instance is recreated on node ${node} with the mesh address while the other instances keep serving.`,
+    migrateRestart: (service: string, node: string) =>
+      `Migrate ${service}: its single copy is recreated on node ${node}. The service stops once during the restart.`,
+    noMesh: (service: string, node: string) =>
+      `Node ${node} itself has no mesh backend address (--backend-ip not set). Configure it, then migrate ${service}.`,
+    unreachable: (node: string) =>
+      `Check the mesh policy and the firewall on node ${node}, then re-check.`,
+    unhealthy: 'Check the service’s health path and the instance logs, then re-check.',
+    agent_unavailable: 'Check this node’s Agent connection, then re-check.',
+  },
+  migrate: (service: string) => `Migrate ${service}`,
+  migrating: (service: string) => `Migrating ${service}…`,
+  migrateConfirmTitle: (service: string) => `Migrate ${service}?`,
+  migrateConfirmBody: (service: string) =>
+    `${service} runs one copy and keeps its data in volumes. Migrating stops it first, then recreates it with the mesh address. The service is unavailable during the restart.`,
+  migrateConfirm: 'Stop and migrate',
+  migrateQueued: (service: string) => `Migration of ${service} started. Backends are re-checked when it finishes.`,
+  migrateDone: (service: string) => `${service} migrated. Re-checking backends.`,
+  migrateFailed: (service: string) => `Migration of ${service} failed. The previous instances keep serving; see the deployment.`,
+  migrateUnavailable: 'No instance can be migrated.',
+  replicasNote:
+    'Several replicas of a service do not mean it runs on more than one node, and do not give cross-node high availability. They may all be on one node.',
+  blockedMembers: 'Hostnames blocking this wildcard',
+  noRecordForBlocked: 'The wildcard record is suggested once these hostnames can be switched.',
   covered: 'Hostnames this wildcard can cover',
   coveredHint:
     'These hostnames usually need no separate records. Existing explicit records take precedence; update them if moving these hostnames here. Check DNS still verifies each hostname individually.',

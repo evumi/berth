@@ -79,6 +79,12 @@ type Options struct {
 	NoWAF  bool // agent cannot interpret WAF profiles; closed policies use a static 503
 	// NodeTag is the ingress node's errorpage.NodeTag, sent in X-Berth-Id. Empty: no X-Berth-Id.
 	NodeTag string
+	// NodeID is the ingress node this document is for. An instance published on a loopback
+	// address (core.LoopbackBackend) is reachable only from its own node, so it is left out of
+	// every other node's document: Traefik servers and the edge backend table alike. A hostname
+	// whose every backend is left out gets no router on that node (the catch-all 404), never a
+	// backend it cannot dial. Empty: no instance is left out (a single-node panel).
+	NodeID string
 }
 
 // ReservedHosts are the hostnames the platform itself serves (the panel, Headscale, DERP):
@@ -484,6 +490,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			storageEndpoints[key{domain.ServiceID, domain.EnvironmentID}] = true
 		}
 	}
+	// elsewhere: (service, env) pairs with routed instances this node cannot dial (loopback on
+	// another node). One it can dial as well keeps its routers; none at all means no router.
+	elsewhere := map[key]bool{}
 	for _, i := range in.Instances {
 		if i.Weight <= 0 || i.State != core.InstanceHealthy || i.BackendAddr == "" {
 			continue
@@ -493,6 +502,10 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			continue
 		}
 		k := key{i.ServiceID, i.EnvironmentID}
+		if !ReachableFrom(i, opt.NodeID) {
+			elsewhere[k] = true
+			continue
+		}
 		if groups[k] == nil {
 			groups[k] = map[int][]string{}
 			backendNodes[k] = map[string]string{}
@@ -548,6 +561,12 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		hosts[host] = true
 		k := key{dm.ServiceID, dm.EnvironmentID}
 		byWeight, live := groups[k]
+		if !live && elsewhere[k] && dm.StorageBucket == "" {
+			// Every backend runs on another node and is published on loopback there: this node
+			// cannot serve the hostname at all. No router, so the catch-all answers 404 instead
+			// of a 503 from a backend that was never reachable. The certificate stays selected.
+			continue
+		}
 		noindex := dm.Generated || in.Previews[dm.EnvironmentID]
 		name := DomainRouterPrefix + safe(dm.ID)
 		if dm.StorageBucket != "" {
@@ -873,6 +892,14 @@ func tenantMiddleware(d doc, opt Options, svc, env, deployment string, noindex b
 }
 
 // validBackend accepts host:port with an IP or a DNS name.
+// ReachableFrom reports whether an ingress node may dial an instance: everything on the same
+// node, and on other nodes everything but a loopback-published backend (core.LoopbackBackend).
+// An empty node id (a single-node render) reaches everything, and an instance without a node
+// id (nothing to compare with) is kept as it always was.
+func ReachableFrom(i core.Instance, nodeID string) bool {
+	return nodeID == "" || i.NodeID == "" || i.NodeID == nodeID || !core.LoopbackBackend(i.BackendAddr)
+}
+
 func validBackend(addr string) bool {
 	h, p, err := net.SplitHostPort(addr)
 	if err != nil || h == "" {

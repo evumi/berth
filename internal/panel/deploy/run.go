@@ -350,6 +350,11 @@ func (r *run) execute(ctx context.Context) error {
 		}
 	}
 
+	if r.dep.Trigger == core.TriggerMigrate {
+		// Same image, same variables, no pre-deploy jobs: only the instances that need a mesh
+		// address are recreated (migrate.go).
+		return r.migrate(ctx)
+	}
 	n := svc.Replicas
 	if err := r.to(ctx, core.DeployStarting, fmt.Sprintf("Starting %d instance(s) of %s (%s strategy).", n, r.image, svc.Strategy)); err != nil {
 		return err
@@ -1944,13 +1949,20 @@ func (r *run) drainAsync(insts []*core.Instance) {
 // supersede marks every other live deployment of the service in this environment superseded,
 // except keep (the stable side of a canary; "" for none).
 func (r *run) supersede(ctx context.Context, keep string) {
+	r.supersedeExcept(ctx, map[string]bool{keep: true})
+}
+
+// supersedeExcept marks every other live deployment of the service superseded, except the ones
+// in keep (the stable side of a canary; deployments whose untouched instances a migration left
+// routed).
+func (r *run) supersedeExcept(ctx context.Context, keep map[string]bool) {
 	ds, err := r.os.Deployments(ctx, r.svc.ID, r.env.ID, 100)
 	if err != nil {
 		r.o.log.Warn("list deployments", "err", err)
 		return
 	}
 	for _, d := range ds {
-		if d.ID == r.dep.ID || d.ID == keep || d.Status != core.DeployLive {
+		if d.ID == r.dep.ID || keep[d.ID] || d.Status != core.DeployLive {
 			continue
 		}
 		if err := r.os.UpdateDeploymentStatus(ctx, d.ID, core.DeployLive, core.DeploySuperseded, "", r.now()); err != nil {

@@ -237,6 +237,7 @@ export const zh = {
     pr: '拉取请求',
     rollback: '回滚',
     config: '配置变更',
+    migrate: '迁移后端地址',
     wake: '唤醒预览',
     webhook: 'Webhook',
   } as Record<string, string>,

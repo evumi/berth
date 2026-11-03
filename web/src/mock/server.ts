@@ -1835,13 +1835,31 @@ const ingressReadyAt = new Map<string, number>()
 // with a transient ingress_error (the UI shows it as a retrying note, not a failure). 'failed'
 // goes straight to the terminal failed phase with an error (the UI shows the danger callout).
 const ingressMode = flag('ingress', 'ok')
+// Backend verification state: when the backends were last checked, and which services the
+// migrate-backend action already recreated on their mesh address (their hostnames turn served).
+let backendsCheckedAt = Date.now() - 90e3
+const migratedBackends = new Set<string>()
+let migrateSeq = 0
+type MockBackend = { org_id: string; service_id: string; service: string; environment_id: string; instance_id: string; node: string; node_name: string; addr: string; ok: boolean; reason?: string; detail?: string; hint?: string; migrate?: string }
+function mockBackend(svc: string, name: string, env: string, id: string, node: string, nodeName: string, addr: string, over: Partial<MockBackend> = {}): MockBackend {
+  const migrated = migratedBackends.has(`${svc}|${env}`)
+  if (migrated && over.reason === 'loopback_on_node') {
+    return { org_id: 'org_harbor', service_id: svc, service: name, environment_id: env, instance_id: id + '-m', node, node_name: nodeName, addr: addr.replace('127.0.0.1', node === 'node_tokyo1' ? '100.64.0.1' : '100.64.0.2'), ok: true }
+  }
+  return { org_id: 'org_harbor', service_id: svc, service: name, environment_id: env, instance_id: id, node, node_name: nodeName, addr, ok: true, ...over }
+}
+function backendState(insts: MockBackend[]) {
+  const ok = insts.filter((i) => i.ok).length
+  return ok === insts.length && insts.length > 0 ? 'served' : ok > 0 ? 'partial' : 'unserved'
+}
 function mockIngressView(nodeID: string, checked = false) {
   if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
   const n = F.nodes.find(n => n.id === nodeID)
   if (!n) return err(404, 'not_found', 'node not found')
   if (n.ingress_phase === 'preparing' && Date.now() > (ingressReadyAt.get(n.id) ?? Infinity)) {
     if (ingressMode === 'activating-error') {
-      n.ingress = true
+      // Not an ingress member until the agent acknowledges the commit.
+      n.ingress = false
       n.ingress_phase = 'activating'
       n.ingress_error = 'agent: commit acknowledgement timed out; retrying'
     } else if (ingressMode === 'failed') {
@@ -1853,16 +1871,43 @@ function mockIngressView(nodeID: string, checked = false) {
       n.ingress_phase = 'ready'
     }
   }
-  const records = n.ingress_phase === 'ready' ? [
-    { host: 'berth.example.com', kind: 'panel', state: checked ? 'points_to_node' : 'unchecked' },
-    { host: '*.harbor.preview.example.com', kind: 'preview', state: checked ? 'points_to_node' : 'unchecked' },
-    { host: 'evumi-production.harbor.preview.example.com', kind: 'service', state: checked ? 'other_target' : 'unchecked' },
-    { host: 'shop.example.com', kind: 'service', state: checked ? 'cloudflare_proxy' : 'unchecked' },
-  ].map(r => ({ ...r, type: 'A', value: '203.0.113.20', addresses: checked ? [r.state === 'cloudflare_proxy' ? '104.16.1.1' : r.state === 'other_target' ? '203.0.113.10' : '203.0.113.20'] : [], check_command: `dig +short '${r.host.replace('*.', 'berth-check-123.')}' A`, cloudflare_command: 'curl --fail-with-body -X POST "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records"' })) : []
-  return json(200, { node: n, supported: n.status === 'online', records })
+  if (n.ingress_phase !== 'ready') return json(200, { node: n, supported: n.status === 'online', records: [], blocked: [], summary: { switchable: 0, blocked: 0 } })
+  const at = new Date(backendsCheckedAt).toISOString()
+  const dns = (host: string, kind: string, state: string) => {
+    const addresses = checked ? [state === 'cloudflare_proxy' ? '104.16.1.1' : state === 'other_target' ? '203.0.113.10' : '203.0.113.20'] : []
+    return { host, kind, type: 'A', value: '203.0.113.20', state: checked ? state : 'unchecked', addresses, check_command: `dig +short '${host.replace('*.', 'berth-check-123.')}' A`, cloudflare_command: 'curl --fail-with-body -X POST "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records"' }
+  }
+  const loopback = (svc: string, name: string, env: string, id: string, node: string, nodeName: string, port: number, migrate: 'rolling' | 'restart') =>
+    mockBackend(svc, name, env, id, node, nodeName, `127.0.0.1:${port}`, { ok: false, reason: 'loopback_on_node', detail: `published on a loopback address of node ${nodeName}`, migrate })
+  const hosts: Array<ReturnType<typeof dns> & { backend: string; checked_at?: string; instances: MockBackend[]; blocking?: string[] }> = [
+    { ...dns('berth.example.com', 'panel', 'points_to_node'), backend: 'served', instances: [] },
+    { ...dns('*.harbor.preview.example.com', 'preview', 'points_to_node'), backend: 'served', instances: [] },
+    { ...dns('evumi-production.harbor.preview.example.com', 'service', 'other_target'), backend: 'served', checked_at: at, instances: [mockBackend('svc_web', 'web', 'env_shop_prod', 'ins_web_1', 'node_tokyo1', 'tokyo-1', '100.64.0.1:32001')] },
+    { ...dns('shop.example.com', 'service', 'cloudflare_proxy'), backend: 'served', checked_at: at, instances: [mockBackend('svc_web', 'web', 'env_shop_prod', 'ins_web_1', 'node_tokyo1', 'tokyo-1', '100.64.0.1:32001')] },
+    { ...dns('api.example.com', 'service', 'points_to_node'), backend: 'partial', checked_at: at, instances: [
+      mockBackend('svc_api', 'api', 'env_shop_prod', 'ins_api_1', 'node_tokyo1', 'tokyo-1', '100.64.0.1:32010'),
+      mockBackend('svc_api', 'api', 'env_shop_prod', 'ins_api_2', 'node_home', 'home-nas', '100.64.0.3:32011', { ok: false, reason: 'unreachable', detail: 'dial tcp 100.64.0.3:32011: i/o timeout' }),
+    ] },
+    { ...dns('legacy.example.com', 'service', 'other_target'), backend: '', checked_at: at, instances: [
+      loopback('svc_api', 'api', 'env_shop_staging', 'ins_api_s1', 'node_tokyo1', 'tokyo-1', 32020, 'rolling'),
+      loopback('svc_api', 'api', 'env_shop_staging', 'ins_api_s2', 'node_tokyo1', 'tokyo-1', 32021, 'rolling'),
+    ] },
+    { ...dns('files.example.com', 'service', 'other_target'), backend: '', checked_at: at, instances: [loopback('svc_blog', 'site', 'env_blog_prod', 'ins_site_1', 'node_tokyo1', 'tokyo-1', 32030, 'restart')] },
+    { ...dns('web-pr-7.acme.preview.example.com', 'service', 'missing'), backend: '', checked_at: at, instances: [loopback('svc_web', 'web', 'env_pr7', 'ins_web_pr7', 'node_tokyo1', 'tokyo-1', 32040, 'rolling')] },
+    { ...dns('*.acme.preview.example.com', 'preview', 'missing'), backend: '', instances: [] },
+  ]
+  for (const h of hosts) if (h.backend === '' && !h.host.startsWith('*.')) h.backend = backendState(h.instances)
+  const acme = hosts.find((h) => h.host === '*.acme.preview.example.com')!
+  const blocking = hosts.filter((h) => h.host.endsWith('.acme.preview.example.com') && !h.host.startsWith('*.') && h.backend !== 'served' && h.backend !== 'partial').map((h) => h.host)
+  acme.backend = blocking.length ? 'unserved' : 'served'
+  if (blocking.length) acme.blocking = blocking
+  const records = hosts.filter((h) => h.backend === 'served' || h.backend === 'partial')
+  const blocked = hosts.filter((h) => !records.includes(h))
+  return json(200, { node: n, supported: n.status === 'online', records, blocked, summary: { switchable: records.length, blocked: blocked.length } })
 }
 on('GET', '/nodes/:n/ingress', (m) => mockIngressView(m[1]!))
 on('POST', '/nodes/:n/ingress/dns-check', (m) => mockIngressView(m[1]!, true))
+on('POST', '/nodes/:n/ingress/recheck', (m) => { backendsCheckedAt = Date.now(); return mockIngressView(m[1]!) })
 on('POST', '/nodes/:n/ingress', (m) => {
   if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
   const n = F.nodes.find(n => n.id === m[1])
@@ -1870,6 +1915,28 @@ on('POST', '/nodes/:n/ingress', (m) => {
   if (n.ingress || (n.ingress_phase && n.ingress_phase !== 'failed')) return err(409, 'conflict', 'already preparing')
   n.ingress_phase = 'preparing'; n.ingress_error = ''; ingressReadyAt.set(n.id, Date.now() + 2500)
   return json(202, { state: 'preparing' })
+})
+// Backend migration: recreates the loopback-published instances of a service with the live
+// image. A stateful service stops once, so it needs confirm: true (409 needs_confirm otherwise).
+on('POST', '/orgs/:org/services/:s/migrate-backend', (m, b) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  const body = (b ?? {}) as { environment_id?: string; confirm?: boolean }
+  const env = body.environment_id || F.environments.find((e) => e.project_id === s.project_id && e.kind === 'production')?.id || ''
+  const mode = s.stateful || s.strategy === 'recreate' ? 'restart' : 'rolling'
+  if (migratedBackends.has(`${s.id}|${env}`)) return err(409, 'conflict', 'nothing to migrate: every instance of this service already publishes on its node\'s mesh address')
+  const target = { org_id: m[1], service_id: s.id, service: s.name, environment_id: env, mode, instances: [], total: mode === 'restart' ? 1 : 2 }
+  if (mode === 'restart' && !body.confirm) {
+    return json(409, { error: { code: 'conflict', message: `${s.name} stops once during the migration; repeat with confirm: true` }, ...target, needs_confirm: true, message: `${s.name} runs one copy and keeps its data in volumes, so migrating it stops the service once while the copy is recreated. Repeat with confirm: true to go ahead.` })
+  }
+  migrateSeq++
+  const now = new Date().toISOString()
+  const dep: Deployment = { id: `dep_migrate_${migrateSeq}`, org_id: m[1]!, project_id: s.project_id, service_id: s.id, environment_id: env, status: 'queued', trigger: 'migrate', image: s.source.type === 'git' ? `berth/${s.id}:live` : s.source.image, created_by: 'usr_lin', created_at: now }
+  F.deployments.unshift(dep)
+  F.events.set(dep.id, [{ deployment_id: dep.id, at: now, status: 'queued', message: 'Deployment queued' }])
+  setTimeout(() => { dep.status = 'starting'; dep.started_at = new Date().toISOString() }, 300)
+  setTimeout(() => { dep.status = 'live'; dep.finished_at = new Date().toISOString(); migratedBackends.add(`${s.id}|${env}`) }, 1200)
+  return json(201, { ...target, deployment: dep })
 })
 const edgeLogHistory = new Map<string, {id:number;at:string;level:string;message:string}[]>()
 on('GET', '/nodes/:n/edge-logs', (m, _b, url) => {

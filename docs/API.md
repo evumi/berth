@@ -348,6 +348,7 @@ characters turned into `-`, at most 32 characters.
 
 | Method | Path | Body / notes |
 |---|---|---|
+| POST | `/orgs/{org}/services/{service}/migrate-backend` | member: `{environment_id, confirm?}` → 201 `{deployment, mode, instances, total, org_id, service_id, service, environment_id}`. Queues a deployment with `trigger: migrate` that reuses the live image and recreates only the routed instances published on a loopback address of a node that has a mesh address (`instances`) and counts every routed instance in `total`. `mode` is `rolling` (a service that may run several copies: one instance at a time on its own node, the new copy is routed before the old one leaves, the others keep serving) or `restart` (a stateful service with volumes or a database: its copy is stopped and started once, a clustered database replaces its members through its own procedure). `restart` without `confirm: true` → 409 `{error, needs_confirm: true, mode, instances, message}` and nothing is queued. Nothing to migrate → 409 `conflict`. Instances that already publish on a mesh address are never touched. Audited `deployment.migrate_backend` |
 | POST | `/orgs/{org}/services/{service}/deployments` | member: `{environment_id, ref?}` → 201 deployment (status queued). `ref` is a 7–40 hex commit SHA (git services only). In a preview environment without `ref`, a git service of the pull request's repository is queued with the preview's approved head commit (`commit_sha` is set in the answer; 409 when the preview has none or is `pending_approval`/`deleted`), and a git service of another repository with its branch head (GitHub App services), else the image of its last live deployment in the preview or in production, else its configured branch. Cancels older queued deployments of the same service+env. A public service with a port gets its generated domain on the first deployment request in each environment. 503 `unavailable` when the panel runs without a deployment orchestrator (nothing is created) |
 | POST | `/orgs/{org}/deployments/{deployment}/rollback` | member: no body → 201 new deployment reusing that deployment's image (422 when it has none); 503 like above |
 | POST | `/orgs/{org}/deployments/{deployment}/cancel` | member: no body → the deployment, now `cancelled`; only before `switching` (else 409); a `recreate` deployment enters `switching` before it stops the previous version, so it cannot be cancelled after that |
@@ -2518,12 +2519,45 @@ responses are `Cache-Control: no-store`. Paths have the `/api/v1` prefix.
 
 | Method | Path | Result |
 |---|---|---|
-| GET | `/nodes/{node}/ingress` | `{node,supported,records}`; current connection capability and persisted progress |
+| GET | `/nodes/{node}/ingress` | `{node, supported, records, blocked, summary}`. Current connection capability, persisted progress and the last backend verification (see below) |
 | POST | `/nodes/{node}/ingress` | 202 `{state:"preparing"}`; start or retry; audited |
 | POST | `/nodes/{node}/ingress/dns-check` | Updated view; bounded DNS queries, never writes records |
+| POST | `/nodes/{node}/ingress/recheck` | Verifies every hostname's backends from the node again and returns the updated view. 409 while the node is not a ready ingress or a check is running |
+| POST | `/nodes/{node}/ingress/migrate` | `{confirm?}` → 202 `{queued: [result], needs_confirm: [result]}`. Runs the migrate-backend action (below) for every service that blocks one of the node's hostnames with a loopback-published instance. A stateful service stops once, so it is listed under `needs_confirm` until `confirm: true`. 409 while the node is not a ready ingress. Audited `platform.node.ingress_migrate` |
+
+Two readiness notions. "Ingress ready" (`ingress_phase: ready`) means the node's public HTTPS
+probe reached its catch-all and its panel relay is healthy. "A hostname can be switched" means
+the node reached the backends of that hostname. The view separates them:
+
+- `records`: the hostnames that can be switched now. `blocked`: the ones that cannot yet.
+  `summary` is `{switchable, blocked}` (the two lengths).
+- Every record carries the DNS fields (`host, kind, type, value, state, addresses,
+  check_command, cloudflare_command`) plus `backend`, `checked_at` and `instances`.
+- `backend` is `served` (every routed instance answered the node's health check over the
+  mesh), `partial` (some did, switchable with a warning), `unserved` (none did) or
+  `unchecked` (never verified from this node, a hostname that appeared after the last check).
+  Panel hostnames are covered by the relay check and are always `served`. A wildcard is
+  `served` only when every hostname it covers is. Otherwise it is blocked and `blocking` lists
+  those hostnames.
+- `instances`: `[{org_id, service_id, service, environment_id, instance_id, node, node_name,
+  addr, ok, reason?, detail?, hint?, migrate?}]`, one per routed instance of the hostname's
+  service. `reason` is `loopback_on_node` (published on 127.0.0.1 of another node, never
+  dialled), `unreachable` (dial error in `detail`), `unhealthy` (health check failed, HTTP
+  status in `detail`) or `agent_unavailable`. `migrate` says how the migrate-backend action
+  would recreate the instance: `rolling` (one at a time, no downtime) or `restart` (a stateful
+  single-copy service stops once). It is absent when the action does not apply.
+- The verification runs during promotion (phase `verifying`, after the public probe), on
+  `POST .../recheck`, and shortly after every route push to the node (a deployment changed
+  instances). Results are kept on the node row and cleared by a new attempt, a rollback or a
+  failure. A backend failure never fails the promotion.
+
+Several replicas of a service do not mean it runs on more than one node. They may all be on
+one node, and a hostname served by one node only has no cross-node high availability.
 
 Nodes add `ingress_phase` and `ingress_error`. Phases are preparing, plugins, routes, opening,
-verifying, activating, rolling_back, ready, failed; unset means no promotion. Existing ingress, pending promotion or
+verifying, activating, rolling_back, ready, failed; unset means no promotion. The node becomes
+an ingress member (`ingress: true`) only with `ready`, after its Agent acknowledged the commit
+of the public listener. Existing ingress, pending promotion or
 offline intent returns 409 on start; unsupported/disconnected agents or a missing public
 node IP return 422. A remote candidate whose rendered panel HTTP origin is loopback-only
 also returns 422 before preparation; configure the panel listener on its mesh address first.

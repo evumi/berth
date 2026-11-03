@@ -223,20 +223,23 @@ const nodeWriteCols = `id, name, status, ingress, worker, backend_ip, public_ip,
 	external_allowlist, external_allowlist_error, external_ports, public_address, edge_proxy, edge_port, capacity_reported_at,
 	arch, builder, cordoned, short_environment_dns, short_service_dns`
 
-const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at, region, ingress_phase, ingress_error`
+const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at, region, ingress_phase, ingress_error, ingress_backends`
 
 func scanNode(s scanner) (*core.Node, error) {
 	var n core.Node
 	var status string
 	var ingress, worker, relayed, runsc, extAllow, edge, builder, cordoned int
 	var seen, created, reported, offlineAt int64
-	var warnings, offlineState string
+	var warnings, offlineState, backends string
 	if err := s.Scan(&n.ID, &n.Name, &status, &ingress, &worker, &n.BackendIP, &n.PublicIP, &relayed, &runsc, &n.Version,
 		&n.CPUMilli, &n.MemoryMB, &n.CertSerial, &seen, &created, &warnings,
 		&extAllow, &n.ExternalAllowlistError, &n.ExternalPorts, &n.PublicAddress, &edge, &n.EdgePort, &reported,
 		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS,
-		&offlineState, &n.OfflineError, &offlineAt, &n.Region, &n.IngressPhase, &n.IngressError); err != nil {
+		&offlineState, &n.OfflineError, &offlineAt, &n.Region, &n.IngressPhase, &n.IngressError, &backends); err != nil {
 		return nil, err
+	}
+	if backends != "" {
+		_ = json.Unmarshal([]byte(backends), &n.IngressBackends)
 	}
 	n.ExternalAllowlist = extAllow == 1
 	n.EdgeProxy = edge == 1
