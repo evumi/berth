@@ -7,6 +7,7 @@ type Handler = (
 ) => Response | Promise<Response>
 export function installGeoMock(
   on: (method: string, path: string, h: Handler) => void,
+  flag: (name: string, fallback: string) => string = () => 'ok',
 ) {
   const json = (body: unknown) =>
     new Response(JSON.stringify(body), {
@@ -15,30 +16,42 @@ export function installGeoMock(
   let settings: GeoSettings = { enabled: false, default_node: '', rules: [] },
     since = 0
   const policies = new Map<string, ServiceGeo>()
+  // ?geo=failed → the first ingress node's download/verify fails; ?geo=agent_too_old → it
+  // cannot apply geo routing at all; ?geo=error → routes are not yet confirmed fleet-wide.
+  const failMode = flag('geo', 'ok')
   const view = (): GeoView => {
     const preparing = settings.enabled && Date.now() - since < 1500
+    const broken = settings.enabled && !preparing && (failMode === 'failed' || failMode === 'agent_too_old')
+    const ingress = nodes.filter((n) => n.ingress)
     return {
       settings,
-      state: settings.enabled
-        ? preparing
-          ? 'preparing'
-          : 'active'
-        : 'disabled',
+      state: settings.enabled ? (preparing ? 'preparing' : broken ? 'failed' : 'active') : 'disabled',
       database_version: 'dbip-country-lite-2026-11',
-      nodes: nodes
-        .filter((n) => n.ingress)
-        .map((n) => ({
+      error:
+        settings.enabled && !preparing && failMode === 'error'
+          ? 'Some ingress nodes have not confirmed the routing configuration'
+          : undefined,
+      nodes: ingress.map((n, i) => {
+        const nodeBroken = broken && i === 0
+        return {
           node: n.id,
           name: n.name,
           region: n.region ?? '',
-          state: settings.enabled
-            ? preparing
-              ? 'downloading'
-              : 'ready'
-            : 'disabled',
+          state: nodeBroken
+            ? failMode
+            : settings.enabled
+              ? preparing
+                ? 'downloading'
+                : 'ready'
+              : 'disabled',
           version: settings.enabled ? 'dbip-country-lite-2026-11' : '',
-          bytes: settings.enabled && !preparing ? 8515063 : 0,
-        })),
+          bytes: settings.enabled && !preparing && !nodeBroken ? 8515063 : 0,
+          error:
+            nodeBroken && failMode === 'failed'
+              ? 'Agent could not apply GeoIP settings; check its version, connectivity and data directory permissions'
+              : undefined,
+        }
+      }),
     }
   }
   on('GET', '/platform/geo', () => json(view()))

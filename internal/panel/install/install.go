@@ -24,10 +24,12 @@ import (
 	"sync"
 	"text/template"
 	"time"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 // DefaultTraefikImage is the pinned Traefik for ingress nodes (v3.5.4, manifest list digest).
-const DefaultTraefikImage = "traefik:v3.5.4@sha256:4df0a50fcf71b454c0d7ad17675776dc8d37359deae3291895bdaa008c1b9972"
+const DefaultTraefikImage = core.TraefikImage
 
 //go:embed install.sh.tmpl
 var scriptTmpl string

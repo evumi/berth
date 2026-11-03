@@ -30,10 +30,23 @@ func TestHTTPMetricsDeltaAndGaps(t *testing.T) {
 	if a == nil || a.Seconds != 10 || a.Statuses[200] != 20 || a.Statuses[404] != 3 || a.Statuses[500] != 2 {
 		t.Fatalf("delta %+v", a)
 	}
+	// The request rate is the same delta over the same seconds (25 requests in 10 s).
+	if r, ok := m.HTTPRate("a", base.Add(10*time.Second)); !ok || r.RequestsPerSecond != 2.5 || !r.At.Equal(base.Add(10*time.Second)) {
+		t.Fatalf("rate %+v %v", r, ok)
+	}
+	if _, ok := m.HTTPRate("a", base.Add(2*time.Minute)); ok {
+		t.Fatal("a rate older than a minute is still reported")
+	}
+	if _, ok := m.HTTPRate("c", base); ok {
+		t.Fatal("unknown node has a rate")
+	}
 	if len(m.httpBuckets) != 2 {
 		t.Fatal("nodes mixed")
 	}
 	sample("a", 20, map[int32]int64{200: 2}, 2) // restart
+	if _, ok := m.HTTPRate("a", base.Add(20*time.Second)); ok {
+		t.Fatal("a restart baseline has a rate")
+	}
 	sample("a", 30, map[int32]int64{200: 12}, 2)
 	if a.Seconds != 20 || a.Statuses[200] != 30 {
 		t.Fatalf("restart counted history %+v", a)

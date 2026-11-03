@@ -29,6 +29,16 @@ type EdgeInput struct {
 	Revoked     []string
 	// Hosts are the domains (by domain id) that go through the edge.
 	Hosts map[string]EdgeHost
+	// Cache is the platform response cache setting (docs/EDGE-CACHE.md); nil: agents keep
+	// their defaults.
+	Cache *core.EdgeCachePlatform
+	// Purges are the recent manual cache purges every ingress node runs once (by id).
+	Purges []EdgePurge
+}
+
+// EdgePurge is one manual cache purge: a host and an optional path prefix.
+type EdgePurge struct {
+	ID, Host, Prefix string
 }
 
 // EdgeHost is one domain's edge settings.
@@ -39,6 +49,7 @@ type EdgeHost struct {
 	Protected   bool
 	Toolbar     bool
 	ForwardUser bool
+	CacheOff    bool // the service turned the response cache off
 	Deployment  *agentpb.EdgeDeployment
 }
 
@@ -94,6 +105,16 @@ func newEdge(in *EdgeInput) *agentpb.ApplyEdge {
 	}
 	ae.RevokedShareIds = append([]string(nil), in.Revoked...)
 	sort.Strings(ae.RevokedShareIds)
+	if c := in.Cache; c != nil {
+		ae.Cache = &agentpb.EdgeCacheConfig{Enabled: c.Enabled, MemoryMb: int32(c.MemoryMB), DiskMb: int32(c.DiskMB), MaxObjectMb: int32(c.MaxObjectMB)}
+		if c.DiskMB == 0 {
+			ae.Cache.DiskMb = -1 // 0 on the wire means "default" to the agent
+		}
+	}
+	for _, p := range in.Purges {
+		ae.Purge = append(ae.Purge, &agentpb.EdgePurge{Id: p.ID, Host: strings.ToLower(p.Host), Prefix: p.Prefix})
+	}
+	sort.Slice(ae.Purge, func(a, b int) bool { return ae.Purge[a].Id < ae.Purge[b].Id })
 	return ae
 }
 

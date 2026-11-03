@@ -1,0 +1,159 @@
+package agent
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/containerd/errdefs"
+	"github.com/evumi/berth/internal/core"
+	"github.com/moby/moby/client"
+)
+
+// webTrustFlag and websecureTrustFlag are the Traefik CLI flags that make the node's own
+// Traefik believe the X-Forwarded-For / X-Real-IP it gets from a trusted peer (WAF.md "Visitor
+// IP and Cloudflare"): forwardedHeaders.trustedIPs is static Traefik configuration and only
+// takes effect on a restart, which is why changing it means recreating the container.
+const (
+	webTrustFlag       = "--entrypoints.web.forwardedHeaders.trustedIPs="
+	websecureTrustFlag = "--entrypoints.websecure.forwardedHeaders.trustedIPs="
+	// installConfigLabel marks the base single-node Traefik that scripts/install.sh starts
+	// directly (never through ingressSetup/ConfigureIngress, so it never carries ingressOwner).
+	installConfigLabel = "berth.install.config"
+	// trustDebounceDefault coalesces a burst of route pushes (each one re-evaluates the
+	// policy) into a single Traefik restart.
+	trustDebounceDefault = 5 * time.Second
+)
+
+// traefikTrustArgs returns args with any previous trust flags removed and, when trusted is
+// non-empty, the current ones appended. Pure: used both to build a fresh container's command
+// line (ingress.go configureLocked) and to rewrite a running one's (recreateTraefikTrust).
+func traefikTrustArgs(args []string, trusted []string) []string {
+	out := make([]string, 0, len(args)+2)
+	for _, a := range args {
+		if strings.HasPrefix(a, webTrustFlag) || strings.HasPrefix(a, websecureTrustFlag) {
+			continue
+		}
+		out = append(out, a)
+	}
+	if len(trusted) == 0 {
+		return out
+	}
+	csv := strings.Join(trusted, ",")
+	return append(out, webTrustFlag+csv, websecureTrustFlag+csv)
+}
+
+func (p *ingressSetup) logger() *slog.Logger {
+	if p.cfg.Logger != nil {
+		return p.cfg.Logger
+	}
+	return slog.Default()
+}
+
+// updateTrustedProxies re-evaluates the client-IP policy carried by a routes push (see
+// deriveTrustedProxies/clientIPFromRoutes in trustedproxies.go) and keeps the persisted file and
+// this node's Traefik in step with it. Called from dispatch.go's PanelMessage_Routes case with
+// d.routeMu held, so it is never entered concurrently with itself; it is re-evaluated on every
+// push, so one that undoes a change (or repeats the current one) is a correctly-detected no-op.
+func (p *ingressSetup) updateTrustedProxies(trusted []string) {
+	if p == nil {
+		return
+	}
+	changed, err := writeTrustedProxiesFile(p.cfg.DataDir, trusted)
+	if err != nil {
+		p.logger().Warn("traefik trust: could not persist trusted proxies", "err", err)
+		return
+	}
+	if !changed || p.cli == nil {
+		return
+	}
+	p.scheduleTrustRestart(trusted)
+}
+
+// scheduleTrustRestart debounces: a burst of route pushes each reset the timer, so only the
+// last one in the burst actually restarts Traefik.
+func (p *ingressSetup) scheduleTrustRestart(trusted []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	p.trustPending = trusted
+	if p.trustTimer != nil {
+		p.trustTimer.Stop()
+	}
+	delay := p.trustDebounce
+	if delay <= 0 {
+		delay = trustDebounceDefault
+	}
+	p.trustTimer = time.AfterFunc(delay, p.fireTrustRestart)
+}
+
+// fireTrustRestart runs after the debounce delay. It holds mu for the whole Traefik mutation,
+// the same lock configureLocked/reset/close take, so it can never race the promotion flow's own
+// container create/remove. During an uncommitted promotion window (p.lease != nil: prepared but
+// not yet committed, or a probe awaiting commit) it only updates the file and skips the restart:
+// the promotion's own next container creation (configureLocked) reads the file fresh and bakes
+// the flags in, so acting here too would just be a redundant restart racing that same window.
+func (p *ingressSetup) fireTrustRestart() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.lease != nil {
+		return
+	}
+	trusted := p.trustPending
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := p.recreateTraefikTrustLocked(ctx, trusted); err != nil {
+		p.logger().Warn("traefik trust: could not restart Traefik with the updated trusted proxies", "err", err)
+	}
+}
+
+// recreateTraefikTrustLocked recreates the node's berth-traefik container with the same Image,
+// Cmd (trust flags added/replaced/removed), Mounts, HostConfig and labels. mu must already be
+// held (see fireTrustRestart). It is deliberately conservative: anything that does not look like
+// a Traefik this agent (or scripts/install.sh) owns is left alone.
+func (p *ingressSetup) recreateTraefikTrustLocked(ctx context.Context, trusted []string) error {
+	if p.cli == nil {
+		return nil
+	}
+	existing, err := p.cli.ContainerInspect(ctx, ingressContainer, client.ContainerInspectOptions{})
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			// Not an ingress node (or not promoted yet): the file is all that matters here.
+			return nil
+		}
+		return fmt.Errorf("inspect %s: %w", ingressContainer, err)
+	}
+	c := existing.Container
+	if c.Config == nil || c.Config.Image != core.TraefikImage {
+		p.logger().Warn("traefik trust: container is not the pinned Traefik image; leaving it alone", "name", ingressContainer)
+		return nil
+	}
+	labels := c.Config.Labels
+	_, installed := labels[installConfigLabel]
+	if !installed && labels[ingressOwner] != p.node {
+		p.logger().Warn("traefik trust: container is not labeled as ours; leaving it alone", "name", ingressContainer)
+		return nil
+	}
+	newCmd := traefikTrustArgs(c.Config.Cmd, trusted)
+	if slices.Equal(newCmd, c.Config.Cmd) {
+		return nil // already applied (e.g. install.sh was re-run with the same file)
+	}
+	cfgCopy := *c.Config
+	cfgCopy.Cmd = newCmd
+	if _, err := p.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{Force: true}); err != nil {
+		return fmt.Errorf("remove %s: %w", ingressContainer, err)
+	}
+	created, err := p.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: ingressContainer, Config: &cfgCopy, HostConfig: c.HostConfig})
+	if err != nil {
+		return fmt.Errorf("recreate %s: %w", ingressContainer, err)
+	}
+	if _, err := p.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+		return fmt.Errorf("start recreated %s: %w", ingressContainer, err)
+	}
+	return nil
+}

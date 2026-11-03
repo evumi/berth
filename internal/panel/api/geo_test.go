@@ -36,6 +36,16 @@ func TestPlatformGeoEmptyRulesRemainArray(t *testing.T) {
 	}
 }
 
+// G10: GET/PUT /platform/geo must stay platform-admin only.
+func TestPlatformGeoRequiresPlatformAdmin(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	h.s.d.Geo = georouting.New(georouting.Config{Store: h.db})
+	member := h.login("member@example.com", "member password")
+	member.must(403, "GET", "/platform/geo", nil, nil)
+	member.must(403, "PUT", "/platform/geo", map[string]any{"enabled": false}, nil)
+	var v georouting.View
+	w.owner.must(200, "GET", "/platform/geo", nil, &v)
+}
 func TestNodeRegionAdminValidation(t *testing.T) {
 	h, w, _ := p2Harness(t)
 	ctx := context.Background()

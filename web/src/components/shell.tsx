@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { useGeoText } from '@/i18n/geo'
+import { useEdgeOverviewText } from '@/i18n/edge-overview'
 import { RouteSkeleton } from './page-skeleton'
 import { Link, useNavigate, useParams, useRouter, useRouterState } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
@@ -50,6 +51,7 @@ import {
   Users,
   X,
   type LucideIcon,
+  Radar,
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q } from '@/lib/queries'
@@ -556,7 +558,7 @@ interface TabItem {
 }
 
 function useOrgTabs(org: string): TabItem[] {
-  const t = useT(), geo = useGeoText()
+  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText()
   const me = useMe()
   const role = useOrgRole(org)
   const nodes = useQuery({ ...q.nodes(), enabled: me.platform_admin })
@@ -569,6 +571,7 @@ function useOrgTabs(org: string): TabItem[] {
   items.push({ to: '/o/$org/members', label: t.nav.members, icon: Users })
   if (role === 'owner') items.push({ to: '/o/$org/audit', label: t.nav.audit, icon: ScrollText })
   if (me.platform_admin) items.push({ to: '/o/$org/plugins', label: geo.plugins, icon: Puzzle })
+  if (me.platform_admin) items.push({ to: '/o/$org/edge', label: edge.title, icon: Radar })
   items.push({ to: '/o/$org/settings', label: t.nav.settings, icon: Settings, heading: true })
   items.push(
       { to: '/o/$org/settings', label: t.orgSettings.tabs.general, icon: SlidersHorizontal, exact: true, nested: true },

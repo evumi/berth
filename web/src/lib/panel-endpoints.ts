@@ -1,4 +1,4 @@
-import type { PanelEndpointNodeStatus } from './types'
+import type { MeshControl, PanelEndpointNodeStatus } from './types'
 
 export const MAX_PANEL_ENDPOINTS = 8
 
@@ -23,4 +23,13 @@ export type AgentEndpointState = 'current' | 'outdated' | 'unsupported'
 export function agentEndpointState(list: string[], node: PanelEndpointNodeStatus): AgentEndpointState {
   if (!node.supported) return 'unsupported'
   return sameEndpoints(list, node.endpoints) ? 'current' : 'outdated'
+}
+
+export type MeshControlState = 'none' | 'unknown' | 'known'
+
+/** none: no mesh. unknown: a mesh, but the panel host is not a member, so control streams stay
+ * public. known: agents in the mesh move their stream to the address. */
+export function meshControlState(m: MeshControl | undefined): MeshControlState {
+  if (!m?.configured) return 'none'
+  return m.address ? 'known' : 'unknown'
 }

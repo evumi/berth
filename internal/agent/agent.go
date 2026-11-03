@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/evumi/berth/internal/agent/volcopy"
 	"github.com/evumi/berth/internal/agent/wafplugin"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -59,6 +61,9 @@ type agent struct {
 	// pubIP detects and caches the node's public IP (publicip.go); nil: interface only.
 	pubIP     *publicIPWatcher
 	endpoints *panelEndpoints
+	conns     *panelConns
+	// control is what the stream reports about its path (meshcontrol.go).
+	control controlState
 
 	sessMu sync.Mutex
 	sess   *session
@@ -103,6 +108,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if err != nil {
 		return err
 	}
+	ident.Ingress = ident.Ingress || ingressPrepared(cfg.DataDir)
 	holder, err := newIdentityHolder(ident)
 	if err != nil {
 		return err
@@ -231,6 +237,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		node:      &nodeMetrics{procRoot: "/proc", diskPath: cfg.DataDir},
 		mesh:      mn,
 		endpoints: endpoints,
+		control:   controlState{min: cfg.MeshProbeMin, max: cfg.MeshProbeMax},
 
 		envProxies: envProxies,
 		edge:       edgeRun,
@@ -308,6 +315,16 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if deps.Runtime == nil {
 		if cli, err := client.New(client.FromEnv); err == nil {
 			defer cli.Close()
+			if runtime.GOOS == "linux" {
+				a.disp.ingress = &ingressSetup{cfg: cfg, node: ident.NodeID, cli: cli}
+				if ingressPrepared(cfg.DataDir) && !a.disp.ingress.committed() {
+					if _, err := a.disp.ingress.configure(ctx, false, false); err != nil {
+						a.log.Warn("unfinished ingress could not be closed; retrying in background")
+						a.disp.ingress.lease = time.AfterFunc(time.Second, a.disp.ingress.expire)
+					}
+				}
+				defer a.disp.ingress.close()
+			}
 			a.disp.valkey = &valkey.Runner{Docker: cli}
 			a.disp.browse = &dbbrowse.Runner{Docker: cli}
 			// Redact (optional): rt is the Runtime external_tls_rotate's new private key must
@@ -322,6 +339,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	} else if deps.Valkey != nil {
 		a.disp.valkey = deps.Valkey
 	}
+	a.disp.ingressListenersReady = func() bool { return edgeRun.status().GetRunning() && relayRun.available() }
 	a.disp.updater = newSelfUpdater(cfg.Version, a.log, a.disp.caPEM, restart)
 	if deps.SelfUpdate != nil {
 		deps.SelfUpdate(a.disp.updater)
@@ -336,15 +354,18 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	a.disp.exec = newExecManager(a.log, execer, execLimits{MaxSessions: cfg.MaxExecSessions}, a.send)
 
 	conns := &panelConns{conns: map[string]*grpc.ClientConn{}, dial: func(addr string) []grpc.DialOption {
+		// The mesh control address is verified strictly: the certificate must cover it.
+		strict := addr == endpoints.meshAddr()
 		return append([]grpc.DialOption{
-			grpc.WithTransportCredentials(credentials.NewTLS(holder.clientTLS(hostOnly(addr)))),
+			grpc.WithTransportCredentials(credentials.NewTLS(holder.clientTLS(hostOnly(addr), strict))),
 			grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 			// An editable app's build request carries its files (up to 8 MiB); gRPC's default is 4 MiB.
 			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16 << 20)),
 		}, deps.DialOptions...)
 	}}
 	defer conns.closeAll()
-	addrs, ver := endpoints.dialList()
+	a.conns = conns
+	addrs, _, ver := endpoints.dialList(a.dialMesh())
 	if _, err := conns.use(addrs[0]); err != nil {
 		return err
 	}
@@ -374,12 +395,17 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	attempt, unreachable, idx := 0, 0, 0
 	for {
 		// A changed list restarts at its first address, so a new endpoint is tried right away.
-		addrs, v := endpoints.dialList()
+		// The mesh control address leads once the node joined; it is preferred on every
+		// reconnect, so a restart of either side comes back on the private path.
+		addrs, prefer, v := endpoints.dialList(a.dialMesh())
 		if v != ver {
 			ver, idx = v, 0
 			conns.retain(addrs)
 		}
-		i, err := conns.ready(ctx, addrs, idx, cfg.DialBudget)
+		if idx >= len(addrs) {
+			idx = 0
+		}
+		i, err := conns.ready(ctx, addrs, idx, cfg.DialBudget, prefer, cfg.MeshPreferGrace)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -389,6 +415,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			// rounds stay a dial budget apart instead, with jitter so agents spread out.
 			delay := backoff(unreachable, cfg.ReconnectMin, max(cfg.ReconnectMin, cfg.DialBudget))
 			unreachable++
+			a.control.releaseHold() // a held-off mesh address beats no panel at all
 			a.log.Warn("panel unreachable, retrying", "panels", addrs, "err", err, "in", delay.Round(time.Millisecond))
 			if !sleepCtx(ctx, delay) {
 				return nil
@@ -397,11 +424,11 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		}
 		unreachable, idx = 0, i
 		addr := addrs[idx]
-		a.log.Info("dialing panel", "panel", addr)
+		a.log.Info("dialing panel", "panel", addr, "path", a.pathOf(addr))
 		start := time.Now()
 		conn, err := conns.use(addr)
 		if err == nil {
-			err = a.session(ctx, agentpb.NewAgentServiceClient(conn))
+			addr, err = a.session(ctx, agentpb.NewAgentServiceClient(conn), addr)
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -410,14 +437,36 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		if lasted > time.Minute {
 			attempt = 0
 		}
+		if addr == endpoints.meshAddr() {
+			a.control.endedMeshSession(lasted, err)
+		}
 		delay := backoff(attempt, cfg.ReconnectMin, cfg.ReconnectMax)
 		attempt++
+		if i := slices.Index(addrs, addr); i >= 0 {
+			idx = i // the session may have moved to the mesh address
+		}
 		idx = nextPanelAddr(len(addrs), idx, lasted)
 		a.log.Warn("panel stream ended, reconnecting", "panel", addr, "err", err, "in", delay.Round(time.Millisecond))
 		if !sleepCtx(ctx, delay) {
 			return nil
 		}
 	}
+}
+
+// dialMesh reports whether the mesh control address belongs in the dial order: this node has
+// a mesh address (joined, or joined before a restart) and no short mesh session just ended.
+func (a *agent) dialMesh() bool {
+	_, ip, _ := a.mesh.snapshot()
+	return ip != "" && !a.control.heldOff()
+}
+
+// pathOf names the path of a panel address for logs: mesh for the control plane's mesh
+// address, else public.
+func (a *agent) pathOf(addr string) string {
+	if addr != "" && addr == a.endpoints.meshAddr() {
+		return "mesh"
+	}
+	return "public"
 }
 
 // sleepCtx waits for d and reports false when ctx ended first.
@@ -444,45 +493,43 @@ func backoff(attempt int, min, max time.Duration) time.Duration {
 	return min/2 + time.Duration(rand.Int64N(int64(d-min/2)+1))
 }
 
-func (a *agent) session(ctx context.Context, client agentpb.AgentServiceClient) error {
+// stream is one Connect stream with its writer, heartbeat and reader goroutines.
+type stream struct {
+	addr   string
+	sess   *session
+	cancel context.CancelFunc
+	done   chan struct{} // closed once the reader ended and the goroutines are gone
+	err    error         // why, valid after done
+	acked  chan struct{} // closed on the panel's HelloAck: the stream was adopted
+	ackMu  sync.Once
+}
+
+// openStream dials client's stream, sends Hello and starts the goroutines that serve it.
+// Commands it receives are dispatched like on any other stream; their results go to the
+// agent's current session (the panel matches results by request id, not by stream).
+func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClient, addr string) (*stream, error) {
 	sctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if a.disp.volumes != nil {
-		a.disp.volumes.setClient(client)
-		defer a.disp.volumes.setClient(nil)
-	}
-	stream, err := client.Connect(sctx)
+	st, err := client.Connect(sctx)
 	if err != nil {
-		return fmt.Errorf("connect: %w", err)
+		cancel()
+		return nil, fmt.Errorf("connect: %w", err)
 	}
-	hello, err := a.hello(sctx)
+	hello, err := a.hello(sctx, addr)
 	if err != nil {
-		return err
+		cancel()
+		return nil, err
 	}
-	if err := stream.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Hello{Hello: hello}}); err != nil {
-		return fmt.Errorf("send hello: %w", err)
+	if err := st.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Hello{Hello: hello}}); err != nil {
+		cancel()
+		return nil, fmt.Errorf("send hello: %w", err)
 	}
-	a.log.Info("connected to panel", "containers", len(hello.GetContainers()))
-
+	a.log.Info("connected to panel", "panel", addr, "path", a.pathOf(addr), "containers", len(hello.GetContainers()))
 	s := &session{out: make(chan *agentpb.AgentMessage, outQueue), done: make(chan struct{})}
-	a.sessMu.Lock()
-	a.sess = s
-	a.sessMu.Unlock()
-	defer func() {
-		a.sessMu.Lock()
-		if a.sess == s {
-			a.sess = nil
-		}
-		a.sessMu.Unlock()
-		close(s.done)
-	}()
-
+	r := &stream{addr: addr, sess: s, cancel: cancel, done: make(chan struct{}), acked: make(chan struct{})}
 	errc := make(chan error, 2)
 	var wg sync.WaitGroup
-	defer wg.Wait()
-	defer cancel()
 	wg.Add(2)
-	// the only goroutine that calls stream.Send after Hello
+	// the only goroutine that calls st.Send after Hello
 	go func() {
 		defer wg.Done()
 		for {
@@ -490,7 +537,7 @@ func (a *agent) session(ctx context.Context, client agentpb.AgentServiceClient) 
 			case <-sctx.Done():
 				return
 			case m := <-s.out:
-				if err := stream.Send(m); err != nil {
+				if err := st.Send(m); err != nil {
 					errc <- fmt.Errorf("send: %w", err)
 					cancel()
 					return
@@ -502,22 +549,134 @@ func (a *agent) session(ctx context.Context, client agentpb.AgentServiceClient) 
 		defer wg.Done()
 		a.heartbeatLoop(sctx, s)
 	}()
-
-	for {
-		msg, err := stream.Recv()
-		if err != nil {
-			select {
-			case werr := <-errc:
-				return werr
-			default:
+	go func() {
+		defer close(r.done)
+		defer wg.Wait()
+		defer cancel()
+		defer close(s.done)
+		for {
+			msg, err := st.Recv()
+			if err != nil {
+				select {
+				case werr := <-errc:
+					r.err = werr
+				default:
+					if errors.Is(err, io.EOF) {
+						r.err = errors.New("panel closed the stream")
+					} else {
+						r.err = fmt.Errorf("recv: %w", err)
+					}
+				}
+				return
 			}
-			if errors.Is(err, io.EOF) {
-				return errors.New("panel closed the stream")
+			if ack := msg.GetHelloAck(); ack != nil {
+				r.ackMu.Do(func() { close(r.acked) })
+				a.log.Debug("panel adopted the stream", "panel", addr, "remote", ack.GetRemoteAddr(), "path", ack.GetPath())
+				continue
 			}
-			return fmt.Errorf("recv: %w", err)
+			a.disp.handle(ctx, sctx, msg)
 		}
-		a.disp.handle(ctx, sctx, msg)
+	}()
+	return r, nil
+}
+
+// setSess makes s the session results and heartbeats go to; a nil s clears it only when cur
+// is still the current one (a replaced session must not clear its successor).
+func (a *agent) setSess(s, cur *session) {
+	a.sessMu.Lock()
+	if s != nil || a.sess == cur {
+		a.sess = s
 	}
+	a.sessMu.Unlock()
+}
+
+// session serves one control stream on addr until it ends and returns the address it ended
+// on. While the stream is not on the control plane's mesh address, a prober looks for that
+// path and the stream is taken over to it once the panel adopted the new one.
+func (a *agent) session(ctx context.Context, client agentpb.AgentServiceClient, addr string) (string, error) {
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if a.disp.volumes != nil {
+		a.disp.volumes.setClient(client)
+		defer a.disp.volumes.setClient(nil)
+	}
+	cur, err := a.openStream(sctx, client, addr)
+	if err != nil {
+		return addr, err
+	}
+	a.control.dialed(addr)
+	a.setSess(cur.sess, nil)
+	defer func() { a.setSess(nil, cur.sess) }()
+
+	requests := make(chan *switchRequest)
+	var curMu sync.Mutex
+	curAddr := func() string {
+		curMu.Lock()
+		defer curMu.Unlock()
+		return cur.addr
+	}
+	prober := make(chan struct{})
+	defer func() { cancel(); <-prober }()
+	go func() { defer close(prober); a.meshProber(sctx, curAddr, requests) }()
+	for {
+		select {
+		case <-cur.done:
+			return cur.addr, cur.err
+		case req := <-requests:
+			next, client, err := a.takeover(sctx, cur, req.addr)
+			req.done <- err
+			if err != nil {
+				continue
+			}
+			curMu.Lock()
+			cur = next
+			curMu.Unlock()
+			if a.disp.volumes != nil {
+				a.disp.volumes.setClient(client)
+			}
+		}
+	}
+}
+
+// takeover opens a second stream on the verified mesh address and waits for the panel's
+// HelloAck on it: the registry replaces a node's connection on a new Hello, acknowledges it
+// and ends the old stream ("connection replaced"). Only the ack counts; the old stream ending
+// for any other reason inside the window proves nothing (a panel that pushed a mesh address
+// always acks, so there is no older panel to fall back to a heuristic for). Until then both
+// streams are served. If the new stream ends first (refused) or the window passes without an
+// ack (a different panel behind that address), the new stream is closed and cur keeps serving.
+func (a *agent) takeover(ctx context.Context, cur *stream, addr string) (*stream, agentpb.AgentServiceClient, error) {
+	conn, err := a.conns.conn(addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	client := agentpb.NewAgentServiceClient(conn)
+	next, err := a.openStream(ctx, client, addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Results and heartbeats move to the new stream right away: when it is adopted the old
+	// one is about to end, and when it is refused the panel resends what was lost on it.
+	a.setSess(next.sess, nil)
+	window := time.NewTimer(a.cfg.MeshTakeoverWindow)
+	defer window.Stop()
+	select {
+	case <-next.acked:
+		if _, err := a.conns.use(addr); err != nil { // renewals now run over the mesh connection
+			a.log.Warn("mesh connection lost right after the takeover", "err", err)
+		}
+		a.control.switched(addr)
+		a.log.Info("control stream moved to the mesh address", "panel", addr, "old", cur.addr)
+		return next, client, nil
+	case <-next.done:
+		err = fmt.Errorf("panel refused the stream on %s: %w", addr, next.err)
+	case <-window.C:
+		err = fmt.Errorf("the panel behind %s did not acknowledge the stream within %v", addr, a.cfg.MeshTakeoverWindow)
+	}
+	next.cancel()
+	<-next.done
+	a.setSess(cur.sess, nil)
+	return nil, nil, err
 }
 
 // send queues m on the current session. It returns false (dropping m) when there is no session
@@ -539,7 +698,31 @@ func (a *agent) send(ctx context.Context, m *agentpb.AgentMessage) bool {
 	}
 }
 
-func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
+// edgeStatus is EdgeStatus for Hello and Heartbeat with the HTTP/3 state the ingress setup
+// knows (nil field: unknown, docs/EDGE-OVERVIEW.md).
+func (a *agent) edgeStatus() *agentpb.EdgeStatus {
+	s := a.edge.status()
+	if s != nil {
+		s.Http3 = a.disp.ingress.http3()
+	}
+	return s
+}
+
+// geoStatusReport is Heartbeat.geo_status_json: the GeoStatus the panel's geo manager reads
+// plus when the database was loaded, which only the edge overview uses (older agents omit it).
+func geoStatusReport(g *geoplugin.Manager) any {
+	st := g.Status()
+	var at int64
+	if t := g.LoadedAt(); !t.IsZero() && st.State == "ready" {
+		at = t.Unix()
+	}
+	return struct {
+		core.GeoStatus
+		LoadedAtUnix int64 `json:"loaded_at_unix,omitempty"`
+	}{st, at}
+}
+
+func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, error) {
 	ident, _ := a.id.get()
 	caps, err := a.rt.Capabilities(ctx)
 	if err != nil {
@@ -557,7 +740,9 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		}
 	}
 	_, tunErr := os.Stat("/dev/net/tun")
+	a.disp.ingress.refreshHTTP3(ctx)
 	panelAddrs := a.endpoints.pushedList()
+	_, switchErr := a.control.snapshot()
 	backend, _, relayed := a.mesh.snapshot()
 	iso, isoErr := a.isolation()
 	ext, extErr, extN := a.externalAllowlist()
@@ -580,10 +765,11 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		MemoryMb:                int32(caps.MemTotalBytes >> 20),
 		Containers:              containers,
 		Jobs:                    jobs,
-		Edge:                    a.edge.status(),
+		Edge:                    a.edgeStatus(),
 		GeoRouting:              true,
 		EdgeLogs:                true,
 		EdgeLogHistory:          true,
+		IngressUpgrade:          a.disp.ingress != nil,
 		Waf:                     true,
 		Moe:                     true,
 		Config:                  a.configStatus(),
@@ -591,6 +777,10 @@ func (a *agent) hello(ctx context.Context) (*agentpb.Hello, error) {
 		SelfUpdate:              a.disp.updater != nil,
 		PanelEndpoints:          panelAddrs,
 		PanelEndpointsSupported: true,
+		MeshControlSupported:    true,
+		MeshControlAddr:         a.endpoints.meshAddr(),
+		ControlDialAddr:         dialAddr,
+		ControlSwitchError:      switchErr,
 		PanelRelay:              a.relay.available(),
 		ListenerHandover:        handover.Supported,
 		ShortEnvironmentDns:     true,
@@ -664,7 +854,10 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		_, meshIP, relayed := a.mesh.snapshot()
 		iso, isoErr := a.isolation()
 		ext, extErr, extN := a.externalAllowlist()
+		dialAddr, switchErr := a.control.snapshot()
 		hb := &agentpb.Heartbeat{
+			ControlDialAddr:        dialAddr,
+			ControlSwitchError:     switchErr,
 			Isolation:              iso,
 			IsolationError:         isoErr,
 			ExternalAllowlist:      ext,
@@ -678,17 +871,23 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			MemoryUsedMb:           n.memUsedMB,
 			DiskFreeMb:             n.diskFreeMB,
 			Containers:             stats,
-			Edge:                   a.edge.status(),
+			Edge:                   a.edgeStatus(),
 			Memory:                 memory,
 		}
 		if a.moe != nil {
 			hb.MoeStatusJson, _ = json.Marshal(a.moe.Status())
 		}
 		if a.geo != nil {
-			hb.GeoStatusJson, _ = json.Marshal(a.geo.Status())
+			hb.GeoStatusJson, _ = json.Marshal(geoStatusReport(a.geo))
 		}
 		if a.waf != nil {
-			hb.WafStatusJson, _ = json.Marshal(a.waf.Status())
+			status := a.waf.Status()
+			// The capacity (32 active profiles) is enforced by the edge's routing table, not
+			// the plugin process, so which profiles are over it is reported from there.
+			if a.edge != nil && a.edge.srv != nil {
+				status.DroppedProfiles = a.edge.srv.DroppedWAFProfiles()
+			}
+			hb.WafStatusJson, _ = json.Marshal(status)
 			if events := a.waf.Events(); len(events) > 0 {
 				b, _ := json.Marshal(events)
 				a.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_WafEventsJson{WafEventsJson: b}})

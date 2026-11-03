@@ -49,6 +49,17 @@ type Config struct {
 	// P1 multi-node.
 	DockerCertsDir    string        // where the panel registry's CA is trusted; default /etc/docker/certs.d
 	MeshCheckInterval time.Duration // mesh IP / DERP-only check, default 60s
+	// Control plane over the mesh (docs/CONTROL-PLANE-OVER-MESH.md). MeshProbeInitial is the
+	// wait before the first switch attempt of a session, MeshProbeMin/Max bound the backoff
+	// between failed attempts, MeshPreferGrace is how long a ready public address waits for the
+	// mesh address on reconnect, MeshVerifyTimeout bounds the TCP+TLS check of the mesh address
+	// (a timeout means no route or the ACL), MeshTakeoverWindow bounds one takeover.
+	MeshProbeInitial   time.Duration // default 5s
+	MeshProbeMin       time.Duration // default 30s
+	MeshProbeMax       time.Duration // default 10m
+	MeshPreferGrace    time.Duration // default 3s
+	MeshVerifyTimeout  time.Duration // default 5s
+	MeshTakeoverWindow time.Duration // default 10s
 
 	// AllowPrivateDials lets backup uploads reach private, CGNAT/mesh and ULA S3 endpoints
 	// (git clones get the same switch through build.Config.AllowPrivateGit).
@@ -144,6 +155,24 @@ func (c *Config) defaults() {
 	}
 	if c.MeshCheckInterval <= 0 {
 		c.MeshCheckInterval = time.Minute
+	}
+	if c.MeshProbeInitial <= 0 {
+		c.MeshProbeInitial = 5 * time.Second
+	}
+	if c.MeshProbeMin <= 0 {
+		c.MeshProbeMin = 30 * time.Second
+	}
+	if c.MeshProbeMax <= 0 {
+		c.MeshProbeMax = 10 * time.Minute
+	}
+	if c.MeshPreferGrace <= 0 {
+		c.MeshPreferGrace = 3 * time.Second
+	}
+	if c.MeshVerifyTimeout <= 0 {
+		c.MeshVerifyTimeout = 5 * time.Second
+	}
+	if c.MeshTakeoverWindow <= 0 {
+		c.MeshTakeoverWindow = 10 * time.Second
 	}
 }
 

@@ -16,7 +16,12 @@ import (
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
+	"golang.org/x/sync/errgroup"
 )
+
+// sendConcurrency bounds how many nodes sync() talks to at once (G4): Put() must not queue
+// behind a sync() that is serially waiting out 5-second Send timeouts one node at a time.
+const sendConcurrency = 8
 
 type Agents interface {
 	Connected(string) bool
@@ -41,6 +46,10 @@ type NodeStatus struct {
 	Name   string `json:"name"`
 	Region string `json:"region"`
 	core.GeoStatus
+	// edgeProxy is unexported (not part of the API view): sync() uses it to skip sending
+	// SetGeoIP to a capable node that simply has Edge turned off, so it never downloads a
+	// database nothing on it will ever query (G9).
+	edgeProxy bool
 }
 type View struct {
 	Settings        core.GeoPlatform `json:"settings"`
@@ -50,19 +59,37 @@ type View struct {
 	Error           string           `json:"error,omitempty"`
 }
 type Manager struct {
-	c             Config
-	syncMu        sync.Mutex
+	c Config
+	// syncMu serializes sync() runs only; Put() never takes it (G4), so an admin save is not
+	// stuck behind a sync() that is mid-RefreshRoutes or waiting out Send timeouts.
+	syncMu sync.Mutex
+	// putMu serializes the read-current-then-write-revision section of Put() against itself
+	// (concurrent saves), independently of syncMu.
+	putMu         sync.Mutex
 	mu            sync.Mutex
 	applied       string
 	generation    uint64
 	routeError    string
 	attempts      map[string]time.Time
 	commandErrors map[string]string
-	wake          chan struct{}
+	// failStreak backs off resends to a node that keeps reporting failure: 1 minute doubling
+	// to a 1 hour cap, reset on a successful Send. Kick (service toggle, ingress reconnect)
+	// never clears it, so a broken download does not get hammered every time someone else's
+	// unrelated save wakes sync().
+	failStreak map[string]int
+	// lastSig is the (enabled, revision) last attempted per node. A changed signature means
+	// the admin actually asked for something new (an enable/disable flip always mints a new
+	// revision; see Put) and is sent right away, bypassing backoff for the old desired state.
+	lastSig map[string]desiredSig
+	wake    chan struct{}
+}
+type desiredSig struct {
+	enabled  bool
+	revision string
 }
 
 func New(c Config) *Manager {
-	return &Manager{c: c, wake: make(chan struct{}, 1), attempts: map[string]time.Time{}, commandErrors: map[string]string{}}
+	return &Manager{c: c, wake: make(chan struct{}, 1), attempts: map[string]time.Time{}, commandErrors: map[string]string{}, failStreak: map[string]int{}, lastSig: map[string]desiredSig{}}
 }
 func (m *Manager) Settings(ctx context.Context) (core.GeoPlatform, error) {
 	p := core.GeoPlatform{Rules: []core.GeoRule{}}
@@ -80,9 +107,12 @@ func (m *Manager) Settings(ctx context.Context) (core.GeoPlatform, error) {
 	return p, err
 }
 func (m *Manager) Put(ctx context.Context, p core.GeoPlatform) error {
-	m.syncMu.Lock()
-	defer m.syncMu.Unlock()
-	p.Revision = ids.New("geo")
+	m.putMu.Lock()
+	defer m.putMu.Unlock()
+	current, err := m.Settings(ctx)
+	if err != nil {
+		return err
+	}
 	if p.Rules == nil {
 		p.Rules = []core.GeoRule{}
 	}
@@ -109,6 +139,20 @@ func (m *Manager) Put(ctx context.Context, p core.GeoPlatform) error {
 			return err
 		}
 	}
+	// A new activation generation (and the fleet-wide plain-routing drop that getting ready
+	// again costs, G2) is only needed when the plugin's own on/off state changes, or on the
+	// very first save. A pinned-database version bump forces every node to re-sync too, but
+	// snapshot()/sync() already detect that independently (st.Version != pinned) without
+	// needing a new revision. A rules-only or default-node-only edit reuses the current
+	// revision: nodes that were already ready for this generation stay ready, and the new
+	// rules go out through the ordinary RefreshRoutes/EdgeInput render, not through SetGeoIP
+	// (which only ever carries enabled/version/revision, never the rules themselves). See
+	// GEO-ROUTING.md for the eventual-consistency tradeoff this keeps.
+	if p.Enabled != current.Enabled || current.Revision == "" {
+		p.Revision = ids.New("geo")
+	} else {
+		p.Revision = current.Revision
+	}
 	b, _ := json.Marshal(p)
 	if err := m.c.Store.System().PutSystemSetting(ctx, "geo_routing", b); err != nil {
 		return err
@@ -116,12 +160,15 @@ func (m *Manager) Put(ctx context.Context, p core.GeoPlatform) error {
 	m.Kick()
 	return nil
 }
+// Kick wakes sync() to re-evaluate readiness (a service's geo opt-in changed, or an ingress
+// reconnected). It never resets attempts/commandErrors/failStreak: those track each node's own
+// retry schedule, and a routing-table change is not evidence that a stuck download will now
+// succeed. Without this, any org member toggling a service's geo switch restarted every
+// non-ready node's backoff from zero (G1).
 func (m *Manager) Kick() {
 	m.mu.Lock()
 	m.applied = ""
 	m.generation++
-	m.attempts = map[string]time.Time{}
-	m.commandErrors = map[string]string{}
 	m.mu.Unlock()
 	select {
 	case m.wake <- struct{}{}:
@@ -139,6 +186,12 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 	}
 	v := &View{Settings: p, State: "disabled", Nodes: []NodeStatus{}, DatabaseVersion: core.GeoDatabaseVersion}
 	ready := p.Enabled
+	defaultNodeExists := p.DefaultNode == ""
+	for _, n := range ns {
+		if n.ID == p.DefaultNode {
+			defaultNodeExists = true
+		}
+	}
 	for _, n := range ns {
 		if !n.Ingress || n.OfflineState != core.NodeInService {
 			continue
@@ -166,7 +219,7 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 			}
 			ready = false
 		}
-		v.Nodes = append(v.Nodes, NodeStatus{Node: n.ID, Name: n.Name, Region: n.Region, GeoStatus: st})
+		v.Nodes = append(v.Nodes, NodeStatus{Node: n.ID, Name: n.Name, Region: n.Region, GeoStatus: st, edgeProxy: n.EdgeProxy})
 	}
 	ready = ready && len(v.Nodes) > 0
 	// Include all worker regions so changing a backend's region invalidates activation too.
@@ -207,6 +260,12 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 		}
 	}
 	v.Error = why
+	// Put clears a deleted node from default_node on its own next save (store.DeleteNode), but
+	// an older stored setting (or a store that predates that cleanup) can still point at one
+	// that no longer exists. Surface it instead of silently selecting nothing (G7).
+	if v.Error == "" && !defaultNodeExists {
+		v.Error = "The saved default fallback node no longer exists; choose another node and save"
+	}
 	return v, ready, key, nil
 }
 func (m *Manager) View(ctx context.Context) (*View, error) {
@@ -246,6 +305,8 @@ func (m *Manager) sync(ctx context.Context) {
 		if !current[id] {
 			delete(m.attempts, id)
 			delete(m.commandErrors, id)
+			delete(m.failStreak, id)
+			delete(m.lastSig, id)
 		}
 	}
 	m.mu.Unlock()
@@ -278,32 +339,91 @@ func (m *Manager) sync(ctx context.Context) {
 	if m.c.Agents == nil {
 		return
 	}
+	// Nodes are sent to concurrently (bounded) instead of one at a time (G4): a serial loop
+	// here, each iteration waiting out up to a 5-second Send timeout, is what used to make
+	// Put() (which no longer shares a lock with sync() at all) and every other sync() caller
+	// wait on a slow or unreachable node before the rest of the fleet got its command.
+	eg := &errgroup.Group{}
+	eg.SetLimit(sendConcurrency)
 	for _, n := range v.Nodes {
+		n := n
 		if !m.c.Agents.Connected(n.Node) || !m.c.Agents.Capabilities(n.Node).GeoRouting {
 			continue
 		}
-		if v.Settings.Enabled && n.State == "ready" && n.Version == core.GeoDatabaseVersion && n.Revision == v.Settings.Revision || !v.Settings.Enabled && n.State == "disabled" {
+		if !n.edgeProxy {
+			// Edge is off on this node: nothing on it will ever query the database, so it
+			// never needs to download one (G9). snapshot() already keeps such a node out of
+			// "ready" (it requires Capabilities(...).GeoRouting && EdgeProxy), so this only
+			// stops the wasted download, not the readiness report.
 			continue
 		}
+		if v.Settings.Enabled && n.State == "ready" && n.Version == core.GeoDatabaseVersion && n.Revision == v.Settings.Revision || !v.Settings.Enabled && n.State == "disabled" {
+			m.mu.Lock()
+			delete(m.failStreak, n.Node)
+			m.mu.Unlock()
+			continue
+		}
+		sig := desiredSig{v.Settings.Enabled, v.Settings.Revision}
 		m.mu.Lock()
 		last := m.attempts[n.Node]
+		streak := m.failStreak[n.Node]
+		changed := m.lastSig[n.Node] != sig
 		m.mu.Unlock()
-		if time.Since(last) < time.Minute {
-			continue
+		// A flat 1-minute resend is the baseline throttle for retrying the same desired state;
+		// a node stuck reporting failure backs off further (1 min doubling to a 1 hour cap,
+		// matching the agent's own retry schedule) so neither side hammers the other while a
+		// broken download stays broken (G1). An actual admin change (enable/disable flips
+		// mint a new revision, see Put) is a new desired state, not a retry, and goes out
+		// right away regardless of the old state's backoff.
+		if !changed {
+			wait := time.Minute
+			for i := 1; i < streak && wait < time.Hour; i++ {
+				wait *= 2
+			}
+			if wait > time.Hour {
+				wait = time.Hour
+			}
+			if time.Since(last) < wait {
+				continue
+			}
 		}
 		m.mu.Lock()
 		m.attempts[n.Node] = time.Now()
-		m.mu.Unlock()
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		res, sendErr := m.c.Agents.Send(cctx, n.Node, &agentpb.PanelMessage{RequestId: ids.New("cmd"), Cmd: &agentpb.PanelMessage_GeoIp{GeoIp: &agentpb.SetGeoIP{Enabled: v.Settings.Enabled, Version: core.GeoDatabaseVersion, Revision: v.Settings.Revision}}})
-		cancel()
-		m.mu.Lock()
-		delete(m.commandErrors, n.Node)
-		if sendErr != nil || !res.GetOk() {
-			m.commandErrors[n.Node] = "Agent could not apply GeoIP settings; check its version, connectivity and data directory permissions"
+		m.lastSig[n.Node] = sig
+		if changed {
+			m.failStreak[n.Node] = 0
 		}
 		m.mu.Unlock()
+		eg.Go(func() error {
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			res, sendErr := m.c.Agents.Send(cctx, n.Node, &agentpb.PanelMessage{RequestId: ids.New("cmd"), Cmd: &agentpb.PanelMessage_GeoIp{GeoIp: &agentpb.SetGeoIP{Enabled: v.Settings.Enabled, Version: core.GeoDatabaseVersion, Revision: v.Settings.Revision}}})
+			cancel()
+			m.mu.Lock()
+			delete(m.commandErrors, n.Node)
+			switch {
+			case sendErr != nil:
+				m.failStreak[n.Node]++
+				m.commandErrors[n.Node] = "Agent could not apply GeoIP settings; check its version, connectivity and data directory permissions"
+			case !res.GetOk():
+				m.failStreak[n.Node]++
+				// Keep the agent's own classified reason (e.g. a 404 vs. a checksum mismatch,
+				// see geoplugin.classifyLoadError) instead of one fixed message for every
+				// failure (G3).
+				if msg := res.GetError(); msg != "" {
+					m.commandErrors[n.Node] = msg
+				} else {
+					m.commandErrors[n.Node] = "Agent could not apply GeoIP settings; check its version, connectivity and data directory permissions"
+				}
+			default:
+				delete(m.failStreak, n.Node)
+			}
+			m.mu.Unlock()
+			// Never propagate a per-node failure as the group's error: one unreachable node
+			// must not cancel the context for the others still in flight.
+			return nil
+		})
 	}
+	_ = eg.Wait()
 }
 func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.EdgeInput, error) {
 	out, err := m.c.Edge.EdgeInput(ctx, ds)

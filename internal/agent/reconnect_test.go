@@ -43,7 +43,7 @@ func enrolledAgent(t *testing.T, p *fakePanel, addr string, cfg Config, pushed [
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := ep.set(pushed); err != nil {
+		if err := ep.set(pushed, ""); err != nil {
 			t.Fatal(err)
 		}
 	}

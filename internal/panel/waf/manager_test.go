@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -123,6 +124,26 @@ func TestClientIPSettingsCompatibility(t *testing.T) {
 		})
 	}
 }
+// TestViewIncludesPreparingNodeError reproduces the gap where sync (which already reconciles
+// PreparingIngress nodes, not just full ingress members) records a node error for a node still
+// being promoted, but View dropped that node entirely until promotion either finished or timed
+// out: the operator had no way to see the real cause from the WAF page while it was happening.
+func TestViewIncludesPreparingNodeError(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "n1", IngressPhase: "plugins"}); err != nil {
+		t.Fatal(err)
+	}
+	m := New(Config{Store: st})
+	m.nodeError("n1", "upgrade this agent to the panel release before enabling WAF")
+	v, err := m.View(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Nodes) != 1 || v.Nodes[0].Node != "n1" || v.Nodes[0].State != "failed" || v.Nodes[0].Error == "" {
+		t.Fatalf("preparing node error not visible: %+v", v.Nodes)
+	}
+}
 func TestReinstallClearsAcceptedCommands(t *testing.T) {
 	m := New(Config{Store: memstore.New()})
 	m.installed["node"] = "old"
@@ -134,5 +155,51 @@ func TestReinstallClearsAcceptedCommands(t *testing.T) {
 	case <-m.wake:
 	default:
 		t.Fatal("retry did not wake reconciliation")
+	}
+}
+
+// ingestEvents bounds request_id/method/client_ip but, before this, not Host: an oversized
+// value (memstore's CreateDomain, unlike the real product's input validation path, does not
+// itself reject one) would otherwise reach the retained event store unbounded.
+func TestIngestEventsBoundsHost(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	check(db.System().CreateOrg(ctx, &core.Org{ID: "org"}, "user", nil))
+	os := db.Org("org")
+	project := &core.Project{ID: "project", Slug: "app"}
+	env, e := os.CreateProject(ctx, project)
+	check(e)
+	svc := &core.Service{ID: "svc", ProjectID: project.ID, Slug: "web"}
+	check(os.CreateService(ctx, svc))
+	longHost := strings.Repeat("a", 254) + ".example.com" // over the 253-byte bound
+	check(os.CreateDomain(ctx, &core.Domain{ID: "dom-long", OrgID: "org", ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: longHost}))
+	check(os.CreateDomain(ctx, &core.Domain{ID: "dom-ok", OrgID: "org", ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: "example.com"}))
+	check(db.System().UpsertNode(ctx, &core.Node{ID: "node", Ingress: true}))
+
+	m := New(Config{Store: db})
+	send := func(host string) {
+		b, _ := json.Marshal([]core.WAFEvent{{OrgID: "org", ServiceID: svc.ID, EnvironmentID: env.ID, Host: host, Action: "block", RequestID: "r1"}})
+		m.ingestEvents(ctx, batch{node: "node", data: b})
+	}
+
+	send(longHost)
+	stats, e := os.WAFStats(ctx, project.ID)
+	check(e)
+	if stats.Total != 0 {
+		t.Fatalf("an over-length host should have been dropped, got %d events", stats.Total)
+	}
+
+	// A normal-length, actually-owned host must still be ingested.
+	send("example.com")
+	stats, e = os.WAFStats(ctx, project.ID)
+	check(e)
+	if stats.Total != 1 {
+		t.Fatalf("a legitimate event should have been ingested, got %d", stats.Total)
 	}
 }

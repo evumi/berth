@@ -537,6 +537,8 @@ export interface InstanceMetrics {
 export type NodeStatus = 'online' | 'offline' | 'pending'
 
 export interface BerthNode {
+  ingress_phase?: string
+  ingress_error?: string
   region?: string
   id: string
   name: string
@@ -571,6 +573,36 @@ export interface BerthNode {
   offline_error?: string
   offline_at?: string
   offline_report?: OfflineReport | null
+  /** The live control stream as the panel sees it; null when the node is not connected (older panels omit it). */
+  control?: NodeControl | null
+  /** The ingress node's edge response cache as of its last heartbeat (docs/EDGE-CACHE.md); null when none. */
+  edge_cache?: EdgeCacheStatus | null
+}
+
+/** EdgeStatus.cache as GET /nodes carries it. */
+export interface EdgeCacheStatus {
+  enabled: boolean
+  hits: number
+  misses: number
+  stale: number
+  revalidated: number
+  bypass: number
+  memory_bytes: number
+  disk_bytes: number
+  entries: number
+  evictions: number
+  hosts: { host: string; hits: number; misses: number }[]
+}
+
+/** Which path a node's control stream (agent → panel gRPC) uses, derived from the live peer address. */
+export interface NodeControl {
+  path: 'mesh' | 'public'
+  /** The agent's address as the panel saw it. */
+  remote_addr: string
+  /** The panel address the agent dialed (empty for older agents). */
+  dial_addr?: string
+  /** Why the agent's last switch to the mesh address failed; empty when none. */
+  switch_error?: string
 }
 
 export type OfflineState = 'moving' | 'offline' | 'failed'
@@ -623,12 +655,26 @@ export interface PanelEndpointNodeStatus {
   /** False for an older agent that cannot receive the list. */
   supported: boolean
   endpoints: string[]
+  /** The agent moves its stream to the control plane's mesh address (false: older agent). */
+  mesh_control_supported?: boolean
+  /** The mesh address the agent has ("" none). */
+  mesh_control?: string
+}
+
+/** The control plane's own mesh address agents move their stream to. */
+export interface MeshControl {
+  /** False: no mesh is configured. */
+  configured: boolean
+  /** Empty with configured: the panel host is not a mesh member, streams stay on the public entrance. */
+  address: string
 }
 
 /** GET/PUT /nodes/panel-endpoints: the addresses agents try before their original --panel address. */
 export interface PanelEndpoints {
   endpoints: string[]
   nodes: PanelEndpointNodeStatus[]
+  /** Older panels omit it. */
+  mesh_control?: MeshControl
 }
 
 /** GET/PUT /nodes/panel-backends: panel origins ingress nodes forward to during a planned move. */

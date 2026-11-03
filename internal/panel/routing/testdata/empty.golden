@@ -21,9 +21,20 @@ http:
       priority: 1
       middlewares:
         - berth-page-404
+        - berth-compress
       service: berth-panel
       tls: {}
   middlewares:
+    berth-compress:
+      compress:
+        encodings:
+          - zstd
+          - br
+          - gzip
+        minResponseBodyBytes: 1024
+        excludedContentTypes:
+          - text/event-stream
+          - application/grpc
     berth-errors:
       errors:
         status:
@@ -47,7 +58,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-8eaf0418f90ed9468a46a3fdb0e653e5c5a9286a92090cec6192d1dd68b4ad4a:
+    berth-config-c19027d3ced27d5ef2b3e829a2f15e26cd858bab356aa4a4cee0dec073f58187:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

@@ -1,4 +1,5 @@
 import { ServiceGeoSettings } from '@/components/geo-settings'
+import { ServiceEdgeCacheSettings } from '@/components/edge-cache-settings'
 import { BuildSettings } from '@/components/build-settings'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
@@ -337,6 +338,7 @@ function SettingsTab() {
         </SettingsCard>
       )}
     </form>
+    {svc.public && svc.port > 0 && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
     {svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
     </>
   )

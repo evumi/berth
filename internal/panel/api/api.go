@@ -44,17 +44,21 @@ type Secrets interface {
 // routes that need it (503) so the API can run and be tested alone. Pass nil interfaces, not
 // typed nil pointers.
 type Deps struct {
-	Mail          *mailer.Service
-	DatabaseAgent DatabaseAgent
-	EdgeLogs      EdgeLogSource
-	Store         store.Store
-	Secrets       Secrets
-	Deploys       core.DeployNotifier
-	Logs          core.LogSource
-	Nodes         core.NodeAdmin
-	Drainer       NodeDrainer
+	Mail           *mailer.Service
+	DatabaseAgent  DatabaseAgent
+	IngressUpgrade IngressUpgrade
+	EdgeLogs       EdgeLogSource
+	Store          store.Store
+	Secrets        Secrets
+	Deploys        core.DeployNotifier
+	Logs           core.LogSource
+	Nodes          core.NodeAdmin
+	Drainer        NodeDrainer
 	// PanelEndpoints: nil hides the agent endpoint list (503).
 	PanelEndpoints PanelEndpoints
+	// NodeControl reports which path each node's live control stream uses (agentsrv.Registry).
+	// Nil: nodes carry no control field.
+	NodeControl NodeControl
 	// PanelBackends: nil hides the panel HTTP backend list (503).
 	PanelBackends PanelBackends
 	// NodeOffline: nil makes taking a node out of service unavailable (503).
@@ -143,6 +147,12 @@ type Deps struct {
 	Geo         GeoManager
 	WAF         WAFManager
 	Moe         MoeManager
+	// EdgeCache manages the edge response cache (edgecache.go). Nil: 503.
+	EdgeCache EdgeCacheManager
+	// NodeEdgeCache gives each node's cache status (agentsrv.Registry). Nil: nodes carry none.
+	NodeEdgeCache NodeEdgeCache
+	// EdgeAgents feeds the edge overview (edge_overview.go; agentsrv.Registry). Nil: 503.
+	EdgeAgents EdgeOverviewAgents
 	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
 	Capabilities  Capabilities
 	ObjectStorage ObjectStorage
@@ -306,6 +316,9 @@ func (s *server) routes() http.Handler {
 				r.Get("/resources", s.nodeResources)
 				r.Get("/{node}/metrics", s.nodeMetrics)
 				r.Get("/{node}/edge-logs", s.nodeEdgeLogs)
+				r.Get("/{node}/ingress", s.nodeIngress)
+				r.Post("/{node}/ingress", s.upgradeIngress)
+				r.Post("/{node}/ingress/dns-check", s.checkIngressDNS)
 				r.Post("/join-tokens", s.createJoinToken)
 				r.Get("/panel-endpoints", s.getPanelEndpoints)
 				r.Put("/panel-endpoints", s.putPanelEndpoints)
@@ -350,6 +363,15 @@ func (s *server) routes() http.Handler {
 				r.Get("/", s.getPlatformWAF)
 				r.Put("/", s.putPlatformWAF)
 				r.Post("/reinstall", s.reinstallWAF)
+			})
+			r.Route("/platform/edge-cache", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getPlatformEdgeCache)
+				r.Put("/", s.putPlatformEdgeCache)
+			})
+			r.Route("/platform/edge", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/overview", s.getEdgeOverview)
 			})
 			r.Route("/platform/node-cleanup", func(r chi.Router) {
 				r.Use(s.requireAdmin)
@@ -465,6 +487,9 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/http-metrics", s.serviceHTTPMetrics)
 				r.Get("/services/{service}/geo", s.getServiceGeo)
 				r.With(member).Put("/services/{service}/geo", s.putServiceGeo)
+				r.Get("/services/{service}/cache", s.getServiceCache)
+				r.With(member).Put("/services/{service}/cache", s.putServiceCache)
+				r.With(member).Post("/services/{service}/cache/purge", s.purgeServiceCache)
 				r.Get("/services/{service}/instances", s.serviceInstances)
 				r.Get("/services/{service}/members", s.databaseMembers)
 				r.Get("/instances/{instance}/terminal", s.terminal)

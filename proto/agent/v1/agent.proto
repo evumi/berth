@@ -137,7 +137,17 @@ message Hello {
   bool geo_routing = 35; // local MMDB lifecycle and region-aware Edge pools
   bool moe = 34;
   bool runtime_health_recovery = 60; // health-aware recovery of running containers
+  bool ingress_upgrade = 61; // prepare private ingress components, then explicitly open public listeners
   bool waf = 33; // understands WAF edge profiles and the optional plugin command
+  // Control plane over the mesh (docs/CONTROL-PLANE-OVER-MESH.md). mesh_control_supported:
+  // the agent stores SetPanelEndpoints.mesh_control_addr and switches to it on its own;
+  // mesh_control_addr is the one it stored (so the panel can tell whether to push).
+  // control_dial_addr is the panel address this stream was dialed to; control_switch_error
+  // is why the last switch to the mesh address failed ("" none). Unset: an older agent.
+  bool mesh_control_supported = 65;
+  string mesh_control_addr = 66;
+  string control_dial_addr = 67;
+  string control_switch_error = 68;
 }
 
 message RunningJob {
@@ -167,6 +177,34 @@ message EdgeStatus {
   bool running = 1;   // listening; Traefik may send protected and toolbar hostnames to it
   int32 port = 2;     // loopback listen port (reserved: never a database external port)
   string error = 3;   // why not running (--edge off, port busy, stopped)
+  // The response cache (docs/EDGE-CACHE.md). Unset: an older agent without one.
+  EdgeCacheStatus cache = 4;
+  // HTTP/3 on the node's Traefik (--entrypoints.websecure.http3, docs/EDGE-OVERVIEW.md): read
+  // from the berth-traefik container at Hello and set by the ingress upgrade. Unset: an older
+  // agent, or no Traefik container the agent can inspect (the panel shows "unknown").
+  optional bool http3 = 5;
+}
+
+// EdgeCacheStatus is the edge response cache since the agent started: counters by result,
+// what the tiers hold now, and per-host hit/miss for the hosts in the table.
+message EdgeCacheStatus {
+  bool enabled = 1;
+  int64 hits = 2;
+  int64 misses = 3;
+  int64 stale = 4;
+  int64 revalidated = 5;
+  int64 bypass = 6;
+  int64 memory_bytes = 7;
+  int64 disk_bytes = 8;
+  int64 entries = 9;
+  int64 evictions = 10;
+  repeated EdgeCacheHost hosts = 11;
+}
+
+message EdgeCacheHost {
+  string host = 1;
+  int64 hits = 2;
+  int64 misses = 3;
 }
 
 message RunningContainer {
@@ -205,6 +243,9 @@ message Heartbeat {
   repeated RouterHTTPMetric router_http = 19;
   int64 router_http_at_unix_nano = 20;
   double traefik_started_at = 21;
+  // As in Hello: the address this stream was dialed to and the last mesh switch failure.
+  string control_dial_addr = 23;
+  string control_switch_error = 24;
 }
 
 // MemoryBreakdown splits memory_used_mb by owner. Container values use the same reading as
@@ -441,7 +482,33 @@ message PanelMessage {
     ExecuteMoe execute_moe = 50;
     SetGeoIP geo_ip = 51;
     ReadEdgeLogs edge_logs = 52;
+    ConfigureIngress configure_ingress = 53;
+    // Sent once right after the panel adopted a stream's Hello (no request_id, no result).
+    // The agent's takeover to the mesh address waits for it on the new stream
+    // (docs/CONTROL-PLANE-OVER-MESH.md); older agents ignore it.
+    HelloAck hello_ack = 54;
   }
+}
+// HelloAck: this stream is now the node's control stream.
+message HelloAck {
+  string remote_addr = 1; // the agent's address as the panel saw it
+  string path = 2;        // "mesh" | "public", as the node page shows it
+}
+message ConfigureIngress {
+  bool public = 1; // false prepares loopback-only Traefik; true requires routes and plugins ready
+  bool waf_enabled = 2;
+  bool moe_enabled = 3;
+  bool geo_enabled = 4;
+  string geo_revision = 5;
+  bool commit = 6; // panel has persisted ingress membership after verification
+  // reset: the panel is rolling back a promotion that never committed (see commit, above). The
+  // agent removes its owned Traefik container and the durable ingress-enabled marker so a later
+  // restart does not start Edge, relay or the plugin managers for it. It is a no-op, refused
+  // like a downgrade, if this agent already committed (a lost commit ACK): only the panel's
+  // next ConfigureIngress with public=false can be used to return a genuinely committed node to
+  // private-only. Edge/relay/plugin managers already running in this process keep running until
+  // the next agent restart; see DEPLOYMENT.md.
+  bool reset = 7;
 }
 // ExportVolume: stream the named volume (a tar of its root, numeric owners kept) to the panel
 // with SendVolume. Refused when a running container mounts it.
@@ -466,6 +533,10 @@ message ImportVolume {
 // The agent keeps its current connection; the list applies to the next dial.
 message SetPanelEndpoints {
   repeated string addrs = 1;
+  // The control plane's own mesh address (host:port, the panel host's tailnet IP), "" when
+  // there is none. An agent that joined the mesh verifies it and moves its stream there
+  // (docs/CONTROL-PLANE-OVER-MESH.md); older agents ignore the field.
+  string mesh_control_addr = 2;
 }
 
 // NodeCleanup reclaims disk on the node (the platform's scheduled cleanup). Never removed: an
@@ -873,6 +944,24 @@ message ApplyEdge {
   // Share link ids (token jti) revoked before they expire.
   repeated string revoked_share_ids = 4;
   string panel_url = 5;                 // public panel URL, for /gate/authorize redirects
+  // Response cache settings (docs/EDGE-CACHE.md). Absent (older panels): the defaults.
+  EdgeCacheConfig cache = 6;
+  // Manual purges. Each id is executed once per node; the panel repeats recent ones so a node
+  // that missed a push still runs them.
+  repeated EdgePurge purge = 7;
+}
+
+message EdgeCacheConfig {
+  bool enabled = 1;
+  int32 memory_mb = 2;     // 0: default (256)
+  int32 disk_mb = 3;       // 0: default (2048); the panel sends -1 for "no disk tier"
+  int32 max_object_mb = 4; // 0: default (8)
+}
+
+message EdgePurge {
+  string id = 1;
+  string host = 2;
+  string prefix = 3;       // path prefix; empty: the whole host
 }
 
 message EdgeHost {
@@ -892,6 +981,7 @@ message EdgeHost {
   bytes waf_profile_json = 12;
   bytes script_profile_json = 13;
   bytes geo_profile_json = 14;
+  bool cache_off = 15;                  // the service turned the response cache off
 }
 
 message EdgeBackend {

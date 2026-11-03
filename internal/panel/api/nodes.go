@@ -47,6 +47,18 @@ type nodeWithMemory struct {
 	core.Node
 	Memory        *nodeMemory           `json:"memory"`
 	OfflineReport *deploy.OfflineReport `json:"offline_report,omitempty"`
+	// Control is the live control stream (docs/CONTROL-PLANE-OVER-MESH.md): which path it
+	// uses as the panel sees it, the peer address, what the agent dialed and its last switch
+	// failure. Null when the node is not connected.
+	Control *agentsrv.ControlStatus `json:"control"`
+	// EdgeCache is the ingress node's response cache as of its last heartbeat
+	// (docs/EDGE-CACHE.md). Null when the node is not connected or reports none.
+	EdgeCache *agentsrv.EdgeCacheStatus `json:"edge_cache"`
+}
+
+// NodeControl is the live control stream view (*agentsrv.Registry).
+type NodeControl interface {
+	ControlStatus(nodeID string) (agentsrv.ControlStatus, bool)
 }
 
 func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +80,16 @@ func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
 		}
 		out[i] = nodeWithMemory{Node: n}
 		s.addOfflineReport(&out[i])
+		if s.d.NodeControl != nil {
+			if c, ok := s.d.NodeControl.ControlStatus(n.ID); ok {
+				out[i].Control = &c
+			}
+		}
+		if s.d.NodeEdgeCache != nil {
+			if c, ok := s.d.NodeEdgeCache.EdgeCacheStatus(n.ID); ok {
+				out[i].EdgeCache = &c
+			}
+		}
 		if p, ok := latest[n.ID]; ok {
 			m := toNodeMemory(p)
 			out[i].Memory = &m
@@ -193,9 +215,30 @@ type PanelEndpoints interface {
 type panelEndpointsView struct {
 	Endpoints []string                  `json:"endpoints"`
 	Nodes     []agentsrv.EndpointStatus `json:"nodes"`
+	// MeshControl: the control plane's own mesh address agents move their stream to
+	// (docs/CONTROL-PLANE-OVER-MESH.md). Configured false: no mesh. Configured with an empty
+	// address: the panel host is not a mesh member, so streams stay on the public entrance.
+	MeshControl meshControlView `json:"mesh_control"`
 }
 
-func panelEndpointsResponse(endpoints []string, nodes []agentsrv.EndpointStatus) panelEndpointsView {
+type meshControlView struct {
+	Configured bool   `json:"configured"`
+	Address    string `json:"address"`
+}
+
+// meshControlOf reads the mesh control view from endpoint lists that provide it.
+func meshControlOf(p PanelEndpoints) meshControlView {
+	m, ok := p.(interface {
+		MeshControlAddr() string
+		MeshControlConfigured() bool
+	})
+	if !ok {
+		return meshControlView{}
+	}
+	return meshControlView{Configured: m.MeshControlConfigured(), Address: m.MeshControlAddr()}
+}
+
+func panelEndpointsResponse(endpoints []string, nodes []agentsrv.EndpointStatus, mesh meshControlView) panelEndpointsView {
 	// Protobuf empty repeated fields may arrive as nil; the HTTP contract uses arrays.
 	if endpoints == nil {
 		endpoints = []string{}
@@ -208,7 +251,7 @@ func panelEndpointsResponse(endpoints []string, nodes []agentsrv.EndpointStatus)
 			nodes[i].Endpoints = []string{}
 		}
 	}
-	return panelEndpointsView{Endpoints: endpoints, Nodes: nodes}
+	return panelEndpointsView{Endpoints: endpoints, Nodes: nodes, MeshControl: mesh}
 }
 
 func (s *server) getPanelEndpoints(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +264,7 @@ func (s *server) getPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus()))
+	writeJSON(w, http.StatusOK, panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus(), meshControlOf(s.d.PanelEndpoints)))
 }
 
 func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
@@ -246,5 +289,5 @@ func (s *server) putPanelEndpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditPlatform(r, "node.panel_endpoints", map[string]any{"endpoints": eps})
-	writeJSON(w, http.StatusOK, panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus()))
+	writeJSON(w, http.StatusOK, panelEndpointsResponse(eps, s.d.PanelEndpoints.AgentEndpointStatus(), meshControlOf(s.d.PanelEndpoints)))
 }

@@ -96,10 +96,11 @@ Check cloud security groups, the host firewall, and Docker-published ports toget
 | TCP 22, or your configured SSH port | Remotely managed servers; management sources only | SSH |
 | TCP 80 | Public ingress nodes | HTTP and certificate validation |
 | TCP 443 | Public ingress nodes | HTTPS |
+| UDP 443, optional | Public ingress nodes | HTTP/3 (QUIC); without it, clients fall back to HTTP/2 over the existing TCP 443, so closing it is never an outage |
 | UDP 41641, for multi-node mesh | Tailscale nodes; use the actual listening port | Direct node connections; blocking it may force DERP relay |
 | UDP 3478, with embedded DERP | Headscale / DERP node | STUN |
 
-A single-server installation does not need these UDP ports. Ports 7000 and 7001 do not need unrestricted public access. Prefer private connectivity for multi-node port 7001; if the private network is not available during initial enrollment, allow only the new node's source IP. For external databases, allow only the chosen ports and authorized client sources.
+A single-server installation does not need the mesh UDP ports (41641, 3478); UDP 443 is optional in every topology. Ports 7000 and 7001 do not need unrestricted public access. With a Headscale mesh, agents move their control connection to the panel's own mesh address once they have joined (§8.6), so TCP 7001 only has to be reachable from the source IP of a node while it enrolls. Without a mesh, prefer private connectivity for 7001; if no private network exists during initial enrollment, allow only the new node's source IP. For external databases, allow only the chosen ports and authorized client sources. Berth never edits a firewall.
 
 ## 3. Install the control node
 
@@ -417,6 +418,79 @@ In the panel, verify online state, reported resources/version, and actual roles.
 
 Only after these checks pass should you add the ingress IP to preview DNS or an external load balancer. Multiple A records distribute traffic but do not automatically remove failed ingress nodes.
 
+### 7.4 Promote an existing Worker to ingress
+
+Do not re-enroll the node or rerun the node installer. Upgrade the panel and node Agent to a
+release supporting **Promote to ingress**. Enabled WAF/JavaScript plugins require the matching
+published panel/Agent release. The node needs a detected public IPv4/IPv6 address or an explicit IP override. An existing
+node-domain override can stay in place when the Agent reports its public IP. Ensure ports 80/443
+(and, for HTTP/3, UDP 443 — optional; clients fall back to HTTP/2 without it)
+are free, private networking works, and the current panel is reachable from the new node over
+its configured private HTTP listener (§8). Keep existing DNS records unchanged.
+
+1. Open **Nodes → node menu → Promote to ingress → Prepare ingress**.
+2. Wait while Berth installs loopback-only Traefik, restarts only the Agent to start Edge and
+   relay, prepares enabled plugins, and confirms certificates/routes. Worker/build roles and
+   deployed containers stay in place. The node is not yet in the active ingress set.
+3. Berth opens the prepared listener, reconfirms routes, then probes the node IP directly over
+   HTTPS using the effective panel hostname/SNI. Public port 443 must be reachable from the
+   panel. An allowlist limited to Cloudflare IPs must also permit this probe source. Do not
+   disable certificate verification to bypass an error.
+4. Only when **Ingress ready** appears, copy the DNS records from **Ingress and DNS**. The list
+   includes panel domains, preview wildcard parents, deployed public service custom/main
+   domains, and public storage domains. Database TCP domains keep their own node addresses.
+5. Add the selected A/AAAA records at your DNS provider, retaining old working entrances until
+   application checks pass. Explicit records override wildcards: inspect both. **Check DNS**
+   verifies this new node's IP, not merely any Berth ingress. Check stale AAAA records too.
+6. For Cloudflare, the copyable command is a template for a **new DNS-only record**; set
+   `CF_ZONE_ID` and `CF_API_TOKEN` locally. For an existing record, edit its content in Cloudflare
+   instead of blindly running the create command. Orange cloud is optional; use Full (strict).
+   A `Cloudflare proxy` result does not prove the origin points here—verify its record content.
+7. Verify an actual panel login, deployed service, preview, TLS and cross-node request through
+   this entrance. The automated readiness probe is not a test of every application.
+
+Example checks (replace with an actual hostname/IP; use brackets around an IPv6 resolve target):
+
+```sh
+dig +short app.example.com A
+dig +short app.example.com AAAA
+curl --fail --resolve 'app.example.com:443:203.0.113.20' https://app.example.com/
+curl --fail --resolve 'berth.example.com:443:203.0.113.20' https://berth.example.com/api/v1/healthz
+```
+
+If the platform's visitor-IP policy (Plugins → Firewall) uses a custom header of
+X-Forwarded-For or X-Real-IP, every ingress node — including one you just promoted — recreates
+its Traefik once to start trusting the configured CIDRs, a few seconds of downtime on that
+node. CF-Connecting-IP, True-Client-IP and Fastly-Client-IP need no restart (WAF.md "Visitor IP
+and Cloudflare"). The Agent persists the trusted set to its data dir, and re-running
+`install.sh` on that node keeps it.
+
+Preparation failure retains the Worker and reports the failed step. Fix port collisions,
+plugin downloads, private connectivity or TLS, then choose **Retry preparation**. A public
+verification failure rolls the listener back: the Agent removes its owned Traefik container and
+its durable "ingress-enabled" marker, so the node starts as a plain Worker again next time the
+Agent restarts. If the Agent disconnects, the temporary public container stops itself within two
+minutes plus a five-second termination grace; rollback retries after reconnect. A commit retried
+past a lost acknowledgement is never undone by a rollback: that check happens on the Agent, not
+only the panel.
+
+Edge, relay and the WAF/JavaScript/GeoIP plugin managers this Agent process already started for
+the attempt are not stopped by a rollback; they keep running, bound to loopback only, until the
+Agent process restarts. If you want them gone immediately rather than at the next routine
+restart, restart the Agent (e.g. `systemctl restart berth-agent` or the equivalent for your
+deployment) after a failed promotion. This is a resource/exposure cleanup step only: the node
+stays a plain, unexposed Worker in the meantime.
+
+Do not change DNS until verification and final activation pass. Closing the dialog does not
+cancel work; panel restarts resume pending work. There is no automatic DNS rollback in this
+operation.
+
+A new ingress can forward panel traffic, which prepares a future control-plane move. It does
+**not** move the database or make the panel highly available. Plan a separate backup/restore and
+single-writer handoff for SQLite and keys, Headscale/registry state, panel HTTP backends and
+Agent gRPC endpoints. Keep the original control node until that migration has been verified.
+See [HANDOFF.md](HANDOFF.md).
+
 ## 8. Multi-node networking and image distribution
 
 Skip this section for a single server. Before adding a second machine, choose one networking mode. A public address, online agent, and working private network are separate conditions.
@@ -582,6 +656,25 @@ sudo usermod -aG docker berth
 
 Cross-architecture builds need matching targets and binfmt/QEMU support. An online node does not guarantee every architecture combination can build. See [Architecture §10](ARCHITECTURE.md#10-multi-node-p1) for networking, image, and scheduling contracts.
 
+### 8.6 Control connections over the mesh
+
+Agent → panel gRPC (TCP 7001, mTLS) rides the mesh once a node has joined it: the panel announces its own tailnet address (`100.64.x.y:7001` style; read it from the nodes page, never assume it) to every agent that understands it, the agent verifies the path (the control node is an online tailscale peer, a TCP connection and a strict TLS handshake succeed, the certificate covers the mesh address, gRPC answers) and moves its stream there while the public stream keeps serving. The private address is dialed first on every later reconnect, so agent and panel restarts come back private; a failing mesh falls back to the public address and the mesh is retried with backoff. Details: [CONTROL-PLANE-OVER-MESH.md](CONTROL-PLANE-OVER-MESH.md).
+
+Preconditions:
+
+- **The panel host must itself be a mesh member.** A machine that only runs Headscale has no tailnet address; the nodes page then says "the control plane has no mesh address" under Panel endpoints and every agent keeps its public connection. Join the control node to the mesh (the control-node agent does this, or `tailscale up` against your Headscale) and wait for the next mesh sync.
+- The gRPC listener must serve the mesh address: keep the installer's default `--grpc 0.0.0.0:7001`, or bind it to the mesh IP as well.
+- Agents and panel on versions that ship this feature. Older agents stay on the public address and work as before; the nodes page shows them as `public`.
+
+Rollout order:
+
+1. Upgrade the panel, then the agents. On the nodes page each connected node shows its control path (`mesh` or `public`), the address the panel saw and, when a switch failed, why (`Last attempt to use the mesh address failed: ...`).
+2. For each node, confirm `mesh` **and** confirm a reconnect comes back private: restart its agent (or wait for a natural reconnect) and check the path again.
+3. Only then close public 7001 for that node's source, or for everyone once every node is verified. Keep it reachable from the source IP of any node you are about to enroll: first enrollment has no mesh yet.
+4. A node whose switch keeps failing stays reachable over the public address; fix the reason shown (an ACL that lacks the control rule after a manual edit, a panel host that left the mesh, a certificate that predates the mesh SAN is reissued by the panel automatically) before closing anything for it.
+
+Closing 7001 to a node that still shows `public`, or before its reconnect was confirmed, takes that node offline; reopen the port to recover it.
+
 ## 9. External database access: node domains and platform certificates
 
 Internal service-network access does not imply public database access. Enable external access on the service's connection page, configure allowed client CIDRs, save, and read the **actual host, port, TLS mode, and effective status**. Allow the corresponding port on the database node.
@@ -665,6 +758,8 @@ Adjust paths for the actual installation. This clears the database's domain sett
 | Online node, but cross-node 502/503 | Backend IP still loopback, mesh ACL, backend port, health | Test ingress-to-backend connectivity, then redeploy the test service |
 | Panel/preview sign-in fails on secondary ingress | Panel HTTP bound only to `127.0.0.1` | Use a reachable private listener with restricted firewall access |
 | Agent cannot connect to new domain | `:7001`, DNS-only mode, endpoint SANs, older-agent support | Keep the old address; repair and verify the new connection per node |
+| Node offline after closing public 7001 | Its control path was still `public`, or the reconnect was never confirmed | Reopen 7001 for that node's source IP, wait for `mesh` on the nodes page, confirm a reconnect, then close again |
+| Node stays `public` with a switch error | The reason on the nodes page: control node not a tailscale peer, ACL/route timeout, certificate not covering the mesh address | Join the panel host to the mesh, let the mesh sync push the policy, wait for the panel to reissue its certificate (automatic), then wait for the next probe |
 | Node public domain has no website | Node role, presence of an HTTP router | The field is not a website; test database TCP or a real service domain |
 | Mesh never becomes ready | tailscaled, TUN, Headscale API key/ACL, TLS | Inspect panel/agent logs; do not bypass mesh readiness to force scheduling |
 | DERP only, low throughput | UDP 41641, STUN, NAT, cloud security groups | Repair direct connections and measure; changing a domain alone will not help |

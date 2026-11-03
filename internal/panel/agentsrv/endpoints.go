@@ -23,6 +23,9 @@ import (
 
 const (
 	endpointsKey = "agent_endpoints"
+	// meshControlKey stores the control plane's mesh address (host:port), so a restarted
+	// panel serves its SAN and pushes it before the first mesh sync.
+	meshControlKey = "agent_mesh_control"
 	// MaxPanelEndpoints matches the agent's limit: each address is one dial in its rotation.
 	MaxPanelEndpoints = 8
 )
@@ -92,10 +95,14 @@ func (s *Server) SetAgentEndpoints(ctx context.Context, addrs []string) ([]strin
 }
 
 // EndpointStatus is what a connected agent last reported (Supported false: an older agent).
+// MeshControl is the control plane mesh address the agent has (MeshControlSupported false: an
+// agent that never takes one).
 type EndpointStatus struct {
-	NodeID    string   `json:"node_id"`
-	Supported bool     `json:"supported"`
-	Endpoints []string `json:"endpoints"`
+	NodeID               string   `json:"node_id"`
+	Supported            bool     `json:"supported"`
+	Endpoints            []string `json:"endpoints"`
+	MeshControlSupported bool     `json:"mesh_control_supported"`
+	MeshControl          string   `json:"mesh_control"`
 }
 
 // AgentEndpointStatus lists connected nodes and the endpoints each has, so an admin can see
@@ -104,15 +111,17 @@ func (s *Server) AgentEndpointStatus() []EndpointStatus {
 	out := []EndpointStatus{}
 	for _, c := range s.reg.allConns() {
 		c.epMu.Lock()
-		out = append(out, EndpointStatus{NodeID: c.nodeID, Supported: c.epSupported, Endpoints: slices.Clone(c.endpoints)})
+		out = append(out, EndpointStatus{NodeID: c.nodeID, Supported: c.epSupported, Endpoints: slices.Clone(c.endpoints),
+			MeshControlSupported: c.meshSupported, MeshControl: c.meshControl})
 		c.epMu.Unlock()
 	}
 	slices.SortFunc(out, func(a, b EndpointStatus) int { return strings.Compare(a.NodeID, b.NodeID) })
 	return out
 }
 
-// pushEndpoints sends the stored list to the agent when it has another one. Pushes to one
-// agent run one at a time and read the list inside, so the last one always sends the latest.
+// pushEndpoints sends the stored list (and the mesh control address) to the agent when it has
+// another one. Pushes to one agent run one at a time and read the list inside, so the last
+// one always sends the latest.
 func (s *Server) pushEndpoints(c *conn) {
 	if !c.epSupported {
 		return
@@ -126,13 +135,15 @@ func (s *Server) pushEndpoints(c *conn) {
 		s.log.Warn("load agent endpoints", "err", err)
 		return
 	}
+	mesh := s.MeshControlAddr()
 	c.epMu.Lock()
-	same := slices.Equal(c.endpoints, want) || len(c.endpoints) == 0 && len(want) == 0
+	same := (slices.Equal(c.endpoints, want) || len(c.endpoints) == 0 && len(want) == 0) &&
+		(!c.meshSupported || c.meshControl == mesh)
 	c.epMu.Unlock()
 	if same {
 		return
 	}
-	res, err := s.reg.Send(ctx, c.nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_PanelEndpoints{PanelEndpoints: &agentpb.SetPanelEndpoints{Addrs: want}}})
+	res, err := s.reg.Send(ctx, c.nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_PanelEndpoints{PanelEndpoints: &agentpb.SetPanelEndpoints{Addrs: want, MeshControlAddr: mesh}}})
 	if err == nil && res.GetError() != "" {
 		err = errors.New(res.GetError())
 	}
@@ -142,7 +153,88 @@ func (s *Server) pushEndpoints(c *conn) {
 	}
 	c.epMu.Lock()
 	c.endpoints = slices.Clone(want)
+	c.meshControl = mesh
 	c.epMu.Unlock()
+}
+
+// MeshControlAddr is the control plane's mesh address agents are told about ("" none). It is
+// only ever an address the listener certificate covers.
+func (s *Server) MeshControlAddr() string {
+	s.epMu.Lock()
+	defer s.epMu.Unlock()
+	return s.meshAddr
+}
+
+// MeshControlConfigured reports whether a mesh is configured at all. With one and no address
+// the panel host itself is not a mesh member, so control streams stay on the public entrance.
+func (s *Server) MeshControlConfigured() bool {
+	s.epMu.Lock()
+	defer s.epMu.Unlock()
+	return s.meshSrc != nil
+}
+
+func (s *Server) storedMeshControl(ctx context.Context) (string, error) {
+	b, err := s.st.System().SystemSetting(ctx, meshControlKey)
+	if errors.Is(err, core.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	addr := string(b)
+	if _, err := ValidPanelEndpoints([]string{addr}); err != nil {
+		return "", fmt.Errorf("mesh control setting: %w", err)
+	}
+	return addr, nil
+}
+
+// RefreshMeshControl reads the mesh manager's control address and, when it changed, covers it
+// with the listener certificate, stores it and pushes it to every agent that takes one. The
+// certificate comes first: an address agents cannot verify is never announced. "" from the
+// source means "not known yet" and keeps the stored address; no source clears it. Run calls
+// it every 15 s.
+func (s *Server) RefreshMeshControl(ctx context.Context) {
+	s.epMu.Lock()
+	want := ""
+	if s.meshSrc != nil {
+		if want = s.meshSrc(); want == "" {
+			s.epMu.Unlock()
+			return
+		}
+		if _, err := ValidPanelEndpoints([]string{want}); err != nil {
+			s.epMu.Unlock()
+			s.log.Warn("mesh control address ignored", "addr", want, "err", err)
+			return
+		}
+	}
+	if want == s.meshAddr {
+		s.epMu.Unlock()
+		return
+	}
+	eps, err := s.AgentEndpoints(ctx)
+	if err != nil {
+		s.epMu.Unlock()
+		s.log.Warn("load agent endpoints", "err", err)
+		return
+	}
+	prev := s.meshAddr
+	s.meshAddr = want
+	if err := s.reissueCert(eps); err != nil {
+		s.meshAddr = prev
+		s.epMu.Unlock()
+		s.log.Warn("mesh control address: listener certificate", "addr", want, "err", err)
+		return
+	}
+	if err := s.st.System().PutSystemSetting(ctx, meshControlKey, []byte(want)); err != nil {
+		s.epMu.Unlock()
+		s.log.Warn("store mesh control address", "err", err)
+		return
+	}
+	s.epMu.Unlock()
+	s.log.Info("control plane mesh address changed; agents are told", "addr", want, "was", prev)
+	for _, c := range s.reg.endpointConns() {
+		go s.pushEndpoints(c)
+	}
 }
 
 // endpointSANs are the hosts of the configured endpoints, for the listener certificate.
@@ -156,8 +248,14 @@ func endpointSANs(addrs []string) []string {
 	return out
 }
 
+// reissueCert covers the configured names, the endpoint hosts and the mesh control host.
+// Callers hold epMu (or are NewServer).
 func (s *Server) reissueCert(addrs []string) error {
-	cert, err := s.ca.ServerCert(append(slices.Clone(s.sans), endpointSANs(addrs)...))
+	sans := append(slices.Clone(s.sans), endpointSANs(addrs)...)
+	if s.meshAddr != "" {
+		sans = append(sans, endpointSANs([]string{s.meshAddr})...)
+	}
+	cert, err := s.ca.ServerCert(sans)
 	if err != nil {
 		return fmt.Errorf("listener certificate: %w", err)
 	}

@@ -4,6 +4,8 @@ import { PlatformGeoSettings } from './geo-settings'
 import { PlatformWAFSettings } from './waf-settings'
 import { PlatformMoeSettings } from './moe-settings'
 import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
+// The HTTP response cache is not a plugin: its settings live on the Edge page
+// (routes/o.$org.edge.tsx, docs/EDGE-CACHE.md).
 export function PluginSettings({
   plugin,
   org,

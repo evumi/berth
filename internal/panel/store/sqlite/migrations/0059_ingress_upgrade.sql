@@ -1,0 +1,2 @@
+ALTER TABLE nodes ADD COLUMN ingress_phase TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN ingress_error TEXT NOT NULL DEFAULT '';

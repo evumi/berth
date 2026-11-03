@@ -67,22 +67,22 @@ func TestPanelEndpointsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := p.dialList(); !slices.Equal(got, []string{panel}) {
+	if got, _, _ := p.dialList(false); !slices.Equal(got, []string{panel}) {
 		t.Fatalf("missing file: dial list %q", got)
 	}
 
-	if err := p.set([]string{"10.0.0.5:7443", panel}); err != nil {
+	if err := p.set([]string{"10.0.0.5:7443", panel}, ""); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"10.0.0.5:7443", panel}
-	if got, v := p.dialList(); !slices.Equal(got, want) || v != 1 {
+	if got, _, v := p.dialList(false); !slices.Equal(got, want) || v != 1 {
 		t.Fatalf("after set: dial list %q version %d", got, v)
 	}
 	reopened, err := openPanelEndpoints(dir, panel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := reopened.dialList(); !slices.Equal(got, want) {
+	if got, _, _ := reopened.dialList(false); !slices.Equal(got, want) {
 		t.Fatalf("reopened: dial list %q", got)
 	}
 	fi, err := os.Stat(filepath.Join(dir, panelEndpointsFile))
@@ -93,10 +93,10 @@ func TestPanelEndpointsRoundTrip(t *testing.T) {
 		t.Fatalf("mode %v, want 0600", fi.Mode().Perm())
 	}
 
-	if err := p.set(nil); err != nil {
+	if err := p.set(nil, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := p.dialList(); !slices.Equal(got, []string{panel}) {
+	if got, _, _ := p.dialList(false); !slices.Equal(got, []string{panel}) {
 		t.Fatalf("cleared: dial list %q", got)
 	}
 }
@@ -108,14 +108,14 @@ func TestPanelEndpointsRejectedSetKeepsFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.set([]string{"10.0.0.5:7443"}); err != nil {
+	if err := p.set([]string{"10.0.0.5:7443"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.ReadFile(p.path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.set([]string{"10.0.0.6"}); err == nil {
+	if err := p.set([]string{"10.0.0.6"}, ""); err == nil {
 		t.Fatal("accepted an address without a port")
 	}
 	after, err := os.ReadFile(p.path)
@@ -125,7 +125,7 @@ func TestPanelEndpointsRejectedSetKeepsFile(t *testing.T) {
 	if string(before) != string(after) {
 		t.Fatalf("file changed on rejected set:\n%s\n%s", before, after)
 	}
-	if got, v := p.dialList(); !slices.Equal(got, []string{"10.0.0.5:7443", panel}) || v != 1 {
+	if got, _, v := p.dialList(false); !slices.Equal(got, []string{"10.0.0.5:7443", panel}) || v != 1 {
 		t.Fatalf("rejected set changed the dial list: %q version %d", got, v)
 	}
 }
@@ -201,7 +201,7 @@ func TestDispatchSetPanelEndpoints(t *testing.T) {
 	if r := push("ep-ok", "10.0.0.5:7443"); !r.GetOk() || r.GetError() != "" {
 		t.Fatalf("valid list: %+v", r)
 	}
-	if got, _ := p.dialList(); !slices.Equal(got, []string{"10.0.0.5:7443", panel}) {
+	if got, _, _ := p.dialList(false); !slices.Equal(got, []string{"10.0.0.5:7443", panel}) {
 		t.Fatalf("dial list after valid push: %q", got)
 	}
 

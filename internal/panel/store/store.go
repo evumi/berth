@@ -72,6 +72,7 @@ type SystemStore interface {
 	// writes it, so an agent cannot overwrite the override.
 	SetNodePublicAddress(ctx context.Context, id, addr string) error
 	SetNodeRegion(ctx context.Context, id, region string) error
+	SetNodeIngressPhase(ctx context.Context, id, expected, phase, message string) error
 	// SetNodeScheduling stores the admin's roles and cordon of a node. Like the public address,
 	// UpsertNode never changes builder/cordoned on conflict and UpdateNodeIfSerial never writes
 	// worker, builder or cordoned, so an agent reconnecting cannot undo the change. Missing
@@ -313,6 +314,10 @@ type OrgStore interface {
 	PutScriptDecision(context.Context, core.ScriptDecision) error
 	ServiceGeoRouting(context.Context, string) (*core.ServiceGeoRouting, error)
 	PutServiceGeoRouting(context.Context, string, core.ServiceGeoRouting) error
+	// ServiceEdgeCache is the service's edge response cache setting (docs/EDGE-CACHE.md);
+	// a service without one is cached.
+	ServiceEdgeCache(context.Context, string) (*core.ServiceEdgeCache, error)
+	PutServiceEdgeCache(context.Context, string, core.ServiceEdgeCache) error
 	WAFSettings(context.Context, string) (*core.WAFSettings, error)
 	PutWAFSettings(context.Context, string, core.WAFSettings) error
 	AddWAFEvents(context.Context, []core.WAFEvent) error

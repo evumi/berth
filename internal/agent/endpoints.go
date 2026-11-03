@@ -25,19 +25,24 @@ const panelEndpointsFile = "panel-endpoints.json"
 // maxPanelEndpoints bounds the pushed list: every address is one dial in the rotation.
 const maxPanelEndpoints = 8
 
-// panelEndpoints is the dial order: the pushed addresses, then agent.env's panel address.
+// panelEndpoints is the dial order: the control plane's mesh address once this node joined
+// the mesh, the pushed addresses, then agent.env's panel address.
 type panelEndpoints struct {
 	path      string
 	panelAddr string
 
 	mu     sync.Mutex
 	pushed []string
+	// meshControl is the control plane's own mesh address (host:port) the panel pushed, "" when
+	// there is none (docs/CONTROL-PLANE-OVER-MESH.md).
+	meshControl string
 	// version changes with every set, so the reconnect loop restarts at the first address.
 	version uint64
 }
 
 type panelEndpointsFileData struct {
-	Addrs []string `json:"addrs"`
+	Addrs       []string `json:"addrs"`
+	MeshControl string   `json:"mesh_control,omitempty"`
 }
 
 func openPanelEndpoints(dataDir, panelAddr string) (*panelEndpoints, error) {
@@ -57,35 +62,62 @@ func openPanelEndpoints(dataDir, panelAddr string) (*panelEndpoints, error) {
 	if err != nil {
 		return nil, fmt.Errorf("panel endpoints file: %w", err)
 	}
-	p.pushed = addrs
+	if f.MeshControl != "" {
+		if err := checkPanelEndpoint(f.MeshControl); err != nil {
+			return nil, fmt.Errorf("panel endpoints file: mesh control: %w", err)
+		}
+	}
+	p.pushed, p.meshControl = addrs, f.MeshControl
 	return p, nil
 }
 
-// set validates addrs, persists them and makes them the next dial order. On error nothing changes.
-func (p *panelEndpoints) set(addrs []string) error {
+// set validates addrs and the mesh control address ("" none), persists them and makes them
+// the next dial order. On error nothing changes.
+func (p *panelEndpoints) set(addrs []string, meshControl string) error {
 	valid, err := validPanelEndpoints(addrs)
 	if err != nil {
 		return err
 	}
-	b, err := json.Marshal(panelEndpointsFileData{Addrs: valid})
+	if meshControl != "" {
+		if err := checkPanelEndpoint(meshControl); err != nil {
+			return fmt.Errorf("mesh control: %w", err)
+		}
+	}
+	b, err := json.Marshal(panelEndpointsFileData{Addrs: valid, MeshControl: meshControl})
 	if err != nil {
 		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if slices.Equal(p.pushed, valid) && p.meshControl == meshControl {
+		return nil // nothing to write; the dial order does not restart either
+	}
 	if err := writePanelEndpoints(p.path, b); err != nil {
 		return err
 	}
-	p.pushed = valid
+	p.pushed, p.meshControl = valid, meshControl
 	p.version++
 	return nil
 }
 
-// dialList returns the addresses to dial in order, and the version they belong to.
-func (p *panelEndpoints) dialList() ([]string, uint64) {
+// dialList returns the addresses to dial in order, the index to prefer (-1 none) and the
+// version they belong to. The mesh control address leads, and is preferred, only once this
+// node is in the mesh (withMesh): before that it cannot be reached.
+func (p *panelEndpoints) dialList(withMesh bool) ([]string, int, uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return panelDialList(p.pushed, p.panelAddr), p.version
+	list := panelDialList(p.pushed, p.panelAddr)
+	if withMesh && p.meshControl != "" {
+		return panelDialList(append([]string{p.meshControl}, p.pushed...), p.panelAddr), 0, p.version
+	}
+	return list, -1, p.version
+}
+
+// meshAddr is the control plane's mesh address ("" none).
+func (p *panelEndpoints) meshAddr() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.meshControl
 }
 
 // pushedList is what the panel last pushed (Hello reports it so the panel can tell whether
@@ -197,6 +229,14 @@ func (p *panelConns) use(addr string) (*grpc.ClientConn, error) {
 	return c, nil
 }
 
+// conn returns the connection for addr without making it the current one (a takeover
+// dials the mesh address first and promotes it only once the panel adopted the stream).
+func (p *panelConns) conn(addr string) (*grpc.ClientConn, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.get(addr)
+}
+
 func (p *panelConns) get(addr string) (*grpc.ClientConn, error) {
 	c, ok := p.conns[addr]
 	if !ok {
@@ -218,7 +258,11 @@ var errNoPanelReady = errors.New("no panel address ready")
 // in gRPC's reconnect backoff (up to two minutes) and fails every call with its old error even
 // once the panel is back, so every address is taken out of backoff and dialed at once: a dead
 // address never holds up a live one. Only the address returned carries a stream.
-func (p *panelConns) ready(ctx context.Context, addrs []string, from int, budget time.Duration) (int, error) {
+//
+// prefer (-1 none) is the mesh control address: when it is already READY it is taken, and
+// when another address gets there first the preferred one has grace more to finish its
+// handshake, so a public entrance that answers faster does not win over the private path.
+func (p *panelConns) ready(ctx context.Context, addrs []string, from int, budget time.Duration, prefer int, grace time.Duration) (int, error) {
 	conns := make([]*grpc.ClientConn, len(addrs))
 	p.mu.Lock()
 	for i, addr := range addrs {
@@ -230,7 +274,10 @@ func (p *panelConns) ready(ctx context.Context, addrs []string, from int, budget
 		conns[i] = c
 	}
 	p.mu.Unlock()
-	if conns[from].GetState() == connectivity.Ready {
+	if prefer >= 0 && conns[prefer].GetState() == connectivity.Ready {
+		return prefer, nil
+	}
+	if conns[from].GetState() == connectivity.Ready && prefer < 0 {
 		return from, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
@@ -248,14 +295,31 @@ func (p *panelConns) ready(ctx context.Context, addrs []string, from int, budget
 			got <- i
 		}()
 	}
-	select {
-	case i := <-got:
-		return i, nil
-	case <-ctx.Done():
-		if err := ctx.Err(); !errors.Is(err, context.DeadlineExceeded) {
-			return 0, err
+	fallback := -1
+	var graceC <-chan time.Time
+	for {
+		select {
+		case i := <-got:
+			if prefer < 0 || i == prefer {
+				return i, nil
+			}
+			if fallback < 0 {
+				fallback = i
+				t := time.NewTimer(grace)
+				defer t.Stop()
+				graceC = t.C
+			}
+		case <-graceC:
+			return fallback, nil
+		case <-ctx.Done():
+			if fallback >= 0 {
+				return fallback, nil
+			}
+			if err := ctx.Err(); !errors.Is(err, context.DeadlineExceeded) {
+				return 0, err
+			}
+			return 0, fmt.Errorf("%w within %v", errNoPanelReady, budget)
 		}
-		return 0, fmt.Errorf("%w within %v", errNoPanelReady, budget)
 	}
 }
 

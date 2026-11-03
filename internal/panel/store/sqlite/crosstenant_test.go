@@ -54,6 +54,10 @@ func TestCrossTenant(t *testing.T) {
 	must(t, db.Org(a.org.ID).CreateInvitation(ctx, invite))
 	cases := map[string]func(t *testing.T){
 		"ServiceGeoRouting": func(t *testing.T) { _, e := sb.ServiceGeoRouting(ctx, a.service.ID); notFound(t, e) },
+		"ServiceEdgeCache":  func(t *testing.T) { _, e := sb.ServiceEdgeCache(ctx, a.service.ID); notFound(t, e) },
+		"PutServiceEdgeCache": func(t *testing.T) {
+			notFound(t, sb.PutServiceEdgeCache(ctx, a.service.ID, core.ServiceEdgeCache{Off: true}))
+		},
 		"PutServiceGeoRouting": func(t *testing.T) {
 			notFound(t, sb.PutServiceGeoRouting(ctx, a.service.ID, core.ServiceGeoRouting{Production: true}))
 		},

@@ -121,7 +121,10 @@ func (m *Manager) View(ctx context.Context) (*View, error) {
 		return nil, err
 	}
 	for _, n := range nodes {
-		if !n.Ingress {
+		// A node still being promoted (PreparingIngress) is already reconciled by sync below,
+		// including its node errors; leaving it out here hid those errors from the operator
+		// until the promotion either succeeded or the readiness wait timed out.
+		if !n.Ingress && !n.PreparingIngress() {
 			continue
 		}
 		s := core.WAFPluginStatus{State: "offline"}
@@ -159,6 +162,16 @@ func (m *Manager) nodeError(node, message string) {
 	defer m.mu.Unlock()
 	m.nodeErrors[node] = message
 }
+
+// NodeError returns the last JavaScript plugin reconciliation failure recorded for a node
+// (sync), or "" if none. The ingress manager surfaces this into a promoting node's phase
+// message so a disqualifying problem does not just time out with a generic "did not become
+// ready" error.
+func (m *Manager) NodeError(node string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.nodeErrors[node]
+}
 func (m *Manager) sync(ctx context.Context) {
 	p, err := m.Settings(ctx)
 	if err != nil {
@@ -169,7 +182,7 @@ func (m *Manager) sync(ctx context.Context) {
 		return
 	}
 	for _, n := range nodes {
-		if !n.Ingress || m.c.Agents == nil || !m.c.Agents.Connected(n.ID) {
+		if (!n.Ingress && !n.PreparingIngress()) || m.c.Agents == nil || !m.c.Agents.Connected(n.ID) {
 			continue
 		}
 		want := fmt.Sprintf("%t:%s:%d:%d", p.Enabled, n.Version, p.CPU, p.MemoryMB)

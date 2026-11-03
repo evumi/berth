@@ -69,10 +69,13 @@ type dispatcher struct {
 
 	endpoints *panelEndpoints // SetPanelEndpoints; nil: refused
 
-	geo     *geoplugin.Manager
-	waf     *wafplugin.Manager
-	moe     *moeplugin.Manager
-	updater *selfUpdater // UpdateAgent (self-update); nil: refused
+	geo                   *geoplugin.Manager
+	waf                   *wafplugin.Manager
+	moe                   *moeplugin.Manager
+	ingress               *ingressSetup
+	ingressListenersReady func() bool
+	ingressRoutesReady    bool         // guarded by routeMu, reset on restart
+	updater               *selfUpdater // UpdateAgent (self-update); nil: refused
 
 	browse    DatabaseBrowser
 	control   DatabaseController // DatabaseControl (clustered database replication); nil: refused
@@ -532,7 +535,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if d.endpoints == nil {
 			return &agentpb.CommandResult{Error: "panel endpoints are not available on this node"}
 		}
-		if err := d.endpoints.set(c.PanelEndpoints.GetAddrs()); err != nil {
+		if err := d.endpoints.set(c.PanelEndpoints.GetAddrs(), c.PanelEndpoints.GetMeshControlAddr()); err != nil {
 			return fail(err, nil)
 		}
 		return ok()
@@ -561,10 +564,15 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if err := d.applyEdge(c.Routes); err != nil {
 			return fail(err, nil)
 		}
+		if d.ingress != nil {
+			d.ingress.updateTrustedProxies(deriveTrustedProxies(clientIPFromRoutes(c.Routes)))
+		}
+		d.ingressRoutesReady = false
 		r, warn, err := d.routes.Apply(ctx, c.Routes)
 		if err != nil {
 			return fail(err, nil)
 		}
+		d.ingressRoutesReady = r.GetConfirmed()
 		return &agentpb.CommandResult{Ok: true, Error: warn, Result: &agentpb.CommandResult_Routes{Routes: r}}
 
 	case *agentpb.PanelMessage_EnvProxies:
@@ -715,6 +723,44 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		if err := d.waf.Set(ctx, c.WafPlugin); err != nil {
 			return fail(err, nil)
+		}
+		return ok()
+	case *agentpb.PanelMessage_ConfigureIngress:
+		// Held for the whole call, including ingress.configure's synchronous Traefik image
+		// pull on a node's first prepare (no existing owned container yet): a route push
+		// (PanelMessage_Routes, which also takes routeMu) must never interleave with
+		// installing or replacing the owned Traefik container, or ingressRoutesReady and the
+		// container it describes could disagree. The pull is a one-time, per-node cost; a
+		// route push queued behind it just waits a little longer, not forever.
+		d.routeMu.Lock()
+		defer d.routeMu.Unlock()
+		if d.ingress == nil {
+			return fail(errors.New("ingress upgrade unavailable"), nil)
+		}
+		if c.ConfigureIngress.GetReset_() {
+			if err := d.ingress.reset(ctx); err != nil {
+				return fail(err, nil)
+			}
+			return ok()
+		}
+		if c.ConfigureIngress.Public && (!d.ingressRoutesReady || d.edge == nil || d.relay == nil || d.ingressListenersReady == nil || !d.ingressListenersReady()) {
+			return fail(errors.New("Edge, relay and confirmed routes are required before opening ingress"), nil)
+		}
+		if c.ConfigureIngress.Public {
+			if err := d.ingressPluginsReady(c.ConfigureIngress); err != nil {
+				return fail(err, nil)
+			}
+		}
+		restart, err := d.ingress.configure(ctx, c.ConfigureIngress.Public, c.ConfigureIngress.Commit)
+		if err != nil {
+			return fail(err, nil)
+		}
+		// A retry after fixing a listener conflict must restart the stopped components too.
+		if !c.ConfigureIngress.Public && (d.ingressListenersReady == nil || !d.ingressListenersReady()) {
+			restart = true
+		}
+		if restart {
+			d.updater.restartSoon()
 		}
 		return ok()
 	case *agentpb.PanelMessage_UpdateAgent:

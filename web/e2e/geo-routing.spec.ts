@@ -77,6 +77,49 @@ test('legacy firewall entry keeps automatic and custom proxy choices', async ({
   await selectOption(source, 'cloudflare')
   await expect(page.locator('#waf-cidrs')).toHaveCount(0)
 })
+// The firewall overview's flow (?waf=live: the plugin is on and the mock's counters grow every
+// poll). The first sample gives no rate, so the canvas idles until the second poll makes it live.
+test('firewall overview flow idles on the first sample, then runs at the inspection rate', async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
+  await page.goto('/o/org_harbor/plugins?plugin=waf&mock=in&waf=live')
+  const canvas = page.getByTestId('waf-flow-canvas')
+  await expect(canvas).toHaveAttribute('data-flow-state', 'idle')
+  await expect(page.getByTestId('waf-flow-caption')).toHaveText('Waiting for the next sample')
+  await expect(canvas).toHaveAttribute('data-flow-state', 'live', { timeout: 20_000 })
+  await expect(page.getByTestId('waf-flow-caption')).toHaveText(/^≈ [\d.k]+ req\/s · \d+% blocked$/)
+  const toggle = page.getByTestId('waf-flow-toggle')
+  await toggle.click()
+  await expect(canvas).toHaveAttribute('data-flow-state', 'paused')
+  await toggle.click()
+  await expect(canvas).toHaveAttribute('data-flow-state', 'live')
+})
+test('firewall overview flow is static under reduced motion', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'zh'))
+  await page.goto('/o/org_harbor/plugins?plugin=waf&mock=in&waf=live')
+  await expect(page.getByTestId('waf-flow-canvas')).toHaveAttribute('data-flow-state', 'reduced')
+  await expect(page.locator('.waf-overview')).toContainText('已按系统设置关闭动画')
+})
+test('a failed ingress node shows the failure badge and message', async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
+  await page.goto('/o/org_harbor/plugins?plugin=geo&mock=in&geo=failed')
+  await page.locator('#geo-enabled').click()
+  await page
+    .getByRole('button', { name: 'Save', exact: true })
+    .click()
+  await expect(page.getByText('Failed', { exact: true }).first()).toBeVisible({
+    timeout: 15000,
+  })
+  await expect(
+    page.getByText(
+      'Agent could not apply GeoIP settings; check its version, connectivity and data directory permissions',
+    ),
+  ).toBeVisible()
+})
 test('node region and service opt-in persist independently', async ({
   page,
 }) => {

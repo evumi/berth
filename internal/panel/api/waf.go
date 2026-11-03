@@ -207,7 +207,9 @@ func (s *server) deleteWAFExclusion(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 func (s *server) getWAFEvents(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
+	if !s.wafAvailable(w, r) {
+		return
+	}
 	q := r.URL.Query()
 	limit := 50
 	if q.Get("limit") != "" {
@@ -241,7 +243,9 @@ func (s *server) getWAFEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) getWAFStats(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
+	if !s.wafAvailable(w, r) {
+		return
+	}
 	v, e := s.org(r).WAFStats(r.Context(), chi.URLParam(r, "project"))
 	if e != nil {
 		s.writeError(w, r, e)

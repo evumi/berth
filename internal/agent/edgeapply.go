@@ -37,7 +37,7 @@ func (r *edgeRunner) status() *agentpb.EdgeStatus {
 		return &agentpb.EdgeStatus{Port: int32(r.port), Error: r.why}
 	}
 	ok, why := r.srv.Running()
-	return &agentpb.EdgeStatus{Running: ok, Port: int32(r.port), Error: why}
+	return &agentpb.EdgeStatus{Running: ok, Port: int32(r.port), Error: why, Cache: r.srv.CacheStatus()}
 }
 
 // startEdge runs the edge proxy on ingress nodes and points the Traefik writer at it. The port
@@ -56,7 +56,8 @@ func startEdge(ctx context.Context, cfg Config, nodeID string, ingress bool, rou
 		logger.Warn("edge proxy is off (--edge off): protected hostnames answer 503 on this node and toolbars are not injected")
 		return &edgeRunner{why: "edge proxy is off (--edge off)"}
 	}
-	e := edge.New(edge.Config{Geo: cfg.Geo, WAF: cfg.WAF, Moe: cfg.Moe, Addr: cfg.EdgeAddr, StateFile: filepath.Join(cfg.DataDir, "edge-table.json"), Log: logger, NodeID: nodeID})
+	e := edge.New(edge.Config{Geo: cfg.Geo, WAF: cfg.WAF, Moe: cfg.Moe, Addr: cfg.EdgeAddr, StateFile: filepath.Join(cfg.DataDir, "edge-table.json"),
+		CacheDir: filepath.Join(cfg.DataDir, "edge-cache"), Log: logger, NodeID: nodeID})
 	r := &edgeRunner{port: e.Port()}
 	// Never a database's external port, whether or not the edge got its port.
 	docker.ReserveHostPorts(r.port)

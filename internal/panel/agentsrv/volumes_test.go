@@ -49,6 +49,9 @@ func newVolumeAgent(t *testing.T, h *harness, capable bool) *volumeAgent {
 			if err != nil {
 				return
 			}
+			if cmd.GetHelloAck() != nil {
+				continue
+			}
 			select {
 			case v.cmds <- cmd:
 			case <-a.stream.Context().Done():

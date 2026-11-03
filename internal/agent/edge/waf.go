@@ -20,6 +20,11 @@ type responseWAF interface {
 	InspectResponse(context.Context, wafwire.Response) (wafwire.Verdict, error)
 	Release(context.Context, wafwire.Release)
 }
+
+// wafCapacityReporter is an optional capability: how many concurrent inspections the running
+// plugin can accept. Implemented by *wafplugin.Manager; edge falls back to its own default
+// (wafCapacity) when the configured WAF does not report one (tests, other implementations).
+type wafCapacityReporter interface{ Capacity() int }
 type wafResponseKey struct{}
 type wafResponseState struct {
 	token string
@@ -28,6 +33,12 @@ type wafResponseState struct {
 
 var errWAFBlocked = errors.New("WAF response blocked")
 var errWAFUnavailable = errors.New("WAF response inspection unavailable")
+
+// bodyReceiveTimeout bounds how long inspectWAF waits to buffer the inspected body prefix from
+// the client. This is deliberately independent of the profile's (short, 10-500 ms) inspection
+// timeout: that budgets the engine call, not however long the client takes to upload. A slow
+// client must still not hold the buffer forever, so this is generous but bounded.
+const bodyReceiveTimeout = 5 * time.Second
 
 // WAF is an out-of-process inspector. Edge never imports the engine.
 type WAF interface {
@@ -52,21 +63,20 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		return unavailable()
 	}
 	// Bound work before buffering bodies; exhausted inspectors cannot allocate an unbounded queue.
-	select {
-	case s.wafSlots <- struct{}{}:
-		defer func() { <-s.wafSlots }()
-	default:
+	// Capacity is kept aligned with the plugin's advertised slot count (see Apply), not a fixed
+	// guess, so this neither admits more than the engine can run nor rejects while slots are idle.
+	if s.wafInFlight.Add(1) > s.wafCapacity.Load() {
+		s.wafInFlight.Add(-1)
 		return unavailable()
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(p.TimeoutMS)*time.Millisecond)
-	defer cancel()
+	defer s.wafInFlight.Add(-1)
 	clientIP, trustedCF := resolveClientIP(r, p.ClientIP)
 	if p.ClientIP.Mode == "cloudflare" && !trustedCF {
 		r.Header.Del("CF-Connecting-IP")
 	}
 	req := wafwire.Request{ProfileID: p.ID, RequestID: rid, Method: r.Method, URI: r.URL.RequestURI(), Protocol: r.Proto, Host: r.Host, ClientIP: clientIP, Headers: r.Header.Clone()}
 	// The WAF has no reason to see gate credentials or the share token.
-	clean := r.Clone(ctx)
+	clean := r.Clone(r.Context())
 	clean.Header = req.Headers
 	stripGateCookies(clean)
 	req.URI = r.URL.EscapedPath()
@@ -76,9 +86,11 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	}
 	var saved []byte
 	if r.Body != nil && p.BodyLimitKB > 0 {
-		// Slow clients must not hold a buffer forever. A failed deadline setup is handled safely.
+		// Buffering the body prefix gets its own generous, bounded deadline so a slow upload
+		// cannot hold the buffer forever, but also cannot eat into the inspection timeout below:
+		// the two are unrelated budgets. A failed deadline setup is handled safely.
 		controller := http.NewResponseController(w)
-		if err := controller.SetReadDeadline(time.Now().Add(time.Duration(p.TimeoutMS) * time.Millisecond)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		if err := controller.SetReadDeadline(time.Now().Add(bodyReceiveTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return unavailable()
 		}
 		var err error
@@ -97,6 +109,10 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if state != nil {
 		req.Transaction = state.token
 	}
+	// The inspection timeout starts only now, so it budgets the engine call alone rather than
+	// however long the client took to upload the body prefix above.
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(p.TimeoutMS)*time.Millisecond)
+	defer cancel()
 	v, err := s.cfg.WAF.Inspect(ctx, req)
 	if err != nil {
 		return unavailable()
@@ -161,6 +177,9 @@ func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hos
 	p := e.waf
 	if p == nil || !p.ResponseHeaders || e.cfg.GetWake() || resp.StatusCode == 101 {
 		return nil
+	}
+	if v, _ := r.Context().Value(cacheRevalidateKey{}).(bool); v {
+		return nil // a background cache revalidation has no request inspection to continue
 	}
 	unavailable := func() error {
 		if p.FailClosed {

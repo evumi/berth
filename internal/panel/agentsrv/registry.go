@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -76,6 +78,71 @@ type conn struct {
 	epMu        sync.Mutex
 	epSupported bool
 	endpoints   []string
+	// Control plane over the mesh (docs/CONTROL-PLANE-OVER-MESH.md): whether the agent takes
+	// a mesh control address and the one it has (epMu); the stream's peer address and what the
+	// agent reports about its dial (Registry.mu, heartbeats update it).
+	meshSupported bool
+	meshControl   string
+	remoteAddr    string
+	dialAddr      string
+	switchErr     string
+}
+
+// ControlStatus describes the node's live control stream: Path is derived from the peer
+// address the panel sees ("mesh" inside the tailnet ranges, else "public"), never from
+// config or the node's mesh state. DialAddr and SwitchError are what the agent reports
+// (empty for older agents).
+type ControlStatus struct {
+	Path        string `json:"path"`
+	RemoteAddr  string `json:"remote_addr"`
+	DialAddr    string `json:"dial_addr,omitempty"`
+	SwitchError string `json:"switch_error,omitempty"`
+}
+
+// Tailnet ranges (Headscale's defaults; the same ones internal/panel/mesh uses). A peer
+// address inside them reached the panel through the mesh.
+var tailnetPrefixes = []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")}
+
+// ControlPathOf classifies a peer address.
+func ControlPathOf(remote string) string {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
+		a = a.Unmap()
+		for _, p := range tailnetPrefixes {
+			if p.Contains(a) {
+				return "mesh"
+			}
+		}
+	}
+	return "public"
+}
+
+// ControlStatus of the node's current connection; false when it is not connected.
+func (r *Registry) ControlStatus(nodeID string) (ControlStatus, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	if c == nil {
+		return ControlStatus{}, false
+	}
+	return ControlStatus{Path: ControlPathOf(c.remoteAddr), RemoteAddr: c.remoteAddr, DialAddr: c.dialAddr, SwitchError: c.switchErr}, true
+}
+
+// recordControl keeps the agent's dial report current from heartbeats (only agents that
+// know the fields send them; older ones leave the Hello values).
+func (r *Registry) recordControl(c *conn, hb *agentpb.Heartbeat) {
+	if !c.meshSupported {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if hb.GetControlDialAddr() != "" {
+		c.dialAddr = hb.GetControlDialAddr()
+	}
+	c.switchErr = hb.GetControlSwitchError()
 }
 
 // sendTimeout bounds one Send on an agent stream. gRPC flow control blocks Send while the
@@ -170,6 +237,50 @@ func (r *Registry) MemoryUsedMB(nodeID string) (int, bool) {
 	return int(hb.GetMemoryUsedMb()), true
 }
 
+// EdgeCacheStatus is a node's edge response cache as of its last heartbeat
+// (docs/EDGE-CACHE.md); false when the node reported none (older agent, not connected).
+type EdgeCacheStatus struct {
+	Enabled     bool            `json:"enabled"`
+	Hits        int64           `json:"hits"`
+	Misses      int64           `json:"misses"`
+	Stale       int64           `json:"stale"`
+	Revalidated int64           `json:"revalidated"`
+	Bypass      int64           `json:"bypass"`
+	MemoryBytes int64           `json:"memory_bytes"`
+	DiskBytes   int64           `json:"disk_bytes"`
+	Entries     int64           `json:"entries"`
+	Evictions   int64           `json:"evictions"`
+	Hosts       []EdgeCacheHost `json:"hosts"`
+}
+
+type EdgeCacheHost struct {
+	Host   string `json:"host"`
+	Hits   int64  `json:"hits"`
+	Misses int64  `json:"misses"`
+}
+
+func (r *Registry) EdgeCacheStatus(nodeID string) (EdgeCacheStatus, bool) {
+	r.mu.Lock()
+	hb := r.heartbeat[nodeID]
+	connected := r.conns[nodeID] != nil
+	r.mu.Unlock()
+	c := hb.GetEdge().GetCache()
+	if c == nil || !connected {
+		return EdgeCacheStatus{}, false
+	}
+	out := EdgeCacheStatus{Enabled: c.GetEnabled(), Hits: c.GetHits(), Misses: c.GetMisses(), Stale: c.GetStale(), Revalidated: c.GetRevalidated(), Bypass: c.GetBypass(),
+		MemoryBytes: c.GetMemoryBytes(), DiskBytes: c.GetDiskBytes(), Entries: c.GetEntries(), Evictions: c.GetEvictions(), Hosts: []EdgeCacheHost{}}
+	for _, h := range c.GetHosts() {
+		out.Hosts = append(out.Hosts, EdgeCacheHost{Host: h.GetHost(), Hits: h.GetHits(), Misses: h.GetMisses()})
+	}
+	return out, true
+}
+
+// HTTPRate is the node's application request rate from its last two scrapes (metricsAgg).
+func (r *Registry) HTTPRate(nodeID string) (HTTPRate, bool) {
+	return r.metrics.HTTPRate(nodeID, r.now())
+}
+
 // LastHeartbeat returns the latest heartbeat of a node.
 func (r *Registry) LastHeartbeat(nodeID string) (*agentpb.Heartbeat, bool) {
 	r.mu.Lock()
@@ -212,6 +323,7 @@ func (r *Registry) PreviewBuildIsolation(nodeID string) bool {
 
 // Capabilities are what the current connection's Hello advertised (never a version guess).
 type Capabilities struct {
+	IngressUpgrade   bool
 	EdgeLogHistory   bool
 	EdgeLogs         bool
 	GeoRouting       bool
@@ -282,6 +394,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		if cmd.GetEdgeLogs() != nil && (!c.caps.EdgeLogs || !c.caps.EdgeLogHistory) {
 			return nil, ErrEdgeLogsUnsupported
+		}
+		if cmd.GetConfigureIngress() != nil && !c.caps.IngressUpgrade {
+			return nil, errors.New("ingress upgrade requires an upgraded agent")
 		}
 		if cmd.GetGeoIp() != nil && !c.caps.GeoRouting {
 			return nil, errors.New("GeoIP requires an upgraded agent")

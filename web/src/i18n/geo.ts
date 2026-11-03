@@ -15,6 +15,7 @@ const zh = {
     '启用后才下载数据。所有在用入口节点下载、校验并加载完成，且确认路由后才会显示已启用。关闭会卸载数据库，保留磁盘缓存。',
   defaultNode: '默认回退节点',
   automaticControl: '自动选择当前控制节点',
+  deletedNode: '（节点已删除）',
   fallback:
     '未知地域或优先地域无健康副本时，使用默认节点上的同服务实例；不可用时选择其他健康副本，全部不可用返回 503。',
   country: '国家 / 地区代码',
@@ -24,6 +25,8 @@ const zh = {
   remove: '删除',
   invalid:
     '国家代码须为两个大写字母且不能重复；地域使用小写字母、数字和连字符，每项最多 32 个字符。',
+  invalidCountry: '须为两个大写字母，且不能与其他规则重复',
+  invalidRegions: '每项须为小写字母开头，仅含小写字母、数字和连字符，最多 32 个字符，不能重复，最多 16 项',
   noNodes: '尚无在用入口节点',
   noRules: '尚无地域规则，开启的服务将使用默认回退顺序。',
   nodeRegion: '节点地域',
@@ -69,6 +72,7 @@ const en: typeof zh = {
     'Data downloads only after enabling. All serving ingress nodes must verify and load it and confirm routes before activation. Disabling unloads the reader and keeps the disk cache.',
   defaultNode: 'Default fallback node',
   automaticControl: 'Select the current control node automatically',
+  deletedNode: '(deleted node)',
   fallback:
     'Unknown locations or unavailable regions use the same service on the default node, then other healthy replicas. No healthy replica returns 503.',
   country: 'Country / territory code',
@@ -79,6 +83,9 @@ const en: typeof zh = {
   remove: 'Remove',
   invalid:
     'Use unique two-letter uppercase country codes. Regions use lowercase letters, digits and hyphens, up to 32 characters.',
+  invalidCountry: 'Must be two unique uppercase letters',
+  invalidRegions:
+    'Each region must start with a lowercase letter, use only lowercase letters, digits and hyphens, be unique, up to 32 characters and 16 regions',
   noNodes: 'No serving ingress nodes',
   noRules:
     'No region rules yet. Enabled services will use the default fallback order.',

@@ -83,6 +83,7 @@
 .waf-flow-tools button { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; border-radius: 5px; padding: 3px 5px; }
 .waf-flow-tools button:hover { color: var(--text-title); background: var(--fill); }
 .waf-flow-tools button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.waf-flow-particle > path { fill: none; stroke: var(--success-fg); stroke-width: 2.5; stroke-linecap: round; }
-@media (prefers-reduced-motion: reduce) { .waf-flow-particle, .waf-flow-tools { display: none; } }
-@media (forced-colors: active) { .waf-flow-particle > path { stroke: Highlight; } }
+.waf-flow-particles { z-index: 0; }
+.waf-flow-caption { font-variant-numeric: tabular-nums; color: var(--text-subtitle); }
+.waf-flow-lines > .waf-flow-branch[data-warn] { stroke: var(--warning-fg); }
+@media (prefers-reduced-motion: reduce) { .waf-flow-tools { display: none; } }

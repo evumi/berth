@@ -9,13 +9,24 @@ import (
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
 	"github.com/evumi/berth/internal/panel/routing"
+	"sync"
 	"testing"
+	"time"
 )
 
 type fakeAgents struct {
+	mu           sync.Mutex
 	states       map[string]core.GeoStatus
 	offline, old map[string]bool
 	commands     []*agentpb.SetGeoIP
+	// fail makes Send report a command failure for that node (with failErr, when set, as the
+	// agent's own CommandResult.Error); sendCalls counts attempts actually made per node.
+	fail      map[string]bool
+	failErr   string
+	sendCalls map[string]int
+	// hook, when set, runs synchronously inside Send before it returns (G4: lets a test block
+	// one Send to prove sync() now runs them concurrently instead of serially).
+	hook func(node string)
 }
 
 func (f *fakeAgents) Connected(n string) bool { return !f.offline[n] }
@@ -27,8 +38,20 @@ func (f *fakeAgents) GeoStatus(n string) ([]byte, bool) {
 	b, _ := json.Marshal(s)
 	return b, ok
 }
-func (f *fakeAgents) Send(_ context.Context, _ string, p *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+func (f *fakeAgents) Send(_ context.Context, n string, p *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	if f.hook != nil {
+		f.hook(n)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.commands = append(f.commands, p.GetGeoIp())
+	if f.sendCalls == nil {
+		f.sendCalls = map[string]int{}
+	}
+	f.sendCalls[n]++
+	if f.fail[n] {
+		return &agentpb.CommandResult{Ok: false, Error: f.failErr}, nil
+	}
 	return &agentpb.CommandResult{Ok: true}, nil
 }
 
@@ -233,5 +256,196 @@ func TestReenableRequiresCurrentRevision(t *testing.T) {
 	}
 	if v.Settings.Revision == first.Revision {
 		t.Fatal("activation generation did not change")
+	}
+}
+
+// G2: a rules-only (or default-node-only) edit must not mint a new activation generation. It
+// must not drop an already-ready node's readiness, or push plain routing fleet-wide, even
+// though the node's heartbeat still reports the unchanged pre-edit revision. A real enable/
+// disable flip is a genuine admin change and still pays that cost.
+func TestRulesOnlyEditKeepsReadyAndRevision(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(db.System().UpsertNode(ctx, &core.Node{ID: "ingress", Name: "ingress", Ingress: true, EdgeProxy: true, Status: core.NodeOnline}))
+	check(db.System().CreateOrg(ctx, &core.Org{ID: "org"}, "user", nil))
+	os := db.Org("org")
+	env, err := os.CreateProject(ctx, &core.Project{ID: "project", Slug: "project"})
+	check(err)
+	check(os.CreateService(ctx, &core.Service{ID: "svc", ProjectID: "project", Public: true, Port: 3000}))
+	check(os.PutServiceGeoRouting(ctx, "svc", core.ServiceGeoRouting{Production: true}))
+	domains := []core.Domain{{ID: "domain", OrgID: "org", ServiceID: "svc", EnvironmentID: env.ID}}
+	agents := &fakeAgents{states: map[string]core.GeoStatus{}}
+	m := New(Config{Store: db, Agents: agents, Edge: fakeEdge{}, IPs: fakeIPs{}, IsControl: func(n core.Node) bool { return true }})
+	var geoSeen []bool
+	m.c.Routes = routesFunc(func(ctx context.Context) error {
+		input, err := m.EdgeInput(ctx, domains)
+		if err != nil {
+			return err
+		}
+		geoSeen = append(geoSeen, input.Hosts["domain"].Geo != nil)
+		return nil
+	})
+	check(m.Put(ctx, core.GeoPlatform{Enabled: true}))
+	first, err := m.Settings(ctx)
+	check(err)
+	agents.states["ingress"] = core.GeoStatus{State: "ready", Version: core.GeoDatabaseVersion, Revision: first.Revision}
+	m.sync(ctx)
+	if len(geoSeen) == 0 || !geoSeen[len(geoSeen)-1] {
+		t.Fatalf("did not activate before the edit: %v", geoSeen)
+	}
+	check(m.Put(ctx, core.GeoPlatform{Enabled: true, DefaultNode: first.DefaultNode, Rules: []core.GeoRule{{Country: "US", Regions: []string{"us"}}}}))
+	second, err := m.Settings(ctx)
+	check(err)
+	if second.Revision != first.Revision {
+		t.Fatal("rules-only edit minted a new activation generation")
+	}
+	m.sync(ctx)
+	if !geoSeen[len(geoSeen)-1] {
+		t.Fatal("rules-only edit pushed plain routing fleet-wide")
+	}
+	check(m.Put(ctx, core.GeoPlatform{Enabled: false}))
+	third, err := m.Settings(ctx)
+	check(err)
+	if third.Revision == second.Revision {
+		t.Fatal("an enable/disable flip must mint a new revision")
+	}
+}
+
+// G1: a broken download (404, checksum drift, blocked egress) must not be retried every time
+// an unrelated Kick (e.g. a different service toggling its geo opt-in) wakes sync().
+func TestKickDoesNotResetNodeBackoff(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	if err := db.System().UpsertNode(ctx, &core.Node{ID: "n", Ingress: true, EdgeProxy: true, Status: core.NodeOnline}); err != nil {
+		t.Fatal(err)
+	}
+	failErr := "GeoIP download checksum mismatch; retry installation"
+	agents := &fakeAgents{states: map[string]core.GeoStatus{}, fail: map[string]bool{"n": true}, failErr: failErr}
+	m := New(Config{Store: db, Agents: agents, Edge: fakeEdge{}, IPs: fakeIPs{}, Routes: routesFunc(func(context.Context) error { return nil }), IsControl: func(n core.Node) bool { return true }})
+	if err := m.Put(ctx, core.GeoPlatform{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	m.sync(ctx)
+	if agents.sendCalls["n"] != 1 {
+		t.Fatalf("expected one attempt, got %d", agents.sendCalls["n"])
+	}
+	v, err := m.View(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Nodes) != 1 || v.Nodes[0].State != "failed" || v.Nodes[0].Error != failErr {
+		// G3: the panel keeps the agent's own CommandResult.Error instead of a fixed string.
+		t.Fatalf("expected the agent's own error surfaced, got %+v", v.Nodes[0])
+	}
+	m.Kick()
+	m.sync(ctx)
+	if agents.sendCalls["n"] != 1 {
+		t.Fatalf("Kick reset the node's backoff and triggered a resend: %d calls", agents.sendCalls["n"])
+	}
+	// An actual admin change (a real enable/disable flip, which mints a new revision) is not
+	// a retry of the same desired state and must go out right away.
+	if err := m.Put(ctx, core.GeoPlatform{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	m.sync(ctx)
+	if agents.sendCalls["n"] != 2 {
+		t.Fatalf("an actual settings change was throttled: %d calls", agents.sendCalls["n"])
+	}
+}
+
+// G4: an admin save must not queue behind a sync() that is blocked inside Send.
+func TestPutDoesNotBlockBehindSlowSync(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	if err := db.System().UpsertNode(ctx, &core.Node{ID: "n", Ingress: true, EdgeProxy: true, Status: core.NodeOnline}); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	agents := &fakeAgents{states: map[string]core.GeoStatus{}}
+	var once sync.Once
+	agents.hook = func(string) {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	m := New(Config{Store: db, Agents: agents, Edge: fakeEdge{}, IPs: fakeIPs{}, Routes: routesFunc(func(context.Context) error { return nil }), IsControl: func(n core.Node) bool { return true }})
+	if err := m.Put(ctx, core.GeoPlatform{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	go m.sync(ctx)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sync never reached Send")
+	}
+	defer close(release)
+	done := make(chan error, 1)
+	go func() { done <- m.Put(ctx, core.GeoPlatform{Enabled: false}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Put blocked behind a slow Send")
+	}
+}
+
+// G7: a stored default_node that no longer names any node (an older setting saved before
+// store.DeleteNode started clearing it, or a store that predates that cleanup) must be
+// surfaced as a view error instead of snapshot() silently treating it as if nothing were
+// selected.
+func TestSnapshotSurfacesMissingDefaultNode(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	if err := db.System().UpsertNode(ctx, &core.Node{ID: "n", Ingress: true, EdgeProxy: true, Status: core.NodeOnline}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(core.GeoPlatform{Enabled: true, DefaultNode: "deleted-node", Revision: "r1", Rules: []core.GeoRule{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.System().PutSystemSetting(ctx, "geo_routing", raw); err != nil {
+		t.Fatal(err)
+	}
+	m := New(Config{Store: db, Edge: fakeEdge{}, IPs: fakeIPs{}})
+	v, err := m.View(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Error == "" {
+		t.Fatal("a default_node naming no existing node was not surfaced")
+	}
+}
+
+// G9: an ingress node with Edge turned off must never be sent SetGeoIP. Nothing on it will
+// ever query the database (Edge is what does the local country lookup), so it has no reason
+// to download one.
+func TestSyncSkipsNodesWithEdgeOff(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	if err := db.System().UpsertNode(ctx, &core.Node{ID: "edge-on", Ingress: true, EdgeProxy: true, Status: core.NodeOnline}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.System().UpsertNode(ctx, &core.Node{ID: "edge-off", Ingress: true, EdgeProxy: false, Status: core.NodeOnline}); err != nil {
+		t.Fatal(err)
+	}
+	agents := &fakeAgents{states: map[string]core.GeoStatus{}}
+	m := New(Config{Store: db, Agents: agents, Edge: fakeEdge{}, IPs: fakeIPs{}, Routes: routesFunc(func(context.Context) error { return nil }), IsControl: func(n core.Node) bool { return n.ID == "edge-on" }})
+	if err := m.Put(ctx, core.GeoPlatform{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	m.sync(ctx)
+	if agents.sendCalls["edge-on"] == 0 {
+		t.Fatal("the node with Edge on was never sent SetGeoIP")
+	}
+	if agents.sendCalls["edge-off"] != 0 {
+		t.Fatalf("a node with Edge off was sent SetGeoIP %d times", agents.sendCalls["edge-off"])
 	}
 }

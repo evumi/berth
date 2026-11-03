@@ -50,7 +50,10 @@ func New(version string, concurrency int) *Engine {
 	e.tab.Store(&p)
 	return e
 }
-func compile(p core.WAFProfile) (coraza.WAF, error) {
+// compile is a var, not a plain func, so tests can inject a compile failure for a profile that
+// otherwise passes Validate (there is no real input that reaches Coraza/CRS compilation while
+// failing it).
+var compile = func(p core.WAFProfile) (coraza.WAF, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
@@ -77,8 +80,13 @@ SecAction "id:10000,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=%d,setv
 			directives += fmt.Sprintf("SecAction \"id:%d,phase:1,pass,nolog,%s\"\n", 10001+i, action)
 		} else {
 			// Match the decoded URI path boundary, rather than interpolating an operator supplied by a tenant.
+			// Coraza's quoted-string unescaper only turns \" into "; it leaves \\ alone (seclang
+			// has no other escape). So the pattern must only escape the quote delimiter, never
+			// double backslashes, or every metacharacter regexp.QuoteMeta backslash-escapes
+			// (., (, ), etc.) ends up as a literal backslash in the compiled @rx and the
+			// exclusion never matches.
 			pattern := "^" + regexp.QuoteMeta(x.PathPrefix)
-			pattern = strings.ReplaceAll(strings.ReplaceAll(pattern, `\`, `\\`), `"`, `\"`)
+			pattern = strings.ReplaceAll(pattern, `"`, `\"`)
 			directives += fmt.Sprintf("SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,pass,nolog,%s\"\n", pattern, 10001+i, action)
 		}
 	}
@@ -88,17 +96,24 @@ SecAction "id:10000,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=%d,setv
 	}
 	return coraza.NewWAF(coraza.NewWAFConfig().WithRootFS(coreruleset.FS).WithDirectives(directives))
 }
-func (e *Engine) Configure(ctx context.Context, ps []core.WAFProfile) error {
+// Configure compiles and applies every profile that compiles, independent of the others: one
+// bad profile (or a hash collision between two different profiles claiming the same id) must
+// not keep every other, perfectly good profile off the node. Failures are returned, not raised,
+// so the caller never has a transport-level reason to restart the process over bad data — see
+// wafwire.StatusError and the /configure handler below. Only structural problems that are not
+// about any one profile's content (too many profiles, a cancelled request) are errors.
+func (e *Engine) Configure(ctx context.Context, ps []core.WAFProfile) ([]core.WAFConfigureFailure, error) {
 	if len(ps) > wafwire.MaxProfiles {
-		return errors.New("too many WAF profiles")
+		return nil, errors.New("too many WAF profiles")
 	}
 	e.configure.Lock()
 	defer e.configure.Unlock()
 	next := profiles{}
 	old := *e.tab.Load()
+	var failed []core.WAFConfigureFailure
 	for _, p := range ps {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		if _, ok := next[p.ID]; ok {
 			continue
@@ -107,26 +122,47 @@ func (e *Engine) Configure(ctx context.Context, ps []core.WAFProfile) error {
 			a, _ := json.Marshal(v.profile)
 			b, _ := json.Marshal(p)
 			if string(a) != string(b) {
-				return errors.New("WAF profile id conflict")
+				failed = append(failed, core.WAFConfigureFailure{ProfileID: p.ID, Reason: "profile id conflict"})
+				continue
 			}
 			next[p.ID] = v
 			continue
 		}
 		w, err := compile(p)
 		if err != nil {
-			return errors.New("invalid WAF profile")
+			failed = append(failed, core.WAFConfigureFailure{ProfileID: p.ID, Reason: "invalid profile"})
+			continue
 		}
 		next[p.ID] = entry{p, w}
 	}
 	e.tab.Store(&next)
-	return nil
+	return failed, nil
+}
+// acquire reserves an engine slot. When every slot is busy it waits, bounded by ctx's deadline,
+// instead of rejecting instantly: a short burst above the configured concurrency (edge may admit
+// more concurrent inspections than the engine has slots for) should queue briefly rather than
+// fail the request. A context with no deadline has nothing to bound the wait by, so it is
+// treated the same as an instantly full queue. The caller must release the slot via <-e.slots.
+func (e *Engine) acquire(ctx context.Context) error {
+	select {
+	case e.slots <- struct{}{}:
+		return nil
+	default:
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("WAF busy")
+	}
+	select {
+	case e.slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 func (e *Engine) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdict, error) {
 	// There is no unbounded queue. The slot remains held even after the caller cancels, until Coraza returns.
-	select {
-	case e.slots <- struct{}{}:
-	default:
-		return wafwire.Verdict{}, errors.New("WAF busy")
+	if err := e.acquire(ctx); err != nil {
+		return wafwire.Verdict{}, err
 	}
 	defer func() { <-e.slots }()
 	if ctx.Err() != nil {
@@ -261,10 +297,8 @@ func (e *Engine) Close() {
 	}
 }
 func (e *Engine) InspectResponse(ctx context.Context, r wafwire.Response) (wafwire.Verdict, error) {
-	select {
-	case e.slots <- struct{}{}:
-	default:
-		return wafwire.Verdict{}, errors.New("WAF busy")
+	if err := e.acquire(ctx); err != nil {
+		return wafwire.Verdict{}, err
 	}
 	defer func() { <-e.slots }()
 	v, ok := e.take(r.Transaction, r.ProfileID)
@@ -296,11 +330,14 @@ func (e *Engine) Handler() http.Handler {
 		if !decode(w, r, &req) {
 			return
 		}
-		if e.Configure(r.Context(), req.Profiles) != nil {
+		failed, err := e.Configure(r.Context(), req.Profiles)
+		if err != nil {
+			// A structural failure (too many profiles, a cancelled request), not about any one
+			// profile's content. Per-profile failures are never a non-200: see ConfigureResult.
 			http.Error(w, "invalid profiles", 422)
 			return
 		}
-		write(w, struct{}{})
+		write(w, wafwire.ConfigureResult{Failed: failed})
 	})
 	mux.HandleFunc("POST /response", func(w http.ResponseWriter, r *http.Request) {
 		var req wafwire.Response

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"gopkg.in/yaml.v3"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
@@ -134,6 +136,74 @@ func TestRenderGolden(t *testing.T) {
 	r2, _ := Render(in2, tests[1].opt)
 	if string(r2.YAML) == string(r.YAML) || r2.Hash == r.Hash {
 		t.Fatal("cert renewal must change the hash and confirmation marker")
+	}
+}
+
+// TestCompressAttachedToTenantEdgeAndPanelNotACME proves berth-compress reaches every router
+// rendered for a tenant host (direct and edge-fronted), the "-read" variant, and the panel
+// itself, but never the ACME challenge router or the bare HTTP->HTTPS redirect (no body to
+// compress on either). It also pins the compress middleware's own settings.
+func TestCompressAttachedToTenantEdgeAndPanelNotACME(t *testing.T) {
+	web := core.Service{ID: "svc_web", Port: 3000, Public: true}
+	in := Input{
+		Services:  map[string]core.Service{web.ID: web},
+		Instances: []core.Instance{inst("i", "svc_web", "env_p", "dep", "127.0.0.1:32000", 100)},
+		Domains:   []core.Domain{{ID: "dom_web", ServiceID: "svc_web", EnvironmentID: "env_p", Hostname: "app.example.com"}},
+	}
+	r, err := Render(in, Options{PanelHost: "panel.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d doc
+	if err := yaml.Unmarshal(r.YAML, &d); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"berth-panel", "dom-dom_web", "dom-dom_web-read", "berth-not-found"} {
+		rt, ok := d.HTTP.Routers[name]
+		if !ok {
+			t.Fatalf("missing router %s", name)
+		}
+		if !slices.Contains(rt.Middlewares, compressMiddleware) {
+			t.Fatalf("%s: compress missing: %v", name, rt.Middlewares)
+		}
+	}
+	for _, name := range []string{"berth-acme", "berth-http-redirect"} {
+		rt, ok := d.HTTP.Routers[name]
+		if !ok {
+			t.Fatalf("missing router %s", name)
+		}
+		if slices.Contains(rt.Middlewares, compressMiddleware) {
+			t.Fatalf("%s: compress must not be attached", name)
+		}
+	}
+	mw, ok := d.HTTP.Middlewares[compressMiddleware]
+	if !ok || mw.Compress == nil {
+		t.Fatal("berth-compress middleware definition missing")
+	}
+	if mw.Compress.MinResponseBodyBytes != 1024 ||
+		!slices.Equal(mw.Compress.Encodings, []string{"zstd", "br", "gzip"}) ||
+		!slices.Contains(mw.Compress.ExcludedContentTypes, "text/event-stream") ||
+		!slices.Contains(mw.Compress.ExcludedContentTypes, "application/grpc") {
+		t.Fatalf("compress settings: %+v", mw.Compress)
+	}
+	// Edge-fronted (protected/toolbar) hosts go through the edge proxy's own router, not a
+	// direct service: compress belongs there too.
+	er, err := Render(edgeInput(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ed doc
+	if err := yaml.Unmarshal(er.YAML, &ed); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"dom-dom_shop", "dom-dom_pr1", "wake-dom_pr2"} {
+		rt, ok := ed.HTTP.Routers[name]
+		if !ok {
+			t.Fatalf("missing edge router %s", name)
+		}
+		if !slices.Contains(rt.Middlewares, compressMiddleware) {
+			t.Fatalf("edge router %s: compress missing: %v", name, rt.Middlewares)
+		}
 	}
 }
 

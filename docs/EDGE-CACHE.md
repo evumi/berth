@@ -1,0 +1,129 @@
+# Edge HTTP response cache
+
+A per-ingress-node response cache inside the edge proxy (`internal/agent/edge/cache*.go`).
+RFC 9111 semantics, only for responses the backend explicitly allows. No cross-node sharing,
+no forced-caching rules, no transforms. Every ordinary application hostname goes through the
+edge (ARCHITECTURE "Application error provenance"), so every public HTTP service can use it.
+
+## What is cached
+
+All of these must hold, else the response passes through with `X-Berth-Cache: BYPASS`:
+
+- request `GET` or `HEAD`, no `Authorization`, no `Range`, no `Upgrade`, no request
+  `Cache-Control: no-store`;
+- host not protected (gate), not asleep (wake page), not `cache_off` (service setting);
+- not an HTML page on a toolbar host (injection happens after the cache; injected output is
+  never stored);
+- status 200, 203, 204, 301, 308, 404 or 410; no `Set-Cookie`; no `Content-Range`;
+- response `Cache-Control` has `public` or a positive `s-maxage`/`max-age`, and none of
+  `private`, `no-store`, `no-cache`; `Vary` is not `*`;
+- a freshness lifetime > 0 or a validator (`ETag` / `Last-Modified`);
+- body ≤ `max_object_mb` (8 MiB default).
+
+A backend opts out entirely with `Cache-Control: no-store`. Only `GET` responses are stored;
+a `HEAD` is answered from the `GET` entry when there is one, else proxied and not stored.
+
+## Key
+
+`host + deployment_id + GET + canonical path?query` (query pairs sorted) is the primary key.
+The response's `Vary` names (minus `Accept-Encoding`: Traefik compresses on the client leg, the
+edge sees plain bodies) select the stored variant by the request's header values. An entry
+whose body carries a `Content-Encoding` is served only to requests whose `Accept-Encoding`
+lists it. `deployment_id` in the key makes a new deployment an automatic invalidation; old
+entries age out by LRU.
+
+## Storage
+
+In-memory LRU (`memory_mb`, 256 MiB default) for bodies ≤ 512 KiB; larger objects go to disk
+only (`<agent data>/edge-cache/`, `disk_mb`, 2 GiB default; 0 disables the disk tier). An
+entry carries status, headers, body, stored-at, initial age, freshness lifetime,
+`stale-while-revalidate`, `stale-if-error` and validators. Disk entries are `<hash>.meta`
+(JSON) + `<hash>.body`, written temp+rename, 0600 in a 0700 directory. On agent restart the
+disk index is rebuilt from the metadata; a corrupt or truncated entry is removed. Memory-tier
+entries are lost on restart.
+
+## Freshness
+
+Age is RFC 9111 §4.2.3: `max(now − Date, Age) + resident time`, sent as `Age` on every served
+entry.
+
+- fresh → `HIT`;
+- stale within `stale-while-revalidate` → `STALE`, revalidated in the background (one per
+  key, at most 32 per node at once; past that the next request for the key tries again);
+- stale beyond that → revalidated synchronously with `If-None-Match` / `If-Modified-Since`
+  from the stored validators; a 304 refreshes the entry and answers `REVALIDATED`, a new
+  response is stored and answers `MISS`;
+- origin 5xx, timeout or connect failure within `stale-if-error` (60 s platform default when
+  the header is absent) → `STALE`; `must-revalidate` / `proxy-revalidate` disable both stale
+  cases, the default included;
+- miss → `MISS`; concurrent misses for one key make one origin request (singleflight), the
+  others wait and are served from the stored entry. If that response turns out not to be
+  cacheable they fetch on their own.
+
+A conditional request (`If-None-Match` / `If-Modified-Since`) matching a fresh entry gets a
+304 from the edge without touching the origin.
+
+## Purge
+
+- automatic: a new deployment (key), a host leaving the table, its environment sleeping or
+  being deleted, or `cache_off` drops that host's entries; disabling the cache drops all;
+- manual: `POST /orgs/{org}/services/{service}/cache/purge` `{prefix?}` (member) records a
+  purge per hostname of the service and refreshes routes. Purges travel in
+  `ApplyRoutes.edge.purge` (`{id, host, prefix}`) for ten minutes; every ingress node executes
+  each id once (the ids it ran are kept with the table). A newer purge of a host drops the
+  older ones it covers (same prefix, a longer one, or all of them when it has no prefix), and
+  the list is capped at 256 entries, oldest first. A `PURGE` method from backends is out of
+  scope.
+
+## Pipeline
+
+`serve.go`: gate → WAF → **cache** → backend pool (geo only picks the backend of a miss) →
+toolbar injection (after the cache, never stored). WAF request inspection runs on hits too;
+WAF response inspection and script rules only see origin responses.
+
+## Headers
+
+A stored entry keeps the origin's headers including `Date`, minus hop-by-hop headers, `Age`,
+`Server` and every `X-Berth-*` header (the `stripBerthHeaders` rule: `X-Berth-Id`,
+`X-Berth-Error`, `X-Berth-Cache`, ... are never stored). Every response served from an entry
+(HIT, STALE, REVALIDATED and the edge's 304) carries `Age` computed for that serve, a fresh
+`X-Berth-Id` for that request (`<node tag>::<deployment id>::<request id>`; the entry's
+deployment id is the host's current one by key construction) and `X-Berth-Cache`.
+
+## Observability
+
+- `X-Berth-Cache: HIT | MISS | STALE | REVALIDATED | BYPASS` (absent when the cache is off);
+- Prometheus text on the edge's loopback listener, `GET http://127.0.0.1:<edge port>/_berth/metrics`
+  with a loopback `Host` (Traefik never routes one there): `edge_cache_requests_total{result}`,
+  `edge_cache_bytes{tier}`, `edge_cache_entries{tier}`, `edge_cache_evictions_total`;
+- `EdgeStatus.cache` in Hello and Heartbeat (totals, bytes, per-host hit/miss); `GET /nodes`
+  shows it as `edge_cache` so the node page can show hit rate and bytes.
+
+## Behind Cloudflare (or any upstream CDN)
+
+- Two shared caches stack. Cloudflare caches by the same `Cache-Control` (`s-maxage` over
+  `max-age`). The edge sends a correct `Age`, so a downstream that honours `Age` shortens its
+  own lifetime. Worst case total staleness is edge TTL + CF TTL. Operators who need tighter
+  freshness lower `s-maxage` or set the CF edge TTL.
+- A CF HIT never reaches the edge. The `X-Berth-Cache`, `X-Berth-Id` and `Age` a client sees
+  are the ones CF stored from the request that filled its cache. Read `cf-cache-status` first;
+  `X-Berth-Cache` only says what the edge did on a CF MISS, EXPIRED, DYNAMIC or REVALIDATED.
+- A Berth purge (deploy, `cache_off`, manual) does not purge CF. Operators purge CF separately
+  or keep the CF TTL short, as before this cache existed.
+- The key ignores the client IP and the CF headers (`CF-Connecting-IP`, `CF-Ray`,
+  `CF-IPCountry`). Entries are shared across CF PoPs: the edge is an origin shield for CF
+  cache misses.
+- CF sends `Accept-Encoding: gzip, br` to the origin, so encoded entries are served to it as
+  usual. Range requests from CF bypass the cache.
+- A 304 from the edge refreshes CF's entry.
+
+## Configuration
+
+Platform setting `edge_cache` (`GET/PUT /platform/edge-cache`, system settings like WAF):
+`{enabled, memory_mb, disk_mb, max_object_mb}`, defaults `true, 256, 2048, 8`. Delivered in
+`ApplyRoutes.edge.cache`; an absent message means defaults, so a panel without the field
+leaves agents on defaults and an agent without it ignores the field. Per service:
+`GET/PUT /orgs/{org}/services/{service}/cache` `{off}` delivered as `EdgeHost.cache_off`.
+
+Console: Edge page "HTTP cache" tab (`/o/{org}/edge?tab=cache`); service settings "Cache" switch and "Purge
+cache" button; node page hit rate and bytes for ingress nodes.

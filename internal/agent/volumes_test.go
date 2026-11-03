@@ -19,7 +19,7 @@ func TestVolumeCapabilityRequiresConcreteRuntime(t *testing.T) {
 		if ready {
 			a.disp.volumes = &volumeRunner{runtime: &volcopy.Runner{}}
 		}
-		h, err := a.hello(context.Background())
+		h, err := a.hello(context.Background(), "")
 		if err != nil {
 			t.Fatal(err)
 		}

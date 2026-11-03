@@ -534,7 +534,13 @@ reuse; there is no VACUUM.
   isolation rules are in place, §11; `external_allowlist` + `external_allowlist_error` +
   `external_ports`: whether database external port allowlists are enforced, §14; `public_ip`).
   Then periodic `Heartbeat` (metrics, mesh state, isolation, external allowlist) every 10 s.
-  The panel turns Hello/Heartbeat state into `Node.warnings`.
+  The panel turns Hello/Heartbeat state into `Node.warnings`. Hello also carries
+  `control_dial_addr` (the panel address this stream was dialed to), `mesh_control_supported`
+  + `mesh_control_addr` (the control plane mesh address the agent stores) and
+  `control_switch_error`; Heartbeat repeats the dial address and the switch error. The panel
+  answers every adopted Hello with `HelloAck` (an agent's takeover to the mesh address waits
+  for it; older agents answer it as an unknown command, which is dropped). See "Control
+  plane over the mesh" in §10.
 - Panel → agent: `Command` with a unique `request_id`. Agent → panel: `CommandResult` with the
   same id. The agent caches command results for 10 minutes; this cache alone does not survive
   restart or guarantee exactly-once side effects. Recoverable jobs additionally retain a
@@ -752,6 +758,18 @@ Every response the ingress answers, or forwards from an app, carries:
   domains.
 - `X-Berth-Error: <CODE>` on platform errors only. Tenant routes blank it, and the edge strips
   every `X-Berth-*` header an app sends, so an app cannot pass off its own 502 as a platform one.
+
+Every one of those routers (tenant hosts, their `-read` GET/HEAD variant, edge-fronted hosts,
+platform pages and the panel itself) also carries `berth-compress` (Traefik's `compress`
+middleware: `zstd`/`br`/`gzip`, 1 KiB minimum response size, Traefik's own default exclusions
+plus `text/event-stream` and `application/grpc`). It is ordered after the headers middleware and
+before `retry`, so it compresses the one response retry settles on rather than running again per
+retried attempt, and still runs on a substituted platform error page. It is unconditionally on:
+unlike WAF/Moe, response compression carries no resource or security trade-off that needs admin
+control, so there is no platform setting for it. It is never attached to the ACME challenge
+router or the bare HTTP→HTTPS redirect (neither has a body), and it never reaches past Traefik:
+it rewrites only the Traefik→client leg, so the agent's loopback hop to the edge proxy or the
+application, where WAF inspects the plain body, is unaffected.
 
 Platform error pages live under `/_berth/error/` on the panel, for any Host. Traefik uses them
 for 502 and 504 (its `errors` middleware) and for the routes that have nothing to serve; the
@@ -1197,6 +1215,32 @@ Environment networks are per-node bridges, so a service's slug resolves only to 
 the same node. Packages: `internal/panel/eastwest` (computation, pushes, orchestrator hooks)
 and `internal/agent/eastwest` (proxies, iptables).
 
+- **Control plane over the mesh** (`docs/CONTROL-PLANE-OVER-MESH.md`): the control stream
+  moves from the public entrance to the panel host's own tailnet address once the node joined.
+  The mesh manager already finds that address (`ControlIP`: the Headscale node owning one of
+  the panel host's interface addresses, never an ingress); agentsrv polls it, reissues the
+  listener certificate with it as a SAN *before* storing it (system setting
+  `agent_mesh_control`, so a restart serves the SAN before the first sync) and pushes it in
+  `SetPanelEndpoints.mesh_control_addr` to agents that report `mesh_control_supported`. A
+  panel host that is not a mesh member has no such address: nothing is pushed and the nodes
+  page says so. The policy's existing rule (every node → control node on the gRPC port) is
+  what lets the flow through. The agent stores the address next to the pushed list, dials it
+  with a **strict** TLS config (chain to the pinned CA and `VerifyHostname` of the mesh IP;
+  public addresses keep the chain-only check) and, while its stream is not on it, probes:
+  mesh joined, control node an online tailscale peer, TCP + strict TLS within 5 s (a timeout
+  reads as "no route or the ACL denies it"), gRPC READY; then it opens a second stream, sends
+  Hello and waits for the panel's `HelloAck` on it. The registry replaces the node's
+  connection on the new Hello and cancels the old stream, which is why no offline mark and no
+  OnDisconnect happen; commands in flight are resent with their request id and deduplicated by
+  the agent's result cache, so a deployment across the switch runs once. Interactive
+  terminals and log streams, which belong to a stream, end as on any reconnect. After a
+  switch the mesh address leads the dial order with a 3 s head start over public addresses;
+  a failed probe or takeover, and the second short mesh session in a row, hold it out of the
+  order for a backoff (30 s doubling to 10 min) that is released when nothing else answers,
+  so a public entrance that was closed does not strand a node. The node page shows the path
+  the panel sees on the live stream: `mesh` when the peer address is inside the tailnet
+  ranges (100.64.0.0/10, fd7a:115c:a1e0::/48), else `public`, with the peer address, the
+  address the agent dialed and its last switch error.
 - **What the panel computes** (`eastwest.Compute`, from the live route table, every instance
   and service loaded through `Org(instance.org)`): for every connected node and every
   environment with a live instance (starting, healthy or draining) on that node, the services
@@ -3569,3 +3613,61 @@ Application responses, including 500/502/503/504, retain their original status a
 S3 domains keep their dedicated routing; older ingress agents without an edge retain legacy
 routing. Request-rule execution failures use `REQUEST_RULES_UNAVAILABLE` (503), while explicit
 script responses remain as configured.
+
+### Edge HTTP response cache
+
+Each ingress node's edge keeps an RFC 9111 response cache for responses the backend marks
+cacheable (`public` / `s-maxage` / `max-age`): memory LRU plus a disk tier under
+`<agent data>/edge-cache/`, keyed by host and deployment id, with `stale-while-revalidate`,
+`stale-if-error`, singleflight misses and conditional 304s. Platform setting `edge_cache`,
+per-service `cache_off`, manual purges over `ApplyRoutes.edge.purge`, `X-Berth-Cache` and
+`EdgeStatus.cache` are specified in [EDGE-CACHE.md](EDGE-CACHE.md).
+
+The console's Edge page (`GET /platform/edge/overview`) shows every ingress node's edge,
+control path, HTTP/3, compression, cache, WAF and geo state from its Hello and last heartbeat.
+What each value comes from and when it is "unknown" is in [EDGE-OVERVIEW.md](EDGE-OVERVIEW.md).
+
+## In-place worker to ingress promotion
+
+Platform admins promote existing nodes through `/nodes/{node}/ingress`. Node identity,
+worker/builder roles, containers, volumes and endpoints remain intact. Persisted node phases
+are `preparing → plugins → routes → opening → verifying → activating → ready`, with
+`rolling_back` before `failed` when a public attempt must be closed. Verified `activating`
+nodes set the admin-owned `ingress` flag before the Agent commits the listener. Hello/heartbeat updates cannot overwrite it.
+A single background promotion runs at a time, with a ten-minute attempt budget; panel restarts
+resume pending work by revalidating all preparation steps. Offline intent fences phase writes.
+
+A current-connection `ingress_upgrade` capability gates commands, including after reconnects.
+On Linux, the agent installs the shared digest-pinned Traefik image using the Docker API,
+initially binding public HTTP/TLS entrypoints to loopback only. A durable `ingress-enabled`
+marker enables Edge, relay and plugin managers after an agent-only restart. Existing application
+containers continue running. Configured API/metrics/Edge/relay endpoints must be loopback;
+occupied ports or an existing container without this node's promotion ownership label fail.
+Retries never replace arbitrary containers or re-enroll a node.
+
+Preparing nodes receive mesh ingress permissions but remain outside scheduled ingress sets.
+WAF/JavaScript reconciliation includes candidates; geographic readiness continues to count
+only active ingress nodes, so installing a candidate does not disable existing geographic
+routing. Enabled plugins must report the matching runtime/database revision before proceeding.
+Certificates, Edge/relay tables and Traefik routes are pushed and confirmed before opening
+ports. The agent independently requires route confirmation in its current process and enabled
+plugin readiness. It replaces only its owned private Traefik container, preserving route files.
+The temporary public container runs through the fixed image's BusyBox timeout (argv only),
+with a two-minute lifetime, five-second termination grace and restart policy `no`. This bounds
+exposure even if the Agent is killed. An Agent timer additionally restores private listeners;
+Agent startup restores unfinished ingress privately without blocking the Worker's connection
+on a recovery failure. The panel reconfirms routes, verifies public HTTPS/SNI by dialing the
+candidate IP directly, checks this node's `X-Berth-Id` on the catch-all page, and checks the real
+panel relay health endpoint. Redirects are not followed and private/metadata targets are rejected.
+After persisting `activating`, normal route maintenance includes the node. Commit replaces the
+temporary container with the regular restartable ingress, persists an Agent activation marker,
+and reconfirms routes before `ready`. A lost commit ACK resumes idempotently after restart.
+
+No DNS is changed automatically. Instructions become available only after verification.
+DNS checks compare with this particular node, use fresh random wildcard names, and distinguish
+Cloudflare proxy IPs from confirmed direct records. Proxy recognition is diagnostic, never
+proof of origin configuration. Public-check failures persist rollback intent before closing
+the listener. Disconnected rollback attempts retry; the container deadline still closes the
+temporary public listener. DNS stays unchanged while an operator fixes connectivity and retries. This feature
+prepares a panel entrance; it does not move SQLite, signing/encryption keys, Headscale, registry
+state or the gRPC control-plane process. See deployment §7.4 and HANDOFF.md.

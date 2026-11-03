@@ -62,6 +62,8 @@ type Config struct {
 	HealthConcurrency int
 	// NodeID is hashed into X-Berth-Id (errorpage.NodeTag); the id itself never leaves the node.
 	NodeID string
+	// CacheDir is the response cache's disk tier (docs/EDGE-CACHE.md). Empty: memory only.
+	CacheDir string
 }
 
 // Server is the edge proxy. Create it with New; it is safe for concurrent use.
@@ -75,10 +77,21 @@ type Server struct {
 	tr    http.RoundTripper
 
 	injecting chan struct{} // MaxInjecting slots
-	wafSlots  chan struct{}
+
+	// wafInFlight/wafCapacity bound concurrent WAF inspections. Capacity defaults to 32 and is
+	// kept aligned with the plugin's advertised slot count (see wafCapacityReporter) rather than
+	// a fixed guess, so the edge does not admit more concurrent inspections than the engine
+	// actually has room for.
+	wafInFlight atomic.Int64
+	wafCapacity atomic.Int64
+	// wafDropped lists profile ids beyond the 32-active-profile cap (see apply): their hosts
+	// stay routed under their declared failure policy but are not inspected on this node.
+	wafDropped atomic.Pointer[[]string]
 
 	running atomic.Bool
 	stopErr atomic.Pointer[string]
+
+	cache *edgeCache
 }
 
 type table struct {
@@ -87,6 +100,7 @@ type table struct {
 	keys     gatetoken.Keys
 	revoked  map[string]bool
 	panelURL string
+	purged   map[string]bool // cache purge ids this table carried (executed once)
 }
 
 type hostEntry struct {
@@ -96,6 +110,7 @@ type hostEntry struct {
 	pool          *pool
 	toolbar       []byte // toolbar.json for visitors past the gate
 	toolbarPublic []byte // toolbar.json on unprotected hosts: environment kind and status only
+	cache         bool   // responses may be cached: not protected, not asleep, not cache_off
 }
 
 // New restores the saved host table, or starts empty (every host answers 404).
@@ -122,7 +137,7 @@ func New(cfg Config) *Server {
 		cfg.HealthConcurrency = 16
 	}
 	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting)}
-	s.wafSlots = make(chan struct{}, 32)
+	s.wafCapacity.Store(32)
 	s.tr = cfg.Transport
 	if s.tr == nil {
 		s.tr = &http.Transport{
@@ -135,15 +150,30 @@ func New(cfg Config) *Server {
 		}
 	}
 	s.tab.Store(&table{hosts: map[string]*hostEntry{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})
+	s.cache = newEdgeCache(cfg.CacheDir, s.log, cfg.Now)
 	s.loadState()
 	return s
 }
+
+// CacheStatus is the response cache's counters and sizes (EdgeStatus.cache).
+func (s *Server) CacheStatus() *agentpb.EdgeCacheStatus { return s.cache.status() }
 
 // URL is what Traefik dials ("http://" + Addr).
 func (s *Server) URL() string { return "http://" + s.cfg.Addr }
 
 // Version is the applied table version ("" before the first Apply).
 func (s *Server) Version() string { return s.tab.Load().version }
+
+// DroppedWAFProfiles lists the profile ids that exceed this node's 32-active-profile capacity
+// as of the last Apply: their hosts remain routed and use their declared WAF failure policy,
+// but are not actually inspected on this node until capacity frees up. Chosen deterministically
+// (the 32 lowest profile id strings are kept; see apply), never measured by memory use.
+func (s *Server) DroppedWAFProfiles() []string {
+	if p := s.wafDropped.Load(); p != nil {
+		return append([]string(nil), (*p)...)
+	}
+	return nil
+}
 
 var validHost = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 
@@ -180,9 +210,13 @@ func (s *Server) apply(ae *agentpb.ApplyEdge) error {
 		keys:     gatetoken.NewKeys(ae.GetGatePublicKeys()...),
 		revoked:  map[string]bool{},
 		panelURL: strings.TrimRight(ae.GetPanelUrl(), "/"),
+		purged:   map[string]bool{},
 	}
 	for _, id := range ae.GetRevokedShareIds() {
 		t.revoked[id] = true
+	}
+	for _, p := range ae.GetPurge() {
+		t.purged[p.GetId()] = true
 	}
 	pools := map[string]*pool{}
 	profiles := map[string]core.WAFProfile{}
@@ -210,18 +244,24 @@ func (s *Server) apply(ae *agentpb.ApplyEdge) error {
 			p = newPool(bs, h.GetHealthPath())
 		}
 		pools[host] = p
+		// A decode failure here used to fail the whole Apply (ErrStale aside, nothing else in
+		// this loop returns an error), so one host with a WAF/geo profile outside this agent's
+		// limits (e.g. a newer panel talking to an older agent) took every other host on the
+		// table down with it. Log and serve that one host without the offending profile
+		// (plain routing for geo, no WAF for that host) instead (G6).
 		wp, err := decodeWAF(h.GetWafProfileJson())
 		if err != nil {
-			return err
-		}
-		if wp != nil {
+			s.log.Warn("edge: waf profile rejected; host served without WAF", "host", host)
+			wp = nil
+		} else if wp != nil {
 			profiles[wp.ID] = *wp
 		}
 		gp, err := decodeGeo(h.GetGeoProfileJson())
 		if err != nil {
-			return err
+			s.log.Warn("edge: geo profile rejected; host served without geo routing", "host", host)
+			gp = nil
 		}
-		e := &hostEntry{cfg: h, pool: p, waf: wp, geo: gp}
+		e := &hostEntry{cfg: h, pool: p, waf: wp, geo: gp, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff()}
 		if h.GetToolbar() && !h.GetWake() {
 			e.toolbar = toolbarJSON(host, h)
 			e.toolbarPublic = toolbarPublicJSON(h)
@@ -239,16 +279,30 @@ func (s *Server) apply(ae *agentpb.ApplyEdge) error {
 		for _, key := range keys[:min(len(keys), 32)] {
 			ps = append(ps, profiles[key])
 		}
-		// Excess profiles remain in the routing table and use their declared failure policy.
+		// Excess profiles remain in the routing table and use their declared failure policy,
+		// invisibly to anyone who didn't already know the 32-profile cap. Record which ones so
+		// the platform/project views can say which hosts are not actually inspected.
+		dropped := append([]string(nil), keys[min(len(keys), 32):]...)
+		s.wafDropped.Store(&dropped)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		err := s.cfg.WAF.Configure(ctx, ps)
 		cancel()
 		if err != nil {
 			s.log.Warn("WAF profiles pending; affected hosts use their failure policy")
 		}
+		// Keep admission aligned with what the plugin can actually run concurrently, rather than
+		// a fixed guess that can be well below (503 storms under load) or above (false WAF-busy
+		// rejections while slots sit idle) the engine's real slot count.
+		if cw, ok := s.cfg.WAF.(wafCapacityReporter); ok {
+			if c := cw.Capacity(); c > 0 {
+				s.wafCapacity.Store(int64(min(max(c, 1), 1024)))
+			}
+		}
 	}
 	s.pools = pools
 	s.tab.Store(t)
+	s.cache.configure(ae.GetCache())
+	s.cache.sync(t, cur.purged, ae.GetPurge())
 	return nil
 }
 

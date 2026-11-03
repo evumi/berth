@@ -31,6 +31,13 @@ Only actual 101 switching-protocol responses skip response inspection. A client-
 Upgrade header does not bypass request-body or ordinary response inspection. Platform wake pages and
 Berth's own edge endpoints are not inspected.
 
+Buffering the inspected body prefix uses its own, generous receive deadline, separate from the
+(short, 10–500 ms) inspection timeout: the inspection timeout budgets only the engine call, not
+however long the client takes to upload. A slow upload is still inspected, not rejected with 408,
+as long as it arrives within the receive deadline. Because a slow client can therefore still
+reach the engine, block-mode deployments should consider `fail_mode: closed` rather than relying
+on the inspection timeout to bound upload time.
+
 Each environment can separately enable `response_headers` (default false). Edge calls
 Coraza phase 3 inside `ReverseProxy.ModifyResponse`, before stripping backend headers,
 injecting the toolbar or writing headers to the visitor. A blocking verdict produces the
@@ -110,7 +117,19 @@ The supervisor persists desired state, restores it for the same agent version, r
 crashes with backoff and stops retrying after five failures until a new command/retry.
 The reinstall API clears the panel's accepted-command cache and retries verification and
 configuration; a cached artifact with the correct hash may be reused. Event ingestion runs
-independently from artifact download/reconciliation.
+independently from artifact download/reconciliation. The panel re-sends the command on every
+agent reconnect (Hello), not only on an actual change; the agent only stops and restarts a
+running plugin when the resent command materially differs (enablement, version, checksum or
+resource limits) from what is already running, or a caller explicitly asks for a restart. A
+healthy plugin is never torn down just because the same command arrived again.
+
+`/configure` compiles every profile independently: one bad profile (or two different profiles
+somehow claiming the same id) never keeps every other, perfectly good profile off the node. It
+always answers with status 200, carrying any per-profile failures in the body
+(`WAFPluginStatus.rejected_profiles`); only a request-level problem unrelated to any profile's
+content (too many profiles, a cancelled request) is a non-200. The agent never restarts the
+plugin process over a rejected profile — the process is fine, the data was bad, and restarting
+would not fix that — only over an actually unreachable plugin (no HTTP answer at all).
 
 ## Isolation and resource limits
 
@@ -120,7 +139,30 @@ new PID/network/IPC/mount namespaces and only the inherited Unix listener. No pa
 entry is needed. Environment variables are limited to GOMAXPROCS, GOMEMLIMIT and GODEBUG.
 The child receives no Docker socket, credentials, mounted host files or raw engine log
 sink. Failure to create isolation fails installation; there is no root fallback. This is
-OS namespace/chroot isolation, not a syscall sandbox or a hard cgroup quota.
+OS namespace/chroot isolation, not a syscall sandbox by itself, and the agent places it in
+a cgroup only when the host actually has one to offer (below).
+
+The plugin binary applies its own resource containment at startup, best-effort — a step
+here failing (e.g. no CAP_SYS_RESOURCE to lower a limit further) never fails the plugin
+itself: `PR_SET_NO_NEW_PRIVS`, `RLIMIT_NOFILE` (1024) and `RLIMIT_NPROC` (1024). RLIMIT_NPROC
+is accounted per real UID host-wide, not per process, and UID 65534 is shared with every
+application container that runs as `nobody` without user-namespace remapping, so it is only a
+backstop against a fork bomb; the cgroup `pids.max` below is the real per-plugin cap.
+`RLIMIT_AS` is a generous backstop against unbounded growth (a few GiB above the
+configured memory budget, capped so a very large budget does not make it effectively
+unlimited), not a memory budget: compiling the CRS ruleset alone needs on the order of
+2 GiB of virtual address space before a single request is processed, far above the
+platform's default 256 MiB memory budget, so a tight multiple of that budget would make
+the plugin fail to start under the default configuration.
+
+When the agent detects a writable cgroup v2 (unified) hierarchy at `/sys/fs/cgroup`, it
+creates a `berth-waf` leaf cgroup, sets `pids.max` (64) and
+`memory.max` (the configured memory budget) and places the child in it via
+`SysProcAttr.UseCgroupFD`. Unlike RLIMIT_AS, `memory.max` bounds resident memory, so it is
+not subject to the same virtual-address-space overhead and can track the configured budget
+directly. Without a writable unified hierarchy, this step is skipped (logged once) and
+containment falls back to the RLIMITs above and RSS sampling; this is not root-only by
+itself, only creating/writing under `/sys/fs/cgroup` needs root in the agent's case.
 
 CPU parallelism and Go memory targets are soft controls. The supervisor samples RSS once
 per second and terminates an over-budget process; this is reactive and does not guarantee
@@ -128,10 +170,28 @@ peak RSS. There is no measured memory/performance promise. Earlier standalone pr
 binary-size measurements were not measurements of the integrated agent delta. Actual
 release binary sizes and runtime resource use must be measured on target Linux nodes.
 
-Bounds: 32 active profiles, 200 exclusions/profile, 4 MiB local protocol messages, 32 edge
-request buffers, engine concurrency derived from configured CPU (max 64), 128 retained
-response transactions, 1000 queued node events, batches of 100 events. Profiles beyond
-32 remain routed with failure policy and cannot inspect until capacity is available.
+Bounds: 32 active profiles, 200 exclusions/profile, 4 MiB local protocol messages, engine
+concurrency derived from configured CPU (2x, max 64), 128 retained response transactions,
+1000 queued node events, drained up to 700 per heartbeat (comfortably under the panel's 1 MiB
+Receive cap even at every bounded field's maximum; higher than that risked an under-drained
+queue counting most block events as Dropped under sustained load, the previous batch size was
+only 100). Profiles beyond 32 remain routed with
+failure policy and cannot inspect until capacity is available; which ones is reported in
+`WAFPluginStatus.dropped_profiles` (chosen deterministically: the 32 lowest profile id strings
+are kept), so the platform view can say which hosts on a node are not actually inspected. Each
+active profile is a separately compiled Coraza+CRS instance with its own memory footprint
+(not shared across profiles); the platform's default 256 MiB memory budget is sized for one,
+not 32, and actual memory use under many distinct profiles is not measured here — see
+"Isolation and resource limits".
+
+Edge admits as many concurrent inspections as the running plugin's slot count (the same 2x-CPU
+figure, reported by the agent's plugin manager), defaulting to 32 before any plugin has started;
+past that it rejects immediately (the request's failure policy applies). Within the engine
+itself, a request that cannot get a slot the instant it arrives waits instead, bounded by its
+own context's deadline (the inspection timeout), rather than failing instantly; a context with
+no deadline still fails instantly, since there would be nothing to bound the wait by. The two
+bounds together mean a brief burst above the engine's own concurrency queues briefly rather than
+failing, while a sustained excess still fails fast at the edge instead of piling up unboundedly.
 
 ## Visitor IP and Cloudflare
 
@@ -148,10 +208,26 @@ value remains `cloudflare` for compatibility with existing agents; writes normal
 automatic mode always uses the official range list supplied by the panel. A proxy chain before Traefik must preserve the actual peer;
 Traefik forwardedHeaders.insecure must not be enabled.
 
+CF-Connecting-IP, True-Client-IP and Fastly-Client-IP already pass through each ingress
+node's own Traefik untouched; only X-Forwarded-For and X-Real-IP need it to trust the
+configured CIDRs, and `forwardedHeaders.trustedIPs` is static Traefik configuration. Saving a
+custom-header policy with one of those two headers makes every ingress node recreate its
+Traefik once, seconds of downtime on that node, to pick the new trusted CIDRs up; every other
+mode needs no restart. The agent persists the derived set to
+`<data dir>/agent/traefik-trusted-proxies` (one CIDR per line) and re-derives it on every
+routes push; `scripts/install.sh` honours that file on a re-run so a reinstall does not drop
+the trust.
+
 Built-in ranges seed startup; the panel fetches the Cloudflare IP API daily, persists a
 validated last-known-good list and retains it on failure. Retry attempts are at most hourly.
-Unit tests cover direct spoofing, forged left chain, IPv4, IPv6 and invalid headers. A real
-Traefik/Cloudflare end-to-end deployment has not been exercised in this macOS environment.
+A fetched list that lost more than half its ranges compared to the current one is treated as
+a bad or truncated fetch, not Cloudflare actually shedding that much of their network at once,
+and is rejected the same way an invalid one is: the last-known-good list stays active. The
+Cloudflare fetch itself has a short (10 s) deadline; the route refresh that follows a successful
+fetch runs under its own, separate deadline, since pushing routes to every domain can legitimately
+take longer than fetching one small JSON document. Unit tests cover direct spoofing, forged left
+chain, IPv4, IPv6, invalid headers and a drastically shrunken fetch. A real Traefik/Cloudflare
+end-to-end deployment has not been exercised in this macOS environment.
 
 ## APIs and storage
 
@@ -176,6 +252,9 @@ Retention runs every reconciliation cycle, defaults to seven days and caps retai
 at 100,000 per organization. Matching events contain fixed CRS IDs, action, request ID,
 host, method, client IP and scoped object IDs. No paths, parameter names, body values or
 macro-expanded CRS messages are stored. The node discards raw engine stderr/stdout.
+The panel bounds every one of those fields before it ever reaches storage (request ID and
+client IP at 64 bytes, host at 253, matching Host's own DNS-length bound), not only the ones
+that happened to need it for some other reason.
 
 Node counters are agent-lifetime inspection attempts, block/log verdicts, timeouts, failures
 and dropped events. Response-header verdicts also increment verdict/error counters, so
@@ -191,7 +270,10 @@ Cloudflare spoofing, old agents, live repository/rollback/fork selection, retain
 stats, tenant isolation and phase-3 status rules/cleanup. Publisher tests include optional
 complete WAF pairs and partial-pair rejection. Linux amd64 plugin and isolation tests
 cross-compile. `TestIsolationRuntime` requires a root Linux test machine and explicit
-BERTH_WAF_TEST_BINARY; it exercises namespaces/UID and a NoNewPrivileges child, but was
-not executed here. Cross-compilation is not runtime isolation proof. The unrelated agent
-suite test `TestExternalPortGuardHostListener` failed on this macOS host and is not a WAF
+BERTH_WAF_TEST_BINARY; it exercises namespaces/UID, the plugin's own NoNewPrivs (read from
+the isolated child's own `/proc/<pid>/status`, not the test harness) and, when the host
+has one, cgroup placement, but was not executed here. The cgroup helper's own file-writing
+logic and the RLIMIT_AS derivation are covered by non-root unit tests instead.
+Cross-compilation is not runtime isolation proof. The unrelated agent suite test
+`TestExternalPortGuardHostListener` failed on this macOS host and is not a WAF
 verification success. Browser preview uses mock API fixtures, not a real node plugin.

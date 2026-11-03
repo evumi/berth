@@ -52,6 +52,46 @@ type Manager struct {
 	wake                                                      chan struct{}
 	done                                                      chan struct{}
 	inspections, timeouts, failures, dropped, blocked, logged atomic.Uint64
+	blocks                                                    blockWindow           // blocks per hour for Status.Blocked24h
+	runningCPU                                                atomic.Int32          // CPU limit of the currently running process, 0 when not running
+	active                                                    *agentpb.SetWAFPlugin // command the currently running process was started with, nil when not running
+	forceRestart                                              bool                  // set by a caller (e.g. a rejected /configure) that wants a restart regardless of whether desired changed
+}
+
+// wafPluginMaterialEqual reports whether two commands would start the identical plugin process:
+// same enablement, binary version/checksum and resource limits. Incidental fields (currently
+// just the download URL) are not material: a URL-only change does not need a running, healthy
+// plugin restarted.
+func wafPluginMaterialEqual(a, b *agentpb.SetWAFPlugin) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.GetEnabled() == b.GetEnabled() && a.GetVersion() == b.GetVersion() &&
+		a.GetSha256() == b.GetSha256() && a.GetCpuLimit() == b.GetCpuLimit() &&
+		a.GetMemoryLimitMb() == b.GetMemoryLimitMb()
+}
+
+// restartNeeded reports whether run() should stop the current process (if any) and let it be
+// re-evaluated, clearing any pending force flag. It is deliberately conservative: a kick (Set
+// re-sending an identical command after e.g. an agent reconnect, or Configure asking for a
+// restart) must not tear down a healthy plugin that already matches what is desired.
+func (m *Manager) restartNeeded() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	force := m.forceRestart
+	m.forceRestart = false
+	return force || !wafPluginMaterialEqual(m.desired, m.active)
+}
+
+// restartNow forces run() to stop and restart the plugin on its next wake, even if the desired
+// command has not materially changed. Used when the process is reachable but misbehaving in a
+// way a restart might fix (e.g. the plugin itself is unreachable over the local protocol) —
+// never for a /configure rejection, which means the process is fine and the data was bad.
+func (m *Manager) restartNow() {
+	m.mu.Lock()
+	m.forceRestart = true
+	m.mu.Unlock()
+	m.kick()
 }
 
 func New(ctx context.Context, c Config) *Manager {
@@ -137,9 +177,27 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 	if c == nil {
 		return nil
 	} // The edge must keep fail-closed profiles even when no engine is running.
-	if err := c.Call(ctx, "/configure", wafwire.Configure{Profiles: ps}, &struct{}{}); err != nil {
-		m.kick()
+	var result wafwire.ConfigureResult
+	err := c.Call(ctx, "/configure", wafwire.Configure{Profiles: ps}, &result)
+	if err != nil {
+		var se *wafwire.StatusError
+		if !errors.As(err, &se) {
+			// The plugin did not answer at all: it may be dead or stuck, worth a restart
+			// attempt. A StatusError means it answered and rejected the request — the process
+			// is fine, the data was bad, and restarting would not fix that (see run()'s wake
+			// handling): never kick for that case.
+			m.restartNow()
+		}
+		m.mu.Lock()
+		m.status.RejectedProfiles = nil
+		m.mu.Unlock()
 		return err
+	}
+	m.mu.Lock()
+	m.status.RejectedProfiles = result.Failed
+	m.mu.Unlock()
+	if len(result.Failed) > 0 {
+		return fmt.Errorf("%d of %d WAF profiles rejected", len(result.Failed), len(ps))
 	}
 	return nil
 }
@@ -168,6 +226,7 @@ func (m *Manager) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdi
 	}
 	if v.Action == "block" {
 		m.blocked.Add(1)
+		m.blocks.add(time.Now())
 	}
 	if v.Action == "log" {
 		m.logged.Add(1)
@@ -183,10 +242,18 @@ func (m *Manager) Event(e core.WAFEvent) {
 	}
 	m.events = append(m.events, e)
 }
+
+// eventDrainBatch bounds how many events Events drains per call (heartbeat). 700 keeps a
+// worst-case marshaled batch (every bounded field at its maximum) under the panel's 1 MiB
+// Receive cap with margin, while draining most of the 1000-event queue cap in one heartbeat
+// instead of a tenth of it: under sustained attack, draining only 100 per heartbeat left most
+// block events counted as Dropped even though they fit comfortably in the queue.
+const eventDrainBatch = 700
+
 func (m *Manager) Events() []core.WAFEvent {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	n := min(len(m.events), 100)
+	n := min(len(m.events), eventDrainBatch)
 	out := append([]core.WAFEvent(nil), m.events[:n]...)
 	m.events = m.events[n:]
 	return out
@@ -201,7 +268,43 @@ func (m *Manager) Status() core.WAFPluginStatus {
 	s.Dropped = m.dropped.Load()
 	s.Blocked = m.blocked.Load()
 	s.Logged = m.logged.Load()
+	last := m.blocks.last24h(time.Now())
+	profiles := len(m.profiles)
+	s.Blocked24h, s.Profiles = &last, &profiles
 	return s
+}
+
+// blockWindow counts blocks per clock hour in a ring of 25 buckets, so last24h covers the
+// 24 whole hours before the current one plus the current one. It is its own lock: blocks are
+// counted on the request path, Status under the manager lock.
+type blockWindow struct {
+	mu     sync.Mutex
+	hours  [25]int64 // unix hour the bucket holds, 0 = empty
+	counts [25]uint64
+}
+
+func (w *blockWindow) add(now time.Time) {
+	h := now.Unix() / 3600
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	i := int(h % int64(len(w.hours)))
+	if w.hours[i] != h {
+		w.hours[i], w.counts[i] = h, 0
+	}
+	w.counts[i]++
+}
+
+func (w *blockWindow) last24h(now time.Time) uint64 {
+	h := now.Unix() / 3600
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var n uint64
+	for i := range w.hours {
+		if w.hours[i] != 0 && w.hours[i] > h-25 && w.hours[i] <= h {
+			n += w.counts[i]
+		}
+	}
+	return n
 }
 func (m *Manager) statusError(s string) {
 	m.mu.Lock()
@@ -221,9 +324,16 @@ func (m *Manager) run() {
 		case <-m.ctx.Done():
 			return
 		case <-m.wake:
-			crashes = 0
-			retry = time.Time{}
-			m.stop()
+			// A kick does not by itself mean the running plugin (if any) needs to go: Set
+			// re-sends the persisted command on every agent Hello, and a rejected /configure
+			// call used to force a restart even though the process was perfectly healthy. Only
+			// tear it down when what's desired actually differs from what's running, or a
+			// caller explicitly asked for a restart regardless.
+			if m.restartNeeded() {
+				crashes = 0
+				retry = time.Time{}
+				m.stop()
+			}
 		case <-tick.C:
 		}
 		m.mu.Lock()
@@ -329,7 +439,7 @@ func (m *Manager) start(d *agentpb.SetWAFPlugin) error {
 		ln.Close()
 		return err
 	}
-	cmd, err := isolatedCommand(root, f, d)
+	cmd, cgroupCleanup, err := isolatedCommand(root, f, d)
 	if err != nil {
 		f.Close()
 		ln.Close()
@@ -337,6 +447,7 @@ func (m *Manager) start(d *agentpb.SetWAFPlugin) error {
 	}
 	err = cmd.Start()
 	f.Close()
+	cgroupCleanup()
 	if err != nil {
 		ln.Close()
 		return errors.New("WAF isolation unavailable on this node")
@@ -380,15 +491,31 @@ func (m *Manager) start(d *agentpb.SetWAFPlugin) error {
 	m.mu.Lock()
 	ps := append([]core.WAFProfile(nil), m.profiles...)
 	m.mu.Unlock()
-	if err = c.Call(ctx, "/configure", wafwire.Configure{Profiles: ps}, &struct{}{}); err != nil {
+	var configured wafwire.ConfigureResult
+	if err = c.Call(ctx, "/configure", wafwire.Configure{Profiles: ps}, &configured); err != nil {
 		m.stop()
 		return errors.New("WAF configuration failed")
 	}
 	m.mu.Lock()
 	m.client = c
-	m.status = core.WAFPluginStatus{State: "running", Version: d.Version, Isolated: true}
+	m.active = d
+	m.status = core.WAFPluginStatus{State: "running", Version: d.Version, Isolated: true, RejectedProfiles: configured.Failed}
 	m.mu.Unlock()
+	m.runningCPU.Store(d.CpuLimit)
 	return nil
+}
+
+// Capacity reports how many concurrent inspections the running plugin can accept, so the edge
+// can admit no more inspections at once than the engine actually has slots for. cmd/berth-waf
+// sizes the engine at GOMAXPROCS*2 and isolatedCommand sets GOMAXPROCS from CpuLimit, so this
+// mirrors that without an extra round trip over the wire. Zero means no plugin is running; the
+// caller should keep its own default.
+func (m *Manager) Capacity() int {
+	cpu := int(m.runningCPU.Load())
+	if cpu <= 0 {
+		return 0
+	}
+	return min(cpu*2, 64)
 }
 func (m *Manager) stop() {
 	m.mu.Lock()
@@ -397,7 +524,9 @@ func (m *Manager) stop() {
 	m.client = nil
 	m.listener = nil
 	m.wait = nil
+	m.active = nil
 	m.mu.Unlock()
+	m.runningCPU.Store(0)
 	if c != nil {
 		c.Close()
 	}
@@ -446,6 +575,7 @@ func (m *Manager) InspectResponse(ctx context.Context, r wafwire.Response) (wafw
 	}
 	if v.Action == "block" {
 		m.blocked.Add(1)
+		m.blocks.add(time.Now())
 	}
 	if v.Action == "log" {
 		m.logged.Add(1)

@@ -287,7 +287,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 		m.ready[n.ID] = n.BackendIP
 		isControl := control != "" && n.BackendIP == control
 		controlListed = controlListed || isControl
-		pn = append(pn, PolicyNode{ID: n.ID, IP: n.BackendIP, Ingress: n.Ingress, Worker: n.Worker, Control: isControl})
+		pn = append(pn, PolicyNode{ID: n.ID, IP: n.BackendIP, Ingress: n.Ingress || n.PreparingIngress(), Worker: n.Worker, Control: isControl})
 	}
 	for id := range m.removed {
 		if !present[id] {

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -106,6 +107,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Server", errorpage.ServerName)
 	h.Set("X-Berth-Id", errorpage.ID(s.tag, deploymentOf(e), rid))
 	if e == nil {
+		// The cache's Prometheus text, for a scraper on this node: the listener is loopback
+		// only and Traefik routes by tenant hostname, so a loopback Host never comes from a
+		// client (docs/EDGE-CACHE.md "Observability").
+		if r.URL.Path == "/_berth/metrics" && s.cache != nil && isLoopbackHost(host) {
+			s.cache.writeMetrics(w)
+			return
+		}
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.NotFound, RequestID: rid})
 		return
 	}
@@ -498,12 +506,23 @@ func cutParam(raw, name string) (rest, value string, found bool) {
 	return b.String(), value, true
 }
 
-// proxy forwards to the host's backends.
+// proxy forwards to the host's backends, through the response cache where the host allows it
+// (docs/EDGE-CACHE.md "Pipeline").
 func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, v *visitor, rid string) {
 	if len(e.pool.backends) == 0 {
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.DeploymentNotReady, RequestID: rid})
 		return
 	}
+	if s.cacheApplies(e) {
+		s.serveCached(w, r, e, v, rid)
+		return
+	}
+	s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
+}
+
+// reverseProxy builds the proxy for one request: header hygiene, the visitor header, WAF
+// response inspection, privacy marking and toolbar injection. Serve it with withPool.
+func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid string) *httputil.ReverseProxy {
 	inject := e.toolbar != nil && wantsHTML(r) && (r.Method == http.MethodGet)
 	protected := e.cfg.GetProtected()
 	rp := &httputil.ReverseProxy{
@@ -573,11 +592,13 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 			errorpage.Write(w, r, errorpage.Page{Kind: k, RequestID: rid})
 		},
 	}
-	ctx := context.WithValue(r.Context(), poolKey{}, e.pool)
-	if e.geo != nil && !e.cfg.GetWake() {
-		ctx = context.WithValue(ctx, geoChoiceKey{}, s.geoChoice(r, e.geo))
-	}
-	rp.ServeHTTP(w, r.WithContext(ctx))
+	return rp
+}
+
+// isLoopbackHost: the Host is a loopback IP literal (what a local scraper sends).
+func isLoopbackHost(host string) bool {
+	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return err == nil && ip.IsLoopback()
 }
 
 // stripBerthHeaders drops client-sent headers that name Berth's: X-Berth-* in any case, and

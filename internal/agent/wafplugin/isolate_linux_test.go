@@ -7,19 +7,18 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/wafwire"
-	"golang.org/x/sys/unix"
 )
 
-// Set BERTH_WAF_TEST_BINARY to a statically linked Linux berth-waf to exercise actual isolation.
+// Set BERTH_WAF_TEST_BINARY to a statically linked Linux berth-waf to exercise actual isolation,
+// including the resource limits and NoNewPrivs the binary applies to itself (cmd/berth-waf's
+// harden) and, when the host has a writable cgroup v2 hierarchy, the agent-created cgroup.
 func TestIsolationRuntime(t *testing.T) {
 	binary := os.Getenv("BERTH_WAF_TEST_BINARY")
 	if binary == "" {
@@ -27,18 +26,6 @@ func TestIsolationRuntime(t *testing.T) {
 	}
 	if os.Geteuid() != 0 {
 		t.Fatal("isolation integration test requires root")
-	}
-	if os.Getenv("BERTH_WAF_NNP_CHILD") == "1" {
-		runtime.LockOSThread()
-		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		child := exec.Command(os.Args[0], "-test.run=^TestIsolationRuntime$")
-		child.Env = append(os.Environ(), "BERTH_WAF_NNP_CHILD=1")
-		if out, err := child.CombinedOutput(); err != nil {
-			t.Fatalf("NoNewPrivileges child: %v %s", err, out)
-		}
 	}
 	root := t.TempDir()
 	b, e := os.ReadFile(binary)
@@ -58,7 +45,7 @@ func TestIsolationRuntime(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer f.Close()
-	cmd, e := isolatedCommand(root, f, &agentpb.SetWAFPlugin{CpuLimit: 1, MemoryLimitMb: 256})
+	cmd, cgroupCleanup, e := isolatedCommand(root, f, &agentpb.SetWAFPlugin{CpuLimit: 1, MemoryLimitMb: 256})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -68,6 +55,7 @@ func TestIsolationRuntime(t *testing.T) {
 	if e = cmd.Start(); e != nil {
 		t.Fatal(e)
 	}
+	cgroupCleanup()
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 
 	client := wafwire.NewClient(ln.Addr().String())
@@ -94,6 +82,11 @@ func TestIsolationRuntime(t *testing.T) {
 	if !strings.Contains(string(status), "Uid:\t65534\t65534\t65534\t65534") {
 		t.Fatalf("wrong child uid: %s", status)
 	}
+	// Verified on the actual isolated plugin process, not the test harness: the harness setting
+	// PR_SET_NO_NEW_PRIVS on itself proves nothing about whether cmd/berth-waf applied it.
+	if !strings.Contains(string(status), "NoNewPrivs:\t1") {
+		t.Fatalf("plugin did not set NoNewPrivs: %s", status)
+	}
 	for _, ns := range []string{"net", "pid", "mnt", "ipc"} {
 		host, err := os.Readlink("/proc/self/ns/" + ns)
 		if err != nil {
@@ -102,6 +95,15 @@ func TestIsolationRuntime(t *testing.T) {
 		child, err := os.Readlink(filepath.Join("/proc", fmt.Sprint(cmd.Process.Pid), "ns", ns))
 		if err != nil || host == child {
 			t.Fatalf("namespace %s not isolated: %v", ns, err)
+		}
+	}
+	// When the test host has a writable cgroup v2 hierarchy, isolatedCommand should have put the
+	// plugin in it. On a host without one this is a no-op (UseCgroupFD stays false); either way
+	// isolation itself must not depend on it.
+	if cmd.SysProcAttr.UseCgroupFD {
+		procs, err := os.ReadFile(filepath.Join(cgroupRoot, "berth-waf", "cgroup.procs"))
+		if err != nil || !strings.Contains(string(procs), fmt.Sprint(cmd.Process.Pid)) {
+			t.Fatalf("plugin pid not placed in its cgroup: err=%v procs=%s", err, procs)
 		}
 	}
 }

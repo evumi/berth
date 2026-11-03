@@ -44,6 +44,11 @@ Direct and Cloudflare traffic coexist by default: only official Cloudflare peers
 CF-Connecting-IP. Custom proxies use separately configured trusted CIDRs and a permitted header.
 Only node-local Traefik can supply the original peer chain; do not enable
 `forwardedHeaders.insecure`. User-supplied country headers are never used for routing.
+A custom header of X-Forwarded-For or X-Real-IP needs each ingress node's own Traefik to
+trust the configured CIDRs before it will forward the header at all; the agent derives and
+persists that trust and recreates Traefik once (seconds of downtime on that node) when it
+changes (WAF.md "Visitor IP and Cloudflare"). CF-Connecting-IP, True-Client-IP and
+Fastly-Client-IP need no such restart.
 
 The local country lookup selects the first configured region with healthy replicas, then
 uses existing smooth weighted round-robin inside that region. No match, private/invalid IP,
@@ -106,6 +111,14 @@ GOTOOLCHAIN=auto go test ./internal/agent/edge -run TestGeo -bench BenchmarkGeoP
 - `GET/PUT /api/v1/platform/geo`: platform administrator; settings `{enabled, default_node,
   rules:[{country,regions}]}`. The server owns `revision`. GET includes observed `state`, data
   version and named per-node results. Saving desired enabled does not report activation success.
+  A save mints a new `revision` only when `enabled` flips or on the very first save; a
+  rules-only or default-node-only edit reuses the current one. That is an eventual-consistency
+  tradeoff, not a bug: an already-ready ingress may keep serving the previous rules for a few
+  seconds until its next route push picks up the edit, rather than every node dropping to
+  ordinary routing fleet-wide while a fresh activation generation confirms.
+- An ingress reports GeoIP readiness on its current gRPC connection only. A single ingress
+  reconnecting (deploy, restart, network blip) drops geographic routing for every opted-in
+  service until that one node re-reports ready, not just for that node.
 - `PATCH /api/v1/nodes/{node}`: administrator-owned `region`, blank or up to 32 lowercase
   letters/digits/hyphens starting with a letter. Agent Hello/heartbeat cannot overwrite it.
 - `GET/PUT /api/v1/orgs/{org}/services/{service}/geo`: normal membership for reads and

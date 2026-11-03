@@ -17,7 +17,31 @@ type httpBaseline struct {
 	received time.Time
 	started  float64
 	routers  map[string]map[int32]int64
+	// rate is the application request rate between the previous baseline and this one
+	// (HTTPRate); hasRate false until two consecutive scrapes of one Traefik lifetime exist.
+	rate    float64
+	hasRate bool
 }
+
+// HTTPRate is a node's application request rate from its last two heartbeat scrapes
+// (docs/EDGE-OVERVIEW.md): requests per second over domain routers, measured at At.
+type HTTPRate struct {
+	RequestsPerSecond float64   `json:"requests_per_second"`
+	At                time.Time `json:"at"`
+}
+
+// HTTPRate of a node; false when fewer than two consecutive scrapes are known or the last
+// one is older than a minute (the baseline is dropped then).
+func (m *metricsAgg) HTTPRate(node string, now time.Time) (HTTPRate, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.httpPrev[node]
+	if !ok || !p.hasRate || now.Sub(p.received) > time.Minute {
+		return HTTPRate{}, false
+	}
+	return HTTPRate{RequestsPerSecond: p.rate, At: p.received.UTC()}, true
+}
+
 type httpKey struct {
 	node, router string
 	minute       int64
@@ -74,6 +98,20 @@ func (m *metricsAgg) addHTTP(node string, received time.Time, hb *agentpb.Heartb
 	if !have || seconds <= 0 || seconds > 30 || arrivalGap <= 0 || arrivalGap > 30*time.Second || next.started != prev.started {
 		return
 	}
+	var total int64
+	for router, counts := range next.routers {
+		old, ok := prev.routers[router]
+		if !ok {
+			continue
+		}
+		for code, count := range counts {
+			if count >= old[code] {
+				total += count - old[code]
+			}
+		}
+	}
+	next.rate, next.hasRate = float64(total)/seconds, true
+	m.httpPrev[node] = next
 	// Source clocks determine counter rates, but only the panel clock determines storage
 	// buckets. Otherwise an accepted slow node can recreate and overwrite a flushed minute.
 	minute := received.Add(-time.Nanosecond).Unix() / 60

@@ -683,6 +683,12 @@ export const nodes: BerthNode[] = [
     memory_mb: 16384,
     last_seen: ago(0.1),
     created_at: ago(60 * 24 * 90),
+    control: { path: 'mesh', remote_addr: '100.64.0.1:51822', dial_addr: '100.64.0.1:7001' },
+    edge_cache: {
+      enabled: true, hits: 18420, misses: 2310, stale: 96, revalidated: 41, bypass: 5120,
+      memory_bytes: 83_886_080, disk_bytes: 402_653_184, entries: 1934, evictions: 12,
+      hosts: [{ host: 'shop.example.com', hits: 17000, misses: 1800 }, { host: 'web-pr-42.harbor.preview.example.com', hits: 1420, misses: 510 }],
+    },
   },
   {
     id: 'node_tokyo2',
@@ -701,6 +707,7 @@ export const nodes: BerthNode[] = [
     memory_mb: 8192,
     last_seen: ago(0.2),
     created_at: ago(60 * 24 * 40),
+    control: { path: 'mesh', remote_addr: '100.64.0.2:40112', dial_addr: '100.64.0.1:7001' },
   },
   {
     id: 'node_home',
@@ -724,6 +731,12 @@ export const nodes: BerthNode[] = [
     memory_mb: 32768,
     last_seen: ago(0.3),
     created_at: ago(60 * 24 * 10),
+    control: {
+      path: 'public',
+      remote_addr: '203.0.113.77:60214',
+      dial_addr: '198.51.100.20:7001',
+      switch_error: 'tcp 100.64.0.1:7001: timed out (no mesh route, or the ACL denies it)',
+    },
   },
   {
     id: 'node_sg1',

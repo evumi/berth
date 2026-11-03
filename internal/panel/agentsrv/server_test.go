@@ -140,10 +140,14 @@ func (h *harness) connect(e *enrolled, hello *agentpb.Hello) (*fakeAgent, error)
 	return &fakeAgent{stream: st, cancel: cancel}, nil
 }
 
-// await waits until the stream fails (server rejected or closed it).
+// await waits until the stream fails (server rejected or closed it); the HelloAck an accepted
+// stream gets first, and any command after it, are skipped.
 func (a *fakeAgent) await() error {
-	_, err := a.stream.Recv()
-	return err
+	for {
+		if _, err := a.stream.Recv(); err != nil {
+			return err
+		}
+	}
 }
 
 func waitFor(t *testing.T, what string, f func() bool) {

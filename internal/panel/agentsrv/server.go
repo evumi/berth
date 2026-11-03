@@ -73,7 +73,11 @@ type Server struct {
 	sans []string                        // from the config; endpoint hosts are added to them
 	now  func() time.Time
 
-	epMu sync.Mutex // serializes SetAgentEndpoints
+	epMu sync.Mutex // serializes SetAgentEndpoints and the mesh control refresh
+	// The control plane's own mesh address (docs/CONTROL-PLANE-OVER-MESH.md): meshSrc reads
+	// it from the mesh manager (nil: no mesh), meshAddr is the stored one the certificate covers.
+	meshSrc  func() string
+	meshAddr string
 
 	removedMu sync.Mutex
 	removed   map[string]bool
@@ -131,6 +135,9 @@ func NewServer(cfg Config, st store.Store) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.meshAddr, err = s.storedMeshControl(context.Background()); err != nil {
+		return nil, err
+	}
 	if err := s.reissueCert(eps); err != nil {
 		return nil, err
 	}
@@ -150,6 +157,15 @@ func (s *Server) Registry() *Registry { return s.reg }
 
 // SetHooks installs orchestrator callbacks. Call before Serve.
 func (s *Server) SetHooks(h Hooks) { s.reg.setHooks(h) }
+
+// SetMeshControlAddr installs the source of the control plane's mesh address (host:port of
+// this gRPC listener on the panel host's own tailnet IP; "" until the mesh manager knows it).
+// Nil: no mesh, a stored address is cleared. Call before Serve.
+func (s *Server) SetMeshControlAddr(f func() string) {
+	s.epMu.Lock()
+	s.meshSrc = f
+	s.epMu.Unlock()
+}
 
 // Excluded reports whether a node is being removed (for the scheduler).
 func (s *Server) Excluded(nodeID string) bool {
@@ -227,6 +243,7 @@ func (s *Server) Run(ctx context.Context) {
 	defer t.Stop()
 	prune := time.NewTicker(time.Hour)
 	defer prune.Stop()
+	s.RefreshMeshControl(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -238,6 +255,7 @@ func (s *Server) Run(ctx context.Context) {
 			if err := s.reg.metrics.flush(ctx, s.now(), false); err != nil {
 				s.log.Warn("flush metrics", "err", err)
 			}
+			s.RefreshMeshControl(ctx)
 		case <-prune.C:
 			if err := s.st.System().PruneMetrics(ctx, s.now().Add(-7*24*time.Hour)); err != nil {
 				s.log.Warn("prune metrics", "err", err)
@@ -318,6 +336,14 @@ func (s *Server) authNode(ctx context.Context) (*core.Node, *x509.Certificate, e
 		return nil, nil, status.Error(codes.PermissionDenied, "certificate was revoked")
 	}
 	return n, leaf, nil
+}
+
+// peerAddr is the stream's remote address as the transport saw it ("" without a peer).
+func peerAddr(ctx context.Context) string {
+	if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
+		return p.Addr.String()
+	}
+	return ""
 }
 
 // CertSerial holds the current serial and, after a renewal, the previous one, so an agent that
@@ -403,13 +429,22 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 
 	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
 		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(),
+		meshSupported: hello.GetMeshControlSupported(), meshControl: hello.GetMeshControlAddr(),
+		remoteAddr: peerAddr(ctx), dialAddr: hello.GetControlDialAddr(), switchErr: hello.GetControlSwitchError(),
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
-		caps: Capabilities{EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
+		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(),
 			RuntimeHealthRecovery: hello.GetRuntimeHealthRecovery(), ContainerRecovery: hello.GetContainerRecovery()}}
 	s.reg.register(c)
+	// The adoption signal an agent's takeover waits for. It carries a request id so an older
+	// agent answers "unknown command" (dropped here) instead of logging a warning.
+	go func() {
+		_ = c.send(&agentpb.PanelMessage{RequestId: NewRequestID(), Cmd: &agentpb.PanelMessage_HelloAck{HelloAck: &agentpb.HelloAck{
+			RemoteAddr: c.remoteAddr, Path: ControlPathOf(c.remoteAddr)}}})
+	}()
 	go s.pushEndpoints(c)
-	s.log.Info("node connected", "node", n.ID, "version", n.Version, "ingress", n.Ingress)
+	s.log.Info("node connected", "node", n.ID, "version", n.Version, "ingress", n.Ingress,
+		"remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr)
 	hooks := s.reg.getHooks()
 	if hooks.OnHello != nil {
 		node := *n
@@ -434,6 +469,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			lastMu.Unlock()
 			if hb := m.GetHeartbeat(); hb != nil {
 				s.reg.recordGeoStatus(c, hb)
+				s.reg.recordControl(c, hb)
 			}
 			s.handle(ctx, n.ID, m, hooks, ms)
 		}

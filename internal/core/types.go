@@ -606,6 +606,8 @@ type Node struct {
 	Name                string     `json:"name"`
 	Status              NodeStatus `json:"status"`
 	Ingress             bool       `json:"ingress"`
+	IngressPhase        string     `json:"ingress_phase,omitempty"` // admin-owned promotion progress
+	IngressError        string     `json:"ingress_error,omitempty"`
 	Worker              bool       `json:"worker"`
 	BackendIP           string     `json:"backend_ip"` // 127.0.0.1 single-node, mesh IP in P1
 	// PublicIP is what the agent reports: its --public-ip, else a public default-route

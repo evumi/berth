@@ -43,7 +43,9 @@ func (s *orgStore) PutWAFSettings(ctx context.Context, project string, v core.WA
 	})
 }
 func (s *orgStore) AddWAFEvents(ctx context.Context, events []core.WAFEvent) error {
-	if len(events) > 500 {
+	// Matches the agent's per-heartbeat drain batch (wafplugin.eventDrainBatch): ingestEvents
+	// can hand a single org every event in one batch when that org owns all of them.
+	if len(events) > 700 {
 		return core.ErrInvalid
 	}
 	return s.tx(ctx, func(t *orgStore) error {

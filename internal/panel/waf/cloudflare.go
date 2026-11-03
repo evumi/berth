@@ -3,6 +3,7 @@ package waf
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -46,6 +47,7 @@ func validRanges(xs []string) bool {
 func (m *Manager) refreshRanges(ctx context.Context) {
 	m.mu.Lock()
 	last := m.ranges.UpdatedAt
+	current := len(m.ranges.CIDRs)
 	if time.Since(m.rangeAttempt) < time.Hour {
 		m.mu.Unlock()
 		return
@@ -56,25 +58,27 @@ func (m *Manager) refreshRanges(ctx context.Context) {
 	if time.Since(last) < 24*time.Hour && failure == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// The fetch gets its own short, bounded deadline; it must not also budget the route
+	// refresh below, which can legitimately take longer touching every domain.
+	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", "https://api.cloudflare.com/client/v4/ips", nil)
+	req, _ := http.NewRequestWithContext(fetchCtx, "GET", "https://api.cloudflare.com/client/v4/ips", nil)
 	c := *m.c.HTTP
 	c.Jar = nil
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := c.Do(req)
 	if err != nil {
-		m.rangeError()
+		m.rangeError("Cloudflare ranges could not be refreshed; previous ranges remain active")
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		m.rangeError()
+		m.rangeError("Cloudflare ranges could not be refreshed; previous ranges remain active")
 		return
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))
 	if err != nil || len(b) > 64<<10 {
-		m.rangeError()
+		m.rangeError("Cloudflare ranges could not be refreshed; previous ranges remain active")
 		return
 	}
 	var doc struct {
@@ -85,12 +89,19 @@ func (m *Manager) refreshRanges(ctx context.Context) {
 		} `json:"result"`
 	}
 	if json.Unmarshal(b, &doc) != nil || !doc.Success {
-		m.rangeError()
+		m.rangeError("Cloudflare ranges could not be refreshed; previous ranges remain active")
 		return
 	}
 	xs := append(doc.Result.IPv4, doc.Result.IPv6...)
 	if !validRanges(xs) {
-		m.rangeError()
+		m.rangeError("Cloudflare ranges could not be refreshed; previous ranges remain active")
+		return
+	}
+	// A drastically shrunken list (losing more than half the ranges we had) looks like a bad
+	// or truncated fetch, not Cloudflare actually shedding that much of their network at once.
+	// Keep the last-known-good list rather than trusting it.
+	if current > 0 && len(xs) < current/2 {
+		m.rangeError(fmt.Sprintf("Cloudflare returned %d ranges, down from %d; keeping the previous list", len(xs), current))
 		return
 	}
 	r := Ranges{Source: "fetched", UpdatedAt: time.Now().UTC(), CIDRs: xs}
@@ -102,11 +113,25 @@ func (m *Manager) refreshRanges(ctx context.Context) {
 	m.ranges = r
 	m.mu.Unlock()
 	if m.c.Routes != nil {
-		_ = m.c.Routes.RefreshRoutes(ctx)
+		routeCtx, routeCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer routeCancel()
+		_ = m.c.Routes.RefreshRoutes(routeCtx)
 	}
 }
-func (m *Manager) rangeError() {
+func (m *Manager) rangeError(msg string) {
 	m.mu.Lock()
-	m.ranges.Error = "Cloudflare ranges could not be refreshed; previous ranges remain active"
+	m.ranges.Error = msg
 	m.mu.Unlock()
+}
+
+// CloudflareAddress is a DNS diagnostic hint, never proof of a configured origin.
+func (m *Manager) CloudflareAddress(ip netip.Addr) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, raw := range m.ranges.CIDRs {
+		if p, err := netip.ParsePrefix(raw); err == nil && p.Contains(ip.Unmap()) {
+			return true
+		}
+	}
+	return false
 }

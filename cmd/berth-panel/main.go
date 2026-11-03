@@ -36,11 +36,13 @@ import (
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/eastwest"
+	"github.com/evumi/berth/internal/panel/edgecache"
 	"github.com/evumi/berth/internal/panel/edgelogs"
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/georouting"
 	"github.com/evumi/berth/internal/panel/ghoidc"
 	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/ingress"
 	"github.com/evumi/berth/internal/panel/moe"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
@@ -459,6 +461,19 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return err
 	}
 	mn.install.SetPanelURLFunc(pu.URL)
+	// ---- orchestrator: control plane over the mesh (docs/CONTROL-PLANE-OVER-MESH.md) ----
+	// The panel host's own tailnet address on the gRPC listen port; the listener binds every
+	// interface by default, so it serves there too. Without a mesh nothing is announced.
+	if mn.mesh != nil {
+		grpcPort := strconv.Itoa(portOf(c.grpcAddr))
+		srv.SetMeshControlAddr(func() string {
+			if ip := mn.mesh.ControlIP(); ip != "" {
+				return net.JoinHostPort(ip, grpcPort)
+			}
+			return ""
+		})
+	}
+	// ---- end control plane over the mesh ----
 	sched := scheduler.New(db.System(), reg)
 	sched.SetReservationStore(db)
 	// P1: nodes not in the mesh yet get no work (their ports would not be reachable).
@@ -493,7 +508,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	wafMgr := waf.New(waf.Config{Store: db, Agents: reg, Routes: router, Edge: previewGate, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
 	moeMgr := moe.New(moe.Config{Store: db, Agents: reg, Routes: router, Edge: wafMgr, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
 	geoMgr := georouting.New(georouting.Config{Store: db, Agents: reg, Routes: router, Edge: moeMgr, IPs: wafMgr, IsControl: isControlNode})
-	router.SetEdge(geoMgr)
+	cacheMgr := edgecache.New(edgecache.Config{Store: db, Routes: router, Edge: geoMgr, Agents: reg})
+	router.SetEdge(cacheMgr)
 	data.notify.Template = moeMgr.Template
 	ew := newEastWest(db, srv, c.multi.offlineGrace, log)
 	// ---- project config (ARCHITECTURE "Config") ----
@@ -634,6 +650,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cleanupMgr := nodecleanup.New(ctx, nodecleanup.Config{Store: db.System(), Agents: reg, Log: log.With("component", "nodecleanup")})
 	defer cleanupMgr.Close()
 	edgeLogMgr := &edgelogs.Manager{Store: db.System(), Source: reg, Log: log.With("component", "edge-logs")}
+	ingressMgr := ingress.New(ingress.Config{Store: db, Agents: reg, WAF: wafMgr, Moe: moeMgr, Geo: geoMgr,
+		MeshSync: mn.mesh.Sync, RefreshNode: router.RefreshNode, Changed: func() { geoMgr.Kick(); orch.Kick() }, PanelHosts: pu.Hosts, ProbeHost: pu.Host, BaseDomain: c.baseDomain})
 	// ---- end node cleanup ----
 	srv.SetHooks(agentsrv.Hooks{
 		OnWAFEvents: wafMgr.Receive,
@@ -750,9 +768,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		mux.Handle("/api/v1/builds/callback", remoteBuilds.Handler())
 	}
 	mux.Handle("/api/", api.New(api.Deps{
-		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr,
+		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
-		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelEndpoints: srv, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
+		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
@@ -782,6 +800,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Geo:                   geoMgr,
 		WAF:                   wafMgr,
 		Moe:                   moeMgr,
+		EdgeCache:             cacheMgr,
+		NodeEdgeCache:         reg,
+		EdgeAgents:            reg,
 		Capabilities:          capMgr,
 		ObjectStorage:         storageMgr,
 		D2:                    d2Mgr,
@@ -857,6 +878,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	edgeLogDone := make(chan struct{})
 	go func() { defer close(edgeLogDone); edgeLogMgr.Run(edgeLogCtx) }()
 	defer func() { stopEdgeLogs(); <-edgeLogDone }()
+	ingressCtx, stopIngress := context.WithCancel(ctx)
+	ingressDone := make(chan struct{})
+	go func() { defer close(ingressDone); ingressMgr.Run(ingressCtx) }()
+	defer func() { stopIngress(); <-ingressDone }()
 	go geoMgr.Run(ctx)
 	go wafMgr.Run(ctx)
 	go moeMgr.Run(ctx)

@@ -65,6 +65,9 @@ func (s *Store) cascadeServiceLocked(id string) {
 			delete(s.instances, iid)
 		}
 	}
+	// G8: service_geo_routing has ON DELETE CASCADE on service_id in sqlite (0057_geo_routing.sql).
+	delete(s.geoSettings, id)
+	delete(s.edgeCache, id)
 	for k, v := range s.variables {
 		if v.ServiceID == id {
 			delete(s.variables, k)

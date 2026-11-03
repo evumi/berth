@@ -96,10 +96,11 @@ ss -lntup
 | TCP 22（或实际 SSH 端口） | 需要远程管理的服务器，仅管理来源 | SSH |
 | TCP 80 | 对外入口节点 | HTTP、证书验证 |
 | TCP 443 | 对外入口节点 | HTTPS |
+| UDP 443（可选） | 对外入口节点 | HTTP/3（QUIC）；不放行时客户端会自动退回现有 TCP 443 上的 HTTP/2，关闭它不算故障 |
 | UDP 41641（多节点组网） | Tailscale 节点，按实际监听端口 | 节点直连；不放行可能退回 DERP 中继 |
 | UDP 3478（启用内嵌 DERP） | Headscale / DERP 所在节点 | STUN |
 
-单机不需要上述 UDP 端口。7000、7001 不需要向全公网开放；多节点的 7001 优先走私网，首次注册尚无私网时仅放行新节点来源 IP。数据库外部访问仅放行实际选用的端口及客户端来源。
+单机不需要组网用的 UDP 端口（41641、3478）；UDP 443 在任何部署方式下都是可选的。7000、7001 不需要向全公网开放。使用 Headscale mesh 时，节点加入 mesh 后 agent 会把控制连接切到面板自己的 mesh 地址（§8.6），因此 TCP 7001 只需在节点注册期间对该节点来源 IP 可达。没有 mesh 时 7001 优先走私网；首次注册尚无私网时仅放行新节点来源 IP。数据库外部访问仅放行实际选用的端口及客户端来源。Berth 不会修改任何防火墙。
 
 ## 3. 安装控制节点
 
@@ -417,6 +418,59 @@ sudo docker ps --filter name=berth-traefik
 
 只有以上测试通过，才将该入口 IP 加进 Preview DNS 或外部负载均衡。多条 A 记录只是分流，不会自动剔除故障入口。
 
+### 7.4 将现有 Worker 升级为入口
+
+不要重新注册节点，也不要重跑节点安装器。先把面板与 Agent 升级到支持“升级为入口节点”的版本；
+启用的防火墙、JavaScript 插件需要匹配的正式发布版本。节点需已检测到公网 IPv4/IPv6，或填写实际公网 IP 覆盖值；
+Agent 已上报公网 IP 时，现有节点域名覆盖值可保留。确认 80/443 空闲（如需 HTTP/3，UDP 443 也空闲——此为可选项，不放行时客户端会退回 HTTP/2）、私网正常，新节点能访问控制节点的私网
+HTTP listener（§8）。此时保持原 DNS 不变。
+
+1. 打开 **节点 → 节点菜单 → 升级为入口节点 → 准备入口**。
+2. 等待 Berth 安装仅监听回环地址的 Traefik，仅重启 Agent 来启动 Edge 与面板转发器，准备已开启的
+   插件，然后确认路由和证书。现有 Worker/构建角色、应用容器和数据保留；准备中的节点不会加入正式入口列表。
+3. 准备完成后才开放入口，再次确认路由，并从面板直连新节点公网 IP，以当前面板域名验证 HTTPS/SNI
+   和节点身份。443 必须允许面板的探测来源；如果仅允许 Cloudflare 源 IP，需要同时允许该探测来源。
+   不要关闭 TLS 校验来绕过错误。
+4. 显示“入口已就绪”后，在 **入口与 DNS** 查看记录。清单包括面板域名、Preview 泛域名、已部署公共
+   HTTP 服务的自定义/主域名和公开存储域名。数据库 TCP 域名仍指向数据库实际所在节点。
+5. 在 DNS 服务商添加需要切换的 A/AAAA 记录，保留仍在使用的旧入口，直到业务检查通过。独立域名记录
+   会覆盖泛域名，需要逐条核对。**检测 DNS** 检查的是这台新节点，不是任意一个 Berth 入口；也要清理过时 AAAA。
+6. Cloudflare 复制命令仅用于**新建直连记录**，先在本地终端设置 `CF_ZONE_ID` 和 `CF_API_TOKEN`。
+   已有同名记录请在控制台修改内容，不要直接重复创建。需要橙云时在控制台开启，TLS 使用 Full (strict)。
+   “Cloudflare 代理”只说明启用了代理，无法证明源站指向了新节点，必须核对记录内容。
+7. 通过新入口实际检查面板登录、已部署服务、Preview、TLS 与跨节点请求；自动就绪探测不代表每个业务都已验收。
+
+检查命令示例（替换为真实域名/IP；IPv6 的 resolve 目标需用方括号）：
+
+```sh
+dig +short app.example.com A
+dig +short app.example.com AAAA
+curl --fail --resolve 'app.example.com:443:203.0.113.20' https://app.example.com/
+curl --fail --resolve 'berth.example.com:443:203.0.113.20' https://berth.example.com/api/v1/healthz
+```
+
+如果平台的访客 IP 策略（插件 → 防火墙）选的自定义请求头是 X-Forwarded-For 或 X-Real-IP，每个
+入口节点（包括刚提升的这个）都会重建一次 Traefik 来信任配置的网段，该节点会有几秒停机；
+CF-Connecting-IP、True-Client-IP、Fastly-Client-IP 不需要重启（见 WAF.md "Visitor IP and
+Cloudflare"）。Agent 会把信任的网段持久化到数据目录，在该节点重新运行 `install.sh` 也会保留。
+
+失败时保留 Worker 并显示阶段与原因。处理端口冲突、插件下载、私网或 TLS 问题后点击“重新准备”。
+公网验证失败会触发回退：Agent 会删除自己创建的 Traefik 容器和持久化的“ingress-enabled”标记，
+下次 Agent 重启时该节点会以普通 Worker 身份启动。即使 Agent 断连，临时公网容器也会在两分钟加五秒
+终止宽限内自行退出，重连后继续回退。一次因确认丢失而重试并最终成功提交的操作，不会被回退撤销——
+这个判断在 Agent 本地完成，不只依赖面板侧状态。
+
+本次尝试中这个 Agent 进程已经启动的 Edge、面板转发器和防火墙/JavaScript/GeoIP 插件管理器，回退
+不会停止它们；它们会继续运行（仅绑定回环地址），直到 Agent 进程下次重启。如果希望立即清除而不是
+等下一次常规重启，可在升级失败后手动重启 Agent（例如 `systemctl restart berth-agent` 或对应部署
+方式的等价命令）。这只是资源与暴露面的清理步骤：在此之前节点仍然是普通、未对外暴露的 Worker。
+
+验证和正式接管完成前不要改 DNS。关闭弹窗不会取消任务，面板重启会恢复未完成的操作。这项操作不提供自动 DNS 回滚。
+
+新入口可以转发面板请求，方便后续迁移，但不会迁移数据库，也不会自动形成面板高可用。控制面迁移需另外
+处理 SQLite 与密钥备份恢复、单写者切换、Headscale/镜像仓库数据、面板 HTTP 后端和 Agent gRPC 端点。
+迁移验收完成前保留旧控制节点。参见 [HANDOFF.md](HANDOFF.md)。
+
 ## 8. 多节点私网与镜像分发
 
 单机可跳过本节。添加第二台机器之前，选定以下一种网络；公网地址、节点在线和私网互通不是同一件事。
@@ -581,6 +635,25 @@ sudo usermod -aG docker berth
 在 `/etc/berth/panel.env` 的 `BERTH_PANEL_EXTRA_ARGS` **合并** `--registry`，不要覆盖已有参数。无 mesh 的 LAN 模式同时设置 `--registry-addr 10.10.0.10:5000`；mesh 模式默认使用控制节点 mesh IP 的 5000。重启 panel 后验证 registry 只绑定该私网地址，agent 信任内部 CA，完成一次实际 push/pull，再启用独立 builder。
 
 不同 CPU 架构的构建还需要匹配构建目标及 binfmt/QEMU 支持；“节点 online”不代表所有跨架构构建都会成功。多节点网络、镜像和调度契约见 [架构 §10](ARCHITECTURE.md#10-multi-node-p1)。
+
+### 8.6 控制连接走 mesh
+
+agent → panel 的 gRPC（TCP 7001，mTLS）在节点加入 mesh 后改走 mesh：面板把自己的 tailnet 地址（形如 `100.64.x.y:7001`，以节点页显示为准，不要猜）下发给能理解它的 agent；agent 先验证这条路径（控制节点是在线的 tailscale peer、TCP 能连通、严格 TLS 握手通过且证书覆盖该 mesh 地址、gRPC 有响应），再把控制流切过去，切换期间公网连接继续服务。之后每次重连都先拨 mesh 地址，所以 agent 或 panel 重启后仍走私网；mesh 不可用时回退公网，并按退避重试 mesh。细节见 [CONTROL-PLANE-OVER-MESH.md](CONTROL-PLANE-OVER-MESH.md)。
+
+前提：
+
+- **面板主机自己必须是 mesh 成员。** 只运行 Headscale 的机器没有 tailnet 地址；这时节点页“面板地址”卡片会提示“控制面没有 mesh 地址”，所有 agent 继续走公网。把控制节点加入 mesh（控制节点上的 agent 会做，或手动对你的 Headscale 执行 `tailscale up`），等下一次 mesh 同步即可。
+- gRPC 监听必须覆盖 mesh 地址：保持安装器默认的 `--grpc 0.0.0.0:7001`，或者同时绑定 mesh IP。
+- panel 和 agent 都是带这个功能的版本。旧 agent 继续走公网，行为不变；节点页显示为“公网”。
+
+上线顺序：
+
+1. 先升级 panel，再升级 agent。节点页上每个在线节点都显示控制连接路径（mesh 或公网）、面板看到的对端地址，以及切换失败时的原因（“上次切换到 mesh 地址失败：…”）。
+2. 逐台确认显示 mesh，**并且**确认重连后仍是 mesh：重启该节点的 agent（或等一次自然重连）后再看一次。
+3. 之后才能对这台节点的来源关闭公网 7001；所有节点都确认后再全局关闭。即将注册的新节点来源 IP 仍要放行：首次注册时还没有 mesh。
+4. 切换一直失败的节点会保持公网连接；先按页面显示的原因处理（手动改过的 ACL 少了控制节点规则、面板主机退出了 mesh、证书早于 mesh SAN 则由 panel 自动重签），再考虑关端口。
+
+对仍显示“公网”或尚未确认重连的节点关闭 7001 会让它离线；重新放行端口即可恢复。
 
 ## 9. 数据库外部访问：节点域名与平台证书
 

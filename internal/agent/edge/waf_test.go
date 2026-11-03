@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -16,15 +21,19 @@ import (
 )
 
 type fakeWAF struct {
-	err     error
-	request wafwire.Request
-	action  string
-	events  []core.WAFEvent
+	err       error
+	request   wafwire.Request
+	sawCtxErr error // ctx.Err() observed synchronously inside Inspect, before the caller's defer cancel()
+	called    bool
+	action    string
+	events    []core.WAFEvent
 }
 
 func (f *fakeWAF) Configure(context.Context, []core.WAFProfile) error { return nil }
-func (f *fakeWAF) Inspect(_ context.Context, r wafwire.Request) (wafwire.Verdict, error) {
+func (f *fakeWAF) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdict, error) {
 	f.request = r
+	f.called = true
+	f.sawCtxErr = ctx.Err()
 	return wafwire.Verdict{Action: f.action, Matches: []core.WAFMatch{{RuleID: 942100}}}, f.err
 }
 func (f *fakeWAF) Event(e core.WAFEvent) { f.events = append(f.events, e) }
@@ -84,6 +93,59 @@ func TestWAFUnavailableAndReplay(t *testing.T) {
 		t.Fatal("RPC failure bypassed closed")
 	}
 }
+// slowBody delivers one byte after delay, then EOF. It simulates a client whose upload takes
+// longer than the (short) inspection timeout but well within the generous body-receive budget.
+type slowBody struct {
+	delay time.Duration
+	sent  bool
+}
+
+func (s *slowBody) Read(p []byte) (int, error) {
+	if s.sent {
+		return 0, io.EOF
+	}
+	time.Sleep(s.delay)
+	s.sent = true
+	p[0] = 'x'
+	return 1, nil
+}
+
+// The inspection timeout (profile default: 50 ms) must budget only the engine call, not the
+// time spent buffering the client's upload. Before the fix, the same context was created
+// before the (potentially slow) body read and passed to Inspect, so a slow upload could hand
+// the engine an already-expired context — and, with fail_mode: open, the request would then be
+// forwarded uninspected.
+func TestWAFBodyBufferingDoesNotBorrowInspectionTimeout(t *testing.T) {
+	f := &fakeWAF{action: "allow"}
+	p := core.DefaultWAFPlatform()
+	p.Enabled = true
+	s := core.DefaultWAFSettings()
+	s.Production.Enabled = true
+	profile := core.EffectiveWAF(p, s, core.EnvProduction, nil)
+	if profile.TimeoutMS >= 120 {
+		t.Fatalf("test assumes a short default inspection timeout, got %dms", profile.TimeoutMS)
+	}
+	b, _ := json.Marshal(profile)
+	srv := New(Config{WAF: f})
+	if err := srv.Apply(&agentpb.ApplyEdge{Hosts: []*agentpb.EdgeHost{{Host: "example.com", WafProfileJson: b}}}); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "http://example.com/upload", &slowBody{delay: 120 * time.Millisecond})
+	w := httptest.NewRecorder()
+	if !srv.inspectWAF(w, r, srv.tab.Load().hosts["example.com"], "r") {
+		t.Fatal("request rejected")
+	}
+	if !f.called {
+		t.Fatal("engine never invoked")
+	}
+	if f.sawCtxErr != nil {
+		t.Fatalf("inspection context already expired once the body was buffered: %v", f.sawCtxErr)
+	}
+	if w.Code == http.StatusRequestTimeout {
+		t.Fatal("slow body incorrectly rejected with 408")
+	}
+}
+
 func TestWAFCloudflareTrust(t *testing.T) {
 	c := core.DefaultWAFPlatform().ClientIP
 	c.TrustedCIDRs = []string{"173.245.48.0/20", "2606:4700::/32"}
@@ -194,5 +256,114 @@ func TestWAFResponseFailureAndCleanup(t *testing.T) {
 				t.Fatal("transaction not released")
 			}
 		})
+	}
+}
+
+// capacityWAF reports a fixed advertised capacity and blocks each Inspect call until released,
+// signaling entered on the way in so a test can wait for several concurrent calls to be in
+// flight before checking admission.
+type capacityWAF struct {
+	fakeWAF
+	capacity int
+	entered  chan struct{}
+	release  chan struct{}
+}
+
+func (f *capacityWAF) Capacity() int { return f.capacity }
+func (f *capacityWAF) Inspect(context.Context, wafwire.Request) (wafwire.Verdict, error) {
+	f.entered <- struct{}{}
+	<-f.release
+	return wafwire.Verdict{Action: "allow"}, nil
+}
+
+// Edge must admit no more concurrent inspections than the plugin's advertised capacity, not a
+// fixed guess: too low causes false WAF-busy rejections while slots sit idle (the historical
+// default of 32 against an engine sized at 2x CPU), too high causes busy/fail-open storms.
+func TestWAFCapacityAlignedWithPlugin(t *testing.T) {
+	f := &capacityWAF{capacity: 2, entered: make(chan struct{}, 2), release: make(chan struct{})}
+	p := core.DefaultWAFPlatform()
+	p.Enabled = true
+	s := core.DefaultWAFSettings()
+	s.Production.Enabled = true
+	s.Production.FailMode = "closed" // so a rejected admission is observably blocked, not silently fail-open
+	profile := core.EffectiveWAF(p, s, core.EnvProduction, nil)
+	b, _ := json.Marshal(profile)
+	srv := New(Config{WAF: f})
+	if err := srv.Apply(&agentpb.ApplyEdge{Hosts: []*agentpb.EdgeHost{{Host: "example.com", WafProfileJson: b}}}); err != nil {
+		t.Fatal(err)
+	}
+	host := srv.tab.Load().hosts["example.com"]
+	inspect := func(rid string) bool {
+		return srv.inspectWAF(httptest.NewRecorder(), httptest.NewRequest("GET", "http://example.com/", nil), host, rid)
+	}
+
+	var wg sync.WaitGroup
+	results := make([]bool, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i] = inspect(fmt.Sprintf("in-flight-%d", i))
+		}(i)
+	}
+	<-f.entered
+	<-f.entered // both inspections are now in flight, holding an admission slot each
+
+	if inspect("over-capacity") {
+		t.Fatal("a third concurrent inspection should have been rejected at capacity 2")
+	}
+
+	close(f.release)
+	wg.Wait()
+	for i, ok := range results {
+		if !ok {
+			t.Fatalf("in-flight inspection %d unexpectedly rejected", i)
+		}
+	}
+
+	// Capacity freed up: a new inspection should be admitted again. Inspect itself never
+	// blocks again once release is closed, so this call returns immediately.
+	if !inspect("after-release") {
+		t.Fatal("inspection should be admitted once capacity is free")
+	}
+}
+
+// More than 32 distinct profiles must not drop invisibly: the excess ids must be reported so a
+// "WAF not inspecting on node X (capacity)" view can be built from them.
+func TestWAFDroppedProfilesOverCapacity(t *testing.T) {
+	const total = 40
+	p := core.DefaultWAFPlatform()
+	p.Enabled = true
+	hosts := make([]*agentpb.EdgeHost, 0, total)
+	ids := make([]string, 0, total)
+	for i := 1; i <= total; i++ {
+		s := core.DefaultWAFSettings()
+		s.Production.Enabled = true
+		s.AnomalyThreshold = i // varies the profile hash so every host gets a distinct profile id
+		profile := core.EffectiveWAF(p, s, core.EnvProduction, nil)
+		ids = append(ids, profile.ID)
+		b, _ := json.Marshal(profile)
+		hosts = append(hosts, &agentpb.EdgeHost{Host: fmt.Sprintf("h%02d.example.com", i), WafProfileJson: b})
+	}
+	srv := New(Config{WAF: &fakeWAF{action: "allow"}})
+	if err := srv.Apply(&agentpb.ApplyEdge{Hosts: hosts}); err != nil {
+		t.Fatal(err)
+	}
+
+	dropped := srv.DroppedWAFProfiles()
+	sort.Strings(dropped)
+	sortedIDs := append([]string(nil), ids...)
+	sort.Strings(sortedIDs)
+	wantDropped := sortedIDs[32:]
+	if !slices.Equal(dropped, wantDropped) {
+		t.Fatalf("dropped = %v, want %v (deterministic: the 32 lowest ids are kept)", dropped, wantDropped)
+	}
+
+	// Back under capacity: nothing should still be reported as dropped.
+	if err := srv.Apply(&agentpb.ApplyEdge{Hosts: hosts[:5]}); err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.DroppedWAFProfiles(); len(got) != 0 {
+		t.Fatalf("want no dropped profiles under capacity, got %v", got)
 	}
 }

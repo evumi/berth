@@ -58,8 +58,12 @@ func TestStartEdgePortBusy(t *testing.T) {
 	free, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := free.Addr().String()
 	free.Close()
-	r = startEdge(ctx, Config{EdgeAddr: addr, Logger: log}, "n1", true, w)
+	r = startEdge(ctx, Config{EdgeAddr: addr, Logger: log, DataDir: t.TempDir()}, "n1", true, w)
 	if r.srv == nil || w.EdgeURL != "http://"+addr {
 		t.Fatalf("free port: %+v %q", r, w.EdgeURL)
+	}
+	// The running edge reports its response cache (docs/EDGE-CACHE.md) in the status.
+	if st := r.status(); st.GetCache() == nil || !st.GetCache().GetEnabled() {
+		t.Fatalf("no cache status: %v", st)
 	}
 }

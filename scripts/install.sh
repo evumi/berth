@@ -1191,8 +1191,12 @@ start_traefik() {
 		return
 	fi
 	step "Starting Traefik on ports 80/443"
+	# http3 serves QUIC on UDP 443 (the same port as --entrypoints.websecure.address, so no
+	# advertisedPort override is needed) and advertises it to clients via Alt-Svc; clients fall
+	# back to HTTP/2 on their own when UDP 443 is not reachable (DEPLOYMENT.md).
 	set -- --entrypoints.web.address=:80 \
 		--entrypoints.websecure.address=:443 \
+		--entrypoints.websecure.http3 \
 		--api.insecure=true \
 		--entrypoints.traefik.address=127.0.0.1:8082 \
 		--metrics.prometheus=true \
@@ -1203,7 +1207,16 @@ start_traefik() {
 		--providers.file.watch=true \
 		--providers.providersThrottleDuration=200ms \
 		--log.level=INFO
-	conf=$(printf '%s\n' "$TRAEFIK_IMAGE" "$DYN_DIR" "$@" | sha256sum | cut -c 1-16)
+	# The agent writes this when the platform client-IP policy needs Traefik to trust a proxy
+	# header it would otherwise strip (custom mode, X-Forwarded-For/X-Real-IP; WAF.md "Visitor
+	# IP and Cloudflare"). Re-running the installer must keep that trust, not silently drop it.
+	trust_file="$AGENT_DATA/traefik-trusted-proxies"
+	trust_csv=''
+	if [ -s "$trust_file" ]; then
+		trust_csv=$(paste -sd, "$trust_file")
+		set -- "$@" "--entrypoints.web.forwardedHeaders.trustedIPs=$trust_csv" "--entrypoints.websecure.forwardedHeaders.trustedIPs=$trust_csv"
+	fi
+	conf=$( { printf '%s\n' "$TRAEFIK_IMAGE" "$DYN_DIR" "$@"; [ -s "$trust_file" ] && cat "$trust_file"; } | sha256sum | cut -c 1-16)
 	cur=$(docker container inspect -f '{{index .Config.Labels "berth.install.config"}} {{.State.Running}}' "$TRAEFIK_NAME" 2>/dev/null || true)
 	if [ "$cur" = "$conf true" ]; then
 		info "$TRAEFIK_NAME is running with this configuration"

@@ -6,6 +6,7 @@ package memstore
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -41,6 +42,7 @@ type Store struct {
 	nodes            map[string]*core.Node
 	certs            map[string]*core.Certificate
 	geoSettings      map[string]core.ServiceGeoRouting
+	edgeCache        map[string]core.ServiceEdgeCache
 	wafSettings      map[string]core.WAFSettings
 	wafEvents        []core.WAFEvent
 	scriptVersions   map[string]core.ScriptVersion
@@ -319,6 +321,7 @@ func (y *system) UpsertNode(ctx context.Context, n *core.Node) error {
 	c := cp(n)
 	if cur, ok := s.nodes[n.ID]; ok {
 		c.Region = cur.Region
+		c.IngressPhase, c.IngressError = cur.IngressPhase, cur.IngressError
 		c.PublicAddress, c.Builder, c.Cordoned = cur.PublicAddress, cur.Builder, cur.Cordoned // admin-owned, as in sqlite
 	}
 	s.nodes[n.ID] = c
@@ -338,6 +341,8 @@ func (y *system) UpdateNodeIfSerial(ctx context.Context, n *core.Node, serial st
 	}
 	c := cp(n)
 	c.Region = cur.Region
+	c.IngressPhase, c.IngressError = cur.IngressPhase, cur.IngressError
+	c.Ingress = cur.Ingress
 	c.CreatedAt, c.PublicAddress = cur.CreatedAt, cur.PublicAddress
 	c.Worker, c.Builder, c.Cordoned = cur.Worker, cur.Builder, cur.Cordoned
 	s.nodes[n.ID] = c
@@ -438,6 +443,16 @@ func (y *system) DeleteNode(ctx context.Context, id string) error {
 	for _, a := range s.externalRows() {
 		if a.NodeID == id {
 			a.NodeID = "" // unpinned, as in sqlite
+		}
+	}
+	// Mirror sqlite's clearGeoDefaultNode: a stale default_node 404s the next platform save.
+	if b, ok := s.settings["geo_routing"]; ok {
+		var p core.GeoPlatform
+		if json.Unmarshal(b, &p) == nil && p.DefaultNode == id {
+			p.DefaultNode = ""
+			if nb, err := json.Marshal(p); err == nil {
+				s.settings["geo_routing"] = nb
+			}
 		}
 	}
 	return nil

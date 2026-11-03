@@ -22,6 +22,7 @@ http:
       middlewares:
         - berth-page-404
         - berth-node-hdr
+        - berth-compress
       service: berth-panel
       tls: {}
     berth-panel:
@@ -29,6 +30,8 @@ http:
         - websecure
       rule: Host(`panel.example.com`)
       priority: 1073741824
+      middlewares:
+        - berth-compress
       service: berth-panel
       tls: {}
     dom-dom_a:
@@ -38,6 +41,7 @@ http:
       middlewares:
         - berth-errors
         - berth-hdr-svc_api-env_p
+        - berth-compress
       service: svc-svc_api-env_p
       tls: {}
     dom-dom_a-read:
@@ -46,8 +50,9 @@ http:
       rule: Host(`api.example.org`) && (Method(`GET`) || Method(`HEAD`))
       middlewares:
         - berth-errors
-        - berth-retry
         - berth-hdr-svc_api-env_p
+        - berth-compress
+        - berth-retry
       service: svc-svc_api-env_p
       tls: {}
     dom-dom_b:
@@ -57,6 +62,7 @@ http:
       middlewares:
         - berth-errors
         - berth-hdr-svc_web-env_p-nx
+        - berth-compress
       service: svc-svc_web-env_p
       tls: {}
     dom-dom_b-read:
@@ -65,8 +71,9 @@ http:
       rule: Host(`web-production.acme.apps.example.com`) && (Method(`GET`) || Method(`HEAD`))
       middlewares:
         - berth-errors
-        - berth-retry
         - berth-hdr-svc_web-env_p-nx
+        - berth-compress
+        - berth-retry
       service: svc-svc_web-env_p
       tls: {}
     notready-dom_c:
@@ -76,9 +83,20 @@ http:
       middlewares:
         - berth-page-not-ready
         - berth-node-hdr
+        - berth-compress
       service: berth-panel
       tls: {}
   middlewares:
+    berth-compress:
+      compress:
+        encodings:
+          - zstd
+          - br
+          - gzip
+        minResponseBodyBytes: 1024
+        excludedContentTypes:
+          - text/event-stream
+          - application/grpc
     berth-errors:
       errors:
         status:
@@ -122,7 +140,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-09e5722c68a1674755d428e06d55db1ba9bd52dbd5d0ffdd2562f3c08815d6eb:
+    berth-config-3239a0f239b8155b7abf2b9c3c9664765337908327aabbd4eb09a0afa97a9140:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

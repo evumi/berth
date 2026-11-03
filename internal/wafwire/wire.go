@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -24,6 +25,14 @@ type Hello struct {
 }
 type Configure struct {
 	Profiles []core.WAFProfile `json:"profiles"`
+}
+
+// ConfigureResult reports per-profile failures. A /configure call that reaches the engine at
+// all applies every profile that compiled, regardless of whether others in the same call did
+// not: this is never an all-or-nothing operation, and a non-empty Failed is not itself a
+// transport-level error (see Client.Call's 200 status).
+type ConfigureResult struct {
+	Failed []core.WAFConfigureFailure `json:"failed,omitempty"`
 }
 type Request struct {
 	Transaction string      `json:"transaction,omitempty"`
@@ -53,6 +62,17 @@ type Verdict struct {
 	Action  string          `json:"action"`
 	Matches []core.WAFMatch `json:"matches"`
 }
+// StatusError is returned by Client.Call when the plugin responded with a non-200 status: the
+// process is reachable and answered, it just rejected the request. Callers use this to tell
+// "the process is fine, the request/data was bad" apart from a transport-level failure (process
+// unreachable, crashed, timed out) — the latter alone is reason to consider a restart.
+type StatusError struct {
+	Code int
+	Body string
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("WAF plugin responded %d: %s", e.Code, e.Body) }
+
 type Client struct{ HTTP *http.Client }
 
 func NewClient(socket string) *Client {
@@ -86,7 +106,8 @@ func (c *Client) Call(ctx context.Context, path string, in, out any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return errors.New("WAF plugin rejected request")
+		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return &StatusError{Code: resp.StatusCode, Body: string(eb)}
 	}
 	b, err = io.ReadAll(io.LimitReader(resp.Body, MaxMessage+1))
 	if err != nil || len(b) > MaxMessage {

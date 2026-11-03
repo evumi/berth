@@ -51,16 +51,16 @@ function GeoForm({ view }: { view: GeoView }) {
     },
     onError: (e) => toastError(T, e),
   })
-  const valid = draft.rules.every(
-    (r, i) =>
-      /^[A-Z]{2}$/.test(r.country) &&
-      !['XX', 'ZZ'].includes(r.country) &&
-      draft.rules.findIndex((v) => v.country === r.country) === i &&
-      r.regions.length > 0 &&
-      r.regions.length <= 16 &&
-      new Set(r.regions).size === r.regions.length &&
-      r.regions.every((v) => /^[a-z][a-z0-9-]{0,31}$/.test(v)),
-  )
+  const countryValid = (r: (typeof draft.rules)[number], i: number) =>
+    /^[A-Z]{2}$/.test(r.country) &&
+    !['XX', 'ZZ'].includes(r.country) &&
+    draft.rules.findIndex((v) => v.country === r.country) === i
+  const regionsValid = (r: (typeof draft.rules)[number]) =>
+    r.regions.length > 0 &&
+    r.regions.length <= 16 &&
+    new Set(r.regions).size === r.regions.length &&
+    r.regions.every((v) => /^[a-z][a-z0-9-]{0,31}$/.test(v))
+  const valid = draft.rules.every((r, i) => countryValid(r, i) && regionsValid(r))
   return (
     <div className="flex flex-col gap-5">
       <form
@@ -103,6 +103,10 @@ function GeoForm({ view }: { view: GeoView }) {
                     {n.region ? ` · ${n.region}` : ''}
                   </option>
                 ))}
+                {draft.default_node &&
+                  !nodes.data?.items.some((n) => n.id === draft.default_node) && (
+                    <option value={draft.default_node}>{t.deletedNode}</option>
+                  )}
               </NativeSelect>
             </Field>
             <p className="text-sm text-description">{t.fallback}</p>
@@ -111,7 +115,15 @@ function GeoForm({ view }: { view: GeoView }) {
             )}
             {draft.rules.map((r, i) => (
               <div key={i} className="grid gap-3 sm:grid-cols-[8rem_1fr_auto]">
-                <Field label={t.country} htmlFor={`geo-country-${i}`}>
+                <Field
+                  label={t.country}
+                  htmlFor={`geo-country-${i}`}
+                  error={
+                    r.country !== '' && !countryValid(r, i)
+                      ? t.invalidCountry
+                      : undefined
+                  }
+                >
                   <Input
                     id={`geo-country-${i}`}
                     maxLength={2}
@@ -129,7 +141,15 @@ function GeoForm({ view }: { view: GeoView }) {
                     }
                   />
                 </Field>
-                <Field label={t.regions} htmlFor={`geo-regions-${i}`}>
+                <Field
+                  label={t.regions}
+                  htmlFor={`geo-regions-${i}`}
+                  error={
+                    r.regions.length > 0 && !regionsValid(r)
+                      ? t.invalidRegions
+                      : undefined
+                  }
+                >
                   <Input
                     id={`geo-regions-${i}`}
                     placeholder="us-west, sg"

@@ -160,7 +160,10 @@ func (m *Manager) View(ctx context.Context) (*View, error) {
 		return nil, err
 	}
 	for _, n := range nodes {
-		if !n.Ingress {
+		// A node still being promoted (PreparingIngress) is already reconciled by sync below,
+		// including its node errors; leaving it out here hid those errors from the operator
+		// until the promotion either succeeded or the readiness wait timed out.
+		if !n.Ingress && !n.PreparingIngress() {
 			continue
 		}
 		status := core.WAFPluginStatus{State: "offline"}
@@ -223,7 +226,7 @@ func (m *Manager) sync(ctx context.Context) {
 		return
 	}
 	for _, n := range nodes {
-		if !n.Ingress || m.c.Agents == nil || !m.c.Agents.Connected(n.ID) {
+		if (!n.Ingress && !n.PreparingIngress()) || m.c.Agents == nil || !m.c.Agents.Connected(n.ID) {
 			continue
 		}
 		want := fmt.Sprintf("%t:%s:%d:%d", p.Enabled, n.Version, p.CPU, p.MemoryMB)
@@ -272,6 +275,15 @@ func (m *Manager) sync(ctx context.Context) {
 	}
 }
 func (m *Manager) nodeError(id, e string) { m.mu.Lock(); m.nodeErrors[id] = e; m.mu.Unlock() }
+
+// NodeError returns the last WAF reconciliation failure recorded for a node (sync), or "" if
+// none. The ingress manager surfaces this into a promoting node's phase message so a
+// disqualifying WAF problem does not just time out with a generic "did not become ready" error.
+func (m *Manager) NodeError(id string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.nodeErrors[id]
+}
 func (m *Manager) stage(ctx context.Context, version, arch string) (string, error) {
 	name := "berth-waf-linux-" + arch
 	dir := filepath.Join(m.c.DataDir, "plugins", "waf", version)
@@ -443,7 +455,9 @@ func (m *Manager) Receive(node string, b []byte) {
 }
 func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 	var es []core.WAFEvent
-	if json.Unmarshal(b.data, &es) != nil || len(es) > 100 {
+	// Matches the agent's per-heartbeat drain batch (wafplugin.eventDrainBatch): a batch this
+	// size, even entirely one org's events, must still fit AddWAFEvents's own per-call bound.
+	if json.Unmarshal(b.data, &es) != nil || len(es) > 700 {
 		return
 	}
 	n, err := m.c.Store.System().Node(ctx, b.node)
@@ -472,7 +486,7 @@ func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 		if !owned {
 			continue
 		}
-		if len(e.RequestID) > 64 || len(e.Method) > 16 || len(e.ClientIP) > 64 || len(e.Matches) > 32 || (e.Action != "log" && e.Action != "block") {
+		if len(e.RequestID) > 64 || len(e.Method) > 16 || len(e.ClientIP) > 64 || len(e.Host) > 253 || len(e.Matches) > 32 || (e.Action != "log" && e.Action != "block") {
 			continue
 		}
 		e.NodeID = b.node

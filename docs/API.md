@@ -527,7 +527,7 @@ instance stopped), and hangs the process up. An expired session is noticed at th
 | POST | `/nodes/{node}/offline` | admin, session/CSRF or platform-admin token: `{confirm: "exact node name"}` → 200 node with optional `offline_report`. Wrong name → 422 `field: confirm`; move already running, no other eligible worker, or last connected in-service ingress → 409. DNS must be moved separately. Cordons and moves workloads in the background, including supported stateful volumes; errors remain visible in node state/report. Audited `node.offline` |
 | POST | `/nodes/{node}/online` | admin: clears offline state and cordon; does not move services back. 409 while a move runs. Audited `node.online` |
 | GET / PUT | `/nodes/panel-backends` | admin: `{backends: ["http://100.64.0.9:7000"]}`. Standby panel HTTP origins, at most eight, normalized and deduplicated; no credentials, path, query or fragment. Plain `http` is accepted only toward a literal loopback, private (RFC 1918, fc00::/7), link-local or tailnet (100.64.0.0/10) address; a hostname or public address must be `https` (422 otherwise). Empty clears. Saved list is pushed to ingress nodes and survives a failed push for the next refresh. Audited `node.panel_backends` |
-| GET | `/nodes/panel-endpoints` | admin: `{endpoints: ["host:port"], nodes: [{node_id, supported, endpoints}]}`: the addresses agents dial before their `--panel` (in order, `--panel` last), and per connected node the list it has (`supported: false`: an agent too old to take one). 503 without node enrollment |
+| GET | `/nodes/panel-endpoints` | admin: `{endpoints: ["host:port"], nodes: [{node_id, supported, endpoints, mesh_control_supported, mesh_control}], mesh_control: {configured, address}}`: the addresses agents dial before their `--panel` (in order, `--panel` last), and per connected node the list it has (`supported: false`: an agent too old to take one) and the control plane mesh address it has (`mesh_control_supported: false`: an agent that never takes one). `mesh_control` is the control plane's own mesh address agents move their stream to (docs/CONTROL-PLANE-OVER-MESH.md): `configured: false` without a mesh; `configured: true` with `address: ""` means the panel host is not a mesh member, so streams stay public. 503 without node enrollment |
 | PUT | `/nodes/panel-endpoints` | admin: `{endpoints: ["host:port"]}` (at most 8, hosts lowercased, repeats dropped; else 422 `field: endpoints`) → same shape as GET. Stored, added to the gRPC listener certificate's SANs and pushed to every connected agent (`SetPanelEndpoints`); agents that connect later get it on Hello. `[]` clears it. Audited as `node.panel_endpoints` |
 | DELETE | `/nodes/{node}` | admin: stops the node's containers while it is still connected, marks every instance on it stopped (out of the routes; its external ports and its stateful services' single-copy guard are released), drops its cleanup queue and its external-access pins, revokes its certificate, removes it from Headscale and queues a redeploy of each service that ran there. Data volumes on the machine are left alone; services with volumes start on new, empty ones elsewhere (with a warning) |
 
@@ -547,7 +547,7 @@ readiness probes.
 
 A node is `{id, name, status, ingress, worker, builder, cordoned, arch, backend_ip, public_ip?, public_address, mesh_relayed, runsc,
 version, cpu_milli, memory_mb, external_allowlist, external_allowlist_error?, external_ports,
-edge_proxy, edge_port?, warnings, last_seen, capacity_reported_at, created_at, memory}` (`arch`: the agent's `GOARCH`, `""` for older agents; `public_ip`: what the agent detected: its `--public-ip`, a
+edge_proxy, edge_port?, warnings, last_seen, capacity_reported_at, created_at, memory, control}` (`control`: the live control stream, `null` when the node is not connected: `{path: "mesh" | "public", remote_addr, dial_addr?, switch_error?}`; `path` is derived from the peer address of the live stream (inside the tailnet ranges → `mesh`), `remote_addr` is that address, `dial_addr` the panel address the agent dialed and `switch_error` why its last switch to the mesh address failed, both empty for older agents; docs/CONTROL-PLANE-OVER-MESH.md. `arch`: the agent's `GOARCH`, `""` for older agents; `public_ip`: what the agent detected: its `--public-ip`, a
 public interface address or the cloud metadata external IP, refreshed by heartbeats;
 `public_address`: the admin's override, `""` when unset; `external_*`: whether the agent enforces database external
 port allowlists, why not, and how many external ports it publishes; `edge_proxy`: an ingress
@@ -2453,6 +2453,28 @@ Node PATCH accepts admin-owned `region`. Members read GET `/orgs/{org}/services/
 member/owner PUT saves `{production,previews}` for eligible public stateless HTTP services.
 Responses are no-store, mutations use normal CSRF/OAuth scopes, and all service IDs are org-scoped.
 
+## Edge response cache
+
+See [EDGE-CACHE.md](EDGE-CACHE.md). All paths have the `/api/v1` prefix; responses are
+`Cache-Control: no-store`.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET / PUT | `/platform/edge-cache` | admin: `{settings: {enabled, memory_mb, disk_mb, max_object_mb}, nodes: [{node, name, enabled, hits, misses, stale, revalidated, bypass, memory_bytes, disk_bytes, entries, evictions, hosts: [{host, hits, misses}]}]}`. PUT takes `settings` fields (defaults `true, 256, 2048, 8`; `disk_mb: 0` = no disk tier; 422 `field: settings` out of range), saves them under the system setting `edge_cache`, pushes routes and returns the view. `nodes` are the connected ingress nodes that report a cache. Audited `platform.edge_cache.update` |
+| GET / PUT | `/orgs/{org}/services/{service}/cache` | `{settings: {off}, platform_enabled}`; PUT (member) takes `{off}`, pushes routes (an `off` service loses its entries on every node) and returns the view. Audited `service.cache.update` |
+| POST | `/orgs/{org}/services/{service}/cache/purge` | member: `{prefix?}` (absolute path prefix, at most 512 characters; empty or no body: the whole host) → 202 `{accepted: true, hosts}` with the number of the service's hostnames covered (all environments; storage domains excluded). The purge is pushed to every ingress node and repeated for ten minutes so a reconnecting node runs it once. Audited `service.cache.purge` |
+
+`GET /nodes` adds `edge_cache` to each node: the status above as of the node's last heartbeat,
+or `null` when the node is not connected or its agent has no cache.
+
+## Edge overview
+
+See [EDGE-OVERVIEW.md](EDGE-OVERVIEW.md). `/api/v1` prefix, `Cache-Control: no-store`.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/platform/edge/overview` | admin: `{totals: {ingress, activating, failed, connected}, cache: {settings, nodes, entries, memory_bytes, disk_bytes, memory_limit_bytes, disk_limit_bytes}, waf: {enabled} \| null, geo: {enabled, state, database_version, error?} \| null, nodes: [row]}`. A row: `{node, name, version, connected, ingress, ingress_phase?, ingress_error?, edge: {running, port, error?} \| null, control: {path, remote_addr, dial_addr?, switch_error?} \| null, http3, compression, cache: edge_cache \| null, waf: {state, version, error?, blocked, blocked_24h, profiles, dropped_profiles} \| null, geo: {state, version, revision, error?, bytes, loaded_at, age_seconds} \| null, http: {requests_per_second, at} \| null}`. `http3` and `compression` are `"on"`, `"off"` or `"unknown"`. `blocked_24h`, `profiles`, `loaded_at` and `age_seconds` are `null` when the agent does not report them. Rows are the nodes that serve ingress or have an `ingress_phase`. The cache limits are the platform setting times the nodes that report a cache. 503 without the agent registry |
+
 ## Node Edge runtime logs
 
 `GET /api/v1/nodes/{node}/edge-logs?before={cursor}&level={DEBUG|INFO|WARN|ERROR}` is
@@ -2488,3 +2510,33 @@ attributes, raw errors, hostnames, URLs or tokens. DEBUG events are captured eve
 Agent logs start at INFO. This is runtime history, not per-request geographic/access logging.
 The UI refreshes its latest page every two seconds; pause/close stops UI reads, while backend
 collection continues. History navigation pauses live refresh, and copy exports the shown page.
+
+## Worker to ingress upgrade
+
+Platform-admin-only, OAuth `platform:admin`; writes use normal session/CSRF checks. All
+responses are `Cache-Control: no-store`. Paths have the `/api/v1` prefix.
+
+| Method | Path | Result |
+|---|---|---|
+| GET | `/nodes/{node}/ingress` | `{node,supported,records}`; current connection capability and persisted progress |
+| POST | `/nodes/{node}/ingress` | 202 `{state:"preparing"}`; start or retry; audited |
+| POST | `/nodes/{node}/ingress/dns-check` | Updated view; bounded DNS queries, never writes records |
+
+Nodes add `ingress_phase` and `ingress_error`. Phases are preparing, plugins, routes, opening,
+verifying, activating, rolling_back, ready, failed; unset means no promotion. Existing ingress, pending promotion or
+offline intent returns 409 on start; unsupported/disconnected agents or a missing public
+node IP return 422. A DNS-name public-address override can use the Agent-reported public IP. Ordinary node PATCH cannot set ingress. Failures retain the node and
+its workloads; restarting a panel resumes pending preparation/activation/rollback. A retry rechecks every stage.
+Temporary public listeners have a container-enforced two-minute lifetime and do not restart.
+Only publicly verified nodes enter `activating` (ordinary ingress route maintenance), then
+commit and route confirmation complete `ready`. Failed public probes return to private mode.
+
+`records` is empty until ready. It includes panel names, preview wildcards and deployed public
+HTTP service domains (including independent overrides); TCP database domains are excluded.
+Each record has `host`, `kind`, `type` (A/AAAA), `value`, `state`, `addresses`, `check_command`,
+and `cloudflare_command`. Commands contain only public metadata and shell environment variable
+placeholders, never saved DNS credentials. The Cloudflare example creates a new DNS-only record;
+existing records must be edited rather than duplicated. DNS states are `unchecked`, `missing`,
+`points_to_node`, `other_target`, and `cloudflare_proxy`. The last cannot verify the configured
+origin. Checks use the panel resolver, four workers and a 20-second deadline, with only one
+check run at a time. They do not require every domain to use this ingress or change readiness.

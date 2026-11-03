@@ -21,6 +21,7 @@ http:
       priority: 1
       middlewares:
         - berth-page-404
+        - berth-compress
       service: berth-panel
       tls: {}
     berth-panel:
@@ -28,9 +29,21 @@ http:
         - websecure
       rule: Host(`panel.example.com`)
       priority: 1073741824
+      middlewares:
+        - berth-compress
       service: berth-panel
       tls: {}
   middlewares:
+    berth-compress:
+      compress:
+        encodings:
+          - zstd
+          - br
+          - gzip
+        minResponseBodyBytes: 1024
+        excludedContentTypes:
+          - text/event-stream
+          - application/grpc
     berth-errors:
       errors:
         status:
@@ -54,7 +67,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-6e8d3fb8e508bc7cbb3a889337b1757fa846a039db2557c9e06c384a91d518ae:
+    berth-config-5dae6f61054dad47fc25122a1398617db43a9145be019b617e6e256cd083fb81:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

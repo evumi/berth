@@ -105,6 +105,39 @@ func TestGeoProxyLocalLookupAndFallback(t *testing.T) {
 		t.Fatal("all unhealthy", w.Code)
 	}
 }
+// G6: a host whose geo (or WAF) profile fails to decode - e.g. a newer panel talking to an
+// older agent, outside its validation limits - must not take the rest of the table down with
+// it. It is served plain (no geo), every other host is unaffected.
+func TestGeoInvalidProfileDoesNotRejectOtherHosts(t *testing.T) {
+	srv := New(Config{Transport: geoTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(r.URL.Host)), Request: r}, nil
+	})})
+	good, _ := json.Marshal(core.GeoProfile{DefaultNode: "control", Rules: []core.GeoRule{{Country: "US", Regions: []string{"us"}}}, ClientIP: core.WAFClientIP{Mode: "direct"}})
+	bad := []byte(`{"default_node":"control","rules":[{"country":"usa","regions":["us"]}],"client_ip":{"mode":"direct"}}`) // not a 2-letter code
+	table := &agentpb.ApplyEdge{Hosts: []*agentpb.EdgeHost{
+		{Host: "good.example", GeoProfileJson: good, Backends: []*agentpb.EdgeBackend{{Url: "http://127.0.0.1:9001", NodeId: "us", Region: "us", Weight: 1}}},
+		{Host: "bad.example", GeoProfileJson: bad, Backends: []*agentpb.EdgeBackend{{Url: "http://127.0.0.1:9002", NodeId: "x", Weight: 1}}},
+	}}
+	if err := srv.Apply(table); err != nil {
+		t.Fatalf("one invalid geo profile rejected the whole table: %v", err)
+	}
+	if srv.pools["good.example"] == nil || srv.pools["bad.example"] == nil {
+		t.Fatal("a host was dropped instead of just losing its profile")
+	}
+	if srv.tab.Load().hosts["bad.example"].geo != nil {
+		t.Fatal("the invalid profile was applied anyway")
+	}
+	if srv.tab.Load().hosts["good.example"].geo == nil {
+		t.Fatal("an unrelated host's valid geo profile was dropped too")
+	}
+	r := httptest.NewRequest("GET", "http://bad.example/", nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("bad.example lost routing entirely: %d", w.Code)
+	}
+}
 func BenchmarkGeoPool(b *testing.B) {
 	bs := make([]*backend, 24)
 	for i := range bs {

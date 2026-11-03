@@ -2,13 +2,17 @@ import * as React from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, AlertTriangle, Ban, Check, Globe, Hammer, MoreHorizontal, PenLine, Plus, Server, ShieldCheck, Shuffle, Terminal, Trash2, X } from 'lucide-react'
+import { NodeIngressDialog } from '@/components/node-ingress'
+import { useIngressText } from '@/i18n/ingress'
 import { EdgeLogsDialog } from '@/components/edge-logs'
 import { useEdgeLogText } from '@/i18n/edge-logs'
+import { useEdgeCacheText } from '@/i18n/edge-cache'
+import { formatBytes, hitRate } from '@/lib/edge-cache'
 import { NodeRegionEditor } from '@/components/geo-settings'
 import { useGeoText } from '@/i18n/geo'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import { MAX_PANEL_ENDPOINTS, agentEndpointState, isValidPanelEndpoint, sameEndpoints } from '@/lib/panel-endpoints'
+import { MAX_PANEL_ENDPOINTS, agentEndpointState, isValidPanelEndpoint, meshControlState, sameEndpoints } from '@/lib/panel-endpoints'
 import type { BerthNode, DrainItem, DrainResult, JoinTokenResult, NodePatch } from '@/lib/types'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
@@ -86,7 +90,8 @@ function ArchBadge({ n }: { n: BerthNode }) {
 }
 
 function NodeAddresses({ n }: { n: BerthNode }) {
-  const t = useT(), geo = useGeoText()
+  const t = useT(), geo = useGeoText(), cache = useEdgeCacheText()
+  const rate = n.edge_cache ? hitRate(n.edge_cache) : null
   return <dl className="grid min-w-0 grid-cols-[max-content_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs leading-5">
     <dt className="whitespace-nowrap font-desc text-description">{t.nodes.backendIp}</dt>
     <dd className="min-w-0 break-all font-mono text-title">{n.backend_ip || '—'}</dd>
@@ -96,6 +101,39 @@ function NodeAddresses({ n }: { n: BerthNode }) {
       <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
         <span className="min-w-0 break-all font-mono text-subtitle">{n.public_address || n.public_ip}</span>
         {n.public_address && <Badge tone="outline" className="h-4 px-1 text-[10px]">{t.nodes.publicAddressSet}</Badge>}
+      </dd>
+    </>}
+    {n.control && <>
+      <dt className="whitespace-nowrap font-desc text-description">{t.nodes.control.label}</dt>
+      <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1" data-testid={`node-control-${n.id}`}>
+        <Tooltip content={n.control.path === 'mesh' ? t.nodes.control.meshHint : t.nodes.control.publicHint}>
+          <Badge tone={n.control.path === 'mesh' ? 'ok' : 'neutral'} className="h-4 px-1 text-[10px]" tabIndex={0}>
+            {t.nodes.control[n.control.path]}
+          </Badge>
+        </Tooltip>
+        <span className="min-w-0 break-all font-mono text-subtitle">{n.control.remote_addr}</span>
+        {n.control.switch_error && (
+          <Tooltip content={`${t.nodes.control.switchError} ${n.control.switch_error}`}>
+            <Badge tone="warn" className="h-4 px-1 text-[10px]" tabIndex={0} aria-label={`${t.nodes.control.switchError} ${n.control.switch_error}`}>
+              <AlertTriangle />
+            </Badge>
+          </Tooltip>
+        )}
+      </dd>
+    </>}
+    {n.ingress && n.edge_cache && <>
+      <dt className="whitespace-nowrap font-desc text-description">{cache.nodeLabel}</dt>
+      <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1" data-testid={`node-cache-${n.id}`}>
+        {!n.edge_cache.enabled ? (
+          <Badge tone="neutral" className="h-4 px-1 text-[10px]">{cache.disabledOnNode}</Badge>
+        ) : (
+          <Tooltip content={cache.nodeHint(n.edge_cache.hits + n.edge_cache.stale + n.edge_cache.revalidated, n.edge_cache.misses)}>
+            <Badge tone={rate === null ? 'neutral' : 'ok'} className="h-4 px-1 text-[10px]" tabIndex={0}>
+              {rate === null ? cache.noTraffic : `${cache.hitRate} ${rate}%`}
+            </Badge>
+          </Tooltip>
+        )}
+        <span className="min-w-0 font-mono text-subtitle">{formatBytes(n.edge_cache.memory_bytes)} + {formatBytes(n.edge_cache.disk_bytes)}</span>
       </dd>
     </>}
   </dl>
@@ -456,6 +494,7 @@ function NodesPage() {
 }
 
 function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: BerthNode; onDrain: () => void; onOffline: () => void; onReport: () => void }) {
+  const ingressText = useIngressText(), [ingressOpen, setIngressOpen] = React.useState(false)
   const t = useT(), geo = useGeoText(), edgeText = useEdgeLogText(), [regionOpen, setRegionOpen] = React.useState(false), [edgeLogsOpen, setEdgeLogsOpen] = React.useState(false)
   const qc = useQueryClient()
   const online = useMutation({
@@ -476,6 +515,7 @@ function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: Bert
         </Button>
       </MenuTrigger>
       <MenuContent align="end" className="w-64">
+        {(!n.ingress || n.ingress_phase) && <MenuItem onSelect={() => setIngressOpen(true)}><Globe />{n.ingress_phase && n.ingress_phase !== 'failed' ? ingressText.manage : ingressText.title}</MenuItem>}
         <MenuItem onSelect={()=>setRegionOpen(true)}><Globe />{geo.editRegion}</MenuItem>
         {n.ingress && <MenuItem onSelect={() => setEdgeLogsOpen(true)}><Terminal />{edgeText.title}</MenuItem>}
         <MenuItem disabled={patch.isPending || !!n.offline_state} onSelect={() => patch.mutate({ worker: !n.worker })}>
@@ -502,7 +542,7 @@ function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: Bert
         {canBringOnline(n.offline_state) && <MenuItem disabled={online.isPending} onSelect={() => online.mutate()}><Check />{t.nodes.offline.online}</MenuItem>}
         {!!n.offline_state && <MenuItem onSelect={onReport}><Activity />{t.nodes.offline.report}</MenuItem>}
       </MenuContent>
-    </Menu><Dialog open={regionOpen} onOpenChange={setRegionOpen}><DialogContent title={`${n.name} · ${geo.nodeRegion}`}><NodeRegionEditor node={n} /></DialogContent></Dialog>{edgeLogsOpen && <EdgeLogsDialog node={n} onClose={() => setEdgeLogsOpen(false)} />}</>
+    </Menu><Dialog open={regionOpen} onOpenChange={setRegionOpen}><DialogContent title={`${n.name} · ${geo.nodeRegion}`}><NodeRegionEditor node={n} /></DialogContent></Dialog>{ingressOpen && <NodeIngressDialog node={n} onClose={() => setIngressOpen(false)} />}{edgeLogsOpen && <EdgeLogsDialog node={n} onClose={() => setEdgeLogsOpen(false)} />}</>
   )
 }
 
@@ -656,6 +696,17 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
               {t.common.save}
             </Button>
           </div>
+          {panel.data && (() => {
+            const state = meshControlState(panel.data.mesh_control)
+            return (
+              <div className="flex flex-col gap-1 border-t border-border-light pt-4" data-testid="mesh-control">
+                <h3 className="text-sm font-medium text-title">{t.nodes.panel.meshTitle}</h3>
+                <p className="font-desc text-xs text-description">
+                  {state === 'known' ? t.nodes.panel.meshKnown(panel.data.mesh_control!.address) : state === 'unknown' ? t.nodes.panel.meshUnknown : t.nodes.panel.meshNone}
+                </p>
+              </div>
+            )
+          })()}
           <div className="flex flex-col gap-2 border-t border-border-light pt-4">
             <h3 className="text-sm font-medium text-title">{t.nodes.panel.statusTitle}</h3>
             {panel.data && (panel.data.nodes ?? []).length === 0 ? (

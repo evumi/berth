@@ -152,10 +152,12 @@ func (h *identityHolder) get() (*Identity, *x509.Certificate) {
 	return h.id, h.leaf
 }
 
-// clientTLS verifies the panel against the panel CA from node.json. The host name is not checked:
-// the CA is private to this panel, and nodes often reach the panel by IP or mesh address that
-// the server certificate may not list.
-func (h *identityHolder) clientTLS(serverName string) *tls.Config {
+// clientTLS verifies the panel against the panel CA from node.json. Without strict the host
+// name is not checked: the CA is private to this panel, and nodes often reach the panel by an
+// address that the server certificate does not list. The control plane's mesh address is
+// dialed strict (docs/CONTROL-PLANE-OVER-MESH.md): the certificate must cover it, so a
+// different host behind that address, even one holding a panel-CA certificate, is refused.
+func (h *identityHolder) clientTLS(serverName string, strict bool) *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		ServerName: serverName,
@@ -184,6 +186,11 @@ func (h *identityHolder) clientTLS(serverName string) *tls.Config {
 			})
 			if err != nil {
 				return fmt.Errorf("panel certificate not signed by the panel CA: %w", err)
+			}
+			if strict {
+				if err := cs.PeerCertificates[0].VerifyHostname(serverName); err != nil {
+					return fmt.Errorf("panel certificate does not cover %s: %w", serverName, err)
+				}
 			}
 			return nil
 		},

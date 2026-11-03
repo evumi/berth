@@ -2,7 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -221,7 +223,7 @@ const nodeWriteCols = `id, name, status, ingress, worker, backend_ip, public_ip,
 	external_allowlist, external_allowlist_error, external_ports, public_address, edge_proxy, edge_port, capacity_reported_at,
 	arch, builder, cordoned, short_environment_dns, short_service_dns`
 
-const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at, region`
+const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at, region, ingress_phase, ingress_error`
 
 func scanNode(s scanner) (*core.Node, error) {
 	var n core.Node
@@ -233,7 +235,7 @@ func scanNode(s scanner) (*core.Node, error) {
 		&n.CPUMilli, &n.MemoryMB, &n.CertSerial, &seen, &created, &warnings,
 		&extAllow, &n.ExternalAllowlistError, &n.ExternalPorts, &n.PublicAddress, &edge, &n.EdgePort, &reported,
 		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS,
-		&offlineState, &n.OfflineError, &offlineAt, &n.Region); err != nil {
+		&offlineState, &n.OfflineError, &offlineAt, &n.Region, &n.IngressPhase, &n.IngressError); err != nil {
 		return nil, err
 	}
 	n.ExternalAllowlist = extAllow == 1
@@ -318,12 +320,12 @@ func (s *systemStore) UpdateNodeIfSerial(ctx context.Context, n *core.Node, seri
 	if err != nil {
 		return err
 	}
-	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET name = ?, status = ?, ingress = ?, backend_ip = ?, public_ip = ?,
+	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET name = ?, status = ?, backend_ip = ?, public_ip = ?,
 		mesh_relayed = ?, runsc = ?, version = ?, cpu_milli = ?, memory_mb = ?, cert_serial = ?, last_seen = ?, warnings = ?,
 		external_allowlist = ?, external_allowlist_error = ?, external_ports = ?, edge_proxy = ?, edge_port = ?, capacity_reported_at = ?,
 		arch = ?, short_environment_dns = ?, short_service_dns = ?
 		WHERE id = ? AND cert_serial = ?`,
-		n.Name, n.Status, b2i(n.Ingress), n.BackendIP, n.PublicIP, b2i(n.MeshRelayed), b2i(n.Runsc), n.Version,
+		n.Name, n.Status, n.BackendIP, n.PublicIP, b2i(n.MeshRelayed), b2i(n.Runsc), n.Version,
 		n.CPUMilli, n.MemoryMB, n.CertSerial, ts(n.LastSeen), string(wj),
 		b2i(n.ExternalAllowlist), n.ExternalAllowlistError, n.ExternalPorts, b2i(n.EdgeProxy), n.EdgePort, ts(n.CapacityReportedAt), n.Arch, b2i(n.ShortEnvironmentDNS), b2i(n.ShortServiceDNS), n.ID, serial)
 	if err != nil {
@@ -494,9 +496,36 @@ func (s *systemStore) DeleteNode(ctx context.Context, id string) error {
 		if _, err := d.q.ExecContext(ctx, `DELETE FROM node_metrics WHERE node_id = ?`, id); err != nil {
 			return err
 		}
-		_, err = d.q.ExecContext(ctx, `DELETE FROM removals WHERE node_id = ?`, id)
-		return err
+		if _, err := d.q.ExecContext(ctx, `DELETE FROM removals WHERE node_id = ?`, id); err != nil {
+			return err
+		}
+		return clearGeoDefaultNode(ctx, d, id)
 	})
+}
+
+// clearGeoDefaultNode drops a deleted node from the geo routing platform setting. Without
+// this, snapshot() keeps surfacing a 404-at-save default_node and the operator sees
+// "automatic" in the form while the draft still points at the removed node (GEO-ROUTING.md).
+func clearGeoDefaultNode(ctx context.Context, d *DB, id string) error {
+	var b []byte
+	err := d.q.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = 'geo_routing'`).Scan(&b)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var p core.GeoPlatform
+	if err := json.Unmarshal(b, &p); err != nil || p.DefaultNode != id {
+		return nil
+	}
+	p.DefaultNode = ""
+	nb, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	_, err = d.q.ExecContext(ctx, `UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'geo_routing'`, nb, ts(now()))
+	return err
 }
 
 func (s *systemStore) AllLiveInstances(ctx context.Context) ([]core.Instance, error) {

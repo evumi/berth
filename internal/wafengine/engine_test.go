@@ -1,17 +1,32 @@
 package wafengine
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/corazawaf/coraza/v3"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/wafwire"
 )
+
+func profileWithThreshold(n int) core.WAFProfile {
+	p := core.DefaultWAFPlatform()
+	p.Enabled = true
+	s := core.DefaultWAFSettings()
+	s.Production.Enabled = true
+	s.Production.Mode = "block"
+	s.AnomalyThreshold = n
+	return *core.EffectiveWAF(p, s, core.EnvProduction, nil)
+}
 
 func testProfile() core.WAFProfile {
 	p := core.DefaultWAFPlatform()
@@ -37,13 +52,32 @@ func TestInspectionAndScopedExclusions(t *testing.T) {
 	tests[len(tests)-1].name = "outside excluded prefix"
 	tests[len(tests)-1].path = "/other"
 	tests[len(tests)-1].want = "block"
+	// A prefix containing regexp metacharacters (QuoteMeta backslash-escapes them) must still
+	// suppress the rule inside the prefix and keep blocking outside it. Coraza only unescapes
+	// \" in quoted strings, so doubling backslashes (as opposed to just the quote delimiter)
+	// leaves a literal backslash in the compiled @rx and the exclusion never matches.
+	for _, prefix := range []string{"/api.v2/posts", "/api(v2)/posts"} {
+		xs := []core.WAFExclusion{{RuleID: 941100, PathPrefix: prefix, Target: "ARGS:content"}, {RuleID: 941110, PathPrefix: prefix, Target: "ARGS:content"}, {RuleID: 941160, PathPrefix: prefix, Target: "ARGS:content"}, {RuleID: 941390, PathPrefix: prefix, Target: "ARGS:content"}}
+		tests = append(tests,
+			struct {
+				name, path, query, body, mode string
+				xs                             []core.WAFExclusion
+				want                           string
+			}{name: "excluded metachar prefix " + prefix, path: prefix, query: "content=" + url.QueryEscape("<script>alert(1)</script>"), xs: xs, want: "allow"},
+			struct {
+				name, path, query, body, mode string
+				xs                             []core.WAFExclusion
+				want                           string
+			}{name: "outside metachar prefix " + prefix, path: "/other", query: "content=" + url.QueryEscape("<script>alert(1)</script>"), xs: xs, want: "block"},
+		)
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := New("test", 2)
 			p := testProfile()
 			p.Block = tt.mode != "log"
 			p.Exclusions = tt.xs
-			if err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
+			if _, err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
 				t.Fatal(err)
 			}
 			r := wafwire.Request{ProfileID: p.ID, Method: "GET", URI: tt.path, Protocol: "HTTP/1.1", Host: "example.com", ClientIP: "203.0.113.1", Headers: http.Header{"User-Agent": {"Mozilla/5.0"}, "Accept": {"text/html"}}}
@@ -68,11 +102,11 @@ func TestInspectionAndScopedExclusions(t *testing.T) {
 func TestProfileAndWorkBounds(t *testing.T) {
 	e := New("test", 1)
 	ps := make([]core.WAFProfile, wafwire.MaxProfiles+1)
-	if e.Configure(context.Background(), ps) == nil {
+	if _, err := e.Configure(context.Background(), ps); err == nil {
 		t.Fatal("unbounded profiles")
 	}
 	p := testProfile()
-	if err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
+	if _, err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
 		t.Fatal(err)
 	}
 	e.slots <- struct{}{}
@@ -82,11 +116,44 @@ func TestProfileAndWorkBounds(t *testing.T) {
 	<-e.slots
 	p2 := p
 	p2.Block = false
-	if e.Configure(context.Background(), []core.WAFProfile{p2}) == nil {
-		t.Fatal("profile identity reuse accepted")
+	// Same id, different content (a hash collision stand-in): a soft per-profile failure, not
+	// a hard error — the engine keeps serving every other profile.
+	if failed, err := e.Configure(context.Background(), []core.WAFProfile{p2}); err != nil || len(failed) != 1 {
+		t.Fatalf("profile identity reuse should be a reported failure, not accepted or a hard error: failed=%v err=%v", failed, err)
 	}
 	if _, err := e.Inspect(context.Background(), wafwire.Request{ProfileID: p.ID, URI: "/" + strings.Repeat("x", 17000)}); err == nil {
 		t.Fatal("oversized URI accepted")
+	}
+}
+
+// A caller with a deadline should wait out a brief burst above the configured concurrency
+// rather than being rejected the instant every slot is busy.
+func TestInspectWaitsForSlotWithinDeadline(t *testing.T) {
+	e := New("test", 1)
+	p := testProfile()
+	if _, err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
+		t.Fatal(err)
+	}
+	req := wafwire.Request{ProfileID: p.ID, Method: "GET", URI: "/", Protocol: "HTTP/1.1", Host: "example.com", Headers: http.Header{"User-Agent": {"Mozilla/5.0"}, "Accept": {"text/html"}}}
+
+	e.slots <- struct{}{} // occupy the only slot
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		<-e.slots // release it shortly after, well within the deadline below
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := e.Inspect(ctx, req); err != nil {
+		t.Fatalf("Inspect should have waited for the freed slot: %v", err)
+	}
+
+	// A deadline shorter than the wait must still time out rather than hang forever.
+	e.slots <- struct{}{}
+	defer func() { <-e.slots }()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel2()
+	if _, err := e.Inspect(ctx2, req); err == nil {
+		t.Fatal("Inspect should have timed out waiting for a slot")
 	}
 }
 func TestResponsePhaseAndTransactionLifecycle(t *testing.T) {
@@ -97,7 +164,7 @@ func TestResponsePhaseAndTransactionLifecycle(t *testing.T) {
 		p.ResponseHeaders = true
 		p.Paranoia = 2
 		p.Block = block
-		if err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
+		if _, err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
 			t.Fatal(err)
 		}
 		token := strings.Repeat("a", 64)
@@ -106,7 +173,7 @@ func TestResponsePhaseAndTransactionLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Profile replacement must leave the outstanding response transaction intact.
-		if err := e.Configure(context.Background(), nil); err != nil {
+		if _, err := e.Configure(context.Background(), nil); err != nil {
 			t.Fatal(err)
 		}
 		v, err := e.InspectResponse(context.Background(), wafwire.Response{ProfileID: p.ID, Transaction: token, Status: 500, Protocol: "HTTP/1.1", Headers: http.Header{"Content-Type": {"text/plain"}}})
@@ -126,7 +193,7 @@ func TestResponsePhaseAndTransactionLifecycle(t *testing.T) {
 		if _, err = e.InspectResponse(context.Background(), wafwire.Response{ProfileID: p.ID, Transaction: token, Status: 200}); err == nil {
 			t.Fatal("replayed transaction")
 		}
-		if err = e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
+		if _, err = e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err = e.Inspect(context.Background(), req); err != nil {
@@ -144,7 +211,7 @@ func TestResponseCapacityExpiryAndCancellation(t *testing.T) {
 	defer e.Close()
 	p := testProfile()
 	p.ResponseHeaders = true
-	if err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
+	if _, err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
 		t.Fatal(err)
 	}
 	request := func(token string) error {
@@ -178,5 +245,60 @@ func TestResponseCapacityExpiryAndCancellation(t *testing.T) {
 	}
 	if len(e.pending) != maxTransactions-2 {
 		t.Fatal("cancelled transaction leaked")
+	}
+}
+
+// A profile that fails to compile must not take every other profile in the same /configure
+// down with it, and must never make the HTTP call itself a non-200 (which the agent would
+// otherwise treat as a transport-level failure worth restarting the process over).
+func TestConfigurePartialFailureAppliesGoodProfiles(t *testing.T) {
+	orig := compile
+	defer func() { compile = orig }()
+
+	good := profileWithThreshold(5)
+	bad := profileWithThreshold(6)
+	// There is no real profile that passes Validate yet fails Coraza/CRS compilation, so inject
+	// the failure for exactly the "bad" profile via the test hook.
+	compile = func(p core.WAFProfile) (coraza.WAF, error) {
+		if p.ID == bad.ID {
+			return nil, errors.New("injected compile failure")
+		}
+		return orig(p)
+	}
+
+	e := New("test", 2)
+	failed, err := e.Configure(context.Background(), []core.WAFProfile{good, bad})
+	if err != nil {
+		t.Fatalf("a per-profile failure must not be a hard error: %v", err)
+	}
+	if len(failed) != 1 || failed[0].ProfileID != bad.ID {
+		t.Fatalf("failed = %+v, want exactly the bad profile", failed)
+	}
+
+	req := func(id string) wafwire.Request {
+		return wafwire.Request{ProfileID: id, Method: "GET", URI: "/", Protocol: "HTTP/1.1", Host: "example.com", Headers: http.Header{"User-Agent": {"Mozilla/5.0"}, "Accept": {"text/html"}}}
+	}
+	if v, err := e.Inspect(context.Background(), req(good.ID)); err != nil || v.Action != "allow" {
+		t.Fatalf("good profile should be active: v=%+v err=%v", v, err)
+	}
+	if _, err := e.Inspect(context.Background(), req(bad.ID)); err == nil {
+		t.Fatal("rejected profile should not be active")
+	}
+
+	// The same call over the local HTTP protocol must answer 200 with the failure in the body,
+	// not a non-200 that the agent's Client.Call would turn into a transport-level error.
+	e2 := New("test", 2)
+	body, _ := json.Marshal(wafwire.Configure{Profiles: []core.WAFProfile{good, bad}})
+	w := httptest.NewRecorder()
+	e2.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/configure", bytes.NewReader(body)))
+	if w.Code != 200 {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body)
+	}
+	var result wafwire.ConfigureResult
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Failed) != 1 || result.Failed[0].ProfileID != bad.ID {
+		t.Fatalf("response body failed = %+v, want exactly the bad profile", result.Failed)
 	}
 }

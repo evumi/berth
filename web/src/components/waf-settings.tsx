@@ -37,10 +37,10 @@ export function PlatformWAFSettings() {
   const q = useQuery({ queryKey: ['platform-waf'], queryFn: wafAPI.platform, refetchInterval: 10000 })
   if (q.isPending) return <SettingsSkeleton />
   if (q.isError) return <ErrorState error={q.error} onRetry={() => q.refetch()} />
-  return <PlatformForm view={q.data} />
+  return <PlatformForm view={q.data} updatedAt={q.dataUpdatedAt} />
 }
 
-function PlatformForm({ view }: { view: WAFPlatformView }) {
+function PlatformForm({ view, updatedAt }: { view: WAFPlatformView; updatedAt: number }) {
   const T = useT(), t = T.extensions.waf.platform, states = T.extensions.moe.state, qc = useQueryClient()
   const nodes = useQuery(queries.nodes())
   const [draft, setDraft] = React.useState(view.settings)
@@ -62,7 +62,7 @@ function PlatformForm({ view }: { view: WAFPlatformView }) {
   return <div className="flex flex-col gap-5">
     <Segmented aria-label={t.views.label} value={tab} onChange={setTab} className="self-start" options={[{ value: 'overview', label: t.views.overview }, { value: 'settings', label: t.views.settings }]} />
     {tab === 'overview' && <>
-    <WAFOverview view={view} />
+    <WAFOverview view={view} updatedAt={updatedAt} />
     <Card>
       <CardHeader className={SEC_HEAD} title={t.nodesTitle} actions={<Button type="button" size="sm" onClick={() => reinstall.mutate()} loading={reinstall.isPending}>{t.reinstall}</Button>} />
       <CardBody className={SEC_BODY}>

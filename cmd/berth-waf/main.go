@@ -35,6 +35,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "WAF requires an inherited listener and a non-root identity")
 		os.Exit(1)
 	}
+	harden()
 	f := os.NewFile(uintptr(*fd), "waf-listener")
 	ln, err := net.FileListener(f)
 	_ = f.Close()

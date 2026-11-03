@@ -32,6 +32,10 @@
 网段的对端能提供 `CF-Connecting-IP`；自定义代理单独配置网段和 IP 请求头。不信任用户传入的国家头。
 Traefik 必须保留真实对端，不要开启 `forwardedHeaders.insecure`。
 
+自定义请求头选 X-Forwarded-For 或 X-Real-IP 时，节点自己的 Traefik 要先信任配置的网段才会转发
+该请求头；Agent 会推导并持久化这份信任，变化时重建一次 Traefik（该节点有几秒停机，见 WAF.md
+"Visitor IP and Cloudflare"）。CF-Connecting-IP、True-Client-IP、Fastly-Client-IP 不需要重启。
+
 回退顺序：规则中的第一个有健康副本的地域 → 后续地域 → 默认节点上的同服务、同环境实例 →
 其他健康副本。地域内沿用现有权重。未知、私有、无效 IP 或数据库暂不可用也走默认回退；全部不健康
 返回 503。默认节点是控制节点时，指它承载的应用实例，绝不是把业务请求转给 Panel 管理接口。
@@ -67,6 +71,11 @@ Traefik 必须保留真实对端，不要开启 `forwardedHeaders.insecure`。
 
 - `GET/PUT /api/v1/platform/geo`：平台管理员；设置包含 `enabled`、`default_node`、`rules`，
   `revision` 由服务端生成。响应包含观测状态、数据库版本、节点名称及各节点进度。保存成功不等于启用成功。
+  只有 `enabled` 翻转或首次保存才会产生新的 `revision`；仅改规则或仅改默认节点会沿用原值。
+  这是刻意接受的最终一致性：已就绪的入口可能在几秒内仍按编辑前的规则服务，直到下一次路由推送
+  带上新规则，而不是让全部节点为了确认新的启用批次先整体回落到普通路由。
+- 入口的就绪上报只针对当前这条连接。任意一台入口重连（发版、重启、网络抖动）会让所有已开启
+  地域路由的服务暂时回落普通路由，直到那一台节点重新上报就绪——不只是那一台节点自己受影响。
 - `PATCH /api/v1/nodes/{node}`：新增管理员配置的 `region`；可留空，否则为字母开头、最多 32 位的小写字母、
   数字和连字符。Agent 上报不能覆盖它。
 - `GET/PUT /api/v1/orgs/{org}/services/{service}/geo`：读需组织成员，写需 member/owner，分别配置

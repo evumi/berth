@@ -187,6 +187,7 @@ const (
 	redirectMW         = "berth-redirect-https"
 	errorsMiddleware   = "berth-errors"
 	retryMiddleware    = "berth-retry"
+	compressMiddleware = "berth-compress"
 	tenantTransport    = "berth-backends"
 	nodeHeadersMW      = "berth-node-hdr"
 	robotsMW           = "berth-robots-nx"
@@ -283,7 +284,34 @@ type middleware struct {
 	ReplacePath    *replacePathMW  `yaml:"replacePath,omitempty"`
 	Errors         *errorsMW       `yaml:"errors,omitempty"`
 	Retry          *retryMW        `yaml:"retry,omitempty"`
+	Compress       *compressMW     `yaml:"compress,omitempty"`
 }
+
+// compressMW is Traefik v3's response compression (gzip/Brotli/zstd, chosen by the client's
+// Accept-Encoding). It is attached to every router this package renders for a tenant host, an
+// edge-fronted host and the panel itself, ordered after the headers middleware and before retry
+// (render's tenantMiddleware/pageRouter/edge-router call sites) so it compresses the one response
+// that is actually settled on, not an individual retried attempt. It only ever rewrites the
+// Traefik-to-client leg of a response; the agent's loopback hop to the Edge proxy or the
+// application (where WAF inspects the plain body) is untouched (ARCHITECTURE.md §6).
+type compressMW struct {
+	Encodings            []string `yaml:"encodings"`
+	MinResponseBodyBytes int      `yaml:"minResponseBodyBytes"`
+	// ExcludedContentTypes only adds to Traefik's own defaults (grpc is hardcoded, never
+	// compressed, regardless of this list): text/event-stream must stay uncompressed too, or
+	// Traefik buffers it and breaks streaming.
+	ExcludedContentTypes []string `yaml:"excludedContentTypes,omitempty"`
+}
+
+// CompressionEnabled: every router this package renders carries the compress middleware, so
+// an ingress node that holds the table compresses responses (the edge overview reports it).
+const CompressionEnabled = true
+
+var compressSettings = middleware{Compress: &compressMW{
+	Encodings:            []string{"zstd", "br", "gzip"},
+	MinResponseBodyBytes: 1024,
+	ExcludedContentTypes: []string{"text/event-stream", "application/grpc"},
+}}
 
 // retryMW is attached only to GET/HEAD routes: no response does not prove that a write
 // never reached the application.
@@ -408,6 +436,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		Status: []string{"502", "504"}, Service: panelService, Query: errorpage.Prefix + "{status}",
 	}}
 	d.HTTP.Middlewares[robotsMW] = middleware{Headers: &headersMW{CustomResponseHeaders: map[string]string{"X-Robots-Tag": "noindex"}}}
+	d.HTTP.Middlewares[compressMiddleware] = compressSettings
 	if opt.NodeTag != "" {
 		d.HTTP.Middlewares[nodeHeadersMW] = middleware{Headers: &headersMW{CustomResponseHeaders: map[string]string{
 			"X-Berth-Id": errorpage.ID(opt.NodeTag, "", ""),
@@ -436,6 +465,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		d.HTTP.Routers["berth-panel"] = router{
 			EntryPoints: []string{"websecure"}, Rule: strings.Join(rules, " || "),
 			Priority: 1 << 30, Service: panelService, TLS: &struct{}{},
+			// The panel is ordinary HTTP content (the SPA, JSON API) with no WAF/edge path to
+			// keep plain, so it gets the same compression as a tenant host.
+			Middlewares: []string{compressMiddleware},
 		}
 	}
 
@@ -521,7 +553,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		if dm.StorageBucket != "" {
 			// The panel's narrow anonymous object proxy enforces bucket-only reads even on
 			// older ingress agents. It preserves object paths and streams response bodies.
-			d.HTTP.Routers[name] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{}}
+			d.HTTP.Routers[name] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{}, Middlewares: []string{compressMiddleware}}
 			continue
 		}
 		if _, ok := in.Edge.host(dm.ID); ok && opt.NoEdge {
@@ -542,7 +574,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				ae = newEdge(in.Edge)
 			}
 			h := &agentpb.EdgeHost{Host: host, OrgId: dm.OrgID, EnvId: dm.EnvironmentID, ServiceId: dm.ServiceID,
-				Protected: eh.Protected, Toolbar: eh.Toolbar, ForwardUser: eh.ForwardUser, Deployment: eh.Deployment}
+				Protected: eh.Protected, Toolbar: eh.Toolbar, ForwardUser: eh.ForwardUser, CacheOff: eh.CacheOff, Deployment: eh.Deployment}
 			if eh.Geo != nil {
 				h.GeoProfileJson, _ = json.Marshal(eh.Geo)
 			}
@@ -582,7 +614,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			ae.Hosts = append(ae.Hosts, h)
 			r := router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: EdgeService, TLS: &struct{}{}}
 			if noindex {
-				r.Middlewares = []string{robotsMW}
+				r.Middlewares = []string{robotsMW, compressMiddleware}
+			} else {
+				r.Middlewares = []string{compressMiddleware}
 			}
 			d.HTTP.Routers[name] = r
 			continue
@@ -590,6 +624,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		if !live && in.Sleeping[dm.EnvironmentID] {
 			d.HTTP.Routers[WakeRouterPrefix+safe(dm.ID)] = router{
 				EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{},
+				Middlewares: []string{compressMiddleware},
 			}
 			continue
 		}
@@ -601,15 +636,18 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			d.HTTP.Routers[NotReadyRouterPrefix+safe(dm.ID)] = pageRouter(d, opt, errorpage.DeploymentNotReady, hostRule(host), 0)
 			continue
 		}
+		hdr := tenantMiddleware(d, opt, dm.ServiceID, dm.EnvironmentID, deployOf[k], noindex)
 		rt := router{
 			EntryPoints: []string{"websecure"}, Rule: hostRule(host), TLS: &struct{}{},
 			Service:     ServiceName(dm.ServiceID, dm.EnvironmentID),
-			Middlewares: []string{errorsMiddleware, tenantMiddleware(d, opt, dm.ServiceID, dm.EnvironmentID, deployOf[k], noindex)},
+			Middlewares: []string{errorsMiddleware, hdr, compressMiddleware},
 		}
 		d.HTTP.Routers[name] = rt
 		read := rt
 		read.Rule += " && (Method(`GET`) || Method(`HEAD`))"
-		read.Middlewares = []string{errorsMiddleware, retryMiddleware, tenantMiddleware(d, opt, dm.ServiceID, dm.EnvironmentID, deployOf[k], noindex)}
+		// compress sits after the headers middleware and before retry, so it compresses the one
+		// response retry settles on rather than running again per retried attempt.
+		read.Middlewares = []string{errorsMiddleware, hdr, compressMiddleware, retryMiddleware}
 		d.HTTP.Routers[name+"-read"] = read
 	}
 
@@ -814,6 +852,7 @@ func pageRouter(d doc, opt Options, k errorpage.Kind, rule string, priority int)
 	if opt.NodeTag != "" {
 		r.Middlewares = append(r.Middlewares, nodeHeadersMW)
 	}
+	r.Middlewares = append(r.Middlewares, compressMiddleware)
 	return r
 }
 

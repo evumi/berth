@@ -1,0 +1,607 @@
+package edge
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net/http"
+	"net/http/httputil"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/errorpage"
+)
+
+// CacheHeader says what the cache did with a response (docs/EDGE-CACHE.md "Observability").
+const CacheHeader = "X-Berth-Cache"
+
+const (
+	cacheHit         = "HIT"
+	cacheMiss        = "MISS"
+	cacheStale       = "STALE"
+	cacheRevalidated = "REVALIDATED"
+	cacheBypass      = "BYPASS"
+)
+
+// cacheSIEDefault is stale-if-error when the response did not say.
+const cacheSIEDefault = 60 * time.Second
+
+// cacheRevalidateTimeout bounds a background revalidation.
+const cacheRevalidateTimeout = 30 * time.Second
+
+// cacheRevalidateMax bounds the background revalidations in flight at once (each holds a
+// goroutine and an origin connection); past it a stale entry is served without one and the
+// next request for the key tries again.
+const cacheRevalidateMax = 32
+
+// edgeCache is the response cache of one edge: the store, singleflight, counters.
+type edgeCache struct {
+	st      *cacheStore
+	enabled atomic.Bool
+	now     func() time.Time
+	log     *slog.Logger
+
+	fmu     sync.Mutex
+	flights map[string]*cacheFlight
+	// revalidating holds one token per background revalidation in flight.
+	revalidating chan struct{}
+
+	hits, misses, stale, revalidated, bypass atomic.Int64
+
+	hmu   sync.Mutex
+	hosts map[string]*hostCounters
+}
+
+type hostCounters struct{ hits, misses atomic.Int64 }
+
+// cacheFlight is one in-progress origin fetch other requests for the same key wait for.
+// decided closes as soon as the leader knows whether the response will be stored (its
+// headers, or a body that outgrew the limit), so followers of an uncacheable or streaming
+// response fetch on their own instead of waiting for its end; done closes with the entry.
+type cacheFlight struct {
+	decided   chan struct{}
+	willStore bool
+	once      sync.Once
+	done      chan struct{}
+	entry     *cacheEntry // nil: the response was not stored
+}
+
+func (f *cacheFlight) decide(store bool) {
+	f.once.Do(func() {
+		f.willStore = store
+		close(f.decided)
+	})
+}
+
+func newEdgeCache(dir string, log *slog.Logger, now func() time.Time) *edgeCache {
+	c := &edgeCache{st: newCacheStore(dir, log), now: now, log: log, flights: map[string]*cacheFlight{}, hosts: map[string]*hostCounters{},
+		revalidating: make(chan struct{}, cacheRevalidateMax)}
+	c.enabled.Store(true)
+	c.st.load()
+	return c
+}
+
+// Upper bounds the agent holds the platform setting to, whatever the panel sent (the same
+// maxima core.EdgeCachePlatform.Validate enforces): a value past them would let the cache
+// take the node's memory or disk.
+const (
+	cacheMemoryMax    = int64(65536) << 20
+	cacheDiskMax      = int64(1<<20) << 20
+	cacheMaxObjectMax = int64(256) << 20
+)
+
+// configure applies the platform settings from ApplyEdge (nil: defaults).
+func (c *edgeCache) configure(cfg *agentpb.EdgeCacheConfig) {
+	mem, disk, obj := int64(cacheMemoryDefault), int64(cacheDiskDefault), int64(cacheMaxObjectDefault)
+	enabled := true
+	if cfg != nil {
+		enabled = cfg.GetEnabled()
+		if v := cfg.GetMemoryMb(); v > 0 {
+			mem = min(int64(v)<<20, cacheMemoryMax)
+		}
+		switch v := cfg.GetDiskMb(); {
+		case v > 0:
+			disk = min(int64(v)<<20, cacheDiskMax)
+		case v < 0:
+			disk = 0
+		}
+		if v := cfg.GetMaxObjectMb(); v > 0 {
+			obj = min(int64(v)<<20, cacheMaxObjectMax)
+		}
+	}
+	c.enabled.Store(enabled)
+	if !enabled {
+		c.st.purgeAll()
+	}
+	c.st.configure(mem, disk, obj)
+}
+
+// sync follows a table change: hosts that left, changed deployment, went to sleep or turned
+// the cache off lose their entries; purges not run before are executed; host counters follow
+// the table.
+func (c *edgeCache) sync(t *table, prevPurged map[string]bool, purges []*agentpb.EdgePurge) {
+	n := c.st.purge(func(e *cacheEntry) bool {
+		h := t.hosts[e.host]
+		return h != nil && h.cache && e.deploy == deploymentOf(h)
+	})
+	for _, p := range purges {
+		if prevPurged[p.GetId()] {
+			continue
+		}
+		host := hostOnly(p.GetHost())
+		if p.GetPrefix() == "" {
+			n += c.st.purgeHost(host)
+		} else {
+			n += c.st.purgePrefix(host, p.GetPrefix())
+		}
+	}
+	if n > 0 {
+		c.log.Info("edge cache: entries purged", "count", n)
+	}
+	c.hmu.Lock()
+	for h := range c.hosts {
+		if t.hosts[h] == nil {
+			delete(c.hosts, h)
+		}
+	}
+	c.hmu.Unlock()
+}
+
+func (c *edgeCache) host(host string) *hostCounters {
+	c.hmu.Lock()
+	defer c.hmu.Unlock()
+	h := c.hosts[host]
+	if h == nil {
+		h = &hostCounters{}
+		c.hosts[host] = h
+	}
+	return h
+}
+
+func (c *edgeCache) count(host, result string) {
+	hc := c.host(host)
+	switch result {
+	case cacheHit:
+		c.hits.Add(1)
+		hc.hits.Add(1)
+	case cacheStale:
+		c.stale.Add(1)
+		hc.hits.Add(1)
+	case cacheRevalidated:
+		c.revalidated.Add(1)
+		hc.hits.Add(1)
+	case cacheMiss:
+		c.misses.Add(1)
+		hc.misses.Add(1)
+	default:
+		c.bypass.Add(1)
+	}
+}
+
+// Status is EdgeStatus.cache for Hello and Heartbeat.
+func (c *edgeCache) status() *agentpb.EdgeCacheStatus {
+	st := c.st.stats()
+	out := &agentpb.EdgeCacheStatus{Enabled: c.enabled.Load(), Hits: c.hits.Load(), Misses: c.misses.Load(), Stale: c.stale.Load(), Revalidated: c.revalidated.Load(),
+		Bypass: c.bypass.Load(), MemoryBytes: st.memBytes, DiskBytes: st.diskBytes, Entries: int64(st.memEntries + st.diskEntries), Evictions: st.evictions}
+	c.hmu.Lock()
+	for h, hc := range c.hosts {
+		out.Hosts = append(out.Hosts, &agentpb.EdgeCacheHost{Host: h, Hits: hc.hits.Load(), Misses: hc.misses.Load()})
+	}
+	c.hmu.Unlock()
+	sort.Slice(out.Hosts, func(i, j int) bool { return out.Hosts[i].Host < out.Hosts[j].Host })
+	return out
+}
+
+// writeMetrics writes the Prometheus text exposition.
+func (c *edgeCache) writeMetrics(w http.ResponseWriter) {
+	st := c.st.stats()
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	fmt.Fprintln(w, "# HELP edge_cache_requests_total Requests by cache result.")
+	fmt.Fprintln(w, "# TYPE edge_cache_requests_total counter")
+	for _, r := range []struct {
+		name string
+		v    int64
+	}{{"hit", c.hits.Load()}, {"miss", c.misses.Load()}, {"stale", c.stale.Load()}, {"revalidated", c.revalidated.Load()}, {"bypass", c.bypass.Load()}} {
+		fmt.Fprintf(w, "edge_cache_requests_total{result=%q} %d\n", r.name, r.v)
+	}
+	fmt.Fprintln(w, "# HELP edge_cache_bytes Bytes held per tier.")
+	fmt.Fprintln(w, "# TYPE edge_cache_bytes gauge")
+	fmt.Fprintf(w, "edge_cache_bytes{tier=\"memory\"} %d\nedge_cache_bytes{tier=\"disk\"} %d\n", st.memBytes, st.diskBytes)
+	fmt.Fprintln(w, "# HELP edge_cache_entries Entries held per tier.")
+	fmt.Fprintln(w, "# TYPE edge_cache_entries gauge")
+	fmt.Fprintf(w, "edge_cache_entries{tier=\"memory\"} %d\nedge_cache_entries{tier=\"disk\"} %d\n", st.memEntries, st.diskEntries)
+	fmt.Fprintln(w, "# HELP edge_cache_evictions_total Entries evicted to stay within the tier limits.")
+	fmt.Fprintln(w, "# TYPE edge_cache_evictions_total counter")
+	fmt.Fprintf(w, "edge_cache_evictions_total %d\n", st.evictions)
+}
+
+// join returns the flight for key, and whether the caller leads it (must call finish).
+func (c *edgeCache) join(key string) (*cacheFlight, bool) {
+	c.fmu.Lock()
+	defer c.fmu.Unlock()
+	if f := c.flights[key]; f != nil {
+		return f, false
+	}
+	f := &cacheFlight{decided: make(chan struct{}), done: make(chan struct{})}
+	c.flights[key] = f
+	return f, true
+}
+
+func (c *edgeCache) finish(key string, f *cacheFlight, e *cacheEntry) {
+	c.fmu.Lock()
+	if c.flights[key] == f {
+		delete(c.flights, key)
+	}
+	c.fmu.Unlock()
+	f.entry = e
+	f.decide(e != nil)
+	close(f.done)
+}
+
+// cacheAction is what the writer does with an origin response once its status is known.
+type cacheAction int
+
+const (
+	actPass    cacheAction = iota // to the client, not stored
+	actTee                        // to the client and into the store
+	actDiscard                    // dropped; the caller answers from the store instead
+)
+
+// cacheWriter sits between the reverse proxy and the client. decide runs at WriteHeader with
+// the response headers; in tee mode the body is also buffered (up to limit) for the store.
+// w is nil for a background revalidation (nothing goes to a client).
+type cacheWriter struct {
+	w        http.ResponseWriter
+	hdr      http.Header
+	decide   func(status int, h http.Header) cacheAction
+	flight   *cacheFlight // told when the store decision is known (nil: none waiting)
+	limit    int64
+	act      cacheAction
+	wrote    bool
+	status   int
+	buf      []byte
+	overflow bool
+}
+
+func newCacheWriter(w http.ResponseWriter, limit int64, flight *cacheFlight, decide func(int, http.Header) cacheAction) *cacheWriter {
+	hdr := http.Header{}
+	if w != nil {
+		hdr = w.Header().Clone()
+	}
+	return &cacheWriter{w: w, hdr: hdr, limit: limit, flight: flight, decide: decide}
+}
+
+func (cw *cacheWriter) Header() http.Header { return cw.hdr }
+
+func (cw *cacheWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 {
+		if cw.w != nil {
+			cw.w.WriteHeader(code)
+		}
+		return
+	}
+	if cw.wrote {
+		return
+	}
+	cw.wrote, cw.status = true, code
+	cw.act = cw.decide(code, cw.hdr)
+	if cw.flight != nil && cw.act != actTee {
+		cw.flight.decide(false)
+	}
+	if cw.act == actDiscard || cw.w == nil {
+		return
+	}
+	dst := cw.w.Header()
+	clear(dst)
+	maps.Copy(dst, cw.hdr)
+	cw.w.WriteHeader(code)
+}
+
+func (cw *cacheWriter) Write(p []byte) (int, error) {
+	if !cw.wrote {
+		cw.WriteHeader(http.StatusOK)
+	}
+	if cw.act == actTee && !cw.overflow {
+		if int64(len(cw.buf)+len(p)) > cw.limit {
+			cw.overflow, cw.buf = true, nil
+			if cw.flight != nil {
+				cw.flight.decide(false)
+			}
+		} else {
+			cw.buf = append(cw.buf, p...)
+		}
+	}
+	if cw.act == actDiscard || cw.w == nil {
+		return len(p), nil
+	}
+	return cw.w.Write(p)
+}
+
+func (cw *cacheWriter) Flush() {
+	if cw.wrote && cw.act != actDiscard && cw.w != nil {
+		_ = http.NewResponseController(cw.w).Flush()
+	}
+}
+
+// Unwrap lets ResponseController reach the client connection (upgrades hijack it).
+func (cw *cacheWriter) Unwrap() http.ResponseWriter { return cw.w }
+
+// stored says whether a complete body was buffered for the store.
+func (cw *cacheWriter) stored() bool { return cw.wrote && cw.act == actTee && !cw.overflow }
+
+// cacheApplies: the host's responses may be cached at all.
+func (s *Server) cacheApplies(e *hostEntry) bool {
+	return s.cache != nil && s.cache.enabled.Load() && e.cache
+}
+
+// serveCached answers r from the cache, or through the origin with the result stored
+// (docs/EDGE-CACHE.md "Freshness").
+func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntry, v *visitor, rid string) {
+	c := s.cache
+	host := hostOnly(r.Host)
+	if !requestCacheable(r) {
+		c.count(host, cacheBypass)
+		w.Header().Set(CacheHeader, cacheBypass)
+		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
+		return
+	}
+	deploy := deploymentOf(e)
+	key := cacheKey(host, deploy, http.MethodGet, r.URL.EscapedPath(), r.URL.RawQuery)
+	now := s.cfg.Now()
+	ent := c.st.lookup(key, r.Header)
+	if ent != nil && !acceptsEncoding(r, ent.encoding) {
+		ent = nil
+	}
+	if ent != nil && !requestNoCache(r) {
+		age := ent.age(now)
+		switch {
+		case age < ent.ttl:
+			if s.serveEntry(w, r, ent, cacheHit, rid) {
+				return
+			}
+		case age < ent.ttl+ent.swr:
+			if s.serveEntry(w, r, ent, cacheStale, rid) {
+				s.revalidateAsync(r, e, key, ent, rid)
+				return
+			}
+		}
+	}
+	f, lead := c.join(key)
+	if !lead {
+		select {
+		case <-f.decided:
+		case <-r.Context().Done():
+			return
+		}
+		if f.willStore {
+			select {
+			case <-f.done:
+			case <-r.Context().Done():
+				return
+			}
+			if fe := f.entry; fe != nil && slicesEqual(varyValues(r.Header, fe.vary), fe.varyVals) && acceptsEncoding(r, fe.encoding) {
+				if s.serveEntry(w, r, fe, cacheHit, rid) {
+					return
+				}
+			}
+		}
+		f = nil
+	}
+	if !lead {
+		s.fetch(w, r, e, v, rid, key, ent, nil)
+		return
+	}
+	// Deferred: the reverse proxy panics with http.ErrAbortHandler when the client goes away
+	// mid-body (or the origin's body breaks), and a flight nobody finishes would hold every
+	// later request for the key until its own context ends.
+	var stored *cacheEntry
+	defer func() { c.finish(key, f, stored) }()
+	stored = s.fetch(w, r, e, v, rid, key, ent, f)
+}
+
+// fetch goes to the origin for r, conditionally when ent has validators, and stores a
+// cacheable answer. A 304 refreshes ent; an origin failure inside stale-if-error serves ent.
+// It returns what was stored (nil: nothing).
+func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *visitor, rid, key string, ent *cacheEntry, f *cacheFlight) *cacheEntry {
+	c := s.cache
+	host := hostOnly(r.Host)
+	out := r
+	// conditional: the origin request carries the entry's validators, so a 304 answers them.
+	// Without them a 304 answers the client's own If-None-Match / If-Modified-Since and says
+	// nothing about the entry; it passes through.
+	conditional := ent != nil && (ent.etag != "" || ent.lastMod != "")
+	if conditional {
+		out = r.Clone(r.Context())
+		out.Header.Del("If-None-Match")
+		out.Header.Del("If-Modified-Since")
+		if ent.etag != "" {
+			out.Header.Set("If-None-Match", ent.etag)
+		}
+		if ent.lastMod != "" {
+			out.Header.Set("If-Modified-Since", ent.lastMod)
+		}
+	}
+	start := s.cfg.Now()
+	var params cacheParams
+	var respTime time.Time // when the origin's headers arrived (RFC 9111 response_time)
+	verdict := cacheMiss
+	_, _, maxObject := c.st.limits()
+	cw := newCacheWriter(w, maxObject, f, func(status int, h http.Header) cacheAction {
+		now := s.cfg.Now()
+		respTime = now
+		if ent != nil {
+			switch {
+			case status == http.StatusNotModified && conditional:
+				verdict = cacheRevalidated
+				return actDiscard
+			case status >= 500:
+				sie := ent.sie
+				if sie < 0 {
+					sie = cacheSIEDefault
+				}
+				if ent.age(now) < ent.ttl+sie { // RFC 5861 §4: staleness up to stale-if-error
+					verdict = cacheStale
+					return actDiscard
+				}
+			}
+		}
+		if e.toolbar != nil && isHTML(h) {
+			verdict = cacheBypass // injected output is never stored
+		}
+		h.Set(CacheHeader, verdict)
+		if r.Method != http.MethodGet || verdict == cacheBypass {
+			return actPass
+		}
+		p, ok := responsePolicy(status, h, start, now)
+		if !ok {
+			return actPass
+		}
+		if cl, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64); err == nil && cl > maxObject {
+			return actPass
+		}
+		params = p
+		return actTee
+	})
+	s.reverseProxy(out, e, v, rid).ServeHTTP(cw, s.withPool(out, e))
+	switch {
+	case !cw.wrote:
+		return nil // nothing was written (client gone)
+	case cw.act == actDiscard && verdict == cacheRevalidated:
+		h := refreshedHeader(ent.header, storedHeader(cw.hdr))
+		p, ok := responsePolicy(ent.status, h, start, respTime)
+		if !ok {
+			// The 304's headers make the entry unstorable (private, no-store, a Set-Cookie):
+			// it goes, and the client gets the origin's own answer.
+			c.st.purge(func(x *cacheEntry) bool { return x.key != ent.key })
+			if w != nil {
+				s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
+			}
+			return nil
+		}
+		ent = c.st.refresh(ent, h, respTime, p)
+		if s.serveEntry(w, r, ent, cacheRevalidated, rid) {
+			return ent
+		}
+		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e)) // the entry vanished: plain
+		return nil
+	case cw.act == actDiscard:
+		if s.serveEntry(w, r, ent, cacheStale, rid) {
+			return nil
+		}
+		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
+		return nil
+	case cw.stored():
+		ne := &cacheEntry{primary: key, host: host, deploy: deploymentOf(e), path: r.URL.EscapedPath(), status: cw.status, header: storedHeader(cw.hdr), body: cw.buf,
+			storedAt: respTime, initAge: params.initAge, ttl: params.ttl, swr: params.swr, sie: params.sie, vary: params.vary, varyVals: varyValues(r.Header, params.vary),
+			encoding: params.encoding, etag: params.etag, lastMod: params.lastMod}
+		ne.header.Set("Content-Length", strconv.Itoa(len(ne.body)))
+		if w != nil {
+			c.count(host, verdict)
+		}
+		if c.st.put(ne) {
+			return ne
+		}
+		return nil
+	default:
+		if w != nil {
+			c.count(host, verdict)
+		}
+		if ent != nil && r.Method == http.MethodGet && cw.status != http.StatusNotModified && cw.status < 500 {
+			// A full response that was not stored supersedes the entry (RFC 9111 §4.3.3): it
+			// is not served stale any more.
+			c.st.purge(func(x *cacheEntry) bool { return x.key != ent.key })
+		}
+		return nil
+	}
+}
+
+// revalidateAsync refreshes ent in the background; one at a time per key, cacheRevalidateMax
+// at once in all.
+func (s *Server) revalidateAsync(r *http.Request, e *hostEntry, key string, ent *cacheEntry, rid string) {
+	c := s.cache
+	f, lead := c.join(key)
+	if !lead {
+		return
+	}
+	select {
+	case c.revalidating <- struct{}{}:
+	default:
+		c.finish(key, f, nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), cacheRevalidateKey{}, true), cacheRevalidateTimeout)
+	req := r.Clone(ctx)
+	req.Body, req.Header = http.NoBody, r.Header.Clone()
+	go func() {
+		defer func() { <-c.revalidating }()
+		defer cancel()
+		c.finish(key, f, s.fetch(nil, req, e, nil, rid, key, ent, f))
+	}()
+}
+
+// cacheRevalidateKey marks a background revalidation: no client, so the WAF response phase
+// (which needs the request's inspection state) is skipped for it.
+type cacheRevalidateKey struct{}
+
+// serveEntry writes ent to the client: its stored headers (Date included), Age for now, a
+// fresh X-Berth-Id for this request (the entry's deployment is the host's current one by
+// key construction) and X-Berth-Cache; a 304 for a matching conditional request; no body for
+// HEAD. false: the body is gone, nothing was written.
+func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEntry, result, rid string) bool {
+	if w == nil {
+		return true
+	}
+	host := hostOnly(r.Host)
+	var body io.ReadCloser
+	if r.Method == http.MethodGet && !notModified(r, ent) {
+		var err error
+		if body, err = s.cache.st.open(ent); err != nil {
+			s.cache.st.purge(func(x *cacheEntry) bool { return x.key != ent.key })
+			return false
+		}
+		defer body.Close()
+	}
+	s.cache.count(host, result)
+	h := w.Header()
+	age := strconv.FormatInt(int64(ent.age(s.cfg.Now())/time.Second), 10)
+	if notModified(r, ent) {
+		for _, k := range notModifiedHeaders {
+			if v := ent.header.Values(k); len(v) > 0 {
+				h[k] = append([]string(nil), v...)
+			}
+		}
+		h.Set("Age", age)
+		h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
+		h.Set(CacheHeader, result)
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	maps.Copy(h, ent.header.Clone())
+	h.Set("Age", age)
+	h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
+	h.Set(CacheHeader, result)
+	w.WriteHeader(ent.status)
+	if body != nil {
+		_, _ = io.Copy(w, body)
+	}
+	return true
+}
+
+// withPool attaches the host's pool and geo choice to the request's context.
+func (s *Server) withPool(r *http.Request, e *hostEntry) *http.Request {
+	ctx := context.WithValue(r.Context(), poolKey{}, e.pool)
+	if e.geo != nil && !e.cfg.GetWake() {
+		ctx = context.WithValue(ctx, geoChoiceKey{}, s.geoChoice(r, e.geo))
+	}
+	return r.WithContext(ctx)
+}
+
+var _ http.Flusher = (*cacheWriter)(nil)
+var _ = (*httputil.ReverseProxy)(nil)

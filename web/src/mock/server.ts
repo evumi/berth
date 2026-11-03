@@ -1,4 +1,6 @@
 import { installGeoMock } from './geo'
+import { installEdgeCacheMock } from './edge-cache'
+import { installEdgeOverviewMock } from './edge-overview'
 import { installWAFMock } from './waf'
 import { installMoeMock } from './moe'
 import { isClusteredDatabase } from '@/lib/database-cluster'
@@ -101,8 +103,10 @@ const on = (method: string, pattern: string, h: Handler) =>
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installAccountsMock(on, platformAdmin)
 installCliAuthMock(on, platformAdmin, ME)
-installGeoMock(on)
-installWAFMock(on)
+installGeoMock(on, flag)
+installEdgeCacheMock(on, () => platformAdmin)
+installEdgeOverviewMock(on, () => platformAdmin)
+installWAFMock(on, flag)
 installMoeMock(on)
 
 let idSeq = 1000
@@ -1826,6 +1830,46 @@ on('GET', '/nodes', () => {
   const now = Math.floor(Date.now() / 60e3) * 60e3
   return list(F.nodes.map((n) => ({ ...n, memory: nodeMemoryAt(n, now, Math.round(now / 60e3)) })))
 })
+const ingressReadyAt = new Map<string, number>()
+// ?ingress=ok (default) finishes normally. 'activating-error' sticks in the activating phase
+// with a transient ingress_error (the UI shows it as a retrying note, not a failure). 'failed'
+// goes straight to the terminal failed phase with an error (the UI shows the danger callout).
+const ingressMode = flag('ingress', 'ok')
+function mockIngressView(nodeID: string, checked = false) {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const n = F.nodes.find(n => n.id === nodeID)
+  if (!n) return err(404, 'not_found', 'node not found')
+  if (n.ingress_phase === 'preparing' && Date.now() > (ingressReadyAt.get(n.id) ?? Infinity)) {
+    if (ingressMode === 'activating-error') {
+      n.ingress = true
+      n.ingress_phase = 'activating'
+      n.ingress_error = 'agent: commit acknowledgement timed out; retrying'
+    } else if (ingressMode === 'failed') {
+      n.ingress = false
+      n.ingress_phase = 'failed'
+      n.ingress_error = 'public Traefik has not confirmed routes; retry'
+    } else {
+      n.ingress = true
+      n.ingress_phase = 'ready'
+    }
+  }
+  const records = n.ingress_phase === 'ready' ? [
+    { host: 'berth.example.com', kind: 'panel', state: checked ? 'points_to_node' : 'unchecked' },
+    { host: '*.harbor.preview.example.com', kind: 'preview', state: checked ? 'other_target' : 'unchecked' },
+    { host: 'shop.example.com', kind: 'service', state: checked ? 'cloudflare_proxy' : 'unchecked' },
+  ].map(r => ({ ...r, type: 'A', value: '203.0.113.20', addresses: checked ? [r.state === 'cloudflare_proxy' ? '104.16.1.1' : r.state === 'other_target' ? '203.0.113.10' : '203.0.113.20'] : [], check_command: `dig +short '${r.host.replace('*.', 'berth-check-123.')}' A`, cloudflare_command: 'curl --fail-with-body -X POST "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records"' })) : []
+  return json(200, { node: n, supported: n.status === 'online', records })
+}
+on('GET', '/nodes/:n/ingress', (m) => mockIngressView(m[1]!))
+on('POST', '/nodes/:n/ingress/dns-check', (m) => mockIngressView(m[1]!, true))
+on('POST', '/nodes/:n/ingress', (m) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
+  const n = F.nodes.find(n => n.id === m[1])
+  if (!n) return err(404, 'not_found', 'node not found')
+  if (n.ingress || (n.ingress_phase && n.ingress_phase !== 'failed')) return err(409, 'conflict', 'already preparing')
+  n.ingress_phase = 'preparing'; n.ingress_error = ''; ingressReadyAt.set(n.id, Date.now() + 2500)
+  return json(202, { state: 'preparing' })
+})
 const edgeLogHistory = new Map<string, {id:number;at:string;level:string;message:string}[]>()
 on('GET', '/nodes/:n/edge-logs', (m, _b, url) => {
   if (!platformAdmin) return err(403, 'forbidden', 'platform admin required')
@@ -1918,7 +1962,9 @@ const panelEndpointsView = () => ({
   endpoints: panelEndpoints,
   nodes: F.nodes
     .filter((n) => n.status === 'online')
-    .map((n) => ({ node_id: n.id, supported: n.version >= '0.4.2', endpoints: agentEndpoints[n.id] ?? [] })),
+    .map((n) => ({ node_id: n.id, supported: n.version >= '0.4.2', endpoints: agentEndpoints[n.id] ?? [],
+      mesh_control_supported: n.version >= '0.4.2', mesh_control: n.version >= '0.4.2' ? '100.64.0.1:7001' : '' })),
+  mesh_control: { configured: true, address: '100.64.0.1:7001' },
 })
 on('GET', '/nodes/panel-endpoints', () => platformAdmin ? json(200, panelEndpointsView()) : err(403, 'forbidden', 'platform admin required'))
 on('PUT', '/nodes/panel-endpoints', (_m, b) => {

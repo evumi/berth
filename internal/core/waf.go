@@ -110,6 +110,26 @@ type WAFPluginStatus struct {
 	Failures    uint64 `json:"failures"`
 	Dropped     uint64 `json:"dropped"`
 	Isolated    bool   `json:"isolated"`
+	// Blocked24h is the number of blocks in the last 24 hours (a rolling window the agent
+	// keeps, docs/EDGE-OVERVIEW.md) and Profiles the number of profiles the node holds. Both
+	// nil: an older agent that reports neither.
+	Blocked24h *uint64 `json:"blocked_24h,omitempty"`
+	Profiles   *int    `json:"profiles,omitempty"`
+	// DroppedProfiles lists profile ids beyond this node's 32-active-profile capacity: their
+	// hosts stay routed under their declared failure policy but are not inspected on this node.
+	// Populated by the edge, not the plugin process, so it is set at the call site, not here.
+	DroppedProfiles []string `json:"dropped_profiles,omitempty"`
+	// RejectedProfiles lists the most recent /configure's per-profile failures (invalid
+	// configuration, not a process crash): their hosts use their failure policy, but the
+	// process itself was never restarted over this, since restarting would not fix bad data.
+	RejectedProfiles []WAFConfigureFailure `json:"rejected_profiles,omitempty"`
+}
+
+// WAFConfigureFailure is one profile rejected by /configure. It never causes the plugin
+// process to be restarted: the process is fine, the profile's compiled configuration was not.
+type WAFConfigureFailure struct {
+	ProfileID string `json:"profile_id"`
+	Reason    string `json:"reason"`
 }
 
 func DefaultWAFPlatform() WAFPlatform {

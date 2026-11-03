@@ -36,9 +36,17 @@ type fixture struct {
 	seen    []*http.Request // requests the app received
 	app     http.Handler
 	backend *httptest.Server
+	// hostCfg is the host as last applied (cache tests re-apply it with changes).
+	hostCfg *agentpb.EdgeHost
 }
 
 func newFixture(t *testing.T, app http.Handler, mod func(*agentpb.EdgeHost)) *fixture {
+	t.Helper()
+	return newFixtureCfg(t, app, mod, nil)
+}
+
+// newFixtureCfg is newFixture with a hook on the edge's Config (cache tests set a disk dir).
+func newFixtureCfg(t *testing.T, app http.Handler, mod func(*agentpb.EdgeHost), cfgMod func(*Config)) *fixture {
 	t.Helper()
 	f := &fixture{t: t, now: time.Unix(1_800_000_000, 0), app: app}
 	f.backend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,13 +57,18 @@ func newFixture(t *testing.T, app http.Handler, mod func(*agentpb.EdgeHost)) *fi
 	}))
 	t.Cleanup(f.backend.Close)
 	_, f.priv, _ = ed25519.GenerateKey(rand.Reader)
-	f.edge = New(Config{Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return f.now }})
+	cfg := Config{Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return f.now }}
+	if cfgMod != nil {
+		cfgMod(&cfg)
+	}
+	f.edge = New(cfg)
 	h := &agentpb.EdgeHost{Host: host, OrgId: "org_a", EnvId: "env_1", ServiceId: "svc_web", Protected: true, Toolbar: true,
 		Backends:   []*agentpb.EdgeBackend{{Url: f.backend.URL}},
 		Deployment: &agentpb.EdgeDeployment{EnvName: "pr-1", EnvKind: "preview", Branch: "feat", CommitSha: "abc1234", Status: "live", OpenUrl: "https://panel.example.com/o/org_a/services/svc_web?env=env_1", PrUrl: "javascript:alert(1)"}}
 	if mod != nil {
 		mod(h)
 	}
+	f.hostCfg = h
 	f.apply(&agentpb.ApplyEdge{Version: "0000000000000001-a", Hosts: []*agentpb.EdgeHost{h}, GatePublicKeys: [][]byte{f.priv.Public().(ed25519.PublicKey)},
 		PanelUrl: "https://panel.example.com"})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

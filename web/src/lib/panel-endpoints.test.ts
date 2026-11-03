@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentEndpointState, isValidPanelEndpoint, sameEndpoints } from './panel-endpoints'
+import { agentEndpointState, isValidPanelEndpoint, meshControlState, sameEndpoints } from './panel-endpoints'
 import type { PanelEndpointNodeStatus } from './types'
 
 describe('isValidPanelEndpoint', () => {
@@ -51,5 +51,14 @@ describe('sameEndpoints', () => {
     expect(sameEndpoints([], [])).toBe(true)
     expect(sameEndpoints(['a:1'], ['a:1'])).toBe(true)
     expect(sameEndpoints(['a:1'], ['a:2'])).toBe(false)
+  })
+})
+
+describe('meshControlState', () => {
+  it('tells no mesh, a panel host outside the mesh and a known address apart', () => {
+    expect(meshControlState(undefined)).toBe('none')
+    expect(meshControlState({ configured: false, address: '' })).toBe('none')
+    expect(meshControlState({ configured: true, address: '' })).toBe('unknown')
+    expect(meshControlState({ configured: true, address: '100.64.0.1:7001' })).toBe('known')
   })
 })

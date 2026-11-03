@@ -616,6 +616,13 @@ func (r *Refresher) dropDisconnected(ctx context.Context, results map[string]err
 		if err == nil || errors.Is(err, ErrUnconfirmed) || slices.ContainsFunc(cur, func(n core.Node) bool { return n.ID == id }) {
 			continue
 		}
+		// A node being promoted to ingress (preparing...verifying) is never in IngressNodes
+		// (Ingress is set only after verification), but it is online and expected to confirm
+		// routes; a real push failure there must reach the promotion manager, not be excused as
+		// a disconnect.
+		if n, e := r.store.System().Node(ctx, id); e == nil && n.PreparingIngress() {
+			continue
+		}
 		r.log.Info("ingress node disconnected during a route push; it gets the routes when it reconnects", "node", id, "err", err)
 		delete(results, id)
 		r.resetDegraded(ctx, id)

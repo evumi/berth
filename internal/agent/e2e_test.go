@@ -395,7 +395,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 	if stored, err := openPanelEndpoints(dir, addr); err != nil {
 		t.Fatal(err)
-	} else if got, _ := stored.dialList(); !slices.Equal(got, []string{closed, addr}) {
+	} else if got, _, _ := stored.dialList(false); !slices.Equal(got, []string{closed, addr}) {
 		t.Fatalf("stored endpoints %q", got)
 	}
 
