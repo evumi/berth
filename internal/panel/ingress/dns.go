@@ -278,8 +278,11 @@ func verifyIngress(ctx context.Context, cli *http.Client, host, nodeID string) e
 		return errors.New("public HTTPS probe failed; check port 443, the node address and panel certificate, then retry")
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusNotFound || !strings.HasPrefix(res.Header.Get("X-Berth-Id"), errorpage.NodeTag(nodeID)+"::") {
-		return errors.New("public HTTPS did not reach this node's prepared routes; check mesh connectivity and retry")
+	if !strings.HasPrefix(res.Header.Get("X-Berth-Id"), errorpage.NodeTag(nodeID)+"::") {
+		return fmt.Errorf("public HTTPS reached an unexpected route or node (HTTP %d); check the node's public IP and Traefik routes", res.StatusCode)
+	}
+	if res.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("public HTTPS reached this node, but its panel relay returned HTTP %d; check that panel HTTP listens on the control node's mesh IP and is reachable from this node", res.StatusCode)
 	}
 	req, _ = http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/api/v1/healthz", nil)
 	health, err := cli.Do(req)

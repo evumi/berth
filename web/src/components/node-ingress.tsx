@@ -1,3 +1,6 @@
+import { Check } from 'lucide-react'
+import { cn } from '@/lib/utils'
+import { groupIngressDNS } from '@/lib/ingress-dns'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { request } from '@/lib/api'
 import { qk } from '@/lib/queries'
@@ -5,7 +8,7 @@ import type { BerthNode } from '@/lib/types'
 import { useIngressText } from '@/i18n/ingress'
 import { useT } from '@/i18n'
 import { toastError } from './shell'
-import { Button } from './ui/button'
+import { Button, Spinner } from './ui/button'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout } from './ui/feedback'
 import { Badge } from './ui/badge'
@@ -51,15 +54,30 @@ export function NodeIngressDialog({
     queryKey: key,
     queryFn: ({ signal }) => request<IngressView>(path, { signal }),
     refetchInterval: (q) => {
-      const phase = q.state.data?.node.ingress_phase
+      const phase = q.state.data?.node.ingress_phase ?? node.ingress_phase
       return phase && !['ready', 'failed'].includes(phase) ? 2000 : false
     },
+    refetchOnWindowFocus: false,
   })
   const start = useMutation({
     mutationFn: () => request(path, { method: 'POST', body: {} }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: key })
-      void qc.invalidateQueries({ queryKey: qk.nodes })
+    onSuccess: async () => {
+      qc.setQueryData<IngressView>(key, (previous) =>
+        previous
+          ? {
+              ...previous,
+              node: {
+                ...previous.node,
+                ingress_phase: 'preparing',
+                ingress_error: '',
+              },
+            }
+          : previous,
+      )
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: key }),
+        qc.invalidateQueries({ queryKey: qk.nodes }),
+      ])
     },
     onError: (e) => toastError(common, e),
   })
@@ -71,7 +89,8 @@ export function NodeIngressDialog({
   })
   const data = view.data,
     phase = data?.node.ingress_phase ?? '',
-    busy = !!phase && !['ready', 'failed'].includes(phase)
+    busy = start.isPending || (!!phase && !['ready', 'failed'].includes(phase)),
+    currentStage = stages.indexOf(phase)
   const close = () => {
     void qc.invalidateQueries({ queryKey: qk.nodes })
     onClose()
@@ -85,7 +104,7 @@ export function NodeIngressDialog({
       >
         <div className="flex max-h-[65vh] flex-col gap-5 overflow-y-auto pr-1">
           {view.isPending && (
-            <p className="text-sm text-muted-foreground">{t.loading}</p>
+            <p className="text-sm text-subtitle">{t.loading}</p>
           )}
           {view.isError && (
             <Callout tone="danger">
@@ -100,36 +119,75 @@ export function NodeIngressDialog({
               {!data.supported && !data.node.ingress && (
                 <Callout tone="warn">{t.unsupported}</Callout>
               )}
-              {phase === 'rolling_back' && (
-                <Callout tone="warn">{t.phases.rolling_back}</Callout>
+              {busy && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-xl border border-border bg-secondary px-4 py-3"
+                >
+                  <div className="flex items-center gap-2 text-sm font-medium text-title">
+                    <Spinner className="shrink-0 motion-reduce:animate-none" />
+                    {t.phases[phase] ?? t.phases.preparing}
+                    {currentStage >= 0 && (
+                      <span className="ml-auto shrink-0 text-xs tabular-nums text-subtitle">
+                        {currentStage + 1} / {stages.length}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-2 text-xs text-subtitle">{t.background}</p>
+                </div>
               )}
-              {phase && (
-                <ol className="flex flex-col gap-2 text-sm">
-                  {stages.map((stage, i) => (
-                    <li key={stage} className="flex items-center gap-3">
-                      <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-muted text-xs">
-                        {i + 1}
-                      </span>
-                      <span
-                        className={
-                          stage === phase
-                            ? 'font-semibold'
-                            : 'text-muted-foreground'
-                        }
+              {currentStage >= 0 && (
+                <ol
+                  aria-label={t.progress}
+                  className="flex flex-col gap-1 text-sm"
+                >
+                  {stages.map((stage, i) => {
+                    const done = i < currentStage || phase === 'ready'
+                    const active = stage === phase && !done
+                    return (
+                      <li
+                        key={stage}
+                        aria-current={active ? 'step' : undefined}
+                        className="flex items-center gap-3 py-2"
                       >
-                        {t.phases[stage]}
-                      </span>
-                      {stage === phase && (
-                        <Badge tone={phase === 'ready' ? 'ok' : 'neutral'}>
-                          {phase === 'ready' ? '✓' : '…'}
-                        </Badge>
-                      )}
-                    </li>
-                  ))}
+                        <span
+                          className={cn(
+                            'flex size-6 shrink-0 items-center justify-center rounded-full text-xs',
+                            done
+                              ? 'bg-success-bg text-success-fg'
+                              : active
+                                ? 'bg-primary text-on-primary'
+                                : 'bg-secondary text-disabled',
+                          )}
+                        >
+                          {done ? (
+                            <Check className="size-3.5" aria-hidden />
+                          ) : (
+                            i + 1
+                          )}
+                        </span>
+                        <span
+                          className={cn(
+                            active
+                              ? 'font-medium text-title'
+                              : done
+                                ? 'text-subtitle'
+                                : 'text-disabled',
+                          )}
+                        >
+                          {t.phases[stage]}
+                        </span>
+                        <span className="ml-auto shrink-0 text-xs text-subtitle">
+                          {done ? t.completed : active ? t.running : t.pending}
+                        </span>
+                      </li>
+                    )
+                  })}
                 </ol>
               )}
               {phase !== 'failed' && data.node.ingress_error && (
-                <p className="text-xs text-muted-foreground">
+                <p className="text-xs text-subtitle">
                   {t.retrying}: {data.node.ingress_error}
                 </p>
               )}
@@ -150,9 +208,13 @@ export function NodeIngressDialog({
                       {t.check}
                     </Button>
                   </div>
-                  <p className="text-sm text-muted-foreground">{t.hint}</p>
-                  {data.records.map((record) => (
-                    <div key={record.host} className="rounded-xl border p-4">
+                  <p className="text-sm text-subtitle">{t.hint}</p>
+                  {groupIngressDNS(data.records).map(({ record, covered }) => (
+                    <div
+                      key={record.host}
+                      data-testid="ingress-dns-record"
+                      className="rounded-xl border p-4"
+                    >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="break-all font-medium">
                           {record.host}
@@ -169,12 +231,54 @@ export function NodeIngressDialog({
                         {record.type} → {record.value}
                       </p>
                       {record.addresses.length > 0 && (
-                        <p className="mt-1 break-all text-xs text-muted-foreground">
+                        <p className="mt-1 break-all text-xs text-subtitle">
                           {record.addresses.join(', ')}
                         </p>
                       )}
+                      {covered.length > 0 && (
+                        <details className="mt-3 rounded-lg bg-secondary px-3 py-2 text-sm">
+                          <summary className="cursor-pointer text-subtitle">
+                            {t.covered} · {covered.length}
+                          </summary>
+                          <p className="mt-2 text-xs text-subtitle">
+                            {t.coveredHint}
+                          </p>
+                          <ul className="mt-3 space-y-2">
+                            {covered.map((child) => (
+                              <li
+                                key={child.host}
+                                className="flex flex-wrap items-center justify-between gap-2"
+                              >
+                                <span className="min-w-0 break-all">
+                                  {child.host}
+                                </span>
+                                <Badge
+                                  tone={
+                                    child.state === 'points_to_node'
+                                      ? 'ok'
+                                      : ['missing', 'other_target'].includes(
+                                            child.state,
+                                          )
+                                        ? 'warn'
+                                        : 'neutral'
+                                  }
+                                >
+                                  {t.states[child.state]}
+                                </Badge>
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
+                      )}
+                      {covered.some((child) =>
+                        ['missing', 'other_target'].includes(child.state),
+                      ) && (
+                        <p className="mt-2 text-xs text-warning-fg">
+                          {t.coveredMismatch}
+                        </p>
+                      )}
                       <details className="mt-3 text-sm">
-                        <summary className="cursor-pointer text-muted-foreground">
+                        <summary className="cursor-pointer text-subtitle">
                           {t.commands}
                         </summary>
                         <div className="mt-3 space-y-3">
@@ -182,9 +286,7 @@ export function NodeIngressDialog({
                             code={record.check_command}
                             language="bash"
                           />
-                          <p className="text-xs text-muted-foreground">
-                            {t.cfHint}
-                          </p>
+                          <p className="text-xs text-subtitle">{t.cfHint}</p>
                           <CodeBlock
                             label={t.cf}
                             code={record.cloudflare_command}
@@ -208,10 +310,10 @@ export function NodeIngressDialog({
           {data && !data.node.ingress && (
             <Button
               disabled={busy || !data.supported || !!data.node.offline_state}
-              loading={start.isPending}
+              loading={busy}
               onClick={() => start.mutate()}
             >
-              {phase === 'failed' ? t.retry : t.start}
+              {busy ? t.running : phase === 'failed' ? t.retry : t.start}
             </Button>
           )}
         </div>

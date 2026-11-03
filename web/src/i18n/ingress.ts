@@ -5,6 +5,12 @@ const zh = {
   description:
     '保留现有服务和 Worker 角色，为此节点增加公网入口。准备完成前，请勿把 DNS 指向此节点。',
   start: '准备入口',
+  progress: '入口准备进度',
+  running: '进行中',
+  completed: '已完成',
+  pending: '待执行',
+  background:
+    '准备在后台继续，关闭窗口不会中断。首次安装和插件下载可能需要几分钟。',
   retry: '重新准备',
   retrying: '重试中',
   close: '关闭',
@@ -24,10 +30,15 @@ const zh = {
     ready: '入口已就绪，可以配置 DNS',
     failed: '准备失败',
   } as Record<string, string>,
-  dns: '需要配置的 DNS 记录',
+  dns: 'DNS 配置建议',
+  covered: '可由此泛域名覆盖的域名',
+  coveredHint:
+    '通常无需逐条添加这些域名。已有独立记录会优先于泛域名生效；若要切换到此节点，请修改对应记录。检测 DNS 时仍会逐个核对实际解析。',
+  coveredMismatch:
+    '部分域名未解析到此节点，请展开核对；仅在计划切换这些域名时修改 DNS。',
   type: '类型',
   value: '目标地址',
-  hint: '在 DNS 服务商添加下列记录，保留仍在使用的旧入口。独立域名记录会覆盖泛域名，需要逐一核对。无需把所有域名切到此节点。',
+  hint: '只配置希望通过此节点访问的域名。优先使用下列泛域名，无需重复添加其覆盖的应用域名；未被覆盖的面板域名、自定义域名按需单独配置。已有记录请修改，不要重复添加。',
   proxy:
     'Cloudflare 橙云会隐藏源站 IP，检测到代理不代表源站已指向此节点。请在 Cloudflare 核对记录内容，并使用 Full (strict)。',
   migration:
@@ -50,6 +61,12 @@ const en: typeof zh = {
   description:
     'Keep existing services and the Worker role while adding a public ingress. Do not point DNS here until preparation completes.',
   start: 'Prepare ingress',
+  progress: 'Ingress preparation progress',
+  running: 'In progress',
+  completed: 'Completed',
+  pending: 'Pending',
+  background:
+    'Preparation continues in the background if you close this window. Initial installation and plugin downloads may take a few minutes.',
   retry: 'Retry preparation',
   retrying: 'Retrying',
   close: 'Close',
@@ -69,10 +86,15 @@ const en: typeof zh = {
     ready: 'Ingress ready — configure DNS',
     failed: 'Preparation failed',
   },
-  dns: 'DNS records to configure',
+  dns: 'DNS configuration suggestions',
+  covered: 'Hostnames this wildcard can cover',
+  coveredHint:
+    'These hostnames usually need no separate records. Existing explicit records take precedence; update them if moving these hostnames here. Check DNS still verifies each hostname individually.',
+  coveredMismatch:
+    'Some hostnames do not resolve to this node. Expand to review; change DNS only for hostnames you intend to move.',
   type: 'Type',
   value: 'Target address',
-  hint: 'Add these records at your DNS provider and retain existing entrances still in use. Explicit hostname records override wildcards; check each one. You do not have to move every hostname here.',
+  hint: 'Configure only the hostnames you want to serve through this node. Prefer the suggested wildcards without adding duplicate application records. Configure uncovered panel and custom domains separately as needed. Edit existing records instead of adding duplicates.',
   proxy:
     'Cloudflare orange cloud hides origin addresses. Detecting a proxy does not verify the origin. Check each record’s content in Cloudflare and use Full (strict).',
   migration:

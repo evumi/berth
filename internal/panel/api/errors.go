@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
+	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/templates"
 )
 
@@ -99,6 +100,8 @@ func mapError(err error) *Error {
 	var amb certs.ErrAmbiguousProvider
 	var sno certs.ErrSharedNameNotOwned
 	switch {
+	case errors.Is(err, routing.ErrPanelLoopback):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: routing.ErrPanelLoopback.Error()}
 	case errors.As(err, &amb):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeAmbiguousProvider, Message: amb.Error(), Candidates: amb.Candidates}
 	case errors.As(err, &npz):

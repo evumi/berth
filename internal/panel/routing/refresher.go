@@ -31,6 +31,9 @@ import (
 // catches up; callers decide whether that blocks them.
 var ErrUnconfirmed = errors.New("Traefik has not confirmed the new routes yet")
 
+// ErrPanelLoopback is safe to show to an administrator preparing a remote ingress.
+var ErrPanelLoopback = errors.New("panel HTTP is only reachable on loopback; configure berth-panel --http with the control node's mesh IP and HTTP port before preparing a remote ingress")
+
 // Sender delivers one command to a node's agent and waits for its result.
 type Sender interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
@@ -255,6 +258,18 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 }
 
 func (r *Refresher) control(n core.Node) bool { return r.isControl == nil || r.isControl(n) }
+
+// CheckIngressBackend rejects a control-node-only origin before a remote worker
+// installs anything or opens ports. Loopback on that worker is not this panel.
+func (r *Refresher) CheckIngressBackend(ctx context.Context, n core.Node) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	backend := r.remoteOptions(ctx).PanelBackend
+	if !r.control(n) && isLoopbackURL(backend) {
+		return fmt.Errorf("%w: %w", ErrPanelLoopback, core.ErrInvalid)
+	}
+	return nil
+}
 
 // remoteOptions are the options of ingress nodes other than the control node: the panel over
 // the mesh, no passthrough routes (Headscale and its STUN port live on the control node).

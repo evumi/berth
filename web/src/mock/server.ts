@@ -1855,7 +1855,8 @@ function mockIngressView(nodeID: string, checked = false) {
   }
   const records = n.ingress_phase === 'ready' ? [
     { host: 'berth.example.com', kind: 'panel', state: checked ? 'points_to_node' : 'unchecked' },
-    { host: '*.harbor.preview.example.com', kind: 'preview', state: checked ? 'other_target' : 'unchecked' },
+    { host: '*.harbor.preview.example.com', kind: 'preview', state: checked ? 'points_to_node' : 'unchecked' },
+    { host: 'evumi-production.harbor.preview.example.com', kind: 'service', state: checked ? 'other_target' : 'unchecked' },
     { host: 'shop.example.com', kind: 'service', state: checked ? 'cloudflare_proxy' : 'unchecked' },
   ].map(r => ({ ...r, type: 'A', value: '203.0.113.20', addresses: checked ? [r.state === 'cloudflare_proxy' ? '104.16.1.1' : r.state === 'other_target' ? '203.0.113.10' : '203.0.113.20'] : [], check_command: `dig +short '${r.host.replace('*.', 'berth-check-123.')}' A`, cloudflare_command: 'curl --fail-with-body -X POST "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records"' })) : []
   return json(200, { node: n, supported: n.status === 'online', records })

@@ -37,6 +37,7 @@ type Config struct {
 	Geo         *georouting.Manager
 	MeshSync    func(context.Context) error
 	RefreshNode func(context.Context, string) error
+	Preflight   func(context.Context, core.Node) error
 	Changed     func()
 	PanelHosts  func() []string
 	ProbeHost   func() string
@@ -71,6 +72,11 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 	}
 	if _, err = targetIP(*n); err != nil {
 		return err
+	}
+	if m.c.Preflight != nil {
+		if err := m.c.Preflight(ctx, *n); err != nil {
+			return err
+		}
 	}
 	// The probe host is what public verification dials by IP with SNI/Host set to it
 	// (Manager.probe); it must be a real DNS name the panel's ACME certificate covers, one of
@@ -233,6 +239,11 @@ func (m *Manager) promote(ctx context.Context, id string) (result error) {
 			_ = m.rollback(rctx, id, result.Error())
 		}
 	}()
+	if m.c.Preflight != nil {
+		if err := m.c.Preflight(ctx, *original); err != nil {
+			return err
+		}
+	}
 	if err := m.phase(ctx, id, "preparing"); err != nil {
 		return err
 	}

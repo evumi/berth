@@ -613,3 +613,24 @@ func TestActivationRetryBudgetRollsBack(t *testing.T) {
 		t.Fatal("did not close the public listener on rollback")
 	}
 }
+
+func TestPreflightRejectsBeforePreparingAndClosesResumedProbe(t *testing.T) {
+	m, st, a := fixture(t)
+	ctx := context.Background()
+	m.c.Preflight = func(context.Context, core.Node) error { return core.ErrInvalid }
+	if err := m.Start(ctx, "worker"); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("start: %v", err)
+	}
+	n, _ := st.System().Node(ctx, "worker")
+	if n.IngressPhase != "" || len(a.commands) != 0 {
+		t.Fatal("invalid preflight started preparation")
+	}
+	_ = st.System().SetNodeIngressPhase(ctx, "worker", "", "verifying", "")
+	if err := m.promote(ctx, "worker"); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("resume: %v", err)
+	}
+	n, _ = st.System().Node(ctx, "worker")
+	if n.IngressPhase != "failed" || !reflect.DeepEqual(a.commands, []string{"reset"}) {
+		t.Fatalf("public probe left open: %+v %v", n, a.commands)
+	}
+}

@@ -2525,7 +2525,9 @@ responses are `Cache-Control: no-store`. Paths have the `/api/v1` prefix.
 Nodes add `ingress_phase` and `ingress_error`. Phases are preparing, plugins, routes, opening,
 verifying, activating, rolling_back, ready, failed; unset means no promotion. Existing ingress, pending promotion or
 offline intent returns 409 on start; unsupported/disconnected agents or a missing public
-node IP return 422. A DNS-name public-address override can use the Agent-reported public IP. Ordinary node PATCH cannot set ingress. Failures retain the node and
+node IP return 422. A remote candidate whose rendered panel HTTP origin is loopback-only
+also returns 422 before preparation; configure the panel listener on its mesh address first.
+A DNS-name public-address override can use the Agent-reported public IP. Ordinary node PATCH cannot set ingress. Failures retain the node and
 its workloads; restarting a panel resumes pending preparation/activation/rollback. A retry rechecks every stage.
 Temporary public listeners have a container-enforced two-minute lifetime and do not restart.
 Only publicly verified nodes enter `activating` (ordinary ingress route maintenance), then
@@ -2533,7 +2535,11 @@ commit and route confirmation complete `ready`. Failed public probes return to p
 
 `records` is empty until ready. It includes panel names, preview wildcards and deployed public
 HTTP service domains (including independent overrides); TCP database domains are excluded.
-Each record has `host`, `kind`, `type` (A/AAAA), `value`, `state`, `addresses`, `check_command`,
+The console groups direct application hostnames under a suggested wildcard with the same
+type and target, rather than suggesting duplicate records. Each hostname is still checked
+individually to detect explicit-record overrides; this grouping does not prove wildcard
+coverage in the DNS provider. Uncovered panel/custom domains remain separate, optional
+suggestions. Each record has `host`, `kind`, `type` (A/AAAA), `value`, `state`, `addresses`, `check_command`,
 and `cloudflare_command`. Commands contain only public metadata and shell environment variable
 placeholders, never saved DNS credentials. The Cloudflare example creates a new DNS-only record;
 existing records must be edited rather than duplicated. DNS states are `unchecked`, `missing`,

@@ -738,6 +738,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(errors.New("ingress upgrade unavailable"), nil)
 		}
 		if c.ConfigureIngress.GetReset_() {
+			d.ingressRoutesReady = false
 			if err := d.ingress.reset(ctx); err != nil {
 				return fail(err, nil)
 			}
@@ -751,15 +752,17 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 				return fail(err, nil)
 			}
 		}
-		restart, err := d.ingress.configure(ctx, c.ConfigureIngress.Public, c.ConfigureIngress.Commit)
+		if !c.ConfigureIngress.Public {
+			d.ingressRoutesReady = false
+		}
+		_, err := d.ingress.configure(ctx, c.ConfigureIngress.Public, c.ConfigureIngress.Commit)
 		if err != nil {
 			return fail(err, nil)
 		}
-		// A retry after fixing a listener conflict must restart the stopped components too.
+		// Rollback removes the marker, but the current process keeps its listeners.
+		// Recreating that marker must not restart a healthy process after it confirms
+		// the retry's routes: opening would then reach a new, unprepared dispatcher.
 		if !c.ConfigureIngress.Public && (d.ingressListenersReady == nil || !d.ingressListenersReady()) {
-			restart = true
-		}
-		if restart {
 			d.updater.restartSoon()
 		}
 		return ok()

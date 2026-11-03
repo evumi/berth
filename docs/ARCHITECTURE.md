@@ -3645,6 +3645,10 @@ marker enables Edge, relay and plugin managers after an agent-only restart. Exis
 containers continue running. Configured API/metrics/Edge/relay endpoints must be loopback;
 occupied ports or an existing container without this node's promotion ownership label fail.
 Retries never replace arbitrary containers or re-enroll a node.
+Preparation rejects a remote candidate before installation when its rendered panel origin
+is loopback-only; the operator must expose panel HTTP on the control node's mesh address.
+A retry recreating a removed preparation marker reuses healthy Edge/relay listeners instead
+of scheduling another Agent restart, and clears the old route confirmation before proceeding.
 
 Preparing nodes receive mesh ingress permissions but remain outside scheduled ingress sets.
 WAF/JavaScript reconciliation includes candidates; geographic readiness continues to count

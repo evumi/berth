@@ -67,6 +67,7 @@ func TestIngressNeverReplacesUnownedContainer(t *testing.T) {
 		t.Fatal("persisted ingress without successful preparation")
 	}
 }
+
 // TestIngressResetRemovesContainerAndMarker reproduces the leftover state after a failed
 // promotion: the agent had already written its durable ingress-enabled marker (on the first
 // successful "prepare") and created its owned Traefik container, but the panel never reached
@@ -164,5 +165,34 @@ func TestTraefikArgsHTTP3OnlyOnCommittedPublicListener(t *testing.T) {
 		if !strings.Contains(cmd, "--entrypoints.websecure.address="+tc.listen+":443") {
 			t.Fatalf("mode %s: missing websecure address: %v", tc.mode, args)
 		}
+	}
+}
+
+// A failed public probe removes the marker but leaves healthy Edge/relay listeners.
+// Retrying must recreate the marker without a delayed restart erasing fresh routes.
+func TestIngressRetryDoesNotRestartHealthyListeners(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"Id": "prepared", "Config": map[string]any{"Labels": map[string]string{ingressOwner: "n", ingressOwner + ".mode": "private"}}, "State": map[string]any{"Running": true}})
+	}))
+	defer srv.Close()
+	cli, err := client.New(client.WithHost(srv.URL), client.WithAPIVersion("1.51"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	cfg := Config{DataDir: t.TempDir()}
+	cfg.defaults()
+	d := &dispatcher{
+		log: slog.Default(), ingress: &ingressSetup{cli: cli, cfg: cfg, node: "n"},
+		ingressListenersReady: func() bool { return true }, ingressRoutesReady: true,
+		// No updater: scheduling an unnecessary restart panics, as the old retry did.
+	}
+	r := d.execute(context.Background(), "retry", &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_ConfigureIngress{ConfigureIngress: &agentpb.ConfigureIngress{}}})
+	if !r.Ok || !ingressPrepared(cfg.DataDir) {
+		t.Fatalf("retry: %+v", r)
+	}
+	if d.ingressRoutesReady {
+		t.Fatal("retry retained the previous container's route confirmation")
 	}
 }

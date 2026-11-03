@@ -50,3 +50,15 @@ func TestVerifyIngressRejectsUnhealthyRelay(t *testing.T) {
 		t.Fatal("accepted a non-200 panel relay health check")
 	}
 }
+
+func TestVerifyIngressDistinguishesRelayFailureFromWrongNode(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Berth-Id", errorpage.NodeTag("worker")+"::")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	err := verifyIngress(context.Background(), srv.Client(), strings.TrimPrefix(srv.URL, "https://"), "worker")
+	if err == nil || !strings.Contains(err.Error(), "panel relay returned HTTP 503") {
+		t.Fatalf("lost relay diagnosis: %v", err)
+	}
+}
