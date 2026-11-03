@@ -1227,7 +1227,8 @@ and `internal/agent/eastwest` (proxies, iptables).
   what lets the flow through. The agent stores the address next to the pushed list, dials it
   with a **strict** TLS config (chain to the pinned CA and `VerifyHostname` of the mesh IP;
   public addresses keep the chain-only check) and, while its stream is not on it, probes:
-  mesh joined, control node an online tailscale peer, TCP + strict TLS within 5 s (a timeout
+  mesh joined, tailscaled Running with the control address in Self (a colocated panel/agent)
+  or an online peer, TCP + strict TLS within 5 s (a timeout
   reads as "no route or the ACL denies it"), gRPC READY; then it opens a second stream, sends
   Hello and waits for the panel's `HelloAck` on it. The registry replaces the node's
   connection on the new Hello and cancels the old stream, which is why no offline mark and no

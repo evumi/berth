@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/agentsrv"
@@ -252,6 +253,60 @@ func joinedMesh(t *testing.T, dir, ip string) {
 	}
 }
 
+func TestMeshControlAcceptsSelfAndChecksPeers(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		self    string
+		host    string
+		running bool
+		peers   map[string]bool
+		wantErr string
+	}{
+		{name: "panel on this node", self: "100.64.0.1", host: "100.64.0.1", running: true},
+		{name: "local IPv6", self: "fd7a:115c:a1e0::1", host: "fd7a:115c:a1e0::1", running: true},
+		{name: "local backend stopped", self: "100.64.0.1", host: "100.64.0.1", wantErr: "tailscale is NeedsLogin"},
+		{name: "remote online", self: "100.64.0.2", host: "100.64.0.1", running: true, peers: map[string]bool{"100.64.0.1": true}},
+		{name: "remote offline", self: "100.64.0.2", host: "100.64.0.1", running: true, peers: map[string]bool{"100.64.0.1": false}, wantErr: "is offline"},
+		{name: "remote absent", self: "100.64.0.2", host: "100.64.0.1", running: true, wantErr: "not a tailscale peer"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := &meshCLI{self: tt.self, running: tt.running, peers: tt.peers}
+			a := &agent{mesh: &meshNode{joiner: &mesh.Joiner{Exec: cli}}}
+			err := a.meshPeerOnline(context.Background(), tt.host)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("got %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestControlSwitchesToLocalMeshAddress(t *testing.T) {
+	public, meshLn := listenLoopback(t, "127.0.0.1"), listenLoopback(t, "127.0.0.1")
+	p := newMeshPanel(t, memstore.New(), t.TempDir(), public, meshLn)
+	dir := t.TempDir()
+	joinedMesh(t, dir, "127.0.0.1")
+	// tailscaled reports the local address in Self, never in Peer; Self.Online is omitted.
+	cli := &meshCLI{running: true, self: "127.0.0.1"}
+	nodeID, _ := runMeshAgent(t, p, dir, cli, nil)
+	p.waitHello(10 * time.Second)
+	p.announce(meshLn.Addr().String())
+	p.waitControl("switch to local mesh address", nodeID, func(st agentsrv.ControlStatus) bool {
+		return st.DialAddr == meshLn.Addr().String() && st.SwitchError == ""
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if r, err := p.srv.Registry().Send(ctx, nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Ping{Ping: &agentpb.Ping{}}}); err != nil || !r.GetOk() {
+		t.Fatalf("ping over local mesh stream: %v %v", r, err)
+	}
+	if p.gone.Load() != 0 {
+		t.Fatalf("node went offline %d times", p.gone.Load())
+	}
+}
+
 // First enrollment over the public entrance, the mesh becomes ready, the panel announces its
 // mesh address and the agent moves the stream there without the node ever going offline; a
 // deployment command in flight across the switch completes once and is not duplicated.
@@ -368,14 +423,18 @@ func TestControlSwitchFailuresKeepPublicStream(t *testing.T) {
 		}
 	}()
 	p.announce(hole.Addr().String())
-	st = p.waitControl("ACL timeout reported", nodeID, func(st agentsrv.ControlStatus) bool { return strings.Contains(st.SwitchError, "timed out (no mesh route, or the ACL denies it)") })
+	st = p.waitControl("ACL timeout reported", nodeID, func(st agentsrv.ControlStatus) bool {
+		return strings.Contains(st.SwitchError, "timed out (no mesh route, or the ACL denies it)")
+	})
 	if st.DialAddr != public.Addr().String() {
 		t.Fatalf("stream moved: %+v", st)
 	}
 	// Nothing listens there.
 	closed := unusedLocalAddr(t)
 	p.announce(closed)
-	st = p.waitControl("refused reported", nodeID, func(st agentsrv.ControlStatus) bool { return strings.Contains(st.SwitchError, closed) && strings.Contains(st.SwitchError, "tls") })
+	st = p.waitControl("refused reported", nodeID, func(st agentsrv.ControlStatus) bool {
+		return strings.Contains(st.SwitchError, closed) && strings.Contains(st.SwitchError, "tls")
+	})
 
 	// A host behind the mesh address with a panel-CA certificate that does not cover it (an
 	// old panel's certificate, or something else entirely) is refused by the strict check.
@@ -399,7 +458,9 @@ func TestControlSwitchFailuresKeepPublicStream(t *testing.T) {
 		}
 	}()
 	p.announce(other.Addr().String())
-	st = p.waitControl("certificate mismatch reported", nodeID, func(st agentsrv.ControlStatus) bool { return strings.Contains(st.SwitchError, "does not cover 127.0.0.3") })
+	st = p.waitControl("certificate mismatch reported", nodeID, func(st agentsrv.ControlStatus) bool {
+		return strings.Contains(st.SwitchError, "does not cover 127.0.0.3")
+	})
 	if st.DialAddr != public.Addr().String() || p.gone.Load() != 0 {
 		t.Fatalf("stream moved or node went offline: %+v %d", st, p.gone.Load())
 	}

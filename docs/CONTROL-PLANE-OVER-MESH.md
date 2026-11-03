@@ -53,7 +53,9 @@ needed for first enrollment.
 - While the live stream is not on the mesh address and a mesh address is known, a prober runs
   in the session:
   1. mesh joined and the tailnet IP known (`meshNode`), else "mesh not joined";
-  2. `tailscale status`: backend Running and the control IP is an online peer, else
+  2. `tailscale status`: backend Running and the control IP belongs to `Self` (a colocated
+     panel/agent) or an online peer. Local readiness uses the backend state, not
+     `Self.Online`; local addresses still pass every TCP, TLS and gRPC check below. Otherwise,
      "control node is not a tailscale peer" / "offline" (routing);
   3. TCP + strict TLS handshake to the mesh address with a 5 s timeout: a timeout means
      routing or the ACL (tailscaled drops denied flows); a handshake error names the
@@ -126,7 +128,8 @@ needed for first enrollment.
 - Covered (`internal/agent/meshcontrol_test.go`, `internal/panel/agentsrv/meshcontrol_test.go`):
   a real agentsrv panel on two loopback addresses, a real agent with a fake `tailscale` CLI;
   first enrollment → join → switch; a deployment in flight across the switch (runs once);
-  peer offline / unknown peer / TCP timeout (ACL) / refused / certificate without the SAN each
+  colocated panel/agent with the control address in Self only; peer offline / unknown peer /
+  TCP timeout (ACL) / refused / certificate without the SAN each
   reported and the public stream kept; the ack-only takeover race; agent restart, panel
   restart, control address move, public port closed; old agent Hello; certificate SAN and
   stored address across a panel restart; the policy rule.

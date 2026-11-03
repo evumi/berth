@@ -182,7 +182,7 @@ func (a *agent) meshProber(ctx context.Context, cur func() string, requests chan
 var errNotInMesh = errors.New("mesh: this node has no mesh address yet")
 
 // verifyMeshControl checks the private path before any stream moves: this node is in the
-// mesh, the control node is an online tailscale peer (routing), a TCP connection and a
+// mesh, the control address belongs to this node or an online tailscale peer, a TCP connection and a
 // strict TLS handshake succeed (the ACL lets the flow through and the certificate covers the
 // mesh address), and gRPC gets READY. Each failure names its stage.
 func (a *agent) verifyMeshControl(ctx context.Context, addr string) error {
@@ -212,7 +212,7 @@ func (a *agent) verifyMeshControl(ctx context.Context, addr string) error {
 	return nil
 }
 
-// meshPeerOnline checks with tailscaled that host is an online peer (the control node).
+// meshPeerOnline checks that tailscaled knows the control address locally or as an online peer.
 func (a *agent) meshPeerOnline(ctx context.Context, host string) error {
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -222,6 +222,11 @@ func (a *agent) meshPeerOnline(ctx context.Context, host string) error {
 	}
 	if st.BackendState != "Running" {
 		return fmt.Errorf("tailscale is %s", st.BackendState)
+	}
+	// A colocated panel is Self, not a Peer. Running is the local readiness signal;
+	// TCP, strict TLS and gRPC are still verified before switching the stream.
+	if peerHasIP(st.Self, host) {
+		return nil
 	}
 	for _, p := range st.Peer {
 		if !peerHasIP(p, host) {
