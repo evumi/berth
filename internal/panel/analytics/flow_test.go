@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,6 +41,8 @@ func (fakePanel) Public() string { return "https://panel.example" }
 
 type fakeOrg struct {
 	store.OrgStore
+	// State discovers sites in the background, so the fake is used from two goroutines.
+	mu          sync.Mutex
 	env         *core.Environment
 	providers   map[string]*core.AnalyticsProvider
 	conns       map[string]*core.AnalyticsConnection
@@ -49,6 +52,8 @@ type fakeOrg struct {
 }
 
 func (o *fakeOrg) AnalyticsBindings(context.Context) ([]core.AnalyticsBinding, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	out := []core.AnalyticsBinding{}
 	for _, b := range o.bindings {
 		out = append(out, *b)
@@ -57,6 +62,8 @@ func (o *fakeOrg) AnalyticsBindings(context.Context) ([]core.AnalyticsBinding, e
 }
 
 func (o *fakeOrg) Service(_ context.Context, id string) (*core.Service, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if id != "svc_1" {
 		return nil, core.ErrNotFound
 	}
@@ -64,6 +71,8 @@ func (o *fakeOrg) Service(_ context.Context, id string) (*core.Service, error) {
 }
 
 func (o *fakeOrg) Environment(_ context.Context, id string) (*core.Environment, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if o.env == nil || o.env.ID != id {
 		return nil, core.ErrNotFound
 	}
@@ -71,6 +80,8 @@ func (o *fakeOrg) Environment(_ context.Context, id string) (*core.Environment, 
 }
 
 func (o *fakeOrg) AnalyticsProvider(_ context.Context, id string) (*core.AnalyticsProvider, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if p, ok := o.providers[id]; ok {
 		return p, nil
 	}
@@ -78,6 +89,8 @@ func (o *fakeOrg) AnalyticsProvider(_ context.Context, id string) (*core.Analyti
 }
 
 func (o *fakeOrg) AnalyticsConnection(_ context.Context, id string) (*core.AnalyticsConnection, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if c, ok := o.conns[id]; ok {
 		return c, nil
 	}
@@ -85,6 +98,8 @@ func (o *fakeOrg) AnalyticsConnection(_ context.Context, id string) (*core.Analy
 }
 
 func (o *fakeOrg) AnalyticsConnections(context.Context) ([]core.AnalyticsConnection, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	var out []core.AnalyticsConnection
 	for _, c := range o.conns {
 		out = append(out, *c)
@@ -93,12 +108,16 @@ func (o *fakeOrg) AnalyticsConnections(context.Context) ([]core.AnalyticsConnect
 }
 
 func (o *fakeOrg) UpsertAnalyticsConnection(_ context.Context, c *core.AnalyticsConnection) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	cp := *c
 	o.conns[c.ID] = &cp
 	return nil
 }
 
 func (o *fakeOrg) AnalyticsBinding(_ context.Context, serviceID, envID string) (*core.AnalyticsBinding, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if b, ok := o.bindings[serviceID+"|"+envID]; ok {
 		return b, nil
 	}
@@ -106,17 +125,23 @@ func (o *fakeOrg) AnalyticsBinding(_ context.Context, serviceID, envID string) (
 }
 
 func (o *fakeOrg) PutAnalyticsBinding(_ context.Context, b *core.AnalyticsBinding) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	cp := *b
 	o.bindings[b.ServiceID+"|"+b.EnvironmentID] = &cp
 	return nil
 }
 
 func (o *fakeOrg) Audit(_ context.Context, e *core.AuditEntry) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	o.audits = append(o.audits, *e)
 	return nil
 }
 
 func (o *fakeOrg) AnalyticsProviderByURL(_ context.Context, appURL string) (*core.AnalyticsProvider, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	for _, p := range o.providers {
 		if p.AppURL == appURL {
 			return p, nil
@@ -126,12 +151,16 @@ func (o *fakeOrg) AnalyticsProviderByURL(_ context.Context, appURL string) (*cor
 }
 
 func (o *fakeOrg) UpsertAnalyticsProvider(_ context.Context, p *core.AnalyticsProvider) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	cp := *p
 	o.providers[p.ID] = &cp
 	return nil
 }
 
 func (o *fakeOrg) AnalyticsProviders(context.Context) ([]core.AnalyticsProvider, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	var out []core.AnalyticsProvider
 	for _, p := range o.providers {
 		out = append(out, *p)
@@ -140,6 +169,8 @@ func (o *fakeOrg) AnalyticsProviders(context.Context) ([]core.AnalyticsProvider,
 }
 
 func (o *fakeOrg) DeleteAnalyticsConnection(_ context.Context, id string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if _, ok := o.conns[id]; !ok {
 		return core.ErrNotFound
 	}
@@ -155,6 +186,8 @@ func (o *fakeOrg) DeleteAnalyticsConnection(_ context.Context, id string) error 
 }
 
 func (o *fakeOrg) DeleteAnalyticsProvider(_ context.Context, id string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if _, ok := o.providers[id]; !ok {
 		return core.ErrNotFound
 	}
@@ -174,19 +207,26 @@ func (o *fakeOrg) DeleteAnalyticsProvider(_ context.Context, id string) error {
 }
 
 func (o *fakeOrg) AnalyticsDiscovery(_ context.Context, serviceID, envID string) (*core.AnalyticsDiscovery, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if d, ok := o.discoveries[serviceID+"|"+envID]; ok {
-		return d, nil
+		cp := *d
+		return &cp, nil
 	}
 	return nil, core.ErrNotFound
 }
 
 func (o *fakeOrg) PutAnalyticsDiscovery(_ context.Context, d *core.AnalyticsDiscovery) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	cp := *d
 	o.discoveries[d.ServiceID+"|"+d.EnvironmentID] = &cp
 	return nil
 }
 
 func (o *fakeOrg) SetAnalyticsConnectionSites(_ context.Context, id, siteCacheJSON string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	c, ok := o.conns[id]
 	if !ok {
 		return core.ErrNotFound
@@ -196,6 +236,8 @@ func (o *fakeOrg) SetAnalyticsConnectionSites(_ context.Context, id, siteCacheJS
 }
 
 func (o *fakeOrg) DeleteAnalyticsBinding(_ context.Context, serviceID, envID string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	k := serviceID + "|" + envID
 	if _, ok := o.bindings[k]; !ok {
 		return core.ErrNotFound
