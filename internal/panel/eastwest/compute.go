@@ -12,6 +12,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/duckdb"
 )
 
 // Input is the live route table as the computation sees it.
@@ -31,6 +32,17 @@ type envKey struct{ org, env string }
 // routable is what clients may be sent to: healthy, with traffic weight, and an address.
 func routable(i core.Instance) bool {
 	return i.State == core.InstanceHealthy && i.Weight > 0 && i.BackendAddr != ""
+}
+
+// peerReachable is what another instance of the same service may be sent to by its instance
+// alias: any live copy with an address, routed or not. A new lease holder may still be starting,
+// and a draining one keeps its lease until it stops.
+func peerReachable(i core.Instance) bool {
+	switch i.State {
+	case core.InstanceStarting, core.InstanceHealthy, core.InstanceDraining:
+		return i.BackendAddr != ""
+	}
+	return false
 }
 
 // aliases are the names an instance is dialled by in its environment: the service slug, except
@@ -60,6 +72,7 @@ func aliases(sv *core.Service, i core.Instance, proxied bool) []string {
 func Compute(in Input) map[string][]*agentpb.EnvProxy {
 	type envData struct {
 		serviceID map[string]string // client alias -> service ID; member aliases have no stable client hostname
+		instance  map[string]bool   // alias names one instance (duckdb.InstanceAlias)
 		project   string
 		bad       bool
 		present   map[string]bool                      // node -> has any live instance
@@ -92,7 +105,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		k := envKey{i.OrgID, i.EnvironmentID}
 		e := envs[k]
 		if e == nil {
-			e = &envData{serviceID: map[string]string{}, project: sv.ProjectID, present: map[string]bool{}, local: map[string]map[string]bool{},
+			e = &envData{serviceID: map[string]string{}, instance: map[string]bool{}, project: sv.ProjectID, present: map[string]bool{}, local: map[string]map[string]bool{},
 				backends: map[string]map[string]netip.AddrPort{}, nodeOf: map[string]map[netip.AddrPort]string{}, port: map[string]int{},
 				extra: map[string]map[int]map[string]netip.AddrPort{}}
 			envs[k] = e
@@ -105,12 +118,26 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		case core.InstanceStarting, core.InstanceHealthy, core.InstanceDraining:
 			e.present[i.NodeID] = true
 		}
-		if !routable(i) || sv.Port <= 0 {
+		if sv.Port <= 0 {
 			continue
 		}
 		ap, err := netip.ParseAddrPort(i.BackendAddr)
 		if err != nil || ap.Addr().IsLoopback() || ap.Addr().IsUnspecified() {
 			continue // a loopback address is not reachable from another node
+		}
+		if duckdb.PeerAddressed(&sv) && peerReachable(i) {
+			a := duckdb.InstanceAlias(sv.Slug, i.ID)
+			if e.local[i.NodeID] == nil {
+				e.local[i.NodeID] = map[string]bool{}
+			}
+			e.local[i.NodeID][a] = true // its own container carries the alias there
+			e.instance[a] = true
+			e.backends[a] = map[string]netip.AddrPort{i.ID: ap}
+			e.nodeOf[a] = map[netip.AddrPort]string{ap: i.NodeID}
+			e.port[a] = sv.Port
+		}
+		if !routable(i) {
+			continue
 		}
 		if e.local[i.NodeID] == nil {
 			e.local[i.NodeID] = map[string]bool{}
@@ -220,7 +247,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 					}
 					extra = append(extra, x)
 				}
-				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs, ExtraPorts: extra})
+				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs, ExtraPorts: extra, Instance: e.instance[id]})
 			}
 			if len(ps) == 0 {
 				continue

@@ -1101,7 +1101,8 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
     their own node: one at a time for a service that may run several copies (the new copy is
     routed before the old one leaves, the others keep serving, a failure leaves the old copy
     routed), through recreate for a stateful single-copy service (it stops once, the API asks
-    for `confirm: true`), through the cluster procedure for a clustered database. Instances
+    for `confirm: true`), through the cluster procedure for a clustered database (whose proxies published on loopback
+    are replaced too, by every deployment, even with a current configuration). Instances
     on a mesh address are never touched. Nothing migrates on its own when a node joins the
     mesh. Several replicas of a service do not imply several nodes.
   - *Panel backend* (UI, wake page, ACME HTTP-01 answers), from `--http`:
@@ -1282,6 +1283,17 @@ and `internal/agent/eastwest` (proxies, iptables).
   retries and redispatch still cover a failed connect. A node whose agent lacks
   `Hello.extra_ports` (rolled back) is sent its set without extra ports, with one warning per
   node, instead of a set it would misread.
+- **Instance aliases**: Evumi lease services (`duckdb.PeerAddressed`) forward to the holder's
+  advertised address, so each instance is reachable one by one. Its container carries the alias
+  `<slug>--i<id>` (`duckdb.InstanceAlias`) and Berth sets `EVUMI_HANDOFF_HOST` to it (only for
+  images in `duckdb.InstanceAliasImages`, Evumi 0.2.22 and later: older releases refuse a
+  hostname there and keep advertising their container address, reachable on their own node only); every other
+  node of the environment lists that alias (`ProxiedService.instance`, one backend: the mesh
+  address) while the instance is starting, healthy or draining. The agent gives each instance
+  alias a container of its own (`berth-envproxy-<envid>-<alias>`), so instance churn never
+  recreates the shared proxy. A node whose agent lacks `Hello.instance_proxies` gets its set
+  without instance aliases (one warning per node). A sync is also triggered after every
+  `RunContainer`, so a starting holder is reachable before it is healthy.
 - **When**: `ApplyEnvProxies` (the node's full set, version `%016d-<hash>`, monotonic across
   nodes) is sent to every connected node whose set changed or was not acknowledged, after every
   route refresh (switch, drain, rollback, stop: the `eastwest.Router` wrapper), after a
@@ -1342,13 +1354,17 @@ and `internal/agent/eastwest` (proxies, iptables).
   warning, keeps running proxies and user containers, and reports `isolation=false` with the
   reason in Hello, every Heartbeat and `EnvProxiesResult`; the panel shows it in
   `Node.warnings`. An IPv6 failure counts only when a Berth network has IPv6 enabled.
+  Placement fails closed: the scheduler places no instance, job or build on a node whose agent
+  does not currently report `isolation=true` (`scheduler.ErrNotIsolated`, wrapping
+  `ErrNoNode`; the deployment waits with the nodes and their reasons named). Containers already
+  running there are left alone.
 - **Mesh ACL**: worker ↔ worker on the published range is what lets a proxy on one node dial an
   instance on another. It does not weaken tenant isolation: the ACL is node to node, and on each
   node the isolation chain lets only an environment's own proxy container reach the backend
   pairs the panel listed for that environment, which are instances of the same environment;
   user containers, other environments' proxies and the host's other processes on other bridges
-  get nothing new. Without the isolation rules (warned) any container on a worker could reach
-  any published port on other workers, which is why the panel surfaces the missing isolation.
+  get nothing new. Without the isolation rules any container on a worker could reach any
+  published port on other workers, which is why such a node gets no new user code.
 - **Published ports** stay bound to the backend address only (mesh IP, or loopback on one
   host; `createOptions` sets `HostIP`), never `0.0.0.0`. The one exception is a database's
   opt-in external port (§14), on every address and filtered by its own chain.
@@ -1418,7 +1434,9 @@ and `internal/agent/eastwest` (proxies, iptables).
   IP makes the node report isolation as "partial", and so does a default range narrower than
   the network it probably belongs to (a cloud VPC: narrower than /16 in 10/8 or 172.16/12,
   /24 in 192.168/16, /56 for IPv6), because other nodes in other subnets stay reachable until
-  `--backend-cidr` names the VPC range. The forward chain's DNS exception matches the conntrack
+  `--backend-cidr` names the VPC range. Partial isolation reports `isolation=false`, so such a
+  node gets no new work until `--backend-cidr` is set (§11 Isolation: placement fails closed).
+  The forward chain's DNS exception matches the conntrack
   original destination port 53 (`--ctorigdstport`), not the post-DNAT port, so a published port
   mapped to a container's port 53 is not an exception. It cannot be narrowed to the Docker
   resolver's address: the embedded DNS server forwards from the container's namespace to the
@@ -2056,7 +2074,8 @@ the service that opens it (`core.Service.DuckDB`, migration 0035).
   service is valid only with a reviewed image (`duckdb.ReviewedLeaseImages`), the analytics
   entrypoint, R2 storage, no volumes, bluegreen or rolling, `/_evumi/ready` and ≥60 s stop grace;
   production also needs `EVUMI_OWNERSHIP`, `EVUMI_HANDOFF_COMPATIBILITY` and
-  `INTERNAL_API_SECRET`. The first deployment after leaving the single-node image is forced to
+  `INTERNAL_API_SECRET`. Berth sets `EVUMI_HANDOFF_HOST` to the instance's alias (§11, "Instance
+  aliases"); a user value is refused, since the container address is node-local. The first deployment after leaving the single-node image is forced to
   recreate, so the old file-mutex writer stops before a lease holder opens. An unplanned crash
   can lose about one second of control-database writes (not events or statistics); planned
   handoffs wait for Litestream to catch up before releasing the lease.

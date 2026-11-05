@@ -17,9 +17,14 @@ func (n nodes) ListNodes(context.Context) ([]core.Node, error) { return n, nil }
 type usage struct {
 	down map[string]bool
 	used map[string]int
+	open map[string]string // node -> why its isolation is off
 }
 
 func (u usage) Connected(id string) bool { return !u.down[id] }
+func (u usage) Isolation(id string) (bool, string) {
+	why, off := u.open[id]
+	return !off, why
+}
 func (u usage) MemoryUsedMB(id string) (int, bool) {
 	v, ok := u.used[id]
 	return v, ok
@@ -392,5 +397,37 @@ func TestPreviewBuildMixedFleet(t *testing.T) {
 	}
 	if _, err := New(nodes{modern}, nil).BuildNode(context.Background(), BuildOpts{Preview: true}); err == nil {
 		t.Fatal("missing capability provider allowed preview")
+	}
+}
+
+// A node whose containers are not isolated gets no user code, pinned or not, and the error says
+// which node and why instead of claiming none is online.
+func TestIsolationFailsClosed(t *testing.T) {
+	ns := nodes{
+		{ID: "n1", Name: "us", MemoryMB: 4096, Worker: true, Status: core.NodeOnline},
+		{ID: "n2", Name: "hk", MemoryMB: 8192, Worker: true, Status: core.NodeOnline},
+	}
+	ctx := context.Background()
+	s := New(ns, usage{open: map[string]string{"n2": "DOCKER-USER chain is missing"}})
+	got, err := s.Place(ctx, 2, 512, nil)
+	if err != nil || len(got) != 2 || got[0].ID != "n1" || got[1].ID != "n1" {
+		t.Fatalf("placement %v, %v", got, err)
+	}
+	if s.Schedulable(ns[1]) {
+		t.Fatal("open node schedulable")
+	}
+	if _, err := s.Place(ctx, 1, 512, []string{"n2"}); !errors.Is(err, ErrNotIsolated) || !errors.Is(err, ErrNoNode) || !strings.Contains(err.Error(), "hk: DOCKER-USER chain is missing") {
+		t.Fatalf("pinned to the open node: %v", err)
+	}
+	if b, err := s.BuildNode(ctx, BuildOpts{}); err != nil || b.ID != "n1" {
+		t.Fatalf("build node %v, %v", b, err)
+	}
+	s = New(ns, usage{open: map[string]string{"n1": "", "n2": "x"}})
+	if _, err := s.BuildNode(ctx, BuildOpts{}); !errors.Is(err, ErrNotIsolated) || !strings.Contains(err.Error(), "us: isolation rules are not in force") {
+		t.Fatalf("build: %v", err)
+	}
+	s = New(ns, usage{down: map[string]bool{"n1": true, "n2": true}})
+	if _, err := s.Place(ctx, 1, 512, nil); errors.Is(err, ErrNotIsolated) || !errors.Is(err, ErrNoNode) {
+		t.Fatalf("offline nodes: %v", err)
 	}
 }

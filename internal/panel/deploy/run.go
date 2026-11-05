@@ -1264,6 +1264,14 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 			return ""
 		}())
 	}
+	if duckdb.PeerAddressed(r.svc) && slices.Contains(spec.aliases, r.svc.Slug) {
+		// Evumi advertises this address to the other instances; its container address would be
+		// unreachable from other nodes. Platform-owned: it replaces any configured value.
+		alias := duckdb.InstanceAlias(r.svc.Slug, inst.ID)
+		spec.aliases = append(slices.Clone(spec.aliases), alias)
+		env = maps.Clone(env)
+		env[duckdb.HandoffHostKey] = alias
+	}
 	r.logf(ctx, "Creating instance %s on node %s…", shortInstance(inst.ID), nodeName(node))
 	cctx, cancel := context.WithTimeout(ctx, r.o.cfg.RunTimeout)
 	defer cancel()

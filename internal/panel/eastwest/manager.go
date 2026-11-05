@@ -36,6 +36,14 @@ type ExtraPortsSupport interface {
 	SupportsExtraPorts(nodeID string) bool
 }
 
+// InstanceProxySupport reports whether a node's connected agent keeps instance aliases
+// (ProxiedService.instance) in proxy containers of their own (agentsrv.Registry). An older agent
+// would pack them with the other aliases and restart those on every deployment, so it is sent
+// none. When Connected does not implement it, every agent is taken to.
+type InstanceProxySupport interface {
+	SupportsInstanceProxies(nodeID string) bool
+}
+
 // Config tunes the Manager. Zero values get the defaults noted.
 type Config struct {
 	Debounce    time.Duration // quiet time before a triggered sync (default 250 ms)
@@ -71,6 +79,8 @@ type Manager struct {
 	sentMu sync.Mutex
 	sent   map[string]sentState
 	warned map[string]bool // nodes warned about an agent without extra ports (under sentMu)
+	// warnedInstance: nodes warned about an agent without instance proxies (under sentMu).
+	warnedInstance map[string]bool
 }
 
 type sentState struct {
@@ -79,10 +89,51 @@ type sentState struct {
 	acked   bool
 }
 
-// forAgent drops the extra ports of envs for a node whose agent would ignore them (one rolled
-// back to an older binary), so its proxies are what it can serve, and warns once that D2
-// members there cannot replicate across nodes. Called with sentMu held.
+// forAgent trims envs to what the node's agent understands. Called with sentMu held.
 func (m *Manager) forAgent(nodeID string, envs []*agentpb.EnvProxy) []*agentpb.EnvProxy {
+	return m.withoutInstances(nodeID, m.withoutExtraPorts(nodeID, envs))
+}
+
+// withoutInstances drops instance aliases for a node whose agent does not keep them apart, and
+// warns once that Evumi peers there cannot reach instances on other nodes. Called with sentMu held.
+func (m *Manager) withoutInstances(nodeID string, envs []*agentpb.EnvProxy) []*agentpb.EnvProxy {
+	caps, ok := m.nodes.(InstanceProxySupport)
+	if !ok || caps.SupportsInstanceProxies(nodeID) {
+		delete(m.warnedInstance, nodeID)
+		return envs
+	}
+	var out []*agentpb.EnvProxy
+	stripped := false
+	for _, e := range envs {
+		var keep []*agentpb.ProxiedService
+		for _, s := range e.GetServices() {
+			if s.GetInstance() {
+				stripped = true
+				continue
+			}
+			keep = append(keep, s)
+		}
+		if len(keep) == 0 {
+			continue
+		}
+		c := proto.Clone(e).(*agentpb.EnvProxy)
+		c.Services = keep
+		out = append(out, c)
+	}
+	if stripped && !m.warnedInstance[nodeID] {
+		if m.warnedInstance == nil {
+			m.warnedInstance = map[string]bool{}
+		}
+		m.warnedInstance[nodeID] = true
+		m.cfg.Log.Warn("the node's agent does not run instance proxies: Evumi instances there cannot reach a lease holder on another node until it is upgraded", "node", nodeID)
+	}
+	return out
+}
+
+// withoutExtraPorts drops the extra ports of envs for a node whose agent would ignore them (one
+// rolled back to an older binary), so its proxies are what it can serve, and warns once that D2
+// members there cannot replicate across nodes. Called with sentMu held.
+func (m *Manager) withoutExtraPorts(nodeID string, envs []*agentpb.EnvProxy) []*agentpb.EnvProxy {
 	caps, ok := m.nodes.(ExtraPortsSupport)
 	if !ok || caps.SupportsExtraPorts(nodeID) {
 		delete(m.warned, nodeID)
@@ -436,6 +487,12 @@ func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessa
 	switch cmd.GetCmd().(type) {
 	case *agentpb.PanelMessage_Stop, *agentpb.PanelMessage_Remove:
 		a.EW.Trigger()
+	case *agentpb.PanelMessage_Run:
+		// The instance has an address now: instance aliases on other nodes can follow it
+		// before it is healthy (a starting Evumi instance may already hold the lease).
+		if err == nil {
+			a.EW.Trigger()
+		}
 	}
 	return res, err
 }

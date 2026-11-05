@@ -933,12 +933,25 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 				}
 			}
 		}
-		outdated := old != nil && bindingMatches && c.proxyOutdated(ctx, old)
-		if old != nil && bindingMatches && !outdated {
+		// A proxy created before its node joined the mesh is published on loopback, so the
+		// east-west proxies of other nodes skip it and the slug does not resolve there.
+		loopback := false
+		if old != nil && bindingMatches {
+			if err := c.node(ctx, id); err != nil {
+				return err
+			}
+			n := c.nodes[id]
+			loopback = NeedsMigration(*old, &n)
+		}
+		outdated := old != nil && bindingMatches && !loopback && c.proxyOutdated(ctx, old)
+		if old != nil && bindingMatches && !outdated && !loopback {
 			if err := c.serve(ctx, old); err != nil {
 				return err
 			}
 			continue
+		}
+		if loopback {
+			r.event(ctx, "", fmt.Sprintf("The database proxy on node %s is published on %s, which other nodes cannot reach; it is replaced on the node's mesh address and its client connections are closed once.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name}), old.BackendAddr))
 		}
 		if outdated {
 			msg := "The database proxy on node %s runs an older configuration and is replaced; its client connections are closed once and must reconnect."

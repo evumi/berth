@@ -69,12 +69,16 @@ type Hooks struct {
 type conn struct {
 	geoStatus             []byte // latest ready state on this connection only, guarded by Registry.mu
 	previewBuildIsolation bool   // immutable capability from this connection's Hello
-	caps                  Capabilities
-	nodeID                string
-	mu                    sync.Mutex // grpc streams forbid concurrent Send
-	stream                agentpb.AgentService_ConnectServer
-	done                  chan struct{}
-	cancel                context.CancelFunc
+	// isolation: the container network isolation rules are in force (Hello, then each heartbeat;
+	// guarded by Registry.mu).
+	isolation    bool
+	isolationErr string
+	caps         Capabilities
+	nodeID       string
+	mu           sync.Mutex // grpc streams forbid concurrent Send
+	stream       agentpb.AgentService_ConnectServer
+	done         chan struct{}
+	cancel       context.CancelFunc
 
 	// Panel endpoints the agent has (Hello, then each successful push).
 	pushMu      sync.Mutex
@@ -316,6 +320,18 @@ func (r *Registry) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func())
 	}
 }
 
+// Isolation reports whether the node's agent enforces container network isolation, as of its
+// latest Hello or heartbeat, and why not. A node without a live stream is not isolated.
+func (r *Registry) Isolation(nodeID string) (bool, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	if c == nil {
+		return false, "not connected"
+	}
+	return c.isolation, c.isolationErr
+}
+
 // PreviewBuildIsolation reports only the current connection's advertised capability.
 func (r *Registry) PreviewBuildIsolation(nodeID string) bool {
 	r.mu.Lock()
@@ -339,7 +355,9 @@ type Capabilities struct {
 	// ExtraPorts: understands RunContainer.extra_ports.
 	ExtraPorts bool
 	// ContainerRecovery: understands RecoverContainer.
-	ContainerRecovery     bool
+	ContainerRecovery bool
+	// InstanceProxies: keeps ProxiedService.instance aliases in proxy containers of their own.
+	InstanceProxies       bool
 	RuntimeHealthRecovery bool
 }
 
@@ -356,6 +374,12 @@ func (r *Registry) Capabilities(nodeID string) Capabilities {
 // SupportsExtraPorts reports whether the node's connected agent understands extra ports
 // (RunContainer.extra_ports, ProxiedService.extra_ports).
 func (r *Registry) SupportsExtraPorts(nodeID string) bool { return r.Capabilities(nodeID).ExtraPorts }
+
+// SupportsInstanceProxies reports whether the node's connected agent keeps instance aliases
+// (ProxiedService.instance) in proxy containers of their own.
+func (r *Registry) SupportsInstanceProxies(nodeID string) bool {
+	return r.Capabilities(nodeID).InstanceProxies
+}
 
 // Send delivers cmd to the node and waits for the matching CommandResult. A request id is
 // assigned when cmd has none. The wait ends with ctx. If the stream drops while waiting, Send
@@ -575,6 +599,9 @@ func (r *Registry) deliverLog(nodeID string, l *agentpb.LogChunk) {
 func (r *Registry) recordHeartbeat(ctx context.Context, nodeID string, hb *agentpb.Heartbeat) {
 	r.mu.Lock()
 	r.heartbeat[nodeID] = hb
+	if c := r.conns[nodeID]; c != nil {
+		c.isolation, c.isolationErr = hb.GetIsolation(), hb.GetIsolationError()
+	}
 	r.mu.Unlock()
 	at := time.Unix(hb.GetAtUnix(), 0)
 	if hb.GetAtUnix() == 0 {

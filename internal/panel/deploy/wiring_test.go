@@ -163,7 +163,7 @@ func TestWiringOverGRPC(t *testing.T) {
 	}
 	wa := &wireAgent{stream: stream}
 	wa.send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Hello{Hello: &agentpb.Hello{
-		NodeId: id.NodeID, Version: "test", BackendIp: "127.0.0.1", Ingress: true, MemoryMb: 4096, CpuMilli: 4000,
+		NodeId: id.NodeID, Version: "test", BackendIp: "127.0.0.1", Ingress: true, MemoryMb: 4096, CpuMilli: 4000, Isolation: true,
 	}}})
 	go wa.loop()
 

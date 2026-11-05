@@ -151,6 +151,9 @@ message Hello {
   string mesh_control_addr = 66;
   string control_dial_addr = 67;
   string control_switch_error = 68;
+  // Understands ProxiedService.instance: keeps each instance alias in its own env proxy
+  // container. False (older agents): the panel sends them no instance aliases.
+  bool instance_proxies = 69;
 }
 
 message RunningJob {
@@ -1114,6 +1117,9 @@ message ProxiedService {
   // Further ports the same names listen on (a D2 member's replication port), each with its own
   // backends. Older agents ignore them.
   repeated ProxiedPort extra_ports = 6;
+  // The alias of one instance (Evumi lease peers): it changes with every deployment, so the
+  // agent gives it a proxy container of its own and its churn never restarts another alias.
+  bool instance = 7;
 }
 
 message ProxiedPort {

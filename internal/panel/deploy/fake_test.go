@@ -525,6 +525,8 @@ func (f *fakeAgents) Connected(id string) bool {
 	return !f.offline[id]
 }
 func (f *fakeAgents) MemoryUsedMB(string) (int, bool) { return 0, false }
+
+func (f *fakeAgents) Isolation(string) (bool, string) { return true, "" }
 func (f *fakeAgents) PreviewBuildIsolation(id string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/duckdb"
 )
 
 // joinMesh gives every node a mesh backend address, like a Hello after --backend-ip was set.
@@ -304,5 +307,80 @@ func TestMigrateNothingToDo(t *testing.T) {
 	}
 	if dep := e.dep(d.ID); dep.Status != core.DeployLive {
 		t.Fatalf("previous deployment %s, want live", dep.Status)
+	}
+}
+
+// TestClusterReplacesLoopbackProxy: a Redis proxy created before its node joined the mesh is
+// published on loopback, which the east-west proxies of other nodes skip, so the slug does not
+// resolve there. Both a migration and an ordinary deployment replace it on the mesh address,
+// although its configuration and port bindings are current.
+func TestClusterReplacesLoopbackProxy(t *testing.T) {
+	for name, deploy := range map[string]func(*tenv) *core.Deployment{
+		"migrate": func(e *tenv) *core.Deployment { return e.migrate("svc_db") },
+		"deploy": func(e *tenv) *core.Deployment {
+			return e.queue("svc_db", func(d *core.Deployment) { d.Trigger = "config" })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t, 1)
+			redisCluster(e, "svc_db", 1)
+			e.wait(e.queue("svc_db", nil).ID, core.DeployLive)
+			e.settle()
+			proxies := e.live("svc_db")[databases.ProxyMember]
+			if len(proxies) == 0 || !core.LoopbackBackend(proxies[0].BackendAddr) {
+				t.Fatalf("precondition: %+v", proxies)
+			}
+			joinMesh(e)
+			d := deploy(e)
+			e.wait(d.ID, core.DeployLive)
+			e.settle()
+			after := e.live("svc_db")[databases.ProxyMember]
+			if len(after) != len(proxies) {
+				t.Fatalf("proxies after: %+v", after)
+			}
+			for _, p := range after {
+				if core.LoopbackBackend(p.BackendAddr) {
+					t.Fatalf("proxy %s still on %s", p.ID, p.BackendAddr)
+				}
+			}
+			if ev := e.events(d.ID); !strings.Contains(ev, "which other nodes cannot reach") {
+				t.Fatalf("timeline:\n%s", ev)
+			}
+		})
+	}
+}
+
+// TestPeerAddressedInstanceAlias: an Evumi lease peer on a reviewed image is started with its
+// instance alias as a network alias and as EVUMI_HANDOFF_HOST, so the address it advertises
+// resolves on every node. Other services, and Evumi releases that would refuse the alias, get
+// neither.
+func TestPeerAddressedInstanceAlias(t *testing.T) {
+	const image = "ghcr.io/evumi/evumi@sha256:aa"
+	prev := duckdb.InstanceAliasImages
+	duckdb.InstanceAliasImages = []string{image}
+	t.Cleanup(func() { duckdb.InstanceAliasImages = prev })
+	e := newTestEnv(t, 1)
+	e.service("svc_app", func(s *core.Service) { s.Integration, s.Source.Image, s.Replicas = "evumi", image, 2 })
+	e.service("svc_old", func(s *core.Service) { s.Integration, s.Source.Image = "evumi", "ghcr.io/evumi/evumi@sha256:bb" })
+	e.service("svc_web", nil)
+	for _, id := range []string{"svc_app", "svc_old", "svc_web"} {
+		e.wait(e.queue(id, nil).ID, core.DeployLive)
+	}
+	runs := e.agents.cmds("run")
+	if len(runs) != 4 {
+		t.Fatalf("runs: %d", len(runs))
+	}
+	for _, s := range runs {
+		run := s.msg.GetRun()
+		host := run.GetEnv()[duckdb.HandoffHostKey]
+		if svc := run.GetLabels()["berth.service"]; svc != "svc_app" {
+			if host != "" || len(run.GetNetworkAliases()) == 0 || slices.ContainsFunc(run.GetNetworkAliases(), func(a string) bool { return strings.Contains(a, "--i") }) {
+				t.Fatalf("%s got an instance alias: %v %q", svc, run.GetNetworkAliases(), host)
+			}
+			continue
+		}
+		if want := duckdb.InstanceAlias("app", run.GetInstanceId()); host != want || !slices.Contains(run.GetNetworkAliases(), want) {
+			t.Fatalf("instance %s: host %q, aliases %v", run.GetInstanceId(), host, run.GetNetworkAliases())
+		}
 	}
 }

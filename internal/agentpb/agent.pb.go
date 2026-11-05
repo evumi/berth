@@ -714,8 +714,11 @@ type Hello struct {
 	MeshControlAddr      string `protobuf:"bytes,66,opt,name=mesh_control_addr,json=meshControlAddr,proto3" json:"mesh_control_addr,omitempty"`
 	ControlDialAddr      string `protobuf:"bytes,67,opt,name=control_dial_addr,json=controlDialAddr,proto3" json:"control_dial_addr,omitempty"`
 	ControlSwitchError   string `protobuf:"bytes,68,opt,name=control_switch_error,json=controlSwitchError,proto3" json:"control_switch_error,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Understands ProxiedService.instance: keeps each instance alias in its own env proxy
+	// container. False (older agents): the panel sends them no instance aliases.
+	InstanceProxies bool `protobuf:"varint,69,opt,name=instance_proxies,json=instanceProxies,proto3" json:"instance_proxies,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1054,6 +1057,13 @@ func (x *Hello) GetControlSwitchError() string {
 		return x.ControlSwitchError
 	}
 	return ""
+}
+
+func (x *Hello) GetInstanceProxies() bool {
+	if x != nil {
+		return x.InstanceProxies
+	}
+	return false
 }
 
 type RunningJob struct {
@@ -8561,7 +8571,10 @@ type ProxiedService struct {
 	ServiceId string                 `protobuf:"bytes,4,opt,name=service_id,json=serviceId,proto3" json:"service_id,omitempty"` // stable hostname derived with EnvProxy.env_id; alias retained for older agents
 	// Further ports the same names listen on (a D2 member's replication port), each with its own
 	// backends. Older agents ignore them.
-	ExtraPorts    []*ProxiedPort `protobuf:"bytes,6,rep,name=extra_ports,json=extraPorts,proto3" json:"extra_ports,omitempty"`
+	ExtraPorts []*ProxiedPort `protobuf:"bytes,6,rep,name=extra_ports,json=extraPorts,proto3" json:"extra_ports,omitempty"`
+	// The alias of one instance (Evumi lease peers): it changes with every deployment, so the
+	// agent gives it a proxy container of its own and its churn never restarts another alias.
+	Instance      bool `protobuf:"varint,7,opt,name=instance,proto3" json:"instance,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8636,6 +8649,13 @@ func (x *ProxiedService) GetExtraPorts() []*ProxiedPort {
 		return x.ExtraPorts
 	}
 	return nil
+}
+
+func (x *ProxiedService) GetInstance() bool {
+	if x != nil {
+		return x.Instance
+	}
+	return false
 }
 
 type ProxiedPort struct {
@@ -10691,7 +10711,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\vexec_output\x18\x06 \x01(\v2\x1a.berth.agent.v1.ExecOutputH\x00R\n" +
 	"execOutput\x12(\n" +
 	"\x0fwaf_events_json\x18\a \x01(\fH\x00R\rwafEventsJsonB\x05\n" +
-	"\x03msg\"\xba\r\n" +
+	"\x03msg\"\xe5\r\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -10744,7 +10764,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x16mesh_control_supported\x18A \x01(\bR\x14meshControlSupported\x12*\n" +
 	"\x11mesh_control_addr\x18B \x01(\tR\x0fmeshControlAddr\x12*\n" +
 	"\x11control_dial_addr\x18C \x01(\tR\x0fcontrolDialAddr\x120\n" +
-	"\x14control_switch_error\x18D \x01(\tR\x12controlSwitchError\"s\n" +
+	"\x14control_switch_error\x18D \x01(\tR\x12controlSwitchError\x12)\n" +
+	"\x10instance_proxies\x18E \x01(\bR\x0finstanceProxies\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -11458,7 +11479,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x10environment_kind\x18\x06 \x01(\tR\x0fenvironmentKind\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd0\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xec\x01\n" +
 	"\x0eProxiedService\x12\x1b\n" +
 	"\tdns_label\x18\x05 \x01(\tR\bdnsLabel\x12\x14\n" +
 	"\x05alias\x18\x01 \x01(\tR\x05alias\x12\x12\n" +
@@ -11467,7 +11488,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"service_id\x18\x04 \x01(\tR\tserviceId\x12<\n" +
 	"\vextra_ports\x18\x06 \x03(\v2\x1b.berth.agent.v1.ProxiedPortR\n" +
-	"extraPorts\"=\n" +
+	"extraPorts\x12\x1a\n" +
+	"\binstance\x18\a \x01(\bR\binstance\"=\n" +
 	"\vProxiedPort\x12\x12\n" +
 	"\x04port\x18\x01 \x01(\x05R\x04port\x12\x1a\n" +
 	"\bbackends\x18\x02 \x03(\tR\bbackends\"\x9c\x01\n" +

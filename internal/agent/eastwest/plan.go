@@ -74,6 +74,9 @@ type Service struct {
 	Backends            []netip.AddrPort // sorted, deduplicated
 	// Extra are further ports the same names listen on (a D2 member's replication port).
 	Extra []Listener
+	// Instance: the alias of one instance, which changes with every deployment. It gets a
+	// container of its own (InstanceProxyName), so its churn never restarts another alias.
+	Instance bool
 }
 
 // Listener is one extra port of a Service and where it forwards.
@@ -95,8 +98,9 @@ func (s Service) ports() []int {
 // listen on the same port: a container has one address per network, so every alias on it
 // shares the port space.
 type Proxy struct {
-	EnvID    string
-	Network  string
+	EnvID   string
+	Network string
+	// Slot numbers the shared containers; an instance proxy has InstanceSlot.
 	Slot     int
 	Name     string
 	Labels   map[string]string // org, project, env (validated)
@@ -154,6 +158,13 @@ func addrPortLess(a, b netip.AddrPort) bool {
 	}
 	return a.Port() < b.Port()
 }
+
+// InstanceSlot is the slot label of an instance proxy.
+const InstanceSlot = -1
+
+// InstanceProxyName is the container name of an instance alias's proxy. An alias is never all
+// digits, so it cannot take a numbered slot's name.
+func InstanceProxyName(envID, alias string) string { return NamePrefix + envID + "-" + alias }
 
 // ProxyName is the container name of an environment's proxy slot.
 func ProxyName(envID string, slot int) string {
@@ -215,6 +226,9 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 				return nil, invalid("environment %s: alias %s listed twice", envID, alias)
 			}
 			seenAlias[alias] = true
+			if s.GetInstance() && (s.GetServiceId() != "" || s.GetDnsLabel() != "" || len(s.GetExtraPorts()) > 0) {
+				return nil, invalid("environment %s: instance alias %s has a hostname or extra ports", envID, alias)
+			}
 			hostname, legacyHostname, environmentHostname := "", "", ""
 			if s.GetDnsLabel() != "" && (s.GetServiceId() == "" || !core.ValidServiceDNSLabel(s.GetDnsLabel())) {
 				return nil, invalid("environment %s: invalid service DNS label", envID)
@@ -274,7 +288,7 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 				}
 			}
 			sort.Slice(extra, func(i, j int) bool { return extra[i].Port < extra[j].Port })
-			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends, Extra: extra})
+			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends, Extra: extra, Instance: s.GetInstance()})
 		}
 		if len(svcs) == 0 {
 			continue
@@ -306,10 +320,18 @@ func parseBackends(envID, alias string, in []string) ([]netip.AddrPort, error) {
 }
 
 // slots packs services into as few containers as possible with unique ports per container,
-// first fit in alias order (stable while the set does not change).
+// first fit in alias order (stable while the set does not change). Instance aliases stay out
+// of the packing, one container each, so adding or removing one changes no other container.
 func slots(envID, netName string, labels map[string]string, svcs []Service) []Proxy {
-	var ps []Proxy
+	var ps, own []Proxy
 	var used []map[int]bool
+	copyLabels := func() map[string]string {
+		l := map[string]string{}
+		for k, v := range labels {
+			l[k] = v
+		}
+		return l
+	}
 	free := func(u map[int]bool, s Service) bool {
 		for _, p := range s.ports() {
 			if u[p] {
@@ -319,6 +341,10 @@ func slots(envID, netName string, labels map[string]string, svcs []Service) []Pr
 		return true
 	}
 	for _, s := range svcs {
+		if s.Instance {
+			own = append(own, Proxy{EnvID: envID, Network: netName, Slot: InstanceSlot, Name: InstanceProxyName(envID, s.Alias), Labels: copyLabels(), Services: []Service{s}})
+			continue
+		}
 		placed := false
 		for i := range ps {
 			if free(used[i], s) {
@@ -332,11 +358,7 @@ func slots(envID, netName string, labels map[string]string, svcs []Service) []Pr
 		}
 		if !placed {
 			n := len(ps)
-			l := map[string]string{}
-			for k, v := range labels {
-				l[k] = v
-			}
-			ps = append(ps, Proxy{EnvID: envID, Network: netName, Slot: n, Name: ProxyName(envID, n), Labels: l, Services: []Service{s}})
+			ps = append(ps, Proxy{EnvID: envID, Network: netName, Slot: n, Name: ProxyName(envID, n), Labels: copyLabels(), Services: []Service{s}})
 			u := map[int]bool{}
 			for _, p := range s.ports() {
 				u[p] = true
@@ -344,7 +366,7 @@ func slots(envID, netName string, labels map[string]string, svcs []Service) []Pr
 			used = append(used, u)
 		}
 	}
-	return ps
+	return append(ps, own...)
 }
 
 // Config renders the HAProxy configuration of a proxy. Every interpolated value was validated

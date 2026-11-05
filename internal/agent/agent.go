@@ -791,6 +791,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		ExtraPorts:              supportsExtraPorts(a.rt),
 		ContainerRecovery:       supportsRecovery(a.rt),
 		RuntimeHealthRecovery:   supportsRecovery(a.rt),
+		InstanceProxies:         true,
 	}, nil
 }
 

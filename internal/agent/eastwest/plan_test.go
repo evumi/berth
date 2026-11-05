@@ -246,3 +246,45 @@ func TestPlanExtraPorts(t *testing.T) {
 		}
 	}
 }
+
+// Instance aliases (Evumi lease peers) change with every deployment. Each gets a container of
+// its own, so the shared container that carries redis keeps its key (no restart, no dropped
+// sessions) whichever instance aliases come and go.
+func TestPlanInstanceProxies(t *testing.T) {
+	inst := func(alias string, backend string) *agentpb.ProxiedService {
+		s := svc(alias, 9001, backend)
+		s.Instance = true
+		return s
+	}
+	plan := func(svcs ...*agentpb.ProxiedService) []Proxy {
+		t.Helper()
+		ps, err := Plan(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", svcs...)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ps
+	}
+	shared := svc("redis", 6379, "100.64.0.1:32001")
+	before := plan(shared, inst("an--iaaa", "100.64.0.1:32002"))
+	after := plan(shared, inst("an--ibbb", "100.64.0.1:32003"), inst("an--iccc", "100.64.0.1:32004"))
+	if len(before) != 2 || len(after) != 3 {
+		t.Fatalf("containers: %d, %d", len(before), len(after))
+	}
+	byName := map[string]Proxy{}
+	for _, p := range after {
+		byName[p.Name] = p
+	}
+	if before[0].Name != ProxyName("env_a", 0) || byName[before[0].Name].Key(DefaultImage) != before[0].Key(DefaultImage) {
+		t.Fatal("the shared container changed with the instance aliases")
+	}
+	p, ok := byName[InstanceProxyName("env_a", "an--ibbb")]
+	if !ok || p.Slot != InstanceSlot || len(p.Services) != 1 || strings.Join(p.Aliases(), ",") != "an--ibbb" {
+		t.Fatalf("instance proxy: %+v", p)
+	}
+
+	bad := inst("an--iddd", "100.64.0.1:32005")
+	bad.ServiceId = "svc_an"
+	if _, err := Plan(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", bad)}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("instance alias with a hostname: %v", err)
+	}
+}

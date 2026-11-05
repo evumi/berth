@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/evumi/berth/internal/core"
@@ -28,7 +30,14 @@ type Usage interface {
 	Connected(nodeID string) bool
 	// MemoryUsedMB is the node memory in use from the latest heartbeat.
 	MemoryUsedMB(nodeID string) (int, bool)
+	// Isolation reports whether the node enforces container network isolation (its containers
+	// cannot reach the mesh, host addresses or other environments), and why not.
+	Isolation(nodeID string) (bool, string)
 }
+
+// ErrNotIsolated means every node that could take the work runs containers without network
+// isolation, so none gets user code.
+var ErrNotIsolated = errors.New("no node that enforces container network isolation is online")
 
 // Candidate is a node eligible for placement with its estimated free memory.
 type Candidate struct {
@@ -66,7 +75,39 @@ func (s *Scheduler) online(n core.Node) bool {
 	if s.usage != nil && !s.usage.Connected(n.ID) {
 		return false
 	}
-	return true
+	return s.isolated(n.ID)
+}
+
+// isolated fails closed: user code (instances, jobs, builds) never lands on a node whose
+// containers could reach the mesh and so every other node's published containers.
+func (s *Scheduler) isolated(nodeID string) bool {
+	if s.usage == nil {
+		return true
+	}
+	ok, _ := s.usage.Isolation(nodeID)
+	return ok
+}
+
+// noNode explains an empty choice: ErrNotIsolated, naming the nodes and why, when nodes would
+// have qualified but for isolation.
+func (s *Scheduler) noNode(nodes []core.Node, would func(core.Node) bool) error {
+	if s.usage == nil {
+		return ErrNoNode
+	}
+	var why []string
+	for _, n := range nodes {
+		if ok, reason := s.usage.Isolation(n.ID); !ok && s.usage.Connected(n.ID) && would(n) {
+			if reason == "" {
+				reason = "isolation rules are not in force"
+			}
+			why = append(why, n.Name+": "+reason)
+		}
+	}
+	if len(why) == 0 {
+		return ErrNoNode
+	}
+	sort.Strings(why)
+	return fmt.Errorf("%w (%s): %w", ErrNotIsolated, strings.Join(why, "; "), ErrNoNode)
 }
 
 // Excluded reports whether a node is filtered out by SetExclude (e.g. being removed); its
@@ -234,6 +275,11 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		cands = append(cands, Candidate{Node: n, FreeMB: s.free(n)})
 	}
 	if len(cands) == 0 {
+		if err := s.noNode(nodes, func(n core.Node) bool {
+			return n.Status == core.NodeOnline && (n.Worker || n.Builder) && (!opts.NeedWorker || n.Worker)
+		}); errors.Is(err, ErrNotIsolated) {
+			return core.Node{}, err
+		}
 		if opts.Preview {
 			return core.Node{}, fmt.Errorf("preview builds require cache isolation: upgrade an eligible builder agent and reconnect it: %w", ErrNoNode)
 		}
@@ -258,6 +304,15 @@ func (s *Scheduler) Place(ctx context.Context, replicas, memMB int, only []strin
 	ws, err := s.candidates(ctx, only)
 	if err != nil {
 		return nil, err
+	}
+	if len(ws) == 0 {
+		nodes, err := s.nodes.ListNodes(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list nodes: %w", err)
+		}
+		return nil, s.noNode(nodes, func(n core.Node) bool {
+			return n.Status == core.NodeOnline && n.Worker && (len(only) == 0 || slices.Contains(only, n.ID))
+		})
 	}
 	ids, err := Spread(ws, replicas, memMB)
 	if err != nil {
