@@ -221,3 +221,92 @@ func TestPgBouncerConfigVersionAndRoleAuth(t *testing.T) {
 		t.Error("the external TLS listener does not let isolated roles log in")
 	}
 }
+
+// Three or more members give the primary a write quorum; fewer keep writes without a replica.
+func TestRedisQuorum(t *testing.T) {
+	render := func(env map[string]string) (string, error) {
+		cfg := t.TempDir() + "/berth-redis.conf"
+		script := strings.Replace(redisMemberScript, "cfg=/data/berth-redis.conf", "cfg="+cfg, 1)
+		script = script[:strings.Index(script, "chown ")] + `cat "$cfg"`
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "BERTH_ROLE=primary", "REDIS_PASSWORD=pw", "BERTH_MEMBER_HOST=m0"}
+		for k, v := range env {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+		out, err := cmd.Output()
+		return string(out), err
+	}
+	for _, tc := range []struct {
+		kind    string
+		members int
+		quorum  string
+	}{{"redis", 1, ""}, {"redis", 2, ""}, {"redis", 3, "1"}, {"redis", 5, "2"}, {"postgres", 3, ""}} {
+		out, err := render(QuorumEnv(tc.kind, tc.members))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "min-replicas-to-write " + tc.quorum + "\nmin-replicas-max-lag 5\n"
+		if got := strings.Contains(out, "min-replicas-to-write"); got != (tc.quorum != "") || got && !strings.Contains(out, want) {
+			t.Errorf("%s with %d members: quorum %v, want %v\n%s", tc.kind, tc.members, got, tc.quorum, out)
+		}
+	}
+	if _, err := render(map[string]string{EnvMinReplicas: "1\nreplicaof evil 6379"}); err == nil {
+		t.Error("a non-numeric value reached the config")
+	}
+}
+
+func TestCheckMemberCount(t *testing.T) {
+	redis := func(n int) *core.Service {
+		return &core.Service{Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "redis"}, Replicas: n}
+	}
+	pg := &core.Service{Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres"}, Replicas: 2}
+	for _, tc := range []struct {
+		name      string
+		cur, next *core.Service
+		ok        bool
+	}{
+		{"new single", nil, redis(1), true},
+		{"new three", nil, redis(3), true},
+		{"new two", nil, redis(2), false},
+		{"new four", nil, redis(4), false},
+		{"existing two kept", redis(2), redis(2), true},
+		{"existing two to three", redis(2), redis(3), true},
+		{"one to two", redis(1), redis(2), false},
+		{"postgres two", nil, pg, true},
+	} {
+		if err := CheckMemberCount(tc.cur, tc.next); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}
+
+func TestReplicated(t *testing.T) {
+	db := func(kind, platform string, replicas int) *core.Service {
+		return &core.Service{Source: core.Source{Type: core.SourceDatabase, DatabaseKind: kind}, Platform: platform, Replicas: replicas}
+	}
+	for _, tc := range []struct {
+		name          string
+		svc           *core.Service
+		cluster, repl bool
+	}{
+		{"redis", db("redis", "", 1), true, true},
+		{"postgres", db("postgres", "", 3), true, true},
+		{"single valkey", db("redis", core.PlatformValkey, 1), false, false},
+		{"valkey members", db("redis", core.PlatformValkey, 3), false, true},
+		{"libsql", db("libsql", "", 1), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if IsCluster(tc.svc) != tc.cluster || Replicated(tc.svc) != tc.repl {
+				t.Fatalf("IsCluster %v Replicated %v", IsCluster(tc.svc), Replicated(tc.svc))
+			}
+		})
+	}
+	v := db("redis", core.PlatformValkey, 3)
+	v.Command = []string{"sh", "-c", "own"}
+	if got := MemberCommandFor(v); !reflect.DeepEqual(got, v.Command) {
+		t.Fatalf("valkey member command %v", got)
+	}
+	if got := MemberCommandFor(db("redis", "", 3)); !reflect.DeepEqual(got, MemberCommand("redis")) {
+		t.Fatalf("redis member command %v", got)
+	}
+}

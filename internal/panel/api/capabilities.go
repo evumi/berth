@@ -24,11 +24,13 @@ type Capabilities interface {
 	KVGet(ctx context.Context, orgID, projectID, envID, key string) (*capabilities.KVValue, error)
 	KVPut(ctx context.Context, orgID, projectID, envID, key string, value []byte, ttlSeconds int) error
 	KVDelete(ctx context.Context, orgID, projectID, envID, key string) error
+	SetMembers(ctx context.Context, orgID, projectID string, members int, by string) (int, error)
 }
 
 func (s *server) capabilityRoutes(r chi.Router) {
 	member := s.mw.RequireRole(core.RoleMember)
 	r.With(s.mw.RequireRole(core.RoleOwner)).Post("/projects/{project}/capabilities/{name}/reset-preview", s.resetPreviewData)
+	r.With(s.mw.RequireRole(core.RoleOwner)).Put("/projects/{project}/capabilities/valkey/members", s.putValkeyMembers)
 	r.Get("/projects/{project}/capabilities", s.getCapabilities)
 	r.With(member).Put("/projects/{project}/capabilities/{name}", s.putCapability)
 	kv := "/projects/{project}/environments/{env}/kv"
@@ -137,6 +139,43 @@ func (s *server) putCapability(w http.ResponseWriter, r *http.Request) {
 		meta["valkey"] = ch.Valkey
 	}
 	s.audit(r, os, "project.capability", "project:"+projectID, meta)
+	writeJSON(w, http.StatusOK, v)
+}
+
+type putValkeyMembersReq struct {
+	Members *int `json:"members"`
+}
+
+// putValkeyMembers sets how many members the project's Valkey runs (1, 3 or 5). Several
+// members spread it over nodes, with automatic promotion when the primary's node goes offline.
+func (s *server) putValkeyMembers(w http.ResponseWriter, r *http.Request) {
+	if !s.scope(w, r) {
+		return
+	}
+	var req putValkeyMembersReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.Members == nil {
+		s.writeError(w, r, invalid("members", "members is required"))
+		return
+	}
+	os := s.org(r)
+	projectID := chi.URLParam(r, "project")
+	prev, err := s.d.Capabilities.SetMembers(r.Context(), os.OrgID(), projectID, *req.Members, s.user(r).ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if prev != *req.Members {
+		s.audit(r, os, "capability.valkey_members", "project:"+projectID, map[string]any{"members": *req.Members, "previous": prev})
+	}
+	v, err := s.d.Capabilities.Get(r.Context(), os.OrgID(), projectID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, v)
 }
 

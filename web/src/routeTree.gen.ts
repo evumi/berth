@@ -28,6 +28,7 @@ import { Route as OOrgSettingsRouteImport } from './routes/o.$org.settings'
 import { Route as OOrgUpdatesRouteImport } from './routes/o.$org.updates'
 import { Route as OOrgServicesServiceRouteImport } from './routes/o.$org.services.$service'
 import { Route as OOrgSettingsIndexRouteImport } from './routes/o.$org.settings.index'
+import { Route as OOrgSettingsAnalyticsRouteImport } from './routes/o.$org.settings.analytics'
 import { Route as OOrgSettingsBackupsRouteImport } from './routes/o.$org.settings.backups'
 import { Route as OOrgSettingsGitRouteImport } from './routes/o.$org.settings.git'
 import { Route as OOrgSettingsHttpsRouteImport } from './routes/o.$org.settings.https'
@@ -49,6 +50,7 @@ import { Route as OOrgProjectsProjectSettingsRouteImport } from './routes/o.$org
 import { Route as OOrgProjectsProjectStorageRouteImport } from './routes/o.$org.projects.$project.storage'
 import { Route as OOrgProjectsProjectTemplatesRouteImport } from './routes/o.$org.projects.$project.templates'
 import { Route as OOrgServicesServiceIndexRouteImport } from './routes/o.$org.services.$service.index'
+import { Route as OOrgServicesServiceAnalyticsRouteImport } from './routes/o.$org.services.$service.analytics'
 import { Route as OOrgServicesServiceBackupsRouteImport } from './routes/o.$org.services.$service.backups'
 import { Route as OOrgServicesServiceConnectionRouteImport } from './routes/o.$org.services.$service.connection'
 import { Route as OOrgServicesServiceDataRouteImport } from './routes/o.$org.services.$service.data'
@@ -162,6 +164,11 @@ const OOrgServicesServiceRoute = OOrgServicesServiceRouteImport.update({
 const OOrgSettingsIndexRoute = OOrgSettingsIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => OOrgSettingsRoute,
+} as any)
+const OOrgSettingsAnalyticsRoute = OOrgSettingsAnalyticsRouteImport.update({
+  id: '/analytics',
+  path: '/analytics',
   getParentRoute: () => OOrgSettingsRoute,
 } as any)
 const OOrgSettingsBackupsRoute = OOrgSettingsBackupsRouteImport.update({
@@ -279,6 +286,12 @@ const OOrgServicesServiceIndexRoute =
   OOrgServicesServiceIndexRouteImport.update({
     id: '/',
     path: '/',
+    getParentRoute: () => OOrgServicesServiceRoute,
+  } as any)
+const OOrgServicesServiceAnalyticsRoute =
+  OOrgServicesServiceAnalyticsRouteImport.update({
+    id: '/analytics',
+    path: '/analytics',
     getParentRoute: () => OOrgServicesServiceRoute,
   } as any)
 const OOrgServicesServiceBackupsRoute =
@@ -413,6 +426,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
+  '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
@@ -433,6 +447,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsRouteWithChildren
   '/o/$org/projects/$project/storage': typeof OOrgProjectsProjectStorageRoute
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
+  '/o/$org/services/$service/analytics': typeof OOrgServicesServiceAnalyticsRoute
   '/o/$org/services/$service/backups': typeof OOrgServicesServiceBackupsRoute
   '/o/$org/services/$service/connection': typeof OOrgServicesServiceConnectionRoute
   '/o/$org/services/$service/data': typeof OOrgServicesServiceDataRoute
@@ -471,6 +486,7 @@ export interface FileRoutesByTo {
   '/o/$org/plugins': typeof OOrgPluginsRoute
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org': typeof OOrgIndexRoute
+  '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
@@ -490,6 +506,7 @@ export interface FileRoutesByTo {
   '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
   '/o/$org/projects/$project/storage': typeof OOrgProjectsProjectStorageRoute
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
+  '/o/$org/services/$service/analytics': typeof OOrgServicesServiceAnalyticsRoute
   '/o/$org/services/$service/backups': typeof OOrgServicesServiceBackupsRoute
   '/o/$org/services/$service/connection': typeof OOrgServicesServiceConnectionRoute
   '/o/$org/services/$service/data': typeof OOrgServicesServiceDataRoute
@@ -532,6 +549,7 @@ export interface FileRoutesById {
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
+  '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
@@ -552,6 +570,7 @@ export interface FileRoutesById {
   '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsRouteWithChildren
   '/o/$org/projects/$project/storage': typeof OOrgProjectsProjectStorageRoute
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
+  '/o/$org/services/$service/analytics': typeof OOrgServicesServiceAnalyticsRoute
   '/o/$org/services/$service/backups': typeof OOrgServicesServiceBackupsRoute
   '/o/$org/services/$service/connection': typeof OOrgServicesServiceConnectionRoute
   '/o/$org/services/$service/data': typeof OOrgServicesServiceDataRoute
@@ -595,6 +614,7 @@ export interface FileRouteTypes {
     | '/o/$org/updates'
     | '/o/$org/'
     | '/o/$org/services/$service'
+    | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
@@ -615,6 +635,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings'
     | '/o/$org/projects/$project/storage'
     | '/o/$org/projects/$project/templates'
+    | '/o/$org/services/$service/analytics'
     | '/o/$org/services/$service/backups'
     | '/o/$org/services/$service/connection'
     | '/o/$org/services/$service/data'
@@ -653,6 +674,7 @@ export interface FileRouteTypes {
     | '/o/$org/plugins'
     | '/o/$org/updates'
     | '/o/$org'
+    | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
@@ -672,6 +694,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/queues'
     | '/o/$org/projects/$project/storage'
     | '/o/$org/projects/$project/templates'
+    | '/o/$org/services/$service/analytics'
     | '/o/$org/services/$service/backups'
     | '/o/$org/services/$service/connection'
     | '/o/$org/services/$service/data'
@@ -713,6 +736,7 @@ export interface FileRouteTypes {
     | '/o/$org/updates'
     | '/o/$org/'
     | '/o/$org/services/$service'
+    | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
@@ -733,6 +757,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings'
     | '/o/$org/projects/$project/storage'
     | '/o/$org/projects/$project/templates'
+    | '/o/$org/services/$service/analytics'
     | '/o/$org/services/$service/backups'
     | '/o/$org/services/$service/connection'
     | '/o/$org/services/$service/data'
@@ -902,6 +927,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgSettingsIndexRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
+    '/o/$org/settings/analytics': {
+      id: '/o/$org/settings/analytics'
+      path: '/analytics'
+      fullPath: '/o/$org/settings/analytics'
+      preLoaderRoute: typeof OOrgSettingsAnalyticsRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
     '/o/$org/settings/backups': {
       id: '/o/$org/settings/backups'
       path: '/backups'
@@ -1049,6 +1081,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgServicesServiceIndexRouteImport
       parentRoute: typeof OOrgServicesServiceRoute
     }
+    '/o/$org/services/$service/analytics': {
+      id: '/o/$org/services/$service/analytics'
+      path: '/analytics'
+      fullPath: '/o/$org/services/$service/analytics'
+      preLoaderRoute: typeof OOrgServicesServiceAnalyticsRouteImport
+      parentRoute: typeof OOrgServicesServiceRoute
+    }
     '/o/$org/services/$service/backups': {
       id: '/o/$org/services/$service/backups'
       path: '/backups'
@@ -1186,6 +1225,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface OOrgSettingsRouteChildren {
+  OOrgSettingsAnalyticsRoute: typeof OOrgSettingsAnalyticsRoute
   OOrgSettingsBackupsRoute: typeof OOrgSettingsBackupsRoute
   OOrgSettingsGitRoute: typeof OOrgSettingsGitRoute
   OOrgSettingsHttpsRoute: typeof OOrgSettingsHttpsRoute
@@ -1197,6 +1237,7 @@ interface OOrgSettingsRouteChildren {
 }
 
 const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
+  OOrgSettingsAnalyticsRoute: OOrgSettingsAnalyticsRoute,
   OOrgSettingsBackupsRoute: OOrgSettingsBackupsRoute,
   OOrgSettingsGitRoute: OOrgSettingsGitRoute,
   OOrgSettingsHttpsRoute: OOrgSettingsHttpsRoute,
@@ -1212,6 +1253,7 @@ const OOrgSettingsRouteWithChildren = OOrgSettingsRoute._addFileChildren(
 )
 
 interface OOrgServicesServiceRouteChildren {
+  OOrgServicesServiceAnalyticsRoute: typeof OOrgServicesServiceAnalyticsRoute
   OOrgServicesServiceBackupsRoute: typeof OOrgServicesServiceBackupsRoute
   OOrgServicesServiceConnectionRoute: typeof OOrgServicesServiceConnectionRoute
   OOrgServicesServiceDataRoute: typeof OOrgServicesServiceDataRoute
@@ -1227,6 +1269,7 @@ interface OOrgServicesServiceRouteChildren {
 }
 
 const OOrgServicesServiceRouteChildren: OOrgServicesServiceRouteChildren = {
+  OOrgServicesServiceAnalyticsRoute: OOrgServicesServiceAnalyticsRoute,
   OOrgServicesServiceBackupsRoute: OOrgServicesServiceBackupsRoute,
   OOrgServicesServiceConnectionRoute: OOrgServicesServiceConnectionRoute,
   OOrgServicesServiceDataRoute: OOrgServicesServiceDataRoute,

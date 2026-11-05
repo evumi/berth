@@ -79,12 +79,14 @@ func load(ctx context.Context, os store.OrgStore, project string) (*document, er
 		return nil, err
 	}
 	var d document
-	if json.Unmarshal(r.Data, &d) != nil || d.Version != 1 {
+	// Version 2 adds standbys; a version 1 document reads as one without any.
+	if json.Unmarshal(r.Data, &d) != nil || d.Version != 1 && d.Version != 2 {
 		return nil, errors.New("invalid stored object storage configuration")
 	}
 	return &d, nil
 }
 func (m *Manager) save(ctx context.Context, os store.OrgStore, p string, d *document) error {
+	d.Version = 2
 	b, err := json.Marshal(d)
 	if err != nil {
 		return err
@@ -168,6 +170,9 @@ func (m *Manager) view(ctx context.Context, os store.OrgStore, p *core.Project, 
 		return nil, err
 	}
 	for _, n := range nodes {
+		if n.ID == v.NodeID {
+			v.NodeName = n.Name
+		}
 		if n.Worker && n.Status == core.NodeOnline && n.ID != v.NodeID {
 			v.ReplicaNodes = append(v.ReplicaNodes, ReplicaNode{ID: n.ID, Name: n.Name})
 		}
@@ -188,6 +193,8 @@ func (m *Manager) view(ctx context.Context, os store.OrgStore, p *core.Project, 
 			v.Replicas = append(v.Replicas, r.Replica)
 		}
 	}
+	v.Standbys = m.standbyViews(ctx, d)
+	v.LastFailover = d.LastFailover
 	svcs, err := os.Services(ctx, p.ID)
 	if err != nil {
 		return nil, err
@@ -501,6 +508,8 @@ func (m *Manager) Disable(ctx context.Context, org, project, env string) (*View,
 			return nil, err
 		}
 	}
+	// Standby keys are revoked best effort; reconcile retries what an unreachable standby kept.
+	m.revokeMembers(ctx, os, d)
 	for i := range d.Buckets {
 		b := &d.Buckets[i]
 		if !b.Public {

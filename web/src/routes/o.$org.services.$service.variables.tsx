@@ -23,6 +23,7 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch, Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
+import { SharedDatabasesCard } from '@/components/shared-databases'
 
 export const Route = createFileRoute('/o/$org/services/$service/variables')({
   component: VariablesTab,
@@ -244,6 +245,7 @@ function VariablesTab() {
         <Info className="size-3.5 shrink-0" />
         {t.variables.pendingDeploy}
       </p>
+      {svc.source.type !== 'database' && <SharedDatabasesCard org={org} svc={svc} canWrite={canWrite} />}
 
       <ConfirmDialog
         open={blocker.status === 'blocked'}

@@ -240,6 +240,13 @@ func (o *Orchestrator) stopInstance(ctx context.Context, os store.OrgStore, i co
 func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agentpb.Hello) {
 	defer o.Kick() // deployments may be waiting for a node
 	o.cancelFailover(node.ID)
+	// First, and apart from the hello: a Redis primary promoted away from while the node was
+	// offline must stop answering as a primary before anything else reaches it.
+	o.bg.Go(func() { o.fenceRedisUntilDone(node.ID) })
+	o.bg.Go(func() { o.fenceLibSQLUntilDone(node.ID) })
+	if o.cfg.StorageReturned != nil {
+		o.bg.Go(func() { o.cfg.StorageReturned(context.WithoutCancel(ctx), node.ID) })
+	}
 	changed := false
 	var untracked []string // container ids
 	var exited []core.Instance
@@ -262,7 +269,7 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 					continue
 				}
 				if inst, ok := byID[id]; ok {
-					if o.adoptAddr(ctx, node.ID, inst, c.GetContainerId(), c.GetBackendAddr()) {
+					if o.adoptAddr(ctx, node.ID, inst, c.GetContainerId(), c.GetBackendAddr(), c.GetExtraBackendAddrs()) {
 						changed = true
 					}
 					if c.GetState() == "exited" && inst.State == core.InstanceHealthy {
@@ -357,24 +364,48 @@ func (o *Orchestrator) sweepLeftovers(ctx context.Context, nodeID string) {
 	}
 }
 
-// adoptAddr records the address a node reports for one of its instances' containers, when it
-// differs from the stored one. Only a container of the instance on that node may move it: a
-// node never redirects another node's (or another org's) instance. Only the address is
-// written: a whole row from this copy would undo routing changes a deployment made since it
-// was read. It reports whether the address changed (the caller pushes routes).
-func (o *Orchestrator) adoptAddr(ctx context.Context, nodeID string, inst core.Instance, containerID, addr string) bool {
-	if inst.NodeID != nodeID || addr == "" || addr == inst.BackendAddr {
+// adoptAddr records the address a node reports for one of its instances' containers, and those
+// of its extra ports, when they differ from the stored ones. Only a container of the instance
+// on that node may move them: a node never redirects another node's (or another org's)
+// instance. Only the addresses are written: a whole row from this copy would undo routing
+// changes a deployment made since it was read. It reports whether an address changed (the
+// caller pushes routes, which also refreshes east-west).
+func (o *Orchestrator) adoptAddr(ctx context.Context, nodeID string, inst core.Instance, containerID, addr string, extra map[int32]string) bool {
+	if inst.NodeID != nodeID {
 		return false
 	}
 	if containerID != "" && inst.ContainerID != "" && containerID != inst.ContainerID {
 		return false
 	}
-	if err := o.store.Org(inst.OrgID).UpdateInstanceAddr(ctx, inst.ID, "", addr); err != nil {
-		return false
+	changed := false
+	if addr != "" && addr != inst.BackendAddr {
+		if err := o.store.Org(inst.OrgID).UpdateInstanceAddr(ctx, inst.ID, "", addr); err == nil {
+			o.noteAddr(inst.ID, addr)
+			o.log.Info("instance address changed", "node", nodeID, "instance", inst.ID, "from", inst.BackendAddr, "to", addr)
+			changed = true
+		}
 	}
-	o.noteAddr(inst.ID, addr)
-	o.log.Info("instance address changed", "node", nodeID, "instance", inst.ID, "from", inst.BackendAddr, "to", addr)
-	return true
+	if x, ok := movedExtra(inst.ExtraBackends, extra); ok {
+		if err := o.store.Org(inst.OrgID).UpdateInstanceExtraBackends(ctx, inst.ID, x); err == nil {
+			o.log.Info("instance extra port addresses changed", "node", nodeID, "instance", inst.ID, "from", inst.ExtraBackends, "to", x)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// movedExtra merges the reported addresses of the recorded extra ports into the stored ones;
+// false when none of them moved. A port the panel never recorded is not adopted.
+func movedExtra(stored map[int]string, reported map[int32]string) (map[int]string, bool) {
+	out := maps.Clone(stored)
+	moved := false
+	for p, old := range stored {
+		if a := reported[int32(p)]; a != "" && a != old {
+			out[p] = a
+			moved = true
+		}
+	}
+	return out, moved
 }
 
 // OnEvent records container crashes on the deployment timeline and arms their recovery
@@ -385,7 +416,7 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	case "die", "oom", "stop":
 	case "start":
 		o.cancelRecovery(nodeID, ev.GetInstanceId(), ev.GetContainerId())
-		if ev.GetBackendAddr() == "" {
+		if ev.GetBackendAddr() == "" && len(ev.GetExtraBackendAddrs()) == 0 {
 			return
 		}
 	default:
@@ -402,7 +433,7 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 			continue
 		}
 		if ev.GetAction() == "start" {
-			if o.adoptAddr(ctx, nodeID, i, ev.GetContainerId(), ev.GetBackendAddr()) {
+			if o.adoptAddr(ctx, nodeID, i, ev.GetContainerId(), ev.GetBackendAddr(), ev.GetExtraBackendAddrs()) {
 				rctx, rcancel := context.WithTimeout(context.Background(), o.cfg.RouteTimeout)
 				if err := o.router.RefreshRoutes(rctx); err != nil {
 					o.log.Warn("push routes after an instance moved", "instance", i.ID, "err", err)

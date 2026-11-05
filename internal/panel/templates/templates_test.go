@@ -303,7 +303,7 @@ func TestEvumiDuckDB(t *testing.T) {
 	if !a.VolumeOverlap || a.Stateful || a.StopGrace != 60 || a.Health.Path != "/_evumi/ready" {
 		t.Fatalf("analytics writer/probe contract: %+v", a)
 	}
-	if res.Database == nil || res.Database.Replicas != 2 || res.Database.Strategy != core.StrategyRolling || res.Database.Source.DatabaseKind != "redis" {
+	if res.Database == nil || res.Database.Replicas != 3 || res.Database.Strategy != core.StrategyRolling || res.Database.Source.DatabaseKind != "redis" {
 		t.Fatalf("Redis HA contract: %+v", res.Database)
 	}
 	var app *core.Service
@@ -362,6 +362,7 @@ func TestCatalogRolloutValidation(t *testing.T) {
 		{"bad health path", "rollouts: {app: {strategy: bluegreen, health_path: ready}}"},
 		{"DuckDB overlap", "duckdb: {service: app}\nrollouts: {app: {strategy: bluegreen, volume_overlap: true}}"},
 		{"too many members", "database: {name: db, kind: redis, replicas: 6}"},
+		{"even redis members", "database: {name: db, kind: redis, replicas: 2}"},
 		{"negative members", "database: {name: db, kind: redis, replicas: -1}"},
 		{"nonclustered members", "database: {name: db, kind: libsql, replicas: 2}"},
 		{"MongoDB majority", "database: {name: db, kind: mongodb, replicas: 2}"},

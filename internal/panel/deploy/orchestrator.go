@@ -25,6 +25,12 @@ type Config struct {
 	// ReconcileResources runs for freshly built or promoted declarations, before variables or predeploy.
 	ReconcileResources func(context.Context, *core.Deployment, *core.Service, *core.Environment, *berthjson.Config, func(string)) error
 
+	// PromoteStorage moves project object storages whose primary is on a node offline past the
+	// grace period to a standby; idempotent, an error retries the failover run. StorageReturned
+	// restarts the former primaries on a reconnected node as standbys. Both optional.
+	PromoteStorage  func(ctx context.Context, nodeID string) error
+	StorageReturned func(ctx context.Context, nodeID string)
+
 	// DataDir holds the deploy journal (restart recovery). Empty keeps it in memory only.
 	DataDir string
 	// PollInterval is how often the queue is polled without a Kick (default 2 s).

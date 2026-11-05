@@ -18,18 +18,17 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/mail"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/outbound"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -105,45 +104,15 @@ func New(cfg Config, st store.Store, box Box) *Notifier {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	dialer := &net.Dialer{Timeout: cfg.Timeout}
-	if !cfg.AllowPrivate {
-		dialer.Control = denyPrivate
-	}
-	tr := &http.Transport{
-		Proxy:               nil, // never route notifications through an environment proxy
-		DialContext:         dialer.DialContext,
-		TLSHandshakeTimeout: cfg.Timeout,
-		MaxIdleConns:        10,
-		IdleConnTimeout:     30 * time.Second,
-	}
 	return &Notifier{
 		cfg: cfg, store: st, box: box, log: cfg.Log,
-		http: &http.Client{Transport: tr, Timeout: cfg.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse // a redirect could point at an internal address
-		}},
+		http: outbound.Client(outbound.Options{
+			Timeout:      cfg.Timeout,
+			NoRedirects:  true,
+			AllowPrivate: cfg.AllowPrivate,
+		}),
 		deaths: map[string][]time.Time{}, crashSent: map[string]time.Time{}, nodeState: map[string]core.NodeStatus{}, certSent: map[string]bool{},
 	}
-}
-
-// denyPrivate runs after DNS resolution, so a hostname that resolves to an internal address
-// (or rebinds to one) is refused too.
-func denyPrivate(network, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || isCGNAT(ip) {
-		return errors.New("notification target resolves to a private or local address")
-	}
-	return nil
-}
-
-// isCGNAT covers 100.64.0.0/10, which is also the node mesh range.
-func isCGNAT(ip net.IP) bool {
-	v4 := ip.To4()
-	return v4 != nil && v4[0] == 100 && v4[1]&0xc0 == 64
 }
 
 // Wait blocks until in-flight deliveries finish (tests, shutdown).

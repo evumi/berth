@@ -32,6 +32,12 @@
 网段的对端能提供 `CF-Connecting-IP`；自定义代理单独配置网段和 IP 请求头。不信任用户传入的国家头。
 Traefik 必须保留真实对端，不要开启 `forwardedHeaders.insecure`。
 
+经过可信 Edge 的应用请求可读取 `X-Berth-Client-IP` 和 `X-Berth-Client-Country`（两位国家代码）。
+即使未启用 WAF 或地域路由，Edge 也使用平台的可信代理策略。已验证的 Cloudflare 对端及其有效国家头
+优先，否则使用配置的代理策略和本地 GeoIP。CF 网段取自面板刷新后的列表；与 WAF、请求脚本和地域选择不同，自定义代理策略下这两个头仍优先采用已验证的 CF 对端。Edge 会清除客户端提交的同名头；两种来源均无法识别国家时不发送国家头，无法确认来源时也不发送 IP 头。
+服务仅在确保请求只能从可信 Edge 到达时才能信任这些值，直连后端、旧 Agent 和 S3 专用路由不提供此保证。
+按这些头返回不同内容的应用必须设置对应 `Vary` 或禁止共享缓存；详见 [Edge 缓存](EDGE-CACHE.md)。
+
 自定义请求头选 X-Forwarded-For 或 X-Real-IP 时，节点自己的 Traefik 要先信任配置的网段才会转发
 该请求头；Agent 会推导并持久化这份信任，变化时重建一次 Traefik（该节点有几秒停机，见 WAF.md
 "Visitor IP and Cloudflare"）。CF-Connecting-IP、True-Client-IP、Fastly-Client-IP 不需要重启。

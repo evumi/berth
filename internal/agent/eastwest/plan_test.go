@@ -209,3 +209,40 @@ func TestServiceShortDNSKeepsBothLegacyAliases(t *testing.T) {
 		t.Fatal("accepted duplicate service DNS identity")
 	}
 }
+
+// A member alias listens on its replication port too: one container holds both ports, the
+// config forwards each to its own backends, and both are on the container's allowlist.
+func TestPlanExtraPorts(t *testing.T) {
+	m0 := svc("d2--m0", 8080, "100.64.0.2:40000")
+	m0.ExtraPorts = []*agentpb.ProxiedPort{{Port: 5001, Backends: []string{"100.64.0.2:40001"}}}
+	ps, err := Plan(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{
+		env("env_a", m0, svc("other", 5001, "100.64.0.3:40010")),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "other" also listens on 5001, so it cannot share the member's container.
+	if len(ps) != 2 || len(ps[0].Services) != 1 || ps[0].Services[0].Alias != "d2--m0" {
+		t.Fatalf("slots %+v", ps)
+	}
+	cfg := string(ps[0].Config())
+	for _, want := range []string{"bind :8080", "bind :5001", "frontend fe_d2--m0_p5001", "server b0 100.64.0.2:40001\n"} {
+		if !strings.Contains(cfg, want) {
+			t.Fatalf("config lacks %q:\n%s", want, cfg)
+		}
+	}
+	if bs := ps[0].Backends(); len(bs) != 2 || bs[1] != netip.MustParseAddrPort("100.64.0.2:40001") {
+		t.Fatalf("backends %v", bs)
+	}
+	for _, bad := range [][]*agentpb.ProxiedPort{
+		{{Port: 8080, Backends: []string{"100.64.0.2:1"}}},
+		{{Port: 0, Backends: []string{"100.64.0.2:1"}}},
+		{{Port: 5001, Backends: []string{"not-an-addr"}}},
+	} {
+		s := svc("d2--m0", 8080, "100.64.0.2:40000")
+		s.ExtraPorts = bad
+		if _, err := Plan(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", s)}}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%v accepted: %v", bad, err)
+		}
+	}
+}

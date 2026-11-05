@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -68,6 +69,7 @@ func recoveryWorld(t *testing.T) (*world, *recoveryAgents) {
 	f := &recoveryAgents{fakeAgents: w.agents, checked: make(chan struct{}, 16)}
 	w.m.Agents = f
 	w.m.recoveryInterval = time.Millisecond
+	must(t, w.st.System().UpsertNode(context.Background(), &core.Node{ID: "original-node", Name: "original-node", Status: core.NodeOffline}))
 	return w, f
 }
 
@@ -206,6 +208,36 @@ func TestOfflineRecoveryRemainsPendingWithoutDeletingEvidence(t *testing.T) {
 	must(t, err)
 	if got.Status != store.RunRecovering || got.Finished() || len(w.orch.queued) != 0 || len(f.jobs) != 0 {
 		t.Fatalf("offline execution %+v", got)
+	}
+}
+
+// A node that never comes back must not hold the job's overlap check forever.
+func TestRecoveryGivesUpOnALostNode(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(w *world)
+	}{
+		{"removed", func(w *world) { must(t, w.st.System().DeleteNode(context.Background(), "original-node")) }},
+		{"away past the timeout", func(w *world) { w.clock = w.clock.Add(300*time.Second + recoverGiveUp + time.Minute) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, f := recoveryWorld(t)
+			j := w.job(t, "cleanup", "@daily", cmdTarget)
+			r := previousRun(t, w, j, "command")
+			f.err = errors.New("node is offline")
+			tc.setup(w)
+			w.m.Recover(context.Background())
+			w.wait(t, j.ID, store.RunResultUnknown)
+			w.m.wg.Wait()
+			if len(f.jobs) != 0 {
+				t.Fatal("the run was sent again")
+			}
+			got, err := w.os.CronRun(context.Background(), r.ID)
+			must(t, err)
+			if !got.Finished() {
+				t.Fatalf("run %+v", got)
+			}
+		})
 	}
 }
 

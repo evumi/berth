@@ -1,5 +1,7 @@
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
+  AnalyticsConnection,
+  AnalyticsProvider,
   NodeCleanupSettings,
   NodeCleanupState,
   RegistryCredential, RegistryCredentialInput, ProductionState, BuildIntegration,
@@ -26,6 +28,9 @@ import type {
   KvItem,
   KvValue,
   ProjectCapabilities,
+  EvumiUpgrade,
+  EvumiUpgradeChange,
+  EvumiUpgradeRequest,
   DeadLetter,
   DlqSelection,
   Queue,
@@ -85,6 +90,7 @@ import type {
   DatabaseView,
   PreviewDatabaseMode,
   PreviewModeChange,
+  SharedDatabase,
   DatabaseConnection,
   DatabaseCredentials,
   ExternalAccessInput,
@@ -449,6 +455,11 @@ export const api = {
   revokeShareLink: (org: string, link: string) => request<void>(`${o(org)}/share-links/${id(link)}`, { method: 'DELETE' }),
   deleteProject: (org: string, project: string) =>
     request<void>(`${o(org)}/projects/${id(project)}`, { method: 'DELETE' }),
+  /** 404 when the project has no Evumi installation. */
+  templateUpgrade: (org: string, project: string) => request<EvumiUpgrade>(`${o(org)}/projects/${id(project)}/template/upgrade`),
+  /** Owners only. Runs `step` (409 when it is no longer the next one); dry_run changes nothing. */
+  runTemplateUpgrade: (org: string, project: string, body: EvumiUpgradeRequest) =>
+    request<{ upgrade: EvumiUpgrade; change: EvumiUpgradeChange }>(`${o(org)}/projects/${id(project)}/template/upgrade`, { method: 'POST', body }),
   // Capabilities (cron, KV, queues, alarms) and the project's Valkey behind KV/queues/alarms.
   capabilities: (org: string, project: string) =>
     request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities`),
@@ -458,6 +469,9 @@ export const api = {
       method: 'PUT',
       body: enabled || confirm === undefined ? { enabled } : { enabled, confirm },
     }),
+  /** Owners only. 1, 3 or 5; 422 for an even count, 409 going from several back to one. */
+  setValkeyMembers: (org: string, project: string, members: number) =>
+    request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities/valkey/members`, { method: 'PUT', body: { members } }),
   resetPreviewData: (org: string, project: string, name: 'kv' | 'queues' | 'alarms' | 'storage' | 'd2', confirm: string) =>
     request<void>(`${o(org)}/projects/${id(project)}/capabilities/${id(name)}/reset-preview`, { method: 'POST', body: { confirm, scope: 'preview' } }),
   d2: (org: string, project: string, env: string) =>
@@ -559,6 +573,10 @@ export const api = {
   createRegistryCredential: (org: string, body: RegistryCredentialInput) => request<RegistryCredential>(`${o(org)}/registry-credentials`, { method: 'POST', body }),
   updateRegistryCredential: (org: string, credential: string, body: RegistryCredentialInput) => request<RegistryCredential>(`${o(org)}/registry-credentials/${id(credential)}`, { method: 'PUT', body }),
   deleteRegistryCredential: (org: string, credential: string) => request<void>(`${o(org)}/registry-credentials/${id(credential)}`, { method: 'DELETE' }),
+  analyticsProviders: (org: string) => list<AnalyticsProvider>(`${o(org)}/analytics/providers`),
+  analyticsConnections: (org: string) => list<AnalyticsConnection>(`${o(org)}/analytics/connections`),
+  deleteAnalyticsProvider: (org: string, provider: string) => request<void>(`${o(org)}/analytics/providers/${id(provider)}`, { method: 'DELETE' }),
+  deleteAnalyticsConnection: (org: string, connection: string) => request<void>(`${o(org)}/analytics/connections/${id(connection)}`, { method: 'DELETE' }),
   buildIntegration: (org: string, service: string) => request<BuildIntegration>(`${o(org)}/services/${id(service)}/build/integration`),
   buildWorkflow: (org: string, service: string) => request<{ path: string; content: string }>(`${o(org)}/services/${id(service)}/build/workflow`),
   production: (org: string, service: string) => request<ProductionState>(`${o(org)}/services/${id(service)}/production`),
@@ -761,6 +779,9 @@ export const api = {
     request<DatabaseView>(`${o(org)}/services/${id(service)}/links`, { method: 'POST', body: { service_id: target } }),
   deleteLink: (org: string, service: string, target: string) =>
     request<void>(`${o(org)}/services/${id(service)}/links/${id(target)}`, { method: 'DELETE' }),
+  putOrgShare: (org: string, service: string, shared: boolean) =>
+    request<DatabaseView>(`${o(org)}/services/${id(service)}/org-share`, { method: 'PUT', body: { shared } }),
+  sharedDatabases: (org: string, project?: string) => request<SharedDatabase[]>(`${o(org)}/shared-databases`, { query: { project } }),
   putPreviewDatabase: (org: string, service: string, mode: PreviewDatabaseMode) =>
     request<PreviewModeChange>(`${o(org)}/services/${id(service)}/preview-database`, { method: 'PUT', body: { mode } }),
   connection: async (org: string, service: string, environment?: string) =>

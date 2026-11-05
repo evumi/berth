@@ -21,7 +21,7 @@ func TestWorkerEditorSnapshotsPublishAndIsolation(t *testing.T) {
 	root := "/orgs/" + world.orgA + "/projects/" + project.Project.ID + "/worker"
 	var doc workerView
 	c.must(201, "POST", root, map[string]string{}, &doc)
-	if doc.Database != "sqlite" || len(doc.Revision) != 64 || doc.Service.Source.Type != core.SourceWorker || doc.Service.Replicas != 1 || !doc.Service.Stateful {
+	if doc.Database != "none" || len(doc.Revision) != 64 || doc.Service.Source.Type != core.SourceWorker || doc.Service.Replicas != 1 || doc.Service.Stateful || len(doc.Service.Volumes) != 0 {
 		t.Fatalf("bad Worker %+v", doc)
 	}
 	old := doc.Revision
@@ -55,7 +55,9 @@ func TestWorkerEditorSnapshotsPublishAndIsolation(t *testing.T) {
 	if generic.CommitSHA != doc.Revision {
 		t.Fatal("generic deployment missing revision")
 	}
-	c.must(422, "PATCH", "/orgs/"+world.orgA+"/services/"+doc.Service.ID, map[string]any{"replicas": 2}, nil)
+	c.must(200, "PATCH", "/orgs/"+world.orgA+"/services/"+doc.Service.ID, map[string]any{"replicas": 2}, nil)
+	c.must(422, "PATCH", "/orgs/"+world.orgA+"/services/"+doc.Service.ID, map[string]any{"stateful": true, "volumes": []core.Volume{{Name: "data", MountPath: "/data"}}}, nil)
+	c.must(422, "PUT", root, workerWrite{Revision: doc.Revision, Database: "sqlite"}, nil)
 	c.must(422, "PATCH", "/orgs/"+world.orgA+"/services/"+doc.Service.ID, map[string]any{"source": map[string]string{"type": "image", "image": "nginx:alpine"}}, nil)
 	// Neither an arbitrary URL nor the platform event endpoint is a debug target.
 	for _, path := range []string{"https://elsewhere.test/", "//elsewhere.test/", "/__berth/events"} {
@@ -66,8 +68,8 @@ func TestWorkerEditorSnapshotsPublishAndIsolation(t *testing.T) {
 	outsider.must(404, "GET", root, nil, nil)
 }
 func TestWorkerCanonicalSnapshotAndRejectCollision(t *testing.T) {
-	a := starterWorker("sqlite")
-	b := starterWorker("sqlite")
+	a := starterWorker("libsql")
+	b := starterWorker("libsql")
 	b.Files[0], b.Files[1] = b.Files[1], b.Files[0]
 	da, e := workerSnapshot(a)
 	if e != nil {
@@ -163,6 +165,7 @@ func TestWorkerTesterBindsContainerAndEnvironment(t *testing.T) {
 	os := h.db.Org(world.orgA)
 	dep := &core.Deployment{ServiceID: doc.Service.ID, EnvironmentID: p.Env.ID, Status: core.DeployLive, CommitSHA: doc.Revision, Image: "tested"}
 	must(t, os.CreateDeployment(ctx, dep))
+	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "node-worker", Status: core.NodeOnline}))
 	in := &core.Instance{DeploymentID: dep.ID, NodeID: "node-worker", ContainerID: "container-worker", State: core.InstanceHealthy, BackendAddr: "127.0.0.1:12345"}
 	must(t, os.CreateInstance(ctx, in))
 	agent := &workerInvoker{}
@@ -177,7 +180,7 @@ func TestWorkerTesterBindsContainerAndEnvironment(t *testing.T) {
 }
 
 func TestGitWorkerCreationStorageDeployAndPromotion(t *testing.T) {
-	for _, database := range []string{"sqlite", "libsql"} {
+	for _, database := range []string{"none", "libsql"} {
 		t.Run(database, func(t *testing.T) {
 			h := newHarness(t)
 			world := setupWorld(t, h)
@@ -191,10 +194,10 @@ func TestGitWorkerCreationStorageDeployAndPromotion(t *testing.T) {
 			root := "/orgs/" + world.orgA + "/projects/" + p.Project.ID + "/worker"
 			var doc workerView
 			c.must(201, "POST", root, map[string]any{"database": database, "source": map[string]string{"repo_url": "https://github.com/example/app.git", "branch": "main"}}, &doc)
-			if doc.Mode != store.WorkerModeGit || !doc.Service.Source.WorkerApp() || len(doc.Files) != 0 || doc.Service.Stateful != (database == "sqlite") {
+			if doc.Mode != store.WorkerModeGit || !doc.Service.Source.WorkerApp() || len(doc.Files) != 0 || doc.Service.Stateful {
 				t.Fatalf("unexpected Git Worker: %+v", doc)
 			}
-			if (len(doc.Service.Volumes) == 1) != (database == "sqlite") {
+			if len(doc.Service.Volumes) != 0 {
 				t.Fatal("incorrect storage")
 			}
 			c.must(409, "PUT", root, workerWrite{Revision: doc.Revision, Database: database}, nil)
@@ -202,12 +205,7 @@ func TestGitWorkerCreationStorageDeployAndPromotion(t *testing.T) {
 			for _, patch := range []any{
 				map[string]any{"source": map[string]string{"repo_url": ""}},
 				map[string]any{"source": map[string]string{"repo_url": "https://github.com/example/other.git"}},
-				map[string]any{"stateful": database != "sqlite", "volumes": func() []core.Volume {
-					if database == "sqlite" {
-						return []core.Volume{}
-					}
-					return []core.Volume{{Name: "data", MountPath: "/data"}}
-				}()},
+				map[string]any{"stateful": true, "volumes": []core.Volume{{Name: "data", MountPath: "/data"}}},
 			} {
 				c.must(422, "PATCH", serviceURL, patch, nil)
 			}
@@ -270,6 +268,7 @@ func TestWorkerWithoutDatabase(t *testing.T) {
 	if doc.Database != "none" {
 		t.Fatal("save changed database mode")
 	}
+	world.owner.must(200, "PATCH", "/orgs/"+world.orgA+"/services/"+doc.Service.ID, map[string]any{"replicas": 2}, nil)
 }
 
 func TestWorkerCreatesVisibleSharedD2(t *testing.T) {
@@ -295,6 +294,43 @@ func TestWorkerCreatesVisibleSharedD2(t *testing.T) {
 	if db.ID == "" || db.Source.DatabaseKind != "libsql" {
 		t.Fatalf("shared D2 not visible: %+v", services.Items)
 	}
+	// A D2 Worker keeps no local data: no volume, and the service's own replicas and strategy.
+	if doc.Service.Stateful || len(doc.Service.Volumes) != 0 || doc.Service.Strategy == core.StrategyRecreate {
+		t.Fatalf("D2 Worker shape %+v", doc.Service)
+	}
+	serviceURL := "/orgs/" + world.orgA + "/services/" + doc.Service.ID
+	var svc core.Service
+	world.owner.must(200, "PATCH", serviceURL, map[string]any{"replicas": 3, "strategy": "rolling"}, &svc)
+	if svc.Replicas != 3 || svc.Strategy != core.StrategyRolling {
+		t.Fatalf("replicas %d strategy %s", svc.Replicas, svc.Strategy)
+	}
+	world.owner.must(422, "PATCH", serviceURL, map[string]any{"stateful": true, "volumes": []core.Volume{{Name: "data", MountPath: "/data"}}}, nil)
+	// A D2 Worker created before keeps the unused /data volume until it is dropped, one way.
+	ctx := context.Background()
+	os := h.db.Org(world.orgA)
+	legacy, err := os.Service(ctx, doc.Service.ID)
+	must(t, err)
+	legacy.Replicas, legacy.Strategy, legacy.Stateful, legacy.Volumes = 1, core.StrategyRecreate, true, []core.Volume{{Name: "data", MountPath: "/data"}}
+	must(t, os.UpdateService(ctx, legacy))
+	world.owner.must(422, "PATCH", serviceURL, map[string]any{"replicas": 2}, nil)
+	world.owner.must(200, "PATCH", serviceURL, map[string]any{"stateful": false, "volumes": []core.Volume{}, "replicas": 2, "strategy": "rolling"}, &svc)
+	if svc.Stateful || len(svc.Volumes) != 0 || svc.Replicas != 2 {
+		t.Fatalf("dropped volume %+v", svc)
+	}
+	// The D2 database itself takes replicas through the same API, and never goes back to one.
+	dbURL := "/orgs/" + world.orgA + "/services/" + db.ID
+	world.owner.must(422, "GET", dbURL+"/members", nil, nil)
+	var dbSvc struct {
+		core.Service
+		D2 bool `json:"d2"`
+	}
+	world.owner.must(200, "PATCH", dbURL, map[string]any{"replicas": 3}, &dbSvc)
+	if dbSvc.Replicas != 3 || dbSvc.Strategy != core.StrategyRolling || !dbSvc.D2 {
+		t.Fatalf("D2 replicas %d strategy %s d2 %t", dbSvc.Replicas, dbSvc.Strategy, dbSvc.D2)
+	}
+	world.owner.must(200, "GET", dbURL+"/members", nil, nil)
+	world.owner.must(422, "PATCH", dbURL, map[string]any{"replicas": 1}, nil)
+	world.owner.must(422, "PATCH", dbURL, map[string]any{"replicas": 9}, nil)
 	world.owner.must(409, "DELETE", root+"/d2/bindings/"+doc.Service.ID, nil, nil)
 	// A Worker cannot lose its fixed D2 binding, including through generic service APIs.
 	world.owner.must(409, "PUT", root+"/d2", map[string]bool{"enabled": false}, nil)

@@ -49,6 +49,13 @@ type SystemStore interface {
 	SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (*core.User, error)
 	DeleteSession(ctx context.Context, tokenHash []byte) error
 
+	// ConsumeAnalyticsAuthTx looks up the authorization by state hash and marks it consumed in
+	// one statement, only while it is unconsumed and unexpired. A second call, an unknown state
+	// and an expired one all return core.ErrNotFound.
+	ConsumeAnalyticsAuthTx(ctx context.Context, stateHash []byte, now time.Time) (*core.AnalyticsAuthTx, error)
+	CreateAnalyticsAuthTx(ctx context.Context, tx *core.AnalyticsAuthTx) error
+	DeleteExpiredAnalyticsAuthTx(ctx context.Context, now time.Time) error
+
 	// CreateOrg creates the org, its owner membership and its data key in one transaction.
 	CreateOrg(ctx context.Context, o *core.Org, ownerID string, key *core.OrgKey) error
 	OrgsForUser(ctx context.Context, userID string) ([]core.Org, []core.Membership, error)
@@ -435,6 +442,9 @@ type OrgStore interface {
 	// container, or a reconnected agent that republished a port). containerID "" keeps the
 	// stored one.
 	UpdateInstanceAddr(ctx context.Context, id, containerID, backendAddr string) error
+	// UpdateInstanceExtraBackends writes only the extra published addresses (container port ->
+	// host:port) of a started container; nil clears them.
+	UpdateInstanceExtraBackends(ctx context.Context, id string, addrs map[int]string) error
 	// UpdateInstanceRouting writes only state and weight, while the stored state is still
 	// `from` (CAS; core.ErrConflict otherwise). from "" writes whatever the stored state is.
 	UpdateInstanceRouting(ctx context.Context, id string, from, to core.InstanceState, weight int) error
@@ -513,6 +523,35 @@ type OrgStore interface {
 	ShareLinks(ctx context.Context, environmentID string, since time.Time) ([]core.ShareLink, error)
 	// RevokeShareLink sets revoked_at once; revoking a revoked link changes nothing.
 	RevokeShareLink(ctx context.Context, id string, at time.Time) error
+
+	// Service analytics (BERTH-INTEGRATION.md section 2). Upserts keep the stored ID.
+	// UpsertAnalyticsProvider matches on instance_id; DeleteAnalyticsProvider also removes the
+	// bindings of its connections. DeleteAnalyticsConnection leaves bindings in place, unlinked.
+	UpsertAnalyticsProvider(ctx context.Context, p *core.AnalyticsProvider) error
+	// UpdateAnalyticsProvider rewrites the row with p.ID in place, instance and app URL included,
+	// so a replaced managed instance keeps the connections the caller marks for reauth.
+	UpdateAnalyticsProvider(ctx context.Context, p *core.AnalyticsProvider) error
+	AnalyticsProvider(ctx context.Context, id string) (*core.AnalyticsProvider, error)
+	AnalyticsProviderByURL(ctx context.Context, appURL string) (*core.AnalyticsProvider, error)
+	AnalyticsProviders(ctx context.Context) ([]core.AnalyticsProvider, error)
+	DeleteAnalyticsProvider(ctx context.Context, id string) error
+	// UpsertAnalyticsConnection matches on (provider, grant) and updates that row on re-grant.
+	UpsertAnalyticsConnection(ctx context.Context, c *core.AnalyticsConnection) error
+	AnalyticsConnection(ctx context.Context, id string) (*core.AnalyticsConnection, error)
+	AnalyticsConnections(ctx context.Context) ([]core.AnalyticsConnection, error)
+	// SetAnalyticsConnectionTokens writes the sealed tokens and refresh time of c.ID only.
+	SetAnalyticsConnectionTokens(ctx context.Context, c *core.AnalyticsConnection) error
+	SetAnalyticsConnectionState(ctx context.Context, id, status, problemCode string) error
+	SetAnalyticsConnectionSites(ctx context.Context, id, siteCacheJSON string) error
+	DeleteAnalyticsConnection(ctx context.Context, id string) error
+	// PutAnalyticsBinding inserts or replaces the binding of (service, environment). Only
+	// production environments of the org's services take one.
+	PutAnalyticsBinding(ctx context.Context, b *core.AnalyticsBinding) error
+	AnalyticsBinding(ctx context.Context, serviceID, environmentID string) (*core.AnalyticsBinding, error)
+	AnalyticsBindings(ctx context.Context) ([]core.AnalyticsBinding, error)
+	DeleteAnalyticsBinding(ctx context.Context, serviceID, environmentID string) error
+	PutAnalyticsDiscovery(ctx context.Context, d *core.AnalyticsDiscovery) error
+	AnalyticsDiscovery(ctx context.Context, serviceID, environmentID string) (*core.AnalyticsDiscovery, error)
 }
 
 // PushHead is the latest push webhook processed for a branch (P1).

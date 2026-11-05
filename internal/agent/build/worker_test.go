@@ -10,7 +10,7 @@ import (
 )
 
 func workerRequest() *agentpb.Build {
-	return &agentpb.Build{OrgId: "org", ProjectId: "prj", ServiceId: "svc", Image: "berth/svc:worker", WorkerRevision: "wrev_test", WorkerDatabase: "sqlite", WorkerFiles: map[string]string{"functions/index.ts": "export const GET=() => ({ok:true})"}}
+	return &agentpb.Build{OrgId: "org", ProjectId: "prj", ServiceId: "svc", Image: "berth/svc:worker", WorkerRevision: "wrev_test", WorkerDatabase: "none", WorkerFiles: map[string]string{"functions/index.ts": "export const GET=() => ({ok:true})"}}
 }
 
 func TestWorkerBuildSourceRejectsMixedConfiguration(t *testing.T) {

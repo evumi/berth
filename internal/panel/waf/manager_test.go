@@ -3,6 +3,8 @@ package waf
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
 	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 type emptyEdge struct{}
@@ -90,6 +93,82 @@ func TestLiveRepositoryPolicyAndFork(t *testing.T) {
 	}
 }
 
+func TestEdgeInputClientIPPolicy(t *testing.T) {
+	ctx := context.Background()
+	for _, enabled := range []bool{false, true} {
+		for _, mode := range []string{"cloudflare", "custom"} {
+			t.Run(fmt.Sprintf("enabled=%t/%s", enabled, mode), func(t *testing.T) {
+				db := memstore.New()
+				routes := &fakeRoutes{}
+				m := New(Config{Store: db, Edge: emptyEdge{}, Routes: routes})
+				p := core.DefaultWAFPlatform()
+				p.Enabled = enabled
+				p.ClientIP = core.WAFClientIP{Mode: mode, Header: "X-Real-IP", TrustedCIDRs: []string{"192.0.2.0/24"}}
+				if err := m.Put(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+				if routes.called != 1 {
+					t.Fatalf("policy update refreshed routes %d times", routes.called)
+				}
+				want := p.ClientIP
+				if mode == "cloudflare" {
+					want = core.WAFClientIP{Mode: "cloudflare", TrustedCIDRs: append([]string(nil), m.ranges.CIDRs...)}
+				}
+				out, err := m.EdgeInput(ctx, nil)
+				if err != nil || out.ClientIPPolicy == nil || !reflect.DeepEqual(*out.ClientIPPolicy, want) {
+					t.Fatalf("policy = %+v, error = %v, want %+v", out, err, want)
+				}
+			})
+		}
+	}
+}
+
+type failSecondWAFRead struct {
+	store.Store
+	system *failSecondWAFSystem
+}
+
+func (s *failSecondWAFRead) System() store.SystemStore { return s.system }
+
+type failSecondWAFSystem struct {
+	store.SystemStore
+	reads int
+}
+
+var errClientIPRead = errors.New("client IP read failed")
+
+func (s *failSecondWAFSystem) SystemSetting(ctx context.Context, key string) ([]byte, error) {
+	if key == "waf" {
+		s.reads++
+		if s.reads == 2 {
+			return nil, errClientIPRead
+		}
+	}
+	return s.SystemStore.SystemSetting(ctx, key)
+}
+
+func TestEdgeInputRejectsClientIPReadFailure(t *testing.T) {
+	db := memstore.New()
+	s := &failSecondWAFRead{Store: db, system: &failSecondWAFSystem{SystemStore: db.System()}}
+	m := New(Config{Store: s, Edge: emptyEdge{}})
+	out, err := m.EdgeInput(context.Background(), nil)
+	if out != nil || !errors.Is(err, errClientIPRead) {
+		t.Fatalf("output = %+v, error = %v", out, err)
+	}
+}
+
+func TestEdgeInputRejectsUnreadableClientIPPolicy(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	m := New(Config{Store: db, Edge: emptyEdge{}})
+	if err := db.System().PutSystemSetting(ctx, "waf", []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := m.EdgeInput(ctx, nil); err == nil || out != nil {
+		t.Fatalf("unreadable policy returned output=%+v, error=%v", out, err)
+	}
+}
+
 func TestClientIPSettingsCompatibility(t *testing.T) {
 	ctx := context.Background()
 	for _, mode := range []string{"direct", "cloudflare", "custom"} {
@@ -124,6 +203,7 @@ func TestClientIPSettingsCompatibility(t *testing.T) {
 		})
 	}
 }
+
 // TestViewIncludesPreparingNodeError reproduces the gap where sync (which already reconciles
 // PreparingIngress nodes, not just full ingress members) records a node error for a node still
 // being promoted, but View dropped that node entirely until promotion either finished or timed

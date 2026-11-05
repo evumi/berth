@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -52,6 +53,7 @@ type Store struct {
 	scriptDeliveries map[string]scriptDelivery
 	settings         map[string][]byte
 	acme             map[string]acmeToken
+	analytics        analyticsTables
 	metrics          []store.MetricPoint
 	httpMetrics      map[string][]store.HTTPMetric
 	nodeMetrics      []store.NodeMetricPoint
@@ -116,6 +118,7 @@ func New() *Store {
 		deployments: map[string]*core.Deployment{}, events: map[string][]core.DeployEvent{},
 		buildLogs: map[string][]byte{}, instances: map[string]*core.Instance{},
 		orgHTTPS: map[string]*store.HTTPSConfig{}, projectHTTPS: map[string]*store.HTTPSConfig{},
+		analytics: newAnalyticsTables(),
 	}
 }
 
@@ -1331,6 +1334,18 @@ func (o *orgStore) UpdateInstanceAddr(ctx context.Context, id, containerID, back
 		i2.ContainerID = containerID
 	}
 	i2.BackendAddr = backendAddr
+	o.s.instances[id] = i2
+	return nil
+}
+
+func (o *orgStore) UpdateInstanceExtraBackends(ctx context.Context, id string, addrs map[int]string) error {
+	defer o.lock()()
+	x, ok := o.s.instances[id]
+	if !ok || x.OrgID != o.org {
+		return notFound("instance", id)
+	}
+	i2 := cp(x)
+	i2.ExtraBackends = maps.Clone(addrs)
 	o.s.instances[id] = i2
 	return nil
 }

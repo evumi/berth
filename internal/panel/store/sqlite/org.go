@@ -406,7 +406,7 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 // ---- services ----
 
 const serviceCols = `id, org_id, project_id, slug, name, source, port, public, replicas, strategy, canary_percent, health, resources,
-	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label`
+	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration`
 
 // serviceSelect adds the tombstone, which INSERT and UPDATE never write.
 const serviceSelect = serviceCols + `, deleting_at`
@@ -417,7 +417,7 @@ func scanService(s scanner) (*core.Service, error) {
 	var public, stateful, overlap int
 	var created, deleting int64
 	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &public, &v.Replicas, &strategy, &v.Canary,
-		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &deleting); err != nil {
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &deleting); err != nil {
 		return nil, err
 	}
 	v.Deleting = deleting != 0
@@ -501,10 +501,10 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 				dnsID = ""
 			}
 			v.DNSLabel = serviceDNSLabel(dnsID, org.Slug)
-			res, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
+			res, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
 				v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 				jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Source.GitHubRepoID)
+				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, v.Source.GitHubRepoID)
 			if err == nil {
 				n, e := res.RowsAffected()
 				if e != nil {
@@ -556,10 +556,10 @@ func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, port = ?, public = ?, replicas = ?,
 		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
-		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ? WHERE org_id = ? AND id = ?`,
+		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ? WHERE org_id = ? AND id = ?`,
 		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), s.org, v.ID)
+		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, s.org, v.ID)
 	return affected(res, err, "service")
 }
 
@@ -1036,7 +1036,7 @@ func (s *orgStore) BuildLog(ctx context.Context, deploymentID string) ([]byte, e
 
 // ---- instances ----
 
-const instanceCols = `id, org_id, deployment_id, service_id, environment_id, node_id, container_id, backend_addr, state, weight, created_at, resources, member, dns_code, service_dns_label`
+const instanceCols = `id, org_id, deployment_id, service_id, environment_id, node_id, container_id, backend_addr, state, weight, created_at, resources, member, dns_code, service_dns_label, extra_backends`
 
 func queryInstances(ctx context.Context, q querier, query string, args ...any) ([]core.Instance, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
@@ -1050,9 +1050,15 @@ func queryInstances(ctx context.Context, q querier, query string, args ...any) (
 		var state string
 		var created int64
 		var resources sql.NullString
+		var extra string
 		if err := rows.Scan(&i.ID, &i.OrgID, &i.DeploymentID, &i.ServiceID, &i.EnvironmentID, &i.NodeID, &i.ContainerID, &i.BackendAddr,
-			&state, &i.Weight, &created, &resources, &i.Member, &i.DNSCode, &i.ServiceDNSLabel); err != nil {
+			&state, &i.Weight, &created, &resources, &i.Member, &i.DNSCode, &i.ServiceDNSLabel, &extra); err != nil {
 			return nil, err
+		}
+		if extra != "" {
+			if err := json.Unmarshal([]byte(extra), &i.ExtraBackends); err != nil {
+				return nil, fmt.Errorf("read instance extra backends: %w", err)
+			}
 		}
 		if resources.Valid {
 			if err := json.Unmarshal([]byte(resources.String), &i.Resources); err != nil {
@@ -1091,8 +1097,12 @@ func (s *orgStore) CreateInstance(ctx context.Context, i *core.Instance) error {
 			}
 			resources = string(b)
 		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO instances(`+instanceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			i.ID, t.org, i.DeploymentID, i.ServiceID, i.EnvironmentID, i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, ts(i.CreatedAt), resources, i.Member, i.DNSCode, i.ServiceDNSLabel)
+		extra, err := extraBackendsJSON(i.ExtraBackends)
+		if err != nil {
+			return err
+		}
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO instances(`+instanceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			i.ID, t.org, i.DeploymentID, i.ServiceID, i.EnvironmentID, i.NodeID, i.ContainerID, i.BackendAddr, i.State, i.Weight, ts(i.CreatedAt), resources, i.Member, i.DNSCode, i.ServiceDNSLabel, extra)
 		return mapErr(err, "instance")
 	})
 }
@@ -1107,6 +1117,23 @@ func (s *orgStore) UpdateInstanceAddr(ctx context.Context, id, containerID, back
 	res, err := s.d.q.ExecContext(ctx, `UPDATE instances SET container_id = CASE WHEN ? = '' THEN container_id ELSE ? END, backend_addr = ?
 		WHERE org_id = ? AND id = ?`, containerID, containerID, backendAddr, s.org, id)
 	return affected(res, err, "instance")
+}
+
+func (s *orgStore) UpdateInstanceExtraBackends(ctx context.Context, id string, addrs map[int]string) error {
+	extra, err := extraBackendsJSON(addrs)
+	if err != nil {
+		return err
+	}
+	res, err := s.d.q.ExecContext(ctx, `UPDATE instances SET extra_backends = ? WHERE org_id = ? AND id = ?`, extra, s.org, id)
+	return affected(res, err, "instance")
+}
+
+func extraBackendsJSON(m map[int]string) (string, error) {
+	if len(m) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(m)
+	return string(b), err
 }
 
 func (s *orgStore) UpdateInstanceRouting(ctx context.Context, id string, from, to core.InstanceState, weight int) error {

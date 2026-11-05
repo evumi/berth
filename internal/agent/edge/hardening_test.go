@@ -288,8 +288,8 @@ func TestInjectionBudget(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader("<body></body>"))}
 	}
 	a, b := mk(), mk()
-	s.injectToolbar(a)
-	s.injectToolbar(b)
+	s.injectPage(a, pageInfo{})
+	s.injectPage(b, pageInfo{})
 	if _, ok := a.Body.(*injector); !ok {
 		t.Fatal("first page not injected")
 	}
@@ -298,7 +298,7 @@ func TestInjectionBudget(t *testing.T) {
 	}
 	_ = a.Body.Close()
 	c := mk()
-	s.injectToolbar(c)
+	s.injectPage(c, pageInfo{})
 	if body, _ := io.ReadAll(c.Body); string(body) != "<body>"+Snippet+"</body>" {
 		t.Fatalf("after release: %q", body)
 	}
@@ -316,7 +316,7 @@ func TestInjectorEdgeCases(t *testing.T) {
 	}
 	for _, tc := range cases {
 		for _, chunk := range []int{1, 3, 7, 1 << 10} {
-			in := &injector{body: io.NopCloser(&chunked{s: tc.in, n: chunk}), hold: 100, release: func() {}}
+			in := &injector{body: io.NopCloser(&chunked{s: tc.in, n: chunk}), hold: 100, release: func() {}, snippets: []string{Snippet}}
 			got, err := io.ReadAll(in)
 			if err != nil || string(got) != tc.want {
 				t.Fatalf("%q in chunks of %d: %q %v", tc.in, chunk, got, err)

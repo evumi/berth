@@ -96,7 +96,7 @@ func TestNodesCarryEdgeCache(t *testing.T) {
 	h.s.d.NodeEdgeCache = fakeNodeCache{"cache-ingress": {Enabled: true, Hits: 9, Misses: 1, MemoryBytes: 2048, Hosts: []agentsrv.EdgeCacheHost{}}}
 	var out struct {
 		Items []struct {
-			ID        string                     `json:"id"`
+			ID        string                    `json:"id"`
 			EdgeCache *agentsrv.EdgeCacheStatus `json:"edge_cache"`
 		} `json:"items"`
 	}

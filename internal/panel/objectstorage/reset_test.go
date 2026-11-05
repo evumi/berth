@@ -36,7 +36,10 @@ func TestManualPreviewResetPreservesProductionAndBindings(t *testing.T) {
 	if err = f.m.ResetPreviewData(ctx, "org2", "project"); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("tenant isolation: %v", err)
 	}
-	must(t, f.m.ResetPreviewData(ctx, "org1", "project"))
+	f.m.mu.Lock()
+	f.m.syncing = map[string]bool{"org1/project/standby/svc_standby": true}
+	f.m.mu.Unlock()
+	must(t, f.m.ResetPreviewData(ctx, "org1", "project")) // a standby copy does not hold it up
 	if len(f.c.objects[prodName]) != 1 || len(f.c.objects[prevName]) != 0 {
 		t.Fatal("reset crossed scope or did not empty preview")
 	}

@@ -17,7 +17,7 @@ import { NativeSelect } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 import { useWorkerText } from '@/components/worker/text'
 
-const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'terminal', 'settings'] as const
+const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'analytics', 'terminal', 'settings'] as const
 export type ServiceTab = (typeof SERVICE_TABS)[number]
 
 export interface ServiceSearch {

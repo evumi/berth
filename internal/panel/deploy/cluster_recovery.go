@@ -31,6 +31,17 @@ func (c *cluster) finishPromotion(ctx context.Context, to int, cause error) erro
 func (c *cluster) recoverPrimary(ctx context.Context) error {
 	for _, o := range c.ordinals() {
 		if c.members[o].PromotionPending {
+			if c.kind == "libsql" && c.inst[o] == nil && o != c.primary() {
+				// A switchover stopped between the target's stop and its start: the target never
+				// ran as the primary, and the recorded primary holds every write it fenced at.
+				// Dropping the claim lets this deployment start the recorded primary again.
+				c.members[o].PromotionPending = false
+				if err := c.r.os.PutDBMember(ctx, c.members[o]); err != nil {
+					return err
+				}
+				c.r.event(ctx, "", fmt.Sprintf("An interrupted switchover to database member %d is abandoned; member %d stays the primary.", o, c.primary()))
+				continue
+			}
 			if err := c.finishPromotion(ctx, o, nil); err != nil {
 				return err
 			}
@@ -71,6 +82,9 @@ func (c *cluster) recoverPrimary(ctx context.Context) error {
 		return nil
 	}
 	if c.inst[p] != nil {
+		if c.kind == "libsql" {
+			return c.libsqlRecover(ctx, p)
+		}
 		if c.kind != "mysql" {
 			return nil
 		}

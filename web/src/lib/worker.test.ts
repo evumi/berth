@@ -14,8 +14,8 @@ describe('Worker source contracts', () => {
     expect(previousWorkerDeployment(published, 'missing')).toBeUndefined()
   })
   it('compares modified, added and deleted TS/JS/JSON files plus dependency declarations', () => {
-    const before: WorkerSource = { database: 'sqlite', dependencies: {}, files: [{ path: 'functions/main.ts', content: 'export const n = 1' }, { path: 'lib/old.js', content: 'export const old = true' }, { path: 'lib/data.json', content: '{"enabled":false}' }] }
-    const after: WorkerSource = { database: 'sqlite', dependencies: { zod: '^4' }, files: [{ path: 'functions/main.ts', content: 'export const n = 2' }, { path: 'lib/new.js', content: 'export const added = true' }, { path: 'lib/data.json', content: '{"enabled":true}' }, { path: 'lib/empty.ts', content: '' }] }
+    const before: WorkerSource = { database: 'none', dependencies: {}, files: [{ path: 'functions/main.ts', content: 'export const n = 1' }, { path: 'lib/old.js', content: 'export const old = true' }, { path: 'lib/data.json', content: '{"enabled":false}' }] }
+    const after: WorkerSource = { database: 'none', dependencies: { zod: '^4' }, files: [{ path: 'functions/main.ts', content: 'export const n = 2' }, { path: 'lib/new.js', content: 'export const added = true' }, { path: 'lib/data.json', content: '{"enabled":true}' }, { path: 'lib/empty.ts', content: '' }] }
     const changes = workerSourceChanges(before, after)
     expect(changes.map(({ path, kind, language }) => ({ path, kind, language }))).toEqual([
       { path: 'functions/main.ts', kind: 'modified', language: 'typescript' }, { path: 'lib/data.json', kind: 'modified', language: 'json' }, { path: 'lib/empty.ts', kind: 'added', language: 'typescript' }, { path: 'lib/new.js', kind: 'added', language: 'javascript' }, { path: 'lib/old.js', kind: 'deleted', language: 'javascript' }, { path: 'worker.config.json', kind: 'modified', language: 'json' },
@@ -40,7 +40,7 @@ describe('Worker source contracts', () => {
     expect(functionMethods('export async function POST(ctx) {}\nexport const GET = () => {}')).toEqual(['POST', 'GET'])
   })
   it('keeps changes isolated and ignores order when checking for unsaved edits', () => {
-    const source: WorkerSource = { files: [{ path: 'lib/a.ts', content: 'A' }, { path: 'functions/index.ts', content: 'B' }], dependencies: { zod: '^4', nanoid: '^5' }, database: 'sqlite' }
+    const source: WorkerSource = { files: [{ path: 'lib/a.ts', content: 'A' }, { path: 'functions/index.ts', content: 'B' }], dependencies: { zod: '^4', nanoid: '^5' }, database: 'none' }
     const copy = sourceOf(source)
     copy.files.reverse()
     copy.dependencies = { nanoid: '^5', zod: '^4' }

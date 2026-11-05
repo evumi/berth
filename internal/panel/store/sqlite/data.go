@@ -200,7 +200,10 @@ func (s *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) err
 			return err
 		}
 		if db.ProjectID != svc.ProjectID {
-			return fmt.Errorf("service link: service %s: %w", l.ServiceID, core.ErrNotFound)
+			// Another project of the org: only a database its project shared.
+			if _, err := x.SharedDatabase(ctx, db.ID); err != nil {
+				return fmt.Errorf("service link: service %s: %w", l.ServiceID, core.ErrNotFound)
+			}
 		}
 		_, err = x.d.q.ExecContext(ctx, `INSERT INTO service_links(org_id, database_id, service_id, created_at, env_prefix, isolated_db, redis_db) VALUES (?,?,?,?,?,?,?)
 			ON CONFLICT(database_id, service_id) DO NOTHING`, x.org, l.DatabaseID, l.ServiceID, ts(l.CreatedAt), l.EnvPrefix, l.IsolatedDB, l.RedisDB)
@@ -318,6 +321,131 @@ func (s *orgStore) SetPreviewDatabase(ctx context.Context, p *store.PreviewDatab
 			t.org, p.ServiceID, p.ProjectID, p.Mode, p.GatewayPort, p.UpdatedBy, ts(p.UpdatedAt))
 		return mapErr(err, "preview database")
 	})
+}
+
+// ---- org-shared databases ----
+
+const sharedDatabaseCols = `org_id, service_id, project_id, gateway_port, shared_by, shared_at`
+
+func scanSharedDatabase(r scanner) (*store.SharedDatabase, error) {
+	var d store.SharedDatabase
+	var at int64
+	if err := r.Scan(&d.OrgID, &d.ServiceID, &d.ProjectID, &d.GatewayPort, &d.SharedBy, &at); err != nil {
+		return nil, err
+	}
+	d.SharedAt = fromTS(at)
+	return &d, nil
+}
+
+func (s *orgStore) SharedDatabase(ctx context.Context, serviceID string) (*store.SharedDatabase, error) {
+	d, err := scanSharedDatabase(s.d.q.QueryRowContext(ctx, `SELECT `+sharedDatabaseCols+` FROM shared_databases
+		WHERE org_id = ? AND service_id = ?`, s.org, serviceID))
+	return d, mapErr(err, "shared database")
+}
+
+func (s *orgStore) SharedDatabases(ctx context.Context) ([]store.SharedDatabase, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+sharedDatabaseCols+` FROM shared_databases
+		WHERE org_id = ? ORDER BY gateway_port`, s.org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.SharedDatabase
+	for rows.Next() {
+		d, err := scanSharedDatabase(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *d)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) ShareDatabase(ctx context.Context, d *store.SharedDatabase) error {
+	if d.SharedAt.IsZero() {
+		d.SharedAt = now()
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		svc, err := t.Service(ctx, d.ServiceID)
+		if err != nil {
+			return err
+		}
+		if svc.Source.Type != core.SourceDatabase || svc.Platform != "" {
+			return core.ErrInvalid
+		}
+		if cur, err := t.SharedDatabase(ctx, d.ServiceID); err == nil {
+			*d = *cur // consumers' variables name the port: never moves
+			return nil
+		} else if !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+		used, err := t.SharedDatabases(ctx)
+		if err != nil {
+			return err
+		}
+		taken := map[int]bool{}
+		for _, a := range d.Avoid {
+			taken[a] = true
+		}
+		for _, u := range used {
+			taken[u.GatewayPort] = true
+		}
+		d.GatewayPort = 0
+		for port := store.PreviewGatewayPortFirst; port < store.PreviewGatewayPortFirst+store.PreviewGatewayPorts; port++ {
+			if !taken[port] {
+				d.GatewayPort = port
+				break
+			}
+		}
+		if d.GatewayPort == 0 {
+			return fmt.Errorf("the organization has no free shared database gateway port: %w", core.ErrConflict)
+		}
+		d.OrgID, d.ProjectID = t.org, svc.ProjectID
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO shared_databases(`+sharedDatabaseCols+`) VALUES (?,?,?,?,?,?)`,
+			t.org, d.ServiceID, d.ProjectID, d.GatewayPort, d.SharedBy, ts(d.SharedAt))
+		return mapErr(err, "shared database")
+	})
+}
+
+func (s *orgStore) UnshareDatabase(ctx context.Context, serviceID string) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		d, err := t.SharedDatabase(ctx, serviceID)
+		if err != nil {
+			return err
+		}
+		var n int
+		if err := t.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM service_links l JOIN services c ON c.id = l.service_id
+			WHERE l.org_id = ? AND l.database_id = ? AND c.project_id <> ?`, t.org, serviceID, d.ProjectID).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return fmt.Errorf("services of other projects are still linked: %w", core.ErrConflict)
+		}
+		res, err := t.d.q.ExecContext(ctx, `DELETE FROM shared_databases WHERE org_id = ? AND service_id = ?`, t.org, serviceID)
+		return affected(res, err, "shared database")
+	})
+}
+
+func (s *orgStore) ProjectSharedLinks(ctx context.Context, projectID string) ([]store.ServiceLink, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT l.org_id, l.database_id, l.service_id, l.created_at, l.env_prefix, l.isolated_db, l.redis_db
+		FROM service_links l JOIN services c ON c.id = l.service_id JOIN shared_databases d ON d.service_id = l.database_id
+		WHERE l.org_id = ? AND c.org_id = ? AND d.org_id = ? AND c.project_id = ? AND d.project_id <> ?
+		ORDER BY l.created_at, l.database_id, l.service_id`, s.org, s.org, s.org, projectID, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.ServiceLink
+	for rows.Next() {
+		var l store.ServiceLink
+		var c int64
+		if err := rows.Scan(&l.OrgID, &l.DatabaseID, &l.ServiceID, &c, &l.EnvPrefix, &l.IsolatedDB, &l.RedisDB); err != nil {
+			return nil, err
+		}
+		l.CreatedAt = fromTS(c)
+		out = append(out, l)
+	}
+	return out, rows.Err()
 }
 
 // ---- notifications ----

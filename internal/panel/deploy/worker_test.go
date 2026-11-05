@@ -20,7 +20,7 @@ func TestWorkerPinnedSourceLockAndVolumeBuildNode(t *testing.T) {
 		s.Stateful = true
 		s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
 	})
-	doc := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_functions", Revision: strings.Repeat("a", 64), Database: "sqlite", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: "original"}}}
+	doc := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_functions", Revision: strings.Repeat("a", 64), Database: "none", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: "original"}}}
 	if err := os.PutWorkerDocument(ctx, doc, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -46,11 +46,11 @@ func TestWorkerPinnedSourceLockAndVolumeBuildNode(t *testing.T) {
 		t.Fatal("lock not saved", err)
 	}
 	if e.instances(dep.ID)[0].NodeID != "node2" {
-		t.Fatal("Worker moved away from its data")
+		t.Fatal("legacy volume Worker moved away from its volume")
 	}
 	for _, r := range e.agents.cmds("run") {
-		if r.msg.GetRun().Env["BERTH_SQLITE_PATH"] != "/data/worker.sqlite" {
-			t.Fatal("missing SQLite path")
+		if _, ok := r.msg.GetRun().Env["BERTH_SQLITE_PATH"]; ok {
+			t.Fatal("Workers have no local SQLite path")
 		}
 	}
 	// Editing the draft does not affect an automatic restart with no new source requested.
@@ -69,7 +69,7 @@ func TestWorkerPinnedSourceLockAndVolumeBuildNode(t *testing.T) {
 func TestWorkerFailsClosedWithoutAgentSupport(t *testing.T) {
 	e := newTestEnv(t, 1)
 	e.service("svc_functions", func(s *core.Service) { s.Source = core.Source{Type: core.SourceWorker} })
-	doc := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_functions", Revision: "r1", Database: "sqlite", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: "source"}}}
+	doc := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_functions", Revision: "r1", Database: "none", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: "source"}}}
 	if err := e.st.Org(e.org).PutWorkerDocument(context.Background(), doc, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestGitWorkerBuildContract(t *testing.T) {
 				s.Stateful = true
 				s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
 			})
-			doc := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_git_worker", Revision: strings.Repeat("b", 64), Database: "sqlite", Mode: store.WorkerModeGit}
+			doc := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_git_worker", Revision: strings.Repeat("b", 64), Database: "none", Mode: store.WorkerModeGit}
 			if err := e.st.Org(e.org).PutWorkerDocument(context.Background(), doc, ""); err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +102,7 @@ func TestGitWorkerBuildContract(t *testing.T) {
 				if b == nil {
 					return nil, nil, false
 				}
-				if !b.WorkerApp || b.RepoUrl == "" || b.WorkerDatabase != "sqlite" || b.WorkerRevision != "" || len(b.WorkerFiles) != 0 {
+				if !b.WorkerApp || b.RepoUrl == "" || b.WorkerDatabase != "none" || b.WorkerRevision != "" || len(b.WorkerFiles) != 0 {
 					t.Errorf("incorrect Git Worker envelope %+v", b)
 				}
 				e.agents.emit(m.RequestId, &agentpb.LogChunk{Eof: true})

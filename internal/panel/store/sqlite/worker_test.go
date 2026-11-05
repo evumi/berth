@@ -13,7 +13,7 @@ func TestWorkerSnapshotsCASLockAndCascade(t *testing.T) {
 	db := openTest(t)
 	a := buildGraph(t, db, "worker", 987)
 	os := db.Org(a.org.ID)
-	d := &store.WorkerDocument{ProjectID: a.project.ID, ServiceID: a.service.ID, Revision: "a", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: "export function GET() {return 1}"}}, Database: "sqlite"}
+	d := &store.WorkerDocument{ProjectID: a.project.ID, ServiceID: a.service.ID, Revision: "a", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: "export function GET() {return 1}"}}, Database: "none"}
 	must(t, os.PutWorkerDocument(ctx, d, ""))
 	must(t, os.SetWorkerLockfile(ctx, a.project.ID, "a", "lock-a"))
 	if err := os.SetWorkerLockfile(ctx, a.project.ID, "a", "lock-b"); !errors.Is(err, core.ErrConflict) {

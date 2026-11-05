@@ -433,7 +433,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		remoteAddr: peerAddr(ctx), dialAddr: hello.GetControlDialAddr(), switchErr: hello.GetControlSwitchError(),
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
 		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
-			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(),
+			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(), ExtraPorts: hello.GetExtraPorts(),
 			RuntimeHealthRecovery: hello.GetRuntimeHealthRecovery(), ContainerRecovery: hello.GetContainerRecovery()}}
 	s.reg.register(c)
 	// The adoption signal an agent's takeover waits for. It carries a request id so an older

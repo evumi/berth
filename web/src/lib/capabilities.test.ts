@@ -7,7 +7,7 @@ const caps = (on: Partial<Record<'cron' | 'kv' | 'queues' | 'alarms', boolean>>)
   kv: { enabled: !!on.kv },
   queues: { enabled: !!on.queues },
   alarms: { enabled: !!on.alarms },
-  valkey: { status: 'ready', error: '', memory_limit_mb: 64, used_bytes: 0 },
+  valkey: { status: 'ready', error: '', memory_limit_mb: 64, used_bytes: 0, members: 1, member_status: [] },
 })
 
 describe('capabilityTabs', () => {

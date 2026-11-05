@@ -50,6 +50,7 @@ export interface StorageView {
   error?: string
   service_id?: string
   node_id?: string
+  node_name?: string
   source_environment_id?: string
   ownership: 'managed' | 'attached'
   endpoint: string
@@ -61,6 +62,16 @@ export interface StorageView {
   buckets: StorageBucket[]
   bindings: StorageBinding[]
   replicas: StorageReplica[]
+  standbys?: StorageStandby[]
+  last_failover?: { at: string; from_node: string; to_node: string }
+}
+export type StorageStandbyStatus = 'provisioning' | 'seeding' | 'ready' | 'failed' | 'offline' | 'recovering'
+export interface StorageStandby {
+  node_id: string
+  node_name?: string
+  status: StorageStandbyStatus
+  error?: string
+  last_sync_at?: string
 }
 export interface StorageSetup {
   enabled: boolean
@@ -117,6 +128,7 @@ export const storageApi = {
   checkDomainDNS: (c: StorageContext, domain: string) => request<PanelDnsCheck>(`${path(c)}/domains/${enc(domain)}/dns-check`, { method: 'POST', query: query(c) }),
   addDomain: (c: StorageContext, bucket: string, hostname: string) => request<Domain>(`${path(c)}/domains`, { method: 'POST', body: { hostname, bucket }, query: query(c) }),
   removeDomain: (c: StorageContext, domain: string) => request<void>(`${path(c)}/domains/${enc(domain)}`, { method: 'DELETE', query: query(c) }),
+  setStandbys: (c: StorageContext, nodes: string[]) => request<StorageView>(`${path(c)}/standbys`, { method: 'PUT', body: { nodes } }),
   addReplica: (c: StorageContext, body: StorageReplicaInput) => request<StorageReplica>(`${path(c)}/replicas`, { method: 'POST', body, query: query(c) }),
   sync: (c: StorageContext, replica: string) => request<void>(`${path(c)}/replicas/${enc(replica)}/sync`, { method: 'POST', query: query(c) }),
   removeReplica: (c: StorageContext, replica: string) => request<void>(`${path(c)}/replicas/${enc(replica)}`, { method: 'DELETE', query: query(c) }),

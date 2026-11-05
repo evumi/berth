@@ -37,7 +37,7 @@ func (r *Runtime) Events(ctx context.Context, emit func(*agentpb.ContainerEvent)
 			}
 			if ev := toEvent(m); ev != nil {
 				if ev.Action == string(events.ActionStart) {
-					ev.BackendAddr = r.currentBackend(ctx, ev.ContainerId)
+					ev.BackendAddr, ev.ExtraBackendAddrs = r.currentBackend(ctx, ev.ContainerId)
 				}
 				emit(ev)
 			}
@@ -45,28 +45,33 @@ func (r *Runtime) Events(ctx context.Context, emit func(*agentpb.ContainerEvent)
 	}
 }
 
-// currentBackend is the backend address of a container that just started, "" when it has
-// none or it cannot be read. Docker binds a port it picked anew on each start; the binding can
+// currentBackend is the backend address of a container that just started, and those of its
+// extra ports, "" when it has none or it cannot be read. Docker binds a port it picked anew on each start; the binding can
 // lag the start event by a moment (as in RunContainer), so a container with ports is read
 // again for up to a second.
-func (r *Runtime) currentBackend(ctx context.Context, id string) string {
+func (r *Runtime) currentBackend(ctx context.Context, id string) (string, map[int32]string) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	var addr string // the backend address seen while extra ports were still unbound
 	for range 10 {
 		ins, found, err := r.inspectManaged(ctx, id)
 		if err != nil || !found || ins.Config == nil || len(ins.Config.ExposedPorts) == 0 {
-			return ""
+			return addr, nil
 		}
 		if a := anyBackendAddr(ins, r.backendIP); a != "" {
-			return a
+			addr = a
+			x := inspectedExtraAddrs(ins, r.backendIP)
+			if len(x) > 0 || len(extraPortSet(ins.Config.Labels)) == 0 {
+				return a, x
+			}
 		}
 		select {
 		case <-ctx.Done():
-			return ""
+			return addr, nil
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	return ""
+	return addr, nil
 }
 
 func toEvent(m events.Message) *agentpb.ContainerEvent {

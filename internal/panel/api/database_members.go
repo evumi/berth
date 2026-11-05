@@ -15,7 +15,7 @@ import (
 // memberRoles maps member ordinals to their roles for a replicated database (nil for any other
 // service). A database not yet deployed as a cluster runs as member 0, the primary.
 func memberRoles(ctx context.Context, os store.OrgStore, svc *core.Service, envID string) (map[int]core.DBRole, error) {
-	if !databases.IsCluster(svc) {
+	if !hasMembers(svc) {
 		return nil, nil
 	}
 	ms, err := os.DBMembers(ctx, svc.ID, envID)
@@ -30,6 +30,12 @@ func memberRoles(ctx context.Context, os store.OrgStore, svc *core.Service, envI
 		roles[m.Ordinal] = m.Role
 	}
 	return roles, nil
+}
+
+// hasMembers: the user-facing replicated databases, and the project D2 database once it has
+// replicas (its own service page shows them).
+func hasMembers(svc *core.Service) bool {
+	return databases.IsCluster(svc) || databases.ReplicatedD2(svc)
 }
 
 type dbMemberLive struct {
@@ -73,8 +79,8 @@ func (s *server) databaseMembers(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if !databases.IsCluster(svc) {
-		s.writeError(w, r, invalid("service", "only replicated databases (postgres, mysql, redis, mongodb) have members"))
+	if !hasMembers(svc) {
+		s.writeError(w, r, invalid("service", "only replicated databases (postgres, mysql, redis, mongodb, and a D2 database with replicas) have members"))
 		return
 	}
 	ms, err := os.DBMembers(ctx, svc.ID, env.ID)

@@ -34,7 +34,10 @@ type workerView struct {
 
 func workerSnapshot(req workerWrite) (*store.WorkerDocument, error) {
 	if req.Database == "" {
-		req.Database = "sqlite"
+		req.Database = "none"
+	}
+	if !workerbundle.ValidDatabase(req.Database) {
+		return nil, invalid("database", "database must be none or libsql")
 	}
 	files := map[string]string{}
 	for _, f := range req.Files {
@@ -61,14 +64,11 @@ func starterWorker(database string) workerWrite {
 		{Path: "lib/greeting.ts", Content: "export const greeting = (name: string) => `Hello, ${name}!`;\n"},
 		{Path: "__interceptor__.ts", Content: "import type { FunctionContext, Next, WorkerRuntime } from '@evumi/berth/worker';\n\nexport function onStart(runtime: WorkerRuntime) {\n  runtime.state.set('requests', 0);\n}\n\nexport default async function (ctx: FunctionContext, next: Next) {\n  ctx.runtime.state.set('requests', Number(ctx.runtime.state.get('requests') ?? 0) + 1);\n  const response = await next(ctx);\n  const headers = new Headers(response.headers);\n  headers.set('X-Request-Id', crypto.randomUUID());\n  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });\n}\n"},
 	}}
-	if database == "none" {
+	if database != "libsql" {
 		return req
 	}
-	dbSource := "import { openBunDocumentStore } from '@evumi/berth/documents/bun';\n\nexport const db = await openBunDocumentStore(Bun.env.BERTH_SQLITE_PATH ?? '/data/worker.sqlite');\n"
-	if database == "libsql" {
-		req.Dependencies["@libsql/client"] = "0.17.4"
-		dbSource = "import { openLibSQLDocumentStore } from '@evumi/berth/documents/libsql';\n\nexport const db = await openLibSQLDocumentStore({\n  url: Bun.env.LIBSQL_URL!,\n  authToken: Bun.env.LIBSQL_AUTH_TOKEN,\n});\n"
-	}
+	req.Dependencies["@libsql/client"] = "0.17.4"
+	dbSource := "import { openLibSQLDocumentStore } from '@evumi/berth/documents/libsql';\n\nexport const db = await openLibSQLDocumentStore({\n  url: Bun.env.LIBSQL_URL!,\n  authToken: Bun.env.LIBSQL_AUTH_TOKEN,\n});\n"
 	req.Files = append(req.Files, store.WorkerFile{Path: "lib/db.ts", Content: dbSource})
 	return req
 }
@@ -137,7 +137,7 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 	var d *store.WorkerDocument
 	if req.Source != nil {
 		if d, err = workers.GitDocument(req.Database); err != nil {
-			err = invalid("database", "database must be none, sqlite or libsql")
+			err = invalid("database", "database must be none or libsql")
 		}
 	} else {
 		d, err = workerSnapshot(starterWorker(req.Database))
@@ -176,7 +176,7 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	workers.ConfigureService(&svc, d.Database, src)
+	workers.ConfigureService(&svc, src)
 	svc.Defaults()
 	if src != nil {
 		if err = normalizeService(&svc); err != nil {
@@ -264,7 +264,8 @@ func (s *server) putWorker(w http.ResponseWriter, r *http.Request) {
 	if req.Database == "" {
 		req.Database = cur.Database
 	}
-	if req.Database != cur.Database {
+	// Local SQLite is no longer a Worker mode; a Worker saved before may leave it once.
+	if req.Database != cur.Database && cur.Database != "sqlite" {
 		s.writeError(w, r, invalid("database", "database mode is fixed at project creation; migrate data explicitly before creating a different Worker"))
 		return
 	}
@@ -474,11 +475,17 @@ func (s *server) invokeWorker(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, e)
 			return
 		}
+		// With several replicas, skip one whose node is offline: the request is not retried on
+		// another replica, since it may not be idempotent.
 		for i := range instances {
-			if instances[i].State == core.InstanceHealthy && instances[i].ContainerID != "" && instances[i].BackendAddr != "" {
-				inst = &instances[i]
-				break
+			if instances[i].State != core.InstanceHealthy || instances[i].ContainerID == "" || instances[i].BackendAddr == "" {
+				continue
 			}
+			if n, e := s.d.Store.System().Node(ctx, instances[i].NodeID); e != nil || n.Status != core.NodeOnline {
+				continue
+			}
+			inst = &instances[i]
+			break
 		}
 	} else if !errors.Is(err, core.ErrNotFound) {
 		s.writeError(w, r, err)

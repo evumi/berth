@@ -1,0 +1,275 @@
+package databases
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// otherProject is a second project of f's org with one application.
+func (f *fixture) otherProject(t *testing.T) (*core.Environment, *core.Environment, *core.Service) {
+	t.Helper()
+	ctx := context.Background()
+	p := &core.Project{ID: ids.New(ids.Project), Slug: "other"}
+	prod, err := f.os.CreateProject(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := &core.Environment{ID: ids.New(ids.Environment), ProjectID: p.ID, Kind: core.EnvPreview, Name: "pr-1", PRNumber: 1, Status: core.EnvActive}
+	if err := f.os.CreateEnvironment(ctx, pr); err != nil {
+		t.Fatal(err)
+	}
+	app := &core.Service{ID: ids.New(ids.Service), ProjectID: p.ID, Slug: "api", Name: "api", Source: core.Source{Type: core.SourceImage, Image: "a:1"}}
+	if err := f.os.CreateService(ctx, app); err != nil {
+		t.Fatal(err)
+	}
+	return prod, pr, app
+}
+
+func TestOrgSharedLink(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []string{"postgres", "redis"} {
+		t.Run(kind, func(t *testing.T) {
+			f := setup(t)
+			iso := &fakeIsolator{}
+			p := &pushes{}
+			f.m.Isolator, f.m.Push = iso, p
+			db := f.newDB(t, kind, f.app.ID)
+			bProd, bPreview, api := f.otherProject(t)
+
+			if err := f.m.Link(ctx, f.org, db.ID, api.ID, ""); !errors.Is(err, core.ErrNotFound) {
+				t.Fatalf("linked an unshared database from another project: %v", err)
+			}
+			sh, err := f.m.Share(ctx, f.org, db.ID, "usr_owner")
+			if err != nil || sh.GatewayPort != store.PreviewGatewayPortFirst {
+				t.Fatalf("share %+v %v", sh, err)
+			}
+			p.take()
+			if err := f.m.Link(ctx, f.org, db.ID, api.ID, "usr_member"); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.take(); !slices.Contains(got, bProd.ID) || slices.Contains(got, bPreview.ID) {
+				t.Fatalf("pushed %v", got)
+			}
+			admin := vars(t, f.os, f.prod.ID, db.ID)
+			url := vars(t, f.os, bProd.ID, api.ID)[strings.ToUpper(kind)+"_URL"]
+			if !strings.Contains(url, GatewayHost(db.ID, f.prod.ID)+":7310") {
+				t.Fatalf("consumer url %q", url)
+			}
+			if len(vars(t, f.os, bPreview.ID, api.ID)) != 0 {
+				t.Fatal("a preview of the consumer got the shared database")
+			}
+			switch kind {
+			case "postgres":
+				if len(iso.provisioned) != 1 || !strings.HasPrefix(iso.provisioned[0], f.prod.ID+"/t_shared_") {
+					t.Fatalf("provisioned %v", iso.provisioned)
+				}
+				if strings.Contains(url, admin["POSTGRES_PASSWORD"]) {
+					t.Fatal("the consumer got the instance's admin password")
+				}
+			case "redis":
+				if !strings.HasSuffix(url, "/1") {
+					t.Fatalf("redis index %q", url)
+				}
+			}
+			// Linking again changes nothing.
+			if err := f.m.Link(ctx, f.org, db.ID, api.ID, ""); err != nil || len(iso.provisioned) > 1 {
+				t.Fatalf("relink %v %v", err, iso.provisioned)
+			}
+
+			healthy(t, f.os, db, f.prod.ID, "nod_a", "10.0.0.5:5432", 0)
+			es, err := f.m.EnvDatabases(ctx, f.org, bProd.ProjectID, bProd.ID)
+			if err != nil || len(es) != 1 {
+				t.Fatalf("consumer gateway %v %v", es, err)
+			}
+			if e := es[0]; e.GetServiceId() != db.ID || e.GetPort() != 7310 || e.GetResourceEnvironmentId() != f.prod.ID || len(e.GetBackends()) != 1 {
+				t.Fatalf("entry %+v", e)
+			}
+			for _, env := range []*core.Environment{bPreview, f.prod} {
+				if es, err := f.m.EnvDatabases(ctx, f.org, env.ProjectID, env.ID); err != nil || len(es) != 0 {
+					t.Fatalf("%s got gateway entries %v %v", env.Name, es, err)
+				}
+			}
+			if err := f.m.Unshare(ctx, f.org, db.ID); !errors.Is(err, core.ErrConflict) {
+				t.Fatalf("unshared while linked: %v", err)
+			}
+			if inUse, _ := SharedInUse(ctx, f.os, f.project.ID, ""); !inUse {
+				t.Fatal("not reported in use")
+			}
+
+			// Deleting the consumer drops its link (and its own Postgres database).
+			if _, err := f.m.ServiceDeleting(ctx, f.os, api); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "postgres" && len(iso.deprovisioned) != 1 {
+				t.Fatalf("deprovisioned %v", iso.deprovisioned)
+			}
+			if es, _ := f.m.EnvDatabases(ctx, f.org, bProd.ProjectID, bProd.ID); len(es) != 0 {
+				t.Fatalf("gateway after delete %v", es)
+			}
+			if err := f.m.Unshare(ctx, f.org, db.ID); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Deleting a shared database removes its variables from the consumers of other projects.
+func TestOrgSharedDatabaseDeleted(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	f.m.Push = &pushes{}
+	db := f.newDB(t, "redis")
+	bProd, _, api := f.otherProject(t)
+	if _, err := f.m.Share(ctx, f.org, db.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Link(ctx, f.org, db.ID, api.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := f.m.ServiceDeleting(ctx, f.os, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(removed, api.ID+"/"+bProd.ID+"/REDIS_URL") {
+		t.Fatalf("removed %v", removed)
+	}
+	if _, ok := vars(t, f.os, bProd.ID, api.ID)["REDIS_URL"]; ok {
+		t.Fatal("consumer kept the URL")
+	}
+}
+
+// Another org can neither share, link to, nor see the gateway of a shared database.
+func TestOrgSharedCrossOrg(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	db := f.newDB(t, "redis")
+	if _, err := f.m.Share(ctx, f.org, db.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	other := &core.Org{ID: ids.New(ids.Org), Slug: "b"}
+	if err := f.ms.System().CreateOrg(ctx, other, "usr_x", &core.OrgKey{}); err != nil {
+		t.Fatal(err)
+	}
+	os := f.ms.Org(other.ID)
+	p := &core.Project{ID: ids.New(ids.Project), Slug: "theirs"}
+	prod, err := os.CreateProject(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &core.Service{ID: ids.New(ids.Service), ProjectID: p.ID, Slug: "x", Name: "x", Source: core.Source{Type: core.SourceImage, Image: "a:1"}}
+	if err := os.CreateService(ctx, app); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Link(ctx, other.ID, db.ID, app.ID, ""); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("other org linked: %v", err)
+	}
+	if err := f.m.Link(ctx, f.org, db.ID, app.ID, ""); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("linked another org's service: %v", err)
+	}
+	if _, err := f.m.Share(ctx, other.ID, db.ID, ""); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("other org shared: %v", err)
+	}
+	if es, err := f.m.EnvDatabases(ctx, other.ID, p.ID, prod.ID); err != nil || len(es) != 0 {
+		t.Fatalf("other org gateway %v %v", es, err)
+	}
+	if l, _ := os.SharedDatabases(ctx); len(l) != 0 {
+		t.Fatalf("other org lists %v", l)
+	}
+}
+
+// An application gets one database of a kind across the project boundary: a shared link never
+// overwrites the variables of its own project's link (or the other way round), unlinking removes
+// the shared link's variables, and a deploy restores a shared Redis URL that went missing.
+func TestOrgSharedLinkVariablesStaySeparate(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	f.m.Isolator, f.m.Push = &fakeIsolator{}, &pushes{}
+	sharedPG := f.newDB(t, "postgres")
+	sharedRedis := f.newDB(t, "redis")
+	for _, db := range []*core.Service{sharedPG, sharedRedis} {
+		if _, err := f.m.Share(ctx, f.org, db.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bProd, _, api := f.otherProject(t)
+	own := &core.Service{ProjectID: api.ProjectID, Name: "own", Slug: "own", Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres"}}
+	own.Defaults()
+	if err := Normalize(own); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Create(ctx, f.ms, f.org, own, CreateOptions{LinkTo: []string{api.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	ownURL := vars(t, f.os, bProd.ID, api.ID)["POSTGRES_URL"]
+
+	var lc *LinkConflictError
+	if err := f.m.Link(ctx, f.org, sharedPG.ID, api.ID, ""); !errors.As(err, &lc) || !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("shared link over the project's own Postgres: %v", err)
+	}
+	if got := vars(t, f.os, bProd.ID, api.ID)["POSTGRES_URL"]; got != ownURL {
+		t.Fatal("a refused link changed POSTGRES_URL")
+	}
+	// Another kind does not conflict.
+	if err := f.m.Link(ctx, f.org, sharedRedis.ID, api.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// The other way round: with the shared Postgres linked, the project's own is refused.
+	if err := f.m.Unlink(ctx, f.org, own.ID, api.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Link(ctx, f.org, sharedPG.ID, api.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	sharedURL := vars(t, f.os, bProd.ID, api.ID)["POSTGRES_URL"]
+	if sharedURL == ownURL || !strings.Contains(sharedURL, GatewayHost(sharedPG.ID, f.prod.ID)) {
+		t.Fatalf("shared url %q", sharedURL)
+	}
+	if err := f.m.Link(ctx, f.org, own.ID, api.ID, ""); !errors.As(err, &lc) {
+		t.Fatalf("project link over a shared Postgres: %v", err)
+	}
+	if got := vars(t, f.os, bProd.ID, api.ID)["POSTGRES_URL"]; got != sharedURL {
+		t.Fatal("a refused link changed POSTGRES_URL")
+	}
+
+	// A deploy restores a missing shared Redis URL.
+	redisURL := vars(t, f.os, bProd.ID, api.ID)["REDIS_URL"]
+	all, _ := f.os.Variables(ctx, bProd.ID)
+	for _, v := range all {
+		if v.ServiceID == api.ID && v.Key == "REDIS_URL" {
+			if err := f.os.DeleteVariable(ctx, v.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := f.m.PrepareDeploy(ctx, f.os, api, bProd); err != nil {
+		t.Fatal(err)
+	}
+	if got := vars(t, f.os, bProd.ID, api.ID)["REDIS_URL"]; got != redisURL {
+		t.Fatalf("restored %q, want %q", got, redisURL)
+	}
+
+	// Unlinking a shared database removes its variables, so the project's own can be linked.
+	if err := f.m.Unlink(ctx, f.org, sharedPG.ID, api.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := vars(t, f.os, bProd.ID, api.ID)["POSTGRES_URL"]; ok {
+		t.Fatal("the shared link's POSTGRES_URL survived the unlink")
+	}
+	if _, ok := vars(t, f.os, bProd.ID, api.ID)["REDIS_URL"]; !ok {
+		t.Fatal("unlinking Postgres removed REDIS_URL")
+	}
+	if err := f.m.Link(ctx, f.org, own.ID, api.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := vars(t, f.os, bProd.ID, api.ID)["POSTGRES_URL"]; got != ownURL {
+		t.Fatalf("own url after relink %q", got)
+	}
+}

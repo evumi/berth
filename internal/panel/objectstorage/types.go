@@ -59,7 +59,9 @@ type Manager struct {
 	Interval                    time.Duration
 	// Client is an injectable factory. Production always resolves local services through
 	// the org store; external endpoints use a transport that validates every dial.
-	Client    func(context.Context, Connection) (Client, error)
+	Client func(context.Context, Connection) (Client, error)
+	// Routes re-renders ingress after a failover moves the storage hostnames to a standby.
+	Routes    core.RouteRefresher
 	mu        sync.Mutex
 	locks     map[string]*sync.Mutex
 	syncing   map[string]bool
@@ -156,6 +158,7 @@ type View struct {
 	OwnerServiceID      string        `json:"owner_service_id,omitempty"`
 	ReplicaNodes        []ReplicaNode `json:"replica_nodes"`
 	NodeID              string        `json:"node_id,omitempty"`
+	NodeName            string        `json:"node_name,omitempty"`
 	Ownership           string        `json:"ownership,omitempty"`
 	DefaultDomain       string        `json:"default_domain,omitempty"`
 	PrimaryDomain       string        `json:"primary_domain,omitempty"`
@@ -172,6 +175,22 @@ type View struct {
 	Buckets             []Bucket      `json:"buckets"`
 	Bindings            []Binding     `json:"bindings"`
 	Replicas            []Replica     `json:"replicas"`
+	// Standbys are whole-instance copies on other nodes; one takes over when the primary's
+	// node stays offline.
+	Standbys     []Standby `json:"standbys"`
+	LastFailover *Failover `json:"last_failover,omitempty"`
+}
+type Standby struct {
+	NodeID     string     `json:"node_id"`
+	NodeName   string     `json:"node_name,omitempty"`
+	Status     string     `json:"status"` // provisioning | seeding | ready | failed | offline | recovering
+	Error      string     `json:"error,omitempty"`
+	LastSyncAt *time.Time `json:"last_sync_at,omitempty"`
+}
+type Failover struct {
+	At       time.Time `json:"at"`
+	FromNode string    `json:"from_node"`
+	ToNode   string    `json:"to_node"`
 }
 type ReplicaNode struct {
 	ID   string `json:"id"`
@@ -219,9 +238,12 @@ type credential struct {
 }
 type bindingRecord struct {
 	Binding
-	Secret sealed `json:"secret"`
-	User   string `json:"user"`
-	Policy string `json:"policy"`
+	// Secret is the credential on the current primary. VaultS3 generates every key itself, so
+	// each standby holds a different one for the same binding, kept by standby service ID.
+	Secret  sealed            `json:"secret"`
+	Members map[string]sealed `json:"members,omitempty"`
+	User    string            `json:"user"`
+	Policy  string            `json:"policy"`
 }
 type replicaRecord struct {
 	Replica
@@ -245,6 +267,27 @@ type document struct {
 	Buckets             []Bucket        `json:"buckets"`
 	Bindings            []bindingRecord `json:"bindings"`
 	Replicas            []replicaRecord `json:"replicas"`
+	Standbys            []standbyRecord `json:"standbys,omitempty"`
+	LastFailover        *Failover       `json:"last_failover,omitempty"`
+}
+
+// standbyRecord is one whole-instance copy. The primary pushes every write to it; the panel
+// creates buckets, settings and binding keys on it, which VaultS3 does not replicate.
+type standbyRecord struct {
+	ServiceID  string     `json:"service_id"`
+	NodeID     string     `json:"node_id"`
+	Admin      sealed     `json:"admin"`
+	Status     string     `json:"status"`
+	Error      string     `json:"error,omitempty"`
+	LastSyncAt *time.Time `json:"last_sync_at,omitempty"`
+	// Applied fingerprints the bucket settings last written to it.
+	Applied string `json:"applied,omitempty"`
+	// Recover marks a former primary: its writes not pushed before it went offline are copied
+	// back to the primary before it is brought up to date.
+	Recover bool `json:"recover,omitempty"`
+	// RecoverSince bounds that copy-back to objects written shortly before the node was lost:
+	// an older object the primary lacks was pushed and then deleted, and must not come back.
+	RecoverSince *time.Time `json:"recover_since,omitempty"`
 }
 
 type Connection struct {

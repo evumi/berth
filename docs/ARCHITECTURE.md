@@ -1275,7 +1275,13 @@ and `internal/agent/eastwest` (proxies, iptables).
   IP:published port). Grouping is by (org, environment); a service of another org or an
   environment that would span two projects is never listed. A service with a routed local
   instance is left to Docker DNS (a proxy alias next to it would split traffic); loopback
-  backends (single host) are skipped.
+  backends (single host) are skipped. A database member alias may also carry extra ports
+  (`ProxiedService.extra_ports`, e.g. D2's replication port 5001) with their own published
+  backends; each gets its own HAProxy frontend, and slot packing counts every port. Extra-port
+  servers carry no active `check` (a TCP probe of a TLS listener only logs handshake errors);
+  retries and redispatch still cover a failed connect. A node whose agent lacks
+  `Hello.extra_ports` (rolled back) is sent its set without extra ports, with one warning per
+  node, instead of a set it would misread.
 - **When**: `ApplyEnvProxies` (the node's full set, version `%016d-<hash>`, monotonic across
   nodes) is sent to every connected node whose set changed or was not acknowledged, after every
   route refresh (switch, drain, rollback, stop: the `eastwest.Router` wrapper), after a
@@ -1961,7 +1967,7 @@ WebSocket), data in `/var/lib/sqld`, HTTP health check `GET /health` (no token n
 
 `internal/panel/duckdb`. DuckDB is a library, not a server: one process opens the files and
 it allows a single writer. So it is not a fifth database container. It is an attachment on
-the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker's SQLite.
+the service that opens it (`core.Service.DuckDB`, migration 0035).
 
 - **Single writer.** `duckdb.Normalize` (called from the API's service validation, and so also
   from compose and template imports) adds or reuses a volume at the mount path and forces
@@ -2042,15 +2048,48 @@ the service that opens it (`core.Service.DuckDB`, migration 0035), like a Worker
   Template changes affect new installs only; existing instances need separately reviewed settings.
   CSV/ZIP/CE imports need `/data/imports` shared by both services; Berth volumes are per service,
   so imports are unavailable. Neither volume overlap nor R2 makes those volumes cross-service.
+- **Multi-node mode (`evumi-lease-v1`)**: a Redis writer lease (TTL, renewal, monotonic fencing
+  generation, self-fencing on loss) replaces the file mutex, Litestream replicates the app's
+  control SQLite to object storage, and analytics keeps DuckDB in R2. Neither service has a
+  volume, so replicas spread across nodes and take part in failover and geo routing. Visitor
+  events are queued in Redis by any replica; only the lease holder writes. A lease analytics
+  service is valid only with a reviewed image (`duckdb.ReviewedLeaseImages`), the analytics
+  entrypoint, R2 storage, no volumes, bluegreen or rolling, `/_evumi/ready` and ≥60 s stop grace;
+  production also needs `EVUMI_OWNERSHIP`, `EVUMI_HANDOFF_COMPATIBILITY` and
+  `INTERNAL_API_SECRET`. The first deployment after leaving the single-node image is forced to
+  recreate, so the old file-mutex writer stops before a lease holder opens. An unplanned crash
+  can lose about one second of control-database writes (not events or statistics); planned
+  handoffs wait for Litestream to catch up before releasing the lease.
+- **Template upgrade**: `GET/POST /projects/{p}/template/upgrade` moves an installed Evumi to
+  multi-node mode in four steps, each deployed separately: add the missing production project
+  variables (`EVUMI_OWNERSHIP=redis`, `EVUMI_S3_*`; add-only, never replaces a value); move the
+  app to the lease image on its volume with recreate (the first holder seeds the replica from
+  the existing SQLite file); drop the app's volumes and run two bluegreen replicas; move
+  analytics to the lease with DuckDB in R2, copying `DUCKDB_S3_*` from the project's
+  `EVUMI_S3_*` credentials. A local DuckDB needs the owner's confirmation that the data was
+  migrated with Evumi's native migration. An optional fifth step raises the project's managed
+  Redis to three members (rolling); it runs whenever offered, in any order, and never gates the
+  other steps, so a single-node Redis can stay as it is. The state is read from the services (no template
+  record), each step is offered only after the previous deployment is live with the configured
+  image, and the old volumes stay on their node for rollback. No release is reviewed yet
+  (`templates.EvumiMultiNodeReleases` is empty), so every step reports `no_reviewed_release`.
 - **Proven by**: `internal/panel/duckdb/duckdb_test.go`, `internal/panel/deploy/duckdb_test.go`
   (production without credentials fails, the environment's prefix and platform values win),
   `internal/panel/api/duckdb_test.go` (defaults, validation, lock after a deployment),
-  `internal/panel/store/sqlite` CRUD, `internal/panel/templates` (`TestEvumiDuckDB`).
+  `internal/panel/store/sqlite` CRUD, `internal/panel/templates` (`TestEvumiDuckDB`,
+  `TestLeaseAnalyticsKeepsObjectStorage`), `internal/panel/api/template_upgrade_test.go`.
 
 ## 16b. Replicated databases (zero-downtime deploys)
 
 Postgres, MySQL, Redis and MongoDB (`databases.Clustered`) run as **members**: one primary and up
-to four replicas (`service.replicas` = members, 1-5; MongoDB accepts 1 or 3-5 voting members; strategy forced to `rolling`). Packages:
+to four replicas (`service.replicas` = members, 1-5; MongoDB accepts 1 or 3-5 voting members, Redis 1, 3 or 5; strategy forced to `rolling`).
+Redis members of a cluster sized three or more (by `service.replicas`, so a member promoted during
+a resize has it too) run with `min-replicas-to-write` set to half the members, rounded down (1 of
+3, 2 of 5; `databases.WriteQuorum`), and `min-replicas-max-lag 5` (`databases.QuorumEnv`,
+panel-owned `BERTH_MIN_REPLICAS`): a primary that does not reach a majority of the members
+refuses writes instead of acting as a second primary next to a promoted replica, and a minority
+of replicas can still be lost. An even count adds no such quorum, which is why Redis takes odd counts only;
+only a new or changed member count is checked, so an existing two-member cluster keeps deploying, upgrading and saving other settings. Packages:
 `internal/panel/databases/cluster.go` (member and proxy scripts, names),
 `internal/panel/deploy/cluster*.go` (the flow and one engine per kind),
 `internal/agent/dbcontrol` (the control operations), store table `db_members`.
@@ -2149,8 +2188,18 @@ to four replicas (`service.replicas` = members, 1-5; MongoDB accepts 1 or 3-5 vo
   TCP mode cannot. MongoDB external drivers must be able to
   resolve and reach the replica-set member addresses advertised by the server. MongoDB members
   use the generated `MONGO_REPLICA_KEY` variable for internal authentication.
-- **Not in this version**: automatic failover when the primary's node fails (the primary changes
-  only during a deployment); replicas left following the old primary between a switchover and
+- **Redis primary failover** (`deploy/cluster_promote.go`): when the primary's node stays offline
+  past `--offline-grace`, the node failover promotes the replica with the largest replication
+  offset (`REPLICAOF NO ONE`), records it as the primary and points the other replicas at it;
+  HAProxy follows `role:master`. It promotes only when every reachable replica has also lost
+  its link to the primary, so a panel that only lost contact with a node never creates a second
+  primary, and only while no deployment holds the service's slot. Writes the old primary
+  acknowledged but had not streamed are lost (asynchronous replication). When the node
+  reconnects, a member recorded as a replica that still runs as a primary is made to follow
+  the recorded primary before anything else; until then a partition that the replicas did not
+  see could leave two masters behind HAProxy.
+- **Not in this version**: automatic failover of Postgres, MySQL and MongoDB primaries when their
+  node fails (their primary changes only during a deployment); replicas left following the old primary between a switchover and
   their next replacement may replicate through it (cascading) until the next deployment; the
   volumes of removed members are not deleted; a panel restart in the middle of replacing a
   member can leave that member stopped until the next deployment; Postgres session features
@@ -2515,8 +2564,22 @@ in `internal/agent/eastwest/iptables.go`. API contract in API.md "Project capabi
   panel's `--kv-memory-mb` (default 64) when the Valkey is created.
   Direct KV writes (Redis clients, `/v1/kv`, and the panel KV browser) keep this `everysec`
   policy: their success reply is not an individual fsync acknowledgment. Queue and alarm
-  mutations additionally wait for local AOF persistence (§22). Neither policy provides
-  replication or survival of a lost Valkey node/volume.
+  mutations additionally wait for local AOF persistence (§22). With one member neither policy
+  survives a lost Valkey node/volume.
+- **Members**: owners choose 1, 3 or 5 members (`PUT .../capabilities/valkey/members`); the count
+  is the hidden service's `Replicas`, so no column holds it. With more than one member
+  `databases.Replicated` treats the Valkey like a Redis cluster: member 0 keeps the existing
+  volume, the others copy the primary, an HAProxy per node follows `role:master`, and the
+  failover path promotes a replica when the primary's node stays offline past the grace period.
+  Odd counts let a primary cut off from its replicas stop accepting writes (write quorum).
+  `databases.IsCluster` stays user-database-only (shared gateways, previews, org sharing).
+  ACLs do not replicate, so environment users are applied to every running member; a new or
+  rebuilt member gets them at the next reconcile pass (until then an environment user cannot
+  log in on it, which only matters once it is promoted). Durable queue writes, the agents' and
+  the panel's own, wait for `WAITAOF 1 <n>` with n the write quorum (local AOF plus a majority
+  of the members) instead of `WAITAOF 1 0`; a timeout is a retryable error, not an
+  acknowledgment. Every node gets the same KV/queue backend: the newest proxy on an online node. Going back to one member is refused: member 0's
+  volume need not hold the primary's data any more.
 - **Environment users**: `env-<env id>`, a random 32-character password, rules `reset on
   #<sha256> ~e:<env>:* resetchannels &e:<env>:* +@all -@admin -@dangerous -keys -scan -randomkey
   -dbsize -pubsub -function -script|flush -script|kill -acl -config -debug -shutdown -module
@@ -3007,8 +3070,8 @@ share the bounded/fair ACME queue and the existing Traefik TLS store boundary de
 ## Project object storage
 
 `internal/panel/objectstorage` owns the opt-in `storage` capability. With no configuration,
-reads and background reconciliation create nothing. Enable provisions a stateful, one-instance
-VaultS3 source in production, or authenticates an attached service in the same project.
+reads and background reconciliation create nothing. Enable provisions a stateful VaultS3 source in
+production (optionally with standbys, below), or authenticates an attached service in the same project.
 The standard S3 protocol and object files remain in VaultS3; Berth manages provisioning,
 bucket configuration, identities, domains and transfers. The source image is pinned to the
 independently built CORS-fixed fork; the focused upstream fix is
@@ -3065,6 +3128,31 @@ and sandbox CSP. CORS and presigned URLs remain available for application direct
 Folders are trailing-slash zero-byte objects; the browser preserves directory-relative paths
 and retries only failed files when explicitly requested. Recursive copying retains folder markers.
 
+**Standbys (high availability).** Owners choose up to two standby nodes for a managed source
+(`PUT .../storage/standbys`). Each standby is another hidden `PlatformStorage` service, not public,
+pinned to its node, with its own administrator key and volumes. Every member starts through a
+constant `sh` script that writes `/tmp/berth-vaults3.yaml` from environment variables and execs
+VaultS3; only the current primary receives `BERTH_S3_PEER_<n>_URL/_AK/_SK` (redacted), so only it
+runs VaultS3's native push replication (about one second behind). VaultS3 replicates objects and
+deletes but not bucket settings, IAM users or keys, and cannot import a chosen key: the
+reconciler writes each bucket and its CORS/public policy to every standby, and grants every
+binding a separate key per member (`bindingRecord.Members`). A new standby is `provisioning`,
+then `seeding` (buckets, keys, a full copy of existing objects), then `ready`; an hourly pass
+verifies it again. `localClient` and every route only reach the primary.
+
+`deploy.Config.PromoteStorage` runs on the failover path after Redis promotion. If the
+primary's node is still offline it picks a ready standby and, in one transaction, swaps the
+document's primary service, administrator key and binding keys, moves the `StorageEndpoint` /
+`StorageBucket` domain rows to the new primary and records `storage.failover {from_node,
+to_node}`. It then refreshes routes, redeploys the new primary (now pushing to the remaining
+standbys) and queues config deployments for live bound applications so they receive the new
+member's key. The old primary becomes an `offline` standby. `StorageReturned` (agent hello) and
+the reconciler redeploy it as `recovering`; once live, objects it holds that the primary lacks
+are copied back without overwriting, then it is seeded again. Known windows: writes in the
+last second before the crash are invisible until the old node returns; concurrent writes to
+one key during the switch resolve to the later arrival; bound applications get 403 until
+their redeploy. The stored document is version 2; version 1 loads with no standbys.
+
 Node replicas are separately pinned VaultS3 stores, with independent credentials/volumes;
 external targets are standard S3 endpoints. Scheduled full scans backfill and copy current
 objects with bounded parallelism and streamed bodies. Destination metadata records source
@@ -3096,6 +3184,71 @@ paths only, and never accepts an arbitrary upstream URL. It preserves production
 isolation. Loopback backends are valid only on the owning node; remote backends use node
 addresses. Disabling D2 is blocked while a Worker is bound. Removing all ordinary bindings does
 not delete data. Explicit database/capability deletion remains a separate destructive action.
+
+### D2 replicas
+
+The D2 database takes 1–5 instances through the ordinary service `replicas` field (services
+report `d2: true`). One instance runs the image's standalone `sqld` on member 0's volume. With
+two or more, `databases.ReplicatedD2` holds and the deploy runs it like the other clustered
+engines (`deploy/cluster_libsql.go`): one primary and replicas, each on its own volume and node,
+rolling updates, the member command from `databases.MemberCommandFor`.
+
+- **Replication** uses sqld's own gRPC replication (`--grpc-listen-addr` on the primary,
+  `--primary-grpc-url` on replicas) over mutual TLS. The panel issues a per-database CA and
+  member certificates (`databases/libsql_members.go`); they travel as run files (`0600` for the
+  key), never argv or env. Replicas serve reads and forward writes to the primary, so clients keep
+  one address and token; `d2.EnvD2` sends bound services to the recorded primary when it is
+  healthy, otherwise to any healthy replica.
+- **No way back to one.** `CheckMemberCount` refuses `replicas: 1` once a D2 has replicas: the
+  standalone server would open member 0's copy, which may be behind.
+- **Agent control** (`internal/agent/dbcontrol`, op set for `libsql`): `status` reads the
+  replication index over the container's loopback HTTP API; `fence` and `unfence` toggle sqld's
+  write block with the reason `berth switchover`; `probe` runs `BEGIN IMMEDIATE; ROLLBACK`
+  through a replica with a 1-minute `ro` token (env `T`, never argv), which only succeeds when the
+  replica can still reach a primary. A fenced primary's error body counts as reached.
+- **Switchover** (deploy of the primary): fence the primary, wait until a replica's index catches
+  up, restart the primary as a replica of it, then unfence.
+- **Failover** (`promoteLibSQL`, from `failoverNow` after `OfflineGrace`): every replica is
+  probed; promotion happens only when all answer and none reaches the primary (a TCP connect is
+  not evidence: a dead connection stays established for minutes). The replica with the largest
+  replication index becomes primary and a deployment is queued that restarts it as primary and
+  the others as its replicas. In the same transaction as the new primary, the old primary and
+  every member that was not probed (its node was away) are recorded `syncing`, so they copy the
+  new primary again whatever their containers report later; a `syncing` member is never a
+  promotion candidate, and a member whose role cannot be read is copied again rather than
+  resumed. A returning former primary is fenced in `OnHello` (`fenceLibSQLPrimaries`) before it
+  can accept a write, then reseeded as a replica.
+- **Interrupted switchover**: when the panel stops between the target's stop and its start, the
+  next deployment drops the pending promotion (the target never served as primary) and starts
+  the recorded primary again. Members on disconnected nodes are left for a later deployment.
+- **Worker routes**: every D2 deployment pushes the config of every environment of the project,
+  so Workers on all nodes switch to the new primary's address at once instead of at the next
+  full sync.
+- **Backups** dump over HTTP from a replica on an online node (never a `syncing` one), else the
+  primary; the database token verifies on every member.
+- **Across nodes**: the replication listener (gRPC 5001) is not the service port (HTTP 8080),
+  so every member also publishes 5001 as an extra port (`RunContainer.extra_ports`): the agent
+  picks a second fixed host port on the mesh address and returns it in
+  `RunContainerResult.extra_backend_addrs`; the panel stores it in `instances.extra_backends`.
+  East-west adds it to the member alias (`ProxiedService.extra_ports`, never to the slug), so a
+  replica on another node dials `<slug>--m<primary>:5001` and the node's environment proxy
+  forwards it to the primary's node. The listing and event paths never take an extra port for
+  the backend port (container label `berth.extra_ports`). Agents advertise the feature in
+  `Hello.extra_ports`; the registry refuses a `RunContainer` with extra ports to an agent
+  without it (`ErrExtraPortsUnsupported`, "upgrade this node agent"), so a D2 member never
+  starts half reachable, and a missing published address fails the member's start. Nodes
+  without a D2 member need no upgrade. If Docker restarts a member onto another host port,
+  `RunningContainer`/`ContainerEvent.extra_backend_addrs` carry the new address and the panel
+  follows it for ports it already recorded.
+- **Proven by**: `internal/agent/dbcontrol/control_test.go` (plans, token never in argv),
+  `internal/agent/dbcontrol/libsql_docker_test.go` (real replication over TLS, fence,
+  switchover, the probe with a live, fenced, disconnected and stopped primary),
+  `internal/panel/deploy/cluster_libsql_test.go` (TLS run files, the replication port published
+  and recorded, failover picks the most advanced replica, waits while a replica reaches the
+  primary or a probe fails, fences the old primary),
+  `internal/agent/eastwest/d2_replication_docker_test.go` (a replica on another network streams
+  and forwards writes through an environment proxy on 5001),
+  `internal/panel/d2/d2_test.go` and `internal/panel/api/worker_test.go`.
 
 ## Shared preview databases
 
@@ -3154,6 +3307,41 @@ production, every preview copy and the shared data in place. Old agents (no
 shared database (the name does not resolve) and never falls back to another address. Upgrade
 agents before the panel.
 
+## Org-shared databases
+
+An owner can share a project's Postgres or Redis with the org's other projects (`PUT
+.../org-share`, migration 0064 `shared_databases`), so one instance serves them all. Sharing is
+org-scoped: permissions are org roles, and every id is loaded through `store.Org`, so another
+org's database or service is "not found". A shared database gets a gateway port from 7310-7373
+that is unique in the org and never moves while it is shared.
+
+A consumer is an application of another project of the same org. `databases.Manager.Link`
+accepts it only while the database is shared (`AddServiceLink` refuses a cross-project link
+otherwise) and writes its variables in the consumer's production environment only; previews
+never inherit them (rule 7). Postgres consumers get their own database and role through the
+agent's `provision_app_db` (`t_shared_*`), never the instance's admin password; Redis consumers
+get their own logical database index with the instance's password (a namespace, not a
+boundary). The consumer's production `EnvConfig.databases` carries an `EnvDatabase` for the
+shared database: the agents' database gateway, as for shared preview databases, listens on the
+consumer's bridge and forwards to the database's production instances (its proxies, else its
+primary). The agent needs no change: it already accepts a resource environment other than its
+own. Backends and links re-push the consumers' production environments.
+
+Every link of a kind writes the same unprefixed variable (`POSTGRES_URL`, `REDIS_URL`; a
+template's prefixed bind too), and a deploy only fills in missing keys, so an overwrite would
+stick. Across the project boundary an application therefore gets one database per kind:
+linking a shared database is 409 (`LinkConflictError`, naming the other database) while the
+application has any other link of that kind, and linking one of its own project's databases is
+409 while it has a shared one. Two databases of one kind within a project keep the existing
+last-link-wins behaviour. Before a production deploy `PrepareDeploy` restores a consumer's
+missing shared Redis URL (from the instance's credentials at its index); a dedicated Postgres
+role's password exists only in the variable, so a deleted one is logged and needs a new link.
+
+Unsharing, deleting the database or deleting its project is 409 while a consumer is linked.
+Deleting a consumer drops its link and its dedicated Postgres database; unlinking removes the
+gateway address and the variables the link set in the consumer's production environment (a key
+another link still sets is kept) and keeps the dedicated database and its data.
+
 ## 26. Project Workers
 
 A `worker` service uses an editor source snapshot rather than Git. `worker_projects` points to
@@ -3182,10 +3370,14 @@ requires a validated `berth.json.worker`, a committed Bun lockfile and package m
 then creates a reserved `.berth` overlay in the checkout. The app retains its own dependencies;
 the runner uses its bundled SDK. Build/install executes only inside BuildKit, with build
 secrets mounted through the secret provider. Inline revision/lock pinning remains separate.
-The cloud-function creation UI uses `none` when D2 is unchecked: no database starter,
-SQLite environment variable, or persistent volume is added. Existing SQLite Workers remain supported.
-Git SQLite retains the data volume and node pinning; Git libSQL has no volume and may run
-predeploy. Managed libSQL links gate predeploy on a healthy live instance in the same
+The Worker database is `none` or `libsql` (D2 or an external libSQL); local SQLite is not a
+Worker mode (`workerbundle.ValidDatabase`, checked by the panel and again by the agent). No
+Worker keeps data on its node: every Worker (inline, app or Git) gets no volume and deploys with
+the service's own replicas and strategy, like any service, and may run predeploy
+(`workers.ConfigureService`, enforced in `normalizeService`). A Worker created before this still
+carries a `/data` volume; until it drops it once (PATCH `stateful: false, volumes: []`) it keeps
+one replica, node pinning and recreate deployments. A document saved as `sqlite` may switch to
+`none` or `libsql` once; the old file is not migrated. Managed libSQL links gate predeploy on a healthy live instance in the same
 environment; waiting parks the deployment slot and honors cancellation/timeouts. The Git workbench displays repository and commit metadata instead of an editor.
 
 New-build resource declarations and verified preview promotions reconcile before variable
@@ -3237,18 +3429,17 @@ interceptor and lifecycle contract, method selection and system endpoints are do
 Bun executes TS directly; there is no tenant install or binary compilation during requests.
 
 Worker deployment reuses ordinary quota, registry, gVisor-when-available, networking, variables,
-logs, domain, preview and deployment machinery. Fixed port 3000, one replica, `/data` named
-volume and recreate strategy prevent simultaneous local SQLite writers in overlapping
-versions. A missing volume node fails closed. Preview and production volumes are independent;
-image promotion reuses the selected live preview image without copying data or variables.
+logs, domain, preview and deployment machinery. Fixed port 3000; no volumes, so overlapping
+versions share only remote state (D2/libSQL, KV, S3). Image promotion reuses the selected live
+preview image without copying data or variables.
 The debug API forwards bounded HTTP only to a selected live managed instance through the
 existing agent InvokeHTTP SSRF guard, never a client-provided backend address.
 
 The optional document SDK translates a bounded Mongo-like subset into parameterized SQLite
 JSON queries and atomic updates. Local Bun and remote libSQL adapters share query semantics;
-local adapters default to WAL/FULL. Collections are query namespaces, not tenant ACLs. Existing
-project KV, Cron, Queues/Alarms and S3 integrations remain unchanged. Worker local SQLite files
-are application volume data and are not included in control-plane disaster archives.
+local adapters default to WAL/FULL. Workers use the libSQL adapter; the Bun adapter is for Bun
+processes outside Berth. Collections are query namespaces, not tenant ACLs. Existing project KV,
+Cron, Queues/Alarms and S3 integrations remain unchanged.
 
 
 ## Native database workbench execution
@@ -3639,6 +3830,17 @@ Application responses, including 500/502/503/504, retain their original status a
 S3 domains keep their dedicated routing; older ingress agents without an edge retain legacy
 routing. Request-rule execution failures use `REQUEST_RULES_UNAVAILABLE` (503), while explicit
 script responses remain as configured.
+
+For requests that reach an application through Edge, `X-Berth-Client-IP` carries the visitor IP
+resolved using the platform trusted-proxy policy. A verified Cloudflare peer (ranges from the panel's refreshed
+list) takes precedence even under a custom policy, unlike WAF and request scripts; otherwise Edge
+uses the configured policy. `X-Berth-Client-Country` carries a two-letter country
+code from a verified Cloudflare request or, when available, the local GeoIP database. Edge strips client-supplied variants
+before setting these headers and removes them from backend responses. Either header may be absent
+when its value cannot be established. These headers are trustworthy only when the application
+receives requests exclusively through a trusted Edge; direct backend connections and legacy or S3
+routes do not have this guarantee. See [GEO-ROUTING.md](GEO-ROUTING.md) for proxy trust and
+GeoIP availability, and [EDGE-CACHE.md](EDGE-CACHE.md) for personalized response caching.
 
 ### Edge HTTP response cache
 

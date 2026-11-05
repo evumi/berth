@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -333,6 +334,33 @@ func (cw *cacheWriter) Flush() {
 // Unwrap lets ResponseController reach the client connection (upgrades hijack it).
 func (cw *cacheWriter) Unwrap() http.ResponseWriter { return cw.w }
 
+// forwardTrailers copies fields populated after WriteHeader by ReverseProxy.
+func (cw *cacheWriter) forwardTrailers() {
+	if cw.w == nil || cw.act == actDiscard || !cw.wrote {
+		return
+	}
+	for _, line := range cw.hdr.Values("Trailer") {
+		for _, field := range strings.Split(line, ",") {
+			field = http.CanonicalHeaderKey(strings.TrimSpace(field))
+			if field == "" || isBerthClientHeader(field) {
+				continue
+			}
+			if values, ok := cw.hdr[field]; ok {
+				cw.w.Header()[field] = append([]string(nil), values...)
+			}
+		}
+	}
+	for field, values := range cw.hdr {
+		if strings.HasPrefix(field, http.TrailerPrefix) {
+			name := strings.TrimPrefix(field, http.TrailerPrefix)
+			if !isBerthClientHeader(name) {
+				cw.w.Header()[field] = append([]string(nil), values...)
+			}
+			cw.overflow = true // undeclared trailers cannot be represented in a cache entry
+		}
+	}
+}
+
 // stored says whether a complete body was buffered for the store.
 func (cw *cacheWriter) stored() bool { return cw.wrote && cw.act == actTee && !cw.overflow }
 
@@ -356,8 +384,19 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 	key := cacheKey(host, deploy, http.MethodGet, r.URL.EscapedPath(), r.URL.RawQuery)
 	now := s.cfg.Now()
 	ent := c.st.lookup(key, r.Header)
+	if ent != nil {
+		for _, field := range ent.vary {
+			if isBerthClientHeader(field) {
+				ent = nil // old entries used untrusted inbound headers as Vary values
+				break
+			}
+		}
+	}
 	if ent != nil && !acceptsEncoding(r, ent.encoding) {
 		ent = nil
+	}
+	if ent != nil && e.analytics != nil && isHTML(ent.header) {
+		ent = nil // stored before analytics was on: a hit would skip the snippet
 	}
 	if ent != nil && !requestNoCache(r) {
 		age := ent.age(now)
@@ -452,7 +491,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 				}
 			}
 		}
-		if e.toolbar != nil && isHTML(h) {
+		if (e.toolbar != nil || e.analytics != nil) && isHTML(h) {
 			verdict = cacheBypass // injected output is never stored
 		}
 		h.Set(CacheHeader, verdict)
@@ -470,6 +509,7 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		return actTee
 	})
 	s.reverseProxy(out, e, v, rid).ServeHTTP(cw, s.withPool(out, e))
+	cw.forwardTrailers()
 	switch {
 	case !cw.wrote:
 		return nil // nothing was written (client gone)

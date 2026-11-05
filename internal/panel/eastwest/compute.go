@@ -5,6 +5,7 @@ package eastwest
 
 import (
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 
@@ -37,7 +38,7 @@ func routable(i core.Instance) bool {
 // carry the slug. While no proxy of it is live (a single-copy database being migrated to
 // members), its members carry the slug too, as MongoDB members always do.
 func aliases(sv *core.Service, i core.Instance, proxied bool) []string {
-	if !databases.IsCluster(sv) || i.Member == databases.ProxyMember {
+	if !databases.Replicated(sv) || i.Member == databases.ProxyMember {
 		return []string{sv.Slug}
 	}
 	a := []string{databases.MemberAlias(sv.Slug, i.Member)}
@@ -66,6 +67,9 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		backends  map[string]map[string]netip.AddrPort // alias -> instance -> addr
 		nodeOf    map[string]map[netip.AddrPort]string // alias -> addr -> node
 		port      map[string]int                       // alias -> port
+		// alias -> container port -> instance -> addr: further ports of member aliases
+		// (Instance.ExtraBackends, a D2 member's replication port).
+		extra map[string]map[int]map[string]netip.AddrPort
 	}
 	envs := map[envKey]*envData{}
 	proxied := map[string]bool{} // service|env -> a database proxy is live
@@ -89,7 +93,8 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		e := envs[k]
 		if e == nil {
 			e = &envData{serviceID: map[string]string{}, project: sv.ProjectID, present: map[string]bool{}, local: map[string]map[string]bool{},
-				backends: map[string]map[string]netip.AddrPort{}, nodeOf: map[string]map[netip.AddrPort]string{}, port: map[string]int{}}
+				backends: map[string]map[string]netip.AddrPort{}, nodeOf: map[string]map[netip.AddrPort]string{}, port: map[string]int{},
+				extra: map[string]map[int]map[string]netip.AddrPort{}}
 			envs[k] = e
 		}
 		if sv.ProjectID != e.project {
@@ -121,6 +126,22 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 			e.port[a] = sv.Port
 			if a == sv.Slug {
 				e.serviceID[a] = sv.ID
+				continue
+			}
+			// Only member aliases carry extra ports: a replica dials its primary by member alias.
+			for cp, addr := range i.ExtraBackends {
+				xp, err := netip.ParseAddrPort(addr)
+				if err != nil || cp <= 0 || cp > 65535 || cp == sv.Port || xp.Addr().IsLoopback() || xp.Addr().IsUnspecified() {
+					continue
+				}
+				if e.extra[a] == nil {
+					e.extra[a] = map[int]map[string]netip.AddrPort{}
+				}
+				if e.extra[a][cp] == nil {
+					e.extra[a][cp] = map[string]netip.AddrPort{}
+				}
+				e.extra[a][cp][i.ID] = xp
+				e.nodeOf[a][xp] = i.NodeID
 			}
 		}
 	}
@@ -176,7 +197,30 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 				for _, ap := range addrs {
 					bs = append(bs, ap.String())
 				}
-				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs})
+				var extra []*agentpb.ProxiedPort
+				cps := make([]int, 0, len(e.extra[id]))
+				for cp := range e.extra[id] {
+					cps = append(cps, cp)
+				}
+				sort.Ints(cps)
+				for _, cp := range cps {
+					var xs []netip.AddrPort
+					for _, ap := range e.extra[id][cp] {
+						if e.nodeOf[id][ap] != node && !slices.Contains(xs, ap) {
+							xs = append(xs, ap)
+						}
+					}
+					if len(xs) == 0 {
+						continue
+					}
+					sort.Slice(xs, func(a, b int) bool { return xs[a].Compare(xs[b]) < 0 })
+					x := &agentpb.ProxiedPort{Port: int32(cp)}
+					for _, ap := range xs {
+						x.Backends = append(x.Backends, ap.String())
+					}
+					extra = append(extra, x)
+				}
+				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs, ExtraPorts: extra})
 			}
 			if len(ps) == 0 {
 				continue

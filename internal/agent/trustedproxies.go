@@ -3,6 +3,8 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -53,6 +55,23 @@ type clientIPCarrier struct {
 	ClientIP core.WAFClientIP `json:"client_ip"`
 }
 
+func validateRouteClientIP(req *agentpb.ApplyRoutes) error {
+	if req.ClientIpPolicy == nil {
+		return nil
+	}
+	var policy core.WAFClientIP
+	if len(req.ClientIpPolicy) > 64<<10 {
+		return errors.New("client IP policy too large")
+	}
+	if err := json.Unmarshal(req.ClientIpPolicy, &policy); err != nil {
+		return fmt.Errorf("invalid client IP policy: %w", err)
+	}
+	if err := policy.Validate(); err != nil {
+		return fmt.Errorf("invalid client IP policy: %w", err)
+	}
+	return nil
+}
+
 // clientIPFromRoutes extracts the platform client-IP policy carried by an ApplyRoutes push. The
 // policy is a single platform-wide setting (core.WAFPlatform.ClientIP / the panel's shared
 // waf.Manager.ClientIP), but it only reaches the agent inside each host's WAF and GeoIP profile
@@ -61,6 +80,13 @@ type clientIPCarrier struct {
 // WAF and GeoIP routing are both off everywhere on this node, in which case nothing here ever
 // reads a forwarded header, and the zero value (mode "") correctly derives an empty trusted set.
 func clientIPFromRoutes(req *agentpb.ApplyRoutes) core.WAFClientIP {
+	if len(req.GetClientIpPolicy()) > 0 {
+		var c core.WAFClientIP
+		if json.Unmarshal(req.GetClientIpPolicy(), &c) == nil && c.Validate() == nil {
+			return c
+		}
+		return core.WAFClientIP{}
+	}
 	for _, h := range req.GetEdge().GetHosts() {
 		if c, ok := clientIPFromProfile(h.GetWafProfileJson()); ok {
 			return c

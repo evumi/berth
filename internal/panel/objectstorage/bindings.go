@@ -194,6 +194,12 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 			admin = true
 		}
 	}
+	for _, s := range d.Standbys {
+		if s.ServiceID == svcID && d.Mode == "managed" && e.ID == d.SourceEnvironmentID {
+			c, err = m.open(ctx, org, s.Admin)
+			admin = true
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +207,16 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 		v := proto.Clone(run).(*agentpb.RunContainer)
 		if v.Env == nil {
 			v.Env = map[string]string{}
+		}
+		if svcID == d.ServiceID && len(d.Standbys) > 0 {
+			peers, redact, err := m.peerEnv(ctx, os, d)
+			if err != nil {
+				return nil, err
+			}
+			for k, val := range peers {
+				v.Env[k] = val
+			}
+			v.Redact = append(v.Redact, redact...)
 		}
 		v.Env["VAULTS3_ACCESS_KEY"] = c.AccessKey
 		v.Env["VAULTS3_SECRET_KEY"] = c.SecretKey

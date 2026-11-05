@@ -53,7 +53,7 @@ type Config struct {
 	// AssetsDir serves toolbar.js/css from disk instead of the embedded copies (development).
 	AssetsDir string
 	// InjectHold is the most an injected page may send after its last </body> before the
-	// edge stops waiting for the end to inject there (64 KiB; see injectToolbar).
+	// edge stops waiting for the end to inject there (64 KiB; see injectPage).
 	InjectHold int
 	// MaxInjecting bounds the pages being injected at once, edge-wide (256); past it pages go
 	// out without the toolbar. Memory for injection is about MaxInjecting × (InjectHold + 32 KiB).
@@ -77,6 +77,7 @@ type Server struct {
 	tr    http.RoundTripper
 
 	injecting chan struct{} // MaxInjecting slots
+	analytics analyticsStats
 
 	// wafInFlight/wafCapacity bound concurrent WAF inspections. Capacity defaults to 32 and is
 	// kept aligned with the plugin's advertised slot count (see wafCapacityReporter) rather than
@@ -104,13 +105,15 @@ type table struct {
 }
 
 type hostEntry struct {
+	clientIP      *core.WAFClientIP
 	geo           *geoPolicy
 	waf           *core.WAFProfile
 	cfg           *agentpb.EdgeHost
 	pool          *pool
 	toolbar       []byte // toolbar.json for visitors past the gate
 	toolbarPublic []byte // toolbar.json on unprotected hosts: environment kind and status only
-	cache         bool   // responses may be cached: not protected, not asleep, not cache_off
+	analytics     *analyticsSnippet
+	cache         bool // responses may be cached: not protected, not asleep, not cache_off
 }
 
 // New restores the saved host table, or starts empty (every host answers 404).
@@ -183,23 +186,33 @@ var ErrStale = errors.New("stale edge version ignored")
 // Apply replaces the host table. A nil message clears it. Invalid hosts and backends are
 // skipped (the panel validates them; one bad entry must not take the others down).
 func (s *Server) Apply(ae *agentpb.ApplyEdge) error {
+	return s.ApplyWithClientIP(ae, nil)
+}
+
+// ApplyWithClientIP installs the platform policy with the same version as the host table.
+func (s *Server) ApplyWithClientIP(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
+	if policy != nil {
+		if err := policy.Validate(); err != nil {
+			return fmt.Errorf("invalid client IP policy: %w", err)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.apply(ae); err != nil {
+	if err := s.apply(ae, policy); err != nil {
 		return err
 	}
 	// The table serves from memory. A state file that cannot be written (full or read-only
 	// disk) costs the next restart its head start, never this push: the Routes command it
 	// belongs to must still apply the tenant routes.
 	s.log.Info("edge: routes applied")
-	if err := s.persist(ae); err != nil {
+	if err := s.persist(ae, policy); err != nil {
 		s.log.Warn("edge: table applied but not persisted", "err", err)
 	}
 	return nil
 }
 
 // apply is Apply without persistence (loadState). The stale check lives here so both paths share it.
-func (s *Server) apply(ae *agentpb.ApplyEdge) error {
+func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	cur := s.tab.Load()
 	if ae.GetVersion() != "" && cur.version != "" && versionLess(ae.GetVersion(), cur.version) {
 		return fmt.Errorf("%w: %s < %s", ErrStale, ae.GetVersion(), cur.version)
@@ -261,10 +274,13 @@ func (s *Server) apply(ae *agentpb.ApplyEdge) error {
 			s.log.Warn("edge: geo profile rejected; host served without geo routing", "host", host)
 			gp = nil
 		}
-		e := &hostEntry{cfg: h, pool: p, waf: wp, geo: gp, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff()}
+		e := &hostEntry{cfg: h, pool: p, waf: wp, geo: gp, clientIP: policy, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff()}
 		if h.GetToolbar() && !h.GetWake() {
 			e.toolbar = toolbarJSON(host, h)
 			e.toolbarPublic = toolbarPublicJSON(h)
+		}
+		if a := h.GetAnalytics(); a != nil && !h.GetWake() && a.GetScriptUrl() != "" && a.GetDataApi() != "" {
+			e.analytics = &analyticsSnippet{ScriptURL: a.GetScriptUrl(), DataDomain: a.GetDataDomain(), DataAPI: a.GetDataApi()}
 		}
 		t.hosts[host] = e
 	}

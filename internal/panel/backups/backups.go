@@ -264,7 +264,7 @@ func (m *Manager) Run(ctx context.Context, orgID, serviceID string, opt RunOptio
 	if err != nil {
 		return nil, err
 	}
-	inst, err := liveInstance(ctx, os, svc, env.ID)
+	inst, err := liveInstance(ctx, os, svc, env.ID, func(n string) bool { return m.online(ctx, n) })
 	if err != nil {
 		return nil, err
 	}
@@ -335,9 +335,10 @@ func (m *Manager) environment(ctx context.Context, os store.OrgStore, svc *core.
 
 // liveInstance is the container the dump runs in: a replica of a clustered database, so the
 // dump's reads stay off the primary.
-func liveInstance(ctx context.Context, os store.OrgStore, svc *core.Service, envID string) (*core.Instance, error) {
-	if databases.IsCluster(svc) {
-		inst, err := databases.MemberInstance(ctx, os, svc, envID, core.DBReplica)
+func liveInstance(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, online func(string) bool) (*core.Instance, error) {
+	if databases.Replicated(svc) {
+		// Without a replica on a reachable node the primary takes the dump.
+		inst, err := databases.MemberInstanceOn(ctx, os, svc, envID, core.DBReplica, online)
 		if err == nil && inst == nil {
 			err = &InputError{Field: "", Msg: "the database is not running in this environment; deploy it first"}
 		}
@@ -622,4 +623,11 @@ type View struct {
 func ViewOf(t *store.BackupTarget) View {
 	return View{Endpoint: t.Endpoint, Region: t.Region, Bucket: t.Bucket, Prefix: t.Prefix, AccessKey: t.AccessKey,
 		SecretKeyLast4: t.SecretLast4, RetentionDays: t.RetentionDays, UpdatedAt: t.UpdatedAt}
+}
+
+// online reports whether a node is connected enough to run a dump: a replica on a node that
+// went away would fail the backup while another member could take it.
+func (m *Manager) online(ctx context.Context, nodeID string) bool {
+	n, err := m.store.System().Node(ctx, nodeID)
+	return err == nil && n.Status == core.NodeOnline
 }

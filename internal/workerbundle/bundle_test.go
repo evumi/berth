@@ -8,7 +8,7 @@ import (
 )
 
 func validSource() Source {
-	return Source{Files: map[string]string{"functions/index.ts": "export const GET = () => ({ok:true})"}, Revision: "wrev_test", Database: "sqlite"}
+	return Source{Files: map[string]string{"functions/index.ts": "export const GET = () => ({ok:true})"}, Revision: "wrev_test", Database: "libsql"}
 }
 
 func TestValidateWorkerSource(t *testing.T) {
@@ -33,6 +33,7 @@ func TestValidateWorkerSource(t *testing.T) {
 		"local dependency": func(s *Source) { s.Dependencies = map[string]string{"evil": "file:/etc"} },
 		"SDK override":     func(s *Source) { s.Dependencies = map[string]string{"@evumi/berth": "latest"} },
 		"database":         func(s *Source) { s.Database = "postgres" },
+		"local sqlite":     func(s *Source) { s.Database = "sqlite" },
 		"events ambiguity": func(s *Source) { s.Files["events.ts"] = ""; s.Files["events.js"] = "" },
 		"rest not last":    func(s *Source) { s.Files["functions/[...all]/index.ts"] = "" },
 		"rest dir":         func(s *Source) { s.Files["functions/[...all]/x.ts"] = "" },

@@ -246,3 +246,110 @@ func TestUpdatedHandoffImage(t *testing.T) {
 		t.Fatal("wrong entrypoint accepted")
 	}
 }
+
+const testLeaseImage = "ghcr.io/evumi/evumi@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+func leaseService(t *testing.T) core.Service {
+	t.Helper()
+	prev := ReviewedLeaseImages
+	ReviewedLeaseImages = []string{testLeaseImage}
+	t.Cleanup(func() { ReviewedLeaseImages = prev })
+	return core.Service{Source: core.Source{Type: core.SourceImage, Image: testLeaseImage}, Command: AnalyticsCommand,
+		DuckDB: &core.DuckDB{Handoff: LeaseHandoff, Storage: core.DuckDBStorageR2, R2: r2()},
+		Port:   8788, Replicas: 2, Strategy: core.StrategyRolling, Health: core.HealthCheck{Path: "/_evumi/ready"}, StopGrace: 60, Stateful: true}
+}
+
+func leaseVars() map[string]string {
+	return map[string]string{"EVUMI_OWNERSHIP": "redis", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.3.0", "INTERNAL_API_SECRET": strings.Repeat("s", 32), StorageKey: "s3"}
+}
+
+func TestLeaseHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*core.Service)
+	}{
+		{"unreviewed image", func(s *core.Service) { s.Source.Image = handoffService().Source.Image }},
+		{"mutable tag", func(s *core.Service) { s.Source.Image = "ghcr.io/evumi/evumi:latest" }},
+		{"wrong entrypoint", func(s *core.Service) { s.Command = []string{"bun", "run", "apps/server/src/index.ts"} }},
+		{"local storage", func(s *core.Service) { s.DuckDB.Storage = core.DuckDBStorageLocal; s.DuckDB.R2 = nil }},
+		{"missing r2", func(s *core.Service) { s.DuckDB.R2 = nil }},
+		{"volume", func(s *core.Service) { s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}} }},
+		{"volume overlap", func(s *core.Service) { s.VolumeOverlap = true }},
+		{"recreate", func(s *core.Service) { s.Strategy = core.StrategyRecreate }},
+		{"no replicas", func(s *core.Service) { s.Replicas = 0 }},
+		{"portless", func(s *core.Service) { s.Port = 0 }},
+		{"TCP readiness", func(s *core.Service) { s.Health.Path = "" }},
+		{"short grace", func(s *core.Service) { s.StopGrace = 10 }},
+		{"relative mount", func(s *core.Service) { s.DuckDB.MountPath = "data" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := leaseService(t)
+			tc.mutate(&s)
+			if Normalize(&s) == nil {
+				t.Fatal("unsafe multi-node ownership accepted")
+			}
+		})
+	}
+	s := leaseService(t)
+	if err := Normalize(&s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Stateful || len(s.Volumes) != 0 || s.Replicas != 2 || s.DuckDB.MountPath != DefaultMountPath {
+		t.Fatalf("lease service %+v", s)
+	}
+	ReviewedLeaseImages = nil
+	if Normalize(&s) == nil {
+		t.Fatal("accepted before any image was reviewed")
+	}
+}
+
+func TestLeaseSettings(t *testing.T) {
+	s := leaseService(t)
+	if err := ValidateHandoff(&s, s.Source.Image, leaseVars()); err != nil {
+		t.Fatal(err)
+	}
+	if ValidateHandoff(&s, "ghcr.io/evumi/evumi:0.3.0", leaseVars()) == nil {
+		t.Fatal("rollback to an unreviewed image accepted")
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]string)
+	}{
+		{"file ownership", func(v map[string]string) { v["EVUMI_OWNERSHIP"] = "" }},
+		{"bad compatibility", func(v map[string]string) { v["EVUMI_HANDOFF_COMPATIBILITY"] = "bad id!" }},
+		{"short secret", func(v map[string]string) { v["INTERNAL_API_SECRET"] = "short" }},
+		{"migration mode", func(v map[string]string) { v["EVUMI_MIGRATION_MODE"] = "source" }},
+		{"fixed host", func(v map[string]string) { v["EVUMI_HANDOFF_HOST"] = "127.0.0.1" }},
+		{"no object storage", func(v map[string]string) { delete(v, StorageKey) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := leaseVars()
+			tc.mutate(v)
+			if ValidateHandoff(&s, s.Source.Image, v) == nil {
+				t.Fatal("unsafe settings accepted")
+			}
+		})
+	}
+}
+
+func TestLeaseUpgrade(t *testing.T) {
+	v1 := &core.DuckDB{Handoff: "evumi-v1", Storage: core.DuckDBStorageLocal, MountPath: DefaultMountPath}
+	lease := &core.DuckDB{Handoff: LeaseHandoff, Storage: core.DuckDBStorageR2, R2: r2(), MountPath: DefaultMountPath}
+	if !LeaseUpgrade(v1, lease) {
+		t.Fatal("evumi-v1 to lease is the reviewed upgrade")
+	}
+	if !Locked(v1, lease) {
+		t.Fatal("the upgrade still changes where data lives; only a confirmed migration unlocks it")
+	}
+	for name, pair := range map[string][2]*core.DuckDB{
+		"no handoff":   {{Storage: core.DuckDBStorageLocal}, lease},
+		"downgrade":    {lease, v1},
+		"lease local":  {v1, {Handoff: LeaseHandoff, Storage: core.DuckDBStorageLocal}},
+		"nil current":  {nil, lease},
+		"same handoff": {v1, v1},
+	} {
+		if LeaseUpgrade(pair[0], pair[1]) {
+			t.Fatalf("%s: treated as the lease upgrade", name)
+		}
+	}
+}

@@ -23,10 +23,12 @@ type EdgeSource interface {
 
 // EdgeInput is the edge part of the route table.
 type EdgeInput struct {
-	NodeRegions map[string]string
-	PanelURL    string
-	PublicKeys  [][]byte
-	Revoked     []string
+	// ClientIPPolicy is the platform policy; nil preserves older panel semantics.
+	ClientIPPolicy *core.WAFClientIP
+	NodeRegions    map[string]string
+	PanelURL       string
+	PublicKeys     [][]byte
+	Revoked        []string
 	// Hosts are the domains (by domain id) that go through the edge.
 	Hosts map[string]EdgeHost
 	// Cache is the platform response cache setting (docs/EDGE-CACHE.md); nil: agents keep
@@ -43,9 +45,12 @@ type EdgePurge struct {
 
 // EdgeHost is one domain's edge settings.
 type EdgeHost struct {
-	Geo         *core.GeoProfile
-	Script      *core.ScriptProfile
-	WAF         *core.WAFProfile
+	Geo    *core.GeoProfile
+	Script *core.ScriptProfile
+	WAF    *core.WAFProfile
+	// Analytics is set for production domains of services bound to Evumi in host mode. It is
+	// not fail-closed: a host without an edge still serves its app, just without the script.
+	Analytics   *core.AnalyticsProfile
 	Protected   bool
 	Toolbar     bool
 	ForwardUser bool

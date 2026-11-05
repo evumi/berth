@@ -19,7 +19,7 @@ import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch, Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { cn } from '@/lib/utils'
-import { isClusteredDatabase } from '@/lib/database-cluster'
+import { isReplicableDatabase } from '@/lib/database-cluster'
 import { platformCertGate } from '@/lib/platform-cert'
 
 export const Route = createFileRoute('/o/$org/services/$service/connection')({
@@ -139,7 +139,7 @@ function ConnectionTab() {
   const urlKey = linkVars?.join(', ') ?? links.data?.url_variable ?? conn.data?.internal.url_variable ?? ''
   const nameOf = (id: string) => others.find((s) => s.id === id)?.name ?? services.data?.items.find((s) => s.id === id)?.name ?? id
   const kind = (svc.source.database_kind ?? 'postgres') as DatabaseKind
-  const rolling = isClusteredDatabase(svc) && svc.replicas >= (kind === 'mongodb' ? 3 : 2)
+  const rolling = isReplicableDatabase(svc) && svc.replicas >= (kind === 'mongodb' ? 3 : 2)
 
   return (
     <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
@@ -168,10 +168,21 @@ function ConnectionTab() {
 
       <div className="flex flex-col gap-6">
         <Callout tone={rolling ? 'info' : 'warn'} title={rolling ? t.db.rollingTitle : t.db.statefulTitle}>
-          {rolling ? t.db.rollingBody : isClusteredDatabase(svc) ? t.db.clusterCreateHint : t.db.statefulBody}
+          {rolling ? t.db.rollingBody : isReplicableDatabase(svc) ? t.db.clusterCreateHint : t.db.statefulBody}
         </Callout>
         {links.data && (
           <PreviewModeCard org={org} serviceId={svc.id} view={links.data} canEdit={can(role, 'owner')} onSaved={(v) => qc.setQueryData(qk.links(org, svc.id), v)} />
+        )}
+        {links.data && (kind === 'postgres' || kind === 'redis') && (
+          <OrgShareCard
+            org={org}
+            serviceId={svc.id}
+            kind={kind}
+            view={links.data}
+            canEdit={can(role, 'owner')}
+            canUnlink={canWrite}
+            onSaved={(v) => qc.setQueryData(qk.links(org, svc.id), v)}
+          />
         )}
         <Card>
           <CardHeader className="px-5 pt-5" icon={<Link2 />} title={t.db.linksTitle} description={urlKey ? t.db.linksSubtitle(urlKey) : undefined} />
@@ -936,6 +947,111 @@ function PreviewModeCard({ org, serviceId, view, canEdit, onSaved }: { org: stri
         </span>
         <p className="font-desc text-sm text-description">{mode === 'shared' ? t.db.previewSharedBody : t.db.previewEnvironmentBody}</p>
       </CardBody>
+    </Card>
+  )
+}
+
+/** Whether the org's other projects may link to this database (PUT .../org-share, owners), and
+ * which of their services do. */
+function OrgShareCard({
+  org,
+  serviceId,
+  kind,
+  view,
+  canEdit,
+  canUnlink,
+  onSaved,
+}: {
+  org: string
+  serviceId: string
+  kind: DatabaseKind
+  view: DatabaseView
+  canEdit: boolean
+  canUnlink: boolean
+  onSaved: (v: DatabaseView) => void
+}) {
+  const t = useT()
+  const qc = useQueryClient()
+  const shared = !!view.org_shared
+  const consumers = view.shared_consumers ?? []
+  const [unlinking, setUnlinking] = React.useState<{ id: string; name: string } | null>(null)
+  const save = useMutation({
+    mutationFn: (on: boolean) => api.putOrgShare(org, serviceId, on),
+    onSuccess: (v) => {
+      onSaved(v)
+      toast(v.org_shared ? t.db.orgShareOn : t.db.orgShareOff)
+    },
+    onError: (e) => toastError(t, e),
+  })
+  const remove = useMutation({
+    mutationFn: (target: string) => api.deleteLink(org, serviceId, target),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.links(org, serviceId) })
+      setUnlinking(null)
+    },
+    onError: (e) => toastError(t, e),
+  })
+  // Unsharing is refused while another project's service is linked: say so before the click.
+  const locked = shared && consumers.length > 0
+  const title = !canEdit ? t.db.previewOwnerOnly : locked ? t.db.orgShareUnshareLocked : undefined
+  return (
+    <Card>
+      <CardHeader className="px-5 pt-5" icon={<Globe />} title={t.db.orgShareTitle} />
+      <CardBody className="flex flex-col gap-3 px-5 pb-5">
+        <label className="flex items-center justify-between gap-3" title={title}>
+          <span className="text-base font-medium text-title">{t.db.orgShareLabel}</span>
+          <Switch
+            checked={shared}
+            disabled={!canEdit || locked || save.isPending}
+            onCheckedChange={(on) => save.mutate(on)}
+            aria-label={t.db.orgShareLabel}
+          />
+        </label>
+        <p className="font-desc text-sm text-description">{shared ? t.db.orgShareOnBody(kind) : t.db.orgShareOffBody}</p>
+        {shared && (
+          <div className="flex flex-col gap-1 border-t border-border-light pt-3">
+            <span className="text-sm font-medium text-title">{t.db.orgShareConsumers}</span>
+            {consumers.length === 0 ? (
+              <p className="font-desc text-sm text-description">{t.db.orgShareNoConsumers}</p>
+            ) : (
+              <ul className="divide-y divide-border-light">
+                {consumers.map((c) => (
+                  <li key={c.service_id} className="flex min-h-10 items-center gap-2 py-1.5">
+                    <Link
+                      to="/o/$org/services/$service"
+                      params={{ org, service: c.service_id }}
+                      className="min-w-0 flex-1 truncate rounded-xs text-sm font-medium text-title hover:underline hover:underline-offset-4"
+                    >
+                      {c.service_name}
+                      <span className="ml-1.5 font-normal text-description">{t.db.sharedFrom(c.project_name)}</span>
+                    </Link>
+                    {canUnlink && (
+                      <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.db.unlink} ${c.service_name}`} onClick={() => setUnlinking({ id: c.service_id, name: c.service_name })}>
+                        <Unlink />
+                      </Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </CardBody>
+      <ConfirmDialog
+        open={!!unlinking}
+        onOpenChange={(o) => !o && setUnlinking(null)}
+        title={t.db.unlinkTitle(unlinking?.name ?? '')}
+        body={t.db.sharedUnlinkBody}
+        confirmLabel={
+          <>
+            <Trash2 />
+            {t.db.unlink}
+          </>
+        }
+        danger
+        loading={remove.isPending}
+        onConfirm={() => unlinking && remove.mutate(unlinking.id)}
+      />
     </Card>
   )
 }

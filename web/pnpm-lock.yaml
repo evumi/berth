@@ -35,6 +35,9 @@ importers:
       '@codemirror/view':
         specifier: ^6.43.15
         version: 6.43.15
+      '@evumi/analytics-react':
+        specifier: file:vendor/evumi-analytics-react-0.1.0.tgz
+        version: file:vendor/evumi-analytics-react-0.1.0.tgz(@tanstack/react-query@5.104.5(@types/react@19.3.0)(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@pierre/diffs':
         specifier: 1.6.1
         version: 1.6.1(@shikijs/themes@4.5.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -276,6 +279,14 @@ packages:
   '@csstools/css-tokenizer@4.0.2':
     resolution: {integrity: sha512-OoKoR0f76dCY666JlcbhmVTs2drYj1GUXZTYTcbUgJjh9Nv41aFfZ21bPQTERm5+L5cBDo466NltB2lplS5GBw==}
     engines: {node: '>=20.19.0'}
+
+  '@evumi/analytics-react@file:vendor/evumi-analytics-react-0.1.0.tgz':
+    resolution: {integrity: sha512-QOY2JeALj3bOIVtSejef4uxOZIowPV0aIYGHXATqbFh2SsbmgtOYJiRJx3nySBMA7Ce3oWJgyPC9SjXudph0tA==, tarball: file:vendor/evumi-analytics-react-0.1.0.tgz}
+    version: 0.1.0
+    peerDependencies:
+      '@tanstack/react-query': ^5
+      react: ^19.0.0
+      react-dom: ^19.0.0
 
   '@exodus/bytes@1.16.0':
     resolution: {integrity: sha512-IcpW84uEn3N7ETtNZMlxKhfl6Pec8rUNGOTBtWbK1FKhJxIFAptZyVrvVRVBimAJxJCgc3PxepxkdWWG4DVzfA==}
@@ -2872,6 +2883,12 @@ snapshots:
 
   '@csstools/css-tokenizer@4.0.2':
     optional: true
+
+  '@evumi/analytics-react@file:vendor/evumi-analytics-react-0.1.0.tgz(@tanstack/react-query@5.104.5(@types/react@19.3.0)(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+    dependencies:
+      '@tanstack/react-query': 5.104.5(@types/react@19.3.0)(react@19.3.1)
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
 
   '@exodus/bytes@1.16.0':
     optional: true

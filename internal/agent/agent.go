@@ -788,6 +788,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		PreviewBuildIsolation:   true,
 		VolumeTransfer:          a.disp.volumes != nil && a.disp.volumes.runtime != nil,
 		ContainerFiles:          supportsContainerFiles(a.rt),
+		ExtraPorts:              supportsExtraPorts(a.rt),
 		ContainerRecovery:       supportsRecovery(a.rt),
 		RuntimeHealthRecovery:   supportsRecovery(a.rt),
 	}, nil
@@ -800,6 +801,17 @@ func supportsRecovery(rt Runtime) bool {
 
 // Injected runtimes must not advertise file installation they may silently ignore.
 func supportsContainerFiles(rt Runtime) bool {
+	switch rt.(type) {
+	case *docker.Runtime, *meshRuntime:
+		return true
+	default:
+		return false
+	}
+}
+
+// supportsExtraPorts: only the Docker runtime (and the mesh wrapper around it) publishes
+// RunContainer.extra_ports; an injected runtime would drop them.
+func supportsExtraPorts(rt Runtime) bool {
 	switch rt.(type) {
 	case *docker.Runtime, *meshRuntime:
 		return true

@@ -78,6 +78,8 @@ func engineFor(kind string) (clusterEngine, error) {
 		return redisEngine{}, nil
 	case "mongodb":
 		return mongoEngine{}, nil
+	case "libsql":
+		return libsqlEngine{}, nil
 	}
 	return nil, fmt.Errorf("replicated %s deployments are not available", kind)
 }
@@ -510,6 +512,10 @@ func (c *cluster) startMember(ctx context.Context, m int, reseed bool) error {
 	fresh := reseed || mem.Role == core.DBSyncing
 	env := r.env_()
 	maps.Copy(env, databases.MemberEnv(r.svc.Slug, m, mem.Role, c.primary(), reseed))
+	// Panel-owned: a service variable of the same name never sets it. Sized by the target
+	// count, so a member that becomes primary later in a resize carries the setting too.
+	delete(env, databases.EnvMinReplicas)
+	maps.Copy(env, databases.QuorumEnv(c.kind, r.svc.Replicas))
 	aliases := []string{c.alias(m)}
 	if !databases.UsesProxy(c.kind) {
 		aliases = append(aliases, r.svc.Slug)
@@ -518,9 +524,19 @@ func (c *cluster) startMember(ctx context.Context, m int, reseed bool) error {
 	for _, v := range r.svc.Volumes {
 		vols = append(vols, &agentpb.VolumeMount{Name: databases.MemberVolume(r.volumeName(v.Name), m), MountPath: v.MountPath})
 	}
-	spec := instanceSpec{image: r.image, command: databases.MemberCommand(c.kind), aliases: aliases, member: m, volumes: vols,
+	spec := instanceSpec{image: r.image, command: databases.MemberCommandFor(r.svc), aliases: aliases, member: m, volumes: vols,
 		auth: r.registryAuth(), resources: r.svc.Resources, pin: m == 0,
 		external: !databases.UsesProxy(c.kind) && mem.NodeID == c.extNode()}
+	if c.kind == "libsql" {
+		files, err := c.libsqlFiles(ctx, m)
+		if err != nil {
+			return fmt.Errorf("database member %d: %w", m, err)
+		}
+		// The script is the whole startup: it re-enters the image's wrapper itself.
+		spec.files, spec.execCommand = files, true
+		// Any member may become the primary, so each publishes the replication port.
+		spec.extraPorts = []int32{databases.LibSQLReplicationPort}
+	}
 	r.logf(ctx, "Starting database member %d (%s) on node %s.", m, roleName(mem.Role), nodeName(node))
 	inst, err := r.startInstance(ctx, node, env, spec)
 	if err == nil {
@@ -719,6 +735,12 @@ func (c *cluster) replaceReplicas(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if c.kind == "libsql" && !c.r.o.connected(c.members[o].NodeID) {
+			// After a failover the old primary's node is away: the others keep serving, and the
+			// next deployment once it is back copies the primary to it again.
+			c.r.event(ctx, "", fmt.Sprintf("Database member %d is on node %s, which is not connected; it is replaced by a later deployment.", o, nodeName(c.nodes[c.members[o].NodeID])))
+			continue
+		}
 		if err := c.replace(ctx, o); err != nil {
 			return err
 		}
@@ -738,10 +760,24 @@ func (c *cluster) replace(ctx context.Context, m int) error {
 			return errors.New("MongoDB elected this member primary; retry deployment before replacing it")
 		}
 	}
+	syncing := c.members[m].Role == core.DBSyncing
+	if c.kind == "libsql" && c.inst[m] != nil && !syncing {
+		// A former primary (promoted away from while its node was offline) may hold writes the
+		// new primary never received: it copies the primary again instead of resuming.
+		st, err := c.status(cctx, m)
+		switch {
+		case err != nil:
+			// Unknown is not safe to resume from: copying again only costs time.
+			c.r.event(ctx, "", fmt.Sprintf("Database member %d did not report its role; it copies the current primary's data again.", m))
+			syncing = true
+		case st.GetRole() == "primary":
+			c.r.event(ctx, "", fmt.Sprintf("Database member %d still ran as a primary; it copies the current primary's data again, and writes it took after the failover are discarded.", m))
+			syncing = true
+		}
+	}
 	if err := c.stopMember(cctx, m); err != nil {
 		return err
 	}
-	syncing := c.members[m].Role == core.DBSyncing
 	err := c.startMember(cctx, m, syncing)
 	if err == nil {
 		return c.markReplica(cctx, m)

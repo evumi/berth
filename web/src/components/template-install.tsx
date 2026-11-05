@@ -270,6 +270,7 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
                 ))}
               </div>
             )}
+            {tpl.duckdb?.r2 && !values[tpl.duckdb.r2.bucket]?.trim() && <Callout>{t.templates.multiRegion}</Callout>}
             <DatabaseBindFields
               org={org}
               project={project}

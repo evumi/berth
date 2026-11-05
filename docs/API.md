@@ -431,12 +431,90 @@ external TCP access enabled, keep resource monitoring without the QPS/status sec
 The environment defaults to production. Stored roles are `primary`, `replica`, or `syncing`.
 `live` is null when the member cannot be queried; otherwise it contains
 `{role, ready, lag}` from the database. Lag units are `bytes` for Postgres, `seconds` for
-MySQL and MongoDB, and an empty string for Redis. Proxies are excluded. Non-clustered
-services return 422; another organization's service or environment returns 404.
+MySQL and MongoDB, and an empty string for Redis and D2.
+Proxies are excluded. Non-clustered services, including a D2 database with one instance,
+return 422; another organization's service or environment returns 404.
+
+Service responses (list, get, create, PATCH) carry `d2: true` for the project's D2 database.
+Its `replicas` (1–5) is set through the ordinary service PATCH; with two or more it runs one
+primary and replicas with rolling updates. Once it has replicas, `replicas: 1` returns 422.
+Workers have no volume and take any `replicas` and `strategy`. A Worker created before that
+still carries its `/data` volume runs `replicas: 1` with `recreate` (other values 422) until it
+drops the volume once with `{stateful: false, volumes: []}`; any other storage change on a
+Worker returns 422.
 
 Instance responses include `member` and `role` for clustered databases. Proxy instances
 have role `proxy` and omit `member`. Workbench commands run on the primary; backups prefer
 a running replica and fall back to the primary. See ARCHITECTURE §16b for deployment limits.
+
+## Service analytics (Evumi)
+
+A service's production environment can be bound to a site on an Evumi analytics instance. Browser
+flow routes are session-only; the report and state routes also accept bearer tokens with the
+scopes in `bearerScopes`.
+
+| Method | Route | Role | Notes |
+|---|---|---|---|
+| GET | `/orgs/{org}/analytics/providers` | member | `{items, next}`; no client credentials |
+| DELETE | `/orgs/{org}/analytics/providers/{provider}` | owner | 204 |
+| GET | `/orgs/{org}/analytics/connections` | member | `{items, next}`; includes `provider_name`, `site_count` |
+| DELETE | `/orgs/{org}/analytics/connections/{connection}` | owner | `{revoked}`; bindings using it are unlinked |
+| GET | `/orgs/{org}/services/{service}/analytics/` | viewer | Host state (`status`, `providers`, `sites`, `binding`, ...) |
+| GET | `/orgs/{org}/services/{service}/analytics/site` | viewer | Evumi's site answer, passed through |
+| POST | `/orgs/{org}/services/{service}/analytics/connect` | member | Body `{providerId, url, scopes, returnTo}`; returns `{authorizeUrl}` |
+| POST | `/orgs/{org}/services/{service}/analytics/bind` | member | Body `{siteId, connectionId}`; returns host state |
+| DELETE | `/orgs/{org}/services/{service}/analytics/` | member | Unbinds; returns host state |
+| POST | `/orgs/{org}/services/{service}/analytics/discover` | member | Checks the production site for an Evumi tracker now; returns host state |
+| POST | `/orgs/{org}/services/{service}/analytics/collection` | member | Body `{enabled}`; production only; returns host state with `collection` |
+| POST | `/orgs/{org}/services/{service}/analytics/reports/{card}` | viewer | Card is one or two segments (`overview`, `breakdown/browser`); body up to 32 KiB; Evumi's response passed through |
+| GET | `/analytics/oauth/callback` | public | Browser redirect (303) back to the panel; unknown state goes to `/` |
+| POST | `/integrations/evumi/enroll` | config token | Evumi instance enrollment; see below |
+| GET | `/integrations/jwks.json` | public | Public signing keys only; `Cache-Control: public, max-age=300` |
+
+The client never supplies the data domain: it is the production environment's first issued custom
+domain, else its platform name. `returnTo` must point at the service's analytics page under
+`/o/{org}/services/{service}/analytics`, otherwise 422.
+
+Binding never starts collection. `collection.mode` stays `off` until a member turns Edge injection on
+with `POST .../collection {enabled:true}` or adds the tracker to the site (detected as `self`).
+External providers register with `client_secret_basic`; every discovered endpoint must be on the
+provider's `app_url` origin.
+
+Service analytics errors:
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `analytics_not_bound` | 409 | The service has no bound site |
+| `analytics_reauth_required` | 409 | The connection needs a fresh Evumi authorization |
+| `analytics_provider_unavailable` | 503 | The Evumi instance cannot be reached |
+| `analytics_unsupported_version` | 422 | The Evumi instance speaks an unsupported contract |
+| `analytics_already_collecting` | 409 | The website already loads an Evumi tracker; collection mode is set to `self` |
+| `analytics_scope_required` | 409 | Collection needs `sites:write`; `required_scope` names it |
+| `analytics_site_conflict` | 409 | Evumi already has a different site for this domain |
+| `analytics_site_domain` | 409 | The chosen site is not the site for the service's production domain; also returned by `reports/*` and `site` once the domain no longer matches the bound site (state then shows `needs_site`) |
+| `analytics_provider_conflict` | 409 | Connect by URL found an existing provider with the same `instance_id` that is managed or at another address; it is never rewritten |
+| `rate_limited` | 429 | Per-user report rate limit, or one discovery per service per minute |
+
+Enrollment is called by an Evumi instance, not a browser. `POST /api/v1/integrations/evumi/enroll` takes
+`Authorization: Bearer bcfg_...` (a production config token; no session or CSRF) and a body
+`{contract, instance_id, app_url, instance_key}`, where `instance_key` is the instance's public
+P-256 JWK. The panel reads `/.well-known/evumi` through its own ingress and verifies an ES256
+enrollment proof signed by that key. Attempts are limited to 10 per token per minute.
+
+On success it returns 200 with `{contract, provider_id, client{client_id, client_name,
+redirect_uris, token_endpoint_auth_method, jwks_uri, scopes}, host{kind, panel_url,
+account{id, name}}, refresh_after}`. Enrollment errors:
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `unauthorized` | 401 | Missing or unknown config token |
+| `not_production` | 403 | The token's environment is not production |
+| `not_integration` | 403 | The project has no Evumi integration service |
+| `instance_unverified` | 409 | The app URL is not a domain of the service, or discovery or the proof does not match |
+| `instance_conflict` | 409 | Another live instance of the organization holds the service |
+| `deregistered` | 410 | The provider was removed from Berth |
+| `analytics_provider_unavailable` | 503 | Evumi's metadata could not be read, or no ingress node is connected |
+| `rate_limited` | 429 | Too many attempts for this token |
 
 ## Response headers and error codes
 
@@ -916,6 +994,8 @@ they were). A browser already signed in as a member keeps that login.
 |---|---|---|
 | GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped |
 | POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
+| GET | `/orgs/{org}/projects/{project}/template/upgrade` | `{release?: {version, app_image, analytics_image}, steps: [{id: variables\|app-seed\|app-spread\|analytics\|redis, state: done\|next\|pending\|blocked, optional?: true, reason?: no_reviewed_release\|deploying\|needs_migration\|deploy_failed}], next, missing_variables: [keys], analytics_storage: local\|r2}` for the Evumi multi-node upgrade (ARCHITECTURE §16a). `redis` raises the project's managed Redis (`evumi-redis`, or its only one) to three members; it is `optional`: it can run whenever its state is `next`, in any order, and never blocks the other steps or `next`; it is done at once when Evumi uses another Redis. 404 when the project has no Evumi installation. Never returns values |
+| POST | `/orgs/{org}/projects/{project}/template/upgrade` | owner (session only): `{step, dry_run?, variables?: {KEY: value}, analytics?: {bucket, endpoint, region, prefix, confirm_migrated}}` → `{upgrade, change: {step, service_id?, image?, replicas?, strategy?, remove_volumes?, storage?, add_variables?, copy_variables?: {target: source}, deployment_id?}}`. 409 when no release is reviewed or `step` is neither `next` nor an optional step in state `next`; 422 for a variable that is already set (add-only), an invalid bucket/endpoint, or `analytics` on a local DuckDB without `confirm_migrated`. Runs in one transaction and enqueues the service's deployment; the audit record (`template.upgrade`) holds keys only |
 
 A compose entry's `databases` (ARCHITECTURE "Template databases") replaces the single legacy
 `database`: each entry is `new` (installed and owned by this install, the only mode `database`
@@ -938,7 +1018,7 @@ Its `r2` names template variables: when the bucket variable is filled the databa
 naming the missing one), otherwise `local`. `generate: base64` makes a 32-byte key in
 standard base64.
 
-Git catalog entries add `kind: "git"`, `repo`, `branch`, `subdir` and `worker_database`;
+Git catalog entries add `kind: "git"`, `repo`, `branch`, `subdir` and `worker_database` (`none` or `libsql`);
 legacy entries use `kind: "compose"`. Git installation fetches the template repository once
 (github.com tarball pinned to the branch head commit; private repositories use the panel's
 scoped git token) and copies its files into an editable app Worker (`mode: "app"`), atomically
@@ -960,8 +1040,17 @@ create resources. No repository is copied into the caller's GitHub account.
 | POST | `/orgs/{org}/projects/{project}/services` (`source.type = database`) | member: `{name, source: {type: database, database_kind, database_version?}, resources?, link_to?: [service ids], backup_hour?, per_environment_previews?}` → 201 service + `{link_to, backup_hour, url_variable, link_variables, preview_mode, preview_gateway_port?}`. New databases are shared by the project's previews (`preview_mode: "shared"`) unless `per_environment_previews: true` |
 | GET | `/orgs/{org}/services/{service}/links` | database services: `{...service, link_to, backup_hour, url_variable, link_variables, preview_mode, preview_gateway_port?}`. `preview_mode` `""`: a database from before shared previews, one copy per preview (nothing was migrated) |
 | PUT | `/orgs/{org}/services/{service}/preview-database` | owner (CSRF applies): `{mode: "shared"\|"environment"}` → 200 `{mode, previous, gateway_port, rewritten, customized, redeploy, scope_queued, previews_queued}` (entries `"<service id>/<environment id>"`, never values). 422: not a database or an unknown mode; 409: a platform (D2) database, one being deleted, or all 64 of the project's gateway ports are in use; another org's service 404. Below |
-| POST | `/orgs/{org}/services/{service}/links` | member: `{service_id}`: link an application later; its `link_variables` (`<KIND>_URL`, for libSQL also `LIBSQL_AUTH_TOKEN`) are set in every environment |
-| DELETE | `/orgs/{org}/services/{service}/links/{target}` | member: removes the link; the URL variable stays (delete it like any variable) |
+| POST | `/orgs/{org}/services/{service}/links` | member: `{service_id}`: link an application later; its `link_variables` (`<KIND>_URL`, for libSQL also `LIBSQL_AUTH_TOKEN`) are set in every environment. 409 `conflict` (the message names the other database) when the link would cross the project boundary while the application already gets that kind's URL from another link: a shared database over any link of its kind, or a project database over a shared one |
+| DELETE | `/orgs/{org}/services/{service}/links/{target}` | member: removes the link. Within a project the URL variable stays (delete it like any variable); an org-shared consumer loses the gateway address and the variables the link set in its production environment, and its dedicated Postgres database is kept |
+| PUT | `/orgs/{org}/services/{service}/org-share` | owner (CSRF applies), Postgres and Redis only: `{shared: bool}` → 200 the `links` view. 422: `shared` missing, not a database, another kind or a platform database; 409: sharing a database being deleted, all 64 of the org's shared gateway ports in use, or unsharing while services of other projects are linked; another org's service 404. Audit `service.org_share` with `{shared}`. Below |
+| GET | `/orgs/{org}/shared-databases?project=` | the org's shared databases, names only (never a credential): `[{id, name, kind, project_id, project_name, linked_services}]`; `project` leaves out that project's own databases |
+
+`PUT .../org-share` (ARCHITECTURE "Org-shared databases") lets applications of the org's other
+projects link to a Postgres or Redis with `POST .../links`; before it, or for another org, that
+link is 404 like an unknown service. A consumer's variables go to its production environment
+only. The `links` view gains `org_shared` and `shared_consumers: [{service_id, service_name,
+project_id, project_name}]`; consumers are not in `link_to`. Deleting the database or its project
+is 409 while a consumer is linked.
 
 `PUT .../preview-database` (ARCHITECTURE "Shared preview databases") changes only the pull
 request previews' link variables, in one transaction, and only those still holding the value
@@ -1403,6 +1492,7 @@ definitions and stops scheduling them.
 |---|---|---|
 | GET | `/orgs/{org}/projects/{project}/capabilities` | viewer: `{cron, kv, queues, alarms, valkey}`, each capability `{enabled}`; `valkey` is `{status, error, memory_limit_mb, used_bytes, node_id, updated_at}` with `status` `none` (no Valkey; `updated_at` null, `memory_limit_mb` the default for a new one), `provisioning`, `ready`, `failed` (`error` says why) or `deleting`. `used_bytes` is Valkey's `used_memory` at the last check (every 30 s); `node_id` the node it runs on ("" when not running) |
 | PUT | `/orgs/{org}/projects/{project}/capabilities/{name}` | member: `{enabled: true}` or `{enabled: false, confirm}` → the same shape as GET. Turning on the first of kv/queues/alarms starts provisioning (`status` `provisioning`, then `ready` or `failed`, asynchronously); turning one on while the Valkey is `failed` retries it; while it is `deleting` is 409 `conflict`. Turning off the last of them needs `confirm` equal to the project's name, else 422 `confirm_required`; it then deletes the Valkey, its volume and every key (`status` `deleting`, then `none`). Unknown `{name}`: 404. Idempotent. Audited `project.capability` with `{name, enabled, valkey?}` (`valkey`: `provisioning` or `deleting` when this started it) |
+| PUT | `/orgs/{org}/projects/{project}/capabilities/valkey/members` | owner: `{members: 1\|3\|5}` → the same shape as GET. Other counts: 422 `invalid`. No Valkey, a Valkey `deleting`, or going from several members back to one: 409 `conflict`. Unchanged count: no-op. A change queues the Valkey's deployment; with more than one member it runs as a replicated database (one primary, the rest replicas, promoted automatically when the primary's node stays offline). GET's `valkey` adds `members` and `member_status: [{ordinal, role: primary\|replica\|syncing, node_id, running}]`. Audited `capability.valkey_members` with `{members, previous}` |
 
 ### Production and shared preview
 
@@ -2108,7 +2198,7 @@ Mutating requests require CSRF protection; content GETs require the current auth
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `` | Safe storage view: enabled, status/error, mode, service/source environment, node, default domain, effective primary domain/endpoint, region, buckets, bindings, replicas and attach candidates. No credentials or ciphertext. |
+| GET | `` | Safe storage view: enabled, status/error, mode, service/source environment, node (`node_id`, `node_name`), standbys and last failover, default domain, effective primary domain/endpoint, region, buckets, bindings, replicas and attach candidates. No credentials or ciphertext. |
 | PUT | `` | `{enabled, mode?: "managed"\|"attached", service_id?, node_id?, access_key?, secret_key?}`. Attachment requires administrator credentials; encrypted at rest and never echoed. Repeated enable reuses the existing source. Disable revokes application keys, makes tracked public buckets private and pauses copying; source/replica data and volumes are retained. |
 | POST | `/buckets` | `{name, existing?: bool}`. Private by default. New buckets allow the panel origins for browser transfers. Adopting an existing backend bucket requires the source environment and preserves settings. |
 | PATCH | `/buckets/{bucket}` | `{public?, cors?}`. CORS rules use `AllowedOrigins`, `AllowedMethods`, `AllowedHeaders`, `ExposeHeaders`, `MaxAgeSeconds`. Public means anonymous GetObject, not bucket listing or writes. |
@@ -2122,6 +2212,7 @@ Mutating requests require CSRF protection; content GETs require the current auth
 | POST | `/replicas` | `{mode: "node"\|"s3", source_bucket, node_id?, endpoint?, region?, bucket?, prefix?, access_key?, secret_key?, interval_seconds?}`. Node mode selects another online worker; S3 mode requires a public HTTPS endpoint and existing destination bucket. Prefix selects source keys without rewriting them. |
 | POST | `/replicas/{replica}/sync` | Queues an asynchronous scan; 204. |
 | DELETE | `/replicas/{replica}` | Stops synchronization and preserves destination objects and any managed replica service/volumes; 204. |
+| PUT | `/standbys` | Owner only; no `?environment`. `{nodes: [node_id, ...]}` (required, may be empty) chooses at most two standby nodes for a managed source: online workers, distinct, not the primary's node, else 422 `invalid`; attached storage is 409. Returns the storage view, whose `standbys: [{node_id, node_name?, status, error?, last_sync_at?}]` (`provisioning`, `seeding`, `ready`, `failed`, `offline`, `recovering`) and `last_failover?: {at, from_node, to_node}` describe high availability. Adding standbys restarts the primary so it starts pushing; a removed standby is deleted with its volumes. Audited `storage.standbys` with node IDs only. |
 | GET | `/domains` | `{items, next}` of S3 API endpoints and selected environment's public bucket domains. `storage_endpoint` identifies authenticated S3 routes, `storage_custom` identifies user-owned API domains, and `is_default` / `is_primary` distinguish the platform default from the effective address. Includes safe certificate metadata. |
 | POST | `/domains` | `{hostname, kind: "endpoint"}` adds a custom authenticated S3 API alias. The existing `{hostname, bucket}` creates a public download domain and requires a public bucket. Both reject platform-reserved hostnames and follow existing project TLS issuance/reuse. |
 | PUT | `/endpoint` | `{domain_id}` selects an API alias belonging to this project's source environment. Requires an issued, deployed, valid covering certificate; returns the updated storage view. Redeploy bound applications to update `BERTH_S3_ENDPOINT`. |
@@ -2196,9 +2287,10 @@ workbench rules (owner role and `confirm_write`).
 
 Paths start at `/orgs/{org}/projects/{project}/worker`. Viewer can read; member + CSRF is
 required to create, save, deploy and invoke. No operation executes tenant JavaScript on the
-panel. `database` is `none` (no database initialization or persistent volume),
-`sqlite` (legacy API default, local persistent volume), or `libsql` (existing linked
-`LIBSQL_URL` / `LIBSQL_AUTH_TOKEN`, or explicit environment variables).
+panel. `database` is `none` (default, no database initialization) or `libsql` (existing linked
+`LIBSQL_URL` / `LIBSQL_AUTH_TOKEN`, or explicit environment variables); any other value,
+including the removed `sqlite`, returns 422. A Worker saved with `sqlite` before may switch to
+`none` or `libsql` once; its old `/data` file is not migrated.
 
 | Method | Suffix | Request / result |
 | --- | --- | --- |
@@ -2235,8 +2327,8 @@ Git Workers return `mode: "git"`, empty `files`/`dependencies`, and repository f
 `source_deployment_id` and preserves the image's commit; an optional `ref` must match it.
 Git deployments' `commit_sha` is the resolved Git commit, so editor `/versions` endpoints
 must not be used to compare Git source. Automatic restarts require a live commit.
-Git mode and repository are immutable; branch/subdir remain editable. Git SQLite keeps
-`data:/data`; Git libSQL is stateless without volumes. PATCH cannot change that storage shape.
+Git mode and repository are immutable; branch/subdir remain editable. Git Workers have no
+volumes; PATCH cannot add one.
 Git creation defaults to 500m CPU / 512 MiB. GitHub ID-only requests resolve the clone URL
 and default branch using the same org installation authorization as ordinary Git services.
 

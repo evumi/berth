@@ -44,6 +44,9 @@ func (s *server) p2Routes(r chi.Router) {
 	r.With(member).Delete("/services/{service}/links/{target}", s.deleteLink)
 	// Switching rewrites the preview link variables of every linked service: owners only.
 	r.With(owner).Put("/services/{service}/preview-database", s.putPreviewDatabase)
+	// Sharing opens the database to every project of the org: owners only.
+	r.With(owner).Put("/services/{service}/org-share", s.putOrgShare)
+	r.Get("/shared-databases", s.listSharedDatabases)
 }
 
 // p2Error maps the P2 packages' validation errors to API errors with their messages.
@@ -54,6 +57,7 @@ func p2Error(err error) error {
 		be *backups.InputError
 		ne *notify.InputError
 		fe *templates.FetchError
+		le *databases.LinkConflictError
 	)
 	switch {
 	case errors.As(err, &ce):
@@ -69,6 +73,8 @@ func p2Error(err error) error {
 		return invalid(ne.Field, ne.Msg)
 	case errors.As(err, &fe):
 		return &Error{Status: http.StatusBadGateway, Code: "template_fetch_failed", Message: fe.Msg}
+	case errors.As(err, &le):
+		return conflict(le.Message)
 	case errors.Is(err, databases.ErrNotDatabase):
 		return invalid("", "the service is not a database")
 	}
@@ -81,7 +87,11 @@ func (s *server) validateForImport(svc *core.Service) error {
 	if svc.Slug == "" {
 		svc.Slug = slugify(svc.Name)
 	}
-	if err := s.normalize(svc); err != nil {
+	err := s.normalize(svc)
+	if err == nil {
+		err = checkMembers(nil, svc)
+	}
+	if err != nil {
 		var e *Error
 		if errors.As(err, &e) {
 			return errors.New(e.Message)
@@ -322,6 +332,10 @@ type databaseView struct {
 	PreviewMode string `json:"preview_mode"`
 	// PreviewGatewayPort is the port previews reach a shared database at (0: never shared).
 	PreviewGatewayPort int `json:"preview_gateway_port,omitempty"`
+	// OrgShared: the org's other projects may link to it (ARCHITECTURE "Org-shared databases").
+	OrgShared bool `json:"org_shared"`
+	// SharedConsumers are the services of other projects linked to it (not in LinkTo).
+	SharedConsumers []databases.SharedConsumer `json:"shared_consumers"`
 }
 
 // createServiceP2 sends source.type=database to createDatabase and everything else to the
@@ -382,6 +396,10 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		s.writeError(w, r, err)
 		return
 	}
+	if err := checkMembers(nil, &svc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if req.BackupHour != nil && (*req.BackupHour < -1 || *req.BackupHour > 23) {
 		s.writeError(w, r, invalid("backup_hour", "backup_hour is the UTC hour 0-23, or -1 to disable daily backups"))
 		return
@@ -437,8 +455,22 @@ func (s *server) databaseView(r *http.Request, os store.OrgStore, svc *core.Serv
 	if err != nil {
 		return nil, err
 	}
+	if v.SharedConsumers, err = databases.SharedConsumers(ctx, os, svc); err != nil {
+		return nil, err
+	}
+	other := map[string]bool{}
+	for _, c := range v.SharedConsumers {
+		other[c.ServiceID] = true
+	}
 	for _, l := range links {
-		v.LinkTo = append(v.LinkTo, l.ServiceID)
+		if !other[l.ServiceID] {
+			v.LinkTo = append(v.LinkTo, l.ServiceID)
+		}
+	}
+	if _, err := os.SharedDatabase(ctx, svc.ID); err == nil {
+		v.OrgShared = true
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return nil, err
 	}
 	if sc, err := os.BackupScheduleOf(ctx, svc.ID); err == nil {
 		v.BackupHour = sc.Hour
@@ -491,6 +523,109 @@ func (s *server) putPreviewDatabase(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, os, "service.preview_database", "service:"+svc.ID, map[string]any{"mode": res.Mode, "previous": res.Previous,
 		"rewritten": len(res.Rewritten), "customized": len(res.Customized)})
 	writeJSON(w, http.StatusOK, res)
+}
+
+// putOrgShare shares a Postgres or Redis with the org's other projects, or stops sharing it
+// (409 while another project's service is linked). Only this org's projects ever see it.
+func (s *server) putOrgShare(w http.ResponseWriter, r *http.Request) {
+	svc, err := s.databaseService(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.d.P2.Databases == nil {
+		s.writeError(w, r, unavailable("database services"))
+		return
+	}
+	var req struct {
+		Shared *bool `json:"shared"`
+	}
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.Shared == nil {
+		s.writeError(w, r, invalid("shared", "shared must be true or false"))
+		return
+	}
+	os := s.org(r)
+	if *req.Shared {
+		if _, err := s.d.P2.Databases.Share(r.Context(), os.OrgID(), svc.ID, s.user(r).ID); err != nil {
+			if errors.Is(err, core.ErrConflict) {
+				err = conflict("this database cannot be shared (being deleted, or the organization's 64 shared database ports are in use)")
+			}
+			s.writeError(w, r, p2Error(err))
+			return
+		}
+	} else if err := s.d.P2.Databases.Unshare(r.Context(), os.OrgID(), svc.ID); err != nil {
+		if errors.Is(err, core.ErrConflict) {
+			err = conflict("services of other projects are linked to this database; unlink them first")
+		} else if errors.Is(err, core.ErrNotFound) {
+			err = nil
+		}
+		if err != nil {
+			s.writeError(w, r, p2Error(err))
+			return
+		}
+	}
+	s.audit(r, os, "service.org_share", "service:"+svc.ID, map[string]any{"shared": *req.Shared})
+	v, err := s.databaseView(r, os, svc)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+type sharedDatabaseView struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	ProjectID   string `json:"project_id"`
+	ProjectName string `json:"project_name"`
+	// LinkedServices are this org's services of other projects linked to it.
+	LinkedServices []string `json:"linked_services"`
+}
+
+// listSharedDatabases lists the org's shared databases (names only, never a credential), for
+// linking a service of another project. ?project= leaves out that project's own databases.
+func (s *server) listSharedDatabases(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	rows, err := os.SharedDatabases(ctx)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	skip := r.URL.Query().Get("project")
+	out := []sharedDatabaseView{}
+	for _, d := range rows {
+		db, err := os.Service(ctx, d.ServiceID)
+		if errors.Is(err, core.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if db.Deleting || db.ProjectID == skip {
+			continue
+		}
+		v := sharedDatabaseView{ID: db.ID, Name: db.Name, Kind: db.Source.DatabaseKind, ProjectID: db.ProjectID, LinkedServices: []string{}}
+		if p, err := os.Project(ctx, db.ProjectID); err == nil {
+			v.ProjectName = p.Name
+		}
+		consumers, err := databases.SharedConsumers(ctx, os, db)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		for _, c := range consumers {
+			v.LinkedServices = append(v.LinkedServices, c.ServiceID)
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // createDomainP2 refuses domains for database services (they are never public).

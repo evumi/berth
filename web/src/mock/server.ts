@@ -1,9 +1,10 @@
+import { installAnalyticsMock } from './analytics'
 import { installGeoMock } from './geo'
 import { installEdgeCacheMock } from './edge-cache'
 import { installEdgeOverviewMock } from './edge-overview'
 import { installWAFMock } from './waf'
 import { installMoeMock } from './moe'
-import { isClusteredDatabase } from '@/lib/database-cluster'
+import { hasDatabaseMembers, isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
 import { installNodeCleanupMock } from './node-cleanup'
 import { installAccountsMock } from './accounts'
@@ -100,6 +101,7 @@ const routes: [string, RegExp, Handler][] = []
 const on = (method: string, pattern: string, h: Handler) =>
   routes.push([method, new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), h])
 
+installAnalyticsMock({ on, json, err })
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installAccountsMock(on, platformAdmin)
 installCliAuthMock(on, platformAdmin, ME)
@@ -608,6 +610,20 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
   // Like the API: a database's data directory is never mounted twice.
   if (b.volume_overlap && s.source.type === 'database')
     return err(422, 'invalid', 'volume_overlap is not allowed for database services', 'volume_overlap')
+  // Like the API: Workers run without volumes; one created before may only drop its old /data volume.
+  if (s.source.type === 'worker') {
+    const drop = s.stateful && b.stateful === false && Array.isArray(b.volumes) && b.volumes.length === 0
+    if ((b.stateful !== undefined && b.stateful !== s.stateful) || b.volumes !== undefined) {
+      if (!drop) return err(422, 'invalid', 'Workers run without volumes', 'volumes')
+    }
+    if ((drop ? false : s.stateful) && ((b.replicas ?? 1) !== 1 || (b.strategy ?? 'recreate') !== 'recreate'))
+      return err(422, 'invalid', "remove this Worker's unused /data volume to run several replicas", 'replicas')
+  }
+  // Like the API: D2 runs 1–5 instances and never goes back to one once it has replicas.
+  if (s.d2 && b.replicas !== undefined) {
+    if (b.replicas < 1 || b.replicas > 5) return err(422, 'invalid', 'a database runs 1 to 5 members', 'replicas')
+    if (s.replicas > 1 && b.replicas === 1) return err(422, 'invalid', 'a D2 database with replicas cannot go back to one member; keep at least 2', 'replicas')
+  }
   const wasOverlap = !!s.volume_overlap
   Object.assign(s, b, { health: { ...s.health, ...b.health }, resources: { ...s.resources, ...b.resources } })
   if (!s.volumes?.length) s.volume_overlap = false
@@ -628,7 +644,7 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
     if (d.handoff === 'evumi-v1') Object.assign(s, { stateful: false, replicas: 1, volume_overlap: true })
     else Object.assign(s, { stateful: true, replicas: 1, strategy: 'recreate', volume_overlap: false })
   }
-  if (isClusteredDatabase(s)) s.strategy = 'rolling'
+  if (isClusteredDatabase(s) || (s.d2 && s.replicas > 1)) s.strategy = 'rolling'
   else if (s.stateful) s.strategy = 'recreate'
   return json(200, s)
 })
@@ -872,6 +888,58 @@ const capProject = (m: RegExpMatchArray) => F.projects.find((x) => x.org_id === 
 on('GET', '/orgs/:org/projects/:project/capabilities', (m) =>
   capProject(m) ? json(200, capView(m[2]!)) : err(404, 'not_found', 'project not found'),
 )
+// The Evumi multi-node upgrade: only prj_shop has an installation; each run step goes live at once.
+// ?evumi=1 marks svc_api as Evumi's app so its settings show the upgrade.
+if (flag('evumi', '0') === '1') {
+  const api = F.services.find((x) => x.id === 'svc_api')
+  if (api) api.integration = 'evumi'
+  // svc_web stands in for analytics: DuckDB on a volume under the file handoff.
+  const web = F.services.find((x) => x.id === 'svc_web')
+  if (web) web.duckdb = { mount_path: '/data/analytics', storage: 'local', handoff: 'evumi-v1' }
+}
+const evumiDone = new Set<string>()
+const EVUMI_STEPS = ['variables', 'app-seed', 'app-spread', 'analytics', 'redis'] as const
+const evumiView = () => {
+  let prev = true
+  let next = ''
+  const steps = EVUMI_STEPS.map((id) => {
+    const optional = id === 'redis'
+    const done = evumiDone.has(id)
+    const state = done ? 'done' : !prev && !optional ? 'pending' : 'next'
+    if (state === 'next' && !next) next = id
+    if (!optional) prev = prev && done
+    return { id, state, ...(optional ? { optional } : {}), ...(state === 'next' && id === 'analytics' ? { reason: 'needs_migration' } : {}) }
+  })
+  return {
+    release: { version: '0.3.0', app_image: 'ghcr.io/evumi/evumi@sha256:3333', analytics_image: 'ghcr.io/evumi/evumi@sha256:4444' },
+    steps,
+    next,
+    missing_variables: evumiDone.has('variables') ? [] : ['EVUMI_OWNERSHIP', 'EVUMI_S3_BUCKET', 'EVUMI_S3_ENDPOINT', 'EVUMI_S3_REGION', 'EVUMI_S3_PREFIX', 'EVUMI_S3_ACCESS_KEY_ID', 'EVUMI_S3_SECRET_ACCESS_KEY'],
+    analytics_storage: evumiDone.has('analytics') ? 'r2' : 'local',
+  }
+}
+on('GET', '/orgs/:org/projects/:project/template/upgrade', (m) =>
+  capProject(m)?.id === 'prj_shop' ? json(200, evumiView()) : err(404, 'not_found', 'evumi installation: not found'),
+)
+on('POST', '/orgs/:org/projects/:project/template/upgrade', (m, b) => {
+  if (capProject(m)?.id !== 'prj_shop') return err(404, 'not_found', 'evumi installation: not found')
+  if (roleOverride === 'viewer' || roleOverride === 'member') return err(403, 'forbidden', 'owners only')
+  const v = evumiView()
+  if (b?.step !== v.next && !v.steps.some((s) => s.id === b?.step && s.optional && s.state === 'next')) return err(409, 'conflict', `the next upgrade step is ${v.next || 'none'}, not ${b?.step || 'none'}`)
+  if (b.step === 'analytics' && !b.analytics?.confirm_migrated) return err(422, 'invalid', 'confirm the migration first', 'analytics.confirm_migrated')
+  const change: Record<string, unknown> = { step: b.step }
+  if (b.step === 'variables') change.add_variables = v.missing_variables
+  else if (b.step === 'redis') Object.assign(change, { service_id: 'svc_redis', replicas: 3, strategy: 'rolling' })
+  else {
+    Object.assign(change, { service_id: b.step === 'analytics' ? 'svc_analytics' : 'svc_app', image: b.step === 'analytics' ? v.release.analytics_image : v.release.app_image, replicas: b.step === 'app-seed' ? 1 : 2, strategy: b.step === 'app-seed' ? 'recreate' : 'bluegreen' })
+    if (b.step === 'app-spread') change.remove_volumes = ['evumi-control', 'evumi-imports']
+    if (b.step === 'analytics') Object.assign(change, { storage: 'r2', remove_volumes: ['evumi-analytics'], copy_variables: { DUCKDB_S3_ACCESS_KEY_ID: 'EVUMI_S3_ACCESS_KEY_ID', DUCKDB_S3_SECRET_ACCESS_KEY: 'EVUMI_S3_SECRET_ACCESS_KEY' } })
+  }
+  if (b.dry_run) return json(200, { upgrade: v, change })
+  evumiDone.add(b.step)
+  if (change.service_id) change.deployment_id = 'dep_mock_upgrade'
+  return json(200, { upgrade: evumiView(), change })
+})
 on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
   const p = capProject(m)
   if (!p) return err(404, 'not_found', 'project not found')
@@ -898,6 +966,21 @@ on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
     c.settleAt = Date.now() + 4_000
     for (const e of F.environments.filter((x) => x.project_id === p.id)) delete F.kvData[e.id]
   }
+  return json(200, capView(p.id))
+})
+
+on('PUT', '/orgs/:org/projects/:project/capabilities/valkey/members', (m, b) => {
+  const p = capProject(m)
+  if (!p) return err(404, 'not_found', 'project not found')
+  if (roleOverride === 'viewer' || roleOverride === 'member') return err(403, 'forbidden', 'owners only')
+  const n = b?.members
+  if (![1, 3, 5].includes(n)) return err(422, 'invalid', 'members must be 1, 3 or 5', 'members')
+  const v = F.capsOf(p.id).valkey
+  if (v.status === 'none' || v.status === 'deleting') return err(409, 'conflict', 'the project has no Valkey instance')
+  if (n === 1 && v.members > 1) return err(409, 'conflict', 'a replicated Valkey cannot go back to one member')
+  const nodes = ['node_tokyo1', 'node_tokyo2', 'node_sg1', 'node_tokyo1', 'node_tokyo2']
+  v.members = n
+  v.member_status = n === 1 ? [] : nodes.slice(0, n).map((node_id, ordinal) => ({ ordinal, role: ordinal ? 'replica' : 'primary', node_id, running: true }))
   return json(200, capView(p.id))
 })
 
@@ -1674,7 +1757,7 @@ on('GET', '/orgs/:org/deployments/:d/build-log', (m) => {
 on('GET', '/orgs/:org/services/:s/members', (m, _b, url) => {
   const s = F.services.find((x) => x.id === m[2])
   if (!s) return err(404, 'not_found', 'service not found')
-  if (!isClusteredDatabase(s)) return err(422, 'invalid', 'not a clustered database')
+  if (!hasDatabaseMembers(s)) return err(422, 'invalid', 'not a clustered database')
   const env = url.searchParams.get('environment') || F.environments.find((e) => e.project_id === s.project_id && e.kind === 'production')?.id
   const instances = F.instances.filter((i) => i.service_id === s.id && i.environment_id === env && i.state === 'healthy')
   return json(200, {
@@ -1684,7 +1767,7 @@ on('GET', '/orgs/:org/services/:s/members', (m, _b, url) => {
       return { ordinal, role, node_id: i.node_id, node_name: node?.name ?? '', node_online: node?.status === 'online', instance_id: i.id,
         live: node?.status === 'online' ? { role, ready: true, lag: 0 } : null }
     }),
-    lag_unit: s.source.database_kind === 'postgres' ? 'bytes' : s.source.database_kind === 'redis' ? '' : 'seconds',
+    lag_unit: s.source.database_kind === 'postgres' ? 'bytes' : ['redis', 'libsql'].includes(s.source.database_kind ?? '') ? '' : 'seconds',
   })
 })
 
@@ -2359,12 +2442,22 @@ function addVar(env: string, key: string, service_id: string) {
 function linkDb(db: Service, target: string) {
   const list = (F.links[db.id] ??= [])
   if (!list.includes(target)) list.push(target)
-  const env = prodOf(db.project_id)
+  // An org-shared database's consumer gets its variables in its own project's production.
+  const env = prodOf(F.services.find((x) => x.id === target)?.project_id ?? db.project_id)
   for (const key of linkKeys(db.source.database_kind as DbKind))
     if (!F.variables.some((v) => v.environment_id === env.id && v.service_id === target && v.key === key)) addVar(env.id, key, target)
 }
+// Databases shared with the org's other projects (PUT .../org-share).
+const orgShared = new Set<string>()
+const projectOf = (id: string) => F.services.find((x) => x.id === id)?.project_id
+function sharedConsumers(s: Service) {
+  return (F.links[s.id] ?? [])
+    .map((id) => F.services.find((x) => x.id === id))
+    .filter((t): t is Service => !!t && t.project_id !== s.project_id)
+    .map((t) => ({ service_id: t.id, service_name: t.name, project_id: t.project_id, project_name: F.projects.find((p) => p.id === t.project_id)?.name ?? '' }))
+}
 function dbView(s: Service) {
-  return { ...s, link_to: F.links[s.id] ?? [], backup_hour: F.backupHours[s.id] ?? -1, url_variable: DB[s.source.database_kind as DbKind]?.url ?? '', link_variables: DB[s.source.database_kind as DbKind] ? linkKeys(s.source.database_kind as DbKind) : [] }
+  return { ...s, link_to: (F.links[s.id] ?? []).filter((id) => projectOf(id) === s.project_id), org_shared: orgShared.has(s.id), shared_consumers: sharedConsumers(s), backup_hour: F.backupHours[s.id] ?? -1, url_variable: DB[s.source.database_kind as DbKind]?.url ?? '', link_variables: DB[s.source.database_kind as DbKind] ? linkKeys(s.source.database_kind as DbKind) : [] }
 }
 
 on('GET', '/templates', () => list(F.templates))
@@ -2380,7 +2473,7 @@ on('POST', '/orgs/:org/projects/:p/templates/:t', (m, b, url) => {
     const production = prodOf(m[2]!)
     if (url.searchParams.get('dry_run')) return json(200, { services: [], planned: [], warnings: [], environment: production, d2: !!tpl.database })
     // Like the panel: the template's source is copied in once and deployed to production.
-    const doc = worker.create(m[1]!, m[2]!, undefined, tpl.database ? 'libsql' : 'sqlite', blogAppFiles)
+    const doc = worker.create(m[1]!, m[2]!, undefined, tpl.database ? 'libsql' : 'none', blogAppFiles)
     if (tpl.database) enableD2(m[2]!, doc.service.id)
     for (const v of tpl.variables) if (vars[v.key]?.trim() || v.generate || v.default) addVar(production.id, v.key, doc.service.id)
     const deployment: Deployment = { id: rid('dep'), org_id: m[1]!, project_id: m[2]!, service_id: doc.service.id, environment_id: production.id, status: 'building', trigger: 'manual', commit_sha: doc.revision, image: '', created_at: new Date().toISOString() }
@@ -2517,9 +2610,36 @@ on('GET', '/orgs/:org/services/:s/links', (m) => {
 on('POST', '/orgs/:org/services/:s/links', (m, b) => {
   const s = F.services.find((x) => x.id === m[2])
   if (!s || s.source.type !== 'database') return err(422, 'invalid', 'the service is not a database')
-  if (!F.services.some((x) => x.id === b?.service_id && x.project_id === s.project_id)) return err(422, 'invalid', 'service_id must be a service of the same project', 'service_id')
+  const t = F.services.find((x) => x.id === b?.service_id)
+  if (!t) return err(404, 'not_found', 'service not found')
+  if (t.project_id !== s.project_id && !orgShared.has(s.id)) return err(404, 'not_found', 'service not found')
+  if (t.project_id !== s.project_id && t.source.type === 'database') return err(422, 'invalid', 'link applications to databases', 'service_id')
+  // One database of a kind across the project boundary, like the panel (LinkConflictError).
+  const crossing = t.project_id !== s.project_id
+  const other = F.services.find((d) => d.id !== s.id && d.source.type === 'database' && d.source.database_kind === s.source.database_kind &&
+    (F.links[d.id] ?? []).includes(t.id) && (crossing || d.project_id !== t.project_id))
+  if (other) return err(409, 'conflict', `${t.name} already gets ${DB[s.source.database_kind as DbKind]?.url ?? 'its URL'} from ${other.name}; unlink it first so one database does not overwrite the other's connection variables`)
   linkDb(s, b.service_id)
   return json(200, dbView(s))
+})
+on('PUT', '/orgs/:org/services/:s/org-share', (m, b) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s || s.source.type !== 'database') return err(404, 'not_found', 'service not found')
+  if (typeof b?.shared !== 'boolean') return err(422, 'invalid', 'shared must be true or false', 'shared')
+  if (b.shared) {
+    if (s.source.database_kind !== 'postgres' && s.source.database_kind !== 'redis') return err(422, 'invalid', 'only Postgres and Redis databases can be shared with other projects')
+    orgShared.add(s.id)
+  } else {
+    if (sharedConsumers(s).length) return err(409, 'conflict', 'services of other projects are linked to this database; unlink them first')
+    orgShared.delete(s.id)
+  }
+  return json(200, dbView(s))
+})
+on('GET', '/orgs/:org/shared-databases', (_m, _b, url) => {
+  const skip = url.searchParams.get('project')
+  return json(200, F.services
+    .filter((s) => orgShared.has(s.id) && s.project_id !== skip)
+    .map((s) => ({ id: s.id, name: s.name, kind: s.source.database_kind, project_id: s.project_id, project_name: F.projects.find((p) => p.id === s.project_id)?.name ?? '', linked_services: sharedConsumers(s).map((c) => c.service_id) })))
 })
 on('PUT', '/orgs/:org/services/:s/preview-database', (m, b) => {
   const s = F.services.find((x) => x.id === m[2])
@@ -2887,7 +3007,7 @@ export async function mockFetch(input: string, init: RequestInit): Promise<Respo
   await new Promise((r) => setTimeout(r, 120 + Math.random() * 200))
   const open = path === '/setup' || path === '/auth/login' || path === '/auth/registration'
   if (!open && !loggedIn) return err(401, 'unauthorized', 'not signed in')
-  if (method !== 'GET' && !open && !(init.headers as Record<string, string>)?.['X-Berth-CSRF'])
+  if (method !== 'GET' && !open && !new Headers(init.headers).has('X-Berth-CSRF'))
     return err(403, 'forbidden', 'missing CSRF header')
   for (const [m, re, h] of routes) {
     if (m !== method) continue

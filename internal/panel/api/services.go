@@ -47,7 +47,20 @@ type envStatus struct {
 
 type serviceView struct {
 	core.Service
+	// D2 marks the project's D2 database (Platform is not part of the service JSON): it alone
+	// runs libSQL with replicas.
+	D2           bool        `json:"d2,omitempty"`
 	Environments []envStatus `json:"environments"`
+}
+
+// serviceOut is a single service as the API returns it.
+type serviceOut struct {
+	*core.Service
+	D2 bool `json:"d2,omitempty"`
+}
+
+func outService(svc *core.Service) serviceOut {
+	return serviceOut{Service: svc, D2: svc.Platform == core.PlatformD2}
 }
 
 func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
@@ -70,7 +83,7 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]serviceView, 0, len(svcs))
 	for _, svc := range svcs {
-		v := serviceView{Service: svc, Environments: []envStatus{}}
+		v := serviceView{Service: svc, D2: svc.Platform == core.PlatformD2, Environments: []envStatus{}}
 		for _, e := range envs {
 			if e.Status == core.EnvDeleted {
 				continue
@@ -162,6 +175,7 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 	// repository of the org's GitHub App installations (checked against GitHub), so a service
 	// cannot subscribe to someone else's repository.
 	svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = "", os.OrgID(), p.ID, s.now()
+	svc.Integration = "" // set by templates or an owner, never by this request
 	if svc.Source.Type == core.SourceWorker {
 		s.writeError(w, r, invalid("source.type", "create a Worker through the project's worker endpoint"))
 		return
@@ -174,6 +188,10 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 	svc.OwnerServiceID = ""
 	svc.Defaults()
 	if err := s.normalize(&svc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := checkMembers(nil, &svc); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -197,7 +215,7 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID})
-	writeJSON(w, http.StatusCreated, svc)
+	writeJSON(w, http.StatusCreated, outService(&svc))
 }
 
 func (s *server) getService(w http.ResponseWriter, r *http.Request) {
@@ -206,7 +224,7 @@ func (s *server) getService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, svc)
+	writeJSON(w, http.StatusOK, outService(svc))
 }
 
 // patchService merges the JSON body onto the stored service (fields absent from the body keep
@@ -242,6 +260,8 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("", "malformed JSON body"))
 		return
 	}
+	// The integration mark gates enrollment, so only templates or an owner may set it.
+	next.Integration = cur.Integration
 	// A source type change replaces the source instead of merging stale fields.
 	var probe struct {
 		Source *core.Source `json:"source"`
@@ -262,8 +282,12 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cur.Source.Type == core.SourceWorker && (next.Stateful != cur.Stateful || !slices.Equal(next.Volumes, cur.Volumes)) {
-		s.writeError(w, r, invalid("volumes", "a Worker's database storage cannot be changed"))
-		return
+		// Workers keep no local data; one created before they ran volume-free may only drop the
+		// /data volume it still carries, never gain one.
+		if !cur.Stateful || len(cur.Volumes) == 0 || next.Stateful || len(next.Volumes) != 0 {
+			s.writeError(w, r, invalid("volumes", "Workers run without volumes"))
+			return
+		}
 	}
 	// A database is a database for life: its credential variables can be revealed (AGENTS.md
 	// rule 3), so an app must never become one (its own secrets would become revealable), and a
@@ -291,6 +315,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	overlapTransition(cur, &next, body)
 	next.Defaults()
 	if err := s.normalize(&next); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := checkMembers(cur, &next); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -339,7 +367,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		meta = map[string]any{"changes": changes}
 	}
 	s.audit(r, os, "service.update", "service:"+next.ID, meta)
-	writeJSON(w, http.StatusOK, next)
+	writeJSON(w, http.StatusOK, outService(&next))
 }
 
 // hasDeployments reports whether svc was ever deployed in any environment of its project.
@@ -414,6 +442,17 @@ func (s *server) deleteService(w http.ResponseWriter, r *http.Request) {
 	// and role for it alone; deleting it drops that too (never the bound database itself), so
 	// it needs the same explicit, typed confirmation as other destructive one-way actions
 	// (api.putNodeOffline, api.resetPreview): ?confirm=<service slug>.
+	if databases.IsDatabase(svc) {
+		inUse, err := databases.SharedInUse(ctx, os, svc.ProjectID, svc.ID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if inUse {
+			s.writeError(w, r, conflict("services of other projects use this shared database; unlink them first"))
+			return
+		}
+	}
 	if s.d.P2.Databases != nil {
 		isolated, err := s.d.P2.Databases.HasIsolatedLinks(ctx, os, svc.ProjectID, svc.ID)
 		if err != nil {
@@ -486,7 +525,7 @@ func Hints(svc *core.Service) []Hint {
 	if svc.Port > 0 && svc.Health.Path == "" && svc.Source.Type != core.SourceDatabase {
 		add("warn", "no_health_path", "No HTTP health check path is set; readiness is only a TCP connect, so traffic may switch before the app can serve requests.")
 	}
-	if databases.IsCluster(svc) {
+	if databases.IsCluster(svc) || databases.ReplicatedD2(svc) {
 		if svc.Replicas == 1 {
 			add("info", "database_single_member", "One member: reads stay available during a deploy, but writes pause while the database restarts. Add a replica to switch over without a pause.")
 		}

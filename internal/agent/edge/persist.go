@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/atomicfile"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // loadState applies the table saved by the last Apply, so protected hostnames answer right away
@@ -30,13 +32,20 @@ func (s *Server) loadState() {
 		s.log.Warn("edge: table state is corrupt; waiting for the panel", "err", err)
 		return
 	}
-	if err := s.apply(ae); err != nil {
+	var envelope struct {
+		ClientIPPolicy *core.WAFClientIP `json:"clientIpPolicy"`
+	}
+	if err := json.Unmarshal(b, &envelope); err != nil || (envelope.ClientIPPolicy != nil && envelope.ClientIPPolicy.Validate() != nil) {
+		s.log.Warn("edge: invalid saved client IP policy; waiting for the panel")
+		return
+	}
+	if err := s.apply(ae, envelope.ClientIPPolicy); err != nil {
 		s.log.Warn("edge: saved table not applied", "err", err)
 	}
 }
 
 // persist saves the applied table for loadState.
-func (s *Server) persist(ae *agentpb.ApplyEdge) error {
+func (s *Server) persist(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	if s.cfg.StateFile == "" {
 		return nil
 	}
@@ -46,6 +55,20 @@ func (s *Server) persist(ae *agentpb.ApplyEdge) error {
 	b, err := protojson.Marshal(ae)
 	if err != nil {
 		return err
+	}
+	if policy != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(b, &fields); err != nil {
+			return err
+		}
+		fields["clientIpPolicy"], err = json.Marshal(policy)
+		if err != nil {
+			return err
+		}
+		b, err = json.Marshal(fields)
+		if err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(s.cfg.StateFile), 0o700); err != nil {
 		return err

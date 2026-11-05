@@ -204,3 +204,30 @@ func TestDurableGenerationScopedWrites(t *testing.T) {
 		})
 	}
 }
+
+type replicatedExec struct{ execFunc }
+
+func (replicatedExec) ReplicaAcks() int { return 1 }
+
+func TestDurableWritesWaitForAReplica(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		replicas int64
+		ok       bool
+	}{{"replica fsynced", 1, true}, {"no replica in time", 0, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := replicatedExec{func(_ context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+				w := cmds[len(cmds)-1]
+				if string(w[0]) != "WAITAOF" || string(w[1]) != "1" || string(w[2]) != "1" {
+					t.Fatalf("barrier %q", w)
+				}
+				ack := &agentpb.ValkeyReply{IsArray: true, Array: []*agentpb.ValkeyReply{{IsInt: true, Int: 1}, {IsInt: true, Int: tc.replicas}}}
+				return []*agentpb.ValkeyReply{{IsInt: true, Int: 1}, ack}, nil
+			}}
+			_, err := Ack(context.Background(), ex, Def{Env: "env", Name: "jobs"}, time.Now(), Outcome{}, "msg.1")
+			if tc.ok != (err == nil) || !tc.ok && !errors.Is(err, ErrDurabilityUnknown) {
+				t.Fatalf("error=%v", err)
+			}
+		})
+	}
+}

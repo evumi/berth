@@ -22,7 +22,7 @@ const AppDir = ".berth"
 // served by the same runner as editor Workers.
 type App struct {
 	Config   berthjson.WorkerApp
-	Database string // sqlite | libsql
+	Database string // none | libsql
 	// SecretKeys are the build secrets' ids, exposed to the build command as environment
 	// variables through BuildKit secret mounts (never build args or image layers).
 	SecretKeys []string
@@ -49,8 +49,8 @@ func WriteApp(dir string, a App) (string, error) {
 			return "", errors.New("worker: invalid path in berth.json's worker section")
 		}
 	}
-	if a.Database != "none" && a.Database != "sqlite" && a.Database != "libsql" {
-		return "", errors.New("worker: database must be none, sqlite or libsql")
+	if !ValidDatabase(a.Database) {
+		return "", errDatabase
 	}
 	if _, err := os.Lstat(filepath.Join(dir, AppDir)); err == nil {
 		return "", fmt.Errorf("worker: the repository must not contain %s/; Berth adds its runner there", AppDir)
@@ -164,7 +164,7 @@ func WriteApp(dir string, a App) (string, error) {
 	// Copying only dist (or pruning dev dependencies) would break those valid imports.
 	var df strings.Builder
 	df.WriteString("FROM " + BunImage + "\nWORKDIR /app\n")
-	df.WriteString("RUN [\"mkdir\", \"-p\", \"/data\"]\nRUN [\"chown\", \"bun:bun\", \"/app\", \"/data\"]\n")
+	df.WriteString("RUN [\"chown\", \"bun:bun\", \"/app\"]\n")
 	df.WriteString("COPY --chown=bun:bun . .\nUSER bun\n")
 	// Install scripts and private registries need the same build secrets as the build step.
 	var mounts strings.Builder
@@ -187,11 +187,7 @@ func WriteApp(dir string, a App) (string, error) {
 	if c.Assets != "" {
 		df.WriteString("RUN " + argv([]string{"test", "-d", c.Assets}) + "\n")
 	}
-	env := "ENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + a.Database
-	if a.Database == "sqlite" {
-		env += " BERTH_SQLITE_PATH=/data/worker.sqlite"
-	}
-	df.WriteString(env + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \"" + AppDir + "/runner.ts\"]\n")
+	df.WriteString("ENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + a.Database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \"" + AppDir + "/runner.ts\"]\n")
 	if err := write("Dockerfile", df.String()); err != nil {
 		return "", fmt.Errorf("worker: %w", err)
 	}

@@ -73,8 +73,13 @@ func TestWorkerTesterChoosesHealthyInstanceOfLiveDeploymentOnly(t *testing.T) {
 		must(t, scoped.CreateInstance(ctx, in))
 		return in
 	}
+	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "worker-node", Status: core.NodeOnline}))
+	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "lost-node", Status: core.NodeOffline}))
 	stamp := time.Now()
 	selected := add(production.ID, core.DeployLive, core.InstanceHealthy, "live-container", stamp)
+	// A replica of the live deployment on an offline node is still marked healthy; it is skipped.
+	lost := &core.Instance{DeploymentID: selected.DeploymentID, NodeID: "lost-node", ContainerID: "lost-container", BackendAddr: "127.0.0.1:23457", State: core.InstanceHealthy, CreatedAt: stamp.Add(-time.Second)}
+	must(t, scoped.CreateInstance(ctx, lost))
 	add(production.ID, core.DeployStarting, core.InstanceHealthy, "new-starting-container", stamp.Add(time.Second))
 	add(production.ID, core.DeployFailed, core.InstanceHealthy, "failed-container", stamp.Add(2*time.Second))
 	var preview string
@@ -115,7 +120,7 @@ func TestWorkerStarterHandlesImmutableResponseHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	for _, file := range starterWorker("sqlite").Files {
+	for _, file := range starterWorker("none").Files {
 		if file.Path == "__interceptor__.ts" {
 			must(t, os.WriteFile(filepath.Join(dir, "interceptor.ts"), []byte(file.Content), 0600))
 		}

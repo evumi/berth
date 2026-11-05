@@ -558,13 +558,17 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if err := ctx.Err(); err != nil {
 			return fail(err, nil)
 		}
+		if err := validateRouteClientIP(c.Routes); err != nil {
+			return fail(err, nil)
+		}
+		staleRoutes := d.routes.Stale(c.Routes.GetVersion())
 		if err := d.applyRelay(c.Routes); err != nil {
 			return fail(err, nil)
 		}
 		if err := d.applyEdge(c.Routes); err != nil {
 			return fail(err, nil)
 		}
-		if d.ingress != nil {
+		if d.ingress != nil && !staleRoutes {
 			d.ingress.updateTrustedProxies(deriveTrustedProxies(clientIPFromRoutes(c.Routes)))
 		}
 		d.ingressRoutesReady = false

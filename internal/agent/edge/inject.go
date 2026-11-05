@@ -20,15 +20,16 @@ func isHTML(h http.Header) bool {
 	return mt == "text/html"
 }
 
-// injectToolbar makes a 200 text/html response load the toolbar, while streaming: bytes go
-// out as the backend sends them, except what follows the last </body> seen so far (at most
-// InjectHold bytes, usually just "</html>"), which waits until the next </body> or the end. At
-// the end the snippet goes in before the last </body>; a page without one (a fragment, or
-// one whose tail after </body> outgrew the hold) is sent unchanged. Anything it cannot handle
-// is passed through: other statuses and types, downloads, encodings other than identity and
-// gzip (gzip is decoded on the fly), and responses beyond the edge-wide budget of concurrent
-// injections (MaxInjecting), so memory stays bounded whatever the tenants send.
-func (s *Server) injectToolbar(resp *http.Response) {
+// injectPage makes a 200 text/html response load the toolbar and, when pg has an analytics
+// snippet and the page allows it, the analytics snippet, while streaming: bytes go out as the
+// backend sends them, except what follows the last </body> seen so far (at most InjectHold
+// bytes, usually just "</html>"), which waits until the next </body> or the end. At the end the
+// snippets go in before the last </body>; a page without one (a fragment, or one whose tail
+// after </body> outgrew the hold) is sent unchanged. Anything it cannot handle is passed
+// through: other statuses and types, downloads, encodings other than identity and gzip (gzip is
+// decoded on the fly), and responses beyond the edge-wide budget of concurrent injections
+// (MaxInjecting), so memory stays bounded whatever the tenants send.
+func (s *Server) injectPage(resp *http.Response, pg pageInfo) {
 	if resp.StatusCode != http.StatusOK || resp.Request == nil || resp.Request.Method != http.MethodGet || !isHTML(resp.Header) {
 		return
 	}
@@ -39,13 +40,38 @@ func (s *Server) injectToolbar(resp *http.Response) {
 	if enc != "" && enc != "identity" && enc != "gzip" {
 		return
 	}
+	var analytics string
+	var note func(string)
+	if pg.analytics != nil {
+		host := hostKey(resp.Request)
+		note = func(outcome string) { s.analytics.add(host, outcome) }
+		switch {
+		case pg.optedOut:
+			note(SkipOptOut)
+		case noTransform(resp.Header):
+			note(SkipNoTransform)
+		case !cspAllows(resp.Header, pg.analytics, host):
+			note(SkipCSP)
+		default:
+			analytics = pg.analytics.html()
+		}
+	}
 	select {
 	case s.injecting <- struct{}{}:
 	default:
+		if analytics != "" {
+			note(SkipBudget)
+		}
 		s.log.Debug("edge: injection budget exhausted; page sent without the toolbar")
 		return
 	}
 	in := &injector{body: resp.Body, gz: enc == "gzip", hold: s.cfg.InjectHold, release: func() { <-s.injecting }}
+	if !pg.noToolbar {
+		in.snippets = []string{Snippet}
+	}
+	if analytics != "" {
+		in.analytics, in.note, in.sniff = analytics, note, newTrackerSniff()
+	}
 	resp.Body = in
 	resp.ContentLength = -1
 	resp.Header.Del("Content-Length")
@@ -70,9 +96,15 @@ type injector struct {
 	release func()
 	once    sync.Once
 
+	snippets  []string // inserted before the last </body>
+	analytics string   // inserted after snippets unless a tracker of the page came first
+	note      func(outcome string)
+	sniff     *trackerSniff
+
 	buf     []byte
-	cand    int // index of the last </body> in buf, -1 none
-	scanned int // buf[:scanned] has been searched
+	base    int64 // offset in the decoded body of buf[0]
+	cand    int   // index of the last </body> in buf, -1 none
+	scanned int   // buf[:scanned] has been searched
 	out     []byte
 	err     error // from src, returned once out is drained
 	chunk   []byte
@@ -107,6 +139,9 @@ func (in *injector) fill() {
 		}
 	}
 	n, err := in.src.Read(in.chunk)
+	if in.sniff != nil {
+		in.sniff.write(in.chunk[:n])
+	}
 	in.buf = append(in.buf, in.chunk[:n]...)
 	// Search what is new (plus a possible tag start just before it).
 	from := max(0, in.scanned-len(closeBody)+1)
@@ -121,9 +156,10 @@ func (in *injector) fill() {
 	in.scanned = len(in.buf)
 	if err != nil {
 		if err == io.EOF && in.cand >= 0 {
-			out := make([]byte, 0, len(in.buf)+len(Snippet))
+			ins := in.insertion(in.base + int64(in.cand))
+			out := make([]byte, 0, len(in.buf)+len(ins))
 			out = append(out, in.buf[:in.cand]...)
-			out = append(out, Snippet...)
+			out = append(out, ins...)
 			in.out = append(out, in.buf[in.cand:]...)
 		} else {
 			in.out = in.buf
@@ -143,10 +179,36 @@ func (in *injector) fill() {
 	if cut := len(in.buf) - keep; cut > 0 {
 		in.out = append([]byte(nil), in.buf[:cut]...)
 		in.buf = append(in.buf[:0], in.buf[cut:]...)
+		in.base += int64(cut)
 		if in.cand >= 0 {
 			in.cand -= cut
 		}
 		in.scanned = len(in.buf)
+	}
+}
+
+// insertion is what goes before the last </body>, at decoded offset at. The analytics snippet
+// is left out when the page's own tracker comes before that </body>.
+func (in *injector) insertion(at int64) string {
+	var b strings.Builder
+	for _, s := range in.snippets {
+		b.WriteString(s)
+	}
+	if in.analytics == "" {
+		return b.String()
+	}
+	if in.sniff.before(at) {
+		in.count(SkipExistingTracker)
+	} else {
+		b.WriteString(in.analytics)
+		in.count(OutcomeInjected)
+	}
+	return b.String()
+}
+
+func (in *injector) count(outcome string) {
+	if in.note != nil {
+		in.note(outcome)
 	}
 }
 

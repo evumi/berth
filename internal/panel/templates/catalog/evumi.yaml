@@ -3,12 +3,12 @@ name: Evumi
 icon: evumi
 website: https://github.com/evumi/evumi
 description:
-  en: Privacy-friendly analytics with two managed Redis members, blue-green app deploys and single-writer DuckDB handoff upgrades (local volume or R2). Use an overlap-compatible Evumi release. CSV/ZIP/CE imports are unavailable (they need a volume shared by both services).
-  zh: 注重隐私的网站分析，使用两个托管 Redis 成员、app 蓝绿部署，以及DuckDB 单写入者交接升级（本地卷或 R2）。须选择支持 app 重叠运行的 Evumi 版本。暂不支持 CSV/ZIP/CE 导入（需要跨服务共享卷）。
+  en: Privacy-friendly analytics with three managed Redis members, blue-green app deploys and single-writer DuckDB handoff upgrades (local volume or R2). Use an overlap-compatible Evumi release. CSV/ZIP/CE imports are unavailable (they need a volume shared by both services).
+  zh: 注重隐私的网站分析，使用三个托管 Redis 成员、app 蓝绿部署，以及DuckDB 单写入者交接升级（本地卷或 R2）。须选择支持 app 重叠运行的 Evumi 版本。暂不支持 CSV/ZIP/CE 导入（需要跨服务共享卷）。
 database:
   name: evumi-redis
   kind: redis
-  replicas: 2
+  replicas: 3
   link_to: [app, analytics]
 # Redis uses Berth's managed member rolling deploy, not application blue-green.
 rollouts:
@@ -45,6 +45,9 @@ duckdb:
     prefix: R2_PREFIX
     access_key_id: R2_ACCESS_KEY_ID
     secret_access_key: R2_SECRET_ACCESS_KEY
+integration:
+  kind: evumi
+  service: app
 variables:
   - key: EVUMI_VERSION
     description:

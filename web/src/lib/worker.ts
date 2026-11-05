@@ -6,7 +6,7 @@ export interface WorkerFile { path: string; content: string }
 export interface WorkerSource {
   files: WorkerFile[]
   dependencies: Record<string, string>
-  database: 'none' | 'sqlite' | 'libsql'
+  database: 'none' | 'libsql'
 }
 export interface WorkerGitSource { repo_url: string; branch?: string; subdir?: string; github_repo_id?: number }
 /** inline: functions/ and lib/ files; git: built from a repository (read only); app: a whole

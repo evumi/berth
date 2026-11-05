@@ -355,6 +355,8 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 			}
 		}
 	}
+	m.revokeMembers(ctx, os, d)
+	standbyJobs := m.reconcileStandbys(ctx, org, project, os, d, source)
 	var ready []replicaRecord
 	for i := range d.Replicas {
 		r := &d.Replicas[i]
@@ -402,10 +404,18 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 		}
 		m.mu.Unlock()
 		unlock()
+		// Each job re-checks the stored state before applying its outcome, and releases its
+		// busy mark when done.
+		for _, job := range standbyJobs {
+			go job()
+		}
 		return
 	}
 	snapshot := *d
 	unlock()
+	for _, job := range standbyJobs {
+		go job()
+	}
 	for _, r := range ready {
 		go m.syncReplica(ctx, org, project, &snapshot, r)
 	}

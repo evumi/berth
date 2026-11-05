@@ -28,12 +28,12 @@ export function storageMockView(project: string, environment = 'env_shop_prod', 
     views.set(key, {
       enabled: active, status: active ? state === 'failed' ? 'failed' : state === 'provisioning' ? 'provisioning' : 'ready' : 'none',
       error: state === 'failed' ? 'The storage node is offline.' : '',
-      ownership: 'managed', service_id: active ? 'svc_storage' : '', node_id: active ? 'node_tokyo1' : '',
+      ownership: 'managed', service_id: active ? 'svc_storage' : '', node_id: active ? 'node_tokyo1' : '', node_name: active ? 'tokyo-1' : '',
       endpoint: active ? `https://${defaultEndpoint}` : '', region: 'us-east-1', default_domain: active ? defaultEndpoint : '', primary_domain: active ? defaultEndpoint : '',
       replica_nodes: [{ id: 'node_tokyo2', name: 'tokyo-2' }, { id: 'node_home', name: 'home-nas' }],
       candidates: [{ service_id: 'svc_vaults3', name: 'vaults3-existing' }],
       buckets: active && environment === 'env_shop_prod' ? [{ id, name: 'uploads', environment_id: environment, public: false, cors: [], created_at: now() }] : [],
-      bindings: [], replicas: [],
+      bindings: [], replicas: [], standbys: [],
     })
     objects.set(id, [
       { key: 'hello.txt', size: 16, last_modified: now(), content_type: 'text/plain', etag: 'sample-text' },
@@ -71,6 +71,16 @@ export function installStorageMock({ on, json, err, role, flag }: Hooks) {
   register('PUT', '', (v, m, b) => {
     if (b.mode === 'attached' && (!b.service_id || !b.access_key || !b.secret_key)) return err(422, 'invalid', 'Administrator credentials are required')
     for (const [key, item] of views) if (key.startsWith(`${m[2]}/`)) Object.assign(item, { enabled: !!b.enabled, status: b.enabled ? 'ready' : 'disabled', ownership: b.mode || item.ownership, service_id: b.service_id || item.service_id || 'svc_storage', node_id: 'node_tokyo1', endpoint: `https://${defaultEndpoint}`, default_domain: defaultEndpoint, primary_domain: defaultEndpoint, error: '' })
+    return json(200, v)
+  })
+  register('PUT', '/standbys', (v, m, b) => {
+    if (role() !== 'owner') return err(403, 'forbidden', 'Owners only')
+    if (!Array.isArray(b.nodes)) return err(422, 'invalid', 'nodes is required', 'nodes')
+    if (b.nodes.length > 2 || new Set(b.nodes).size !== b.nodes.length) return err(422, 'invalid', 'Choose at most two different nodes.', 'nodes')
+    const nodes = v.replica_nodes ?? []
+    if (b.nodes.some((id: string) => !nodes.some((n) => n.id === id))) return err(422, 'invalid', 'Choose online worker nodes other than the primary.', 'nodes')
+    const standbys = b.nodes.map((id: string) => v.standbys?.find((s) => s.node_id === id) ?? { node_id: id, node_name: nodes.find((n) => n.id === id)?.name, status: 'provisioning' as const })
+    for (const [key, item] of views) if (key.startsWith(`${m[2]}/`)) item.standbys = standbys
     return json(200, v)
   })
   register('POST', '/buckets', (v, _m, b, url) => {

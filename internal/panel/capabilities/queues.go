@@ -86,6 +86,8 @@ func (m *Manager) EnvQueues(ctx context.Context, orgID, projectID, envID string)
 	if pv.Status == store.ValkeyReady {
 		if t, err := m.target(ctx, os, pv); err == nil {
 			eq.Backend = t.backend
+			// A message is on a majority of the members, so it survives the primary's node.
+			eq.ReplicaAcks = int32(t.acks)
 		}
 	}
 	defs, err := os.Queues(ctx, env.ID)
@@ -126,6 +128,14 @@ func (a adminExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.Valke
 		req.Commands = append(req.Commands, &agentpb.ValkeyCommand{Args: c})
 	}
 	return a.m.execRaw(ctx, a.t, req)
+}
+
+// ReplicaAcks makes the panel's own sends (and redrives) as durable as an agent's.
+func (a adminExec) ReplicaAcks() int {
+	if a.t == nil {
+		return 0
+	}
+	return a.t.acks
 }
 
 // Preview creation and closure do not create, copy, or remove capability data.

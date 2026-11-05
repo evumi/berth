@@ -244,7 +244,7 @@ func systemEnvKey(k string) bool {
 		return true
 	}
 	switch k {
-	case "BERTH_SERVICE", "BERTH_ENVIRONMENT", "PORT", "PREVIEW_URL", "BERTH_PUBLIC_URL", "PR_NUMBER", "BERTH_CONFIG_URL", "BERTH_KV_PREFIX":
+	case "BERTH_SERVICE", "BERTH_ENVIRONMENT", "PORT", "PREVIEW_URL", "BERTH_PUBLIC_URL", "PR_NUMBER", "BERTH_CONFIG_URL", "BERTH_ENROLL_URL", "BERTH_KV_PREFIX":
 		return true
 	}
 	return false

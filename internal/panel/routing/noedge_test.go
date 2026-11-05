@@ -2,6 +2,7 @@ package routing
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -100,5 +101,59 @@ func TestRefresherEdgePerNode(t *testing.T) {
 	}
 	if n2.GetEdge() != nil || !failsClosed(t, n2.GetTraefikYaml(), "web.example.org") || strings.Contains(string(n2.GetTraefikYaml()), EdgeURLToken) {
 		t.Fatalf("n2 (no edge):\n%s", n2.GetTraefikYaml())
+	}
+}
+
+type policyEdgeSource struct {
+	policy *core.WAFClientIP
+}
+
+func (e *policyEdgeSource) EdgeInput(context.Context, []core.Domain) (*EdgeInput, error) {
+	return &EdgeInput{ClientIPPolicy: e.policy}, nil
+}
+
+func TestRefresherClientIPPolicyWithoutHosts(t *testing.T) {
+	ctx := context.Background()
+	s := &recSender{msgs: map[string]*agentpb.ApplyRoutes{}}
+	r := NewRefresher(routeStore(t), s, ingress{{ID: "n1", EdgeProxy: true}, {ID: "n2"}}, kek{}, Options{}, nil)
+	source := &policyEdgeSource{policy: &core.WAFClientIP{Mode: "custom", Header: "X-Real-IP", TrustedCIDRs: []string{"192.0.2.0/24"}}}
+	r.SetEdge(source)
+	refresh := func() (string, []byte) {
+		t.Helper()
+		if err := r.RefreshRoutes(ctx); err != nil {
+			t.Fatal(err)
+		}
+		a, b := s.msgs["n1"], s.msgs["n2"]
+		if a.GetEdge() != nil || b.GetEdge() != nil {
+			t.Fatal("unexpected host table")
+		}
+		if a.GetVersion() != b.GetVersion() || string(a.GetClientIpPolicy()) != string(b.GetClientIpPolicy()) {
+			t.Fatal("node variants disagree on policy or version")
+		}
+		return a.GetVersion(), a.GetClientIpPolicy()
+	}
+	version, policy := refresh()
+	var decoded core.WAFClientIP
+	if err := json.Unmarshal(policy, &decoded); err != nil || decoded.Mode != "custom" || decoded.Header != "X-Real-IP" || len(decoded.TrustedCIDRs) != 1 || decoded.TrustedCIDRs[0] != "192.0.2.0/24" {
+		t.Fatalf("policy %s: %v", policy, err)
+	}
+	same, _ := refresh()
+	if same != version {
+		t.Fatalf("unchanged policy changed version: %s -> %s", version, same)
+	}
+	source.policy.Header = "True-Client-IP"
+	changed, _ := refresh()
+	if changed == version {
+		t.Fatal("policy change did not change version")
+	}
+	source.policy.Mode = "header"
+	if invalid, policy := refresh(); policy != nil || invalid == changed {
+		t.Fatalf("invalid policy shipped: %q", policy)
+	}
+	source.policy.Mode = "custom"
+	source.policy = nil
+	legacy, policy := refresh()
+	if policy != nil || legacy == changed {
+		t.Fatalf("nil policy: %q, version %s", policy, legacy)
 	}
 }

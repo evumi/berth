@@ -218,7 +218,7 @@ func (m *Manager) sync(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	if p.Enabled && p.ClientIP.Mode == "cloudflare" {
+	if p.ClientIP.Mode == "cloudflare" {
 		m.refreshRanges(ctx)
 	}
 	nodes, err := m.c.Store.System().ListNodes(ctx)
@@ -390,14 +390,18 @@ func (m *Manager) EdgeInput(ctx context.Context, domains []core.Domain) (*routin
 	if err != nil {
 		return nil, err
 	}
+	clientIP, err := m.ClientIP(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// An invalid policy would make agents reject every route push; send none instead.
+	if clientIP.Validate() == nil {
+		out.ClientIPPolicy = &clientIP
+	}
 	if !p.Enabled {
 		return out, nil
 	}
-	if p.ClientIP.Mode == "cloudflare" {
-		m.mu.Lock()
-		p.ClientIP.TrustedCIDRs = append([]string(nil), m.ranges.CIDRs...)
-		m.mu.Unlock()
-	}
+	p.ClientIP = clientIP
 	settings := map[[2]string]*core.WAFSettings{}
 	for _, d := range domains {
 		if d.StorageEndpoint || d.StorageBucket != "" {

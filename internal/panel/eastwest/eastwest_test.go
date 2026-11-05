@@ -38,6 +38,9 @@ func render(sets map[string][]*agentpb.EnvProxy, nodes ...string) string {
 					b.WriteString(" ")
 				}
 				fmt.Fprintf(&b, "%s:%d=%s", s.GetAlias(), s.GetPort(), strings.Join(s.GetBackends(), ","))
+				for _, x := range s.GetExtraPorts() {
+					fmt.Fprintf(&b, "+%d=%s", x.GetPort(), strings.Join(x.GetBackends(), ","))
+				}
 			}
 			b.WriteString("}")
 		}
@@ -375,5 +378,64 @@ func TestComputeClusterAliases(t *testing.T) {
 		"C: production[org1/prj1]{pg:5432=10.0.0.1:6432 pg--m0:5432=10.0.0.1:5432 pg--m1:5432=10.0.0.2:5432}\n"
 	if got != want {
 		t.Errorf("with a proxy:\n got %s want %s", got, want)
+	}
+}
+
+// A D2 replica dials its primary's member alias on the replication port, which is not the
+// service port: only member aliases forward it, and only to members on other nodes.
+func TestComputeMemberExtraPorts(t *testing.T) {
+	const h = core.InstanceHealthy
+	d2 := svc("svc_d2", "org1", "prj1", "d2", 8080)
+	d2.Platform, d2.Replicas = core.PlatformD2, 2
+	d2.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: "libsql"}
+	member := func(id, node, addr, repl string, m int) core.Instance {
+		i := inst(id, "org1", "svc_d2", "production", node, addr, h, 100)
+		i.Member, i.ExtraBackends = m, map[int]string{5001: repl}
+		return i
+	}
+	in := Input{Instances: []core.Instance{
+		member("m0", "A", "10.0.0.1:40000", "10.0.0.1:40001", 0),
+		member("m1", "B", "10.0.0.2:40000", "10.0.0.2:40001", 1),
+	}, Services: map[string]core.Service{"svc_d2": d2}, Nodes: []string{"A", "B"}}
+	got := render(Compute(in), "A", "B")
+	want := "A: production[org1/prj1]{d2--m1:8080=10.0.0.2:40000+5001=10.0.0.2:40001}\n" +
+		"B: production[org1/prj1]{d2--m0:8080=10.0.0.1:40000+5001=10.0.0.1:40001}\n"
+	if got != want {
+		t.Errorf("got %s want %s", got, want)
+	}
+	// A third node sees both members; the slug alias never carries the replication port.
+	in.Instances = append(in.Instances, inst("app", "org1", "svc_d2", "production", "C", "", core.InstanceStarting, 0))
+	in.Nodes = []string{"C"}
+	got = render(Compute(in), "C")
+	want = "C: production[org1/prj1]{d2:8080=10.0.0.1:40000,10.0.0.2:40000 d2--m0:8080=10.0.0.1:40000+5001=10.0.0.1:40001 d2--m1:8080=10.0.0.2:40000+5001=10.0.0.2:40001}\n"
+	if got != want {
+		t.Errorf("third node: got %s want %s", got, want)
+	}
+}
+
+type capNodes struct {
+	nodes
+	capable map[string]bool
+}
+
+func (c capNodes) SupportsExtraPorts(id string) bool { return c.capable[id] }
+
+// An agent without extra ports gets proxies without them; the computed set is left intact.
+func TestForAgentStripsExtraPorts(t *testing.T) {
+	m := New(memstore.New(), &fakeSender{}, capNodes{nodes{"nA", "nB"}, map[string]bool{"nA": true}}, Config{Log: quiet()})
+	envs := []*agentpb.EnvProxy{{EnvId: "e", Services: []*agentpb.ProxiedService{{Alias: "d2--m0", Port: 8080,
+		ExtraPorts: []*agentpb.ProxiedPort{{Port: 5001, Backends: []string{"100.64.0.2:40001"}}}}}}}
+	if got := m.forAgent("nA", envs); len(got[0].GetServices()[0].GetExtraPorts()) != 1 {
+		t.Fatal("capable agent lost its extra ports")
+	}
+	got := m.forAgent("nB", envs)
+	if len(got[0].GetServices()[0].GetExtraPorts()) != 0 || got[0].GetServices()[0].GetAlias() != "d2--m0" {
+		t.Fatalf("older agent got %v", prototext.Format(got[0]))
+	}
+	if len(envs[0].GetServices()[0].GetExtraPorts()) != 1 {
+		t.Fatal("computed set mutated")
+	}
+	if !m.warned["nB"] {
+		t.Fatal("no warning recorded")
 	}
 }

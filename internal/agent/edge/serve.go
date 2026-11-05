@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -17,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/gatetoken"
 )
@@ -48,11 +51,13 @@ const (
 	// UserHeader names the gated visitor (email) for projects that opt in.
 	UserHeader = "X-Berth-User"
 	// RequestIDHeader carries the edge's request id to the app; the app echoes nothing back.
-	RequestIDHeader = "X-Berth-Request-Id"
-	prefixPath      = "/_berth/"
-	stateTTL        = 10 * time.Minute
-	bindTTL         = 30 * 24 * time.Hour
-	retryTTL        = 2 * time.Minute
+	RequestIDHeader     = "X-Berth-Request-Id"
+	ClientIPHeader      = "X-Berth-Client-IP"
+	ClientCountryHeader = "X-Berth-Client-Country"
+	prefixPath          = "/_berth/"
+	stateTTL            = 10 * time.Minute
+	bindTTL             = 30 * 24 * time.Hour
+	retryTTL            = 2 * time.Minute
 	// maxStates bounds the per-flow state cookies of one browser; the oldest go first.
 	maxStates = 4
 )
@@ -509,6 +514,8 @@ func cutParam(raw, name string) (rest, value string, found bool) {
 // proxy forwards to the host's backends, through the response cache where the host allows it
 // (docs/EDGE-CACHE.md "Pipeline").
 func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, v *visitor, rid string) {
+	w = &identityResponseWriter{ResponseWriter: w}
+	defer stripClientHeaders(w.Header())
 	if len(e.pool.backends) == 0 {
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.DeploymentNotReady, RequestID: rid})
 		return
@@ -523,7 +530,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, t *table, e *host
 // reverseProxy builds the proxy for one request: header hygiene, the visitor header, WAF
 // response inspection, privacy marking and toolbar injection. Serve it with withPool.
 func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid string) *httputil.ReverseProxy {
-	inject := e.toolbar != nil && wantsHTML(r) && (r.Method == http.MethodGet)
+	inject := (e.toolbar != nil || e.analytics != nil) && wantsHTML(r) && (r.Method == http.MethodGet)
 	protected := e.cfg.GetProtected()
 	rp := &httputil.ReverseProxy{
 		Transport:     &poolTransport{base: s.tr, now: s.cfg.Now},
@@ -533,6 +540,7 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			out.URL.Scheme, out.URL.Host = "http", "backend"
 			out.Host = pr.In.Host
 			stripBerthHeaders(out.Header)
+			s.setClientHeaders(pr.In, out.Header, e)
 			out.Header.Set(RequestIDHeader, rid)
 			forwarded(pr.In, out)
 			stripGateCookies(out)
@@ -552,19 +560,29 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			if err := s.inspectWAFResponse(r, resp, e, rid); err != nil {
 				return err
 			}
+			optedOut := analyticsOptedOut(resp.Header)
+			if variesClientIdentity(resp.Header) {
+				privatize(resp.Header)
+			}
+			stripClientHeaders(resp.Trailer)
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				resp.Body = &identityTrailerBody{ReadCloser: resp.Body, trailer: resp.Trailer}
+			}
 			// The wake page is the panel's own and keeps its X-Berth-Error.
 			if !e.cfg.GetWake() {
 				stripBerthHeaders(resp.Header)
+			} else {
+				stripClientHeaders(resp.Header)
 			}
 			resp.Header.Del("Server")
 			if protected {
 				privatize(resp.Header)
 			}
-			if e.toolbar != nil && r.Method == http.MethodGet && isHTML(resp.Header) {
+			if (e.toolbar != nil || e.analytics != nil) && r.Method == http.MethodGet && isHTML(resp.Header) {
 				addVary(resp.Header, "Accept") // injected or not depends on Accept
 			}
 			if inject {
-				s.injectToolbar(resp)
+				s.injectPage(resp, pageInfo{optedOut: optedOut, analytics: e.analytics, noToolbar: e.toolbar == nil})
 			}
 			return nil
 		},
@@ -599,6 +617,118 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 func isLoopbackHost(host string) bool {
 	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
 	return err == nil && ip.IsLoopback()
+}
+
+// setClientHeaders prefers a verified Cloudflare peer, then the platform policy. Unlike
+// WAF and scripts, a custom policy does not override Cloudflare here. A loopback peer
+// must supply Traefik's valid forwarded chain; a direct network peer is its own IP.
+func (s *Server) setClientHeaders(r *http.Request, h http.Header, e *hostEntry) {
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		peer = r.RemoteAddr
+	}
+	addr, err := netip.ParseAddr(peer)
+	if err != nil || (addr.IsLoopback() && r.Header.Get("X-Forwarded-For") == "") {
+		return
+	}
+	policy := core.WAFClientIP{Mode: "direct"}
+	if e.clientIP != nil {
+		policy = *e.clientIP
+	} else if e.waf != nil {
+		policy = e.waf.ClientIP
+	} else if e.geo != nil {
+		policy = e.geo.clientIP
+	}
+	// The panel ships Cloudflare's refreshed ranges; the built-in list is for old panels.
+	ranges := cloudflareClientIP
+	if policy.Mode == "cloudflare" && len(policy.TrustedCIDRs) > 0 {
+		ranges = policy
+	}
+	ip, cloudflare := resolveClientIP(r, ranges)
+	if !cloudflare {
+		if policy.Mode == "cloudflare" {
+			policy = core.WAFClientIP{Mode: "direct"}
+		}
+		ip, _ = resolveClientIP(r, policy)
+	}
+	client, err := netip.ParseAddr(ip)
+	if err != nil || (addr.IsLoopback() && client.IsLoopback()) {
+		return
+	}
+	h.Set(ClientIPHeader, client.String())
+	country := ""
+	if cloudflare && len(r.Header.Values("CF-IPCountry")) == 1 {
+		country = r.Header.Get("CF-IPCountry")
+	}
+	if !validCountry(country) && s.cfg.Geo != nil {
+		country = s.cfg.Geo.Country(client)
+	}
+	if validCountry(country) {
+		h.Set(ClientCountryHeader, country)
+	}
+}
+
+func validCountry(country string) bool {
+	return len(country) == 2 && country != "XX" && country[0] >= 'A' && country[0] <= 'Z' && country[1] >= 'A' && country[1] <= 'Z'
+}
+
+func isClientIdentityHeader(name string) bool {
+	n := strings.ReplaceAll(strings.ToLower(name), "_", "-")
+	return n == strings.ToLower(ClientIPHeader) || n == strings.ToLower(ClientCountryHeader)
+}
+
+func isBerthClientHeader(name string) bool {
+	n := strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(name, http.TrailerPrefix)), "_", "-")
+	return strings.HasPrefix(n, "x-berth-client-")
+}
+
+func stripClientHeaders(h http.Header) {
+	for k := range h {
+		if isBerthClientHeader(k) {
+			delete(h, k)
+		}
+	}
+}
+
+func variesClientIdentity(h http.Header) bool {
+	for _, line := range h.Values("Vary") {
+		for _, field := range strings.Split(line, ",") {
+			if isClientIdentityHeader(strings.TrimSpace(field)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type identityResponseWriter struct{ http.ResponseWriter }
+
+func (w *identityResponseWriter) WriteHeader(code int) {
+	stripClientHeaders(w.Header())
+	w.ResponseWriter.WriteHeader(code)
+}
+func (w *identityResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *identityResponseWriter) Flush()                      { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+func (w *identityResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+type identityTrailerBody struct {
+	io.ReadCloser
+	trailer http.Header
+}
+
+func (b *identityTrailerBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		stripClientHeaders(b.trailer)
+	}
+	return n, err
+}
+func (b *identityTrailerBody) Close() error {
+	err := b.ReadCloser.Close()
+	stripClientHeaders(b.trailer)
+	return err
 }
 
 // stripBerthHeaders drops client-sent headers that name Berth's: X-Berth-* in any case, and

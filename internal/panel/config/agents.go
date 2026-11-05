@@ -2,20 +2,26 @@ package config
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // Platform variables injected into every service container (docs/API.md "Reading config from
 // an app"). Users cannot set BERTH_* variables, so these never collide.
 const (
-	EnvURL   = "BERTH_CONFIG_URL"
-	EnvToken = "BERTH_CONFIG_TOKEN"
+	EnvURL       = "BERTH_CONFIG_URL"
+	EnvToken     = "BERTH_CONFIG_TOKEN"
+	EnvEnrollURL = "BERTH_ENROLL_URL"
 )
+
+// enrollPath is the panel route an integration's app calls to enroll itself.
+const enrollPath = "/api/v1/integrations/evumi/enroll"
 
 // AgentsInner is the orchestrator's agent connection (deploy.Agents).
 type AgentsInner interface {
@@ -97,6 +103,9 @@ func (a Agents) prepare(ctx context.Context, nodeID string, run *agentpb.RunCont
 		c.Env[EnvURL] = strings.TrimRight(a.InternalURL, "/")
 	}
 	c.Env[EnvToken] = tok
+	if u := a.enrollURL(ctx, org, env, run.GetLabels()["berth.service"]); u != "" {
+		c.Env[EnvEnrollURL] = u
+	}
 	c.ConfigGateway = true
 	if a.DatabaseHosts != nil {
 		hosts, err := a.DatabaseHosts(ctx, org, env)
@@ -107,6 +116,43 @@ func (a Agents) prepare(ctx context.Context, nodeID string, run *agentpb.RunCont
 	}
 	c.Redact = append(c.Redact, tok)
 	return c
+}
+
+// enrollURL is the enrollment endpoint of an integration-managed service's production instance.
+// Previews and other services get none.
+func (a Agents) enrollURL(ctx context.Context, org, envID, svcID string) string {
+	base := a.PublicURL
+	if a.PublicURLFunc != nil {
+		base = a.PublicURLFunc()
+	}
+	base = strings.TrimRight(base, "/")
+	if base == "" || svcID == "" {
+		return ""
+	}
+	os := a.Service.Store.Org(org)
+	svc, err := os.Service(ctx, svcID)
+	if err != nil {
+		a.logEnrollLookup(err, svcID)
+		return ""
+	}
+	if svc.Integration != "evumi" {
+		return ""
+	}
+	e, err := os.Environment(ctx, envID)
+	if err != nil {
+		a.logEnrollLookup(err, envID)
+		return ""
+	}
+	if e.Kind != core.EnvProduction {
+		return ""
+	}
+	return base + enrollPath
+}
+
+func (a Agents) logEnrollLookup(err error, id string) {
+	if !errors.Is(err, core.ErrNotFound) {
+		a.Service.log().Warn("enrollment variable lookup", "id", id, "err", err)
+	}
 }
 
 func (a Agents) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func()) {

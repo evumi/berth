@@ -18,6 +18,7 @@ type dataTables struct {
 	schedules map[string]*store.BackupSchedule  // service -> schedule
 	links     map[[2]string]*store.ServiceLink  // (database, service)
 	previewDB map[string]*store.PreviewDatabase // service id
+	sharedDB  map[string]*store.SharedDatabase  // service id
 	channels  map[string][]store.NotificationChannel
 	langs     map[string]string
 }
@@ -28,8 +29,8 @@ func (s *Store) tables() *dataTables {
 		s.data = &dataTables{
 			targets: map[string]*store.BackupTarget{}, backups: map[string]*store.Backup{},
 			schedules: map[string]*store.BackupSchedule{}, links: map[[2]string]*store.ServiceLink{},
-			previewDB: map[string]*store.PreviewDatabase{},
-			channels:  map[string][]store.NotificationChannel{}, langs: map[string]string{},
+			previewDB: map[string]*store.PreviewDatabase{}, sharedDB: map[string]*store.SharedDatabase{},
+			channels: map[string][]store.NotificationChannel{}, langs: map[string]string{},
 		}
 	}
 	return s.data
@@ -191,7 +192,9 @@ func (o *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) err
 		return err
 	}
 	if db.ProjectID != sv.ProjectID {
-		return notFound("service", l.ServiceID)
+		if sh, ok := o.s.tables().sharedDB[db.ID]; !ok || sh.OrgID != o.org {
+			return notFound("service", l.ServiceID)
+		}
 	}
 	k := [2]string{l.DatabaseID, l.ServiceID}
 	d := o.s.tables()
@@ -302,6 +305,114 @@ func (o *orgStore) SetPreviewDatabase(ctx context.Context, p *store.PreviewDatab
 	p.OrgID, p.ProjectID = o.org, sv.ProjectID
 	d.previewDB[p.ServiceID] = cp(p)
 	return nil
+}
+
+func (o *orgStore) SharedDatabase(ctx context.Context, serviceID string) (*store.SharedDatabase, error) {
+	defer o.lock()()
+	if _, err := o.svc(serviceID); err != nil {
+		return nil, err
+	}
+	if d, ok := o.s.tables().sharedDB[serviceID]; ok && d.OrgID == o.org {
+		return cp(d), nil
+	}
+	return nil, notFound("shared database", serviceID)
+}
+
+func (o *orgStore) SharedDatabases(ctx context.Context) ([]store.SharedDatabase, error) {
+	defer o.lock()()
+	var out []store.SharedDatabase
+	for id, d := range o.s.tables().sharedDB {
+		if _, err := o.svc(id); err != nil || d.OrgID != o.org {
+			continue
+		}
+		out = append(out, *d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].GatewayPort < out[j].GatewayPort })
+	return out, nil
+}
+
+func (o *orgStore) ShareDatabase(ctx context.Context, d *store.SharedDatabase) error {
+	defer o.lock()()
+	sv, err := o.svc(d.ServiceID)
+	if err != nil {
+		return err
+	}
+	if sv.Source.Type != core.SourceDatabase || sv.Platform != "" {
+		return core.ErrInvalid
+	}
+	t := o.s.tables()
+	if cur, ok := t.sharedDB[d.ServiceID]; ok {
+		*d = *cp(cur)
+		return nil
+	}
+	taken := map[int]bool{}
+	for _, a := range d.Avoid {
+		taken[a] = true
+	}
+	for id, u := range t.sharedDB {
+		if _, err := o.svc(id); err == nil && u.OrgID == o.org {
+			taken[u.GatewayPort] = true
+		}
+	}
+	d.GatewayPort = 0
+	for port := store.PreviewGatewayPortFirst; port < store.PreviewGatewayPortFirst+store.PreviewGatewayPorts; port++ {
+		if !taken[port] {
+			d.GatewayPort = port
+			break
+		}
+	}
+	if d.GatewayPort == 0 {
+		return core.ErrConflict
+	}
+	if d.SharedAt.IsZero() {
+		d.SharedAt = time.Now().UTC()
+	}
+	d.OrgID, d.ProjectID = o.org, sv.ProjectID
+	t.sharedDB[d.ServiceID] = cp(d)
+	return nil
+}
+
+func (o *orgStore) UnshareDatabase(ctx context.Context, serviceID string) error {
+	defer o.lock()()
+	t := o.s.tables()
+	d, ok := t.sharedDB[serviceID]
+	if !ok || d.OrgID != o.org {
+		return notFound("shared database", serviceID)
+	}
+	for k, l := range t.links {
+		if l.OrgID != o.org || k[0] != serviceID {
+			continue
+		}
+		if c, err := o.svc(k[1]); err == nil && c.ProjectID != d.ProjectID {
+			return core.ErrConflict
+		}
+	}
+	delete(t.sharedDB, serviceID)
+	return nil
+}
+
+func (o *orgStore) ProjectSharedLinks(ctx context.Context, projectID string) ([]store.ServiceLink, error) {
+	defer o.lock()()
+	t := o.s.tables()
+	var out []store.ServiceLink
+	for k, l := range t.links {
+		if l.OrgID != o.org {
+			continue
+		}
+		d, ok := t.sharedDB[k[0]]
+		if !ok || d.OrgID != o.org || d.ProjectID == projectID {
+			continue
+		}
+		if _, err := o.svc(k[0]); err != nil {
+			continue
+		}
+		if c, err := o.svc(k[1]); err != nil || c.ProjectID != projectID {
+			continue
+		}
+		out = append(out, *l)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DatabaseID+out[i].ServiceID < out[j].DatabaseID+out[j].ServiceID })
+	return out, nil
 }
 
 func (o *orgStore) NotificationChannels(ctx context.Context) ([]store.NotificationChannel, error) {

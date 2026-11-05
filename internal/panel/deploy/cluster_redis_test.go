@@ -62,6 +62,39 @@ func TestPlatformValkeyRedeployPreservesCommandAndVolume(t *testing.T) {
 	}
 }
 
+func TestPlatformValkeyMembersKeepTheirCommand(t *testing.T) {
+	e := newTestEnv(t, 3)
+	command := []string{"sh", "-c", "valkey start script"}
+	e.service("svc_kv", func(s *core.Service) {
+		s.Port, s.Public, s.Stateful = 6379, false, true
+		s.Replicas, s.Strategy = 3, core.StrategyRecreate
+		s.Platform = core.PlatformValkey
+		s.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: "redis", Image: "valkey/valkey:9.0.6-alpine"}
+		s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
+		s.Command = command
+	})
+	d := e.queue("svc_kv", nil)
+	e.wait(d.ID, core.DeployLive)
+	if ms := e.members("svc_kv"); len(ms) != 3 || e.primaryOf("svc_kv") != 0 {
+		t.Fatalf("members %+v", ms)
+	}
+	if live := e.live("svc_kv"); len(live[databases.ProxyMember]) != 3 {
+		t.Fatalf("proxies %+v", live[databases.ProxyMember])
+	}
+	for _, s := range e.agents.cmds("run") {
+		r := s.msg.GetRun()
+		if r.GetImage() == databases.HAProxyImage {
+			continue
+		}
+		if !slices.Equal(r.GetCommand(), command) {
+			t.Fatalf("member command replaced: %v", r.GetCommand())
+		}
+		if env := r.GetEnv(); env[databases.EnvRole] == "" || env[databases.EnvMinReplicas] != "1" {
+			t.Fatalf("member env %v", env)
+		}
+	}
+}
+
 // fakeClock makes the deploy's waits advance a clock instead of sleeping.
 func fakeClock() envOpt {
 	var mu sync.Mutex

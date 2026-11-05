@@ -22,6 +22,11 @@ All of these must hold, else the response passes through with `X-Berth-Cache: BY
 
 A backend opts out entirely with `Cache-Control: no-store`. Only `GET` responses are stored;
 a `HEAD` is answered from the `GET` entry when there is one, else proxied and not stored.
+Responses varying on `X-Berth-Client-IP` or `X-Berth-Client-Country` bypass this cache; old
+entries with either field in `Vary` are not reused. Edge also marks such responses `private` to
+prevent downstream shared caches from reusing them. Applications that personalize a response
+using these headers must declare the corresponding `Vary` or prevent shared caching. Without that
+declaration a shared response may be served to other visitors.
 
 ## Key
 

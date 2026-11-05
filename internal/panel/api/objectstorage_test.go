@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -222,4 +223,44 @@ func TestStorageCustomAPIEndpoints(t *testing.T) {
 	viewer.must(403, "POST", base+"/domains", map[string]string{"kind": "endpoint", "hostname": "viewer.example.org"}, nil)
 	viewer.must(403, "PUT", base+"/endpoint", map[string]string{"domain_id": domain.ID}, nil)
 	viewer.must(403, "POST", base+"/domains/"+domain.ID+"/dns-check", nil, nil)
+}
+
+func TestStorageStandbysAPI(t *testing.T) {
+	h := newHarness(t, func(d *Deps) {
+		d.Capabilities = &capabilities.Manager{Store: d.Store, Box: d.Secrets.(capabilities.Sealer)}
+		d.ObjectStorage = &objectstorage.Manager{Store: d.Store, Box: d.Secrets.(objectstorage.Sealer), Image: "example.test/vaults3@sha256:abcd", Deploys: d.Deploys, BaseDomain: "preview.example.test", EnsureDomain: func(context.Context, string, *core.Service, *core.Environment) (string, error) {
+			return "s3-shop-production.acme.preview.example.test", nil
+		}}
+	})
+	w := setupWorld(t, h)
+	base := "/orgs/" + w.orgA + "/projects/" + w.project
+	w.owner.must(200, "PUT", base+"/capabilities/storage", map[string]any{"enabled": true}, nil)
+	standbys := base + "/storage/standbys"
+	if r := h.login("member@example.com", "member password").do("PUT", standbys, map[string]any{"nodes": []string{}}); r.status != 403 {
+		t.Fatalf("member: %d", r.status)
+	}
+	if r := w.owner.do("PUT", standbys, map[string]any{}); r.status != 422 || r.errCode() != "invalid" {
+		t.Fatalf("no nodes: %d %s", r.status, r.body)
+	}
+	if r := w.owner.do("PUT", standbys, map[string]any{"nodes": []string{"node_nope"}}); r.status != 422 {
+		t.Fatalf("unknown node: %d %s", r.status, r.body)
+	}
+	if r := w.owner.do("PUT", standbys, map[string]any{"nodes": []string{"a", "b", "c"}}); r.status != 422 {
+		t.Fatalf("three nodes: %d %s", r.status, r.body)
+	}
+	var other core.Org
+	w.owner.must(201, "POST", "/orgs", map[string]string{"name": "Other"}, &other)
+	if r := w.owner.do("PUT", "/orgs/"+other.ID+"/projects/"+w.project+"/storage/standbys", map[string]any{"nodes": []string{}}); r.status != 404 {
+		t.Fatalf("cross org: %d", r.status)
+	}
+	var v objectstorage.View
+	w.owner.must(200, "PUT", standbys, map[string]any{"nodes": []string{}}, &v)
+	if v.Standbys == nil || len(v.Standbys) != 0 {
+		t.Fatalf("standbys %+v", v.Standbys)
+	}
+	var entries list[core.AuditEntry]
+	w.owner.must(200, "GET", "/orgs/"+w.orgA+"/audit", nil, &entries)
+	if !slices.ContainsFunc(entries.Items, func(e core.AuditEntry) bool { return e.Action == "storage.standbys" }) {
+		t.Fatal("no standbys audit entry")
+	}
 }

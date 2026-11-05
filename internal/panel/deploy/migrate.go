@@ -38,7 +38,7 @@ func NeedsMigration(i core.Instance, node *core.Node) bool {
 func MigrateMode(svc *core.Service) string {
 	s := *svc
 	s.Defaults()
-	if databases.IsCluster(&s) || s.Stateful || s.Strategy == core.StrategyRecreate {
+	if databases.Replicated(&s) || s.Stateful || s.Strategy == core.StrategyRecreate {
 		return core.MigrateRestart
 	}
 	return core.MigrateRolling
@@ -133,7 +133,7 @@ func (r *run) migrate(ctx context.Context) error {
 	if len(targets) == 0 {
 		return errors.New("nothing to migrate: every instance of this service already publishes on its node's mesh address")
 	}
-	if databases.IsCluster(r.svc) {
+	if databases.Replicated(r.svc) {
 		if err := r.to(ctx, core.DeployStarting, fmt.Sprintf("Migrating the members of %s to their nodes' mesh addresses through the database's own member replacement.", r.image)); err != nil {
 			return err
 		}

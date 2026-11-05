@@ -89,14 +89,10 @@ func TestWriteApp(t *testing.T) {
 		t.Error("dockerignore")
 	}
 
-	// sqlite keeps the volume path; deterministic output for identical input
+	// Local SQLite is gone: Workers keep no local data.
 	other := appRepo(t)
-	if _, err := WriteApp(other, App{Config: tanstack(), Database: "sqlite"}); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(filepath.Join(other, AppDir, "Dockerfile"))
-	if !strings.Contains(string(b), "BERTH_SQLITE_PATH=/data/worker.sqlite") || strings.Contains(string(b), "--mount") {
-		t.Errorf("sqlite Dockerfile:\n%s", b)
+	if _, err := WriteApp(other, App{Config: tanstack(), Database: "sqlite"}); err == nil {
+		t.Error("a sqlite app was written")
 	}
 }
 

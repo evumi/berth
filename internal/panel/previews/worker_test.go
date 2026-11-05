@@ -14,7 +14,7 @@ func (w *world) worker() (*core.Service, *store.WorkerDocument) {
 	svc := &core.Service{ProjectID: w.a.project.ID, Name: "aaa-worker", Slug: "aaa-worker", Source: core.Source{Type: core.SourceWorker}, Port: 3000, Public: true, Stateful: true}
 	svc.Defaults()
 	w.must(os.CreateService(w.ctx, svc))
-	doc := &store.WorkerDocument{ProjectID: w.a.project.ID, ServiceID: svc.ID, Revision: "worker-release", Database: "sqlite", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: "export function GET() { return 'release' }"}}}
+	doc := &store.WorkerDocument{ProjectID: w.a.project.ID, ServiceID: svc.ID, Revision: "worker-release", Database: "none", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: "export function GET() { return 'release' }"}}}
 	w.must(os.PutWorkerDocument(w.ctx, doc, ""))
 	return svc, doc
 }

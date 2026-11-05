@@ -40,41 +40,46 @@ func (s *server) enqueue(r *http.Request, os store.OrgStore, d *core.Deployment)
 	if err := s.checkDeployQuota(ctx, os, d.ServiceID); err != nil {
 		return err
 	}
-	d.Status, d.CreatedAt = core.DeployQueued, s.now()
 	err := s.d.Store.Tx(ctx, func(st store.Store) error {
-		tos := st.Org(os.OrgID())
-		older, err := tos.Deployments(ctx, d.ServiceID, d.EnvironmentID, 20)
-		if err != nil {
-			return err
-		}
-		if err := tos.CreateDeployment(ctx, d); err != nil {
-			return err
-		}
-		for _, o := range older {
-			if o.Status != core.DeployQueued {
-				continue
-			}
-			err := tos.UpdateDeploymentStatus(ctx, o.ID, core.DeployQueued, core.DeployCancelled, "superseded by "+d.ID, s.now())
-			if err != nil && !errors.Is(err, core.ErrConflict) {
-				return err
-			}
-			if err == nil {
-				if err := tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: o.ID, At: s.now(), Status: core.DeployCancelled, Message: "Cancelled: a newer deployment was queued"}); err != nil {
-					return err
-				}
-			}
-		}
-		msg := "Deployment queued"
-		if d.RollbackOf != "" {
-			msg = "Rollback to " + d.RollbackOf + " queued"
-		}
-		return tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: s.now(), Status: core.DeployQueued, Message: msg})
+		return s.queueDeployment(ctx, st.Org(os.OrgID()), d)
 	})
 	if err != nil {
 		return err
 	}
 	s.kick()
 	return nil
+}
+
+// queueDeployment is enqueue's write inside the caller's transaction; the caller checks the
+// deploy quota first and kicks the orchestrator after commit.
+func (s *server) queueDeployment(ctx context.Context, tos store.OrgStore, d *core.Deployment) error {
+	d.Status, d.CreatedAt = core.DeployQueued, s.now()
+	older, err := tos.Deployments(ctx, d.ServiceID, d.EnvironmentID, 20)
+	if err != nil {
+		return err
+	}
+	if err := tos.CreateDeployment(ctx, d); err != nil {
+		return err
+	}
+	for _, o := range older {
+		if o.Status != core.DeployQueued {
+			continue
+		}
+		err := tos.UpdateDeploymentStatus(ctx, o.ID, core.DeployQueued, core.DeployCancelled, "superseded by "+d.ID, s.now())
+		if err != nil && !errors.Is(err, core.ErrConflict) {
+			return err
+		}
+		if err == nil {
+			if err := tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: o.ID, At: s.now(), Status: core.DeployCancelled, Message: "Cancelled: a newer deployment was queued"}); err != nil {
+				return err
+			}
+		}
+	}
+	msg := "Deployment queued"
+	if d.RollbackOf != "" {
+		msg = "Rollback to " + d.RollbackOf + " queued"
+	}
+	return tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: s.now(), Status: core.DeployQueued, Message: msg})
 }
 
 func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {

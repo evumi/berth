@@ -18,7 +18,7 @@ import {
   TriangleAlert,
   Undo2,
 } from 'lucide-react'
-import { isClusteredDatabase } from '@/lib/database-cluster'
+import { hasDatabaseMembers } from '@/lib/database-cluster'
 import { DatabaseMembers } from '@/components/database-members'
 import { q, serviceStatusFor } from '@/lib/queries'
 import type { Deployment, Instance } from '@/lib/types'
@@ -172,8 +172,8 @@ function OverviewTab() {
         </div>
 
         <aside className="grid min-w-0 content-start gap-6 @[40rem]/service:grid-cols-2 @[72rem]/service:grid-cols-1">
-          <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} worker={svc.source.type === 'worker'} />
-          {isClusteredDatabase(svc) && <DatabaseMembers org={org} service={svc.id} environment={env.id} />}
+          <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} worker={svc.source.type === 'worker'} legacyWorkerVolume={svc.source.type === 'worker' && svc.stateful} />
+          {hasDatabaseMembers(svc) && <DatabaseMembers org={org} service={svc.id} environment={env.id} />}
           <Instances org={org} liveId={liveId} />
         </aside>
       </div>
@@ -461,7 +461,8 @@ function DeploymentCard({
   )
 }
 
-function Readiness({ org, service, database, worker }: { org: string; service: string; database: boolean; worker: boolean }) {
+/** legacyWorkerVolume: a Worker still carrying its old /data volume, which keeps it on one replica with recreate deploys. */
+function Readiness({ org, service, database, worker, legacyWorkerVolume }: { org: string; service: string; database: boolean; worker: boolean; legacyWorkerVolume: boolean }) {
   const t = useT()
   const w = useWorkerText()
   const { data, isPending } = useQuery(q.check(org, service))
@@ -488,7 +489,7 @@ function Readiness({ org, service, database, worker }: { org: string; service: s
               ) : (
                 <Info className="mt-0.5 size-4 shrink-0 text-description" />
               )}
-              <span className={h.level === 'warn' ? 'text-body' : 'text-description'}>{(worker && ['stateful_recreate', 'single_replica_recreate', 'recreate_downtime'].includes(h.code) && w.runtimeHint) || (database && t.hints[`${h.code}_db`]) || t.hints[h.code] || h.message}</span>
+              <span className={h.level === 'warn' ? 'text-body' : 'text-description'}>{(legacyWorkerVolume && ['stateful_recreate', 'single_replica_recreate', 'recreate_downtime'].includes(h.code) && w.runtimeHint) || (database && t.hints[`${h.code}_db`]) || t.hints[h.code] || h.message}</span>
             </div>
           ))
         )}

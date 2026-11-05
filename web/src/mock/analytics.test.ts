@@ -1,0 +1,68 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { createHostClient } from '@evumi/analytics-react'
+
+afterEach(() => { vi.unstubAllGlobals(); vi.resetModules() })
+
+it('serves the SDK host and report requests through the mock', async () => {
+  vi.stubGlobal('window', {})
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('location', { origin: 'https://panel.test', search: '' })
+  const values = new Map<string, string>()
+  vi.stubGlobal('sessionStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) })
+  const { mockFetch } = await import('./server')
+  const client = createHostClient({ base: '/api/v1/orgs/org_harbor/services/svc_web/analytics', fetch: (input, init) => mockFetch(input, { ...init, headers: new Headers({ ...Object.fromEntries(new Headers(init?.headers)), 'X-Berth-CSRF': 'mock-csrf' }) }) })
+  const ready = await client.state()
+  expect(ready.status).toBe('ready')
+  expect(ready.collection?.mode).toBe('off')
+  expect((await client.site()).domain).toBe('shop.example.com')
+  const scope = { start: Date.now() - 7 * 86400_000, end: Date.now() }
+  const options = { signal: new AbortController().signal }
+  expect((await client.query('overview', scope, options)).series.length).toBeGreaterThan(0)
+  for (const dimension of ['page', 'entry_page', 'exit_page', 'channel', 'source', 'country', 'browser'] as const) {
+    const report = await client.query(`breakdown/${dimension}`, scope, options)
+    expect(report.dimension).toBe(dimension)
+    expect(report.rows.length).toBeGreaterThan(0)
+  }
+  const otherOrg = await mockFetch('/api/v1/orgs/org_other/services/svc_web/analytics', {})
+  expect(otherOrg.status).toBe(404)
+})
+
+it('turns Edge injection on only when asked', async () => {
+  vi.stubGlobal('window', {})
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('location', { origin: 'https://panel.test', search: '' })
+  const values = new Map<string, string>()
+  vi.stubGlobal('sessionStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) })
+  const { mockFetch } = await import('./server')
+  const post = (body: unknown) => mockFetch('/api/v1/orgs/org_harbor/services/svc_web/analytics/collection', { method: 'POST', body: JSON.stringify(body), headers: new Headers({ 'X-Berth-CSRF': 'mock-csrf', 'Content-Type': 'application/json' }) })
+  expect((await (await post({ enabled: true })).json()).collection.mode).toBe('host')
+  expect((await (await post({ enabled: false })).json()).collection.mode).toBe('off')
+  expect((await post({})).status).toBe(400)
+  const unbound = await (await mockFetch('/api/v1/orgs/org_harbor/services/svc_web/analytics', { method: 'DELETE', headers: new Headers({ 'X-Berth-CSRF': 'mock-csrf' }) })).json()
+  expect(unbound.binding).toBeNull()
+})
+
+it('onboards only before collection is set up', async () => {
+  vi.stubGlobal('localStorage', { getItem: () => null })
+  const { needsOnboarding } = await import('../components/analytics-collection')
+  const site = { id: 's', domain: 'shop.example.com', timezone: 'UTC' }
+  const base = {
+    status: 'ready', binding: { site }, connection: { providerId: 'p' }, providers: [{ id: 'p', url: 'https://e.test' }],
+    sites: [{ ...site, match: 'exact', dataStatus: 'empty' }], capabilities: { enableCollection: true },
+  } as never as import('@evumi/analytics-react').HostState
+  const at = (patch: object) => needsOnboarding({ ...base, ...patch } as typeof base, 'o', 's')
+  expect(at({ collection: { mode: 'off', state: 'idle', problem: null } })).toBe(true)
+  expect(at({ collection: { mode: 'host', state: 'failed', problem: null } })).toBe(true)
+  expect(at({ collection: { mode: 'host', state: 'active', problem: null } })).toBe(false)
+  expect(at({ collection: { mode: 'self', state: 'idle', problem: null } })).toBe(false)
+  expect(at({ collection: null, sites: [{ ...site, match: 'exact', dataStatus: 'receiving' }] })).toBe(false)
+  expect(at({ status: 'needs_connection', binding: null })).toBe(false)
+})
+
+it('builds the same tracker markup Edge injects', async () => {
+  const { trackerSnippet } = await import('../components/analytics-collection')
+  expect(trackerSnippet('https://evumi.example.com/', 'shop.example.com')).toBe(
+    '<script defer src="https://evumi.example.com/js/script.js" data-domain="shop.example.com" data-api="https://evumi.example.com/api/event"></script>',
+  )
+  expect(trackerSnippet('https://e.test', 'a"<b')).toContain('data-domain="a&quot;&lt;b"')
+})

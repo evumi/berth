@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -83,9 +85,60 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 		if meta == nil {
 			continue
 		}
-		out.Hosts[d.ID] = routing.EdgeHost{Protected: protected, Toolbar: toolbar, ForwardUser: protected && p.Protection.ForwardUser, Deployment: meta}
+		analytics, err := g.analyticsProfile(ctx, d, env)
+		if err != nil {
+			return nil, err
+		}
+		out.Hosts[d.ID] = routing.EdgeHost{Protected: protected, Toolbar: toolbar, ForwardUser: protected && p.Protection.ForwardUser, Deployment: meta, Analytics: analytics}
 	}
 	return out, nil
+}
+
+// analyticsProfile is the collection script of a production domain whose service is bound to
+// its Evumi site in host mode (BERTH-INTEGRATION.md 8.2). nil: no analytics on that domain.
+func (g *Gate) analyticsProfile(ctx context.Context, d core.Domain, env *core.Environment) (*core.AnalyticsProfile, error) {
+	if env.Kind != core.EnvProduction {
+		return nil, nil
+	}
+	os := g.c.Store.Org(d.OrgID)
+	b, err := os.AnalyticsBinding(ctx, d.ServiceID, env.ID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("analytics binding: %w", err)
+	}
+	if b.CollectionMode != core.AnalyticsCollectionHost || b.ConnectionID == "" || b.SiteDomain == "" {
+		return nil, nil
+	}
+	c, err := os.AnalyticsConnection(ctx, b.ConnectionID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("analytics connection: %w", err)
+	}
+	// Collection needs no token, so a lapsed authorization keeps counting pageviews.
+	if c.Status == core.AnalyticsConnectionRevoked {
+		return nil, nil
+	}
+	p, err := os.AnalyticsProvider(ctx, c.ProviderID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("analytics provider: %w", err)
+	}
+	if p.Status != core.AnalyticsProviderActive {
+		return nil, nil
+	}
+	base := strings.TrimRight(p.AppURL, "/")
+	return &core.AnalyticsProfile{
+		ScriptURL:  base + "/js/script.js",
+		DataDomain: b.SiteDomain,
+		DataAPI:    base + "/api/event",
+		Version:    b.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}, nil
 }
 
 // deployment is the toolbar's metadata for one (service, environment).

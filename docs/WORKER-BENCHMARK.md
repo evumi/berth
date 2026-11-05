@@ -1,5 +1,7 @@
 # Worker 实际节点 benchmark
 
+> 历史记录：这是本地 SQLite Worker 模式移除前的测量。该模式和下文引用的 `worker_density_docker_test.go`、`worker_replacement_audit_docker_test.go` 已删除；现在的 Worker 没有卷，可按服务设置运行多个副本。数据仅供参考。
+
 2026-10-27 在两台已有业务负载的华为云节点上实测。两台都是 x86_64、2 vCPU；系统可见内存分别为 3.45 / 3.32 GiB，无 swap。Docker 29.1.3，gVisor `release-20261019.0`，Bun 1.3.14。测试使用当前源码生成的固定 Worker fixture 和文档 SDK，没有升级线上 panel / agent。
 
 ## 测量方式

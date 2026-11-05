@@ -110,6 +110,22 @@ const (
 	PreviewGatewayPorts     = 64
 )
 
+// SharedDatabase makes a project's Postgres or Redis service reachable by the services of the
+// org's other projects (ARCHITECTURE "Org-shared databases"). Only the org's own projects can
+// link to it; another org's id is core.ErrNotFound like any tenant row. Consumers reach the
+// database's production instance through the agents' gateway port GatewayPort (unique per org,
+// in the preview gateway range: a consumer's production environment never gets preview entries).
+type SharedDatabase struct {
+	OrgID       string    `json:"-"`
+	ServiceID   string    `json:"service_id"`
+	ProjectID   string    `json:"project_id"`
+	GatewayPort int       `json:"gateway_port"`
+	SharedBy    string    `json:"-"`
+	SharedAt    time.Time `json:"shared_at"`
+	// Avoid lists ports a new row must skip (external ports in the gateway range). Not stored.
+	Avoid []int `json:"-"`
+}
+
 // ExternalAccess is the opt-in public host port of a database service's production instance
 // (ARCHITECTURE "Database external access"). Port is unique per node among enabled rows.
 type ExternalAccess struct {
@@ -196,7 +212,8 @@ type DataStore interface {
 	// BackupScheduleOf returns the service's schedule, ErrNotFound when none is set.
 	BackupScheduleOf(ctx context.Context, serviceID string) (*BackupSchedule, error)
 
-	// AddServiceLink links two services of the same project of this org (idempotent).
+	// AddServiceLink links two services of this org (idempotent): of the same project, or a
+	// service of another project to a database with a SharedDatabase row.
 	AddServiceLink(ctx context.Context, l *ServiceLink) error
 	// ServiceLinks lists the links of a database service.
 	ServiceLinks(ctx context.Context, databaseID string) ([]ServiceLink, error)
@@ -211,6 +228,22 @@ type DataStore interface {
 	// row with GatewayPort 0 gets the project's lowest free port; an existing row keeps its
 	// port. core.ErrConflict when the project has no free port left.
 	SetPreviewDatabase(ctx context.Context, p *PreviewDatabase) error
+
+	// SharedDatabase returns the org share of a database service, core.ErrNotFound when it is
+	// not shared.
+	SharedDatabase(ctx context.Context, serviceID string) (*SharedDatabase, error)
+	// SharedDatabases lists the org's shared databases (services being deleted included).
+	SharedDatabases(ctx context.Context) ([]SharedDatabase, error)
+	// ShareDatabase shares a database service of this org (not a platform one). A new row gets
+	// the org's lowest free gateway port; sharing again keeps it. core.ErrConflict when no port
+	// is free.
+	ShareDatabase(ctx context.Context, d *SharedDatabase) error
+	// UnshareDatabase removes the share. core.ErrConflict while a service of another project is
+	// still linked to it.
+	UnshareDatabase(ctx context.Context, serviceID string) error
+	// ProjectSharedLinks lists the links of the project's services to shared databases of the
+	// org's other projects.
+	ProjectSharedLinks(ctx context.Context, projectID string) ([]ServiceLink, error)
 
 	// ExternalAccess returns a database service's external access, core.ErrNotFound when it
 	// was never set.

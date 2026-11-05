@@ -31,7 +31,7 @@ func TestWorkerDeletionMatchesSQLiteCascade(t *testing.T) {
 				check(err)
 				svc := &core.Service{ID: "service-" + org, ProjectID: "project-" + org, Source: core.Source{Type: core.SourceWorker}}
 				check(os.CreateService(ctx, svc))
-				doc := &store.WorkerDocument{ProjectID: svc.ProjectID, ServiceID: svc.ID, Revision: "first", Database: "sqlite"}
+				doc := &store.WorkerDocument{ProjectID: svc.ProjectID, ServiceID: svc.ID, Revision: "first", Database: "none"}
 				check(os.PutWorkerDocument(ctx, doc, ""))
 				check(os.SetWorkerLockfile(ctx, doc.ProjectID, doc.Revision, "lock-first"))
 				doc.Revision = "second"
@@ -68,7 +68,7 @@ func TestWorkerDeletionMatchesSQLiteCascade(t *testing.T) {
 			if !deleteProject {
 				replacement := &core.Service{ID: "replacement", ProjectID: docA.ProjectID, Source: core.Source{Type: core.SourceWorker}}
 				check(a.CreateService(ctx, replacement))
-				check(a.PutWorkerDocument(ctx, &store.WorkerDocument{ProjectID: docA.ProjectID, ServiceID: replacement.ID, Revision: "fresh", Database: "sqlite"}, ""))
+				check(a.PutWorkerDocument(ctx, &store.WorkerDocument{ProjectID: docA.ProjectID, ServiceID: replacement.ID, Revision: "fresh", Database: "none"}, ""))
 			}
 		})
 	}

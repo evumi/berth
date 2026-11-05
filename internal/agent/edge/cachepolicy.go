@@ -106,7 +106,7 @@ func requestNoCache(r *http.Request) bool {
 // and now bracket the origin exchange (RFC 9111 §4.2.3 age calculation).
 func responsePolicy(status int, h http.Header, reqStart, now time.Time) (cacheParams, bool) {
 	var p cacheParams
-	if !cacheableStatus[status] || len(h.Values("Set-Cookie")) > 0 || h.Get("Content-Range") != "" {
+	if !cacheableStatus[status] || len(h.Values("Set-Cookie")) > 0 || h.Get("Content-Range") != "" || len(h.Values("Trailer")) > 0 {
 		return p, false
 	}
 	c := parseCacheControl(h)
@@ -116,7 +116,7 @@ func responsePolicy(status int, h http.Header, reqStart, now time.Time) (cachePa
 	for _, line := range h.Values("Vary") {
 		for _, v := range strings.Split(line, ",") {
 			v = strings.TrimSpace(v)
-			if v == "*" {
+			if v == "*" || isClientIdentityHeader(v) {
 				return p, false
 			}
 			if v == "" || strings.EqualFold(v, "Accept-Encoding") {

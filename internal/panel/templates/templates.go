@@ -107,6 +107,14 @@ func (r *DuckDBR2) keys() []string {
 	return []string{r.Bucket, r.Endpoint, r.Region, r.Prefix, r.AccessKeyID, r.SecretAccessKey}
 }
 
+// Integration names the integration that manages one compose service. The installer marks the
+// service (core.Service.Integration), and production then receives the integration's enrollment
+// variable.
+type Integration struct {
+	Kind    string `yaml:"kind" json:"kind"`
+	Service string `yaml:"service" json:"service"`
+}
+
 // Rollout supplies Berth settings that Compose cannot express. VolumeOverlap is an
 // application contract: use it only when old and new processes can share the volumes.
 type Rollout struct {
@@ -134,10 +142,12 @@ type Template struct {
 	// EnvPrefix DB and Bind new); installers read only Databases. A Git template's D2 database
 	// stays in Database alone (git.go's own, unchanged, single-libsql-database rule); Databases
 	// is always empty there.
-	Database  *Database          `yaml:"database,omitempty" json:"database,omitempty"`
-	Databases []Database         `yaml:"databases,omitempty" json:"databases,omitempty"`
-	DuckDB    *DuckDB            `yaml:"duckdb,omitempty" json:"duckdb,omitempty"`
-	Rollouts  map[string]Rollout `yaml:"rollouts,omitempty" json:"rollouts,omitempty"`
+	Database  *Database  `yaml:"database,omitempty" json:"database,omitempty"`
+	Databases []Database `yaml:"databases,omitempty" json:"databases,omitempty"`
+	DuckDB    *DuckDB    `yaml:"duckdb,omitempty" json:"duckdb,omitempty"`
+	// Integration marks one compose service as managed by an integration (core.Service.Integration).
+	Integration *Integration       `yaml:"integration,omitempty" json:"integration,omitempty"`
+	Rollouts    map[string]Rollout `yaml:"rollouts,omitempty" json:"rollouts,omitempty"`
 	// ProjectVariables are lifted from Compose into production's project scope.
 	ProjectVariables []string   `yaml:"project_variables,omitempty" json:"project_variables,omitempty"`
 	Variables        []Variable `yaml:"variables" json:"variables"`
@@ -281,6 +291,9 @@ func load(fsys fs.FS) ([]Template, error) {
 		if err := validateDuckDB(&t); err != nil {
 			return nil, fmt.Errorf("template %s: %w", t.ID, err)
 		}
+		if err := validateIntegration(&t); err != nil {
+			return nil, fmt.Errorf("template %s: %w", t.ID, err)
+		}
 		if t.Variables == nil {
 			t.Variables = []Variable{}
 		}
@@ -337,7 +350,7 @@ func normalizeDatabases(t *Template) error {
 		}
 		if d.Replicas < 0 || d.Replicas > databases.MaxMembers ||
 			(d.Replicas > 1 && !databases.Clustered(d.Kind)) ||
-			(d.Kind == "mongodb" && d.Replicas == 2) {
+			(d.Kind == "mongodb" && d.Replicas == 2) || (d.Kind == "redis" && d.Replicas > 1 && d.Replicas%2 == 0) {
 			return fmt.Errorf("database %s: invalid replicas: %w", d.Name, core.ErrInvalid)
 		}
 		if d.Bind == "" {
@@ -394,6 +407,23 @@ func validateDuckDB(t *Template) error {
 		if !vars[k] {
 			return fmt.Errorf("duckdb r2 refers to unknown variable %q", k)
 		}
+	}
+	return nil
+}
+
+func validateIntegration(t *Template) error {
+	i := t.Integration
+	if i == nil {
+		return nil
+	}
+	if t.Kind == "git" {
+		return fmt.Errorf("integration is for compose templates: %w", core.ErrInvalid)
+	}
+	if i.Kind != "evumi" {
+		return fmt.Errorf("integration kind %q is not supported: %w", i.Kind, core.ErrInvalid)
+	}
+	if at := sort.SearchStrings(t.Services, i.Service); at == len(t.Services) || t.Services[at] != i.Service {
+		return fmt.Errorf("integration service %q is not in the compose file: %w", i.Service, core.ErrInvalid)
 	}
 	return nil
 }
@@ -693,6 +723,11 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	plan, err := compose.Parse(ctx, []byte(t.Compose), compose.Options{Env: env})
 	if err != nil {
 		return nil, nil, err
+	}
+	for _, p := range plan.Services {
+		if t.Integration != nil && p.ComposeName == t.Integration.Service {
+			p.Service.Integration = t.Integration.Kind
+		}
 	}
 	for _, p := range plan.Services {
 		if r, ok := t.Rollouts[p.ComposeName]; ok {

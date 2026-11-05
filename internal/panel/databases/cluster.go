@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -64,6 +65,20 @@ func IsCluster(svc *core.Service) bool {
 	return IsDatabase(svc) && svc.Platform == "" && Clustered(svc.Source.DatabaseKind)
 }
 
+// Replicated reports whether svc deploys, fails over and is backed up as cluster members.
+// Unlike IsCluster it includes a project Valkey its owner gave more than one member and a
+// project D2 database with more than one replica; with one, both keep their own command.
+// User-facing database APIs keep using IsCluster.
+func Replicated(svc *core.Service) bool {
+	switch svc.Platform {
+	case core.PlatformValkey:
+		return IsDatabase(svc) && svc.Source.DatabaseKind == "redis" && svc.Replicas > 1
+	case core.PlatformD2:
+		return ReplicatedD2(svc)
+	}
+	return IsCluster(svc)
+}
+
 // UsesProxy reports whether clients of kind reach the primary through proxy instances.
 func UsesProxy(kind string) bool { return Clustered(kind) && kind != "mongodb" }
 
@@ -72,6 +87,13 @@ func UsesProxy(kind string) bool { return Clustered(kind) && kind != "mongodb" }
 // core.DBReplica a replica's, falling back to the primary when no replica runs. A database
 // not yet deployed as a cluster runs as member 0. nil when no member runs.
 func MemberInstance(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, want core.DBRole) (*core.Instance, error) {
+	return MemberInstanceOn(ctx, os, svc, envID, want, nil)
+}
+
+// MemberInstanceOn is MemberInstance that passes over replicas on nodes reachable rejects (a
+// node that is offline); nil reachable accepts every node. Members waiting to be copied again
+// (DBSyncing) are never returned: their data may have diverged.
+func MemberInstanceOn(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, want core.DBRole, reachable func(nodeID string) bool) (*core.Instance, error) {
 	ms, err := os.DBMembers(ctx, svc.ID, envID)
 	if err != nil {
 		return nil, err
@@ -100,7 +122,7 @@ func MemberInstance(ctx context.Context, os store.OrgStore, svc *core.Service, e
 				primary = in
 			}
 		case core.DBReplica:
-			if want == core.DBReplica {
+			if want == core.DBReplica && (reachable == nil || reachable(in.NodeID)) {
 				return in, nil
 			}
 		}
@@ -139,6 +161,48 @@ func MemberEnv(slug string, ordinal int, role core.DBRole, primary int, reseed b
 		env[EnvReseed] = "1"
 	}
 	return env
+}
+
+// EnvMinReplicas makes a Redis primary refuse writes while fewer replicas are connected.
+const EnvMinReplicas = "BERTH_MIN_REPLICAS"
+
+// QuorumEnv is set on members of a cluster of three or more Redis members: a primary that does
+// not reach a majority of the members (a partition that leaves it running while a replica is
+// promoted on the other side) stops accepting writes instead of becoming a second primary.
+// Smaller clusters keep accepting writes with no replica, as before.
+func QuorumEnv(kind string, members int) map[string]string {
+	n := WriteQuorum(kind, members)
+	if n == 0 {
+		return nil
+	}
+	return map[string]string{EnvMinReplicas: strconv.Itoa(n)}
+}
+
+// WriteQuorum is how many replicas must hold a write besides the primary for it to be on a
+// majority of the members: 1 of 3, 2 of 5. 0 below three members or for other kinds.
+func WriteQuorum(kind string, members int) int {
+	if kind != "redis" || members < 3 {
+		return 0
+	}
+	return members / 2
+}
+
+// CheckMemberCount refuses a Redis member count that is even: it adds no write quorum
+// (QuorumEnv), so a primary cut off from its replicas keeps writing. Only a new count is
+// checked; a cluster that already runs two members keeps deploying and upgrading as it is.
+func CheckMemberCount(cur, next *core.Service) error {
+	// Its members' volumes hold replicas' copies, and a single D2 runs the image's own
+	// standalone server on member 0's volume: going back to one could serve stale data.
+	if cur != nil && ReplicatedD2(cur) && next.Replicas == 1 && next.Platform == core.PlatformD2 {
+		return fmt.Errorf("a D2 database with replicas cannot go back to one member; keep at least 2: %w", core.ErrInvalid)
+	}
+	if next.Source.Type != core.SourceDatabase || next.Source.DatabaseKind != "redis" || next.Replicas < 2 || next.Replicas%2 == 1 {
+		return nil
+	}
+	if cur != nil && cur.Replicas == next.Replicas {
+		return nil
+	}
+	return fmt.Errorf("Redis runs one member or an odd number (3 or 5), so a primary cut off from its replicas stops accepting writes: %w", core.ErrInvalid)
 }
 
 // MaxOrdinal bounds member ordinals (new members take the lowest free one). Proxies list every
@@ -228,6 +292,11 @@ esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
 printf 'appendonly yes\nrequirepass "%s"\nmasterauth "%s"\nreplica-announce-ip %s\n' "$(esc "$REDIS_PASSWORD")" "$(esc "$REDIS_PASSWORD")" "$BERTH_MEMBER_HOST" > "$cfg"
 if [ "$BERTH_ROLE" = replica ]; then printf 'replicaof %s 6379\n' "$BERTH_PRIMARY_HOST" >> "$cfg"; fi
+case "${BERTH_MIN_REPLICAS:-}" in
+'') ;;
+*[!0-9]*) echo "invalid BERTH_MIN_REPLICAS" >&2; exit 1 ;;
+*) printf 'min-replicas-to-write %s\nmin-replicas-max-lag 5\n' "$BERTH_MIN_REPLICAS" >> "$cfg" ;;
+esac
 chown redis:redis "$cfg"
 exec docker-entrypoint.sh redis-server "$cfg"`
 
@@ -254,6 +323,18 @@ func MemberCommand(kind string) []string {
 		return []string{"sh", "-c", mongoMemberScript}
 	}
 	return nil
+}
+
+// MemberCommandFor is the member command of svc. A project Valkey's own start script already
+// takes the member variables (it keeps its ACL file and memory limit), so it is kept.
+func MemberCommandFor(svc *core.Service) []string {
+	switch {
+	case svc.Platform == core.PlatformValkey:
+		return svc.Command
+	case ReplicatedD2(svc):
+		return []string{"sh", "-c", libsqlMemberScript}
+	}
+	return MemberCommand(svc.Source.DatabaseKind)
 }
 
 // Proxy images, pinned by multi-arch index digest.

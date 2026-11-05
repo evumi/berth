@@ -42,7 +42,9 @@ func (s *Server) scriptRequest(w http.ResponseWriter, r *http.Request, e *hostEn
 	ctx, cancel := context.WithTimeout(r.Context(), 50*time.Millisecond)
 	defer cancel()
 	client := core.WAFClientIP{Mode: "direct"}
-	if e.waf != nil {
+	if e.clientIP != nil {
+		client = *e.clientIP
+	} else if e.waf != nil {
 		client = e.waf.ClientIP
 	} else if e.geo != nil {
 		client = e.geo.clientIP

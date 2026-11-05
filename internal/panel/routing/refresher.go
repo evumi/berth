@@ -944,6 +944,7 @@ func (r *Refresher) message(rend *Rendered, ver string) (*agentpb.ApplyRoutes, e
 		TraefikYaml:    rend.YAML,
 		ExpectServices: rend.ExpectServices,
 		PanelRelay:     rend.PanelRelay,
+		ClientIpPolicy: rend.ClientIPPolicy,
 	}
 	if rend.Edge != nil {
 		e := proto.Clone(rend.Edge).(*agentpb.ApplyEdge)

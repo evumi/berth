@@ -22,6 +22,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 type testBox struct{}
@@ -197,7 +198,7 @@ func setup(t *testing.T) *fixture {
 	must(t, st.System().UpsertNode(ctx, &core.Node{ID: "node1", BackendIP: "100.64.0.1", Worker: true, Status: core.NodeOnline}))
 	must(t, st.System().UpsertNode(ctx, &core.Node{ID: "node2", BackendIP: "100.64.0.2", Worker: true, Status: core.NodeOnline}))
 	c := newFake()
-	m := &Manager{Store: st, Box: testBox{}, Image: "example/vaults3:pinned", BaseDomain: "example.com", Client: func(context.Context, Connection) (Client, error) { return c, nil }, EnsureDomain: func(_ context.Context, _ string, _ *core.Service, e *core.Environment) (string, error) {
+	m := &Manager{Store: st, Box: testBox{}, Image: "example/vaults3:pinned", Deploys: liveKeeper{}, BaseDomain: "example.com", Client: func(context.Context, Connection) (Client, error) { return c, nil }, EnsureDomain: func(_ context.Context, _ string, _ *core.Service, e *core.Environment) (string, error) {
 		if e.ID != prod.ID {
 			t.Fatalf("domain was created in preview: %s", e.ID)
 		}
@@ -205,6 +206,15 @@ func setup(t *testing.T) *fixture {
 	}}
 	return &fixture{m, st, c, prod, preview}
 }
+
+// liveKeeper stands in for the orchestrator: redeploys keep the live version.
+type liveKeeper struct{}
+
+func (liveKeeper) Kick() {}
+func (liveKeeper) KeepImage(_ context.Context, _ store.OrgStore, d *core.Deployment) {
+	d.Image, d.CommitSHA = "registry.test/app:live", "live-commit"
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {

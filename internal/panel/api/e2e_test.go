@@ -835,6 +835,10 @@ func TestViewerCannotWrite(t *testing.T) {
 		if method == "GET" && !ownerOnlyReads[route] {
 			continue
 		}
+		// Viewers run analytics reports by design.
+		if strings.HasSuffix(route, "/analytics/reports") || strings.HasSuffix(route, "/analytics/reports/*") {
+			continue
+		}
 		n++
 		r := viewer.do(method, fill(route, ids), "{}")
 		if r.status != 403 || r.errCode() != "forbidden" {

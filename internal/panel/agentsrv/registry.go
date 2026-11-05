@@ -27,6 +27,9 @@ var ErrNodeOffline = errors.New("node is not connected")
 // advertise it (older agents keep Docker's restart policy as the only recovery).
 var ErrRecoveryUnsupported = errors.New("container recovery refused: upgrade this node agent to support it")
 
+// ErrExtraPortsUnsupported: the node's agent predates RunContainer.extra_ports.
+var ErrExtraPortsUnsupported = errors.New("extra ports refused: upgrade this node agent to publish database replication ports")
+
 var idEnc = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 // NewID returns prefix + 20 random base32 characters (lowercase, so it is usable in Docker
@@ -333,6 +336,8 @@ type Capabilities struct {
 	ListenerHandover bool
 	VolumeTransfer   bool
 	ContainerFiles   bool
+	// ExtraPorts: understands RunContainer.extra_ports.
+	ExtraPorts bool
 	// ContainerRecovery: understands RecoverContainer.
 	ContainerRecovery     bool
 	RuntimeHealthRecovery bool
@@ -347,6 +352,10 @@ func (r *Registry) Capabilities(nodeID string) Capabilities {
 	}
 	return Capabilities{}
 }
+
+// SupportsExtraPorts reports whether the node's connected agent understands extra ports
+// (RunContainer.extra_ports, ProxiedService.extra_ports).
+func (r *Registry) SupportsExtraPorts(nodeID string) bool { return r.Capabilities(nodeID).ExtraPorts }
 
 // Send delivers cmd to the node and waits for the matching CommandResult. A request id is
 // assigned when cmd has none. The wait ends with ctx. If the stream drops while waiting, Send
@@ -391,6 +400,11 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		if len(cmd.GetRun().GetFiles()) > 0 && !c.caps.ContainerFiles {
 			return nil, errors.New("container files refused: upgrade this node agent to support container file installation")
+		}
+		// An older agent would drop extra_ports and return no address for them: a D2 member on it
+		// could not be reached from another node, so it is refused instead of half started.
+		if len(cmd.GetRun().GetExtraPorts()) > 0 && !c.caps.ExtraPorts {
+			return nil, ErrExtraPortsUnsupported
 		}
 		if cmd.GetEdgeLogs() != nil && (!c.caps.EdgeLogs || !c.caps.EdgeLogHistory) {
 			return nil, ErrEdgeLogsUnsupported

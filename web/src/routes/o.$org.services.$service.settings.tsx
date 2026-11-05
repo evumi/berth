@@ -1,6 +1,8 @@
 import { ServiceGeoSettings } from '@/components/geo-settings'
 import { ServiceEdgeCacheSettings } from '@/components/edge-cache-settings'
+import { ServiceAnalyticsSettings } from '@/components/analytics-collection'
 import { BuildSettings } from '@/components/build-settings'
+import { EvumiUpgradeCard, isEvumiService } from '@/components/evumi-upgrade'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
@@ -12,7 +14,7 @@ import { qk } from '@/lib/queries'
 import type { DuckDB, DuckDBStorage, Service, Strategy } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
-import { isClusteredDatabase } from '@/lib/database-cluster'
+import { isD2Database, isReplicableDatabase } from '@/lib/database-cluster'
 import { commandPatch } from '@/lib/command'
 import { useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
@@ -78,14 +80,17 @@ function SettingsTab() {
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [confirm, setConfirm] = React.useState('')
+  // A D2 database with replicas never goes back to one: its standalone server would open member
+  // 0's copy, which may be behind.
+  const minReplicas = isD2Database(svc) && svc.replicas > 1 ? 2 : 1
 
   const save = useMutation({
     mutationFn: (v: ReturnType<typeof toValues>) => {
       const stateful = effectiveStateful(svc, v)
       const overlapChanged = overlapApplies(svc) && v.volumeOverlap !== !!svc.volume_overlap
       const statefulChanged = stateful !== svc.stateful
-      const clustered = isClusteredDatabase(svc)
-      const replicas = clustered ? Math.min(5, Math.max(1, Math.trunc(Number(v.replicas) || 1))) : stateful ? 1 : Math.max(1, Number(v.replicas) || 1)
+      const clustered = isReplicableDatabase(svc)
+      const replicas = clustered ? Math.min(5, Math.max(minReplicas, Math.trunc(Number(v.replicas) || 1))) : stateful ? 1 : Math.max(1, Number(v.replicas) || 1)
       const strategy: Strategy = clustered ? 'rolling' : stateful ? 'recreate' : v.strategy === 'recreate' && v.volumeOverlap ? 'bluegreen' : v.strategy
       return api.updateService(org, svc.id, {
         source:
@@ -125,8 +130,21 @@ function SettingsTab() {
   const dirty = useStore(form.store, (s) => s.isDirty)
   const stateful = effectiveStateful(svc, v)
   const isDb = svc.source.type === 'database'
-  const clustered = isClusteredDatabase(svc)
+  const clustered = isReplicableDatabase(svc)
   const isWorker = svc.source.type === 'worker'
+  // Workers deploy like any service; one created before they ran volume-free may drop its unused volume.
+  const unusedWorkerVolume = isWorker && svc.stateful && !!svc.volumes?.length
+  const dropVolume = useMutation({
+    mutationFn: () => api.updateService(org, svc.id, { stateful: false, volumes: [] }),
+    onSuccess: (s) => {
+      qc.setQueryData(qk.service(org, svc.id), s)
+      void qc.invalidateQueries({ queryKey: qk.check(org, svc.id) })
+      form.reset(toValues(s))
+      toast(w.volumeDropped)
+    },
+    onError: (e) => toastError(t, e),
+  })
+  const replicasHint = isD2Database(svc) ? t.cluster.d2Hint : clustered ? t.cluster.membersHint : isWorker && stateful ? w.runtimeHint : t.wizard.replicasHint
   // Databases are always stateful (the API enforces it), so they get no switch for it.
   const toggles: ('public' | 'stateful' | 'volumeOverlap')[] = ['public']
   if (!isDb && !isWorker) toggles.push(overlapApplies(svc) ? 'volumeOverlap' : 'stateful')
@@ -154,7 +172,7 @@ function SettingsTab() {
     <form.Field name={name}>
       {(f) => (
         <Field label={label} hint={hint} htmlFor={`s-${name}`}>
-          <Input id={`s-${name}`} type="number" min={name === 'replicas' ? 1 : name === 'cpuRequest' ? 0 : name === 'cpu' ? 0.01 : undefined} max={name === 'replicas' && clustered ? 5 : name === 'cpuRequest' ? Math.round(Number(v.cpu) * 1000) : name === 'cpu' ? 64 : undefined} step={name === 'cpu' ? 0.01 : 1} disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
+          <Input id={`s-${name}`} type="number" min={name === 'replicas' ? minReplicas : name === 'cpuRequest' ? 0 : name === 'cpu' ? 0.01 : undefined} max={name === 'replicas' && clustered ? 5 : name === 'cpuRequest' ? Math.round(Number(v.cpu) * 1000) : name === 'cpu' ? 64 : undefined} step={name === 'cpu' ? 0.01 : 1} disabled={!canWrite || disabled} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} />
         </Field>
       )}
     </form.Field>
@@ -228,9 +246,18 @@ function SettingsTab() {
         }
       >
         <div className="flex flex-col gap-6">
+          {unusedWorkerVolume && (
+            <Callout
+              tone="info"
+              title={w.unusedVolumeTitle}
+              action={canWrite ? <Button type="button" size="sm" loading={dropVolume.isPending} onClick={() => dropVolume.mutate()}>{w.dropVolume}</Button> : undefined}
+            >
+              {w.unusedVolumeBody}
+            </Callout>
+          )}
           <div className="grid gap-5 sm:grid-cols-2">
             {num('port', t.wizard.port, t.wizard.portHint, isWorker)}
-            {num('replicas', t.wizard.replicasLabel, clustered ? t.cluster.membersHint : isWorker ? w.runtimeHint : t.wizard.replicasHint, (stateful && !clustered) || isWorker)}
+            {num('replicas', t.wizard.replicasLabel, replicasHint, stateful && !clustered)}
             {num('cpu', t.wizard.cpu)}
             {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
             {num('memoryMb', t.wizard.memory)}
@@ -249,7 +276,7 @@ function SettingsTab() {
                         type="button"
                         role="radio"
                         aria-checked={active}
-                        disabled={!canWrite || isWorker || (clustered ? s !== 'rolling' : stateful && s !== 'recreate')}
+                        disabled={!canWrite || (clustered ? s !== 'rolling' : stateful && s !== 'recreate')}
                         onClick={() => f.handleChange(s)}
                         className={cn(
                           'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',
@@ -338,7 +365,9 @@ function SettingsTab() {
         </SettingsCard>
       )}
     </form>
+    {isEvumiService(svc) && <EvumiUpgradeCard org={org} project={svc.project_id} />}
     {svc.public && svc.port > 0 && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
+    {svc.public && svc.port > 0 && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
     {svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
     </>
   )
@@ -383,7 +412,7 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
   const submit = () =>
     save.mutate({
       mount_path: v.mountPath.trim(),
-      ...(v.handoff === 'evumi-v1' ? { handoff: 'evumi-v1' as const } : {}),
+      ...(v.handoff === 'evumi-v1' || v.handoff === 'evumi-lease-v1' ? { handoff: v.handoff } : {}),
       storage: v.storage,
       ...(v.storage === 'r2' ? { r2: { bucket: v.bucket.trim(), endpoint: v.endpoint.trim(), region: v.region.trim(), prefix: v.prefix.trim() } } : {}),
     })
@@ -395,16 +424,18 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
   const dirty = JSON.stringify(v) !== JSON.stringify(duckValues(svc.duckdb))
 
   if (!svc.duckdb && !adding) {
+    // Most services never need DuckDB: one quiet line instead of a whole card.
+    if (!canWrite) return null
     return (
-      <SettingsCard icon={<Database />} title={d.title} description={d.optionalHint}>
-        {canWrite && (
-          <div>
-            <Button type="button" variant="secondary" aria-expanded={false} onClick={() => setAdding(true)}>
-              {d.add}
-            </Button>
-          </div>
-        )}
-      </SettingsCard>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border-light px-4 py-3">
+        <span className="flex min-w-0 items-center gap-2 font-desc text-sm text-description">
+          <Database className="size-4 shrink-0" />
+          {d.offer}
+        </span>
+        <Button type="button" size="sm" variant="ghost" aria-expanded={false} onClick={() => setAdding(true)}>
+          {d.add}
+        </Button>
+      </div>
     )
   }
 
@@ -449,7 +480,7 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
       }
     >
       <div className="flex flex-col gap-5">
-        {svc.duckdb?.handoff && <p className="font-desc text-sm text-description">Ownership handoff: {svc.duckdb.handoff}. One database writer; old and new containers may overlap. Protocol changes are locked after deployment.</p>}
+        {svc.duckdb?.handoff && <p className="font-desc text-sm text-description">{svc.duckdb.handoff === 'evumi-lease-v1' ? d.leaseHandoff : d.fileHandoff}</p>}
         {field('mountPath', d.mountPath, d.mountPathHint)}
         <div role="radiogroup" aria-label={d.storage} className="grid gap-2 sm:grid-cols-2">
           {(['local', 'r2'] as const).map((s) => {
@@ -489,7 +520,10 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
             <Callout title={d.credentialsTitle}>{d.credentials('DUCKDB_S3_ACCESS_KEY_ID', 'DUCKDB_S3_SECRET_ACCESS_KEY')}</Callout>
           </>
         ) : (
-          <Callout tone="warn">{d.localWarn}</Callout>
+          <>
+            <Callout tone="warn">{d.localWarn}</Callout>
+            <Callout>{d.multiRegion}</Callout>
+          </>
         )}
       </div>
     </SettingsCard>

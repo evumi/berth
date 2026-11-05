@@ -24,6 +24,7 @@ import (
 	"github.com/evumi/berth/internal/debugsrv"
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/panel/agentsrv"
+	"github.com/evumi/berth/internal/panel/analytics"
 	"github.com/evumi/berth/internal/panel/api"
 	"github.com/evumi/berth/internal/panel/apitokens"
 	"github.com/evumi/berth/internal/panel/auth"
@@ -47,6 +48,7 @@ import (
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
+	"github.com/evumi/berth/internal/panel/outbound"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/previews"
@@ -478,6 +480,22 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	sched.SetReservationStore(db)
 	// P1: nodes not in the mesh yet get no work (their ports would not be reachable).
 	sched.SetExclude(func(id string) bool { return srv.Excluded(id) || !mn.mesh.Ready(id) })
+	// ---- service analytics (Evumi; owner: api/analytics) ----
+	analyticsSigner, err := box.IntegrationSigner(ctx, db.System(), time.Now)
+	if err != nil {
+		return fmt.Errorf("integration keys: %w", err)
+	}
+	analyticsCfg := analytics.Config{
+		Store:    db,
+		Box:      box,
+		Signer:   analyticsSigner,
+		Panel:    pu,
+		Outbound: outbound.Client(outbound.Options{Timeout: 30 * time.Second, NoRedirects: true}),
+		// Managed instances are reached through the ingress nodes routing already tracks.
+		Ingress: analytics.NewIngressClient(sched),
+	}
+	analyticsSvc := analytics.New(analyticsCfg)
+	// ---- end service analytics ----
 	resources := &capacity.Service{Store: db, Scheduler: sched}
 	// ---- east-west + multi-ingress routing (owner: orchestrator; eastwest.go) ----
 	passthrough, err := c.edge.passthrough(c.multi.headscaleURL)
@@ -609,7 +627,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return nil
 	}}
 	resourceMgr := &declresources.Manager{Store: db, Capabilities: capMgr, Storage: storageMgr}
-	orch, err := deploy.New(deploy.Config{ReconcileResources: resourceMgr.Reconcile, DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace,
+	orch, err := deploy.New(deploy.Config{ReconcileResources: resourceMgr.Reconcile,
+		// ---- object storage standbys (objectstorage owner) ----
+		PromoteStorage: storageMgr.NodeOffline, StorageReturned: storageMgr.NodeReturned,
+		// ---- end object storage standbys ----
+		DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace,
 		ExternalPolicy: extPolicy, LogKeep: c.deployLogKeep, LogMaxAge: time.Duration(c.deployLogDays) * 24 * time.Hour}, deps)
 	if err != nil {
 		return fmt.Errorf("orchestrator: %w", err)
@@ -621,6 +643,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	orch.SetStatusHook(feedback)
 	capMgr.Teardown, capMgr.Deploys = orch, orch
 	storageMgr.Teardown, storageMgr.Deploys = orch, orch
+	storageMgr.Routes = router // object storage standbys: a failover moves the storage hostnames
 	// D2: the project's hidden libSQL database (internal/panel/d2).
 	d2Mgr := &d2.Manager{Store: db, Databases: data.dbs, Teardown: orch, Deploys: orch,
 		Quota: func(ctx context.Context, os store.OrgStore, svc *core.Service) error {
@@ -815,6 +838,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Queues:          capMgr,
 		Cron:            cronMgr,
 		OAuth:           cliAuth, // panel-core: CLI sign-in
+		// ---- service analytics (owner: api/analytics) ----
+		Analytics:    analyticsSvc,
+		Integrations: analyticsSigner,
+		// ---- end service analytics ----
 	}))
 	mux.Handle(oauth.Path+"/", cliAuth.Handler()) // panel-core: CLI sign-in protocol endpoints
 	mux.Handle(gate.AuthorizePath, previewGate)
@@ -891,6 +918,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go moeMgr.Run(ctx)
 	go cliAuth.Run(ctx) // panel-core: purges expired CLI tokens
 	go pruneMetrics(ctx, db, log)
+	// ---- service analytics (owner: api/analytics) ----
+	go runAnalytics(ctx, analyticsSvc, router, db, log.With("component", "analytics"))
+	// ---- end service analytics ----
 	go func() { _ = prev.Run(ctx) }()
 	// ---- remote template catalog (owner: templates) ----
 	if c.templateCatalogURL != "" && c.templateCatalogURL != "off" {
@@ -988,6 +1018,38 @@ func pruneMetrics(ctx context.Context, db *sqlite.DB, log *slog.Logger) {
 		}
 	}
 }
+
+// ---- service analytics (owner: api/analytics) ----
+// runAnalytics refreshes Evumi connections that have not been used for a while (their refresh
+// tokens lapse after an idle window) and drops expired authorization transactions.
+func runAnalytics(ctx context.Context, svc *analytics.Service, routes analytics.Router, db *sqlite.DB, log *slog.Logger) {
+	refresh := time.NewTicker(6 * time.Hour)
+	defer refresh.Stop()
+	prune := time.NewTicker(time.Hour)
+	defer prune.Stop()
+	reconcile := time.NewTicker(time.Minute)
+	defer reconcile.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-refresh.C:
+			if err := svc.RefreshStale(ctx); err != nil {
+				log.Warn("refresh analytics connections", "err", err)
+			}
+		case <-reconcile.C:
+			if err := svc.ReconcileCollections(ctx, routes); err != nil {
+				log.Warn("reconcile analytics collection", "err", err)
+			}
+		case <-prune.C:
+			if err := db.System().DeleteExpiredAnalyticsAuthTx(ctx, time.Now()); err != nil {
+				log.Warn("prune analytics authorizations", "err", err)
+			}
+		}
+	}
+}
+
+// ---- end service analytics ----
 
 func acmeDirectory(v string) string {
 	switch v {

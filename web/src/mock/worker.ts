@@ -21,11 +21,10 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
   const revision = () => (++sequence).toString(16).padStart(64, '0')
   const now = () => new Date().toISOString()
   /** `app` copies a template's files in (like the panel): no preview environment, no repository. */
-  function create(org: string, project: string, source?: WorkerGitSource, database: WorkerDocument['database'] = 'sqlite', app?: WorkerFile[]): WorkerDocument {
+  function create(org: string, project: string, source?: WorkerGitSource, database: WorkerDocument['database'] = 'none', app?: WorkerFile[]): WorkerDocument {
     const existing = documents.get(project)
     if (existing) return existing
-    const remote = !!(source || app) && database === 'libsql'
-    const service: Service = { ...F.services[0]!, id: `svc_functions_${project}`, org_id: org, project_id: project, name: 'functions', slug: 'functions', source: { type: 'worker', ...source }, port: 3000, replicas: 1, stateful: database !== 'none' && !remote, strategy: 'recreate', volumes: database === 'none' || remote ? [] : [{ name: 'data', mount_path: '/data' }], created_at: now() }
+    const service: Service = { ...F.services[0]!, id: `svc_functions_${project}`, org_id: org, project_id: project, name: 'functions', slug: 'functions', source: { type: 'worker', ...source }, port: 3000, replicas: 1, stateful: false, strategy: 'bluegreen' as const, volumes: [], created_at: now() }
     F.services.push(service)
     if (!app && !F.environments.some((e) => e.project_id === project && e.kind === 'preview' && e.name === 'preview' && e.status === 'active')) F.environments.push({ id: `env_functions_${project}`, org_id: org, project_id: project, kind: 'preview', name: 'preview', status: 'active', created_at: now() })
     const doc: WorkerDocument = { mode: app ? 'app' : source ? 'git' : 'inline', service: { ...service, environments: [] }, revision: revision(), files: app ? app.map((f) => ({ ...f })) : [{ path: 'functions/hello.ts', content: functionTemplate }, { path: 'lib/greeting.ts', content: 'export const greeting = "Hello from Berth"\n' }], dependencies: {}, database }
@@ -36,6 +35,7 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
   }
   if (['app', 'app-format'].includes(flag('worker', 'off'))) {
     const doc = create('org_harbor', 'prj_shop', undefined, 'libsql', flag('worker', 'off') === 'app-format' ? compactAppFiles : blogAppFiles)
+    enableD2('prj_shop', doc.service.id)
     const production = F.environments.find((e) => e.project_id === 'prj_shop' && e.kind === 'production')!
     F.deployments.unshift({ id: 'dep_functions_app', org_id: 'org_harbor', project_id: 'prj_shop', service_id: doc.service.id, environment_id: production.id, status: 'live', trigger: 'manual', commit_sha: doc.revision, image: 'berth/functions:mock', created_at: now() })
   } else if (flag('worker', 'off') !== 'off') {
@@ -48,8 +48,8 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
       versions.set('prj_shop', [current, { ...sourceOf(current), revision: 'a'.repeat(64), created_at: '2026-10-27T08:00:00Z', files: [{ path: 'functions/hello.ts', content: 'export const GET = () => ({ ok: true })\n' }, ...current.files.slice(1)] }])
     }
     if (scenario.startsWith('compare')) {
-      const old: WorkerVersion = { database: 'sqlite', dependencies: {}, revision: 'a'.repeat(64), created_at: '2026-10-27T08:00:00Z', files: [{ path: 'functions/hello.ts', content: 'export const GET = () => ({ message: "published before" })\n' }, { path: 'lib/legacy.js', content: 'export const legacy = true\n' }, { path: 'lib/settings.json', content: '{"enabled":false}\n' }] }
-      const published: WorkerVersion = { database: 'sqlite', dependencies: { zod: '^4.0.0' }, revision: 'b'.repeat(64), created_at: '2026-10-27T09:00:00Z', files: [{ path: 'functions/hello.ts', content: 'export const GET = () => ({ message: "published after" })\n' }, { path: 'lib/new.js', content: 'export const added = "new module"\n' }, { path: 'lib/settings.json', content: '{"enabled":true,"retries":2}\n' }] }
+      const old: WorkerVersion = { database: 'none', dependencies: {}, revision: 'a'.repeat(64), created_at: '2026-10-27T08:00:00Z', files: [{ path: 'functions/hello.ts', content: 'export const GET = () => ({ message: "published before" })\n' }, { path: 'lib/legacy.js', content: 'export const legacy = true\n' }, { path: 'lib/settings.json', content: '{"enabled":false}\n' }] }
+      const published: WorkerVersion = { database: 'none', dependencies: { zod: '^4.0.0' }, revision: 'b'.repeat(64), created_at: '2026-10-27T09:00:00Z', files: [{ path: 'functions/hello.ts', content: 'export const GET = () => ({ message: "published after" })\n' }, { path: 'lib/new.js', content: 'export const added = "new module"\n' }, { path: 'lib/settings.json', content: '{"enabled":true,"retries":2}\n' }] }
       const latest: WorkerVersion = { ...sourceOf(published), revision: 'c'.repeat(64), created_at: '2026-10-27T11:00:00Z', dependencies: { nanoid: '^5.0.0' }, files: [{ path: 'functions/hello.ts', content: 'export const GET = () => ({ message: "saved draft should not appear in published diff" })\n' }, ...published.files.slice(1)] }
       Object.assign(doc, sourceOf(latest), { revision: latest.revision })
       versions.set('prj_shop', [latest, published, ...(scenario === 'compare-missing' ? [] : [old])])
@@ -107,5 +107,5 @@ export function installWorkerMock({ on, json, err, role, flag }: Hooks) {
     if (!F.deployments.some((d) => d.service_id === doc!.service.id && d.environment_id === b.environment_id && d.status === 'live')) return err(409, 'not_ready', 'Publish the Worker first')
     return json(200, { status: 200, duration_ms: 12, truncated: false, body: JSON.stringify({ message: 'Hello from Berth', method: b.method, path: b.path, body: b.body }) })
   })
-  return { create }
+  return { create, documentOf: (project: string) => documents.get(project) }
 }

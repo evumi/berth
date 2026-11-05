@@ -36,6 +36,9 @@ import (
 // aliasRe matches a member alias (databases.MemberAlias): slug "--m" ordinal.
 var aliasRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?--m[0-9]{1,2}$`)
 
+// jwtRe matches a compact JWT (libSQL probe token).
+var jwtRe = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+
 // gtidRe matches the characters of a GTID set (uuid:interval[:interval],...); validate bounds
 // its length.
 var gtidRe = regexp.MustCompile(`^[0-9a-fA-F:,\- \n]*$`)
@@ -194,6 +197,13 @@ func validate(q *agentpb.DatabaseControl) error {
 			return errors.New("invalid member")
 		}
 	}
+	if q.GetKind() == "libsql" && q.GetOp() == "probe" {
+		// Position carries the panel's short-lived database token (libsqlProbeScript).
+		if p := q.GetPosition(); len(p) > 4096 || !jwtRe.MatchString(p) {
+			return errors.New("invalid token")
+		}
+		return nil
+	}
 	if q.GetOp() == "external_tls_rotate" {
 		// Position carries a JSON file list (rotateFiles), not a GTID set; rotateFiles itself
 		// re-validates every file's path and size with docker.ValidateFiles.
@@ -231,6 +241,8 @@ func plan(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 		return planRedis(q, env)
 	case "mongodb":
 		return planMongo(q)
+	case "libsql":
+		return planLibSQL(q, env)
 	}
 	return nil, errors.New("unsupported database engine")
 }
@@ -635,6 +647,127 @@ func parseJSON(out []byte) (*agentpb.DatabaseControlResult, error) {
 		return nil, errors.New("unexpected status output")
 	}
 	return &agentpb.DatabaseControlResult{Role: v.Role, Ready: v.Ready, Lag: v.Lag, Position: v.Position}, nil
+}
+
+// ---------- libSQL (sqld) ----------
+
+// libsqlHTTP sends one HTTP/1.0 request to a loopback port of the container and prints the
+// response: the image has bash but no HTTP client. The script is constant; port, method, body
+// and path are its positional arguments, and every one of them is a constant of this file.
+const libsqlHTTP = `exec 3<>/dev/tcp/127.0.0.1/"$1"
+printf '%s %s HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s' "$2" "$4" "${#3}" "$3" >&3
+cat <&3`
+
+// libsqlProbeScript sends a write transaction that is rolled back (BEGIN IMMEDIATE, ROLLBACK)
+// through the replica's own HTTP API with the panel's short-lived token from $T: a replica
+// forwards it to the primary over the replication link, so an answer means that link works. A
+// TCP connect is no evidence: a connection to a primary cut off from the network stays open for
+// minutes. The token travels in the environment, never argv.
+const libsqlProbeScript = `exec 3<>/dev/tcp/127.0.0.1/8080
+b='{"requests":[{"type":"execute","stmt":{"sql":"BEGIN IMMEDIATE"}},{"type":"execute","stmt":{"sql":"ROLLBACK"}},{"type":"close"}]}'
+printf 'POST /v2/pipeline HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s' "$T" "${#b}" "$b" >&3
+timeout 5 cat <&3 || true`
+
+// libsqlAdminPort must match databases.LibSQLAdminAddr (loopback only).
+const libsqlAdminPort = "9090"
+
+const (
+	libsqlStats       = "/v1/namespaces/default/stats"
+	libsqlConfig      = "/v1/namespaces/default/config"
+	libsqlBlockReason = "berth switchover"
+	libsqlBlock       = `{"block_reads":false,"block_writes":true,"block_reason":"` + libsqlBlockReason + `"}`
+	libsqlUnblock     = `{"block_reads":false,"block_writes":false}`
+	libsqlAdminWait   = 10 * time.Second
+)
+
+func libsqlAdmin(method, path, body string) step {
+	return step{argv: []string{"bash", "-c", libsqlHTTP, "_", libsqlAdminPort, method, body, path}, timeout: libsqlAdminWait,
+		check: func(out []byte) error {
+			_, err := httpBody(out)
+			return err
+		}}
+}
+
+// httpBody returns the body of a 2xx response.
+func httpBody(out []byte) ([]byte, error) {
+	head, body, ok := bytes.Cut(out, []byte("\r\n\r\n"))
+	if !ok {
+		return nil, errors.New("unexpected admin response")
+	}
+	line, _, _ := bytes.Cut(head, []byte("\r\n"))
+	f := strings.Fields(string(line))
+	if len(f) < 2 || !strings.HasPrefix(f[0], "HTTP/") || len(f[1]) != 3 || f[1][0] != '2' {
+		return nil, errors.New("admin request refused")
+	}
+	return body, nil
+}
+
+// planLibSQL: the role is the one the panel started the member with (BERTH_ROLE in the
+// container's environment; sqld does not report it), the position is the namespace's
+// replication index, and fencing blocks writes on the primary, including those its replicas
+// forward (sqld does not persist the block: a restart lifts it).
+func planLibSQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
+	role := env["BERTH_ROLE"]
+	if role != "primary" && role != "replica" {
+		return nil, errors.New("not a replicated libSQL member")
+	}
+	stats := step{argv: []string{"bash", "-c", libsqlHTTP, "_", libsqlAdminPort, "GET", "", libsqlStats}, timeout: libsqlAdminWait}
+	parse := func(out []byte) (*agentpb.DatabaseControlResult, error) { return parseLibSQLStatus(role, out) }
+	switch q.GetOp() {
+	case "status":
+		return &op{steps: []step{stats}, parse: parse}, nil
+	case "fence":
+		if role != "primary" {
+			return nil, errors.New("only the primary is fenced")
+		}
+		return &op{steps: []step{libsqlAdmin("POST", libsqlConfig, libsqlBlock), stats}, parse: parse}, nil
+	case "unfence":
+		return &op{steps: []step{libsqlAdmin("POST", libsqlConfig, libsqlUnblock)}}, nil
+	case "probe":
+		if role != "replica" {
+			return nil, errors.New("only a replica is probed")
+		}
+		probe := step{argv: []string{"bash", "-c", libsqlProbeScript}, env: []string{"T=" + q.GetPosition()}, timeout: libsqlAdminWait}
+		return &op{steps: []step{probe}, parse: func(out []byte) (*agentpb.DatabaseControlResult, error) {
+			return &agentpb.DatabaseControlResult{Role: role, Ready: libsqlReachedPrimary(out)}, nil
+		}}, nil
+	}
+	return nil, unsupported(q)
+}
+
+// libsqlReachedPrimary reads libsqlProbeScript's output: the primary answered the forwarded
+// transaction, or refused it because a switchover fenced it (its block reason is ours). Any
+// other outcome (no answer, a local error) is not evidence that the primary is alive.
+func libsqlReachedPrimary(out []byte) bool {
+	body, err := httpBody(out)
+	if err != nil {
+		return false
+	}
+	if bytes.Contains(body, []byte(libsqlBlockReason)) {
+		return true
+	}
+	var v struct {
+		Results []struct {
+			Type string `json:"type"`
+		} `json:"results"`
+	}
+	return json.Unmarshal(body, &v) == nil && len(v.Results) >= 2 && v.Results[0].Type == "ok" && v.Results[1].Type == "ok"
+}
+
+// parseLibSQLStatus reads the stats response. Ready means the member answers: sqld does not
+// report the state of its replication stream (probe tests the link to the primary).
+func parseLibSQLStatus(role string, out []byte) (*agentpb.DatabaseControlResult, error) {
+	body, err := httpBody(out)
+	if err != nil {
+		return nil, err
+	}
+	var v struct {
+		ReplicationIndex *uint64 `json:"replication_index"`
+	}
+	if err := json.Unmarshal(body, &v); err != nil || v.ReplicationIndex == nil {
+		return nil, errors.New("unexpected status output")
+	}
+	return &agentpb.DatabaseControlResult{Role: role, Ready: true, Position: strconv.FormatUint(*v.ReplicationIndex, 10)}, nil
 }
 
 // ---------- database external access TLS ----------

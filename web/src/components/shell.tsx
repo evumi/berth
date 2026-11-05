@@ -9,6 +9,7 @@ import {
   Puzzle,
   Archive,
   Cable,
+  ChartColumn,
   ChartNoAxesCombined,
   Globe,
   LayoutDashboard,
@@ -579,6 +580,7 @@ function useOrgTabs(org: string): TabItem[] {
       { to: '/o/$org/settings/git', label: t.github.settingsTitle, icon: GitPullRequest, nested: true },
       { to: '/o/$org/settings/notifications', label: t.orgSettings.tabs.notifications, icon: Monitor, nested: true },
       { to: '/o/$org/settings/backups', label: t.orgSettings.tabs.backups, icon: Archive, nested: true },
+      { to: '/o/$org/settings/analytics', label: t.orgSettings.tabs.analytics, icon: ChartColumn, nested: true },
     )
   // GET /orgs/{org}/https needs member, not viewer (docs/API.md "Organization HTTPS certificates").
   if (role !== 'viewer') items.push({ to: '/o/$org/settings/https', label: t.orgSettings.tabs.https, icon: ShieldCheck, nested: true })
@@ -749,11 +751,12 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
   )
 }
 
-const TAB_ICONS = { overview: LayoutDashboard, deployments: Rocket, logs: ScrollText, functions: Braces, terminal: Terminal, connection: Cable, data: Database, variables: SlidersHorizontal, domains: Globe, backups: Archive, metrics: ChartNoAxesCombined, settings: Settings }
+const TAB_ICONS = { overview: LayoutDashboard, deployments: Rocket, logs: ScrollText, functions: Braces, terminal: Terminal, connection: Cable, data: Database, variables: SlidersHorizontal, domains: Globe, backups: Archive, metrics: ChartNoAxesCombined, analytics: ChartColumn, settings: Settings }
 
 const ALL_TABS = [
   { to: '/o/$org/services/$service', key: 'overview', exact: true },
   { to: '/o/$org/services/$service/deployments', key: 'deployments' },
+  { to: '/o/$org/services/$service/analytics', key: 'analytics', app: true },
   { to: '/o/$org/services/$service/logs', key: 'logs' },
   { to: '/o/$org/projects/$project/functions', key: 'functions', worker: true },
   // Viewers never get a terminal; members see the tab and why it may be off for them.

@@ -242,7 +242,7 @@ func (o *Orchestrator) planOffline(ctx context.Context, nodeID string) ([]*offli
 		if err != nil {
 			return nil, nil, fmt.Errorf("load volume pin: %w", err)
 		}
-		if pin == "" && databases.IsCluster(svc) {
+		if pin == "" && databases.Replicated(svc) {
 			members, err := os.DBMembers(ctx, svc.ID, sc.EnvironmentID)
 			if err != nil {
 				return nil, nil, err
@@ -306,7 +306,7 @@ func (o *Orchestrator) offlineBlocker(ctx context.Context, j *offlineJob) (strin
 	if j.svc.Platform == core.PlatformStorage {
 		return "managed object storage requires its replication migration workflow; move it explicitly", nil
 	}
-	if databases.IsCluster(j.svc) {
+	if databases.Replicated(j.svc) {
 		members, err := o.store.Org(j.org).DBMembers(ctx, j.svc.ID, j.env)
 		if err != nil {
 			return "", err
@@ -394,7 +394,7 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		return
 	}
 	var prevMembers []core.DBMember
-	if databases.IsCluster(j.svc) {
+	if databases.Replicated(j.svc) {
 		prevMembers, err = os.DBMembers(ctx, j.svc.ID, j.env)
 		if err != nil || len(prevMembers) > 1 || j.svc.Replicas > 1 {
 			fail("replicated database membership changed; retry after reconciling it")

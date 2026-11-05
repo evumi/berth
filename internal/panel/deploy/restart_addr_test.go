@@ -152,3 +152,45 @@ func TestHelloWithSameAddressRestoresOtherIngress(t *testing.T) {
 		})
 	}
 }
+
+// An extra port that Docker restarted onto another host port moves with the instance (the
+// service address need not change); a port the panel never recorded is not adopted.
+func TestStartEventFollowsMovedExtraPort(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.service("svc_xp", nil)
+	d := e.queue("svc_xp", nil)
+	e.wait(d.ID, core.DeployLive)
+	inst := e.instances(d.ID)[0]
+	if err := e.st.Org(inst.OrgID).UpdateInstanceExtraBackends(t.Context(), inst.ID, map[int]string{5001: "127.0.0.1:41001"}); err != nil {
+		t.Fatal(err)
+	}
+	ev := func(extra map[int32]string) {
+		e.o.OnEvent("node1", &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start",
+			BackendAddr: inst.BackendAddr, ExtraBackendAddrs: extra})
+	}
+	ev(map[int32]string{5001: "127.0.0.1:41001", 6000: "127.0.0.1:41002"})
+	if x := e.instances(d.ID)[0].ExtraBackends; len(x) != 1 || x[5001] != "127.0.0.1:41001" {
+		t.Fatalf("unrecorded port adopted: %v", x)
+	}
+	ev(map[int32]string{5001: "127.0.0.1:41003"})
+	got := e.instances(d.ID)[0]
+	if got.ExtraBackends[5001] != "127.0.0.1:41003" || got.BackendAddr != inst.BackendAddr {
+		t.Fatalf("after restart: %+v", got)
+	}
+}
+
+func TestMovedExtra(t *testing.T) {
+	stored := map[int]string{5001: "a:1"}
+	if _, ok := movedExtra(stored, nil); ok {
+		t.Fatal("nothing reported, moved")
+	}
+	if _, ok := movedExtra(stored, map[int32]string{5001: "a:1"}); ok {
+		t.Fatal("same address, moved")
+	}
+	if _, ok := movedExtra(nil, map[int32]string{5001: "a:2"}); ok {
+		t.Fatal("unrecorded port adopted")
+	}
+	if x, ok := movedExtra(stored, map[int32]string{5001: "a:2"}); !ok || x[5001] != "a:2" || stored[5001] != "a:1" {
+		t.Fatalf("moved %v %v, stored %v", x, ok, stored)
+	}
+}

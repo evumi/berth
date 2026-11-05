@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -202,5 +203,31 @@ func TestReadTrustedProxiesFile(t *testing.T) {
 	want := []string{"10.0.0.0/8", "192.168.0.0/16"}
 	if !equalStrings(got, want) {
 		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+func TestGlobalClientIPPolicy(t *testing.T) {
+	policy := core.WAFClientIP{Mode: "custom", Header: "X-Forwarded-For", TrustedCIDRs: []string{"10.0.0.0/8"}}
+	b, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &agentpb.ApplyRoutes{ClientIpPolicy: b}
+	if err := validateRouteClientIP(req); err != nil {
+		t.Fatal(err)
+	}
+	if got := clientIPFromRoutes(req); !reflect.DeepEqual(got, policy) {
+		t.Fatalf("got %#v", got)
+	}
+	if got := deriveTrustedProxies(clientIPFromRoutes(req)); !reflect.DeepEqual(got, []string{"10.0.0.0/8"}) {
+		t.Fatal(got)
+	}
+	req.ClientIpPolicy = []byte(`{"mode":"invalid"}`)
+	if validateRouteClientIP(req) == nil {
+		t.Fatal("invalid policy accepted")
+	}
+	req.ClientIpPolicy = nil
+	if validateRouteClientIP(req) != nil {
+		t.Fatal("legacy route rejected")
 	}
 }

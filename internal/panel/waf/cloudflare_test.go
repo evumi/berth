@@ -111,6 +111,21 @@ func TestRefreshRangesAcceptsModestChange(t *testing.T) {
 	}
 }
 
+func TestSyncRefreshesRangesWhenWAFDisabled(t *testing.T) {
+	full := defaultRanges().CIDRs
+	tr := &fakeCloudflareTransport{status: 200, body: rangesDoc(full[:13], full[15:])}
+	routes := &fakeRoutes{}
+	m := newTestManager(t, tr, routes)
+	m.sync(context.Background())
+	if tr.calls != 1 || routes.called != 1 {
+		t.Fatalf("fetches = %d, route refreshes = %d; want one each", tr.calls, routes.called)
+	}
+	out, err := m.EdgeInput(context.Background(), nil)
+	if err != nil || out.ClientIPPolicy == nil || len(out.ClientIPPolicy.TrustedCIDRs) != 20 {
+		t.Fatalf("updated policy = %+v, error = %v", out, err)
+	}
+}
+
 // The route refresh after a successful fetch must run under its own context, not the fetch's
 // short (10 s) deadline: route refresh can legitimately take longer, touching every domain.
 func TestRefreshRangesRouteRefreshHasItsOwnDeadline(t *testing.T) {

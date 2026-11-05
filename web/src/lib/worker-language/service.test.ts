@@ -95,7 +95,7 @@ import { openLibSQLDocumentStore } from '@evumi/berth/documents/libsql'
 const handlers: Handlers = { scheduled(controller) { console.log(controller.name) } }
 const hooks: WorkerLifecycle = { onStart(runtime) { runtime.state.set('started', runtime.startedAt) } }
 export async function GET(ctx: FunctionContext) {
-  const db = await openBunDocumentStore(Bun.env.BERTH_SQLITE_PATH ?? '/data/worker.sqlite')
+  const db = await openBunDocumentStore(':memory:')
   const remote = await openLibSQLDocumentStore({ url: Bun.env.LIBSQL_URL!, authToken: Bun.env.LIBSQL_AUTH_TOKEN })
   const items = remote.collection<{ title: string }>('items')
   await items.insertOne({ title: 123 })

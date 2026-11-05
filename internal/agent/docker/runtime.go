@@ -174,10 +174,11 @@ func (r *Runtime) ListManaged(ctx context.Context) ([]*agentpb.RunningContainer,
 	out := make([]*agentpb.RunningContainer, 0, len(res.Items))
 	for _, c := range res.Items {
 		out = append(out, &agentpb.RunningContainer{
-			InstanceId:  c.Labels[LabelInstance],
-			ContainerId: c.ID,
-			State:       string(c.State),
-			BackendAddr: BackendAddrOf(c, r.backendIP),
+			InstanceId:        c.Labels[LabelInstance],
+			ContainerId:       c.ID,
+			State:             string(c.State),
+			BackendAddr:       BackendAddrOf(c, r.backendIP),
+			ExtraBackendAddrs: ExtraAddrsOf(c, r.backendIP),
 		})
 	}
 	return out, nil
@@ -187,8 +188,9 @@ func (r *Runtime) ListManaged(ctx context.Context) ([]*agentpb.RunningContainer,
 // when it has none. External (database) ports are never the backend.
 func BackendAddrOf(c container.Summary, backendIP netip.Addr) string {
 	ext := externalHostPorts(c.Labels)
+	extra := extraPortSet(c.Labels)
 	for _, p := range c.Ports {
-		if ext[strconv.Itoa(int(p.PublicPort))] {
+		if ext[strconv.Itoa(int(p.PublicPort))] || extra[int32(p.PrivatePort)] {
 			continue
 		}
 		if p.PublicPort != 0 && p.Type == "tcp" && (p.IP == backendIP || !p.IP.IsValid()) {
@@ -314,13 +316,13 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		created := false
 		release := func() {}
 		if id == "" {
-			var port uint16
+			var ports []uint16
 			if req.GetContainerPort() > 0 {
-				if port, release, err = r.pickBackendPort(ctx); err != nil {
+				if ports, release, err = r.pickBackendPorts(ctx, 1+len(req.GetExtraPorts())); err != nil {
 					return nil, err
 				}
 			}
-			id, created, err = r.createInstance(ctx, req, runtime, port)
+			id, created, err = r.createInstance(ctx, req, runtime, ports)
 			if err != nil {
 				release()
 				return nil, err
@@ -349,8 +351,10 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 			return nil, fmt.Errorf("inspect container: %w", err)
 		}
 		if addr, ok := backendAddr(ins.Container, req.GetContainerPort(), r.backendIP); ok {
-			return &agentpb.RunContainerResult{ContainerId: id, BackendAddr: addr,
-				ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts())}, nil
+			if extra, ok := extraBackendAddrs(ins.Container, req.GetExtraPorts(), r.backendIP); ok {
+				return &agentpb.RunContainerResult{ContainerId: id, BackendAddr: addr, ExtraBackendAddrs: extra,
+					ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts())}, nil
+			}
 		}
 		if st := ins.Container.State; st != nil && !st.Running && !st.Restarting {
 			return nil, fmt.Errorf("container exited during start (exit code %d)", st.ExitCode)
@@ -366,9 +370,10 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 	}
 }
 
-// createInstance creates the container of req (hostPort: its fixed backend port, 0 for
-// Docker's pick). created is false when a container of the instance already had the name.
-func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer, runtime string, hostPort uint16) (id string, created bool, err error) {
+// createInstance creates the container of req (hostPorts: its fixed backend port, then one per
+// extra port; empty or 0 for Docker's pick). created is false when a container of the instance
+// already had the name.
+func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer, runtime string, hostPorts []uint16) (id string, created bool, err error) {
 	org := req.GetLabels()[LabelOrg]
 	unlockImg := r.pulls.lockImage(req.GetImage())
 	defer unlockImg() // held through create, so the tag checked is the tag created from
@@ -380,7 +385,11 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 		return "", false, err
 	}
 	opts := createOptions(req, r.backendIP, runtime)
-	pinBackendPort(&opts, req.GetContainerPort(), hostPort)
+	for i, cp := range append([]int32{req.GetContainerPort()}, req.GetExtraPorts()...) {
+		if i < len(hostPorts) {
+			pinBackendPort(&opts, cp, hostPorts[i])
+		}
+	}
 	for k, v := range r.extra {
 		opts.Config.Labels[k] = v
 	}

@@ -219,21 +219,42 @@ func (o *Orchestrator) failoverNow(ctx context.Context, nodeID string) error {
 	if n == nil || err != nil {
 		return err
 	}
-	// Without another worker the redeploys would wait in the queue and then rerun on this node
-	// once it is back, so the run waits until a worker is online.
-	if _, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true}); err != nil {
-		return fmt.Errorf("pick a worker: %w", err)
-	}
 	live, err := o.store.System().AllLiveInstances(ctx)
 	if err != nil {
 		return fmt.Errorf("load instances: %w", err)
+	}
+	// Promotion needs no worker: replicas already run on other nodes.
+	promoted := o.promoteRedisPrimaries(ctx, nodeID, live)
+	if promoted != nil && !errors.Is(promoted, errFailoverPending) {
+		o.log.Warn("redis failover failed; retrying", "node", nodeID, "err", promoted)
+	}
+	if err := o.promoteLibSQLPrimaries(ctx, nodeID, live); err != nil {
+		if !errors.Is(err, errFailoverPending) {
+			o.log.Warn("libsql failover failed; retrying", "node", nodeID, "err", err)
+		}
+		promoted = errors.Join(promoted, err)
+	}
+	// Storage standbys already run elsewhere too; volumes are never moved.
+	if o.cfg.PromoteStorage != nil {
+		if err := o.cfg.PromoteStorage(ctx, nodeID); err != nil {
+			o.log.Warn("object storage failover failed; retrying", "node", nodeID, "err", err)
+			promoted = errors.Join(promoted, err)
+		}
+	}
+	// Without another worker the redeploys would wait in the queue and then rerun on this node
+	// once it is back, so the run waits until a worker is online.
+	if _, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true}); err != nil {
+		return errors.Join(fmt.Errorf("pick a worker: %w", err), promoted)
 	}
 	// The node may have reconnected while the instances were read.
 	if n, err = o.offlineNode(ctx, nodeID); n == nil || err != nil {
 		return err
 	}
 	o.log.Warn("node offline past the grace period; moving its services", "node", nodeID, "grace", o.cfg.OfflineGrace)
-	return o.queueFailover(ctx, n, live)
+	if err := o.queueFailover(ctx, n, live); err != nil {
+		return err
+	}
+	return promoted
 }
 
 // offlineNode returns the node while it is out of contact; nil when it is online or was removed.
@@ -277,7 +298,7 @@ func (o *Orchestrator) queueFailover(ctx context.Context, n *core.Node, live []c
 		if err != nil {
 			return fmt.Errorf("load service %s: %w", i.ServiceID, err)
 		}
-		if svc.Deleting || len(svc.Volumes) > 0 || databases.IsCluster(svc) {
+		if svc.Deleting || len(svc.Volumes) > 0 || databases.Replicated(svc) {
 			continue
 		}
 		env, err := os.Environment(ctx, i.EnvironmentID)
@@ -381,6 +402,11 @@ func movedSince(ctx context.Context, os store.OrgStore, svcID, envID, failedNode
 // the branch head, when that image can run anywhere (pulled from a registry). Images that exist
 // only in one node's Docker store (P0 local builds) are rebuilt, from the live commit (not the
 // branch head) so the move does not change the version.
+// KeepImage is keepImage for redeploys queued outside the orchestrator.
+func (o *Orchestrator) KeepImage(ctx context.Context, os store.OrgStore, d *core.Deployment) {
+	o.keepImage(ctx, os, d)
+}
+
 func (o *Orchestrator) keepImage(ctx context.Context, os store.OrgStore, d *core.Deployment) {
 	live, err := os.LiveDeployment(ctx, d.ServiceID, d.EnvironmentID)
 	if err != nil || live.Image == "" {

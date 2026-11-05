@@ -1,5 +1,5 @@
 import { capabilityScope } from './capability-scope'
-import type { D2View } from '@/lib/types'
+import type { D2View, Service } from '@/lib/types'
 import * as F from './fixtures'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
@@ -19,10 +19,25 @@ function d2State(project: string) {
   return state.get(project)!
 }
 
+/** Like the panel: enabling D2 creates the project's visible "D2" database service once. */
+function ensureD2Service(projectId: string) {
+  const project = F.projects.find((p) => p.id === projectId)
+  if (!project || F.services.some((x) => x.project_id === projectId && x.d2)) return
+  const svc: Service = {
+    ...F.services[0]!, id: `svc_d2_${projectId}`, org_id: project.org_id, project_id: projectId, name: 'D2', slug: `berth-d2-${projectId.slice(-8)}`, d2: true,
+    source: { type: 'database', database_kind: 'libsql', database_version: '0.24', image: 'ghcr.io/tursodatabase/libsql-server:v0.24.33' },
+    port: 8080, public: false, replicas: 1, strategy: 'recreate', stateful: true, volumes: [{ name: 'data', mount_path: '/var/lib/sqld' }], command: undefined, created_at: new Date().toISOString(),
+  }
+  delete svc.volume_overlap
+  delete svc.duckdb
+  F.services.push(svc)
+}
+
 /** Turns D2 on for a project, optionally connecting one of its services. */
 export function enableD2(projectId: string, bindServiceId?: string) {
   const s = d2State(projectId)
   s.enabled = true
+  ensureD2Service(projectId)
   if (bindServiceId && !s.bindings.includes(bindServiceId)) s.bindings.push(bindServiceId)
 }
 
@@ -65,6 +80,7 @@ export function installD2Mock({ on, json, err, role, flag }: Hooks) {
     const s = d2State(m[2]!)
     s.enabled = b.enabled
     if (!b.enabled) s.bindings = []
+    else ensureD2Service(m[2]!)
     return json(200, view(m, env.id))
   })
   on('POST', `${base}/bindings`, (m, b, url) => {

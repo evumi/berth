@@ -29,6 +29,13 @@ type Connected interface {
 	ConnectedNodes() []string
 }
 
+// ExtraPortsSupport reports whether a node's connected agent understands
+// ProxiedService.extra_ports (agentsrv.Registry). When Connected does not implement it, every
+// agent is taken to.
+type ExtraPortsSupport interface {
+	SupportsExtraPorts(nodeID string) bool
+}
+
 // Config tunes the Manager. Zero values get the defaults noted.
 type Config struct {
 	Debounce    time.Duration // quiet time before a triggered sync (default 250 ms)
@@ -63,12 +70,43 @@ type Manager struct {
 
 	sentMu sync.Mutex
 	sent   map[string]sentState
+	warned map[string]bool // nodes warned about an agent without extra ports (under sentMu)
 }
 
 type sentState struct {
 	hash    string
 	version string
 	acked   bool
+}
+
+// forAgent drops the extra ports of envs for a node whose agent would ignore them (one rolled
+// back to an older binary), so its proxies are what it can serve, and warns once that D2
+// members there cannot replicate across nodes. Called with sentMu held.
+func (m *Manager) forAgent(nodeID string, envs []*agentpb.EnvProxy) []*agentpb.EnvProxy {
+	caps, ok := m.nodes.(ExtraPortsSupport)
+	if !ok || caps.SupportsExtraPorts(nodeID) {
+		delete(m.warned, nodeID)
+		return envs
+	}
+	var out []*agentpb.EnvProxy
+	stripped := false
+	for _, e := range envs {
+		c := proto.Clone(e).(*agentpb.EnvProxy)
+		for _, s := range c.GetServices() {
+			if len(s.GetExtraPorts()) > 0 {
+				s.ExtraPorts, stripped = nil, true
+			}
+		}
+		out = append(out, c)
+	}
+	if stripped && !m.warned[nodeID] {
+		if m.warned == nil {
+			m.warned = map[string]bool{}
+		}
+		m.warned[nodeID] = true
+		m.cfg.Log.Warn("the node's agent does not forward extra ports: D2 members there cannot replicate across nodes until it is upgraded", "node", nodeID)
+	}
+	return out
 }
 
 // New builds a Manager; call Run to start the loop.
@@ -261,7 +299,7 @@ func (m *Manager) sync(ctx context.Context, only string) error {
 	sort.Strings(ids)
 	m.sentMu.Lock()
 	for _, id := range ids {
-		envs := sets[id]
+		envs := m.forAgent(id, sets[id])
 		h, err := hashSet(envs)
 		if err != nil {
 			m.sentMu.Unlock()

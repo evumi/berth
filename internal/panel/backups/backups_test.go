@@ -294,21 +294,32 @@ func TestCrossTenant(t *testing.T) {
 }
 
 // A replicated database is dumped on a replica (never on a proxy), or on the primary when no
-// replica runs.
+// replica runs on a connected node.
 func TestRunOnReplica(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
-		name     string
-		replica  core.InstanceState
-		wantNode string
+		name       string
+		replica    core.InstanceState
+		replicaOff bool
+		wantNode   string
 	}{
-		{"replica", core.InstanceHealthy, "nod_m1"},
-		{"no ready replica", core.InstanceDraining, "nod_m0"},
+		{"replica", core.InstanceHealthy, false, "nod_m1"},
+		{"no ready replica", core.InstanceDraining, false, "nod_m0"},
+		{"replica node offline", core.InstanceHealthy, true, "nod_m0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := setup(t)
 			e.target(t)
 			os := e.ms.Org(e.org)
+			for _, n := range []string{"nod_m0", "nod_m1", "nod_proxy"} {
+				st := core.NodeOnline
+				if n == "nod_m1" && tc.replicaOff {
+					st = core.NodeOffline
+				}
+				if err := e.ms.System().UpsertNode(ctx, &core.Node{ID: n, Name: n, Status: st}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			d := &core.Deployment{ID: ids.New(ids.Deployment), ServiceID: e.db.ID, EnvironmentID: e.prod.ID, Status: core.DeployLive}
 			_ = os.CreateDeployment(ctx, d)
 			for _, in := range []struct {

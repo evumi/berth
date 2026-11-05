@@ -33,6 +33,7 @@ type ObjectStorage interface {
 	AddReplica(context.Context, string, string, string, objectstorage.ReplicaInput, string) (*objectstorage.Replica, error)
 	SyncNow(context.Context, string, string, string, string) error
 	RemoveReplica(context.Context, string, string, string, string, bool) error
+	SetStandbys(context.Context, string, string, []string, string) (*objectstorage.View, error)
 }
 
 func (s *server) storageRoutes(r chi.Router) {
@@ -58,6 +59,8 @@ func (s *server) storageRoutes(r chi.Router) {
 	r.With(member).Delete(base+"/domains/{domain}", s.deleteStorageDomain)
 	r.With(member).Post(base+"/domains/{domain}/dns-check", s.checkStorageDomainDNS)
 	r.With(member).Put(base+"/endpoint", s.setStorageEndpoint)
+	// Standbys add services on other nodes and restart the primary: owners decide.
+	r.With(s.mw.RequireRole(core.RoleOwner)).Put(base+"/standbys", s.putStorageStandbys)
 }
 func (s *server) storageScope(w http.ResponseWriter, r *http.Request) (org, project, env string, ok bool) {
 	org = s.org(r).OrgID()
@@ -490,4 +493,27 @@ func (s *server) checkStorageDomainDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeError(w, r, core.ErrNotFound)
+}
+
+func (s *server) putStorageStandbys(w http.ResponseWriter, r *http.Request) {
+	o, p, _, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Nodes *[]string `json:"nodes"`
+	}
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if in.Nodes == nil {
+		s.writeError(w, r, invalid("nodes", "nodes is required"))
+		return
+	}
+	v, err := s.d.ObjectStorage.SetStandbys(r.Context(), o, p, *in.Nodes, s.user(r).ID)
+	if err == nil {
+		s.storageAudit(r, "standbys", map[string]any{"nodes": *in.Nodes})
+	}
+	s.storageResult(w, r, 200, v, err)
 }

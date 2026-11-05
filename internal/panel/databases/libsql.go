@@ -123,23 +123,7 @@ func (m *Manager) storeKey(ctx context.Context, os store.OrgStore, serviceID, en
 
 // signingKey opens the stored private key of (db, env); core.ErrNotFound when none is stored.
 func (m *Manager) signingKey(ctx context.Context, os store.OrgStore, serviceID, envID string) (ed25519.PrivateKey, *store.DatabaseKey, error) {
-	k, err := os.DatabaseKey(ctx, serviceID, envID)
-	if err != nil {
-		return nil, nil, err
-	}
-	seed, err := m.Secrets.OpenOrgSecret(ctx, os.OrgID(), KeyPurpose, keyID(serviceID, envID), k.KeyCipher, k.KeyNonce)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer clear(seed)
-	if len(seed) != ed25519.SeedSize {
-		return nil, nil, errors.New("stored signing key is malformed")
-	}
-	priv := ed25519.NewKeyFromSeed(seed)
-	if publicKeyOf(priv) != k.PublicKey {
-		return nil, nil, errors.New("stored signing key does not match its public key")
-	}
-	return priv, k, nil
+	return OpenSigningKey(ctx, m.Secrets, os, serviceID, envID)
 }
 
 // repairLibSQL puts back the server variables of an already provisioned environment when they

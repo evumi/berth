@@ -18,10 +18,12 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 )
@@ -70,6 +72,23 @@ type Service struct {
 	EnvironmentHostname string
 	Port                int
 	Backends            []netip.AddrPort // sorted, deduplicated
+	// Extra are further ports the same names listen on (a D2 member's replication port).
+	Extra []Listener
+}
+
+// Listener is one extra port of a Service and where it forwards.
+type Listener struct {
+	Port     int
+	Backends []netip.AddrPort // sorted, deduplicated
+}
+
+// ports are every port s listens on.
+func (s Service) ports() []int {
+	out := []int{s.Port}
+	for _, x := range s.Extra {
+		out = append(out, x.Port)
+	}
+	return out
 }
 
 // Proxy is one proxy container. An environment needs more than one when two proxied services
@@ -114,7 +133,11 @@ func (p Proxy) Backends() []netip.AddrPort {
 	seen := map[netip.AddrPort]bool{}
 	var out []netip.AddrPort
 	for _, s := range p.Services {
-		for _, b := range s.Backends {
+		lists := [][]netip.AddrPort{s.Backends}
+		for _, x := range s.Extra {
+			lists = append(lists, x.Backends)
+		}
+		for _, b := range slices.Concat(lists...) {
 			if !seen[b] {
 				seen[b] = true
 				out = append(out, b)
@@ -222,24 +245,36 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 			if len(s.GetBackends()) > maxBackends {
 				return nil, invalid("environment %s: %s: more than %d backends", envID, alias, maxBackends)
 			}
-			seenB := map[netip.AddrPort]bool{}
-			var backends []netip.AddrPort
-			for _, b := range s.GetBackends() {
-				ap, err := netip.ParseAddrPort(b)
-				if err != nil || ap.Port() == 0 || !ap.Addr().IsValid() || ap.Addr().IsUnspecified() || ap.Addr().Zone() != "" {
-					return nil, invalid("environment %s: %s: backend %q", envID, alias, b)
-				}
-				ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-				if !seenB[ap] {
-					seenB[ap] = true
-					backends = append(backends, ap)
-				}
+			backends, err := parseBackends(envID, alias, s.GetBackends())
+			if err != nil {
+				return nil, err
 			}
 			if len(backends) == 0 {
 				continue
 			}
-			sort.Slice(backends, func(i, j int) bool { return addrPortLess(backends[i], backends[j]) })
-			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends})
+			if len(s.GetExtraPorts()) > docker.MaxExtraPorts {
+				return nil, invalid("environment %s: %s: more than %d extra ports", envID, alias, docker.MaxExtraPorts)
+			}
+			var extra []Listener
+			seenPort := map[int32]bool{s.GetPort(): true}
+			for _, x := range s.GetExtraPorts() {
+				if x.GetPort() < 1 || x.GetPort() > 65535 || seenPort[x.GetPort()] {
+					return nil, invalid("environment %s: %s: extra port %d", envID, alias, x.GetPort())
+				}
+				seenPort[x.GetPort()] = true
+				if len(x.GetBackends()) > maxBackends {
+					return nil, invalid("environment %s: %s: more than %d backends", envID, alias, maxBackends)
+				}
+				bs, err := parseBackends(envID, alias, x.GetBackends())
+				if err != nil {
+					return nil, err
+				}
+				if len(bs) > 0 {
+					extra = append(extra, Listener{Port: int(x.GetPort()), Backends: bs})
+				}
+			}
+			sort.Slice(extra, func(i, j int) bool { return extra[i].Port < extra[j].Port })
+			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends, Extra: extra})
 		}
 		if len(svcs) == 0 {
 			continue
@@ -251,16 +286,45 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 	return out, nil
 }
 
+// parseBackends validates, normalizes, deduplicates and sorts backend addresses.
+func parseBackends(envID, alias string, in []string) ([]netip.AddrPort, error) {
+	seen := map[netip.AddrPort]bool{}
+	var out []netip.AddrPort
+	for _, b := range in {
+		ap, err := netip.ParseAddrPort(b)
+		if err != nil || ap.Port() == 0 || !ap.Addr().IsValid() || ap.Addr().IsUnspecified() || ap.Addr().Zone() != "" {
+			return nil, invalid("environment %s: %s: backend %q", envID, alias, b)
+		}
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		if !seen[ap] {
+			seen[ap] = true
+			out = append(out, ap)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return addrPortLess(out[i], out[j]) })
+	return out, nil
+}
+
 // slots packs services into as few containers as possible with unique ports per container,
 // first fit in alias order (stable while the set does not change).
 func slots(envID, netName string, labels map[string]string, svcs []Service) []Proxy {
 	var ps []Proxy
 	var used []map[int]bool
+	free := func(u map[int]bool, s Service) bool {
+		for _, p := range s.ports() {
+			if u[p] {
+				return false
+			}
+		}
+		return true
+	}
 	for _, s := range svcs {
 		placed := false
 		for i := range ps {
-			if !used[i][s.Port] {
-				used[i][s.Port] = true
+			if free(used[i], s) {
+				for _, p := range s.ports() {
+					used[i][p] = true
+				}
 				ps[i].Services = append(ps[i].Services, s)
 				placed = true
 				break
@@ -273,7 +337,11 @@ func slots(envID, netName string, labels map[string]string, svcs []Service) []Pr
 				l[k] = v
 			}
 			ps = append(ps, Proxy{EnvID: envID, Network: netName, Slot: n, Name: ProxyName(envID, n), Labels: l, Services: []Service{s}})
-			used = append(used, map[int]bool{s.Port: true})
+			u := map[int]bool{}
+			for _, p := range s.ports() {
+				u[p] = true
+			}
+			used = append(used, u)
 		}
 	}
 	return ps
@@ -309,6 +377,17 @@ defaults
 		fmt.Fprintf(&b, "\nbackend be_%s\n    balance roundrobin\n", s.Alias)
 		for i, be := range s.Backends {
 			fmt.Fprintf(&b, "    server b%d %s check\n", i, be.String())
+		}
+		for _, x := range s.Extra {
+			name := fmt.Sprintf("%s_p%d", s.Alias, x.Port)
+			fmt.Fprintf(&b, "\nfrontend fe_%s\n    bind :%d\n    default_backend be_%s\n", name, x.Port, name)
+			fmt.Fprintf(&b, "\nbackend be_%s\n    balance roundrobin\n", name)
+			// No active check: a TCP probe of a TLS listener (sqld's gRPC) only adds handshake
+			// errors to the member's log. A failed connect still moves to the next server
+			// (retries, redispatch).
+			for i, be := range x.Backends {
+				fmt.Fprintf(&b, "    server b%d %s\n", i, be.String())
+			}
 		}
 	}
 	return []byte(b.String())

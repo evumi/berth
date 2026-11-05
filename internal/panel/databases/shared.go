@@ -346,8 +346,9 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 }
 
 // EnvDatabases are the database gateway entries of a pull request preview: one per shared
-// database of its project that has linked services. Production, the scope itself, and every
-// other environment get none, so their bridges have no gateway to connect to. Backends are the
+// database of its project that has linked services. A production environment gets one per
+// org-shared database of another project its services link to (orgshare.go). The scope and
+// every other environment get none, so their bridges have no gateway to connect to. Backends are the
 // scope's proxy instances, else its primary; never a read-only replica.
 func (m *Manager) EnvDatabases(ctx context.Context, orgID, projectID, envID string) ([]*agentpb.EnvDatabase, error) {
 	os := m.Store.Org(orgID)
@@ -358,8 +359,11 @@ func (m *Manager) EnvDatabases(ctx context.Context, orgID, projectID, envID stri
 	if err != nil {
 		return nil, err
 	}
-	if env.ProjectID != projectID || !prPreview(env) || env.Status.RemovesData() {
+	if env.ProjectID != projectID || env.Status.RemovesData() {
 		return nil, nil
+	}
+	if !prPreview(env) {
+		return m.orgSharedDatabases(ctx, os, env)
 	}
 	pds, err := os.PreviewDatabases(ctx, projectID)
 	if err != nil || len(pds) == 0 {
@@ -526,12 +530,39 @@ func (m *Manager) PushPreviews(ctx context.Context, orgID, projectID string) {
 }
 
 // DeploymentFinished re-pushes the previews' gateways when a shared database's deployment in
-// the scope ends (its backends changed). Wire it into deploy.Hooks.Finished.
+// the scope ends (its backends changed), and the consumers' gateways when an org-shared
+// database's production deployment ends, and every environment of the project when a D2
+// deployment ends. Wire it into deploy.Hooks.Finished.
 func (m *Manager) DeploymentFinished(orgID string, d core.Deployment, svc core.Service, env core.Environment, status core.DeployStatus, msg string) {
-	if m.Push == nil || !IsDatabase(&svc) || svc.Platform != "" || !env.CapabilityScope {
+	if m.Push == nil || !IsDatabase(&svc) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	if svc.Platform == core.PlatformD2 {
+		// Workers reach D2 at one backend address (the primary's); a deployment moves it
+		// (new published port, switchover, a failover's restart). Without a push every node
+		// keeps the old address until the next full sync, a minute of failed queries.
+		envs, err := activeEnvs(ctx, m.Store.Org(orgID), svc.ProjectID)
+		if err != nil {
+			return
+		}
+		for i := range envs {
+			m.Push.EnvChanged(orgID, envs[i].ID)
+		}
+		return
+	}
+	if svc.Platform != "" {
+		return
+	}
+	if env.Kind == core.EnvProduction && !env.CapabilityScope {
+		if _, err := m.Store.Org(orgID).SharedDatabase(ctx, svc.ID); err == nil {
+			m.pushConsumers(ctx, orgID, &svc)
+		}
+		return
+	}
+	if !env.CapabilityScope {
+		return
+	}
 	m.PushPreviews(ctx, orgID, svc.ProjectID)
 }

@@ -216,6 +216,15 @@ export interface RegistryCredential {
   password_last4: string; created_at: string; updated_at: string; created_by?: string
 }
 export interface RegistryCredentialInput { name: string; server: string; username: string; password?: string }
+export interface AnalyticsProvider {
+  id: string; kind: 'managed' | 'external'; name: string; app_url: string
+  status: 'active' | 'unverified' | 'deregistered' | 'unreachable'
+  last_seen_at?: string
+}
+export interface AnalyticsConnection {
+  id: string; provider_id: string; provider_name: string; team_name: string; site_count: number
+  status: 'active' | 'reauth_required' | 'revoked'; granted_by: string; created_at?: string
+}
 export interface BuildIntegration {
   actions_write: boolean
   deployments_write: boolean
@@ -264,6 +273,10 @@ export interface Service {
   volume_overlap?: boolean
   /** Embedded DuckDB database the service opens (one writer: stateful, 1 replica). */
   duckdb?: DuckDB | null
+  /** Set when an integration manages the service ("evumi"). */
+  integration?: 'evumi'
+  /** The project's D2 database (libSQL): it can run a primary plus replicas. */
+  d2?: boolean
   created_at: string
 }
 
@@ -280,8 +293,9 @@ export interface DuckDBR2 {
 
 /** Mount path, storage, bucket, endpoint and prefix are fixed once the service has deployed. */
 export interface DuckDB {
-  /** Explicit reviewed close-before-open ownership protocol. */
-  handoff?: 'evumi-v1'
+  /** Explicit reviewed ownership protocol: close-before-open on a volume (evumi-v1) or a Redis
+   * writer lease with DuckDB in object storage (evumi-lease-v1, several replicas). */
+  handoff?: 'evumi-v1' | 'evumi-lease-v1'
   mount_path: string
   storage: DuckDBStorage
   r2?: DuckDBR2
@@ -737,7 +751,7 @@ export interface Template {
   repo?: string
   branch?: string
   subdir?: string
-  worker_database?: 'sqlite' | 'libsql'
+  worker_database?: 'none' | 'libsql'
   id: string
   name: string
   description: LocalText
@@ -756,6 +770,46 @@ export interface Template {
   source?: 'builtin' | 'remote'
   /** Source commit of the remote catalog the template came from. */
   commit?: string
+}
+
+export type EvumiUpgradeStepId = 'redis' | 'variables' | 'app-seed' | 'app-spread' | 'analytics'
+
+export interface EvumiUpgradeStep {
+  id: EvumiUpgradeStepId
+  state: 'done' | 'next' | 'pending' | 'blocked'
+  reason?: 'no_reviewed_release' | 'deploying' | 'needs_migration' | 'deploy_failed'
+  /** Runs whenever it is `next`; nothing waits for it. */
+  optional?: boolean
+}
+
+/** GET /projects/{p}/template/upgrade: the Evumi multi-node upgrade. Never holds values. */
+export interface EvumiUpgrade {
+  release?: { version: string; app_image: string; analytics_image: string }
+  steps: EvumiUpgradeStep[]
+  /** The step that can run now; empty when none can. */
+  next: EvumiUpgradeStepId | ''
+  missing_variables: string[]
+  analytics_storage: DuckDBStorage
+}
+
+export interface EvumiUpgradeChange {
+  step: EvumiUpgradeStepId
+  service_id?: string
+  image?: string
+  replicas?: number
+  strategy?: string
+  remove_volumes?: string[]
+  storage?: DuckDBStorage
+  add_variables?: string[]
+  copy_variables?: Record<string, string>
+  deployment_id?: string
+}
+
+export interface EvumiUpgradeRequest {
+  step: EvumiUpgradeStepId
+  dry_run?: boolean
+  variables?: Record<string, string>
+  analytics?: { bucket: string; endpoint: string; region: string; prefix: string; confirm_migrated: boolean }
 }
 
 export interface TemplateDatabase {
@@ -827,6 +881,28 @@ export interface DatabaseView extends Service {
   preview_mode?: PreviewDatabaseMode | ''
   /** Port previews reach the shared copy at. */
   preview_gateway_port?: number
+  /** The org's other projects may link their applications to it (Postgres and Redis). */
+  org_shared?: boolean
+  /** Services of other projects linked to it (not in link_to). */
+  shared_consumers?: SharedConsumer[]
+}
+
+export interface SharedConsumer {
+  service_id: string
+  service_name: string
+  project_id: string
+  project_name: string
+}
+
+/** GET .../shared-databases: a database another project shares (names only, no credential). */
+export interface SharedDatabase {
+  id: string
+  name: string
+  kind: DatabaseKind
+  project_id: string
+  project_name: string
+  /** Services of other projects linked to it. */
+  linked_services: string[]
 }
 
 export type PreviewDatabaseMode = 'shared' | 'environment'
@@ -1340,8 +1416,19 @@ export interface ProjectValkey {
   error?: string
   memory_limit_mb: number
   used_bytes: number
+  /** The primary's node. */
   node_id?: string
   updated_at?: string
+  /** 1, 3 or 5; more than one replicates to the others and fails over automatically. */
+  members: number
+  member_status: ValkeyMember[]
+}
+
+export interface ValkeyMember {
+  ordinal: number
+  role: 'primary' | 'replica'
+  node_id: string
+  running: boolean
 }
 
 export type ProjectCapabilities = Record<Exclude<CapabilityName, 'storage' | 'd2'>, { enabled: boolean }> & { storage?: { enabled: boolean }; d2?: { enabled: boolean }; valkey: ProjectValkey }

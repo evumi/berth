@@ -382,3 +382,78 @@ func TestAppDBValidationRejects(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanLibSQL(t *testing.T) {
+	primary := map[string]string{"BERTH_ROLE": "primary", "SQLD_AUTH_JWT_KEY": secret}
+	replica := map[string]string{"BERTH_ROLE": "replica", "BERTH_PRIMARY_HOST": "db--m0", "SQLD_AUTH_JWT_KEY": secret}
+	const token = "aGVhZA.Ym9keQ.c2ln"
+	for _, c := range []struct {
+		env map[string]string
+		op  string
+		ok  bool
+	}{
+		{primary, "status", true}, {primary, "fence", true}, {primary, "unfence", true}, {primary, "probe", false},
+		{replica, "status", true}, {replica, "fence", false}, {replica, "promote", false}, {replica, "probe", true},
+		{map[string]string{}, "status", false}, // a single (unreplicated) D2 member
+	} {
+		q := &agentpb.DatabaseControl{Kind: "libsql", Op: c.op}
+		if c.op == "probe" {
+			q.Position = token
+		}
+		p, err := plan(q, c.env)
+		if (err == nil) != c.ok {
+			t.Fatalf("%s %s: err %v", c.env["BERTH_ROLE"], c.op, err)
+		}
+		if err != nil {
+			continue
+		}
+		for _, s := range p.steps {
+			if a := strings.Join(s.argv, " "); strings.Contains(a, secret) || strings.Contains(a, "db--m0") || strings.Contains(a, token) {
+				t.Errorf("%s: secret or environment value in argv %q", c.op, s.argv)
+			}
+		}
+	}
+	for _, pos := range []string{"", "a.b", "a.b.c d", "a.b.c;rm", strings.Repeat("a", 5000) + ".b.c"} {
+		if validate(&agentpb.DatabaseControl{Kind: "libsql", Op: "probe", Position: pos}) == nil {
+			t.Errorf("probe token %.20q accepted", pos)
+		}
+	}
+	if err := validate(&agentpb.DatabaseControl{Kind: "libsql", Op: "probe", Position: token}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParseLibSQLStatus(t *testing.T) {
+	ok := "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"rows_read_count\":3,\"replication_index\":42}"
+	st, err := parseLibSQLStatus("replica", []byte(ok))
+	if err != nil || st.GetRole() != "replica" || !st.GetReady() || st.GetPosition() != "42" {
+		t.Fatalf("got %+v, %v", st, err)
+	}
+	for _, bad := range []string{
+		"HTTP/1.1 500 Internal Server Error\r\n\r\n{\"replication_index\":1}",
+		"HTTP/1.1 200 OK\r\n\r\n{}",
+		"",
+	} {
+		if _, err := parseLibSQLStatus("primary", []byte(bad)); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+func TestLibSQLReachedPrimary(t *testing.T) {
+	head := "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n"
+	for _, c := range []struct {
+		out  string
+		want bool
+	}{
+		{head + `{"results":[{"type":"ok"},{"type":"ok"},{"type":"ok"}]}`, true},
+		{head + `{"results":[{"type":"error","error":{"message":"Writes are blocked: berth switchover"}}]}`, true},
+		{head + `{"results":[{"type":"error","error":{"message":"connection refused"}}]}`, false},
+		{"HTTP/1.1 401 Unauthorized\r\n\r\n", false},
+		{"", false}, // no answer within the timeout
+	} {
+		if got := libsqlReachedPrimary([]byte(c.out)); got != c.want {
+			t.Errorf("%q: %t", c.out, got)
+		}
+	}
+}

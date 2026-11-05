@@ -28,21 +28,15 @@ type portPicks struct {
 	pending map[uint16]bool
 }
 
-// pickBackendPort returns a free host port on backendIP for a new instance, and a release
-// func to call once the container exists (its binding then claims the port). 0 means Docker
-// picks, as before: when backendIP is not an address of this host, or no port was found.
-func (r *Runtime) pickBackendPort(ctx context.Context) (uint16, func(), error) {
-	r.ports.mu.Lock()
-	defer r.ports.mu.Unlock()
-	claimed, err := r.claimedPorts(ctx)
-	if err != nil {
-		return 0, func() {}, err
-	}
+// pickLocked picks one free host port on backendIP that no managed container claimed, with
+// r.ports.mu held. 0 means Docker picks: when backendIP is not an address of this host, or no
+// port was found.
+func (r *Runtime) pickLocked(claimed map[uint16]bool) (uint16, func()) {
 	for range pickTries {
 		p, err := freePort(r.backendIP)
 		if err != nil {
 			r.log.Warn("cannot pick a fixed backend port; Docker picks one (it may change when Docker restarts the container)", "err", err)
-			return 0, func() {}, nil
+			return 0, func() {}
 		}
 		if claimed[p] || r.ports.pending[p] {
 			continue
@@ -55,10 +49,33 @@ func (r *Runtime) pickBackendPort(ctx context.Context) (uint16, func(), error) {
 			r.ports.mu.Lock()
 			delete(r.ports.pending, p)
 			r.ports.mu.Unlock()
-		}, nil
+		}
 	}
 	r.log.Warn("no free fixed backend port found; Docker picks one")
-	return 0, func() {}, nil
+	return 0, func() {}
+}
+
+// pickBackendPorts returns n distinct free host ports for a new instance (its backend port, then
+// its extra ports; 0 for any Docker picks) and a release func to call once the container exists
+// (its bindings then claim the ports).
+func (r *Runtime) pickBackendPorts(ctx context.Context, n int) ([]uint16, func(), error) {
+	r.ports.mu.Lock()
+	defer r.ports.mu.Unlock()
+	claimed, err := r.claimedPorts(ctx)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	ports := make([]uint16, 0, n)
+	var releases []func()
+	for range n {
+		p, rel := r.pickLocked(claimed)
+		ports, releases = append(ports, p), append(releases, rel)
+	}
+	return ports, func() {
+		for _, f := range releases {
+			f()
+		}
+	}, nil
 }
 
 // freePort asks the kernel for a port that nothing listens on: it comes from the same

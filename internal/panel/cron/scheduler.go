@@ -295,7 +295,8 @@ func (m *Manager) evaluatePair(ctx context.Context, st *projectState, j *store.C
 		return false, st.os.SetCronCursor(ctx, j.ID, scopeID, slot)
 	}
 	run := &store.CronRun{JobID: j.ID, EnvironmentID: env.ID, Trigger: trigger, Status: store.RunQueued, ScheduledAt: latest, CreatedAt: m.now()}
-	if prev, err := st.os.UnfinishedCronRun(ctx, j.ID, ""); err == nil {
+	// Overlap is per environment: a production run must not skip the same slot's previews.
+	if prev, err := st.os.UnfinishedCronRun(ctx, j.ID, env.ID); err == nil {
 		run.Status, run.FinishedAt = store.RunSkipped, m.now()
 		run.Error = "skipped: the previous run (" + prev.ID + ") was still " + prev.Status
 	} else if !errors.Is(err, core.ErrNotFound) {

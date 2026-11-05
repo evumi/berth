@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,20 +45,44 @@ const passwordEnv = "REDIS_PASSWORD"
 // aclfile Valkey ignores requirepass, which is why the default user is written here. The
 // script is constant apart from the panel's own maxmemory number; it never contains user
 // input. It re-enters the image entrypoint so Valkey drops root and owns its data directory.
+//
+// As a cluster member (databases.Replicated: BERTH_ROLE is set) it also writes a config file
+// with the replication settings, as the Redis member script does: the password stays out of
+// argv, a replica follows the primary from its first start, and BERTH_MIN_REPLICAS stops a
+// primary cut off from every replica from accepting writes. ACLs do not replicate, so each
+// member keeps its own ACL file and the panel applies users to every member.
 const startScript = `set -e
 umask 077
 [ -n "$REDIS_PASSWORD" ] || { echo "REDIS_PASSWORD is empty" >&2; exit 1; }
+if [ "${BERTH_ROLE:-}" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
 f=/data/users.acl
 h=$(printf %s "$REDIS_PASSWORD" | sha256sum | cut -c1-64)
 { echo "user default on #$h ~* &* +@all"; grep -v '^user default ' "$f" 2>/dev/null || true; } > "$f.new"
 mv "$f.new" "$f"
-exec docker-entrypoint.sh valkey-server --appendonly yes --appendfsync everysec --databases 1 --maxmemory MAXMEMORYmb --maxmemory-policy noeviction --aclfile "$f"
+set -- --appendonly yes --appendfsync everysec --databases 1 --maxmemory MAXMEMORYmb --maxmemory-policy noeviction --aclfile "$f"
+if [ -n "${BERTH_ROLE:-}" ]; then
+	cfg=/data/berth-valkey.conf
+	esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+	printf 'masterauth "%s"\nreplica-announce-ip %s\n' "$(esc "$REDIS_PASSWORD")" "$BERTH_MEMBER_HOST" > "$cfg"
+	if [ "$BERTH_ROLE" = replica ]; then printf 'replicaof %s 6379\n' "$BERTH_PRIMARY_HOST" >> "$cfg"; fi
+	case "${BERTH_MIN_REPLICAS:-}" in
+	'') ;;
+	*[!0-9]*) echo "invalid BERTH_MIN_REPLICAS" >&2; exit 1 ;;
+	*) printf 'min-replicas-to-write %s\nmin-replicas-max-lag 5\n' "$BERTH_MIN_REPLICAS" >> "$cfg" ;;
+	esac
+	set -- "$cfg" "$@"
+fi
+exec docker-entrypoint.sh valkey-server "$@"
 `
 
 // containerMemoryMB leaves room above maxmemory for Valkey itself and the copy-on-write pages
 // of an AOF rewrite or backup snapshot (a fork).
 func containerMemoryMB(maxmemory int) int {
 	return maxmemory + max(64, maxmemory/2)
+}
+
+func startCommand(maxmemory int) []string {
+	return []string{"sh", "-c", strings.Replace(startScript, "MAXMEMORY", strconv.Itoa(maxmemory), 1)}
 }
 
 // serviceSpec is the hidden service that runs the project's Valkey.
@@ -74,7 +99,7 @@ func (m *Manager) serviceSpec(projectID string, maxmemory int) *core.Service {
 		Health:    core.HealthCheck{StartTimeoutSecs: 120},
 		Resources: core.Resources{CPUMilli: 500, MemoryMB: containerMemoryMB(maxmemory)},
 		StopGrace: 30,
-		Command:   []string{"sh", "-c", strings.Replace(startScript, "MAXMEMORY", strconv.Itoa(maxmemory), 1)},
+		Command:   startCommand(maxmemory),
 		Volumes:   []core.Volume{{Name: "data", MountPath: "/data"}},
 		Platform:  core.PlatformValkey,
 		CreatedAt: time.Now().UTC(),
@@ -113,6 +138,67 @@ func (m *Manager) provision(ctx context.Context, orgID string, p *core.Project, 
 		m.Deploys.Kick()
 	}
 	return nil
+}
+
+// ValidMembers reports whether n is a member count a project Valkey runs: one, or an odd number,
+// so a primary cut off from its replicas stops accepting writes (databases.QuorumEnv).
+func ValidMembers(n int) bool { return n == 1 || n == 3 || n == 5 }
+
+// SetMembers changes how many members (the hidden service's replicas) the project's Valkey runs
+// and queues a deployment; it returns the previous count. With more than one member it deploys
+// as a replicated database (databases.Replicated): member 0 keeps the existing volume, the
+// others copy the primary, and the panel promotes a replica when the primary's node goes
+// offline. Going back to one member is refused: the remaining copy would be member 0's volume,
+// which need not be the primary's data any more.
+func (m *Manager) SetMembers(ctx context.Context, orgID, projectID string, members int, by string) (int, error) {
+	if !ValidMembers(members) {
+		return 0, &Error{Status: http.StatusUnprocessableEntity, Code: "invalid", Field: "members",
+			Message: "members must be 1, 3 or 5: an odd count lets a primary cut off from its replicas stop accepting writes"}
+	}
+	unlock := m.lock(projectID)
+	defer unlock()
+	prev := 0
+	err := m.Store.Tx(ctx, func(st store.Store) error {
+		os := st.Org(orgID)
+		if _, err := os.Project(ctx, projectID); err != nil {
+			return err // another org's project is not found
+		}
+		pv, err := os.ProjectValkey(ctx, projectID)
+		if errors.Is(err, core.ErrNotFound) {
+			return &Error{Status: http.StatusConflict, Code: "conflict", Message: "the project has no KV store; turn on KV, queues or alarms first"}
+		}
+		if err != nil {
+			return err
+		}
+		if pv.Status == store.ValkeyDeleting {
+			return errDeleting
+		}
+		svc, err := os.Service(ctx, pv.ServiceID)
+		if err != nil {
+			return err
+		}
+		if prev = svc.Replicas; prev == members {
+			return nil
+		}
+		if prev > 1 && members == 1 {
+			return &Error{Status: http.StatusConflict, Code: "conflict", Message: "a KV store with several members cannot go back to one; choose 3 or 5"}
+		}
+		next := *svc
+		next.Replicas = members
+		next.Command = startCommand(pv.MemoryLimitMB) // older Valkeys started without member support
+		if err := os.UpdateService(ctx, &next); err != nil {
+			return err
+		}
+		_, err = m.queue(ctx, os, projectID, svc.ID, by, fmt.Sprintf("Deployment queued: the project's KV store moves to %d members", members))
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	if prev != members && m.Deploys != nil {
+		m.Deploys.Kick()
+	}
+	return prev, nil
 }
 
 // redeploy retries a failed Valkey.
@@ -177,14 +263,35 @@ func (m *Manager) queue(ctx context.Context, os store.OrgStore, projectID, servi
 	return d, os.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: m.now(), Status: core.DeployQueued, Message: msg})
 }
 
-// target is where the project's Valkey runs now.
+// target is where the project's Valkey runs now: the primary (admin commands, INFO, the KV
+// browser and queue management), every running member (ACLs, which do not replicate) and the
+// address agents send clients to (the HAProxy that follows the primary, for several members).
 type target struct {
 	nodeID, containerID, backend string
+	members                      []member // the primary first
+	replicated                   bool     // runs several members (databases.Replicated)
+	acks                         int      // replicas a durable write waits for: a majority with the primary
 }
 
-// target finds the Valkey's serving instance: healthy, with a container, in production.
+type member struct{ nodeID, containerID string }
+
+// key names the running members; a change means some member has not had the users applied.
+func (t *target) key() string {
+	ids := make([]string, len(t.members))
+	for i, mb := range t.members {
+		ids[i] = mb.containerID
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, "+")
+}
+
+// target finds the Valkey's serving instances: healthy, with a container, in production.
 func (m *Manager) target(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey) (*target, error) {
 	env, err := prodEnv(ctx, os, pv.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	svc, err := os.Service(ctx, pv.ServiceID)
 	if err != nil {
 		return nil, err
 	}
@@ -193,20 +300,68 @@ func (m *Manager) target(ctx context.Context, os store.OrgStore, pv *store.Proje
 		return nil, err
 	}
 	sort.Slice(insts, func(i, j int) bool { return insts[i].CreatedAt.After(insts[j].CreatedAt) })
+	if !databases.Replicated(svc) {
+		for _, i := range insts {
+			if i.State == core.InstanceHealthy && i.ContainerID != "" && i.NodeID != "" && i.BackendAddr != "" {
+				return &target{nodeID: i.NodeID, containerID: i.ContainerID, backend: i.BackendAddr,
+					members: []member{{i.NodeID, i.ContainerID}}}, nil
+			}
+		}
+		return nil, ErrNotReady
+	}
+	primary, err := databases.MemberInstance(ctx, os, svc, env.ID, core.DBPrimary)
+	if err != nil {
+		return nil, err
+	}
+	if primary == nil {
+		return nil, ErrNotReady
+	}
+	t := &target{nodeID: primary.NodeID, containerID: primary.ContainerID, members: []member{{primary.NodeID, primary.ContainerID}}, replicated: true,
+		acks: max(databases.WriteQuorum("redis", svc.Replicas), 1)}
+	var stale string
 	for _, i := range insts {
-		if i.State == core.InstanceHealthy && i.ContainerID != "" && i.NodeID != "" && i.BackendAddr != "" {
-			return &target{nodeID: i.NodeID, containerID: i.ContainerID, backend: i.BackendAddr}, nil
+		if i.State != core.InstanceHealthy || i.ContainerID == "" || i.NodeID == "" {
+			continue
+		}
+		switch {
+		case i.Member == databases.ProxyMember:
+			if t.backend != "" || i.BackendAddr == "" {
+				continue
+			}
+			// Every node is sent the same address, so a proxy on a lost node would cut KV and
+			// queues off everywhere while another proxy still follows the primary.
+			if n, err := m.Store.System().Node(ctx, i.NodeID); err == nil && n.Status == core.NodeOnline {
+				t.backend = i.BackendAddr // the newest proxy on a reachable node
+			} else if stale == "" {
+				stale = i.BackendAddr
+			}
+		case i.ContainerID != primary.ContainerID:
+			t.members = append(t.members, member{i.NodeID, i.ContainerID})
 		}
 	}
-	return nil, ErrNotReady
+	if t.backend == "" {
+		t.backend = stale
+	}
+	if t.backend == "" {
+		// A single copy becoming member 0 serves its clients itself until a proxy runs.
+		t.backend = primary.BackendAddr
+	}
+	if t.backend == "" {
+		return nil, ErrNotReady
+	}
+	return t, nil
 }
 
-// exec runs admin commands in the project's Valkey through its node's agent.
+// exec runs admin commands in the project's Valkey primary through its node's agent.
 func (m *Manager) exec(ctx context.Context, t *target, cmds ...[]string) ([]*agentpb.ValkeyReply, error) {
+	return m.execOn(ctx, member{t.nodeID, t.containerID}, cmds...)
+}
+
+func (m *Manager) execOn(ctx context.Context, mb member, cmds ...[]string) ([]*agentpb.ValkeyReply, error) {
 	if m.Agents == nil {
 		return nil, ErrNotReady
 	}
-	req := &agentpb.ValkeyExec{ContainerId: t.containerID}
+	req := &agentpb.ValkeyExec{ContainerId: mb.containerID}
 	for _, c := range cmds {
 		vc := &agentpb.ValkeyCommand{}
 		for _, a := range c {
@@ -214,13 +369,17 @@ func (m *Manager) exec(ctx context.Context, t *target, cmds ...[]string) ([]*age
 		}
 		req.Commands = append(req.Commands, vc)
 	}
-	return m.execRaw(ctx, t, req)
+	return m.execRawOn(ctx, mb.nodeID, req)
 }
 
 func (m *Manager) execRaw(ctx context.Context, t *target, req *agentpb.ValkeyExec) ([]*agentpb.ValkeyReply, error) {
+	return m.execRawOn(ctx, t.nodeID, req)
+}
+
+func (m *Manager) execRawOn(ctx context.Context, nodeID string, req *agentpb.ValkeyExec) ([]*agentpb.ValkeyReply, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	res, err := m.Agents.Send(ctx, t.nodeID, &agentpb.PanelMessage{RequestId: ids.New("vkx"), Cmd: &agentpb.PanelMessage_Valkey{Valkey: req}})
+	res, err := m.Agents.Send(ctx, nodeID, &agentpb.PanelMessage{RequestId: ids.New("vkx"), Cmd: &agentpb.PanelMessage_Valkey{Valkey: req}})
 	if err != nil {
 		return nil, fmt.Errorf("valkey on its node: %w", err)
 	}
@@ -347,7 +506,7 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 	}
 	var cmds [][]string
 	var gone []store.ValkeyUser
-	fp := []string{t.containerID}
+	fp := []string{""} // the members applied to, filled in below
 	for _, u := range users {
 		if !live[u.EnvironmentID] {
 			if deferredCleanup[u.EnvironmentID] {
@@ -369,17 +528,36 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 		cmds = append(cmds, []string{"ACL", "DELUSER", u.Username})
 	}
 	cmds = append(cmds, []string{"ACL", "SAVE"})
-	replies, err := m.exec(ctx, t, cmds...)
+	// ACLs do not replicate: every member gets them, so a promoted replica lets the same users
+	// in. The primary must take them; a replica that does not is left out of the fingerprint,
+	// so the next reconcile tries it again.
+	applied := &target{}
+	for i, mb := range t.members {
+		err := m.applyOn(ctx, mb, cmds)
+		if err != nil && i == 0 {
+			return "", err
+		}
+		if err != nil {
+			m.log().Warn("valkey users on a replica", "project", pv.ProjectID, "err", err)
+			continue
+		}
+		applied.members = append(applied.members, mb)
+	}
+	fp[0] = applied.key()
+	return strings.Join(fp, ","), nil
+}
+
+func (m *Manager) applyOn(ctx context.Context, mb member, cmds [][]string) error {
+	replies, err := m.execOn(ctx, mb, cmds...)
 	if err != nil {
-		return "", err
+		return err
 	}
 	for i, r := range replies {
 		if r.GetError() != "" {
-			return "", fmt.Errorf("valkey: %s: %s", cmds[i][0]+" "+cmds[i][1], r.GetError())
+			return fmt.Errorf("valkey: %s: %s", cmds[i][0]+" "+cmds[i][1], r.GetError())
 		}
 	}
-
-	return strings.Join(fp, ","), nil
+	return nil
 }
 
 // unlinkPrefixScript removes every key matching ARGV[1] (a closed environment's prefix).
@@ -694,7 +872,7 @@ func (m *Manager) deploying(ctx context.Context, os store.OrgStore, pv *store.Pr
 // needsApply compares the users that should exist (and the container) with the last apply.
 func (m *Manager) needsApply(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, t *target) bool {
 	last := m.appliedFP(pv.ProjectID)
-	if last == "" || !strings.HasPrefix(last, t.containerID+",") && last != t.containerID {
+	if k := t.key(); last == "" || !strings.HasPrefix(last, k+",") && last != k {
 		return true
 	}
 	users, err := os.ValkeyUsers(ctx, pv.ProjectID)

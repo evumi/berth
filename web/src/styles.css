@@ -427,7 +427,7 @@
   --ease-in-out: var(--ease-in-out);
 
   --animate-dot: dot 1.4s ease-in-out infinite both;
-  --animate-skeleton: dot 2s ease-in-out infinite;
+  --animate-skeleton: none;
   --animate-reveal: reveal 200ms var(--ease-out);
   --animate-fade-in: fade-in 200ms var(--ease-out);
   --animate-pop-in: pop 200ms var(--ease-out);
@@ -517,11 +517,16 @@
   }
 }
 
+@keyframes skeleton-appear {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 @layer components {
   .skeleton {
-    border-radius: 9999px;
+    border-radius: var(--r-sm);
     background: var(--fill);
-    animation: var(--animate-skeleton);
+    animation: skeleton-appear 1ms 300ms backwards;
   }
   .progress-stripes {
     background-image: linear-gradient(

@@ -60,10 +60,10 @@ func validateKind(t *Template) error {
 			return &InputError{"subdir", "subdir must be a clean repository-relative path"}
 		}
 		if t.WorkerDatabase == "" {
-			t.WorkerDatabase = "sqlite"
+			t.WorkerDatabase = "none"
 		}
-		if t.WorkerDatabase != "sqlite" && t.WorkerDatabase != "libsql" {
-			return &InputError{"worker_database", "worker_database must be sqlite or libsql"}
+		if t.WorkerDatabase != "none" && t.WorkerDatabase != "libsql" {
+			return &InputError{"worker_database", "worker_database must be none or libsql"}
 		}
 		if t.Compose != "" {
 			return &InputError{"compose", "Git templates cannot specify compose"}
@@ -123,7 +123,7 @@ func (in *Installer) installApp(ctx context.Context, orgID, projectID, by string
 		return nil, err
 	}
 	svc := core.Service{ProjectID: projectID, Name: "Worker", Slug: "worker", Resources: core.Resources{CPUMilli: 500, MemoryMB: 512}}
-	workers.ConfigureApp(&svc, t.WorkerDatabase)
+	workers.ConfigureApp(&svc)
 	svc.Defaults()
 	planned := &compose.Planned{Service: svc, ComposeName: "worker", Variables: []string{}}
 	for _, v := range t.Variables {

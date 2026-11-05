@@ -429,7 +429,7 @@ func (m *Manager) RunNow(ctx context.Context, orgID, projectID, jobID, envID, by
 	default:
 		return nil, conflict("the job cannot run now: " + why)
 	}
-	if prev, err := st.os.UnfinishedCronRun(ctx, j.ID, ""); err == nil {
+	if prev, err := st.os.UnfinishedCronRun(ctx, j.ID, env.ID); err == nil {
 		return nil, conflict("a run of this job is already " + prev.Status + " (" + prev.ID + ")")
 	}
 	r := &store.CronRun{JobID: j.ID, EnvironmentID: env.ID, Trigger: store.TriggerManual, Status: store.RunQueued,

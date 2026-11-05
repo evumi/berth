@@ -92,7 +92,7 @@ func workerConcurrencySetup(t *testing.T) (*tenv, *workerAgentLedger, []string) 
 	previous := ""
 	for i := range revisions {
 		revisions[i] = fmt.Sprintf("worker-revision-%d", i)
-		d := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_worker_concurrency", Revision: revisions[i], Database: "sqlite", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: fmt.Sprintf("export function GET(){return %d}", i)}}}
+		d := &store.WorkerDocument{ProjectID: e.proj, ServiceID: "svc_worker_concurrency", Revision: revisions[i], Database: "none", Files: []store.WorkerFile{{Path: "functions/index.ts", Content: fmt.Sprintf("export function GET(){return %d}", i)}}}
 		if err := e.st.Org(e.org).PutWorkerDocument(context.Background(), d, previous); err != nil {
 			t.Fatal(err)
 		}

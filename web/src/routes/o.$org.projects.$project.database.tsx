@@ -54,7 +54,7 @@ function NewDatabase() {
   const nameOk = RE.serviceName.test(name) && !taken
 
   const create = useMutation({
-    mutationFn: () => api.createDatabase(org, project, { name, kind, version: meta.version, link_to: links, backup_hour: hour, replicas: kind === 'redis' ? (redisHA ? 2 : 1) : undefined }),
+    mutationFn: () => api.createDatabase(org, project, { name, kind, version: meta.version, link_to: links, backup_hour: hour, replicas: kind === 'redis' ? (redisHA ? 3 : 1) : undefined }),
     onSuccess: (db) => {
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
       toast(t.db.created(db.name))

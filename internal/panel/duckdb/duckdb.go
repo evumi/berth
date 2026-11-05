@@ -72,8 +72,11 @@ func Normalize(svc *core.Service) error {
 	if svc.Source.Type == core.SourceWorker {
 		return invalid("", "Workers keep their data in SQLite or libSQL; DuckDB is for image, Git and compose services")
 	}
-	if d.Handoff != "" && d.Handoff != "evumi-v1" {
+	if d.Handoff != "" && d.Handoff != "evumi-v1" && d.Handoff != LeaseHandoff {
 		return invalid("handoff", "unsupported ownership protocol")
+	}
+	if d.Handoff == LeaseHandoff {
+		return normalizeLease(svc)
 	}
 	if d.Handoff == "evumi-v1" {
 		// Keep the previous reviewed digest valid for existing installations and rollback.
@@ -81,7 +84,7 @@ func Normalize(svc *core.Service) error {
 			"ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60", // 0.2.10
 			"ghcr.io/evumi/evumi@sha256:ed1f826a8de8420d9878668fbfcf9d606596cf1f0edbabe1f6e6538ccd901a6b", // 0.2.12
 		}, svc.Source.Image)
-		if !reviewed || !slices.Equal(svc.Command, []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}) {
+		if !reviewed || !slices.Equal(svc.Command, AnalyticsCommand) {
 			return invalid("handoff", "evumi-v1 requires a reviewed Evumi object-storage image digest and analytics entrypoint")
 		}
 		if !svc.VolumeOverlap || svc.Replicas != 1 || (svc.Strategy != core.StrategyBlueGreen && svc.Strategy != core.StrategyRolling) || svc.Port < 1 || svc.Health.Path != "/_evumi/ready" || svc.StopGrace < 60 {
@@ -127,6 +130,54 @@ func Normalize(svc *core.Service) error {
 	return nil
 }
 
+// LeaseHandoff is Evumi's multi-node ownership: a Redis lease picks the one writer among any
+// number of replicas and the databases live in object storage, so the service keeps nothing on
+// a volume and may run on every node (failover and geo routing apply to it).
+const LeaseHandoff = "evumi-lease-v1"
+
+// ReviewedLeaseImages are the Evumi object-storage image digests reviewed to implement
+// LeaseHandoff. Until a release is reviewed it is empty and the protocol is refused.
+var ReviewedLeaseImages []string
+
+// AnalyticsCommand is the reviewed analytics entrypoint of Evumi images.
+var AnalyticsCommand = []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}
+
+func normalizeLease(svc *core.Service) error {
+	d := svc.DuckDB
+	if !slices.Contains(ReviewedLeaseImages, svc.Source.Image) || !slices.Equal(svc.Command, AnalyticsCommand) {
+		return invalid("handoff", LeaseHandoff+" requires a reviewed multi-node Evumi object-storage image digest and the analytics entrypoint")
+	}
+	if d.Storage != core.DuckDBStorageR2 {
+		return invalid("storage", LeaseHandoff+" keeps the databases in object storage; set storage r2")
+	}
+	if err := normalizeR2(d.R2); err != nil {
+		return err
+	}
+	if d.MountPath == "" {
+		d.MountPath = DefaultMountPath
+	}
+	if d.MountPath != path.Clean(d.MountPath) || !strings.HasPrefix(d.MountPath, "/") || d.MountPath == "/" {
+		return invalid("mount_path", "mount_path must be a clean absolute path")
+	}
+	// The mount path is scratch space in the container: a volume would pin the service to a node.
+	if len(svc.Volumes) > 0 || svc.VolumeOverlap {
+		return invalid("handoff", LeaseHandoff+" keeps nothing on a volume; remove the service's volumes")
+	}
+	if svc.Replicas < 1 || (svc.Strategy != core.StrategyBlueGreen && svc.Strategy != core.StrategyRolling) || svc.Port < 1 || svc.Health.Path != "/_evumi/ready" || svc.StopGrace < 60 {
+		return invalid("handoff", LeaseHandoff+" requires bluegreen or rolling, an HTTP port, /_evumi/ready and at least 60 seconds stop grace")
+	}
+	svc.Stateful, svc.Canary = false, 0
+	return nil
+}
+
+// ValidateLeaseSettings is the shared multi-node contract between templates and deployment.
+func ValidateLeaseSettings(vars map[string]string) error {
+	if vars["EVUMI_OWNERSHIP"] != "redis" || !handoffCompatibility.MatchString(vars["EVUMI_HANDOFF_COMPATIBILITY"]) || len(vars["INTERNAL_API_SECRET"]) < 32 || vars["EVUMI_MIGRATION_MODE"] != "" || vars["EVUMI_HANDOFF_HOST"] != "" {
+		return invalid("handoff", "multi-node Evumi needs EVUMI_OWNERSHIP=redis, a compatibility identifier and an internal secret of at least 32 characters, and no migration mode or fixed handoff host")
+	}
+	return nil
+}
+
 func normalizeR2(r *core.DuckDBR2) error {
 	if r == nil {
 		return invalid("r2", "storage r2 needs r2.bucket, r2.endpoint and r2.prefix")
@@ -163,6 +214,13 @@ func validEndpoint(e string) bool {
 		host = h
 	}
 	return len(host) <= 253 && hostRe.MatchString(host)
+}
+
+// LeaseUpgrade reports whether next is the one storage change Locked refuses that a migration
+// makes safe: an evumi-v1 service moving to LeaseHandoff. Its data must already be in next's
+// bucket and prefix (native migration, or the same R2 settings); the caller confirms that.
+func LeaseUpgrade(cur, next *core.DuckDB) bool {
+	return cur != nil && next != nil && cur.Handoff == "evumi-v1" && next.Handoff == LeaseHandoff && next.Storage == core.DuckDBStorageR2
 }
 
 // Locked reports whether next changes what decides where cur's data lives. Once a service has
@@ -256,6 +314,15 @@ func ValidateHandoff(svc *core.Service, image string, vars map[string]string) er
 	copy.Source.Image = image
 	if err := Normalize(&copy); err != nil {
 		return err
+	}
+	if svc.DuckDB.Handoff == LeaseHandoff {
+		if err := ValidateLeaseSettings(vars); err != nil {
+			return err
+		}
+		if vars[StorageKey] != "s3" {
+			return invalid("handoff", LeaseHandoff+" needs the object storage credentials in this environment")
+		}
+		return nil
 	}
 	if err := ValidateHandoffSettings(vars); err != nil {
 		return err

@@ -350,6 +350,16 @@ func Normalize(svc *core.Service) error {
 		}
 		svc.Replicas = max(svc.Replicas, 1)
 		svc.Strategy = core.StrategyRolling
+	} else if k.Name == "libsql" && svc.Platform == core.PlatformD2 {
+		// A project D2 database runs sqld's own primary and replicas (libsql_members.go).
+		if svc.Replicas > MaxMembers {
+			return fmt.Errorf("a D2 database runs at most %d members (one primary and %d replicas)", MaxMembers, MaxMembers-1)
+		}
+		svc.Replicas = max(svc.Replicas, 1)
+		svc.Strategy = core.StrategyRecreate
+		if svc.Replicas > 1 {
+			svc.Strategy = core.StrategyRolling
+		}
 	} else {
 		svc.Replicas = 1
 		svc.Strategy = core.StrategyRecreate
@@ -644,8 +654,24 @@ func (m *Manager) ensureCredentials(ctx context.Context, os store.OrgStore, db *
 }
 
 // Link links serviceID to the database and sets the URL variable in every active environment.
+// An application of another project of the org links to an org-shared database only (orgshare.go).
 func (m *Manager) Link(ctx context.Context, orgID, databaseID, serviceID, by string) error {
-	err := m.Store.Tx(ctx, func(st store.Store) error {
+	os := m.Store.Org(orgID)
+	db, err := os.Service(ctx, databaseID)
+	if err != nil {
+		return err
+	}
+	if !IsDatabase(db) {
+		return ErrNotDatabase
+	}
+	t, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return err
+	}
+	if t.ProjectID != db.ProjectID {
+		return m.linkShared(ctx, orgID, db, t, by)
+	}
+	err = m.Store.Tx(ctx, func(st store.Store) error {
 		return m.LinkIn(ctx, st, orgID, databaseID, serviceID, by)
 	})
 	if err == nil {
@@ -665,6 +691,7 @@ func (m *Manager) pushDatabase(ctx context.Context, orgID, databaseID string) {
 	if _, shared, err := SharedPreview(ctx, os, db); err == nil && shared {
 		m.PushPreviews(ctx, orgID, db.ProjectID)
 	}
+	m.pushConsumers(ctx, orgID, db)
 }
 
 // LinkIn is Link on st, which may already be a transaction the caller commits with its own writes.
@@ -687,6 +714,9 @@ func (m *Manager) LinkIn(ctx context.Context, st store.Store, orgID, databaseID,
 	if IsDatabase(t) {
 		return fmt.Errorf("%s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
 	}
+	if err := checkLinkConflict(ctx, os, t, db, false); err != nil {
+		return err
+	}
 	if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now(), RedisDB: -1}); err != nil {
 		return err
 	}
@@ -706,8 +736,9 @@ func (m *Manager) LinkIn(ctx context.Context, st store.Store, orgID, databaseID,
 	return nil
 }
 
-// Unlink removes the link. The URL variable is left in place (the user may rely on it) and
-// can be deleted like any variable.
+// Unlink removes the link. Within a project the URL variable is left in place (the user may rely
+// on it) and can be deleted like any variable; an org-shared link's variables are removed with
+// it (unlinkShared), since their gateway address goes away.
 func (m *Manager) Unlink(ctx context.Context, orgID, databaseID, serviceID string) error {
 	os := m.Store.Org(orgID)
 	db, err := os.Service(ctx, databaseID)
@@ -723,6 +754,13 @@ func (m *Manager) Unlink(ctx context.Context, orgID, databaseID, serviceID strin
 	}
 	if db.OwnerServiceID == serviceID || db.Platform == core.PlatformD2 && target.Source.Type == core.SourceWorker {
 		return core.ErrConflict
+	}
+	if target.ProjectID != db.ProjectID {
+		err := m.unlinkShared(ctx, os, db, target)
+		if !errors.Is(err, core.ErrNotFound) {
+			m.pushDatabase(ctx, orgID, databaseID)
+		}
+		return err
 	}
 	if err := os.DeleteServiceLink(ctx, databaseID, serviceID); err != nil {
 		return err
@@ -742,18 +780,25 @@ func (m *Manager) Unlink(ctx context.Context, orgID, databaseID, serviceID strin
 // variable removed, never a value.
 func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *core.Service) ([]string, error) {
 	if !IsDatabase(db) {
-		return m.unbindApp(ctx, os, db)
+		shared, serr := m.unbindShared(ctx, os, db)
+		own, err := m.unbindApp(ctx, os, db)
+		return append(shared, own...), errors.Join(serr, err)
+	}
+	// Other projects' consumers lose it even when its own project is being deleted.
+	consumers, cerr := m.dropConsumers(ctx, os, db)
+	if cerr != nil {
+		m.log().Warn("drop org-shared database consumers", "service", db.ID, "err", cerr)
 	}
 	// The service is marked deleting: the previews lose its gateway now, not at the next sync.
 	if _, shared, err := SharedPreview(ctx, os, db); err == nil && shared {
 		m.PushPreviews(ctx, os.OrgID(), db.ProjectID)
 	}
 	if p, err := os.Project(ctx, db.ProjectID); err != nil || p.Deleting {
-		return nil, err // the whole project goes: nothing to keep consistent
+		return consumers, err // the whole project goes: nothing else to keep consistent
 	}
 	links, err := os.ServiceLinks(ctx, db.ID)
 	if err != nil || len(links) == 0 {
-		return nil, err
+		return consumers, err
 	}
 	// Keys still owned by another database linked to the same service.
 	svcs, err := os.Services(ctx, db.ProjectID)
@@ -812,6 +857,7 @@ func (m *Manager) ServiceDeleting(ctx context.Context, os store.OrgStore, db *co
 			errs = append(errs, err)
 		}
 	}
+	removed = append(removed, consumers...)
 	sort.Strings(removed)
 	return removed, errors.Join(errs...)
 }
@@ -872,6 +918,15 @@ func (m *Manager) unbindApp(ctx context.Context, os store.OrgStore, svc *core.Se
 // database/role created for it, so deleting svc also drops that database/role. Callers (e.g.
 // api.deleteService) use it to require an explicit confirmation first.
 func (m *Manager) HasIsolatedLinks(ctx context.Context, os store.OrgStore, projectID, serviceID string) (bool, error) {
+	shared, err := os.ProjectSharedLinks(ctx, projectID)
+	if err != nil {
+		return false, err
+	}
+	for _, l := range shared {
+		if l.ServiceID == serviceID && l.IsolatedDB != "" {
+			return true, nil
+		}
+	}
 	svcs, err := os.Services(ctx, projectID)
 	if err != nil {
 		return false, err
@@ -907,6 +962,9 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 			return fmt.Errorf("%s is shared by the project's previews and runs in its preview resource scope, not in a pull request: %w", svc.Name, core.ErrConflict)
 		}
 		_, err := m.ensureCredentials(ctx, os, svc, env)
+		return err
+	}
+	if err := m.restoreShared(ctx, os, svc, env); err != nil {
 		return err
 	}
 	svcs, err := os.Services(ctx, svc.ProjectID)

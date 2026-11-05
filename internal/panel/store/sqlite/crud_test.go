@@ -470,7 +470,10 @@ func TestInstancesAndMetrics(t *testing.T) {
 	must(t, os.UpdateInstanceRouting(ctx, j.ID, "", core.InstanceStopped, 0))
 	isErr(t, os.UpdateInstanceRouting(ctx, "ins_missing", "", core.InstanceStopped, 0), core.ErrNotFound)
 	isErr(t, os.UpdateInstanceAddr(ctx, "ins_missing", "", "x"), core.ErrNotFound)
-	if got, _ := os.Instance(ctx, j.ID); got.ContainerID != "c2" || got.BackendAddr != "127.0.0.1:3" || got.State != core.InstanceStopped {
+	must(t, os.UpdateInstanceExtraBackends(ctx, j.ID, map[int]string{5001: "100.64.0.2:40001"}))
+	isErr(t, os.UpdateInstanceExtraBackends(ctx, "ins_missing", nil), core.ErrNotFound)
+	if got, _ := os.Instance(ctx, j.ID); got.ContainerID != "c2" || got.BackendAddr != "127.0.0.1:3" || got.State != core.InstanceStopped ||
+		got.ExtraBackends[5001] != "100.64.0.2:40001" {
 		t.Fatalf("field-level writes: %+v", got)
 	}
 	all, _ := os.Instances(ctx, g.deployment.ID)

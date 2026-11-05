@@ -7,16 +7,17 @@ import { q, qk, valkeyBusy } from '@/lib/queries'
 import { VALKEY_CAPABILITIES, type CapabilityName, type ProjectCapabilities, type ValkeyStatus } from '@/lib/types'
 import { disablesValkey, tabEnabled, withCapability, type CapabilityTab } from '@/lib/capabilities'
 import { cn, fmtBytes, fmtMem } from '@/lib/utils'
-import { relTime, useLang, useT } from '@/i18n'
+import { storageApi, storageKey, type StorageStandbyStatus, type StorageView } from '@/lib/storage'
+import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError } from './shell'
-import { Dot, ErrorState } from './common'
+import { Dot, ErrorState, Mono, Segmented } from './common'
 import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardBody, CardHeader } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, Skeleton, toast } from './ui/feedback'
-import { Input } from './ui/input'
+import { Checkbox, Input } from './ui/input'
 import { Switch } from './ui/menu'
 
 export const CAPABILITY_ICONS: Record<CapabilityName, LucideIcon> = {
@@ -166,7 +167,7 @@ export function ValkeyBadge({ status }: { status: ValkeyStatus }) {
 }
 
 /** The project's Valkey: status, memory, and what turning things on and off does to it. */
-function ValkeyPanel({ caps, onRetry, retrying }: { caps: ProjectCapabilities; onRetry?: () => void; retrying?: boolean }) {
+function ValkeyPanel({ caps, onRetry, retrying, members }: { caps: ProjectCapabilities; onRetry?: () => void; retrying?: boolean; members?: React.ReactNode }) {
   const t = useT()
   const lang = useLang()
   const v = caps.valkey
@@ -211,6 +212,7 @@ function ValkeyPanel({ caps, onRetry, retrying }: { caps: ProjectCapabilities; o
           {onRetry && <Button className="mt-2" size="sm" loading={retrying} onClick={onRetry}>{t.common.retry}</Button>}
         </Callout>
       )}
+      {members}
       {valkeyBusy(caps) && <p className="mt-2 font-desc text-sm text-description">{t.caps.valkeyBusy}</p>}
       {v.status === 'provisioning' && <p className="mt-2 font-desc text-xs text-description">{t.caps.provisioningLimits}</p>}
       <p className="mt-3 font-desc text-sm text-description">{t.caps.valkeyNote}</p>
@@ -218,8 +220,206 @@ function ValkeyPanel({ caps, onRetry, retrying }: { caps: ProjectCapabilities; o
   )
 }
 
+const MEMBER_COUNTS = ['1', '3', '5'] as const
+
+/** How many Valkey replicas beside the one primary: owners pick 0, 2 or 4 (1, 3 or 5 members); once replicated there is no way back. */
+function ValkeyMembers({ org, project, caps, isOwner }: { org: string; project: string; caps: ProjectCapabilities; isOwner: boolean }) {
+  const t = useT()
+  const qc = useQueryClient()
+  const v = caps.valkey
+  const current = Math.max(1, v.members || 1)
+  const [asking, setAsking] = React.useState<number>()
+  const m = useMutation({
+    mutationFn: (n: number) => api.setValkeyMembers(org, project, n),
+    onSuccess: (c, n) => {
+      qc.setQueryData(qk.capabilities(org, project), c)
+      setAsking(undefined)
+      toast(t.caps.membersChanged(n - 1))
+    },
+    onError: (e) => toastError(t, e),
+    onSettled: () => void qc.invalidateQueries({ queryKey: qk.capabilities(org, project) }),
+  })
+  if (v.status === 'none' || v.status === 'deleting') return null
+  const editable = isOwner && !valkeyBusy(caps) && !m.isPending
+  const options = MEMBER_COUNTS.filter((n) => current === 1 || n !== '1').map((n) => ({ value: n, label: t.caps.replicaCount(Number(n) - 1) }))
+  return (
+    <div className="mt-4" data-testid="valkey-members">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span id="valkey-members-label" className="font-desc text-sm text-subtitle">
+          {t.caps.members}
+          {editable && <span className="ml-2 text-xs text-helper">{t.caps.replicaLayout(current - 1)}</span>}
+        </span>
+        {editable ? (
+          <Segmented
+            size="sm"
+            aria-label={t.caps.members}
+            value={String(current) as (typeof MEMBER_COUNTS)[number]}
+            options={options}
+            onChange={(n) => Number(n) !== current && setAsking(Number(n))}
+          />
+        ) : (
+          <span className="font-desc text-sm tabular-nums text-title" aria-labelledby="valkey-members-label">{t.caps.replicaLayout(current - 1)}</span>
+        )}
+      </div>
+      {v.member_status?.length > 1 && (
+        <ul className="mt-2 divide-y divide-border-light rounded-lg border border-border-light" data-testid="valkey-member-list">
+          {v.member_status.map((x) => (
+            <li key={x.ordinal} className="flex items-center justify-between gap-3 px-3 py-2 font-desc text-sm">
+              <span className="flex min-w-0 items-center gap-2">
+                <Dot tone={x.running ? 'ok' : 'danger'} />
+                <span className="text-title">{t.caps.membersRole[x.role]}</span>
+                {!x.running && <span className="text-xs text-helper">{t.caps.memberStopped}</span>}
+              </span>
+              <Mono className="truncate text-xs text-description">{x.node_id}</Mono>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="mt-2 font-desc text-xs text-description">
+        {t.caps.membersHint} {!isOwner ? t.caps.membersOwners : current > 1 ? t.caps.membersOneLocked : ''}
+      </p>
+      <Dialog open={asking !== undefined} onOpenChange={(o) => !o && setAsking(undefined)}>
+        <DialogContent
+          title={asking ? t.caps.membersConfirmTitle(asking - 1) : ''}
+          description={asking ? t.caps.membersConfirmBody(asking - 1) : ''}
+          className="sm:max-w-md"
+          footer={
+            <>
+              <Button onClick={() => setAsking(undefined)}>{t.common.cancel}</Button>
+              <Button variant="primary" loading={m.isPending} onClick={() => asking && m.mutate(asking)}>
+                {asking ? t.caps.membersConfirmAction(asking - 1) : ''}
+              </Button>
+            </>
+          }
+        />
+      </Dialog>
+    </div>
+  )
+}
+
+const standbyTone: Record<StorageStandbyStatus, 'ok' | 'progress' | 'danger' | 'warn'> = {
+  provisioning: 'progress',
+  seeding: 'progress',
+  ready: 'ok',
+  failed: 'danger',
+  offline: 'warn',
+  recovering: 'progress',
+}
+
+/** Object storage high availability: one primary that pushes every write to up to two standbys; owners choose the standby nodes. */
+function StorageStandbys({ org, project, isOwner }: { org: string; project: string; isOwner: boolean }) {
+  const t = useT()
+  const lang = useLang()
+  const qc = useQueryClient()
+  const ctx = { org, project, environment: '' }
+  const view = useQuery({ queryKey: storageKey(ctx), queryFn: () => storageApi.view(ctx) })
+  const [editing, setEditing] = React.useState<string[]>()
+  const m = useMutation({
+    mutationFn: (nodes: string[]) => storageApi.setStandbys(ctx, nodes),
+    onSuccess: (v) => {
+      qc.setQueryData<StorageView>(storageKey(ctx), (prev) => ({ ...prev, ...v, candidates: v.candidates ?? [], buckets: prev?.buckets ?? [], bindings: prev?.bindings ?? [], replicas: prev?.replicas ?? [] }))
+      setEditing(undefined)
+      toast(t.storage.ha.saved)
+    },
+    onError: (e) => toastError(t, e),
+    onSettled: () => void qc.invalidateQueries({ queryKey: ['org', org, 'project', project, 'storage'] }),
+  })
+  const v = view.data
+  if (!v || !v.enabled) return null
+  const standbys = v.standbys ?? []
+  const managed = v.ownership === 'managed'
+  const nodeName = (id: string) => v.replica_nodes?.find((n) => n.id === id)?.name ?? standbys.find((s) => s.node_id === id)?.node_name ?? id
+  // Nodes the owner may pick: online workers other than the primary's, plus the current standbys (even when offline).
+  const choices = [...(v.replica_nodes ?? []).map((n) => ({ id: n.id, name: n.name }))]
+  for (const s of standbys) if (!choices.some((c) => c.id === s.node_id)) choices.push({ id: s.node_id, name: s.node_name || s.node_id })
+  const unchanged = editing && editing.length === standbys.length && editing.every((n) => standbys.some((s) => s.node_id === n))
+  return (
+    <section aria-labelledby="storage-ha-title" className="border-t border-border-light pt-4" data-testid="storage-ha">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 id="storage-ha-title" className="flex items-center gap-2 text-base font-medium text-title">
+          <HardDrive className="size-4 text-description" aria-hidden />
+          {t.storage.ha.title}
+        </h4>
+        <span className="flex items-center gap-2">
+          <span className="font-desc text-sm text-description">{t.storage.ha.layout(standbys.length)}</span>
+          {isOwner && managed && (
+            <Button size="sm" onClick={() => setEditing(standbys.map((s) => s.node_id))}>
+              {t.storage.ha.edit}
+            </Button>
+          )}
+        </span>
+      </div>
+      <ul className="mt-3 divide-y divide-border-light rounded-lg border border-border-light" data-testid="storage-ha-members">
+        <li className="flex items-center justify-between gap-3 px-3 py-2 font-desc text-sm">
+          <span className="flex min-w-0 items-center gap-2">
+            <Dot tone={v.status === 'ready' ? 'ok' : v.status === 'failed' ? 'danger' : 'progress'} />
+            <span className="text-title">{t.storage.ha.primary}</span>
+          </span>
+          <Mono className="truncate text-xs text-description">{v.node_name || (v.node_id ? nodeName(v.node_id) : '—')}</Mono>
+        </li>
+        {standbys.map((s) => (
+          <li key={s.node_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-2 font-desc text-sm">
+            <span className="flex min-w-0 items-center gap-2">
+              <Dot tone={standbyTone[s.status]} pulse={standbyTone[s.status] === 'progress'} />
+              <span className="text-title">{t.storage.ha.standby}</span>
+              <Badge tone={standbyTone[s.status]}>{t.storage.ha.statuses[s.status] ?? s.status}</Badge>
+              <span className="text-xs text-helper">{s.last_sync_at ? t.storage.ha.lastSync(relTime(lang, s.last_sync_at)) : t.storage.ha.never}</span>
+            </span>
+            <Mono className="truncate text-xs text-description">{s.node_name || s.node_id}</Mono>
+            {s.error && <p className="w-full break-words text-xs text-danger-fg">{s.error}</p>}
+          </li>
+        ))}
+      </ul>
+      {v.last_failover && (
+        <Callout tone="warn" className="mt-3">
+          {t.storage.ha.failover(nodeName(v.last_failover.from_node), nodeName(v.last_failover.to_node), fmtDateTime(lang, v.last_failover.at))}
+        </Callout>
+      )}
+      <p className="mt-2 font-desc text-xs text-description">
+        {t.storage.ha.hint} {t.storage.ha.window} {!managed ? t.storage.ha.managedOnly : !isOwner ? t.storage.ha.owners : ''}
+      </p>
+      <Dialog open={editing !== undefined} onOpenChange={(o) => !o && !m.isPending && setEditing(undefined)}>
+        <DialogContent
+          title={t.storage.ha.edit}
+          description={t.storage.ha.max}
+          className="sm:max-w-md"
+          footer={
+            <>
+              <Button onClick={() => setEditing(undefined)} disabled={m.isPending}>{t.common.cancel}</Button>
+              <Button variant="primary" loading={m.isPending} disabled={unchanged} onClick={() => editing && m.mutate(editing)}>
+                {t.storage.ha.save}
+              </Button>
+            </>
+          }
+        >
+          {choices.length ? (
+            <fieldset className="flex flex-col gap-2" aria-label={t.storage.ha.edit}>
+              {choices.map((n) => {
+                const checked = !!editing?.includes(n.id)
+                return (
+                  <label key={n.id} className="flex items-center gap-2 font-desc text-sm text-title">
+                    <Checkbox
+                      checked={checked}
+                      disabled={!checked && (editing?.length ?? 0) >= 2}
+                      onChange={(e) => setEditing((cur) => (e.target.checked ? [...(cur ?? []), n.id] : (cur ?? []).filter((x) => x !== n.id)))}
+                    />
+                    {n.name}
+                  </label>
+                )
+              })}
+            </fieldset>
+          ) : (
+            <p className="font-desc text-sm text-description">{t.storage.ha.noNodes}</p>
+          )}
+          <p className="mt-3 font-desc text-xs text-description">{t.storage.ha.confirmBody}</p>
+        </DialogContent>
+      </Dialog>
+    </section>
+  )
+}
+
 /** Project settings → Capabilities: one switch per capability, and the Valkey they share. */
-export function CapabilitiesSettings({ org, project, projectName, canWrite }: { org: string; project: string; projectName: string; canWrite: boolean }) {
+export function CapabilitiesSettings({ org, project, projectName, canWrite, isOwner = false }: { org: string; project: string; projectName: string; canWrite: boolean; isOwner?: boolean }) {
   const t = useT()
   const caps = useQuery(q.capabilities(org, project))
   const { toggle, dialog, pending } = useCapabilityToggle(org, project, projectName)
@@ -269,7 +469,8 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite }: { 
             )
           })}
         </ul>
-        {c ? <ValkeyPanel caps={c} retrying={!!pending} onRetry={canWrite ? () => { const name = VALKEY_CAPABILITIES.find((n) => c[n]?.enabled); if (name) toggle(name, true) } : undefined} /> : <Skeleton className="h-24 w-full rounded-lg" />}
+        {c?.storage?.enabled && <StorageStandbys org={org} project={project} isOwner={isOwner} />}
+        {c ? <ValkeyPanel caps={c} members={<ValkeyMembers org={org} project={project} caps={c} isOwner={isOwner} />} retrying={!!pending} onRetry={canWrite ? () => { const name = VALKEY_CAPABILITIES.find((n) => c[n]?.enabled); if (name) toggle(name, true) } : undefined} /> : <Skeleton className="h-24 w-full rounded-lg" />}
       </CardBody>
       {dialog}
     </Card>

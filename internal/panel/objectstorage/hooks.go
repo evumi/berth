@@ -86,6 +86,7 @@ func (m *Manager) revokeServiceBindings(ctx context.Context, os store.OrgStore, 
 			return out, upstreamError(err)
 		}
 		r.Status = "revoked"
+		m.revokeMembers(ctx, os, d)
 		out = append(out, svc.ID+"/"+r.EnvironmentID+"/BERTH_S3_*")
 		if err = m.save(ctx, os, svc.ProjectID, d); err != nil {
 			return out, err

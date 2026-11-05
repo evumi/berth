@@ -86,8 +86,8 @@ func TestGeoProxyLocalLookupAndFallback(t *testing.T) {
 			}
 		})
 	}
-	if calls != 3 {
-		t.Fatal("lookup not exactly once per request", calls)
+	if calls != 6 {
+		t.Fatal("expected lookups for routing and backend headers", calls)
 	}
 	pool := srv.pools["app.example"]
 	if err := srv.Apply(table); err != nil {
@@ -105,6 +105,7 @@ func TestGeoProxyLocalLookupAndFallback(t *testing.T) {
 		t.Fatal("all unhealthy", w.Code)
 	}
 }
+
 // G6: a host whose geo (or WAF) profile fails to decode - e.g. a newer panel talking to an
 // older agent, outside its validation limits - must not take the rest of the table down with
 // it. It is served plain (no geo), every other host is unaffected.

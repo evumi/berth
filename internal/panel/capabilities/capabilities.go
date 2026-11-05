@@ -19,11 +19,13 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -154,8 +156,20 @@ type ValkeyView struct {
 	Error         string     `json:"error"`
 	MemoryLimitMB int        `json:"memory_limit_mb"`
 	UsedBytes     int64      `json:"used_bytes"`
-	NodeID        string     `json:"node_id"`
+	NodeID        string     `json:"node_id"` // the primary's
 	UpdatedAt     *time.Time `json:"updated_at"`
+	// Members is the member count the owner chose (1, 3 or 5); MemberStatus lists the members
+	// of a Valkey that runs several, with the node each runs on.
+	Members      int                `json:"members"`
+	MemberStatus []ValkeyMemberView `json:"member_status"`
+}
+
+// ValkeyMemberView is one member of a replicated project Valkey.
+type ValkeyMemberView struct {
+	Ordinal int         `json:"ordinal"`
+	Role    core.DBRole `json:"role"` // primary | replica | syncing
+	NodeID  string      `json:"node_id"`
+	Running bool        `json:"running"` // a healthy container serves it
 }
 
 // View is GET .../capabilities.
@@ -202,7 +216,7 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 			return nil, err
 		}
 	}
-	v.Valkey = ValkeyView{Status: "none", MemoryLimitMB: m.memoryMB()}
+	v.Valkey = ValkeyView{Status: "none", MemoryLimitMB: m.memoryMB(), Members: 1, MemberStatus: []ValkeyMemberView{}}
 	pv, err := os.ProjectValkey(ctx, projectID)
 	switch {
 	case errors.Is(err, core.ErrNotFound):
@@ -211,11 +225,49 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 		return nil, err
 	}
 	at := pv.UpdatedAt
-	v.Valkey = ValkeyView{Status: pv.Status, Error: pv.Error, MemoryLimitMB: pv.MemoryLimitMB, UsedBytes: pv.UsedBytes, UpdatedAt: &at}
+	v.Valkey = ValkeyView{Status: pv.Status, Error: pv.Error, MemoryLimitMB: pv.MemoryLimitMB, UsedBytes: pv.UsedBytes, UpdatedAt: &at,
+		Members: 1, MemberStatus: []ValkeyMemberView{}}
 	if t, err := m.target(ctx, os, pv); err == nil {
 		v.Valkey.NodeID = t.nodeID
 	}
+	if err := m.memberStatus(ctx, os, pv, &v.Valkey); err != nil {
+		return nil, err
+	}
 	return v, nil
+}
+
+func (m *Manager) memberStatus(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, v *ValkeyView) error {
+	svc, err := os.Service(ctx, pv.ServiceID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil // being deleted
+	}
+	if err != nil {
+		return err
+	}
+	v.Members = max(svc.Replicas, 1)
+	env, err := prodEnv(ctx, os, pv.ProjectID)
+	if err != nil {
+		return err
+	}
+	ms, err := os.DBMembers(ctx, svc.ID, env.ID)
+	if err != nil {
+		return err
+	}
+	insts, err := os.ServiceInstances(ctx, svc.ID, env.ID)
+	if err != nil {
+		return err
+	}
+	running := map[int]bool{}
+	for _, i := range insts {
+		if i.Member != databases.ProxyMember && i.State == core.InstanceHealthy && i.ContainerID != "" {
+			running[i.Member] = true
+		}
+	}
+	sort.Slice(ms, func(i, j int) bool { return ms[i].Ordinal < ms[j].Ordinal })
+	for _, mb := range ms {
+		v.MemberStatus = append(v.MemberStatus, ValkeyMemberView{Ordinal: mb.Ordinal, Role: mb.Role, NodeID: mb.NodeID, Running: running[mb.Ordinal]})
+	}
+	return nil
 }
 
 // Change is what a Set did (audit meta; no secrets).

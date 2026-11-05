@@ -41,6 +41,11 @@ func (m *Manager) reconcileCommand(ctx context.Context, a *activeRun, r *store.C
 			InspectJob: &agentpb.InspectJob{RunId: r.ID, OrgId: r.OrgID},
 		}})
 		cancel()
+		if err != nil {
+			if why := m.nodeGone(ctx, r); why != "" {
+				return result{status: store.RunResultUnknown, err: why + "; the run will not be sent again", final: true}
+			}
+		}
 		if err == nil && !res.GetOk() {
 			// An unsupported protocol is conclusive; a Docker/journal read failure is
 			// not. Keep observing through transient failures without discarding evidence.
@@ -74,6 +79,25 @@ func (m *Manager) reconcileCommand(ctx context.Context, a *activeRun, r *store.C
 		case <-timer.C:
 		}
 	}
+}
+
+// recoverGiveUp is how long past its own timeout a run waits for a node that stays away. The
+// run's result is lost then, but the job runs again at its next slot instead of never.
+const recoverGiveUp = time.Hour
+
+// nodeGone says why the run's node will not report back, or "" while it still may.
+func (m *Manager) nodeGone(ctx context.Context, r *store.CronRun) string {
+	n, err := m.Store.System().Node(ctx, r.NodeID)
+	if errors.Is(err, core.ErrNotFound) {
+		return "the original node was removed"
+	}
+	if err != nil || n.Status == core.NodeOnline || r.StartedAt.IsZero() {
+		return ""
+	}
+	if m.now().Sub(r.StartedAt) > time.Duration(r.TimeoutSeconds)*time.Second+recoverGiveUp {
+		return "the original node has been away for over an hour past the run's timeout"
+	}
+	return ""
 }
 
 func (m *Manager) removeDeletedExecution(r *store.CronRun) {

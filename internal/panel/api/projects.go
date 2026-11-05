@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 )
 
 func (s *server) listProjects(w http.ResponseWriter, r *http.Request) {
@@ -139,6 +140,13 @@ func (s *server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	p, err := os.Project(ctx, chi.URLParam(r, "project"))
 	if err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if inUse, err := databases.SharedInUse(ctx, os, p.ID, ""); err != nil {
+		s.writeError(w, r, err)
+		return
+	} else if inUse {
+		s.writeError(w, r, conflict("services of other projects use a database this project shares; unlink them first"))
 		return
 	}
 	if s.d.Teardown != nil {

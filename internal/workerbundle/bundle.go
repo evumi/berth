@@ -52,13 +52,19 @@ var paramRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var packageRE = regexp.MustCompile(`^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
 var versionRE = regexp.MustCompile(`^[A-Za-z0-9^~<>=*|.+ -]+$`)
 
+// ValidDatabase reports whether d is a Worker database mode. Workers keep no local data: they
+// run without a database or on libSQL (D2), so any number of replicas may serve them.
+func ValidDatabase(d string) bool { return d == "none" || d == "libsql" }
+
+var errDatabase = errors.New("worker: database must be none or libsql")
+
 // Validate is shared by the panel and agent. It does not inspect or evaluate JavaScript.
 func Validate(s Source) ([]Route, error) {
 	if len(s.Files) == 0 || len(s.Files) > MaxFiles {
 		return nil, errors.New("worker: must contain between 1 and 128 files")
 	}
-	if s.Database != "" && s.Database != "none" && s.Database != "sqlite" && s.Database != "libsql" {
-		return nil, errors.New("worker: database must be none, sqlite or libsql")
+	if s.Database != "" && !ValidDatabase(s.Database) {
+		return nil, errDatabase
 	}
 	if len(s.Revision) > 128 || strings.ContainsAny(s.Revision, "\r\n\x00") {
 		return nil, errors.New("worker: invalid revision")
@@ -285,13 +291,9 @@ func Write(parent string, s Source) (string, error) {
 	}
 	database := s.Database
 	if database == "" {
-		database = "sqlite"
+		database = "none"
 	}
-	sqliteEnv := ""
-	if database == "sqlite" {
-		sqliteEnv = " BERTH_SQLITE_PATH=/data/worker.sqlite"
-	}
-	dockerfile := "FROM " + BunImage + "\nWORKDIR /app\nCOPY --chown=bun:bun . .\nRUN [\"mkdir\", \"-p\", \"/data\"]\nRUN [\"chown\", \"bun:bun\", \"/app\", \"/data\"]\nUSER bun\n" + install + "\nENV NODE_ENV=production PORT=3000" + sqliteEnv + " BERTH_WORKER_DATABASE=" + database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \".berth/runner.ts\"]\n"
+	dockerfile := "FROM " + BunImage + "\nWORKDIR /app\nCOPY --chown=bun:bun . .\nRUN [\"chown\", \"bun:bun\", \"/app\"]\nUSER bun\n" + install + "\nENV NODE_ENV=production PORT=3000 BERTH_WORKER_DATABASE=" + database + "\nEXPOSE 3000\nCMD [\"bun\", \"run\", \"--no-install\", \".berth/runner.ts\"]\n"
 	if err := write("Dockerfile", dockerfile); err != nil {
 		return "", err
 	}

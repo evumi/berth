@@ -44,6 +44,19 @@ Direct and Cloudflare traffic coexist by default: only official Cloudflare peers
 CF-Connecting-IP. Custom proxies use separately configured trusted CIDRs and a permitted header.
 Only node-local Traefik can supply the original peer chain; do not enable
 `forwardedHeaders.insecure`. User-supplied country headers are never used for routing.
+
+Applications receiving requests through a trusted Edge can read `X-Berth-Client-IP` and
+`X-Berth-Client-Country` (a two-letter country code). Edge uses the platform trusted-proxy
+policy even when WAF and geographic routing are disabled. A verified Cloudflare peer takes
+precedence, including its valid country header; otherwise Edge uses the configured policy and
+local GeoIP lookup. Cloudflare ranges come from the panel's refreshed list. Unlike WAF, request
+scripts and routing, these headers prefer a verified Cloudflare peer even under a custom policy.
+Edge removes client-supplied variants; it omits the country when neither
+source can resolve it, and omits the IP if
+the source cannot be established. Applications can trust these headers only when requests
+cannot bypass Edge; direct backend connections, old agents and dedicated S3 routes do not
+provide this guarantee. Responses personalized using these headers must declare the relevant
+`Vary` or prohibit shared caching; see [EDGE-CACHE.md](EDGE-CACHE.md).
 A custom header of X-Forwarded-For or X-Real-IP needs each ingress node's own Traefik to
 trust the configured CIDRs before it will forward the header at all; the agent derives and
 persists that trust and recreates Traefik once (seconds of downtime on that node) when it

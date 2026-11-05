@@ -247,6 +247,9 @@ func (m *Manager) LinkExisting(ctx context.Context, st store.Store, orgID, datab
 	if IsDatabase(t) {
 		return fmt.Errorf("%s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
 	}
+	if err := checkLinkConflict(ctx, os, t, db, false); err != nil {
+		return err
+	}
 	link := &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now(), EnvPrefix: prefix, RedisDB: -1}
 	envs, hosts, preview, shared, scope, err := linkExistingHosts(ctx, os, db)
 	if err != nil {
@@ -337,6 +340,9 @@ func (m *Manager) CommitLinkExistingPostgres(ctx context.Context, st store.Store
 	}
 	if IsDatabase(t) {
 		return fmt.Errorf("%s is a database; link applications to databases: %w", t.Name, core.ErrInvalid)
+	}
+	if err := checkLinkConflict(ctx, os, t, p.db, false); err != nil {
+		return err
 	}
 	link := &store.ServiceLink{DatabaseID: p.db.ID, ServiceID: t.ID, CreatedAt: m.now(), EnvPrefix: prefix, RedisDB: -1, IsolatedDB: p.name}
 	envs, hosts, preview, shared, scope, err := linkExistingHosts(ctx, os, p.db)

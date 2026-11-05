@@ -23,6 +23,7 @@
     "@codemirror/search": "^6.7.2",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.43.15",
+    "@evumi/analytics-react": "file:vendor/evumi-analytics-react-0.1.0.tgz",
     "@pierre/diffs": "1.6.1",
     "@pierre/highlights": "0.2.0",
     "@tanstack/charts": "^1.1.0",

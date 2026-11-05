@@ -21,6 +21,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/outbound"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -250,11 +251,11 @@ func TestPrivateTargetsRefusedByDefault(t *testing.T) {
 		t.Fatal("request reached a loopback target")
 	}
 	for _, ip := range []string{"10.0.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.5", "::1", "0.0.0.0"} {
-		if denyPrivate("tcp", net.JoinHostPort(ip, "80"), nil) == nil {
+		if outbound.DenyPrivate("tcp", net.JoinHostPort(ip, "80"), nil) == nil {
 			t.Errorf("%s allowed", ip)
 		}
 	}
-	if denyPrivate("tcp", "93.184.216.34:443", nil) != nil {
+	if outbound.DenyPrivate("tcp", "93.184.216.34:443", nil) != nil {
 		t.Error("public address refused")
 	}
 }

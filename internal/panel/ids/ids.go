@@ -10,20 +10,23 @@ import (
 // Prefixes in use. The prefix tells a human what kind of object an ID names; code must not
 // rely on it for authorization.
 const (
-	User        = "usr"
-	Org         = "org"
-	Project     = "prj"
-	Environment = "env"
-	Service     = "svc"
-	Deployment  = "dep"
-	Instance    = "ins"
-	Variable    = "var"
-	Domain      = "dom"
-	Node        = "nod"
-	JoinToken   = "jtk"
-	Certificate = "crt"
-	Audit       = "aud"
-	GitHubInst  = "ghi"
+	User                = "usr"
+	Org                 = "org"
+	Project             = "prj"
+	Environment         = "env"
+	Service             = "svc"
+	Deployment          = "dep"
+	Instance            = "ins"
+	Variable            = "var"
+	Domain              = "dom"
+	Node                = "nod"
+	JoinToken           = "jtk"
+	Certificate         = "crt"
+	Audit               = "aud"
+	GitHubInst          = "ghi"
+	AnalyticsProvider   = "anp"
+	AnalyticsConnection = "anc"
+	AnalyticsBinding    = "anb"
 )
 
 var enc = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)

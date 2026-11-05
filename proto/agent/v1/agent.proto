@@ -132,6 +132,9 @@ message Hello {
   bool container_files = 31;
   // Understands RecoverContainer (the panel starts an exited container Docker gave up on).
   bool container_recovery = 32;
+  // Understands RunContainer.extra_ports and returns extra_backend_addrs (D2 replication across
+  // nodes). False (older agents): the panel refuses to send it a RunContainer with extra ports.
+  bool extra_ports = 38;
   bool edge_log_history = 37; // stable boot/sequence IDs for durable event collection
   bool edge_logs = 36; // bounded, sanitized Edge runtime event snapshots
   bool geo_routing = 35; // local MMDB lifecycle and region-aware Edge pools
@@ -183,6 +186,15 @@ message EdgeStatus {
   // from the berth-traefik container at Hello and set by the ingress upgrade. Unset: an older
   // agent, or no Traefik container the agent can inspect (the panel shows "unknown").
   optional bool http3 = 5;
+  // Analytics snippet outcomes per host since the agent started (injected, or skipped by
+  // reason). Empty: no analytics hosts, or an older agent.
+  repeated EdgeAnalyticsHost analytics = 6;
+}
+
+// EdgeAnalyticsHost counts analytics outcomes of one host by reason (edge/inject_analytics.go).
+message EdgeAnalyticsHost {
+  string host = 1;
+  map<string, uint64> outcomes = 2;
 }
 
 // EdgeCacheStatus is the edge response cache since the agent started: counters by result,
@@ -212,6 +224,9 @@ message RunningContainer {
   string container_id = 2;
   string state = 3;        // docker state: running | exited | ...
   string backend_addr = 4;
+  // Published addresses of RunContainer.extra_ports (container port -> host:port), so the
+  // panel follows them like backend_addr when Docker picked the host port.
+  map<int32, string> extra_backend_addrs = 5;
 }
 
 message Heartbeat {
@@ -335,6 +350,8 @@ message RunContainerResult {
   // Host ports published for RunContainer.external_ports (agents without the feature leave it
   // empty, which the panel treats as a failure when it asked for external ports).
   repeated int32 external_host_ports = 3;
+  // host:port of each RunContainer.extra_ports entry, in the same order.
+  repeated string extra_backend_addrs = 4;
 }
 
 message BuildResult {
@@ -405,6 +422,7 @@ message ContainerEvent {
   // panel follows a container Docker restarted onto another port (one an older agent created
   // without a fixed port). Empty when there is none or it could not be read.
   string backend_addr = 6;
+  map<int32, string> extra_backend_addrs = 7; // start: as RunningContainer.extra_backend_addrs
 }
 
 // ExecOutput is terminal output of an exec session (stream_id = the ExecStart request_id),
@@ -735,6 +753,11 @@ message RunContainer {
   // proxies set it: their command writes the complete configuration itself, and an image
   // entrypoint may refuse to start without its own variables (PgBouncer's needs DB_HOST).
   bool exec_command = 23;
+  // extra_ports: container ports published on the backend address like container_port, each at
+  // a host port the agent picks once (a D2 member's replication port, which other nodes reach
+  // through their environment proxies). Needs container_port. Older agents publish none and
+  // return no extra_backend_addrs.
+  repeated int32 extra_ports = 24;
 }
 message ContainerFile {
   string path = 1;     // absolute path inside the container
@@ -866,7 +889,7 @@ message Build {
   map<string, string> worker_files = 15;
   map<string, string> worker_dependencies = 16;
   string worker_revision = 17;
-  string worker_database = 18; // sqlite | libsql
+  string worker_database = 18; // none | libsql
   string worker_lockfile = 19;
   // A full-stack Worker: repo_url/ref/git_token/subdir are cloned as for git, berth.json's
   // "worker" section drives the build, and worker_database is set; worker_files etc. are empty.
@@ -924,6 +947,9 @@ message ApplyRoutes {
   // Panel relay (agents with Hello.panel_relay): the panel hostname's Traefik service points at
   // the literal ${BERTH_PANEL_RELAY_URL}, which the agent replaces with its loopback relay.
   PanelRelay panel_relay = 6;
+  // Platform-wide validated WAFClientIP JSON, independent of per-host plugins.
+  // Absent means an older panel; agents fall back to per-host policies.
+  bytes client_ip_policy = 7;
 }
 // PanelRelay: every panel the relay may forward to, health-checked; at most one passes (one
 // writer). With none healthy, new requests wait (bounded) and are dispatched once, never
@@ -982,6 +1008,15 @@ message EdgeHost {
   bytes script_profile_json = 13;
   bytes geo_profile_json = 14;
   bool cache_off = 15;                  // the service turned the response cache off
+  // Service analytics: the collection script injected into the host's HTML pages. Unset: none.
+  EdgeAnalytics analytics = 16;
+}
+
+message EdgeAnalytics {
+  string script_url = 1;
+  string data_domain = 2;
+  string data_api = 3;
+  string version = 4;
 }
 
 message EdgeBackend {
@@ -1076,6 +1111,14 @@ message ProxiedService {
   int32 port = 2;                // container port the clients dial
   repeated string backends = 3;  // remote host:port (mesh IP + published port)
   string service_id = 4;         // stable hostname derived with EnvProxy.env_id; alias retained for older agents
+  // Further ports the same names listen on (a D2 member's replication port), each with its own
+  // backends. Older agents ignore them.
+  repeated ProxiedPort extra_ports = 6;
+}
+
+message ProxiedPort {
+  int32 port = 1;
+  repeated string backends = 2;
 }
 
 // SetConfig updates the node's in-memory config cache (ARCHITECTURE "Config"). The panel sends
@@ -1145,6 +1188,7 @@ message EnvQueues {
   bool alarms = 8;           // the alarms capability is on
   int64 messages_per_day = 9; // publish limit per environment and UTC day (0: none)
   bool queues_enabled = 10;  // the queues capability is on (else only the alarm queue is served)
+  int32 replica_acks = 12;   // replicas a durable write also waits for the AOF fsync of (0: the local disk only)
 }
 
 message QueueDef {

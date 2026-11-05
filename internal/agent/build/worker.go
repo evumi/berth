@@ -35,8 +35,8 @@ func validateBuildSource(req *agentpb.Build, allowLocal bool) (bool, error) {
 		if req.GetWorkerRevision() == "" || len(req.GetWorkerRevision()) > 128 {
 			return false, errors.New("worker: an editable app needs its revision")
 		}
-		if d := req.GetWorkerDatabase(); d != "none" && d != "sqlite" && d != "libsql" {
-			return false, errors.New("worker: database must be none, sqlite or libsql")
+		if !workerbundle.ValidDatabase(req.GetWorkerDatabase()) {
+			return false, errors.New("worker: database must be none or libsql")
 		}
 		if len(req.GetWorkerLockfile()) > workerbundle.MaxLockBytes {
 			return false, errors.New("worker: lockfile exceeds 1 MiB")
@@ -48,8 +48,8 @@ func validateBuildSource(req *agentpb.Build, allowLocal bool) (bool, error) {
 		if inline || req.GetDockerfilePath() != "" {
 			return false, errors.New("worker: a Git Worker cannot carry editor files or a Dockerfile path")
 		}
-		if d := req.GetWorkerDatabase(); d != "none" && d != "sqlite" && d != "libsql" {
-			return false, errors.New("worker: database must be none, sqlite or libsql")
+		if !workerbundle.ValidDatabase(req.GetWorkerDatabase()) {
+			return false, errors.New("worker: database must be none or libsql")
 		}
 		_, err := gitsrc.ValidateURL(req.GetRepoUrl(), allowLocal)
 		return false, err

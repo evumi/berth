@@ -14,13 +14,12 @@ import (
 	"time"
 
 	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 )
 
 // Run this against the isolated Linux Docker test daemon, never production containers.
-func TestWorkerBuildAndSQLiteRestart(t *testing.T) {
+func TestWorkerBuildAndRestart(t *testing.T) {
 	e := newEnv(t)
 	b := e.builder(Config{Mode: ModeStandard, BuildkitImage: os.Getenv("BERTH_TEST_BUILDKIT_IMAGE")})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -30,8 +29,8 @@ func TestWorkerBuildAndSQLiteRestart(t *testing.T) {
 	request.OrgId = e.org("worker")
 	request.Image = e.image("worker")
 	request.WorkerFiles = map[string]string{
-		"lib/db.ts":               `import {Database} from 'bun:sqlite'; export const db=new Database(Bun.env.BERTH_SQLITE_PATH); db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS counter(n INTEGER NOT NULL); INSERT INTO counter SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM counter)');`,
-		"functions/index.ts":      `import {db} from '@/lib/db'; import isNumber from 'is-number'; export const GET=()=>({...db.query('SELECT n FROM counter').get(),dependency:isNumber(123)}); export const POST=()=>db.query('UPDATE counter SET n=n+1 RETURNING n').get();`,
+		"lib/db.ts":               `export const counter={n:0};`,
+		"functions/index.ts":      `import {counter} from '@/lib/db'; import isNumber from 'is-number'; export const GET=()=>({n:counter.n,dependency:isNumber(123)}); export const POST=()=>({n:++counter.n});`,
 		"functions/users/[id].ts": `export const GET=ctx=>({id:ctx.params.id});`,
 		"functions/users/me.ts":   `export const POST=()=>({static:true});`,
 		"__interceptor__.ts":      `export const onStart=runtime=>runtime.state.set('ready',true); export default async(ctx,next)=>{if(!ctx.runtime.state.get('ready'))throw Error('not initialized');const res=await next(ctx);res.headers.set('x-worker','ready');return res};`,
@@ -51,14 +50,10 @@ func TestWorkerBuildAndSQLiteRestart(t *testing.T) {
 	if info.Config.User != "bun" || info.Config.Labels[LabelImageOrg] != request.OrgId {
 		t.Fatalf("image user/ownership: %+v", info.Config)
 	}
-	volumeName := e.prefix + e.run + "-worker-data"
-	if _, err := e.docker.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volumeName, Labels: map[string]string{testLabel: "1"}}); err != nil {
-		t.Fatal(err)
-	}
 	start := func() (string, string) {
 		t.Helper()
 		port := network.MustParsePort("3000/tcp")
-		created, err := e.docker.ContainerCreate(ctx, client.ContainerCreateOptions{Config: &container.Config{Image: result.Image, ExposedPorts: network.PortSet{port: {}}, Labels: map[string]string{testLabel: "1"}}, HostConfig: &container.HostConfig{Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: volumeName, Target: "/data"}}, PortBindings: network.PortMap{port: {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: ""}}}}})
+		created, err := e.docker.ContainerCreate(ctx, client.ContainerCreateOptions{Config: &container.Config{Image: result.Image, ExposedPorts: network.PortSet{port: {}}, Labels: map[string]string{testLabel: "1"}}, HostConfig: &container.HostConfig{PortBindings: network.PortMap{port: {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: ""}}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,12 +126,10 @@ func TestWorkerBuildAndSQLiteRestart(t *testing.T) {
 	if _, err := e.docker.ContainerRemove(ctx, id, client.ContainerRemoveOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	// Workers keep no local data: a replacement starts from a clean process.
 	_, url = start()
-	if got := check(url, "GET", "/", 200); got["n"] != float64(1) {
-		t.Fatalf("SQLite lost on replacement: %+v", got)
-	}
-	if got := check(url, "POST", "/", 200); got["n"] != float64(2) {
-		t.Fatalf("counter after replacement %+v", got)
+	if got := check(url, "GET", "/", 200); got["n"] != float64(0) {
+		t.Fatalf("state survived replacement: %+v", got)
 	}
 	// Rebuild the same snapshot with its returned lock. A dependency mismatch must not
 	// silently rewrite the saved lock; frozen installation is part of the image contract.
@@ -149,5 +142,5 @@ func TestWorkerBuildAndSQLiteRestart(t *testing.T) {
 	if strings.TrimSpace(locked.WorkerLockfile) != strings.TrimSpace(result.WorkerLockfile) {
 		t.Fatal("lock changed on frozen rebuild")
 	}
-	t.Log("Worker BuildKit image, non-root runtime, alias, interceptor, native routing, SQLite replacement and frozen lock rebuild passed")
+	t.Log("Worker BuildKit image, non-root runtime, alias, interceptor, native routing, stateless replacement and frozen lock rebuild passed")
 }

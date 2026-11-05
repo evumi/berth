@@ -42,6 +42,7 @@ type qEntry struct {
 	secret            string
 	queuesOn, alarms  bool
 	perDay            int
+	replicaAcks       int // durable writes wait for this many replicas too
 	defs              map[string]qdef
 	sum               string // detects a change
 }
@@ -59,13 +60,13 @@ func newQEntry(e *agentpb.EnvConfig) *qEntry {
 	}
 	out := &qEntry{namespace: q.GetPrefix(), org: e.GetOrgId(), project: e.GetProjectId(), env: e.GetEnvId(), backend: q.GetBackend(), user: q.GetUser(),
 		password: q.GetPassword(), key: append([]byte(nil), q.GetMessageKey()...), secret: q.GetSigningSecret(),
-		queuesOn: q.GetQueuesEnabled(), alarms: q.GetAlarms(), perDay: int(q.GetMessagesPerDay()), defs: map[string]qdef{}}
+		queuesOn: q.GetQueuesEnabled(), alarms: q.GetAlarms(), perDay: int(q.GetMessagesPerDay()), replicaAcks: int(q.GetReplicaAcks()), defs: map[string]qdef{}}
 	out.resourceEnv = q.GetResourceEnvironmentId()
 	if out.resourceEnv == "" {
 		out.resourceEnv = out.env
 	}
 	var sum strings.Builder
-	fmt.Fprintf(&sum, "%s|%s|%x|%t|%t|%d", out.backend, out.user, out.key[:4], out.queuesOn, out.alarms, out.perDay)
+	fmt.Fprintf(&sum, "%s|%s|%x|%t|%t|%d|%d", out.backend, out.user, out.key[:4], out.queuesOn, out.alarms, out.perDay, out.replicaAcks)
 	for _, d := range q.GetQueues() {
 		def := queues.Def{Env: out.resourceEnv, Name: d.GetName(), Mode: d.GetMode(), BatchSize: int(d.GetMaxBatchSize()),
 			BatchWait: time.Duration(d.GetMaxBatchTimeoutSeconds()) * time.Second, Concurrency: int(d.GetConcurrency()),
@@ -213,6 +214,9 @@ func (x envExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyR
 	x.s.vpool.put(x.q.backend, x.q.user, c)
 	return r, nil
 }
+
+// ReplicaAcks makes durable writes wait for the replicas of a Valkey with several members.
+func (x envExec) ReplicaAcks() int { return x.q.replicaAcks }
 
 func (s *Server) dialValkey(ctx context.Context, addr string) (*valkey.Conn, error) {
 	if s.cfg.KVDial != nil {

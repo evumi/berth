@@ -166,7 +166,7 @@ type Input struct {
 type Rendered struct {
 	YAML []byte
 	// Hash covers the route document before its confirmation marker, certificate contents and
-	// edge table. The final YAML includes a service named after it, so even certificate renewal
+	// edge table and client IP policy. The final YAML includes a service named after it, so even certificate renewal
 	// changes the file provider's document and can be confirmed through Traefik's API.
 	Hash string
 	// Certs are the certificates referenced from tls.certificates (file stem = cert id).
@@ -178,6 +178,8 @@ type Rendered struct {
 	Edge *agentpb.ApplyEdge
 	// PanelRelay is the relay's backends and health path; nil without Options.PanelRelay.
 	PanelRelay *agentpb.PanelRelay
+	// ClientIPPolicy is the independent platform policy JSON, or nil for legacy semantics.
+	ClientIPPolicy []byte
 }
 
 // CertDirPlaceholder is substituted by the agent when it writes the dynamic config.
@@ -603,11 +605,14 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			if eh.WAF != nil && !opt.NoWAF {
 				h.WafProfileJson, _ = json.Marshal(eh.WAF)
 			}
+			if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
+				h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
+			}
 			switch {
 			case !live && in.Sleeping[dm.EnvironmentID]:
 				// The wake page is the panel's; the gate still applies.
 				name = WakeRouterPrefix + safe(dm.ID)
-				h.Wake, h.Toolbar = true, false
+				h.Wake, h.Toolbar, h.Analytics = true, false, nil
 				wake := opt.PanelBackend
 				if opt.PanelRelay {
 					wake = PanelRelayURLToken
@@ -735,6 +740,14 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	if err != nil {
 		return nil, err
 	}
+	var clientIPPolicy []byte
+	// Agents reject a whole route push with an invalid policy; drop it like an old panel.
+	if in.Edge != nil && in.Edge.ClientIPPolicy != nil && in.Edge.ClientIPPolicy.Validate() == nil {
+		clientIPPolicy, err = json.Marshal(in.Edge.ClientIPPolicy)
+		if err != nil {
+			return nil, fmt.Errorf("encode client IP policy: %w", err)
+		}
+	}
 	h := sha256.New()
 	h.Write(document)
 	for _, c := range certs {
@@ -750,6 +763,10 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		}
 		h.Write([]byte("\x00edge\x00"))
 		h.Write(b)
+	}
+	if clientIPPolicy != nil {
+		h.Write([]byte("\x00client-ip-policy\x00"))
+		h.Write(clientIPPolicy)
 	}
 	if relay != nil {
 		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(relay)
@@ -777,6 +794,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		ExpectServices: expect,
 		Edge:           ae,
 		PanelRelay:     relay,
+		ClientIPPolicy: clientIPPolicy,
 	}, nil
 }
 

@@ -89,7 +89,7 @@ func gitSetup(t *testing.T) (store.Store, string, *core.Project, *core.Environme
 	return db, org.ID, p, prod, in
 }
 func TestGitCatalogValidation(t *testing.T) {
-	good := "id: fixture\nkind: git\nrepo: https://example.com/repo.git\nbranch: main\nworker_database: sqlite\n"
+	good := "id: fixture\nkind: git\nrepo: https://example.com/repo.git\nbranch: main\nworker_database: none\n"
 	cases := []struct{ name, body string }{
 		{"multiple documents", good + "---\nid: hidden\n"},
 		{"unknown kind", strings.Replace(good, "kind: git", "kind: other", 1)},
@@ -100,10 +100,10 @@ func TestGitCatalogValidation(t *testing.T) {
 		{"traversal subdir", good + "subdir: ../app\n"},
 		{"mixed compose", good + "compose: services\n"},
 		{"unknown field", good + "reop: typo\n"},
-		{"unknown database", strings.Replace(good, "sqlite", "postgres", 1)},
+		{"unknown database", strings.Replace(good, "worker_database: none", "worker_database: sqlite", 1)},
 		{"wrong linked database", good + "database: {name: db, kind: postgres, link_to: [worker]}\n"},
 		{"D2 needs libsql worker", good + "database: {name: d2, kind: libsql, link_to: [worker]}\n"},
-		{"D2 reserves LIBSQL variables", strings.Replace(good, "sqlite", "libsql", 1) + "database: {name: d2, kind: libsql, link_to: [worker]}\nvariables: [{key: LIBSQL_URL}]\n"},
+		{"D2 reserves LIBSQL variables", strings.Replace(good, "none", "libsql", 1) + "database: {name: d2, kind: libsql, link_to: [worker]}\nvariables: [{key: LIBSQL_URL}]\n"},
 		{"duplicate variables", good + "variables: [{key: TOKEN}, {key: TOKEN}]\n"},
 		{"reserved variables", good + "variables: [{key: BERTH_TOKEN}]\n"},
 	}
@@ -218,11 +218,11 @@ func TestGitWithoutDatabaseNeedsNoD2(t *testing.T) {
 	in.D2 = nil
 	tpl := gitFixture()
 	tpl.Database = nil
-	tpl.WorkerDatabase = "sqlite"
+	tpl.WorkerDatabase = "none"
 	tpl.Variables = nil
 	res, err := in.Install(ctx, org, p.ID, "", tpl, nil, false, nil)
 	if err != nil || res.D2 || res.Database != nil || len(res.Services) != 1 {
-		t.Fatalf("sqlite Worker without D2: %+v %v", res, err)
+		t.Fatalf("Worker without D2: %+v %v", res, err)
 	}
 }
 

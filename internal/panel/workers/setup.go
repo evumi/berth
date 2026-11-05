@@ -18,46 +18,39 @@ import (
 // repository, and deployments name its commits instead of editor revisions.
 func GitDocument(database string) (*store.WorkerDocument, error) {
 	if database == "" {
-		database = "sqlite"
+		database = "none"
 	}
-	if database != "none" && database != "sqlite" && database != "libsql" {
-		return nil, fmt.Errorf("database must be none, sqlite or libsql: %w", core.ErrInvalid)
+	if !workerbundle.ValidDatabase(database) {
+		return nil, fmt.Errorf("database must be none or libsql: %w", core.ErrInvalid)
 	}
 	sum := sha256.Sum256([]byte("git\x00" + database))
 	return &store.WorkerDocument{Revision: hex.EncodeToString(sum[:]), Files: []store.WorkerFile{}, Dependencies: map[string]string{}, Database: database, Mode: store.WorkerModeGit}, nil
 }
 
-// ConfigureService fixes a Worker's shape. A Git app (src set) on remote libSQL keeps no local data,
-// so it has no volume: it builds on any node and may run predeploy commands.
-func ConfigureService(svc *core.Service, database string, src *core.Source) {
+// ConfigureService sets a new Worker's shape. A Worker keeps no local data (no database, or libSQL
+// through D2), so it has no volume and runs like any other service: the replicas and deployment
+// strategy of the service's settings, on any node.
+func ConfigureService(svc *core.Service, src *core.Source) {
 	svc.Source = core.Source{Type: core.SourceWorker}
 	if src != nil {
 		svc.Source.RepoURL, svc.Source.Branch, svc.Source.Subdir, svc.Source.GitHubRepoID = src.RepoURL, src.Branch, src.Subdir, src.GitHubRepoID
 	}
 	svc.Port = 3000
 	svc.Public = true
-	svc.Replicas = 1
 	svc.Command = nil
 	svc.VolumeOverlap = false
-	svc.Strategy = core.StrategyRecreate
-	svc.Stateful = true
-	// A stable named volume is reserved even for remote mode, so versions cannot accidentally
-	// inherit another environment's data and later changes never remove an existing volume.
-	svc.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
-	if database == "none" || src != nil && database == "libsql" {
-		svc.Stateful, svc.Volumes = false, nil
-	}
 	svc.Health.Path = "/__berth/health"
+	svc.Stateful, svc.Volumes = false, nil
 }
 
 // AppDocument snapshots an editable app: a whole project (package.json, berth.json, src/, ...)
 // kept in the panel and built from its berth.json. Dependencies live in its package.json.
 func AppDocument(files []store.WorkerFile, database string) (*store.WorkerDocument, error) {
 	if database == "" {
-		database = "sqlite"
+		database = "none"
 	}
-	if database != "none" && database != "sqlite" && database != "libsql" {
-		return nil, fmt.Errorf("database must be none, sqlite or libsql: %w", core.ErrInvalid)
+	if !workerbundle.ValidDatabase(database) {
+		return nil, fmt.Errorf("database must be none or libsql: %w", core.ErrInvalid)
 	}
 	set := make(map[string]string, len(files))
 	for _, f := range files {
@@ -83,14 +76,8 @@ func AppDocument(files []store.WorkerFile, database string) (*store.WorkerDocume
 	return &store.WorkerDocument{Revision: hex.EncodeToString(sum[:]), Files: sorted, Dependencies: map[string]string{}, Database: database, Mode: store.WorkerModeApp}, nil
 }
 
-// ConfigureApp shapes an editable app's service like a Git app: on remote libSQL it keeps no
-// local data, so it has no volume and may run predeploy commands.
-func ConfigureApp(svc *core.Service, database string) {
-	ConfigureService(svc, database, nil)
-	if database == "libsql" {
-		svc.Stateful, svc.Volumes = false, nil
-	}
-}
+// ConfigureApp shapes an editable app's service like a Git app.
+func ConfigureApp(svc *core.Service) { ConfigureService(svc, nil) }
 
 // CheckApp is what publishing an editable app needs before a build is worth queuing.
 func CheckApp(d *store.WorkerDocument) error {

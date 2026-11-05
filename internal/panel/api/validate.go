@@ -167,6 +167,14 @@ func reservedImage(ref, registryAddr string) bool {
 }
 
 // normalize runs normalizeService plus the checks that need panel configuration.
+// checkMembers applies databases.CheckMemberCount; cur is nil for a new service.
+func checkMembers(cur, next *core.Service) error {
+	if err := databases.CheckMemberCount(cur, next); err != nil {
+		return invalid("replicas", strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error()))
+	}
+	return nil
+}
+
 func (s *server) normalize(svc *core.Service) error {
 	if err := normalizeService(svc); err != nil {
 		return err
@@ -226,12 +234,16 @@ func normalizeService(s *core.Service) error {
 	case core.SourceCompose:
 		return invalid("source.type", "compose services are created through POST /projects/{project}/compose")
 	case core.SourceWorker:
-		dataVolume := len(s.Volumes) == 1 && s.Volumes[0].Name == "data" && s.Volumes[0].MountPath == "/data" && s.Stateful
-		// A Worker without a database, or an app on remote libSQL, keeps no local data and runs
-		// without a volume. Updates cannot change a Worker's storage (services.go).
-		appStateless := len(s.Volumes) == 0 && !s.Stateful
-		if s.Replicas != 1 || s.VolumeOverlap || s.Strategy != core.StrategyRecreate || s.Port != 3000 || len(s.Command) != 0 || !(dataVolume || appStateless) {
-			return invalid("source", "Workers use one Bun process, port 3000, and a private data volume with recreate deployments")
+		// Workers keep no local data. A Worker created before they ran volume-free still carries a
+		// /data volume until it drops it (services.go); a volume cannot be shared, so until then it
+		// runs one replica and stops the old version first.
+		legacyVolume := len(s.Volumes) == 1 && s.Volumes[0].Name == "data" && s.Volumes[0].MountPath == "/data" && s.Stateful
+		stateless := len(s.Volumes) == 0 && !s.Stateful
+		if s.Port != 3000 || len(s.Command) != 0 || !(legacyVolume || stateless) {
+			return invalid("source", "Workers run the Bun runtime on port 3000 without volumes")
+		}
+		if legacyVolume && (s.Replicas != 1 || s.VolumeOverlap || s.Strategy != core.StrategyRecreate) {
+			return invalid("replicas", "remove this Worker's unused /data volume to run several replicas")
 		}
 		if !src.WorkerApp() {
 			s.Source = core.Source{Type: core.SourceWorker}
@@ -263,7 +275,7 @@ func normalizeService(s *core.Service) error {
 	if s.Replicas < 1 || s.Replicas > 20 {
 		return invalid("replicas", "replicas must be between 1 and 20")
 	}
-	if s.Stateful && s.Replicas != 1 && !databases.IsCluster(s) {
+	if s.Stateful && s.Replicas != 1 && !databases.Replicated(s) {
 		return invalid("replicas", "stateful services run exactly one replica (a service with volumes is stateful unless volume_overlap is on)")
 	}
 	switch s.Strategy {

@@ -59,7 +59,7 @@ export const storageZh = {
   domainsHint: '将域名 DNS 指向 Berth 入口后添加。桶必须开启公开下载；默认 S3 API 域名继续用于鉴权和预签名。',
   noDomains: '还没有公开下载域名。', domainRemove: '移除下载域名？',
   domainRemoveHint: '通过此域名的下载将停止，桶内文件保留。', saved: '设置已保存',
-  replicaHint: '单向异步复制：新建或变更的文件会同步到目标；默认保留目标中已有的文件。它不是实时双活，也不会自动切换写入主节点。',
+  replicaHint: '单向异步复制：新建或变更的文件会同步到目标；默认保留目标中已有的文件。它不会自动切换写入；需要自动切换时，在项目设置的能力页添加备节点。',
   addReplica: '添加同步目标', nodeReplica: '另一节点上的副本', externalReplica: '外部 S3',
   target: '同步目标', source: '源桶', targetBucket: '目标桶', targetPrefix: '源对象前缀（筛选）',
   interval: '同步间隔（秒）', intervalHint: '30–86400 秒。同步成功时间可用于判断副本是否跟上主存储。',
@@ -73,6 +73,18 @@ export const storageZh = {
   selectObject: (key: string) => `选择 ${key}`, refresh: '刷新', moreActions: '更多操作',
   folderNavigationOnly: (key: string) => `${key}：文件夹仅用于导航，不支持批量删除`,
   browserCount: (files: number, folders: number) => `已显示 ${files} 个文件 · ${folders} 个文件夹`,
+  ha: {
+    title: '高可用', primary: '主节点', standby: '备节点', none: '没有备节点',
+    layout: (n: number) => (n === 0 ? '1 个主节点，没有备节点' : `1 个主节点 + ${n} 个备节点`),
+    hint: '主节点的每次写入约 1 秒内推送到备节点。主节点所在机器离线约 2 分钟后，自动切换到已同步的备节点，访问地址不变，已连接的应用会重新部署以取得新密钥。',
+    window: '切换前最后约 1 秒内尚未推送的写入，会在原主节点恢复后补回。',
+    owners: '只有所有者可以设置备节点。', managedOnly: '只有由 Berth 创建的存储可以添加备节点。',
+    edit: '设置备节点', save: '保存', max: '最多 2 个，不能是主节点所在的节点。', noNodes: '没有其他在线的工作节点。',
+    confirmBody: '主节点会重启以开始推送（几秒内请求会失败）；新备节点会先完整复制现有文件。移除的备节点会连同它的数据一起删除。',
+    saved: '备节点已更新', lastSync: (time: string) => `上次核对 ${time}`, never: '尚未同步',
+    failover: (from: string, to: string, time: string) => `${time}，主节点从 ${from} 切换到 ${to}`,
+    statuses: { provisioning: '正在创建', seeding: '正在复制', ready: '已同步', failed: '异常', offline: '离线', recovering: '正在恢复' },
+  },
 }
 
 export const storageEn: typeof storageZh = {
@@ -136,7 +148,7 @@ export const storageEn: typeof storageZh = {
   domainsHint: 'Point DNS at the Berth ingress before adding a domain. Enable public downloads for the bucket. The default S3 endpoint continues to handle authenticated and presigned requests.',
   noDomains: 'No public download domains yet.', domainRemove: 'Remove download domain?',
   domainRemoveHint: 'Downloads through this domain will stop. Bucket files are retained.', saved: 'Settings saved',
-  replicaHint: 'One-way asynchronous copies: new and changed objects are copied to the target; existing target files are retained by default. This is not active-active storage and does not automatically move writes to another node.',
+  replicaHint: 'One-way asynchronous copies: new and changed objects are copied to the target; existing target files are retained by default. Writes do not move automatically; for automatic failover, add standby nodes on the project\'s Capabilities settings.',
   addReplica: 'Add sync target', nodeReplica: 'Replica on another node', externalReplica: 'External S3',
   target: 'Sync target', source: 'Source bucket', targetBucket: 'Target bucket', targetPrefix: 'Source key prefix (filter)',
   interval: 'Sync interval (seconds)', intervalHint: '30–86400 seconds. Check the last successful sync to see how current the copy is.',
@@ -150,4 +162,16 @@ export const storageEn: typeof storageZh = {
   selectObject: (key: string) => `Select ${key}`, refresh: 'Refresh', moreActions: 'More actions',
   folderNavigationOnly: (key: string) => `${key}: folders are for navigation only; bulk deletion is unavailable`,
   browserCount: (files: number, folders: number) => `${files} ${files === 1 ? 'file' : 'files'} · ${folders} ${folders === 1 ? 'folder' : 'folders'} shown`,
+  ha: {
+    title: 'High availability', primary: 'Primary', standby: 'Standby', none: 'No standbys',
+    layout: (n: number) => (n === 0 ? '1 primary, no standbys' : `1 primary + ${n} ${n === 1 ? 'standby' : 'standbys'}`),
+    hint: 'Every write to the primary is pushed to the standbys within about a second. About 2 minutes after the primary\'s node goes offline, a synced standby takes over. The address stays the same, and connected applications are redeployed to get their new keys.',
+    window: 'Writes from the last second before a failover that were not pushed yet come back once the former primary returns.',
+    owners: 'Only owners can choose standby nodes.', managedOnly: 'Only storage that Berth manages can have standbys.',
+    edit: 'Choose standbys', save: 'Save', max: 'Up to 2, on nodes other than the primary\'s.', noNodes: 'There is no other online worker node.',
+    confirmBody: 'The primary restarts to start pushing (requests fail for a few seconds). New standbys first copy every existing file. Removed standbys are deleted with their data.',
+    saved: 'Standbys updated', lastSync: (time: string) => `Checked ${time}`, never: 'Not synced yet',
+    failover: (from: string, to: string, time: string) => `${time}: the primary moved from ${from} to ${to}`,
+    statuses: { provisioning: 'Creating', seeding: 'Copying', ready: 'Synced', failed: 'Needs attention', offline: 'Offline', recovering: 'Recovering' },
+  },
 }

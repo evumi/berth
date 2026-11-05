@@ -139,12 +139,12 @@ await trialEnd.deleteAlarm();             // 没有也不报错
 
 `@evumi/berth/documents` 提供一个刻意收小的 Mongo 风格接口，不用定义业务表或 schema。底层是一张 JSON 文档表；不是 MongoDB 协议、Mongoose 或完整 MongoDB 兼容层。
 
-Bun 本地持久化（Worker 默认路径是 `/data/worker.sqlite`）：
+Bun 本地持久化（用于 Berth 之外的 Bun 进程；Berth Worker 没有本地卷，请使用 libSQL）：
 
 ```ts
 import { openBunDocumentStore } from '@evumi/berth/documents/bun';
 
-const db = await openBunDocumentStore(Bun.env.BERTH_SQLITE_PATH ?? '/data/worker.sqlite');
+const db = await openBunDocumentStore('./app.sqlite');
 const notes = db.collection<{ title: string; views: number; author?: { name: string } }>('notes');
 const { insertedId } = await notes.insertOne({ title: 'hello', views: 0 });
 await notes.updateOne({ _id: insertedId }, { $inc: { views: 1 } });

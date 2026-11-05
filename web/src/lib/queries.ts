@@ -10,6 +10,8 @@ export const qk = {
   buildIntegration: (org: string, s: string) => ['org', org, 'service', s, 'build-integration'] as const,
   buildWorkflow: (org: string, s: string) => ['org', org, 'service', s, 'build-workflow'] as const,
   registryCredentials: (org: string) => ['org', org, 'registry-credentials'] as const,
+  analyticsProviders: (org: string) => ['org', org, 'analytics', 'providers'] as const,
+  analyticsConnections: (org: string) => ['org', org, 'analytics', 'connections'] as const,
   production: (org: string, s: string) => ['org', org, 'service', s, 'production'] as const,
  projectHTTPS: (org:string,p:string)=>org&&p?["org",org,"project",p,"https"] as const:["platform","https"] as const,
  orgHTTPS: (org: string) => ['org', org, 'https'] as const,
@@ -44,6 +46,7 @@ export const qk = {
   configTokens: (org: string, p: string) => ['org', org, 'project', p, 'config-tokens'] as const,
   apiTokens: (org: string, p: string) => ['org', org, 'project', p, 'api-tokens'] as const,
   capabilities: (org: string, p: string) => ['org', org, 'project', p, 'capabilities'] as const,
+  templateUpgrade: (org: string, p: string) => ['org', org, 'project', p, 'template-upgrade'] as const,
   kv: (org: string, p: string, env: string) => ['org', org, 'project', p, 'kv', env] as const,
   // Everything about one environment's queues sits under this prefix (list, detail, DLQ, ...).
   queues: (org: string, p: string, env: string) => ['org', org, 'project', p, 'queues', env] as const,
@@ -67,6 +70,7 @@ export const qk = {
   panelDomain: ['platform', 'panel-domain'] as const,
   platformOrgs: ['platform', 'orgs'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
+  sharedDatabases: (org: string, project: string) => ['org', org, 'shared-databases', project] as const,
   connection: (org: string, s: string, env: string) => ['org', org, 'service', s, 'connection', env] as const,
   backups: (org: string, s: string) => ['org', org, 'service', s, 'backups'] as const,
   backupTarget: (org: string) => ['org', org, 'backup-target'] as const,
@@ -149,6 +153,14 @@ export const q = {
     queryOptions({ queryKey: qk.configTokens(org, p), queryFn: () => api.configTokens(org, p) }),
   apiTokens: (org: string, p: string) =>
     queryOptions({ queryKey: qk.apiTokens(org, p), queryFn: () => api.apiTokens(org, p) }),
+  // Follows a step's deployment every 5 s until the next step can run.
+  templateUpgrade: (org: string, p: string) =>
+    queryOptions({
+      queryKey: qk.templateUpgrade(org, p),
+      queryFn: () => api.templateUpgrade(org, p),
+      retry: false,
+      refetchInterval: (query) => (query.state.data?.steps.some((s) => s.reason === 'deploying') ? 5_000 : false),
+    }),
   // Follows the Valkey instance every 2 s while it is being created or deleted.
   capabilities: (org: string, p: string) =>
     queryOptions({
@@ -225,6 +237,8 @@ export const q = {
       },
     }),
   links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
+  sharedDatabases: (org: string, project: string) =>
+    queryOptions({ queryKey: qk.sharedDatabases(org, project), queryFn: () => api.sharedDatabases(org, project) }),
   connection: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.connection(org, s, env), queryFn: () => api.connection(org, s, env), refetchInterval: 15_000 }),
   backups: (org: string, s: string) =>

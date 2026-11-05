@@ -22,7 +22,9 @@ func (m *Manager) ResetPreviewData(ctx context.Context, org, project string) err
 	m.mu.Lock()
 	busy := false
 	for key, running := range m.syncing {
-		if running && strings.HasPrefix(key, org+"/"+project+"/") {
+		// A standby copy runs for the whole instance and may take long; push replication
+		// carries the purge's deletes to the standby anyway.
+		if running && strings.HasPrefix(key, org+"/"+project+"/") && !strings.Contains(key, "/standby/") {
 			busy = true
 		}
 	}

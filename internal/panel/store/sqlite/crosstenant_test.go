@@ -337,6 +337,14 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatal("A's instance address changed")
 			}
 		},
+		"UpdateInstanceExtraBackends": func(t *testing.T) {
+			notFound(t, sb.UpdateInstanceExtraBackends(ctx, a.instance.ID, map[int]string{5001: "10.0.0.1:1"}))
+			i, err := db.Org(a.org.ID).Instance(ctx, a.instance.ID)
+			must(t, err)
+			if len(i.ExtraBackends) != 0 {
+				t.Fatal("A's instance extra backends changed")
+			}
+		},
 		"UpdateInstanceRouting": func(t *testing.T) {
 			notFound(t, sb.UpdateInstanceRouting(ctx, a.instance.ID, "", core.InstanceStopped, 0))
 			notFound(t, sb.UpdateInstanceRouting(ctx, a.instance.ID, a.instance.State, core.InstanceStopped, 0))
@@ -480,6 +488,9 @@ func TestCrossTenant(t *testing.T) {
 	for k, v := range previewDatabaseCrossTenant(t, db, a, b) { // shared preview databases (preview_databases_test.go)
 		cases[k] = v
 	}
+	for k, v := range sharedDatabaseCrossTenant(t, db, a, b) { // org-shared databases (shared_databases_test.go)
+		cases[k] = v
+	}
 
 	cases["ObjectStorage"] = func(t *testing.T) { _, err := sb.ObjectStorage(ctx, a.project.ID); notFound(t, err) }
 	cases["PutObjectStorage"] = func(t *testing.T) {
@@ -537,6 +548,85 @@ func TestCrossTenant(t *testing.T) {
 		notFound(t, err)
 	}
 	cases["FinishScriptDelivery"] = func(t *testing.T) { notFound(t, sb.FinishScriptDelivery(ctx, hook.ID, "hash", time.Now(), true)) }
+
+	aProvider := &core.AnalyticsProvider{ID: "anp_alpha", Kind: core.AnalyticsManaged, AppURL: "https://alpha.evumi.test", InstanceID: "inst_alpha", Name: "alpha", ClientID: "cid_alpha", ClientAuth: "private_key_jwt", Status: core.AnalyticsProviderActive}
+	must(t, db.Org(a.org.ID).UpsertAnalyticsProvider(ctx, aProvider))
+	aConn := &core.AnalyticsConnection{ID: "anc_alpha", ProviderID: aProvider.ID, GrantID: "grant_alpha", TeamID: "team_alpha", Status: core.AnalyticsConnectionActive}
+	must(t, db.Org(a.org.ID).UpsertAnalyticsConnection(ctx, aConn))
+	aBinding := &core.AnalyticsBinding{ID: "anb_alpha", ServiceID: a.service.ID, EnvironmentID: a.prod.ID, ConnectionID: aConn.ID, SiteID: "site_alpha", SiteDomain: "alpha.example.com", CollectionMode: core.AnalyticsCollectionSelf, CollectionState: "ok", CreatedBy: a.user.ID, UpdatedAt: time.Now()}
+	must(t, db.Org(a.org.ID).PutAnalyticsBinding(ctx, aBinding))
+	must(t, db.Org(a.org.ID).PutAnalyticsDiscovery(ctx, &core.AnalyticsDiscovery{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, CandidatesJSON: "[]", CheckedAt: time.Now()}))
+
+	cases["UpsertAnalyticsProvider"] = func(t *testing.T) {
+		notFound(t, sb.UpsertAnalyticsProvider(ctx, &core.AnalyticsProvider{ID: "anp_intrude", Kind: core.AnalyticsExternal, AppURL: "https://intrude.evumi.test", InstanceID: "inst_intrude", Name: "x", ProjectID: b.project.ID, ServiceID: a.service.ID, ClientID: "c"}))
+		notFound(t, sb.UpsertAnalyticsProvider(ctx, &core.AnalyticsProvider{ID: "anp_intrude2", Kind: core.AnalyticsExternal, AppURL: "https://i2.evumi.test", InstanceID: "inst_i2", Name: "x", ProjectID: a.project.ID, ClientID: "c"}))
+	}
+	cases["UpdateAnalyticsProvider"] = func(t *testing.T) {
+		notFound(t, sb.UpdateAnalyticsProvider(ctx, &core.AnalyticsProvider{ID: aProvider.ID, Kind: core.AnalyticsManaged, AppURL: "https://intrude.evumi.test", InstanceID: "inst_intrude", Name: "x", ClientID: "c", ClientAuth: "private_key_jwt", Status: core.AnalyticsProviderActive}))
+	}
+	cases["AnalyticsProvider"] = func(t *testing.T) { _, e := sb.AnalyticsProvider(ctx, aProvider.ID); notFound(t, e) }
+	cases["AnalyticsProviderByURL"] = func(t *testing.T) { _, e := sb.AnalyticsProviderByURL(ctx, aProvider.AppURL); notFound(t, e) }
+	cases["AnalyticsProviders"] = func(t *testing.T) {
+		list, err := sb.AnalyticsProviders(ctx)
+		must(t, err)
+		noA(t, list)
+		if len(list) != 0 {
+			t.Fatalf("org B lists %d providers", len(list))
+		}
+	}
+	cases["DeleteAnalyticsProvider"] = func(t *testing.T) {
+		notFound(t, sb.DeleteAnalyticsProvider(ctx, aProvider.ID))
+		if _, err := db.Org(a.org.ID).AnalyticsProvider(ctx, aProvider.ID); err != nil {
+			t.Fatalf("cross-org delete removed provider: %v", err)
+		}
+	}
+	cases["UpsertAnalyticsConnection"] = func(t *testing.T) {
+		notFound(t, sb.UpsertAnalyticsConnection(ctx, &core.AnalyticsConnection{ID: "anc_intrude", ProviderID: aProvider.ID, GrantID: "grant_x", Status: core.AnalyticsConnectionActive}))
+	}
+	cases["AnalyticsConnection"] = func(t *testing.T) { _, e := sb.AnalyticsConnection(ctx, aConn.ID); notFound(t, e) }
+	cases["AnalyticsConnections"] = func(t *testing.T) {
+		list, err := sb.AnalyticsConnections(ctx)
+		must(t, err)
+		if len(list) != 0 {
+			t.Fatalf("org B lists %d connections", len(list))
+		}
+	}
+	cases["SetAnalyticsConnectionTokens"] = func(t *testing.T) {
+		notFound(t, sb.SetAnalyticsConnectionTokens(ctx, &core.AnalyticsConnection{ID: aConn.ID, RefreshCipher: []byte("x"), RefreshNonce: []byte("y")}))
+	}
+	cases["SetAnalyticsConnectionState"] = func(t *testing.T) {
+		notFound(t, sb.SetAnalyticsConnectionState(ctx, aConn.ID, core.AnalyticsConnectionRevoked, "x"))
+	}
+	cases["SetAnalyticsConnectionSites"] = func(t *testing.T) { notFound(t, sb.SetAnalyticsConnectionSites(ctx, aConn.ID, "[]")) }
+	cases["DeleteAnalyticsConnection"] = func(t *testing.T) {
+		notFound(t, sb.DeleteAnalyticsConnection(ctx, aConn.ID))
+		if _, err := db.Org(a.org.ID).AnalyticsConnection(ctx, aConn.ID); err != nil {
+			t.Fatalf("cross-org delete removed connection: %v", err)
+		}
+	}
+	cases["PutAnalyticsBinding"] = func(t *testing.T) {
+		notFound(t, sb.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{ID: "anb_intrude", ServiceID: a.service.ID, EnvironmentID: a.prod.ID, CollectionMode: core.AnalyticsCollectionSelf}))
+		notFound(t, sb.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{ID: "anb_intrude2", ServiceID: b.service.ID, EnvironmentID: b.prod.ID, ConnectionID: aConn.ID, CollectionMode: core.AnalyticsCollectionSelf}))
+	}
+	cases["AnalyticsBinding"] = func(t *testing.T) { _, e := sb.AnalyticsBinding(ctx, a.service.ID, a.prod.ID); notFound(t, e) }
+	cases["AnalyticsBindings"] = func(t *testing.T) {
+		list, err := sb.AnalyticsBindings(ctx)
+		must(t, err)
+		if len(list) != 0 {
+			t.Fatalf("org B lists %d bindings", len(list))
+		}
+	}
+	cases["DeleteAnalyticsBinding"] = func(t *testing.T) {
+		notFound(t, sb.DeleteAnalyticsBinding(ctx, a.service.ID, a.prod.ID))
+		if _, err := db.Org(a.org.ID).AnalyticsBinding(ctx, a.service.ID, a.prod.ID); err != nil {
+			t.Fatalf("cross-org delete removed binding: %v", err)
+		}
+	}
+	cases["PutAnalyticsDiscovery"] = func(t *testing.T) {
+		notFound(t, sb.PutAnalyticsDiscovery(ctx, &core.AnalyticsDiscovery{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, CandidatesJSON: "[]", CheckedAt: time.Now()}))
+	}
+	cases["AnalyticsDiscovery"] = func(t *testing.T) { _, e := sb.AnalyticsDiscovery(ctx, a.service.ID, a.prod.ID); notFound(t, e) }
+
 	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
 	var missing []string
 	for i := 0; i < iface.NumMethod(); i++ {

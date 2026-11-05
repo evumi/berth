@@ -43,6 +43,8 @@ var systemEnv = map[string]bool{
 	"BERTH_PUBLIC_URL": true,
 	// an address, not a secret (the token, BERTH_CONFIG_TOKEN, is redacted)
 	"BERTH_CONFIG_URL": true,
+	// an address too; the enrollment request authenticates with BERTH_CONFIG_TOKEN
+	"BERTH_ENROLL_URL": true,
 	// a key prefix, not a secret (BERTH_KV_URL, which holds the password, is redacted)
 	"BERTH_KV_PREFIX": true,
 }
@@ -147,6 +149,9 @@ func validateRun(req *agentpb.RunContainer) error {
 	if len(req.GetExternalPorts()) > 0 && (req.GetNetwork() == "" || req.GetContainerPort() <= 0) {
 		return invalid("external ports need a network and a container port")
 	}
+	if err := validateExtraPorts(req); err != nil {
+		return err
+	}
 	if err := validateFiles(req.GetFiles()); err != nil {
 		return err
 	}
@@ -202,6 +207,10 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	labels[LabelInstance] = req.GetInstanceId()
 	labels[LabelManaged] = "1"
 	delete(labels, LabelExternal) // agent-owned: only external_ports below set it
+	delete(labels, LabelExtraPorts)
+	if l := extraPortsLabel(req.GetExtraPorts()); l != "" {
+		labels[LabelExtraPorts] = l
+	}
 	if ext := req.GetExternalPorts(); len(ext) > 0 {
 		labels[LabelExternal] = externalLabel(ext)
 	}
@@ -267,6 +276,11 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 		cfg.ExposedPorts = network.PortSet{port: {}}
 		// HostPort "" lets Docker pick a free port; it is read back after start.
 		host.PortBindings = network.PortMap{port: {{HostIP: backendIP, HostPort: ""}}}
+		for _, x := range req.GetExtraPorts() {
+			xp, _ := network.PortFrom(uint16(x), network.TCP)
+			cfg.ExposedPorts[xp] = struct{}{}
+			host.PortBindings[xp] = []network.PortBinding{{HostIP: backendIP, HostPort: ""}}
+		}
 	}
 	// Database external access: the same container port again, on every host address (the
 	// unspecified HostIP: 0.0.0.0 and ::), at the fixed host port. The BERTH-EXTERNAL chains
@@ -331,7 +345,14 @@ func anyBackendAddr(ins container.InspectResponse, backendIP netip.Addr) string 
 		}
 	}
 	sort.Slice(ports, func(i, j int) bool { return ports[i].Num() < ports[j].Num() })
+	var extra map[int32]bool
+	if ins.Config != nil {
+		extra = extraPortSet(ins.Config.Labels)
+	}
 	for _, p := range ports {
+		if extra[int32(p.Num())] {
+			continue
+		}
 		if a, ok := backendAddr(ins, int32(p.Num()), backendIP); ok && a != "" {
 			return a
 		}

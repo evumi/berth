@@ -1097,12 +1097,14 @@ export interface CapState {
     used_bytes: number
     node_id: string
     updated_at: string
+    members: number
+    member_status: { ordinal: number; role: 'primary' | 'replica'; node_id: string; running: boolean }[]
   }
   /** When a provisioning/deleting instance settles (ms since epoch). */
   settleAt?: number
 }
 
-const noValkey = (): CapState['valkey'] => ({ status: 'none', error: '', memory_limit_mb: 64, used_bytes: 0, node_id: '', updated_at: ago(60 * 24 * 25) })
+const noValkey = (): CapState['valkey'] => ({ status: 'none', error: '', memory_limit_mb: 64, used_bytes: 0, node_id: '', updated_at: ago(60 * 24 * 25), members: 1, member_status: [] })
 
 // prj_shop: KV, queues and alarms on with a running instance; prj_blog: nothing; prj_internal: cron only.
 export const capabilities: Record<string, CapState> = {
@@ -1111,7 +1113,7 @@ export const capabilities: Record<string, CapState> = {
     kv: true,
     queues: true,
     alarms: true,
-    valkey: { status: 'ready', error: '', memory_limit_mb: 64, used_bytes: 3_712_448, node_id: 'node_tokyo1', updated_at: ago(60 * 24 * 3) },
+    valkey: { status: 'ready', error: '', memory_limit_mb: 64, used_bytes: 3_712_448, node_id: 'node_tokyo1', updated_at: ago(60 * 24 * 3), members: 1, member_status: [] },
   },
   prj_blog: { cron: false, kv: false, queues: false, alarms: false, valkey: noValkey() },
   prj_internal: { cron: true, kv: false, queues: false, alarms: false, valkey: noValkey() },

@@ -279,8 +279,11 @@ type Service struct {
 	Build Build `json:"build"`
 	// ProductionDeploy is what a push to the service's branch does in production: "auto"
 	// (deploy it) or "manual" (record the commit; a member deploys it). Previews are automatic.
-	ProductionDeploy string    `json:"production_deploy"`
-	CreatedAt        time.Time `json:"created_at"`
+	ProductionDeploy string `json:"production_deploy"`
+	// Integration marks a service that an integration manages ("evumi" or ""). It decides whether
+	// production gets the enrollment variable.
+	Integration string    `json:"integration,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 	// CreatedDatabaseKind is the database kind the service was created as ("" for anything
 	// else). The store sets it on insert and never changes it; the credential reveal (AGENTS.md
 	// rule 3) requires it to equal Source.DatabaseKind, so a service whose source was turned
@@ -498,19 +501,22 @@ const (
 // Instance is one running container of a deployment.
 type Instance struct {
 	// DNSCode records the aliases requested when this container was created; empty on legacy instances.
-	DNSCode         string        `json:"-"`
-	ServiceDNSLabel string        `json:"-"`
-	ID              string        `json:"id"`
-	OrgID           string        `json:"org_id"`
-	DeploymentID    string        `json:"deployment_id"`
-	ServiceID       string        `json:"service_id"`
-	EnvironmentID   string        `json:"environment_id"`
-	NodeID          string        `json:"node_id"`
-	ContainerID     string        `json:"container_id"`
-	BackendAddr     string        `json:"backend_addr"` // host:port the ingress dials
-	State           InstanceState `json:"state"`
-	Weight          int           `json:"weight"`              // routing weight, 0 = not routed
-	Resources       *Resources    `json:"resources,omitempty"` // immutable allocation at creation; nil for legacy instances
+	DNSCode         string `json:"-"`
+	ServiceDNSLabel string `json:"-"`
+	ID              string `json:"id"`
+	OrgID           string `json:"org_id"`
+	DeploymentID    string `json:"deployment_id"`
+	ServiceID       string `json:"service_id"`
+	EnvironmentID   string `json:"environment_id"`
+	NodeID          string `json:"node_id"`
+	ContainerID     string `json:"container_id"`
+	BackendAddr     string `json:"backend_addr"` // host:port the ingress dials
+	// ExtraBackends are the published addresses of further container ports (container port ->
+	// host:port): a D2 member's replication port, which other nodes reach east-west.
+	ExtraBackends map[int]string `json:"extra_backends,omitempty"`
+	State         InstanceState  `json:"state"`
+	Weight        int            `json:"weight"`              // routing weight, 0 = not routed
+	Resources     *Resources     `json:"resources,omitempty"` // immutable allocation at creation; nil for legacy instances
 	// Member is the database cluster member the instance runs (its volume and node); 0 for
 	// every other service.
 	Member    int       `json:"member,omitempty"`

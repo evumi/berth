@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"sort"
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/edge"
 	"github.com/evumi/berth/internal/agent/traefik"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -37,7 +39,16 @@ func (r *edgeRunner) status() *agentpb.EdgeStatus {
 		return &agentpb.EdgeStatus{Port: int32(r.port), Error: r.why}
 	}
 	ok, why := r.srv.Running()
-	return &agentpb.EdgeStatus{Running: ok, Port: int32(r.port), Error: why, Cache: r.srv.CacheStatus()}
+	return &agentpb.EdgeStatus{Running: ok, Port: int32(r.port), Error: why, Cache: r.srv.CacheStatus(), Analytics: analyticsHosts(r.srv.AnalyticsCounts())}
+}
+
+func analyticsHosts(counts map[string]map[string]uint64) []*agentpb.EdgeAnalyticsHost {
+	out := make([]*agentpb.EdgeAnalyticsHost, 0, len(counts))
+	for host, c := range counts {
+		out = append(out, &agentpb.EdgeAnalyticsHost{Host: host, Outcomes: c})
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Host < out[b].Host })
+	return out
 }
 
 // startEdge runs the edge proxy on ingress nodes and points the Traefik writer at it. The port
@@ -118,7 +129,16 @@ func (d *dispatcher) applyEdge(req *agentpb.ApplyRoutes) error {
 			}
 		}
 	}
-	if err := d.edge.Apply(ae); err != nil && !errors.Is(err, edge.ErrStale) {
+	var err error
+	if applier, ok := d.edge.(interface {
+		ApplyWithClientIP(*agentpb.ApplyEdge, *core.WAFClientIP) error
+	}); ok && len(req.GetClientIpPolicy()) > 0 {
+		policy := clientIPFromRoutes(req)
+		err = applier.ApplyWithClientIP(ae, &policy)
+	} else {
+		err = d.edge.Apply(ae)
+	}
+	if err != nil && !errors.Is(err, edge.ErrStale) {
 		return fmt.Errorf("edge: %w", err)
 	}
 	return nil

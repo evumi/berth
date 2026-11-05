@@ -210,7 +210,7 @@ func (r *run) execute(ctx context.Context) error {
 	svc.Defaults()
 	// Defaults applies the shared-volume safety rule. Database members instead use
 	// independent volumes and the replication orchestrator below.
-	if databases.IsCluster(svc) {
+	if databases.Replicated(svc) {
 		svc.Strategy = core.StrategyRolling
 	}
 	r.svc = svc
@@ -267,12 +267,17 @@ func (r *run) execute(ctx context.Context) error {
 	}
 	r.red = r.red.Add(red...)
 	r.vars = vars
+	lease, singleWriter := false, false
 	if svc.DuckDB != nil && svc.DuckDB.Handoff != "" {
 		scoped, err := r.os.Variables(ctx, env.ID)
 		if err != nil {
 			return err
 		}
+		lease = svc.DuckDB.Handoff == duckdb.LeaseHandoff
 		required := map[string]bool{"EVUMI_HANDOFF": false, "EVUMI_HANDOFF_COMPATIBILITY": false, "EVUMI_HANDOFF_BOOTSTRAP": false, "INTERNAL_API_SECRET": false}
+		if lease {
+			required = map[string]bool{"EVUMI_OWNERSHIP": false, "EVUMI_HANDOFF_COMPATIBILITY": false, "INTERNAL_API_SECRET": false}
+		}
 		for _, variable := range scoped {
 			if _, shared := required[variable.Key]; shared {
 				if variable.ServiceID == svc.ID {
@@ -300,7 +305,12 @@ func (r *run) execute(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if previous.Image != r.image {
+			switch {
+			case lease && !slices.Contains(duckdb.ReviewedLeaseImages, previous.Image):
+				// A single-node writer knows nothing of the lease: both would consume the queue
+				// into different databases. It stops before the first lease writer starts.
+				singleWriter = true
+			case !lease && previous.Image != r.image:
 				return errors.New("DuckDB handoff cannot overlap an unreviewed previous image")
 			}
 		}
@@ -323,6 +333,11 @@ func (r *run) execute(ctx context.Context) error {
 		}
 		if err := duckdb.ValidateHandoff(svc, r.image, effective); err != nil {
 			return err
+		}
+		// After validation, which admits only overlapping strategies for the lease protocol.
+		if lease && singleWriter && svc.Strategy != core.StrategyRecreate {
+			svc.Strategy = core.StrategyRecreate
+			r.logf(ctx, "DuckDB: the previous analytics writer is single-node, so it stops before the multi-node one starts (events wait in the queue meanwhile).")
 		}
 	}
 	r.duckEnv = duckEnv
@@ -382,7 +397,7 @@ func (r *run) execute(ctx context.Context) error {
 	}
 	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.Old = snap })
 
-	if databases.IsCluster(svc) {
+	if databases.Replicated(svc) {
 		return r.clusterDeploy(ctx)
 	}
 	switch svc.Strategy {
@@ -1130,9 +1145,6 @@ func (r *run) env_() map[string]string {
 		}
 	}
 	if r.svc.Source.Type == core.SourceWorker {
-		if len(r.svc.Volumes) > 0 {
-			env["BERTH_SQLITE_PATH"] = "/data/worker.sqlite"
-		}
 		env["BERTH_WORKER_REVISION"] = r.dep.CommitSHA
 	}
 	for k, v := range r.duckEnv {
@@ -1177,6 +1189,11 @@ type instanceSpec struct {
 	pin       bool // records the node as the holder of the service's volumes
 	// execCommand skips the image entrypoint (platform proxies: command is the whole startup).
 	execCommand bool
+	// files are written into the container before it starts (a D2 member's replication TLS).
+	files []*agentpb.ContainerFile
+	// extraPorts are further container ports published like the service port (a D2 member's
+	// replication port), recorded in Instance.ExtraBackends for east-west forwarding.
+	extraPorts []int32
 }
 
 func (r *run) appSpec() instanceSpec {
@@ -1228,6 +1245,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 	var files []*agentpb.ContainerFile
 	if err == nil {
 		files, err = r.externalTLS(ctx, node, extPorts)
+		files = append(files, spec.files...)
 	}
 	if err == nil {
 		err = r.holdExternal(ctx, inst, node, extPorts)
@@ -1260,6 +1278,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		CpuRequestMilli: int32(spec.resources.CPURequest()),
 		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
 		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, ExecCommand: spec.execCommand, LogMaxBytes: r.o.logMaxBytes(cctx),
+		ExtraPorts: spec.extraPorts,
 	}}})
 	if err != nil {
 		// The agent may still be creating the container (the panel stopped waiting: a cancel,
@@ -1279,6 +1298,11 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 	r.mu.Unlock()
 	if err := r.os.UpdateInstanceAddr(ctx, inst.ID, run.GetContainerId(), run.GetBackendAddr()); err != nil {
 		return inst, fmt.Errorf("could not record the instance: %w", err)
+	}
+	if len(spec.extraPorts) > 0 {
+		if err := r.recordExtra(ctx, inst, node, spec.extraPorts, run.GetExtraBackendAddrs()); err != nil {
+			return inst, err
+		}
 	}
 	if spec.pin {
 		r.pinVolumes(ctx, node.ID)
@@ -2136,4 +2160,25 @@ func humanize(err error) string {
 		s += "."
 	}
 	return s
+}
+
+// recordExtra stores the published addresses of spec.extraPorts. The registry never sends extra
+// ports to an agent without the feature, so a missing address is a failed start: other nodes
+// could not reach the port.
+func (r *run) recordExtra(ctx context.Context, inst *core.Instance, node core.Node, ports []int32, addrs []string) error {
+	if len(addrs) != len(ports) {
+		r.logf(ctx, "The agent on node %s did not publish port %v of instance %s.", nodeName(node), ports, shortInstance(inst.ID))
+		return fmt.Errorf("instance %s on node %s: the agent published %d of %d extra ports", inst.ID, node.ID, len(addrs), len(ports))
+	}
+	m := make(map[int]string, len(ports))
+	for i, p := range ports {
+		m[int(p)] = addrs[i]
+	}
+	if err := r.os.UpdateInstanceExtraBackends(ctx, inst.ID, m); err != nil {
+		return fmt.Errorf("could not record the instance: %w", err)
+	}
+	r.mu.Lock()
+	inst.ExtraBackends = m
+	r.mu.Unlock()
+	return nil
 }

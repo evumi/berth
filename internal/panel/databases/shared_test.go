@@ -456,3 +456,17 @@ func mapsEqual(a, b map[string]string) bool {
 	}
 	return true
 }
+
+// A D2 deployment moves the address Workers reach it at: every environment of the project is
+// pushed at once instead of at the next full sync.
+func TestD2DeploymentPushesTheProject(t *testing.T) {
+	f := setup(t)
+	p := &pushes{}
+	f.m.Push = p
+	d2 := core.Service{ProjectID: f.project.ID, Platform: core.PlatformD2, Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "libsql"}}
+	f.m.DeploymentFinished(f.org, core.Deployment{}, d2, *f.prod, core.DeployLive, "")
+	got := p.take()
+	if !slices.Contains(got, f.prod.ID) || !slices.Contains(got, f.preview.ID) {
+		t.Fatalf("pushed %v, want production and the preview", got)
+	}
+}

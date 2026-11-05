@@ -12,7 +12,8 @@ export const Route = createFileRoute('/o/$org/projects/$project/settings/capabil
 
 function CapabilitiesPage() {
   const { org, project } = Route.useParams()
-  const canWrite = can(useOrgRole(org), 'member')
+  const role = useOrgRole(org)
+  const canWrite = can(role, 'member')
   const { data } = useSuspenseQuery(q.project(org, project))
-  return <CapabilitiesSettings org={org} project={project} projectName={data.name} canWrite={canWrite} />
+  return <CapabilitiesSettings org={org} project={project} projectName={data.name} canWrite={canWrite} isOwner={can(role, 'owner')} />
 }

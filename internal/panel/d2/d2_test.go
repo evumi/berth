@@ -3,6 +3,7 @@ package d2
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -602,5 +603,47 @@ func TestMultiServicePreviewInjectionUsesSharedD2(t *testing.T) {
 	}
 	if got := e.varsOf(e.preview, e.app.ID); got[databases.LibSQLTokenKey] != a[databases.LibSQLTokenKey] {
 		t.Fatal("other service lost binding")
+	}
+}
+
+func TestEnvD2PrefersTheReplicatedPrimary(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.m.Enable(e.ctx, e.org, e.project, "u"); err != nil {
+		t.Fatal(err)
+	}
+	db := e.d2Services()[0]
+	db.Replicas = 3
+	if err := e.store().UpdateService(e.ctx, &db); err != nil {
+		t.Fatal(err)
+	}
+	for o := range 3 {
+		if err := e.store().CreateInstance(e.ctx, &core.Instance{ID: ids.New(ids.Instance), ServiceID: db.ID, EnvironmentID: e.prod, NodeID: fmt.Sprintf("node%d", o),
+			Member: o, State: core.InstanceHealthy, Weight: 1, BackendAddr: fmt.Sprintf("127.0.0.1:%d", 20000+o)}); err != nil {
+			t.Fatal(err)
+		}
+		role := core.DBReplica
+		if o == 0 {
+			role = core.DBPrimary
+		}
+		if err := e.store().PutDBMember(e.ctx, &core.DBMember{ServiceID: db.ID, EnvironmentID: e.prod, Ordinal: o, NodeID: fmt.Sprintf("node%d", o), Role: role}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	route := func() string {
+		t.Helper()
+		r, err := e.m.EnvD2(e.ctx, e.org, e.project, e.prod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.GetBackend()
+	}
+	if got := route(); got != "127.0.0.1:20000" {
+		t.Fatalf("backend %s, want the primary", got)
+	}
+	if err := e.store().SetDBPrimary(e.ctx, db.ID, e.prod, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := route(); got != "127.0.0.1:20002" {
+		t.Fatalf("backend %s, want the new primary", got)
 	}
 }

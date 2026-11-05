@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/analytics"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/certs"
@@ -99,6 +100,7 @@ func mapError(err error) *Error {
 	var npz certs.ErrNoProviderForZone
 	var amb certs.ErrAmbiguousProvider
 	var sno certs.ErrSharedNameNotOwned
+	var ee *analytics.EnrollError
 	switch {
 	case errors.Is(err, routing.ErrPanelLoopback):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: routing.ErrPanelLoopback.Error()}
@@ -144,6 +146,28 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusUnauthorized, Code: codeUnauthorized, Message: "login required"}
 	case errors.Is(err, core.ErrQuotaExceeded):
 		return &Error{Status: http.StatusTooManyRequests, Code: codeQuota, Message: "quota exceeded"}
+	case errors.Is(err, analytics.ErrNotBound):
+		return &Error{Status: http.StatusConflict, Code: codeAnalyticsNotBound, Message: "the service is not connected to an analytics site"}
+	case errors.Is(err, analytics.ErrReauthRequired):
+		return &Error{Status: http.StatusConflict, Code: codeAnalyticsReauth, Message: "the analytics connection must be authorized again"}
+	case errors.Is(err, analytics.ErrAlreadyCollecting):
+		return &Error{Status: http.StatusConflict, Code: codeAnalyticsAlready, Message: "the website already sends analytics; no collection is needed"}
+	case errors.Is(err, analytics.ErrScopeRequired):
+		return &Error{Status: http.StatusConflict, Code: codeAnalyticsScope, Message: "the analytics connection must be authorized for site management", RequiredScope: "sites:write"}
+	case errors.Is(err, analytics.ErrSiteConflict):
+		return &Error{Status: http.StatusConflict, Code: codeAnalyticsSiteConflict, Message: "the analytics provider already has a conflicting site for this domain"}
+	case errors.Is(err, analytics.ErrSiteDomain):
+		return &Error{Status: http.StatusConflict, Code: codeAnalyticsSiteDomain, Message: "the site does not match the service's domain"}
+	case errors.Is(err, analytics.ErrProviderConflict):
+		return &Error{Status: http.StatusConflict, Code: codeAnalyticsProviderConflict, Message: "this Evumi instance is already connected from another address"}
+	case errors.Is(err, analytics.ErrUnsupportedVersion):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeAnalyticsUnsupported, Message: "this Evumi version is not supported"}
+	case errors.Is(err, analytics.ErrProviderUnavailable):
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeAnalyticsUnavailable, Message: "Evumi is unavailable; try again later"}
+	case errors.Is(err, analytics.ErrRateLimited):
+		return &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many analytics requests; wait before retrying"}
+	case errors.As(err, &ee):
+		return &Error{Status: ee.Status, Code: ee.Code, Message: ee.Message}
 	}
 	return &Error{Status: http.StatusInternalServerError, Code: codeInternal, Message: "internal error"}
 }

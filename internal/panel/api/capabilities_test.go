@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -56,8 +57,6 @@ func TestCapabilitiesAPI(t *testing.T) {
 		t.Fatalf("enabled %+v", v)
 	}
 
-	// The Valkey is not the service API's: not listed, not addressable, its credentials not
-	// among the variables, its deployment not readable.
 	pv, err := h.db.Org(w.orgA).ProjectValkey(context.Background(), w.project)
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +95,35 @@ func TestCapabilitiesAPI(t *testing.T) {
 	if r := w.owner.do("GET", "/orgs/"+w.orgA+"/deployments/"+ds[0].ID, nil); r.status != 404 {
 		t.Fatalf("valkey deployment: %d", r.status)
 	}
+
+	// Valkey members: owners only, odd counts, never back to one.
+	members := base + "/capabilities/valkey/members"
+	if r := h.login("member@example.com", "member password").do("PUT", members, map[string]any{"members": 3}); r.status != 403 {
+		t.Fatalf("member: %d", r.status)
+	}
+	if r := w.owner.do("PUT", members, map[string]any{"members": 2}); r.status != 422 || r.errCode() != "invalid" {
+		t.Fatalf("two members: %d %s", r.status, r.body)
+	}
+	if r := w.owner.do("PUT", "/orgs/"+w.orgA+"/projects/prj_nope/capabilities/valkey/members", map[string]any{"members": 3}); r.status != 404 {
+		t.Fatalf("unknown project: %d", r.status)
+	}
+	w.owner.must(200, "PUT", members, map[string]any{"members": 3}, &v)
+	if v.Valkey.Members != 3 || v.Valkey.MemberStatus == nil {
+		t.Fatalf("members %+v", v.Valkey)
+	}
+	if r := w.owner.do("PUT", members, map[string]any{"members": 1}); r.status != 409 {
+		t.Fatalf("back to one: %d %s", r.status, r.body)
+	}
+	var membersAudit list[core.AuditEntry]
+	w.owner.must(200, "GET", "/orgs/"+w.orgA+"/audit", nil, &membersAudit)
+	if !slices.ContainsFunc(membersAudit.Items, func(e core.AuditEntry) bool {
+		return e.Action == "capability.valkey_members" && strings.Contains(e.Meta, `"previous":1`)
+	}) {
+		t.Fatal("no members audit entry")
+	}
+
+	// The Valkey is not the service API's: not listed, not addressable, its credentials not
+	// among the variables, its deployment not readable.
 	var vars list[variableView]
 	w.owner.must(200, "GET", "/orgs/"+w.orgA+"/environments/"+w.prod+"/variables", nil, &vars)
 	for _, x := range vars.Items {

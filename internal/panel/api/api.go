@@ -68,6 +68,10 @@ type Deps struct {
 	Stopper     core.ServiceStopper
 	// OAuth is the OpenID Provider behind CLI sign-in. Nil: the consent API answers 503.
 	OAuth OAuthService
+	// Analytics is the Evumi service-analytics flow. Nil: its routes answer 503.
+	Analytics Analytics
+	// Integrations publishes the integration signing keys. Nil: the JWKS route answers 503.
+	Integrations IntegrationKeys
 	// Teardown deletes services and projects with everything they run and store (the
 	// orchestrator, ARCHITECTURE §17). Nil: Stopper stops the instances and the rows are
 	// deleted (tests).
@@ -186,6 +190,9 @@ type server struct {
 	databaseWorkbench databaseWorkbenchLimiter
 	// nodeSched serializes read-modify-writes of a node's worker/builder/cordoned flags.
 	nodeSched sync.Mutex
+
+	// enrollLimiter throttles Evumi enrollment attempts per config token.
+	enrollLimiter revealLimiter
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -227,6 +234,7 @@ func newServer(d Deps) *server {
 	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
 	s.oauthLookups = revealLimiter{limit: oauthLookupLimit, window: oauthLimitWindow}
 	s.oauthStepUps = revealLimiter{limit: oauthStepUpLimit, window: oauthLimitWindow}
+	s.enrollLimiter = revealLimiter{limit: 10, window: time.Minute}
 	s.termCfg.Store(&terminalConfig{check: terminalPing, rate: terminalInputRate, burst: terminalInputBurst})
 	if d.TrustedProxies != nil {
 		s.limiter.SetTrustedProxies(d.TrustedProxies)
@@ -261,6 +269,7 @@ func (s *server) routes() http.Handler {
 	owner := m.RequireRole(core.RoleOwner)
 
 	s.mux = r
+	r.Post(apiPrefix+"/integrations/evumi/enroll", s.enrollAnalytics) // authenticated by the config token, not a session
 	r.Route(apiPrefix, func(r chi.Router) {
 		r.Use(m.LoadUser, s.requireScope)
 		r.Get("/setup", s.getSetup)
@@ -279,12 +288,14 @@ func (s *server) routes() http.Handler {
 		r.Get("/github/oauth/callback", s.githubOAuthCallback)
 		r.Get("/github/manifest/form", s.githubManifestForm)
 		r.Get("/github/manifest/callback", s.githubManifestCallback)
+		r.Get("/integrations/jwks.json", s.integrationJWKS)
 
 		r.Group(func(r chi.Router) {
 			r.Use(m.RequireUser, m.RequireCSRF)
 			r.Post("/auth/logout", s.logout)
 			r.Get("/me", s.me)
 			s.oauthRoutes(r)
+			r.Get("/analytics/oauth/callback", s.analyticsCallback)
 			r.Post("/orgs", s.createOrg)
 			r.Get("/github/app", s.githubApp)
 			r.Get("/templates", s.listTemplates)
@@ -471,6 +482,7 @@ func (s *server) routes() http.Handler {
 				r.With(owner).Get("/registry-credentials/{credential}", s.getRegistryCredential)
 				r.With(owner).Put("/registry-credentials/{credential}", s.updateRegistryCredential)
 				r.With(owner).Delete("/registry-credentials/{credential}", s.deleteRegistryCredential)
+				s.analyticsRoutes(r, member, owner)
 				r.Get("/services/{service}", s.getService)
 				r.Get("/services/{service}/production", s.productionStatus)
 				r.With(owner).Get("/services/{service}/build/integration", s.buildIntegration)
@@ -521,6 +533,7 @@ func (s *server) routes() http.Handler {
 				s.externalRoutes(r)
 				s.configRoutes(r)
 				s.capabilityRoutes(r)
+				s.templateUpgradeRoutes(r)
 				s.queueRoutes(r)
 				s.storageRoutes(r)
 				s.d2Routes(r)
