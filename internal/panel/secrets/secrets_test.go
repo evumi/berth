@@ -352,3 +352,41 @@ func TestRevealDatabaseCredentials(t *testing.T) {
 		t.Fatalf("foreign service: %v", err)
 	}
 }
+
+// ResolveSettings decrypts the storage settings only (service over env-wide), never a secret,
+// and another org's service is not found.
+func TestResolveSettings(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	a := e.a
+	e.set(t, a, "", "ANALYTICS_DATA_DIR", "/data/shared", false)
+	e.set(t, a, a.svc, "ANALYTICS_DATA_DIR", "/data/analytics", false)
+	e.set(t, a, a.svc, "DUCKDB_S3_SECRET_ACCESS_KEY", "never-decrypted", false)
+	e.set(t, a, "", "INTERNAL_API_SECRET", "never-decrypted-either", false)
+	e.set(t, a, a.svc2, "DUCKDB_STORAGE", "s3", false)
+	got, err := e.box.ResolveSettings(ctx, e.db.Org(a.org), a.prod, a.svc)
+	must(t, err)
+	if want := map[string]string{"ANALYTICS_DATA_DIR": "/data/analytics"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	if _, err := e.box.ResolveSettings(ctx, e.db.Org(a.org), a.prod, e.b.svc); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("other org's service: %v", err)
+	}
+	// The secret is measured, never returned; the service override wins.
+	org := e.db.Org(a.org)
+	for _, tc := range []struct {
+		n    int
+		want bool
+	}{{22, true}, {23, false}} {
+		if ok, err := e.box.SecretAtLeast(ctx, org, a.prod, a.svc, "INTERNAL_API_SECRET", tc.n); err != nil || ok != tc.want {
+			t.Fatalf("at least %d: %v %v", tc.n, ok, err)
+		}
+	}
+	e.set(t, a, a.svc, "INTERNAL_API_SECRET", "short", false)
+	if ok, _ := e.box.SecretAtLeast(ctx, org, a.prod, a.svc, "INTERNAL_API_SECRET", 22); ok {
+		t.Fatal("override not applied")
+	}
+	if _, err := e.box.SecretAtLeast(ctx, org, a.prod, e.b.svc, "INTERNAL_API_SECRET", 1); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("other org's service: %v", err)
+	}
+}

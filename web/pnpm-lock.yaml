@@ -281,7 +281,7 @@ packages:
     engines: {node: '>=20.19.0'}
 
   '@evumi/analytics-react@file:vendor/evumi-analytics-react-0.1.0.tgz':
-    resolution: {integrity: sha512-QOY2JeALj3bOIVtSejef4uxOZIowPV0aIYGHXATqbFh2SsbmgtOYJiRJx3nySBMA7Ce3oWJgyPC9SjXudph0tA==, tarball: file:vendor/evumi-analytics-react-0.1.0.tgz}
+    resolution: {integrity: sha512-RwgI7wKdPdrWB8pGs8T7rCRZqxG/KL2QMFQC3g8EHScnIhZVb5J19V6DTtrXRErIBMmF1QmCnf8YlsQWuJL+tw==, tarball: file:vendor/evumi-analytics-react-0.1.0.tgz}
     version: 0.1.0
     peerDependencies:
       '@tanstack/react-query': ^5

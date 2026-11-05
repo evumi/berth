@@ -10,6 +10,7 @@
 | [PLAN.md](PLAN.md) | P0–P5 总计划、依赖、验收，以及与需求「验证和交付」的逐条对照 |
 | [BERTH-INTEGRATION.md](BERTH-INTEGRATION.md) | Berth 侧的数据模型、接口、OAuth 客户端、受管注册服务端、发现与采集注入 |
 | [UPGRADE.md](UPGRADE.md) | 已有 Evumi 部署的升级与回填 |
+| [MULTINODE-MIGRATION.md](MULTINODE-MIGRATION.md) | 手动部署的 Evumi 迁移到多节点模式：发布顺序、原生迁移、写入屏障、回退 |
 
 契约（以 Evumi 仓库为准，路径 `docs/analytics-sdk/`）：
 

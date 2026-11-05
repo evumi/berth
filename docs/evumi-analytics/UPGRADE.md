@@ -18,6 +18,33 @@ Berth 面板升级到支持服务分析的版本时，迁移会识别已有的 E
 回填只写入标记，不改变任何变量、部署或数据。它也不会建立连接：连接要等 Evumi 主动注册，
 并且团队 owner 在同意页批准之后才会生效。
 
+回填只覆盖已有 `handoff: evumi-v1` 的项目。手动以普通镜像部署的 Evumi（`source.type=image`，
+`duckdb` 和 `integration` 都为空）不会被回填，需要按下一节接管。
+
+## 手动部署的 Evumi：识别与接管
+
+这类部署在服务设置里只会看到「添加 DuckDB」。**不要用它**：它会按默认路径 `/data/duckdb` 新建卷，
+并用平台值覆盖 `ANALYTICS_DATA_DIR`、`DUCKDB_STORAGE` 等变量，下次部署会打开一个空库。Berth 现在对
+已部署的 Evumi 镜像拒绝这个操作，改为在 Evumi 服务的设置中显示「Evumi 安装」卡片：
+
+| 状态 | 含义 |
+|---|---|
+| 已识别 | app 已标记、analytics 已有 DuckDB 配置，多节点升级可以直接使用 |
+| 待接管 | 已核对完毕，owner 可以接管 |
+| 升级被阻塞 | 存在歧义或不安全的情况，逐条列出原因、所在服务和变量名（不显示值），解决前不做任何修改 |
+
+识别时核对：
+
+1. **镜像与入口。** 项目中恰好一个 `ghcr.io/evumi/evumi` 服务运行 analytics 入口，另有恰好一个 Evumi 服务作为 app，且没有其他服务被标记为 Evumi。
+2. **项目关系。** app 的 `ANALYTICS_URL` 指向这个 analytics 服务。
+3. **运行状态。** analytics 在生产环境有当前镜像的在线部署，没有正在进行的部署。
+4. **数据位置。** analytics 的生产 `ANALYTICS_DATA_DIR` 必须是规范的绝对路径，并且**正好等于**某个卷的挂载路径（例如 `/data/analytics` 对应 `analytics-data`）。没有设置时数据在容器内，设在卷的子目录下时会读到卷根目录，这两种情况都会阻塞。
+5. **写入协议。** 没有设置 `EVUMI_HANDOFF`/`EVUMI_OWNERSHIP` 时是单写入者；`EVUMI_HANDOFF=1` 是 evumi-v1 文件交接，需要：已审核的版本（0.2.10、0.2.12-object-storage、0.2.21 及其 -object-storage；以版本 tag 运行时会固定为该版本发布时推送的 digest，即同一个镜像），卷重叠且 1 个副本；`EVUMI_HANDOFF`、`EVUMI_HANDOFF_COMPATIBILITY`、`INTERNAL_API_SECRET` 是项目级生产变量，analytics 没有覆盖，app 也没有覆盖密钥和兼容标识（app 用这个密钥调用 analytics）；兼容标识只含字母、数字、`. _ -`，密钥至少 32 个字符，`EVUMI_HANDOFF_BOOTSTRAP` 若设置只能是 0 或 1；任何值的 `EVUMI_OWNERSHIP`（不只是 `redis`）、`EVUMI_MIGRATION_MODE`、`EVUMI_HANDOFF_HOST` 都会阻塞，因为这些情况只能通过升级流程处理。
+6. **对象存储。** `DUCKDB_STORAGE=s3` 时需要 bucket、endpoint 和凭据；`DUCKDB_S3_PREFIX` 必须以 `/production` 结尾（Berth 记录的是去掉 `/production` 的基础前缀，之后会自动追加回去），不能设置 `DUCKDB_S3_USE_SSL=false`。
+7. **一致性。** 用待写入的配置算出 Berth 将注入的变量，与当前值逐一比较；任何一项不同都会阻塞（`env_mismatch`）。
+
+接管（owner，「核对并接管」）给 app 加上 `Integration=evumi`；给 analytics 写入与当前完全一致的 DuckDB 配置（同一个卷、同一路径、同一存储和写入协议）。单写入者同时改为 recreate、1 个副本，确保旧实例停止后新实例才打开数据库。evumi-v1 保持蓝绿 + 卷重叠，另外按协议要求：固定镜像 digest、健康检查改为 `/_evumi/ready`、停止宽限至少 60 秒；`EVUMI_HANDOFF_BOOTSTRAP` 未设置时新增项目变量 `EVUMI_HANDOFF_BOOTSTRAP=0`（Evumi 对未设置本来就按 0 处理，而 Berth 部署要求它存在）。**不会部署，不会修改卷，不会替换已有变量**，下次部署仍打开原来的数据。请求必须带上界面显示的服务和修改清单，提交时在服务更新锁下重新检测；状态变了就返回 409，因此可以安全地重复执行。接管后卡片变为「已识别」，多节点升级卡片可以使用。
+
 ## 操作步骤
 
 1. **升级 Berth。** 回填自动执行。在服务设置 → 分析中可以看到「Evumi 集成：已启用，等待实例注册」。

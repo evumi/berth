@@ -914,7 +914,7 @@ const evumiView = () => {
     release: { version: '0.3.0', app_image: 'ghcr.io/evumi/evumi@sha256:3333', analytics_image: 'ghcr.io/evumi/evumi@sha256:4444' },
     steps,
     next,
-    missing_variables: evumiDone.has('variables') ? [] : ['EVUMI_OWNERSHIP', 'EVUMI_S3_BUCKET', 'EVUMI_S3_ENDPOINT', 'EVUMI_S3_REGION', 'EVUMI_S3_PREFIX', 'EVUMI_S3_ACCESS_KEY_ID', 'EVUMI_S3_SECRET_ACCESS_KEY'],
+    missing_variables: evumiDone.has('variables') ? [] : ['EVUMI_S3_BUCKET', 'EVUMI_S3_ENDPOINT', 'EVUMI_S3_REGION', 'EVUMI_S3_PREFIX', 'EVUMI_S3_ACCESS_KEY_ID', 'EVUMI_S3_SECRET_ACCESS_KEY'],
     analytics_storage: evumiDone.has('analytics') ? 'r2' : 'local',
   }
 }
@@ -939,6 +939,41 @@ on('POST', '/orgs/:org/projects/:project/template/upgrade', (m, b) => {
   evumiDone.add(b.step)
   if (change.service_id) change.deployment_id = 'dep_mock_upgrade'
   return json(200, { upgrade: evumiView(), change })
+})
+// Adoption of a hand-installed Evumi. ?evumi=hand runs svc_api and svc_web on the Evumi image
+// without any configuration (pending); ?evumi=blocked also leaves ANALYTICS_DATA_DIR unset.
+const evumiHand = flag('evumi', '0')
+if (evumiHand === 'hand' || evumiHand === 'blocked') {
+  for (const id of ['svc_api', 'svc_web']) {
+    const s = F.services.find((x) => x.id === id)
+    if (s) s.source = { type: 'image', image: 'ghcr.io/evumi/evumi:0.2.12-object-storage' }
+  }
+}
+let evumiAdopted = evumiHand === '1'
+const adoptionView = () => {
+  const base = { app_service_id: 'svc_api', analytics_service_id: 'svc_web', protocol: 'single', storage: 'local', mount_path: '/data/analytics', volume: 'analytics-data' }
+  if (evumiAdopted) return { state: 'identified', reasons: [], ...base, protocol: evumiHand === '1' ? 'evumi-v1' : 'single', changes: [] }
+  if (evumiHand === 'blocked') {
+    return { state: 'blocked', app_service_id: 'svc_api', analytics_service_id: 'svc_web', changes: [], reasons: [{ code: 'data_dir_unset', service_id: 'svc_web', key: 'ANALYTICS_DATA_DIR' }, { code: 'app_not_linked', service_id: 'svc_api', key: 'ANALYTICS_URL' }] }
+  }
+  if (evumiHand === 'hand') return { state: 'pending', reasons: [], ...base, changes: ['mark_app', 'configure_duckdb', 'strategy_recreate'] }
+  return { state: 'blocked', reasons: [{ code: 'analytics_missing' }], changes: [] }
+}
+on('GET', '/orgs/:org/projects/:project/evumi/adoption', (m) => (capProject(m) ? json(200, adoptionView()) : err(404, 'not_found', 'project not found')))
+on('POST', '/orgs/:org/projects/:project/evumi/adoption', (m, b) => {
+  if (!capProject(m)) return err(404, 'not_found', 'project not found')
+  if (roleOverride === 'viewer' || roleOverride === 'member') return err(403, 'forbidden', 'owners only')
+  const v = adoptionView()
+  if (v.state !== 'pending') return err(409, 'conflict', `this Evumi installation is ${v.state}, not ready to adopt`)
+  if (b?.app_service_id !== v.app_service_id || b?.analytics_service_id !== v.analytics_service_id || JSON.stringify(b?.changes) !== JSON.stringify(v.changes)) {
+    return err(409, 'conflict', 'the installation changed since it was reviewed; review it again')
+  }
+  evumiAdopted = true
+  const api = F.services.find((x) => x.id === 'svc_api')
+  if (api) api.integration = 'evumi'
+  const web = F.services.find((x) => x.id === 'svc_web')
+  if (web) Object.assign(web, { duckdb: { mount_path: '/data/analytics', storage: 'local' }, strategy: 'recreate' })
+  return json(200, adoptionView())
 })
 on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
   const p = capProject(m)

@@ -812,6 +812,43 @@ export interface EvumiUpgradeRequest {
   analytics?: { bucket: string; endpoint: string; region: string; prefix: string; confirm_migrated: boolean }
 }
 
+export type EvumiAdoptionReasonCode =
+  | 'no_production' | 'analytics_missing' | 'analytics_ambiguous' | 'app_missing' | 'app_ambiguous'
+  | 'integration_conflict' | 'app_not_linked' | 'analytics_not_live' | 'analytics_deploying'
+  | 'lease_unmanaged' | 'migration_mode' | 'handoff_host_set' | 'data_dir_unset' | 'data_dir_invalid'
+  | 'data_dir_in_subdirectory' | 'data_not_on_volume' | 'storage_unknown' | 's3_incomplete'
+  | 's3_prefix_layout' | 's3_insecure' | 's3_credentials_missing' | 's3_settings'
+  | 'handoff_requirements' | 'handoff_settings_scope' | 'handoff_settings_invalid' | 'handoff_image_unreviewed'
+  | 'env_mismatch'
+
+export type EvumiAdoptionChange =
+  | 'mark_app' | 'configure_duckdb' | 'strategy_recreate' | 'one_replica' | 'volume_overlap_off' | 'stateful'
+  | 'pin_image' | 'health_ready' | 'stop_grace_60' | 'handoff_bootstrap'
+
+/**
+ * GET /projects/{p}/evumi/adoption: whether a hand-installed Evumi (plain image services) is
+ * recognized. Never holds values; `key` names a variable, never its content.
+ */
+export interface EvumiAdoption {
+  state: 'identified' | 'pending' | 'blocked'
+  reasons: { code: EvumiAdoptionReasonCode; service_id?: string; key?: string }[]
+  app_service_id?: string
+  analytics_service_id?: string
+  /** The write protocol analytics runs now. */
+  protocol?: 'single' | 'evumi-v1' | 'lease'
+  storage?: DuckDBStorage
+  mount_path?: string
+  volume?: string
+  changes: EvumiAdoptionChange[]
+}
+
+/** POST body: what the owner reviewed; 409 when the installation no longer matches it. */
+export interface EvumiAdoptionRequest {
+  app_service_id: string
+  analytics_service_id: string
+  changes: EvumiAdoptionChange[]
+}
+
 export interface TemplateDatabase {
   name: string
   kind: DatabaseKind

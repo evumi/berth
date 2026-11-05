@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -19,6 +21,7 @@ import (
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/templates"
 )
 
 // checkQuota verifies the org stays within its limits once svc exists (replacing the stored
@@ -334,6 +337,12 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if cur.DuckDB == nil && next.DuckDB != nil {
+		if err := s.checkDuckDBAdded(ctx, os, cur, &next); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
 	if err := s.checkBuildChange(ctx, os, cur, &next, membership(r).Role); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -341,7 +350,16 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	// The check compares against the stored version, so it and the write are one step per
 	// org: two concurrent edits cannot both pass against the same totals.
 	unlock := lockQuota(os.OrgID())
-	err = s.checkQuota(ctx, os, &next, false)
+	// Everything above validated cur; a write under the lock since (adoption, an upgrade step,
+	// another edit) would otherwise be undone by this merge.
+	if again, lerr := os.Service(ctx, cur.ID); lerr != nil {
+		err = lerr
+	} else if !reflect.DeepEqual(again, cur) {
+		err = conflict("the service changed while this edit was prepared; reload it and try again")
+	}
+	if err == nil {
+		err = s.checkQuota(ctx, os, &next, false)
+	}
 	if err == nil {
 		err = os.UpdateService(ctx, &next)
 	}
@@ -368,6 +386,61 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, os, "service.update", "service:"+next.ID, meta)
 	writeJSON(w, http.StatusOK, outService(&next))
+}
+
+// checkDuckDBAdded refuses DuckDB on a deployed service unless it keeps the database where the
+// service already opens it: the mount path is an existing volume, and in every environment the
+// variables Berth sets (they win over the service's own) equal the current ones. Without that a
+// running app would move to an empty database. Evumi has its own adoption, which also knows its
+// defaults and writer protocol.
+func (s *server) checkDuckDBAdded(ctx context.Context, os store.OrgStore, cur, next *core.Service) error {
+	deployed, err := hasDeployments(ctx, os, cur)
+	if err != nil || !deployed {
+		return err
+	}
+	if next.Source.Type == core.SourceImage && templates.EvumiImage(next.Source.Image) {
+		return invalid("duckdb", "this Evumi service has deployed: adopt it from the Evumi card in its settings, which keeps its data where it is")
+	}
+	if len(next.Volumes) != len(cur.Volumes) {
+		return invalid("duckdb.mount_path", "the service has deployed and no volume is mounted at this path: a new volume would open an empty database. Set the mount path to the volume that holds the database")
+	}
+	rs, ok := s.d.Secrets.(templates.SettingsResolver)
+	if !ok {
+		return unavailable("reading service settings")
+	}
+	envs, err := os.Environments(ctx, cur.ProjectID)
+	if err != nil {
+		return err
+	}
+	probe := map[string]string{duckdb.AccessKeyIDKey: "set", duckdb.SecretAccessKeyKey: "set"}
+	for i := range envs {
+		if ds, err := os.Deployments(ctx, cur.ID, envs[i].ID, 1); err != nil {
+			return err
+		} else if len(ds) == 0 {
+			continue
+		}
+		vars, err := rs.ResolveSettings(ctx, os, envs[i].ID, cur.ID)
+		if err != nil {
+			return err
+		}
+		// Unset storage settings mean a local database to the app; Berth's values must match that.
+		for _, k := range []string{duckdb.StorageKey, duckdb.BucketKey, duckdb.EndpointKey, duckdb.PrefixKey} {
+			if _, ok := vars[k]; !ok {
+				vars[k] = ""
+			}
+		}
+		out, _, err := duckdb.Env(next.DuckDB, &envs[i], probe)
+		if err != nil {
+			return err
+		}
+		if vars[duckdb.DataDirKey] == "" && vars[duckdb.AnalyticsDataDirKey] == "" {
+			return invalid("duckdb.mount_path", "the service has deployed and does not set "+duckdb.DataDirKey+" in "+envs[i].Name+", so Berth cannot tell its database is at this path. Set it to the mount path first")
+		}
+		if keys := duckdb.EnvMismatch(out, vars); len(keys) > 0 {
+			return invalid("duckdb", "the service has deployed and "+strings.Join(keys, ", ")+" in "+envs[i].Name+" would change, which would open another database")
+		}
+	}
+	return nil
 }
 
 // hasDeployments reports whether svc was ever deployed in any environment of its project.

@@ -3,6 +3,7 @@ import { ServiceEdgeCacheSettings } from '@/components/edge-cache-settings'
 import { ServiceAnalyticsSettings } from '@/components/analytics-collection'
 import { BuildSettings } from '@/components/build-settings'
 import { EvumiUpgradeCard, isEvumiService } from '@/components/evumi-upgrade'
+import { EvumiAdoptionCard, isEvumiImage } from '@/components/evumi-adopt'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
@@ -365,7 +366,8 @@ function SettingsTab() {
         </SettingsCard>
       )}
     </form>
-    {isEvumiService(svc) && <EvumiUpgradeCard org={org} project={svc.project_id} />}
+    {(isEvumiService(svc) || isEvumiImage(svc)) && <EvumiAdoptionCard org={org} project={svc.project_id} />}
+    {(isEvumiService(svc) || isEvumiImage(svc)) && <EvumiUpgradeCard org={org} project={svc.project_id} />}
     {svc.public && svc.port > 0 && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
     {svc.public && svc.port > 0 && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
     {svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
@@ -426,6 +428,14 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
   if (!svc.duckdb && !adding) {
     // Most services never need DuckDB: one quiet line instead of a whole card.
     if (!canWrite) return null
+    // Adding DuckDB here would point Evumi at a new, empty database; adoption keeps the data.
+    if (isEvumiImage(svc))
+      return (
+        <p className="flex items-center gap-2 rounded-lg border border-dashed border-border-light px-4 py-3 font-desc text-sm text-description">
+          <Database className="size-4 shrink-0" />
+          {d.evumiOffer}
+        </p>
+      )
     return (
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border-light px-4 py-3">
         <span className="flex min-w-0 items-center gap-2 font-desc text-sm text-description">

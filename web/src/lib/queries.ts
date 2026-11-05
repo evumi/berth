@@ -47,6 +47,7 @@ export const qk = {
   apiTokens: (org: string, p: string) => ['org', org, 'project', p, 'api-tokens'] as const,
   capabilities: (org: string, p: string) => ['org', org, 'project', p, 'capabilities'] as const,
   templateUpgrade: (org: string, p: string) => ['org', org, 'project', p, 'template-upgrade'] as const,
+  evumiAdoption: (org: string, p: string) => ['org', org, 'project', p, 'evumi-adoption'] as const,
   kv: (org: string, p: string, env: string) => ['org', org, 'project', p, 'kv', env] as const,
   // Everything about one environment's queues sits under this prefix (list, detail, DLQ, ...).
   queues: (org: string, p: string, env: string) => ['org', org, 'project', p, 'queues', env] as const,
@@ -161,6 +162,8 @@ export const q = {
       retry: false,
       refetchInterval: (query) => (query.state.data?.steps.some((s) => s.reason === 'deploying') ? 5_000 : false),
     }),
+  evumiAdoption: (org: string, p: string) =>
+    queryOptions({ queryKey: qk.evumiAdoption(org, p), queryFn: () => api.evumiAdoption(org, p), retry: false }),
   // Follows the Valkey instance every 2 s while it is being created or deleted.
   capabilities: (org: string, p: string) =>
     queryOptions({

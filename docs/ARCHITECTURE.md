@@ -2081,9 +2081,12 @@ the service that opens it (`core.Service.DuckDB`, migration 0035).
   handoffs wait for Litestream to catch up before releasing the lease.
 - **Template upgrade**: `GET/POST /projects/{p}/template/upgrade` moves an installed Evumi to
   multi-node mode in four steps, each deployed separately: add the missing production project
-  variables (`EVUMI_OWNERSHIP=redis`, `EVUMI_S3_*`; add-only, never replaces a value); move the
-  app to the lease image on its volume with recreate (the first holder seeds the replica from
-  the existing SQLite file); drop the app's volumes and run two bluegreen replicas; move
+  variables (`EVUMI_S3_*`; add-only, never replaces a value); move the app to the lease image
+  on its volume with recreate and one replica (the one holder seeds the replica from the
+  existing SQLite file), adding `EVUMI_OWNERSHIP=redis` in the same transaction so no service on
+  an older image starts with it (Evumi reads it before `EVUMI_HANDOFF`; until analytics is on
+  the lease, `duckdb.Env` blanks it for analytics, and from then on the app deploys only
+  reviewed lease images); drop the app's volumes and run two bluegreen replicas; move
   analytics to the lease with DuckDB in R2, copying `DUCKDB_S3_*` from the project's
   `EVUMI_S3_*` credentials. A local DuckDB needs the owner's confirmation that the data was
   migrated with Evumi's native migration. An optional fifth step raises the project's managed

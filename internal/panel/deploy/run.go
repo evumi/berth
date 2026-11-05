@@ -310,12 +310,23 @@ func (r *run) execute(ctx context.Context) error {
 				// A single-node writer knows nothing of the lease: both would consume the queue
 				// into different databases. It stops before the first lease writer starts.
 				singleWriter = true
-			case !lease && previous.Image != r.image:
+			case !lease && !duckdb.SameRelease(previous.Image, r.image):
 				return errors.New("DuckDB handoff cannot overlap an unreviewed previous image")
 			}
 		}
 	}
 
+	if svc.Integration == "evumi" && vars[duckdb.OwnershipKey] == "redis" && !slices.Contains(duckdb.InstanceAliasImages, r.image) {
+		// Once the lease is on, the control database lives in object storage: an older image
+		// (a rollback, or a redeploy before the seed) would run the lease unreviewed or write a
+		// volume copy the next holder overwrites.
+		return errors.New("Evumi multi-node mode is on (EVUMI_OWNERSHIP=redis): the app deploys only a reviewed multi-node image. To return to the volume, delete EVUMI_OWNERSHIP first; that is safe only if no lease holder ever opened (the seed's deployment never went live), otherwise control changes made since are lost")
+	}
+	if svc.Integration == "evumi" && vars[duckdb.OwnershipKey] != "redis" && slices.Contains(duckdb.InstanceAliasImages, r.image) && len(svc.Volumes) == 0 {
+		// Without the lease and without a volume, every replica writes its own control database
+		// on its container filesystem and loses it on the next deployment.
+		return errors.New("an Evumi app without a volume needs multi-node mode (project setting EVUMI_OWNERSHIP=redis, no service override): restore EVUMI_OWNERSHIP or give the app its volume back")
+	}
 	duckEnv, note, err := duckdb.Env(svc.DuckDB, env, vars)
 	if err != nil {
 		return err

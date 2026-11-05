@@ -338,11 +338,14 @@ func TestLeaseUpgrade(t *testing.T) {
 	if !LeaseUpgrade(v1, lease) {
 		t.Fatal("evumi-v1 to lease is the reviewed upgrade")
 	}
+	// An adopted single writer: the deployment stops it before the first lease writer starts.
+	if !LeaseUpgrade(&core.DuckDB{Storage: core.DuckDBStorageLocal, MountPath: DefaultMountPath}, lease) {
+		t.Fatal("single writer to lease is the upgrade too")
+	}
 	if !Locked(v1, lease) {
 		t.Fatal("the upgrade still changes where data lives; only a confirmed migration unlocks it")
 	}
 	for name, pair := range map[string][2]*core.DuckDB{
-		"no handoff":   {{Storage: core.DuckDBStorageLocal}, lease},
 		"downgrade":    {lease, v1},
 		"lease local":  {v1, {Handoff: LeaseHandoff, Storage: core.DuckDBStorageLocal}},
 		"nil current":  {nil, lease},
@@ -350,6 +353,32 @@ func TestLeaseUpgrade(t *testing.T) {
 	} {
 		if LeaseUpgrade(pair[0], pair[1]) {
 			t.Fatalf("%s: treated as the lease upgrade", name)
+		}
+	}
+}
+
+// Mid-upgrade the project has EVUMI_OWNERSHIP=redis; a writer not yet on the lease gets it
+// blanked so it starts in its own mode, and the lease writer keeps it.
+func TestEnvBlanksOwnershipBeforeTheLease(t *testing.T) {
+	prod := &core.Environment{Kind: core.EnvProduction}
+	for _, tc := range []struct {
+		d     *core.DuckDB
+		vars  map[string]string
+		blank bool
+	}{
+		{&core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1"}, map[string]string{OwnershipKey: "redis"}, true},
+		{&core.DuckDB{MountPath: "/data/analytics"}, map[string]string{OwnershipKey: "redis"}, true},
+		{&core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1"}, map[string]string{}, false},
+		{&core.DuckDB{MountPath: "/data/analytics", Handoff: LeaseHandoff, Storage: core.DuckDBStorageR2, R2: &core.DuckDBR2{Bucket: "b", Endpoint: "e.example.com", Prefix: "p"}},
+			map[string]string{OwnershipKey: "redis", AccessKeyIDKey: "a", SecretAccessKeyKey: "s"}, false},
+	} {
+		out, _, err := Env(tc.d, prod, tc.vars)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, ok := out[OwnershipKey]
+		if ok != tc.blank || v != "" {
+			t.Errorf("%+v: %q %v", tc.d, v, ok)
 		}
 	}
 }

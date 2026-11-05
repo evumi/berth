@@ -18,7 +18,7 @@ import { Checkbox, Field, Input } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 
 // Defaults the server fills in for an empty value (templates.LeaseVariables).
-const DEFAULTS: Record<string, string> = { EVUMI_OWNERSHIP: 'redis', EVUMI_S3_REGION: 'auto', EVUMI_S3_PREFIX: 'evumi' }
+const DEFAULTS: Record<string, string> = { EVUMI_S3_REGION: 'auto', EVUMI_S3_PREFIX: 'evumi' }
 const SECRET = new Set(['EVUMI_S3_ACCESS_KEY_ID', 'EVUMI_S3_SECRET_ACCESS_KEY'])
 
 const stateTone = { done: 'ok', next: 'progress', pending: 'neutral', blocked: 'warn' } as const
@@ -134,9 +134,7 @@ function UpgradeCard({ org, project, u }: { org: string; project: string; u: Evu
           <div className="flex flex-col gap-4">
             <h3 className="text-md font-medium text-title">{e.variables}</h3>
             <div className="grid gap-4 sm:grid-cols-2">
-              {u.missing_variables
-                .filter((k) => k !== 'EVUMI_OWNERSHIP')
-                .map((k) => (
+              {u.missing_variables.map((k) => (
                   <Field key={k} label={<Mono>{k}</Mono>} htmlFor={`evu-${k}`} hint={DEFAULTS[k] ? e.defaultValue(DEFAULTS[k]) : undefined}>
                     <Input
                       id={`evu-${k}`}

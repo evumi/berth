@@ -24,9 +24,13 @@ type EvumiRelease struct {
 }
 
 // EvumiMultiNodeReleases are the reviewed multi-node releases, newest last. Every Analytics
-// digest is also in duckdb.ReviewedLeaseImages. Empty until a release is reviewed, which keeps
-// the upgrade unavailable.
-var EvumiMultiNodeReleases []EvumiRelease
+// digest is also in duckdb.ReviewedLeaseImages and both digests in duckdb.InstanceAliasImages:
+// without the alias a holder on another node is unreachable.
+var EvumiMultiNodeReleases = []EvumiRelease{
+	{Version: "0.2.22", App: "ghcr.io/evumi/evumi@sha256:a07686d70576e582cf26980eaaa3658670cf5605804f0629fba5df40ad32184d", Analytics: "ghcr.io/evumi/evumi@sha256:467cd72c33d4671b55dc1744fcc44138573af4448b617ba466307b3f43909eb4"},
+	// 0.2.22's server unchanged (only the React SDK build differs).
+	{Version: "0.2.23", App: "ghcr.io/evumi/evumi@sha256:910a85413905068a055bcf72780c7d9716fd53dd5b8a2455aa25d869347ba9d2", Analytics: "ghcr.io/evumi/evumi@sha256:e8bf8f1f290adbb6915fa4e73757bfffdc95c9d7da93b0b271d40cc23c5365af"},
+}
 
 // Upgrade steps, in order. StepRedis is optional and outside the order: the others never wait
 // for it, so a project with one or two Redis members upgrades as it is.
@@ -53,10 +57,11 @@ const (
 
 // LeaseVariables are the project-scope production settings multi-node mode needs, with the
 // values the upgrade fills in itself; the others come from the request.
+// EVUMI_OWNERSHIP is not one of them: the app-seed step adds it with the app's first lease
+// deployment, so no service on an older image ever starts with it.
 var LeaseVariables = []struct {
 	Key, Default string
 }{
-	{"EVUMI_OWNERSHIP", "redis"},
 	{"EVUMI_S3_BUCKET", ""},
 	{"EVUMI_S3_ENDPOINT", ""},
 	{"EVUMI_S3_REGION", "auto"},
@@ -91,6 +96,8 @@ type EvumiUpgrade struct {
 	MissingVariables []string `json:"missing_variables"`
 	// AnalyticsStorage is where analytics keeps DuckDB now: local or r2.
 	AnalyticsStorage string `json:"analytics_storage"`
+	// Ownership: the project already has EVUMI_OWNERSHIP (added by the app-seed step).
+	Ownership bool `json:"-"`
 
 	Environment *core.Environment `json:"-"`
 	App         *core.Service     `json:"-"`
@@ -128,7 +135,9 @@ func PlanEvumiUpgrade(ctx context.Context, os store.OrgStore, projectID string) 
 		case s.Deleting:
 		case s.Integration == "evumi":
 			u.App = s
-		case s.DuckDB != nil && (s.DuckDB.Handoff == "evumi-v1" || s.DuckDB.Handoff == duckdb.LeaseHandoff):
+		case s.DuckDB != nil && (s.DuckDB.Handoff == "evumi-v1" || s.DuckDB.Handoff == duckdb.LeaseHandoff),
+			// Adopted single-writer analytics (evumi_adopt.go).
+			s.DuckDB != nil && s.DuckDB.Handoff == "" && EvumiImage(s.Source.Image) && slices.Equal(s.Command, duckdb.AnalyticsCommand):
 			u.Analytics = s
 		case s.Source.Type == core.SourceDatabase && s.Source.DatabaseKind == "redis" && s.Platform == "":
 			redis = append(redis, s)
@@ -156,6 +165,7 @@ func PlanEvumiUpgrade(ctx context.Context, os store.OrgStore, projectID string) 
 	if err != nil {
 		return nil, err
 	}
+	u.Ownership = slices.ContainsFunc(vars, func(v core.Variable) bool { return v.ServiceID == "" && v.Key == duckdb.OwnershipKey })
 	for _, lv := range LeaseVariables {
 		if !slices.ContainsFunc(vars, func(v core.Variable) bool { return v.ServiceID == "" && v.Key == lv.Key }) {
 			u.MissingVariables = append(u.MissingVariables, lv.Key)
@@ -188,7 +198,9 @@ func PlanEvumiUpgrade(ctx context.Context, os store.OrgStore, projectID string) 
 	applied := map[string]bool{
 		StepRedis:     redisApplied,
 		StepVariables: len(u.MissingVariables) == 0,
-		StepAppSeed:   appLease,
+		// A multi-node image alone is not the seed: a single-node app may run the latest release
+		// on its volume, and the seed is the step that turns the lease on.
+		StepAppSeed:   appLease && u.Ownership,
 		StepAppSpread: appLease && len(u.App.Volumes) == 0,
 		StepAnalytics: u.Analytics.DuckDB.Handoff == duckdb.LeaseHandoff,
 	}
@@ -268,7 +280,7 @@ func deployState(ctx context.Context, os store.OrgStore, svc *core.Service, envI
 	}
 	switch ds[0].Status {
 	case core.DeployLive:
-		if svc.Source.Type != core.SourceImage || ds[0].Image == svc.Source.Image {
+		if svc.Source.Type != core.SourceImage || duckdb.SameRelease(ds[0].Image, svc.Source.Image) {
 			return deployLive, nil
 		}
 		return deployFailed, nil
@@ -286,13 +298,18 @@ func LeaseApp(cur *core.Service, r *EvumiRelease, step string) core.Service {
 	next.Source.Image = r.App
 	switch step {
 	case StepAppSeed:
-		next.Strategy, next.VolumeOverlap = core.StrategyRecreate, false
+		// One writer seeds the replica from the volume; replicas sharing it would each restore
+		// into the same file, and a stateful service runs one.
+		next.Strategy, next.VolumeOverlap, next.Replicas = core.StrategyRecreate, false, 1
 	case StepAppSpread:
 		next.Volumes, next.VolumeOverlap, next.Stateful = nil, false, false
 		next.Strategy, next.Replicas = core.StrategyBlueGreen, max(cur.Replicas, 2)
 	}
 	return next
 }
+
+// OwnershipVariable is the lease setting the app-seed step adds when the project lacks it.
+const OwnershipVariable = "redis"
 
 // LeaseAnalytics is the analytics service on the lease with its databases at r2.
 func LeaseAnalytics(cur *core.Service, r *EvumiRelease, r2 *core.DuckDBR2) core.Service {

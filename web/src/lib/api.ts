@@ -31,6 +31,8 @@ import type {
   EvumiUpgrade,
   EvumiUpgradeChange,
   EvumiUpgradeRequest,
+  EvumiAdoption,
+  EvumiAdoptionRequest,
   DeadLetter,
   DlqSelection,
   Queue,
@@ -460,6 +462,11 @@ export const api = {
   /** Owners only. Runs `step` (409 when it is no longer the next one); dry_run changes nothing. */
   runTemplateUpgrade: (org: string, project: string, body: EvumiUpgradeRequest) =>
     request<{ upgrade: EvumiUpgrade; change: EvumiUpgradeChange }>(`${o(org)}/projects/${id(project)}/template/upgrade`, { method: 'POST', body }),
+  /** A hand-installed Evumi: identified, pending (an owner can adopt it) or blocked with reasons. */
+  evumiAdoption: (org: string, project: string) => request<EvumiAdoption>(`${o(org)}/projects/${id(project)}/evumi/adoption`),
+  /** Owners only. Writes the configuration the services already run with; deploys nothing. */
+  adoptEvumi: (org: string, project: string, body: EvumiAdoptionRequest) =>
+    request<EvumiAdoption>(`${o(org)}/projects/${id(project)}/evumi/adoption`, { method: 'POST', body }),
   // Capabilities (cron, KV, queues, alarms) and the project's Valkey behind KV/queues/alarms.
   capabilities: (org: string, project: string) =>
     request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities`),

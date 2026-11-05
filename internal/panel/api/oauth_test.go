@@ -210,7 +210,9 @@ var sessionOnly = map[string]bool{
 	"POST /orgs": true,
 	// Runs a step that moves data and accepts storage credentials: a person in a session only.
 	"POST /orgs/{org}/projects/{project}/template/upgrade": true,
-	"GET /analytics/oauth/callback":                        true, "GET /integrations/jwks.json": true, "POST /integrations/evumi/enroll": true,
+	// Decides where analytics data is read from: a person in a session only.
+	"POST /orgs/{org}/projects/{project}/evumi/adoption": true,
+	"GET /analytics/oauth/callback":                      true, "GET /integrations/jwks.json": true, "POST /integrations/evumi/enroll": true,
 	"GET /orgs/{org}/analytics/providers": true, "DELETE /orgs/{org}/analytics/providers/{provider}": true,
 	"GET /orgs/{org}/analytics/connections": true, "DELETE /orgs/{org}/analytics/connections/{connection}": true,
 	"GET /orgs/{org}/services/{service}/analytics/": true, "DELETE /orgs/{org}/services/{service}/analytics/": true,

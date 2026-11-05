@@ -1,7 +1,10 @@
 package api
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -20,6 +23,8 @@ import (
 func (s *server) templateUpgradeRoutes(r chi.Router) {
 	r.Get("/projects/{project}/template/upgrade", s.getTemplateUpgrade)
 	r.With(s.mw.RequireRole(core.RoleOwner)).Post("/projects/{project}/template/upgrade", s.postTemplateUpgrade)
+	r.Get("/projects/{project}/evumi/adoption", s.getEvumiAdoption)
+	r.With(s.mw.RequireRole(core.RoleOwner)).Post("/projects/{project}/evumi/adoption", s.postEvumiAdoption)
 }
 
 func (s *server) loadTemplateUpgrade(r *http.Request, os store.OrgStore) (*templates.EvumiUpgrade, error) {
@@ -111,6 +116,13 @@ func (s *server) postTemplateUpgrade(w http.ResponseWriter, r *http.Request) {
 	var vars []*core.Variable
 	copies := map[*core.Variable]string{}
 
+	if step == templates.StepAppSeed || step == templates.StepAppSpread || step == templates.StepAnalytics {
+		if err := s.instanceProxiesEverywhere(ctx); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+
 	switch step {
 	case templates.StepRedis:
 		svc := templates.LeaseRedis(u.Redis)
@@ -148,10 +160,6 @@ func (s *server) postTemplateUpgrade(w http.ResponseWriter, r *http.Request) {
 			vars = append(vars, v)
 			change.AddVariables = append(change.AddVariables, lv.Key)
 		}
-		if v, ok := given["EVUMI_OWNERSHIP"]; ok && v != "redis" {
-			s.writeError(w, r, invalid("variables.EVUMI_OWNERSHIP", "multi-node mode needs EVUMI_OWNERSHIP=redis"))
-			return
-		}
 		if b, e := given["EVUMI_S3_BUCKET"], given["EVUMI_S3_ENDPOINT"]; b != "" && e != "" {
 			// The same bucket, endpoint and prefix rules as DuckDB object storage.
 			probe := core.Service{DuckDB: &core.DuckDB{Storage: core.DuckDBStorageR2, R2: &core.DuckDBR2{Bucket: b, Endpoint: e, Region: given["EVUMI_S3_REGION"], Prefix: orDefault(given["EVUMI_S3_PREFIX"], "evumi")}}}
@@ -167,6 +175,16 @@ func (s *server) postTemplateUpgrade(w http.ResponseWriter, r *http.Request) {
 	case templates.StepAppSeed, templates.StepAppSpread:
 		svc := templates.LeaseApp(u.App, u.Release, step)
 		next = &svc
+		if step == templates.StepAppSeed && !u.Ownership {
+			// With the app's first lease deployment, in the same transaction.
+			v := &core.Variable{ID: ids.New(ids.Variable), OrgID: os.OrgID(), ProjectID: env.ProjectID, EnvironmentID: env.ID, Key: duckdb.OwnershipKey, UpdatedBy: user, UpdatedAt: s.now()}
+			if err := s.d.Secrets.EncryptVariable(ctx, v, []byte(templates.OwnershipVariable)); err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			vars = append(vars, v)
+			change.AddVariables = append(change.AddVariables, duckdb.OwnershipKey)
+		}
 		for _, v := range u.App.Volumes {
 			if step == templates.StepAppSpread {
 				change.RemoveVolumes = append(change.RemoveVolumes, v.Name)
@@ -213,6 +231,13 @@ func (s *server) postTemplateUpgrade(w http.ResponseWriter, r *http.Request) {
 		next = &svc
 		for _, v := range u.Analytics.Volumes {
 			change.RemoveVolumes = append(change.RemoveVolumes, v.Name)
+		}
+	}
+	// After the request's own checks, before anything commits.
+	if step == templates.StepAppSpread || step == templates.StepAnalytics {
+		if err := s.leaseSettingsReady(ctx, os, u, step); err != nil {
+			s.writeError(w, r, err)
+			return
 		}
 	}
 	if next != nil {
@@ -308,6 +333,78 @@ func (s *server) postTemplateUpgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, templateUpgradeResp{Upgrade: after, Change: change})
+}
+
+// instanceProxies is the agent capability the lease steps need (*agentsrv.Registry).
+type instanceProxies interface {
+	SupportsInstanceProxies(nodeID string) bool
+}
+
+// instanceProxiesEverywhere fails closed unless every online node's agent keeps instance aliases
+// in proxies of their own: an older agent drops them, so a lease holder elsewhere is unreachable
+// from that node and its requests wait out the lease instead of reaching the holder.
+func (s *server) instanceProxiesEverywhere(ctx context.Context) error {
+	nodes, err := s.d.Store.System().ListNodes(ctx)
+	if err != nil {
+		return err
+	}
+	caps, _ := s.d.NodeControl.(instanceProxies)
+	old := 0
+	for _, n := range nodes {
+		if n.Status == core.NodeOnline && (caps == nil || !caps.SupportsInstanceProxies(n.ID)) {
+			old++
+		}
+	}
+	if old > 0 {
+		// Nodes are platform-wide: an org owner learns how many, not which.
+		return conflict(fmt.Sprintf("multi-node Evumi needs every online node's agent to keep per-instance proxies (Berth v0.0.70 or later, connected); %d node(s) do not: ask your platform admin to upgrade or reconnect them", old))
+	}
+	return nil
+}
+
+// leaseSettingsReady checks, before anything commits, the settings a lease deployment of the
+// step's service needs, so a step never commits a configuration its deployment then refuses.
+// Only key names leave this function.
+func (s *server) leaseSettingsReady(ctx context.Context, os store.OrgStore, u *templates.EvumiUpgrade, step string) error {
+	rs, ok := s.d.Secrets.(templates.SettingsResolver)
+	if !ok {
+		return unavailable("secrets")
+	}
+	svc := u.App
+	if step == templates.StepAnalytics {
+		svc = u.Analytics
+	}
+	vars, err := rs.ResolveSettings(ctx, os, u.Environment.ID, svc.ID)
+	if err != nil {
+		return err
+	}
+	var bad []string
+	if vars[duckdb.OwnershipKey] != templates.OwnershipVariable {
+		bad = append(bad, duckdb.OwnershipKey+"="+templates.OwnershipVariable)
+	}
+	if step == templates.StepAnalytics {
+		long, err := rs.SecretAtLeast(ctx, os, u.Environment.ID, svc.ID, "INTERNAL_API_SECRET", 32)
+		if err != nil {
+			return err
+		}
+		// Each value against the lease contract with the others held valid, so the message names it.
+		valid := map[string]string{duckdb.OwnershipKey: "redis", "EVUMI_HANDOFF_COMPATIBILITY": "evumi", "INTERNAL_API_SECRET": strings.Repeat("x", 32)}
+		for _, key := range []string{"EVUMI_HANDOFF_COMPATIBILITY", "EVUMI_MIGRATION_MODE", "EVUMI_HANDOFF_HOST"} {
+			probe := maps.Clone(valid)
+			probe[key] = vars[key]
+			if duckdb.ValidateLeaseSettings(probe) != nil {
+				bad = append(bad, key)
+			}
+		}
+		if !long {
+			bad = append(bad, "INTERNAL_API_SECRET")
+		}
+	}
+	if len(bad) > 0 {
+		return conflict("the " + step + " step needs project settings it does not have yet: " + strings.Join(bad, ", ") +
+			" (EVUMI_HANDOFF_COMPATIBILITY: letters, digits, '.', '_' or '-'; INTERNAL_API_SECRET: at least 32 characters; no EVUMI_MIGRATION_MODE or EVUMI_HANDOFF_HOST override)")
+	}
+	return nil
 }
 
 func orNone(s string) string { return orDefault(s, "none") }

@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/templates"
 )
@@ -33,7 +35,7 @@ func evumiProject(t *testing.T, h *harness, w *world) (app, analytics *core.Serv
 	app = &core.Service{ID: "svc_evumi_app", ProjectID: w.project, Slug: "app", Name: "app", Port: 8787, Integration: "evumi",
 		Source:   core.Source{Type: core.SourceImage, Image: "ghcr.io/evumi/evumi@sha256:5dc4266800b73c5f8622591b82c5e80ebb673fa782c8a7a7969527381b07d302", ComposeService: "app"},
 		Volumes:  []core.Volume{{Name: "evumi-control", MountPath: "/data/control"}, {Name: "evumi-imports", MountPath: "/data/imports"}},
-		Replicas: 1, Strategy: core.StrategyBlueGreen, VolumeOverlap: true, Health: core.HealthCheck{Path: "/_evumi/ready"}, StopGrace: 60}
+		Replicas: 2, Strategy: core.StrategyBlueGreen, VolumeOverlap: true, Health: core.HealthCheck{Path: "/_evumi/ready"}, StopGrace: 60}
 	analytics = &core.Service{ID: "svc_evumi_analytics", ProjectID: w.project, Slug: "analytics", Name: "analytics", Port: 8788,
 		Source:  core.Source{Type: core.SourceImage, Image: "ghcr.io/evumi/evumi@sha256:ed1f826a8de8420d9878668fbfcf9d606596cf1f0edbabe1f6e6538ccd901a6b", ComposeService: "analytics"},
 		Command: duckdb.AnalyticsCommand, DuckDB: &core.DuckDB{Handoff: "evumi-v1", Storage: core.DuckDBStorageLocal, MountPath: "/data/analytics"},
@@ -94,8 +96,17 @@ func (u upgradeResp) step(id string) templates.UpgradeStep {
 	return templates.UpgradeStep{}
 }
 
+// proxyAgents is the agent registry's capability view: node id -> instance proxies.
+type proxyAgents map[string]bool
+
+func (a proxyAgents) ControlStatus(string) (agentsrv.ControlStatus, bool) {
+	return agentsrv.ControlStatus{}, false
+}
+func (a proxyAgents) SupportsInstanceProxies(id string) bool { return a[id] }
+
 func TestEvumiTemplateUpgrade(t *testing.T) {
-	h := newHarness(t)
+	agents := proxyAgents{}
+	h := newHarness(t, func(d *Deps) { d.NodeControl = agents })
 	w := setupWorld(t, h)
 	c := w.owner
 	ctx := context.Background()
@@ -104,6 +115,9 @@ func TestEvumiTemplateUpgrade(t *testing.T) {
 	path := "/orgs/" + w.orgA + "/projects/" + w.project + "/template/upgrade"
 
 	// Without a reviewed release every step is blocked and nothing runs.
+	prevT, prevD := templates.EvumiMultiNodeReleases, duckdb.ReviewedLeaseImages
+	templates.EvumiMultiNodeReleases, duckdb.ReviewedLeaseImages = nil, nil
+	t.Cleanup(func() { templates.EvumiMultiNodeReleases, duckdb.ReviewedLeaseImages = prevT, prevD })
 	var st struct {
 		Next  string                  `json:"next"`
 		Steps []templates.UpgradeStep `json:"steps"`
@@ -144,7 +158,7 @@ func TestEvumiTemplateUpgrade(t *testing.T) {
 	}
 	goLive(t, h, w, "svc_evumi_redis", "", u.Change.DeploymentID)
 	c.must(200, "GET", path, nil, &u.Upgrade)
-	if u.Upgrade.Next != templates.StepVariables || len(u.Upgrade.MissingVariables) != 6 || u.step(templates.StepAppSeed).State != templates.StepPending {
+	if u.Upgrade.Next != templates.StepVariables || len(u.Upgrade.MissingVariables) != 5 || u.step(templates.StepAppSeed).State != templates.StepPending {
 		t.Fatalf("plan %+v", u.Upgrade)
 	}
 	if r := c.do("POST", path, map[string]any{"step": templates.StepAppSeed}); r.status != 409 {
@@ -159,7 +173,7 @@ func TestEvumiTemplateUpgrade(t *testing.T) {
 	}
 	before, _ := os.Variables(ctx, w.prod)
 	r := c.must(200, "POST", path, map[string]any{"step": "variables", "dry_run": true, "variables": s3}, &u)
-	if after, _ := os.Variables(ctx, w.prod); len(after) != len(before) || len(u.Change.AddVariables) != 6 {
+	if after, _ := os.Variables(ctx, w.prod); len(after) != len(before) || len(u.Change.AddVariables) != 5 {
 		t.Fatalf("dry run wrote variables or planned %v", u.Change.AddVariables)
 	}
 	if strings.Contains(string(r.body), upgradeSecret) {
@@ -180,20 +194,57 @@ func TestEvumiTemplateUpgrade(t *testing.T) {
 			got[vars[i].Key] = string(pt)
 		}
 	}
-	if got["EVUMI_OWNERSHIP"] != "redis" || got["EVUMI_S3_PREFIX"] != "evumi" || got["EVUMI_S3_REGION"] != "weur" || got["EVUMI_S3_SECRET_ACCESS_KEY"] != upgradeSecret {
+	// The lease setting waits for the app's first lease deployment: until then a redeploy of either
+	// service starts it in its current mode.
+	if _, early := got["EVUMI_OWNERSHIP"]; early || got["EVUMI_S3_PREFIX"] != "evumi" || got["EVUMI_S3_REGION"] != "weur" || got["EVUMI_S3_SECRET_ACCESS_KEY"] != upgradeSecret {
 		t.Fatalf("stored %v", got)
 	}
 
-	// The seed keeps the volumes and recreates once.
+	// An online node whose agent predates instance proxies would drop the holder's alias.
+	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "node-old", Name: "old-agent", Worker: true, Status: core.NodeOnline}))
+	if r := c.do("POST", path, map[string]any{"step": templates.StepAppSeed}); r.status != 409 || !strings.Contains(string(r.body), "1 node") || strings.Contains(string(r.body), "old-agent") {
+		t.Fatalf("seed ran with an old agent: %d %s", r.status, r.body)
+	}
+	if vars, _ := os.Variables(ctx, w.prod); slices.ContainsFunc(vars, func(v core.Variable) bool { return v.Key == "EVUMI_OWNERSHIP" }) {
+		t.Fatal("a refused seed wrote EVUMI_OWNERSHIP")
+	}
+	agents["node-old"] = true
+
+	// The seed keeps the volumes and recreates once, as one writer (the app ran two replicas on
+	// its overlapping volume), and turns the lease on with that deployment.
 	c.must(200, "POST", path, map[string]any{"step": templates.StepAppSeed}, &u)
 	seeded, _ := os.Service(ctx, app.ID)
-	if seeded.Source.Image != upgradeAppImage || seeded.Strategy != core.StrategyRecreate || len(seeded.Volumes) != 2 || u.Change.DeploymentID == "" {
+	if seeded.Source.Image != upgradeAppImage || seeded.Strategy != core.StrategyRecreate || len(seeded.Volumes) != 2 || seeded.Replicas != 1 || !seeded.Stateful || u.Change.DeploymentID == "" {
 		t.Fatalf("seed %+v", seeded)
+	}
+	vars, _ = os.Variables(ctx, w.prod)
+	if i := slices.IndexFunc(vars, func(v core.Variable) bool { return v.Key == "EVUMI_OWNERSHIP" && v.ServiceID == "" }); i < 0 {
+		t.Fatal("no EVUMI_OWNERSHIP with the seed")
+	} else if pt, _ := h.box.DecryptVariable(ctx, &vars[i]); string(pt) != "redis" || !slices.Contains(u.Change.AddVariables, "EVUMI_OWNERSHIP") {
+		t.Fatalf("ownership %q change %+v", pt, u.Change)
 	}
 	if u.step(templates.StepAppSeed).Reason != templates.ReasonDeploying || u.step(templates.StepAppSpread).State != templates.StepPending || u.Upgrade.Next != "" {
 		t.Fatalf("spread offered before the seed is live: %+v", u.Upgrade)
 	}
 	goLive(t, h, w, app.ID, upgradeAppImage, u.Change.DeploymentID)
+
+	// Without the lease the spread would leave each volume-less replica its own control database.
+	// A service override the project setting does not show is what the app actually runs with.
+	override := &core.Variable{ID: "var_app_ownership", OrgID: w.orgA, ProjectID: w.project, EnvironmentID: w.prod, ServiceID: app.ID, Key: "EVUMI_OWNERSHIP"}
+	must(t, h.box.EncryptVariable(ctx, override, []byte("file")))
+	must(t, os.SetVariable(ctx, override))
+	if r := c.do("POST", path, map[string]any{"step": templates.StepAppSpread, "dry_run": true}); r.status != 409 || !strings.Contains(string(r.body), "EVUMI_OWNERSHIP") {
+		t.Fatalf("spread without the lease: %d %s", r.status, r.body)
+	}
+	must(t, os.DeleteVariable(ctx, override.ID))
+	// Without the project setting the seed, which turns the lease on, is next again.
+	ownership := vars[slices.IndexFunc(vars, func(v core.Variable) bool { return v.Key == "EVUMI_OWNERSHIP" && v.ServiceID == "" })]
+	must(t, os.DeleteVariable(ctx, ownership.ID))
+	c.must(200, "GET", path, nil, &u.Upgrade)
+	if u.Upgrade.Next != templates.StepAppSeed {
+		t.Fatalf("without EVUMI_OWNERSHIP next is %q", u.Upgrade.Next)
+	}
+	must(t, os.SetVariable(ctx, &ownership))
 
 	c.must(200, "POST", path, map[string]any{"step": templates.StepAppSpread}, &u)
 	spread, _ := os.Service(ctx, app.ID)
@@ -238,6 +289,20 @@ func TestEvumiTemplateUpgrade(t *testing.T) {
 	}
 	if err := os.DeleteVariable(ctx, own.ID); err != nil {
 		t.Fatal(err)
+	}
+	// A lease deployment needs the compatibility identifier and a long internal secret: checked
+	// before anything commits, by key name only.
+	if r := c.do("POST", path, map[string]any{"step": templates.StepAnalytics, "analytics": target}); r.status != 409 ||
+		!strings.Contains(string(r.body), "EVUMI_HANDOFF_COMPATIBILITY") || !strings.Contains(string(r.body), "INTERNAL_API_SECRET") {
+		t.Fatalf("analytics without lease settings: %d %s", r.status, r.body)
+	}
+	if still, _ := os.Service(ctx, analytics.ID); still.DuckDB.Handoff == duckdb.LeaseHandoff {
+		t.Fatal("a refused analytics step committed")
+	}
+	for key, value := range map[string]string{"EVUMI_HANDOFF_COMPATIBILITY": "evumi-1", "INTERNAL_API_SECRET": upgradeSecret + upgradeSecret} {
+		v := &core.Variable{ID: "var_" + strings.ToLower(key), OrgID: w.orgA, ProjectID: w.project, EnvironmentID: w.prod, Key: key}
+		must(t, h.box.EncryptVariable(ctx, v, []byte(value)))
+		must(t, os.SetVariable(ctx, v))
 	}
 	c.must(200, "POST", path, map[string]any{"step": templates.StepAnalytics, "analytics": target}, &u)
 	moved, _ := os.Service(ctx, analytics.ID)

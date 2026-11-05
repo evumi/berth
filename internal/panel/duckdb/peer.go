@@ -15,9 +15,13 @@ const HandoffHostKey = "EVUMI_HANDOFF_HOST"
 
 // InstanceAliasImages are the Evumi image digests reviewed to accept an instance alias as
 // HandoffHostKey (0.2.22 and later). Older releases refuse a hostname there and would not start,
-// so they keep advertising their container address.
+// so they keep advertising their container address. Lease analytics needs the object-storage
+// variant: the plain image has no httpfs extension and Evumi never installs one at runtime.
 var InstanceAliasImages = []string{
 	"ghcr.io/evumi/evumi@sha256:a07686d70576e582cf26980eaaa3658670cf5605804f0629fba5df40ad32184d", // 0.2.22
+	"ghcr.io/evumi/evumi@sha256:467cd72c33d4671b55dc1744fcc44138573af4448b617ba466307b3f43909eb4", // 0.2.22-object-storage
+	"ghcr.io/evumi/evumi@sha256:910a85413905068a055bcf72780c7d9716fd53dd5b8a2455aa25d869347ba9d2", // 0.2.23
+	"ghcr.io/evumi/evumi@sha256:e8bf8f1f290adbb6915fa4e73757bfffdc95c9d7da93b0b271d40cc23c5365af", // 0.2.23-object-storage
 }
 
 // PeerAddressed reports whether the instances of svc must reach each other one by one across

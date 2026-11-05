@@ -365,6 +365,73 @@ func (b *Box) resolve(ctx context.Context, os store.OrgStore, envID, serviceID s
 	return env, redact, nil
 }
 
+// StorageSettingKeys are the non-secret settings that decide where an embedded database lives
+// and which writer protocol opens it. ResolveSettings decrypts these and nothing else.
+var StorageSettingKeys = []string{
+	"ANALYTICS_DATA_DIR", "DUCKDB_DATA_DIR", "DUCKDB_STORAGE", "DUCKDB_S3_BUCKET", "DUCKDB_S3_ENDPOINT",
+	"DUCKDB_S3_REGION", "DUCKDB_S3_PREFIX", "DUCKDB_S3_USE_SSL", "EVUMI_HANDOFF", "EVUMI_OWNERSHIP",
+	"EVUMI_MIGRATION_MODE", "EVUMI_HANDOFF_HOST", "ANALYTICS_URL", "EVUMI_HANDOFF_COMPATIBILITY",
+	"EVUMI_HANDOFF_BOOTSTRAP",
+}
+
+// ResolveSettings is Resolve restricted to StorageSettingKeys, so the panel can check that a
+// DuckDB configuration keeps the data where a running service has it. The values never leave
+// the panel: callers compare them and report keys, not values.
+func (b *Box) ResolveSettings(ctx context.Context, os store.OrgStore, envID, serviceID string) (map[string]string, error) {
+	return b.resolveKeys(ctx, os, envID, serviceID, StorageSettingKeys...)
+}
+
+// SecretAtLeast reports whether the value of key that serviceID sees in envID has at least n
+// bytes, so a protocol's minimum secret length can be checked before a deployment without the
+// value leaving this package.
+func (b *Box) SecretAtLeast(ctx context.Context, os store.OrgStore, envID, serviceID, key string, n int) (bool, error) {
+	vars, err := b.resolveKeys(ctx, os, envID, serviceID, key)
+	if err != nil {
+		return false, err
+	}
+	ok := len(vars[key]) >= n
+	vars[key] = ""
+	return ok, nil
+}
+
+func (b *Box) resolveKeys(ctx context.Context, os store.OrgStore, envID, serviceID string, names ...string) (map[string]string, error) {
+	keys := map[string]bool{}
+	for _, k := range names {
+		keys[k] = true
+	}
+	e, err := os.Environment(ctx, envID)
+	if err != nil {
+		return nil, err
+	}
+	svc, err := os.Service(ctx, serviceID)
+	if err != nil {
+		return nil, err
+	}
+	if svc.ProjectID != e.ProjectID {
+		return nil, fmt.Errorf("service %s: %w", serviceID, core.ErrNotFound)
+	}
+	vars, err := os.Variables(ctx, envID)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for pass := 0; pass < 2; pass++ {
+		for i := range vars {
+			v := &vars[i]
+			if !keys[v.Key] || (pass == 0 && v.ServiceID != "") || (pass == 1 && v.ServiceID != serviceID) {
+				continue
+			}
+			pt, err := b.DecryptVariable(ctx, v)
+			if err != nil {
+				return nil, err
+			}
+			out[v.Key] = string(pt)
+			clear(pt)
+		}
+	}
+	return out, nil
+}
+
 // RevealDatabaseCredentials is the one narrow exception to write-only variables (AGENTS.md
 // rule 3): it decrypts the credential variables of a database service (the keys the databases
 // package generates for its engine, databases.CredentialKeys) in envID, so a member can connect
