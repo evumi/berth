@@ -98,6 +98,9 @@ deployment id is the host's current one by key construction) and `X-Berth-Cache`
 ## Observability
 
 - `X-Berth-Cache: HIT | MISS | STALE | REVALIDATED | BYPASS` (absent when the cache is off);
+  `MISS` means a storable answer the edge had no entry for (or a 304 to the client's own
+  validators); an answer that may not be stored is `BYPASS`, so the hit rate (`HIT`, `STALE`
+  and `REVALIDATED` over those plus `MISS`) covers only traffic the cache could have served;
 - Prometheus text on the edge's loopback listener, `GET http://127.0.0.1:<edge port>/_berth/metrics`
   with a loopback `Host` (Traefik never routes one there): `edge_cache_requests_total{result}`,
   `edge_cache_bytes{tier}`, `edge_cache_entries{tier}`, `edge_cache_evictions_total`;

@@ -866,6 +866,44 @@ func TestCacheWAFRunsOnHits(t *testing.T) {
 	}
 }
 
+// An answer the cache may not store is a bypass, not a miss: only storable answers can ever
+// become hits, so they alone make up the hit rate.
+func TestCacheUnstorableCountsAsBypass(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hdr  http.Header
+		want string
+	}{
+		{"no cache-control", http.Header{}, cacheBypass},
+		{"private", http.Header{"Cache-Control": {"private, max-age=60"}}, cacheBypass},
+		{"no-store", http.Header{"Cache-Control": {"no-store"}}, cacheBypass},
+		{"set-cookie", http.Header{"Cache-Control": {"public, max-age=60"}, "Set-Cookie": {"a=b"}}, cacheBypass},
+		{"cacheable", http.Header{"Cache-Control": {"public, max-age=60"}}, cacheMiss},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &cacheApp{hdr: tc.hdr, body: "hello"}
+			f := cacheFixture(t, app, nil)
+			r, _ := f.get("/u", nil)
+			st := f.edge.CacheStatus()
+			misses, bypass := int64(0), int64(1)
+			if tc.want == cacheMiss {
+				misses, bypass = 1, 0
+			}
+			if r.Header.Get(CacheHeader) != tc.want || st.Misses != misses || st.Bypass != bypass {
+				t.Fatalf("%s: header %s misses %d bypass %d", tc.name, r.Header.Get(CacheHeader), st.Misses, st.Bypass)
+			}
+		})
+	}
+	// A 304 answering the client's own validators: the edge had no entry, so it is a miss.
+	app := publicApp("public, max-age=60")
+	app.hook = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotModified) }
+	f := cacheFixture(t, app, nil)
+	r, _ := f.get("/c", map[string]string{"If-None-Match": `"v1"`})
+	if st := f.edge.CacheStatus(); r.StatusCode != http.StatusNotModified || r.Header.Get(CacheHeader) != cacheMiss || st.Misses != 1 || st.Bypass != 0 {
+		t.Fatalf("client 304: %d %s %+v", r.StatusCode, r.Header.Get(CacheHeader), st)
+	}
+}
+
 func TestCacheMetricsAndStatus(t *testing.T) {
 	app := publicApp("public, max-age=60")
 	f := cacheFixture(t, app, nil)
@@ -1098,7 +1136,7 @@ func TestCacheOriginSupersedesEntry(t *testing.T) {
 		t.Fatalf("stale served while revalidating: %s %q", r.Header.Get(CacheHeader), body)
 	}
 	r, body = f2.get("/s", nil)
-	if body != "v2" || r.Header.Get(CacheHeader) != cacheMiss {
+	if body != "v2" || r.Header.Get(CacheHeader) != cacheBypass {
 		t.Fatalf("a no-store answer superseded the entry: %s %q", r.Header.Get(CacheHeader), body)
 	}
 }

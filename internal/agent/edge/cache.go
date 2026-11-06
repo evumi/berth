@@ -494,15 +494,22 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		if (e.toolbar != nil || e.analytics != nil) && isHTML(h) {
 			verdict = cacheBypass // injected output is never stored
 		}
-		h.Set(CacheHeader, verdict)
 		if r.Method != http.MethodGet || verdict == cacheBypass {
+			h.Set(CacheHeader, verdict)
 			return actPass
 		}
 		p, ok := responsePolicy(status, h, start, now)
-		if !ok {
-			return actPass
+		if cl, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64); ok && err == nil && cl > maxObject {
+			ok = false
 		}
-		if cl, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64); err == nil && cl > maxObject {
+		// A response the cache may not store could never have been a hit: counting it as a miss
+		// buried the hit rate under dynamic traffic. A 304 to the client's own validators stays
+		// a miss: the resource may be cacheable, the edge just has no entry for it.
+		if !ok && status != http.StatusNotModified {
+			verdict = cacheBypass
+		}
+		h.Set(CacheHeader, verdict)
+		if !ok {
 			return actPass
 		}
 		params = p
@@ -550,6 +557,11 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 		}
 		return nil
 	default:
+		if cw.act == actTee && cw.overflow {
+			// The body outgrew the object limit (or carried trailers) after MISS was sent: it
+			// was never storable, so it counts as a bypass like a declared oversize body.
+			verdict = cacheBypass
+		}
 		if w != nil {
 			c.count(host, verdict)
 		}
