@@ -267,6 +267,9 @@ message Heartbeat {
   // As in Hello: the address this stream was dialed to and the last mesh switch failure.
   string control_dial_addr = 23;
   string control_switch_error = 24;
+  // Space of the data directory's filesystem usable without root (used + available, as df
+  // counts it), so the panel can alert on disk usage. 0: an older agent.
+  int32 disk_total_mb = 25;
 }
 
 // MemoryBreakdown splits memory_used_mb by owner. Container values use the same reading as

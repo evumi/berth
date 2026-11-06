@@ -84,6 +84,7 @@ type Store struct {
 	caps             capTables                        // project capabilities and Valkey (capabilities.go)
 	qs               *queueTables                     // queue definitions and environment secrets (queues.go)
 	cron             cronTables                       // cron (cron.go)
+	alerts           alertTables                      // alert rules, incidents, uptime monitors (alerts.go)
 	platformHTTPS    *store.HTTPSConfig
 	orgHTTPS         map[string]*store.HTTPSConfig // org id -> config (https.go)
 	projectHTTPS     map[string]*store.HTTPSConfig // project id -> config (https.go)
@@ -94,6 +95,7 @@ type Store struct {
 	remoteBuilds     map[string]*core.RemoteBuild // GitHub Actions builds (remotebuilds.go), created on first use
 	buildTokens      map[string]time.Time         // OIDC jti -> expiry
 	regCreds         map[string]*regCred          // registry credentials
+	rl               *runtimeLogTables            // runtime logs and log drains (runtimelogs.go), created on first use
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.

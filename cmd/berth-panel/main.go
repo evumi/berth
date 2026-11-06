@@ -90,6 +90,7 @@ type config struct {
 	standby             bool // --standby: a restored panel that must not write (healthz.go)
 	gh                  githubFlags
 	p2                  p2Flags        // P2 data & ecosystem (p2.go)
+	alerts              alertFlags     // alerts and uptime monitors (alerts.go)
 	multi               multiNodeFlags // P1 multi-node (mesh, registry, installer)
 	edge                edgeFlags      // east-west + multi-ingress routing (eastwest.go)
 	gate                gateFlags      // preview protection and toolbar (gate.go)
@@ -101,6 +102,7 @@ type config struct {
 	kvMemoryMB          int           // maxmemory of new project Valkeys (capabilities)
 	queuePerDay         int           // queue messages and alarms per environment and day (capabilities)
 	disaster            disasterFlags // encrypted control-plane recovery archives
+	logs                logFlags      // runtime log history and log drains (runtimelogs.go)
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -268,11 +270,13 @@ func main() {
 	// ---- end project capabilities ----
 	c.gh.register()
 	c.p2.register()
+	c.alerts.register()
 	c.multi.register()
 	c.edge.register()
 	c.gate.register()
 	c.update.register()
 	c.panelDomain.register()
+	c.logs.register() // runtime log history and log drains (owner: logs)
 	c.disaster.register(flag.CommandLine)
 	showVersion := flag.Bool("version", false, "print the version")
 	flag.Parse()
@@ -637,10 +641,21 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return fmt.Errorf("orchestrator: %w", err)
 	}
 	orch.SetVolumeMover(offlineVolumes{server: srv})
+	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, c.publicIP, log) // alerts.go
 	// orch.SetExternalTLSDependencies moved below (---- database platform certificate hooks
 	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
 	wakeRemote = orch.Kick
 	orch.SetStatusHook(feedback)
+	// ---- runtime log history and log drains (owner: logs) ----
+	if err := c.logs.check(); err != nil {
+		return err
+	}
+	logSvc, stopLogs, err := startLogs(ctx, c.logs, db, box, orch, orch, log)
+	if err != nil {
+		return fmt.Errorf("log drains: %w", err)
+	}
+	defer stopLogs()
+	// ---- end runtime log history and log drains ----
 	capMgr.Teardown, capMgr.Deploys = orch, orch
 	storageMgr.Teardown, storageMgr.Deploys = orch, orch
 	storageMgr.Routes = router // object storage standbys: a failover moves the storage hostnames
@@ -694,7 +709,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		},
 		OnEvent: func(node string, ev *agentpb.ContainerEvent) {
 			orch.OnEvent(node, ev)
-			data.notify.ContainerEvent(node, ev)
+			alertMgr.ContainerEvent(node, ev) // crash loops and OOM kills (alerts.go)
 		},
 		OnDisconnect: func(id string) {
 			orch.NodeDisconnected(id)
@@ -797,6 +812,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle("/api/", api.New(api.Deps{
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
+		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
 		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
@@ -837,6 +853,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		TemplateFetcher: &templates.GitHub{Tokens: gitTokens},
 		Queues:          capMgr,
 		Cron:            cronMgr,
+		Alerts:          alertMgr, // alerts and uptime monitors (alerts.go)
+		Uptime:          uptimeMgr,
 		OAuth:           cliAuth, // panel-core: CLI sign-in
 		// ---- service analytics (owner: api/analytics) ----
 		Analytics:    analyticsSvc,
@@ -894,6 +912,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
 	go storageMgr.Run(ctx)
 	go func() { _ = cronMgr.Run(ctx) }()
+	go alertMgr.Run(ctx)
+	go uptimeMgr.Run(ctx)
 	if certMgr != nil {
 		go func() { errc <- certMgr.Run(ctx) }()
 	}

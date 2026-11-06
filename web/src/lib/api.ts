@@ -7,7 +7,7 @@ import type {
   NodeCleanupSettings,
   NodeCleanupState,
   RegistryCredential, RegistryCredentialInput, ProductionState, BuildIntegration,
-  AccountPolicy, MailSettings, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
+  AccountPolicy, MailSettings, AccountSecurity, PasskeyItem, PlatformSso, SignInMethods, SsoProviderId, SsoProviderInput, SsoProviderView, WebAuthnFlow, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
   ProjectHTTPS,
   CertificateRecord,
   PlatformOrgsList,
@@ -65,6 +65,14 @@ import type {
   JoinTokenResult,
   List,
   LogLine,
+  LogContext,
+  LogDrain,
+  LogDrainInput,
+  LogDrainTestResult,
+  LogRetention,
+  LogSearchPage,
+  RuntimeLogHit,
+  BuildLogHit,
   Me,
   Member,
   Org,
@@ -107,6 +115,7 @@ import type {
   Variable,
   VariableInput,
 } from './types'
+import type { AlertIncident, AlertKindInfo, AlertRule, AlertRuleInput, AlertRuleParams, IncidentState, MonitorInput, UptimeMonitor } from './alerts'
 
 /** Lists may arrive as null from older panels; the UI always gets arrays. */
 function normConnection(c: DatabaseConnection): DatabaseConnection {
@@ -144,6 +153,7 @@ export type ErrorCode =
   | 'certificate_pending'
   | 'publicly_trusted'
   | 'analytics_in_use'
+  | 'reauth_required'
 
 const KNOWN_CODES = new Set<string>([
   'not_found',
@@ -167,6 +177,7 @@ const KNOWN_CODES = new Set<string>([
   'certificate_pending',
   'publicly_trusted',
   'analytics_in_use',
+  'reauth_required',
   'database_busy',
   'database_permission',
   'query_timeout',
@@ -360,6 +371,15 @@ const envp = (org: string, project: string, env: string) => `${o(org)}/projects/
 const qp = (org: string, project: string, env: string) => `${envp(org, project, env)}/queues`
 const ap = (org: string, project: string, env: string) => `${envp(org, project, env)}/alarms`
 
+/**
+ * SSO sign-in is a top-level navigation, not a fetch. The mock backend has no provider to
+ * visit, so it lands straight on the outcome: Google as an unlinked identity, OIDC as success.
+ */
+export function ssoStartUrl(provider: SsoProviderId, next?: string): string {
+  if (MOCK) return provider === 'google' ? '/login?sso_error=unbound' : '/?mock=in'
+  return withQuery(`${API_BASE}/auth/sso/${encodeURIComponent(provider)}/start`, { next })
+}
+
 const httpsPath=(org:string,project:string)=>org&&project?`/orgs/${id(org)}/projects/${id(project)}/https`:'/platform/https'
 export const api = {
   registration: () => request<AccountPolicy>('/auth/registration'),
@@ -409,6 +429,27 @@ export const api = {
     request<{ user: User }>('/auth/login', { method: 'POST', body }),
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
   me: () => request<Me>('/me'),
+  // Account security (passkeys, SSO, step-up). Bearer tokens are refused on all of these.
+  signInMethods: () => request<SignInMethods>('/auth/methods'),
+  passkeyLoginBegin: (conditional: boolean) => request<WebAuthnFlow>('/auth/passkey/begin', { method: 'POST', body: { conditional } }),
+  passkeyLoginFinish: (flow: string, credential: unknown) => request<{ user: User }>('/auth/passkey/finish', { method: 'POST', body: { flow, credential } }),
+  accountSecurity: () => request<AccountSecurity>('/account/security'),
+  reauth: (password: string) => request<{ reauth_until: string }>('/account/reauth', { method: 'POST', body: { password } }),
+  reauthPasskeyBegin: () => request<WebAuthnFlow>('/account/reauth/passkey/begin', { method: 'POST', body: {} }),
+  reauthPasskeyFinish: (flow: string, credential: unknown) => request<{ reauth_until: string }>('/account/reauth/passkey/finish', { method: 'POST', body: { flow, credential } }),
+  updateProfile: (name: string) => request<{ user: User }>('/account/profile', { method: 'PATCH', body: { name } }),
+  changeEmail: (email: string) => request<{ user: User }>('/account/email', { method: 'PUT', body: { email } }),
+  changePassword: (body: { current_password: string; new_password: string; sign_out_others: boolean }) =>
+    request<{ signed_out_others: boolean }>('/account/password', { method: 'POST', body }),
+  passkeyBegin: () => request<WebAuthnFlow>('/account/passkeys/begin', { method: 'POST' }),
+  passkeyFinish: (flow: string, credential: unknown, name?: string) =>
+    request<PasskeyItem>('/account/passkeys/finish', { method: 'POST', body: { flow, credential, ...(name ? { name } : {}) } }),
+  renamePasskey: (passkey: string, name: string) => request<void>(`/account/passkeys/${id(passkey)}`, { method: 'PATCH', body: { name } }),
+  deletePasskey: (passkey: string) => request<void>(`/account/passkeys/${id(passkey)}`, { method: 'DELETE' }),
+  linkSso: (provider: SsoProviderId, return_to: string) => request<{ url: string }>(`/account/sso/${id(provider)}/link`, { method: 'POST', body: { return_to } }),
+  unlinkSso: (provider: SsoProviderId) => request<void>(`/account/sso/${id(provider)}`, { method: 'DELETE' }),
+  platformSso: () => request<PlatformSso>('/platform/sso'),
+  savePlatformSso: (provider: SsoProviderId, body: SsoProviderInput) => request<SsoProviderView>(`/platform/sso/${id(provider)}`, { method: 'PUT', body }),
   // CLI sign-in: cookie session only (an OAuth token can never approve another sign-in).
   cliDevice: (userCode: string) => request<CliAuthView>('/oauth/device', { query: { user_code: userCode } }),
   cliRequest: (req: string) => request<CliAuthView>(`/oauth/requests/${id(req)}`),
@@ -827,9 +868,37 @@ export const api = {
   deleteBackupTarget: (org: string) => request<void>(`${o(org)}/backup-target`, { method: 'DELETE' }),
 
   // Notifications
+  logRetention: (org: string, service: string, environment: string) => request<LogRetention>(`${o(org)}/services/${id(service)}/logs/retention`, { query: { environment } }),
+  searchLogs: <T extends RuntimeLogHit | BuildLogHit = RuntimeLogHit>(org: string, service: string, query: Record<string, string | number | undefined>, signal?: AbortSignal) =>
+    request<LogSearchPage<T>>(`${o(org)}/services/${id(service)}/logs/search`, { query, signal }).then((p) => ({ ...p, items: p.items ?? [], next: p.next ?? '' })),
+  logContext: (org: string, service: string, query: { environment: string; id: number; before: number; after: number }) =>
+    request<LogContext>(`${o(org)}/services/${id(service)}/logs/context`, { query }).then((c) => ({ ...c, items: c.items ?? [] })),
+  logDrains: (org: string) => list<LogDrain>(`${o(org)}/log-drains`),
+  createLogDrain: (org: string, body: LogDrainInput) => request<LogDrain>(`${o(org)}/log-drains`, { method: 'POST', body }),
+  updateLogDrain: (org: string, drain: string, body: LogDrainInput) => request<LogDrain>(`${o(org)}/log-drains/${id(drain)}`, { method: 'PUT', body }),
+  deleteLogDrain: (org: string, drain: string) => request<void>(`${o(org)}/log-drains/${id(drain)}`, { method: 'DELETE' }),
+  testLogDrain: (org: string, drain: string) => request<LogDrainTestResult>(`${o(org)}/log-drains/${id(drain)}/test`, { method: 'POST' }),
   notifications: (org: string) => request<NotificationSettings>(`${o(org)}/notifications`),
   putNotifications: (org: string, body: { language?: string; items: ChannelInput[] }) =>
     request<NotificationSettings>(`${o(org)}/notifications`, { method: 'PUT', body }),
+
+  // Alerts and uptime monitors
+  alertKinds: (org: string) => request<{ items: AlertKindInfo[] }>(`${o(org)}/alerts/kinds`).then((r) => r.items ?? []),
+  alertRules: (org: string) => list<AlertRule>(`${o(org)}/alerts/rules`),
+  createAlertRule: (org: string, body: AlertRuleInput) => request<AlertRule>(`${o(org)}/alerts/rules`, { method: 'POST', body }),
+  updateAlertRule: (org: string, rule: string, body: AlertRuleParams) =>
+    request<AlertRule>(`${o(org)}/alerts/rules/${id(rule)}`, { method: 'PATCH', body }),
+  deleteAlertRule: (org: string, rule: string) => request<void>(`${o(org)}/alerts/rules/${id(rule)}`, { method: 'DELETE' }),
+  alertIncidents: (org: string, opts: { state?: IncidentState; before?: string; limit?: number } = {}) =>
+    list<AlertIncident>(`${o(org)}/alerts/incidents`, { state: opts.state, before: opts.before, limit: opts.limit }),
+  monitors: (org: string) => list<UptimeMonitor>(`${o(org)}/uptime/monitors`),
+  monitor: (org: string, monitor: string) => request<UptimeMonitor>(`${o(org)}/uptime/monitors/${id(monitor)}`),
+  createMonitor: (org: string, body: MonitorInput) => request<UptimeMonitor>(`${o(org)}/uptime/monitors`, { method: 'POST', body }),
+  updateMonitor: (org: string, monitor: string, body: MonitorInput) =>
+    request<UptimeMonitor>(`${o(org)}/uptime/monitors/${id(monitor)}`, { method: 'PATCH', body }),
+  deleteMonitor: (org: string, monitor: string) => request<void>(`${o(org)}/uptime/monitors/${id(monitor)}`, { method: 'DELETE' }),
+  serviceMonitors: (org: string, service: string, environment?: string) =>
+    list<UptimeMonitor>(`${o(org)}/services/${id(service)}/uptime`, { environment }),
 }
 
 // ---------- Server-sent events ----------

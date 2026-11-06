@@ -1,7 +1,9 @@
-// Package notify delivers org notifications (deployment failed/live, container crash loops,
-// certificates expiring or failing, nodes going offline, failed backups) to per-org channels:
-// signed webhooks, Slack incoming webhooks, Telegram bots and email. Channel secrets (webhook
-// URLs, signing secrets, bot tokens) are sealed with the org DEK and only shown as last4.
+// Package notify delivers org notifications (deployment failed/live, certificates expiring or
+// failing, nodes going offline, failed backups, and the alert rules of internal/panel/alerts)
+// to per-org channels:
+// signed webhooks, Slack incoming webhooks, Telegram bots, email, and the Discord, Feishu/Lark,
+// DingTalk and WeCom group bots. Channel secrets (webhook URLs, signing secrets, bot tokens)
+// are sealed with the org DEK and only shown as last4.
 //
 // Messages are plain sentences in the org's language (zh by default, en optional) built from
 // names and ids only; variable values never reach them.
@@ -75,8 +77,6 @@ type Notifier struct {
 	wg       sync.WaitGroup
 
 	mu        sync.Mutex
-	deaths    map[string][]time.Time // instance -> recent exits
-	crashSent map[string]time.Time   // instance -> last crash-loop notice
 	nodeState map[string]core.NodeStatus
 	certSent  map[string]bool // cert id|not_after or domain id|error
 }
@@ -111,7 +111,7 @@ func New(cfg Config, st store.Store, box Box) *Notifier {
 			NoRedirects:  true,
 			AllowPrivate: cfg.AllowPrivate,
 		}),
-		deaths: map[string][]time.Time{}, crashSent: map[string]time.Time{}, nodeState: map[string]core.NodeStatus{}, certSent: map[string]bool{},
+		nodeState: map[string]core.NodeStatus{}, certSent: map[string]bool{},
 	}
 }
 
@@ -128,8 +128,8 @@ type ChannelInput struct {
 	Target string   `json:"target"` // email recipient, Telegram chat id
 	Events []string `json:"events"`
 	// Secrets.
-	URL           *string `json:"url"`            // webhook, slack
-	SigningSecret *string `json:"signing_secret"` // webhook (HMAC-SHA256 key)
+	URL           *string `json:"url"`            // webhook, slack, discord, feishu, dingtalk, wecom
+	SigningSecret *string `json:"signing_secret"` // webhook (HMAC-SHA256 key); feishu, dingtalk (optional)
 	BotToken      *string `json:"bot_token"`      // telegram
 }
 
@@ -156,6 +156,9 @@ type channelSecret struct {
 	SigningSecret string `json:"signing_secret,omitempty"`
 	BotToken      string `json:"bot_token,omitempty"`
 }
+
+// ChannelKinds lists every channel kind, in the order the settings page offers them.
+var ChannelKinds = []string{"webhook", "slack", "telegram", "email", "discord", "feishu", "dingtalk", "wecom"}
 
 // InputError is a validation problem safe to show.
 type InputError struct{ Field, Msg string }
@@ -313,8 +316,13 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 				return nil, &InputError{f + ".target", "target must be one email address"}
 			}
 			sec = channelSecret{}
+		case "discord", "feishu", "dingtalk", "wecom":
+			if err := validateChat(f, c.Kind, &sec, &ch.Target); err != nil {
+				return nil, err
+			}
+			last4 = tail(sec.URL)
 		default:
-			return nil, &InputError{f + ".kind", "kind must be webhook, slack, telegram or email"}
+			return nil, &InputError{f + ".kind", "kind must be " + strings.Join(ChannelKinds, ", ")}
 		}
 		if sec != (channelSecret{}) {
 			b, _ := json.Marshal(sec)
@@ -440,18 +448,25 @@ func (n *Notifier) retry(ctx context.Context, f func() error) error {
 
 // WebhookPayload is the JSON body of webhook notifications.
 type WebhookPayload struct {
-	Event        string    `json:"event"`
-	OrgID        string    `json:"org_id"`
-	Project      string    `json:"project,omitempty"`
-	Service      string    `json:"service,omitempty"`
-	ServiceID    string    `json:"service_id,omitempty"`
-	Environment  string    `json:"environment,omitempty"`
-	DeploymentID string    `json:"deployment_id,omitempty"`
-	Node         string    `json:"node,omitempty"`
-	Hostname     string    `json:"hostname,omitempty"`
-	Title        string    `json:"title"`
-	Message      string    `json:"message"`
-	At           time.Time `json:"at"`
+	Event        string `json:"event"`
+	OrgID        string `json:"org_id"`
+	Project      string `json:"project,omitempty"`
+	Service      string `json:"service,omitempty"`
+	ServiceID    string `json:"service_id,omitempty"`
+	Environment  string `json:"environment,omitempty"`
+	DeploymentID string `json:"deployment_id,omitempty"`
+	Node         string `json:"node,omitempty"`
+	Hostname     string `json:"hostname,omitempty"`
+	// Alert rule events only.
+	State      string `json:"state,omitempty"`
+	IncidentID string `json:"incident_id,omitempty"`
+	RuleID     string `json:"rule_id,omitempty"`
+	// Pointers so an alert event always carries them, including a real 0.
+	Value     *float64  `json:"value,omitempty"`
+	Threshold *float64  `json:"threshold,omitempty"`
+	Title     string    `json:"title"`
+	Message   string    `json:"message"`
+	At        time.Time `json:"at"`
 }
 
 // Sign returns the X-Berth-Signature value: hex HMAC-SHA256 over "<timestamp>.<body>".
@@ -467,8 +482,13 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 	switch c.Kind {
 	case "webhook":
 		now := n.cfg.Now().UTC()
-		body, _ := json.Marshal(WebhookPayload{Event: e.Kind, OrgID: e.OrgID, Project: e.Project, Service: e.Service, ServiceID: e.ServiceID,
-			Environment: e.Environment, DeploymentID: e.DeploymentID, Node: e.Node, Hostname: e.Hostname, Title: title, Message: text, At: now})
+		p := WebhookPayload{Event: e.Kind, OrgID: e.OrgID, Project: e.Project, Service: e.Service, ServiceID: e.ServiceID,
+			Environment: e.Environment, DeploymentID: e.DeploymentID, Node: e.Node, Hostname: e.Hostname, State: e.State, IncidentID: e.IncidentID,
+			RuleID: e.RuleID, Title: title, Message: text, At: now}
+		if e.State != "" { // alert rule events
+			p.Value, p.Threshold = &e.Value, &e.Threshold
+		}
+		body, _ := json.Marshal(p)
 		ts := strconv.FormatInt(now.Unix(), 10)
 		return n.post(ctx, sec.URL, body, map[string]string{
 			"X-Berth-Event": e.Kind, "X-Berth-Timestamp": ts, "X-Berth-Signature": Sign(sec.SigningSecret, ts, body),
@@ -481,14 +501,23 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 		return n.post(ctx, strings.TrimRight(n.cfg.TelegramAPI, "/")+"/bot"+sec.BotToken+"/sendMessage", body, nil)
 	case "email":
 		return n.sendMail(ctx, c.Target, title, text)
+	case "discord", "feishu", "dingtalk", "wecom":
+		return n.sendChat(ctx, c.Kind, sec, e, title, text)
 	}
 	return permanent{fmt.Errorf("unknown channel kind %s", c.Kind)}
 }
 
 func (n *Notifier) post(ctx context.Context, target string, body []byte, headers map[string]string) error {
+	_, err := n.postRead(ctx, target, body, headers)
+	return err
+}
+
+// postRead POSTs JSON and returns the (bounded) answer of a 2xx response. 429 and 5xx are
+// retried; other statuses are permanent.
+func (n *Notifier) postRead(ctx context.Context, target string, body []byte, headers map[string]string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		return permanent{errors.New("invalid target URL")}
+		return nil, permanent{errors.New("invalid target URL")}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "Berth-Notifications/1")
@@ -502,17 +531,17 @@ func (n *Notifier) post(ctx context.Context, target string, body []byte, headers
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return errors.New(scrubURL(err.Error(), target))
+		return nil, errors.New(scrubURL(err.Error(), target))
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
-		return nil
+		return answer, nil
 	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
-		return fmt.Errorf("target answered %d", resp.StatusCode)
+		return nil, fmt.Errorf("target answered %d", resp.StatusCode)
 	default:
-		return permanent{fmt.Errorf("target answered %d", resp.StatusCode)}
+		return nil, permanent{fmt.Errorf("target answered %d", resp.StatusCode)}
 	}
 }
 

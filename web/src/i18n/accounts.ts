@@ -2,7 +2,7 @@ import { useLang } from '.'
 
 const zh = {
   waf: '防火墙', system: '系统设置', adminOnly: '只有平台管理员可以管理系统设置。',
-  access: '注册与访问', users: '用户管理', mail: '邮件服务', maintenance: '节点维护',
+  access: '注册与访问', sso: '单点登录', users: '用户管理', mail: '邮件服务', maintenance: '节点维护',
   accessHint: '控制新用户如何加入这个 Berth 平台。', registration: '允许公开注册',
   registrationHint: '关闭后只有持有效邀请链接的用户可以创建账号。已注册用户仍可登录。',
   saved: '设置已保存', userHint: '管理平台内的账号。重置链接有效期为 1 小时，使用后所有旧会话会立即退出。',
@@ -30,7 +30,7 @@ const zh = {
 }
 const en: Record<keyof typeof zh, string> = {
   waf: 'Firewall', system: 'System settings', adminOnly: 'Only platform administrators can manage system settings.',
-  access: 'Registration', users: 'Users', mail: 'Email', maintenance: 'Node maintenance', accessHint: 'Control how new users join this Berth platform.',
+  access: 'Registration', sso: 'Single sign-on', users: 'Users', mail: 'Email', maintenance: 'Node maintenance', accessHint: 'Control how new users join this Berth platform.',
   registration: 'Allow public registration', registrationHint: 'When disabled, new accounts require a valid invitation. Existing users can still sign in.',
   saved: 'Settings saved', userHint: 'Manage platform accounts. Reset links expire in one hour and revoke all old sessions when used.',
   search: 'Search name or email', noUsers: 'No users found', previous: 'Previous', next: 'Next', reset: 'Reset password',

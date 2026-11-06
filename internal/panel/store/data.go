@@ -183,7 +183,7 @@ type DatabaseKey struct {
 type NotificationChannel struct {
 	ID           string    `json:"id"`
 	OrgID        string    `json:"-"`
-	Kind         string    `json:"kind"` // webhook | slack | telegram | email
+	Kind         string    `json:"kind"` // webhook | slack | telegram | email | discord | feishu | dingtalk | wecom
 	Target       string    `json:"target,omitempty"`
 	SecretCipher []byte    `json:"-"`
 	SecretNonce  []byte    `json:"-"`

@@ -10,6 +10,10 @@ export const qk = {
   buildIntegration: (org: string, s: string) => ['org', org, 'service', s, 'build-integration'] as const,
   buildWorkflow: (org: string, s: string) => ['org', org, 'service', s, 'build-workflow'] as const,
   registryCredentials: (org: string) => ['org', org, 'registry-credentials'] as const,
+  logDrains: (org: string) => ['org', org, 'log-drains'] as const,
+  logRetention: (org: string, s: string, env: string) => ['org', org, 'service', s, 'log-retention', env] as const,
+  logSearch: (org: string, s: string, key: string) => ['org', org, 'service', s, 'log-search', key] as const,
+  logContext: (org: string, s: string, env: string, line: number, before: number, after: number) => ['org', org, 'service', s, 'log-context', env, line, before, after] as const,
   analyticsProviders: (org: string) => ['org', org, 'analytics', 'providers'] as const,
   analyticsConnections: (org: string) => ['org', org, 'analytics', 'connections'] as const,
   production: (org: string, s: string) => ['org', org, 'service', s, 'production'] as const,
@@ -75,6 +79,14 @@ export const qk = {
   backups: (org: string, s: string) => ['org', org, 'service', s, 'backups'] as const,
   backupTarget: (org: string) => ['org', org, 'backup-target'] as const,
   notifications: (org: string) => ['org', org, 'notifications'] as const,
+  // Alerts and monitors: one prefix each so a write refreshes every view of them.
+  alerts: (org: string) => ['org', org, 'alerts'] as const,
+  alertKinds: (org: string) => ['org', org, 'alerts', 'kinds'] as const,
+  alertRules: (org: string) => ['org', org, 'alerts', 'rules'] as const,
+  alertIncidents: (org: string, state: string) => ['org', org, 'alerts', 'incidents', state] as const,
+  monitors: (org: string) => ['org', org, 'uptime'] as const,
+  monitor: (org: string, m: string) => ['org', org, 'uptime', 'monitor', m] as const,
+  serviceMonitors: (org: string, s: string, env: string) => ['org', org, 'uptime', 'service', s, env] as const,
   templates: ['templates'] as const,
 }
 
@@ -243,6 +255,16 @@ export const q = {
   backupTarget: (org: string) => queryOptions({ queryKey: qk.backupTarget(org), queryFn: () => api.backupTarget(org) }),
   notifications: (org: string) =>
     queryOptions({ queryKey: qk.notifications(org), queryFn: () => api.notifications(org), retry: false }),
+  alertKinds: (org: string) =>
+    queryOptions({ queryKey: qk.alertKinds(org), queryFn: () => api.alertKinds(org), staleTime: 5 * 60_000, retry: false }),
+  alertRules: (org: string) => queryOptions({ queryKey: qk.alertRules(org), queryFn: () => api.alertRules(org), retry: false }),
+  // Probes run every 30 s at the fastest; follow them without a manual reload.
+  monitors: (org: string) =>
+    queryOptions({ queryKey: [...qk.monitors(org), 'list'] as const, queryFn: () => api.monitors(org), refetchInterval: 30_000, retry: false }),
+  monitor: (org: string, m: string) =>
+    queryOptions({ queryKey: qk.monitor(org, m), queryFn: () => api.monitor(org, m), refetchInterval: 30_000 }),
+  serviceMonitors: (org: string, s: string, env: string) =>
+    queryOptions({ queryKey: qk.serviceMonitors(org, s, env), queryFn: () => api.serviceMonitors(org, s, env), refetchInterval: 60_000, retry: false }),
   templates: () =>
     queryOptions({
       queryKey: qk.templates,

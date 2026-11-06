@@ -14,7 +14,7 @@ cannot be established.
   SHA-256 is stored. State-changing requests also need header `X-Berth-CSRF` equal to cookie
   `berth_csrf` (double submit). `berth_csrf` is deliberately **not** HttpOnly (same Secure and
   SameSite flags, same lifetime) so the SPA can read it from `document.cookie`; it is not a
-  credential on its own. Login and setup set both cookies; logout clears both. Project API
+  credential on its own. Login (password, passkey or SSO) and setup set both cookies; logout clears both. Project API
   tokens ("API tokens", under Queues) authenticate only the Cloudflare-compatible queue API at
   `/client/v4`, never `/api/v1`; API tokens for the panel API (a CLI) are out of scope until later.
 - **Known-device cookie**: a successful login or setup also sets `berth_device` (HttpOnly,
@@ -39,7 +39,8 @@ cannot be established.
   outside the organization's own domains, same section), `certificate_pending` 409 (a
   certificate the request depends on has not been issued yet) and `publicly_trusted` 404
   (there is no CA file to download for a publicly trusted certificate; see Database connection
-  and external access). `field` names the offending input with dots and indexes as in the request body
+  and external access), `reauth_required` 403 (the session must re-authenticate before changing
+  account credentials, see Account security). `field` names the offending input with dots and indexes as in the request body
   (`name`, `source.image`, `health.path`, `items[2].value`, `hostname`); it is omitted when the
   error is not about one field. Requests with a body must be `Content-Type: application/json`
   (else 415 `invalid`). Messages are English, safe to show, and never contain secret values;
@@ -56,7 +57,7 @@ cannot be established.
 |---|---|---|
 | GET | `/setup` | `{needs_setup: bool}`; true when there are no users |
 | POST | `/setup` | `{email, password, name, org_name}`; only when no users; creates owner + first org, logs in |
-| POST | `/auth/login` | `{email, password}` → sets cookies, `{user}`. Rate limited (below): 429 `rate_limited` with `Retry-After` in seconds |
+| POST | `/auth/login` | `{email, password}` → sets cookies, `{user}`. Rate limited (below): 429 `rate_limited` with `Retry-After` in seconds. Passkey and SSO sign-in: see Account security |
 | POST | `/auth/logout` | also ends at once every open terminal of this session (`revoked`, see Terminal) |
 | GET | `/me` | `{user, orgs: [{org, role}], platform_admin, base_domain, public_ip}`. `base_domain` is the platform base domain (may be `""`), `public_ip` the address used for `sslip.io` names; together they let a client preview generated hostnames (see Domains) |
 | POST | `/orgs` | `{name}` → org (caller becomes owner) |
@@ -88,7 +89,7 @@ write-only and encrypted with the panel master key. All responses are `no-store`
 | GET / PATCH | `/platform/accounts` | Admin: `{allow_registration}`; persisted, effective immediately; audited `platform.registration.update` |
 | GET | `/platform/accounts/users?search=&offset=0&limit=50` | Admin: `{items: User[], has_more}`; search by name/email, limit 1–100. No password hashes |
 | POST | `/platform/accounts/users/{user}/reset-password` | Admin: `{send_email: bool}` → 201 `{url, expires_at, delivery}`. New one-hour link invalidates previous reset links for this user. Does not change the password until used |
-| POST | `/auth/reset-password` | Public: `{token, password}`. Atomically consumes the token, changes the password and revokes all sessions; 204. Invalid/expired/used token → 404. Open terminals recheck immediately. No automatic login |
+| POST | `/auth/reset-password` | Public: `{token, password}`. Atomically consumes the token, changes the password, revokes all sessions and removes the user's passkeys and SSO bindings (account recovery: the user adds them again); 204. Invalid/expired/used token → 404. Open terminals recheck immediately. No automatic login |
 | GET / PUT | `/platform/mail` | Admin: `{enabled, provider: "resend", from, reply_to, key_set}`. PUT accepts these fields except `key_set`, plus optional `api_key`: omitted keeps it; empty clears it. Enabling requires a sender and key. Only Resend is supported in UI configuration |
 | POST | `/platform/mail/test` | Admin: sends a test to the current admin's email using saved settings; 204 if accepted, 503 if delivery fails |
 
@@ -106,6 +107,78 @@ renewal, reset-link generation and test email share a 20-action/5-minute per-use
 responses never flow into logs or API errors. Resend delivery has a 15-second timeout and does
 not follow redirects. Runtime notification emails use enabled Resend settings; existing SMTP
 flags remain a legacy fallback for notifications only.
+
+## Account security
+
+The signed-in user's own profile and credentials: display name, sign-in email, password, passkeys and SSO
+bindings. Browser sessions only (bearer tokens are refused), session + CSRF on writes, every
+response `no-store`. Audit entries (platform audit log, never values): `user.name.change`, `user.email.change`,
+`user.password.change`, `user.passkey.add|rename|delete`, `user.sso.link|unlink`, `user.login`
+(`meta.method` = `passkey` or `sso`), `platform.sso.update`.
+
+**Step-up.** Routes marked *step-up* need a sign-in or re-authentication of this session within
+the last 10 minutes; otherwise 403 `reauth_required`. The client re-authenticates with
+`POST /account/reauth` (password) or the passkey pair below and retries. Password and passkey
+step-ups share a limit of 10 per user per 5 minutes (429). **The last way to sign in** (a
+password, a passkey, or an identity of an enabled SSO provider) can never be removed: 409.
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/account/security` | `{email, name, password_set, reauth_until (time\|null), step_up_window_seconds, passkeys: {available, rp_id, items: [{id, name, rp_id, transports, backup_eligible, backup_state, created_at, last_used_at}]}, sso: [{id, name, enabled, linked: null\|{email, created_at, last_used_at}}]}`. `passkeys.available` is false where the address cannot use passkeys (below). `sso` lists enabled providers plus linked identities of disabled ones (unlink only) |
+| POST | `/account/reauth` | `{password}` → `{reauth_until}`; 422 `password` when wrong |
+| POST | `/account/reauth/passkey/begin` → `/finish` | Begin → `{flow, options}` (request options listing the user's passkeys); finish `{flow, credential}` → `{reauth_until}` |
+| PATCH | `/account/profile` | `{name}` → `{user}`. Changes the display name (`users.name`) with the registration rules: trimmed, 1–100 characters, no control characters (422 `name`). Not a credential, so no step-up; audited `user.name.change` without the value |
+| PUT | `/account/email` | *Step-up.* `{email}` → `{user}`. Same validation as registration; 409 when another account uses it or an organization has a pending, unexpired invitation for it. The new address is not verified yet (a confirmation mail to it is a follow-up). Sessions, memberships and audit entries reference the user id, so they follow the change. A notice goes to the old address when mail is configured |
+| POST | `/account/password` | `{current_password, new_password, sign_out_others (default true)}` → `{signed_out_others, passkeys_remaining, linked_accounts_remaining}`. The current password is the re-authentication (an account without a password needs *step-up* instead); same strength rules as registration. Signing out others deletes every other session and revokes the user's CLI grants; the current session stays. Pending reset links are invalidated. Passkeys and linked SSO accounts are kept (the user is present); the counts of those that remain are returned and named in the notice mail (sent when configured). An admin password reset removes them instead |
+| POST | `/account/passkeys/begin` → `/finish` | *Step-up.* Begin → `{flow, options}` (creation options: discoverable credential and user verification required, no attestation, existing passkeys excluded); finish `{flow, name, credential}` → 201 passkey. At most 20 per user |
+| PATCH | `/account/passkeys/{id}` | `{name}` (≤ 64 characters) → 204 |
+| DELETE | `/account/passkeys/{id}` | *Step-up.* 204; 409 when it is the last way to sign in |
+| POST | `/account/sso/{provider}/link` | *Step-up.* `{return_to}` (a path) → `{url}`; the browser navigates there. The callback returns to `return_to` with `?sso=linked` or `?sso_error=taken\|mismatch\|cancelled\|failed\|expired\|rate_limited`. Must be called on the configured panel URL (409 otherwise) |
+| DELETE | `/account/sso/{provider}` | *Step-up.* 204; 409 when it is the last way to sign in |
+
+**Passkeys (WebAuthn).** `options` is `{"publicKey": {...}}` in the WebAuthn JSON form (binary
+fields base64url without padding); `credential` is what `PublicKeyCredential.toJSON()` returns.
+A `flow` is a single-use server-side challenge that expires after 5 minutes. The relying party
+ID is the hostname the panel is opened at, and it must be one of the panel's own names (the
+`--panel-url` host or the active/pending panel domain, origins from the configured URL) or
+`localhost` / `*.localhost` (development over http). Browsers refuse IP addresses as RP IDs, so
+passkeys are unavailable at `http://<ip>:7000` (503 `unavailable`). A passkey works only on the
+hostname it was registered on: after switching the panel to a new domain, users register new
+passkeys there. Counters that go backwards (a cloned authenticator) are refused.
+
+Sign-in (public):
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/auth/methods` | `{passkeys: bool, sso: [{id, name}]}`: what the sign-in page may offer |
+| POST | `/auth/passkey/begin` | `{conditional: bool}` (optional; true for autofill) → `{flow, options}` (discoverable: no credential list). 60 flows per client per minute |
+| POST | `/auth/passkey/finish` | `{flow, credential}` → `{user}` and session cookies, like `/auth/login` and under its limits (keyed by the passkey's account). 401 when the passkey is rejected, 404 when the flow is used or expired |
+| GET | `/auth/sso/{provider}/start?next=/path` | Browser navigation: 302 to the provider (authorization code + PKCE S256 + state + nonce). Started on another host of the panel, it first redirects to the configured panel URL |
+| GET | `/auth/sso/{provider}/callback` | The provider's redirect target. 302 to `next` with session cookies, or to `/login?sso_error=unbound\|cancelled\|expired\|mismatch\|failed\|rate_limited\|unavailable` |
+
+**SSO.** `provider` is `google` or `oidc` (one generic OpenID Connect provider). State, nonce and
+the PKCE verifier stay server side for 10 minutes and are consumed once; an HttpOnly cookie
+(`berth_sso`, path `/api/v1/auth/sso/`) binds the flow to the browser that started it. The ID
+token's signature, issuer, audience (and `azp` with several audiences), expiry and nonce are
+verified. The identity key is (provider, issuer, subject); the email is shown only. **Signing in
+never creates or links an account, and never matches by email**: an identity nobody linked is
+refused with `sso_error=unbound` (sign in another way and link it from Account → Security).
+Callbacks are limited to 60 per client per minute; a callback that signs in also counts once against the account's login limits (a link, unlink or cancelled attempt does not).
+
+Platform configuration (platform admins; session + CSRF):
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/platform/sso` | `{providers: [{id, enabled, issuer, client_id, display_name, scopes, secret_set, secret_last4, updated_at}], callback_urls: {google, oidc}}`. Secrets are never returned |
+| PUT | `/platform/sso/{provider}` | `{enabled, client_id, client_secret?, issuer, display_name, scopes}` → provider view. `client_secret` omitted keeps it, `""` clears it; it is sealed with the master key. Google's issuer (`https://accounts.google.com`) and name are fixed; `oidc` needs an https issuer (`http://localhost` for development) and a display name (≤ 40); the issuer is kept exactly as entered, trailing `/` included, because it must equal the `issuer` of the discovery document. Scopes default to `openid email profile` (`openid` is always included). Enabling needs a client ID and secret and loads the issuer's discovery document (422 `issuer` when it cannot) |
+
+Configuring Google: in Google Cloud console → APIs & Services → Credentials, create an OAuth
+client ID of type "Web application", add the `google` callback URL shown in System settings
+(`https://<panel>/api/v1/auth/sso/google/callback`) as an authorized redirect URI, and paste the
+client ID and secret. A generic provider (Keycloak, Authentik, Okta, Microsoft Entra ID, ...)
+needs a confidential client with the authorization code flow, the `oidc` callback URL as its
+redirect URI, and its issuer URL (the one whose `/.well-known/openid-configuration` is served).
+Callback URLs use the configured panel URL, so set the panel domain or `--panel-url` first.
 
 ## Invitations
 
@@ -400,6 +473,9 @@ a deployment orchestrator the stream answers 503 `unavailable` for a running dep
 | GET (SSE) | `/orgs/{org}/services/{service}/logs?environment=&tail=200&follow=1&instance=&since=` | event `log`: `{instance_id, at, stderr, line}`; `since` (RFC 3339, nanoseconds allowed) starts after that time, so a client reconnects with the `at` of the last line it showed; nodes apply it with whole-second precision, so the rest of that second comes again and the client drops lines it already has; a malformed `since` is 422 |
 | GET | `/orgs/{org}/services/{service}/metrics?environment=&since=` | list of `{instance_id, points: [{at, cpu_milli, memory_mb, net_rx_bytes, net_tx_bytes}]}` for the instances currently running; `since` defaults to 1 h ago, at most 7 days back |
 | GET | `/orgs/{org}/services/{service}/http-metrics?environment=&since=` | `{points: [{at, requests, qps, statuses}], last_sample, stale, resolution_seconds}`; environment defaults to production; `since` defaults to 1 h and is clamped to 7 days; invalid time is 422, another org/project's service/environment is 404 |
+| GET | `/orgs/{org}/services/{service}/logs/retention?environment=` | viewer; `{enabled, days, service_max_bytes, org_max_bytes}`: the stored runtime log history policy (see "Runtime log search") |
+| GET | `/orgs/{org}/services/{service}/logs/search?environment=&source=&from=&to=&q=&regex=&stream=&instance=&node=&limit=&cursor=` | viewer; stored runtime (or build) log lines, newest first; see "Runtime log search" |
+| GET | `/orgs/{org}/services/{service}/logs/context?environment=&id=&before=25&after=25` | viewer; `{items, anchor}`: the stored lines of the same instance around line `id`, oldest first |
 
 Metric points are 1-minute buckets, oldest first. `cpu_milli` and `memory_mb` are the bucket's
 averages. `net_rx_bytes` / `net_tx_bytes` are **per-point deltas**: bytes received / sent since
@@ -437,6 +513,126 @@ the same environment and 1h/6h/24h/7d range controls as resource metrics. The HT
 shown and queried only for non-database services with a public HTTP domain in the selected
 environment (including storage HTTP endpoints). Internal services and databases, even with
 external TCP access enabled, keep resource monitoring without the QPS/status section.
+
+### Runtime log search
+
+The panel keeps a searchable history of every live instance's output (ARCHITECTURE §7
+"Runtime log history"): the lines the agent already redacted, never the originals. History is
+on by default for 7 days, at most 64 MB per service and 512 MB per organization (operator
+flags `--runtime-log-days`, `--runtime-log-service-mb`, `--runtime-log-org-mb`; 0 days turns
+history off, and then `logs/search` and `logs/context` answer 503 `unavailable` while the live
+tail keeps working). `logs/retention` reports the policy.
+
+`logs/search` parameters, all optional:
+
+| Param | Meaning |
+|---|---|
+| `environment` | default production, as the live tail |
+| `source` | `runtime` (default) or `build` |
+| `from`, `to` | RFC 3339 (nanoseconds allowed); `from` inclusive, `to` exclusive, on the line's own time. Default: the last hour. `from` must be before `to` (422 `from`); a `from` before the retention window is moved to it |
+| `q` | at most 256 bytes; a case-insensitive (Unicode) substring |
+| `regex` | `1`: `q` is a case-insensitive RE2 regular expression (linear time; an invalid one is 422 `q`) |
+| `stream` | `stdout` or `stderr` (else 422) |
+| `instance`, `node` | only lines of that instance or node |
+| `limit` | 1–500, default 100 |
+| `cursor` | the previous page's `next` (a malformed one is 422 `cursor`) |
+
+A runtime page is `{items, next, scanned, partial, retention_days}` with items
+`{id, at, service_id, environment_id, deployment_id, instance_id, node_id, stderr, stream, line, system, matches}`,
+newest first (ties by `id`). `matches` lists `[start, end)` offsets in UTF-16 code units (the
+browser's string indexes) of up to 32 matches of `q` in `line`; it is omitted without `q`.
+`next` is non-empty while older results may exist. One request examines at most 20,000 stored
+lines, 32 MB of line text or 2 seconds; when it stops there before filling the page it answers
+`partial: true` and a `next` that continues the scan right after the last examined line, so
+"no more results" is only `next == ""`. Search and context together are limited per user to
+2 requests at a time and 60 a minute (429 `rate_limited` with `Retry-After`).
+
+Lines are stored cut at 16 KiB on a character boundary; bytes that are not UTF-8 become U+FFFD.
+A service that writes more than the collection rate limit (256 KB/s per service and
+environment by default, `--runtime-log-rate-kb`), or a panel receiving more than its overall
+budget (4 MB/s by default, `--runtime-log-global-kb`) or more than its write queue holds,
+loses the excess from history and drains; a stderr line `[berth] N log lines were dropped: ...`
+marks the gap, at the time of the last lost line. Such panel-written lines have
+`system: true` and no `deployment_id`, `instance_id` or `node_id`; container output is always
+`system: false`, whatever its text. Collection starts at most one minute back for an instance
+the panel has no checkpoint for (a new instance, or the first start after an upgrade), never
+a container's whole earlier output.
+
+`source=build` searches the stored deployment logs (Deployments, last 1 MB each, subject to
+deployment log retention). Their lines carry no time of their own, so the range selects
+deployments by creation time and each item is `{deployment_id, line_no, at, line, matches}`
+with the deployment's creation time as `at`; `instance`, `node` and `stream` do not apply. One
+request reads at most 20 deployment logs (`partial` and `next` continue).
+
+`logs/context` takes the `id` of a runtime hit and returns up to `before` (0–200, default 25)
+older and `after` newer lines of the same instance (for a `system` line, of the service and
+environment), plus the hit, oldest first, as `{items, anchor}`; items are shaped as search
+hits. An id of another service, environment or organization, or an expired line, is 404.
+After a service or environment is deleted its stored lines are removed by the next retention
+sweep (within a minute), not inside the delete request.
+
+### Log drains
+
+Organization log drains export runtime logs, and optionally deployment (build) logs, to an
+OpenTelemetry endpoint over OTLP/HTTP (binary protobuf, gzip) or OTLP/gRPC. Setup examples:
+[LOG-DRAINS](LOG-DRAINS.md).
+
+| Method | Path | Role | Notes |
+|---|---|---|---|
+| GET | `/orgs/{org}/log-drains` | member | `{items, next}` of drains (members see `endpoint` without its query) |
+| POST | `/orgs/{org}/log-drains` | owner | body below; 201 drain; audited `log_drain.create` |
+| GET | `/orgs/{org}/log-drains/{drain}` | member | drain (members see `endpoint` without its query) |
+| PUT | `/orgs/{org}/log-drains/{drain}` | owner | body below, replaces the configuration; audited `log_drain.update` |
+| DELETE | `/orgs/{org}/log-drains/{drain}` | owner | 204; audited `log_drain.delete` |
+| POST | `/orgs/{org}/log-drains/{drain}/test` | owner | sends one test record now, without retries: `{ok, error_class?, status_code?}`; at most 10 a minute per drain and per user (429 `rate_limited`) |
+
+Body: `{name, protocol, endpoint, headers: [{name, value}], project_ids, include_build_logs, enabled}`.
+`protocol` is `http` (default) or `grpc`. `endpoint` must be `https://`, without credentials or
+a fragment; an OTLP/HTTP URL without a path gets `/v1/logs`, and an OTLP/gRPC endpoint is
+`https://host:port` without a path. The host must resolve only to public addresses: loopback,
+RFC 1918, CGNAT and the node mesh (100.64.0.0/10), link-local and cloud metadata, ULA,
+multicast, reserved and NAT64 ranges and the panel host's own addresses are refused with 422
+`endpoint` when saving, and again on every connection after DNS resolution (a name that later
+rebinds to such an address fails with `blocked`). No environment proxy is used and redirects
+are not followed. `headers` (at most 16) carry credentials: names are HTTP tokens, unique
+case-insensitively, and may not be one the exporter sets (`Host`, `Content-Type`,
+`Content-Encoding`, `Content-Length`, `Connection`, `User-Agent`, `Cookie`, `grpc-*`,
+`proxy-*`, ...); values are 1–4096 characters without line breaks. Values are sealed with the
+organization key and never returned: responses carry `headers: [{name, last4}]` (`last4` as
+for variables). On update a header without `value` keeps its saved value, and a header left out
+is removed; if the endpoint's host, port or protocol changes, kept headers must be sent again
+(422 `headers[i].value`), so saved credentials never go to a host they were not entered for.
+Put credentials in headers, not in the endpoint's query: owners see the full endpoint, but
+members (and the audit log) see it without its query. `project_ids` empty means every project;
+another organization's project is 422 `project_ids`. `enabled` defaults to true. An
+organization has at most 10 drains (422 `name`); names are unique (409). A create or update is
+saved before the exporter picks it up; if the new configuration cannot be started (for example
+its headers cannot be opened) the request answers 500, the drain does not export, and it never
+keeps exporting with its previous configuration. A deleted drain stops exporting at once.
+
+A drain is `{id, name, protocol, endpoint, headers, project_ids, include_build_logs, enabled,
+created_by, created_at, updated_at, status}` with `status` `{last_success_at, last_error_at,
+last_error_class, sent, dropped, failed, queued}`. Counters count log records since the panel
+started: `sent` accepted, `failed` refused, given up after retries or not encodable,
+`dropped` discarded because the drain's queue (10,000 records or 16 MB) or the exporter's
+shared intake (32 MB) was full or its configuration changed, `queued` waiting now. The times and `last_error_class` survive restarts; the class is kept after later
+successes, so a drain is healthy when `last_success_at` is newer than `last_error_at`. Error
+classes: `blocked`, `dns`, `tls`, `timeout`, `network`, `auth` (401/403, Unauthenticated,
+PermissionDenied), `rate_limited` (429, ResourceExhausted), `unavailable` (502/503/504,
+Unavailable), `rejected` (other 4xx and gRPC codes), `server_error` (other 5xx) and `partial`
+(accepted with some records rejected). Retryable failures (429, 502, 503, 504 and the matching
+gRPC codes, network errors) are retried up to 6 times per batch with exponential backoff from
+0.5 s to 30 s and full jitter, honoring `Retry-After` up to 60 s.
+
+Each record has `time_unix_nano` = the line's own time, `observed_time_unix_nano` = panel
+receipt, the redacted line as a string body (invalid UTF-8 replaced with U+FFFD, so one bad
+line never fails a batch), attributes `berth.log.source` (`runtime`, `build`, or `berth` for
+the panel's dropped-lines notices) and, for runtime lines, `log.iostream` (`stdout`/`stderr`). Severity comes from a JSON
+`level`/`severity` field (pino numbers too), a logfmt `level=`, or a level word near the start
+of the line, else INFO for stdout and ERROR for stderr. Resource attributes: `service.name`,
+`service.instance.id`, `berth.org`, `berth.project`, `berth.project.name`,
+`berth.environment`, `berth.environment.name`, `berth.service`, `berth.deployment`,
+`berth.instance`, `berth.node` (build records have no instance or node).
 
 ## Replicated database members
 
@@ -1414,7 +1610,7 @@ preview limits.
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/orgs/{org}/notifications` | `{language: zh\|en, items: [{id, kind, target?, secret_last4?, events, created_at, updated_at}]}` |
-| PUT | `/orgs/{org}/notifications` | owner: `{language?, items: [{id?, kind, target?, url?, signing_secret?, bot_token?, events: [...]}]}` replaces the list. Secrets are write-only: on an existing channel (same `id`) an omitted secret keeps its value. At most 20 channels |
+| PUT | `/orgs/{org}/notifications` | owner: `{language?, items: [{id?, kind, target?, url?, signing_secret?, bot_token?, events: [...]}]}` replaces the list. `kind`: `webhook`, `slack`, `telegram`, `email`, `discord`, `feishu`, `dingtalk`, `wecom`. Secrets are write-only: on an existing channel (same `id`) an omitted secret keeps its value. At most 20 channels |
 
 | Kind | Fields |
 |---|---|
@@ -1422,16 +1618,107 @@ preview limits.
 | `slack` | `url`: the incoming webhook URL (secret, https) |
 | `telegram` | `bot_token` (secret), `target`: numeric chat id or `@channel` |
 | `email` | `target`: one address; uses enabled platform Resend settings first, otherwise the panel's legacy SMTP relay (`--smtp-host`, `--smtp-port`, `--smtp-user`, `--smtp-from`, password in `BERTH_SMTP_PASSWORD`); not available without it |
+| `discord` | `url` (secret): the channel webhook URL, `https://discord.com/api/webhooks/{id}/{token}` (also `discordapp.com`, `canary.`/`ptb.discord.com`, `/api/v{n}/webhooks/...`, `?thread_id=`). Sent as one embed (title ≤ 256, description ≤ 4096 characters, colored by severity) with mentions disabled |
+| `feishu` | `url` (secret): custom bot webhook `https://open.feishu.cn/open-apis/bot/v2/hook/{token}` or `https://open.larksuite.com/...`; optional `signing_secret` (secret): adds `timestamp` (unix seconds) and `sign = base64(HMAC-SHA256(key="<timestamp>\n<secret>", msg=""))`. Sent as an interactive card; a non-zero `code` in the answer is a failure |
+| `dingtalk` | `url` (secret): robot webhook `https://oapi.dingtalk.com/robot/send?access_token={token}`; optional `signing_secret` (secret, `SEC...`): adds query `timestamp` (unix ms) and `sign = urlencode(base64(HMAC-SHA256(secret, "<timestamp>\n<secret>")))`. Sent as markdown; a non-zero `errcode` is a failure |
+| `wecom` | `url` (secret): WeCom group bot webhook `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}`. Sent as markdown (≤ 4096 bytes); a non-zero `errcode` is a failure |
 
-Events (`events` empty = all): `deployment.failed`, `deployment.live`, `container.crash_loop`
-(an instance exits more than 3 times in 5 minutes; at most one notice per instance per 30
-minutes), `certificate.expiring` (14 days before expiry), `certificate.failed`, `node.offline`
-(to the platform admins' org and every org with instances on the node), `backup.failed`.
+Chat platform URLs must be https on the platform's own host (no other host, port, credentials or
+fragment), so a channel cannot point the panel at another address. Their `secret_last4` is the
+end of the URL. An omitted `signing_secret` keeps the stored one; `""` removes it. Platform error
+codes for rate limits (Feishu 11232, DingTalk 130101, WeCom 45009, and -1 "busy") are retried like
+429; other non-zero codes are permanent.
+
+Events (`events` empty = all): `deployment.failed`, `deployment.live`, `certificate.expiring`
+(14 days before expiry), `certificate.failed`, `node.offline` (to the platform admins' org and
+every org with instances on the node), `backup.failed`, and the alert rule events below
+(`container.crash_loop`, `container.oom`, `service.health_failing`, `service.http_errors`,
+`service.cpu_high`, `service.memory_high`, `node.disk_high`, `uptime.down`). An alert event
+is sent when its incident starts, when it resolves and, with `repeat_seconds`, as a reminder
+while it keeps firing; webhook bodies then also carry `state` (`firing`, `resolved`,
+`reminder`), `incident_id`, `rule_id`, `value` and `threshold`.
 Messages are plain sentences in the org's language (`zh` default) built from names and ids; they
 never contain variable values (failure reasons are the already redacted deployment or backup
 errors). Delivery retries 3 times with backoff on network errors, 429 and 5xx; redirects are not
 followed, and targets that resolve to loopback, private, link-local or CGNAT addresses are
 refused unless the panel runs with `--notify-allow-private`.
+
+## Alerts and uptime monitors
+
+Alert rules watch services, nodes and uptime monitors and notify the channels above. Every org
+has one built-in rule per kind (`builtin: true`: editable, can be disabled, cannot be deleted),
+created on first use for new and existing orgs. Overrides narrow a kind to a project, a service,
+or a service in one environment; for a target the most specific rule decides (service and
+environment, service, project, org), including a disabled one. Org and project rules watch
+production environments only; a preview environment is watched only by a rule that names it.
+Viewers read; owners change rules; members and owners manage monitors.
+
+| kind | event | threshold | `window_seconds` | default |
+|---|---|---|---|---|
+| `crash_loop` | `container.crash_loop` | exits (not stops) of the service's instances, 1–100 (3) | 60–3600 (300) | on |
+| `oom` | `container.oom` | – (any out-of-memory kill) | 60–86400 (600): quiet time before it resolves | on |
+| `health_check` | `service.health_failing` | – | 60–7200 (180): an instance failing runtime health checks this long | on |
+| `uptime` | `uptime.down` | – (the monitor's `failures_before_alert` consecutive failures) | – | on |
+| `http_5xx` | `service.http_errors` | percent of 5xx responses at the ingress, 0.1–100 (5); needs `min_requests` (1–1000000, 100) in the window | 60–3600 (300) | off |
+| `cpu` / `memory` | `service.cpu_high` / `service.memory_high` | percent of the instance's limit, 1–100 (90), every minute of the window | 120–7200 (600) | off |
+| `node_disk` | `node.disk_high` | percent of the node's data disk used, 1–99 (90); platform admins' org only, never scoped | – | off |
+
+`window_seconds` is whole minutes. `repeat_seconds` is 0 (no reminder, default) or
+300–604800. A parameter a kind does not have is 0 in responses and 422 when sent.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/alerts/kinds` | `{items: [{kind, event, threshold: {min, max, default, integer, unit: count\|percent} \| null, window: {min, max, default} \| null, min_requests: {min, max, default} \| null, default_enabled, scopable}]}` |
+| GET | `/orgs/{org}/alerts/rules` | `{items: [{id, kind, event, project_id, service_id, environment_id, enabled, builtin, threshold, window_seconds, min_requests, repeat_seconds, created_at, updated_at}]}` |
+| POST | `/orgs/{org}/alerts/rules` | owner: `{kind, project_id?, service_id?, environment_id?, enabled?, threshold?, window_seconds?, min_requests?, repeat_seconds?}` → 201 rule. An override needs `project_id` or `service_id`; `environment_id` needs `service_id`; unset parameters copy the org rule; the same kind and scope twice is 422 `service_id`. Scope ids of another org are 404 |
+| PATCH | `/orgs/{org}/alerts/rules/{rule}` | owner: `{enabled?, threshold?, window_seconds?, min_requests?, repeat_seconds?}`; kind and scope never change |
+| DELETE | `/orgs/{org}/alerts/rules/{rule}` | owner; a built-in rule is 409 |
+| GET | `/orgs/{org}/alerts/incidents?state=firing\|resolved&limit=50&before=` | newest first: `{items: [{id, rule_id, kind, event, state, target_name, project_id?, service_id?, environment_id?, node_id?, monitor_id?, started_at, resolved_at, value, threshold}], next}`; `limit` 1–200; `before` is the previous page's `next` |
+
+Each (kind, target) moves ok → firing (one notice) → resolved (one notice). Incidents are stored,
+so a panel restart neither repeats a notice nor resolves an incident it has not watched for a
+whole window (exit, OOM and health evidence lives in the panel process). An incident whose rule
+was disabled or whose target is gone (service stopped or deleted, monitor disabled) is closed
+without a notice. Resolved incidents are kept 30 days. `value` is the last observation: exits,
+OOM kills, seconds failing, consecutive probe failures or a percentage.
+
+### Uptime monitors
+
+Monitors are HTTP(S) probes the panel runs. A monitor:
+`{id, name, url, method, interval_seconds, timeout_seconds, status_min, status_max, keyword,
+failures_before_alert, enabled, service_id, environment_id, status, consecutive_failures,
+last_checked_at, last_status_code, last_latency_ms, last_error, uptime_24h, uptime_7d,
+avg_latency_ms_24h, series: [{at, total, ok, avg_latency_ms}], created_at, updated_at}`.
+`status` is `pending`, `up`, `degraded` (failing, not yet `failures_before_alert` times in a
+row), `down` or `paused`. `series` covers 24 hours in 30-minute buckets (empty ones omitted);
+uptime percentages are null without checks and rounded down to two decimals. Checks are kept
+7 days. `last_error` and a check's `error_class` are `timeout`, `dns`, `connect`, `tls`,
+`blocked`, `redirect`, `status`, `keyword` or `error`; addresses and response bodies are never
+stored.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/uptime/monitors` | `{items: [monitor]}` by name |
+| POST | `/orgs/{org}/uptime/monitors` | member: `{url, name?, method? (GET\|HEAD), interval_seconds? (30\|60\|300, default 60), timeout_seconds? (1–30, below the interval, default 10), status_min?, status_max? (100–599, default 200–399), keyword? (≤ 256 bytes, GET only), failures_before_alert? (1–10, default 3), enabled?, service_id?, environment_id?}` → 201. At most 50 per org; the same URL twice is 422 `url` |
+| GET | `/orgs/{org}/uptime/monitors/{monitor}` | the monitor plus `checks: [{at, ok, status_code, latency_ms, error_class}]`, newest 50 first |
+| PATCH | `/orgs/{org}/uptime/monitors/{monitor}` | member: any input field |
+| DELETE | `/orgs/{org}/uptime/monitors/{monitor}` | member; its checks go too |
+| GET | `/orgs/{org}/services/{service}/uptime?environment=` | monitors linked to the service, or whose URL host is one of its domains (in that environment) |
+| POST | `/orgs/{org}/services/{service}/uptime` | member: `{domain_id}` of one of the service's production domains → 201 monitor of `https://<hostname>/` linked to the service. Berth never creates monitors on its own |
+
+The URL must be absolute `http`/`https` without credentials (≤ 2048 characters). The panel
+probes only public addresses: loopback, private, link-local and metadata, CGNAT/node mesh
+(`100.64.0.0/10`), ULA, documentation, benchmarking, multicast, reserved and IPv6 transition
+ranges are refused, and the panel host's own addresses only on ports 80 and 443 (its ingress).
+A URL whose host resolves to such an address is 422 when saved; every connection, including
+each redirect hop, is checked again after DNS (`error_class` `blocked`). Up to 5 redirects to
+`http`/`https` URLs are followed; the keyword is searched in the first 64 KiB of the body;
+connections are never reused and no environment proxy is used. `--uptime-allow-private` lifts
+the address rules for development.
+
+Audit actions: `alerts.rule_create`, `alerts.rule_update`, `alerts.rule_delete`,
+`uptime.monitor_create`, `uptime.monitor_update`, `uptime.monitor_delete` (monitor entries name
+the URL host only, never its path or query).
 
 ## Config (project configuration)
 

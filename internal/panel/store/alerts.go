@@ -1,0 +1,168 @@
+package store
+
+import (
+	"context"
+	"time"
+)
+
+// Alert rules, incidents and uptime monitors (ARCHITECTURE "Alerts and uptime monitors").
+// Panel-only types, like cron.go's.
+
+// Retention of alert data.
+const (
+	UptimeCheckRetention   = 7 * 24 * time.Hour
+	AlertIncidentRetention = 30 * 24 * time.Hour
+)
+
+// Incident states.
+const (
+	IncidentFiring   = "firing"
+	IncidentResolved = "resolved"
+)
+
+// AlertRule is one alert rule of an org. A rule with no scope applies to the whole org;
+// ProjectID narrows it to a project, ServiceID (optionally with EnvironmentID) to a service.
+// For a target, the most specific enabled-or-disabled rule of its kind decides. Builtin rules
+// are the org-wide defaults: they can be edited and disabled, not deleted.
+type AlertRule struct {
+	ID            string
+	OrgID         string
+	Kind          string
+	ProjectID     string
+	ServiceID     string
+	EnvironmentID string
+	Enabled       bool
+	Builtin       bool
+	Threshold     float64
+	WindowSeconds int
+	MinRequests   int
+	RepeatSeconds int // 0: no reminder while firing
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+// AlertIncident is one firing period of a rule kind on a target ("svc:<service>:<env>",
+// "node:<id>", "mon:<id>"). At most one incident per (kind, target) is firing.
+type AlertIncident struct {
+	ID            string
+	OrgID         string
+	RuleID        string
+	Kind          string
+	TargetKey     string
+	TargetName    string
+	ProjectID     string
+	ServiceID     string
+	EnvironmentID string
+	NodeID        string
+	MonitorID     string
+	State         string
+	StartedAt     time.Time
+	ResolvedAt    time.Time
+	NotifiedAt    time.Time
+	Value         float64
+	Threshold     float64
+}
+
+// AlertIncidentFilter narrows AlertIncidents. Limit <= 0 means 50; Before and BeforeID
+// (exclusive, on (StartedAt, ID)) page back: one evaluation round opens many incidents at
+// the same instant, so the time alone would skip some.
+type AlertIncidentFilter struct {
+	State    string
+	Limit    int
+	Before   time.Time
+	BeforeID string
+}
+
+// UptimeMonitor is an HTTP(S) probe the panel runs. ServiceID/EnvironmentID optionally link it
+// to the service whose domain it checks. Last*, Status and ConsecutiveFailures are written by
+// the prober only (RecordUptimeCheck), never by configuration updates.
+type UptimeMonitor struct {
+	ID                  string
+	OrgID               string
+	Name                string
+	URL                 string
+	Method              string
+	IntervalSeconds     int
+	TimeoutSeconds      int
+	StatusMin           int
+	StatusMax           int
+	Keyword             string
+	FailuresBeforeAlert int
+	Enabled             bool
+	ServiceID           string
+	EnvironmentID       string
+	Status              string // "" (not checked yet), "up" or "down"
+	ConsecutiveFailures int
+	LastCheckedAt       time.Time
+	LastStatusCode      int
+	LastLatencyMS       int
+	LastError           string // error class of the last failed check
+	CreatedBy           string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+// UptimeCheck is one probe result. ErrorClass is empty on success.
+type UptimeCheck struct {
+	At         time.Time
+	OK         bool
+	StatusCode int
+	LatencyMS  int
+	ErrorClass string
+}
+
+// UptimeBucket aggregates the checks of one time bucket.
+type UptimeBucket struct {
+	At           time.Time
+	Total        int
+	OK           int
+	AvgLatencyMS int // successful checks only; 0 when none
+}
+
+// AlertStore is the org-scoped part.
+type AlertStore interface {
+	AlertRules(ctx context.Context) ([]AlertRule, error)
+	AlertRule(ctx context.Context, id string) (*AlertRule, error)
+	// CreateAlertRule checks that the scope's project, service and environment belong to the
+	// org (core.ErrNotFound otherwise); a second rule with the same kind and scope is
+	// core.ErrConflict.
+	CreateAlertRule(ctx context.Context, r *AlertRule) error
+	// UpdateAlertRule writes enabled, threshold, window, min requests and repeat only.
+	UpdateAlertRule(ctx context.Context, r *AlertRule) error
+	DeleteAlertRule(ctx context.Context, id string) error
+	// EnsureAlertRules inserts the rules whose (kind, scope) has no rule yet, so defaults
+	// appear for new and existing orgs without overwriting edits.
+	EnsureAlertRules(ctx context.Context, rules []AlertRule) error
+	OpenAlertIncidents(ctx context.Context) ([]AlertIncident, error)
+	// AlertIncidents lists newest first.
+	AlertIncidents(ctx context.Context, f AlertIncidentFilter) ([]AlertIncident, error)
+	// PutAlertIncident inserts or replaces by ID. A second firing incident of the same
+	// (kind, target) is core.ErrConflict.
+	PutAlertIncident(ctx context.Context, i *AlertIncident) error
+
+	UptimeMonitors(ctx context.Context) ([]UptimeMonitor, error)
+	UptimeMonitor(ctx context.Context, id string) (*UptimeMonitor, error)
+	// CreateUptimeMonitor checks a linked service and environment like CreateAlertRule; the
+	// same URL twice in one org is core.ErrConflict.
+	CreateUptimeMonitor(ctx context.Context, m *UptimeMonitor) error
+	// UpdateUptimeMonitor writes the configuration fields only.
+	UpdateUptimeMonitor(ctx context.Context, m *UptimeMonitor) error
+	DeleteUptimeMonitor(ctx context.Context, id string) error
+	// RecordUptimeCheck stores c and the monitor's resulting state in one transaction.
+	RecordUptimeCheck(ctx context.Context, monitorID string, c UptimeCheck) error
+	// UptimeBuckets aggregates the monitor's checks at or after since into buckets of the
+	// given size, oldest first; empty buckets are omitted.
+	UptimeBuckets(ctx context.Context, monitorID string, since time.Time, bucket time.Duration) ([]UptimeBucket, error)
+	// UptimeChecks returns the monitor's newest checks, newest first.
+	UptimeChecks(ctx context.Context, monitorID string, limit int) ([]UptimeCheck, error)
+}
+
+// AlertSystemStore is the cross-org part (the prober and retention).
+type AlertSystemStore interface {
+	// EnabledUptimeMonitors lists every org's enabled monitors; callers write results back
+	// through Org(m.OrgID).
+	EnabledUptimeMonitors(ctx context.Context) ([]UptimeMonitor, error)
+	// PruneAlertData deletes checks older than checksBefore and resolved incidents that
+	// ended before incidentsBefore.
+	PruneAlertData(ctx context.Context, checksBefore, incidentsBefore time.Time) error
+}

@@ -5,17 +5,22 @@ import (
 	"net/http"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/alerts"
 	"github.com/evumi/berth/internal/panel/analytics"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/certs"
 	"github.com/evumi/berth/internal/panel/cron"
+	"github.com/evumi/berth/internal/panel/logdrains"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/runtimelogs"
+	"github.com/evumi/berth/internal/panel/sso"
 	"github.com/evumi/berth/internal/panel/templates"
+	"github.com/evumi/berth/internal/panel/uptime"
 )
 
 // Error is an API error with a message that is safe to show. Handlers return it for
@@ -55,6 +60,9 @@ const (
 	codeSharedNameNotOwned = "shared_name_not_owned"
 	codeCertificatePending = "certificate_pending"
 	codePubliclyTrusted    = "publicly_trusted"
+	// reauth_required (403): the session must re-authenticate (password or passkey) before
+	// changing account credentials (docs/API.md "Account security").
+	codeReauthRequired = "reauth_required"
 )
 
 func invalid(field, msg string) error {
@@ -101,7 +109,22 @@ func mapError(err error) *Error {
 	var amb certs.ErrAmbiguousProvider
 	var sno certs.ErrSharedNameNotOwned
 	var ee *analytics.EnrollError
+	var aie *alerts.InputError
+	var uie *uptime.InputError
+	var ssoIn *sso.ErrInvalid
+	var lde *logdrains.InputError
+	var rle *runtimelogs.InputError
 	switch {
+	case errors.As(err, &aie):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: aie.Message, Field: aie.Field}
+	case errors.As(err, &uie):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: uie.Message, Field: uie.Field}
+	case errors.Is(err, alerts.ErrBuiltin):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "default rules cannot be deleted; disable them instead"}
+	case errors.As(err, &lde):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: lde.Message, Field: lde.Field}
+	case errors.As(err, &rle):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: rle.Message, Field: rle.Field}
 	case errors.Is(err, routing.ErrPanelLoopback):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: routing.ErrPanelLoopback.Error()}
 	case errors.As(err, &amb):
@@ -128,6 +151,12 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: pst.Message}
 	case errors.Is(err, templates.ErrUnavailable):
 		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: "the template needs a capability this panel does not provide"}
+	case errors.Is(err, auth.ErrReauthRequired):
+		return &Error{Status: http.StatusForbidden, Code: codeReauthRequired, Message: "confirm it's you: enter your password or use a passkey"}
+	case errors.As(err, &ssoIn):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: ssoIn.Message, Field: ssoIn.Field}
+	case errors.Is(err, sso.ErrNotConfigured):
+		return &Error{Status: http.StatusNotFound, Code: codeNotFound, Message: "this sign-in provider is not configured"}
 	case errors.Is(err, auth.ErrTwoCredentials):
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalid, Message: auth.ErrTwoCredentials.Error()}
 	case errors.Is(err, auth.ErrCSRF):

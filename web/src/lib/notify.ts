@@ -1,4 +1,4 @@
-import type { NotificationSettings } from './types'
+import type { ChannelKind, ChatChannelKind, NotificationSettings } from './types'
 
 /** PUT /notifications replaces the whole list; this says the list changed since it was shown. */
 export class StaleSettingsError extends Error {
@@ -18,3 +18,62 @@ const shape = (s: NotificationSettings) =>
 export function sameNotifySettings(a: NotificationSettings, b: NotificationSettings): boolean {
   return shape(a) === shape(b)
 }
+
+/** The chat platform kinds, in the order the kind picker shows them after the original four. */
+export const CHAT_KINDS: readonly ChatChannelKind[] = ['discord', 'feishu', 'dingtalk', 'wecom']
+
+export const isChatKind = (k: ChannelKind): k is ChatChannelKind => (CHAT_KINDS as readonly string[]).includes(k)
+
+/** Kinds that take an optional bot signing secret from the platform. */
+export const signedChatKind = (k: ChannelKind) => k === 'feishu' || k === 'dingtalk'
+
+/** What a valid webhook URL looks like, for placeholders and error messages. */
+export const CHAT_URL_EXAMPLE: Record<ChatChannelKind, string> = {
+  discord: 'https://discord.com/api/webhooks/…/…',
+  feishu: 'https://open.feishu.cn/open-apis/bot/v2/hook/…',
+  dingtalk: 'https://oapi.dingtalk.com/robot/send?access_token=…',
+  wecom: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…',
+}
+
+const CHAT_HOSTS: Record<ChatChannelKind, string[]> = {
+  discord: ['discord.com', 'discordapp.com', 'canary.discord.com', 'ptb.discord.com'],
+  feishu: ['open.feishu.cn', 'open.larksuite.com'],
+  dingtalk: ['oapi.dingtalk.com'],
+  wecom: ['qyapi.weixin.qq.com'],
+}
+
+/**
+ * Mirrors the server's check (internal/panel/notify/chat.go) so a pasted URL of the wrong kind is
+ * flagged before saving: https on the platform's host, its webhook path and token parameter.
+ */
+export function validChatUrl(kind: ChatChannelKind, raw: string): boolean {
+  let u: URL
+  try {
+    u = new URL(raw.trim())
+  } catch {
+    return false
+  }
+  if (u.protocol !== 'https:' || u.username || u.password || u.hash || (u.port && u.port !== '443')) return false
+  if (!CHAT_HOSTS[kind].includes(u.hostname.toLowerCase())) return false
+  const params = [...u.searchParams.keys()]
+  const only = (name: string) => params.length === 1 && params[0] === name && !!u.searchParams.get(name)
+  switch (kind) {
+    case 'discord': {
+      let p = u.pathname.replace(/^\/+|\/+$/g, '').split('/')
+      if (p.length === 5 && p[0] === 'api' && p[1]!.startsWith('v')) p = [p[0], ...p.slice(2)]
+      return p.length === 4 && p[0] === 'api' && p[1] === 'webhooks' && !!p[2] && !!p[3] && params.every((k) => k === 'thread_id')
+    }
+    case 'feishu': {
+      const prefix = '/open-apis/bot/v2/hook/'
+      const tok = u.pathname.startsWith(prefix) ? u.pathname.slice(prefix.length) : ''
+      return !!tok && !tok.includes('/') && params.length === 0
+    }
+    case 'dingtalk':
+      return u.pathname === '/robot/send' && only('access_token')
+    case 'wecom':
+      return u.pathname === '/cgi-bin/webhook/send' && only('key')
+  }
+}
+
+/** A Feishu or DingTalk signing secret: 8–256 characters, no whitespace. */
+export const validBotSecret = (s: string) => s.length >= 8 && s.length <= 256 && !/\s/.test(s)

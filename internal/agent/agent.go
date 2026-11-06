@@ -889,6 +889,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			CpuUsedMilli:           n.cpuUsedMilli,
 			MemoryUsedMb:           n.memUsedMB,
 			DiskFreeMb:             n.diskFreeMB,
+			DiskTotalMb:            n.diskTotalMB,
 			Containers:             stats,
 			Edge:                   a.edgeStatus(),
 			Memory:                 memory,

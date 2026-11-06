@@ -1,0 +1,28 @@
+import { describe, expect, it } from 'vitest'
+import { ALERT_KINDS } from '@/lib/alerts'
+import { NOTIFY_EVENTS } from '@/lib/types'
+import { zh } from './zh'
+import { en } from './en'
+
+describe.each([['zh', zh], ['en', en]] as const)('%s alert text', (_, t) => {
+  it('names, describes and summarizes every rule kind', () => {
+    for (const kind of ALERT_KINDS) {
+      expect(t.alerts.kinds[kind]?.name, kind).toBeTruthy()
+      expect(t.alerts.kinds[kind]?.desc, kind).toBeTruthy()
+      expect(t.alerts.summary[kind]?.('3', '5 min', '100'), kind).toBeTruthy()
+    }
+  })
+  it('labels every notification event, including the alert events', () => {
+    for (const e of NOTIFY_EVENTS) expect(t.notify.events[e], e).toBeTruthy()
+  })
+  it('labels the alert and monitor audit actions', () => {
+    for (const a of ['alerts.rule_create', 'alerts.rule_update', 'alerts.rule_delete', 'uptime.monitor_create', 'uptime.monitor_update', 'uptime.monitor_delete'])
+      expect((t.audit.actions as Record<string, string>)[a], a).toBeTruthy()
+  })
+  it('names every monitor status, check error and offered interval', () => {
+    for (const s of ['pending', 'up', 'degraded', 'down', 'paused']) expect(t.uptime.status[s], s).toBeTruthy()
+    for (const c of ['timeout', 'dns', 'connect', 'tls', 'blocked', 'redirect', 'status', 'keyword', 'error']) expect(t.uptime.errorClass[c], c).toBeTruthy()
+    for (const i of [30, 60, 300]) expect(t.uptime.intervals[i]).toBeTruthy()
+    for (const r of [0, 3600, 14400, 86400]) expect(t.alerts.repeatOptions[r]).toBeTruthy()
+  })
+})

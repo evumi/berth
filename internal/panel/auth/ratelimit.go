@@ -478,3 +478,12 @@ func inPrefixes(a netip.Addr, ps []netip.Prefix) bool {
 	}
 	return false
 }
+
+// Client is the client block (IPv4 /32, IPv6 /64) r is limited as, with the limiter's trusted
+// proxies. Other per-client limits (starting a passkey or SSO sign-in) key on it.
+func (l *Limiter) Client(r *http.Request) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	client, _ := clientKeys(l.clientIPLocked(r))
+	return client
+}

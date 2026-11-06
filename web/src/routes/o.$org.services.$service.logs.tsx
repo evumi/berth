@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowDownToLine, CloudOff, Eraser, Pause, Play, RefreshCw, Search, TerminalSquare } from 'lucide-react'
 import { ApiError, streamLogs } from '@/lib/api'
@@ -9,14 +9,18 @@ import { SeenLines, capBuffer } from '@/lib/logs'
 import { cn, shortId } from '@/lib/utils'
 import { errorText, useLang, useT } from '@/i18n'
 import { useServiceEnv } from '@/components/service-ctx'
-import { CopyButton, Dot } from '@/components/common'
+import { CopyButton, Dot, Segmented } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { IconInput, NativeSelect } from '@/components/ui/input'
 import { Card } from '@/components/ui/card'
 import { Switch } from '@/components/ui/menu'
 import { EmptyState } from '@/components/ui/feedback'
+import { LogSearch } from '@/components/log-search'
+import { parseLogsSearch } from '@/lib/log-search'
 
 export const Route = createFileRoute('/o/$org/services/$service/logs')({
+  // Live tail stays the default (no params); ?view=search and its filters make a search shareable.
+  validateSearch: parseLogsSearch,
   component: LogsTab,
 })
 
@@ -26,6 +30,33 @@ const MAX_LINES = 5000
 const TAG_COLORS = ['#8fb8f2', '#8fd1a8', '#f0b86a', '#c7a6f0', '#7fcfd8', '#f29a8f']
 
 function LogsTab() {
+  const t = useT()
+  const view = Route.useSearch({ select: (s) => (s.view === 'search' ? 'search' : 'live') })
+  const navigate = useNavigate({ from: Route.fullPath })
+  return (
+    <div className="flex min-w-0 flex-col gap-3">
+      <Segmented
+        aria-label={t.logSearch.view}
+        size="sm"
+        className="self-start"
+        value={view}
+        onChange={(v) =>
+          void navigate({
+            // Leaving search drops its filters; the environment (?env) stays.
+            search: (prev) => (v === 'search' ? { ...prev, view: 'search' as const } : { env: (prev as { env?: string }).env }) as never,
+          })
+        }
+        options={[
+          { value: 'live', label: t.logSearch.live },
+          { value: 'search', label: t.logSearch.search },
+        ]}
+      />
+      {view === 'search' ? <LogSearch /> : <LiveLogs />}
+    </div>
+  )
+}
+
+function LiveLogs() {
   const t = useT()
   const lang = useLang()
   const { org, svc, env } = useServiceEnv()

@@ -180,7 +180,11 @@ func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *core.Us
 		if current.PasswordHash != u.PasswordHash {
 			return errBadLogin
 		}
-		return st.System().CreateSession(r.Context(), hash, u.ID, exp)
+		if err := st.System().CreateSession(r.Context(), hash, u.ID, exp); err != nil {
+			return err
+		}
+		// A sign-in is a fresh authentication (step-up, security.go).
+		return st.System().MarkSessionAuthenticated(r.Context(), hash, s.now())
 	}); err != nil {
 		return err
 	}

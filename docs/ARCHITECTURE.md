@@ -801,6 +801,49 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
 - Deployment logs (build output, pull progress, start-up output; §3) are streamed the same way
   and also persisted by the panel (last 1 MB per deployment) in SQLite, subject to deployment
   log retention (§3).
+- **Runtime log history** (`internal/panel/runtimelogs`): the panel follows every live instance
+  (starting, healthy, draining, with a container) with the same `StreamLogs{follow, since}`
+  command as the live tail, so the agent redacts each line before it leaves the node (hard rule
+  5) and the agent protocol is unchanged. Lines are cleaned (cut at 16 KiB on a rune boundary,
+  invalid UTF-8 replaced) and batched (1 s or 2,000 lines) into SQLite in one transaction per
+  flush for all orgs (`SystemStore.WriteRuntimeLogs`), each org's part applied in its own scope,
+  writing only lines whose service and environment are the org's. A checkpoint per instance
+  (`runtime_log_cursors`, migration 0070) survives log expiry and panel restarts and is kept
+  even with history off: a stream resumes at the newest collected time (stored or dropped), and
+  lines at or before it (nodes apply `since` per second) are dropped; without a checkpoint a
+  stream starts at most a minute back. Streams that end without output back off up to a minute.
+  Each service and environment may feed 256 KB/s (4 MB bursts) into history and drains, the
+  whole panel 4 MB/s (16 MB bursts), and at most 64 MB wait for the writer; the excess is
+  dropped and leaves one `[berth] N log lines were dropped` line (`system`, at the last lost
+  line's time, never moving a checkpoint) per flush. Retention runs every minute in
+  transactions of at most 5,000 lines: lines received more than 7 days ago go, then lines of
+  deleted services and environments (migration 0071 removed those cascades so a delete request
+  never removes a whole budget), then the oldest lines of every service over 64 MB and every
+  org over 512 MB (line bytes plus 128 bytes of metadata, not SQLite pages), found from running
+  totals per service and environment (`runtime_log_usage`, kept by appends and deletes) rather
+  than by aggregating the table. Panel flags change the defaults; 0 days turns history off
+  while drains keep receiving. Search runs SQL keyset pages over
+  `(org, service, environment, at, id)` and matches text in Go (Unicode case folding without
+  per-line allocation, or RE2, which is linear time), examining at most 20,000 lines, 32 MB or
+  2 s per request before handing back a cursor; each user runs at most 2 searches at once and
+  60 a minute. SQLite was chosen over DuckDB: DuckDB in Berth is an application protocol
+  (`duckdb.writer`), not panel storage, and the edge log history already established this
+  receipt-time TTL plus byte budget pattern on the panel's single writer. Search reads the same
+  org-scoped store as every other tenant query. History is in `berth.db`, so it is part of
+  control-plane recovery snapshots up to these budgets.
+- **Log drains** (`internal/panel/logdrains`): org-level OTLP/HTTP (protobuf, gzip) or OTLP/gRPC
+  exports, optionally per project and optionally with deployment logs. Export runs on the panel,
+  fed by the collector above and by the orchestrator's deployment log (`SetBuildLogHook`, after
+  the panel's own redaction), so only redacted lines leave and header credentials stay on the
+  panel, sealed with the org DEK (`log-drain-headers` purpose). Each drain has a bounded queue
+  (10,000 records; full means drop and count), batches of up to 512 records or 2 s, and retries
+  OTLP-retryable failures up to 6 times with full-jitter exponential backoff (0.5–30 s,
+  `Retry-After` honored). Endpoints are https only and checked at save time and on every dial
+  (dialer `Control` after DNS) against loopback, private, CGNAT/mesh, link-local/metadata, ULA,
+  multicast, reserved and NAT64 ranges and the panel host's own addresses; no environment proxy
+  and no redirects. Kept header values cannot follow an endpoint to another origin. Counters
+  are in memory; the last success, last error time and class are persisted (throttled to one
+  write per 30 s unless the class changes).
 - Ingress agents scrape Traefik's Prometheus endpoint (`--traefik-metrics`, Traefik flags
   `--metrics.prometheus=true --metrics.prometheus.addrouterslabels=true` on a loopback
   entrypoint) and report cumulative `traefik_router_requests_total` per router in
@@ -1426,7 +1469,8 @@ and `internal/agent/eastwest` (proxies, iptables).
   another org's container directly. The deny list is read from Docker on demand (at most 2 s
   old); when Docker cannot be asked and no list from the last minute exists, private addresses
   are refused. The panel applies the same address rules to backup targets
-  (`--backup-allow-private` for development).
+  (`--backup-allow-private` for development) and stricter ones to uptime probes (see "Alerts and
+  uptime monitors").
 - **LAN mode isolation**: without a mesh, user containers are also kept off the backend range
   (`--backend-cidr`; default the prefix of the host interface that carries a private backend
   IP, or its /24 or /64 when no interface has it; `off` disables). A public or unknown backend
@@ -3629,6 +3673,38 @@ is distinct from successful link creation, and successful provider acceptance is
 as inbox delivery. Authenticated writes retain CSRF, public actions share login abuse limits,
 and sensitive admin actions are limited per user and audited without values.
 
+## Account security
+
+Migration 0069 adds `sessions.auth_at` and the system tables `webauthn_handles`, `passkeys`,
+`sso_identities` and `auth_flows` (users are not tenant data, so these live in
+`store.System()`). Every sign-in (password, passkey, SSO) marks its session authenticated; a
+step-up (password or passkey) marks it again. Changing the sign-in email, adding or removing a
+passkey and linking or unlinking SSO need an authentication within `auth.StepUpWindow` (10
+minutes), else `reauth_required`. A password change proves the current password instead and, by
+default, deletes the other sessions and revokes CLI grants in the same transaction as the hash
+compare-and-swap. Removing a passkey or SSO identity counts the remaining sign-in methods
+(password, passkeys, identities of enabled providers) inside the deleting transaction and refuses
+to remove the last one.
+
+Passkeys use go-webauthn. The RP ID is the request's hostname when it is one of the panel's
+names (`panelurl.Provider` hosts/origins, `--panel-url`) or a `localhost` name; IP addresses have
+no passkeys. Registration requires a discoverable credential with user verification, no
+attestation. The user handle is 64 random bytes per user, never the id or email. Ceremony
+challenges are single-use `auth_flows` rows (5 minutes) bound to the user and session where one
+exists. Login is usernameless (conditional UI supported); the assertion's user handle selects the
+account, then the login limiter applies to that account's email as for a password, and a sign
+counter that does not advance is refused.
+
+SSO (`internal/panel/sso`) supports Google (fixed issuer) and one generic OIDC provider, set by
+platform admins in the `platform_sso` system setting. Client secrets are sealed with the master
+key (AAD `system:sso-client-secret:<provider>`) and never returned; views show `last4`. Flows use
+the authorization code with PKCE S256, state and nonce; the state's hash keys an `auth_flows` row
+(10 minutes, consumed once) and an HttpOnly `berth_sso` cookie binds it to the starting browser.
+The ID token's signature, issuer, audience/azp, expiry and nonce are verified. Identities are
+keyed by (provider, issuer, subject) and are created only by a signed-in, recently authenticated
+user linking one; sign-in never creates users or matches emails. Redirect URIs use the configured
+panel URL, so flows started on another panel host are redirected there first.
+
 ## Template databases
 
 A compose template may declare more than one managed database (`internal/panel/templates`:
@@ -3936,3 +4012,45 @@ the listener. Disconnected rollback attempts retry; the container deadline still
 temporary public listener. DNS stays unchanged while an operator fixes connectivity and retries. This feature
 prepares a panel entrance; it does not move SQLite, signing/encryption keys, Headscale, registry
 state or the gRPC control-plane process. See deployment §7.4 and HANDOFF.md.
+
+## Alerts and uptime monitors
+
+`internal/panel/alerts` evaluates org alert rules every 30 seconds in the panel and sends
+their events through the existing notification channels and templates (`notify.Event` with a
+`State`). Rules, incidents, monitors and checks live in SQLite (migration 0068) and are reached
+only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptimeMonitors` and
+`PruneAlertData` and write results back through `Org(m.OrgID)`.
+
+- **Rules.** One built-in org-wide rule per kind is inserted on first use (`EnsureAlertRules`,
+  `INSERT OR IGNORE` on the unique `(org, kind, project, service, environment)` scope), so
+  edits survive. Overrides scope a project, a service or a service in one environment; the most
+  specific matching rule decides, a disabled one silences. Org and project rules watch
+  production only; previews need an environment-scoped rule. Scoped rules are deleted by
+  triggers with their project, service or environment.
+- **Evidence.** Crash loops and OOM kills come from agent container events (`die`, `oom`; a
+  `stop` within a minute of a `die` takes it back, so Berth's and operators' stops are not
+  crashes), kept in memory for at most 24 hours. Health comes from the orchestrator's runtime
+  health state (`Orchestrator.UnhealthyInstances`). 5xx ratios read `OrgStore.HTTPMetrics`
+  (ingress counters, services with an HTTP domain) and need a minimum request count; CPU and
+  memory read minute metrics against each instance's immutable limits and fire only when every
+  point of the window is over the threshold. Node disk usage comes from the last heartbeat
+  (`Heartbeat.disk_total_mb`, used + available as df counts it; older agents send none and
+  are not evaluated) and only the platform admins' org has that rule. Uptime reads the
+  monitor's consecutive failures.
+- **State machine.** Per (kind, target) an incident row goes firing → resolved; a partial
+  unique index allows one firing incident per target. A firing notice is sent only after the
+  row is stored, a resolution notice when the condition clears, and a reminder after
+  `repeat_seconds` if set. Process-local evidence cannot resolve an incident until the panel
+  has watched a whole window, so restarts neither repeat nor falsely clear notices. Disabled
+  rules and vanished targets close incidents silently. The legacy in-memory crash-loop notice
+  of `notify` is replaced by the `crash_loop` rule (same event kind).
+- **Uptime probes** (`internal/panel/uptime`) run from the panel: a 5-second scheduler starts
+  due probes (at most 16 at once, one per monitor). The dialer's `Control` hook is
+  `outbound.PublicGuard`, which runs after DNS on every connection, so redirects (at most 5,
+  http/https only) and DNS rebinding cannot reach loopback, private, link-local/metadata,
+  CGNAT/mesh, ULA, reserved, documentation or IPv6 transition ranges, and the panel host's own
+  addresses are reachable only on 80/443 (its ingress, which answers the internet the same
+  way). Keep-alives are off so every probe dials anew; no environment proxy, 64 KiB of headers
+  and body at most. URLs are also resolved when saved for an early 422. Results keep only status,
+  latency and an error class (7 days); messages and audit entries name the host, never the
+  path or query. `--uptime-allow-private` lifts the address rules for development.

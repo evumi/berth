@@ -137,6 +137,7 @@ type SystemStore interface {
 	LatestNodeMetrics(ctx context.Context, since time.Time) (map[string]NodeMetricPoint, error)
 
 	EdgeLogSystemStore
+	RuntimeLogSystemStore
 
 	// GitHub App installations by GitHub's installation id (webhooks arrive without an org).
 	InstallationByGitHubID(ctx context.Context, installationID int64) (*core.GitHubInstallation, error)
@@ -150,10 +151,14 @@ type SystemStore interface {
 	ObjectStorageSystemStore
 	// Cron (cron.go).
 	CronSystemStore
+	// Alerts and uptime monitors (alerts.go).
+	AlertSystemStore
 	// Project API tokens (apitokens.go).
 	APITokenSystemStore
 	// OAuth grants and tokens (oauth.go).
 	OAuthSystemStore
+	// Passkeys, SSO identities, step-up and sign-in flows (accountsecurity.go).
+	AccountSecuritySystemStore
 	// GitHub Actions builds (remotebuilds.go).
 	GitHubOutboxSystemStore
 	RemoteBuildSystemStore
@@ -337,6 +342,7 @@ type OrgStore interface {
 	PruneWAFEvents(context.Context, time.Time) error
 
 	HTTPSStore
+	RuntimeLogStore
 	OrgID() string
 	Get(ctx context.Context) (*core.Org, error)
 	// UpdateQuotas writes the org's name, quotas and settings (terminal_for_members).
@@ -501,6 +507,8 @@ type OrgStore interface {
 	RemoteBuildStore
 	// Cron jobs, runs, cursors, deployment job configs, platform secrets (cron.go).
 	CronStore
+	// Alert rules, incidents and uptime monitors (alerts.go).
+	AlertStore
 	// P1 GitHub + previews.
 	DeleteInstallation(ctx context.Context, installationID int64) error
 	// PreviewCopyKeys are the production variable keys copied into each new preview

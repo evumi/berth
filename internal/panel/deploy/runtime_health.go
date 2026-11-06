@@ -208,3 +208,18 @@ func (o *Orchestrator) recoveryDelayUnlocked(r *recovery) time.Duration {
 	}
 	return d
 }
+
+// UnhealthyInstances returns, by instance id, when runtime health checks of each instance
+// that is failing them started failing (alerting). The state lives in this process only, so
+// it starts empty after a panel restart.
+func (o *Orchestrator) UnhealthyInstances() map[string]time.Time {
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	out := map[string]time.Time{}
+	for id, r := range o.recoveries {
+		if !r.unhealthySince.IsZero() && !r.stopped {
+			out[id] = r.unhealthySince
+		}
+	}
+	return out
+}

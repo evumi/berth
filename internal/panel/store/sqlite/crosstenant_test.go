@@ -478,6 +478,9 @@ func TestCrossTenant(t *testing.T) {
 	for k, v := range cronCrossTenant(t, db, a, b) { // cron (cron_test.go)
 		cases[k] = v
 	}
+	for k, v := range alertCrossTenant(t, db, a, b) { // alerts and uptime monitors (alerts_test.go)
+		cases[k] = v
+	}
 	for k, v := range apiTokenCrossTenant(t, db, a, b) { // project API tokens (apitokens_test.go)
 		cases[k] = v
 	}
@@ -629,6 +632,8 @@ func TestCrossTenant(t *testing.T) {
 		notFound(t, sb.PutAnalyticsDiscovery(ctx, &core.AnalyticsDiscovery{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, CandidatesJSON: "[]", CheckedAt: time.Now()}))
 	}
 	cases["AnalyticsDiscovery"] = func(t *testing.T) { _, e := sb.AnalyticsDiscovery(ctx, a.service.ID, a.prod.ID); notFound(t, e) }
+
+	addRuntimeLogCrossTenantCases(t, db, a, b, cases)
 
 	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
 	var missing []string

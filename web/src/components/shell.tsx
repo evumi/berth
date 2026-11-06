@@ -44,6 +44,8 @@ import {
   Moon,
   Plus,
   ScrollText,
+  BellRing,
+  HeartPulse,
   Search,
   Server,
   Settings,
@@ -53,6 +55,7 @@ import {
   X,
   type LucideIcon,
   Radar,
+  Waypoints,
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
@@ -566,10 +569,19 @@ function useOrgTabs(org: string): TabItem[] {
   const nodeWarn = (nodes.data?.items ?? []).filter((n) => n.status !== 'online' || (n.warnings?.length ?? 0) > 0).length
   const items: TabItem[] = [{ to: '/o/$org', label: t.nav.projects, icon: FolderKanban, exact: true }]
   const updates = useQuery({ ...q.updates(), enabled: me.platform_admin })
+  // Firing alerts get the same orange count as nodes that need a look.
+  const firing = useQuery({
+    queryKey: [...qk.alertIncidents(org, 'firing'), 'nav'],
+    queryFn: () => api.alertIncidents(org, { state: 'firing', limit: 200 }),
+    refetchInterval: 60_000,
+    retry: false,
+  })
   if (me.platform_admin) items.push({ to: '/o/$org/nodes', label: t.nav.nodes, icon: Server, warn: nodeWarn })
   if (me.platform_admin)
     items.push({ to: '/o/$org/updates', label: t.nav.updates, icon: ArrowUpCircle, dot: updates.data?.available ? t.nav.updateAvailable : undefined })
   items.push({ to: '/o/$org/members', label: t.nav.members, icon: Users })
+  items.push({ to: '/o/$org/alerts', label: t.nav.alerts, icon: BellRing, warn: firing.data?.items.length || undefined })
+  items.push({ to: '/o/$org/uptime', label: t.nav.uptime, icon: HeartPulse })
   if (role === 'owner') items.push({ to: '/o/$org/audit', label: t.nav.audit, icon: ScrollText })
   if (me.platform_admin) items.push({ to: '/o/$org/plugins', label: geo.plugins, icon: Puzzle })
   if (me.platform_admin) items.push({ to: '/o/$org/edge', label: edge.title, icon: Radar })
@@ -584,6 +596,8 @@ function useOrgTabs(org: string): TabItem[] {
     )
   // GET /orgs/{org}/https needs member, not viewer (docs/API.md "Organization HTTPS certificates").
   if (role !== 'viewer') items.push({ to: '/o/$org/settings/https', label: t.orgSettings.tabs.https, icon: ShieldCheck, nested: true })
+  // GET /orgs/{org}/log-drains needs member; only owners change drains.
+  if (role !== 'viewer') items.push({ to: '/o/$org/settings/log-drains', label: t.logDrains.title, icon: Waypoints, nested: true })
   if (role === 'owner') items.push({ to: '/o/$org/settings/registry-credentials', label: t.remoteBuild.registries, icon: SlidersHorizontal, nested: true })
   if (me.platform_admin) items.push(
     { to: '/o/$org/settings/platform', label: t.orgSettings.tabs.platform, icon: Globe, nested: true },

@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
 	"github.com/evumi/berth/internal/panel/ids"
@@ -192,6 +191,35 @@ func TestWebhookSignedRetriedAndFiltered(t *testing.T) {
 	}
 }
 
+func TestWebhookAlertCarriesZeroValue(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t, Config{})
+	h := newHook(t)
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "webhook", URL: ptr(h.srv.URL + "/hook"), SigningSecret: ptr("whsec-0123456789abcdef")}}); err != nil {
+		t.Fatal(err)
+	}
+	// 5xx back to 0%: a real zero must still reach the receiver.
+	f.n.Notify(Event{Kind: HTTPErrors, OrgID: f.org, Project: "shop", Service: "web", Environment: "production", State: StateResolved,
+		IncidentID: "inc_1", RuleID: "alr_1", Value: 0, Threshold: 5})
+	f.n.Notify(Event{Kind: DeploymentLive, OrgID: f.org, Service: "web"})
+	f.n.Wait()
+	if h.count() != 2 {
+		t.Fatalf("requests = %d", h.count())
+	}
+	for _, body := range h.body { // deliveries run concurrently: match by event, not order
+		var raw map[string]any
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatal(err)
+		}
+		want := raw["event"] == HTTPErrors
+		_, hasValue := raw["value"]
+		_, hasThreshold := raw["threshold"]
+		if hasValue != want || hasThreshold != want {
+			t.Fatalf("payload %v (alert fields present: want %v)", raw, want)
+		}
+	}
+}
+
 func TestSlackTelegramEmail(t *testing.T) {
 	ctx := context.Background()
 	smtpSrv := newFakeSMTP(t)
@@ -260,7 +288,7 @@ func TestPrivateTargetsRefusedByDefault(t *testing.T) {
 	}
 }
 
-func TestCrashLoopNodeAndCertWatchers(t *testing.T) {
+func TestNodeAndCertWatchers(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	f := setup(t, Config{Now: func() time.Time { return now }})
@@ -278,27 +306,13 @@ func TestCrashLoopNodeAndCertWatchers(t *testing.T) {
 	inst := &core.Instance{ID: ids.New(ids.Instance), DeploymentID: dep.ID, ServiceID: svc.ID, EnvironmentID: env.ID, NodeID: "nod_1", State: core.InstanceHealthy}
 	_ = os.CreateInstance(ctx, inst)
 
-	for i := 0; i < 3; i++ {
-		f.n.ContainerEvent("nod_1", &agentpb.ContainerEvent{InstanceId: inst.ID, Action: "die"})
-	}
-	f.n.Wait()
-	if h.count() != 0 {
-		t.Fatal("three exits are not a crash loop")
-	}
-	f.n.ContainerEvent("nod_1", &agentpb.ContainerEvent{InstanceId: inst.ID, Action: "die"})
-	f.n.ContainerEvent("nod_1", &agentpb.ContainerEvent{InstanceId: inst.ID, Action: "die"}) // suppressed
-	f.n.Wait()
-	if h.count() != 1 || !strings.Contains(string(h.body[0]), "exited 4 times") {
-		t.Fatalf("crash loop: %d %s", h.count(), h.body)
-	}
-
 	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_1", Name: "edge-1", Status: core.NodeOnline})
 	f.n.CheckNodes(ctx)
 	_ = f.ms.System().SetNodeStatus(ctx, "nod_1", core.NodeOffline, now)
 	f.n.CheckNodes(ctx)
 	f.n.CheckNodes(ctx)
 	f.n.Wait()
-	if h.count() != 2 || !strings.Contains(string(h.body[1]), "Node offline: edge-1") {
+	if h.count() != 1 || !strings.Contains(string(h.body[0]), "Node offline: edge-1") {
 		t.Fatalf("node offline: %d", h.count())
 	}
 
@@ -308,10 +322,10 @@ func TestCrashLoopNodeAndCertWatchers(t *testing.T) {
 	f.n.CheckCertificates(ctx)
 	f.n.CheckCertificates(ctx)
 	f.n.Wait()
-	if h.count() != 4 {
-		t.Fatalf("cert notices = %d", h.count()-2)
+	if h.count() != 3 {
+		t.Fatalf("cert notices = %d", h.count()-1)
 	}
-	all := string(h.body[2]) + string(h.body[3])
+	all := string(h.body[1]) + string(h.body[2])
 	if !strings.Contains(all, "could not be issued") || !strings.Contains(all, "expires in 5 days") {
 		t.Fatalf("cert bodies: %s", all)
 	}
@@ -410,5 +424,32 @@ func (s *fakeSMTP) wait(t *testing.T) mailMsg {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no mail")
 		return mailMsg{}
+	}
+}
+
+func TestRenderAlertStates(t *testing.T) {
+	alertKinds := []string{ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown}
+	tests := []struct {
+		state, zhPrefix, enPrefix string
+	}{
+		{StateFiring, "", ""},
+		{StateResolved, "已恢复：", "Resolved: "},
+		{StateReminder, "仍未恢复：", "Still firing: "},
+	}
+	for _, k := range alertKinds {
+		for _, tc := range tests {
+			e := Event{Kind: k, State: tc.state, Project: "shop", Service: "web", Environment: "production", Node: "edge-1",
+				Monitor: "Shop", Hostname: "shop.example.com", Value: 12.5, Threshold: 5, Window: 5 * time.Minute, Count: 4}
+			for lang, prefix := range map[string]string{"zh": tc.zhPrefix, "en": tc.enPrefix} {
+				title, text := Render(lang, e)
+				if title == k || text == "" || !strings.HasPrefix(title, prefix) || (prefix == "" && (strings.HasPrefix(title, "Resolved") || strings.HasPrefix(title, "已恢复"))) {
+					t.Errorf("%s/%s/%s: %q %q", k, tc.state, lang, title, text)
+				}
+			}
+		}
+	}
+	_, text := Render("en", Event{Kind: HTTPErrors, Service: "web", Value: 12.5, Threshold: 5, Window: time.Hour})
+	if !strings.Contains(text, "12.5%") || !strings.Contains(text, "1 hour") {
+		t.Fatalf("5xx text %q", text)
 	}
 }

@@ -1,15 +1,17 @@
 import * as React from 'react'
-import { createFileRoute } from '@tanstack/react-router'
+import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ExternalLink, Globe, Lock, Plus, ShieldAlert, Trash2 } from 'lucide-react'
+import { ExternalLink, Globe, HeartPulse, Lock, Plus, ShieldAlert, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { Domain } from '@/lib/types'
 import { RE } from '@/lib/form'
+import { monitorsForHost, monitorUrlForHost } from '@/lib/alerts'
 import { useT, errorText } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton } from '@/components/common'
+import { MonitorDialog, useServiceMonitors, type MonitorPrefill } from '@/components/uptime'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge, Chip } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
@@ -31,6 +33,10 @@ function DomainsTab() {
   const domains = useQuery(q.domains(org, svc.id, env.id))
   const [host, setHost] = React.useState('')
   const [deleting, setDeleting] = React.useState<Domain | null>(null)
+  const [monitoring, setMonitoring] = React.useState<MonitorPrefill | null>(null)
+  // Uptime monitors only make sense for the production addresses (the API links them there).
+  const production = env.kind === 'production'
+  const monitors = useServiceMonitors(org, svc.id, env.id, production)
   const valid = RE.hostname.test(host.trim())
 
   const add = useMutation({
@@ -108,7 +114,37 @@ function DomainsTab() {
                     {d.cert_error && <p className="mt-1.5 font-desc text-xs text-danger-fg [overflow-wrap:anywhere]">{d.cert_error}</p>}
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1 self-end sm:self-auto">
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 self-end sm:self-auto">
+                  {production && monitors.data && monitorsForHost(monitors.data.items, d.hostname).length > 0 ? (
+                    <Link to="/o/$org/uptime" params={{ org }} className="rounded-full">
+                      <Chip className="h-6">
+                        <HeartPulse />
+                        {t.uptime.monitored}
+                      </Chip>
+                    </Link>
+                  ) : (
+                    production &&
+                    canWrite &&
+                    monitors.isSuccess && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={t.uptime.monitorDomainLabel(d.hostname)}
+                        onClick={() =>
+                          setMonitoring({
+                            url: monitorUrlForHost(d.hostname),
+                            name: `${svc.name} · ${d.hostname}`,
+                            service_id: svc.id,
+                            environment_id: env.id,
+                            linkedLabel: `${svc.name} (${env.name})`,
+                          })
+                        }
+                      >
+                        <HeartPulse />
+                        {t.uptime.monitorDomain}
+                      </Button>
+                    )
+                  )}
                   <CopyButton value={`https://${d.hostname}`} />
                   {canWrite && !d.generated && (
                     <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(d)} aria-label={t.common.delete}>
@@ -157,6 +193,7 @@ function DomainsTab() {
       )}
       {!canWrite && <Callout>{t.common.readonlyHint}</Callout>}
 
+      {monitoring && <MonitorDialog org={org} prefill={monitoring} onClose={() => setMonitoring(null)} />}
       <ConfirmDialog
         open={!!deleting}
         onOpenChange={(o) => !o && setDeleting(null)}

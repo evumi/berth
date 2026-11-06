@@ -1,0 +1,688 @@
+package alerts
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/notify"
+	"github.com/evumi/berth/internal/panel/store"
+)
+
+// Config wires the evaluator. Store and Notify are required; a nil source leaves its rule
+// kinds without observations (their incidents are kept as they are).
+type Config struct {
+	Store  store.Store
+	Notify func(notify.Event)
+	// Health returns, by instance id, since when the runtime health checks of each failing
+	// instance have failed (deploy.Orchestrator.UnhealthyInstances).
+	Health func() map[string]time.Time
+	// NodeDisk returns the used share (0-100) of a connected node's data disk; ok is false
+	// when it is unknown (an older agent, no heartbeat yet).
+	NodeDisk func(nodeID string) (usedPct float64, ok bool)
+	// Interval between evaluations (default 30 s).
+	Interval time.Duration
+	Now      func() time.Time
+	Log      *slog.Logger
+}
+
+// Manager evaluates rules and serves the rule and incident API.
+type Manager struct {
+	cfg     Config
+	started time.Time
+
+	mu     sync.Mutex
+	events map[string][]containerEvent // instance id -> recent die/oom events, oldest first
+
+	lastPrune time.Time
+	ensured   sync.Map // org id -> struct{}: defaults inserted by this process
+}
+
+type containerEvent struct {
+	at        time.Time
+	oom       bool
+	container string
+}
+
+// maxEventsPerInstance bounds memory for an instance that dies in a tight loop.
+const maxEventsPerInstance = 256
+
+// New builds a manager. Evaluation starts with Run.
+func New(cfg Config) *Manager {
+	if cfg.Interval <= 0 {
+		cfg.Interval = 30 * time.Second
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	if cfg.Notify == nil {
+		cfg.Notify = func(notify.Event) {}
+	}
+	return &Manager{cfg: cfg, started: cfg.Now(), events: map[string][]containerEvent{}}
+}
+
+func (m *Manager) now() time.Time { return m.cfg.Now().UTC() }
+
+// ContainerEvent records exits and OOM kills (wire it next to the orchestrator's
+// agentsrv.Hooks.OnEvent). A stop right after an exit was Berth or an operator stopping the
+// container, not a crash, so it takes the exit back.
+func (m *Manager) ContainerEvent(_ string, ev *agentpb.ContainerEvent) {
+	id := ev.GetInstanceId()
+	if id == "" {
+		return
+	}
+	now := m.cfg.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch ev.GetAction() {
+	case "die":
+		m.events[id] = append(m.events[id], containerEvent{at: now, container: ev.GetContainerId()})
+	case "oom":
+		m.events[id] = append(m.events[id], containerEvent{at: now, oom: true, container: ev.GetContainerId()})
+	case "stop":
+		l := m.events[id]
+		for i := len(l) - 1; i >= 0; i-- {
+			if !l[i].oom && l[i].container == ev.GetContainerId() && now.Sub(l[i].at) < time.Minute {
+				m.events[id] = append(l[:i], l[i+1:]...)
+				break
+			}
+		}
+		return
+	default:
+		return
+	}
+	if l := m.events[id]; len(l) > maxEventsPerInstance {
+		m.events[id] = l[len(l)-maxEventsPerInstance:]
+	}
+}
+
+// eventCounts counts exits and OOM kills of the instances since since, and forgets events
+// older than the largest window.
+func (m *Manager) eventCounts(instances []core.Instance, since time.Time) (exits, ooms int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, i := range instances {
+		for _, e := range m.events[i.ID] {
+			if e.at.Before(since) {
+				continue
+			}
+			if e.oom {
+				ooms++
+			} else {
+				exits++
+			}
+		}
+	}
+	return exits, ooms
+}
+
+func (m *Manager) forgetOld(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, l := range m.events {
+		kept := l[:0]
+		for _, e := range l {
+			if now.Sub(e.at) < maxEventWindow {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.events, id)
+		} else {
+			m.events[id] = kept
+		}
+	}
+}
+
+// Run evaluates every Interval until ctx ends.
+func (m *Manager) Run(ctx context.Context) {
+	t := time.NewTicker(m.cfg.Interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := m.Evaluate(ctx); err != nil && ctx.Err() == nil {
+				m.cfg.Log.Warn("alert evaluation", "err", err)
+			}
+		}
+	}
+}
+
+// target is one thing a rule watches.
+type target struct {
+	key                                        string
+	name                                       string
+	projectID, serviceID, envID, nodeID, monID string
+	project, service, env                      string // names for messages
+	preview                                    bool
+	host, monitor                              string // uptime: URL host and monitor name
+	instances                                  []core.Instance
+}
+
+// observation is what one evaluation saw for a (kind, target).
+type observation struct {
+	kind    string
+	t       *target
+	rule    *store.AlertRule // nil: no rule applies
+	firing  bool
+	unknown bool // keep the incident as it is: no data, or not enough history to resolve
+	value   float64
+}
+
+// Evaluate runs one round over every org.
+func (m *Manager) Evaluate(ctx context.Context) error {
+	now := m.now()
+	sys := m.cfg.Store.System()
+	orgs, err := sys.ListOrgs(ctx)
+	if err != nil {
+		return err
+	}
+	live, err := sys.AllLiveInstances(ctx)
+	if err != nil {
+		return err
+	}
+	domains, err := sys.AllDomains(ctx)
+	if err != nil {
+		return err
+	}
+	first, err := sys.FirstOrgID(ctx)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		return err
+	}
+	var unhealthy map[string]time.Time
+	if m.cfg.Health != nil {
+		unhealthy = m.cfg.Health()
+	}
+	in := roundInput{now: now, live: map[string][]core.Instance{}, http: map[string]bool{}, unhealthy: unhealthy}
+	for _, i := range live {
+		in.live[i.OrgID] = append(in.live[i.OrgID], i)
+	}
+	for _, d := range domains {
+		if !d.StorageEndpoint && d.StorageBucket == "" {
+			in.http[d.ServiceID+"|"+d.EnvironmentID] = true
+		}
+	}
+	var errs []error
+	for _, o := range orgs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := m.evaluateOrg(ctx, o.ID, o.ID == first, in); err != nil {
+			errs = append(errs, fmt.Errorf("org %s: %w", o.ID, err))
+		}
+	}
+	m.forgetOld(now)
+	if now.Sub(m.lastPrune) >= time.Hour {
+		if err := sys.PruneAlertData(ctx, now.Add(-store.UptimeCheckRetention), now.Add(-store.AlertIncidentRetention)); err != nil {
+			errs = append(errs, err)
+		} else {
+			m.lastPrune = now
+		}
+	}
+	return errors.Join(errs...)
+}
+
+type roundInput struct {
+	now       time.Time
+	live      map[string][]core.Instance // by org
+	http      map[string]bool            // service|env with an HTTP domain
+	unhealthy map[string]time.Time
+}
+
+func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, in roundInput) error {
+	os := m.cfg.Store.Org(orgID)
+	if _, done := m.ensured.Load(orgID); !done {
+		if err := os.EnsureAlertRules(ctx, Defaults(platform)); err != nil {
+			return err
+		}
+		m.ensured.Store(orgID, struct{}{})
+	}
+	rules, err := os.AlertRules(ctx)
+	if err != nil {
+		return err
+	}
+	open, err := os.OpenAlertIncidents(ctx)
+	if err != nil {
+		return err
+	}
+	targets, err := m.serviceTargets(ctx, os, rules, in.live[orgID])
+	if err != nil {
+		return err
+	}
+	var obs []observation
+	var cpuMem []*target
+	for _, t := range targets {
+		for _, kind := range []string{KindCrashLoop, KindOOM, KindHealthCheck} {
+			obs = append(obs, m.observeService(kind, resolve(rules, kind, t), t, in))
+		}
+		if in.http[t.serviceID+"|"+t.envID] {
+			obs = append(obs, m.observeHTTP(ctx, os, resolve(rules, KindHTTP5xx, t), t, in.now))
+		}
+		cpuMem = append(cpuMem, t)
+	}
+	obs = append(obs, m.observeResources(ctx, os, rules, cpuMem, in.now)...)
+	if platform {
+		nodes, err := m.cfg.Store.System().ListNodes(ctx)
+		if err != nil {
+			return err
+		}
+		obs = append(obs, m.observeNodes(rules, nodes)...)
+	}
+	monitors, err := os.UptimeMonitors(ctx)
+	if err != nil {
+		return err
+	}
+	for _, mon := range monitors {
+		if !mon.Enabled {
+			continue
+		}
+		t := &target{key: "mon:" + mon.ID, name: mon.Name, monID: mon.ID, monitor: mon.Name, host: hostOf(mon.URL),
+			serviceID: mon.ServiceID, envID: mon.EnvironmentID}
+		if mon.ServiceID != "" {
+			if svc, err := os.Service(ctx, mon.ServiceID); err == nil {
+				t.projectID, t.service = svc.ProjectID, svc.Name
+			}
+		}
+		o := observation{kind: KindUptime, t: t, rule: resolve(rules, KindUptime, t), value: float64(mon.ConsecutiveFailures)}
+		switch {
+		case mon.LastCheckedAt.IsZero():
+			o.unknown = true
+		case mon.ConsecutiveFailures >= max(mon.FailuresBeforeAlert, 1):
+			o.firing = true
+		case mon.ConsecutiveFailures > 0:
+			o.unknown = true // failing, not yet confirmed: neither fire nor resolve
+		}
+		obs = append(obs, o)
+	}
+	return m.reconcile(ctx, os, orgID, obs, open, in.now)
+}
+
+// serviceTargets groups the org's live instances by service and environment. Preview
+// environments are watched only by rules that name them.
+func (m *Manager) serviceTargets(ctx context.Context, os store.OrgStore, rules []store.AlertRule, live []core.Instance) ([]*target, error) {
+	scopedEnv := map[string]bool{}
+	for _, r := range rules {
+		if r.EnvironmentID != "" {
+			scopedEnv[r.EnvironmentID] = true
+		}
+	}
+	byKey := map[string]*target{}
+	var out []*target
+	projects := map[string]string{}
+	for _, i := range live {
+		if i.State == core.InstanceDraining {
+			continue
+		}
+		key := "svc:" + i.ServiceID + ":" + i.EnvironmentID
+		if t := byKey[key]; t != nil {
+			t.instances = append(t.instances, i)
+			continue
+		}
+		env, err := os.Environment(ctx, i.EnvironmentID)
+		if errors.Is(err, core.ErrNotFound) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		if env.Kind == core.EnvPreview && !scopedEnv[env.ID] {
+			continue
+		}
+		svc, err := os.Service(ctx, i.ServiceID)
+		if errors.Is(err, core.ErrNotFound) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		pname, ok := projects[svc.ProjectID]
+		if !ok {
+			if p, err := os.Project(ctx, svc.ProjectID); err == nil {
+				pname = p.Name
+			}
+			projects[svc.ProjectID] = pname
+		}
+		t := &target{key: key, projectID: svc.ProjectID, serviceID: svc.ID, envID: env.ID, project: pname, service: svc.Name,
+			env: env.Name, preview: env.Kind == core.EnvPreview, instances: []core.Instance{i}}
+		t.name = svc.Name + " (" + env.Name + ")"
+		if pname != "" {
+			t.name = pname + " / " + t.name
+		}
+		byKey[key] = t
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// resolve picks the most specific rule of the kind that matches the target: service and
+// environment, then service, then project, then the org. Org and project rules do not apply
+// to preview environments.
+func resolve(rules []store.AlertRule, kind string, t *target) *store.AlertRule {
+	var best *store.AlertRule
+	bestScore := -1
+	for i := range rules {
+		r := &rules[i]
+		if r.Kind != kind {
+			continue
+		}
+		if (r.ProjectID != "" && r.ProjectID != t.projectID) || (r.ServiceID != "" && r.ServiceID != t.serviceID) ||
+			(r.EnvironmentID != "" && r.EnvironmentID != t.envID) {
+			continue
+		}
+		if t.preview && r.EnvironmentID == "" {
+			continue
+		}
+		score := 0
+		if r.ServiceID != "" {
+			score += 4
+		}
+		if r.EnvironmentID != "" {
+			score += 2
+		}
+		if r.ProjectID != "" {
+			score++
+		}
+		if score > bestScore {
+			best, bestScore = r, score
+		}
+	}
+	return best
+}
+
+func window(r *store.AlertRule) time.Duration { return time.Duration(r.WindowSeconds) * time.Second }
+
+// observeService covers the kinds whose evidence lives in this process (container events and
+// the orchestrator's health state): after a restart they cannot resolve an incident until a
+// whole window has been watched.
+func (m *Manager) observeService(kind string, r *store.AlertRule, t *target, in roundInput) observation {
+	o := observation{kind: kind, t: t, rule: r}
+	if r == nil || !r.Enabled {
+		return o
+	}
+	w := window(r)
+	switch kind {
+	case KindCrashLoop:
+		exits, _ := m.eventCounts(t.instances, in.now.Add(-w))
+		o.value = float64(exits)
+		o.firing = float64(exits) >= r.Threshold
+	case KindOOM:
+		_, ooms := m.eventCounts(t.instances, in.now.Add(-w))
+		o.value = float64(ooms)
+		o.firing = ooms > 0
+	case KindHealthCheck:
+		if m.cfg.Health == nil {
+			o.unknown = true
+			return o
+		}
+		var worst time.Duration
+		failing := false
+		for _, i := range t.instances {
+			if since, ok := in.unhealthy[i.ID]; ok {
+				failing = true
+				worst = max(worst, in.now.Sub(since))
+			}
+		}
+		o.value = worst.Truncate(time.Second).Seconds()
+		o.firing = worst >= w
+		// A restart (Berth's recovery, Docker, the panel) resets the failing clock but not the
+		// failure: only a target with no failing instance may resolve an open incident.
+		if !o.firing && failing {
+			o.unknown = true
+		}
+	}
+	if !o.firing && in.now.Sub(m.started.UTC()) < w {
+		o.unknown = true
+	}
+	return o
+}
+
+func (m *Manager) observeHTTP(ctx context.Context, os store.OrgStore, r *store.AlertRule, t *target, now time.Time) observation {
+	o := observation{kind: KindHTTP5xx, t: t, rule: r}
+	if r == nil || !r.Enabled {
+		return o
+	}
+	points, err := os.HTTPMetrics(ctx, t.serviceID, t.envID, now.Add(-window(r)), time.Minute)
+	if err != nil {
+		m.cfg.Log.Warn("alert http metrics", "org", os.OrgID(), "service", t.serviceID, "err", err)
+		o.unknown = true
+		return o
+	}
+	var total, errs int64
+	for _, p := range points {
+		for code, n := range p.Statuses {
+			total += n
+			if code >= 500 {
+				errs += n
+			}
+		}
+	}
+	if total > 0 {
+		o.value = float64(errs) * 100 / float64(total)
+	}
+	// Too few requests is not evidence either way for a rising rate; it does end an
+	// incident, so an idle service never stays firing.
+	o.firing = total >= int64(max(r.MinRequests, 1)) && o.value > r.Threshold
+	return o
+}
+
+// observeResources reads the minute metrics of every watched instance in one query. An
+// instance is over the threshold when every point of the window is, and the window has
+// enough points (metrics arrive a minute late and gaps happen).
+func (m *Manager) observeResources(ctx context.Context, os store.OrgStore, rules []store.AlertRule, targets []*target, now time.Time) []observation {
+	type pair struct {
+		t    *target
+		kind string
+		r    *store.AlertRule
+	}
+	var pairs []pair
+	var ids []string
+	longest := time.Duration(0)
+	for _, t := range targets {
+		watched := false
+		for _, kind := range []string{KindCPU, KindMemory} {
+			r := resolve(rules, kind, t)
+			pairs = append(pairs, pair{t, kind, r})
+			if r != nil && r.Enabled {
+				watched = true
+				longest = max(longest, window(r))
+			}
+		}
+		if watched {
+			for _, i := range t.instances {
+				ids = append(ids, i.ID)
+			}
+		}
+	}
+	byInstance := map[string][]store.MetricPoint{}
+	var loadErr error
+	if len(ids) > 0 {
+		points, err := os.Metrics(ctx, ids, now.Add(-longest))
+		if err != nil {
+			m.cfg.Log.Warn("alert resource metrics", "org", os.OrgID(), "err", err)
+			loadErr = err
+		}
+		for _, p := range points {
+			byInstance[p.InstanceID] = append(byInstance[p.InstanceID], p)
+		}
+	}
+	out := make([]observation, 0, len(pairs))
+	for _, p := range pairs {
+		o := observation{kind: p.kind, t: p.t, rule: p.r}
+		if p.r == nil || !p.r.Enabled {
+			out = append(out, o)
+			continue
+		}
+		if loadErr != nil {
+			o.unknown = true
+			out = append(out, o)
+			continue
+		}
+		w := window(p.r)
+		need := max(1, int(w/time.Minute)*6/10)
+		measured := false
+		for _, i := range p.t.instances {
+			limit := 0
+			if i.Resources != nil {
+				limit = i.Resources.CPUMilli
+				if p.kind == KindMemory {
+					limit = i.Resources.MemoryMB
+				}
+			}
+			if limit <= 0 {
+				continue // no limit: no share of it to watch
+			}
+			n, low := 0, -1.0
+			for _, pt := range byInstance[i.ID] {
+				if !pt.At.After(now.Add(-w)) {
+					continue
+				}
+				v := float64(pt.CPUMilli)
+				if p.kind == KindMemory {
+					v = float64(pt.MemoryMB)
+				}
+				pct := v * 100 / float64(limit)
+				if low < 0 || pct < low {
+					low = pct
+				}
+				n++
+			}
+			if n >= need {
+				measured = true
+			}
+			if n >= need && low > p.r.Threshold && low > o.value {
+				o.firing, o.value = true, low
+			} else if !o.firing && low > o.value {
+				o.value = low
+			}
+		}
+		// Missing metrics (a stalled agent, a gap) say nothing: never resolve on them.
+		if !o.firing && !measured {
+			o.unknown = true
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+func (m *Manager) observeNodes(rules []store.AlertRule, nodes []core.Node) []observation {
+	var out []observation
+	for _, n := range nodes {
+		name := n.Name
+		if name == "" {
+			name = n.ID
+		}
+		t := &target{key: "node:" + n.ID, name: name, nodeID: n.ID}
+		o := observation{kind: KindNodeDisk, t: t, rule: resolve(rules, KindNodeDisk, t)}
+		if o.rule != nil && o.rule.Enabled {
+			pct, ok := 0.0, false
+			if m.cfg.NodeDisk != nil && n.Status == core.NodeOnline {
+				pct, ok = m.cfg.NodeDisk(n.ID)
+			}
+			if !ok {
+				o.unknown = true
+			} else {
+				o.value, o.firing = pct, pct > o.rule.Threshold
+			}
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+// reconcile moves each (kind, target) through ok -> firing (notify) -> resolved (notify),
+// with an optional reminder while it keeps firing. Incidents whose rule was disabled or whose
+// target is gone are closed without a notice.
+func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string, obs []observation, open []store.AlertIncident, now time.Time) error {
+	byKey := map[string]*store.AlertIncident{}
+	for i := range open {
+		byKey[open[i].Kind+"|"+open[i].TargetKey] = &open[i]
+	}
+	seen := map[string]bool{}
+	var errs []error
+	for _, o := range obs {
+		k := o.kind + "|" + o.t.key
+		seen[k] = true
+		inc := byKey[k]
+		switch {
+		case o.rule == nil || !o.rule.Enabled:
+			if inc != nil {
+				errs = append(errs, m.close(ctx, os, inc, now, o.value))
+			}
+		case o.unknown:
+		case o.firing && inc == nil:
+			inc = &store.AlertIncident{RuleID: o.rule.ID, Kind: o.kind, TargetKey: o.t.key, TargetName: o.t.name, ProjectID: o.t.projectID,
+				ServiceID: o.t.serviceID, EnvironmentID: o.t.envID, NodeID: o.t.nodeID, MonitorID: o.t.monID, State: store.IncidentFiring,
+				StartedAt: now, NotifiedAt: now, Value: o.value, Threshold: o.rule.Threshold}
+			if err := os.PutAlertIncident(ctx, inc); err != nil {
+				errs = append(errs, err)
+				continue // not stored: notifying now could repeat after a restart
+			}
+			m.notify(orgID, o, inc, notify.StateFiring)
+		case o.firing:
+			state := ""
+			if o.rule.RepeatSeconds > 0 && now.Sub(inc.NotifiedAt) >= time.Duration(o.rule.RepeatSeconds)*time.Second {
+				state, inc.NotifiedAt = notify.StateReminder, now
+			}
+			inc.Value, inc.RuleID, inc.Threshold, inc.TargetName = o.value, o.rule.ID, o.rule.Threshold, o.t.name
+			if err := os.PutAlertIncident(ctx, inc); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if state != "" {
+				m.notify(orgID, o, inc, state)
+			}
+		case inc != nil:
+			if err := m.close(ctx, os, inc, now, o.value); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			m.notify(orgID, o, inc, notify.StateResolved)
+		}
+	}
+	for k, inc := range byKey {
+		if !seen[k] {
+			errs = append(errs, m.close(ctx, os, inc, now, inc.Value))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m *Manager) close(ctx context.Context, os store.OrgStore, inc *store.AlertIncident, now time.Time, value float64) error {
+	inc.State, inc.ResolvedAt, inc.Value = store.IncidentResolved, now, value
+	return os.PutAlertIncident(ctx, inc)
+}
+
+func (m *Manager) notify(orgID string, o observation, inc *store.AlertIncident, state string) {
+	e := notify.Event{Kind: Event(o.kind), OrgID: orgID, Project: o.t.project, Service: o.t.service, ServiceID: o.t.serviceID,
+		Environment: o.t.env, State: state, Value: o.value, Threshold: o.rule.Threshold, Window: window(o.rule),
+		IncidentID: inc.ID, RuleID: o.rule.ID}
+	switch o.kind {
+	case KindCrashLoop:
+		e.Count = int(o.value)
+	case KindNodeDisk:
+		e.Node = o.t.name
+	case KindUptime:
+		e.Monitor, e.Hostname = o.t.monitor, o.t.host
+	}
+	m.cfg.Log.Info("alert", "org", orgID, "kind", o.kind, "target", o.t.key, "state", state, "incident", inc.ID)
+	m.cfg.Notify(e)
+}
+
+// hostOf is a URL's host for messages: never its path or query, which may carry a token.
+func hostOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}

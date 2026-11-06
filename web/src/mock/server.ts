@@ -4,11 +4,15 @@ import { installEdgeCacheMock } from './edge-cache'
 import { installEdgeOverviewMock } from './edge-overview'
 import { installWAFMock } from './waf'
 import { installMoeMock } from './moe'
+import { installLogHistoryMock } from './log-history'
+import { installAlertsMock } from './alerts'
 import { hasDatabaseMembers, isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
+import { CHAT_URL_EXAMPLE, isChatKind, signedChatKind, validBotSecret, validChatUrl } from '@/lib/notify'
 import { installNodeCleanupMock } from './node-cleanup'
 import { installAccountsMock } from './accounts'
 import { installCliAuthMock } from './cli-auth'
+import { installSecurityMock, markFreshAuth } from './security'
 import { installWorkerMock } from './worker'
 import { blogAppFiles } from './worker-app'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
@@ -19,7 +23,7 @@ import { d2Enabled, enableD2, installD2Mock } from './d2'
 import { certificateRecords } from './certificates'
 import { nodeMemoryAt, nodeMemorySeries } from './node-memory'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
-import type { Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
+import type { ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
 import { nextRuns, parseSchedule } from '@/lib/cron'
 import { isValidPanelBackend, MAX_PANEL_BACKENDS } from '@/lib/panel-backends'
@@ -105,11 +109,26 @@ installAnalyticsMock({ on, json, err })
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installAccountsMock(on, platformAdmin)
 installCliAuthMock(on, platformAdmin, ME)
+installSecurityMock({
+  on, flag, admin: () => platformAdmin, user: () => F.users[0]!,
+  signIn: () => {
+    loggedIn = true
+    document.cookie = 'berth_csrf=mock-csrf; path=/'
+    sessionStorage.setItem('berth_mock', 'in')
+  },
+})
 installGeoMock(on, flag)
 installEdgeCacheMock(on, () => platformAdmin)
 installEdgeOverviewMock(on, () => platformAdmin)
 installWAFMock(on, flag)
 installMoeMock(on)
+installLogHistoryMock({
+  on, json, err, flag,
+  instances: () => F.instances,
+  deployments: () => F.deployments,
+  projectIds: () => F.projects.map((p) => p.id),
+})
+installAlertsMock({ on, json, err, role: () => roleOverride, flag })
 
 let idSeq = 1000
 const rid = (p: string) => `${p}_${(idSeq++).toString(36)}${Math.random().toString(36).slice(2, 10)}`
@@ -131,6 +150,7 @@ on('POST', '/setup', (_m, b) => {
 on('POST', '/auth/login', (_m, b) => {
   if (b.password !== 'berth1234' && b.password !== 'password') return err(401, 'unauthorized', 'bad credentials')
   loggedIn = true
+  markFreshAuth()
   document.cookie = 'berth_csrf=mock-csrf; path=/'
   sessionStorage.setItem('berth_mock', 'in')
   return json(200, { user: F.users[0] })
@@ -2904,10 +2924,17 @@ on('PUT', '/orgs/:org/notifications', (_m, b) => {
     if (it.kind === 'webhook' && !old && (!it.url || (it.signing_secret ?? '').length < 16))
       return err(422, 'invalid', 'webhook channels need a url and a signing_secret of at least 16 characters', `items[${i}].signing_secret`)
     if ((it.url ?? '').startsWith('http://')) return err(422, 'invalid', 'url must be https', `items[${i}].url`)
+    if (isChatKind(it.kind as ChannelKind)) {
+      const kind = it.kind as ChatChannelKind
+      if ((!old || it.url !== undefined) && !validChatUrl(kind, it.url ?? ''))
+        return err(422, 'invalid', `${kind} channels need the bot webhook url: ${CHAT_URL_EXAMPLE[kind]}`, `items[${i}].url`)
+      if (signedChatKind(kind) && it.signing_secret && !validBotSecret(it.signing_secret))
+        return err(422, 'invalid', "signing_secret must be the bot's signing secret (8-256 characters, no spaces)", `items[${i}].signing_secret`)
+    }
     const secret = it.url ?? it.bot_token
     out.push({
       id: old?.id ?? rid('nch'),
-      kind: it.kind as 'webhook',
+      kind: it.kind as ChannelKind,
       target: it.target,
       secret_last4: secret ? secret.slice(-4) : old?.secret_last4,
       events: it.events ?? [],
@@ -2970,7 +2997,7 @@ export async function mockFetch(input: string, init: RequestInit): Promise<Respo
   if (/\/(http-metrics|metrics)$/.test(path) && flag('metricdelay', '') === 'slow')
     await new Promise((r) => setTimeout(r, 1800))
   await new Promise((r) => setTimeout(r, 120 + Math.random() * 200))
-  const open = path === '/setup' || path === '/auth/login' || path === '/auth/registration'
+  const open = path === '/setup' || path === '/auth/login' || path === '/auth/registration' || path === '/auth/methods' || path.startsWith('/auth/passkey/')
   if (!open && !loggedIn) return err(401, 'unauthorized', 'not signed in')
   if (method !== 'GET' && !open && !new Headers(init.headers).has('X-Berth-CSRF'))
     return err(403, 'forbidden', 'missing CSRF header')

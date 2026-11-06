@@ -29,7 +29,9 @@ func (s *systemStore) PutPasswordReset(ctx context.Context, userID string, hash 
 	return mapErr(err, "password reset")
 }
 
-// The token consumption, password change and session revocation commit together.
+// The token consumption, password change and session revocation commit together. A reset is
+// account recovery: whoever held the account may have added a passkey or linked their own
+// SSO identity, so those go too and the user adds them again.
 func (s *systemStore) ResetPassword(ctx context.Context, tokenHash []byte, passwordHash string, at time.Time) (string, error) {
 	var userID string
 	err := s.d.atomic(ctx, func(d *DB) error {
@@ -45,8 +47,18 @@ func (s *systemStore) ResetPassword(ctx context.Context, tokenHash []byte, passw
 		if err := revokeUserOAuthGrants(ctx, d, userID, at); err != nil {
 			return err
 		}
-		_, err := d.q.ExecContext(ctx, `DELETE FROM password_resets WHERE user_id=?`, userID)
-		return err
+		for _, q := range []string{
+			`DELETE FROM passkeys WHERE user_id=?`,
+			`DELETE FROM webauthn_handles WHERE user_id=?`,
+			`DELETE FROM sso_identities WHERE user_id=?`,
+			`DELETE FROM auth_flows WHERE user_id=?`,
+			`DELETE FROM password_resets WHERE user_id=?`,
+		} {
+			if _, err := d.q.ExecContext(ctx, q, userID); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return userID, err
 }

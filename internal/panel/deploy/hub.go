@@ -14,6 +14,8 @@ type hub struct {
 	subs map[string]map[chan core.DeployUpdate]struct{} // org|deployment
 	// onStatus is the StatusHook (P1 GitHub feedback); it must not block.
 	onStatus func(orgID, depID string, st core.DeployStatus)
+	// onBuildLog receives every (redacted) deployment log chunk (log drains); it must not block.
+	onBuildLog func(orgID, depID string, data []byte)
 }
 
 func newHub() *hub { return &hub{subs: map[string]map[chan core.DeployUpdate]struct{}{}} }
@@ -53,6 +55,9 @@ func (h *hub) publish(orgID, depID string, u core.DeployUpdate) {
 	defer h.mu.Unlock()
 	if u.Status != "" && h.onStatus != nil {
 		h.onStatus(orgID, depID, u.Status)
+	}
+	if len(u.BuildLog) > 0 && h.onBuildLog != nil {
+		h.onBuildLog(orgID, depID, u.BuildLog)
 	}
 	for ch := range h.subs[k] {
 		select {

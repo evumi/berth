@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/alerts"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/cron"
@@ -26,6 +28,7 @@ import (
 	quotapkg "github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
+	"github.com/evumi/berth/internal/panel/uptime"
 	"github.com/evumi/berth/internal/testutil/dbtemplate"
 )
 
@@ -198,6 +201,10 @@ func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 	capMgr := &capabilities.Manager{Store: db, Box: box}
 	d.Capabilities, d.Queues = capMgr, capMgr
 	d.D2 = &d2.Manager{Store: db, Databases: &databases.Manager{Store: db, Secrets: box}}
+	d.Alerts = alerts.New(alerts.Config{Store: db})
+	d.Uptime = uptime.New(uptime.Config{Store: db, Lookup: func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil // never the network in tests
+	}})
 	for _, o := range opts {
 		o(&d)
 	}

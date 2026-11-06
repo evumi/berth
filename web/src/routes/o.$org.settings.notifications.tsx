@@ -3,11 +3,11 @@ import { NotificationMoeSettings } from '@/components/moe-settings'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { BellRing, Mail, MessageSquare, Pencil, Plus, Send, Trash2, Webhook, type LucideIcon } from 'lucide-react'
+import { BellRing, Bird, BotMessageSquare, Mail, MessageSquare, MessagesSquare, Pencil, Plus, Send, Trash2, Webhook, Zap, type LucideIcon } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { NOTIFY_EVENTS, type ChannelInput, type ChannelKind, type NotificationChannel, type NotificationSettings } from '@/lib/types'
-import { StaleSettingsError, sameNotifySettings } from '@/lib/notify'
+import { CHAT_KINDS, CHAT_URL_EXAMPLE, StaleSettingsError, isChatKind, sameNotifySettings, signedChatKind, validBotSecret, validChatUrl } from '@/lib/notify'
 import { secretInputProps } from '@/lib/form'
 import { cn } from '@/lib/utils'
 import { errorText, useT } from '@/i18n'
@@ -28,8 +28,17 @@ export const Route = createFileRoute('/o/$org/settings/notifications')({
   component: NotificationsPage,
 })
 
-const KINDS: ChannelKind[] = ['webhook', 'slack', 'telegram', 'email']
-const KIND_ICON: Record<ChannelKind, LucideIcon> = { webhook: Webhook, slack: MessageSquare, telegram: Send, email: Mail }
+const KINDS: ChannelKind[] = ['webhook', 'slack', 'telegram', 'email', ...CHAT_KINDS]
+const KIND_ICON: Record<ChannelKind, LucideIcon> = {
+  webhook: Webhook,
+  slack: MessageSquare,
+  telegram: Send,
+  email: Mail,
+  discord: MessagesSquare,
+  feishu: Bird,
+  dingtalk: Zap,
+  wecom: BotMessageSquare,
+}
 
 /** The list as PUT expects it: existing channels by id, secrets omitted (kept server side). */
 function asInputs(items: NotificationChannel[]): ChannelInput[] {
@@ -278,7 +287,11 @@ function ChannelDialog({
   const editing = !!channel
   const kept = (last4?: string) => (editing && last4 ? t.notify.keepSecret(last4) : undefined)
 
+  const chat = isChatKind(kind) ? kind : null
+  const chatUrlBad = !!chat && !!url.trim() && !validChatUrl(chat, url)
+  const botSigningBad = signedChatKind(kind) && !!signing && !validBotSecret(signing)
   const missing =
+    (chat && ((!editing && !url.trim()) || chatUrlBad || botSigningBad)) ||
     (kind === 'webhook' && !editing && (!url.trim() || signing.length < 16)) ||
     (kind === 'webhook' && signing && signing.length < 16) ||
     (kind === 'slack' && !editing && !url.trim()) ||
@@ -293,8 +306,8 @@ function ChannelDialog({
       kind,
       events,
       target: kind === 'telegram' || kind === 'email' ? target.trim() : undefined,
-      ...(url.trim() && (kind === 'webhook' || kind === 'slack') ? { url: url.trim() } : {}),
-      ...(signing && kind === 'webhook' ? { signing_secret: signing } : {}),
+      ...(url.trim() && (kind === 'webhook' || kind === 'slack' || chat) ? { url: url.trim() } : {}),
+      ...(signing && (kind === 'webhook' || signedChatKind(kind)) ? { signing_secret: signing } : {}),
       ...(token.trim() && kind === 'telegram' ? { bot_token: token.trim() } : {}),
     }
     try {
@@ -334,7 +347,11 @@ function ChannelDialog({
                     type="button"
                     role="radio"
                     aria-checked={on}
-                    onClick={() => setKind(k)}
+                    onClick={() => {
+                      // A URL or secret typed for another kind would not fit this one.
+                      if (k !== kind) (setUrl(''), setSigning(''))
+                      setKind(k)
+                    }}
                     className={cn(
                       'flex items-center gap-2 rounded-lg border border-border-light bg-surface-medium p-2.5 text-left sm:flex-col sm:items-start sm:p-3 transition-colors hover:bg-fill-weak',
                       on && 'border-primary bg-fill-weak shadow-[inset_0_0_0_1px_var(--primary)]',
@@ -377,6 +394,43 @@ function ChannelDialog({
                 </Button>
               </div>
             </Field>
+          )}
+          {chat && (
+            <>
+              <Field
+                label={t.notify.fields[`${chat}Url`]}
+                htmlFor="n-url"
+                hint={chatUrlBad ? undefined : kept(channel?.secret_last4) ?? t.notify[`${chat}Hint`]}
+                error={chatUrlBad ? t.notify.chatUrlInvalid(CHAT_URL_EXAMPLE[chat]) : undefined}
+              >
+                <Input
+                  id="n-url"
+                  inputMode="url"
+                  {...secretInputProps}
+                  placeholder={CHAT_URL_EXAMPLE[chat]}
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  className="font-mono"
+                />
+              </Field>
+              {(chat === 'feishu' || chat === 'dingtalk') && (
+                <Field
+                  label={t.notify.fields.botSigning}
+                  htmlFor="n-bot-sign"
+                  hint={botSigningBad ? undefined : editing ? t.notify.keepBotSigning : t.notify[`${chat}SigningHint`]}
+                  error={botSigningBad ? t.notify.botSigningInvalid : undefined}
+                >
+                  <Input
+                    id="n-bot-sign"
+                    {...secretInputProps}
+                    value={signing}
+                    onChange={(e) => setSigning(e.target.value)}
+                    className="font-mono"
+                    placeholder={chat === 'dingtalk' ? 'SEC…' : undefined}
+                  />
+                </Field>
+              )}
+            </>
           )}
           {kind === 'telegram' && (
             <>

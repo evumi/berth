@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { NotificationSettings } from './types'
-import { sameNotifySettings } from './notify'
+import { CHAT_URL_EXAMPLE, isChatKind, sameNotifySettings, signedChatKind, validBotSecret, validChatUrl } from './notify'
 
 const base: NotificationSettings = {
   language: 'zh',
@@ -28,5 +28,55 @@ describe('sameNotifySettings', () => {
     const b = clone()
     mutate(b)
     expect(sameNotifySettings(base, b)).toBe(false)
+  })
+})
+
+describe('validChatUrl', () => {
+  it.each([
+    ['discord', 'https://discord.com/api/webhooks/123/tok-ABCD'],
+    ['discord', 'https://discordapp.com/api/webhooks/123/tok'],
+    ['discord', 'https://discord.com/api/v10/webhooks/123/tok?thread_id=9'],
+    ['feishu', 'https://open.feishu.cn/open-apis/bot/v2/hook/abc-123'],
+    ['feishu', 'https://open.larksuite.com/open-apis/bot/v2/hook/abc'],
+    ['dingtalk', 'https://oapi.dingtalk.com/robot/send?access_token=abc'],
+    ['wecom', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc'],
+  ] as const)('%s accepts %s', (kind, url) => {
+    expect(validChatUrl(kind, url)).toBe(true)
+  })
+  it.each([
+    ['discord', 'http://discord.com/api/webhooks/123/tok'],
+    ['discord', 'https://discord.com.evil.example/api/webhooks/123/tok'],
+    ['discord', 'https://u:p@discord.com/api/webhooks/123/tok'],
+    ['discord', 'https://discord.com:8443/api/webhooks/123/tok'],
+    ['discord', 'https://discord.com/api/webhooks/123'],
+    ['discord', 'https://discord.com/api/webhooks/123/tok?wait=true'],
+    ['discord', 'not a url'],
+    ['feishu', 'https://open.feishu.cn/open-apis/bot/v2/hook/'],
+    ['feishu', 'https://oapi.dingtalk.com/robot/send?access_token=abc'],
+    ['dingtalk', 'https://oapi.dingtalk.com/robot/send'],
+    ['dingtalk', 'https://oapi.dingtalk.com/robot/send?access_token=abc&sign=x'],
+    ['wecom', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc#x'],
+    ['wecom', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?token=abc'],
+  ] as const)('%s rejects %s', (kind, url) => {
+    expect(validChatUrl(kind, url)).toBe(false)
+  })
+  it('examples name the right host', () => {
+    for (const ex of Object.values(CHAT_URL_EXAMPLE)) expect(ex).toMatch(/^https:\/\//)
+    expect(CHAT_URL_EXAMPLE.wecom).toContain('qyapi.weixin.qq.com')
+  })
+})
+
+describe('chat kind helpers', () => {
+  it('classifies kinds', () => {
+    expect(isChatKind('discord')).toBe(true)
+    expect(isChatKind('slack')).toBe(false)
+    expect(signedChatKind('feishu') && signedChatKind('dingtalk')).toBe(true)
+    expect(signedChatKind('wecom') || signedChatKind('webhook')).toBe(false)
+  })
+  it('checks bot signing secrets', () => {
+    expect(validBotSecret('SEC0123456789')).toBe(true)
+    expect(validBotSecret('short')).toBe(false)
+    expect(validBotSecret('has a space')).toBe(false)
+    expect(validBotSecret('x'.repeat(257))).toBe(false)
   })
 })

@@ -280,6 +280,26 @@ test('notifications: a save refetches first and stops when someone else changed 
   }
 })
 
+test('notifications: a Feishu bot channel checks its URL and sends the signing secret', async ({ page }) => {
+  await page.goto(`${ORG}/settings/notifications`)
+  await page.getByRole('button', { name: '添加渠道' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('radio', { name: zh.notify.kinds.feishu }).click()
+  const url = dialog.getByLabel(zh.notify.fields.feishuUrl)
+  await expect(url).toHaveAttribute('autocomplete', 'new-password')
+  await url.fill('https://oapi.dingtalk.com/robot/send?access_token=abc')
+  await expect(dialog.getByText('这不像机器人的 Webhook 地址', { exact: false })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: zh.common.save })).toBeDisabled()
+  await url.fill('https://open.feishu.cn/open-apis/bot/v2/hook/3f0c-feishu-token')
+  await dialog.getByLabel(zh.notify.fields.botSigning).fill('feishu-signing-secret')
+  await dialog.getByRole('button', { name: zh.common.save }).click()
+  await expect.poll(async () => (await writes(page, 'PUT', /\/notifications$/)).length).toBe(1)
+  const put = (await writes(page, 'PUT', /\/notifications$/))[0]!
+  const added = put.body.items.at(-1)
+  expect(added).toMatchObject({ kind: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/3f0c-feishu-token', signing_secret: 'feishu-signing-secret' })
+  await expect(page.getByText('••••oken')).toBeVisible()
+})
+
 test('backup storage: the secret key input keeps password managers out', async ({ page }) => {
   await page.goto(`${ORG}/settings/backups`)
   const sk = page.locator('#bt-sk')

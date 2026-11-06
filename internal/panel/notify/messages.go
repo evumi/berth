@@ -3,6 +3,7 @@ package notify
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Event kinds. Channels subscribe to a subset; an empty subscription means all.
@@ -14,10 +15,27 @@ const (
 	CertFailed         = "certificate.failed"
 	NodeOffline        = "node.offline"
 	BackupFailed       = "backup.failed"
+	// Alert rules (internal/panel/alerts). ContainerCrashLoop above is one of them too. Each
+	// is sent when the incident starts and when it resolves (Event.State).
+	ContainerOOM      = "container.oom"
+	HealthFailing     = "service.health_failing"
+	HTTPErrors        = "service.http_errors"
+	ServiceCPUHigh    = "service.cpu_high"
+	ServiceMemoryHigh = "service.memory_high"
+	NodeDiskHigh      = "node.disk_high"
+	UptimeDown        = "uptime.down"
+)
+
+// Alert states of Event.State.
+const (
+	StateFiring   = "firing"
+	StateResolved = "resolved"
+	StateReminder = "reminder"
 )
 
 // Kinds lists every event kind.
-var Kinds = []string{DeploymentFailed, DeploymentLive, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed}
+var Kinds = []string{DeploymentFailed, DeploymentLive, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed,
+	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown}
 
 // ValidKind reports whether k is an event kind.
 func ValidKind(k string) bool {
@@ -45,6 +63,15 @@ type Event struct {
 	Days         int    // certificate.expiring
 	Count        int    // container.crash_loop: exits in the window
 	Detail       string // reason, already scrubbed
+	// Alerts: the incident's state, the observed value against the rule's threshold over its
+	// window, and for uptime.down the monitor's name (Hostname is its URL's host).
+	State      string
+	Value      float64
+	Threshold  float64
+	Window     time.Duration
+	Monitor    string
+	IncidentID string
+	RuleID     string
 }
 
 // Render returns a title and a plain-language text in lang ("zh" or "en").
@@ -74,14 +101,6 @@ func Render(lang string, e Event) (title, text string) {
 		} else {
 			title = fmt.Sprintf("Deployment live: %s (%s)", where, env)
 			text = fmt.Sprintf("Deployment %s of %s in %s is live.", e.DeploymentID, where, env)
-		}
-	case ContainerCrashLoop:
-		if zh {
-			title = fmt.Sprintf("容器反复崩溃：%s（%s）", where, env)
-			text = fmt.Sprintf("服务 %s 在 %s 环境的一个实例 5 分钟内退出了 %d 次，请查看日志。", where, env, e.Count)
-		} else {
-			title = fmt.Sprintf("Container crash loop: %s (%s)", where, env)
-			text = fmt.Sprintf("An instance of %s in %s exited %d times in 5 minutes. Check its logs.", where, env, e.Count)
 		}
 	case CertExpiring:
 		if zh {
@@ -116,7 +135,11 @@ func Render(lang string, e Event) (title, text string) {
 			text = fmt.Sprintf("The backup of database %s in %s failed.", where, env)
 		}
 	default:
-		title, text = e.Kind, e.Kind
+		if t, x, ok := renderAlert(zh, e, where, env); ok {
+			title, text = t, x
+		} else {
+			title, text = e.Kind, e.Kind
+		}
 	}
 	if d := strings.TrimSpace(e.Detail); d != "" {
 		if zh {
@@ -126,4 +149,139 @@ func Render(lang string, e Event) (title, text string) {
 		}
 	}
 	return title, text
+}
+
+// renderAlert words the alert rule events. Firing and reminder messages say what was
+// observed against the threshold; resolved ones say the condition cleared.
+func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bool) {
+	win := duration(zh, e.Window)
+	pct := func(v float64) string { return fmt.Sprintf("%.1f%%", v) }
+	var subject, firing, resolved string // subject in the title, sentences for each state
+	switch e.Kind {
+	case ContainerCrashLoop:
+		n := e.Count
+		if n == 0 {
+			n = int(e.Value)
+		}
+		if zh {
+			subject = fmt.Sprintf("容器反复崩溃：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境的实例 %s内退出了 %d 次（阈值 %d 次），请查看日志。", where, env, win, n, int(e.Threshold))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境已有 %s没有反复崩溃。", where, env, win)
+		} else {
+			subject = fmt.Sprintf("Container crash loop: %s (%s)", where, env)
+			firing = fmt.Sprintf("Instances of %s in %s exited %d times in %s (threshold %d). Check its logs.", where, env, n, win, int(e.Threshold))
+			resolved = fmt.Sprintf("%s in %s has not crashed repeatedly for %s.", where, env, win)
+		}
+	case ContainerOOM:
+		if zh {
+			subject = fmt.Sprintf("内存不足被终止：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境的实例达到容器内存上限，被系统终止（%s内 %d 次）。", where, env, win, int(e.Value))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境 %s内没有再因内存不足被终止。", where, env, win)
+		} else {
+			subject = fmt.Sprintf("Out of memory: %s (%s)", where, env)
+			firing = fmt.Sprintf("An instance of %s in %s hit its container memory limit and was killed (%d times in %s).", where, env, int(e.Value), win)
+			resolved = fmt.Sprintf("%s in %s has not been killed for running out of memory in %s.", where, env, win)
+		}
+	case HealthFailing:
+		if zh {
+			subject = fmt.Sprintf("健康检查持续失败：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境的实例健康检查已连续失败 %s。", where, env, duration(zh, time.Duration(e.Value*float64(time.Second))))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境的健康检查已恢复正常。", where, env)
+		} else {
+			subject = fmt.Sprintf("Health checks failing: %s (%s)", where, env)
+			firing = fmt.Sprintf("An instance of %s in %s has failed its health checks for %s.", where, env, duration(zh, time.Duration(e.Value*float64(time.Second))))
+			resolved = fmt.Sprintf("Health checks of %s in %s pass again.", where, env)
+		}
+	case HTTPErrors:
+		if zh {
+			subject = fmt.Sprintf("5xx 错误率过高：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境最近 %s的 5xx 响应占 %s（阈值 %s）。", where, env, win, pct(e.Value), pct(e.Threshold))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境的 5xx 错误率已回落到 %s。", where, env, pct(e.Value))
+		} else {
+			subject = fmt.Sprintf("High 5xx rate: %s (%s)", where, env)
+			firing = fmt.Sprintf("%s of the responses of %s in %s over the last %s were 5xx (threshold %s).", pct(e.Value), where, env, win, pct(e.Threshold))
+			resolved = fmt.Sprintf("The 5xx rate of %s in %s is back to %s.", where, env, pct(e.Value))
+		}
+	case ServiceCPUHigh, ServiceMemoryHigh:
+		res, resEn := "CPU", "CPU"
+		if e.Kind == ServiceMemoryHigh {
+			res, resEn = "内存", "Memory"
+		}
+		if zh {
+			subject = fmt.Sprintf("%s使用率过高：%s（%s）", res, where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境的实例 %s内%s使用率持续在上限的 %s 以上（当前 %s）。", where, env, win, res, pct(e.Threshold), pct(e.Value))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境的%s使用率已回落。", where, env, res)
+		} else {
+			subject = fmt.Sprintf("%s high: %s (%s)", resEn, where, env)
+			firing = fmt.Sprintf("An instance of %s in %s used more than %s of its %s limit for %s (now %s).", where, env, pct(e.Threshold), strings.ToLower(resEn), win, pct(e.Value))
+			resolved = fmt.Sprintf("%s use of %s in %s is back below the threshold.", resEn, where, env)
+		}
+	case NodeDiskHigh:
+		if zh {
+			subject = "节点磁盘空间不足：" + e.Node
+			firing = fmt.Sprintf("节点 %s 的数据磁盘已使用 %s（阈值 %s），请清理或扩容。", e.Node, pct(e.Value), pct(e.Threshold))
+			resolved = fmt.Sprintf("节点 %s 的磁盘使用率已回落到 %s。", e.Node, pct(e.Value))
+		} else {
+			subject = "Node disk almost full: " + e.Node
+			firing = fmt.Sprintf("The data disk of node %s is %s full (threshold %s). Free space or grow the disk.", e.Node, pct(e.Value), pct(e.Threshold))
+			resolved = fmt.Sprintf("Disk use of node %s is back to %s.", e.Node, pct(e.Value))
+		}
+	case UptimeDown:
+		name := e.Monitor
+		if name == "" {
+			name = e.Hostname
+		}
+		if zh {
+			subject = "可用性监控失败：" + name
+			firing = fmt.Sprintf("监控 %s（%s）连续 %d 次检查失败。", name, e.Hostname, int(e.Value))
+			resolved = fmt.Sprintf("监控 %s（%s）已恢复访问。", name, e.Hostname)
+		} else {
+			subject = "Uptime check failing: " + name
+			firing = fmt.Sprintf("Monitor %s (%s) failed %d checks in a row.", name, e.Hostname, int(e.Value))
+			resolved = fmt.Sprintf("Monitor %s (%s) is reachable again.", name, e.Hostname)
+		}
+	default:
+		return "", "", false
+	}
+	switch e.State {
+	case StateResolved:
+		if zh {
+			return "已恢复：" + subject, resolved, true
+		}
+		return "Resolved: " + subject, resolved, true
+	case StateReminder:
+		if zh {
+			return "仍未恢复：" + subject, firing, true
+		}
+		return "Still firing: " + subject, firing, true
+	}
+	return subject, firing, true
+}
+
+// duration words a window in whole minutes, or hours when it is a whole number of them.
+func duration(zh bool, d time.Duration) string {
+	if d <= 0 {
+		d = time.Minute
+	}
+	if d >= time.Hour && d%time.Hour == 0 {
+		h := int(d / time.Hour)
+		if zh {
+			return fmt.Sprintf("%d 小时", h)
+		}
+		if h == 1 {
+			return "1 hour"
+		}
+		return fmt.Sprintf("%d hours", h)
+	}
+	m := int((d + 30*time.Second) / time.Minute)
+	if m < 1 {
+		m = 1
+	}
+	if zh {
+		return fmt.Sprintf("%d 分钟", m)
+	}
+	if m == 1 {
+		return "1 minute"
+	}
+	return fmt.Sprintf("%d minutes", m)
 }

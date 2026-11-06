@@ -1042,12 +1042,21 @@ export interface BackupTargetInput {
   retention_days?: number
 }
 
-export type ChannelKind = 'webhook' | 'slack' | 'telegram' | 'email'
+export type ChannelKind = 'webhook' | 'slack' | 'telegram' | 'email' | ChatChannelKind
+/** Chat platform bots: a sealed webhook URL on the platform's own host (docs/API.md). */
+export type ChatChannelKind = 'discord' | 'feishu' | 'dingtalk' | 'wecom'
 
 export const NOTIFY_EVENTS = [
   'deployment.failed',
   'deployment.live',
   'container.crash_loop',
+  'container.oom',
+  'service.health_failing',
+  'service.http_errors',
+  'service.cpu_high',
+  'service.memory_high',
+  'uptime.down',
+  'node.disk_high',
   'certificate.expiring',
   'certificate.failed',
   'node.offline',
@@ -1078,6 +1087,7 @@ export interface ChannelInput {
   events: string[]
   /** Secrets: omitted on an existing channel keeps the stored value. */
   url?: string
+  /** webhook (required), feishu and dingtalk (optional; "" removes it). */
   signing_secret?: string
   bot_token?: string
 }
@@ -1857,3 +1867,146 @@ export interface CliGrant {
   created_at: string
   last_used_at: string | null
 }
+
+// Account security (passkeys, SSO, step-up). WebAuthn binary fields are base64url, no padding.
+export type SsoProviderId = 'google' | 'oidc'
+export interface PasskeyItem {
+  id: string
+  name: string
+  rp_id: string
+  transports: string[]
+  backup_eligible: boolean
+  backup_state: boolean
+  created_at: string
+  last_used_at?: string | null
+}
+export interface SsoIdentity { email: string; created_at: string; last_used_at?: string | null }
+export interface AccountSso { id: SsoProviderId; name: string; enabled: boolean; linked: SsoIdentity | null }
+export interface AccountSecurity {
+  email: string
+  name: string
+  password_set: boolean
+  reauth_until: string | null
+  step_up_window_seconds: number
+  passkeys: { available: boolean; rp_id: string; items: PasskeyItem[] }
+  sso: AccountSso[]
+}
+export interface SignInMethods { passkeys: boolean; sso: { id: SsoProviderId; name: string }[] }
+/** `{publicKey}` exactly as the server sent it; parsed by lib/webauthn. */
+export interface WebAuthnOptions<P = Record<string, unknown>> { publicKey: P; mediation?: 'conditional' }
+export interface WebAuthnFlow<P = Record<string, unknown>> { flow: string; options: WebAuthnOptions<P> }
+export interface SsoProviderView {
+  id: SsoProviderId
+  enabled: boolean
+  issuer: string
+  client_id: string
+  display_name: string
+  scopes: string[] | null
+  secret_set: boolean
+  secret_last4: string
+  updated_at?: string
+}
+export interface PlatformSso { providers: SsoProviderView[]; callback_urls: Partial<Record<SsoProviderId, string>> }
+export interface SsoProviderInput {
+  enabled: boolean
+  client_id: string
+  /** Omit to keep the saved secret; "" clears it. */
+  client_secret?: string
+  issuer?: string
+  display_name?: string
+  scopes?: string[]
+}
+
+// ---------- Runtime log history and log drains (docs/API.md "Logs search", "Log drains") ----------
+
+export interface LogRetention {
+  enabled: boolean
+  days: number
+  service_max_bytes: number
+  org_max_bytes: number
+}
+
+export type LogStream = 'stdout' | 'stderr'
+/** `[start, end)` in UTF-16 code units (JS string indexes). */
+export type LogMatch = [number, number]
+
+export interface RuntimeLogHit {
+  id: number
+  at: string
+  service_id: string
+  environment_id: string
+  deployment_id: string
+  instance_id: string
+  node_id: string
+  stderr: boolean
+  stream: LogStream
+  line: string
+  /** Written by the panel itself (e.g. a dropped-lines notice), never by the container. */
+  system: boolean
+  matches?: LogMatch[]
+}
+
+export interface BuildLogHit {
+  deployment_id: string
+  line_no: number
+  at: string
+  line: string
+  matches?: LogMatch[]
+}
+
+export interface LogSearchPage<T> {
+  items: T[]
+  next: string
+  scanned: number
+  partial: boolean
+  retention_days: number
+}
+
+export interface LogContext {
+  items: RuntimeLogHit[]
+  anchor: number
+}
+
+export type LogDrainProtocol = 'http' | 'grpc'
+export type LogDrainErrorClass =
+  | 'blocked' | 'dns' | 'tls' | 'timeout' | 'network' | 'auth' | 'rate_limited'
+  | 'unavailable' | 'rejected' | 'server_error' | 'partial'
+
+export interface LogDrainStatus {
+  /** Absent when never (the client maps Go's zero time to undefined). */
+  last_success_at?: string
+  last_error_at?: string
+  last_error_class?: LogDrainErrorClass | ''
+  sent: number
+  dropped: number
+  failed: number
+  queued: number
+}
+
+export interface LogDrain {
+  id: string
+  name: string
+  protocol: LogDrainProtocol
+  endpoint: string
+  headers: { name: string; last4: string }[]
+  project_ids: string[]
+  include_build_logs: boolean
+  enabled: boolean
+  created_by?: string
+  created_at?: string
+  updated_at?: string
+  status: LogDrainStatus
+}
+
+export interface LogDrainInput {
+  name: string
+  protocol: LogDrainProtocol
+  endpoint: string
+  /** On update a header without `value` keeps its saved value. */
+  headers: { name: string; value?: string }[]
+  project_ids: string[]
+  include_build_logs: boolean
+  enabled?: boolean
+}
+
+export type LogDrainTestResult = { ok: true } | { ok: false; error_class: LogDrainErrorClass; status_code?: number }

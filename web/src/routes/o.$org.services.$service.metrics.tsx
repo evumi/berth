@@ -13,6 +13,7 @@ import type { InstanceMetrics } from '@/lib/types'
 import { fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
 import { useLang, useT, type Lang } from '@/i18n'
 import { useServiceEnv } from '@/components/service-ctx'
+import { ServiceUptimeCard } from '@/components/uptime'
 import { Segmented } from '@/components/common'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -68,6 +69,7 @@ function MetricsTab() {
         />
       </div>
       {hasHTTPIngress && <HTTPMetricsSection org={org} service={svc.id} environment={env.id} since={since} />}
+      {!isDatabase && <ServiceUptimeCard org={org} service={svc.id} environment={env.id} />}
       {m.isPending ? (
         <div className="grid gap-3 lg:grid-cols-2">
           {[0, 1, 2].map((i) => (

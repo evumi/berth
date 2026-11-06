@@ -27,6 +27,7 @@ import (
 	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/sso"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/templates"
 	"github.com/go-chi/chi/v5"
@@ -52,8 +53,12 @@ type Deps struct {
 	Secrets        Secrets
 	Deploys        core.DeployNotifier
 	Logs           core.LogSource
-	Nodes          core.NodeAdmin
-	Drainer        NodeDrainer
+	// RuntimeLogs is the stored runtime log history (logs/search). Nil: 503.
+	RuntimeLogs RuntimeLogHistory
+	// LogDrains manages OTLP log drains. Nil: 503.
+	LogDrains LogDrains
+	Nodes     core.NodeAdmin
+	Drainer   NodeDrainer
 	// PanelEndpoints: nil hides the agent endpoint list (503).
 	PanelEndpoints PanelEndpoints
 	// NodeControl reports which path each node's live control stream uses (agentsrv.Registry).
@@ -168,6 +173,12 @@ type Deps struct {
 	Queues Queues
 	// Cron is the project Cron manager (cron.go). Nil: 503.
 	Cron Cron
+	// Alerts and Uptime manage alert rules, incidents and uptime monitors (alerts.go). Nil: 503.
+	Alerts Alerts
+	Uptime Uptime
+	// SSO is the Google/OIDC sign-in configuration and flow (sso.go). Nil: built from Store
+	// and Secrets like Mail.
+	SSO *sso.Service
 }
 
 type server struct {
@@ -193,6 +204,12 @@ type server struct {
 
 	// enrollLimiter throttles Evumi enrollment attempts per config token.
 	enrollLimiter revealLimiter
+	// stepUps bounds password/passkey re-authentications per user; flowStarts bounds new
+	// passkey and SSO sign-in flows per client (security.go).
+	stepUps    revealLimiter
+	flowStarts revealLimiter
+	// logLimits throttles log search/context and drain tests (logsearch.go).
+	logLimits logLimits
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -211,6 +228,11 @@ func newServer(d Deps) *server {
 	if d.Mail == nil {
 		box, _ := d.Secrets.(mailer.Box)
 		d.Mail = mailer.New(d.Store, box)
+	}
+	if d.SSO == nil && d.Store != nil {
+		box, _ := d.Secrets.(sso.Box)
+		d.SSO = sso.New(d.Store, box)
+		d.SSO.Now = d.Clock
 	}
 	rawStore := d.Store
 	if d.Clock == nil {
@@ -235,6 +257,8 @@ func newServer(d Deps) *server {
 	s.oauthLookups = revealLimiter{limit: oauthLookupLimit, window: oauthLimitWindow}
 	s.oauthStepUps = revealLimiter{limit: oauthStepUpLimit, window: oauthLimitWindow}
 	s.enrollLimiter = revealLimiter{limit: 10, window: time.Minute}
+	s.stepUps = revealLimiter{limit: stepUpLimit, window: stepUpWindow}
+	s.flowStarts = revealLimiter{limit: 60, window: time.Minute}
 	s.termCfg.Store(&terminalConfig{check: terminalPing, rate: terminalInputRate, burst: terminalInputBurst})
 	if d.TrustedProxies != nil {
 		s.limiter.SetTrustedProxies(d.TrustedProxies)
@@ -280,6 +304,12 @@ func (s *server) routes() http.Handler {
 		r.Post("/auth/invitations/inspect", s.inspectInvitation)
 		r.Post("/auth/invitations/accept", s.acceptInvitation)
 		r.Post("/auth/reset-password", s.resetPassword)
+		r.Get("/auth/methods", s.signInMethodsPublic)
+		r.Post("/auth/passkey/begin", s.passkeyLoginBegin)
+		r.Post("/auth/passkey/finish", s.passkeyLoginFinish)
+		// Browser navigations (no CSRF header): state + browser binding cookie protect them.
+		r.Get("/auth/sso/{provider}/start", s.ssoLoginStart)
+		r.Get("/auth/sso/{provider}/callback", s.ssoCallback)
 		r.Post("/script-webhooks/{org}/{webhook}", s.scriptWebhook)
 		r.Post("/github/webhook", s.githubWebhook) // public; HMAC-verified
 		// Browser redirects back from GitHub (GET, so no CSRF header): each needs the session
@@ -294,6 +324,7 @@ func (s *server) routes() http.Handler {
 			r.Use(m.RequireUser, m.RequireCSRF)
 			r.Post("/auth/logout", s.logout)
 			r.Get("/me", s.me)
+			s.securityRoutes(r)
 			s.oauthRoutes(r)
 			r.Get("/analytics/oauth/callback", s.analyticsCallback)
 			r.Post("/orgs", s.createOrg)
@@ -305,6 +336,11 @@ func (s *server) routes() http.Handler {
 				r.Patch("/", s.patchAccountSettings)
 				r.Get("/users", s.listPlatformUsers)
 				r.Post("/users/{user}/reset-password", s.createPasswordReset)
+			})
+			r.Route("/platform/sso", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.ssoSettings)
+				r.Put("/{provider}", s.putSSOSettings)
 			})
 			r.Route("/platform/mail", func(r chi.Router) {
 				r.Use(s.requireAdmin)
@@ -477,6 +513,12 @@ func (s *server) routes() http.Handler {
 				r.With(member).Post("/environments/{env}/variables/{variable}/reveal", s.revealVariable)
 				r.With(member).Delete("/variables/{variable}", s.deleteVariable)
 
+				r.With(member).Get("/log-drains", s.listLogDrains)
+				r.With(owner).Post("/log-drains", s.createLogDrain)
+				r.With(member).Get("/log-drains/{drain}", s.getLogDrain)
+				r.With(owner).Put("/log-drains/{drain}", s.updateLogDrain)
+				r.With(owner).Delete("/log-drains/{drain}", s.deleteLogDrain)
+				r.With(owner).Post("/log-drains/{drain}/test", s.testLogDrain)
 				r.With(owner).Get("/registry-credentials", s.listRegistryCredentials)
 				r.With(owner).Post("/registry-credentials", s.createRegistryCredential)
 				r.With(owner).Get("/registry-credentials/{credential}", s.getRegistryCredential)
@@ -498,6 +540,9 @@ func (s *server) routes() http.Handler {
 				r.With(member).Post("/services/{service}/deployments", s.createDeployment)
 				r.With(member).Post("/services/{service}/migrate-backend", s.migrateBackend)
 				r.Get("/services/{service}/logs", s.serviceLogs)
+				r.Get("/services/{service}/logs/retention", s.logRetention)
+				r.Get("/services/{service}/logs/search", s.searchLogs)
+				r.Get("/services/{service}/logs/context", s.logContext)
 				r.Get("/services/{service}/metrics", s.serviceMetrics)
 				r.Get("/services/{service}/http-metrics", s.serviceHTTPMetrics)
 				r.Get("/services/{service}/geo", s.getServiceGeo)
@@ -537,6 +582,7 @@ func (s *server) routes() http.Handler {
 				s.storageRoutes(r)
 				s.d2Routes(r)
 				s.cronRoutes(r)
+				s.alertRoutes(r)
 				s.apiTokenRoutes(r)
 			})
 		})

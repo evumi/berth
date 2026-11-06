@@ -19,6 +19,7 @@ import { Route as CliAuthorizeRouteImport } from './routes/cli.authorize'
 import { Route as OOrgRouteImport } from './routes/o.$org'
 import { Route as OOrgIndexRouteImport } from './routes/o.$org.index'
 import { Route as OOrgAccountRouteImport } from './routes/o.$org.account'
+import { Route as OOrgAlertsRouteImport } from './routes/o.$org.alerts'
 import { Route as OOrgAuditRouteImport } from './routes/o.$org.audit'
 import { Route as OOrgEdgeRouteImport } from './routes/o.$org.edge'
 import { Route as OOrgMembersRouteImport } from './routes/o.$org.members'
@@ -26,12 +27,14 @@ import { Route as OOrgNodesRouteImport } from './routes/o.$org.nodes'
 import { Route as OOrgPluginsRouteImport } from './routes/o.$org.plugins'
 import { Route as OOrgSettingsRouteImport } from './routes/o.$org.settings'
 import { Route as OOrgUpdatesRouteImport } from './routes/o.$org.updates'
+import { Route as OOrgUptimeRouteImport } from './routes/o.$org.uptime'
 import { Route as OOrgServicesServiceRouteImport } from './routes/o.$org.services.$service'
 import { Route as OOrgSettingsIndexRouteImport } from './routes/o.$org.settings.index'
 import { Route as OOrgSettingsAnalyticsRouteImport } from './routes/o.$org.settings.analytics'
 import { Route as OOrgSettingsBackupsRouteImport } from './routes/o.$org.settings.backups'
 import { Route as OOrgSettingsGitRouteImport } from './routes/o.$org.settings.git'
 import { Route as OOrgSettingsHttpsRouteImport } from './routes/o.$org.settings.https'
+import { Route as OOrgSettingsLogDrainsRouteImport } from './routes/o.$org.settings.log-drains'
 import { Route as OOrgSettingsNotificationsRouteImport } from './routes/o.$org.settings.notifications'
 import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settings.platform'
 import { Route as OOrgSettingsRegistryCredentialsRouteImport } from './routes/o.$org.settings.registry-credentials'
@@ -122,6 +125,11 @@ const OOrgAccountRoute = OOrgAccountRouteImport.update({
   path: '/account',
   getParentRoute: () => OOrgRoute,
 } as any)
+const OOrgAlertsRoute = OOrgAlertsRouteImport.update({
+  id: '/alerts',
+  path: '/alerts',
+  getParentRoute: () => OOrgRoute,
+} as any)
 const OOrgAuditRoute = OOrgAuditRouteImport.update({
   id: '/audit',
   path: '/audit',
@@ -157,6 +165,11 @@ const OOrgUpdatesRoute = OOrgUpdatesRouteImport.update({
   path: '/updates',
   getParentRoute: () => OOrgRoute,
 } as any)
+const OOrgUptimeRoute = OOrgUptimeRouteImport.update({
+  id: '/uptime',
+  path: '/uptime',
+  getParentRoute: () => OOrgRoute,
+} as any)
 const OOrgServicesServiceRoute = OOrgServicesServiceRouteImport.update({
   id: '/services/$service',
   path: '/services/$service',
@@ -185,6 +198,11 @@ const OOrgSettingsGitRoute = OOrgSettingsGitRouteImport.update({
 const OOrgSettingsHttpsRoute = OOrgSettingsHttpsRouteImport.update({
   id: '/https',
   path: '/https',
+  getParentRoute: () => OOrgSettingsRoute,
+} as any)
+const OOrgSettingsLogDrainsRoute = OOrgSettingsLogDrainsRouteImport.update({
+  id: '/log-drains',
+  path: '/log-drains',
   getParentRoute: () => OOrgSettingsRoute,
 } as any)
 const OOrgSettingsNotificationsRoute =
@@ -424,6 +442,7 @@ export interface FileRoutesByFullPath {
   '/cli/authorize': typeof CliAuthorizeRoute
   '/o/$org': typeof OOrgRouteWithChildren
   '/o/$org/account': typeof OOrgAccountRoute
+  '/o/$org/alerts': typeof OOrgAlertsRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/edge': typeof OOrgEdgeRoute
   '/o/$org/members': typeof OOrgMembersRoute
@@ -431,12 +450,14 @@ export interface FileRoutesByFullPath {
   '/o/$org/plugins': typeof OOrgPluginsRoute
   '/o/$org/settings': typeof OOrgSettingsRouteWithChildren
   '/o/$org/updates': typeof OOrgUpdatesRoute
+  '/o/$org/uptime': typeof OOrgUptimeRoute
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
+  '/o/$org/settings/log-drains': typeof OOrgSettingsLogDrainsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
@@ -487,17 +508,20 @@ export interface FileRoutesByTo {
   '/setup': typeof SetupRoute
   '/cli/authorize': typeof CliAuthorizeRoute
   '/o/$org/account': typeof OOrgAccountRoute
+  '/o/$org/alerts': typeof OOrgAlertsRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/edge': typeof OOrgEdgeRoute
   '/o/$org/members': typeof OOrgMembersRoute
   '/o/$org/nodes': typeof OOrgNodesRoute
   '/o/$org/plugins': typeof OOrgPluginsRoute
   '/o/$org/updates': typeof OOrgUpdatesRoute
+  '/o/$org/uptime': typeof OOrgUptimeRoute
   '/o/$org': typeof OOrgIndexRoute
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
+  '/o/$org/settings/log-drains': typeof OOrgSettingsLogDrainsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
@@ -549,6 +573,7 @@ export interface FileRoutesById {
   '/cli/authorize': typeof CliAuthorizeRoute
   '/o/$org': typeof OOrgRouteWithChildren
   '/o/$org/account': typeof OOrgAccountRoute
+  '/o/$org/alerts': typeof OOrgAlertsRoute
   '/o/$org/audit': typeof OOrgAuditRoute
   '/o/$org/edge': typeof OOrgEdgeRoute
   '/o/$org/members': typeof OOrgMembersRoute
@@ -556,12 +581,14 @@ export interface FileRoutesById {
   '/o/$org/plugins': typeof OOrgPluginsRoute
   '/o/$org/settings': typeof OOrgSettingsRouteWithChildren
   '/o/$org/updates': typeof OOrgUpdatesRoute
+  '/o/$org/uptime': typeof OOrgUptimeRoute
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
+  '/o/$org/settings/log-drains': typeof OOrgSettingsLogDrainsRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
@@ -615,6 +642,7 @@ export interface FileRouteTypes {
     | '/cli/authorize'
     | '/o/$org'
     | '/o/$org/account'
+    | '/o/$org/alerts'
     | '/o/$org/audit'
     | '/o/$org/edge'
     | '/o/$org/members'
@@ -622,12 +650,14 @@ export interface FileRouteTypes {
     | '/o/$org/plugins'
     | '/o/$org/settings'
     | '/o/$org/updates'
+    | '/o/$org/uptime'
     | '/o/$org/'
     | '/o/$org/services/$service'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
+    | '/o/$org/settings/log-drains'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
@@ -678,17 +708,20 @@ export interface FileRouteTypes {
     | '/setup'
     | '/cli/authorize'
     | '/o/$org/account'
+    | '/o/$org/alerts'
     | '/o/$org/audit'
     | '/o/$org/edge'
     | '/o/$org/members'
     | '/o/$org/nodes'
     | '/o/$org/plugins'
     | '/o/$org/updates'
+    | '/o/$org/uptime'
     | '/o/$org'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
+    | '/o/$org/settings/log-drains'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
@@ -739,6 +772,7 @@ export interface FileRouteTypes {
     | '/cli/authorize'
     | '/o/$org'
     | '/o/$org/account'
+    | '/o/$org/alerts'
     | '/o/$org/audit'
     | '/o/$org/edge'
     | '/o/$org/members'
@@ -746,12 +780,14 @@ export interface FileRouteTypes {
     | '/o/$org/plugins'
     | '/o/$org/settings'
     | '/o/$org/updates'
+    | '/o/$org/uptime'
     | '/o/$org/'
     | '/o/$org/services/$service'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
+    | '/o/$org/settings/log-drains'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
@@ -877,6 +913,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgAccountRouteImport
       parentRoute: typeof OOrgRoute
     }
+    '/o/$org/alerts': {
+      id: '/o/$org/alerts'
+      path: '/alerts'
+      fullPath: '/o/$org/alerts'
+      preLoaderRoute: typeof OOrgAlertsRouteImport
+      parentRoute: typeof OOrgRoute
+    }
     '/o/$org/audit': {
       id: '/o/$org/audit'
       path: '/audit'
@@ -926,6 +969,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgUpdatesRouteImport
       parentRoute: typeof OOrgRoute
     }
+    '/o/$org/uptime': {
+      id: '/o/$org/uptime'
+      path: '/uptime'
+      fullPath: '/o/$org/uptime'
+      preLoaderRoute: typeof OOrgUptimeRouteImport
+      parentRoute: typeof OOrgRoute
+    }
     '/o/$org/services/$service': {
       id: '/o/$org/services/$service'
       path: '/services/$service'
@@ -966,6 +1016,13 @@ declare module '@tanstack/react-router' {
       path: '/https'
       fullPath: '/o/$org/settings/https'
       preLoaderRoute: typeof OOrgSettingsHttpsRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
+    '/o/$org/settings/log-drains': {
+      id: '/o/$org/settings/log-drains'
+      path: '/log-drains'
+      fullPath: '/o/$org/settings/log-drains'
+      preLoaderRoute: typeof OOrgSettingsLogDrainsRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
     '/o/$org/settings/notifications': {
@@ -1249,6 +1306,7 @@ interface OOrgSettingsRouteChildren {
   OOrgSettingsBackupsRoute: typeof OOrgSettingsBackupsRoute
   OOrgSettingsGitRoute: typeof OOrgSettingsGitRoute
   OOrgSettingsHttpsRoute: typeof OOrgSettingsHttpsRoute
+  OOrgSettingsLogDrainsRoute: typeof OOrgSettingsLogDrainsRoute
   OOrgSettingsNotificationsRoute: typeof OOrgSettingsNotificationsRoute
   OOrgSettingsPlatformRoute: typeof OOrgSettingsPlatformRoute
   OOrgSettingsRegistryCredentialsRoute: typeof OOrgSettingsRegistryCredentialsRoute
@@ -1261,6 +1319,7 @@ const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
   OOrgSettingsBackupsRoute: OOrgSettingsBackupsRoute,
   OOrgSettingsGitRoute: OOrgSettingsGitRoute,
   OOrgSettingsHttpsRoute: OOrgSettingsHttpsRoute,
+  OOrgSettingsLogDrainsRoute: OOrgSettingsLogDrainsRoute,
   OOrgSettingsNotificationsRoute: OOrgSettingsNotificationsRoute,
   OOrgSettingsPlatformRoute: OOrgSettingsPlatformRoute,
   OOrgSettingsRegistryCredentialsRoute: OOrgSettingsRegistryCredentialsRoute,
@@ -1347,6 +1406,7 @@ const OOrgProjectsProjectSettingsRouteWithChildren =
 
 interface OOrgRouteChildren {
   OOrgAccountRoute: typeof OOrgAccountRoute
+  OOrgAlertsRoute: typeof OOrgAlertsRoute
   OOrgAuditRoute: typeof OOrgAuditRoute
   OOrgEdgeRoute: typeof OOrgEdgeRoute
   OOrgMembersRoute: typeof OOrgMembersRoute
@@ -1354,6 +1414,7 @@ interface OOrgRouteChildren {
   OOrgPluginsRoute: typeof OOrgPluginsRoute
   OOrgSettingsRoute: typeof OOrgSettingsRouteWithChildren
   OOrgUpdatesRoute: typeof OOrgUpdatesRoute
+  OOrgUptimeRoute: typeof OOrgUptimeRoute
   OOrgIndexRoute: typeof OOrgIndexRoute
   OOrgServicesServiceRoute: typeof OOrgServicesServiceRouteWithChildren
   OOrgProjectsProjectAnalyticsRoute: typeof OOrgProjectsProjectAnalyticsRoute
@@ -1374,6 +1435,7 @@ interface OOrgRouteChildren {
 
 const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgAccountRoute: OOrgAccountRoute,
+  OOrgAlertsRoute: OOrgAlertsRoute,
   OOrgAuditRoute: OOrgAuditRoute,
   OOrgEdgeRoute: OOrgEdgeRoute,
   OOrgMembersRoute: OOrgMembersRoute,
@@ -1381,6 +1443,7 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgPluginsRoute: OOrgPluginsRoute,
   OOrgSettingsRoute: OOrgSettingsRouteWithChildren,
   OOrgUpdatesRoute: OOrgUpdatesRoute,
+  OOrgUptimeRoute: OOrgUptimeRoute,
   OOrgIndexRoute: OOrgIndexRoute,
   OOrgServicesServiceRoute: OOrgServicesServiceRouteWithChildren,
   OOrgProjectsProjectAnalyticsRoute: OOrgProjectsProjectAnalyticsRoute,

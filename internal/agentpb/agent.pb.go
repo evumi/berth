@@ -1675,8 +1675,11 @@ type Heartbeat struct {
 	// As in Hello: the address this stream was dialed to and the last mesh switch failure.
 	ControlDialAddr    string `protobuf:"bytes,23,opt,name=control_dial_addr,json=controlDialAddr,proto3" json:"control_dial_addr,omitempty"`
 	ControlSwitchError string `protobuf:"bytes,24,opt,name=control_switch_error,json=controlSwitchError,proto3" json:"control_switch_error,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Space of the data directory's filesystem usable without root (used + available, as df
+	// counts it), so the panel can alert on disk usage. 0: an older agent.
+	DiskTotalMb   int32 `protobuf:"varint,25,opt,name=disk_total_mb,json=diskTotalMb,proto3" json:"disk_total_mb,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Heartbeat) Reset() {
@@ -1875,6 +1878,13 @@ func (x *Heartbeat) GetControlSwitchError() string {
 		return x.ControlSwitchError
 	}
 	return ""
+}
+
+func (x *Heartbeat) GetDiskTotalMb() int32 {
+	if x != nil {
+		return x.DiskTotalMb
+	}
+	return 0
 }
 
 // MemoryBreakdown splits memory_used_mb by owner. Container values use the same reading as
@@ -10853,7 +10863,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x13extra_backend_addrs\x18\x05 \x03(\v27.berth.agent.v1.RunningContainer.ExtraBackendAddrsEntryR\x11extraBackendAddrs\x1aD\n" +
 	"\x16ExtraBackendAddrsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x85\t\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa9\t\n" +
 	"\tHeartbeat\x12\x17\n" +
 	"\aat_unix\x18\x01 \x01(\x03R\x06atUnix\x12$\n" +
 	"\x0ecpu_used_milli\x18\x02 \x01(\x05R\fcpuUsedMilli\x12$\n" +
@@ -10883,7 +10893,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x18router_http_at_unix_nano\x18\x14 \x01(\x03R\x14routerHttpAtUnixNano\x12,\n" +
 	"\x12traefik_started_at\x18\x15 \x01(\x01R\x10traefikStartedAt\x12*\n" +
 	"\x11control_dial_addr\x18\x17 \x01(\tR\x0fcontrolDialAddr\x120\n" +
-	"\x14control_switch_error\x18\x18 \x01(\tR\x12controlSwitchError\x1aA\n" +
+	"\x14control_switch_error\x18\x18 \x01(\tR\x12controlSwitchError\x12\"\n" +
+	"\rdisk_total_mb\x18\x19 \x01(\x05R\vdiskTotalMb\x1aA\n" +
 	"\x13RouterRequestsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\x92\x02\n" +

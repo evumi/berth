@@ -214,6 +214,14 @@ var sessionOnly = map[string]bool{
 	"GET /orgs/{org}/services/{service}/analytics/": true, "DELETE /orgs/{org}/services/{service}/analytics/": true,
 	"POST /orgs/{org}/services/{service}/analytics/connect": true, "POST /orgs/{org}/services/{service}/analytics/bind": true,
 	"POST /orgs/{org}/services/{service}/analytics/collection": true,	"POST /orgs/{org}/services/{service}/analytics/reports/*": true, "GET /orgs/{org}/services/{service}/analytics/site": true,
+	// Account security: credentials change only from a browser session (security.go).
+	"GET /auth/methods": true, "POST /auth/passkey/begin": true, "POST /auth/passkey/finish": true,
+	"GET /auth/sso/{provider}/start": true, "GET /auth/sso/{provider}/callback": true,
+	"GET /account/security": true, "POST /account/reauth": true, "POST /account/reauth/passkey/begin": true,
+	"POST /account/reauth/passkey/finish": true, "PUT /account/email": true, "PATCH /account/profile": true, "POST /account/password": true,
+	"POST /account/passkeys/begin": true, "POST /account/passkeys/finish": true, "PATCH /account/passkeys/{passkey}": true,
+	"DELETE /account/passkeys/{passkey}": true, "POST /account/sso/{provider}/link": true, "DELETE /account/sso/{provider}": true,
+	"GET /platform/sso/": true, "PUT /platform/sso/{provider}": true,
 	"GET /orgs/{org}/projects/{project}/analytics/services": true, "POST /orgs/{org}/projects/{project}/analytics/services": true,
 	"DELETE /orgs/{org}/projects/{project}/analytics/services/{service}": true, "GET /orgs/{org}/projects/{project}/analytics/candidates": true,
 }

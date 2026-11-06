@@ -34,6 +34,7 @@ type nodeSample struct {
 	memUsedMB    int32
 	memTotalMB   int32
 	diskFreeMB   int32
+	diskTotalMB  int32
 }
 
 func (m *nodeMetrics) sample() nodeSample {
@@ -55,6 +56,8 @@ func (m *nodeMetrics) sample() nodeSample {
 		var st syscall.Statfs_t
 		if err := syscall.Statfs(m.diskPath, &st); err == nil {
 			s.diskFreeMB = int32(st.Bavail * uint64(st.Bsize) >> 20)
+			// Used plus available, as df counts it: root's reserved blocks are neither.
+			s.diskTotalMB = int32((st.Blocks - st.Bfree + st.Bavail) * uint64(st.Bsize) >> 20)
 		}
 	}
 	return s

@@ -5,17 +5,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 )
 
-// Crash-loop detection: more than crashLimit exits of one instance within crashWindow.
-const (
-	crashWindow  = 5 * time.Minute
-	crashLimit   = 3
-	crashQuiet   = 30 * time.Minute // at most one notice per instance in this period
-	certWarnDays = 14
-)
+// Crash loops are an alert rule now (internal/panel/alerts), with recovery notices.
+const certWarnDays = 14
 
 // DeploymentFinished matches deploy.Hooks.Finished.
 func (n *Notifier) DeploymentFinished(orgID string, d core.Deployment, svc core.Service, env core.Environment, status core.DeployStatus, msg string) {
@@ -34,66 +28,6 @@ func (n *Notifier) DeploymentFinished(orgID string, d core.Deployment, svc core.
 	}
 	n.Notify(Event{Kind: kind, OrgID: orgID, Project: project, Service: svc.Name, ServiceID: svc.ID, Environment: env.Name,
 		DeploymentID: d.ID, Detail: detail})
-}
-
-// ContainerEvent is wired next to the orchestrator's agentsrv OnEvent hook.
-func (n *Notifier) ContainerEvent(nodeID string, ev *agentpb.ContainerEvent) {
-	if ev.GetAction() != "die" && ev.GetAction() != "oom" {
-		return
-	}
-	id := ev.GetInstanceId()
-	if id == "" {
-		return
-	}
-	now := n.cfg.Now()
-	n.mu.Lock()
-	recent := n.deaths[id][:0]
-	for _, t := range n.deaths[id] {
-		if now.Sub(t) < crashWindow {
-			recent = append(recent, t)
-		}
-	}
-	recent = append(recent, now)
-	n.deaths[id] = recent
-	count := len(recent)
-	fire := count > crashLimit && now.Sub(n.crashSent[id]) > crashQuiet
-	if fire {
-		n.crashSent[id] = now
-	}
-	// Forget instances that have been quiet for a while so the maps stay small.
-	for k, ts := range n.deaths {
-		if len(ts) > 0 && now.Sub(ts[len(ts)-1]) > crashQuiet {
-			delete(n.deaths, k)
-		}
-	}
-	n.mu.Unlock()
-	if !fire {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	live, err := n.store.System().AllLiveInstances(ctx)
-	if err != nil {
-		return
-	}
-	for _, i := range live {
-		if i.ID != id {
-			continue
-		}
-		os := n.store.Org(i.OrgID)
-		e := Event{Kind: ContainerCrashLoop, OrgID: i.OrgID, ServiceID: i.ServiceID, Count: count}
-		if svc, err := os.Service(ctx, i.ServiceID); err == nil {
-			e.Service = svc.Name
-			if p, err := os.Project(ctx, svc.ProjectID); err == nil {
-				e.Project = p.Name
-			}
-		}
-		if env, err := os.Environment(ctx, i.EnvironmentID); err == nil {
-			e.Environment = env.Name
-		}
-		n.Notify(e)
-		return
-	}
 }
 
 // Run watches nodes and certificates until ctx ends.
