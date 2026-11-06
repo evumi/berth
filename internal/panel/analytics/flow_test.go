@@ -623,8 +623,8 @@ func (e *testEnv) connectFor(t *testing.T, dataDomain string) string {
 		t.Fatal(err)
 	}
 	q := u.Query()
-	if q.Get("code_challenge_method") != "S256" || q.Get("evumi_site_hint") != dataDomain {
-		t.Fatalf("authorize url missing PKCE or site hint: %s", authURL)
+	if q.Get("code_challenge_method") != "S256" || q.Get("evumi_site_hint") != dataDomain || q.Get("prompt") != "consent" {
+		t.Fatalf("authorize url missing PKCE, site hint or consent prompt: %s", authURL)
 	}
 	e.evu.challenge = q.Get("code_challenge")
 	return q.Get("state")

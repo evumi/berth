@@ -115,6 +115,9 @@ func (s *Service) authorizeURL(meta providerMeta, prov *core.AnalyticsProvider, 
 	q.Set("code_challenge", base64.RawURLEncoding.EncodeToString(sum[:]))
 	q.Set("code_challenge_method", "S256")
 	q.Set("resource", meta.Resource)
+	// Evumi links the code to a per-domain grant only on its consent page; a remembered consent
+	// would skip it and issue a token with no grant, which /grant then rejects.
+	q.Set("prompt", "consent")
 	if tx.DataDomain != "" {
 		q.Set("evumi_site_hint", tx.DataDomain)
 	}

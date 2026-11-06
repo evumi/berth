@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -104,6 +105,7 @@ func (s *Service) complete(ctx context.Context, tx *core.AnalyticsAuthTx, req Ca
 	}
 	grant, err := s.fetchGrant(ctx, prov, meta, out.AccessToken)
 	if err != nil {
+		slog.WarnContext(ctx, "analytics grant lookup failed", "provider", prov.ID, "err", err)
 		return outcomeFailed, "grant_failed"
 	}
 	if grant.InstanceID != prov.InstanceID {
@@ -154,15 +156,24 @@ func (s *Service) fetchGrant(ctx context.Context, prov *core.AnalyticsProvider, 
 	status, b, err := do(ctx, client, http.MethodGet, meta.SDKBase+"/grant",
 		http.Header{"Authorization": {"Bearer " + access}, "Accept": {"application/json"}}, nil, discoveryLimit)
 	if err != nil {
-		return g, fmt.Errorf("evumi grant: %w", ErrProviderUnavailable)
+		return g, fmt.Errorf("evumi grant: %w: %w", err, ErrProviderUnavailable)
 	}
 	if status != http.StatusOK {
-		return g, fmt.Errorf("evumi grant: status %d: %w", status, ErrProviderUnavailable)
+		// Evumi's error bodies are fixed messages, never tokens; the cap keeps a misbehaving proxy page short.
+		return g, fmt.Errorf("evumi grant: status %d: %q: %w", status, snippet(b), ErrProviderUnavailable)
 	}
 	if err := json.Unmarshal(b, &g); err != nil || g.GrantID == "" {
-		return g, fmt.Errorf("evumi grant response: %w", ErrProviderUnavailable)
+		return g, fmt.Errorf("evumi grant response has no grantId: %w", ErrProviderUnavailable)
 	}
 	return g, nil
+}
+
+func snippet(b []byte) string {
+	const max = 200
+	if len(b) > max {
+		return string(b[:max]) + "..."
+	}
+	return string(b)
 }
 
 // errGrantInUse is a grant another service is bound to. Each service has its own authorization,
