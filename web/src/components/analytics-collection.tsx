@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChartNoAxesColumn } from 'lucide-react'
 import type { HostState } from '@evumi/analytics-react'
 import { useT } from '@/i18n'
+import { browserTimezone } from '@/lib/analytics'
 import { request } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { CodeBlock } from '@/components/code-block'
@@ -32,7 +33,7 @@ function useSetCollection(org: string, service: string) {
   const qc = useQueryClient()
   const key = analyticsStateKey(org, service)
   return useMutation({
-    mutationFn: (enabled: boolean) => request<HostState>(`${path(org, service)}/collection`, { method: 'POST', body: { enabled } }),
+    mutationFn: (enabled: boolean) => request<HostState>(`${path(org, service)}/collection`, { method: 'POST', body: { enabled, timezone: browserTimezone() } }),
     onSuccess: (next) => qc.setQueryData(key, next),
     onError: (e) => {
       toastError(t, e)

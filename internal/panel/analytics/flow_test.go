@@ -439,6 +439,7 @@ func (f *fakeEvumi) siteRoute(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Domain      string `json:"domain"`
 		ExternalRef string `json:"externalRef"`
+		Timezone    string `json:"timezone"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -448,7 +449,7 @@ func (f *fakeEvumi) siteRoute(w http.ResponseWriter, r *http.Request) {
 	if _, ok := f.created[in.ExternalRef]; !ok {
 		f.created[in.ExternalRef] = "site_berth"
 		f.siteCreates++
-		f.sites = append(f.sites, grantSite{ID: "site_berth", Domain: in.Domain})
+		f.sites = append(f.sites, grantSite{ID: "site_berth", Domain: in.Domain, Timezone: in.Timezone})
 		status = http.StatusCreated
 	}
 	w.WriteHeader(status)

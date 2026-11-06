@@ -682,10 +682,10 @@ scopes in `bearerScopes`.
 | DELETE | `/orgs/{org}/projects/{project}/analytics/services/{service}` | member | Turns Edge injection off (as `collection {enabled:false}`), then removes the binding. 204. Audited `analytics.untrack` |
 | GET | `/orgs/{org}/services/{service}/analytics/` | viewer | Host state (`status`, `providers`, `sites`, `binding`, ...) |
 | GET | `/orgs/{org}/services/{service}/analytics/site` | viewer | Evumi's site answer, passed through |
-| POST | `/orgs/{org}/services/{service}/analytics/connect` | member | Body `{providerId, url, scopes, returnTo}`; returns `{authorizeUrl}` |
+| POST | `/orgs/{org}/services/{service}/analytics/connect` | member | Body `{providerId, url, scopes, returnTo, timezone?}`; returns `{authorizeUrl}` |
 | POST | `/orgs/{org}/services/{service}/analytics/bind` | member | Body `{siteId}`; the site must be the one for the service's domain on the service's own connection; returns host state |
 | DELETE | `/orgs/{org}/services/{service}/analytics/` | member | Unbinds the site and connection; the service stays tracked; returns host state |
-| POST | `/orgs/{org}/services/{service}/analytics/collection` | member | Body `{enabled}`; production only; returns host state with `collection` |
+| POST | `/orgs/{org}/services/{service}/analytics/collection` | member | Body `{enabled, timezone?}`; production only; returns host state with `collection` |
 | POST | `/orgs/{org}/services/{service}/analytics/reports/{card}` | viewer | Card is one or two segments (`overview`, `breakdown/browser`); body up to 32 KiB; Evumi's response passed through |
 | GET | `/analytics/oauth/callback` | public | Browser redirect (303) back to the panel; unknown state goes to `/` |
 | POST | `/integrations/evumi/enroll` | config token | Evumi instance enrollment; see below |
@@ -693,7 +693,9 @@ scopes in `bearerScopes`.
 
 The client never supplies the data domain: it is the production environment's first issued custom
 domain, else its platform name. `returnTo` must point at the service's analytics page under
-`/o/{org}/services/{service}/analytics`, otherwise 422.
+`/o/{org}/services/{service}/analytics`, otherwise 422. `timezone` is an IANA zone name (the web
+client sends the browser's); it is used only when Berth creates the Evumi site, which Evumi would
+otherwise report in UTC. An invalid name is 422.
 
 Binding never starts collection. `collection.mode` stays `off` until a member turns Edge injection on
 with `POST .../collection {enabled:true}` or adds the tracker to the site itself. A bound site that

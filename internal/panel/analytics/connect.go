@@ -27,6 +27,8 @@ type ConnectRequest struct {
 	Scopes        []string
 	ReturnTo      string
 	DataDomain    string
+	// Timezone (IANA, validated) is used if the callback creates the site.
+	Timezone string
 }
 
 var allowedScopes = []string{scopeReports, scopeSites}
@@ -83,6 +85,7 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (string, erro
 		PKCENonce:     nonce,
 		Scopes:        strings.Join(scopes, " "),
 		DataDomain:    req.DataDomain,
+		Timezone:      req.Timezone,
 		ReturnTo:      req.ReturnTo,
 		ExpiresAt:     s.now().Add(authTxTTL),
 	}

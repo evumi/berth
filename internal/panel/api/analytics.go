@@ -183,6 +183,7 @@ type connectAnalyticsReq struct {
 	URL        string   `json:"url"`
 	Scopes     []string `json:"scopes"`
 	ReturnTo   string   `json:"returnTo"`
+	Timezone   string   `json:"timezone"`
 }
 
 // analyticsReturnTo accepts only this service's analytics page, so the callback cannot send the
@@ -212,6 +213,11 @@ func (s *server) connectAnalytics(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	tz, err := analytics.ValidTimezone(in.Timezone)
+	if err != nil {
+		s.writeError(w, r, invalid("timezone", "timezone must be an IANA zone name"))
+		return
+	}
 	o, err := os.Get(r.Context())
 	if err != nil {
 		s.writeError(w, r, err)
@@ -233,6 +239,7 @@ func (s *server) connectAnalytics(w http.ResponseWriter, r *http.Request) {
 		Scopes:        in.Scopes,
 		ReturnTo:      in.ReturnTo,
 		DataDomain:    dataDomain,
+		Timezone:      tz,
 	})
 	if err != nil {
 		s.writeError(w, r, err)
@@ -295,7 +302,8 @@ func (s *server) unbindAnalytics(w http.ResponseWriter, r *http.Request) {
 }
 
 type collectionAnalyticsReq struct {
-	Enabled *bool `json:"enabled"`
+	Enabled  *bool  `json:"enabled"`
+	Timezone string `json:"timezone"`
 }
 
 func (s *server) setAnalyticsCollection(w http.ResponseWriter, r *http.Request) {
@@ -314,6 +322,11 @@ func (s *server) setAnalyticsCollection(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, r, invalid("enabled", "enabled is required"))
 		return
 	}
+	tz, err := analytics.ValidTimezone(in.Timezone)
+	if err != nil {
+		s.writeError(w, r, invalid("timezone", "timezone must be an IANA zone name"))
+		return
+	}
 	dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -325,6 +338,7 @@ func (s *server) setAnalyticsCollection(w http.ResponseWriter, r *http.Request) 
 		ServiceID:     svc.ID,
 		EnvironmentID: env.ID,
 		DataDomain:    dataDomain,
+		Timezone:      tz,
 		Enabled:       *in.Enabled,
 	}, s.d.Routes); err != nil {
 		s.writeError(w, r, err)

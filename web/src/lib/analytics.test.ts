@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { localReturnTo } from './analytics'
+import { localReturnTo, withTimezone } from './analytics'
 
 describe('localReturnTo', () => {
   it('turns the SDK page URL into a panel path', () => {
@@ -8,5 +8,13 @@ describe('localReturnTo', () => {
   })
   it('leaves paths, other origins and other bodies alone', () => {
     for (const body of [JSON.stringify({ returnTo: '/o/acme' }), JSON.stringify({ returnTo: 'https://elsewhere.test/o/acme' }), 'not json', JSON.stringify({ url: 'x' })]) expect(localReturnTo(body, 'https://panel.test')).toBe(body)
+  })
+})
+
+describe('withTimezone', () => {
+  it('adds the zone to an object body only', () => {
+    expect(JSON.parse(withTimezone(JSON.stringify({ providerId: 'p' }), 'Asia/Shanghai'))).toEqual({ providerId: 'p', timezone: 'Asia/Shanghai' })
+    for (const body of ['not json', '[1]', 'null']) expect(withTimezone(body, 'Asia/Shanghai')).toBe(body)
+    expect(withTimezone('{"a":1}', '')).toBe('{"a":1}')
   })
 })

@@ -44,7 +44,9 @@ type CollectionRequest struct {
 	ServiceID     string
 	EnvironmentID string
 	DataDomain    string
-	Enabled       bool
+	// Timezone (IANA, validated) is used only when Berth creates the site.
+	Timezone string
+	Enabled  bool
 }
 
 // SetCollection turns collection on or off. Turning it on creates or reuses the Evumi site for the
@@ -145,6 +147,7 @@ func (s *Service) enableCollection(ctx context.Context, org store.OrgStore, req 
 	nb.ConnectionID = conn.ID
 	if nb.SiteID == "" {
 		nb.SiteDomain = req.DataDomain
+		nb.SiteTimezone = req.Timezone
 	}
 	setCollection(nb, nb.CollectionMode, collectionPending, "", s.now())
 	if err := org.PutAnalyticsBinding(ctx, nb); err != nil {
@@ -274,10 +277,14 @@ type evumiSite struct {
 
 // ensureSite returns the Evumi site for the binding's data domain, creating it on first use.
 func (s *Service) ensureSite(ctx context.Context, conn *core.AnalyticsConnection, prov *core.AnalyticsProvider, meta providerMeta, b *core.AnalyticsBinding) (evumiSite, error) {
-	body, err := json.Marshal(map[string]string{
+	in := map[string]string{
 		"domain":      b.SiteDomain,
 		"externalRef": "berth:" + b.OrgID + ":" + b.ServiceID,
-	})
+	}
+	if b.SiteTimezone != "" {
+		in["timezone"] = b.SiteTimezone
+	}
+	body, err := json.Marshal(in)
 	if err != nil {
 		return evumiSite{}, err
 	}

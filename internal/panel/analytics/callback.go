@@ -277,7 +277,7 @@ func (s *Service) createDomainSite(ctx context.Context, org store.OrgStore, tx *
 	if err != nil {
 		return grantSite{}, false
 	}
-	created, err := s.ensureSite(ctx, conn, prov, meta, &core.AnalyticsBinding{OrgID: tx.OrgID, ServiceID: tx.ServiceID, SiteDomain: tx.DataDomain})
+	created, err := s.ensureSite(ctx, conn, prov, meta, &core.AnalyticsBinding{OrgID: tx.OrgID, ServiceID: tx.ServiceID, SiteDomain: tx.DataDomain, SiteTimezone: tx.Timezone})
 	if err != nil {
 		return grantSite{}, false
 	}

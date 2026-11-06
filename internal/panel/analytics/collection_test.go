@@ -151,6 +151,39 @@ func TestCollectionReconcileFinishesPendingBinding(t *testing.T) {
 	}
 }
 
+// The site is created in the user's timezone, also when a background reconcile creates it; Evumi
+// would otherwise chart it in UTC.
+func TestCollectionCreatesSiteInTimezone(t *testing.T) {
+	e := newCollEnv(t)
+	e.binding(t).SiteID = ""
+	e.evu.sites = nil
+	e.evu.siteFailures = 1
+	ctx := context.Background()
+	req := e.request(true)
+	req.Timezone = "Asia/Shanghai"
+	if err := e.svc.SetCollection(ctx, req, e.routes); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("enable err = %v", err)
+	}
+	if err := e.svc.ReconcileCollections(ctx, e.routes); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(e.evu.sites) != 1 || e.evu.sites[0].Timezone != "Asia/Shanghai" {
+		t.Fatalf("created sites %+v", e.evu.sites)
+	}
+}
+
+func TestValidTimezone(t *testing.T) {
+	for tz, ok := range map[string]bool{
+		"": true, "UTC": true, "Asia/Shanghai": true, "America/Argentina/Buenos_Aires": true, "Etc/GMT+8": true,
+		"Local": false, "Mars/Olympus": false, "../etc/passwd": false, "/Asia/Shanghai": false, "Asia/Shanghai\n": false,
+	} {
+		got, err := ValidTimezone(tz)
+		if (err == nil) != ok || (ok && got != tz) {
+			t.Errorf("ValidTimezone(%q) = %q, %v", tz, got, err)
+		}
+	}
+}
+
 func TestCollectionReceivingSiteKeepsSelfMode(t *testing.T) {
 	e := newCollEnv(t)
 	e.evu.visitorsWeek = 4

@@ -13,7 +13,7 @@ import (
 const (
 	analyticsProviderCols   = `id, org_id, kind, app_url, instance_id, name, project_id, service_id, client_id, client_auth, client_secret_ct, client_secret_nonce, metadata_json, status, enrolled_at, last_seen_at`
 	analyticsConnectionCols = `id, org_id, provider_id, grant_id, team_id, team_name, scopes, site_cache_json, refresh_ct, refresh_nonce, access_ct, access_nonce, access_expires_at, status, problem_code, granted_by, created_at, refreshed_at`
-	analyticsBindingCols    = `id, org_id, service_id, environment_id, connection_id, site_id, site_domain, collection_mode, collection_state, collection_problem, created_by, updated_at`
+	analyticsBindingCols    = `id, org_id, service_id, environment_id, connection_id, site_id, site_domain, site_timezone, collection_mode, collection_state, collection_problem, created_by, updated_at`
 	analyticsDiscoveryCols  = `org_id, service_id, environment_id, candidates_json, checked_at, problem_code`
 )
 
@@ -43,7 +43,7 @@ func scanAnalyticsConnection(s scanner) (*core.AnalyticsConnection, error) {
 func scanAnalyticsBinding(s scanner) (*core.AnalyticsBinding, error) {
 	var b core.AnalyticsBinding
 	var updated int64
-	if err := s.Scan(&b.ID, &b.OrgID, &b.ServiceID, &b.EnvironmentID, &b.ConnectionID, &b.SiteID, &b.SiteDomain,
+	if err := s.Scan(&b.ID, &b.OrgID, &b.ServiceID, &b.EnvironmentID, &b.ConnectionID, &b.SiteID, &b.SiteDomain, &b.SiteTimezone,
 		&b.CollectionMode, &b.CollectionState, &b.CollectionProblem, &b.CreatedBy, &updated); err != nil {
 		return nil, err
 	}
@@ -287,12 +287,12 @@ func (s *orgStore) PutAnalyticsBinding(ctx context.Context, b *core.AnalyticsBin
 		}
 		b.OrgID = t.org
 		_, err := t.d.q.ExecContext(ctx, `INSERT INTO analytics_bindings(`+analyticsBindingCols+`)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(org_id, service_id, environment_id) DO UPDATE SET connection_id = excluded.connection_id,
-			site_id = excluded.site_id, site_domain = excluded.site_domain, collection_mode = excluded.collection_mode,
+			site_id = excluded.site_id, site_domain = excluded.site_domain, site_timezone = excluded.site_timezone, collection_mode = excluded.collection_mode,
 			collection_state = excluded.collection_state, collection_problem = excluded.collection_problem,
 			updated_at = excluded.updated_at`,
-			b.ID, t.org, b.ServiceID, b.EnvironmentID, b.ConnectionID, b.SiteID, b.SiteDomain, b.CollectionMode, b.CollectionState,
+			b.ID, t.org, b.ServiceID, b.EnvironmentID, b.ConnectionID, b.SiteID, b.SiteDomain, b.SiteTimezone, b.CollectionMode, b.CollectionState,
 			b.CollectionProblem, b.CreatedBy, ts(b.UpdatedAt))
 		if err != nil {
 			return mapErr(err, "analytics binding")
@@ -364,9 +364,9 @@ func (s *systemStore) ConsumeAnalyticsAuthTx(ctx context.Context, stateHash []by
 	var expires, consumed int64
 	err := s.d.q.QueryRowContext(ctx, `UPDATE analytics_auth_tx SET consumed_at = ?
 		WHERE state_hash = ? AND consumed_at = 0 AND expires_at > ?
-		RETURNING org_id, user_id, service_id, environment_id, provider_id, pkce_ct, pkce_nonce, scopes, data_domain, return_to, expires_at, consumed_at`,
+		RETURNING org_id, user_id, service_id, environment_id, provider_id, pkce_ct, pkce_nonce, scopes, data_domain, timezone, return_to, expires_at, consumed_at`,
 		ts(now), stateHash, ts(now)).Scan(&x.OrgID, &x.UserID, &x.ServiceID, &x.EnvironmentID, &x.ProviderID, &x.PKCECipher, &x.PKCENonce,
-		&x.Scopes, &x.DataDomain, &x.ReturnTo, &expires, &consumed)
+		&x.Scopes, &x.DataDomain, &x.Timezone, &x.ReturnTo, &expires, &consumed)
 	if err != nil {
 		return nil, mapErr(err, "analytics auth")
 	}
@@ -377,9 +377,9 @@ func (s *systemStore) ConsumeAnalyticsAuthTx(ctx context.Context, stateHash []by
 
 func (s *systemStore) CreateAnalyticsAuthTx(ctx context.Context, x *core.AnalyticsAuthTx) error {
 	_, err := s.d.q.ExecContext(ctx, `INSERT INTO analytics_auth_tx(state_hash, org_id, user_id, service_id, environment_id, provider_id,
-		pkce_ct, pkce_nonce, scopes, data_domain, return_to, expires_at, consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)`,
+		pkce_ct, pkce_nonce, scopes, data_domain, timezone, return_to, expires_at, consumed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)`,
 		x.StateHash, x.OrgID, x.UserID, x.ServiceID, x.EnvironmentID, x.ProviderID, x.PKCECipher, x.PKCENonce,
-		x.Scopes, x.DataDomain, x.ReturnTo, ts(x.ExpiresAt))
+		x.Scopes, x.DataDomain, x.Timezone, x.ReturnTo, ts(x.ExpiresAt))
 	return mapErr(err, "analytics auth")
 }
 

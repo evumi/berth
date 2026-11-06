@@ -30,7 +30,7 @@ func TestAnalyticsAuthTxConsume(t *testing.T) {
 			hash := []byte{byte(i), 1, 2, 3}
 			must(t, sys.CreateAnalyticsAuthTx(ctx, &core.AnalyticsAuthTx{StateHash: hash, OrgID: a.org.ID, UserID: a.user.ID,
 				ServiceID: a.service.ID, EnvironmentID: a.prod.ID, ProviderID: "anp_none", PKCECipher: []byte("c"), PKCENonce: []byte("n"),
-				ExpiresAt: tc.expires}))
+				Timezone: "Asia/Shanghai", ExpiresAt: tc.expires}))
 			for j, at := range tc.consume {
 				x, err := sys.ConsumeAnalyticsAuthTx(ctx, hash, at)
 				if tc.wantErr[j] {
@@ -40,7 +40,7 @@ func TestAnalyticsAuthTxConsume(t *testing.T) {
 					continue
 				}
 				must(t, err)
-				if x.OrgID != a.org.ID || x.ServiceID != a.service.ID {
+				if x.OrgID != a.org.ID || x.ServiceID != a.service.ID || x.Timezone != "Asia/Shanghai" {
 					t.Fatalf("consume %d returned wrong tx: %+v", j, x)
 				}
 			}
@@ -95,7 +95,7 @@ func TestAnalyticsBindingUpsertKeepsID(t *testing.T) {
 
 	b1 := &core.AnalyticsBinding{ID: "anb_1", ServiceID: a.service.ID, EnvironmentID: a.prod.ID, CollectionMode: core.AnalyticsCollectionOff, UpdatedAt: time.Now()}
 	must(t, os.PutAnalyticsBinding(ctx, b1))
-	b2 := &core.AnalyticsBinding{ID: "anb_2", ServiceID: a.service.ID, EnvironmentID: a.prod.ID, CollectionMode: core.AnalyticsCollectionSelf, UpdatedAt: time.Now()}
+	b2 := &core.AnalyticsBinding{ID: "anb_2", ServiceID: a.service.ID, EnvironmentID: a.prod.ID, SiteTimezone: "Asia/Shanghai", CollectionMode: core.AnalyticsCollectionSelf, UpdatedAt: time.Now()}
 	must(t, os.PutAnalyticsBinding(ctx, b2))
 
 	if b2.ID != b1.ID {
@@ -103,8 +103,8 @@ func TestAnalyticsBindingUpsertKeepsID(t *testing.T) {
 	}
 	got, err := os.AnalyticsBinding(ctx, a.service.ID, a.prod.ID)
 	must(t, err)
-	if got.CollectionMode != core.AnalyticsCollectionSelf {
-		t.Fatalf("mode not updated: %q", got.CollectionMode)
+	if got.CollectionMode != core.AnalyticsCollectionSelf || got.SiteTimezone != "Asia/Shanghai" {
+		t.Fatalf("binding not updated: %+v", got)
 	}
 }
 

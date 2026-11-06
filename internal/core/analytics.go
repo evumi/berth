@@ -77,6 +77,7 @@ type AnalyticsBinding struct {
 	ConnectionID      string    `json:"connection_id,omitempty"`
 	SiteID            string    `json:"site_id,omitempty"`
 	SiteDomain        string    `json:"site_domain,omitempty"`
+	SiteTimezone      string    `json:"site_timezone,omitempty"` // IANA zone of a site Berth creates
 	CollectionMode    string    `json:"collection_mode"`
 	CollectionState   string    `json:"collection_state"`
 	CollectionProblem string    `json:"collection_problem,omitempty"`
@@ -108,6 +109,7 @@ type AnalyticsAuthTx struct {
 	PKCENonce     []byte    `json:"-"`
 	Scopes        string    `json:"scopes"`
 	DataDomain    string    `json:"data_domain"`
+	Timezone      string    `json:"timezone,omitempty"`
 	ReturnTo      string    `json:"return_to"`
 	ExpiresAt     time.Time `json:"expires_at"`
 	ConsumedAt    time.Time `json:"consumed_at"`
