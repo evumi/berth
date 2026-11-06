@@ -19,7 +19,7 @@ const (
 )
 
 // analyticsSnippet is the collection script for a host (the routing profile's ScriptURL,
-// DataDomain and DataAPI).
+// DataDomain and DataAPI). Pages load it first-party; the edge proxies to these URLs.
 type analyticsSnippet struct {
 	ScriptURL  string
 	DataDomain string
@@ -27,8 +27,18 @@ type analyticsSnippet struct {
 }
 
 func (a *analyticsSnippet) html() string {
-	return `<script defer src="` + html.EscapeString(a.ScriptURL) + `" data-domain="` +
-		html.EscapeString(a.DataDomain) + `" data-api="` + html.EscapeString(a.DataAPI) + `" data-berth></script>`
+	return snippetHTML(analyticsScriptPath, a.DataDomain, analyticsEventPath)
+}
+
+// directHTML loads the script from the provider itself, for pages whose CSP admits the
+// provider but not their own origin.
+func (a *analyticsSnippet) directHTML() string {
+	return snippetHTML(a.ScriptURL, a.DataDomain, a.DataAPI)
+}
+
+func snippetHTML(src, domain, api string) string {
+	return `<script defer src="` + html.EscapeString(src) + `" data-domain="` +
+		html.EscapeString(domain) + `" data-api="` + html.EscapeString(api) + `" data-berth></script>`
 }
 
 // pageInfo is what injection needs beyond the response: the analytics snippet for the host

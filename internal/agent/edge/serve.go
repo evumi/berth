@@ -330,6 +330,8 @@ func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e 
 			"登录链接无效或已过期，或此网站的 Cookie 被阻止，请重试。", gatetoken.SafeRedirect(r.URL.Query().Get("rd")))
 	case "/_berth/logout":
 		s.logout(w, r, secure)
+	case analyticsScriptPath, analyticsEventPath:
+		s.serveAnalytics(w, r, e)
 	case "/_berth/toolbar.js", "/_berth/toolbar.css":
 		s.asset(w, r, strings.TrimPrefix(r.URL.Path, "/_berth/"))
 	case "/_berth/toolbar.json":
@@ -623,13 +625,33 @@ func isLoopbackHost(host string) bool {
 // WAF and scripts, a custom policy does not override Cloudflare here. A loopback peer
 // must supply Traefik's valid forwarded chain; a direct network peer is its own IP.
 func (s *Server) setClientHeaders(r *http.Request, h http.Header, e *hostEntry) {
+	client, cloudflare, ok := s.clientIP(r, e)
+	if !ok {
+		return
+	}
+	h.Set(ClientIPHeader, client.String())
+	country := ""
+	if cloudflare && len(r.Header.Values("CF-IPCountry")) == 1 {
+		country = r.Header.Get("CF-IPCountry")
+	}
+	if !validCountry(country) && s.cfg.Geo != nil {
+		country = s.cfg.Geo.Country(client)
+	}
+	if validCountry(country) {
+		h.Set(ClientCountryHeader, country)
+	}
+}
+
+// clientIP resolves the visitor's address (see setClientHeaders); cloudflare reports that it
+// came from a verified Cloudflare peer. ok is false when there is none to report.
+func (s *Server) clientIP(r *http.Request, e *hostEntry) (client netip.Addr, cloudflare, ok bool) {
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		peer = r.RemoteAddr
 	}
 	addr, err := netip.ParseAddr(peer)
 	if err != nil || (addr.IsLoopback() && r.Header.Get("X-Forwarded-For") == "") {
-		return
+		return netip.Addr{}, false, false
 	}
 	policy := core.WAFClientIP{Mode: "direct"}
 	if e.clientIP != nil {
@@ -651,21 +673,11 @@ func (s *Server) setClientHeaders(r *http.Request, h http.Header, e *hostEntry) 
 		}
 		ip, _ = resolveClientIP(r, policy)
 	}
-	client, err := netip.ParseAddr(ip)
+	client, err = netip.ParseAddr(ip)
 	if err != nil || (addr.IsLoopback() && client.IsLoopback()) {
-		return
+		return netip.Addr{}, false, false
 	}
-	h.Set(ClientIPHeader, client.String())
-	country := ""
-	if cloudflare && len(r.Header.Values("CF-IPCountry")) == 1 {
-		country = r.Header.Get("CF-IPCountry")
-	}
-	if !validCountry(country) && s.cfg.Geo != nil {
-		country = s.cfg.Geo.Country(client)
-	}
-	if validCountry(country) {
-		h.Set(ClientCountryHeader, country)
-	}
+	return client, cloudflare, true
 }
 
 func validCountry(country string) bool {

@@ -15,6 +15,15 @@ const Snippet = `<script src="/_berth/toolbar.js" defer data-berth-toolbar></scr
 
 var closeBody = []byte("</body>")
 
+// pageScheme is the scheme the visitor used: the outbound request carries it in
+// X-Forwarded-Proto (see forwarded).
+func pageScheme(out *http.Request) string {
+	if strings.EqualFold(out.Header.Get("X-Forwarded-Proto"), "https") {
+		return "https"
+	}
+	return "http"
+}
+
 func isHTML(h http.Header) bool {
 	mt, _, _ := mime.ParseMediaType(h.Get("Content-Type"))
 	return mt == "text/html"
@@ -50,10 +59,12 @@ func (s *Server) injectPage(resp *http.Response, pg pageInfo) {
 			note(SkipOptOut)
 		case noTransform(resp.Header):
 			note(SkipNoTransform)
-		case !cspAllows(resp.Header, pg.analytics, host):
-			note(SkipCSP)
-		default:
+		case cspAllowsFirstParty(resp.Header, pageScheme(resp.Request), host):
 			analytics = pg.analytics.html()
+		case cspAllowsDirect(resp.Header, pg.analytics, host):
+			analytics = pg.analytics.directHTML()
+		default:
+			note(SkipCSP)
 		}
 	}
 	select {

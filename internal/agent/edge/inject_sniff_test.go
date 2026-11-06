@@ -49,24 +49,29 @@ func TestTrackerSniffBefore(t *testing.T) {
 }
 
 func TestCSPAllows(t *testing.T) {
+	// The policy of a real site: its own scripts by nonce and an allowlist of third parties.
+	strict := "default-src 'self'; script-src 'self' 'nonce-abc' https://*.stripe.com; connect-src 'self' https:; frame-ancestors 'none'"
 	cases := []struct {
 		name   string
+		scheme string
 		policy []string
 		want   bool
 	}{
-		{"no policy", nil, true},
-		{"script-src self only", []string{"script-src 'self'"}, false},
-		{"default-src self only", []string{"default-src 'self'"}, false},
-		{"unrelated directive", []string{"img-src *"}, true},
-		{"host with port", []string{"script-src https://cdn.evumi.test:443"}, true},
-		{"host with other port", []string{"script-src https://cdn.evumi.test:8443"}, false},
-		{"subdomain wildcard", []string{"script-src https://*.evumi.test"}, true},
-		{"subdomain wildcard not bare", []string{"script-src https://*.other.test"}, false},
-		{"http source admits https", []string{"script-src http://cdn.evumi.test"}, true},
-		{"https source matches https script", []string{"script-src https://cdn.evumi.test"}, true},
-		{"self is the page host only", []string{"script-src 'self'"}, false},
-		{"data scheme only", []string{"script-src data:"}, false},
-		{"unsafe-inline does not admit external", []string{"script-src 'unsafe-inline'"}, false},
+		{"no policy", "https", nil, true},
+		{"script-src self", "https", []string{"script-src 'self'"}, true},
+		{"default-src self", "https", []string{"default-src 'self'"}, true},
+		{"nonce and allowlist with self", "https", []string{strict}, true},
+		{"unrelated directive", "https", []string{"img-src *"}, true},
+		{"page host source", "https", []string{"script-src https://app.example"}, true},
+		{"page host over http admits https", "https", []string{"script-src http://app.example"}, true},
+		{"https source refuses an http page", "http", []string{"script-src https://app.example"}, false},
+		{"page host on another port", "https", []string{"script-src https://app.example:8443"}, false},
+		{"subdomain wildcard", "https", []string{"script-src https://*.example"}, true},
+		{"other host only", "https", []string{"script-src https://cdn.evumi.test"}, false},
+		{"nonce only", "https", []string{"script-src 'nonce-abc' 'strict-dynamic'"}, false},
+		{"connect-src none", "https", []string{"connect-src 'none'"}, false},
+		{"second policy refuses", "https", []string{"script-src 'self'", "default-src 'none'"}, false},
+		{"unsafe-inline does not admit a file", "https", []string{"script-src 'unsafe-inline'"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,16 +79,9 @@ func TestCSPAllows(t *testing.T) {
 			for _, p := range tc.policy {
 				h.Add("Content-Security-Policy", p)
 			}
-			if got := cspAllows(h, testSnip, "app.example"); got != tc.want {
+			if got := cspAllowsFirstParty(h, tc.scheme, "app.example"); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestCSPAllowsBadURL(t *testing.T) {
-	bad := &analyticsSnippet{ScriptURL: "https://[::1", DataAPI: "https://api.evumi.test/e"}
-	if cspAllows(http.Header{}, bad, "app.example") {
-		t.Fatal("unparseable script URL allowed")
 	}
 }

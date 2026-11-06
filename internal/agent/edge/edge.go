@@ -62,6 +62,9 @@ type Config struct {
 	HealthConcurrency int
 	// NodeID is hashed into X-Berth-Id (errorpage.NodeTag); the id itself never leaves the node.
 	NodeID string
+	// AnalyticsTransport reaches the analytics provider (tests). Default: a transport that
+	// refuses internal addresses.
+	AnalyticsTransport http.RoundTripper
 	// CacheDir is the response cache's disk tier (docs/EDGE-CACHE.md). Empty: memory only.
 	CacheDir string
 }
@@ -76,8 +79,9 @@ type Server struct {
 	pools map[string]*pool
 	tr    http.RoundTripper
 
-	injecting chan struct{} // MaxInjecting slots
-	analytics analyticsStats
+	injecting   chan struct{} // MaxInjecting slots
+	analytics   analyticsStats
+	analyticsUp *analyticsUpstream
 
 	// wafInFlight/wafCapacity bound concurrent WAF inspections. Capacity defaults to 32 and is
 	// kept aligned with the plugin's advertised slot count (see wafCapacityReporter) rather than
@@ -139,7 +143,8 @@ func New(cfg Config) *Server {
 	if cfg.HealthConcurrency <= 0 {
 		cfg.HealthConcurrency = 16
 	}
-	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting)}
+	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting),
+		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport)}
 	s.wafCapacity.Store(32)
 	s.tr = cfg.Transport
 	if s.tr == nil {
@@ -317,6 +322,13 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	}
 	s.pools = pools
 	s.tab.Store(t)
+	scripts := map[string]bool{}
+	for _, e := range t.hosts {
+		if e.analytics != nil {
+			scripts[e.analytics.ScriptURL] = true
+		}
+	}
+	s.analyticsUp.retain(scripts)
 	s.cache.configure(ae.GetCache())
 	s.cache.sync(t, cur.purged, ae.GetPurge())
 	return nil

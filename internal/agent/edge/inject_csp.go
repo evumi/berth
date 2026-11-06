@@ -6,16 +6,28 @@ import (
 	"strings"
 )
 
-// cspAllows reports whether every enforced policy lets the analytics script load from its
-// origin (script-src-elem, else script-src, else default-src) and lets the beacons reach the
-// data API (connect-src, else default-src). page is the host the page is served on, for 'self'.
-// Nonces, hashes and 'strict-dynamic' do not admit the injected script, so they never match.
-func cspAllows(h http.Header, a *analyticsSnippet, page string) bool {
+// cspAllowsFirstParty reports whether the page's CSP admits the first-party script and
+// beacon paths on page (the host the page is served on) over scheme.
+func cspAllowsFirstParty(h http.Header, scheme, page string) bool {
+	return cspAllows(h, &url.URL{Scheme: scheme, Host: page, Path: analyticsScriptPath},
+		&url.URL{Scheme: scheme, Host: page, Path: analyticsEventPath}, page)
+}
+
+// cspAllowsDirect reports whether the page's CSP admits the provider's own script and API URLs.
+func cspAllowsDirect(h http.Header, a *analyticsSnippet, page string) bool {
 	script, errS := url.Parse(a.ScriptURL)
 	api, errA := url.Parse(a.DataAPI)
 	if errS != nil || errA != nil {
 		return false
 	}
+	return cspAllows(h, script, api, page)
+}
+
+// cspAllows reports whether every enforced policy lets script load (script-src-elem, else
+// script-src, else default-src) and beacons reach api (connect-src, else default-src). page is
+// the host the page is served on, for 'self'. Nonces, hashes and 'strict-dynamic' do not admit
+// the injected script, so they never match.
+func cspAllows(h http.Header, script, api *url.URL, page string) bool {
 	for _, v := range h.Values("Content-Security-Policy") {
 		for _, policy := range strings.Split(v, ",") {
 			d := parseCSP(policy)

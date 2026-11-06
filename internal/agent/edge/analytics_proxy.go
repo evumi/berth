@@ -1,0 +1,244 @@
+package edge
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/evumi/berth/internal/panel/outbound"
+)
+
+// The analytics script and its beacons are served first-party, under the page's own origin:
+// a page CSP of 'self' (with nonces or a host allowlist for its own scripts) then admits them
+// without the site listing the analytics provider.
+const (
+	analyticsScriptPath = "/_berth/a/script.js"
+	analyticsEventPath  = "/_berth/a/event"
+
+	analyticsScriptTTL   = time.Hour
+	analyticsRetryAfter  = time.Minute // after a failed script fetch
+	maxAnalyticsScript   = 1 << 20
+	maxAnalyticsEvent    = 64 << 10
+	maxAnalyticsEvents   = 64 // beacons forwarded at once, edge-wide
+	analyticsUpstreamTTL = 10 * time.Second
+)
+
+// analyticsUpstream fetches the provider's script (cached per URL) and forwards beacons.
+type analyticsUpstream struct {
+	client *http.Client
+	now    func() time.Time
+	events chan struct{} // maxAnalyticsEvents slots
+
+	mu      sync.Mutex
+	scripts map[string]*scriptEntry
+}
+
+// scriptEntry is one provider script. Fields are guarded by analyticsUpstream.mu.
+type scriptEntry struct {
+	body     []byte // nil until a fetch succeeded
+	ctype    string
+	next     time.Time // when to fetch again
+	err      error     // of the last fetch, while there is no body
+	fetching bool
+	done     chan struct{} // closed when the running fetch ends
+}
+
+// newAnalyticsUpstream builds the provider client. Without a transport it refuses internal
+// addresses after DNS (redirects included): the URLs come from the panel, but the fetched
+// bytes are served publicly from the tenant's origin.
+func newAnalyticsUpstream(now func() time.Time, tr http.RoundTripper) *analyticsUpstream {
+	if tr == nil {
+		dialer := &net.Dialer{Timeout: 5 * time.Second, Control: outbound.DenyPrivate}
+		tr = &http.Transport{
+			Proxy:               nil,
+			DialContext:         dialer.DialContext,
+			TLSHandshakeTimeout: 5 * time.Second,
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     90 * time.Second,
+		}
+	}
+	return &analyticsUpstream{
+		client:  &http.Client{Transport: tr, Timeout: analyticsUpstreamTTL},
+		now:     now,
+		events:  make(chan struct{}, maxAnalyticsEvents),
+		scripts: map[string]*scriptEntry{},
+	}
+}
+
+// script returns the script at u. A cached copy is returned at once, even when it is due for a
+// refresh (which then runs in the background); only the first request for a URL waits for the
+// provider. A failed fetch is retried after analyticsRetryAfter, not on every request.
+func (a *analyticsUpstream) script(ctx context.Context, u string) (body []byte, ctype string, err error) {
+	a.mu.Lock()
+	e := a.scripts[u]
+	if e == nil {
+		e = &scriptEntry{}
+		a.scripts[u] = e
+	}
+	due := !a.now().Before(e.next)
+	if due && !e.fetching {
+		e.fetching, e.done = true, make(chan struct{})
+		go a.refresh(u, e)
+	}
+	if e.body != nil || !e.fetching {
+		body, ctype, err = e.body, e.ctype, e.err
+		a.mu.Unlock()
+		return body, ctype, err
+	}
+	done := e.done
+	a.mu.Unlock()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return e.body, e.ctype, e.err
+}
+
+func (a *analyticsUpstream) refresh(u string, e *scriptEntry) {
+	ctx, cancel := context.WithTimeout(context.Background(), analyticsUpstreamTTL)
+	defer cancel()
+	body, ctype, err := a.fetchScript(ctx, u)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err == nil {
+		e.body, e.ctype, e.err = body, ctype, nil
+		e.next = a.now().Add(analyticsScriptTTL)
+	} else {
+		if e.body == nil {
+			e.err = err
+		}
+		e.next = a.now().Add(analyticsRetryAfter)
+	}
+	e.fetching = false
+	close(e.done)
+}
+
+func (a *analyticsUpstream) fetchScript(ctx context.Context, u string) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("analytics script: %s", resp.Status)
+	}
+	body, err := outbound.ReadLimited(resp.Body, maxAnalyticsScript)
+	if err != nil {
+		return nil, "", fmt.Errorf("analytics script: %w", err)
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/javascript"
+	}
+	return body, ct, nil
+}
+
+// retain drops the scripts of URLs no host uses any more.
+func (a *analyticsUpstream) retain(urls map[string]bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for u := range a.scripts {
+		if !urls[u] {
+			delete(a.scripts, u)
+		}
+	}
+}
+
+// serveAnalytics answers the first-party script and event paths of a host with analytics.
+func (s *Server) serveAnalytics(w http.ResponseWriter, r *http.Request, e *hostEntry) {
+	if e.analytics == nil {
+		http.NotFound(w, r)
+		return
+	}
+	switch r.URL.Path {
+	case analyticsScriptPath:
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		body, ctype, err := s.analyticsUp.script(r.Context(), e.analytics.ScriptURL)
+		if err != nil {
+			s.log.Warn("edge: analytics script unavailable", "host", hostKey(r), "err", err)
+			http.Error(w, "analytics script unavailable", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", ctype)
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
+	case analyticsEventPath:
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		select {
+		case s.analyticsUp.events <- struct{}{}:
+			defer func() { <-s.analyticsUp.events }()
+		default:
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "analytics busy", http.StatusServiceUnavailable)
+			return
+		}
+		s.forwardEvent(w, r, e)
+	}
+}
+
+// forwardEvent posts the beacon to the provider with the visitor's address and user agent
+// (the provider derives unique visitors and countries from them). Cookies stay here. The
+// upstream call outlives the visitor's connection: beacons are often sent while a page unloads.
+func (s *Server) forwardEvent(w http.ResponseWriter, r *http.Request, e *hostEntry) {
+	w.Header().Set("Cache-Control", "no-store")
+	body, err := outbound.ReadLimited(r.Body, maxAnalyticsEvent)
+	if err == outbound.ErrTooLarge {
+		http.Error(w, "event too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), analyticsUpstreamTTL)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.analytics.DataAPI, bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, "analytics unavailable", http.StatusBadGateway)
+		return
+	}
+	ct := r.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "text/plain"
+	}
+	req.Header.Set("Content-Type", ct)
+	if ua := r.Header.Get("User-Agent"); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+	if ip, _, ok := s.clientIP(r, e); ok {
+		req.Header.Set("X-Forwarded-For", ip.String())
+	}
+	resp, err := s.analyticsUp.client.Do(req)
+	if err != nil {
+		s.log.Warn("edge: analytics event not forwarded", "host", hostKey(r), "err", err)
+		http.Error(w, "analytics unavailable", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	if v := resp.Header.Get("Content-Type"); v != "" {
+		w.Header().Set("Content-Type", v)
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<10))
+}

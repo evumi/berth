@@ -22,6 +22,7 @@ func newPage(t *testing.T, status int, method string, hdr http.Header, body io.R
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("X-Forwarded-Proto", "https") // as forwarded sets it on the outbound request
 	h := http.Header{"Content-Type": {"text/html; charset=utf-8"}}
 	for k, v := range hdr {
 		h[k] = v
@@ -30,12 +31,15 @@ func newPage(t *testing.T, status int, method string, hdr http.Header, body io.R
 }
 
 // wantBody puts the snippets before the last </body>, where injection puts them.
-func wantBody(body string, toolbar, analytics bool) string {
+func wantBody(body string, toolbar, analytics, direct bool) string {
 	ins := ""
 	if toolbar {
 		ins += Snippet
 	}
-	if analytics {
+	switch {
+	case analytics && direct:
+		ins += testSnip.directHTML()
+	case analytics:
 		ins += testSnip.html()
 	}
 	i := strings.LastIndex(body, "</body>")
@@ -55,6 +59,7 @@ func TestAnalyticsInjection(t *testing.T) {
 		optedOut        bool
 		noAnalytics     bool // the host has no analytics profile
 		toolbar, injAna bool
+		direct          bool // the provider's own URLs, not the first-party paths
 		noToolbar       bool
 		counts          map[string]uint64
 	}
@@ -71,21 +76,22 @@ func TestAnalyticsInjection(t *testing.T) {
 		{name: "attachment unchanged", header: http.Header{"Content-Disposition": {"attachment; filename=a.html"}}, body: page},
 		{name: "unknown encoding unchanged", header: http.Header{"Content-Encoding": {"br"}}, body: page},
 		{name: "opt out", header: http.Header{"X-Berth-Analytics": {"off"}}, body: page, toolbar: true, counts: map[string]uint64{SkipOptOut: 1}},
-		{name: "opt out wins over csp", optedOut: true, header: http.Header{"Content-Security-Policy": {"script-src 'self'"}}, body: page, toolbar: true, counts: map[string]uint64{SkipOptOut: 1}},
+		{name: "opt out wins over csp", optedOut: true, header: http.Header{"Content-Security-Policy": {"script-src 'none'"}}, body: page, toolbar: true, counts: map[string]uint64{SkipOptOut: 1}},
 		{name: "no-transform", header: http.Header{"Cache-Control": {"public, no-transform"}}, body: page, toolbar: true, counts: map[string]uint64{SkipNoTransform: 1}},
-		{name: "csp script-src blocks", header: http.Header{"Content-Security-Policy": {"script-src 'self'"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
-		{name: "csp default-src blocks", header: http.Header{"Content-Security-Policy": {"default-src 'self' https://other.test"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
+		{name: "csp script-src blocks", header: http.Header{"Content-Security-Policy": {"script-src https://other.test"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
+		{name: "csp admits only the provider", header: http.Header{"Content-Security-Policy": {"script-src https://cdn.evumi.test; connect-src https://api.evumi.test"}}, body: page, toolbar: true, injAna: true, direct: true, counts: injected},
+		{name: "csp default-src blocks", header: http.Header{"Content-Security-Policy": {"default-src https://other.test"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
 		{name: "csp none", header: http.Header{"Content-Security-Policy": {"script-src 'none'"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
 		{name: "csp nonce does not admit", header: http.Header{"Content-Security-Policy": {"script-src 'nonce-abc' 'strict-dynamic'"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
-		{name: "csp script-src-elem wins", header: http.Header{"Content-Security-Policy": {"script-src-elem 'self'; script-src *"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
-		{name: "csp path prefix mismatch", header: http.Header{"Content-Security-Policy": {"script-src https://cdn.evumi.test/other/"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
-		{name: "csp second policy blocks", header: http.Header{"Content-Security-Policy": {"script-src *", "script-src 'self'"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
-		{name: "csp connect-src blocks api", header: http.Header{"Content-Security-Policy": {"script-src https://cdn.evumi.test; connect-src 'self'"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
-		{name: "csp script allowed", header: http.Header{"Content-Security-Policy": {"script-src https://cdn.evumi.test"}}, body: page, toolbar: true, injAna: true, counts: injected},
-		{name: "csp exact path allowed", header: http.Header{"Content-Security-Policy": {"script-src https://cdn.evumi.test/s.js"}}, body: page, toolbar: true, injAna: true, counts: injected},
+		{name: "csp script-src-elem wins", header: http.Header{"Content-Security-Policy": {"script-src-elem https://other.test; script-src *"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
+		{name: "csp path prefix mismatch", header: http.Header{"Content-Security-Policy": {"script-src https://app.example/other/"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
+		{name: "csp second policy blocks", header: http.Header{"Content-Security-Policy": {"script-src *", "script-src https://other.test"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
+		{name: "csp connect-src blocks api", header: http.Header{"Content-Security-Policy": {"script-src 'self'; connect-src https://api.evumi.test"}}, body: page, toolbar: true, counts: map[string]uint64{SkipCSP: 1}},
+		{name: "csp self allowed", header: http.Header{"Content-Security-Policy": {"script-src 'self' 'nonce-abc'; connect-src 'self' https:"}}, body: page, toolbar: true, injAna: true, counts: injected},
+		{name: "csp exact path allowed", header: http.Header{"Content-Security-Policy": {"script-src https://app.example/_berth/a/script.js"}}, body: page, toolbar: true, injAna: true, counts: injected},
 		{name: "csp wildcard allowed", header: http.Header{"Content-Security-Policy": {"script-src *"}}, body: page, toolbar: true, injAna: true, counts: injected},
 		{name: "csp scheme source allowed", header: http.Header{"Content-Security-Policy": {"script-src https:"}}, body: page, toolbar: true, injAna: true, counts: injected},
-		{name: "csp connect-src via default-src", header: http.Header{"Content-Security-Policy": {"default-src https://cdn.evumi.test https://api.evumi.test"}}, body: page, toolbar: true, injAna: true, counts: injected},
+		{name: "csp connect-src via default-src", header: http.Header{"Content-Security-Policy": {"default-src 'self'"}}, body: page, toolbar: true, injAna: true, counts: injected},
 		{name: "csp report-only ignored", header: http.Header{"Content-Security-Policy-Report-Only": {"script-src 'self'"}}, body: page, toolbar: true, injAna: true, counts: injected},
 		{name: "existing data-domain tracker", body: `<script src="/t.js" data-domain="old.example"></script><body>x</body>`, toolbar: true, counts: map[string]uint64{SkipExistingTracker: 1}},
 		{name: "existing tracker upper case", body: `<SCRIPT DATA-DOMAIN="x"></SCRIPT><body>x</body>`, toolbar: true, counts: map[string]uint64{SkipExistingTracker: 1}},
@@ -113,7 +119,7 @@ func TestAnalyticsInjection(t *testing.T) {
 				resp := newPage(t, status, method, c.header, &chunked{s: c.body, n: chunk})
 				s.injectPage(resp, pg)
 				got := readAllString(t, resp.Body)
-				if want := wantBody(c.body, c.toolbar, c.injAna); got != want {
+				if want := wantBody(c.body, c.toolbar, c.injAna, c.direct); got != want {
 					t.Fatalf("chunks of %d: body\n got %q\nwant %q", chunk, got, want)
 				}
 				if !maps.Equal(s.AnalyticsCounts()["app.example"], c.counts) {
@@ -138,7 +144,7 @@ func TestAnalyticsGzip(t *testing.T) {
 		s := New(Config{MaxInjecting: 4})
 		resp := newPage(t, http.StatusOK, http.MethodGet, http.Header{"Content-Encoding": {"gzip"}}, &chunked{s: zb.String(), n: chunk})
 		s.injectPage(resp, pageInfo{analytics: testSnip})
-		if got, want := readAllString(t, resp.Body), wantBody(page, true, true); got != want {
+		if got, want := readAllString(t, resp.Body), wantBody(page, true, true, false); got != want {
 			t.Fatalf("chunks of %d: %q, want %q", chunk, got, want)
 		}
 		if resp.Header.Get("Content-Encoding") != "" {
@@ -163,12 +169,12 @@ func TestAnalyticsBudget(t *testing.T) {
 	if got := s.AnalyticsCounts()["app.example"][SkipBudget]; got != 1 {
 		t.Fatalf("budget count %d", got)
 	}
-	if got := readAllString(t, first.Body); got != wantBody("<body>a</body>", true, true) {
+	if got := readAllString(t, first.Body); got != wantBody("<body>a</body>", true, true, false) {
 		t.Fatalf("first page %q", got)
 	}
 	third := newPage(t, http.StatusOK, http.MethodGet, nil, strings.NewReader("<body>c</body>"))
 	s.injectPage(third, pageInfo{analytics: testSnip})
-	if got := readAllString(t, third.Body); got != wantBody("<body>c</body>", true, true) {
+	if got := readAllString(t, third.Body); got != wantBody("<body>c</body>", true, true, false) {
 		t.Fatalf("third page after release %q", got)
 	}
 	if got := s.AnalyticsCounts()["app.example"][OutcomeInjected]; got != 2 {
