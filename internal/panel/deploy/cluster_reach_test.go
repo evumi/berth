@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -173,5 +174,61 @@ func TestClusterRedeployRepublishesLoopbackPrimary(t *testing.T) {
 		if !strings.Contains(ev, want) {
 			t.Fatalf("no %q in timeline:\n%s", want, ev)
 		}
+	}
+}
+
+// A proxy on another node than a loopback-published primary cannot resolve it, so a replacement
+// started there before the primary is republished fails its health check ("no server
+// available"). Outdated proxies on such nodes are replaced only after the primary moves.
+func TestClusterRedeployDefersRemoteProxies(t *testing.T) {
+	e := newTestEnv(t, 2)
+	ctx := context.Background()
+	redisCluster(e, "svc_kv", 2)
+	e.wait(e.queue("svc_kv", nil).ID, core.DeployLive)
+	e.settle()
+	pi := e.live("svc_kv")[e.primaryOf("svc_kv")][0]
+	_, port, _ := strings.Cut(pi.BackendAddr, ":")
+	if err := e.st.Org(e.org).UpdateInstanceAddr(ctx, pi.ID, pi.ContainerID, "127.0.0.1:"+port); err != nil {
+		t.Fatal(err)
+	}
+	e.agents.reset()
+	handover := handoverHook(e, "svc_kv")
+	var mu sync.Mutex
+	early, remote := false, 0
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_config" {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Ok: true, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: &agentpb.DatabaseControlResult{Position: "# berth-redis-proxy 000000000000"}}}, nil, true
+		}
+		if run := m.GetRun(); run != nil && run.GetImage() == databases.HAProxyImage && node != pi.NodeID {
+			mu.Lock()
+			remote++
+			for _, i := range e.live("svc_kv")[e.primaryOf("svc_kv")] {
+				if core.LoopbackBackend(i.BackendAddr) {
+					early = true
+				}
+			}
+			mu.Unlock()
+		}
+		return handover(node, m)
+	})
+	d := e.queue("svc_kv", func(d *core.Deployment) { d.Trigger = "config" })
+	e.wait(d.ID, core.DeployLive)
+	e.settle()
+	mu.Lock()
+	defer mu.Unlock()
+	if early || remote != 1 {
+		t.Fatalf("remote proxy started %d time(s), before the primary moved: %t\n%s", remote, early, e.events(d.ID))
+	}
+	proxies := e.live("svc_kv")[databases.ProxyMember]
+	if len(proxies) != 2 {
+		t.Fatalf("proxies %+v", proxies)
+	}
+	for _, p := range proxies {
+		if p.DeploymentID != d.ID {
+			t.Fatalf("proxy %s on node %s is from %s", p.ID, p.NodeID, p.DeploymentID)
+		}
+	}
+	if ev := e.events(d.ID); !strings.Contains(ev, "starting the members on other nodes") {
+		t.Fatalf("timeline:\n%s", ev)
 	}
 }

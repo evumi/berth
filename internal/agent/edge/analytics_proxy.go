@@ -227,6 +227,9 @@ func (s *Server) forwardEvent(w http.ResponseWriter, r *http.Request, e *hostEnt
 		req.Header.Set("User-Agent", ua)
 	}
 	if ip, _, ok := s.clientIP(r, e); ok {
+		// X-Plausible-IP wins over CF-Connecting-IP at the provider: behind Cloudflare that header
+		// names this edge, so every visitor would be one data-center address.
+		req.Header.Set("X-Plausible-IP", ip.String())
 		req.Header.Set("X-Forwarded-For", ip.String())
 	}
 	resp, err := s.analyticsUp.client.Do(req)
@@ -236,8 +239,11 @@ func (s *Server) forwardEvent(w http.ResponseWriter, r *http.Request, e *hostEnt
 		return
 	}
 	defer resp.Body.Close()
-	if v := resp.Header.Get("Content-Type"); v != "" {
-		w.Header().Set("Content-Type", v)
+	// A dropped event is still a 202; the header is the only sign of it in the browser.
+	for _, h := range []string{"Content-Type", "X-Plausible-Dropped"} {
+		if v := resp.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<10))

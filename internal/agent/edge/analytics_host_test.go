@@ -69,6 +69,7 @@ func newEvumiStub(t *testing.T) *evumiStub {
 			st.event = r.Clone(context.Background())
 			b, _ := io.ReadAll(r.Body)
 			st.eventBody = string(b)
+			w.Header().Set("X-Plausible-Dropped", "1")
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = io.WriteString(w, "ok")
 		}
@@ -116,6 +117,9 @@ func TestAnalyticsFirstPartyProxy(t *testing.T) {
 	if body := readAll(t, resp.Body); resp.StatusCode != http.StatusAccepted || body != "ok" {
 		t.Fatalf("event: %d %q", resp.StatusCode, body)
 	}
+	if resp.Header.Get("X-Plausible-Dropped") != "1" {
+		t.Fatal("the provider's drop signal did not reach the browser")
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.event == nil {
@@ -126,6 +130,9 @@ func TestAnalyticsFirstPartyProxy(t *testing.T) {
 	}
 	if got := st.event.Header.Get("X-Forwarded-For"); got != "203.0.113.9" {
 		t.Fatalf("X-Forwarded-For = %q", got)
+	}
+	if got := st.event.Header.Get("X-Plausible-IP"); got != "203.0.113.9" {
+		t.Fatalf("X-Plausible-IP = %q", got)
 	}
 	if got := st.event.Header.Get("User-Agent"); got != "Mozilla/5.0 test" {
 		t.Fatalf("User-Agent = %q", got)

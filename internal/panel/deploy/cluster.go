@@ -154,21 +154,17 @@ func (c *cluster) reaches(node string) bool {
 	return !core.LoopbackBackend(c.inst[p].BackendAddr)
 }
 
-// deferRemote handles member m (or a new member, m < 0) on node that cannot reach the primary.
-// When the primary's node has a mesh address, replacing the primary publishes it there: the
-// member waits for that (nil). Otherwise nothing this deployment does makes it reachable.
-func (c *cluster) deferRemote(ctx context.Context, m int, node string) error {
+// deferRemote handles what (a member or a proxy) on node that cannot reach the primary. When
+// the primary's node has a mesh address, replacing the primary publishes it there: what waits
+// for that (nil). Otherwise nothing this deployment does makes it reachable.
+func (c *cluster) deferRemote(ctx context.Context, what, node string) error {
 	p := c.primary()
 	pn := c.nodes[c.members[p].NodeID]
-	what := "A new database member"
-	if m >= 0 {
-		what = fmt.Sprintf("Database member %d", m)
-	}
 	if c.primaryRepublishes() {
 		c.deferMembers(ctx)
 		return nil
 	}
-	return fmt.Errorf("%s on node %s cannot replicate from the primary (member %d): it is published on %s on node %s, which other nodes cannot reach; give that node a mesh address, or keep the members on one node", what, nodeName(c.nodes[node]), p, c.inst[p].BackendAddr, nodeName(pn))
+	return fmt.Errorf("%s on node %s cannot reach the primary (member %d): it is published on %s on node %s, which other nodes cannot reach; give that node a mesh address, or keep the members on one node", what, nodeName(c.nodes[node]), p, c.inst[p].BackendAddr, nodeName(pn))
 }
 
 // primaryRepublishes: the primary is published on loopback while its node has a mesh address,
@@ -189,7 +185,7 @@ func (c *cluster) deferMembers(ctx context.Context) {
 	}
 	c.deferred = true
 	p := c.primary()
-	c.r.event(ctx, "", fmt.Sprintf("The primary (member %d) is published on %s, which other nodes cannot reach. Members on other nodes are started after the primary is replaced on its node's mesh address.", p, c.inst[p].BackendAddr))
+	c.r.event(ctx, "", fmt.Sprintf("The primary (member %d) is published on %s, which other nodes cannot reach. Members and database proxies on other nodes are started after the primary is replaced on its node's mesh address.", p, c.inst[p].BackendAddr))
 }
 
 // clusterDeploy is the strategy of a clustered database (see the top of this file).
@@ -850,7 +846,7 @@ func (c *cluster) replaceReplicas(ctx context.Context) error {
 			continue
 		}
 		if node := c.members[o].NodeID; !c.reaches(node) {
-			if err := c.deferRemote(ctx, o, node); err != nil {
+			if err := c.deferRemote(ctx, fmt.Sprintf("Database member %d", o), node); err != nil {
 				return err
 			}
 			continue
@@ -945,7 +941,7 @@ func (c *cluster) scaleUp(ctx context.Context, want int) error {
 			return err
 		}
 		if !c.reaches(node.ID) {
-			return c.deferRemote(ctx, -1, node.ID)
+			return c.deferRemote(ctx, "A new database member", node.ID)
 		}
 		m := &core.DBMember{OrgID: r.dep.OrgID, ServiceID: r.svc.ID, EnvironmentID: r.env.ID, Ordinal: o, NodeID: node.ID, Role: core.DBSyncing, CreatedAt: r.now()}
 		if err := r.os.PutDBMember(ctx, m); err != nil {
@@ -1068,6 +1064,14 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		outdated := old != nil && bindingMatches && !loopback && c.proxyOutdated(ctx, old)
 		if old != nil && bindingMatches && !outdated && !loopback {
 			if err := c.serve(ctx, old); err != nil {
+				return err
+			}
+			continue
+		}
+		// A new proxy whose node cannot resolve the primary never passes its health check
+		// ("no server available"), so it starts once the primary is republished.
+		if !c.reaches(id) {
+			if err := c.deferRemote(ctx, "The database proxy", id); err != nil {
 				return err
 			}
 			continue
