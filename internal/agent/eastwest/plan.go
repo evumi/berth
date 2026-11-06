@@ -174,9 +174,17 @@ func ProxyName(envID string, slot int) string {
 	return NamePrefix + envID + "-" + strconv.Itoa(slot)
 }
 
+// Placement is where shared aliases run now: environment id -> alias -> slot.
+type Placement map[string]map[string]int
+
 // Plan validates a request and turns it into proxy containers, sorted by name. Services without
 // backends are dropped (nothing to forward to). The output is deterministic.
-func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
+func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) { return PlanKeep(req, nil) }
+
+// PlanKeep is Plan that keeps every alias of keep in its slot where the ports allow: a container
+// whose aliases change is recreated with a new address, so one alias leaving or joining must
+// not move the others.
+func PlanKeep(req *agentpb.ApplyEnvProxies, keep Placement) ([]Proxy, error) {
 	var out []Proxy
 	seenEnv := map[string]bool{}
 	for _, e := range req.GetEnvs() {
@@ -294,7 +302,7 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 			continue
 		}
 		sort.Slice(svcs, func(i, j int) bool { return svcs[i].Alias < svcs[j].Alias })
-		out = append(out, slots(envID, e.GetNetwork(), labels, svcs)...)
+		out = append(out, slots(envID, e.GetNetwork(), labels, svcs, keep[envID])...)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
@@ -319,12 +327,14 @@ func parseBackends(envID, alias string, in []string) ([]netip.AddrPort, error) {
 	return out, nil
 }
 
-// slots packs services into as few containers as possible with unique ports per container,
-// first fit in alias order (stable while the set does not change). Instance aliases stay out
-// of the packing, one container each, so adding or removing one changes no other container.
-func slots(envID, netName string, labels map[string]string, svcs []Service) []Proxy {
-	var ps, own []Proxy
-	var used []map[int]bool
+// slots packs services into containers with unique ports per container. Aliases in keep stay
+// in their slot when its ports are free; the rest go first fit in alias order into the existing
+// slots, then into the lowest free slot number. Instance aliases stay out of the packing, one
+// container each, so adding or removing one changes no other container.
+func slots(envID, netName string, labels map[string]string, svcs []Service, keep map[string]int) []Proxy {
+	var own []Proxy
+	bySlot := map[int]*Proxy{}
+	used := map[int]map[int]bool{}
 	copyLabels := func() map[string]string {
 		l := map[string]string{}
 		for k, v := range labels {
@@ -332,41 +342,64 @@ func slots(envID, netName string, labels map[string]string, svcs []Service) []Pr
 		}
 		return l
 	}
-	free := func(u map[int]bool, s Service) bool {
+	free := func(n int, s Service) bool {
 		for _, p := range s.ports() {
-			if u[p] {
+			if used[n][p] {
 				return false
 			}
 		}
 		return true
 	}
+	put := func(n int, s Service) {
+		if bySlot[n] == nil {
+			bySlot[n] = &Proxy{EnvID: envID, Network: netName, Slot: n, Name: ProxyName(envID, n), Labels: copyLabels()}
+			used[n] = map[int]bool{}
+		}
+		for _, p := range s.ports() {
+			used[n][p] = true
+		}
+		bySlot[n].Services = append(bySlot[n].Services, s)
+	}
+	var rest []Service
 	for _, s := range svcs {
 		if s.Instance {
 			own = append(own, Proxy{EnvID: envID, Network: netName, Slot: InstanceSlot, Name: InstanceProxyName(envID, s.Alias), Labels: copyLabels(), Services: []Service{s}})
 			continue
 		}
-		placed := false
-		for i := range ps {
-			if free(used[i], s) {
-				for _, p := range s.ports() {
-					used[i][p] = true
-				}
-				ps[i].Services = append(ps[i].Services, s)
-				placed = true
+		if n, ok := keep[s.Alias]; ok && n >= 0 && n < MaxServicesPerEnv && free(n, s) {
+			put(n, s)
+			continue
+		}
+		rest = append(rest, s)
+	}
+	for _, s := range rest {
+		n, placed := 0, false
+		for _, i := range sortedSlots(bySlot) {
+			if free(i, s) {
+				n, placed = i, true
 				break
 			}
 		}
-		if !placed {
-			n := len(ps)
-			ps = append(ps, Proxy{EnvID: envID, Network: netName, Slot: n, Name: ProxyName(envID, n), Labels: copyLabels(), Services: []Service{s}})
-			u := map[int]bool{}
-			for _, p := range s.ports() {
-				u[p] = true
-			}
-			used = append(used, u)
+		for ; !placed && bySlot[n] != nil; n++ {
 		}
+		put(n, s)
+	}
+	var ps []Proxy
+	for _, n := range sortedSlots(bySlot) {
+		p := *bySlot[n]
+		sort.Slice(p.Services, func(i, j int) bool { return p.Services[i].Alias < p.Services[j].Alias })
+		ps = append(ps, p)
 	}
 	return append(ps, own...)
+}
+
+func sortedSlots(m map[int]*Proxy) []int {
+	out := make([]int, 0, len(m))
+	for n := range m {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
 }
 
 // Config renders the HAProxy configuration of a proxy. Every interpolated value was validated

@@ -288,3 +288,24 @@ func TestPlanInstanceProxies(t *testing.T) {
 		t.Fatalf("instance alias with a hostname: %v", err)
 	}
 }
+
+func TestPlanKeep(t *testing.T) {
+	req := &agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a",
+		svc("api", 3000, "100.64.0.4:1"), svc("db", 5432, "100.64.0.2:2"), svc("web", 3000, "100.64.0.3:3"),
+		svc("cache", 6379, "100.64.0.2:4"))}}
+	keep := Placement{"env_a": {"web": 0, "db": 3, "api": 0, "berth-gone": 1}}
+	ps, err := PlanKeep(req, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, p := range ps {
+		names = append(names, p.Name+"="+strings.Join(p.Aliases(), ","))
+	}
+	// api keeps slot 0 and db slot 3. web lost its slot's port to api, so it and the new cache
+	// go first fit into the existing slots; slots 1 and 2 stay unused.
+	want := "berth-envproxy-env_a=api,cache berth-envproxy-env_a-3=db,web"
+	if got := strings.Join(names, " "); got != want {
+		t.Fatalf("plan = %s, want %s", got, want)
+	}
+}

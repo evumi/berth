@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 )
@@ -154,6 +155,15 @@ func TestManagerLifecycle(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state.json")
 	m := New(Config{Docker: fd, Isolator: &Isolator{Exec: fe}, StateFile: state, HostAddrs: hosts, Log: quiet(),
 		ExtraLabels: map[string]string{"berth.test": "1"}})
+	now := time.Unix(1_700_000_000, 0)
+	var later []func()
+	m.now = func() time.Time { return now }
+	m.after = func(d time.Duration, f func()) {
+		if d != DefaultReplaceGrace {
+			t.Errorf("grace %s", d)
+		}
+		later = append(later, f)
+	}
 	m.Init(ctx)
 	if ok, why := m.Isolation(); !ok {
 		t.Fatalf("isolation after init: %s", why)
@@ -214,13 +224,28 @@ func TestManagerLifecycle(t *testing.T) {
 		t.Fatalf("stale apply did %s", got)
 	}
 
-	// New alias: the new container starts before the old one goes.
+	// New alias: the new container starts, and the old one keeps answering (with its backends
+	// allowlisted) for the grace period, for clients that still hold its address.
 	apply("0004", env("env_a", svc("db", 5432, "100.64.0.2:32001"), svc("cache", 6379, "100.64.0.2:32003")),
 		env("env_b", svc("api", 8080, "100.64.0.4:32004")))
 	want := "rename berth-envproxy-env_a berth-envproxy-env_a-replaced; create berth-envproxy-env_a cache,db; " +
-		"create berth-envproxy-env_b api; remove berth-envproxy-env_a-replaced; reload berth-envproxy-env_a; reload berth-envproxy-env_b"
+		"create berth-envproxy-env_b api; reload berth-envproxy-env_a; reload berth-envproxy-env_b"
 	if got := fd.takeOps(); got != want {
 		t.Fatalf("ops = %s\nwant  %s", got, want)
+	}
+	if !strings.Contains(string(fe.stdin["iptables-restore"]), "-s 172.20.0.2/32 -p tcp -m conntrack --ctorigdst 100.64.0.2/32 --ctorigdstport 32001 -j RETURN") {
+		t.Fatal("the replaced proxy lost its allowlist")
+	}
+	if m.Refresh(ctx); fd.takeOps() != "" || len(later) != 1 {
+		t.Fatalf("replaced proxy touched within its grace (%d timers)", len(later))
+	}
+	now = now.Add(DefaultReplaceGrace)
+	later[0]()
+	if got := fd.takeOps(); got != "remove berth-envproxy-env_a-replaced" {
+		t.Fatalf("after the grace: %s", got)
+	}
+	if strings.Contains(string(fe.stdin["iptables-restore"]), "-s 172.20.0.2/32") {
+		t.Fatal("the removed proxy is still allowlisted")
 	}
 
 	// A restarted agent restores the set from its state file and does nothing new.
@@ -302,5 +327,43 @@ func TestManagerCreateFailureKeepsOldProxy(t *testing.T) {
 func TestVersionLess(t *testing.T) {
 	if !versionLess("0000000000000001-aa", "0000000000000002-00") || !versionLess("2", "10") || versionLess("10", "9") || !versionLess("9", "10") {
 		t.Fatal("versionLess")
+	}
+}
+
+// Removing one alias of a port shared by several (cluster members) leaves the others in their
+// containers: a recreated container has a new address, which clients may still have cached.
+func TestManagerKeepsSlots(t *testing.T) {
+	ctx := context.Background()
+	fd := newFakeDocker("berth-env_a")
+	m := New(Config{Docker: fd, IsolationOff: "x", Log: quiet(), HostAddrs: hosts, ReplaceGrace: -1})
+	members := func(ver string, aliases ...string) {
+		t.Helper()
+		var svcs []*agentpb.ProxiedService
+		for _, a := range aliases {
+			svcs = append(svcs, svc(a, 6379, "100.64.0.2:3200"+a[len(a)-1:]))
+		}
+		if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: ver, Envs: []*agentpb.EnvProxy{env("env_a", svcs...)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	members("1", "kv--m0", "kv--m1", "kv--m2")
+	fd.takeOps()
+	ids := map[string]string{}
+	for _, n := range []string{"berth-envproxy-env_a-1", "berth-envproxy-env_a-2"} {
+		ids[n] = fd.byName(n).ID
+	}
+	members("2", "kv--m1", "kv--m2")
+	if got := fd.takeOps(); got != "remove berth-envproxy-env_a" {
+		t.Fatalf("ops = %s", got)
+	}
+	for n, id := range ids {
+		if c := fd.byName(n); c == nil || c.ID != id {
+			t.Fatalf("%s was recreated", n)
+		}
+	}
+	// A new member takes the free slot; nothing else moves.
+	members("3", "kv--m1", "kv--m2", "kv--m3")
+	if got := fd.takeOps(); got != "create berth-envproxy-env_a kv--m3" {
+		t.Fatalf("ops = %s", got)
 	}
 }

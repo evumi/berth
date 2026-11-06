@@ -107,8 +107,15 @@ type Config struct {
 	// GatewayPorts lists the shared preview database gateway ports per network
 	// (configsrv.Server.DatabasePorts); nil: none. SetGatewayPorts sets it after New.
 	GatewayPorts func() map[string][]int
+	// ReplaceGrace is how long a proxy replaced by one with other aliases keeps running, so
+	// clients holding its address in a DNS cache still reach their backends (default
+	// DefaultReplaceGrace; negative: removed at once).
+	ReplaceGrace time.Duration
 	Log          *slog.Logger
 }
+
+// DefaultReplaceGrace outlasts the DNS hold of the database proxies (2 s) and of most clients.
+const DefaultReplaceGrace = 15 * time.Second
 
 // Manager applies ApplyEnvProxies and keeps proxies and isolation rules in place. It is safe
 // for concurrent use; applies are serialized.
@@ -119,6 +126,11 @@ type Manager struct {
 	version string
 	req     *agentpb.ApplyEnvProxies
 	written map[string]string // container id -> config hash last copied in
+	served  map[string]Proxy  // container id -> the proxy its config was written for
+	// retiring are replaced proxies still running out ReplaceGrace, by container id.
+	retiring map[string]retiring
+	now      func() time.Time
+	after    func(time.Duration, func())
 
 	isoMu  sync.Mutex
 	isoOK  bool
@@ -149,7 +161,11 @@ func New(cfg Config) *Manager {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	m := &Manager{cfg: cfg, written: map[string]string{}, req: &agentpb.ApplyEnvProxies{}}
+	if cfg.ReplaceGrace == 0 {
+		cfg.ReplaceGrace = DefaultReplaceGrace
+	}
+	m := &Manager{cfg: cfg, written: map[string]string{}, served: map[string]Proxy{}, retiring: map[string]retiring{},
+		req: &agentpb.ApplyEnvProxies{}, now: time.Now, after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 	if cfg.Isolator == nil {
 		m.isoErr = cfg.IsolationOff
 		if m.isoErr == "" {
@@ -283,11 +299,48 @@ func (m *Manager) saveLocked() error {
 }
 
 // replacedSuffix marks a proxy that is being replaced by a container with other aliases: the
-// old one keeps answering until the new one runs.
+// old one keeps answering until the new one runs, and for ReplaceGrace after that.
 const replacedSuffix = "-replaced"
 
+// retiring is a replaced proxy: its name, and the backends its config still forwards to (its
+// allowlist until it goes).
+type retiring struct {
+	name     string
+	network  string
+	backends []netip.AddrPort
+	until    time.Time
+}
+
+// placement reads where the shared aliases of the running proxies are.
+func placement(cs []ProxyContainer) Placement {
+	out := Placement{}
+	for _, c := range cs {
+		if strings.HasSuffix(c.Name, replacedSuffix) {
+			continue
+		}
+		slot, err := strconv.Atoi(c.Labels[LabelSlot])
+		env := c.Labels[LabelEnv]
+		if err != nil || slot < 0 || env == "" {
+			continue
+		}
+		if out[env] == nil {
+			out[env] = map[string]int{}
+		}
+		for _, a := range strings.Split(c.Labels[LabelAliases], ",") {
+			if a != "" {
+				out[env][a] = slot
+			}
+		}
+	}
+	return out
+}
+
 func (m *Manager) reconcileLocked(ctx context.Context) error {
-	plan, err := Plan(m.req)
+	existing, err := m.cfg.Docker.ListProxies(ctx)
+	if err != nil {
+		return err
+	}
+	plan, err := PlanKeep(m.req, placement(existing))
 	if err != nil {
 		return err // validated on Apply; only a hand-edited state file gets here
 	}
@@ -301,7 +354,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 		netByName[n.Name] = n
 	}
 	var errs []error
-	started, err := m.containersLocked(ctx, plan, netByName)
+	started, err := m.containersLocked(ctx, plan, existing, netByName)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -322,15 +375,18 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 
 // containersLocked brings the proxy containers in line with plan and returns the ids of the
 // containers it started.
-func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, nets map[string]NetInfo) ([]string, error) {
-	existing, err := m.cfg.Docker.ListProxies(ctx)
-	if err != nil {
-		return nil, err
-	}
+func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing []ProxyContainer, nets map[string]NetInfo) ([]string, error) {
 	var started []string
 	byName := map[string]ProxyContainer{}
+	ids := map[string]bool{}
 	for _, c := range existing {
 		byName[c.Name] = c
+		ids[c.ID] = true
+	}
+	for id := range m.retiring {
+		if !ids[id] {
+			delete(m.retiring, id)
+		}
 	}
 	want := map[string]bool{}
 	var errs []error
@@ -352,7 +408,7 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, nets map[s
 					continue
 				}
 				started = append(started, c.ID)
-				m.written[c.ID] = hash
+				m.written[c.ID], m.served[c.ID] = hash, p
 				continue
 			}
 			if m.written[c.ID] != hash {
@@ -366,6 +422,7 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, nets map[s
 				}
 				m.written[c.ID] = hash
 			}
+			m.served[c.ID] = p
 			continue
 		}
 		if _, ok := nets[p.Network]; !ok {
@@ -383,6 +440,7 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, nets map[s
 			if old, ok := byName[p.Name+replacedSuffix]; ok {
 				_ = m.cfg.Docker.Remove(ctx, old.ID)
 				delete(byName, old.Name)
+				m.forget(old.ID)
 			}
 			if err := m.cfg.Docker.Rename(ctx, c.ID, p.Name+replacedSuffix); err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", p.Name, err))
@@ -411,8 +469,13 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, nets map[s
 			}
 			continue
 		}
-		m.written[id] = hash
+		m.written[id], m.served[id] = hash, p
 		started = append(started, id)
+		if prev, ok := m.served[c.ID]; have && ok && m.cfg.ReplaceGrace > 0 {
+			m.retiring[c.ID] = retiring{name: p.Name + replacedSuffix, network: prev.Network, backends: prev.Backends(),
+				until: m.now().Add(m.cfg.ReplaceGrace)}
+			m.after(m.cfg.ReplaceGrace, m.reconcileLater)
+		}
 		m.cfg.Log.Info("env proxy started", "name", p.Name, "aliases", strings.Join(p.Aliases(), ","))
 	}
 	names := make([]string, 0, len(byName))
@@ -425,16 +488,36 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, nets map[s
 			continue
 		}
 		c := byName[n]
+		if r, ok := m.retiring[c.ID]; ok && r.name == n && m.now().Before(r.until) {
+			continue
+		}
 		if err := m.cfg.Docker.Remove(ctx, c.ID); err != nil {
 			errs = append(errs, fmt.Errorf("remove %s: %w", n, err))
 			continue
 		}
-		delete(m.written, c.ID)
+		m.forget(c.ID)
 		if !strings.HasSuffix(n, replacedSuffix) {
 			m.cfg.Log.Info("env proxy removed", "name", n)
 		}
 	}
 	return started, errors.Join(errs...)
+}
+
+func (m *Manager) forget(id string) {
+	delete(m.written, id)
+	delete(m.served, id)
+	delete(m.retiring, id)
+}
+
+// reconcileLater removes the proxies whose grace ended.
+func (m *Manager) reconcileLater() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.reconcileLocked(ctx); err != nil {
+		m.cfg.Log.Warn("env proxies", "err", err)
+	}
 }
 
 func (m *Manager) ensureImage(ctx context.Context) error {
@@ -513,6 +596,15 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 		}
 		in.Proxies = append(in.Proxies, ProxyRule{Bridge: n.Bridge, IP: ip, Backends: p.Backends()})
 	}
+	for _, id := range sortedKeys(m.retiring) {
+		r := m.retiring[id]
+		c, ok := byName[r.name]
+		n, nok := netByName[r.network]
+		if !ok || !nok || c.ID != id || !c.IPs[r.network].IsValid() {
+			continue
+		}
+		in.Proxies = append(in.Proxies, ProxyRule{Bridge: n.Bridge, IP: c.IPs[r.network], Backends: r.backends})
+	}
 	v6err, err := m.cfg.Isolator.Apply(ctx, in)
 	if err != nil {
 		m.setIsolation(false, err.Error())
@@ -536,6 +628,15 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 	}
 	m.setIsolation(true, "")
 	return nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func netsByName(nets []NetInfo) map[string]NetInfo {

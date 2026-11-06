@@ -393,7 +393,9 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 		HostAddrs:   hostAddrsOf(ex),
 		MeshRanges:  []netip.Prefix{meshRange},
 		ExtraLabels: testLabels,
-		Log:         quiet(),
+		// The steps below expect a replaced proxy gone at once.
+		ReplaceGrace: -1,
+		Log:          quiet(),
 	})
 	m.Init(ctx)
 	if ok, why := m.Isolation(); !ok {
@@ -527,7 +529,9 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 			t.Fatalf("env X -> %s:8080 after the update: ok=%v out=%q\n%s", alias, ok, out, rules)
 		}
 	}
-	t.Logf("db proxy kept its container: %v (cache sorts first, so slot 0 changed aliases and was replaced)", names[ProxyName(envX, 0)] == before)
+	if names[ProxyName(envX, 0)] != before {
+		t.Fatal("db's proxy was recreated although only cache joined (in a slot of its own)")
+	}
 	// A replacement backend and a renamed display slug keep the exact same service hostname.
 	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000003-a", Envs: []*agentpb.EnvProxy{{
 		EnvId: envX, Network: netX, DnsCode: dnsEnv.DNSCode, EnvironmentKind: string(kind), Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX},
