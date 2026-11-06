@@ -98,6 +98,7 @@ func TestParse(t *testing.T) {
 		{"mysql replica stopped", parseMySQLStatus, "1\tOFF\tON\t0\tuuid:1-5\n", "replica", false, 0},
 		{"redis primary", parseRedisInfo, "# Replication\r\nrole:master\r\nmaster_repl_offset:42\r\n", "primary", true, 0},
 		{"redis replica down", parseRedisInfo, "role:slave\r\nmaster_link_status:down\r\n", "replica", false, 0},
+		{"redis replica full sync", parseRedisInfo, "role:slave\r\nmaster_link_status:down\r\nmaster_sync_in_progress:1\r\nmaster_sync_left_bytes:4096\r\n", "replica", false, 4096},
 		{"mongo", parseJSON, `{"role":"replica","ready":true,"lag":3,"position":"Timestamp(1, 2)"}`, "replica", true, 3},
 		{"mongo uninitialized", parseJSON, `{"role":"uninitialized"}`, "uninitialized", false, 0},
 	} {

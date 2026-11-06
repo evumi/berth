@@ -579,7 +579,12 @@ func parseRedisInfo(out []byte) (*agentpb.DatabaseControlResult, error) {
 	case "master":
 		return &agentpb.DatabaseControlResult{Role: "primary", Ready: true, Position: info["master_repl_offset"]}, nil
 	case "slave":
-		return &agentpb.DatabaseControlResult{Role: "replica", Ready: info["master_link_status"] == "up", Position: info["slave_repl_offset"]}, nil
+		r := &agentpb.DatabaseControlResult{Role: "replica", Ready: info["master_link_status"] == "up", Position: info["slave_repl_offset"]}
+		// During a full sync the offset stands still; the bytes left show the copy moving.
+		if info["master_sync_in_progress"] == "1" {
+			r.Lag, _ = strconv.ParseInt(info["master_sync_left_bytes"], 10, 64)
+		}
+		return r, nil
 	}
 	return nil, errors.New("unexpected status output")
 }

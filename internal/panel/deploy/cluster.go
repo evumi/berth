@@ -38,6 +38,9 @@ const (
 	memberSyncTimeout = 6 * time.Hour
 	// memberReadyTimeout bounds a restarted member catching up with the primary.
 	memberReadyTimeout = 10 * time.Minute
+	// memberStallTimeout fails a copying member whose replication state has not changed for this
+	// long (a primary it cannot reach looks like this), rather than waiting memberSyncTimeout.
+	memberStallTimeout = 15 * time.Minute
 	// catchUpTimeout bounds the switchover target receiving the old primary's last writes.
 	catchUpTimeout = 30 * time.Second
 	controlTimeout = 2 * time.Minute
@@ -98,6 +101,12 @@ type cluster struct {
 	pulled  map[string]bool // node|image
 	current map[int]bool    // member runs this deployment's version
 	placed  map[int]bool    // member's node was reserved by place
+	// wait is the deployment's cancellable context: members start under WithoutCancel, but
+	// waiting for one to copy the primary stops on a cancel (the member is left syncing).
+	wait context.Context
+	// deferred: members on other nodes wait until the loopback-published primary is replaced
+	// (see deferRemote); late: that replacement happened, so they cannot wait again.
+	deferred, late bool
 }
 
 func (c *cluster) alias(m int) string { return databases.MemberAlias(c.r.svc.Slug, m) }
@@ -134,6 +143,55 @@ func (c *cluster) proxyList() []*core.Instance {
 	return out
 }
 
+// reaches reports whether a member on node can dial the primary. A primary published on
+// loopback (started before its node joined the mesh) gets no east-west proxy on other nodes,
+// so its member alias does not resolve there and a replica never connects.
+func (c *cluster) reaches(node string) bool {
+	p := c.primary()
+	if p < 0 || c.inst[p] == nil || c.members[p].NodeID == node {
+		return true
+	}
+	return !core.LoopbackBackend(c.inst[p].BackendAddr)
+}
+
+// deferRemote handles member m (or a new member, m < 0) on node that cannot reach the primary.
+// When the primary's node has a mesh address, replacing the primary publishes it there: the
+// member waits for that (nil). Otherwise nothing this deployment does makes it reachable.
+func (c *cluster) deferRemote(ctx context.Context, m int, node string) error {
+	p := c.primary()
+	pn := c.nodes[c.members[p].NodeID]
+	what := "A new database member"
+	if m >= 0 {
+		what = fmt.Sprintf("Database member %d", m)
+	}
+	if c.primaryRepublishes() {
+		c.deferMembers(ctx)
+		return nil
+	}
+	return fmt.Errorf("%s on node %s cannot replicate from the primary (member %d): it is published on %s on node %s, which other nodes cannot reach; give that node a mesh address, or keep the members on one node", what, nodeName(c.nodes[node]), p, c.inst[p].BackendAddr, nodeName(pn))
+}
+
+// primaryRepublishes: the primary is published on loopback while its node has a mesh address,
+// so replacing it in this deployment makes it reachable from other nodes.
+func (c *cluster) primaryRepublishes() bool {
+	p := c.primary()
+	if c.late || c.kind == "mongodb" || p < 0 || c.inst[p] == nil {
+		return false
+	}
+	pn := c.nodes[c.members[p].NodeID]
+	return NeedsMigration(*c.inst[p], &pn)
+}
+
+// deferMembers holds members on other nodes until the primary is replaced (once per run).
+func (c *cluster) deferMembers(ctx context.Context) {
+	if c.deferred {
+		return
+	}
+	c.deferred = true
+	p := c.primary()
+	c.r.event(ctx, "", fmt.Sprintf("The primary (member %d) is published on %s, which other nodes cannot reach. Members on other nodes are started after the primary is replaced on its node's mesh address.", p, c.inst[p].BackendAddr))
+}
+
 // clusterDeploy is the strategy of a clustered database (see the top of this file).
 func (r *run) clusterDeploy(ctx context.Context) error {
 	eng, err := engineFor(r.svc.Source.DatabaseKind)
@@ -142,7 +200,7 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 	}
 	c := &cluster{r: r, kind: r.svc.Source.DatabaseKind, eng: eng, members: map[int]*core.DBMember{},
 		inst: map[int]*core.Instance{}, proxies: map[string]*core.Instance{}, nodes: map[string]core.Node{},
-		pulled: map[string]bool{}, current: map[int]bool{}, placed: map[int]bool{}}
+		pulled: map[string]bool{}, current: map[int]bool{}, placed: map[int]bool{}, wait: ctx}
 	legacy, extra, err := c.load(ctx)
 	if err != nil {
 		return err
@@ -200,6 +258,20 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 	sctx := context.WithoutCancel(ctx)
 	if err := c.replacePrimary(sctx); err != nil {
 		return err
+	}
+	if c.deferred {
+		c.late = true
+		r.event(sctx, "", "The primary now publishes on its node's mesh address; starting the members on other nodes.")
+		c.wait = sctx
+		if err := c.replaceReplicas(sctx); err != nil {
+			return err
+		}
+		if err := c.scaleUp(sctx, want); err != nil {
+			return err
+		}
+		if err := c.ensureProxies(sctx); err != nil {
+			return err
+		}
 	}
 	if err := c.dropStaleProxies(sctx); err != nil {
 		return err
@@ -391,15 +463,25 @@ func (c *cluster) place(ctx context.Context, prefer []string) (core.Node, error)
 	for _, m := range c.members {
 		used[m.NodeID] = true
 	}
-	var free []string
+	// Members on other nodes reach each other over the mesh, so nodes with a mesh address come
+	// first; one without can only hold a member the others never need to dial.
+	var meshed, free []string
 	for _, n := range all {
 		if !used[n.ID] {
 			free = append(free, n.ID)
+			if n.BackendIP != "" && !core.LoopbackBackend(n.BackendIP) {
+				meshed = append(meshed, n.ID)
+			}
 		}
 	}
-	if len(free) > 0 {
-		if n, err := try(free); err == nil {
-			return n, nil
+	for _, cand := range [][]string{meshed, free} {
+		if len(cand) > 0 {
+			if n, err := try(cand); err == nil {
+				if len(meshed) > 0 && !slices.Contains(meshed, n.ID) {
+					r.event(ctx, "", fmt.Sprintf("Warning: no node with a mesh address can run another database member, so it runs on node %s, which has none; the other members cannot reach it, so it never becomes the primary.", nodeName(n)))
+				}
+				return n, nil
+			}
 		}
 	}
 	n, err := try(nil)
@@ -541,10 +623,19 @@ func (c *cluster) startMember(ctx context.Context, m int, reseed bool) error {
 	inst, err := r.startInstance(ctx, node, env, spec)
 	if err == nil {
 		timeout := time.Duration(0)
+		hctx := ctx
 		if fresh {
 			timeout = memberSyncTimeout // a Postgres replica copies the primary before it listens
+			// A cancel stops waiting for the copy; the half-copied member is stopped with the run.
+			if c.wait != nil {
+				var cancel context.CancelCauseFunc
+				hctx, cancel = context.WithCancelCause(ctx)
+				stop := context.AfterFunc(c.wait, func() { cancel(context.Cause(c.wait)) })
+				defer stop()
+				defer cancel(nil)
+			}
 		}
-		err = r.healthWithin(ctx, inst, timeout)
+		err = r.healthWithin(hctx, inst, timeout)
 	}
 	if err != nil {
 		return fmt.Errorf("database member %d: %w", m, err)
@@ -657,7 +748,8 @@ func (c *cluster) waitReady(ctx context.Context, m int, timeout time.Duration) e
 		want = "primary"
 	}
 	deadline := r.now().Add(timeout)
-	var last string
+	var last, seen string
+	changed := r.now()
 	for {
 		st, err := c.status(ctx, m)
 		switch {
@@ -671,14 +763,30 @@ func (c *cluster) waitReady(ctx context.Context, m int, timeout time.Duration) e
 		default:
 			last = fmt.Sprintf("role %s, ready %t", st.GetRole(), st.GetReady())
 		}
+		// A copy in progress moves its position or bytes left; one that cannot reach the primary
+		// does not.
+		if state := fmt.Sprintf("%s|%s|%d", last, st.GetPosition(), st.GetLag()); state != seen {
+			seen, changed = state, r.now()
+		}
 		if !r.now().Before(deadline) {
 			return fmt.Errorf("database member %d was not ready as %s within %s (%s)", m, want, timeout, last)
+		}
+		if timeout > memberStallTimeout && reportsSyncProgress(c.kind) && !r.now().Before(changed.Add(memberStallTimeout)) {
+			r.logf(ctx, "Database member %d made no replication progress for %s (%s); check that it can reach the primary %s.", m, memberStallTimeout, last, c.alias(c.primary()))
+			return fmt.Errorf("database member %d made no replication progress for %s (%s): it may not reach the primary", m, memberStallTimeout, last)
+		}
+		if c.wait != nil && c.wait.Err() != nil {
+			return fmt.Errorf("database member %d is left %s, not yet ready: %w", m, last, context.Cause(c.wait))
 		}
 		if err := r.o.cfg.Sleep(ctx, 2*time.Second); err != nil {
 			return err
 		}
 	}
 }
+
+// reportsSyncProgress: kinds whose status moves while a replica copies the primary (Redis's
+// bytes left, Postgres's replay position). A MongoDB initial sync shows no progress there.
+func reportsSyncProgress(kind string) bool { return kind == "redis" || kind == "postgres" }
 
 // setPrimary records member to as the primary (every other member becomes a replica).
 func (c *cluster) setPrimary(ctx context.Context, to int) error {
@@ -741,6 +849,12 @@ func (c *cluster) replaceReplicas(ctx context.Context) error {
 			c.r.event(ctx, "", fmt.Sprintf("Database member %d is on node %s, which is not connected; it is replaced by a later deployment.", o, nodeName(c.nodes[c.members[o].NodeID])))
 			continue
 		}
+		if node := c.members[o].NodeID; !c.reaches(node) {
+			if err := c.deferRemote(ctx, o, node); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := c.replace(ctx, o); err != nil {
 			return err
 		}
@@ -782,7 +896,7 @@ func (c *cluster) replace(ctx context.Context, m int) error {
 	if err == nil {
 		return c.markReplica(cctx, m)
 	}
-	if errors.Is(err, errServiceDeleting) || c.inst[m] == nil {
+	if errors.Is(err, errServiceDeleting) || c.inst[m] == nil || c.wait != nil && c.wait.Err() != nil {
 		return err
 	}
 	c.r.event(ctx, "", fmt.Sprintf("Database member %d did not catch up with the primary (%s). Copying the primary's data to it again.", m, c.r.red.String(err.Error())))
@@ -821,9 +935,17 @@ func (c *cluster) scaleUp(ctx context.Context, want int) error {
 		if o >= databases.MaxOrdinal {
 			return errors.New("no free member ordinal")
 		}
+		// Before placing: a reservation made now would be held twice once the member is added.
+		if c.primaryRepublishes() {
+			c.deferMembers(ctx)
+			return nil
+		}
 		node, err := c.place(ctx, nil)
 		if err != nil {
 			return err
+		}
+		if !c.reaches(node.ID) {
+			return c.deferRemote(ctx, -1, node.ID)
 		}
 		m := &core.DBMember{OrgID: r.dep.OrgID, ServiceID: r.svc.ID, EnvironmentID: r.env.ID, Ordinal: o, NodeID: node.ID, Role: core.DBSyncing, CreatedAt: r.now()}
 		if err := r.os.PutDBMember(ctx, m); err != nil {
@@ -1069,8 +1191,18 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 	if c.current[p] {
 		return nil
 	}
-	if len(c.members) == 1 {
-		r.event(ctx, "", "Restarting the only database member with the new version; the proxies hold queries until it is up.")
+	to, err := 0, errNoReadyReplica
+	if len(c.members) > 1 {
+		to, err = c.switchTarget(ctx)
+	}
+	// Without a replica to switch to (the only member, or the others wait for this primary to be
+	// reachable from their nodes), the primary restarts in place.
+	if errors.Is(err, errNoReadyReplica) && (len(c.members) == 1 || c.deferred) {
+		msg := "Restarting the only database member with the new version; the proxies hold queries until it is up."
+		if len(c.members) > 1 {
+			msg = "No replica on this version streams from the primary, so the primary restarts in place on its node's mesh address; the proxies hold queries until it is up."
+		}
+		r.event(ctx, "", msg)
 		if err := c.eng.hold(ctx, c); err != nil {
 			return fmt.Errorf("the database proxies could not hold queries, so the database was not restarted: %w", err)
 		}
@@ -1083,7 +1215,6 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 		}
 		return err
 	}
-	to, err := c.switchTarget(ctx)
 	if err != nil {
 		return err
 	}
