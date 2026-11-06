@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,10 +63,7 @@ func (s *Service) proxy(ctx context.Context, orgID, userID, serviceID, environme
 	}
 	defer release()
 	org := s.cfg.Store.Org(orgID)
-	b, err := org.AnalyticsBinding(ctx, serviceID, environmentID)
-	if errors.Is(err, core.ErrNotFound) {
-		return ReportResponse{}, ErrNotBound
-	}
+	b, err := tracked(ctx, org, serviceID, environmentID)
 	if err != nil {
 		return ReportResponse{}, err
 	}
@@ -172,10 +168,11 @@ func reportBody(in []byte) ([]byte, error) {
 
 // bindingMatches re-applies the binding rule to the service's current domain: the domain may
 // have changed since the site was bound, and its reports would then belong to something else.
-// The connection's cached grant sites are used; without a cache, the bound site alone.
+// The connection's cached grant sites are used; without a cache, the bound site alone. A service
+// with no domain matches no site, since there is nothing to check its reports against.
 func bindingMatches(sites []grantSite, b *core.AnalyticsBinding, dataDomain string) bool {
 	if dataDomain == "" {
-		return true
+		return false
 	}
 	if len(sites) == 0 {
 		sites = []grantSite{{ID: b.SiteID, Domain: b.SiteDomain}}

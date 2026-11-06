@@ -73,7 +73,7 @@ func TestHandler(t *testing.T) {
 
 func TestSecurityHeaders(t *testing.T) {
 	boot := "(function(){document.documentElement.dataset.theme='light'})()"
-	shell := `<!doctype html><html><head><script>` + boot + `</script>` +
+	shell := `<!doctype html><html><head><script>` + boot + `</script><style>.skel{}</style>` +
 		`<script type="module" async src="/assets/index-1.js"></script></head>` +
 		`<body><script data-tsr-stream-part="">self.$R=1</script></body></html>`
 	fsys := fstest.MapFS{"_shell.html": {Data: []byte(shell)}, "assets/index-1.js": {Data: []byte("1")}}
@@ -94,7 +94,7 @@ func TestSecurityHeaders(t *testing.T) {
 	csp := get(fsys, "/", nil).Header().Get("Content-Security-Policy")
 	for _, want := range []string{
 		"default-src 'self'", "connect-src 'self'", "img-src 'self' data:", "style-src 'self'",
-		"frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'", hash(boot), hash("self.$R=1"),
+		"frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'", hash(boot), hash("self.$R=1"), hash(".skel{}"),
 	} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("CSP %q lacks %q", csp, want)
@@ -105,8 +105,8 @@ func TestSecurityHeaders(t *testing.T) {
 	if !strings.Contains(csp, "'wasm-unsafe-eval'") || strings.Contains(rest, "unsafe-") {
 		t.Errorf("CSP allows unsafe sources: %q", csp)
 	}
-	if n := strings.Count(csp, "'sha256-"); n != 2 {
-		t.Errorf("CSP has %d hashes, want 2 (the module script with src is not hashed): %q", n, csp)
+	if n := strings.Count(csp, "'sha256-"); n != 3 {
+		t.Errorf("CSP has %d hashes, want 3 (two scripts and a style; the module script with src is not hashed): %q", n, csp)
 	}
 	if got := get(fsys, "/assets/index-1.js", nil).Header().Get("Content-Security-Policy"); got != csp {
 		t.Errorf("asset CSP = %q, want the same policy", got)

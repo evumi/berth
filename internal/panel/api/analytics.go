@@ -28,7 +28,10 @@ type Analytics interface {
 	Enroll(ctx context.Context, token string, req analytics.EnrollRequest) (analytics.EnrollResponse, error)
 	RemoveProvider(ctx context.Context, orgID, userID, providerID string, routes analytics.Router) error
 	SetCollection(ctx context.Context, req analytics.CollectionRequest, routes analytics.Router) error
-	Discover(ctx context.Context, req analytics.DiscoverRequest) error
+	Tracked(ctx context.Context, orgID, projectID string) ([]analytics.TrackedService, error)
+	Candidates(ctx context.Context, orgID, projectID string) ([]core.Service, error)
+	Track(ctx context.Context, orgID, userID, serviceID, environmentID string) error
+	Untrack(ctx context.Context, orgID, userID, serviceID, environmentID string, routes analytics.Router) error
 }
 
 // IntegrationKeys publishes the public half of Berth's integration signing keys
@@ -60,13 +63,18 @@ func (s *server) analyticsRoutes(r chi.Router, member, owner func(http.Handler) 
 	r.With(owner).Delete("/analytics/providers/{provider}", s.deleteAnalyticsProvider)
 	r.Get("/analytics/connections", s.listAnalyticsConnections)
 	r.With(owner).Delete("/analytics/connections/{connection}", s.deleteAnalyticsConnection)
+	r.Route("/projects/{project}/analytics", func(r chi.Router) {
+		r.Get("/services", s.listTrackedAnalytics)
+		r.Get("/candidates", s.listAnalyticsCandidates)
+		r.With(member).Post("/services", s.trackAnalytics)
+		r.With(member).Delete("/services/{service}", s.untrackAnalytics)
+	})
 	r.Route("/services/{service}/analytics", func(r chi.Router) {
 		r.Get("/", s.getAnalyticsState)
 		r.Get("/site", s.getAnalyticsSite)
 		r.With(member).Post("/connect", s.connectAnalytics)
 		r.With(member).Post("/bind", s.bindAnalytics)
 		r.With(member).Delete("/", s.unbindAnalytics)
-		r.With(member).Post("/discover", s.discoverAnalytics)
 		r.With(member).Post("/collection", s.setAnalyticsCollection)
 		r.Post("/reports/*", s.reportAnalytics)
 	})
@@ -234,8 +242,7 @@ func (s *server) connectAnalytics(w http.ResponseWriter, r *http.Request) {
 }
 
 type bindAnalyticsReq struct {
-	SiteID       string `json:"siteId"`
-	ConnectionID string `json:"connectionId"`
+	SiteID string `json:"siteId"`
 }
 
 func (s *server) bindAnalytics(w http.ResponseWriter, r *http.Request) {
@@ -264,7 +271,6 @@ func (s *server) bindAnalytics(w http.ResponseWriter, r *http.Request) {
 		UserID:        s.user(r).ID,
 		ServiceID:     svc.ID,
 		EnvironmentID: env.ID,
-		ConnectionID:  in.ConnectionID,
 		SiteID:        in.SiteID,
 		DataDomain:    dataDomain,
 	}); err != nil {
@@ -321,30 +327,6 @@ func (s *server) setAnalyticsCollection(w http.ResponseWriter, r *http.Request) 
 		DataDomain:    dataDomain,
 		Enabled:       *in.Enabled,
 	}, s.d.Routes); err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	s.writeAnalyticsState(w, r, os, svc, env)
-}
-
-func (s *server) discoverAnalytics(w http.ResponseWriter, r *http.Request) {
-	orgID := auth.MembershipFrom(r.Context()).OrgID
-	os, svc, env, err := s.analyticsTarget(r)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	if err := s.d.Analytics.Discover(r.Context(), analytics.DiscoverRequest{
-		OrgID:         orgID,
-		ServiceID:     svc.ID,
-		EnvironmentID: env.ID,
-		DataDomain:    dataDomain,
-	}); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -427,6 +409,155 @@ func (s *server) listAnalyticsProviders(w http.ResponseWriter, r *http.Request) 
 		out = append(out, v)
 	}
 	writeJSON(w, http.StatusOK, items(out))
+}
+
+type analyticsTrackedView struct {
+	ServiceID        string `json:"service_id"`
+	ServiceName      string `json:"service_name"`
+	DataDomain       string `json:"data_domain"`
+	SiteID           string `json:"site_id"`
+	SiteDomain       string `json:"site_domain"`
+	ConnectionStatus string `json:"connection_status"`
+	DataStatus       string `json:"data_status"`
+}
+
+type analyticsCandidateView struct {
+	ServiceID   string `json:"service_id"`
+	ServiceName string `json:"service_name"`
+}
+
+type trackAnalyticsReq struct {
+	ServiceID string `json:"service_id"`
+}
+
+// analyticsProjectService loads the project and one of its services through the org-scoped store.
+// A service of another project is not found, even when it exists in this organization.
+func (s *server) analyticsProjectService(r *http.Request, serviceID string) (store.OrgStore, *core.Project, *core.Service, *core.Environment, error) {
+	os := s.org(r)
+	p, err := os.Project(r.Context(), chi.URLParam(r, "project"))
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	svc, err := os.Service(r.Context(), serviceID)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if svc.ProjectID != p.ID {
+		return nil, nil, nil, nil, notFound("service")
+	}
+	env, err := productionEnv(r.Context(), os, p.ID)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return os, p, svc, env, nil
+}
+
+func (s *server) listTrackedAnalytics(w http.ResponseWriter, r *http.Request) {
+	os := s.org(r)
+	p, err := os.Project(r.Context(), chi.URLParam(r, "project"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !s.analyticsReady(w, r) {
+		return
+	}
+	rows, err := s.d.Analytics.Tracked(r.Context(), auth.MembershipFrom(r.Context()).OrgID, p.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	env, err := productionEnv(r.Context(), os, p.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]analyticsTrackedView, 0, len(rows))
+	for _, row := range rows {
+		svc, err := os.Service(r.Context(), row.ServiceID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		out = append(out, analyticsTrackedView{
+			ServiceID:        row.ServiceID,
+			ServiceName:      row.ServiceName,
+			DataDomain:       dataDomain,
+			SiteID:           row.SiteID,
+			SiteDomain:       row.SiteDomain,
+			ConnectionStatus: row.ConnectionStatus,
+			DataStatus:       row.DataStatus,
+		})
+	}
+	writeJSON(w, http.StatusOK, items(out))
+}
+
+func (s *server) listAnalyticsCandidates(w http.ResponseWriter, r *http.Request) {
+	os := s.org(r)
+	p, err := os.Project(r.Context(), chi.URLParam(r, "project"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !s.analyticsReady(w, r) {
+		return
+	}
+	svcs, err := s.d.Analytics.Candidates(r.Context(), auth.MembershipFrom(r.Context()).OrgID, p.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]analyticsCandidateView, 0, len(svcs))
+	for _, svc := range svcs {
+		out = append(out, analyticsCandidateView{ServiceID: svc.ID, ServiceName: svc.Name})
+	}
+	writeJSON(w, http.StatusOK, items(out))
+}
+
+func (s *server) trackAnalytics(w http.ResponseWriter, r *http.Request) {
+	var in trackAnalyticsReq
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if in.ServiceID == "" {
+		s.writeError(w, r, invalid("service_id", "service_id is required"))
+		return
+	}
+	_, _, svc, env, err := s.analyticsProjectService(r, in.ServiceID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !s.analyticsReady(w, r) {
+		return
+	}
+	if err := s.d.Analytics.Track(r.Context(), auth.MembershipFrom(r.Context()).OrgID, s.user(r).ID, svc.ID, env.ID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *server) untrackAnalytics(w http.ResponseWriter, r *http.Request) {
+	_, _, svc, env, err := s.analyticsProjectService(r, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !s.analyticsReady(w, r) {
+		return
+	}
+	if err := s.d.Analytics.Untrack(r.Context(), auth.MembershipFrom(r.Context()).OrgID, s.user(r).ID, svc.ID, env.ID, s.d.Routes); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) deleteAnalyticsProvider(w http.ResponseWriter, r *http.Request) {

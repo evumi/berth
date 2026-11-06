@@ -42,6 +42,29 @@ it('turns Edge injection on only when asked', async () => {
   expect(unbound.binding).toBeNull()
 })
 
+it('offers the domain site until it is picked, then reports its data', async () => {
+  vi.stubGlobal('window', {})
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('location', { origin: 'https://panel.test', search: '' })
+  const values = new Map<string, string>()
+  vi.stubGlobal('sessionStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) })
+  const { mockFetch } = await import('./server')
+  const base = '/api/v1/orgs/org_harbor/services/svc_web/analytics'
+  const csrf = { 'X-Berth-CSRF': 'mock-csrf' }
+  const json = { ...csrf, 'Content-Type': 'application/json' }
+  await mockFetch(base, { method: 'DELETE', headers: new Headers(csrf) })
+  const unbound = await (await mockFetch(base, {})).json()
+  expect(unbound.status).toBe('needs_site')
+  expect(unbound.sites.map((s: { id: string }) => s.id)).toEqual(['site_mock'])
+  const wrong = await mockFetch(`${base}/bind`, { method: 'POST', body: JSON.stringify({ siteId: 'site_other' }), headers: new Headers(json) })
+  expect(wrong.status).toBe(404)
+  const bound = await (await mockFetch(`${base}/bind`, { method: 'POST', body: JSON.stringify({ siteId: 'site_mock' }), headers: new Headers(json) })).json()
+  expect(bound.status).toBe('ready')
+  expect(bound.sites[0].dataStatus).toBe('empty')
+  const collecting = await (await mockFetch(`${base}/collection`, { method: 'POST', body: JSON.stringify({ enabled: true }), headers: new Headers(json) })).json()
+  expect(collecting.sites[0].dataStatus).toBe('receiving')
+})
+
 it('onboards only before collection is set up', async () => {
   vi.stubGlobal('localStorage', { getItem: () => null })
   const { needsOnboarding } = await import('../components/analytics-collection')

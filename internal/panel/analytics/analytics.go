@@ -69,15 +69,15 @@ type Service struct {
 	reports *reportGate
 	collect sync.Mutex
 
-	discoverMu sync.Mutex
-	discoverAt map[string]time.Time
+	statusMu sync.Mutex
+	statuses map[string]dataStatusEntry
 }
 
 func New(cfg Config) *Service {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Service{cfg: cfg, reports: newReportGate(cfg.Now)}
+	return &Service{cfg: cfg, reports: newReportGate(cfg.Now), statuses: map[string]dataStatusEntry{}}
 }
 
 // Errors the API layer maps to HTTP codes with errors.Is.

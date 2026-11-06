@@ -3,9 +3,10 @@ import { useSyncExternalStore } from 'react'
 import { CircleAlert, CircleCheck, Info, TriangleAlert, type LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tile } from './card'
+import { LoadingBar } from '../loading'
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn('skeleton h-4', className)} aria-hidden />
+  return <LoadingBar><div className={cn('skeleton h-4', className)} aria-hidden /></LoadingBar>
 }
 
 export function EmptyState({

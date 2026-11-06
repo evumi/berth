@@ -71,6 +71,9 @@ func (s *Service) Callback(ctx context.Context, req CallbackRequest) (string, er
 // with a fixed error code.
 func (s *Service) complete(ctx context.Context, tx *core.AnalyticsAuthTx, req CallbackRequest) (string, string) {
 	org := s.cfg.Store.Org(tx.OrgID)
+	if _, err := tracked(ctx, org, tx.ServiceID, tx.EnvironmentID); err != nil {
+		return outcomeFailed, "not_tracked"
+	}
 	prov, err := org.AnalyticsProvider(ctx, tx.ProviderID)
 	if err != nil {
 		return outcomeFailed, "provider_unavailable"
@@ -107,6 +110,9 @@ func (s *Service) complete(ctx context.Context, tx *core.AnalyticsAuthTx, req Ca
 		return outcomeFailed, "instance_mismatch"
 	}
 	conn, err := s.saveConnection(ctx, tx, prov, grant, out)
+	if errors.Is(err, errGrantInUse) {
+		return outcomeFailed, "grant_in_use"
+	}
 	if err != nil {
 		return outcomeFailed, "failed"
 	}
@@ -159,11 +165,21 @@ func (s *Service) fetchGrant(ctx context.Context, prov *core.AnalyticsProvider, 
 	return g, nil
 }
 
+// errGrantInUse is a grant another service is bound to. Each service has its own authorization,
+// so the connection row is never shared. Evumi keeps one grant per host domain, so only two
+// services naming the same domain meet here; an older Evumi shares one grant per team, and this
+// refusal keeps a second service from replacing the first one's site.
+var errGrantInUse = errors.New("analytics: the grant is used by another service")
+
 // saveConnection upserts the connection for the grant and seals its tokens. A re-grant keeps the
-// existing row ID, which the sealed tokens are bound to.
+// existing row ID, which the sealed tokens are bound to, unless another service uses that row.
 func (s *Service) saveConnection(ctx context.Context, tx *core.AnalyticsAuthTx, prov *core.AnalyticsProvider, g grantResponse, out tokenResponse) (*core.AnalyticsConnection, error) {
 	org := s.cfg.Store.Org(tx.OrgID)
 	conns, err := org.AnalyticsConnections(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bindings, err := org.AnalyticsBindings(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -181,9 +197,13 @@ func (s *Service) saveConnection(ctx context.Context, tx *core.AnalyticsAuthTx, 
 		CreatedAt:  now,
 	}
 	for _, c := range conns {
-		if c.ProviderID == prov.ID && c.GrantID == g.GrantID {
-			conn.ID, conn.CreatedAt = c.ID, c.CreatedAt
+		if c.ProviderID != prov.ID || c.GrantID != g.GrantID {
+			continue
 		}
+		if boundElsewhere(bindings, c.ID, tx.ServiceID, tx.EnvironmentID) {
+			return nil, errGrantInUse
+		}
+		conn.ID, conn.CreatedAt = c.ID, c.CreatedAt
 	}
 	sites, err := json.Marshal(g.Sites)
 	if err != nil {
@@ -206,36 +226,31 @@ func (s *Service) saveConnection(ctx context.Context, tx *core.AnalyticsAuthTx, 
 	return conn, nil
 }
 
-// bindAfterConnect binds the environment to the site matching the data domain (or, without one,
-// to the only authorized site). Otherwise the binding is left alone.
+// bindAfterConnect links the service's binding to the new connection. It names the site matching
+// the data domain (or, without one, the only authorized site); without a match the binding keeps
+// the connection and no site, so the service is offered the site choice.
 func (s *Service) bindAfterConnect(ctx context.Context, tx *core.AnalyticsAuthTx, conn *core.AnalyticsConnection, prov *core.AnalyticsProvider, g grantResponse) (string, error) {
 	org := s.cfg.Store.Org(tx.OrgID)
 	site, ok := pickSite(g.Sites, tx.DataDomain)
 	if !ok {
 		site, ok = s.createDomainSite(ctx, org, tx, conn, prov, g)
 	}
-	if !ok {
-		return outcomeNeedsSite, nil
-	}
-	b, err := org.AnalyticsBinding(ctx, tx.ServiceID, tx.EnvironmentID)
-	if errors.Is(err, core.ErrNotFound) {
-		b = &core.AnalyticsBinding{
-			ID:             ids.New(ids.AnalyticsBinding),
-			OrgID:          tx.OrgID,
-			ServiceID:      tx.ServiceID,
-			EnvironmentID:  tx.EnvironmentID,
-			CollectionMode: core.AnalyticsCollectionOff,
-			CreatedBy:      tx.UserID,
-		}
-	} else if err != nil {
+	b, err := tracked(ctx, org, tx.ServiceID, tx.EnvironmentID)
+	if err != nil {
 		return "", err
 	}
 	b.ConnectionID = conn.ID
-	b.SiteID = site.ID
-	b.SiteDomain = site.Domain
+	b.SiteID, b.SiteDomain = "", ""
+	if ok {
+		b.SiteID = site.ID
+		b.SiteDomain = site.Domain
+	}
 	b.UpdatedAt = s.now()
 	if err := org.PutAnalyticsBinding(ctx, b); err != nil {
 		return "", err
+	}
+	if !ok {
+		return outcomeNeedsSite, nil
 	}
 	return outcomeConnected, nil
 }
@@ -264,6 +279,16 @@ func (s *Service) createDomainSite(ctx context.Context, org store.OrgStore, tx *
 		_ = org.SetAnalyticsConnectionSites(ctx, conn.ID, string(cache))
 	}
 	return site, true
+}
+
+// boundElsewhere reports whether a binding other than the given service's uses the connection.
+func boundElsewhere(bindings []core.AnalyticsBinding, connID, serviceID, environmentID string) bool {
+	for _, b := range bindings {
+		if b.ConnectionID == connID && (b.ServiceID != serviceID || b.EnvironmentID != environmentID) {
+			return true
+		}
+	}
+	return false
 }
 
 // pickSite binds a service with a domain only to that domain's site: another authorized site

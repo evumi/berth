@@ -55,10 +55,7 @@ func (s *Service) SetCollection(ctx context.Context, req CollectionRequest, rout
 	s.collect.Lock()
 	defer s.collect.Unlock()
 	org := s.cfg.Store.Org(req.OrgID)
-	if err := productionTarget(ctx, org, req.ServiceID, req.EnvironmentID); err != nil {
-		return err
-	}
-	b, err := loadBinding(ctx, org, req.ServiceID, req.EnvironmentID)
+	b, err := tracked(ctx, org, req.ServiceID, req.EnvironmentID)
 	if err != nil {
 		return err
 	}
@@ -103,7 +100,7 @@ func (s *Service) enableCollection(ctx context.Context, org store.OrgStore, req 
 		return nil
 	}
 	if b == nil || b.CollectionMode != core.AnalyticsCollectionHost {
-		collecting, err := s.siteAlreadyCollecting(ctx, org, req)
+		collecting, err := s.siteAlreadyCollecting(ctx, org, req, conn, b)
 		if err != nil {
 			return err
 		}
@@ -156,18 +153,26 @@ func (s *Service) enableCollection(ctx context.Context, org store.OrgStore, req 
 	return s.reconcileCollection(ctx, org, nb, routes)
 }
 
-// siteAlreadyCollecting reports whether a tracker is already on the production site, installed by
-// the site itself. A binding in host mode is Berth's own script, so it is not counted.
-func (s *Service) siteAlreadyCollecting(ctx context.Context, org store.OrgStore, req CollectionRequest) (bool, error) {
-	d, err := loadDiscovery(ctx, org, req.ServiceID, req.EnvironmentID)
+// siteAlreadyCollecting reports whether the bound production site already receives data from a
+// tracker the site installed itself. A binding in host mode is Berth's own script, so it is not
+// counted.
+func (s *Service) siteAlreadyCollecting(ctx context.Context, org store.OrgStore, req CollectionRequest, conn *core.AnalyticsConnection, b *core.AnalyticsBinding) (bool, error) {
+	if b == nil || b.SiteID == "" || b.ConnectionID != conn.ID {
+		return false, nil
+	}
+	prov, err := org.AnalyticsProvider(ctx, conn.ProviderID)
 	if err != nil {
 		return false, err
 	}
-	disc, err := hostDiscovery(d)
-	if err != nil {
-		return false, err
+	// An unknown status may hide a site that collects by itself; injecting then would count every
+	// visit twice, so the enable waits until Evumi answers.
+	switch s.dataStatus(ctx, req.OrgID, conn, prov, b.SiteID) {
+	case dataStatusReceiving:
+		return true, nil
+	case "":
+		return false, fmt.Errorf("analytics data status unknown: %w", ErrProviderUnavailable)
 	}
-	return len(disc.Candidates) > 0, nil
+	return false, nil
 }
 
 // ReconcileCollections finishes the pending collection bindings of every organization. It is the

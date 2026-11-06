@@ -8,6 +8,7 @@ import { cn } from '@/lib/utils'
 import type { Me } from '@/lib/types'
 import { useT } from '@/i18n'
 import { Button } from './ui/button'
+import { Skeleton } from './ui/feedback'
 
 /** A flat initial mark: recognisable by letter and position, not by color. */
 export function TeamMark({ name, className }: { name: string; className?: string }) {
@@ -122,7 +123,7 @@ export function ScopeSwitcher({ org, project, compact, orgs, onCreateOrg }: {
           <PaneSearch label={t.projects.search} value={filter} onChange={setFilter} />
           <div aria-label={`${selectedTeam} ${t.nav.projects}`} className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto p-1.5">
             <p className={labelCls}>{t.nav.projects}</p>
-            {projects.isPending ? <p className="px-2 py-2 font-desc text-sm text-description">{t.common.loading}</p>
+            {projects.isPending ? <div role="status" aria-label={t.common.loading} className="flex flex-col gap-1">{[0, 1, 2].map(i => <div key={i} className="flex h-9 items-center gap-2 px-2"><Skeleton className="size-4 shrink-0" /><Skeleton className="h-3.5 w-32" /></div>)}</div>
               : projects.isError ? <Button size="sm" variant="ghost" className="self-start" onClick={() => void projects.refetch()}>{t.common.retry}</Button>
               : shown.length === 0 ? <p className="px-2 py-2 font-desc text-sm text-description">{filter ? t.projects.noMatch : t.projects.emptyTitle}</p>
               : shown.map((entry) => {

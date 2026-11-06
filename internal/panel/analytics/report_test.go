@@ -48,7 +48,7 @@ func TestReportRechecksBoundSiteForDataDomain(t *testing.T) {
 	}{
 		{name: "same domain", dataDomain: "example.com", wantState: statusReady},
 		{name: "www of the site", dataDomain: "www.example.com", wantState: statusReady},
-		{name: "no domain decided", dataDomain: "", wantState: statusReady},
+		{name: "no domain decided", dataDomain: "", wantErr: ErrSiteDomain, wantState: statusNeedsSite},
 		{name: "domain changed", dataDomain: "shop.other.test", wantErr: ErrSiteDomain, wantState: statusNeedsSite},
 		{name: "subdomain is another site", dataDomain: "blog.example.com", wantErr: ErrSiteDomain, wantState: statusNeedsSite},
 		{name: "no cache, bound domain", dataDomain: "example.com", dropCache: true, wantState: statusReady},

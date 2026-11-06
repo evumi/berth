@@ -37,6 +37,7 @@ import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settin
 import { Route as OOrgSettingsRegistryCredentialsRouteImport } from './routes/o.$org.settings.registry-credentials'
 import { Route as OOrgSettingsSystemRouteImport } from './routes/o.$org.settings.system'
 import { Route as OOrgProjectsProjectIndexRouteImport } from './routes/o.$org.projects.$project.index'
+import { Route as OOrgProjectsProjectAnalyticsRouteImport } from './routes/o.$org.projects.$project.analytics'
 import { Route as OOrgProjectsProjectComposeRouteImport } from './routes/o.$org.projects.$project.compose'
 import { Route as OOrgProjectsProjectConfigRouteImport } from './routes/o.$org.projects.$project.config'
 import { Route as OOrgProjectsProjectCronRouteImport } from './routes/o.$org.projects.$project.cron'
@@ -212,6 +213,12 @@ const OOrgProjectsProjectIndexRoute =
   OOrgProjectsProjectIndexRouteImport.update({
     id: '/projects/$project/',
     path: '/projects/$project/',
+    getParentRoute: () => OOrgRoute,
+  } as any)
+const OOrgProjectsProjectAnalyticsRoute =
+  OOrgProjectsProjectAnalyticsRouteImport.update({
+    id: '/projects/$project/analytics',
+    path: '/projects/$project/analytics',
     getParentRoute: () => OOrgRoute,
   } as any)
 const OOrgProjectsProjectComposeRoute =
@@ -435,6 +442,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
+  '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
   '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
@@ -495,6 +503,7 @@ export interface FileRoutesByTo {
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings': typeof OOrgSettingsIndexRoute
+  '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
   '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
@@ -558,6 +567,7 @@ export interface FileRoutesById {
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
+  '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
   '/o/$org/projects/$project/config': typeof OOrgProjectsProjectConfigRoute
   '/o/$org/projects/$project/cron': typeof OOrgProjectsProjectCronRoute
@@ -623,6 +633,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/registry-credentials'
     | '/o/$org/settings/system'
     | '/o/$org/settings/'
+    | '/o/$org/projects/$project/analytics'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
     | '/o/$org/projects/$project/cron'
@@ -683,6 +694,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/registry-credentials'
     | '/o/$org/settings/system'
     | '/o/$org/settings'
+    | '/o/$org/projects/$project/analytics'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
     | '/o/$org/projects/$project/cron'
@@ -745,6 +757,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/registry-credentials'
     | '/o/$org/settings/system'
     | '/o/$org/settings/'
+    | '/o/$org/projects/$project/analytics'
     | '/o/$org/projects/$project/compose'
     | '/o/$org/projects/$project/config'
     | '/o/$org/projects/$project/cron'
@@ -988,6 +1001,13 @@ declare module '@tanstack/react-router' {
       path: '/projects/$project'
       fullPath: '/o/$org/projects/$project/'
       preLoaderRoute: typeof OOrgProjectsProjectIndexRouteImport
+      parentRoute: typeof OOrgRoute
+    }
+    '/o/$org/projects/$project/analytics': {
+      id: '/o/$org/projects/$project/analytics'
+      path: '/projects/$project/analytics'
+      fullPath: '/o/$org/projects/$project/analytics'
+      preLoaderRoute: typeof OOrgProjectsProjectAnalyticsRouteImport
       parentRoute: typeof OOrgRoute
     }
     '/o/$org/projects/$project/compose': {
@@ -1336,6 +1356,7 @@ interface OOrgRouteChildren {
   OOrgUpdatesRoute: typeof OOrgUpdatesRoute
   OOrgIndexRoute: typeof OOrgIndexRoute
   OOrgServicesServiceRoute: typeof OOrgServicesServiceRouteWithChildren
+  OOrgProjectsProjectAnalyticsRoute: typeof OOrgProjectsProjectAnalyticsRoute
   OOrgProjectsProjectComposeRoute: typeof OOrgProjectsProjectComposeRoute
   OOrgProjectsProjectConfigRoute: typeof OOrgProjectsProjectConfigRoute
   OOrgProjectsProjectCronRoute: typeof OOrgProjectsProjectCronRoute
@@ -1362,6 +1383,7 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgUpdatesRoute: OOrgUpdatesRoute,
   OOrgIndexRoute: OOrgIndexRoute,
   OOrgServicesServiceRoute: OOrgServicesServiceRouteWithChildren,
+  OOrgProjectsProjectAnalyticsRoute: OOrgProjectsProjectAnalyticsRoute,
   OOrgProjectsProjectComposeRoute: OOrgProjectsProjectComposeRoute,
   OOrgProjectsProjectConfigRoute: OOrgProjectsProjectConfigRoute,
   OOrgProjectsProjectCronRoute: OOrgProjectsProjectCronRoute,

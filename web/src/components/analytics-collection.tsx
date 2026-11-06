@@ -62,6 +62,61 @@ export function needsOnboarding(state: HostState, org: string, service: string) 
   return typeof localStorage === 'undefined' || localStorage.getItem(manualKey(org, service)) !== '1'
 }
 
+function useBindSite(org: string, service: string) {
+  const t = useT()
+  const qc = useQueryClient()
+  const key = analyticsStateKey(org, service)
+  return useMutation({
+    mutationFn: (siteId: string) => request<HostState>(`${path(org, service)}/bind`, { method: 'POST', body: { siteId } }),
+    onSuccess: (next) => qc.setQueryData(key, next),
+    onError: (e) => {
+      toastError(t, e)
+      void qc.invalidateQueries({ queryKey: key })
+    },
+  })
+}
+
+function siteStatusText(c: ReturnType<typeof useT>['analyticsCollection'], status: string) {
+  if (status === 'receiving') return c.siteStatusReceiving
+  if (status === 'stale') return c.siteStatusStale
+  if (status === 'empty') return c.siteStatusEmpty
+  return c.siteStatusUnknown
+}
+
+/** The site choice when the service has no bound site yet: only sites Evumi authorized for its domain. */
+export function SitePicker({ org, service, state }: { org: string; service: string; state: HostState }) {
+  const c = useT().analyticsCollection
+  const bind = useBindSite(org, service)
+  const canManage = state.capabilities.manage
+  return (
+    <Card>
+      <CardHeader className={SEC_HEAD} icon={<ChartNoAxesColumn />} title={c.siteTitle} description={c.siteBody} />
+      <CardBody className={SEC_BODY}>
+        {state.sites.length === 0 ? (
+          <p className="font-desc text-sm text-description">{c.siteNone(state.dataDomain ?? '')}</p>
+        ) : (
+          <ul className="divide-y divide-border-weak">
+            {state.sites.map((site) => (
+              <li key={site.id} className="flex items-center justify-between gap-4 py-3">
+                <div className="min-w-0">
+                  <p className="truncate font-medium text-title">{site.domain}</p>
+                  <p className="font-desc text-sm text-description">{siteStatusText(c, site.dataStatus)}</p>
+                </div>
+                {canManage ? (
+                  <Button variant="primary" className="shrink-0" loading={bind.isPending && bind.variables === site.id} disabled={bind.isPending} onClick={() => bind.mutate(site.id)}>
+                    {c.siteUse}
+                  </Button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+        {!canManage && <p className="mt-3 font-desc text-sm text-description">{c.siteViewerHint}</p>}
+      </CardBody>
+    </Card>
+  )
+}
+
 /** A faint outline of the report to come; decoration only. */
 function TrendSilhouette() {
   return (

@@ -6,7 +6,7 @@ import { CodeBlock } from './code-block'
 import { ErrorState } from './common'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
-import { Callout } from './ui/feedback'
+import { Callout, Skeleton } from './ui/feedback'
 
 /** Mounted only for owners; these endpoints return workflow text and secret names, never values. */
 export function BuildIntegrationChecklist({ org, service }: { org: string; service: string }) {
@@ -24,7 +24,7 @@ export function BuildIntegrationChecklist({ org, service }: { org: string; servi
   const installationURL = data?.installation_url && /^https:\/\/github\.com\//.test(data.installation_url) ? data.installation_url : undefined
   return <div className="flex flex-col gap-4 border-t border-border-light pt-5">
     <div className="flex items-center justify-between gap-3"><h3 className="text-lg font-medium text-title">{b.integration}</h3><Button type="button" loading={integration.isFetching || workflow.isFetching} onClick={() => { void integration.refetch(); void workflow.refetch() }}>{b.refreshIntegration}</Button></div>
-    {integration.isPending && <p className="text-sm text-description">{t.common.loading}</p>}
+    {integration.isPending && <div role="status" aria-label={t.common.loading} className="flex flex-col divide-y divide-border-light">{[0, 1, 2, 3].map(i => <div key={i} className="flex items-center justify-between gap-3 py-2.5"><Skeleton className="h-3.5 w-40" /><Skeleton className="h-5 w-14 rounded-full" /></div>)}</div>}
     {integration.isError && <ErrorState error={integration.error} onRetry={() => void integration.refetch()} />}
     {data && <>
       <ul className="divide-y divide-border-light">{checks.map(([label, ready]) => <li key={label} className="flex items-center justify-between gap-3 py-2 text-sm"><span>{label}</span><Badge tone={ready === null ? 'neutral' : ready ? 'ok' : 'warn'}>{ready === null ? b.unknown : ready ? b.ready : b.missing}</Badge></li>)}</ul>
@@ -37,7 +37,7 @@ export function BuildIntegrationChecklist({ org, service }: { org: string; servi
     </>}
     <h3 className="text-lg font-medium text-title">{b.generated}</h3>
     <p className="text-sm text-description">{b.generatedHint}</p>
-    {workflow.isPending && <p className="text-sm text-description">{t.common.loading}</p>}
+    {workflow.isPending && <div role="status" aria-label={t.common.loading}><Skeleton className="h-48 w-full rounded-lg" /></div>}
     {workflow.isError && <ErrorState error={workflow.error} onRetry={() => void workflow.refetch()} />}
     {workflow.data && <CodeBlock code={workflow.data.content} language="yaml" label={workflow.data.path} copyLabel={b.copyWorkflow} />}
   </div>

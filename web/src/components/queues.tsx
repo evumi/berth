@@ -648,7 +648,7 @@ function SeriesCard({ qu }: { qu?: QueueDetail }) {
         {s && <span className="font-desc text-sm tabular-nums text-description">{t.queues.lastHour(s.delivered_1h, s.failed_1h)}</span>}
       </div>
       {!qu ? (
-        <div className="m-4 h-40 animate-skeleton rounded-md bg-fill-weak" />
+        <Skeleton className="m-4 h-40 rounded-md" />
       ) : !has ? (
         <p className="px-4 pb-10 pt-8 text-center font-desc text-sm text-description">{qu.stats ? t.queues.detail.noSeries : t.queues.unavailable}</p>
       ) : (

@@ -1,4 +1,4 @@
-import { installAnalyticsMock } from './analytics'
+import { analyticsEnabled, installAnalyticsMock, setAnalytics } from './analytics'
 import { installGeoMock } from './geo'
 import { installEdgeCacheMock } from './edge-cache'
 import { installEdgeOverviewMock } from './edge-overview'
@@ -887,6 +887,7 @@ function capView(project: string) {
     kv: { enabled: c.kv },
     queues: { enabled: c.queues },
     alarms: { enabled: c.alarms },
+    analytics: { enabled: analyticsEnabled(project) },
     valkey: { ...c.valkey },
   }
 }
@@ -903,6 +904,11 @@ on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
   const p = capProject(m)
   if (!p) return err(404, 'not_found', 'project not found')
   if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  if (m[3] === 'analytics') {
+    if (typeof b?.enabled !== 'boolean') return err(422, 'invalid', 'enabled is required', 'enabled')
+    if (setAnalytics(p.id, b.enabled)) return err(409, 'analytics_in_use', 'stop tracking every service before turning analytics off')
+    return json(200, capView(p.id))
+  }
   const name = m[3] as CapName
   if (!CAP_NAMES.includes(name)) return err(404, 'not_found', 'unknown capability')
   if (typeof b?.enabled !== 'boolean') return err(422, 'invalid', 'enabled is required', 'enabled')

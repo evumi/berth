@@ -1,4 +1,4 @@
-import { LoadingSkeleton } from './loading-skeleton'
+import { LoadingSkeleton } from './loading'
 import { Skeleton } from './ui/feedback'
 
 /** Reserve the settings body while keeping the parent title and navigation in place. */

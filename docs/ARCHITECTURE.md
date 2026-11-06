@@ -2510,12 +2510,27 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
 ## 20. Project capabilities and Valkey
 
 Opt-in platform capabilities per project, off by default: `cron`, `kv`, `queues`, `alarms`
-(design and phases in `docs/PLATFORM-SERVICES.md`). `kv`, `queues` and `alarms` share one
+(design and phases in `docs/PLATFORM-SERVICES.md`), and `analytics` (below). `kv`, `queues` and `alarms` share one
 platform-managed Valkey per project. Packages: `internal/panel/capabilities` (switches, the
 Valkey's lifecycle, environment users, the RunContainer wrapper, the KV browser),
 `internal/panel/api/capabilities.go` and `platform.go`, `internal/agent/valkey` (RESP client,
 `ValkeyExec`), `internal/agent/configsrv/kv.go` (KV proxy and `/v1/kv`) and the INPUT exception
 in `internal/agent/eastwest/iptables.go`. API contract in API.md "Project capabilities and KV".
+
+**Service analytics** (`internal/panel/analytics`, migration 0067; design in
+`docs/evumi-analytics/BERTH-INTEGRATION.md`, API in API.md "Service analytics (Evumi)") is a
+capability with no Valkey. A service is tracked when it has an `analytics_bindings` row for its
+production environment; members add services by hand on the project's analytics page, and only
+public web services (`core.Service.IsWeb`: not a database or worker, no platform, a port, public)
+can be added. One guard (`tracked`) fronts every service entry point, state, connect, the OAuth
+callback, bind, unbind, reports and collection: a service that is untracked, not web, or in a
+project with the capability off is `ErrNotFound`. A binding works only through its own
+`connection_id`; there is no organization-wide fallback, so one service's authorization never
+shows another service's sites, and only the site for the service's own data domain (its domain, an alias, or the domain without `www.`) is offered.
+There is no discovery: a bound site Evumi reports as receiving data counts as already collecting
+(collection `self`, no second tracker). The capability cannot be turned off while bindings exist
+(`analytics_in_use`). Migration 0067 turned the capability on for projects that already had a bound
+site, so existing analytics kept working, and dropped empty discovery-only bindings.
 
 ```
  app container (env E, bridge bth-…E)        node agent (any node)                  Valkey node

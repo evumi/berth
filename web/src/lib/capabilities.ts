@@ -1,7 +1,7 @@
 import { VALKEY_CAPABILITIES, type CapabilityName, type ProjectCapabilities } from './types'
 
 /** The project tabs a capability adds, in tab order. Queues also stands for alarms. */
-export type CapabilityTab = 'cron' | 'kv' | 'queues' | 'storage' | 'd2'
+export type CapabilityTab = 'cron' | 'kv' | 'queues' | 'storage' | 'd2' | 'analytics'
 
 export function capabilityTabs(c: ProjectCapabilities | undefined): CapabilityTab[] {
   if (!c) return []
@@ -11,6 +11,7 @@ export function capabilityTabs(c: ProjectCapabilities | undefined): CapabilityTa
   if (c.queues?.enabled || c.alarms?.enabled) out.push('queues')
   if (c.storage?.enabled) out.push('storage')
   if (c.d2?.enabled) out.push('d2')
+  if (c.analytics?.enabled) out.push('analytics')
   return out
 }
 

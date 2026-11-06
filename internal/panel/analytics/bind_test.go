@@ -14,18 +14,28 @@ func bindReq(siteID string) BindRequest {
 	return BindRequest{OrgID: "org_1", UserID: "usr_1", ServiceID: "svc_1", EnvironmentID: "env_1", SiteID: siteID}
 }
 
-func TestBindSwitchesSiteWithinGrant(t *testing.T) {
+func TestBindRefusesServiceWithoutDomain(t *testing.T) {
+	e := newTestEnv(t)
+	e.connectAndFinish(t, "example.com")
+	if err := e.svc.Bind(context.Background(), bindReq("site_1")); !errors.Is(err, ErrSiteDomain) {
+		t.Fatalf("err = %v, want ErrSiteDomain", err)
+	}
+}
+
+func TestBindSitesForTheServiceDomain(t *testing.T) {
 	e := newTestEnv(t)
 	e.evu.sites = []grantSite{
 		{ID: "site_1", Domain: "example.com", Timezone: "UTC"},
 		{ID: "site_2", Domain: "blog.test", Timezone: "Europe/Berlin"},
 	}
 	e.connectAndFinish(t, "example.com")
-	if err := e.svc.Bind(context.Background(), bindReq("site_2")); err != nil {
+	req := bindReq("site_1")
+	req.DataDomain = "example.com"
+	if err := e.svc.Bind(context.Background(), req); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
 	b := e.org.bindings["svc_1|env_1"]
-	if b == nil || b.SiteID != "site_2" || b.SiteDomain != "blog.test" || b.ConnectionID == "" {
+	if b == nil || b.SiteID != "site_1" || b.SiteDomain != "example.com" || b.ConnectionID == "" {
 		t.Fatalf("binding = %+v", b)
 	}
 	if last := e.org.audits[len(e.org.audits)-1]; last.Action != "analytics.bind" {
@@ -40,14 +50,14 @@ func TestNewBindingsGetIDs(t *testing.T) {
 	if b := e.org.bindings["svc_1|env_1"]; b == nil || !strings.HasPrefix(b.ID, "anb_") {
 		t.Fatalf("callback binding = %+v", b)
 	}
-	if err := e.svc.Unbind(context.Background(), "org_1", "usr_1", "svc_1", "env_1", nil); err != nil {
-		t.Fatalf("unbind: %v", err)
+	if err := e.svc.Untrack(context.Background(), "org_1", "usr_1", "svc_1", "env_1", nil); err != nil {
+		t.Fatalf("untrack: %v", err)
 	}
-	if err := e.svc.Bind(context.Background(), bindReq("site_1")); err != nil {
-		t.Fatalf("bind: %v", err)
+	if err := e.svc.Track(context.Background(), "org_1", "usr_1", "svc_1", "env_1"); err != nil {
+		t.Fatalf("track: %v", err)
 	}
 	if b := e.org.bindings["svc_1|env_1"]; b == nil || !strings.HasPrefix(b.ID, "anb_") {
-		t.Fatalf("bind binding = %+v", b)
+		t.Fatalf("retracked binding = %+v", b)
 	}
 }
 
@@ -65,7 +75,7 @@ func TestCallbackCreatesDomainSiteOnlyWithWritePermission(t *testing.T) {
 				if e.evu.siteCreates != 1 || b == nil || b.SiteID != "site_berth" || b.SiteDomain != "new.example" {
 					t.Fatalf("creates = %d, binding = %+v", e.evu.siteCreates, b)
 				}
-			} else if e.evu.siteCreates != 0 || b != nil {
+			} else if e.evu.siteCreates != 0 || b == nil || b.SiteID != "" || b.ConnectionID == "" {
 				t.Fatalf("unexpected creation or binding: %d, %+v", e.evu.siteCreates, b)
 			}
 		})
@@ -105,8 +115,8 @@ func TestUnbindKeepsConnection(t *testing.T) {
 	if err := e.svc.Unbind(context.Background(), "org_1", "usr_1", "svc_1", "env_1", nil); err != nil {
 		t.Fatalf("unbind: %v", err)
 	}
-	if _, ok := e.org.bindings["svc_1|env_1"]; ok {
-		t.Fatal("binding still present")
+	if b := e.org.bindings["svc_1|env_1"]; b == nil || b.SiteID != "" || b.ConnectionID != "" {
+		t.Fatalf("binding not cleared: %+v", b)
 	}
 	if len(e.org.conns) != 1 {
 		t.Fatalf("connections = %d, want 1", len(e.org.conns))

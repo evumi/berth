@@ -1,7 +1,9 @@
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
+  AnalyticsCandidate,
   AnalyticsConnection,
   AnalyticsProvider,
+  AnalyticsTrackedService,
   NodeCleanupSettings,
   NodeCleanupState,
   RegistryCredential, RegistryCredentialInput, ProductionState, BuildIntegration,
@@ -141,6 +143,7 @@ export type ErrorCode =
   | 'shared_name_not_owned'
   | 'certificate_pending'
   | 'publicly_trusted'
+  | 'analytics_in_use'
 
 const KNOWN_CODES = new Set<string>([
   'not_found',
@@ -163,6 +166,7 @@ const KNOWN_CODES = new Set<string>([
   'shared_name_not_owned',
   'certificate_pending',
   'publicly_trusted',
+  'analytics_in_use',
   'database_busy',
   'database_permission',
   'query_timeout',
@@ -214,7 +218,12 @@ type FetchLike = (input: string, init: RequestInit) => Promise<Response>
 let mockFetch: Promise<FetchLike> | null = null
 function transport(): Promise<FetchLike> {
   if (MOCK) {
-    mockFetch ??= import('../mock/server').then((m) => m.mockFetch)
+    // localStorage berth.mockDelay (ms) slows the mock so loading states can be seen.
+    mockFetch ??= import('../mock/server').then((m) => async (input: string, init: RequestInit) => {
+      const delay = Number(localStorage.getItem('berth.mockDelay')) || 0
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay))
+      return m.mockFetch(input, init)
+    })
     return mockFetch
   }
   return Promise.resolve((input, init) => fetch(input, init))
@@ -569,6 +578,12 @@ export const api = {
   analyticsConnections: (org: string) => list<AnalyticsConnection>(`${o(org)}/analytics/connections`),
   deleteAnalyticsProvider: (org: string, provider: string) => request<void>(`${o(org)}/analytics/providers/${id(provider)}`, { method: 'DELETE' }),
   deleteAnalyticsConnection: (org: string, connection: string) => request<void>(`${o(org)}/analytics/connections/${id(connection)}`, { method: 'DELETE' }),
+  analyticsTracked: (org: string, project: string) => list<AnalyticsTrackedService>(`${o(org)}/projects/${id(project)}/analytics/services`),
+  analyticsCandidates: (org: string, project: string) => list<AnalyticsCandidate>(`${o(org)}/projects/${id(project)}/analytics/candidates`),
+  trackAnalyticsService: (org: string, project: string, service: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/analytics/services`, { method: 'POST', body: { service_id: service } }),
+  untrackAnalyticsService: (org: string, project: string, service: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/analytics/services/${id(service)}`, { method: 'DELETE' }),
   buildIntegration: (org: string, service: string) => request<BuildIntegration>(`${o(org)}/services/${id(service)}/build/integration`),
   buildWorkflow: (org: string, service: string) => request<{ path: string; content: string }>(`${o(org)}/services/${id(service)}/build/workflow`),
   production: (org: string, service: string) => request<ProductionState>(`${o(org)}/services/${id(service)}/production`),

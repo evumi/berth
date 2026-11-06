@@ -317,15 +317,16 @@ const PlatformStorage = "storage"
 
 // Project capabilities (opt-in per project, ARCHITECTURE "Project capabilities and Valkey").
 const (
-	CapabilityCron    = "cron"
-	CapabilityKV      = "kv"
-	CapabilityQueues  = "queues"
-	CapabilityAlarms  = "alarms"
-	CapabilityStorage = "storage"
+	CapabilityCron      = "cron"
+	CapabilityKV        = "kv"
+	CapabilityQueues    = "queues"
+	CapabilityAlarms    = "alarms"
+	CapabilityStorage   = "storage"
+	CapabilityAnalytics = "analytics"
 )
 
 // Capabilities lists every capability in a stable order.
-var Capabilities = []string{CapabilityCron, CapabilityKV, CapabilityQueues, CapabilityAlarms, CapabilityStorage}
+var Capabilities = []string{CapabilityCron, CapabilityKV, CapabilityQueues, CapabilityAlarms, CapabilityStorage, CapabilityAnalytics}
 
 // ValkeyBacked reports whether the capability needs the project's Valkey.
 func ValkeyBacked(name string) bool {
@@ -335,6 +336,12 @@ func ValkeyBacked(name string) bool {
 // CreatedAsDatabase reports whether s was created as the database it is now.
 func (s *Service) CreatedAsDatabase() bool {
 	return s.Source.Type == SourceDatabase && s.CreatedDatabaseKind != "" && s.CreatedDatabaseKind == s.Source.DatabaseKind
+}
+
+// IsWeb reports whether s is a public web service: analytics can only track those.
+func (s *Service) IsWeb() bool {
+	return s.Source.Type != SourceDatabase && s.Source.Type != SourceWorker &&
+		s.Port > 0 && s.Public && s.Platform == ""
 }
 
 // Volume is a named Docker volume owned by the service. Host paths are never allowed.

@@ -55,7 +55,10 @@ var (
 	// ErrNotReady: the project's Valkey is not running (yet).
 	ErrNotReady = &Error{Status: http.StatusServiceUnavailable, Code: "unavailable", Message: "the project's KV store is not running yet"}
 	errDeleting = &Error{Status: http.StatusConflict, Code: "conflict", Message: "the project's KV store is being deleted; try again shortly"}
-	errUnknown  = &Error{Status: http.StatusNotFound, Code: "not_found", Message: "no such capability"}
+	// errAnalyticsInUse: tracked services must be removed before analytics can be turned off.
+	errAnalyticsInUse = &Error{Status: http.StatusConflict, Code: "analytics_in_use",
+		Message: "Remove the project's services from analytics before turning it off."}
+	errUnknown = &Error{Status: http.StatusNotFound, Code: "not_found", Message: "no such capability"}
 )
 
 // Sealer seals and opens org secrets (*secrets.Box).
@@ -174,12 +177,13 @@ type ValkeyMemberView struct {
 
 // View is GET .../capabilities.
 type View struct {
-	Storage State      `json:"storage"`
-	Cron    State      `json:"cron"`
-	KV      State      `json:"kv"`
-	Queues  State      `json:"queues"`
-	Alarms  State      `json:"alarms"`
-	Valkey  ValkeyView `json:"valkey"`
+	Storage   State      `json:"storage"`
+	Analytics State      `json:"analytics"`
+	Cron      State      `json:"cron"`
+	KV        State      `json:"kv"`
+	Queues    State      `json:"queues"`
+	Alarms    State      `json:"alarms"`
+	Valkey    ValkeyView `json:"valkey"`
 	// D2 is the project's hidden libSQL database. It is not settable through PUT (Set refuses it).
 	D2 State `json:"d2"`
 }
@@ -209,6 +213,8 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 			v.Alarms.Enabled = true
 		case core.CapabilityStorage:
 			v.Storage.Enabled = true
+		case core.CapabilityAnalytics:
+			v.Analytics.Enabled = true
 		}
 	}
 	if m.D2 != nil {
@@ -330,6 +336,15 @@ func (m *Manager) Set(ctx context.Context, orgID, projectID, name string, enable
 			}
 		}
 	} else {
+		if name == core.CapabilityAnalytics {
+			inUse, err := analyticsInUse(ctx, os, p.ID)
+			if err != nil {
+				return nil, nil, err
+			}
+			if inUse {
+				return nil, nil, errAnalyticsInUse
+			}
+		}
 		was := slices.Contains(caps, name)
 		lastBacked := false
 		if core.ValkeyBacked(name) && was && pv != nil {
@@ -357,6 +372,28 @@ func (m *Manager) Set(ctx context.Context, orgID, projectID, name string, enable
 	m.pushProject(ctx, orgID, p.ID)
 	v, err := m.Get(ctx, orgID, p.ID)
 	return v, ch, err
+}
+
+// analyticsInUse reports whether any service of the project has an analytics binding.
+func analyticsInUse(ctx context.Context, os store.OrgStore, projectID string) (bool, error) {
+	bindings, err := os.AnalyticsBindings(ctx)
+	if err != nil || len(bindings) == 0 {
+		return false, err
+	}
+	services, err := os.Services(ctx, projectID)
+	if err != nil {
+		return false, err
+	}
+	inProject := make(map[string]bool, len(services))
+	for _, svc := range services {
+		inProject[svc.ID] = true
+	}
+	for _, b := range bindings {
+		if inProject[b.ServiceID] {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // pushProject tells the agents about every environment of the project (kv on or off, a new

@@ -22,7 +22,7 @@ import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-tab
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch, Tooltip } from '@/components/ui/menu'
-import { Callout, EmptyState, toast } from '@/components/ui/feedback'
+import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { SharedDatabasesCard } from '@/components/shared-databases'
 
 export const Route = createFileRoute('/o/$org/services/$service/variables')({
@@ -627,7 +627,7 @@ function CopyDialog({
               </div>
               <div className="max-h-64 divide-y divide-border-light overflow-y-auto rounded-lg border border-border-light bg-fill-weak scrollbar-thin">
                 {src.isPending ? (
-                  <p className="px-3 py-4 text-sm text-subtitle">{t.common.loading}</p>
+                  <div role="status" aria-label={t.common.loading}>{[0, 1, 2].map(i => <div key={i} className="flex h-10 items-center gap-3 px-3"><Skeleton className="size-4 shrink-0 rounded-xs" /><Skeleton className="h-3.5 w-40" /></div>)}</div>
                 ) : srcKeys.length === 0 ? (
                   <p className="px-3 py-4 text-sm text-subtitle">{t.variables.emptyTitle}</p>
                 ) : (

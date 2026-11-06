@@ -216,6 +216,19 @@
   --hl-guide: var(--fill-strong);
 }
 
+/* skullet loading skeletons; doubled :root outranks any :root block skullet writes itself. */
+:root:root {
+  --skullet-base: var(--fill);
+  --skullet-highlight: rgb(255 255 255 / 0.6);
+  --skullet-radius: var(--r-sm);
+  --skullet-animation: shimmer;
+  --skullet-speed: slow;
+}
+
+:root:root[data-theme='dark'] {
+  --skullet-highlight: rgb(255 255 255 / 0.06);
+}
+
 [data-theme='dark'] {
   color-scheme: dark;
 

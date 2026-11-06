@@ -17,36 +17,107 @@ const dimensions: Record<string, [string, number][]> = {
   browser: [['Chrome', 2030], ['Safari', 1010], ['Firefox', 502], ['Edge', 290]],
 }
 
+// The analytics capability per project and the services it tracks; prj_shop tracks web.
+const enabled = new Set(['prj_shop'])
+const tracked = new Set(['svc_web'])
+
+export const analyticsEnabled = (project: string) => enabled.has(project)
+
+/** Like the panel: turning analytics off while a service is tracked is refused. */
+export function setAnalytics(project: string, on: boolean): 'analytics_in_use' | undefined {
+  if (!on && F.services.some((s) => s.project_id === project && tracked.has(s.id))) return 'analytics_in_use'
+  if (on) enabled.add(project)
+  else enabled.delete(project)
+}
+
+// Each tracked service has its own site and binding: web starts bound, others pick their own-domain site.
+type Per = { site: { id: string; domain: string; timezone: string }; bound: boolean; collection: { mode: string; state: string; problem: null } }
+const perService = new Map<string, Per>()
+const per = (service: string): Per => {
+  let s = perService.get(service)
+  if (!s) {
+    const slug = F.services.find((x) => x.id === service)?.slug ?? service
+    const web = service === 'svc_web'
+    // Binding never starts collection; the user opts in to Edge injection or adds the script.
+    s = { site: { id: web ? 'site_mock' : `site_${slug}`, domain: web ? 'shop.example.com' : `${slug}.shop.example.com`, timezone: 'UTC' }, bound: web, collection: { mode: 'off', state: 'idle', problem: null } }
+    perService.set(service, s)
+  }
+  return s
+}
+const dataStatus = (s: Per) => (s.collection.mode === 'off' ? 'empty' : 'receiving')
+const state = (s: Per) => ({
+  contract: 1, status: s.bound ? 'ready' : 'needs_site', dataDomain: s.site.domain,
+  providers: [{ id: 'provider_mock', name: 'Evumi', url: 'https://analytics.example.com', kind: 'managed', trusted: true, recommended: true }],
+  connection: { id: 'connection_mock', providerId: 'provider_mock', team: { id: 'team_mock', name: 'Harbor' }, scopes: ['reports:read'], status: 'active' },
+  binding: s.bound ? { site: s.site } : null, sites: [{ ...s.site, match: 'exact', dataStatus: dataStatus(s) }],
+  capabilities: { customProvider: false, manage: true, enableCollection: true },
+  collection: s.collection, problem: null,
+})
+
+// Mirrors core.Service.IsWeb: a public, port-serving app that is not a database or worker (the web client has no platform field).
+const isWeb = (s: (typeof F.services)[number]) =>
+  s.source.type !== 'database' && s.source.type !== 'worker' && s.port > 0 && s.public
+
 export function installAnalyticsMock({ on, json, err }: Hooks) {
+  const project = (m: RegExpMatchArray) => F.projects.find((p) => p.org_id === m[1] && p.id === m[2])
+  const pbase = '/orgs/:org/projects/:project/analytics'
+  const inProject = (p: string) => F.services.filter((s) => s.project_id === p && isWeb(s))
+  on('GET', pbase + '/services', (m) => {
+    const p = project(m)
+    if (!p) return err(404, 'not_found', 'Project not found')
+    const items = !enabled.has(p.id) ? [] : inProject(p.id).filter((s) => tracked.has(s.id)).map((s) => {
+      const st = per(s.id)
+      return {
+        service_id: s.id, service_name: s.name, data_domain: st.site.domain,
+        site_id: st.bound ? st.site.id : '', site_domain: st.bound ? st.site.domain : '',
+        connection_status: 'active', data_status: st.bound ? dataStatus(st) : '',
+      }
+    })
+    return json(200, { items })
+  })
+  on('GET', pbase + '/candidates', (m) => {
+    const p = project(m)
+    if (!p) return err(404, 'not_found', 'Project not found')
+    const items = !enabled.has(p.id) ? [] : inProject(p.id).filter((s) => !tracked.has(s.id)).map((s) => ({ service_id: s.id, service_name: s.name }))
+    return json(200, { items })
+  })
+  on('POST', pbase + '/services', (m, body) => {
+    const p = project(m)
+    const s = p && enabled.has(p.id) && inProject(p.id).find((x) => x.id === body?.service_id)
+    if (!s) return err(404, 'not_found', 'Service not found')
+    tracked.add(s.id)
+    return new Response(null, { status: 204 })
+  })
+  on('DELETE', pbase + '/services/:service', (m) => {
+    const p = project(m)
+    const s = p && inProject(p.id).find((x) => x.id === m[3] && tracked.has(x.id))
+    if (!s) return err(404, 'not_found', 'Service not found')
+    tracked.delete(s.id)
+    return new Response(null, { status: 204 })
+  })
+
   const base = '/orgs/:org/services/:service/analytics'
-  const register = (method: string, suffix: string, handler: Handler) => on(method, base + suffix, (match, body, url) => {
-    const service = F.services.find((item) => item.id === match[2] && item.org_id === match[1])
-    if (!service) return err(404, 'not_found', 'Service not found')
-    return handler(match, body, url)
+  const register = (method: string, suffix: string, handler: (s: Per, match: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>) =>
+    on(method, base + suffix, (match, body, url) => {
+      const service = F.services.find((item) => item.id === match[2] && item.org_id === match[1])
+      // An untracked service has no analytics at all, as in the panel.
+      if (!service || !tracked.has(service.id) || !enabled.has(service.project_id)) return err(404, 'not_found', 'Service not found')
+      return handler(per(service.id), match, body, url)
+    })
+  register('GET', '', (s) => json(200, state(s)))
+  register('DELETE', '', (s) => { s.bound = false; s.collection = { mode: 'off', state: 'idle', problem: null }; return json(200, state(s)) })
+  register('POST', '/bind', (s, _match, body) => {
+    if (body?.siteId !== s.site.id) return err(404, 'not_found', 'Site not found')
+    s.bound = true
+    return json(200, state(s))
   })
-  const site = { id: 'site_mock', domain: 'shop.example.com', timezone: 'UTC' }
-  // Binding never starts collection; the user opts in to Edge injection or adds the script.
-  let collection = { mode: 'off', state: 'idle', problem: null }
-  let bound = true
-  const state = () => ({
-    contract: 1, status: bound ? 'ready' : 'needs_site', dataDomain: site.domain,
-    providers: [{ id: 'provider_mock', name: 'Evumi', url: 'https://analytics.example.com', kind: 'managed', trusted: true, recommended: true }],
-    connection: { id: 'connection_mock', providerId: 'provider_mock', team: { id: 'team_mock', name: 'Harbor' }, scopes: ['reports:read'], status: 'active' },
-    binding: bound ? { site } : null, sites: [{ ...site, match: 'exact', dataStatus: 'empty' }],
-    discovery: { status: 'receiving', candidates: [], checkedAt: null },
-    capabilities: { customProvider: false, manage: true, discover: false, enableCollection: true },
-    collection, problem: null,
-  })
-  register('GET', '', () => json(200, state()))
-  register('DELETE', '', () => { bound = false; collection = { mode: 'off', state: 'idle', problem: null }; return json(200, state()) })
-  register('POST', '/bind', () => { bound = true; return json(200, state()) })
-  register('POST', '/collection', (_match, body) => {
+  register('POST', '/collection', (s, _match, body) => {
     if (typeof body?.enabled !== 'boolean') return err(400, 'invalid', 'enabled is required')
-    collection = body.enabled ? { mode: 'host', state: 'active', problem: null } : { mode: 'off', state: 'idle', problem: null }
-    return json(200, state())
+    s.collection = body.enabled ? { mode: 'host', state: 'active', problem: null } : { mode: 'off', state: 'idle', problem: null }
+    return json(200, state(s))
   })
-  register('GET', '/site', () => json(200, { ...site, goals: [], features: {} }))
-  register('POST', '/reports/overview', (_match, body) => {
+  register('GET', '/site', (s) => json(200, { ...s.site, goals: [], features: {} }))
+  register('POST', '/reports/overview', (_s, _match, body) => {
     const end = Number.isFinite(body?.end) ? body.end : Date.now()
     const start = Number.isFinite(body?.start) && body.start < end ? body.start : end - 7 * 86400_000
     const count = Math.min(30, Math.max(2, Math.ceil((end - start) / 86400_000)))
@@ -56,7 +127,7 @@ export function installAnalyticsMock({ on, json, err }: Hooks) {
     })
     return json(200, { visitors: 3820, visits: 4310, pageviews: 7640, events: 8300, bounceRate: 36, visitDuration: 125, rawOnly: true, series, firstEvent: end - 365 * 86400_000, watermark: end })
   })
-  register('POST', '/reports/breakdown/:dimension', (match) => {
+  register('POST', '/reports/breakdown/:dimension', (_s, match) => {
     const dimension = match[3]!
     const data = dimensions[dimension]
     if (!data) return err(404, 'not_found', 'Report not found')

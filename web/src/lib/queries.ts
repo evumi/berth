@@ -26,6 +26,7 @@ export const qk = {
   project: (org: string, p: string) => ['org', org, 'project', p] as const,
   environments: (org: string, p: string) => ['org', org, 'project', p, 'environments'] as const,
   services: (org: string, p: string) => ['org', org, 'project', p, 'services'] as const,
+  analyticsTracked: (org: string, p: string) => ['org', org, 'project', p, 'analytics', 'tracked'] as const,
   service: (org: string, s: string) => ['org', org, 'service', s] as const,
   check: (org: string, s: string) => ['org', org, 'service', s, 'check'] as const,
   instances: (org: string, s: string, env: string) => ['org', org, 'service', s, 'instances', env] as const,

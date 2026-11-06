@@ -463,8 +463,15 @@ a running replica and fall back to the primary. See ARCHITECTURE §16b for deplo
 
 ## Service analytics (Evumi)
 
-A service's production environment can be bound to a site on an Evumi analytics instance. Browser
-flow routes are session-only; the report and state routes also accept bearer tokens with the
+A service's production environment can be bound to a site on an Evumi analytics instance. Analytics
+is the project capability `analytics` (see "Project capabilities and KV"): only services a member
+adds to it are tracked, and only public web services can be added (not a database, worker or
+platform service, port 0 or a private service). Every `/services/{service}/analytics/...` route,
+and the OAuth callback, answers 404 `not_found` for a service that is not tracked, whose project
+has the capability off, or that is not a public web service. A tracked service works only through
+its own connection (the one its own authorization created or the one bound to it); another
+service's connection is never used, and the only site offered is the one for the service's own
+domain. Nothing is discovered in the background. Browser flow routes are session-only; the report and state routes also accept bearer tokens with the
 scopes in `bearerScopes`.
 
 | Method | Route | Role | Notes |
@@ -473,12 +480,15 @@ scopes in `bearerScopes`.
 | DELETE | `/orgs/{org}/analytics/providers/{provider}` | owner | 204 |
 | GET | `/orgs/{org}/analytics/connections` | member | `{items, next}`; includes `provider_name`, `site_count` |
 | DELETE | `/orgs/{org}/analytics/connections/{connection}` | owner | `{revoked}`; bindings using it are unlinked |
+| GET | `/orgs/{org}/projects/{project}/analytics/services` | viewer | `{items}` of tracked services: `{service_id, service_name, data_domain, site_id, site_domain, connection_status, data_status}`; `connection_status` is "" before authorization; `data_status` is Evumi's answer for the bound site: `receiving` (a visit in the last 7 days), `stale` (older visits only), `empty`, or "" when unknown; cached 10 minutes. Empty while the capability is off |
+| GET | `/orgs/{org}/projects/{project}/analytics/candidates` | viewer | `{items}` of `{service_id, service_name}`: the project's public web services not tracked yet. Empty while the capability is off |
+| POST | `/orgs/{org}/projects/{project}/analytics/services` | member | Body `{service_id}`; tracks the service's production environment with no connection and collection `off`. 204; idempotent. A service of another project, or one that cannot be tracked, or the capability off: 404. Audited `analytics.track` |
+| DELETE | `/orgs/{org}/projects/{project}/analytics/services/{service}` | member | Turns Edge injection off (as `collection {enabled:false}`), then removes the binding. 204. Audited `analytics.untrack` |
 | GET | `/orgs/{org}/services/{service}/analytics/` | viewer | Host state (`status`, `providers`, `sites`, `binding`, ...) |
 | GET | `/orgs/{org}/services/{service}/analytics/site` | viewer | Evumi's site answer, passed through |
 | POST | `/orgs/{org}/services/{service}/analytics/connect` | member | Body `{providerId, url, scopes, returnTo}`; returns `{authorizeUrl}` |
-| POST | `/orgs/{org}/services/{service}/analytics/bind` | member | Body `{siteId, connectionId}`; returns host state |
-| DELETE | `/orgs/{org}/services/{service}/analytics/` | member | Unbinds; returns host state |
-| POST | `/orgs/{org}/services/{service}/analytics/discover` | member | Checks the production site for an Evumi tracker now; returns host state |
+| POST | `/orgs/{org}/services/{service}/analytics/bind` | member | Body `{siteId}`; the site must be the one for the service's domain on the service's own connection; returns host state |
+| DELETE | `/orgs/{org}/services/{service}/analytics/` | member | Unbinds the site and connection; the service stays tracked; returns host state |
 | POST | `/orgs/{org}/services/{service}/analytics/collection` | member | Body `{enabled}`; production only; returns host state with `collection` |
 | POST | `/orgs/{org}/services/{service}/analytics/reports/{card}` | viewer | Card is one or two segments (`overview`, `breakdown/browser`); body up to 32 KiB; Evumi's response passed through |
 | GET | `/analytics/oauth/callback` | public | Browser redirect (303) back to the panel; unknown state goes to `/` |
@@ -490,7 +500,10 @@ domain, else its platform name. `returnTo` must point at the service's analytics
 `/o/{org}/services/{service}/analytics`, otherwise 422.
 
 Binding never starts collection. `collection.mode` stays `off` until a member turns Edge injection on
-with `POST .../collection {enabled:true}` or adds the tracker to the site (detected as `self`).
+with `POST .../collection {enabled:true}` or adds the tracker to the site itself. A bound site that
+Evumi reports as receiving data counts as already collecting: enabling injection then sets the mode
+to `self` (`analytics_already_collecting`) and never adds a second tracker. The former
+`POST .../discover` route and the `discovery` field of host state are gone.
 External providers register with `client_secret_basic`; every discovered endpoint must be on the
 provider's `app_url` origin.
 
@@ -1494,7 +1507,8 @@ Every service container gets two platform variables (write-only, never shown by 
 ## Project capabilities and KV
 
 Opt-in platform capabilities per project (ARCHITECTURE "Project capabilities and Valkey"), all
-off by default: `cron`, `kv`, `queues`, `alarms`. `kv`, `queues` and `alarms` share one
+off by default: `cron`, `kv`, `queues`, `alarms`, and `analytics` (see "Service analytics
+(Evumi)"). `kv`, `queues` and `alarms` share one
 platform-managed Valkey per project, created when the first of them is turned on and deleted
 (with its data) when the last is turned off. All four are implemented: `kv`, `cron` (see
 "Cron"), `queues` and `alarms` (see "Queues and alarms"). Turning `cron` off keeps the job
@@ -1503,7 +1517,7 @@ definitions and stops scheduling them.
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/orgs/{org}/projects/{project}/capabilities` | viewer: `{cron, kv, queues, alarms, valkey}`, each capability `{enabled}`; `valkey` is `{status, error, memory_limit_mb, used_bytes, node_id, updated_at}` with `status` `none` (no Valkey; `updated_at` null, `memory_limit_mb` the default for a new one), `provisioning`, `ready`, `failed` (`error` says why) or `deleting`. `used_bytes` is Valkey's `used_memory` at the last check (every 30 s); `node_id` the node it runs on ("" when not running) |
-| PUT | `/orgs/{org}/projects/{project}/capabilities/{name}` | member: `{enabled: true}` or `{enabled: false, confirm}` → the same shape as GET. Turning on the first of kv/queues/alarms starts provisioning (`status` `provisioning`, then `ready` or `failed`, asynchronously); turning one on while the Valkey is `failed` retries it; while it is `deleting` is 409 `conflict`. Turning off the last of them needs `confirm` equal to the project's name, else 422 `confirm_required`; it then deletes the Valkey, its volume and every key (`status` `deleting`, then `none`). Unknown `{name}`: 404. Idempotent. Audited `project.capability` with `{name, enabled, valkey?}` (`valkey`: `provisioning` or `deleting` when this started it) |
+| PUT | `/orgs/{org}/projects/{project}/capabilities/{name}` | member: `{enabled: true}` or `{enabled: false, confirm}` → the same shape as GET. Turning on the first of kv/queues/alarms starts provisioning (`status` `provisioning`, then `ready` or `failed`, asynchronously); turning one on while the Valkey is `failed` retries it; while it is `deleting` is 409 `conflict`. Turning off the last of them needs `confirm` equal to the project's name, else 422 `confirm_required`; it then deletes the Valkey, its volume and every key (`status` `deleting`, then `none`). Turning `analytics` off while the project still tracks a service is 409 `analytics_in_use`. Unknown `{name}`: 404. Idempotent. Audited `project.capability` with `{name, enabled, valkey?}` (`valkey`: `provisioning` or `deleting` when this started it) |
 | PUT | `/orgs/{org}/projects/{project}/capabilities/valkey/members` | owner: `{members: 1\|3\|5}` → the same shape as GET. Other counts: 422 `invalid`. No Valkey, a Valkey `deleting`, or going from several members back to one: 409 `conflict`. Unchanged count: no-op. A change queues the Valkey's deployment; with more than one member it runs as a replicated database (one primary, the rest replicas, promoted automatically when the primary's node stays offline). GET's `valkey` adds `members` and `member_status: [{ordinal, role: primary\|replica\|syncing, node_id, running}]`. Audited `capability.valkey_members` with `{members, previous}` |
 
 ### Production and shared preview

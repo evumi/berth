@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
@@ -22,11 +21,6 @@ const (
 	statusReady           = "ready"
 	statusReauth          = "reauth_required"
 	statusProviderDown    = "provider_unavailable"
-
-	discoveryUnknown    = "unknown"
-	discoveryDiscovered = "discovered"
-
-	dataStatusEmpty = "empty"
 
 	problemCodeReauth   = "analytics_reauth_required"
 	problemCodeProvider = "analytics_provider_unavailable"
@@ -44,7 +38,6 @@ type HostState struct {
 	Connection   *HostConnection  `json:"connection"`
 	Binding      *HostBinding     `json:"binding"`
 	Sites        []HostSite       `json:"sites"`
-	Discovery    HostDiscovery    `json:"discovery"`
 	Capabilities HostCapabilities `json:"capabilities"`
 	Collection   *HostCollection  `json:"collection"`
 	Problem      *HostProblem     `json:"problem"`
@@ -96,22 +89,9 @@ type HostSite struct {
 	DataStatus string  `json:"dataStatus"`
 }
 
-type HostDiscovery struct {
-	Status     string          `json:"status"`
-	Candidates []HostCandidate `json:"candidates"`
-	CheckedAt  *time.Time      `json:"checkedAt"`
-}
-
-type HostCandidate struct {
-	URL        string  `json:"url"`
-	DataDomain *string `json:"dataDomain"`
-	Source     string  `json:"source"`
-}
-
 type HostCapabilities struct {
 	CustomProvider   bool `json:"customProvider"`
 	Manage           bool `json:"manage"`
-	Discover         bool `json:"discover"`
 	EnableCollection bool `json:"enableCollection"`
 }
 
@@ -131,11 +111,12 @@ type StateRequest struct {
 	Manage        bool
 }
 
-// State describes what the analytics tab of a service should show. It reads only stored state;
-// nothing is fetched from Evumi.
+// State describes what the analytics tab of a service should show. It reads stored state, and asks
+// Evumi only for the data status of the sites it lists, which is cached briefly.
 func (s *Service) State(ctx context.Context, req StateRequest) (*HostState, error) {
 	org := s.cfg.Store.Org(req.OrgID)
-	if _, err := org.Service(ctx, req.ServiceID); err != nil {
+	b, err := tracked(ctx, org, req.ServiceID, req.EnvironmentID)
+	if err != nil {
 		return nil, err
 	}
 	provs, err := org.AnalyticsProviders(ctx)
@@ -146,32 +127,17 @@ func (s *Service) State(ctx context.Context, req StateRequest) (*HostState, erro
 	if err != nil {
 		return nil, err
 	}
-	b, err := loadBinding(ctx, org, req.ServiceID, req.EnvironmentID)
-	if err != nil {
-		return nil, err
-	}
-	d, err := loadDiscovery(ctx, org, req.ServiceID, req.EnvironmentID)
-	if err != nil {
-		return nil, err
-	}
-	discovery, err := hostDiscovery(d)
-	if err != nil {
-		return nil, err
-	}
-
 	st := &HostState{
 		Contract:     1,
 		Status:       statusNeedsConnection,
 		DataDomain:   nullableString(req.DataDomain),
 		Providers:    hostProviders(provs, conns),
 		Sites:        []HostSite{},
-		Discovery:    discovery,
-		Capabilities: HostCapabilities{CustomProvider: true, Manage: req.Manage, Discover: req.Manage, EnableCollection: req.Manage},
+		Capabilities: HostCapabilities{CustomProvider: true, Manage: req.Manage, EnableCollection: req.Manage},
 		Collection:   hostCollection(b),
 	}
 	conn := activeConnection(b, conns)
 	if conn == nil {
-		s.discoverInBackground(ctx, req, d)
 		return st, nil
 	}
 	st.Connection = hostConnection(conn)
@@ -189,9 +155,14 @@ func (s *Service) State(ctx context.Context, req StateRequest) (*HostState, erro
 		st.Problem = &HostProblem{Code: problemCodeReauth, Message: "Connect Evumi again to restore analytics."}
 	case b == nil || b.SiteID == "" || b.ConnectionID != conn.ID || !bindingMatches(sites, b, req.DataDomain):
 		st.Status = statusNeedsSite
-		st.Sites = siteOptions(sites, req.DataDomain)
+		st.Sites = s.siteOptions(ctx, req.OrgID, conn, prov, sites, req.DataDomain)
 	default:
 		st.Status = statusReady
+		site, ok := grantSiteByID(sites, b.SiteID)
+		if !ok {
+			site = grantSite{ID: b.SiteID, Domain: b.SiteDomain}
+		}
+		st.Sites = []HostSite{s.hostSite(ctx, req.OrgID, conn, prov, site, siteMatch(site, req.DataDomain))}
 		st.Binding = &HostBinding{Site: HostSiteRef{
 			ID:       b.SiteID,
 			Domain:   b.SiteDomain,
@@ -201,28 +172,19 @@ func (s *Service) State(ctx context.Context, req StateRequest) (*HostState, erro
 	return st, nil
 }
 
-// activeConnection is the connection a service works through: its binding's connection while that
-// is usable, otherwise the most recently refreshed usable connection of the org. Connections are
-// per organization, so a fresh authorization can be used by any of its services.
+// activeConnection is the connection of a binding, while it is usable. A service works only
+// through its own authorization: another service's connection is never a fallback, since its
+// sites belong to another domain.
 func activeConnection(b *core.AnalyticsBinding, conns []core.AnalyticsConnection) *core.AnalyticsConnection {
-	if b != nil && b.ConnectionID != "" {
-		for i := range conns {
-			if conns[i].ID == b.ConnectionID && usableConnection(conns[i].Status) {
-				return &conns[i]
-			}
-		}
+	if b == nil || b.ConnectionID == "" {
+		return nil
 	}
-	var best *core.AnalyticsConnection
 	for i := range conns {
-		c := &conns[i]
-		if !usableConnection(c.Status) {
-			continue
-		}
-		if best == nil || c.RefreshedAt.After(best.RefreshedAt) {
-			best = c
+		if conns[i].ID == b.ConnectionID && usableConnection(conns[i].Status) {
+			return &conns[i]
 		}
 	}
-	return best
+	return nil
 }
 
 func usableConnection(status string) bool {
@@ -308,34 +270,36 @@ func providerByID(provs []core.AnalyticsProvider, id string) *core.AnalyticsProv
 	return nil
 }
 
-// siteOptions lists the sites a connection covers, each with how it relates to the data domain.
-func siteOptions(sites []grantSite, dataDomain string) []HostSite {
-	out := make([]HostSite, 0, len(sites))
-	for _, site := range sites {
-		out = append(out, HostSite{
-			ID:         site.ID,
-			Domain:     site.Domain,
-			Timezone:   site.Timezone,
-			Match:      matchDomain(site.Domain, dataDomain),
-			DataStatus: dataStatusEmpty,
-		})
+// siteOptions offers the one site the data domain binds to, the site Bind accepts. Another site,
+// such as a parent domain's, would point the service at data that belongs to something else.
+func (s *Service) siteOptions(ctx context.Context, orgID string, conn *core.AnalyticsConnection, prov *core.AnalyticsProvider, sites []grantSite, dataDomain string) []HostSite {
+	out := []HostSite{}
+	if dataDomain == "" {
+		return out
 	}
-	return out
+	site, ok := pickSite(sites, dataDomain)
+	if !ok {
+		return out
+	}
+	return append(out, s.hostSite(ctx, orgID, conn, prov, site, siteMatch(site, dataDomain)))
 }
 
-// matchDomain reports whether a site is the data domain or one of its parents.
-func matchDomain(site, dataDomain string) *string {
-	site, dataDomain = strings.ToLower(site), strings.ToLower(dataDomain)
-	var m string
-	switch {
-	case dataDomain == "":
-		return nil
-	case site == dataDomain:
-		m = "exact"
-	case strings.HasSuffix(dataDomain, "."+site):
-		m = "parent"
-	default:
-		return nil
+func (s *Service) hostSite(ctx context.Context, orgID string, conn *core.AnalyticsConnection, prov *core.AnalyticsProvider, site grantSite, match *string) HostSite {
+	return HostSite{
+		ID:         site.ID,
+		Domain:     site.Domain,
+		Timezone:   site.Timezone,
+		Match:      match,
+		DataStatus: s.dataStatus(ctx, orgID, conn, prov, site.ID),
+	}
+}
+
+// siteMatch names how a site that pickSite selected covers the data domain.
+func siteMatch(site grantSite, dataDomain string) *string {
+	d := strings.ToLower(strings.TrimSpace(dataDomain))
+	m := "exact"
+	if !strings.EqualFold(site.Domain, d) && slices.ContainsFunc(site.Aliases, func(a string) bool { return strings.EqualFold(a, d) }) {
+		m = "alias"
 	}
 	return &m
 }
@@ -369,37 +333,6 @@ func siteTimezone(sites []grantSite, id string) string {
 	return ""
 }
 
-type storedCandidate struct {
-	URL        string  `json:"url"`
-	DataDomain *string `json:"data_domain"`
-	Source     string  `json:"source"`
-}
-
-func hostDiscovery(d *core.AnalyticsDiscovery) (HostDiscovery, error) {
-	out := HostDiscovery{Status: discoveryUnknown, Candidates: []HostCandidate{}}
-	if d == nil {
-		return out, nil
-	}
-	if !d.CheckedAt.IsZero() {
-		t := d.CheckedAt
-		out.CheckedAt = &t
-	}
-	if d.CandidatesJSON == "" {
-		return out, nil
-	}
-	var stored []storedCandidate
-	if err := json.Unmarshal([]byte(d.CandidatesJSON), &stored); err != nil {
-		return out, fmt.Errorf("analytics discovery candidates: %w", err)
-	}
-	for _, c := range stored {
-		out.Candidates = append(out.Candidates, HostCandidate{URL: c.URL, DataDomain: c.DataDomain, Source: c.Source})
-	}
-	if len(out.Candidates) > 0 {
-		out.Status = discoveryDiscovered
-	}
-	return out, nil
-}
-
 func hostCollection(b *core.AnalyticsBinding) *HostCollection {
 	if b == nil || b.CollectionMode == "" {
 		return nil
@@ -425,12 +358,4 @@ func loadBinding(ctx context.Context, org store.OrgStore, serviceID, environment
 		return nil, nil
 	}
 	return b, err
-}
-
-func loadDiscovery(ctx context.Context, org store.OrgStore, serviceID, environmentID string) (*core.AnalyticsDiscovery, error) {
-	d, err := org.AnalyticsDiscovery(ctx, serviceID, environmentID)
-	if errors.Is(err, core.ErrNotFound) {
-		return nil, nil
-	}
-	return d, err
 }

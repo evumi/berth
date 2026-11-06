@@ -3,8 +3,8 @@ package analytics
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/audit"
@@ -12,29 +12,37 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-// BindRequest points a service's production environment at a site. ConnectionID is optional; the
-// service's current connection is used when it is empty.
+// errNotTracked answers every call for a service analytics does not serve. It is "not found", so
+// an untracked service reveals nothing about its project.
+var errNotTracked = fmt.Errorf("service is not tracked by analytics: %w", core.ErrNotFound)
+
+// BindRequest points a service's production environment at a site of the service's own
+// connection. The site must match the service's data domain.
 type BindRequest struct {
 	OrgID         string
 	UserID        string
 	ServiceID     string
 	EnvironmentID string
-	ConnectionID  string
 	SiteID        string
 	// DataDomain is the service's domain the panel decided; when set, only its site is bound.
 	DataDomain string
 }
 
-// Bind points the environment at a site the connection's grant covers. The grant is fetched again
-// so a site Evumi no longer grants is refused here rather than at query time.
+// Bind points the environment at a site the service's connection grant covers. The grant is fetched
+// again so a site Evumi no longer grants is refused here rather than at query time.
 func (s *Service) Bind(ctx context.Context, req BindRequest) error {
 	org := s.cfg.Store.Org(req.OrgID)
-	if err := productionTarget(ctx, org, req.ServiceID, req.EnvironmentID); err != nil {
-		return err
-	}
-	conn, err := s.bindConnection(ctx, org, req)
+	b, err := tracked(ctx, org, req.ServiceID, req.EnvironmentID)
 	if err != nil {
 		return err
+	}
+	conns, err := org.AnalyticsConnections(ctx)
+	if err != nil {
+		return err
+	}
+	conn := activeConnection(b, conns)
+	if conn == nil {
+		return ErrNotBound
 	}
 	prov, err := org.AnalyticsProvider(ctx, conn.ProviderID)
 	if err != nil {
@@ -59,8 +67,11 @@ func (s *Service) Bind(ctx context.Context, req BindRequest) error {
 	if !ok {
 		return fmt.Errorf("site %s is outside the connection's grant: %w", req.SiteID, core.ErrNotFound)
 	}
+	if req.DataDomain == "" {
+		return fmt.Errorf("service has no data domain: %w", ErrSiteDomain)
+	}
 	matched, matches := pickSite(g.Sites, req.DataDomain)
-	if req.DataDomain != "" && (!matches || matched.ID != site.ID) {
+	if !matches || matched.ID != site.ID {
 		return fmt.Errorf("site %s is not %s: %w", site.ID, req.DataDomain, ErrSiteDomain)
 	}
 	cache, err := json.Marshal(g.Sites)
@@ -71,24 +82,7 @@ func (s *Service) Bind(ctx context.Context, req BindRequest) error {
 		return err
 	}
 
-	b, err := loadBinding(ctx, org, req.ServiceID, req.EnvironmentID)
-	if err != nil {
-		return err
-	}
-	previous := ""
-	if b == nil {
-		b = &core.AnalyticsBinding{
-			ID:             ids.New(ids.AnalyticsBinding),
-			OrgID:          req.OrgID,
-			ServiceID:      req.ServiceID,
-			EnvironmentID:  req.EnvironmentID,
-			CollectionMode: core.AnalyticsCollectionOff,
-			CreatedBy:      req.UserID,
-		}
-	} else {
-		previous = b.SiteID
-	}
-	b.ConnectionID = conn.ID
+	previous := b.SiteID
 	b.SiteID = site.ID
 	b.SiteDomain = site.Domain
 	b.UpdatedAt = s.now()
@@ -102,76 +96,144 @@ func (s *Service) Bind(ctx context.Context, req BindRequest) error {
 	})
 }
 
-// Unbind removes the environment's binding. The connection stays, so the site can be bound again
-// without another authorization. Unbinding an unbound environment changes nothing.
-func (s *Service) Unbind(ctx context.Context, orgID, userID, serviceID, environmentID string, routes Router) error {
+// Track adds a public web service to analytics. The binding has no connection yet; the service's
+// own authorization follows through Connect. Tracking a tracked service changes nothing.
+func (s *Service) Track(ctx context.Context, orgID, userID, serviceID, environmentID string) error {
 	org := s.cfg.Store.Org(orgID)
-	if _, err := org.Service(ctx, serviceID); err != nil {
-		return err
-	}
-	b, err := loadBinding(ctx, org, serviceID, environmentID)
+	svc, err := productionService(ctx, org, serviceID, environmentID)
 	if err != nil {
 		return err
 	}
-	err = org.DeleteAnalyticsBinding(ctx, serviceID, environmentID)
-	if errors.Is(err, core.ErrNotFound) {
+	ok, err := eligible(ctx, org, svc)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errNotTracked
+	}
+	existing, err := loadBinding(ctx, org, serviceID, environmentID)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
 		return nil
 	}
+	if err := org.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{
+		ID:             ids.New(ids.AnalyticsBinding),
+		OrgID:          orgID,
+		ServiceID:      serviceID,
+		EnvironmentID:  environmentID,
+		CollectionMode: core.AnalyticsCollectionOff,
+		CreatedBy:      userID,
+		UpdatedAt:      s.now(),
+	}); err != nil {
+		return err
+	}
+	return audit.Record(ctx, org, userID, "analytics.track", "analytics_binding:"+serviceID, nil)
+}
+
+// Untrack turns collection off and removes the service from analytics. The service's connection
+// stays in the organization's list, so the same authorization can be reused.
+func (s *Service) Untrack(ctx context.Context, orgID, userID, serviceID, environmentID string, routes Router) error {
+	s.collect.Lock()
+	defer s.collect.Unlock()
+	org := s.cfg.Store.Org(orgID)
+	b, err := tracked(ctx, org, serviceID, environmentID)
 	if err != nil {
+		return err
+	}
+	if err := s.disableCollection(ctx, org, b, routes); err != nil {
+		return err
+	}
+	if err := org.DeleteAnalyticsBinding(ctx, serviceID, environmentID); err != nil {
+		return err
+	}
+	return audit.Record(ctx, org, userID, "analytics.untrack", "analytics_binding:"+serviceID, nil)
+}
+
+// Unbind drops the site and connection of the environment, which stops the site's reports. The
+// service stays tracked, and collection is left as it is; Untrack also turns the injected script off.
+func (s *Service) Unbind(ctx context.Context, orgID, userID, serviceID, environmentID string, routes Router) error {
+	org := s.cfg.Store.Org(orgID)
+	b, err := tracked(ctx, org, serviceID, environmentID)
+	if err != nil {
+		return err
+	}
+	if b.ConnectionID == "" && b.SiteID == "" && b.SiteDomain == "" {
+		return nil
+	}
+	wasHost := b.CollectionMode == core.AnalyticsCollectionHost
+	b.ConnectionID, b.SiteID, b.SiteDomain = "", "", ""
+	b.UpdatedAt = s.now()
+	if err := org.PutAnalyticsBinding(ctx, b); err != nil {
 		return err
 	}
 	if err := audit.Record(ctx, org, userID, "analytics.unbind", "analytics_binding:"+serviceID, nil); err != nil {
 		return err
 	}
 	// Edge keeps injecting the script until the routes no longer carry the binding.
-	if b != nil && b.CollectionMode == core.AnalyticsCollectionHost {
+	if wasHost {
 		return refreshRoutes(ctx, routes)
 	}
 	return nil
 }
 
-// bindConnection resolves the connection a bind uses: the one named in the request, otherwise the
-// one the service already works through.
-func (s *Service) bindConnection(ctx context.Context, org store.OrgStore, req BindRequest) (*core.AnalyticsConnection, error) {
-	if req.ConnectionID != "" {
-		conn, err := org.AnalyticsConnection(ctx, req.ConnectionID)
-		if err != nil {
-			return nil, err
-		}
-		if conn.Status == core.AnalyticsConnectionRevoked {
-			return nil, core.ErrNotFound
-		}
-		return conn, nil
-	}
-	b, err := loadBinding(ctx, org, req.ServiceID, req.EnvironmentID)
+// tracked returns the service's binding in the production environment. Analytics serves a service
+// only while its project has the capability, the service is a public web service and the service
+// was added to analytics; any other service is not found.
+func tracked(ctx context.Context, org store.OrgStore, serviceID, environmentID string) (*core.AnalyticsBinding, error) {
+	svc, err := productionService(ctx, org, serviceID, environmentID)
 	if err != nil {
 		return nil, err
 	}
-	conns, err := org.AnalyticsConnections(ctx)
+	ok, err := eligible(ctx, org, svc)
 	if err != nil {
 		return nil, err
 	}
-	conn := activeConnection(b, conns)
-	if conn == nil {
-		return nil, ErrNotBound
+	if !ok {
+		return nil, errNotTracked
 	}
-	return conn, nil
+	b, err := loadBinding(ctx, org, serviceID, environmentID)
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return nil, errNotTracked
+	}
+	return b, nil
 }
 
-// productionTarget checks that the service belongs to the org and the environment is its
-// production environment; analytics is only offered there.
-func productionTarget(ctx context.Context, org store.OrgStore, serviceID, environmentID string) error {
-	if _, err := org.Service(ctx, serviceID); err != nil {
-		return err
+// eligible reports whether the service's project has analytics on and the service is a public web
+// service.
+func eligible(ctx context.Context, org store.OrgStore, svc *core.Service) (bool, error) {
+	if !svc.IsWeb() {
+		return false, nil
+	}
+	caps, err := org.ProjectCapabilities(ctx, svc.ProjectID)
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(caps, core.CapabilityAnalytics), nil
+}
+
+// productionService loads the service and checks that the environment is its own production
+// environment; analytics is only offered there.
+func productionService(ctx context.Context, org store.OrgStore, serviceID, environmentID string) (*core.Service, error) {
+	svc, err := org.Service(ctx, serviceID)
+	if err != nil {
+		return nil, err
 	}
 	env, err := org.Environment(ctx, environmentID)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if env.ProjectID != svc.ProjectID {
+		return nil, fmt.Errorf("environment %s is not in the service's project: %w", environmentID, core.ErrNotFound)
 	}
 	if env.Kind != core.EnvProduction {
-		return fmt.Errorf("analytics is only available for production: %w", core.ErrInvalid)
+		return nil, fmt.Errorf("analytics is only available for production: %w", core.ErrInvalid)
 	}
-	return nil
+	return svc, nil
 }
 
 func grantSiteByID(sites []grantSite, id string) (grantSite, bool) {

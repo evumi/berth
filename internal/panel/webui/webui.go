@@ -65,6 +65,7 @@ func New(fsys fs.FS) http.Handler {
 		fsys:      fsys,
 		shell:     shell,
 		scriptSrc: scriptSources(shell),
+		styleSrc:  strings.Join(inlineHashes(shell, styleElem), " "),
 		hasNonce:  bytes.Contains(shell, noncePlaceholder),
 		formatter: newFormatterAssets(),
 	}
@@ -76,6 +77,7 @@ type handler struct {
 	fsys            fs.FS
 	shell           []byte
 	scriptSrc       string
+	styleSrc        string
 	hasNonce        bool // the shell carries noncePlaceholder
 	formatter       *formatterAssets
 }
@@ -83,16 +85,23 @@ type handler struct {
 var (
 	// An inline <script> element: attributes, then the body (raw text, hashed as is).
 	scriptElem = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script\s*>`)
-	srcAttr    = regexp.MustCompile(`(?i)(^|\s)src\s*=`)
+	// An inline <style> element, as skullet's SSR output emits it (no nonce on the server).
+	styleElem = regexp.MustCompile(`(?is)<style\b([^>]*)>(.*?)</style\s*>`)
+	srcAttr   = regexp.MustCompile(`(?i)(^|\s)src\s*=`)
 )
 
 // scriptSources allows the app's own files and, by hash, exactly the inline scripts the shell
 // carries (theme boot, scroll restoration, router bootstrap). The hashes come from the built
 // shell when the handler is created, so a rebuild never needs a policy edit.
 func scriptSources(shell []byte) string {
-	script := []string{"'self'"}
+	return strings.Join(append([]string{"'self'"}, inlineHashes(shell, scriptElem)...), " ")
+}
+
+// inlineHashes returns a CSP hash for each inline element the shell carries, matched by elem.
+func inlineHashes(shell []byte, elem *regexp.Regexp) []string {
+	var out []string
 	seen := map[string]bool{}
-	for _, m := range scriptElem.FindAllSubmatch(shell, -1) {
+	for _, m := range elem.FindAllSubmatch(shell, -1) {
 		if srcAttr.Match(m[1]) {
 			continue
 		}
@@ -100,14 +109,14 @@ func scriptSources(shell []byte) string {
 		h := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
 		if !seen[h] {
 			seen[h] = true
-			script = append(script, h)
+			out = append(out, h)
 		}
 	}
-	return strings.Join(script, " ")
+	return out
 }
 
-// policy is the Content-Security-Policy. Styles are files, plus <style> elements carrying this
-// response's nonce when there is one. React applies style props through the CSSOM, which CSP
+// policy is the Content-Security-Policy. Styles are files, plus <style> elements that are either
+// hashed (the inline ones the shell carries) or carry this response's nonce. React applies style props through the CSSOM, which CSP
 // does not restrict, so 'unsafe-inline' is never needed for elements.
 //
 // Two exceptions exist for the terminal's emulator (wterm, ARCHITECTURE §13): its core is
@@ -117,6 +126,9 @@ func scriptSources(shell []byte) string {
 // CSS cannot run script).
 func (h *handler) policy(nonce string) string {
 	style := "style-src 'self'"
+	if h.styleSrc != "" {
+		style += " " + h.styleSrc
+	}
 	if nonce != "" {
 		style += " 'nonce-" + nonce + "'"
 	}

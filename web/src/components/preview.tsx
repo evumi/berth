@@ -405,8 +405,9 @@ export function PreviewList({
                 <GitPullRequest className="size-3.5 shrink-0 text-description" />
                 <span className="min-w-0 truncate text-base font-medium text-title" title={envLabel(t, e)}>{envLabel(t, e)}</span>
               </button>
-              <PreviewFacts env={{ ...e, last_active: undefined }} lang={lang} t={t} className="min-w-0 flex-1" />
-              <div className="flex min-w-0 items-center gap-3 sm:justify-end">
+              {/* The facts keep room for branch and commit; the preview URL truncates instead. */}
+              <PreviewFacts env={{ ...e, last_active: undefined }} lang={lang} t={t} className="min-w-0 flex-1 sm:min-w-48" />
+              <div className="flex min-w-0 items-center gap-3 sm:shrink sm:justify-end">
                 <PreviewStatusBadge env={e} services={services} />
                 {e.url && e.status !== 'pending_approval' ? (
                   <a

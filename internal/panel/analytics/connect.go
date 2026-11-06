@@ -41,15 +41,8 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (string, erro
 		return "", errors.New("analytics: the panel URL is not set")
 	}
 	org := s.cfg.Store.Org(req.OrgID)
-	if _, err := org.Service(ctx, req.ServiceID); err != nil {
+	if _, err := tracked(ctx, org, req.ServiceID, req.EnvironmentID); err != nil {
 		return "", err
-	}
-	env, err := org.Environment(ctx, req.EnvironmentID)
-	if err != nil {
-		return "", err
-	}
-	if env.Kind != core.EnvProduction {
-		return "", fmt.Errorf("analytics is only available for production: %w", core.ErrInvalid)
 	}
 	scopes, err := requestedScopes(req.Scopes)
 	if err != nil {

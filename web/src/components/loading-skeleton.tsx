@@ -1,14 +1,5 @@
-import type { ReactNode } from 'react'
-import { useT } from '@/i18n'
+import { LoadingSkeleton } from './loading'
 import { Skeleton } from './ui/feedback'
-
-export function LoadingSkeleton({ children, className = '' }: { children: ReactNode; className?: string }) {
-  const t = useT()
-  return <div role="status" aria-label={t.common.loading} aria-busy="true" className={`min-w-0 ${className}`}>
-    <span className="sr-only">{t.common.loading}</span>
-    <div aria-hidden>{children}</div>
-  </div>
-}
 
 export function AnalyticsSkeleton() {
   return <LoadingSkeleton>

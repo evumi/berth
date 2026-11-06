@@ -2,6 +2,8 @@ import type { ReactNode } from 'react'
 import { HeadContent, Link, Outlet, Scripts, createRootRouteWithContext } from '@tanstack/react-router'
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
 import appCss from '@/styles.css?url'
+import 'skullet/styles.css'
+import { LoadingProvider } from '@/components/loading'
 import { themeBootScript } from '@/lib/theme'
 import { CSP_NONCE_META, CSP_NONCE_PLACEHOLDER } from '@/lib/csp'
 import { Toaster } from '@/components/ui/feedback'
@@ -44,7 +46,7 @@ function RootDocument({ children }: { children: ReactNode }) {
         <HeadContent />
       </head>
       <body>
-        {children}
+        <LoadingProvider>{children}</LoadingProvider>
         <Scripts />
       </body>
     </html>

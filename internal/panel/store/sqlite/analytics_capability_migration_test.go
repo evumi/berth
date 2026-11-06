@@ -1,0 +1,90 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"io/fs"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+func TestAnalyticsCapabilityMigration(t *testing.T) {
+	ctx := context.Background()
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "old.db")+"?_pragma=foreign_keys(1)")
+	must(t, err)
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	db := &DB{db: raw, q: raw}
+	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+	must(t, err)
+	sort.Strings(names)
+	var body []byte
+	for _, name := range names {
+		b, err := migrationFS.ReadFile(name)
+		must(t, err)
+		if strings.HasPrefix(name, "migrations/0067_") {
+			body = b
+			break
+		}
+		_, err = raw.Exec(string(b))
+		must(t, err)
+	}
+	if body == nil {
+		t.Fatal("migration 0067 is missing")
+	}
+
+	web := buildGraph(t, db, "web", 1)
+	off := buildGraph(t, db, "off", 2)
+	on := buildGraph(t, db, "on", 3)
+
+	_, err = raw.ExecContext(ctx, `INSERT INTO project_capabilities(project_id, org_id, name, enabled_at, enabled_by) VALUES (?,?,?,?,?)`,
+		web.project.ID, web.org.ID, "kv", 1, "user")
+	must(t, err)
+	bind := func(id string, g *graph, svc, env, site, mode string) {
+		t.Helper()
+		_, err := raw.ExecContext(ctx, `INSERT INTO analytics_bindings(id, org_id, service_id, environment_id, site_id, collection_mode, updated_at) VALUES (?,?,?,?,?,?,0)`,
+			id, g.org.ID, svc, env, site, mode)
+		must(t, err)
+	}
+	bind("bnd_site", web, web.service.ID, web.prod.ID, "site_1", "on")
+	bind("bnd_empty_off", off, off.service.ID, off.prod.ID, "", "off")
+	bind("bnd_empty_on", on, on.service.ID, on.prod.ID, "", "on")
+
+	_, err = raw.ExecContext(ctx, string(body))
+	must(t, err)
+
+	capOf := func(projectID string) []string {
+		t.Helper()
+		rows, err := raw.QueryContext(ctx, `SELECT name || '|' || enabled_by || '|' || CAST(enabled_at > 0 AS TEXT) FROM project_capabilities WHERE project_id = ? ORDER BY name`, projectID)
+		must(t, err)
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var s string
+			must(t, rows.Scan(&s))
+			out = append(out, s)
+		}
+		return out
+	}
+	if got := capOf(web.project.ID); strings.Join(got, ",") != "analytics|migration|1,kv|user|1" {
+		t.Fatalf("bound project capabilities = %v", got)
+	}
+	if got := capOf(off.project.ID); len(got) != 0 {
+		t.Fatalf("project with only an empty off binding got capabilities %v", got)
+	}
+	if got := capOf(on.project.ID); len(got) != 0 {
+		t.Fatalf("project with only an empty collecting binding got capabilities %v", got)
+	}
+
+	var n int
+	must(t, raw.QueryRowContext(ctx, `SELECT count(*) FROM analytics_bindings WHERE id = 'bnd_empty_off'`).Scan(&n))
+	if n != 0 {
+		t.Fatal("empty off binding was not deleted")
+	}
+	must(t, raw.QueryRowContext(ctx, `SELECT count(*) FROM analytics_bindings WHERE id IN ('bnd_site','bnd_empty_on')`).Scan(&n))
+	if n != 2 {
+		t.Fatalf("bindings that carry data were removed: %d kept", n)
+	}
+}

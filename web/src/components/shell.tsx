@@ -55,7 +55,7 @@ import {
   Radar,
 } from 'lucide-react'
 import { api } from '@/lib/api'
-import { q } from '@/lib/queries'
+import { q, qk } from '@/lib/queries'
 import type { Me, Role } from '@/lib/types'
 import { capabilityTabs, type CapabilityTab } from '@/lib/capabilities'
 import { cn } from '@/lib/utils'
@@ -678,7 +678,7 @@ export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 's
 export function projectTabFor(loc: { pathname: string; hash: string }, href: string): ProjectTab | undefined {
   const path = loc.pathname.replace(/\/+$/, '')
   if (path === href + '/settings' || path.startsWith(href + '/settings/')) return 'settings'
-  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage', 'd2'] as const) if (path === `${href}/${sub}`) return sub
+  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage', 'd2', 'analytics'] as const) if (path === `${href}/${sub}`) return sub
   if (path !== href) return undefined
   if (loc.hash.replace(/^#/, '') === 'previews') return 'previews'
   return 'services'
@@ -691,6 +691,7 @@ const PROJECT_TAB_PATHS = {
   queues: '/o/$org/projects/$project/queues',
   storage: '/o/$org/projects/$project/storage',
   d2: '/o/$org/projects/$project/d2',
+  analytics: '/o/$org/projects/$project/analytics',
   settings: '/o/$org/projects/$project/settings',
 } as const
 
@@ -722,7 +723,7 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
             </Link>
           })}
         </SettingsNavGroup>
-        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, settings: Settings }[it.key]
+        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, analytics: ChartColumn, settings: Settings }[it.key]
         const opts =
           it.key === 'services' || it.key === 'previews'
             ? ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: {} } as const)
@@ -780,13 +781,19 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   const path = useRouterState({ select: (s) => s.location.pathname })
   const env = useRouterState({ select: (s) => (s.location.search as { env?: string }).env })
   const envSearch = env ? { env } : {}
+  const tracked = useQuery({
+    queryKey: qk.analyticsTracked(org, serviceQuery.data?.project_id ?? ''),
+    queryFn: () => api.analyticsTracked(org, serviceQuery.data?.project_id ?? '').then((l) => l.items),
+    enabled: !!serviceQuery.data,
+  })
+  const analyticsTracked = !!tracked.data?.some((s) => s.service_id === service)
   if (serviceQuery.isError) return <div role="alert" className="flex min-w-0 flex-col gap-2 px-2 py-3"><p className="scope-label break-words text-xs text-description">{errorText(t, serviceQuery.error)}</p><Button size="sm" variant="ghost" onClick={() => serviceQuery.refetch()} aria-label={t.common.retry}><RefreshCw className="size-4 shrink-0" /><span className="scope-label">{t.common.retry}</span></Button></div>
   if (!svc) return <div aria-busy="true" className="space-y-3 px-3 py-2">{[0, 1, 2].map((item) => <Skeleton key={item} className="h-5 w-full" />)}</div>
   const isDb = svc.source.type === 'database'
   const isWorker = svc.source.type === 'worker'
   return (
     <nav aria-label={svc.name} className="flex min-w-0 flex-col gap-1">
-      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member'))).map((tab) => {
+      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member')) && (tab.key !== 'analytics' || analyticsTracked)).map((tab) => {
         const Icon = TAB_ICONS[tab.key]
         if (tab.key === 'functions') {
           const active = path.replace(/\/+$/, '') === `/o/${org}/projects/${svc.project_id}/functions`
@@ -1086,8 +1093,11 @@ export function FullPageSkeleton() {
   return <div className="app-shell" aria-busy="true">
     <aside className="app-sidebar" aria-hidden>
       <div className="sidebar-brand"><Logo className="size-7 opacity-40" /><Skeleton className="h-4 w-20" /></div>
-      <div className="sidebar-context"><Skeleton className="h-8 w-full" /></div>
-      <div className="sidebar-navigation space-y-4 px-3">{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-5 w-full" />)}</div>
+      {/* Same boxes as the real switcher (48px, mb-4) and nav rows (40px, 4px apart). */}
+      <div className="sidebar-context mb-4"><Skeleton className="h-12 w-full rounded-xl" /></div>
+      <div className="sidebar-navigation flex flex-col gap-1">{[0, 1, 2, 3, 4].map((i) => (
+        <div key={i} className="flex h-10 items-center gap-3 px-3"><Skeleton className="size-4 shrink-0 rounded" /><Skeleton className="h-3.5 w-24" /></div>
+      ))}</div>
     </aside>
     <div className="app-sheet">
       <div className="app-header flex h-16 items-center justify-between gap-3 px-5"><Skeleton className="h-4 w-32" /><Skeleton className="size-8 rounded-full" /></div>

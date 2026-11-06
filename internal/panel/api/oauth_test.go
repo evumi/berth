@@ -213,8 +213,9 @@ var sessionOnly = map[string]bool{
 	"GET /orgs/{org}/analytics/connections": true, "DELETE /orgs/{org}/analytics/connections/{connection}": true,
 	"GET /orgs/{org}/services/{service}/analytics/": true, "DELETE /orgs/{org}/services/{service}/analytics/": true,
 	"POST /orgs/{org}/services/{service}/analytics/connect": true, "POST /orgs/{org}/services/{service}/analytics/bind": true,
-	"POST /orgs/{org}/services/{service}/analytics/collection": true, "POST /orgs/{org}/services/{service}/analytics/discover": true,
-	"POST /orgs/{org}/services/{service}/analytics/reports/*": true, "GET /orgs/{org}/services/{service}/analytics/site": true,
+	"POST /orgs/{org}/services/{service}/analytics/collection": true,	"POST /orgs/{org}/services/{service}/analytics/reports/*": true, "GET /orgs/{org}/services/{service}/analytics/site": true,
+	"GET /orgs/{org}/projects/{project}/analytics/services": true, "POST /orgs/{org}/projects/{project}/analytics/services": true,
+	"DELETE /orgs/{org}/projects/{project}/analytics/services/{service}": true, "GET /orgs/{org}/projects/{project}/analytics/candidates": true,
 }
 
 func TestBearerScopeTable(t *testing.T) {

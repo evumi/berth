@@ -43,11 +43,11 @@ func TestStateNeedsConnectionWithOnlyProvider(t *testing.T) {
 	if st.DataDomain == nil || *st.DataDomain != "example.com" {
 		t.Fatalf("dataDomain = %v", st.DataDomain)
 	}
-	if !st.Capabilities.CustomProvider || !st.Capabilities.Manage || !st.Capabilities.Discover || !st.Capabilities.EnableCollection {
+	if !st.Capabilities.CustomProvider || !st.Capabilities.Manage || !st.Capabilities.EnableCollection {
 		t.Fatalf("capabilities = %+v", st.Capabilities)
 	}
-	if st.Discovery.Status != discoveryUnknown || st.Collection != nil || st.Problem != nil {
-		t.Fatalf("discovery/collection/problem = %+v %v %v", st.Discovery, st.Collection, st.Problem)
+	if st.Collection == nil || st.Collection.Mode != core.AnalyticsCollectionOff || st.Problem != nil {
+		t.Fatalf("collection/problem = %+v %v", st.Collection, st.Problem)
 	}
 }
 
@@ -55,7 +55,7 @@ func TestStateManageFollowsCaller(t *testing.T) {
 	e := newTestEnv(t)
 	req := stateReq()
 	req.Manage = false
-	if st := e.mustState(t, req); st.Capabilities.Manage || st.Capabilities.Discover || st.Capabilities.EnableCollection {
+	if st := e.mustState(t, req); st.Capabilities.Manage || st.Capabilities.EnableCollection {
 		t.Fatalf("viewer got manage capabilities: %+v", st.Capabilities)
 	}
 }
@@ -73,31 +73,60 @@ func TestStateReadyAfterConnect(t *testing.T) {
 	if st.Connection == nil || st.Connection.Status != core.AnalyticsConnectionActive || st.Connection.Team.Name != "Acme" || !slices.Contains(st.Connection.Scopes, "reports:read") {
 		t.Fatalf("connection = %+v", st.Connection)
 	}
-	if len(st.Sites) != 0 {
-		t.Fatalf("sites listed while ready: %+v", st.Sites)
+	if len(st.Sites) != 1 || st.Sites[0].ID != "site_1" || st.Sites[0].DataStatus != dataStatusEmpty {
+		t.Fatalf("sites while ready = %+v", st.Sites)
 	}
 }
 
-func TestStateNeedsSiteOffersMatches(t *testing.T) {
+func TestStateReadyReportsReceivingSite(t *testing.T) {
 	e := newTestEnv(t)
-	e.evu.sites = []grantSite{
+	e.connectAndFinish(t, "example.com")
+	e.evu.visitorsWeek = 12
+	st := e.mustState(t, stateReq())
+	if len(st.Sites) != 1 || st.Sites[0].DataStatus != dataStatusReceiving {
+		t.Fatalf("sites = %+v", st.Sites)
+	}
+}
+
+func TestStateNeedsSiteOffersOnlyTheDomainsSite(t *testing.T) {
+	sites := []grantSite{
 		{ID: "site_1", Domain: "example.com", Timezone: "UTC"},
 		{ID: "site_2", Domain: "blog.test", Timezone: "Europe/Berlin"},
+		{ID: "site_3", Domain: "other.test", Timezone: "UTC", Aliases: []string{"alias.test"}},
 	}
-	state := e.connectFor(t, "shop.example.com")
-	redirect, err := e.svc.Callback(context.Background(), CallbackRequest{UserID: "usr_1", State: state, Code: "code_ok", Iss: e.evu.srv.URL})
-	if err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name       string
+		dataDomain string
+		wantSite   string
+		wantMatch  string
+	}{
+		{name: "parent of a site is not offered", dataDomain: "shop.example.com"},
+		{name: "site's own domain", dataDomain: "blog.test", wantSite: "site_2", wantMatch: "exact"},
+		{name: "alias of a site", dataDomain: "alias.test", wantSite: "site_3", wantMatch: "alias"},
+		{name: "no domain", dataDomain: ""},
 	}
-	if redirect != testReturnTo+"?evumi_connect=needs_site" {
-		t.Fatalf("redirect = %q", redirect)
-	}
-	st := e.mustState(t, StateRequest{OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1", DataDomain: "shop.example.com", Manage: true})
-	if st.Status != statusNeedsSite || st.Binding != nil || st.Connection == nil {
-		t.Fatalf("state = %+v", st)
-	}
-	if len(st.Sites) != 2 || st.Sites[0].Match == nil || *st.Sites[0].Match != "parent" || st.Sites[1].Match != nil {
-		t.Fatalf("sites = %+v", st.Sites)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			e.evu.sites = sites
+			state := e.connectFor(t, "shop.example.com")
+			if _, err := e.svc.Callback(context.Background(), CallbackRequest{UserID: "usr_1", State: state, Code: "code_ok", Iss: e.evu.srv.URL}); err != nil {
+				t.Fatal(err)
+			}
+			st := e.mustState(t, StateRequest{OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1", DataDomain: tt.dataDomain, Manage: true})
+			if st.Status != statusNeedsSite || st.Binding != nil || st.Connection == nil {
+				t.Fatalf("state = %+v", st)
+			}
+			if tt.wantSite == "" {
+				if len(st.Sites) != 0 {
+					t.Fatalf("sites = %+v, want none", st.Sites)
+				}
+				return
+			}
+			if len(st.Sites) != 1 || st.Sites[0].ID != tt.wantSite || st.Sites[0].Match == nil || *st.Sites[0].Match != tt.wantMatch {
+				t.Fatalf("sites = %+v, want %s (%s)", st.Sites, tt.wantSite, tt.wantMatch)
+			}
+		})
 	}
 }
 

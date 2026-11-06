@@ -6,7 +6,7 @@ import { useLang } from '@/i18n'
 import { useTheme } from '@/lib/theme'
 import { ErrorState } from '@/components/common'
 import { AnalyticsSkeleton } from '@/components/loading-skeleton'
-import { AnalyticsOnboarding, needsOnboarding, useAnalyticsState } from '@/components/analytics-collection'
+import { AnalyticsOnboarding, SitePicker, needsOnboarding, useAnalyticsState } from '@/components/analytics-collection'
 
 export default function AnalyticsPanel({ org, service }: { org: string; service: string }) {
   const lang = useLang()
@@ -19,6 +19,7 @@ export default function AnalyticsPanel({ org, service }: { org: string; service:
   const [skipped, setSkipped] = useState(false)
   if (state.isPending) return <AnalyticsSkeleton />
   if (state.isError) return <ErrorState error={state.error} onRetry={() => void state.refetch()} />
+  if (state.data.status === 'needs_site') return <SitePicker org={org} service={service} state={state.data} />
   if (!skipped && needsOnboarding(state.data, org, service)) {
     return <AnalyticsOnboarding org={org} service={service} state={state.data} onDone={() => setSkipped(true)} />
   }

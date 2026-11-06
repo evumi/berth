@@ -10,12 +10,22 @@
 
 ## 1. 用户能做什么
 
+分析是项目能力 `analytics`，和 D2 一样按项目开启，默认关闭：
+
+- 在项目「能力」设置里打开「分析」后，项目的「分析」页列出已加入的服务。成员通过「添加服务」手动加入服务，
+  候选只有公开的 Web 服务：数据库、Worker、平台服务、端口为 0 或不公开的服务都不能加入。
+- 服务的「分析」标签只在项目开启了能力、且服务已加入时出现；否则服务的全部分析接口（包括 OAuth 回调）都返回 404。
+- 每个服务只通过自己的授权（它自己完成的授权或绑定上的连接）访问 Evumi，不会借用同组织其他服务的连接；
+  只提供与本服务数据域名完全对应的站点（域名、别名或去掉 `www.` 后一致，不接受其他父域名）。
+- 没有自动发现。「已经在采集」只看已绑定站点的真实数据：Evumi 报告最近 7 天有访问时，开启采集会转为 `self`，
+  不会再注入第二个脚本。
+- 项目仍有已加入的服务时，不能关闭分析能力（409 `analytics_in_use`）。从项目中移除服务会先关闭注入，再删除绑定。
+
 在服务页的「分析」标签中：
 
 1. 第一次打开时，SDK 列出可选的 Evumi 实例：
    - **站内**：本组织中已经注册的受管 Evumi，显示名称和地址；
    - **站外**：组织中已经连接过的外部实例，以及「连接其他 Evumi」（填地址）；
-   - **已发现**：在本服务网站上检测到的 Evumi 脚本所指向的实例，排在最前面。
 2. 选择一个实例后，浏览器跳转到 Evumi 登录，在那里选择团队和站点并同意，然后回到原分析页，直接展示。
 3. 之后组织成员打开分析页时直接看到数据。只有授权失效时才会出现「重新连接」。
 4. 页面只展示当前服务的数据，提供时间范围、筛选和明细，不提供实例、节点或其他站点的切换，也没有 Evumi 管理设置。
@@ -77,6 +87,8 @@
 
 ### 2.4 `analytics_discoveries`
 
+自动发现已经移除（迁移 0067）。这张表保留但不再写入，下面是它原来的结构。
+
 | 列 | 说明 |
 |---|---|
 | `org_id`、`service_id`、`environment_id` | 主键 |
@@ -123,7 +135,6 @@
 | POST | `/connect` | member | `{providerId}` 或 `{url}`，加 `scopes` 和 `returnTo` → `{authorizeUrl}` |
 | POST | `/bind` | member | `{siteId}` |
 | DELETE | `` | member | 解除绑定；连接保留 |
-| POST | `/discover` | member | 立即检测，每个服务每分钟最多一次 |
 | POST | `/reports/{card...}` | viewer | 代理 Report API v1 |
 | GET | `/site` | viewer | 代理站点摘要 |
 | POST | `/collection` | member | P5：`{enabled}` |
@@ -241,28 +252,17 @@ integration:
 两个镜像摘要换成第一个支持注册的版本，并同步更新 `EVUMI_VERSION` 的默认值（模板按摘要锁定镜像，
 这个变量只起说明作用）。模板中已有的 `BETTER_AUTH_SECRET` 保持只给 Evumi 自己使用，Berth 不读取它。
 
-## 7. 发现（P3）
+## 7. 发现（已移除）
 
-- 触发：`POST {base}/discover`，或者 `GET {base}` 时状态为 `needs_connection` 且距上次检测超过 24 小时。
-  后一种情况在后台异步执行，`GET` 不等待它完成。
-- 抓取：经自己的入口抓取生产域名的 `/`，`Accept: text/html`，最多 512 KiB，限时 5 秒，最多跟随
-  2 次同主机重定向。只解析 `<script ... data-domain ...>` 的 `src`/`data-api`，以及
-  `<meta name="evumi-site">`。解析完立即丢弃 HTML。
-- 验证：每个候选的源都要抓取 `/.well-known/evumi` 来确认它确实是 Evumi（外部地址走 SSRF 守卫），
-  未通过验证的候选直接丢弃。
-- 已连接时还有一条更可靠的路径：用连接调用 `GET /api/sdk/v1/sites?domain=`，得到 `match` 和 `dataStatus`。
-  这对 npm 打包接入同样有效。
-- 状态区分：
-  - `discovered`：页面上有脚本，或候选已通过验证；
-  - `authorized`：已经有一个能读到匹配站点的连接；
-  - `receiving`：匹配站点的 `dataStatus=receiving`。
-- 没有检测到不等于没有接入：P5 的采集开关在 `unknown` 状态下要求用户确认，不会自动注入。
+自动发现已经移除：不再抓取服务网站，也没有 `POST {base}/discover`，`HostState` 不再带 `discovery`。
+「网站已经自行接入」只由已绑定站点的数据状态判断（`GET /api/sdk/v1/sites`，最近 7 天有访问即 `receiving`，
+结果缓存 10 分钟）。
 
 ## 8. 采集注入（P5）
 
 ### 8.1 开启流程（`POST {base}/collection {enabled:true}`）
 
-1. 检测状态为 `discovered` 或 `receiving`（网站已经自行接入）时，返回 409 `analytics_already_collecting`，
+1. 已绑定站点的数据状态为 `receiving`（网站已经自行接入）时，返回 409 `analytics_already_collecting`，
    界面提示「已检测到网站自行接入，无需开启」，并把 `collection_mode` 设为 `self`。
 2. 连接缺少 `sites:write` 时，返回 409 `analytics_scope_required`，SDK 引导用户追加授权。
 3. 写入 `collection_state=pending`，然后由对账任务完成：

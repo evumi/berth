@@ -1,6 +1,6 @@
 import { createColumnHelper, tableFeatures, useTable, type ColumnDef, type RowData } from '@tanstack/react-table'
 import { cn } from '@/lib/utils'
-import { LoadingSkeleton } from '../loading-skeleton'
+import { LoadingSkeleton } from '../loading'
 import { Skeleton } from './feedback'
 
 // One feature set for every list in the app: plain rendering, no client sorting/paging

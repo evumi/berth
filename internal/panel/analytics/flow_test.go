@@ -44,6 +44,10 @@ type fakeOrg struct {
 	// State discovers sites in the background, so the fake is used from two goroutines.
 	mu          sync.Mutex
 	env         *core.Environment
+	envs        map[string]*core.Environment
+	services    map[string]*core.Service
+	projectCaps map[string][]string
+	caps        []string
 	providers   map[string]*core.AnalyticsProvider
 	conns       map[string]*core.AnalyticsConnection
 	bindings    map[string]*core.AnalyticsBinding
@@ -64,19 +68,61 @@ func (o *fakeOrg) AnalyticsBindings(context.Context) ([]core.AnalyticsBinding, e
 func (o *fakeOrg) Service(_ context.Context, id string) (*core.Service, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if id != "svc_1" {
+	svc, ok := o.services[id]
+	if !ok {
 		return nil, core.ErrNotFound
 	}
-	return &core.Service{ID: id}, nil
+	cp := *svc
+	return &cp, nil
+}
+
+func (o *fakeOrg) Services(_ context.Context, projectID string) ([]core.Service, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := []core.Service{}
+	for _, svc := range o.services {
+		if svc.ProjectID == projectID {
+			out = append(out, *svc)
+		}
+	}
+	return out, nil
+}
+
+func (o *fakeOrg) ProjectCapabilities(_ context.Context, projectID string) ([]string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if caps, ok := o.projectCaps[projectID]; ok {
+		return caps, nil
+	}
+	return o.caps, nil
 }
 
 func (o *fakeOrg) Environment(_ context.Context, id string) (*core.Environment, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if env, ok := o.envs[id]; ok {
+		return env, nil
+	}
 	if o.env == nil || o.env.ID != id {
 		return nil, core.ErrNotFound
 	}
 	return o.env, nil
+}
+
+func (o *fakeOrg) Environments(_ context.Context, projectID string) ([]core.Environment, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var out []core.Environment
+	seen := map[string]bool{}
+	for _, env := range o.envs {
+		if env.ProjectID == projectID {
+			out, seen[env.ID] = append(out, *env), true
+		}
+	}
+	if o.env != nil && o.env.ProjectID == projectID && !seen[o.env.ID] {
+		out = append(out, *o.env)
+	}
+	return out, nil
 }
 
 func (o *fakeOrg) AnalyticsProvider(_ context.Context, id string) (*core.AnalyticsProvider, error) {
@@ -289,6 +335,11 @@ type fakeEvumi struct {
 	reportBodies  []string
 	reportAuthHdr string
 
+	// Visitors Evumi reports for the 7-day and the 366-day data status windows.
+	visitorsWeek  float64
+	visitorsYear  float64
+	overviewFails bool
+
 	// Discovery and registration knobs.
 	appURL        string
 	versions      []string
@@ -307,11 +358,13 @@ type fakeEvumi struct {
 	created       map[string]string
 	siteCreates   int
 	grantScopes   []string
+	grantID       string
 }
 
 func newFakeEvumi(t *testing.T) *fakeEvumi {
 	f := &fakeEvumi{
 		t:           t,
+		grantID:     "ig_1",
 		sites:       []grantSite{{ID: "site_1", Domain: "example.com", Timezone: "UTC"}},
 		versions:    []string{"1.0"},
 		dynamic:     true,
@@ -335,7 +388,7 @@ func newFakeEvumi(t *testing.T) *fakeEvumi {
 			scopes = []string{"reports:read", "offline_access"}
 		}
 		writeJSON(w, map[string]any{
-			"grantId": "ig_1", "instanceId": "evi_1",
+			"grantId": f.grantID, "instanceId": "evi_1",
 			"team":   map[string]string{"id": "team_1", "name": "Acme"},
 			"scopes": scopes,
 			"sites":  f.sites,
@@ -345,6 +398,22 @@ func newFakeEvumi(t *testing.T) *fakeEvumi {
 		b, _ := io.ReadAll(r.Body)
 		f.reportBodies = append(f.reportBodies, string(b))
 		f.reportAuthHdr = r.Header.Get("Authorization")
+		if f.overviewFails {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		var win struct {
+			Start int64 `json:"start"`
+			End   int64 `json:"end"`
+		}
+		if json.Unmarshal(b, &win) == nil && win.End-win.Start > 0 && win.End-win.Start <= 8*24*time.Hour.Milliseconds() {
+			writeJSON(w, map[string]float64{"visitors": f.visitorsWeek})
+			return
+		}
+		if win.End-win.Start > 0 {
+			writeJSON(w, map[string]float64{"visitors": f.visitorsYear})
+			return
+		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
 	f.srv = httptest.NewTLSServer(mux)
@@ -503,8 +572,14 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	env := &core.Environment{ID: "env_1", ProjectID: "prj_1", Kind: core.EnvProduction}
 	org := &fakeOrg{
-		env: &core.Environment{ID: "env_1", Kind: core.EnvProduction},
+		env:  env,
+		envs: map[string]*core.Environment{"env_1": env},
+		services: map[string]*core.Service{
+			"svc_1": {ID: "svc_1", ProjectID: "prj_1", Source: core.Source{Type: core.SourceGit}, Port: 8080, Public: true},
+		},
+		caps: []string{core.CapabilityAnalytics},
 		providers: map[string]*core.AnalyticsProvider{"anp_1": {
 			ID: "anp_1", OrgID: "org_1", Kind: core.AnalyticsExternal, Status: core.AnalyticsProviderActive,
 			InstanceID: "evi_1", ClientID: "cli_1", ClientAuth: "client_secret_basic",
@@ -523,6 +598,9 @@ func newTestEnv(t *testing.T) *testEnv {
 		Outbound: evu.srv.Client(),
 		Now:      func() time.Time { return testNow },
 	})
+	if err := svc.Track(context.Background(), "org_1", "usr_1", "svc_1", "env_1"); err != nil {
+		t.Fatal(err)
+	}
 	return &testEnv{svc: svc, org: org, sys: sys, evu: evu}
 }
 
@@ -568,7 +646,7 @@ func TestConnectThenCallbackBindsSite(t *testing.T) {
 	if b == nil || b.SiteID != "site_1" || b.ConnectionID == "" {
 		t.Fatalf("binding not set: %+v", b)
 	}
-	if len(e.org.audits) != 1 || e.org.audits[0].Action != "analytics.connect" {
+	if last := e.org.audits[len(e.org.audits)-1]; last.Action != "analytics.connect" {
 		t.Fatalf("audit = %+v", e.org.audits)
 	}
 }
@@ -630,7 +708,7 @@ func TestReportProxiesBoundSiteAndDropsSiteFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp, err := e.svc.Report(context.Background(), ReportRequest{
-		OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1", Card: "overview",
+		OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1", Card: "overview", DataDomain: "example.com",
 		Body: []byte(`{"start":1,"end":2,"siteId":"other"}`),
 	})
 	if err != nil {

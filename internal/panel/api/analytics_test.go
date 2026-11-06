@@ -22,7 +22,37 @@ type fakeAnalytics struct {
 	stateDD       string
 	collection    analytics.CollectionRequest
 	collectionErr error
-	discovered    analytics.DiscoverRequest
+	tracks        map[string]bool
+	trackErr      error
+	candidates    []core.Service
+}
+
+func (f *fakeAnalytics) Tracked(context.Context, string, string) ([]analytics.TrackedService, error) {
+	out := []analytics.TrackedService{}
+	for id := range f.tracks {
+		out = append(out, analytics.TrackedService{ServiceID: id, ServiceName: "svc", DataStatus: "receiving"})
+	}
+	return out, nil
+}
+
+func (f *fakeAnalytics) Candidates(context.Context, string, string) ([]core.Service, error) {
+	return f.candidates, nil
+}
+
+func (f *fakeAnalytics) Track(_ context.Context, _, _, serviceID, _ string) error {
+	if f.trackErr != nil {
+		return f.trackErr
+	}
+	if f.tracks == nil {
+		f.tracks = map[string]bool{}
+	}
+	f.tracks[serviceID] = true
+	return nil
+}
+
+func (f *fakeAnalytics) Untrack(_ context.Context, _, _, serviceID, _ string, _ analytics.Router) error {
+	delete(f.tracks, serviceID)
+	return nil
 }
 
 func (f *fakeAnalytics) State(_ context.Context, req analytics.StateRequest) (*analytics.HostState, error) {
@@ -76,11 +106,6 @@ func (f *fakeAnalytics) RemoveProvider(context.Context, string, string, string, 
 func (f *fakeAnalytics) SetCollection(_ context.Context, req analytics.CollectionRequest, _ analytics.Router) error {
 	f.collection = req
 	return f.collectionErr
-}
-
-func (f *fakeAnalytics) Discover(_ context.Context, req analytics.DiscoverRequest) error {
-	f.discovered = req
-	return nil
 }
 
 func (f *fakeAnalytics) Enroll(context.Context, string, analytics.EnrollRequest) (analytics.EnrollResponse, error) {
@@ -174,15 +199,10 @@ func TestAnalyticsCollectionRoutesAreMemberOnly(t *testing.T) {
 	member := addAnalyticsUser(t, h, w, "member-collection@example.com", "member")
 
 	viewer.must(403, "POST", base+"/collection", map[string]bool{"enabled": true}, nil)
-	viewer.must(403, "POST", base+"/discover", nil, nil)
 	member.must(422, "POST", base+"/collection", map[string]string{}, nil)
 	member.must(200, "POST", base+"/collection", map[string]bool{"enabled": true}, nil)
 	if !fake.collection.Enabled || fake.collection.DataDomain == "" {
 		t.Fatalf("collection request %+v", fake.collection)
-	}
-	member.must(200, "POST", base+"/discover", nil, nil)
-	if fake.discovered.ServiceID == "" {
-		t.Fatal("discover not forwarded")
 	}
 }
 
@@ -254,6 +274,47 @@ func TestAnalyticsListsMatchWebShape(t *testing.T) {
 		if out.Items == nil || out.Next == nil {
 			t.Fatalf("%s is not an items envelope", path)
 		}
+	}
+}
+
+func TestAnalyticsProjectTrackingRoutes(t *testing.T) {
+	h, w, fake, _ := analyticsWorld(t)
+	viewer := addAnalyticsUser(t, h, w, "viewer-track@example.com", "viewer")
+	member := addAnalyticsUser(t, h, w, "member-track@example.com", "member")
+	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/analytics"
+	type listing struct {
+		Items []struct {
+			ServiceID string `json:"service_id"`
+		} `json:"items"`
+	}
+
+	viewer.must(200, "GET", base+"/services", nil, nil)
+	viewer.must(403, "POST", base+"/services", map[string]string{"service_id": w.svc}, nil)
+	viewer.must(403, "DELETE", base+"/services/"+w.svc, nil, nil)
+	member.must(422, "POST", base+"/services", map[string]string{}, nil)
+	member.must(404, "POST", base+"/services", map[string]string{"service_id": "svc_missing"}, nil)
+	member.must(404, "DELETE", base+"/services/svc_missing", nil, nil)
+
+	fake.candidates = []core.Service{{ID: w.svc2, Name: "second"}}
+	var cands struct {
+		Items []struct {
+			ServiceID string `json:"service_id"`
+		} `json:"items"`
+	}
+	viewer.must(200, "GET", base+"/candidates", nil, &cands)
+	if len(cands.Items) != 1 || cands.Items[0].ServiceID != w.svc2 {
+		t.Fatalf("candidates = %+v", cands.Items)
+	}
+
+	member.must(204, "POST", base+"/services", map[string]string{"service_id": w.svc}, nil)
+	var listed listing
+	viewer.must(200, "GET", base+"/services", nil, &listed)
+	if len(listed.Items) != 1 || listed.Items[0].ServiceID != w.svc {
+		t.Fatalf("tracked = %+v", listed.Items)
+	}
+	member.must(204, "DELETE", base+"/services/"+w.svc, nil, nil)
+	if fake.tracks[w.svc] {
+		t.Fatal("service still tracked after delete")
 	}
 }
 

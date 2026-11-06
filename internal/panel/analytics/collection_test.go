@@ -3,7 +3,6 @@ package analytics
 import (
 	"context"
 	"errors"
-	"net/url"
 	"testing"
 	"time"
 
@@ -152,17 +151,25 @@ func TestCollectionReconcileFinishesPendingBinding(t *testing.T) {
 	}
 }
 
-func TestCollectionAlreadyCollectingKeepsSelfMode(t *testing.T) {
+func TestCollectionReceivingSiteKeepsSelfMode(t *testing.T) {
 	e := newCollEnv(t)
-	e.org.discoveries["svc_1|env_1"] = &core.AnalyticsDiscovery{
-		ServiceID: "svc_1", EnvironmentID: "env_1",
-		CandidatesJSON: `[{"url":"https://evumi.test","data_domain":"example.com","source":"script_tag"}]`,
-	}
+	e.evu.visitorsWeek = 4
 	if err := e.svc.SetCollection(context.Background(), e.request(true), e.routes); !errors.Is(err, ErrAlreadyCollecting) {
 		t.Fatalf("err = %v", err)
 	}
 	if b := e.binding(t); b.CollectionMode != core.AnalyticsCollectionSelf || e.evu.siteCreates != 0 {
 		t.Fatalf("binding %+v, creates %d", b, e.evu.siteCreates)
+	}
+}
+
+func TestCollectionUnknownDataStatusDoesNotInject(t *testing.T) {
+	e := newCollEnv(t)
+	e.evu.overviewFails = true
+	if err := e.svc.SetCollection(context.Background(), e.request(true), e.routes); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("err = %v", err)
+	}
+	if b := e.binding(t); b.CollectionMode == core.AnalyticsCollectionHost || e.evu.siteCreates != 0 {
+		t.Fatalf("binding %+v, creates %d: injected without knowing whether the site collects", b, e.evu.siteCreates)
 	}
 }
 
@@ -238,43 +245,6 @@ func TestCollectionRequiresProduction(t *testing.T) {
 	}
 	if e.evu.siteCreates != 0 {
 		t.Fatal("preview created a site")
-	}
-}
-
-func TestDiscoverIsLimitedPerService(t *testing.T) {
-	e := newCollEnv(t)
-	ctx := context.Background()
-	req := DiscoverRequest{OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1", DataDomain: "example.com"}
-	if err := e.svc.Discover(ctx, req); err != nil {
-		t.Fatalf("discover: %v", err)
-	}
-	if d := e.org.discoveries["svc_1|env_1"]; d == nil || d.ProblemCode != problemPageUnreachable {
-		t.Fatalf("discovery %+v", d)
-	}
-	if err := e.svc.Discover(ctx, req); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("second discover err = %v", err)
-	}
-}
-
-func TestScanTrackersFindsScriptAndMeta(t *testing.T) {
-	base, err := url.Parse("https://example.com/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	page := `<html><head><meta name="evumi-site" content="domain=example.com; api=https://evumi.test"></head>` +
-		`<body><script defer src="https://evumi.test/js/script.js" data-domain="example.com" data-api="https://evumi.test/api/event"></script>` +
-		`<script src="/app.js"></script></body></html>`
-	got := scanTrackers([]byte(page), base)
-	if len(got) != 1 || got[0].origin != "https://evumi.test" || got[0].dataDomain == nil || *got[0].dataDomain != "example.com" {
-		t.Fatalf("trackers %+v", got)
-	}
-}
-
-func TestScanTrackersSkipsTheInjectedTag(t *testing.T) {
-	base, _ := url.Parse("https://example.com/")
-	page := `<body><script defer src="https://evumi.test/js/script.js" data-domain="example.com" data-api="https://evumi.test/api/event" data-berth></script></body>`
-	if got := scanTrackers([]byte(page), base); len(got) != 0 {
-		t.Fatalf("trackers %+v, want Berth's own tag ignored", got)
 	}
 }
 

@@ -741,7 +741,7 @@ func TestCrossOrgAccess(t *testing.T) {
 	// One body that would be valid for any write if the ids were B's, so a 404 can only come
 	// from the id lookup, never from validation.
 	body := map[string]any{
-		"name": "x", "role": "viewer", "email": "b@example.com", "environment_id": w.prod, "hostname": "cross.example.com",
+		"name": "x", "role": "viewer", "email": "b@example.com", "environment_id": w.prod, "hostname": "cross.example.com", "service_id": w.svc,
 		"items": []map[string]any{{"key": "K", "value": "v", "service_id": w.svc}}, "from_environment": w.prod, "keys": []string{"K"},
 		"source": map[string]any{"type": "image", "image": "nginx"},
 	}

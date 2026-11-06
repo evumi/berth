@@ -5,6 +5,7 @@ import { scaleLinear } from '@tanstack/charts/scales/linear'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { Chart } from '@tanstack/charts/react'
 import { MemoryStick } from 'lucide-react'
+import { Skeleton } from '@/components/ui/feedback'
 import { q } from '@/lib/queries'
 import { timeTooltip } from '@/lib/chart-tooltip'
 import type { BerthNode, NodeMemory } from '@/lib/types'
@@ -154,7 +155,7 @@ function NodeMemoryView({ node }: { node: BerthNode }) {
       </div>
       {latest && !latest.detailed && <Callout tone="warn">{t.nodeMemory.outdated}</Callout>}
       {res.isPending ? (
-        <div className="h-52 w-full animate-skeleton rounded-md bg-fill-weak" />
+        <Skeleton className="h-52 w-full rounded-md" />
       ) : points.length < 2 ? (
         <EmptyState icon={MemoryStick} title={t.nodeMemory.noData} body={t.nodeMemory.noDataBody} />
       ) : (

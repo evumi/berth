@@ -1376,7 +1376,7 @@ export interface PanelDnsCheck {
 
 // ---------- Project capabilities (cron, KV, queues, alarms) ----------
 
-export type CapabilityName = 'cron' | 'kv' | 'queues' | 'alarms' | 'storage' | 'd2'
+export type CapabilityName = 'cron' | 'kv' | 'queues' | 'alarms' | 'storage' | 'd2' | 'analytics'
 /** Capabilities that live in the project's one Valkey instance. */
 export const VALKEY_CAPABILITIES: readonly CapabilityName[] = ['kv', 'queues', 'alarms']
 
@@ -1403,7 +1403,28 @@ export interface ValkeyMember {
   running: boolean
 }
 
-export type ProjectCapabilities = Record<Exclude<CapabilityName, 'storage' | 'd2'>, { enabled: boolean }> & { storage?: { enabled: boolean }; d2?: { enabled: boolean }; valkey: ProjectValkey }
+export type ProjectCapabilities = Record<Exclude<CapabilityName, 'storage' | 'd2' | 'analytics'>, { enabled: boolean }> & {
+  storage?: { enabled: boolean }
+  d2?: { enabled: boolean }
+  analytics?: { enabled: boolean }
+  valkey: ProjectValkey
+}
+
+/** A web service the project's analytics tracks; the data fields are empty until it is authorized and bound. */
+export interface AnalyticsTrackedService {
+  service_id: string
+  service_name: string
+  data_domain: string
+  site_id: string
+  site_domain: string
+  connection_status: string
+  data_status: string
+}
+
+export interface AnalyticsCandidate {
+  service_id: string
+  service_name: string
+}
 
 export type D2Status = 'ready' | 'provisioning' | 'failed' | 'disabled' | 'deleting'
 

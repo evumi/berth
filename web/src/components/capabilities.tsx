@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlarmClock, CalendarClock, Check, Database, HardDrive, KeyRound, ListOrdered, Settings2, type LucideIcon } from 'lucide-react'
+import { AlarmClock, CalendarClock, Check, ChartColumn, Database, HardDrive, KeyRound, ListOrdered, Settings2, type LucideIcon } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk, valkeyBusy } from '@/lib/queries'
 import { VALKEY_CAPABILITIES, type CapabilityName, type ProjectCapabilities, type ValkeyStatus } from '@/lib/types'
@@ -27,11 +27,12 @@ export const CAPABILITY_ICONS: Record<CapabilityName, LucideIcon> = {
   queues: ListOrdered,
   alarms: AlarmClock,
   d2: Database,
+  analytics: ChartColumn,
 }
-const ORDER: CapabilityName[] = ['cron', 'kv', 'queues', 'alarms', 'storage', 'd2']
+const ORDER: CapabilityName[] = ['cron', 'kv', 'queues', 'alarms', 'storage', 'd2', 'analytics']
 
 /** The capability a tab's "turn on" button enables. */
-const TAB_CAPABILITY: Record<CapabilityTab, CapabilityName> = { cron: 'cron', kv: 'kv', queues: 'queues', storage: 'storage', d2: 'd2' }
+const TAB_CAPABILITY: Record<CapabilityTab, CapabilityName> = { cron: 'cron', kv: 'kv', queues: 'queues', storage: 'storage', d2: 'd2', analytics: 'analytics' }
 
 /**
  * Flips one capability. Turning off the last Valkey-backed one first asks for the project name

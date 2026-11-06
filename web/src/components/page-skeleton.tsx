@@ -1,5 +1,6 @@
 import { useRouterState } from '@tanstack/react-router'
-import { AnalyticsSkeleton, ConfigEditorSkeleton, EditorSkeleton, LoadingSkeleton, ResourceGridSkeleton, SkeletonTabs } from './loading-skeleton'
+import { LoadingSkeleton } from './loading'
+import { AnalyticsSkeleton, ConfigEditorSkeleton, EditorSkeleton, ResourceGridSkeleton, SkeletonTabs } from './loading-skeleton'
 import { SettingsSkeleton } from './settings-skeleton'
 import { TableSkeleton } from './ui/data-table'
 import { Skeleton } from './ui/feedback'
