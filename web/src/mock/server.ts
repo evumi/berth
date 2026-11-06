@@ -625,7 +625,9 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
     if (s.replicas > 1 && b.replicas === 1) return err(422, 'invalid', 'a D2 database with replicas cannot go back to one member; keep at least 2', 'replicas')
   }
   const wasOverlap = !!s.volume_overlap
-  Object.assign(s, b, { health: { ...s.health, ...b.health }, resources: { ...s.resources, ...b.resources } })
+  if (b.duckdb?.writer === 'lease-v1' && b.duckdb.storage !== 'r2') return err(422, 'invalid', 'lease-v1 keeps DuckDB in object storage', 'duckdb.storage')
+  const { confirm_migrated: _, ...patch } = b
+  Object.assign(s, patch, { health: { ...s.health, ...b.health }, resources: { ...s.resources, ...b.resources } })
   if (!s.volumes?.length) s.volume_overlap = false
   if (s.volume_overlap) {
     s.stateful = false
@@ -640,9 +642,13 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
     d.mount_path ||= '/data/duckdb'
     if (d.storage !== 'r2') delete d.r2
     else if (d.r2) d.r2.region ||= 'auto'
-    if (!s.volumes?.some((v) => v.mount_path === d.mount_path)) s.volumes = [...(s.volumes ?? []), { name: 'duckdb', mount_path: d.mount_path }]
-    if (d.handoff === 'evumi-v1') Object.assign(s, { stateful: false, replicas: 1, volume_overlap: true })
-    else Object.assign(s, { stateful: true, replicas: 1, strategy: 'recreate', volume_overlap: false })
+    // lease-v1 keeps DuckDB in object storage: no volume, replicas on several nodes.
+    if (d.writer === 'lease-v1') Object.assign(s, { stateful: false, volume_overlap: false })
+    else {
+      if (!s.volumes?.some((v) => v.mount_path === d.mount_path)) s.volumes = [...(s.volumes ?? []), { name: 'duckdb', mount_path: d.mount_path }]
+      if (d.writer === 'handoff-v1') Object.assign(s, { stateful: false, replicas: 1, volume_overlap: true })
+      else Object.assign(s, { stateful: true, replicas: 1, strategy: 'recreate', volume_overlap: false })
+    }
   }
   if (isClusteredDatabase(s) || (s.d2 && s.replicas > 1)) s.strategy = 'rolling'
   else if (s.stateful) s.strategy = 'recreate'
@@ -888,93 +894,11 @@ const capProject = (m: RegExpMatchArray) => F.projects.find((x) => x.org_id === 
 on('GET', '/orgs/:org/projects/:project/capabilities', (m) =>
   capProject(m) ? json(200, capView(m[2]!)) : err(404, 'not_found', 'project not found'),
 )
-// The Evumi multi-node upgrade: only prj_shop has an installation; each run step goes live at once.
-// ?evumi=1 marks svc_api as Evumi's app so its settings show the upgrade.
+// ?evumi=1 stands svc_web in for an analytics service: DuckDB on a volume under the file handoff.
 if (flag('evumi', '0') === '1') {
-  const api = F.services.find((x) => x.id === 'svc_api')
-  if (api) api.integration = 'evumi'
-  // svc_web stands in for analytics: DuckDB on a volume under the file handoff.
   const web = F.services.find((x) => x.id === 'svc_web')
-  if (web) web.duckdb = { mount_path: '/data/analytics', storage: 'local', handoff: 'evumi-v1' }
+  if (web) web.duckdb = { mount_path: '/data/analytics', storage: 'local', writer: 'handoff-v1' }
 }
-const evumiDone = new Set<string>()
-const EVUMI_STEPS = ['variables', 'app-seed', 'app-spread', 'analytics', 'redis'] as const
-const evumiView = () => {
-  let prev = true
-  let next = ''
-  const steps = EVUMI_STEPS.map((id) => {
-    const optional = id === 'redis'
-    const done = evumiDone.has(id)
-    const state = done ? 'done' : !prev && !optional ? 'pending' : 'next'
-    if (state === 'next' && !next) next = id
-    if (!optional) prev = prev && done
-    return { id, state, ...(optional ? { optional } : {}), ...(state === 'next' && id === 'analytics' ? { reason: 'needs_migration' } : {}) }
-  })
-  return {
-    release: { version: '0.3.0', app_image: 'ghcr.io/evumi/evumi@sha256:3333', analytics_image: 'ghcr.io/evumi/evumi@sha256:4444' },
-    steps,
-    next,
-    missing_variables: evumiDone.has('variables') ? [] : ['EVUMI_S3_BUCKET', 'EVUMI_S3_ENDPOINT', 'EVUMI_S3_REGION', 'EVUMI_S3_PREFIX', 'EVUMI_S3_ACCESS_KEY_ID', 'EVUMI_S3_SECRET_ACCESS_KEY'],
-    analytics_storage: evumiDone.has('analytics') ? 'r2' : 'local',
-  }
-}
-on('GET', '/orgs/:org/projects/:project/template/upgrade', (m) =>
-  capProject(m)?.id === 'prj_shop' ? json(200, evumiView()) : err(404, 'not_found', 'evumi installation: not found'),
-)
-on('POST', '/orgs/:org/projects/:project/template/upgrade', (m, b) => {
-  if (capProject(m)?.id !== 'prj_shop') return err(404, 'not_found', 'evumi installation: not found')
-  if (roleOverride === 'viewer' || roleOverride === 'member') return err(403, 'forbidden', 'owners only')
-  const v = evumiView()
-  if (b?.step !== v.next && !v.steps.some((s) => s.id === b?.step && s.optional && s.state === 'next')) return err(409, 'conflict', `the next upgrade step is ${v.next || 'none'}, not ${b?.step || 'none'}`)
-  if (b.step === 'analytics' && !b.analytics?.confirm_migrated) return err(422, 'invalid', 'confirm the migration first', 'analytics.confirm_migrated')
-  const change: Record<string, unknown> = { step: b.step }
-  if (b.step === 'variables') change.add_variables = v.missing_variables
-  else if (b.step === 'redis') Object.assign(change, { service_id: 'svc_redis', replicas: 3, strategy: 'rolling' })
-  else {
-    Object.assign(change, { service_id: b.step === 'analytics' ? 'svc_analytics' : 'svc_app', image: b.step === 'analytics' ? v.release.analytics_image : v.release.app_image, replicas: b.step === 'app-seed' ? 1 : 2, strategy: b.step === 'app-seed' ? 'recreate' : 'bluegreen' })
-    if (b.step === 'app-spread') change.remove_volumes = ['evumi-control', 'evumi-imports']
-    if (b.step === 'analytics') Object.assign(change, { storage: 'r2', remove_volumes: ['evumi-analytics'], copy_variables: { DUCKDB_S3_ACCESS_KEY_ID: 'EVUMI_S3_ACCESS_KEY_ID', DUCKDB_S3_SECRET_ACCESS_KEY: 'EVUMI_S3_SECRET_ACCESS_KEY' } })
-  }
-  if (b.dry_run) return json(200, { upgrade: v, change })
-  evumiDone.add(b.step)
-  if (change.service_id) change.deployment_id = 'dep_mock_upgrade'
-  return json(200, { upgrade: evumiView(), change })
-})
-// Adoption of a hand-installed Evumi. ?evumi=hand runs svc_api and svc_web on the Evumi image
-// without any configuration (pending); ?evumi=blocked also leaves ANALYTICS_DATA_DIR unset.
-const evumiHand = flag('evumi', '0')
-if (evumiHand === 'hand' || evumiHand === 'blocked') {
-  for (const id of ['svc_api', 'svc_web']) {
-    const s = F.services.find((x) => x.id === id)
-    if (s) s.source = { type: 'image', image: 'ghcr.io/evumi/evumi:0.2.12-object-storage' }
-  }
-}
-let evumiAdopted = evumiHand === '1'
-const adoptionView = () => {
-  const base = { app_service_id: 'svc_api', analytics_service_id: 'svc_web', protocol: 'single', storage: 'local', mount_path: '/data/analytics', volume: 'analytics-data' }
-  if (evumiAdopted) return { state: 'identified', reasons: [], ...base, protocol: evumiHand === '1' ? 'evumi-v1' : 'single', changes: [] }
-  if (evumiHand === 'blocked') {
-    return { state: 'blocked', app_service_id: 'svc_api', analytics_service_id: 'svc_web', changes: [], reasons: [{ code: 'data_dir_unset', service_id: 'svc_web', key: 'ANALYTICS_DATA_DIR' }, { code: 'app_not_linked', service_id: 'svc_api', key: 'ANALYTICS_URL' }] }
-  }
-  if (evumiHand === 'hand') return { state: 'pending', reasons: [], ...base, changes: ['mark_app', 'configure_duckdb', 'strategy_recreate'] }
-  return { state: 'blocked', reasons: [{ code: 'analytics_missing' }], changes: [] }
-}
-on('GET', '/orgs/:org/projects/:project/evumi/adoption', (m) => (capProject(m) ? json(200, adoptionView()) : err(404, 'not_found', 'project not found')))
-on('POST', '/orgs/:org/projects/:project/evumi/adoption', (m, b) => {
-  if (!capProject(m)) return err(404, 'not_found', 'project not found')
-  if (roleOverride === 'viewer' || roleOverride === 'member') return err(403, 'forbidden', 'owners only')
-  const v = adoptionView()
-  if (v.state !== 'pending') return err(409, 'conflict', `this Evumi installation is ${v.state}, not ready to adopt`)
-  if (b?.app_service_id !== v.app_service_id || b?.analytics_service_id !== v.analytics_service_id || JSON.stringify(b?.changes) !== JSON.stringify(v.changes)) {
-    return err(409, 'conflict', 'the installation changed since it was reviewed; review it again')
-  }
-  evumiAdopted = true
-  const api = F.services.find((x) => x.id === 'svc_api')
-  if (api) api.integration = 'evumi'
-  const web = F.services.find((x) => x.id === 'svc_web')
-  if (web) Object.assign(web, { duckdb: { mount_path: '/data/analytics', storage: 'local' }, strategy: 'recreate' })
-  return json(200, adoptionView())
-})
 on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
   const p = capProject(m)
   if (!p) return err(404, 'not_found', 'project not found')

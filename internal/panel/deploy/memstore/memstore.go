@@ -1236,6 +1236,16 @@ func (o *orgStore) SetDeploymentArch(ctx context.Context, id, arch string) error
 	return nil
 }
 
+func (o *orgStore) SetDeploymentWriter(ctx context.Context, id, writer string) error {
+	defer o.lock()()
+	d, ok := o.s.deployments[id]
+	if !ok || d.OrgID != o.org {
+		return notFound("deployment", id)
+	}
+	d.Writer = writer
+	return nil
+}
+
 func (o *orgStore) LiveDeployment(ctx context.Context, serviceID, envID string) (*core.Deployment, error) {
 	defer o.lock()()
 	var best *core.Deployment

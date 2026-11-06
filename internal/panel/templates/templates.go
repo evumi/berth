@@ -88,7 +88,7 @@ var envPrefixPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,30}$`)
 // DUCKDB_S3_ACCESS_KEY_ID and DUCKDB_S3_SECRET_ACCESS_KEY) so they are stored encrypted.
 type DuckDB struct {
 	Service   string    `yaml:"service" json:"service"`
-	Handoff   string    `yaml:"handoff,omitempty" json:"handoff,omitempty"`
+	Writer    string    `yaml:"writer,omitempty" json:"writer,omitempty"` // core.DuckDB.Writer
 	MountPath string    `yaml:"mount_path,omitempty" json:"mount_path,omitempty"`
 	R2        *DuckDBR2 `yaml:"r2,omitempty" json:"r2,omitempty"`
 }
@@ -284,7 +284,7 @@ func load(fsys fs.FS) ([]Template, error) {
 			if r.HealthPath != "" && !strings.HasPrefix(r.HealthPath, "/") {
 				return nil, fmt.Errorf("template %s: rollout health path must start with /", t.ID)
 			}
-			if t.DuckDB != nil && t.DuckDB.Service == name && (t.DuckDB.Handoff == "" && (r.VolumeOverlap || r.Strategy != core.StrategyRecreate)) {
+			if t.DuckDB != nil && t.DuckDB.Service == name && (t.DuckDB.Writer == "" && (r.VolumeOverlap || r.Strategy != core.StrategyRecreate)) {
 				return nil, fmt.Errorf("template %s: DuckDB owner must use recreate without volume overlap", t.ID)
 			}
 		}
@@ -439,7 +439,7 @@ func (t *Template) applyDuckDB(plan *compose.Plan, vars map[string]string) error
 		if p.ComposeName != d.Service {
 			continue
 		}
-		db := &core.DuckDB{MountPath: d.MountPath, Storage: core.DuckDBStorageLocal, Handoff: d.Handoff}
+		db := &core.DuckDB{MountPath: d.MountPath, Storage: core.DuckDBStorageLocal, Writer: d.Writer}
 		if r := d.R2; r != nil && vars[r.Bucket] != "" {
 			for i, k := range r.keys() {
 				if i != 2 && vars[k] == "" {
@@ -458,9 +458,6 @@ func (t *Template) applyDuckDB(plan *compose.Plan, vars map[string]string) error
 			if errors.As(err, &ie) && d.R2 != nil {
 				return &InputError{"variables", ie.Message}
 			}
-			return err
-		}
-		if err := duckdb.ValidateHandoff(&p.Service, p.Service.Source.Image, p.Values()); err != nil {
 			return err
 		}
 		return nil
@@ -731,12 +728,6 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	}
 	for _, p := range plan.Services {
 		if r, ok := t.Rollouts[p.ComposeName]; ok {
-			if t.ID == "evumi" && r.VolumeOverlap {
-				values := p.Values()
-				if vars["EVUMI_VERSION"] != "0.2.12" || duckdb.ValidateHandoffSettings(values) != nil {
-					return nil, nil, &InputError{"variables", "Evumi overlap requires reviewed release 0.2.12, handoff enabled, a compatibility identifier, bootstrap 0 or 1, and an internal secret of at least 32 characters"}
-				}
-			}
 			p.Service.VolumeOverlap = r.VolumeOverlap
 			p.Service.Strategy = r.Strategy
 			if r.HealthPath != "" {

@@ -11,28 +11,23 @@ import (
 	"github.com/evumi/berth/internal/panel/duckdb"
 )
 
-// Evumi lease peers dial each other by instance alias: every live copy with a mesh address is
-// listed on the other nodes of its environment (a starting holder and a draining one too), never
-// on its own node, where its container carries the alias. Other services, and Evumi images not
-// reviewed to accept the alias, get no such aliases.
+// Instance-addressed services dial each other by instance alias: every live copy with a mesh
+// address is listed on the other nodes of its environment (a starting holder and a draining one
+// too), never on its own node, where its container carries the alias. Other services get none.
 func TestComputeInstanceAliases(t *testing.T) {
 	const h, s, d = core.InstanceHealthy, core.InstanceStarting, core.InstanceDraining
-	const image = "ghcr.io/evumi/evumi@sha256:aa"
-	prev := duckdb.InstanceAliasImages
-	duckdb.InstanceAliasImages = []string{image}
-	t.Cleanup(func() { duckdb.InstanceAliasImages = prev })
-	evumi := func(id, slug string, port int) core.Service {
+	addressed := func(id, slug string, port int) core.Service {
 		sv := svc(id, "org1", "prj1", slug, port)
-		sv.Integration, sv.Source.Image = "evumi", image
+		sv.InstanceAddressing = true
 		return sv
 	}
-	lease := svc("svc_an", "org1", "prj1", "analytics", 9001)
-	lease.DuckDB, lease.Source.Image = &core.DuckDB{Handoff: duckdb.LeaseHandoff}, image
-	app := evumi("svc_app", "app", 3000)
-	old := evumi("svc_old", "old", 3005)
-	old.Source.Image = "ghcr.io/evumi/evumi@sha256:bb" // a release that refuses the alias
-	seeding := evumi("svc_seed", "seed", 3001)         // the app still on its volume
-	seeding.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
+	lease := addressed("svc_an", "analytics", 9001)
+	lease.DuckDB = &core.DuckDB{Writer: duckdb.WriterLease}
+	app := addressed("svc_app", "app", 3000)
+	old := svc("svc_old", "org1", "prj1", "old", 3005)
+	// A lease writer without the setting gets nothing: only InstanceAddressing decides.
+	seeding := svc("svc_seed", "org1", "prj1", "seed", 3001)
+	seeding.DuckDB = &core.DuckDB{Writer: duckdb.WriterLease}
 	services := map[string]core.Service{"svc_an": lease, "svc_app": app, "svc_old": old, "svc_seed": seeding,
 		"svc_web": svc("svc_web", "org1", "prj1", "web", 8080)}
 	insts := []core.Instance{

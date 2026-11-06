@@ -288,7 +288,7 @@ func TestEvumiDuckDB(t *testing.T) {
 		t.Fatal("no analytics service")
 		return core.Service{}
 	}
-	base := map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}
+	base := map[string]string{"APP_URL": "https://evumi.example.com"}
 
 	ms, org, p, env, in := setup(t)
 	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, base, false, nil)
@@ -296,7 +296,7 @@ func TestEvumiDuckDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := analytics(res)
-	if a.DuckDB == nil || a.DuckDB.Storage != core.DuckDBStorageLocal || a.DuckDB.MountPath != "/data/analytics" ||
+	if a.DuckDB == nil || a.DuckDB.Storage != core.DuckDBStorageLocal || a.DuckDB.MountPath != "/data/analytics" || a.DuckDB.Writer != "handoff-v1" ||
 		len(a.Volumes) != 1 || a.Replicas != 1 || a.Strategy != core.StrategyBlueGreen || a.Public {
 		t.Fatalf("local analytics %+v (duckdb %+v)", a, a.DuckDB)
 	}
@@ -331,7 +331,7 @@ func TestEvumiDuckDB(t *testing.T) {
 		t.Fatalf("Redis URL missing from linked services: %v", linked)
 	}
 
-	r2 := map[string]string{"APP_URL": base["APP_URL"], "EVUMI_VERSION": base["EVUMI_VERSION"], "R2_BUCKET": "evumi-data", "R2_ENDPOINT": "acct.r2.cloudflarestorage.com"}
+	r2 := map[string]string{"APP_URL": base["APP_URL"], "R2_BUCKET": "evumi-data", "R2_ENDPOINT": "acct.r2.cloudflarestorage.com"}
 	_, org, p, _, in = setup(t)
 	if _, err := in.Install(ctx, org, p.ID, "usr_x", tpl, r2, true, nil); !errors.Is(err, core.ErrInvalid) || !strings.Contains(err.Error(), "R2_ACCESS_KEY_ID") {
 		t.Fatalf("r2 without credentials: %v", err)
@@ -382,7 +382,7 @@ func TestRolloutRequiresExplicitVolumeOverlap(t *testing.T) {
 	tpl.Rollouts = map[string]Rollout{"app": {Strategy: core.StrategyBlueGreen}}
 	_, org, p, _, in := setup(t)
 	_, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl,
-		map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}, true, nil)
+		map[string]string{"APP_URL": "https://evumi.example.com"}, true, nil)
 	if !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("missing overlap contract: %v", err)
 	}
@@ -410,7 +410,7 @@ func TestEvumiProjectProductionVariables(t *testing.T) {
 	in.Importer.Secrets = box
 	in.Databases.Secrets = box
 	tpl, _ := Get("evumi")
-	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}, false, nil)
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, map[string]string{"APP_URL": "https://evumi.example.com"}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,21 +492,5 @@ func TestEvumiProjectProductionVariables(t *testing.T) {
 		if _, ok := env["REDIS_URL"]; ok {
 			t.Fatal("production Redis URL inherited by preview")
 		}
-	}
-}
-
-func TestEvumiRejectsUnsafeHandoffInputs(t *testing.T) {
-	for _, tc := range []struct{ key, value string }{
-		{"EVUMI_VERSION", "0.2.7"}, {"EVUMI_VERSION", "0.2.10"}, {"EVUMI_VERSION", "0.2.11"}, {"EVUMI_HANDOFF", "0"}, {"EVUMI_HANDOFF_COMPATIBILITY", "bad identifier"},
-		{"EVUMI_HANDOFF_BOOTSTRAP", "yes"}, {"INTERNAL_API_SECRET", "short"},
-	} {
-		t.Run(tc.key, func(t *testing.T) {
-			_, org, p, _, in := setup(t)
-			tpl, _ := Get("evumi")
-			vars := map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12", tc.key: tc.value}
-			if _, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl, vars, true, nil); !errors.Is(err, core.ErrInvalid) {
-				t.Fatalf("unsafe handoff accepted: %v", err)
-			}
-		})
 	}
 }

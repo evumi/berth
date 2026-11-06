@@ -46,8 +46,6 @@ export const qk = {
   configTokens: (org: string, p: string) => ['org', org, 'project', p, 'config-tokens'] as const,
   apiTokens: (org: string, p: string) => ['org', org, 'project', p, 'api-tokens'] as const,
   capabilities: (org: string, p: string) => ['org', org, 'project', p, 'capabilities'] as const,
-  templateUpgrade: (org: string, p: string) => ['org', org, 'project', p, 'template-upgrade'] as const,
-  evumiAdoption: (org: string, p: string) => ['org', org, 'project', p, 'evumi-adoption'] as const,
   kv: (org: string, p: string, env: string) => ['org', org, 'project', p, 'kv', env] as const,
   // Everything about one environment's queues sits under this prefix (list, detail, DLQ, ...).
   queues: (org: string, p: string, env: string) => ['org', org, 'project', p, 'queues', env] as const,
@@ -154,16 +152,6 @@ export const q = {
     queryOptions({ queryKey: qk.configTokens(org, p), queryFn: () => api.configTokens(org, p) }),
   apiTokens: (org: string, p: string) =>
     queryOptions({ queryKey: qk.apiTokens(org, p), queryFn: () => api.apiTokens(org, p) }),
-  // Follows a step's deployment every 5 s until the next step can run.
-  templateUpgrade: (org: string, p: string) =>
-    queryOptions({
-      queryKey: qk.templateUpgrade(org, p),
-      queryFn: () => api.templateUpgrade(org, p),
-      retry: false,
-      refetchInterval: (query) => (query.state.data?.steps.some((s) => s.reason === 'deploying') ? 5_000 : false),
-    }),
-  evumiAdoption: (org: string, p: string) =>
-    queryOptions({ queryKey: qk.evumiAdoption(org, p), queryFn: () => api.evumiAdoption(org, p), retry: false }),
   // Follows the Valkey instance every 2 s while it is being created or deleted.
   capabilities: (org: string, p: string) =>
     queryOptions({

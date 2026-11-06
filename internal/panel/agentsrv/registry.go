@@ -30,6 +30,9 @@ var ErrRecoveryUnsupported = errors.New("container recovery refused: upgrade thi
 // ErrExtraPortsUnsupported: the node's agent predates RunContainer.extra_ports.
 var ErrExtraPortsUnsupported = errors.New("extra ports refused: upgrade this node agent to publish database replication ports")
 
+// ErrWriterCheckUnsupported: the node's agent predates RunContainer.required_writer.
+var ErrWriterCheckUnsupported = errors.New("DuckDB writer refused: upgrade this node agent to verify the image's writer label")
+
 var idEnc = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 // NewID returns prefix + 20 random base32 characters (lowercase, so it is usable in Docker
@@ -359,6 +362,8 @@ type Capabilities struct {
 	// InstanceProxies: keeps ProxiedService.instance aliases in proxy containers of their own.
 	InstanceProxies       bool
 	RuntimeHealthRecovery bool
+	// DuckDBWriterCheck: verifies RunContainer.required_writer against the image label.
+	DuckDBWriterCheck bool
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -429,6 +434,10 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		// could not be reached from another node, so it is refused instead of half started.
 		if len(cmd.GetRun().GetExtraPorts()) > 0 && !c.caps.ExtraPorts {
 			return nil, ErrExtraPortsUnsupported
+		}
+		// An older agent ignores required_writer and would start an unverified writer.
+		if cmd.GetRun().GetRequiredWriter() != "" && !c.caps.DuckDBWriterCheck {
+			return nil, ErrWriterCheckUnsupported
 		}
 		if cmd.GetEdgeLogs() != nil && (!c.caps.EdgeLogs || !c.caps.EdgeLogHistory) {
 			return nil, ErrEdgeLogsUnsupported

@@ -97,8 +97,6 @@ var bearerScopes = map[string]string{
 	"POST /orgs/{org}/projects":                                                         oauth.ScopeProjectsWrite,
 	"DELETE /orgs/{org}/projects/{project}":                                             oauth.ScopeProjectsDelete,
 	"GET /orgs/{org}/projects/{project}":                                                oauth.ScopeProjectsRead,
-	"GET /orgs/{org}/projects/{project}/template/upgrade":                               oauth.ScopeProjectsRead,
-	"GET /orgs/{org}/projects/{project}/evumi/adoption":                                 oauth.ScopeProjectsRead,
 	"PATCH /orgs/{org}/projects/{project}":                                              oauth.ScopeProjectsWrite,
 	"GET /orgs/{org}/projects/{project}/api-tokens":                                     oauth.ScopeProjectsRead,
 	"POST /orgs/{org}/projects/{project}/api-tokens":                                    oauth.ScopeAPITokensWrite,

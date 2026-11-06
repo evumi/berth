@@ -23,11 +23,14 @@ func TestEvumiIntegrationBackfill(t *testing.T) {
 		objectTag = "ghcr.io/evumi/evumi:0.2.12-object-storage"
 		web       = "ghcr.io/example/web:1"
 	)
-	handoff := &core.DuckDB{MountPath: "/data/analytics", Storage: core.DuckDBStorageLocal, Handoff: "evumi-v1"}
-	other := &core.DuckDB{MountPath: "/data/x", Storage: core.DuckDBStorageLocal, Handoff: "other"}
+	// The JSON as it was before 0066 renamed handoff to writer.
+	const (
+		handoff = `{"mount_path":"/data/analytics","storage":"local","handoff":"evumi-v1"}`
+		other   = `{"mount_path":"/data/x","storage":"local","handoff":"other"}`
+	)
 	type svc struct {
 		slug, image, integration string
-		duck                     *core.DuckDB
+		duck                     string
 	}
 	cases := []struct {
 		name     string
@@ -35,21 +38,21 @@ func TestEvumiIntegrationBackfill(t *testing.T) {
 		services []svc
 		want     map[string]string
 	}{
-		{"one match", 0, []svc{{"analytics", analytics, "", handoff}, {"app", app, "", nil}, {"web", web, "", nil}},
+		{"one match", 0, []svc{{"analytics", analytics, "", handoff}, {"app", app, "", ""}, {"web", web, "", ""}},
 			map[string]string{"analytics": "", "app": "evumi", "web": ""}},
-		{"object-storage tag matches", 0, []svc{{"analytics", analytics, "", handoff}, {"app", objectTag, "", nil}},
+		{"object-storage tag matches", 0, []svc{{"analytics", analytics, "", handoff}, {"app", objectTag, "", ""}},
 			map[string]string{"analytics": "", "app": "evumi"}},
-		{"zero matches", 0, []svc{{"analytics", analytics, "", handoff}, {"web", web, "", nil}},
+		{"zero matches", 0, []svc{{"analytics", analytics, "", handoff}, {"web", web, "", ""}},
 			map[string]string{"analytics": "", "web": ""}},
-		{"two matches", 0, []svc{{"analytics", analytics, "", handoff}, {"app", app, "", nil}, {"app2", objectTag, "", nil}},
+		{"two matches", 0, []svc{{"analytics", analytics, "", handoff}, {"app", app, "", ""}, {"app2", objectTag, "", ""}},
 			map[string]string{"analytics": "", "app": "", "app2": ""}},
-		{"already set", 0, []svc{{"analytics", analytics, "", handoff}, {"app", app, "evumi", nil}},
+		{"already set", 0, []svc{{"analytics", analytics, "", handoff}, {"app", app, "evumi", ""}},
 			map[string]string{"analytics": "", "app": "evumi"}},
-		{"no handoff service", 0, []svc{{"app", app, "", nil}, {"web", web, "", nil}},
+		{"no handoff service", 0, []svc{{"app", app, "", ""}, {"web", web, "", ""}},
 			map[string]string{"app": "", "web": ""}},
-		{"handoff of another protocol", 0, []svc{{"analytics", analytics, "", other}, {"app", app, "", nil}},
+		{"handoff of another protocol", 0, []svc{{"analytics", analytics, "", other}, {"app", app, "", ""}},
 			map[string]string{"analytics": "", "app": ""}},
-		{"same shape in another org", 1, []svc{{"analytics", analytics, "", handoff}, {"app", app, "", nil}},
+		{"same shape in another org", 1, []svc{{"analytics", analytics, "", handoff}, {"app", app, "", ""}},
 			map[string]string{"analytics": "", "app": "evumi"}},
 	}
 	projects := make([]*core.Project, len(cases))
@@ -61,10 +64,15 @@ func TestEvumiIntegrationBackfill(t *testing.T) {
 		projects[i] = p
 		for _, s := range tc.services {
 			sv := &core.Service{ProjectID: p.ID, Slug: s.slug, Name: s.slug, Integration: s.integration,
-				Source: core.Source{Type: core.SourceImage, Image: s.image}, DuckDB: s.duck}
+				Source: core.Source{Type: core.SourceImage, Image: s.image}}
 			sv.Defaults()
 			if err := orgs[tc.org].CreateService(ctx, sv); err != nil {
 				t.Fatal(err)
+			}
+			if s.duck != "" {
+				if _, err := db.db.ExecContext(ctx, `UPDATE services SET duckdb = ? WHERE id = ?`, s.duck, sv.ID); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 	}

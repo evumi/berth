@@ -12,7 +12,6 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/duckdb"
-	"github.com/evumi/berth/internal/panel/store"
 )
 
 // joinMesh gives every node a mesh backend address, like a Hello after --backend-ip was set.
@@ -351,50 +350,13 @@ func TestClusterReplacesLoopbackProxy(t *testing.T) {
 	}
 }
 
-// leaseFor resolves EVUMI_OWNERSHIP=redis for the named services only.
-type leaseFor struct {
-	fakeSecrets
-	services []string
-}
-
-func (l leaseFor) Resolve(ctx context.Context, os store.OrgStore, env, svc string) (map[string]string, []string, error) {
-	if slices.Contains(l.services, svc) {
-		return map[string]string{duckdb.OwnershipKey: "redis"}, nil, nil
-	}
-	return map[string]string{}, nil, nil
-}
-
-// Without the lease, a volume-less app on a multi-node image would give every replica its own
-// control database on the container filesystem.
-func TestEvumiAppWithoutVolumeNeedsLease(t *testing.T) {
-	const image = "ghcr.io/evumi/evumi@sha256:aa"
-	prev := duckdb.InstanceAliasImages
-	duckdb.InstanceAliasImages = []string{image}
-	t.Cleanup(func() { duckdb.InstanceAliasImages = prev })
-	e := newTestEnv(t, 1)
-	e.service("svc_app", func(s *core.Service) { s.Integration, s.Source.Image, s.Replicas = "evumi", image, 2 })
-	d := e.wait(e.queue("svc_app", nil).ID, core.DeployFailed)
-	if !strings.Contains(d.Error, "EVUMI_OWNERSHIP") || len(e.agents.cmds("run")) != 0 {
-		t.Fatalf("deployed without the lease: %q", d.Error)
-	}
-}
-
-// TestPeerAddressedInstanceAlias: an Evumi lease peer on a reviewed image is started with its
-// instance alias as a network alias and as EVUMI_HANDOFF_HOST, so the address it advertises
-// resolves on every node. Other services, and Evumi releases that would refuse the alias, get
-// neither.
+// TestPeerAddressedInstanceAlias: an instance of a service with InstanceAddressing is started
+// with its instance alias as a network alias and as BERTH_INSTANCE_HOST, so the address it
+// advertises resolves on every node. Other services get neither.
 func TestPeerAddressedInstanceAlias(t *testing.T) {
-	const image = "ghcr.io/evumi/evumi@sha256:aa"
-	prev := duckdb.InstanceAliasImages
-	duckdb.InstanceAliasImages = []string{image}
-	t.Cleanup(func() { duckdb.InstanceAliasImages = prev })
 	e := newTestEnv(t, 1)
-	e.stop()
-	// The lease is on for the reviewed app; the older app runs single-node.
-	e.secrets = leaseFor{services: []string{"svc_app"}}
-	e.start()
-	e.service("svc_app", func(s *core.Service) { s.Integration, s.Source.Image, s.Replicas = "evumi", image, 2 })
-	e.service("svc_old", func(s *core.Service) { s.Integration, s.Source.Image = "evumi", "ghcr.io/evumi/evumi@sha256:bb" })
+	e.service("svc_app", func(s *core.Service) { s.InstanceAddressing, s.Replicas = true, 2 })
+	e.service("svc_old", nil)
 	e.service("svc_web", nil)
 	for _, id := range []string{"svc_app", "svc_old", "svc_web"} {
 		e.wait(e.queue(id, nil).ID, core.DeployLive)
@@ -405,7 +367,7 @@ func TestPeerAddressedInstanceAlias(t *testing.T) {
 	}
 	for _, s := range runs {
 		run := s.msg.GetRun()
-		host := run.GetEnv()[duckdb.HandoffHostKey]
+		host := run.GetEnv()[duckdb.InstanceHostKey]
 		if svc := run.GetLabels()["berth.service"]; svc != "svc_app" {
 			if host != "" || len(run.GetNetworkAliases()) == 0 || slices.ContainsFunc(run.GetNetworkAliases(), func(a string) bool { return strings.Contains(a, "--i") }) {
 				t.Fatalf("%s got an instance alias: %v %q", svc, run.GetNetworkAliases(), host)

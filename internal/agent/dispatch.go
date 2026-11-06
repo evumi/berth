@@ -386,10 +386,20 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			}
 			defer done()
 		}
+		if w := req.GetRequiredWriter(); w != "" {
+			v, okW := d.rt.(ImageWriterVerifier)
+			if !okW {
+				return fail(fmt.Errorf("DuckDB writer verification is not available on this node"), red)
+			}
+			if err := v.VerifyImageWriter(ctx, req.GetImage(), w); err != nil {
+				return fail(err, red)
+			}
+		}
 		r, err := d.rt.RunContainer(ctx, req)
 		if err != nil {
 			return fail(err, red)
 		}
+		r.VerifiedWriter = req.GetRequiredWriter()
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Run{Run: r}}
 
 	case *agentpb.PanelMessage_Stop:

@@ -152,7 +152,8 @@ func (f *fakeAgents) Send(ctx context.Context, node string, m *agentpb.PanelMess
 			extra = append(extra, fmt.Sprintf("%s:%d", ip, f.port))
 			f.mu.Unlock()
 		}
-		res.Result = &agentpb.CommandResult_Run{Run: &agentpb.RunContainerResult{ContainerId: id, BackendAddr: fmt.Sprintf("%s:%d", ip, port), ExternalHostPorts: ext, ExtraBackendAddrs: extra}}
+		res.Result = &agentpb.CommandResult_Run{Run: &agentpb.RunContainerResult{ContainerId: id, BackendAddr: fmt.Sprintf("%s:%d", ip, port), ExternalHostPorts: ext, ExtraBackendAddrs: extra,
+			VerifiedWriter: c.Run.GetRequiredWriter()}}
 	case *agentpb.PanelMessage_Health:
 		res.Result = &agentpb.CommandResult_Health{Health: &agentpb.HealthResult{Healthy: true}}
 	case *agentpb.PanelMessage_DatabaseControl:

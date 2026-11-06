@@ -419,6 +419,8 @@ type OrgStore interface {
 	SetDeploymentImage(ctx context.Context, id, image, commitSHA, commitMsg string) error
 	// SetDeploymentArch records the architecture the deployment's image was built for.
 	SetDeploymentArch(ctx context.Context, id, arch string) error
+	// SetDeploymentWriter records the DuckDB writer protocol the agent verified on its image.
+	SetDeploymentWriter(ctx context.Context, id, writer string) error
 	LiveDeployment(ctx context.Context, serviceID, environmentID string) (*core.Deployment, error)
 	AddDeployEvent(ctx context.Context, e *core.DeployEvent) error
 	DeployEvents(ctx context.Context, deploymentID string) ([]core.DeployEvent, error)

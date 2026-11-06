@@ -99,7 +99,7 @@ func TestEnv(t *testing.T) {
 	remote := &core.DuckDB{MountPath: "/data/analytics", Storage: "r2", R2: &core.DuckDBR2{Bucket: "bkt", Endpoint: "acct.r2.cloudflarestorage.com", Region: "auto", Prefix: "evumi"}}
 
 	local, note, err := Env(&core.DuckDB{MountPath: "/d", Storage: "local"}, prod, nil)
-	if err != nil || note != "" || local[StorageKey] != "local" || local[DataDirKey] != "/d" || len(local) != 3 || local[AnalyticsDataDirKey] != "/d" {
+	if err != nil || note != "" || local[StorageKey] != "local" || local[DataDirKey] != "/d" || len(local) != 2 {
 		t.Fatalf("local: %v %q %v", local, note, err)
 	}
 
@@ -167,31 +167,34 @@ func TestLocked(t *testing.T) {
 	}
 }
 
+// Any image may declare a protocol; the agent checks its label, so the rules here are the
+// structural ones the protocol needs from Berth.
 func handoffService() core.Service {
-	return core.Service{Source: core.Source{Type: core.SourceImage, Image: "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60"},
-		Command: []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}, DuckDB: &core.DuckDB{Handoff: "evumi-v1"},
-		Port: 8788, VolumeOverlap: true, Replicas: 1, Strategy: core.StrategyBlueGreen, Health: core.HealthCheck{Path: "/_evumi/ready"}, StopGrace: 60}
+	return core.Service{Source: core.Source{Type: core.SourceImage, Image: "example/app:1"}, DuckDB: &core.DuckDB{Writer: WriterHandoff},
+		Port: 8788, VolumeOverlap: true, Replicas: 1, Strategy: core.StrategyBlueGreen, Health: core.HealthCheck{Path: "/ready"}, StopGrace: 60}
 }
-func TestExplicitHandoff(t *testing.T) {
+
+func TestHandoffWriter(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		mutate func(*core.Service)
 	}{
-		{"ordinary image", func(s *core.Service) { s.Source.Image = "example/app:1" }},
-		{"unknown protocol", func(s *core.Service) { s.DuckDB.Handoff = "lease" }},
+		{"unknown protocol", func(s *core.Service) { s.DuckDB.Writer = "evumi-v1" }},
 		{"multiple replicas", func(s *core.Service) { s.Replicas = 2 }},
 		{"no overlap", func(s *core.Service) { s.VolumeOverlap = false }},
 		{"canary", func(s *core.Service) { s.Strategy = core.StrategyCanary }},
+		{"recreate", func(s *core.Service) { s.Strategy = core.StrategyRecreate }},
 		{"portless readiness", func(s *core.Service) { s.Port = 0 }},
 		{"TCP readiness", func(s *core.Service) { s.Health.Path = "" }},
 		{"short grace", func(s *core.Service) { s.StopGrace = 10 }},
-		{"wrong entrypoint", func(s *core.Service) { s.Command = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := handoffService()
 			tc.mutate(&s)
-			if Normalize(&s) == nil {
+			if err := Normalize(&s); err == nil {
 				t.Fatal("unsafe ownership accepted")
+			} else if ie := (*InvalidError)(nil); !errors.As(err, &ie) || ie.Field != "duckdb.writer" {
+				t.Fatalf("error %v", err)
 			}
 		})
 	}
@@ -200,77 +203,35 @@ func TestExplicitHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Defaults()
-	if s.Stateful || s.Strategy != core.StrategyBlueGreen || s.Replicas != 1 {
-		t.Fatal("handoff lost after defaults")
+	if s.Stateful || s.Strategy != core.StrategyBlueGreen || s.Replicas != 1 || len(s.Volumes) != 1 || s.InstanceAddressing {
+		t.Fatalf("handoff service %+v", s)
 	}
-	vars := map[string]string{"EVUMI_HANDOFF": "1", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.2.10", "EVUMI_HANDOFF_BOOTSTRAP": "0", "INTERNAL_API_SECRET": strings.Repeat("s", 32)}
-	if err := ValidateHandoff(&s, s.Source.Image, vars); err != nil {
+	if err := ValidateWriter(&s, nil); err != nil {
 		t.Fatal(err)
 	}
-	if ValidateHandoff(&s, "ghcr.io/evumi/evumi:0.2.7", vars) == nil {
-		t.Fatal("unsafe rollback")
-	}
-	vars[AnalyticsDataDirKey] = "/wrong-volume"
-	if ValidateHandoff(&s, s.Source.Image, vars) == nil {
-		t.Fatal("ownership directory escaped volume")
-	}
-	delete(vars, AnalyticsDataDirKey)
-	vars["EVUMI_HANDOFF_HOST"] = "127.0.0.1"
-	if ValidateHandoff(&s, s.Source.Image, vars) == nil {
-		t.Fatal("advertised host override accepted")
-	}
-	delete(vars, "EVUMI_HANDOFF_HOST")
-	delete(vars, "EVUMI_HANDOFF")
-	if ValidateHandoff(&s, s.Source.Image, vars) == nil {
-		t.Fatal("missing protocol accepted")
+	changed := s
+	changed.StopGrace = 5
+	if ValidateWriter(&changed, nil) == nil {
+		t.Fatal("a later settings change bypassed the protocol rules")
 	}
 	next := Clone(s.DuckDB)
-	next.Handoff = ""
-	if !Locked(s.DuckDB, next) {
-		t.Fatal("protocol changed on deployed storage")
+	next.Writer = ""
+	if Locked(s.DuckDB, next) {
+		t.Fatal("a protocol change keeps the data where it is")
 	}
 }
 
-func TestUpdatedHandoffImage(t *testing.T) {
-	s := handoffService()
-	s.Source.Image = "ghcr.io/evumi/evumi@sha256:ed1f826a8de8420d9878668fbfcf9d606596cf1f0edbabe1f6e6538ccd901a6b"
-	vars := map[string]string{"EVUMI_HANDOFF": "1", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.2.10", "EVUMI_HANDOFF_BOOTSTRAP": "0", "INTERNAL_API_SECRET": strings.Repeat("s", 32)}
-	if err := ValidateHandoff(&s, s.Source.Image, vars); err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateHandoff(&s, "ghcr.io/evumi/evumi:0.2.12-object-storage", vars); err == nil {
-		t.Fatal("mutable tag bypassed digest review")
-	}
-	s.Command = []string{"bun", "run", "apps/server/src/index.ts"}
-	if err := ValidateHandoff(&s, s.Source.Image, vars); err == nil {
-		t.Fatal("wrong entrypoint accepted")
-	}
+func leaseService() core.Service {
+	return core.Service{Source: core.Source{Type: core.SourceImage, Image: "example/app:1"},
+		DuckDB: &core.DuckDB{Writer: WriterLease, Storage: core.DuckDBStorageR2, R2: r2()},
+		Port:   8788, Replicas: 2, Strategy: core.StrategyRolling, Health: core.HealthCheck{Path: "/ready"}, StopGrace: 60, Stateful: true}
 }
 
-const testLeaseImage = "ghcr.io/evumi/evumi@sha256:1111111111111111111111111111111111111111111111111111111111111111"
-
-func leaseService(t *testing.T) core.Service {
-	t.Helper()
-	prev := ReviewedLeaseImages
-	ReviewedLeaseImages = []string{testLeaseImage}
-	t.Cleanup(func() { ReviewedLeaseImages = prev })
-	return core.Service{Source: core.Source{Type: core.SourceImage, Image: testLeaseImage}, Command: AnalyticsCommand,
-		DuckDB: &core.DuckDB{Handoff: LeaseHandoff, Storage: core.DuckDBStorageR2, R2: r2()},
-		Port:   8788, Replicas: 2, Strategy: core.StrategyRolling, Health: core.HealthCheck{Path: "/_evumi/ready"}, StopGrace: 60, Stateful: true}
-}
-
-func leaseVars() map[string]string {
-	return map[string]string{"EVUMI_OWNERSHIP": "redis", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.3.0", "INTERNAL_API_SECRET": strings.Repeat("s", 32), StorageKey: "s3"}
-}
-
-func TestLeaseHandoff(t *testing.T) {
+func TestLeaseWriter(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		mutate func(*core.Service)
 	}{
-		{"unreviewed image", func(s *core.Service) { s.Source.Image = handoffService().Source.Image }},
-		{"mutable tag", func(s *core.Service) { s.Source.Image = "ghcr.io/evumi/evumi:latest" }},
-		{"wrong entrypoint", func(s *core.Service) { s.Command = []string{"bun", "run", "apps/server/src/index.ts"} }},
 		{"local storage", func(s *core.Service) { s.DuckDB.Storage = core.DuckDBStorageLocal; s.DuckDB.R2 = nil }},
 		{"missing r2", func(s *core.Service) { s.DuckDB.R2 = nil }},
 		{"volume", func(s *core.Service) { s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}} }},
@@ -283,62 +244,35 @@ func TestLeaseHandoff(t *testing.T) {
 		{"relative mount", func(s *core.Service) { s.DuckDB.MountPath = "data" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := leaseService(t)
+			s := leaseService()
 			tc.mutate(&s)
 			if Normalize(&s) == nil {
 				t.Fatal("unsafe multi-node ownership accepted")
 			}
 		})
 	}
-	s := leaseService(t)
+	s := leaseService()
 	if err := Normalize(&s); err != nil {
 		t.Fatal(err)
 	}
-	if s.Stateful || len(s.Volumes) != 0 || s.Replicas != 2 || s.DuckDB.MountPath != DefaultMountPath {
+	if s.Stateful || len(s.Volumes) != 0 || s.Replicas != 2 || s.DuckDB.MountPath != DefaultMountPath || !s.InstanceAddressing || !PeerAddressed(&s) {
 		t.Fatalf("lease service %+v", s)
 	}
-	ReviewedLeaseImages = nil
-	if Normalize(&s) == nil {
-		t.Fatal("accepted before any image was reviewed")
-	}
-}
-
-func TestLeaseSettings(t *testing.T) {
-	s := leaseService(t)
-	if err := ValidateHandoff(&s, s.Source.Image, leaseVars()); err != nil {
+	if err := ValidateWriter(&s, map[string]string{StorageKey: "s3"}); err != nil {
 		t.Fatal(err)
 	}
-	if ValidateHandoff(&s, "ghcr.io/evumi/evumi:0.3.0", leaseVars()) == nil {
-		t.Fatal("rollback to an unreviewed image accepted")
-	}
-	for _, tc := range []struct {
-		name   string
-		mutate func(map[string]string)
-	}{
-		{"file ownership", func(v map[string]string) { v["EVUMI_OWNERSHIP"] = "" }},
-		{"bad compatibility", func(v map[string]string) { v["EVUMI_HANDOFF_COMPATIBILITY"] = "bad id!" }},
-		{"short secret", func(v map[string]string) { v["INTERNAL_API_SECRET"] = "short" }},
-		{"migration mode", func(v map[string]string) { v["EVUMI_MIGRATION_MODE"] = "source" }},
-		{"fixed host", func(v map[string]string) { v["EVUMI_HANDOFF_HOST"] = "127.0.0.1" }},
-		{"no object storage", func(v map[string]string) { delete(v, StorageKey) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			v := leaseVars()
-			tc.mutate(v)
-			if ValidateHandoff(&s, s.Source.Image, v) == nil {
-				t.Fatal("unsafe settings accepted")
-			}
-		})
+	if ValidateWriter(&s, map[string]string{StorageKey: "local"}) == nil {
+		t.Fatal("lease writer without its bucket accepted")
 	}
 }
 
 func TestLeaseUpgrade(t *testing.T) {
-	v1 := &core.DuckDB{Handoff: "evumi-v1", Storage: core.DuckDBStorageLocal, MountPath: DefaultMountPath}
-	lease := &core.DuckDB{Handoff: LeaseHandoff, Storage: core.DuckDBStorageR2, R2: r2(), MountPath: DefaultMountPath}
+	v1 := &core.DuckDB{Writer: WriterHandoff, Storage: core.DuckDBStorageLocal, MountPath: DefaultMountPath}
+	lease := &core.DuckDB{Writer: WriterLease, Storage: core.DuckDBStorageR2, R2: r2(), MountPath: DefaultMountPath}
 	if !LeaseUpgrade(v1, lease) {
-		t.Fatal("evumi-v1 to lease is the reviewed upgrade")
+		t.Fatal("handoff to lease is the upgrade")
 	}
-	// An adopted single writer: the deployment stops it before the first lease writer starts.
+	// A single writer: the deployment stops it before the first lease writer starts.
 	if !LeaseUpgrade(&core.DuckDB{Storage: core.DuckDBStorageLocal, MountPath: DefaultMountPath}, lease) {
 		t.Fatal("single writer to lease is the upgrade too")
 	}
@@ -347,7 +281,7 @@ func TestLeaseUpgrade(t *testing.T) {
 	}
 	for name, pair := range map[string][2]*core.DuckDB{
 		"downgrade":    {lease, v1},
-		"lease local":  {v1, {Handoff: LeaseHandoff, Storage: core.DuckDBStorageLocal}},
+		"lease local":  {v1, {Writer: WriterLease, Storage: core.DuckDBStorageLocal}},
 		"nil current":  {nil, lease},
 		"same handoff": {v1, v1},
 	} {
@@ -357,28 +291,11 @@ func TestLeaseUpgrade(t *testing.T) {
 	}
 }
 
-// Mid-upgrade the project has EVUMI_OWNERSHIP=redis; a writer not yet on the lease gets it
-// blanked so it starts in its own mode, and the lease writer keeps it.
-func TestEnvBlanksOwnershipBeforeTheLease(t *testing.T) {
-	prod := &core.Environment{Kind: core.EnvProduction}
-	for _, tc := range []struct {
-		d     *core.DuckDB
-		vars  map[string]string
-		blank bool
-	}{
-		{&core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1"}, map[string]string{OwnershipKey: "redis"}, true},
-		{&core.DuckDB{MountPath: "/data/analytics"}, map[string]string{OwnershipKey: "redis"}, true},
-		{&core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1"}, map[string]string{}, false},
-		{&core.DuckDB{MountPath: "/data/analytics", Handoff: LeaseHandoff, Storage: core.DuckDBStorageR2, R2: &core.DuckDBR2{Bucket: "b", Endpoint: "e.example.com", Prefix: "p"}},
-			map[string]string{OwnershipKey: "redis", AccessKeyIDKey: "a", SecretAccessKeyKey: "s"}, false},
-	} {
-		out, _, err := Env(tc.d, prod, tc.vars)
-		if err != nil {
-			t.Fatal(err)
-		}
-		v, ok := out[OwnershipKey]
-		if ok != tc.blank || v != "" {
-			t.Errorf("%+v: %q %v", tc.d, v, ok)
-		}
+func TestPeerAddressed(t *testing.T) {
+	if PeerAddressed(nil) || PeerAddressed(&core.Service{DuckDB: &core.DuckDB{Writer: WriterLease}}) || !PeerAddressed(&core.Service{InstanceAddressing: true}) {
+		t.Fatal("instance addresses follow InstanceAddressing only")
+	}
+	if got := InstanceAlias("app", "ins_ABC"); got != "app--iabc" {
+		t.Fatal(got)
 	}
 }

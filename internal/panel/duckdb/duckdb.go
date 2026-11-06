@@ -27,15 +27,32 @@ const VolumeName = "duckdb"
 
 // Variables Berth sets for the app. Platform values win over variables of the same name.
 const (
-	DataDirKey          = "DUCKDB_DATA_DIR"
-	AnalyticsDataDirKey = "ANALYTICS_DATA_DIR"
-	StorageKey          = "DUCKDB_STORAGE"
-	BucketKey           = "DUCKDB_S3_BUCKET"
-	EndpointKey         = "DUCKDB_S3_ENDPOINT"
-	RegionKey           = "DUCKDB_S3_REGION"
-	PrefixKey           = "DUCKDB_S3_PREFIX"
-	UseSSLKey           = "DUCKDB_S3_USE_SSL"
+	DataDirKey  = "DUCKDB_DATA_DIR"
+	StorageKey  = "DUCKDB_STORAGE"
+	BucketKey   = "DUCKDB_S3_BUCKET"
+	EndpointKey = "DUCKDB_S3_ENDPOINT"
+	RegionKey   = "DUCKDB_S3_REGION"
+	PrefixKey   = "DUCKDB_S3_PREFIX"
+	UseSSLKey   = "DUCKDB_S3_USE_SSL"
+	// WriterKey names the writer protocol the container is deployed under (unset: one writer at
+	// a time). The image must run that protocol or refuse to start: the label only says it can.
+	WriterKey = "DUCKDB_WRITER"
 )
+
+// Writer protocols (core.DuckDB.Writer). The image lists the ones it implements in its
+// dev.berth.duckdb.writer label and the agent refuses to start it otherwise.
+const (
+	// WriterHandoff: a new instance shares the volume with the old one and takes the database
+	// over before the old one stops (the app coordinates through files on the volume).
+	WriterHandoff = "handoff-v1"
+	// WriterLease: the database lives in object storage and a lease picks the one writer among
+	// any number of replicas, so nothing stays on a volume and the service may run on every
+	// node. The other instances reach the holder through BERTH_INSTANCE_HOST.
+	WriterLease = "lease-v1"
+)
+
+// MinStopGrace is the stop grace a writer protocol needs to hand the database over.
+const MinStopGrace = 60
 
 // Credential variables the user sets on the service (secret, never platform values).
 const (
@@ -44,11 +61,10 @@ const (
 )
 
 var (
-	handoffCompatibility = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
-	bucketRe             = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
-	regionRe             = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
-	prefixRe             = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_-]{0,63}){0,3}$`)
-	hostRe               = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+	bucketRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	regionRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+	prefixRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_-]{0,63}){0,3}$`)
+	hostRe   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 )
 
 // InvalidError names the offending field (the API maps it to a 422).
@@ -58,9 +74,10 @@ func (e *InvalidError) Error() string { return e.Message }
 
 func invalid(field, msg string) error { return &InvalidError{Field: "duckdb." + field, Message: msg} }
 
-// Normalize validates svc.DuckDB and gives the service what a single-writer database needs:
-// a volume at the mount path (an existing one is reused), stateful recreate deployments and
-// one replica. It runs before the generic service validation, which checks the mount path.
+// Normalize validates svc.DuckDB and gives the service what its writer protocol needs. A single
+// writer gets a volume at the mount path (an existing one is reused), stateful recreate
+// deployments and one replica; the protocols get their structural requirements checked. It runs
+// before the generic service validation, which checks the mount path.
 func Normalize(svc *core.Service) error {
 	d := svc.DuckDB
 	if d == nil {
@@ -72,21 +89,18 @@ func Normalize(svc *core.Service) error {
 	if svc.Source.Type == core.SourceWorker {
 		return invalid("", "Workers keep their data in SQLite or libSQL; DuckDB is for image, Git and compose services")
 	}
-	if d.Handoff != "" && d.Handoff != "evumi-v1" && d.Handoff != LeaseHandoff {
-		return invalid("handoff", "unsupported ownership protocol")
-	}
-	if d.Handoff == LeaseHandoff {
+	switch d.Writer {
+	case "":
+	case WriterLease:
 		return normalizeLease(svc)
-	}
-	if d.Handoff == "evumi-v1" {
-		if !slices.Contains(HandoffImages, svc.Source.Image) || !slices.Equal(svc.Command, AnalyticsCommand) {
-			return invalid("handoff", "evumi-v1 requires a reviewed Evumi object-storage image digest and analytics entrypoint")
+	case WriterHandoff:
+		if !svc.VolumeOverlap || svc.Replicas != 1 || !overlapping(svc) {
+			return invalid("writer", WriterHandoff+" requires volume_overlap, one replica, bluegreen or rolling, an HTTP port, a health check path and at least 60 seconds stop grace")
 		}
-		if !svc.VolumeOverlap || svc.Replicas != 1 || (svc.Strategy != core.StrategyBlueGreen && svc.Strategy != core.StrategyRolling) || svc.Port < 1 || svc.Health.Path != "/_evumi/ready" || svc.StopGrace < 60 {
-			return invalid("handoff", "evumi-v1 requires volume overlap, one replica, bluegreen or rolling, an HTTP port, /_evumi/ready and at least 60 seconds stop grace")
-		}
+	default:
+		return invalid("writer", "writer must be "+WriterHandoff+", "+WriterLease+" or empty (one writer at a time)")
 	}
-	if svc.VolumeOverlap && d.Handoff == "" {
+	if svc.VolumeOverlap && d.Writer == "" {
 		return invalid("", "DuckDB allows one writer, so volume_overlap is not allowed with duckdb")
 	}
 	if d.MountPath == "" {
@@ -117,7 +131,7 @@ func Normalize(svc *core.Service) error {
 		}
 		svc.Volumes = append(svc.Volumes, core.Volume{Name: VolumeName, MountPath: d.MountPath})
 	}
-	if d.Handoff == "evumi-v1" {
+	if d.Writer == WriterHandoff {
 		svc.Stateful, svc.Canary = false, 0
 	} else {
 		svc.Stateful, svc.Replicas, svc.Strategy, svc.Canary = true, 1, core.StrategyRecreate, 0
@@ -125,73 +139,10 @@ func Normalize(svc *core.Service) error {
 	return nil
 }
 
-// HandoffImages are the Evumi image digests reviewed to implement evumi-v1. Previous digests
-// stay valid for existing installations and rollback. 0.2.21 keeps 0.2.12's ownership file and
-// control paths (it adds restart recovery and a wake call), so both its variants are listed: a
-// hand-installed analytics on local storage runs the plain image. 0.2.22 and 0.2.23 keep 0.2.21's
-// evumi-v1 path unchanged (they only also accept a single-label owner host), so a single-node
-// installation can run the latest release before it moves to the lease.
-var HandoffImages = []string{
-	"ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60", // 0.2.10
-	"ghcr.io/evumi/evumi@sha256:ed1f826a8de8420d9878668fbfcf9d606596cf1f0edbabe1f6e6538ccd901a6b", // 0.2.12-object-storage
-	"ghcr.io/evumi/evumi@sha256:58b2cd3ac2031421fe653bc5ba35cac9e104121d01e1bc42180697bc63ce999b", // 0.2.21
-	"ghcr.io/evumi/evumi@sha256:aaac8daeee00151e5583b68b6a2ea53896299264855be61613137cc642df2ee2", // 0.2.21-object-storage
-	"ghcr.io/evumi/evumi@sha256:a07686d70576e582cf26980eaaa3658670cf5605804f0629fba5df40ad32184d", // 0.2.22
-	"ghcr.io/evumi/evumi@sha256:467cd72c33d4671b55dc1744fcc44138573af4448b617ba466307b3f43909eb4", // 0.2.22-object-storage
-	"ghcr.io/evumi/evumi@sha256:910a85413905068a055bcf72780c7d9716fd53dd5b8a2455aa25d869347ba9d2", // 0.2.23
-	"ghcr.io/evumi/evumi@sha256:e8bf8f1f290adbb6915fa4e73757bfffdc95c9d7da93b0b271d40cc23c5365af", // 0.2.23-object-storage
-}
-
-// ReleaseDigests maps Evumi release tags to the digest their release workflow pushed, so an
-// installation that names a tag can be pinned to the reviewed image it already runs. Release
-// tags are pushed once by Evumi's release workflow.
-var ReleaseDigests = map[string]string{
-	"ghcr.io/evumi/evumi:0.2.12-object-storage": "ghcr.io/evumi/evumi@sha256:ed1f826a8de8420d9878668fbfcf9d606596cf1f0edbabe1f6e6538ccd901a6b",
-	"ghcr.io/evumi/evumi:0.2.21":                "ghcr.io/evumi/evumi@sha256:58b2cd3ac2031421fe653bc5ba35cac9e104121d01e1bc42180697bc63ce999b",
-	"ghcr.io/evumi/evumi:0.2.21-object-storage": "ghcr.io/evumi/evumi@sha256:aaac8daeee00151e5583b68b6a2ea53896299264855be61613137cc642df2ee2",
-	"ghcr.io/evumi/evumi:0.2.22":                "ghcr.io/evumi/evumi@sha256:a07686d70576e582cf26980eaaa3658670cf5605804f0629fba5df40ad32184d",
-	"ghcr.io/evumi/evumi:0.2.22-object-storage": "ghcr.io/evumi/evumi@sha256:467cd72c33d4671b55dc1744fcc44138573af4448b617ba466307b3f43909eb4",
-	"ghcr.io/evumi/evumi:0.2.23":                "ghcr.io/evumi/evumi@sha256:910a85413905068a055bcf72780c7d9716fd53dd5b8a2455aa25d869347ba9d2",
-	"ghcr.io/evumi/evumi:0.2.23-object-storage": "ghcr.io/evumi/evumi@sha256:e8bf8f1f290adbb6915fa4e73757bfffdc95c9d7da93b0b271d40cc23c5365af",
-}
-
-// SameRelease reports whether two image references name the same image: equal, or a release
-// tag and the digest it was pushed as (an installation pinned from the tag it ran).
-func SameRelease(a, b string) bool {
-	if a == b {
-		return true
-	}
-	da, oka := ReleaseDigests[a]
-	db, okb := ReleaseDigests[b]
-	return (oka && da == b) || (okb && db == a)
-}
-
-// OwnershipKey selects Evumi's writer lease.
-const OwnershipKey = "EVUMI_OWNERSHIP"
-
-// LeaseHandoff is Evumi's multi-node ownership: a Redis lease picks the one writer among any
-// number of replicas and the databases live in object storage, so the service keeps nothing on
-// a volume and may run on every node (failover and geo routing apply to it).
-const LeaseHandoff = "evumi-lease-v1"
-
-// ReviewedLeaseImages are the Evumi object-storage image digests reviewed to implement
-// LeaseHandoff: holder failover, Redis partitions, the control replica seed and a native
-// migration into the prefix were exercised against each one. Anything else is refused.
-var ReviewedLeaseImages = []string{
-	"ghcr.io/evumi/evumi@sha256:467cd72c33d4671b55dc1744fcc44138573af4448b617ba466307b3f43909eb4", // 0.2.22-object-storage
-	"ghcr.io/evumi/evumi@sha256:e8bf8f1f290adbb6915fa4e73757bfffdc95c9d7da93b0b271d40cc23c5365af", // 0.2.23-object-storage: 0.2.22's server, a rebuilt React SDK
-}
-
-// AnalyticsCommand is the reviewed analytics entrypoint of Evumi images.
-var AnalyticsCommand = []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}
-
 func normalizeLease(svc *core.Service) error {
 	d := svc.DuckDB
-	if !slices.Contains(ReviewedLeaseImages, svc.Source.Image) || !slices.Equal(svc.Command, AnalyticsCommand) {
-		return invalid("handoff", LeaseHandoff+" requires a reviewed multi-node Evumi object-storage image digest and the analytics entrypoint")
-	}
 	if d.Storage != core.DuckDBStorageR2 {
-		return invalid("storage", LeaseHandoff+" keeps the databases in object storage; set storage r2")
+		return invalid("storage", WriterLease+" keeps the databases in object storage; set storage r2")
 	}
 	if err := normalizeR2(d.R2); err != nil {
 		return err
@@ -204,21 +155,21 @@ func normalizeLease(svc *core.Service) error {
 	}
 	// The mount path is scratch space in the container: a volume would pin the service to a node.
 	if len(svc.Volumes) > 0 || svc.VolumeOverlap {
-		return invalid("handoff", LeaseHandoff+" keeps nothing on a volume; remove the service's volumes")
+		return invalid("writer", WriterLease+" keeps nothing on a volume; remove the service's volumes")
 	}
-	if svc.Replicas < 1 || (svc.Strategy != core.StrategyBlueGreen && svc.Strategy != core.StrategyRolling) || svc.Port < 1 || svc.Health.Path != "/_evumi/ready" || svc.StopGrace < 60 {
-		return invalid("handoff", LeaseHandoff+" requires bluegreen or rolling, an HTTP port, /_evumi/ready and at least 60 seconds stop grace")
+	if svc.Replicas < 1 || !overlapping(svc) {
+		return invalid("writer", WriterLease+" requires bluegreen or rolling, an HTTP port, a health check path and at least 60 seconds stop grace")
 	}
-	svc.Stateful, svc.Canary = false, 0
+	// Non-holders forward to the holder, which may run on another node.
+	svc.Stateful, svc.Canary, svc.InstanceAddressing = false, 0, true
 	return nil
 }
 
-// ValidateLeaseSettings is the shared multi-node contract between templates and deployment.
-func ValidateLeaseSettings(vars map[string]string) error {
-	if vars["EVUMI_OWNERSHIP"] != "redis" || !handoffCompatibility.MatchString(vars["EVUMI_HANDOFF_COMPATIBILITY"]) || len(vars["INTERNAL_API_SECRET"]) < 32 || vars["EVUMI_MIGRATION_MODE"] != "" || vars["EVUMI_HANDOFF_HOST"] != "" {
-		return invalid("handoff", "multi-node Evumi needs EVUMI_OWNERSHIP=redis, a compatibility identifier and an internal secret of at least 32 characters, and no migration mode or fixed handoff host")
-	}
-	return nil
+// overlapping reports whether svc deploys the way a writer protocol needs: the new instance is
+// healthy (it reports it once it holds or can reach the database) before the old one stops, and
+// the old one has time to hand over.
+func overlapping(svc *core.Service) bool {
+	return (svc.Strategy == core.StrategyBlueGreen || svc.Strategy == core.StrategyRolling) && svc.Port > 0 && svc.Health.Path != "" && svc.StopGrace >= MinStopGrace
 }
 
 func normalizeR2(r *core.DuckDBR2) error {
@@ -260,21 +211,22 @@ func validEndpoint(e string) bool {
 }
 
 // LeaseUpgrade reports whether next is the one storage change Locked refuses that a migration
-// makes safe: an evumi-v1 or single-writer service moving to LeaseHandoff. Its data must already
+// makes safe: a single-writer or handoff-v1 service moving to lease-v1. Its data must already
 // be in next's bucket and prefix (native migration, or the same R2 settings); the caller
 // confirms that. A single-writer predecessor stops before the first lease writer starts.
 func LeaseUpgrade(cur, next *core.DuckDB) bool {
-	return cur != nil && next != nil && (cur.Handoff == "evumi-v1" || cur.Handoff == "") && next.Handoff == LeaseHandoff && next.Storage == core.DuckDBStorageR2
+	return cur != nil && next != nil && (cur.Writer == "" || cur.Writer == WriterHandoff) && next.Writer == WriterLease && next.Storage == core.DuckDBStorageR2
 }
 
-// Locked reports whether next changes what decides where cur's data lives. Once a service has
+// Locked reports whether next changes what decides where cur's data lives. The writer protocol
+// is not part of it: a deployment under another protocol stops the old writer first. Once a service has
 // deployed, a different mount path, backend, bucket, endpoint or prefix would open an empty
-// database (and Evumi-style apps refuse to switch targets), so the API refuses it.
+// database (and apps that record their target refuse to switch), so the API refuses it.
 func Locked(cur, next *core.DuckDB) bool {
 	if cur == nil {
 		return false
 	}
-	if next == nil || cur.MountPath != next.MountPath || cur.Storage != next.Storage || cur.Handoff != next.Handoff {
+	if next == nil || cur.MountPath != next.MountPath || cur.Storage != next.Storage {
 		return true
 	}
 	if cur.R2 == nil || next.R2 == nil {
@@ -313,11 +265,9 @@ func Env(d *core.DuckDB, env *core.Environment, vars map[string]string) (out map
 	if d == nil {
 		return nil, "", nil
 	}
-	out = map[string]string{DataDirKey: d.MountPath, AnalyticsDataDirKey: d.MountPath, StorageKey: "local"}
-	if d.Handoff != LeaseHandoff && vars[OwnershipKey] != "" {
-		// A project in the middle of the multi-node upgrade has the lease setting; Evumi reads it
-		// before EVUMI_HANDOFF, so a writer not yet on the lease would refuse to start.
-		out[OwnershipKey] = ""
+	out = map[string]string{DataDirKey: d.MountPath, StorageKey: "local"}
+	if d.Writer != "" {
+		out[WriterKey] = d.Writer
 	}
 	if d.Storage != core.DuckDBStorageR2 || d.R2 == nil {
 		return out, "", nil
@@ -358,7 +308,7 @@ func EnvMismatch(out, cur map[string]string) []string {
 			same = orDefault(have, "auto") == want
 		case UseSSLKey:
 			same = (have != "false") == (want != "false")
-		case DataDirKey, AnalyticsDataDirKey:
+		case DataDirKey:
 			same = have != "" && path.Clean(have) == want
 		}
 		if !same {
@@ -392,42 +342,21 @@ func VolumeChanged(cur, next *core.Service) bool {
 	return name(cur) != name(next)
 }
 
-// ValidateHandoff checks the effective image and environment again before any container
-// starts. Rollback images and variable changes must not bypass admission validation.
-func ValidateHandoff(svc *core.Service, image string, vars map[string]string) error {
-	if svc.DuckDB == nil || svc.DuckDB.Handoff == "" {
+// ValidateWriter checks svc's writer protocol again before any container starts, with the
+// deployment's resolved platform variables: settings that changed since the service was saved
+// must not bypass Normalize, and a lease writer needs its bucket in this environment.
+func ValidateWriter(svc *core.Service, vars map[string]string) error {
+	if svc.DuckDB == nil || svc.DuckDB.Writer == "" {
 		return nil
 	}
 	copy := *svc
-	copy.Source.Image = image
+	copy.DuckDB = Clone(svc.DuckDB)
+	copy.Volumes = slices.Clone(svc.Volumes)
 	if err := Normalize(&copy); err != nil {
 		return err
 	}
-	if svc.DuckDB.Handoff == LeaseHandoff {
-		if err := ValidateLeaseSettings(vars); err != nil {
-			return err
-		}
-		if vars[StorageKey] != "s3" {
-			return invalid("handoff", LeaseHandoff+" needs the object storage credentials in this environment")
-		}
-		return nil
-	}
-	if err := ValidateHandoffSettings(vars); err != nil {
-		return err
-	}
-	if vars[AnalyticsDataDirKey] != "" && vars[AnalyticsDataDirKey] != svc.DuckDB.MountPath {
-		return invalid("handoff", "analytics ownership directory must be on the DuckDB data volume")
-	}
-	if vars["EVUMI_HANDOFF_HOST"] != "" {
-		return invalid("handoff", "handoff host must use the container private address discovery")
-	}
-	return nil
-}
-
-// ValidateHandoffSettings shares the ownership contract between templates and deployment.
-func ValidateHandoffSettings(vars map[string]string) error {
-	if vars["EVUMI_HANDOFF"] != "1" || !handoffCompatibility.MatchString(vars["EVUMI_HANDOFF_COMPATIBILITY"]) || len(vars["INTERNAL_API_SECRET"]) < 32 || (vars["EVUMI_HANDOFF_BOOTSTRAP"] != "0" && vars["EVUMI_HANDOFF_BOOTSTRAP"] != "1") {
-		return invalid("handoff", "missing or invalid shared Evumi ownership settings")
+	if svc.DuckDB.Writer == WriterLease && vars[StorageKey] != "s3" {
+		return invalid("writer", WriterLease+" needs the object storage credentials in this environment")
 	}
 	return nil
 }

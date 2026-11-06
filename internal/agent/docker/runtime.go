@@ -384,6 +384,10 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 	if err := imageOrgAllowed(req.GetImage(), imgLabels, org); err != nil {
 		return "", false, err
 	}
+	// Checked again under the image lock: a pull since VerifyImageWriter may have moved the tag.
+	if w := req.GetRequiredWriter(); w != "" && !ListsWriter(imgLabels[WriterLabel], w) {
+		return "", false, fmt.Errorf("the image does not declare the %s DuckDB writer protocol in its %s label", w, WriterLabel)
+	}
 	opts := createOptions(req, r.backendIP, runtime)
 	for i, cp := range append([]int32{req.GetContainerPort()}, req.GetExtraPorts()...) {
 		if i < len(hostPorts) {
@@ -550,6 +554,41 @@ func (r *Runtime) VerifyImageRevision(ctx context.Context, image, expected strin
 		return fmt.Errorf("verify image revision: image revision label does not match expected revision")
 	}
 	return nil
+}
+
+// WriterLabel lists the DuckDB writer protocols an image implements, comma separated.
+const WriterLabel = "dev.berth.duckdb.writer"
+
+// VerifyImageWriter checks that the local image declares the writer protocol in WriterLabel.
+// Like VerifyImageRevision it never echoes the image's metadata.
+func (r *Runtime) VerifyImageWriter(ctx context.Context, image, writer string) error {
+	if writer == "" {
+		return invalid("writer protocol is required")
+	}
+	if err := checkImageRef(image); err != nil {
+		return err
+	}
+	_, labels, found, err := (cliImages{r: r}).inspectImage(ctx, image)
+	if err != nil {
+		return fmt.Errorf("verify image writer: %w", err)
+	}
+	if !found {
+		return fmt.Errorf("verify image writer: image not found")
+	}
+	if !ListsWriter(labels[WriterLabel], writer) {
+		return fmt.Errorf("the image does not declare the %s DuckDB writer protocol in its %s label", writer, WriterLabel)
+	}
+	return nil
+}
+
+// ListsWriter reports whether a WriterLabel value names writer.
+func ListsWriter(label, writer string) bool {
+	for _, w := range strings.Split(label, ",") {
+		if strings.TrimSpace(w) == writer {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runtime) pull(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {

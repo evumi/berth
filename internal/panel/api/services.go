@@ -21,7 +21,6 @@ import (
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
-	"github.com/evumi/berth/internal/panel/templates"
 )
 
 // checkQuota verifies the org stays within its limits once svc exists (replacing the stored
@@ -325,8 +324,14 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if duckdb.Locked(cur.DuckDB, next.DuckDB) || duckdb.VolumeChanged(cur, &next) ||
-		(next.DuckDB != nil && next.DuckDB.Handoff != "" && (cur.DuckDB == nil || cur.DuckDB.Handoff == "")) {
+	var confirm struct {
+		Migrated bool `json:"confirm_migrated"`
+	}
+	_ = json.Unmarshal(body, &confirm)
+	// Moving to lease-v1 moves the data to the bucket; the caller confirms it is already there
+	// (the app migrated it, or it was in this bucket and prefix before).
+	leaseUpgrade := confirm.Migrated && duckdb.LeaseUpgrade(cur.DuckDB, next.DuckDB)
+	if !leaseUpgrade && (duckdb.Locked(cur.DuckDB, next.DuckDB) || duckdb.VolumeChanged(cur, &next)) {
 		deployed, err := hasDeployments(ctx, os, cur)
 		if err != nil {
 			s.writeError(w, r, err)
@@ -378,6 +383,13 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	if !sameBuild(cur.Build, next.Build) {
 		changes["build"] = map[string]any{"old": cur.Build, "new": next.Build}
 	}
+	if !reflect.DeepEqual(next.DuckDB, cur.DuckDB) {
+		// where the database lives and who may write it
+		changes["duckdb"] = map[string]any{"old": cur.DuckDB, "new": next.DuckDB, "confirm_migrated": leaseUpgrade}
+	}
+	if next.InstanceAddressing != cur.InstanceAddressing {
+		changes["instance_addressing"] = map[string]any{"old": cur.InstanceAddressing, "new": next.InstanceAddressing}
+	}
 	if next.ProductionDeploy != cur.ProductionDeploy {
 		changes["production_deploy"] = map[string]any{"old": cur.ProductionDeploy, "new": next.ProductionDeploy}
 	}
@@ -391,20 +403,16 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 // checkDuckDBAdded refuses DuckDB on a deployed service unless it keeps the database where the
 // service already opens it: the mount path is an existing volume, and in every environment the
 // variables Berth sets (they win over the service's own) equal the current ones. Without that a
-// running app would move to an empty database. Evumi has its own adoption, which also knows its
-// defaults and writer protocol.
+// running app would move to an empty database.
 func (s *server) checkDuckDBAdded(ctx context.Context, os store.OrgStore, cur, next *core.Service) error {
 	deployed, err := hasDeployments(ctx, os, cur)
 	if err != nil || !deployed {
 		return err
 	}
-	if next.Source.Type == core.SourceImage && templates.EvumiImage(next.Source.Image) {
-		return invalid("duckdb", "this Evumi service has deployed: adopt it from the Evumi card in its settings, which keeps its data where it is")
-	}
 	if len(next.Volumes) != len(cur.Volumes) {
 		return invalid("duckdb.mount_path", "the service has deployed and no volume is mounted at this path: a new volume would open an empty database. Set the mount path to the volume that holds the database")
 	}
-	rs, ok := s.d.Secrets.(templates.SettingsResolver)
+	rs, ok := s.d.Secrets.(settingsResolver)
 	if !ok {
 		return unavailable("reading service settings")
 	}
@@ -433,7 +441,7 @@ func (s *server) checkDuckDBAdded(ctx context.Context, os store.OrgStore, cur, n
 		if err != nil {
 			return err
 		}
-		if vars[duckdb.DataDirKey] == "" && vars[duckdb.AnalyticsDataDirKey] == "" {
+		if vars[duckdb.DataDirKey] == "" {
 			return invalid("duckdb.mount_path", "the service has deployed and does not set "+duckdb.DataDirKey+" in "+envs[i].Name+", so Berth cannot tell its database is at this path. Set it to the mount path first")
 		}
 		if keys := duckdb.EnvMismatch(out, vars); len(keys) > 0 {
@@ -441,6 +449,11 @@ func (s *server) checkDuckDBAdded(ctx context.Context, os store.OrgStore, cur, n
 		}
 	}
 	return nil
+}
+
+// settingsResolver reads the storage settings a service sees (*secrets.Box).
+type settingsResolver interface {
+	ResolveSettings(ctx context.Context, os store.OrgStore, envID, serviceID string) (map[string]string, error)
 }
 
 // hasDeployments reports whether svc was ever deployed in any environment of its project.

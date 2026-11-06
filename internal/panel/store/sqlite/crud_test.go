@@ -240,11 +240,11 @@ func TestServices(t *testing.T) {
 	dup.ID = ""
 	isErr(t, os.CreateService(ctx, &dup), core.ErrConflict)
 
-	got.Name, got.Replicas, got.Source.GitHubRepoID = "database", 1, 43
-	got.DuckDB = &core.DuckDB{MountPath: "/data/duckdb", Storage: core.DuckDBStorageR2, Handoff: "evumi-v1",
+	got.Name, got.Replicas, got.Source.GitHubRepoID, got.InstanceAddressing = "database", 1, 43, true
+	got.DuckDB = &core.DuckDB{MountPath: "/data/duckdb", Storage: core.DuckDBStorageR2, Writer: "handoff-v1",
 		R2: &core.DuckDBR2{Bucket: "bkt", Endpoint: "acct.r2.cloudflarestorage.com", Region: "auto", Prefix: "app"}}
 	must(t, os.UpdateService(ctx, got))
-	if updated, _ := os.Service(ctx, s.ID); updated.DuckDB == nil || updated.DuckDB.R2 == nil || updated.DuckDB.R2.Prefix != "app" || updated.DuckDB.Handoff != "evumi-v1" {
+	if updated, _ := os.Service(ctx, s.ID); updated.DuckDB == nil || updated.DuckDB.R2 == nil || updated.DuckDB.R2.Prefix != "app" || updated.DuckDB.Writer != "handoff-v1" || !updated.InstanceAddressing {
 		t.Fatalf("duckdb update %+v", updated.DuckDB)
 	}
 	byRepo, _ := os.ServicesByRepo(ctx, 43)

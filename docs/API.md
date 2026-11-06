@@ -265,12 +265,14 @@ Service body rules:
   `meta.changes.volume_overlap: {old, new}`.
 - `duckdb` (default `null`): an embedded DuckDB database the service opens (image, Git and
   compose services; database services and Workers get 422 `duckdb`). Body
-  `{mount_path?, storage?: "local" | "r2", r2?: {bucket, endpoint, region?, prefix}}`.
+  `{mount_path?, storage?: "local" | "r2", r2?: {bucket, endpoint, region?, prefix}, writer?}`.
   `mount_path` defaults to `/data/duckdb`; a volume already mounted there is reused, otherwise a
-  volume named `duckdb` is added. The service becomes `stateful` (`recreate`, `replicas` 1) and
-  `volume_overlap` is refused, because DuckDB allows one writer. `endpoint` is a host with an
+  volume named `duckdb` is added. Without `writer` the service becomes `stateful` (`recreate`,
+  `replicas` 1) and `volume_overlap` is refused, because DuckDB allows one writer. `writer`
+  names a writer protocol the image declares in its `dev.berth.duckdb.writer` label
+  (comma-separated); see "DuckDB writer protocols" below. Other values are 422 `writer`. `endpoint` is a host with an
   optional port and no scheme (`ACCOUNT_ID.r2.cloudflarestorage.com`), `region` defaults to
-  `auto`, `prefix` is at most 160 characters in up to four segments of letters, digits, underscore or hyphen. Every deployment gets `DUCKDB_DATA_DIR`, `ANALYTICS_DATA_DIR` and
+  `auto`, `prefix` is at most 160 characters in up to four segments of letters, digits, underscore or hyphen. Every deployment gets `DUCKDB_DATA_DIR` and
   `DUCKDB_STORAGE` (`local` or `s3`); with `r2` also `DUCKDB_S3_BUCKET`, `DUCKDB_S3_ENDPOINT`,
   `DUCKDB_S3_REGION`, `DUCKDB_S3_USE_SSL=true` and `DUCKDB_S3_PREFIX` =
   `<prefix>/production` or `<prefix>/preview-<environment id>`. These platform values replace
@@ -279,12 +281,19 @@ Service body rules:
   them fails, and a preview without them uses a local database in its own volume. Once the
   service has a deployment in any environment, a PATCH that changes the backing volume name, `mount_path`, `storage`,
   `bucket`, `endpoint` or `prefix`, or removes `duckdb`, is 422 `duckdb` (the app would open
-  an empty database); `region` can still change. Local DuckDB volumes have no Berth backups.
+  an empty database); `region` and `writer` can still change. The one exception is moving a
+  `""` or `handoff-v1` database to `lease-v1` on R2 with `"confirm_migrated": true` in the same
+  PATCH body: the caller confirms the application already moved the data to that bucket and
+  prefix, and the body drops the service's volumes. The change is audited with
+  `meta.changes.duckdb: {old, new, confirm_migrated}`. Local DuckDB volumes have no Berth backups.
   Adding `duckdb` to a service that already has a deployment is 422 `duckdb` when it would
-  move the data: on a `ghcr.io/evumi/evumi` image (use the Evumi adoption below instead), when
-  no volume is mounted at `mount_path` yet, when neither `DUCKDB_DATA_DIR` nor
-  `ANALYTICS_DATA_DIR` is set, or when any value Berth injects differs from the one the service
-  runs with now. The error names the key, never its value.
+  move the data: when no volume is mounted at `mount_path` yet, when `DUCKDB_DATA_DIR` is not
+  set, or when any value Berth injects differs from the one the service runs with now. The
+  error names the key, never its value.
+- `instance_addressing` (default `false`; non-database services, else 422): every instance gets
+  its own address, reachable from every node of the environment, in `BERTH_INSTANCE_HOST`
+  (a platform value that replaces a variable of that name). `writer: "lease-v1"` sets it.
+  Audited as `meta.changes.instance_addressing: {old, new}`.
 - PATCH merges the body onto the stored service: absent fields keep their value, including
   fields nested in `source`, `health` and `resources`; send `""` to clear a string such as
   `health.path` or `source.subdir`. Arrays are replaced, so `command: []` clears the command.
@@ -999,10 +1008,6 @@ they were). A browser already signed in as a member keeps that login.
 |---|---|---|
 | GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped |
 | POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
-| GET | `/orgs/{org}/projects/{project}/template/upgrade` | `{release?: {version, app_image, analytics_image}, steps: [{id: variables\|app-seed\|app-spread\|analytics\|redis, state: done\|next\|pending\|blocked, optional?: true, reason?: no_reviewed_release\|deploying\|needs_migration\|deploy_failed}], next, missing_variables: [keys], analytics_storage: local\|r2}` for the Evumi multi-node upgrade (ARCHITECTURE §16a). `redis` raises the project's managed Redis (`evumi-redis`, or its only one) to three members; it is `optional`: it can run whenever its state is `next`, in any order, and never blocks the other steps or `next`; it is done at once when Evumi uses another Redis. 404 when the project has no Evumi installation. Never returns values |
-| POST | `/orgs/{org}/projects/{project}/template/upgrade` | owner (session only): `{step, dry_run?, variables?: {KEY: value}, analytics?: {bucket, endpoint, region, prefix, confirm_migrated}}` → `{upgrade, change: {step, service_id?, image?, replicas?, strategy?, remove_volumes?, storage?, add_variables?, copy_variables?: {target: source}, deployment_id?}}`. 409 when no release is reviewed, `step` is neither `next` nor an optional step in state `next`, or (`app-seed`, `app-spread`, `analytics`) an online node's agent is disconnected or lacks per-instance proxies (Berth before v0.0.70; the message gives only their count, since nodes are platform-wide), or (`app-spread`, `analytics`) the service does not see `EVUMI_OWNERSHIP=redis`, or (`analytics`) it lacks a valid `EVUMI_HANDOFF_COMPATIBILITY`, an `INTERNAL_API_SECRET` of at least 32 characters, or has `EVUMI_MIGRATION_MODE`/`EVUMI_HANDOFF_HOST` (the message names keys, never values); 422 for a variable that is already set (add-only), an invalid bucket/endpoint, or `analytics` on a local DuckDB without `confirm_migrated`. Runs in one transaction and enqueues the service's deployment; `variables` adds the `EVUMI_S3_*` keys, and `app-seed` (one replica, recreate) adds `EVUMI_OWNERSHIP=redis` with the app's first lease deployment, after which an app deployment on an image outside `duckdb.InstanceAliasImages` fails, as does a volume-less app on one of those images without `EVUMI_OWNERSHIP=redis`; the audit record (`template.upgrade`) holds keys only |
-| GET | `/orgs/{org}/projects/{project}/evumi/adoption` | `{state: identified\|pending\|blocked, reasons: [{code, service_id?, key?}], app_service_id?, analytics_service_id?, protocol?: single\|evumi-v1\|lease, storage?: local\|r2, mount_path?, volume?, changes: [mark_app\|configure_duckdb\|strategy_recreate\|one_replica\|volume_overlap_off\|stateful\|pin_image\|health_ready\|stop_grace_60\|handoff_bootstrap]}` for an Evumi installed as plain image services (no `duckdb`, no `integration`). Analytics is the one `ghcr.io/evumi/evumi` service running the analytics entrypoint; the app is the other Evumi service, and its `ANALYTICS_URL` must name analytics. The data path is read from the analytics service's production `ANALYTICS_DATA_DIR` and must equal one volume's mount path exactly; the write protocol comes from `EVUMI_HANDOFF`/`EVUMI_OWNERSHIP`; `EVUMI_HANDOFF=1` (evumi-v1) needs a reviewed release (`duckdb.HandoffImages`; a release tag in `duckdb.ReleaseDigests` is pinned to the digest it was pushed as), volume overlap with one replica, and `EVUMI_HANDOFF`, `EVUMI_HANDOFF_COMPATIBILITY`, `INTERNAL_API_SECRET` (and `EVUMI_HANDOFF_BOOTSTRAP` when set) as valid project-wide production variables that neither analytics nor (for the secret and compatibility) the app overrides; object storage needs a `DUCKDB_S3_PREFIX` ending in `/production`. Anything missing, ambiguous, or that the configuration would change gives `blocked` with codes (templates/evumi_adopt.go); `key` names a variable, never its value. `identified` once both services are configured. Never returns values |
-| POST | `/orgs/{org}/projects/{project}/evumi/adoption` | owner (session only): `{app_service_id, analytics_service_id, changes}` exactly as GET returned them → the new state. 409 unless the state is `pending` and still matches (checked again under the service-update lock). Writes `integration=evumi` on the app and the detected `duckdb` (same volume, path, storage and protocol; recreate, 1 replica) on analytics in one transaction, deploys nothing, changes no volume and replaces no variable. For evumi-v1 it may also pin the release tag, set the health path to `/_evumi/ready` and stop grace to 60 s, and add the project variable `EVUMI_HANDOFF_BOOTSTRAP=0` when it is unset (Evumi reads unset as 0; deployment requires it). Audit `evumi.adopt` holds ids, protocol, storage, path, volume, changes and added variable keys only |
 
 A compose entry's `databases` (ARCHITECTURE "Template databases") replaces the single legacy
 `database`: each entry is `new` (installed and owned by this install, the only mode `database`
@@ -2364,7 +2369,6 @@ change port or scale beyond one replica. Environment variables, resource budgets
 logs use existing APIs. Publishing is recreate and may briefly interrupt service. Production
 promotion keeps the same image but uses production variables and its independent named volume.
 
-The Evumi template currently accepts reviewed `EVUMI_VERSION=0.2.12`, which is also its default. Its base and `-object-storage` images are pinned by published digest; other versions require a compatibility review and catalog update. Existing deployments are not automatically upgraded.
 ## Node cleanup (platform admins)
 
 All paths below are relative to `/api/v1`. They require a platform administrator and the usual
@@ -2462,32 +2466,43 @@ be GitHub-hosted. Old attempts, terminal/inactive builds, moved preview heads an
 deployments conflict; an identical accepted artifact/attempt is idempotent. The callback only
 registers an artifact; it cannot select an org, environment, service, credential or deployment.
 
-### Explicit DuckDB ownership handoff
+### DuckDB writer protocols
 
-`duckdb.handoff: "evumi-v1"` admits only the reviewed
-`ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60` analytics entrypoint
-`["bun","--smol","run","apps/analytics/src/index.ts"]`. It requires one replica,
-`volume_overlap: true`, strategy `bluegreen` or `rolling`, health path
-`/_evumi/ready`, and `stop_grace_seconds >= 60`. Other protocol values fail 422.
-The JSON DuckDB column persists this optional field; existing rows require no migration.
-Without this field the ordinary single-writer recreate rules remain unchanged.
+`duckdb.writer` lets a deployment overlap old and new containers while DuckDB keeps one
+writer. Berth knows protocols, not applications; the image opts in with the label
+`dev.berth.duckdb.writer` listing the protocols it implements (for example
+`LABEL dev.berth.duckdb.writer="handoff-v1,lease-v1"`).
 
-Before starting a container, deployment revalidates the actual image (including rollback),
-shared `EVUMI_HANDOFF=1`, a valid `EVUMI_HANDOFF_COMPATIBILITY`, bootstrap `0` or `1`,
-and an internal secret of at least 32 characters. Explicit advertised-host overrides are
-refused. Previous running images must match the reviewed image; legacy writers require an
-offline migration. The ownership protocol cannot be changed after deployment, just like
-storage identity. The API never initializes or clears an ownership record.
+| `writer` | Service requirements |
+|---|---|
+| absent | stateful, one replica, `recreate`, no `volume_overlap` |
+| `handoff-v1` | one replica, `volume_overlap: true`, `bluegreen` or `rolling`, a `port`, `health.path`, `stop_grace_seconds >= 60` |
+| `lease-v1` | `storage: "r2"`, no volumes, `replicas >= 1`, `bluegreen` or `rolling`, a `port`, `health.path`, `stop_grace_seconds >= 60`; sets `instance_addressing` |
 
-The protocol closes the old runtime before granting ownership to the candidate; cleanup
-uncertainty fences storage and crashes require operator recovery, without expiring leases.
-Bootstrap `1` is only for a fresh empty installation with no legacy writer; change the
-project-production value to `0` after initial ownership is established. Keep shared settings
-in project-production scope, not service overrides. Previews require their own explicit
-settings and secrets; R2 preview prefixes and production storage locks remain enforced.
-Readiness includes a previously active forwarding standby, so it is not a remote-owner
-availability guarantee. Deadlines, hard crashes and schema-incompatible releases can cause
-503 or fail closed; no automatic recovery may start a second database writer.
+Violations are 422 `writer` (or `storage`). The rules are checked again at deploy time, and a
+`lease-v1` deployment also needs `DUCKDB_STORAGE=s3` in that environment (bucket credentials
+present), so a preview without them fails instead of writing to a local disk.
+
+Before starting each container the agent reads the image's label and refuses an image that does
+not list the protocol; the check covers pulled and Berth-built images and rollbacks, and is
+repeated on the image the container is created from. A node whose agent does not advertise the
+check (older than this contract) is never sent such a container: the deployment fails with
+"upgrade this node agent". The protocol is recorded on the deployment. An overlapping
+deployment runs next to running instances only when their deployments recorded the same
+protocol; otherwise it stops them first (`recreate`), with a line in the deployment log. A
+matching image is not enough: the label says the image can run the protocol, not that the old
+container did. So attaching a writer to a running service stops it once; later deployments
+hand over. Berth sets `DUCKDB_WRITER` to the protocol (unset without one); the application must
+run that protocol or refuse to start.
+
+Evumi 0.2.10 to 0.2.23 digests reviewed before the label existed (`internal/panel/duckdb/legacy.go`,
+a frozen list) keep deploying as before: with the analytics entrypoint they count as declaring
+their protocol, and the releases that read their address from `EVUMI_HANDOFF_HOST` get it next
+to `BERTH_INSTANCE_HOST`. Every other image needs the label. The application implements the
+protocol itself: with `handoff-v1` the old instance closes the database before the new one
+opens it and the new one is healthy only once it holds it; with `lease-v1` a lease (in the
+application's own store, such as Redis) decides the holder and the others forward to it at
+`BERTH_INSTANCE_HOST`. Berth never takes ownership on the application's behalf.
 
 ## Optional WAF
 

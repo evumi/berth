@@ -273,6 +273,8 @@ export interface Service {
   volume_overlap?: boolean
   /** Embedded DuckDB database the service opens (one writer: stateful, 1 replica). */
   duckdb?: DuckDB | null
+  /** Every instance gets its own address, set in BERTH_INSTANCE_HOST (lease writers reach peers). */
+  instance_addressing?: boolean
   /** Set when an integration manages the service ("evumi"). */
   integration?: 'evumi'
   /** The project's D2 database (libSQL): it can run a primary plus replicas. */
@@ -291,11 +293,14 @@ export interface DuckDBR2 {
   prefix: string
 }
 
+export type DuckDBWriter = 'handoff-v1' | 'lease-v1'
+
 /** Mount path, storage, bucket, endpoint and prefix are fixed once the service has deployed. */
 export interface DuckDB {
-  /** Explicit reviewed ownership protocol: close-before-open on a volume (evumi-v1) or a Redis
-   * writer lease with DuckDB in object storage (evumi-lease-v1, several replicas). */
-  handoff?: 'evumi-v1' | 'evumi-lease-v1'
+  /** Writer protocol the image declares in its dev.berth.duckdb.writer label: close-before-open
+   * on a volume (handoff-v1) or a writer lease with DuckDB in object storage (lease-v1, several
+   * replicas). Absent: one writer at a time, deploys stop the old copy first. */
+  writer?: DuckDBWriter
   mount_path: string
   storage: DuckDBStorage
   r2?: DuckDBR2
@@ -344,8 +349,15 @@ export type CreateServiceInput = Partial<
     | 'stateful'
     | 'volume_overlap'
     | 'duckdb'
+    | 'instance_addressing'
   >
-> & { name: string; source: Source; health?: Partial<HealthCheck> }
+> & {
+  name: string
+  source: Source
+  health?: Partial<HealthCheck>
+  /** PATCH only: moving DuckDB to lease-v1 in object storage; the data is already in the bucket. */
+  confirm_migrated?: boolean
+}
 
 export type DeployStatus =
   | 'dispatching'
@@ -770,83 +782,6 @@ export interface Template {
   source?: 'builtin' | 'remote'
   /** Source commit of the remote catalog the template came from. */
   commit?: string
-}
-
-export type EvumiUpgradeStepId = 'redis' | 'variables' | 'app-seed' | 'app-spread' | 'analytics'
-
-export interface EvumiUpgradeStep {
-  id: EvumiUpgradeStepId
-  state: 'done' | 'next' | 'pending' | 'blocked'
-  reason?: 'no_reviewed_release' | 'deploying' | 'needs_migration' | 'deploy_failed'
-  /** Runs whenever it is `next`; nothing waits for it. */
-  optional?: boolean
-}
-
-/** GET /projects/{p}/template/upgrade: the Evumi multi-node upgrade. Never holds values. */
-export interface EvumiUpgrade {
-  release?: { version: string; app_image: string; analytics_image: string }
-  steps: EvumiUpgradeStep[]
-  /** The step that can run now; empty when none can. */
-  next: EvumiUpgradeStepId | ''
-  missing_variables: string[]
-  analytics_storage: DuckDBStorage
-}
-
-export interface EvumiUpgradeChange {
-  step: EvumiUpgradeStepId
-  service_id?: string
-  image?: string
-  replicas?: number
-  strategy?: string
-  remove_volumes?: string[]
-  storage?: DuckDBStorage
-  add_variables?: string[]
-  copy_variables?: Record<string, string>
-  deployment_id?: string
-}
-
-export interface EvumiUpgradeRequest {
-  step: EvumiUpgradeStepId
-  dry_run?: boolean
-  variables?: Record<string, string>
-  analytics?: { bucket: string; endpoint: string; region: string; prefix: string; confirm_migrated: boolean }
-}
-
-export type EvumiAdoptionReasonCode =
-  | 'no_production' | 'analytics_missing' | 'analytics_ambiguous' | 'app_missing' | 'app_ambiguous'
-  | 'integration_conflict' | 'app_not_linked' | 'analytics_not_live' | 'analytics_deploying'
-  | 'lease_unmanaged' | 'migration_mode' | 'handoff_host_set' | 'data_dir_unset' | 'data_dir_invalid'
-  | 'data_dir_in_subdirectory' | 'data_not_on_volume' | 'storage_unknown' | 's3_incomplete'
-  | 's3_prefix_layout' | 's3_insecure' | 's3_credentials_missing' | 's3_settings'
-  | 'handoff_requirements' | 'handoff_settings_scope' | 'handoff_settings_invalid' | 'handoff_image_unreviewed'
-  | 'env_mismatch'
-
-export type EvumiAdoptionChange =
-  | 'mark_app' | 'configure_duckdb' | 'strategy_recreate' | 'one_replica' | 'volume_overlap_off' | 'stateful'
-  | 'pin_image' | 'health_ready' | 'stop_grace_60' | 'handoff_bootstrap'
-
-/**
- * GET /projects/{p}/evumi/adoption: whether a hand-installed Evumi (plain image services) is
- * recognized. Never holds values; `key` names a variable, never its content.
- */
-export interface EvumiAdoption {
-  state: 'identified' | 'pending' | 'blocked'
-  reasons: { code: EvumiAdoptionReasonCode; service_id?: string; key?: string }[]
-  app_service_id?: string
-  analytics_service_id?: string
-  /** The write protocol analytics runs now. */
-  protocol?: 'single' | 'evumi-v1' | 'lease'
-  storage?: DuckDBStorage
-  mount_path?: string
-  volume?: string
-  changes: EvumiAdoptionChange[]
-}
-
-/** POST body: what the owner reviewed; 409 when the installation no longer matches it. */
-export interface EvumiAdoptionRequest {
-  app_service_id: string
-  analytics_service_id: string
-  changes: EvumiAdoptionChange[]
 }
 
 export interface TemplateDatabase {

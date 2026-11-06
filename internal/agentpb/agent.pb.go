@@ -717,8 +717,11 @@ type Hello struct {
 	// Understands ProxiedService.instance: keeps each instance alias in its own env proxy
 	// container. False (older agents): the panel sends them no instance aliases.
 	InstanceProxies bool `protobuf:"varint,69,opt,name=instance_proxies,json=instanceProxies,proto3" json:"instance_proxies,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Checks the image's dev.berth.duckdb.writer label for RunContainer.required_writer and runs
+	// the verified image ID. False (older agents): the panel refuses DuckDB writer containers.
+	DuckdbWriterCheck bool `protobuf:"varint,70,opt,name=duckdb_writer_check,json=duckdbWriterCheck,proto3" json:"duckdb_writer_check,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1062,6 +1065,13 @@ func (x *Hello) GetControlSwitchError() string {
 func (x *Hello) GetInstanceProxies() bool {
 	if x != nil {
 		return x.InstanceProxies
+	}
+	return false
+}
+
+func (x *Hello) GetDuckdbWriterCheck() bool {
+	if x != nil {
+		return x.DuckdbWriterCheck
 	}
 	return false
 }
@@ -2742,8 +2752,10 @@ type RunContainerResult struct {
 	ExternalHostPorts []int32 `protobuf:"varint,3,rep,packed,name=external_host_ports,json=externalHostPorts,proto3" json:"external_host_ports,omitempty"`
 	// host:port of each RunContainer.extra_ports entry, in the same order.
 	ExtraBackendAddrs []string `protobuf:"bytes,4,rep,name=extra_backend_addrs,json=extraBackendAddrs,proto3" json:"extra_backend_addrs,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Set only after the image label listed RunContainer.required_writer.
+	VerifiedWriter string `protobuf:"bytes,5,opt,name=verified_writer,json=verifiedWriter,proto3" json:"verified_writer,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RunContainerResult) Reset() {
@@ -2802,6 +2814,13 @@ func (x *RunContainerResult) GetExtraBackendAddrs() []string {
 		return x.ExtraBackendAddrs
 	}
 	return nil
+}
+
+func (x *RunContainerResult) GetVerifiedWriter() string {
+	if x != nil {
+		return x.VerifiedWriter
+	}
+	return ""
 }
 
 type BuildResult struct {
@@ -5771,9 +5790,14 @@ type RunContainer struct {
 	// a host port the agent picks once (a D2 member's replication port, which other nodes reach
 	// through their environment proxies). Needs container_port. Older agents publish none and
 	// return no extra_backend_addrs.
-	ExtraPorts    []int32 `protobuf:"varint,24,rep,packed,name=extra_ports,json=extraPorts,proto3" json:"extra_ports,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ExtraPorts []int32 `protobuf:"varint,24,rep,packed,name=extra_ports,json=extraPorts,proto3" json:"extra_ports,omitempty"`
+	// required_writer: the DuckDB writer protocol (handoff-v1, lease-v1) the service runs. The
+	// agent starts the container only if the image's dev.berth.duckdb.writer label lists it, and
+	// then echoes it in RunContainerResult.verified_writer. Older agents ignore it and echo
+	// nothing, which the panel treats as a refusal.
+	RequiredWriter string `protobuf:"bytes,25,opt,name=required_writer,json=requiredWriter,proto3" json:"required_writer,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RunContainer) Reset() {
@@ -5972,6 +5996,13 @@ func (x *RunContainer) GetExtraPorts() []int32 {
 		return x.ExtraPorts
 	}
 	return nil
+}
+
+func (x *RunContainer) GetRequiredWriter() string {
+	if x != nil {
+		return x.RequiredWriter
+	}
+	return ""
 }
 
 type ContainerFile struct {
@@ -10711,7 +10742,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\vexec_output\x18\x06 \x01(\v2\x1a.berth.agent.v1.ExecOutputH\x00R\n" +
 	"execOutput\x12(\n" +
 	"\x0fwaf_events_json\x18\a \x01(\fH\x00R\rwafEventsJsonB\x05\n" +
-	"\x03msg\"\xe5\r\n" +
+	"\x03msg\"\x95\x0e\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -10765,7 +10796,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x11mesh_control_addr\x18B \x01(\tR\x0fmeshControlAddr\x12*\n" +
 	"\x11control_dial_addr\x18C \x01(\tR\x0fcontrolDialAddr\x120\n" +
 	"\x14control_switch_error\x18D \x01(\tR\x12controlSwitchError\x12)\n" +
-	"\x10instance_proxies\x18E \x01(\bR\x0finstanceProxies\"s\n" +
+	"\x10instance_proxies\x18E \x01(\bR\x0finstanceProxies\x12.\n" +
+	"\x13duckdb_writer_check\x18F \x01(\bR\x11duckdbWriterCheck\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -10933,12 +10965,13 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x03 \x01(\tR\tcreatedAt\"/\n" +
 	"\x13RemoveVolumesResult\x12\x18\n" +
-	"\aremoved\x18\x01 \x03(\tR\aremoved\"\xba\x01\n" +
+	"\aremoved\x18\x01 \x03(\tR\aremoved\"\xe3\x01\n" +
 	"\x12RunContainerResult\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12!\n" +
 	"\fbackend_addr\x18\x02 \x01(\tR\vbackendAddr\x12.\n" +
 	"\x13external_host_ports\x18\x03 \x03(\x05R\x11externalHostPorts\x12.\n" +
-	"\x13extra_backend_addrs\x18\x04 \x03(\tR\x11extraBackendAddrs\"\x83\x03\n" +
+	"\x13extra_backend_addrs\x18\x04 \x03(\tR\x11extraBackendAddrs\x12'\n" +
+	"\x0fverified_writer\x18\x05 \x01(\tR\x0everifiedWriter\"\x83\x03\n" +
 	"\vBuildResult\x12\x14\n" +
 	"\x05image\x18\x01 \x01(\tR\x05image\x12\x1d\n" +
 	"\n" +
@@ -11193,7 +11226,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06labels\x18\x02 \x03(\v2).berth.agent.v1.EnsureNetwork.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xaf\b\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd8\b\n" +
 	"\fRunContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12\x14\n" +
@@ -11222,7 +11255,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05files\x18\x16 \x03(\v2\x1d.berth.agent.v1.ContainerFileR\x05files\x12!\n" +
 	"\fexec_command\x18\x17 \x01(\bR\vexecCommand\x12\x1f\n" +
 	"\vextra_ports\x18\x18 \x03(\x05R\n" +
-	"extraPorts\x1a6\n" +
+	"extraPorts\x12'\n" +
+	"\x0frequired_writer\x18\x19 \x01(\tR\x0erequiredWriter\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a9\n" +

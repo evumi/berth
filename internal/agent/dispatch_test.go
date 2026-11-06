@@ -394,3 +394,54 @@ func TestNodeMetrics(t *testing.T) {
 		t.Fatalf("cpu %d want %d", s.cpuUsedMilli, want)
 	}
 }
+
+type writerRuntime struct {
+	*fakeRuntime
+	image, writer string
+	err           error
+}
+
+func (r *writerRuntime) VerifyImageWriter(_ context.Context, image, writer string) error {
+	r.image, r.writer = image, writer
+	return r.err
+}
+
+func TestRunRequiredWriter(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		writer      string
+		unsupported bool
+		verifyError error
+		wantOK      bool
+		wantRun     bool
+	}{
+		{name: "no writer on a legacy runtime", unsupported: true, wantOK: true, wantRun: true},
+		{name: "unsupported verification", writer: "lease-v1", unsupported: true},
+		{name: "verified", writer: "lease-v1", wantOK: true, wantRun: true},
+		{name: "refused", writer: "handoff-v1", verifyError: errorString("no label")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			base := &fakeRuntime{}
+			d := newTestDispatcher(t, base, newSink())
+			rt := &writerRuntime{fakeRuntime: base, err: tt.verifyError}
+			if !tt.unsupported {
+				d.rt = rt
+			}
+			msg := runMsg("w", "i1")
+			msg.GetRun().RequiredWriter = tt.writer
+			result := d.run(t.Context(), "w", msg)
+			if result.GetOk() != tt.wantOK || (base.runs.Load() > 0) != tt.wantRun {
+				t.Fatalf("result=%v runs=%d", result, base.runs.Load())
+			}
+			if tt.wantOK && result.GetRun().GetVerifiedWriter() != tt.writer {
+				t.Fatalf("verified writer %q", result.GetRun().GetVerifiedWriter())
+			}
+			if !tt.unsupported && tt.writer != "" && (rt.image != "x" || rt.writer != tt.writer) {
+				t.Fatalf("verified %q %q", rt.image, rt.writer)
+			}
+			if strings.Contains(result.GetError(), "correct-horse") {
+				t.Fatal("env leaked")
+			}
+		})
+	}
+}

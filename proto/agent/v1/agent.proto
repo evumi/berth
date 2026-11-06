@@ -154,6 +154,9 @@ message Hello {
   // Understands ProxiedService.instance: keeps each instance alias in its own env proxy
   // container. False (older agents): the panel sends them no instance aliases.
   bool instance_proxies = 69;
+  // Checks the image's dev.berth.duckdb.writer label for RunContainer.required_writer and runs
+  // the verified image ID. False (older agents): the panel refuses DuckDB writer containers.
+  bool duckdb_writer_check = 70;
 }
 
 message RunningJob {
@@ -355,6 +358,8 @@ message RunContainerResult {
   repeated int32 external_host_ports = 3;
   // host:port of each RunContainer.extra_ports entry, in the same order.
   repeated string extra_backend_addrs = 4;
+  // Set only after the image label listed RunContainer.required_writer.
+  string verified_writer = 5;
 }
 
 message BuildResult {
@@ -761,6 +766,11 @@ message RunContainer {
   // through their environment proxies). Needs container_port. Older agents publish none and
   // return no extra_backend_addrs.
   repeated int32 extra_ports = 24;
+  // required_writer: the DuckDB writer protocol (handoff-v1, lease-v1) the service runs. The
+  // agent starts the container only if the image's dev.berth.duckdb.writer label lists it, and
+  // then echoes it in RunContainerResult.verified_writer. Older agents ignore it and echo
+  // nothing, which the panel treats as a refusal.
+  string required_writer = 25;
 }
 message ContainerFile {
   string path = 1;     // absolute path inside the container

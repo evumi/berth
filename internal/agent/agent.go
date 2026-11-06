@@ -792,7 +792,13 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		ContainerRecovery:       supportsRecovery(a.rt),
 		RuntimeHealthRecovery:   supportsRecovery(a.rt),
 		InstanceProxies:         true,
+		DuckdbWriterCheck:       supportsWriterCheck(a.rt),
 	}, nil
+}
+
+func supportsWriterCheck(rt Runtime) bool {
+	_, ok := rt.(ImageWriterVerifier)
+	return ok
 }
 
 func supportsRecovery(rt Runtime) bool {

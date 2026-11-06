@@ -68,62 +68,105 @@ func TestDuckDBR2Env(t *testing.T) {
 	}
 }
 
-func TestDuckDBHandoffMissingSettingsStartsNothing(t *testing.T) {
+func handoffService(s *core.Service) {
+	s.Source = core.Source{Type: core.SourceImage, Image: "example/analytics:1"}
+	s.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Writer: duckdb.WriterHandoff, Storage: "local"}
+	s.VolumeOverlap, s.Replicas, s.Strategy, s.Health.Path, s.StopGrace = true, 1, core.StrategyBlueGreen, "/ready", 60
+	s.Volumes = []core.Volume{{Name: "analytics", MountPath: "/data/analytics"}}
+}
+
+// The agent is asked to verify the protocol on every app container, and the deployment records
+// it, so the next one overlaps.
+func TestDuckDBWriterVerifiedAndRecorded(t *testing.T) {
 	e := newTestEnv(t, 1)
-	e.stop()
-	e.secrets = duckSecrets{}
-	e.start()
-	e.service("svc_analytics", func(s *core.Service) {
-		s.Source = core.Source{Type: core.SourceImage, Image: "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60"}
-		s.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1", Storage: "local"}
-		s.Command = []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}
-		s.VolumeOverlap = true
-		s.Replicas = 1
-		s.Strategy = core.StrategyBlueGreen
-		s.Health.Path = "/_evumi/ready"
-		s.StopGrace = 60
-		s.Volumes = []core.Volume{{Name: "analytics", MountPath: "/data/analytics"}}
-	})
-	d := e.wait(e.queue("svc_analytics", nil).ID, core.DeployFailed)
-	if !strings.Contains(d.Error, "ownership settings") {
-		t.Fatalf("unexpected error %q", d.Error)
+	e.service("svc_analytics", handoffService)
+	first := e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
+	for _, s := range e.agents.cmds("run") {
+		if w := s.msg.GetRun().GetRequiredWriter(); w != duckdb.WriterHandoff {
+			t.Fatalf("required writer %q", w)
+		}
 	}
-	if len(e.agents.cmds("run")) != 0 {
-		t.Fatal("candidate started without handoff settings")
+	if first.Writer != duckdb.WriterHandoff {
+		t.Fatalf("deployment writer %q", first.Writer)
+	}
+	e.settle()
+	d := e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
+	if !strings.Contains(e.events(d.ID), "(bluegreen strategy)") {
+		t.Fatalf("a verified predecessor did not overlap:\n%s", e.events(d.ID))
 	}
 }
 
-func TestDuckDBHandoffDeployAndRollbackGuard(t *testing.T) {
+// An agent that does not echo the protocol (older than the check) never checked the label.
+func TestDuckDBWriterUnverifiedFails(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.agents.setHook(func(_ string, msg *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if r := msg.GetRun(); r != nil {
+			res := okRes(msg)
+			res.Result = &agentpb.CommandResult_Run{Run: &agentpb.RunContainerResult{ContainerId: "ctr-" + r.InstanceId, BackendAddr: "127.0.0.1:39999"}}
+			return res, nil, true
+		}
+		return nil, nil, false
+	})
+	e.service("svc_analytics", handoffService)
+	d := e.wait(e.queue("svc_analytics", nil).ID, core.DeployFailed)
+	if !strings.Contains(d.Error, "writer label") || d.Writer != "" {
+		t.Fatalf("error %q writer %q", d.Error, d.Writer)
+	}
+}
+
+// A running writer that was never verified under the protocol (a single writer, or a
+// deployment from before the check) stops before the first protocol writer starts.
+func TestDuckDBWriterUnverifiedPredecessorRecreates(t *testing.T) {
 	e := newTestEnv(t, 1)
 	e.stop()
-	e.secrets = duckSecrets{vars: map[string]string{"EVUMI_HANDOFF": "1", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.2.10", "EVUMI_HANDOFF_BOOTSTRAP": "1", "INTERNAL_API_SECRET": strings.Repeat("s", 32)}}
 	e.start()
-	e.service("svc_analytics", func(s *core.Service) {
-		s.Source = core.Source{Type: core.SourceImage, Image: "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60"}
-		s.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1", Storage: "local"}
-		s.Command = []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}
-		s.VolumeOverlap = true
-		s.Replicas = 1
-		s.Strategy = core.StrategyBlueGreen
-		s.Health.Path = "/_evumi/ready"
-		s.StopGrace = 60
-		s.Volumes = []core.Volume{{Name: "analytics", MountPath: "/data/analytics"}}
+	svc := e.service("svc_analytics", func(s *core.Service) {
+		handoffService(s)
+		s.DuckDB.Writer = ""
+		s.VolumeOverlap, s.Strategy, s.Stateful = false, core.StrategyRecreate, true
 	})
-	for _, key := range []string{"EVUMI_HANDOFF", "EVUMI_HANDOFF_COMPATIBILITY", "EVUMI_HANDOFF_BOOTSTRAP", "INTERNAL_API_SECRET"} {
-		if err := e.st.Org(e.org).SetVariable(context.Background(), &core.Variable{ID: "var_" + key, OrgID: e.org, ProjectID: e.proj, EnvironmentID: e.env, Key: key}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	first := e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
 	e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
-	// A historical deployment from a non-protocol image must fail before any new run.
-	if err := e.st.Org(e.org).SetDeploymentImage(context.Background(), first.ID, "ghcr.io/evumi/evumi:0.2.7", "", ""); err != nil {
+	e.settle()
+	handoffService(svc)
+	svc.Stateful = false
+	if err := e.st.Org(e.org).UpdateService(context.Background(), svc); err != nil {
 		t.Fatal(err)
 	}
-	before := len(e.agents.cmds("run"))
-	failed := e.wait(e.queue("svc_analytics", func(d *core.Deployment) { d.RollbackOf = first.ID; d.Trigger = "rollback" }).ID, core.DeployFailed)
-	if !strings.Contains(failed.Error, "unreviewed previous image") || len(e.agents.cmds("run")) != before {
-		t.Fatalf("unsafe rollback ran: %s", failed.Error)
+	e.agents.reset()
+	d := e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
+	if !strings.Contains(e.events(d.ID), "(recreate strategy)") {
+		t.Fatalf("not recreated:\n%s", e.events(d.ID))
+	}
+	assertStopBeforeRun(t, e.agents.kinds())
+}
+
+func assertStopBeforeRun(t *testing.T, kinds []string) {
+	t.Helper()
+	stop, run := -1, -1
+	for i, k := range kinds {
+		if k == "stop" && stop < 0 {
+			stop = i
+		}
+		if k == "run" && run < 0 {
+			run = i
+		}
+	}
+	if stop < 0 || run < 0 || stop > run {
+		t.Fatalf("the old writer must stop before the new one runs: %v", kinds)
+	}
+}
+
+// A setting changed after the service was saved is checked again before anything starts.
+func TestDuckDBWriterRulesCheckedAtDeploy(t *testing.T) {
+	e := newTestEnv(t, 1)
+	svc := e.service("svc_analytics", handoffService)
+	svc.StopGrace = 5
+	if err := e.st.Org(e.org).UpdateService(context.Background(), svc); err != nil {
+		t.Fatal(err)
+	}
+	d := e.wait(e.queue("svc_analytics", nil).ID, core.DeployFailed)
+	if !strings.Contains(d.Error, "stop grace") || len(e.agents.cmds("run")) != 0 {
+		t.Fatalf("error %q", d.Error)
 	}
 }
 
@@ -164,42 +207,21 @@ func TestHandoffCleanupMetadataBudgetStartsAfterStop(t *testing.T) {
 	}
 }
 
-// Moving an evumi-v1 analytics service to the lease protocol stops the single-node writer
-// before the first lease writer starts, even though the service asks for an overlapping
-// strategy: the old writer knows nothing of the lease.
-func TestDuckDBLeaseUpgradeStopsTheSingleNodeWriterFirst(t *testing.T) {
-	const leaseImage = "ghcr.io/evumi/evumi@sha256:2222222222222222222222222222222222222222222222222222222222222222"
-	prev := duckdb.ReviewedLeaseImages
-	duckdb.ReviewedLeaseImages = []string{leaseImage}
-	t.Cleanup(func() { duckdb.ReviewedLeaseImages = prev })
+// Moving a handoff-v1 service to lease-v1 stops the old writer before the first lease writer
+// starts, even though the service asks for an overlapping strategy: the old writer knows nothing
+// of the lease. Once a lease deployment is live, later ones overlap again.
+func TestDuckDBLeaseUpgradeStopsTheOldWriterFirst(t *testing.T) {
 	e := newTestEnv(t, 1)
 	e.stop()
-	e.secrets = duckSecrets{vars: map[string]string{"EVUMI_HANDOFF": "1", "EVUMI_OWNERSHIP": "redis", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.2.10", "EVUMI_HANDOFF_BOOTSTRAP": "1",
-		"INTERNAL_API_SECRET": strings.Repeat("s", 32), duckdb.AccessKeyIDKey: "key-id", duckdb.SecretAccessKeyKey: "key-secret"}}
+	e.secrets = duckSecrets{vars: map[string]string{duckdb.AccessKeyIDKey: "key-id", duckdb.SecretAccessKeyKey: "key-secret"}}
 	e.start()
-	svc := e.service("svc_analytics", func(s *core.Service) {
-		s.Source = core.Source{Type: core.SourceImage, Image: "ghcr.io/evumi/evumi@sha256:ba23a68a5283a8bb5d32221b5c0e4f9afbc8b5d1e2d88a1688983c2e4ae00f60"}
-		s.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1", Storage: "local"}
-		s.Command = duckdb.AnalyticsCommand
-		s.VolumeOverlap = true
-		s.Replicas = 1
-		s.Strategy = core.StrategyBlueGreen
-		s.Health.Path = "/_evumi/ready"
-		s.StopGrace = 60
-		s.Volumes = []core.Volume{{Name: "analytics", MountPath: "/data/analytics"}}
-	})
-	for _, key := range []string{"EVUMI_HANDOFF", "EVUMI_OWNERSHIP", "EVUMI_HANDOFF_COMPATIBILITY", "EVUMI_HANDOFF_BOOTSTRAP", "INTERNAL_API_SECRET"} {
-		if err := e.st.Org(e.org).SetVariable(context.Background(), &core.Variable{ID: "var_" + key, OrgID: e.org, ProjectID: e.proj, EnvironmentID: e.env, Key: key}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	svc := e.service("svc_analytics", handoffService)
 	e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
 	e.settle()
 
-	svc.Source.Image = leaseImage
-	svc.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Handoff: duckdb.LeaseHandoff, Storage: core.DuckDBStorageR2,
+	svc.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Writer: duckdb.WriterLease, Storage: core.DuckDBStorageR2,
 		R2: &core.DuckDBR2{Bucket: "bkt", Endpoint: "acct.r2.cloudflarestorage.com", Region: "auto", Prefix: "evumi"}}
-	svc.Volumes, svc.VolumeOverlap, svc.Stateful = nil, false, false
+	svc.Volumes, svc.VolumeOverlap, svc.Stateful, svc.InstanceAddressing = nil, false, false, true
 	if err := e.st.Org(e.org).UpdateService(context.Background(), svc); err != nil {
 		t.Fatal(err)
 	}
@@ -208,117 +230,15 @@ func TestDuckDBLeaseUpgradeStopsTheSingleNodeWriterFirst(t *testing.T) {
 	if !strings.Contains(e.events(d.ID), "(recreate strategy)") {
 		t.Fatalf("not recreated:\n%s", e.events(d.ID))
 	}
-	kinds := e.agents.kinds()
-	stop, run := -1, -1
-	for i, k := range kinds {
-		if k == "stop" && stop < 0 {
-			stop = i
-		}
-		if k == "run" && run < 0 {
-			run = i
-		}
-	}
-	if stop < 0 || run < 0 || stop > run {
-		t.Fatalf("the old writer must stop before the lease writer runs: %v", kinds)
+	assertStopBeforeRun(t, e.agents.kinds())
+	runs := e.agents.cmds("run")
+	if env := runs[0].msg.GetRun().Env; env[duckdb.InstanceHostKey] != duckdb.InstanceAlias("analytics", runs[0].msg.GetRun().GetInstanceId()) || env[duckdb.StorageKey] != "s3" {
+		t.Fatalf("lease env %v", env)
 	}
 	e.settle()
-	// Once a lease image is live, later deployments overlap again.
 	e.agents.reset()
 	d = e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
 	if !strings.Contains(e.events(d.ID), "(bluegreen strategy)") {
 		t.Fatalf("recreated a lease writer:\n%s", e.events(d.ID))
-	}
-}
-
-// A hand-installed analytics started from a release tag and adopted onto evumi-v1 has its tag
-// pinned to the digest the release pushed. Its first deployment hands over from the tag-started
-// instance (the same image); another tag is still refused.
-func TestDuckDBHandoffAdoptedFromReleaseTag(t *testing.T) {
-	for name, tc := range map[string]struct {
-		tag  string
-		want core.DeployStatus
-	}{"same release": {"ghcr.io/evumi/evumi:0.2.21", core.DeployLive}, "other release": {"ghcr.io/evumi/evumi:0.2.19", core.DeployFailed}} {
-		t.Run(name, func(t *testing.T) {
-			e := newTestEnv(t, 1)
-			e.stop()
-			e.secrets = duckSecrets{vars: map[string]string{"EVUMI_HANDOFF": "1", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.2.21", "EVUMI_HANDOFF_BOOTSTRAP": "0", "INTERNAL_API_SECRET": strings.Repeat("s", 32), duckdb.AnalyticsDataDirKey: "/data/analytics"}}
-			e.start()
-			e.service("svc_analytics", func(s *core.Service) {
-				s.Source = core.Source{Type: core.SourceImage, Image: tc.tag}
-				s.Command = []string{"bun", "--smol", "run", "apps/analytics/src/index.ts"}
-				s.VolumeOverlap, s.Replicas, s.Strategy, s.Health.Path, s.StopGrace = true, 1, core.StrategyBlueGreen, "/_evumi/ready", 60
-				s.Volumes = []core.Volume{{Name: "analytics-data", MountPath: "/data/analytics"}}
-			})
-			for _, key := range []string{"EVUMI_HANDOFF", "EVUMI_HANDOFF_COMPATIBILITY", "EVUMI_HANDOFF_BOOTSTRAP", "INTERNAL_API_SECRET"} {
-				if err := e.st.Org(e.org).SetVariable(context.Background(), &core.Variable{ID: "var_" + key, OrgID: e.org, ProjectID: e.proj, EnvironmentID: e.env, Key: key}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
-			svc, err := e.st.Org(e.org).Service(context.Background(), "svc_analytics")
-			if err != nil {
-				t.Fatal(err)
-			}
-			svc.Source.Image = duckdb.ReleaseDigests["ghcr.io/evumi/evumi:0.2.21"]
-			svc.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1", Storage: core.DuckDBStorageLocal}
-			if err := e.st.Org(e.org).UpdateService(context.Background(), svc); err != nil {
-				t.Fatal(err)
-			}
-			before := len(e.agents.cmds("run"))
-			d := e.wait(e.queue("svc_analytics", nil).ID, tc.want)
-			if tc.want == core.DeployFailed && (!strings.Contains(d.Error, "unreviewed previous image") || len(e.agents.cmds("run")) != before) {
-				t.Fatalf("overlap with another image: %q", d.Error)
-			}
-		})
-	}
-}
-
-// Mid-upgrade (EVUMI_OWNERSHIP=redis in the project), the evumi-v1 analytics still on its
-// volume starts with the lease setting blanked, and the app deploys only a lease image: an
-// older one would run the lease unreviewed or fork the replicated control database.
-func TestEvumiMidUpgradeDeploys(t *testing.T) {
-	vars := map[string]string{"EVUMI_HANDOFF": "1", "EVUMI_HANDOFF_COMPATIBILITY": "evumi-0.2.21", "EVUMI_HANDOFF_BOOTSTRAP": "0",
-		"INTERNAL_API_SECRET": strings.Repeat("s", 32), duckdb.OwnershipKey: "redis"}
-	t.Run("analytics", func(t *testing.T) {
-		e := newTestEnv(t, 1)
-		e.stop()
-		e.secrets = duckSecrets{vars: vars}
-		e.start()
-		e.service("svc_analytics", func(s *core.Service) {
-			s.Source = core.Source{Type: core.SourceImage, Image: duckdb.ReleaseDigests["ghcr.io/evumi/evumi:0.2.21"]}
-			s.DuckDB = &core.DuckDB{MountPath: "/data/analytics", Handoff: "evumi-v1", Storage: core.DuckDBStorageLocal}
-			s.Command = duckdb.AnalyticsCommand
-			s.VolumeOverlap, s.Replicas, s.Strategy, s.Health.Path, s.StopGrace = true, 1, core.StrategyBlueGreen, "/_evumi/ready", 60
-			s.Volumes = []core.Volume{{Name: "analytics-data", MountPath: "/data/analytics"}}
-		})
-		for _, key := range []string{"EVUMI_HANDOFF", "EVUMI_HANDOFF_COMPATIBILITY", "EVUMI_HANDOFF_BOOTSTRAP", "INTERNAL_API_SECRET"} {
-			if err := e.st.Org(e.org).SetVariable(context.Background(), &core.Variable{ID: "var_" + key, OrgID: e.org, ProjectID: e.proj, EnvironmentID: e.env, Key: key}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		e.wait(e.queue("svc_analytics", nil).ID, core.DeployLive)
-		runs := e.agents.cmds("run")
-		if env := runs[len(runs)-1].msg.GetRun().Env; env[duckdb.OwnershipKey] != "" || env["EVUMI_HANDOFF"] != "1" {
-			t.Fatalf("EVUMI_OWNERSHIP=%q EVUMI_HANDOFF=%q", env[duckdb.OwnershipKey], env["EVUMI_HANDOFF"])
-		}
-	})
-	for name, tc := range map[string]struct {
-		image string
-		want  core.DeployStatus
-	}{"older image": {"ghcr.io/evumi/evumi:0.2.21", core.DeployFailed}, "lease image": {duckdb.InstanceAliasImages[0], core.DeployLive}} {
-		t.Run("app "+name, func(t *testing.T) {
-			e := newTestEnv(t, 1)
-			e.stop()
-			e.secrets = duckSecrets{vars: vars}
-			e.start()
-			e.service("svc_app", func(s *core.Service) {
-				s.Source = core.Source{Type: core.SourceImage, Image: tc.image}
-				s.Integration = "evumi"
-			})
-			d := e.wait(e.queue("svc_app", nil).ID, tc.want)
-			if tc.want == core.DeployFailed && (!strings.Contains(d.Error, "multi-node") || len(e.agents.cmds("run")) != 0) {
-				t.Fatalf("older app started: %q", d.Error)
-			}
-		})
 	}
 }

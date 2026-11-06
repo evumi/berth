@@ -269,6 +269,10 @@ func normalizeService(s *core.Service) error {
 		}
 		return err
 	}
+	if s.InstanceAddressing && s.Source.Type == core.SourceDatabase {
+		// Members have their own addresses; an app alias would shadow them.
+		return invalid("instance_addressing", "database services address their members themselves")
+	}
 	if s.Port < 0 || s.Port > 65535 {
 		return invalid("port", "port must be between 1 and 65535, or 0 for no port")
 	}

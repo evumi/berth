@@ -45,7 +45,7 @@ func TestEvumiInstallMarksAppOnly(t *testing.T) {
 	}
 	_, org, p, _, in := setup(t)
 	res, err := in.Install(context.Background(), org, p.ID, "usr_x", tpl,
-		map[string]string{"APP_URL": "https://evumi.example.com", "EVUMI_VERSION": "0.2.12"}, false, nil)
+		map[string]string{"APP_URL": "https://evumi.example.com"}, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

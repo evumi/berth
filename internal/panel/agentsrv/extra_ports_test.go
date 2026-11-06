@@ -45,3 +45,19 @@ func TestExtraPortsSendRequiresCapableAgent(t *testing.T) {
 		}
 	}
 }
+
+// An agent without the writer check would ignore required_writer and start an unverified
+// DuckDB writer: it never gets the run.
+func TestRequiredWriterSendRequiresCapableAgent(t *testing.T) {
+	r, conns, streams := newExecRegistry(t, "n")
+	conns["n"].caps.DuckDBWriterCheck = false
+	_, err := r.Send(t.Context(), "n", &agentpb.PanelMessage{RequestId: "x", Cmd: &agentpb.PanelMessage_Run{Run: &agentpb.RunContainer{
+		ContainerPort: 8080, RequiredWriter: "handoff-v1",
+	}}})
+	if !errors.Is(err, ErrWriterCheckUnsupported) {
+		t.Fatalf("older agent: %v", err)
+	}
+	if len(streams["n"].msgs()) != 0 {
+		t.Fatal("writer run delivered to an older agent")
+	}
+}

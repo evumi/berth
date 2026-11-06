@@ -533,7 +533,6 @@ func (s *server) routes() http.Handler {
 				s.externalRoutes(r)
 				s.configRoutes(r)
 				s.capabilityRoutes(r)
-				s.templateUpgradeRoutes(r)
 				s.queueRoutes(r)
 				s.storageRoutes(r)
 				s.d2Routes(r)

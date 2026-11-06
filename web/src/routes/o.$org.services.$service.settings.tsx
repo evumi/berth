@@ -2,8 +2,6 @@ import { ServiceGeoSettings } from '@/components/geo-settings'
 import { ServiceEdgeCacheSettings } from '@/components/edge-cache-settings'
 import { ServiceAnalyticsSettings } from '@/components/analytics-collection'
 import { BuildSettings } from '@/components/build-settings'
-import { EvumiUpgradeCard, isEvumiService } from '@/components/evumi-upgrade'
-import { EvumiAdoptionCard, isEvumiImage } from '@/components/evumi-adopt'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
@@ -12,7 +10,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Database, GitBranch, Info, Package, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
-import type { DuckDB, DuckDBStorage, Service, Strategy } from '@/lib/types'
+import type { DuckDB, DuckDBStorage, DuckDBWriter, Service, Strategy } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
 import { isD2Database, isReplicableDatabase } from '@/lib/database-cluster'
@@ -366,8 +364,6 @@ function SettingsTab() {
         </SettingsCard>
       )}
     </form>
-    {(isEvumiService(svc) || isEvumiImage(svc)) && <EvumiAdoptionCard org={org} project={svc.project_id} />}
-    {(isEvumiService(svc) || isEvumiImage(svc)) && <EvumiUpgradeCard org={org} project={svc.project_id} />}
     {svc.public && svc.port > 0 && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
     {svc.public && svc.port > 0 && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
     {svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
@@ -375,10 +371,11 @@ function SettingsTab() {
   )
 }
 
-function duckValues(d: DuckDB | null | undefined) {
+function duckValues(d: DuckDB | null | undefined, addressing?: boolean) {
   return {
     mountPath: d?.mount_path ?? '/data/duckdb',
-    handoff: d?.handoff ?? '',
+    writer: (d?.writer ?? '') as DuckDBWriter | '',
+    addressing: !!addressing,
     storage: (d?.storage ?? 'local') as DuckDBStorage,
     bucket: d?.r2?.bucket ?? '',
     endpoint: d?.r2?.endpoint ?? '',
@@ -397,13 +394,24 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
   const d = t.settings.duckdb
   const qc = useQueryClient()
   const [adding, setAdding] = React.useState(false)
-  const [v, setV] = React.useState(() => duckValues(svc.duckdb))
+  const [v, setV] = React.useState(() => duckValues(svc.duckdb, svc.instance_addressing))
+  const [migrated, setMigrated] = React.useState(false)
   React.useEffect(() => {
-    setV(duckValues(svc.duckdb))
+    setV(duckValues(svc.duckdb, svc.instance_addressing))
     setAdding(false)
-  }, [svc.id, svc.duckdb])
+    setMigrated(false)
+  }, [svc.id, svc.duckdb, svc.instance_addressing])
+  // Moving an existing database to lease-v1 moves it into the bucket: the owner confirms the
+  // data is already there, the API refuses it otherwise once the service has deployed.
+  const toLease = !!svc.duckdb && svc.duckdb.writer !== 'lease-v1' && v.writer === 'lease-v1'
   const save = useMutation({
-    mutationFn: (body: DuckDB | null) => api.updateService(org, svc.id, { duckdb: body }),
+    mutationFn: (body: DuckDB | null) =>
+      api.updateService(org, svc.id, {
+        duckdb: body,
+        ...(body ? { instance_addressing: v.addressing } : {}),
+        // lease-v1 keeps nothing on a volume, so the move drops them (the API refuses it otherwise).
+        ...(body && toLease ? { confirm_migrated: migrated, volumes: [] } : {}),
+      }),
     onSuccess: (s) => {
       qc.setQueryData(qk.service(org, svc.id), s)
       void qc.invalidateQueries({ queryKey: qk.check(org, svc.id) })
@@ -414,7 +422,7 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
   const submit = () =>
     save.mutate({
       mount_path: v.mountPath.trim(),
-      ...(v.handoff === 'evumi-v1' || v.handoff === 'evumi-lease-v1' ? { handoff: v.handoff } : {}),
+      ...(v.writer ? { writer: v.writer } : {}),
       storage: v.storage,
       ...(v.storage === 'r2' ? { r2: { bucket: v.bucket.trim(), endpoint: v.endpoint.trim(), region: v.region.trim(), prefix: v.prefix.trim() } } : {}),
     })
@@ -423,19 +431,11 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
       <Input id={`duck-${name}`} disabled={!canWrite} value={v[name]} onChange={(e) => setV({ ...v, [name]: e.target.value })} className="font-mono" />
     </Field>
   )
-  const dirty = JSON.stringify(v) !== JSON.stringify(duckValues(svc.duckdb))
+  const dirty = JSON.stringify(v) !== JSON.stringify(duckValues(svc.duckdb, svc.instance_addressing))
 
   if (!svc.duckdb && !adding) {
     // Most services never need DuckDB: one quiet line instead of a whole card.
     if (!canWrite) return null
-    // Adding DuckDB here would point Evumi at a new, empty database; adoption keeps the data.
-    if (isEvumiImage(svc))
-      return (
-        <p className="flex items-center gap-2 rounded-lg border border-dashed border-border-light px-4 py-3 font-desc text-sm text-description">
-          <Database className="size-4 shrink-0" />
-          {d.evumiOffer}
-        </p>
-      )
     return (
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border-light px-4 py-3">
         <span className="flex min-w-0 items-center gap-2 font-desc text-sm text-description">
@@ -467,14 +467,14 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
                   <Button type="button" variant="ghost" disabled={save.isPending} onClick={() => save.mutate(null)}>
                     {d.remove}
                   </Button>
-                  <Button type="button" variant="primary" disabled={!dirty} loading={save.isPending} onClick={submit}>
+                  <Button type="button" variant="primary" disabled={!dirty || (toLease && !migrated)} loading={save.isPending} onClick={submit}>
                     {t.common.save}
                   </Button>
                 </>
               ) : (
                 <>
                   <Button type="button" variant="ghost" disabled={save.isPending} onClick={() => {
-                    setV(duckValues(svc.duckdb))
+                    setV(duckValues(svc.duckdb, svc.instance_addressing))
                     setAdding(false)
                   }}>
                     {t.common.cancel}
@@ -490,7 +490,52 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
       }
     >
       <div className="flex flex-col gap-5">
-        {svc.duckdb?.handoff && <p className="font-desc text-sm text-description">{svc.duckdb.handoff === 'evumi-lease-v1' ? d.leaseHandoff : d.fileHandoff}</p>}
+        <div role="radiogroup" aria-label={d.writer} className="grid gap-2 sm:grid-cols-3">
+          {(['', 'handoff-v1', 'lease-v1'] as const).map((w) => {
+            const active = v.writer === w
+            const text = d.writers[w || 'single']
+            return (
+              <button
+                key={w || 'single'}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={!canWrite}
+                // A lease writer keeps DuckDB in object storage and reaches its peers by address.
+                onClick={() => setV(w === 'lease-v1' ? { ...v, writer: w, storage: 'r2', addressing: true } : { ...v, writer: w })}
+                className={cn(
+                  'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',
+                  active && 'border-primary bg-fill-weak hover:border-primary',
+                )}
+              >
+                <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
+                  {active && <span className="size-2 rounded-full bg-primary" />}
+                </span>
+                <span>
+                  <span className="block text-base font-medium text-title">{text.name}</span>
+                  <span className="block font-desc text-xs text-description">{text.hint}</span>
+                </span>
+              </button>
+            )
+          })}
+        </div>
+        {v.writer && <p className="font-desc text-sm text-description">{d.writerLabel('dev.berth.duckdb.writer', v.writer)}</p>}
+        <div className="flex items-center justify-between gap-4 rounded-lg border border-border-light bg-fill-weak px-3 py-2.5">
+          <div className="min-w-0">
+            <div className="text-base font-medium text-title">{d.addressing}</div>
+            <p className="mt-0.5 font-desc text-xs text-description">{d.addressingHint('BERTH_INSTANCE_HOST')}</p>
+          </div>
+          <Switch disabled={!canWrite} checked={v.addressing} onCheckedChange={(c) => setV({ ...v, addressing: c })} aria-label={d.addressing} />
+        </div>
+        {toLease && (
+          <div className="flex items-center justify-between gap-4 rounded-lg border border-border-light bg-fill-weak px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="text-base font-medium text-title">{d.confirmMigrated}</div>
+              <p className="mt-0.5 font-desc text-xs text-description">{d.confirmMigratedHint}</p>
+            </div>
+            <Switch disabled={!canWrite} checked={migrated} onCheckedChange={setMigrated} aria-label={d.confirmMigrated} />
+          </div>
+        )}
         {field('mountPath', d.mountPath, d.mountPathHint)}
         <div role="radiogroup" aria-label={d.storage} className="grid gap-2 sm:grid-cols-2">
           {(['local', 'r2'] as const).map((s) => {
@@ -501,7 +546,7 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
                 type="button"
                 role="radio"
                 aria-checked={active}
-                disabled={!canWrite}
+                disabled={!canWrite || (s === 'local' && v.writer === 'lease-v1')}
                 onClick={() => setV({ ...v, storage: s })}
                 className={cn(
                   'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',

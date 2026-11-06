@@ -197,6 +197,12 @@ type Runtime interface {
 	Stats(ctx context.Context) ([]*agentpb.ContainerStats, error)
 }
 
+// ImageWriterVerifier checks an image's dev.berth.duckdb.writer label before a DuckDB writer
+// starts (*docker.Runtime). Optional: without it such containers are refused.
+type ImageWriterVerifier interface {
+	VerifyImageWriter(ctx context.Context, image, writer string) error
+}
+
 // ConfigServer is the node-local project config service (*configsrv.Server).
 type ConfigServer interface {
 	Apply(ctx context.Context, req *agentpb.SetConfig) error

@@ -3,8 +3,8 @@ name: Evumi
 icon: evumi
 website: https://github.com/evumi/evumi
 description:
-  en: Privacy-friendly analytics with three managed Redis members, blue-green app deploys and single-writer DuckDB handoff upgrades (local volume or R2). Use an overlap-compatible Evumi release. CSV/ZIP/CE imports are unavailable (they need a volume shared by both services).
-  zh: 注重隐私的网站分析，使用三个托管 Redis 成员、app 蓝绿部署，以及DuckDB 单写入者交接升级（本地卷或 R2）。须选择支持 app 重叠运行的 Evumi 版本。暂不支持 CSV/ZIP/CE 导入（需要跨服务共享卷）。
+  en: Privacy-friendly analytics with three managed Redis members, blue-green app deploys and single-writer DuckDB handoff upgrades (local volume or R2). The pinned analytics digest predates writer labels and is trusted by digest; later images must declare the handoff-v1 DuckDB writer protocol. CSV/ZIP/CE imports are unavailable (they need a volume shared by both services).
+  zh: 注重隐私的网站分析，使用三个托管 Redis 成员、app 蓝绿部署，以及DuckDB 单写入者交接升级（本地卷或 R2）。固定的 analytics 摘要早于写入协议标签，按摘要信任；之后的镜像须声明 handoff-v1 DuckDB 写入协议。暂不支持 CSV/ZIP/CE 导入（需要跨服务共享卷）。
 database:
   name: evumi-redis
   kind: redis
@@ -18,7 +18,7 @@ rollouts:
     volume_overlap: true
     health_path: /_evumi/ready
   analytics:
-    # The reviewed protocol closes the old DuckDB owner before granting ownership.
+    # handoff-v1: the old DuckDB owner closes before the new one takes the database.
     strategy: bluegreen
     volume_overlap: true
     health_path: /_evumi/ready
@@ -36,7 +36,9 @@ project_variables:
   - EVUMI_HANDOFF_BOOTSTRAP
 duckdb:
   service: analytics
-  handoff: evumi-v1
+  # The pinned 0.2.12 digest predates the dev.berth.duckdb.writer label: duckdb/legacy.go
+  # trusts it by digest. A bump to a later release needs an image that declares handoff-v1.
+  writer: handoff-v1
   mount_path: /data/analytics
   r2:
     bucket: R2_BUCKET
@@ -49,12 +51,6 @@ integration:
   kind: evumi
   service: app
 variables:
-  - key: EVUMI_VERSION
-    description:
-      en: Published Evumi version with both base and object-storage images implementing the handoff protocol (verified source in 0.2.12). Review storage and queue compatibility before changing versions.
-      zh: 已发布且基础镜像与 object-storage 镜像均包含交接协议的版本（已核对 0.2.12 源码）。修改版本前须审核存储及队列兼容性。
-    default: "0.2.12"
-    required: true
   - key: EVUMI_HANDOFF
     description:
       en: Enable the released single-writer handoff protocol for both processes. Keep 1.

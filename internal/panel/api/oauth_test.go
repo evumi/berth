@@ -207,12 +207,8 @@ var sessionOnly = map[string]bool{
 	"GET /github/manifest/form": true, "GET /github/manifest/callback": true,
 	"GET /oauth/device": true, "GET /oauth/requests/{request}": true, "POST /oauth/requests/{request}/approve": true,
 	"POST /oauth/requests/{request}/deny": true, "GET /oauth/grants": true, "DELETE /oauth/grants/{grant}": true,
-	"POST /orgs": true,
-	// Runs a step that moves data and accepts storage credentials: a person in a session only.
-	"POST /orgs/{org}/projects/{project}/template/upgrade": true,
-	// Decides where analytics data is read from: a person in a session only.
-	"POST /orgs/{org}/projects/{project}/evumi/adoption": true,
-	"GET /analytics/oauth/callback":                      true, "GET /integrations/jwks.json": true, "POST /integrations/evumi/enroll": true,
+	"POST /orgs":                    true,
+	"GET /analytics/oauth/callback": true, "GET /integrations/jwks.json": true, "POST /integrations/evumi/enroll": true,
 	"GET /orgs/{org}/analytics/providers": true, "DELETE /orgs/{org}/analytics/providers/{provider}": true,
 	"GET /orgs/{org}/analytics/connections": true, "DELETE /orgs/{org}/analytics/connections/{connection}": true,
 	"GET /orgs/{org}/services/{service}/analytics/": true, "DELETE /orgs/{org}/services/{service}/analytics/": true,

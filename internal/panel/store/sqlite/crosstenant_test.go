@@ -281,6 +281,9 @@ func TestCrossTenant(t *testing.T) {
 		},
 		"SetDeploymentImage": func(t *testing.T) { notFound(t, sb.SetDeploymentImage(ctx, a.deployment.ID, "evil", "", "")) },
 		"SetDeploymentArch":  func(t *testing.T) { notFound(t, sb.SetDeploymentArch(ctx, a.deployment.ID, "arm64")) },
+		"SetDeploymentWriter": func(t *testing.T) {
+			notFound(t, sb.SetDeploymentWriter(ctx, a.deployment.ID, "handoff-v1"))
+		},
 		"LiveDeployment": func(t *testing.T) {
 			_, err := sb.LiveDeployment(ctx, a.service.ID, a.prod.ID)
 			notFound(t, err)

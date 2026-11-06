@@ -267,66 +267,6 @@ func (r *run) execute(ctx context.Context) error {
 	}
 	r.red = r.red.Add(red...)
 	r.vars = vars
-	lease, singleWriter := false, false
-	if svc.DuckDB != nil && svc.DuckDB.Handoff != "" {
-		scoped, err := r.os.Variables(ctx, env.ID)
-		if err != nil {
-			return err
-		}
-		lease = svc.DuckDB.Handoff == duckdb.LeaseHandoff
-		required := map[string]bool{"EVUMI_HANDOFF": false, "EVUMI_HANDOFF_COMPATIBILITY": false, "EVUMI_HANDOFF_BOOTSTRAP": false, "INTERNAL_API_SECRET": false}
-		if lease {
-			required = map[string]bool{"EVUMI_OWNERSHIP": false, "EVUMI_HANDOFF_COMPATIBILITY": false, "INTERNAL_API_SECRET": false}
-		}
-		for _, variable := range scoped {
-			if _, shared := required[variable.Key]; shared {
-				if variable.ServiceID == svc.ID {
-					return errors.New("DuckDB handoff settings must use project environment scope without service overrides")
-				}
-				if variable.ServiceID == "" {
-					required[variable.Key] = true
-				}
-			}
-		}
-		for _, present := range required {
-			if !present {
-				return errors.New("DuckDB handoff requires project environment ownership settings")
-			}
-		}
-		instances, err := r.os.ServiceInstances(ctx, svc.ID, env.ID)
-		if err != nil {
-			return err
-		}
-		for _, instance := range instances {
-			if instance.ContainerID == "" || instance.State == core.InstanceStopped || instance.State == core.InstanceFailed {
-				continue
-			}
-			previous, err := r.os.Deployment(ctx, instance.DeploymentID)
-			if err != nil {
-				return err
-			}
-			switch {
-			case lease && !slices.Contains(duckdb.ReviewedLeaseImages, previous.Image):
-				// A single-node writer knows nothing of the lease: both would consume the queue
-				// into different databases. It stops before the first lease writer starts.
-				singleWriter = true
-			case !lease && !duckdb.SameRelease(previous.Image, r.image):
-				return errors.New("DuckDB handoff cannot overlap an unreviewed previous image")
-			}
-		}
-	}
-
-	if svc.Integration == "evumi" && vars[duckdb.OwnershipKey] == "redis" && !slices.Contains(duckdb.InstanceAliasImages, r.image) {
-		// Once the lease is on, the control database lives in object storage: an older image
-		// (a rollback, or a redeploy before the seed) would run the lease unreviewed or write a
-		// volume copy the next holder overwrites.
-		return errors.New("Evumi multi-node mode is on (EVUMI_OWNERSHIP=redis): the app deploys only a reviewed multi-node image. To return to the volume, delete EVUMI_OWNERSHIP first; that is safe only if no lease holder ever opened (the seed's deployment never went live), otherwise control changes made since are lost")
-	}
-	if svc.Integration == "evumi" && vars[duckdb.OwnershipKey] != "redis" && slices.Contains(duckdb.InstanceAliasImages, r.image) && len(svc.Volumes) == 0 {
-		// Without the lease and without a volume, every replica writes its own control database
-		// on its container filesystem and loses it on the next deployment.
-		return errors.New("an Evumi app without a volume needs multi-node mode (project setting EVUMI_OWNERSHIP=redis, no service override): restore EVUMI_OWNERSHIP or give the app its volume back")
-	}
 	duckEnv, note, err := duckdb.Env(svc.DuckDB, env, vars)
 	if err != nil {
 		return err
@@ -334,21 +274,33 @@ func (r *run) execute(ctx context.Context) error {
 	if note != "" {
 		r.logf(ctx, "%s", note)
 	}
-	if svc.DuckDB != nil && svc.DuckDB.Handoff != "" {
-		effective := make(map[string]string, len(vars)+len(duckEnv))
-		for key, value := range vars {
-			effective[key] = value
-		}
-		for key, value := range duckEnv {
-			effective[key] = value
-		}
-		if err := duckdb.ValidateHandoff(svc, r.image, effective); err != nil {
+	if svc.DuckDB != nil && svc.DuckDB.Writer != "" {
+		if err := duckdb.ValidateWriter(svc, duckEnv); err != nil {
 			return err
 		}
-		// After validation, which admits only overlapping strategies for the lease protocol.
-		if lease && singleWriter && svc.Strategy != core.StrategyRecreate {
+		// Only instances deployed under the same protocol take part in the handover. An image
+		// that declares the protocol may still have run without it (the app enables it), so a
+		// matching image is not enough: any other writer stops before the first new one starts.
+		instances, err := r.os.ServiceInstances(ctx, svc.ID, env.ID)
+		if err != nil {
+			return err
+		}
+		other := false
+		seen := map[string]bool{}
+		for _, instance := range instances {
+			if instance.ContainerID == "" || instance.State == core.InstanceStopped || instance.State == core.InstanceFailed || seen[instance.DeploymentID] {
+				continue
+			}
+			seen[instance.DeploymentID] = true
+			previous, err := r.os.Deployment(ctx, instance.DeploymentID)
+			if err != nil {
+				return err
+			}
+			other = other || previous.Writer != svc.DuckDB.Writer
+		}
+		if other && svc.Strategy != core.StrategyRecreate {
 			svc.Strategy = core.StrategyRecreate
-			r.logf(ctx, "DuckDB: the previous analytics writer is single-node, so it stops before the multi-node one starts (events wait in the queue meanwhile).")
+			r.logf(ctx, "DuckDB: the running writer was not verified for %s, so it stops before the new one starts.", svc.DuckDB.Writer)
 		}
 	}
 	r.duckEnv = duckEnv
@@ -1205,6 +1157,8 @@ type instanceSpec struct {
 	// extraPorts are further container ports published like the service port (a D2 member's
 	// replication port), recorded in Instance.ExtraBackends for east-west forwarding.
 	extraPorts []int32
+	// writer is the DuckDB writer protocol the agent must find in the image's label.
+	writer string
 }
 
 func (r *run) appSpec() instanceSpec {
@@ -1212,8 +1166,12 @@ func (r *run) appSpec() instanceSpec {
 	for _, v := range r.svc.Volumes {
 		vols = append(vols, &agentpb.VolumeMount{Name: r.volumeName(v.Name), MountPath: v.MountPath})
 	}
-	return instanceSpec{image: r.image, command: r.svc.Command, aliases: []string{r.svc.Slug}, volumes: vols,
+	spec := instanceSpec{image: r.image, command: r.svc.Command, aliases: []string{r.svc.Slug}, volumes: vols,
 		auth: r.registryAuth(), resources: r.svc.Resources, external: true, pin: true}
+	if r.svc.DuckDB != nil {
+		spec.writer = r.svc.DuckDB.Writer
+	}
+	return spec
 }
 
 func (r *run) startOne(ctx context.Context, node core.Node, env map[string]string) (*core.Instance, error) {
@@ -1276,12 +1234,18 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		}())
 	}
 	if duckdb.PeerAddressed(r.svc) && slices.Contains(spec.aliases, r.svc.Slug) {
-		// Evumi advertises this address to the other instances; its container address would be
+		// The app advertises this address to its other instances; its container address would be
 		// unreachable from other nodes. Platform-owned: it replaces any configured value.
 		alias := duckdb.InstanceAlias(r.svc.Slug, inst.ID)
 		spec.aliases = append(slices.Clone(spec.aliases), alias)
 		env = maps.Clone(env)
-		env[duckdb.HandoffHostKey] = alias
+		for _, k := range duckdb.InstanceHostKeys(spec.image) {
+			env[k] = alias
+		}
+	}
+	required := spec.writer
+	if duckdb.LegacyWriter(spec.image, spec.command, spec.writer) {
+		required = ""
 	}
 	r.logf(ctx, "Creating instance %s on node %s…", shortInstance(inst.ID), nodeName(node))
 	cctx, cancel := context.WithTimeout(ctx, r.o.cfg.RunTimeout)
@@ -1297,7 +1261,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		CpuRequestMilli: int32(spec.resources.CPURequest()),
 		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
 		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, ExecCommand: spec.execCommand, LogMaxBytes: r.o.logMaxBytes(cctx),
-		ExtraPorts: spec.extraPorts,
+		ExtraPorts: spec.extraPorts, RequiredWriter: required,
 	}}})
 	if err != nil {
 		// The agent may still be creating the container (the panel stopped waiting: a cancel,
@@ -1311,12 +1275,35 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		return inst, fmt.Errorf("instance %s could not start on node %s: %w", inst.ID, node.ID, err)
 	}
 	run := res.GetRun()
+	if required != "" && run.GetVerifiedWriter() != required {
+		// The registry refuses such a start for an agent without the check; this one answered
+		// without verifying anyway.
+		if err := r.o.removeByInstance(node.ID, cleanupItem{kind: core.RemoveInstanceKind, owner: r.svc.ID + "|" + r.env.ID,
+			org: r.dep.OrgID, instance: inst.ID}); err != nil {
+			r.o.log.Warn("remove unverified DuckDB writer", "instance", inst.ID, "node", node.ID, "err", err)
+		}
+		inst.State = core.InstanceFailed
+		_ = r.os.UpdateInstance(context.WithoutCancel(ctx), inst)
+		return inst, fmt.Errorf("node %s did not verify the image's DuckDB writer label; upgrade its agent", nodeName(node))
+	}
 	r.logf(ctx, "Started container %s for instance %s.", shortContainer(run.GetContainerId()), shortInstance(inst.ID))
 	r.mu.Lock()
 	inst.ContainerID, inst.BackendAddr = run.GetContainerId(), run.GetBackendAddr()
 	r.mu.Unlock()
 	if err := r.os.UpdateInstanceAddr(ctx, inst.ID, run.GetContainerId(), run.GetBackendAddr()); err != nil {
 		return inst, fmt.Errorf("could not record the instance: %w", err)
+	}
+	// After the container is recorded, so a failure here leaves it to the deployment's cleanup.
+	r.mu.Lock()
+	record := spec.writer != "" && r.dep.Writer != spec.writer
+	r.mu.Unlock()
+	if record {
+		if err := r.os.SetDeploymentWriter(ctx, r.dep.ID, spec.writer); err != nil {
+			return inst, fmt.Errorf("could not record the deployment's writer: %w", err)
+		}
+		r.mu.Lock()
+		r.dep.Writer = spec.writer
+		r.mu.Unlock()
 	}
 	if len(spec.extraPorts) > 0 {
 		if err := r.recordExtra(ctx, inst, node, spec.extraPorts, run.GetExtraBackendAddrs()); err != nil {

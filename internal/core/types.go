@@ -273,8 +273,12 @@ type Service struct {
 	// runs on the node that holds the volumes. Never allowed for database services.
 	VolumeOverlap bool `json:"volume_overlap"`
 	// DuckDB marks one of the service's volumes as an embedded DuckDB database
-	// (internal/panel/duckdb). The service is its only writer.
+	// (internal/panel/duckdb). DuckDB.Writer decides how its writers take turns.
 	DuckDB *DuckDB `json:"duckdb,omitempty"`
+	// InstanceAddressing gives every instance its own address, reachable from every node, in
+	// BERTH_INSTANCE_HOST: for apps whose instances call each other (a lease holder's peers).
+	// A DuckDB lease-v1 service always has it.
+	InstanceAddressing bool `json:"instance_addressing,omitempty"`
 	// Build chooses where a Git service's image is built (build.go).
 	Build Build `json:"build"`
 	// ProductionDeploy is what a push to the service's branch does in production: "auto"
@@ -353,8 +357,9 @@ type DuckDB struct {
 	MountPath string    `json:"mount_path"`
 	Storage   string    `json:"storage"`
 	R2        *DuckDBR2 `json:"r2,omitempty"`
-	// Handoff is an explicitly reviewed application ownership protocol, not a lease election.
-	Handoff string `json:"handoff,omitempty"`
+	// Writer is the ownership protocol the image declares in its dev.berth.duckdb.writer label
+	// (duckdb.WriterHandoff, duckdb.WriterLease); "" is a single writer, one copy at a time.
+	Writer string `json:"writer,omitempty"`
 }
 
 // DuckDBR2 is the bucket of a DuckDB database with Storage r2.
@@ -478,6 +483,9 @@ type Deployment struct {
 	FinishedAt    time.Time `json:"finished_at,omitempty"`
 	// LogsPruned: the build log and timeline were deleted by log retention; the row stays.
 	LogsPruned bool `json:"logs_pruned"`
+	// Writer is the DuckDB writer protocol the agent verified on this deployment's image ("" =
+	// none verified). A later deployment overlaps this one's instances only under the same one.
+	Writer string `json:"writer,omitempty"`
 }
 
 // DeployEvent is one line of a deployment's timeline.

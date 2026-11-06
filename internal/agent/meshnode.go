@@ -181,21 +181,32 @@ func (m *meshRuntime) RemoveOrphanVolume(ctx context.Context, name string) error
 
 // The teardown commands must reach Docker through the runtime the agent really uses.
 var (
-	_ InstanceRemover    = (*meshRuntime)(nil)
-	_ DataRemover        = (*meshRuntime)(nil)
-	_ NodeCleaner        = (*meshRuntime)(nil)
-	_ InstanceRemover    = (*docker.Runtime)(nil)
-	_ DataRemover        = (*docker.Runtime)(nil)
-	_ NodeCleaner        = (*docker.Runtime)(nil)
-	_ JobRunner          = (*meshRuntime)(nil)
-	_ JobRunner          = (*docker.Runtime)(nil)
-	_ CacheCleaner       = (*build.Builder)(nil)
-	_ SystemMemoryReader = (*meshRuntime)(nil)
-	_ SystemMemoryReader = (*docker.Runtime)(nil)
+	_ InstanceRemover     = (*meshRuntime)(nil)
+	_ DataRemover         = (*meshRuntime)(nil)
+	_ NodeCleaner         = (*meshRuntime)(nil)
+	_ InstanceRemover     = (*docker.Runtime)(nil)
+	_ DataRemover         = (*docker.Runtime)(nil)
+	_ NodeCleaner         = (*docker.Runtime)(nil)
+	_ JobRunner           = (*meshRuntime)(nil)
+	_ JobRunner           = (*docker.Runtime)(nil)
+	_ CacheCleaner        = (*build.Builder)(nil)
+	_ SystemMemoryReader  = (*meshRuntime)(nil)
+	_ SystemMemoryReader  = (*docker.Runtime)(nil)
+	_ ImageWriterVerifier = (*meshRuntime)(nil)
+	_ ImageWriterVerifier = (*docker.Runtime)(nil)
 )
 
 func (m *meshRuntime) PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
 	return m.rt().PullImage(ctx, image, auth)
+}
+
+// The dispatcher finds these by type assertion; without them production agents (which always
+// wrap the runtime) report the checks unavailable.
+func (m *meshRuntime) VerifyImageRevision(ctx context.Context, image, expected string) error {
+	return m.rt().VerifyImageRevision(ctx, image, expected)
+}
+func (m *meshRuntime) VerifyImageWriter(ctx context.Context, image, writer string) error {
+	return m.rt().VerifyImageWriter(ctx, image, writer)
 }
 func (m *meshRuntime) ContainerRunning(ctx context.Context, id string) (bool, string, error) {
 	return m.rt().ContainerRunning(ctx, id)
