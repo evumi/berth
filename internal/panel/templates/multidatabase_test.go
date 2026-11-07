@@ -424,3 +424,25 @@ func TestMultiDatabaseEitherBindChoosesCaller(t *testing.T) {
 		t.Fatal("bound app got no host")
 	}
 }
+
+func TestMultiDatabaseBindsExistingLibSQL(t *testing.T) {
+	ctx := context.Background()
+	ms, org, p, env, in := setup(t)
+	db := existingDB(t, in, org, p, "libsql")
+	tpl := &Template{
+		ID: "libsqltpl", Name: "n", Icon: "i", Description: Text{EN: "e", ZH: "z"},
+		Databases: []Database{{Name: "db", Kind: "libsql", EnvPrefix: "SLUICE_DB", Bind: "either", LinkTo: []string{"app"}}},
+		Compose:   `services: {app: {image: a:1, ports: ["8080"]}}`,
+	}
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, nil, false, map[string]DatabaseChoice{"SLUICE_DB": {Mode: "existing", ServiceID: db.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Databases) != 0 || len(res.Bound) != 1 || res.Bound[0].ServiceID != db.ID {
+		t.Fatalf("databases = %+v bound = %+v", res.Databases, res.Bound)
+	}
+	v := appVars(t, ms, org, env.ID, res.Services)
+	if v["LIBSQL_URL"] == "" || v["LIBSQL_AUTH_TOKEN"] == "" || v["SLUICE_DB_URL"] != v["LIBSQL_URL"] {
+		t.Fatal("bound app did not get LIBSQL_URL and LIBSQL_AUTH_TOKEN")
+	}
+}

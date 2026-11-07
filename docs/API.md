@@ -1225,13 +1225,14 @@ A compose entry's `databases` (ARCHITECTURE "Template databases") replaces the s
 ever had), `existing` (`databases.{ENV_PREFIX}.service_id` must name one of the project's own
 databases of that `kind`; a wrong kind, a service that is not a database, or one outside this
 org/project is 422) or `either` (the caller picks; omitting a choice defaults to `new`). Only
-postgres and redis support `existing`/`either`. A bound database is never created, deployed or
+postgres, redis and libsql support `existing`/`either`; a D2 libSQL database cannot be bound (422). A bound database is never created, deployed or
 deleted by this install; `bound` in the response lists `{env_prefix, service_id}` for each one.
 `databases` in the response lists every database this install created (`new`), alongside the
 legacy singular `database` (its first one, for callers that only know about one). Binding an
 existing postgres database creates a dedicated database/role for this application alone
 (never the bound database's own credentials); binding redis allocates it a database index none
-of the instance's other bound applications already uses. Deleting the application later needs
+of the instance's other bound applications already uses; binding libsql shares the whole
+database and its `LIBSQL_URL`/`LIBSQL_AUTH_TOKEN` (one server is one database with one token). Deleting the application later needs
 `?confirm=<service slug>` on `DELETE .../services/{service}` if it isolated a Postgres
 database/role this way (see below); the bound database itself is unaffected either way.
 

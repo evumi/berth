@@ -3718,7 +3718,7 @@ existing catalog templates retain their installation semantics (same services, s
 template that must not collide with a declared `variables`/`project_variables` key (or that
 key's own derived `_HOST`/.../`_DB` suffix). `bind` is `new` (install always creates a fresh
 database), `existing` (install must bind one of the project's own databases of the same kind)
-or `either` (the caller chooses). Only postgres and redis support `existing`/`either`; any
+or `either` (the caller chooses). Only postgres, redis and libsql (not D2) support `existing`/`either`; any
 other kind is refused at catalog load, before it ever reaches a real install. A Git template's
 D2 database keeps its own single-`database` path entirely (`git.go`); `databases` (plural) is
 refused there.
@@ -3772,6 +3772,12 @@ the instance's own default connection) none of the instance's other bound links 
 the connection, not the index); the link's host resolution is the same
 `serviceaddress.Hostname` every ordinary link already uses, which already resolves to the
 proxy/primary for a replicated redis (§16b), so a multi-replica bind needs no special case.
+Binding an existing libsql database is not isolated: a libSQL server is one database behind one
+full-access token, so the application gets that database's `LIBSQL_URL` and
+`LIBSQL_AUTH_TOKEN` (plus the `<EnvPrefix>_*` split keys), the same values an ordinary link
+gives, refreshed on every deployment so a rotated token keeps reaching it. Bind a libSQL
+database an application owns alone. A D2 libSQL database is refused: its links go through the
+D2 gateway, not a container host.
 Other kinds do not support binding an existing database in this release (refused at catalog
 load, see above).
 

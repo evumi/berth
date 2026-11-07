@@ -791,7 +791,7 @@ export interface TemplateDatabase {
   /** Compose variable prefix: ${PREFIX_HOST}, _PORT, _USER, _PASSWORD, _NAME, _URL (redis: _DB). */
   env_prefix: string
   /** "new" always creates one; "existing" must bind one of the project's own; "either": the
-   * installer chooses (TemplateDatabaseChoice). Only postgres and redis support existing/either. */
+   * installer chooses (TemplateDatabaseChoice). Only postgres, redis and libsql support existing/either. */
   bind: 'new' | 'existing' | 'either'
 }
 

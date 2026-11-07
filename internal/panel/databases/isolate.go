@@ -10,7 +10,11 @@ package databases
 //     never SQL built here or sent as a string;
 //   - redis: a logical database index (1-15; 0 stays the instance's own default connection)
 //     none of the instance's other links already uses, with the instance's own shared password
-//     (Redis authenticates the connection, not the index).
+//     (Redis authenticates the connection, not the index);
+//   - libsql: not isolated. A libSQL server is one database behind one full-access token, so
+//     the application shares the database and its token, exactly what an ordinary link gives.
+//     Bind a libSQL database an application owns alone. D2 libSQL is not bindable: its links
+//     go through the D2 gateway (PrepareDeploy), not a container host.
 //
 // Other kinds are rejected (templates.go's catalog validation already refuses them earlier).
 
@@ -197,9 +201,14 @@ func (m *Manager) linkExistingVars(ctx context.Context, st store.Store, os store
 	return nil
 }
 
+// Bindable reports whether a template may bind an existing database of kind instead of creating
+// one (Database.Bind "existing" or "either").
+func Bindable(kind string) bool { return kind == "postgres" || kind == "redis" || kind == "libsql" }
+
 // LinkExisting binds serviceID to databaseID, a database the caller selected (never one this
 // call creates): postgres gets a dedicated database and role (never the instance's own admin
-// credentials); redis gets an allocated database index with the instance's own shared password.
+// credentials); redis gets an allocated database index with the instance's own shared password;
+// libsql shares the whole database and its token.
 // templateID names the Postgres identifier (identifierFor); prefix is the template's env_prefix
 // for this database (ARCHITECTURE "template databases"). The caller (templates.Installer) has
 // already checked that databaseID is a database of the right kind in the same org and project;
@@ -223,8 +232,11 @@ func (m *Manager) LinkExisting(ctx context.Context, st store.Store, orgID, datab
 		return ErrNotDatabase
 	}
 	kind := db.Source.DatabaseKind
-	if kind != "postgres" && kind != "redis" {
+	if !Bindable(kind) {
 		return fmt.Errorf("binding an existing %s database is not supported: %w", kind, core.ErrInvalid)
+	}
+	if db.Platform == core.PlatformD2 {
+		return fmt.Errorf("binding an existing D2 database is not supported: %w", core.ErrInvalid)
 	}
 	if kind == "postgres" {
 		p, err := m.PrepareLinkExistingPostgres(ctx, st, orgID, databaseID, templateID)
@@ -259,11 +271,11 @@ func (m *Manager) LinkExisting(ctx context.Context, st store.Store, orgID, datab
 	if err != nil {
 		return err
 	}
-	idx, err := allocateRedisDB(existing)
-	if err != nil {
-		return err
+	if kind == "redis" {
+		if link.RedisDB, err = allocateRedisDB(existing); err != nil {
+			return err
+		}
 	}
-	link.RedisDB = idx
 	if err := os.AddServiceLink(ctx, link); err != nil {
 		return err
 	}
@@ -273,7 +285,10 @@ func (m *Manager) LinkExisting(ctx context.Context, st store.Store, orgID, datab
 		if err != nil {
 			return err
 		}
-		creds[e.ID] = Credentials{User: base.User, Password: base.Password, Database: strconv.Itoa(link.RedisDB)}
+		if kind == "redis" {
+			base = Credentials{User: base.User, Password: base.Password, Database: strconv.Itoa(link.RedisDB)}
+		}
+		creds[e.ID] = base
 	}
 	return m.linkExistingVars(ctx, st, os, db, kind, prefix, envs, shared, scope, preview, creds, t.ID, by)
 }

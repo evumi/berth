@@ -68,8 +68,8 @@ type Database struct {
 	EnvPrefix string `yaml:"env_prefix,omitempty" json:"env_prefix,omitempty"`
 	// Bind is "new" (install always creates a fresh database), "existing" (install must bind
 	// one of the project's existing databases of the same kind) or "either" (the caller chooses
-	// at install time). Default "new". Only postgres and redis support "existing"/"either" in
-	// this release; any other kind is refused at catalog load/validation time.
+	// at install time). Default "new". Only postgres, redis and libsql support "existing"/"either"
+	// (databases.Bindable); any other kind is refused at catalog load/validation time.
 	Bind string `yaml:"bind,omitempty" json:"bind,omitempty"`
 }
 
@@ -359,8 +359,8 @@ func normalizeDatabases(t *Template) error {
 		if !bindModes[d.Bind] {
 			return fmt.Errorf("database %s: bind must be new, existing or either: %w", d.Name, core.ErrInvalid)
 		}
-		if d.Bind != "new" && d.Kind != "postgres" && d.Kind != "redis" {
-			return fmt.Errorf("database %s: binding an existing %s database is not supported yet; only postgres and redis: %w", d.Name, d.Kind, core.ErrInvalid)
+		if d.Bind != "new" && !databases.Bindable(d.Kind) {
+			return fmt.Errorf("database %s: binding an existing %s database is not supported yet; only postgres, redis and libsql: %w", d.Name, d.Kind, core.ErrInvalid)
 		}
 		if d.EnvPrefix == "" || !envPrefixPattern.MatchString(d.EnvPrefix) {
 			return fmt.Errorf("database %s: env_prefix must be an uppercase identifier: %w", d.Name, core.ErrInvalid)
@@ -609,7 +609,7 @@ func (in *Installer) resolveDatabases(ctx context.Context, os store.OrgStore, t 
 		case "new":
 			out = append(out, plannedDB{spec: d})
 		case "existing":
-			if d.Kind != "postgres" && d.Kind != "redis" {
+			if !databases.Bindable(d.Kind) {
 				// Unreachable: normalizeDatabases already refused this at catalog load time.
 				return nil, &InputError{"databases." + d.EnvPrefix, "binding an existing " + d.Kind + " database is not supported"}
 			}
@@ -629,6 +629,9 @@ func (in *Installer) resolveDatabases(ctx context.Context, os store.OrgStore, t 
 			}
 			if svc.Source.DatabaseKind != d.Kind {
 				return nil, &InputError{"databases." + d.EnvPrefix, "the selected service is not a " + d.Kind + " database"}
+			}
+			if svc.Platform == core.PlatformD2 {
+				return nil, &InputError{"databases." + d.EnvPrefix, "a D2 database cannot be bound"}
 			}
 			out = append(out, plannedDB{spec: d, existing: svc})
 		default:
