@@ -174,13 +174,45 @@ func TestLinkExistingRedisAllocatesDistinctIndices(t *testing.T) {
 
 func TestLinkExistingRejectsUnsupportedKinds(t *testing.T) {
 	ctx := context.Background()
-	for _, kind := range []string{"mysql", "mongodb", "libsql"} {
+	for _, kind := range []string{"mysql", "mongodb"} {
 		f := setup(t)
 		f.m.Isolator = &fakeIsolator{}
 		db := f.newDB(t, kind)
 		if err := f.m.LinkExisting(ctx, f.ms, f.org, db.ID, f.app.ID, "t", "P", "usr_x"); !errors.Is(err, core.ErrInvalid) {
 			t.Fatalf("%s: %v", kind, err)
 		}
+	}
+}
+
+// TestLinkExistingLibSQLSharesTheDatabase: a libSQL server has one database and one token, so a
+// bound application gets both (as an ordinary link would), with no Redis index, and a refresh
+// keeps following the database's current token.
+func TestLinkExistingLibSQLSharesTheDatabase(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	db := f.newDB(t, "libsql")
+	if err := f.m.LinkExisting(ctx, f.ms, f.org, db.ID, f.app.ID, "sluice", "SLUICE_DB", "usr_x"); err != nil {
+		t.Fatal(err)
+	}
+	links, err := f.os.ServiceLinks(ctx, db.ID)
+	if err != nil || len(links) != 1 || links[0].RedisDB != -1 || links[0].EnvPrefix != "SLUICE_DB" {
+		t.Fatalf("links = %+v, %v", links, err)
+	}
+	app := vars(t, f.os, f.prod.ID, f.app.ID)
+	dbVars := vars(t, f.os, f.prod.ID, db.ID)
+	token := dbVars[LibSQLTokenKey]
+	if token == "" || app[LibSQLTokenKey] != token || app["SLUICE_DB_PASSWORD"] != token {
+		t.Fatal("app did not get the database's token")
+	}
+	if !strings.HasPrefix(app[LibSQLURLKey], "http://") || app["SLUICE_DB_URL"] != app[LibSQLURLKey] || app["SLUICE_DB_PORT"] != "8080" {
+		t.Fatalf("libsql link variables: url=%q port=%q", app[LibSQLURLKey], app["SLUICE_DB_PORT"])
+	}
+	setVar(t, f.ms, f.org, f.prod.ID, db.ID, LibSQLTokenKey, "rotated-token")
+	if err := f.m.PrepareDeploy(ctx, f.os, f.app, f.prod); err != nil {
+		t.Fatal(err)
+	}
+	if got := vars(t, f.os, f.prod.ID, f.app.ID)[LibSQLTokenKey]; got != "rotated-token" {
+		t.Fatal("bound libsql link did not follow the database's token")
 	}
 }
 
