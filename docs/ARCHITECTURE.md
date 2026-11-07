@@ -2184,7 +2184,9 @@ only a new or changed member count is checked, so an existing two-member cluster
     and closes its sessions (`on-marked-down shutdown-sessions`). The check's
     `expect min-recv 40 string role:master` decides on the first 40 bytes of the `INFO
     replication` reply (the role line ends by byte 33), so a replica fails at once instead of
-    at `timeout check`; it runs every 200 ms (`fall 2`, `rise 1`): the old primary leaves and
+    at `timeout check` (3 s, which only bounds a stalled member: a proxy on another node reaches
+    the primary over the mesh, where a healthy check already takes ~0.5 s); it runs every 200 ms
+    (`fall 2`, `rise 1`): the old primary leaves and
     the new one joins within about 0.5 s, during which a new connection can reach either member
     (or, briefly, none). Proxies are reused across deployments, so the configuration's first
     line carries a hash of the proxy script (`databases.ProxyConfigVersion`, read with control

@@ -169,6 +169,10 @@ func TestRedisProxyDetectsDemotionFast(t *testing.T) {
 	var checks []string
 	for _, l := range lines {
 		l = strings.TrimSpace(l)
+		// A cross-node check of a healthy primary takes ~500ms over the mesh.
+		if strings.HasPrefix(l, "timeout check ") && l != "timeout check 3s" {
+			t.Errorf("%q, want timeout check 3s", l)
+		}
 		if strings.HasPrefix(l, "default-server ") {
 			for _, want := range []string{" inter 200ms ", " fall 2 ", " rise 1 ", " on-marked-down shutdown-sessions"} {
 				if !strings.Contains(l+" ", want) {

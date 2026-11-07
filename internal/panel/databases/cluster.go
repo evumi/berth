@@ -523,7 +523,9 @@ exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 // first 40 bytes of the INFO reply conclusive (HAProxy clears its input before each send, and
 // the role line ends by byte 33), and the pipelined QUIT closes the check connection cleanly.
 // Checks run every 200ms; fall 2 keeps one slow answer from dropping a healthy primary's
-// sessions. The first line carries a version (proxyConfigLine) that the panel reads back.
+// sessions. A demotion fails the expect at once, so "timeout check" only bounds a stalled
+// member: it is 3s because a proxy on another node reaches the primary through the mesh, where
+// a healthy check already takes ~500ms and 1s timed out several times an hour. The first line carries a version (proxyConfigLine) that the panel reads back.
 // With the external TLS certificate present, a TLS-only frontend on 6380 serves the published
 // port.
 const haproxyRedisTemplate = `set -eu
@@ -540,7 +542,7 @@ defaults
 	timeout connect 2s
 	timeout client 1h
 	timeout server 1h
-	timeout check 1s
+	timeout check 3s
 	default-server init-addr none resolvers docker inter 200ms fall 2 rise 1 on-marked-down shutdown-sessions
 frontend redis
 	bind :6379
