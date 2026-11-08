@@ -1006,7 +1006,11 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			delete(c.proxies, id)
 			continue
 		}
-		if !c.proxyOutdated(ctx, p) {
+		outdated, err := c.proxyOutdated(ctx, p)
+		if err != nil {
+			return err
+		}
+		if !outdated {
 			continue
 		}
 		r.event(ctx, "", fmt.Sprintf("The database proxy kept on node %s runs an older configuration and is stopped; its client connections are closed once and reconnect through the other proxies.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
@@ -1061,7 +1065,13 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			n := c.nodes[id]
 			loopback = NeedsMigration(*old, &n)
 		}
-		outdated := old != nil && bindingMatches && !loopback && c.proxyOutdated(ctx, old)
+		outdated := false
+		if old != nil && bindingMatches && !loopback {
+			outdated, err = c.proxyOutdated(ctx, old)
+			if err != nil {
+				return err
+			}
+		}
 		if old != nil && bindingMatches && !outdated && !loopback {
 			if err := c.serve(ctx, old); err != nil {
 				return err
@@ -1121,6 +1131,9 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		}
 		env := r.env_()
 		maps.Copy(env, databases.ProxyEnv(r.svc.Slug, c.primary()))
+		if c.kind == "postgres" {
+			env[databases.PostgresPoolModeEnv] = databases.PostgresPoolMode(r.svc)
+		}
 		spec := instanceSpec{image: databases.ProxyImage(c.kind), command: databases.ProxyCommand(c.kind), aliases: []string{r.svc.Slug},
 			member: databases.ProxyMember, resources: proxyResources, external: external, execCommand: true}
 		r.logf(ctx, "Starting the database proxy on node %s.", nodeName(node))
@@ -1146,19 +1159,22 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 }
 
 // proxyOutdated reports whether a running proxy was started with an older configuration than
-// databases.ProxyConfigVersion. A proxy that cannot be read is kept: replacing it closes its
-// client sessions.
-func (c *cluster) proxyOutdated(ctx context.Context, p *core.Instance) bool {
-	want := databases.ProxyConfigVersion(c.kind)
+// the service requires. An explicit mode requires a verifiable configuration.
+// Legacy settings keep an unreadable proxy to preserve its client sessions.
+func (c *cluster) proxyOutdated(ctx context.Context, p *core.Instance) (bool, error) {
+	want := databases.ServiceProxyConfigVersion(c.r.svc)
 	if want == "" {
-		return false
+		return false, nil
 	}
 	res, err := c.control(ctx, p, "proxy_config", "", "")
 	if err != nil {
+		if c.kind == "postgres" && c.r.svc.Source.DatabasePoolMode != "" {
+			return false, fmt.Errorf("cannot verify the PostgreSQL proxy pooling mode: %w", err)
+		}
 		c.r.event(ctx, "", "Warning: the configuration of database proxy "+p.ID+" could not be read, so it is kept and may still route clients with an older configuration (for Redis: up to about 2 s of READONLY after a switchover); the next deployment checks again. "+c.r.red.String(humanize(err)))
-		return false
+		return false, nil
 	}
-	return res.GetPosition() != want
+	return res.GetPosition() != want, nil
 }
 
 // retire drains old proxies (their clients finish on them while new ones reach the other
@@ -1222,7 +1238,11 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; %s", p, to, c.eng.switchNote()))
+	note := c.eng.switchNote()
+	if c.kind == "postgres" && databases.PostgresPoolMode(r.svc) == "session" {
+		note = "session-pool clients are disconnected and must reconnect and reacquire session locks."
+	}
+	r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; %s", p, to, note))
 	if err := c.eng.switchover(ctx, c, to); err != nil {
 		return fmt.Errorf("switchover to member %d: %w", to, err)
 	}
@@ -1266,8 +1286,14 @@ func (pgEngine) leaving(context.Context, *cluster, int) error { return nil }
 func (pgEngine) switchNote() string                           { return "the proxies hold queries meanwhile." }
 
 func (pgEngine) hold(ctx context.Context, c *cluster) error {
+	op := "proxy_pause"
+	if databases.PostgresPoolMode(c.r.svc) == "session" {
+		// A session may hold locks while idle. Disconnect it so the client learns
+		// that its locks and session state are gone before the primary changes.
+		op = "proxy_kill"
+	}
 	for _, p := range c.proxyList() {
-		if _, err := c.control(ctx, p, "proxy_pause", "", ""); err != nil {
+		if _, err := c.control(ctx, p, op, "", ""); err != nil {
 			_ = pgEngine{}.release(context.WithoutCancel(ctx), c)
 			return err
 		}
@@ -1288,6 +1314,7 @@ func (pgEngine) release(ctx context.Context, c *cluster) error {
 	for _, p := range c.proxyList() {
 		if _, err := c.control(ctx, p, "proxy_primary", target, ""); err != nil {
 			errs = append(errs, err)
+			continue
 		}
 		if _, err := c.control(ctx, p, "proxy_resume", "", ""); err != nil {
 			errs = append(errs, err)

@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -89,6 +90,8 @@ type step struct {
 	env     []string
 	stdin   string
 	timeout time.Duration
+	// stdoutLimit overrides the default for bounded, larger administrative listings.
+	stdoutLimit int
 	// tolerate reports whether a failed run is the state the step wants anyway (e.g. RESUME
 	// on a proxy that is not paused); stderr never leaves the agent.
 	tolerate func(stderr string) bool
@@ -120,6 +123,24 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 		return nil, err
 	}
 	switch q.GetOp() {
+	case "proxy_kill", "proxy_pause":
+		if postgresSessionHold(q, env) {
+			err := holdPostgresSessions(ctx, env, func(ctx context.Context, s step) ([]byte, error) {
+				return r.exec(ctx, q.GetContainerId(), s)
+			})
+			if err != nil {
+				return nil, fmt.Errorf("postgres %s: %w", q.GetOp(), err)
+			}
+			return &agentpb.DatabaseControlResult{Ready: true}, nil
+		}
+	case "proxy_resume":
+		if q.GetKind() == "postgres" {
+			res, err := r.resumePostgresSessions(ctx, q.GetContainerId(), env)
+			if err != nil {
+				return nil, fmt.Errorf("postgres proxy_resume: %w", err)
+			}
+			return res, nil
+		}
 	case "external_tls_config":
 		return &agentpb.DatabaseControlResult{Position: r.externalTLSFingerprint(ctx, q.GetContainerId(), q.GetKind(), env)}, nil
 	case "external_tls_rotate":
@@ -393,9 +414,9 @@ func pgbouncerAdmin(env map[string]string, cmd string, timeout time.Duration, to
 func planPgBouncer(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 	switch q.GetOp() {
 	case "proxy_pause":
-		return &op{steps: []step{pgbouncerAdmin(env, "PAUSE", 40*time.Second, contains("already suspended/paused"))}}, nil
+		return &op{steps: []step{pgbouncerAdmin(env, "PAUSE", 40*time.Second, contains("already paused"))}}, nil
 	case "proxy_resume":
-		return &op{steps: []step{pgbouncerAdmin(env, "RESUME", 10*time.Second, contains("not paused/suspended"))}}, nil
+		return &op{steps: []step{pgbouncerAdmin(env, "RESUME", 10*time.Second, contains("pooler is not paused"))}}, nil
 	case "proxy_primary":
 		if err := needTarget(q); err != nil {
 			return nil, err
@@ -410,6 +431,74 @@ func planPgBouncer(q *agentpb.DatabaseControl, env map[string]string) (*op, erro
 			}}, nil
 	}
 	return nil, unsupported(q)
+}
+
+// Older agents used KILL, which leaves per-database holds even in transaction
+// containers. Clear those before the global hold, regardless of the current mode.
+func (r *Runner) resumePostgresSessions(ctx context.Context, containerID string, env map[string]string) (*agentpb.DatabaseControlResult, error) {
+	show := pgbouncerAdmin(env, "SHOW DATABASES", 10*time.Second, nil)
+	for i, arg := range show.argv {
+		if arg == "-tA" {
+			show.argv[i] = "--csv"
+		}
+	}
+	out, err := r.exec(ctx, containerID, show)
+	if err != nil {
+		return nil, err
+	}
+	names, err := pausedPostgresDatabases(out)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		resume := pgbouncerResumeDatabase(env, name)
+		if _, err := r.exec(ctx, containerID, resume); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := r.exec(ctx, containerID, pgbouncerAdmin(env, "RESUME", 10*time.Second, contains("pooler is not paused"))); err != nil {
+		return nil, err
+	}
+	return &agentpb.DatabaseControlResult{Ready: true}, nil
+}
+
+func pgbouncerResumeDatabase(env map[string]string, name string) step {
+	resume := pgbouncerAdmin(env, "", 10*time.Second, nil)
+	resume.argv = append(resume.argv[:len(resume.argv)-2], "-v", "ON_ERROR_STOP=1")
+	resume.env = append(resume.env, "BERTH_DATABASE="+name)
+	resume.stdin = "\\getenv database BERTH_DATABASE\nRESUME :\"database\";\n"
+	return resume
+}
+
+func pausedPostgresDatabases(data []byte) ([]string, error) {
+	rows, err := csv.NewReader(bytes.NewReader(data)).ReadAll()
+	if err != nil || len(rows) == 0 {
+		return nil, errors.New("invalid PgBouncer database listing")
+	}
+	nameColumn, pausedColumn := -1, -1
+	for i, col := range rows[0] {
+		switch col {
+		case "name":
+			nameColumn = i
+		case "paused":
+			pausedColumn = i
+		}
+	}
+	if nameColumn < 0 || pausedColumn < 0 {
+		return nil, errors.New("PgBouncer database listing is missing pool state")
+	}
+	var names []string
+	for _, row := range rows[1:] {
+		name := row[nameColumn]
+		if row[pausedColumn] != "1" || name == "pgbouncer" {
+			continue
+		}
+		if name == "" || len(name) > 63 || strings.ContainsAny(name, "\x00\r\n") {
+			return nil, errors.New("invalid paused PostgreSQL database name")
+		}
+		names = append(names, name)
+	}
+	return names, nil
 }
 
 func contains(s string) func(string) bool {
@@ -978,10 +1067,17 @@ func proxysqlExternalReloadStep(env map[string]string) step {
 
 // ---------- exec ----------
 
-type limitedBuffer struct{ bytes.Buffer }
+type limitedBuffer struct {
+	bytes.Buffer
+	limit int
+}
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > maxOutput {
+	limit := b.limit
+	if limit == 0 {
+		limit = maxOutput
+	}
+	if b.Len()+len(p) > limit {
 		return 0, errors.New("output too large")
 	}
 	return b.Buffer.Write(p)
@@ -1010,7 +1106,8 @@ func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 		}
 		_ = att.CloseWrite()
 	}
-	var out, stderr limitedBuffer
+	out := limitedBuffer{limit: s.stdoutLimit}
+	var stderr limitedBuffer
 	if _, err = stdcopy.StdCopy(&out, &stderr, att.Reader); err != nil {
 		if ctx.Err() != nil {
 			return nil, errors.New("timed out")

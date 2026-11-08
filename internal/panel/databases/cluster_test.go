@@ -314,3 +314,38 @@ func TestReplicated(t *testing.T) {
 		t.Fatalf("redis member command %v", got)
 	}
 }
+
+func TestPostgresPoolModes(t *testing.T) {
+	for _, mode := range []string{"", "transaction", "session", "statement", "session\nadmin_users=evil"} {
+		t.Run(mode, func(t *testing.T) {
+			svc := &core.Service{Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres", DatabasePoolMode: mode}}
+			valid := mode == "" || mode == "transaction" || mode == "session"
+			if err := Normalize(svc); (err == nil) != valid {
+				t.Fatalf("Normalize error = %v", err)
+			}
+			if !valid {
+				return
+			}
+			if svc.Source.DatabasePoolMode != mode {
+				t.Fatal("pool mode was lost")
+			}
+			dir := t.TempDir() + "/"
+			script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
+			script = strings.Replace(script, "exec pgbouncer "+dir+"pgbouncer.ini", "cat "+dir+"pgbouncer.ini", 1)
+			cmd := exec.Command("sh", "-c", script)
+			cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg--m0", PostgresPoolModeEnv + "=" + mode, "PATH=/usr/bin:/bin"}
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(string(out), ServiceProxyConfigVersion(svc)+"\n") || !strings.Contains(string(out), "pool_mode = "+PostgresPoolMode(svc)+"\n") {
+				t.Fatalf("unexpected config: %s", out)
+			}
+		})
+	}
+	for _, kind := range []string{"redis", "libsql", "mysql", "mongodb"} {
+		if err := ValidatePoolMode(kind, "session"); err == nil {
+			t.Fatalf("accepted pool mode for %s", kind)
+		}
+	}
+}

@@ -458,3 +458,43 @@ func TestLibSQLReachedPrimary(t *testing.T) {
 		}
 	}
 }
+
+func TestPostgresSessionHoldSelection(t *testing.T) {
+	for _, tc := range []struct {
+		kind, op, mode string
+		want           bool
+	}{
+		{"postgres", "proxy_kill", "transaction", true},
+		{"postgres", "proxy_kill", "", true},
+		{"postgres", "proxy_pause", "session", true},
+		{"postgres", "proxy_pause", "transaction", false},
+		{"postgres", "proxy_pause", "", false},
+		{"mysql", "proxy_pause", "session", false},
+	} {
+		q := &agentpb.DatabaseControl{Kind: tc.kind, Op: tc.op}
+		if got := postgresSessionHold(q, map[string]string{"BERTH_PG_POOL_MODE": tc.mode}); got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+
+func TestPausedPostgresDatabases(t *testing.T) {
+	data := []byte("name,paused\napp,1\npgbouncer,1\nidle,0\n\"odd,db\",1\n")
+	names, err := pausedPostgresDatabases(data)
+	if err != nil || strings.Join(names, "|") != "app|odd,db" {
+		t.Fatalf("names %v: %v", names, err)
+	}
+	for _, data := range []string{"", "name,other\napp,1\n", "name,paused\napp\n", "name,paused\n,1\n"} {
+		if _, err := pausedPostgresDatabases([]byte(data)); err == nil {
+			t.Fatalf("accepted malformed listing %q", data)
+		}
+	}
+	name := `odd"; KILL; --`
+	step := pgbouncerResumeDatabase(env, name)
+	if strings.Contains(strings.Join(step.argv, " "), name) || strings.Contains(step.stdin, name) || !strings.Contains(step.stdin, `RESUME :"database"`) {
+		t.Fatal("database name must use psql identifier quoting")
+	}
+	if step.env[len(step.env)-1] != "BERTH_DATABASE="+name {
+		t.Fatal("database name did not travel through the environment")
+	}
+}

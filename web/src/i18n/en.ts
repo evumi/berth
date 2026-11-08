@@ -1644,6 +1644,11 @@ export const en: Messages = {
   db: {
     kinds: { postgres: 'PostgreSQL', mysql: 'MySQL', redis: 'Redis', mongodb: 'MongoDB', libsql: 'libSQL' },
     newTitle: 'Add a database',
+    poolMode: 'PostgreSQL pooling mode',
+    poolModeHint: 'Deploy the database after changing this setting. Session pooling supports advisory locks and LISTEN/NOTIFY. Primary switches disconnect clients, which must reconnect and reacquire locks. In-flight transactions may be interrupted.',
+    poolTransaction: 'Transaction',
+    poolSession: 'Session',
+    sessionBindingHint: 'Requires session pooling. For an existing PostgreSQL service, select Session in its settings and deploy it before binding.',
     managedStartup: 'Berth manages database startup automatically. No startup command is needed.',
     redisMode: 'Redis deployment mode',
     redisHA: 'HA primary and replicas (default, 3 members)',

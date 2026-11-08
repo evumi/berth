@@ -41,6 +41,12 @@ func TestOrgSharedLink(t *testing.T) {
 			p := &pushes{}
 			f.m.Isolator, f.m.Push = iso, p
 			db := f.newDB(t, kind, f.app.ID)
+			if kind == "postgres" {
+				db.Source.DatabasePoolMode = "session"
+				if err := f.os.UpdateService(ctx, db); err != nil {
+					t.Fatal(err)
+				}
+			}
 			bProd, bPreview, api := f.otherProject(t)
 
 			if err := f.m.Link(ctx, f.org, db.ID, api.ID, ""); !errors.Is(err, core.ErrNotFound) {
@@ -67,6 +73,9 @@ func TestOrgSharedLink(t *testing.T) {
 			}
 			switch kind {
 			case "postgres":
+				if len(iso.requiredModes) != 1 || iso.requiredModes[0] != "" {
+					t.Fatalf("ordinary orgshare link required modes = %v", iso.requiredModes)
+				}
 				if len(iso.provisioned) != 1 || !strings.HasPrefix(iso.provisioned[0], f.prod.ID+"/t_shared_") {
 					t.Fatalf("provisioned %v", iso.provisioned)
 				}

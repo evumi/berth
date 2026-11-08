@@ -335,7 +335,10 @@ func Normalize(svc *core.Service) error {
 	if v := svc.Source.DatabaseVersion; v != "" && v != k.Version {
 		return fmt.Errorf("%s version %s is not available; supported: %s", k.Name, v, k.Version)
 	}
-	svc.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name, DatabaseVersion: k.Version, Image: k.Image}
+	if err := ValidatePoolMode(k.Name, svc.Source.DatabasePoolMode); err != nil {
+		return err
+	}
+	svc.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name, DatabaseVersion: k.Version, Image: k.Image, DatabasePoolMode: svc.Source.DatabasePoolMode}
 	svc.Public = false
 	svc.Port = k.Port
 	svc.Stateful = true

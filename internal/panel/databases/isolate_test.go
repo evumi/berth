@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
@@ -15,16 +16,18 @@ import (
 // fakeIsolator is a PostgresIsolator that never talks to an agent; it records every call so
 // tests can assert how many times, and with what, it was invoked.
 type fakeIsolator struct {
+	requiredModes []string
 	provisioned   []string // "envID/name/password"
 	deprovisioned []string // "envID/name"
 	fail          bool
 }
 
-func (f *fakeIsolator) Provision(_ context.Context, _ *core.Service, envID, name, password string) error {
+func (f *fakeIsolator) Provision(_ context.Context, _ *core.Service, envID, name, password, requiredPoolMode string) error {
 	if f.fail {
 		return errors.New("isolator unavailable")
 	}
 	f.provisioned = append(f.provisioned, envID+"/"+name+"/"+password)
+	f.requiredModes = append(f.requiredModes, requiredPoolMode)
 	return nil
 }
 
@@ -383,4 +386,105 @@ func setVar(t *testing.T, st store.Store, orgID, envID, serviceID, key, value st
 		}
 	}
 	t.Fatalf("variable %s/%s/%s not found", envID, serviceID, key)
+}
+
+type poolModeAgents struct {
+	versions map[string]string
+	checked  []string
+	err      error
+	failed   bool
+}
+
+func (a *poolModeAgents) Send(_ context.Context, _ string, message *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	q := message.GetDatabaseControl()
+	a.checked = append(a.checked, q.GetInstanceId())
+	if a.err != nil {
+		return nil, a.err
+	}
+	return &agentpb.CommandResult{Ok: !a.failed, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: &agentpb.DatabaseControlResult{Position: a.versions[q.GetInstanceId()]}}}, nil
+}
+
+func TestPoolModeBindingChecksServingProxies(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	db := f.newDB(t, "postgres")
+	db.Source.DatabasePoolMode = "session"
+	agents := &poolModeAgents{versions: map[string]string{}}
+	isolator := &ControlIsolator{Store: f.ms, Agents: agents}
+	if err := isolator.checkPoolMode(ctx, db, f.prod.ID, "session"); err == nil {
+		t.Fatal("accepted missing proxy")
+	}
+	for _, id := range []string{"first", "second"} {
+		if err := f.os.CreateInstance(ctx, &core.Instance{ID: id, ServiceID: db.ID, EnvironmentID: f.prod.ID, Member: ProxyMember, State: core.InstanceHealthy, Weight: 100}); err != nil {
+			t.Fatal(err)
+		}
+		agents.versions[id] = ServiceProxyConfigVersion(db)
+	}
+	if err := isolator.checkPoolMode(ctx, db, f.prod.ID, "session"); err != nil {
+		t.Fatal(err)
+	}
+	agents.versions["second"] = ProxyConfigVersion("postgres")
+	if err := isolator.checkPoolMode(ctx, db, f.prod.ID, "session"); err == nil {
+		t.Fatal("accepted a saved setting with a stale transaction proxy")
+	}
+}
+
+func TestProvisionPoolModeRequirement(t *testing.T) {
+	for _, tt := range []struct {
+		name, saved, required, deployed        string
+		proxy, failed, transportError, wantErr bool
+	}{
+		{name: "unspecified accepts saved session without proxy", saved: "session"},
+		{name: "unspecified accepts saved transaction without proxy", saved: "transaction"},
+		{name: "unspecified accepts stale session proxy", saved: "session", deployed: "transaction", proxy: true},
+		{name: "required transaction checks empty saved mode", required: "transaction", deployed: "session", proxy: true, wantErr: true},
+		{name: "required transaction accepts empty saved mode", required: "transaction", deployed: "transaction", proxy: true},
+		{name: "required transaction rejects missing proxy", required: "transaction", wantErr: true},
+		{name: "required session rejects missing proxy", saved: "session", required: "session", wantErr: true},
+		{name: "required session rejects stale proxy", saved: "session", required: "session", deployed: "transaction", proxy: true, wantErr: true},
+		{name: "required session accepts deployed mode", saved: "session", required: "session", deployed: "session", proxy: true},
+		{name: "required mode rejects saved mismatch", required: "session", deployed: "session", proxy: true, wantErr: true},
+		{name: "required mode rejects agent failure", required: "transaction", deployed: "transaction", proxy: true, failed: true, wantErr: true},
+		{name: "required mode rejects transport error", required: "transaction", deployed: "transaction", proxy: true, transportError: true, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := setup(t)
+			db := f.newDB(t, "postgres")
+			db.Source.DatabasePoolMode = tt.saved
+			primary := &core.Instance{ID: "primary", ServiceID: db.ID, EnvironmentID: f.prod.ID, NodeID: "node", ContainerID: "primary-container", State: core.InstanceHealthy, Weight: 100}
+			if err := f.os.CreateInstance(ctx, primary); err != nil {
+				t.Fatal(err)
+			}
+			agents := &poolModeAgents{versions: map[string]string{}, failed: tt.failed}
+			if tt.transportError {
+				agents.err = errors.New("agent disconnected")
+			}
+			if tt.proxy {
+				if err := f.os.CreateInstance(ctx, &core.Instance{ID: "proxy", ServiceID: db.ID, EnvironmentID: f.prod.ID, Member: ProxyMember, State: core.InstanceHealthy, Weight: 100}); err != nil {
+					t.Fatal(err)
+				}
+				deployed := *db
+				deployed.Source.DatabasePoolMode = tt.deployed
+				agents.versions["proxy"] = ServiceProxyConfigVersion(&deployed)
+			}
+			isolator := &ControlIsolator{Store: f.ms, Agents: agents}
+			err := isolator.Provision(ctx, db, f.prod.ID, "t_app_abcdef", "password", tt.required)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Provision error = %v, wantErr %v", err, tt.wantErr)
+			}
+			provisioned := false
+			for _, id := range agents.checked {
+				if id == "primary" {
+					provisioned = true
+				}
+				if tt.required == "" && id == "proxy" {
+					t.Fatal("checked proxy without a template requirement")
+				}
+			}
+			if provisioned == tt.wantErr {
+				t.Fatalf("provisioned = %v, want %v", provisioned, !tt.wantErr)
+			}
+		})
+	}
 }

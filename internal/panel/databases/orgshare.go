@@ -204,7 +204,7 @@ func (m *Manager) linkShared(ctx context.Context, orgID string, db, t *core.Serv
 		}
 		name, pw := identifierFor("shared"), Password(32)
 		// The agent round trip runs before the write transaction, like a template binding.
-		if err := m.Isolator.Provision(ctx, db, src.ID, name, pw); err != nil {
+		if err := m.Isolator.Provision(ctx, db, src.ID, name, pw, ""); err != nil {
 			return fmt.Errorf("create the dedicated database: %w", err)
 		}
 		link.IsolatedDB = name

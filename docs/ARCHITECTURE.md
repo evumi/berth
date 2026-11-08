@@ -2198,6 +2198,28 @@ only a new or changed member count is checked, so an existing two-member cluster
     whose version cannot be read is kept with a warning event (the next deployment checks
     again).
   - MongoDB: `replSetStepUp` on the target; drivers retry writes across the election.
+- **PostgreSQL session pooling**: `source.database_pool_mode` accepts `transaction` (also the
+  default for existing services with no field) and `session`. Session mode retains the server
+  connection until its client disconnects, supporting session advisory locks and LISTEN/NOTIFY.
+  The mode is included in the proxy configuration version, so a mode change replaces proxies
+  on deployment. Upgrading to the session-pooling release also changes the proxy script hash:
+  the first subsequent deployment replaces existing PostgreSQL proxies, even those using
+  transaction pooling. Existing clients disconnect once and must reconnect; a published external
+  port is unavailable until its replacement proxy is healthy. Upgrade the panel and agents
+  before deploying, and schedule that first deployment for an acceptable reconnect window.
+  The panel overrides the proxy's `BERTH_PG_POOL_MODE` from the service setting.
+  For a session-pool restart or primary switch, the agent starts global `PAUSE`, confirms the
+  hold with `SHOW STATE`, disconnects existing non-admin clients with `KILL_CLIENT`, and waits
+  for backend servers to drain. The global hold also covers newly registered wildcard databases,
+  so they cannot acquire a session between the disconnect and the hold. The agent uses this
+  path for an explicit `proxy_kill` and for `proxy_pause` on a session-mode container.
+  It follows the existing fencing, catch-up, promotion and primary-rewrite sequence. PostgreSQL
+  resume clears any per-database pauses left by older agents before global `RESUME`, regardless
+  of the container's pooling mode. Clients must
+  reconnect and reacquire session locks. In-flight work can be interrupted, and an ambiguous
+  commit outcome must be reconciled by the application. A failed primary rewrite leaves that
+  proxy held. Agents lacking `proxy_kill` fail the hold before fencing. A settings save does not
+  redeploy the database automatically.
 - **Uncertain promotion**: Postgres and MySQL persist a pending promotion before fencing.
   A lost reply is resolved by querying the target's live role. If it cannot be confirmed ready
   and primary, the deployment fails with the old primary fenced and proxies paused. The marker
@@ -2246,9 +2268,10 @@ only a new or changed member count is checked, so an existing two-member cluster
   their next replacement may replicate through it (cascading) until the next deployment; the
   volumes of removed members are not deleted; a panel restart in the middle of replacing a
   member can leave that member stopped until the next deployment; Postgres session features
-  (LISTEN/NOTIFY, session advisory locks, `SET` outside a transaction) do not survive
-  transaction pooling. None of this is verified against real containers by the unit tests
-  (they use fake agents); the docker-tagged tests cover single-copy databases only.
+  (LISTEN/NOTIFY, session advisory locks, `SET` outside a transaction) require session pooling. Deployment unit tests use fake agents. The docker-tagged PostgreSQL session test covers
+  lock ownership across transactions, exclusion and explicit unlock, disconnect cleanup,
+  holding new connections and wildcard databases, and reconnecting to a rewritten primary
+  target. It uses two disposable independent databases and does not test replication.
 
 ## 17. Deletion and teardown
 
@@ -3710,7 +3733,7 @@ panel URL, so flows started on another panel host are redirected there first.
 ## Template databases
 
 A compose template may declare more than one managed database (`internal/panel/templates`:
-`Template.Databases`, each a `{name, kind, replicas, link_to, env_prefix, bind}`). The legacy
+`Template.Databases`, each a `{name, kind, replicas, link_to, env_prefix, bind, pool_mode}`). The legacy
 singular `database` field still works unchanged: `load` normalizes it into a one-entry
 `Databases` with `env_prefix: DB, bind: new`, so every installer reads only `Databases` and the
 existing catalog templates retain their installation semantics (same services, same `DB_HOST`/`DB_PORT`/
@@ -3722,6 +3745,17 @@ or `either` (the caller chooses). Only postgres, redis and libsql (not D2) suppo
 other kind is refused at catalog load, before it ever reaches a real install. A Git template's
 D2 database keeps its own single-`database` path entirely (`git.go`); `databases` (plural) is
 refused there.
+
+A PostgreSQL entry may require `pool_mode: session` or `transaction`. New services store this
+as `source.database_pool_mode`. An existing service must already select that mode. Before
+provisioning its isolated database/role, the control isolator verifies the current configuration
+of every healthy, routed proxy in each required environment, including the shared preview
+scope. A settings change alone therefore cannot satisfy a session-pool binding. Select the
+mode in the database settings and deploy it first. An explicit template `transaction` requirement
+also verifies proxies when the saved service mode is empty (the transaction default). Omitted
+template requirements and ordinary cross-project sharing do not verify proxy pooling mode,
+even if the database has an explicit saved setting. Omitted requirements accept either mode
+and preserve the previous default for new services.
 
 **Variables.** `${<EnvPrefix>_HOST}`, `_PORT`, `_USER`, `_PASSWORD`, `_NAME` and `_URL` (redis
 also `_DB`, the logical database index) are available to every template's compose file, for

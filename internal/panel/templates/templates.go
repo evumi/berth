@@ -61,6 +61,7 @@ type Database struct {
 	Name     string   `yaml:"name" json:"name"`
 	Kind     string   `yaml:"kind" json:"kind"`
 	Replicas int      `yaml:"replicas,omitempty" json:"replicas,omitempty"`
+	PoolMode string   `yaml:"pool_mode,omitempty" json:"pool_mode,omitempty"`
 	LinkTo   []string `yaml:"link_to" json:"link_to"`
 	// EnvPrefix is the compose/variable prefix (${PREFIX_HOST}, ...). Unique within the
 	// template; must not clash with a declared variable or project_variable key. Required in
@@ -348,6 +349,9 @@ func normalizeDatabases(t *Template) error {
 		if !databases.ValidKind(d.Kind) {
 			return fmt.Errorf("database %s: unknown database kind %q", d.Name, d.Kind)
 		}
+		if err := databases.ValidatePoolMode(d.Kind, d.PoolMode); err != nil {
+			return fmt.Errorf("database %s: %w", d.Name, err)
+		}
 		if d.Replicas < 0 || d.Replicas > databases.MaxMembers ||
 			(d.Replicas > 1 && !databases.Clustered(d.Kind)) ||
 			(d.Kind == "mongodb" && d.Replicas == 2) || (d.Kind == "redis" && d.Replicas > 1 && d.Replicas%2 == 0) {
@@ -630,6 +634,9 @@ func (in *Installer) resolveDatabases(ctx context.Context, os store.OrgStore, t 
 			if svc.Source.DatabaseKind != d.Kind {
 				return nil, &InputError{"databases." + d.EnvPrefix, "the selected service is not a " + d.Kind + " database"}
 			}
+			if d.PoolMode != "" && databases.PostgresPoolMode(svc) != d.PoolMode {
+				return nil, &InputError{"databases." + d.EnvPrefix, "the selected PostgreSQL service must use " + d.PoolMode + " pooling; change its database settings and deploy it before binding"}
+			}
 			if svc.Platform == core.PlatformD2 {
 				return nil, &InputError{"databases." + d.EnvPrefix, "a D2 database cannot be bound"}
 			}
@@ -698,7 +705,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		}
 		k, _ := databases.Lookup(pd.spec.Kind)
 		db := &core.Service{ID: ids.NewService(org.Slug), Name: pd.spec.Name, Slug: compose.Slugify(pd.spec.Name), ProjectID: projectID,
-			Source: core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name}}
+			Source: core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name, DatabasePoolMode: pd.spec.PoolMode}}
 		db.Resources.MemoryMB = k.MemoryMB
 		db.Replicas = pd.spec.Replicas
 		db.Defaults()
@@ -868,7 +875,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 		for _, idx := range linkToPlanIndices(plan, pd.spec.LinkTo) {
 			pb := pendingBind{pd: pd, planIndex: idx}
 			if pd.existing.Source.DatabaseKind == "postgres" {
-				p, perr := in.Databases.PrepareLinkExistingPostgres(ctx, in.Store, orgID, pd.existing.ID, t.ID)
+				p, perr := in.Databases.PrepareLinkExistingPostgres(ctx, in.Store, orgID, pd.existing.ID, t.ID, pd.spec.PoolMode)
 				if perr != nil {
 					for _, prev := range pending {
 						if prev.prepared != nil {

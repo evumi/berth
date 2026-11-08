@@ -207,8 +207,9 @@ type Source struct {
 	Image                string `json:"image,omitempty"`
 	RegistryCredentialID string `json:"registry_credential_id,omitempty"`
 	// database (P2)
-	DatabaseKind    string `json:"database_kind,omitempty"` // postgres | mysql | redis | mongodb | libsql
-	DatabaseVersion string `json:"database_version,omitempty"`
+	DatabaseKind     string `json:"database_kind,omitempty"` // postgres | mysql | redis | mongodb | libsql
+	DatabaseVersion  string `json:"database_version,omitempty"`
+	DatabasePoolMode string `json:"database_pool_mode,omitempty"` // postgres only: transaction (default) | session
 	// compose (P2)
 	ComposeFile    string `json:"compose_file,omitempty"`
 	ComposeService string `json:"compose_service,omitempty"`

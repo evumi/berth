@@ -1217,8 +1217,22 @@ they were). A browser already signed in as a member keeps that login.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped |
+| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped |
 | POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
+
+PostgreSQL services accept `source.database_pool_mode: "transaction" | "session"` on create
+and PATCH. An omitted or empty value uses transaction pooling. Other database kinds reject
+this setting. Save and deploy the service to activate a change. Session mode supports session
+advisory locks and LISTEN/NOTIFY. Its clients are disconnected during a database restart or
+primary switch and must reconnect and reacquire locks. In-flight transactions may be interrupted.
+
+A PostgreSQL template database may specify `pool_mode` with the same two values. New databases
+use that mode. Binding an existing database requires a matching saved setting and verifies all
+serving proxies before creating the isolated role/database. A mismatch is rejected before the
+application is installed. Deploy the selected mode in production and the shared preview scope
+before binding. Omitting `pool_mode` keeps previous template behavior: binding does not check
+proxy pooling configuration, even when the database has an explicit saved mode. Ordinary
+cross-project sharing likewise has no pooling requirement.
 
 A compose entry's `databases` (ARCHITECTURE "Template databases") replaces the single legacy
 `database`: each entry is `new` (installed and owned by this install, the only mode `database`

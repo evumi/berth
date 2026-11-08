@@ -176,6 +176,7 @@ export interface Source {
   registry_credential_id?: string
   database_kind?: string
   database_version?: string
+  database_pool_mode?: 'transaction' | 'session'
   compose_file?: string
   compose_service?: string
 }
@@ -785,6 +786,7 @@ export interface Template {
 }
 
 export interface TemplateDatabase {
+  pool_mode?: 'transaction' | 'session'
   name: string
   kind: DatabaseKind
   link_to: string[]

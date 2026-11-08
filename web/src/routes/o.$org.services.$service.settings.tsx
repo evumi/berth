@@ -39,6 +39,7 @@ function toValues(s: Service) {
     dockerfilePath: s.source.dockerfile_path ?? '',
     image: s.source.image ?? '',
     registryCredential: s.source.registry_credential_id ?? '',
+    databasePoolMode: s.source.database_pool_mode ?? 'transaction',
     port: String(s.port),
     replicas: String(s.replicas),
     strategy: s.strategy,
@@ -98,7 +99,9 @@ function SettingsTab() {
               { ...svc.source, repo_url: v.repoUrl.trim(), branch: v.branch.trim(), subdir: v.subdir.trim(), dockerfile_path: v.dockerfilePath.trim() }
             : svc.source.type === 'image'
               ? { ...svc.source, image: v.image.trim(), registry_credential_id: v.registryCredential }
-              : svc.source,
+              : svc.source.type === 'database' && svc.source.database_kind === 'postgres' && v.databasePoolMode !== (svc.source.database_pool_mode ?? 'transaction')
+                ? { ...svc.source, database_pool_mode: v.databasePoolMode }
+                : svc.source,
         port: Math.max(0, Number(v.port) || 0),
         public: v.public,
         // Statefulness, replicas and strategy go out only when the user changed them (or the
@@ -207,6 +210,16 @@ function SettingsTab() {
               </Field>}</form.Field>
             </>
           ) : null}
+          {isDb && svc.source.database_kind === 'postgres' && (
+            <form.Field name="databasePoolMode">{(f) => (
+              <Field label={t.db.poolMode} hint={t.db.poolModeHint} htmlFor="s-database-pool-mode">
+                <select id="s-database-pool-mode" className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50" disabled={!canWrite} value={f.state.value} onChange={(e) => f.handleChange(e.target.value as 'transaction' | 'session')}>
+                  <option value="transaction">{t.db.poolTransaction}</option>
+                  <option value="session">{t.db.poolSession}</option>
+                </select>
+              </Field>
+            )}</form.Field>
+          )}
           {isDb ? <p className="sm:col-span-2 font-desc text-sm text-description">{t.db.managedStartup}</p> : <div className="sm:col-span-2">
             <form.Field name="command">
               {(f) => (

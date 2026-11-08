@@ -210,6 +210,34 @@ func CheckMemberCount(cur, next *core.Service) error {
 // would drop its clients' connections); aliases without a member just do not resolve.
 const MaxOrdinal = 2 * MaxMembers
 
+const PostgresPoolModeEnv = "BERTH_PG_POOL_MODE"
+
+// ValidatePoolMode keeps the setting limited to PostgreSQL's supported pooling modes.
+func ValidatePoolMode(kind, mode string) error {
+	if mode == "" {
+		return nil
+	}
+	if kind != "postgres" || (mode != "transaction" && mode != "session") {
+		return fmt.Errorf("database_pool_mode must be transaction or session and is only supported for postgres")
+	}
+	return nil
+}
+
+func PostgresPoolMode(svc *core.Service) string {
+	if svc.Source.DatabasePoolMode == "session" {
+		return "session"
+	}
+	return "transaction"
+}
+
+// ServiceProxyConfigVersion also detects a change in the desired PostgreSQL pooling mode.
+func ServiceProxyConfigVersion(svc *core.Service) string {
+	if svc.Source.DatabaseKind == "postgres" && PostgresPoolMode(svc) == "session" {
+		return pgbouncerConfig + " session"
+	}
+	return ProxyConfigVersion(svc.Source.DatabaseKind)
+}
+
 // ProxyEnv is what a proxy container gets on top of the service variables. The primary only
 // seeds PgBouncer's first configuration: later switchovers rewrite it in the container.
 func ProxyEnv(slug string, primary int) map[string]string {
@@ -372,8 +400,9 @@ func ExternalTLSPort(kind string) int {
 // (DatabaseControl rewrites it, then RELOAD).
 const PgBouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 
-// pgbouncerScript runs PgBouncer in transaction pooling, so PAUSE waits for running
-// transactions and holds new ones while the primary changes. Protocol-level prepared
+// pgbouncerScript defaults to transaction pooling. Session mode retains the backend
+// until its client disconnects and requires disconnecting clients during a primary
+// switch. Protocol-level prepared
 // statements are tracked (max_prepared_statements). PgBouncer computes the SCRAM exchange from
 // the userlist entry; the password is in no config the database user can read. A replaced
 // member keeps its alias but not its address, so DNS answers are cached for a second only.
@@ -385,12 +414,17 @@ const PgBouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 // internal clients keep the plaintext listener, the published port accepts only TLS, and
 // switchovers (PAUSE, primary rewrite) stay on the first one.
 const pgbouncerTemplate = `set -eu
+case "${BERTH_PG_POOL_MODE:-transaction}" in
+  transaction) pool_mode=transaction; mode_version= ;;
+  session) pool_mode=session; mode_version=' session' ;;
+  *) echo 'invalid PostgreSQL pool mode' >&2; exit 1 ;;
+esac
 esc() { printf '%s' "$1" | sed 's/"/""/g'; }
 umask 077
 printf '"%s" "%s"\n' "$(esc "$POSTGRES_USER")" "$(esc "$POSTGRES_PASSWORD")" > /etc/pgbouncer/userlist.txt
 [ -f ` + PgBouncerPrimaryFile + ` ] || printf '* = host=%s port=5432\n' "$BERTH_PRIMARY_HOST" > ` + PgBouncerPrimaryFile + `
 cat > /etc/pgbouncer/pgbouncer.ini <<EOF
-# @CONFIG@
+# @CONFIG@$mode_version
 [databases]
 %include ` + PgBouncerPrimaryFile + `
 [pgbouncer]
@@ -401,7 +435,7 @@ auth_file = /etc/pgbouncer/userlist.txt
 auth_user = $POSTGRES_USER
 auth_dbname = postgres
 admin_users = $POSTGRES_USER
-pool_mode = transaction
+pool_mode = $pool_mode
 max_client_conn = 4000
 default_pool_size = 40
 max_prepared_statements = 512

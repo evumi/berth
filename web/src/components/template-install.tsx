@@ -52,7 +52,7 @@ function DatabaseBindFields({ org, project, tpl, choices, onChange }: {
     <div className="flex flex-col gap-4">
       <h3 className="text-md font-medium text-title">{t.templates.databases}</h3>
       {bindable.map((d) => {
-        const existing = (services.data?.items ?? []).filter((s) => s.source.type === 'database' && s.source.database_kind === d.kind)
+        const existing = (services.data?.items ?? []).filter((s) => s.source.type === 'database' && s.source.database_kind === d.kind && (!d.pool_mode || (s.source.database_pool_mode ?? 'transaction') === d.pool_mode))
         const choice = choices[d.env_prefix] ?? { mode: defaultDBChoiceMode(d.bind) }
         return (
           <div key={d.env_prefix} className="flex flex-col gap-2 rounded-sm border border-border-light p-3">
@@ -70,6 +70,7 @@ function DatabaseBindFields({ org, project, tpl, choices, onChange }: {
                 <option value="existing">{t.templates.dbExisting}</option>
               </NativeSelect>
             )}
+            {d.pool_mode === 'session' && <p className="text-sm text-description">{t.db.sessionBindingHint}</p>}
             {choice.mode === 'existing' && (
               <NativeSelect
                 inputSize="md"

@@ -41,8 +41,9 @@ import (
 // environment the bound database runs in gets its own, since each is a separate container).
 type PostgresIsolator interface {
 	// Provision creates name as both the database and the role (password), only reachable as
-	// itself (REVOKE ALL ... FROM PUBLIC), idempotent if it already exists.
-	Provision(ctx context.Context, db *core.Service, envID, name, password string) error
+	// itself (REVOKE ALL ... FROM PUBLIC), idempotent if it already exists. A nonempty
+	// requiredPoolMode verifies serving proxies before provisioning a template binding.
+	Provision(ctx context.Context, db *core.Service, envID, name, password, requiredPoolMode string) error
 	// Deprovision drops name (database and role), idempotent if it does not exist. Terminates
 	// the role's own connections first; never touches anything else in the instance.
 	Deprovision(ctx context.Context, db *core.Service, envID, name string) error
@@ -65,8 +66,56 @@ type ControlIsolator struct {
 	Agents AgentSender
 }
 
-func (c *ControlIsolator) Provision(ctx context.Context, db *core.Service, envID, name, password string) error {
+func (c *ControlIsolator) Provision(ctx context.Context, db *core.Service, envID, name, password, requiredPoolMode string) error {
+	if requiredPoolMode != "" {
+		if err := c.checkPoolMode(ctx, db, envID, requiredPoolMode); err != nil {
+			return err
+		}
+	}
 	return c.send(ctx, db, envID, "provision_app_db", name, password)
+}
+
+func validateRequiredPoolMode(db *core.Service, requiredPoolMode string) error {
+	if err := ValidatePoolMode(db.Source.DatabaseKind, requiredPoolMode); err != nil {
+		return fmt.Errorf("%s: %w", err, core.ErrInvalid)
+	}
+	if requiredPoolMode != "" && PostgresPoolMode(db) != requiredPoolMode {
+		return fmt.Errorf("the selected PostgreSQL service must use %s pooling: %w", requiredPoolMode, core.ErrConflict)
+	}
+	return nil
+}
+
+// A saved setting can precede its deployment. Verify each serving proxy before
+// creating an application's isolated database, including shared preview scopes.
+func (c *ControlIsolator) checkPoolMode(ctx context.Context, db *core.Service, envID, requiredPoolMode string) error {
+	if err := validateRequiredPoolMode(db, requiredPoolMode); err != nil {
+		return err
+	}
+	instances, err := c.Store.Org(db.OrgID).ServiceInstances(ctx, db.ID, envID)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, in := range instances {
+		if in.Member != ProxyMember || in.State != core.InstanceHealthy || in.Weight <= 0 {
+			continue
+		}
+		found = true
+		res, err := c.Agents.Send(ctx, in.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_DatabaseControl{DatabaseControl: &agentpb.DatabaseControl{
+			ContainerId: in.ContainerID, InstanceId: in.ID, OrgId: db.OrgID, ServiceId: db.ID, EnvironmentId: envID,
+			Kind: "postgres", Op: "proxy_config",
+		}}})
+		if err != nil {
+			return fmt.Errorf("verify PostgreSQL pool mode: %w", err)
+		}
+		if !res.GetOk() || res.GetDatabaseControl().GetPosition() != ServiceProxyConfigVersion(db) {
+			return fmt.Errorf("deploy the PostgreSQL service's selected pool mode before binding: %w", core.ErrConflict)
+		}
+	}
+	if !found {
+		return fmt.Errorf("PostgreSQL has no serving proxy in this environment: %w", core.ErrConflict)
+	}
+	return nil
 }
 
 func (c *ControlIsolator) Deprovision(ctx context.Context, db *core.Service, envID, name string) error {
@@ -239,7 +288,7 @@ func (m *Manager) LinkExisting(ctx context.Context, st store.Store, orgID, datab
 		return fmt.Errorf("binding an existing D2 database is not supported: %w", core.ErrInvalid)
 	}
 	if kind == "postgres" {
-		p, err := m.PrepareLinkExistingPostgres(ctx, st, orgID, databaseID, templateID)
+		p, err := m.PrepareLinkExistingPostgres(ctx, st, orgID, databaseID, templateID, "")
 		if err != nil {
 			return err
 		}
@@ -311,8 +360,9 @@ type PreparedPostgresLink struct {
 // an agent round trip, up to ~45s per environment. Running it here, before any store write
 // transaction, instead of inside one (the previous behavior) keeps the single sqlite writer
 // free for that whole duration. st need not be, and for templates.Installer.Install's own
-// multi-step transaction must not be, inside a transaction already.
-func (m *Manager) PrepareLinkExistingPostgres(ctx context.Context, st store.Store, orgID, databaseID, templateID string) (*PreparedPostgresLink, error) {
+// multi-step transaction must not be, inside a transaction already. requiredPoolMode is
+// the template requirement; empty accepts either mode without checking proxy configuration.
+func (m *Manager) PrepareLinkExistingPostgres(ctx context.Context, st store.Store, orgID, databaseID, templateID, requiredPoolMode string) (*PreparedPostgresLink, error) {
 	if m.Isolator == nil {
 		return nil, fmt.Errorf("this panel cannot isolate a bound Postgres database: %w", ErrUnavailable)
 	}
@@ -324,13 +374,16 @@ func (m *Manager) PrepareLinkExistingPostgres(ctx context.Context, st store.Stor
 	if !IsDatabase(db) || db.Source.DatabaseKind != "postgres" {
 		return nil, fmt.Errorf("binding an existing %s database is not supported: %w", db.Source.DatabaseKind, core.ErrInvalid)
 	}
+	if err := validateRequiredPoolMode(db, requiredPoolMode); err != nil {
+		return nil, err
+	}
 	_, hosts, _, _, _, err := linkExistingHosts(ctx, os, db)
 	if err != nil {
 		return nil, err
 	}
 	p := &PreparedPostgresLink{db: db, name: identifierFor(templateID), password: Password(32)}
 	for _, e := range hosts {
-		if err := m.Isolator.Provision(ctx, db, e.ID, p.name, p.password); err != nil {
+		if err := m.Isolator.Provision(ctx, db, e.ID, p.name, p.password, requiredPoolMode); err != nil {
 			// Undo whatever succeeded before this host failed, then report the failure - never
 			// leave a partially provisioned link for the caller to discover was ever attempted.
 			m.RollbackLinkExistingPostgres(ctx, st, orgID, p, "")

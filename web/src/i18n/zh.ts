@@ -1630,6 +1630,11 @@ export const zh = {
   db: {
     kinds: { postgres: 'PostgreSQL', mysql: 'MySQL', redis: 'Redis', mongodb: 'MongoDB', libsql: 'libSQL' },
     newTitle: '添加数据库',
+    poolMode: 'PostgreSQL 连接池模式',
+    poolModeHint: '修改后需要部署数据库。会话池支持会话锁和 LISTEN/NOTIFY。主库切换会断开客户端连接，需要重连并重新获取锁，进行中的事务可能中断。',
+    poolTransaction: '事务池',
+    poolSession: '会话池',
+    sessionBindingHint: '需要会话池。绑定已有 PostgreSQL 服务前，请在其设置中选择会话池并完成部署。',
     managedStartup: '启动方式由 Berth 自动管理，无需填写启动命令。',
     redisMode: 'Redis 部署模式',
     redisHA: 'HA 主从（默认，3 个成员）',

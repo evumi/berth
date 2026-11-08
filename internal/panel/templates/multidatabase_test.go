@@ -104,13 +104,15 @@ func TestGitTemplateRejectsDatabasesPlural(t *testing.T) {
 type fakeIsolator struct {
 	fail                       bool
 	provisioned, deprovisioned []string
+	requiredModes              []string
 }
 
-func (f *fakeIsolator) Provision(_ context.Context, _ *core.Service, envID, name, _ string) error {
+func (f *fakeIsolator) Provision(_ context.Context, _ *core.Service, envID, name, _, requiredPoolMode string) error {
 	if f.fail {
 		return errors.New("isolator unavailable")
 	}
 	f.provisioned = append(f.provisioned, envID+"/"+name)
+	f.requiredModes = append(f.requiredModes, requiredPoolMode)
 	return nil
 }
 
@@ -444,5 +446,69 @@ func TestMultiDatabaseBindsExistingLibSQL(t *testing.T) {
 	v := appVars(t, ms, org, env.ID, res.Services)
 	if v["LIBSQL_URL"] == "" || v["LIBSQL_AUTH_TOKEN"] == "" || v["SLUICE_DB_URL"] != v["LIBSQL_URL"] {
 		t.Fatal("bound app did not get LIBSQL_URL and LIBSQL_AUTH_TOKEN")
+	}
+}
+
+func TestTemplatePostgresPoolMode(t *testing.T) {
+	for _, mode := range []string{"new", "existing"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			ms, org, project, _, in := setup(t)
+			in.Databases.Isolator = &fakeIsolator{}
+			tpl := &Template{ID: "session-app", Databases: []Database{{Name: "pg", Kind: "postgres", PoolMode: "session", EnvPrefix: "DATABASE", Bind: "either", LinkTo: []string{"app"}}}, Compose: "services:\n  app:\n    image: app:1\n    ports: [8080]\n    environment:\n      DATABASE_URL: ${DATABASE_URL}\n"}
+			choice := DatabaseChoice{Mode: mode}
+			if mode == "existing" {
+				pg := existingDB(t, in, org, project, "postgres")
+				choice.ServiceID = pg.ID
+				if _, err := in.Install(ctx, org, project.ID, "usr_x", tpl, nil, false, map[string]DatabaseChoice{"DATABASE": choice}); err == nil {
+					t.Fatal("accepted transaction pool for session application")
+				}
+				pg.Source.DatabasePoolMode = "session"
+				if err := ms.Org(org).UpdateService(ctx, pg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := in.Install(ctx, org, project.ID, "usr_x", tpl, nil, false, map[string]DatabaseChoice{"DATABASE": choice})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "new" && res.Database.Source.DatabasePoolMode != "session" {
+				t.Fatal("new database lost session pooling")
+			}
+		})
+	}
+}
+
+func TestExistingPostgresPassesTemplatePoolRequirement(t *testing.T) {
+	for _, tt := range []struct{ name, saved, required string }{
+		{"session requirement", "session", "session"},
+		{"transaction requirement with default setting", "", "transaction"},
+		{"explicit transaction requirement", "transaction", "transaction"},
+		{"no requirement with session setting", "session", ""},
+		{"no requirement with transaction setting", "transaction", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			ms, org, project, _, in := setup(t)
+			iso := &fakeIsolator{}
+			in.Databases.Isolator = iso
+			pg := existingDB(t, in, org, project, "postgres")
+			pg.Source.DatabasePoolMode = tt.saved
+			if err := ms.Org(org).UpdateService(ctx, pg); err != nil {
+				t.Fatal(err)
+			}
+			tpl := &Template{ID: "pool-app", Databases: []Database{{Name: "pg", Kind: "postgres", PoolMode: tt.required, EnvPrefix: "DATABASE", Bind: "existing", LinkTo: []string{"app"}}}, Compose: "services: {app: {image: app:1, ports: [8080]}}"}
+			if _, err := in.Install(ctx, org, project.ID, "usr_x", tpl, nil, false, map[string]DatabaseChoice{"DATABASE": {ServiceID: pg.ID}}); err != nil {
+				t.Fatal(err)
+			}
+			if len(iso.requiredModes) == 0 {
+				t.Fatal("existing binding was not provisioned")
+			}
+			for _, mode := range iso.requiredModes {
+				if mode != tt.required {
+					t.Fatalf("provision requirement = %q, want %q", mode, tt.required)
+				}
+			}
+		})
 	}
 }

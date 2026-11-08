@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -358,5 +359,87 @@ func TestClusterReplacesOutdatedPgBouncer(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPostgresSessionPoolSwitchover(t *testing.T) {
+	for _, members := range []int{1, 3} {
+		t.Run(fmt.Sprint(members), func(t *testing.T) {
+			e := newTestEnv(t, members)
+			svc := pgCluster(e, "svc_session", members)
+			svc.Source.DatabasePoolMode = "session"
+			if err := e.st.Org(e.org).UpdateService(context.Background(), svc); err != nil {
+				t.Fatal(err)
+			}
+			e.wait(e.queue(svc.ID, nil).ID, core.DeployLive)
+			for _, s := range e.agents.cmds("run") {
+				if r := s.msg.GetRun(); r.GetImage() == databases.PgBouncerImage && r.GetEnv()[databases.PostgresPoolModeEnv] != "session" {
+					t.Fatal("proxy did not receive session mode")
+				}
+			}
+			e.agents.reset()
+			e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+				if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_config" {
+					return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: &agentpb.DatabaseControlResult{Position: databases.ServiceProxyConfigVersion(svc)}}}, nil, true
+				}
+				return nil, nil, false
+			})
+			e.wait(e.queue(svc.ID, nil).ID, core.DeployLive)
+			controls := e.controls()
+			if !slices.Contains(controls, "proxy_kill") || slices.Contains(controls, "proxy_pause") || !slices.Contains(controls, "proxy_resume") {
+				t.Fatalf("unexpected switch commands: %v", controls)
+			}
+			for _, sent := range e.agents.cmds("run") {
+				if sent.msg.GetRun().GetImage() == databases.PgBouncerImage {
+					t.Fatal("replaced an already compatible session proxy")
+				}
+			}
+		})
+	}
+}
+
+func TestPostgresDoesNotResumeAfterPrimaryRewriteFails(t *testing.T) {
+	for _, members := range []int{1, 2} {
+		for _, mode := range []string{"transaction", "session"} {
+			t.Run(fmt.Sprintf("%d/%s", members, mode), func(t *testing.T) {
+				e := newTestEnv(t, members)
+				svc := pgCluster(e, "svc_repoint", members)
+				svc.Source.DatabasePoolMode = mode
+				if err := e.st.Org(e.org).UpdateService(context.Background(), svc); err != nil {
+					t.Fatal(err)
+				}
+				e.wait(e.queue(svc.ID, nil).ID, core.DeployLive)
+				e.agents.reset()
+				e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+					if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_primary" {
+						return &agentpb.CommandResult{Ok: false, Error: "rewrite failed"}, nil, true
+					}
+					return nil, nil, false
+				})
+				e.wait(e.queue(svc.ID, nil).ID, core.DeployFailed)
+				for _, control := range e.agents.cmds("dbcontrol") {
+					if control.msg.GetDatabaseControl().GetOp() == "proxy_resume" {
+						t.Fatal("resumed a proxy whose primary rewrite failed")
+					}
+				}
+				// A new deployment rebuilds its current-member set and retries the release.
+				e.agents.reset()
+				e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+					if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "proxy_config" {
+						return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: &agentpb.DatabaseControlResult{Position: databases.ServiceProxyConfigVersion(svc)}}}, nil, true
+					}
+					return nil, nil, false
+				})
+				e.wait(e.queue(svc.ID, nil).ID, core.DeployLive)
+				if !slices.Contains(e.controls(), "proxy_resume") {
+					t.Fatal("retry left the proxies paused")
+				}
+				for _, sent := range e.agents.cmds("run") {
+					if sent.msg.GetRun().GetImage() == databases.PgBouncerImage {
+						t.Fatal("retry replaced a proxy instead of releasing it")
+					}
+				}
+			})
+		}
 	}
 }

@@ -127,3 +127,29 @@ func TestMongoWorkbenchFindsElectedPrimary(t *testing.T) {
 		t.Fatalf("browsed %q", a.browsed)
 	}
 }
+
+func TestPostgresPoolModeAPI(t *testing.T) {
+	_, w, _ := p2Harness(t)
+	base := "/orgs/" + w.orgA
+	var db databaseView
+	w.owner.must(201, "POST", base+"/projects/"+w.project+"/services", map[string]any{
+		"name": "sessions", "source": map[string]string{"type": "database", "database_kind": "postgres", "database_pool_mode": "session"},
+	}, &db)
+	if db.Source.DatabasePoolMode != "session" {
+		t.Fatal("create lost session mode")
+	}
+	path := base + "/services/" + db.ID
+	var service core.Service
+	w.owner.must(200, "PATCH", path, map[string]any{"source": map[string]string{"database_pool_mode": "transaction"}}, &service)
+	if service.Source.DatabasePoolMode != "transaction" {
+		t.Fatal("PATCH lost transaction mode")
+	}
+	w.owner.must(422, "PATCH", path, map[string]any{"source": map[string]string{"database_pool_mode": "statement"}}, nil)
+	w.owner.must(200, "GET", path, nil, &service)
+	if service.Source.DatabasePoolMode != "transaction" {
+		t.Fatal("invalid PATCH changed pool mode")
+	}
+	w.owner.must(422, "POST", base+"/projects/"+w.project+"/services", map[string]any{
+		"name": "invalid-cache", "source": map[string]string{"type": "database", "database_kind": "redis", "database_pool_mode": "session"},
+	}, nil)
+}
