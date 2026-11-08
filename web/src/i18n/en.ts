@@ -101,7 +101,7 @@ export const en: Messages = {
   },
   errors: {
     not_found: 'We could not find that. It may have been deleted.',
-    conflict: 'That clashes with something that already exists (a name is taken?). Try another.',
+    conflict: 'This operation conflicts with the current state. Check the details and try again.',
     invalid: 'Something in the form is not right. Check the highlighted fields.',
     forbidden: 'You do not have permission for this. Ask an owner.',
     unauthorized: 'Your session expired. Please sign in again.',

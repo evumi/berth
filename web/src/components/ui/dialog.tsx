@@ -78,8 +78,8 @@ function DialogSurface({
             .some((element) => element !== content.current && !element.contains(opener))
           if (!other) opener.focus({ preventScroll: true })
         }}
-        onPointerDownOutside={(event) => { if (!dismissible) event.preventDefault() }}
-        onInteractOutside={(event) => { if (!dismissible) event.preventDefault() }}
+        onPointerDownOutside={(event) => { event.preventDefault() }}
+        onInteractOutside={(event) => { event.preventDefault() }}
         // In a code editor that keeps Tab for indenting, the first Esc releases Tab (WCAG 2.1.2)
         // instead of closing the dialog and dropping what was typed; the next Esc closes it.
         onEscapeKeyDown={(e) => {

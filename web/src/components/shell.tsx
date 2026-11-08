@@ -391,6 +391,8 @@ function CommandMenu({ org, open, onOpenChange }: { org: string; open: boolean; 
       <D.Portal>
         <D.Overlay className="fixed inset-0 z-50 bg-overlay data-[state=open]:animate-fade-in" />
         <D.Content
+          onPointerDownOutside={(event) => event.preventDefault()}
+          onInteractOutside={(event) => event.preventDefault()}
           className="fixed left-1/2 top-[12vh] z-50 flex max-h-[70vh] w-[calc(100vw-2rem)] max-w-[560px] -translate-x-1/2 flex-col overflow-hidden rounded-lg bg-surface shadow-modal outline-none ring-[0.5px] ring-border data-[state=open]:animate-pop-in"
           aria-describedby={undefined}
           data-command-menu=""
@@ -423,6 +425,9 @@ function CommandMenu({ org, open, onOpenChange }: { org: string; open: boolean; 
               className="h-12 min-w-0 flex-1 bg-transparent text-md text-title outline-none placeholder:text-helper focus-visible:shadow-none"
             />
             <Kbd>Esc</Kbd>
+            <D.Close aria-label={t.common.close} className="grid size-8 shrink-0 place-items-center rounded-full text-subtitle hover:bg-tertiary-hover hover:text-title">
+              <X className="size-4" />
+            </D.Close>
           </div>
           <div id="cmd-list" role="listbox" className="min-h-0 flex-1 overflow-y-auto p-1.5 scrollbar-thin">
             {shown.length === 0 && <p className="px-3 py-8 text-center font-desc text-base text-description">{t.nav.commandEmpty}</p>}
@@ -1059,7 +1064,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
               </D.Trigger>
               <D.Portal>
                 <D.Overlay className="fixed inset-0 z-40 bg-overlay data-[state=open]:animate-fade-in" />
-                <D.Content className="fixed inset-x-0 top-0 z-50 max-h-dvh overflow-y-auto rounded-b-xl bg-surface p-3 pb-4 shadow-modal outline-none data-[state=open]:animate-pop-in">
+                <D.Content onPointerDownOutside={(event) => event.preventDefault()} onInteractOutside={(event) => event.preventDefault()} className="fixed inset-x-0 top-0 z-50 max-h-dvh overflow-y-auto rounded-b-xl bg-surface p-3 pb-4 shadow-modal outline-none data-[state=open]:animate-pop-in">
                   <D.Title className="sr-only">{t.nav.menu}</D.Title>
                   <D.Description className="sr-only">{t.nav.menu}</D.Description>
                   <div className="flex items-center justify-between px-1 pb-2">

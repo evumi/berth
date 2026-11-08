@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -348,5 +349,36 @@ func TestNotificationsAPI(t *testing.T) {
 	msg := <-got
 	if !strings.Contains(msg, "Deployment failed: Shop / web (production)") || strings.Contains(msg, secretA) {
 		t.Fatalf("message %s", msg)
+	}
+}
+
+func TestDatabaseBindingConflictMessage(t *testing.T) {
+	msg := "database pg has no running primary in environment preview; deploy the database there before binding"
+	err := fmt.Errorf("binding: %w", &databases.LinkConflictError{Message: msg})
+	got := mapError(p2Error(err))
+	if got.Status != 409 || got.Message != msg {
+		t.Fatalf("binding conflict lost: %+v", got)
+	}
+	// Only typed safe errors may expose details, not raw store/agent messages.
+	raw := mapError(p2Error(fmt.Errorf("private diagnostic: %w", core.ErrConflict)))
+	if strings.Contains(raw.Message, "private diagnostic") {
+		t.Fatal("internal error exposed")
+	}
+}
+
+type templateConflictStore struct {
+	store.Store
+	failure error
+}
+
+func (s templateConflictStore) Tx(context.Context, func(store.Store) error) error { return s.failure }
+
+func TestTemplateInstallPreservesBindingConflict(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	msg := "this Redis instance has no free database index left for another application"
+	h.s.d.Store = templateConflictStore{Store: h.db, failure: &databases.LinkConflictError{Message: msg}}
+	r := w.owner.do("POST", "/orgs/"+w.orgA+"/projects/"+w.project+"/templates/vaultwarden", map[string]any{"variables": map[string]string{"DOMAIN": "https://vault.example.com"}})
+	if r.status != 409 || !strings.Contains(string(r.body), msg) || strings.Contains(string(r.body), "template's names") {
+		t.Fatalf("binding error misreported: %d %s", r.status, r.body)
 	}
 }

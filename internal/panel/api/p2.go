@@ -286,9 +286,6 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 	res, err := in.Install(ctx, os.OrgID(), p.ID, s.user(r).ID, tpl, req.Variables, dryRun(r), req.Databases)
 	unlock()
 	if err != nil {
-		if errors.Is(err, core.ErrConflict) {
-			err = conflict("a service with one of the template's names already exists in the project")
-		}
 		s.writeError(w, r, p2Error(err))
 		return
 	}

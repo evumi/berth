@@ -488,3 +488,32 @@ func TestProvisionPoolModeRequirement(t *testing.T) {
 		})
 	}
 }
+
+func TestExistingPostgresPreviewHosts(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		t.Run(map[bool]string{false: "deleted preview", true: "active preview"}[active], func(t *testing.T) {
+			ctx := context.Background()
+			f := setup(t)
+			if !active {
+				f.preview.Status = core.EnvDeleted
+				if err := f.os.UpdateEnvironment(ctx, f.preview); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db := f.newDB(t, "postgres")
+			f.m.Isolator = &ControlIsolator{Store: f.ms, Agents: &poolModeAgents{}}
+			if err := f.os.CreateInstance(ctx, &core.Instance{ID: "primary", ServiceID: db.ID, EnvironmentID: f.prod.ID, NodeID: "node", ContainerID: "container", State: core.InstanceHealthy, Weight: 100}); err != nil {
+				t.Fatal(err)
+			}
+			p, err := f.m.PrepareLinkExistingPostgres(ctx, f.ms, f.org, db.ID, "app", "")
+			if active {
+				var conflict *LinkConflictError
+				if !errors.As(err, &conflict) || !strings.Contains(conflict.Message, "no running primary") {
+					t.Fatalf("missing preview primary must fail clearly: %v", err)
+				}
+			} else if err != nil || len(p.envIDs) != 1 || p.envIDs[0] != f.prod.ID {
+				t.Fatalf("unused preview blocked production: %v", err)
+			}
+		})
+	}
+}

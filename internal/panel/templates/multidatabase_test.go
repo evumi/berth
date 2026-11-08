@@ -7,6 +7,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/ids"
@@ -510,5 +511,44 @@ func TestExistingPostgresPassesTemplatePoolRequirement(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Real provisioning checks must not visit a dormant preview scope in a production-only project.
+type productionBindingAgents struct{ environments []string }
+
+func (a *productionBindingAgents) Send(_ context.Context, _ string, msg *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	a.environments = append(a.environments, msg.GetDatabaseControl().GetEnvironmentId())
+	return &agentpb.CommandResult{Ok: true}, nil
+}
+
+func TestInstallExistingPostgresWithoutPreviewInstance(t *testing.T) {
+	ctx := context.Background()
+	ms, org, project, env, in := setup(t)
+	pg := existingDB(t, in, org, project, "postgres")
+	pg.Source.DatabasePoolMode = "session"
+	if err := ms.Org(org).UpdateService(ctx, pg); err != nil {
+		t.Fatal(err)
+	}
+	agents := &productionBindingAgents{}
+	in.Databases.Isolator = &databases.ControlIsolator{Store: ms, Agents: agents}
+	if err := ms.Org(org).CreateInstance(ctx, &core.Instance{ID: "primary", ServiceID: pg.ID, EnvironmentID: env.ID, NodeID: "node", ContainerID: "container", State: core.InstanceHealthy, Weight: 100}); err != nil {
+		t.Fatal(err)
+	}
+	tpl := &Template{ID: "sluice", Databases: []Database{{Name: "pg", Kind: "postgres", EnvPrefix: "DATABASE", Bind: "existing", LinkTo: []string{"app"}}}, Compose: `services: {app: {image: app:1, ports: [8080]}}`}
+	res, err := in.Install(ctx, org, project.ID, "usr_x", tpl, nil, false, map[string]DatabaseChoice{"DATABASE": {Mode: "existing", ServiceID: pg.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Services) != 1 || len(agents.environments) != 1 || agents.environments[0] != env.ID {
+		t.Fatalf("services=%d environments=%v", len(res.Services), agents.environments)
+	}
+	v := appVars(t, ms, org, env.ID, res.Services)
+	if !strings.HasPrefix(v["DATABASE_USER"], "t_sluice_") || v["DATABASE_PASSWORD"] == "" || v["DATABASE_NAME"] != v["DATABASE_USER"] {
+		t.Fatal("missing isolated application credentials")
+	}
+	links, err := ms.Org(org).ServiceLinks(ctx, pg.ID)
+	if err != nil || len(links) != 1 || links[0].IsolatedDB != v["DATABASE_NAME"] {
+		t.Fatalf("isolated link not saved: %v", err)
 	}
 }

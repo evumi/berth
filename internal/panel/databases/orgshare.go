@@ -25,9 +25,8 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-// LinkConflictError refuses a link that would overwrite the unprefixed variables (POSTGRES_URL,
-// REDIS_URL) another link of the same kind already gives the application, when one of the two
-// crosses the project boundary. Nothing would put the overwritten value back.
+// LinkConflictError describes a user-safe binding prerequisite or variable collision.
+// It must not contain credentials, agent responses or internal store errors.
 type LinkConflictError struct{ Message string }
 
 func (e *LinkConflictError) Error() string { return e.Message }

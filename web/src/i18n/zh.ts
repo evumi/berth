@@ -100,7 +100,7 @@ export const zh = {
   },
   errors: {
     not_found: '找不到这个内容，可能已经被删掉了。',
-    conflict: '和现有内容冲突了（比如名字被占用），换一个试试。',
+    conflict: '当前状态不允许此操作，请查看详情后重试。',
     invalid: '填写的内容不对，请检查标红的地方。',
     forbidden: '你没有权限做这件事，请找所有者帮忙。',
     unauthorized: '登录已过期，请重新登录。',

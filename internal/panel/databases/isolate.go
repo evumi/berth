@@ -80,7 +80,7 @@ func validateRequiredPoolMode(db *core.Service, requiredPoolMode string) error {
 		return fmt.Errorf("%s: %w", err, core.ErrInvalid)
 	}
 	if requiredPoolMode != "" && PostgresPoolMode(db) != requiredPoolMode {
-		return fmt.Errorf("the selected PostgreSQL service must use %s pooling: %w", requiredPoolMode, core.ErrConflict)
+		return &LinkConflictError{Message: fmt.Sprintf("the selected PostgreSQL service must use %s pooling", requiredPoolMode)}
 	}
 	return nil
 }
@@ -109,11 +109,11 @@ func (c *ControlIsolator) checkPoolMode(ctx context.Context, db *core.Service, e
 			return fmt.Errorf("verify PostgreSQL pool mode: %w", err)
 		}
 		if !res.GetOk() || res.GetDatabaseControl().GetPosition() != ServiceProxyConfigVersion(db) {
-			return fmt.Errorf("deploy the PostgreSQL service's selected pool mode before binding: %w", core.ErrConflict)
+			return &LinkConflictError{Message: "deploy the PostgreSQL service's selected pool mode before binding"}
 		}
 	}
 	if !found {
-		return fmt.Errorf("PostgreSQL has no serving proxy in this environment: %w", core.ErrConflict)
+		return &LinkConflictError{Message: "PostgreSQL has no serving proxy in this environment; deploy the database before binding"}
 	}
 	return nil
 }
@@ -129,7 +129,7 @@ func (c *ControlIsolator) send(ctx context.Context, db *core.Service, envID, op,
 		return err
 	}
 	if in == nil {
-		return fmt.Errorf("%s has no running primary instance in this environment: %w", db.Name, core.ErrConflict)
+		return &LinkConflictError{Message: fmt.Sprintf("database %s has no running primary in environment %s; deploy the database there before binding", db.Name, envID)}
 	}
 	res, err := c.Agents.Send(ctx, in.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_DatabaseControl{DatabaseControl: &agentpb.DatabaseControl{
 		ContainerId: in.ContainerID, InstanceId: in.ID, OrgId: in.OrgID, ServiceId: in.ServiceID, EnvironmentId: in.EnvironmentID,
@@ -194,7 +194,7 @@ func allocateRedisDB(links []store.ServiceLink) (int, error) {
 			return i, nil
 		}
 	}
-	return 0, fmt.Errorf("this Redis instance has no free database index left for another application: %w", core.ErrConflict)
+	return 0, &LinkConflictError{Message: "this Redis instance has no free database index left for another application"}
 }
 
 // linkExistingHosts is the "where does a bound database's link live" computation LinkExisting,
@@ -215,11 +215,19 @@ func linkExistingHosts(ctx context.Context, os store.OrgStore, db *core.Service)
 		if scope, err = capabilityscope.Preview(ctx, os, db.ProjectID); err != nil {
 			return nil, nil, nil, false, nil, err
 		}
-		hosts = []core.Environment{*scope}
+		hosts = nil
+		needsPreview := false
 		for _, e := range envs {
-			if !prPreview(&e) {
+			if prPreview(&e) {
+				needsPreview = true
+			} else {
 				hosts = append(hosts, e)
 			}
+		}
+		// The scope exists even in production-only projects. Its database is started
+		// lazily for real previews, so an unused scope must not block production binds.
+		if needsPreview {
+			hosts = append([]core.Environment{*scope}, hosts...)
 		}
 	}
 	return envs, hosts, preview, shared, scope, nil
