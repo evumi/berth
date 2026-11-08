@@ -694,6 +694,16 @@ reuse; there is no VACUUM.
   first issuances one org at a time (round robin). Caps: 20 orders per hour overall, and at most
   half of that per org for first issuances (renewals are exempt), so one org adding many
   domains cannot starve the others.
+- Custom service HTTP-01 certificates have a DNS prerequisite (`certs.DomainDNSChecker`).
+  Before an order consumes any quota, A and AAAA are resolved separately and every answer
+  must match an online ingress public address. Missing or mismatched records leave the domain
+  in `waiting_dns`, without calling ACME. The UI lists all ingress targets (not only the app
+  node) and lets a member recheck DNS. Successful explicit checks clear per-host failure
+  backoff and wake the queue; the queue revalidates and retains hourly caps. Failed checks
+  do not reset backoff. Deleting/readding a hostname restores its existing failure rather
+  than silently showing `pending`; quota waits also expose a reason. DNS-01 and generated
+  platform names retain their existing certificate paths. DNS checks do not make HTTP
+  requests to arbitrary tenant addresses.
 - **Panel URL** (`internal/panel/panelurl`): one `Provider` holds the effective panel URL,
   updated atomically, with `Subscribe` for changes. It is `https://<active panel domain>`
   when a platform admin switched to one, else `--panel-url`, else `http://<--http>`.
@@ -4096,3 +4106,19 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
   and body at most. URLs are also resolved when saved for an early 422. Results keep only status,
   latency and an error class (7 days); messages and audit entries name the host, never the
   path or query. `--uptime-allow-private` lifts the address rules for development.
+
+
+### Template image pull credentials
+
+Template installation resolves image references before selecting pull credentials. Each image
+service automatically uses the sole matching credential in the current organization; no match
+pulls anonymously, and ambiguous matches require an explicit choice. The optional request map
+`registry_credentials` is keyed by Compose service name; an empty value explicitly selects
+anonymous access. The UI shows catalog-derived `images` metadata and the selection in both
+normal and direct installation flows. It never handles a registry password.
+
+Explicit and automatic credential attachment both require the installing actor to be an owner,
+matching ordinary image-service creation. The installer validates the chosen ID via OrgStore
+and its host against the resolved image before provisioning databases or writing services.
+The stored Source retains the credential ID for deployment and rollback; the existing deploy
+path rechecks its registry host and decrypts it only for mTLS dispatch to the node agent.

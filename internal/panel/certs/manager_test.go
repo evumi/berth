@@ -245,7 +245,7 @@ func TestFailureBackoffAndRateLimit(t *testing.T) {
 	}
 	pending := 0
 	for _, v := range domainStatus(t, st2) {
-		if v == "pending" {
+		if strings.HasPrefix(v, "pending:Waiting for the certificate order limit") {
 			pending++
 		}
 	}

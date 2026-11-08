@@ -60,6 +60,9 @@ type Config struct {
 	// MaxOrdersPerHour, at least 1), so one org adding many domains cannot use up the global
 	// cap. Renewals and the panel's own names do not count against it.
 	MaxOrdersPerOrgPerHour int
+	// CheckDomainDNS gates custom HTTP-01 requests before consuming an order.
+	// New supplies the production checker; tests with a fake issuer may inject one.
+	CheckDomainDNS func(context.Context, string) (*DomainDNSResult, error)
 	// Interval between renewal checks and retries (default 10 min).
 	Interval time.Duration
 	Now      func() time.Time
@@ -131,6 +134,7 @@ type Manager struct {
 	mu        sync.Mutex
 	orders    []time.Time
 	orgOrders map[string][]time.Time // first issuances per org in the last hour
+	quotaWait map[string]time.Time
 	backoff   map[string]backoffState
 }
 
@@ -156,6 +160,9 @@ var _ core.CertRequester = (*Manager)(nil)
 // New returns a Manager that uses lego. routes is told to re-push after certificates change.
 func New(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher) (*Manager, error) {
 	cfg.defaults()
+	if cfg.CheckDomainDNS == nil {
+		cfg.CheckDomainDNS = (DomainDNSChecker{Nodes: st.System()}).Check
+	}
 	ch := NewHTTPChallenges(st)
 	iss, err := NewLegoIssuer(cfg, keys, ch)
 	if err != nil {
@@ -177,7 +184,7 @@ func newManager(cfg Config, st store.Store, keys Keys, routes core.RouteRefreshe
 	ch.now = cfg.Now
 	return &Manager{
 		cfg: cfg, st: st, keys: keys, routes: routes, issuer: iss, http: ch, log: cfg.Log,
-		kick: make(chan struct{}, 1), backoff: map[string]backoffState{}, orgOrders: map[string][]time.Time{},
+		kick: make(chan struct{}, 1), backoff: map[string]backoffState{}, quotaWait: map[string]time.Time{}, orgOrders: map[string][]time.Time{},
 		zoneRefreshSem: make(chan struct{}, zoneRefreshConcurrency),
 	}
 }
@@ -388,6 +395,26 @@ func (m *Manager) Sync(ctx context.Context) error {
 		if p.request != nil && now.Before(p.request.RetryAt) {
 			continue
 		}
+		// DNS-01 validates ownership through TXT records and does not need A/AAAA.
+		if !p.dns01 && p.request == nil && len(p.domains) > 0 && m.cfg.CheckDomainDNS != nil {
+			custom := false
+			for _, d := range p.domains {
+				custom = custom || !d.UsesPlatformCertificate()
+			}
+			if custom {
+				check, err := m.cfg.CheckDomainDNS(ctx, p.name)
+				if err != nil || check == nil || check.Status != "ok" {
+					msg := "DNS verification could not complete; recheck DNS before requesting a certificate."
+					if check != nil {
+						msg = check.Message
+					}
+					if !o.valid {
+						m.setStatus(ctx, p.domains, "waiting_dns", msg)
+					}
+					continue
+				}
+			}
+		}
 		if !m.mayOrder(p.id, o.org(), o.renewal, now) {
 			next, lastErr := m.retryState(p.id)
 			switch {
@@ -395,8 +422,12 @@ func (m *Manager) Sync(ctx context.Context) error {
 				m.setStatus(ctx, p.domains, "issued", "")
 				m.report(p, HostStatus{Status: "issued", NotAfter: o.notAfter, Error: lastErr, RetryAt: next})
 			case lastErr != "":
+				// The hostname backoff survives deleting/readding a domain. Restore
+				// its failure on the new row instead of leaving it silently pending.
+				m.setStatus(ctx, p.domains, "failed", lastErr)
 				m.report(p, HostStatus{Status: "failed", Error: lastErr, RetryAt: next})
 			default:
+				m.setStatus(ctx, p.domains, "pending", "Waiting for the certificate order limit; the queue retries automatically.")
 				m.report(p, HostStatus{Status: "pending"})
 			}
 			continue
@@ -697,6 +728,7 @@ func (m *Manager) mayOrder(id, org string, renewal bool, now time.Time) bool {
 	}
 	m.orders = lastHour(m.orders, now)
 	if len(m.orders) >= m.cfg.MaxOrdersPerHour {
+		m.quotaWait[id] = m.orders[len(m.orders)-m.cfg.MaxOrdersPerHour].Add(time.Hour)
 		m.log.Warn("certificate order cap reached; waiting", "max_per_hour", m.cfg.MaxOrdersPerHour)
 		return false
 	}
@@ -704,10 +736,12 @@ func (m *Manager) mayOrder(id, org string, renewal bool, now time.Time) bool {
 	if perOrg {
 		m.orgOrders[org] = lastHour(m.orgOrders[org], now)
 		if len(m.orgOrders[org]) >= m.cfg.MaxOrdersPerOrgPerHour {
+			m.quotaWait[id] = m.orgOrders[org][len(m.orgOrders[org])-m.cfg.MaxOrdersPerOrgPerHour].Add(time.Hour)
 			return false
 		}
 		m.orgOrders[org] = append(m.orgOrders[org], now)
 	}
+	delete(m.quotaWait, id)
 	m.orders = append(m.orders, now)
 	return true
 }

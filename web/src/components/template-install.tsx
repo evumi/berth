@@ -7,7 +7,7 @@ import { secretInputProps } from '@/lib/form'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { workerKeys } from '@/lib/worker'
-import type { ImportResult, Template, TemplateDatabase, TemplateDatabaseChoice } from '@/lib/types'
+import type { ImportResult, PlannedService, Template, TemplateDatabase, TemplateDatabaseChoice } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { errorText, useLang, useT } from '@/i18n'
 import { PlannedList, WarningList } from '@/components/import-plan'
@@ -19,6 +19,8 @@ import { NativeSelect } from '@/components/ui/select'
 import { Callout, toast } from '@/components/ui/feedback'
 import { Mono } from '@/components/common'
 import { useWorkerText } from '@/components/worker/text'
+import { can, useOrgRole } from '@/components/shell'
+import { templateRegistryChoices } from '@/components/template-registry'
 
 /** The mode a database's choice starts in before the caller picks one: "existing" is forced
  * (there is no picker to change it, so defaulting to "new" would hide the service picker and
@@ -149,15 +151,38 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
   )
   const [plan, setPlan] = React.useState<ImportResult | null>(null)
   const [dbChoices, setDbChoices] = React.useState<Record<string, TemplateDatabaseChoice>>({})
+  const [registryOverrides, setRegistryOverrides] = React.useState<Record<string, string>>({})
+  const owner = can(useOrgRole(org), 'owner')
+  const images = tpl.images ?? {}
+  const hasImages = Object.keys(images).length > 0
+  const registry = useQuery({
+    queryKey: qk.registryCredentials(org),
+    queryFn: () => api.registryCredentials(org),
+    enabled: owner && hasImages,
+  })
+  const registryRows = templateRegistryChoices(images, registry.data?.items ?? [], registryOverrides)
+  const registryChoices = (planned?: PlannedService[]) => {
+    if (!owner || !hasImages) return undefined
+    // Keep the previewed choice even if the registry list refreshes before creation.
+    if (planned) {
+      return Object.fromEntries(planned.filter((item) => item.service.source.type === 'image')
+        .map((item) => [item.compose_name, item.service.source.registry_credential_id ?? '']))
+    }
+    return Object.fromEntries(registryRows.filter((row) => row.selected !== undefined)
+      .map((row) => [row.service, row.selected!]))
+  }
+  const registryMissing = owner && hasImages && (
+    registry.isPending || registry.isError || registryRows.some((row) => !row.dynamic && row.selected === undefined)
+  )
   // Only send what the person typed; generated secrets are created server side.
   const body = () => Object.fromEntries(Object.entries(values).filter(([, v]) => v.trim() !== ''))
   const bindable = tpl.databases?.filter((d) => d.bind !== 'new') ?? []
   const missing = tpl.variables.some((v) => v.required && !v.generate && !values[v.key]?.trim())
-    || isDBChoiceMissing(bindable, dbChoices)
+    || isDBChoiceMissing(bindable, dbChoices) || registryMissing
 
-  const preview = useMutation({ mutationFn: () => api.installTemplate(org, project, tpl.id, body(), true, dbChoices), onSuccess: setPlan })
+  const preview = useMutation({ mutationFn: () => api.installTemplate(org, project, tpl.id, body(), true, dbChoices, registryChoices()), onSuccess: setPlan })
   const install = useMutation({
-    mutationFn: () => api.installTemplate(org, project, tpl.id, body(), false, dbChoices),
+    mutationFn: () => api.installTemplate(org, project, tpl.id, body(), false, dbChoices, registryChoices(plan?.planned)),
     onSuccess: async (r) => {
       await qc.invalidateQueries({ queryKey: qk.services(org, project) })
       toast(t.templates.installed(tpl.name, r.services.length + (r.database ? 1 : 0)))
@@ -173,7 +198,10 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
   const fieldErr = (k: string) =>
     err instanceof ApiError && err.field && (err.field === k || err.field === `variables.${k}`) ? errorText(t, err) : undefined
   const formError = direct ? install.error : preview.error
-  const formErrorIsField = formError instanceof ApiError && !!formError.field && !!fieldErr(formError.field.replace(/^variables\./, ''))
+  const formErrorIsField = formError instanceof ApiError && !!formError.field && (
+    tpl.variables.some((variable) => formError.field === variable.key || formError.field === `variables.${variable.key}`)
+    || registryRows.some((row) => formError.field === `registry_credentials.${row.service}`)
+  )
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -269,6 +297,42 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
                     />
                   </Field>
                 ))}
+              </div>
+            )}
+            {hasImages && (
+              <div className="flex flex-col gap-3">
+                <h3 className="text-md font-medium text-title">{t.remoteBuild.credential}</h3>
+                {owner ? (
+                  <>
+                    <p className="text-sm text-description">{t.templates.registryHint}</p>
+                    {registryRows.map((row) => (
+                      <Field key={row.service} label={row.service} htmlFor={`registry-${row.service}`} hint={row.image} error={fieldErr(`registry_credentials.${row.service}`)}>
+                        <NativeSelect
+                          id={`registry-${row.service}`}
+                          value={row.selected ?? (row.dynamic ? '__automatic__' : '__choose__')}
+                          disabled={registry.isPending || registry.isError}
+                          onChange={(event) => {
+                            const value = event.target.value
+                            setRegistryOverrides((current) => {
+                              const next = { ...current }
+                              if (value === '__automatic__') delete next[row.service]
+                              else next[row.service] = value
+                              return next
+                            })
+                          }}
+                        >
+                          {row.dynamic ? <option value="__automatic__">{t.templates.registryAuto}</option> : <option value="__choose__" disabled hidden>{t.templates.registryPick}</option>}
+                          <option value="">{t.remoteBuild.none}</option>
+                          {row.matching.map((credential) => (
+                            <option key={credential.id} value={credential.id}>{credential.name} · {credential.server}</option>
+                          ))}
+                        </NativeSelect>
+                      </Field>
+                    ))}
+                    {registry.isError && <Callout tone="danger">{errorText(t, registry.error)} <Button size="sm" onClick={() => registry.refetch()}>{t.common.retry}</Button></Callout>}
+                    <Link to="/o/$org/settings/registry-credentials" params={{ org }} className="text-sm text-brand underline">{t.templates.registryManage}</Link>
+                  </>
+                ) : <p className="text-sm text-description">{t.templates.registryOwner}</p>}
               </div>
             )}
             {tpl.duckdb?.r2 && !values[tpl.duckdb.r2.bucket]?.trim() && <Callout>{t.templates.multiRegion}</Callout>}

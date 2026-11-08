@@ -5,10 +5,12 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/certs"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -105,7 +107,17 @@ func (s *server) listDomains(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items(domainViews(ds, certs, svc.ProjectID, s.now())))
+	views := domainViews(ds, certs, svc.ProjectID, s.now())
+	if m, ok := s.d.Certs.(interface{ DomainRetryAt(core.Domain) time.Time }); ok {
+		for i := range views {
+			if views[i].CertStatus == "failed" || views[i].CertStatus == "pending" {
+				if at := m.DomainRetryAt(views[i].Domain); !at.IsZero() {
+					views[i].RetryAt = &at
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, items(views))
 }
 
 // envForService loads an environment of the org that belongs to the service's project.
@@ -163,6 +175,9 @@ func (s *server) createDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &core.Domain{ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: host, Generated: generated}
+	if !generated {
+		d.CertStatus = "waiting_dns"
+	}
 	if err := os.CreateDomain(ctx, d); err != nil {
 		if errors.Is(err, core.ErrConflict) {
 			err = &Error{Status: http.StatusConflict, Code: codeConflict, Message: "this hostname is already in use", Field: "hostname"}
@@ -210,4 +225,59 @@ func (s *server) deleteDomain(w http.ResponseWriter, r *http.Request) {
 	s.routesChanged(ctx)
 	s.audit(r, os, "domain.delete", "domain:"+id, nil)
 	noContent(w)
+}
+
+func (s *server) serviceDomainDNSTargets(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.org(r).Service(r.Context(), chi.URLParam(r, "service")); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	targets, err := (certs.DomainDNSChecker{Nodes: s.d.Store.System(), Resolver: s.resolver()}).Targets(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, items(targets))
+}
+
+func (s *server) recheckServiceDomainDNS(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	domains, err := os.Domains(ctx, svc.ID, "")
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var domain *core.Domain
+	for i := range domains {
+		if domains[i].ID == chi.URLParam(r, "domain") {
+			domain = &domains[i]
+			break
+		}
+	}
+	if domain == nil {
+		s.writeError(w, r, notFound("domain"))
+		return
+	}
+	m, ok := s.d.Certs.(interface {
+		RecheckDomainDNS(context.Context, core.Domain) (*certs.DomainDNSResult, error)
+	})
+	if !ok {
+		s.writeError(w, r, unavailable("certificate DNS verification"))
+		return
+	}
+	result, err := m.RecheckDomainDNS(ctx, *domain)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "domain.dns_check", "domain:"+domain.ID, map[string]any{"status": result.Status})
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, result)
 }

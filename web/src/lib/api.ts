@@ -1,3 +1,4 @@
+import type { DomainDNSTarget, DomainDNSResult } from './types'
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
   AnalyticsCandidate,
@@ -686,6 +687,10 @@ export const api = {
     request<CopyVariablesResult>(`${o(org)}/environments/${id(env)}/variables/copy`, { method: 'POST', body }),
 
   // Domains
+  domainDNSTargets: (org: string, service: string) =>
+    list<DomainDNSTarget>(`${o(org)}/services/${id(service)}/domain-dns-targets`),
+  recheckDomainDNS: (org: string, service: string, domain: string) =>
+    request<DomainDNSResult>(`${o(org)}/services/${id(service)}/domains/${id(domain)}/dns-check`, { method: 'POST' }),
   domains: (org: string, service: string, environment?: string) =>
     list<Domain>(`${o(org)}/services/${id(service)}/domains`, { environment }),
   addDomain: (org: string, service: string, body: { environment_id: string; hostname: string }) =>
@@ -792,10 +797,11 @@ export const api = {
     variables: Record<string, string>,
     dryRun: boolean,
     databases?: Record<string, TemplateDatabaseChoice>,
+    registryCredentials?: Record<string, string>,
   ) =>
     request<ImportResult>(`${o(org)}/projects/${id(project)}/templates/${id(template)}`, {
       method: 'POST',
-      body: { variables, databases },
+      body: { variables, databases, registry_credentials: registryCredentials },
       query: { dry_run: dryRun ? 1 : undefined },
     }),
   importCompose: (org: string, project: string, body: { compose_yaml: string; repo_url?: string; branch?: string }, dryRun: boolean) =>

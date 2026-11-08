@@ -25,6 +25,7 @@ type domainCertificate struct {
 type domainView struct {
 	core.Domain
 	Certificate *domainCertificate `json:"certificate,omitempty"`
+	RetryAt     *time.Time         `json:"retry_at,omitempty"`
 }
 
 func domainViews(ds []core.Domain, certs []core.Certificate, project string, now time.Time) []domainView {

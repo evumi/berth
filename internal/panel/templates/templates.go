@@ -155,6 +155,8 @@ type Template struct {
 	Compose          string     `yaml:"compose" json:"-"`
 	// Services are the compose service names (filled at load).
 	Services []string `yaml:"-" json:"services"`
+	// Images lets the installer UI match saved pull credentials without exposing Compose inputs.
+	Images map[string]string `yaml:"-" json:"images,omitempty"`
 	// Source is SourceBuiltin or SourceRemote; Commit is the remote catalog's source commit.
 	// Neither can be set by a template file (KnownFields rejects them).
 	Source string `yaml:"-" json:"source"`
@@ -271,8 +273,16 @@ func load(fsys fs.FS) ([]Template, error) {
 		if err := yaml.Unmarshal([]byte(t.Compose), &doc); err != nil {
 			return nil, fmt.Errorf("template %s: compose: %w", t.ID, err)
 		}
-		for s := range doc.Services {
-			t.Services = append(t.Services, s)
+		for name, raw := range doc.Services {
+			t.Services = append(t.Services, name)
+			if service, ok := raw.(map[string]any); ok {
+				if image, ok := service["image"].(string); ok && image != "" {
+					if t.Images == nil {
+						t.Images = map[string]string{}
+					}
+					t.Images[name] = image
+				}
+			}
 		}
 		sort.Strings(t.Services)
 		for name, r := range t.Rollouts {
@@ -537,6 +547,11 @@ type Installer struct {
 	PreviewQuota func(context.Context, store.OrgStore) error
 	// VariableEnvironment scopes a Git template's inputs to production (default) or preview.
 	VariableEnvironment string
+	// RegistryCredentials overrides automatic same-registry matching per Compose service.
+	// An explicit empty ID opts out and pulls anonymously.
+	RegistryCredentials map[string]string
+	// AuthorizeRegistryCredential applies the caller's permission before attaching credentials.
+	AuthorizeRegistryCredential func() error
 	// Queue runs after commit, database first. Errors become warnings.
 	Queue func(context.Context, store.OrgStore, *core.Service, *core.Environment) (*core.Deployment, error)
 	// ValidateDatabase normalizes the database service like the API does (may be nil).
@@ -752,6 +767,9 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 	if err := t.applyDuckDB(plan, vars); err != nil {
 		return nil, nil, err
 	}
+	if err := in.applyRegistryCredentials(ctx, os, plan); err != nil {
+		return nil, nil, err
+	}
 	if err := in.Importer.Check(ctx, os, projectID, plan); err != nil {
 		return nil, nil, err
 	}
@@ -820,6 +838,9 @@ type pendingBind struct {
 // "new", which includes every template that predates this field).
 func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t *Template, given map[string]string, dryRun bool, dbChoices map[string]DatabaseChoice) (*Result, error) {
 	if t.Kind == "git" {
+		if len(in.RegistryCredentials) > 0 {
+			return nil, &InputError{"registry_credentials", "pull credentials are only supported for image template services"}
+		}
 		return in.installApp(ctx, orgID, projectID, by, t, given, dryRun)
 	}
 	os := in.Store.Org(orgID)

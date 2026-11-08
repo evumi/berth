@@ -592,7 +592,7 @@ type Domain struct {
 	EnvironmentID string    `json:"environment_id"`
 	Hostname      string    `json:"hostname"`
 	Generated     bool      `json:"generated"`   // platform-assigned name
-	CertStatus    string    `json:"cert_status"` // pending | issuing | deploying | issued | failed
+	CertStatus    string    `json:"cert_status"` // waiting_dns | pending | issuing | deploying | issued | failed
 	CertError     string    `json:"cert_error,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
 	// StorageBucket maps a public download hostname to one bucket. Empty preserves S3 paths.

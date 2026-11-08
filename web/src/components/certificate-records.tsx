@@ -13,7 +13,7 @@ import { Field, Input, NativeSelect } from './ui/input'
 
 type Usage = CertificateRecord['usages'][number]
 const usages: Usage[] = ['platform', 'preview', 'service', 'storage']
-const statuses: CertStatus[] = ['pending', 'issuing', 'deploying', 'issued', 'failed']
+const statuses: CertStatus[] = ['waiting_dns', 'pending', 'issuing', 'deploying', 'issued', 'failed']
 
 /** This component only mounts inside the platform-admin route. */
 export function CertificateRecords() {

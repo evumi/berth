@@ -76,6 +76,8 @@ var bearerScopes = map[string]string{
 	"POST /orgs/{org}/deployments/{deployment}/cancel":                                  oauth.ScopeDeploy,
 	"POST /orgs/{org}/deployments/{deployment}/rollback":                                oauth.ScopeDeploy,
 	"GET /orgs/{org}/deployments/{deployment}/stream":                                   oauth.ScopeLogsRead,
+	"GET /orgs/{org}/services/{service}/domain-dns-targets":                             oauth.ScopeServicesRead,
+	"POST /orgs/{org}/services/{service}/domains/{domain}/dns-check":                    oauth.ScopeServicesWrite,
 	"DELETE /orgs/{org}/domains/{domain}":                                               oauth.ScopeServicesWrite,
 	"POST /orgs/{org}/environments/{env}/approve":                                       oauth.ScopeDeploy,
 	"POST /orgs/{org}/environments/{env}/resume":                                        oauth.ScopeDeploy,

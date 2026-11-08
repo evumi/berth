@@ -226,6 +226,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Variables           map[string]string `json:"variables"`
 		VariableEnvironment string            `json:"variable_environment"`
+		RegistryCredentials map[string]string `json:"registry_credentials"`
 		// Databases resolves every one of the template's declared databases whose bind is not
 		// fixed to "new" (templates.Database.Bind), keyed by its env_prefix. Never a host, port
 		// or credential: ServiceID is re-read and re-validated server side (templates.Installer).
@@ -241,6 +242,10 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("databases", "too many database choices"))
 		return
 	}
+	if len(req.RegistryCredentials) > 64 {
+		s.writeError(w, r, invalid("registry_credentials", "too many image pull credential choices"))
+		return
+	}
 	fetcher := s.d.TemplateFetcher
 	if fetcher == nil {
 		fetcher = &templates.GitHub{}
@@ -252,7 +257,14 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		},
 		ValidateDatabase:    s.validateForImport,
 		VariableEnvironment: req.VariableEnvironment,
-		PreviewQuota:        func(ctx context.Context, os store.OrgStore) error { return s.quotaChecker().CheckPreview(ctx, os) },
+		RegistryCredentials: req.RegistryCredentials,
+		AuthorizeRegistryCredential: func() error {
+			if membership(r).Role != core.RoleOwner {
+				return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "only owners can change image pull credentials", Field: "registry_credentials"}
+			}
+			return nil
+		},
+		PreviewQuota: func(ctx context.Context, os store.OrgStore) error { return s.quotaChecker().CheckPreview(ctx, os) },
 		Queue: func(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (*core.Deployment, error) {
 			if s.d.Deploys == nil {
 				return nil, unavailable("deployments")

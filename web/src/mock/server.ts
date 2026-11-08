@@ -1660,6 +1660,18 @@ on('POST', '/orgs/:org/environments/:env/variables/copy', (m, b) => {
 })
 
 // ---------- domains ----------
+const domainDNSTargets = [
+  { type: 'A', value: '203.0.113.10', node: 'US' },
+  { type: 'A', value: '203.0.113.20', node: 'HK' },
+]
+on('GET', '/orgs/:org/services/:s/domain-dns-targets', () => list(domainDNSTargets))
+on('POST', '/orgs/:org/services/:s/domains/:d/dns-check', (m) => {
+  const domain = F.domains.find((d) => d.id === m[3] && d.service_id === m[2] && d.org_id === m[1])
+  if (!domain) return err(404, 'not_found', 'domain not found')
+  const ok = domain.cert_status === 'issued'
+  if (!ok) domain.cert_status = 'waiting_dns'
+  return json(200, { status: ok ? 'ok' : 'not_found', resolved: ok ? ['203.0.113.10'] : [], expected: domainDNSTargets, message: '' })
+})
 on('GET', '/orgs/:org/services/:s/domains', (m, _b, url) => {
   const env = url.searchParams.get('environment')
   return list(F.domains.filter((d) => d.service_id === m[2] && (!env || d.environment_id === env)))
@@ -1674,7 +1686,7 @@ on('POST', '/orgs/:org/services/:s/domains', (m, b) => {
     environment_id: b.environment_id,
     hostname: b.hostname.toLowerCase(),
     generated: false,
-    cert_status: 'pending',
+    cert_status: 'waiting_dns',
     created_at: new Date().toISOString(),
   }
   F.domains.push(d)
@@ -2445,6 +2457,8 @@ function dbView(s: Service) {
   return { ...s, link_to: (F.links[s.id] ?? []).filter((id) => projectOf(id) === s.project_id), org_shared: orgShared.has(s.id), shared_consumers: sharedConsumers(s), backup_hour: F.backupHours[s.id] ?? -1, url_variable: DB[s.source.database_kind as DbKind]?.url ?? '', link_variables: DB[s.source.database_kind as DbKind] ? linkKeys(s.source.database_kind as DbKind) : [] }
 }
 
+on('GET', '/orgs/:org/registry-credentials', (m) => roleOverride === 'owner' ? list(F.registryCredentials.filter((credential) => credential.org_id === m[1])) : err(403, 'forbidden', 'owner required'))
+
 on('GET', '/templates', () => list(F.templates))
 on('POST', '/orgs/:org/projects/:p/templates/:t', (m, b, url) => {
   const tpl = F.templates.find((x) => x.id === m[3])
@@ -2469,7 +2483,7 @@ on('POST', '/orgs/:org/projects/:p/templates/:t', (m, b, url) => {
   const clash = names.find((n) => F.services.some((s) => s.project_id === m[2] && s.slug === n))
   if (clash) return err(409, 'conflict', `a service named ${clash} already exists in the project`)
   const apps = tpl.services.map((n) =>
-    baseService(m[1]!, m[2]!, n, { source: { type: 'image', image: `${n}:latest` }, port: 3000, public: true, stateful: tpl.id !== 'uptime-kuma' ? false : true, volumes: [{ name: `${n}-data`, mount_path: '/data' }] }),
+    baseService(m[1]!, m[2]!, n, { source: { type: 'image', image: tpl.images?.[n] ?? `${n}:latest`, registry_credential_id: b?.registry_credentials?.[n] || undefined }, port: 3000, public: true, stateful: tpl.id !== 'uptime-kuma' ? false : true, volumes: [{ name: `${n}-data`, mount_path: '/data' }] }),
   )
   const db = tpl.database ? dbService(m[1]!, m[2]!, tpl.database.name, tpl.database.kind) : undefined
   const warnings = tpl.id === 'ghost' ? [{ service: 'ghost', key: 'volumes', message: 'volume ghost-content is mounted read-write (read_only is not supported)' }] : []

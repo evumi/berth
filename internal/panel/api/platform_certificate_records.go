@@ -384,7 +384,7 @@ func recordTime(t time.Time) *time.Time {
 
 func recordCertStatus(status string) string {
 	switch status {
-	case "issuing", "deploying", "issued", "failed":
+	case "waiting_dns", "issuing", "deploying", "issued", "failed":
 		return status
 	default:
 		return "pending"

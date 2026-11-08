@@ -19,6 +19,7 @@ import type {
   Org,
   Project,
   Role,
+  RegistryCredential,
   Service,
   ShareLink,
   UpdateStatus,
@@ -805,6 +806,8 @@ export const githubRepos: GitHubRepo[] = [
 
 // ---------- P2 ----------
 const text = (zh: string, en: string) => ({ zh, en })
+export const registryCredentials: RegistryCredential[] = []
+
 export const templates: Template[] = [
   {
     id: 'evumi',

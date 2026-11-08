@@ -1,3 +1,4 @@
+import { DomainDNS } from '@/components/domain-dns'
 import * as React from 'react'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -111,6 +112,8 @@ function DomainsTab() {
                       </dl>
                       <p className="mt-1">{d.certificate.scope==='platform'?t.projectHTTPS.platformTitle:t.projectHTTPS.title} · {d.certificate.wildcard ? t.domains.wildcardCert : t.domains.singleCert}</p>
                     </details>}
+                    {!d.generated && <DomainDNS org={org} service={svc.id} domain={d} canWrite={canWrite} />}
+                    {d.retry_at && <p className="mt-1 font-desc text-xs text-description">{t.domains.retryAfter}: {new Date(d.retry_at).toLocaleString()}</p>}
                     {d.cert_error && <p className="mt-1.5 font-desc text-xs text-danger-fg [overflow-wrap:anywhere]">{d.cert_error}</p>}
                   </div>
                 </div>
@@ -216,6 +219,7 @@ function CertIcon({ d }: { d: Domain }) {
         <Lock className="size-3.5" />
       </span>
     )
+  if (d.cert_status === 'waiting_dns' || d.cert_status === 'pending') return <span className={`${cls} border-warning-border bg-warning-bg text-warning-fg`}><Globe className="size-3.5" /></span>
   if (d.cert_status === 'failed')
     return (
       <span className={`${cls} border-danger-border bg-danger-bg text-danger-fg`}>

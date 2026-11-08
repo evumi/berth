@@ -422,9 +422,22 @@ application code from copying an explicitly supplied build variable into its out
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/services/{service}/domains?environment=` | list of `{id, service_id, environment_id, hostname, generated, cert_status, cert_error?, created_at}` |
+| GET | `/orgs/{org}/services/{service}/domains?environment=` | list of `{id, service_id, environment_id, hostname, generated, cert_status, cert_error?, retry_at?, created_at}` |
 | POST | `/orgs/{org}/services/{service}/domains` | member: `{environment_id, hostname}` → 201 domain. Hostname is lowercased; it must not be under the platform base domain (or `sslip.io` without one) unless it is the generated name; never the panel host, the Headscale or DERP host (422); unique across all orgs (409, `field: hostname`) |
 | DELETE | `/orgs/{org}/domains/{domain}` | member |
+| GET | `/orgs/{org}/services/{service}/domain-dns-targets` | public addresses of all online ingress nodes: `{items:[{type:"A"\|"AAAA",value,node}],next:""}` |
+| POST | `/orgs/{org}/services/{service}/domains/{domain}/dns-check` | member: re-resolve DNS before retrying; `{status:"ok"\|"not_found"\|"mismatch"\|"error"\|"no_ingress",resolved:[],expected:[{type,value,node}],message}`. Both service and domain must belong to the current org/service. Does not place an ACME order synchronously; a successful check clears hostname failure backoff and wakes the serialized queue, which rechecks DNS and retains hourly order caps. No certificate manager → 503. |
+
+Custom domains start at `waiting_dns`. Before each custom HTTP-01 order (including renewals),
+all A/AAAA answers must match online ingress public addresses. A correct A does not hide an
+incorrect AAAA; NXDOMAIN, lookup errors and missing ingress do not consume ACME orders.
+CNAME chains work through their resolved addresses. DNS-01 requests and generated platform
+certificates keep their own validation paths. `pending` means queued, `issuing` an active
+issuance, `deploying` signed but awaiting ingress confirmation, `issued` ready, and `failed`
+a failed attempt. `retry_at`, when available, is the next eligible attempt after backoff or an order cap. Failure backoff follows the hostname, so deleting/readding it preserves the
+failure reason; order-limit waits expose an explanation in `cert_error`. Rechecking DNS is
+available in every state and does not imply a certificate has already been submitted.
+
 
 Generated hostname of a service in an environment: `<service slug>-<env name>.<org slug>.<base_domain>`
 when `base_domain` is set, else `<service slug>-<env name>-<org slug>.<public_ip>.sslip.io`; each
@@ -1217,8 +1230,22 @@ they were). A browser already signed in as a member keeps that login.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped |
-| POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
+| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, website, services: [names], images?: {COMPOSE_SERVICE: image}, database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped |
+| POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}, registry_credentials?: {COMPOSE_SERVICE: credential_id}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
+
+Template image services automatically select the organization's saved pull credential when
+exactly one matches the resolved image's registry host. No match means anonymous pull;
+multiple matches require an explicit choice (422 `registry_credentials.<compose name>`).
+`registry_credentials` overrides this per Compose service: an ID selects that credential,
+and an explicit empty string opts out of automatic matching. Matching is case-insensitive;
+Docker Hub short references match `docker.io` and become explicit Docker Hub references when
+credentials are attached. Both explicit and automatic attachment require an owner (403 for
+members), including dry runs. The ID is loaded through the organization store (missing or
+foreign IDs are 404), must match the image registry, and is persisted as
+`source.registry_credential_id` for later deployments and rollbacks. Unknown service names,
+non-image services and choices on Git templates are 422. Requests accept at most 64 choices.
+Catalog `images` contains the raw Compose image references for the picker; the server resolves
+variables before matching and never accepts a client-supplied image or registry host here.
 
 PostgreSQL services accept `source.database_pool_mode: "transaction" | "session"` on create
 and PATCH. An omitted or empty value uses transaction pooling. Other database kinds reject
@@ -1229,8 +1256,9 @@ primary switch and must reconnect and reacquire locks. In-flight transactions ma
 A PostgreSQL template database may specify `pool_mode` with the same two values. New databases
 use that mode. Binding an existing database requires a matching saved setting and verifies all
 serving proxies before creating the isolated role/database. A mismatch is rejected before the
-application is installed. Deploy the selected mode in production and the shared preview scope
-before binding. Omitting `pool_mode` keeps previous template behavior: binding does not check
+application is installed. Deploy the selected mode in production and, when active preview environments exist, the
+shared preview scope before binding. A dormant preview scope does not block production-only
+bindings. Omitting `pool_mode` keeps previous template behavior: binding does not check
 proxy pooling configuration, even when the database has an explicit saved mode. Ordinary
 cross-project sharing likewise has no pooling requirement.
 

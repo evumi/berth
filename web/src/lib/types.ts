@@ -503,7 +503,7 @@ export interface VariableInput {
   build_time?: boolean
 }
 
-export type CertStatus = 'pending' | 'issuing' | 'deploying' | 'issued' | 'failed'
+export type CertStatus = 'waiting_dns' | 'pending' | 'issuing' | 'deploying' | 'issued' | 'failed'
 
 export interface Domain {
   storage_endpoint?: boolean
@@ -518,6 +518,7 @@ export interface Domain {
   certificate?: { scope?: 'platform'|'project'; id: string; issuer: string; names: string[]; not_before: string; not_after: string; updated_at: string; wildcard: boolean }
   cert_status: CertStatus
   cert_error?: string
+  retry_at?: string
   created_at: string
 }
 
@@ -772,6 +773,8 @@ export interface Template {
   website?: string
   /** Compose service names. */
   services: string[]
+  /** Compose image references, keyed by service name, for selecting pull credentials. */
+  images?: Record<string, string>
   database?: { name: string; kind: DatabaseKind; link_to: string[] }
   /** Current, possibly-multiple form of `database`; always set for a compose template (the
    * legacy singular field normalizes into one entry with env_prefix "DB", bind "new"). */
@@ -2012,3 +2015,11 @@ export interface LogDrainInput {
 }
 
 export type LogDrainTestResult = { ok: true } | { ok: false; error_class: LogDrainErrorClass; status_code?: number }
+
+export interface DomainDNSTarget { type: 'A' | 'AAAA'; value: string; node: string }
+export interface DomainDNSResult {
+  status: 'ok' | 'not_found' | 'mismatch' | 'error' | 'no_ingress'
+  resolved: string[]
+  expected: DomainDNSTarget[]
+  message: string
+}
