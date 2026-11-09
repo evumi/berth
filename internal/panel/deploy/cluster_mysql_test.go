@@ -149,7 +149,7 @@ func TestClusterMySQLSingleMemberRestartsUnderPause(t *testing.T) {
 	var seq []string
 	for _, k := range e.agents.log {
 		switch q := k.msg.GetDatabaseControl(); {
-		case q != nil && q.GetOp() != "status":
+		case q != nil && q.GetOp() != "status" && q.GetOp() != "proxy_runtime":
 			seq = append(seq, q.GetOp())
 		case k.msg.GetStop() != nil && k.msg.GetStop().GetContainerId() == member:
 			seq = append(seq, "stop")

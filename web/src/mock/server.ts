@@ -85,6 +85,8 @@ const roleOverride = flag('role', 'owner')
 const termMode = flag('term', 'ok')
 // ?termmembers=1 → org_harbor lets members use the terminal
 if (flag('termmembers', '0') === '1') F.orgs[0]!.terminal_for_members = true
+// ?reveal=limited → variable reveals answer 429 rate_limited; ?reveal=fail → 500
+const revealMode = flag('reveal', 'ok')
 // ?faildeps=35 → web's live deployment sits behind that many newer failed ones
 if (Number(flag('faildeps', '0')) > 0) F.addFailedRun(Number(flag('faildeps', '0')))
 
@@ -1628,6 +1630,9 @@ if (typeof window !== 'undefined')
 // ---------- variables ----------
 // Synthetic values for UI tests only; GET remains metadata-only.
 on('POST', '/orgs/:org/environments/:env/variables/:variable/reveal', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  if (revealMode === 'limited') return new Response(JSON.stringify({ error: { code: 'rate_limited', message: 'too many reveals; try again in a few minutes' } }), { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '120' } })
+  if (revealMode === 'fail') return err(500, 'internal', 'reveal failed')
   const v = F.variables.find((v) => v.environment_id === m[2] && v.id === m[3])
   if (!v) return err(404, 'not_found', 'variable not found')
   return json(200, { id: v.id, value: `revealed-fixture-${v.key}` })

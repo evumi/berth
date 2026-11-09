@@ -292,7 +292,7 @@ func TestRedisClusterReplacesOutdatedProxies(t *testing.T) {
 				t.Fatalf("current proxies must be kept: %v", order)
 			}
 			evs := e.events(d2.ID)
-			if got := strings.Contains(evs, "older configuration and is replaced"); got != tc.replaced {
+			if got := strings.Contains(evs, "is replaced (it runs an older configuration)"); got != tc.replaced {
 				t.Fatalf("replacement event %v:\n%s", got, evs)
 			}
 			if !strings.Contains(evs, "answered READONLY (it was not executed)") || strings.Contains(evs, "the proxies hold queries") {
@@ -448,7 +448,7 @@ func TestRedisClusterReplacesOutdatedExternalProxy(t *testing.T) {
 		t.Fatal("no new proxy took the published port")
 	}
 	evs := e.events(d2.ID)
-	if strings.Count(evs, "older configuration and is replaced") != 2 || strings.Count(evs, "owns the published port") != 1 {
+	if strings.Count(evs, "is replaced (it runs an older configuration)") != 2 || strings.Count(evs, "owns the published port") != 1 {
 		t.Fatalf("events:\n%s", evs)
 	}
 }

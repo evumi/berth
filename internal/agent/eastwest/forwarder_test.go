@@ -497,13 +497,13 @@ func TestLegacyResolvers(t *testing.T) {
 		{name: "agent resolver only", cs: []BerthContainer{userContainer("env_a", "i1", true)}, want: ""},
 		{name: "system, buildkit, stopped and foreign networks never count", cs: []BerthContainer{sys, bk, stopped, other}, want: ""},
 		{name: "instances and jobs", cs: []BerthContainer{userContainer("env_b", "i2", false), userContainer("env_b", "i1", false), job, userContainer("env_b", "i1", false)},
-			want: "env_a [] 1; env_b [i1 i2] 3"},
+			want: "env_a [] [run_1] 1; env_b [i1 i2] [] 3"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var parts []string
 			for _, e := range legacyResolvers(c.cs) {
-				parts = append(parts, fmt.Sprintf("%s %v %d", e.GetEnvId(), e.GetInstanceIds(), e.GetContainers()))
+				parts = append(parts, fmt.Sprintf("%s %v %v %d", e.GetEnvId(), e.GetInstanceIds(), e.GetJobIds(), e.GetContainers()))
 			}
 			if got := strings.Join(parts, "; "); got != c.want {
 				t.Fatalf("got %q, want %q", got, c.want)

@@ -730,9 +730,13 @@ type Hello struct {
 	// needed for it either.
 	DbForwarderExternalTls bool `protobuf:"varint,72,opt,name=db_forwarder_external_tls,json=dbForwarderExternalTls,proto3" json:"db_forwarder_external_tls,omitempty"`
 	// The dataplane's state when the agent connected (see Heartbeat.dataplane).
-	Dataplane     *DataplaneStatus `protobuf:"bytes,73,opt,name=dataplane,proto3" json:"dataplane,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Dataplane *DataplaneStatus `protobuf:"bytes,73,opt,name=dataplane,proto3" json:"dataplane,omitempty"`
+	// Why db_forwarder is false (not root, --forwarder off, the VIP range taken, the dataplane not
+	// answering, port 53 held, ...); empty when it is true. The panel names it when a replicated
+	// Redis keeps its HAProxy proxies because of this node.
+	DbForwarderOffReason string `protobuf:"bytes,74,opt,name=db_forwarder_off_reason,json=dbForwarderOffReason,proto3" json:"db_forwarder_off_reason,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1106,6 +1110,13 @@ func (x *Hello) GetDataplane() *DataplaneStatus {
 		return x.Dataplane
 	}
 	return nil
+}
+
+func (x *Hello) GetDbForwarderOffReason() string {
+	if x != nil {
+		return x.DbForwarderOffReason
+	}
+	return ""
 }
 
 type RunningJob struct {
@@ -3361,6 +3372,7 @@ type LegacyResolverEnv struct {
 	EnvId         string                 `protobuf:"bytes,1,opt,name=env_id,json=envId,proto3" json:"env_id,omitempty"`
 	InstanceIds   []string               `protobuf:"bytes,2,rep,name=instance_ids,json=instanceIds,proto3" json:"instance_ids,omitempty"` // Berth instances of those containers (jobs have none)
 	Containers    int32                  `protobuf:"varint,3,opt,name=containers,proto3" json:"containers,omitempty"`                     // all such containers, jobs included
+	JobIds        []string               `protobuf:"bytes,4,rep,name=job_ids,json=jobIds,proto3" json:"job_ids,omitempty"`                // job runs (berth.job) of those containers that have no instance
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3414,6 +3426,13 @@ func (x *LegacyResolverEnv) GetContainers() int32 {
 		return x.Containers
 	}
 	return 0
+}
+
+func (x *LegacyResolverEnv) GetJobIds() []string {
+	if x != nil {
+		return x.JobIds
+	}
+	return nil
 }
 
 type EnvProxiesResult struct {
@@ -10739,13 +10758,19 @@ func (x *DatabaseControl) GetPosition() string {
 }
 
 type DatabaseControlResult struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Role          string                 `protobuf:"bytes,1,opt,name=role,proto3" json:"role,omitempty"`         // primary | replica | uninitialized (status)
-	Ready         bool                   `protobuf:"varint,2,opt,name=ready,proto3" json:"ready,omitempty"`      // primary: writable; replica: replicating
-	Lag           int64                  `protobuf:"varint,3,opt,name=lag,proto3" json:"lag,omitempty"`          // replica: bytes (postgres, redis) or seconds (mysql, mongodb) behind
-	Position      string                 `protobuf:"bytes,4,opt,name=position,proto3" json:"position,omitempty"` // fence: the GTID set (mysql) or WAL/replication offset
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Role     string                 `protobuf:"bytes,1,opt,name=role,proto3" json:"role,omitempty"`         // primary | replica | uninitialized (status)
+	Ready    bool                   `protobuf:"varint,2,opt,name=ready,proto3" json:"ready,omitempty"`      // primary: writable; replica: replicating
+	Lag      int64                  `protobuf:"varint,3,opt,name=lag,proto3" json:"lag,omitempty"`          // replica: bytes (postgres, redis) or seconds (mysql, mongodb) behind
+	Position string                 `protobuf:"bytes,4,opt,name=position,proto3" json:"position,omitempty"` // fence: the GTID set (mysql) or WAL/replication offset
+	// proxy_runtime (a database proxy container): the image reference it was created from (the
+	// berth.image label, else the container's image), and whether it was created without the
+	// agent resolver while a container created now on its network would get it (so replacing it
+	// lets the node retire the environment's HAProxy envproxy). Agents without the op refuse it.
+	Image          string `protobuf:"bytes,5,opt,name=image,proto3" json:"image,omitempty"`
+	LegacyResolver bool   `protobuf:"varint,6,opt,name=legacy_resolver,json=legacyResolver,proto3" json:"legacy_resolver,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *DatabaseControlResult) Reset() {
@@ -10804,6 +10829,20 @@ func (x *DatabaseControlResult) GetPosition() string {
 		return x.Position
 	}
 	return ""
+}
+
+func (x *DatabaseControlResult) GetImage() string {
+	if x != nil {
+		return x.Image
+	}
+	return ""
+}
+
+func (x *DatabaseControlResult) GetLegacyResolver() bool {
+	if x != nil {
+		return x.LegacyResolver
+	}
+	return false
 }
 
 // A disabled command stops and removes the plugin. Profiles remain independently fail-closed.
@@ -11263,7 +11302,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\vexec_output\x18\x06 \x01(\v2\x1a.berth.agent.v1.ExecOutputH\x00R\n" +
 	"execOutput\x12(\n" +
 	"\x0fwaf_events_json\x18\a \x01(\fH\x00R\rwafEventsJsonB\x05\n" +
-	"\x03msg\"\xb2\x0f\n" +
+	"\x03msg\"\xe9\x0f\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -11321,7 +11360,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x13duckdb_writer_check\x18F \x01(\bR\x11duckdbWriterCheck\x12!\n" +
 	"\fdb_forwarder\x18G \x01(\bR\vdbForwarder\x129\n" +
 	"\x19db_forwarder_external_tls\x18H \x01(\bR\x16dbForwarderExternalTls\x12=\n" +
-	"\tdataplane\x18I \x01(\v2\x1f.berth.agent.v1.DataplaneStatusR\tdataplane\"s\n" +
+	"\tdataplane\x18I \x01(\v2\x1f.berth.agent.v1.DataplaneStatusR\tdataplane\x125\n" +
+	"\x17db_forwarder_off_reason\x18J \x01(\tR\x14dbForwarderOffReason\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -11543,13 +11583,14 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"MeshResult\x12\x17\n" +
 	"\amesh_ip\x18\x01 \x01(\tR\x06meshIp\x12\x18\n" +
-	"\arelayed\x18\x02 \x01(\bR\arelayed\"m\n" +
+	"\arelayed\x18\x02 \x01(\bR\arelayed\"\x86\x01\n" +
 	"\x11LegacyResolverEnv\x12\x15\n" +
 	"\x06env_id\x18\x01 \x01(\tR\x05envId\x12!\n" +
 	"\finstance_ids\x18\x02 \x03(\tR\vinstanceIds\x12\x1e\n" +
 	"\n" +
 	"containers\x18\x03 \x01(\x05R\n" +
-	"containers\"s\n" +
+	"containers\x12\x17\n" +
+	"\ajob_ids\x18\x04 \x03(\tR\x06jobIds\"s\n" +
 	"\x10EnvProxiesResult\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x1c\n" +
 	"\tisolation\x18\x02 \x01(\bR\tisolation\x12'\n" +
@@ -12236,12 +12277,14 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06target\x18\b \x01(\tR\x06target\x12\x18\n" +
 	"\amembers\x18\t \x03(\tR\amembers\x12\x1a\n" +
 	"\bposition\x18\n" +
-	" \x01(\tR\bposition\"o\n" +
+	" \x01(\tR\bposition\"\xae\x01\n" +
 	"\x15DatabaseControlResult\x12\x12\n" +
 	"\x04role\x18\x01 \x01(\tR\x04role\x12\x14\n" +
 	"\x05ready\x18\x02 \x01(\bR\x05ready\x12\x10\n" +
 	"\x03lag\x18\x03 \x01(\x03R\x03lag\x12\x1a\n" +
-	"\bposition\x18\x04 \x01(\tR\bposition\"\xb1\x01\n" +
+	"\bposition\x18\x04 \x01(\tR\bposition\x12\x14\n" +
+	"\x05image\x18\x05 \x01(\tR\x05image\x12'\n" +
+	"\x0flegacy_resolver\x18\x06 \x01(\bR\x0elegacyResolver\"\xb1\x01\n" +
 	"\fSetWAFPlugin\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x16\n" +

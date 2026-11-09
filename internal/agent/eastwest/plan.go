@@ -49,7 +49,7 @@ const (
 )
 
 // DefaultImage is the pinned proxy image (multi-arch index digest).
-const DefaultImage = "haproxy:3.4.7-alpine@sha256:2caaf8b1a1ef67f3f1ea9b721f2821675d3ba4500fb518e23884fecb93e8dbaa"
+const DefaultImage = core.HAProxyImage
 
 var (
 	envIDRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,63}$`)

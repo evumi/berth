@@ -379,3 +379,25 @@ func TestPeerAddressedInstanceAlias(t *testing.T) {
 		}
 	}
 }
+
+// A loopback proxy whose replacement image cannot be pulled is kept, and the warning says that
+// other nodes still cannot reach it rather than that it keeps serving (or was replaced).
+func TestLoopbackProxyKeptWhenPullFails(t *testing.T) {
+	e := newTestEnv(t, 1)
+	redisCluster(e, "svc_db", 1)
+	e.wait(e.queue("svc_db", nil).ID, core.DeployLive)
+	e.settle()
+	joinMesh(e)
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if p := m.GetPull(); p != nil && p.GetImage() == databases.HAProxyImage {
+			return nil, errors.New("network is unreachable"), true
+		}
+		return nil, nil, false
+	})
+	d := e.queue("svc_db", func(d *core.Deployment) { d.Trigger = "config" })
+	e.wait(d.ID, core.DeployLive)
+	ev := e.events(d.ID)
+	if !strings.Contains(ev, "stays published on 127.0.0.1") || strings.Contains(ev, "it is replaced on the node's mesh address") {
+		t.Fatalf("timeline:\n%s", ev)
+	}
+}

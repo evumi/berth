@@ -32,7 +32,11 @@ const (
 	// LabelResolver marks a container created with the agent's DNS on its bridge gateway as
 	// its first nameserver (ResolverAgent). Containers without it are "legacy": they still
 	// need the HAProxy envproxies' network aliases (ARCHITECTURE §11 "Agent forwarder").
-	LabelResolver   = "berth.resolver"
+	LabelResolver = "berth.resolver"
+	// LabelImageRef is the image reference the panel asked for (agent-owned): the container
+	// may be created from the local id of a pinned platform image (findPinned), so this, not
+	// Config.Image, names it (proxy_runtime reports it; node cleanup keeps by it).
+	LabelImageRef   = "berth.image"
 	ResolverAgent   = "agent"
 	NetworkPrefix   = "berth-"
 	RuntimeGVisor   = "runsc"
@@ -213,6 +217,7 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	labels[LabelManaged] = "1"
 	delete(labels, LabelExternal) // agent-owned: only external_ports below set it
 	delete(labels, LabelResolver) // agent-owned: only withResolver sets it
+	labels[LabelImageRef] = req.GetImage()
 	delete(labels, LabelExtraPorts)
 	if l := extraPortsLabel(req.GetExtraPorts()); l != "" {
 		labels[LabelExtraPorts] = l

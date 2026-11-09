@@ -343,7 +343,9 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			// be added to (its redaction set lives there, not in this standalone client); rt
 			// implements dbcontrol.Redactor through *docker.Runtime or the mesh wrapper.
 			redact, _ := rt.(dbcontrol.Redactor)
-			a.disp.control = &dbcontrol.Runner{Docker: cli, Redact: redact}
+			a.disp.control = &dbcontrol.Runner{Docker: cli, Redact: redact, AgentResolver: func(ctx context.Context, network string) bool {
+				return resolver.dns(ctx, network) != nil
+			}}
 			a.disp.volumes = &volumeRunner{runtime: &volcopy.Runner{Docker: cli}}
 			a.disp.exportSem = make(chan struct{}, 1)
 			a.disp.importSem = make(chan struct{}, 1)
@@ -808,6 +810,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		DbForwarder:             a.dbForwarder(),
 		DbForwarderExternalTls:  a.dbForwarder(),
 		Dataplane:               dataplaneStatus(),
+		DbForwarderOffReason:    a.dbForwarderOffReason(),
 	}, nil
 }
 

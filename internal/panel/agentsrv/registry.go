@@ -376,6 +376,8 @@ type Capabilities struct {
 	// DBForwarderExternalTLS: the forwarder runs in the dataplane process and serves a
 	// replicated Redis's external TLS port (RedisRoute.external).
 	DBForwarderExternalTLS bool
+	// DBForwarderOffReason: why DBForwarder is false, as the agent says (Hello).
+	DBForwarderOffReason string
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -401,6 +403,12 @@ func (r *Registry) SupportsInstanceProxies(nodeID string) bool {
 // SupportsDBForwarder reports whether the node's connected agent advertised Hello.db_forwarder.
 func (r *Registry) SupportsDBForwarder(nodeID string) bool {
 	return r.Capabilities(nodeID).DBForwarder
+}
+
+// DBForwarderOffReason is why the node's connected agent does not forward databases itself
+// (Hello.db_forwarder_off_reason; empty when it does, or an agent too old to say).
+func (r *Registry) DBForwarderOffReason(nodeID string) string {
+	return r.Capabilities(nodeID).DBForwarderOffReason
 }
 
 // SupportsDBForwarderExternalTLS reports whether the node's connected agent serves replicated

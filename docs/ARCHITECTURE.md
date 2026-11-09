@@ -1794,8 +1794,16 @@ and the node behaves exactly as before (`db_forwarder` false).
 - **Forwarder mode (panel).** A replicated Redis/Valkey runs without HAProxy proxies when every
   node with a live instance of its environment, and every member node, is connected with
   `db_forwarder`, probe secrets are configured, and no node reports a legacy container in that
-  environment other than the database's own instances (a node with no heartbeat yet counts as
-  unknown, which keeps proxies). At a deployment the panel runs `probe_user` on every running
+  environment that may dial it by name: the database's own instances never count, and neither
+  do the members and proxies of the environment's other managed databases (a database container
+  never dials another database, and a PgBouncer/ProxySQL proxy is kept across deployments while
+  its configuration is current, so counting it held every replicated Redis next to a replicated
+  PostgreSQL on HAProxy after an upgrade, and two replicated Redis held each other there). A node
+  with no heartbeat yet counts as unknown; a deployment that finds the decision pending waits up
+  to 25 s (re-checking every 2 s) before it falls back to proxies. Whenever a deployment starts
+  or keeps proxies it says why in one event: the node, the legacy containers (service names,
+  job run ids from `LegacyResolverEnv.job_ids`, instances the panel does not know) or the agent's
+  own reason for not forwarding (`Hello.db_forwarder_off_reason`). At a deployment the panel runs `probe_user` on every running
   Redis member and syncs the east-west sets of the environment's nodes (30 s bound; a failure
   keeps the proxies with a warning event), then starts no proxy and retires the existing ones
   (drain, `Hooks.DatabaseBackendsChanged` re-pushes gateways and KV entries, waited for, then
@@ -1816,6 +1824,39 @@ and the node behaves exactly as before (`db_forwarder` false).
   or restored). Proxies an earlier panel kept for the external port only (recognised by a configuration
   version ending in ` external`; they had the alias `<slug>--ext`) are retired like the others and do not count as carrying
   the slug.
+- **Pinned images without the registry.** Berth's proxy images (`core.HAProxyImage`,
+  `core.PgBouncerImage`, `core.ProxySQLImage`) are public and pinned by digest. An agent takes
+  them from the node's store without asking the registry (`docker.findPinned`): under their own
+  reference, under another name with the same repo digest (pulled through a mirror), or with one
+  of the content ids of the pinned index (`core.PinnedIndexID`, and `core.PinnedImageIDs`: the
+  linux/amd64 and linux/arm64 manifests and configs of each of the three images; `docker load`
+  keeps no repo digest). A tag or a name without the digest never counts, and every candidate
+  must be built for the node's platform (its config's OS and architecture, checked through
+  `ImageInspect`): a copy pulled with another `--platform`, or a partial index without the node's
+  platform, is left to the registry. Node cleanup keeps every such copy, under any name, although
+  no container uses it (`docker.pinnedLocal`). Docker itself resolves
+  a digest reference against the registry even when the image is present, which turned a node
+  without Docker Hub into a failed Redis deployment. The pre-pull reports "present on this node",
+  RunContainer creates the container from the local id and records the requested reference in
+  `berth.image`, and the envproxy manager does the same. Tenant images keep the pull ledger's
+  rule (a cached copy is never a substitute). A proxy whose image still cannot be pulled on one
+  node does not fail a deployment while a path exists: the proxy already running there is kept
+  with its configuration (not a PgBouncer whose configuration, which carries the owner's
+  pooling mode, must change: that fails the deployment, as an unverifiable mode does), or with none there (and not the external-port node) that node's
+  clients use the other nodes' proxies; a warning event names the node and the error. With no
+  proxy left at all the deployment fails as before.
+- **Legacy poolers and members.** A database proxy created before the agent resolver resolves
+  the members on other nodes through its node's HAProxy envproxy and so keeps it running. The
+  agent's `DatabaseControl` op `proxy_runtime` reports the container's image reference and
+  `legacy_resolver` (no `berth.resolver=agent` while a container created now on its network
+  would get it). The panel replaces such a proxy once at the database's next deployment
+  (`proxyOutdated`), starting the new one first and, for PgBouncer (transaction pooling) and
+  ProxySQL, pausing the old one with the switchover's own `proxy_pause` so running queries finish
+  before it stops. The new container has the resolver, so nothing is replaced again; with
+  `--forwarder off` nothing is legacy and an older agent refuses the op, so a rollback replaces
+  nothing. Members are recreated by every deployment anyway (replicas first, the primary by
+  switchover). Once an environment's last legacy container is gone, each node retires its
+  envproxy after `ReplaceGrace` (15 s): in normal operation no node needs the HAProxy image.
 - **Migration.** Upgrade the panel, then the agents (its rollout self-updates them to its own
   version). A new panel gates every forwarder feature on the agent's `Hello`, so older agents
   keep HAProxy until they are upgraded. Nothing changes for running containers:
@@ -2856,6 +2897,29 @@ only a new or changed member count is checked, so an existing two-member cluster
   lock ownership across transactions, exclusion and explicit unlock, disconnect cleanup,
   holding new connections and wildcard databases, and reconnecting to a rewritten primary
   target. It uses two disposable independent databases and does not test replication.
+
+### Proxy resources
+
+Proxy containers reserve far less than their hard limit (`databases.ProxyResources`;
+`core.Resources.MemoryRequestMB` is the memory placement needs free and the capacity view counts,
+`MemoryMB` stays the container limit; `CPURequestMilli` the CPU reservation, `CPUMilli` the
+limit). `MemoryRequestMB` is server-owned and never encoded (`json:"-"`): a service's resources
+come from API bodies and stored rows, so a tenant cannot ask placement for less free memory than
+its own limit, and a proxy instance's reservation is always derived from its kind. Measured with the pinned images and Berth's own scripts on Docker 29 (cgroup v2,
+`memory.current`/`memory.peak`, RSS from `/proc`), saturating loads (pgbench `-S`, redis-benchmark
+GET, `SELECT 1` loops):
+
+| Proxy | Idle | 500 clients | 2000 clients | CPU | Reservation | Limit |
+|---|---|---|---|---|---|---|
+| PgBouncer 1.26 (transaction / session) | 9 MB RSS, 11-14 MB cgroup | 13 MB RSS, peak 16-21 MB | 25 MB RSS, peak 33-37 MB | ~0 idle, at most 1 core (single-threaded) | 50m, 32 MB | 1000m, 128 MB |
+| HAProxy 3.4 (Redis) | 36 MB | 44 MB | 68 MB (2000 idle SUBSCRIBE: 61 MB) | 0.1% idle, ~2 cores saturated | 50m, 48 MB | 1000m, 256 MB |
+| ProxySQL 3.0 | 32 MB | 61 MB | 122 MB peak, 104 MB after | ~110m idle (monitor), ~1.6 cores saturated | 150m, 64 MB | 1000m, 384 MB |
+
+Before, every proxy reserved 100m and 256 MB with limits of 500m and 256 MB. Existing proxies
+are not recreated for this: placement (`scheduler.ReservePlace`) and the capacity view count a
+running proxy instance with its kind's current reservation (`databases.ProxyAllocation`)
+whatever it was created with, and its container keeps its old limits until its next natural
+replacement.
 
 ## 17. Deletion and teardown
 

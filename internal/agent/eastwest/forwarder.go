@@ -215,6 +215,8 @@ func legacyResolvers(cs []BerthContainer) []*agentpb.LegacyResolverEnv {
 			e.Containers++
 			if id := l[docker.LabelInstance]; id != "" && !slices.Contains(e.InstanceIds, id) {
 				e.InstanceIds = append(e.InstanceIds, id)
+			} else if job := l[docker.LabelJob]; id == "" && job != "" && !slices.Contains(e.JobIds, job) {
+				e.JobIds = append(e.JobIds, job)
 			}
 		}
 	}
@@ -222,6 +224,7 @@ func legacyResolvers(cs []BerthContainer) []*agentpb.LegacyResolverEnv {
 	for _, id := range sortedKeys(byEnv) {
 		e := byEnv[id]
 		sort.Strings(e.InstanceIds)
+		sort.Strings(e.JobIds)
 		out = append(out, e)
 	}
 	return out

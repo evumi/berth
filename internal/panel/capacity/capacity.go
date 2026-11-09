@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -172,6 +173,8 @@ func (s Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	snap.Summary.Available = known(Resources{})
 	type serviceKey struct{ org, service string }
 	limits := map[serviceKey]*core.Resources{}
+	// Database services of proxy instances, read once per service (nil: unreadable).
+	proxySvcs := map[serviceKey]*core.Service{}
 	for _, inst := range instances {
 		n := byID[inst.NodeID]
 		if n == nil {
@@ -179,6 +182,19 @@ func (s Service) Snapshot(ctx context.Context) (Snapshot, error) {
 		}
 		key := serviceKey{inst.OrgID, inst.ServiceID}
 		r := inst.Resources
+		if inst.Member == databases.ProxyMember {
+			// A database proxy counts its kind's current reservation (databases.ProxyAllocation).
+			svc, seen := proxySvcs[key]
+			if !seen {
+				if got, err := s.Store.Org(inst.OrgID).Service(ctx, inst.ServiceID); err == nil {
+					svc = got
+				}
+				proxySvcs[key] = svc
+			}
+			if pr, ok := databases.ProxyAllocation(inst, svc); ok {
+				r = &pr
+			}
+		}
 		cached, seen := limits[key]
 		if r == nil && seen {
 			r = cached
@@ -203,7 +219,7 @@ func (s Service) Snapshot(ctx context.Context) (Snapshot, error) {
 		}
 		addKnown(&n.Allocated.CPUMilli, r.CPURequest())
 		addKnown(&n.CPULimitMilli, max(0, r.CPUMilli))
-		addKnown(&n.Allocated.MemoryMB, max(0, r.MemoryMB))
+		addKnown(&n.Allocated.MemoryMB, max(0, r.MemoryRequest()))
 	}
 	for i := range snap.Nodes {
 		n := &snap.Nodes[i]

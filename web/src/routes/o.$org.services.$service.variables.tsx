@@ -1,18 +1,20 @@
 import * as React from 'react'
 import { createFileRoute, useBlocker } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Copy, Eye, EyeOff, Info, KeyRound, Plus, Trash2, X } from 'lucide-react'
+import { Copy, Info, KeyRound, Pencil, Plus, Trash2, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { Environment, Variable, VariableInput } from '@/lib/types'
+import type { Environment, Service, Variable, VariableInput } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { secretInputProps, validVarKey } from '@/lib/form'
+import { validVarKey } from '@/lib/form'
+import { prefillPolicy, startPrefill, type PrefillState } from '@/lib/variable-prefill'
 import { useLang, useT, errorText, relTime } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { Mono, Segmented } from '@/components/common'
 import { SavedVariable } from '@/components/saved-variable'
 import { RawVariables } from '@/components/variables-raw'
+import { VariableValueInput } from '@/components/variable-value-input'
 import { ConfirmDialog } from '@/components/confirm'
 import { envLabel as envLabelOf } from '@/components/preview'
 import { Badge, Chip } from '@/components/ui/badge'
@@ -236,7 +238,7 @@ function VariablesTab() {
             />
           </div>
         ) : (
-          <VarTable org={org} env={env} items={mine} canWrite={canWrite} />
+          <VarTable org={org} env={env} svc={svc} items={mine} canWrite={canWrite} />
         )}
           </>
         )}
@@ -278,51 +280,6 @@ function VariablesTab() {
   )
 }
 
-function SecretInput({
-  value,
-  onChange,
-  placeholder,
-  invalid,
-  autoFocus,
-  id,
-}: {
-  value: string
-  onChange: (v: string) => void
-  placeholder: string
-  invalid?: boolean
-  autoFocus?: boolean
-  id?: string
-}) {
-  const t = useT()
-  const [show, setShow] = React.useState(false)
-  // This toggle only controls the current draft; saved values use an audited reveal.
-  return (
-    <div className="relative min-w-0">
-      <Input
-        id={id}
-        type={show ? 'text' : 'password'}
-        {...secretInputProps}
-        spellCheck={false}
-        autoFocus={autoFocus}
-        placeholder={placeholder}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        aria-invalid={invalid}
-        className="pr-10 font-mono"
-      />
-      <button
-        type="button"
-        onClick={() => setShow((s) => !s)}
-        className="absolute right-2 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-full text-description transition-colors hover:bg-tertiary-hover hover:text-title"
-        aria-label={show ? t.variables.hideValue : t.variables.showValue}
-        aria-pressed={show}
-      >
-        {show ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-      </button>
-    </div>
-  )
-}
-
 function DraftRow({
   draft,
   errors,
@@ -349,7 +306,7 @@ function DraftRow({
         />
       </Field>
       <Field error={errors.value} className="min-w-0">
-        <SecretInput value={draft.value} onChange={(v) => onChange({ ...draft, value: v })} placeholder={t.variables.valuePlaceholder} invalid={!!errors.value} />
+        <VariableValueInput compact value={draft.value} onChange={(v) => onChange({ ...draft, value: v })} placeholder={t.variables.valuePlaceholder} aria-label={t.variables.value} aria-invalid={!!errors.value} />
       </Field>
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 sm:h-10 sm:flex-nowrap">
         <NativeSelect
@@ -377,11 +334,41 @@ function DraftRow({
 
 const col = columnHelper<Variable>()
 
-function VarTable({ org, env, items, canWrite }: { org: string; env: Environment; items: Variable[]; canWrite: boolean }) {
+function VarTable({ org, env, svc, items, canWrite }: { org: string; env: Environment; svc: Service; items: Variable[]; canWrite: boolean }) {
   const t = useT()
   const lang = useLang()
   const qc = useQueryClient()
-  const [replacing, setReplacing] = React.useState<string | null>(null)
+  // The reveal starts from the Edit click itself (the explicit action), never from an effect, so
+  // a remount cannot reveal twice. Its value lives only in this state and the dialog's.
+  const [editor, setEditor] = React.useState<{ id: string; prefill: PrefillState } | null>(null)
+  const prefillRun = React.useRef<{ dispose: () => void } | null>(null)
+  const closeEditor = React.useCallback(() => {
+    prefillRun.current?.dispose()
+    prefillRun.current = null
+    setEditor(null)
+  }, [])
+  const openEditor = React.useCallback(
+    (v: Variable) => {
+      closeEditor()
+      setEditor({ id: v.id, prefill: { status: 'loading' } })
+      prefillRun.current = startPrefill({
+        policy: prefillPolicy({ canWrite, service: svc, variable: v }),
+        variableId: v.id,
+        reveal: (signal) => api.revealVariable(org, env.id, v.id, signal),
+        onChange: (prefill) => setEditor((e) => (e && e.id === v.id ? { id: v.id, prefill } : e)),
+      })
+    },
+    [org, env.id, svc, canWrite, closeEditor],
+  )
+  // Another environment, or leaving the page, closes the editor and drops the value.
+  React.useEffect(() => closeEditor, [org, env.id, closeEditor])
+  const editing = editor ? items.find((v) => v.id === editor.id) : undefined
+  // The dialog is gone when the variable leaves the list (deleted elsewhere) or the role loses
+  // write access: drop the revealed value with it, so it never comes back prefilled.
+  const orphaned = editor !== null && (!canWrite || !editing)
+  React.useEffect(() => {
+    if (orphaned) closeEditor()
+  }, [orphaned, closeEditor])
   const [deleting, setDeleting] = React.useState<Variable | null>(null)
   const sorted = React.useMemo(() => [...items].sort((a, b) => a.key.localeCompare(b.key)), [items])
   const key = qk.variables(org, env.id)
@@ -415,15 +402,8 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
         cell: (c) => (
           <div className="min-w-0">
             <Mono className="text-sm font-medium text-title max-sm:break-all">{c.getValue()}</Mono>
-            {replacing !== c.row.original.id && (
-              <div className="mt-1 sm:hidden"><SavedVariable key={`${org}:${env.id}:${c.row.original.id}:${c.row.original.updated_at}:${canWrite}`} org={org} env={env.id} variable={c.row.original} allowed={canWrite} /></div>
-            )}
+            <div className="mt-1 sm:hidden"><SavedVariable key={`${org}:${env.id}:${c.row.original.id}:${c.row.original.updated_at}:${canWrite}`} org={org} env={env.id} variable={c.row.original} allowed={canWrite} /></div>
             <div className="mt-2 sm:hidden"><VariableScope variable={c.row.original} /></div>
-            {replacing === c.row.original.id && (
-              <div className="sm:hidden">
-                <ReplaceRow org={org} env={env} v={c.row.original} onDone={() => setReplacing(null)} />
-              </div>
-            )}
           </div>
         ),
       }),
@@ -431,8 +411,6 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
         header: t.variables.value,
         cell: (c) => {
           const v = c.row.original
-          if (replacing === v.id)
-            return <ReplaceRow org={org} env={env} v={v} onDone={() => setReplacing(null)} />
           return (
             <SavedVariable key={`${org}:${env.id}:${v.id}:${v.updated_at}:${canWrite}`} org={org} env={env.id} variable={v} allowed={canWrite} />
           )
@@ -452,11 +430,12 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
         header: '',
         cell: (c) => {
           const v = c.row.original
-          if (!canWrite || replacing === v.id) return null
+          if (!canWrite) return null
           return (
             <div className="flex justify-end gap-1">
-              <Button size="sm" variant="ghost" className="max-sm:px-2" onClick={() => setReplacing(v.id)}>
-                {t.variables.replace}
+              <Button size="sm" variant="ghost" className="max-sm:px-2" onClick={() => openEditor(v)} aria-label={t.variables.editLabel(v.key)}>
+                <Pencil />
+                {t.variables.edit}
               </Button>
               <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(v)} aria-label={t.common.delete}>
                 <Trash2 />
@@ -466,7 +445,7 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
         },
       }),
     ],
-    [t, lang, replacing, canWrite, org, env],
+    [t, lang, canWrite, org, env, openEditor],
   )
   return (
     <>
@@ -487,6 +466,16 @@ function VarTable({ org, env, items, canWrite }: { org: string; env: Environment
         loading={del.isPending}
         onConfirm={() => deleting && del.mutate(deleting)}
       />
+      {canWrite && editor && editing && (
+        <EditVariableDialog
+          key={`${org}:${env.id}:${editing.id}`}
+          org={org}
+          env={env}
+          variable={editing}
+          prefill={editor.prefill}
+          onClose={closeEditor}
+        />
+      )}
     </>
   )
 }
@@ -505,48 +494,110 @@ function VariableScope({ variable }: { variable: Variable }) {
   )
 }
 
-function ReplaceRow({ org, env, v, onDone }: { org: string; env: Environment; v: Variable; onDone: () => void }) {
+/**
+ * Edits one saved variable. The Edit click that opens it is the explicit action behind one
+ * audited reveal of that variable (AGENTS.md rule 3); the value lives only in component state
+ * and is gone once the dialog closes. When the value cannot be revealed the field starts empty:
+ * only a new value can be saved, and cancelling keeps the current one.
+ */
+function EditVariableDialog({ org, env, variable, prefill, onClose }: { org: string; env: Environment; variable: Variable; prefill: PrefillState; onClose: () => void }) {
   const t = useT()
   const qc = useQueryClient()
-  const [value, setValue] = React.useState('')
-  const [buildTime, setBuildTime] = React.useState(v.build_time)
+  const [value, setValue] = React.useState(prefill.status === 'ready' ? prefill.value : '')
+  const [buildTime, setBuildTime] = React.useState(variable.build_time)
+  // The field is disabled until the reveal settles, so this never overwrites typing.
+  const ready = prefill.status === 'ready' ? prefill.value : null
+  React.useEffect(() => {
+    if (ready !== null) setValue(ready)
+  }, [ready])
   const m = useMutation({
-    mutationFn: () =>
-      api.putVariables(org, env.id, [{ key: v.key, value, service_id: v.service_id || undefined, build_time: buildTime }]),
+    mutationFn: () => api.putVariables(org, env.id, [{ key: variable.key, value, service_id: variable.service_id || undefined, build_time: buildTime }]),
+    // The variable carries its plain value: never keep it in the mutation cache.
     gcTime: 0,
     onSuccess: () => {
       toast(t.variables.saveOk(1))
       void qc.invalidateQueries({ queryKey: qk.variables(org, env.id) })
-      onDone()
+      onClose()
     },
     onError: (e) => toastError(t, e),
   })
+  const loading = prefill.status === 'loading'
+  const original = prefill.status === 'ready' ? prefill.value : null
+  const unchanged = original !== null && value === original && buildTime === variable.build_time
+  const tooLong = value.length > MAX_VALUE
+  const canSave = !loading && !!value && !tooLong && !unchanged
+  const noteId = `edit-var-note-${variable.id}`
+  const hasNote = !loading
+  const input = React.useRef<HTMLTextAreaElement>(null)
+  // The field is disabled while the value loads; hand focus to it once it can be typed in.
+  React.useEffect(() => {
+    if (!loading) input.current?.focus()
+  }, [loading])
+  const fieldId = `edit-var-value-${variable.id}`
+  const scope = variable.service_id ? t.variables.scopeService : t.variables.scopeShared
   return (
-    <form
-      className="flex min-w-0 flex-col gap-2 py-2 sm:min-w-[16rem] sm:flex-row sm:items-center"
-      onSubmit={(e) => {
-        e.preventDefault()
-        if (value) m.mutate()
-      }}
-    >
-      <div className="sm:w-56">
-        <SecretInput autoFocus value={value} onChange={setValue} placeholder={t.variables.newValuePlaceholder} />
-      </div>
-      <Tooltip content={t.variables.buildTimeHint}>
-        <label className="inline-flex items-center gap-1.5 text-xs text-subtitle sm:whitespace-nowrap">
-          <Switch checked={buildTime} onCheckedChange={setBuildTime} />
-          {t.variables.buildTime}
-        </label>
-      </Tooltip>
-      <div className="flex flex-wrap gap-1 sm:flex-nowrap">
-        <Button size="sm" variant="primary" type="submit" disabled={!value || value.length > MAX_VALUE} loading={m.isPending}>
-          {t.common.save}
-        </Button>
-        <Button size="sm" variant="ghost" type="button" onClick={onDone}>
-          {t.common.cancel}
-        </Button>
-      </div>
-    </form>
+    <Dialog open onOpenChange={(o) => !o && !m.isPending && onClose()}>
+      <DialogContent
+        title={t.variables.editTitle(variable.key)}
+        description={`${scope} · ${envLabelOf(t, env)}`}
+        className="sm:max-w-xl"
+        footer={
+          <>
+            <Button onClick={onClose} disabled={m.isPending}>
+              {t.common.cancel}
+            </Button>
+            <Button variant="primary" type="submit" form={`${fieldId}-form`} disabled={!canSave} loading={m.isPending}>
+              {t.common.save}
+            </Button>
+          </>
+        }
+      >
+        <form
+          id={`${fieldId}-form`}
+          className="flex flex-col gap-3"
+          data-testid="variable-edit"
+          data-prefill={prefill.status}
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (canSave) m.mutate()
+          }}
+        >
+          {prefill.status === 'failed' && (
+            <Callout tone="warn">
+              <span id={noteId}>{prefill.reason === 'rate_limited' ? t.variables.prefillRateLimited : t.variables.prefillFailed}</span>
+            </Callout>
+          )}
+          {prefill.status === 'skipped' && (
+            <Callout>
+              <span id={noteId}>{t.variables.prefillDatabase}</span>
+            </Callout>
+          )}
+          <Field label={t.variables.value} htmlFor={fieldId} error={tooLong ? t.variables.valueTooLong : undefined}>
+            <VariableValueInput
+              id={fieldId}
+              ref={input}
+              value={value}
+              onChange={setValue}
+              disabled={loading}
+              aria-busy={loading || undefined}
+              aria-label={t.variables.valueOf(variable.key)}
+              aria-describedby={hasNote ? noteId : undefined}
+              aria-invalid={tooLong || undefined}
+              placeholder={loading ? t.variables.prefillLoading : original === null ? t.variables.newValuePlaceholder : undefined}
+            />
+          </Field>
+          <p role="status" className="font-desc text-xs text-description">
+            {loading ? t.variables.prefillLoading : prefill.status === 'ready' ? <span id={noteId}>{t.variables.prefillReady}</span> : null}
+          </p>
+          <Tooltip content={t.variables.buildTimeHint}>
+            <label className="inline-flex w-fit items-center gap-1.5 text-sm text-subtitle">
+              <Switch checked={buildTime} onCheckedChange={setBuildTime} disabled={m.isPending} />
+              {t.variables.buildTime}
+            </label>
+          </Tooltip>
+        </form>
+      </DialogContent>
+    </Dialog>
   )
 }
 

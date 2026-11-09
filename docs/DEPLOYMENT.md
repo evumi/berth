@@ -772,7 +772,9 @@ An older panel never restarts the Redis proxies this version retired. Roll back 
 4. Downgrade the panel, then the agents.
 
 Rolling the panel back first leaves each replicated Redis without a route or name until it is
-redeployed by hand.
+redeployed by hand. The rollback runs HAProxy again (envproxies and Redis proxies), so each node
+needs the pinned HAProxy image: node cleanup never removes it (under any name), but a node that never had it and
+cannot reach Docker Hub needs it loaded first ("Deployment still uses HAProxy after an upgrade").
 
 ### Upgrades and offline installation
 
@@ -815,6 +817,70 @@ Adjust paths for the actual installation. This clears the database's domain sett
 | Image/build download fails | Failing registry, DNS, architecture, trust chain, authorization | Follow §13 separately for Docker, BuildKit, and GitHub downloads |
 | Saved database external settings, but connection fails | Effective state, port, node DNS, CIDR, certificate hosts | Test each layer with a real client; saved configuration does not prove connectivity |
 | HTTP metrics remain empty | Public HTTP domain, agent version, scrape, real requests | Wait for the first minute and inspect ingress metrics; absence on databases/internal services is expected |
+| A database deployment still uses or pulls HAProxy after an upgrade | The deployment's event naming the node and the cause | See "Deployment still uses HAProxy after an upgrade" below |
+
+### Deployment still uses HAProxy after an upgrade
+
+After every node runs the forwarder (v0.1.13 or later) and the services were redeployed, a
+replicated Redis/Valkey should run without HAProxy proxies, its external TLS port served by the
+node's dataplane, and no node should need `haproxy:3.4.7-alpine@sha256:2caaf8b1…`. HAProxy is
+only the rollback path (`--forwarder off`, an older agent binary). If a deployment still starts,
+keeps or pulls HAProxy, its timeline says why in one event:
+
+- `The database starts|keeps its HAProxy proxies (…) instead of the agents' forwarders: node X
+  runs container(s) of this environment created before the agent resolver, …: service "app",
+  job run run_…` — those containers were created before the upgrade (or while the forwarder was
+  off) and still resolve the Redis name through HAProxy. Redeploy each named service; a named job
+  run finishes or is restarted. Other databases' members and poolers (PgBouncer, ProxySQL) never
+  count. A container of an instance "that the panel does not know" is a leftover: remove it on
+  that node (`docker rm -f <id>`).
+- `… the agent on node X does not forward databases itself (<reason>)` — that agent's forwarder is
+  off; the reason is the agent's own (not root, `--forwarder off`, the VIP range `198.18.0.0/15`
+  is taken by a TUN proxy's fake-IP range — pass another `--vip-range`, the dataplane did not
+  answer, port 53 held by a wildcard resolver). Fix it and restart `berth-agent`.
+- `… cannot serve the database's external TLS port itself` — upgrade that node's agent.
+- `the decision is still pending: node X has not reported its containers yet` / `is not
+  connected` / `the dataplane on node X is not answering` — the deployment waited 25 s; deploy
+  again once the node is online and its dataplane answers (`journalctl -u berth-dataplane`).
+
+To see the legacy containers on a node yourself:
+
+```sh
+docker ps --filter label=berth.managed=1 \
+  --format '{{.ID}} {{.Names}} instance={{.Label "berth.instance"}} job={{.Label "berth.job"}} resolver={{.Label "berth.resolver"}} system={{.Label "berth.system"}}'
+```
+
+Running rows with an `instance` or `job`, an empty `resolver` and an empty `system` are legacy.
+
+**A node that cannot reach Docker Hub.** The agent uses Berth's pinned proxy images
+(`haproxy`, `edoburu/pgbouncer`, `proxysql/proxysql`, pinned by digest) from the node's own
+store without asking the registry: under their own reference, pulled through a mirror (same
+digest, other name), or loaded with `docker load` (under any name, even a plain tag). Only a
+copy built for the node's architecture counts, and node cleanup keeps it. To load one by hand,
+on a machine that can pull it (the node's architecture):
+
+```sh
+docker pull --platform linux/amd64 haproxy:3.4.7-alpine@sha256:2caaf8b1a1ef67f3f1ea9b721f2821675d3ba4500fb518e23884fecb93e8dbaa
+docker tag haproxy:3.4.7-alpine@sha256:2caaf8b1a1ef67f3f1ea9b721f2821675d3ba4500fb518e23884fecb93e8dbaa haproxy:3.4.7-alpine
+docker save --platform linux/amd64 haproxy:3.4.7-alpine -o haproxy.tar   # older Docker: no --platform
+scp haproxy.tar node:/tmp/ && ssh node docker load -i /tmp/haproxy.tar
+```
+
+Agents before this fix always ask the registry for a digest reference (Docker does too, even when
+the image is present), so on those only registry access helps: a trusted `registry-mirrors`
+entry in `/etc/docker/daemon.json` or an HTTPS proxy for dockerd (§13). When an image still
+cannot be obtained on one node, a database deployment keeps the proxy already running there (or,
+if there is none, serves that node's clients through the other nodes' proxies) and says so in a
+warning event; it fails when no proxy would be left at all, and when a PgBouncer there would keep
+a pooling mode other than the one configured.
+
+**PgBouncer and ProxySQL created before the upgrade.** They are replaced once, at their
+database's next deployment (`… is replaced (it was created before the agent resolver …)`): the new
+pooler starts first, the old one is paused so running queries finish (PgBouncer with transaction
+pooling, ProxySQL; a session-pooling PgBouncer is not paused, its sessions end at the stop), then
+stopped; its idle client connections reconnect once. After that, and once every service of the environment was
+redeployed, the node retires the environment's HAProxy envproxy (15 s after its last legacy
+container goes).
 
 ## 13. Restricted download environments
 

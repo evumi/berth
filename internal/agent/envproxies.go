@@ -68,6 +68,7 @@ func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), 
 	} else {
 		cfg.Logger.Warn("agent forwarder off: east-west traffic stays on HAProxy envproxies", "reason", why)
 	}
+	forwarderOff.Store(&why)
 	m := eastwest.New(ecfg)
 	m.Init(ctx)
 	return m, func() {

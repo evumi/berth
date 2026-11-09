@@ -127,10 +127,10 @@ test('variables: drafts stay with their environment; switching asks to discard',
   await expect.poll(async () => (await writes(page, 'PUT', /\/variables$/)).map((r) => r.path)).toEqual([
     '/orgs/org_harbor/environments/env_shop_prod/variables',
   ])
-  // Secret inputs keep password managers out.
+  // Value fields are plain text but keep autofill and password managers out.
   await page.getByRole('button', { name: '添加变量' }).first().click()
   const value = page.getByPlaceholder(zh.variables.valuePlaceholder)
-  await expect(value).toHaveAttribute('autocomplete', 'new-password')
+  await expect(value).toHaveAttribute('autocomplete', 'off')
   await expect(value).toHaveAttribute('data-1p-ignore', 'true')
   await expect(value).toHaveAttribute('data-lpignore', 'true')
   // Once the form is gone, the saved value is not left in the mutation cache.

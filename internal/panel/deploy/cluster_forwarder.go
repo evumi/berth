@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -117,8 +118,13 @@ func usesForwarder(svc *core.Service) bool {
 // forwarderMode decides whether the replicated Redis svc can run in envID without HAProxy
 // proxies: every node that runs an instance of the environment (and every node in also: the
 // database's member nodes) is connected with Hello.db_forwarder, and no node reports a container
-// of the environment created before the agent resolver other than the database's own instances.
-// It returns those nodes, and why not.
+// of the environment created before the agent resolver that may dial the database by its name.
+// The database's own instances never count, and neither do the members and proxies of the
+// environment's other managed databases: a database container never connects to another
+// database, and a PgBouncer or ProxySQL proxy is kept across deployments while its configuration
+// is current, so it would otherwise hold every replicated Redis next to it on HAProxy for good
+// (and two replicated Redis would hold each other there). It returns those nodes, and why not:
+// the node, the containers or the agent's own reason, so the deploy event says what to do.
 func (o *Orchestrator) forwarderMode(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, also []string) (fwMode, string, []string) {
 	f := o.forwarders()
 	if f == nil || !usesForwarder(svc) {
@@ -131,8 +137,10 @@ func (o *Orchestrator) forwarderMode(ctx context.Context, os store.OrgStore, svc
 		}
 	}
 	own := map[string]bool{}
+	byID := map[string]core.Instance{}
 	add := func(insts []core.Instance, mine bool) {
 		for _, i := range insts {
+			byID[i.ID] = i
 			if mine {
 				own[i.ID] = true
 			}
@@ -150,7 +158,10 @@ func (o *Orchestrator) forwarderMode(ctx context.Context, os store.OrgStore, svc
 	if err != nil {
 		return fwPending, "the environment's services could not be loaded", nil
 	}
-	for _, sv := range services {
+	svcByID := map[string]*core.Service{}
+	for i := range services {
+		sv := &services[i]
+		svcByID[sv.ID] = sv
 		if sv.ID == svc.ID {
 			continue
 		}
@@ -176,41 +187,39 @@ func (o *Orchestrator) forwarderMode(ctx context.Context, os store.OrgStore, svc
 	list := slices.Sorted(maps.Keys(nodes))
 	pending := ""
 	for _, n := range list {
+		name := o.nodeLabel(ctx, n)
 		if !o.connected(n) {
-			pending = "node " + n + " is not connected"
+			pending = "node " + name + " is not connected"
 			continue
 		}
 		if !f.SupportsDBForwarder(n) {
-			return fwOff, fmt.Sprintf("the agent on node %s does not forward databases itself", n), list
+			why := fmt.Sprintf("the agent on node %s does not forward databases itself", name)
+			if r := o.forwarderOffReason(n); r != "" {
+				why += " (" + r + ")"
+			} else {
+				why += " (it is older than v0.1.13, or it was started with --forwarder off; upgrade it or check its log for \"agent forwarder off\")"
+			}
+			return fwOff, why, list
 		}
 		if (n == extNode || extAny) && !o.supportsExternalTLS(n) {
-			return fwOff, fmt.Sprintf("the agent on node %s cannot serve the database's external TLS port itself (upgrade it)", n), list
+			return fwOff, fmt.Sprintf("the agent on node %s cannot serve the database's external TLS port itself (upgrade it)", name), list
 		}
 		if dp != nil && dp.DataplaneDown(n) {
 			// Nothing moves onto a dataplane that does not answer; nothing moves off it either.
-			pending = "the dataplane on node " + n + " is not answering"
+			pending = "the dataplane on node " + name + " is not answering"
 			continue
 		}
 		legacy, known := f.LegacyResolvers(n)
 		if !known {
-			pending = "node " + n + " has not reported its containers yet"
+			pending = "node " + name + " has not reported its containers yet"
 			continue
 		}
 		for _, l := range legacy {
 			if !strings.EqualFold(l.GetEnvId(), envID) {
 				continue
 			}
-			foreign := int(l.GetContainers()) > len(l.GetInstanceIds())
-			for _, id := range l.GetInstanceIds() {
-				if !foreign && !own[id] {
-					// A member this deployment just replaced is no longer running in the store,
-					// while the heartbeat (up to an interval old) still lists its container.
-					i, err := os.Instance(ctx, id)
-					foreign = err != nil || i.ServiceID != svc.ID || i.EnvironmentID != envID
-				}
-			}
-			if foreign {
-				return fwOff, fmt.Sprintf("node %s runs %d container(s) of this environment that still reach it through the HAProxy proxies; redeploy them to move them to the agent resolver", n, l.GetContainers()), list
+			if who := o.legacyConsumers(ctx, os, svc, envID, l, own, byID, svcByID); len(who) > 0 {
+				return fwOff, fmt.Sprintf("node %s runs container(s) of this environment created before the agent resolver, which still reach the database through the HAProxy proxies: %s; redeploy (or restart the job of) each of them to move it to the agent resolver", name, strings.Join(who, ", ")), list
 			}
 		}
 	}
@@ -220,9 +229,96 @@ func (o *Orchestrator) forwarderMode(ctx context.Context, os store.OrgStore, svc
 	return fwOn, "", list
 }
 
+// legacyConsumers names the containers of a node's legacy report that may dial svc by its name:
+// not svc's own instances (a member this deployment just replaced is no longer running in the
+// store, while the heartbeat, up to an interval old, still lists its container), not another
+// managed database's members or proxies, and jobs (berth.job without an instance).
+func (o *Orchestrator) legacyConsumers(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, l *agentpb.LegacyResolverEnv, own map[string]bool, byID map[string]core.Instance, svcs map[string]*core.Service) []string {
+	var who []string
+	counts := map[string]int{}
+	var order []string
+	note := func(k string) {
+		if counts[k] == 0 {
+			order = append(order, k)
+		}
+		counts[k]++
+	}
+	for _, id := range l.GetInstanceIds() {
+		if own[id] {
+			continue
+		}
+		i, ok := byID[id]
+		if !ok {
+			got, err := os.Instance(ctx, id)
+			if err != nil {
+				note("a container of instance " + id + " that the panel does not know (remove it on the node)")
+				continue
+			}
+			i = *got
+		}
+		if i.ServiceID == svc.ID && i.EnvironmentID == envID {
+			continue
+		}
+		sv := svcs[i.ServiceID]
+		if sv == nil {
+			if got, err := os.Service(ctx, i.ServiceID); err == nil {
+				sv = got
+			}
+		}
+		if sv != nil && databases.IsDatabase(sv) {
+			continue // another database's member or proxy: it never dials this one
+		}
+		label := fmt.Sprintf("service %q", i.ServiceID)
+		if sv != nil {
+			label = fmt.Sprintf("service %q", cmp.Or(sv.Name, sv.Slug, sv.ID))
+		}
+		note(label)
+	}
+	for _, job := range l.GetJobIds() {
+		note("job run " + job)
+	}
+	// Agents before LegacyResolverEnv.job_ids list no job ids: the rest are jobs.
+	if n := int(l.GetContainers()) - len(l.GetInstanceIds()) - len(l.GetJobIds()); n > 0 {
+		who = append(who, fmt.Sprintf("%d job container(s)", n))
+	}
+	for _, k := range order {
+		if counts[k] > 1 {
+			who = append(who, fmt.Sprintf("%s (%d instances)", k, counts[k]))
+		} else {
+			who = append(who, k)
+		}
+	}
+	return who
+}
+
+// nodeLabel names a node for events: its name and id.
+func (o *Orchestrator) nodeLabel(ctx context.Context, id string) string {
+	if n, err := o.store.System().Node(ctx, id); err == nil && n != nil {
+		return nodeName(*n)
+	}
+	return id
+}
+
+// forwarderOffReason is the agent's own reason for not forwarding ("" unknown).
+func (o *Orchestrator) forwarderOffReason(nodeID string) string {
+	if x, ok := o.forwarders().(interface{ DBForwarderOffReason(string) string }); ok {
+		return x.DBForwarderOffReason(nodeID)
+	}
+	return ""
+}
+
+// forwarderPendingWait bounds how long a deployment waits for a pending forwarder decision (a
+// node that just (re)connected sends its containers with its first heartbeat, 10 s later; a
+// dataplane restarting) before it falls back to the HAProxy proxies.
+const (
+	forwarderPendingWait = 25 * time.Second
+	forwarderPendingPoll = 2 * time.Second
+)
+
 // useForwarder decides a Redis deployment's mode and, for forwarder mode, prepares it: every
 // running member gets the probe user and every node of the environment the redis route. Any
-// failure keeps the proxies.
+// failure keeps the proxies. Whenever the proxies stay, the deployment says why (node, the
+// containers or the agent's reason), so an owner can act on it.
 func (c *cluster) useForwarder(ctx context.Context) bool {
 	r := c.r
 	if c.kind != "redis" || r.o.forwarders() == nil {
@@ -233,10 +329,27 @@ func (c *cluster) useForwarder(ctx context.Context) bool {
 		also = append(also, m.NodeID)
 	}
 	mode, why, nodes := r.o.forwarderMode(ctx, r.os, r.svc, r.env.ID, also)
-	if mode != fwOn {
-		if len(c.proxies) == 0 && why != "" {
-			r.event(ctx, "", "The database is reached through HAProxy proxies: "+why+".")
+	if mode == fwPending {
+		r.event(ctx, "", "Waiting up to 25 s to decide whether the agents' forwarders carry the database: "+why+".")
+		for waited := time.Duration(0); mode == fwPending && waited < forwarderPendingWait; waited += forwarderPendingPoll {
+			if err := r.o.cfg.Sleep(ctx, forwarderPendingPoll); err != nil {
+				break
+			}
+			mode, why, nodes = r.o.forwarderMode(ctx, r.os, r.svc, r.env.ID, also)
 		}
+	}
+	if mode != fwOn {
+		if why == "" {
+			return false
+		}
+		what := "starts HAProxy proxies (" + databases.HAProxyImage + ")"
+		if len(c.proxies) > 0 {
+			what = "keeps its HAProxy proxies (" + databases.HAProxyImage + ")"
+		}
+		if mode == fwPending {
+			why = "the decision is still pending: " + why
+		}
+		r.event(ctx, "", "The database "+what+" instead of the agents' forwarders: "+why+". (ARCHITECTURE §11 \"Agent forwarder\"; DEPLOYMENT troubleshooting \"Deployment still uses HAProxy after an upgrade\".)")
 		return false
 	}
 	if err := r.o.prepareForwarder(ctx, r.svc, c.runningMembers(), nodes); err != nil {

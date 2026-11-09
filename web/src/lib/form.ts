@@ -39,3 +39,20 @@ export const secretInputProps = {
   'data-bwignore': 'true',
   'data-form-type': 'other',
 } as const
+
+/**
+ * For plain-text (visible) fields that hold a secret, such as the variable value editor: the
+ * value is shown on purpose, but browsers must not autofill, remember, spell-check or
+ * "correct" it, and password managers must keep out.
+ */
+export const plainSecretTextProps = {
+  autoComplete: 'off',
+  autoCorrect: 'off',
+  autoCapitalize: 'off',
+  spellCheck: false,
+  translate: 'no',
+  'data-1p-ignore': 'true',
+  'data-lpignore': 'true',
+  'data-bwignore': 'true',
+  'data-form-type': 'other',
+} as const

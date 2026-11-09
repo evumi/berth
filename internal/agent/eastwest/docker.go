@@ -35,7 +35,12 @@ type DockerAPI struct {
 	Client *client.Client
 }
 
+// ImagePresent also finds the pinned proxy image under another name or loaded without a repo
+// digest (docker.FindPinnedImage), so a node that cannot reach the registry still runs proxies.
 func (d DockerAPI) ImagePresent(ctx context.Context, image string) (bool, error) {
+	if _, found, err := docker.FindPinnedImage(ctx, d.Client, image); err == nil && found {
+		return true, nil
+	}
 	_, err := d.Client.ImageInspect(ctx, image)
 	if err == nil {
 		return true, nil
@@ -114,6 +119,9 @@ func (d DockerAPI) ListProxies(ctx context.Context) ([]ProxyContainer, error) {
 }
 
 func (d DockerAPI) CreateProxy(ctx context.Context, s ProxySpec) (string, error) {
+	if ref, found, err := docker.FindPinnedImage(ctx, d.Client, s.Image); err == nil && found {
+		s.Image = ref // the key label keeps the pinned reference
+	}
 	mem := int64(128) << 20
 	pids := int64(256)
 	stop := 5

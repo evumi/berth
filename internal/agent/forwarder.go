@@ -397,6 +397,20 @@ func (a *agent) dbForwarder() bool {
 	return ok && f.Forwarder()
 }
 
+// forwarderOff is why newForwarder left the forwarder off (Hello.db_forwarder_off_reason).
+var forwarderOff atomic.Pointer[string]
+
+// dbForwarderOffReason is Hello.db_forwarder_off_reason: empty while the forwarder runs.
+func (a *agent) dbForwarderOffReason() string {
+	if a.dbForwarder() {
+		return ""
+	}
+	if p := forwarderOff.Load(); p != nil && *p != "" {
+		return *p
+	}
+	return "the agent's east-west manager is not running (no Docker connection at start)"
+}
+
 // legacyResolvers reports Heartbeat.legacy_resolvers (nil with the forwarder off) and whether
 // it is known (Heartbeat.legacy_resolvers_unknown).
 func (a *agent) legacyResolvers(ctx context.Context) ([]*agentpb.LegacyResolverEnv, bool) {

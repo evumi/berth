@@ -439,7 +439,8 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(), ExtraPorts: hello.GetExtraPorts(),
 			RuntimeHealthRecovery: hello.GetRuntimeHealthRecovery(), ContainerRecovery: hello.GetContainerRecovery(),
 			InstanceProxies: hello.GetInstanceProxies(), DuckDBWriterCheck: hello.GetDuckdbWriterCheck(),
-			DBForwarder: hello.GetDbForwarder(), DBForwarderExternalTLS: hello.GetDbForwarderExternalTls()},
+			DBForwarder: hello.GetDbForwarder(), DBForwarderExternalTLS: hello.GetDbForwarderExternalTls(),
+			DBForwarderOffReason: hello.GetDbForwarderOffReason()},
 		dataplane: hello.GetDataplane()}
 	s.reg.register(c)
 	// The adoption signal an agent's takeover waits for. It carries a request id so an older

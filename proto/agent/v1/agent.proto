@@ -168,6 +168,10 @@ message Hello {
   bool db_forwarder_external_tls = 72;
   // The dataplane's state when the agent connected (see Heartbeat.dataplane).
   DataplaneStatus dataplane = 73;
+  // Why db_forwarder is false (not root, --forwarder off, the VIP range taken, the dataplane not
+  // answering, port 53 held, ...); empty when it is true. The panel names it when a replicated
+  // Redis keeps its HAProxy proxies because of this node.
+  string db_forwarder_off_reason = 74;
 }
 
 message RunningJob {
@@ -437,6 +441,7 @@ message LegacyResolverEnv {
   string env_id = 1;
   repeated string instance_ids = 2; // Berth instances of those containers (jobs have none)
   int32 containers = 3;             // all such containers, jobs included
+  repeated string job_ids = 4;      // job runs (berth.job) of those containers that have no instance
 }
 
 message EnvProxiesResult {
@@ -1401,6 +1406,12 @@ message DatabaseControlResult {
   bool ready = 2;       // primary: writable; replica: replicating
   int64 lag = 3;        // replica: bytes (postgres, redis) or seconds (mysql, mongodb) behind
   string position = 4;  // fence: the GTID set (mysql) or WAL/replication offset
+  // proxy_runtime (a database proxy container): the image reference it was created from (the
+  // berth.image label, else the container's image), and whether it was created without the
+  // agent resolver while a container created now on its network would get it (so replacing it
+  // lets the node retire the environment's HAProxy envproxy). Agents without the op refuse it.
+  string image = 5;
+  bool legacy_resolver = 6;
 }
 
 // A disabled command stops and removes the plugin. Profiles remain independently fail-closed.

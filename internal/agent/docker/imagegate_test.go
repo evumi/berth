@@ -15,6 +15,7 @@ import (
 type fakeImages struct {
 	local    map[string]string // ref -> image id
 	labels   map[string]map[string]string
+	arch     map[string]string // image id -> architecture (default: the node's)
 	registry map[string]fakeRepo
 	pulls    []string // "ref as user"
 }
@@ -27,10 +28,41 @@ type fakeRepo struct {
 
 func (f *fakeImages) inspectImage(_ context.Context, ref string) (string, map[string]string, bool, error) {
 	id, ok := f.local[ref]
+	if !ok && strings.HasPrefix(ref, "sha256:") {
+		// Docker also resolves an image by its id.
+		for _, v := range f.local {
+			if v == ref {
+				id, ok = v, true
+			}
+		}
+	}
 	if !ok {
 		return "", nil, false, nil
 	}
 	return id, f.labels[id], true, nil
+}
+
+func (f *fakeImages) imagePlatform(_ context.Context, ref string) (string, string, bool, error) {
+	id, _, ok, _ := f.inspectImage(context.Background(), ref)
+	if !ok {
+		return "", "", false, nil
+	}
+	if a, set := f.arch[id]; set {
+		return "linux", a, true, nil
+	}
+	return "linux", nodeArch, true, nil
+}
+
+func (f *fakeImages) listImages(context.Context) ([]localImage, error) {
+	var out []localImage
+	for ref, id := range f.local {
+		li := localImage{ID: id}
+		if at := strings.Index(ref, "@"); at >= 0 {
+			li.RepoDigests = []string{ref}
+		}
+		out = append(out, li)
+	}
+	return out, nil
 }
 
 func (f *fakeImages) pullImage(_ context.Context, ref string, auth *agentpb.RegistryAuth) error {

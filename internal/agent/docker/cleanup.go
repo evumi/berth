@@ -12,6 +12,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 
@@ -141,7 +142,7 @@ func removableStopped(c container.Summary, keep map[string]bool) bool {
 	if c.State != container.StateExited && c.State != container.StateDead {
 		return false
 	}
-	return !keptRef(keep, c.Image)
+	return !keptRef(keep, c.Image, l[LabelImageRef])
 }
 
 func firstName(names []string) string {
@@ -172,7 +173,7 @@ func (r *Runtime) pruneImages(ctx context.Context, keep map[string]bool) (int, i
 	n := 0
 	var errs []error
 	for _, im := range imgs.Items {
-		if used[im.ID] || im.Created > cutoff || keptRef(keep, im.RepoTags...) || keptRef(keep, im.RepoDigests...) {
+		if !prunable(im, used, cutoff, keep) {
 			continue
 		}
 		_, err := r.cli.ImageRemove(ctx, im.ID, client.ImageRemoveOptions{PruneChildren: false})
@@ -191,6 +192,13 @@ func (r *Runtime) pruneImages(ctx context.Context, keep map[string]bool) (int, i
 		}
 	}
 	return n, bytes, errors.Join(errs...)
+}
+
+// prunable reports whether node cleanup removes a local image: unused, not recent, not kept by
+// the panel or the agent, and not a copy of a pinned platform image under any name (pinnedLocal).
+func prunable(im image.Summary, used map[string]bool, cutoff int64, keep map[string]bool) bool {
+	return !used[im.ID] && im.Created <= cutoff && !keptRef(keep, im.RepoTags...) && !keptRef(keep, im.RepoDigests...) &&
+		!pinnedLocal(localImage{ID: im.ID, RepoDigests: im.RepoDigests})
 }
 
 func (r *Runtime) imageBytes(ctx context.Context) int64 {

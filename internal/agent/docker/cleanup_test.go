@@ -14,6 +14,8 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/client"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 func TestKeptRef(t *testing.T) {
@@ -56,6 +58,8 @@ func TestRemovableStopped(t *testing.T) {
 		{"job", container.Summary{Labels: map[string]string{LabelManaged: "1", LabelJob: "run_1"}, State: container.StateExited, Image: "x:1"}, false},
 		{"buildkitd", container.Summary{Labels: map[string]string{LabelManaged: "1", LabelInstance: "i", "berth.buildkit": "1"}, State: container.StateExited, Image: "x:1"}, false},
 		{"not berth", container.Summary{Labels: map[string]string{LabelInstance: "i"}, State: container.StateExited, Image: "x:1"}, false},
+		// Created from a pinned image's local id (findPinned): the requested reference counts.
+		{"kept image created from its local id", container.Summary{Labels: map[string]string{LabelManaged: "1", LabelInstance: "ins_2", LabelImageRef: "berth/svc_a:dep_live"}, State: container.StateExited, Image: "sha256:abc"}, false},
 	} {
 		if got := removableStopped(tc.c, keep); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
@@ -124,5 +128,26 @@ func TestPruneImagesHonorsProtection(t *testing.T) {
 	n, _, err := r.pruneImages(context.Background(), imageKeys([]string{"nginx:1.27", "ghcr.io/acme/api:2@sha256:" + hex64}))
 	if err != nil || n != 1 || !slices.Equal(removed, []string{"unused"}) {
 		t.Fatalf("removed %v count %d err %v", removed, n, err)
+	}
+}
+
+// Node cleanup never removes a copy of a pinned proxy image, whatever its name: an offline node
+// got it by docker load (no repo digest, a plain tag) and could not pull it back.
+func TestPrunableKeepsPinnedCopies(t *testing.T) {
+	keep := imageKeys([]string{core.HAProxyImage})
+	old := time.Now().Add(-48 * time.Hour).Unix()
+	cutoff := time.Now().Add(-recentImage).Unix()
+	for _, tc := range []struct {
+		name string
+		im   image.Summary
+		want bool
+	}{
+		{"loaded PgBouncer under its tag", image.Summary{ID: core.PinnedImageIDs(core.PgBouncerImage, "amd64")[1], RepoTags: []string{"edoburu/pgbouncer:v1.26.1-p0"}, Created: old}, false},
+		{"loaded HAProxy under another name", image.Summary{ID: core.PinnedImageIDs(core.HAProxyImage, "amd64")[1], RepoTags: []string{"local/haproxy:x"}, Created: old}, false},
+		{"unused tenant image", image.Summary{ID: "sha256:fff", RepoTags: []string{"berth/svc_a:dep_old"}, Created: old}, true},
+	} {
+		if got := prunable(tc.im, map[string]bool{}, cutoff, keep); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -209,6 +209,25 @@ func (l *PullLedger) lockImage(image string) func() {
 type imageStore interface {
 	inspectImage(ctx context.Context, image string) (id string, labels map[string]string, found bool, err error)
 	pullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error
+	listImages(ctx context.Context) ([]localImage, error)
+	imagePlatform(ctx context.Context, image string) (os, arch string, found bool, err error)
+}
+
+// admit is admitImage that takes one of Berth's pinned platform images from the node's store
+// when it is there (findPinned), even under another name or without a repo digest, instead of
+// asking the registry. ref is what the container is created from. The caller holds
+// lockImage(image).
+func admit(ctx context.Context, st imageStore, l *PullLedger, image string, owner imageOwner, auth *agentpb.RegistryAuth) (ref string, labels map[string]string, err error) {
+	if err := checkImageRef(image); err != nil {
+		return "", nil, err
+	}
+	if ref, found, err := findPinned(ctx, st, image); err == nil && found {
+		if _, labels, ok, err := st.inspectImage(ctx, ref); err == nil && ok {
+			return ref, labels, nil
+		}
+	}
+	labels, err = admitImage(ctx, st, l, image, owner, auth)
+	return image, labels, err
 }
 
 // admitImage makes sure owner may create a container from image and returns the image labels

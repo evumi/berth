@@ -669,20 +669,17 @@ test('the overview finds the live deployment behind 35 newer failures', async ({
   await expect(instances.getByText(/^web/).first()).toBeVisible()
 })
 
-test('the value toggle in a draft variable is reachable by keyboard and labelled', async ({ page }) => {
+test('a draft variable value is a labelled plain-text field', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(`${ORG}/services/svc_web/variables`)
   await page.getByRole('button', { name: zh.variables.add }).first().click()
-  const value = page.getByPlaceholder(zh.variables.valuePlaceholder)
+  const value = page.getByRole('textbox', { name: zh.variables.value })
   await value.fill('s3cret-value')
-  await expect(value).toHaveAttribute('type', 'password')
-  await value.press('Tab')
-  const toggle = page.getByRole('button', { name: zh.variables.showValue })
-  await expect(toggle).toBeFocused()
-  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
-  await page.keyboard.press('Enter')
-  await expect(value).toHaveAttribute('type', 'text')
-  await expect(page.getByRole('button', { name: zh.variables.hideValue })).toHaveAttribute('aria-pressed', 'true')
+  // Visible text, not a password field: nothing to toggle.
+  await expect(value).toHaveJSProperty('tagName', 'TEXTAREA')
+  await expect(value).toHaveValue('s3cret-value')
+  await expect(value).toHaveAttribute('spellcheck', 'false')
+  await expect(page.getByRole('button', { name: /显示输入的值|隐藏输入的值/ })).toHaveCount(0)
 })
 
 test('team settings for a platform admin have one save bar', async ({ page }) => {

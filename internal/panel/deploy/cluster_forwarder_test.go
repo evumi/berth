@@ -25,7 +25,9 @@ type fakeForwarder struct {
 	down    map[string]bool // dataplane not answering
 	legacy  map[string][]*agentpb.LegacyResolverEnv
 	unknown map[string]bool // nodes that have not reported a heartbeat yet
-	syncs   [][]string
+	// unknownFor: nodes whose heartbeat arrives after that many more looks
+	unknownFor map[string]int
+	syncs      [][]string
 }
 
 func newFakeForwarder(nodes ...string) *fakeForwarder {
@@ -69,6 +71,10 @@ func (f *fakeForwarder) SupportsDBForwarder(n string) bool {
 func (f *fakeForwarder) LegacyResolvers(n string) ([]*agentpb.LegacyResolverEnv, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.unknownFor[n] > 0 {
+		f.unknownFor[n]--
+		return nil, false
+	}
 	return f.legacy[n], !f.unknown[n]
 }
 
@@ -220,7 +226,7 @@ func TestRedisForwarderModeNeedsEveryNodeAndNoLegacyConsumer(t *testing.T) {
 		if live := e.live("svc_x"); len(live[databases.ProxyMember]) != 3 {
 			t.Fatalf("proxies %+v", live[databases.ProxyMember])
 		}
-		if evs := e.events(d.ID); !strings.Contains(evs, "still reach it through the HAProxy proxies") {
+		if evs := e.events(d.ID); !strings.Contains(evs, "still reach the database through the HAProxy proxies: service \"app\"") {
 			t.Fatalf("events:\n%s", evs)
 		}
 		if probeUsers(e) != 0 {
@@ -435,7 +441,7 @@ func TestRedisForwarderPassRetiresAndRestores(t *testing.T) {
 	if live := e.live("svc_x"); len(live[databases.ProxyMember]) != 3 {
 		t.Fatalf("proxies not restored: %+v", live[databases.ProxyMember])
 	}
-	if evs := e.events(ds[0].ID); !strings.Contains(evs, "Queued to start the database proxies again: the agent on node node3 does not forward databases itself.") {
+	if evs := e.events(ds[0].ID); !strings.Contains(evs, "Queued to start the database proxies again: the agent on node node3 does not forward databases itself (") {
 		t.Fatalf("events:\n%s", evs)
 	}
 	e.settle()

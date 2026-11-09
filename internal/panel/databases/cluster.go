@@ -373,10 +373,10 @@ func MemberCommandFor(svc *core.Service) []string {
 
 // Proxy images, pinned by multi-arch index digest.
 const (
-	PgBouncerImage = "edoburu/pgbouncer:v1.26.1-p0@sha256:488422e38cff912895d0d65d8963fcd306e6ac589a724398b6eb8e294e94d624"
-	ProxySQLImage  = "proxysql/proxysql:3.0.11@sha256:a504b3624312497f493a37426329af8efa044373906b8f9733c111b510285844"
+	PgBouncerImage = core.PgBouncerImage
+	ProxySQLImage  = core.ProxySQLImage
 	// The east-west proxy's HAProxy (internal/agent/eastwest.DefaultImage).
-	HAProxyImage = "haproxy:3.4.7-alpine@sha256:2caaf8b1a1ef67f3f1ea9b721f2821675d3ba4500fb518e23884fecb93e8dbaa"
+	HAProxyImage = core.HAProxyImage
 )
 
 // ExternalTLSDir is where the proxy that publishes a database's external port gets its TLS
@@ -643,6 +643,38 @@ func ProxyConfigVersion(kind string) string {
 		return pgbouncerConfig
 	}
 	return ""
+}
+
+// ProxyResources are the reservation (CPURequestMilli, MemoryRequestMB: what placement and the
+// capacity view count) and the hard limits (CPUMilli, MemoryMB: the container's) of kind's proxy
+// containers. Measured with the pinned images and Berth's scripts (ARCHITECTURE §16b
+// "Proxy resources"): PgBouncer 9 MB RSS idle, 25 MB at 2000 clients (cgroup peak 37 MB), one
+// core at most (single-threaded); HAProxy 36 MB idle, 68 MB at 2000 clients; ProxySQL 32 MB and
+// about 110m CPU idle (its monitor), 61 MB at 500 and 122 MB at 2000 clients. The reservation
+// covers the idle footprint with a margin, the limit the measured peak with clear headroom.
+func ProxyResources(kind string) core.Resources {
+	switch kind {
+	case "postgres":
+		return core.Resources{CPURequestMilli: 50, CPUMilli: 1000, MemoryRequestMB: 32, MemoryMB: 128}
+	case "mysql":
+		return core.Resources{CPURequestMilli: 150, CPUMilli: 1000, MemoryRequestMB: 64, MemoryMB: 384}
+	}
+	return core.Resources{CPURequestMilli: 50, CPUMilli: 1000, MemoryRequestMB: 48, MemoryMB: 256} // HAProxy
+}
+
+// ProxyAllocation is what a running proxy instance of svc reserves on its node: the current
+// ProxyResources of its kind, whatever it was created with, so lowering the reservation needs
+// no proxy to be recreated (its container keeps its old limits until its next replacement).
+// ok is false for any other instance.
+func ProxyAllocation(inst core.Instance, svc *core.Service) (core.Resources, bool) {
+	if inst.Member != ProxyMember || svc == nil || !IsDatabase(svc) || !UsesProxy(svc.Source.DatabaseKind) {
+		return core.Resources{}, false
+	}
+	r := ProxyResources(svc.Source.DatabaseKind)
+	if inst.Resources != nil {
+		r.CPUMilli, r.MemoryMB = inst.Resources.CPUMilli, inst.Resources.MemoryMB // the limits it runs with
+	}
+	return r, true
 }
 
 // ProxyImage is the image of kind's proxy instances ("" when clients dial members directly).

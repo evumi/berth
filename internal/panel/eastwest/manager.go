@@ -740,6 +740,19 @@ func (r Router) SupportsExternalTLS(nodeID string) bool {
 	return ok && r.SupportsDBForwarder(nodeID) && xt.SupportsDBForwarderExternalTLS(nodeID)
 }
 
+// DBForwarderOffReason is why the node's agent does not forward databases itself ("" unknown).
+func (r Router) DBForwarderOffReason(nodeID string) string {
+	if x, ok := r.EW.nodes.(interface{ DBForwarderOffReason(string) string }); ok {
+		if why := x.DBForwarderOffReason(nodeID); why != "" {
+			return why
+		}
+	}
+	if r.EW.cfg.Secrets == nil {
+		return "the panel has no secrets box to give the forwarders their Redis probe credentials"
+	}
+	return ""
+}
+
 // DataplaneDown reports whether the node's dataplane does not answer right now.
 func (r Router) DataplaneDown(nodeID string) bool {
 	d, ok := r.EW.nodes.(DataplaneHealth)

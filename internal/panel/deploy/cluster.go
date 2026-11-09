@@ -49,8 +49,6 @@ const (
 
 var (
 	errNoReadyReplica = errors.New("no replica is streaming from the primary, so the primary cannot be switched over")
-	// proxyResources: proxies hold connections, not data.
-	proxyResources = core.Resources{CPUMilli: 500, MemoryMB: 256}
 )
 
 // clusterEngine is what differs between engines; the flow (clusterDeploy) is shared.
@@ -117,6 +115,9 @@ type cluster struct {
 	keep bool
 	// pushed is memberSig when this run last re-pushed the member lists (forwarder mode).
 	pushed string
+	// legacyProxy: proxies replaced because they predate the agent resolver (proxyOutdated);
+	// quiesce pauses them before they stop.
+	legacyProxy map[string]bool
 }
 
 // memberSig identifies the members and their addresses: what the gateway, KV and queue member
@@ -541,7 +542,7 @@ func (c *cluster) reserve(ctx context.Context, node string, res core.Resources, 
 			r.mu.Unlock()
 		}
 	} else {
-		nodes, err = r.o.placer.Place(ctx, 1, res.MemoryMB, []string{node})
+		nodes, err = r.o.placer.Place(ctx, 1, res.MemoryRequest(), []string{node})
 	}
 	if err != nil {
 		if node == r.pinnedNode() {
@@ -1032,6 +1033,7 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 	}
 	// Replaced proxies drain together once every node has its new proxy.
 	var retiring []*core.Instance
+	var skipped []error // pulls that failed on a node whose clients have another proxy
 	nodes := c.proxyNodes()
 	for id, p := range c.proxies {
 		if slices.Contains(nodes, id) {
@@ -1067,14 +1069,14 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			delete(c.proxies, id)
 			continue
 		}
-		outdated, err := c.proxyOutdated(ctx, p)
+		why, err := c.proxyOutdated(ctx, p)
 		if err != nil {
 			return err
 		}
-		if !outdated {
+		if why == "" {
 			continue
 		}
-		r.event(ctx, "", fmt.Sprintf("The database proxy kept on node %s runs an older configuration and is stopped; its client connections are closed once and reconnect through the other proxies.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
+		r.event(ctx, "", fmt.Sprintf("The database proxy kept on node %s is stopped: %s. Its client connections are closed once and reconnect through the other proxies.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name}), why))
 		retiring = append(retiring, p)
 		delete(c.proxies, id)
 	}
@@ -1133,12 +1135,13 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			n := c.nodes[id]
 			loopback = NeedsMigration(*old, &n)
 		}
-		outdated := false
+		outdated, why := false, ""
 		if old != nil && bindingMatches && !loopback {
-			outdated, err = c.proxyOutdated(ctx, old)
+			why, err = c.proxyOutdated(ctx, old)
 			if err != nil {
 				return err
 			}
+			outdated = why != ""
 		}
 		if old != nil && bindingMatches && !outdated && !loopback {
 			if err := c.serve(ctx, old); err != nil {
@@ -1154,26 +1157,38 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			}
 			continue
 		}
-		if loopback {
-			r.event(ctx, "", fmt.Sprintf("The database proxy on node %s is published on %s, which other nodes cannot reach; it is replaced on the node's mesh address and its client connections are closed once.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name}), old.BackendAddr))
-		}
-		if outdated {
-			msg := "The database proxy on node %s runs an older configuration and is replaced; its client connections are closed once and must reconnect."
-			if id == c.extNode() {
-				msg = "The database proxy on node %s runs an older configuration and is replaced; it owns the published port, so external connections are closed and refused until the new proxy is healthy."
-			}
-			r.event(ctx, "", fmt.Sprintf(msg, nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
-		}
 		var replace []string
 		if old := c.proxies[id]; old != nil {
 			replace = []string{old.ID}
 		}
-		node, err := c.reserve(c.proxyCtx(ctx), id, proxyResources, replace)
+		node, err := c.reserve(c.proxyCtx(ctx), id, databases.ProxyResources(c.kind), replace)
 		if err != nil {
 			return fmt.Errorf("database proxy: %w", err)
 		}
 		if err := c.pullProxy(ctx, node); err != nil {
+			// Nothing was stopped yet: a proxy that already runs here, or the other nodes'
+			// proxies, keep serving rather than failing the whole deployment.
+			if c.skipProxy(ctx, node, c.proxies[id], bindingMatches, loopback, why, err) {
+				skipped = append(skipped, err)
+				continue
+			}
 			return err
+		}
+		// Announced once the image is there: a failed pull keeps the old proxy (skipProxy).
+		if loopback {
+			r.event(ctx, "", fmt.Sprintf("The database proxy on node %s is published on %s, which other nodes cannot reach; it is replaced on the node's mesh address and its client connections are closed once.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name}), old.BackendAddr))
+		}
+		if outdated {
+			msg := "The database proxy on node %s is replaced (%s); its client connections are closed once and must reconnect."
+			if _, _, pause := c.holdOp(); pause && c.legacyProxy[old.ID] {
+				msg = "The database proxy on node %s is replaced (%s); the new one starts first, the old one is paused so running queries finish, then stopped, and its idle client connections reconnect once."
+			} else if c.legacyProxy[old.ID] {
+				msg = "The database proxy on node %s is replaced (%s); the new one starts first, then the old one stops and its client connections reconnect once."
+			}
+			if id == c.extNode() {
+				msg = "The database proxy on node %s is replaced (%s); it owns the published port, so external connections are closed and refused until the new proxy is healthy."
+			}
+			r.event(ctx, "", fmt.Sprintf(msg, nodeName(core.Node{ID: id, Name: c.nodes[id].Name}), why))
 		}
 		old = c.proxies[id]
 		external := id == c.extNode()
@@ -1192,7 +1207,9 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			if err := r.drain(cctx, []*core.Instance{old}); err != nil {
 				return err
 			}
+			held := c.quiesce(cctx, []*core.Instance{old})
 			if err := r.stopOld([]*core.Instance{old}); err != nil {
+				c.release(cctx, held)
 				return fmt.Errorf("the database proxy on node %s could not be stopped: %w", id, err)
 			}
 			old = nil
@@ -1204,7 +1221,7 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		}
 		aliases := []string{r.svc.Slug}
 		spec := instanceSpec{image: databases.ProxyImage(c.kind), command: databases.ProxyCommand(c.kind), aliases: aliases,
-			member: databases.ProxyMember, resources: proxyResources, external: external, execCommand: true}
+			member: databases.ProxyMember, resources: databases.ProxyResources(c.kind), external: external, execCommand: true}
 		r.logf(ctx, "Starting the database proxy on node %s.", nodeName(node))
 		inst, err := r.startInstance(cctx, node, env, spec)
 		if err == nil {
@@ -1221,10 +1238,44 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			retiring = append(retiring, old)
 		}
 	}
+	if len(skipped) > 0 && len(c.proxies) == 0 {
+		return skipped[0] // no proxy serves at all
+	}
 	if len(retiring) == 0 {
 		return nil
 	}
 	return c.retire(ctx, retiring)
+}
+
+// skipProxy decides, after the proxy image could not be pulled on node, whether the deployment
+// goes on without a new proxy there: the proxy already running on the node keeps serving with
+// its configuration (unless its published external port must change), or, with none there and
+// the node not publishing the external port, clients on it reach the other nodes' proxies. The
+// event names the node and the reason. ensureProxies fails when no proxy serves at all.
+func (c *cluster) skipProxy(ctx context.Context, node core.Node, old *core.Instance, bindingMatches, loopback bool, why string, err error) bool {
+	r := c.r
+	if old != nil && why == olderConfigReason && c.kind == "postgres" {
+		// Its configuration carries the pooling mode the owner chose; like a mode that cannot
+		// be verified (proxyOutdated), a mode that cannot be applied fails the deployment.
+		return false
+	}
+	how := "Make " + databases.ProxyImage(c.kind) + " available on that node (registry access, a registry mirror, or docker load; DEPLOYMENT troubleshooting \"Deployment still uses HAProxy after an upgrade\") and deploy again."
+	switch {
+	case old != nil && bindingMatches:
+		if serr := c.serve(ctx, old); serr != nil {
+			return false
+		}
+		serving := "keeps serving"
+		if loopback {
+			serving = "stays published on " + old.BackendAddr + ", which other nodes cannot reach (only this node's clients use it)"
+		}
+		r.event(ctx, "", fmt.Sprintf("Warning: the database proxy on node %s could not be replaced (%s), so the proxy already running there is kept with its current configuration and %s. %s", nodeName(node), r.red.String(humanize(err)), serving, how))
+		return true
+	case old == nil && node.ID != c.extNode():
+		r.event(ctx, "", fmt.Sprintf("Warning: no database proxy starts on node %s (%s); clients there reach the database through the proxies on the other nodes. %s", nodeName(node), r.red.String(humanize(err)), how))
+		return true
+	}
+	return false
 }
 
 // serveExternal moves the database's external TLS port into the dataplane of its node (forwarder
@@ -1271,23 +1322,95 @@ func (c *cluster) serveExternal(ctx context.Context) error {
 	return nil
 }
 
-// proxyOutdated reports whether a running proxy was started with an older configuration than
-// the service requires. An explicit mode requires a verifiable configuration.
-// Legacy settings keep an unreadable proxy to preserve its client sessions.
-func (c *cluster) proxyOutdated(ctx context.Context, p *core.Instance) (bool, error) {
-	want := databases.ServiceProxyConfigVersion(c.r.svc)
-	if want == "" {
-		return false, nil
-	}
-	res, err := c.control(ctx, p, "proxy_config", "", "")
-	if err != nil {
-		if c.kind == "postgres" && c.r.svc.Source.DatabasePoolMode != "" {
-			return false, fmt.Errorf("cannot verify the PostgreSQL proxy pooling mode: %w", err)
+// proxyOutdated reports why a running proxy must be replaced ("" when it is current): it was
+// started with an older configuration than the service requires, or before the agent resolver
+// while its node has it now (proxy_runtime): such a container still reaches the members on other
+// nodes through its node's HAProxy envproxy, which the node then keeps running for the
+// environment. One replacement fixes it (the new container has the resolver); with the forwarder
+// off (a rollback) nothing is reported legacy, and an agent without proxy_runtime replaces
+// nothing for it. An explicit mode requires a verifiable
+// configuration; legacy settings keep an unreadable proxy to preserve its client sessions.
+func (c *cluster) proxyOutdated(ctx context.Context, p *core.Instance) (string, error) {
+	if want := databases.ServiceProxyConfigVersion(c.r.svc); want != "" {
+		res, err := c.control(ctx, p, "proxy_config", "", "")
+		if err != nil {
+			if c.kind == "postgres" && c.r.svc.Source.DatabasePoolMode != "" {
+				return "", fmt.Errorf("cannot verify the PostgreSQL proxy pooling mode: %w", err)
+			}
+			c.r.event(ctx, "", "Warning: the configuration of database proxy "+p.ID+" could not be read, so it is kept and may still route clients with an older configuration (for Redis: up to about 2 s of READONLY after a switchover); the next deployment checks again. "+c.r.red.String(humanize(err)))
+			return "", nil
 		}
-		c.r.event(ctx, "", "Warning: the configuration of database proxy "+p.ID+" could not be read, so it is kept and may still route clients with an older configuration (for Redis: up to about 2 s of READONLY after a switchover); the next deployment checks again. "+c.r.red.String(humanize(err)))
-		return false, nil
+		if res.GetPosition() != want {
+			return olderConfigReason, nil
+		}
 	}
-	return res.GetPosition() != want, nil
+	res, err := c.control(ctx, p, "proxy_runtime", "", "")
+	if err != nil {
+		return "", nil // an agent before proxy_runtime: nothing more to compare
+	}
+	if res.GetLegacyResolver() {
+		if c.legacyProxy == nil {
+			c.legacyProxy = map[string]bool{}
+		}
+		c.legacyProxy[p.ID] = true
+		return legacyResolverReason, nil
+	}
+	return "", nil
+}
+
+// olderConfigReason is why a proxy started with another configuration is replaced.
+const olderConfigReason = "it runs an older configuration"
+
+// holdOp is how quiesce holds a retiring pooler: PgBouncer PAUSE with transaction pooling,
+// ProxySQL OFFLINE_SOFT on the primary. ok is false for session pooling (PAUSE would wait for
+// every client to disconnect; its sessions end at the stop anyway) and HAProxy (no hold).
+func (c *cluster) holdOp() (op, target string, ok bool) {
+	switch {
+	case c.kind == "postgres" && databases.PostgresPoolMode(c.r.svc) != "session":
+		return "proxy_pause", "", true
+	case c.kind == "mysql" && c.primary() >= 0:
+		return "proxy_pause", c.alias(c.primary()), true
+	}
+	return "", "", false
+}
+
+// legacyResolverReason is why a proxy created before the agent resolver is replaced.
+const legacyResolverReason = "it was created before the agent resolver, so it still reaches the members on other nodes through its node's HAProxy envproxy and keeps that proxy running"
+
+// quiesce lets in-flight work on the connection poolers replaced because they predate the agent
+// resolver (legacyProxy) finish before they stop, with the switchover's own hold operations:
+// PgBouncer PAUSE (transaction pooling: it returns once every server connection is back in the
+// pool, and queries sent meanwhile wait instead of failing), ProxySQL OFFLINE_SOFT on the primary
+// (no new transactions, the ones running finish). Their client connections close at the stop and
+// reconnect to the proxy that replaced them. A pooler that does not answer is stopped anyway,
+// with a warning. Other retirements are unchanged.
+func (c *cluster) quiesce(ctx context.Context, old []*core.Instance) (held []*core.Instance) {
+	op, target, ok := c.holdOp()
+	if !ok {
+		return nil
+	}
+	for _, p := range old {
+		if !c.legacyProxy[p.ID] {
+			continue
+		}
+		held = append(held, p) // a pause that timed out may still hold
+		if _, err := c.control(ctx, p, op, target, ""); err != nil {
+			c.r.event(ctx, "", "Warning: database proxy "+p.ID+" could not be paused before it stops, so queries still running on it are interrupted: "+c.r.red.String(humanize(err)))
+		}
+	}
+	return held
+}
+
+// release resumes the poolers quiesce held when they could not be stopped: one left running
+// paused would hang the clients still connected to it (and, through its network alias, new
+// ones) until it is finally stopped. Best effort: one already stopped refuses the op.
+func (c *cluster) release(ctx context.Context, held []*core.Instance) {
+	_, target, _ := c.holdOp()
+	for _, p := range held {
+		if _, err := c.control(ctx, p, "proxy_resume", target, ""); err != nil {
+			c.r.event(ctx, "", "Warning: database proxy "+p.ID+" could not be stopped or resumed, so its clients wait until it stops: "+c.r.red.String(humanize(err)))
+		}
+	}
 }
 
 // retire drains old proxies (their clients finish on them while new ones reach the other
@@ -1306,7 +1429,9 @@ func (c *cluster) retire(ctx context.Context, old []*core.Instance) error {
 	} else {
 		_ = r.o.cfg.Sleep(ctx, drain)
 	}
+	held := c.quiesce(ctx, old)
 	if err := r.stopOld(old); err != nil {
+		c.release(ctx, held)
 		r.event(ctx, "", "Warning: "+r.red.String(humanize(err))+" It stays out of the routes and is stopped when its node can be reached.")
 	}
 	return nil

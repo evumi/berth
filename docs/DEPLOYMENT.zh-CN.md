@@ -729,6 +729,8 @@ Agent 转发器的监听、已转发的连接（east-west 流量、复制版 Red
 
 如果先回退面板，每个复制版 Redis 都会没有路由和名字，直到手动重新部署。
 
+回退会重新运行 HAProxy（envproxy 和 Redis proxy），每个节点都需要固定版本的 HAProxy 镜像：节点清理从不删除它（无论叫什么名字），但从未有过该镜像且访问不了 Docker Hub 的节点需要先手工导入（见“升级后部署仍使用 HAProxy”）。
+
 ### 升级与离线安装
 
 - 面板更新使用公开 R2，默认每 6 小时检查；也可手动检查。先 panel 后 agents，确认全部完成，离线节点另行追踪。
@@ -768,6 +770,48 @@ sudo systemctl start berth-panel
 | 镜像/构建下载失败 | 失败的 registry、DNS、架构、信任链、授权 | 按 §13 分别处理 Docker / BuildKit / GitHub 下载 |
 | 数据库显示外部设置但连不上 | 实际生效状态、port、节点 DNS、CIDR、证书 hosts | 用真实客户端逐层检查，不要把“保存成功”当可连接 |
 | HTTP 指标一直为空 | 是否有公共 HTTP domain、agent 版本、scrape、实际请求 | 等首分钟，查入口指标；数据库/内部服务无此统计是预期 |
+| 升级后数据库部署仍在使用或拉取 HAProxy | 部署时间线里点名节点和原因的那条事件 | 见下文“升级后部署仍使用 HAProxy” |
+
+### 升级后部署仍使用 HAProxy
+
+所有节点都运行 forwarder（v0.1.13 及以后）且服务都重新部署过之后，多副本 Redis/Valkey 应当不再有 HAProxy proxy，
+外部 TLS 端口由节点的 dataplane 提供，任何节点都不再需要 `haproxy:3.4.7-alpine@sha256:2caaf8b1…`。
+HAProxy 只是回退路径（`--forwarder off` 或旧 agent）。如果部署仍然启动、保留或拉取 HAProxy，时间线里会有一条事件说明原因：
+
+- `The database starts|keeps its HAProxy proxies (…) instead of the agents' forwarders: node X runs container(s) of this environment created before the agent resolver, …: service "app", job run run_…`
+  —— 这些容器在升级前（或 forwarder 关闭期间）创建，仍通过 HAProxy 解析 Redis 名称。逐个重新部署点名的服务；点名的 job run 结束或重跑即可。
+  其他数据库的成员和连接池（PgBouncer、ProxySQL）不计入。“the panel does not know” 的容器是残留，到该节点 `docker rm -f <id>`。
+- `… the agent on node X does not forward databases itself (<原因>)` —— 该节点 forwarder 未开启，括号里是 agent 自己给出的原因
+  （非 root、`--forwarder off`、VIP 段 `198.18.0.0/15` 被 TUN 代理的 fake-IP 占用（换一个 `--vip-range`）、dataplane 未响应、53 端口被通配解析器占用）。修好后重启 `berth-agent`。
+- `… cannot serve the database's external TLS port itself` —— 升级该节点的 agent。
+- `the decision is still pending: …` —— 部署已等待 25 秒；节点在线、dataplane 正常（`journalctl -u berth-dataplane`）后再部署一次。
+
+在节点上自行查看遗留容器：
+
+```sh
+docker ps --filter label=berth.managed=1 \
+  --format '{{.ID}} {{.Names}} instance={{.Label "berth.instance"}} job={{.Label "berth.job"}} resolver={{.Label "berth.resolver"}} system={{.Label "berth.system"}}'
+```
+
+运行中、带 `instance` 或 `job`、`resolver` 为空且 `system` 为空的行就是遗留容器。
+
+**节点访问不了 Docker Hub。** agent 会直接使用节点本地已有的 Berth 固定代理镜像（按 digest 固定的 `haproxy`、`edoburu/pgbouncer`、`proxysql/proxysql`），
+不再询问 registry：无论是原引用、经镜像站拉取（同 digest 不同名称），还是 `docker load` 导入的（任何名字，哪怕只是一个普通 tag）。只认节点架构对应的那份镜像，节点清理也会保留它。手工导入方法（在能拉取的机器上，选节点的架构）：
+
+```sh
+docker pull --platform linux/amd64 haproxy:3.4.7-alpine@sha256:2caaf8b1a1ef67f3f1ea9b721f2821675d3ba4500fb518e23884fecb93e8dbaa
+docker tag haproxy:3.4.7-alpine@sha256:2caaf8b1a1ef67f3f1ea9b721f2821675d3ba4500fb518e23884fecb93e8dbaa haproxy:3.4.7-alpine
+docker save --platform linux/amd64 haproxy:3.4.7-alpine -o haproxy.tar   # 旧版 Docker 去掉 --platform
+scp haproxy.tar node:/tmp/ && ssh node docker load -i /tmp/haproxy.tar
+```
+
+修复之前的 agent 对 digest 引用总会访问 registry（Docker 本身即使镜像已在本地也一样），所以旧版本上只能给节点 registry 访问能力：
+在 `/etc/docker/daemon.json` 配可信的 `registry-mirrors`，或给 dockerd 配 HTTPS 代理（§13）。某个节点仍拿不到镜像时，数据库部署会保留该节点上正在运行的 proxy
+（没有的话该节点的客户端经其他节点的 proxy 访问），并给出警告事件；一个 proxy 都不剩时失败，该节点的 PgBouncer 会保留与配置不同的连接池模式时也失败。
+
+**升级前创建的 PgBouncer / ProxySQL。** 它们会在所属数据库的下一次部署中被替换一次（事件 `… is replaced (it was created before the agent resolver …)`）：
+先启动新连接池，再暂停旧的（正在执行的查询跑完；仅限事务模式的 PgBouncer 和 ProxySQL，会话模式的 PgBouncer 不暂停，会话在停止时结束），然后停止；旧连接池上的空闲客户端连接重连一次。之后，等环境里的服务都重新部署过，
+节点会在最后一个遗留容器消失 15 秒后撤掉该环境的 HAProxy envproxy。
 
 ## 13. 下载受限环境
 

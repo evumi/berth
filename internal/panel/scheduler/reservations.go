@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -31,13 +32,13 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 	}
 	if s.reservationStore == nil {
 		if together && replicas > 1 {
-			first, err := s.Place(ctx, 1, resources.MemoryMB, only)
+			first, err := s.Place(ctx, 1, resources.MemoryRequest(), only)
 			if err != nil {
 				return nil, nil, err
 			}
 			only = []string{first[0].ID}
 		}
-		nodes, err := s.Place(ctx, replicas, resources.MemoryMB, only)
+		nodes, err := s.Place(ctx, replicas, resources.MemoryRequest(), only)
 		return nodes, func(string, func() error) (bool, error) { return false, nil }, err
 	}
 	ws, all, err := s.candidatesAll(ctx, only)
@@ -63,8 +64,25 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 	}
 	active := map[string]allocation{}
 	used := map[string]int{}
+	type serviceKey struct{ org, service string }
+	proxySvcs := map[serviceKey]*core.Service{} // read once per service (nil: unreadable)
 	for _, inst := range insts {
 		r := inst.Resources
+		if inst.Member == databases.ProxyMember {
+			// A database proxy reserves its kind's current reservation, not the one it was
+			// created with (lowered without recreating proxies).
+			key := serviceKey{inst.OrgID, inst.ServiceID}
+			svc, seen := proxySvcs[key]
+			if !seen {
+				if got, err := s.reservationStore.Org(inst.OrgID).Service(ctx, inst.ServiceID); err == nil {
+					svc = got
+				}
+				proxySvcs[key] = svc
+			}
+			if pr, ok := databases.ProxyAllocation(inst, svc); ok {
+				r = &pr
+			}
+		}
 		if r == nil {
 			svc, err := s.reservationStore.Org(inst.OrgID).Service(ctx, inst.ServiceID)
 			if err != nil {
@@ -148,7 +166,7 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 			nodes = append(nodes, n)
 		}
 		h.pending[n.ID] += count
-		ws[best].FreeMB -= resources.MemoryMB * count
+		ws[best].FreeMB -= resources.MemoryRequest() * count
 	}
 	if s.holds == nil {
 		s.holds = map[*cpuHold]bool{}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -215,5 +216,81 @@ func TestDefaultsAvoidAllocationQueriesAndFailClosed(t *testing.T) {
 	svc.Store = failStore{Store: st, system: failSystem{SystemStore: st.System(), failNodes: true}}
 	if _, err := svc.Defaults(context.Background()); !errors.Is(err, errRead) {
 		t.Fatalf("node read error = %v", err)
+	}
+}
+
+// A database proxy counts its kind's current reservation (PgBouncer: 50m, 32 MB), not the
+// allocation it was created with, and keeps its running CPU limit in the limit sum.
+func TestSnapshotCountsProxyReservation(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	putNode(t, st, core.Node{ID: "node", Status: core.NodeOnline, Worker: true, CPUMilli: 2000, MemoryMB: 2048})
+	os := st.Org("org")
+	p := &core.Project{ID: "project"}
+	if _, err := os.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	pg := &core.Service{ID: "pg", ProjectID: p.ID, Replicas: 3, Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres"}}
+	if err := os.CreateService(ctx, pg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CreateInstance(ctx, &core.Instance{ID: "old-proxy", ServiceID: pg.ID, NodeID: "node", State: core.InstanceHealthy,
+		Member: -1, Resources: &core.Resources{CPUMilli: 500, MemoryMB: 256}}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (Service{Store: st}).Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := snap.Nodes[0]
+	if *n.Allocated.CPUMilli != 50 || *n.Allocated.MemoryMB != 32 || *n.CPULimitMilli != 500 {
+		t.Fatalf("proxy allocation: cpu %d mem %d limit %d", *n.Allocated.CPUMilli, *n.Allocated.MemoryMB, *n.CPULimitMilli)
+	}
+}
+
+type countStore struct {
+	store.Store
+	n *int
+}
+
+func (s countStore) Org(id string) store.OrgStore { return countOrg{s.Store.Org(id), s.n} }
+
+type countOrg struct {
+	store.OrgStore
+	n *int
+}
+
+func (o countOrg) Service(ctx context.Context, id string) (*core.Service, error) {
+	*o.n++
+	return o.OrgStore.Service(ctx, id)
+}
+
+// Many proxies of one database read its service once, not once per proxy.
+func TestSnapshotReadsProxyServiceOnce(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	putNode(t, st, core.Node{ID: "node", Status: core.NodeOnline, Worker: true, CPUMilli: 8000, MemoryMB: 8192})
+	os := st.Org("org")
+	p := &core.Project{ID: "project"}
+	if _, err := os.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	pg := &core.Service{ID: "pg", ProjectID: p.ID, Replicas: 3, Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres"}}
+	if err := os.CreateService(ctx, pg); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		if err := os.CreateInstance(ctx, &core.Instance{ID: fmt.Sprint("proxy", i), ServiceID: pg.ID, NodeID: "node", State: core.InstanceHealthy,
+			Member: -1, Resources: &core.Resources{CPUMilli: 500, MemoryMB: 256}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := 0
+	snap, err := (Service{Store: countStore{st, &n}}).Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || *snap.Nodes[0].Allocated.CPUMilli != 250 {
+		t.Fatalf("%d service reads, cpu %d", n, *snap.Nodes[0].Allocated.CPUMilli)
 	}
 }

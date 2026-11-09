@@ -295,13 +295,14 @@ func (r *Runtime) createJob(ctx context.Context, c *agentpb.RunContainer, opts c
 	org := c.GetLabels()[LabelOrg]
 	unlockImg := r.pulls.lockImage(c.GetImage())
 	defer unlockImg()
-	imgLabels, err := admitImage(ctx, cliImages{r}, r.pulls, c.GetImage(), ownerOf(c.GetLabels()), c.GetRegistryAuth())
+	imgRef, imgLabels, err := admit(ctx, cliImages{r}, r.pulls, c.GetImage(), ownerOf(c.GetLabels()), c.GetRegistryAuth())
 	if err != nil {
 		return "", err
 	}
 	if err := imageOrgAllowed(c.GetImage(), imgLabels, org); err != nil {
 		return "", err
 	}
+	opts.Config.Image = imgRef
 	res, err := r.cli.ContainerCreate(ctx, opts)
 	if err != nil {
 		return "", fmt.Errorf("create container: %w", err)

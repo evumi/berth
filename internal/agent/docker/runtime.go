@@ -390,7 +390,7 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 	org := req.GetLabels()[LabelOrg]
 	unlockImg := r.pulls.lockImage(req.GetImage())
 	defer unlockImg() // held through create, so the tag checked is the tag created from
-	imgLabels, err := admitImage(ctx, cliImages{r}, r.pulls, req.GetImage(), ownerOf(req.GetLabels()), req.GetRegistryAuth())
+	imgRef, imgLabels, err := admit(ctx, cliImages{r}, r.pulls, req.GetImage(), ownerOf(req.GetLabels()), req.GetRegistryAuth())
 	if err != nil {
 		return "", false, err
 	}
@@ -402,6 +402,7 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 		return "", false, fmt.Errorf("the image does not declare the %s DuckDB writer protocol in its %s label", w, WriterLabel)
 	}
 	opts := createOptions(req, r.backendIP, runtime)
+	opts.Config.Image = imgRef // a pinned platform image found under another name: its id
 	withResolver(&opts, r.containerDNS(ctx, req.GetNetwork()))
 	for i, cp := range append([]int32{req.GetContainerPort()}, req.GetExtraPorts()...) {
 		if i < len(hostPorts) {
@@ -533,6 +534,14 @@ func (r *Runtime) PullImage(ctx context.Context, image string, auth *agentpb.Reg
 	}
 	unlock := r.pulls.lockImage(image)
 	defer unlock()
+	if ref, found, err := findPinned(ctx, cliImages{r}, image); err == nil && found {
+		// RunContainer takes it from the store too (admit), so the registry is not needed.
+		r.log.Info("pinned platform image present on the node; not asking the registry", "image", image, "local", ref)
+		if fn := PullProgress(ctx); fn != nil {
+			fn(PullEvent{Status: "Status: present on this node (" + ref + "), the registry was not asked"})
+		}
+		return nil
+	}
 	return r.pull(ctx, image, auth)
 }
 

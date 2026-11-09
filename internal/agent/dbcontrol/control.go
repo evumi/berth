@@ -32,6 +32,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
@@ -73,6 +74,9 @@ const maxRotatePayload = 512 << 10
 
 type Runner struct {
 	Docker *client.Client
+	// AgentResolver reports whether a container created now on network would resolve through
+	// the agent's DNS (the forwarder runs and serves that bridge); nil: never (proxy_runtime).
+	AgentResolver func(ctx context.Context, network string) bool
 	// Redact extends a running container's ad hoc redaction set after external_tls_rotate
 	// writes a new private key into it (*docker.Runtime implements it). Optional: nil is safe,
 	// see docker.Runtime.AddRedact's doc comment.
@@ -142,6 +146,8 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 			}
 			return res, nil
 		}
+	case "proxy_runtime":
+		return r.proxyRuntime(ctx, ins), nil
 	case "external_tls_config":
 		return &agentpb.DatabaseControlResult{Position: r.externalTLSFingerprint(ctx, q.GetContainerId(), q.GetKind(), env)}, nil
 	case "external_tls_rotate":
@@ -1152,4 +1158,29 @@ func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 		return nil, fmt.Errorf("client exited with status %d", state.ExitCode)
 	}
 	return out.Bytes(), nil
+}
+
+// proxyRuntime reports what a database proxy container was created with, beyond its
+// configuration (proxy_config): the image reference and whether it predates the agent resolver
+// although its network has it now. The panel replaces such a proxy once (cluster.go
+// proxyOutdated); one created after that carries the resolver, so it is never replaced again,
+// and with the forwarder off nothing is reported legacy (a rollback replaces nothing).
+func (r *Runner) proxyRuntime(ctx context.Context, ins container.InspectResponse) *agentpb.DatabaseControlResult {
+	res := &agentpb.DatabaseControlResult{}
+	if ins.Config == nil {
+		return res
+	}
+	res.Image = ins.Config.Labels[docker.LabelImageRef]
+	if res.Image == "" {
+		res.Image = ins.Config.Image
+	}
+	network := ""
+	if ins.HostConfig != nil {
+		network = string(ins.HostConfig.NetworkMode)
+	}
+	if ins.Config.Labels[docker.LabelResolver] != docker.ResolverAgent && strings.HasPrefix(network, docker.NetworkPrefix) &&
+		r.AgentResolver != nil && r.AgentResolver(ctx, network) {
+		res.LegacyResolver = true
+	}
+	return res
 }
