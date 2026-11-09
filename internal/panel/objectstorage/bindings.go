@@ -3,9 +3,11 @@ package objectstorage
 import (
 	"context"
 	"errors"
+	"maps"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/ids"
 	"google.golang.org/protobuf/proto"
 )
@@ -153,10 +155,17 @@ func (a Agents) Send(ctx context.Context, node string, cmd *agentpb.PanelMessage
 	return a.Inner.Send(ctx, node, cmd)
 }
 func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*agentpb.RunContainer, error) {
+	expectedBinding := run.GetEnv()["BERTH_S3_BINDING_ID"]
+	missing := func() (*agentpb.RunContainer, error) {
+		if expectedBinding != "" || run.GetEnv()[duckdb.BindingKey] != "" {
+			return nil, errors.New("storage binding changed or was revoked before deployment")
+		}
+		return nil, nil
+	}
 	l := run.GetLabels()
 	org, svcID, envID := l["berth.org"], l["berth.service"], l["berth.env"]
 	if org == "" || svcID == "" || envID == "" {
-		return nil, nil
+		return missing()
 	}
 	os := m.Store.Org(org)
 	svc, err := os.Service(ctx, svcID)
@@ -180,7 +189,7 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 		if svc.Platform == Platform {
 			return nil, unavailable()
 		}
-		return nil, nil
+		return missing()
 	}
 	var c credential
 	admin := false
@@ -229,14 +238,17 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 		return nil, unavailable()
 	}
 	if svc.Platform != "" {
-		return nil, nil
+		return missing()
 	}
 	if !d.Enabled {
-		return nil, nil
+		return missing()
 	}
 	for _, r := range d.Bindings {
 		if r.ServiceID != svc.ID || r.EnvironmentID != e.ID || r.Status != "active" {
 			continue
+		}
+		if expectedBinding != "" && expectedBinding != r.ID {
+			return nil, errors.New("storage binding changed before deployment")
 		}
 		b, err := bucket(d, e.ID, r.Bucket)
 		if err != nil {
@@ -257,11 +269,23 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 		if v.Env == nil {
 			v.Env = map[string]string{}
 		}
-		for k, val := range map[string]string{"BERTH_S3_ENDPOINT": "https://" + host, "BERTH_S3_REGION": Region, "BERTH_S3_BUCKET": b.Name, "BERTH_S3_ACCESS_KEY_ID": c.AccessKey, "BERTH_S3_SECRET_ACCESS_KEY": c.SecretKey, "BERTH_S3_FORCE_PATH_STYLE": "true"} {
+		for k, val := range map[string]string{"BERTH_S3_BINDING_ID": r.ID, "BERTH_S3_PERMISSION": r.Permission, "BERTH_S3_ENDPOINT": "https://" + host, "BERTH_S3_REGION": Region, "BERTH_S3_BUCKET": b.Name, "BERTH_S3_ACCESS_KEY_ID": c.AccessKey, "BERTH_S3_SECRET_ACCESS_KEY": c.SecretKey, "BERTH_S3_FORCE_PATH_STYLE": "true"} {
 			v.Env[k] = val
 		}
 		v.Redact = append(v.Redact, c.AccessKey, c.SecretKey)
+		if svc.DuckDB != nil && svc.DuckDB.Storage == core.DuckDBStorageR2 {
+			// Bucket scope may be shared across previews, while each deployment keeps its own data prefix.
+			deploymentEnv, err := os.Environment(ctx, envID)
+			if err != nil {
+				return nil, err
+			}
+			configured, _, err := duckdb.Env(svc.DuckDB, deploymentEnv, v.Env)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(v.Env, configured)
+		}
 		return v, nil
 	}
-	return nil, nil
+	return missing()
 }

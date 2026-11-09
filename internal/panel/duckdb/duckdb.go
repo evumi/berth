@@ -10,6 +10,7 @@ package duckdb
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -24,6 +25,9 @@ const DefaultMountPath = "/data/duckdb"
 
 // VolumeName is the volume Normalize adds when no volume is mounted at the mount path.
 const VolumeName = "duckdb"
+
+// BindingKey marks credentials derived from a live storage binding, so dispatch can refresh them.
+const BindingKey = "BERTH_DUCKDB_S3_BINDING_ID"
 
 // Variables Berth sets for the app. Platform values win over variables of the same name.
 const (
@@ -272,7 +276,28 @@ func Env(d *core.DuckDB, env *core.Environment, vars map[string]string) (out map
 	if d.Storage != core.DuckDBStorageR2 || d.R2 == nil {
 		return out, "", nil
 	}
-	if vars[AccessKeyIDKey] == "" || vars[SecretAccessKeyKey] == "" {
+	accessKey, secretKey := vars[AccessKeyIDKey], vars[SecretAccessKeyKey]
+	bindingID := vars["BERTH_S3_BINDING_ID"]
+	derived := vars[BindingKey] != ""
+	if derived && vars[BindingKey] != bindingID {
+		return nil, "", fmt.Errorf("DuckDB storage binding changed; redeploy with the current binding")
+	}
+	if derived || accessKey == "" && secretKey == "" {
+		endpoint, parseErr := url.Parse(vars["BERTH_S3_ENDPOINT"])
+		matches := parseErr == nil && endpoint.Scheme == "https" && endpoint.User == nil &&
+			(endpoint.Path == "" || endpoint.Path == "/") && endpoint.RawQuery == "" && endpoint.Fragment == "" &&
+			strings.EqualFold(endpoint.Host, d.R2.Endpoint) && vars["BERTH_S3_BUCKET"] == d.R2.Bucket
+		if bindingID != "" && matches {
+			if vars["BERTH_S3_PERMISSION"] != "write" {
+				return nil, "", fmt.Errorf("DuckDB storage requires a writable bucket binding")
+			}
+			accessKey, secretKey = vars["BERTH_S3_ACCESS_KEY_ID"], vars["BERTH_S3_SECRET_ACCESS_KEY"]
+			out[AccessKeyIDKey], out[SecretAccessKeyKey], out[BindingKey] = accessKey, secretKey, bindingID
+		} else if derived {
+			return nil, "", fmt.Errorf("DuckDB storage binding no longer matches its bucket and endpoint")
+		}
+	}
+	if accessKey == "" || secretKey == "" {
 		if env.Kind == core.EnvPreview {
 			return out, "DuckDB: this preview has no " + AccessKeyIDKey + "/" + SecretAccessKeyKey + ", so it uses a local database in its own volume.", nil
 		}

@@ -493,13 +493,17 @@ Readiness hint codes (`check`), each with an English `message`:
 | GET | `/orgs/{org}/environments/{env}/variables` | list of `{id, key, last4, service_id, build_time, updated_at, updated_by}`, never values; `service_id` `""` = all services of the environment |
 | PUT | `/orgs/{org}/environments/{env}/variables` | member: `{items: [{key, value, service_id?, build_time?}]}` upsert 1–500 by (service_id, key); value required. Returns the stored rows as a list (same shape as GET) |
 | DELETE | `/orgs/{org}/variables/{variable}` | member |
-| POST | `/orgs/{org}/environments/{env}/variables/copy` | member: `{from_environment, keys: [...]}` copy selected keys server side (e.g. production → preview, same project); values never leave the server; returns `{items: [copied rows], next: "", copied: n, missing: [keys not found]}` |
+| POST | `/orgs/{org}/environments/{env}/variables/copy` | member: `{from_environment, keys: [...], from_service_id?, to_service_id?}` copies selected keys server side in the same project. Supply both service IDs to copy effective source-service values into the target service, including within one environment. Service overrides take precedence over environment-wide values. Hidden platform services are unavailable. Values never leave the server; returns `{items: [copied rows], next: "", copied: n, missing: [keys not found]}` |
 | POST | `/orgs/{org}/environments/{env}/variables/{variable}/reveal` | member: `{id,value}` for this exact saved variable; session/CSRF, 20 requests/5 min/user, `no-store`, value-free audit. List/write responses still omit values. The UI keeps the value only in local state and hides it after 60 s, on hidden tab, scope change or unmount. |
 
 Keys: `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, not starting with `BERTH_` (any case). Values up to 64 KiB.
 `last4` is the last 4 characters of values of 20 characters or more, the last 2 for 12–19, and
 `""` for shorter values, so a hint never gives away a large share of a short secret (the web
 shows `••••` when it is empty). The backup target's `secret_key_last4` follows the same rule.
+
+`berth variable copy --from ENV --from-service SOURCE --to-service TARGET --keys A,B` uses
+that same server-side re-encryption path. Copying variables returns metadata and preserves build
+scope. Retries replace the same target rows. The original environment-only copy behavior is retained.
 
 Platform-generated Config/KV/Cron/Queues and object-storage binding credentials are runtime-only: the agent wrappers
 inject them into service containers and one-off jobs, not build requests. They are not user
@@ -2934,6 +2938,19 @@ caller workflow, explicitly trusted reusable workflow, run and attempt. The publ
 be GitHub-hosted. Old attempts, terminal/inactive builds, moved preview heads and superseded
 deployments conflict; an identical accepted artifact/attempt is idempotent. The callback only
 registers an artifact; it cannot select an org, environment, service, credential or deployment.
+
+### DuckDB storage bindings
+
+A service with `duckdb.storage=r2` can use its active writable project-storage binding when its
+configured bucket and HTTPS endpoint match that binding. Runtime binding resolution runs before
+DuckDB deployment validation. Explicit `DUCKDB_S3_ACCESS_KEY_ID` and `DUCKDB_S3_SECRET_ACCESS_KEY`
+remain supported. A partial explicit pair, read-only binding or mismatched destination fails
+validation. Runtime binding credentials are redacted and excluded from builds.
+
+Dispatch checks that the same binding remains active and refreshes derived DuckDB credentials
+when that binding's keys rotate. A revoked or replaced binding fails dispatch. Preview bucket
+scope and deployment data prefixes remain separate, and production bindings are not inherited
+by previews.
 
 ### DuckDB writer protocols
 

@@ -159,6 +159,8 @@ func (s *server) deleteVariable(w http.ResponseWriter, r *http.Request) {
 
 type copyVariablesReq struct {
 	FromEnvironment string   `json:"from_environment"`
+	FromService     string   `json:"from_service_id,omitempty"`
+	ToService       string   `json:"to_service_id,omitempty"`
 	Keys            []string `json:"keys"`
 }
 
@@ -203,27 +205,63 @@ func (s *server) copyVariables(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, notFound("environment"))
 		return
 	}
-	if from.ID == to.ID {
-		s.writeError(w, r, invalid("from_environment", "source and target environment are the same"))
+	serviceCopy := req.FromService != "" || req.ToService != ""
+	if serviceCopy && (req.FromService == "" || req.ToService == "") {
+		s.writeError(w, r, invalid("from_service_id", "source and target service IDs are required together"))
 		return
 	}
-	src, err := os.Variables(ctx, from.ID)
-	if err != nil {
-		s.writeError(w, r, err)
+	if from.ID == to.ID && (!serviceCopy || req.FromService == req.ToService) {
+		s.writeError(w, r, invalid("from_environment", "source and target variable scopes are the same"))
 		return
 	}
 	found := map[string]bool{}
 	out := []variableView{}
 	user := s.user(r).ID
 	err = s.d.Store.Tx(ctx, func(st store.Store) error {
-		tos := st.Org(os.OrgID())
+		tos := userOrg{st.Org(os.OrgID())}
+		if serviceCopy {
+			if err := serviceInProject(ctx, tos, req.FromService, from.ProjectID); err != nil {
+				return err
+			}
+			if err := serviceInProject(ctx, tos, req.ToService, to.ProjectID); err != nil {
+				return err
+			}
+		}
+		src, err := tos.Variables(ctx, from.ID)
+		if err != nil {
+			return err
+		}
+		if serviceCopy {
+			// Match runtime resolution: a service override wins over an environment-wide value.
+			selected := map[string]core.Variable{}
+			for _, v := range src {
+				if !want[v.Key] || v.ServiceID != "" && v.ServiceID != req.FromService {
+					continue
+				}
+				previous, exists := selected[v.Key]
+				if !exists || previous.ServiceID == "" {
+					selected[v.Key] = v
+				}
+			}
+			src = nil
+			for _, key := range req.Keys {
+				if v, found := selected[key]; found {
+					src = append(src, v)
+					delete(selected, key)
+				}
+			}
+		}
 		for i := range src {
 			v := &src[i]
 			if !want[v.Key] {
 				continue
 			}
 			found[v.Key] = true
-			dst := &core.Variable{OrgID: os.OrgID(), ProjectID: to.ProjectID, EnvironmentID: to.ID, ServiceID: v.ServiceID,
+			targetService := v.ServiceID
+			if serviceCopy {
+				targetService = req.ToService
+			}
+			dst := &core.Variable{OrgID: os.OrgID(), ProjectID: to.ProjectID, EnvironmentID: to.ID, ServiceID: targetService,
 				Key: v.Key, BuildTime: v.BuildTime, UpdatedBy: user, UpdatedAt: s.now()}
 			if err := s.d.Secrets.Reencrypt(ctx, v, dst); err != nil {
 				return err
@@ -245,6 +283,10 @@ func (s *server) copyVariables(w http.ResponseWriter, r *http.Request) {
 			missing = append(missing, k)
 		}
 	}
-	s.audit(r, os, "variable.copy", "environment:"+to.ID, map[string]any{"from_environment": from.ID, "keys": req.Keys})
+	metadata := map[string]any{"from_environment": from.ID, "keys": req.Keys}
+	if serviceCopy {
+		metadata["from_service_id"], metadata["to_service_id"] = req.FromService, req.ToService
+	}
+	s.audit(r, os, "variable.copy", "environment:"+to.ID, metadata)
 	writeJSON(w, http.StatusOK, map[string]any{"items": out, "next": "", "copied": len(out), "missing": missing})
 }

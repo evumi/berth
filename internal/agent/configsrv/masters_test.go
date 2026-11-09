@@ -38,6 +38,7 @@ type roleRedis struct {
 	mu       sync.Mutex
 	clients  map[net.Conn]bool
 	accepted atomic.Int64
+	probes   atomic.Int64
 }
 
 func newRoleRedis(t *testing.T, name, role string, passwords ...string) *roleRedis {
@@ -105,6 +106,7 @@ func (f *roleRedis) serve(c net.Conn) {
 		case !authed:
 			out = "-NOAUTH Authentication required.\r\n"
 		case cmd == "ROLE":
+			f.probes.Add(1)
 			role := f.role.Load().(string)
 			out = fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:0\r\n*0\r\n", len(role), role)
 		case cmd == "PING":
@@ -262,6 +264,15 @@ func TestDatabaseGatewayRedisFollowsMaster(t *testing.T) {
 	must(t, s.Apply(ctx, &agentpb.SetConfig{Prune: true, Upsert: []*agentpb.EnvConfig{dbEnv("pra", redisRoute(port, true, ra, rb))}}))
 	key := dbTrackerKey("pra", port)
 	waitMaster(t, s, key, ra.addr())
+	// Master can initially return the panel's unprobed fallback. A second ROLE request
+	// proves each first result was consumed before testing a stable member reorder.
+	deadline := time.Now().Add(3 * time.Second)
+	for ra.probes.Load() < 2 || rb.probes.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("initial Redis role probes did not complete")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	c, r, err := redisDial(t, "127.0.0.1", port)
 	must(t, err)
 	if l, _ := redisCmd(c, r, "AUTH pw"); l != "+OK" {

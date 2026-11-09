@@ -3,8 +3,8 @@ name: Evumi
 icon: evumi
 website: https://github.com/evumi/evumi
 description:
-  en: Privacy-friendly analytics with three managed Redis members, blue-green app deploys and single-writer DuckDB handoff upgrades (local volume or R2). The pinned analytics digest predates writer labels and is trusted by digest; later images must declare the handoff-v1 DuckDB writer protocol. CSV/ZIP/CE imports are unavailable (they need a volume shared by both services).
-  zh: 注重隐私的网站分析，使用三个托管 Redis 成员、app 蓝绿部署，以及DuckDB 单写入者交接升级（本地卷或 R2）。固定的 analytics 摘要早于写入协议标签，按摘要信任；之后的镜像须声明 handoff-v1 DuckDB 写入协议。暂不支持 CSV/ZIP/CE 导入（需要跨服务共享卷）。
+  en: Privacy-friendly analytics with three managed Redis members, blue-green app deploys and single-writer DuckDB handoff upgrades (local volume or R2). Existing local data can move to S3 with Evumi's verified online storage migration workflow. CSV/ZIP/CE imports require additional shared or object-storage spool configuration.
+  zh: 注重隐私的网站分析，使用三个托管 Redis 成员、app 蓝绿部署，以及 DuckDB 单写入者交接升级（本地卷或 R2）。已有本地数据可按 Evumi 在线存储迁移流程迁入 S3。CSV/ZIP/CE 导入需要额外配置共享或对象存储 spool。
 database:
   name: evumi-redis
   kind: redis
@@ -36,8 +36,7 @@ project_variables:
   - EVUMI_HANDOFF_BOOTSTRAP
 duckdb:
   service: analytics
-  # The pinned 0.2.12 digest predates the dev.berth.duckdb.writer label: duckdb/legacy.go
-  # trusts it by digest. A bump to a later release needs an image that declares handoff-v1.
+  # Evumi v0.2.30 declares handoff-v1 through its dev.berth.duckdb.writer image label.
   writer: handoff-v1
   mount_path: /data/analytics
   r2:
@@ -101,8 +100,8 @@ variables:
       zh: 可选，邮件登录的发件人，例如 Evumi <no-reply@example.com>。
   - key: R2_BUCKET
     description:
-      en: Optional R2 bucket for the DuckDB databases. Leave empty to keep them in the analytics volume (no backups). Cannot be changed after the first deploy.
-      zh: 可选，存放 DuckDB 数据库的 R2 bucket。留空则存在 analytics 卷里（无备份）。首次部署后不能修改。
+      en: Optional R2 bucket for a fresh DuckDB installation. Leave empty to keep data in the analytics volume. Move existing data with Evumi's online storage migration workflow before changing its storage destination.
+      zh: 可选，供全新 DuckDB 安装使用的 R2 bucket。留空则数据保存在 analytics 卷里。已有数据需先按 Evumi 在线存储迁移流程迁移，再切换存储位置。
   - key: R2_ENDPOINT
     description:
       en: R2 endpoint host without https://, e.g. ACCOUNT_ID.r2.cloudflarestorage.com (required with R2_BUCKET).
@@ -128,7 +127,7 @@ variables:
 compose: |
   services:
     app:
-      image: ghcr.io/evumi/evumi@sha256:5dc4266800b73c5f8622591b82c5e80ebb673fa782c8a7a7969527381b07d302
+      image: ghcr.io/evumi/evumi@sha256:b597b7ed717e3a40c47e4b6ae6fdb815e7aeb9d4fd85b735e3edde6b7f893bc9
       ports: ["8787"]
       environment:
         APP_URL: ${APP_URL}
@@ -154,7 +153,7 @@ compose: |
       stop_grace_period: 60s
       mem_limit: 256m
     analytics:
-      image: ghcr.io/evumi/evumi@sha256:ed1f826a8de8420d9878668fbfcf9d606596cf1f0edbabe1f6e6538ccd901a6b
+      image: ghcr.io/evumi/evumi@sha256:8914ae85e1839be52d4b29dcb7b9805e5376d6c17fe145639c0caf3d5cdd1bd5
       command: ["bun", "--smol", "run", "apps/analytics/src/index.ts"]
       expose: ["8788"]
       environment:

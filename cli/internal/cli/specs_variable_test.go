@@ -9,6 +9,8 @@ var variableCases = []specCase{
 	{spec: "variable set", args: []string{"variable", "set", "--org", "org_1", "--env", "env_1", "--data-file", "@FILE@"}, file: `{"items":[{"key":"A","value":"1"},{"key":"B","value":"2"}]}`, method: "PUT", uri: org + "/environments/env_1/variables", body: `{"items":[{"key":"A","value":"1"},{"key":"B","value":"2"}]}`},
 	{spec: "variable delete", args: []string{"variable", "delete", "--org", "org_1", "--variable", "var_1"}, method: "DELETE", uri: org + "/variables/var_1"},
 	{spec: "variable copy", args: []string{"variable", "copy", "--org", "org_1", "--env", "env_1", "--from", "env_2", "--keys", "A, B"}, method: "POST", uri: org + "/environments/env_1/variables/copy", body: `{"from_environment":"env_2","keys":["A","B"]}`},
+	{spec: "variable copy", args: []string{"variable", "copy", "--org", "org_1", "--env", "env_1", "--from", "env_1", "--from-service", "svc_old", "--to-service", "svc_new", "--keys", "KEY"}, method: "POST", uri: org + "/environments/env_1/variables/copy", body: `{"from_environment":"env_1","from_service_id":"svc_old","to_service_id":"svc_new","keys":["KEY"]}`},
+	{args: []string{"variable", "copy", "--org", "org_1", "--env", "env_1", "--from", "env_1", "--from-service", "svc_old", "--keys", "KEY"}, errContains: "required together"},
 	{spec: "variable reveal", args: []string{"variable", "reveal", "--org", "org_1", "--env", "env_1", "--variable", "var_1"}, method: "POST", uri: org + "/environments/env_1/variables/var_1/reveal"},
 
 	{spec: "config get", args: []string{"config", "get", "--org", "org_1", "--project", "prj_1", "--env", "env_1"}, method: "GET", uri: penv + "/config"},

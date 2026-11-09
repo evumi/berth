@@ -299,3 +299,28 @@ func TestPeerAddressed(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestEnvBoundStorageCredentials(t *testing.T) {
+	d := &core.DuckDB{Storage: core.DuckDBStorageR2, R2: &core.DuckDBR2{Bucket: "state", Endpoint: "storage.example.test", Prefix: "analytics"}}
+	env := &core.Environment{ID: "env", Kind: core.EnvProduction, Name: "production"}
+	binding := map[string]string{"BERTH_S3_BINDING_ID": "binding", "BERTH_S3_PERMISSION": "write", "BERTH_S3_BUCKET": "state", "BERTH_S3_ENDPOINT": "https://storage.example.test", "BERTH_S3_ACCESS_KEY_ID": "access", "BERTH_S3_SECRET_ACCESS_KEY": "secret"}
+	out, _, err := Env(d, env, binding)
+	if err != nil || out[AccessKeyIDKey] != "access" || out[BindingKey] != "binding" {
+		t.Fatalf("binding not resolved: %v", err)
+	}
+	for _, key := range []string{"BERTH_S3_BUCKET", "BERTH_S3_ENDPOINT", "BERTH_S3_PERMISSION"} {
+		changed := map[string]string{}
+		for k, v := range binding {
+			changed[k] = v
+		}
+		changed[key] = "different"
+		if _, _, err := Env(d, env, changed); err == nil {
+			t.Fatalf("accepted mismatched %s", key)
+		}
+	}
+	binding[AccessKeyIDKey], binding[SecretAccessKeyKey] = "explicit-access", "explicit-secret"
+	out, _, err = Env(d, env, binding)
+	if err != nil || out[BindingKey] != "" {
+		t.Fatalf("explicit credentials were replaced: %v", err)
+	}
+}

@@ -614,6 +614,12 @@ reuse; there is no VACUUM.
 
 ## 5. Variables and secrets (`internal/panel/secrets`)
 
+Selected environment variables can also be copied between services of the same project through
+`variables/copy`. Both service IDs are explicit, tenant-scoped and loaded inside the transaction.
+The effective source value is selected before `secrets.Box.Reencrypt` binds the ciphertext to the
+target row's AAD. No plaintext leaves the secrets copy path. Platform-owned services and their
+credentials stay hidden, and environment-only copies preserve their previous scope behavior.
+
 - Master key (KEK): 32 random bytes in `<data dir>/master.key` (0600), outside the DB. Later KMS.
 - One data key (DEK) per org, AES-256-GCM, stored wrapped by the KEK in `org_keys`.
 - Each variable value: AES-256-GCM with the org DEK, random 12-byte nonce,
@@ -2663,6 +2669,15 @@ WebSocket), data in `/var/lib/sqld`, HTTP health check `GET /health` (no token n
   through the panel, restore into a second server).
 
 ## 16a. DuckDB embedded databases
+
+Project-storage bindings participate in runtime variable resolution through
+`objectstorage.RuntimeSecrets` before DuckDB checks its object-store configuration. The existing
+`PrepareRun` path supplies scoped binding credentials, their binding ID and permission. A matching
+writable HTTPS bucket binding can supply the DuckDB credential pair. Explicit external credentials
+retain their behavior. `ResolveBuild` stays on the secret box and receives no runtime bindings.
+Before agent dispatch, `PrepareRun` verifies the binding ID again and refreshes derived DuckDB
+credentials after key rotation. Removal or replacement fails that dispatch. The original deployment
+environment determines the DuckDB prefix even when preview capabilities share a bucket scope.
 
 `internal/panel/duckdb`. DuckDB is a library, not a server: one process opens the files and
 it allows a single writer. So it is not a fifth database container. It is an attachment on

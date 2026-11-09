@@ -12,9 +12,14 @@ var variableSpecs = []*spec{
 		body:   []field{str("key", "_.key", "Variable key"), str("value", "_.value", "Value (prefer --value-file or --data-file over the command line)"), str("value-file", "_.value-file", "Read the value from a file (- for stdin)"), str("service", "_.service", "Only this service (default: all services of the environment)"), boolean("build-time", "_.build-time", "Available at build time")},
 		before: variableSetBody},
 	{name: "variable delete", use: "Delete a variable", method: "DELETE", path: orgP + "/variables/{variable}", scope: "variables:write"},
-	{name: "variable copy", use: "Copy keys from another environment of the project, server side", method: "POST", path: envP + "/variables/copy", scope: "variables:write",
-		body: []field{req("from", "from_environment", "Source environment ID"), req("keys", "keys", "Keys (comma-separated)")},
+	{name: "variable copy", use: "Copy selected environment or service variables within a project, server side", method: "POST", path: envP + "/variables/copy", scope: "variables:write",
+		body: []field{req("from", "from_environment", "Source environment ID"), req("keys", "keys", "Keys (comma-separated)"), str("from-service", "from_service_id", "Copy effective values of this service"), str("to-service", "to_service_id", "Target service (required with --from-service)")},
 		before: func(in *invocation) error {
+			source, _ := in.body["from_service_id"].(string)
+			target, _ := in.body["to_service_id"].(string)
+			if (source == "") != (target == "") {
+				return errors.New("--from-service and --to-service are required together")
+			}
 			if s, ok := in.body["keys"].(string); ok {
 				in.body["keys"] = splitList(s)
 			}
