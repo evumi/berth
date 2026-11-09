@@ -834,6 +834,12 @@ keeps or pulls HAProxy, its timeline says why in one event:
   run finishes or is restarted. Other databases' members and poolers (PgBouncer, ProxySQL) never
   count. A container of an instance "that the panel does not know" is a leftover: remove it on
   that node (`docker rm -f <id>`).
+- Hidden managed S3/Valkey services migrate through the forwarder maintenance pass, using their
+  live image and existing data volumes. Once their nodes report a working forwarder, allow a
+  maintenance interval (30 seconds) plus the deployment's startup/drain time. A failed or
+  cancelled managed migration is not retried automatically; investigate that deployment rather
+  than repeatedly restarting its data service. A normal business worker still needs its own
+  redeploy, and an old draining worker continues to count until its container exits.
 - `… the agent on node X does not forward databases itself (<reason>)` — that agent's forwarder is
   off; the reason is the agent's own (not root, `--forwarder off`, the VIP range `198.18.0.0/15`
   is taken by a TUN proxy's fake-IP range — pass another `--vip-range`, the dataplane did not
@@ -850,7 +856,12 @@ docker ps --filter label=berth.managed=1 \
   --format '{{.ID}} {{.Names}} instance={{.Label "berth.instance"}} job={{.Label "berth.job"}} resolver={{.Label "berth.resolver"}} system={{.Label "berth.system"}}'
 ```
 
-Running rows with an `instance` or `job`, an empty `resolver` and an empty `system` are legacy.
+Running rows with an `instance` or `job`, a `resolver` other than `agent-search` and an empty
+`system` are legacy. This includes the earlier `agent` resolver policy, which could cache
+Docker's HAProxy alias for 600 seconds. Redeploy consumers with the new resolver policy before
+retiring the database proxies. A new consumer searches `agent.berth.internal` first and reaches
+the stable VIP while the old aliases are still present. Use resolver-relative names for DNS
+diagnostics (`nslookup redis`), or query the bridge gateway directly for absolute short names.
 
 **A node that cannot reach Docker Hub.** The agent uses Berth's pinned proxy images
 (`haproxy`, `edoburu/pgbouncer`, `proxysql/proxysql`, pinned by digest) from the node's own

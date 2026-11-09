@@ -419,15 +419,9 @@ func (r *run) resolveImage(ctx context.Context) error {
 			return fmt.Errorf("could not record the image: %w", err)
 		}
 		if r.local(src.Image) {
-			insts, _ := r.os.Instances(ctx, src.ID)
-			seen := map[string]bool{}
-			for _, i := range insts {
-				if i.NodeID != "" && !seen[i.NodeID] {
-					seen[i.NodeID] = true
-					r.only = append(r.only, i.NodeID)
-				}
+			if err := r.pinLocalImage(ctx, src.ID); err != nil {
+				return err
 			}
-			sort.Strings(r.only)
 		}
 		r.event(ctx, "", fmt.Sprintf("Rolling back to the image of deployment %s%s.", src.ID, commitSuffix(src.CommitSHA)))
 		return r.inheritJobConfig(ctx, src.ID)
@@ -447,6 +441,11 @@ func (r *run) resolveImage(ctx context.Context) error {
 		r.image, r.imageArch = d.Image, d.ImageArch
 		// a failover move reuses the live image: it keeps that version's jobs
 		if live, err := r.os.LiveDeployment(ctx, r.svc.ID, r.env.ID); err == nil && live.Image == d.Image {
+			if r.local(d.Image) {
+				if err := r.pinLocalImage(ctx, live.ID); err != nil {
+					return err
+				}
+			}
 			return r.inheritJobConfig(ctx, live.ID)
 		}
 		return nil
@@ -473,6 +472,25 @@ func (r *run) resolveImage(ctx context.Context) error {
 	default:
 		return fmt.Errorf("services of type %q cannot be deployed yet", r.svc.Source.Type)
 	}
+}
+
+// A local image cannot be pulled by another node. Redeploys need the same placement
+// restriction as rollbacks, even when the scheduler has more room on another worker.
+func (r *run) pinLocalImage(ctx context.Context, source string) error {
+	instances, err := r.os.Instances(ctx, source)
+	if err != nil {
+		return fmt.Errorf("load nodes holding the local image: %w", err)
+	}
+	for _, instance := range instances {
+		if instance.NodeID != "" && !slices.Contains(r.only, instance.NodeID) {
+			r.only = append(r.only, instance.NodeID)
+		}
+	}
+	if len(r.only) == 0 {
+		return errors.New("the local image has no recorded node; rebuild the service from source")
+	}
+	sort.Strings(r.only)
+	return nil
 }
 
 func commitSuffix(sha string) string {

@@ -42,6 +42,7 @@ import (
 	"github.com/evumi/berth/internal/agent/vip"
 	"github.com/evumi/berth/internal/agent/vipdns"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 const helperPrefix = "FWD:"
@@ -55,12 +56,13 @@ type helperReq struct {
 }
 
 type helperResp struct {
-	Err  string          `json:"err,omitempty"`
-	DNS  []string        `json:"dns,omitempty"`
-	Opts []string        `json:"opts,omitempty"`
-	Addr string          `json:"addr,omitempty"`
-	Raw  json.RawMessage `json:"legacy,omitempty"`
-	OK   bool            `json:"ok"`
+	Err    string          `json:"err,omitempty"`
+	DNS    []string        `json:"dns,omitempty"`
+	Opts   []string        `json:"opts,omitempty"`
+	Search []string        `json:"search,omitempty"`
+	Addr   string          `json:"addr,omitempty"`
+	Raw    json.RawMessage `json:"legacy,omitempty"`
+	OK     bool            `json:"ok"`
 }
 
 // TestForwarderHelperProcess is the helper's main inside node A (skipped otherwise).
@@ -154,6 +156,7 @@ func TestForwarderHelperProcess(t *testing.T) {
 					res.DNS = append(res.DNS, a.String())
 				}
 				res.Opts = rc.Options
+				res.Search = rc.Search
 			}
 		case "vip":
 			if a, ok := alloc.Lookup(r.Key); ok {
@@ -256,7 +259,7 @@ func (h *fwdHelper) resolver(t *testing.T) func(context.Context, string) *docker
 			t.Errorf("helper dns for %s: %v", network, err)
 			return nil
 		}
-		rc := &docker.ContainerResolver{Options: res.Opts}
+		rc := &docker.ContainerResolver{Options: res.Opts, Search: res.Search}
 		for _, a := range res.DNS {
 			rc.Servers = append(rc.Servers, netip.MustParseAddr(a))
 		}
@@ -472,7 +475,7 @@ func TestForwarderTwoNodes(t *testing.T) {
 		t.Helper()
 		h.apply(t, &agentpb.ApplyEnvProxies{Version: ver, Envs: []*agentpb.EnvProxy{
 			{EnvId: envX, Network: netX, Labels: map[string]string{LabelOrg: "org_x", LabelProject: "prj_x", LabelEnv: envX}, Services: []*agentpb.ProxiedService{
-				{Alias: "db", Port: 8080, Backends: []string{netip.AddrPortFrom(nodeB.ip, 1).String(), db.GetBackendAddr()}},
+				{Alias: "db", ServiceId: "svc_db", Port: 8080, Backends: []string{netip.AddrPortFrom(nodeB.ip, 1).String(), db.GetBackendAddr()}},
 				{Alias: "localsvc", Port: 8080, Backends: []string{local.GetBackendAddr()}},
 			}},
 			{EnvId: envY, Network: netY, Labels: map[string]string{LabelOrg: "org_y", LabelProject: "prj_y", LabelEnv: envY}, Services: []*agentpb.ProxiedService{
@@ -492,7 +495,7 @@ func TestForwarderTwoNodes(t *testing.T) {
 	// 1. env X resolves db to its VIP through the agent DNS and reaches B through the forwarder
 	// (the dead first backend exercises the retry on the next one).
 	// "db." (absolute): busybox nslookup tries only the host's search domains for a bare name.
-	if code, out := execIn(ctx, nodeA.cli, clientX.GetContainerId(), "nslookup", "db."); code != 0 || !strings.Contains(out, vipDB) {
+	if code, out := execIn(ctx, nodeA.cli, clientX.GetContainerId(), "nslookup", "db"); code != 0 || !strings.Contains(out, vipDB) {
 		for _, argv := range [][]string{{"nslookup", "db.", gwX.String()}, {"cat", "/etc/resolv.conf"}, {"nslookup", "example.com."}, {"wget", "-q", "-T", "3", "-O", "-", "http://db:8080/hostname"}} {
 			c, o := execIn(ctx, nodeA.cli, clientX.GetContainerId(), argv...)
 			t.Logf("%v: %d %q", argv, c, o)
@@ -600,6 +603,67 @@ func TestForwarderTwoNodes(t *testing.T) {
 	if ok, out := get(ctx, nodeA.cli, clientX.GetContainerId(), "http://"+vipDB+":8080/hostname"); !ok || out != dbHostname {
 		t.Fatalf("env X -> VIP next to the proxy: %v %q", ok, out)
 	}
+	// Keep one Bun process alive across retirement. Its ordinary TCP connections used to
+	// cache Docker's proxy IP for 600 seconds even after that proxy was removed.
+	const bunImage = "oven/bun:1.3.14"
+	bunID := seedImage(ctx, t, host, nodeA.cli, bunImage)
+	rtBun := runtimeWith(ctx, t, nodeA, nodeA.ip.String(), h.resolver(t), bunID)
+	const probe = `
+const net = require("node:net");
+const state = {attempts: 0, errors: 0, addresses: []};
+for (;;) {
+  await new Promise(resolve => {
+    const socket = net.connect({host: process.env.FORWARDER_HOST, port: 8080});
+    let body = "", finished = false;
+    const done = ok => {
+      if (finished) return;
+      finished = true;
+      state.attempts++;
+      if (!ok) state.errors++;
+      socket.destroy();
+      resolve();
+    };
+    socket.setTimeout(3000, () => done(false));
+    socket.on("error", () => done(false));
+    socket.on("connect", () => {
+      if (!state.addresses.includes(socket.remoteAddress)) state.addresses.push(socket.remoteAddress);
+      socket.write("GET /hostname HTTP/1.0\r\nHost: db\r\nConnection: close\r\n\r\n");
+    });
+    socket.on("data", data => { body += data.toString(); });
+    socket.on("end", () => done(body.trim().endsWith(process.env.EXPECT_HOSTNAME)));
+  });
+  await Bun.write("/tmp/probe.json", JSON.stringify(state));
+  await Bun.sleep(100);
+}`
+	bc, err := rtBun.RunContainer(ctx, &agentpb.RunContainer{
+		InstanceId: "ins_bun" + runID, Image: bunImage, Name: "berth-bun-" + runID,
+		Network: netX, Command: []string{"bun", "-e", probe}, Labels: labelsX,
+		Env: map[string]string{"EXPECT_HOSTNAME": dbHostname, "FORWARDER_HOST": core.ServiceHostname("svc_db", envX)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBun := func(minAttempts int) int {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			code, out := execIn(ctx, nodeA.cli, bc.GetContainerId(), "cat", "/tmp/probe.json")
+			var state struct {
+				Attempts, Errors int
+				Addresses        []string
+			}
+			if code == 0 && json.Unmarshal([]byte(out), &state) == nil && state.Attempts >= minAttempts {
+				if state.Errors != 0 || len(state.Addresses) != 1 || state.Addresses[0] != vipDB {
+					t.Fatalf("Bun must keep dialing the VIP through retirement: %s", out)
+				}
+				return state.Attempts
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatal("Bun probe did not complete")
+		return 0
+	}
+	checkBun(3)
 	// The legacy container goes: the proxy runs out its grace, then goes.
 	if err := rtLegacy.RemoveContainer(ctx, legacy.GetContainerId()); err != nil {
 		t.Fatal(err)
@@ -615,6 +679,10 @@ func TestForwarderTwoNodes(t *testing.T) {
 	h.call(t, helperReq{Op: "refresh"})
 	if ps, _ := (DockerAPI{Client: nodeA.cli}).ListProxies(ctx); len(ps) != 0 {
 		t.Fatalf("proxy left after its grace: %+v", ps)
+	}
+	checkBun(checkBun(3) + 3)
+	if err := rtBun.RemoveContainer(ctx, bc.GetContainerId()); err != nil {
+		t.Fatal(err)
 	}
 	if ok, out := get(ctx, nodeA.cli, clientX.GetContainerId(), "http://db:8080/hostname"); !ok || out != dbHostname {
 		t.Fatalf("env X -> db after the proxy went: %v %q", ok, out)

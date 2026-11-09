@@ -624,10 +624,17 @@ func (m *Manager) ContainerResolver(ctx context.Context, network string) *docker
 	if len(servers) == 0 {
 		return nil
 	}
-	rc := &docker.ContainerResolver{Servers: servers}
+	rc := &docker.ContainerResolver{Servers: servers, Search: []string{vipdns.SearchDomain}}
 	if f := m.cfg.Forward; f.Options != nil {
-		rc.Options = f.Options()
+		for _, option := range f.Options() {
+			if !strings.HasPrefix(option, "ndots:") {
+				rc.Options = append(rc.Options, option)
+			}
+		}
 	}
+	// Service FQDNs as well as slugs search the agent first. Docker still resolves
+	// local aliases after an unknown search candidate, and public names resolve normally.
+	rc.Options = append(rc.Options, "ndots:15")
 	return rc
 }
 

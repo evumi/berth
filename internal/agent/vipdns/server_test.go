@@ -147,6 +147,12 @@ func TestServer(t *testing.T) {
 		aa        bool
 	}{
 		{name: "known A", server: srvA, qname: "redis.", qtype: dns.TypeA, rcode: dns.RcodeSuccess, answer: vip1.AsSlice(), aa: true},
+		{name: "search slug", server: srvA, qname: "redis." + SearchDomain + ".", qtype: dns.TypeA, rcode: dns.RcodeSuccess, answer: vip1.AsSlice(), aa: true},
+		{name: "search service FQDN", server: srvA, qname: "redis.prod.berth.internal." + SearchDomain + ".", qtype: dns.TypeA, rcode: dns.RcodeSuccess, answer: vip1.AsSlice(), aa: true},
+		{name: "search AAAA", server: srvA, qname: "redis." + SearchDomain + ".", qtype: dns.TypeAAAA, rcode: dns.RcodeSuccess, aa: true},
+		{name: "search TCP", server: srvA, net: "tcp", qname: "redis." + SearchDomain + ".", qtype: dns.TypeA, rcode: dns.RcodeSuccess, answer: vip1.AsSlice(), aa: true},
+		{name: "search public name falls back without upstream", server: srvA, qname: "elsewhere." + SearchDomain + ".", qtype: dns.TypeA, upstreams: []string{marker}, rcode: dns.RcodeNameError, aa: true},
+		{name: "search cannot cross environments", server: srvA, qname: "only-b." + SearchDomain + ".", qtype: dns.TypeA, upstreams: []string{marker}, rcode: dns.RcodeNameError, aa: true},
 		{name: "known A fqdn-ish", server: srvA, qname: "redis.prod.berth.internal.", qtype: dns.TypeA, rcode: dns.RcodeSuccess, answer: vip1.AsSlice(), aa: true},
 		{name: "known AAAA nodata", server: srvA, qname: "redis.", qtype: dns.TypeAAAA, upstreams: []string{marker}, rcode: dns.RcodeSuccess, aa: true},
 		{name: "known MX nodata", server: srvA, qname: "redis.", qtype: dns.TypeMX, upstreams: []string{marker}, rcode: dns.RcodeSuccess, aa: true},

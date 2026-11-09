@@ -30,14 +30,14 @@ const (
 	LabelFiles     = "berth.files"      // JSON array of RunContainer.files paths; their contents are redacted from logs
 	LabelTest      = "berth.test"
 	// LabelResolver marks a container created with the agent's DNS on its bridge gateway as
-	// its first nameserver (ResolverAgent). Containers without it are "legacy": they still
-	// need the HAProxy envproxies' network aliases (ARCHITECTURE §11 "Agent forwarder").
+	// its first nameserver and search domain (ResolverAgent). The earlier "agent" value
+	// still allowed Docker's proxy aliases to win, so it remains legacy during migration.
 	LabelResolver = "berth.resolver"
 	// LabelImageRef is the image reference the panel asked for (agent-owned): the container
 	// may be created from the local id of a pinned platform image (findPinned), so this, not
 	// Config.Image, names it (proxy_runtime reports it; node cleanup keeps by it).
 	LabelImageRef   = "berth.image"
-	ResolverAgent   = "agent"
+	ResolverAgent   = "agent-search"
 	NetworkPrefix   = "berth-"
 	RuntimeGVisor   = "runsc"
 	defaultPids     = 2048
@@ -322,20 +322,21 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 type ContainerResolver struct {
 	// Servers: the bridge gateway, where the agent's DNS answers, then fallback resolvers.
 	Servers []netip.Addr
-	// Options replace the host's resolver options when set: an ndots option makes Docker's
-	// embedded DNS answer single-label names (service slugs) itself instead of forwarding them.
+	// Search and Options make the agent's search candidates precede Docker's network aliases.
+	// A failed candidate still allows local container and public names to resolve normally.
 	Options []string
+	Search  []string
 }
 
 // withResolver makes a container on an environment network resolve through the agent's DNS.
-// Docker's embedded DNS still answers the network's own names first and forwards the rest to
-// the servers. A container without a network, or no resolver, keeps Docker's defaults and no
-// label.
+// Search candidates miss Docker's aliases and reach the gateway before clients can cache a
+// retiring proxy IP. A container without a network or resolver keeps Docker's defaults.
 func withResolver(opts *client.ContainerCreateOptions, rc *ContainerResolver) {
 	if rc == nil || len(rc.Servers) == 0 || opts.HostConfig == nil || !strings.HasPrefix(string(opts.HostConfig.NetworkMode), NetworkPrefix) {
 		return
 	}
 	opts.HostConfig.DNS = append([]netip.Addr(nil), rc.Servers...)
+	opts.HostConfig.DNSSearch = append([]string(nil), rc.Search...)
 	if len(rc.Options) > 0 {
 		opts.HostConfig.DNSOptions = append([]string(nil), rc.Options...)
 	}

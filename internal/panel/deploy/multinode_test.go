@@ -23,6 +23,34 @@ func (r *fakeRegistry) Auth() *agentpb.RegistryAuth {
 }
 func (r *fakeRegistry) Owns(image string) bool { return strings.HasPrefix(image, "100.64.0.1:5000/") }
 
+func TestRedeployLocalImageStaysOnItsNode(t *testing.T) {
+	e := newTestEnv(t, 2)
+	e.service("svc_local", gitService(0))
+	first := e.queue("svc_local", nil)
+	live := e.wait(first.ID, core.DeployLive)
+	e.settle()
+	home := e.instances(first.ID)[0].NodeID
+	e.agents.reset()
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetRun() != nil && node != home {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Error: "image is not on this node"}, nil, true
+		}
+		return nil, nil, false
+	})
+	redeploy := e.queue("svc_local", func(d *core.Deployment) {
+		d.Image, d.CommitSHA = live.Image, live.CommitSHA
+	})
+	e.wait(redeploy.ID, core.DeployLive)
+	if len(e.agents.cmds("build")) != 0 || len(e.agents.cmds("pull")) != 0 {
+		t.Fatal("redeploy must reuse the local image")
+	}
+	for _, i := range e.instances(redeploy.ID) {
+		if i.NodeID != home {
+			t.Fatalf("local image placed on %s, stored on %s", i.NodeID, home)
+		}
+	}
+}
+
 func TestRegistryBuildRunsAnywhere(t *testing.T) {
 	e := newTestEnv(t, 2)
 	reg := &fakeRegistry{ready: true}

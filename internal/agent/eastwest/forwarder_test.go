@@ -488,6 +488,8 @@ func TestLegacyResolvers(t *testing.T) {
 	stopped.Running = false
 	other := userContainer("env_a", "ins_x", false)
 	other.Networks = []string{"bridge", "berth-test-mesh.x"}
+	cached := userContainer("env_a", "ins_cached", true)
+	cached.Labels[docker.LabelResolver] = "agent"
 	cases := []struct {
 		name string
 		cs   []BerthContainer
@@ -495,6 +497,7 @@ func TestLegacyResolvers(t *testing.T) {
 	}{
 		{name: "none", want: ""},
 		{name: "agent resolver only", cs: []BerthContainer{userContainer("env_a", "i1", true)}, want: ""},
+		{name: "resolver without search can cache Docker proxy IPs", cs: []BerthContainer{cached}, want: "env_a [ins_cached] [] 1"},
 		{name: "system, buildkit, stopped and foreign networks never count", cs: []BerthContainer{sys, bk, stopped, other}, want: ""},
 		{name: "instances and jobs", cs: []BerthContainer{userContainer("env_b", "i2", false), userContainer("env_b", "i1", false), job, userContainer("env_b", "i1", false)},
 			want: "env_a [] [run_1] 1; env_b [i1 i2] [] 3"},
@@ -595,7 +598,7 @@ func TestContainerDNS(t *testing.T) {
 		got := "[]"
 		if rc := h.m.ContainerResolver(ctx, c.network); rc != nil {
 			got = fmt.Sprint(rc.Servers)
-			if fmt.Sprint(rc.Options) != "[edns0]" {
+			if fmt.Sprint(rc.Options) != "[edns0 ndots:15]" || fmt.Sprint(rc.Search) != "[agent.berth.internal]" {
 				t.Fatalf("%s: options %v", c.network, rc.Options)
 			}
 		}

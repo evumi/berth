@@ -248,6 +248,8 @@ previous live deployment once the new one is live.
    pushes it to the panel registry (P1). Image tag: `berth/<serviceid>:<deploymentid>` locally,
    `<registry host:port>/<orgid>/<serviceid>:<deploymentid>` with the registry (instances of a
    pushed image may run on any worker; local images stay on the build node).
+   Redeploying a live local image and rolling back both restrict placement to the source
+   deployment's recorded nodes. A missing node record requires a rebuild from source.
    Clone/fetch sideband progress is streamed through the secret redactor, with carriage-return
    progress converted to lines and percentage updates limited to approximately one per second.
    Clone, mise preparation, Railpack planning, BuildKit preparation and build/export each emit
@@ -1652,10 +1654,16 @@ and the node behaves exactly as before (`db_forwarder` false).
 
 - **Names.** Containers the agent creates on an environment network (RunContainer, RunJob and
   recovered jobs; gVisor containers too) get `HostConfig.DNS = [<their bridge gateway>, <host
-  resolvers that are not loopback>]` and the label `berth.resolver=agent` (a label of that name
-  sent by the panel is dropped). Docker's embedded DNS still answers every name a container on
-  the same network carries, so a local instance stays a direct connection; a name it does not
-  know is forwarded to the agent's DNS on the gateway (its UDP and TCP sockets bound to the bridge,
+  resolvers that are not loopback>]`, search domain `agent.berth.internal`, `ndots:15` and the
+  label `berth.resolver=agent-search` (a label of that name sent by the panel is dropped).
+  System resolver lookups of slugs and service FQDNs first append that search domain. Docker
+  forwards those candidates to the agent, which strips the suffix and answers only names in
+  that environment. This selects the stable VIP even while a local HAProxy alias still exists.
+  Docker's alias answers have TTL 600 s, so answering them first let long-lived clients cache
+  a proxy IP beyond its 15-second retirement grace. Unknown search candidates get authoritative
+  NXDOMAIN locally, allowing the original name to resolve through Docker for local containers
+  or through upstream DNS for public names. Search candidates never reach public resolvers.
+  The agent's DNS listens on the gateway (its UDP and TCP sockets bound to the bridge,
   `SO_BINDTODEVICE`, so it does not depend on the isolation rules), which answers the names the
   panel listed for *that bridge's* environment in `ApplyEnvProxies` (slug, stable `<svc>.<env>.berth.internal`
   and short names, member and instance aliases) with the route's virtual IP (TTL 5 s; AAAA and
@@ -1664,11 +1672,10 @@ and the node behaves exactly as before (`db_forwarder` false).
   question is answered or relayed (another opcode: `NOTIMP`, another count: `FORMERR`, neither
   reaches the host's resolvers), and relayed queries are bounded per environment (64 at a time)
   inside the node's pool (512), so one tenant flooding its gateway cannot starve the others.
-  Docker's embedded DNS does not forward a
-  single-label name (a slug) when the container's resolver options set `ndots` explicitly, which
-  they inherit from a host `resolv.conf` that sets it; such hosts' options are passed without
-  `ndots` (`timeout:5` when nothing else is left), so Docker applies its own `ndots:0`. A
-  daemon.json `dns-opts` with `ndots` would still break slugs. When the dataplane is down the
+  Host resolver options retain their non-`ndots` values, then use `ndots:15` so both short and
+  dotted service names search the agent first. Resolver-relative diagnostics use `nslookup db`.
+  An explicit absolute DNS query such as `db.` bypasses search and can be sent directly to the
+  bridge gateway. Existing fully-qualified service names remain available there. When the dataplane is down the
   gateway refuses the query (ICMP) and Docker moves on to the fallback resolvers: public names
   keep resolving, Berth names fail until it is back (an agent restart changes nothing). With no
   IPv4 gateway or no DNS listener on it, a container is created as before (and counts as
@@ -1781,9 +1788,11 @@ and the node behaves exactly as before (`db_forwarder` false).
   queue connections dropped; reordering the same members or rotating the probe password closes
   nothing. Both legs get the forwarder's keepalive, user timeout, `TCP_NODELAY` and splice.
 - **Legacy containers.** A running or restarting container with `berth.managed=1` and a
-  `berth.instance` or `berth.job` label, without `berth.resolver=agent` and not a system or
+  `berth.instance` or `berth.job` label, without `berth.resolver=agent-search` and not a system or
   build container, makes its environment legacy on the node: it still resolves other nodes'
-  services through envproxy aliases and replicated Redis through its HAProxy proxies. The agent
+  services through envproxy aliases and replicated Redis through its HAProxy proxies.
+  The earlier `berth.resolver=agent` also counts as legacy because it could cache Docker proxy
+  aliases. Redeploying installs the search policy before the application's first lookup. The agent
   keeps the environment's HAProxy envproxies (now with TCP keepalive 30 s/10 s/3 and no client or
   server timeout, so they no longer cut idle sessions; `haproxy -c` warns about the missing
   timeouts) while such a container runs, removes them 15 s after the last one goes, keeps them
@@ -1848,7 +1857,7 @@ and the node behaves exactly as before (`db_forwarder` false).
 - **Legacy poolers and members.** A database proxy created before the agent resolver resolves
   the members on other nodes through its node's HAProxy envproxy and so keeps it running. The
   agent's `DatabaseControl` op `proxy_runtime` reports the container's image reference and
-  `legacy_resolver` (no `berth.resolver=agent` while a container created now on its network
+  `legacy_resolver` (no `berth.resolver=agent-search` while a container created now on its network
   would get it). The panel replaces such a proxy once at the database's next deployment
   (`proxyOutdated`), starting the new one first and, for PgBouncer (transaction pooling) and
   ProxySQL, pausing the old one with the switchover's own `proxy_pause` so running queries finish
@@ -1859,8 +1868,18 @@ and the node behaves exactly as before (`db_forwarder` false).
   envproxy after `ReplaceGrace` (15 s): in normal operation no node needs the HAProxy image.
 - **Migration.** Upgrade the panel, then the agents (its rollout self-updates them to its own
   version). A new panel gates every forwarder feature on the agent's `Hello`, so older agents
-  keep HAProxy until they are upgraded. Nothing changes for running containers:
-  they are legacy and keep HAProxy. The upgraded HAProxy templates change the proxy version, so
+  keep HAProxy until they are upgraded. Running application containers remain legacy until
+  explicitly redeployed. Hidden platform-managed storage and Valkey cannot be redeployed through
+  service CRUD: the 30-second forwarder pass queues their resolver migration once their running
+  nodes advertise the forwarder, have a known legacy-container report and an answering dataplane.
+  It reuses the live image and the normal deployment path's persistent volumes, commands and
+  member placement. No service configuration or credentials change. At most one managed service
+  per environment is queued in a pass; deployment/recovery slots serialize each service, and a
+  transaction requires its newest deployment to still be the live one. A queued, running, failed
+  or cancelled migration is not automatically repeated, including after a panel restart. An
+  unknown heartbeat, offline node, stale instance snapshot or deleting/archived environment is
+  left alone. Business services and job runs still require their normal deployment or completion.
+  The upgraded HAProxy templates change the proxy version, so
   each existing Redis proxy is replaced once at its database's next deployment. A consumer moves
   to the agent resolver when it is redeployed (or migrated); a database is in forwarder mode from
   the first deployment or background pass after its last legacy consumer went, and the HAProxy

@@ -420,6 +420,7 @@ func (o *Orchestrator) forwarderPass(ctx context.Context) {
 		o.log.Warn("redis forwarder pass: load instances", "err", err)
 		return
 	}
+	o.migratePlatformResolvers(ctx, live)
 	o.fw.mu.Lock()
 	for id := range o.fw.extOnly {
 		if !slices.ContainsFunc(live, func(i core.Instance) bool { return i.ID == id }) {

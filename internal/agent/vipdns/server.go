@@ -34,6 +34,10 @@ const (
 	shutdownDeadline = 5 * time.Second
 )
 
+// SearchDomain sends libc/c-ares lookups to the agent before Docker can answer
+// a retired proxy's network alias with its 600-second TTL.
+const SearchDomain = "agent.berth.internal"
+
 // Network is one environment bridge network: where the server listens and the names it answers there.
 type Network struct {
 	Gateways []netip.Addr          // IPv4 gateway addresses of the bridge (others ignored)
@@ -358,12 +362,24 @@ func (s *Server) resolve(l *listener, req *dns.Msg, tcp bool) *dns.Msg {
 	}
 	network := *l.network.Load()
 	q := req.Question[0]
+	name := canonical(q.Name)
+	lookup, searched := strings.CutSuffix(name, "."+SearchDomain)
+	if !searched {
+		lookup = name
+	}
 	if q.Qclass == dns.ClassINET {
 		names := *l.names.Load()
-		if ip, ok := names[canonical(q.Name)]; ok {
+		if ip, ok := names[lookup]; ok {
 			s.log.Debug("dns answer", "network", network, "name", q.Name, "type", dns.TypeToString[q.Qtype])
 			return s.answer(req, ip)
 		}
+	}
+	if searched || name == SearchDomain {
+		// An unknown search candidate must fall back to its original name. Never send
+		// these private names to public resolvers or accept an upstream wildcard answer.
+		r := refuse(req, dns.RcodeNameError)
+		r.Authoritative, r.RecursionAvailable = true, true
+		return r
 	}
 	s.log.Debug("dns forward", "network", network, "name", q.Name)
 	return s.forward(req, tcp, network)
