@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strings"
@@ -63,6 +64,8 @@ type Config struct {
 	// CheckDomainDNS gates custom HTTP-01 requests before consuming an order.
 	// New supplies the production checker; tests with a fake issuer may inject one.
 	CheckDomainDNS func(context.Context, string) (*DomainDNSResult, error)
+	// ProxyAddress recognizes supported proxy networks; an HTTP proof is still required.
+	ProxyAddress func(netip.Addr) bool
 	// Interval between renewal checks and retries (default 10 min).
 	Interval time.Duration
 	Now      func() time.Time
@@ -129,6 +132,7 @@ type Manager struct {
 	// many providers at once (queueMissingZoneRefreshes) does not fire all their zone-listing
 	// API calls simultaneously. Buffered; acquired/released as a token, never closed.
 	zoneRefreshSem chan struct{}
+	proxyProbeSem  chan struct{}
 
 	syncMu    sync.Mutex
 	mu        sync.Mutex
@@ -160,15 +164,15 @@ var _ core.CertRequester = (*Manager)(nil)
 // New returns a Manager that uses lego. routes is told to re-push after certificates change.
 func New(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher) (*Manager, error) {
 	cfg.defaults()
-	if cfg.CheckDomainDNS == nil {
-		cfg.CheckDomainDNS = (DomainDNSChecker{Nodes: st.System()}).Check
-	}
 	ch := NewHTTPChallenges(st)
 	iss, err := NewLegoIssuer(cfg, keys, ch)
 	if err != nil {
 		return nil, err
 	}
 	m := newManager(cfg, st, keys, routes, iss, ch)
+	if m.cfg.CheckDomainDNS == nil {
+		m.cfg.CheckDomainDNS = (DomainDNSChecker{Nodes: st.System(), ProxyAddress: cfg.ProxyAddress, VerifyProxy: m.verifyProxyRoute}).Check
+	}
 	m.zones = fetchZones
 	m.newRecords = newProviderRecords
 	return m, nil
@@ -186,6 +190,7 @@ func newManager(cfg Config, st store.Store, keys Keys, routes core.RouteRefreshe
 		cfg: cfg, st: st, keys: keys, routes: routes, issuer: iss, http: ch, log: cfg.Log,
 		kick: make(chan struct{}, 1), backoff: map[string]backoffState{}, quotaWait: map[string]time.Time{}, orgOrders: map[string][]time.Time{},
 		zoneRefreshSem: make(chan struct{}, zoneRefreshConcurrency),
+		proxyProbeSem:  make(chan struct{}, 4),
 	}
 }
 

@@ -30,7 +30,7 @@ export function DomainDNS({ org, service, domain, canWrite }: { org: string; ser
     {canWrite && <Button size="sm" variant="outline" loading={check.isPending} onClick={() => check.mutate()}>{t.domains.dnsRecheck}</Button>}
     {check.error && <Callout tone="danger">{errorText(t, check.error)}</Callout>}
     {check.data && <Callout tone={check.data.status === 'ok' ? 'ok' : 'warn'}>
-      <p>{check.data.status === 'ok' ? t.domains.dnsVerified : t.domains.dnsStatuses[check.data.status]}</p>
+      <p>{check.data.status === 'ok' ? (check.data.verification === 'cloudflare_proxy' ? t.domains.proxyVerified : t.domains.dnsVerified) : t.domains.dnsStatuses[check.data.status]}</p>
       <p className="mt-1 break-all">{t.domains.dnsResolved}: {check.data.resolved.join(', ') || '—'}</p>
     </Callout>}
   </section>

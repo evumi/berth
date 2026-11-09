@@ -12,7 +12,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 )
 
-// DNSResolver is deliberately injectable; checks never connect to a tenant's address.
+// DNSResolver is injectable for deterministic DNS validation.
 type DNSResolver interface {
 	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
 }
@@ -25,14 +25,17 @@ type DNSTarget struct {
 	Node  string `json:"node"`
 }
 type DomainDNSResult struct {
-	Status   string      `json:"status"`
-	Resolved []string    `json:"resolved"`
-	Expected []DNSTarget `json:"expected"`
-	Message  string      `json:"message"`
+	Status       string      `json:"status"`
+	Verification string      `json:"verification,omitempty"`
+	Resolved     []string    `json:"resolved"`
+	Expected     []DNSTarget `json:"expected"`
+	Message      string      `json:"message"`
 }
 type DomainDNSChecker struct {
-	Nodes    DNSNodes
-	Resolver DNSResolver
+	Nodes        DNSNodes
+	Resolver     DNSResolver
+	ProxyAddress func(netip.Addr) bool
+	VerifyProxy  func(context.Context, string, []string) bool
 }
 
 // Targets includes every online ingress, not just the node running the application.
@@ -127,13 +130,27 @@ func (c DomainDNSChecker) Check(ctx context.Context, host string) (*DomainDNSRes
 		for _, t := range expected {
 			want[t.Value] = true
 		}
+		proxy := []string{}
 		for _, ip := range result.Resolved {
-			if !want[ip] {
-				result.Status, result.Message = "mismatch", "Some DNS addresses do not point to an online ingress. Correct all A/AAAA records before requesting a certificate."
+			if want[ip] {
+				continue
+			}
+			addr, err := netip.ParseAddr(ip)
+			if err != nil || c.ProxyAddress == nil || !c.ProxyAddress(addr) {
+				result.Status, result.Message = "mismatch", "Some DNS addresses do not point to an online ingress or a supported proxy. Correct DNS and recheck."
 				return result, nil
 			}
+			proxy = append(proxy, ip)
 		}
-		result.Status, result.Message = "ok", "All resolved addresses point to online ingress nodes."
+		if len(proxy) > 0 {
+			if c.VerifyProxy == nil || !c.VerifyProxy(ctx, host, proxy) {
+				result.Status, result.Message = "mismatch", "DNS points to Cloudflare, but its route to this Berth panel could not be verified. Check the proxy origin and recheck."
+				return result, nil
+			}
+			result.Status, result.Verification, result.Message = "ok", "cloudflare_proxy", "Cloudflare forwarding to this Berth panel was verified using a fresh challenge."
+		} else {
+			result.Status, result.Verification, result.Message = "ok", "direct", "All resolved addresses point to online ingress nodes."
+		}
 	}
 	return result, nil
 }

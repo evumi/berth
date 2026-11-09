@@ -696,14 +696,18 @@ reuse; there is no VACUUM.
   domains cannot starve the others.
 - Custom service HTTP-01 certificates have a DNS prerequisite (`certs.DomainDNSChecker`).
   Before an order consumes any quota, A and AAAA are resolved separately and every answer
-  must match an online ingress public address. Missing or mismatched records leave the domain
+  must match an online ingress public address or a recognized Cloudflare address. Cloudflare
+  forwarding requires a fresh random HTTP-01-path proof from this panel; recognizing its IP
+  range alone is insufficient. Probe DNS answers are pinned, non-public/mesh addresses
+  blocked, environment proxies disabled, redirects restricted to the same host/path and
+  ports 80/443, and responses bounded. Tokens live only in memory until the probe ends;
+  these checks never place ACME orders. Missing or mismatched records leave the domain
   in `waiting_dns`, without calling ACME. The UI lists all ingress targets (not only the app
   node) and lets a member recheck DNS. Successful explicit checks clear per-host failure
   backoff and wake the queue; the queue revalidates and retains hourly caps. Failed checks
   do not reset backoff. Deleting/readding a hostname restores its existing failure rather
   than silently showing `pending`; quota waits also expose a reason. DNS-01 and generated
-  platform names retain their existing certificate paths. DNS checks do not make HTTP
-  requests to arbitrary tenant addresses.
+  platform names retain their existing certificate paths. Proxy checks are bounded to four concurrent probes with five-second deadlines.
 - **Panel URL** (`internal/panel/panelurl`): one `Provider` holds the effective panel URL,
   updated atomically, with `Subscribe` for changes. It is `https://<active panel domain>`
   when a platform admin switched to one, else `--panel-url`, else `http://<--http>`.

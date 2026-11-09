@@ -745,6 +745,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			CACertsPEM:      caPEM,
 			ExtraHostsFunc:  pu.Hosts,
 			OnHostStatus:    pd.ReportCert,
+			ProxyAddress:    wafMgr.CloudflareAddress,
 			DataDir:         c.dataDir,
 			Email:           c.acmeEmail,
 			DirectoryURL:    acmeDirectory(c.acmeDir),

@@ -19,4 +19,10 @@ test('custom domain shows all ingress targets and rechecks DNS without pretendin
   })
   await row.getByRole('button', { name: zh.domains.dnsRecheck }).click()
   await expect(row.getByText(zh.domains.dnsVerified, { exact: true })).toBeVisible()
+  await page.evaluate(async () => {
+    const { api } = await import(/* @vite-ignore */ '/src/lib/api.ts' as string)
+    api.recheckDomainDNS = async () => ({ status: 'ok', verification: 'cloudflare_proxy', resolved: ['104.21.59.205'], expected: [{ type: 'A', value: '203.0.113.10', node: 'US' }], message: '' })
+  })
+  await row.getByRole('button', { name: zh.domains.dnsRecheck }).click()
+  await expect(row.getByText(zh.domains.proxyVerified, { exact: true })).toBeVisible()
 })

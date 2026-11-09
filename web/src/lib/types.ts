@@ -2018,6 +2018,7 @@ export type LogDrainTestResult = { ok: true } | { ok: false; error_class: LogDra
 
 export interface DomainDNSTarget { type: 'A' | 'AAAA'; value: string; node: string }
 export interface DomainDNSResult {
+  verification?: 'direct' | 'cloudflare_proxy'
   status: 'ok' | 'not_found' | 'mismatch' | 'error' | 'no_ingress'
   resolved: string[]
   expected: DomainDNSTarget[]

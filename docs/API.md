@@ -429,7 +429,7 @@ application code from copying an explicitly supplied build variable into its out
 | POST | `/orgs/{org}/services/{service}/domains/{domain}/dns-check` | member: re-resolve DNS before retrying; `{status:"ok"\|"not_found"\|"mismatch"\|"error"\|"no_ingress",resolved:[],expected:[{type,value,node}],message}`. Both service and domain must belong to the current org/service. Does not place an ACME order synchronously; a successful check clears hostname failure backoff and wakes the serialized queue, which rechecks DNS and retains hourly order caps. No certificate manager → 503. |
 
 Custom domains start at `waiting_dns`. Before each custom HTTP-01 order (including renewals),
-all A/AAAA answers must match online ingress public addresses. A correct A does not hide an
+all A/AAAA answers must match online ingress public addresses or recognized Cloudflare networks. Cloudflare answers additionally require a fresh HTTP-01-path proof of forwarding to this panel (`verification: "cloudflare_proxy"`; direct matches return `"direct"`). Merely recognizing a proxy address is insufficient. A correct A does not hide an
 incorrect AAAA; NXDOMAIN, lookup errors and missing ingress do not consume ACME orders.
 CNAME chains work through their resolved addresses. DNS-01 requests and generated platform
 certificates keep their own validation paths. `pending` means queued, `issuing` an active
